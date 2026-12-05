@@ -238,21 +238,28 @@ describe('fino:ai/tools', () => {
       t.ok(result.isError && /process sandbox/.test(result.content), 'fails closed');
       return;
     }
-    const ok = await call(shell, { command: 'echo "$MARK:$HOME" && pwd && echo made > out.txt' });
+    // A loaded host can deliver pipe EOF after the drain window; the note is
+    // then accurate but incidental, so exact checks ignore it.
+    const DRAIN_NOTE = /\n\[stopped reading output \d+ ms after the shell exited\]/g;
+    const run = async (command: string) => {
+      const result = await call(shell, { command });
+      return { ...result, content: result.content.replace(DRAIN_NOTE, '') };
+    };
+    const ok = await run('echo "$MARK:$HOME" && pwd && echo made > out.txt');
     t.equal(ok.isError, undefined, ok.content);
     t.equal(ok.content, `exit code: 0\nstdout:\nm:\n${s.root}`);
     t.equal(await s.read(`${s.root}/out.txt`), 'made\n');
-    const failed = await call(shell, { command: 'echo oops >&2; exit 3' });
+    const failed = await run('echo oops >&2; exit 3');
     t.ok(failed.isError);
     t.equal(failed.content, 'exit code: 3\nstderr:\noops');
-    const listed = await call(shell, { command: 'ls' });
+    const listed = await run('ls');
     t.equal(listed.content, 'exit code: 0\nstdout:\nout.txt', 'system binaries resolve and run');
     const read = await call(shell, { command: `cat ${s.outside}/secret.txt` });
     t.ok(read.isError && /not permitted|denied/i.test(read.content), read.content);
     t.ok(!read.content.includes('secret\n'), 'reads outside the grant fail');
     const backgroundStarted = Date.now();
-    const background = await call(shell, { command: 'sleep 3 & echo started' });
-    t.ok(Date.now() - backgroundStarted < 2_000, 'a background child cannot hold the call open');
+    const background = await call(shell, { command: 'sleep 10 & echo started' });
+    t.ok(Date.now() - backgroundStarted < 8_000, 'a background child cannot hold the call open');
     t.ok(background.content.startsWith('exit code: 0\nstdout:\nstarted'), background.content);
     const written = await call(shell, { command: `echo x > ${s.outside}/escape.txt` });
     t.ok(written.isError, 'writes outside the grant fail');

@@ -143,7 +143,7 @@ const MAX_SEARCH_FILE_BYTES = 1_048_576;
 const MAX_PROCESS_BYTES = 1_048_576;
 const DEFAULT_SHELL_TIMEOUT_MS = 120_000;
 // How long output pipes may keep draining after the shell exits.
-const PIPE_DRAIN_MS = 200;
+const PIPE_DRAIN_MS = 1_000;
 const SKIP_DIRS = new Set(['.git', '.fino', 'node_modules', 'target', 'dist', 'build', 'coverage']);
 
 const fs = new DiskFileSystem();
@@ -607,7 +607,7 @@ async function collectCapped(
   }
   let text = decoder.decode(bytes).trimEnd();
   if (dropped > 0) text += `\n[${dropped} more bytes discarded]`;
-  if (abandoned) text += '\n[stream still held open by a background process; stopped reading]';
+  if (abandoned) text += `\n[stopped reading output ${PIPE_DRAIN_MS} ms after the shell exited]`;
   return text;
 }
 
@@ -661,7 +661,7 @@ async function defaultSandbox(
  * The command runs as `/bin/sh -c` with the grant's read and write roots,
  * no network access, and only `environment`. The shell is killed on timeout or
  * run cancellation. Descendants it started are not, because the runtime has no
- * process-group kill yet, but the tool stops reading their output 200 ms after
+ * process-group kill yet, but the tool stops reading their output 1 s after
  * the shell exits, so a background process cannot hold a call open. The result reports the exit code and capped stdout and
  * stderr; a non-zero exit, a timeout, or a sandbox that cannot be enforced is
  * an error result. Requires approval unless `approval` is `'never'`.
