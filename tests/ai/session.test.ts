@@ -1467,3 +1467,35 @@ describe('session codecs over Store', () => {
     }
   });
 });
+describe('Session first-run failures', () => {
+  it('leaves a thread that fails on its first step usable', async (t) => {
+    const store = memoryStore();
+    let calls = 0;
+    const model: Model = {
+      id: 'flaky',
+      name: 'flaky',
+      provider: 'test',
+      stream(): ModelStream {
+        const attempt = ++calls;
+        async function* events(): AsyncGenerator<StreamEvent> {
+          if (attempt === 1) throw new Error('model offline');
+          yield* endTurn('recovered');
+        }
+        return new ModelStreamImpl(events());
+      },
+      async generate() {
+        throw new Error('use stream');
+      },
+    } as Model;
+    const sess = session({ store, agent: agent({ model }), threadId: 'fresh' });
+    await t.rejects(() => sess.start('hello'), /model offline/);
+    const thread = (await loadConversationThread(store, 'fresh'))!;
+    t.ok(
+      await loadConversationHistory(store, thread.historyRevisionId!),
+      'the failed run committed the revision its thread head points at',
+    );
+    const retried = await sess.start('hello again');
+    t.equal(retried.status, 'done');
+    t.equal(retried.text, 'recovered');
+  });
+});

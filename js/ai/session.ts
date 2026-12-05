@@ -1318,7 +1318,11 @@ export class Session {
       let stepsThisCall = 0;
       let history = initialHistory ?? (await driveHistoryFromState(state, this.#opts.store));
       let pendingMessages = initialMessages;
-      let baseRevisionId = initialBaseRevisionId ?? state.historyRevisionId;
+      // A caller-supplied history carries its own base, and `undefined` there
+      // means nothing is persisted yet. Falling back to the run's revision
+      // would treat a fresh thread's empty head as already stored, so a
+      // first step that fails would commit a head pointing at no revision.
+      let baseRevisionId = initialHistory ? initialBaseRevisionId : state.historyRevisionId;
       let thread = initialThread
         ? {
             threadId: initialThread.threadId,
