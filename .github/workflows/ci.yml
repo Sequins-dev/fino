@@ -51,6 +51,22 @@ jobs:
       - name: Run JS lint
         run: ./target/debug/fino lint js tests benchmarks demos
 
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install TypeScript
+        run: npm install --no-audit --no-fund
+
+      # The tree carries a known type-error backlog; the ratchet fails on any
+      # file that gains errors and requires the baseline to shrink as files
+      # are fixed (fino run scripts/check-typecheck.ts tsc.log --update).
+      - name: Run TypeScript typecheck ratchet
+        run: |
+          ./node_modules/.bin/tsc --noEmit --pretty false -p . > tsc.log || true
+          ./target/debug/fino run scripts/check-typecheck.ts tsc.log
+
   linux-build:
     name: Linux Build
     runs-on: ubuntu-24.04

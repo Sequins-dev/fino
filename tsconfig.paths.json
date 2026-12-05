@@ -1,0 +1,1452 @@
+{
+  "compilerOptions": {
+    "paths": {
+      "fino:ai": [
+        "./js/ai.ts"
+      ],
+      "fino:ai/acp": [
+        "./js/ai/acp.ts"
+      ],
+      "fino:ai/agent": [
+        "./js/ai/agent.ts"
+      ],
+      "fino:ai/budget": [
+        "./js/ai/budget.ts"
+      ],
+      "fino:ai/cache": [
+        "./js/ai/cache.ts"
+      ],
+      "fino:ai/context": [
+        "./js/ai/context.ts"
+      ],
+      "fino:ai/eval": [
+        "./js/ai/eval.ts"
+      ],
+      "fino:ai/gateway": [
+        "./js/ai/gateway.ts"
+      ],
+      "fino:ai/mcp": [
+        "./js/ai/mcp.ts"
+      ],
+      "fino:ai/memory": [
+        "./js/ai/memory.ts"
+      ],
+      "fino:ai/model": [
+        "./js/ai/model.ts"
+      ],
+      "fino:ai/model/anthropic": [
+        "./js/ai/model/anthropic.ts"
+      ],
+      "fino:ai/model/local": [
+        "./js/ai/model/local.ts"
+      ],
+      "fino:ai/model/openai": [
+        "./js/ai/model/openai.ts"
+      ],
+      "fino:ai/runtime": [
+        "./js/ai/runtime.ts"
+      ],
+      "fino:ai/sandbox": [
+        "./js/ai/sandbox.ts"
+      ],
+      "fino:ai/session": [
+        "./js/ai/session.ts"
+      ],
+      "fino:ai/skill": [
+        "./js/ai/skill.ts"
+      ],
+      "fino:ai/tool": [
+        "./js/ai/tool.ts"
+      ],
+      "fino:archive": [
+        "./js/archive.ts"
+      ],
+      "fino:bench": [
+        "./js/test/bench.ts"
+      ],
+      "fino:cache": [
+        "./js/cache.ts"
+      ],
+      "fino:cluster": [
+        "./js/cluster.ts"
+      ],
+      "fino:commands/bench": [
+        "./js/commands/bench.ts"
+      ],
+      "fino:commands/coverage": [
+        "./js/commands/coverage.ts"
+      ],
+      "fino:commands/doc": [
+        "./js/commands/doc.ts"
+      ],
+      "fino:commands/doc/theme": [
+        "./js/commands/doc/theme.ts"
+      ],
+      "fino:commands/fmt": [
+        "./js/commands/fmt.ts"
+      ],
+      "fino:commands/init": [
+        "./js/commands/init.ts"
+      ],
+      "fino:commands/install": [
+        "./js/commands/install.ts"
+      ],
+      "fino:commands/lint": [
+        "./js/commands/lint.ts"
+      ],
+      "fino:commands/load": [
+        "./js/commands/load.ts"
+      ],
+      "fino:commands/preview": [
+        "./js/commands/preview.ts"
+      ],
+      "fino:commands/repl": [
+        "./js/commands/repl.ts"
+      ],
+      "fino:commands/root": [
+        "./js/commands/root.ts"
+      ],
+      "fino:commands/run": [
+        "./js/commands/run.ts"
+      ],
+      "fino:commands/slides": [
+        "./js/commands/slides.ts"
+      ],
+      "fino:commands/task": [
+        "./js/commands/task.ts"
+      ],
+      "fino:commands/test": [
+        "./js/commands/test.ts"
+      ],
+      "fino:compress": [
+        "./js/compress.ts"
+      ],
+      "fino:config": [
+        "./js/config.ts"
+      ],
+      "fino:context": [
+        "./js/context/index.ts"
+      ],
+      "fino:context/topic": [
+        "./js/context/topic.ts"
+      ],
+      "fino:data": [
+        "./js/data.ts"
+      ],
+      "fino:data/arrow": [
+        "./js/data/arrow/index.ts"
+      ],
+      "fino:data/arrow/cdata": [
+        "./js/data/arrow/cdata.ts"
+      ],
+      "fino:data/dataset": [
+        "./js/data/dataset.ts"
+      ],
+      "fino:data/frame": [
+        "./js/data/frame.ts"
+      ],
+      "fino:data/parquet": [
+        "./js/data/parquet/index.ts"
+      ],
+      "fino:database": [
+        "./js/database/index.ts"
+      ],
+      "fino:database/migrate": [
+        "./js/database/migrate.ts"
+      ],
+      "fino:database/postgres": [
+        "./js/database/postgres.ts"
+      ],
+      "fino:database/sql": [
+        "./js/database/sql.ts"
+      ],
+      "fino:database/sqlite": [
+        "./js/database/sqlite.ts"
+      ],
+      "fino:email": [
+        "./js/email.ts"
+      ],
+      "fino:file": [
+        "./js/file/fs.ts"
+      ],
+      "fino:file/memory": [
+        "./js/file/memory.ts"
+      ],
+      "fino:file/path": [
+        "./js/file/path.ts"
+      ],
+      "fino:file/watch": [
+        "./js/file/watch.ts"
+      ],
+      "fino:format/csv": [
+        "./js/format/csv.ts"
+      ],
+      "fino:format/flatbuffers": [
+        "./js/format/flatbuffers.ts"
+      ],
+      "fino:format/markdown": [
+        "./js/format/markdown.ts"
+      ],
+      "fino:format/mdx": [
+        "./js/format/mdx.ts"
+      ],
+      "fino:format/protobuf": [
+        "./js/format/protobuf.ts"
+      ],
+      "fino:format/toml": [
+        "./js/format/toml.ts"
+      ],
+      "fino:format/typescript": [
+        "./js/format/typescript.ts"
+      ],
+      "fino:format/xml": [
+        "./js/format/xml.ts"
+      ],
+      "fino:format/yaml": [
+        "./js/format/yaml.ts"
+      ],
+      "fino:jobs": [
+        "./js/jobs.ts"
+      ],
+      "fino:jsonrpc": [
+        "./js/jsonrpc.ts"
+      ],
+      "fino:load": [
+        "./js/load.ts"
+      ],
+      "fino:log": [
+        "./js/log.ts"
+      ],
+      "fino:ml/metrics": [
+        "./js/ml/metrics/index.ts"
+      ],
+      "fino:model/hub": [
+        "./js/model/hub.ts"
+      ],
+      "fino:module": [
+        "./js/module.ts"
+      ],
+      "fino:net/dns": [
+        "./js/net/dns.ts"
+      ],
+      "fino:net/http": [
+        "./js/net/http.ts"
+      ],
+      "fino:net/http/app": [
+        "./js/net/http/app.ts"
+      ],
+      "fino:net/http/client": [
+        "./js/net/http/client.ts"
+      ],
+      "fino:net/http/eventsource": [
+        "./js/globals/eventsource.ts"
+      ],
+      "fino:net/http/eventstream": [
+        "./js/net/http/eventstream.ts"
+      ],
+      "fino:net/http/server": [
+        "./js/net/http/server.ts"
+      ],
+      "fino:net/http/websocket": [
+        "./js/net/http/websocket.ts"
+      ],
+      "fino:net/http/webtransport": [
+        "./js/net/http/webtransport.ts"
+      ],
+      "fino:net/mdns": [
+        "./js/net/mdns.ts"
+      ],
+      "fino:net/quic": [
+        "./js/net/quic/index.ts"
+      ],
+      "fino:net/quic/availability": [
+        "./js/net/quic/availability.ts"
+      ],
+      "fino:net/quic/connection": [
+        "./js/net/quic/connection.ts"
+      ],
+      "fino:net/quic/endpoint": [
+        "./js/net/quic/endpoint.ts"
+      ],
+      "fino:net/quic/events": [
+        "./js/net/quic/events.ts"
+      ],
+      "fino:net/quic/listener": [
+        "./js/net/quic/listener.ts"
+      ],
+      "fino:net/quic/stream": [
+        "./js/net/quic/stream.ts"
+      ],
+      "fino:net/quic/types": [
+        "./js/net/quic/types.ts"
+      ],
+      "fino:net/socket": [
+        "./js/net/socket.ts"
+      ],
+      "fino:net/tls": [
+        "./js/net/tls.ts"
+      ],
+      "fino:opentelemetry": [
+        "./js/opentelemetry.ts"
+      ],
+      "fino:opentelemetry/logs": [
+        "./js/opentelemetry/logs.ts"
+      ],
+      "fino:opentelemetry/metrics": [
+        "./js/opentelemetry/metrics.ts"
+      ],
+      "fino:opentelemetry/sdk": [
+        "./js/opentelemetry/sdk.ts"
+      ],
+      "fino:opentelemetry/traces": [
+        "./js/opentelemetry/traces.ts"
+      ],
+      "fino:parsing/scanner": [
+        "./js/parsing/scanner.ts"
+      ],
+      "fino:process": [
+        "./js/process.ts"
+      ],
+      "fino:process/argv": [
+        "./js/process/argv.ts"
+      ],
+      "fino:realm": [
+        "./js/realm/index.ts"
+      ],
+      "fino:realm/messaging": [
+        "./js/realm/messaging.ts"
+      ],
+      "fino:realm/self": [
+        "./js/realm/self.ts"
+      ],
+      "fino:security": [
+        "./js/security/index.ts"
+      ],
+      "fino:security/cookie": [
+        "./js/security/cookie.ts"
+      ],
+      "fino:security/cors": [
+        "./js/security/cors.ts"
+      ],
+      "fino:security/headers": [
+        "./js/security/headers.ts"
+      ],
+      "fino:security/jwk": [
+        "./js/security/jwk.ts"
+      ],
+      "fino:security/jwt": [
+        "./js/security/jwt.ts"
+      ],
+      "fino:security/oauth": [
+        "./js/security/oauth.ts"
+      ],
+      "fino:security/password": [
+        "./js/security/password.ts"
+      ],
+      "fino:security/random": [
+        "./js/security/random.ts"
+      ],
+      "fino:security/token": [
+        "./js/security/token.ts"
+      ],
+      "fino:semver": [
+        "./js/semver.ts"
+      ],
+      "fino:signals": [
+        "./js/signals.ts"
+      ],
+      "fino:sim": [
+        "./js/sim.ts"
+      ],
+      "fino:storage": [
+        "./js/storage.ts"
+      ],
+      "fino:store": [
+        "./js/store.ts"
+      ],
+      "fino:stream": [
+        "./js/stream.ts"
+      ],
+      "fino:task": [
+        "./js/task.ts"
+      ],
+      "fino:task/durable": [
+        "./js/task/durable.ts"
+      ],
+      "fino:template": [
+        "./js/template.ts"
+      ],
+      "fino:test/assert": [
+        "./js/test/assert.ts"
+      ],
+      "fino:test/bench": [
+        "./js/test/bench.ts"
+      ],
+      "fino:test/mock": [
+        "./js/test/mock.ts"
+      ],
+      "fino:test/pty": [
+        "./js/test/pty.ts"
+      ],
+      "fino:test/sim": [
+        "./js/test/sim.ts"
+      ],
+      "fino:test/test": [
+        "./js/test/test.ts"
+      ],
+      "fino:text/tokenizer": [
+        "./js/text/tokenizer.ts"
+      ],
+      "fino:tty": [
+        "./js/tty.ts"
+      ],
+      "fino:tty/frame": [
+        "./js/tty/frame.ts"
+      ],
+      "fino:tty/inline": [
+        "./js/tty/inline.ts"
+      ],
+      "fino:tty/prompt": [
+        "./js/tty/prompt.ts"
+      ],
+      "fino:tty/style": [
+        "./js/tty/style.ts"
+      ],
+      "fino:tty/tui": [
+        "./js/tty/tui.ts"
+      ],
+      "fino:ui": [
+        "./js/ui.ts"
+      ],
+      "fino:ui/components": [
+        "./js/ui/components.ts"
+      ],
+      "fino:ui/components/html": [
+        "./js/ui/components/html.ts"
+      ],
+      "fino:ui/components/theme": [
+        "./js/ui/components/theme.ts"
+      ],
+      "fino:ui/html": [
+        "./js/ui/html.ts"
+      ],
+      "fino:ui/jsx-runtime": [
+        "./js/ui/jsx-runtime.ts"
+      ],
+      "fino:ui/portable": [
+        "./js/ui/portable.ts"
+      ],
+      "fino:ui/preview": [
+        "./js/ui/preview.ts"
+      ],
+      "fino:ui/realm": [
+        "./js/ui/realm.ts"
+      ],
+      "fino:ui/slides": [
+        "./js/ui/slides.ts"
+      ],
+      "fino:ui/web": [
+        "./js/ui/web.ts"
+      ],
+      "fino:ui/web/flow": [
+        "./js/ui/web/flow.ts"
+      ],
+      "fino:ui/web/state": [
+        "./js/ui/web/state.ts"
+      ],
+      "fino:uuid": [
+        "./js/uuid.ts"
+      ],
+      "fino:validate": [
+        "./js/validate.ts"
+      ],
+      "fino:webhooks": [
+        "./js/webhooks.ts"
+      ],
+      "fino:workflow": [
+        "./js/workflow.ts"
+      ],
+      "internal:abort": [
+        "./js/internal/abort.ts"
+      ],
+      "internal:ai/acp/client": [
+        "./js/ai/acp/client.ts"
+      ],
+      "internal:ai/acp/codec": [
+        "./js/ai/acp/codec.ts"
+      ],
+      "internal:ai/acp/schema": [
+        "./js/ai/acp/schema.ts"
+      ],
+      "internal:ai/acp/server": [
+        "./js/ai/acp/server.ts"
+      ],
+      "internal:ai/acp/storage": [
+        "./js/ai/acp/storage.ts"
+      ],
+      "internal:ai/acp/transport": [
+        "./js/ai/acp/transport.ts"
+      ],
+      "internal:ai/model/anthropic": [
+        "./js/ai/model/anthropic.ts"
+      ],
+      "internal:ai/model/local": [
+        "./js/ai/model/local.ts"
+      ],
+      "internal:ai/model/openai": [
+        "./js/ai/model/openai.ts"
+      ],
+      "internal:ai/runtime": [
+        "./js/ai/runtime-internal.ts"
+      ],
+      "internal:ai/shared": [
+        "./js/ai/shared.ts"
+      ],
+      "internal:bootstrap": [
+        "./js/internal/bootstrap.ts"
+      ],
+      "internal:bytes": [
+        "./js/internal/bytes.ts"
+      ],
+      "internal:cluster/client": [
+        "./js/internal/cluster/client.ts"
+      ],
+      "internal:cluster/protocol": [
+        "./js/internal/cluster/protocol.ts"
+      ],
+      "internal:cluster/registry": [
+        "./js/internal/cluster/registry.ts"
+      ],
+      "internal:cluster/seed": [
+        "./js/internal/cluster/seed.ts"
+      ],
+      "internal:cluster/transport": [
+        "./js/internal/cluster/transport.ts"
+      ],
+      "internal:cluster/webtransport-framing": [
+        "./js/internal/cluster/webtransport-framing.ts"
+      ],
+      "internal:cluster/webtransport-transport": [
+        "./js/internal/cluster/webtransport-transport.ts"
+      ],
+      "internal:commands/bench": [
+        "./js/commands/bench.ts"
+      ],
+      "internal:commands/coverage": [
+        "./js/commands/coverage.ts"
+      ],
+      "internal:commands/doc": [
+        "./js/commands/doc.ts"
+      ],
+      "internal:commands/fmt": [
+        "./js/commands/fmt.ts"
+      ],
+      "internal:commands/init": [
+        "./js/commands/init.ts"
+      ],
+      "internal:commands/install": [
+        "./js/commands/install.ts"
+      ],
+      "internal:commands/lint": [
+        "./js/commands/lint.ts"
+      ],
+      "internal:commands/load": [
+        "./js/commands/load.ts"
+      ],
+      "internal:commands/repl": [
+        "./js/commands/repl.ts"
+      ],
+      "internal:commands/root": [
+        "./js/commands/root.ts"
+      ],
+      "internal:commands/run": [
+        "./js/commands/run.ts"
+      ],
+      "internal:commands/task": [
+        "./js/commands/task.ts"
+      ],
+      "internal:commands/test": [
+        "./js/commands/test.ts"
+      ],
+      "internal:compress/brotli": [
+        "./js/internal/compress/brotli.ts"
+      ],
+      "internal:compress/common": [
+        "./js/internal/compress/common.ts"
+      ],
+      "internal:compress/lz4": [
+        "./js/internal/compress/lz4.ts"
+      ],
+      "internal:compress/snappy": [
+        "./js/internal/compress/snappy.ts"
+      ],
+      "internal:compress/zlib": [
+        "./js/internal/compress/zlib.ts"
+      ],
+      "internal:compress/zstd": [
+        "./js/internal/compress/zstd.ts"
+      ],
+      "internal:concurrent-task-channel": [
+        "./js/internal/concurrent-task-channel.ts"
+      ],
+      "internal:coverage": [
+        "./js/internal/coverage.ts"
+      ],
+      "internal:coverage/model": [
+        "./js/internal/coverage/model.ts"
+      ],
+      "internal:data/arrow/batch": [
+        "./js/data/arrow/batch.ts"
+      ],
+      "internal:data/arrow/errors": [
+        "./js/data/arrow/errors.ts"
+      ],
+      "internal:data/arrow/ipc/metadata": [
+        "./js/data/arrow/ipc/metadata.ts"
+      ],
+      "internal:data/arrow/ipc/reader": [
+        "./js/data/arrow/ipc/reader.ts"
+      ],
+      "internal:data/arrow/ipc/writer": [
+        "./js/data/arrow/ipc/writer.ts"
+      ],
+      "internal:data/arrow/schema": [
+        "./js/data/arrow/schema.ts"
+      ],
+      "internal:data/arrow/table": [
+        "./js/data/arrow/table.ts"
+      ],
+      "internal:data/arrow/type": [
+        "./js/data/arrow/type.ts"
+      ],
+      "internal:data/arrow/vector": [
+        "./js/data/arrow/vector.ts"
+      ],
+      "internal:data/parquet/column-reader": [
+        "./js/data/parquet/column-reader.ts"
+      ],
+      "internal:data/parquet/compression": [
+        "./js/data/parquet/compression.ts"
+      ],
+      "internal:data/parquet/convert": [
+        "./js/data/parquet/convert.ts"
+      ],
+      "internal:data/parquet/delta": [
+        "./js/data/parquet/delta.ts"
+      ],
+      "internal:data/parquet/encoding": [
+        "./js/data/parquet/encoding.ts"
+      ],
+      "internal:data/parquet/levels": [
+        "./js/data/parquet/levels.ts"
+      ],
+      "internal:data/parquet/metadata": [
+        "./js/data/parquet/metadata.ts"
+      ],
+      "internal:data/parquet/nested": [
+        "./js/data/parquet/nested.ts"
+      ],
+      "internal:data/parquet/reader": [
+        "./js/data/parquet/reader.ts"
+      ],
+      "internal:data/parquet/schema": [
+        "./js/data/parquet/schema.ts"
+      ],
+      "internal:data/parquet/types": [
+        "./js/data/parquet/types.ts"
+      ],
+      "internal:data/parquet/writer": [
+        "./js/data/parquet/writer.ts"
+      ],
+      "internal:database/postgres/protocol": [
+        "./js/internal/database/postgres/protocol.ts"
+      ],
+      "internal:database/postgres/scram": [
+        "./js/internal/database/postgres/scram.ts"
+      ],
+      "internal:database/sqlite/bindings": [
+        "./js/internal/database/sqlite/bindings.ts"
+      ],
+      "internal:database/sqlite/vfs": [
+        "./js/internal/database/sqlite/vfs.ts"
+      ],
+      "internal:duration": [
+        "./js/internal/duration.ts"
+      ],
+      "internal:encoding": [
+        "./js/internal/encoding.ts"
+      ],
+      "internal:file/bindings": [
+        "./js/internal/file/bindings.ts"
+      ],
+      "internal:file/confined": [
+        "./js/internal/file/confined.ts"
+      ],
+      "internal:file/constants": [
+        "./js/internal/file/constants.ts"
+      ],
+      "internal:file/entry": [
+        "./js/internal/file/entry.ts"
+      ],
+      "internal:file/glob": [
+        "./js/internal/file/glob.ts"
+      ],
+      "internal:file/handle": [
+        "./js/internal/file/handle.ts"
+      ],
+      "internal:file/provider": [
+        "./js/internal/file/provider.ts"
+      ],
+      "internal:file/stat": [
+        "./js/internal/file/stat.ts"
+      ],
+      "internal:file/watch-bindings": [
+        "./js/internal/file/watch-bindings.ts"
+      ],
+      "internal:fixtures/tsx-builtin": [
+        "./js/internal/fixtures/tsx-builtin.tsx"
+      ],
+      "internal:format/thrift": [
+        "./js/internal/format/thrift/index.ts"
+      ],
+      "internal:format/thrift/binary": [
+        "./js/internal/format/thrift/binary.ts"
+      ],
+      "internal:format/thrift/compact": [
+        "./js/internal/format/thrift/compact.ts"
+      ],
+      "internal:format/thrift/io": [
+        "./js/internal/format/thrift/io.ts"
+      ],
+      "internal:format/thrift/json": [
+        "./js/internal/format/thrift/json.ts"
+      ],
+      "internal:format/thrift/protocol": [
+        "./js/internal/format/thrift/protocol.ts"
+      ],
+      "internal:format/thrift/types": [
+        "./js/internal/format/thrift/types.ts"
+      ],
+      "internal:format/thrift/value": [
+        "./js/internal/format/thrift/value.ts"
+      ],
+      "internal:globals/abort": [
+        "./js/globals/abort.ts"
+      ],
+      "internal:globals/blob": [
+        "./js/globals/blob.ts"
+      ],
+      "internal:globals/broadcast-channel": [
+        "./js/globals/broadcast-channel.ts"
+      ],
+      "internal:globals/compression-streams": [
+        "./js/globals/compression-streams.ts"
+      ],
+      "internal:globals/console": [
+        "./js/globals/console.ts"
+      ],
+      "internal:globals/crypto": [
+        "./js/globals/crypto.ts"
+      ],
+      "internal:globals/encoding": [
+        "./js/globals/encoding.ts"
+      ],
+      "internal:globals/eventtarget": [
+        "./js/globals/eventtarget.ts"
+      ],
+      "internal:globals/fetch": [
+        "./js/globals/fetch.ts"
+      ],
+      "internal:globals/formdata": [
+        "./js/globals/formdata.ts"
+      ],
+      "internal:globals/global": [
+        "./js/globals/global.ts"
+      ],
+      "internal:globals/messaging": [
+        "./js/globals/messaging.ts"
+      ],
+      "internal:globals/time": [
+        "./js/globals/time.ts"
+      ],
+      "internal:globals/url": [
+        "./js/globals/url.ts"
+      ],
+      "internal:globals/urlpattern": [
+        "./js/globals/urlpattern.ts"
+      ],
+      "internal:globals/websocket": [
+        "./js/globals/websocket.ts"
+      ],
+      "internal:globals/webstreams": [
+        "./js/globals/webstreams.ts"
+      ],
+      "internal:globals/webtransport": [
+        "./js/globals/webtransport.ts"
+      ],
+      "internal:jobs/control": [
+        "./js/internal/jobs/control.ts"
+      ],
+      "internal:jobs/cron": [
+        "./js/internal/jobs/cron.ts"
+      ],
+      "internal:jobs/runner": [
+        "./js/internal/jobs/runner.ts"
+      ],
+      "internal:jobs/service": [
+        "./js/internal/jobs/service.ts"
+      ],
+      "internal:jobs/store": [
+        "./js/internal/jobs/store.ts"
+      ],
+      "internal:kernel/ir": [
+        "./js/internal/kernel/ir/index.ts"
+      ],
+      "internal:kernel/ir/builder": [
+        "./js/internal/kernel/ir/builder.ts"
+      ],
+      "internal:kernel/ir/types": [
+        "./js/internal/kernel/ir/types.ts"
+      ],
+      "internal:kernel/ir/typing": [
+        "./js/internal/kernel/ir/typing.ts"
+      ],
+      "internal:kernel/ir/validate": [
+        "./js/internal/kernel/ir/validate.ts"
+      ],
+      "internal:kernel/msl": [
+        "./js/internal/kernel/ir/lower/msl.ts"
+      ],
+      "internal:kernel/spirv": [
+        "./js/internal/kernel/ir/lower/spirv.ts"
+      ],
+      "internal:load": [
+        "./js/internal/load.ts"
+      ],
+      "internal:loader": [
+        "./js/internal/loader.ts"
+      ],
+      "internal:metal": [
+        "./js/internal/metal/memory.ts"
+      ],
+      "internal:metal/native": [
+        "./js/internal/metal/native.ts"
+      ],
+      "internal:ml/metrics/calibration": [
+        "./js/ml/metrics/calibration.ts"
+      ],
+      "internal:ml/metrics/classification": [
+        "./js/ml/metrics/classification.ts"
+      ],
+      "internal:ml/metrics/confusion": [
+        "./js/ml/metrics/confusion.ts"
+      ],
+      "internal:ml/metrics/ranking": [
+        "./js/ml/metrics/ranking.ts"
+      ],
+      "internal:ml/metrics/regression": [
+        "./js/ml/metrics/regression.ts"
+      ],
+      "internal:ml/metrics/shared": [
+        "./js/ml/metrics/shared.ts"
+      ],
+      "internal:ml/metrics/similarity": [
+        "./js/ml/metrics/similarity.ts"
+      ],
+      "internal:ml/metrics/streaming": [
+        "./js/ml/metrics/streaming.ts"
+      ],
+      "internal:model/hub/cache": [
+        "./js/internal/model/hub/cache.ts"
+      ],
+      "internal:model/hub/download": [
+        "./js/internal/model/hub/download.ts"
+      ],
+      "internal:model/hub/lockfile": [
+        "./js/internal/model/hub/lockfile.ts"
+      ],
+      "internal:net/dns-provider": [
+        "./js/internal/net/dns-provider.ts"
+      ],
+      "internal:net/dns-wire": [
+        "./js/internal/net/dns-wire.ts"
+      ],
+      "internal:net/dnssec": [
+        "./js/internal/net/dnssec.ts"
+      ],
+      "internal:net/http/driver": [
+        "./js/net/http/driver.ts"
+      ],
+      "internal:net/http/h1": [
+        "./js/net/http/h1.ts"
+      ],
+      "internal:net/http/h2": [
+        "./js/net/http/h2.ts"
+      ],
+      "internal:net/http/h2/bindings": [
+        "./js/internal/net/http/h2/bindings.ts"
+      ],
+      "internal:net/http/h2/client": [
+        "./js/internal/net/http/h2/client.ts"
+      ],
+      "internal:net/http/h2/server": [
+        "./js/internal/net/http/h2/server.ts"
+      ],
+      "internal:net/http/h2/session": [
+        "./js/internal/net/http/h2/session.ts"
+      ],
+      "internal:net/http/h3": [
+        "./js/net/http/h3.ts"
+      ],
+      "internal:net/http/h3/bindings": [
+        "./js/internal/net/http/h3/bindings.ts"
+      ],
+      "internal:net/http/h3/body-queue": [
+        "./js/internal/net/http/h3/body-queue.ts"
+      ],
+      "internal:net/http/h3/client": [
+        "./js/internal/net/http/h3/client.ts"
+      ],
+      "internal:net/http/h3/origin": [
+        "./js/internal/net/http/h3/origin.ts"
+      ],
+      "internal:net/http/h3/resolve": [
+        "./js/internal/net/http/h3/resolve.ts"
+      ],
+      "internal:net/http/h3/server": [
+        "./js/internal/net/http/h3/server.ts"
+      ],
+      "internal:net/http/h3/session": [
+        "./js/internal/net/http/h3/session.ts"
+      ],
+      "internal:net/http/h3/webtransport": [
+        "./js/internal/net/http/h3/webtransport.ts"
+      ],
+      "internal:net/http/pool": [
+        "./js/internal/net/http/pool.ts"
+      ],
+      "internal:net/http/session": [
+        "./js/net/http/session.ts"
+      ],
+      "internal:net/http/stream": [
+        "./js/internal/net/http/stream.ts"
+      ],
+      "internal:net/http/wire": [
+        "./js/net/http/index.ts"
+      ],
+      "internal:net/provider": [
+        "./js/internal/net/provider.ts"
+      ],
+      "internal:net/quic/connection": [
+        "./js/internal/net/quic/connection.ts"
+      ],
+      "internal:net/quic/core": [
+        "./js/internal/net/quic/core.ts"
+      ],
+      "internal:net/quic/endpoint": [
+        "./js/internal/net/quic/endpoint.ts"
+      ],
+      "internal:net/quic/listener": [
+        "./js/internal/net/quic/listener.ts"
+      ],
+      "internal:net/quic/ngtcp2/bindings": [
+        "./js/internal/net/quic/ngtcp2/bindings.ts"
+      ],
+      "internal:net/quic/ngtcp2/crypto": [
+        "./js/internal/net/quic/ngtcp2/crypto.ts"
+      ],
+      "internal:net/quic/ngtcp2/crypto-gnutls": [
+        "./js/internal/net/quic/ngtcp2/crypto-gnutls.ts"
+      ],
+      "internal:net/quic/ngtcp2/crypto-ossl": [
+        "./js/internal/net/quic/ngtcp2/crypto-ossl.ts"
+      ],
+      "internal:net/quic/stream": [
+        "./js/internal/net/quic/stream.ts"
+      ],
+      "internal:net/simulated-provider": [
+        "./js/internal/net/simulated-provider.ts"
+      ],
+      "internal:objc": [
+        "./js/internal/objc/index.ts"
+      ],
+      "internal:openssl": [
+        "./js/internal/openssl.ts"
+      ],
+      "internal:opentelemetry/bootstrap": [
+        "./js/internal/opentelemetry/bootstrap.ts"
+      ],
+      "internal:opentelemetry/common": [
+        "./js/internal/opentelemetry/common.ts"
+      ],
+      "internal:opentelemetry/core": [
+        "./js/internal/opentelemetry/core.ts"
+      ],
+      "internal:opentelemetry/exporters": [
+        "./js/internal/opentelemetry/exporters.ts"
+      ],
+      "internal:opentelemetry/instrumentations/_runtime-client": [
+        "./js/internal/opentelemetry/instrumentations/_runtime-client.ts"
+      ],
+      "internal:opentelemetry/instrumentations/dns": [
+        "./js/internal/opentelemetry/instrumentations/dns.ts"
+      ],
+      "internal:opentelemetry/instrumentations/fetch": [
+        "./js/internal/opentelemetry/instrumentations/fetch.ts"
+      ],
+      "internal:opentelemetry/instrumentations/http-server": [
+        "./js/internal/opentelemetry/instrumentations/http-server.ts"
+      ],
+      "internal:opentelemetry/instrumentations/index": [
+        "./js/internal/opentelemetry/instrumentations/index.ts"
+      ],
+      "internal:opentelemetry/instrumentations/jobs": [
+        "./js/internal/opentelemetry/instrumentations/jobs.ts"
+      ],
+      "internal:opentelemetry/instrumentations/socket": [
+        "./js/internal/opentelemetry/instrumentations/socket.ts"
+      ],
+      "internal:opentelemetry/instrumentations/tls": [
+        "./js/internal/opentelemetry/instrumentations/tls.ts"
+      ],
+      "internal:opentelemetry/instrumentations/trace-topic": [
+        "./js/internal/opentelemetry/instrumentations/trace-topic.ts"
+      ],
+      "internal:opentelemetry/logs": [
+        "./js/internal/opentelemetry/logs.ts"
+      ],
+      "internal:opentelemetry/metrics": [
+        "./js/internal/opentelemetry/metrics.ts"
+      ],
+      "internal:opentelemetry/sdk": [
+        "./js/internal/opentelemetry/sdk.ts"
+      ],
+      "internal:opentelemetry/traces": [
+        "./js/internal/opentelemetry/traces.ts"
+      ],
+      "internal:orchestrator": [
+        "./js/internal/orchestrator/index.ts"
+      ],
+      "internal:package_manager": [
+        "./js/internal/package_manager.ts"
+      ],
+      "internal:parent-rpc": [
+        "./js/internal/runtime/parent-rpc.ts"
+      ],
+      "internal:process/cwd": [
+        "./js/internal/process/cwd.ts"
+      ],
+      "internal:process/exit": [
+        "./js/internal/process/exit.ts"
+      ],
+      "internal:process/spawn": [
+        "./js/internal/process/spawn.ts"
+      ],
+      "internal:realm/envelope": [
+        "./js/internal/realm/envelope.ts"
+      ],
+      "internal:realm/transport-port": [
+        "./js/internal/realm/transport-port.ts"
+      ],
+      "internal:repl-handler": [
+        "./js/internal/repl/handler.ts"
+      ],
+      "internal:runtime/clock": [
+        "./js/internal/runtime/clock.ts"
+      ],
+      "internal:runtime/deterministic-effects": [
+        "./js/internal/runtime/deterministic-effects.ts"
+      ],
+      "internal:runtime/io_uring": [
+        "./js/internal/runtime/io_uring.ts"
+      ],
+      "internal:runtime/kqueue": [
+        "./js/internal/runtime/kqueue.ts"
+      ],
+      "internal:runtime/libc": [
+        "./js/internal/runtime/libc.ts"
+      ],
+      "internal:runtime/linux": [
+        "./js/internal/runtime/linux.ts"
+      ],
+      "internal:runtime/loop": [
+        "./js/internal/runtime/loop.ts"
+      ],
+      "internal:runtime/output-capture": [
+        "./js/internal/runtime/output-capture.ts"
+      ],
+      "internal:runtime/poll": [
+        "./js/internal/runtime/poll.ts"
+      ],
+      "internal:runtime/random": [
+        "./js/internal/runtime/random.ts"
+      ],
+      "internal:runtime/virtual-timers": [
+        "./js/internal/runtime/virtual-timers.ts"
+      ],
+      "internal:scheduler/bootstrap": [
+        "./js/internal/scheduler/bootstrap.ts"
+      ],
+      "internal:scheduler/reactor": [
+        "./js/internal/scheduler/reactor.ts"
+      ],
+      "internal:scheduler/readiness": [
+        "./js/internal/scheduler/readiness.ts"
+      ],
+      "internal:scheduler/readiness-analysis": [
+        "./js/internal/scheduler/readiness-analysis.ts"
+      ],
+      "internal:security/encoding": [
+        "./js/internal/security/encoding.ts"
+      ],
+      "internal:security/sandbox/cgroup": [
+        "./js/internal/security/sandbox/cgroup.ts"
+      ],
+      "internal:security/sandbox/ffi": [
+        "./js/internal/security/sandbox/ffi.ts"
+      ],
+      "internal:security/sandbox/frame": [
+        "./js/internal/security/sandbox/frame.ts"
+      ],
+      "internal:security/sandbox/landlock": [
+        "./js/internal/security/sandbox/landlock.ts"
+      ],
+      "internal:security/sandbox/launcher": [
+        "./js/internal/security/sandbox/launcher.ts"
+      ],
+      "internal:security/sandbox/plan": [
+        "./js/internal/security/sandbox/plan.ts"
+      ],
+      "internal:security/sandbox/realm": [
+        "./js/internal/security/sandbox/realm.ts"
+      ],
+      "internal:security/sandbox/report": [
+        "./js/internal/security/sandbox/report.ts"
+      ],
+      "internal:security/sandbox/rlimit": [
+        "./js/internal/security/sandbox/rlimit.ts"
+      ],
+      "internal:security/sandbox/seatbelt": [
+        "./js/internal/security/sandbox/seatbelt.ts"
+      ],
+      "internal:security/sandbox/seccomp": [
+        "./js/internal/security/sandbox/seccomp.ts"
+      ],
+      "internal:security/sandbox/spawn": [
+        "./js/internal/security/sandbox/spawn.ts"
+      ],
+      "internal:serial-executor": [
+        "./js/internal/serial-executor.ts"
+      ],
+      "internal:shutdown": [
+        "./js/internal/shutdown.ts"
+      ],
+      "internal:sim/faults": [
+        "./js/internal/sim/faults.ts"
+      ],
+      "internal:sim/file": [
+        "./js/internal/sim/file.ts"
+      ],
+      "internal:sim/guest": [
+        "./js/internal/sim/guest.ts"
+      ],
+      "internal:sim/journal": [
+        "./js/internal/sim/journal.ts"
+      ],
+      "internal:spirv": [
+        "./js/internal/spirv/index.ts"
+      ],
+      "internal:spirv/disasm": [
+        "./js/internal/spirv/disasm.ts"
+      ],
+      "internal:spirv/module": [
+        "./js/internal/spirv/module.ts"
+      ],
+      "internal:spirv/opcodes": [
+        "./js/internal/spirv/opcodes.ts"
+      ],
+      "internal:spirv/writer": [
+        "./js/internal/spirv/writer.ts"
+      ],
+      "internal:statistics": [
+        "./js/internal/statistics.ts"
+      ],
+      "internal:store/facade": [
+        "./js/internal/store/facade.ts"
+      ],
+      "internal:stream": [
+        "./js/internal/stream.ts"
+      ],
+      "internal:stream/text": [
+        "./js/internal/stream/text.ts"
+      ],
+      "internal:synthetic-direct": [
+        "./js/internal/runtime/synthetic-direct.ts"
+      ],
+      "internal:test-worker": [
+        "./js/internal/test-worker.ts"
+      ],
+      "internal:text/tokenizer/added-tokens": [
+        "./js/internal/text/tokenizer/added-tokens.ts"
+      ],
+      "internal:text/tokenizer/bytes": [
+        "./js/internal/text/tokenizer/bytes.ts"
+      ],
+      "internal:text/tokenizer/decoders": [
+        "./js/internal/text/tokenizer/decoders.ts"
+      ],
+      "internal:text/tokenizer/models": [
+        "./js/internal/text/tokenizer/models.ts"
+      ],
+      "internal:text/tokenizer/normalized": [
+        "./js/internal/text/tokenizer/normalized.ts"
+      ],
+      "internal:text/tokenizer/normalizers": [
+        "./js/internal/text/tokenizer/normalizers.ts"
+      ],
+      "internal:text/tokenizer/post-processors": [
+        "./js/internal/text/tokenizer/post-processors.ts"
+      ],
+      "internal:text/tokenizer/pre-tokenizers": [
+        "./js/internal/text/tokenizer/pre-tokenizers.ts"
+      ],
+      "internal:text/tokenizer/tiktoken": [
+        "./js/internal/text/tokenizer/tiktoken.ts"
+      ],
+      "internal:text/tokenizer/types": [
+        "./js/internal/text/tokenizer/types.ts"
+      ],
+      "internal:tooling/files": [
+        "./js/internal/tooling/files.ts"
+      ],
+      "internal:tooling/format": [
+        "./js/internal/tooling/format.ts"
+      ],
+      "internal:tooling/lint": [
+        "./js/internal/tooling/lint.ts"
+      ],
+      "internal:tooling/report": [
+        "./js/internal/tooling/report.ts"
+      ],
+      "internal:tty/bindings": [
+        "./js/internal/tty/bindings.ts"
+      ],
+      "internal:tty/events": [
+        "./js/internal/tty/events.ts"
+      ],
+      "internal:tty/host": [
+        "./js/internal/tty/host.ts"
+      ],
+      "internal:tty/layout": [
+        "./js/internal/tty/layout.ts"
+      ],
+      "internal:tty/lower": [
+        "./js/internal/tty/lower.ts"
+      ],
+      "internal:tty/vt": [
+        "./js/internal/tty/vt.ts"
+      ],
+      "internal:tty/width": [
+        "./js/internal/tty/width.ts"
+      ],
+      "internal:ui/components/charts": [
+        "./js/ui/components/charts.ts"
+      ],
+      "internal:ui/components/charts.html": [
+        "./js/ui/components/charts.html.ts"
+      ],
+      "internal:ui/components/charts.preview": [
+        "./js/ui/components/charts.preview.ts"
+      ],
+      "internal:ui/components/charts.tui": [
+        "./js/ui/components/charts.tui.ts"
+      ],
+      "internal:ui/components/color.tui": [
+        "./js/ui/components/color.tui.ts"
+      ],
+      "internal:ui/components/data": [
+        "./js/ui/components/data.ts"
+      ],
+      "internal:ui/components/data.html": [
+        "./js/ui/components/data.html.ts"
+      ],
+      "internal:ui/components/data.preview": [
+        "./js/ui/components/data.preview.ts"
+      ],
+      "internal:ui/components/data.tui": [
+        "./js/ui/components/data.tui.ts"
+      ],
+      "internal:ui/components/disclosure": [
+        "./js/ui/components/disclosure.ts"
+      ],
+      "internal:ui/components/disclosure.html": [
+        "./js/ui/components/disclosure.html.ts"
+      ],
+      "internal:ui/components/disclosure.preview": [
+        "./js/ui/components/disclosure.preview.ts"
+      ],
+      "internal:ui/components/disclosure.tui": [
+        "./js/ui/components/disclosure.tui.ts"
+      ],
+      "internal:ui/components/display": [
+        "./js/ui/components/display.ts"
+      ],
+      "internal:ui/components/display.html": [
+        "./js/ui/components/display.html.ts"
+      ],
+      "internal:ui/components/display.preview": [
+        "./js/ui/components/display.preview.ts"
+      ],
+      "internal:ui/components/display.tui": [
+        "./js/ui/components/display.tui.ts"
+      ],
+      "internal:ui/components/feedback": [
+        "./js/ui/components/feedback.ts"
+      ],
+      "internal:ui/components/feedback.html": [
+        "./js/ui/components/feedback.html.ts"
+      ],
+      "internal:ui/components/feedback.preview": [
+        "./js/ui/components/feedback.preview.ts"
+      ],
+      "internal:ui/components/feedback.tui": [
+        "./js/ui/components/feedback.tui.ts"
+      ],
+      "internal:ui/components/forms": [
+        "./js/ui/components/forms.ts"
+      ],
+      "internal:ui/components/forms.html": [
+        "./js/ui/components/forms.html.ts"
+      ],
+      "internal:ui/components/forms.preview": [
+        "./js/ui/components/forms.preview.ts"
+      ],
+      "internal:ui/components/forms.tui": [
+        "./js/ui/components/forms.tui.ts"
+      ],
+      "internal:ui/components/html-runtime": [
+        "./js/ui/components/html-runtime.ts"
+      ],
+      "internal:ui/components/icons": [
+        "./js/ui/components/icons.ts"
+      ],
+      "internal:ui/components/icons.html": [
+        "./js/ui/components/icons.html.ts"
+      ],
+      "internal:ui/components/icons.preview": [
+        "./js/ui/components/icons.preview.ts"
+      ],
+      "internal:ui/components/icons.tui": [
+        "./js/ui/components/icons.tui.ts"
+      ],
+      "internal:ui/components/interaction": [
+        "./js/ui/components/interaction.ts"
+      ],
+      "internal:ui/components/layout": [
+        "./js/ui/components/layout.ts"
+      ],
+      "internal:ui/components/layout.html": [
+        "./js/ui/components/layout.html.ts"
+      ],
+      "internal:ui/components/layout.preview": [
+        "./js/ui/components/layout.preview.ts"
+      ],
+      "internal:ui/components/layout.tui": [
+        "./js/ui/components/layout.tui.ts"
+      ],
+      "internal:ui/components/menu": [
+        "./js/ui/components/menu.ts"
+      ],
+      "internal:ui/components/menu.html": [
+        "./js/ui/components/menu.html.ts"
+      ],
+      "internal:ui/components/menu.preview": [
+        "./js/ui/components/menu.preview.ts"
+      ],
+      "internal:ui/components/menu.tui": [
+        "./js/ui/components/menu.tui.ts"
+      ],
+      "internal:ui/components/navigation": [
+        "./js/ui/components/navigation.ts"
+      ],
+      "internal:ui/components/navigation.html": [
+        "./js/ui/components/navigation.html.ts"
+      ],
+      "internal:ui/components/navigation.preview": [
+        "./js/ui/components/navigation.preview.ts"
+      ],
+      "internal:ui/components/navigation.tui": [
+        "./js/ui/components/navigation.tui.ts"
+      ],
+      "internal:ui/components/overlay": [
+        "./js/ui/components/overlay.ts"
+      ],
+      "internal:ui/components/overlay.html": [
+        "./js/ui/components/overlay.html.ts"
+      ],
+      "internal:ui/components/overlay.preview": [
+        "./js/ui/components/overlay.preview.ts"
+      ],
+      "internal:ui/components/overlay.tui": [
+        "./js/ui/components/overlay.tui.ts"
+      ],
+      "internal:ui/components/pickers": [
+        "./js/ui/components/pickers.ts"
+      ],
+      "internal:ui/components/pickers.html": [
+        "./js/ui/components/pickers.html.ts"
+      ],
+      "internal:ui/components/pickers.preview": [
+        "./js/ui/components/pickers.preview.ts"
+      ],
+      "internal:ui/components/pickers.tui": [
+        "./js/ui/components/pickers.tui.ts"
+      ],
+      "internal:ui/components/target": [
+        "./js/ui/components/target.ts"
+      ],
+      "internal:ui/components/text-edit": [
+        "./js/ui/components/text-edit.ts"
+      ],
+      "internal:ui/components/typography": [
+        "./js/ui/components/typography.ts"
+      ],
+      "internal:ui/components/typography.html": [
+        "./js/ui/components/typography.html.ts"
+      ],
+      "internal:ui/components/typography.preview": [
+        "./js/ui/components/typography.preview.ts"
+      ],
+      "internal:ui/components/typography.tui": [
+        "./js/ui/components/typography.tui.ts"
+      ],
+      "internal:ui/components/virtual": [
+        "./js/ui/components/virtual.ts"
+      ],
+      "internal:ui/components/virtual.html": [
+        "./js/ui/components/virtual.html.ts"
+      ],
+      "internal:ui/components/virtual.preview": [
+        "./js/ui/components/virtual.preview.ts"
+      ],
+      "internal:ui/components/virtual.tui": [
+        "./js/ui/components/virtual.tui.ts"
+      ],
+      "internal:ui/preview": [
+        "./js/internal/ui/preview.ts"
+      ],
+      "internal:ui/preview-html": [
+        "./js/internal/ui/preview-html.ts"
+      ],
+      "internal:ui/preview-tui": [
+        "./js/internal/ui/preview-tui.ts"
+      ],
+      "internal:ui/web/client": [
+        "./js/internal/ui/web/client.ts"
+      ],
+      "internal:value/equal": [
+        "./js/internal/value/equal.ts"
+      ]
+    }
+  }
+}

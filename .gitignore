@@ -3,3 +3,4 @@
 /node_modules
 /docs
 third_party/icu
+/tsc.log
