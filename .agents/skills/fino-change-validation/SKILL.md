@@ -27,8 +27,11 @@ Format each modified source path, review the diff, then lint the affected paths:
 ./target/debug/fino fmt <modified-paths>
 ./target/debug/fino fmt --check <modified-paths>
 ./target/debug/fino lint <modified-paths>
-npm run lint
+./node_modules/.bin/tsc --noEmit --pretty false -p . > tsc.log
+./target/debug/fino run scripts/check-typecheck.ts tsc.log
 ```
+
+The repository carries a type-error backlog recorded per file in `typecheck-baseline.json`. CI fails when any file gains errors; when your change removes errors, lower the baseline with `./target/debug/fino run scripts/check-typecheck.ts tsc.log --update` and commit it. Builtin specifier paths in `tsconfig.paths.json` are generated from `src/loader.rs`; after adding or moving a builtin registration, run `./target/debug/fino run scripts/sync-tsconfig-paths.ts`.
 
 Do not pass Markdown to `fino fmt` or format the whole repository as a substitute for reviewing changed files. `fino lint --fix` applies supported safe fixes but does not format.
 

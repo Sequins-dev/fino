@@ -117,7 +117,7 @@
  *
  * @example
  * ```ts no_run
- * import { Socket } from 'fino:socket';
+ * import { Socket } from 'fino:net/socket';
  *
  * const socket = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: 8080 });
  * const [reader, writer] = socket.split();

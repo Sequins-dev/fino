@@ -1103,27 +1103,6 @@ declare module 'internal:synthetic-install' {
   export function _uninstallSyntheticModule(specifier: string): void;
 }
 
-// Shorthand ambient declarations for fino: built-in modules that don't have
-// explicit tsconfig path mappings (e.g. fino:bench, fino:abort, fino:crypto…).
-// Shorthand form makes all exports `any`; modules with explicit paths override.
-declare module 'fino:abort';
-declare module 'fino:blob';
-declare module 'fino:console';
-declare module 'fino:context';
-declare module 'fino:crypto';
-declare module 'fino:dns';
-declare module 'fino:encoding';
-declare module 'fino:eventtarget';
-declare module 'fino:formdata';
-declare module 'fino:loop';
-declare module 'fino:path';
-declare module 'fino:process';
-declare module 'fino:socket';
-declare module 'fino:time';
-declare module 'fino:url';
-declare module 'fino:urlpattern';
-declare module 'fino:webstreams';
-
 declare global {
   interface ImportMeta {
     filename?: string;
