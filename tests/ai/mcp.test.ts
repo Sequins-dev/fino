@@ -1,9 +1,9 @@
 import { describe, it } from 'fino:test/test';
-import { MCPClient, mcpServer, mountMcp, sseTransport } from 'fino:ai/mcp';
+import { MCPClient, mcpServer, mountMcp, sseTransport, streamTransport } from 'fino:ai/mcp';
 import { JsonRpcService, JsonRpcServer, JsonRpcPeer } from 'fino:jsonrpc';
 import { agent } from 'fino:ai/agent';
 import { tool } from 'fino:ai/tool';
-import { task } from 'fino:task';
+import { task, type Task } from 'fino:task';
 import { App } from 'fino:net/http/app';
 import { parseEventStream } from 'fino:net/http/eventstream';
 import { ModelStreamImpl } from 'internal:ai/shared';
@@ -1561,5 +1561,138 @@ describe('fino:ai/mcp — MCPServer', () => {
     t.equal((await call(4, 'resources/list')).result.nextCursor, '2');
     t.equal((await call(5, 'resources/templates/list')).result.nextCursor, '2');
     t.equal((await call(6, 'prompts/list')).result.nextCursor, '2');
+  });
+});
+describe('fino:ai/mcp — streamTransport', () => {
+  const encoder = new TextEncoder();
+  async function* chunks(...parts: (string | Uint8Array)[]) {
+    for (const part of parts) yield typeof part === 'string' ? encoder.encode(part) : part;
+  }
+  function sink(delays: number[] = []) {
+    const written: string[] = [];
+    let flushes = 0;
+    let closed = false;
+    let call = 0;
+    return {
+      written,
+      get flushes() {
+        return flushes;
+      },
+      get closed() {
+        return closed;
+      },
+      output: {
+        async write(bytes: Uint8Array) {
+          const delay = delays[call++] ?? 0;
+          if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+          const text = new TextDecoder().decode(bytes);
+          if (text.includes('fail')) throw new Error('write failed');
+          written.push(text);
+        },
+        flush() {
+          flushes++;
+        },
+        close() {
+          closed = true;
+        },
+      },
+    };
+  }
+
+  it('serializes concurrent sends in call order and isolates failed writes', async (t) => {
+    const out = sink([20, 0, 5]);
+    const transport = streamTransport({ input: chunks(), output: out.output });
+    const sends = [transport.send('first'), transport.send('fail'), transport.send('third')];
+    const results = await Promise.allSettled(sends);
+    t.deepEqual(
+      results.map((r) => r.status),
+      ['fulfilled', 'rejected', 'fulfilled'],
+    );
+    t.deepEqual(out.written, ['first\n', 'third\n'], 'a slow first write still lands first');
+    t.equal(out.flushes, 2, 'each delivered message is flushed');
+  });
+
+  it('frames input lines across chunks and skips blank lines', async (t) => {
+    const transport = streamTransport({
+      input: chunks('{"a":', '1}\n\n  \n{"b"', ':2}\n{"c":3}'),
+      output: sink().output,
+    });
+    const received: string[] = [];
+    for await (const line of transport.receive()) received.push(line);
+    t.deepEqual(received, ['{"a":1}', '{"b":2}', '{"c":3}']);
+  });
+
+  it('rejects invalid UTF-8 instead of replacing it', async (t) => {
+    const transport = streamTransport({
+      input: chunks('{"a":1}\n', new Uint8Array([0x7b, 0xff, 0x7d, 0x0a])),
+      output: sink().output,
+    });
+    const received: string[] = [];
+    await t.rejects(async () => {
+      for await (const line of transport.receive()) received.push(line);
+    });
+    t.deepEqual(received, ['{"a":1}']);
+  });
+
+  it('closes the output by default or only the input when asked', async (t) => {
+    const out = sink([10]);
+    const byOutput = streamTransport({ input: chunks(), output: out.output });
+    const pending = byOutput.send('last');
+    await byOutput.close();
+    t.equal(out.closed, true);
+    await pending;
+    t.deepEqual(out.written, ['last\n'], 'close waits for pending sends');
+
+    let inputClosed = false;
+    const input = Object.assign(chunks(), {
+      close() {
+        inputClosed = true;
+      },
+    });
+    const kept = sink();
+    await streamTransport({ input, output: kept.output, close: 'input' }).close();
+    t.equal(inputClosed, true);
+    t.equal(kept.closed, false, 'a process does not close the stdout it does not own');
+  });
+
+  it('carries a full MCP session between a server and a client', async (t) => {
+    const clientToServer = new MessageQueue();
+    const serverToClient = new MessageQueue();
+    const bytes = async function* (queue: MessageQueue) {
+      for await (const message of queue) yield encoder.encode(message);
+    };
+    const writer = (queue: MessageQueue) => ({
+      write: (data: Uint8Array) => queue.push(new TextDecoder().decode(data)),
+      close: () => queue.close(),
+    });
+    const server = mcpServer({
+      name: 'stream',
+      tools: [
+        tool({
+          name: 'echo',
+          description: 'Echo',
+          parameters: { type: 'object', properties: { text: { type: 'string' } } },
+          execute: ({ text }: { text: string }) => `echo:${text}`,
+        }) as unknown as Task,
+      ],
+    });
+    const served = server.serve(
+      streamTransport({ input: bytes(clientToServer), output: writer(serverToClient) }),
+    );
+    const client = new MCPClient({
+      transport: streamTransport({ input: bytes(serverToClient), output: writer(clientToServer) }),
+    });
+    await client.connect();
+    const [echo] = await client.listTools();
+    const result = await echo!.invoke({ text: 'hi' }, {
+      signal: new AbortController().signal,
+      toolCallId: 'c',
+      step: 0,
+      runId: 'r',
+      messages: [],
+    } as never);
+    t.equal(result.content, 'echo:hi');
+    await client.close();
+    await served;
   });
 });

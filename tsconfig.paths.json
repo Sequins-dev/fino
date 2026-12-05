@@ -106,6 +106,9 @@
       "fino:commands/load": [
         "./js/commands/load.ts"
       ],
+      "fino:commands/mcp": [
+        "./js/commands/mcp.ts"
+      ],
       "fino:commands/preview": [
         "./js/commands/preview.ts"
       ],

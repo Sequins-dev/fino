@@ -76,7 +76,7 @@
   "js/internal/compress/common.ts": 1,
   "js/internal/compress/lz4.ts": 2,
   "js/internal/compress/zstd.ts": 2,
-  "js/internal/coverage.ts": 5,
+  "js/internal/coverage.ts": 4,
   "js/internal/coverage/model.ts": 4,
   "js/internal/database/postgres/scram.ts": 2,
   "js/internal/database/sqlite/bindings.ts": 2,

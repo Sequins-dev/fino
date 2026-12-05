@@ -279,6 +279,7 @@ export {
   mountMcp,
   sseTransport,
   stdioTransport,
+  streamTransport,
 } from 'fino:ai/mcp';
 export type {
   MCPClientOptions,
@@ -301,6 +302,8 @@ export type {
   McpListPage,
   McpListParams,
   StdioTransportOptions,
+  StreamTransportOptions,
+  TransportByteSink,
   HttpTransportOptions,
   SseTransportOptions,
   SseHttpRequest,
