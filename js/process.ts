@@ -533,6 +533,7 @@ export { args as argv };
  */
 export interface ProcessStats {
   pid: number;
+  /** Peak resident set size in bytes (`ru_maxrss`); it never decreases. */
   rssBytes: number;
   heapUsedBytes?: number;
   heapTotalBytes?: number;
@@ -624,7 +625,9 @@ function currentRssBytes(): number {
   const buf = new ArrayBuffer(256);
   const rc = Number(lib.symbols.getrusage(RUSAGE_SELF, buf));
   if (rc !== 0) return 1;
-  const maxrss = Number(new DataView(buf).getBigInt64(16, true));
+  // struct rusage opens with ru_utime and ru_stime, two 16-byte timevals on
+  // 64-bit Darwin and glibc, so ru_maxrss is at offset 32.
+  const maxrss = Number(new DataView(buf).getBigInt64(32, true));
   if (!Number.isFinite(maxrss) || maxrss <= 0) return 1;
   return isLinux ? maxrss * 1024 : maxrss;
 }
