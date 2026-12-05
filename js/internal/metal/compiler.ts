@@ -12,9 +12,10 @@
  *
  * @internal
  */
-import { dlopen, FfiCallback, FfiResource, Pointer } from 'fino:ffi';
+import { dlopen, FfiResource, Pointer } from 'fino:ffi';
 import { bindMessage, getClass, selector, retain, withAutoreleasePool } from 'internal:objc';
 import type { ObjectHandle } from 'internal:objc';
+import { awaitCompletion } from 'internal:objc/completion';
 import type { CompiledMetalPipeline } from './memory.ts';
 
 /** Create a Realm-local adapter; the runtime and framework must already be loaded. */
@@ -61,47 +62,20 @@ export function createCompiler() {
       return own(result);
     });
 
-  async function completion(start: (block: ObjectHandle) => void, inputs: ObjectHandle[]) {
-    let callback: InstanceType<typeof FfiCallback> | undefined;
-    let block: ReturnType<InstanceType<typeof FfiCallback>['block']> | undefined;
-    // A callback registration alone is not an event-loop liveness reference.
-    const keepAlive = setInterval(() => {}, 1_000);
-    try {
-      return await new Promise<InstanceType<typeof FfiResource>>((resolve, reject) => {
-        callback = new FfiCallback(
-          { parameters: ['pointer', 'pointer'], result: 'void' },
-          (result, error) => {
-            try {
-              withAutoreleasePool(() => {
-                if (result) resolve(own(retain(result)));
-                else {
-                  const description = error ? ptr(error, selector('localizedDescription')) : null;
-                  reject(
-                    new Error(
-                      `Metal compilation failed: ${description ? text(description) : 'no result'}`,
-                    ),
-                  );
-                }
-              });
-            } catch (error) {
-              reject(error);
-            }
-          },
+  // Completion handlers receive (result, NSError); results are retained before return.
+  const completion = (start: (block: ObjectHandle) => void, inputs: ObjectHandle[]) =>
+    awaitCompletion({
+      parameters: ['pointer', 'pointer'],
+      retain: inputs,
+      start,
+      settle: (result: ObjectHandle | null, error: ObjectHandle | null) => {
+        if (result) return own(retain(result));
+        const description = error ? ptr(error, selector('localizedDescription')) : null;
+        throw new Error(
+          `Metal compilation failed: ${description ? text(description) : 'no result'}`,
         );
-        block = callback.block(
-          inputs.map((pointer) => ({
-            pointer: retain(pointer),
-            release: objc.pointers.objc_release,
-          })),
-        );
-        withAutoreleasePool(() => start(block!.pointer));
-      });
-    } finally {
-      clearInterval(keepAlive);
-      callback?.close();
-      block?.close();
-    }
-  }
+      },
+    });
 
   return async (
     device: ObjectHandle,

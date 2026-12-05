@@ -903,6 +903,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:metal/native", "internal/metal/native"),
     source_builtin!("internal:metal", "internal/metal/memory"),
     source_builtin!("internal:objc", "internal/objc/index"),
+    source_builtin!("internal:objc/completion", "internal/objc/completion"),
+    source_builtin!("internal:metal/submit", "internal/metal/submit"),
     source_builtin!("internal:kernel/msl", "internal/kernel/ir/lower/msl"),
     source_builtin!("internal:kernel/spirv", "internal/kernel/ir/lower/spirv"),
     source_builtin!("internal:kernel/ir", "internal/kernel/ir/index"),

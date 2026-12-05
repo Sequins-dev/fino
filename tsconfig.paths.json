@@ -835,6 +835,9 @@
       "internal:metal/native": [
         "./js/internal/metal/native.ts"
       ],
+      "internal:metal/submit": [
+        "./js/internal/metal/submit.ts"
+      ],
       "internal:ml/metrics/calibration": [
         "./js/ml/metrics/calibration.ts"
       ],
@@ -972,6 +975,9 @@
       ],
       "internal:objc": [
         "./js/internal/objc/index.ts"
+      ],
+      "internal:objc/completion": [
+        "./js/internal/objc/completion.ts"
       ],
       "internal:openssl": [
         "./js/internal/openssl.ts"
