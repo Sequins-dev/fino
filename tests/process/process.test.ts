@@ -69,6 +69,10 @@ describe('Platform info', () => {
     const stats = processStats();
     t.equal(stats.pid, pid, 'stats use current pid');
     t.ok(stats.rssBytes > 0, 'rss is positive');
+    // A running V8 process holds tens of MiB; this would fail if rssBytes read
+    // a neighbouring rusage field such as ru_stime.tv_sec (seconds, often 0).
+    t.ok(stats.rssBytes >= 16 * 1024 * 1024, `rss is a byte count (${stats.rssBytes})`);
+    t.ok(stats.rssBytes < 1024 ** 4, 'rss is below 1 TiB');
     t.ok(stats.timestamp > 0, 'timestamp is set');
     t.ok(stats.eventLoopLagMs >= 0, 'event loop lag is non-negative');
     const sig = processStatsSignal(5);
