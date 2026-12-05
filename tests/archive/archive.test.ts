@@ -388,6 +388,55 @@ describe('fino:archive', () => {
       'victim file was NOT modified (symlink was unlinked)',
     );
   });
+  it('refuses to write through a symlinked directory inside the destination', async (t) => {
+    const archivePath = TEST_DIR + '/dir-link.zip';
+    const outputDir = TEST_DIR + '/dir-link-out';
+    const outside = TEST_DIR + '/dir-link-outside';
+    await fs.mkdir(outputDir);
+    await fs.mkdir(outside);
+    const archive = await createArchive(archivePath);
+    await archive.write('sub/escaped.txt', 'written through a link');
+    await archive.close();
+    await fs.symlink(outside, outputDir + '/sub');
+    await t.rejects(
+      () => extractArchive(archivePath, outputDir),
+      /symbolic link or not a directory/,
+      'a symlinked parent directory is rejected',
+    );
+    t.equal(await exists(fs, outside + '/escaped.txt'), false, 'nothing was written outside');
+  });
+  it('refuses symlinks at any depth and for directory entries', async (t) => {
+    const archivePath = TEST_DIR + '/deep-link.tar';
+    const outputDir = TEST_DIR + '/deep-link-out';
+    const outside = TEST_DIR + '/deep-link-outside';
+    await fs.mkdir(outputDir);
+    await fs.mkdir(outputDir + '/a');
+    await fs.mkdir(outside);
+    const archive = await createArchive(archivePath);
+    await archive.write('a/b/c/', new Uint8Array(), { kind: 'directory' });
+    await archive.close();
+    await fs.symlink(outside, outputDir + '/a/b');
+    await t.rejects(
+      () => extractArchive(archivePath, outputDir),
+      /symbolic link or not a directory/,
+      'a nested symlinked directory is rejected for directory entries',
+    );
+    t.equal(await exists(fs, outside + '/c'), false, 'no directory was created outside');
+  });
+  it('rejects an output path whose parent is a regular file', async (t) => {
+    const archivePath = TEST_DIR + '/file-parent.zip';
+    const outputDir = TEST_DIR + '/file-parent-out';
+    await fs.mkdir(outputDir);
+    await fs.writeFile(outputDir + '/plain', encodeUtf8('not a directory'));
+    const archive = await createArchive(archivePath);
+    await archive.write('plain/child.txt', 'x');
+    await archive.close();
+    await t.rejects(
+      () => extractArchive(archivePath, outputDir),
+      /symbolic link or not a directory/,
+      'a regular file cannot be used as a directory',
+    );
+  });
   it('rejects traversal entries during extract', async (t) => {
     const archivePath = TEST_DIR + '/unsafe.zip';
     const outputDir = TEST_DIR + '/unsafe-out';
