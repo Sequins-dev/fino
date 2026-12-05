@@ -51,14 +51,14 @@
  * });
  * ```
  */
-import { tool, type Tool, type ToolOptions, type ToolResult } from 'fino:ai/tool';
+import type { Tool } from 'fino:ai/tool';
 import type { SandboxFilesystemGrant } from 'fino:ai/sandbox';
 import { v } from 'fino:validate';
 import { DiskFileSystem, Glob } from 'fino:file';
 import { dirname, isAbsolute, join, relative, resolve } from 'fino:file/path';
 import { env, os, Process, SIGKILL, type ProcessSandboxOptions } from 'fino:process';
 import { FilesystemGrant } from 'internal:ai/filesystem-grant';
-import type { SchemaLike } from 'internal:ai/shared';
+import { defineTool } from 'internal:ai/define-tool';
 
 /**
  * Options shared by every workspace tool.
@@ -172,20 +172,6 @@ function workspace(opts: WorkspaceToolOptions): Workspace {
   };
 }
 
-/**
- * Build a tool with typed arguments. `fino:validate` object builders do not
- * carry their inferred type yet, so the schema and tool type are erased here,
- * in one place, instead of at every definition.
- */
-function define<Args>(
-  options: Omit<ToolOptions<Args, ToolResult>, 'parameters'> & { parameters: object },
-): Tool {
-  return tool({
-    ...options,
-    parameters: options.parameters as SchemaLike<Args>,
-  }) as unknown as Tool;
-}
-
 function failure(content: string) {
   return { content, isError: true as const };
 }
@@ -242,7 +228,7 @@ async function writablePath(ws: Workspace, path: string): Promise<string | { err
  */
 export function listFilesTool(opts: WorkspaceToolOptions): Tool {
   const ws = workspace(opts);
-  return define({
+  return defineTool({
     name: 'list_files',
     description:
       'List files matching a glob pattern relative to the project root, e.g. "js/**/*.ts". ' +
@@ -289,7 +275,7 @@ export function listFilesTool(opts: WorkspaceToolOptions): Tool {
  */
 export function readFileTool(opts: WorkspaceToolOptions): Tool {
   const ws = workspace(opts);
-  return define({
+  return defineTool({
     name: 'read_file',
     description:
       'Read a text file with line numbers. Use offset/limit to page through large files. Read-only.',
@@ -370,7 +356,7 @@ async function* walkFiles(dir: string, signal: AbortSignal): AsyncGenerator<stri
  */
 export function searchFilesTool(opts: WorkspaceToolOptions): Tool {
   const ws = workspace(opts);
-  return define({
+  return defineTool({
     name: 'search_files',
     description:
       'Search files line by line with a regular expression, like grep. Skips .git, ' +
@@ -470,7 +456,7 @@ async function makeDirectories(dir: string): Promise<void> {
  */
 export function writeFileTool(opts: WorkspaceToolOptions): Tool {
   const ws = workspace(opts);
-  return define({
+  return defineTool({
     name: 'write_file',
     description:
       'Create or overwrite one file with the given content, creating parent directories as ' +
@@ -511,7 +497,7 @@ export function writeFileTool(opts: WorkspaceToolOptions): Tool {
  */
 export function editFileTool(opts: WorkspaceToolOptions): Tool {
   const ws = workspace(opts);
-  return define({
+  return defineTool({
     name: 'edit_file',
     description:
       'Replace text in one file. oldText must match exactly once unless replaceAll is set; ' +
@@ -685,7 +671,7 @@ export function shellTool(opts: ShellToolOptions): Tool {
   if (!Number.isSafeInteger(maxTimeoutMs) || maxTimeoutMs < 1) {
     throw new RangeError('maxTimeoutMs must be a positive integer');
   }
-  return define({
+  return defineTool({
     name: 'shell',
     description:
       'Run a shell command from the project root and return its exit code, stdout, and ' +

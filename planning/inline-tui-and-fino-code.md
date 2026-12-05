@@ -146,6 +146,14 @@ rebuilt on what `main` already has:
   `awaiting_review` state before the parent finalizes. Replace its
   `subagents:<poolId>` metadata with records committed alongside the child
   runs, so restore reads the same state `Session.resumeSuspended()` does.
+  Landed as `fino:ai/subagents`: one record per child (spec, name, thread,
+  a report and a close marker each keyed to the run they belong to), with
+  status derived from the child thread's head run. `SubagentPool.open()`
+  re-drives `running` checkpoints and restarts children that never reached
+  one. Not carried over: mid-run steering (`send()` to a working child is
+  refused) and per-child agent event fan-out, neither of which `Session`
+  has. Building it exposed a session bug — a thread whose first step failed
+  pointed its head at a revision that was never written — fixed alongside.
 - **`fino mcp`** becomes a thin command over the existing `mcpServer()` and
   `stdioTransport()` mounting the tool set, not a second server.
 - **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main

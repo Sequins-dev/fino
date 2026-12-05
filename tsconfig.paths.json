@@ -55,6 +55,9 @@
       "fino:ai/skill": [
         "./js/ai/skill.ts"
       ],
+      "fino:ai/subagents": [
+        "./js/ai/subagents.ts"
+      ],
       "fino:ai/threads": [
         "./js/ai/threads.ts"
       ],
@@ -492,6 +495,9 @@
       ],
       "internal:ai/acp/transport": [
         "./js/ai/acp/transport.ts"
+      ],
+      "internal:ai/define-tool": [
+        "./js/ai/define-tool.ts"
       ],
       "internal:ai/filesystem-grant": [
         "./js/ai/filesystem-grant.ts"
