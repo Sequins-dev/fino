@@ -580,10 +580,11 @@ async function runParallelTests(
   options: Parameters<typeof runTestFile>[1],
   signal: AbortSignal,
   ordered: boolean,
+  sink?: (line: string) => void,
 ): Promise<void> {
   const started = performance.now();
   const capture = captureProcessOutput();
-  const write = capture.writeStdoutLine;
+  const write = sink ?? capture.writeStdoutLine;
   let traceReported = false;
   const reportReadinessTrace = (context: string): void => {
     if (traceReported) return;
@@ -940,14 +941,16 @@ async function expandArg(arg: string): Promise<string[]> {
  * `coverage/coverage.json`; use the unambiguous inline form
  * `--coverage=<path>` for another artifact location.
  *
- * Output is TAP text by default. When invoked with a `json` writer (for
- * example `fino test --json ...`) the command instead emits a single JSON
- * object describing the run: the raw inputs, the imported files, the
- * effective options, and the runner's output.
+ * Output is TAP text streamed to stdout by default. When invoked with a `json`
+ * writer (for example `fino test --json ...`) the TAP report is collected
+ * instead, so stdout carries exactly one JSON object describing the run: the
+ * raw inputs, the imported files, the effective options, `ok`, and the
+ * complete TAP report as `output`.
  *
  * Throws if no files are supplied, if expansion matches no files, or if
- * `--show-output` is given an unrecognized value. Test failures do not throw
- * here — they are reported through the runner's TAP output and exit code.
+ * `--show-output` is given an unrecognized value. A failing run also throws,
+ * so the CLI exits nonzero; in JSON mode the result object is written first,
+ * with `ok: false`, so callers still receive the failure details.
  *
  * ```ts no_run
  * import test from 'fino:commands/test';
@@ -1118,17 +1121,22 @@ const command = new Task({
     // A failing run throws, and the leak check has to happen anyway: a test
     // that both fails and leaks would otherwise print its failure and then
     // hang forever on the leaked handle, since nothing after this point runs.
+    // In JSON mode stdout belongs to the single result object, so the TAP
+    // report is collected here and returned as `output` instead of printed.
+    const json = ctx.writer.mode === 'json';
+    const lines: string[] = [];
+    const sink = json ? (line: string) => void lines.push(line) : undefined;
     let runFailure: unknown;
     try {
       if (parallel) {
-        output = await runParallelTests(parallelFiles, runOptions, ctx.signal, ordered);
+        output = await runParallelTests(parallelFiles, runOptions, ctx.signal, ordered, sink);
       } else {
         const importDeadline = workerResultDeadlineMs(runOptions);
         for (const file of importFiles) {
           await importWithin(normalizeModuleSpecifier(file), file, importDeadline);
         }
         const { run } = await import('fino:test/test');
-        output = await run(runOptions);
+        output = await run(sink ? { ...runOptions, write: sink } : runOptions);
       }
     } catch (error) {
       runFailure = error;
@@ -1141,11 +1149,10 @@ const command = new Task({
       if (runFailure !== undefined) console.log(`# ${errorText(runFailure)}`);
       processExit(1);
     }
-    if (runFailure !== undefined) throw runFailure;
-    if (ctx.writer.mode === 'json') {
+    if (json) {
       const result = {
         command: 'test',
-        ok: true,
+        ok: runFailure === undefined,
         files: testFiles.map(String),
         imported: importFiles,
         filter,
@@ -1155,11 +1162,15 @@ const command = new Task({
         parallel,
         ordered,
         coverage: coveragePath,
-        output,
+        output: lines.join('\n'),
       };
+      // Write the result before failing, so callers see the report and the CLI
+      // still exits nonzero.
       await ctx.writer.writeJson(result);
+      if (runFailure !== undefined) throw runFailure;
       return result;
     }
+    if (runFailure !== undefined) throw runFailure;
     return output;
   },
   cli: {

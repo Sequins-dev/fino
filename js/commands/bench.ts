@@ -82,10 +82,10 @@ async function expandArg(arg: string): Promise<string[]> {
  * benchmark groups whose full path contains the filter text are run.
  *
  * Throws when no files are supplied or when expansion finds no benchmark
- * files. In JSON output mode the command writes a summary object recording
- * the requested files, the modules actually imported, and the active filter;
- * the measurements themselves are always printed by the runner rather than
- * returned.
+ * files. In text mode measurements stream to stdout as they are taken. In
+ * JSON output mode they are collected instead, so stdout carries exactly one
+ * summary object recording the requested files, the modules actually
+ * imported, the active filter, and the complete report as `output`.
  *
  * ```ts no_run
  * import bench from 'fino:commands/bench';
@@ -126,8 +126,14 @@ const command = new Task({
       );
     }
     const { run } = await import('fino:bench');
-    const output = await (filter === undefined ? run({}) : run({ filter }));
-    if (ctx.writer.mode === 'json') {
+    // In JSON mode stdout belongs to the single result object, so the report is
+    // collected and returned as `output` instead of printed.
+    const json = ctx.writer.mode === 'json';
+    const lines: string[] = [];
+    const write = json ? (line: string) => void lines.push(line) : undefined;
+    await run({ ...(filter === undefined ? {} : { filter }), ...(write ? { write } : {}) });
+    const output = json ? lines.join('\n') : undefined;
+    if (json) {
       const result = {
         command: 'bench',
         ok: true,
