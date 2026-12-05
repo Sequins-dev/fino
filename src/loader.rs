@@ -992,6 +992,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:ai/gateway", "ai/gateway"),
     source_builtin!("fino:ai/sandbox", "ai/sandbox"),
     source_builtin!("fino:ai/tools", "ai/tools"),
+    source_builtin!("fino:ai/threads", "ai/threads"),
     source_builtin!("fino:ai/cache", "ai/cache"),
     source_builtin!("fino:ai/agent", "ai/agent"),
     source_builtin!("fino:ai/memory", "ai/memory"),

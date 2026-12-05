@@ -201,6 +201,15 @@ export interface ThreadState {
    */
   historyRevisionId?: string;
   /**
+   * Run whose checkpoint last committed this head, written in the same atomic
+   * commit as the run itself. Absent when the head was committed without a
+   * run, such as through `commitConversationThread()`. Several runs can point
+   * at one history revision — a run that fails before appending anything
+   * shares its predecessor's — so this, not a revision match, identifies the
+   * thread's latest run.
+   */
+  runId?: string;
+  /**
    * Creation time in milliseconds since the epoch.
    */
   createdAt: number;
@@ -1460,6 +1469,7 @@ export class Session {
       createdAt: thread?.createdAt ?? now,
       updatedAt: now,
       historyRevisionId: history.revisionId,
+      runId: state.runId,
     };
     const nextState = {
       ...state,
