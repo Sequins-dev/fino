@@ -114,6 +114,37 @@ describe('flatbuffers strings and vectors', () => {
     );
   });
 });
+describe('flatbuffers buffer growth', () => {
+  it('grows the buffer when a table vtable does not fit', (t) => {
+    // Each small table plus its (deduplicated) vtable reference consumes the
+    // buffer front; enough of them force endTable() to grow mid-vtable.
+    for (const initialSize of [1, 16, 1024]) {
+      const b = new Builder(initialSize);
+      const children: number[] = [];
+      const count = 1000;
+      for (let i = 0; i < count; i++) {
+        b.startTable(2);
+        b.addFieldInt32(0, i, -1);
+        b.addFieldInt32(1, i * 2, -1);
+        children.push(b.endTable());
+      }
+      b.startVector(4, count, 4);
+      for (let i = count - 1; i >= 0; i--) b.addOffset(children[i]!);
+      const vector = b.endVector();
+      b.startTable(1);
+      b.addFieldOffset(0, vector);
+      b.finish(b.endTable());
+      const items = FlatBuffer.from(b.bytes()).rootTable().vector(0)!;
+      t.equal(items.length, count, `initial size ${initialSize}: element count`);
+      let mismatches = 0;
+      for (let i = 0; i < count; i++) {
+        const child = items.table(i);
+        if (child.i32(0, -1) !== i || child.i32(1, -1) !== i * 2) mismatches++;
+      }
+      t.equal(mismatches, 0, `initial size ${initialSize}: every table round-trips`);
+    }
+  });
+});
 describe('flatbuffers nested tables and vtable dedup', () => {
   it('round-trips nested tables', (t) => {
     const b = new Builder();

@@ -7,7 +7,7 @@
  * to avoid network I/O. A synthetic DNS A-record response is constructed for
  * the parsing benchmarks.
  */
-import { _encodeName, _buildQuery, _parseResponse, RECORD_TYPES } from 'fino:net/dns';
+import { _encodeName, _buildQuery, _parseResponse, RECORD_TYPES } from 'internal:net/dns-wire';
 import { validateSignedResponse } from '../../js/internal/net/dnssec.ts';
 import { bench } from 'fino:bench';
 // ---------------------------------------------------------------------------

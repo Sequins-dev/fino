@@ -27,8 +27,8 @@ const UNICODE_XML = `<root>${[
   '<item lang="el">Ελληνικά κείμενα</item>',
   '<item lang="ar">نص عربي</item>',
 ]
-  .repeat(50)
-  .join('')}</root>`;
+  .join('')
+  .repeat(50)}</root>`;
 const enc = new TextEncoder();
 const LARGE_BYTES = enc.encode(LARGE_XML);
 bench('parse by size', (b) => {

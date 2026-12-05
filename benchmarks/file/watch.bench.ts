@@ -9,6 +9,7 @@ import { DiskFileSystem } from 'fino:file';
 const ROOT = '/tmp/fino-watch-bench-' + Math.floor(Math.random() * 1e6);
 const MISSING_PATH = ROOT + '/missing.txt';
 const fs = new DiskFileSystem();
+const CHANGED = new TextEncoder().encode('changed');
 let eventCounter = 0;
 try {
   await fs.mkdir(ROOT);
@@ -34,10 +35,10 @@ bench('file/watch', (b) => {
       watcher.watch(MISSING_PATH);
     } catch {}
   });
-  b.measure('watch missing path + close', () => {
+  b.measure('watch missing path + close', async () => {
     const watcher = new Watcher();
     try {
-      watcher.watch(MISSING_PATH);
+      await watcher.watch(MISSING_PATH);
     } catch {
     } finally {
       watcher.close();
@@ -47,9 +48,9 @@ bench('file/watch', (b) => {
     const watcher = new Watcher();
     const file = `${ROOT}/event-${eventCounter++}.txt`;
     try {
-      watcher.watch(ROOT);
+      await watcher.watch(ROOT);
       const next = watcher[Symbol.asyncIterator]().next();
-      await fs.writeFile(file, 'changed');
+      await fs.writeFile(file, CHANGED);
       const event = await Promise.race([next, timeout(1e3)]);
       if (event.done === true) throw new Error('watch closed before event delivery');
     } finally {
