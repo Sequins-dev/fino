@@ -51,8 +51,11 @@
  * ## Safety model
  *
  * Extraction rejects absolute paths and parent-directory escapes before writing
- * to disk, removes pre-existing symlinks at output paths, and ignores tar
- * hardlink/symlink entries. ZIP and tar parsing also enforce a maximum
+ * to disk and ignores tar hardlink/symlink entries. Every path beneath the
+ * destination is resolved from the destination directory without following
+ * symbolic links: an existing link at a directory position is an error, and a
+ * link at an output file position is replaced by a regular file rather than
+ * followed, so nothing is written outside the destination. ZIP and tar parsing also enforce a maximum
  * decompressed entry size to reduce zip-bomb style expansion risks. Archives
  * are still untrusted input: callers should extract into a dedicated directory
  * and apply their own file-count, total-size, and business-policy limits.
@@ -86,6 +89,7 @@
  *   - gzip file format: https://www.rfc-editor.org/rfc/rfc1952
  */
 import { DiskFileSystem } from './file/fs.ts';
+import { ConfinedDirectory } from './internal/file/confined.ts';
 import { compress, decompress } from 'fino:compress';
 const fs = new DiskFileSystem();
 const textEncoder = new TextEncoder();
@@ -1357,8 +1361,9 @@ export class Archive {
    * Extract all entries to `destination`.
    *
    * Extraction rejects absolute archive paths and parent-directory escapes,
-   * removes pre-existing symlinks at output file paths, creates directories as
-   * needed, and counts only file entries in the result. Existing regular files
+   * never follows symbolic links beneath `destination` (a link where a
+   * directory is needed throws; a link at an output file is replaced), creates
+   * directories as needed, and counts only file entries in the result. Existing regular files
    * are overwritten. `ArchiveExtractOptions.maxEntries` and `maxTotalBytes` add
    * opt-in policy limits; exceeding either throws mid-extraction. Whenever
    * extraction throws, previously written files remain on disk.
@@ -1375,6 +1380,10 @@ export class Archive {
   async extract(destination: string, options: ArchiveExtractOptions = {}): Promise<ExtractResult> {
     this.#assertOpen();
     await ensureHostDir(destination);
+    // Every path below the destination is resolved from its descriptor without
+    // following symbolic links, so a link already inside the destination (or
+    // swapped in mid-extraction) cannot redirect a write outside it.
+    using root = ConfinedDirectory.open(destination);
     let extracted = 0;
     let totalBytes = 0;
     for (const name of this.#entryNames()) {
@@ -1382,9 +1391,8 @@ export class Archive {
       if (isUnsafeExtractPath(entry.name)) {
         throw new Error(`Unsafe archive path '${entry.name}'`);
       }
-      const outputPath = `${destination}/${entry.name}`;
       if (entry.kind === 'directory') {
-        await ensureHostDir(outputPath);
+        root.ensureDirectory(entry.name);
         continue;
       }
       if (options.maxEntries !== undefined && extracted + 1 > options.maxEntries) {
@@ -1401,14 +1409,7 @@ export class Archive {
           `Archive extraction byte limit exceeded: maxTotalBytes=${options.maxTotalBytes}`,
         );
       }
-      await ensureHostDir(hostDirname(outputPath));
-      // Guard against a pre-placed symlink at outputPath pointing outside the
-      // destination directory. Use lstat (not stat) to detect the symlink itself.
-      try {
-        const st = await fs.lstat(outputPath);
-        if (st.isSymlink()) await fs.unlink(outputPath);
-      } catch (_) {}
-      await fs.writeFile(outputPath, data);
+      await root.writeFile(entry.name, data);
       extracted++;
       totalBytes += data.byteLength;
     }

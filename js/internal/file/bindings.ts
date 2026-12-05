@@ -112,6 +112,7 @@ const _ERRNO_CODES: Record<number, string> = {
         36: 'EINPROGRESS',
         37: 'EALREADY',
         38: 'ENOTSOCK',
+        62: 'ELOOP',
         60: 'ETIMEDOUT',
         61: 'ECONNREFUSED',
         63: 'ECONNRESET',
@@ -124,6 +125,7 @@ const _ERRNO_CODES: Record<number, string> = {
         37: 'ENOLCK',
         38: 'ENOSYS',
         39: 'ENOTEMPTY',
+        40: 'ELOOP',
         98: 'EADDRINUSE',
         99: 'EADDRNOTAVAIL',
         110: 'ETIMEDOUT',
@@ -314,6 +316,20 @@ export const lib = dlopen(LIBC, {
     parameters: ['buffer', 'i32'],
     result: 'i32',
   },
+  // Directory-relative calls; openat's mode is variadic after three fixed arguments.
+  openat: {
+    parameters: ['i32', 'buffer', 'i32', 'u32'],
+    result: 'i32',
+    variadic: 3,
+  },
+  mkdirat: {
+    parameters: ['i32', 'buffer', 'u32'],
+    result: 'i32',
+  },
+  unlinkat: {
+    parameters: ['i32', 'buffer', 'i32'],
+    result: 'i32',
+  },
 });
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -351,9 +367,27 @@ export function cstr(s: string): Uint8Array {
  * @internal
  */
 export function throwErrno(syscall: string, path: string): never {
+  throwErrnoCode(syscall, path, lastErrno());
+}
+/**
+ * Read the calling thread's current errno value.
+ *
+ * Use it immediately after a failed libc call, before any other call that may
+ * overwrite errno, when the caller must branch on the failure instead of
+ * throwing.
+ *
+ * ```typescript no_run
+ * import { lastErrno, lib, cstr } from 'internal:file/bindings';
+ * if (lib.symbols.unlink(cstr('/missing')) !== 0 && lastErrno() === 2) {
+ *   // already absent
+ * }
+ * ```
+ *
+ * @internal
+ */
+export function lastErrno(): number {
   const getErrno = lib.symbols[errnoFn] as () => object;
-  const num = Pointer.readI32(getErrno(), 0);
-  throwErrnoCode(syscall, path, num);
+  return Pointer.readI32(getErrno(), 0);
 }
 /**
  * Throw an error annotated with an explicit errno value.

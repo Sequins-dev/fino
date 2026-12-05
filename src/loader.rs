@@ -276,6 +276,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:file/handle", "internal/file/handle"),
     source_builtin!("internal:file/entry", "internal/file/entry"),
     source_builtin!("internal:file/glob", "internal/file/glob"),
+    source_builtin!("internal:file/confined", "internal/file/confined"),
     source_builtin!(
         "internal:file/watch-bindings",
         "internal/file/watch-bindings"

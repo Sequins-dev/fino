@@ -13,9 +13,11 @@
  *
  * @internal
  */
-import { os } from 'internal:process';
+import { arch, os } from 'internal:process';
 
 const isDarwin = os === 'darwin';
+// Linux arm and aarch64 use the asm-generic values for these two flags.
+const isLinuxArm = !isDarwin && (arch === 'aarch64' || arch === 'arm');
 
 /** Read-only flag for `open(2)`. */
 export const O_RDONLY = 0;
@@ -31,6 +33,14 @@ export const O_TRUNC = isDarwin ? 1024 : 512;
 export const O_APPEND = isDarwin ? 8 : 1024;
 /** Platform-specific exclusive-create flag for `open(2)`. */
 export const O_EXCL = isDarwin ? 2048 : 128;
+/** Fail unless the path names a directory. */
+export const O_DIRECTORY = isDarwin ? 1048576 : isLinuxArm ? 16384 : 65536;
+/** Fail with `ELOOP` instead of following a symbolic link in the last component. */
+export const O_NOFOLLOW = isDarwin ? 256 : isLinuxArm ? 32768 : 131072;
+/** Close the descriptor across `exec`. */
+export const O_CLOEXEC = isDarwin ? 16777216 : 524288;
+/** Open without blocking, for example on a FIFO with no reader. */
+export const O_NONBLOCK = isDarwin ? 4 : 2048;
 
 /** POSIX file-type mask. */
 export const S_IFMT = 61440;
