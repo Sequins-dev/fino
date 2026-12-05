@@ -15,6 +15,19 @@ describe('CLI commands: bench', () => {
     t.ok(stdout.includes('# needle group'), 'matching nested benchmark group included');
     t.ok(!stdout.includes('other group'), 'unmatched nested benchmark group omitted');
   });
+  it('emits exactly one JSON result in --json mode', async (t) => {
+    const { stdout, stderr, result } = await runCli(
+      ['bench', '--json', '--filter', 'needle', './tests/fixtures/filter-bench.ts'],
+      { env: { FINO_BENCH_MIN_NS: '1000' } },
+    );
+    t.equal(result.code, 0, 'JSON bench exits successfully');
+    t.equal(stderr, '', 'JSON bench does not write stderr');
+    const report = JSON.parse(stdout);
+    t.equal(report.ok, true, 'stdout is one JSON object');
+    t.equal(report.filter, 'needle');
+    t.ok(report.output.startsWith('benc.h v1.0.0'), 'report header is returned');
+    t.ok(report.output.includes('# needle group'), 'measurements are returned');
+  });
   it('lets benchmark files import internal modules, like test files', async (t) => {
     await withTempProject(
       {
@@ -28,10 +41,10 @@ describe('CLI commands: bench', () => {
         ].join('\n'),
       },
       async (dir) => {
-        const { stdout, stderr, result } = await runCli(
-          ['bench', 'benchmarks/internal.bench.ts'],
-          { cwd: dir, env: { FINO_BENCH_MIN_NS: '1000' } },
-        );
+        const { stdout, stderr, result } = await runCli(['bench', 'benchmarks/internal.bench.ts'], {
+          cwd: dir,
+          env: { FINO_BENCH_MIN_NS: '1000' },
+        });
         t.equal(result.code, 0, 'internal import benchmark exits successfully');
         t.equal(stderr, '', 'internal import benchmark does not write stderr');
         t.ok(stdout.includes('# internal import bench'), 'internal import benchmark ran');

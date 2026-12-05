@@ -113,6 +113,43 @@ describe('CLI commands: test', () => {
     t.equal(stderr, '', 'test command does not write stderr');
     t.ok(stdout.includes('# pass  1'), 'test subcommand ran the requested suite');
   });
+  it('emits exactly one JSON result in --json mode, including failing runs', async (t) => {
+    await withTempProject(
+      {
+        'tests/pass.test.ts': [
+          "import { describe, it } from 'fino:test/test';",
+          "describe('json pass', () => it('passes', (t) => t.ok(true)));",
+          '',
+        ].join('\n'),
+        'tests/fail.test.ts': [
+          "import { describe, it } from 'fino:test/test';",
+          "describe('json fail', () => it('fails', (t) => t.ok(false, 'boom')));",
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        for (const mode of [[], ['--parallel']]) {
+          const label = mode.length === 0 ? 'serial' : 'parallel';
+          const passed = await runCli(['test', '--json', ...mode, 'tests/pass.test.ts'], {
+            cwd: dir,
+          });
+          t.equal(passed.result.code, 0, `${label}: passing run exits 0`);
+          const ok = JSON.parse(passed.stdout);
+          t.equal(ok.ok, true, `${label}: stdout is one JSON object`);
+          t.ok(ok.output.includes('ok 1 - json pass'), `${label}: TAP report is returned`);
+          t.ok(!ok.output.includes('not ok'), `${label}: no failures reported`);
+          const failed = await runCli(['test', '--json', ...mode, 'tests/fail.test.ts'], {
+            cwd: dir,
+          });
+          t.equal(failed.result.code, 1, `${label}: failing run still exits nonzero`);
+          const notOk = JSON.parse(failed.stdout);
+          t.equal(notOk.ok, false, `${label}: failing run reports ok: false`);
+          t.ok(notOk.output.includes('not ok 1 - json fail'), `${label}: failure is reported`);
+          t.ok(notOk.output.includes('boom'), `${label}: failure details are included`);
+        }
+      },
+    );
+  });
   it('does not accept the legacy --test shortcut', async (t) => {
     const { stdout, stderr, result } = await runRootInProcess([
       '--test',

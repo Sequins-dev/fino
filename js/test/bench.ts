@@ -269,6 +269,9 @@ interface PendingGroup {
   isGroup: true;
 }
 type PendingSpec = PendingMeasurement | PendingGroup;
+const _consoleEmit = (line: string): void => console.log(line);
+// Destination of the active run's report lines; `run()` installs `write`.
+let _emit: (line: string) => void = _consoleEmit;
 /**
  * Benchmark group containing deferred measurements and nested groups.
  *
@@ -562,7 +565,7 @@ export class Group {
         ]);
         spec.fn(sub);
         if (!sub.shouldRun()) continue;
-        console.log(`${pad}  # ${spec.name}`);
+        _emit(`${pad}  # ${spec.name}`);
         await sub.finalize();
       } else if (selfMatches) {
         await this.#executeMeasurement(spec);
@@ -612,7 +615,7 @@ export class Group {
     } finally {
       if (teardown) teardown(ctx);
     }
-    console.log(`${pad}${name} - ${formatStats(stats)}`);
+    _emit(`${pad}${name} - ${formatStats(stats)}`);
     this.#measurements.push({
       name,
       stats,
@@ -640,7 +643,7 @@ export class Group {
     if (m.length < 2) return;
     const sorted = m.slice().sort((a, b) => opsPerSec(b.stats) - opsPerSec(a.stats));
     const pad = this.#pad();
-    console.log(`${pad}Comparing...`);
+    _emit(`${pad}Comparing...`);
     const fastest = sorted[0];
     if (fastest === undefined) return;
     const fastestMean = fastest.stats.mean!;
@@ -649,10 +652,10 @@ export class Group {
       if (item === undefined) continue;
       const { name, stats } = item;
       if (i === 0) {
-        console.log(`${pad}  - ${name} (fastest)`);
+        _emit(`${pad}  - ${name} (fastest)`);
       } else {
         const pct = ((stats.mean! / fastestMean) * 100 - 100).toFixed(2);
-        console.log(`${pad}  - ${name} (${pct}% slower)`);
+        _emit(`${pad}  - ${name} (${pct}% slower)`);
       }
     }
   }
@@ -757,6 +760,8 @@ export function bench(name: string, fn: (b: Group) => void): void {
  * Run all registered benchmark suites and print results.
  *
  * Prints the benc.h v1.0.0 header, then each suite in registration order.
+ * `filter` keeps only groups whose full path contains the text; `write`
+ * receives each report line instead of `console.log`.
  *
  * ```ts no_run
  * import { bench, run } from 'fino:test/bench';
@@ -768,15 +773,22 @@ export function bench(name: string, fn: (b: Group) => void): void {
 export async function run(
   options: {
     filter?: string;
+    write?: (line: string) => void;
   } = {},
 ) {
-  console.log('benc.h v1.0.0');
-  const filter = options.filter ?? null;
-  for (const { name, fn } of _benches) {
-    const g = new Group(name, 0, filter, [name]);
-    fn(g);
-    if (!g.shouldRun()) continue;
-    console.log(`# ${name}`);
-    await g.finalize();
+  const previousEmit = _emit;
+  _emit = options.write ?? _consoleEmit;
+  try {
+    _emit('benc.h v1.0.0');
+    const filter = options.filter ?? null;
+    for (const { name, fn } of _benches) {
+      const g = new Group(name, 0, filter, [name]);
+      fn(g);
+      if (!g.shouldRun()) continue;
+      _emit(`# ${name}`);
+      await g.finalize();
+    }
+  } finally {
+    _emit = previousEmit;
   }
 }

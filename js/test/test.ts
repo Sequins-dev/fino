@@ -172,6 +172,13 @@ export interface RunOptions {
    * about itself, so the run fails the test that hung and carries on.
    */
   timeout?: number;
+  /**
+   * Receive each line of the TAP report instead of `console.log`. The CLI's
+   * `--json` mode uses this so stdout carries only the result object. A run
+   * started without `write`, including one nested inside a test, prints
+   * through `console.log` as usual.
+   */
+  write?: (line: string) => void;
 }
 /**
  * Opaque snapshot of registered tests created by `_prepareRun()`.
@@ -654,8 +661,11 @@ export function afterEach(fn: HookFn): void {
 function _indent(depth: number): string {
   return '    '.repeat(depth);
 }
+const _consoleEmit = (line: string): void => console.log(line);
+/** Destination of the active run's report lines; see `RunOptions.write`. */
+let _emit: (line: string) => void = _consoleEmit;
 function _log(depth: number, msg: string): void {
-  console.log(_indent(depth) + msg);
+  _emit(_indent(depth) + msg);
 }
 function _nowMs(): number {
   return typeof globalThis.performance?.now === 'function'
@@ -715,7 +725,7 @@ function _formatErrorLines(err: unknown): string[] {
   return lines;
 }
 function _commentLine(msg: string = ''): void {
-  console.log('#' + (msg.length > 0 ? ' ' + msg : ''));
+  _emit('#' + (msg.length > 0 ? ' ' + msg : ''));
 }
 function _printFailureDetails(diagnostics: FailureDiagnostic[], showOutput: ShowOutputMode): void {
   _commentLine('Failure details');
@@ -1211,8 +1221,10 @@ export async function _runPrepared(
   const durations = options.durations === true;
   const runStartMs = _nowMs();
   _activeRuns += 1;
+  const previousEmit = _emit;
+  _emit = options.write ?? _consoleEmit;
   try {
-    console.log('TAP version 13');
+    _emit('TAP version 13');
     const { passed, failed, skipped, diagnostics } = await _runEntries(
       {
         showOutput,
@@ -1224,17 +1236,18 @@ export async function _runPrepared(
       null,
     );
     const total = passed + failed + skipped;
-    console.log('');
-    console.log('# tests ' + total);
-    console.log('# pass  ' + passed);
-    if (skipped > 0) console.log('# skip  ' + skipped);
-    console.log('# time  ' + formatDurationMs(_nowMs() - runStartMs));
+    _emit('');
+    _emit('# tests ' + total);
+    _emit('# pass  ' + passed);
+    if (skipped > 0) _emit('# skip  ' + skipped);
+    _emit('# time  ' + formatDurationMs(_nowMs() - runStartMs));
     if (failed > 0) {
-      console.log('# fail  ' + failed);
+      _emit('# fail  ' + failed);
       if (diagnostics.length > 0) _printFailureDetails(diagnostics, showOutput);
       throw new Error(failed + ' test(s) failed');
     }
   } finally {
+    _emit = previousEmit;
     _activeRuns -= 1;
   }
 }
