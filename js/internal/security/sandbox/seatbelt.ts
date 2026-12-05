@@ -107,6 +107,8 @@ export function generateSeatbeltProfile(
   // Process creation: fork is always permitted (fork limiting is a Linux-only
   // seccomp feature); exec is scoped to the allowlist when one is requested.
   lines.push('(allow process-fork)');
+  // /bin/sh resolves the selected shell through this link directory before running.
+  lines.push('(allow file-read* (subpath "/private/var/select"))');
   if (execPaths === null) {
     lines.push('(allow process-exec*)');
   } else {

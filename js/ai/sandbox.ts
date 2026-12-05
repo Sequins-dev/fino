@@ -36,7 +36,7 @@
 import { collectBytes } from 'internal:bytes';
 import { topic } from 'fino:context/topic';
 import { DiskFileSystem } from 'fino:file';
-import { basename, dirname, isAbsolute, join, normalize } from 'fino:file/path';
+import { FilesystemGrant } from 'internal:ai/filesystem-grant';
 import { Process, SIGKILL } from 'fino:process';
 import type { ProcessSandboxOptions } from 'fino:process';
 import { Facade, ImportMap, Realm } from 'fino:realm';
@@ -174,35 +174,6 @@ function normalizeResources(input: SandboxResourceGrant = {}): NormalizedResourc
     wallClockMs: positiveInteger('resources.wallClockMs', input.wallClockMs, 3e4),
   };
 }
-function normalizeRoots(name: string, roots: string[] | undefined): string[] {
-  return (roots ?? []).map((root) => {
-    if (!isAbsolute(root)) throw new TypeError(`${name} roots must be absolute`);
-    return normalize(root).toString().replace(/\/+$/, '') || '/';
-  });
-}
-function isWithin(path: string, root: string): boolean {
-  return root === '/' || path === root || path.startsWith(`${root}/`);
-}
-async function canonicalReadPath(path: string, roots: string[]): Promise<string | null> {
-  if (!isAbsolute(path)) return null;
-  const resolved = await fs.realpath(path);
-  for (const root of roots) {
-    const canonicalRoot = await fs.realpath(root);
-    if (isWithin(resolved, canonicalRoot)) return resolved;
-  }
-  return null;
-}
-async function canonicalWritePath(path: string, roots: string[]): Promise<string | null> {
-  if (!isAbsolute(path)) return null;
-  const clean = normalize(path).toString();
-  const parent = await fs.realpath(dirname(clean));
-  const resolved = join(parent, basename(clean)).toString();
-  for (const root of roots) {
-    const canonicalRoot = await fs.realpath(root);
-    if (isWithin(resolved, canonicalRoot)) return resolved;
-  }
-  return null;
-}
 async function collect(source: AsyncIterable<Uint8Array>, limit: number): Promise<Uint8Array> {
   async function* checkedChunks() {
     let length = 0;
@@ -272,8 +243,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
    */
   constructor(source: string, options: AISandboxOptions = {}) {
     this.#resources = normalizeResources(options.resources);
-    const readRoots = normalizeRoots('filesystem.read', options.filesystem?.read);
-    const writeRoots = normalizeRoots('filesystem.write', options.filesystem?.write);
+    const grant = new FilesystemGrant(options.filesystem);
     const origins = new Set(
       (options.network?.origins ?? []).map((origin) => new URL(origin).origin),
     );
@@ -351,9 +321,9 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
         })
         .handle('readText', async (path) => {
           const target = String(path);
-          if (readRoots.length === 0)
+          if (grant.read.length === 0)
             deny('filesystem.read', `Filesystem read is not granted for ${target}`, target);
-          const canonical = await canonicalReadPath(target, readRoots);
+          const canonical = await grant.readable(target);
           if (canonical === null)
             deny('filesystem.read', `Filesystem read is not granted for ${target}`, target);
           return consume(
@@ -373,9 +343,9 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
         })
         .handle('writeText', async (path, text) => {
           const target = String(path);
-          if (writeRoots.length === 0)
+          if (grant.write.length === 0)
             deny('filesystem.write', `Filesystem write is not granted for ${target}`, target);
-          const canonical = await canonicalWritePath(target, writeRoots);
+          const canonical = await grant.writable(target);
           if (canonical === null)
             deny('filesystem.write', `Filesystem write is not granted for ${target}`, target);
           const bytes = encoder.encode(String(text));

@@ -116,6 +116,44 @@ way the framework was cut:
 
 Order 1 and 3 can proceed in parallel with 2; only step 4 needs all of them.
 
+### 4. Redesign `js/ai/*` against main's session model
+
+Step 3 cannot be a port. #34's agent modules were written against a
+`SessionStore` with `putMeta()`, which `main` replaced: sessions now commit
+through `fino:store`'s atomic capability, and `fino:ai/session` already lists,
+forks and watches conversation threads (ACP #47, memory #115). Each module is
+rebuilt on what `main` already has:
+
+- **`fino:ai/tools`** (#34: 596 lines). The idea carries over; the
+  confinement does not. #34's `confine` flag was dropped by
+  `createWorkspaceTools`, never applied to `list_files` or `search_files`, and
+  never bound `shell`. The rebuild bounds every tool by a
+  `SandboxFilesystemGrant` checked by the same canonical-path rule as
+  `fino:ai/sandbox` (now shared as `internal:ai/filesystem-grant`), and runs
+  `shell` under the strict process sandbox with those roots and no network,
+  failing closed where strict mode is unavailable.
+- **Thread metadata instead of `fino:ai/workspace`** (#34: 717 lines). The
+  session registry is mostly `listConversationThreads()`. What remains —
+  titles, archival, and an attention state for threads that finished while the
+  user was elsewhere — is a small metadata record per thread in the same
+  store, not a second registry with its own cache of live sessions.
+- **`fino:ai/subagents` on run checkpoints** (#34: 874 lines). Keep the model:
+  children as their own session threads, the parent in the user role, and an
+  `awaiting_review` state before the parent finalizes. Replace its
+  `subagents:<poolId>` metadata with records committed alongside the child
+  runs, so restore reads the same state `Session.resumeSuspended()` does.
+- **`fino mcp`** becomes a thin command over the existing `mcpServer()` and
+  `stdioTransport()` mounting the tool set, not a second server.
+- **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main
+  deliberately does not persist transcripts in memory; if a human-readable
+  JSONL mirror is still wanted it is an opt-in observer of session events, not
+  part of the session layer.
+
+Order: tools (landing first); the independent bench/test-runner changes in
+parallel; thread metadata; subagents; then `fino code` and `fino mcp` on the
+UI catalog and `renderInline()`; transcript only if still wanted. Steps 1–4
+have no UI dependency, and each is one reviewable pull request.
+
 ## Risks
 
 - **Scrollback itself is still unasserted.** The pty harness models a screen,

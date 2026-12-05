@@ -58,6 +58,9 @@
       "fino:ai/tool": [
         "./js/ai/tool.ts"
       ],
+      "fino:ai/tools": [
+        "./js/ai/tools.ts"
+      ],
       "fino:archive": [
         "./js/archive.ts"
       ],
@@ -486,6 +489,9 @@
       ],
       "internal:ai/acp/transport": [
         "./js/ai/acp/transport.ts"
+      ],
+      "internal:ai/filesystem-grant": [
+        "./js/ai/filesystem-grant.ts"
       ],
       "internal:ai/model/anthropic": [
         "./js/ai/model/anthropic.ts"

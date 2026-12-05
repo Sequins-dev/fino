@@ -84,6 +84,30 @@ describe('macOS Seatbelt filesystem confinement', () => {
     }
   });
 });
+describe('macOS Seatbelt system shell', () => {
+  it('runs /bin/sh under a filesystem grant without selector errors', async (t) => {
+    if (os !== 'darwin') return;
+    if (!processSandboxCapabilities().strictAvailable) return;
+    const proc = new Process('/bin/sh', ['-c', 'echo ok'], {
+      cwd: '/usr',
+      sandbox: { mode: 'strict', filesystem: { readonly: ['/usr'] } },
+    });
+    proc.stdin.close();
+    const decode = async (stream: AsyncIterable<Uint8Array>) => {
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      return joinChunks(chunks).trim();
+    };
+    const [out, err, status] = await Promise.all([
+      decode(proc.stdout),
+      decode(proc.stderr),
+      proc.wait(),
+    ]);
+    t.equal(status.code, 0);
+    t.equal(out, 'ok');
+    t.equal(err, '', 'the shell can resolve /private/var/select/sh');
+  });
+});
 describe('macOS Seatbelt process-exec scoping', () => {
   it('permits allowlisted execs and denies the rest', async (t) => {
     if (os !== 'darwin') return;

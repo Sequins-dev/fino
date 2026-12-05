@@ -154,6 +154,68 @@ describe('AI sandbox', () => {
       await fs.rmdir(root);
     }
   });
+  it('refuses writes that a final-component link would redirect outside the root', async (t) => {
+    const fs = new DiskFileSystem();
+    const base = `/tmp/fino-ai-sandbox-link-${Date.now()}`;
+    const root = `${base}/root`;
+    const outside = `${base}/outside`;
+    await fs.mkdir(base);
+    await fs.mkdir(root);
+    await fs.mkdir(outside);
+    await fs.writeFile(`${outside}/target.txt`, new TextEncoder().encode('original'));
+    await fs.symlink(`${outside}/target.txt`, `${root}/existing-link`);
+    await fs.symlink(`${outside}/created.txt`, `${root}/dangling-link`);
+    // Sandboxes are single-use, so each write gets its own.
+    const write = async (path: string) => {
+      const sandbox = new AISandbox(
+        `
+        import { writeText } from 'fino:ai/sandbox/capabilities';
+        export default (path: string) => writeText(path, 'escaped');
+      `,
+        { filesystem: { write: [root] } },
+      );
+      try {
+        return await sandbox.call(path);
+      } finally {
+        sandbox.terminate();
+      }
+    };
+    try {
+      for (const link of ['existing-link', 'dangling-link']) {
+        const denied = await rejection(() => write(`${root}/${link}`));
+        t.ok(/not granted/i.test(String(denied)), `${link}: ${String(denied)}`);
+      }
+      t.equal(
+        new TextDecoder().decode(await fs.readFile(`${outside}/target.txt`)),
+        'original',
+        'the linked file outside the root is untouched',
+      );
+      t.equal(
+        await fs.access(`${outside}/created.txt`).then(
+          () => true,
+          () => false,
+        ),
+        false,
+        'the dangling link was not followed to create a file',
+      );
+      await write(`${root}/nested/new.txt`).catch(() => {});
+      t.equal(
+        await fs.access(`${root}/nested`).then(
+          () => true,
+          () => false,
+        ),
+        false,
+        'a missing parent inside the root is checked, not created by the sandbox',
+      );
+    } finally {
+      await fs.unlink(`${root}/existing-link`);
+      await fs.unlink(`${root}/dangling-link`);
+      await fs.unlink(`${outside}/target.txt`);
+      await fs.rmdir(root);
+      await fs.rmdir(outside);
+      await fs.rmdir(base);
+    }
+  });
   it('permits HTTP requests only to granted origins and methods', async (t) => {
     const server = serveHttp(
       { port: 0 },
