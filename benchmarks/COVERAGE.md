@@ -150,6 +150,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:ai/budget` | not yet benchmarked |
 | `fino:ai/gateway` | not yet benchmarked |
 | `fino:ai/sandbox` | not yet benchmarked |
+| `fino:ai/tools` | not yet benchmarked |
 | `fino:ai` | not yet benchmarked |
 | `fino:ai/model` | not yet benchmarked |
 | `fino:ai/model/anthropic` | not yet benchmarked |
