@@ -84,8 +84,11 @@ describe('Metal pipeline ownership', () => {
     const timer = setInterval(() => ticks++, 1);
     try {
       const kernels = fixtures();
+      // Metal caches compiled libraries across processes; a cache hit can finish before
+      // the 1 ms interval fires, so per-run source keeps this measuring real compilation.
+      const nonce = crypto.randomUUID().replaceAll('-', '');
       const pipelines = await Promise.all(
-        kernels.map((ir) => device.compile(lowerToMSL(ir), ir.name)),
+        kernels.map((ir) => device.compile(`${lowerToMSL(ir)}\n// ${nonce}\n`, ir.name)),
       );
       try {
         for (const [i, pipeline] of pipelines.entries()) {
