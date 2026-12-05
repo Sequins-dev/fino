@@ -56,7 +56,7 @@
 import type { AtomicStore } from 'fino:store';
 import { SuspendSignal, runContext } from 'fino:ai/runtime';
 import { createSignal } from 'fino:signals';
-import type { AgentState, StepResult, ToolApprovalRequest } from 'fino:ai/runtime';
+import type { AgentEvent, AgentState, StepResult, ToolApprovalRequest } from 'fino:ai/runtime';
 import type { Agent } from 'fino:ai/agent';
 import type { ModelMessage, Usage } from 'fino:ai/model';
 import type { AgentMemoryController, MemorySelection } from 'fino:ai/memory';
@@ -395,6 +395,14 @@ export interface SessionOptions {
    * Called after each committed step with the new run state.
    */
   onCheckpoint?: (s: RunState) => void;
+  /**
+   * Observer for agent events while this session drives a run: streamed model
+   * output, tool starts and results (including tools run by an approval
+   * decision), retries, and fallbacks. Events are live only — they are not
+   * persisted, and a run resumed after a restart emits only what happens
+   * from then on.
+   */
+  onEvent?: (event: AgentEvent) => void;
 }
 let idCounter = 0;
 function newId(): string {
@@ -1166,6 +1174,7 @@ export class Session {
           cost: state.cost,
           history,
           signal,
+          ...(this.#opts.onEvent ? { onEvent: this.#opts.onEvent } : {}),
         },
         request,
         approvalValue,
@@ -1354,6 +1363,7 @@ export class Session {
             cost: state.cost,
             history,
             signal,
+            ...(this.#opts.onEvent ? { onEvent: this.#opts.onEvent } : {}),
           };
           let r: StepResult;
           try {

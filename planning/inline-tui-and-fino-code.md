@@ -151,8 +151,9 @@ rebuilt on what `main` already has:
   status derived from the child thread's head run. `SubagentPool.open()`
   re-drives `running` checkpoints and restarts children that never reached
   one. Not carried over: mid-run steering (`send()` to a working child is
-  refused) and per-child agent event fan-out, neither of which `Session`
-  has. Building it exposed a session bug — a thread whose first step failed
+  refused), which `Session` does not have. Per-child event fan-out followed
+  once `step()` and `Session` reported agent events (`AgentState.onEvent`,
+  `SessionOptions.onEvent`); durable runs were silent before. Building it exposed a session bug — a thread whose first step failed
   pointed its head at a revision that was never written — fixed alongside.
 - **`fino mcp`** becomes a thin command over the existing `mcpServer()` and
   `stdioTransport()` mounting the tool set, not a second server.

@@ -266,6 +266,13 @@ export interface AgentState {
    * Abort signal observed by model requests and tool executions.
    */
   signal?: AbortSignal;
+  /**
+   * Observer for the agent events of this call — streamed model output, tool
+   * starts and results, retries, and fallbacks. Like `signal`, it is a
+   * per-call input: never persisted, and carried into the returned state so
+   * a caller that loops on `step()` keeps observing.
+   */
+  onEvent?: (event: AgentEvent) => void;
 }
 /**
  * Result of one agent step.
@@ -1882,6 +1889,13 @@ export class AgentRuntime {
         },
       };
     }
+    state.onEvent?.({
+      type: 'tool_start',
+      stepIndex: state.stepIndex,
+      id: part.id,
+      name: part.name,
+      args: part.args,
+    });
     const signal = state.signal ?? new AbortController().signal;
     const ctx: ToolRunContext = {
       signal,
@@ -2161,11 +2175,11 @@ export class AgentRuntime {
    *
    * Seeds the history strategy first: when `state.history` is present, any
    * `state.messages` beyond what that history renders are appended; for a
-   * fresh (empty) strategy, all of `state.messages` are appended. The step
-   * itself emits no agent events. An ambient run context is reused when
-   * present; otherwise a new run id is minted for this call. Harnesses such as
-   * `fino:ai/session` drive the loop step-by-step with this method so each
-   * transition can be checkpointed.
+   * fresh (empty) strategy, all of `state.messages` are appended. Agent events
+   * for the step go to `state.onEvent` when it is set. An ambient run context
+   * is reused when present; otherwise a new run id is minted for this call.
+   * Harnesses such as `fino:ai/session` drive the loop step-by-step with this
+   * method so each transition can be checkpointed.
    *
    * ```ts no_run
    * let r = await runtime.step({
@@ -2203,14 +2217,28 @@ export class AgentRuntime {
           });
         }
       }
+      const onEvent = state.onEvent;
+      onEvent?.({
+        type: 'step_start',
+        stepIndex: state.stepIndex,
+        model: modelId(this.#model),
+        provider: providerName(this.#model),
+      });
       const raw = await this.#step(
         state,
         this.#tools,
         this.#baseToolDefs,
         this.#toolChoice,
-        undefined,
+        onEvent,
         runId,
       );
+      onEvent?.({
+        type: 'step_end',
+        stepIndex: state.stepIndex,
+        stopReason: raw.stopReason,
+        model: modelId(raw.activeModel),
+        provider: providerName(raw.activeModel),
+      });
       const { state: foldedState } = await this.#foldStep(
         raw,
         state,
@@ -2218,7 +2246,7 @@ export class AgentRuntime {
         state.cost ?? 0,
       );
       return {
-        state: foldedState,
+        state: onEvent ? { ...foldedState, onEvent } : foldedState,
         done: raw.done,
         suspend: raw.suspend,
         stopReason: raw.stopReason,
@@ -2276,6 +2304,14 @@ export class AgentRuntime {
         },
         runId,
       );
+      state.onEvent?.({
+        type: 'tool_result',
+        stepIndex: state.stepIndex,
+        id: part.id,
+        name: part.name,
+        result: result.content,
+        ...(result.isError ? { isError: true } : {}),
+      });
       const toolResultMessage: ModelMessage = {
         role: 'user',
         content: [
