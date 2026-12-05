@@ -19,6 +19,7 @@ import {
   withAutoreleasePool,
 } from 'internal:objc';
 import { createCompiler } from './compiler.ts';
+import { createSubmitter } from './submit.ts';
 import type { MetalMemoryApi } from './memory.ts';
 
 function load() {
@@ -39,9 +40,11 @@ function load() {
     unified: selector('hasUnifiedMemory'),
     max: selector('maxBufferLength'),
     allocate: selector('newBufferWithLength:options:'),
+    queue: selector('newCommandQueue'),
     contents: selector('contents'),
   };
   let compiler: ReturnType<typeof createCompiler> | undefined;
+  let submitter: ReturnType<typeof createSubmitter> | undefined;
   const api: MetalMemoryApi = {
     compile: (device, source, entry) => (compiler ??= createCompiler())(device, source, entry),
     createDevice: () => withAutoreleasePool(() => metal.symbols.MTLCreateSystemDefaultDevice()),
@@ -58,6 +61,8 @@ function load() {
       }),
     createBuffer: (device, bytes) =>
       withAutoreleasePool(() => allocate(device, names.allocate, bytes, 0)),
+    createQueue: (device) => withAutoreleasePool(() => ptr(device, names.queue)),
+    submit: (queue, dispatches) => (submitter ??= createSubmitter())(queue, dispatches),
     contents: (buffer) => ptr(buffer, names.contents),
     retain,
     release: (object) => withAutoreleasePool(() => release(object)),

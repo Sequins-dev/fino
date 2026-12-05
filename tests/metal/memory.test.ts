@@ -38,6 +38,8 @@ function fakeApi() {
     createDevice() {
       return (device = make(0));
     },
+    createQueue: () => null,
+    submit: async () => {},
     info() {
       if (failInfo) throw new Error('metadata failed');
       return { name: 'fake', unifiedMemory: true, maxBufferLength: 1024 };
