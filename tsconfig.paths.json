@@ -55,6 +55,9 @@
       "fino:ai/skill": [
         "./js/ai/skill.ts"
       ],
+      "fino:ai/threads": [
+        "./js/ai/threads.ts"
+      ],
       "fino:ai/tool": [
         "./js/ai/tool.ts"
       ],

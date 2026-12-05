@@ -137,6 +137,10 @@ rebuilt on what `main` already has:
   titles, archival, and an attention state for threads that finished while the
   user was elsewhere — is a small metadata record per thread in the same
   store, not a second registry with its own cache of live sessions.
+  Landed as `fino:ai/threads`: the record sits in its own namespace rather
+  than `ThreadState.metadata`, which protocol adapters own and replace, and
+  attention is derived from the head's run (the new `ThreadState.runId`) and a
+  stored seen marker instead of being tracked live.
 - **`fino:ai/subagents` on run checkpoints** (#34: 874 lines). Keep the model:
   children as their own session threads, the parent in the user role, and an
   `awaiting_review` state before the parent finalizes. Replace its
