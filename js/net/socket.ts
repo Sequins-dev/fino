@@ -618,7 +618,9 @@ export const SOCK_DGRAM = 2;
  * const type = SOCK_STREAM | SOCK_NONBLOCK;
  * ```
  */
-export const SOCK_NONBLOCK = isLinux ? 524288 : 0;
+export const SOCK_NONBLOCK = isLinux ? 2048 : 0;
+// Linux SOCK_CLOEXEC. Accepted sockets must not leak into spawned processes.
+const SOCK_CLOEXEC = 524288;
 /** TCP protocol number.
  *
  * ```ts no_run
@@ -1268,7 +1270,8 @@ export function listen(fd: number, backlog: number = 128): void {
  * Accept a pending connection. Returns `{ fd, addr }`.
  * If the socket is non-blocking and no connection is pending, returns null.
  *
- * On Linux, the accepted socket is made non-blocking atomically via accept4.
+ * On Linux, the accepted socket is made non-blocking and close-on-exec
+ * atomically via [accept4(2)](https://man7.org/linux/man-pages/man2/accept4.2.html).
  *
  * Throws for accept errors other than EAGAIN/EWOULDBLOCK.
  *
@@ -1289,7 +1292,7 @@ export function accept(
   new DataView(lenBuf).setUint32(0, 128, true);
   let clientFd;
   if (isLinux && setNonblock) {
-    clientFd = lib.symbols.accept4!(serverFd, addrBuf, lenBuf, SOCK_NONBLOCK);
+    clientFd = lib.symbols.accept4!(serverFd, addrBuf, lenBuf, SOCK_NONBLOCK | SOCK_CLOEXEC);
   } else {
     clientFd = lib.symbols.accept(serverFd, addrBuf, lenBuf);
   }

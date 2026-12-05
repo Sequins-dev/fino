@@ -2,8 +2,22 @@
  * Tests for fino:socket + fino:loop (promise-based API).
  */
 import { describe, it } from 'fino:test/test';
+import { dlopen } from 'fino:ffi';
 import * as sock from 'fino:net/socket';
+import { os } from 'internal:process';
 import * as loop from 'internal:runtime/loop';
+const F_GETFD = 1;
+const F_GETFL = 3;
+const FD_CLOEXEC = 1;
+const O_NONBLOCK = os === 'darwin' ? 4 : 2048;
+const libc = dlopen(os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
+  fcntl: { parameters: ['i32', 'i32', 'i32'], result: 'i32', variadic: 2 },
+});
+function fcntlFlags(fd: number, command: number): number {
+  const flags = libc.symbols.fcntl(fd, command, 0) as number;
+  if (flags < 0) throw new Error(`fcntl(${command}) failed on ${fd}`);
+  return flags;
+}
 const encodeUtf8 = (s: string) => new TextEncoder().encode(s);
 const decodeUtf8 = (b: ArrayBuffer | ArrayBufferView) => new TextDecoder().decode(b);
 describe('Constants', () => {
@@ -165,6 +179,44 @@ describe('TCP / UDP loopback', () => {
     sock.close(acceptedFd);
     sock.close(clientFd);
     sock.close(serverFd);
+  });
+  it('SOCK_NONBLOCK matches the platform O_NONBLOCK socket type flag', (t) => {
+    t.equal(sock.SOCK_NONBLOCK, os === 'linux' ? O_NONBLOCK : 0);
+  });
+  it('accept returns a non-blocking, close-on-exec descriptor by default', async (t) => {
+    const serverFd = sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0);
+    sock.bind(serverFd, { family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    sock.listen(serverFd, 10);
+    sock.setNonblocking(serverFd);
+    const address = sock.getsockname(serverFd);
+    if (address.family !== 'ipv4') throw new Error('expected IPv4 socket address');
+    const clientFd = sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0);
+    sock.setNonblocking(clientFd);
+    sock.connect(clientFd, { family: 'ipv4', ip: '127.0.0.1', port: address.port });
+    try {
+      await loop.readable(serverFd);
+      const result = sock.accept(serverFd);
+      if (result === null) throw new Error('expected accept result');
+      try {
+        t.equal(
+          fcntlFlags(result.fd, F_GETFL) & O_NONBLOCK,
+          O_NONBLOCK,
+          'accepted socket is non-blocking',
+        );
+        if (os === 'linux') {
+          t.equal(
+            fcntlFlags(result.fd, F_GETFD) & FD_CLOEXEC,
+            FD_CLOEXEC,
+            'accepted socket is close-on-exec',
+          );
+        }
+      } finally {
+        sock.close(result.fd);
+      }
+    } finally {
+      sock.close(clientFd);
+      sock.close(serverFd);
+    }
   });
   it('loop.timeout fires after delay', async (t) => {
     const before = Date.now();
