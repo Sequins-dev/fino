@@ -137,7 +137,7 @@ export interface StdioTransportOptions {
   cwd?: string;
 }
 async function* splitLines(source: AsyncIterable<Uint8Array>): AsyncIterable<string> {
-  for await (const line of readLines(source)) {
+  for await (const line of readLines(source, { fatal: true })) {
     const trimmed = line.trim();
     if (trimmed) yield trimmed;
   }
@@ -169,17 +169,90 @@ export function stdioTransport(opts: StdioTransportOptions): Transport {
     ...(opts.env ? { env: opts.env } : {}),
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
   });
+  return streamTransport({ input: proc.stdout, output: proc.stdin });
+}
+// ---------------------------------------------------------------------------
+// streamTransport
+// ---------------------------------------------------------------------------
+/**
+ * Byte sink accepted by `streamTransport()`. `FdWriter`, a child process's
+ * `stdin`, and other buffered writers satisfy it.
+ */
+export interface TransportByteSink {
+  /** Write one chunk; may buffer until `flush()`. */
+  write(bytes: Uint8Array): unknown;
+  /** Flush buffered bytes, when the sink buffers. */
+  flush?(): unknown;
+  /** Close the sink, ending the peer's input. */
+  close?(): unknown;
+}
+/**
+ * Options for `streamTransport()`.
+ *
+ * ```ts no_run
+ * import { stdin, stdout } from 'fino:process';
+ * const opts = { input: stdin(), output: stdout() };
+ * ```
+ */
+export interface StreamTransportOptions {
+  /** Bytes from the peer: newline-delimited UTF-8 JSON-RPC messages. */
+  input: AsyncIterable<Uint8Array> & { close?(): unknown };
+  /** Where outgoing messages are written. */
+  output: TransportByteSink;
+  /**
+   * Which side `close()` shuts. `'output'` (the default) ends the peer's
+   * input — the stdio shutdown signal for a child server. `'input'` stops
+   * reading and leaves the output open, for a process serving over its own
+   * `stdout()`, which it does not own.
+   */
+  close?: 'output' | 'input';
+}
+/**
+ * The MCP stdio framing — newline-delimited JSON-RPC — over any byte stream
+ * pair. `stdioTransport()` is this over a child process's pipes; a server
+ * started by an MCP client uses it over its own `stdin()` and `stdout()`.
+ *
+ * Each `send()` writes one newline-terminated message and flushes it. Sends
+ * are serialized, so concurrent responses never interleave on the wire even
+ * when the sink writes asynchronously, and a failed write rejects only its
+ * own `send()`. `receive()` yields each non-empty input line, joining lines
+ * split across chunks; invalid UTF-8 ends it with an error rather than being
+ * replaced. `close()` waits for pending sends, then shuts the side chosen by
+ * `opts.close`.
+ *
+ * ```ts no_run
+ * import { mcpServer, streamTransport } from 'fino:ai/mcp';
+ * import { stdin, stdout } from 'fino:process';
+ *
+ * await mcpServer({ name: 'local-tools', tools }).serve(
+ *   streamTransport({ input: stdin(), output: stdout() }),
+ * );
+ * ```
+ */
+export function streamTransport(opts: StreamTransportOptions): Transport {
   const enc = new TextEncoder();
+  let pending: Promise<unknown> = Promise.resolve();
+  const enqueue = (work: () => Promise<void>): Promise<void> => {
+    const next = pending.then(work);
+    // A failed write rejects its own send() without blocking later ones.
+    pending = next.catch(() => {});
+    return next;
+  };
   return {
-    async send(message: string): Promise<void> {
-      await proc.stdin.write(enc.encode(message + '\n'));
-      await proc.stdin.flush();
+    send(message: string): Promise<void> {
+      return enqueue(async () => {
+        await opts.output.write(enc.encode(message + '\n'));
+        await opts.output.flush?.();
+      });
     },
     receive(): AsyncIterable<string> {
-      return splitLines(proc.stdout);
+      return splitLines(opts.input);
     },
-    async close(): Promise<void> {
-      await proc.stdin.close();
+    close(): Promise<void> {
+      return enqueue(async () => {
+        if (opts.close === 'input') await opts.input.close?.();
+        else await opts.output.close?.();
+      });
     },
   };
 }

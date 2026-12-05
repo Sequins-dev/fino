@@ -156,6 +156,10 @@ rebuilt on what `main` already has:
   pointed its head at a revision that was never written — fixed alongside.
 - **`fino mcp`** becomes a thin command over the existing `mcpServer()` and
   `stdioTransport()` mounting the tool set, not a second server.
+  Landed as `createWorkspaceTools()` on `mcpServer()` over a new
+  `streamTransport()` — the newline-delimited framing over any byte stream
+  pair, which `stdioTransport()` and ACP's stdio transport now share instead
+  of each carrying their own copy.
 - **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main
   deliberately does not persist transcripts in memory; if a human-readable
   JSONL mirror is still wanted it is an opt-in observer of session events, not

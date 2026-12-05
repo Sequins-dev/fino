@@ -27,6 +27,8 @@ in another CLI, MCP server, agent tool set, or test harness.
   or live browser app.
 - [`fino slides`](./cli/slides.md) serves an MDX deck with audience and presenter
   views.
+- [`fino mcp`](./cli/mcp.md) serves the workspace tools to an MCP client over
+  stdio.
 
 ## Reuse Command Tasks
 

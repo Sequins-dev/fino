@@ -636,6 +636,10 @@ declare module 'internal:process' {
    * Absolute path to the current Fino executable.
    */
   export const execPath: string;
+  /**
+   * Fino runtime version embedded at build time.
+   */
+  export const version: string;
 }
 
 /**
