@@ -15,6 +15,29 @@ describe('CLI commands: bench', () => {
     t.ok(stdout.includes('# needle group'), 'matching nested benchmark group included');
     t.ok(!stdout.includes('other group'), 'unmatched nested benchmark group omitted');
   });
+  it('lets benchmark files import internal modules, like test files', async (t) => {
+    await withTempProject(
+      {
+        'benchmarks/internal.bench.ts': [
+          "import { bench } from 'fino:bench';",
+          "import * as loop from 'internal:runtime/loop';",
+          "bench('internal import bench', (b) => {",
+          "  b.measure('loop alive', () => loop.alive());",
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const { stdout, stderr, result } = await runCli(
+          ['bench', 'benchmarks/internal.bench.ts'],
+          { cwd: dir, env: { FINO_BENCH_MIN_NS: '1000' } },
+        );
+        t.equal(result.code, 0, 'internal import benchmark exits successfully');
+        t.equal(stderr, '', 'internal import benchmark does not write stderr');
+        t.ok(stdout.includes('# internal import bench'), 'internal import benchmark ran');
+      },
+    );
+  });
   it('prints human benchmark output without JSON results', async (t) => {
     await withTempProject(
       {

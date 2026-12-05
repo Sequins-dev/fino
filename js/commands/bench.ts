@@ -9,6 +9,9 @@
  * `bench()` registration side effects, then execution is delegated to
  * `fino:bench`, which prints measurements to stdout.
  *
+ * Like `fino test`, the command calls `allowInternalForTests()` before importing
+ * anything, so benchmark files can measure `internal:*` modules directly.
+ *
  * Paths are normalized to `file://` URLs before import so direct, relative,
  * and absolute paths all resolve through the runtime loader. Import this
  * module when another interface needs to mount the built-in benchmark runner
@@ -25,6 +28,7 @@
 import { cwd } from '../process.ts';
 import { Task } from '../task.ts';
 import { DiskFileSystem } from '../file/fs.ts';
+import { allowInternalForTests } from 'internal:loader-hooks';
 /**
  * Convert a CLI path argument into a specifier the module loader accepts.
  *
@@ -107,6 +111,7 @@ const command = new Task({
     if (benchFiles.length === 0) {
       throw new Error('fino bench: no benchmark files specified');
     }
+    allowInternalForTests();
     const importedFiles: string[] = [];
     for (const raw of benchFiles) {
       const expanded = await expandArg(String(raw));

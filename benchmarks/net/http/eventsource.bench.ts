@@ -3,7 +3,7 @@
  *
  * Run with: cargo run -- bench benchmarks/net/http/eventsource.bench.ts
  */
-import { EventSourceReader, EventSourceWriter } from 'fino:net/http/eventsource';
+import { EventSourceReader, EventSourceWriter } from 'fino:net/http/eventstream';
 import { bench } from 'fino:bench';
 const sseBytes = new TextEncoder().encode('event: update\ndata: hello\nid: 1\n\n');
 const source = {

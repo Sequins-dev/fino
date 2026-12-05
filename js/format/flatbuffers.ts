@@ -938,13 +938,16 @@ export class Builder {
     let i = this.#vtableInUse - 1;
     while (i >= 0 && this.#vtable[i] === 0) i--;
     const trimmedSize = i + 1;
+    // addInt16 (not writeInt16) reserves space, so a vtable that does not fit
+    // in the remaining front of the buffer grows it instead of writing out of
+    // bounds.
     for (; i >= 0; i--) {
-      this.writeInt16(this.#vtable[i] !== 0 ? vtableLoc - this.#vtable[i]! : 0);
+      this.addInt16(this.#vtable[i] !== 0 ? vtableLoc - this.#vtable[i]! : 0);
     }
     const standardFields = 2;
-    this.writeInt16(vtableLoc - this.#objectStart);
+    this.addInt16(vtableLoc - this.#objectStart);
     const len = (trimmedSize + standardFields) * SIZEOF_SHORT;
-    this.writeInt16(len);
+    this.addInt16(len);
     let existingVtable = 0;
     const vt1 = this.#space;
     outer: for (const candidate of this.#vtables) {

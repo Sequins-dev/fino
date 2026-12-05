@@ -119,6 +119,38 @@ describe('fino:format/xml — namespaces', () => {
     t.ok(!('xmlns' in doc.root.attributes));
     t.equal(doc.root.attributes['id'], '1');
   });
+  it('keeps ancestor bindings in scope after a child with content closes', (t) => {
+    const doc = parse(
+      '<ns:root xmlns:ns="urn:a"><ns:child>a</ns:child><plain>b</plain><ns:child>c</ns:child></ns:root>',
+    );
+    t.equal(doc.root.namespace, 'urn:a', 'root resolves');
+    const elements = doc.root.children.filter((c) => c.type === 'element');
+    t.deepEqual(
+      elements.map((e) => e.namespace),
+      ['urn:a', null, 'urn:a'],
+      'every child resolves against the root scope',
+    );
+  });
+  it('restores the outer binding after a redeclaring child closes', (t) => {
+    const doc = parse(
+      '<p:root xmlns:p="urn:outer"><p:inner xmlns:p="urn:inner">x</p:inner><p:after/></p:root>',
+    );
+    const [inner, after] = doc.root.children.filter((c) => c.type === 'element');
+    t.equal(inner!.namespace, 'urn:inner', 'redeclared prefix applies inside');
+    t.equal(after!.namespace, 'urn:outer', 'outer binding restored for the next sibling');
+  });
+  it('drops a child-declared binding once that child closes', (t) => {
+    t.throws(
+      () => parse('<root><a xmlns:p="urn:p">x</a><p:b/></root>'),
+      /unbound namespace prefix: p/,
+      'self-closing sibling',
+    );
+    t.throws(
+      () => parse('<root><a xmlns:p="urn:p">x</a><p:b>y</p:b></root>'),
+      /unbound namespace prefix: p/,
+      'sibling with content',
+    );
+  });
   it('respects namespaces:false option', (t) => {
     const doc = parse('<ns:root xmlns:ns="http://example.com"/>', { namespaces: false });
     t.equal(doc.root.name, 'ns:root');
@@ -365,6 +397,17 @@ describe('fino:format/xml — parseStream', () => {
     for await (const ev of parseStream(src, options)) events.push(ev);
     return events;
   }
+  it('keeps ancestor namespace bindings in scope across child end tags', async (t) => {
+    const xml =
+      '<ns:root xmlns:ns="urn:a"><ns:child>a</ns:child><plain>b</plain><ns:child>c</ns:child></ns:root>';
+    const events = await collect(await xmlChunks(xml, [7, 13, 21]));
+    t.deepEqual(
+      events.flatMap((e) => (e.type === 'startElement' ? [`${e.name}:${e.namespace}`] : [])),
+      ['root:urn:a', 'child:urn:a', 'plain:null', 'child:urn:a'],
+      'streamed elements resolve against the root scope',
+    );
+    t.equal(events.filter((e) => e.type === 'endElement').length, 4, 'all elements closed');
+  });
   it('produces correct events for a simple document (one chunk)', async (t) => {
     const xml = '<root id="1"><child>text</child></root>';
     const events = await collect(await xmlChunks(xml, [xml.length]));

@@ -12,13 +12,15 @@ const fs = new DiskFileSystem();
 const CONFIG_PATH = `/tmp/fino-config-bench-${pid}.json`;
 await fs.writeFile(
   CONFIG_PATH,
-  JSON.stringify({
-    server: {
-      host: 'file-host',
-      port: 4e3,
-    },
-    feature: true,
-  }),
+  new TextEncoder().encode(
+    JSON.stringify({
+      server: {
+        host: 'file-host',
+        port: 4e3,
+      },
+      feature: true,
+    }),
+  ),
 );
 const schema = v.object({
   server: v.object({

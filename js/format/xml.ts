@@ -1137,18 +1137,14 @@ class XmlParser {
     const selfClose = sc.eatChar('/');
     sc.expect('>');
     if (useNs) this.#validateNamespaceDeclarations(nsFrame);
-    // Build namespace map
-    let pushedNs = false;
-    if (useNs && Object.keys(nsFrame).length > 0) {
-      this.#nsStack.push({
-        ...this.#nsStack[this.#nsStack.length - 1]!,
-        ...nsFrame,
-      });
-      pushedNs = true;
-    }
+    // Build namespace map. Every element with content owns exactly one stack
+    // frame (the parent's map, shared, when it declares nothing) so the end
+    // tag's pop removes only that element's scope, never an ancestor's.
+    const parentNs = this.#nsStack[this.#nsStack.length - 1]!;
+    const nsMap = useNs && Object.keys(nsFrame).length > 0 ? { ...parentNs, ...nsFrame } : parentNs;
+    if (useNs && !selfClose) this.#nsStack.push(nsMap);
     // Resolve element namespace
     const [elemPrefix, localName] = _splitName(name);
-    const nsMap = this.#nsStack[this.#nsStack.length - 1]!;
     const ns = useNs ? (elemPrefix ? (nsMap[elemPrefix] ?? null) : (nsMap[''] ?? null)) : null;
     if (useNs && elemPrefix) {
       if (elemPrefix === 'xmlns')
@@ -1173,7 +1169,6 @@ class XmlParser {
       }
       attrs[aname] = val;
     }
-    if (selfClose && pushedNs) this.#nsStack.pop();
     return {
       rawName: name,
       name: useNs ? localName : name,

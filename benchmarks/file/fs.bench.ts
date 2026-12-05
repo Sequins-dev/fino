@@ -6,8 +6,8 @@
 import { DiskFileSystem } from 'fino:file';
 import { bench } from 'fino:bench';
 const WRITE_PATH = '/tmp/surge_bench_file.txt';
-const KB_DATA = 'x'.repeat(1024);
-const MB_DATA = 'x'.repeat(1024 * 1024);
+const KB_DATA = new TextEncoder().encode('x'.repeat(1024));
+const MB_DATA = new TextEncoder().encode('x'.repeat(1024 * 1024));
 bench('stat', (b) => {
   b.measure('stat file', async () => {
     const fs = new DiskFileSystem();
