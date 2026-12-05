@@ -829,6 +829,9 @@
       "internal:metal": [
         "./js/internal/metal/memory.ts"
       ],
+      "internal:metal/compiler": [
+        "./js/internal/metal/compiler.ts"
+      ],
       "internal:metal/native": [
         "./js/internal/metal/native.ts"
       ],
