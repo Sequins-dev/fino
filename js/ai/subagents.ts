@@ -48,8 +48,6 @@
  *   which then fails that child.
  * - `send()` to a `working` child is refused rather than steering it
  *   mid-run; wait for it to settle or cancel it first.
- * - Child agent events are not forwarded. Observe `watch()` for status and
- *   `history()` for the conversation.
  *
  * ```ts no_run
  * import { agent } from 'fino:ai/agent';
@@ -78,7 +76,7 @@
  * ```
  */
 import type { Agent } from 'fino:ai/agent';
-import type { ToolApprovalRequest } from 'fino:ai/runtime';
+import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import type { ModelMessage, Usage } from 'fino:ai/model';
 import type { Tool } from 'fino:ai/tool';
 import type { AtomicStore } from 'fino:store';
@@ -170,6 +168,12 @@ export interface SubagentPoolOptions {
   store: AtomicStore;
   /** Build a child agent; called on spawn and again whenever a run is driven. */
   buildAgent: (spec: SubagentSpec, ctx: SubagentBuildContext) => Agent | Promise<Agent>;
+  /**
+   * Observer for each child's live agent events — streamed output and tool
+   * activity — tagged with the child id. Events are not persisted; a child
+   * resumed by `open()` reports only what happens from then on.
+   */
+  onEvent?: (id: string, event: AgentEvent) => void;
 }
 
 interface SubagentRecord {
@@ -414,6 +418,9 @@ export class SubagentPool {
           agent,
           threadId: child.record.threadId,
           signal: abort.signal,
+          ...(this.#opts.onEvent
+            ? { onEvent: (event: AgentEvent) => this.#opts.onEvent!(child.record.id, event) }
+            : {}),
           onCheckpoint: (state) => {
             child.run = structuredClone(state);
             this.#publish();
