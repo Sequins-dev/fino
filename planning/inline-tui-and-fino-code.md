@@ -167,8 +167,20 @@ rebuilt on what `main` already has:
   the parent with their reports, approvals surfaced from either seat, and
   recovery of interrupted runs. `fino code "<prompt>"` and
   `fino code sessions` drive it. The interactive interface on
-  `renderInline()` follows on the same engine. Not carried over yet: #34's
-  docs and Fino-specific tools and `--max-cost`.
+  `renderInline()` follows on the same engine. #34's docs and Fino-specific
+  tools followed as `docs_search`, `docs_show`, `fino_lint`, `fino_fmt`,
+  `fino_test` and `fino_bench`, each a `commandTool()` — the generic
+  sandboxed-program tool `shell` is now built on — running this binary under
+  the shell's strict sandbox rather than #34's unsandboxed child process or
+  in-process task with console capture. `fino_install` (needs network) and
+  `fino_init` (`write_file` covers it) were dropped. The docs tools cover the
+  project's own `fino doc build` index; Fino's own guides are not embedded in
+  the binary, so they are not searchable from an unrelated project. Making the
+  sandbox run `fino` exposed two fixes: Seatbelt now grants metadata on the
+  ancestors of granted roots (path resolution failed without it), and
+  `FINO_SQLITE_LIBRARY` lets the sandboxed child load the library its parent
+  did. `--max-cost` is one `fino:ai/budget` `Budget` shared by the parent and
+  sub-agents, refusing models `PRICING` cannot price.
 - **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main
   deliberately does not persist transcripts in memory; if a human-readable
   JSONL mirror is still wanted it is an opt-in observer of session events, not

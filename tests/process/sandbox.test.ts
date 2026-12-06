@@ -3,7 +3,15 @@
  * of policy that cannot be enforced, and platform-appropriate report wording.
  */
 import { describe, it } from 'fino:test/test';
-import { os, Process, processSandboxCapabilities } from 'fino:process';
+import { DiskFileSystem } from 'fino:file';
+import { os, pid, Process, processSandboxCapabilities } from 'fino:process';
+const fs = new DiskFileSystem();
+async function exists(path: string): Promise<boolean> {
+  return fs.stat(path).then(
+    () => true,
+    () => false,
+  );
+}
 function joinChunks(chunks: Uint8Array[]): string {
   const total = chunks.reduce((n, c) => n + c.byteLength, 0);
   const merged = new Uint8Array(total);
@@ -155,6 +163,48 @@ describe('strict sandbox pre-spawn network rejection', () => {
   });
 });
 describe('strict sandbox launcher preserves the Process contract', () => {
+  it('resolves paths inside a confined filesystem grant', async (t) => {
+    const capabilities = processSandboxCapabilities();
+    if (!capabilities.strictAvailable) return;
+    const realpath = (await exists('/bin/realpath')) ? '/bin/realpath' : '/usr/bin/realpath';
+    if (!(await exists(realpath))) return;
+    // Canonicalizing a path stats every ancestor directory, so granting only a
+    // nested directory must still let the confined child resolve paths in it.
+    const base = `${await fs.realpath('/tmp')}/fino-sandbox-${pid}-${Date.now()}`;
+    const grant = `${base}/granted`;
+    const file = `${grant}/file.txt`;
+    await fs.mkdir(base);
+    await fs.mkdir(grant);
+    await fs.writeFile(file, new TextEncoder().encode('contents'));
+    try {
+      const systemRoots =
+        os === 'darwin'
+          ? ['/bin', '/usr', '/System', '/Library']
+          : ['/bin', '/usr', '/lib', '/lib64', '/etc'];
+      const readonly = [grant];
+      for (const root of systemRoots) if (await exists(root)) readonly.push(root);
+      const proc = new Process(realpath, [file], {
+        sandbox: { mode: 'strict', filesystem: { readonly } },
+      });
+      const out: Uint8Array[] = [];
+      const err: Uint8Array[] = [];
+      await Promise.all([
+        (async () => {
+          for await (const chunk of proc.stdout) out.push(chunk);
+        })(),
+        (async () => {
+          for await (const chunk of proc.stderr) err.push(chunk);
+        })(),
+      ]);
+      const { code } = await proc.wait();
+      t.equal(code, 0, `confined realpath succeeds (stderr: ${joinChunks(err).trim()})`);
+      t.equal(joinChunks(out).trim(), file, 'prints the canonical path');
+    } finally {
+      await fs.unlink(file);
+      await fs.rmdir(grant);
+      await fs.rmdir(base);
+    }
+  });
   it('streams stdin to stdout under a strict sandbox', async (t) => {
     const capabilities = processSandboxCapabilities();
     if (!capabilities.strictAvailable) return;

@@ -65,7 +65,10 @@ function quotePath(path: string): string {
  * The `filesystem` argument governs path confinement. Each `readonly` entry
  * becomes an allowed `file-read*` subtree and each `writable` entry an allowed
  * `file-read* file-write*` subtree; entries are canonicalized with realpath
- * because Seatbelt matches against the resolved path. When `filesystem` is
+ * because Seatbelt matches against the resolved path. Every ancestor directory
+ * of those subtrees also gets `file-read-metadata` (stat, not listing or
+ * contents), because resolving any path inside a subtree walks its ancestors.
+ * When `filesystem` is
  * absent, or lists neither readonly nor writable paths, all reads are allowed —
  * parity with an unconfined strict spawn — and only writes, exec, and network
  * remain governed.
@@ -122,11 +125,20 @@ export function generateSeatbeltProfile(
   if (readonly.length === 0 && writable.length === 0) {
     lines.push('(allow file-read*)');
   } else {
-    for (const path of readonly) {
-      lines.push(`(allow file-read* (subpath ${quotePath(realpathSync(path))}))`);
+    const readRoots = readonly.map(realpathSync);
+    const writeRoots = writable.map(realpathSync);
+    for (const root of readRoots) lines.push(`(allow file-read* (subpath ${quotePath(root)}))`);
+    for (const root of writeRoots) {
+      lines.push(`(allow file-read* file-write* (subpath ${quotePath(root)}))`);
     }
-    for (const path of writable) {
-      lines.push(`(allow file-read* file-write* (subpath ${quotePath(realpathSync(path))}))`);
+    // Resolving a path inside a granted subtree (realpath, getcwd, a module
+    // loader canonicalizing an import) lstat()s every ancestor directory.
+    // Allow metadata — not listing or contents — on exactly those ancestors.
+    const ancestors = ancestorDirectories([...readRoots, ...writeRoots]);
+    if (ancestors.length > 0) {
+      lines.push(
+        `(allow file-read-metadata ${ancestors.map((p) => `(literal ${quotePath(p)})`).join(' ')})`,
+      );
     }
   }
   const outbound = network?.outbound ?? [];
@@ -134,4 +146,20 @@ export function generateSeatbeltProfile(
   if (outbound.some((rule) => rule.action === 'allow')) lines.push('(allow network-outbound)');
   if (inbound.some((rule) => rule.action === 'allow')) lines.push('(allow network-inbound)');
   return lines.join('\n') + '\n';
+}
+/**
+ * Every proper ancestor directory of the given absolute paths, root first,
+ * deduplicated. `/a/b` and `/a/c` yield `["/", "/a"]`.
+ */
+function ancestorDirectories(paths: string[]): string[] {
+  const out = new Set<string>();
+  for (const path of paths) {
+    let end = path.lastIndexOf('/');
+    while (end > 0) {
+      out.add(path.slice(0, end));
+      end = path.lastIndexOf('/', end - 1);
+    }
+    if (path !== '/') out.add('/');
+  }
+  return [...out].sort();
 }

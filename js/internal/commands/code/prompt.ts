@@ -27,6 +27,8 @@ export interface CodePromptOptions {
   role?: 'main' | 'subagent';
   /** Describe the `subagent_*` tools. Applies to the main seat only. */
   subagents?: boolean;
+  /** Describe the `docs_*` and `fino_*` tools. */
+  finoTools?: boolean;
 }
 
 const PLATFORM = `You are the Fino coding agent: a terminal assistant for building applications with the Fino runtime and for developing Fino itself.
@@ -61,9 +63,16 @@ Never guess a module's API. Find it in the source or the guides before using it:
 # Working style
 
 - Read code before changing it; prefer \`edit_file\` with small, exact replacements over rewriting files.
-- Verify changes by running the relevant tests or a targeted script through \`shell\`.
+- Verify changes by running the relevant tests (\`fino_test\` when available) or a targeted script through \`shell\`.
 - Report results factually. If a test fails, show the failure instead of claiming success.
 - Keep answers terse: the user is a developer in a terminal.`;
+
+const FINO_TOOLS = `
+
+# Fino tools
+
+- \`docs_search\` and \`docs_show\` query the project's \`fino doc build\` index: use them to find which module or symbol serves a use case before reading its source.
+- \`fino_lint\` reports lint diagnostics. When available, \`fino_fmt\` formats, and \`fino_test\` and \`fino_bench\` run tests and benchmarks; prefer them to spelling \`fino\` commands through \`shell\`.`;
 
 const SUBAGENT_PARENT = `
 
@@ -101,6 +110,7 @@ You are in plan mode. Your tools are read-only: research the code and docs, then
  */
 export function codeSystemPrompt(opts: CodePromptOptions): string {
   const parts = [PLATFORM, `\n\nProject root: ${opts.cwd}`];
+  if (opts.finoTools) parts.push(FINO_TOOLS);
   if (opts.role === 'subagent') parts.push(SUBAGENT_ROLE);
   else if (opts.subagents) parts.push(SUBAGENT_PARENT);
   if (opts.planMode) parts.push(PLAN);

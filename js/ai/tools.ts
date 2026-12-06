@@ -29,6 +29,12 @@
  * explicitly. Commands see only the environment variables in `environment`,
  * which defaults to `PATH`, `HOME`, `LANG` and `TERM` from this process.
  *
+ * `commandTool()` is the mechanism under `shell`: it turns any program and an
+ * argument shape into a tool with the same sandbox, timeout, cancellation and
+ * capped-output contract, running the program directly from an argument
+ * vector rather than through a shell. Use it to give an agent a narrow,
+ * typed command (`git status`, a project's test runner) instead of `shell`.
+ *
  * ## Approval and limits
  *
  * Mutating tools declare `requiresApproval` unless `approval` is `'never'`,
@@ -642,24 +648,89 @@ async function defaultSandbox(
 }
 
 /**
- * Build `shell`: run a command from `cwd` under the strict process sandbox.
- *
- * The command runs as `/bin/sh -c` with the grant's read and write roots,
- * no network access, and only `environment`. The shell is killed on timeout or
- * run cancellation. Descendants it started are not, because the runtime has no
- * process-group kill yet, but the tool stops reading their output 1 s after
- * the shell exits, so a background process cannot hold a call open. The result reports the exit code and capped stdout and
- * stderr; a non-zero exit, a timeout, or a sandbox that cannot be enforced is
- * an error result. Requires approval unless `approval` is `'never'`.
+ * Options for `commandTool()`: the shell options plus the command's name,
+ * description, arguments and argument vector.
  *
  * ```ts no_run
- * import { shellTool } from 'fino:ai/tools';
+ * import { commandTool, type CommandToolOptions } from 'fino:ai/tools';
+ * import { v } from 'fino:validate';
  *
- * const shell = shellTool({ cwd: '/repo' });
+ * const options: CommandToolOptions<{ path: string }> = {
+ *   cwd: '/repo',
+ *   name: 'word_count',
+ *   description: 'Count the lines, words and bytes in a project file.',
+ *   parameters: { path: v.string().describe('File path relative to the project root') },
+ *   command: ({ path }) => ['/usr/bin/wc', '--', path],
+ *   mutates: false,
+ * };
+ * const wordCount = commandTool(options);
  * ```
  */
-export function shellTool(opts: ShellToolOptions): Tool {
+export interface CommandToolOptions<Args extends object> extends ShellToolOptions {
+  /** Tool name shown to the model. */
+  name: string;
+  /** What the command does and when to use it. */
+  description: string;
+  /**
+   * Property shape of the call arguments, as passed to `v.object()`. The tool
+   * adds an optional `timeoutMs` property, so the shape may not declare one.
+   */
+  parameters?: Record<string, unknown>;
+  /**
+   * Argument vector for one validated call, or a promise of one. The first
+   * element is the absolute path of the program; it is run directly, not
+   * through a shell. Throwing (or rejecting) refuses the call with the error
+   * message as its result.
+   */
+  command: (args: Args) => string[] | Promise<string[]>;
+  /**
+   * Whether a call may change files or run project code. Mutating tools are
+   * marked with side effects and, unless `approval` is `'never'`,
+   * `requiresApproval`. Defaults to `true`.
+   */
+  mutates?: boolean;
+  /** Risk category for approval UIs. Defaults to `'executes commands'`. */
+  risk?: string;
+}
+
+/**
+ * Build a tool that runs one program from `cwd` under the strict process
+ * sandbox, with arguments derived from the call.
+ *
+ * The program runs directly from the argument vector `command` returns, with
+ * the grant's read and write roots, read-only `systemRoots`, no network
+ * access, and only `environment` (or under `sandbox` when given). It is killed
+ * on timeout or run cancellation. Descendants it started are not, because the
+ * runtime has no process-group kill yet, but the tool stops reading their
+ * output 1 s after the program exits, so a background process cannot hold a
+ * call open. The result reports the exit code and capped stdout and stderr; a
+ * non-zero exit, a timeout, an invalid argument vector, or a sandbox that
+ * cannot be enforced is an error result.
+ *
+ * ```ts no_run
+ * import { commandTool } from 'fino:ai/tools';
+ *
+ * const status = commandTool<Record<string, never>>({
+ *   cwd: '/repo',
+ *   name: 'git_status',
+ *   description: 'Show the working tree status.',
+ *   command: () => ['/usr/bin/git', 'status', '--short'],
+ *   mutates: false,
+ * });
+ * ```
+ */
+export function commandTool<Args extends object>(opts: CommandToolOptions<Args>): Tool {
   const ws = workspace(opts);
+  if (typeof opts.name !== 'string' || opts.name.length === 0) {
+    throw new TypeError('commandTool requires a name');
+  }
+  if (typeof opts.command !== 'function') {
+    throw new TypeError('commandTool requires a command function');
+  }
+  const shape = opts.parameters ?? {};
+  if (Object.hasOwn(shape, 'timeoutMs')) {
+    throw new TypeError('commandTool parameters may not declare timeoutMs');
+  }
   const environment = { ...(opts.environment ?? defaultEnvironment()) };
   const systemRoots = opts.systemRoots ?? SYSTEM_ROOTS;
   if (!Array.isArray(systemRoots) || systemRoots.some((root) => !isAbsolute(root))) {
@@ -671,37 +742,43 @@ export function shellTool(opts: ShellToolOptions): Tool {
   if (!Number.isSafeInteger(maxTimeoutMs) || maxTimeoutMs < 1) {
     throw new RangeError('maxTimeoutMs must be a positive integer');
   }
+  const defaultTimeoutMs = Math.min(DEFAULT_SHELL_TIMEOUT_MS, maxTimeoutMs);
+  const mutates = opts.mutates ?? true;
   return defineTool({
-    name: 'shell',
-    description:
-      'Run a shell command from the project root and return its exit code, stdout, and ' +
-      'stderr. Use for builds, tests, git, and other project commands. Runs in a sandbox ' +
-      'limited to the project files, without network access.',
+    name: opts.name,
+    description: opts.description,
     parameters: v.object({
-      command: v.string().describe('Command line passed to /bin/sh -c'),
+      ...shape,
       timeoutMs: v
         .integer()
         .min(1)
         .max(maxTimeoutMs)
         .optional()
-        .describe(
-          `Kill the command after this many milliseconds (default ${Math.min(DEFAULT_SHELL_TIMEOUT_MS, maxTimeoutMs)})`,
-        ),
+        .describe(`Kill the command after this many milliseconds (default ${defaultTimeoutMs})`),
     }),
-    risk: 'executes commands',
-    sideEffects: true,
-    requiresApproval: ws.approval,
-    execute: async (
-      {
-        command,
-        timeoutMs = Math.min(DEFAULT_SHELL_TIMEOUT_MS, maxTimeoutMs),
-      }: { command: string; timeoutMs?: number },
-      ctx,
-    ) => {
+    risk: opts.risk ?? 'executes commands',
+    sideEffects: mutates,
+    requiresApproval: mutates && ws.approval,
+    execute: async (input: Args & { timeoutMs?: number }, ctx) => {
       ctx.signal.throwIfAborted();
+      const { timeoutMs = defaultTimeoutMs, ...args } = input;
+      let argv: string[];
+      try {
+        argv = await opts.command(args as unknown as Args);
+      } catch (error) {
+        return failure(message(error));
+      }
+      const program = Array.isArray(argv) ? argv[0] : undefined;
+      if (
+        typeof program !== 'string' ||
+        !isAbsolute(program) ||
+        argv.some((arg) => typeof arg !== 'string')
+      ) {
+        return failure('The command must be a non-empty argument vector with an absolute program');
+      }
       let proc: Process;
       try {
-        proc = new Process('/bin/sh', ['-c', command], {
+        proc = new Process(program, argv.slice(1), {
           cwd: ws.cwd,
           env: environment,
           sandbox: await policy(),
@@ -748,6 +825,33 @@ export function shellTool(opts: ShellToolOptions): Tool {
         ctx.signal.removeEventListener('abort', stop);
       }
     },
+  });
+}
+
+/**
+ * Build `shell`: run a command line from `cwd` under the strict process
+ * sandbox.
+ *
+ * `shell` is the `commandTool()` that runs `/bin/sh -c <command>`, so it has
+ * the same sandbox, environment, timeout, cancellation and output contract.
+ * Requires approval unless `approval` is `'never'`.
+ *
+ * ```ts no_run
+ * import { shellTool } from 'fino:ai/tools';
+ *
+ * const shell = shellTool({ cwd: '/repo' });
+ * ```
+ */
+export function shellTool(opts: ShellToolOptions): Tool {
+  return commandTool<{ command: string }>({
+    ...opts,
+    name: 'shell',
+    description:
+      'Run a shell command from the project root and return its exit code, stdout, and ' +
+      'stderr. Use for builds, tests, git, and other project commands. Runs in a sandbox ' +
+      'limited to the project files, without network access.',
+    parameters: { command: v.string().describe('Command line passed to /bin/sh -c') },
+    command: ({ command }) => ['/bin/sh', '-c', command],
   });
 }
 

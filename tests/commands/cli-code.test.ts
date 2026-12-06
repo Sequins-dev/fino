@@ -199,6 +199,8 @@ describe('fino code', () => {
       const names = request.tools.map((tool) => tool.function.name);
       t.ok(names.includes('read_file'));
       t.notOk(names.includes('write_file') || names.includes('shell'), names.join(','));
+      t.ok(['docs_search', 'docs_show', 'fino_lint'].every((name) => names.includes(name)));
+      t.notOk(names.some((name) => ['fino_fmt', 'fino_test', 'fino_bench'].includes(name)));
     } finally {
       await server.close();
       await ws.done();
@@ -212,6 +214,12 @@ describe('fino code', () => {
       const conflict = await fino(ws.root, server.url, ['--plan', '--auto', 'x']);
       t.notEqual(conflict.code, 0);
       t.ok(conflict.stderr.includes('--plan and --auto conflict'), conflict.stderr);
+      const zero = await fino(ws.root, server.url, ['--max-cost', '0', 'x']);
+      t.notEqual(zero.code, 0);
+      t.ok(zero.stderr.includes('--max-cost must be a positive number'), zero.stderr);
+      const unpriced = await fino(ws.root, server.url, ['--max-cost', '1', 'x']);
+      t.notEqual(unpriced.code, 0);
+      t.ok(unpriced.stderr.includes('--max-cost cannot price model'), unpriced.stderr);
       const empty = await fino(ws.root, server.url, ['sessions']);
       t.equal(empty.code, 0, empty.stderr);
       t.equal(empty.stdout, 'No sessions yet.\n');
