@@ -195,6 +195,9 @@ describe('fino code interactive interface', () => {
     try {
       await type(pty, 'take your time');
       await pty.waitFor((term) => /esc to interrupt/.test(screen(term)), STARTUP);
+      // Interrupt only once the request holds the scripted answer; an earlier Esc
+      // aborts before sending, leaving that answer for the next turn.
+      await pty.waitFor(() => server.requests.length === 1, STARTUP);
       await pty.sendKey('escape');
       await pty.waitFor((term) => screen(term).includes('Interrupted.'), STARTUP);
       slow.release();
