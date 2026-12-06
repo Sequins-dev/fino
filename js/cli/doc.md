@@ -59,6 +59,8 @@ fino doc show bench.Group.measure
 | --- | --- | --- |
 | `symbol` | string | Required. Symbol id or name to display. |
 | `--fino` | boolean | Show from the Fino runtime's own documentation instead of the project's. |
+| `--packages` | boolean | Show from the documentation of the project's direct dependencies. |
+| `--package NAME` | string | Show from one installed package's documentation. Repeatable. |
 
 `show` reads generated docs data, so run `fino doc build` first when source
 comments have changed.
@@ -77,6 +79,8 @@ fino doc search task parse
 | --- | --- | --- |
 | `query...` | strings | Required. Search terms. Multiple words are joined into one query. |
 | `--fino` | boolean | Search the Fino runtime's own documentation instead of the project's. |
+| `--packages` | boolean | Search the documentation of the project's direct dependencies. |
+| `--package NAME` | string | Search one installed package's documentation. Repeatable. |
 
 Search returns matching modules, symbols, guides, and sections from the
 generated docs database.
@@ -98,6 +102,24 @@ takes about as long as `fino doc build` over the runtime, and stores it in
 `$XDG_CACHE_HOME/fino/docs` (or `~/.cache/fino/docs`). Later lookups from any
 project reuse it until the binary changes; the cache keeps the builds of the
 three most recently built binaries.
+
+## Installed packages' documentation
+
+`--packages` points `show` and `search` at the packages the project depends on
+directly, as recorded by `fino install` in `.fino/package-map.json`, and
+`--package NAME` at one installed package, direct or not:
+
+```sh
+fino doc search --packages parse
+fino doc show --package zod ZodType
+```
+
+Each result names the package and version it came from. A package is
+documented from its type declarations when it ships any, otherwise from its
+TypeScript or JavaScript sources, with its README as a guide. Each release is
+built once on first use into the same cache as the runtime's documentation and
+shared by every project that installs it. A package with nothing to document
+is listed under "Not documented" instead of failing the search.
 
 ## test
 
