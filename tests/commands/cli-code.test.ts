@@ -3,6 +3,7 @@ import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { serveHttp, type HttpRequestHandler } from 'fino:net/http/server';
 import { Process, env, execPath, pid } from 'fino:process';
+import { openPty } from 'fino:test/pty';
 
 const fs = new DiskFileSystem();
 const decoder = new TextDecoder();
@@ -217,6 +218,39 @@ describe('fino code', () => {
       t.notOk(await exists(`${ws.root}/.fino`), 'listing does not create the store');
       t.equal(server.requests.length, 0);
     } finally {
+      await server.close();
+      await ws.done();
+    }
+  });
+});
+
+describe('fino code on a terminal', () => {
+  it('shows the complete arguments before asking for approval', async (t) => {
+    const ws = await project();
+    const marker = 'TAIL_OF_A_LONG_COMMAND';
+    const command = `echo ${'x'.repeat(300)} && ${marker}`;
+    const server = fakeOpenAI([toolChunks('shell', { command }), textChunks('Left it alone.')]);
+    const pty = await openPty(execPath, ['code', 'run', 'it'], {
+      cols: 200,
+      rows: 60,
+      cwd: ws.root,
+      env: {
+        OPENAI_BASE_URL: server.url,
+        PATH: env.PATH ?? '/usr/bin:/bin',
+        ...(env.HOME ? { HOME: env.HOME } : {}),
+      },
+    });
+    try {
+      const screen = (term: { text(): string[] }) => term.text().join('');
+      await pty.waitFor((term) => screen(term).includes('Allow shell?'), { timeout: 30_000 });
+      t.ok(screen(pty.term).includes(marker), 'the end of a long command is visible');
+      await pty.send('n');
+      await pty.sendKey('enter');
+      await pty.waitFor((term) => screen(term).includes('Left it alone.'), { timeout: 30_000 });
+      t.equal(await pty.waitExit({ timeout: 30_000 }), 0);
+      t.ok(transcript(server.requests[1]!).includes('the user declined'));
+    } finally {
+      await pty.close();
       await server.close();
       await ws.done();
     }

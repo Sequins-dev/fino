@@ -87,7 +87,8 @@ async function emitJson<T extends TaskJsonValue>(ctx: TaskContext, value: T): Pr
   return value;
 }
 
-function describeCall(name: string, args: unknown): string {
+/** One-line call summary for logs; never used to ask for approval. */
+function summarizeCall(name: string, args: unknown): string {
   const json = JSON.stringify(args ?? {});
   return `${name} ${json.length > 200 ? `${json.slice(0, 199)}…` : json}`;
 }
@@ -151,11 +152,18 @@ async function settleApprovals(
   while (current.status === 'suspended' && current.approvals.length > 0) {
     const approval = current.approvals[0]!;
     const who = approval.agent === 'main' ? '' : `${approval.agent}: `;
-    const call = describeCall(approval.request.toolName, approval.request.args);
-    const approved = ctx.prompt?.isInteractive
-      ? await ctx.prompt.confirm({ label: `Allow ${who}${call}?`, defaultValue: false })
-      : false;
-    if (!approved && !ctx.prompt?.isInteractive) await write(ctx, `\n[rejected ${who}${call}]\n`);
+    const { toolName, args } = approval.request;
+    let approved = false;
+    if (ctx.prompt?.isInteractive) {
+      // Show the complete arguments: a truncated summary could hide what is approved.
+      await write(ctx, `\n${who}${toolName} ${JSON.stringify(args ?? {}, null, 2)}\n`);
+      approved = await ctx.prompt.confirm({
+        label: `Allow ${who}${toolName}?`,
+        defaultValue: false,
+      });
+    } else {
+      await write(ctx, `\n[rejected ${who}${summarizeCall(toolName, args)}]\n`);
+    }
     current = await engine.decide(
       approval,
       approved
