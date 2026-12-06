@@ -656,6 +656,7 @@ describe('CLI commands: test', () => {
             JSON.parse(completion.activeHandles ?? '{}'),
             {
               reads: 1,
+              referencedReads: 1,
               writes: 0,
               timers: 0,
               referencedTimers: 0,

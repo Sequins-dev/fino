@@ -52,6 +52,7 @@ async function connectPoolEntry(
   options?: {
     idleMs?: number;
     maxBufferedBodyBytes?: number;
+    liveness?: { ref(): unknown; unref(): unknown };
   },
 ) {
   const sock = await Socket.connect({
@@ -1238,4 +1239,35 @@ describe('global fetch() — protocol override', () => {
       }
     },
   );
+});
+
+describe('H2PoolEntry — liveness', () => {
+  it('unreferences its connection only while idle', { skip }, async (t) => {
+    // Global Request and Response are the runtime's own classes; only their
+    // declared types differ.
+    const server = serveHttp({ port: 0 }, (async () => {
+      await loop.timeout(50);
+      return new Response('ok');
+    }) as never);
+    const calls: string[] = [];
+    const liveness = { ref: () => calls.push('ref'), unref: () => calls.push('unref') };
+    const entry = await connectPoolEntry(server.port, { liveness });
+    try {
+      t.deepEqual(calls, ['unref'], 'a new entry is idle');
+      const sent = entry.send(makeReq(`http://127.0.0.1:${server.port}/`) as never);
+      await loop.timeout(20);
+      t.deepEqual(calls, ['unref', 'ref'], 'a request in flight keeps the connection referenced');
+      const response = await sent;
+      t.equal(await response.text(), 'ok');
+      await loop.timeout(10);
+      t.deepEqual(
+        calls,
+        ['unref', 'ref', 'unref'],
+        'referenced while the stream is in flight, idle again once it completes',
+      );
+    } finally {
+      await entry.close();
+      await server.close();
+    }
+  });
 });

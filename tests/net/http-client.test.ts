@@ -4,6 +4,7 @@
 import { describe, it } from 'fino:test/test';
 import { serve, serveHttp } from 'fino:net/http/server';
 import { HttpClient } from 'fino:net/http/client';
+import { Process, execPath } from 'fino:process';
 import { EventSourceWriter } from 'fino:net/http/eventstream';
 import { BytesWriter } from 'fino:stream';
 import { MessageEvent } from 'fino:net/http/websocket';
@@ -896,5 +897,47 @@ describe('connection security policy isolation', { exclusive: true }, () => {
         }
       },
     );
+  }
+});
+
+describe('HttpClient idle connections', () => {
+  const fixture = new URL('../fixtures/http-idle-client.ts', import.meta.url).pathname;
+  const decoder = new TextDecoder();
+  async function readAll(stream: AsyncIterable<Uint8Array>): Promise<string> {
+    let text = '';
+    for await (const chunk of stream) text += decoder.decode(chunk, { stream: true });
+    return text + decoder.decode();
+  }
+
+  // The pool's idle eviction is 60s; a process held open by an idle
+  // connection would still be running well past this bound.
+  const EXIT_BOUND_MS = 20_000;
+
+  for (const [protocol, skipCase] of [
+    ['http/1.1', false],
+    ['h2', skipH2],
+  ] as const) {
+    it(`do not keep a process alive (${protocol})`, { skip: skipCase }, async (t) => {
+      const tls = protocol === 'h2';
+      const server = serveHttp(
+        { port: 0, ...(tls ? { tls: { cert: CERT_PATH, key: KEY_PATH } } : {}) },
+        (async () => new Response('pooled')) as never,
+      );
+      try {
+        const url = `${tls ? 'https' : 'http'}://127.0.0.1:${server.port}/`;
+        const proc = new Process(execPath, ['run', fixture, url, protocol]);
+        proc.stdin.close();
+        const output = Promise.all([readAll(proc.stdout), readAll(proc.stderr)]);
+        const bound = loop.timeout(EXIT_BOUND_MS);
+        const exited = await Promise.race([proc.wait().then(() => true), bound.then(() => false)]);
+        bound.cancel();
+        if (!exited) proc.kill();
+        const [stdout, stderr] = await output;
+        t.ok(exited, `the process exited within ${EXIT_BOUND_MS}ms`);
+        t.equal(stdout.trim(), `200 pooled ${protocol}`, stderr);
+      } finally {
+        await server.close();
+      }
+    });
   }
 });

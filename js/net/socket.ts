@@ -2272,6 +2272,8 @@ export class Socket {
    * @internal
    */
   #closed: boolean;
+  /** Set by `unref()`; cleared by `ref()` and before the descriptor closes. */
+  #unreferenced = false;
   /**
    * Wrap an already-open socket fd.
    *
@@ -2324,6 +2326,34 @@ export class Socket {
     return this.#localAddr;
   }
   /**
+   * Stop pending and future reads on this socket from keeping the Realm alive.
+   *
+   * For connections parked idle in a pool: a background reader that only
+   * waits to notice the peer closing should not prevent the process from
+   * exiting. Writes and other work are unaffected. Undo it with `ref()`;
+   * closing the socket undoes it too. Returns the socket.
+   *
+   * ```ts no_run
+   * socket.unref(); // idle in the pool
+   * socket.ref();   // carrying a request again
+   * ```
+   */
+  unref(): this {
+    if (!this.#closed && !this.#unreferenced) {
+      this.#unreferenced = true;
+      loop.unrefReads(this.#fd);
+    }
+    return this;
+  }
+  /** Undo `unref()`: reads on this socket keep the Realm alive again. */
+  ref(): this {
+    if (this.#unreferenced) {
+      this.#unreferenced = false;
+      loop.refReads(this.#fd);
+    }
+    return this;
+  }
+  /**
    * Whether `close()` has been called or both split halves have closed.
    *
    * ```ts no_run
@@ -2353,6 +2383,7 @@ export class Socket {
     let closeCount = 0;
     const onBothClosed = function onBothClosed() {
       if (++closeCount === 2) {
+        self.ref();
         self.#closed = true;
         close(fd);
       }
@@ -2382,6 +2413,7 @@ export class Socket {
    */
   close(): void {
     if (this.#closed) return;
+    this.ref();
     this.#closed = true;
     loop.removeRead(this.#fd);
     loop.removeWrite(this.#fd);

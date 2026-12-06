@@ -56,6 +56,8 @@
  */
 import { buildWireResponse, Headers, Request, Response } from 'internal:net/http/wire';
 import { Nghttp2Session } from './h2/session.ts';
+import * as loop from 'internal:runtime/loop';
+import type { CancelablePromise } from 'internal:runtime/loop';
 import type { H2StreamCallbacks } from './h2/session.ts';
 import { HttpBodyQueue, HttpStreamError } from './stream.ts';
 import {
@@ -88,6 +90,12 @@ interface H2PoolEntryOptions {
   idleMs?: number;
   /** Maximum unread response bytes buffered for each stream. Defaults to 16 MiB. */
   maxBufferedBodyBytes?: number;
+  /**
+   * The connection's liveness handle, normally its socket. The entry calls
+   * `unref()` while idle, so a pooled connection never keeps the Realm alive
+   * on its own, and `ref()` while it carries streams.
+   */
+  liveness?: { ref(): unknown; unref(): unknown };
 }
 // ---------------------------------------------------------------------------
 // Per-stream state inside a pool entry
@@ -220,7 +228,7 @@ export class H2PoolEntry {
    *
    * @internal
    */
-  #idleTimer: ReturnType<typeof setTimeout> | null = null;
+  #idleTimer: CancelablePromise | null = null;
   /**
    * Idle timeout in milliseconds before an idle connection self-evicts.
    *
@@ -229,6 +237,8 @@ export class H2PoolEntry {
   readonly #idleMs: number;
   /** Maximum unread response bytes buffered by any one stream. */
   readonly #maxBufferedBodyBytes: number;
+  readonly #liveness: { ref(): unknown; unref(): unknown } | undefined;
+  #referenced = true;
   /**
    * Create a pool entry around a client nghttp2 session and split streams.
    *
@@ -252,6 +262,7 @@ export class H2PoolEntry {
     this.#writer = writer;
     this.#idleMs = options.idleMs ?? IDLE_MS;
     this.#maxBufferedBodyBytes = options.maxBufferedBodyBytes ?? 16 * 1024 * 1024;
+    this.#liveness = options.liveness;
     void (async () => {
       for await (const drain of this.#drains.reader) await drain();
     })();
@@ -408,6 +419,8 @@ export class H2PoolEntry {
         reused,
       });
     });
+    // The connection is busy now: disarm idle eviction and keep it referenced.
+    this.#resetIdleTimer();
     const stream = this.#streams.get(streamId)!;
     const signal = req.signal;
     if (signal.aborted) {
@@ -468,6 +481,7 @@ export class H2PoolEntry {
       const error = reason instanceof Error ? reason : new Error(String(reason));
       this.#failStream(stream, error);
       this.#streams.delete(stream.streamId);
+      this.#resetIdleTimer();
       this.#session.submitRstStream(stream.streamId, H2_CANCEL);
       await this.drainWrite().catch(() => {});
     }
@@ -888,13 +902,22 @@ export class H2PoolEntry {
    * @internal
    */
   #resetIdleTimer(): void {
-    this.#clearIdleTimer();
-    if (this.#closed || this.#goingAway) return;
-    if (this.#streams.size > 0) return;
-    this.#idleTimer = setTimeout(() => {
+    this.#idleTimer?.cancel();
+    this.#idleTimer = null;
+    if (this.#closed || this.#goingAway || this.#streams.size > 0) {
+      this.#setReferenced(true);
+      return;
+    }
+    // Unreferenced: an idle connection must not keep the Realm alive.
+    const idle = loop.timeout(this.#idleMs).unref();
+    this.#idleTimer = idle;
+    this.#setReferenced(false);
+    void idle.then(() => {
+      if (this.#idleTimer !== idle) return;
+      this.#idleTimer = null;
       this.#goingAway = true;
       void this.close();
-    }, this.#idleMs);
+    });
   }
   /**
    * Cancel and forget the idle-eviction timer if one is armed.
@@ -903,9 +926,17 @@ export class H2PoolEntry {
    */
   #clearIdleTimer(): void {
     if (this.#idleTimer !== null) {
-      clearTimeout(this.#idleTimer);
+      this.#idleTimer.cancel();
       this.#idleTimer = null;
     }
+    this.#setReferenced(true);
+  }
+  /** Tell the liveness handle when idleness changes; repeated calls are no-ops. */
+  #setReferenced(referenced: boolean): void {
+    if (this.#referenced === referenced) return;
+    this.#referenced = referenced;
+    if (referenced) this.#liveness?.ref();
+    else this.#liveness?.unref();
   }
 }
 // ---------------------------------------------------------------------------

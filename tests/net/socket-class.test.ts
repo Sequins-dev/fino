@@ -398,3 +398,67 @@ describe('Socket lifecycle', () => {
     server.close();
   });
 });
+
+describe('Socket liveness', () => {
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+  async function connectedPair(): Promise<{ client: Socket; peer: Socket; done: () => void }> {
+    const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const port = (server.address as { port: number }).port;
+    const client = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port });
+    const peer = (await server.accept())!;
+    return {
+      client,
+      peer,
+      done: () => {
+        client.close();
+        peer.close();
+        server.close();
+      },
+    };
+  }
+
+  it('unref() stops a pending read from keeping the Realm alive until ref()', async (t) => {
+    const pair = await connectedPair();
+    try {
+      const [reader] = pair.client.split();
+      const before = loop._activeHandleCounts().referencedReads;
+      const pending = reader.read();
+      await settle();
+      t.equal(loop._activeHandleCounts().referencedReads, before + 1, 'a read is live work');
+      t.equal(pair.client.unref(), pair.client, 'unref() returns the socket');
+      t.equal(loop._activeHandleCounts().referencedReads, before, 'unreferenced while parked');
+      pair.client.ref();
+      t.equal(loop._activeHandleCounts().referencedReads, before + 1, 'ref() restores it');
+      pair.client.unref();
+      const [, peerWriter] = pair.peer.split();
+      await peerWriter.write(encodeUtf8('wake'));
+      await peerWriter.close();
+      const chunk = await pending;
+      t.equal(decodeUtf8(chunk.value!), 'wake', 'an unreferenced read still delivers data');
+    } finally {
+      pair.done();
+    }
+  });
+
+  it('closing an unreferenced socket clears the flag for a reused descriptor', async (t) => {
+    const first = await connectedPair();
+    first.client.unref();
+    const fd = first.client.fd;
+    first.done();
+    const second = await connectedPair();
+    try {
+      const [reader] = second.client.split();
+      const before = loop._activeHandleCounts().referencedReads;
+      void reader.read();
+      await settle();
+      t.equal(
+        loop._activeHandleCounts().referencedReads,
+        before + 1,
+        `a fresh socket${second.client.fd === fd ? ' on the reused descriptor' : ''} is referenced`,
+      );
+    } finally {
+      second.done();
+    }
+  });
+});
