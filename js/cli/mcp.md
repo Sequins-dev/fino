@@ -56,14 +56,23 @@ process sandbox with the root writable, read-only system directories, and all
 network access denied; where strict sandboxing is unavailable it returns an
 error instead of running unconfined.
 
-| Option        | Effect                                                      |
-| ------------- | ----------------------------------------------------------- |
-| `--root DIR`  | Bound the tools to `DIR` instead of the current directory.  |
-| `--read-only` | Serve only `list_files`, `read_file`, and `search_files`.   |
-| `--no-shell`  | Keep the editing tools but omit `shell`.                    |
-| `--http`      | Serve Streamable HTTP at `/mcp` instead of stdio.           |
-| `--port N`    | Port for `--http` (default 3090, `0` for any free port).    |
-| `--host ADDR` | Address for `--http` to bind (default `127.0.0.1`).         |
+`docs_search` and `docs_show` give the client the same documentation as
+[`fino code`](./code.md): by default the project's own
+[`fino doc build`](./doc.md) index, or with `source` set to `"fino"`,
+`"packages"`, or a package name, the documentation of the Fino runtime, the
+project's direct dependencies, or one installed package. They run `fino doc`
+under the same sandbox, writing only the project's `docs/` index and the
+shared docs cache, where runtime and package documentation is built on first
+use.
+
+| Option        | Effect                                                                    |
+| ------------- | ------------------------------------------------------------------------- |
+| `--root DIR`  | Bound the tools to `DIR` instead of the current directory.                |
+| `--read-only` | Serve only `list_files`, `read_file`, `search_files`, and the docs tools. |
+| `--no-shell`  | Keep the editing tools but omit `shell`.                                  |
+| `--http`      | Serve Streamable HTTP at `/mcp` instead of stdio.                         |
+| `--port N`    | Port for `--http` (default 3090, `0` for any free port).                  |
+| `--host ADDR` | Address for `--http` to bind (default `127.0.0.1`).                       |
 
 The tools run without fino's approval step: MCP clients confirm tool calls
 themselves and cannot answer a fino approval suspension. Use `--read-only` or

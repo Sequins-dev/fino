@@ -71,7 +71,7 @@ const FINO_TOOLS = `
 
 # Fino tools
 
-- \`docs_search\` and \`docs_show\` query the project's \`fino doc build\` index: use them to find which module or symbol serves a use case before reading its source.
+- \`docs_search\` and \`docs_show\` query documentation: use them to find which module or symbol serves a use case before reading its source. \`source\` picks the project's \`fino doc build\` index (default), \`"fino"\` for the Fino runtime's own \`fino:*\` modules and guides, \`"packages"\` for the project's dependencies, or one installed package by name. Check \`"fino"\` before guessing how a runtime API behaves.
 - \`fino_lint\` reports lint diagnostics. When available, \`fino_fmt\` formats, and \`fino_test\` and \`fino_bench\` run tests and benchmarks; prefer them to spelling \`fino\` commands through \`shell\`.`;
 
 const SUBAGENT_PARENT = `
