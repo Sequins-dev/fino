@@ -46,7 +46,7 @@
  * ```
  */
 import { agent, type Agent } from 'fino:ai/agent';
-import { anthropic, openai, type Model, type ProviderOptions } from 'fino:ai/model';
+import { anthropic, openai, type Model } from 'fino:ai/model';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import {
   Session,
@@ -156,11 +156,6 @@ export interface CodeModelOptions {
    * `OPENAI_BASE_URL`, and `FINO_CODE_MODEL`.
    */
   env: Readonly<Record<string, string | undefined>>;
-  /**
-   * HTTP client for provider requests. The caller owns it and closes it when
-   * done; the default creates one per model that is never closed.
-   */
-  client?: ProviderOptions['client'] | undefined;
 }
 
 /**
@@ -205,14 +200,12 @@ export function createCodeModel(opts: CodeModelOptions): Model {
     if (!hasAnthropic) throw new Error('fino code: ANTHROPIC_API_KEY is not set');
     return anthropic({
       apiKey: env.ANTHROPIC_API_KEY!,
-      ...(opts.client ? { client: opts.client } : {}),
       ...(id ? { model: id } : {}),
     });
   }
   if (!hasOpenAI) throw new Error('fino code: OPENAI_API_KEY or OPENAI_BASE_URL is not set');
   return openai({
     apiKey: env.OPENAI_API_KEY || 'local',
-    ...(opts.client ? { client: opts.client } : {}),
     ...(env.OPENAI_BASE_URL ? { baseUrl: env.OPENAI_BASE_URL } : {}),
     ...(id ? { model: id } : {}),
   });

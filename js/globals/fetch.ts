@@ -123,6 +123,8 @@ import { h3Available } from '../internal/net/http/h3/bindings.ts';
 import { brotliAvailable, createDecompressor } from 'fino:compress';
 import { topic } from 'fino:context/topic';
 import { otelRuntimeEvent, otelRuntimeTopic } from '../internal/opentelemetry/common.ts';
+import * as loop from 'internal:runtime/loop';
+import type { CancelablePromise } from 'internal:runtime/loop';
 import * as openssl from '../internal/openssl.ts';
 import { _resolveObjectURL } from './url.ts';
 import { _getBlobBytes } from './blob.ts';
@@ -324,7 +326,8 @@ interface H1PoolEntry {
   writer: BytesWriter;
   busy: boolean;
   requests: number;
-  idleTimer: ReturnType<typeof setTimeout> | null;
+  /** Unreferenced: an idle connection must not keep the Realm alive. */
+  idleTimer: CancelablePromise | null;
 }
 interface H1Lease {
   entry: H1PoolEntry;
@@ -335,7 +338,7 @@ function _acquireH1(key: string): H1Lease | null {
   const entry = _h1Pool.get(key);
   if (entry === undefined || entry.busy || entry.sock.closed) return null;
   if (entry.idleTimer !== null) {
-    clearTimeout(entry.idleTimer);
+    entry.idleTimer.cancel();
     entry.idleTimer = null;
   }
   entry.busy = true;
@@ -346,17 +349,20 @@ function _h1Lease(entry: H1PoolEntry): H1Lease {
     entry,
     release(reusable) {
       if (!reusable || entry.sock.closed) {
-        if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+        entry.idleTimer?.cancel();
         if (_h1Pool.get(entry.key) === entry) _h1Pool.delete(entry.key);
         _closeSocket(entry.sock);
         return;
       }
       entry.busy = false;
-      entry.idleTimer = setTimeout(() => {
-        if (entry.busy) return;
+      const idle = loop.timeout(6e4).unref();
+      entry.idleTimer = idle;
+      void idle.then(() => {
+        if (entry.idleTimer !== idle || entry.busy) return;
+        entry.idleTimer = null;
         if (_h1Pool.get(entry.key) === entry) _h1Pool.delete(entry.key);
         _closeSocket(entry.sock);
-      }, 6e4);
+      });
     },
   };
 }
@@ -1349,7 +1355,7 @@ async function _singleFetch(
     const [reader, writer] = sock.split();
     // ---- H2 via negotiated ALPN ----------------------------------------------
     if (isHttps && h2Available && (sock as TlsSocket).negotiatedProtocol === 'h2') {
-      const entry = createPoolEntry(reader, writer, { maxBufferedBodyBytes });
+      const entry = createPoolEntry(reader, writer, { maxBufferedBodyBytes, liveness: sock });
       _h2Pool.add(effectivePoolKey, entry);
       const outReq = new Request(url, {
         method,
@@ -2106,7 +2112,7 @@ export async function _closeFetchPoolSlot(origin: string, slot: string): Promise
   for (const [key, h1] of _h1Pool) {
     if (!key.startsWith(prefix)) continue;
     _h1Pool.delete(key);
-    if (h1.idleTimer !== null) clearTimeout(h1.idleTimer);
+    h1.idleTimer?.cancel();
     _closeSocket(h1.sock);
   }
   await _h2Pool.evictPrefix(prefix);

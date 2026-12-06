@@ -189,6 +189,10 @@ function rawBackend(): object {
   return (_raw ??= backend.create() as object);
 }
 const _reads: Map<number, (avail: number) => void> = new Map();
+// Read tokens whose pending watches do not count toward `alive()`. Keyed by
+// descriptor rather than by watch, so each re-armed read inherits it; the
+// descriptor owner clears it before closing so a reused number starts fresh.
+const _unreferencedReads: Set<number> = new Set();
 const _writes: Map<number, () => void> = new Map();
 const _timers: Map<number, () => void> = new Map();
 const _unreferencedTimers: Set<number> = new Set();
@@ -486,12 +490,13 @@ export function loopFd(): number {
  * Reports whether the loop still has work that could settle, so the outer run
  * loop knows to keep iterating.
  *
- * Returns true while any read, write, referenced timer, proc, completion, or
- * vnode watch is registered, while V8 has pending background tasks, or while
- * an `Atomics.waitAsync` waiter is outstanding. Unreferenced timers, signal
- * watches, and registered wake sources deliberately do NOT count as live work:
- * they can keep firing but should never on their own prevent the process from
- * exiting. `internal/main.ts` uses this to decide when to leave the run loop.
+ * Returns true while any referenced read, write, referenced timer, proc,
+ * completion, or vnode watch is registered, while V8 has pending background
+ * tasks, or while an `Atomics.waitAsync` waiter is outstanding. Reads on
+ * descriptors passed to `unrefReads()`, unreferenced timers, signal watches,
+ * and registered wake sources deliberately do NOT count as live work: they can
+ * keep firing but should never on their own prevent the process from exiting.
+ * `internal/main.ts` uses this to decide when to leave the run loop.
  *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
@@ -502,7 +507,7 @@ export function loopFd(): number {
 export function alive(): boolean {
   return (
     (_virtualTimers !== null && _virtualTimers.referencedSize() > 0) ||
-    _reads.size > 0 ||
+    _reads.size > _pendingUnreferencedReads() ||
     _writes.size > 0 ||
     _timers.size > _unreferencedTimers.size ||
     _procs.size > 0 ||
@@ -575,6 +580,7 @@ export function _schedulerPollingRequired(): boolean {
  */
 export function _activeHandleCounts(): {
   reads: number;
+  referencedReads: number;
   writes: number;
   timers: number;
   referencedTimers: number;
@@ -588,6 +594,7 @@ export function _activeHandleCounts(): {
 } {
   return {
     reads: _reads.size,
+    referencedReads: _reads.size - _pendingUnreferencedReads(),
     writes: _writes.size,
     timers: _timers.size,
     referencedTimers: _timers.size - _unreferencedTimers.size,
@@ -904,6 +911,35 @@ export function unregisterWakeSource(fd: number): void {
   _wakeSourceCallbacks.delete(token);
   if (_processReadiness || _raw === undefined) return;
   backend.removeRead(rawBackend(), fd);
+}
+function _pendingUnreferencedReads(): number {
+  let count = 0;
+  for (const token of _unreferencedReads) if (_reads.has(token)) count++;
+  return count;
+}
+/**
+ * Stop read watches on `fd` from keeping the Realm alive.
+ *
+ * Applies to the pending watch and every later `readable()` on the same
+ * descriptor until `refReads()`: the watches still fire, but `alive()` ignores
+ * them. Use it for connections parked idle in a pool, whose background reader
+ * waits only to notice the peer closing. The descriptor's owner must call
+ * `refReads()` before closing it, so a reused descriptor number does not
+ * inherit the flag.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * loop.unrefReads(fd); // idle: the pending read may fire but not hold the Realm
+ * loop.refReads(fd);   // busy again, or about to close
+ * ```
+ */
+export function unrefReads(fd: number): void {
+  _unreferencedReads.add(taskToken(fd));
+}
+/** Undo `unrefReads()`: read watches on `fd` count toward `alive()` again. */
+export function refReads(fd: number): void {
+  _unreferencedReads.delete(taskToken(fd));
 }
 /**
  * Abandon a pending `readable()` watch for `fd`.

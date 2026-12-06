@@ -37,7 +37,6 @@ import { cwd, env } from '../process.ts';
 import { Task, type TaskContext, type TaskJsonValue } from '../task.ts';
 import { sqliteStore, type SqliteStore } from 'fino:store';
 import type { AgentEvent } from 'fino:ai/runtime';
-import type { ProviderOptions } from 'fino:ai/model';
 import type { CodeEngine, TurnResult } from 'internal:commands/code/engine';
 
 interface CodeInput {
@@ -190,21 +189,9 @@ const command = new Task({
     if (prompt === '') throw new TypeError('fino code: the prompt must not be empty');
     const { CodeEngine, createCodeModel, listCodeSessions } =
       await import('internal:commands/code/engine');
-    const { HttpClient } = await import('fino:net/http/client');
     const root = await projectRoot(ctx);
-    // One client for every model, closed on exit: an open pooled connection
-    // would otherwise keep the process alive after the turn.
-    const client = new HttpClient();
-    const model = createCodeModel({
-      model: input.model,
-      provider: input.provider,
-      env,
-      client: client as unknown as ProviderOptions['client'],
-    });
-    const store = await openStore(root).catch(async (error: unknown) => {
-      await client.close();
-      throw error;
-    });
+    const model = createCodeModel({ model: input.model, provider: input.provider, env });
+    const store = await openStore(root);
     try {
       let threadId = input.thread;
       if (threadId === undefined && input.continue) {
@@ -215,12 +202,7 @@ const command = new Task({
         cwd: root,
         store,
         model,
-        resolveModel: (id) =>
-          createCodeModel({
-            model: id,
-            env,
-            client: client as unknown as ProviderOptions['client'],
-          }),
+        resolveModel: (id) => createCodeModel({ model: id, env }),
         mode: input.plan ? 'plan' : input.auto ? 'auto' : 'build',
         ...(threadId !== undefined ? { threadId } : {}),
         onSubagentEvent: (id, event) => {
@@ -261,7 +243,6 @@ const command = new Task({
       return '';
     } finally {
       await store.close();
-      await client.close();
     }
   },
   cli: {
