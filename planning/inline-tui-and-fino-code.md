@@ -192,7 +192,15 @@ rebuilt on what `main` already has:
 - **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main
   deliberately does not persist transcripts in memory; if a human-readable
   JSONL mirror is still wanted it is an opt-in observer of session events, not
-  part of the session layer.
+  part of the session layer. Landed instead as a read path, not a mirror:
+  `internal:commands/code/transcript` folds stored history into transcript
+  entries, which both the interface's history replay and
+  `fino code sessions show [id] [--json]` render. Deriving the transcript from
+  the store on demand keeps one record of truth, needs no swallowed I/O
+  errors, covers sessions recorded before it existed, and includes each
+  sub-agent's thread (`<session>:<id>`). #34's live `steering`/`approval`
+  lines are not reproduced: approvals are visible as tool calls and their
+  results.
 
 Order: tools (landing first); the independent bench/test-runner changes in
 parallel; thread metadata; subagents; then `fino code` and `fino mcp` on the

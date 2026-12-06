@@ -53,6 +53,7 @@ import { PRICING } from 'fino:ai/context';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import {
   Session,
+  listConversationThreads,
   loadAgentRun,
   loadConversationHistory,
   loadConversationThread,
@@ -284,6 +285,40 @@ export async function listCodeSessions(
   return summaries.filter((summary) => isCodeThread(summary.thread.threadId));
 }
 
+/**
+ * The stored conversation of `threadId` as the model sees it; empty when the
+ * thread is unknown or has no history yet.
+ *
+ * ```ts no_run
+ * const messages = await loadCodeHistory(store, 'code-abc');
+ * ```
+ */
+export async function loadCodeHistory(
+  store: AtomicStore,
+  threadId: string,
+): Promise<ModelMessage[]> {
+  const thread = await loadConversationThread(store, threadId);
+  if (thread?.historyRevisionId === undefined) return [];
+  const history = await loadConversationHistory(store, thread.historyRevisionId);
+  return history?.render() ?? [];
+}
+
+/**
+ * The sub-agent threads of a `fino code` session, oldest first. A sub-agent's
+ * thread id is its session's id, a colon, and its pool id.
+ *
+ * ```ts no_run
+ * const children = await listSubagentThreads(store, 'code-abc'); // ['code-abc:sa_1']
+ * ```
+ */
+export async function listSubagentThreads(store: AtomicStore, threadId: string): Promise<string[]> {
+  const prefix = `${threadId}:`;
+  return (await listConversationThreads(store))
+    .filter((thread) => thread.threadId.startsWith(prefix))
+    .sort((a, b) => a.createdAt - b.createdAt || a.threadId.localeCompare(b.threadId))
+    .map((thread) => thread.threadId);
+}
+
 function newThreadId(): string {
   return `${THREAD_PREFIX}${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
 }
@@ -381,11 +416,8 @@ export class CodeEngine {
   }
 
   /** The conversation so far, as the model sees it; empty for a new thread. */
-  async messages(): Promise<ModelMessage[]> {
-    const thread = await loadConversationThread(this.#opts.store, this.#threadId);
-    if (thread?.historyRevisionId === undefined) return [];
-    const history = await loadConversationHistory(this.#opts.store, thread.historyRevisionId);
-    return history?.render() ?? [];
+  messages(): Promise<ModelMessage[]> {
+    return loadCodeHistory(this.#opts.store, this.#threadId);
   }
 
   /** Snapshot of every sub-agent on this thread. */

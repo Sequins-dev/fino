@@ -147,7 +147,77 @@ describe('fino code', () => {
       t.equal(empty.code, 0, empty.stderr);
       t.equal(empty.stdout, 'No sessions yet.\n');
       t.notOk(await exists(`${ws.root}/.fino`), 'listing does not create the store');
+      const noShow = await fino(ws.root, server.url, ['sessions', 'show']);
+      t.notEqual(noShow.code, 0);
+      t.ok(noShow.stderr.includes('no sessions yet'), noShow.stderr);
+      t.notOk(await exists(`${ws.root}/.fino`), 'show does not create the store');
       t.equal(server.requests.length, 0);
+    } finally {
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('prints a session transcript as Markdown or JSON', async (t) => {
+    const ws = await project();
+    const content = 'line one\n```\nfenced\n```';
+    const server = fakeOpenAI([
+      toolChunks('write_file', { path: 'notes.md', content }),
+      textChunks('Wrote the notes.'),
+      textChunks('Second session.'),
+    ]);
+    try {
+      const turn = await fino(ws.root, server.url, ['--auto', 'write the notes']);
+      t.equal(turn.code, 0, turn.stderr);
+      const other = await fino(ws.root, server.url, ['another one']);
+      t.equal(other.code, 0, other.stderr);
+      const listed = JSON.parse((await fino(ws.root, server.url, ['sessions', '--json'])).stdout)
+        .sessions as { id: string; title: string }[];
+      const first = listed.find((s) => s.title === 'write the notes')!.id;
+
+      const shown = await fino(ws.root, server.url, ['sessions', 'show', first]);
+      t.equal(shown.code, 0, shown.stderr);
+      t.ok(shown.stdout.startsWith(`# write the notes\n\nSession ${first} · updated `));
+      t.ok(shown.stdout.includes('### User\n\nwrite the notes'), shown.stdout);
+      t.ok(shown.stdout.includes('#### Tool call: write_file (write_file-1)'), shown.stdout);
+      t.ok(
+        shown.stdout.includes(JSON.stringify({ path: 'notes.md', content }, null, 2)),
+        'the complete arguments are printed',
+      );
+      t.ok(shown.stdout.includes('#### Tool result (write_file-1)'), shown.stdout);
+      t.ok(shown.stdout.trimEnd().endsWith('### Assistant\n\nWrote the notes.'), shown.stdout);
+
+      const latest = await fino(ws.root, server.url, ['sessions', 'show']);
+      t.equal(latest.code, 0, latest.stderr);
+      t.ok(latest.stdout.startsWith('# another one\n'), 'defaults to the most recent session');
+
+      const json = await fino(ws.root, server.url, ['sessions', 'show', first, '--json']);
+      t.equal(json.code, 0, json.stderr);
+      const result = JSON.parse(json.stdout) as {
+        command: string;
+        ok: boolean;
+        id: string;
+        title: string;
+        entries: { kind: string; name?: string; args?: unknown }[];
+        subagents: unknown[];
+      };
+      t.equal(result.command, 'code sessions show');
+      t.equal(result.ok, true);
+      t.equal(result.id, first);
+      t.equal(result.title, 'write the notes');
+      t.deepEqual(
+        result.entries.map((entry) => entry.kind),
+        ['user', 'tool_call', 'tool_result', 'assistant'],
+      );
+      t.deepEqual(result.entries[1]!.args, { path: 'notes.md', content });
+      t.deepEqual(result.subagents, []);
+
+      const missing = await fino(ws.root, server.url, ['sessions', 'show', 'code-missing']);
+      t.notEqual(missing.code, 0);
+      t.ok(missing.stderr.includes('no session code-missing'), missing.stderr);
+      const child = await fino(ws.root, server.url, ['sessions', 'show', `${first}:sa_1`]);
+      t.notEqual(child.code, 0, 'a sub-agent thread is not a session');
+      t.equal(server.requests.length, 3, 'reading transcripts never calls the model');
     } finally {
       await server.close();
       await ws.done();

@@ -15,6 +15,8 @@ import {
   isCodeThread,
   requirePricedModel,
   listCodeSessions,
+  listSubagentThreads,
+  loadCodeHistory,
   type CodeEngineOptions,
 } from 'internal:commands/code/engine';
 
@@ -390,6 +392,12 @@ describe('CodeEngine sub-agent settlement', () => {
           [engine.threadId],
           'sub-agent threads are not sessions',
         );
+        const children = await listSubagentThreads(store, engine.threadId);
+        t.deepEqual(children, [`${engine.threadId}:sa_1`], 'the sub-agent thread is found');
+        const childHistory = JSON.stringify(await loadCodeHistory(store, children[0]!));
+        t.ok(childHistory.includes('survey the tests'), childHistory);
+        t.deepEqual(await listSubagentThreads(store, 'code-unknown'), []);
+        t.deepEqual(await loadCodeHistory(store, 'code-unknown'), []);
       },
     );
   });

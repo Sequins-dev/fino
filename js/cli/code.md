@@ -133,9 +133,28 @@ interrupted mid-step is re-driven from its last checkpoint, a pending approval
 is asked again, and sub-agents awaiting review are handed back to the agent.
 
 `fino code sessions` lists sessions newest first with their title and
-attention state; `--archived` lists archived ones. Both commands accept
+attention state; `--archived` lists archived ones. All three commands accept
 `--json`; a turn's JSON result is
 `{ command, ok, status, threadId, text }`, plus `error` when the turn failed.
+
+## Transcripts
+
+`fino code sessions show [id]` prints a session's transcript as Markdown: each
+user and assistant message, every tool call with its complete arguments, and
+every tool result, followed by each sub-agent's conversation. Without an id it
+shows the most recent session.
+
+```sh
+fino code sessions show > session.md
+fino code sessions show code-mx2k1-4f3a9c1e --json
+```
+
+The transcript is rendered from the stored conversation each time it is
+shown, so it covers every past session and cannot drift from what the agent
+resumes from. Attached images, audio, and documents appear as their media type
+and size rather than their contents. With `--json` the result is
+`{ command, ok, id, title, updatedAt, entries, subagents }`, where each entry
+has a `kind` of `user`, `assistant`, `tool_call`, `tool_result`, or `media`.
 
 The agent is built from public modules: sessions from
 [`fino:ai/session`](../ai.md), titles and attention from `fino:ai/threads`,
