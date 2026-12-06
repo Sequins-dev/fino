@@ -38,12 +38,11 @@ export default async function (work: number | AsyncFfiWork) {
     const active = Atomics.add(stats, 0, 1) + 1;
     recordMaximum(stats, active);
     Atomics.notify(stats, 0);
-    const deadline = Date.now() + 15_000;
+    // The wait spans sibling Realms' startup, which a loaded host can stretch
+    // well past any fixed budget. The calling test's own timeout bounds it.
     while (Atomics.load(stats, 0) < work.minimumActive) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error('async FFI concurrency barrier timed out');
       const current = Atomics.load(stats, 0);
-      const waiter = Atomics.waitAsync(stats, 0, current, remaining);
+      const waiter = Atomics.waitAsync(stats, 0, current);
       if (waiter.async) await waiter.value;
     }
   }
