@@ -311,12 +311,15 @@ describe('fino code interactive interface', () => {
       t.notOk(/type to filter|filter: coder/.test(screen(pty.term)), 'the list closes');
       await type(pty, 'hello');
       await pty.waitFor((term) => screen(term).includes('Answered by beta.'), STARTUP);
+      // The answer can render before the turn ends; commands such as /new need it over.
+      await idle(pty);
       t.equal(server.requests[0]!.model, 'beta-coder', 'the turn used the chosen model');
 
       await type(pty, '/model direct-id');
       await pty.waitFor((term) => /Model: direct-id/.test(screen(term)), STARTUP);
       await type(pty, 'again');
       await pty.waitFor((term) => screen(term).includes('Answered by direct.'), STARTUP);
+      await idle(pty);
       t.equal(server.requests[1]!.model, 'direct-id');
       t.match(
         transcript(server.requests[1]!),
