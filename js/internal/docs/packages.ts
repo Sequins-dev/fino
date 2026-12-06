@@ -26,8 +26,18 @@ const SOURCE = /\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/;
 const MINIFIED = /\.min\.[cm]?js$/;
 const README = /^readme\.md$/i;
 const SKIPPED_DIRECTORY = /^(?:node_modules|\..*)$/;
-// An npm package name: an optional scope and a name, neither starting with `.`.
-const PACKAGE_NAME = /^(?:@[a-z0-9_~-][a-z0-9._~-]*\/)?[a-z0-9_~-][a-z0-9._~-]*$/i;
+// An optional scope and a name, neither starting with `.` (a path segment) or
+// `-` (an option, when a name is passed on a command line).
+const PACKAGE_NAME = /^(?:@[a-z0-9_~][a-z0-9._~-]*\/)?[a-z0-9_~][a-z0-9._~-]*$/i;
+
+/**
+ * Whether `name` is a package name `installedPackages()` accepts: an optional
+ * `@scope/` and a name of letters, digits and `._~-`, neither part starting
+ * with `.` or `-`.
+ */
+export function isPackageName(name: string): boolean {
+  return PACKAGE_NAME.test(name);
+}
 
 /** One package recorded in `.fino/package-map.json`. */
 export interface InstalledPackage {
@@ -74,7 +84,7 @@ export async function installedPackages(root: string): Promise<InstalledPackage[
     // The map is written by `fino install`; refuse entries that would leave the
     // project, or whose name would leave the staging directory it is copied to.
     if (dir.startsWith('/') || dir.split('/').includes('..')) continue;
-    if (!PACKAGE_NAME.test(name)) continue;
+    if (!isPackageName(name)) continue;
     const id = `${name}@${version}`;
     out.push({ name, version, id, dir: `${base}/${dir}`, direct: direct.has(id) });
   }

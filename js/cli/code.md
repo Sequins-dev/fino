@@ -120,9 +120,14 @@ through narrow tools, each a fresh `fino` process under the same sandbox:
 | `fino_test`   | `fino test`          | Not in `--plan`.     |
 | `fino_bench`  | `fino bench`         | Not in `--plan`.     |
 
-The docs tools search the project's own [`fino doc build`](./doc.md) index
-and may refresh it inside `docs/`; without a `docs/` directory they ask for a
-build instead of creating one. `fino_fmt`, `fino_test` and `fino_bench` ask
+The docs tools take a `source`. By default they search the project's own
+[`fino doc build`](./doc.md) index and may refresh it inside `docs/`; without
+a `docs/` directory they ask for a build instead of creating one. `"fino"`
+selects the documentation of the Fino runtime itself, `"packages"` the
+project's direct dependencies, and a package name one installed package, the
+same as `fino doc --fino`, `--packages` and `--package`. Those are built on
+first use into the shared docs cache, the one directory outside the project
+the docs tools may write. `fino_fmt`, `fino_test` and `fino_bench` ask
 for approval like edits, since they rewrite files or run project code.
 
 ## Spend limit
