@@ -642,14 +642,12 @@ export class Statement {
     try {
       while (true) {
         const step = await this.#db._serialize(async () => {
+          // finalize() between rows frees the native statement.
+          if (this.#ptr !== ptr) throw new Error('Statement is finalized');
           const rc = (await s.sqlite3_step(ptr)) as number;
-          if (rc === SQLITE_ROW) {
-            return {
-              rc,
-              row: this.#readRow(ptr),
-            };
-          }
-          return { rc };
+          if (rc === SQLITE_ROW) return { rc, row: this.#readRow(ptr) };
+          if (rc === SQLITE_DONE) return { rc };
+          return { rc, error: dbErrMsg(this.#db.ptr) };
         });
         if (step.rc === SQLITE_ROW) {
           yield step.row!;
@@ -658,17 +656,21 @@ export class Statement {
         if (step.rc === SQLITE_DONE) {
           break;
         }
-        throw new Error(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`);
+        throw new Error(`sqlite3: step failed: ${step.error}`);
       }
     } finally {
-      s.sqlite3_reset(ptr);
+      await this.#db._serialize(async () => {
+        if (this.#ptr === ptr) s.sqlite3_reset(ptr);
+      });
     }
   }
   /**
    * Finalize and free this statement.
    *
    * Calling `finalize()` more than once is allowed. Any later execution method
-   * throws `Statement is finalized`.
+   * throws `Statement is finalized`, including the next step of an `iterate()`
+   * in progress. While another operation on the connection is running, the
+   * native statement is freed as soon as that operation finishes.
    *
    * ```ts no_run
    * import { Database } from 'fino:database/sqlite';
@@ -682,8 +684,26 @@ export class Statement {
   finalize(): void {
     if (this.#finalized) return;
     this.#finalized = true;
-    if (this.#ptr) requireSqlite().symbols.sqlite3_finalize(this.#ptr);
+    if (!this.#ptr) {
+      this.#db._untrackStatement(this);
+      return;
+    }
+    this.#db._whenIdle(() => this._release());
+  }
+  /**
+   * Free the native statement now and mark it finalized. The caller must
+   * guarantee no native call on this connection is in flight: `finalize()`
+   * defers through `_whenIdle()`, and `close()` calls this from its own queued
+   * operation.
+   *
+   * @internal
+   */
+  _release(): void {
+    this.#finalized = true;
+    const ptr = this.#ptr;
+    this.#ptr = null;
     this.#db._untrackStatement(this);
+    if (ptr) requireSqlite().symbols.sqlite3_finalize(ptr);
   }
   /**
    * Alias for `finalize()`, letting a statement participate in `using`
@@ -844,7 +864,8 @@ export class Database {
     const ppDb = new ArrayBuffer(8);
     // FULLMUTEX (serialized) mode: connection calls hop across blocking-pool
     // threads, and although the per-connection queue prevents overlap, the
-    // connection-internal mutex is cheap insurance against any unqueued path.
+    // connection-internal mutex is cheap insurance. It is not a substitute for
+    // the queue on the Realm thread: see `_whenIdle()`.
     let flags = SQLITE_OPEN_FULLMUTEX;
     if (opts.readonly) {
       flags |= SQLITE_OPEN_READONLY;
@@ -934,6 +955,21 @@ export class Database {
    */
   _serialize<T>(fn: () => Promise<T>): Promise<T> {
     return this.#opQueue.run(fn);
+  }
+  /**
+   * Run a synchronous native call that enters the connection mutex once no
+   * queued operation is in flight: immediately when the queue is idle,
+   * otherwise as the next queued operation.
+   *
+   * Calling it from the Realm thread while a pool thread holds the mutex
+   * deadlocks when that thread is inside a VFS callback, because the callback
+   * waits for this Realm to run it while this Realm waits for the mutex.
+   *
+   * @internal
+   */
+  _whenIdle(fn: () => void): void {
+    if (this.#opQueue.pending === 0) fn();
+    else void this.#opQueue.run(async () => fn());
   }
   /**
    * Stop tracking a statement that has been explicitly finalized.
@@ -1190,7 +1226,7 @@ export class Database {
     this.#shutdownRegistration?.dispose();
     this.#shutdownRegistration = null;
     await this._serialize(async () => {
-      for (const stmt of Array.from(this.#statements)) stmt.finalize();
+      for (const stmt of Array.from(this.#statements)) stmt._release();
       this.#statements.clear();
       await requireSqlite().symbols.sqlite3_close_v2(this.#ptr);
       if (this.#vfs) this.#vfs.unregister();

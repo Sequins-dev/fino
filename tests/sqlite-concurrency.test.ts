@@ -7,12 +7,15 @@
  * - real advisory locking between connections (the VFS used to no-op
  *   xLock/xUnlock),
  * - file-backed sqlite inside a child realm (the FFI bridge used to attach
- *   promise reactions in the wrong realm, deadlocking VFS trampolines).
+ *   promise reactions in the wrong realm, deadlocking VFS trampolines),
+ * - synchronous statement cleanup during an in-flight operation (it entered
+ *   the connection mutex on the Realm thread while a pool thread held it
+ *   waiting for that Realm to run a VFS callback).
  */
 import { describe, it } from 'fino:test/test';
 import { Database, sqliteAvailable } from 'fino:database/sqlite';
 import { Realm } from 'fino:realm';
-import { env, exit } from 'fino:process';
+import { env, execPath, exit, Process } from 'fino:process';
 import type sqliteChildFn from './realm/fixtures/sqlite-child-fn.ts';
 
 if (!sqliteAvailable) {
@@ -20,6 +23,8 @@ if (!sqliteAvailable) {
   console.log('SKIP: sqlite unavailable');
   exit(0);
 }
+
+const decoder = new TextDecoder();
 
 function tempPath(): string {
   return `/tmp/fino-sqlite-conc-${Math.floor(Math.random() * 1e9)}.db`;
@@ -95,5 +100,57 @@ describe('sqlite concurrency', () => {
     });
     const result = await realm.call(tempPath());
     t.equal(result, 42, 'child realm completed VFS-backed sqlite work');
+  });
+  it('waits for in-flight operations before synchronous statement cleanup', async (t) => {
+    // A deadlock here would wedge a reactor thread of this runner, so the
+    // scenario runs in its own process under a deadline.
+    const fixture = new URL('./fixtures/sqlite-sync-call-in-flight.ts', import.meta.url).pathname;
+    const proc = new Process(execPath, ['run', fixture, tempPath()]);
+    proc.stdin.close();
+    const output = (async () => {
+      let out = '';
+      for await (const chunk of proc.stdout) out += decoder.decode(chunk);
+      for await (const _ of proc.stderr) {
+      }
+      return out;
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), 30_000);
+    });
+    const status = await Promise.race([proc.wait(), deadline]);
+    clearTimeout(timer);
+    if (status === 'timeout') proc.kill(9);
+    const out = await output;
+    t.notEqual(status, 'timeout', `cleanup deadlocked after: ${JSON.stringify(out)}`);
+    t.equal(out, 'finalize: done\niterate: done\nok\n');
+  });
+  it('rejects the next row once a statement is finalized mid-iteration', async (t) => {
+    await using db = await Database.open(tempPath());
+    await db.exec('CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1), (2)');
+    const stmt = db.prepare('SELECT v FROM t ORDER BY v');
+    const rows = stmt.iterate();
+    t.equal(Number((await rows.next()).value!.v), 1);
+    stmt.finalize();
+    await t.rejects(() => rows.next(), /Statement is finalized/);
+    const after = db.prepare('SELECT COUNT(*) AS n FROM t');
+    t.equal(Number((await after.get())!.n), 2, 'the connection is still usable');
+    after.finalize();
+  });
+  it('frees a finalize deferred behind an operation exactly once', async (t) => {
+    const path = tempPath();
+    const db = await Database.open(path);
+    await db.exec('CREATE TABLE t (v INTEGER)');
+    const stmt = db.prepare('SELECT v FROM t');
+    await stmt.all();
+    const write = db.exec('INSERT INTO t VALUES (1)');
+    stmt.finalize();
+    await t.rejects(() => stmt.all(), /Statement is finalized/);
+    await write;
+    await db.close();
+    await using reopened = await Database.open(path);
+    const count = reopened.prepare('SELECT COUNT(*) AS n FROM t');
+    t.equal(Number((await count.get())!.n), 1, 'the queued write landed before the free');
+    count.finalize();
   });
 });
