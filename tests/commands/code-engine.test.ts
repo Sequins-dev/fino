@@ -14,6 +14,9 @@ import {
   MAX_SETTLEMENT_RUNS,
   createCodeModel,
   createCodeModelCatalog,
+  archiveCodeSession,
+  deleteCodeSession,
+  renameCodeSession,
   createCostBudget,
   isCodeThread,
   requirePricedModel,
@@ -826,5 +829,78 @@ describe('createCodeModelCatalog', () => {
 
   it('lists nothing when no provider is configured', async (t) => {
     t.deepEqual(await createCodeModelCatalog({ env: {} }).list(), { models: [], errors: [] });
+  });
+});
+
+describe('fino code session management', () => {
+  it('renames, clears, archives and restores a session', async (t) => {
+    const store = memoryStore();
+    const { model } = routedModel({ parent: sequence(reply('ok')) });
+    await withEngine({ model, store }, async (engine) => {
+      await engine.runTurn('first title');
+      const id = engine.threadId;
+      await renameCodeSession(store, id, '  Loader rewrite  ');
+      t.equal((await loadThreadSummary(store, id))?.info.title, 'Loader rewrite');
+      await renameCodeSession(store, id, '   ');
+      t.equal((await loadThreadSummary(store, id))?.info.title, undefined, 'empty clears');
+      await archiveCodeSession(store, id, true);
+      t.deepEqual(await listCodeSessions(store), []);
+      t.deepEqual(
+        (await listCodeSessions(store, { archived: true })).map((s) => s.thread.threadId),
+        [id],
+      );
+      await archiveCodeSession(store, id, false);
+      t.deepEqual(
+        (await listCodeSessions(store)).map((s) => s.thread.threadId),
+        [id],
+      );
+    });
+  });
+
+  it('deletes a session with its sub-agents, leaving other sessions', async (t) => {
+    const store = memoryStore();
+    const { model } = routedModel({
+      parent: sequence(
+        call('subagent_spawn', { task: 'look around' }),
+        reply('Spawned.'),
+        call('subagent_finalize', { id: 'sa_1' }),
+        reply('Done.'),
+        reply('Other session.'),
+      ),
+      child: sequence(call('subagent_complete', { summary: 'looked' }), reply('reported')),
+    });
+    const ws = await workspace();
+    try {
+      const doomed = await CodeEngine.open({ cwd: ws.root, store, model });
+      await doomed.runTurn('delegate');
+      const kept = await CodeEngine.open({ cwd: ws.root, store, model });
+      await kept.runTurn('keep me');
+      t.deepEqual(await listSubagentThreads(store, doomed.threadId), [`${doomed.threadId}:sa_1`]);
+
+      t.equal(await deleteCodeSession(store, doomed.threadId), true);
+      t.deepEqual(
+        (await listCodeSessions(store)).map((s) => s.thread.threadId),
+        [kept.threadId],
+      );
+      t.deepEqual(await listSubagentThreads(store, doomed.threadId), []);
+      t.equal(await loadConversationThread(store, doomed.threadId), null);
+      t.equal(await deleteCodeSession(store, doomed.threadId), false, 'already gone');
+      const reopened = await CodeEngine.open({
+        cwd: ws.root,
+        store,
+        model,
+        threadId: doomed.threadId,
+      });
+      t.deepEqual(reopened.subagents(), [], 'no sub-agent records survive');
+    } finally {
+      await ws.done();
+    }
+  });
+
+  it('refuses ids that are not fino code sessions', async (t) => {
+    const store = memoryStore();
+    await t.rejects(() => renameCodeSession(store, 'other-thread', 'x'), /not a fino code session/);
+    await t.rejects(() => archiveCodeSession(store, 'code-a:sa_1', true), /not a fino code/);
+    await t.rejects(() => deleteCodeSession(store, 'ticket-42'), /not a fino code session/);
   });
 });

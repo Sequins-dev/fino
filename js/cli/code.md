@@ -42,6 +42,7 @@ prompt is required.
 | `/model`                 | Choose the model from a list.           |
 | `/model <id>`            | Switch to the model `<id>`.             |
 | `/new`                   | Start a new session.                    |
+| `/sessions`              | Switch between or manage sessions.      |
 | `/help`                  | List keys and commands.                 |
 | `/exit` `/quit`          | Exit.                                   |
 
@@ -56,6 +57,18 @@ carries over unchanged, and sub-agents started afterwards that name no model
 use the new one too. It lasts for the rest of the run, including sessions
 started with `/new`; the next `fino code` starts from `--model` again. Under
 `--max-cost` only priced models are listed or accepted.
+
+`/sessions` lists this project's sessions in the footer, most recent first,
+each with whether it waits on you, when it was last active and its id;
+archived sessions follow under their own heading. Type to filter and press
+Enter to switch to the selected session: its history is replayed above the
+footer and any run it left unfinished resumes, as with `--thread`. Opening an
+archived session unarchives it. Press `n` for a new session, `r` to rename the
+selected one (Enter saves, an empty title clears it, Esc cancels), `a` to
+archive or unarchive it, and `d` twice to delete it with its sub-agents. The
+open session and a session with a run in progress cannot be deleted; switch
+away first. Deleting removes the session from every list, but the stored
+history it shared is not reclaimed. Mode and model carry over when switching.
 
 Before each approval the call's complete arguments are printed to scrollback,
 so what is approved is never truncated. `--continue` and `--thread` replay

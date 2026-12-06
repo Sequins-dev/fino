@@ -343,6 +343,89 @@ describe('fino code interactive interface', () => {
     }
   });
 
+  it('switches, renames, archives and deletes sessions from /sessions', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI([
+      textChunks('Answer about alpha.'),
+      textChunks('Answer about beta.'),
+      textChunks('Back on alpha.'),
+    ]);
+    const pty = await openTui(ws.root, server.url);
+    const footer = () => screen(pty.term).split('\n');
+    // List rows carry the session id; scrollback lines with the same words do not.
+    const row = (label: string) =>
+      footer().find((line) => line.includes(label) && line.includes(' · code-')) ?? '';
+    const listed = (label: string) => (term: Screen) =>
+      /n new · r rename/.test(screen(term)) &&
+      screen(term)
+        .split('\n')
+        .some((line) => line.includes(label) && line.includes(' · code-'));
+    try {
+      await type(pty, 'alpha topic');
+      await pty.waitFor((term) => screen(term).includes('Answer about alpha.'), STARTUP);
+      await idle(pty);
+      await type(pty, '/new');
+      await pty.waitFor((term) => /New session/.test(screen(term)), STARTUP);
+      await type(pty, 'beta topic');
+      await pty.waitFor((term) => screen(term).includes('Answer about beta.'), STARTUP);
+      await idle(pty);
+
+      await type(pty, '/sessions');
+      await pty.waitFor(listed('alpha topic'), STARTUP);
+      t.match(row('beta topic'), /▸ beta topic \(current\)/, 'the open session is selected');
+      t.match(row('alpha topic'), /idle · just now · code-/);
+      await pty.send('d');
+      await pty.waitFor((term) => /This is the open session/.test(screen(term)), STARTUP);
+      await pty.sendKey('down');
+      await pty.sendKey('enter');
+      await pty.waitFor((term) => /Switched to session/.test(screen(term)), STARTUP);
+      await idle(pty);
+      t.ok(screen(pty.term).includes('Answer about alpha.'), 'the history is replayed');
+      await type(pty, 'follow up');
+      await pty.waitFor((term) => screen(term).includes('Back on alpha.'), STARTUP);
+      await idle(pty);
+      const history = transcript(server.requests[2]!);
+      t.ok(history.includes('alpha topic'), 'the turn continues the chosen session');
+      t.notOk(history.includes('beta topic'), 'and not the other one');
+
+      await type(pty, '/sessions');
+      await pty.waitFor(listed('beta topic'), STARTUP);
+      await pty.sendKey('down');
+      await pty.send('r');
+      await pty.waitFor((term) => /title › beta topic/.test(screen(term)), STARTUP);
+      for (let i = 0; i < 'beta topic'.length; i++) await pty.sendKey('backspace');
+      await type(pty, 'Renamed beta');
+      await pty.waitFor((term) => /Renamed to "Renamed beta"/.test(screen(term)), STARTUP);
+
+      await type(pty, '/sessions');
+      await pty.waitFor(listed('Renamed beta'), STARTUP);
+      await pty.sendKey('down');
+      await pty.send('a');
+      await pty.waitFor((term) => /Archived/.test(screen(term)), STARTUP);
+      const archived = footer();
+      t.ok(
+        archived.findIndex((line) => line.includes('Archived')) <
+          archived.indexOf(row('Renamed beta')),
+        'the archived session moves under Archived',
+      );
+      await pty.send('d');
+      await pty.waitFor((term) => /Press d again/.test(screen(term)), STARTUP);
+      await pty.send('d');
+      await pty.waitFor(
+        (term) => !listed('Renamed beta')(term) && /n new/.test(screen(term)),
+        STARTUP,
+      );
+      await pty.sendKey('escape');
+      await pty.waitFor((term) => !/n new · r rename/.test(screen(term)), STARTUP);
+      t.equal(server.requests.length, 3, 'managing sessions never calls the model');
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
   it('reports a provider that cannot list models', async (t) => {
     const ws = await project();
     const server = fakeOpenAI([]);
@@ -384,5 +467,37 @@ describe('fino code interactive interface', () => {
       await server.close();
       await ws.done();
     }
+  });
+});
+
+describe('relativeTime', () => {
+  it('rounds elapsed time down to the largest whole unit', async (t) => {
+    const { relativeTime } = await import('internal:commands/code/tui');
+    const now = 10 * 86_400_000;
+    const ago = [
+      -5_000,
+      0,
+      59_000,
+      60_000,
+      59 * 60_000,
+      3_600_000,
+      24 * 3_600_000 - 60_000,
+      86_400_000,
+      9 * 86_400_000,
+    ];
+    t.deepEqual(
+      ago.map((ms) => relativeTime(now - ms, now)),
+      [
+        'just now',
+        'just now',
+        'just now',
+        '1m ago',
+        '59m ago',
+        '1h ago',
+        '23h ago',
+        '1d ago',
+        '9d ago',
+      ],
+    );
   });
 });

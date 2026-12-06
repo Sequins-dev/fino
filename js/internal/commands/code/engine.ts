@@ -62,6 +62,7 @@ import { PRICING } from 'fino:ai/context';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import {
   Session,
+  deleteConversationThread,
   listConversationThreads,
   loadAgentRun,
   loadConversationHistory,
@@ -73,11 +74,13 @@ import {
 } from 'fino:ai/session';
 import {
   SubagentPool,
+  deleteSubagentRecords,
   subagentTools,
   type SubagentSpec,
   type SubagentState,
 } from 'fino:ai/subagents';
 import {
+  deleteThreadInfo,
   listThreadSummaries,
   loadThreadInfo,
   markThreadSeen,
@@ -403,6 +406,74 @@ export async function listSubagentThreads(store: AtomicStore, threadId: string):
     .filter((thread) => thread.threadId.startsWith(prefix))
     .sort((a, b) => a.createdAt - b.createdAt || a.threadId.localeCompare(b.threadId))
     .map((thread) => thread.threadId);
+}
+
+function requireCodeThread(threadId: string): void {
+  if (!isCodeThread(threadId)) {
+    throw new TypeError(`fino code: "${threadId}" is not a fino code session id`);
+  }
+}
+
+/**
+ * Set a session's title; an empty title clears it.
+ *
+ * ```ts no_run
+ * await renameCodeSession(store, 'code-abc', 'Loader rewrite');
+ * ```
+ */
+export async function renameCodeSession(
+  store: AtomicStore,
+  threadId: string,
+  title: string,
+): Promise<void> {
+  requireCodeThread(threadId);
+  const trimmed = title.trim();
+  await updateThreadInfo(store, threadId, { title: trimmed === '' ? null : trimmed });
+}
+
+/**
+ * Archive a session, or restore it with `archived` false. Archived sessions
+ * are listed only by `listCodeSessions(store, { archived: true })`.
+ *
+ * ```ts no_run
+ * await archiveCodeSession(store, 'code-abc', true);
+ * ```
+ */
+export async function archiveCodeSession(
+  store: AtomicStore,
+  threadId: string,
+  archived: boolean,
+): Promise<void> {
+  requireCodeThread(threadId);
+  await updateThreadInfo(store, threadId, { archived });
+}
+
+/**
+ * Delete a session from every list: its thread, its metadata, its sub-agent
+ * records, and each sub-agent's thread and metadata. Returns whether the
+ * session existed.
+ *
+ * The stored runs and history the threads pointed at are not reclaimed. Do
+ * not delete a session open in an engine or running elsewhere; the caller
+ * checks that.
+ *
+ * ```ts no_run
+ * await deleteCodeSession(store, 'code-abc');
+ * ```
+ */
+export async function deleteCodeSession(store: AtomicStore, threadId: string): Promise<boolean> {
+  requireCodeThread(threadId);
+  const children = new Set([
+    ...(await deleteSubagentRecords(store, threadId)),
+    ...(await listSubagentThreads(store, threadId)),
+  ]);
+  for (const child of children) {
+    await deleteConversationThread(store, child);
+    await deleteThreadInfo(store, child);
+  }
+  const existed = await deleteConversationThread(store, threadId);
+  await deleteThreadInfo(store, threadId);
+  return existed;
 }
 
 function newThreadId(): string {

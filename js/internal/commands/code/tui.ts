@@ -20,9 +20,13 @@
  * Shift+Tab cycles plan → build → auto, Esc interrupts a running turn,
  * Ctrl+C interrupts or clears and then exits, Ctrl+D exits from an empty
  * composer, and `y`/`n` answer an approval. Slash commands: `/plan`,
- * `/build`, `/auto`, `/model`, `/new`, `/help` and `/exit`. `/model` opens a
+ * `/build`, `/auto`, `/model`, `/sessions`, `/new`, `/help` and `/exit`. `/model` opens a
  * filterable list of the configured providers' models in the footer;
  * `/model <id>` switches directly. A switch applies from the next run.
+ * `/sessions` lists the sessions in the footer, with archived ones last:
+ * Enter opens one (replaying it and resuming what it left unfinished), and
+ * `n`, `r`, `a` and `d` start a new one, rename, archive or restore, and
+ * delete (pressed twice; never the open or a running session).
  *
  * The turn logic is `CodeEngine`'s; this module only maps keys and agent
  * events onto it.
@@ -63,6 +67,7 @@ import { styles } from 'fino:ui/components/theme';
 import { contentText, transcriptEntries } from 'internal:commands/code/transcript';
 import { renderInline, type InlineApp } from 'fino:tty/inline';
 import type { TuiEvent } from 'fino:tty/tui';
+import type { ThreadSummary } from 'fino:ai/threads';
 import { Picker, type PickerItem } from 'internal:commands/code/picker';
 import type {
   CodeEngine,
@@ -90,6 +95,8 @@ export interface CodeTuiOptions {
   modelName: string;
   /** Models `/model` offers; without it `/model` explains it is unavailable. */
   models?: CodeModelCatalog;
+  /** Session store operations behind `/sessions`; without it the manager is unavailable. */
+  sessions?: CodeSessionControl;
   /** Permission level at start; defaults to `build`. */
   mode?: CodeMode;
   /** Fixed terminal width; defaults to the terminal's. */
@@ -109,6 +116,7 @@ const HELP = [
   'Enter send · Alt+Enter newline · Shift+Tab mode · Esc interrupt · Ctrl+D exit',
   '/plan /build /auto  set the mode (plan is read-only; auto skips approvals)',
   '/model  choose the model · /model <id>  switch to <id>',
+  '/sessions  open, rename, archive or delete sessions',
   '/new  start a new session · /exit  quit · /help  this list',
 ];
 
@@ -192,6 +200,32 @@ export function historyBlocks(messages: readonly ModelMessage[]): VNode[] {
   });
 }
 
+const ARCHIVED = 'Archived';
+const UNTITLED = '(untitled)';
+
+/** Store operations the session manager needs. */
+export interface CodeSessionControl {
+  /** Sessions newest first; archived ones when `archived` is set. */
+  list(archived: boolean): Promise<ThreadSummary[]>;
+  /** Set or, with an empty title, clear a session's title. */
+  rename(threadId: string, title: string): Promise<void>;
+  /** Archive or restore a session. */
+  archive(threadId: string, archived: boolean): Promise<void>;
+  /** Delete a session that is not open or running. */
+  delete(threadId: string): Promise<boolean>;
+}
+
+/** "just now", "5m ago", "3h ago", "2d ago". */
+export function relativeTime(then: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - then) / 1000));
+  if (seconds < 60) return 'just now';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
 /** Code-point order; this V8 build has no ICU collation for `localeCompare()`. */
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -242,6 +276,8 @@ class CodeTui {
   readonly #modelName = createSignal('');
   /** The open footer list (`/model`), which takes keys before the composer. */
   readonly #picker = createSignal<Picker | null>(null);
+  /** Set while the composer holds a session title being edited. */
+  readonly #renaming = createSignal<{ threadId: string; draft: string } | null>(null);
 
   constructor(opts: CodeTuiOptions) {
     this.#opts = opts;
@@ -349,9 +385,10 @@ class CodeTui {
 
   #composerRow(): VNode {
     const value = this.#composer.value.get();
+    const prompt = this.#renaming.get() === null ? '› ' : 'title › ';
     return h(HStack, {
       children: [
-        h(Text, { children: ['› '], style: [styles.accent, styles.bold] }),
+        h(Text, { children: [prompt], style: [styles.accent, styles.bold] }),
         // An application composer over primitives: the catalog TextArea is a
         // fixed-height bordered field that does not wrap.
         h(Clickable, {
@@ -478,7 +515,12 @@ class CodeTui {
   }
 
   #onBinding(event: UiKeyEvent): boolean {
-    if (this.#approval.get() !== null && !event.ctrl && !event.alt) {
+    if (
+      this.#approval.get() !== null &&
+      this.#renaming.get() === null &&
+      !event.ctrl &&
+      !event.alt
+    ) {
       if (event.key === 'y' || event.key === 'n') {
         void this.#answer(event.key === 'y');
         return true;
@@ -499,7 +541,8 @@ class CodeTui {
       return true;
     }
     if (event.key === 'escape') {
-      if (this.#busy.get()) this.#interrupt();
+      if (this.#renaming.get() !== null) this.#finishRename(false);
+      else if (this.#busy.get()) this.#interrupt();
       return true;
     }
     if (event.ctrl && event.key === 'c') {
@@ -525,6 +568,10 @@ class CodeTui {
   }
 
   #submit(): void {
+    if (this.#renaming.get() !== null) {
+      this.#finishRename(true);
+      return;
+    }
     const text = this.#composer.value.get().trim();
     if (text === '') return;
     this.#composer.set('', 0, null);
@@ -549,6 +596,9 @@ class CodeTui {
   async #command(line: string): Promise<void> {
     const [name = '', ...args] = line.slice(1).trim().split(/\s+/);
     switch (name) {
+      case 'sessions':
+        this.#openSessionManager();
+        return;
       case 'model':
       case 'models':
         if (args.length === 0) this.#openModelPicker();
@@ -584,20 +634,155 @@ class CodeTui {
     this.#mode.set(mode);
   }
 
-  async #newSession(): Promise<void> {
-    if (this.#busy.get() || this.#approval.get() !== null) {
-      this.#hint.set('Finish or interrupt the current turn before starting a new session.');
-      return;
-    }
+  /** Whether a turn or approval is in progress, explaining so in the hint. */
+  #occupied(action: string): boolean {
+    if (!this.#busy.get() && this.#approval.get() === null) return false;
+    this.#hint.set(`Finish or interrupt the current turn before ${action}.`);
+    return true;
+  }
+
+  /**
+   * Replace the engine with one on `threadId`, or on a new session, keeping
+   * the mode and model. A stored session's history is replayed and whatever
+   * it left unfinished is resumed, as at startup.
+   */
+  async #openSession(threadId: string | undefined): Promise<void> {
     const { mode, model } = this.#engine;
-    this.#engine = await this.#opts.open(undefined, (id, event) =>
-      this.#onSubagentEvent(id, event),
-    );
+    this.#engine = await this.#opts.open(threadId, (id, event) => this.#onSubagentEvent(id, event));
     this.#engine.setMode(mode);
     this.#engine.setModel(model);
     this.#thread.set(this.#engine.threadId);
     this.#subagents.set([]);
-    this.#print(noteBlock(`New session ${this.#engine.threadId}`));
+    this.#queue = [];
+    this.#queued.set([]);
+    if (threadId === undefined) {
+      this.#print(noteBlock(`New session ${this.#engine.threadId}`));
+      return;
+    }
+    this.#print(noteBlock(`Switched to session ${this.#engine.threadId}`));
+    for (const block of historyBlocks(await this.#engine.messages())) this.#print(block);
+    this.#refreshSubagents();
+    void this.#drive(() => this.#engine.recover(this.#hooks()), true);
+  }
+
+  async #newSession(): Promise<void> {
+    if (this.#occupied('starting a new session')) return;
+    await this.#openSession(undefined);
+  }
+
+  // -------------------------------------------------------------- sessions
+
+  #openSessionManager(): void {
+    const sessions = this.#opts.sessions;
+    if (sessions === undefined) {
+      this.#hint.set('The session manager is not available here.');
+      return;
+    }
+    let pendingDelete: string | null = null;
+    const picker: Picker = new Picker({
+      title: 'Sessions',
+      hints: ['n new', 'r rename', 'a archive', 'd delete'],
+      onCancel: () => this.#closePicker(),
+      onPick: (item) => {
+        if (this.#occupied('switching sessions')) return;
+        this.#closePicker();
+        void (async () => {
+          if (item.group === ARCHIVED) await sessions.archive(item.key, false);
+          if (item.key !== this.#engine.threadId) await this.#openSession(item.key);
+        })().catch((error) => this.#hint.set(errorMessage(error)));
+      },
+      actions: {
+        n: () => {
+          if (this.#occupied('starting a new session')) return;
+          this.#closePicker();
+          void this.#openSession(undefined);
+        },
+        r: (item) => {
+          if (item === null) return;
+          this.#closePicker();
+          this.#startRename(item.key, item.label === UNTITLED ? '' : item.label);
+        },
+        a: (item) => {
+          if (item === null) return;
+          void sessions
+            .archive(item.key, item.group !== ARCHIVED)
+            .then(() => load())
+            .catch((error) => picker.setStatus(errorMessage(error)));
+        },
+        d: (item) => {
+          if (item === null) return;
+          if (item.key === this.#engine.threadId) {
+            picker.setStatus('This is the open session; switch to another before deleting it.');
+            return;
+          }
+          if (item.detail?.startsWith('running')) {
+            picker.setStatus('That session is running; wait for it to finish first.');
+            return;
+          }
+          if (pendingDelete !== item.key) {
+            pendingDelete = item.key;
+            picker.setStatus(`Press d again to delete "${item.label}".`);
+            return;
+          }
+          pendingDelete = null;
+          void sessions
+            .delete(item.key)
+            .then(() => load())
+            .catch((error) => picker.setStatus(errorMessage(error)));
+        },
+      },
+    });
+    const load = async () => {
+      try {
+        const [active, archived] = await Promise.all([sessions.list(false), sessions.list(true)]);
+        const now = Date.now();
+        const current = this.#engine.threadId;
+        const row = (summary: ThreadSummary, group?: string): PickerItem => ({
+          key: summary.thread.threadId,
+          label: summary.info.title ?? UNTITLED,
+          detail: `${summary.attention} · ${relativeTime(summary.thread.updatedAt, now)} · ${summary.thread.threadId}`,
+          ...(group === undefined ? {} : { group }),
+          current: summary.thread.threadId === current,
+        });
+        picker.setItems([
+          ...active.map((summary) => row(summary)),
+          ...archived.map((summary) => row(summary, ARCHIVED)),
+        ]);
+        picker.setStatus(active.length + archived.length === 0 ? 'No sessions yet.' : '');
+      } catch (error) {
+        picker.setStatus(`Could not list sessions: ${errorMessage(error)}`);
+      }
+    };
+    this.#openPicker(picker);
+    picker.setStatus('Loading sessions…');
+    void load();
+  }
+
+  /** Put the title into the composer; Enter saves it and Esc cancels. */
+  #startRename(threadId: string, title: string): void {
+    this.#renaming.set({ threadId, draft: this.#composer.value.get() });
+    this.#composer.set(title, title.length, null);
+    this.#hint.set('Rename the session: Enter saves, Esc cancels, empty clears the title.');
+  }
+
+  #finishRename(save: boolean): void {
+    const renaming = this.#renaming.get();
+    if (renaming === null) return;
+    const title = this.#composer.value.get().replace(/\s+/g, ' ').trim();
+    this.#renaming.set(null);
+    this.#composer.set(renaming.draft, renaming.draft.length, null);
+    this.#hint.set('');
+    if (!save) return;
+    void this.#opts
+      .sessions!.rename(renaming.threadId, title)
+      .then(() =>
+        this.#print(
+          noteBlock(
+            title === '' ? `Cleared the title of ${renaming.threadId}` : `Renamed to "${title}"`,
+          ),
+        ),
+      )
+      .catch((error) => this.#hint.set(errorMessage(error)));
   }
 
   #interrupt(): void {
