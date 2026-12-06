@@ -3,8 +3,9 @@ weight: 42
 ---
 # code
 
-`fino code` runs the Fino coding agent for one turn against the current
-directory and streams its answer. The agent reads, searches, and edits files
+`fino code` runs the Fino coding agent against the current directory. Given
+a prompt it runs one turn and streams its answer; without one, on a terminal,
+it opens an interactive interface. The agent reads, searches, and edits files
 under the project root, runs commands in the sandboxed shell, and can fan work
 out to sub-agents.
 
@@ -12,8 +13,41 @@ out to sub-agents.
 fino code "why does the h2 test time out?"
 fino code --plan "how should the cache be invalidated?"
 fino code --auto --continue "apply the fix and run the tests"
+fino code --continue
 fino code sessions
 ```
+
+## Interactive interface
+
+Run `fino code` with no prompt on a terminal to open the interactive
+interface. The conversation is printed into ordinary terminal scrollback,
+and only a small footer (the running activity, any approval, the composer,
+and a status line) is redrawn in place, so the terminal's own scrolling,
+search, and copy keep working. Without a terminal, or with `--json`, a
+prompt is required.
+
+| Key                | Effect                                                     |
+| ------------------ | ---------------------------------------------------------- |
+| Enter              | Send the message; while a turn runs, queue it.             |
+| Alt+Enter          | Insert a newline.                                          |
+| Shift+Tab          | Cycle the mode: `build`, `auto`, `plan`.                   |
+| Esc                | Interrupt the running turn.                                |
+| `y` / `n`          | Approve or reject the call shown above the prompt.         |
+| Ctrl+C             | Interrupt a turn, else clear the composer, else exit.      |
+| Ctrl+D             | Exit when no turn is running and the composer is empty.    |
+
+| Command                  | Effect                  |
+| ------------------------ | ----------------------- |
+| `/plan` `/build` `/auto` | Switch mode.            |
+| `/new`                   | Start a new session.    |
+| `/help`                  | List keys and commands. |
+| `/exit` `/quit`          | Exit.                   |
+
+Before each approval the call's complete arguments are printed to scrollback,
+so what is approved is never truncated. `--continue` and `--thread` replay
+the session's history above the footer. Exiting during a turn abandons it
+without waiting for the model; whatever it had already checkpointed is
+finished by the next `--continue`.
 
 ## Models
 

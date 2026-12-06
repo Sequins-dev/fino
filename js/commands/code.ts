@@ -44,6 +44,7 @@
 import { join } from '../file/path.ts';
 import { DiskFileSystem } from 'fino:file';
 import { cwd, env } from '../process.ts';
+import { stdinIsTTY, stdoutIsTTY } from 'fino:tty';
 import { Task, type TaskContext, type TaskJsonValue } from '../task.ts';
 import { sqliteStore, type SqliteStore } from 'fino:store';
 import type { AgentEvent } from 'fino:ai/runtime';
@@ -197,7 +198,13 @@ const command = new Task({
     const input = (raw ?? {}) as CodeInput;
     if (input.plan && input.auto) throw new TypeError('fino code: --plan and --auto conflict');
     const prompt = (input.prompt ?? []).join(' ').trim();
-    if (prompt === '') throw new TypeError('fino code: the prompt must not be empty');
+    const json = ctx.writer.mode === 'json';
+    const interactive = prompt === '';
+    if (interactive && (json || !stdinIsTTY || !stdoutIsTTY)) {
+      throw new TypeError(
+        'fino code: give a prompt, or run without one on a terminal for the interactive interface',
+      );
+    }
     const { CodeEngine, createCodeModel, createCostBudget, listCodeSessions, requirePricedModel } =
       await import('internal:commands/code/engine');
     const root = await projectRoot(ctx);
@@ -210,17 +217,34 @@ const command = new Task({
       if (threadId === undefined && input.continue) {
         threadId = (await listCodeSessions(store))[0]?.thread.threadId;
       }
-      const json = ctx.writer.mode === 'json';
-      const engine = await CodeEngine.open({
+      const mode = input.plan ? 'plan' : input.auto ? 'auto' : 'build';
+      const base = {
         cwd: root,
         store,
         model,
-        resolveModel: (id) => {
+        resolveModel: (id: string) => {
           const resolved = createCodeModel({ model: id, env });
           return budget === undefined ? resolved : requirePricedModel(resolved);
         },
         ...(budget !== undefined ? { budget } : {}),
-        mode: input.plan ? 'plan' : input.auto ? 'auto' : 'build',
+        mode,
+      } as const;
+      if (interactive) {
+        const { runCodeTui } = await import('internal:commands/code/tui');
+        await runCodeTui({
+          modelName: model.name,
+          ...(threadId !== undefined ? { threadId } : {}),
+          open: (id, onSubagentEvent) =>
+            CodeEngine.open({
+              ...base,
+              onSubagentEvent,
+              ...(id !== undefined ? { threadId: id } : {}),
+            }),
+        });
+        return '';
+      }
+      const engine = await CodeEngine.open({
+        ...base,
         ...(threadId !== undefined ? { threadId } : {}),
         onSubagentEvent: (id, event) => {
           if (!json && event.type === 'tool_start' && !event.awaitingApproval) {
@@ -263,7 +287,7 @@ const command = new Task({
     }
   },
   cli: {
-    usage: 'fino code [options] <prompt...>',
+    usage: 'fino code [options] [prompt...]',
     options: [
       { flags: '--model', type: 'string', description: 'Model id (default: FINO_CODE_MODEL)' },
       { flags: '--provider', type: 'string', description: 'Provider: anthropic or openai' },
@@ -281,9 +305,8 @@ const command = new Task({
       {
         name: 'prompt',
         type: 'string',
-        required: true,
         multiple: true,
-        description: 'What to ask the agent',
+        description: 'What to ask the agent; omit on a terminal for the interactive interface',
       },
     ],
   },

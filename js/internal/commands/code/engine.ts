@@ -47,13 +47,14 @@
  * ```
  */
 import { agent, type Agent } from 'fino:ai/agent';
-import { anthropic, openai, type Model } from 'fino:ai/model';
+import { anthropic, openai, type Model, type ModelMessage } from 'fino:ai/model';
 import { Budget } from 'fino:ai/budget';
 import { PRICING } from 'fino:ai/context';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import {
   Session,
   loadAgentRun,
+  loadConversationHistory,
   loadConversationThread,
   session,
   type RunResult,
@@ -366,6 +367,25 @@ export class CodeEngine {
   /** Permission level used for the next run. */
   get mode(): CodeMode {
     return this.#mode;
+  }
+
+  /**
+   * Change the permission level. It applies from the next run the engine
+   * starts, including settlement runs and the sub-agent runs it drives.
+   */
+  setMode(mode: CodeMode): void {
+    if (mode !== 'plan' && mode !== 'build' && mode !== 'auto') {
+      throw new TypeError(`fino code: unknown mode "${String(mode)}"`);
+    }
+    this.#mode = mode;
+  }
+
+  /** The conversation so far, as the model sees it; empty for a new thread. */
+  async messages(): Promise<ModelMessage[]> {
+    const thread = await loadConversationThread(this.#opts.store, this.#threadId);
+    if (thread?.historyRevisionId === undefined) return [];
+    const history = await loadConversationHistory(this.#opts.store, thread.historyRevisionId);
+    return history?.render() ?? [];
   }
 
   /** Snapshot of every sub-agent on this thread. */

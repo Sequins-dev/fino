@@ -180,7 +180,15 @@ rebuilt on what `main` already has:
   ancestors of granted roots (path resolution failed without it), and
   `FINO_SQLITE_LIBRARY` lets the sandboxed child load the library its parent
   did. `--max-cost` is one `fino:ai/budget` `Budget` shared by the parent and
-  sub-agents, refusing models `PRICING` cannot price.
+  sub-agents, refusing models `PRICING` cannot price. The interactive
+  interface (`internal:commands/code/tui`) followed: bare `fino code` on a
+  terminal runs a `renderInline()` app whose committed blocks go to
+  scrollback via `printAbove()` and whose footer is built from the
+  `fino:ui/components` catalog (`TextArea` controller composer, `Badge`,
+  `KeyHint`). It adds mode cycling, Esc interrupts, queued messages,
+  approvals with full arguments in scrollback, history replay on
+  `--continue`, and slash commands, all verified through `fino:test/pty`.
+  The engine gained only `setMode()` and `messages()`.
 - **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main
   deliberately does not persist transcripts in memory; if a human-readable
   JSONL mirror is still wanted it is an opt-in observer of session events, not
