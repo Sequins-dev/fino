@@ -229,6 +229,7 @@ async function _prepareResponse(
   res: Response,
   keepAlive: boolean,
   reqVersion: string,
+  head = false,
 ): Promise<PreparedResponse> {
   const version = reqVersion || 'HTTP/1.1';
   const connHeader = keepAlive ? 'keep-alive' : 'close';
@@ -262,6 +263,10 @@ async function _prepareResponse(
   if (rawBody === null || (alreadyFramed && !hasOutTrailers)) {
     const headers = new Headers(res.headers);
     if (headers.has('transfer-encoding')) headers.delete('content-length');
+    // RFC 9112 section 6.3: an unframed response body runs to connection
+    // close, so a kept-alive empty response must say it has no content.
+    if (rawBody === null && !alreadyFramed && !noBodyStatus && res.status !== 304 && !head)
+      headers.set('content-length', '0');
     headers.set('connection', connHeader);
     return {
       wire: buildWireResponse({
@@ -700,7 +705,7 @@ export class H1ServerDriver implements ServerDriver {
             }
             let prepared: PreparedResponse;
             try {
-              prepared = await _prepareResponse(res, keepAlive, req.version);
+              prepared = await _prepareResponse(res, keepAlive, req.version, req.method === 'HEAD');
               if (_topicRequestEnd.hasSubscribers) {
                 _topicRequestEnd.publish(
                   otelRuntimeEvent('http.server', 'request', 'end', {

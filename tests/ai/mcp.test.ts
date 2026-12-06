@@ -1562,6 +1562,17 @@ describe('fino:ai/mcp — MCPServer', () => {
     t.equal((await call(5, 'resources/templates/list')).result.nextCursor, '2');
     t.equal((await call(6, 'prompts/list')).result.nextCursor, '2');
   });
+  it('listen() binds the requested host instead of every interface', async (t) => {
+    const handle = mcpServer({ name: 'bound' }).listen({ port: 0, host: '::1', path: '/mcp' });
+    try {
+      await handle.ready;
+      const res = await fetch(`http://[::1]:${handle.port}/mcp`, { method: 'DELETE' });
+      t.equal(res.status, 400, 'the MCP handler answers on the requested host');
+      await t.rejects(() => fetch(`http://127.0.0.1:${handle.port}/mcp`, { method: 'DELETE' }));
+    } finally {
+      await handle.close();
+    }
+  });
 });
 describe('fino:ai/mcp — streamTransport', () => {
   const encoder = new TextEncoder();

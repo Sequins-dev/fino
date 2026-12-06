@@ -723,4 +723,23 @@ describe('fino:jsonrpc — JsonRpcServer', () => {
     t.equal(res.status, 404, 'wrong path returns 404');
     await handle.close();
   });
+  it('listen() binds the requested host instead of every interface', async (t) => {
+    const svc = new JsonRpcService();
+    svc.method('ping').handle(() => 'pong');
+    const handle = new JsonRpcServer(svc).listen({ port: 0, host: '::1' });
+    try {
+      await handle.ready;
+      const res = await fetch(`http://[::1]:${handle.port}/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'ping', id: 1 }),
+      });
+      t.deepEqual(await res.json(), { jsonrpc: '2.0', result: 'pong', id: 1 });
+      await t.rejects(() =>
+        fetch(`http://127.0.0.1:${handle.port}/`, { method: 'POST', body: '{}' }),
+      );
+    } finally {
+      await handle.close();
+    }
+  });
 });

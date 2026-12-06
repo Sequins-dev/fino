@@ -1,9 +1,9 @@
 /** `fino mcp`: the workspace tools served to a real MCP client over stdio. */
 import { describe, it } from 'fino:test/test';
-import { MCPClient, streamTransport } from 'fino:ai/mcp';
+import { MCPClient, httpTransport, streamTransport } from 'fino:ai/mcp';
 import type { ToolRunContext } from 'fino:ai/tool';
 import { DiskFileSystem } from 'fino:file';
-import { Process, execPath, pid } from 'fino:process';
+import { Process, env, execPath, pid } from 'fino:process';
 
 const fs = new DiskFileSystem();
 const encoder = new TextEncoder();
@@ -136,6 +136,165 @@ describe('fino mcp', () => {
       t.ok(stderr.includes('is not a directory'), stderr);
     } finally {
       await ws.done();
+    }
+  });
+});
+
+/** A running `fino mcp --http` and the endpoint and token it reported on stdout. */
+interface HttpServer {
+  url: string;
+  token: string | undefined;
+  proc: Process;
+  stop(): Promise<{ stdout: string; stderr: string }>;
+}
+
+/** Start `fino mcp --http` on an ephemeral port and read the startup report from stdout. */
+async function startHttp(
+  args: string[],
+  extraEnv: Record<string, string> = {},
+): Promise<HttpServer> {
+  const childEnv: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (name !== 'FINO_MCP_TOKEN' && value !== undefined) childEnv[name] = value;
+  }
+  const proc = new Process(execPath, ['mcp', '--http', '--port', '0', ...args], {
+    env: { ...childEnv, ...extraEnv },
+  });
+  proc.stdin.close();
+  const stderr = readAll(proc.stderr);
+  const reader = proc.stdout[Symbol.asyncIterator]();
+  let stdout = '';
+  const expectToken = extraEnv.FINO_MCP_TOKEN === undefined;
+  while (!/serving on \S+\n/.test(stdout) || (expectToken && !/token: \S+\n/.test(stdout))) {
+    const next = await reader.next();
+    if (next.done) throw new Error(`fino mcp exited early: ${stdout}${await stderr}`);
+    stdout += decoder.decode(next.value, { stream: true });
+  }
+  const url = /serving on (\S+)\n/.exec(stdout)![1]!;
+  const token = /token: (\S+)\n/.exec(stdout)?.[1];
+  return {
+    url,
+    token,
+    proc,
+    stop: async () => {
+      proc.kill();
+      await proc.wait();
+      for (let next = await reader.next(); !next.done; next = await reader.next())
+        stdout += decoder.decode(next.value, { stream: true });
+      return { stdout, stderr: await stderr };
+    },
+  };
+}
+
+const initialize = JSON.stringify({
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 't', version: '0' },
+  },
+});
+
+describe('fino mcp --http', () => {
+  it('serves the workspace tools on a loopback endpoint behind a generated bearer token', async (t) => {
+    const ws = await workspace();
+    const server = await startHttp(['--root', ws.root, '--read-only']);
+    try {
+      t.ok(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(server.url), server.url);
+      t.ok(server.token !== undefined && server.token.length >= 32, 'a random token is printed');
+      const post = (url: string, headers: Record<string, string>) =>
+        fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            ...headers,
+          },
+          body: initialize,
+        });
+      const missing = await post(server.url, {});
+      t.equal(missing.status, 401, 'no token is refused');
+      t.equal(missing.headers.get('www-authenticate'), 'Bearer');
+      t.equal((await post(server.url, { authorization: 'Bearer wrong' })).status, 401);
+      t.equal((await post(server.url, { authorization: `Basic ${server.token}` })).status, 401);
+      const wrongPath = await post(server.url.replace(/\/mcp$/, '/other'), {
+        authorization: `Bearer ${server.token}`,
+      });
+      t.equal(wrongPath.status, 404);
+
+      const client = new MCPClient({
+        transport: httpTransport({
+          url: server.url,
+          headers: { authorization: `Bearer ${server.token}` },
+        }),
+      });
+      try {
+        await client.connect();
+        const tools = await client.listTools();
+        t.deepEqual(tools.map((tool) => tool.name).sort(), [
+          'list_files',
+          'read_file',
+          'search_files',
+        ]);
+        const read = await tools
+          .find((tool) => tool.name === 'read_file')!
+          .invoke({ path: 'notes.txt' }, ctx());
+        t.ok(String(read.content).includes('beta'), 'reads inside the root');
+        const escaped = await tools
+          .find((tool) => tool.name === 'read_file')!
+          .invoke({ path: ws.outside }, ctx());
+        t.equal(escaped.isError, true, 'reads outside the root are refused');
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await server.stop();
+      await ws.done();
+    }
+  });
+
+  it('uses FINO_MCP_TOKEN instead of printing a generated token', async (t) => {
+    const ws = await workspace();
+    const server = await startHttp(['--root', ws.root], { FINO_MCP_TOKEN: 'fixed-test-token' });
+    try {
+      t.equal(server.token, undefined, 'a configured token is not echoed');
+      const client = new MCPClient({
+        transport: httpTransport({
+          url: server.url,
+          headers: { authorization: 'Bearer fixed-test-token' },
+        }),
+      });
+      try {
+        await client.connect();
+        t.ok((await client.listTools()).some((tool) => tool.name === 'shell'));
+      } finally {
+        await client.close();
+      }
+    } finally {
+      const { stdout } = await server.stop();
+      t.notOk(stdout.includes('fixed-test-token'), 'the token never reaches stdout');
+      await ws.done();
+    }
+  });
+
+  it('refuses --port or --host without --http, and an out-of-range port', async (t) => {
+    for (const args of [
+      ['--port', '3090'],
+      ['--host', '127.0.0.1'],
+      ['--http', '--port', '70000'],
+    ]) {
+      const proc = new Process(execPath, ['mcp', ...args]);
+      proc.stdin.close();
+      const [stdout, stderr, status] = await Promise.all([
+        readAll(proc.stdout),
+        readAll(proc.stderr),
+        proc.wait(),
+      ]);
+      t.notEqual(status.code, 0, args.join(' '));
+      t.equal(stdout, '');
+      t.ok(/require --http|--port must be/.test(stderr), stderr);
     }
   });
 });
