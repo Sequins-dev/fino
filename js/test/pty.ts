@@ -187,8 +187,10 @@ export interface PtyHandle {
   send(data: string | Uint8Array): Promise<void>;
   /**
    * Send a named key: `'enter'`, `'tab'`, `'escape'`, `'backspace'`,
-   * `'up'`/`'down'`/`'right'`/`'left'` (CSI A/B/C/D), or `'ctrl+<letter>'`
-   * for a control byte. Anything else is sent verbatim.
+   * `'up'`/`'down'`/`'right'`/`'left'` (CSI A/B/C/D), `'home'`/`'end'`
+   * (CSI H/F), `'pageup'`/`'pagedown'` (CSI 5~/6~), `'ctrl+<letter>'` for a
+   * control byte, or a single character sent as typed. Any other name throws
+   * rather than typing it as text.
    */
   sendKey(key: string): Promise<void>;
   /**
@@ -317,8 +319,16 @@ class Pty implements PtyHandle {
       down: '\x1b[B',
       right: '\x1b[C',
       left: '\x1b[D',
+      home: '\x1b[H',
+      end: '\x1b[F',
+      pageup: '\x1b[5~',
+      pagedown: '\x1b[6~',
     };
-    return this.send(named[key] ?? key);
+    const sequence = Object.hasOwn(named, key) ? named[key]! : key;
+    if (sequence === key && [...key].length !== 1) {
+      return Promise.reject(new TypeError(`sendKey: unknown key name ${JSON.stringify(key)}`));
+    }
+    return this.send(sequence);
   }
 
   sendMouse(

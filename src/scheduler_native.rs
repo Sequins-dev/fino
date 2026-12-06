@@ -431,6 +431,7 @@ fn readiness_snapshot(owner: Option<u32>) -> serde_json::Value {
                     "waiting": inner.waiting,
                     "queuedEvents": inner.events.len(),
                     "readyEntries": inner.ready.len(),
+                    "urgentEntries": inner.urgent.len(),
                     "shutdown": inner.shutdown,
                     "attachedWorkers": inner.attached_workers,
                 }),
@@ -1201,6 +1202,12 @@ struct PoolSharedInner {
     // Owners are never reused. Each pending owner appears once, in first-wake
     // order; counts are diagnostic and never change admission order.
     ready: VecDeque<u32>,
+    /// Owners with a native thread blocked until the Realm runs a callback,
+    /// such as SQLite waiting on a JS VFS operation. Admitted before `ready`:
+    /// the blocked thread may hold locks or other resources that every other
+    /// user of them is waiting on, and the Realm needs only a short turn to
+    /// release it. An owner is in at most one of the two lanes.
+    urgent: VecDeque<u32>,
     pending_signals: HashMap<u32, usize>,
     /// Which worker currently has each entered realm. Supersedes a bare set of
     /// active owners: knowing *where* a realm is entered is what lets a signal
@@ -1294,6 +1301,7 @@ impl PoolShared {
             parked: HashMap::new(),
             events: VecDeque::new(),
             ready: VecDeque::new(),
+            urgent: VecDeque::new(),
             pending_signals: HashMap::new(),
             residents: HashMap::new(),
             waiting: VecDeque::new(),
@@ -1361,6 +1369,26 @@ impl PoolShared {
         Self::signal_inner(&mut self.inner.lock().unwrap(), owner)
     }
 
+    /// Signal an owner whose native thread is blocked until the Realm runs.
+    ///
+    /// The owner moves to the urgent lane, ahead of ordinary readiness, and a
+    /// Realm running elsewhere yields to it at its next step boundary. Urgent
+    /// owners are admitted among themselves in signal order.
+    fn signal_urgent(&self, owner: u32) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !Self::signal_inner(&mut inner, owner) {
+            return false;
+        }
+        if inner.urgent.contains(&owner) {
+            return true;
+        }
+        if let Some(index) = inner.ready.iter().position(|entry| *entry == owner) {
+            inner.ready.remove(index);
+        }
+        inner.urgent.push_back(owner);
+        true
+    }
+
     /// A runnable Realm rejoins the FIFO once. Additional notifications coalesce
     /// without changing admission order: wake volume is not scheduling priority.
     fn mark_runnable(&self, owner: u32) {
@@ -1382,11 +1410,52 @@ impl PoolShared {
     fn should_yield(&self, current: u32) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.shutdown
-            || inner.ready.iter().any(|owner| {
+            || inner.urgent.iter().chain(inner.ready.iter()).any(|owner| {
                 *owner != current
                     && inner.pending_signals.contains_key(owner)
                     && !inner.residents.contains_key(owner)
             })
+    }
+
+    /// Pop the first owner in one admission lane that this worker may run.
+    ///
+    /// Owners entered on another worker stay where they are: only that worker
+    /// can run them, and moving them to the tail would let unrelated admission
+    /// reorder their wakes. Entries whose signal was already consumed are
+    /// dropped.
+    fn take_claimable(
+        inner: &mut PoolSharedInner,
+        urgent: bool,
+        current: Option<u32>,
+    ) -> Option<u32> {
+        let mut skipped = Vec::new();
+        let candidate = loop {
+            let lane = if urgent {
+                &mut inner.urgent
+            } else {
+                &mut inner.ready
+            };
+            let Some(owner) = lane.pop_front() else {
+                break None;
+            };
+            if !inner.pending_signals.contains_key(&owner) {
+                continue;
+            }
+            if inner.residents.contains_key(&owner) && Some(owner) != current {
+                skipped.push(owner);
+                continue;
+            }
+            break Some(owner);
+        };
+        let lane = if urgent {
+            &mut inner.urgent
+        } else {
+            &mut inner.ready
+        };
+        for owner in skipped.into_iter().rev() {
+            lane.push_front(owner);
+        }
+        candidate
     }
 
     fn claim(
@@ -1402,25 +1471,8 @@ impl PoolShared {
             if inner.shutdown || stop.load(Ordering::Acquire) {
                 return Claim::Shutdown;
             }
-            let mut skipped = Vec::new();
-            let candidate = loop {
-                let Some(owner) = inner.ready.pop_front() else {
-                    break None;
-                };
-                if !inner.pending_signals.contains_key(&owner) {
-                    continue;
-                }
-                if inner.residents.contains_key(&owner) && Some(owner) != current {
-                    skipped.push(owner);
-                    continue;
-                }
-                break Some(owner);
-            };
-            // Preserve the order of owners held by other workers. Moving these
-            // to the tail would let unrelated admission reorder their wakes.
-            for owner in skipped.into_iter().rev() {
-                inner.ready.push_front(owner);
-            }
+            let candidate = Self::take_claimable(&mut inner, true, current)
+                .or_else(|| Self::take_claimable(&mut inner, false, current));
 
             if let Some(owner) = candidate {
                 realm_scheduling(owner, SchedulingDiagnostic::dispatch);
@@ -2188,6 +2240,7 @@ fn reactor_pool_stats(
         ("parked", inner.parked.len() as f64),
         ("residents", inner.residents.len() as f64),
         ("ready", inner.ready.len() as f64),
+        ("urgent", inner.urgent.len() as f64),
         ("waitingWorkers", inner.waiting.len() as f64),
         ("workers", inner.wakes.len() as f64),
         ("queuedEvents", inner.events.len() as f64),
@@ -2199,7 +2252,12 @@ fn reactor_pool_stats(
     }
     // Which parked realms have nothing in the ready queue: the set that cannot
     // be claimed by any worker no matter how long it waits.
-    let queued: std::collections::HashSet<u32> = inner.ready.iter().copied().collect();
+    let queued: std::collections::HashSet<u32> = inner
+        .ready
+        .iter()
+        .chain(inner.urgent.iter())
+        .copied()
+        .collect();
     let unclaimable = inner
         .parked
         .keys()
@@ -2264,6 +2322,17 @@ pub(crate) fn signal_owner(owner: u32) -> bool {
         .get(&owner)
         .and_then(Weak::upgrade);
     pool.is_some_and(|pool| pool.signal(owner))
+}
+
+/// Like [`signal_owner`], for a native thread that blocks until the owner runs
+/// the work it just queued. The owner is admitted ahead of ordinary readiness.
+pub(crate) fn signal_owner_urgent(owner: u32) -> bool {
+    let pool = owner_pools()
+        .lock()
+        .unwrap()
+        .get(&owner)
+        .and_then(Weak::upgrade);
+    pool.is_some_and(|pool| pool.signal_urgent(owner))
 }
 
 fn take_reactor_events(
@@ -2901,6 +2970,123 @@ mod tests {
         // Once the isolate is released by its worker, it can use ours.
         pool.inner.lock().unwrap().residents.remove(&other);
         assert!(pool.should_yield(current));
+    }
+
+    fn pending_item(owner: u32) -> PoolItem {
+        PoolItem {
+            owner,
+            workload: PoolWorkload::Pending(PendingWorkload { owner, inner: None }),
+        }
+    }
+
+    fn claim_order(pool: &PoolShared, worker: usize, wake: &Condvar, count: usize) -> Vec<u32> {
+        let stop = AtomicBool::new(false);
+        (0..count)
+            .map(|_| {
+                let Claim::Work(item) = pool.claim(worker, wake, None, &stop, CurrentState::Idle)
+                else {
+                    panic!("ready queue returned no work");
+                };
+                pool.finish(item.owner);
+                item.owner
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_realm_blocking_a_native_thread_is_admitted_before_ordinary_readiness() {
+        let pool = Arc::new(PoolShared::new());
+        let (worker, wake) = pool.register_worker();
+        let [first, second, blocked, later_blocked] = [(); 4].map(|_| next_owner());
+        for owner in [first, second, blocked, later_blocked] {
+            pool.inner
+                .lock()
+                .unwrap()
+                .parked
+                .insert(owner, pending_item(owner));
+        }
+        pool.signal(first);
+        pool.signal(second);
+        // Already queued behind `first` and `second`; the blocked native call
+        // moves it rather than adding a second entry.
+        pool.signal(blocked);
+        assert!(pool.signal_urgent(blocked));
+        assert!(pool.signal_urgent(later_blocked));
+        assert!(pool.signal_urgent(blocked));
+        {
+            let inner = pool.inner.lock().unwrap();
+            assert_eq!(inner.urgent, VecDeque::from([blocked, later_blocked]));
+            assert_eq!(inner.ready, VecDeque::from([first, second]));
+        }
+        assert_eq!(
+            claim_order(&pool, worker, &wake, 4),
+            [blocked, later_blocked, first, second],
+            "urgent owners first, each lane in signal order"
+        );
+    }
+
+    #[test]
+    fn a_realm_blocking_a_native_thread_preempts_at_the_next_step() {
+        let pool = PoolShared::new();
+        let (worker_a, _) = pool.register_worker();
+        let (worker_b, _) = pool.register_worker();
+        let current = next_owner();
+        let blocked = next_owner();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.residents.insert(current, worker_a);
+            inner.residents.insert(blocked, worker_b);
+        }
+        assert!(pool.signal_urgent(blocked));
+        assert!(
+            !pool.should_yield(current),
+            "only the worker holding the Realm can run it"
+        );
+        let mut inner = pool.inner.lock().unwrap();
+        inner.residents.remove(&blocked);
+        inner.parked.insert(blocked, pending_item(blocked));
+        drop(inner);
+        assert!(pool.should_yield(current));
+    }
+
+    #[test]
+    fn an_urgent_realm_held_by_another_worker_keeps_its_place() {
+        let pool = PoolShared::new();
+        let (worker_a, wake_a) = pool.register_worker();
+        let (worker_b, _) = pool.register_worker();
+        let held = next_owner();
+        let free = next_owner();
+        let ordinary = next_owner();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.residents.insert(held, worker_b);
+            inner.parked.insert(free, pending_item(free));
+            inner.parked.insert(ordinary, pending_item(ordinary));
+        }
+        pool.signal(ordinary);
+        pool.signal_urgent(held);
+        pool.signal_urgent(free);
+        assert_eq!(claim_order(&pool, worker_a, &wake_a, 2), [free, ordinary]);
+        assert_eq!(
+            pool.inner.lock().unwrap().urgent,
+            VecDeque::from([held]),
+            "left at the front for the worker that holds it"
+        );
+    }
+
+    #[test]
+    fn urgent_signals_stop_at_shutdown_and_retirement() {
+        let pool = PoolShared::new();
+        let owner = next_owner();
+        assert!(!pool.signal_urgent(owner), "unknown owners are not queued");
+        pool.inner
+            .lock()
+            .unwrap()
+            .parked
+            .insert(owner, pending_item(owner));
+        pool.inner.lock().unwrap().shutdown = true;
+        assert!(!pool.signal_urgent(owner));
+        assert!(pool.inner.lock().unwrap().urgent.is_empty());
     }
 
     #[test]

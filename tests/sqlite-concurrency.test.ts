@@ -94,6 +94,46 @@ describe('sqlite concurrency', () => {
     const rows = await a.prepare('SELECT COUNT(*) AS n FROM t').all();
     t.equal(Number(rows[0]!.n), 2, 'both writes landed once the lock was released');
   });
+  it('runs concurrent transactions on one connection one after another', async (t) => {
+    const path = tempPath();
+    await using db = await Database.open(path);
+    await db.exec('CREATE TABLE t (v INTEGER)');
+    const insert = (value: number) =>
+      db.transaction(async () => {
+        await db.prepare('INSERT INTO t (v) VALUES (?)').run(value);
+        // Yield mid-transaction so the other caller's BEGIN would land inside it.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await db.prepare('INSERT INTO t (v) VALUES (?)').run(value + 100);
+        return value;
+      });
+    t.deepEqual(await Promise.all([insert(1), insert(2), insert(3)]), [1, 2, 3]);
+    const rows = await db.prepare('SELECT v FROM t ORDER BY rowid').all();
+    t.deepEqual(
+      rows.map((row) => Number(row.v)),
+      [1, 101, 2, 102, 3, 103],
+      'each transaction ran whole, in call order',
+    );
+  });
+  it('rejects a nested transaction on the same connection instead of waiting', async (t) => {
+    const path = tempPath();
+    await using db = await Database.open(path);
+    await using other = await Database.open(`${path}-other`);
+    await db.exec('CREATE TABLE t (v INTEGER)');
+    await other.exec('CREATE TABLE t (v INTEGER)');
+    await db.transaction(async () => {
+      await db.prepare('INSERT INTO t (v) VALUES (1)').run();
+      await t.rejects(
+        () => db.transaction(async () => {}),
+        /within a transaction/,
+        'the same connection reports the nesting',
+      );
+      await other.transaction(async () => {
+        await other.prepare('INSERT INTO t (v) VALUES (2)').run();
+      });
+    });
+    t.equal(Number((await db.prepare('SELECT COUNT(*) AS n FROM t').all())[0]!.n), 1);
+    t.equal(Number((await other.prepare('SELECT COUNT(*) AS n FROM t').all())[0]!.n), 1);
+  });
   it('runs file-backed sqlite inside a child realm', async (t) => {
     const realm = new Realm<typeof sqliteChildFn>({
       entry: new URL('./realm/fixtures/sqlite-child-fn.ts', import.meta.url).pathname,

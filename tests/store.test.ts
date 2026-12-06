@@ -192,6 +192,21 @@ describe('fino:store', () => {
     t.equal(await root.get('same'), 'application');
   });
 
+  it('sqliteStore runs concurrent commits on one connection', async (t) => {
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    const store = await sqliteStore({ path });
+    try {
+      await Promise.all(Array.from({ length: 8 }, (_, i) => store.set(`key-${i}`, i)));
+      for (let i = 0; i < 8; i++) t.equal(await store.get<number>(`key-${i}`), i);
+    } finally {
+      await store.close();
+      try {
+        await fs.unlink(path);
+      } catch {}
+    }
+  });
+
   it('sqliteStore conditional commits are atomic across connections', async (t) => {
     const path = tmpPath();
     const fs = new DiskFileSystem();
