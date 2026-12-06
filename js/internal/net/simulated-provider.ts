@@ -45,7 +45,12 @@ import {
   type Listener,
   type SocketAddress,
 } from './provider.ts';
-import { BufferedBytesChannelState, BytesReader, BytesWriter } from '../stream.ts';
+import {
+  BufferedBytesChannelState,
+  BytesReader,
+  BytesWriter,
+  UnboundedChannel,
+} from '../stream.ts';
 type QueueResolver<T> = {
   resolve(value: T): void;
   reject(error: unknown): void;
@@ -378,33 +383,6 @@ class DeterministicRandom {
     return this.next() < rate;
   }
 }
-class AsyncQueue<T> {
-  #items: T[] = [];
-  #waiters: QueueResolver<T | null>[] = [];
-  #closed = false;
-  push(item: T): void {
-    if (this.#closed) return;
-    const waiter = this.#waiters.shift();
-    if (waiter) waiter.resolve(item);
-    else this.#items.push(item);
-  }
-  shift(): Promise<T | null> {
-    if (this.#items.length > 0) return Promise.resolve(this.#items.shift()!);
-    if (this.#closed) return Promise.resolve(null);
-    return new Promise((resolve, reject) => {
-      this.#waiters.push({
-        resolve,
-        reject,
-      });
-    });
-  }
-  close(): void {
-    if (this.#closed) return;
-    this.#closed = true;
-    const waiters = this.#waiters.splice(0);
-    for (const waiter of waiters) waiter.resolve(null);
-  }
-}
 class SimulatedConnection implements Connection {
   readonly remoteAddress: SocketAddress | null;
   readonly localAddress: SocketAddress | null;
@@ -442,7 +420,9 @@ class SimulatedConnection implements Connection {
 class SimulatedListener implements Listener {
   readonly address: SocketAddress;
   #provider: SimulatedNetworkProvider;
-  #queue = new AsyncQueue<Connection>();
+  // Producer-ahead: connections queue until accepted. Closing ends the stream
+  // after the connections already queued, which accept() still returns.
+  #connections = new UnboundedChannel<Connection>();
   #closed = false;
   constructor(provider: SimulatedNetworkProvider, address: SocketAddress) {
     this.#provider = provider;
@@ -451,17 +431,20 @@ class SimulatedListener implements Listener {
   get closed(): boolean {
     return this.#closed;
   }
-  accept(): Promise<Connection | null> {
-    return this.#queue.shift();
+  async accept(): Promise<Connection | null> {
+    const next = await this.#connections.reader.read();
+    return next.done ? null : next.value;
   }
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
     this.#provider._removeListener(this.address, this);
-    this.#queue.close();
+    // Settles once queued connections are accepted; nothing needs to wait on it.
+    void this.#connections.writer.close();
   }
   _push(connection: Connection): void {
-    this.#queue.push(connection);
+    if (this.#closed) return;
+    void this.#connections.writer.write(connection);
   }
   async *[Symbol.asyncIterator](): AsyncIterator<Connection> {
     for (;;) {

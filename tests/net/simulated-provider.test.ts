@@ -290,4 +290,34 @@ describe('SimulatedNetworkProvider streams', () => {
     client.close();
     listener.close();
   });
+  it('hands queued connections out after close, then ends accept and iteration', async (t) => {
+    const net = new SimulatedNetworkProvider();
+    const address = { family: 'ipv4', ip: '10.0.0.3', port: 9000 } as const;
+    const idle = net.listen(address);
+    const pending = idle.accept();
+    idle.close();
+    t.equal(await pending, null, 'a pending accept ends when the listener closes');
+    t.equal(await idle.accept(), null, 'accept after close returns null');
+
+    const listener = net.listen({ ...address, port: 9001 });
+    const first = await net.connect(listener.address);
+    const second = await net.connect(listener.address);
+    listener.close();
+    const accepted: unknown[] = [];
+    for await (const connection of listener) accepted.push(connection.remoteAddress);
+    t.notEqual(JSON.stringify(first.localAddress), JSON.stringify(second.localAddress));
+    t.deepEqual(
+      accepted,
+      [first.localAddress, second.localAddress],
+      'connections queued before close are still accepted, in order',
+    );
+    t.equal(await listener.accept(), null);
+    await t.rejects(
+      () => net.connect(listener.address),
+      undefined,
+      'a closed listener accepts no new connections',
+    );
+    first.close();
+    second.close();
+  });
 });
