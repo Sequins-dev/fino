@@ -149,6 +149,40 @@ render(() => Text({ children: 'count: ' + count.get() }), {
     });
   });
 
+  it('sends navigation keys as the sequences a TUI decodes, never as text', async (t) => {
+    const source = `
+import { render, Text } from 'fino:tty/tui';
+import { createSignal } from 'fino:ui';
+import { exit } from 'fino:process';
+
+const keys = createSignal<string[]>([]);
+render(() => Text({ children: 'keys: ' + keys.get().join(',') + '.' }), {
+  input: true,
+  mouse: false,
+  async onEvent(event, app) {
+    if (event.type !== 'key') return;
+    if (event.ctrl && event.key === 'c') {
+      app.stop();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      exit(0);
+      return;
+    }
+    keys.set([...keys.get(), event.key]);
+  },
+});
+`;
+    await withScript(source, async (pty) => {
+      await pty.waitFor((term) => term.altScreen && screenIncludes(term, 'keys: .'), {
+        timeout: 30_000,
+      });
+      await t.rejects(() => pty.sendKey('hme'), /unknown key name "hme"/);
+      for (const key of ['home', 'end', 'pageup', 'pagedown', 'x']) await pty.sendKey(key);
+      await pty.waitFor((term) => screenIncludes(term, 'keys: home,end,pageup,pagedown,x.'));
+      await pty.sendKey('ctrl+c');
+      t.equal(await pty.waitExit(), 0);
+    });
+  });
+
   it('resizes the pty while the app keeps running', async (t) => {
     const source = `
 import { render, Text } from 'fino:tty/tui';
