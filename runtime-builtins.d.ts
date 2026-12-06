@@ -750,6 +750,12 @@ declare module 'internal:loader-hooks' {
   export function builtinDigest(): string;
 }
 
+/** internal:net-native — host network interface enumeration. @internal */
+declare module 'internal:net-native' {
+  /** Enumerate host interfaces; `fino:net/socket` validates the native records. */
+  export function networkInterfaces(): unknown[];
+}
+
 /**
  * internal:docgen — Rust-backed documentation parser bridge.
  *

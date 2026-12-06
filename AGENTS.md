@@ -114,6 +114,10 @@ Important runtime mechanics:
   boundary and test public surface changes.
 - `ImportMap.deny(...)` starts a Realm from deny-all imports, and Facades expose
   narrowly scoped parent functionality to children.
+- Builtins bind host file, socket, terminal, process, and OS-policy libc
+  symbols only through `internal:io/<family>` modules. Simulations replace
+  each family so an inherited high-level module gains no host effect; add new
+  host I/O symbols to a family rather than calling `dlopen` on libc directly.
 
 Source builtins live in `js/` and are registered by `src/loader.rs`; public
 registrations use `fino:*` and private registrations use `internal:*`. Keep
