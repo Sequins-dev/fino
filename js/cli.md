@@ -29,6 +29,7 @@ in another CLI, MCP server, agent tool set, or test harness.
   views.
 - [`fino mcp`](./cli/mcp.md) serves the workspace tools to an MCP client over
   stdio.
+- [`fino code`](./cli/code.md) runs the Fino coding agent for one turn.
 
 ## Reuse Command Tasks
 

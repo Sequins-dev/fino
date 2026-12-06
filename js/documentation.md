@@ -113,7 +113,7 @@ The [CLI guide](./cli.md) maps every command:
 [coverage](./cli/coverage.md), [bench](./cli/bench.md), [load](./cli/load.md),
 [task](./cli/task.md), [init](./cli/init.md), [install](./cli/install.md),
 [doc](./cli/doc.md), [fmt](./cli/fmt.md), [lint](./cli/lint.md),
-[slides](./cli/slides.md), and [mcp](./cli/mcp.md).
+[slides](./cli/slides.md), [mcp](./cli/mcp.md), and [code](./cli/code.md).
 
 ## API Reference
 

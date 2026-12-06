@@ -161,6 +161,14 @@ rebuilt on what `main` already has:
   `streamTransport()` — the newline-delimited framing over any byte stream
   pair, which `stdioTransport()` and ACP's stdio transport now share instead
   of each carrying their own copy.
+- **`fino code`** lands headless first: `internal:commands/code/engine`
+  composes `Session`, `fino:ai/threads`, `fino:ai/tools` and a
+  `SubagentPool` per thread, with turns that wait for sub-agents and continue
+  the parent with their reports, approvals surfaced from either seat, and
+  recovery of interrupted runs. `fino code "<prompt>"` and
+  `fino code sessions` drive it. The interactive interface on
+  `renderInline()` follows on the same engine. Not carried over yet: #34's
+  docs and Fino-specific tools and `--max-cost`.
 - **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main
   deliberately does not persist transcripts in memory; if a human-readable
   JSONL mirror is still wanted it is an opt-in observer of session events, not

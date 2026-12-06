@@ -13,6 +13,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:commands/preview` | not yet benchmarked |
 | `fino:commands/slides` | not yet benchmarked |
 | `fino:commands/mcp` | not yet benchmarked |
+| `fino:commands/code` | not yet benchmarked |
 | `fino:commands/run` | not yet benchmarked |
 | `fino:commands/repl` | not yet benchmarked |
 | `fino:commands/test` | not yet benchmarked |
