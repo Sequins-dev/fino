@@ -1,7 +1,9 @@
 /** Workspace tools bounded by filesystem grants and the strict process sandbox. */
 import { describe, it } from 'fino:test/test';
+import { v } from 'fino:validate';
 import type { ToolRunContext } from 'fino:ai/tool';
 import {
+  commandTool,
   createWorkspaceTools,
   editFileTool,
   listFilesTool,
@@ -278,5 +280,109 @@ describe('fino:ai/tools', () => {
     setTimeout(() => controller.abort(), 50);
     await t.rejects(() => pending);
     t.ok(Date.now() - started < 4_000, 'cancellation kills the command');
+  });
+});
+
+describe('fino:ai/tools commandTool', () => {
+  it('validates its definition and derives approval from mutates', (t) => {
+    const command = () => ['/bin/echo'];
+    t.throws(() => commandTool({ cwd: '/repo', name: '', description: 'd', command }), /name/);
+    t.throws(
+      () => commandTool({ cwd: '/repo', name: 'x', description: 'd', command: 'echo' as never }),
+      /command function/,
+    );
+    t.throws(
+      () =>
+        commandTool({
+          cwd: '/repo',
+          name: 'x',
+          description: 'd',
+          parameters: { timeoutMs: v.integer() },
+          command,
+        }),
+      /timeoutMs/,
+    );
+    const mutating = commandTool({ cwd: '/repo', name: 'x', description: 'd', command });
+    t.equal(mutating.requiresApproval, true);
+    t.equal(mutating.sideEffects, true);
+    t.equal(mutating.risk, 'executes commands');
+    const reading = commandTool({
+      cwd: '/repo',
+      name: 'y',
+      description: 'd',
+      command,
+      mutates: false,
+    });
+    t.equal(reading.requiresApproval, false);
+    t.equal(reading.sideEffects, false);
+    const unattended = commandTool({
+      cwd: '/repo',
+      name: 'z',
+      description: 'd',
+      command,
+      approval: 'never',
+      risk: 'custom',
+    });
+    t.equal(unattended.requiresApproval, false);
+    t.equal(unattended.risk, 'custom');
+  });
+
+  it('runs the argument vector directly, never through a shell', async (t) => {
+    await using s = await scratch();
+    const echo = commandTool<{ text: string }>({
+      cwd: s.root,
+      name: 'echo',
+      description: 'Echo text.',
+      parameters: { text: v.string() },
+      command: ({ text }) => ['/bin/echo', text],
+      mutates: false,
+    });
+    if (!strictShellAvailable()) {
+      const result = await call(echo, { text: 'x' });
+      t.ok(result.isError && /process sandbox/.test(result.content), 'fails closed');
+      return;
+    }
+    const literal = await call(echo, { text: '$HOME; touch pwned' });
+    t.equal(literal.isError, undefined, literal.content);
+    t.equal(literal.content, 'exit code: 0\nstdout:\n$HOME; touch pwned');
+    t.equal(
+      await fs.access(`${s.root}/pwned`).then(
+        () => true,
+        () => false,
+      ),
+      false,
+      'metacharacters are not interpreted',
+    );
+    const slow = commandTool({
+      cwd: s.root,
+      name: 'sleep',
+      description: 'Sleep.',
+      command: () => ['/bin/sleep', '5'],
+    });
+    const killed = await call(slow, { timeoutMs: 50 });
+    t.ok(killed.isError && killed.content.startsWith('[killed after 50ms]'), killed.content);
+  });
+
+  it('reports a refused or invalid argument vector as an error result', async (t) => {
+    await using s = await scratch();
+    const refusing = commandTool({
+      cwd: s.root,
+      name: 'refuse',
+      description: 'Refuse.',
+      command: () => {
+        throw new Error('no such target');
+      },
+    });
+    t.deepEqual(await call(refusing, {}), { content: 'no such target', isError: true });
+    for (const argv of [[], ['echo', 'relative'], ['/bin/echo', 1]]) {
+      const invalid = commandTool({
+        cwd: s.root,
+        name: 'invalid',
+        description: 'Invalid.',
+        command: () => argv as string[],
+      });
+      const result = await call(invalid, {});
+      t.ok(result.isError && /absolute program/.test(result.content), JSON.stringify(argv));
+    }
   });
 });

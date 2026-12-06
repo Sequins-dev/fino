@@ -45,6 +45,34 @@ paths outside it are refused, and `shell` runs under the strict process
 sandbox with no network access, failing closed where that sandbox is
 unavailable.
 
+## Fino tools
+
+Alongside the file tools and `shell`, the agent runs Fino's own commands
+through narrow tools, each a fresh `fino` process under the same sandbox:
+
+| Tool          | Runs                 | Offered              |
+| ------------- | -------------------- | -------------------- |
+| `docs_search` | `fino doc search`    | Always; no approval. |
+| `docs_show`   | `fino doc show`      | Always; no approval. |
+| `fino_lint`   | `fino lint`          | Always; no approval. |
+| `fino_fmt`    | `fino fmt [--check]` | Not in `--plan`.     |
+| `fino_test`   | `fino test`          | Not in `--plan`.     |
+| `fino_bench`  | `fino bench`         | Not in `--plan`.     |
+
+The docs tools search the project's own [`fino doc build`](./doc.md) index
+and may refresh it inside `docs/`; without a `docs/` directory they ask for a
+build instead of creating one. `fino_fmt`, `fino_test` and `fino_bench` ask
+for approval like edits, since they rewrite files or run project code.
+
+## Spend limit
+
+`--max-cost <usd>` caps what one invocation spends across the agent and its
+sub-agents. Each model call is checked against the remaining amount, and the
+call that would exceed it fails and ends the turn. Spend is priced from
+`fino:ai/context`'s pricing table, so a model missing from it is refused
+rather than counted as free.
+
+
 ## Sub-agents
 
 The agent can spawn sub-agents for independent pieces of work. Each runs
@@ -64,6 +92,7 @@ Conversations are stored in `.fino/code/sessions.db` under the project root.
 | `--thread <id>`     | Continue the session with this id.               |
 | `--model <id>`      | Model id.                                        |
 | `--provider <name>` | `anthropic` or `openai`.                         |
+| `--max-cost <usd>`  | Spend limit for this invocation.                 |
 
 Continuing a session first finishes what the previous process left: a run
 interrupted mid-step is re-driven from its last checkpoint, a pending approval

@@ -25,6 +25,16 @@
  * credentials from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
  * `OPENAI_BASE_URL` for an OpenAI-compatible server.
  *
+ * `--max-cost <usd>` caps what this invocation spends across the agent and
+ * its sub-agents: the model call that would exceed it fails and ends the
+ * turn. Spend is priced from `fino:ai/context`'s `PRICING`, so a model
+ * missing from that table is refused rather than counted as free.
+ *
+ * Besides the file tools and `shell`, the agent gets Fino's own commands as
+ * tools: `docs_search` and `docs_show` over the project's `fino doc build`
+ * index, `fino_lint`, and (outside `--plan`) `fino_fmt`, `fino_test` and
+ * `fino_bench`, all under the same sandbox as `shell`.
+ *
  * ```sh
  * fino code "why does the h2 test time out?"
  * fino code --auto --continue "apply the fix and run the tests"
@@ -47,6 +57,7 @@ interface CodeInput {
   auto?: boolean | undefined;
   continue?: boolean | undefined;
   thread?: string | undefined;
+  'max-cost'?: number | undefined;
 }
 
 const NON_INTERACTIVE_REJECTION =
@@ -187,10 +198,12 @@ const command = new Task({
     if (input.plan && input.auto) throw new TypeError('fino code: --plan and --auto conflict');
     const prompt = (input.prompt ?? []).join(' ').trim();
     if (prompt === '') throw new TypeError('fino code: the prompt must not be empty');
-    const { CodeEngine, createCodeModel, listCodeSessions } =
+    const { CodeEngine, createCodeModel, createCostBudget, listCodeSessions, requirePricedModel } =
       await import('internal:commands/code/engine');
     const root = await projectRoot(ctx);
     const model = createCodeModel({ model: input.model, provider: input.provider, env });
+    const budget =
+      input['max-cost'] === undefined ? undefined : createCostBudget(input['max-cost'], model);
     const store = await openStore(root);
     try {
       let threadId = input.thread;
@@ -202,7 +215,11 @@ const command = new Task({
         cwd: root,
         store,
         model,
-        resolveModel: (id) => createCodeModel({ model: id, env }),
+        resolveModel: (id) => {
+          const resolved = createCodeModel({ model: id, env });
+          return budget === undefined ? resolved : requirePricedModel(resolved);
+        },
+        ...(budget !== undefined ? { budget } : {}),
         mode: input.plan ? 'plan' : input.auto ? 'auto' : 'build',
         ...(threadId !== undefined ? { threadId } : {}),
         onSubagentEvent: (id, event) => {
@@ -254,6 +271,11 @@ const command = new Task({
       { flags: '--auto', type: 'boolean', description: 'Run edits and commands without asking' },
       { flags: '--continue', type: 'boolean', description: 'Continue the most recent session' },
       { flags: '--thread', type: 'string', description: 'Continue the session with this id' },
+      {
+        flags: '--max-cost',
+        type: 'number',
+        description: 'Stop once this run has spent this many US dollars (priced models only)',
+      },
     ],
     positionals: [
       {

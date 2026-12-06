@@ -173,6 +173,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/commands/code/engine"
     ),
     source_builtin!(
+        "internal:commands/code/fino-tools",
+        "internal/commands/code/fino-tools"
+    ),
+    source_builtin!(
         "internal:commands/code/prompt",
         "internal/commands/code/prompt"
     ),

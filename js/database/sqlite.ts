@@ -6,7 +6,8 @@
  * - SQLite C API: https://www.sqlite.org/c3ref/intro.html
  * - SQLite transactions: https://www.sqlite.org/lang_transaction.html
  *
- * Uses dlopen to load the system-installed `libsqlite3`. The re-exported
+ * Uses dlopen to load the system-installed `libsqlite3`, trying the path in a
+ * `FINO_SQLITE_LIBRARY` environment variable first when it is set. The re-exported
  * `sqliteAvailable` flag reports whether those bindings loaded, so code that
  * may run without system SQLite can branch instead of catching. Release
  * coverage requires the library to be present; CI should set

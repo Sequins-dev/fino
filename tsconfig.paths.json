@@ -556,6 +556,9 @@
       "internal:commands/code/engine": [
         "./js/internal/commands/code/engine.ts"
       ],
+      "internal:commands/code/fino-tools": [
+        "./js/internal/commands/code/fino-tools.ts"
+      ],
       "internal:commands/code/prompt": [
         "./js/internal/commands/code/prompt.ts"
       ],

@@ -1,8 +1,11 @@
 /**
  * internal:database/sqlite/bindings — system libsqlite3 via dlopen.
  *
- * Tries candidate paths in order; sets `sqliteAvailable` accordingly.
- * Homebrew paths are first so macOS users get the extension-loadable build.
+ * Tries candidate paths in order; sets `sqliteAvailable` and
+ * `sqliteLibraryPath` accordingly. A `FINO_SQLITE_LIBRARY` environment
+ * variable names a library to try first. Homebrew paths come next so macOS
+ * users get the extension-loadable build; the system library lacks extension
+ * loading and is the last macOS fallback.
  *
  * ## Example
  *
@@ -19,10 +22,11 @@
  * @internal
  */
 import { dlopen, Pointer } from 'fino:ffi';
-import { os } from 'internal:process';
+import { env, os } from 'internal:process';
 export { Pointer };
 const _IS_DARWIN = os === 'darwin';
-const _CANDIDATES = _IS_DARWIN
+const _OVERRIDE = env.FINO_SQLITE_LIBRARY;
+const _PLATFORM_CANDIDATES = _IS_DARWIN
   ? [
       '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib',
       '/usr/local/opt/sqlite/lib/libsqlite3.dylib',
@@ -36,6 +40,7 @@ const _CANDIDATES = _IS_DARWIN
       '/usr/lib/libsqlite3.so.0',
       '/usr/local/lib/libsqlite3.so',
     ];
+const _CANDIDATES = _OVERRIDE ? [_OVERRIDE, ..._PLATFORM_CANDIDATES] : _PLATFORM_CANDIDATES;
 const _SYMBOLS = {
   sqlite3_open_v2: {
     parameters: ['buffer', 'pointer', 'i32', 'pointer'],
@@ -192,12 +197,27 @@ const _SYMBOLS = {
   },
 };
 let _lib: ReturnType<typeof dlopen> | null = null;
+let _libPath: string | null = null;
 for (const path of _CANDIDATES) {
   try {
     _lib = dlopen(path, _SYMBOLS);
+    _libPath = path;
     break;
   } catch {}
 }
+/**
+ * The candidate path `libsqlite3` was loaded from, or `null` when none
+ * loaded. A bare library name (resolved by the dynamic loader's search path)
+ * is reported as given.
+ *
+ * ```typescript no_run
+ * import { sqliteLibraryPath } from 'internal:database/sqlite/bindings';
+ * console.log(sqliteLibraryPath ?? 'no sqlite');
+ * ```
+ *
+ * @internal
+ */
+export const sqliteLibraryPath: string | null = _libPath;
 /**
  * Whether a usable `libsqlite3` was loaded.
  *

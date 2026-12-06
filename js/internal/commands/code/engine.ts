@@ -7,7 +7,8 @@
  * - each thread is a `fino:ai/session` conversation in one `AtomicStore`, so
  *   history, runs, suspensions, and crash recovery are the session layer's;
  * - titles and seen markers are `fino:ai/threads` metadata;
- * - the tools are `fino:ai/tools` bounded to the project root, plus the
+ * - the tools are `fino:ai/tools` bounded to the project root, Fino's own
+ *   commands from `internal:commands/code/fino-tools`, and the
  *   `fino:ai/subagents` pool opened on the same thread id.
  *
  * The agent is rebuilt for every run, so the mode decides the tool set and
@@ -47,6 +48,8 @@
  */
 import { agent, type Agent } from 'fino:ai/agent';
 import { anthropic, openai, type Model } from 'fino:ai/model';
+import { Budget } from 'fino:ai/budget';
+import { PRICING } from 'fino:ai/context';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import {
   Session,
@@ -71,8 +74,12 @@ import {
   type ThreadSummary,
 } from 'fino:ai/threads';
 import { createWorkspaceTools } from 'fino:ai/tools';
+import { DiskFileSystem } from 'fino:file';
+import { execPath } from 'fino:process';
 import type { Tool } from 'fino:ai/tool';
 import type { AtomicStore } from 'fino:store';
+import { sqliteLibraryPath } from 'internal:database/sqlite/bindings';
+import { createFinoTools } from 'internal:commands/code/fino-tools';
 import { codeSystemPrompt } from 'internal:commands/code/prompt';
 
 /**
@@ -108,6 +115,17 @@ export interface CodeEngineOptions {
   threadId?: string;
   /** Observer for every sub-agent's live events, tagged with its id. */
   onSubagentEvent?: (id: string, event: AgentEvent) => void;
+  /**
+   * Fino binary whose `doc`, `lint`, `fmt`, `test` and `bench` commands are
+   * offered as tools, or `false` to omit them. Defaults to this process's
+   * executable.
+   */
+  finoPath?: string | false;
+  /**
+   * Spend limit shared by the parent and every sub-agent this engine drives.
+   * Each model call is checked against it before it is made.
+   */
+  budget?: Budget;
 }
 
 /** A gated tool call waiting for the user. */
@@ -211,6 +229,40 @@ export function createCodeModel(opts: CodeModelOptions): Model {
   });
 }
 
+/**
+ * Refuse a model whose spend `fino:ai/context` cannot price, since a cost
+ * limit would silently count its calls as free.
+ */
+export function requirePricedModel(model: Model): Model {
+  if (!Object.hasOwn(PRICING, model.name)) {
+    throw new TypeError(
+      `fino code: --max-cost cannot price model "${model.name}"; ` +
+        `priced models: ${Object.keys(PRICING).join(', ')}`,
+    );
+  }
+  return model;
+}
+
+/**
+ * Build the spend limit for `--max-cost`: `maxUsd` across the parent and its
+ * sub-agents for this engine, failing the model call that would exceed it.
+ *
+ * ```ts no_run
+ * import { createCodeModel, createCostBudget } from 'internal:commands/code/engine';
+ * import { env } from 'fino:process';
+ *
+ * const model = createCodeModel({ env });
+ * const budget = createCostBudget(2.5, model);
+ * ```
+ */
+export function createCostBudget(maxUsd: number, model: Model): Budget {
+  if (typeof maxUsd !== 'number' || !Number.isFinite(maxUsd) || maxUsd <= 0) {
+    throw new TypeError('fino code: --max-cost must be a positive number of US dollars');
+  }
+  requirePricedModel(model);
+  return new Budget({ usd: maxUsd, onExhausted: 'error' });
+}
+
 /** Whether `threadId` names a `fino code` parent thread rather than a child. */
 export function isCodeThread(threadId: string): boolean {
   return threadId.startsWith(THREAD_PREFIX) && !threadId.includes(':');
@@ -264,6 +316,8 @@ export class CodeEngine {
   #threadId: string;
   #mode: CodeMode;
   #pool!: SubagentPool;
+  #finoPath: string | null = null;
+  #sqliteLibrary: string | undefined;
   /** Parent run that suspended for approval, answered by `decide()`. */
   #suspendedRunId: string | undefined;
   /** Finished parent run whose turn waits on sub-agent approvals. */
@@ -287,6 +341,14 @@ export class CodeEngine {
       throw new TypeError(`fino code: "${opts.threadId}" is not a fino code session id`);
     }
     const engine = new CodeEngine(opts);
+    if (opts.finoPath !== false) {
+      const fs = new DiskFileSystem();
+      engine.#finoPath = await fs.realpath(opts.finoPath ?? execPath);
+      // A bare library name resolves through system roots the sandbox already reads.
+      if (sqliteLibraryPath?.startsWith('/')) {
+        engine.#sqliteLibrary = await fs.realpath(sqliteLibraryPath);
+      }
+    }
     engine.#pool = await SubagentPool.open({
       id: engine.#threadId,
       store: opts.store,
@@ -424,21 +486,34 @@ export class CodeEngine {
   }
 
   #tools(readOnly: boolean): Tool[] {
-    return createWorkspaceTools({
-      cwd: this.#opts.cwd,
-      writes: !readOnly,
-      approval: this.#mode === 'auto' ? 'never' : 'mutations',
+    const approval = this.#mode === 'auto' ? 'never' : 'mutations';
+    const cwd = this.#opts.cwd;
+    const tools = createWorkspaceTools({ cwd, writes: !readOnly, approval });
+    if (this.#finoPath === null) return tools;
+    const fino = createFinoTools({
+      cwd,
+      finoPath: this.#finoPath,
+      readOnly,
+      approval,
+      ...(this.#sqliteLibrary === undefined ? {} : { sqliteLibrary: this.#sqliteLibrary }),
     });
+    return [...tools, ...fino];
+  }
+
+  #budget(): { budget?: Budget } {
+    return this.#opts.budget === undefined ? {} : { budget: this.#opts.budget };
   }
 
   #buildParent(): Agent {
     return agent({
       name: 'fino-code',
       model: this.#opts.model,
+      ...this.#budget(),
       instructions: codeSystemPrompt({
         cwd: this.#opts.cwd,
         planMode: this.#mode === 'plan',
         subagents: true,
+        finoTools: this.#finoPath !== null,
       }),
       tools: [...this.#tools(this.#mode === 'plan'), ...subagentTools(this.#pool)],
     });
@@ -456,10 +531,12 @@ export class CodeEngine {
     return agent({
       name: `fino-code:${spec.name ?? 'subagent'}`,
       model,
+      ...this.#budget(),
       instructions: codeSystemPrompt({
         cwd: this.#opts.cwd,
         role: 'subagent',
         planMode: readOnly,
+        finoTools: this.#finoPath !== null,
       }),
       tools: [...this.#tools(readOnly), completeTool],
     });

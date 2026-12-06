@@ -11,7 +11,9 @@ import {
   CodeEngine,
   MAX_SETTLEMENT_RUNS,
   createCodeModel,
+  createCostBudget,
   isCodeThread,
+  requirePricedModel,
   listCodeSessions,
   type CodeEngineOptions,
 } from 'internal:commands/code/engine';
@@ -264,6 +266,9 @@ describe('CodeEngine modes and approvals', () => {
     await withEngine({ model, mode: 'plan' }, async (engine) => {
       await engine.runTurn('plan it');
       t.deepEqual(seen[0]!.tools, [
+        'docs_search',
+        'docs_show',
+        'fino_lint',
         'list_files',
         'read_file',
         'search_files',
@@ -451,7 +456,15 @@ describe('CodeEngine sub-agent settlement', () => {
     await withEngine({ model, mode: 'plan' }, async (engine) => {
       await engine.runTurn('plan');
       const childTools = seen.find((s) => s.seat === 'child')!.tools;
-      t.deepEqual(childTools, ['list_files', 'read_file', 'search_files', 'subagent_complete']);
+      t.deepEqual(childTools, [
+        'docs_search',
+        'docs_show',
+        'fino_lint',
+        'list_files',
+        'read_file',
+        'search_files',
+        'subagent_complete',
+      ]);
     });
   });
 
@@ -617,6 +630,68 @@ describe('CodeEngine recovery', () => {
       t.equal(turn?.text, 'accepted');
       t.ok(lastUserText(second.seen[0]!.messages).includes('x done'));
       t.equal(reopened.subagents()[0]!.status, 'done');
+    });
+  });
+});
+
+describe('CodeEngine spend limit', () => {
+  const PRICED = 'claude-haiku-4-5';
+  /** `events` reporting `inputTokens` of usage, which `PRICED` bills at $1 per million. */
+  function costing(inputTokens: number, events: StreamEvent[]): StreamEvent[] {
+    const usage: StreamEvent = { type: 'usage', usage: { inputTokens, outputTokens: 0 } };
+    return [
+      ...events.filter((event) => event.type !== 'usage' && event.type !== 'stop'),
+      usage,
+      events.at(-1)!,
+    ];
+  }
+  function priced(model: Model): Model {
+    return { ...model, name: PRICED };
+  }
+
+  it('validates the limit and refuses a model it cannot price', (t) => {
+    const { model } = routedModel({ parent: sequence() });
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '1' as never]) {
+      t.throws(() => createCostBudget(bad, priced(model)), /positive number/, String(bad));
+    }
+    t.throws(() => createCostBudget(1, model), /cannot price model "scripted"/);
+    t.throws(() => requirePricedModel(model), /claude-haiku-4-5/, 'names the priced models');
+    t.equal(requirePricedModel(priced(model)).name, PRICED);
+    t.equal(createCostBudget(2.5, priced(model)).snapshot().limits.usd, 2.5);
+  });
+
+  it('fails the model call that would exceed the limit and ends the turn', async (t) => {
+    const { model, seen } = routedModel({
+      parent: sequence(costing(2_000_000, call('list_files', {})), reply('unreachable')),
+    });
+    const budget = createCostBudget(1, priced(model));
+    await withEngine({ model: priced(model), budget }, async (engine) => {
+      const turn = await engine.runTurn('look around');
+      t.equal(turn.status, 'error');
+      t.match(turn.error ?? '', /budget exhausted: usd/);
+      t.equal(seen.length, 1, 'the over-limit call is never made');
+      t.ok(budget.snapshot().usedUsd >= 2, 'the first call is charged');
+    });
+  });
+
+  it('shares one limit between the agent and its sub-agents', async (t) => {
+    const { model, seen } = routedModel({
+      parent: sequence(call('subagent_spawn', { task: 'expensive survey' }), reply('spawned')),
+      child: sequence(
+        costing(2_000_000, call('subagent_complete', { summary: 'costly' })),
+        reply('reported'),
+      ),
+    });
+    const budget = createCostBudget(1, priced(model));
+    await withEngine({ model: priced(model), budget }, async (engine) => {
+      const turn = await engine.runTurn('survey');
+      t.equal(turn.status, 'error', JSON.stringify(turn));
+      t.match(turn.error ?? '', /budget exhausted: usd/);
+      t.equal(seen.filter((s) => s.seat === 'child').length, 1, 'the sub-agent was charged');
+      t.ok(
+        seen.filter((s) => s.seat === 'parent').length <= 2,
+        'the parent cannot continue past the shared limit',
+      );
     });
   });
 });
