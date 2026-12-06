@@ -16,13 +16,11 @@ function recordMaximum(stats: Int32Array, value: number): void {
       return;
   }
 }
+/** Wait for `count` participants; the child's Realm startup is bounded by the test timeout. */
 async function waitForActive(stats: Int32Array, count: number): Promise<void> {
-  const deadline = Date.now() + 15_000;
   while (Atomics.load(stats, 0) < count) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error('async FFI worker activation timed out');
     const current = Atomics.load(stats, 0);
-    const waiter = Atomics.waitAsync(stats, 0, current, remaining);
+    const waiter = Atomics.waitAsync(stats, 0, current);
     if (waiter.async) await waiter.value;
   }
 }
