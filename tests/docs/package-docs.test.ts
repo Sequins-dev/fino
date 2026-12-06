@@ -186,58 +186,78 @@ describe('internal:docs/packages', () => {
   });
 });
 
+/** Run `fino doc` in a directory under `root`, with its own docs cache. */
+function docRunner(root: string) {
+  const childEnv: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined) childEnv[name] = value;
+  }
+  childEnv.XDG_CACHE_HOME = `${root}/xdg`;
+  return async (args: string[], dir = 'app') => {
+    const child = new Process(execPath, ['doc', ...args], { cwd: `${root}/${dir}`, env: childEnv });
+    child.stdin.close();
+    const [stdout, stderr, status] = await Promise.all([
+      readAll(child.stdout),
+      readAll(child.stderr),
+      child.wait(),
+    ]);
+    return { stdout, stderr, code: status.code };
+  };
+}
+
 describe('fino doc --packages', () => {
-  it("searches and shows the project's dependencies, building each on first use", async (t) => {
+  // Each first search builds every direct dependency's docs in the process
+  // sandbox, booting the runtime twice per package, which is slow on CI.
+  it(
+    "searches and shows the project's dependencies, building each on first use",
+    { timeout: 180_000 },
+    async (t) => {
+      const s = await scratch();
+      try {
+        await project(`${s.dir}/app`);
+        const run = docRunner(s.dir);
+
+        const widget = await run(['search', '--packages', 'widget']);
+        t.equal(widget.code, 0, widget.stderr);
+        t.ok(/^alpha@1\.0\.0 alpha\.alphaWidget \(function\)$/m.test(widget.stdout), widget.stdout);
+        t.ok(
+          widget.stdout.includes('Not documented:\n  empty@1.0.0: empty@1.0.0 has no declarations'),
+          widget.stdout,
+        );
+        const gadget = await run(['search', '--packages', 'gadget']);
+        t.ok(
+          /^@scope\/beta@2\.0\.0 \S*betaGadget \(function\)$/m.test(gadget.stdout),
+          gadget.stdout,
+        );
+        const transitive = await run(['search', '--packages', 'gammaThing']);
+        t.ok(transitive.stdout.startsWith('No results for gammaThing'), 'only direct dependencies');
+        const named = await run(['search', '--package', 'gamma', 'gammaThing']);
+        t.ok(/^gamma@0\.1\.0 gamma\.gammaThing \(function\)$/m.test(named.stdout), named.stdout);
+
+        const shown = await run(['show', '--packages', 'alphaWidget']);
+        t.ok(shown.stdout.startsWith('# alpha@1.0.0\n'), shown.stdout);
+        t.ok(shown.stdout.includes('Build an alpha widget for a label.'), shown.stdout);
+        const missing = await run(['show', '--package', 'alpha', 'nothingLikeThis']);
+        t.ok(missing.stdout.includes('No documentation found for nothingLikeThis in alpha@1.0.0'));
+
+        const cached = await files(`${s.dir}/xdg/fino/docs`);
+        t.ok(
+          cached.some((path) => path.startsWith('pkg-alpha@1.0.0/docs/')),
+          'builds are cached',
+        );
+        t.ok(cached.some((path) => path.startsWith('pkg-@scope+beta@2.0.0/docs/')));
+      } finally {
+        await s.done();
+      }
+    },
+  );
+
+  it('refuses unknown packages, mixed sources, and projects without packages', async (t) => {
     const s = await scratch();
     try {
       await project(`${s.dir}/app`);
       await makeTree(`${s.dir}/bare`);
-      const childEnv: Record<string, string> = {};
-      for (const [name, value] of Object.entries(env)) {
-        if (value !== undefined) childEnv[name] = value;
-      }
-      childEnv.XDG_CACHE_HOME = `${s.dir}/xdg`;
-      const run = async (args: string[], dir = 'app') => {
-        const child = new Process(execPath, ['doc', ...args], {
-          cwd: `${s.dir}/${dir}`,
-          env: childEnv,
-        });
-        child.stdin.close();
-        const [stdout, stderr, status] = await Promise.all([
-          readAll(child.stdout),
-          readAll(child.stderr),
-          child.wait(),
-        ]);
-        return { stdout, stderr, code: status.code };
-      };
-
-      const widget = await run(['search', '--packages', 'widget']);
-      t.equal(widget.code, 0, widget.stderr);
-      t.ok(/^alpha@1\.0\.0 alpha\.alphaWidget \(function\)$/m.test(widget.stdout), widget.stdout);
-      t.ok(
-        widget.stdout.includes('Not documented:\n  empty@1.0.0: empty@1.0.0 has no declarations'),
-        widget.stdout,
-      );
-      const gadget = await run(['search', '--packages', 'gadget']);
-      t.ok(/^@scope\/beta@2\.0\.0 \S*betaGadget \(function\)$/m.test(gadget.stdout), gadget.stdout);
-      const transitive = await run(['search', '--packages', 'gammaThing']);
-      t.ok(transitive.stdout.startsWith('No results for gammaThing'), 'only direct dependencies');
-      const named = await run(['search', '--package', 'gamma', 'gammaThing']);
-      t.ok(/^gamma@0\.1\.0 gamma\.gammaThing \(function\)$/m.test(named.stdout), named.stdout);
-
-      const shown = await run(['show', '--packages', 'alphaWidget']);
-      t.ok(shown.stdout.startsWith('# alpha@1.0.0\n'), shown.stdout);
-      t.ok(shown.stdout.includes('Build an alpha widget for a label.'), shown.stdout);
-      const missing = await run(['show', '--package', 'alpha', 'nothingLikeThis']);
-      t.ok(missing.stdout.includes('No documentation found for nothingLikeThis in alpha@1.0.0'));
-
-      const cached = await files(`${s.dir}/xdg/fino/docs`);
-      t.ok(
-        cached.some((path) => path.startsWith('pkg-alpha@1.0.0/docs/')),
-        'builds are cached',
-      );
-      t.ok(cached.some((path) => path.startsWith('pkg-@scope+beta@2.0.0/docs/')));
-
+      const run = docRunner(s.dir);
       const unknown = await run(['search', '--package', 'nope', 'x']);
       t.notEqual(unknown.code, 0);
       t.ok(unknown.stderr.includes('package nope is not installed'), unknown.stderr);
