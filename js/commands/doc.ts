@@ -64,6 +64,12 @@ import { Scanner } from '../parsing/scanner.ts';
 import * as sqlite from '../database/sqlite.ts';
 import { timeout } from 'internal:runtime/loop';
 import { ensureBuiltinDocs } from '../internal/docs/builtin.ts';
+import { defaultDocsCacheRoot, type DocsBuild } from '../internal/docs/cache.ts';
+import {
+  ensurePackageDocs,
+  installedPackages,
+  type InstalledPackage,
+} from '../internal/docs/packages.ts';
 const fs = new DiskFileSystem();
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -707,7 +713,7 @@ function extractModuleFromBody(
       if (item) exports.push(item);
     }
   }
-  const moduleName = basename(path).replace(/\.(m?ts|m?js)$/i, '') || 'module';
+  const moduleName = stripSourceExtension(basename(path)) || 'module';
   const moduleDocBlock =
     firstJsdocBefore(comments, body[0]?.start ?? Number.MAX_SAFE_INTEGER, source) ?? emptyDoc();
   const moduleDoc: ParsedModuleDoc = {
@@ -3571,11 +3577,15 @@ function disambiguateModules(modules: ModuleDoc[]): void {
 function isAmbientSourceModule(moduleDoc: ModuleDoc): boolean {
   return typeof moduleDoc.sourceModule === 'string' && moduleDoc.sourceModule.includes(':');
 }
+/** Drop a module source extension, including the `.d` of a declaration file. */
+function stripSourceExtension(path: string): string {
+  return path.replace(/(?:\.d)?\.[cm]?[jt]s$/i, '');
+}
 function moduleNameFromPath(path: string): string {
   let rel = path;
   const base = cwd().replace(/\/$/, '') + '/';
   if (rel.startsWith(base)) rel = rel.slice(base.length);
-  rel = rel.replace(/\.(m?ts|m?js)$/i, '');
+  rel = stripSourceExtension(rel);
   return rel.replace(/^\.\//, '').replace(/\/index$/i, '');
 }
 function rewriteSymbolIds(moduleDoc: ModuleDoc, oldName: string, newName: string): void {
@@ -4106,13 +4116,18 @@ async function runShowCommand(
   ctx: TaskContext,
 ): Promise<string | Record<string, unknown>> {
   const symbol = String(input.symbol ?? '');
-  if (input.fino === true) {
-    // The runtime's docs are built once per binary and never refreshed.
-    const api = await readApi((await ensureBuiltinDocs({ signal: ctx.signal })).apiPath);
-    const found = renderShowResult(api, symbol);
-    const output = found ?? renderShowMiss(api, symbol);
+  const packages = await selectedPackages(input);
+  if (packages !== undefined || input.fino === true) {
+    // The runtime's and packages' docs are built once and never refreshed.
+    const { found, output } =
+      packages !== undefined
+        ? await showPackageDocs(packages, symbol, ctx.signal)
+        : showInApi(
+            await readApi((await ensureBuiltinDocs({ signal: ctx.signal })).apiPath),
+            symbol,
+          );
     if (ctx.writer.mode !== 'json') return output;
-    const result = { command: 'doc show', ok: true, symbol, found: found !== undefined, output };
+    const result = { command: 'doc show', ok: true, symbol, found, output };
     await ctx.writer.writeJson(result);
     return result;
   }
@@ -4166,17 +4181,121 @@ function renderShowMiss(api: ApiDoc, symbol: string): string {
     ? `No documentation found for ${symbol}\n`
     : renderCandidates(`No exact match for ${symbol}. Did you mean:`, suggestions);
 }
+function showInApi(api: ApiDoc, symbol: string): { found: boolean; output: string } {
+  const output = renderShowResult(api, symbol);
+  return output === undefined
+    ? { found: false, output: renderShowMiss(api, symbol) }
+    : { found: true, output };
+}
+/** The packages `--packages` or `--package NAME` select, or `undefined` for neither. */
+async function selectedPackages(
+  input: Record<string, unknown>,
+): Promise<InstalledPackage[] | undefined> {
+  const names = (Array.isArray(input.package) ? input.package : [input.package])
+    .filter((name) => typeof name === 'string' && name !== '')
+    .map(String);
+  if (input.packages !== true && names.length === 0) return undefined;
+  if (input.fino === true)
+    throw new TypeError('fino doc: --fino cannot be combined with --packages or --package');
+  const installed = await installedPackages(cwd());
+  if (installed.length === 0)
+    throw new Error('fino doc: no installed packages; run `fino install` first');
+  if (names.length === 0) return installed.filter((pkg) => pkg.direct);
+  return names.map((name) => {
+    const match = installed.find((pkg) => pkg.name === name || pkg.id === name);
+    if (match === undefined) throw new Error(`fino doc: package ${name} is not installed`);
+    return match;
+  });
+}
+/** Concurrent package docs builds, capped so a first search does not fork a build per package at once. */
+const PACKAGE_BUILD_CONCURRENCY = 4;
+type PackageBuild = { pkg: InstalledPackage } & (
+  | { build: DocsBuild; error?: undefined }
+  | { build?: undefined; error: string }
+);
+async function packageBuilds(
+  packages: InstalledPackage[],
+  signal: AbortSignal | undefined,
+): Promise<PackageBuild[]> {
+  const cacheRoot = defaultDocsCacheRoot();
+  const results: PackageBuild[] = new Array(packages.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < packages.length) {
+      const index = next++;
+      const pkg = packages[index]!;
+      try {
+        results[index] = { pkg, build: await ensurePackageDocs(pkg, { cacheRoot, signal }) };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        results[index] = { pkg, error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  };
+  const workers = Math.min(PACKAGE_BUILD_CONCURRENCY, packages.length);
+  await Promise.all(Array.from({ length: workers }, worker));
+  return results;
+}
+function renderUndocumented(builds: PackageBuild[]): string {
+  const failed = builds.filter((entry) => entry.error !== undefined);
+  if (failed.length === 0) return '';
+  return `\nNot documented:\n${failed.map((entry) => `  ${entry.pkg.id}: ${entry.error}`).join('\n')}\n`;
+}
+async function searchPackageDocs(
+  packages: InstalledPackage[],
+  query: string,
+  signal: AbortSignal | undefined,
+): Promise<string> {
+  const builds = await packageBuilds(packages, signal);
+  const hits: SearchHit[] = [];
+  for (const entry of builds) {
+    if (entry.build === undefined) continue;
+    for (const hit of await searchSqliteHits(entry.build.dbPath, query))
+      hits.push({ ...hit, source: entry.pkg.id });
+  }
+  // bm25 ranks from separate indexes are only roughly comparable; ties fall back to stable names.
+  hits.sort(
+    (a, b) =>
+      a.score - b.score || compareAscii(a.source ?? '', b.source ?? '') || compareAscii(a.id, b.id),
+  );
+  return renderSearchHits(hits.slice(0, SEARCH_LIMIT), query) + renderUndocumented(builds);
+}
+async function showPackageDocs(
+  packages: InstalledPackage[],
+  symbol: string,
+  signal: AbortSignal | undefined,
+): Promise<{ found: boolean; output: string }> {
+  const builds = await packageBuilds(packages, signal);
+  const found: string[] = [];
+  const misses: string[] = [];
+  for (const entry of builds) {
+    if (entry.build === undefined) continue;
+    const { found: hit, output } = showInApi(await readApi(entry.build.apiPath), symbol);
+    if (hit) found.push(`# ${entry.pkg.id}\n\n${output}`);
+    else if (!output.startsWith('No documentation found'))
+      misses.push(`# ${entry.pkg.id}\n\n${output}`);
+  }
+  const undocumented = renderUndocumented(builds);
+  if (found.length > 0) return { found: true, output: found.join('\n') + undocumented };
+  const scope = packages.map((pkg) => pkg.id).join(', ');
+  const output =
+    misses.length > 0 ? misses.join('\n') : `No documentation found for ${symbol} in ${scope}\n`;
+  return { found: false, output: output + undocumented };
+}
 async function runSearchCommand(
   input: Record<string, unknown>,
   ctx: TaskContext,
 ): Promise<string | Record<string, unknown>> {
   const parts = Array.isArray(input.query) ? input.query.map(String) : [String(input.query ?? '')];
   const query = parts.join(' ').trim();
-  // The runtime's docs index is immutable once built, so it needs no lock.
+  // The runtime's and packages' docs indexes are immutable once built, so they need no lock.
+  const packages = await selectedPackages(input);
   const output =
-    input.fino === true
-      ? await searchSqlite((await ensureBuiltinDocs({ signal: ctx.signal })).dbPath, query)
-      : await searchProjectDocs(query);
+    packages !== undefined
+      ? await searchPackageDocs(packages, query, ctx.signal)
+      : input.fino === true
+        ? await searchSqlite((await ensureBuiltinDocs({ signal: ctx.signal })).dbPath, query)
+        : await searchProjectDocs(query);
   if (ctx.writer.mode === 'json') {
     const result = {
       command: 'doc search',
@@ -4252,25 +4371,49 @@ async function docFileContainsAnyTerm(path: string, terms: string[]): Promise<bo
   const text = (await readTextFile(path)).toLowerCase();
   return terms.some((term) => text.includes(term));
 }
-async function searchSqlite(dbPath: string, query: string): Promise<string> {
+const SEARCH_LIMIT = 20;
+interface SearchHit {
+  id: string;
+  kind: string;
+  signature: string;
+  /** bm25 rank; lower is a better match. */
+  score: number;
+  /** The package the hit came from, when searching packages. */
+  source?: string;
+}
+async function searchSqliteHits(dbPath: string, query: string): Promise<SearchHit[]> {
   if (!sqlite.sqliteAvailable) throw new Error('fino doc search: sqlite unavailable');
   const ftsQuery = toFtsQuery(query);
-  if (!ftsQuery) return `No results for ${query}\n`;
+  if (!ftsQuery) return [];
   const db = (await sqlite.Database.open(dbPath, { readonly: true })) as DocsDatabase;
   try {
     const stmt = db.prepare(
-      'SELECT id, name, kind, signature FROM docs_fts WHERE docs_fts MATCH ? ORDER BY bm25(docs_fts) LIMIT 20',
+      `SELECT id, kind, signature, bm25(docs_fts) AS score FROM docs_fts WHERE docs_fts MATCH ? ORDER BY score LIMIT ${SEARCH_LIMIT}`,
     );
     const rows = await stmt.all(ftsQuery).finally(() => stmt.finalize());
-    if (rows.length === 0) return `No results for ${query}\n`;
-    return (
-      rows
-        .map((row) => `${String(row.id)} (${String(row.kind)})\n  ${String(row.signature)}`)
-        .join('\n') + '\n'
-    );
+    return rows.map((row) => ({
+      id: String(row.id),
+      kind: String(row.kind),
+      signature: String(row.signature),
+      score: Number(row.score),
+    }));
   } finally {
     await db.close();
   }
+}
+function renderSearchHits(hits: SearchHit[], query: string): string {
+  if (hits.length === 0) return `No results for ${query}\n`;
+  return (
+    hits
+      .map((hit) => {
+        const label = hit.source === undefined ? hit.id : `${hit.source} ${hit.id}`;
+        return `${label} (${hit.kind})\n  ${hit.signature}`;
+      })
+      .join('\n') + '\n'
+  );
+}
+async function searchSqlite(dbPath: string, query: string): Promise<string> {
+  return renderSearchHits(await searchSqliteHits(dbPath, query), query);
 }
 function toFtsQuery(query: string): string {
   return query
@@ -4426,12 +4569,25 @@ function buildOptions() {
     },
   ];
 }
-function finoOption() {
-  return {
-    flags: '--fino',
-    type: 'boolean' as const,
-    description: "Use the Fino runtime's own documentation, built once per binary on first use",
-  };
+function docsScopeOptions() {
+  return [
+    {
+      flags: '--fino',
+      type: 'boolean' as const,
+      description: "Use the Fino runtime's own documentation, built once per binary on first use",
+    },
+    {
+      flags: '--packages',
+      type: 'boolean' as const,
+      description: "Use the documentation of the project's direct dependencies, built on first use",
+    },
+    {
+      flags: '--package',
+      type: 'string' as const,
+      multiple: true,
+      description: 'Use the documentation of one installed package (repeatable)',
+    },
+  ];
 }
 function filesPositional() {
   return [
@@ -4506,7 +4662,7 @@ const command = new Task({
       outputMode: 'both',
       run: runShowCommand,
       cli: {
-        options: [finoOption()],
+        options: docsScopeOptions(),
         positionals: [
           {
             name: 'symbol',
@@ -4523,7 +4679,7 @@ const command = new Task({
       outputMode: 'both',
       run: runSearchCommand,
       cli: {
-        options: [finoOption()],
+        options: docsScopeOptions(),
         positionals: [
           {
             name: 'query',

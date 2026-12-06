@@ -19,6 +19,7 @@ import { DiskFileSystem } from '../../file/fs.ts';
 import { Process, execPath, pid } from '../../process.ts';
 import { randomToken } from '../../security/random.ts';
 import { makeTree, removeTree } from '../file/tree.ts';
+import { userCacheDir } from '../user-cache.ts';
 
 const fs = new DiskFileSystem();
 const decoder = new TextDecoder();
@@ -52,6 +53,11 @@ export interface DocsBuildOptions {
   types?: string[];
   /** Aborts the build, killing the child process. */
   signal?: AbortSignal;
+}
+
+/** The default directory for cached documentation builds: `docs/` in the user cache. */
+export function defaultDocsCacheRoot(): string {
+  return `${userCacheDir() ?? '/tmp/fino'}/docs`;
 }
 
 function locate(dir: string): Omit<DocsBuild, 'built'> {

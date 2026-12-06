@@ -304,6 +304,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:user-cache", "internal/user-cache"),
     source_builtin!("internal:docs/cache", "internal/docs/cache"),
     source_builtin!("internal:docs/builtin", "internal/docs/builtin"),
+    source_builtin!("internal:docs/packages", "internal/docs/packages"),
     source_builtin!(
         "internal:file/watch-bindings",
         "internal/file/watch-bindings"
