@@ -726,6 +726,28 @@ declare module 'internal:loader-hooks' {
    * Allow internal module imports for test execution.
    */
   export function allowInternalForTests(): void;
+  /**
+   * List the source builtins compiled into this binary as `[specifier, path]`
+   * pairs, where `path` is the virtual source path without an extension.
+   */
+  export function builtinSources(): Array<[specifier: string, path: string]>;
+  /**
+   * Return the embedded source map JSON of a source builtin, whose
+   * `sourcesContent` holds the original TypeScript, or `null` for an unknown
+   * or synthetic specifier.
+   */
+  export function builtinSourceMap(specifier: string): string | null;
+  /**
+   * List the non-module files embedded for documentation — the Markdown guides
+   * under `js/` and `runtime-builtins.d.ts` — as `[path, text]` pairs relative
+   * to the repository root.
+   */
+  export function builtinAssets(): Array<[path: string, text: string]>;
+  /**
+   * Return a digest of every embedded builtin source and asset, which changes
+   * whenever any of them does.
+   */
+  export function builtinDigest(): string;
 }
 
 /**

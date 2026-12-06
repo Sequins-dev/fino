@@ -16,6 +16,7 @@ import { DiskFileSystem } from 'fino:file';
 import { dirname } from 'fino:file/path';
 import { env } from 'fino:process';
 import { IncrementalDigest } from '../../openssl.ts';
+import { userCacheDir } from '../../user-cache.ts';
 
 const fs = new DiskFileSystem();
 const encoder = new TextEncoder();
@@ -88,11 +89,8 @@ export function defaultCacheRoot(): string {
   if (typeof explicit === 'string' && explicit !== '') return _stripSlash(explicit);
   const hfHome = env.HF_HOME;
   if (typeof hfHome === 'string' && hfHome !== '') return `${_stripSlash(hfHome)}/fino`;
-  const xdg = env.XDG_CACHE_HOME;
-  if (typeof xdg === 'string' && xdg !== '') return `${_stripSlash(xdg)}/fino/models`;
-  const home = env.HOME;
-  if (typeof home === 'string' && home !== '') return `${_stripSlash(home)}/.cache/fino/models`;
-  return '/tmp/fino-models';
+  const base = userCacheDir();
+  return base === undefined ? '/tmp/fino-models' : `${base}/models`;
 }
 
 function _stripSlash(path: string): string {

@@ -63,6 +63,7 @@ import { parse as parseYaml } from '../format/yaml.ts';
 import { Scanner } from '../parsing/scanner.ts';
 import * as sqlite from '../database/sqlite.ts';
 import { timeout } from 'internal:runtime/loop';
+import { ensureBuiltinDocs } from '../internal/docs/builtin.ts';
 const fs = new DiskFileSystem();
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -4105,6 +4106,16 @@ async function runShowCommand(
   ctx: TaskContext,
 ): Promise<string | Record<string, unknown>> {
   const symbol = String(input.symbol ?? '');
+  if (input.fino === true) {
+    // The runtime's docs are built once per binary and never refreshed.
+    const api = await readApi((await ensureBuiltinDocs({ signal: ctx.signal })).apiPath);
+    const found = renderShowResult(api, symbol);
+    const output = found ?? renderShowMiss(api, symbol);
+    if (ctx.writer.mode !== 'json') return output;
+    const result = { command: 'doc show', ok: true, symbol, found: found !== undefined, output };
+    await ctx.writer.writeJson(result);
+    return result;
+  }
   const existingApi = await readExistingApiJson();
   const existing = existingApi ? renderShowResult(existingApi, symbol) : undefined;
   if (existing !== undefined) {
@@ -4161,21 +4172,11 @@ async function runSearchCommand(
 ): Promise<string | Record<string, unknown>> {
   const parts = Array.isArray(input.query) ? input.query.map(String) : [String(input.query ?? '')];
   const query = parts.join(' ').trim();
-  // SQLite index builds replace their schema in place, so readers must share
-  // the same cross-process lock as writers until their statements are closed.
-  const output = await withDocsWriteLock(async () => {
-    const existingDbPath = docsDbPath();
-    if (await exists(existingDbPath)) {
-      try {
-        const existing = await searchSqlite(existingDbPath, query);
-        if (!isNoResults(existing, query)) return existing;
-      } catch (_) {}
-    }
-    const dbPath = (await exists(existingDbPath))
-      ? await refreshDocsDbForQueryWhileLocked(query)
-      : await ensureDocsDbWhileLocked();
-    return searchSqlite(dbPath, query);
-  });
+  // The runtime's docs index is immutable once built, so it needs no lock.
+  const output =
+    input.fino === true
+      ? await searchSqlite((await ensureBuiltinDocs({ signal: ctx.signal })).dbPath, query)
+      : await searchProjectDocs(query);
   if (ctx.writer.mode === 'json') {
     const result = {
       command: 'doc search',
@@ -4188,6 +4189,23 @@ async function runSearchCommand(
     return result;
   }
   return output;
+}
+function searchProjectDocs(query: string): Promise<string> {
+  // SQLite index builds replace their schema in place, so readers must share
+  // the same cross-process lock as writers until their statements are closed.
+  return withDocsWriteLock(async () => {
+    const existingDbPath = docsDbPath();
+    if (await exists(existingDbPath)) {
+      try {
+        const existing = await searchSqlite(existingDbPath, query);
+        if (!isNoResults(existing, query)) return existing;
+      } catch (_) {}
+    }
+    const dbPath = (await exists(existingDbPath))
+      ? await refreshDocsDbForQueryWhileLocked(query)
+      : await ensureDocsDbWhileLocked();
+    return searchSqlite(dbPath, query);
+  });
 }
 function isNoResults(output: string, query: string): boolean {
   return output === `No results for ${query}\n`;
@@ -4408,6 +4426,13 @@ function buildOptions() {
     },
   ];
 }
+function finoOption() {
+  return {
+    flags: '--fino',
+    type: 'boolean' as const,
+    description: "Use the Fino runtime's own documentation, built once per binary on first use",
+  };
+}
 function filesPositional() {
   return [
     {
@@ -4436,6 +4461,10 @@ function filesPositional() {
  * - `search <query...>` — full-text search over the generated docs index.
  * - `test <files...>` — extract fenced examples from doc comments and run
  *   each one in an isolated realm.
+ *
+ * `show` and `search` take `--fino` to query the running binary's own
+ * documentation, built from its embedded sources into the user cache on first
+ * use, instead of the project's.
  *
  * Parser, filesystem, rendering, and doc-test failures propagate as command
  * errors. Throws from `build` and `test` if no source files are specified,
@@ -4477,6 +4506,7 @@ const command = new Task({
       outputMode: 'both',
       run: runShowCommand,
       cli: {
+        options: [finoOption()],
         positionals: [
           {
             name: 'symbol',
@@ -4493,6 +4523,7 @@ const command = new Task({
       outputMode: 'both',
       run: runSearchCommand,
       cli: {
+        options: [finoOption()],
         positionals: [
           {
             name: 'query',
