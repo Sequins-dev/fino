@@ -3,8 +3,14 @@ import { describe, it } from 'fino:test/test';
 import type { Tool, ToolRunContext } from 'fino:ai/tool';
 import { DiskFileSystem } from 'fino:file';
 import { execPath, pid, Process, processSandboxCapabilities } from 'fino:process';
-import { createFinoTools } from 'internal:commands/code/fino-tools';
+import {
+  createDocsTools,
+  createFinoTools,
+  resolveFinoToolHost,
+} from 'internal:commands/code/fino-tools';
 import { sqliteLibraryPath } from 'internal:database/sqlite/bindings';
+import { builtinDocsKey } from 'internal:docs/builtin';
+import { defaultDocsCacheRoot } from 'internal:docs/cache';
 
 const fs = new DiskFileSystem();
 const encoder = new TextEncoder();
@@ -191,5 +197,90 @@ describe('fino code Fino tools', () => {
     const show = await call(tools, 'docs_show', { symbol: 'add' });
     t.equal(show.isError, undefined, show.content);
     t.match(show.content, /function add\(a: number, b: number\): number/);
+  });
+
+  it('refuses unknown sources, and Fino and package docs without a cache', async (t) => {
+    const docs = createDocsTools({ cwd: '/repo', finoPath: execPath });
+    t.deepEqual(
+      docs.map((tool) => tool.name),
+      ['docs_search', 'docs_show'],
+    );
+    t.ok(docs.every((tool) => !tool.requiresApproval && !tool.sideEffects));
+    for (const source of ['fino', 'packages', 'alpha']) {
+      const result = await call(docs, 'docs_search', { query: 'x', source });
+      t.equal(result.isError, true, source);
+      t.match(result.content, /Only the project documentation is available/);
+    }
+    const cached = createDocsTools({ cwd: '/repo', finoPath: execPath, docsCacheRoot: '/cache' });
+    for (const source of ['-x', '../etc', '@scope/..', 'a b']) {
+      const result = await call(cached, 'docs_show', { symbol: 'x', source });
+      t.equal(result.isError, true, source);
+      t.match(result.content, /is not a documentation source/);
+    }
+  });
+
+  it("queries Fino's own docs through the granted cache", async (t) => {
+    await using p = await project();
+    if (!strictAvailable() || sqliteLibraryPath === null) return;
+    const sqliteLibrary = sqliteLibraryPath.startsWith('/')
+      ? await fs.realpath(sqliteLibraryPath)
+      : undefined;
+    // Seed this binary's cache entry with a small build; a real one takes a while.
+    const cache = `${p.root}/cache`;
+    const seeded = `${cache}/${builtinDocsKey()}`;
+    await fs.mkdir(cache);
+    await fs.mkdir(seeded);
+    await fs.writeFile(
+      `${seeded}/runtime.ts`,
+      encoder.encode(
+        '/** Runtime helpers. */\n\n/** Spin a seeded runtime top. */\nexport function spinTop(): void {}\n',
+      ),
+    );
+    t.equal(await run(seeded, ['doc', 'build', 'runtime.ts']), 0, 'seed build succeeds');
+    const tools = createDocsTools({
+      cwd: p.root,
+      finoPath: execPath,
+      docsCacheRoot: cache,
+      ...(sqliteLibrary === undefined ? {} : { sqliteLibrary }),
+    });
+    const search = await call(tools, 'docs_search', { query: 'spin', source: 'fino' });
+    t.equal(search.isError, undefined, search.content);
+    t.match(search.content, /runtime\.spinTop \(function\)/);
+    const show = await call(tools, 'docs_show', { symbol: 'spinTop', source: 'fino' });
+    t.equal(show.isError, undefined, show.content);
+    t.match(show.content, /Spin a seeded runtime top\./);
+    t.equal(
+      await fs.access(`${p.root}/docs`).then(
+        () => true,
+        () => false,
+      ),
+      false,
+      'Fino docs never need a project docs/ directory',
+    );
+  });
+
+  it('resolves canonical host paths and creates the docs cache', async (t) => {
+    await using p = await project();
+    // `/tmp` is a symbolic link on macOS; the sandbox needs the canonical path.
+    const requested = `/tmp/${p.root.slice(p.root.lastIndexOf('/') + 1)}/cache/docs`;
+    const host = await resolveFinoToolHost(execPath, requested);
+    t.equal(host.finoPath, await fs.realpath(execPath));
+    t.equal(host.docsCacheRoot, `${p.root}/cache/docs`, 'created and canonical');
+    t.equal(
+      host.sqliteLibrary,
+      sqliteLibraryPath?.startsWith('/') ? await fs.realpath(sqliteLibraryPath) : undefined,
+    );
+    const without = await resolveFinoToolHost(execPath, '/dev/null/fino-docs');
+    t.equal(without.docsCacheRoot, undefined, 'an uncreatable cache is left out');
+  });
+
+  it('honours FINO_DOCS_CACHE as the default docs cache root', (t) => {
+    t.equal(defaultDocsCacheRoot({ FINO_DOCS_CACHE: '/x/docs/', HOME: '/h' }), '/x/docs');
+    t.equal(
+      defaultDocsCacheRoot({ FINO_DOCS_CACHE: 'relative', HOME: '/h' }),
+      '/h/.cache/fino/docs',
+    );
+    t.equal(defaultDocsCacheRoot({ XDG_CACHE_HOME: '/xdg' }), '/xdg/fino/docs');
+    t.equal(defaultDocsCacheRoot({}), '/tmp/fino/docs');
   });
 });

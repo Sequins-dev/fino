@@ -15,8 +15,13 @@
  *   are refused, and `shell` runs under the strict process sandbox with that
  *   root writable and network denied, failing closed where strict mode is
  *   unavailable.
- * - `--read-only` serves only `list_files`, `read_file` and `search_files`;
- *   `--no-shell` keeps the file-editing tools but omits `shell`.
+ * - `docs_search` and `docs_show` serve documentation of the project, the
+ *   Fino runtime, and the project's installed packages, as in `fino code`.
+ *   They run `fino doc` under the same sandbox, writing only the project's
+ *   `docs/` index and the shared docs cache.
+ * - `--read-only` serves only `list_files`, `read_file`, `search_files` and
+ *   the docs tools; `--no-shell` keeps the file-editing tools but omits
+ *   `shell`.
  * - Tools run without fino's own approval step. MCP clients confirm tool
  *   calls themselves, and a client has no way to answer a fino approval
  *   suspension.
@@ -41,6 +46,7 @@ import { DiskFileSystem } from 'fino:file';
 import { cwd, env, stdin, stdout } from '../process.ts';
 import { Task } from '../task.ts';
 import { createWorkspaceTools } from 'fino:ai/tools';
+import { createDocsTools, resolveFinoToolHost } from 'internal:commands/code/fino-tools';
 import { mcpServer, streamTransport, type MCPServer } from 'fino:ai/mcp';
 import { serveHttp, type HttpRequestHandler } from 'fino:net/http/server';
 import { randomToken } from 'fino:security/random';
@@ -123,12 +129,15 @@ const command = new Task({
     const stat = await new DiskFileSystem().stat(root).catch(() => null);
     if (!stat?.isDirectory()) throw new TypeError(`fino mcp: ${root} is not a directory`);
     const realRoot = await new DiskFileSystem().realpath(root);
-    const tools = createWorkspaceTools({
-      cwd: realRoot,
-      approval: 'never',
-      writes: input.readOnly !== true,
-      ...(input.noShell === true ? { shell: false as const } : {}),
-    });
+    const tools = [
+      ...createWorkspaceTools({
+        cwd: realRoot,
+        approval: 'never',
+        writes: input.readOnly !== true,
+        ...(input.noShell === true ? { shell: false as const } : {}),
+      }),
+      ...createDocsTools({ ...(await resolveFinoToolHost()), cwd: realRoot }),
+    ];
     const server = mcpServer({ name: 'fino', version, tools });
     if (!http) {
       const transport = streamTransport({ input: stdin(), output: stdout(), close: 'input' });
@@ -168,7 +177,7 @@ const command = new Task({
         flags: '--read-only',
         name: 'readOnly',
         type: 'boolean',
-        description: 'Serve only list_files, read_file and search_files',
+        description: 'Serve only list_files, read_file, search_files and the docs tools',
       },
       {
         flags: '--no-shell',

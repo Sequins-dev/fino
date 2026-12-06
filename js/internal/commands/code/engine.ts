@@ -88,12 +88,14 @@ import {
   type ThreadSummary,
 } from 'fino:ai/threads';
 import { createWorkspaceTools } from 'fino:ai/tools';
-import { DiskFileSystem } from 'fino:file';
 import { execPath } from 'fino:process';
 import type { Tool } from 'fino:ai/tool';
 import type { AtomicStore } from 'fino:store';
-import { sqliteLibraryPath } from 'internal:database/sqlite/bindings';
-import { createFinoTools } from 'internal:commands/code/fino-tools';
+import {
+  createFinoTools,
+  resolveFinoToolHost,
+  type FinoToolHost,
+} from 'internal:commands/code/fino-tools';
 import { codeSystemPrompt } from 'internal:commands/code/prompt';
 
 /**
@@ -509,8 +511,7 @@ export class CodeEngine {
   #threadId: string;
   #mode: CodeMode;
   #pool!: SubagentPool;
-  #finoPath: string | null = null;
-  #sqliteLibrary: string | undefined;
+  #finoHost: FinoToolHost | null = null;
   /** Parent run that suspended for approval, answered by `decide()`. */
   #suspendedRunId: string | undefined;
   /** Finished parent run whose turn waits on sub-agent approvals. */
@@ -537,12 +538,7 @@ export class CodeEngine {
     }
     const engine = new CodeEngine(opts);
     if (opts.finoPath !== false) {
-      const fs = new DiskFileSystem();
-      engine.#finoPath = await fs.realpath(opts.finoPath ?? execPath);
-      // A bare library name resolves through system roots the sandbox already reads.
-      if (sqliteLibraryPath?.startsWith('/')) {
-        engine.#sqliteLibrary = await fs.realpath(sqliteLibraryPath);
-      }
+      engine.#finoHost = await resolveFinoToolHost(opts.finoPath ?? execPath);
     }
     engine.#pool = await SubagentPool.open({
       id: engine.#threadId,
@@ -718,15 +714,8 @@ export class CodeEngine {
     const approval = this.#mode === 'auto' ? 'never' : 'mutations';
     const cwd = this.#opts.cwd;
     const tools = createWorkspaceTools({ cwd, writes: !readOnly, approval });
-    if (this.#finoPath === null) return tools;
-    const fino = createFinoTools({
-      cwd,
-      finoPath: this.#finoPath,
-      readOnly,
-      approval,
-      ...(this.#sqliteLibrary === undefined ? {} : { sqliteLibrary: this.#sqliteLibrary }),
-    });
-    return [...tools, ...fino];
+    if (this.#finoHost === null) return tools;
+    return [...tools, ...createFinoTools({ ...this.#finoHost, cwd, readOnly, approval })];
   }
 
   #budget(): { budget?: Budget } {
@@ -742,7 +731,7 @@ export class CodeEngine {
         cwd: this.#opts.cwd,
         planMode: this.#mode === 'plan',
         subagents: true,
-        finoTools: this.#finoPath !== null,
+        finoTools: this.#finoHost !== null,
       }),
       tools: [...this.#tools(this.#mode === 'plan'), ...subagentTools(this.#pool)],
     });
@@ -765,7 +754,7 @@ export class CodeEngine {
         cwd: this.#opts.cwd,
         role: 'subagent',
         planMode: readOnly,
-        finoTools: this.#finoPath !== null,
+        finoTools: this.#finoHost !== null,
       }),
       tools: [...this.#tools(readOnly), completeTool],
     });

@@ -16,14 +16,14 @@
  * @internal
  */
 import { DiskFileSystem } from '../../file/fs.ts';
-import { Process, execPath, pid } from '../../process.ts';
-import { randomToken } from '../../security/random.ts';
+import { Process, env, execPath, pid } from '../../process.ts';
 import { makeTree, removeTree } from '../file/tree.ts';
 import { userCacheDir } from '../user-cache.ts';
 
 const fs = new DiskFileSystem();
 const decoder = new TextDecoder();
 const KEY = /^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$/;
+let stagingSerial = 0;
 
 /** Where a cached documentation build lives. */
 export interface DocsBuild {
@@ -55,9 +55,19 @@ export interface DocsBuildOptions {
   signal?: AbortSignal;
 }
 
-/** The default directory for cached documentation builds: `docs/` in the user cache. */
-export function defaultDocsCacheRoot(): string {
-  return `${userCacheDir() ?? '/tmp/fino'}/docs`;
+/**
+ * The default directory for cached documentation builds: `FINO_DOCS_CACHE`
+ * when set, otherwise `docs/` in the user cache.
+ *
+ * `FINO_DOCS_CACHE` lets a parent hand a child process the exact root it
+ * granted, such as a sandboxed `fino doc` run whose environment is reduced.
+ */
+export function defaultDocsCacheRoot(vars: Record<string, string | undefined> = env): string {
+  const configured = vars.FINO_DOCS_CACHE;
+  if (typeof configured === 'string' && configured.startsWith('/')) {
+    return configured.replace(/\/+$/, '') || '/';
+  }
+  return `${userCacheDir(vars) ?? '/tmp/fino'}/docs`;
 }
 
 function locate(dir: string): Omit<DocsBuild, 'built'> {
@@ -146,7 +156,9 @@ export async function ensureDocsBuild(options: DocsBuildOptions): Promise<DocsBu
   const target = locate(`${root}/${options.key}`);
   if (await complete(target)) return { ...target, built: false };
   await makeTree(root);
-  const staging = `${root}/.${options.key}.${pid}.${randomToken(6)}`;
+  // Unique per process and call without a CSPRNG, which would need libcrypto
+  // readable inside the sandboxes that build documentation.
+  const staging = `${root}/.${options.key}.${pid}.${Date.now().toString(36)}.${stagingSerial++}`;
   try {
     await fs.mkdir(staging);
     await options.write(staging);
