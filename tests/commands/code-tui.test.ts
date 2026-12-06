@@ -221,6 +221,8 @@ describe('fino code interactive interface', () => {
     try {
       await type(pty, 'first');
       await pty.waitFor((term) => /esc to interrupt/.test(screen(term)), STARTUP);
+      // The turn shows as running before its request reaches the server.
+      await pty.waitFor(() => server.requests.length === 1, STARTUP);
       await type(pty, 'second');
       await pty.waitFor((term) => /queued: second/.test(screen(term)), STARTUP);
       t.equal(server.requests.length, 1, 'the queued message waits for the turn');
