@@ -180,6 +180,7 @@ describe('cgroup v2 resource limits and cleanup', () => {
     const proc = new Process('/bin/echo', ['cpu'], {
       sandbox: { mode: 'strict', resources: { cpu: 0.5 } },
     });
+    await proc.ready;
     t.ok(
       proc.sandboxReport.enforced.some(
         (e) => e.category === 'resources' && /cgroup/i.test(e.reason),

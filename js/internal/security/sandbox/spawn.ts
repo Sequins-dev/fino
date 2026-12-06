@@ -13,25 +13,31 @@
  *
  * The launcher is spawned indirectly through a caller-supplied {@link
  * SpawnLauncher} callback rather than directly, so the same pipe/stdio plumbing
- * that backs an ordinary `Process` also backs a sandboxed one. The parent keeps
- * the launcher's socket end marked close-on-exec and its own end open for the
- * duration of the handshake, closing both once the report is read.
+ * that backs an ordinary `Process` also backs a sandboxed one. The parent closes
+ * the launcher's socket end once the launcher is running, and keeps its own end
+ * for the handshake, closing it once the handshake settles.
+ *
+ * The handshake runs on the runtime loop. Starting the launcher means starting
+ * another Fino process, which takes far longer than a spawn; blocking on its
+ * report would freeze every Realm sharing the calling reactor thread for that
+ * long. The launch therefore returns as soon as the launcher runs, with its pid
+ * and stdio, and settles a `setup` promise when the launcher reports.
  *
  * Error propagation uses the classic CLOEXEC-signaling pattern: after writing
  * its report the launcher marks the socket close-on-exec and `execve`s. A clean
  * EOF on the next read means exec succeeded; an error frame on the still-open
- * socket means a mechanism failed to install or the exec itself failed, and the
- * parent throws a spawn-time error after tearing down the half-started child.
- * Because the report is derived from what the launcher actually installed (not
- * from which option keys were requested), `report.securityBoundary` is a
- * trustworthy statement of whether the policy is fully enforced on this host.
+ * socket means a mechanism failed to install or the exec itself failed, and
+ * `setup` rejects. Because the report is derived from what the launcher
+ * actually installed (not from which option keys were requested),
+ * `report.securityBoundary` is a trustworthy statement of whether the policy is
+ * fully enforced on this host.
  *
  * ```ts no_run
- * import { spawnStrictSandboxed } from 'internal:security/sandbox/spawn';
+ * import { launchStrictSandboxed } from 'internal:security/sandbox/spawn';
  *
  * // `spawnFino` runs `fino <args>` through the parent's normal spawn path,
  * // keeping `inheritFds` open in the child; it returns the pid and stdio fds.
- * const result = spawnStrictSandboxed(
+ * const launch = launchStrictSandboxed(
  *   '/usr/bin/python3',
  *   ['-c', 'print("hello from the sandbox")'],
  *   { cwd: '/tmp' },
@@ -41,17 +47,20 @@
  *   false
  * );
  *
- * if (!result.report.securityBoundary) {
- *   console.warn('sandbox degraded:', result.report.unsupported);
+ * // launch.pid / launch.stdoutFd / ... drive the child while setup is pending.
+ * const { report } = await launch.setup;
+ * if (!report.securityBoundary) {
+ *   console.warn('sandbox degraded:', report.unsupported);
  * }
- * // result.pid / result.stdinFd / ... drive the running child as usual.
  * ```
  *
  * @internal
  */
 import { os } from 'internal:process';
+import { FdReader, FdWriter } from '../../stream.ts';
+import { setFdNonblocking } from '../../process/spawn.ts';
 import { libc, errno, setCloexec, AF_UNIX, SOCK_STREAM } from './ffi.ts';
-import { readFrame, writeFrame } from './frame.ts';
+import { encodeFrame, FrameDecoder } from './frame.ts';
 import { checkInitialCommand } from './plan.ts';
 import { buildReport } from './report.ts';
 import type { SandboxPolicy, SandboxCategory } from './plan.ts';
@@ -87,7 +96,7 @@ export interface LaunchedProcess {
  * Callback that spawns `fino <launcherArgs>` through the parent's normal
  * pipe/posix_spawn path, keeping every fd in `inheritFds` open in the child.
  *
- * {@link spawnStrictSandboxed} does not create the launcher process directly; it
+ * {@link launchStrictSandboxed} does not create the launcher process directly; it
  * delegates to this callback so that the exact same stdio plumbing that backs an
  * ordinary `Process` also backs a sandboxed one. The callback must invoke the
  * fino binary with the given arguments (which always begin with
@@ -101,40 +110,6 @@ export interface LaunchedProcess {
  * ```
  */
 export type SpawnLauncher = (launcherArgs: string[], inheritFds: number[]) => LaunchedProcess;
-/**
- * A running strictly-sandboxed process plus the report and teardown metadata the
- * parent needs to manage it.
- *
- * Extends {@link LaunchedProcess} with the derived sandbox `report` and the
- * information required to clean the process up correctly: on Linux the launcher
- * may place the child in a fresh cgroup whose path the parent must remove, and
- * the parent must know whether to reap descendants via `cgroup.kill` or by
- * signalling the process group.
- *
- * ```ts no_run
- * const r: StrictSpawnResult = spawnStrictSandboxed(...);
- * try {
- *   // ...use r.pid / r.stdoutFd...
- * } finally {
- *   if (r.descendantCleanup === 'cgroup' && r.cgroupPath) removeCgroup(r.cgroupPath);
- * }
- * ```
- */
-export interface StrictSpawnResult extends LaunchedProcess {
-  /** The enforcement report derived from the mechanisms the launcher installed. */
-  report: SandboxReport;
-  /**
-   * Filesystem path of the per-spawn cgroup the launcher created, present only
-   * when a cgroup was installed. The parent must remove this directory on
-   * teardown; absent when no cgroup was used.
-   */
-  cgroupPath?: string;
-  /**
-   * How the parent should reap the process and its descendants: `'cgroup'` uses
-   * the cgroup's `cgroup.kill`, `'processGroup'` sends the signal to `-pgid`.
-   */
-  descendantCleanup: 'cgroup' | 'processGroup';
-}
 /**
  * The sandbox categories the current backend can enforce on this host.
  *
@@ -166,85 +141,84 @@ function readSocketpair(): [number, number] {
   return [view.getInt32(0, true), view.getInt32(4, true)];
 }
 /**
- * Spawn `command` under a strict sandbox via the self-sandboxing launcher and
- * return a handle to the running process together with its enforcement report.
+ * What the launcher reported once the sandboxed command was running: the
+ * enforcement report and the teardown metadata the parent needs.
  *
- * The call fails fast, before spawning anything, if `command` is not permitted
- * by `sandbox.process`'s binary allowlist. Otherwise it creates the policy
- * socketpair, hands the child end to `spawnLauncher` (which must launch `fino
- * --sandbox-launcher <fd>` and keep that fd open across exec), writes the policy
- * frame, and reads back the launcher's report. `opts.env` overrides the process
- * environment when present, otherwise `defaultEnv` is used. `landlockAvailable`
- * only affects the report's `supported` list — it does not gate enforcement,
- * which is decided entirely by what the launcher manages to install.
- *
- * Throws if the launcher exits before reporting, sends a malformed or error
- * frame, or if the target `execve` fails (surfaced as a trailing error frame on
- * the still-open socket). On any failure the half-started child's stdio is
- * closed and the process is reaped so it does not linger as a zombie; the policy
- * socket is always closed before returning.
- *
- * `spawnLauncher` is the {@link SpawnLauncher} callback that launches the fino
- * binary through the parent's normal spawn path so stdio stays wired up.
+ * On Linux the launcher may place the child in a fresh cgroup whose path the
+ * parent must remove, and the parent must know whether to reap descendants via
+ * `cgroup.kill` or by signalling the process group.
  *
  * ```ts no_run
- * import { spawnStrictSandboxed } from 'internal:security/sandbox/spawn';
- *
- * const result = spawnStrictSandboxed(
- *   '/usr/bin/curl',
- *   ['https://example.com'],
- *   { cwd: '/tmp', env: { PATH: '/usr/bin' } },
- *   {
- *     mode: 'strict',
- *     network: { outbound: [{ action: 'allow', destination: 'example.com', port: 443 }] },
- *     resources: { memoryBytes: 128 * 1024 * 1024 }
- *   },
- *   defaultEnv,
- *   (launcherArgs, inheritFds) => spawnFino(launcherArgs, inheritFds),
- *   isLinux && landlockAvailable()
- * );
- *
- * console.log('enforced:', result.report.enforced.map((c) => c.category));
+ * const setup: StrictSandboxSetup = await launch.setup;
+ * if (setup.descendantCleanup === 'cgroup' && setup.cgroupPath) removeCgroup(setup.cgroupPath);
  * ```
  */
-export function spawnStrictSandboxed(
-  command: string,
-  args: string[],
-  opts: { cwd?: string; env?: Record<string, string> },
-  sandbox: SandboxPolicy,
-  defaultEnv: Record<string, string>,
-  spawnLauncher: SpawnLauncher,
-  landlockAvailable: boolean,
-): StrictSpawnResult {
-  // Fail fast on a disallowed initial binary before spawning anything.
-  const commandError = checkInitialCommand(sandbox.process, command);
-  if (commandError !== null) throw new Error(commandError);
-  const [parentSock, childSock] = readSocketpair();
-  setCloexec(childSock, false);
-  setCloexec(parentSock, true);
-  let launched: LaunchedProcess;
-  try {
-    launched = spawnLauncher(['--sandbox-launcher', String(childSock)], [childSock]);
-  } finally {
-    libc.symbols.close(childSock);
+export interface StrictSandboxSetup {
+  /** The enforcement report derived from the mechanisms the launcher installed. */
+  report: SandboxReport;
+  /**
+   * Filesystem path of the per-spawn cgroup the launcher created, present only
+   * when a cgroup was installed. The parent must remove this directory on
+   * teardown; absent when no cgroup was used.
+   */
+  cgroupPath?: string;
+  /**
+   * How the parent should reap the process and its descendants: `'cgroup'` uses
+   * the cgroup's `cgroup.kill`, `'processGroup'` sends the signal to `-pgid`.
+   */
+  descendantCleanup: 'cgroup' | 'processGroup';
+}
+/**
+ * A started strict-sandbox launch: the launcher's pid and stdio at once, and
+ * its setup once the handshake completes.
+ *
+ * The pid and stdio descriptors stay the same when the launcher `execve`s the
+ * command, so the caller can hold them, read output, and signal the process
+ * while `setup` is pending. `setup` rejects when the launcher could not install
+ * the policy or exec the command; the launcher is then exiting or must be
+ * killed, and the caller still owns reaping it and closing the descriptors.
+ *
+ * ```ts no_run
+ * const launch: StrictLaunch = launchStrictSandboxed(...);
+ * console.log(launch.pid);
+ * const { report } = await launch.setup;
+ * ```
+ */
+export interface StrictLaunch extends LaunchedProcess {
+  /** Resolves with what the launcher installed, or rejects when setup failed. */
+  setup: Promise<StrictSandboxSetup>;
+}
+/** The next complete frame from `reader`, or `null` at a clean EOF between frames. */
+async function nextFrame(reader: FdReader, decoder: FrameDecoder): Promise<unknown | null> {
+  for (;;) {
+    const frame = decoder.next();
+    if (frame !== undefined) return frame;
+    const chunk = await reader.read();
+    if (chunk.done) {
+      decoder.finish();
+      return null;
+    }
+    decoder.push(chunk.value);
   }
-  const closeChildStreams = (): void => {
-    libc.symbols.close(launched.stdinFd);
-    libc.symbols.close(launched.stdoutFd);
-    libc.symbols.close(launched.stderrFd);
-    // The launcher _exit(1)'d without exec'ing; reap it so it does not linger
-    // as a zombie (the Process object was never constructed, so nobody waits).
-    libc.symbols.waitpid(launched.pid, new ArrayBuffer(4), 0);
-  };
+}
+/**
+ * Send the policy and read the launcher's report through the runtime loop, so
+ * the Realm keeps running while the launcher starts and installs the policy.
+ * Always closes the parent's end of the socket.
+ */
+async function handshake(
+  sock: number,
+  request: Uint8Array,
+  sandbox: SandboxPolicy,
+  landlockAvailable: boolean,
+): Promise<StrictSandboxSetup> {
+  const writer = new FdWriter(sock, () => {});
+  const reader = new FdReader(sock, () => {});
+  const decoder = new FrameDecoder();
   try {
-    writeFrame(parentSock, {
-      command,
-      args,
-      cwd: opts.cwd,
-      env: opts.env ?? defaultEnv,
-      sandbox,
-    });
-    const reportFrame = readFrame(parentSock);
+    await writer.write(request);
+    await writer.flush();
+    const reportFrame = await nextFrame(reader, decoder);
     if (reportFrame === null) throw new Error('sandbox launcher exited before reporting');
     const framed = reportFrame as {
       type?: string;
@@ -265,7 +239,7 @@ export function spawnStrictSandboxed(
     }
     // A second read distinguishes a successful execve (clean EOF via CLOEXEC)
     // from an execve failure (an error frame on the still-open socket).
-    const tail = readFrame(parentSock);
+    const tail = await nextFrame(reader, decoder);
     if (tail !== null) {
       const err = tail as { stage?: string; message?: string; errno?: number };
       throw new Error(
@@ -280,15 +254,88 @@ export function spawnStrictSandboxed(
       supportedCategories(landlockAvailable),
     );
     return {
-      ...launched,
       report,
-      cgroupPath: framed.cgroupPath,
+      ...(framed.cgroupPath === undefined ? {} : { cgroupPath: framed.cgroupPath }),
       descendantCleanup: framed.descendantCleanup ?? 'processGroup',
     };
-  } catch (err) {
-    closeChildStreams();
-    throw err;
   } finally {
-    libc.symbols.close(parentSock);
+    // Stop the loop watching the descriptor before it is closed and reused.
+    await reader.close();
+    await writer.close();
+    libc.symbols.close(sock);
   }
+}
+/**
+ * Start `command` under a strict sandbox via the self-sandboxing launcher.
+ *
+ * Synchronously, this fails fast if `command` is not permitted by
+ * `sandbox.process`'s binary allowlist, then creates the policy socketpair and
+ * hands its child end to `spawnLauncher` (which must launch `fino
+ * --sandbox-launcher <fd>` and keep that fd open across exec). It returns as
+ * soon as the launcher is running. The policy frame (with `opts.env`, or
+ * `defaultEnv` when absent) and the launcher's report then travel through the
+ * runtime loop, never blocking the calling Realm's reactor thread while the
+ * launcher starts up, and settle `setup`. `landlockAvailable` only affects the
+ * report's `supported` list — it does not gate enforcement, which is decided
+ * entirely by what the launcher manages to install.
+ *
+ * `setup` rejects if the launcher exits before reporting, sends a malformed or
+ * error frame, or if the target `execve` fails (surfaced as a trailing error
+ * frame on the still-open socket). The parent's socket end is always closed
+ * once `setup` settles; the launcher's stdio and reaping stay with the caller.
+ *
+ * ```ts no_run
+ * import { launchStrictSandboxed } from 'internal:security/sandbox/spawn';
+ *
+ * const launch = launchStrictSandboxed(
+ *   '/usr/bin/curl',
+ *   ['https://example.com'],
+ *   { cwd: '/tmp', env: { PATH: '/usr/bin' } },
+ *   {
+ *     mode: 'strict',
+ *     network: { outbound: [{ action: 'allow', destination: 'example.com', port: 443 }] },
+ *     resources: { memoryBytes: 128 * 1024 * 1024 }
+ *   },
+ *   defaultEnv,
+ *   (launcherArgs, inheritFds) => spawnFino(launcherArgs, inheritFds),
+ *   isLinux && landlockAvailable()
+ * );
+ *
+ * const { report } = await launch.setup;
+ * console.log('enforced:', report.enforced.map((c) => c.category));
+ * ```
+ */
+export function launchStrictSandboxed(
+  command: string,
+  args: string[],
+  opts: { cwd?: string; env?: Record<string, string> },
+  sandbox: SandboxPolicy,
+  defaultEnv: Record<string, string>,
+  spawnLauncher: SpawnLauncher,
+  landlockAvailable: boolean,
+): StrictLaunch {
+  // Fail fast on a disallowed initial binary before spawning anything.
+  const commandError = checkInitialCommand(sandbox.process, command);
+  if (commandError !== null) throw new Error(commandError);
+  const request = encodeFrame({
+    command,
+    args,
+    cwd: opts.cwd,
+    env: opts.env ?? defaultEnv,
+    sandbox,
+  });
+  const [parentSock, childSock] = readSocketpair();
+  let launched: LaunchedProcess;
+  try {
+    setCloexec(childSock, false);
+    setCloexec(parentSock, true);
+    setFdNonblocking(parentSock);
+    launched = spawnLauncher(['--sandbox-launcher', String(childSock)], [childSock]);
+  } catch (error) {
+    libc.symbols.close(parentSock);
+    throw error;
+  } finally {
+    libc.symbols.close(childSock);
+  }
+  return { ...launched, setup: handshake(parentSock, request, sandbox, landlockAvailable) };
 }

@@ -134,6 +134,7 @@ describe('macOS Seatbelt process-exec scoping', () => {
         process: { allowedBinaries: ['/usr/bin/true'] },
       },
     });
+    await proc.ready;
     t.equal(proc.sandboxReport.backend, 'macosSeatbelt', 'macOS uses the Seatbelt backend');
     t.equal(
       proc.sandboxReport.securityBoundary,

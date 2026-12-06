@@ -99,8 +99,15 @@
  */
 import { os, arch, args, env, execPath } from 'internal:process';
 import { dlopen } from 'fino:ffi';
-import { spawnStrictSandboxed } from './internal/security/sandbox/spawn.ts';
-import { killAndRemoveCgroup, cgroupCpuAvailable } from './internal/security/sandbox/cgroup.ts';
+import {
+  launchStrictSandboxed,
+  type StrictSandboxSetup,
+} from './internal/security/sandbox/spawn.ts';
+import {
+  killAndRemoveCgroup,
+  cgroupCpuAvailable,
+  resolveDelegatedRoot,
+} from './internal/security/sandbox/cgroup.ts';
 import { landlockAvailable } from './internal/security/sandbox/landlock.ts';
 import { seccompAvailable } from './internal/security/sandbox/seccomp.ts';
 import { seatbeltAvailable } from './internal/security/sandbox/seatbelt.ts';
@@ -111,6 +118,7 @@ import { interceptProcessExit } from 'internal:process/exit';
 import { FdReader, FdWriter } from './internal/stream.ts';
 import * as loop from './internal/runtime/loop.ts';
 import {
+  type ChildExitStatus,
   closeFd,
   setFdNonblocking,
   signalChild,
@@ -1532,11 +1540,39 @@ export class Process {
    */
   #stderr: FdReader;
   /**
-   * Effective sandbox report for this process.
+   * Effective sandbox report for this process; undefined until a strict
+   * sandbox's launcher has reported.
    *
    * @internal
    */
-  #sandboxReport: ProcessSandboxReport;
+  #sandboxReport: ProcessSandboxReport | undefined;
+  /**
+   * Settles once the process is running under its sandbox: at construction
+   * for ordinary processes, when the launcher reports for strict sandboxes.
+   *
+   * @internal
+   */
+  #ready: Promise<ProcessSandboxReport>;
+  /**
+   * Why a strict sandbox's setup failed, once it has.
+   *
+   * @internal
+   */
+  #setupError: unknown;
+  /**
+   * The exit watch started on this process's behalf after a failed sandbox
+   * setup, so the launcher is reaped even when `wait()` is never called.
+   *
+   * @internal
+   */
+  #reaping: Promise<ChildExitStatus> | undefined;
+  /**
+   * The signal `kill()` delivered before a strict sandbox reported, to extend
+   * to the process's descendants once their cleanup strategy is known.
+   *
+   * @internal
+   */
+  #earlySignal: number | undefined;
   /**
    * Per-spawn cgroup path to tear down once the child is reaped, if the strict
    * sandbox created one. Undefined for non-cgroup spawns.
@@ -1593,7 +1629,7 @@ export class Process {
     if (opts.sandbox?.mode === 'strict') {
       validateSandboxOptions(opts.sandbox);
       validateStrictSandboxSupported(opts.sandbox);
-      const spawned = spawnStrictSandboxed(
+      const launched = launchStrictSandboxed(
         command,
         cmdArgs,
         { cwd: opts.cwd, env: opts.env },
@@ -1603,20 +1639,31 @@ export class Process {
           this.#spawnWithPipes(execPath, [execPath, ...launcherArgs], {}, inheritFds),
         isLinux && landlockAvailable(),
       );
-      this.#pid = spawned.pid;
-      this.#stdin = new FdWriter(spawned.stdinFd, function closeStdin() {
-        closeFd(spawned.stdinFd);
+      this.#pid = launched.pid;
+      this.#stdin = new FdWriter(launched.stdinFd, function closeStdin() {
+        closeFd(launched.stdinFd);
       });
-      this.#stdout = new FdReader(spawned.stdoutFd, function closeStdout() {
-        closeFd(spawned.stdoutFd);
+      this.#stdout = new FdReader(launched.stdoutFd, function closeStdout() {
+        closeFd(launched.stdoutFd);
       });
-      this.#stderr = new FdReader(spawned.stderrFd, function closeStderr() {
-        closeFd(spawned.stderrFd);
+      this.#stderr = new FdReader(launched.stderrFd, function closeStderr() {
+        closeFd(launched.stderrFd);
       });
-      this.#sandboxReport = spawned.report as unknown as ProcessSandboxReport;
-      this.#cgroupPath = spawned.cgroupPath;
-      this.#descendantCleanup = spawned.descendantCleanup;
+      this.#sandboxReport = undefined;
+      this.#setupError = undefined;
+      this.#reaping = undefined;
+      this.#earlySignal = undefined;
+      this.#cgroupPath = undefined;
+      this.#descendantCleanup = undefined;
       this.#waitStarted = false;
+      const mayCreateCgroup = isLinux && opts.sandbox.resources !== undefined;
+      this.#ready = launched.setup.then(
+        (setup) => this.#sandboxReady(setup),
+        (error: unknown) => this.#sandboxFailed(error, mayCreateCgroup),
+      );
+      // `wait()` surfaces a setup failure too, so an unobserved `ready` must not
+      // count as an unhandled rejection.
+      this.#ready.catch(() => {});
       return;
     }
     const sandboxReport = resolveSandboxReport(opts.sandbox);
@@ -1632,9 +1679,51 @@ export class Process {
       closeFd(spawned.stderrFd);
     });
     this.#sandboxReport = sandboxReport;
+    this.#ready = Promise.resolve(sandboxReport);
+    this.#setupError = undefined;
+    this.#reaping = undefined;
+    this.#earlySignal = undefined;
     this.#cgroupPath = undefined;
     this.#descendantCleanup = undefined;
     this.#waitStarted = false;
+  }
+  /** Adopt a strict sandbox's report and descendant cleanup once it has started. */
+  #sandboxReady(setup: StrictSandboxSetup): ProcessSandboxReport {
+    const report = setup.report as unknown as ProcessSandboxReport;
+    this.#sandboxReport = report;
+    // A process killed before its launcher reported extends that signal to
+    // its descendants now that their cleanup strategy is known.
+    if (this.#earlySignal !== undefined) {
+      if (setup.descendantCleanup === 'cgroup' && setup.cgroupPath !== undefined) {
+        killAndRemoveCgroup(setup.cgroupPath);
+      } else if (setup.descendantCleanup === 'processGroup') {
+        trySignalChild(-this.#pid, this.#earlySignal ?? SIGKILL);
+      }
+      return report;
+    }
+    this.#cgroupPath = setup.cgroupPath;
+    this.#descendantCleanup = setup.descendantCleanup;
+    return report;
+  }
+  /**
+   * Tear down a launcher whose sandbox setup failed: it never reached the
+   * requested command, so kill it, reap it, and end its input.
+   */
+  #sandboxFailed(error: unknown, mayCreateCgroup: boolean): never {
+    this.#setupError = error;
+    trySignalChild(this.#pid, SIGKILL);
+    // `wait()` defers to this watch rather than starting its own, so the
+    // launcher is reaped exactly once whether or not anyone waits.
+    this.#reaping = watchChildExit(this.#pid).then((status) => {
+      // A launcher that died after creating its per-spawn cgroup never
+      // reported the path; remove the leaf its pid names.
+      const root = mayCreateCgroup ? resolveDelegatedRoot() : null;
+      if (root !== null) killAndRemoveCgroup(`${root}/fino-sandbox-${this.#pid}`);
+      return status;
+    });
+    this.#reaping.catch(() => {});
+    this.#stdin.close().catch(() => {});
+    throw error;
   }
   #spawnWithPipes(
     command: string,
@@ -1802,7 +1891,39 @@ export class Process {
    * ```
    */
   get sandboxReport(): ProcessSandboxReport {
+    if (this.#sandboxReport === undefined) {
+      throw new Error(
+        this.#setupError === undefined
+          ? `Process ${this.#pid} sandbox has not reported yet; await proc.ready first`
+          : `Process ${this.#pid} sandbox setup failed`,
+        this.#setupError === undefined ? undefined : { cause: this.#setupError },
+      );
+    }
     return this.#sandboxReport;
+  }
+  /**
+   * Resolves with the effective sandbox report once the child is running
+   * under its sandbox.
+   *
+   * Ordinary and `bestEffort` processes are ready at construction. A `strict`
+   * sandbox is installed by a launcher that reports back asynchronously, so
+   * the constructor returns without blocking the calling Realm and this
+   * promise settles once the launcher has applied every restriction and
+   * executed the command. It rejects if a restriction could not be installed;
+   * the launcher is then killed and reaped, never having run the command, and
+   * `wait()` rejects with the same error. Until it resolves, `sandboxReport`
+   * throws.
+   *
+   * ```ts no_run
+   * import { Process } from 'fino:process';
+   *
+   * const proc = new Process('/bin/echo', ['hello'], { sandbox: { mode: 'strict' } });
+   * const report = await proc.ready;
+   * console.log(report.securityBoundary);
+   * ```
+   */
+  get ready(): Promise<ProcessSandboxReport> {
+    return this.#ready;
   }
   /**
    * Wait for the child process to exit using kernel notifications.
@@ -1817,7 +1938,9 @@ export class Process {
    *
    * Calling `wait()` more than once is not supported because the first call
    * reaps the process. The promise rejects if the platform wait primitive
-   * cannot be created.
+   * cannot be created, or, after reaping the launcher, with the setup error
+   * of a `strict` sandbox that failed to start (see `ready`). A process
+   * killed before its sandbox reported resolves with the status it died with.
    *
    * ```ts no_run
    * import { Process } from 'fino:process';
@@ -1832,6 +1955,15 @@ export class Process {
   async wait(): Promise<WaitResult> {
     if (this.#waitStarted) throw new Error(`Process ${this.#pid} has already been waited`);
     this.#waitStarted = true;
+    try {
+      await this.#ready;
+    } catch (error) {
+      const status = await this.#reaping!;
+      // Killing a process mid-setup is expected to abort that setup; report
+      // the signal it died from rather than the aborted handshake.
+      if (this.#earlySignal !== undefined) return status;
+      throw error;
+    }
     const status = await watchChildExit(this.#pid);
     // Reap descendants the direct child left behind. A per-spawn cgroup takes
     // down its whole tree via cgroup.kill; otherwise the child was made a
@@ -1881,5 +2013,10 @@ export class Process {
       return;
     }
     signalChild(this.#pid, signal);
+    // A strict sandbox that has not reported yet may still create
+    // descendants; remember the signal so they receive it too.
+    if (this.#sandboxReport === undefined && this.#setupError === undefined) {
+      this.#earlySignal = signal;
+    }
   }
 }
