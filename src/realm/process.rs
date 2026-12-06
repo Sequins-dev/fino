@@ -264,6 +264,24 @@ fn pump_writes(fd: RawFd, rx: &mpsc::Receiver<ThreadMessage>, error: &Mutex<Opti
     unsafe { libc::shutdown(fd, libc::SHUT_WR) };
 }
 
+/// Record why reading from the child stopped, unless the child simply left.
+///
+/// A clean EOF is the child closing its end. A reset is also the child
+/// leaving: Linux reports `ECONNRESET` instead of EOF when the peer exits with
+/// frames it never read still queued, as when `terminate()` races a child that
+/// is already finishing. In both cases the reader thread reaps the child and
+/// reports a crash or nonzero exit from its status, which a transport error
+/// recorded here would otherwise mask.
+fn record_read_failure(e: &std::io::Error, error: &Mutex<Option<String>>) {
+    let peer_gone = matches!(
+        e.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    );
+    if !peer_gone {
+        *error.lock().unwrap() = Some(format!("process realm: {e}"));
+    }
+}
+
 fn write_all(fd: RawFd, buf: &[u8]) -> std::io::Result<()> {
     let mut w = 0;
     while w < buf.len() {
@@ -536,9 +554,7 @@ pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String
                         unsafe { libc::write(parent_wake_write, b.as_ptr() as _, 1) };
                     }
                     Err(e) => {
-                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                            *error.lock().unwrap() = Some(format!("process realm: {e}"));
-                        }
+                        record_read_failure(&e, &error);
                         break;
                     }
                 }
@@ -744,6 +760,39 @@ mod tests {
         pump_writes(parent, &rx, &error);
         close_fds(&[parent]);
         assert_eq!(*error.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn a_child_leaving_with_unread_frames_leaves_its_exit_status_to_the_reaper() {
+        let (parent, child) = socketpair_fds();
+        // The child exits without reading a frame the parent sent it. Linux
+        // then fails the parent's read with ECONNRESET rather than EOF.
+        write_message(parent, &make_msg(b"terminate")).unwrap();
+        close_fds(&[child]);
+        let Err(failure) = read_message(parent) else {
+            panic!("read a frame from a child that is gone");
+        };
+        close_fds(&[parent]);
+        #[cfg(target_os = "linux")]
+        assert_eq!(failure.kind(), std::io::ErrorKind::ConnectionReset);
+        let error = Mutex::new(None);
+        record_read_failure(&failure, &error);
+        assert_eq!(*error.lock().unwrap(), None, "{failure}");
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            record_read_failure(&std::io::Error::from(kind), &error);
+            assert_eq!(*error.lock().unwrap(), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn read_failures_other_than_a_departed_child_are_reported() {
+        let error = Mutex::new(None);
+        record_read_failure(&std::io::Error::from_raw_os_error(libc::EBADF), &error);
+        let recorded = error.lock().unwrap().clone().unwrap_or_default();
+        assert!(recorded.starts_with("process realm:"), "{recorded}");
     }
 
     #[test]
