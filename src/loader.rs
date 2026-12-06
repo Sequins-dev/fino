@@ -300,6 +300,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:file/entry", "internal/file/entry"),
     source_builtin!("internal:file/glob", "internal/file/glob"),
     source_builtin!("internal:file/confined", "internal/file/confined"),
+    source_builtin!("internal:file/tree", "internal/file/tree"),
+    source_builtin!("internal:user-cache", "internal/user-cache"),
+    source_builtin!("internal:docs/cache", "internal/docs/cache"),
+    source_builtin!("internal:docs/builtin", "internal/docs/builtin"),
     source_builtin!(
         "internal:file/watch-bindings",
         "internal/file/watch-bindings"
@@ -1198,6 +1202,10 @@ pub fn loader_hooks_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s
         "getSourceMap",
         "lookupOriginalPosition",
         "allowInternalForTests",
+        "builtinSources",
+        "builtinSourceMap",
+        "builtinAssets",
+        "builtinDigest",
     ]
     .iter()
     .map(|n| v8::String::new(scope, n).unwrap())
@@ -1217,6 +1225,10 @@ fn loader_hooks_eval<'a>(
     crate::set_fn!(scope, module, "registerTranspile", register_transpile);
     crate::set_fn!(scope, module, "getPackageMap", get_package_map);
     crate::set_fn!(scope, module, "getSourceMap", get_source_map);
+    crate::set_fn!(scope, module, "builtinSources", builtin_sources);
+    crate::set_fn!(scope, module, "builtinSourceMap", builtin_source_map);
+    crate::set_fn!(scope, module, "builtinAssets", builtin_assets);
+    crate::set_fn!(scope, module, "builtinDigest", builtin_digest);
     crate::set_fn!(
         scope,
         module,
@@ -1315,6 +1327,79 @@ fn get_source_map(
         },
         None => rv.set(v8::null(scope).into()),
     }
+}
+
+include!(concat!(env!("OUT_DIR"), "/builtin_assets.rs"));
+
+/// `[[specifier, path], ...]` for every source builtin compiled into this binary.
+///
+/// `path` is the virtual source path without extension; the original source is
+/// in the `sourcesContent` of `builtinSourceMap(specifier)`.
+fn builtin_sources(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let sources: Vec<(&str, &str)> = BUILTINS
+        .iter()
+        .filter_map(|(specifier, kind)| match kind {
+            BuiltinKind::Source { path, .. } => Some((*specifier, *path)),
+            BuiltinKind::Synthetic(_) => None,
+        })
+        .collect();
+    rv.set(string_pairs(scope, &sources).into());
+}
+
+/// The embedded source map JSON of a source builtin, or `null`.
+fn builtin_source_map(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let specifier = args.get(0).to_rust_string_lossy(scope);
+    let map = BUILTINS.iter().find_map(|(candidate, kind)| match kind {
+        BuiltinKind::Source { source_map, .. } if *candidate == specifier => Some(*source_map),
+        _ => None,
+    });
+    match map.and_then(|json| v8::String::new(scope, json)) {
+        Some(value) => rv.set(value.into()),
+        None => rv.set(v8::null(scope).into()),
+    }
+}
+
+/// `[[path, text], ...]` for the non-module files embedded for documentation.
+fn builtin_assets(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    rv.set(string_pairs(scope, BUILTIN_ASSETS).into());
+}
+
+/// A digest of every embedded builtin source and asset, for keying derived caches.
+fn builtin_digest(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let digest = v8::String::new(scope, BUILTIN_DIGEST).unwrap();
+    rv.set(digest.into());
+}
+
+fn string_pairs<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    pairs: &[(&str, &str)],
+) -> v8::Local<'s, v8::Array> {
+    let out = v8::Array::new(scope, pairs.len() as i32);
+    for (index, (first, second)) in pairs.iter().enumerate() {
+        let pair = v8::Array::new(scope, 2);
+        let first = v8::String::new(scope, first).unwrap();
+        let second = v8::String::new(scope, second).unwrap();
+        pair.set_index(scope, 0, first.into());
+        pair.set_index(scope, 1, second.into());
+        out.set_index(scope, index as u32, pair.into());
+    }
+    out
 }
 
 fn allow_internal_for_tests(

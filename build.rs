@@ -57,6 +57,90 @@ fn main() {
     let js_out = Path::new(&out_dir).join("js");
 
     process_dir(&js_src, &js_src, &js_out);
+    write_builtin_assets(Path::new(&manifest_dir), Path::new(&out_dir), &version);
+}
+
+/// Embed the documentation inputs that are not modules — the Markdown guides
+/// under `js/` and `runtime-builtins.d.ts` — and a digest of every embedded
+/// source, so caches derived from them are keyed by content rather than by the
+/// version string, which does not change between development builds.
+fn write_builtin_assets(manifest_dir: &Path, out_dir: &Path, version: &str) {
+    println!("cargo:rerun-if-changed=runtime-builtins.d.ts");
+    let mut files = Vec::new();
+    collect_files(&manifest_dir.join("js"), &mut files);
+    files.push(manifest_dir.join("runtime-builtins.d.ts"));
+    files.sort();
+
+    let mut digest = Fnv1a64::new();
+    digest.write(version.as_bytes());
+    let mut entries = String::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(manifest_dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let asset = ext == "md" || rel == "runtime-builtins.d.ts";
+        if !asset && !matches!(ext, "ts" | "mts" | "tsx" | "mjs") {
+            continue;
+        }
+        let bytes =
+            fs::read(path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        digest.write(&[0]);
+        digest.write(rel.as_bytes());
+        digest.write(&[0]);
+        digest.write(&bytes);
+        if asset {
+            entries.push_str(&format!(
+                "    ({rel:?}, include_str!({:?})),\n",
+                path.to_string_lossy()
+            ));
+        }
+    }
+    let generated = format!(
+        "/// Non-module documentation inputs embedded at build time: `(path, text)`.\n\
+         pub(crate) static BUILTIN_ASSETS: &[(&str, &str)] = &[\n{entries}];\n\
+         /// Content digest of every embedded builtin source and asset.\n\
+         pub(crate) const BUILTIN_DIGEST: &str = \"{:016x}\";\n",
+        digest.finish()
+    );
+    let out_path = out_dir.join("builtin_assets.rs");
+    fs::write(&out_path, generated)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+    {
+        let path = entry.expect("failed to read dir entry").path();
+        if path.is_dir() {
+            collect_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// FNV-1a, 64-bit: stable across toolchains, unlike `DefaultHasher`.
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 fn link_linux_protocol_dependencies() {

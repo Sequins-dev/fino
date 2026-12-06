@@ -58,6 +58,7 @@ fino doc show bench.Group.measure
 | Name | Value | Description |
 | --- | --- | --- |
 | `symbol` | string | Required. Symbol id or name to display. |
+| `--fino` | boolean | Show from the Fino runtime's own documentation instead of the project's. |
 
 `show` reads generated docs data, so run `fino doc build` first when source
 comments have changed.
@@ -75,9 +76,28 @@ fino doc search task parse
 | Name | Value | Description |
 | --- | --- | --- |
 | `query...` | strings | Required. Search terms. Multiple words are joined into one query. |
+| `--fino` | boolean | Search the Fino runtime's own documentation instead of the project's. |
 
 Search returns matching modules, symbols, guides, and sections from the
 generated docs database.
+
+## The runtime's own documentation
+
+`--fino` points `show` and `search` at the documentation for the `fino:*`
+modules, guides, and runtime declarations of the Fino binary you are running,
+from any directory and without a project build:
+
+```sh
+fino doc search --fino websocket
+fino doc show --fino mcpServer
+```
+
+Every binary embeds the sources that documentation is generated from, so it
+always matches the runtime in use. The first `--fino` lookup builds it, which
+takes about as long as `fino doc build` over the runtime, and stores it in
+`$XDG_CACHE_HOME/fino/docs` (or `~/.cache/fino/docs`). Later lookups from any
+project reuse it until the binary changes; the cache keeps the builds of the
+three most recently built binaries.
 
 ## test
 
