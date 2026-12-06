@@ -64,6 +64,8 @@ export function reactorPoolStats(): {
   parked: number;
   residents: number;
   ready: number;
+  /** Owners admitted ahead of `ready` because a native thread is blocked on them. */
+  urgent: number;
   waitingWorkers: number;
   workers: number;
   queuedEvents: number;

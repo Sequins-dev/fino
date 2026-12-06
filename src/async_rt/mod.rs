@@ -99,6 +99,17 @@ impl NativeWake {
             self.pipe.notify();
         }
     }
+
+    /// Notify for work a native thread is now blocked on, such as a foreign
+    /// callback awaiting its result. A scheduled owner is admitted ahead of
+    /// ordinary readiness; an unscheduled loop has only the one pipe.
+    pub fn notify_urgent(&self) {
+        if let Some(owner) = self.owner {
+            crate::scheduler_native::signal_owner_urgent(owner);
+        } else {
+            self.pipe.notify();
+        }
+    }
 }
 
 /// Store a resolver and return its slot index.

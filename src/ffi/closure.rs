@@ -135,7 +135,9 @@ unsafe extern "C" fn trampoline(
 
     // Submit to the V8 thread queue and wake the event loop.
     data.js_call_requests.lock().unwrap().push(request);
-    data.wake_write.notify();
+    // This thread blocks until the Realm answers, possibly holding locks that
+    // other Realms wait on, so the answer must not queue behind CPU-bound work.
+    data.wake_write.notify_urgent();
 
     // Block until the V8 thread fills the slot.
     let (lock, cvar) = slot.as_ref();
