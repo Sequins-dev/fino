@@ -278,6 +278,9 @@ const command = new Task({
     }
     const {
       CodeEngine,
+      archiveCodeSession,
+      deleteCodeSession,
+      renameCodeSession,
       createCodeModel,
       createCodeModelCatalog,
       createCostBudget,
@@ -311,6 +314,12 @@ const command = new Task({
         await runCodeTui({
           modelName: model.name,
           models: createCodeModelCatalog({ env, priced: budget !== undefined }),
+          sessions: {
+            list: (archived) => listCodeSessions(store, { archived }),
+            rename: (id, title) => renameCodeSession(store, id, title),
+            archive: (id, archived) => archiveCodeSession(store, id, archived),
+            delete: (id) => deleteCodeSession(store, id),
+          },
           ...(threadId !== undefined ? { threadId } : {}),
           open: (id, onSubagentEvent) =>
             CodeEngine.open({

@@ -1,5 +1,10 @@
 import { describe, it } from 'fino:test/test';
-import { SubagentPool, subagentTools, type SubagentState } from 'fino:ai/subagents';
+import {
+  SubagentPool,
+  deleteSubagentRecords,
+  subagentTools,
+  type SubagentState,
+} from 'fino:ai/subagents';
 import { loadConversationThread } from 'fino:ai/session';
 import { agent } from 'fino:ai/agent';
 import { tool, SuspendSignal, type Tool, type ToolRunContext } from 'fino:ai/tool';
@@ -348,6 +353,33 @@ describe('SubagentPool.open restore', () => {
     const again = await open(store, {}, 'thread/ab');
     t.equal(again.status().length, 0);
     t.equal((await open(store, {}, 'thread/a')).status().length, 1);
+  });
+});
+
+describe('deleteSubagentRecords', () => {
+  it('forgets one pool and returns its child threads, leaving others alone', async (t) => {
+    const store = memoryStore();
+    const parent = await open(store, { a: [reply('a')], b: [reply('b')] });
+    await parent.spawn({ task: 'a' });
+    await parent.spawn({ task: 'b' });
+    await parent.waitForSettled();
+    const other = await open(store, { c: [reply('c')] }, 'other');
+    await other.spawn({ task: 'c' });
+    await other.waitForSettled();
+
+    const threads = await deleteSubagentRecords(store, 'parent');
+    t.deepEqual(threads, ['parent:sa_1', 'parent:sa_2'], 'oldest first');
+    t.ok(await loadConversationThread(store, 'parent:sa_1'), 'threads are left to the caller');
+    const { buildAgent, built } = scripts({});
+    const reopened = await SubagentPool.open({ id: 'parent', store, buildAgent });
+    t.deepEqual(reopened.status(), [], 'a reopened pool starts empty');
+    t.deepEqual(built, [], 'nothing is re-driven');
+    t.equal((await open(store, {}, 'other')).status().length, 1, 'other pools keep their records');
+    t.deepEqual(await deleteSubagentRecords(store, 'parent'), [], 'deleting again is a no-op');
+  });
+
+  it('refuses an empty pool id', async (t) => {
+    await t.rejects(() => deleteSubagentRecords(memoryStore(), ''), /non-empty string/);
   });
 });
 

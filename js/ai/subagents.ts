@@ -325,11 +325,11 @@ export class SubagentPool {
   }
 
   #records(): AtomicStore {
-    return this.#opts.store.namespace('fino:ai/subagents:v1');
+    return recordStore(this.#opts.store);
   }
 
   #prefix(): string {
-    return `${encodeURIComponent(this.#opts.id)}/`;
+    return poolPrefix(this.#opts.id);
   }
 
   #key(id: string): string {
@@ -682,6 +682,45 @@ export class SubagentPool {
     const history = await loadConversationHistory(this.#opts.store, thread.historyRevisionId);
     return history?.render() ?? [];
   }
+}
+
+/** The records namespace shared by every pool in a store. */
+function recordStore(store: AtomicStore): AtomicStore {
+  return store.namespace('fino:ai/subagents:v1');
+}
+
+/** Key prefix of one pool's records. */
+function poolPrefix(id: string): string {
+  return `${encodeURIComponent(id)}/`;
+}
+
+/**
+ * Delete every sub-agent record of pool `id` and return the children's thread
+ * ids, oldest first, so the caller can delete those threads too.
+ *
+ * Use it when the pool's owner is being deleted. Without the records, a later
+ * `SubagentPool.open()` with the same id starts empty instead of re-driving
+ * those children. The children's conversation threads and runs are not
+ * touched. Do not call it while a pool with this id is open.
+ *
+ * ```ts no_run
+ * import { deleteSubagentRecords } from 'fino:ai/subagents';
+ * import { deleteConversationThread } from 'fino:ai/session';
+ *
+ * for (const threadId of await deleteSubagentRecords(store, 'ticket-42')) {
+ *   await deleteConversationThread(store, threadId);
+ * }
+ * ```
+ */
+export async function deleteSubagentRecords(store: AtomicStore, id: string): Promise<string[]> {
+  if (typeof id !== 'string' || id === '') {
+    throw new TypeError('subagent pool id must be a non-empty string');
+  }
+  const records = recordStore(store);
+  const entries = await records.list<SubagentRecord>({ prefix: poolPrefix(id) });
+  entries.sort((a, b) => a.value.index - b.value.index);
+  for (const entry of entries) await records.delete(entry.key);
+  return entries.map((entry) => entry.value.threadId);
 }
 
 function describeState(state: SubagentState): string {
