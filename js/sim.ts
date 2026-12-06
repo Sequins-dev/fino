@@ -10,6 +10,12 @@
  * implementations, journal copies, and Realm cleanup. Filesystem and network
  * fakes are separate adapters and are not installed implicitly.
  *
+ * Host effects stay closed even when a high-level module is inherited:
+ * inheriting `fino:file`, `fino:net/socket`, or `fino:process` admits their
+ * logic, but file, socket, terminal input, process, and OS-policy operations
+ * throw, and the guest observes no host arguments, environment, or pid.
+ * Console output remains available for diagnostics.
+ *
  * ## Example
  *
  * ```ts no_run
@@ -34,6 +40,7 @@ import { resolve } from 'fino:file/path';
 import { cwd } from 'fino:process';
 import { createSeededRandom } from 'internal:runtime/random';
 import { bindRpcFaults } from 'internal:sim/faults';
+import { SIMULATED_IO_FAMILIES } from 'internal:sim/io';
 import { CassetteReplay, SimJournal as InternalSimJournal } from 'internal:sim/journal';
 import type { Cassette, CassetteFrame, SimCall, SimCallKind } from 'internal:sim/journal';
 
@@ -348,6 +355,19 @@ function resolveEntry(entry: string): string {
   return resolve(cwd(), entry).toString();
 }
 
+// Builtins bypass the deny baseline, so an inherited high-level module would
+// otherwise bind host I/O directly. Replace every I/O family it could reach.
+function simulatedIoRules(): ImportRule[] {
+  return Object.entries(SIMULATED_IO_FAMILIES).map(([pattern, names]) => ({
+    pattern,
+    directive: {
+      type: 'source',
+      code: `export { ${names} } from 'internal:sim/io';`,
+      source_map: '',
+    },
+  }));
+}
+
 function worldRules(world: Record<string, SimProvider>): ImportRule[] {
   return Object.entries(world).map(([specifier, provider]) => ({
     pattern: specifier,
@@ -383,6 +403,7 @@ export async function simulate<Result = unknown>(
     overrides: ImportMap.deny([
       { pattern: 'internal:runtime/loop', directive: 'inherit' },
       { pattern: entry, directive: 'inherit' },
+      ...simulatedIoRules(),
       ...worldRules(options.world ?? {}),
       ...(options.overrides ?? []),
     ]),

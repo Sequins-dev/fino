@@ -835,6 +835,36 @@
       "internal:globals/webtransport": [
         "./js/globals/webtransport.ts"
       ],
+      "internal:io/cwd": [
+        "./js/internal/io/cwd.ts"
+      ],
+      "internal:io/file": [
+        "./js/internal/io/file.ts"
+      ],
+      "internal:io/platform": [
+        "./js/internal/io/platform.ts"
+      ],
+      "internal:io/process": [
+        "./js/internal/io/process.ts"
+      ],
+      "internal:io/security": [
+        "./js/internal/io/security.ts"
+      ],
+      "internal:io/socket": [
+        "./js/internal/io/socket.ts"
+      ],
+      "internal:io/spawn": [
+        "./js/internal/io/spawn.ts"
+      ],
+      "internal:io/stream": [
+        "./js/internal/io/stream.ts"
+      ],
+      "internal:io/terminal": [
+        "./js/internal/io/terminal.ts"
+      ],
+      "internal:io/watch": [
+        "./js/internal/io/watch.ts"
+      ],
       "internal:jobs/control": [
         "./js/internal/jobs/control.ts"
       ],
@@ -1209,6 +1239,9 @@
       ],
       "internal:sim/guest": [
         "./js/internal/sim/guest.ts"
+      ],
+      "internal:sim/io": [
+        "./js/internal/sim/io.ts"
       ],
       "internal:sim/journal": [
         "./js/internal/sim/journal.ts"
