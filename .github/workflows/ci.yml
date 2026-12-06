@@ -354,6 +354,7 @@ jobs:
     timeout-minutes: 15
     needs: macos-build
     env:
+      FINO_TRACE_READINESS: "1"
       FINO_REQUIRE_H2: "1"
       FINO_REQUIRE_H3: "1"
       FINO_REQUIRE_TLS: "1"
