@@ -1,12 +1,14 @@
 /**
- * internal:security/sandbox/frame — length-prefixed JSON frames over a blocking
- * Unix socket.
+ * internal:security/sandbox/frame — length-prefixed JSON frames between the
+ * sandbox launcher and its parent.
  *
  * The parent and launcher exchange policy, report, and error frames across the
  * inherited socketpair. Each frame is a 4-byte little-endian length followed by
- * that many bytes of UTF-8 JSON. Reads and writes are blocking libc loops: the
- * launcher runs off the event loop, and the parent only exchanges a couple of
- * small frames per spawn, so blocking here is intentional and bounded.
+ * that many bytes of UTF-8 JSON. The launcher runs before any event loop, so
+ * its side uses the blocking libc loops `readFrame()` and `writeFrame()`. The
+ * parent must never block its Realm's reactor thread while the launcher starts
+ * up, so it writes an `encodeFrame()` buffer through the runtime loop and
+ * decodes replies with `FrameDecoder` as bytes arrive.
  *
  * This wire format is the handshake channel between the two ends of a sandbox
  * spawn. The parent sends the resolved policy as one frame; the freshly-forked
@@ -14,10 +16,8 @@
  * frame on success or an `error` frame if a stage failed. A clean EOF (the peer
  * closing its socket) is a first-class signal, not an error: it means the
  * launcher reached `execve` and the inherited fd was closed by exec, so
- * `readFrame` returns `null` rather than throwing. This is why the two entry
- * points here deal in blocking libc `read`/`write` directly instead of going
- * through the event loop — the launcher has no loop yet, and the parent only
- * trades a handful of tiny frames per spawn.
+ * `readFrame` returns `null` and `FrameDecoder.finish()` accepts it rather
+ * than throwing.
  *
  * Use this module only from the sandbox launcher/parent pair; it is not a
  * general-purpose IPC layer. There is no framing for partial JSON, no
@@ -28,16 +28,10 @@
  * ```ts no_run
  *   import { writeFrame, readFrame } from 'internal:security/sandbox/frame';
  *
- *   // Parent side: hand the resolved policy to the launcher, then wait for
- *   // its acknowledgement.
- *   writeFrame(parentSock, { type: 'policy', rlimits: [], landlock: null });
- *
- *   const reply = readFrame(parentSock);
- *   if (reply === null) {
- *     // Launcher execve'd without a report — the child is now running.
- *   } else if ((reply as { type: string }).type === 'error') {
- *     throw new Error('sandbox setup failed');
- *   }
+ *   // Launcher side: read the parent's policy, install it, then report.
+ *   const policy = readFrame(launcherSock);
+ *   if (policy === null) throw new Error('parent closed before sending a policy');
+ *   writeFrame(launcherSock, { type: 'report', installed: [] });
  * ```
  *
  * @internal
@@ -193,12 +187,71 @@ export function writeFrame(fd: number, value: unknown): void {
 export function readFrame(fd: number): unknown | null {
   const header = readExactly(fd, 4);
   if (header === null) return null;
-  const length = new DataView(header.buffer, header.byteOffset, 4).getUint32(0, true);
-  if (length > MAX_SANDBOX_FRAME_BYTES) {
-    throw new RangeError(`Sandbox frame payload exceeds ${MAX_SANDBOX_FRAME_BYTES} bytes`);
-  }
+  const length = payloadLength(header, 0);
   if (length === 0) return {};
   const payload = readExactly(fd, length);
   if (payload === null) throw new Error('sandbox frame header without body');
   return JSON.parse(new TextDecoder().decode(payload));
+}
+/** The payload length a frame header at `offset` declares, refusing oversized frames. */
+function payloadLength(bytes: Uint8Array, offset: number): number {
+  const length = new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, true);
+  if (length > MAX_SANDBOX_FRAME_BYTES) {
+    throw new RangeError(`Sandbox frame payload exceeds ${MAX_SANDBOX_FRAME_BYTES} bytes`);
+  }
+  return length;
+}
+/**
+ * Incremental decoder for the frames {@link readFrame} reads, for a parent
+ * that receives the launcher's bytes from the event loop in arbitrary chunks
+ * instead of blocking on the socket.
+ *
+ * `push()` appends received bytes and `next()` returns the next complete
+ * frame, parsed exactly as {@link readFrame} would, or `undefined` until one
+ * has fully arrived. An oversized declared length throws as soon as its header
+ * is complete. At end of input, `finish()` distinguishes a clean EOF between
+ * frames from one that cut a frame short.
+ *
+ * ```ts no_run
+ * import { FrameDecoder } from 'internal:security/sandbox/frame';
+ *
+ * const decoder = new FrameDecoder();
+ * decoder.push(chunk);
+ * const frame = decoder.next();
+ * ```
+ *
+ * @internal
+ */
+export class FrameDecoder {
+  #buffer = new Uint8Array(0);
+  /** Append received bytes. */
+  push(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    if (this.#buffer.byteLength === 0) {
+      this.#buffer = chunk.slice();
+      return;
+    }
+    const joined = new Uint8Array(this.#buffer.byteLength + chunk.byteLength);
+    joined.set(this.#buffer);
+    joined.set(chunk, this.#buffer.byteLength);
+    this.#buffer = joined;
+  }
+  /** The next complete frame, or `undefined` while one is still arriving. */
+  next(): unknown | undefined {
+    if (this.#buffer.byteLength < 4) return undefined;
+    const length = payloadLength(this.#buffer, 0);
+    if (this.#buffer.byteLength < 4 + length) return undefined;
+    const payload = this.#buffer.subarray(4, 4 + length);
+    this.#buffer = this.#buffer.slice(4 + length);
+    return length === 0 ? {} : JSON.parse(new TextDecoder().decode(payload));
+  }
+  /** Account for end of input: throws when it cut a frame short. */
+  finish(): void {
+    if (this.#buffer.byteLength === 0) return;
+    throw new Error(
+      this.#buffer.byteLength < 4
+        ? 'sandbox frame truncated by peer'
+        : 'sandbox frame header without body',
+    );
+  }
 }

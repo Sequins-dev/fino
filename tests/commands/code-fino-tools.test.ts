@@ -116,7 +116,9 @@ describe('fino code Fino tools', () => {
     t.ok(unattended.every((tool) => !tool.requiresApproval));
   });
 
-  it('lints, formats, and tests the project in the sandbox', async (t) => {
+  // Each sandboxed tool call boots the runtime twice (launcher, then command),
+  // so each tool gets its own test and timeout budget.
+  it('lints the project in the sandbox', async (t) => {
     await using p = await project();
     const tools = createFinoTools({ cwd: p.root, finoPath: execPath, readOnly: false });
     if (!strictAvailable()) {
@@ -127,7 +129,12 @@ describe('fino code Fino tools', () => {
     const lint = await call(tools, 'fino_lint', {});
     t.equal(lint.isError, undefined, lint.content);
     t.match(lint.content, /2 files checked/);
+  });
 
+  it('tests the project in the sandbox', { timeout: 120_000 }, async (t) => {
+    await using p = await project();
+    const tools = createFinoTools({ cwd: p.root, finoPath: execPath, readOnly: false });
+    if (!strictAvailable()) return;
     const passing = await call(tools, 'fino_test', { patterns: ['tests'] });
     t.equal(passing.isError, undefined, passing.content);
     t.match(passing.content, /ok 1 - adds/);
@@ -140,7 +147,12 @@ describe('fino code Fino tools', () => {
     t.ok(!/not ok 1 - adds/.test(filtered.content), 'filter reaches the runner');
     const none = await call(tools, 'fino_test', { patterns: [] });
     t.deepEqual(none, { content: 'patterns must name at least one test file', isError: true });
+  });
 
+  it('formats the project in the sandbox', async (t) => {
+    await using p = await project();
+    const tools = createFinoTools({ cwd: p.root, finoPath: execPath, readOnly: false });
+    if (!strictAvailable()) return;
     await p.write('messy.ts', 'export const x   =  1\n');
     const check = await call(tools, 'fino_fmt', { paths: ['messy.ts'], check: true });
     t.equal(check.isError, true, check.content);

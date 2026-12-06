@@ -132,7 +132,7 @@
   "js/internal/security/sandbox/rlimit.ts": 1,
   "js/internal/security/sandbox/seatbelt.ts": 2,
   "js/internal/security/sandbox/seccomp.ts": 8,
-  "js/internal/security/sandbox/spawn.ts": 9,
+  "js/internal/security/sandbox/spawn.ts": 5,
   "js/internal/sim/file.ts": 1,
   "js/internal/stream.ts": 1,
   "js/internal/test-worker.ts": 5,
