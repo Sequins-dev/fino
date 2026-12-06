@@ -43,7 +43,7 @@
  * @internal
  */
 import type { AgentEvent } from 'fino:ai/runtime';
-import type { ContentPart, ModelMessage } from 'fino:ai/model';
+import type { ModelMessage } from 'fino:ai/model';
 import { batch, createSignal, h, type VNode } from 'fino:ui';
 import {
   Badge,
@@ -58,6 +58,7 @@ import {
   type ToneVariant,
 } from 'fino:ui/components';
 import { styles } from 'fino:ui/components/theme';
+import { contentText, transcriptEntries } from 'internal:commands/code/transcript';
 import { renderInline, type InlineApp } from 'fino:tty/inline';
 import type { TuiEvent } from 'fino:tty/tui';
 import type {
@@ -124,19 +125,6 @@ export function summarizeArgs(args: unknown): string {
   return clipLine(JSON.stringify(args), SUMMARY_CHARS);
 }
 
-/** Plain text of a tool result or message content. */
-export function contentText(content: string | ContentPart[]): string {
-  if (typeof content === 'string') return content;
-  return content
-    .map((part) => {
-      if (part.type === 'text') return part.text;
-      if (part.type === 'tool_result') return contentText(part.content);
-      return '';
-    })
-    .filter((text) => text.length > 0)
-    .join('\n');
-}
-
 /** One-line preview of a tool result, noting how many lines it had. */
 export function previewResult(result: string): string {
   const trimmed = result.trim();
@@ -181,27 +169,20 @@ function noteBlock(text: string, tone: keyof typeof styles = 'muted'): VNode {
 
 /** Transcript blocks replaying a stored conversation. */
 export function historyBlocks(messages: readonly ModelMessage[]): VNode[] {
-  const blocks: VNode[] = [];
-  for (const message of messages) {
-    if (message.role === 'system') continue;
-    if (typeof message.content === 'string') {
-      if (message.content.trim() === '') continue;
-      blocks.push(
-        message.role === 'user' ? userBlock(message.content) : assistantBlock(message.content),
-      );
-      continue;
+  return transcriptEntries(messages).map((entry) => {
+    switch (entry.kind) {
+      case 'user':
+        return userBlock(entry.text);
+      case 'assistant':
+        return assistantBlock(entry.text);
+      case 'tool_call':
+        return toolBlock(entry.name, entry.args);
+      case 'tool_result':
+        return resultBlock(entry.text, entry.isError);
+      case 'media':
+        return noteBlock(`${entry.role} attached ${entry.type} (${entry.mediaType})`);
     }
-    for (const part of message.content) {
-      if (part.type === 'text' && part.text.trim() !== '') {
-        blocks.push(message.role === 'user' ? userBlock(part.text) : assistantBlock(part.text));
-      } else if (part.type === 'tool_use') {
-        blocks.push(toolBlock(part.name, part.args));
-      } else if (part.type === 'tool_result') {
-        blocks.push(resultBlock(contentText(part.content), part.isError === true));
-      }
-    }
-  }
-  return blocks;
+  });
 }
 
 /** The last `rows` lines of `text`. */

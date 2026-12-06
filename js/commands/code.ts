@@ -9,7 +9,8 @@
  *
  * Conversations persist in `.fino/code/sessions.db` under the project root.
  * `--continue` resumes the most recent session, `--thread <id>` a specific
- * one, and `fino code sessions` lists them. Continuing first finishes
+ * one, `fino code sessions` lists them, and `fino code sessions show [id]`
+ * prints one as a Markdown (or `--json`) transcript. Continuing first finishes
  * anything the previous process left behind: a run interrupted mid-step, a
  * pending approval, or sub-agents still awaiting review.
  *
@@ -39,6 +40,7 @@
  * fino code "why does the h2 test time out?"
  * fino code --auto --continue "apply the fix and run the tests"
  * fino code sessions
+ * fino code sessions show
  * ```
  */
 import { join } from '../file/path.ts';
@@ -104,6 +106,78 @@ function summarizeCall(name: string, args: unknown): string {
   return `${name} ${json.length > 200 ? `${json.slice(0, 199)}…` : json}`;
 }
 
+async function storeExists(root: string): Promise<boolean> {
+  return new DiskFileSystem()
+    .stat(storePath(root))
+    .then(() => true)
+    .catch(() => false);
+}
+
+const showCommand = new Task({
+  name: 'show',
+  description: 'Print the transcript of a fino code session',
+  outputMode: 'both',
+  run: async function runSessionsShowCommand(raw: unknown, ctx) {
+    const input = (raw ?? {}) as { id?: string };
+    const root = await projectRoot(ctx);
+    if (!(await storeExists(root))) throw new Error('fino code: no sessions yet');
+    const { isCodeThread, listCodeSessions, listSubagentThreads, loadCodeHistory } =
+      await import('internal:commands/code/engine');
+    const { renderTranscript, transcriptEntries } =
+      await import('internal:commands/code/transcript');
+    const { loadThreadSummary } = await import('fino:ai/threads');
+    const store = await sqliteStore({ path: storePath(root) });
+    try {
+      const id = input.id ?? (await listCodeSessions(store))[0]?.thread.threadId;
+      if (id === undefined) throw new Error('fino code: no sessions yet');
+      const summary = isCodeThread(id) ? await loadThreadSummary(store, id) : null;
+      if (summary === null) throw new Error(`fino code: no session ${id}`);
+      const entries = transcriptEntries(await loadCodeHistory(store, id));
+      const subagents = await Promise.all(
+        (await listSubagentThreads(store, id)).map(async (threadId) => ({
+          id: threadId.slice(id.length + 1),
+          entries: transcriptEntries(await loadCodeHistory(store, threadId)),
+        })),
+      );
+      const title = summary.info.title ?? '';
+      const updatedAt = new Date(summary.thread.updatedAt).toISOString();
+      if (ctx.writer.mode === 'json') {
+        return emitJson(ctx, {
+          command: 'code sessions show',
+          ok: true,
+          id,
+          title,
+          updatedAt,
+          // Stored history is plain JSON; `args` is only typed as unknown.
+          entries: entries as unknown as TaskJsonValue,
+          subagents: subagents as unknown as TaskJsonValue,
+        });
+      }
+      const sections = [
+        `# ${title === '' ? id : title}`,
+        `Session ${id} · updated ${updatedAt.slice(0, 16).replace('T', ' ')}`,
+        entries.length > 0 ? renderTranscript(entries) : '_No messages yet._',
+      ];
+      for (const child of subagents) {
+        sections.push(`## Sub-agent ${child.id}`, renderTranscript(child.entries));
+      }
+      return `${sections.join('\n\n')}\n`;
+    } finally {
+      await store.close();
+    }
+  },
+  cli: {
+    usage: 'fino code sessions show [id]',
+    positionals: [
+      {
+        name: 'id',
+        type: 'string',
+        description: 'Session id (default: the most recent session)',
+      },
+    ],
+  },
+});
+
 const sessionsCommand = new Task({
   name: 'sessions',
   description: 'List fino code sessions in this project',
@@ -112,11 +186,7 @@ const sessionsCommand = new Task({
     const input = (raw ?? {}) as { archived?: boolean };
     const { listCodeSessions } = await import('internal:commands/code/engine');
     const root = await projectRoot(ctx);
-    const exists = await new DiskFileSystem()
-      .stat(storePath(root))
-      .then(() => true)
-      .catch(() => false);
-    if (!exists) {
+    if (!(await storeExists(root))) {
       return ctx.writer.mode === 'json'
         ? emitJson(ctx, { command: 'code sessions', ok: true, sessions: [] })
         : 'No sessions yet.';
@@ -140,7 +210,7 @@ const sessionsCommand = new Task({
         (s) =>
           `${s.id}  ${s.updatedAt.slice(0, 16).replace('T', ' ')}  ${s.attention.padEnd(7)}  ${s.title}`,
       );
-      return `${lines.join('\n')}\n\nContinue one with: fino code --thread <id> "<prompt>"`;
+      return `${lines.join('\n')}\n\nContinue one with: fino code --thread <id> "<prompt>"\nRead one with: fino code sessions show <id>`;
     } finally {
       await store.close();
     }
@@ -151,6 +221,7 @@ const sessionsCommand = new Task({
       { flags: '--archived', type: 'boolean', description: 'List archived sessions instead' },
     ],
   },
+  children: [showCommand],
 });
 
 async function settleApprovals(

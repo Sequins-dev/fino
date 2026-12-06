@@ -562,6 +562,9 @@
       "internal:commands/code/prompt": [
         "./js/internal/commands/code/prompt.ts"
       ],
+      "internal:commands/code/transcript": [
+        "./js/internal/commands/code/transcript.ts"
+      ],
       "internal:commands/code/tui": [
         "./js/internal/commands/code/tui.ts"
       ],
