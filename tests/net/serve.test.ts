@@ -5,7 +5,7 @@
  * concurrently. Ports are in the 19900–19920 range.
  */
 import { describe, it } from 'fino:test/test';
-import { serve, serveHttp } from 'fino:net/http/server';
+import { serve, serveHttp, type HttpRequestHandler } from 'fino:net/http/server';
 import { Socket } from 'fino:net/socket';
 import * as loop from 'internal:runtime/loop';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
@@ -651,6 +651,43 @@ describe('Connection management', { exclusive: true }, () => {
     const response = await roundtrip(port, raw);
     t.ok(response.includes('connection: close'), 'connection: close injected');
     await server.close();
+  });
+  it('frames bodiless keep-alive responses with Content-Length: 0 except where no body is allowed', async (t) => {
+    // The global Response and the server's Response are the same class at runtime.
+    const handler = (req: Request): Response => {
+      const path = new URL(req.url).pathname;
+      if (path === '/accepted') return new Response(null, { status: 202 });
+      if (path === '/empty') return new Response(null, { status: 204 });
+      if (path === '/unchanged') return new Response(null, { status: 304 });
+      return new Response('done');
+    };
+    const server = serveHttp({ port: 0 }, handler as unknown as HttpRequestHandler);
+    try {
+      await server.ready;
+      const host = `Host: localhost:${server.port}\r\n`;
+      const received = await roundtrip(
+        server.port,
+        `POST /accepted HTTP/1.1\r\n${host}Content-Length: 0\r\n\r\n` +
+          `GET /empty HTTP/1.1\r\n${host}\r\n` +
+          `GET /unchanged HTTP/1.1\r\n${host}\r\n` +
+          `HEAD /accepted HTTP/1.1\r\n${host}\r\n` +
+          `GET /done HTTP/1.1\r\n${host}Connection: close\r\n\r\n`,
+      );
+      const heads = received
+        .split(/(?=HTTP\/1\.1 )/)
+        .map((response) => response.toLowerCase().split('\r\n\r\n')[0]!);
+      t.equal(heads.length, 5, received);
+      t.ok(
+        heads[0]!.startsWith('http/1.1 202') && heads[0]!.includes('content-length: 0'),
+        heads[0],
+      );
+      t.notOk(heads[1]!.includes('content-length'), '204 carries no Content-Length');
+      t.notOk(heads[2]!.includes('content-length'), '304 carries no Content-Length');
+      t.notOk(heads[3]!.includes('content-length'), 'HEAD is not told its body is empty');
+      t.ok(received.endsWith('done'), 'the next response on the connection is intact');
+    } finally {
+      await server.close();
+    }
   });
   it('keep-alive — two requests on same connection', async (t) => {
     let count = 0;

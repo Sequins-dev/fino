@@ -1,11 +1,12 @@
 /**
- * fino:commands/mcp — serve the workspace tools to an MCP client over stdio.
+ * fino:commands/mcp — serve the workspace tools to an MCP client.
  *
  * `fino mcp` lets an MCP-compatible client — an editor, a desktop assistant,
  * another agent — use `fino:ai/tools` against one directory. It is a thin
- * binding: `createWorkspaceTools()` mounted on `mcpServer()` and served over
- * this process's stdin and stdout with `streamTransport()`. There is no
- * second server implementation behind it.
+ * binding: `createWorkspaceTools()` mounted on `mcpServer()` and served either
+ * over this process's stdin and stdout with `streamTransport()`, or with
+ * `--http` as a Streamable HTTP endpoint from `httpHandler()`. There is no
+ * second server implementation behind either.
  *
  * ## Boundaries
  *
@@ -19,22 +20,35 @@
  * - Tools run without fino's own approval step. MCP clients confirm tool
  *   calls themselves, and a client has no way to answer a fino approval
  *   suspension.
+ * - Over HTTP every request must carry `Authorization: Bearer <token>`, where
+ *   the token is `FINO_MCP_TOKEN` or, when that is unset, a random token
+ *   printed at startup. Requests from a browser origin other than the
+ *   endpoint's own are refused, and the server binds `127.0.0.1` unless
+ *   `--host` says otherwise.
  *
- * stdout carries protocol traffic only. The command exits when the client
- * closes stdin or the process is interrupted.
+ * Over stdio, stdout carries protocol traffic only and the command exits when
+ * the client closes stdin or the process is interrupted. Over HTTP, stdout
+ * reports the endpoint and the command serves until interrupted.
  *
  * ```sh
  * fino mcp --root ~/src/project
  * fino mcp --read-only
+ * fino mcp --http --port 3090
  * ```
  */
 import { resolve } from '../file/path.ts';
 import { DiskFileSystem } from 'fino:file';
-import { cwd, stdin, stdout } from '../process.ts';
+import { cwd, env, stdin, stdout } from '../process.ts';
 import { Task } from '../task.ts';
 import { createWorkspaceTools } from 'fino:ai/tools';
-import { mcpServer, streamTransport } from 'fino:ai/mcp';
+import { mcpServer, streamTransport, type MCPServer } from 'fino:ai/mcp';
+import { serveHttp, type HttpRequestHandler } from 'fino:net/http/server';
+import { randomToken } from 'fino:security/random';
+import { timingSafeEqualString } from '../internal/security/encoding.ts';
 import { version } from 'internal:process';
+
+const HTTP_PATH = '/mcp';
+const DEFAULT_PORT = 3090;
 
 async function waitForAbort(signal: AbortSignal): Promise<void> {
   if (signal.aborted) return;
@@ -43,15 +57,66 @@ async function waitForAbort(signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Serve the workspace tool set over MCP stdio until the client disconnects. */
+/** Whether `header` is exactly `Bearer <token>`, compared without early exit. */
+function hasBearer(header: string | null, token: string): boolean {
+  const match = header === null ? null : /^Bearer\s+(\S+)\s*$/i.exec(header);
+  return match !== null && timingSafeEqualString(match[1]!, token);
+}
+
+/** Route `path` to the server's Streamable HTTP handler behind a bearer check. */
+function authorizedEndpoint(
+  server: MCPServer,
+  path: string,
+  token: string,
+): (request: Request) => Promise<Response> {
+  const handler = server.httpHandler();
+  return async (request) => {
+    if (new URL(request.url).pathname !== path) return new Response('Not found', { status: 404 });
+    if (!hasBearer(request.headers.get('authorization'), token)) {
+      return new Response('Unauthorized', {
+        status: 401,
+        headers: { 'www-authenticate': 'Bearer' },
+      });
+    }
+    return handler(request);
+  };
+}
+
+function httpPort(value: unknown): number {
+  if (value === undefined) return DEFAULT_PORT;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 65535)
+    throw new TypeError('fino mcp: --port must be an integer from 0 to 65535');
+  return value;
+}
+
+function httpHost(value: unknown): string {
+  if (value === undefined) return '127.0.0.1';
+  if (typeof value !== 'string' || value.length === 0)
+    throw new TypeError('fino mcp: --host must be a nonempty address');
+  return value;
+}
+
+/** Serve the workspace tool set over MCP until the client disconnects or the command stops. */
 const command = new Task({
   name: 'mcp',
-  description: 'Serve the workspace tools to an MCP client over stdio',
+  description: 'Serve the workspace tools to an MCP client over stdio or HTTP',
   outputMode: 'text',
   run: async function runMcpCommand(
-    input: { root?: unknown; readOnly?: unknown; noShell?: unknown },
+    input: {
+      root?: unknown;
+      readOnly?: unknown;
+      noShell?: unknown;
+      http?: unknown;
+      port?: unknown;
+      host?: unknown;
+    },
     ctx,
   ) {
+    const http = input.http === true;
+    if (!http && (input.port !== undefined || input.host !== undefined))
+      throw new TypeError('fino mcp: --port and --host require --http');
+    const port = http ? httpPort(input.port) : 0;
+    const host = http ? httpHost(input.host) : '';
     const root = resolve(ctx.cwd ?? cwd(), input.root === undefined ? '.' : String(input.root));
     if (typeof input.root === 'string' && input.root.length === 0)
       throw new TypeError('fino mcp: --root must be a nonempty path');
@@ -65,10 +130,32 @@ const command = new Task({
       ...(input.noShell === true ? { shell: false as const } : {}),
     });
     const server = mcpServer({ name: 'fino', version, tools });
-    const transport = streamTransport({ input: stdin(), output: stdout(), close: 'input' });
-    const served = server.serve(transport);
-    await Promise.race([served, waitForAbort(ctx.signal)]);
-    if (ctx.signal.aborted) await transport.close();
+    if (!http) {
+      const transport = streamTransport({ input: stdin(), output: stdout(), close: 'input' });
+      const served = server.serve(transport);
+      await Promise.race([served, waitForAbort(ctx.signal)]);
+      if (ctx.signal.aborted) await transport.close();
+      return;
+    }
+    const configured = env.FINO_MCP_TOKEN;
+    const token = configured === undefined || configured === '' ? randomToken() : configured;
+    // The global Request/Response and the server's are the same classes at runtime.
+    const endpoint = authorizedEndpoint(server, HTTP_PATH, token) as unknown as HttpRequestHandler;
+    const listener = serveHttp({ port, hostname: host }, endpoint);
+    try {
+      await listener.ready;
+      const shown = host.includes(':') ? `[${host}]` : host;
+      const url = `http://${shown}:${listener.port}${HTTP_PATH}`;
+      const generated = configured === undefined || configured === '';
+      if (ctx.writer.mode === 'text') {
+        await ctx.writer.writeText(
+          `fino mcp serving on ${url}\n${generated ? `token: ${token}\n` : ''}`,
+        );
+      }
+      await waitForAbort(ctx.signal);
+    } finally {
+      await listener.close();
+    }
   },
   cli: {
     options: [
@@ -88,6 +175,21 @@ const command = new Task({
         name: 'noShell',
         type: 'boolean',
         description: 'Omit the sandboxed shell tool',
+      },
+      {
+        flags: '--http',
+        type: 'boolean',
+        description: 'Serve Streamable HTTP instead of stdio',
+      },
+      {
+        flags: '--port',
+        type: 'number',
+        description: `Port for --http, 0 for any free port (default ${DEFAULT_PORT})`,
+      },
+      {
+        flags: '--host',
+        type: 'string',
+        description: 'Address for --http to bind (default 127.0.0.1)',
       },
     ],
   },

@@ -1172,7 +1172,11 @@ async function _singleFetch(
   );
   let lookupResult;
   try {
-    lookupResult = await _raceConnectDeadline(signal, lookup(hostname), connectDeadline);
+    lookupResult = await _raceConnectDeadline(
+      signal,
+      lookup(_urlHostname(parsed)),
+      connectDeadline,
+    );
   } catch (error) {
     topic(otelRuntimeTopic('dns', 'lookup', 'error')).publish(
       otelRuntimeEvent('dns', 'lookup', 'error', {

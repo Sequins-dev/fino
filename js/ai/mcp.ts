@@ -1892,7 +1892,7 @@ export class MCPServer {
     const inner: ServeServer = serveHttp(
       {
         port: opts.port,
-        ...(opts.host ? { host: opts.host } : {}),
+        ...(opts.host ? { hostname: opts.host } : {}),
       },
       async (request) => {
         const url = new URL(request.url);

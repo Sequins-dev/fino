@@ -849,7 +849,7 @@ export class JsonRpcServer {
     const inner: ServeServer = serveHttp(
       {
         port: opts.port,
-        ...(opts.host ? { host: opts.host } : {}),
+        ...(opts.host ? { hostname: opts.host } : {}),
       },
       async (req) => {
         const url = new URL(req.url);

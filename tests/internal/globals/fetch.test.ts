@@ -6,7 +6,7 @@
  * ports that are still being released by the OS.
  */
 import { describe, it } from 'fino:test/test';
-import { serveHttp } from 'fino:net/http/server';
+import { serveHttp, type HttpRequestHandler } from 'fino:net/http/server';
 import { compress, brotliAvailable } from 'fino:compress';
 type Server = ReturnType<typeof serve>;
 type Handler = (req: Request) => Response | Promise<Response>;
@@ -152,6 +152,21 @@ describe('Basic GET / POST', () => {
         t.equal(await res.text(), 'hello world', 'body text');
       },
     );
+  });
+  it('connects to a bracketed IPv6 literal and sends it as the Host', async (t) => {
+    // The global Response and the server's Response are the same class at runtime.
+    const echoHost = (req: Request): Response => new Response(req.headers.get('host'));
+    const server = serveHttp(
+      { port: 0, hostname: '::1' },
+      echoHost as unknown as HttpRequestHandler,
+    );
+    try {
+      await server.ready;
+      const res = await fetch(`http://[::1]:${server.port}/`);
+      t.equal(await res.text(), `[::1]:${server.port}`);
+    } finally {
+      await server.close();
+    }
   });
   it('response.url is set to the request URL', async (t) => {
     await withServer(
