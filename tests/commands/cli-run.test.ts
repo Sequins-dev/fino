@@ -1,7 +1,7 @@
 /** CLI root, run, watch, and REPL dispatch integration tests. */
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
-import { env, execPath, Process } from 'fino:process';
+import { env, execPath, os, Process } from 'fino:process';
 import * as loop from 'internal:runtime/loop';
 import {
   decodeUtf8,
@@ -14,6 +14,17 @@ import {
 } from './cli-test-helpers.ts';
 
 describe('CLI commands: run', () => {
+  it(
+    'survives a pending Linux sample after profiler teardown',
+    { skip: os !== 'linux' },
+    async (t) => {
+      const { result, stdout, stderr } = await runCli([
+        'tests/fixtures/profiler-pending-signal.ts',
+      ]);
+      t.equal(result.code, 0, `status=${JSON.stringify(result)}; stderr=${stderr}`);
+      t.ok(stdout.includes('survived pending profiler signal'));
+    },
+  );
   it('prints the embedded runtime version', async (t) => {
     const { stdout, stderr, result } = await runCli(['--version']);
     const cargoToml = new TextDecoder().decode(await new DiskFileSystem().readFile('Cargo.toml'));
