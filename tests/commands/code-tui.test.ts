@@ -195,6 +195,9 @@ describe('fino code interactive interface', () => {
     try {
       await type(pty, 'take your time');
       await pty.waitFor((term) => /esc to interrupt/.test(screen(term)), STARTUP);
+      // Interrupt only once the request holds the scripted answer; an earlier Esc
+      // aborts before sending, leaving that answer for the next turn.
+      await pty.waitFor(() => server.requests.length === 1, STARTUP);
       await pty.sendKey('escape');
       await pty.waitFor((term) => screen(term).includes('Interrupted.'), STARTUP);
       slow.release();
@@ -311,12 +314,15 @@ describe('fino code interactive interface', () => {
       t.notOk(/type to filter|filter: coder/.test(screen(pty.term)), 'the list closes');
       await type(pty, 'hello');
       await pty.waitFor((term) => screen(term).includes('Answered by beta.'), STARTUP);
+      // The answer can render before the turn ends; commands such as /new need it over.
+      await idle(pty);
       t.equal(server.requests[0]!.model, 'beta-coder', 'the turn used the chosen model');
 
       await type(pty, '/model direct-id');
       await pty.waitFor((term) => /Model: direct-id/.test(screen(term)), STARTUP);
       await type(pty, 'again');
       await pty.waitFor((term) => screen(term).includes('Answered by direct.'), STARTUP);
+      await idle(pty);
       t.equal(server.requests[1]!.model, 'direct-id');
       t.match(
         transcript(server.requests[1]!),
