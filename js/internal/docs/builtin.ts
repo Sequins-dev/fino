@@ -21,8 +21,7 @@ import {
 } from 'internal:loader-hooks';
 import { version } from 'internal:process';
 import { makeTree } from '../file/tree.ts';
-import { userCacheDir } from '../user-cache.ts';
-import { ensureDocsBuild, pruneDocsBuilds, type DocsBuild } from './cache.ts';
+import { defaultDocsCacheRoot, ensureDocsBuild, pruneDocsBuilds, type DocsBuild } from './cache.ts';
 
 const fs = new DiskFileSystem();
 const encoder = new TextEncoder();
@@ -76,11 +75,6 @@ export interface BuiltinDocsOptions {
   cacheRoot?: string;
   /** Aborts a build in progress. */
   signal?: AbortSignal;
-}
-
-/** The default cache root for generated documentation. */
-export function defaultDocsCacheRoot(): string {
-  return `${userCacheDir() ?? '/tmp/fino'}/docs`;
 }
 
 /** How many of the runtime's documentation builds, the current one included, the cache keeps. */

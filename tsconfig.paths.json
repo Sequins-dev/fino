@@ -715,6 +715,9 @@
       "internal:docs/cache": [
         "./js/internal/docs/cache.ts"
       ],
+      "internal:docs/packages": [
+        "./js/internal/docs/packages.ts"
+      ],
       "internal:duration": [
         "./js/internal/duration.ts"
       ],

@@ -10,6 +10,7 @@ type WorkflowStep = {
   if?: string;
   env?: WorkflowEnvironment;
   with?: Record<string, string | number>;
+  'timeout-minutes'?: number;
 };
 type WorkflowJob = {
   needs?: string | string[];
@@ -70,11 +71,16 @@ describe('CI workflow', () => {
     );
   });
 
-  it('caps every full-suite test job at 15 minutes', async (t) => {
+  it('caps every full-suite test run about 50% above its expected time', async (t) => {
     const workflow = await readWorkflow();
-
-    for (const name of ['linux-tests', 'macos-tests']) {
-      t.equal(jobDefinition(workflow, name)['timeout-minutes'], 15);
+    // Suite step limit and job limit (the step plus setup) per platform. The
+    // macOS runner takes about 10 minutes and Linux about 7.
+    const limits = { 'linux-tests': [10, 15], 'macos-tests': [15, 20] } as const;
+    for (const [name, [step, job]] of Object.entries(limits)) {
+      const definition = jobDefinition(workflow, name);
+      t.equal(definition['timeout-minutes'], job, `${name} job limit`);
+      const suite = definition.steps?.find((entry) => entry.name === 'Run full test suite');
+      t.equal(suite?.['timeout-minutes'], step, `${name} suite step limit`);
     }
   });
 
