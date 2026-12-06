@@ -366,6 +366,19 @@ describe('fino code interactive interface', () => {
       screen(term)
         .split('\n')
         .some((line) => line.includes(label) && line.includes(' · code-'));
+    // Rows are ordered by last update, which a just-finished turn may not have
+    // persisted yet, so select rows by label rather than by relative position.
+    const sessionRows = () => footer().filter((line) => line.includes(' · code-'));
+    const selectedRow = () => sessionRows().find((line) => line.includes('▸')) ?? '';
+    const select = async (label: string) => {
+      await pty.sendKey('home');
+      await pty.waitFor(() => selectedRow() !== '' && selectedRow() === sessionRows()[0], STARTUP);
+      while (!selectedRow().includes(label)) {
+        const before = selectedRow();
+        await pty.sendKey('down');
+        await pty.waitFor(() => selectedRow() !== before, STARTUP);
+      }
+    };
     try {
       await type(pty, 'alpha topic');
       await pty.waitFor((term) => screen(term).includes('Answer about alpha.'), STARTUP);
@@ -382,7 +395,7 @@ describe('fino code interactive interface', () => {
       t.match(row('alpha topic'), /idle · just now · code-/);
       await pty.send('d');
       await pty.waitFor((term) => /This is the open session/.test(screen(term)), STARTUP);
-      await pty.sendKey('down');
+      await select('alpha topic');
       await pty.sendKey('enter');
       await pty.waitFor((term) => /Switched to session/.test(screen(term)), STARTUP);
       await idle(pty);
@@ -396,7 +409,7 @@ describe('fino code interactive interface', () => {
 
       await type(pty, '/sessions');
       await pty.waitFor(listed('beta topic'), STARTUP);
-      await pty.sendKey('down');
+      await select('beta topic');
       await pty.send('r');
       await pty.waitFor((term) => /title › beta topic/.test(screen(term)), STARTUP);
       for (let i = 0; i < 'beta topic'.length; i++) await pty.sendKey('backspace');
@@ -405,7 +418,7 @@ describe('fino code interactive interface', () => {
 
       await type(pty, '/sessions');
       await pty.waitFor(listed('Renamed beta'), STARTUP);
-      await pty.sendKey('down');
+      await select('Renamed beta');
       await pty.send('a');
       await pty.waitFor((term) => /Archived/.test(screen(term)), STARTUP);
       const archived = footer();
