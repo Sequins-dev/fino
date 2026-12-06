@@ -801,6 +801,18 @@ export function commandTool<Args extends object>(opts: CommandToolOptions<Args>)
       }, timeoutMs);
       ctx.signal.addEventListener('abort', stop, { once: true });
       try {
+        try {
+          await proc.ready;
+        } catch (error) {
+          // The launcher has been killed; reap it and release the pipes.
+          await Promise.allSettled([proc.wait(), proc.stdout.close(), proc.stderr.close()]);
+          ctx.signal.throwIfAborted();
+          return failure(
+            timedOut
+              ? `[killed after ${timeoutMs}ms]`
+              : `Cannot run the command in the process sandbox: ${message(error)}`,
+          );
+        }
         const exited = proc.wait();
         const released = exited.then(
           () => new Promise<void>((resolve) => setTimeout(resolve, PIPE_DRAIN_MS)),

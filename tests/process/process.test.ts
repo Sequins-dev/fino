@@ -377,6 +377,7 @@ describe('Process class', { exclusive: true }, () => {
         },
       },
     });
+    await proc.ready;
     t.equal(proc.sandboxReport.mode, 'strict', 'strict mode is reported');
     t.equal(
       proc.sandboxReport.backend,
@@ -437,6 +438,7 @@ describe('Process class', { exclusive: true }, () => {
         else env.FINO_SANDBOX_CGROUP_ROOT = previousCgroupRoot;
       }
     })();
+    await proc.ready;
     const resources = proc.sandboxReport.enforced.find((entry) => entry.category === 'resources');
     const resourcesDiagnostic = proc.sandboxReport.diagnostics.find((entry) =>
       entry.startsWith('resources:'),
@@ -528,6 +530,7 @@ describe('Process class', { exclusive: true }, () => {
           },
         },
       });
+      await proc.ready;
       t.ok(
         proc.sandboxReport.enforced.some((entry) => entry.category === 'filesystem'),
         'filesystem policy is reported enforced',

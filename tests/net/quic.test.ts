@@ -671,7 +671,12 @@ describe('QUIC hardening options', { exclusive: true }, () => {
     try {
       const clientConnection = await activeClient.connect({ address: activeListener.address });
       const serverConnection = await activeServer.accept();
-      await loop.timeout(180);
+      // A loaded runner can delay the 50ms keep-alive timer well past a
+      // fixed sleep, so wait for the first PING up to a generous deadline.
+      const deadline = performance.now() + 5_000;
+      while (serverConnection.stats.pingReceived === 0 && performance.now() < deadline) {
+        await loop.timeout(25);
+      }
       t.ok(serverConnection.stats.pingReceived > 0, 'peer receives keep-alive PINGs when enabled');
       await clientConnection.close();
     } finally {

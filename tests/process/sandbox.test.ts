@@ -148,6 +148,7 @@ describe('strict sandbox pre-spawn network rejection', () => {
         },
       },
     });
+    t.equal(await proc.ready, proc.sandboxReport, 'best-effort is ready at construction');
     t.equal(proc.sandboxReport.securityBoundary, false, 'best-effort is not a boundary');
     t.ok(
       proc.sandboxReport.unsupported.some((entry) => entry.category === 'network'),
@@ -227,6 +228,13 @@ describe('strict sandbox launcher preserves the Process contract', () => {
     const proc = new Process('/bin/echo', ['ok'], {
       sandbox: { mode: 'strict', network: { outbound: [{ action: 'deny', destination: '*' }] } },
     });
+    t.throws(
+      () => proc.sandboxReport,
+      /await proc\.ready/,
+      'the constructor returns before the launcher reports',
+    );
+    const report = await proc.ready;
+    t.equal(proc.sandboxReport, report, 'the report is available once ready');
     t.equal(proc.sandboxReport.mode, 'strict', 'report mode is strict');
     t.equal(
       proc.sandboxReport.backend,
@@ -254,7 +262,8 @@ describe('strict sandbox launcher preserves the Process contract', () => {
   it('kills a strict-sandboxed process tree promptly', async (t) => {
     const capabilities = processSandboxCapabilities();
     if (!capabilities.strictAvailable) return;
-    const proc = new Process('/bin/sh', ['-c', 'sleep 30'], { sandbox: { mode: 'strict' } });
+    const proc = new Process('/bin/sh', ['-c', 'sleep 30 & wait'], { sandbox: { mode: 'strict' } });
+    await proc.ready;
     const started = performance.now();
     proc.kill();
     await proc.stdin.close();
@@ -265,5 +274,51 @@ describe('strict sandbox launcher preserves the Process contract', () => {
     const { code, signal } = await proc.wait();
     t.ok(code !== 0 || signal !== null, 'killed strict child does not exit zero');
     t.ok(performance.now() - started < 5_000, 'sandbox descendants release inherited pipes');
+  });
+  it('kills a strict-sandboxed process before its sandbox reports', async (t) => {
+    const capabilities = processSandboxCapabilities();
+    if (!capabilities.strictAvailable) return;
+    const proc = new Process('/bin/sh', ['-c', 'sleep 30 & wait'], { sandbox: { mode: 'strict' } });
+    const started = performance.now();
+    proc.kill();
+    // Depending on how far the launcher got, the signal aborts its setup or
+    // reaches the started command; either way it must not run on.
+    await proc.ready.catch(() => {});
+    await proc.stdin.close();
+    for await (const _ of proc.stdout) {
+    }
+    for await (const _ of proc.stderr) {
+    }
+    const { code, signal } = await proc.wait();
+    t.ok(code !== 0 || signal !== null, 'a process killed during setup does not exit zero');
+    t.ok(performance.now() - started < 5_000, 'the launcher and its descendants are gone');
+  });
+  it('surfaces a failed sandbox setup through ready and wait', async (t) => {
+    const capabilities = processSandboxCapabilities();
+    if (!capabilities.strictAvailable) return;
+    const missing = `/tmp/fino-missing-cwd-${pid}-${Date.now()}`;
+    const proc = new Process('/bin/echo', ['never'], {
+      cwd: missing,
+      sandbox: { mode: 'strict' },
+    });
+    await t.rejects(() => proc.ready, /chdir/, 'ready rejects with the failed stage');
+    t.throws(() => proc.sandboxReport, /setup failed/, 'no report exists for a failed setup');
+    const out: Uint8Array[] = [];
+    for await (const chunk of proc.stdout) out.push(chunk);
+    for await (const _ of proc.stderr) {
+    }
+    t.equal(joinChunks(out), '', 'the command never ran');
+    await t.rejects(() => proc.wait(), /chdir/, 'wait rejects after reaping the launcher');
+  });
+  it('makes ordinary processes ready at construction', async (t) => {
+    const proc = new Process('/bin/echo', ['plain']);
+    t.equal(await proc.ready, proc.sandboxReport, 'ready resolves with the report');
+    t.equal(proc.sandboxReport.mode, 'none', 'no sandbox was requested');
+    await proc.stdin.close();
+    for await (const _ of proc.stdout) {
+    }
+    for await (const _ of proc.stderr) {
+    }
+    t.equal((await proc.wait()).code, 0, 'the process runs normally');
   });
 });
