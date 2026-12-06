@@ -57,6 +57,7 @@
  * ```
  */
 import { SerialExecutor } from 'internal:serial-executor';
+import { Context } from 'fino:context';
 import { Pointer } from 'fino:ffi';
 import { DiskFileSystem } from 'fino:file';
 import type { FileSystem } from 'internal:file/provider';
@@ -727,6 +728,8 @@ export class Statement {
 // ---------------------------------------------------------------------------
 // Database
 // ---------------------------------------------------------------------------
+/** Connections whose transaction the current async flow is running inside. */
+const openTransactions = new Context<ReadonlySet<Database>>('sqlite transactions');
 /**
  * SQLite database connection backed by Fino's SQLite VFS.
  *
@@ -800,6 +803,12 @@ export class Database {
    * @internal
    */
   #opQueue = new SerialExecutor();
+  /**
+   * Admits one transaction scope at a time. SQLite has one transaction per
+   * connection, so a second `BEGIN` issued while another caller's transaction
+   * awaits would fail as a nested transaction.
+   */
+  #transactions = new SerialExecutor();
   /** Removes this connection's fallback close operation from Realm shutdown. @internal */
   #shutdownRegistration: { dispose(): void } | null;
   /**
@@ -992,12 +1001,30 @@ export class Database {
    * The public `transaction()` helper preserves SQLite's default `deferred`
    * behavior.
    *
+   * Concurrent transactions on this connection run one after another. A
+   * transaction started from inside another one on the same connection is
+   * not queued behind it, which would deadlock; SQLite rejects it as nested.
+   *
    * @internal
    */
   async _transaction<T>(
     mode: TransactionMode,
     fn: () => Promise<T>,
     options: TransactionOptions = {},
+  ): Promise<T> {
+    this.#checkOpen();
+    const held = openTransactions.get();
+    if (held?.has(this)) return this.#runTransaction(mode, fn, options);
+    const inside = new Set(held);
+    inside.add(this);
+    return this.#transactions.run(() =>
+      openTransactions.runWithValue(inside, () => this.#runTransaction(mode, fn, options)),
+    );
+  }
+  async #runTransaction<T>(
+    mode: TransactionMode,
+    fn: () => Promise<T>,
+    options: TransactionOptions,
   ): Promise<T> {
     this.#checkOpen();
     const configuredTimeout = options.busyTimeoutMs ?? 0;
@@ -1035,8 +1062,9 @@ export class Database {
    *
    * The transaction starts with `BEGIN`, commits if `fn` resolves, and attempts
    * `ROLLBACK` if `fn` throws, then rethrows `fn`'s error. The resolved value
-   * is whatever `fn` returned. Nested transaction behavior depends on SQLite
-   * and the SQL executed by `fn`; this helper does not create savepoints.
+   * is whatever `fn` returned. Concurrent calls on one connection wait for each
+   * other. Calling `transaction()` from inside `fn` on the same connection
+   * rejects as a nested transaction; this helper does not create savepoints.
    *
    * ```ts no_run
    * import { Database } from 'fino:database/sqlite';
