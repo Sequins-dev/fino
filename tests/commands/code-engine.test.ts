@@ -7,10 +7,13 @@ import { DiskFileSystem } from 'fino:file';
 import { Process, pid } from 'fino:process';
 import { memoryStore } from 'fino:store';
 import { ModelStreamImpl } from 'internal:ai/shared';
+import { PRICING } from 'fino:ai/context';
+import { fakeOpenAI, textChunks } from './code-test-helpers.ts';
 import {
   CodeEngine,
   MAX_SETTLEMENT_RUNS,
   createCodeModel,
+  createCodeModelCatalog,
   createCostBudget,
   isCodeThread,
   requirePricedModel,
@@ -701,5 +704,127 @@ describe('CodeEngine spend limit', () => {
         'the parent cannot continue past the shared limit',
       );
     });
+  });
+});
+
+describe('CodeEngine model switching', () => {
+  it('runs the next turn on the new model with the same conversation', async (t) => {
+    const first = routedModel({ parent: sequence(reply('from the first model')) });
+    const second = routedModel({ parent: sequence(reply('from the second model')) });
+    await withEngine({ model: first.model }, async (engine) => {
+      t.equal(engine.model, first.model);
+      t.equal((await engine.runTurn('one')).text, 'from the first model');
+      engine.setModel(second.model);
+      t.equal(engine.model, second.model);
+      t.equal((await engine.runTurn('two')).text, 'from the second model');
+      t.equal(first.seen.length, 1, 'the first model is not called again');
+      const history = JSON.stringify(second.seen[0]!.messages);
+      t.ok(history.includes('from the first model'), 'the history carries over');
+    });
+  });
+
+  it('continues a suspended approval on the model switched to', async (t) => {
+    const first = routedModel({
+      parent: sequence(call('write_file', { path: 'a.txt', content: 'alpha' })),
+    });
+    const second = routedModel({ parent: sequence(reply('finished on the second')) });
+    await withEngine({ model: first.model }, async (engine) => {
+      const turn = await engine.runTurn('write a');
+      t.equal(turn.status, 'suspended');
+      engine.setModel(second.model);
+      const done = await engine.decide(turn.approvals[0]!, { approved: true });
+      t.equal(done.text, 'finished on the second');
+    });
+  });
+
+  it('gives sub-agents that name no model the current one', async (t) => {
+    const first = routedModel({ parent: sequence(reply('unused')) });
+    const second = routedModel({
+      parent: sequence(
+        call('subagent_spawn', { task: 'look around' }),
+        reply('Spawned.'),
+        call('subagent_finalize', { id: 'sa_1' }),
+        reply('Done.'),
+      ),
+      child: sequence(call('subagent_complete', { summary: 'looked' }), reply('reported')),
+    });
+    await withEngine({ model: first.model }, async (engine) => {
+      engine.setModel(second.model);
+      t.equal((await engine.runTurn('delegate')).text, 'Done.');
+      t.ok(
+        second.seen.some((s) => s.seat === 'child'),
+        'the sub-agent ran on the new model',
+      );
+      t.equal(first.seen.length, 0);
+    });
+  });
+
+  it('refuses something that is not a model', async (t) => {
+    const { model } = routedModel({ parent: sequence() });
+    await withEngine({ model }, async (engine) => {
+      t.throws(() => engine.setModel(null as unknown as Model), /needs a model/);
+      t.equal(engine.model, model, 'the model is unchanged');
+    });
+  });
+});
+
+describe('createCodeModelCatalog', () => {
+  it('lists configured providers, caches, refreshes and builds listed models', async (t) => {
+    const server = fakeOpenAI([textChunks('hi')], { models: ['local-a', 'local-b'] });
+    try {
+      const catalog = createCodeModelCatalog({ env: { OPENAI_BASE_URL: server.url } });
+      const listed = await catalog.list();
+      t.deepEqual(
+        listed.models.map((info) => `${info.provider}/${info.id}`),
+        ['openai/local-a', 'openai/local-b'],
+      );
+      t.deepEqual(listed.errors, []);
+      await catalog.list();
+      t.equal(server.listings(), 1, 'the listing is cached');
+      await catalog.list(true);
+      t.equal(server.listings(), 2, 'refresh lists again');
+      const model = await catalog.create('local-b', 'openai');
+      t.equal(model.name, 'local-b');
+      const unlisted = await catalog.create('not-listed');
+      t.equal(unlisted.name, 'not-listed', 'an unlisted id resolves like --model');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reports a provider whose listing fails instead of failing', async (t) => {
+    const server = fakeOpenAI([]);
+    try {
+      const catalog = createCodeModelCatalog({ env: { OPENAI_BASE_URL: server.url } });
+      const listed = await catalog.list();
+      t.deepEqual(listed.models, []);
+      t.equal(listed.errors.length, 1);
+      t.match(listed.errors[0]!, /^openai: .*model listing/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('offers and builds only priced models under a spend limit', async (t) => {
+    const priced = Object.keys(PRICING)[0]!;
+    const server = fakeOpenAI([], { models: [priced, 'unpriced-model'] });
+    try {
+      const catalog = createCodeModelCatalog({
+        env: { OPENAI_BASE_URL: server.url },
+        priced: true,
+      });
+      t.deepEqual(
+        (await catalog.list()).models.map((info) => info.id),
+        [priced],
+      );
+      t.equal((await catalog.create(priced, 'openai')).name, priced, 'a listed priced model');
+      await t.rejects(() => catalog.create('unpriced-model'), /cannot price/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('lists nothing when no provider is configured', async (t) => {
+    t.deepEqual(await createCodeModelCatalog({ env: {} }).list(), { models: [], errors: [] });
   });
 });

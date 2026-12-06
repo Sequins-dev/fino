@@ -47,7 +47,16 @@
  * ```
  */
 import { agent, type Agent } from 'fino:ai/agent';
-import { anthropic, openai, type Model, type ModelMessage } from 'fino:ai/model';
+import {
+  anthropic,
+  anthropicProvider,
+  openai,
+  openaiProvider,
+  type Model,
+  type ModelInfo,
+  type ModelMessage,
+  type ModelProvider,
+} from 'fino:ai/model';
 import { Budget } from 'fino:ai/budget';
 import { PRICING } from 'fino:ai/context';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
@@ -231,6 +240,83 @@ export function createCodeModel(opts: CodeModelOptions): Model {
   });
 }
 
+/** Models `fino code` can switch between, from the configured providers. */
+export interface CodeModelCatalog {
+  /**
+   * Available models from every configured provider, cached after the first
+   * call unless `refresh` is set. A provider whose listing fails is reported
+   * in `errors` rather than failing the others.
+   */
+  list(refresh?: boolean): Promise<{ models: ModelInfo[]; errors: string[] }>;
+  /**
+   * Build the model for `id`. A listed id uses its provider; an unlisted one
+   * is resolved the way `--model` is. Refuses an unpriced model under a
+   * spend limit.
+   */
+  create(id: string, provider?: string): Promise<Model>;
+}
+
+/**
+ * The model catalog for a `fino code` run: Anthropic when `ANTHROPIC_API_KEY`
+ * is set, and OpenAI (or the server at `OPENAI_BASE_URL`) when that or
+ * `OPENAI_API_KEY` is.
+ *
+ * ```ts no_run
+ * import { createCodeModelCatalog } from 'internal:commands/code/engine';
+ * import { env } from 'fino:process';
+ *
+ * const catalog = createCodeModelCatalog({ env });
+ * const { models } = await catalog.list();
+ * const model = await catalog.create(models[0]!.id, models[0]!.provider);
+ * ```
+ */
+export function createCodeModelCatalog(opts: {
+  env: Readonly<Record<string, string | undefined>>;
+  /** Set when a spend limit applies, so only priced models are offered. */
+  priced?: boolean;
+}): CodeModelCatalog {
+  const { env } = opts;
+  const providers: ModelProvider[] = [];
+  if (env.ANTHROPIC_API_KEY) providers.push(anthropicProvider({ apiKey: env.ANTHROPIC_API_KEY }));
+  if (env.OPENAI_API_KEY || env.OPENAI_BASE_URL) {
+    providers.push(
+      openaiProvider({
+        apiKey: env.OPENAI_API_KEY || 'local',
+        ...(env.OPENAI_BASE_URL ? { baseUrl: env.OPENAI_BASE_URL } : {}),
+      }),
+    );
+  }
+  let cached: { models: ModelInfo[]; errors: string[] } | undefined;
+  const check = (model: Model) => (opts.priced ? requirePricedModel(model) : model);
+  return {
+    async list(refresh = false) {
+      if (cached && !refresh) return cached;
+      const settled = await Promise.allSettled(providers.map((p) => p.listModels()));
+      const models: ModelInfo[] = [];
+      const errors: string[] = [];
+      settled.forEach((result, index) => {
+        if (result.status === 'fulfilled') models.push(...result.value);
+        else {
+          const reason = result.reason instanceof Error ? result.reason.message : result.reason;
+          errors.push(`${providers[index]!.provider}: ${String(reason)}`);
+        }
+      });
+      cached = {
+        models: opts.priced ? models.filter((info) => Object.hasOwn(PRICING, info.id)) : models,
+        errors,
+      };
+      return cached;
+    },
+    async create(id, provider) {
+      const listed = cached?.models.find(
+        (info) => info.id === id && (provider === undefined || info.provider === provider),
+      );
+      if (listed) return check(await listed.create());
+      return check(createCodeModel({ model: id, provider, env }));
+    },
+  };
+}
+
 /**
  * Refuse a model whose spend `fino:ai/context` cannot price, since a cost
  * limit would silently count its calls as free.
@@ -361,11 +447,13 @@ export class CodeEngine {
   /** Sub-agent states the parent has already been asked to review. */
   #reviewed = new Set<string>();
   #settlementRuns = 0;
+  #model: Model;
 
   private constructor(opts: CodeEngineOptions) {
     this.#opts = opts;
     this.#threadId = opts.threadId ?? newThreadId();
     this.#mode = opts.mode ?? 'build';
+    this.#model = opts.model;
   }
 
   /**
@@ -413,6 +501,24 @@ export class CodeEngine {
       throw new TypeError(`fino code: unknown mode "${String(mode)}"`);
     }
     this.#mode = mode;
+  }
+
+  /** Model for the parent agent and for sub-agents that name none. */
+  get model(): Model {
+    return this.#model;
+  }
+
+  /**
+   * Change the model. Like `setMode()`, it applies from the next run the
+   * engine starts: a run already in progress keeps the model it began with,
+   * and a resumed approval continues on the new one. The conversation is
+   * stored independently of any model, so it carries over unchanged.
+   */
+  setModel(model: Model): void {
+    if (model === null || typeof model !== 'object' || typeof model.name !== 'string') {
+      throw new TypeError('fino code: setModel() needs a model');
+    }
+    this.#model = model;
   }
 
   /** The conversation so far, as the model sees it; empty for a new thread. */
@@ -559,7 +665,7 @@ export class CodeEngine {
   #buildParent(): Agent {
     return agent({
       name: 'fino-code',
-      model: this.#opts.model,
+      model: this.#model,
       ...this.#budget(),
       instructions: codeSystemPrompt({
         cwd: this.#opts.cwd,
@@ -573,7 +679,7 @@ export class CodeEngine {
 
   async #buildChild(spec: SubagentSpec, completeTool: Tool): Promise<Agent> {
     const readOnly = this.#mode === 'plan' || spec.readOnly === true;
-    let model = this.#opts.model;
+    let model = this.#model;
     if (spec.model !== undefined) {
       if (!this.#opts.resolveModel) {
         throw new Error(`fino code: cannot resolve sub-agent model "${spec.model}"`);

@@ -276,8 +276,14 @@ const command = new Task({
         'fino code: give a prompt, or run without one on a terminal for the interactive interface',
       );
     }
-    const { CodeEngine, createCodeModel, createCostBudget, listCodeSessions, requirePricedModel } =
-      await import('internal:commands/code/engine');
+    const {
+      CodeEngine,
+      createCodeModel,
+      createCodeModelCatalog,
+      createCostBudget,
+      listCodeSessions,
+      requirePricedModel,
+    } = await import('internal:commands/code/engine');
     const root = await projectRoot(ctx);
     const model = createCodeModel({ model: input.model, provider: input.provider, env });
     const budget =
@@ -304,6 +310,7 @@ const command = new Task({
         const { runCodeTui } = await import('internal:commands/code/tui');
         await runCodeTui({
           modelName: model.name,
+          models: createCodeModelCatalog({ env, priced: budget !== undefined }),
           ...(threadId !== undefined ? { threadId } : {}),
           open: (id, onSubagentEvent) =>
             CodeEngine.open({

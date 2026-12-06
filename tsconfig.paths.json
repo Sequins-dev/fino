@@ -559,6 +559,9 @@
       "internal:commands/code/fino-tools": [
         "./js/internal/commands/code/fino-tools.ts"
       ],
+      "internal:commands/code/picker": [
+        "./js/internal/commands/code/picker.ts"
+      ],
       "internal:commands/code/prompt": [
         "./js/internal/commands/code/prompt.ts"
       ],
