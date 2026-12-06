@@ -287,6 +287,81 @@ describe('fino code interactive interface', () => {
       await ws.done();
     }
   });
+  it('switches models from the /model list and by id', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI(
+      [
+        textChunks('Answered by beta.'),
+        textChunks('Answered by direct.'),
+        textChunks('New session answer.'),
+      ],
+      { models: ['alpha-coder', 'beta-coder', 'gamma-chat'] },
+    );
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, '/model');
+      await pty.waitFor((term) => /gamma-chat/.test(screen(term)), STARTUP);
+      t.match(screen(pty.term), /type to filter/, 'the list opens in the footer');
+      await pty.send('coder');
+      await pty.waitFor((term) => /filter: coder/.test(screen(term)), STARTUP);
+      t.notOk(/gamma-chat/.test(screen(pty.term)), 'the filter narrows the list');
+      await pty.sendKey('down');
+      await pty.sendKey('enter');
+      await pty.waitFor((term) => /Model: beta-coder/.test(screen(term)), STARTUP);
+      t.notOk(/type to filter|filter: coder/.test(screen(pty.term)), 'the list closes');
+      await type(pty, 'hello');
+      await pty.waitFor((term) => screen(term).includes('Answered by beta.'), STARTUP);
+      t.equal(server.requests[0]!.model, 'beta-coder', 'the turn used the chosen model');
+
+      await type(pty, '/model direct-id');
+      await pty.waitFor((term) => /Model: direct-id/.test(screen(term)), STARTUP);
+      await type(pty, 'again');
+      await pty.waitFor((term) => screen(term).includes('Answered by direct.'), STARTUP);
+      t.equal(server.requests[1]!.model, 'direct-id');
+      t.match(
+        transcript(server.requests[1]!),
+        /Answered by beta\./,
+        'the conversation carries across models',
+      );
+
+      await type(pty, '/model');
+      await pty.waitFor((term) => /alpha-coder/.test(screen(term)), STARTUP);
+      await pty.sendKey('escape');
+      await pty.waitFor((term) => !/type to filter/.test(screen(term)), STARTUP);
+      t.match(screen(pty.term), /direct-id/, 'Esc keeps the current model');
+      t.equal(server.listings(), 1, 'the list is fetched once and reused');
+      await type(pty, '/new');
+      await pty.waitFor((term) => /New session/.test(screen(term)), STARTUP);
+      await type(pty, 'three');
+      await pty.waitFor((term) => screen(term).includes('New session answer.'), STARTUP);
+      t.equal(server.requests[2]!.model, 'direct-id', 'a new session keeps the model');
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('reports a provider that cannot list models', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI([]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, '/model');
+      await pty.waitFor((term) => /Could not list openai/.test(screen(term)), STARTUP);
+      t.match(screen(pty.term), /use \/model <id>/);
+      await pty.sendKey('escape');
+      // Text sent right after ESC would parse as an Alt chord.
+      await pty.waitFor((term) => !/type to filter/.test(screen(term)), STARTUP);
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
   it('exits mid-turn without waiting for the model, restoring the terminal', async (t) => {
     const ws = await project();
     const slow = held(textChunks('Never delivered.'));

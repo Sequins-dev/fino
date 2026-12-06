@@ -180,6 +180,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:commands/code/prompt",
         "internal/commands/code/prompt"
     ),
+    source_builtin!(
+        "internal:commands/code/picker",
+        "internal/commands/code/picker"
+    ),
     source_builtin!("internal:commands/code/tui", "internal/commands/code/tui"),
     source_builtin!(
         "internal:commands/code/transcript",

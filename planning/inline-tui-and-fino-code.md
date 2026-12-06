@@ -188,7 +188,10 @@ rebuilt on what `main` already has:
   `KeyHint`). It adds mode cycling, Esc interrupts, queued messages,
   approvals with full arguments in scrollback, history replay on
   `--continue`, and slash commands, all verified through `fino:test/pty`.
-  The engine gained only `setMode()` and `messages()`.
+  The engine gained only `setMode()` and `messages()`. Model switching
+  followed as `/model`: `setModel()` on the engine, a catalog over the
+  configured providers' `listModels()`, and a footer `Picker` (over the
+  catalog's `ListSelection`) that the session manager reuses.
 - **`fino:ai/transcript`** (#34: 281 lines) is last and optional. Main
   deliberately does not persist transcripts in memory; if a human-readable
   JSONL mirror is still wanted it is an opt-in observer of session events, not

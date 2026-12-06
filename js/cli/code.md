@@ -36,12 +36,26 @@ prompt is required.
 | Ctrl+C             | Interrupt a turn, else clear the composer, else exit.      |
 | Ctrl+D             | Exit when no turn is running and the composer is empty.    |
 
-| Command                  | Effect                  |
-| ------------------------ | ----------------------- |
-| `/plan` `/build` `/auto` | Switch mode.            |
-| `/new`                   | Start a new session.    |
-| `/help`                  | List keys and commands. |
-| `/exit` `/quit`          | Exit.                   |
+| Command                  | Effect                                  |
+| ------------------------ | --------------------------------------- |
+| `/plan` `/build` `/auto` | Switch mode.                            |
+| `/model`                 | Choose the model from a list.           |
+| `/model <id>`            | Switch to the model `<id>`.             |
+| `/new`                   | Start a new session.                    |
+| `/help`                  | List keys and commands.                 |
+| `/exit` `/quit`          | Exit.                                   |
+
+`/model` lists the models every configured provider reports, grouped by
+provider, in the footer: type to filter, move with the arrow keys, press
+Enter to switch and Esc to keep the current one, and Ctrl+R to fetch the
+list again. A provider that cannot list its models is named under the list,
+and `/model <id>` still reaches any id. A turn already running keeps the
+model it started with; the next message, the answer to an approval, and the
+follow-up once sub-agents report all use the new one. The conversation
+carries over unchanged, and sub-agents started afterwards that name no model
+use the new one too. It lasts for the rest of the run, including sessions
+started with `/new`; the next `fino code` starts from `--model` again. Under
+`--max-cost` only priced models are listed or accepted.
 
 Before each approval the call's complete arguments are printed to scrollback,
 so what is approved is never truncated. `--continue` and `--thread` replay

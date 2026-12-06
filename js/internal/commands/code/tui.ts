@@ -20,7 +20,9 @@
  * Shift+Tab cycles plan → build → auto, Esc interrupts a running turn,
  * Ctrl+C interrupts or clears and then exits, Ctrl+D exits from an empty
  * composer, and `y`/`n` answer an approval. Slash commands: `/plan`,
- * `/build`, `/auto`, `/new`, `/help` and `/exit`.
+ * `/build`, `/auto`, `/model`, `/new`, `/help` and `/exit`. `/model` opens a
+ * filterable list of the configured providers' models in the footer;
+ * `/model <id>` switches directly. A switch applies from the next run.
  *
  * The turn logic is `CodeEngine`'s; this module only maps keys and agent
  * events onto it.
@@ -61,8 +63,10 @@ import { styles } from 'fino:ui/components/theme';
 import { contentText, transcriptEntries } from 'internal:commands/code/transcript';
 import { renderInline, type InlineApp } from 'fino:tty/inline';
 import type { TuiEvent } from 'fino:tty/tui';
+import { Picker, type PickerItem } from 'internal:commands/code/picker';
 import type {
   CodeEngine,
+  CodeModelCatalog,
   CodeMode,
   PendingApproval,
   TurnHooks,
@@ -82,8 +86,10 @@ export interface CodeTuiOptions {
   ) => Promise<CodeEngine>;
   /** Thread to continue at start; a new thread when absent. */
   threadId?: string;
-  /** Model name shown in the status line. */
+  /** Model name shown in the status line until `/model` changes it. */
   modelName: string;
+  /** Models `/model` offers; without it `/model` explains it is unavailable. */
+  models?: CodeModelCatalog;
   /** Permission level at start; defaults to `build`. */
   mode?: CodeMode;
   /** Fixed terminal width; defaults to the terminal's. */
@@ -102,6 +108,7 @@ const PREVIEW_CHARS = 160;
 const HELP = [
   'Enter send · Alt+Enter newline · Shift+Tab mode · Esc interrupt · Ctrl+D exit',
   '/plan /build /auto  set the mode (plan is read-only; auto skips approvals)',
+  '/model  choose the model · /model <id>  switch to <id>',
   '/new  start a new session · /exit  quit · /help  this list',
 ];
 
@@ -185,6 +192,15 @@ export function historyBlocks(messages: readonly ModelMessage[]): VNode[] {
   });
 }
 
+/** Code-point order; this V8 build has no ICU collation for `localeCompare()`. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** The last `rows` lines of `text`. */
 function tailLines(text: string, rows: number): string {
   const lines = text.replace(/\s+$/, '').split('\n');
@@ -223,9 +239,13 @@ class CodeTui {
   readonly #subagents = createSignal<readonly string[]>([]);
   readonly #thread = createSignal('');
   readonly #hint = createSignal('');
+  readonly #modelName = createSignal('');
+  /** The open footer list (`/model`), which takes keys before the composer. */
+  readonly #picker = createSignal<Picker | null>(null);
 
   constructor(opts: CodeTuiOptions) {
     this.#opts = opts;
+    this.#modelName.set(opts.modelName);
     this.done = new Promise<void>((resolve) => {
       this.#exit = resolve;
     });
@@ -295,37 +315,25 @@ class CodeTui {
     }
     const hint = this.#hint.get();
     if (hint !== '') rows.push(h(Text, { children: [hint], style: styles.muted, wrap: true }));
-    const value = this.#composer.value.get();
-    rows.push(
-      h(HStack, {
-        children: [
-          h(Text, { children: ['› '], style: [styles.accent, styles.bold] }),
-          // An application composer over primitives: the catalog TextArea is a
-          // fixed-height bordered field that does not wrap.
-          h(Clickable, {
-            id: 'composer',
-            grow: 1,
-            // Receive keys even before focus lands, so Shift+Tab is never traversal.
-            captureKeys: true,
-            onKey: (event: UiKeyEvent) => this.#onKey(event),
-            children: [
-              h(Text, {
-                wrap: true,
-                caret: this.#composer.caret.get(),
-                children: [value],
-              }),
-            ],
-          }),
-        ],
-      }),
-    );
+    const picker = this.#picker.get();
+    if (picker !== null) {
+      rows.push(
+        h(Clickable, {
+          id: 'picker',
+          grow: 1,
+          captureKeys: true,
+          onKey: (event: UiKeyEvent) => this.#onPickerKey(picker, event),
+          children: [picker.render()],
+        }),
+      );
+    } else rows.push(this.#composerRow());
     const mode = this.#mode.get();
     rows.push(
       h(HStack, {
         gap: 1,
         children: [
           h(Badge, { label: mode, variant: MODE_TONE[mode] }),
-          h(Text, { children: [this.#opts.modelName], style: styles.muted }),
+          h(Text, { children: [this.#modelName.get()], style: styles.muted }),
           h(Text, { children: [this.#thread.get()], style: styles.muted }),
           h(KeyHint, {
             keys: [
@@ -339,8 +347,127 @@ class CodeTui {
     return h(VStack, { children: rows });
   }
 
+  #composerRow(): VNode {
+    const value = this.#composer.value.get();
+    return h(HStack, {
+      children: [
+        h(Text, { children: ['› '], style: [styles.accent, styles.bold] }),
+        // An application composer over primitives: the catalog TextArea is a
+        // fixed-height bordered field that does not wrap.
+        h(Clickable, {
+          id: 'composer',
+          grow: 1,
+          // Receive keys even before focus lands, so Shift+Tab is never traversal.
+          captureKeys: true,
+          onKey: (event: UiKeyEvent) => this.#onKey(event),
+          children: [
+            h(Text, {
+              wrap: true,
+              caret: this.#composer.caret.get(),
+              children: [value],
+            }),
+          ],
+        }),
+      ],
+    });
+  }
+
+  /** Focus whichever of the picker and the composer is showing. */
   #focusComposer(): void {
-    this.#app.focus.focus('composer');
+    this.#app.focus.focus(this.#picker.get() === null ? 'composer' : 'picker');
+  }
+
+  // ---------------------------------------------------------------- picker
+
+  /** Picker keys, with Esc/Ctrl+C closing it and interrupts still reachable. */
+  #onPickerKey(picker: Picker, event: UiKeyEvent): boolean {
+    // Keys typed right after a close can reach the old footer before it repaints.
+    if (this.#picker.get() !== picker) return this.#onKey(event);
+    if (event.ctrl && event.key === 'c') {
+      this.#closePicker();
+      return true;
+    }
+    return picker.onKey(event);
+  }
+
+  #openPicker(picker: Picker): void {
+    this.#picker.set(picker);
+    this.#hint.set('');
+    // The footer must rebuild before the new target can take focus.
+    queueMicrotask(() => this.#focusComposer());
+  }
+
+  #closePicker(): void {
+    this.#picker.set(null);
+    queueMicrotask(() => this.#focusComposer());
+  }
+
+  #openModelPicker(): void {
+    const catalog = this.#opts.models;
+    if (catalog === undefined) {
+      this.#hint.set('Model switching is not available here.');
+      return;
+    }
+    const picker = new Picker({
+      title: 'Model',
+      filterable: true,
+      hints: ['ctrl+r refresh'],
+      intercept: (event) => {
+        if (!(event.ctrl && event.key === 'r')) return false;
+        void load(true);
+        return true;
+      },
+      onCancel: () => this.#closePicker(),
+      onPick: (item) => {
+        this.#closePicker();
+        void this.#switchModel(item.label, item.group);
+      },
+    });
+    const load = async (refresh: boolean) => {
+      picker.setStatus('Loading models…');
+      try {
+        const { models, errors } = await catalog.list(refresh);
+        const current = this.#engine.model.name;
+        picker.setItems(
+          models
+            .map(
+              (info): PickerItem => ({
+                key: `${info.provider}\u0000${info.id}`,
+                label: info.id,
+                group: info.provider,
+                current: info.id === current,
+              }),
+            )
+            .sort((a, b) => compareText(`${a.group}\n${a.label}`, `${b.group}\n${b.label}`)),
+        );
+        const unlisted = models.length === 0 ? 'No models listed; use /model <id>.' : '';
+        picker.setStatus(
+          [unlisted, ...errors.map((e) => `Could not list ${e}`)].filter(Boolean).join('\n'),
+        );
+      } catch (error) {
+        picker.setStatus(`Could not list models: ${errorMessage(error)}`);
+      }
+    };
+    this.#openPicker(picker);
+    void load(false);
+  }
+
+  /** Switch the engine to `id`; it applies from the next run. */
+  async #switchModel(id: string, provider?: string): Promise<void> {
+    const catalog = this.#opts.models;
+    if (catalog === undefined) {
+      this.#hint.set('Model switching is not available here.');
+      return;
+    }
+    try {
+      const model = await catalog.create(id, provider);
+      this.#engine.setModel(model);
+      this.#modelName.set(model.name);
+      const when = this.#busy.get() ? ' from the next turn' : '';
+      this.#print(noteBlock(`Model: ${model.name}${when}`));
+    } catch (error) {
+      this.#hint.set(errorMessage(error));
+    }
   }
 
   // ------------------------------------------------------------------ keys
@@ -389,11 +516,12 @@ class CodeTui {
   }
 
   #onUnhandled(event: TuiEvent): void {
-    // Keys only reach here when the composer lost focus; take it back.
-    if (event.type === 'key') {
-      this.#focusComposer();
-      this.#onKey(event);
-    }
+    // Keys only reach here when the composer (or picker) lost focus; take it back.
+    if (event.type !== 'key') return;
+    this.#focusComposer();
+    const picker = this.#picker.get();
+    if (picker !== null) this.#onPickerKey(picker, event);
+    else this.#onKey(event);
   }
 
   #submit(): void {
@@ -419,8 +547,13 @@ class CodeTui {
   }
 
   async #command(line: string): Promise<void> {
-    const [name] = line.slice(1).split(/\s+/, 1);
+    const [name = '', ...args] = line.slice(1).trim().split(/\s+/);
     switch (name) {
+      case 'model':
+      case 'models':
+        if (args.length === 0) this.#openModelPicker();
+        else await this.#switchModel(args.join(' '));
+        return;
       case 'plan':
       case 'build':
       case 'auto':
@@ -456,11 +589,12 @@ class CodeTui {
       this.#hint.set('Finish or interrupt the current turn before starting a new session.');
       return;
     }
-    const mode = this.#engine.mode;
+    const { mode, model } = this.#engine;
     this.#engine = await this.#opts.open(undefined, (id, event) =>
       this.#onSubagentEvent(id, event),
     );
     this.#engine.setMode(mode);
+    this.#engine.setModel(model);
     this.#thread.set(this.#engine.threadId);
     this.#subagents.set([]);
     this.#print(noteBlock(`New session ${this.#engine.threadId}`));

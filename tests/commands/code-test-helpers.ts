@@ -11,6 +11,7 @@ export type Chunk = Record<string, unknown>;
 
 /** The part of a chat-completion request the tests inspect. */
 export interface ChatRequest {
+  model?: string;
   messages: Array<{ role: string; content: unknown }>;
 }
 
@@ -43,15 +44,33 @@ export function toolChunks(name: string, args: unknown): Chunk[] {
 /** A scripted response: its chunks, or a promise of them to hold the response back. */
 export type Scripted = Chunk[] | (() => Promise<Chunk[]>);
 
-/** Serve scripted chat-completion streams in order, recording each request. */
-export function fakeOpenAI(script: Scripted[]): {
+/**
+ * Serve scripted chat-completion streams in order, recording each request.
+ * `GET /models` lists `opts.models`, or answers 404 (no listing) without it.
+ */
+export function fakeOpenAI(
+  script: Scripted[],
+  opts: { models?: string[] } = {},
+): {
   url: string;
   requests: ChatRequest[];
+  /** Number of `GET /models` calls served. */
+  listings: () => number;
   close: () => Promise<void>;
 } {
   const requests: ChatRequest[] = [];
+  let listings = 0;
   // The global Response and the server's Response are the same class at runtime.
   const handler = async (request: Request): Promise<Response> => {
+    if (request.method === 'GET' && new URL(request.url).pathname.endsWith('/models')) {
+      listings++;
+      if (opts.models === undefined) {
+        return new Response('not found', { status: 404, headers: { connection: 'close' } });
+      }
+      const data = opts.models.map((id) => ({ id, object: 'model', owned_by: 'test' }));
+      // An in-process client pools the connection, and close() waits on it.
+      return Response.json({ object: 'list', data }, { headers: { connection: 'close' } });
+    }
     requests.push((await request.json()) as ChatRequest);
     const next = script.shift();
     const chunks = typeof next === 'function' ? await next() : next;
@@ -65,6 +84,7 @@ export function fakeOpenAI(script: Scripted[]): {
   return {
     url: `http://127.0.0.1:${server.port}/v1`,
     requests,
+    listings: () => listings,
     close: () => server.close(),
   };
 }
