@@ -3,7 +3,9 @@ import { describe, it } from 'fino:test/test';
 import { MCPClient, httpTransport, streamTransport } from 'fino:ai/mcp';
 import type { ToolRunContext } from 'fino:ai/tool';
 import { DiskFileSystem } from 'fino:file';
-import { Process, env, execPath, pid } from 'fino:process';
+import { Process, env, execPath, pid, processSandboxCapabilities } from 'fino:process';
+import { sqliteLibraryPath } from 'internal:database/sqlite/bindings';
+import { makeTree } from 'internal:file/tree';
 
 const fs = new DiskFileSystem();
 const encoder = new TextEncoder();
@@ -43,12 +45,26 @@ async function readAll(stream: AsyncIterable<Uint8Array>): Promise<string> {
   return text + decoder.decode();
 }
 
+/**
+ * This process's environment for a `fino mcp` child, with `overrides`. The
+ * docs cache defaults to a path that cannot be created, so a server never
+ * touches the real user cache unless a test grants one.
+ */
+function serverEnv(overrides: Record<string, string> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (name !== 'FINO_MCP_TOKEN' && value !== undefined) out[name] = value;
+  }
+  return { ...out, FINO_DOCS_CACHE: '/dev/null/fino-docs', ...overrides };
+}
+
 /** Start `fino mcp`, connect a client, run `check`, then disconnect and reap. */
 async function withServer(
   args: string[],
   check: (client: MCPClient) => Promise<void>,
+  overrides: Record<string, string> = {},
 ): Promise<{ code: number | null; stderr: string }> {
-  const proc = new Process(execPath, ['mcp', ...args]);
+  const proc = new Process(execPath, ['mcp', ...args], { env: serverEnv(overrides) });
   const stderr = readAll(proc.stderr);
   const client = new MCPClient({
     transport: streamTransport({ input: proc.stdout, output: proc.stdin }),
@@ -73,6 +89,8 @@ describe('fino mcp', () => {
     try {
       const exit = await withServer(['--root', ws.root], async (client) => {
         t.deepEqual(await names(client), [
+          'docs_search',
+          'docs_show',
           'edit_file',
           'list_files',
           'read_file',
@@ -105,10 +123,18 @@ describe('fino mcp', () => {
     const ws = await workspace();
     try {
       await withServer(['--root', ws.root, '--read-only'], async (client) => {
-        t.deepEqual(await names(client), ['list_files', 'read_file', 'search_files']);
+        t.deepEqual(await names(client), [
+          'docs_search',
+          'docs_show',
+          'list_files',
+          'read_file',
+          'search_files',
+        ]);
       });
       await withServer(['--root', ws.root, '--no-shell'], async (client) => {
         t.deepEqual(await names(client), [
+          'docs_search',
+          'docs_show',
           'edit_file',
           'list_files',
           'read_file',
@@ -116,6 +142,67 @@ describe('fino mcp', () => {
           'write_file',
         ]);
       });
+    } finally {
+      await ws.done();
+    }
+  });
+
+  it("serves the project's, Fino's and installed packages' docs", async (t) => {
+    const ws = await workspace();
+    try {
+      const pkg = `${ws.root}/.fino/packages/alpha@1.0.0/package`;
+      await makeTree(pkg);
+      await fs.writeFile(
+        `${pkg}/index.d.ts`,
+        encoder.encode(
+          '/** Build an alpha widget. */\nexport declare function alphaWidget(): void;\n',
+        ),
+      );
+      await fs.writeFile(
+        `${ws.root}/.fino/package-map.json`,
+        encoder.encode(
+          JSON.stringify({
+            rootDependencies: { alpha: 'alpha@1.0.0' },
+            packages: {
+              'alpha@1.0.0': {
+                name: 'alpha',
+                version: '1.0.0',
+                dir: '.fino/packages/alpha@1.0.0/package',
+              },
+            },
+          }),
+        ),
+      );
+      const cache = ws.root.replace(/\/root$/, '/cache');
+      await withServer(
+        ['--root', ws.root, '--read-only'],
+        async (client) => {
+          const tools = Object.fromEntries((await client.listTools()).map((x) => [x.name, x]));
+          const search = tools.docs_search!;
+          const project = await search.invoke({ query: 'widget' }, ctx());
+          t.equal(project.isError, true);
+          t.match(String(project.content), /no documentation index/);
+          const bogus = await search.invoke({ query: 'widget', source: '--help' }, ctx());
+          t.equal(bogus.isError, true);
+          t.match(String(bogus.content), /"--help" is not a documentation source/);
+          if (!processSandboxCapabilities().strictAvailable || sqliteLibraryPath === null) return;
+          const packages = await search.invoke({ query: 'widget', source: 'packages' }, ctx());
+          t.notOk(packages.isError, String(packages.content));
+          t.match(String(packages.content), /^alpha@1\.0\.0 alpha\.alphaWidget \(function\)$/m);
+          const shown = await tools.docs_show!.invoke(
+            { symbol: 'alphaWidget', source: 'alpha' },
+            ctx(),
+          );
+          t.notOk(shown.isError, String(shown.content));
+          t.match(String(shown.content), /Build an alpha widget\./);
+          const built = await fs.stat(`${cache}/pkg-alpha@1.0.0/docs/docs.db`).then(
+            () => true,
+            () => false,
+          );
+          t.ok(built, 'the build lands in the granted cache');
+        },
+        { FINO_DOCS_CACHE: cache },
+      );
     } finally {
       await ws.done();
     }
@@ -153,12 +240,8 @@ async function startHttp(
   args: string[],
   extraEnv: Record<string, string> = {},
 ): Promise<HttpServer> {
-  const childEnv: Record<string, string> = {};
-  for (const [name, value] of Object.entries(env)) {
-    if (name !== 'FINO_MCP_TOKEN' && value !== undefined) childEnv[name] = value;
-  }
   const proc = new Process(execPath, ['mcp', '--http', '--port', '0', ...args], {
-    env: { ...childEnv, ...extraEnv },
+    env: serverEnv(extraEnv),
   });
   proc.stdin.close();
   const stderr = readAll(proc.stderr);
@@ -234,6 +317,8 @@ describe('fino mcp --http', () => {
         await client.connect();
         const tools = await client.listTools();
         t.deepEqual(tools.map((tool) => tool.name).sort(), [
+          'docs_search',
+          'docs_show',
           'list_files',
           'read_file',
           'search_files',

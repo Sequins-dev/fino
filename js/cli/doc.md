@@ -99,9 +99,10 @@ fino doc show --fino mcpServer
 Every binary embeds the sources that documentation is generated from, so it
 always matches the runtime in use. The first `--fino` lookup builds it, which
 takes about as long as `fino doc build` over the runtime, and stores it in
-`$XDG_CACHE_HOME/fino/docs` (or `~/.cache/fino/docs`). Later lookups from any
-project reuse it until the binary changes; the cache keeps the builds of the
-three most recently built binaries.
+`$XDG_CACHE_HOME/fino/docs` (or `~/.cache/fino/docs`), or in the absolute
+directory `FINO_DOCS_CACHE` names. Later lookups from any project reuse it
+until the binary changes; the cache keeps the builds of the three most
+recently built binaries.
 
 ## Installed packages' documentation
 
