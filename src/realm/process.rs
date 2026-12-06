@@ -239,6 +239,31 @@ pub fn read_message(fd: RawFd) -> std::io::Result<ThreadMessage> {
     })
 }
 
+/// Write queued frames to the child until the queue closes, then publish EOF.
+///
+/// A peer that has closed its end (`EPIPE`, or a reset) is the child going
+/// away, not a transport failure: the remaining frames have nobody to read
+/// them, and the reader thread reaps the child and reports a crash or nonzero
+/// exit itself. Recording the write error there would replace that status
+/// with a spurious one, for example when `terminate()` races a child that
+/// has already finished.
+fn pump_writes(fd: RawFd, rx: &mpsc::Receiver<ThreadMessage>, error: &Mutex<Option<String>>) {
+    while let Ok(msg) = rx.recv() {
+        if let Err(e) = write_message(fd, &msg) {
+            let peer_gone = matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            );
+            if !peer_gone {
+                *error.lock().unwrap() = Some(format!("process realm write: {e}"));
+            }
+            break;
+        }
+    }
+    // Publish EOF only after all accepted frames have been sent.
+    unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+}
+
 fn write_all(fd: RawFd, buf: &[u8]) -> std::io::Result<()> {
     let mut w = 0;
     while w < buf.len() {
@@ -559,16 +584,7 @@ pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String
     {
         let socket = Arc::clone(&socket);
         let error = error.clone();
-        std::thread::spawn(move || {
-            while let Ok(msg) = writer_rx.recv() {
-                if let Err(e) = write_message(socket.as_raw_fd(), &msg) {
-                    *error.lock().unwrap() = Some(format!("process realm write: {e}"));
-                    break;
-                }
-            }
-            // Publish EOF only after all accepted frames have been sent.
-            unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_WR) };
-        });
+        std::thread::spawn(move || pump_writes(socket.as_raw_fd(), &writer_rx, &error));
     }
 
     Ok(ProcessRealmHandle {
@@ -714,6 +730,35 @@ mod tests {
             transfer_stores: stores,
             transfer_ports: Vec::new(),
         }
+    }
+
+    #[test]
+    fn writes_to_a_departed_child_leave_its_exit_status_to_the_reaper() {
+        let (parent, child) = socketpair_fds();
+        close_fds(&[child]);
+        let (tx, rx) = mpsc::channel();
+        tx.send(make_msg(b"terminate")).unwrap();
+        tx.send(make_msg(b"close")).unwrap();
+        drop(tx);
+        let error = Mutex::new(None);
+        pump_writes(parent, &rx, &error);
+        close_fds(&[parent]);
+        assert_eq!(*error.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn write_failures_other_than_a_departed_peer_are_reported() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe failed");
+        let (tx, rx) = mpsc::channel();
+        tx.send(make_msg(b"frame")).unwrap();
+        drop(tx);
+        let error = Mutex::new(None);
+        // Writing to a pipe's read end fails with EBADF, which is a real fault.
+        pump_writes(fds[0], &rx, &error);
+        close_fds(&fds);
+        let recorded = error.lock().unwrap().clone().unwrap_or_default();
+        assert!(recorded.starts_with("process realm write:"), "{recorded}");
     }
 
     #[test]
