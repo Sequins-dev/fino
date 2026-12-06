@@ -167,6 +167,15 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:commands/preview", "commands/preview"),
     source_builtin!("fino:commands/slides", "commands/slides"),
     source_builtin!("fino:commands/mcp", "commands/mcp"),
+    source_builtin!("fino:commands/code", "commands/code"),
+    source_builtin!(
+        "internal:commands/code/engine",
+        "internal/commands/code/engine"
+    ),
+    source_builtin!(
+        "internal:commands/code/prompt",
+        "internal/commands/code/prompt"
+    ),
     source_builtin!("internal:commands/root", "commands/root"),
     source_builtin!("internal:commands/test", "commands/test"),
     source_builtin!("internal:commands/coverage", "commands/coverage"),

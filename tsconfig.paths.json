@@ -82,6 +82,9 @@
       "fino:commands/bench": [
         "./js/commands/bench.ts"
       ],
+      "fino:commands/code": [
+        "./js/commands/code.ts"
+      ],
       "fino:commands/coverage": [
         "./js/commands/coverage.ts"
       ],
@@ -549,6 +552,12 @@
       ],
       "internal:commands/bench": [
         "./js/commands/bench.ts"
+      ],
+      "internal:commands/code/engine": [
+        "./js/internal/commands/code/engine.ts"
+      ],
+      "internal:commands/code/prompt": [
+        "./js/internal/commands/code/prompt.ts"
       ],
       "internal:commands/coverage": [
         "./js/commands/coverage.ts"

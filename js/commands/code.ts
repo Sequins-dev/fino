@@ -1,0 +1,282 @@
+/**
+ * fino:commands/code — the `fino code` coding agent.
+ *
+ * `fino code "<prompt>"` runs one turn of the Fino coding agent against the
+ * current directory and streams the answer. The agent reads, searches, and
+ * edits files under the project root, runs commands in the sandboxed shell,
+ * and fans work out to sub-agents; a turn ends only once the sub-agents it
+ * started have been reviewed.
+ *
+ * Conversations persist in `.fino/code/sessions.db` under the project root.
+ * `--continue` resumes the most recent session, `--thread <id>` a specific
+ * one, and `fino code sessions` lists them. Continuing first finishes
+ * anything the previous process left behind: a run interrupted mid-step, a
+ * pending approval, or sub-agents still awaiting review.
+ *
+ * ## Modes
+ *
+ * - default (`build`): file edits and shell commands ask for approval. On a
+ *   terminal each one is confirmed; without one they are rejected and the
+ *   agent is told to continue without them.
+ * - `--plan`: read-only tools only; the agent researches and writes a plan.
+ * - `--auto`: edits and commands run without asking.
+ *
+ * The model comes from `--model`/`--provider`, then `FINO_CODE_MODEL`, with
+ * credentials from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
+ * `OPENAI_BASE_URL` for an OpenAI-compatible server.
+ *
+ * ```sh
+ * fino code "why does the h2 test time out?"
+ * fino code --auto --continue "apply the fix and run the tests"
+ * fino code sessions
+ * ```
+ */
+import { join } from '../file/path.ts';
+import { DiskFileSystem } from 'fino:file';
+import { cwd, env } from '../process.ts';
+import { Task, type TaskContext, type TaskJsonValue } from '../task.ts';
+import { sqliteStore, type SqliteStore } from 'fino:store';
+import type { AgentEvent } from 'fino:ai/runtime';
+import type { ProviderOptions } from 'fino:ai/model';
+import type { CodeEngine, TurnResult } from 'internal:commands/code/engine';
+
+interface CodeInput {
+  prompt?: string[] | undefined;
+  model?: string | undefined;
+  provider?: string | undefined;
+  plan?: boolean | undefined;
+  auto?: boolean | undefined;
+  continue?: boolean | undefined;
+  thread?: string | undefined;
+}
+
+const NON_INTERACTIVE_REJECTION =
+  'not approved: fino code is running without a terminal; rerun with --auto to allow it';
+
+async function ensureDirectory(fs: DiskFileSystem, path: string): Promise<void> {
+  try {
+    await fs.mkdir(path);
+  } catch (error) {
+    const stat = await fs.stat(path).catch(() => null);
+    if (!stat?.isDirectory()) throw error;
+  }
+}
+
+function storePath(root: string): string {
+  return join(root, '.fino', 'code', 'sessions.db').toString();
+}
+
+/** Open, creating if needed, the project's store at `<root>/.fino/code/sessions.db`. */
+async function openStore(root: string): Promise<SqliteStore> {
+  const fs = new DiskFileSystem();
+  await ensureDirectory(fs, join(root, '.fino').toString());
+  await ensureDirectory(fs, join(root, '.fino', 'code').toString());
+  return sqliteStore({ path: storePath(root) });
+}
+
+async function projectRoot(ctx: TaskContext): Promise<string> {
+  return new DiskFileSystem().realpath(ctx.cwd ?? cwd());
+}
+
+function write(ctx: TaskContext, text: string): void | Promise<void> {
+  if (ctx.writer.mode === 'text') return ctx.writer.writeText(text);
+}
+
+async function emitJson<T extends TaskJsonValue>(ctx: TaskContext, value: T): Promise<T> {
+  if (ctx.writer.mode === 'json') await ctx.writer.writeJson(value);
+  return value;
+}
+
+function describeCall(name: string, args: unknown): string {
+  const json = JSON.stringify(args ?? {});
+  return `${name} ${json.length > 200 ? `${json.slice(0, 199)}…` : json}`;
+}
+
+const sessionsCommand = new Task({
+  name: 'sessions',
+  description: 'List fino code sessions in this project',
+  outputMode: 'both',
+  run: async function runSessionsCommand(raw: unknown, ctx) {
+    const input = (raw ?? {}) as { archived?: boolean };
+    const { listCodeSessions } = await import('internal:commands/code/engine');
+    const root = await projectRoot(ctx);
+    const exists = await new DiskFileSystem()
+      .stat(storePath(root))
+      .then(() => true)
+      .catch(() => false);
+    if (!exists) {
+      return ctx.writer.mode === 'json'
+        ? emitJson(ctx, { command: 'code sessions', ok: true, sessions: [] })
+        : 'No sessions yet.';
+    }
+    const store = await sqliteStore({ path: storePath(root) });
+    try {
+      const sessions = (await listCodeSessions(store, { archived: input.archived === true })).map(
+        (summary) => ({
+          id: summary.thread.threadId,
+          title: summary.info.title ?? '',
+          updatedAt: new Date(summary.thread.updatedAt).toISOString(),
+          attention: summary.attention,
+        }),
+      );
+      if (ctx.writer.mode === 'json')
+        return emitJson(ctx, { command: 'code sessions', ok: true, sessions });
+      if (sessions.length === 0) {
+        return input.archived ? 'No archived sessions.' : 'No sessions yet.';
+      }
+      const lines = sessions.map(
+        (s) =>
+          `${s.id}  ${s.updatedAt.slice(0, 16).replace('T', ' ')}  ${s.attention.padEnd(7)}  ${s.title}`,
+      );
+      return `${lines.join('\n')}\n\nContinue one with: fino code --thread <id> "<prompt>"`;
+    } finally {
+      await store.close();
+    }
+  },
+  cli: {
+    usage: 'fino code sessions [--archived]',
+    options: [
+      { flags: '--archived', type: 'boolean', description: 'List archived sessions instead' },
+    ],
+  },
+});
+
+async function settleApprovals(
+  engine: CodeEngine,
+  turn: TurnResult,
+  ctx: TaskContext,
+  onEvent: (event: AgentEvent) => void,
+): Promise<TurnResult> {
+  let current = turn;
+  while (current.status === 'suspended' && current.approvals.length > 0) {
+    const approval = current.approvals[0]!;
+    const who = approval.agent === 'main' ? '' : `${approval.agent}: `;
+    const call = describeCall(approval.request.toolName, approval.request.args);
+    const approved = ctx.prompt?.isInteractive
+      ? await ctx.prompt.confirm({ label: `Allow ${who}${call}?`, defaultValue: false })
+      : false;
+    if (!approved && !ctx.prompt?.isInteractive) await write(ctx, `\n[rejected ${who}${call}]\n`);
+    current = await engine.decide(
+      approval,
+      approved
+        ? { approved: true }
+        : {
+            approved: false,
+            reason: ctx.prompt?.isInteractive ? 'the user declined' : NON_INTERACTIVE_REJECTION,
+          },
+      { onEvent, signal: ctx.signal },
+    );
+  }
+  return current;
+}
+
+/** Run one `fino code` turn against the current directory. */
+const command = new Task({
+  name: 'code',
+  description: 'Run the Fino coding agent for one turn',
+  outputMode: 'both',
+  run: async function runCodeCommand(raw: unknown, ctx) {
+    const input = (raw ?? {}) as CodeInput;
+    if (input.plan && input.auto) throw new TypeError('fino code: --plan and --auto conflict');
+    const prompt = (input.prompt ?? []).join(' ').trim();
+    if (prompt === '') throw new TypeError('fino code: the prompt must not be empty');
+    const { CodeEngine, createCodeModel, listCodeSessions } =
+      await import('internal:commands/code/engine');
+    const { HttpClient } = await import('fino:net/http/client');
+    const root = await projectRoot(ctx);
+    // One client for every model, closed on exit: an open pooled connection
+    // would otherwise keep the process alive after the turn.
+    const client = new HttpClient();
+    const model = createCodeModel({
+      model: input.model,
+      provider: input.provider,
+      env,
+      client: client as unknown as ProviderOptions['client'],
+    });
+    const store = await openStore(root).catch(async (error: unknown) => {
+      await client.close();
+      throw error;
+    });
+    try {
+      let threadId = input.thread;
+      if (threadId === undefined && input.continue) {
+        threadId = (await listCodeSessions(store))[0]?.thread.threadId;
+      }
+      const json = ctx.writer.mode === 'json';
+      const engine = await CodeEngine.open({
+        cwd: root,
+        store,
+        model,
+        resolveModel: (id) =>
+          createCodeModel({
+            model: id,
+            env,
+            client: client as unknown as ProviderOptions['client'],
+          }),
+        mode: input.plan ? 'plan' : input.auto ? 'auto' : 'build',
+        ...(threadId !== undefined ? { threadId } : {}),
+        onSubagentEvent: (id, event) => {
+          if (!json && event.type === 'tool_start' && !event.awaitingApproval) {
+            void write(ctx, `\n[${id}: ${event.name}]\n`);
+          }
+        },
+      });
+      let streamed = '';
+      const onEvent = (event: AgentEvent): void => {
+        if (event.type === 'model_event' && event.event.type === 'text_delta') {
+          streamed += event.event.text;
+          if (!json) void write(ctx, event.event.text);
+        } else if (event.type === 'tool_start' && !event.awaitingApproval && !json) {
+          void write(ctx, `\n[${event.name}]\n`);
+        }
+      };
+      const hooks = { onEvent, signal: ctx.signal };
+      const recovered = await engine.recover(hooks);
+      if (recovered) await settleApprovals(engine, recovered, ctx, onEvent);
+      streamed = '';
+      const turn = await settleApprovals(engine, await engine.runTurn(prompt, hooks), ctx, onEvent);
+      if (json) {
+        return emitJson(ctx, {
+          command: 'code',
+          ok: turn.status === 'done',
+          status: turn.status,
+          threadId: engine.threadId,
+          text: turn.text ?? streamed,
+          ...(turn.error !== undefined ? { error: turn.error } : {}),
+        });
+      }
+      await write(ctx, '\n');
+      if (turn.status !== 'done') {
+        const why = turn.error ?? turn.reason ?? turn.status;
+        throw new Error(`fino code: the turn ended ${turn.status}: ${why}`);
+      }
+      return '';
+    } finally {
+      await store.close();
+      await client.close();
+    }
+  },
+  cli: {
+    usage: 'fino code [options] <prompt...>',
+    options: [
+      { flags: '--model', type: 'string', description: 'Model id (default: FINO_CODE_MODEL)' },
+      { flags: '--provider', type: 'string', description: 'Provider: anthropic or openai' },
+      { flags: '--plan', type: 'boolean', description: 'Read-only tools; produce a plan' },
+      { flags: '--auto', type: 'boolean', description: 'Run edits and commands without asking' },
+      { flags: '--continue', type: 'boolean', description: 'Continue the most recent session' },
+      { flags: '--thread', type: 'string', description: 'Continue the session with this id' },
+    ],
+    positionals: [
+      {
+        name: 'prompt',
+        type: 'string',
+        required: true,
+        multiple: true,
+        description: 'What to ask the agent',
+      },
+    ],
+  },
+  children: [sessionsCommand],
+});
+
+export { command as default };
