@@ -562,6 +562,9 @@
       "internal:commands/code/prompt": [
         "./js/internal/commands/code/prompt.ts"
       ],
+      "internal:commands/code/tui": [
+        "./js/internal/commands/code/tui.ts"
+      ],
       "internal:commands/coverage": [
         "./js/commands/coverage.ts"
       ],

@@ -1,0 +1,313 @@
+/** The interactive `fino code` interface, driven through a pty against a scripted model. */
+import { describe, it } from 'fino:test/test';
+import { DiskFileSystem } from 'fino:file';
+import { env, execPath } from 'fino:process';
+import { openPty, type PtyHandle } from 'fino:test/pty';
+import {
+  fakeOpenAI,
+  project,
+  textChunks,
+  toolChunks,
+  transcript,
+  type Chunk,
+  type Scripted,
+} from './code-test-helpers.ts';
+
+const fs = new DiskFileSystem();
+const decoder = new TextDecoder();
+const STARTUP = { timeout: 30_000 };
+const SHIFT_TAB = '\x1b[Z';
+
+type Screen = { text(): string[] };
+const screen = (term: Screen) => term.text().join('\n');
+
+/** Open `fino code` with no prompt on a pty and wait for the status line. */
+async function openTui(root: string, url: string, args: string[] = []): Promise<PtyHandle> {
+  const pty = await openPty(execPath, ['code', ...args], {
+    cols: 100,
+    rows: 30,
+    cwd: root,
+    env: {
+      OPENAI_BASE_URL: url,
+      PATH: env.PATH ?? '/usr/bin:/bin',
+      ...(env.HOME ? { HOME: env.HOME } : {}),
+    },
+  });
+  try {
+    await pty.waitFor((term) => /shift\+tab/.test(screen(term)), STARTUP);
+    // Startup recovery runs briefly as its own turn; let it settle first.
+    await idle(pty);
+  } catch (error) {
+    await pty.close();
+    throw error;
+  }
+  return pty;
+}
+
+async function type(pty: PtyHandle, text: string): Promise<void> {
+  await pty.send(text);
+  await pty.sendKey('enter');
+}
+
+/** Wait until no turn is running. */
+async function idle(pty: PtyHandle): Promise<void> {
+  await pty.waitFor((term) => !/esc to interrupt/.test(screen(term)), STARTUP);
+}
+
+/** Exit once the current turn has settled, so nothing is left to recover. */
+async function exitTui(pty: PtyHandle): Promise<number | null> {
+  await idle(pty);
+  await type(pty, '/exit');
+  return pty.waitExit(STARTUP);
+}
+
+/** Hold a scripted response until `release` is called. */
+function held(chunks: Chunk[]): { response: Scripted; release: () => void } {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { response: () => gate.then(() => chunks), release };
+}
+
+describe('fino code interactive interface', () => {
+  it('commits the conversation above a live footer and exits cleanly', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI([textChunks('Hello from the model.'), textChunks('Second answer.')]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      t.match(screen(pty.term), /build/, 'the status line shows the mode');
+      await type(pty, 'first question');
+      await pty.waitFor((term) => screen(term).includes('Hello from the model.'), STARTUP);
+      t.match(screen(pty.term), /› first question/, 'the user message is committed');
+      await type(pty, 'second question');
+      await pty.waitFor((term) => screen(term).includes('Second answer.'), STARTUP);
+      const text = screen(pty.term);
+      t.ok(
+        text.indexOf('first question') < text.indexOf('Hello from the model.') &&
+          text.indexOf('Hello from the model.') < text.indexOf('second question'),
+        'blocks are committed in order',
+      );
+      t.equal(server.requests.length, 2);
+      t.match(
+        transcript(server.requests[1]!),
+        /Hello from the model\./,
+        'the turns share a thread',
+      );
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('shows complete arguments in scrollback and applies an approved edit', async (t) => {
+    const ws = await project();
+    const content = `${'line\n'.repeat(40)}END_OF_CONTENT`;
+    const server = fakeOpenAI([
+      toolChunks('write_file', { path: 'out.txt', content }),
+      textChunks('Wrote it.'),
+    ]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, 'write a file');
+      await pty.waitFor((term) => /Allow write_file\?/.test(screen(term)), STARTUP);
+      t.match(screen(pty.term), /END_OF_CONTENT/, 'the end of a long argument is on screen');
+      t.notOk(
+        await fs.stat(`${ws.root}/out.txt`).then(
+          () => true,
+          () => false,
+        ),
+        'nothing is written before approval',
+      );
+      await pty.send('y');
+      await pty.waitFor((term) => screen(term).includes('Wrote it.'), STARTUP);
+      t.match(screen(pty.term), /✓ approved write_file/);
+      t.equal(decoder.decode(await fs.readFile(`${ws.root}/out.txt`)), content);
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('rejects an approval and tells the model', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI([
+      toolChunks('shell', { command: 'echo hi' }),
+      textChunks('Skipped the command.'),
+    ]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, 'run something');
+      await pty.waitFor((term) => /Allow shell\?/.test(screen(term)), STARTUP);
+      await pty.send('n');
+      await pty.waitFor((term) => screen(term).includes('Skipped the command.'), STARTUP);
+      t.match(screen(pty.term), /✗ rejected shell/);
+      t.match(transcript(server.requests[1]!), /the user declined/);
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('cycles the mode and withholds mutating tools in plan', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI([textChunks('A plan.'), textChunks('Unattended.')]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await pty.send(SHIFT_TAB);
+      await pty.waitFor((term) => /\bauto\b/.test(screen(term)), STARTUP);
+      await pty.send(SHIFT_TAB);
+      await pty.waitFor((term) => /\bplan\b/.test(screen(term)), STARTUP);
+      await type(pty, 'plan it');
+      await pty.waitFor((term) => screen(term).includes('A plan.'), STARTUP);
+      const planTools = (
+        server.requests[0] as unknown as { tools: { function: { name: string } }[] }
+      ).tools.map((tool) => tool.function.name);
+      t.ok(planTools.includes('read_file'));
+      t.notOk(planTools.includes('write_file') || planTools.includes('shell'), planTools.join(','));
+      await type(pty, '/auto');
+      await pty.waitFor((term) => /\bauto\b/.test(screen(term)), STARTUP);
+      await type(pty, 'go');
+      await pty.waitFor((term) => screen(term).includes('Unattended.'), STARTUP);
+      const autoTools = (
+        server.requests[1] as unknown as { tools: { function: { name: string } }[] }
+      ).tools.map((tool) => tool.function.name);
+      t.ok(autoTools.includes('write_file'), 'auto offers the mutating tools again');
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('interrupts a running turn with Esc, then runs a queued message', async (t) => {
+    const ws = await project();
+    const slow = held(textChunks('Too late.'));
+    const server = fakeOpenAI([slow.response, textChunks('Queued answer.')]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, 'take your time');
+      await pty.waitFor((term) => /esc to interrupt/.test(screen(term)), STARTUP);
+      await pty.sendKey('escape');
+      await pty.waitFor((term) => screen(term).includes('Interrupted.'), STARTUP);
+      slow.release();
+      t.notOk(screen(pty.term).includes('Too late.'), 'the interrupted answer is not shown');
+      await type(pty, 'after the interrupt');
+      await pty.waitFor((term) => screen(term).includes('Queued answer.'), STARTUP);
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      slow.release();
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('queues a message sent while a turn is running', async (t) => {
+    const ws = await project();
+    const slow = held(textChunks('First done.'));
+    const server = fakeOpenAI([slow.response, textChunks('Second done.')]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, 'first');
+      await pty.waitFor((term) => /esc to interrupt/.test(screen(term)), STARTUP);
+      await type(pty, 'second');
+      await pty.waitFor((term) => /queued: second/.test(screen(term)), STARTUP);
+      t.equal(server.requests.length, 1, 'the queued message waits for the turn');
+      slow.release();
+      await pty.waitFor((term) => screen(term).includes('Second done.'), STARTUP);
+      const text = screen(pty.term);
+      t.ok(text.indexOf('First done.') < text.indexOf('› second'), 'it is sent after the turn');
+      t.equal(await exitTui(pty), 0);
+    } finally {
+      slow.release();
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('replays a continued session and starts a new one with /new', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI([textChunks('Remembered answer.'), textChunks('Fresh answer.')]);
+    try {
+      const first = await openTui(ws.root, server.url);
+      try {
+        await type(first, 'remember this');
+        await first.waitFor((term) => screen(term).includes('Remembered answer.'), STARTUP);
+        t.equal(await exitTui(first), 0);
+      } finally {
+        await first.close();
+      }
+      const second = await openTui(ws.root, server.url, ['--continue']);
+      try {
+        await second.waitFor((term) => screen(term).includes('Remembered answer.'), STARTUP);
+        t.match(screen(second.term), /Continuing session code-/);
+        t.match(screen(second.term), /› remember this/);
+        await type(second, '/new');
+        await second.waitFor((term) => /New session code-/.test(screen(term)), STARTUP);
+        await type(second, 'clean slate');
+        await second.waitFor((term) => screen(term).includes('Fresh answer.'), STARTUP);
+        t.notOk(
+          transcript(server.requests[1]!).includes('remember this'),
+          'the new session starts empty',
+        );
+        t.equal(await exitTui(second), 0);
+      } finally {
+        await second.close();
+      }
+    } finally {
+      await server.close();
+      await ws.done();
+    }
+  });
+
+  it('explains unknown commands and lists the help', async (t) => {
+    const ws = await project();
+    const server = fakeOpenAI([]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, '/bogus');
+      await pty.waitFor((term) => /Unknown command \/bogus/.test(screen(term)), STARTUP);
+      await type(pty, '/help');
+      await pty.waitFor((term) => /start a new session/.test(screen(term)), STARTUP);
+      t.equal(server.requests.length, 0, 'commands never reach the model');
+      await pty.sendKey('ctrl+d');
+      t.equal(await pty.waitExit(STARTUP), 0, 'Ctrl+D exits from an empty composer');
+    } finally {
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+  it('exits mid-turn without waiting for the model, restoring the terminal', async (t) => {
+    const ws = await project();
+    const slow = held(textChunks('Never delivered.'));
+    const server = fakeOpenAI([slow.response]);
+    const pty = await openTui(ws.root, server.url);
+    try {
+      await type(pty, 'long job');
+      await pty.waitFor((term) => /› long job[\s\S]*esc to interrupt/.test(screen(term)), STARTUP);
+      t.match(screen(pty.term), /› long job/, 'the message is committed before exit');
+      const started = Date.now();
+      await type(pty, '/exit');
+      t.equal(await pty.waitExit(STARTUP), 0, 'exits while the response is still held');
+      t.ok(Date.now() - started < 10_000, 'the held response is not awaited');
+      // Exit can be observed before the harness has read the final output.
+      await pty.waitFor((term) => !/esc to interrupt|shift\+tab/.test(screen(term)), STARTUP);
+      t.match(screen(pty.term), /› long job/, 'the footer is cleared and the scrollback kept');
+    } finally {
+      slow.release();
+      await pty.close();
+      await server.close();
+      await ws.done();
+    }
+  });
+});
