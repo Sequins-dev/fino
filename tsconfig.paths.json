@@ -1315,6 +1315,9 @@
       "internal:tensor/array": [
         "./js/internal/tensor/array.ts"
       ],
+      "internal:tensor/autograd": [
+        "./js/internal/tensor/autograd.ts"
+      ],
       "internal:tensor/backend": [
         "./js/internal/tensor/backend.ts"
       ],
@@ -1332,6 +1335,12 @@
       ],
       "internal:tensor/dtype": [
         "./js/internal/tensor/dtype.ts"
+      ],
+      "internal:tensor/gradcheck": [
+        "./js/internal/tensor/gradcheck.ts"
+      ],
+      "internal:tensor/grads": [
+        "./js/internal/tensor/grads.ts"
       ],
       "internal:tensor/graph": [
         "./js/internal/tensor/graph.ts"

@@ -2,8 +2,8 @@
 
 Status: landing. The contract below is normative for the implementation as it
 lands. `fino:tensor` is on `main` with the reference CPU device; what the
-[landing plan](#landing-plan) has not reached yet (autograd, random
-generation, GPU devices, `nn`, and `optim`) is not.
+[landing plan](#landing-plan) has not reached yet (random generation, GPU
+devices, `nn`, and `optim`) is not.
 
 ## Decision
 
@@ -817,7 +817,9 @@ engine.
    something can observe it: no operation mutates storage, so a copy cannot
    yet be told from the original.
 5. Autograd and gradcheck. The coverage gate is derived from the cases that
-   actually ran.
+   actually ran. Gradients are first order: the backward pass composes
+   without recording, so higher-order derivatives wait until something needs
+   them.
 6. `Generator` and random operations, with a 64-bit counter and golden vectors.
 7. Platform BLAS as an optional fast path. It is checked against the pure
    reference implementation; it is not the oracle itself.
