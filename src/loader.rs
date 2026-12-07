@@ -954,6 +954,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:kernel/ir/validate", "internal/kernel/ir/validate"),
     source_builtin!("internal:kernel/key", "internal/kernel/key"),
     source_builtin!("internal:kernel/layout", "internal/kernel/layout"),
+    source_builtin!("internal:tensor/dtype", "internal/tensor/dtype"),
+    source_builtin!("internal:tensor/shape", "internal/tensor/shape"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",

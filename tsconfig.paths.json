@@ -1303,6 +1303,12 @@
       "internal:synthetic-direct": [
         "./js/internal/runtime/synthetic-direct.ts"
       ],
+      "internal:tensor/dtype": [
+        "./js/internal/tensor/dtype.ts"
+      ],
+      "internal:tensor/shape": [
+        "./js/internal/tensor/shape.ts"
+      ],
       "internal:test-worker": [
         "./js/internal/test-worker.ts"
       ],
