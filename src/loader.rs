@@ -954,6 +954,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:kernel/ir/validate", "internal/kernel/ir/validate"),
     source_builtin!("internal:kernel/key", "internal/kernel/key"),
     source_builtin!("internal:kernel/layout", "internal/kernel/layout"),
+    source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!("internal:spirv", "internal/spirv/index"),
     source_builtin!("internal:spirv/writer", "internal/spirv/writer"),
     source_builtin!("internal:spirv/opcodes", "internal/spirv/opcodes"),

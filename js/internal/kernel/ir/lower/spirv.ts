@@ -415,7 +415,9 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
       case 'eq':
         return float ? Op.FOrdEqual : Op.IEqual;
       case 'ne':
-        return float ? Op.FOrdNotEqual : Op.INotEqual;
+        // Unordered, as IEEE `!=` and MSL are: NaN differs from everything, so a
+        // NaN is unequal to itself and converts to a true boolean.
+        return float ? Op.FUnordNotEqual : Op.INotEqual;
       case 'lt':
         return float ? Op.FOrdLessThan : signed ? Op.SLessThan : Op.ULessThan;
       case 'le':
@@ -495,6 +497,13 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
     if (fromType.scalar === toScalar) return value;
     if (intWidth(fromType.scalar) === intWidth(toScalar)) {
       return fn.emit(Op.Bitcast, resultType, [value]);
+    }
+    // Widening extends by the source's signedness: `OpSConvert` would sign-extend a
+    // u8, turning 255 into -1. `OpUConvert` must produce an unsigned type, so a u8
+    // widening to i32 goes through u32 and is then reinterpreted.
+    if (fromType.scalar === 'u8' && toSigned) {
+      const wide = fn.emit(Op.UConvert, valType({ scalar: 'u32', lanes: fromType.lanes }), [value]);
+      return fn.emit(Op.Bitcast, resultType, [wide]);
     }
     return fn.emit(toSigned ? Op.SConvert : Op.UConvert, resultType, [value]);
   }

@@ -42,6 +42,19 @@ export function fixtures() {
   vectors.store('output', E.u32(0), E.const(vt('f32', 2), 2));
   vectors.store('output', E.u32(1), E.vec(vt('f32', 2), [E.f32(1), E.f32(2)]));
 
+  // Conversions whose semantics the two lowerings once disagreed on: a NaN is
+  // unequal to itself and converts to true, and a u8 widens without sign.
+  const conversions = new KernelBuilder('conversions', [1, 1, 1]);
+  conversions.buffer('bytes', vt('u8'), 'read');
+  conversions.buffer('floats', vt('f32'), 'read');
+  conversions.buffer('wide', vt('i32'), 'write');
+  conversions.buffer('flags', vt('bool'), 'write');
+  const byte = E.load('bytes', E.u32(0));
+  const float = E.load('floats', E.u32(0));
+  conversions.store('wide', E.u32(0), E.cast(vt('i32'), byte));
+  conversions.store('flags', E.u32(0), E.ne(float, float));
+  conversions.store('flags', E.u32(1), E.cast(vt('bool'), float));
+
   const atomic = new KernelBuilder('atomic_sum', [32, 1, 1]);
   atomic.buffer('output', vt('u32'), 'readwrite');
   atomic.atomicAdd('output', E.u32(0), E.u32(1));
@@ -51,6 +64,7 @@ export function fixtures() {
     vector.build(),
     math.build(),
     vectors.build(),
+    conversions.build(),
     atomic.build(),
   ];
 }
