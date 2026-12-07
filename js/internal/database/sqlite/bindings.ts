@@ -379,6 +379,20 @@ export const SQLITE_IOERR_FSTAT = SQLITE_IOERR | (7 << 8);
  * ```
  * @internal */
 export const SQLITE_IOERR_CLOSE = SQLITE_IOERR | (16 << 8);
+/** Delete I/O error extended code.
+ * ```typescript no_run
+ * import { SQLITE_IOERR_DELETE } from 'internal:database/sqlite/bindings';
+ * void SQLITE_IOERR_DELETE;
+ * ```
+ * @internal */
+export const SQLITE_IOERR_DELETE = SQLITE_IOERR | (10 << 8);
+/** Delete-of-missing-file I/O error extended code, as the unix VFS reports it.
+ * ```typescript no_run
+ * import { SQLITE_IOERR_DELETE_NOENT } from 'internal:database/sqlite/bindings';
+ * void SQLITE_IOERR_DELETE_NOENT;
+ * ```
+ * @internal */
+export const SQLITE_IOERR_DELETE_NOENT = SQLITE_IOERR | (23 << 8);
 /** SQLite not-found result code.
  * ```typescript no_run
  * import { SQLITE_NOTFOUND } from 'internal:database/sqlite/bindings';

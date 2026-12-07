@@ -99,6 +99,9 @@ import {
   SQLITE_IOERR_TRUNCATE,
   SQLITE_IOERR_FSTAT,
   SQLITE_IOERR_CLOSE,
+  SQLITE_IOERR_DELETE,
+  SQLITE_IOERR_DELETE_NOENT,
+  SQLITE_CANTOPEN,
   SQLITE_NOTFOUND,
   SQLITE_LOCK_NONE,
   SQLITE_LOCK_SHARED,
@@ -841,7 +844,10 @@ export class FinoVFS {
           if (pOutFlags) Pointer.writeI32(pOutFlags, 0, flags);
           return SQLITE_OK;
         } catch {
-          return SQLITE_IOERR;
+          // The unix VFS reports every failed open(2) as SQLITE_CANTOPEN, which
+          // SQLite surfaces as "unable to open database file" rather than as a
+          // disk I/O error.
+          return SQLITE_CANTOPEN;
         }
       },
     );
@@ -856,8 +862,12 @@ export class FinoVFS {
           if (typeof unlinkSync !== 'function') return SQLITE_IOERR;
           unlinkSync.call(fs, readCStr(zName));
           return SQLITE_OK;
-        } catch {
-          return SQLITE_IOERR;
+        } catch (err) {
+          // Match the unix VFS so the extended code says whether the file was
+          // already gone, for example a journal removed by another process.
+          return (err as { code?: unknown } | null)?.code === 'ENOENT'
+            ? SQLITE_IOERR_DELETE_NOENT
+            : SQLITE_IOERR_DELETE;
         }
       },
     );
