@@ -819,6 +819,117 @@ describe('CLI commands: test', () => {
       },
     );
   });
+  it('waits for a timed-out body before the next test starts in both run modes', async (t) => {
+    // A promise cannot be cancelled, so a timed-out body keeps running in the
+    // same Realm. Starting the next test alongside it let one slow test corrupt
+    // the shared fixtures of its successors and fail them with unrelated errors.
+    await withTempProject(
+      {
+        'leak.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { timeout } from 'internal:runtime/loop';",
+          'let running = false;',
+          "test('outlives its deadline briefly', async () => {",
+          '  running = true;',
+          '  await timeout(300);',
+          '  running = false;',
+          '});',
+          "test('starts after the earlier body settles', (t) => {",
+          "  t.equal(running, false, 'the timed-out body is no longer running');",
+          '});',
+          '',
+        ].join('\n'),
+        'hooks.test.ts': [
+          "import { afterEach, describe, it } from 'fino:test/test';",
+          "import { timeout } from 'internal:runtime/loop';",
+          'let running = false;',
+          'let afterEachOverlapped = false;',
+          "describe('hooked', () => {",
+          '  afterEach(() => {',
+          '    if (running) afterEachOverlapped = true;',
+          '  });',
+          "  it('outlives its deadline inside a group', async () => {",
+          '    running = true;',
+          '    await timeout(300);',
+          '    running = false;',
+          '  });',
+          "  it('runs after the group body settles', (t) => {",
+          "    t.equal(afterEachOverlapped, false, 'afterEach waited for the body');",
+          '  });',
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        for (const mode of [[], ['--parallel']]) {
+          const label = mode.length === 0 ? 'serial' : 'parallel';
+          const { stdout, result } = await runCli(
+            ['test', ...mode, '--timeout', '200', 'leak.test.ts'],
+            { cwd: dir },
+          );
+          t.equal(result.code, 1, `${label}: the timeout still fails the run`);
+          t.ok(
+            stdout.includes('not ok 1 - outlives its deadline briefly'),
+            `${label}: the timed-out test is reported`,
+          );
+          t.ok(
+            stdout.includes('ok 2 - starts after the earlier body settles') &&
+              !stdout.includes('not ok 2'),
+            `${label}: the next test does not overlap the timed-out body`,
+          );
+          const hooked = await runCli(['test', ...mode, '--timeout', '200', 'hooks.test.ts'], {
+            cwd: dir,
+          });
+          t.ok(
+            hooked.stdout.includes('ok 2 - runs after the group body settles') &&
+              !hooked.stdout.includes('not ok 2'),
+            `${label}: afterEach waits for its own test's timed-out body`,
+          );
+        }
+      },
+    );
+  });
+  it('names a still-running timed-out body in later failures', async (t) => {
+    await withTempProject(
+      {
+        'stuck.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { timeout } from 'internal:runtime/loop';",
+          "test('keeps running long after its deadline', async () => {",
+          '  await timeout(800);',
+          '});',
+          "test('fails while the earlier body runs', (t) => {",
+          "  t.ok(false, 'an unrelated-looking failure');",
+          '});',
+          "test('passes while the earlier body runs', (t) => {",
+          "  t.ok(true, 'a passing test is unaffected');",
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        for (const mode of [[], ['--parallel']]) {
+          const label = mode.length === 0 ? 'serial' : 'parallel';
+          const { stdout, result } = await runCli(
+            ['test', ...mode, '--timeout', '100', 'stuck.test.ts'],
+            { cwd: dir },
+          );
+          t.equal(result.code, 1, `${label}: the run fails`);
+          t.ok(stdout.includes('not ok 2 - fails while the earlier body runs'), `${label}: fails`);
+          t.ok(
+            stdout.includes('ok 3 - passes while the earlier body runs'),
+            `${label}: later tests still run after one bounded wait`,
+          );
+          t.ok(
+            stdout.includes(
+              'test "keeps running long after its deadline" timed out and was still running',
+            ),
+            `${label}: the later failure names the still-running timed-out test`,
+          );
+        }
+      },
+    );
+  });
   it('finishes a parallel run whose worker never reports a group', async (t) => {
     // The original CI stall: one group that never settles holds its admission
     // slot, and everything queued behind it waits for the life of the job.

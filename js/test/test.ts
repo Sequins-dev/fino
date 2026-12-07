@@ -801,7 +801,8 @@ export class TestTimeoutError extends Error {
  * alive, and cancelled as soon as the work settles so a passing test leaves
  * nothing armed behind it. Losing the race does not stop the work: a hung test
  * is reported and the run continues, but whatever it leaked is still leaked —
- * which is what the end-of-run handle report is for.
+ * which is what the end-of-run handle report is for. The caller tracks the
+ * still-running body so later hooks and tests wait for it once before starting.
  */
 async function _withTimeout<T>(timeoutMs: number, name: string, work: Promise<T>): Promise<T> {
   if (timeoutMs <= 0) return work;
@@ -819,6 +820,72 @@ async function _withTimeout<T>(timeoutMs: number, name: string, work: Promise<T>
     deadline.cancel();
   }
 }
+/** A test body that lost its deadline race and may still be running. */
+interface TimedOutBody {
+  name: string;
+  timeoutMs: number;
+  settled: Promise<void>;
+  done: boolean;
+  waited: boolean;
+}
+/**
+ * The most recent timed-out body in this Realm's test module.
+ *
+ * A timed-out body cannot be cancelled, so it keeps running with the same
+ * globals, working directory, and fixtures as every later hook and test. This
+ * is module state rather than run-context state because a parallel worker runs
+ * each top-level entry of a file through its own run context in one Realm.
+ */
+let _timedOutBody: TimedOutBody | null = null;
+function _trackTimedOutBody(name: string, timeoutMs: number, work: Promise<unknown>): void {
+  const body: TimedOutBody = {
+    name,
+    timeoutMs,
+    settled: Promise.resolve(),
+    done: false,
+    waited: false,
+  };
+  const markDone = () => {
+    body.done = true;
+  };
+  body.settled = work.then(markDone, markDone);
+  _timedOutBody = body;
+}
+/**
+ * Before later work starts, give a timed-out body one more deadline to settle.
+ *
+ * The wait happens once per timed-out body, so a body that never settles costs
+ * one extra deadline rather than one per remaining test. The grace timer stays
+ * referenced: the runner itself is waiting on it. The wait reports its own
+ * progress so a supervising parallel coordinator renews its deadline for it.
+ */
+async function _settleTimedOutBody(ctx: RunContext): Promise<void> {
+  const body = _timedOutBody;
+  if (body === null || body.waited || body.done) return;
+  body.waited = true;
+  ctx.onProgress?.('timed-out body: ' + body.name, body.timeoutMs);
+  const grace = _loopTimeout(body.timeoutMs);
+  try {
+    await Promise.race([body.settled, grace]);
+  } finally {
+    grace.cancel();
+  }
+}
+/** Name of a timed-out body that is still running, if any. */
+function _runningTimedOutBody(): string | null {
+  const body = _timedOutBody;
+  return body !== null && !body.done ? body.name : null;
+}
+/**
+ * Explain a failure that overlapped a still-running timed-out body, whose side
+ * effects may be the real cause.
+ */
+function _timedOutBodyNote(name: string): Error {
+  return new Error(
+    `test "${name}" timed out and was still running while this test ran; ` +
+      'this failure may be a side effect of it',
+  );
+}
 async function _runLeaf(
   ctx: RunContext,
   path: string[],
@@ -828,6 +895,7 @@ async function _runLeaf(
   hooks: GroupNode | null,
   inheritedSkip: string | null = null,
 ): Promise<LeafRunResult> {
+  await _settleTimedOutBody(ctx);
   ctx.onProgress?.(entry.name, entry.timeout ?? ctx.timeout);
   const startMs = _nowMs();
   const skipReason = inheritedSkip ?? entry.skip;
@@ -839,10 +907,12 @@ async function _runLeaf(
       diagnostic: null,
     };
   }
+  const overlapped = _runningTimedOutBody();
   const failures: unknown[] = [];
   const metadata: TestMetadata = {};
+  const fullName = [...path, entry.name].join(' > ');
   const t = new TestContext({
-    name: [...path, entry.name].join(' > '),
+    name: fullName,
     onFail(err) {
       failures.push(err);
     },
@@ -870,11 +940,15 @@ async function _runLeaf(
           // Call via scheduleSync so the function executes outside the microtask
           // checkpoint — this allows spin() to drain microtasks correctly.
           if (hooks?.beforeEach) ctx.onProgress?.(entry.name, entry.timeout ?? ctx.timeout);
-          await _withTimeout(
-            entry.timeout ?? ctx.timeout,
-            entry.name,
-            _scheduleSync(() => entry.fn(t)),
-          );
+          const timeoutMs = entry.timeout ?? ctx.timeout;
+          // scheduleSync returns the body's promise; its declaration says void.
+          const work: Promise<unknown> = Promise.resolve(_scheduleSync(() => entry.fn(t)));
+          try {
+            await _withTimeout(timeoutMs, entry.name, work);
+          } catch (e) {
+            if (e instanceof TestTimeoutError) _trackTimedOutBody(fullName, timeoutMs, work);
+            throw e;
+          }
         } catch (e) {
           bodyError = e;
         }
@@ -882,6 +956,7 @@ async function _runLeaf(
       // Run afterEach — always, as long as beforeEach didn't throw.
       if (hooks?.afterEach && beforeError === null) {
         try {
+          await _settleTimedOutBody(ctx);
           ctx.onProgress?.('afterEach: ' + entry.name, ctx.timeout);
           await hooks.afterEach();
         } catch (e) {
@@ -912,8 +987,8 @@ async function _runLeaf(
     return {
       status: 'fail',
       diagnostic: {
-        title: [...path, entry.name].join(' > '),
-        errors: [err],
+        title: fullName,
+        errors: overlapped === null ? [err] : [err, _timedOutBodyNote(overlapped)],
         output,
       },
     };
@@ -957,6 +1032,7 @@ async function _runEntries(
   if (!groupSkip && hooks?.before) {
     const output: ConsoleCaptureRecord[] = [];
     try {
+      await _settleTimedOutBody(ctx);
       ctx.onProgress?.('before: ' + path.join(' > '), ctx.timeout);
       await _captureConsole(ctx, output, () => hooks.before!());
       if (output.length > 0) {
@@ -1041,6 +1117,7 @@ async function _runEntries(
       if (!groupSkip && hooks?.after) {
         const output: ConsoleCaptureRecord[] = [];
         try {
+          await _settleTimedOutBody(ctx);
           ctx.onProgress?.('after: ' + path.join(' > '), ctx.timeout);
           await _captureConsole(ctx, output, () => hooks.after!());
           if (output.length > 0) {
