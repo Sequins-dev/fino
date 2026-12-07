@@ -838,6 +838,15 @@
       "internal:globals/webtransport": [
         "./js/globals/webtransport.ts"
       ],
+      "internal:gpu/cache": [
+        "./js/internal/gpu/cache.ts"
+      ],
+      "internal:gpu/driver": [
+        "./js/internal/gpu/driver.ts"
+      ],
+      "internal:gpu/fake": [
+        "./js/internal/gpu/fake.ts"
+      ],
       "internal:hash/fnv64": [
         "./js/internal/hash/fnv64.ts"
       ],
