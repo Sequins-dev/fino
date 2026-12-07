@@ -1,5 +1,5 @@
 /**
- * internal:tensor/dispatch — elementwise and reduction operations.
+ * internal:tensor/dispatch — elementwise, reduction, and line operations.
  *
  * Each operation is registered with the graph as two halves. When a tensor
  * is composed, `infer` checks dtypes (weak scalars included), broadcasts
@@ -11,10 +11,11 @@
  * @internal
  */
 import { produce, type DeviceArray } from 'internal:tensor/array';
-import { promote, scalarDType, type DType } from 'internal:tensor/dtype';
+import { isFloat, promote, scalarDType, type DType } from 'internal:tensor/dtype';
 import {
   BINARY_OPS,
   COMPARE_OPS,
+  LINE_OPS,
   LOGICAL_OPS,
   REDUCE_OPS,
   UNARY_OPS,
@@ -28,7 +29,9 @@ import {
   type BinaryOp,
   type CompareOp,
   type ElementwiseOp,
+  type LineOp,
   type LogicalOp,
+  type NormKind,
   type OpTypes,
   type ReduceOp,
   type UnaryOp,
@@ -37,6 +40,7 @@ import {
   broadcastAll,
   broadcastStrides,
   formatShape,
+  normalizeAxis,
   normalizeAxes,
   reduceShape,
 } from 'internal:tensor/shape';
@@ -91,6 +95,129 @@ export interface ReduceOptions {
 /** `x` reduced by `op` over some axes. */
 export function reduce(op: ReduceOp, x: Tensor, options: ReduceOptions = {}): Tensor {
   return compose(op, [x], { axes: options.axes ?? null, keep: options.keep ?? false });
+}
+
+/** Softmax of float `x` along `axis`; each line sums to one. */
+export function softmax(x: Tensor, axis = -1): Tensor {
+  return compose('softmax', [x], { axis });
+}
+
+/** Log-softmax of float `x` along `axis`, computed without forming the softmax. */
+export function logSoftmax(x: Tensor, axis = -1): Tensor {
+  return compose('logSoftmax', [x], { axis });
+}
+
+/** Options for {@link layerNorm} and {@link rmsNorm}. */
+export interface NormOptions {
+  /** The axis to normalise along, negative counting from the end; the last by default. */
+  axis?: number;
+  /** Added to the variance before its square root; rounded to `f32`. Defaults to `1e-5`. */
+  epsilon?: number;
+  /** A per-position scale, rank 1 of the axis's size and `x`'s dtype. */
+  weight?: Tensor;
+  /** A per-position shift, rank 1 of the axis's size and `x`'s dtype. */
+  bias?: Tensor;
+}
+
+/** Layer normalisation: each line centred on its mean and scaled to unit variance. */
+export function layerNorm(x: Tensor, options: NormOptions = {}): Tensor {
+  return normalization('layerNorm', x, options);
+}
+
+/** RMS normalisation: each line scaled to a unit root mean square, without centring. */
+export function rmsNorm(x: Tensor, options: NormOptions = {}): Tensor {
+  return normalization('rmsNorm', x, options);
+}
+
+function normalization(op: LineOp, x: Tensor, options: NormOptions): Tensor {
+  const raw = options.epsilon ?? 1e-5;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+    throw new RangeError(`${op} epsilon must be a finite number of at least 0, not ${String(raw)}`);
+  }
+  const { weight, bias } = options;
+  const operands = [x, weight, bias].filter((tensor): tensor is Tensor => tensor !== undefined);
+  // Every backend computes with the same epsilon: the f32 a kernel parameter holds.
+  return compose(op, operands, {
+    axis: options.axis ?? -1,
+    epsilon: Math.fround(raw),
+    weight: weight !== undefined,
+    bias: bias !== undefined,
+  });
+}
+
+const NORM_KINDS: Readonly<Partial<Record<LineOp, NormKind>>> = {
+  layerNorm: 'layer',
+  rmsNorm: 'rms',
+};
+
+// A line operation runs over whole lines of a float `x` along one axis, and
+// its result has `x`'s shape and dtype. Normalisations take their weight and
+// bias, when present, as further operands: rank 1 along the axis.
+for (const op of LINE_OPS) {
+  const kind = NORM_KINDS[op];
+  defineOp(op, {
+    infer(operands, attrs) {
+      const [x, ...affine] = operands;
+      if (x === undefined || typeof x === 'number') throw new TypeError(`${op} takes a tensor`);
+      if (!isFloat(x.dtype)) {
+        throw new TypeError(`${op} needs a float tensor, not ${x.dtype}; cast it first`);
+      }
+      const expected = Number(attrs.weight === true) + Number(attrs.bias === true);
+      if (affine.length !== (kind ? expected : 0)) {
+        throw new TypeError(
+          `${op} takes ${kind ? expected : 0} weight and bias operand(s), not ${affine.length}`,
+        );
+      }
+      const axis = normalizeAxis(attrs.axis as number, x.shape.length);
+      const extent = x.shape[axis]!;
+      for (const operand of affine) {
+        if (
+          typeof operand === 'number' ||
+          operand.dtype !== x.dtype ||
+          operand.shape.length !== 1 ||
+          operand.shape[0] !== extent
+        ) {
+          const got =
+            typeof operand === 'number'
+              ? String(operand)
+              : `${formatShape(operand.shape)} ${operand.dtype}`;
+          throw new RangeError(
+            `${op} over an axis of ${extent} takes [${extent}] ${x.dtype} weights and biases, not ${got}`,
+          );
+        }
+      }
+      return { shape: x.shape, dtype: x.dtype, attrs: { ...attrs, axis } };
+    },
+    run(node, operands) {
+      const [x, ...affine] = operands as DeviceArray[];
+      const { backend, attrs } = node;
+      const axis = attrs.axis as number;
+      return produce(backend, node.shape, node.dtype, (out) => {
+        if (!kind) {
+          backend.softmax(
+            x!.describe(),
+            out.describe(),
+            axis,
+            op === 'logSoftmax',
+            backend.defaultStream,
+          );
+          return;
+        }
+        const weight = attrs.weight ? affine[0]! : null;
+        const bias = attrs.bias ? affine[affine.length - 1]! : null;
+        backend.normalize(
+          kind,
+          x!.describe(),
+          weight?.describe() ?? null,
+          bias?.describe() ?? null,
+          out.describe(),
+          axis,
+          attrs.epsilon as number,
+          backend.defaultStream,
+        );
+      });
+    },
+  });
 }
 
 /**

@@ -204,16 +204,12 @@ describe('tensor reductions', () => {
     t.throws(() => reduce('sum', x, { axes: 2 }), /axis 2 is out of range/);
   });
 
-  it('sums to an infinity rather than NaN once the total is infinite', async (t) => {
-    using x = make([Infinity, 1, -Infinity, 1, 3e38, 3e38], [3, 2], 'f32');
-    await expect(t, reduce('sum', x, { axes: 1 }), 'f32', [3], [Infinity, -Infinity, Infinity]);
-    await expect(
-      t,
-      reduce('mean', x, { axes: 1 }),
-      'f32',
-      [3],
-      [Infinity, -Infinity, Math.fround(3e38)],
-    );
+  it('keeps infinities through a compensated sum', async (t) => {
+    using x = make([Infinity, 1, -1, 2, -Infinity, 1, Infinity, -Infinity], [4, 2], 'f64');
+    await expect(t, reduce('sum', x, { axes: 1 }), 'f64', [4], [Infinity, 1, -Infinity, NaN]);
+    await expect(t, reduce('mean', x, { axes: 1 }), 'f64', [4], [Infinity, 0.5, -Infinity, NaN]);
+    using huge = make([1.7e308, 1.7e308], [2], 'f64');
+    await expect(t, reduce('sum', huge), 'f64', [], [Infinity]);
   });
 
   it('types reductions of integers and bool', async (t) => {

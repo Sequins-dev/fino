@@ -10,6 +10,7 @@ import type {
   DeviceBuffer,
   DeviceEvent,
   ElementwiseOp,
+  NormKind,
   Operand,
   ReduceOp,
   Stream,
@@ -136,6 +137,28 @@ export class FakeBackend implements DeviceBackend {
   ): void {
     this.log.push(
       `reduce ${op} b${this.#own(out.buffer).id} b${this.#own(x.buffer).id} [${axes.join(', ')}] s${stream.id}`,
+    );
+  }
+
+  softmax(x: TensorDesc, out: TensorDesc, axis: number, log: boolean, stream: Stream): void {
+    this.log.push(
+      `${log ? 'logSoftmax' : 'softmax'} b${this.#own(out.buffer).id} b${this.#own(x.buffer).id} ${axis} s${stream.id}`,
+    );
+  }
+
+  normalize(
+    kind: NormKind,
+    x: TensorDesc,
+    weight: TensorDesc | null,
+    bias: TensorDesc | null,
+    out: TensorDesc,
+    axis: number,
+    epsilon: number,
+    stream: Stream,
+  ): void {
+    const affine = [weight, bias].map((desc) => (desc ? `b${this.#own(desc.buffer).id}` : '-'));
+    this.log.push(
+      `normalize ${kind} b${this.#own(out.buffer).id} b${this.#own(x.buffer).id} ${affine.join(' ')} ${axis} ${epsilon} s${stream.id}`,
     );
   }
 

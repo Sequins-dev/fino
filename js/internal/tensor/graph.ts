@@ -16,12 +16,20 @@
  * when the tensor is realized. Composition, scheduling, and execution are
  * therefore generic, and an operation family is one registration.
  *
+ * What one realization runs is a {@link Plan}, whose hash identifies its
+ * structure: operations, attributes, shapes, dtypes, devices, and how values
+ * flow between them, but not which values they are. Two steps of a training
+ * loop that do the same work on new inputs hash equal, which is what lets a
+ * backend reuse whatever it prepared for the first.
+ *
  * @internal
  */
 import type { DeviceArray } from 'internal:tensor/array';
-import type { DeviceBackend } from 'internal:tensor/backend';
+import { formatDevice, type DeviceBackend } from 'internal:tensor/backend';
 import type { DType } from 'internal:tensor/dtype';
 import { formatShape } from 'internal:tensor/shape';
+import { Fnv64 } from 'internal:hash/fnv64';
+import { canonicalText } from 'internal:value/canonical';
 
 /** An operand: another node, or a weak scalar. */
 export type Operand = Node | number;
@@ -77,6 +85,8 @@ export class Node {
   readonly id: number = nextId++;
   readonly op: string;
   readonly attrs: Attrs;
+  /** {@link attrs} as canonical text, which also proves them plain data. */
+  readonly attrText: string;
   readonly shape: readonly number[];
   readonly dtype: DType;
   readonly backend: DeviceBackend;
@@ -94,7 +104,8 @@ export class Node {
   ) {
     this.op = op;
     this.#operands = Object.freeze([...operands]);
-    this.attrs = inferred.attrs;
+    this.attrText = canonicalText(inferred.attrs);
+    this.attrs = Object.freeze(structuredClone(inferred.attrs));
     this.shape = Object.freeze([...inferred.shape]);
     this.dtype = inferred.dtype;
     this.backend = backend;
@@ -186,15 +197,60 @@ export function schedule(targets: readonly Node[]): Node[] {
   return order;
 }
 
+/** The work realizing some targets takes. */
+export class Plan {
+  /** Every node to run, each after its operands. */
+  readonly nodes: readonly Node[];
+  /** The targets, each once. */
+  readonly targets: readonly Node[];
+  // Realizing drops a target's operands, so the hash reads them from here.
+  #operands: readonly (readonly Operand[])[];
+
+  /** Schedule `targets`; throws as {@link schedule} does. */
+  constructor(targets: readonly Node[]) {
+    this.targets = Object.freeze([...new Set(targets)]);
+    this.nodes = Object.freeze(schedule(this.targets));
+    this.#operands = this.nodes.map((node) => node.operands);
+  }
+
+  /**
+   * A 64-bit hash of the plan's structure. Each node folds in its operation,
+   * attributes, device, shape, and dtype, and each operand as the position
+   * of the node in this plan that produces it, an already realized value of
+   * some shape and dtype from outside it, or a scalar. Which targets are
+   * kept is folded in last. Values and their ids never are, so plans doing
+   * the same work on different inputs hash equal. It is computed on each read.
+   */
+  get hash(): bigint {
+    const position = new Map<Node, number>();
+    const fold = new Fnv64();
+    const value = (node: Node) =>
+      position.has(node) ? `@${position.get(node)}` : `x${node.dtype}${formatShape(node.shape)}`;
+    this.nodes.forEach((node, index) => {
+      position.set(node, index);
+      fold.text(node.op).text(node.attrText).text(formatDevice(node.backend.device));
+      fold.text(`${node.dtype}${formatShape(node.shape)}`);
+      const operands = this.#operands[index]!;
+      const references = operands.map((operand) =>
+        operand instanceof Node ? value(operand) : `s${canonicalText(operand)}`,
+      );
+      fold.text(references.join(','));
+    });
+    fold.text(this.targets.map(value).join(','));
+    return fold.value;
+  }
+}
+
 /**
  * Realize `targets`: run every node they need, then keep the targets'
  * results. Results nothing else needs are freed as soon as their last
  * consumer has run. If any operation throws, everything this call produced
- * is freed and no target is realized.
+ * is freed and no target is realized. Returns the plan it ran.
  */
-export function execute(targets: readonly Node[]): void {
-  const order = schedule(targets);
-  if (order.length === 0) return;
+export function execute(targets: readonly Node[]): Plan {
+  const plan = new Plan(targets);
+  const order = plan.nodes;
+  if (order.length === 0) return plan;
   const wanted = new Set(targets);
   const uses = new Map<Node, number>();
   for (const node of order) {
@@ -227,6 +283,7 @@ export function execute(targets: readonly Node[]): void {
   }
   // Every intermediate was freed after its last consumer, so only targets remain.
   for (const [node, array] of results) node.settle(array);
+  return plan;
 }
 
 /** Throw if `array` is not the shape and dtype `node` was inferred to have. */

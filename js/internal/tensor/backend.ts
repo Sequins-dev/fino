@@ -14,9 +14,9 @@
  * @internal
  */
 import { DTYPES, type DType } from 'internal:tensor/dtype';
-import type { ElementwiseOp, ReduceOp } from 'internal:tensor/ops';
+import type { ElementwiseOp, NormKind, ReduceOp } from 'internal:tensor/ops';
 
-export type { ElementwiseOp, ReduceOp };
+export type { ElementwiseOp, NormKind, ReduceOp };
 
 /** An elementwise input: a tensor broadcast to the output's shape, or a scalar. */
 export type Operand = TensorDesc | number;
@@ -203,6 +203,30 @@ export interface DeviceBackend {
     x: TensorDesc,
     out: TensorDesc,
     axes: readonly number[],
+    stream: Stream,
+  ): void;
+  /**
+   * Softmax, or log-softmax when `log` is set, of float `x` along `axis`
+   * into `out` of the same shape and dtype. Each line subtracts its maximum
+   * before exponentiating; a line holding NaN, or only negative infinities,
+   * is NaN throughout.
+   */
+  softmax(x: TensorDesc, out: TensorDesc, axis: number, log: boolean, stream: Stream): void;
+  /**
+   * Layer or RMS normalisation of float `x` along `axis` into `out` of the
+   * same shape and dtype. `layer` subtracts the line's mean; both then
+   * multiply by `1 / sqrt(variance + epsilon)`, the population variance (for
+   * `rms`, the mean square). `weight` and `bias`, when given, are rank-1 of
+   * the axis's size and `x`'s dtype, applied per position along the line.
+   */
+  normalize(
+    kind: NormKind,
+    x: TensorDesc,
+    weight: TensorDesc | null,
+    bias: TensorDesc | null,
+    out: TensorDesc,
+    axis: number,
+    epsilon: number,
     stream: Stream,
   ): void;
 
