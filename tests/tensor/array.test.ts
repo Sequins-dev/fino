@@ -173,3 +173,18 @@ describe('tensor views and storage', () => {
     t.deepEqual([x.rank, x.size, x.device.type], [2, 6, 'cpu']);
   });
 });
+
+describe('device array views', () => {
+  it('aliases storage and refuses a view outside it', async (t) => {
+    using x = fromValues(new ReferenceBackend(), [0, 1, 2, 3], [4], 'f32');
+    using odd = x.view({ shape: [2], strides: [2], offset: 1 });
+    t.equal(odd.storage, x.storage);
+    t.deepEqual(await values(odd), ['1', '3']);
+    t.throws(
+      () => x.view({ shape: [2], strides: [3], offset: 1 }),
+      /a view reaching elements 1 to 4 does not fit storage of 4/,
+    );
+    t.throws(() => x.view({ shape: [2], strides: [1, 1], offset: 0 }), /do not describe/);
+    t.throws(() => x.view({ shape: [2], strides: [0.5], offset: 0 }), /do not describe/);
+  });
+});

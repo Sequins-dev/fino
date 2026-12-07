@@ -175,12 +175,13 @@ owned by the backend and appears only in `TensorDesc`.
 
 User code *can* depend on these consequences:
 
-- `reshape` of contiguous storage returns a new `Tensor` that shares the
-  storage, with no copy and no kernel. Storage is reference-counted: an aliasing
-  handle keeps it alive, and a collected handle releases exactly one reference.
-- `transpose`, `permute`, `slice`, `expand`, and `concat` are graph operations.
-  They may materialise a copy. They are never pointer arithmetic done by the
-  caller.
+- `reshape` of contiguous storage realizes as a view that shares the storage,
+  with no copy and no kernel; of strided storage, as a copy. Storage is
+  reference-counted: an aliasing array keeps it alive, and a collected one
+  releases exactly one reference.
+- `transpose`, `permute`, `slice`, and `expand` realize as views, and launch
+  nothing; `concat` copies. All are graph operations like any other, never
+  pointer arithmetic done by the caller.
 - No operation mutates its inputs. There is no in-place arithmetic, so there
   are no version counters and no aliasing hazards.
 - `detach()` shares storage and drops the gradient edge. `clone()` copies.

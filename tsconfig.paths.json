@@ -1327,6 +1327,12 @@
       "internal:tensor/graph": [
         "./js/internal/tensor/graph.ts"
       ],
+      "internal:tensor/linalg": [
+        "./js/internal/tensor/linalg.ts"
+      ],
+      "internal:tensor/movement": [
+        "./js/internal/tensor/movement.ts"
+      ],
       "internal:tensor/ops": [
         "./js/internal/tensor/ops.ts"
       ],

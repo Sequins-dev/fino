@@ -26,6 +26,7 @@ import {
   contiguousStrides,
   formatShape,
   numel,
+  offsetExtent,
   resolveReshape,
 } from 'internal:tensor/shape';
 import { poolFor, type BufferPool, type Lease } from 'internal:tensor/pool';
@@ -41,12 +42,15 @@ import {
 export class Storage {
   readonly backend: DeviceBackend;
   readonly lease: Lease;
+  /** The bytes asked for; the pooled buffer behind them may be larger. */
+  readonly byteLength: number;
   #pool: BufferPool;
   #references = 1;
 
   /** Take `bytes` from `backend`'s pool, holding one reference. */
   constructor(backend: DeviceBackend, bytes: number) {
     this.backend = backend;
+    this.byteLength = bytes;
     this.#pool = poolFor(backend);
     this.lease = this.#pool.take(bytes, backend.defaultStream);
   }
@@ -85,7 +89,7 @@ export class Storage {
 const finalizer = new FinalizationRegistry<Storage>((storage) => storage.releaseLeaked());
 
 /** How a tensor's elements sit in its storage. */
-interface Layout {
+export interface Layout {
   shape: readonly number[];
   strides: readonly number[];
   offset: number;
@@ -179,6 +183,29 @@ export class DeviceArray {
       strides: contiguousStrides(resolved),
       offset: this.#offset,
     });
+  }
+
+  /**
+   * Another handle on the same storage with `layout`, which must address
+   * only elements inside it: the building block of movement operations,
+   * which launches nothing.
+   */
+  view(layout: Layout): DeviceArray {
+    this.#check();
+    const capacity = Math.floor(this.#storage.byteLength / dtypeInfo(this.dtype).bytes);
+    const shape = checkShape(layout.shape);
+    if (layout.strides.length !== shape.length || !layout.strides.every(Number.isSafeInteger)) {
+      throw new RangeError(
+        `strides ${formatShape(layout.strides)} do not describe ${formatShape(shape)}`,
+      );
+    }
+    const extent = offsetExtent(shape, layout.strides, layout.offset);
+    if (extent !== null && (extent.min < 0 || extent.max >= capacity)) {
+      throw new RangeError(
+        `a view reaching elements ${extent.min} to ${extent.max} does not fit storage of ${capacity}`,
+      );
+    }
+    return this.#alias({ shape, strides: layout.strides, offset: layout.offset });
   }
 
   /** A contiguous tensor with these elements: a new handle sharing storage when already contiguous. */

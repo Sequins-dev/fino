@@ -82,6 +82,20 @@ export type NormKind = 'layer' | 'rms';
 /** An operation over whole lines along one axis, with the output in the input's shape. */
 export type LineOp = 'softmax' | 'logSoftmax' | 'layerNorm' | 'rmsNorm';
 
+/** Whether an index moves whole slices along an axis or chooses per element. */
+export type IndexPer = 'slice' | 'element';
+/** Whether an indexed operation reads from the indexed side or adds into it. */
+export type IndexMode = 'take' | 'accumulate';
+/** The four indexed operations, by `[per, mode]`. */
+export const INDEX_OPS = Object.freeze({
+  indexSelect: ['slice', 'take'],
+  // The adjoint of indexSelect.
+  scatterAdd: ['slice', 'accumulate'],
+  gather: ['element', 'take'],
+  // The adjoint of gather.
+  scatterAddAt: ['element', 'accumulate'],
+} as const satisfies Record<string, readonly [IndexPer, IndexMode]>);
+
 export const UNARY_OPS: readonly UnaryOp[] = Object.freeze(Object.keys(UNARY_RULES) as UnaryOp[]);
 export const BINARY_OPS: readonly BinaryOp[] = Object.freeze([
   'add',

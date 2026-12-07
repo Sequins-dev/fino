@@ -10,6 +10,8 @@ import type {
   DeviceBuffer,
   DeviceEvent,
   ElementwiseOp,
+  IndexMode,
+  IndexPer,
   NormKind,
   Operand,
   ReduceOp,
@@ -159,6 +161,26 @@ export class FakeBackend implements DeviceBackend {
     const affine = [weight, bias].map((desc) => (desc ? `b${this.#own(desc.buffer).id}` : '-'));
     this.log.push(
       `normalize ${kind} b${this.#own(out.buffer).id} b${this.#own(x.buffer).id} ${affine.join(' ')} ${axis} ${epsilon} s${stream.id}`,
+    );
+  }
+
+  indexAxis(
+    per: IndexPer,
+    mode: IndexMode,
+    src: TensorDesc,
+    index: TensorDesc,
+    out: TensorDesc,
+    axis: number,
+    stream: Stream,
+  ): void {
+    this.log.push(
+      `indexAxis ${per} ${mode} b${this.#own(out.buffer).id} b${this.#own(src.buffer).id} b${this.#own(index.buffer).id} ${axis} s${stream.id}`,
+    );
+  }
+
+  matmul(a: TensorDesc, b: TensorDesc, out: TensorDesc, stream: Stream): void {
+    this.log.push(
+      `matmul b${this.#own(out.buffer).id} b${this.#own(a.buffer).id} b${this.#own(b.buffer).id} s${stream.id}`,
     );
   }
 
