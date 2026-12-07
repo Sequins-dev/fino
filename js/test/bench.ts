@@ -215,9 +215,11 @@ function formatStats(stats: RunningStatistics): string {
 /**
  * Options for registering a benchmark measurement with setup and teardown hooks.
  *
- * `setup()` and `teardown()` run outside the measured loop. The value returned
- * by `setup()` is passed to `fn(ctx)` for every timed iteration and then to
- * `teardown(ctx)` once the adaptive one-second sample window completes.
+ * `setup()` and `teardown()` run outside the measured loop and may be async;
+ * each is awaited before timing starts or the result is reported. The value
+ * `setup()` returns (or resolves to) is passed to `fn(ctx)` for every timed
+ * iteration and then to `teardown(ctx)` once the adaptive one-second sample
+ * window completes.
  *
  * ```ts no_run
  * import { bench, type MeasureOptions } from 'fino:test/bench';
@@ -232,13 +234,13 @@ function formatStats(stats: RunningStatistics): string {
  */
 export interface MeasureOptions<T = unknown> {
   /**
-   * Prepare state for the measured function.
+   * Prepare state for the measured function. A returned promise is awaited.
    *
    * ```ts no_run
    * const setup = () => ({ buffer: new Uint8Array(1024) });
    * ```
    */
-  setup?: () => T;
+  setup?: () => T | Promise<T>;
   /**
    * Function measured repeatedly until at least one second of runtime has been sampled.
    *
@@ -248,19 +250,19 @@ export interface MeasureOptions<T = unknown> {
    */
   fn: (ctx: T) => unknown;
   /**
-   * Clean up state created by `setup()`.
+   * Clean up state created by `setup()`. A returned promise is awaited.
    *
    * ```ts no_run
    * const teardown = (_ctx: { close?: () => void }) => {};
    * ```
    */
-  teardown?: (ctx: T) => void;
+  teardown?: (ctx: T) => void | Promise<void>;
 }
 interface PendingMeasurement {
   name: string;
   fn: (ctx?: unknown) => unknown;
   setup: (() => unknown) | undefined;
-  teardown: ((ctx?: unknown) => void) | undefined;
+  teardown: ((ctx?: unknown) => void | Promise<void>) | undefined;
   isGroup?: false;
 }
 interface PendingGroup {
@@ -597,7 +599,9 @@ export class Group {
   async #executeMeasurement({ name, fn, setup, teardown }: PendingMeasurement) {
     const pad = this.#pad();
     const stats = new RunningStatistics();
-    const ctx = setup ? setup() : undefined;
+    // Awaited so an asynchronous setup has finished, and fn receives its value
+    // rather than a promise, before the first timed iteration.
+    const ctx = setup ? await setup() : undefined;
     try {
       do {
         const start = now();
@@ -613,7 +617,7 @@ export class Group {
         stats.record(end - start);
       } while (stats.total < minDurationNs());
     } finally {
-      if (teardown) teardown(ctx);
+      if (teardown) await teardown(ctx);
     }
     _emit(`${pad}${name} - ${formatStats(stats)}`);
     this.#measurements.push({
