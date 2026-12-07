@@ -1,0 +1,343 @@
+/**
+ * internal:tensor/tensor — the tensor handle, its storage, and its lifetime.
+ *
+ * Device memory is invisible to the garbage collector: an eight-byte handle
+ * can pin gigabytes it cannot see. Disposal is therefore explicit, through
+ * `dispose()`, `using`, or {@link tidy}, and a finalizer is only a backstop
+ * that counts what it reclaims so leaks are measurable.
+ *
+ * Storage is reference-counted, because a view such as a contiguous reshape
+ * shares it. Every handle holds exactly one reference, and every way a handle
+ * ends (disposal, a scope, or the finalizer) releases exactly that one, so
+ * freeing an alias can never take memory from under another handle.
+ *
+ * @internal
+ */
+import { decode, elementAsNumber, encode, type HostValue } from 'internal:tensor/codec';
+import { checkScalar, dtypeInfo, type DType, type HostArray } from 'internal:tensor/dtype';
+import { DisposalScopes } from 'internal:tensor/scope';
+import {
+  checkShape,
+  contiguousStrides,
+  formatShape,
+  numel,
+  resolveReshape,
+} from 'internal:tensor/shape';
+import { poolFor, type BufferPool, type Lease } from 'internal:tensor/pool';
+import {
+  formatDevice,
+  requireDType,
+  type Device,
+  type DeviceBackend,
+  type TensorDesc,
+} from 'internal:tensor/backend';
+
+/** A reference-counted device allocation behind one or more tensors. */
+export class Storage {
+  readonly backend: DeviceBackend;
+  readonly lease: Lease;
+  #pool: BufferPool;
+  #references = 1;
+
+  /** Take `bytes` from `backend`'s pool, holding one reference. */
+  constructor(backend: DeviceBackend, bytes: number) {
+    this.backend = backend;
+    this.#pool = poolFor(backend);
+    this.lease = this.#pool.take(bytes, backend.defaultStream);
+  }
+
+  /** Live references; 0 once the buffer has gone back to the pool. */
+  get references(): number {
+    return this.#references;
+  }
+
+  /** Take another reference. */
+  retain(): void {
+    if (this.#references === 0)
+      throw new Error('tensor storage was retained after it was released');
+    this.#references++;
+  }
+
+  /** Drop one reference, returning the buffer to the pool at the last. */
+  release(): void {
+    if (this.#references === 0)
+      throw new Error('tensor storage was released more often than retained');
+    if (--this.#references > 0) return;
+    this.#pool.give(this.lease, this.backend.defaultStream);
+  }
+
+  /**
+   * Drop the one reference of a handle the collector reclaimed, and count
+   * it as a leak. Exactly one: the storage may be shared, and freeing it
+   * outright would pull it from under every other live handle.
+   */
+  releaseLeaked(): void {
+    this.#pool.noteLeak();
+    this.release();
+  }
+}
+
+const finalizer = new FinalizationRegistry<Storage>((storage) => storage.releaseLeaked());
+
+const scopes = new DisposalScopes<Tensor>((value): value is Tensor => value instanceof Tensor);
+
+/** How a tensor's elements sit in its storage. */
+interface Layout {
+  shape: readonly number[];
+  strides: readonly number[];
+  offset: number;
+}
+
+/** A handle on device memory holding elements of one dtype in a logical shape. */
+export class Tensor {
+  readonly dtype: DType;
+  readonly shape: readonly number[];
+  #storage: Storage;
+  #strides: readonly number[];
+  #offset: number;
+  #disposed = false;
+
+  /**
+   * Wrap `storage`, taking over one reference to it that the caller holds.
+   * Use the creation functions rather than this.
+   */
+  constructor(storage: Storage, dtype: DType, layout: Layout) {
+    this.#storage = storage;
+    this.dtype = dtype;
+    this.shape = Object.freeze([...layout.shape]);
+    this.#strides = Object.freeze([...layout.strides]);
+    this.#offset = layout.offset;
+    finalizer.register(this, storage, this);
+    scopes.track(this);
+  }
+
+  /** The device the elements live on. */
+  get device(): Device {
+    return this.#storage.backend.device;
+  }
+
+  /** The backend serving {@link device}. */
+  get backend(): DeviceBackend {
+    return this.#storage.backend;
+  }
+
+  /** The number of elements. */
+  get size(): number {
+    return numel(this.shape);
+  }
+
+  /** The number of axes. */
+  get rank(): number {
+    return this.shape.length;
+  }
+
+  /** Whether {@link dispose} has run. */
+  get disposed(): boolean {
+    return this.#disposed;
+  }
+
+  /** Whether the elements are laid out row-major from the start of the storage view. */
+  get isContiguous(): boolean {
+    if (this.size === 0) return true;
+    const expected = contiguousStrides(this.shape);
+    return this.shape.every((size, axis) => size === 1 || this.#strides[axis] === expected[axis]);
+  }
+
+  /** The storage, for tests that need to see sharing. */
+  get storage(): Storage {
+    this.#check();
+    return this.#storage;
+  }
+
+  /** The descriptor a backend operation receives for this tensor. */
+  describe(): TensorDesc {
+    this.#check();
+    return {
+      buffer: this.#storage.lease.buffer,
+      dtype: this.dtype,
+      shape: this.shape,
+      strides: this.#strides,
+      offset: this.#offset,
+    };
+  }
+
+  /**
+   * The same elements in `shape`, where one `-1` is inferred. A contiguous
+   * tensor shares its storage and launches nothing; any other is copied first.
+   */
+  reshape(shape: readonly number[]): Tensor {
+    this.#check();
+    const resolved = resolveReshape(this.shape, shape);
+    if (!this.isContiguous) {
+      using copy = this.contiguous();
+      return copy.reshape(resolved);
+    }
+    return this.#alias({
+      shape: resolved,
+      strides: contiguousStrides(resolved),
+      offset: this.#offset,
+    });
+  }
+
+  /** A contiguous tensor with these elements: a new handle sharing storage when already contiguous. */
+  contiguous(): Tensor {
+    this.#check();
+    if (this.isContiguous) {
+      return this.#alias({
+        shape: this.shape,
+        strides: contiguousStrides(this.shape),
+        offset: this.#offset,
+      });
+    }
+    return this.clone();
+  }
+
+  /** A contiguous copy in new storage. */
+  clone(): Tensor {
+    this.#check();
+    const out = empty(this.backend, this.shape, this.dtype);
+    if (this.size > 0)
+      this.backend.copyStrided(this.describe(), out.describe(), this.backend.defaultStream);
+    return out;
+  }
+
+  /**
+   * The elements as the dtype's host array, in row-major order. `f16` and
+   * `bf16` come back as a converted `Float32Array`. This waits for the device.
+   */
+  async data(): Promise<HostArray> {
+    return decode(this.dtype, await this.bytes());
+  }
+
+  /** The single element of a one-element tensor, as a number. */
+  async item(): Promise<number> {
+    this.#check();
+    if (this.size !== 1) {
+      throw new RangeError(
+        `item() needs exactly one element, not shape ${formatShape(this.shape)}`,
+      );
+    }
+    return elementAsNumber(await this.data(), 0);
+  }
+
+  /** The elements in their device storage form, row-major. This waits for the device. */
+  async bytes(): Promise<Uint8Array<ArrayBuffer>> {
+    this.#check();
+    const out = new Uint8Array(this.size * dtypeInfo(this.dtype).bytes);
+    if (out.byteLength === 0) return out;
+    // A held handle keeps the storage alive across the wait, even if this
+    // tensor is disposed or collected meanwhile.
+    using source = this.contiguous();
+    const width = dtypeInfo(this.dtype).bytes;
+    await this.backend.read(
+      source.#storage.lease.buffer,
+      source.#offset * width,
+      out,
+      this.backend.defaultStream,
+    );
+    return out;
+  }
+
+  /** Release this handle's reference to its storage. Further use throws; disposing again does nothing. */
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    finalizer.unregister(this);
+    scopes.untrack(this);
+    this.#storage.release();
+  }
+
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
+  toString(): string {
+    const state = this.#disposed ? ', disposed' : '';
+    return `Tensor(${formatShape(this.shape)} ${this.dtype}, ${formatDevice(this.device)}${state})`;
+  }
+
+  #alias(layout: Layout): Tensor {
+    this.#storage.retain();
+    return new Tensor(this.#storage, this.dtype, layout);
+  }
+
+  #check(): void {
+    if (this.#disposed) {
+      throw new Error(
+        `tensor ${formatShape(this.shape)} ${this.dtype} was disposed and cannot be used`,
+      );
+    }
+  }
+}
+
+/**
+ * Run `fn`, disposing every tensor created inside it except those reachable
+ * from its result and those passed to {@link keep}. Surviving tensors pass to
+ * the enclosing `tidy`. If `fn` throws, everything it created is disposed.
+ */
+export function tidy<R>(fn: () => R): R {
+  return scopes.run(fn);
+}
+
+/** Exempt `tensor` from every open {@link tidy}; disposing it becomes the caller's job. */
+export function keep<T extends Tensor>(tensor: T): T {
+  return scopes.keep(tensor);
+}
+
+/** A new contiguous tensor of `shape` and `dtype` whose elements are unspecified. */
+export function empty(backend: DeviceBackend, shape: readonly number[], dtype: DType): Tensor {
+  const checked = checkShape(shape);
+  requireDType(backend, dtype);
+  const storage = new Storage(backend, numel(checked) * dtypeInfo(dtype).bytes);
+  return new Tensor(storage, dtype, {
+    shape: checked,
+    strides: contiguousStrides(checked),
+    offset: 0,
+  });
+}
+
+/** A new tensor holding `bytes`, which must be the dtype's storage form, row-major. */
+export function fromBytes(
+  backend: DeviceBackend,
+  bytes: Uint8Array,
+  shape: readonly number[],
+  dtype: DType,
+): Tensor {
+  const out = empty(backend, shape, dtype);
+  const expected = out.size * dtypeInfo(dtype).bytes;
+  if (bytes.byteLength !== expected) {
+    out.dispose();
+    throw new RangeError(
+      `${bytes.byteLength} bytes do not fill ${formatShape(shape)} ${dtype}, which takes ${expected}`,
+    );
+  }
+  if (expected > 0) backend.write(out.storage.lease.buffer, 0, bytes, backend.defaultStream);
+  return out;
+}
+
+/** A new tensor holding `values` in row-major order, each checked to fit `dtype`. */
+export function fromValues(
+  backend: DeviceBackend,
+  values: ArrayLike<HostValue>,
+  shape: readonly number[],
+  dtype: DType,
+): Tensor {
+  const checked = checkShape(shape);
+  if (values.length !== numel(checked)) {
+    throw new RangeError(`${values.length} values do not fill ${formatShape(checked)}`);
+  }
+  return fromBytes(backend, encode(dtype, values), checked, dtype);
+}
+
+/** A new tensor of `shape` with every element `value`. */
+export function full(
+  backend: DeviceBackend,
+  shape: readonly number[],
+  value: number,
+  dtype: DType,
+): Tensor {
+  checkScalar(dtype, value);
+  const out = empty(backend, shape, dtype);
+  if (out.size > 0) backend.fill(out.describe(), value, backend.defaultStream);
+  return out;
+}

@@ -430,3 +430,52 @@ export function ravel(coords: readonly number[], strides: readonly number[], off
   for (let axis = 0; axis < coords.length; axis++) at += coords[axis]! * strides[axis]!;
   return at;
 }
+
+/**
+ * Call `visit(i, at)` for each element of a `shape` view in row-major order,
+ * where `i` is its flat index and `at` its element offset under `strides`
+ * from `offset`. An odometer, so it neither divides nor allocates per element.
+ */
+export function forEachOffset(
+  shape: readonly number[],
+  strides: readonly number[],
+  offset: number,
+  visit: (i: number, at: number) => void,
+): void {
+  const count = numel(shape);
+  if (count === 0) return;
+  const rank = shape.length;
+  const coords = new Array<number>(rank).fill(0);
+  let at = offset;
+  for (let i = 0; i < count; i++) {
+    visit(i, at);
+    for (let axis = rank - 1; axis >= 0; axis--) {
+      if (++coords[axis]! < shape[axis]!) {
+        at += strides[axis]!;
+        break;
+      }
+      at -= strides[axis]! * (shape[axis]! - 1);
+      coords[axis] = 0;
+    }
+  }
+}
+
+/**
+ * The lowest and highest element offsets a non-empty `shape` view under
+ * `strides` from `offset` reaches; `null` for an empty one.
+ */
+export function offsetExtent(
+  shape: readonly number[],
+  strides: readonly number[],
+  offset: number,
+): { min: number; max: number } | null {
+  if (numel(shape) === 0) return null;
+  let min = offset;
+  let max = offset;
+  for (let axis = 0; axis < shape.length; axis++) {
+    const span = strides[axis]! * (shape[axis]! - 1);
+    if (span < 0) min += span;
+    else max += span;
+  }
+  return { min, max };
+}
