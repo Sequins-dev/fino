@@ -27,6 +27,7 @@ import {
   type GpuProgram,
   type NativeCommand,
 } from './driver.ts';
+import { decodeKir } from './cache.ts';
 import { executeUnified, serial, type UnifiedDispatch } from './unified.ts';
 
 /** The byte new fake buffers are filled with. */
@@ -130,7 +131,7 @@ export function createFakeDriver(options: FakeDriverOptions = {}): FakeGpuDriver
 
 function parse(program: GpuProgram, layout: GpuPipelineLayout): KernelIR {
   if (program.dialect !== 'kir') throw new TypeError(`fake driver cannot run ${program.dialect}`);
-  const ir = JSON.parse(program.source) as KernelIR;
+  const ir = decodeKir(program.source);
   validateKernel(ir);
   if (ir.name !== program.entry) throw new Error(`no entry point '${program.entry}'`);
   if (

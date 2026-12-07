@@ -11,6 +11,8 @@ import { createFakeDriver } from 'internal:gpu/fake';
 import type { GpuDriverInfo } from 'internal:gpu/driver';
 import {
   KernelCache,
+  decodeKir,
+  encodeKir,
   kernelDispatch,
   layoutOf,
   programFor,
@@ -130,7 +132,20 @@ describe('kernel cache: lowering', () => {
     t.equal(spirv.dialect, 'spirv');
     t.equal((spirv as { words: Uint32Array }).words[0], 0x07230203, 'SPIR-V magic');
     const kir = programFor(neg.ir, info('kir'));
-    t.deepEqual(JSON.parse((kir as { source: string }).source), neg.ir);
+    t.deepEqual(decodeKir((kir as { source: string }).source), neg.ir);
+  });
+
+  it('keeps the numbers JSON cannot hold through kir source', (t) => {
+    const specials = [NaN, Infinity, -Infinity, -0, 0, 1.5];
+    const source = encodeKir({ ...neg.ir, name: 'specials', specials } as unknown as Kernel['ir']);
+    const back = (decodeKir(source) as unknown as { specials: number[] }).specials;
+    t.equal(back.length, specials.length);
+    specials.forEach((v, i) => t.ok(Object.is(back[i], v), `${String(v)} survives`));
+    t.equal(
+      JSON.stringify(decodeKir(encodeKir(neg.ir))),
+      JSON.stringify(neg.ir),
+      'ordinary IR is unchanged',
+    );
   });
 
   it('describes the layout a kernel dispatches with', (t) => {

@@ -100,6 +100,12 @@ export interface StridedCopySpec {
   from: ScalarDType;
   /** Defaults to `from`. */
   to?: ScalarDType;
+  /**
+   * Walk the output through the strides instead: read a contiguous `in` and
+   * write each element to its strided place in `out`. The view must not
+   * name any element twice.
+   */
+  scatter?: boolean;
   wg?: number;
 }
 
@@ -107,7 +113,8 @@ export interface StridedCopySpec {
 export const MAX_STRIDED_RANK = 8;
 
 /**
- * Copy any strided view into a contiguous output, converting on the way.
+ * Copy any strided view into a contiguous output, converting on the way, or,
+ * with `scatter`, a contiguous input into a strided view.
  *
  * Backs reshape, permute, expand, slice, and making a strided operand
  * contiguous for the elementwise template: a permutation is an ordering of
@@ -129,14 +136,14 @@ export const stridedCopy: (spec: StridedCopySpec) => Kernel = defineTemplate(
       from: spec.from,
       to: spec.to ?? spec.from,
       wg: checkWorkgroup(spec.wg ?? 256),
+      // Only when set, so a gathering kernel keeps the key it always had.
+      ...(spec.scatter ? { scatter: true } : {}),
     };
   },
   (spec) => {
-    const b = new KernelBuilder(`strided_copy_${spec.rank}_${spec.from}_${spec.to}`, [
-      spec.wg,
-      1,
-      1,
-    ]);
+    const scatter = 'scatter' in spec;
+    const name = scatter ? 'strided_store' : 'strided_copy';
+    const b = new KernelBuilder(`${name}_${spec.rank}_${spec.from}_${spec.to}`, [spec.wg, 1, 1]);
     b.buffer('in', vt(spec.from), 'read');
     b.buffer('out', vt(spec.to), 'write');
     const n = b.param('n');
@@ -154,7 +161,11 @@ export const stridedCopy: (spec: StridedCopySpec) => Kernel = defineTemplate(
         b.assign('rest', E.div(E.var('rest'), shape[axis]!));
         b.assign('src', E.add(E.var('src'), E.mul(coord, strides[axis]!)));
       }
-      b.store('out', i, convertValue(E.load('in', E.var('src')), spec.from, spec.to));
+      if (scatter) {
+        b.store('out', E.var('src'), convertValue(E.load('in', i), spec.from, spec.to));
+      } else {
+        b.store('out', i, convertValue(E.load('in', E.var('src')), spec.from, spec.to));
+      }
     });
     return b.build();
   },

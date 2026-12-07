@@ -444,6 +444,32 @@ function structuralCases(): Case[] {
       expect: { out: want },
     });
   }
+  // The same views, written through: each element of a contiguous input lands
+  // at its strided place, and the elements the view skips keep their value.
+  for (const [name, shape, strides, base] of views.filter(([name]) => name !== 'broadcast')) {
+    const kernel = stridedCopy({ rank: shape.length, from: 'f32', scatter: true });
+    const { params, groups } = stridedCopyParams(shape, strides, base);
+    const want = Array.from(source, () => -1);
+    for (let i = 0; i < params.n!; i++) {
+      let offset = base;
+      for (let rest = i, axis = shape.length - 1; axis >= 0; axis--) {
+        offset += (rest % shape[axis]!) * strides[axis]!;
+        rest = Math.floor(rest / shape[axis]!);
+      }
+      want[offset] = i;
+    }
+    cases.push({
+      name: `strided store ${name}`,
+      kernel,
+      launch: {
+        ir: kernel.ir,
+        groups,
+        params,
+        buffers: { in: source, out: new Float32Array(24).fill(-1) },
+      },
+      expect: { out: want },
+    });
+  }
   // Four threads cover all 24 elements by striding over the grid.
   const narrow = stridedCopy({ rank: 1, from: 'f32', to: 'f16', wg: 4 });
   cases.push({

@@ -96,8 +96,33 @@ export function programFor(
         entry: ir.name,
       };
     case 'kir':
-      return { dialect: 'kir', source: JSON.stringify(ir), entry: ir.name };
+      return { dialect: 'kir', source: encodeKir(ir), entry: ir.name };
   }
+}
+
+/**
+ * `ir` as `kir` source: JSON, except that a number JSON cannot hold (NaN,
+ * an infinity, or minus zero, all of which kernels use as constants) is
+ * written as `{ "$number": "<its String()>" }`.
+ */
+export function encodeKir(ir: KernelIR): string {
+  return JSON.stringify(ir, (_key, value: unknown) =>
+    typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0))
+      ? { $number: Object.is(value, -0) ? '-0' : String(value) }
+      : value,
+  );
+}
+
+/** The kernel IR `source` holds, as {@link encodeKir} wrote it. */
+export function decodeKir(source: string): KernelIR {
+  return JSON.parse(source, (_key, value: unknown) =>
+    typeof value === 'object' &&
+    value !== null &&
+    Object.keys(value).length === 1 &&
+    typeof (value as { $number?: unknown }).$number === 'string'
+      ? Number((value as { $number: string }).$number)
+      : value,
+  ) as KernelIR;
 }
 
 /** A launch of a kernel, with its buffers and parameters by name. */
