@@ -13,7 +13,7 @@
  *
  * @internal
  */
-import type { DType } from 'internal:tensor/dtype';
+import { DTYPES, type DType } from 'internal:tensor/dtype';
 
 /** Which device a tensor lives on. */
 export interface Device {
@@ -156,8 +156,31 @@ export interface DeviceBackend {
    */
   supportsOp(op: string, operands: readonly TensorDesc[]): boolean;
 
+  /**
+   * Store `value`, rounded to `out`'s dtype, in every element `out`
+   * describes. `value` has already been checked to fit that dtype.
+   */
+  fill(out: TensorDesc, value: number, stream: Stream): void;
+  /**
+   * Copy each element `x` describes to the same position in `out`, which has
+   * the same shape and dtype. The bits are copied unchanged, so a NaN payload
+   * or an `i64` beyond the safe integers survives. `x` and `out` must not
+   * overlap.
+   */
+  copyStrided(x: TensorDesc, out: TensorDesc, stream: Stream): void;
+
   /** Release everything the backend holds. */
   dispose(): void;
+}
+
+/** Throw unless `backend` can hold `dtype`, naming the dtypes it can. */
+export function requireDType(backend: DeviceBackend, dtype: DType): void {
+  const supported = backend.caps.dtypes;
+  if (supported.includes(dtype)) return;
+  const listed = DTYPES.filter((candidate) => supported.includes(candidate));
+  throw new TypeError(
+    `device ${formatDevice(backend.device)} does not support ${dtype}; it supports ${listed.join(', ')}`,
+  );
 }
 
 /** Discovers the devices one backend implementation provides. */

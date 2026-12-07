@@ -104,6 +104,16 @@ export class FakeBackend implements DeviceBackend {
     return true;
   }
 
+  fill(out: TensorDesc, value: number, stream: Stream): void {
+    this.log.push(`fill b${this.#own(out.buffer).id} ${value} s${stream.id}`);
+  }
+
+  copyStrided(x: TensorDesc, out: TensorDesc, stream: Stream): void {
+    this.log.push(
+      `copyStrided b${this.#own(out.buffer).id} b${this.#own(x.buffer).id} s${stream.id}`,
+    );
+  }
+
   dispose(): void {
     this.disposed = true;
   }

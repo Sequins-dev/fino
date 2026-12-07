@@ -20,11 +20,12 @@
  * @internal
  */
 import { env } from 'internal:process';
-import { DTYPES, type DType } from 'internal:tensor/dtype';
+import type { DType } from 'internal:tensor/dtype';
 import {
   formatDevice,
   makeDevice,
   parseDevice,
+  requireDType,
   type BackendProvider,
   type Device,
   type DeviceBackend,
@@ -154,12 +155,7 @@ export class DeviceRegistry {
 
   /** Throw unless `device` can hold `dtype`, naming the dtypes it can. */
   requireDType(device: Device, dtype: DType): void {
-    const supported = this.backend(device).caps.dtypes;
-    if (supported.includes(dtype)) return;
-    const listed = DTYPES.filter((candidate) => supported.includes(candidate));
-    throw new TypeError(
-      `device ${formatDevice(device)} does not support ${dtype}; it supports ${listed.join(', ')}`,
-    );
+    requireDType(this.backend(device), dtype);
   }
 
   /** `null` for automatic selection, otherwise the device asked for. */

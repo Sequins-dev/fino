@@ -182,3 +182,15 @@ export class BufferPool {
     return slot;
   }
 }
+
+const pools = new WeakMap<DeviceBackend, BufferPool>();
+
+/** The pool serving `backend` in this Realm, created on first use. */
+export function poolFor(backend: DeviceBackend): BufferPool {
+  let pool = pools.get(backend);
+  if (!pool) {
+    pool = new BufferPool(backend);
+    pools.set(backend, pool);
+  }
+  return pool;
+}

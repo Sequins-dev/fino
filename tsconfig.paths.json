@@ -1309,17 +1309,29 @@
       "internal:tensor/backend": [
         "./js/internal/tensor/backend.ts"
       ],
+      "internal:tensor/codec": [
+        "./js/internal/tensor/codec.ts"
+      ],
       "internal:tensor/dtype": [
         "./js/internal/tensor/dtype.ts"
       ],
       "internal:tensor/pool": [
         "./js/internal/tensor/pool.ts"
       ],
+      "internal:tensor/reference": [
+        "./js/internal/tensor/reference.ts"
+      ],
       "internal:tensor/registry": [
         "./js/internal/tensor/registry.ts"
       ],
+      "internal:tensor/scope": [
+        "./js/internal/tensor/scope.ts"
+      ],
       "internal:tensor/shape": [
         "./js/internal/tensor/shape.ts"
+      ],
+      "internal:tensor/tensor": [
+        "./js/internal/tensor/tensor.ts"
       ],
       "internal:test-worker": [
         "./js/internal/test-worker.ts"
