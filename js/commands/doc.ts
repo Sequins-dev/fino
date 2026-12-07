@@ -270,6 +270,7 @@ interface CachedDocFile {
   includePrivate: boolean;
   mtimeMs: number;
   size: number;
+  json: string;
 }
 interface CurrentDocFile {
   path: string;
@@ -2966,7 +2967,6 @@ async function extractDocsCached(
   if (!sqlite.sqliteAvailable) return extractDocs(inputs, includePrivate);
   const db = await openDocsDb();
   try {
-    await ensureDocsCacheSchema(db);
     return await extractDocsFromCache(db, inputs, includePrivate, options);
   } finally {
     await db.close();
@@ -2976,29 +2976,41 @@ async function openDocsDb(): Promise<DocsDatabase> {
   await ensureDir(docsDir());
   return sqlite.Database.open(docsDbPath()) as Promise<DocsDatabase>;
 }
+/**
+ * Run `fn` in one transaction after ensuring the cache schema.
+ *
+ * Every SQLite page operation is a JS VFS callback that waits for this Realm
+ * to be scheduled, and each autocommit statement is its own lock, journal,
+ * sync, and unlock cycle. Grouping a session's statements into one commit
+ * keeps a doc command's callback count, and so its latency on a contended
+ * reactor, proportional to the data written rather than the statement count.
+ */
+function inDocsCacheTransaction<T>(db: DocsDatabase, fn: () => Promise<T>): Promise<T> {
+  return db.transaction(async () => {
+    await ensureDocsCacheSchema(db);
+    return fn();
+  });
+}
 async function readDocInputMetadata(): Promise<DocInputMetadata | undefined> {
   if (sqlite.sqliteAvailable && (await exists(docsDbPath()))) {
     const db = (await sqlite.Database.open(docsDbPath())) as DocsDatabase;
     try {
-      await ensureDocsCacheSchema(db);
-      const stmt = db.prepare('SELECT key, value FROM doc_meta WHERE key IN (?, ?)');
-      try {
-        const rows = await stmt.all('input_roots', 'type_roots');
-        const byKey = new Map(rows.map((row) => [String(row.key), String(row.value)]));
-        const files = JSON.parse(byKey.get('input_roots') ?? '[]') as unknown;
-        const types = JSON.parse(byKey.get('type_roots') ?? '[]') as unknown;
-        if (
-          Array.isArray(files) &&
-          Array.isArray(types) &&
-          (files.length > 0 || types.length > 0)
-        ) {
-          return {
-            files: files.map(String),
-            types: types.map(String),
-          };
+      const rows = await inDocsCacheTransaction(db, async () => {
+        const stmt = db.prepare('SELECT key, value FROM doc_meta WHERE key IN (?, ?)');
+        try {
+          return await stmt.all('input_roots', 'type_roots');
+        } finally {
+          stmt.finalize();
         }
-      } finally {
-        stmt.finalize();
+      });
+      const byKey = new Map(rows.map((row) => [String(row.key), String(row.value)]));
+      const files = JSON.parse(byKey.get('input_roots') ?? '[]') as unknown;
+      const types = JSON.parse(byKey.get('type_roots') ?? '[]') as unknown;
+      if (Array.isArray(files) && Array.isArray(types) && (files.length > 0 || types.length > 0)) {
+        return {
+          files: files.map(String),
+          types: types.map(String),
+        };
       }
     } finally {
       await db.close();
@@ -3017,32 +3029,30 @@ async function readDocInputMetadata(): Promise<DocInputMetadata | undefined> {
   }
   return undefined;
 }
-async function writeDocInputMetadata(files: string[], types: string[]): Promise<void> {
-  if (!sqlite.sqliteAvailable) return;
-  const db = await openDocsDb();
-  try {
-    await ensureDocsCacheSchema(db);
-    await runDocsStatement(
-      db,
-      'INSERT OR REPLACE INTO doc_meta VALUES (?, ?)',
-      'input_roots',
-      JSON.stringify(files),
-    );
-    await runDocsStatement(
-      db,
-      'INSERT OR REPLACE INTO doc_meta VALUES (?, ?)',
-      'type_roots',
-      JSON.stringify(types),
-    );
-  } finally {
-    await db.close();
-  }
-}
-async function ensureDocsCacheSchema(db: DocsDatabase): Promise<void> {
-  for (const statement of DOCS_CACHE_SCHEMA_STATEMENTS) await db.exec(statement);
+async function storeDocInputMetadata(
+  db: DocsDatabase,
+  files: string[],
+  types: string[],
+): Promise<void> {
   await runDocsStatement(
     db,
     'INSERT OR REPLACE INTO doc_meta VALUES (?, ?)',
+    'input_roots',
+    JSON.stringify(files),
+  );
+  await runDocsStatement(
+    db,
+    'INSERT OR REPLACE INTO doc_meta VALUES (?, ?)',
+    'type_roots',
+    JSON.stringify(types),
+  );
+}
+async function ensureDocsCacheSchema(db: DocsDatabase): Promise<void> {
+  for (const statement of DOCS_CACHE_SCHEMA_STATEMENTS) await db.exec(statement);
+  // OR IGNORE leaves an existing marker untouched instead of rewriting its page.
+  await runDocsStatement(
+    db,
+    'INSERT OR IGNORE INTO doc_meta VALUES (?, ?)',
     'cache_schema_version',
     '1',
   );
@@ -3055,14 +3065,13 @@ async function extractDocsFromCache(
 ): Promise<ApiDoc> {
   const current = await currentDocFiles(inputs);
   const currentKeys = new Set(current.map((file) => file.path));
-  const cached = await readCachedDocFiles(db, includePrivate);
+  // Read the cache in one statement and write changes in one transaction
+  // after parsing, so no SQLite lock is held while files are parsed.
+  const cached = await inDocsCacheTransaction(db, () => readCachedDocFiles(db, includePrivate));
+  const stale = [...cached.values()].filter((cachedFile) => !currentKeys.has(cachedFile.path));
+  const changed: Array<{ file: CurrentDocFile; json: string }> = [];
   const parsedModules: ParsedModuleDoc[] = [];
   const guides: GuideDoc[] = [];
-  for (const [path, cachedFile] of cached) {
-    if (!currentKeys.has(path)) {
-      await deleteCachedDocFile(db, cachedFile.path, cachedFile.kind, includePrivate);
-    }
-  }
   for (const file of current) {
     const cachedFile = cached.get(file.path);
     const fresh =
@@ -3072,14 +3081,12 @@ async function extractDocsFromCache(
       cachedFile.size === file.size;
     let json: string | undefined;
     if (fresh) {
-      json = await readCachedDocFileJson(db, cachedFile.path, cachedFile.kind, includePrivate);
+      json = cachedFile.json;
     } else if (options.shouldParseChanged && !(await options.shouldParseChanged(file))) {
-      json = cachedFile
-        ? await readCachedDocFileJson(db, cachedFile.path, cachedFile.kind, includePrivate)
-        : undefined;
+      json = cachedFile?.json;
     } else {
       json = JSON.stringify(await parseCurrentDocFile(file, includePrivate));
-      await writeCachedDocFile(db, file, includePrivate, json);
+      changed.push({ file, json });
     }
     if (json === undefined) continue;
     const parsed = JSON.parse(json);
@@ -3090,6 +3097,14 @@ async function extractDocsFromCache(
       applySourceOutputPaths(modules, file);
       parsedModules.push(...modules);
     } else guides.push(parsed as GuideDoc);
+  }
+  if (stale.length > 0 || changed.length > 0) {
+    await inDocsCacheTransaction(db, async () => {
+      for (const cachedFile of stale)
+        await deleteCachedDocFile(db, cachedFile.path, cachedFile.kind, includePrivate);
+      for (const { file, json } of changed)
+        await writeCachedDocFile(db, file, includePrivate, json);
+    });
   }
   disambiguateModules(parsedModules);
   resolveReExports(parsedModules, includePrivate);
@@ -3156,7 +3171,7 @@ async function readCachedDocFiles(
   includePrivate: boolean,
 ): Promise<Map<string, CachedDocFile>> {
   const stmt = db.prepare(
-    'SELECT path, kind, include_private, mtime_ms, size FROM doc_files WHERE include_private = ?',
+    'SELECT path, kind, include_private, mtime_ms, size, json FROM doc_files WHERE include_private = ?',
   );
   try {
     const rows = await stmt.all(includePrivate ? 1 : 0);
@@ -3168,26 +3183,11 @@ async function readCachedDocFiles(
           includePrivate: Number(row.include_private) === 1,
           mtimeMs: Number(row.mtime_ms),
           size: Number(row.size),
+          json: String(row.json),
         };
         return [cached.path, cached];
       }),
     );
-  } finally {
-    stmt.finalize();
-  }
-}
-async function readCachedDocFileJson(
-  db: DocsDatabase,
-  path: string,
-  kind: DocFileKind,
-  includePrivate: boolean,
-): Promise<string | undefined> {
-  const stmt = db.prepare(
-    'SELECT json FROM doc_files WHERE path = ? AND kind = ? AND include_private = ?',
-  );
-  try {
-    const rows = await stmt.all(path, kind, includePrivate ? 1 : 0);
-    return rows.length > 0 ? String(rows[0]!.json) : undefined;
   } finally {
     stmt.finalize();
   }
@@ -3755,17 +3755,21 @@ function renderCandidates(title: string, candidates: FlatSymbol[]): string {
     ].join('\n') + '\n'
   );
 }
-async function writeSqliteIndex(api: ApiDoc, dbPath: string): Promise<string> {
+async function writeSqliteIndex(
+  api: ApiDoc,
+  dbPath: string,
+  alsoWrite?: (db: DocsDatabase) => Promise<void>,
+): Promise<string> {
   if (!sqlite.sqliteAvailable) throw new Error('fino doc: sqlite unavailable');
   await ensureDir(dirname(dbPath));
   const db = (await sqlite.Database.open(dbPath)) as DocsDatabase;
   try {
     // Replacing the index is one durable commit. Per-row commits multiply
     // fsync latency and expose a partially rebuilt index if insertion fails.
-    await db.transaction(async () => {
-      await ensureDocsCacheSchema(db);
+    await inDocsCacheTransaction(db, async () => {
       await resetDocsIndex(db);
       await populateDocsIndex(db, api);
+      await alsoWrite?.(db);
     });
     return `Wrote ${dbPath}`;
   } finally {
@@ -3858,17 +3862,23 @@ async function populateDocsIndex(db: DocsDatabase, api: ApiDoc): Promise<void> {
     }
   }
 }
+type DocsStatement = ReturnType<DocsDatabase['prepare']>;
+/** Prepared write statements per connection; `close()` finalizes them. */
+const docsStatements = new WeakMap<DocsDatabase, Map<string, DocsStatement>>();
+/**
+ * Run a write statement, reusing its compiled form on this connection so an
+ * index rebuild costs one native step per row rather than a compile as well.
+ */
 async function runDocsStatement(
   db: DocsDatabase,
   sql: string,
   ...params: unknown[]
 ): Promise<void> {
-  const stmt = db.prepare(sql);
-  try {
-    await stmt.run(...params);
-  } finally {
-    stmt.finalize();
-  }
+  let statements = docsStatements.get(db);
+  if (statements === undefined) docsStatements.set(db, (statements = new Map()));
+  let stmt = statements.get(sql);
+  if (stmt === undefined) statements.set(sql, (stmt = db.prepare(sql)));
+  await stmt.run(...params);
 }
 async function runBuildCommand(
   input: Record<string, unknown>,
@@ -3941,9 +3951,12 @@ async function runBuildCommand(
   written.push(`Wrote ${jsonPath}`);
   await pruneGeneratedOutputs(expectedOutputs);
   await withDocsWriteLock(async () => {
-    written.push(await writeSqliteIndex(api, docsDbPath()));
-    await writeOutputManifest(expectedOutputs);
-    await writeDocInputMetadata(inputRoots, typeRoots);
+    written.push(
+      await writeSqliteIndex(api, docsDbPath(), async (db) => {
+        await replaceOutputManifest(db, expectedOutputs);
+        await storeDocInputMetadata(db, inputRoots, typeRoots);
+      }),
+    );
   });
   const message = written.join('\n');
   if (ctx.writer.mode === 'json') {
@@ -4099,17 +4112,10 @@ function isPrunableDocOutput(path: string): boolean {
 function escapeRegExp(value: string): string {
   return value.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
 }
-async function writeOutputManifest(outputs: Set<string>): Promise<void> {
-  if (!sqlite.sqliteAvailable || !(await exists(docsDbPath()))) return;
-  const db = (await sqlite.Database.open(docsDbPath())) as DocsDatabase;
-  try {
-    await ensureDocsCacheSchema(db);
-    await db.exec('DELETE FROM doc_outputs');
-    for (const output of [...outputs].sort(compareAscii))
-      await runDocsStatement(db, 'INSERT INTO doc_outputs VALUES (?)', output);
-  } finally {
-    await db.close();
-  }
+async function replaceOutputManifest(db: DocsDatabase, outputs: Set<string>): Promise<void> {
+  await db.exec('DELETE FROM doc_outputs');
+  for (const output of [...outputs].sort(compareAscii))
+    await runDocsStatement(db, 'INSERT INTO doc_outputs VALUES (?)', output);
 }
 async function runShowCommand(
   input: Record<string, unknown>,

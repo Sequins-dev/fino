@@ -48,6 +48,58 @@ describe('fino doc: index transactions', () => {
     }
   });
 
+  it('keeps durable syncs bounded as the documented file count grows', async (t) => {
+    // Each SQLite commit is several JS VFS callbacks that wait for this Realm
+    // to be scheduled; per-file commits made `fino doc` time out on contended
+    // runners. Builds and search regeneration must commit a fixed number of
+    // times however many files, outputs, and cache rows they write.
+    const fixture = await createDocTestFixture();
+    const original = File.prototype.syncSync;
+    let syncs = 0;
+    File.prototype.syncSync = function () {
+      syncs++;
+      return original.call(this);
+    };
+    const measure = async (files: number): Promise<{ build: number; search: number }> => {
+      const project = `${fixture.appDir}/files-${files}`;
+      await fixture.fs.mkdir(project);
+      await fixture.fs.mkdir(project + '/src');
+      for (let i = 0; i < files; i++) {
+        await fixture.fs.writeFile(
+          `${project}/src/mod${i}.ts`,
+          new TextEncoder().encode(
+            `/** Module ${i}. */\n\n/** Value ${i}. */\nexport const fileValue${i} = ${i};\n`,
+          ),
+        );
+      }
+      syncs = 0;
+      const build = await runCli(['doc', 'build', 'src', '--format', 'markdown'], project);
+      t.equal(build.result.code, 0, build.stderr);
+      const buildSyncs = syncs;
+      await fixture.fs.unlink(project + '/docs/docs.db');
+      syncs = 0;
+      const search = await runCli(['doc', 'search', `fileValue${files - 1}`], project);
+      t.equal(search.result.code, 0, search.stderr);
+      t.ok(search.stdout.includes(`mod${files - 1}.fileValue${files - 1}`), search.stdout);
+      return { build: buildSyncs, search: syncs };
+    };
+    try {
+      const small = await measure(1);
+      const large = await measure(30);
+      t.ok(
+        large.build <= small.build + 4,
+        `build syncs must not scale per file: small=${small.build}, large=${large.build}`,
+      );
+      t.ok(
+        large.search <= small.search + 4,
+        `search regeneration syncs must not scale per file: small=${small.search}, large=${large.search}`,
+      );
+    } finally {
+      File.prototype.syncSync = original;
+      await removeDocTestFixture(fixture);
+    }
+  });
+
   it('preserves the previous index when replacement fails midway', async (t) => {
     const fixture = await createDocTestFixture();
     const prepare = Database.prototype.prepare;
