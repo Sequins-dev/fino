@@ -14,7 +14,7 @@ import { BINARY_OPS, COMPARE_OPS, LOGICAL_OPS, REDUCE_OPS, UNARY_OPS } from 'int
 const values = async (t: Tensor) => Array.from(await t.data(), Number);
 
 /** Operations that create a value rather than act on a tensor. */
-const CREATION_OPS = ['upload', 'full', 'arange', 'linspace'];
+const CREATION_OPS = ['upload', 'full', 'arange', 'linspace', 'random'];
 
 type Method = (this: Tensor, ...args: unknown[]) => Tensor;
 const method = (name: string) =>
@@ -23,6 +23,7 @@ const method = (name: string) =>
 describe('fino:tensor: surface', () => {
   it('exports exactly the documented values', (t) => {
     t.deepEqual(Object.keys(api).sort(), [
+      'Generator',
       'Tensor',
       'arange',
       'concat',

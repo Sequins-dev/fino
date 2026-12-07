@@ -2,8 +2,8 @@
 
 Status: landing. The contract below is normative for the implementation as it
 lands. `fino:tensor` is on `main` with the reference CPU device; what the
-[landing plan](#landing-plan) has not reached yet (random generation, GPU
-devices, `nn`, and `optim`) is not.
+[landing plan](#landing-plan) has not reached yet (GPU devices, `nn`, and
+`optim`) is not.
 
 ## Decision
 
@@ -308,14 +308,24 @@ produce the *same* stream, not just streams with the same distribution.
 
 Derivations from a `u32` word `x`:
 
-- Uniform `f32` in `[0, 1)`: `(x >>> 8) * 2**-24`.
-- Normal: Box–Muller over two uniforms, with the first clamped away from zero.
+- Uniform in `[0, 1)`: `(x >>> 8) * 2**-24` for `f32` and `f64`; `f16` and
+  `bf16` keep only their significand width, `(x >>> 21) * 2**-11` and
+  `(x >>> 24) * 2**-8`, so the value is exact in its dtype and cannot round
+  up to 1.
+- Normal: Box–Muller over the lane pairs (0, 1) and (2, 3) of a block, with
+  the first uniform clamped to at least `2**-24`; the even lane takes the
+  cosine and the odd lane the sine.
 - `bernoulli(p)`: `uniform < p`.
 - `randint` in `[lo, hi)`: the high word of `x * (hi - lo)`, so there is no
   modulo bias.
 
 Random operations record `{ key, counter }` as node attributes, so replaying a
-recording reproduces the same values.
+recording reproduces the same values. The key is the generator's seed mixed by
+splitmix64, low word first; the counter's high word reaches Philox's second
+counter word, and the third and fourth are 0. Composing reserves the counters,
+so realization order cannot change a value, and a refused composition reserves
+none. Scaling to `[low, high)`, a mean and deviation, or an integer range is
+done in `f64` and rounded once to the dtype.
 
 ### The graph and its plans
 

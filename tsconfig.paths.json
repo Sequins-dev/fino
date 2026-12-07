@@ -1201,6 +1201,9 @@
       "internal:runtime/output-capture": [
         "./js/internal/runtime/output-capture.ts"
       ],
+      "internal:runtime/philox": [
+        "./js/internal/runtime/philox.ts"
+      ],
       "internal:runtime/poll": [
         "./js/internal/runtime/poll.ts"
       ],
@@ -1356,6 +1359,9 @@
       ],
       "internal:tensor/pool": [
         "./js/internal/tensor/pool.ts"
+      ],
+      "internal:tensor/random": [
+        "./js/internal/tensor/random.ts"
       ],
       "internal:tensor/reference": [
         "./js/internal/tensor/reference.ts"
