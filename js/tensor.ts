@@ -69,6 +69,13 @@
  * realize them with the loss to share the work. {@link noGrad} composes
  * without recording, and {@link Tensor.detach} stops gradients at a tensor.
  *
+ * ## Random numbers
+ *
+ * A seeded {@link Generator} makes every random tensor; there is no global
+ * one. Sampling is counter-based Philox4x32-10, so every device computes the
+ * same values for the same generator state, and composing a random tensor
+ * reserves its counters at once, so realization order never changes them.
+ *
  * ## Errors
  *
  * Shape, dtype, device, and range mistakes throw synchronously from the call
@@ -78,8 +85,8 @@
  *
  * ## Not yet here
  *
- * Seeded random generation, GPU devices and moving tensors between devices,
- * `nn` layers, and optimisers are planned and not part of this module yet.
+ * GPU devices and moving tensors between devices, `nn` layers, and
+ * optimisers are planned and not part of this module yet.
  *
  * ## Example
  *
@@ -111,6 +118,13 @@
 export { Tensor, keep, realize, tidy } from 'internal:tensor/tensor';
 export type { BackwardOptions } from 'internal:tensor/tensor';
 export { enableGrad, isGradEnabled, noGrad } from 'internal:tensor/autograd';
+export { Generator } from 'internal:tensor/random';
+export type {
+  BernoulliOptions,
+  GeneratorState,
+  NormalOptions,
+  UniformOptions,
+} from 'internal:tensor/random';
 export {
   arange,
   device,

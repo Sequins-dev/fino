@@ -12,8 +12,9 @@ the results.
 This first release runs on the reference CPU device, which is written for
 exactness, not speed: every float reduction accumulates in `f64`. It is the
 oracle that GPU backends will be tested against. It differentiates
-automatically, in reverse mode. Seeded random numbers, GPU devices, `nn`
-layers, and optimisers are planned and not yet available.
+automatically, in reverse mode, and draws reproducible random numbers from
+explicit seeds. GPU devices, `nn` layers, and optimisers are planned and
+not yet available.
 
 ## Describe, then realize
 
@@ -202,6 +203,42 @@ they share runs once.
 
 Every gradient rule is checked against `f64` finite differences on the
 reference CPU device.
+
+## Random numbers
+
+Random tensors come from a `Generator` you seed yourself. There is no
+global generator, so a program's randomness is always explicit and
+repeatable:
+
+```ts no_run
+import { Generator } from 'fino:tensor';
+
+const rng = new Generator(1234);
+const weights = rng.normal([256, 64], { std: 0.02, requiresGrad: true });
+const noise = rng.uniform([8], { low: -1, high: 1 });
+const tokens = rng.randint(0, 50_000, [4, 128]);
+const keep = rng.bernoulli(0.9, [4, 128]); // bool
+
+const [left, right] = rng.split(2); // independent streams
+```
+
+- `uniform` draws from `[0, 1)` by default, or `[low, high)`, and
+  `normal` from a normal distribution with `mean` and `std`. Both make
+  floats, `f32` by default.
+- `randint(low, high, shape)` draws integers from `[low, high)` evenly, with
+  no modulo bias; the range may span up to `2**32` values.
+- `bernoulli(p, shape)` is `true` with probability `p`, and
+  `bernoulli(probabilities)` draws one trial per element of a float tensor.
+- `split(n)` returns `n` independent generators, for streams that must not
+  depend on how much each other draws, such as one per worker.
+- `rng.state` is the generator's seed and offset, and
+  `Generator.fromState(state)` rebuilds it, for checkpoints.
+
+Sampling is counter-based: each element is computed from the generator's
+key and its own position, with Philox4x32-10. Every device computes the same
+values for the same state, element for element. Composing a random tensor
+reserves its counters immediately, so the values do not depend on when, or in
+what order, tensors are realized.
 
 ## Devices
 

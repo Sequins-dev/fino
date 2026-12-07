@@ -32,6 +32,7 @@ import { concat } from 'internal:tensor/movement';
 import { where } from 'internal:tensor/dispatch';
 import { toleranceFor, withinTolerance, type DType, type HostArray } from 'internal:tensor/dtype';
 import { opNames } from 'internal:tensor/graph';
+import { Generator } from 'internal:tensor/random';
 import { BINARY_OPS, COMPARE_OPS, LOGICAL_OPS, UNARY_OPS } from 'internal:tensor/ops';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
@@ -128,6 +129,36 @@ export function conformanceCases(): ConformanceCase[] {
       arange(0, 1, 0.125, { device, dtype: 'f16' }),
       linspace(-1, 1, 9, { device }).add(arange(9, { device })),
     ],
+  });
+  add({
+    // Counter-based sampling is portable: a device must give the same
+    // values as the reference, element for element, not merely the same
+    // distribution.
+    name: 'creation: random tensors from a seed',
+    covers: ['random', 'lt'],
+    inputs: [{ shape: [3, 5] }],
+    run: ([p], device) => {
+      const generator = new Generator(2024);
+      return [
+        generator.uniform([7, 9], { device }),
+        generator.normal([33], { device, mean: 1, std: 2 }),
+        generator.randint(-5, 300, [4, 5], { device }),
+        generator.randint(0, 2 ** 32, [6], { device, dtype: 'i64' }),
+        generator.bernoulli(p!.abs().div(3)),
+      ];
+    },
+  });
+  add({
+    name: 'creation: random halves',
+    covers: ['random'],
+    inputs: [],
+    run: (_, device) => {
+      const generator = new Generator(5n);
+      return [
+        generator.uniform([17], { device, dtype: 'f16' }),
+        generator.normal([10], { device, dtype: 'bf16' }),
+      ];
+    },
   });
   add({
     name: 'creation: fills and uploads',

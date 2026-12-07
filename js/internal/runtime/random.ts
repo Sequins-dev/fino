@@ -20,7 +20,13 @@ export interface RandomSource {
 
 const MASK_64 = (1n << 64n) - 1n;
 
-function splitMix64(state: bigint): { value: bigint; next: bigint } {
+/**
+ * One SplitMix64 step: the state advanced by the golden-ratio increment, and
+ * that state mixed into a well-distributed 64-bit value.
+ *
+ * @internal
+ */
+export function splitMix64(state: bigint): { value: bigint; next: bigint } {
   const next = (state + 0x9e3779b97f4a7c15n) & MASK_64;
   let value = next;
   value = ((value ^ (value >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK_64;
