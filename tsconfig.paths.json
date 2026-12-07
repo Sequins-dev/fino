@@ -1324,6 +1324,9 @@
       "internal:tensor/backend": [
         "./js/internal/tensor/backend.ts"
       ],
+      "internal:tensor/blas": [
+        "./js/internal/tensor/blas.ts"
+      ],
       "internal:tensor/codec": [
         "./js/internal/tensor/codec.ts"
       ],

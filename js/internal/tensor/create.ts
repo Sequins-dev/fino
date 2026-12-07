@@ -25,6 +25,7 @@ import { checkShape, formatShape } from 'internal:tensor/shape';
 import type { Device, DeviceBackend } from 'internal:tensor/backend';
 import { fromBytes as uploadBytes } from 'internal:tensor/array';
 import { defineOp } from 'internal:tensor/graph';
+import { blasProvider } from 'internal:tensor/blas';
 import { referenceProvider } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
 import {
@@ -36,6 +37,8 @@ import {
 } from 'internal:tensor/tensor';
 
 if (!defaultRegistry.types().includes('cpu')) defaultRegistry.register(referenceProvider());
+// Opt-in: it ranks below the CPU, so registering it changes nothing for 'auto'.
+if (!defaultRegistry.types().includes('blas')) defaultRegistry.register(blasProvider());
 
 /** Where and as what a created tensor is made. */
 export interface CreateOptions {

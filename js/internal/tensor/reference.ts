@@ -140,8 +140,13 @@ export class ReferenceBackend implements DeviceBackend {
   #events = 0;
   #buffers = new Set<ReferenceBuffer>();
 
-  constructor(index = 0) {
-    this.device = makeDevice('cpu', index);
+  /**
+   * A reference device numbered `index`. `type` names it differently for a
+   * backend that extends this one, replacing some operations with a native
+   * fast path and inheriting the rest.
+   */
+  constructor(index = 0, type = 'cpu') {
+    this.device = makeDevice(type, index);
   }
 
   alloc(bytes: number, _stream: Stream): DeviceBuffer {
@@ -611,6 +616,22 @@ export class ReferenceBackend implements DeviceBackend {
       return convert(applyBinary(op as BinaryOp, compute, at(0, i), at(1, i)), compute, out);
     }
     throw new TypeError(`the reference backend has no elementwise operation '${op}'`);
+  }
+
+  /**
+   * @internal The whole buffer `desc` addresses, as its float dtype's typed
+   * array, after checking the view stays inside it. For a backend that
+   * extends this one to hand storage to native code.
+   */
+  floatElements(desc: TensorDesc): Float32Array | Float64Array {
+    if (desc.dtype !== 'f32' && desc.dtype !== 'f64') {
+      throw new TypeError(`floatElements takes f32 or f64, not ${desc.dtype}`);
+    }
+    this.#view(desc);
+    const { buffer } = this.#own(desc.buffer).memory;
+    return desc.dtype === 'f32'
+      ? new Float32Array(buffer, 0, Math.floor(buffer.byteLength / 4))
+      : new Float64Array(buffer, 0, Math.floor(buffer.byteLength / 8));
   }
 
   /** The raw elements `desc` addresses, after checking it stays inside its buffer. */

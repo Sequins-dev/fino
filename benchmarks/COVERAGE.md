@@ -96,7 +96,7 @@ benchmarks, but they are not public builtin coverage targets:
 `benchmarks/net/http/driver.bench.ts`, `benchmarks/net/http/h1.bench.ts`,
 `benchmarks/net/http/h2.bench.ts`, and `benchmarks/net/http/h3.bench.ts`.
 | `fino:uuid` | `benchmarks/uuid.bench.ts` |
-| `fino:tensor` | not yet benchmarked |
+| `fino:tensor` | `benchmarks/tensor.bench.ts` |
 | `fino:format/markdown` | `benchmarks/format/markdown.bench.ts` |
 | `fino:format/mdx` | not yet benchmarked |
 | `fino:template` | `benchmarks/template.bench.ts` |
