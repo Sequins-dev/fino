@@ -771,6 +771,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:parsing/scanner", "parsing/scanner"),
     source_builtin!("fino:semver", "semver"),
     source_builtin!("fino:uuid", "uuid"),
+    source_builtin!("fino:tensor", "tensor"),
     source_builtin!("fino:format/markdown", "format/markdown"),
     source_builtin!("fino:format/mdx", "format/mdx"),
     source_builtin!("fino:template", "template"),
@@ -971,6 +972,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/dispatch", "internal/tensor/dispatch"),
     source_builtin!("internal:tensor/movement", "internal/tensor/movement"),
     source_builtin!("internal:tensor/linalg", "internal/tensor/linalg"),
+    source_builtin!("internal:tensor/create", "internal/tensor/create"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",

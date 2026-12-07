@@ -391,6 +391,9 @@
       "fino:template": [
         "./js/template.ts"
       ],
+      "fino:tensor": [
+        "./js/tensor.ts"
+      ],
       "fino:test/assert": [
         "./js/test/assert.ts"
       ],
@@ -1317,6 +1320,9 @@
       ],
       "internal:tensor/codec": [
         "./js/internal/tensor/codec.ts"
+      ],
+      "internal:tensor/create": [
+        "./js/internal/tensor/create.ts"
       ],
       "internal:tensor/dispatch": [
         "./js/internal/tensor/dispatch.ts"
