@@ -1321,6 +1321,9 @@
       "internal:tensor/codec": [
         "./js/internal/tensor/codec.ts"
       ],
+      "internal:tensor/conformance": [
+        "./js/internal/tensor/conformance.ts"
+      ],
       "internal:tensor/create": [
         "./js/internal/tensor/create.ts"
       ],
