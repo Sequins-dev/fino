@@ -92,6 +92,8 @@ export const Op = {
   UConvert: 113,
   SConvert: 114,
   FConvert: 115,
+  LogicalEqual: 164,
+  LogicalNotEqual: 165,
   LogicalOr: 166,
   LogicalAnd: 167,
   LogicalNot: 168,

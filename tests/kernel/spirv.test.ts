@@ -42,6 +42,18 @@ describe('kernel SPIR-V lowering', () => {
     s.let('sum', vt('f32'), E.subgroup('add', E.f32(1)));
     t.throws(() => lowerToSPIRV(s.build()), /subgroup/);
   });
+  it('compares booleans with logical opcodes, not integer ones', async (t) => {
+    const { lowerToSPIRV } = await import('internal:kernel/spirv');
+    const b = new KernelBuilder('bool_compare', [1, 1, 1]);
+    b.buffer('flags', vt('bool'), 'readwrite');
+    const first = E.load('flags', E.u32(0));
+    const second = E.load('flags', E.u32(1));
+    b.store('flags', E.u32(2), E.eq(first, second));
+    b.store('flags', E.u32(3), E.ne(first, second));
+    const words = lowerToSPIRV(b.build());
+    t.equal(countOp(words, Op.LogicalEqual), 1);
+    t.equal(countOp(words, Op.LogicalNotEqual), 1);
+  });
   it('has the required Khronos validator', (t) => {
     t.ok(validator !== null || env.FINO_REQUIRE_SPIRV !== '1', 'install spirv-val when required');
   });

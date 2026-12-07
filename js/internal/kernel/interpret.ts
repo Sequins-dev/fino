@@ -19,14 +19,17 @@
  * - reading a shared-array element no thread of the workgroup has written;
  * - a barrier not reached by every thread of the workgroup, or reached at
  *   different places;
- * - integer division or remainder by zero, and `i32` overflow on `-x`, `abs`,
- *   or `INT_MIN / -1`;
+ * - integer division or remainder by zero, and `i32` overflow on `-x`,
+ *   `abs`, or `INT_MIN / -1`;
+ * - a float remainder by zero;
  * - a shift by at least the operand's bit width;
  * - `u8` arithmetic leaving `0..255`, since one dialect promotes it to 32 bits;
  * - converting NaN, an infinity, or an out-of-range float to an integer;
  * - `min`, `max`, `clamp`, or a subgroup `min`/`max` of NaN, which
  *   `GLSL.std.450` leaves undefined;
  * - `pow` with a negative base, or a zero base and non-positive exponent;
+ * - `log` or `rsqrt` of zero or a negative number, and `sqrt` of a
+ *   negative number, which `GLSL.std.450` also leaves undefined;
  * - a loop whose step does not advance it, or whose counter would wrap;
  * - arithmetic on `bf16`, which neither dialect computes portably; `bf16` is
  *   a storage type, converted to `f32` before arithmetic.
@@ -355,6 +358,7 @@ function arith(s: ScalarDType, op: BinOp, a: number, b: number, fault: Fault): n
       case 'div':
         return roundTo(s, a / b);
       case 'mod':
+        if (b === 0) throw fault('float remainder by zero is undefined');
         return roundTo(s, a % b);
       case 'min':
       case 'max':
@@ -943,10 +947,13 @@ function mathCall(fn: MathFn, s: ScalarDType, args: number[], fault: Fault): num
     case 'exp':
       return roundTo(s, Math.exp(x));
     case 'log':
+      if (x <= 0) throw fault(`log(${x}) is undefined`);
       return roundTo(s, Math.log(x));
     case 'sqrt':
+      if (x < 0) throw fault(`sqrt(${x}) is undefined`);
       return roundTo(s, Math.sqrt(x));
     case 'rsqrt':
+      if (x <= 0) throw fault(`rsqrt(${x}) is undefined`);
       return roundTo(s, 1 / Math.sqrt(x));
     case 'tanh':
       return roundTo(s, Math.tanh(x));
