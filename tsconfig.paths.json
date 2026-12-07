@@ -895,6 +895,12 @@
       "internal:kernel/ir/validate": [
         "./js/internal/kernel/ir/validate.ts"
       ],
+      "internal:kernel/key": [
+        "./js/internal/kernel/key.ts"
+      ],
+      "internal:kernel/layout": [
+        "./js/internal/kernel/layout.ts"
+      ],
       "internal:kernel/msl": [
         "./js/internal/kernel/ir/lower/msl.ts"
       ],
@@ -1539,6 +1545,9 @@
       ],
       "internal:user-cache": [
         "./js/internal/user-cache.ts"
+      ],
+      "internal:value/canonical": [
+        "./js/internal/value/canonical.ts"
       ],
       "internal:value/equal": [
         "./js/internal/value/equal.ts"
