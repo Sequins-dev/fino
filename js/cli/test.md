@@ -50,6 +50,13 @@ Every test body runs under a deadline. A test that exceeds it fails with a
 rather than a run that never finishes. The default is 60 seconds; `--timeout`
 changes it for the whole run and `--timeout 0` disables it.
 
+A timed-out body cannot be cancelled, so it keeps running in the same Realm,
+with the same working directory, globals, and fixtures. Before the next hook or
+test in that Realm starts, the runner waits for the timed-out body to settle,
+for at most that test's deadline again. If it is still running after that, the
+run continues, and any later test that fails while it runs has a note naming
+the timed-out test in its failure details.
+
 A test that is legitimately slower than the run-wide limit can raise its own
 without loosening the default for everything else:
 

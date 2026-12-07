@@ -176,7 +176,7 @@
   "js/test/assert.ts": 1,
   "js/test/mock.ts": 1,
   "js/test/pty.ts": 1,
-  "js/test/test.ts": 3,
+  "js/test/test.ts": 2,
   "js/text/tokenizer.ts": 1,
   "js/tty/inline.ts": 1,
   "js/tty/style.ts": 2,

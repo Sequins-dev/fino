@@ -76,7 +76,9 @@ Every test body runs under a deadline, 60 seconds by default, so a hang is
 reported as one failing test rather than a run that never ends. `--timeout`
 changes the run-wide value and `--timeout 0` disables it; a single test that is
 legitimately slower can raise its own with `{ timeout: 300_000 }` rather than
-loosening the default for everything else.
+loosening the default for everything else. A timed-out body keeps running, so
+the next hook or test waits for it once, for up to its deadline again. If it
+is still running, later failures name it rather than looking unrelated.
 
 Groups that exercise process-global state or strict scheduling deadlines can
 use `{ exclusive: true }`. The parallel runner drains active work before the
