@@ -106,6 +106,66 @@ describe('bench Group', () => {
       'teardown runs after a thrown measurement',
     );
   });
+  it('awaits async setup and teardown around the measured body', async (t) => {
+    const events: string[] = [];
+    const group = new Group('async lifecycle');
+    group.measure('async setup measure', {
+      async setup() {
+        await Promise.resolve();
+        events.push('setup');
+        return { calls: 0 };
+      },
+      fn(ctx) {
+        if (ctx.calls === 0) events.push(ctx instanceof Promise ? 'fn:promise' : 'fn:value');
+        ctx.calls++;
+      },
+      async teardown(ctx) {
+        await Promise.resolve();
+        events.push(`teardown:${ctx.calls > 0}`);
+      },
+    });
+    const logs = await withBenchMinNs('1000', () => captureBenchLogs(() => group.finalize()));
+    t.deepEqual(
+      events,
+      ['setup', 'fn:value', 'teardown:true'],
+      'fn receives the resolved setup value and teardown settles before finalize resolves',
+    );
+    t.ok(
+      logs.some((line) => line.includes('async setup measure - ')),
+      'the measurement is reported',
+    );
+  });
+  it('rejects finalize when an async setup or teardown rejects', async (t) => {
+    const setupFails = new Group('setup failure');
+    let measured = false;
+    setupFails.measure('never measured', {
+      async setup() {
+        throw new Error('setup failed');
+      },
+      fn() {
+        measured = true;
+      },
+    });
+    await t.rejects(
+      () => withBenchMinNs('1000', () => captureBenchLogs(() => setupFails.finalize())),
+      /setup failed/,
+      'a rejected setup rejects finalize',
+    );
+    t.equal(measured, false, 'the body never runs without its context');
+
+    const teardownFails = new Group('teardown failure');
+    teardownFails.measure('measured', {
+      fn() {},
+      async teardown() {
+        throw new Error('teardown failed');
+      },
+    });
+    await t.rejects(
+      () => withBenchMinNs('1000', () => captureBenchLogs(() => teardownFails.finalize())),
+      /teardown failed/,
+      'a rejected teardown rejects finalize',
+    );
+  });
 });
 describe('bench run()', () => {
   it('runs registered suites and applies top-level and nested filtering', async (t) => {
