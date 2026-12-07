@@ -43,6 +43,8 @@ if (argv[1] === '--sandbox-launcher') {
 }
 const cliArgv = normalizeCliArgv(argv.slice(1));
 const wantsJson = cliArgv.includes('--json');
+// `throw undefined` is legal, so the failure is tracked apart from its value.
+let commandFailed = false;
 let commandError: unknown;
 try {
   const result = await root.parse(
@@ -68,18 +70,22 @@ try {
   );
   if (typeof result === 'string' && result.length > 0) console.log(result);
 } catch (error) {
+  commandFailed = true;
   commandError = error;
 }
 try {
   await runShutdownHooks();
 } catch (error) {
-  commandError ??= error;
+  if (!commandFailed) commandError = error;
+  commandFailed = true;
 }
 try {
   const summary = await finishCoverage();
   if (summary !== null && !wantsJson) console.log(coverageComments(summary));
 } catch (error) {
-  if (commandError === undefined) commandError = error;
-  else console.error(`[coverage] ${error instanceof Error ? error.message : String(error)}`);
+  if (!commandFailed) {
+    commandFailed = true;
+    commandError = error;
+  } else console.error(`[coverage] ${error instanceof Error ? error.message : String(error)}`);
 }
-if (commandError !== undefined) throw commandError;
+if (commandFailed) throw commandError ?? new Error('the command failed without an error value');

@@ -64,6 +64,8 @@ function processProfileRequested(args: string[]): boolean {
 }
 
 let done = false;
+// `throw undefined` is legal, so the failure is tracked apart from its value.
+let failed = false;
 let caughtError: unknown;
 const profileRequested = processProfileRequested(argv.slice(1));
 if (profileRequested) beginProcessProfiling();
@@ -72,7 +74,8 @@ installProcessReadinessController(readiness);
 readiness.start();
 const command = runReactorPool('internal:scheduler/bootstrap');
 
-async function settleCommand(error?: unknown): Promise<void> {
+async function settleCommand(commandFailed: boolean, error?: unknown): Promise<void> {
+  failed = commandFailed;
   caughtError = error;
   if (profileRequested) {
     try {
@@ -80,8 +83,10 @@ async function settleCommand(error?: unknown): Promise<void> {
       const { DiskFileSystem } = await import('../file/fs.ts');
       await new DiskFileSystem().writeFile('profile.pb', profile);
     } catch (profileError) {
-      if (caughtError === undefined) caughtError = profileError;
-      else
+      if (!failed) {
+        failed = true;
+        caughtError = profileError;
+      } else
         console.error(
           `[profile] ${profileError instanceof Error ? profileError.message : String(profileError)}`,
         );
@@ -93,10 +98,10 @@ async function settleCommand(error?: unknown): Promise<void> {
 
 void command.then(
   function onCommandDone() {
-    return settleCommand();
+    return settleCommand(false);
   },
   function onCommandError(error) {
-    return settleCommand(error);
+    return settleCommand(true, error);
   },
 );
 
@@ -105,8 +110,8 @@ driveLoop(
     return done;
   },
   function onMainLoopDone() {
-    if (caughtError !== undefined) {
-      console.error(caughtError);
+    if (failed) {
+      console.error(caughtError ?? new Error('the command failed without an error value'));
       exit(1);
     }
   },
