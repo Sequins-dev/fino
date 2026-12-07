@@ -359,6 +359,30 @@ new inputs hash equal, and a weight realized once and used every step is an
 external input to each. That is what lets a backend reuse what it prepared for
 an earlier, identical plan.
 
+#### Elementwise fusion
+
+A backend may provide `fusion`, which accepts and runs a `FusedProgram`: a
+list of elementwise steps, each reading inputs, earlier steps, and weak
+scalars, as plain data. Realizing groups the schedule first
+(`internal:tensor/fusion`). An elementwise node joins its consumer's region
+when that consumer is its only reader, it is not a target, both are elementwise
+on the same fusing backend with one shape, and the backend accepts the grown
+program. Otherwise it runs alone.
+
+Fusion must not change a value. A fused program stores, bit for bit, what its
+steps would store one at a time. That rules out two things:
+
+- An interior value whose dtype the kernel type cannot hold exactly. The GPU
+  backend keeps `f16` and `bf16` interiors in memory.
+- Floating-point contraction. Metal fuses `a * b + c` into one `fma` unless the
+  source says `#pragma METAL fp contract(off)`, which the MSL lowering now
+  emits. The Vulkan adapter needs the same guarantee from SPIR-V
+  (`NoContraction`) before it fuses.
+
+The GPU backend fuses unary, binary, and compare operations that share a kernel
+type. Each step is a named value computed once, so a step read twice is not
+repeated.
+
 #### Device classes and partitioning
 
 There are two device classes:

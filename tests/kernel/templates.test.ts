@@ -740,4 +740,58 @@ describe('kernel templates', () => {
     }).out!;
     t.deepEqual(Array.from(out), [2.5, 4.5, 6.5]);
   });
+
+  it('computes named values once, each over those before it', (t) => {
+    const contiguous = { dtype: 'f32', layout: 'contiguous' } as const;
+    const base = { name: 'square', inputs: [contiguous], out: 'f32' } as const;
+    const kernel = elementwise({
+      ...base,
+      lets: [
+        { name: 'v0', value: E.add(input(0), E.f32(1)) },
+        { name: 'v1', value: E.mul(E.let('v0'), E.let('v0')) },
+      ],
+      body: E.sub(E.let('v1'), E.let('v0')),
+    });
+    const out = interpret({
+      ir: kernel.ir,
+      groups: [1, 1, 1],
+      params: { n: 3 },
+      buffers: { in0: new Float32Array([1, 2, -1]), out: new Float32Array(3) },
+    }).out!;
+    t.deepEqual(Array.from(out), [2, 6, 0]);
+    const plain = elementwise({ ...base, body: input(0) });
+    t.equal(
+      plain.key,
+      elementwise({ ...base, lets: [], body: input(0) }).key,
+      'no values keys as before',
+    );
+    t.notEqual(kernel.key, plain.key);
+    t.throws(
+      () => elementwise({ ...base, lets: [{ name: 'out', value: input(0) }], body: input(0) }),
+      /value name 'out' is reserved/,
+    );
+    t.throws(
+      () =>
+        elementwise({
+          ...base,
+          scalars: [{ name: 'k', type: 'f32' }],
+          lets: [{ name: 'k', value: input(0) }],
+          body: input(0),
+        }),
+      /value name 'k' is reserved or already used/,
+    );
+    t.throws(
+      () =>
+        elementwise({
+          ...base,
+          lets: [
+            { name: 'v0', value: E.let('v1') },
+            { name: 'v1', value: input(0) },
+          ],
+          body: input(0),
+        }),
+      /'v1' is not in scope/,
+      'a value reads only those before it',
+    );
+  });
 });

@@ -16,6 +16,11 @@
  * when the tensor is realized. Composition, scheduling, and execution are
  * therefore generic, and an operation family is one registration.
  *
+ * Realizing groups what it runs first: on a backend with
+ * {@link DeviceBackend.fusion}, a chain or tree of elementwise operations
+ * whose interior values nothing else reads runs as one fused program, which
+ * stores exactly what running them one at a time would.
+ *
  * What one realization runs is a {@link Plan}, whose hash identifies its
  * structure: operations, attributes, shapes, dtypes, devices, and how values
  * flow between them, but not which values they are. Two steps of a training
@@ -24,10 +29,17 @@
  *
  * @internal
  */
-import type { DeviceArray } from 'internal:tensor/array';
-import { formatDevice, type DeviceBackend } from 'internal:tensor/backend';
+import { produce, type DeviceArray } from 'internal:tensor/array';
+import {
+  formatDevice,
+  type DeviceBackend,
+  type FusedArg,
+  type FusedProgram,
+  type FusedStep,
+} from 'internal:tensor/backend';
 import type { DType } from 'internal:tensor/dtype';
-import { formatShape } from 'internal:tensor/shape';
+import { groupRegions, type Region } from 'internal:tensor/fusion';
+import { broadcastStrides, formatShape } from 'internal:tensor/shape';
 import { Fnv64 } from 'internal:hash/fnv64';
 import { canonicalText } from 'internal:value/canonical';
 
@@ -60,6 +72,11 @@ export interface OpDef {
   infer(operands: readonly (Meta | number)[], attrs: Attrs, backend: DeviceBackend): Inferred;
   /** Produce `node`'s result from its realized `operands`, in operand order. */
   run(node: Node, operands: readonly (DeviceArray | number)[]): DeviceArray;
+  /**
+   * `node` as a step of a fused elementwise program, its operation and the
+   * dtype it computes in, or null where it cannot be one.
+   */
+  fuse?(node: Node): Pick<FusedStep, 'op' | 'compute'> | null;
 }
 
 const registry = new Map<string, OpDef>();
@@ -264,21 +281,26 @@ export function execute(targets: readonly Node[]): Plan {
     }
   }
   const results = new Map<Node, DeviceArray>();
+  const valueOf = (operand: Operand) =>
+    operand instanceof Node ? (operand.array ?? results.get(operand)!) : operand;
   try {
-    for (const node of order) {
-      const operands = node.operands.map((operand) =>
-        operand instanceof Node ? (operand.array ?? results.get(operand)!) : operand,
-      );
-      const array = opDef(node.op).run(node, operands);
+    for (const region of fuse(order, wanted)) {
+      const node = region.root;
+      const array =
+        region.members.length === 1
+          ? opDef(node.op).run(node, node.operands.map(valueOf))
+          : runFused(region, valueOf);
       results.set(node, array);
       checkResult(node, array);
-      for (const operand of node.operands) {
-        if (!(operand instanceof Node) || !results.has(operand)) continue;
-        const left = uses.get(operand)! - 1;
-        uses.set(operand, left);
-        if (left === 0 && !wanted.has(operand)) {
-          results.get(operand)!.dispose();
-          results.delete(operand);
+      for (const member of region.members) {
+        for (const operand of member.operands) {
+          if (!(operand instanceof Node) || !results.has(operand)) continue;
+          const left = uses.get(operand)! - 1;
+          uses.set(operand, left);
+          if (left === 0 && !wanted.has(operand)) {
+            results.get(operand)!.dispose();
+            results.delete(operand);
+          }
         }
       }
     }
@@ -289,6 +311,70 @@ export function execute(targets: readonly Node[]): Plan {
   // Every intermediate was freed after its last consumer, so only targets remain.
   for (const [node, array] of results) node.settle(array);
   return plan;
+}
+
+/**
+ * `order` grouped for its backends: each elementwise node read only by an
+ * elementwise consumer of its shape on the same fusing backend joins that
+ * consumer, while the backend accepts the program the region makes.
+ */
+function fuse(order: readonly Node[], wanted: ReadonlySet<Node>): Region<Node>[] {
+  const step = (node: Node) => (node.backend.fusion ? (opDef(node.op).fuse?.(node) ?? null) : null);
+  return groupRegions(order, {
+    operands: (node) => node.operands,
+    kept: (node) => wanted.has(node),
+    joins: (producer, consumer) =>
+      producer.backend === consumer.backend &&
+      String(producer.shape) === String(consumer.shape) &&
+      step(producer) !== null &&
+      step(consumer) !== null,
+    accepts: (root, members) => {
+      const { program, inputs } = fusedProgram(members, step);
+      return root.backend.fusion!.accepts(
+        program,
+        inputs.map((input) => input.dtype),
+      );
+    },
+  });
+}
+
+/** The program a region runs, and the outside values it reads, in input order. */
+function fusedProgram(
+  members: readonly Node[],
+  step: (node: Node) => Pick<FusedStep, 'op' | 'compute'> | null,
+): { program: FusedProgram; inputs: Node[] } {
+  const index = new Map<Node, number>();
+  const inputs: Node[] = [];
+  const steps = members.map((member, at): FusedStep => {
+    index.set(member, at);
+    const args = member.operands.map((operand): FusedArg => {
+      if (!(operand instanceof Node)) return { scalar: operand };
+      const earlier = index.get(operand);
+      if (earlier !== undefined) return { step: earlier };
+      let input = inputs.indexOf(operand);
+      if (input < 0) input = inputs.push(operand) - 1;
+      return { input };
+    });
+    return { ...step(member)!, args, dtype: member.dtype };
+  });
+  return { program: { steps }, inputs };
+}
+
+/** Run a fused region on its root's backend, reading outside values through `valueOf`. */
+function runFused(region: Region<Node>, valueOf: (operand: Operand) => DeviceArray | number) {
+  const { root } = region;
+  const { program, inputs } = fusedProgram(region.members, (node) => opDef(node.op).fuse!(node));
+  const descs = inputs.map((input) => {
+    const desc = (valueOf(input) as DeviceArray).describe();
+    return {
+      ...desc,
+      shape: root.shape,
+      strides: broadcastStrides(desc.shape, desc.strides, root.shape),
+    };
+  });
+  return produce(root.backend, root.shape, root.dtype, (out) =>
+    root.backend.fusion!.run(program, descs, out.describe(), root.backend.defaultStream),
+  );
 }
 
 /** Throw if `array` is not the shape and dtype `node` was inferred to have. */

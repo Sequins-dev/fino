@@ -55,6 +55,12 @@ export interface ElementwiseScalar {
   type: ScalarParam['type'];
 }
 
+/** A named intermediate value of an elementwise kernel. */
+export interface ElementwiseLet {
+  name: string;
+  value: Expr;
+}
+
 /** Specialization of {@link elementwise}. */
 export interface ElementwiseSpec {
   /** Names the kernel; part of its entry point, so an identifier. */
@@ -75,6 +81,13 @@ export interface ElementwiseSpec {
   /** Extra scalars, read in {@link body} as `E.param(name)`. */
   scalars?: readonly ElementwiseScalar[];
   /**
+   * Named values computed once per element before {@link body}, in order,
+   * each over the inputs, the scalars, and the values before it, and read
+   * as `E.let(name)`: a fused expression reads a shared step this way
+   * rather than repeating it.
+   */
+  lets?: readonly ElementwiseLet[];
+  /**
    * The value stored at each output element, over {@link input}(k) for each
    * input k and `E.param(name)` for each scalar. It is converted to the output
    * type if its own type differs.
@@ -83,9 +96,13 @@ export interface ElementwiseSpec {
 }
 
 /** A spec with its defaults filled. */
-export type ResolvedElementwiseSpec = Required<Omit<ElementwiseSpec, 'inputs' | 'scalars'>> & {
+export type ResolvedElementwiseSpec = Required<
+  Omit<ElementwiseSpec, 'inputs' | 'scalars' | 'lets'>
+> & {
   inputs: ElementwiseInput[];
   scalars: ElementwiseScalar[];
+  /** Present only when the spec has some, so specs without them key as before. */
+  lets?: ElementwiseLet[];
 };
 
 /** Placeholder for input `k` of an elementwise body, already in the compute type. */
@@ -106,8 +123,8 @@ export function computeTypeFor(storage: ScalarDType): ScalarDType {
 }
 
 const LAYOUTS = new Set<string>(['contiguous', 'outerBroadcast', 'innerBroadcast', 'scalar']);
-/** Parameters the template declares itself, which a scalar may not shadow. */
-const RESERVED = /^(n|inner\d+|x\d+|i)$/;
+/** Names the template declares itself, which a scalar or a value may not shadow. */
+const RESERVED = /^(n|inner\d+|x\d+|i|in\d+|out)$/;
 
 function resolve(spec: ElementwiseSpec): ResolvedElementwiseSpec {
   checkIdentifier('elementwise kernel name', spec.name);
@@ -124,6 +141,15 @@ function resolve(spec: ElementwiseSpec): ResolvedElementwiseSpec {
     if (RESERVED.test(name)) throw new TypeError(`elementwise scalar name '${name}' is reserved`);
     return { name, type };
   });
+  const names = new Set(scalars.map(({ name }) => name));
+  const lets = (spec.lets ?? []).map(({ name, value }) => {
+    checkIdentifier('elementwise value name', name);
+    if (RESERVED.test(name) || names.has(name)) {
+      throw new TypeError(`elementwise value name '${name}' is reserved or already used`);
+    }
+    names.add(name);
+    return { name, value };
+  });
   return {
     name: spec.name,
     inputs: spec.inputs.map(({ dtype, layout }) => ({ dtype, layout })),
@@ -132,6 +158,7 @@ function resolve(spec: ElementwiseSpec): ResolvedElementwiseSpec {
     vec: spec.vec ?? 1,
     wg: checkWorkgroup(spec.wg ?? 256),
     scalars,
+    ...(lets.length > 0 ? { lets } : {}),
     body: spec.body,
   };
 }
@@ -188,7 +215,13 @@ function build(spec: ResolvedElementwiseSpec): KernelIR {
         : converted;
       b.let(`x${k}`, computeType, value);
     });
-    const type = bodyType(spec);
+    const env = bodyEnv(spec);
+    for (const { name, value } of spec.lets ?? []) {
+      const type = checkExpr(value, env);
+      env.bind(name, type);
+      b.let(name, type, value);
+    }
+    const type = checkExpr(spec.body, env);
     if (type.lanes !== lanes) {
       throw new TypeError(`elementwise body has ${type.lanes} lanes, but the kernel has ${lanes}`);
     }
@@ -197,8 +230,8 @@ function build(spec: ResolvedElementwiseSpec): KernelIR {
   return b.build();
 }
 
-/** The body's type, checked against the placeholders and scalars it may read. */
-function bodyType(spec: ResolvedElementwiseSpec): ValType {
+/** The types the body's placeholders and scalars have, to check it and its values against. */
+function bodyEnv(spec: ResolvedElementwiseSpec): TypeEnv {
   const env = new TypeEnv({
     name: 'body',
     wg: [1, 1, 1],
@@ -209,7 +242,7 @@ function bodyType(spec: ResolvedElementwiseSpec): ValType {
     caps: {},
   });
   spec.inputs.forEach((_, k) => env.bind(`x${k}`, vt(spec.compute, spec.vec)));
-  return checkExpr(spec.body, env);
+  return env;
 }
 
 /**

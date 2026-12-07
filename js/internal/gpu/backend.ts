@@ -74,6 +74,7 @@ import {
   stridedCopy,
   stridedCopyParams,
   type ElementwiseLayout,
+  type ElementwiseLet,
   type Kernel,
   type LineStrategy,
 } from 'internal:kernel/templates';
@@ -86,7 +87,9 @@ import {
   type DeviceBackend,
   type DeviceBuffer,
   type DeviceEvent,
+  type ElementwiseFusion,
   type ElementwiseOp,
+  type FusedProgram,
   type IndexMode,
   type IndexPer,
   type NormKind,
@@ -291,6 +294,43 @@ interface Bound {
   offset: number;
 }
 
+/** A scalar parameter of an elementwise kernel, and its value. */
+interface Scalar {
+  name: string;
+  type: ScalarParam['type'];
+  value: number;
+}
+
+/** A weak scalar as an operation computing in `compute` reads it. */
+function scalarValue(value: number, compute: DType): number {
+  const converted = Number(convert(value, isFloat(compute) ? 'f64' : compute, compute));
+  return compute === 'bool' ? (converted ? 1 : 0) : converted;
+}
+
+/** The operations a fused program may hold. */
+const FUSIBLE = new Set<string>([...UNARY_OPS, ...BINARY_OPS, ...COMPARE_OPS]);
+
+/**
+ * The dtypes an interior step of a fused program may have: those a kernel
+ * value holds exactly once converted, so reading it back is what loading
+ * the stored tensor would give. The 16-bit floats would need rounding.
+ */
+const EXACT_INTERIOR = new Set<DType>(['f32', 'i32', 'u8', 'bool']);
+
+/** The most inputs and scalars one fused kernel binds. */
+const MAX_FUSED_INPUTS = 8;
+const MAX_FUSED_SCALARS = 16;
+
+/**
+ * `value`, an operation's result already converted to `dtype` by
+ * {@link convertExpr}, as the next operation reads it in `to`.
+ */
+function reread(value: Expr, dtype: DType, to: Compute): Expr {
+  if (dtype === 'bool') return fromBool(value, vt(to));
+  const held: Compute = isFloat(dtype) ? 'f32' : dtype === 'i32' ? 'i32' : 'u32';
+  return held === to ? value : E.cast(vt(to), value);
+}
+
 /** One kernel launch of a plan. */
 interface Launch {
   kernel: Kernel;
@@ -340,6 +380,11 @@ export class GpuBackend implements DeviceBackend {
   #streams = new Map<number, StreamState>();
   #events = 0;
   #disposed = false;
+
+  readonly fusion: ElementwiseFusion = {
+    accepts: (program, inputs) => this.#fusible(program, inputs),
+    run: (program, inputs, out, stream) => this.#fused(program, inputs, out, stream),
+  };
 
   constructor(driver: GpuDriver, device: Device = makeDevice('gpu')) {
     this.driver = driver;
@@ -534,29 +579,8 @@ export class GpuBackend implements DeviceBackend {
         // No tensor operand: the first scalar becomes a one-element buffer to read.
         prepared.push(this.#scalarTemp(plan, inputs[0] as number, where ? 'bool' : compute));
       }
-      const layouts = classifyOperands(
-        out.shape,
-        prepared.map((desc) =>
-          desc.shape.length === out.shape.length ? desc.strides : out.shape.map(() => 0),
-        ),
-      ).layouts;
-      const operands: Bound[] = [];
-      const classes: { class: ElementwiseLayout; inner: number }[] = [];
-      prepared.forEach((desc, k) => {
-        const layout = layouts[k]!;
-        const direct = layout.class !== 'strided' && this.#aligned(desc);
-        const bound = direct
-          ? this.#bind(desc)
-          : this.#packed(plan, this.#broadcastTo(desc, out.shape));
-        operands.push(bound);
-        classes.push(
-          direct
-            ? { class: layout.class as ElementwiseLayout, inner: layout.inner }
-            : { class: 'contiguous', inner: 1 },
-        );
-      });
       // Each operand's expression in the kernel, in operand order.
-      const scalars: { name: string; type: ScalarParam['type']; value: number }[] = [];
+      const scalars: Scalar[] = [];
       let next = 0;
       const exprs = inputs.map((operand, k) => {
         if (typeof operand !== 'number' || (tensors.length === 0 && k === 0)) {
@@ -567,35 +591,16 @@ export class GpuBackend implements DeviceBackend {
           scalars.push({ name, type: 'u32', value: truth(operand) ? 1 : 0 });
           return { expr: E.param(name), type: vt('u32') };
         }
-        const value = Number(convert(operand, isFloat(compute) ? 'f64' : compute, compute));
-        scalars.push({
-          name,
-          type: kernelCompute,
-          value: compute === 'bool' ? (value ? 1 : 0) : value,
-        });
+        scalars.push({ name, type: kernelCompute, value: scalarValue(operand, compute) });
         return { expr: E.param(name), type: t };
       });
       const body = this.#body(op, exprs, t, compute, out.dtype);
-      const spec = {
+      this.#launchElementwise(plan, target, out, prepared, {
         name: kernelName(op),
-        inputs: operands.map((bound, k) => ({
-          dtype: this.#storage(bound.dtype),
-          layout: classes[k]!.class,
-        })),
-        out: this.#storage(out.dtype),
         compute: kernelCompute,
-        scalars: scalars.map(({ name, type }) => ({ name, type })),
+        scalars,
+        lets: [],
         body,
-      };
-      const kernel = elementwise(spec);
-      const launch = elementwiseLaunch(spec, classes as never, count);
-      const buffers: Record<string, GpuBinding> = { out: target };
-      operands.forEach((bound, k) => (buffers[`in${k}`] = bound.binding));
-      plan.steps.push({
-        kernel,
-        buffers,
-        params: { ...launch.params, ...Object.fromEntries(scalars.map((s) => [s.name, s.value])) },
-        groups: count === 0 ? [0, 1, 1] : launch.groups,
       });
     });
   }
@@ -1181,6 +1186,150 @@ export class GpuBackend implements DeviceBackend {
       kernel: elementwise(spec),
       buffers: { in0: source, out: target },
       params: launch.params,
+      groups: count === 0 ? [0, 1, 1] : launch.groups,
+    });
+  }
+
+  /**
+   * Whether one kernel runs `program` exactly: its operations are ones a
+   * kernel expression holds, they share a kernel type, and every interior
+   * result is one that type holds exactly.
+   */
+  #fusible(program: FusedProgram, inputs: readonly DType[]): boolean {
+    const { steps } = program;
+    const held = (dtype: DType) => this.caps.dtypes.includes(dtype);
+    if (steps.length === 0 || inputs.length === 0 || inputs.length > MAX_FUSED_INPUTS) return false;
+    if (!inputs.every(held)) return false;
+    const kernel = computeOf(steps[0]!.compute);
+    let scalars = 0;
+    return steps.every((step, j) => {
+      if (!FUSIBLE.has(step.op) || !held(step.compute) || !held(step.dtype)) return false;
+      if (computeOf(step.compute) !== kernel) return false;
+      if (j < steps.length - 1 && !EXACT_INTERIOR.has(step.dtype)) return false;
+      const valid = step.args.every((arg) =>
+        'input' in arg
+          ? arg.input >= 0 && arg.input < inputs.length
+          : 'step' in arg
+            ? arg.step >= 0 && arg.step < j
+            : typeof arg.scalar === 'number',
+      );
+      scalars += step.args.filter((arg) => 'scalar' in arg).length;
+      return valid && scalars <= MAX_FUSED_SCALARS;
+    });
+  }
+
+  /** Run `program` over `inputs` into `out` as one kernel, each step a named value. */
+  #fused(
+    program: FusedProgram,
+    inputs: readonly TensorDesc[],
+    out: TensorDesc,
+    stream: Stream,
+  ): void {
+    const { steps } = program;
+    if (
+      !this.#fusible(
+        program,
+        inputs.map((desc) => desc.dtype),
+      )
+    ) {
+      throw new TypeError('this device cannot run this fused program');
+    }
+    const result = steps[steps.length - 1]!;
+    if (out.dtype !== result.dtype) {
+      throw new TypeError(`a fused program storing ${result.dtype} cannot write ${out.dtype}`);
+    }
+    for (const desc of inputs) {
+      if (String(desc.shape) !== String(out.shape)) {
+        throw new TypeError('a fused program reads inputs of the shape it writes');
+      }
+    }
+    this.#operation(stream, out, (plan, target) => {
+      const kernelCompute = computeOf(steps[0]!.compute);
+      const t = vt(kernelCompute);
+      const scalars: Scalar[] = [];
+      const lets: ElementwiseLet[] = [];
+      let body: Expr | null = null;
+      steps.forEach((step, j) => {
+        const operands = step.args.map((arg, k) => {
+          if ('input' in arg) return { expr: input(arg.input), type: t };
+          if ('step' in arg) return { expr: E.let(`v${arg.step}`), type: t };
+          const name = `s${j}_${k}`;
+          scalars.push({ name, type: kernelCompute, value: scalarValue(arg.scalar, step.compute) });
+          return { expr: E.param(name), type: t };
+        });
+        const stored = this.#body(step.op, operands, t, step.compute, step.dtype);
+        if (j === steps.length - 1) body = stored;
+        else lets.push({ name: `v${j}`, value: reread(stored, step.dtype, kernelCompute) });
+      });
+      this.#launchElementwise(plan, target, out, inputs, {
+        name: 'fused',
+        compute: kernelCompute,
+        scalars,
+        lets,
+        body: body!,
+      });
+    });
+  }
+
+  /**
+   * Launch an elementwise kernel computing `body` over `inputs` into
+   * `target`, for `out`. Each input is read where it lies when its layout
+   * allows, and packed to the output's shape first otherwise.
+   */
+  #launchElementwise(
+    plan: Plan,
+    target: GpuBinding,
+    out: TensorDesc,
+    inputs: readonly TensorDesc[],
+    kernelSpec: {
+      name: string;
+      compute: Compute;
+      scalars: readonly Scalar[];
+      lets: readonly ElementwiseLet[];
+      body: Expr;
+    },
+  ): void {
+    const count = size(out.shape);
+    const layouts = classifyOperands(
+      out.shape,
+      inputs.map((desc) =>
+        desc.shape.length === out.shape.length ? desc.strides : out.shape.map(() => 0),
+      ),
+    ).layouts;
+    const operands: Bound[] = [];
+    const classes: { class: ElementwiseLayout; inner: number }[] = [];
+    inputs.forEach((desc, k) => {
+      const layout = layouts[k]!;
+      const direct = layout.class !== 'strided' && this.#aligned(desc);
+      operands.push(
+        direct ? this.#bind(desc) : this.#packed(plan, this.#broadcastTo(desc, out.shape)),
+      );
+      classes.push(
+        direct
+          ? { class: layout.class as ElementwiseLayout, inner: layout.inner }
+          : { class: 'contiguous', inner: 1 },
+      );
+    });
+    const { scalars } = kernelSpec;
+    const spec = {
+      name: kernelSpec.name,
+      inputs: operands.map((bound, k) => ({
+        dtype: this.#storage(bound.dtype),
+        layout: classes[k]!.class,
+      })),
+      out: this.#storage(out.dtype),
+      compute: kernelSpec.compute,
+      scalars: scalars.map(({ name, type }) => ({ name, type })),
+      ...(kernelSpec.lets.length > 0 ? { lets: kernelSpec.lets } : {}),
+      body: kernelSpec.body,
+    };
+    const launch = elementwiseLaunch(spec, classes as never, count);
+    const buffers: Record<string, GpuBinding> = { out: target };
+    operands.forEach((bound, k) => (buffers[`in${k}`] = bound.binding));
+    plan.steps.push({
+      kernel: elementwise(spec),
+      buffers,
+      params: { ...launch.params, ...Object.fromEntries(scalars.map((s) => [s.name, s.value])) },
       groups: count === 0 ? [0, 1, 1] : launch.groups,
     });
   }
