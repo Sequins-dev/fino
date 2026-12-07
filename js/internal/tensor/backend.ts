@@ -14,9 +14,9 @@
  * @internal
  */
 import { DTYPES, type DType } from 'internal:tensor/dtype';
-import type { ElementwiseOp, NormKind, ReduceOp } from 'internal:tensor/ops';
+import type { ElementwiseOp, IndexMode, IndexPer, NormKind, ReduceOp } from 'internal:tensor/ops';
 
-export type { ElementwiseOp, NormKind, ReduceOp };
+export type { ElementwiseOp, IndexMode, IndexPer, NormKind, ReduceOp };
 
 /** An elementwise input: a tensor broadcast to the output's shape, or a scalar. */
 export type Operand = TensorDesc | number;
@@ -229,6 +229,40 @@ export interface DeviceBackend {
     epsilon: number,
     stream: Stream,
   ): void;
+
+  /**
+   * Move elements along `axis` by an `i32` index tensor; a negative index
+   * counts from the end.
+   *
+   * - `take`: each element of `out` reads `src` at the indexed position.
+   *   `out` has `src`'s shape except along `axis`.
+   * - `accumulate`: each element of `src` is added into `out`, which already
+   *   holds the values to add to, at the indexed position; repeated indices
+   *   sum. `src` has `out`'s shape except along `axis`.
+   *
+   * With `per: 'slice'` the index is rank 1, one entry per position along
+   * the axis of the side walked (`out` when taking, `src` when
+   * accumulating). With `per: 'element'` it has the walked side's shape.
+   * `src` and `out` share a dtype. An index still out of range is an error:
+   * the reference backend throws when the work is realized; a device
+   * reports it at the next synchronisation point.
+   */
+  indexAxis(
+    per: IndexPer,
+    mode: IndexMode,
+    src: TensorDesc,
+    index: TensorDesc,
+    out: TensorDesc,
+    axis: number,
+    stream: Stream,
+  ): void;
+  /**
+   * The batched product `out = a @ b`. `a` is `[...batch, m, k]`, `b`
+   * `[...batch, k, n]`, and `out` `[...batch, m, n]`, all of one dtype; a
+   * broadcast batch axis has stride 0 and a transposed operand swapped
+   * strides, so neither is copied.
+   */
+  matmul(a: TensorDesc, b: TensorDesc, out: TensorDesc, stream: Stream): void;
 
   /** Release everything the backend holds. */
   dispose(): void;

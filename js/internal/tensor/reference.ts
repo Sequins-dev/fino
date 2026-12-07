@@ -23,6 +23,7 @@ import {
 import {
   BINARY_OPS,
   COMPARE_OPS,
+  INDEX_OPS,
   LINE_OPS,
   LOGICAL_OPS,
   REDUCE_OPS,
@@ -32,6 +33,8 @@ import {
   type BinaryOp,
   type CompareOp,
   type ElementwiseOp,
+  type IndexMode,
+  type IndexPer,
   type LogicalOp,
   type NormKind,
   type ReduceOp,
@@ -120,6 +123,8 @@ const OPERATIONS: ReadonlySet<string> = new Set([
   'cast',
   ...REDUCE_OPS,
   ...LINE_OPS,
+  ...Object.keys(INDEX_OPS),
+  'matmul',
 ]);
 
 /** The CPU reference backend. */
@@ -358,6 +363,143 @@ export class ReferenceBackend implements DeviceBackend {
         return shifts ? scaled + shifts[c]! : scaled;
       });
     });
+  }
+
+  indexAxis(
+    per: IndexPer,
+    mode: IndexMode,
+    src: TensorDesc,
+    index: TensorDesc,
+    out: TensorDesc,
+    axis: number,
+    _stream: Stream,
+  ): void {
+    if (per !== 'slice' && per !== 'element') {
+      throw new TypeError(`index per must be 'slice' or 'element', not '${String(per)}'`);
+    }
+    if (mode !== 'take' && mode !== 'accumulate') {
+      throw new TypeError(`index mode must be 'take' or 'accumulate', not '${String(mode)}'`);
+    }
+    if (src.dtype !== out.dtype) throw new TypeError(`cannot index ${src.dtype} into ${out.dtype}`);
+    if (index.dtype !== 'i32') throw new TypeError(`an index must be i32, not ${index.dtype}`);
+    if (mode === 'accumulate' && src.dtype === 'bool') {
+      throw new TypeError('cannot accumulate bool; cast it to a number type first');
+    }
+    const walked = mode === 'take' ? out : src;
+    const indexed = mode === 'take' ? src : out;
+    const rank = walked.shape.length;
+    if (
+      !Number.isInteger(axis) ||
+      axis < 0 ||
+      axis >= rank ||
+      indexed.shape.length !== rank ||
+      walked.shape.some((size, k) => k !== axis && size !== indexed.shape[k])
+    ) {
+      throw new RangeError(
+        `cannot index ${formatShape(indexed.shape)} along axis ${axis} for ${formatShape(walked.shape)}`,
+      );
+    }
+    const extent = walked.shape[axis]!;
+    const axisSize = indexed.shape[axis]!;
+    const indexShape = per === 'slice' ? [extent] : walked.shape;
+    const positions = this.#gather(index, indexShape, numel(indexShape)).map((raw) => {
+      const value = Number(raw);
+      const resolved = value < 0 ? value + axisSize : value;
+      if (resolved < 0 || resolved >= axisSize) {
+        throw new RangeError(`index ${value} is out of range for an axis of ${axisSize}`);
+      }
+      return resolved;
+    });
+
+    const count = numel(walked.shape);
+    const { inner } = lineView(walked.shape, [axis]);
+    // The flat position in the indexed side that walked element `p` pairs
+    // with: both sides are [outer, axis, inner] and differ only along axis.
+    const target = (p: number): number => {
+      const outer = Math.floor(p / (extent * inner));
+      const along = Math.floor(p / inner) % extent;
+      const chosen = positions[per === 'slice' ? along : p]!;
+      return (outer * axisSize + chosen) * inner + (p % inner);
+    };
+
+    if (mode === 'take') {
+      const values = this.#gather(src, src.shape, numel(src.shape));
+      const results = new Array<Element>(count);
+      for (let p = 0; p < count; p++) results[p] = values[target(p)]!;
+      this.#scatter(out, results);
+      return;
+    }
+    const float = isFloat(out.dtype);
+    const base = this.#gather(out, out.shape, numel(out.shape));
+    const sums = base.map((value) => {
+      if (!float) return BigInt(value);
+      const sum = new CompensatedSum();
+      sum.add(Number(value));
+      return sum;
+    });
+    const values = this.#gather(src, src.shape, count);
+    for (let p = 0; p < count; p++) {
+      const at = target(p);
+      const sum = sums[at]!;
+      if (sum instanceof CompensatedSum) sum.add(Number(values[p]));
+      else sums[at] = sum + BigInt(values[p]!);
+    }
+    this.#scatter(
+      out,
+      sums.map((sum) =>
+        sum instanceof CompensatedSum ? convert(sum.value, 'f64', out.dtype) : wrap(sum, out.dtype),
+      ),
+    );
+  }
+
+  matmul(a: TensorDesc, b: TensorDesc, out: TensorDesc, _stream: Stream): void {
+    if (a.dtype !== b.dtype || a.dtype !== out.dtype) {
+      throw new TypeError(
+        `matmul operands must share a dtype, not ${a.dtype}, ${b.dtype}, and ${out.dtype}`,
+      );
+    }
+    if (a.dtype === 'bool') throw new TypeError('matmul is not defined for bool; cast it first');
+    const rank = out.shape.length;
+    const batch = out.shape.slice(0, -2);
+    const [m, k, n] = [a.shape[rank - 2]!, a.shape[rank - 1]!, b.shape[rank - 1]!];
+    const fits = (shape: readonly number[], rows: number, columns: number) =>
+      shape.length === rank &&
+      shape[rank - 2] === rows &&
+      shape[rank - 1] === columns &&
+      batch.every((size, axis) => shape[axis] === size);
+    if (rank < 2 || !fits(a.shape, m, k) || !fits(b.shape, k, n) || !fits(out.shape, m, n)) {
+      throw new RangeError(
+        `matmul cannot take ${formatShape(a.shape)} by ${formatShape(b.shape)} into ${formatShape(out.shape)}`,
+      );
+    }
+    const left = this.#gather(a, a.shape, numel(a.shape));
+    const right = this.#gather(b, b.shape, numel(b.shape));
+    const float = isFloat(out.dtype);
+    const results = new Array<Element>(numel(out.shape));
+    for (let group = 0; group < numel(batch); group++) {
+      for (let i = 0; i < m; i++) {
+        for (let j = 0; j < n; j++) {
+          const at = (group * m + i) * n + j;
+          if (float) {
+            const sum = new CompensatedSum();
+            for (let p = 0; p < k; p++) {
+              sum.add(
+                Number(left[(group * m + i) * k + p]) * Number(right[(group * k + p) * n + j]),
+              );
+            }
+            results[at] = convert(sum.value, 'f64', out.dtype);
+          } else {
+            let sum = 0n;
+            for (let p = 0; p < k; p++) {
+              sum +=
+                BigInt(left[(group * m + i) * k + p]!) * BigInt(right[(group * k + p) * n + j]!);
+            }
+            results[at] = wrap(sum, out.dtype);
+          }
+        }
+      }
+    }
+    this.#scatter(out, results);
   }
 
   dispose(): void {
