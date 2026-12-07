@@ -5,8 +5,8 @@ lands; nothing under `fino:tensor` exists on `main` yet.
 
 ## Decision
 
-Fino will provide tensors, eager execution, and reverse-mode automatic
-differentiation in TypeScript over a thin device-backend interface. The CPU
+Fino will provide lazily composed tensors, realized as graphs, and reverse-mode
+automatic differentiation in TypeScript over a thin device-backend interface. The CPU
 reference backend is the numerical oracle, and every accelerated backend is
 tested differentially against it.
 
@@ -197,8 +197,8 @@ device that `await device()` returns. Otherwise a model's weights and its inputs
 would land on different devices.
 
 Every tensor in one operation must be on the same device; mixing throws.
-`to(device)` is the only way to move between devices, and it is **async**,
-because it is a synchronisation point.
+`to(device)` is the only way to move between devices. Like every operation it is
+composed synchronously; the copy happens when the result is realized.
 
 A GPU is a host effect with no simulated stand-in. Inside `simulate()`, GPU
 providers are denied and only the deterministic CPU reference backend is
@@ -206,24 +206,40 @@ available, so a simulated Realm's tensor results are repeatable.
 
 ### Execution and synchronisation
 
-Dispatch is eager and non-blocking. An operation records a graph node,
-allocates its output from a stream-ordered pool, enqueues the work, and
-returns.
+A `Tensor` describes a value; it does not hold one. Creating a tensor or
+applying an operation is **synchronous** and **lazy**. It checks everything that
+can be checked without running anything (shapes, dtypes, devices, attributes,
+and whether the device supports the dtype an operation computes in) and throws a
+programmer error at the call that made it. It allocates no device memory and
+launches nothing.
 
-The **only** synchronisation points are:
+Work reaches a device when a tensor is **realized**:
 
-- `await t.data()`
-- `await t.item()`
-- `await t.to(other)`
-- an explicit `backend.sync(stream)`
+- `await realize(a, b, …)` realizes several tensors as one graph, so work they
+  share runs once. This is how a training step goes to the device as a unit.
+- `await t.data()`, `await t.item()`, and `await t.bytes()` realize `t`
+  implicitly and then read it back.
 
-Readback resolves a promise: a worker waits on a device fence while the event
-loop keeps running.
+Those are the only asynchronous operations. `realize` resolves once the work is
+submitted and every error the device can detect at submission has been
+reported; readback additionally waits for the result. A worker waits on a device
+fence while the event loop keeps running.
 
-Ordering: operations dispatched in program order on one device observe each
-other's effects in that order. A backend whose kernels compile asynchronously
-must still keep this order. Submission order is program order, not the order in
-which compilations happen to finish.
+Realizing runs every unrealized node a target needs, each once, in dependency
+order. A result only an intermediate needs is freed as soon as its last consumer
+has run. Each result is checked against the shape and dtype composing inferred.
+If any operation fails, everything that realization produced is freed and no
+target is realized. Some errors can only be found by running, such as an index
+out of range in the data; they surface from `realize` or readback.
+
+A realized tensor holds its device array and lets go of the operands that made
+it, so the graph behind it can be collected. An unrealized tensor holds only its
+description.
+
+Ordering: realizations on one device observe each other's effects in the order
+they were submitted. A backend whose kernels compile asynchronously must still
+keep this order. Submission order is program order, not the order in which
+compilations happen to finish.
 
 `data()` returns the dtype's host array. For `f16` and `bf16` it returns a
 newly converted `Float32Array`, which is a copy, because JavaScript has no host
@@ -345,17 +361,21 @@ given to a target that cannot run every node in it.
 ### Memory and disposal
 
 The garbage collector cannot see device memory, so explicit disposal is the
-documented norm. Tensors are released in four ways:
+documented norm. Only a realized tensor holds device memory. An unrealized one
+is a description the collector reclaims as usual, and the executor frees
+intermediates itself. Tensors are released in four ways:
 
 1. `using t = ...` or `t.dispose()`: deterministic, and preferred.
-2. `tidy(fn)`: disposes every tensor created inside it except those it returns
-   or marks with `keep()`. A gradient assigned to a leaf survives the scope,
-   because the leaf it is attached to does.
+2. `tidy(fn)`: disposes every tensor composed inside it except those it returns
+   or marks with `keep()`. Scopes track tensors, not device arrays, so
+   realizing inside a scope never frees an array a surviving tensor holds. A
+   gradient assigned to a leaf survives the scope, because the leaf it is
+   attached to does.
 3. Autodiff releases each gradient node's saved tensors as backward consumes
    them.
 4. A `FinalizationRegistry` backstop releases **exactly one** reference for a
-   handle that was dropped without disposal, and counts it so leaks can be
-   measured. Exactly one matters: storage is shared by aliasing handles, so
+   device array that was dropped without disposal, and counts it so leaks can
+   be measured. Exactly one matters: storage is shared by aliasing arrays, so
    freeing it outright would be a use-after-free that appears only when the
    collector happens to run.
 
@@ -363,7 +383,10 @@ Freeing is stream-ordered. A buffer released on a stream can be reused by later
 work on that stream without a fence, because the release is ordered after its
 last reader.
 
-Using a disposed tensor throws.
+Using a disposed tensor throws. Disposing an unrealized tensor leaves its
+description usable by tensors already composed from it. Disposing a realized
+one frees its value, and tensors composed from it that are not yet realized
+then fail when they are realized, since the operands that made it are gone.
 
 ### Errors
 
@@ -769,8 +792,8 @@ engine.
 2. The backend contract, registry, and buffer pool, tested against a fake
    backend. No optimizer step, graph plane, or capture plane yet.
 3. Tensor lifecycle, dispatch, the reference backend, readback, and elementwise
-   and reduction operations. NaN handling and nested `keep` are fixed here, and
-   graph recording is opt-in. This slice may need to split in two.
+   and reduction operations. Tensors compose lazily and realize as one graph.
+   NaN handling and nested `keep` are fixed here.
 4. Movement, indexing, and linalg operations; a trimmed public `fino:tensor`;
    and the conformance runner.
 5. Autograd and gradcheck. The coverage gate is derived from the cases that
@@ -815,11 +838,13 @@ The shortest path to training a transformer on the CPU is Track 0, B1–B6,
   it.
 - **#29's crash-backtrace signal handler: dropped.**
 
-## Open questions
+## Settled questions
 
-Settle these when `fino:tensor` becomes public in B4:
-
-- Should tensor creation stay async (`await zeros()`)? The `*Like` functions on
-  #29 are synchronous, which is inconsistent.
-- Should `arange` keep its `(count, …)` signature, or switch to PyTorch's
-  `(start, end, step)`?
+- **Tensor creation is synchronous.** A tensor is a description, so creating one
+  (`tensor`, `zeros`, `full`, `arange`, the `*Like` functions) composes a leaf
+  and returns at once, like any other operation. Only realizing and reading back
+  are asynchronous. A separate eager handle type, as in TensorFlow 1's
+  sessions, was rejected: one lazy type, realized explicitly or by readback, is
+  the model tinygrad and MLX use.
+- **`arange` takes PyTorch's `(start, end, step)`**, with `arange(end)` as the
+  one-argument form.

@@ -10,8 +10,49 @@
  * @internal
  */
 import { encode } from 'internal:tensor/codec';
-import { DTYPES, dtypeInfo, type DType } from 'internal:tensor/dtype';
-import { forEachOffset, numel, offsetExtent } from 'internal:tensor/shape';
+import {
+  DTYPES,
+  dtypeInfo,
+  fromBf16Bits,
+  fromF16Bits,
+  isFloat,
+  toBf16Bits,
+  toF16Bits,
+  type DType,
+} from 'internal:tensor/dtype';
+import {
+  BINARY_OPS,
+  COMPARE_OPS,
+  LOGICAL_OPS,
+  REDUCE_OPS,
+  UNARY_OPS,
+  needsElements,
+  reduceTypes,
+  type BinaryOp,
+  type CompareOp,
+  type ElementwiseOp,
+  type LogicalOp,
+  type ReduceOp,
+  type UnaryOp,
+} from 'internal:tensor/ops';
+import {
+  applyBinary,
+  applyCompare,
+  applyLogical,
+  applyUnary,
+  convert,
+  truth,
+  wrap,
+  type Element,
+} from 'internal:tensor/scalar';
+import {
+  contiguousStrides,
+  forEachOffset,
+  formatShape,
+  numel,
+  offsetExtent,
+  unravel,
+} from 'internal:tensor/shape';
 import {
   makeDevice,
   type BackendCaps,
@@ -20,6 +61,7 @@ import {
   type DeviceBackend,
   type DeviceBuffer,
   type DeviceEvent,
+  type Operand,
   type Stream,
   type TensorDesc,
 } from 'internal:tensor/backend';
@@ -64,7 +106,17 @@ function rawElements(memory: Uint8Array<ArrayBuffer>, dtype: DType): RawView {
 }
 
 /** The operations this backend implements. */
-const OPERATIONS: ReadonlySet<string> = new Set(['fill', 'copyStrided']);
+const OPERATIONS: ReadonlySet<string> = new Set([
+  'fill',
+  'copyStrided',
+  ...UNARY_OPS,
+  ...BINARY_OPS,
+  ...COMPARE_OPS,
+  ...LOGICAL_OPS,
+  'where',
+  'cast',
+  ...REDUCE_OPS,
+]);
 
 /** The CPU reference backend. */
 export class ReferenceBackend implements DeviceBackend {
@@ -174,9 +226,145 @@ export class ReferenceBackend implements DeviceBackend {
     });
   }
 
+  elementwise(
+    op: ElementwiseOp,
+    inputs: readonly Operand[],
+    out: TensorDesc,
+    compute: DType,
+    _stream: Stream,
+  ): void {
+    const count = numel(out.shape);
+    const columns = inputs.map((input) => this.#gather(input, out.shape, count));
+    const kinds = inputs.map((input) => (typeof input === 'number' ? compute : input.dtype));
+    // Operands in the compute dtype; the condition of `where` stays as it is.
+    const at = (k: number, i: number): Element => {
+      const value = columns[k]![i]!;
+      if (typeof inputs[k] === 'number') return compute === 'i64' ? BigInt(value) : value;
+      return convert(value, kinds[k]!, compute);
+    };
+    const results = new Array<Element>(count);
+    for (let i = 0; i < count; i++)
+      results[i] = this.#apply(op, compute, out.dtype, inputs.length, at, i, columns);
+    this.#scatter(out, results);
+  }
+
+  reduce(
+    op: ReduceOp,
+    x: TensorDesc,
+    out: TensorDesc,
+    axes: readonly number[],
+    _stream: Stream,
+  ): void {
+    const reduced = new Set(axes);
+    const expected = x.shape.map((size, axis) => (reduced.has(axis) ? 1 : size));
+    if (
+      out.shape.length !== expected.length ||
+      out.shape.some((size, axis) => size !== expected[axis])
+    ) {
+      throw new RangeError(
+        `reducing ${formatShape(x.shape)} over ${formatShape(axes)} gives ${formatShape(expected)}, not ${formatShape(out.shape)}`,
+      );
+    }
+    const types = reduceTypes(op, x.dtype);
+    if (out.dtype !== types.out)
+      throw new TypeError(`${op} of ${x.dtype} stores ${types.out}, not ${out.dtype}`);
+    const extent = axes.reduce((product, axis) => product * x.shape[axis]!, 1);
+    if (needsElements(op) && extent === 0 && numel(out.shape) > 0) {
+      throw new RangeError(`${op} over an empty axis has no result`);
+    }
+    const values = this.#gather(x, x.shape, numel(x.shape));
+    const accumulators = Array.from(
+      { length: numel(out.shape) },
+      () => new Accumulator(op, x.dtype),
+    );
+    const outStrides = contiguousStrides(out.shape);
+    const reducedShape = axes.map((axis) => x.shape[axis]!);
+    const reducedStrides = contiguousStrides(reducedShape);
+    for (let i = 0; i < values.length; i++) {
+      const coords = unravel(i, x.shape);
+      let target = 0;
+      let position = 0;
+      for (let axis = 0; axis < coords.length; axis++) {
+        if (!reduced.has(axis)) target += coords[axis]! * outStrides[axis]!;
+      }
+      axes.forEach((axis, k) => {
+        position += coords[axis]! * reducedStrides[k]!;
+      });
+      accumulators[target]!.add(values[i]!, position);
+    }
+    this.#scatter(
+      out,
+      accumulators.map((accumulator) => accumulator.result(extent, out.dtype)),
+    );
+  }
+
   dispose(): void {
     for (const buffer of this.#buffers) buffer.release();
     this.#buffers.clear();
+  }
+
+  /**
+   * An operand's elements in `shape`'s row-major order: a tensor's read from
+   * its view, which must have exactly `shape`, or a scalar repeated.
+   */
+  #gather(input: Operand, shape: readonly number[], count: number): Element[] {
+    if (typeof input === 'number') return new Array<Element>(count).fill(input);
+    if (
+      input.shape.length !== shape.length ||
+      input.shape.some((size, axis) => size !== shape[axis])
+    ) {
+      throw new RangeError(
+        `an operand of ${formatShape(input.shape)} does not have the shape ${formatShape(shape)}`,
+      );
+    }
+    this.#view(input);
+    const read = reader(this.#own(input.buffer).memory, input.dtype);
+    const values = new Array<Element>(count);
+    forEachOffset(input.shape, input.strides, input.offset, (i, at) => {
+      values[i] = read(at);
+    });
+    return values;
+  }
+
+  /** Store `values`, already in `out`'s dtype, in row-major order. */
+  #scatter(out: TensorDesc, values: readonly Element[]): void {
+    this.#view(out);
+    const write = writer(this.#own(out.buffer).memory, out.dtype);
+    forEachOffset(out.shape, out.strides, out.offset, (i, at) => write(at, values[i]!));
+  }
+
+  #apply(
+    op: ElementwiseOp,
+    compute: DType,
+    out: DType,
+    arity: number,
+    at: (k: number, i: number) => Element,
+    i: number,
+    columns: readonly Element[][],
+  ): Element {
+    if (op === 'cast') {
+      if (compute !== out)
+        throw new TypeError(`a cast to ${out} computes in ${out}, not ${compute}`);
+      return at(0, i);
+    }
+    if (op === 'where') {
+      const chosen = truth(columns[0]![i]!) ? at(1, i) : at(2, i);
+      return convert(chosen, compute, out);
+    }
+    if ((LOGICAL_OPS as readonly string[]).includes(op)) {
+      const operands = Array.from({ length: arity }, (_, k) => at(k, i));
+      return applyLogical(op as LogicalOp, operands);
+    }
+    if ((COMPARE_OPS as readonly string[]).includes(op)) {
+      return applyCompare(op as CompareOp, at(0, i), at(1, i));
+    }
+    if ((UNARY_OPS as readonly string[]).includes(op)) {
+      return convert(applyUnary(op as UnaryOp, compute, at(0, i)), compute, out);
+    }
+    if ((BINARY_OPS as readonly string[]).includes(op)) {
+      return convert(applyBinary(op as BinaryOp, compute, at(0, i), at(1, i)), compute, out);
+    }
+    throw new TypeError(`the reference backend has no elementwise operation '${op}'`);
   }
 
   /** The raw elements `desc` addresses, after checking it stays inside its buffer. */
@@ -229,4 +417,178 @@ export function referenceProvider(): BackendProvider {
     probe: () => Promise.resolve(devices()),
     probeSync: devices,
   };
+}
+
+/** Reads the element at an element offset of `memory` as `dtype`. */
+function reader(memory: Uint8Array<ArrayBuffer>, dtype: DType): (at: number) => Element {
+  const { buffer } = memory;
+  const length = (width: number) => Math.floor(memory.byteLength / width);
+  switch (dtype) {
+    case 'f64': {
+      const view = new Float64Array(buffer, 0, length(8));
+      return (at) => view[at]!;
+    }
+    case 'f32': {
+      const view = new Float32Array(buffer, 0, length(4));
+      return (at) => view[at]!;
+    }
+    case 'f16':
+    case 'bf16': {
+      const view = new Uint16Array(buffer, 0, length(2));
+      const decode = dtype === 'f16' ? fromF16Bits : fromBf16Bits;
+      return (at) => decode(view[at]!);
+    }
+    case 'i64': {
+      const view = new BigInt64Array(buffer, 0, length(8));
+      return (at) => view[at]!;
+    }
+    case 'i32': {
+      const view = new Int32Array(buffer, 0, length(4));
+      return (at) => view[at]!;
+    }
+    case 'u8':
+    case 'bool':
+      return (at) => memory[at]!;
+  }
+}
+
+/** Writes an element already in `dtype`'s domain at an element offset of `memory`. */
+function writer(
+  memory: Uint8Array<ArrayBuffer>,
+  dtype: DType,
+): (at: number, value: Element) => void {
+  const { buffer } = memory;
+  const length = (width: number) => Math.floor(memory.byteLength / width);
+  switch (dtype) {
+    case 'f64': {
+      const view = new Float64Array(buffer, 0, length(8));
+      return (at, value) => void (view[at] = Number(value));
+    }
+    case 'f32': {
+      const view = new Float32Array(buffer, 0, length(4));
+      return (at, value) => void (view[at] = Number(value));
+    }
+    case 'f16':
+    case 'bf16': {
+      const view = new Uint16Array(buffer, 0, length(2));
+      const encode = dtype === 'f16' ? toF16Bits : toBf16Bits;
+      return (at, value) => void (view[at] = encode(Number(value)));
+    }
+    case 'i64': {
+      const view = new BigInt64Array(buffer, 0, length(8));
+      return (at, value) => void (view[at] = BigInt(value));
+    }
+    case 'i32': {
+      const view = new Int32Array(buffer, 0, length(4));
+      return (at, value) => void (view[at] = Number(value));
+    }
+    case 'u8':
+    case 'bool':
+      return (at, value) => void (memory[at] = Number(value));
+  }
+}
+
+/**
+ * One output element of a reduction.
+ *
+ * Float sums accumulate in `f64` with Neumaier's compensation; integer sums
+ * and products accumulate exactly, wrapped to 64 bits, which agrees with
+ * wrapping to any narrower width at the end.
+ */
+class Accumulator {
+  #op: ReduceOp;
+  #dtype: DType;
+  #float: boolean;
+  #sum = 0;
+  #compensation = 0;
+  #integer = 0n;
+  #product = 1;
+  #best: Element | null = null;
+  #index = -1;
+  #flag: boolean;
+  #nan = false;
+
+  constructor(op: ReduceOp, dtype: DType) {
+    this.#op = op;
+    this.#dtype = dtype;
+    this.#float = isFloat(dtype);
+    this.#flag = op === 'all';
+    if (op === 'prod') this.#integer = 1n;
+  }
+
+  add(value: Element, position: number): void {
+    switch (this.#op) {
+      case 'sum':
+      case 'mean':
+        if (this.#float || this.#op === 'mean') this.#kahan(Number(value));
+        else this.#integer = BigInt.asIntN(64, this.#integer + BigInt(value));
+        return;
+      case 'prod':
+        if (this.#float) this.#product *= Number(value);
+        else this.#integer = BigInt.asIntN(64, this.#integer * BigInt(value));
+        return;
+      case 'any':
+        this.#flag ||= truth(value);
+        return;
+      case 'all':
+        this.#flag &&= truth(value);
+        return;
+      case 'max':
+      case 'argmax':
+        this.#extreme(value, position, (a, b) => a > b);
+        return;
+      case 'min':
+      case 'argmin':
+        this.#extreme(value, position, (a, b) => a < b);
+        return;
+    }
+  }
+
+  result(count: number, out: DType): Element {
+    switch (this.#op) {
+      case 'sum':
+        return this.#float ? convert(this.#compensated(), 'f64', out) : wrap(this.#integer, out);
+      case 'mean':
+        return convert(this.#compensated() / count, 'f64', out);
+      case 'prod':
+        return this.#float ? convert(this.#product, 'f64', out) : wrap(this.#integer, out);
+      case 'any':
+      case 'all':
+        return this.#flag ? 1 : 0;
+      case 'max':
+      case 'min':
+        return convert(this.#best!, this.#dtype, out);
+      case 'argmax':
+      case 'argmin':
+        return this.#index;
+    }
+  }
+
+  // Once the sum overflows or meets an infinity, the compensation is
+  // inf - inf = NaN; the plain sum is then the right answer.
+  #compensated(): number {
+    return Number.isFinite(this.#sum) ? this.#sum + this.#compensation : this.#sum;
+  }
+
+  #kahan(value: number): void {
+    const total = this.#sum + value;
+    if (Math.abs(this.#sum) >= Math.abs(value)) this.#compensation += this.#sum - total + value;
+    else this.#compensation += value - total + this.#sum;
+    this.#sum = total;
+  }
+
+  /** Keep the first winner; the first NaN wins outright and stays. */
+  #extreme(value: Element, position: number, better: (a: Element, b: Element) => boolean): void {
+    if (this.#nan) return;
+    if (typeof value === 'number' && Number.isNaN(value)) {
+      this.#nan = true;
+      this.#best = value;
+      this.#index = position;
+      return;
+    }
+    if (this.#best === null || better(value, this.#best)) {
+      this.#best = value;
+      this.#index = position;
+    }
+  }
 }

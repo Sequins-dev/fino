@@ -1306,14 +1306,26 @@
       "internal:synthetic-direct": [
         "./js/internal/runtime/synthetic-direct.ts"
       ],
+      "internal:tensor/array": [
+        "./js/internal/tensor/array.ts"
+      ],
       "internal:tensor/backend": [
         "./js/internal/tensor/backend.ts"
       ],
       "internal:tensor/codec": [
         "./js/internal/tensor/codec.ts"
       ],
+      "internal:tensor/dispatch": [
+        "./js/internal/tensor/dispatch.ts"
+      ],
       "internal:tensor/dtype": [
         "./js/internal/tensor/dtype.ts"
+      ],
+      "internal:tensor/graph": [
+        "./js/internal/tensor/graph.ts"
+      ],
+      "internal:tensor/ops": [
+        "./js/internal/tensor/ops.ts"
       ],
       "internal:tensor/pool": [
         "./js/internal/tensor/pool.ts"
@@ -1323,6 +1335,9 @@
       ],
       "internal:tensor/registry": [
         "./js/internal/tensor/registry.ts"
+      ],
+      "internal:tensor/scalar": [
+        "./js/internal/tensor/scalar.ts"
       ],
       "internal:tensor/scope": [
         "./js/internal/tensor/scope.ts"

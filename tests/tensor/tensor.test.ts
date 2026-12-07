@@ -1,226 +1,327 @@
 /**
- * The tensor handle on the reference backend: creation, readback, views that
- * share storage, disposal by every route, and the pool counters that show
- * each route releases exactly one reference.
+ * The lazy tensor and its executor: composing runs and allocates nothing,
+ * realizing runs each needed node once in dependency order, intermediates
+ * are freed as soon as they are used, failures realize nothing and leak
+ * nothing, and disposal frees exactly what a realized tensor holds.
  */
 import { describe, it } from 'fino:test/test';
-import type { DeviceBuffer, Stream } from 'internal:tensor/backend';
-import { DTYPES, roundToDType } from 'internal:tensor/dtype';
+import { produce, type DeviceArray } from 'internal:tensor/array';
+import { binary, compare, unary } from 'internal:tensor/dispatch';
+import { Node, defineOp, execute, schedule } from 'internal:tensor/graph';
 import { poolFor } from 'internal:tensor/pool';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import {
-  Storage,
-  Tensor,
-  empty,
+  compose,
   fromBytes,
   fromValues,
   full,
   keep,
+  realize,
   tidy,
+  type Tensor,
 } from 'internal:tensor/tensor';
 import { FakeBackend } from './fake-backend.ts';
 
-/** Readback as strings, so NaN, -0, and bigints compare plainly. */
-async function values(tensor: Tensor): Promise<string[]> {
-  const data: ArrayLike<number | bigint> = await tensor.data();
-  return Array.from(data, (value) => (Object.is(value, -0) ? '-0' : String(value)));
-}
+const cpu = new ReferenceBackend();
 
-describe('tensor creation and readback', () => {
-  it('uploads and reads back every dtype', async (t) => {
-    const backend = new ReferenceBackend();
-    const samples: Record<string, number[]> = {
-      f64: [0.1, -0],
-      f32: [1.5, NaN],
-      f16: [0.1, -2],
-      bf16: [0.1, 3],
-      i64: [-7, 9007199254740991],
-      i32: [-1, 2147483647],
-      u8: [0, 255],
-      bool: [1, 0],
-    };
-    for (const dtype of DTYPES) {
-      using tensor = fromValues(backend, samples[dtype]!, [2], dtype);
-      const rounded = samples[dtype]!.map((value) => roundToDType(dtype, value));
-      const expected = rounded.map((v) => (Object.is(v, -0) ? '-0' : String(v)));
-      t.deepEqual(await values(tensor), expected, dtype);
-    }
+/** A float tensor's elements as numbers. */
+const floats = async (tensor: Tensor) => Array.from((await tensor.data()) as Float32Array);
+
+/** The launches in the fake's log, named by kind and, for elementwise ones, operation. */
+const launches = (fake: FakeBackend) =>
+  fake.log
+    .filter((entry) => !entry.startsWith('alloc') && !entry.startsWith('free'))
+    .map((entry) => {
+      const [kind, op] = entry.split(' ');
+      return kind === 'elementwise' ? `${kind} ${op}` : kind!;
+    });
+
+// A test operation whose run fails, for executor failure paths.
+defineOp('test.fail', {
+  infer: (operands) => operands[0] as never,
+  run: () => {
+    throw new Error('the device refused');
+  },
+});
+
+describe('tensor composition', () => {
+  it('runs and allocates nothing until realized', async (t) => {
+    const fake = new FakeBackend();
+    fake.log.length = 0;
+    using x = fromValues(fake, [1, 2, 3], [3], 'f32');
+    using y = unary('exp', binary('add', x, 1));
+    t.deepEqual(fake.log, []);
+    t.notOk(y.realized);
+    t.deepEqual([...y.shape], [3]);
+    t.equal(y.dtype, 'f32');
+    await realize(y);
+    t.ok(y.realized);
+    t.deepEqual(launches(fake), ['write', 'elementwise add', 'elementwise exp']);
   });
 
-  it('fills, including rank 0 and empty shapes', async (t) => {
-    const backend = new ReferenceBackend();
-    using twos = full(backend, [2, 2], 2, 'i32');
-    t.deepEqual(await values(twos), ['2', '2', '2', '2']);
-    using scalar = full(backend, [], 0.5, 'f32');
-    t.deepEqual(scalar.shape, []);
-    t.equal(await scalar.item(), 0.5);
-    using none = full(backend, [3, 0], 1, 'u8');
-    t.deepEqual([none.size, (await none.data()).length], [0, 0]);
-    t.throws(() => full(backend, [1], 256, 'u8'), /256 is outside the u8 range/);
-  });
-
-  it('checks shapes, counts, byte lengths, and dtype support at creation', (t) => {
-    const backend = new ReferenceBackend();
-    t.throws(() => fromValues(backend, [1, 2, 3], [2, 2], 'f32'), /3 values do not fill \[2, 2\]/);
-    t.throws(() => fromValues(backend, [1, 0.5], [2], 'i32'), /element 1: 0.5 is not an integer/);
+  it('throws programmer errors when composing, before anything runs', (t) => {
+    const fake = new FakeBackend();
+    using a = fromValues(fake, [1, 2], [2], 'f32');
+    using b = fromValues(fake, [1, 2, 3], [3], 'f32');
+    fake.log.length = 0;
+    t.throws(() => binary('add', a, b), /cannot broadcast \[2\] with \[3\]/);
+    t.throws(() => compose('nope', [a]), /unknown tensor operation 'nope'/);
+    t.throws(() => fromValues(fake, [1, 2], [3], 'f32'), /2 values do not fill \[3\]/);
     t.throws(
-      () => fromBytes(backend, new Uint8Array(6), [2], 'f32'),
-      /6 bytes do not fill \[2\] f32, which takes 8/,
+      () => fromBytes(fake, new Uint8Array(3), [1], 'f32'),
+      /3 bytes do not fill \[1\] f32, which takes 4/,
     );
-    t.throws(() => empty(backend, [-1], 'f32'), /invalid size -1/);
-    const limited = new FakeBackend('metal', 0, { dtypes: ['f32', 'f16'] });
-    t.throws(
-      () => empty(limited, [2], 'f64'),
-      /device metal:0 does not support f64; it supports f16, f32/,
-    );
-    t.equal(poolFor(backend).stats().live, 0, 'a refused upload releases what it took');
+    t.throws(() => full(fake, [2], 300, 'u8'), /300 is outside the u8 range/);
+    t.throws(() => full(new FakeBackend('fake', 0, { dtypes: ['f32'] }), [1], 1, 'f64'), /f64/);
+    t.deepEqual(fake.log, []);
   });
 
-  it('reads an element only from a one-element tensor', async (t) => {
-    const backend = new ReferenceBackend();
-    using pair = fromValues(backend, [1, 2], [2], 'f32');
-    await t.rejects(() => pair.item(), /item\(\) needs exactly one element, not shape \[2\]/);
-    using big = fromValues(backend, [2n ** 60n], [1, 1], 'i64');
-    await t.rejects(() => big.item(), /cannot be represented exactly as a number/);
-    t.equal((await big.data())[0], 2n ** 60n);
+  it('copies host bytes when composing, so the caller may reuse them', async (t) => {
+    const bytes = new Uint8Array(new Float32Array([1, 2]).buffer);
+    using x = fromBytes(cpu, bytes, [2], 'f32');
+    bytes.fill(0);
+    t.deepEqual(await floats(x), [1, 2]);
   });
 });
 
-describe('tensor views and storage', () => {
-  it('reshapes contiguous storage without allocating or launching', async (t) => {
-    const backend = new ReferenceBackend();
-    const pool = poolFor(backend);
-    using x = fromValues(backend, [1, 2, 3, 4, 5, 6], [2, 3], 'f32');
-    const before = pool.stats();
-    using y = x.reshape([3, -1]);
-    t.deepEqual(y.shape, [3, 2]);
-    t.equal(y.storage, x.storage);
-    t.equal(x.storage.references, 2);
-    t.deepEqual(pool.stats(), before, 'no buffer was taken');
-    t.deepEqual(await values(y), ['1', '2', '3', '4', '5', '6']);
-    t.throws(() => x.reshape([4]), /cannot reshape \[2, 3\] \(6 elements\) to \[4\]/);
+describe('tensor realization', () => {
+  it('runs shared work once and realizes several targets together', async (t) => {
+    const fake = new FakeBackend();
+    using x = fromValues(fake, [1, 2], [2], 'f32');
+    const shared = unary('exp', x);
+    using a = binary('add', shared, 1);
+    using b = binary('mul', shared, 2);
+    fake.log.length = 0;
+    await realize(a, b, a);
+    t.deepEqual(launches(fake), ['write', 'elementwise exp', 'elementwise add', 'elementwise mul']);
+    t.ok(a.realized && b.realized);
+    t.notOk(shared.realized, 'an intermediate is not kept');
+    fake.log.length = 0;
+    await realize(a, b);
+    t.deepEqual(launches(fake), [], 'realizing again does nothing');
   });
 
-  it('copies a strided view before reshaping or reading it', async (t) => {
-    const backend = new ReferenceBackend();
-    using x = fromValues(backend, [0, 1, 2, 3, 4, 5], [2, 3], 'i32');
-    x.storage.retain();
-    using transposed = new Tensor(x.storage, 'i32', { shape: [3, 2], strides: [1, 3], offset: 0 });
-    t.notOk(transposed.isContiguous);
-    t.deepEqual(await values(transposed), ['0', '3', '1', '4', '2', '5']);
-    using flat = transposed.reshape([6]);
-    t.notEqual(flat.storage, x.storage, 'the reshape owns a copy');
-    t.deepEqual(await values(flat), ['0', '3', '1', '4', '2', '5']);
-    using copy = x.clone();
-    t.notEqual(copy.storage, x.storage);
-    using same = x.contiguous();
-    t.equal(same.storage, x.storage, 'already contiguous shares');
-    using hollow = fromValues(backend, [], [0, 4], 'f32');
-    t.ok(hollow.isContiguous);
+  it('frees each intermediate after its last use and holds only the targets', async (t) => {
+    const pool = poolFor(cpu);
+    const baseline = pool.stats().live;
+    using x = fromValues(cpu, [1, 2, 3], [3], 'f32');
+    let y = x;
+    for (let k = 0; k < 10; k++) y = binary('add', y, 1);
+    using result = y;
+    await realize(result);
+    t.equal(pool.stats().live, baseline + 1);
+    t.deepEqual(await floats(result), [11, 12, 13]);
+    t.equal(result.node.operands.length, 0, 'a realized node lets go of its operands');
+    t.equal(result.node.payload, null);
+    result.dispose();
+    t.equal(pool.stats().live, baseline);
   });
 
-  it('releases exactly one reference however a handle ends', async (t) => {
-    const backend = new ReferenceBackend();
-    const pool = poolFor(backend);
-    const baseline = pool.stats();
-    const x = fromValues(backend, [1, 2, 3, 4], [4], 'f32');
-    // An alias's reference, then what the finalizer does once that alias
-    // is collected undisposed.
-    x.storage.retain();
-    x.storage.releaseLeaked();
-    t.equal(x.storage.references, 1);
-    t.deepEqual(await values(x), ['1', '2', '3', '4'], 'the original survives a collected alias');
-    t.equal(pool.stats().leaked, baseline.leaked + 1);
+  it('reads back by realizing implicitly', async (t) => {
+    using x = fromValues(cpu, [1, 4], [2], 'f32');
+    using y = unary('sqrt', x);
+    t.equal(
+      await binary('add', y, 1)
+        .item()
+        .catch((error: Error) => error.message),
+      'item() needs exactly one element, not shape [2]',
+    );
+    t.deepEqual(await floats(y), [1, 2]);
+    t.ok(y.realized);
+    t.deepEqual(
+      Array.from(await y.bytes()),
+      Array.from(new Uint8Array(new Float32Array([1, 2]).buffer)),
+    );
+    t.equal(await full(cpu, [], 7, 'i32').item(), 7);
+  });
+
+  it('realizes nothing and leaks nothing when an operation fails', async (t) => {
+    const pool = poolFor(cpu);
+    const baseline = pool.stats().live;
+    const x = fromValues(cpu, [1, 2], [2], 'f32');
+    const good = unary('exp', x);
+    const bad = compose('test.fail', [good]);
+    await t.rejects(() => realize(good, bad), /the device refused/);
+    t.notOk(good.realized, 'a failure realizes none of the targets');
+    t.equal(pool.stats().live, baseline);
+    await realize(good);
+    t.ok(good.realized);
+    good.dispose();
+  });
+
+  it('frees an intermediate before later operations run', async (t) => {
+    const pool = poolFor(cpu);
+    const seen: number[] = [];
+    defineOp('test.live', {
+      infer: (operands) => operands[0] as never,
+      run: (node, operands) => {
+        seen.push(pool.stats().live);
+        return (operands[0] as DeviceArray).reshape(node.shape);
+      },
+    });
+    const baseline = pool.stats().live;
+    let y = full(cpu, [8], 0, 'f32');
+    for (let k = 0; k < 10; k++) y = binary('add', y, 1);
+    using last = compose('test.live', [y]);
+    await realize(last);
+    t.deepEqual(seen, [baseline + 1], 'only the operand of the last operation is alive');
+  });
+
+  it('checks each result against what composing inferred', async (t) => {
+    defineOp('test.liar', {
+      infer: (operands) => operands[0] as never,
+      run: (node) => produce(node.backend, [1, 1], 'i32', () => {}),
+    });
+    using x = full(cpu, [2], 1, 'f32');
+    await t.rejects(
+      () => compose('test.liar', [x]).data(),
+      /test\.liar produced \[1, 1\] i32, but was inferred to produce \[2\] f32/,
+    );
+  });
+
+  it('checks the dtype an operation computes in against the device', (t) => {
+    const narrow = new FakeBackend('fake', 0, { dtypes: ['i32', 'bool'] });
+    using x = fromValues(narrow, [1, 2], [2], 'i32');
+    t.throws(() => compare('lt', x, 2.5), /f32/);
+    t.throws(() => binary('div', x, x), /f32/);
+  });
+
+  it('handles a chain deeper than the call stack', async (t) => {
+    let y = full(cpu, [1], 0, 'i32');
+    for (let k = 0; k < 50_000; k++) y = binary('add', y, 1);
+    t.equal(await y.item(), 50_000);
+    y.dispose();
+  });
+});
+
+describe('tensor disposal', () => {
+  it('frees what a realized tensor holds and refuses further use', async (t) => {
+    const pool = poolFor(cpu);
+    const baseline = pool.stats().live;
+    const x = full(cpu, [4], 1, 'f32');
+    await realize(x);
+    t.equal(pool.stats().live, baseline + 1);
     x.dispose();
     x.dispose();
-    t.equal(pool.stats().live, baseline.live, 'the buffer returned once');
-    t.throws(() => x.describe(), /tensor \[4\] f32 was disposed and cannot be used/);
+    t.equal(pool.stats().live, baseline);
+    t.ok(x.disposed);
+    t.throws(() => unary('exp', x), /was disposed and cannot be used/);
     await t.rejects(() => x.data(), /was disposed/);
-    t.throws(() => x.reshape([4]), /was disposed/);
-    t.ok(String(x).endsWith('disposed)'));
+    t.equal(String(x), 'Tensor([4] f32, cpu:0, disposed)');
   });
 
-  it('refuses unbalanced storage references', (t) => {
-    const storage = new Storage(new ReferenceBackend(), 4);
-    storage.release();
-    t.equal(storage.references, 0);
-    t.throws(() => storage.release(), /released more often than retained/);
-    t.throws(() => storage.retain(), /retained after it was released/);
-  });
-
-  it('keeps storage alive for a readback in flight', async (t) => {
-    // A backend whose reads complete on a later turn, as a device's would.
-    class SlowBackend extends ReferenceBackend {
-      override read(
-        src: DeviceBuffer,
-        offset: number,
-        dst: Uint8Array,
-        stream: Stream,
-      ): Promise<void> {
-        return new Promise((resolve, reject) =>
-          setTimeout(() => super.read(src, offset, dst, stream).then(resolve, reject), 1),
-        );
-      }
-    }
-    const backend = new SlowBackend();
-    const pool = poolFor(backend);
-    const x = fromValues(backend, [7, 8], [2], 'f32');
-    const reading = x.data();
+  it('keeps an unrealized description usable by tensors composed from it', async (t) => {
+    const x = full(cpu, [2], 3, 'f32');
+    using y = binary('mul', x, 2);
     x.dispose();
-    t.equal(pool.stats().live, 1, 'the read still holds the buffer');
-    t.deepEqual([...(await reading)], [7, 8]);
-    t.equal(pool.stats().live, 0);
+    t.deepEqual(await floats(y), [6, 6]);
   });
 
-  it('describes itself without reading', (t) => {
-    using x = full(new ReferenceBackend(1), [2, 3], 0, 'bf16');
-    t.equal(String(x), 'Tensor([2, 3] bf16, cpu:1)');
-    t.deepEqual([x.rank, x.size, x.device.type], [2, 6, 'cpu']);
+  it('refuses to realize from a realized value that was disposed', async (t) => {
+    const x = full(cpu, [2], 3, 'f32');
+    await realize(x);
+    using y = binary('mul', x, 2);
+    x.dispose();
+    await t.rejects(
+      () => y.data(),
+      /a tensor needed here \(full \[2\] f32\) was disposed after it was realized/,
+    );
   });
 });
 
 describe('tensor tidy', () => {
-  it('disposes intermediates and returns the pool to baseline', async (t) => {
-    const backend = new ReferenceBackend();
-    const pool = poolFor(backend);
+  it('disposes what it composed except the result, and frees what was realized', async (t) => {
+    const pool = poolFor(cpu);
     const baseline = pool.stats().live;
+    let scratch!: Tensor;
     const result = tidy(() => {
-      const a = full(backend, [4], 1, 'f32');
-      const b = a.reshape([2, 2]);
-      full(backend, [8], 0, 'f32');
-      return { b };
+      const a = full(cpu, [4], 1, 'f32');
+      scratch = binary('add', a, 1);
+      void realize(scratch);
+      return { b: binary('mul', a, 3) };
     });
-    t.deepEqual(await values(result.b), ['1', '1', '1', '1']);
-    t.equal(result.b.storage.references, 1, 'only the survivor holds the storage');
+    t.ok(scratch.disposed);
+    t.equal(pool.stats().live, baseline, 'the realized scratch tensor was freed');
+    t.deepEqual(await floats(result.b), [3, 3, 3, 3], 'a survivor still realizes');
+    t.notOk(result.b.disposed);
     result.b.dispose();
     t.equal(pool.stats().live, baseline);
   });
 
+  it('leaves a tensor realized inside it to whoever holds it', async (t) => {
+    const x = full(cpu, [2], 2, 'f32');
+    tidy(() => {
+      void realize(x);
+      return null;
+    });
+    t.ok(x.realized && !x.disposed, 'arrays are not scoped; the tensor owns its array');
+    t.deepEqual(await floats(x), [2, 2]);
+    x.dispose();
+  });
+
   it('keeps a tensor kept in an outer scope through an inner one', (t) => {
-    const backend = new ReferenceBackend();
     let kept!: Tensor;
     tidy(() => {
-      kept = keep(full(backend, [1], 3, 'i32'));
-      tidy(() => full(backend, [1], 4, 'i32'));
+      kept = keep(full(cpu, [1], 3, 'i32'));
+      tidy(() => full(cpu, [1], 4, 'i32'));
       return null;
     });
     t.notOk(kept.disposed);
     kept.dispose();
   });
 
-  it('disposes what it made when the function throws', (t) => {
-    const backend = new ReferenceBackend();
-    const pool = poolFor(backend);
+  it('disposes what it composed when the function throws', (t) => {
     let made!: Tensor;
     t.throws(
       () =>
         tidy(() => {
-          made = full(backend, [2], 0, 'f32');
+          made = full(cpu, [2], 0, 'f32');
           throw new Error('step failed');
         }),
       /step failed/,
     );
     t.ok(made.disposed);
-    t.equal(pool.stats().live, 0);
+  });
+});
+
+describe('tensor graph scheduling', () => {
+  it('orders each needed node after its operands, once', (t) => {
+    const a = full(cpu, [1], 1, 'f32');
+    const b = binary('add', a, a);
+    const c = binary('mul', b, a);
+    const order = schedule([c.node, b.node]);
+    t.deepEqual(
+      order.map((node) => node.op),
+      ['full', 'add', 'mul'],
+    );
+    t.deepEqual(schedule([]), []);
+  });
+
+  it('runs operations through their registered definitions', (t) => {
+    const ran: number[] = [];
+    defineOp('test.record', {
+      infer: (operands) => operands[0] as never,
+      run: (node, operands) => {
+        ran.push(node.id);
+        return produce(node.backend, node.shape, node.dtype, () => {
+          t.equal(operands.length, 1);
+        });
+      },
+    });
+    t.throws(
+      () =>
+        defineOp('test.record', {
+          infer: () => ({ shape: [], dtype: 'f32' }),
+          run: () => null as never,
+        }),
+      /already defined/,
+    );
+    const x = full(cpu, [1], 1, 'f32');
+    const y = compose('test.record', [x]);
+    execute([y.node]);
+    t.deepEqual(ran, [y.node.id]);
+    t.ok(y.node instanceof Node && y.realized);
+    t.throws(() => y.node.settle(y.node.array!), /was already realized/);
+    y.dispose();
   });
 });
