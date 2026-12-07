@@ -391,6 +391,9 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
   function binOpcode(op: BinOp, s: ScalarDType): number {
     const float = s === 'f32' || s === 'f16';
     const signed = s === 'i32';
+    // Booleans are not integers in SPIR-V, so they compare with logical opcodes.
+    if (s === 'bool' && op === 'eq') return Op.LogicalEqual;
+    if (s === 'bool' && op === 'ne') return Op.LogicalNotEqual;
     switch (op) {
       case 'add':
         return float ? Op.FAdd : Op.IAdd;

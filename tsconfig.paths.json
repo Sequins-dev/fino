@@ -910,6 +910,18 @@
       "internal:kernel/spirv": [
         "./js/internal/kernel/ir/lower/spirv.ts"
       ],
+      "internal:kernel/templates": [
+        "./js/internal/kernel/templates/index.ts"
+      ],
+      "internal:kernel/templates/elementwise": [
+        "./js/internal/kernel/templates/elementwise.ts"
+      ],
+      "internal:kernel/templates/structural": [
+        "./js/internal/kernel/templates/structural.ts"
+      ],
+      "internal:kernel/templates/template": [
+        "./js/internal/kernel/templates/template.ts"
+      ],
       "internal:load": [
         "./js/internal/load.ts"
       ],

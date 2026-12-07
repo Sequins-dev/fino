@@ -402,6 +402,17 @@ describe('kernel IR interpreter', () => {
     );
     faults(t, /pow\(-2, 2\) is undefined/, store(E.cast(u32, E.call('pow', E.f32(-2), E.f32(2)))));
     faults(t, /pow\(0, 0\) is undefined/, store(E.cast(u32, E.call('pow', E.f32(0), E.f32(0)))));
+    const call = (fn: 'log' | 'sqrt' | 'rsqrt', x: number) =>
+      store(E.cast(u32, E.mul(E.call(fn, E.f32(x)), E.f32(0))));
+    faults(t, /log\(0\) is undefined/, call('log', 0));
+    faults(t, /log\(-1\) is undefined/, call('log', -1));
+    faults(t, /sqrt\(-1\) is undefined/, call('sqrt', -1));
+    faults(t, /rsqrt\(0\) is undefined/, call('rsqrt', 0));
+    faults(
+      t,
+      /float remainder by zero is undefined/,
+      store(E.cast(u32, E.mod(E.f32(1), E.f32(0)))),
+    );
     faults(t, /i32 neg of -2\^31 overflows/, store(E.cast(u32, E.un('neg', E.i32(-2147483648)))));
     faults(t, /loop counter 'k' does not advance/, (b) => {
       b.for('k', E.u32(0), E.u32(4), E.u32(0), () => {});
