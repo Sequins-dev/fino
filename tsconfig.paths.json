@@ -916,6 +916,12 @@
       "internal:kernel/templates/elementwise": [
         "./js/internal/kernel/templates/elementwise.ts"
       ],
+      "internal:kernel/templates/lines": [
+        "./js/internal/kernel/templates/lines.ts"
+      ],
+      "internal:kernel/templates/reduce": [
+        "./js/internal/kernel/templates/reduce.ts"
+      ],
       "internal:kernel/templates/structural": [
         "./js/internal/kernel/templates/structural.ts"
       ],
