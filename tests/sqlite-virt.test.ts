@@ -24,6 +24,8 @@ import {
   SQLITE_FCNTL_POWERSAFE_OVERWRITE,
   SQLITE_FCNTL_PRAGMA,
   SQLITE_FCNTL_SIZE_HINT,
+  SQLITE_IOERR_DELETE,
+  SQLITE_IOERR_DELETE_NOENT,
   SQLITE_IOERR_TRUNCATE,
   SQLITE_LOCK_NONE,
   SQLITE_NOTFOUND,
@@ -259,6 +261,21 @@ class FailingSyncFileSystem extends MemoryFileSystem {
     return new FailingSyncFileHandle(handle.storeForTest, String(path), this.#failure);
   }
 }
+/** Fails unlinks with a chosen errno code once armed, as a disk provider would. */
+class UnlinkFailingFileSystem extends MemoryFileSystem {
+  armed = false;
+  #code: string;
+  constructor(code: string) {
+    super();
+    this.#code = code;
+  }
+  override unlinkSync(path: string | Path): void {
+    if (!this.armed) return super.unlinkSync(path);
+    const err = new Error(`unlink('${String(path)}'): ${this.#code}`) as Error & { code: string };
+    err.code = this.#code;
+    throw err;
+  }
+}
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -369,6 +386,38 @@ describe('fino:database/sqlite — in-memory FileSystem (virtualization)', () =>
         Pointer.of(size),
       ) as number;
       t.equal(rc, SQLITE_IOERR_TRUNCATE, 'truncate failures return SQLITE_IOERR_TRUNCATE');
+    } finally {
+      await db.close();
+    }
+  });
+  it('reports a journal that vanished before commit as IOERR_DELETE_NOENT', async (t) => {
+    const fs = new UnlinkFailingFileSystem('ENOENT');
+    const db = await Database.open('/vanished-journal.db', { fs: fs as unknown as FileSystem });
+    try {
+      await db.exec('CREATE TABLE t (value TEXT)');
+      fs.armed = true;
+      await t.rejects(() => db.exec('INSERT INTO t VALUES (1)'), /disk I\/O error/);
+      t.equal(
+        requireSqlite().symbols.sqlite3_extended_errcode!(db.ptr) as number,
+        SQLITE_IOERR_DELETE_NOENT,
+        'a missing journal maps to the unix VFS extended code',
+      );
+    } finally {
+      await db.close();
+    }
+  });
+  it('reports other journal deletion failures as IOERR_DELETE', async (t) => {
+    const fs = new UnlinkFailingFileSystem('EACCES');
+    const db = await Database.open('/undeletable-journal.db', { fs: fs as unknown as FileSystem });
+    try {
+      await db.exec('CREATE TABLE t (value TEXT)');
+      fs.armed = true;
+      await t.rejects(() => db.exec('INSERT INTO t VALUES (1)'), /disk I\/O error/);
+      t.equal(
+        requireSqlite().symbols.sqlite3_extended_errcode!(db.ptr) as number,
+        SQLITE_IOERR_DELETE,
+        'other unlink failures map to SQLITE_IOERR_DELETE',
+      );
     } finally {
       await db.close();
     }

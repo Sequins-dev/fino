@@ -107,8 +107,16 @@ describe('fino:database/sqlite — basic', () => {
     } catch {}
     await t.rejects(
       () => Database.open(dbPath, { readonly: true }),
-      /open|unable|cannot|IOERR|ENOENT/i,
-      'readonly mode does not create missing databases',
+      /unable to open database file/,
+      'readonly mode reports a missing database as SQLITE_CANTOPEN',
+    );
+  });
+  it('reports an unopenable database path as SQLITE_CANTOPEN, not an I/O error', async (t) => {
+    const dir = '/tmp/fino-sqlite-missing-dir-' + Math.floor(Math.random() * 1e9);
+    await t.rejects(
+      () => Database.open(dir + '/app.db'),
+      /unable to open database file/,
+      'a missing parent directory matches the unix VFS message',
     );
   });
   it('closed database operations reject consistently', async (t) => {
