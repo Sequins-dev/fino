@@ -847,6 +847,12 @@
       "internal:gpu/fake": [
         "./js/internal/gpu/fake.ts"
       ],
+      "internal:gpu/metal": [
+        "./js/internal/gpu/metal.ts"
+      ],
+      "internal:gpu/unified": [
+        "./js/internal/gpu/unified.ts"
+      ],
       "internal:hash/fnv64": [
         "./js/internal/hash/fnv64.ts"
       ],
