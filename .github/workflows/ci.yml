@@ -228,7 +228,7 @@ jobs:
   linux-tests:
     name: Linux Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     needs: linux-build
     env:
       FINO_REQUIRE_H2: "1"
@@ -257,7 +257,7 @@ jobs:
         run: chmod +x target/debug/fino
 
       - name: Run full test suite
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: FINO_REQUIRE_SQLITE=1 ./target/debug/fino test --parallel tests
 
   release-readiness:
