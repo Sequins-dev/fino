@@ -832,7 +832,9 @@ engine.
    them.
 6. `Generator` and random operations, with a 64-bit counter and golden vectors.
 7. Platform BLAS as an optional fast path. It is checked against the pure
-   reference implementation; it is not the oracle itself.
+   reference implementation; it is not the oracle itself. It is a separate,
+   opt-in `blas` device that extends the reference and replaces only `f32`
+   and `f64` `matmul`, so `'auto'` keeps resolving to the exact oracle.
 
 **Track C: GPU (after A and B2)**
 

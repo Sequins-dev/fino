@@ -42,9 +42,11 @@
  * highest-priority provider's first device unless the `FINO_TENSOR_DEVICE`
  * environment variable pins one. The reference CPU device is always
  * available, so `'auto'` cannot fail. Every tensor in one operation must be
- * on the same device. This release has only the reference CPU device; it is
- * the numerical oracle accelerated backends will be tested against, and it
- * accumulates every float reduction in `f64`.
+ * on the same device. The reference CPU device is the numerical oracle
+ * accelerated backends are tested against, and it accumulates every float
+ * reduction in `f64`. Where the platform has a BLAS library, an opt-in
+ * `'blas'` device is the reference with `f32` and `f64` matrix products
+ * done by that library; `'auto'` never chooses it.
  *
  * ## Memory
  *

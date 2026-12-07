@@ -248,6 +248,15 @@ what `'auto'` resolves to, and `await devices()` lists everything available.
 Set `FINO_TENSOR_DEVICE` to pin `'auto'` to a particular device. All the
 tensors in one operation must be on the same device.
 
+Where the platform has a BLAS library (Accelerate on macOS; OpenBLAS or a
+CBLAS library on Linux), there is also a `'blas'` device. It is the
+reference CPU device with `f32` and `f64` matrix products handed to that
+library, which is much faster for large matrices. Its products are close to
+the reference's but not identical, since a BLAS accumulates in the operands'
+own precision, so it is opt-in: `'auto'` never chooses it. Ask for
+`device: 'blas'`, or set `FINO_TENSOR_DEVICE=blas`. `FINO_TENSOR_BLAS` names
+a different library to load, or `off` to disable the device.
+
 ## Errors
 
 Programmer errors throw synchronously, from the call that made them: shapes
