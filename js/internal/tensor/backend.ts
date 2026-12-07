@@ -1,0 +1,182 @@
+/**
+ * internal:tensor/backend — the device backend contract.
+ *
+ * A backend is deliberately thin. Tensor semantics such as promotion,
+ * broadcasting, autodiff, pooling, and kernel generation live above it in
+ * backend-neutral TypeScript; a backend supplies memory, ordering, and the
+ * execution of primitive operations. This slice of the contract covers memory
+ * and ordering. Operations join it as the reference backend implements them.
+ *
+ * Ordering is part of the contract even for a backend that executes inline:
+ * its streams and events are simply inert. That keeps one dispatch path above
+ * the contract instead of a branch per kind of device.
+ *
+ * @internal
+ */
+import type { DType } from 'internal:tensor/dtype';
+
+/** Which device a tensor lives on. */
+export interface Device {
+  /** The backend's name, such as `'cpu'`, `'metal'`, or `'vulkan'`; never a vendor. */
+  readonly type: string;
+  /** Index among the devices of this type. */
+  readonly index: number;
+}
+
+const DEVICE_TYPE = /^[a-z][a-z0-9_-]*$/;
+
+/** A frozen {@link Device}, after checking its type name and index. */
+export function makeDevice(type: string, index = 0): Device {
+  if (typeof type !== 'string' || !DEVICE_TYPE.test(type)) {
+    throw new TypeError(`invalid device type ${JSON.stringify(type)}`);
+  }
+  if (!Number.isSafeInteger(index) || index < 0) {
+    throw new RangeError(`invalid index ${index} for device type '${type}'`);
+  }
+  return Object.freeze({ type, index });
+}
+
+/** Parse `'type'` or `'type:index'`. */
+export function parseDevice(spec: string): Device {
+  const match = /^([^:]*)(?::(\d+))?$/.exec(spec);
+  if (!match) throw new TypeError(`invalid device '${spec}'; expected 'type' or 'type:index'`);
+  return makeDevice(match[1]!, match[2] === undefined ? 0 : Number(match[2]));
+}
+
+/** A device written as `'type:index'`. */
+export function formatDevice(device: Device): string {
+  return `${device.type}:${device.index}`;
+}
+
+/** Whether two devices are the same one. */
+export function sameDevice(a: Device, b: Device): boolean {
+  return a.type === b.type && a.index === b.index;
+}
+
+/** An opaque device allocation; only the backend that made it may look inside. */
+export interface DeviceBuffer {
+  /** Bytes the allocation spans. */
+  readonly byteLength: number;
+}
+
+/** An ordered queue of device work. Work on one stream runs in submission order. */
+export interface Stream {
+  readonly id: number;
+}
+
+/** A point in a stream that other streams can wait for. */
+export interface DeviceEvent {
+  readonly id: number;
+}
+
+/**
+ * A tensor as a backend sees it.
+ *
+ * Strides exist only here: `Tensor` exposes a logical shape and nothing more.
+ * A backend must not keep a descriptor after the call it was passed to.
+ */
+export interface TensorDesc {
+  readonly buffer: DeviceBuffer;
+  readonly dtype: DType;
+  readonly shape: readonly number[];
+  /** Strides in elements. */
+  readonly strides: readonly number[];
+  /** Offset of the first element from the start of `buffer`, in elements. */
+  readonly offset: number;
+}
+
+/** What a backend can do. */
+export interface BackendCaps {
+  /**
+   * `'kernel'` devices take one operation at a time and compile this engine's
+   * kernels; `'graph'` devices take a whole subgraph and compile it ahead of
+   * running it.
+   */
+  readonly class: 'kernel' | 'graph';
+  /** The dtypes the device can hold. Creating a tensor of any other dtype throws. */
+  readonly dtypes: readonly DType[];
+  /** Whether host and device share memory, which makes readback a copy rather than a transfer. */
+  readonly unifiedMemory: boolean;
+}
+
+/**
+ * The device backend contract.
+ *
+ * Every method that enqueues work takes the stream it is ordered on and
+ * returns without waiting. Only {@link read} and {@link sync} wait, and they
+ * do so by returning a promise, never by blocking the event loop.
+ */
+export interface DeviceBackend {
+  readonly device: Device;
+  readonly caps: BackendCaps;
+
+  /** Allocate `bytes` of device memory, usable by work ordered after this on `stream`. */
+  alloc(bytes: number, stream: Stream): DeviceBuffer;
+  /** Release `buffer` once the work already ordered on `stream` is done with it. */
+  free(buffer: DeviceBuffer, stream: Stream): void;
+  /** Copy `src` into `dst` at byte `offset`, ordered on `stream`; `src` may be reused on return. */
+  write(dst: DeviceBuffer, offset: number, src: Uint8Array, stream: Stream): void;
+  /** Copy bytes within the device, ordered on `stream`. */
+  copy(
+    dst: DeviceBuffer,
+    dstOffset: number,
+    src: DeviceBuffer,
+    srcOffset: number,
+    bytes: number,
+    stream: Stream,
+  ): void;
+  /**
+   * Copy `dst.byteLength` bytes from `src` at byte `offset` into `dst`,
+   * resolving once the work ordered on `stream` before it has finished and the
+   * bytes have arrived. This is a synchronisation point.
+   */
+  read(src: DeviceBuffer, offset: number, dst: Uint8Array, stream: Stream): Promise<void>;
+
+  /** The stream work goes on unless a caller chooses another. */
+  readonly defaultStream: Stream;
+  /** A new stream, unordered with respect to the others until events order it. */
+  createStream(): Stream;
+  /** A new event, not yet recorded. */
+  createEvent(): DeviceEvent;
+  /** Mark the current end of `stream` with `event`. */
+  record(event: DeviceEvent, stream: Stream): void;
+  /** Make later work on `stream` wait for the work `event` marks. */
+  wait(stream: Stream, event: DeviceEvent): void;
+  /**
+   * Resolve once every operation already ordered on `stream` has finished, or
+   * reject with the device error one of them raised.
+   */
+  sync(stream: Stream): Promise<void>;
+
+  /**
+   * Whether the device can run `op` on these operands.
+   *
+   * Required rather than optional: a fully general backend returns `true`, and
+   * the partitioner never has to handle the method's absence.
+   */
+  supportsOp(op: string, operands: readonly TensorDesc[]): boolean;
+
+  /** Release everything the backend holds. */
+  dispose(): void;
+}
+
+/** Discovers the devices one backend implementation provides. */
+export interface BackendProvider {
+  /** The device type this provider serves. */
+  readonly type: string;
+  /**
+   * Preference for `device('auto')`; higher wins. The reference CPU provider
+   * is 0 and always yields a device, so automatic selection cannot fail.
+   */
+  readonly priority: number;
+  /** Discover devices, resolving to an empty list when none is available. */
+  probe(): Promise<DeviceBackend[]>;
+  /**
+   * Discover devices without waiting, where the platform allows it.
+   *
+   * Synchronous constructors, such as layer initialisers, resolve the default
+   * device this way. A provider without it must be probed asynchronously
+   * before a synchronous resolution can see past it.
+   */
+  probeSync?(): DeviceBackend[];
+}
