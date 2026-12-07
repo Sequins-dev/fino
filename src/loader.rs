@@ -971,6 +971,14 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:kernel/templates/structural",
         "internal/kernel/templates/structural"
     ),
+    source_builtin!(
+        "internal:kernel/templates/lines",
+        "internal/kernel/templates/lines"
+    ),
+    source_builtin!(
+        "internal:kernel/templates/reduce",
+        "internal/kernel/templates/reduce"
+    ),
     source_builtin!("internal:spirv", "internal/spirv/index"),
     source_builtin!("internal:spirv/writer", "internal/spirv/writer"),
     source_builtin!("internal:spirv/opcodes", "internal/spirv/opcodes"),

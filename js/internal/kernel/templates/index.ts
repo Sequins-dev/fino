@@ -11,3 +11,5 @@
 export * from './template.ts';
 export * from './elementwise.ts';
 export * from './structural.ts';
+export * from './lines.ts';
+export * from './reduce.ts';
