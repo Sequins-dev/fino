@@ -27,6 +27,7 @@ import {
   type GpuProgram,
   type NativeCommand,
 } from './driver.ts';
+import { executeUnified, serial, type UnifiedDispatch } from './unified.ts';
 
 /** The byte new fake buffers are filled with. */
 export const POISON = 0xcd;
@@ -78,8 +79,15 @@ export function createFakeDriver(options: FakeDriverOptions = {}): FakeGpuDriver
     features: { f16: true, subgroups: true, atomicFloat: true, ...options.features },
     limits: { ...DEFAULT_LIMITS, ...options.limits },
   };
-  const tails = new Map<number, Promise<unknown>>();
-  let queues = 0;
+  const queues = new Map<number, ReturnType<typeof serial>>();
+  const memory = {
+    bytes: (buffer: Uint8Array) => buffer,
+    trace: (command: FakeCommand) => log.push(describe(command)),
+    dispatch: async (batch: readonly UnifiedDispatch<Uint8Array, FakePipeline>[]) => {
+      for (const command of batch) dispatch(command, subgroupSize);
+    },
+  };
+  let created = 0;
   const driver = createDriver<Uint8Array, FakePipeline, number>({
     info,
     createBuffer(byteLength) {
@@ -99,32 +107,19 @@ export function createFakeDriver(options: FakeDriverOptions = {}): FakeGpuDriver
       log.push(`release ${pipeline.ir.name}`);
     },
     createQueue() {
-      const queue = queues++;
-      tails.set(queue, Promise.resolve());
+      const queue = created++;
+      queues.set(queue, serial());
       return queue;
     },
     releaseQueue(queue) {
-      tails.delete(queue);
+      queues.delete(queue);
       log.push(`close queue ${queue}`);
     },
     execute(queue, commands) {
-      const run = tails.get(queue)!.then(async () => {
+      return queues.get(queue)!(async () => {
         await options.onExecute?.(commands);
-        const reads: Uint8Array[] = [];
-        for (const command of commands) {
-          log.push(describe(command));
-          run1(command, reads, subgroupSize);
-        }
-        return reads;
+        return executeUnified(commands, memory);
       });
-      tails.set(
-        queue,
-        run.then(
-          () => undefined,
-          () => undefined,
-        ),
-      );
-      return run;
     },
     close() {
       log.push('close');
@@ -161,26 +156,7 @@ function describe(command: FakeCommand): string {
   }
 }
 
-function run1(command: FakeCommand, reads: Uint8Array[], subgroupSize: number): void {
-  switch (command.kind) {
-    case 'write':
-      command.buffer.set(command.data, command.offset);
-      return;
-    case 'copy':
-      command.to.set(
-        command.from.subarray(command.fromOffset, command.fromOffset + command.byteLength),
-        command.toOffset,
-      );
-      return;
-    case 'read':
-      reads.push(command.buffer.slice(command.offset, command.offset + command.byteLength));
-      return;
-    case 'dispatch':
-      dispatch(command, subgroupSize);
-  }
-}
-
-function dispatch(command: Extract<FakeCommand, { kind: 'dispatch' }>, subgroupSize: number) {
+function dispatch(command: UnifiedDispatch<Uint8Array, FakePipeline>, subgroupSize: number) {
   const { ir } = command.pipeline;
   // Each binding is its buffer from the offset on, trimmed to whole elements.
   const buffers = Object.fromEntries(

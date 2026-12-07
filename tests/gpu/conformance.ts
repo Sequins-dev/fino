@@ -6,7 +6,13 @@
  */
 import { describe, it } from 'fino:test/test';
 import { interpretKernel } from 'internal:kernel/interpret';
-import { elementwise, elementwiseLaunch, unarySpec, type Kernel } from 'internal:kernel/templates';
+import {
+  binarySpec,
+  elementwise,
+  elementwiseLaunch,
+  unarySpec,
+  type Kernel,
+} from 'internal:kernel/templates';
 import { KernelCache, kernelDispatch, layoutOf, programFor } from 'internal:gpu/cache';
 import type { GpuBuffer, GpuDriver } from 'internal:gpu/driver';
 
@@ -123,6 +129,53 @@ export function driverConformance(name: string, make: () => GpuDriver | Promise<
         floats(got!).map((v) => (Object.is(v, -0) ? '-0' : String(v))),
         Array.from(want, (v) => (Object.is(v, -0) ? '-0' : String(v))),
       );
+      await driver.dispose();
+    });
+
+    it('runs a kernel with several parameters as the interpreter does', async (t) => {
+      const { driver, cache, queue } = await fresh();
+      const spec = binarySpec(
+        'mul',
+        [
+          { dtype: 'f32', layout: 'contiguous' },
+          { dtype: 'f32', layout: 'outerBroadcast' },
+        ],
+        'f32',
+      );
+      const kernel = elementwise(spec);
+      const launch = elementwiseLaunch(
+        spec,
+        [{ class: 'contiguous' }, { class: 'outerBroadcast', inner: 3 }] as never,
+        12,
+      );
+      const a = Array.from({ length: 12 }, (_, i) => i - 5.5);
+      // Each of the four values of b repeats over a block of three elements.
+      const b = [2, -0.5, 3, 7];
+      const [left, right, out] = kernel.ir.buffers.map((binding) => binding.name) as [
+        string,
+        string,
+        string,
+      ];
+      const bufA = driver.createBuffer(48);
+      const bufB = driver.createBuffer(16);
+      const bufOut = driver.createBuffer(48);
+      const [got] = await queue.submit([
+        { kind: 'write', buffer: bufA, data: f32(a) },
+        { kind: 'write', buffer: bufB, data: f32(b) },
+        kernelDispatch(kernel, await cache.pipeline(kernel), {
+          buffers: { [left]: bufA, [right]: bufB, [out]: bufOut },
+          ...launch,
+        }),
+        { kind: 'read', buffer: bufOut, byteLength: 48 },
+      ]);
+      const want = new Float32Array(12);
+      interpretKernel(kernel.ir, {
+        groups: launch.groups,
+        buffers: { [left]: new Float32Array(a), [right]: new Float32Array(b), [out]: want },
+        params: launch.params,
+      });
+      t.ok(Object.keys(launch.params).length > 1, 'the block has several fields');
+      t.deepEqual(floats(got!), Array.from(want));
       await driver.dispose();
     });
 
