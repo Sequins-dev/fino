@@ -835,6 +835,9 @@
       "internal:globals/webtransport": [
         "./js/globals/webtransport.ts"
       ],
+      "internal:hash/fnv64": [
+        "./js/internal/hash/fnv64.ts"
+      ],
       "internal:io/cwd": [
         "./js/internal/io/cwd.ts"
       ],

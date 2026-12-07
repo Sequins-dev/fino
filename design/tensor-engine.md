@@ -134,8 +134,16 @@ A number outside the resulting dtype's range throws rather than wrapping.
   operator. Floor division is written `a.div(b).floor()`, which makes its cost
   explicit.
 - `mean` of an integral input returns `f32`. `sum` and `prod` keep the input
-  dtype and may overflow; that is the caller's choice.
+  dtype and may overflow; that is the caller's choice. The exception is `bool`,
+  which counts in `i32`.
 - `cast(dtype)` is the only way to change dtype without an arithmetic reason.
+  A float cast to an integer truncates toward zero and saturates at the
+  integer's range, with NaN becoming 0; an integer cast to a narrower integer
+  wraps. GPU cast kernels need explicit guards to match, since C leaves the
+  float case undefined.
+- `softmax`, `logSoftmax`, `layerNorm`, and `rmsNorm` need a float input and
+  keep its dtype. The normalisation epsilon is rounded to `f32` before any
+  backend sees it, because that is what a kernel parameter holds.
 
 ### Shapes and broadcasting
 
@@ -306,32 +314,37 @@ Derivations from a `u32` word `x`:
 Random operations record `{ key, counter }` as node attributes, so replaying a
 recording reproduces the same values.
 
-### The recorded graph
+### The graph and its plans
 
-The tape records every dispatched operation, forward and backward. It is a
-*recording with a documented shape*, not a compiler IR.
+The graph tensors compose *is* the recording: there is no separate tape. Each
+node has these stable fields:
 
-Every node has these stable fields:
+- `op`, naming a registered operation;
+- its `operands`: other nodes, or weak scalars;
+- `attrs`, which must be plain data and are checked to be when the node is
+  composed;
+- the output `shape` and `dtype`;
+- its device.
 
-- `op`;
-- `inputs` and `outputs`, as `ValueId`s. Each value is assigned exactly once,
-  since there are no in-place operations;
-- `attrs`, which must be JSON-representable;
-- the output `shapes` and `dtypes`;
-- `device`.
+Every operation is registered once, with an `infer` half that runs when a tensor
+is composed and a `run` half that runs when it is realized. Composition,
+scheduling, and execution are therefore generic, and graph consumers see one
+shape of node for every operation.
 
-The tape holds **no tensor references**, so recording never keeps device memory
-alive. Only user handles and the tensors autodiff saves do that.
+A realized node keeps its value and drops its operands, so the graph never
+keeps device memory or earlier steps alive. Only user handles and the tensors
+autodiff saves do that.
 
-`hash()` is a 64-bit content hash, folded node by node. It covers op kinds,
-dtypes, shapes, attributes, and each node's inputs as *relative* offsets rather
-than absolute ids, so two structurally identical steps hash equal. A span's
-hash is folded from its own nodes' hashes. Combining two snapshots of the
-running hash would be wrong: FNV is not a group, so the difference between two
-states does not identify what happened between them.
-
-`markStep()` records a boundary. Everything before the previous boundary may be
-dropped once no gradient node refers into it.
+What one realization runs is a **plan**: the unrealized nodes its targets need,
+each after its operands, and the targets themselves. A plan's `hash` is a
+64-bit FNV-1a content hash of its structure. It covers each node's operation,
+attributes, device, shape, and dtype, and each operand as the position of the
+node in the plan that produces it, an already realized value of some shape and
+dtype from outside the plan, or a scalar; then which nodes are targets. Values
+and their ids are never hashed, so two steps of a loop that do the same work on
+new inputs hash equal, and a weight realized once and used every step is an
+external input to each. That is what lets a backend reuse what it prepared for
+an earlier, identical plan.
 
 #### Device classes and partitioning
 
@@ -429,7 +442,7 @@ Two diagnostic switches make errors precise again:
 | Synchronisation | `data()` and `item()` are correct; `item()` on a non-scalar throws; a timer fires while a device fence is outstanding. |
 | Accuracy | Every operation × dtype × shape compared against the oracle using the tolerance table; NaN and infinity preserved. |
 | Randomness | The same seed gives the same trajectory on every backend, element for element; `split` substreams are decorrelated. |
-| Graph | Recorded fields match what was dispatched; identical steps hash equal and different shapes differ; `markStep` truncation frees nodes; `partition` places every node and reports crossings. |
+| Graph | Composed nodes carry the documented fields; identical steps hash equal, and any structural difference (shape, dtype, attribute, device, data flow, targets) hashes differently; realized nodes drop their operands; `partition` places every node and reports crossings. |
 | Memory | `tidy` disposes everything but what it returns; pool stats return to baseline across a training step; the leak counter observes a deliberate leak. |
 | Errors | Each programmer error throws synchronously; an out-of-range index is refused at dispatch on the reference backend and at the next synchronisation point on a GPU. |
 

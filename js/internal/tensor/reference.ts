@@ -23,6 +23,7 @@ import {
 import {
   BINARY_OPS,
   COMPARE_OPS,
+  LINE_OPS,
   LOGICAL_OPS,
   REDUCE_OPS,
   UNARY_OPS,
@@ -32,6 +33,7 @@ import {
   type CompareOp,
   type ElementwiseOp,
   type LogicalOp,
+  type NormKind,
   type ReduceOp,
   type UnaryOp,
 } from 'internal:tensor/ops';
@@ -49,6 +51,7 @@ import {
   contiguousStrides,
   forEachOffset,
   formatShape,
+  lineView,
   numel,
   offsetExtent,
   unravel,
@@ -116,6 +119,7 @@ const OPERATIONS: ReadonlySet<string> = new Set([
   'where',
   'cast',
   ...REDUCE_OPS,
+  ...LINE_OPS,
 ]);
 
 /** The CPU reference backend. */
@@ -298,6 +302,64 @@ export class ReferenceBackend implements DeviceBackend {
     );
   }
 
+  softmax(x: TensorDesc, out: TensorDesc, axis: number, log: boolean, _stream: Stream): void {
+    this.#lines(log ? 'logSoftmax' : 'softmax', x, out, axis, (line) => {
+      let peak = -Infinity;
+      for (const value of line) {
+        if (Number.isNaN(value)) return line.map(() => NaN);
+        if (value > peak) peak = value;
+      }
+      const total = new CompensatedSum();
+      for (const value of line) total.add(Math.exp(value - peak));
+      const logTotal = Math.log(total.value);
+      return line.map((value) =>
+        log ? value - peak - logTotal : Math.exp(value - peak) / total.value,
+      );
+    });
+  }
+
+  normalize(
+    kind: NormKind,
+    x: TensorDesc,
+    weight: TensorDesc | null,
+    bias: TensorDesc | null,
+    out: TensorDesc,
+    axis: number,
+    epsilon: number,
+    _stream: Stream,
+  ): void {
+    if (kind !== 'layer' && kind !== 'rms') {
+      throw new TypeError(`normalisation kind must be 'layer' or 'rms', not '${String(kind)}'`);
+    }
+    const extent = x.shape[axis] ?? 0;
+    const affine = (desc: TensorDesc | null, name: string): number[] | null => {
+      if (!desc) return null;
+      if (desc.dtype !== x.dtype || desc.shape.length !== 1 || desc.shape[0] !== extent) {
+        throw new RangeError(
+          `the ${name} of a normalisation over ${extent} elements must be [${extent}] ${x.dtype}, not ${formatShape(desc.shape)} ${desc.dtype}`,
+        );
+      }
+      return this.#gather(desc, desc.shape, extent).map(Number);
+    };
+    const scales = affine(weight, 'weight');
+    const shifts = affine(bias, 'bias');
+    this.#lines(kind === 'layer' ? 'layerNorm' : 'rmsNorm', x, out, axis, (line) => {
+      let mean = 0;
+      if (kind === 'layer') {
+        const total = new CompensatedSum();
+        for (const value of line) total.add(value);
+        mean = total.value / line.length;
+      }
+      const squares = new CompensatedSum();
+      for (const value of line) squares.add((value - mean) ** 2);
+      const scale = 1 / Math.sqrt(squares.value / line.length + epsilon);
+      return line.map((value, c) => {
+        const scaled = (value - mean) * scale * (scales ? scales[c]! : 1);
+        return shifts ? scaled + shifts[c]! : scaled;
+      });
+    });
+  }
+
   dispose(): void {
     for (const buffer of this.#buffers) buffer.release();
     this.#buffers.clear();
@@ -324,6 +386,48 @@ export class ReferenceBackend implements DeviceBackend {
       values[i] = read(at);
     });
     return values;
+  }
+
+  /**
+   * Run `each` over every line of float `x` along `axis`, in `f64`, and store
+   * its results in `out`, rounding each once.
+   */
+  #lines(
+    op: string,
+    x: TensorDesc,
+    out: TensorDesc,
+    axis: number,
+    each: (line: number[]) => number[],
+  ): void {
+    if (!isFloat(x.dtype)) throw new TypeError(`${op} needs a float tensor, not ${x.dtype}`);
+    if (
+      out.dtype !== x.dtype ||
+      out.shape.length !== x.shape.length ||
+      out.shape.some((size, k) => size !== x.shape[k])
+    ) {
+      throw new RangeError(
+        `${op} of ${formatShape(x.shape)} ${x.dtype} cannot store into ${formatShape(out.shape)} ${out.dtype}`,
+      );
+    }
+    if (!Number.isInteger(axis) || axis < 0 || axis >= x.shape.length) {
+      throw new RangeError(`axis ${axis} is out of range for ${formatShape(x.shape)}`);
+    }
+    const count = numel(x.shape);
+    const values = this.#gather(x, x.shape, count).map(Number);
+    const { outer, extent, inner } = lineView(x.shape, [axis]);
+    const results = new Array<Element>(count);
+    const line = new Array<number>(extent);
+    for (let o = 0; o < outer; o++) {
+      for (let i = 0; i < inner; i++) {
+        const base = o * extent * inner + i;
+        for (let c = 0; c < extent; c++) line[c] = values[base + c * inner]!;
+        const computed = each(line);
+        for (let c = 0; c < extent; c++) {
+          results[base + c * inner] = convert(computed[c]!, 'f64', out.dtype);
+        }
+      }
+    }
+    this.#scatter(out, results);
   }
 
   /** Store `values`, already in `out`'s dtype, in row-major order. */
@@ -489,6 +593,28 @@ function writer(
 }
 
 /**
+ * A float sum in `f64` with Neumaier's compensation, which keeps the error of
+ * a long sum near one rounding however the magnitudes are ordered.
+ */
+class CompensatedSum {
+  #sum = 0;
+  #compensation = 0;
+
+  add(value: number): void {
+    const total = this.#sum + value;
+    if (Math.abs(this.#sum) >= Math.abs(value)) this.#compensation += this.#sum - total + value;
+    else this.#compensation += value - total + this.#sum;
+    this.#sum = total;
+  }
+
+  get value(): number {
+    // Once the sum is infinite or NaN it stays so, and its compensation is a
+    // meaningless inf - inf; the sum alone is the answer.
+    return Number.isFinite(this.#sum) ? this.#sum + this.#compensation : this.#sum;
+  }
+}
+
+/**
  * One output element of a reduction.
  *
  * Float sums accumulate in `f64` with Neumaier's compensation; integer sums
@@ -499,8 +625,7 @@ class Accumulator {
   #op: ReduceOp;
   #dtype: DType;
   #float: boolean;
-  #sum = 0;
-  #compensation = 0;
+  #sum = new CompensatedSum();
   #integer = 0n;
   #product = 1;
   #best: Element | null = null;
@@ -520,7 +645,7 @@ class Accumulator {
     switch (this.#op) {
       case 'sum':
       case 'mean':
-        if (this.#float || this.#op === 'mean') this.#kahan(Number(value));
+        if (this.#float || this.#op === 'mean') this.#sum.add(Number(value));
         else this.#integer = BigInt.asIntN(64, this.#integer + BigInt(value));
         return;
       case 'prod':
@@ -547,9 +672,9 @@ class Accumulator {
   result(count: number, out: DType): Element {
     switch (this.#op) {
       case 'sum':
-        return this.#float ? convert(this.#compensated(), 'f64', out) : wrap(this.#integer, out);
+        return this.#float ? convert(this.#sum.value, 'f64', out) : wrap(this.#integer, out);
       case 'mean':
-        return convert(this.#compensated() / count, 'f64', out);
+        return convert(this.#sum.value / count, 'f64', out);
       case 'prod':
         return this.#float ? convert(this.#product, 'f64', out) : wrap(this.#integer, out);
       case 'any':
@@ -562,19 +687,6 @@ class Accumulator {
       case 'argmin':
         return this.#index;
     }
-  }
-
-  // Once the sum overflows or meets an infinity, the compensation is
-  // inf - inf = NaN; the plain sum is then the right answer.
-  #compensated(): number {
-    return Number.isFinite(this.#sum) ? this.#sum + this.#compensation : this.#sum;
-  }
-
-  #kahan(value: number): void {
-    const total = this.#sum + value;
-    if (Math.abs(this.#sum) >= Math.abs(value)) this.#compensation += this.#sum - total + value;
-    else this.#compensation += value - total + this.#sum;
-    this.#sum = total;
   }
 
   /** Keep the first winner; the first NaN wins outright and stays. */

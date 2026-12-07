@@ -224,6 +224,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:statistics", "internal/statistics"),
     source_builtin!("internal:value/equal", "internal/value/equal"),
     source_builtin!("internal:value/canonical", "internal/value/canonical"),
+    source_builtin!("internal:hash/fnv64", "internal/hash/fnv64"),
     source_builtin!("internal:store/facade", "internal/store/facade"),
     source_builtin!("internal:load", "internal/load"),
     source_builtin!("internal:shutdown", "internal/shutdown"),

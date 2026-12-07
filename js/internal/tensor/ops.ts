@@ -77,6 +77,11 @@ export type ReduceOp =
   | 'argmax'
   | 'argmin';
 
+/** A normalisation along one axis: `layer` centres on the mean first, `rms` does not. */
+export type NormKind = 'layer' | 'rms';
+/** An operation over whole lines along one axis, with the output in the input's shape. */
+export type LineOp = 'softmax' | 'logSoftmax' | 'layerNorm' | 'rmsNorm';
+
 export const UNARY_OPS: readonly UnaryOp[] = Object.freeze(Object.keys(UNARY_RULES) as UnaryOp[]);
 export const BINARY_OPS: readonly BinaryOp[] = Object.freeze([
   'add',
@@ -194,6 +199,13 @@ export function reduceTypes(op: ReduceOp, dtype: DType): OpTypes {
   }
   throw new TypeError(`unknown reduction '${String(op)}'`);
 }
+
+export const LINE_OPS: readonly LineOp[] = Object.freeze([
+  'softmax',
+  'logSoftmax',
+  'layerNorm',
+  'rmsNorm',
+]);
 
 /** Whether a reduction needs at least one element along its axes. */
 export function needsElements(op: ReduceOp): boolean {
