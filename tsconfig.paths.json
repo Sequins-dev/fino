@@ -838,6 +838,9 @@
       "internal:globals/webtransport": [
         "./js/globals/webtransport.ts"
       ],
+      "internal:gpu/backend": [
+        "./js/internal/gpu/backend.ts"
+      ],
       "internal:gpu/cache": [
         "./js/internal/gpu/cache.ts"
       ],
