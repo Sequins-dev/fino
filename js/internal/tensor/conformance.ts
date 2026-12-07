@@ -358,6 +358,19 @@ export function conformanceCases(): ConformanceCase[] {
     ],
   });
   add({
+    name: 'detach of plain and strided values',
+    covers: ['detach'],
+    inputs: [{ shape: [3, 4] }],
+    run: ([x]) => [
+      x!.detach(),
+      x!
+        .transpose()
+        .slice([{ step: 2 }])
+        .detach()
+        .mul(2),
+    ],
+  });
+  add({
     name: 'concat',
     covers: ['concat'],
     inputs: [{ shape: [2, 3] }, { shape: [2, 5] }, { shape: [2, 0] }],

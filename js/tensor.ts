@@ -59,6 +59,16 @@
  * contiguous data) share their operand's storage once realized; `concat`
  * copies. No operation changes its inputs.
  *
+ * ## Gradients
+ *
+ * Reverse-mode differentiation is built in. A float tensor created with
+ * `requiresGrad: true`, or marked with {@link Tensor.setRequiresGrad}, makes
+ * every float tensor composed from it record how it was made, and
+ * {@link Tensor.backward} composes the gradients from that record and adds
+ * each to its tensor's {@link Tensor.grad}. The gradients are lazy, so
+ * realize them with the loss to share the work. {@link noGrad} composes
+ * without recording, and {@link Tensor.detach} stops gradients at a tensor.
+ *
  * ## Errors
  *
  * Shape, dtype, device, and range mistakes throw synchronously from the call
@@ -68,10 +78,8 @@
  *
  * ## Not yet here
  *
- * This is the first public slice of the tensor engine. Automatic
- * differentiation, seeded random generation, GPU devices and moving tensors
- * between devices, `nn` layers, and optimisers are planned and not part of
- * this module yet.
+ * Seeded random generation, GPU devices and moving tensors between devices,
+ * `nn` layers, and optimisers are planned and not part of this module yet.
  *
  * ## Example
  *
@@ -101,6 +109,8 @@
  * ```
  */
 export { Tensor, keep, realize, tidy } from 'internal:tensor/tensor';
+export type { BackwardOptions } from 'internal:tensor/tensor';
+export { enableGrad, isGradEnabled, noGrad } from 'internal:tensor/autograd';
 export {
   arange,
   device,

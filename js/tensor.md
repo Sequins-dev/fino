@@ -11,9 +11,9 @@ the results.
 
 This first release runs on the reference CPU device, which is written for
 exactness, not speed: every float reduction accumulates in `f64`. It is the
-oracle that GPU backends will be tested against. Automatic differentiation,
-seeded random numbers, GPU devices, `nn` layers, and optimisers are planned
-and not yet available.
+oracle that GPU backends will be tested against. It differentiates
+automatically, in reverse mode. Seeded random numbers, GPU devices, `nn`
+layers, and optimisers are planned and not yet available.
 
 ## Describe, then realize
 
@@ -149,6 +149,59 @@ await realize(probs); // the intermediates were disposed by tidy
 
 Disposing a tensor that was never realized is harmless: tensors already
 built from it still work. Using a disposed tensor throws.
+
+## Gradients
+
+Mark a float tensor with `requiresGrad: true` when you create it, or with
+`t.setRequiresGrad()`, and every float tensor composed from it records how
+it was made. `backward()` on a one-element result then composes the
+gradient of that result with respect to each such tensor and adds it to the
+tensor's `grad`:
+
+```ts no_run
+import { noGrad, realize, tensor } from 'fino:tensor';
+
+const w = tensor([0.5, -1.5], { requiresGrad: true });
+const x = tensor([
+  [1, 2],
+  [3, 4],
+]);
+const loss = x.mul(w).sum({ axes: 1 }).tanh().mean();
+
+loss.backward();
+await realize(loss, w.grad!); // the forward and backward work, as one graph
+console.log(await loss.item(), await w.grad!.data());
+
+// Update without recording, then clear the gradient for the next step.
+const updated = noGrad(() => w.sub(w.grad!.mul(0.1)));
+await realize(updated);
+w.grad = null;
+```
+
+Gradients are lazy tensors like any others, so `backward()` is synchronous
+and runs nothing. Realize the gradients together with the loss and the work
+they share runs once.
+
+- `backward()` seeds a one-element result with 1. For any other result, pass
+  its cotangent: `y.backward(cotangent)`.
+- Gradients **accumulate**: a second `backward()` adds to `grad`. Assign
+  `t.grad = null` to clear it. That disposes the old gradient, so realize
+  anything composed from it first.
+- `backward()` consumes the record it walks, so the graph behind it can be
+  collected. A second pass through the same tensors throws unless the first
+  passed `{ retainGraph: true }`.
+- `noGrad(fn)` composes without recording, for inference and parameter
+  updates; `enableGrad(fn)` records again inside it. Both take a synchronous
+  function.
+- `t.detach()` is a leaf that shares `t`'s value and stops gradients.
+- A gradient belongs to its tensor: it survives the `tidy` the backward pass
+  ran in, and disposing the tensor disposes it.
+- Composing an operation that has no gradient from a tensor that requires
+  one throws where it is composed. Gradients are first order: a backward pass
+  cannot itself be differentiated.
+
+Every gradient rule is checked against `f64` finite differences on the
+reference CPU device.
 
 ## Devices
 

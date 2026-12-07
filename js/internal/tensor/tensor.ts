@@ -16,7 +16,8 @@
  * @internal
  */
 import { encode, elementAsNumber, type HostValue } from 'internal:tensor/codec';
-import { checkScalar, dtypeInfo, type DType, type HostArray } from 'internal:tensor/dtype';
+import { checkScalar, dtypeInfo, isFloat, type DType, type HostArray } from 'internal:tensor/dtype';
+import { gradRule, isGradEnabled, noGrad } from 'internal:tensor/autograd';
 import { checkShape, formatShape, numel, type SliceSpec } from 'internal:tensor/shape';
 import {
   formatDevice,
@@ -34,7 +35,11 @@ import {
   type Meta,
   type Operand,
 } from 'internal:tensor/graph';
-import { fromBytes as uploadBytes, full as fillArray } from 'internal:tensor/array';
+import {
+  fromBytes as uploadBytes,
+  full as fillArray,
+  type DeviceArray,
+} from 'internal:tensor/array';
 import { DisposalScopes } from 'internal:tensor/scope';
 // The operation modules compose through this one, and these methods call
 // them, so the imports form a cycle. It is safe because neither side uses the
@@ -67,17 +72,30 @@ import {
   transpose,
 } from 'internal:tensor/movement';
 import { matmul } from 'internal:tensor/linalg';
+import { backward } from 'internal:tensor/grads';
 
 /** A lazily computed array of one dtype in a logical shape, on one device. */
 export class Tensor {
   /** The graph node this tensor names. */
   readonly node: Node;
   #disposed = false;
+  // A borrowed handle names a node some other handle owns, so disposing it
+  // frees nothing; gradient rules compose through these.
+  #owned: boolean;
+  #requiresGrad = false;
+  #edge: GradEdge | null = null;
+  #grad: Tensor | null = null;
+  // Gradients this one was accumulated onto, freed once it is realized.
+  #retired: Tensor[] = [];
 
-  /** Name `node`. Use the creation functions and operations rather than this. */
-  constructor(node: Node) {
+  /**
+   * Name `node`. Use the creation functions and operations rather than this.
+   * An unowned handle is not tracked by `tidy` and frees nothing when disposed.
+   */
+  constructor(node: Node, owned = true) {
     this.node = node;
-    scopes.track(this);
+    this.#owned = owned;
+    if (owned) scopes.track(this);
   }
 
   get dtype(): DType {
@@ -143,6 +161,98 @@ export class Tensor {
   async bytes(): Promise<Uint8Array<ArrayBuffer>> {
     await realize(this);
     return this.node.array!.bytes();
+  }
+
+  // -- Gradients. Composing records how each result was made from operands
+  // that require gradients; backward() composes the gradients from that
+  // record, lazily, like any other operation.
+
+  /**
+   * Whether gradients flow to this tensor: set on a leaf with
+   * {@link setRequiresGrad} or the `requiresGrad` creation option, and
+   * inherited by every float result composed from it outside `noGrad`.
+   */
+  get requiresGrad(): boolean {
+    return this.#requiresGrad;
+  }
+
+  /** Whether this tensor was created rather than composed from tensors that require gradients. */
+  get isLeaf(): boolean {
+    return this.#edge === null;
+  }
+
+  /**
+   * Make this leaf require gradients, or stop it requiring them, and return
+   * it. Only a float leaf can: a composed tensor's requirement follows from
+   * its operands, and `detach()` makes a leaf of it.
+   */
+  setRequiresGrad(value = true): this {
+    this.#check();
+    if (this.#edge !== null) {
+      throw new Error('only a leaf tensor can change whether it requires gradients; detach() it');
+    }
+    if (value && !isFloat(this.dtype)) {
+      throw new TypeError(`only a float tensor can require gradients, not ${this.dtype}`);
+    }
+    this.#requiresGrad = value;
+    return this;
+  }
+
+  /**
+   * The gradient {@link backward} accumulated into this leaf, or `null`. It is
+   * a lazy tensor like any other: realize it with the loss so both come from
+   * one graph. The leaf owns it, so disposing the leaf disposes it, and it
+   * outlives any `tidy` the backward pass ran in.
+   */
+  get grad(): Tensor | null {
+    return this.#grad;
+  }
+
+  /**
+   * Replace the gradient, disposing the one this leaf held. `null` clears
+   * it, which is how an optimizer starts the next step. A new gradient must
+   * match this tensor's shape, dtype, and device.
+   */
+  set grad(value: Tensor | null) {
+    this.#check();
+    if (value !== null) {
+      value.#check();
+      if (
+        value.dtype !== this.dtype ||
+        formatShape(value.shape) !== formatShape(this.shape) ||
+        !sameDevice(value.device, this.device)
+      ) {
+        throw new TypeError(
+          `a gradient for ${this.#describe()} must match it, not ${value.#describe()}`,
+        );
+      }
+      scopes.keep(value);
+    }
+    if (this.#grad !== value) this.#grad?.dispose();
+    this.#grad = value;
+  }
+
+  /**
+   * Compose the gradient of this tensor with respect to every leaf it was
+   * composed from that requires gradients, and add it to each leaf's
+   * {@link grad}. Synchronous: nothing runs until the gradients are
+   * realized, ideally together with this tensor in one `realize`.
+   *
+   * A one-element tensor is seeded with 1; any other needs `gradient`, its
+   * cotangent. The record is consumed, so a second backward through the same
+   * tensors throws unless the first passed `retainGraph`.
+   */
+  backward(gradient?: Tensor, options: BackwardOptions = {}): void {
+    backward(this, gradient, options);
+  }
+
+  /**
+   * A leaf sharing this tensor's value that does not require gradients and
+   * records nothing, so gradients stop here. Realized, it shares storage
+   * with this tensor; it launches nothing.
+   */
+  detach(): Tensor {
+    return noGrad(() => compose('detach', [this]));
   }
 
   // -- Elementwise arithmetic. A number operand is a weak scalar: it adopts
@@ -487,8 +597,11 @@ export class Tensor {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    if (!this.#owned) return;
     scopes.untrack(this);
     this.node.release();
+    this.#grad?.dispose();
+    this.#grad = null;
   }
 
   [Symbol.dispose](): void {
@@ -508,10 +621,91 @@ export class Tensor {
     }
   }
 
+  #describe(): string {
+    return `${formatShape(this.shape)} ${this.dtype} on ${formatDevice(this.device)}`;
+  }
+
   /** @internal Throw if this handle was disposed. */
   static check(tensor: Tensor): void {
     tensor.#check();
   }
+
+  /** @internal A handle on `tensor`'s node that owns nothing, so it stays usable after `tensor` is disposed. */
+  static borrow(tensor: Tensor): Tensor {
+    return new Tensor(tensor.node, false);
+  }
+
+  /** @internal How `tensor` was composed from operands that require gradients, or `null` for a leaf. */
+  static edge(tensor: Tensor): GradEdge | null {
+    return tensor.#edge;
+  }
+
+  /**
+   * @internal Whether a `dtype` result of `op` on `operands` must record how
+   * it was made: gradients are being recorded, it is a float, and an operand
+   * requires gradients. Throws when `op` has no gradient rule, so the mistake
+   * surfaces where it was composed, before the result exists.
+   */
+  static recording(op: string, dtype: DType, operands: readonly (Tensor | number)[]): boolean {
+    if (!isGradEnabled() || !isFloat(dtype)) return false;
+    if (!operands.some((operand) => operand instanceof Tensor && operand.#requiresGrad)) {
+      return false;
+    }
+    if (!gradRule(op)) {
+      throw new TypeError(
+        `${op} has no gradient; compose it inside noGrad() or from detach()ed operands`,
+      );
+    }
+    return true;
+  }
+
+  /** @internal Record that `tensor` is `op` of `operands`, which {@link recording} approved. */
+  static record(tensor: Tensor, op: string, operands: readonly (Tensor | number)[]): void {
+    tensor.#edge = { op, attrs: tensor.node.attrs, inputs: operands, consumed: false };
+    tensor.#requiresGrad = true;
+  }
+
+  /** @internal Add `gradient` to a leaf's {@link grad}; a disposed leaf takes nothing. */
+  static accumulate(leaf: Tensor, gradient: Tensor): void {
+    if (leaf.#disposed) return;
+    scopes.keep(gradient);
+    const previous = leaf.#grad;
+    if (previous === null) {
+      leaf.#grad = gradient;
+      return;
+    }
+    const total = previous.add(gradient);
+    scopes.keep(total);
+    total.#retired.push(previous);
+    leaf.#grad = total;
+  }
+
+  /** @internal Free the gradients `tensor` was accumulated onto, once it holds its own value. */
+  static retire(tensor: Tensor): void {
+    if (!tensor.node.realized) return;
+    for (const previous of tensor.#retired) previous.dispose();
+    tensor.#retired = [];
+  }
+}
+
+/** How a tensor was composed, kept so its gradient can be composed later. */
+export interface GradEdge {
+  readonly op: string;
+  readonly attrs: Attrs;
+  /** The operands as composed; holding them is what keeps a recorded graph alive. */
+  inputs: readonly (Tensor | number)[];
+  /** Set once a backward pass that did not retain the graph has used it. */
+  consumed: boolean;
+}
+
+/** Options for {@link Tensor.backward}. */
+export interface BackwardOptions {
+  /**
+   * Keep the record so another backward pass can run through the same
+   * tensors. Off by default: a pass consumes the record and lets the graph
+   * behind it be collected.
+   */
+  retainGraph?: boolean;
 }
 
 const scopes = new DisposalScopes<Tensor>((value): value is Tensor => value instanceof Tensor);
@@ -543,6 +737,7 @@ export function keep<T extends Tensor>(tensor: T): T {
 export async function realize(...tensors: Tensor[]): Promise<void> {
   tensors.forEach(Tensor.check);
   execute(tensors.map((tensor) => tensor.node));
+  tensors.forEach(Tensor.retire);
 }
 
 /**
@@ -578,9 +773,12 @@ export function compose(
   const graphOperands = operands.map(
     (operand): Operand => (operand instanceof Tensor ? operand.node : operand),
   );
-  return new Tensor(
+  const recording = Tensor.recording(op, inferred.dtype, operands);
+  const tensor = new Tensor(
     new Node(op, graphOperands, { ...inferred, attrs: inferred.attrs ?? attrs }, first.backend),
   );
+  if (recording) Tensor.record(tensor, op, operands);
+  return tensor;
 }
 
 /**
@@ -660,3 +858,18 @@ export function full(
   checkScalar(dtype, value);
   return leaf('full', backend, shape, dtype, { value });
 }
+
+defineOp('detach', {
+  infer(operands) {
+    const [x] = operands;
+    if (operands.length !== 1 || x === undefined || typeof x === 'number') {
+      throw new TypeError('detach takes one tensor');
+    }
+    return { shape: x.shape, dtype: x.dtype };
+  },
+  run: (_, operands) => {
+    const x = operands[0] as DeviceArray;
+    const { shape, strides, offset } = x.describe();
+    return x.view({ shape, strides, offset });
+  },
+});

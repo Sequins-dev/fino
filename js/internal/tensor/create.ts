@@ -46,6 +46,11 @@ export interface CreateOptions {
    * `'type:index'` name, or a {@link Device}.
    */
   device?: DeviceSpec | undefined;
+  /**
+   * Whether the tensor requires gradients, as {@link Tensor.setRequiresGrad}
+   * sets it; only a float tensor can. Off by default.
+   */
+  requiresGrad?: boolean | undefined;
 }
 
 /** Nested arrays of numbers, booleans, or bigints, one level per axis. */
@@ -82,13 +87,13 @@ export function tensor(values: NestedValues | HostArray, options: CreateOptions 
   const backend = backendFor(options.device);
   if (ArrayBuffer.isView(values)) {
     const dtype = checkedDType(options.dtype) ?? typedArrayDType(values);
-    return fromValues(backend, values, [values.length], dtype);
+    return made(fromValues(backend, values, [values.length], dtype), options);
   }
   const shape = nestedShape(values);
   const flat: HostValue[] = [];
   flatten(values, shape, 0, flat);
   const dtype = checkedDType(options.dtype) ?? inferDType(flat);
-  return fromValues(backend, flat, shape, dtype);
+  return made(fromValues(backend, flat, shape, dtype), options);
 }
 
 /**
@@ -101,7 +106,7 @@ export function fromBytes(
   dtype: DType,
   options: Omit<CreateOptions, 'dtype'> = {},
 ): Tensor {
-  return composeBytes(backendFor(options.device), bytes, shape, checkDType(dtype));
+  return made(composeBytes(backendFor(options.device), bytes, shape, checkDType(dtype)), options);
 }
 
 /** A tensor of `shape` with every element `value`; the dtype defaults by `value`. */
@@ -112,7 +117,7 @@ export function full(
 ): Tensor {
   const number = fillValue(value);
   const dtype = checkedDType(options.dtype) ?? inferDType([value]);
-  return composeFull(backendFor(options.device), shape, number, dtype);
+  return made(composeFull(backendFor(options.device), shape, number, dtype), options);
 }
 
 /** A tensor of `shape` filled with 0, `f32` unless `options.dtype` says otherwise. */
@@ -189,7 +194,7 @@ export function arange(...args: (number | CreateOptions | undefined)[]): Tensor 
     checkElement('arange', dtype, start);
     checkElement('arange', dtype, start + (count - 1) * step);
   }
-  return leaf('arange', backend, shape, dtype, { start, step });
+  return made(leaf('arange', backend, shape, dtype, { start, step }), options);
 }
 
 /**
@@ -223,7 +228,7 @@ export function linspace(
     checkElement('linspace', dtype, truncated(start, dtype));
     checkElement('linspace', dtype, truncated(end, dtype));
   }
-  return leaf('linspace', backend, shape, dtype, { start, end });
+  return made(leaf('linspace', backend, shape, dtype, { start, end }), options);
 }
 
 defineOp('arange', {
@@ -280,7 +285,13 @@ function defined(options: CreateOptions): CreateOptions {
   const out: CreateOptions = {};
   if (options.dtype !== undefined) out.dtype = options.dtype;
   if (options.device !== undefined) out.device = options.device;
+  if (options.requiresGrad !== undefined) out.requiresGrad = options.requiresGrad;
   return out;
+}
+
+/** `tensor`, made to require gradients if `options` asks. */
+function made(tensor: Tensor, options: CreateOptions): Tensor {
+  return options.requiresGrad ? tensor.setRequiresGrad() : tensor;
 }
 
 function fillValue(value: number | boolean): number {
