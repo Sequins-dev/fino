@@ -14,6 +14,12 @@
  * @internal
  */
 import { DTYPES, type DType } from 'internal:tensor/dtype';
+import type { ElementwiseOp, ReduceOp } from 'internal:tensor/ops';
+
+export type { ElementwiseOp, ReduceOp };
+
+/** An elementwise input: a tensor broadcast to the output's shape, or a scalar. */
+export type Operand = TensorDesc | number;
 
 /** Which device a tensor lives on. */
 export interface Device {
@@ -168,6 +174,37 @@ export interface DeviceBackend {
    * overlap.
    */
   copyStrided(x: TensorDesc, out: TensorDesc, stream: Stream): void;
+  /**
+   * Run an elementwise operation into `out`.
+   *
+   * Each tensor input has `out`'s shape, with stride 0 on the axes it is
+   * broadcast along; each number input is a scalar already checked to fit
+   * `compute`. Inputs are converted to `compute` (the condition of `where`
+   * is read for truth in its own dtype instead), the operation runs, and the
+   * result is converted to `out`'s dtype, all as `internal:tensor/scalar`
+   * defines. `out` does not overlap any input.
+   */
+  elementwise(
+    op: ElementwiseOp,
+    inputs: readonly Operand[],
+    out: TensorDesc,
+    compute: DType,
+    stream: Stream,
+  ): void;
+  /**
+   * Reduce `x` over sorted `axes` into `out`, which has `x`'s rank with each
+   * reduced axis of size 1. Every reduced axis has at least one element for
+   * `max`, `min`, `argmax`, and `argmin`. `argmax` and `argmin` index the
+   * flattened reduced axes, choose the first of equal values, and treat NaN
+   * as greater (or smaller) than everything, as `max` and `min` propagate it.
+   */
+  reduce(
+    op: ReduceOp,
+    x: TensorDesc,
+    out: TensorDesc,
+    axes: readonly number[],
+    stream: Stream,
+  ): void;
 
   /** Release everything the backend holds. */
   dispose(): void;

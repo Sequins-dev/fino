@@ -9,11 +9,14 @@ import type {
   DeviceBackend,
   DeviceBuffer,
   DeviceEvent,
+  ElementwiseOp,
+  Operand,
+  ReduceOp,
   Stream,
   TensorDesc,
 } from 'internal:tensor/backend';
 import { makeDevice, type Device } from 'internal:tensor/backend';
-import { DTYPES } from 'internal:tensor/dtype';
+import { DTYPES, type DType } from 'internal:tensor/dtype';
 
 /** A fake allocation: plain bytes, named for the log. */
 export interface FakeBuffer extends DeviceBuffer {
@@ -111,6 +114,28 @@ export class FakeBackend implements DeviceBackend {
   copyStrided(x: TensorDesc, out: TensorDesc, stream: Stream): void {
     this.log.push(
       `copyStrided b${this.#own(out.buffer).id} b${this.#own(x.buffer).id} s${stream.id}`,
+    );
+  }
+
+  elementwise(
+    op: ElementwiseOp,
+    _inputs: readonly Operand[],
+    out: TensorDesc,
+    compute: DType,
+    stream: Stream,
+  ): void {
+    this.log.push(`elementwise ${op} b${this.#own(out.buffer).id} ${compute} s${stream.id}`);
+  }
+
+  reduce(
+    op: ReduceOp,
+    x: TensorDesc,
+    out: TensorDesc,
+    axes: readonly number[],
+    stream: Stream,
+  ): void {
+    this.log.push(
+      `reduce ${op} b${this.#own(out.buffer).id} b${this.#own(x.buffer).id} [${axes.join(', ')}] s${stream.id}`,
     );
   }
 
