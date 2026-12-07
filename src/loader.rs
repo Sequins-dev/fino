@@ -2269,8 +2269,19 @@ fn get_or_load_builtin_inner<'s>(
         return get_or_load_fs_module(scope, &path);
     }
 
-    // 3. Fall back to the static BUILTINS registry.
-    let entry = BUILTINS.iter().find(|(s, _)| *s == spec)?;
+    // 3. Fall back to the static BUILTINS registry. An unresolved specifier must
+    // throw: returning None with no pending exception makes every downstream
+    // rejection carry `undefined`, which names nothing and reads as success to
+    // callers that test the error value.
+    let Some(entry) = BUILTINS.iter().find(|(s, _)| *s == spec) else {
+        let from = from
+            .map(|f| format!(" imported from '{f}'"))
+            .unwrap_or_default();
+        let msg = v8::String::new(scope, &format!("Cannot find module '{spec}'{from}"))?;
+        let exc = v8::Exception::error(scope, msg);
+        scope.throw_exception(exc);
+        return None;
+    };
     let (spec_key, kind) = entry;
 
     let module = match kind {

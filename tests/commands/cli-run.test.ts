@@ -220,11 +220,15 @@ describe('CLI commands: run', () => {
       'test',
       './tests/fixtures/script-and-shutdown-fail.ts',
     ]);
+    const output = stdout + stderr;
     t.equal(result.code, 1, 'script failure exits nonzero');
-    t.equal(stdout, '', 'failing script does not write stdout');
-    t.ok(stderr.includes('primary script failure'), 'stderr reports primary script failure');
     t.ok(
-      !stderr.includes('secondary shutdown failure'),
+      stdout.includes('script-and-shutdown-fail.ts failed to load or run'),
+      'the failing file is reported as a failed test',
+    );
+    t.ok(output.includes('primary script failure'), 'the primary script failure is reported');
+    t.ok(
+      !output.includes('secondary shutdown failure'),
       'shutdown failure does not replace script failure',
     );
   });
@@ -359,8 +363,26 @@ describe('CLI commands: run', () => {
         ['test input', ['test', 'missing.test.ts']],
         ['bench input', ['bench', 'missing.bench.ts']],
       ] as [string, string[]][]) {
-        const { stdout, stderr, result } = await runRootInProcess(args, { cwd: dir });
+        // The test command runs in a child process: in-process it would
+        // register its failed-file entry with this file's own test registry.
+        const { stdout, stderr, result } =
+          args[0] === 'test'
+            ? await runCli(args, { cwd: dir })
+            : await runRootInProcess(args, { cwd: dir });
         t.equal(result.code, 1, `${label} exits nonzero`);
+        if (args[0] === 'test') {
+          // The test runner reports an unloadable file as a failed TAP entry
+          // whose failure details carry the resolution error.
+          t.ok(
+            stdout.includes('missing.test.ts failed to load or run'),
+            `${label} is reported as a failed test`,
+          );
+          t.ok(
+            (stdout + stderr).includes('Cannot resolve module'),
+            `${label} reports module resolution failure`,
+          );
+          continue;
+        }
         t.equal(stdout, '', `${label} does not write stdout`);
         t.ok(
           stderr.includes('Cannot resolve module'),

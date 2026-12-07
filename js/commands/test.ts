@@ -1010,13 +1010,43 @@ async function importWithin(specifier: string, display: string, deadlineMs: numb
   }
   const expiry = loopTimeout(deadlineMs);
   expiry.unref();
-  const loaded = await Promise.race([import(specifier).then(() => true), expiry.then(() => false)]);
+  let loaded: boolean;
+  try {
+    loaded = await Promise.race([import(specifier).then(() => true), expiry.then(() => false)]);
+  } finally {
+    expiry.cancel();
+  }
   if (!loaded) {
     console.log(`Bail out! ${tapName(display)} did not finish loading within ${deadlineMs}ms`);
     console.log(`# active handles: ${JSON.stringify(activeHandleCounts())}`);
     processExit(1);
   }
-  expiry.cancel();
+}
+
+/**
+ * Import every file for a serial run, recording a file that fails to load as a
+ * failed root test named exactly as the parallel runner names it.
+ *
+ * One broken file must neither stop its siblings from running nor vanish from
+ * the report, and both modes must produce the same plan and counts. `throw
+ * undefined` is legal, so the failure is kept apart from its value.
+ */
+async function importSerialFiles(files: readonly string[], deadlineMs: number): Promise<void> {
+  const { test } = await import('fino:test/test');
+  for (const file of files) {
+    let failed = false;
+    let reason: unknown;
+    try {
+      await importWithin(normalizeModuleSpecifier(file), file, deadlineMs);
+    } catch (error) {
+      failed = true;
+      reason = error;
+    }
+    if (!failed) continue;
+    test(`${file} failed to load or run`, () => {
+      throw reason ?? new Error(`${file} failed without an error value`);
+    });
+  }
 }
 async function reportLeakedHandles(ownsProcess: boolean): Promise<boolean> {
   if (!ownsProcess || !loopAlive()) return false;
@@ -1126,19 +1156,18 @@ const command = new Task({
     const json = ctx.writer.mode === 'json';
     const lines: string[] = [];
     const sink = json ? (line: string) => void lines.push(line) : undefined;
+    let runFailed = false;
     let runFailure: unknown;
     try {
       if (parallel) {
         output = await runParallelTests(parallelFiles, runOptions, ctx.signal, ordered, sink);
       } else {
-        const importDeadline = workerResultDeadlineMs(runOptions);
-        for (const file of importFiles) {
-          await importWithin(normalizeModuleSpecifier(file), file, importDeadline);
-        }
+        await importSerialFiles(importFiles, workerResultDeadlineMs(runOptions));
         const { run } = await import('fino:test/test');
         output = await run(sink ? { ...runOptions, write: sink } : runOptions);
       }
     } catch (error) {
+      runFailed = true;
       runFailure = error;
     }
     if (await reportLeakedHandles(ownsProcess)) {
@@ -1146,13 +1175,13 @@ const command = new Task({
       // the process would report the failure and then hang anyway. Exiting is
       // the only way to turn the leak into a result CI can see. Print why the
       // run failed first, because exiting skips the CLI's own error reporting.
-      if (runFailure !== undefined) console.log(`# ${errorText(runFailure)}`);
+      if (runFailed) console.log(`# ${errorText(runFailure)}`);
       processExit(1);
     }
     if (json) {
       const result = {
         command: 'test',
-        ok: runFailure === undefined,
+        ok: !runFailed,
         files: testFiles.map(String),
         imported: importFiles,
         filter,
@@ -1167,10 +1196,10 @@ const command = new Task({
       // Write the result before failing, so callers see the report and the CLI
       // still exits nonzero.
       await ctx.writer.writeJson(result);
-      if (runFailure !== undefined) throw runFailure;
+      if (runFailed) throw runFailure;
       return result;
     }
-    if (runFailure !== undefined) throw runFailure;
+    if (runFailed) throw runFailure;
     return output;
   },
   cli: {
