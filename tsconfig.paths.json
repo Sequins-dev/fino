@@ -880,6 +880,9 @@
       "internal:jobs/store": [
         "./js/internal/jobs/store.ts"
       ],
+      "internal:kernel/interpret": [
+        "./js/internal/kernel/interpret.ts"
+      ],
       "internal:kernel/ir": [
         "./js/internal/kernel/ir/index.ts"
       ],
