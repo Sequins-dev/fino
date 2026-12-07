@@ -1306,8 +1306,17 @@
       "internal:synthetic-direct": [
         "./js/internal/runtime/synthetic-direct.ts"
       ],
+      "internal:tensor/backend": [
+        "./js/internal/tensor/backend.ts"
+      ],
       "internal:tensor/dtype": [
         "./js/internal/tensor/dtype.ts"
+      ],
+      "internal:tensor/pool": [
+        "./js/internal/tensor/pool.ts"
+      ],
+      "internal:tensor/registry": [
+        "./js/internal/tensor/registry.ts"
       ],
       "internal:tensor/shape": [
         "./js/internal/tensor/shape.ts"
