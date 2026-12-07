@@ -1360,6 +1360,9 @@
       "internal:tensor/dtype": [
         "./js/internal/tensor/dtype.ts"
       ],
+      "internal:tensor/fusion": [
+        "./js/internal/tensor/fusion.ts"
+      ],
       "internal:tensor/gradcheck": [
         "./js/internal/tensor/gradcheck.ts"
       ],

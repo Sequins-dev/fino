@@ -30,6 +30,13 @@ describe('kernel Metal lowering', () => {
       t.deepEqual(ir, before);
     }
   });
+  it('turns off contraction unless fast math is on, so each operation rounds', async (t) => {
+    const { lowerToMSL } = await import('internal:kernel/msl');
+    const [ir] = fixtures();
+    const pragma = '#pragma METAL fp contract(off)';
+    t.ok(lowerToMSL(ir!).split('\n').includes(pragma));
+    t.equal(lowerToMSL(ir!, { fastMath: true }).includes(pragma), false);
+  });
   it('has the required Metal compiler', (t) => {
     t.ok(metal || env.FINO_REQUIRE_METAL !== '1', 'install the Metal toolchain when required');
   });

@@ -966,6 +966,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/codec", "internal/tensor/codec"),
     source_builtin!("internal:tensor/reference", "internal/tensor/reference"),
     source_builtin!("internal:tensor/array", "internal/tensor/array"),
+    source_builtin!("internal:tensor/fusion", "internal/tensor/fusion"),
     source_builtin!("internal:tensor/graph", "internal/tensor/graph"),
     source_builtin!("internal:tensor/tensor", "internal/tensor/tensor"),
     source_builtin!("internal:tensor/ops", "internal/tensor/ops"),

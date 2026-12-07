@@ -31,7 +31,9 @@ export interface MslOptions {
   /**
    * Whether the compiler will run with fast math enabled.
    *
-   * Recorded here only so the caller can key its kernel cache on it. Metal
+   * Without it, the source turns off floating-point contraction, so each
+   * operation rounds as the IR says. Otherwise it is recorded only so the
+   * caller can key its kernel cache on it. Metal
    * enables fast math by default, and this engine turns it off, because
    * NaN/infinity relaxations make differential tests against SPIR-V flap.
    */
@@ -329,6 +331,9 @@ export function lowerToMSL(ir: KernelIR, options: MslOptions = {}): string {
   const body = lines.join('\n');
 
   const out: string[] = ['#include <metal_stdlib>'];
+  // The IR rounds after every operation; without this Metal fuses a multiply
+  // and an add into one fma, rounding once. An explicit fma call is kept.
+  if (!options.fastMath) out.push('#pragma METAL fp contract(off)');
   out.push('using namespace metal;', '');
 
   if (ir.params.length > 0) {

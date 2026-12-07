@@ -278,6 +278,7 @@ function defineElementwise(
         );
       });
     },
+    fuse: (node) => ({ op, compute: node.attrs.compute as DType }),
   });
 }
 

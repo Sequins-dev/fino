@@ -105,6 +105,45 @@ export interface BackendCaps {
   readonly unifiedMemory: boolean;
 }
 
+/** An operand of a {@link FusedStep}: an input tensor, an earlier step, or a weak scalar. */
+export type FusedArg =
+  | { readonly input: number }
+  | { readonly step: number }
+  | { readonly scalar: number };
+
+/** One elementwise operation of a {@link FusedProgram}. */
+export interface FusedStep {
+  readonly op: ElementwiseOp;
+  readonly args: readonly FusedArg[];
+  /** The dtype it computes in, as the operation alone would. */
+  readonly compute: DType;
+  /** The dtype of its result, as the operation alone would store it. */
+  readonly dtype: DType;
+}
+
+/**
+ * Elementwise operations run as one, each step reading inputs, earlier
+ * steps, and scalars; the last step is the result. Every step and input has
+ * the result's shape, inputs by broadcasting. Plain data, so it keys a
+ * compiled kernel exactly.
+ */
+export interface FusedProgram {
+  readonly steps: readonly FusedStep[];
+}
+
+/**
+ * What a backend that can fuse elementwise operations provides. Running a
+ * program it accepts must store exactly what running its steps one at a
+ * time would, every intermediate rounded to its dtype; fusion only saves
+ * the launches and the memory in between.
+ */
+export interface ElementwiseFusion {
+  /** Whether {@link run} can take `program` over inputs of `inputs` dtypes. */
+  accepts(program: FusedProgram, inputs: readonly DType[]): boolean;
+  /** Store `program`'s result in `out`, ordered on `stream`. */
+  run(program: FusedProgram, inputs: readonly TensorDesc[], out: TensorDesc, stream: Stream): void;
+}
+
 /**
  * The device backend contract.
  *
@@ -115,6 +154,8 @@ export interface BackendCaps {
 export interface DeviceBackend {
   readonly device: Device;
   readonly caps: BackendCaps;
+  /** Present where the backend runs chains of elementwise operations as one. */
+  readonly fusion?: ElementwiseFusion;
 
   /** Allocate `bytes` of device memory, usable by work ordered after this on `stream`. */
   alloc(bytes: number, stream: Stream): DeviceBuffer;
