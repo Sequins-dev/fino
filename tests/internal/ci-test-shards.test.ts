@@ -71,11 +71,12 @@ describe('CI workflow', () => {
     );
   });
 
-  it('caps every full-suite test run about 50% above its expected time', async (t) => {
+  it('caps every full-suite test run well above its expected time', async (t) => {
     const workflow = await readWorkflow();
     // Suite step limit and job limit (the step plus setup) per platform. The
-    // macOS runner takes about 10 minutes and Linux about 7.
-    const limits = { 'linux-tests': [10, 15], 'macos-tests': [15, 20] } as const;
+    // macOS runner takes about 10 minutes. Linux takes 7 to 10, and a slow
+    // runner has pushed a fully passing suite past 10, so it gets twice that.
+    const limits = { 'linux-tests': [20, 25], 'macos-tests': [15, 20] } as const;
     for (const [name, [step, job]] of Object.entries(limits)) {
       const definition = jobDefinition(workflow, name);
       t.equal(definition['timeout-minutes'], job, `${name} job limit`);
