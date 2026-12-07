@@ -70,6 +70,11 @@ export function defineOp(name: string, def: OpDef): void {
   registry.set(name, def);
 }
 
+/** The names of every registered operation, in registration order. */
+export function opNames(): string[] {
+  return [...registry.keys()];
+}
+
 /** The definition of the operation `name`. */
 export function opDef(name: string): OpDef {
   const def = registry.get(name);

@@ -100,6 +100,8 @@ architecture; the deep dives cover
 - [Data](./data.md) — Apache Arrow and Parquet tooling.
 - [Machine Learning](./ml.md) — shared metrics for classification, ranking,
   regression, calibration, and similarity.
+- [Tensors](./tensor.md) — lazily composed n-dimensional arrays realized as
+  graphs: creation, dtypes, broadcasting, views, and memory.
 - [Text](./text.md) — tokenizers: loading published BPE and WordPiece
   vocabularies, offsets, and tokenizing a dataset.
 - [Models](./model.md) — resolving models and datasets from a hub, with

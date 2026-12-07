@@ -1,7 +1,9 @@
 # Tensor engine: contract, research findings, and landing plan
 
-Status: design. The contract below is normative for the implementation as it
-lands; nothing under `fino:tensor` exists on `main` yet.
+Status: landing. The contract below is normative for the implementation as it
+lands. `fino:tensor` is on `main` with the reference CPU device; what the
+[landing plan](#landing-plan) has not reached yet (autograd, random
+generation, GPU devices, `nn`, and `optim`) is not.
 
 ## Decision
 
@@ -809,7 +811,11 @@ engine.
    and reduction operations. Tensors compose lazily and realize as one graph.
    NaN handling and nested `keep` are fixed here.
 4. Movement, indexing, and linalg operations; a trimmed public `fino:tensor`;
-   and the conformance runner.
+   and the conformance runner. The trimmed surface is creation, realizing,
+   disposal, and a method per operation. `detach()` waits for autograd (B5),
+   and `to(device)` for a second device (Track C). `clone()` waits until
+   something can observe it: no operation mutates storage, so a copy cannot
+   yet be told from the original.
 5. Autograd and gradcheck. The coverage gate is derived from the cases that
    actually ran.
 6. `Generator` and random operations, with a 64-bit counter and golden vectors.

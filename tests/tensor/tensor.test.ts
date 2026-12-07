@@ -16,6 +16,7 @@ import {
   fromValues,
   full,
   keep,
+  leaf,
   realize,
   tidy,
   type Tensor,
@@ -66,6 +67,7 @@ describe('tensor composition', () => {
     fake.log.length = 0;
     t.throws(() => binary('add', a, b), /cannot broadcast \[2\] with \[3\]/);
     t.throws(() => compose('nope', [a]), /unknown tensor operation 'nope'/);
+    t.throws(() => leaf('nope', fake, [1], 'f32', {}), /unknown tensor operation 'nope'/);
     t.throws(() => fromValues(fake, [1, 2], [3], 'f32'), /2 values do not fill \[3\]/);
     t.throws(
       () => fromBytes(fake, new Uint8Array(3), [1], 'f32'),
