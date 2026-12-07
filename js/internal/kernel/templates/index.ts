@@ -13,3 +13,4 @@ export * from './elementwise.ts';
 export * from './structural.ts';
 export * from './lines.ts';
 export * from './reduce.ts';
+export * from './gemm.ts';
