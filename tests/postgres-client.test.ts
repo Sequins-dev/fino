@@ -79,6 +79,30 @@ function parseQueryBody(body: Uint8Array): string {
   const [query] = readCString(body, offset);
   return query;
 }
+type BindMessage = { formats: number[]; values: Array<Uint8Array | null> };
+function parseBindMessage(body: Uint8Array): BindMessage {
+  let [, offset] = readCString(body, 0);
+  [, offset] = readCString(body, offset);
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const formats: number[] = [];
+  const formatCount = view.getInt16(offset, false);
+  offset += 2;
+  for (let index = 0; index < formatCount; index++, offset += 2)
+    formats.push(view.getInt16(offset, false));
+  const count = view.getInt16(offset, false);
+  offset += 2;
+  const values: Array<Uint8Array | null> = [];
+  for (let index = 0; index < count; index++) {
+    const length = view.getInt32(offset, false);
+    offset += 4;
+    if (length < 0) values.push(null);
+    else {
+      values.push(body.slice(offset, offset + length));
+      offset += length;
+    }
+  }
+  return { formats, values };
+}
 function parseBindValues(body: Uint8Array): string[] {
   let [, offset] = readCString(body, 0);
   [, offset] = readCString(body, offset);
@@ -109,12 +133,14 @@ async function withFakePostgres(
   response: {
     host?: string;
     value?: string;
+    typeOid?: number;
     command?: string;
     simpleQueries?: string[];
     copyIn?: string[];
     copyOut?: string[];
     parseQueries?: string[];
     bindValues?: string[][];
+    bindMessages?: BindMessage[];
   } = {},
 ): Promise<void> {
   const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
@@ -140,7 +166,10 @@ async function withFakePostgres(
         tags.push(message.tag);
         if (message.tag === 'Q') simpleQuery = queryText(message.body);
         else if (message.tag === 'P') response.parseQueries?.push(parseQueryBody(message.body));
-        else if (message.tag === 'B') response.bindValues?.push(parseBindValues(message.body));
+        else if (message.tag === 'B') {
+          response.bindValues?.push(parseBindValues(message.body));
+          response.bindMessages?.push(parseBindMessage(message.body));
+        }
       }
       if (tags.includes('X')) break;
       if (tags.includes('Q')) {
@@ -172,7 +201,7 @@ async function withFakePostgres(
         writer,
         backend('1'),
         backend('2'),
-        rowDescription('value', 23),
+        rowDescription('value', response.typeOid ?? 23),
         ...(response.value !== undefined ? [dataRow(response.value)] : []),
         backend('C', cstring(response.command ?? 'SELECT 1')),
         backend('Z', enc.encode('I')),
@@ -244,6 +273,59 @@ describe('fino:database/postgres client', () => {
     );
     t.equal(parseQueries.at(-1), 'SELECT $1::int AS value, $2 AS name');
     t.deepEqual(bindValues.at(-1), ['12', 'Ada']);
+  });
+  it('leaves placeholders inside strings, comments, and dollar quotes untouched', async (t) => {
+    const parseQueries: string[] = [];
+    const bindValues: string[][] = [];
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await Database.open(url);
+        await db
+          .prepare(
+            "SELECT ? AS value, 'why? :no' AS s, E'it\\'s ?' AS e, \"col?\" -- what? :x\n/* ? */ FROM t WHERE x = $$?$$ AND y = :name",
+          )
+          .get(12, { name: 'Ada' });
+      },
+      { value: '12', parseQueries, bindValues },
+    );
+    t.equal(
+      parseQueries.at(-1),
+      "SELECT $1 AS value, 'why? :no' AS s, E'it\\'s ?' AS e, \"col?\" -- what? :x\n/* ? */ FROM t WHERE x = $$?$$ AND y = $2",
+    );
+    t.deepEqual(bindValues.at(-1), ['12', 'Ada']);
+  });
+  it('binds Uint8Array parameters in binary format and decodes bytea results', async (t) => {
+    const bindMessages: BindMessage[] = [];
+    const bytes = new Uint8Array([0, 0x5c, 0x27, 0xff, 0x78]);
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        const row = await db.prepare('SELECT $1::bytea AS value, $2 AS label').get(bytes, 'tag');
+        t.ok(row!.value instanceof Uint8Array, 'bytea decodes to Uint8Array');
+        t.deepEqual([...(row!.value as Uint8Array)], [0, 1, 0xff]);
+        const plain = await db.prepare('SELECT $1::int AS value').get(1);
+        t.ok(plain !== undefined);
+      },
+      { value: '\\x0001ff', typeOid: 17, bindMessages },
+    );
+    t.deepEqual(bindMessages[0]!.formats, [1, 0], 'bytes binary, text param text');
+    t.deepEqual([...bindMessages[0]!.values[0]!], [...bytes], 'raw bytes sent verbatim');
+    t.deepEqual(bindMessages[1]!.formats, [], 'text-only binds send no format codes');
+  });
+  it('returns json and jsonb columns as their JSON text', async (t) => {
+    for (const typeOid of [114, 3802]) {
+      await withFakePostgres(
+        t,
+        async (url) => {
+          await using db = await PostgresDatabase.open(url);
+          const row = await db.prepare('SELECT $1 AS value').get('x');
+          t.equal(row!.value, '{"a":[1,2]}');
+        },
+        { value: '{"a":[1,2]}', typeOid },
+      );
+    }
   });
   it('reuses and closes idle pooled connections', async (t) => {
     await withFakePostgres(

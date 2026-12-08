@@ -16,8 +16,19 @@
  *
  * Result values arrive in the text protocol and are decoded by type OID:
  * `boolean`, `int2`/`int4`, and `float4`/`float8` become JS primitives,
- * `int8` becomes a `BigInt`, `json`/`jsonb` are parsed, `bytea` values are
- * returned as `Uint8Array`, and everything else is returned as a string.
+ * `int8` becomes a `BigInt`, `bytea` values are decoded to `Uint8Array`,
+ * and everything else — including `json`/`jsonb`, which stay as their JSON
+ * text so rows remain `DbValue`s like SQLite's — is returned as a string.
+ * `Uint8Array` parameters are always `bytea` values: they are sent in binary
+ * format, so a `bytea` target receives them byte-for-byte. Do not bind a
+ * `Uint8Array` to `json`/`jsonb`, `uuid`, numeric, or other non-`bytea`
+ * parameters — the server would read the bytes as that type's binary wire
+ * format — pass a string instead (a `text` target receives the bytes as
+ * UTF-8 text).
+ *
+ * Breaking change: `json`/`jsonb` columns used to be parsed into objects;
+ * they now arrive as JSON text, so `row.payload.field` becomes
+ * `JSON.parse(row.payload as string).field`.
  *
  * ```ts no_run
  * import { PostgresDatabase } from 'fino:database/postgres';
@@ -38,6 +49,7 @@ import { lookup } from 'fino:net/dns';
 import { createSignal, type ReadonlySignal } from 'fino:signals';
 import {
   decodeBackendMessage,
+  decodeByteaText,
   encodeBind,
   encodeCancelRequest,
   encodeCopyData,
@@ -230,6 +242,14 @@ async function readFrame(reader: BufferedBytesReader): Promise<Uint8Array> {
   out.set(rest, 5);
   return out;
 }
+// Format code per parameter: binary (1) for byte arrays so bytea receives
+// the raw bytes, text (0) for everything else.
+function paramFormat(value: DbValue): number {
+  return value instanceof Uint8Array ? 1 : 0;
+}
+function bindFormats(params: DbValue[]): number[] {
+  return params.some((value) => value instanceof Uint8Array) ? params.map(paramFormat) : [];
+}
 function paramValue(value: DbValue): string | Uint8Array | null {
   if (value === null || value === undefined) return null;
   if (value instanceof Uint8Array) return value;
@@ -238,7 +258,7 @@ function paramValue(value: DbValue): string | Uint8Array | null {
 }
 function decodeValue(field: RowField, value: Uint8Array | null): DbValue {
   if (value === null) return null;
-  if (field.typeOid === 17) return value;
+  if (field.typeOid === 17) return decodeByteaText(value);
   const text = dec.decode(value);
   switch (field.typeOid) {
     case 16:
@@ -251,9 +271,6 @@ function decodeValue(field: RowField, value: Uint8Array | null): DbValue {
     case 700:
     case 701:
       return Number(text);
-    case 114:
-    case 3802:
-      return JSON.parse(text);
     default:
       return text;
   }
@@ -280,9 +297,11 @@ async function* toAsyncChunks(
  * extended query protocol (Parse/Bind/Execute/Sync) using the unnamed
  * server-side statement, so the SQL is re-parsed by the server on every
  * call. Positional parameters use Postgres `$1`, `$2`, ... placeholders and
- * are sent in text format: `Date` values as ISO 8601 strings, `Uint8Array`
- * values as raw bytes, `null`/`undefined` as SQL `NULL`, and everything else
- * via `String()`.
+ * are sent in text format — `Date` values as ISO 8601 strings,
+ * `null`/`undefined` as SQL `NULL`, and everything else via `String()` —
+ * except `Uint8Array` values, which are `bytea` values sent as raw bytes in
+ * binary format. Bind non-`bytea` types (`jsonb`, `uuid`, numbers, ...) as
+ * strings or numbers, never as `Uint8Array`.
  *
  * ```ts no_run
  * import { PostgresDatabase } from 'fino:database/postgres';
@@ -600,7 +619,9 @@ export class PostgresDatabase {
   ): Promise<{ rows: DbRow[]; changes: number; command?: string }> {
     return this._serialize(async () => {
       await this.#writer.write(encodeParse(statement, query));
-      await this.#writer.write(encodeBind('', statement, params.map(paramValue)));
+      await this.#writer.write(
+        encodeBind('', statement, params.map(paramValue), bindFormats(params)),
+      );
       await this.#writer.write(encodeDescribe('portal'));
       await this.#writer.write(encodeExecute());
       await this.#writer.write(encodeSync());

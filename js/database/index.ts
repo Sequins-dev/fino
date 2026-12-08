@@ -20,7 +20,8 @@
  * for SQLite and `$n` for Postgres while carrying bound values separately from
  * the SQL text. Plain string queries prepared on a Postgres connection are
  * additionally normalized: `?` positional and `:name` named placeholders are
- * rewritten to `$n` (quoted regions and `::` casts are left untouched), so the
+ * rewritten to `$n` (quoted strings, comments, dollar-quoted bodies, and `::`
+ * casts are left untouched), so the
  * same query string works against both engines.
  *
  * Connections implement `Symbol.asyncDispose`, so `await using` closes them
@@ -38,6 +39,8 @@
  */
 import * as sqlite from 'fino:database/sqlite';
 import { PostgresDatabase } from 'fino:database/postgres';
+import { sqlRegions } from 'internal:database/lexer';
+import { Fragment, FragmentBuilder } from 'internal:database/fragment';
 /**
  * Identifier for the concrete engine behind a connection.
  *
@@ -51,7 +54,9 @@ export type DatabaseDriver = 'sqlite' | 'postgres';
  *
  * `null` and `undefined` bind as SQL NULL. `bigint` and integral `number`
  * values bind as integers, other numbers as floating point, strings as text,
- * and `Uint8Array` as BLOB/`bytea`. `Date` is serialized to an ISO-8601
+ * and `Uint8Array` as BLOB/`bytea`. On Postgres a `Uint8Array` is always a
+ * `bytea` value sent in binary format; bind `json`, `uuid`, numeric, and
+ * other non-`bytea` parameters as strings or numbers instead. `Date` is serialized to an ISO-8601
  * string by the Postgres engine; SQLite has no native date binding, so
  * convert dates to strings or numbers explicitly in portable code.
  */
@@ -72,7 +77,10 @@ export type DbParams = DbValue | Record<string, DbValue>;
  *
  * Value representation follows the engine's type mapping — for example
  * SQLite integers arrive as `number` by default (or `bigint` when the
- * connection was opened with the engine's `safeIntegers` option).
+ * connection was opened with the engine's `safeIntegers` option). Postgres
+ * `json`/`jsonb` columns arrive as their JSON text, exactly like SQLite JSON
+ * columns, so parse them explicitly: `JSON.parse(row.payload as string)`.
+ * `bytea` columns arrive as `Uint8Array`.
  */
 export type DbRow = Record<string, DbValue>;
 /**
@@ -222,7 +230,6 @@ export type SqlDialect = DatabaseDriver;
  * `SqlFragment` built with the `sql` tag.
  */
 export type SqlInput = string | SqlFragment;
-type SqlPart = { kind: 'text'; text: string } | { kind: 'value'; index: number };
 /**
  * Portable SQL fragment produced by the `sql` tag.
  *
@@ -231,9 +238,13 @@ type SqlPart = { kind: 'text'; text: string } | { kind: 'value'; index: number }
  * the query string. Fragments compose: interpolating one fragment inside
  * another splices its text and renumbers its value slots.
  *
- * Detection is structural — anything with `kind: 'sql'`, a `values` array,
- * and a `text` function is treated as a fragment — so fragments do not need
- * to come from this module's own `sql` tag to compose with it.
+ * Fragments are branded: only values created by the `sql` tag (and its
+ * helpers) or by functions generated from `.sql` modules through
+ * `fino:database/sql` are spliced. An object that merely has the same shape
+ * — `kind: 'sql'`, `values`, and `text()` — is bound as an ordinary value
+ * when interpolated and rejected by `exec()`/`prepare()`, so untrusted data
+ * can never masquerade as SQL. Composition is structural: a `$1` inside a
+ * string literal or dollar-quoted body is never renumbered.
  *
  * ```ts no_run
  * import { sql, type SqlFragment } from 'fino:database';
@@ -256,59 +267,13 @@ export interface SqlFragment {
    */
   text(dialect: SqlDialect): string;
 }
-class Fragment implements SqlFragment {
-  readonly kind = 'sql';
-  readonly values: DbValue[];
-  readonly #parts: SqlPart[];
-  constructor(parts: SqlPart[], values: DbValue[]) {
-    this.#parts = parts;
-    this.values = values;
-  }
-  text(dialect: SqlDialect): string {
-    return this.#parts
-      .map((part) => {
-        if (part.kind === 'text') return part.text;
-        return dialect === 'postgres' ? `$${part.index + 1}` : '?';
-      })
-      .join('');
-  }
-}
-function isFragment(value: unknown): value is SqlFragment {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    (value as { kind?: unknown }).kind === 'sql' &&
-    typeof (value as { text?: unknown }).text === 'function' &&
-    Array.isArray((value as { values?: unknown }).values)
-  );
-}
-function appendFragment(parts: SqlPart[], values: DbValue[], fragment: SqlFragment): void {
-  const offset = values.length;
-  const rendered = fragment.text('postgres');
-  let cursor = 0;
-  for (const match of rendered.matchAll(/\$(\d+)/g)) {
-    if (match.index! > cursor)
-      parts.push({ kind: 'text', text: rendered.slice(cursor, match.index) });
-    parts.push({ kind: 'value', index: offset + Number(match[1]) - 1 });
-    cursor = match.index! + match[0].length;
-  }
-  if (cursor < rendered.length) parts.push({ kind: 'text', text: rendered.slice(cursor) });
-  values.push(...fragment.values);
-}
 function makeFragment(strings: TemplateStringsArray, substitutions: unknown[]): SqlFragment {
-  const parts: SqlPart[] = [];
-  const values: DbValue[] = [];
+  const builder = new FragmentBuilder();
   for (let index = 0; index < strings.length; index++) {
-    if (strings[index]) parts.push({ kind: 'text', text: strings[index]! });
-    if (index >= substitutions.length) continue;
-    const value = substitutions[index];
-    if (isFragment(value)) appendFragment(parts, values, value);
-    else {
-      values.push(value as DbValue);
-      parts.push({ kind: 'value', index: values.length - 1 });
-    }
+    builder.text(strings[index]!);
+    if (index < substitutions.length) builder.item(substitutions[index]);
   }
-  return new Fragment(parts, values);
+  return builder.build();
 }
 function quoteIdentifier(name: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_ ]*$/.test(name))
@@ -383,28 +348,31 @@ function sqlTag(strings: TemplateStringsArray, ...substitutions: unknown[]): Sql
  */
 export const sql: SqlTag = Object.assign(sqlTag, {
   raw(text: string): SqlFragment {
-    return new Fragment([{ kind: 'text', text: String(text) }], []);
+    return new FragmentBuilder().text(String(text)).build();
   },
   identifier(name: string): SqlFragment {
-    return new Fragment([{ kind: 'text', text: quoteIdentifier(name) }], []);
+    return new FragmentBuilder().text(quoteIdentifier(name)).build();
   },
   join(values: unknown[], separator: SqlFragment | string = ', '): SqlFragment {
-    const parts: SqlPart[] = [];
-    const out: DbValue[] = [];
-    const sep = typeof separator === 'string' ? sql.raw(separator) : separator;
+    if (typeof separator !== 'string' && !Fragment.is(separator))
+      throw new TypeError('sql.join separator must be a string or a sql fragment');
+    const builder = new FragmentBuilder();
     values.forEach((value, index) => {
-      if (index > 0) appendFragment(parts, out, sep);
-      if (isFragment(value)) appendFragment(parts, out, value);
-      else {
-        out.push(value as DbValue);
-        parts.push({ kind: 'value', index: out.length - 1 });
+      if (index > 0) {
+        if (typeof separator === 'string') builder.text(separator);
+        else builder.fragment(separator);
       }
+      builder.item(value);
     });
-    return new Fragment(parts, out);
+    return builder.build();
   },
 });
 function renderInput(input: SqlInput, dialect: SqlDialect): { text: string; values: DbValue[] } {
   if (typeof input === 'string') return { text: input, values: [] };
+  if (!Fragment.is(input))
+    throw new TypeError(
+      'SQL input must be a string or a fragment from the sql tag or a .sql module',
+    );
   return { text: input.text(dialect), values: input.values };
 }
 type PlaceholderToken = { kind: 'positional' } | { kind: 'named'; name: string };
@@ -422,45 +390,34 @@ function postgresPlaceholderPlan(query: string): {
 } {
   const tokens: PlaceholderToken[] = [];
   let text = '';
-  let quote: "'" | '"' | null = null;
-  for (let index = 0; index < query.length; index++) {
-    const ch = query[index]!;
-    if (quote !== null) {
-      text += ch;
-      if (ch === quote) {
-        if (query[index + 1] === quote) {
-          text += query[++index]!;
-        } else {
-          quote = null;
-        }
+  for (const region of sqlRegions(query, 'postgres')) {
+    if (region.kind !== 'code') {
+      text += query.slice(region.start, region.end);
+      continue;
+    }
+    for (let index = region.start; index < region.end; index++) {
+      const ch = query[index]!;
+      if (ch === '?') {
+        tokens.push({ kind: 'positional' });
+        text += `$${tokens.length}`;
+        continue;
       }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
+      if (ch === ':' && query[index + 1] === ':') {
+        text += '::';
+        index++;
+        continue;
+      }
+      if (ch === ':' && /[A-Za-z_]/.test(query[index + 1] ?? '')) {
+        let end = index + 2;
+        while (end < region.end && /[A-Za-z0-9_]/.test(query[end]!)) end++;
+        const name = query.slice(index + 1, end);
+        tokens.push({ kind: 'named', name });
+        text += `$${tokens.length}`;
+        index = end - 1;
+        continue;
+      }
       text += ch;
-      continue;
     }
-    if (ch === '?') {
-      tokens.push({ kind: 'positional' });
-      text += `$${tokens.length}`;
-      continue;
-    }
-    if (ch === ':' && query[index + 1] === ':') {
-      text += '::';
-      index++;
-      continue;
-    }
-    if (ch === ':' && /[A-Za-z_]/.test(query[index + 1] ?? '')) {
-      let end = index + 2;
-      while (/[A-Za-z0-9_]/.test(query[end] ?? '')) end++;
-      const name = query.slice(index + 1, end);
-      tokens.push({ kind: 'named', name });
-      text += `$${tokens.length}`;
-      index = end - 1;
-      continue;
-    }
-    text += ch;
   }
   return {
     text,

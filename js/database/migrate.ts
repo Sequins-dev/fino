@@ -17,6 +17,16 @@
  * changes, planning fails with a `MigrationError` before any later migration
  * runs.
  *
+ * Upgrading from releases that spliced SQL module placeholders into the text:
+ * a fragment's bound values are checksummed with that old inline rendering
+ * (`String(value)`, quotes and backslashes backslash-escaped), so checksums
+ * recorded by those releases still match. A directive migration that wrapped
+ * a placeholder in quotes (`'{{ x }}'`) no longer parses; removing the quotes
+ * changes its text and so its checksum, and planning then reports drift.
+ * Recover by pinning the recorded checksum on that migration —
+ * `migrations.map((m) => (m.id === '003_x' ? { ...m, checksum: recorded } : m))`
+ * — or by updating its row in the history table.
+ *
  * By default each migration executes inside `db.transaction()`, so a failing
  * statement leaves behind neither partial schema changes nor a history row.
  * Pass `transaction: false` for statements that cannot run inside a
@@ -32,7 +42,15 @@
  * await rollback(db, migrations);  // undo the most recent migration
  * ```
  */
-import { sql, type DatabaseConnection } from 'fino:database';
+import {
+  PostgresDatabase,
+  sql,
+  sqlite,
+  type DatabaseConnection,
+  type SqlInput,
+} from 'fino:database';
+import { Fragment } from 'internal:database/fragment';
+import { hasMultipleStatements } from 'internal:database/lexer';
 import { DiskFileSystem } from 'fino:file';
 import type { FileSystem } from 'internal:file/provider';
 import { digest } from 'internal:openssl';
@@ -46,7 +64,6 @@ export {
   toSqlModuleSource,
 } from 'fino:database/sql';
 export type {
-  CompileSqlModuleOptions,
   ParseSqlModuleOptions,
   SqlFunctionIR,
   SqlModuleIR,
@@ -87,7 +104,7 @@ export class MigrationError extends Error {
  * A reversible database migration.
  *
  * Migrations are identified and ordered by `id`, so ids should sort in the
- * order migrations must run. `up` and `down` may be SQL strings, arrays of SQL
+ * order migrations must run. `up` and `down` may be SQL strings or `SqlFragment`s, arrays of
  * statements, or functions that return SQL (see `MigrationBody`). `down` is
  * required only when a rollback includes the migration.
  *
@@ -167,19 +184,26 @@ export interface MigrationContext {
 /**
  * SQL body accepted by migration execution.
  *
- * A body is a single SQL string, an array of statements executed in order (one
- * `db.exec()` per entry; blank entries are skipped), or a function receiving a
- * `MigrationContext`. Functions may return SQL to execute, or perform their
- * work directly through `ctx.db` and return nothing.
+ * A body is a single SQL string or `SqlFragment`, an array of statements
+ * executed in order (one `db.exec()` per entry; blank entries are skipped),
+ * or a function receiving a `MigrationContext`. Functions may return SQL to
+ * execute, or perform their work directly through `ctx.db` and return
+ * nothing. A fragment with bound values runs as a single prepared statement
+ * and must contain exactly one statement (a `MigrationError` is thrown
+ * otherwise); value-free fragments run through `db.exec()` like strings;
+ * directive `.sql` migrations produce fragments through
+ * `fino:database/sql`.
  *
  * When the migration has no explicit `checksum`, its `up` body is resolved to
  * text for checksumming — which invokes function bodies — so functions should
  * either be pure SQL generators or be paired with an explicit `checksum`.
  */
 export type MigrationBody =
-  | string
-  | string[]
-  | ((ctx: MigrationContext) => void | string | string[] | Promise<void | string | string[]>);
+  | SqlInput
+  | SqlInput[]
+  | ((
+      ctx: MigrationContext,
+    ) => void | SqlInput | SqlInput[] | Promise<void | SqlInput | SqlInput[]>);
 
 /**
  * One row of migration history.
@@ -341,10 +365,29 @@ function hex(bytes: Uint8Array): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function resolveBody(body: MigrationBody, ctx: MigrationContext): Promise<string[]> {
+async function resolveBody(body: MigrationBody, ctx: MigrationContext): Promise<SqlInput[]> {
   const value = typeof body === 'function' ? await body(ctx) : body;
   if (value === undefined) return [];
   return Array.isArray(value) ? value : [value];
+}
+
+// Before SQL modules bound their placeholders, each value was spliced into
+// the text as String(value) with quotes and backslashes backslash-escaped.
+// Checksums keep that rendering so migrations recorded by earlier releases
+// do not report drift.
+function legacyLiteral(value: unknown): string {
+  const text = String(value);
+  return typeof value === 'string' ? text.replace(/['\\]/g, (ch) => '\\' + ch) : text;
+}
+
+function checksumText(statement: SqlInput): string {
+  if (typeof statement === 'string') return statement;
+  if (!Fragment.is(statement))
+    throw new MigrationError('Migration statements must be SQL strings or sql fragments');
+  let text = '';
+  for (const part of Fragment.parts(statement))
+    text += typeof part === 'string' ? part : legacyLiteral(statement.values[part]);
+  return text;
 }
 
 async function checksumFor(
@@ -353,7 +396,7 @@ async function checksumFor(
   db: DatabaseConnection,
 ): Promise<string> {
   if (migration.checksum) return migration.checksum;
-  const sqlText = (await resolveBody(body, { db, migration, sql })).join('\n');
+  const sqlText = (await resolveBody(body, { db, migration, sql })).map(checksumText).join('\n');
   return hex(digest('sha-256', enc.encode(sqlText)));
 }
 
@@ -470,10 +513,39 @@ export async function planMigrations(
   return { applied, pending };
 }
 
-async function runStatements(db: DatabaseConnection, statements: string[]): Promise<void> {
-  for (const statement of statements) {
+async function runStatements(db: DatabaseConnection, statements: SqlInput[]): Promise<void> {
+  for (const statement of statements) await runStatement(db, statement);
+}
+
+// Engine connections (PostgresDatabase, sqlite.Database) take only SQL text,
+// so fragments are rendered for them; any other DatabaseConnection receives
+// the fragment itself so it is never re-run through string placeholder
+// rewriting (which would treat a jsonb `?` or `:name` as a parameter).
+function isEngineConnection(db: DatabaseConnection): boolean {
+  return db instanceof PostgresDatabase || db instanceof sqlite.Database;
+}
+
+async function runStatement(db: DatabaseConnection, statement: SqlInput): Promise<void> {
+  if (typeof statement === 'string') {
     if (statement.trim()) await db.exec(statement);
+    return;
   }
+  if (!Fragment.is(statement))
+    throw new MigrationError('Migration statements must be SQL strings or sql fragments');
+  const dialect = db.driver === 'postgres' ? 'postgres' : 'sqlite';
+  const text = statement.text(dialect);
+  if (statement.values.length === 0) {
+    if (text.trim()) await db.exec(text);
+    return;
+  }
+  // A prepared statement compiles only the first statement, so the rest of a
+  // multi-statement fragment would be dropped silently.
+  if (hasMultipleStatements(text, dialect))
+    throw new MigrationError(
+      'A migration fragment with bound values must contain exactly one statement; split it into an array of fragments',
+    );
+  if (isEngineConnection(db)) await db.prepare(text).run(...statement.values);
+  else await db.prepare(statement).run();
 }
 
 async function record(

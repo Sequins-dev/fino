@@ -262,7 +262,7 @@
   "tests/data/arrow-golden.test.ts": 1,
   "tests/data/dataset.test.ts": 1,
   "tests/data/parquet.test.ts": 1,
-  "tests/database-migrate.test.ts": 14,
+  "tests/database-migrate.test.ts": 13,
   "tests/database.test.ts": 2,
   "tests/docs/doc-core.test.ts": 95,
   "tests/docs/doc-guides.test.ts": 125,
