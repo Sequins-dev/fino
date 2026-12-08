@@ -8,7 +8,13 @@ import { agent } from 'fino:ai/agent';
 import type { Agent } from 'fino:ai/agent';
 import { tool } from 'fino:ai/tool';
 import type { Tool } from 'fino:ai/tool';
-import { INVALID_PARAMS, JsonRpcError, JsonRpcPeer, JsonRpcService } from 'fino:jsonrpc';
+import {
+  INVALID_PARAMS,
+  INVALID_REQUEST,
+  JsonRpcError,
+  JsonRpcPeer,
+  JsonRpcService,
+} from 'fino:jsonrpc';
 import type { Transport } from 'fino:jsonrpc';
 import { cwd, execPath } from 'fino:process';
 import { ModelStreamImpl } from 'internal:ai/shared';
@@ -148,6 +154,120 @@ async function withServer(
 }
 
 describe('fino:ai/acp', () => {
+  it('gates initialization and authentication before validating params', async (t) => {
+    let authChecks = 0;
+    await withServer(
+      scriptedModel([endTurn('unused')]),
+      async (client) => {
+        const codeOf = async (method: string, params: unknown): Promise<[number, string]> => {
+          try {
+            await client.call(method, params);
+          } catch (error) {
+            return [(error as JsonRpcError).code, (error as JsonRpcError).message];
+          }
+          throw new Error(`${method} unexpectedly succeeded`);
+        };
+        const [beforeInit, beforeInitMessage] = await codeOf('session/new', { cwd: 'relative' });
+        t.equal(beforeInit, INVALID_REQUEST, 'uninitialized + bad params is not INVALID_PARAMS');
+        t.ok(/not initialized/.test(beforeInitMessage));
+        t.equal(authChecks, 0, 'auth is not consulted before initialization');
+        await client.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+        const [again, againMessage] = await codeOf('initialize', { protocolVersion: 'bad' });
+        t.equal(again, INVALID_REQUEST, 'repeated initialize with bad params');
+        t.ok(/already initialized/.test(againMessage));
+        const [unauthenticated] = await codeOf('session/new', { cwd: 'relative' });
+        t.equal(
+          unauthenticated,
+          ACP_AUTH_REQUIRED,
+          'unauthenticated + bad params is auth_required',
+        );
+        t.equal(authChecks, 1, 'isAuthenticated consulted before validation');
+        const [cancelled] = await codeOf('session/prompt', { prompt: 'x' });
+        t.equal(cancelled, ACP_AUTH_REQUIRED, 'every session method is gated');
+      },
+      {
+        server: {
+          authentication: {
+            methods: [{ id: 'oauth', name: 'OAuth' }],
+            authenticate: () => {},
+            isAuthenticated: () => {
+              authChecks++;
+              return false;
+            },
+          },
+        },
+      },
+    );
+  });
+
+  it('validates method params with schemas and names the failing path', async (t) => {
+    await withServer(scriptedModel([endTurn('unused')]), async (client) => {
+      const reject = async (method: string, params: unknown): Promise<JsonRpcError> => {
+        try {
+          await client.call(method, params);
+        } catch (error) {
+          t.ok(error instanceof JsonRpcError, `${method} rejects with JsonRpcError`);
+          t.equal((error as JsonRpcError).code, INVALID_PARAMS, `${method} uses INVALID_PARAMS`);
+          return error as JsonRpcError;
+        }
+        throw new Error(`${method} unexpectedly succeeded`);
+      };
+      t.equal(
+        (await reject('initialize', { protocolVersion: 1.5 })).message,
+        'protocolVersion expected integer',
+      );
+      await client.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+      t.equal(
+        (await reject('session/new', { cwd: 'relative', mcpServers: [] })).message,
+        'cwd must be an absolute path',
+      );
+      t.equal((await reject('session/new', { cwd: cwd() })).message, 'mcpServers is required');
+      const header = { name: 'x', value: '1' };
+      t.equal(
+        (
+          await reject('session/new', {
+            cwd: cwd(),
+            mcpServers: [{ type: 'http', name: 'h', url: 'ftp://x', headers: [] }],
+          })
+        ).message,
+        'mcpServers[0].url must be an absolute HTTP or HTTPS URL',
+      );
+      t.equal(
+        (
+          await reject('session/new', {
+            cwd: cwd(),
+            mcpServers: [{ type: 'http', name: 'h', url: 'https://x', headers: [header, header] }],
+          })
+        ).message,
+        'mcpServers[0].headers contains duplicate names',
+      );
+      t.equal(
+        (await reject('session/new', { cwd: cwd(), mcpServers: [{ name: 's', args: [] }] }))
+          .message,
+        'mcpServers[0] stdio servers require command and args',
+      );
+      t.equal(
+        (await reject('session/list', { cursor: '01' })).message,
+        'cursor is not a valid session list cursor',
+      );
+      t.equal(
+        (
+          await reject('session/prompt', {
+            sessionId: 'any',
+            prompt: [{ type: 'resource', resource: { uri: 'file:///a', text: 't', blob: 'b' } }],
+          })
+        ).message,
+        'prompt[0].resource must contain exactly one of text or blob',
+      );
+      t.equal(
+        (
+          await reject('session/prompt', { sessionId: 'any', prompt: [{ type: 'video' }] })
+        ).message.startsWith('prompt[0].type must be one of'),
+        true,
+      );
+    });
+  });
+
   it('rejects invalid paths and ambiguous embedded resources', async (t) => {
     await withServer(scriptedModel([endTurn('unused')]), async (client) => {
       await client.call('initialize', { protocolVersion: 1, clientCapabilities: {} });

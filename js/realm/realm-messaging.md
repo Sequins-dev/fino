@@ -25,6 +25,8 @@ realm.port.postMessage({ type: 'ping' });
 await realm.run();
 ```
 
+The port dispatches a single `close` event when it closes — including when the Realm exits or is terminated — so code waiting on the other side (for example a JSON-RPC peer built with `messageTransport()` from `fino:jsonrpc/transport`) can fail fast instead of waiting forever.
+
 Calling `start()` is required to begin receiving messages. As a shortcut, assigning `realm.port.onmessage` starts the port automatically:
 
 ```ts

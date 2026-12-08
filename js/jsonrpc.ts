@@ -1,5 +1,5 @@
 /**
- * fino:jsonrpc - JSON-RPC 2.0 request dispatch and peer transports.
+ * fino:jsonrpc — JSON-RPC 2.0 request dispatch, peers, and HTTP serving.
  *
  * Useful references:
  *
@@ -22,6 +22,26 @@
  * transports. The transport contract is deliberately minimal: framing can be
  * newline-delimited streams, pipes, WebSockets, stdio processes, or in-memory
  * queues as long as the transport sends and receives complete JSON-RPC strings.
+ * The reusable carriers — newline-delimited streams, child-process stdio,
+ * HTTP POST/SSE, endpoint-event SSE, MessagePort/Realm/WebSocket messages,
+ * and an in-memory pair — live in `fino:jsonrpc/transport`. MCP and ACP are
+ * built on this module and those transports rather than private copies.
+ *
+ * ## Params and context
+ *
+ * Register a `fino:validate` schema with `.params(schema, { message })` so
+ * malformed params are rejected with `INVALID_PARAMS` before the handler
+ * runs; the handler receives the parsed value. The error `data` lists at most
+ * ten issues and omits the offending values unless `includeValues` is set.
+ * `.guard(fn)` runs before validation for state checks a protocol orders
+ * first, such as "not initialized" or "authentication required". Every handler also gets a
+ * `RequestContext` whose `context` slot is filled by the adapter that fed
+ * the message in: `App.rpc()` passes the route's `HttpContext` (so auth
+ * middleware results reach handlers), and `JsonRpcPeer` passes its
+ * `context` option.
+ *
+ * Peers and listener handles implement `Symbol.asyncDispose`, so `await
+ * using` closes them.
  *
  * ## Current coverage
  *
@@ -53,7 +73,7 @@ import { onAbort, withAbort } from 'internal:abort';
 import { serveHttp } from 'fino:net/http/server';
 import type { ServeServer } from 'fino:net/http/server';
 import { compile } from 'fino:validate';
-import type { JsonSchema, SchemaBuilder } from 'fino:validate';
+import type { CompiledValidator, JsonSchema, SchemaBuilder, ValidationIssue } from 'fino:validate';
 /** Standard JSON-RPC parse error code for invalid JSON payloads. */
 export const PARSE_ERROR = -32700;
 /** Standard JSON-RPC invalid request code for malformed request objects. */
@@ -175,6 +195,35 @@ export interface RequestContext {
   signal: AbortSignal;
   /** Stable connection signal when a peer derives a cancellable per-request signal. */
   connectionSignal?: AbortSignal;
+  /**
+   * Caller-supplied value describing where the message came from.
+   *
+   * The dispatcher never reads it; the adapter that feeds messages in sets
+   * it. `App.rpc()` passes the route's `HttpContext`, so values set by
+   * middleware such as `bearerAuth()` (for example `ctx.user`) reach the
+   * handler; `JsonRpcPeer` passes its `context` option; `httpHandler()`
+   * passes its second argument. `undefined` when the adapter supplies none.
+   */
+  context?: unknown;
+}
+/**
+ * Per-message options for `JsonRpcService.handle()`.
+ *
+ * ```ts no_run
+ * import { JsonRpcService } from 'fino:jsonrpc';
+ * import type { HandleOptions } from 'fino:jsonrpc';
+ *
+ * const opts: HandleOptions = { signal: AbortSignal.timeout(5_000), context: { user: 'ada' } };
+ * await new JsonRpcService().handle('{"jsonrpc":"2.0","method":"ping","id":1}', opts);
+ * ```
+ */
+export interface HandleOptions {
+  /** Abort signal exposed to the handler as `ctx.signal`. */
+  signal?: AbortSignal;
+  /** Stable connection signal exposed as `ctx.connectionSignal`. */
+  connectionSignal?: AbortSignal;
+  /** Adapter value exposed as `ctx.context`. */
+  context?: unknown;
 }
 /**
  * JSON-RPC method implementation.
@@ -227,6 +276,55 @@ export interface MethodMeta {
   description?: string;
   /** JSON Schema or `fino:validate` builder used to validate request params. */
   params?: JsonSchema | SchemaBuilder;
+  /** How failed params validation is reported; see `ParamsOptions`. */
+  paramsOptions?: ParamsOptions;
+  /** Admission check run before params validation; see `MethodBuilder.guard()`. */
+  guard?: (ctx: RequestContext) => void | Promise<void>;
+}
+/**
+ * Options for `MethodBuilder.params()`.
+ *
+ * Protocols built on JSON-RPC often prescribe or test the `message` of an
+ * `INVALID_PARAMS` error. `message` replaces the default `'Invalid params'`
+ * with a fixed string, or with a function of the validation issues (for
+ * example, naming the first failing path).
+ *
+ * The error `data` is the issue list as `{ path, keyword, message }`
+ * entries, capped at `maxIssues` (default 10). Issues omit the offending
+ * `value` unless `includeValues` is `true`: a failing value can be a whole
+ * object, and echoing it would reflect client-supplied content (file bodies,
+ * environment secrets) back over the wire and into logs.
+ *
+ * ```ts no_run
+ * import { JsonRpcService } from 'fino:jsonrpc';
+ * import { v } from 'fino:validate';
+ *
+ * new JsonRpcService()
+ *   .method('tools/call')
+ *   .params(v.object({ name: v.string() }), { message: 'Invalid tools/call params' })
+ *   .handle((params) => params);
+ * ```
+ */
+export interface ParamsOptions {
+  /** Message for the `INVALID_PARAMS` error. Defaults to `'Invalid params'`. */
+  message?: string | ((issues: ValidationIssue[]) => string);
+  /** Include each issue's failing `value` in the error `data`. Defaults to `false`. */
+  includeValues?: boolean;
+  /** Maximum number of issues reported in the error `data`. Defaults to `10`. */
+  maxIssues?: number;
+}
+const DEFAULT_MAX_ISSUES = 10;
+function invalidParamsError(issues: ValidationIssue[], opts: ParamsOptions = {}) {
+  const message =
+    typeof opts.message === 'function' ? opts.message(issues) : (opts.message ?? 'Invalid params');
+  const data = issues
+    .slice(0, opts.maxIssues ?? DEFAULT_MAX_ISSUES)
+    .map(({ path, keyword, message: text, value }) =>
+      opts.includeValues === true
+        ? { path, keyword, message: text, value }
+        : { path, keyword, message: text },
+    );
+  return { code: INVALID_PARAMS, message, data };
 }
 // ---------------------------------------------------------------------------
 // JsonRpcService — structured method registry and single-message dispatcher
@@ -234,8 +332,25 @@ export interface MethodMeta {
 type MethodEntry = {
   handler: JsonRpcHandler;
   meta: MethodMeta;
+  validator: CompiledValidator | null;
 };
-class MethodBuilder {
+/**
+ * Fluent registration step returned by `JsonRpcService.method()`.
+ *
+ * Chain `.description()` and `.params()` before `.handle()`, which commits
+ * the method and returns the service so registrations can continue.
+ *
+ * ```ts no_run
+ * import { JsonRpcService } from 'fino:jsonrpc';
+ * import { v } from 'fino:validate';
+ *
+ * new JsonRpcService()
+ *   .method('echo')
+ *   .params(v.object({ text: v.string() }))
+ *   .handle((params) => (params as { text: string }).text);
+ * ```
+ */
+export class MethodBuilder {
   #commit: (handler: JsonRpcHandler, meta: MethodMeta) => JsonRpcService;
   #meta: MethodMeta = {};
   constructor(commit: (handler: JsonRpcHandler, meta: MethodMeta) => JsonRpcService) {
@@ -249,11 +364,36 @@ class MethodBuilder {
     };
     return this;
   }
-  /** Attach a params schema that is checked before the handler is called. */
-  params(schema: JsonSchema | SchemaBuilder): this {
+  /**
+   * Attach a params schema that is checked before the handler is called.
+   *
+   * The schema is compiled once at registration. Failing requests receive
+   * `INVALID_PARAMS` with the issues as `data` and `opts.message` (default
+   * `'Invalid params'`) as the message; failing notifications are dropped.
+   * The handler receives the parsed value, with schema defaults applied.
+   */
+  params(schema: JsonSchema | SchemaBuilder, opts: ParamsOptions = {}): this {
     this.#meta = {
       ...this.#meta,
       params: schema,
+      paramsOptions: opts,
+    };
+    return this;
+  }
+  /**
+   * Run an admission check before params validation and the handler.
+   *
+   * Use it for state gates a protocol orders ahead of argument checks —
+   * "not initialized", "authentication required". A thrown `JsonRpcError`
+   * becomes the response (any other error becomes `INTERNAL_ERROR`), so a
+   * gated client sees the gate's error rather than `INVALID_PARAMS`. The guard
+   * receives the same `RequestContext` as the handler; for notifications a
+   * throwing guard drops the message.
+   */
+  guard(fn: (ctx: RequestContext) => void | Promise<void>): this {
+    this.#meta = {
+      ...this.#meta,
+      guard: fn,
     };
     return this;
   }
@@ -300,14 +440,16 @@ export class JsonRpcService {
   /**
    * Start registering a method by name.
    *
-   * Chain `.description()` or `.params()` before `.handle()` when the method
-   * needs registry metadata or input validation.
+   * Chain `.description()`, `.guard()`, or `.params()` before `.handle()`
+   * when the method needs registry metadata, an admission check, or input
+   * validation. Per message the order is guard, params, handler.
    */
   method(name: string): MethodBuilder {
     return new MethodBuilder((handler, meta) => {
       this.#methods.set(name, {
         handler,
         meta,
+        validator: meta.params !== undefined ? compile(meta.params) : null,
       });
       return this;
     });
@@ -339,13 +481,29 @@ export class JsonRpcService {
    *
    * The return value is a serialized JSON-RPC response for requests, or `null`
    * when no response should be sent.
+   *
+   * The second argument is either `HandleOptions` (`signal`,
+   * `connectionSignal`, `context`) or, for compatibility, the request
+   * `AbortSignal` followed by an optional connection signal.
    */
   async handle(
     raw: string,
-    signal?: AbortSignal,
+    signalOrOptions?: AbortSignal | HandleOptions,
     connectionSignal?: AbortSignal,
   ): Promise<string | null> {
-    const sig = signal ?? new AbortController().signal;
+    const opts: HandleOptions =
+      signalOrOptions instanceof AbortSignal || signalOrOptions === undefined
+        ? {
+            ...(signalOrOptions ? { signal: signalOrOptions } : {}),
+            ...(connectionSignal ? { connectionSignal } : {}),
+          }
+        : signalOrOptions;
+    const sig = opts.signal ?? new AbortController().signal;
+    const ctxBase = {
+      signal: sig,
+      ...(opts.connectionSignal ? { connectionSignal: opts.connectionSignal } : {}),
+      ...(opts.context !== undefined ? { context: opts.context } : {}),
+    };
     let msg: unknown;
     try {
       msg = JSON.parse(raw);
@@ -408,38 +566,43 @@ export class JsonRpcService {
       }
       return null;
     }
-    if (entry.meta.params !== undefined) {
-      const check = compile(entry.meta.params).safeParse(m.params);
-      if (!check.success) {
-        if (id === undefined) return null;
+    const validate = ():
+      | { ok: true; params: unknown }
+      | { ok: false; issues: ValidationIssue[] } => {
+      if (entry.validator === null) return { ok: true, params: m.params };
+      const check = entry.validator.safeParse(m.params);
+      return check.success
+        ? { ok: true, params: check.value }
+        : { ok: false, issues: check.issues };
+    };
+    const guard = entry.meta.guard;
+    // Notification (no id) — fire and forget; failures are never reported.
+    if (id === undefined) {
+      const ctx = { id: undefined, ...ctxBase };
+      if (guard === undefined) {
+        const checked = validate();
+        if (checked.ok) void Promise.resolve(entry.handler(checked.params, ctx)).catch(() => {});
+        return null;
+      }
+      void (async () => {
+        await guard(ctx);
+        const checked = validate();
+        if (checked.ok) await entry.handler(checked.params, ctx);
+      })().catch(() => {});
+      return null;
+    }
+    const ctx = { id, ...ctxBase };
+    try {
+      if (guard !== undefined) await guard(ctx);
+      const checked = validate();
+      if (!checked.ok) {
         return JSON.stringify({
           jsonrpc: '2.0',
-          error: {
-            code: INVALID_PARAMS,
-            message: 'Invalid params',
-            data: check.issues,
-          },
+          error: invalidParamsError(checked.issues, entry.meta.paramsOptions),
           id,
         });
       }
-    }
-    // Notification (no id) — fire and forget
-    if (id === undefined) {
-      void Promise.resolve(
-        entry.handler(m.params, {
-          id: undefined,
-          signal: sig,
-          ...(connectionSignal ? { connectionSignal } : {}),
-        }),
-      ).catch(() => {});
-      return null;
-    }
-    try {
-      const result = await entry.handler(m.params, {
-        id,
-        signal: sig,
-        ...(connectionSignal ? { connectionSignal } : {}),
-      });
+      const result = await entry.handler(checked.params, ctx);
       return JSON.stringify({
         jsonrpc: '2.0',
         result,
@@ -470,13 +633,16 @@ export class JsonRpcService {
    * Only `POST` requests are accepted. Requests that dispatch to notifications
    * receive `204 No Content`; request messages receive an `application/json`
    * response body containing the serialized JSON-RPC response.
+   *
+   * The optional second argument becomes `ctx.context` for the handler;
+   * `App.rpc()` passes the route's `HttpContext` there.
    */
-  httpHandler(): (req: Request) => Promise<Response> {
+  httpHandler(): (req: Request, context?: unknown) => Promise<Response> {
     const svc = this;
-    return async (req: Request) => {
+    return async (req: Request, context?: unknown) => {
       if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
       const body = await req.text();
-      const response = await svc.handle(body, req.signal);
+      const response = await svc.handle(body, { signal: req.signal, context });
       if (response === null) return new Response(null, { status: 204 });
       return new Response(response, { headers: { 'content-type': 'application/json' } });
     };
@@ -517,6 +683,7 @@ export class JsonRpcPeer {
   #transport: Transport;
   #service: JsonRpcService | null;
   #signal?: AbortSignal;
+  #context?: unknown;
   #pending = new Map<
     number,
     {
@@ -541,19 +708,30 @@ export class JsonRpcPeer {
    * Create a peer over `transport`.
    *
    * `service`, when provided, handles inbound requests and notifications from
-   * the same connection. `opts.signal` is passed through to those handlers.
+   * the same connection. `opts.signal` is passed through to those handlers as
+   * the connection signal, and `opts.context` as `ctx.context` — for example
+   * the identity of the Realm or socket on the other end.
    */
   constructor(
     transport: Transport,
     service?: JsonRpcService,
     opts: {
       signal?: AbortSignal;
+      context?: unknown;
     } = {},
   ) {
     this.#transport = transport;
     this.#service = service ?? null;
     this.#signal = opts.signal;
+    this.#context = opts.context;
     this.#readLoop = this.#startLoop();
+  }
+  #handleOptions(signal: AbortSignal | undefined): HandleOptions {
+    return {
+      ...(signal ? { signal } : {}),
+      ...(this.#signal ? { connectionSignal: this.#signal } : {}),
+      ...(this.#context !== undefined ? { context: this.#context } : {}),
+    };
   }
   async #startLoop(): Promise<void> {
     let closeError = new JsonRpcError('Connection closed', INTERNAL_ERROR);
@@ -565,14 +743,14 @@ export class JsonRpcPeer {
           msg = JSON.parse(raw);
         } catch {
           if (this.#service) {
-            const response = await this.#service.handle(raw, this.#signal, this.#signal);
+            const response = await this.#service.handle(raw, this.#handleOptions(this.#signal));
             if (response !== null) await this.#transport.send(response);
           }
           continue;
         }
         if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
           if (this.#service) {
-            const response = await this.#service.handle(raw, this.#signal, this.#signal);
+            const response = await this.#service.handle(raw, this.#handleOptions(this.#signal));
             if (response !== null) await this.#transport.send(response);
           }
           continue;
@@ -628,7 +806,7 @@ export class JsonRpcPeer {
               : controller.signal
             : this.#signal;
           void this.#service
-            .handle(raw, signal, this.#signal)
+            .handle(raw, this.#handleOptions(signal))
             .then((response) => {
               if (response !== null) return this.#transport.send(response);
             })
@@ -745,6 +923,10 @@ export class JsonRpcPeer {
       await this.#transport.close();
     }
   }
+  /** Close the peer; equivalent to `close()`, for `await using`. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
 }
 // ---------------------------------------------------------------------------
 // JsonRpcServer — serve a JsonRpcService over connections
@@ -798,6 +980,53 @@ export interface ServerHandle {
   close(): Promise<void>;
   /** Settles when the HTTP listener is ready to accept requests. */
   readonly ready: Promise<void>;
+  /** Close the listener; equivalent to `close()`, for `await using`. */
+  [Symbol.asyncDispose](): Promise<void>;
+}
+/**
+ * Serve one Fetch-style handler on a single pathname of a bare HTTP listener.
+ *
+ * This is the shared implementation behind `JsonRpcServer.listen()` and
+ * `MCPServer.listen()`: requests whose pathname equals `opts.path` (default
+ * `/`) go to `handler`, everything else gets `404 Not found`. It exists for
+ * tests and small local tools; composed services should mount the handler in
+ * `fino:net/http/app` so middleware owns auth and policy.
+ *
+ * ```ts no_run
+ * import { JsonRpcService, listenHttp } from 'fino:jsonrpc';
+ *
+ * const service = new JsonRpcService();
+ * service.method('ping').handle(() => 'pong');
+ * await using handle = listenHttp(service.httpHandler(), { port: 0, path: '/rpc' });
+ * await handle.ready;
+ * ```
+ */
+export function listenHttp(
+  handler: (request: Request) => Response | Promise<Response>,
+  opts: ListenOptions,
+): ServerHandle {
+  const path = opts.path ?? '/';
+  const inner: ServeServer = serveHttp(
+    {
+      port: opts.port,
+      ...(opts.host ? { hostname: opts.host } : {}),
+    },
+    async (req) => {
+      const url = new URL(req.url);
+      if (url.pathname !== path) return new Response('Not found', { status: 404 });
+      return handler(req);
+    },
+  );
+  return {
+    get port() {
+      return inner.port;
+    },
+    close: () => inner.close(),
+    get ready() {
+      return inner.ready;
+    },
+    [Symbol.asyncDispose]: () => inner.close(),
+  };
 }
 /**
  * Serve a `JsonRpcService` over transports or a convenience HTTP listener.
@@ -844,27 +1073,7 @@ export class JsonRpcServer {
    * to `JsonRpcService.httpHandler()`.
    */
   listen(opts: ListenOptions): ServerHandle {
-    const path = opts.path ?? '/';
     const handler = this.#service.httpHandler();
-    const inner: ServeServer = serveHttp(
-      {
-        port: opts.port,
-        ...(opts.host ? { hostname: opts.host } : {}),
-      },
-      async (req) => {
-        const url = new URL(req.url);
-        if (url.pathname !== path) return new Response('Not found', { status: 404 });
-        return handler(req);
-      },
-    );
-    return {
-      get port() {
-        return inner.port;
-      },
-      close: () => inner.close(),
-      get ready() {
-        return inner.ready;
-      },
-    };
+    return listenHttp((req) => handler(req), opts);
   }
 }

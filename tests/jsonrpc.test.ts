@@ -743,3 +743,136 @@ describe('fino:jsonrpc — JsonRpcServer', () => {
     }
   });
 });
+describe('fino:jsonrpc — params schemas and request context', () => {
+  const call = (method: string, params?: unknown) =>
+    JSON.stringify({ jsonrpc: '2.0', method, id: 1, ...(params !== undefined ? { params } : {}) });
+  it('uses the per-method invalid-params message and keeps issues as data', async (t) => {
+    const { v } = await import('fino:validate');
+    const svc = new JsonRpcService()
+      .method('fixed')
+      .params(v.object({ name: v.string() }), { message: 'Invalid fixed params' })
+      .handle(() => 'ok')
+      .method('derived')
+      .params(v.object({ name: v.string() }), {
+        message: (issues) => `${issues[0]!.path} ${issues[0]!.message}`,
+      })
+      .handle(() => 'ok');
+    const fixed = JSON.parse((await svc.handle(call('fixed', {})))!);
+    t.equal(fixed.error.code, INVALID_PARAMS);
+    t.equal(fixed.error.message, 'Invalid fixed params');
+    t.equal(fixed.error.data[0].path, 'name', 'issues are the error data');
+    const derived = JSON.parse((await svc.handle(call('derived', { name: 1 })))!);
+    t.equal(derived.error.message, 'name expected string');
+  });
+  it('passes the parsed params, with schema defaults, to the handler', async (t) => {
+    const { v } = await import('fino:validate');
+    const svc = new JsonRpcService()
+      .method('page')
+      .params(v.object({ size: v.integer().default(10) }).default({}))
+      .handle((params) => params);
+    t.deepEqual(JSON.parse((await svc.handle(call('page')))!).result, { size: 10 });
+    t.deepEqual(JSON.parse((await svc.handle(call('page', { size: 3 })))!).result, { size: 3 });
+  });
+  it('exposes the adapter context through handle(), httpHandler(), and peers', async (t) => {
+    const svc = new JsonRpcService().method('ctx').handle((_params, ctx) => ctx.context ?? null);
+    const viaHandle = JSON.parse((await svc.handle(call('ctx'), { context: 'direct' }))!);
+    t.equal(viaHandle.result, 'direct');
+    const legacy = JSON.parse((await svc.handle(call('ctx'), new AbortController().signal))!);
+    t.equal(legacy.result, null, 'positional signal still works without context');
+    const response = await svc.httpHandler()(
+      new Request('http://rpc.test/', { method: 'POST', body: call('ctx') }),
+      { user: 'ada' },
+    );
+    t.deepEqual(((await response.json()) as { result: unknown }).result, { user: 'ada' });
+    const { memoryTransportPair } = await import('fino:jsonrpc/transport');
+    const [a, b] = memoryTransportPair();
+    const server = new JsonRpcPeer(b, svc, { context: 'peer' });
+    {
+      await using client = new JsonRpcPeer(a);
+      t.equal(await client.call('ctx'), 'peer');
+    }
+    await server.done;
+    t.ok(true, 'asyncDispose closed the transport and ended the remote loop');
+  });
+  it('App.rpc() hands the HttpContext, including middleware values, to handlers', async (t) => {
+    const { App } = await import('fino:net/http/app');
+    const svc = new JsonRpcService().method('whoami').handle((_params, ctx) => {
+      const http = ctx.context as { user?: unknown; route?: string };
+      return { user: http.user, route: http.route };
+    });
+    const app = new App();
+    app
+      .route('/rpc')
+      .use((ctx) => {
+        ctx.user = { sub: ctx.request.headers.get('authorization') };
+      })
+      // The global and fino:net/http Request types differ only nominally.
+      .rpc(svc as never);
+    const res = await app.handle(
+      new Request('http://app.test/rpc', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ada' },
+        body: call('whoami'),
+      }) as never,
+    );
+    const json = (await (res as unknown as Response).json()) as { result: unknown };
+    t.deepEqual(json.result, { user: { sub: 'Bearer ada' }, route: '/rpc' });
+  });
+});
+describe('fino:jsonrpc — guards and invalid-params data', () => {
+  const call = (method: string, params?: unknown, id: number | null = 1) =>
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method,
+      ...(id !== null ? { id } : {}),
+      ...(params !== undefined ? { params } : {}),
+    });
+  it('runs the guard before params validation, for requests and notifications', async (t) => {
+    const { v } = await import('fino:validate');
+    const order: string[] = [];
+    let open = false;
+    const svc = new JsonRpcService()
+      .method('gated')
+      .guard((ctx) => {
+        order.push(`guard:${String(ctx.id)}`);
+        if (!open) throw new JsonRpcError('Not ready', -32002);
+      })
+      .params(v.object({ n: v.integer() }))
+      .handle((params) => {
+        order.push('handler');
+        return params;
+      });
+    const blocked = JSON.parse((await svc.handle(call('gated', { n: 'bad' })))!);
+    t.equal(blocked.error.code, -32002, 'gate error wins over invalid params');
+    open = true;
+    const invalid = JSON.parse((await svc.handle(call('gated', { n: 'bad' })))!);
+    t.equal(invalid.error.code, INVALID_PARAMS, 'params checked once the gate passes');
+    t.equal(await svc.handle(call('gated', { n: 2 }, null)), null);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    t.deepEqual(order, ['guard:1', 'guard:1', 'guard:undefined', 'handler']);
+  });
+  it('omits failing values from issue data unless opted in, and caps the list', async (t) => {
+    const { v } = await import('fino:validate');
+    const secret = { token: 'sk-secret', body: 'x'.repeat(64) };
+    const shape: Record<string, unknown> = {};
+    for (let i = 0; i < 15; i++) shape[`f${i}`] = v.string();
+    const svc = new JsonRpcService()
+      .method('quiet')
+      .params(v.object({ ...shape, nested: v.object({}).refine(() => false, 'rejected') }))
+      .handle(() => null)
+      .method('loud')
+      .params(v.object({ nested: v.object({}).refine(() => false, 'rejected') }), {
+        includeValues: true,
+        maxIssues: 1,
+      })
+      .handle(() => null);
+    const quiet = await svc.handle(call('quiet', { nested: secret }));
+    t.ok(!quiet!.includes('sk-secret'), 'values are not echoed by default');
+    const quietError = JSON.parse(quiet!).error as { data: Array<Record<string, unknown>> };
+    t.equal(quietError.data.length, 10, 'issues capped at 10 by default');
+    t.deepEqual(Object.keys(quietError.data[0]!).sort(), ['keyword', 'message', 'path']);
+    const loud = JSON.parse((await svc.handle(call('loud', { nested: secret })))!).error;
+    t.equal(loud.data.length, 1, 'maxIssues honored');
+    t.deepEqual(loud.data[0].value, secret, 'includeValues opts in to values');
+  });
+});

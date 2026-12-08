@@ -1,5 +1,5 @@
 /**
- * internal:ai/acp/codec — ACP v1 validation and model-conversion helpers.
+ * internal:ai/acp/codec — ACP v1 param schemas and model-conversion helpers.
  *
  * The functions in this module are stateless protocol-boundary codecs shared
  * by the client and server implementations.
@@ -7,6 +7,8 @@
  * @internal
  */
 import { INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError } from 'fino:jsonrpc';
+import { v } from 'fino:validate';
+import type { SchemaBuilder, ValidationIssue } from 'fino:validate';
 import type { ContentPart, ModelMessage, StopReason } from 'fino:ai/model';
 import type {
   AcpClientCapabilities,
@@ -23,113 +25,183 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function invalidParams(message: string): never {
   throw new JsonRpcError(message, INVALID_PARAMS);
 }
-function requireRecord(value: unknown, name: string): Record<string, unknown> {
-  if (!isRecord(value)) invalidParams(`${name} must be an object`);
-  return value;
+
+// ---------------------------------------------------------------------------
+// Param schemas
+// ---------------------------------------------------------------------------
+// Inbound method params are validated by `JsonRpcService.params()` with these
+// `fino:validate` schemas before a handler runs. Objects keep unknown members
+// so `_meta` and future spec fields pass through. Builders are created by
+// factories because `.optional()` marks the builder it is called on.
+
+/** INVALID_PARAMS message naming the first failing path, e.g. `cwd must be an absolute path`. */
+function paramsMessage(issues: ValidationIssue[]): string {
+  const issue = issues.find((candidate) => candidate.keyword !== 'anyOf') ?? issues[0];
+  if (!issue) return 'Invalid params';
+  return `${issue.path || 'params'} ${issue.message}`;
 }
-function requireString(value: unknown, name: string): string {
-  if (typeof value !== 'string') invalidParams(`${name} must be a string`);
-  return value;
-}
-function requireAbsolutePath(value: unknown, name: string): string {
-  const path = requireString(value, name);
-  if (!path.startsWith('/')) invalidParams(`${name} must be an absolute path`);
-  return path;
-}
-function parseStringArray(value: unknown, name: string): string[] {
-  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
-    invalidParams(`${name} must be an array of strings`);
+/** `.params()` options shared by every ACP method. */
+const paramsOptions = { message: paramsMessage };
+/** Validate an outbound argument with the same schemas and error shape as inbound params. */
+function checkParams<T>(schema: SchemaBuilder, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) {
+    // Match JsonRpcService: report capped issues without echoing the values.
+    const data = result.issues
+      .slice(0, 10)
+      .map(({ path, keyword, message }) => ({ path, keyword, message }));
+    throw new JsonRpcError(paramsMessage(result.issues), INVALID_PARAMS, data);
   }
-  return [...(value as string[])];
+  return result.value as T;
 }
-function parseAbsolutePaths(value: unknown, name: string): string[] {
-  if (value === undefined || value === null) return [];
-  return parseStringArray(value, name).map((path, index) =>
-    requireAbsolutePath(path, `${name}[${index}]`),
-  );
+const meta = () => v.object({}).optional();
+const absolutePath = () =>
+  v.string().refine((path) => path.startsWith('/'), 'must be an absolute path');
+const httpUrl = () =>
+  v.string().refine((url) => {
+    try {
+      const { protocol } = new URL(url);
+      return protocol === 'http:' || protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'must be an absolute HTTP or HTTPS URL');
+const absolutePaths = () => v.array(absolutePath()).nullable().optional();
+const namedPairs = () =>
+  v.array(v.object({ name: v.string(), value: v.string(), _meta: meta() })).refine((pairs) => {
+    const names = pairs.map((pair) => (pair as { name?: unknown }).name);
+    return new Set(names).size === names.length;
+  }, 'contains duplicate names');
+function hasString(value: Record<string, unknown>, key: string): boolean {
+  return typeof value[key] === 'string';
 }
-function parsePairs(
-  value: unknown,
-  name: string,
-): Array<{ name: string; value: string; _meta?: AcpMeta }> {
-  if (!Array.isArray(value)) invalidParams(`${name} must be an array`);
-  const seen = new Set<string>();
-  return value.map((raw, index) => {
-    const item = requireRecord(raw, `${name}[${index}]`);
-    const pairName = requireString(item.name, `${name}[${index}].name`);
-    if (seen.has(pairName)) invalidParams(`${name} contains duplicate ${pairName}`);
-    seen.add(pairName);
-    return {
-      name: pairName,
-      value: requireString(item.value, `${name}[${index}].value`),
-      ...(isRecord(item._meta) ? { _meta: item._meta } : {}),
-    };
-  });
-}
-function parseUrl(value: unknown, name: string): string {
-  const url = requireString(value, name);
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return invalidParams(`${name} must be an absolute URL`);
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    invalidParams(`${name} must use HTTP or HTTPS`);
-  }
-  return url;
-}
-function parseMcpServer(value: unknown, index: number): AcpMcpServer {
-  const server = requireRecord(value, `mcpServers[${index}]`);
-  const name = requireString(server.name, `mcpServers[${index}].name`);
+const mcpServer = () =>
+  v
+    .object({
+      type: v.enum(['http', 'sse']).optional(),
+      name: v.string(),
+      url: httpUrl().optional(),
+      headers: namedPairs().optional(),
+      command: absolutePath().optional(),
+      args: v.array(v.string()).optional(),
+      env: namedPairs().optional(),
+      _meta: meta(),
+    })
+    .refine(
+      (server) =>
+        server.type === undefined || (hasString(server, 'url') && Array.isArray(server.headers)),
+      'http and sse servers require url and headers',
+    )
+    .refine(
+      (server) =>
+        server.type !== undefined || (hasString(server, 'command') && Array.isArray(server.args)),
+      'stdio servers require command and args',
+    );
+const contentBlock = () =>
+  v
+    .object({
+      type: v.enum(['text', 'image', 'audio', 'resource', 'resource_link']),
+      text: v.string().optional(),
+      data: v.string().optional(),
+      mimeType: v.string().optional(),
+      name: v.string().optional(),
+      uri: v.string().optional(),
+      resource: v
+        .object({ uri: v.string(), text: v.string().optional(), blob: v.string().optional() })
+        .refine(
+          (resource) => hasString(resource, 'text') !== hasString(resource, 'blob'),
+          'must contain exactly one of text or blob',
+        )
+        .optional(),
+    })
+    .refine((block) => block.type !== 'text' || hasString(block, 'text'), 'text requires text')
+    .refine(
+      (block) =>
+        (block.type !== 'image' && block.type !== 'audio') ||
+        (hasString(block, 'data') && hasString(block, 'mimeType')),
+      'image and audio require data and mimeType',
+    )
+    .refine(
+      (block) => block.type !== 'resource' || isRecord(block.resource),
+      'resource requires resource',
+    )
+    .refine(
+      (block) =>
+        block.type !== 'resource_link' || (hasString(block, 'name') && hasString(block, 'uri')),
+      'resource_link requires name and uri',
+    );
+const sessionId = () => v.string();
+const listCursor = () =>
+  v
+    .string()
+    .refine(
+      (cursor) => /^(0|[1-9][0-9]*)$/.test(cursor) && Number.isSafeInteger(Number(cursor)),
+      'is not a valid session list cursor',
+    );
+const schemas = {
+  initialize: () =>
+    v.object({
+      protocolVersion: v.integer(),
+      clientCapabilities: v.any().optional(),
+      clientInfo: v.any().optional(),
+    }),
+  authenticate: () => v.object({ methodId: v.string(), _meta: meta() }),
+  logout: () => v.object({ _meta: meta() }).default({}),
+  sessionNew: () =>
+    v.object({
+      cwd: absolutePath(),
+      additionalDirectories: absolutePaths(),
+      mcpServers: v.array(mcpServer()),
+      _meta: meta(),
+    }),
+  sessionLoad: () =>
+    v.object({
+      sessionId: sessionId(),
+      cwd: absolutePath(),
+      additionalDirectories: absolutePaths(),
+      mcpServers: v.array(mcpServer()).optional(),
+      _meta: meta(),
+    }),
+  sessionList: () =>
+    v
+      .object({
+        cwd: absolutePath().nullable().optional(),
+        cursor: listCursor().nullable().optional(),
+        _meta: meta(),
+      })
+      .default({}),
+  sessionRef: () => v.object({ sessionId: sessionId(), _meta: meta() }),
+  setMode: () => v.object({ sessionId: sessionId(), modeId: v.string(), _meta: meta() }),
+  setConfigOption: () =>
+    v.object({
+      sessionId: sessionId(),
+      configId: v.string(),
+      type: v.string().optional(),
+      value: v.union([v.string(), v.boolean()]),
+      _meta: meta(),
+    }),
+  prompt: () =>
+    v.object({ sessionId: sessionId(), prompt: v.array(contentBlock()), _meta: meta() }),
+};
+/** Normalize a validated MCP server declaration into the ACP schema shape. */
+function toMcpServer(server: Record<string, unknown>): AcpMcpServer {
+  const extra = isRecord(server._meta) ? { _meta: server._meta } : {};
   if (server.type === 'http' || server.type === 'sse') {
     return {
       type: server.type,
-      name,
-      url: parseUrl(server.url, `mcpServers[${index}].url`),
-      headers: parsePairs(server.headers, `mcpServers[${index}].headers`),
-      ...(isRecord(server._meta) ? { _meta: server._meta } : {}),
+      name: server.name as string,
+      url: server.url as string,
+      headers: structuredClone(server.headers) as Array<{ name: string; value: string }>,
+      ...extra,
     };
   }
-  if (server.type !== undefined) invalidParams(`mcpServers[${index}].type is unsupported`);
   return {
-    name,
-    command: requireAbsolutePath(server.command, `mcpServers[${index}].command`),
-    args: parseStringArray(server.args, `mcpServers[${index}].args`),
-    env: parsePairs(server.env ?? [], `mcpServers[${index}].env`),
-    ...(isRecord(server._meta) ? { _meta: server._meta } : {}),
+    name: server.name as string,
+    command: server.command as string,
+    args: [...(server.args as string[])],
+    env: structuredClone(server.env ?? []) as Array<{ name: string; value: string }>,
+    ...extra,
   };
-}
-function parseContent(value: unknown, index: number): AcpContentBlock {
-  const name = `prompt[${index}]`;
-  const block = requireRecord(value, name);
-  switch (block.type) {
-    case 'text':
-      requireString(block.text, `${name}.text`);
-      break;
-    case 'image':
-    case 'audio':
-      requireString(block.data, `${name}.data`);
-      requireString(block.mimeType, `${name}.mimeType`);
-      break;
-    case 'resource': {
-      const resource = requireRecord(block.resource, `${name}.resource`);
-      requireString(resource.uri, `${name}.resource.uri`);
-      const hasText = typeof resource.text === 'string';
-      const hasBlob = typeof resource.blob === 'string';
-      if (hasText === hasBlob) {
-        invalidParams(`${name}.resource must contain exactly one of text or blob`);
-      }
-      break;
-    }
-    case 'resource_link':
-      requireString(block.name, `${name}.name`);
-      requireString(block.uri, `${name}.uri`);
-      break;
-    default:
-      invalidParams(`${name}.type is not supported`);
-  }
-  return structuredClone(block) as AcpContentBlock;
 }
 function promptMessage(blocks: AcpContentBlock[]): ModelMessage {
   const content: ContentPart[] = blocks.map((block) => {
@@ -311,18 +383,18 @@ export {
   filterConfigOptions,
   hasSensitiveFormField,
   inferToolKind,
+  absolutePath,
+  checkParams,
+  httpUrl,
   invalidParams,
   isRecord,
   modelContentToAcp,
   modelPartToAcp,
   normalizeClientCapabilities,
-  parseAbsolutePaths,
-  parseContent,
-  parseMcpServer,
-  parseUrl,
+  paramsMessage,
+  paramsOptions,
   promptMessage,
-  requireAbsolutePath,
-  requireRecord,
-  requireString,
+  schemas,
   supportsBooleanConfig,
+  toMcpServer,
 };

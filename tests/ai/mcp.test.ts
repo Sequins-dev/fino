@@ -1707,3 +1707,93 @@ describe('fino:ai/mcp — streamTransport', () => {
     await served;
   });
 });
+describe('fino:ai/mcp — params validation', () => {
+  async function failure(
+    call: () => Promise<unknown>,
+  ): Promise<{ code: number; message: string; data: unknown }> {
+    try {
+      await call();
+    } catch (error) {
+      return error as { code: number; message: string; data: unknown };
+    }
+    throw new Error('expected an INVALID_PARAMS rejection');
+  }
+  it('server methods reject malformed params with INVALID_PARAMS and their messages', async (t) => {
+    const { INVALID_PARAMS } = await import('fino:jsonrpc');
+    const { memoryTransportPair } = await import('fino:ai/mcp');
+    const server = mcpServer({
+      tools: [tool({ name: 'noop', description: 'noop', parameters: {}, execute: () => 'ok' })],
+      resources: [{ uri: 'memo://one' }],
+      readResource: (uri) => ({ uri, text: 'one' }),
+      prompts: [],
+      getPrompt: () => ({ messages: [] }),
+    });
+    const [clientSide, serverSide] = memoryTransportPair();
+    const serving = server.serve(serverSide);
+    const peer = new JsonRpcPeer(clientSide);
+    const cases: Array<[string, unknown, string]> = [
+      ['tools/call', { arguments: {} }, 'Invalid tools/call params'],
+      ['tools/call', { name: 'noop', arguments: 'nope' }, 'Invalid tools/call params'],
+      ['tools/list', { cursor: 5 }, 'Invalid list cursor'],
+      ['resources/read', {}, 'Invalid resources/read params'],
+      ['resources/subscribe', { uri: 1 }, 'Invalid resources/subscribe params'],
+      ['resources/unsubscribe', {}, 'Invalid resources/unsubscribe params'],
+      ['prompts/get', { name: 'p', arguments: [] }, 'Invalid prompts/get params'],
+    ];
+    for (const [method, params, message] of cases) {
+      const error = await failure(() => peer.call(method, params));
+      t.equal(error.code, INVALID_PARAMS, `${method} code`);
+      t.equal(error.message, message, `${method} message`);
+      t.ok(Array.isArray(error.data), `${method} carries validation issues`);
+    }
+    const listed = (await peer.call('tools/list')) as { tools: Array<{ name: string }> };
+    t.deepEqual(
+      listed.tools.map((entry) => entry.name),
+      ['noop'],
+      'absent list params still default to the first page',
+    );
+    await peer.close();
+    await serving;
+  });
+  it('client roots/list accepts request _meta but nothing else', async (t) => {
+    const { memoryTransportPair } = await import('fino:ai/mcp');
+    const [clientSide, serverSide] = memoryTransportPair();
+    const server = new JsonRpcPeer(serverSide, makeMockMcpService());
+    const client = new MCPClient({ transport: clientSide, roots: [{ uri: 'file:///repo' }] });
+    await client.connect();
+    t.deepEqual(await server.call('roots/list', { _meta: { progressToken: 1 } }), {
+      roots: [{ uri: 'file:///repo' }],
+    });
+    t.equal(
+      (await failure(() => server.call('roots/list', { extra: 1 }))).message,
+      'Invalid roots/list params',
+    );
+    await client.close();
+    await server.close();
+  });
+});
+describe('fino:ai/mcp — null arguments', () => {
+  it('treats null tools/call and prompts/get arguments as none', async (t) => {
+    const { memoryTransportPair } = await import('fino:ai/mcp');
+    const seen: unknown[] = [];
+    const server = mcpServer({
+      tools: [tool({ name: 'noop', description: 'noop', parameters: {}, execute: () => 'ok' })],
+      prompts: [],
+      getPrompt: (_name, args) => {
+        seen.push(args);
+        return { messages: [] };
+      },
+    });
+    const [clientSide, serverSide] = memoryTransportPair();
+    const serving = server.serve(serverSide);
+    const peer = new JsonRpcPeer(clientSide);
+    const called = (await peer.call('tools/call', { name: 'noop', arguments: null })) as {
+      isError?: boolean;
+    };
+    t.notEqual(called.isError, true, 'null tool arguments are accepted');
+    await peer.call('prompts/get', { name: 'p', arguments: null });
+    t.deepEqual(seen, [{}], 'null prompt arguments become {}');
+    await peer.close();
+    await serving;
+  });
+});

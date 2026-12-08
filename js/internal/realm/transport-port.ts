@@ -9,7 +9,7 @@
  *
  * @internal
  */
-import { EventTarget, _markEventTrusted } from '../../globals/eventtarget.ts';
+import { Event as PortEvent, EventTarget, _markEventTrusted } from '../../globals/eventtarget.ts';
 import { MessageEvent, MessagePort } from '../../globals/messaging.ts';
 import { serialize, deserialize } from 'internal:serializer';
 import {
@@ -145,12 +145,19 @@ export abstract class BaseTransportPort extends EventTarget {
   }
   /**
    * Close this port and stop delivery.
+   *
+   * The first call dispatches a `close` event; later calls do not.
    */
   close(): void {
+    const wasClosed = this._closed;
     this.#trace('closed');
     this._closed = true;
     this._started = false;
     this._onClose();
+    // Tell listeners once that the channel is gone. The owning Realm closes its
+    // port when the child exits or is terminated, so this is how users of the
+    // port (such as a JSON-RPC peer) learn the other side is unreachable.
+    if (!wasClosed) this.dispatchEvent(new PortEvent('close'));
   }
   /**
    * Close the port when it leaves a `using` declaration's scope.

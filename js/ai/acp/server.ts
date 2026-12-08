@@ -13,7 +13,8 @@ import {
   JsonRpcPeer,
   JsonRpcService,
 } from 'fino:jsonrpc';
-import type { RequestContext, Transport } from 'fino:jsonrpc';
+import type { JsonRpcHandler, RequestContext, Transport } from 'fino:jsonrpc';
+import type { SchemaBuilder } from 'fino:validate';
 import type { Agent, AgentEvent } from 'fino:ai/agent';
 import { MessageHistory } from 'fino:ai/context';
 import type { ContentPart, Usage } from 'fino:ai/model';
@@ -44,14 +45,11 @@ import {
   isRecord,
   modelPartToAcp,
   normalizeClientCapabilities,
-  parseAbsolutePaths,
-  parseContent,
-  parseMcpServer,
+  paramsOptions,
   promptMessage,
-  requireAbsolutePath,
-  requireRecord,
-  requireString,
+  schemas,
   supportsBooleanConfig,
+  toMcpServer,
 } from 'internal:ai/acp/codec';
 import {
   ACP_AUTH_REQUIRED,
@@ -60,6 +58,7 @@ import {
   type AcpAuthMethod,
   type AcpAvailableCommand,
   type AcpClientCapabilities,
+  type AcpContentBlock,
   type AcpImplementation,
   type AcpMcpServer,
   type AcpMeta,
@@ -179,6 +178,13 @@ export interface AcpServerOptions {
   /** Opaque metadata attached to advertised agent capabilities. */
   capabilityMeta?: Record<string, unknown>;
 }
+/** Validated params shared by session/new, session/load, and session/resume. */
+interface SessionSetupParams {
+  cwd: string;
+  additionalDirectories?: string[] | null;
+  mcpServers?: Record<string, unknown>[];
+  _meta?: AcpMeta;
+}
 interface ActiveSession {
   stored: AcpStoredSession;
   history: MessageHistory;
@@ -287,39 +293,75 @@ export class AcpServer {
   }
   #service(): JsonRpcService {
     const service = new JsonRpcService();
-    service.method('initialize').handle((params, ctx) => this.#initialize(params, ctx));
-    service.method('authenticate').handle((params, ctx) => this.#authenticate(params, ctx));
-    service.method('logout').handle((params, ctx) => this.#logout(params, ctx));
-    service.method('session/new').handle((params, ctx) => this.#newSession(params, ctx));
-    service.method('session/load').handle((params, ctx) => this.#loadSession(params, true, ctx));
-    service.method('session/resume').handle((params, ctx) => this.#loadSession(params, false, ctx));
-    service.method('session/list').handle((params, ctx) => this.#listSessions(params, ctx));
-    service.method('session/delete').handle((params, ctx) => this.#deleteSession(params, ctx));
-    service.method('session/close').handle((params, ctx) => this.#closeSession(params, ctx));
-    service.method('session/set_mode').handle((params, ctx) => this.#setMode(params, ctx));
-    service
-      .method('session/set_config_option')
-      .handle((params, ctx) => this.#setConfigOption(params, ctx));
-    service.method('session/prompt').handle((params, ctx) => this.#prompt(params, ctx));
-    service.method('session/cancel').handle((params, ctx) => this.#cancel(params, ctx));
-    for (const [name, handler] of Object.entries(this.#opts.extensions ?? {})) {
-      service.method(name).handle((params, ctx) => {
+    // Per message: the connection-state gate runs first (ACP orders "not
+    // initialized" and auth_required ahead of argument errors), then the
+    // params schema, then the handler, which keeps only checks that depend on
+    // session state (unknown ids, capabilities).
+    const gates = {
+      initialize: () => {
+        if (this.#initialized)
+          throw new JsonRpcError('ACP connection is already initialized', INVALID_REQUEST);
+      },
+      authenticate: () => {
         this.#assertInitialized();
-        return handler(params, {
-          ...ctx,
-          clientInfo: this.#clientInfo,
-          clientCapabilities: structuredClone(this.#clientCapabilities),
+        if (!this.#opts.authentication)
+          throw new JsonRpcError('Authentication is not configured', INVALID_REQUEST);
+      },
+      authenticated: (ctx: RequestContext) => this.#assertAuthenticated(ctx.signal),
+    };
+    const method = (
+      name: string,
+      schema: SchemaBuilder,
+      handler: JsonRpcHandler,
+      gate: (ctx: RequestContext) => void | Promise<void> = gates.authenticated,
+    ) => service.method(name).guard(gate).params(schema, paramsOptions).handle(handler);
+    method(
+      'initialize',
+      schemas.initialize(),
+      (params, ctx) => this.#initialize(params, ctx),
+      gates.initialize,
+    );
+    method(
+      'authenticate',
+      schemas.authenticate(),
+      (params, ctx) => this.#authenticate(params, ctx),
+      gates.authenticate,
+    );
+    method('logout', schemas.logout(), (_params, ctx) => this.#logout(ctx));
+    method('session/new', schemas.sessionNew(), (params, ctx) => this.#newSession(params, ctx));
+    method('session/load', schemas.sessionLoad(), (params, ctx) =>
+      this.#loadSession(params, true, ctx),
+    );
+    method('session/resume', schemas.sessionLoad(), (params, ctx) =>
+      this.#loadSession(params, false, ctx),
+    );
+    method('session/list', schemas.sessionList(), (params, ctx) => this.#listSessions(params, ctx));
+    method('session/delete', schemas.sessionRef(), (params, ctx) =>
+      this.#deleteSession(params, ctx),
+    );
+    method('session/close', schemas.sessionRef(), (params, ctx) => this.#closeSession(params, ctx));
+    method('session/set_mode', schemas.setMode(), (params, ctx) => this.#setMode(params, ctx));
+    method('session/set_config_option', schemas.setConfigOption(), (params, ctx) =>
+      this.#setConfigOption(params, ctx),
+    );
+    method('session/prompt', schemas.prompt(), (params, ctx) => this.#prompt(params, ctx));
+    method('session/cancel', schemas.sessionRef(), (params, ctx) => this.#cancel(params, ctx));
+    for (const [name, handler] of Object.entries(this.#opts.extensions ?? {})) {
+      service
+        .method(name)
+        .guard(() => this.#assertInitialized())
+        .handle((params, ctx) => {
+          return handler(params, {
+            ...ctx,
+            clientInfo: this.#clientInfo,
+            clientCapabilities: structuredClone(this.#clientCapabilities),
+          });
         });
-      });
     }
     return service;
   }
   #initialize(params: unknown, _ctx: RequestContext): Record<string, unknown> {
-    if (this.#initialized)
-      throw new JsonRpcError('ACP connection is already initialized', INVALID_REQUEST);
-    const value = requireRecord(params, 'initialize params');
-    if (!Number.isInteger(value.protocolVersion))
-      invalidParams('protocolVersion must be an integer');
+    const value = params as Record<string, unknown>;
     this.#clientCapabilities = normalizeClientCapabilities(value.clientCapabilities);
     if (isRecord(value.clientInfo))
       this.#clientInfo = structuredClone(value.clientInfo) as unknown as AcpImplementation;
@@ -359,12 +401,9 @@ export class AcpServer {
     };
   }
   async #authenticate(params: unknown, ctx: RequestContext): Promise<Record<string, never>> {
-    this.#assertInitialized();
-    const authentication = this.#opts.authentication;
-    if (!authentication)
-      throw new JsonRpcError('Authentication is not configured', INVALID_REQUEST);
-    const value = requireRecord(params, 'authenticate params');
-    const methodId = requireString(value.methodId, 'methodId');
+    const authentication = this.#opts.authentication!;
+    const value = params as { methodId: string; _meta?: Record<string, unknown> };
+    const methodId = value.methodId;
     const method = authentication.methods.find((candidate) => candidate.id === methodId);
     if (!method || method.type === 'terminal')
       invalidParams(`Unknown agent authentication method: ${methodId}`);
@@ -377,9 +416,7 @@ export class AcpServer {
     this.#authenticated = true;
     return {};
   }
-  async #logout(params: unknown, ctx: RequestContext): Promise<Record<string, never>> {
-    await this.#assertAuthenticated(ctx.signal);
-    requireRecord(params ?? {}, 'logout params');
+  async #logout(ctx: RequestContext): Promise<Record<string, never>> {
     if (!this.#opts.authentication?.logout)
       throw new JsonRpcError('Logout is not supported', INVALID_REQUEST);
     await this.#opts.authentication.logout({ signal: ctx.signal });
@@ -652,15 +689,10 @@ export class AcpServer {
     );
   }
   async #newSession(params: unknown, ctx: RequestContext): Promise<Record<string, unknown>> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params, 'session/new params');
-    const cwd = requireAbsolutePath(value.cwd, 'cwd');
-    const additionalDirectories = parseAbsolutePaths(
-      value.additionalDirectories,
-      'additionalDirectories',
-    );
-    if (!Array.isArray(value.mcpServers)) invalidParams('mcpServers must be an array');
-    const servers = value.mcpServers.map(parseMcpServer);
+    const value = params as SessionSetupParams & { mcpServers: Record<string, unknown>[] };
+    const cwd = value.cwd;
+    const additionalDirectories = [...(value.additionalDirectories ?? [])];
+    const servers = value.mcpServers.map(toMcpServer);
     const sessionId = crypto.randomUUID();
     const createdAt = Date.now();
     const now = new Date(createdAt).toISOString();
@@ -694,24 +726,13 @@ export class AcpServer {
     replay: boolean,
     ctx: RequestContext,
   ): Promise<Record<string, unknown>> {
-    await this.#assertAuthenticated(ctx.signal);
-    const method = replay ? 'session/load' : 'session/resume';
-    const value = requireRecord(params, `${method} params`);
-    const sessionId = requireString(value.sessionId, 'sessionId');
-    const cwd = requireAbsolutePath(value.cwd, 'cwd');
+    const value = params as SessionSetupParams & { sessionId: string };
+    const { sessionId, cwd } = value;
     const stored = await this.#loadStored(sessionId);
     if (!stored) throw new JsonRpcError(`Unknown session: ${sessionId}`, ACP_RESOURCE_NOT_FOUND);
     if (stored.cwd !== cwd) invalidParams('cwd does not match the stored session');
-    const additionalDirectories = parseAbsolutePaths(
-      value.additionalDirectories,
-      'additionalDirectories',
-    );
-    const servers =
-      value.mcpServers === undefined
-        ? []
-        : Array.isArray(value.mcpServers)
-          ? value.mcpServers.map(parseMcpServer)
-          : invalidParams('mcpServers must be an array');
+    const additionalDirectories = [...(value.additionalDirectories ?? [])];
+    const servers = (value.mcpServers ?? []).map(toMcpServer);
     stored.additionalDirectories = additionalDirectories;
     const record = await this.#activate(stored, servers);
     await this.#persist(record);
@@ -768,20 +789,9 @@ export class AcpServer {
     }
   }
   async #listSessions(params: unknown, ctx: RequestContext): Promise<Record<string, unknown>> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params ?? {}, 'session/list params');
-    const cwd =
-      value.cwd === undefined || value.cwd === null
-        ? undefined
-        : requireAbsolutePath(value.cwd, 'cwd');
-    const cursor =
-      value.cursor === undefined || value.cursor === null
-        ? undefined
-        : requireString(value.cursor, 'cursor');
-    const offset = cursor === undefined ? 0 : Number(cursor);
-    if (!Number.isSafeInteger(offset) || offset < 0 || String(offset) !== (cursor ?? '0')) {
-      invalidParams('Invalid session list cursor');
-    }
+    const value = params as { cwd?: string | null; cursor?: string | null };
+    const cwd = value.cwd ?? undefined;
+    const offset = value.cursor == null ? 0 : Number(value.cursor);
     const sessions = (await listConversationThreads(this.#store))
       .map((thread) => {
         const metadata = acpThreadMetadata(thread.metadata);
@@ -805,9 +815,7 @@ export class AcpServer {
     };
   }
   async #deleteSession(params: unknown, ctx: RequestContext): Promise<Record<string, never>> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params, 'session/delete params');
-    const sessionId = requireString(value.sessionId, 'sessionId');
+    const { sessionId } = params as { sessionId: string };
     if (!(await this.#loadStored(sessionId))) {
       throw new JsonRpcError(`Unknown session: ${sessionId}`, ACP_RESOURCE_NOT_FOUND);
     }
@@ -818,9 +826,7 @@ export class AcpServer {
     return {};
   }
   async #closeSession(params: unknown, ctx: RequestContext): Promise<Record<string, never>> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params, 'session/close params');
-    const sessionId = requireString(value.sessionId, 'sessionId');
+    const { sessionId } = params as { sessionId: string };
     if (!this.#sessions.has(sessionId)) {
       throw new JsonRpcError(`Session is not active: ${sessionId}`, ACP_RESOURCE_NOT_FOUND);
     }
@@ -838,10 +844,8 @@ export class AcpServer {
     };
   }
   async #setMode(params: unknown, ctx: RequestContext): Promise<Record<string, never>> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params, 'session/set_mode params');
-    const record = this.#requireSession(requireString(value.sessionId, 'sessionId'));
-    const modeId = requireString(value.modeId, 'modeId');
+    const { sessionId, modeId } = params as { sessionId: string; modeId: string };
+    const record = this.#requireSession(sessionId);
     if (!record.stored.modes)
       throw new JsonRpcError('Session modes are not configured', INVALID_REQUEST);
     if (!record.stored.modes.availableModes.some((mode) => mode.id === modeId)) {
@@ -857,10 +861,14 @@ export class AcpServer {
     params: unknown,
     ctx: RequestContext,
   ): Promise<{ configOptions: AcpSessionConfigOption[] }> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params, 'session/set_config_option params');
-    const record = this.#requireSession(requireString(value.sessionId, 'sessionId'));
-    const configId = requireString(value.configId, 'configId');
+    const value = params as {
+      sessionId: string;
+      configId: string;
+      type?: string;
+      value: string | boolean;
+    };
+    const record = this.#requireSession(value.sessionId);
+    const configId = value.configId;
     const index = record.stored.configOptions.findIndex((option) => option.id === configId);
     if (index < 0) invalidParams(`Unknown session configuration: ${configId}`);
     const current = record.stored.configOptions[index]!;
@@ -877,7 +885,8 @@ export class AcpServer {
       }
       next = { ...current, currentValue: value.value };
     } else {
-      const selected = requireString(value.value, 'value');
+      if (typeof value.value !== 'string') invalidParams(`${configId} requires a string value`);
+      const selected = value.value;
       const values = current.options.flatMap((option) =>
         'options' in option ? option.options : [option],
       );
@@ -988,11 +997,9 @@ export class AcpServer {
     }
   }
   async #prompt(params: unknown, ctx: RequestContext): Promise<{ stopReason: string }> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params, 'session/prompt params');
-    const record = this.#requireSession(requireString(value.sessionId, 'sessionId'));
-    if (!Array.isArray(value.prompt)) invalidParams('prompt must be an array');
-    const prompt = value.prompt.map(parseContent);
+    const value = params as { sessionId: string; prompt: AcpContentBlock[] };
+    const record = this.#requireSession(value.sessionId);
+    const prompt = structuredClone(value.prompt);
     if (record.activeController)
       throw new JsonRpcError('Session already has an active prompt', INVALID_REQUEST);
     const controller = new AbortController();
@@ -1060,9 +1067,7 @@ export class AcpServer {
     }
   }
   async #cancel(params: unknown, ctx: RequestContext): Promise<void> {
-    await this.#assertAuthenticated(ctx.signal);
-    const value = requireRecord(params, 'session/cancel params');
-    const sessionId = requireString(value.sessionId, 'sessionId');
+    const { sessionId } = params as { sessionId: string };
     this.#sessions.get(sessionId)?.activeController?.abort(abortError('ACP prompt cancelled'));
   }
   async #closeActive(sessionId: string): Promise<void> {

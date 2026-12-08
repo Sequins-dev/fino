@@ -19,10 +19,16 @@
  * ## Protocol model
  *
  * Transports are intentionally small: a transport only sends JSON-RPC strings,
- * receives JSON-RPC strings, and closes. The bundled transports cover stdio
- * server processes and HTTP/SSE endpoints; applications can provide custom
- * transports for embedded servers, test peers, or nonstandard deployment
- * environments.
+ * receives JSON-RPC strings, and closes. MCP shares the generic carriers in
+ * `fino:jsonrpc/transport` (stdio and stream framing, legacy HTTP+SSE,
+ * MessagePort/Realm/WebSocket messages, in-memory pairs) and re-exports them
+ * here; only `httpTransport()` is MCP-specific, binding the generic HTTP
+ * transport to the Streamable HTTP session and version headers. Applications
+ * can provide custom transports for nonstandard deployment environments.
+ *
+ * Request params are validated with `fino:validate` schemas through
+ * `JsonRpcService`, so malformed params fail with `INVALID_PARAMS` (-32602)
+ * and a method-specific message before any handler runs.
  *
  * The server API is endpoint-first. Mount `server.httpHandler()` in an
  * application router when you need auth, CORS, logging, sessions, or other
@@ -63,24 +69,21 @@ import {
   JsonRpcPeer,
   JsonRpcError,
   JsonRpcService,
-  JsonRpcServer,
   INTERNAL_ERROR,
   INVALID_PARAMS,
   INVALID_REQUEST,
   PARSE_ERROR,
+  listenHttp,
 } from 'fino:jsonrpc';
 import type { ListenOptions, ServerHandle, Transport } from 'fino:jsonrpc';
+import { httpTransport as jsonRpcHttpTransport } from 'fino:jsonrpc/transport';
+import type { DisposableTransport } from 'fino:jsonrpc/transport';
 import type { ContentPart, ModelMessage } from 'fino:ai/model';
 import { Tool } from 'fino:ai/tool';
 import type { ToolRunContext } from 'fino:ai/tool';
 import type { Task } from 'fino:task';
-import { Process } from 'fino:process';
-import { HttpClient } from 'fino:net/http/client';
-import { parseEventStream } from 'fino:net/http/eventstream';
-import { serveHttp } from 'fino:net/http/server';
-import type { ServeServer } from 'fino:net/http/server';
+import { v } from 'fino:validate';
 import { Channel } from 'internal:stream';
-import { readLines } from 'internal:stream/text';
 import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 const MCP_PROTOCOL_VERSION = '2025-06-18';
@@ -92,175 +95,43 @@ const CLIENT_INFO = {
  * Re-export of the JSON-RPC `Transport` interface from `fino:jsonrpc`.
  *
  * An MCP transport only sends JSON-RPC strings, yields received strings, and
- * closes. `stdioTransport()` and `httpTransport()` are the bundled
- * implementations; supply a custom object with the same three members for
- * in-memory peers, embedded servers, or tests.
+ * closes. `stdioTransport()`, `streamTransport()`, `httpTransport()`,
+ * `sseTransport()`, `messageTransport()`, and `memoryTransportPair()` are
+ * the bundled implementations (all but `httpTransport()` come from
+ * `fino:jsonrpc/transport`); supply a custom object with the same three
+ * members for embedded servers or nonstandard deployments.
  */
 export type { Transport };
 // ---------------------------------------------------------------------------
-// stdioTransport
+// Transports — generic carriers from fino:jsonrpc/transport
+// ---------------------------------------------------------------------------
+// MCP's stdio framing (newline-delimited JSON) and the legacy HTTP+SSE
+// endpoint-event pattern are generic JSON-RPC carriers, so they live in
+// `fino:jsonrpc/transport` and are re-exported here for compatibility. Only
+// Streamable HTTP's MCP header names stay in this module.
+export {
+  memoryTransportPair,
+  messageTransport,
+  sseTransport,
+  stdioTransport,
+  streamTransport,
+} from 'fino:jsonrpc/transport';
+export type {
+  DisposableTransport,
+  MessageEndpoint,
+  MessageTransportOptions,
+  SseHttpRequest,
+  SseHttpResponse,
+  SseTransportOptions,
+  StdioTransportOptions,
+  StreamTransportOptions,
+  TransportByteSink,
+} from 'fino:jsonrpc/transport';
+// ---------------------------------------------------------------------------
+// httpTransport — MCP Streamable HTTP binding
 // ---------------------------------------------------------------------------
 /**
- * Options for launching an MCP server over stdio.
- *
- * The command is spawned as a child process and JSON-RPC messages travel as
- * newline-delimited JSON over its stdin/stdout, matching the MCP stdio
- * transport convention.
- *
- * ```ts no_run
- * import { stdioTransport } from 'fino:ai/mcp';
- *
- * const transport = stdioTransport({
- *   command: 'mcp-filesystem',
- *   args: ['--root', '/srv/data'],
- *   env: { LOG_LEVEL: 'warn' },
- *   cwd: '/srv',
- * });
- * ```
- */
-export interface StdioTransportOptions {
-  /**
-   * Executable to spawn.
-   */
-  command: string;
-  /**
-   * Arguments passed to the executable.
-   */
-  args?: string[];
-  /**
-   * Environment variables for the child process.
-   */
-  env?: Record<string, string>;
-  /**
-   * Working directory for the child process.
-   */
-  cwd?: string;
-}
-async function* splitLines(source: AsyncIterable<Uint8Array>): AsyncIterable<string> {
-  for await (const line of readLines(source, { fatal: true })) {
-    const trimmed = line.trim();
-    if (trimmed) yield trimmed;
-  }
-}
-/**
- * Create a stdio transport for an MCP server process.
- *
- * The process is spawned immediately. Each `send()` writes one
- * newline-terminated JSON-RPC message to the child's stdin, and `receive()`
- * yields non-empty lines from its stdout. `close()` closes the child's stdin —
- * the conventional shutdown signal for stdio MCP servers, which are expected
- * to exit once their input ends.
- *
- * ```ts no_run
- * import { MCPClient, stdioTransport } from 'fino:ai/mcp';
- *
- * const client = new MCPClient({
- *   transport: stdioTransport({
- *     command: 'npx',
- *     args: ['-y', '@modelcontextprotocol/server-filesystem', '/srv/data'],
- *   }),
- * });
- * await client.connect();
- * const tools = await client.listTools();
- * ```
- */
-export function stdioTransport(opts: StdioTransportOptions): Transport {
-  const proc = new Process(opts.command, opts.args ?? [], {
-    ...(opts.env ? { env: opts.env } : {}),
-    ...(opts.cwd ? { cwd: opts.cwd } : {}),
-  });
-  return streamTransport({ input: proc.stdout, output: proc.stdin });
-}
-// ---------------------------------------------------------------------------
-// streamTransport
-// ---------------------------------------------------------------------------
-/**
- * Byte sink accepted by `streamTransport()`. `FdWriter`, a child process's
- * `stdin`, and other buffered writers satisfy it.
- */
-export interface TransportByteSink {
-  /** Write one chunk; may buffer until `flush()`. */
-  write(bytes: Uint8Array): unknown;
-  /** Flush buffered bytes, when the sink buffers. */
-  flush?(): unknown;
-  /** Close the sink, ending the peer's input. */
-  close?(): unknown;
-}
-/**
- * Options for `streamTransport()`.
- *
- * ```ts no_run
- * import { stdin, stdout } from 'fino:process';
- * const opts = { input: stdin(), output: stdout() };
- * ```
- */
-export interface StreamTransportOptions {
-  /** Bytes from the peer: newline-delimited UTF-8 JSON-RPC messages. */
-  input: AsyncIterable<Uint8Array> & { close?(): unknown };
-  /** Where outgoing messages are written. */
-  output: TransportByteSink;
-  /**
-   * Which side `close()` shuts. `'output'` (the default) ends the peer's
-   * input — the stdio shutdown signal for a child server. `'input'` stops
-   * reading and leaves the output open, for a process serving over its own
-   * `stdout()`, which it does not own.
-   */
-  close?: 'output' | 'input';
-}
-/**
- * The MCP stdio framing — newline-delimited JSON-RPC — over any byte stream
- * pair. `stdioTransport()` is this over a child process's pipes; a server
- * started by an MCP client uses it over its own `stdin()` and `stdout()`.
- *
- * Each `send()` writes one newline-terminated message and flushes it. Sends
- * are serialized, so concurrent responses never interleave on the wire even
- * when the sink writes asynchronously, and a failed write rejects only its
- * own `send()`. `receive()` yields each non-empty input line, joining lines
- * split across chunks; invalid UTF-8 ends it with an error rather than being
- * replaced. `close()` waits for pending sends, then shuts the side chosen by
- * `opts.close`.
- *
- * ```ts no_run
- * import { mcpServer, streamTransport } from 'fino:ai/mcp';
- * import { stdin, stdout } from 'fino:process';
- *
- * await mcpServer({ name: 'local-tools', tools }).serve(
- *   streamTransport({ input: stdin(), output: stdout() }),
- * );
- * ```
- */
-export function streamTransport(opts: StreamTransportOptions): Transport {
-  const enc = new TextEncoder();
-  let pending: Promise<unknown> = Promise.resolve();
-  const enqueue = (work: () => Promise<void>): Promise<void> => {
-    const next = pending.then(work);
-    // A failed write rejects its own send() without blocking later ones.
-    pending = next.catch(() => {});
-    return next;
-  };
-  return {
-    send(message: string): Promise<void> {
-      return enqueue(async () => {
-        await opts.output.write(enc.encode(message + '\n'));
-        await opts.output.flush?.();
-      });
-    },
-    receive(): AsyncIterable<string> {
-      return splitLines(opts.input);
-    },
-    close(): Promise<void> {
-      return enqueue(async () => {
-        if (opts.close === 'input') await opts.input.close?.();
-        else await opts.output.close?.();
-      });
-    },
-  };
-}
-// ---------------------------------------------------------------------------
-// httpTransport
-// ---------------------------------------------------------------------------
-/**
- * Options for connecting to an MCP server over HTTP.
+ * Options for connecting to an MCP server over Streamable HTTP.
  *
  * ```ts no_run
  * import { httpTransport } from 'fino:ai/mcp';
@@ -289,30 +160,18 @@ export interface HttpTransportOptions {
    */
   sseChannel?: boolean;
 }
-async function drainSse(
-  body: AsyncIterable<Uint8Array>,
-  ch: Channel<string>,
-  onEventId?: (id: string) => void,
-): Promise<void> {
-  try {
-    for await (const event of parseEventStream(body)) {
-      if (event.id) onEventId?.(event.id);
-      if (event.data && event.data !== '[DONE]') await ch.writer.write(event.data);
-    }
-  } catch {}
-}
 /**
  * Create a Streamable HTTP transport for an MCP server.
  *
- * Every outgoing message is POSTed to the endpoint with the MCP protocol
- * version header. When a response carries an `Mcp-Session-Id` header the
- * transport pins that session id on all subsequent requests and, if
- * `sseChannel` is set, opens a GET `text/event-stream` channel for
- * server-initiated messages. Servers may answer a POST with either a JSON body
- * or an SSE stream; both are folded into the single `receive()` iterable.
+ * This binds the generic `httpTransport()` from `fino:jsonrpc/transport` to
+ * MCP's header names: every request carries `MCP-Protocol-Version`, and the
+ * `Mcp-Session-Id` a server issues is pinned on all later requests. With
+ * `sseChannel`, a GET `text/event-stream` channel delivers server-initiated
+ * messages. Servers may answer a POST with a JSON body or an SSE stream; both
+ * are folded into the single `receive()` iterable.
  *
- * Throws `JsonRpcError` from `send()` when the endpoint responds with a
- * non-2xx status.
+ * `send()` rejects with `JsonRpcError` when the endpoint responds with a
+ * non-2xx status. `close()` ends `receive()` and releases the HTTP client.
  *
  * ```ts no_run
  * import { MCPClient, httpTransport } from 'fino:ai/mcp';
@@ -327,202 +186,13 @@ async function drainSse(
  * await client.connect();
  * ```
  */
-export function httpTransport(opts: HttpTransportOptions): Transport {
-  const ch = new Channel<string>();
-  const client = new HttpClient({ baseUrl: opts.url });
-  const extraHeaders = opts.headers ?? {};
-  let sessionId: string | undefined;
-  let lastEventId: string | undefined;
-  let sseStarted = false;
-  const openSse = (): void => {
-    if (!opts.sseChannel || sseStarted || !sessionId) return;
-    sseStarted = true;
-    void (async () => {
-      try {
-        const res = await client.request('', {
-          method: 'GET',
-          headers: {
-            accept: 'text/event-stream',
-            'mcp-session-id': sessionId!,
-            'mcp-protocol-version': MCP_PROTOCOL_VERSION,
-            ...(lastEventId ? { 'last-event-id': lastEventId } : {}),
-            ...extraHeaders,
-          },
-        });
-        if (res.status === 200 && res.body) {
-          await drainSse(res.body, ch, (id) => {
-            lastEventId = id;
-          });
-        }
-      } catch {
-      } finally {
-        sseStarted = false;
-      }
-    })();
-  };
-  return {
-    async send(message: string): Promise<void> {
-      const res = await client.request('', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          'mcp-protocol-version': MCP_PROTOCOL_VERSION,
-          ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
-          ...extraHeaders,
-        },
-        body: message,
-      });
-      if (res.status < 200 || res.status >= 300) {
-        throw new JsonRpcError(`HTTP ${res.status}`, INTERNAL_ERROR);
-      }
-      const nextSessionId = res.headers.get('mcp-session-id');
-      if (nextSessionId) {
-        sessionId = nextSessionId;
-        openSse();
-      }
-      const contentType = (res.headers.get('content-type') ?? '').split(';')[0]!.trim();
-      if (contentType === 'text/event-stream' && res.body) {
-        // Server chose to stream the response as SSE — drain asynchronously
-        void drainSse(res.body, ch, (id) => {
-          lastEventId = id;
-        });
-      } else {
-        const text = await res.text();
-        if (text.trim()) await ch.writer.write(text.trim());
-      }
-    },
-    receive(): AsyncIterable<string> {
-      return ch.reader;
-    },
-    close(): void {
-      void ch.writer.close();
-    },
-  };
-}
-
-// ---------------------------------------------------------------------------
-// sseTransport (legacy MCP HTTP+SSE)
-// ---------------------------------------------------------------------------
-/** Minimal HTTP response consumed by the injectable legacy SSE request effect. */
-export interface SseHttpResponse {
-  /** HTTP status code. */
-  status: number;
-  /** Streaming response body, when present. */
-  body: AsyncIterable<Uint8Array> | null;
-}
-/** Injectable HTTP effect used by the legacy SSE transport. */
-export type SseHttpRequest = (
-  url: string,
-  init: {
-    method: 'GET' | 'POST';
-    headers: Record<string, string>;
-    body?: string;
-  },
-) => Promise<SseHttpResponse>;
-/** Options for the deprecated MCP HTTP+SSE transport used by ACP v1. */
-export interface SseTransportOptions {
-  /** URL whose GET response is the MCP event stream. */
-  url: string;
-  /** Extra headers sent with the event-stream GET and message POSTs. */
-  headers?: Record<string, string>;
-  /** Injectable HTTP request effect for simulation and custom networking policy. */
-  request?: SseHttpRequest;
-  /** Cleanup paired with an injected `request` effect. */
-  close?(): void | Promise<void>;
-}
-
-/**
- * Create the legacy MCP HTTP+SSE client transport.
- *
- * The transport opens `opts.url` as an event stream, waits for its required
- * `endpoint` event, POSTs outgoing JSON-RPC messages to that endpoint, and
- * yields `message` event payloads to `MCPClient`. ACP v1 still negotiates this
- * transport even though newer MCP revisions deprecate it in favor of
- * Streamable HTTP.
- */
-export function sseTransport(opts: SseTransportOptions): Transport {
-  const ch = new Channel<string>();
-  const headers = opts.headers ?? {};
-  const httpClient = opts.request ? null : new HttpClient();
-  const request: SseHttpRequest = opts.request ?? ((url, init) => httpClient!.request(url, init));
-  let endpointResolve!: (endpoint: string) => void;
-  let endpointReject!: (error: unknown) => void;
-  let endpointSettled = false;
-  let closed = false;
-  let body: (AsyncIterable<Uint8Array> & { close?(): Promise<void> | void }) | null = null;
-  const endpoint = new Promise<string>((resolve, reject) => {
-    endpointResolve = resolve;
-    endpointReject = reject;
+export function httpTransport(opts: HttpTransportOptions): DisposableTransport {
+  return jsonRpcHttpTransport({
+    url: opts.url,
+    headers: { 'mcp-protocol-version': MCP_PROTOCOL_VERSION, ...opts.headers },
+    sessionHeader: 'mcp-session-id',
+    ...(opts.sseChannel ? { eventStream: true } : {}),
   });
-  void endpoint.catch(() => {});
-  void (async () => {
-    try {
-      const response = await request(opts.url, {
-        method: 'GET',
-        headers: {
-          accept: 'text/event-stream',
-          ...headers,
-        },
-      });
-      if (response.status < 200 || response.status >= 300 || !response.body) {
-        throw new JsonRpcError(`SSE HTTP ${response.status}`, INTERNAL_ERROR);
-      }
-      body = response.body as typeof body;
-      for await (const event of parseEventStream(response.body)) {
-        if (closed) break;
-        if (event.type === 'endpoint') {
-          if (!endpointSettled) {
-            endpointSettled = true;
-            endpointResolve(new URL(event.data, opts.url).toString());
-          }
-        } else if (event.type === 'message' && event.data) {
-          await ch.writer.write(event.data);
-        }
-      }
-      if (!closed && !endpointSettled) {
-        throw new JsonRpcError('MCP SSE stream closed before endpoint event', INTERNAL_ERROR);
-      }
-    } catch (error) {
-      if (!endpointSettled) {
-        endpointSettled = true;
-        endpointReject(error);
-      }
-    } finally {
-      await ch.writer.close();
-    }
-  })();
-  return {
-    async send(message: string): Promise<void> {
-      if (closed) throw new JsonRpcError('MCP SSE transport is closed', INTERNAL_ERROR);
-      const messageUrl = await endpoint;
-      const response = await request(messageUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...headers,
-        },
-        body: message,
-      });
-      if (response.status < 200 || response.status >= 300) {
-        throw new JsonRpcError(`SSE message HTTP ${response.status}`, INTERNAL_ERROR);
-      }
-    },
-    receive(): AsyncIterable<string> {
-      return ch.reader;
-    },
-    async close(): Promise<void> {
-      if (closed) return;
-      closed = true;
-      if (!endpointSettled) {
-        endpointSettled = true;
-        endpointReject(new JsonRpcError('MCP SSE transport is closed', INTERNAL_ERROR));
-      }
-      await body?.close?.();
-      await ch.writer.close();
-      await Promise.all([httpClient?.close(), opts.close?.()]);
-    },
-  };
 }
 // ---------------------------------------------------------------------------
 // MCPClient
@@ -1317,13 +987,36 @@ function pageResult<T, K extends string>(
     nextCursor?: string;
   };
 }
-function parseListParams(params: unknown): McpListParams {
-  if (params === undefined) return {};
-  if (!isRecord(params)) throw new JsonRpcError('Invalid list params', INVALID_PARAMS);
-  if (params.cursor !== undefined && typeof params.cursor !== 'string') {
-    throw new JsonRpcError('Invalid list cursor', INVALID_PARAMS);
-  }
-  return params.cursor !== undefined ? { cursor: params.cursor } : {};
+// Param schemas for MCP methods. Objects keep unknown members (such as
+// `_meta`) so spec extensions pass through; absent list params default to {}.
+const listParams = [
+  v.object({ cursor: v.string().optional() }).default({}),
+  {
+    message: (issues: Array<{ path: string }>) =>
+      issues[0]?.path === 'cursor' ? 'Invalid list cursor' : 'Invalid list params',
+  },
+] as const;
+const toolCallParams = v.object({
+  name: v.string(),
+  // Absent or null arguments mean none; other non-objects are rejected.
+  arguments: v.object({}).nullable().optional(),
+});
+const uriParams = v.object({ uri: v.string() });
+const promptGetParams = v.object({
+  name: v.string(),
+  // Absent or null arguments mean none; other non-objects are rejected.
+  arguments: v.object({}).nullable().optional(),
+});
+// roots/list takes no params beyond the optional `_meta` every request allows.
+const rootsListParams = v
+  .object({ _meta: v.object({}).optional() })
+  .additionalProperties(false)
+  .default({});
+const samplingParams = v.object({ messages: v.array(v.any()) });
+const elicitationParams = v.object({ message: v.string() });
+function listParamsOf(params: unknown): McpListParams {
+  const cursor = (params as { cursor?: string }).cursor;
+  return cursor !== undefined ? { cursor } : {};
 }
 function ssePayload(event: SseEvent): Uint8Array {
   return new TextEncoder().encode(`id: ${event.id}\nevent: message\ndata: ${event.data}\n\n`);
@@ -1419,12 +1112,12 @@ export class MCPServer {
       .method('notifications/initialized')
       .handle(() => undefined)
       .method('tools/list')
-      .handle(async (params) => this.#toolsListResult(parseListParams(params)))
+      .params(...listParams)
+      .handle(async (params) => this.#toolsListResult(listParamsOf(params)))
       .method('tools/call')
-      .handle(async (params, ctx) => {
-        if (!isRecord(params) || typeof params.name !== 'string') {
-          throw new JsonRpcError('Invalid tools/call params', INVALID_PARAMS);
-        }
+      .params(toolCallParams, { message: 'Invalid tools/call params' })
+      .handle(async (raw, ctx) => {
+        const params = raw as { name: string; arguments?: Record<string, unknown> | null };
         const selected = this.#tools.find((tool) => tool.name === params.name);
         if (!selected) throw new JsonRpcError(`Unknown tool: ${params.name}`, INVALID_PARAMS);
         const toolCtx: ToolRunContext = {
@@ -1445,14 +1138,15 @@ export class MCPServer {
         };
       })
       .method('resources/list')
-      .handle(async (params) => this.#resourcesListResult(parseListParams(params)))
+      .params(...listParams)
+      .handle(async (params) => this.#resourcesListResult(listParamsOf(params)))
       .method('resources/templates/list')
-      .handle(async (params) => this.#resourceTemplatesListResult(parseListParams(params)))
+      .params(...listParams)
+      .handle(async (params) => this.#resourceTemplatesListResult(listParamsOf(params)))
       .method('resources/read')
-      .handle(async (params, ctx) => {
-        if (!isRecord(params) || typeof params.uri !== 'string') {
-          throw new JsonRpcError('Invalid resources/read params', INVALID_PARAMS);
-        }
+      .params(uriParams, { message: 'Invalid resources/read params' })
+      .handle(async (raw, ctx) => {
+        const params = raw as { uri: string };
         if (!this.#readResource)
           throw new JsonRpcError(`Unknown resource: ${params.uri}`, INVALID_PARAMS);
         const content = await this.#readResource(params.uri, {
@@ -1462,10 +1156,9 @@ export class MCPServer {
         return { contents: normalizeResourceContent(params.uri, content) };
       })
       .method('resources/subscribe')
-      .handle((params, ctx) => {
-        if (!isRecord(params) || typeof params.uri !== 'string') {
-          throw new JsonRpcError('Invalid resources/subscribe params', INVALID_PARAMS);
-        }
+      .params(uriParams, { message: 'Invalid resources/subscribe params' })
+      .handle((raw, ctx) => {
+        const params = raw as { uri: string };
         const record =
           this.#recordBySignal.get(ctx.connectionSignal ?? ctx.signal) ??
           (this.#peers.size === 1 ? [...this.#peers][0] : undefined);
@@ -1473,10 +1166,9 @@ export class MCPServer {
         return {};
       })
       .method('resources/unsubscribe')
-      .handle((params, ctx) => {
-        if (!isRecord(params) || typeof params.uri !== 'string') {
-          throw new JsonRpcError('Invalid resources/unsubscribe params', INVALID_PARAMS);
-        }
+      .params(uriParams, { message: 'Invalid resources/unsubscribe params' })
+      .handle((raw, ctx) => {
+        const params = raw as { uri: string };
         const record =
           this.#recordBySignal.get(ctx.connectionSignal ?? ctx.signal) ??
           (this.#peers.size === 1 ? [...this.#peers][0] : undefined);
@@ -1484,15 +1176,15 @@ export class MCPServer {
         return {};
       })
       .method('prompts/list')
-      .handle(async (params) => this.#promptsListResult(parseListParams(params)))
+      .params(...listParams)
+      .handle(async (params) => this.#promptsListResult(listParamsOf(params)))
       .method('prompts/get')
-      .handle(async (params, ctx) => {
-        if (!isRecord(params) || typeof params.name !== 'string') {
-          throw new JsonRpcError('Invalid prompts/get params', INVALID_PARAMS);
-        }
+      .params(promptGetParams, { message: 'Invalid prompts/get params' })
+      .handle(async (raw, ctx) => {
+        const params = raw as { name: string; arguments?: Record<string, unknown> | null };
         if (!this.#getPrompt)
           throw new JsonRpcError(`Unknown prompt: ${params.name}`, INVALID_PARAMS);
-        return this.#getPrompt(params.name, isRecord(params.arguments) ? params.arguments : {}, {
+        return this.#getPrompt(params.name, params.arguments ?? {}, {
           signal: ctx.signal,
           sessionId: this.#sessionBySignal.get(ctx.connectionSignal ?? ctx.signal),
         });
@@ -1805,7 +1497,7 @@ export class MCPServer {
    * same peer.
    *
    * ```ts no_run
-   * const [clientSide, serverSide] = inMemoryTransportPair();
+   * const [clientSide, serverSide] = memoryTransportPair();
    * void server.serve(serverSide);
    *
    * const client = new MCPClient({ transport: clientSide });
@@ -1887,28 +1579,7 @@ export class MCPServer {
    * ```
    */
   listen(opts: ListenOptions): ServerHandle {
-    const path = opts.path ?? '/';
-    const handler = this.httpHandler();
-    const inner: ServeServer = serveHttp(
-      {
-        port: opts.port,
-        ...(opts.host ? { hostname: opts.host } : {}),
-      },
-      async (request) => {
-        const url = new URL(request.url);
-        if (url.pathname !== path) return new Response('Not found', { status: 404 });
-        return handler(request);
-      },
-    );
-    return {
-      get port() {
-        return inner.port;
-      },
-      close: () => inner.close(),
-      get ready() {
-        return inner.ready;
-      },
-    };
+    return listenHttp(this.httpHandler(), opts);
   }
 }
 /**
@@ -2042,25 +1713,20 @@ export class MCPClient {
     this.#opts = opts;
     const service = new JsonRpcService()
       .method('roots/list')
-      .handle(async (params) => {
-        if (params !== undefined)
-          throw new JsonRpcError('Invalid roots/list params', INVALID_PARAMS);
+      .params(rootsListParams, { message: 'Invalid roots/list params' })
+      .handle(async () => {
         const roots = typeof opts.roots === 'function' ? await opts.roots() : opts.roots;
         return { roots: roots ?? [] };
       })
       .method('sampling/createMessage')
+      .params(samplingParams, { message: 'Invalid sampling params' })
       .handle(async (params) => {
-        if (!isRecord(params) || !Array.isArray(params.messages)) {
-          throw new JsonRpcError('Invalid sampling params', INVALID_PARAMS);
-        }
         if (!opts.sampling) throw new JsonRpcError('Sampling is not configured', INVALID_REQUEST);
         return await opts.sampling(params as McpSamplingRequest);
       })
       .method('elicitation/create')
+      .params(elicitationParams, { message: 'Invalid elicitation params' })
       .handle(async (params) => {
-        if (!isRecord(params) || typeof params.message !== 'string') {
-          throw new JsonRpcError('Invalid elicitation params', INVALID_PARAMS);
-        }
         if (!opts.elicitation)
           throw new JsonRpcError('Elicitation is not configured', INVALID_REQUEST);
         return await opts.elicitation(params as McpElicitationRequest);
@@ -2081,11 +1747,9 @@ export class MCPClient {
         await opts.onPromptsChanged?.();
       })
       .method('notifications/resources/updated')
+      .params(uriParams, { message: 'Invalid resource update params' })
       .handle(async (params) => {
-        if (!isRecord(params) || typeof params.uri !== 'string') {
-          throw new JsonRpcError('Invalid resource update params', INVALID_PARAMS);
-        }
-        await opts.onResourceUpdated?.(params.uri);
+        await opts.onResourceUpdated?.((params as { uri: string }).uri);
       });
     this.#peer = new JsonRpcPeer(opts.transport, service);
   }
