@@ -83,7 +83,7 @@ serveHttp({ port: 8080, allowH2cUpgrade: true }, async () => new Response('ok'))
 
 ### HTTP/2 in the client
 
-`HttpClient` from `fino:net/http/client` requests HTTP/2 when `protocols` includes `'h2'`. The underlying `fetch()` also negotiates HTTP/2 when the server offers it over TLS:
+`HttpClient` from `fino:net/http/client` negotiates HTTP/2 by default: HTTPS connections offer `h2, http/1.1` through TLS ALPN and use whichever the server selects, and cleartext connections stay on HTTP/1.1 (`Upgrade: h2c` is deliberately not used because RFC 9113 §3.1 deprecates it). An explicit `protocols` list pins behavior instead; `['h2']` requires HTTP/2 and `['http/1.1']` never offers it. The underlying `fetch()` negotiates the same way:
 
 ```ts
 import { HttpClient } from 'fino:net/http/client';
@@ -136,7 +136,7 @@ serve({
 
 ### Client HTTP/3
 
-Use `HttpClient` with `protocols: ['h3']` or create an explicit H3 session:
+A default `HttpClient` (no `protocols`) does not follow `Alt-Svc` to HTTP/3. To speak HTTP/3, use `protocols: ['h3']` or create an explicit H3 session:
 
 ```ts
 import { HttpClient } from 'fino:net/http/client';

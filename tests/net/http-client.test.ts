@@ -5,6 +5,8 @@ import { describe, it } from 'fino:test/test';
 import { serve, serveHttp } from 'fino:net/http/server';
 import type { AcceptedHttpRequest } from 'fino:net/http/server';
 import { Response as HttpResponse } from '../../js/net/http/index.ts';
+// The builtin wire Response: an h2 server only accepts the runtime's own class.
+import { Response as WireResponse } from 'internal:net/http/wire';
 import { HttpClient } from 'fino:net/http/client';
 import { topic } from 'fino:context/topic';
 import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
@@ -98,7 +100,7 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       t.equal(res.status, 201);
       t.equal(res.headers.get('x-test'), 'client');
       t.equal(res.protocol, 'http/1.1');
-      t.equal(res.session.protocol, 'http/1.1');
+      t.equal(res.session.protocol, 'auto', 'unconfigured clients negotiate');
       t.equal(res.request.method, 'POST');
       t.equal(res.request.url, `http://127.0.0.1:${server.port}/users`);
       t.ok(res.connection, 'connection info is present');
@@ -737,6 +739,8 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
         protocols: ['h2', 'http/1.1'],
         tls: { rejectUnauthorized: false },
       });
+      // Default (negotiating) clients do not follow Alt-Svc to h3 either.
+      const negotiating = new HttpClient({ baseUrl: origin, tls: { rejectUnauthorized: false } });
       try {
         const first = await client.request('/one');
         t.equal(await first.text(), 'tls:1');
@@ -744,9 +748,14 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
         const second = await client.request('/two');
         t.equal(second.protocol, 'http/1.1');
         t.equal(await second.text(), 'tls:2', 'HttpClient slot ignores the Alt-Svc upgrade');
+        const third = await negotiating.request('/three');
+        t.equal(third.session.protocol, 'auto');
+        t.equal(third.protocol, 'http/1.1', 'negotiating slot ignores the Alt-Svc upgrade');
+        t.equal(await third.text(), 'tls:3');
         t.equal(h3Requests, 0);
       } finally {
         await client.close();
+        await negotiating.close();
         await _resetFetchH3Pool();
         await _resetFetchAltSvc();
         await _resetFetchH2Pool();
@@ -969,6 +978,141 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+});
+describe('HttpClient default protocol negotiation', { exclusive: true }, () => {
+  it(
+    'offers h2 through ALPN by default and multiplexes once the server selects it',
+    { skip: skipH2 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      const server = serveHttp(
+        { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } },
+        async () => new WireResponse('ok'),
+      );
+      const client = new HttpClient({
+        baseUrl: `https://127.0.0.1:${server.port}`,
+        maxConcurrentStreams: 8,
+        tls: { rejectUnauthorized: false },
+      });
+      try {
+        const session = await client.session(`https://127.0.0.1:${server.port}`);
+        t.equal(session.protocol, 'auto', 'unconfigured clients negotiate');
+        t.equal(session.capacity.limit, 1, 'an unproven slot admits one request');
+        const res = await client.request('/');
+        t.equal(res.session, session, 'request() shares the negotiating session');
+        t.equal(res.protocol, 'h2', 'server selected h2 from the ALPN offer');
+        t.equal(res.connection?.alpnProtocol, 'h2');
+        t.equal(res.connection?.transport, 'tls');
+        t.equal(
+          session.currentConnection?.protocol,
+          'h2',
+          'session reports the negotiated protocol',
+        );
+        t.equal(await res.text(), 'ok');
+        t.equal(session.capacity.limit, 8, 'negotiated h2 slot multiplexes');
+      } finally {
+        await client.close();
+        await server.close();
+        await _resetFetchH2Pool();
+      }
+    },
+  );
+  it('stays on HTTP/1.1 when the TLS server does not select h2', { skip: skipH2 }, async (t) => {
+    await _resetFetchH2Pool();
+    const server = serveHttp(
+      { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] } },
+      async () => new WireResponse('h1'),
+    );
+    const client = new HttpClient({
+      baseUrl: `https://127.0.0.1:${server.port}`,
+      maxConcurrentStreams: 8,
+      tls: { rejectUnauthorized: false },
+    });
+    try {
+      const res = await client.request('/');
+      t.equal(res.protocol, 'http/1.1');
+      t.equal(res.session.protocol, 'auto');
+      t.equal(res.connection?.alpnProtocol, 'http/1.1');
+      t.equal(res.session.currentConnection?.protocol, 'http/1.1');
+      t.equal(await res.text(), 'h1');
+      t.equal(res.session.capacity.limit, 1, 'an HTTP/1.1 slot keeps one request at a time');
+    } finally {
+      await client.close();
+      await server.close();
+      await _resetFetchH2Pool();
+    }
+  });
+  it(
+    'explicit http/1.1 still pins HTTP/1.1 against an h2-capable server',
+    { skip: skipH2 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      const server = serveHttp(
+        { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } },
+        async () => new WireResponse('pinned'),
+      );
+      const client = new HttpClient({
+        baseUrl: `https://127.0.0.1:${server.port}`,
+        protocols: ['http/1.1'],
+        tls: { rejectUnauthorized: false },
+      });
+      try {
+        const res = await client.request('/');
+        t.equal(res.session.protocol, 'http/1.1');
+        t.equal(res.protocol, 'http/1.1', 'h2 is never offered');
+        t.equal(res.connection?.alpnProtocol, 'http/1.1');
+        t.equal(await res.text(), 'pinned');
+        const auto = await client.session(`https://127.0.0.1:${server.port}`, { protocol: 'auto' });
+        t.notEqual(auto, res.session, "an explicit 'auto' session is keyed separately");
+        const negotiated = await auto.request({ path: '/' });
+        t.equal(negotiated.protocol, 'h2');
+        await negotiated.text();
+      } finally {
+        await client.close();
+        await server.close();
+        await _resetFetchH2Pool();
+      }
+    },
+  );
+  it('keeps cleartext on HTTP/1.1 and never sends the deprecated h2c upgrade', async (t) => {
+    const seen: Array<{
+      upgrade: string | null;
+      settings: string | null;
+      connection: string | null;
+    }> = [];
+    // The server would accept the upgrade, so its absence is the client's choice.
+    const server = serveHttp({ port: 0, allowH2cUpgrade: true }, async (request) => {
+      seen.push({
+        upgrade: request.headers.get('upgrade'),
+        settings: request.headers.get('http2-settings'),
+        connection: request.headers.get('connection'),
+      });
+      return new WireResponse('plain');
+    });
+    for (const protocols of [undefined, []] as const) {
+      const client = new HttpClient({
+        baseUrl: `http://127.0.0.1:${server.port}`,
+        ...(protocols === undefined ? {} : { protocols }),
+      });
+      try {
+        const res = await client.request('/');
+        t.equal(res.session.protocol, 'auto', 'omitted or empty protocols negotiate');
+        t.equal(res.protocol, 'http/1.1');
+        t.equal(res.connection?.transport, 'tcp');
+        t.equal(res.connection?.alpnProtocol, null);
+        t.equal(await res.text(), 'plain');
+      } finally {
+        await client.close();
+      }
+    }
+    await server.close();
+    t.equal(seen.length, 2);
+    for (const request of seen) {
+      t.equal(request.upgrade, null, 'no Upgrade: h2c');
+      t.equal(request.settings, null, 'no HTTP2-Settings');
+      t.ok(!/upgrade/i.test(request.connection ?? ''), 'Connection does not list upgrade');
     }
   });
 });
