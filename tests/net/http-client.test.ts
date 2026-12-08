@@ -306,10 +306,10 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       hits.push({ path, at: performance.now() });
       const count = hits.filter((hit) => hit.path === path).length;
       if (path === '/limited' && count === 1)
-        return new Response('slow down', { status: 429, headers: { 'retry-after': '1' } });
-      if (path === '/unavailable' && count < 3) return new Response('busy', { status: 503 });
-      if (path === '/post') return new Response('nope', { status: 503 });
-      return new Response(`ok ${count}`);
+        return new HttpResponse('slow down', { status: 429, headers: { 'retry-after': '1' } });
+      if (path === '/unavailable' && count < 3) return new HttpResponse('busy', { status: 503 });
+      if (path === '/post') return new HttpResponse('nope', { status: 503 });
+      return new HttpResponse(`ok ${count}`);
     });
     const events: RetryEvent[] = [];
     const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
@@ -352,7 +352,7 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
     let calls = 0;
     const server = serveHttp({ port: 0 }, async () => {
       calls++;
-      return new Response('later', { status: 503, headers: { 'retry-after': '120' } });
+      return new HttpResponse('later', { status: 503, headers: { 'retry-after': '120' } });
     });
     const client = new HttpClient({
       baseUrl: `http://127.0.0.1:${server.port}`,

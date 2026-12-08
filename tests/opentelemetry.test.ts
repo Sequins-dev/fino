@@ -1,6 +1,6 @@
 import { after, describe, it } from 'fino:test/test';
 import { mockFetch } from 'fino:test/mock';
-import type { MockFetchCall } from 'fino:test/mock';
+import type { MockFetchCall, MockResponseFactory } from 'fino:test/mock';
 import { topic } from 'fino:context/topic';
 import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
 import {
@@ -137,13 +137,15 @@ function assertPresent<T>(
 ): asserts value is NonNullable<T> {
   if (value == null) throw new Error(message);
 }
+/** fino's Response, which the global Response is at runtime though the DOM lib types it apart. */
+type MockReply = Exclude<MockResponseFactory, (...args: never[]) => unknown>;
 function captureFetchCall(
   received: CapturedFetchRecord[],
   fetchCalls: CapturedFetchCall[],
   responseFactory: (call: MockFetchCall, callCount: number) => Response | Promise<Response> = () =>
     new Response('ok'),
-): (call: MockFetchCall) => Promise<Response> {
-  return async (call: MockFetchCall): Promise<Response> => {
+): (call: MockFetchCall) => Promise<MockReply> {
+  return async (call: MockFetchCall) => {
     fetchCalls.push({
       url: call.url.href,
       init: call.init,
@@ -160,7 +162,7 @@ function captureFetchCall(
       body: call.body,
       text: call.text,
     });
-    return await responseFactory(call, fetchCalls.length);
+    return (await responseFactory(call, fetchCalls.length)) as unknown as MockReply;
   };
 }
 async function readBody(
