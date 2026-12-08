@@ -310,7 +310,7 @@ describe('CLI commands: test', () => {
       t.ok(stdout.includes('    ok 1 - b waits for a'), 'nested numbering remains local');
     });
   });
-  it('scales test concurrency per reactor and emits groups as each completes', async (t) => {
+  it('scales test concurrency per reactor and reports groups in serial order', async (t) => {
     await withTempProject({}, async (dir, fs) => {
       const marker = `${dir}/fast-finished`;
       await fs.writeFile(
@@ -353,15 +353,15 @@ describe('CLI commands: test', () => {
           env: { FINO_REACTOR_THREADS: '2', FINO_TEST_CONCURRENCY: '1' },
         },
       );
-      t.equal(result.code, 0, 'completion-order run exits successfully');
-      t.equal(stderr, '', 'completion-order run has no diagnostics');
-      t.ok(stdout.includes('\n1..2\n'), 'completion-order output retains the aggregate plan');
+      // The slow claim only passes if the fast one started while it ran, so
+      // a passing run proves execution overlapped even though output did not.
+      t.equal(result.code, 0, 'concurrent run exits successfully');
+      t.equal(stderr, '', 'concurrent run has no diagnostics');
+      t.ok(stdout.includes('\n1..2\n'), 'output retains the aggregate plan');
       t.ok(
-        stdout.indexOf('ok 1 - fast second claim') < stdout.indexOf('ok 2 - slow first claim'),
-        'the later claim emits as soon as it completes',
+        stdout.indexOf('ok 1 - slow first claim') < stdout.indexOf('ok 2 - fast second claim'),
+        'the finished later claim is held until the earlier one reports',
       );
-      t.ok(stdout.includes('ok 1 - fast second claim'), 'root numbering follows emission order');
-      t.ok(stdout.includes('ok 2 - slow first claim'), 'the delayed group emits afterward');
     });
   });
   it('suppresses raw and nested Realm output outside the TAP stream', async (t) => {

@@ -18,11 +18,13 @@
  * per-reactor multiplier. At most one group executes per file Realm. A
  * completed file admits the next file Realm into the bounded live window.
  *
- * Parallel output remains TAP 13 and has the same top-level shape as serial
- * execution. Completed groups emit atomically in completion order by default,
- * preventing output interleaving without hiding progress behind an earlier
- * long-running group. `--ordered` instead emits groups in deterministic
- * registration order. Both modes enforce the same in-flight cap.
+ * Parallel output remains TAP 13 and is ordered exactly like serial
+ * execution: each top-level group emits atomically in registration order
+ * (files in discovery order, groups in declaration order), so test point
+ * numbers, nested subtests, and the plan match a serial run. Execution stays
+ * concurrent; a group that finishes before an earlier one is buffered until
+ * its predecessors have been reported, and a comment names the group being
+ * waited on while later results are held back.
  *
  * Before importing anything the command calls `allowInternalForTests()`,
  * lifting the loader's `internal:*` import restriction so test files can
@@ -397,7 +399,11 @@ function printSyntheticFailure(
 }
 
 function isTapLine(line: string): boolean {
-  return line === '' || /^\s*(?:#|1\.\.|(?:not )?ok \d+)/.test(line) || /^\s*Bail out!/.test(line);
+  // Whitespace-only lines are the indented separators after nested subtests;
+  // commenting them out would make parallel TAP differ from serial TAP.
+  return (
+    /^\s*$/.test(line) || /^\s*(?:#|1\.\.|(?:not )?ok \d+)/.test(line) || /^\s*Bail out!/.test(line)
+  );
 }
 
 function printParallelResult(
@@ -470,6 +476,88 @@ function printParallelFailureDetails(
   }
 }
 
+function parallelResultFailed(result: ParallelTestResult): boolean {
+  return result.result.failed > 0 || result.result.error !== undefined;
+}
+
+/** The earliest unreported group and the settled results held behind it. */
+interface BlockedOutput {
+  head: string;
+  stage: string;
+  waiting: string[];
+}
+
+/** Longest gap between reports while ordered output is blocked. */
+const BLOCKED_OUTPUT_REPORT_MAX_MS = 10_000;
+/** Shortest gap, so a tiny `--timeout` cannot turn this into a flood. */
+const BLOCKED_OUTPUT_REPORT_MIN_MS = 250;
+
+/**
+ * How long ordered output may stay blocked before the run says why.
+ *
+ * A quarter of the per-test deadline means a hung head group is named several
+ * times before it fails on that deadline, rather than the run going quiet.
+ */
+function blockedOutputReportMs(options: Parameters<typeof runTestFile>[1]): number {
+  const perTest = options.timeout;
+  if (perTest === 0) return BLOCKED_OUTPUT_REPORT_MAX_MS;
+  const base =
+    typeof perTest === 'number' && Number.isFinite(perTest) && perTest > 0 ? perTest : 60_000;
+  return Math.min(
+    BLOCKED_OUTPUT_REPORT_MAX_MS,
+    Math.max(BLOCKED_OUTPUT_REPORT_MIN_MS, Math.floor(base / 4)),
+  );
+}
+
+/**
+ * Name the group holding back ordered output while later results wait.
+ *
+ * Reporting in serial order buffers every group that finishes before an
+ * earlier one. Without this, a slow or hung first group makes a run that has
+ * already produced failures look idle until that group's deadline. Reports are
+ * TAP comments, so they never affect the point numbering or plan. The timer is
+ * unreferenced and cannot keep the Realm alive by itself.
+ */
+function startBlockedOutputReporter(
+  write: ParallelLineWriter,
+  blocked: () => BlockedOutput | null,
+  reportedCount: () => number,
+  intervalMs: number,
+): () => void {
+  let stopped = false;
+  let armed: ReturnType<typeof loopTimeout> | null = null;
+  let head = reportedCount();
+  let headSince = performance.now();
+  const arm = (): void => {
+    if (stopped) return;
+    const timer = loopTimeout(intervalMs);
+    timer.unref();
+    armed = timer;
+    void timer.then(() => {
+      if (stopped) return;
+      const now = performance.now();
+      if (reportedCount() !== head) {
+        head = reportedCount();
+        headSince = now;
+      }
+      const held = blocked();
+      if (held !== null && now - headSince >= intervalMs) {
+        const failing = held.waiting.filter((entry) => entry.startsWith('not ok')).length;
+        write(
+          `# waiting ${formatDurationMs(now - headSince)} for ${tapName(held.head)} [${held.stage}] before reporting ${held.waiting.length} finished group(s)${failing > 0 ? `, ${failing} failing` : ''}`,
+        );
+      }
+      arm();
+    });
+  };
+  arm();
+  return (): void => {
+    stopped = true;
+    armed?.cancel();
+    armed = null;
+  };
+}
+
 function parallelResultPointCount(result: ParallelTestResult): number {
   return result.result.tests + (result.result.error === undefined ? 0 : 1);
 }
@@ -493,6 +581,7 @@ function startStallWatchdog(
   sweep: () => boolean,
   tickMs: number,
   thresholdMs: number,
+  blocked: () => BlockedOutput | null = () => null,
 ): { progress: () => void; stop: () => void } {
   if (thresholdMs <= 0) return { progress: () => {}, stop: () => {} };
   let last = performance.now();
@@ -525,6 +614,13 @@ function startStallWatchdog(
       const executing = inFlight();
       write(`# in flight: ${executing.length > 0 ? executing.join(', ') : '(none)'}`);
       write(`# admission: ${JSON.stringify(admission())}`);
+      // Bailing out skips everything still buffered behind the head, so name
+      // it here or a failure that already finished would never surface.
+      const held = blocked();
+      if (held !== null) {
+        write(`# reporting blocked on: ${tapName(held.head)} [${held.stage}]`);
+        write(`# finished but unreported: ${held.waiting.map(tapName).join(', ')}`);
+      }
       write(`# active handles: ${JSON.stringify(activeHandleCounts())}`);
       processExit(1);
     });
@@ -573,7 +669,6 @@ async function runParallelTests(
   files: ParallelTestFile[],
   options: Parameters<typeof runTestFile>[1],
   signal: AbortSignal,
-  ordered: boolean,
   sink?: (line: string) => void,
 ): Promise<void> {
   const started = performance.now();
@@ -592,8 +687,11 @@ async function runParallelTests(
   };
   try {
     const concurrency = parallelTestConcurrency(configuredReactorThreadCount());
+    // Claim order is serial order: files are claimed in discovery order and
+    // each file's groups in registration order. Reporting in that order is what
+    // keeps the merged stream byte-for-byte comparable with a serial run.
     const channel = new ConcurrentTaskChannel<ParallelTestResult>(concurrency, {
-      outputOrder: ordered ? 'claim' : 'completion',
+      outputOrder: 'claim',
     });
     write('TAP version 13');
     // Which admitted groups are executing right now, when each was admitted,
@@ -608,6 +706,22 @@ async function runParallelTests(
       force: (result: ParallelTestResult) => void;
     }
     const inFlight = new Map<number, InFlightGroup>();
+    // Every claimed group's label by claim index, and the groups that have
+    // settled but are held behind an earlier unreported one.
+    const claimedLabels: string[] = [];
+    const buffered = new Map<number, ParallelTestResult>();
+    let reported = 0;
+    const blockedOutput = (): BlockedOutput | null => {
+      if (buffered.size === 0 || reported >= claimedLabels.length) return null;
+      const head = inFlight.get(reported);
+      return {
+        head: head === undefined ? claimedLabels[reported]! : head.label,
+        stage: head === undefined ? 'awaiting admission' : head.stage,
+        waiting: [...buffered.values()].map(
+          (entry) => `${parallelResultFailed(entry) ? 'not ok' : 'ok'} ${entry.file.display}`,
+        ),
+      };
+    };
     const groupDeadline = workerResultDeadlineMs(options);
     // `execute()` arms its own deadline, but a deadline is only as good as the
     // timer behind it. Enforcing it a second time from the watchdog -- whose
@@ -656,6 +770,13 @@ async function runParallelTests(
       sweepOverdueGroups,
       watchdogTickMs(options),
       stallThresholdMs(options),
+      blockedOutput,
+    );
+    const stopWaitReporter = startBlockedOutputReporter(
+      write,
+      blockedOutput,
+      () => reported,
+      blockedOutputReportMs(options),
     );
     const progress = watchdog.progress;
     const stopStallWatchdog = watchdog.stop;
@@ -673,7 +794,9 @@ async function runParallelTests(
           );
           throw new Error(`${entry.file.display} emitted an invalid top-level test result`);
         }
-        if (entry.result.failed > 0 || entry.result.error !== undefined) {
+        buffered.delete(reported);
+        reported++;
+        if (parallelResultFailed(entry)) {
           reportReadinessTrace(entry.file.display);
         }
         const synthetic = printParallelResult(entry, total, diagnostics, write);
@@ -736,6 +859,11 @@ async function runParallelTests(
         previous = settled;
         const resolver = channel.claim();
         const groupLabel = `${file.display} group ${index}${exclusive ? ' (exclusive)' : ''}`;
+        claimedLabels[resolver.index] = groupLabel;
+        const settle = (result: ParallelTestResult): void => {
+          if (resolver.index > reported) buffered.set(resolver.index, result);
+          resolver.resolve(result);
+        };
         const task = (async () => {
           await resolver.schedule({ exclusive, ready });
           const { promise: forced, resolve: forceGroup } =
@@ -749,7 +877,7 @@ async function runParallelTests(
           };
           inFlight.set(resolver.index, tracked);
           try {
-            resolver.resolve(
+            settle(
               await Promise.race([
                 test.execute(index, (stage, deadline) => {
                   tracked.stage = stage;
@@ -763,7 +891,7 @@ async function runParallelTests(
               ]),
             );
           } catch (error) {
-            resolver.resolve({
+            settle({
               file: test.file,
               result: {
                 output: [],
@@ -787,6 +915,7 @@ async function runParallelTests(
     channel.close();
     await Promise.all(taskCompletions);
     const totals = await output;
+    stopWaitReporter();
     // Past this point there is no test progress left to watch, and the wait
     // below has its own deadline. Leaving the watchdog armed would let it race
     // that deadline and report a legitimate slow shutdown as a stall.
@@ -923,9 +1052,9 @@ async function expandArg(arg: string): Promise<string[]> {
  * isolated Realm per file with up to ten executing top-level groups per reactor
  * thread by default and one active group per Realm. `FINO_TEST_CONCURRENCY`
  * changes the number of groups admitted per reactor. A settled group releases its slot
- * immediately and emits as one atomic TAP block. Results emit in completion
- * order by default; `--ordered` holds later results until all earlier registered
- * groups have completed.
+ * immediately and emits as one atomic TAP block once every earlier registered
+ * group has been reported, so the TAP stream is in the same order as a serial
+ * run. `--ordered` is accepted for compatibility and changes nothing.
  * `--coverage` enables native V8 precise coverage and writes
  * `coverage/coverage.json`; use the unambiguous inline form
  * `--coverage=<path>` for another artifact location.
@@ -949,10 +1078,7 @@ async function expandArg(arg: string): Promise<string[]> {
  *
  * // Multiplex isolated test files across the process reactor pool.
  * await test.parse(['--parallel', 'tests/']);
- *
- * // Keep parallel TAP groups in deterministic registration order.
- * await test.parse(['--parallel', '--ordered', 'tests/']);
- *
+ * *
  * // Just the socket suites, showing console output even on success.
  * await test.parse(['--filter', 'socket', '--show-output', 'always', 'tests/net']);
  *
@@ -1094,7 +1220,9 @@ const command = new Task({
     const showOutput = typeof input['show-output'] === 'string' ? input['show-output'] : 'failures';
     const durations = input.durations === true;
     const parallel = input.parallel === true;
-    const ordered = input.ordered === true;
+    // Parallel output is always in serial order. `--ordered` is still accepted
+    // so existing invocations keep working; it no longer changes anything.
+    const ordered = parallel;
     const coveragePath = typeof input.coverage === 'string' ? input.coverage : undefined;
     const timeout = typeof input.timeout === 'number' ? input.timeout : undefined;
     if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 0)) {
@@ -1160,7 +1288,7 @@ const command = new Task({
     let runFailure: unknown;
     try {
       if (parallel) {
-        output = await runParallelTests(parallelFiles, runOptions, ctx.signal, ordered, sink);
+        output = await runParallelTests(parallelFiles, runOptions, ctx.signal, sink);
       } else {
         await importSerialFiles(importFiles, workerResultDeadlineMs(runOptions));
         const { run } = await import('fino:test/test');
@@ -1227,7 +1355,7 @@ const command = new Task({
       {
         flags: '--ordered',
         type: 'boolean',
-        description: 'Emit parallel test groups in deterministic registration order',
+        description: 'Accepted for compatibility; parallel output is always in serial order',
       },
       {
         flags: '--timeout',

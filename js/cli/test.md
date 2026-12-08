@@ -36,7 +36,7 @@ can be consumed by TAP tooling.
 | `--show-output` | `failures`, `always`, or `never` | Control captured console output. Defaults to `failures`. |
 | `--durations` | boolean | Add TAP duration metadata to result lines. |
 | `--parallel` | boolean | Run each test file in an isolated Realm, with bounded top-level group concurrency. |
-| `--ordered` | boolean | Emit parallel groups in deterministic registration order instead of completion order. |
+| `--ordered` | boolean | Accepted for compatibility. Parallel output is always in serial order. |
 | `--coverage[=<path>]` | path | Collect native V8 coverage. A bare flag writes `coverage/coverage.json`; a custom path must use `=`. |
 
 Console output is captured by default and printed for failures. Use
@@ -91,12 +91,20 @@ all groups in a file settle and its Realm exits, the next file enters the
 window. This bounds retained Realm state by the concurrency setting rather than
 the total file count. Groups from different file Realms overlap; groups from
 the same file remain sequential. Results are returned to the parent as
-structured data, then merged into the ordinary top-level TAP stream in
-completion order by default. Each completed group emits as one atomic block, so
-output stays responsive without interleaving. Pass `--ordered` to hold completed
-groups until every earlier registered group has settled and emit in
-deterministic registration order. The aggregate `1..N` plan is emitted at the
-end after every rolling registration is known, as permitted by TAP 13. File
+structured data, then merged into the ordinary top-level TAP stream in the
+same order as a serial run: files in discovery order, and each file's groups in
+registration order. Each group emits as one atomic block, so nested subtests,
+their plans, and the renumbered top-level points match serial output line for
+line. A group that finishes before an earlier one is held until its
+predecessors have been reported. While finished groups are held, the runner
+prints a `# waiting <time> for <group> [<test>] before reporting <n> finished
+group(s)` comment every quarter of the per-test deadline (between 250ms and
+10s), so a slow or hung first file is named rather than the run going quiet. If
+the run stalls entirely, the bail-out lists the blocking group and every
+finished but unreported group with its result. There is no completion-order
+mode; `--ordered` is accepted and changes nothing. The aggregate `1..N` plan
+is emitted at the end after every rolling registration is known, as permitted
+by TAP 13. File
 names are not added as wrapper subtests. Failure details are held until the
 final aggregate summary. In parallel mode, `--show-output=always` includes a
 group's console output as TAP comments when its result is emitted; it is not
