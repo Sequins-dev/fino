@@ -22,13 +22,24 @@
  * so does a wait that fails for any other reason. Every failure refuses all
  * later work, and only a lost device frees what its pending work held.
  *
- * Lifetimes: closing a buffer or queue stops new work using it, and its
- * native objects are released once the submissions using them have
- * completed. `dispose()` refuses new work, waits for every submission in
- * flight, then destroys what is left in reverse dependency order: queues,
- * buffers, the device, and the instance. If hung work never completes,
- * nothing it might touch can be freed safely, so dispose leaks the native
- * objects and rejects instead of hanging.
+ * Compute: {@link VulkanDevice.compile} turns SPIR-V words into a
+ * {@link VulkanPipeline} whose storage buffers are bindings `0..n-1` of
+ * descriptor set 0 and whose parameters are one push-constant block at
+ * offset 0. The module's interface is read first (`internal:spirv`'s
+ * `reflectCompute`) and checked against the pipeline and the device's limits,
+ * because a module that disagrees with its pipeline is invalid usage, which a
+ * driver may answer by crashing; such a mismatch throws at the call. Shader
+ * compilation then runs on Fino's blocking pool, so a slow driver compiler
+ * stalls no reactor thread. A dispatch binds buffer ranges through a
+ * descriptor set from a pool its queue reuses once the submission retires.
+ *
+ * Lifetimes: closing a buffer, pipeline, or queue stops new work using it,
+ * and its native objects are released once the submissions using them have
+ * completed. `dispose()` refuses new work, waits for every compilation and
+ * submission in flight, then destroys what is left in reverse dependency
+ * order: queues, pipelines, buffers, the device, and the instance. If hung
+ * work never completes, nothing it might touch can be freed safely, so
+ * dispose leaks the native objects and rejects instead of hanging.
  *
  * Host-visible buffers are persistently mapped and host coherent. A buffer's
  * bytes must not be read or written while a submission using it is pending.
@@ -38,6 +49,9 @@
  * - [Timeline semaphores](https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#synchronization-semaphores)
  * - [Lost device](https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#devsandqueues-lost-device)
  * - [Portability enumeration](https://registry.khronos.org/vulkan/specs/latest/man/html/VK_KHR_portability_enumeration.html)
+ * - [Compute pipelines](https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#pipelines-compute)
+ * - [Descriptor sets](https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#descriptorsets)
+ * - [SPIR-V environment](https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#spirvenv)
  *
  * @internal
  */
@@ -45,15 +59,19 @@ import { Pointer } from 'fino:ffi';
 import type { NativePointer } from 'fino:ffi';
 import { env } from 'internal:process';
 import { Held } from 'internal:gpu/held';
+import { MAGIC, StorageClass, reflectCompute } from 'internal:spirv';
 import { VkResult, VulkanError, check, vulkanLibrary, type VulkanLibrary } from './loader.ts';
 import {
   Access,
   Arena,
   BufferUsage,
   DEVICE_TYPES,
+  DescriptorType,
   MemoryProperty,
+  PipelineBindPoint,
   PipelineStage,
   QueueFlags,
+  ShaderStage,
   StructureType,
   VkApplicationInfo,
   VkBufferCopy,
@@ -61,6 +79,13 @@ import {
   VkCommandBufferAllocateInfo,
   VkCommandBufferBeginInfo,
   VkCommandPoolCreateInfo,
+  VkComputePipelineCreateInfo,
+  VkDescriptorBufferInfo,
+  VkDescriptorPoolCreateInfo,
+  VkDescriptorPoolSize,
+  VkDescriptorSetAllocateInfo,
+  VkDescriptorSetLayoutBinding,
+  VkDescriptorSetLayoutCreateInfo,
   VkDeviceCreateInfo,
   VkDeviceQueueCreateInfo,
   VkFenceCreateInfo,
@@ -69,9 +94,15 @@ import {
   VkMemoryBarrier,
   VkMemoryRequirements,
   VkPhysicalDeviceFeatures2,
+  VkPhysicalDeviceLimits,
   VkPhysicalDeviceMemoryProperties,
   VkPhysicalDeviceProperties,
   VkPhysicalDeviceTimelineSemaphoreFeatures,
+  VkPipelineLayoutCreateInfo,
+  VkPipelineShaderStageCreateInfo,
+  VkPushConstantRange,
+  VkShaderModuleCreateInfo,
+  VkWriteDescriptorSet,
   VkQueueFamilyProperties,
   VkSemaphoreCreateInfo,
   VkSemaphoreTypeCreateInfo,
@@ -98,6 +129,27 @@ export interface VulkanDeviceInfo {
   readonly sync: 'timeline' | 'fence';
   /** Whether the driver is a portability implementation, as MoltenVK is. */
   readonly portability: boolean;
+  /** The newest SPIR-V version word the device accepts, such as `0x10500` for 1.5. */
+  readonly spirvVersion: number;
+  readonly limits: VulkanLimits;
+}
+
+/** The device limits compute work is checked against before it reaches the driver. */
+export interface VulkanLimits {
+  /** The largest range one storage-buffer binding may span, in bytes. */
+  readonly maxStorageBufferRange: number;
+  /** The largest push-constant block, in bytes. */
+  readonly maxPushConstantsSize: number;
+  /** The most storage buffers one compute shader may bind. */
+  readonly maxStorageBuffers: number;
+  /** The most workgroups along each axis of one dispatch. */
+  readonly maxWorkgroupCount: readonly [number, number, number];
+  /** The most threads in one workgroup. */
+  readonly maxWorkgroupThreads: number;
+  /** The most threads along each axis of one workgroup. */
+  readonly maxWorkgroupSize: readonly [number, number, number];
+  /** Storage-buffer binding offsets must be a multiple of this many bytes. */
+  readonly storageBufferAlignment: number;
 }
 
 /** Options for {@link openDevice}. */
@@ -118,8 +170,28 @@ export interface VulkanDeviceOptions {
 export interface VulkanUsage {
   readonly buffers: number;
   readonly bufferBytes: number;
+  readonly pipelines: number;
   readonly queues: number;
+  /** Submissions not yet retired. */
   readonly pending: number;
+  /** Compilations not yet settled. */
+  readonly compiling: number;
+}
+
+/**
+ * A compute program for {@link VulkanDevice.compile}. Its storage buffers are
+ * bindings `0..bindings-1` of descriptor set 0, and its parameters, if any,
+ * one push-constant block of `paramBytes` at offset 0.
+ */
+export interface VulkanProgram {
+  /** The SPIR-V module. It is copied, so the caller may reuse the array at once. */
+  readonly words: Uint32Array;
+  /** The `GLCompute` entry point to run. */
+  readonly entry: string;
+  /** Storage buffers each dispatch binds. */
+  readonly bindings: number;
+  /** Bytes of the push-constant block each dispatch supplies, a multiple of 4. */
+  readonly paramBytes: number;
 }
 
 /** Where a buffer lives: mapped host-visible memory, or device-local memory. */
@@ -135,8 +207,28 @@ export interface VulkanCopy {
   readonly size: number;
 }
 
-/** One command in a submission. Dispatches arrive with compute pipelines. */
-export type VulkanCommand = VulkanCopy;
+/** A storage-buffer range a dispatch binds; by default from `offset` to the buffer's end. */
+export interface VulkanBinding {
+  readonly buffer: VulkanBuffer;
+  readonly offset?: number;
+  readonly size?: number;
+}
+
+/**
+ * A compute dispatch. `params` is copied at submission and must be exactly
+ * the pipeline's `paramBytes`. A dispatch with no groups along some axis is
+ * checked but records nothing.
+ */
+export interface VulkanDispatch {
+  readonly op: 'dispatch';
+  readonly pipeline: VulkanPipeline;
+  readonly bindings: readonly (VulkanBuffer | VulkanBinding)[];
+  readonly params?: ArrayBuffer | ArrayBufferView | null;
+  readonly groups: readonly [number, number, number];
+}
+
+/** One command in a submission. */
+export type VulkanCommand = VulkanCopy | VulkanDispatch;
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_SLICE_MS = 100;
@@ -146,6 +238,30 @@ const INSTANCE_ENUMERATE_PORTABILITY = 0x1;
 const SEMAPHORE_TIMELINE = 1;
 const EXTENSION_STRIDE = 260;
 const RANK: Record<string, number> = { discrete: 4, integrated: 3, virtual: 2, cpu: 1, other: 0 };
+// The SPIR-V each core version must accept: 1.0, 1.3, 1.5, then 1.6.
+const SPIRV_FOR_MINOR = [0x10000, 0x10300, 0x10500, 0x10600];
+// Initial descriptor pool capacity; a pool grows only to fit one submission.
+const POOL_SETS = 16;
+const POOL_DESCRIPTORS = 64;
+
+function limitsOf(properties: ArrayBuffer): VulkanLimits {
+  const base = VkPhysicalDeviceProperties.offsetOf('limits');
+  const u32 = (field: string) => VkPhysicalDeviceLimits.u32(properties, field, base);
+  const triple = (field: string) =>
+    Object.freeze([u32(`${field}0`), u32(`${field}1`), u32(`${field}2`)] as const);
+  return Object.freeze({
+    maxStorageBufferRange: u32('maxStorageBufferRange'),
+    maxPushConstantsSize: u32('maxPushConstantsSize'),
+    maxStorageBuffers: u32('maxPerStageDescriptorStorageBuffers'),
+    maxWorkgroupCount: triple('maxComputeWorkGroupCount'),
+    maxWorkgroupThreads: u32('maxComputeWorkGroupInvocations'),
+    maxWorkgroupSize: triple('maxComputeWorkGroupSize'),
+    storageBufferAlignment: Math.max(
+      1,
+      Number(VkPhysicalDeviceLimits.u64(properties, 'minStorageBufferOffsetAlignment', base)),
+    ),
+  });
+}
 
 function slot(bytes = 8): Uint8Array {
   return new Uint8Array(bytes);
@@ -467,6 +583,9 @@ function createDevice(
       256,
     );
     const end = nameBytes.indexOf(0);
+    // The device runs at the older of the version it reports and the one requested.
+    const [, instanceMinor] = versionOf(instanceApi);
+    const effective = major > 1 ? instanceMinor : Math.min(minor, instanceMinor);
     const info: VulkanDeviceInfo = Object.freeze({
       name: new TextDecoder().decode(nameBytes.subarray(0, end < 0 ? 256 : end)) || 'Vulkan device',
       type: chosen.type,
@@ -475,6 +594,8 @@ function createDevice(
       unifiedMemory: types.some((type) => (type.flags & unified) === unified),
       sync: timeline ? 'timeline' : 'fence',
       portability,
+      spirvVersion: SPIRV_FOR_MINOR[Math.min(effective, SPIRV_FOR_MINOR.length - 1)]!,
+      limits: limitsOf(chosen.properties),
     });
     // Last, so nothing after it can throw while its wait is outstanding.
     const probe = probeWaits(lib, device);
@@ -533,11 +654,28 @@ interface BufferHandles {
   mapped: NativePointer;
 }
 
+/** Native objects behind one pipeline. */
+interface PipelineHandles {
+  pipeline: bigint;
+  layout: bigint;
+  /** Zero when the pipeline binds no buffers. */
+  setLayout: bigint;
+}
+
+/** A descriptor pool and what it can hold; reset and reused once its submission retires. */
+interface DescriptorPool {
+  readonly pool: bigint;
+  readonly sets: number;
+  readonly descriptors: number;
+}
+
 /** Native objects behind one queue. */
 interface QueueHandles {
   pool: bigint;
   semaphore: bigint;
   fences: bigint[];
+  /** Descriptor pools no pending submission uses. */
+  descriptorPools: DescriptorPool[];
 }
 
 /** One submission from record to retirement. */
@@ -545,14 +683,60 @@ interface Pending {
   readonly commandBuffer: NativePointer;
   readonly value: bigint;
   readonly fence: bigint;
+  readonly descriptors: DescriptorPool | null;
   readonly uses: readonly Held<unknown>[];
   readonly resolve: () => void;
   readonly reject: (error: unknown) => void;
   settled: boolean;
 }
 
+/** A validated dispatch over native handles. */
+interface DispatchRecord {
+  readonly op: 'dispatch';
+  readonly pipeline: Held<PipelineHandles>;
+  readonly bindings: readonly { buffer: bigint; offset: number; size: number }[];
+  readonly params: Uint8Array | null;
+  readonly groups: readonly [number, number, number];
+}
+
+/** A validated copy over native handles. */
+interface CopyRecord {
+  readonly op: 'copy';
+  readonly src: bigint;
+  readonly dst: bigint;
+  readonly srcOffset: number;
+  readonly dstOffset: number;
+  readonly size: number;
+}
+
+/** A program checked against its module and the device. */
+interface CheckedProgram {
+  readonly words: Uint32Array;
+  readonly entry: string;
+  readonly bindings: number;
+  readonly paramBytes: number;
+  readonly workgroup: readonly [number, number, number];
+}
+
+/** Whether `work` settles within `ms`; the timer never outlives the answer. */
+async function within(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([work.then(() => true), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Module-private accessors, assigned in each class's static block.
 let bufferState: (buffer: VulkanBuffer) => { device: VulkanDevice; held: Held<BufferHandles> };
+let pipelineState: (pipeline: VulkanPipeline) => {
+  device: VulkanDevice;
+  held: Held<PipelineHandles>;
+};
 let queueShutdown: (queue: VulkanQueue) => Promise<void>;
 let queueAbandon: (queue: VulkanQueue, error: VulkanError, release: boolean) => void;
 let queuePending: (queue: VulkanQueue) => number;
@@ -584,6 +768,11 @@ export class VulkanDevice {
   readonly #handle: NativePointer;
   #buffers = new Set<Held<BufferHandles>>();
   #bufferBytes = new Map<Held<BufferHandles>, number>();
+  #pipelines = new Set<Held<PipelineHandles>>();
+  /** Compilations whose native calls have not all returned; never rejects. */
+  #compiling = new Set<Promise<void>>();
+  /** What each compile's native calls read on another thread, held until they return. */
+  #compileArenas = new Set<Arena>();
   #queues = new Set<VulkanQueue>();
   #failure: VulkanError | null = null;
   #disposing: Promise<void> | null = null;
@@ -713,7 +902,12 @@ export class VulkanDevice {
         out,
       ),
     );
-    const handles: QueueHandles = { pool: readU64(out), semaphore: 0n, fences: [] };
+    const handles: QueueHandles = {
+      pool: readU64(out),
+      semaphore: 0n,
+      fences: [],
+      descriptorPools: [],
+    };
     if (this.info.sync === 'timeline') {
       const result = lib.symbols.vkCreateSemaphore(
         device,
@@ -739,13 +933,41 @@ export class VulkanDevice {
     return queue;
   }
 
-  /** Native objects not yet released, and submissions not yet retired. */
+  /**
+   * Compile `program` into a compute pipeline. A program whose module is
+   * malformed, lacks the entry point, or disagrees with its bindings,
+   * parameter bytes, or the device's limits throws here, before any driver
+   * call. Compilation itself runs off the event loop; the promise rejects
+   * with a {@link VulkanError} if the driver refuses the module, or if the
+   * device is disposed or fails before the pipeline is ready.
+   */
+  compile(program: VulkanProgram): Promise<VulkanPipeline> {
+    this.#live();
+    const checked = this.#checkProgram(program);
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => (finish = resolve));
+    this.#compiling.add(done);
+    // Settles the bookkeeping before the caller's continuation runs.
+    return this.#build(checked).finally(() => {
+      this.#compiling.delete(done);
+      finish();
+    });
+  }
+
+  /** Native objects not yet released, and work not yet settled. */
   usage(): VulkanUsage {
     let bufferBytes = 0;
     for (const bytes of this.#bufferBytes.values()) bufferBytes += bytes;
     let pending = 0;
     for (const queue of this.#queues) pending += queuePending(queue);
-    return { buffers: this.#buffers.size, bufferBytes, queues: this.#queues.size, pending };
+    return {
+      buffers: this.#buffers.size,
+      bufferBytes,
+      pipelines: this.#pipelines.size,
+      queues: this.#queues.size,
+      pending,
+      compiling: this.#compiling.size,
+    };
   }
 
   /**
@@ -764,6 +986,16 @@ export class VulkanDevice {
 
   async #drain(): Promise<void> {
     await this.#parts.probe;
+    // A native compile reads the device on another thread; none may outlive it.
+    const compiled = await within(Promise.all([...this.#compiling]), this.#parts.waitTimeoutMs);
+    if (!compiled) {
+      this.#destroyed = true;
+      throw new VulkanError(
+        'dispose',
+        VkResult.Timeout,
+        `${this.info.name} did not finish compiling within ${this.#parts.waitTimeoutMs} ms; its native objects were leaked rather than freed under the compiler`,
+      );
+    }
     // Pumps stop on their own when work retires or the device fails.
     await Promise.all([...this.#queues].map((queue) => queueShutdown(queue)));
     if ([...this.#queues].some((queue) => queuePending(queue) > 0)) {
@@ -775,6 +1007,7 @@ export class VulkanDevice {
       );
     }
     for (const queue of [...this.#queues]) queue.close();
+    for (const held of [...this.#pipelines]) held.close();
     for (const held of [...this.#buffers]) held.close();
     this.#lib.symbols.vkDestroyDevice(this.#handle, null);
     this.#lib.symbols.vkDestroyInstance(this.#parts.instance, null);
@@ -783,6 +1016,208 @@ export class VulkanDevice {
 
   #live(): void {
     if (this.#disposing) throw new Error(`Vulkan device ${this.info.name} is disposed`);
+    if (this.#failure) throw this.#failure;
+  }
+
+  /** Check `program` against its own module and the device, before any driver call. */
+  #checkProgram(program: VulkanProgram): CheckedProgram {
+    const { limits, spirvVersion } = this.info;
+    const words = program?.words;
+    if (!(words instanceof Uint32Array) || words.length < 5 || words[0] !== MAGIC) {
+      throw new TypeError('Vulkan program words must be a SPIR-V module in a Uint32Array');
+    }
+    const entry = program.entry;
+    if (typeof entry !== 'string' || entry.length === 0 || entry.includes('\0')) {
+      throw new TypeError(`Vulkan entry point must be a non-empty string, got ${String(entry)}`);
+    }
+    const bindings = range(program.bindings, 'program binding count');
+    const paramBytes = range(program.paramBytes, 'program parameter bytes');
+    if (bindings > limits.maxStorageBuffers) {
+      throw new RangeError(
+        `Vulkan program binds ${bindings} storage buffers; ${this.info.name} allows ${limits.maxStorageBuffers}`,
+      );
+    }
+    if (paramBytes % 4 !== 0 || paramBytes > limits.maxPushConstantsSize) {
+      throw new RangeError(
+        `Vulkan parameter block of ${paramBytes} bytes must be a multiple of 4 up to ${limits.maxPushConstantsSize}`,
+      );
+    }
+    const version = words[1]! & 0x00ffff00;
+    if (version > spirvVersion) {
+      throw new RangeError(
+        `SPIR-V ${version >>> 16}.${(version >>> 8) & 0xff} is newer than ${this.info.name} accepts (${spirvVersion >>> 16}.${(spirvVersion >>> 8) & 0xff})`,
+      );
+    }
+    let shape;
+    try {
+      shape = reflectCompute(words, entry);
+    } catch (error) {
+      throw new TypeError(`Vulkan program: ${error instanceof Error ? error.message : error}`, {
+        cause: error,
+      });
+    }
+    for (const { set, binding, storageClass } of shape.descriptors) {
+      if (set !== 0 || binding >= bindings || storageClass !== StorageClass.StorageBuffer) {
+        throw new TypeError(
+          `Vulkan program ${entry} declares a resource at set ${set}, binding ${binding} outside its ${bindings} storage buffers in set 0`,
+        );
+      }
+    }
+    if (shape.pushConstantBytes > paramBytes) {
+      throw new RangeError(
+        `Vulkan program ${entry} reads ${shape.pushConstantBytes} parameter bytes; its pipeline supplies ${paramBytes}`,
+      );
+    }
+    const [x, y, z] = shape.workgroup;
+    const size = limits.maxWorkgroupSize;
+    if (x > size[0] || y > size[1] || z > size[2] || x * y * z > limits.maxWorkgroupThreads) {
+      throw new RangeError(
+        `Vulkan program ${entry} runs ${x}x${y}x${z} threads per workgroup; ${this.info.name} allows ${size.join('x')} and ${limits.maxWorkgroupThreads} in all`,
+      );
+    }
+    // A copy, so the caller may reuse its words while the driver reads these.
+    return { words: words.slice(), entry, bindings, paramBytes, workgroup: shape.workgroup };
+  }
+
+  /**
+   * Create the layouts on this thread (they are cheap), then the shader module
+   * and pipeline on the blocking pool. Every object made is destroyed on any
+   * failure, and on success the module, which the pipeline no longer needs.
+   */
+  async #build(program: CheckedProgram): Promise<VulkanPipeline> {
+    const lib = this.#lib;
+    const device = this.#handle;
+    const made: PipelineHandles = { pipeline: 0n, layout: 0n, setLayout: 0n };
+    let module = 0n;
+    // The blocking-pool calls read these from another thread. A local is not
+    // enough: one unused after the last await may be collected during it.
+    const arena = new Arena();
+    this.#compileArenas.add(arena);
+    const destroyAll = () => {
+      if (made.pipeline) lib.symbols.vkDestroyPipeline(device, made.pipeline, null);
+      if (made.layout) lib.symbols.vkDestroyPipelineLayout(device, made.layout, null);
+      if (made.setLayout) lib.symbols.vkDestroyDescriptorSetLayout(device, made.setLayout, null);
+    };
+    try {
+      const out = slot();
+      if (program.bindings > 0) {
+        check(
+          'vkCreateDescriptorSetLayout',
+          lib.symbols.vkCreateDescriptorSetLayout(
+            device,
+            arena.struct(VkDescriptorSetLayoutCreateInfo, {
+              sType: StructureType.DescriptorSetLayoutCreateInfo,
+              bindingCount: program.bindings,
+              pBindings: arena.array(
+                VkDescriptorSetLayoutBinding,
+                Array.from({ length: program.bindings }, (_, binding) => ({
+                  binding,
+                  descriptorType: DescriptorType.StorageBuffer,
+                  descriptorCount: 1,
+                  stageFlags: ShaderStage.Compute,
+                })),
+              ),
+            }),
+            null,
+            out,
+          ),
+        );
+        made.setLayout = readU64(out);
+      }
+      check(
+        'vkCreatePipelineLayout',
+        lib.symbols.vkCreatePipelineLayout(
+          device,
+          arena.struct(VkPipelineLayoutCreateInfo, {
+            sType: StructureType.PipelineLayoutCreateInfo,
+            setLayoutCount: made.setLayout ? 1 : 0,
+            pSetLayouts: made.setLayout ? arena.u64s([made.setLayout]) : null,
+            pushConstantRangeCount: program.paramBytes > 0 ? 1 : 0,
+            pPushConstantRanges:
+              program.paramBytes > 0
+                ? arena.struct(VkPushConstantRange, {
+                    stageFlags: ShaderStage.Compute,
+                    offset: 0,
+                    size: program.paramBytes,
+                  })
+                : null,
+          }),
+          null,
+          out,
+        ),
+      );
+      made.layout = readU64(out);
+
+      const moduleOut = arena.u64s([0n]);
+      const moduleResult: number = await lib.symbols.vkCreateShaderModule(
+        device,
+        arena.struct(VkShaderModuleCreateInfo, {
+          sType: StructureType.ShaderModuleCreateInfo,
+          codeSize: BigInt(program.words.byteLength),
+          pCode: program.words,
+        }),
+        null,
+        moduleOut,
+      );
+      // Taken before the result is checked, so a module made as dispose began is destroyed.
+      if (moduleResult === VkResult.Success) module = moduleOut[0]!;
+      this.#afterCompileCall('vkCreateShaderModule', moduleResult);
+
+      const pipelineInfo = arena.struct(VkComputePipelineCreateInfo, {
+        sType: StructureType.ComputePipelineCreateInfo,
+        layout: made.layout,
+        basePipelineIndex: -1,
+      });
+      VkPipelineShaderStageCreateInfo.write(
+        pipelineInfo,
+        {
+          sType: StructureType.PipelineShaderStageCreateInfo,
+          stage: ShaderStage.Compute,
+          module,
+          pName: arena.cstring(program.entry),
+        },
+        VkComputePipelineCreateInfo.offsetOf('stage'),
+      );
+      const pipelineOut = arena.u64s([0n]);
+      const pipelineResult: number = await lib.symbols.vkCreateComputePipelines(
+        device,
+        0n,
+        1,
+        pipelineInfo,
+        null,
+        pipelineOut,
+      );
+      // Written even on failure, as VK_NULL_HANDLE; anything else is ours to destroy.
+      made.pipeline = pipelineOut[0]!;
+      this.#afterCompileCall('vkCreateComputePipelines', pipelineResult);
+    } catch (error) {
+      if (module) lib.symbols.vkDestroyShaderModule(device, module, null);
+      destroyAll();
+      throw error;
+    } finally {
+      this.#compileArenas.delete(arena);
+    }
+    lib.symbols.vkDestroyShaderModule(device, module, null);
+
+    const held = new Held<PipelineHandles>(made, () => {
+      this.#pipelines.delete(held);
+      destroyAll();
+    });
+    this.#pipelines.add(held);
+    return new VulkanPipeline(this, held, program);
+  }
+
+  /** After a compile call returns: fail on its result, or on dispose or failure meanwhile. */
+  #afterCompileCall(call: string, result: number): void {
+    if (result === VkResult.DeviceLost) {
+      const lost = new VulkanError(call, result, 'the device was lost while compiling');
+      deviceFail(this, lost, true);
+      throw lost;
+    }
+    check(call, result);
+    if (this.#disposing) {
+      throw new Error(`Vulkan device ${this.info.name} was disposed while compiling`);
+    }
     if (this.#failure) throw this.#failure;
   }
 
@@ -911,6 +1346,55 @@ export class VulkanBuffer {
   }
 }
 
+/** A compiled compute pipeline. Obtain through {@link VulkanDevice.compile}. */
+export class VulkanPipeline {
+  readonly entry: string;
+  /** Threads per workgroup, as the module declares them. */
+  readonly workgroup: readonly [number, number, number];
+  /** Storage buffers each dispatch binds. */
+  readonly bindings: number;
+  /** Bytes of the parameter block each dispatch supplies. */
+  readonly paramBytes: number;
+  #device: VulkanDevice;
+  #held: Held<PipelineHandles>;
+
+  static {
+    pipelineState = (pipeline) => ({ device: pipeline.#device, held: pipeline.#held });
+  }
+
+  constructor(device: VulkanDevice, held: Held<PipelineHandles>, program: CheckedProgram) {
+    this.#device = device;
+    this.#held = held;
+    this.entry = program.entry;
+    this.workgroup = program.workgroup;
+    this.bindings = program.bindings;
+    this.paramBytes = program.paramBytes;
+  }
+
+  /** Whether the pipeline is closed, or its device disposed. */
+  get closed(): boolean {
+    return this.#held.closed;
+  }
+
+  /** Stop new dispatches; the pipeline is destroyed once work using it has completed. */
+  close(): void {
+    this.#held.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+}
+
+/** A copy of `data`, so the caller may reuse its memory once the call returns. */
+function snapshot(data: ArrayBuffer | ArrayBufferView, what: string): Uint8Array {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+  }
+  throw new TypeError(`${what} must be an ArrayBuffer or a view of one`);
+}
+
 function range(value: unknown, what: string): number {
   if (!Number.isSafeInteger(value) || (value as number) < 0) {
     throw new RangeError(`Vulkan ${what} must be a non-negative integer, got ${String(value)}`);
@@ -950,6 +1434,9 @@ export class VulkanQueue {
     this.#held = new Held(handles, (owned) => {
       forget();
       for (const fence of owned.fences) lib.symbols.vkDestroyFence(native, fence, null);
+      for (const { pool } of owned.descriptorPools) {
+        lib.symbols.vkDestroyDescriptorPool(native, pool, null);
+      }
       if (owned.semaphore) lib.symbols.vkDestroySemaphore(native, owned.semaphore, null);
       lib.symbols.vkDestroyCommandPool(native, owned.pool, null);
     });
@@ -972,11 +1459,11 @@ export class VulkanQueue {
     if (!Array.isArray(commands))
       throw new TypeError('Vulkan submit requires an array of commands');
     const uses = new Set<Held<unknown>>();
-    const copies = commands.map((command, index) => this.#copy(command, index, uses));
+    const records = commands.map((command, index) => this.#command(command, index, uses));
     for (const held of uses) held.use();
     this.#held.use();
     try {
-      return this.#record(copies, [...uses]);
+      return this.#record(records, [...uses]);
     } catch (error) {
       for (const held of uses) held.done();
       this.#held.done();
@@ -996,9 +1483,16 @@ export class VulkanQueue {
     this.close();
   }
 
-  #copy(command: VulkanCommand, index: number, uses: Set<Held<unknown>>) {
+  #command(
+    command: VulkanCommand,
+    index: number,
+    uses: Set<Held<unknown>>,
+  ): CopyRecord | DispatchRecord {
     const at = `Vulkan command ${index}`;
-    if (command?.op !== 'copy') throw new TypeError(`${at}: unknown op ${String(command?.op)}`);
+    if (command?.op === 'dispatch') return this.#dispatch(command, at, uses);
+    if (command?.op !== 'copy') {
+      throw new TypeError(`${at}: unknown op ${String((command as { op?: unknown } | null)?.op)}`);
+    }
     const src = this.#buffer(command.src, `${at} source`, uses);
     const dst = this.#buffer(command.dst, `${at} destination`, uses);
     const srcOffset = range(command.srcOffset ?? 0, `${at} source offset`);
@@ -1010,7 +1504,86 @@ export class VulkanQueue {
     if (src === dst && srcOffset < dstOffset + size && dstOffset < srcOffset + size && size > 0) {
       throw new RangeError(`${at}: source and destination overlap within one buffer`);
     }
-    return { src: src.handle.buffer, dst: dst.handle.buffer, srcOffset, dstOffset, size };
+    return {
+      op: 'copy',
+      src: src.handle.buffer,
+      dst: dst.handle.buffer,
+      srcOffset,
+      dstOffset,
+      size,
+    };
+  }
+
+  #dispatch(command: VulkanDispatch, at: string, uses: Set<Held<unknown>>): DispatchRecord {
+    const { limits } = this.#device.info;
+    if (!(command.pipeline instanceof VulkanPipeline)) {
+      throw new TypeError(`${at}: the pipeline is not a Vulkan pipeline`);
+    }
+    const { device, held: pipeline } = pipelineState(command.pipeline);
+    if (device !== this.#device)
+      throw new TypeError(`${at}: the pipeline belongs to another device`);
+    if (pipeline.closed) throw new Error(`${at}: the pipeline is closed`);
+    const { entry, bindings: expected, paramBytes } = command.pipeline;
+    if (!Array.isArray(command.bindings) || command.bindings.length !== expected) {
+      throw new TypeError(
+        `${at}: ${entry} binds ${expected} buffers, got ${Array.isArray(command.bindings) ? command.bindings.length : 'none'}`,
+      );
+    }
+    const bindings = command.bindings.map((binding, i) => {
+      const where = `${at} binding ${i}`;
+      const buffer = binding instanceof VulkanBuffer ? binding : binding?.buffer;
+      const held = this.#buffer(buffer, where, uses);
+      const length = buffer.byteLength;
+      const offset = range(
+        binding instanceof VulkanBuffer ? 0 : (binding.offset ?? 0),
+        `${where} offset`,
+      );
+      const size = range(
+        binding instanceof VulkanBuffer ? length - offset : (binding.size ?? length - offset),
+        `${where} size`,
+      );
+      if (offset % limits.storageBufferAlignment !== 0) {
+        throw new RangeError(
+          `${where}: offset ${offset} is not a multiple of ${limits.storageBufferAlignment}`,
+        );
+      }
+      if (size === 0 || offset + size > length) {
+        throw new RangeError(
+          `${where}: bytes ${offset}..${offset + size} must be a non-empty range of a ${length}-byte buffer`,
+        );
+      }
+      if (size > limits.maxStorageBufferRange) {
+        throw new RangeError(
+          `${where}: ${size} bytes exceed the device's binding range of ${limits.maxStorageBufferRange}`,
+        );
+      }
+      return { buffer: held.handle.buffer, offset, size };
+    });
+    const params = command.params == null ? null : snapshot(command.params, `${at} parameters`);
+    if ((params?.byteLength ?? 0) !== paramBytes) {
+      throw new RangeError(
+        `${at}: ${entry} takes ${paramBytes} parameter bytes, got ${params?.byteLength ?? 0}`,
+      );
+    }
+    const groups = command.groups;
+    if (!Array.isArray(groups) || groups.length !== 3) {
+      throw new TypeError(`${at}: groups must be three integers`);
+    }
+    groups.forEach((n, axis) => {
+      if (range(n, `${at} group count`) > limits.maxWorkgroupCount[axis]!) {
+        throw new RangeError(
+          `${at}: ${n} groups along axis ${axis} exceed the device limit of ${limits.maxWorkgroupCount[axis]}`,
+        );
+      }
+    });
+    uses.add(pipeline as Held<unknown>);
+    return {
+      op: 'dispatch',
+      pipeline,
+      bindings,
+      params: params && params.byteLength > 0 ? params : null,
+      groups: [groups[0]!, groups[1]!, groups[2]!],
+    };
   }
 
   #buffer(value: unknown, at: string, uses: Set<Held<unknown>>): Held<BufferHandles> {
@@ -1022,30 +1595,35 @@ export class VulkanQueue {
     return held;
   }
 
-  #record(
-    copies: { src: bigint; dst: bigint; srcOffset: number; dstOffset: number; size: number }[],
-    uses: Held<unknown>[],
-  ): Promise<void> {
+  #record(records: (CopyRecord | DispatchRecord)[], uses: Held<unknown>[]): Promise<void> {
     const lib = this.#lib;
     const native = deviceParts(this.#device).device;
     const handles = this.#held.handle;
     const arena = new Arena();
     const out = slot();
-    check(
-      'vkAllocateCommandBuffers',
-      lib.symbols.vkAllocateCommandBuffers(
-        native,
-        arena.struct(VkCommandBufferAllocateInfo, {
-          sType: StructureType.CommandBufferAllocateInfo,
-          commandPool: handles.pool,
-          commandBufferCount: 1,
-        }),
-        out,
-      ),
+    // A dispatch with no groups records nothing, so it needs no descriptor set.
+    const dispatches = records.filter(
+      (record): record is DispatchRecord => record.op === 'dispatch' && !record.groups.includes(0),
     );
-    const commandBuffer = readPointer(out);
+    const bound = dispatches.filter((dispatch) => dispatch.bindings.length > 0);
+    const descriptors = bound.length > 0 ? this.#descriptorPool(bound) : null;
+    let commandBuffer: NativePointer = null;
     let fence = 0n;
     try {
+      const sets = descriptors ? this.#descriptorSets(descriptors, bound, arena) : new Map();
+      check(
+        'vkAllocateCommandBuffers',
+        lib.symbols.vkAllocateCommandBuffers(
+          native,
+          arena.struct(VkCommandBufferAllocateInfo, {
+            sType: StructureType.CommandBufferAllocateInfo,
+            commandPool: handles.pool,
+            commandBufferCount: 1,
+          }),
+          out,
+        ),
+      );
+      commandBuffer = readPointer(out);
       check(
         'vkBeginCommandBuffer',
         lib.symbols.vkBeginCommandBuffer(
@@ -1057,18 +1635,25 @@ export class VulkanQueue {
         ),
       );
       const memory = Access.MemoryRead | Access.MemoryWrite;
-      // Orders this submission after everything earlier on the VkQueue.
+      // Orders this submission after everything earlier on the VkQueue, and
+      // each command after the one before it, whichever stage either ran in.
       this.#barrier(commandBuffer, PipelineStage.AllCommands, Access.MemoryWrite, memory);
-      copies.forEach((copy, index) => {
-        if (index > 0)
+      records.forEach((record, index) => {
+        if (index > 0) {
           this.#barrier(commandBuffer, PipelineStage.AllCommands, Access.MemoryWrite, memory);
-        if (copy.size === 0) return;
+        }
+        if (record.op === 'dispatch') {
+          if (!record.groups.includes(0))
+            this.#recordDispatch(commandBuffer, record, sets.get(record));
+          return;
+        }
+        if (record.size === 0) return;
         const region = arena.struct(VkBufferCopy, {
-          srcOffset: BigInt(copy.srcOffset),
-          dstOffset: BigInt(copy.dstOffset),
-          size: BigInt(copy.size),
+          srcOffset: BigInt(record.srcOffset),
+          dstOffset: BigInt(record.dstOffset),
+          size: BigInt(record.size),
         });
-        lib.symbols.vkCmdCopyBuffer(commandBuffer, copy.src, copy.dst, 1, region);
+        lib.symbols.vkCmdCopyBuffer(commandBuffer, record.src, record.dst, 1, region);
       });
       // Makes device writes available to host reads once the submission completes.
       this.#barrier(commandBuffer, PipelineStage.Host, Access.MemoryWrite, Access.HostRead);
@@ -1096,15 +1681,155 @@ export class VulkanQueue {
         lib.symbols.vkQueueSubmit(deviceParts(this.#device).queue, 1, info, fence),
       );
       this.#counter = value;
+      const submitted = commandBuffer;
       return new Promise<void>((resolve, reject) => {
-        this.#pending.push({ commandBuffer, value, fence, uses, resolve, reject, settled: false });
+        this.#pending.push({
+          commandBuffer: submitted,
+          value,
+          fence,
+          descriptors,
+          uses,
+          resolve,
+          reject,
+          settled: false,
+        });
         this.#pump();
       });
     } catch (error) {
       if (fence) handles.fences.push(fence);
-      this.#freeCommandBuffer(commandBuffer);
+      if (commandBuffer) this.#freeCommandBuffer(commandBuffer);
+      if (descriptors) this.#returnDescriptorPool(descriptors, true);
       throw error;
     }
+  }
+
+  #recordDispatch(
+    commandBuffer: NativePointer,
+    dispatch: DispatchRecord,
+    set: bigint | undefined,
+  ): void {
+    const lib = this.#lib;
+    const { pipeline, layout } = dispatch.pipeline.handle;
+    lib.symbols.vkCmdBindPipeline(commandBuffer, PipelineBindPoint.Compute, pipeline);
+    if (set !== undefined) {
+      lib.symbols.vkCmdBindDescriptorSets(
+        commandBuffer,
+        PipelineBindPoint.Compute,
+        layout,
+        0,
+        1,
+        BigUint64Array.of(set),
+        0,
+        null,
+      );
+    }
+    if (dispatch.params) {
+      lib.symbols.vkCmdPushConstants(
+        commandBuffer,
+        layout,
+        ShaderStage.Compute,
+        0,
+        dispatch.params.byteLength,
+        dispatch.params,
+      );
+    }
+    const [x, y, z] = dispatch.groups;
+    lib.symbols.vkCmdDispatch(commandBuffer, x, y, z);
+  }
+
+  /** A descriptor pool for one submission's dispatches: a free one that fits, or a new one. */
+  #descriptorPool(dispatches: readonly DispatchRecord[]): DescriptorPool {
+    const sets = dispatches.length;
+    const descriptors = dispatches.reduce((sum, dispatch) => sum + dispatch.bindings.length, 0);
+    const free = this.#held.handle.descriptorPools;
+    const fit = free.findIndex((pool) => pool.sets >= sets && pool.descriptors >= descriptors);
+    if (fit >= 0) return free.splice(fit, 1)[0]!;
+    const capacity = {
+      sets: Math.max(POOL_SETS, sets),
+      descriptors: Math.max(POOL_DESCRIPTORS, descriptors),
+    };
+    const arena = new Arena();
+    const out = slot();
+    check(
+      'vkCreateDescriptorPool',
+      this.#lib.symbols.vkCreateDescriptorPool(
+        deviceParts(this.#device).device,
+        arena.struct(VkDescriptorPoolCreateInfo, {
+          sType: StructureType.DescriptorPoolCreateInfo,
+          maxSets: capacity.sets,
+          poolSizeCount: 1,
+          pPoolSizes: arena.struct(VkDescriptorPoolSize, {
+            type: DescriptorType.StorageBuffer,
+            descriptorCount: capacity.descriptors,
+          }),
+        }),
+        null,
+        out,
+      ),
+    );
+    return { pool: readU64(out), ...capacity };
+  }
+
+  /** Allocate and write one descriptor set per dispatch. */
+  #descriptorSets(
+    pool: DescriptorPool,
+    dispatches: readonly DispatchRecord[],
+    arena: Arena,
+  ): Map<DispatchRecord, bigint> {
+    const lib = this.#lib;
+    const native = deviceParts(this.#device).device;
+    const sets = new BigUint64Array(dispatches.length);
+    check(
+      'vkAllocateDescriptorSets',
+      lib.symbols.vkAllocateDescriptorSets(
+        native,
+        arena.struct(VkDescriptorSetAllocateInfo, {
+          sType: StructureType.DescriptorSetAllocateInfo,
+          descriptorPool: pool.pool,
+          descriptorSetCount: dispatches.length,
+          pSetLayouts: arena.u64s(dispatches.map((dispatch) => dispatch.pipeline.handle.setLayout)),
+        }),
+        sets,
+      ),
+    );
+    const writes: Record<string, bigint | number | ArrayBuffer>[] = [];
+    dispatches.forEach((dispatch, index) => {
+      dispatch.bindings.forEach((binding, dstBinding) => {
+        writes.push({
+          sType: StructureType.WriteDescriptorSet,
+          dstSet: sets[index]!,
+          dstBinding,
+          descriptorCount: 1,
+          descriptorType: DescriptorType.StorageBuffer,
+          pBufferInfo: arena.struct(VkDescriptorBufferInfo, {
+            buffer: binding.buffer,
+            offset: BigInt(binding.offset),
+            range: BigInt(binding.size),
+          }),
+        });
+      });
+    });
+    lib.symbols.vkUpdateDescriptorSets(
+      native,
+      writes.length,
+      arena.array(VkWriteDescriptorSet, writes),
+      0,
+      null,
+    );
+    return new Map(dispatches.map((dispatch, index) => [dispatch, sets[index]!]));
+  }
+
+  /** Reset `pool` for reuse, or destroy it when its work was abandoned or the reset fails. */
+  #returnDescriptorPool(pool: DescriptorPool, reusable: boolean): void {
+    const native = deviceParts(this.#device).device;
+    if (
+      reusable &&
+      this.#lib.symbols.vkResetDescriptorPool(native, pool.pool, 0) === VkResult.Success
+    ) {
+      this.#held.handle.descriptorPools.push(pool);
+      return;
+    }
+    this.#lib.symbols.vkDestroyDescriptorPool(native, pool.pool, null);
   }
 
   #barrier(commandBuffer: NativePointer, dstStage: number, srcAccess: number, dstAccess: number) {
@@ -1297,6 +2022,7 @@ export class VulkanQueue {
       if (reusable) this.#held.handle.fences.push(entry.fence);
       else this.#lib.symbols.vkDestroyFence(deviceParts(this.#device).device, entry.fence, null);
     }
+    if (entry.descriptors) this.#returnDescriptorPool(entry.descriptors, reusable);
     for (const held of entry.uses) held.done();
     if (!entry.settled) {
       entry.settled = true;

@@ -3,16 +3,21 @@
  * tests that no real driver can be made to produce on demand.
  *
  * It reads the same structures a driver reads, keeps buffer contents in host
- * memory, runs a submission's copies when the submission completes, and
- * records every call. It also records misuse a real driver would punish:
- * destroying an object a pending submission or a native wait still uses, or
- * destroying the device while its children live. Tests assert that list is
- * empty.
+ * memory, runs a submission's copies and dispatches in recorded order when
+ * the submission completes, and records every call. A dispatch runs the JS
+ * kernel registered under its entry point's name in `kernels`, over the
+ * buffer ranges its descriptor set binds. It also records misuse a real
+ * driver would punish: destroying an object a pending submission, a native
+ * wait, or a compile still uses, recording a dispatch whose bindings or push
+ * constants disagree with its pipeline layout, or destroying the device
+ * while its children live. Tests assert that list is empty.
  *
  * Completion is automatic on the next macrotask unless `hold` is set, in
- * which case `complete()` finishes submissions in order. Waits honour the
- * timeout they are given and reject anything longer than `maxWaitNs`, so an
- * unbounded wait fails the test instead of hanging it.
+ * which case `complete()` finishes submissions in order. Compiles likewise
+ * return on the next macrotask unless `holdCompiles` is set, in which case
+ * `finishCompiles()` returns them. Waits honour the timeout they are given
+ * and reject anything longer than `maxWaitNs`, so an unbounded wait fails
+ * the test instead of hanging it.
  */
 import { Pointer } from 'fino:ffi';
 import type { VulkanLibrary } from 'internal:vulkan';
@@ -22,12 +27,25 @@ import {
   StructureType,
   VkBufferCopy,
   VkBufferCreateInfo,
+  VkComputePipelineCreateInfo,
+  VkDescriptorBufferInfo,
+  VkDescriptorPoolCreateInfo,
+  VkDescriptorPoolSize,
+  VkDescriptorSetAllocateInfo,
+  VkDescriptorSetLayoutCreateInfo,
   VkDeviceCreateInfo,
   VkMemoryAllocateInfo,
+  VkPhysicalDeviceLimits,
+  VkPhysicalDeviceProperties,
+  VkPipelineLayoutCreateInfo,
+  VkPipelineShaderStageCreateInfo,
+  VkPushConstantRange,
   VkSemaphoreTypeCreateInfo,
   VkSemaphoreWaitInfo,
+  VkShaderModuleCreateInfo,
   VkSubmitInfo,
   VkTimelineSemaphoreSubmitInfo,
+  VkWriteDescriptorSet,
   makeVersion,
 } from 'internal:vulkan/structs';
 
@@ -35,6 +53,39 @@ const SUCCESS = 0;
 const NOT_READY = 1;
 const TIMEOUT = 2;
 const DEVICE_LOST = -4;
+const OUT_OF_POOL_MEMORY = -1000069000;
+
+/** What a fake dispatch's kernel sees. */
+export interface FakeDispatch {
+  /** Each binding's bytes, aliasing the fake's buffer memory. */
+  readonly buffers: readonly Uint8Array[];
+  readonly params: Uint8Array;
+  readonly groups: readonly [number, number, number];
+}
+
+/** A JS stand-in for a compiled entry point. */
+export type FakeKernel = (dispatch: FakeDispatch) => void;
+
+/** Device limits the stand-in reports; lavapipe's by default. */
+export interface FakeLimits {
+  maxStorageBufferRange: number;
+  maxPushConstantsSize: number;
+  maxPerStageDescriptorStorageBuffers: number;
+  maxComputeWorkGroupCount: readonly [number, number, number];
+  maxComputeWorkGroupInvocations: number;
+  maxComputeWorkGroupSize: readonly [number, number, number];
+  minStorageBufferOffsetAlignment: number;
+}
+
+const DEFAULT_LIMITS: FakeLimits = {
+  maxStorageBufferRange: 1 << 27,
+  maxPushConstantsSize: 256,
+  maxPerStageDescriptorStorageBuffers: 64,
+  maxComputeWorkGroupCount: [65535, 65535, 65535],
+  maxComputeWorkGroupInvocations: 1024,
+  maxComputeWorkGroupSize: [1024, 1024, 64],
+  minStorageBufferOffsetAlignment: 16,
+};
 
 /** What the stand-in device reports. */
 export interface FakeOptions {
@@ -52,9 +103,12 @@ export interface FakeOptions {
   fail?: Readonly<Record<string, number>>;
   /** The longest native wait accepted, in nanoseconds. */
   maxWaitNs?: bigint;
+  /** Limits to report instead of the defaults. */
+  limits?: Partial<FakeLimits>;
 }
 
 interface Copy {
+  kind: 'copy';
   src: bigint;
   dst: bigint;
   srcOffset: number;
@@ -62,12 +116,35 @@ interface Copy {
   size: number;
 }
 
+interface Binding {
+  buffer: bigint;
+  offset: number;
+  range: number;
+}
+
+interface Dispatch {
+  kind: 'dispatch';
+  pipeline: bigint;
+  set: bigint;
+  bindings: Binding[];
+  params: Uint8Array;
+  groups: [number, number, number];
+}
+
+interface CommandBuffer {
+  pool: bigint;
+  ops: (Copy | Dispatch)[];
+  barriers: number;
+  bound: { pipeline: bigint; set: bigint; params: Uint8Array };
+}
+
 interface Batch {
   commandBuffer: bigint;
   semaphore: bigint;
   value: bigint;
   fence: bigint;
-  buffers: Set<bigint>;
+  /** Every object the submission reads, which must outlive it. */
+  objects: Set<bigint>;
 }
 
 interface Waiter {
@@ -131,20 +208,33 @@ export class FakeVulkan {
   timelineEnabled = false;
   /** Hold submissions until `complete()`. */
   hold = false;
+  /** Hold compiles until `finishCompiles()`. */
+  holdCompiles = false;
+  /** Every module the stand-in compiled, as it read the words. */
+  readonly modules: Uint32Array[] = [];
+  /** JS stand-ins for compiled entry points, by name. */
+  readonly kernels = new Map<string, FakeKernel>();
   /**
    * Thrown synchronously by every native wait while set, as async FFI does in
    * a sandbox Realm, instead of returning a promise.
    */
   waitError: Error | null = null;
 
-  #options: Required<Omit<FakeOptions, 'fail'>>;
+  #options: Required<Omit<FakeOptions, 'fail' | 'limits'>> & { limits: FakeLimits };
   #next = 1n;
   #buffers = new Map<bigint, { size: number; memory: bigint }>();
   #memory = new Map<bigint, { bytes: Uint8Array; host: boolean }>();
   #pools = new Set<bigint>();
-  #commandBuffers = new Map<bigint, { pool: bigint; copies: Copy[]; barriers: number }>();
+  #commandBuffers = new Map<bigint, CommandBuffer>();
   #fences = new Map<bigint, boolean>();
   #semaphores = new Map<bigint, { timeline: boolean; value: bigint }>();
+  #modules = new Set<bigint>();
+  #setLayouts = new Map<bigint, number>();
+  #pipelineLayouts = new Map<bigint, { setLayout: bigint; pushBytes: number }>();
+  #pipelines = new Map<bigint, { entry: string; layout: bigint }>();
+  #descriptorPools = new Map<bigint, { maxSets: number; descriptors: number; sets: Set<bigint> }>();
+  #sets = new Map<bigint, { pool: bigint; layout: bigint; bindings: Map<number, Binding> }>();
+  #compiles = new Set<{ objects: bigint[]; finish: () => void }>();
   #batches: Batch[] = [];
   #waiters = new Set<Waiter>();
   #devices = 0;
@@ -160,12 +250,13 @@ export class FakeVulkan {
         MemoryProperty.HostVisible | MemoryProperty.HostCoherent,
       ],
       maxWaitNs: options.maxWaitNs ?? 1_000_000_000n,
+      limits: { ...DEFAULT_LIMITS, ...options.limits },
     };
     this.fail = { ...options.fail };
     this.library = { symbols: this.#symbols() as VulkanLibrary['symbols'] };
   }
 
-  /** Native objects still alive: buffers, memory, pools, fences, and semaphores. */
+  /** Native objects still alive. */
   get live() {
     return {
       buffers: this.#buffers.size,
@@ -174,6 +265,11 @@ export class FakeVulkan {
       commandBuffers: this.#commandBuffers.size,
       fences: this.#fences.size,
       semaphores: this.#semaphores.size,
+      modules: this.#modules.size,
+      setLayouts: this.#setLayouts.size,
+      pipelineLayouts: this.#pipelineLayouts.size,
+      pipelines: this.#pipelines.size,
+      descriptorPools: this.#descriptorPools.size,
       devices: this.#devices,
     };
   }
@@ -188,19 +284,56 @@ export class FakeVulkan {
     return this.#waiters.size;
   }
 
+  /** Compile calls not yet returned. */
+  get compiling(): number {
+    return this.#compiles.size;
+  }
+
+  /** Descriptor sets currently allocated from any pool. */
+  get descriptorSets(): number {
+    return this.#sets.size;
+  }
+
   /** Barriers recorded in the command buffer of every pending submission. */
   barriers(): number[] {
     return this.#batches.map((batch) => this.#commandBuffers.get(batch.commandBuffer)!.barriers);
+  }
+
+  /** The kinds of operation recorded in every pending submission, in order. */
+  recorded(): string[][] {
+    return this.#batches.map((batch) =>
+      this.#commandBuffers.get(batch.commandBuffer)!.ops.map((op) => op.kind),
+    );
+  }
+
+  /** Return up to `count` held compile calls, oldest first. */
+  finishCompiles(count = Infinity): void {
+    for (const compile of [...this.#compiles].slice(0, count)) compile.finish();
   }
 
   /** Finish up to `count` held submissions, in order. */
   complete(count = Infinity): void {
     for (let i = 0; i < count && this.#batches.length > 0 && !this.lost; i++) {
       const batch = this.#batches.shift()!;
-      for (const copy of this.#commandBuffers.get(batch.commandBuffer)?.copies ?? []) {
-        const src = this.#memory.get(this.#buffers.get(copy.src)!.memory)!.bytes;
-        const dst = this.#memory.get(this.#buffers.get(copy.dst)!.memory)!.bytes;
-        dst.set(src.subarray(copy.srcOffset, copy.srcOffset + copy.size), copy.dstOffset);
+      for (const op of this.#commandBuffers.get(batch.commandBuffer)?.ops ?? []) {
+        if (op.kind === 'copy') {
+          const src = this.#bytes(op.src);
+          this.#bytes(op.dst).set(src.subarray(op.srcOffset, op.srcOffset + op.size), op.dstOffset);
+          continue;
+        }
+        const entry = this.#pipelines.get(op.pipeline)?.entry ?? '';
+        const kernel = this.kernels.get(entry);
+        if (!kernel) {
+          this.violations.push(`dispatched ${entry}, which has no fake kernel`);
+          continue;
+        }
+        kernel({
+          buffers: op.bindings.map((b) =>
+            this.#bytes(b.buffer).subarray(b.offset, b.offset + b.range),
+          ),
+          params: op.params,
+          groups: op.groups,
+        });
       }
       if (batch.fence) this.#fences.set(batch.fence, true);
       const semaphore = this.#semaphores.get(batch.semaphore);
@@ -221,6 +354,10 @@ export class FakeVulkan {
     if (first) this.#settle(first, DEVICE_LOST);
   }
 
+  #bytes(buffer: bigint): Uint8Array {
+    return this.#memory.get(this.#buffers.get(buffer)!.memory)!.bytes;
+  }
+
   #id(): bigint {
     return this.#next++;
   }
@@ -235,10 +372,33 @@ export class FakeVulkan {
     return result;
   }
 
-  #inFlight(kind: 'buffer' | 'commandBuffer', id: bigint): boolean {
-    return this.#batches.some((batch) =>
-      kind === 'buffer' ? batch.buffers.has(id) : batch.commandBuffer === id,
-    );
+  /** Whether a pending submission uses `id`, or records into it. */
+  #inFlight(id: bigint): boolean {
+    return this.#batches.some((batch) => batch.commandBuffer === id || batch.objects.has(id));
+  }
+
+  /** Destroying `id` while a submission or compile uses it is a violation. */
+  #checkFree(call: string, id: bigint): void {
+    if (this.#inFlight(id)) this.violations.push(`${call} ${id} while in flight`);
+    for (const compile of this.#compiles) {
+      if (compile.objects.includes(id)) this.violations.push(`${call} ${id} during a compile`);
+    }
+  }
+
+  /** An asynchronous compile call: returns on a later macrotask, or when released. */
+  #compile(name: string, objects: bigint[], run: () => number): Promise<number> {
+    this.calls.push(name);
+    return new Promise((resolve) => {
+      const compile = {
+        objects,
+        finish: () => {
+          if (!this.#compiles.delete(compile)) return;
+          resolve(run());
+        },
+      };
+      this.#compiles.add(compile);
+      if (!this.holdCompiles) setTimeout(compile.finish, 0);
+    });
   }
 
   #waitedOn(id: bigint): boolean {
@@ -330,6 +490,24 @@ export class FakeVulkan {
           writeU32(out, 0x1234, 8);
           writeU32(out, 2, 16);
           out.set(new TextEncoder().encode('stand-in'), 20);
+          const l = options.limits;
+          VkPhysicalDeviceLimits.write(
+            out.buffer as ArrayBuffer,
+            {
+              maxStorageBufferRange: l.maxStorageBufferRange,
+              maxPushConstantsSize: l.maxPushConstantsSize,
+              maxPerStageDescriptorStorageBuffers: l.maxPerStageDescriptorStorageBuffers,
+              maxComputeWorkGroupCount0: l.maxComputeWorkGroupCount[0],
+              maxComputeWorkGroupCount1: l.maxComputeWorkGroupCount[1],
+              maxComputeWorkGroupCount2: l.maxComputeWorkGroupCount[2],
+              maxComputeWorkGroupInvocations: l.maxComputeWorkGroupInvocations,
+              maxComputeWorkGroupSize0: l.maxComputeWorkGroupSize[0],
+              maxComputeWorkGroupSize1: l.maxComputeWorkGroupSize[1],
+              maxComputeWorkGroupSize2: l.maxComputeWorkGroupSize[2],
+              minStorageBufferOffsetAlignment: BigInt(l.minStorageBufferOffsetAlignment),
+            },
+            out.byteOffset + VkPhysicalDeviceProperties.offsetOf('limits'),
+          );
         },
       ),
       vkGetPhysicalDeviceQueueFamilyProperties: log(
@@ -381,9 +559,12 @@ export class FakeVulkan {
       vkDestroyDevice: log('vkDestroyDevice', () => {
         this.#devices--;
         const live = this.live;
-        const children = live.buffers + live.memory + live.pools + live.fences + live.semaphores;
+        const children = Object.entries(live)
+          .filter(([kind]) => kind !== 'devices' && kind !== 'commandBuffers')
+          .reduce((sum, [, n]) => sum + n, 0);
         if (children > 0) this.violations.push(`vkDestroyDevice with ${children} live children`);
         if (this.#waiters.size > 0) this.violations.push('vkDestroyDevice during a native wait');
+        if (this.#compiles.size > 0) this.violations.push('vkDestroyDevice during a compile');
       }),
       vkGetDeviceQueue: log(
         'vkGetDeviceQueue',
@@ -403,8 +584,7 @@ export class FakeVulkan {
         },
       ),
       vkDestroyBuffer: log('vkDestroyBuffer', (_d: unknown, id: bigint) => {
-        if (this.#inFlight('buffer', id))
-          this.violations.push(`vkDestroyBuffer ${id} while in flight`);
+        if (this.#inFlight(id)) this.violations.push(`vkDestroyBuffer ${id} while in flight`);
         this.#buffers.delete(id);
       }),
       vkGetBufferMemoryRequirements: log(
@@ -456,7 +636,7 @@ export class FakeVulkan {
       vkCreateCommandPool: create('vkCreateCommandPool', (_args, id) => this.#pools.add(id)),
       vkDestroyCommandPool: log('vkDestroyCommandPool', (_d: unknown, id: bigint) => {
         for (const [cb, state] of this.#commandBuffers) {
-          if (state.pool === id && this.#inFlight('commandBuffer', cb)) {
+          if (state.pool === id && this.#inFlight(cb)) {
             this.violations.push(`vkDestroyCommandPool ${id} while its work is in flight`);
           }
           if (state.pool === id) this.#commandBuffers.delete(cb);
@@ -470,7 +650,12 @@ export class FakeVulkan {
           if (result !== SUCCESS) return result;
           const id = this.#id();
           const pool = new DataView(info).getBigUint64(16, true);
-          this.#commandBuffers.set(id, { pool, copies: [], barriers: 0 });
+          this.#commandBuffers.set(id, {
+            pool,
+            ops: [],
+            barriers: 0,
+            bound: { pipeline: 0n, set: 0n, params: new Uint8Array(0) },
+          });
           writeU64(out, id);
           return SUCCESS;
         },
@@ -479,7 +664,7 @@ export class FakeVulkan {
         'vkFreeCommandBuffers',
         (_d: unknown, _pool: bigint, count: number, list: BigUint64Array) => {
           for (let i = 0; i < count; i++) {
-            if (this.#inFlight('commandBuffer', list[i]!)) {
+            if (this.#inFlight(list[i]!)) {
               this.violations.push(`vkFreeCommandBuffers ${list[i]} while in flight`);
             }
             this.#commandBuffers.delete(list[i]!);
@@ -491,7 +676,8 @@ export class FakeVulkan {
       vkCmdCopyBuffer: log(
         'vkCmdCopyBuffer',
         (cb: ArrayBuffer, src: bigint, dst: bigint, _count: number, region: ArrayBuffer) => {
-          this.#commandBuffers.get(idOf(cb))!.copies.push({
+          this.#commandBuffers.get(idOf(cb))!.ops.push({
+            kind: 'copy',
             src,
             dst,
             srcOffset: Number(VkBufferCopy.u64(region, 'srcOffset')),
@@ -524,16 +710,240 @@ export class FakeVulkan {
               'signalled a timeline value without the timeline feature and type',
             );
           }
-          const buffers = new Set<bigint>();
-          for (const copy of this.#commandBuffers.get(commandBuffer)!.copies) {
-            buffers.add(copy.src);
-            buffers.add(copy.dst);
-          }
-          this.#batches.push({ commandBuffer, semaphore, value, fence, buffers });
+          const objects = this.#usedBy(commandBuffer);
+          this.#batches.push({ commandBuffer, semaphore, value, fence, objects });
           if (!this.hold) setTimeout(() => this.complete(1), 0);
           return SUCCESS;
         },
       ),
+      vkCreateShaderModule: (_d: unknown, info: ArrayBuffer, _a: unknown, out: Uint8Array) =>
+        this.#compile('vkCreateShaderModule', [], () => {
+          // Read as the blocking-pool thread would: after the call has returned to JS.
+          const words = new Uint32Array(
+            memory(
+              VkShaderModuleCreateInfo.u64(info, 'pCode'),
+              Number(VkShaderModuleCreateInfo.u64(info, 'codeSize')),
+            ).buffer,
+          );
+          this.modules.push(words);
+          const result = this.#forced('vkCreateShaderModule');
+          if (result !== SUCCESS) return result;
+          const id = this.#id();
+          this.#modules.add(id);
+          writeU64(out, id);
+          return SUCCESS;
+        }),
+      vkDestroyShaderModule: log('vkDestroyShaderModule', (_d: unknown, id: bigint) => {
+        this.#checkFree('vkDestroyShaderModule', id);
+        this.#modules.delete(id);
+      }),
+      vkCreateDescriptorSetLayout: create('vkCreateDescriptorSetLayout', (args, id) => {
+        this.#setLayouts.set(id, VkDescriptorSetLayoutCreateInfo.u32(args[1], 'bindingCount'));
+      }),
+      vkDestroyDescriptorSetLayout: log(
+        'vkDestroyDescriptorSetLayout',
+        (_d: unknown, id: bigint) => {
+          this.#checkFree('vkDestroyDescriptorSetLayout', id);
+          this.#setLayouts.delete(id);
+        },
+      ),
+      vkCreatePipelineLayout: create('vkCreatePipelineLayout', (args, id) => {
+        const info = args[1] as ArrayBuffer;
+        const sets = VkPipelineLayoutCreateInfo.u32(info, 'setLayoutCount');
+        const ranges = VkPipelineLayoutCreateInfo.u32(info, 'pushConstantRangeCount');
+        const setLayout = sets ? u64At(VkPipelineLayoutCreateInfo.u64(info, 'pSetLayouts')) : 0n;
+        if (setLayout && !this.#setLayouts.has(setLayout)) {
+          this.violations.push(`vkCreatePipelineLayout with unknown set layout ${setLayout}`);
+        }
+        const range = ranges
+          ? memory(VkPipelineLayoutCreateInfo.u64(info, 'pPushConstantRanges'), 12)
+          : null;
+        this.#pipelineLayouts.set(id, {
+          setLayout,
+          pushBytes: range ? VkPushConstantRange.u32(range, 'size') : 0,
+        });
+      }),
+      vkDestroyPipelineLayout: log('vkDestroyPipelineLayout', (_d: unknown, id: bigint) => {
+        this.#checkFree('vkDestroyPipelineLayout', id);
+        this.#pipelineLayouts.delete(id);
+      }),
+      vkCreateComputePipelines: (
+        _d: unknown,
+        cache: bigint,
+        count: number,
+        info: ArrayBuffer,
+        _a: unknown,
+        out: BigUint64Array,
+      ) => {
+        if (cache !== 0n || count !== 1) this.violations.push('vkCreateComputePipelines batch');
+        const base = VkComputePipelineCreateInfo.offsetOf('stage');
+        const module = VkPipelineShaderStageCreateInfo.u64(info, 'module', base);
+        const layout = VkComputePipelineCreateInfo.u64(info, 'layout');
+        const nameAt = VkPipelineShaderStageCreateInfo.u64(info, 'pName', base);
+        return this.#compile('vkCreateComputePipelines', [module, layout], () => {
+          const raw = memory(nameAt, 64);
+          const entry = new TextDecoder().decode(raw.subarray(0, raw.indexOf(0)));
+          out[0] = 0n;
+          if (!this.#modules.has(module)) {
+            this.violations.push('vkCreateComputePipelines with a destroyed module');
+          }
+          const result = this.#forced('vkCreateComputePipelines');
+          if (result !== SUCCESS) return result;
+          const id = this.#id();
+          this.#pipelines.set(id, { entry, layout });
+          out[0] = id;
+          return SUCCESS;
+        });
+      },
+      vkDestroyPipeline: log('vkDestroyPipeline', (_d: unknown, id: bigint) => {
+        this.#checkFree('vkDestroyPipeline', id);
+        this.#pipelines.delete(id);
+      }),
+      vkCreateDescriptorPool: create('vkCreateDescriptorPool', (args, id) => {
+        const info = args[1] as ArrayBuffer;
+        const size = memory(VkDescriptorPoolCreateInfo.u64(info, 'pPoolSizes'), 8);
+        this.#descriptorPools.set(id, {
+          maxSets: VkDescriptorPoolCreateInfo.u32(info, 'maxSets'),
+          descriptors: VkDescriptorPoolSize.u32(size, 'descriptorCount'),
+          sets: new Set(),
+        });
+      }),
+      vkDestroyDescriptorPool: log('vkDestroyDescriptorPool', (_d: unknown, id: bigint) => {
+        this.#checkFree('vkDestroyDescriptorPool', id);
+        for (const set of this.#descriptorPools.get(id)?.sets ?? []) this.#sets.delete(set);
+        this.#descriptorPools.delete(id);
+      }),
+      vkResetDescriptorPool: log('vkResetDescriptorPool', (_d: unknown, id: bigint) => {
+        this.#checkFree('vkResetDescriptorPool', id);
+        const result = this.#forced('vkResetDescriptorPool');
+        if (result !== SUCCESS) return result;
+        const pool = this.#descriptorPools.get(id)!;
+        for (const set of pool.sets) this.#sets.delete(set);
+        pool.sets.clear();
+        return SUCCESS;
+      }),
+      vkAllocateDescriptorSets: log(
+        'vkAllocateDescriptorSets',
+        (_d: unknown, info: ArrayBuffer, out: BigUint64Array) => {
+          const result = this.#forced('vkAllocateDescriptorSets');
+          if (result !== SUCCESS) return result;
+          const poolId = VkDescriptorSetAllocateInfo.u64(info, 'descriptorPool');
+          const pool = this.#descriptorPools.get(poolId)!;
+          const count = VkDescriptorSetAllocateInfo.u32(info, 'descriptorSetCount');
+          const layouts = Array.from({ length: count }, (_, i) =>
+            u64At(VkDescriptorSetAllocateInfo.u64(info, 'pSetLayouts'), i),
+          );
+          let used = 0;
+          for (const set of pool.sets) used += this.#setLayouts.get(this.#sets.get(set)!.layout)!;
+          const wanted = layouts.reduce((sum, layout) => sum + this.#setLayouts.get(layout)!, 0);
+          if (pool.sets.size + count > pool.maxSets || used + wanted > pool.descriptors) {
+            return OUT_OF_POOL_MEMORY;
+          }
+          layouts.forEach((layout, i) => {
+            const id = this.#id();
+            this.#sets.set(id, { pool: poolId, layout, bindings: new Map() });
+            pool.sets.add(id);
+            out[i] = id;
+          });
+          return SUCCESS;
+        },
+      ),
+      vkUpdateDescriptorSets: log(
+        'vkUpdateDescriptorSets',
+        (_d: unknown, count: number, writes: ArrayBuffer) => {
+          for (let i = 0; i < count; i++) {
+            const at = i * VkWriteDescriptorSet.size;
+            const set = this.#sets.get(VkWriteDescriptorSet.u64(writes, 'dstSet', at));
+            if (!set) {
+              this.violations.push('vkUpdateDescriptorSets on a freed set');
+              continue;
+            }
+            const n = VkWriteDescriptorSet.u32(writes, 'descriptorCount', at);
+            const info = VkWriteDescriptorSet.u64(writes, 'pBufferInfo', at);
+            for (let j = 0; j < n; j++) {
+              const one = memory(info + BigInt(j * VkDescriptorBufferInfo.size), 24);
+              const binding = {
+                buffer: VkDescriptorBufferInfo.u64(one, 'buffer'),
+                offset: Number(VkDescriptorBufferInfo.u64(one, 'offset')),
+                range: Number(VkDescriptorBufferInfo.u64(one, 'range')),
+              };
+              const state = this.#buffers.get(binding.buffer);
+              if (!state || binding.offset + binding.range > state.size) {
+                this.violations.push('vkUpdateDescriptorSets with a range outside its buffer');
+              }
+              if (binding.offset % options.limits.minStorageBufferOffsetAlignment !== 0) {
+                this.violations.push('vkUpdateDescriptorSets with a misaligned offset');
+              }
+              set.bindings.set(VkWriteDescriptorSet.u32(writes, 'dstBinding', at) + j, binding);
+            }
+          }
+        },
+      ),
+      vkCmdBindPipeline: log('vkCmdBindPipeline', (cb: ArrayBuffer, _point: number, id: bigint) => {
+        this.#commandBuffers.get(idOf(cb))!.bound.pipeline = id;
+      }),
+      vkCmdBindDescriptorSets: log(
+        'vkCmdBindDescriptorSets',
+        (
+          cb: ArrayBuffer,
+          _p: number,
+          _l: bigint,
+          first: number,
+          n: number,
+          sets: BigUint64Array,
+        ) => {
+          if (first !== 0 || n !== 1) this.violations.push('bound sets other than set 0 alone');
+          this.#commandBuffers.get(idOf(cb))!.bound.set = sets[0]!;
+        },
+      ),
+      vkCmdPushConstants: log(
+        'vkCmdPushConstants',
+        (
+          cb: ArrayBuffer,
+          layout: bigint,
+          _s: number,
+          offset: number,
+          size: number,
+          data: Uint8Array,
+        ) => {
+          const declared = this.#pipelineLayouts.get(layout)?.pushBytes ?? 0;
+          if (offset !== 0 || size > declared) {
+            this.violations.push(`pushed ${size} bytes into a ${declared}-byte range`);
+          }
+          this.#commandBuffers.get(idOf(cb))!.bound.params = bytes(data).slice(0, size);
+        },
+      ),
+      vkCmdDispatch: log('vkCmdDispatch', (cb: ArrayBuffer, x: number, y: number, z: number) => {
+        const buffer = this.#commandBuffers.get(idOf(cb))!;
+        const { pipeline, set, params } = buffer.bound;
+        const layout = this.#pipelineLayouts.get(this.#pipelines.get(pipeline)?.layout ?? 0n);
+        if (!layout) {
+          this.violations.push('vkCmdDispatch without a live pipeline');
+          return;
+        }
+        const state = this.#sets.get(set);
+        const expected = this.#setLayouts.get(layout.setLayout) ?? 0;
+        if (expected > 0 && (!state || state.layout !== layout.setLayout)) {
+          this.violations.push('vkCmdDispatch without a matching descriptor set');
+        }
+        const bindings = Array.from({ length: expected }, (_, i) => state?.bindings.get(i));
+        if (bindings.some((binding) => !binding)) {
+          this.violations.push('vkCmdDispatch with an unwritten binding');
+        }
+        if (params.byteLength !== layout.pushBytes) {
+          this.violations.push(
+            `vkCmdDispatch with ${params.byteLength} of ${layout.pushBytes} parameter bytes`,
+          );
+        }
+        buffer.ops.push({
+          kind: 'dispatch',
+          pipeline,
+          set: expected > 0 ? set : 0n,
+          bindings: bindings.filter((binding): binding is Binding => binding !== undefined),
+          params,
+          groups: [x, y, z],
+        });
+      }),
       vkCreateFence: create('vkCreateFence', (_args, id) => this.#fences.set(id, false)),
       vkDestroyFence: log('vkDestroyFence', (_d: unknown, id: bigint) => {
         if (this.#waitedOn(id)) this.violations.push(`vkDestroyFence ${id} during a native wait`);
@@ -588,6 +998,25 @@ export class FakeVulkan {
         });
       },
     };
+  }
+
+  /** Every object a recorded command buffer reads when it runs. */
+  #usedBy(commandBuffer: bigint): Set<bigint> {
+    const objects = new Set<bigint>();
+    for (const op of this.#commandBuffers.get(commandBuffer)!.ops) {
+      if (op.kind === 'copy') {
+        objects.add(op.src).add(op.dst);
+        continue;
+      }
+      const pipeline = this.#pipelines.get(op.pipeline);
+      const layout = this.#pipelineLayouts.get(pipeline?.layout ?? 0n);
+      objects.add(op.pipeline).add(pipeline?.layout ?? 0n);
+      if (layout?.setLayout) objects.add(layout.setLayout);
+      if (op.set) objects.add(op.set).add(this.#sets.get(op.set)!.pool);
+      for (const binding of op.bindings) objects.add(binding.buffer);
+    }
+    objects.delete(0n);
+    return objects;
   }
 
   /** Note whether device creation requested the timeline feature. */

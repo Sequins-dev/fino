@@ -6,9 +6,13 @@
  * tries `FINO_VULKAN_LIBRARY` (when set) and then the usual install locations,
  * and caches either the library or the reason none could be opened.
  *
- * Every call here is synchronous except the two waits, `vkWaitSemaphores` and
- * `vkWaitForFences`, which run on Fino's blocking pool so the Realm's event
- * loop keeps running. Callers always pass them a finite timeout.
+ * Every call here is synchronous except four, which run on Fino's blocking
+ * pool so the Realm's event loop keeps running: the two waits,
+ * `vkWaitSemaphores` and `vkWaitForFences`, to which callers always pass a
+ * finite timeout, and the two calls that compile a shader,
+ * `vkCreateShaderModule` and `vkCreateComputePipelines`, which can take long
+ * enough on some drivers to stall every Realm sharing a reactor thread.
+ * None of them calls back into JavaScript.
  *
  * Handles follow Vulkan's dispatchability: instances, physical devices,
  * devices, queues, and command buffers are pointers; every other handle is a
@@ -46,7 +50,9 @@ export const VkResult = {
   ExtensionNotPresent: -7,
   FeatureNotPresent: -8,
   IncompatibleDriver: -9,
+  FragmentedPool: -12,
   Unknown: -13,
+  OutOfPoolMemory: -1000069000,
 } as const;
 
 const NAMES: Record<number, string> = {
@@ -141,12 +147,43 @@ export const SYMBOLS = {
   vkMapMemory: { parameters: ['pointer', 'u64', 'u64', 'u64', 'u32', 'buffer'], result: 'i32' },
   vkUnmapMemory: { parameters: ['pointer', 'u64'], result: 'void' },
 
+  vkCreateShaderModule: { parameters: pointerOut, result: 'i32', async: true },
+  vkDestroyShaderModule: destroy,
+  vkCreateDescriptorSetLayout: { parameters: pointerOut, result: 'i32' },
+  vkDestroyDescriptorSetLayout: destroy,
+  vkCreatePipelineLayout: { parameters: pointerOut, result: 'i32' },
+  vkDestroyPipelineLayout: destroy,
+  vkCreateComputePipelines: {
+    parameters: ['pointer', 'u64', 'u32', 'buffer', 'pointer', 'buffer'],
+    result: 'i32',
+    async: true,
+  },
+  vkDestroyPipeline: destroy,
+  vkCreateDescriptorPool: { parameters: pointerOut, result: 'i32' },
+  vkDestroyDescriptorPool: destroy,
+  vkResetDescriptorPool: { parameters: ['pointer', 'u64', 'u32'], result: 'i32' },
+  vkAllocateDescriptorSets: { parameters: ['pointer', 'buffer', 'buffer'], result: 'i32' },
+  vkUpdateDescriptorSets: {
+    parameters: ['pointer', 'u32', 'buffer', 'u32', 'pointer'],
+    result: 'void',
+  },
+
   vkCreateCommandPool: { parameters: pointerOut, result: 'i32' },
   vkDestroyCommandPool: destroy,
   vkAllocateCommandBuffers: { parameters: ['pointer', 'buffer', 'buffer'], result: 'i32' },
   vkFreeCommandBuffers: { parameters: ['pointer', 'u64', 'u32', 'buffer'], result: 'void' },
   vkBeginCommandBuffer: { parameters: ['pointer', 'buffer'], result: 'i32' },
   vkEndCommandBuffer: { parameters: ['pointer'], result: 'i32' },
+  vkCmdBindPipeline: { parameters: ['pointer', 'u32', 'u64'], result: 'void' },
+  vkCmdBindDescriptorSets: {
+    parameters: ['pointer', 'u32', 'u64', 'u32', 'u32', 'buffer', 'u32', 'pointer'],
+    result: 'void',
+  },
+  vkCmdPushConstants: {
+    parameters: ['pointer', 'u64', 'u32', 'u32', 'u32', 'buffer'],
+    result: 'void',
+  },
+  vkCmdDispatch: { parameters: ['pointer', 'u32', 'u32', 'u32'], result: 'void' },
   vkCmdCopyBuffer: { parameters: ['pointer', 'u64', 'u64', 'u32', 'buffer'], result: 'void' },
   vkCmdPipelineBarrier: {
     parameters: [

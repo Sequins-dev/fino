@@ -50,7 +50,7 @@ function clean(t: any, fake: FakeVulkan) {
   t.deepEqual(fake.violations, [], 'no object was freed under the device');
   t.deepEqual(
     fake.live,
-    { buffers: 0, memory: 0, pools: 0, commandBuffers: 0, fences: 0, semaphores: 0, devices: 0 },
+    Object.fromEntries(Object.keys(fake.live).map((kind) => [kind, 0])),
     'every native object was destroyed',
   );
   t.equal(fake.calls.at(-1), 'vkDestroyInstance', 'the instance is destroyed last');
@@ -332,7 +332,14 @@ describe('vulkan lifetime (stand-in)', () => {
       const calls = fake.calls.length;
       await device.dispose();
       t.equal(fake.calls.length, calls, 'a second dispose does nothing');
-      t.deepEqual(device.usage(), { buffers: 0, bufferBytes: 0, queues: 0, pending: 0 });
+      t.deepEqual(device.usage(), {
+        buffers: 0,
+        bufferBytes: 0,
+        pipelines: 0,
+        queues: 0,
+        pending: 0,
+        compiling: 0,
+      });
     });
 
     it(`releases a closed buffer or queue only after its work completes (${mode})`, async (t) => {
@@ -354,7 +361,14 @@ describe('vulkan lifetime (stand-in)', () => {
       t.throws(() => again.submit([{ op: 'copy', src, dst, size: 8 }]), /source is closed/);
 
       await tick(3 * quick.waitSliceMs);
-      t.deepEqual(device.usage(), { buffers: 2, bufferBytes: 16, queues: 2, pending: 1 });
+      t.deepEqual(device.usage(), {
+        buffers: 2,
+        bufferBytes: 16,
+        pipelines: 0,
+        queues: 2,
+        pending: 1,
+        compiling: 0,
+      });
       t.notOk(fake.calls.includes('vkDestroyBuffer'), 'the buffer outlives its pending use');
       t.notOk(fake.calls.includes('vkDestroyCommandPool'), 'the queue outlives its pending work');
 
@@ -366,7 +380,14 @@ describe('vulkan lifetime (stand-in)', () => {
         'the closed buffer is freed',
       );
       t.ok(fake.calls.includes('vkDestroyCommandPool'), 'the closed queue is freed');
-      t.deepEqual(device.usage(), { buffers: 1, bufferBytes: 8, queues: 1, pending: 0 });
+      t.deepEqual(device.usage(), {
+        buffers: 1,
+        bufferBytes: 8,
+        pipelines: 0,
+        queues: 1,
+        pending: 0,
+        compiling: 0,
+      });
       t.deepEqual([...new Float32Array(dst.read().buffer)], [1.5, -2], 'the copy completed first');
       t.deepEqual(fake.violations, []);
       await device.dispose();

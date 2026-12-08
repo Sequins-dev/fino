@@ -187,6 +187,14 @@ export const StructureType = {
   FenceCreateInfo: 8,
   SemaphoreCreateInfo: 9,
   BufferCreateInfo: 12,
+  ShaderModuleCreateInfo: 16,
+  PipelineShaderStageCreateInfo: 18,
+  ComputePipelineCreateInfo: 29,
+  PipelineLayoutCreateInfo: 30,
+  DescriptorSetLayoutCreateInfo: 32,
+  DescriptorPoolCreateInfo: 33,
+  DescriptorSetAllocateInfo: 34,
+  WriteDescriptorSet: 35,
   CommandPoolCreateInfo: 39,
   CommandBufferAllocateInfo: 40,
   CommandBufferBeginInfo: 42,
@@ -213,7 +221,16 @@ export const MemoryProperty = {
 export const QueueFlags = { Graphics: 0x1, Compute: 0x2, Transfer: 0x4 } as const;
 
 /** `VkPipelineStageFlagBits` used here. */
-export const PipelineStage = { Host: 0x4000, AllCommands: 0x10000 } as const;
+export const PipelineStage = { ComputeShader: 0x800, Host: 0x4000, AllCommands: 0x10000 } as const;
+
+/** `VkShaderStageFlagBits` used here. */
+export const ShaderStage = { Compute: 0x20 } as const;
+
+/** `VkDescriptorType` used here. */
+export const DescriptorType = { StorageBuffer: 7 } as const;
+
+/** `VkPipelineBindPoint` used here. */
+export const PipelineBindPoint = { Compute: 1 } as const;
 
 /** `VkAccessFlagBits` used here. */
 export const Access = { HostRead: 0x2000, MemoryRead: 0x8000, MemoryWrite: 0x10000 } as const;
@@ -520,4 +537,201 @@ export const VkSemaphoreWaitInfo = new VkStruct(
     ['pValues', 'ptr'],
   ],
   40,
+);
+
+/**
+ * The prefix of `VkPhysicalDeviceLimits` that compute reads, then the rest as
+ * bytes. Offsets follow the specification's field order; unused fields are
+ * grouped into blobs whose sizes are the fields they stand for.
+ */
+export const VkPhysicalDeviceLimits = new VkStruct(
+  'VkPhysicalDeviceLimits',
+  [
+    // maxImageDimension1D .. maxUniformBufferRange: seven u32s.
+    ['imagePrefix', 'bytes:28'],
+    ['maxStorageBufferRange', 'u32'],
+    ['maxPushConstantsSize', 'u32'],
+    ['maxMemoryAllocationCount', 'u32'],
+    ['maxSamplerAllocationCount', 'u32'],
+    ['bufferImageGranularity', 'u64'],
+    ['sparseAddressSpaceSize', 'u64'],
+    ['maxBoundDescriptorSets', 'u32'],
+    ['maxPerStageDescriptorSamplers', 'u32'],
+    ['maxPerStageDescriptorUniformBuffers', 'u32'],
+    ['maxPerStageDescriptorStorageBuffers', 'u32'],
+    // maxPerStageDescriptorSampledImages .. maxComputeSharedMemorySize: 35 u32s.
+    ['graphicsLimits', 'bytes:140'],
+    ['maxComputeWorkGroupCount0', 'u32'],
+    ['maxComputeWorkGroupCount1', 'u32'],
+    ['maxComputeWorkGroupCount2', 'u32'],
+    ['maxComputeWorkGroupInvocations', 'u32'],
+    ['maxComputeWorkGroupSize0', 'u32'],
+    ['maxComputeWorkGroupSize1', 'u32'],
+    ['maxComputeWorkGroupSize2', 'u32'],
+    // subPixelPrecisionBits .. viewportSubPixelBits: 13 four-byte fields.
+    ['viewportLimits', 'bytes:52'],
+    ['minMemoryMapAlignment', 'u64'],
+    ['minTexelBufferOffsetAlignment', 'u64'],
+    ['minUniformBufferOffsetAlignment', 'u64'],
+    ['minStorageBufferOffsetAlignment', 'u64'],
+    // minTexelOffset .. nonCoherentAtomSize.
+    ['rest', 'bytes:168'],
+  ],
+  504,
+);
+
+export const VkShaderModuleCreateInfo = new VkStruct(
+  'VkShaderModuleCreateInfo',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['flags', 'u32'],
+    ['codeSize', 'u64'],
+    ['pCode', 'ptr'],
+  ],
+  40,
+);
+
+export const VkDescriptorSetLayoutBinding = new VkStruct(
+  'VkDescriptorSetLayoutBinding',
+  [
+    ['binding', 'u32'],
+    ['descriptorType', 'u32'],
+    ['descriptorCount', 'u32'],
+    ['stageFlags', 'u32'],
+    ['pImmutableSamplers', 'ptr'],
+  ],
+  24,
+);
+
+export const VkDescriptorSetLayoutCreateInfo = new VkStruct(
+  'VkDescriptorSetLayoutCreateInfo',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['flags', 'u32'],
+    ['bindingCount', 'u32'],
+    ['pBindings', 'ptr'],
+  ],
+  32,
+);
+
+export const VkPushConstantRange = new VkStruct(
+  'VkPushConstantRange',
+  [
+    ['stageFlags', 'u32'],
+    ['offset', 'u32'],
+    ['size', 'u32'],
+  ],
+  12,
+);
+
+export const VkPipelineLayoutCreateInfo = new VkStruct(
+  'VkPipelineLayoutCreateInfo',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['flags', 'u32'],
+    ['setLayoutCount', 'u32'],
+    ['pSetLayouts', 'ptr'],
+    ['pushConstantRangeCount', 'u32'],
+    ['pPushConstantRanges', 'ptr'],
+  ],
+  48,
+);
+
+export const VkPipelineShaderStageCreateInfo = new VkStruct(
+  'VkPipelineShaderStageCreateInfo',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['flags', 'u32'],
+    ['stage', 'u32'],
+    ['module', 'u64'],
+    ['pName', 'ptr'],
+    ['pSpecializationInfo', 'ptr'],
+  ],
+  48,
+);
+
+/**
+ * `VkComputePipelineCreateInfo`. Its stage is a `VkPipelineShaderStageCreateInfo`
+ * embedded by value at `stage`, written with that structure's layout. A byte
+ * blob aligns to 1, so the padding that 8-aligns the stage is explicit; without
+ * it the total would still be 96 while every stage field sat four bytes low.
+ */
+export const VkComputePipelineCreateInfo = new VkStruct(
+  'VkComputePipelineCreateInfo',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['flags', 'u32'],
+    ['stagePad', 'bytes:4'],
+    ['stage', 'bytes:48'],
+    ['layout', 'u64'],
+    ['basePipelineHandle', 'u64'],
+    ['basePipelineIndex', 'i32'],
+  ],
+  96,
+);
+
+export const VkDescriptorPoolSize = new VkStruct(
+  'VkDescriptorPoolSize',
+  [
+    ['type', 'u32'],
+    ['descriptorCount', 'u32'],
+  ],
+  8,
+);
+
+export const VkDescriptorPoolCreateInfo = new VkStruct(
+  'VkDescriptorPoolCreateInfo',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['flags', 'u32'],
+    ['maxSets', 'u32'],
+    ['poolSizeCount', 'u32'],
+    ['pPoolSizes', 'ptr'],
+  ],
+  40,
+);
+
+export const VkDescriptorSetAllocateInfo = new VkStruct(
+  'VkDescriptorSetAllocateInfo',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['descriptorPool', 'u64'],
+    ['descriptorSetCount', 'u32'],
+    ['pSetLayouts', 'ptr'],
+  ],
+  40,
+);
+
+export const VkDescriptorBufferInfo = new VkStruct(
+  'VkDescriptorBufferInfo',
+  [
+    ['buffer', 'u64'],
+    ['offset', 'u64'],
+    ['range', 'u64'],
+  ],
+  24,
+);
+
+export const VkWriteDescriptorSet = new VkStruct(
+  'VkWriteDescriptorSet',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['dstSet', 'u64'],
+    ['dstBinding', 'u32'],
+    ['dstArrayElement', 'u32'],
+    ['descriptorCount', 'u32'],
+    ['descriptorType', 'u32'],
+    ['pImageInfo', 'ptr'],
+    ['pBufferInfo', 'ptr'],
+    ['pTexelBufferView', 'ptr'],
+  ],
+  64,
 );

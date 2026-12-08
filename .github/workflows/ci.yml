@@ -271,15 +271,16 @@ jobs:
     needs: linux-build
     env:
       FINO_REQUIRE_VULKAN: "1"
+      FINO_REQUIRE_SPIRV: "1"
       VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install the Vulkan loader and lavapipe
+      - name: Install the Vulkan loader, lavapipe, and spirv-val
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers spirv-tools
           # Mesa has renamed this manifest before; say so rather than fail as a missing driver.
           test -f "$VK_DRIVER_FILES" || { ls /usr/share/vulkan/icd.d; echo "no lavapipe manifest at $VK_DRIVER_FILES"; exit 1; }
 

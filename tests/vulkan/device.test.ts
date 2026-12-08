@@ -87,7 +87,14 @@ for (const timeline of syncs) {
         local.close();
         down.close();
       }
-      t.deepEqual(device.usage(), { buffers: 0, bufferBytes: 0, queues: 1, pending: 0 });
+      t.deepEqual(device.usage(), {
+        buffers: 0,
+        bufferBytes: 0,
+        pipelines: 0,
+        queues: 1,
+        pending: 0,
+        compiling: 0,
+      });
     });
 
     it('orders commands in a submission and submissions on a queue', async (t) => {
@@ -161,12 +168,19 @@ for (const timeline of syncs) {
       queue.close();
       t.deepEqual(
         device.usage(),
-        { buffers: 2, bufferBytes: 2 * size, queues: 1, pending: 1 },
+        { buffers: 2, bufferBytes: 2 * size, pipelines: 0, queues: 1, pending: 1, compiling: 0 },
         'nothing is released while the copy is pending',
       );
       t.throws(() => queue.submit([]), /closed/);
       await work;
-      t.deepEqual(device.usage(), { buffers: 0, bufferBytes: 0, queues: 0, pending: 0 });
+      t.deepEqual(device.usage(), {
+        buffers: 0,
+        bufferBytes: 0,
+        pipelines: 0,
+        queues: 0,
+        pending: 0,
+        compiling: 0,
+      });
     });
 
     it('drains work in flight on dispose, and refuses use afterwards', async (t) => {
@@ -197,7 +211,14 @@ for (const timeline of syncs) {
         'submission 3',
         'dispose',
       ]);
-      t.deepEqual(device.usage(), { buffers: 0, bufferBytes: 0, queues: 0, pending: 0 });
+      t.deepEqual(device.usage(), {
+        buffers: 0,
+        bufferBytes: 0,
+        pipelines: 0,
+        queues: 0,
+        pending: 0,
+        compiling: 0,
+      });
       await device.dispose();
     });
 
@@ -208,7 +229,14 @@ for (const timeline of syncs) {
         (error: unknown) =>
           error instanceof VulkanError && error.code === 'VK_ERROR_OUT_OF_DEVICE_MEMORY',
       );
-      t.deepEqual(device.usage(), { buffers: 0, bufferBytes: 0, queues: 0, pending: 0 });
+      t.deepEqual(device.usage(), {
+        buffers: 0,
+        bufferBytes: 0,
+        pipelines: 0,
+        queues: 0,
+        pending: 0,
+        compiling: 0,
+      });
     });
   });
 }
