@@ -50,6 +50,7 @@ import {
   type ScheduleRecord,
 } from './store.ts';
 import { parseCron, nextOccurrence } from './cron.ts';
+import { parseDurationMs } from 'internal:duration';
 import { collectTasks, dispatchJob, type JobsWireCall, type JobsWireResult } from './runner.ts';
 import { Realm, type ImportRule, type RealmOptions } from '../../realm/index.ts';
 import { createStoreFacade } from '../store/facade.ts';
@@ -231,17 +232,10 @@ function toRunAt(delay: number | string | Date | undefined): number {
   if (delay === undefined) return Date.now();
   if (delay instanceof Date) return delay.getTime();
   if (typeof delay === 'number') return Date.now() + delay;
-  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(delay.trim());
-  if (match === null)
+  const ms = parseDurationMs(delay);
+  if (ms === undefined)
     throw new Error(`delay "${delay}" must be a number, Date, or <n><ms|s|m|h|d>`);
-  const scale = {
-    ms: 1,
-    s: 1e3,
-    m: 6e4,
-    h: 36e5,
-    d: 864e5,
-  }[match[2]!]!;
-  return Date.now() + Number(match[1]) * scale;
+  return Date.now() + ms;
 }
 
 function retryPolicy(partial?: Partial<JobRetryPolicy>): JobRetryPolicy {

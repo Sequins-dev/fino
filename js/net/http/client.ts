@@ -45,6 +45,12 @@
  * - WebSocket: https://www.rfc-editor.org/rfc/rfc6455
  */
 import { onAbort, abortScope } from 'internal:abort';
+import {
+  parseRetryAfter,
+  retry as retryOperation,
+  type RetryAttempt,
+  type RetryJitter,
+} from 'fino:retry';
 import { resolveQuicOptions } from '../../internal/net/quic/core.ts';
 import { connectionSecurityKey } from '../../internal/net/http/pool.ts';
 import { collectBytes } from 'internal:bytes';
@@ -118,10 +124,59 @@ export interface HttpClientTimeouts {
   /** Maximum time from scheduling until the response body is released. */
   total?: number;
 }
-/** Safe automatic retry policy applied above the selected HTTP transport. */
+/**
+ * Safe automatic retry policy applied above the selected HTTP transport.
+ *
+ * Retries only ever replay idempotent methods (`GET`, `HEAD`, `PUT`,
+ * `DELETE`, `OPTIONS`, `TRACE`) with a replayable body. Two failures are
+ * retried: a transport error before response headers arrive, and a response
+ * whose status is in `statuses` (default `429` and `503`). A retried
+ * response's body is discarded unread; the final attempt's response is always
+ * returned, whatever its status.
+ *
+ * Waits come from `fino:retry`: exponential backoff with jitter shaped by
+ * `baseDelayMs`, `factor`, `maxDelayMs`, and `jitter` (defaults `100`, `2`,
+ * `30_000`, `'full'`), except that a retried response's `Retry-After` header
+ * (delta-seconds or HTTP-date) replaces the backoff. A `Retry-After` longer
+ * than `maxRetryAfterMs` (default `maxDelayMs`) is not waited for — that
+ * response is returned instead. Waits run on the Realm timer and end early
+ * when the request's `signal` aborts or its `total` timeout expires.
+ *
+ * ```ts no_run
+ * import { HttpClient } from 'fino:net/http/client';
+ *
+ * const client = new HttpClient({
+ *   retry: { maxAttempts: 4, baseDelayMs: 200, statuses: [429, 502, 503, 504] },
+ * });
+ * ```
+ */
 export interface HttpClientRetryOptions {
-  /** Total attempts, including the initial send. Defaults to `1`. */
+  /** Total attempts, including the initial send. Defaults to `1` (no retries). */
+  maxAttempts?: number;
+  /** Older spelling of `maxAttempts`; used when `maxAttempts` is absent. */
   attempts?: number;
+  /** Backoff cap in milliseconds after the first failure. Defaults to `100`. */
+  baseDelayMs?: number;
+  /** Backoff multiplier per further failure. Defaults to `2`. */
+  factor?: number;
+  /** Ceiling for the backoff cap in milliseconds. Defaults to `30_000`. */
+  maxDelayMs?: number;
+  /** Backoff jitter strategy from `fino:retry`. Defaults to `'full'`. */
+  jitter?: RetryJitter;
+  /** Response statuses that trigger a retry. Defaults to `[429, 503]`. */
+  statuses?: readonly number[];
+  /** Longest `Retry-After` to wait for, in milliseconds. Defaults to `maxDelayMs`. */
+  maxRetryAfterMs?: number;
+}
+const DEFAULT_RETRY_STATUSES: readonly number[] = [429, 503];
+/** Internal marker for a response status the retry policy chose to replay. */
+class HttpRetryableStatusError extends Error {
+  readonly retryAfterMs: number | undefined;
+  constructor(status: number, retryAfterMs: number | undefined) {
+    super(`HTTP ${status} response scheduled for retry`);
+    this.name = 'HttpRetryableStatusError';
+    this.retryAfterMs = retryAfterMs;
+  }
 }
 interface MinimalAbortSignal {
   aborted: boolean;
@@ -1481,7 +1536,12 @@ export class HttpSession {
     const scheduledTime = performance.now();
     const timeouts = { ...this.#client.timeouts, ...init.timeouts };
     const retry = { ...this.#client.retry, ...init.retry };
-    const attempts = positiveInteger(retry.attempts ?? 1, 'retry.attempts');
+    const attempts = positiveInteger(
+      retry.maxAttempts ?? retry.attempts ?? 1,
+      retry.maxAttempts !== undefined ? 'retry.maxAttempts' : 'retry.attempts',
+    );
+    const retryStatuses = new Set(retry.statuses ?? DEFAULT_RETRY_STATUSES);
+    const maxRetryAfterMs = retry.maxRetryAfterMs ?? retry.maxDelayMs ?? 3e4;
     const replayable = isReplayable(init.body);
     const userSignal = init.signal ?? null;
     if (userSignal?.aborted) throw userSignal.reason;
@@ -1549,7 +1609,9 @@ export class HttpSession {
     let connection: HttpConnectionInfo | null = null;
     let slot = -1;
     let attempt = 0;
-    for (; attempt < attempts; attempt++) {
+    const canRetry = isIdempotent(method) && replayable;
+    const sendOnce = async ({ attempt: current }: RetryAttempt): Promise<void> => {
+      attempt = current - 1;
       try {
         slot = await this.#acquire(controller.signal);
         timing.queueEnd = performance.now();
@@ -1605,7 +1667,6 @@ export class HttpSession {
           this.#slotMultiplexed[slot] = multiplexed;
           if (multiplexed) while (this.#wakeCapacityWaiter()) {}
         }
-        break;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const connectionFailed =
@@ -1623,16 +1684,33 @@ export class HttpSession {
         if (slot !== -1 && connectionFailed) this.#slotMultiplexed[slot] = false;
         if (slot !== -1) this.#release(slot);
         slot = -1;
-        if (
-          controller.signal.aborted ||
-          !isIdempotent(method) ||
-          !replayable ||
-          attempt + 1 >= attempts
-        ) {
-          cleanupDeadline();
-          throw error;
-        }
+        throw error;
       }
+      if (current >= attempts || !canRetry || !retryStatuses.has(response.status)) return;
+      const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+      // A server asking for a longer pause than the policy allows gets its response back.
+      if (retryAfterMs !== undefined && retryAfterMs > maxRetryAfterMs) return;
+      await response.body?.cancel(undefined).catch(() => {});
+      this.#release(slot);
+      slot = -1;
+      throw new HttpRetryableStatusError(response.status, retryAfterMs);
+    };
+    try {
+      await retryOperation(sendOnce, {
+        name: 'fino:net/http/client',
+        maxAttempts: attempts,
+        baseDelayMs: retry.baseDelayMs,
+        factor: retry.factor,
+        maxDelayMs: retry.maxDelayMs,
+        jitter: retry.jitter,
+        signal: controller.signal,
+        retryOn: () => canRetry,
+      });
+    } catch (error) {
+      cleanupDeadline();
+      // The status marker is internal; an abort that raced it surfaces as the abort.
+      if (error instanceof HttpRetryableStatusError) throw controller.signal.reason;
+      throw error;
     }
     cleanupHeaders();
     timing.responseHeadersEnd = performance.now();

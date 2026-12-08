@@ -4,6 +4,7 @@
 import { describe, it } from 'fino:test/test';
 import { Jobs, NonRetryableJobError } from 'fino:jobs';
 import { task } from 'fino:task';
+import { NonRetryableError, nonRetryable } from 'fino:retry';
 import { sqliteAvailable } from 'fino:database/sqlite';
 import { env, exit } from 'fino:process';
 import * as loop from 'internal:runtime/loop';
@@ -148,6 +149,30 @@ describe('fino:jobs local mode', () => {
     const dead = await jobs.wait(job.id, { timeoutMs: 10_000 });
     t.equal(dead.status, 'dead', 'non-retryable error dead-letters immediately');
     t.equal(attempts, 1, 'no retries were attempted');
+  });
+  it('any fino:retry non-retryable marker dead-letters a job', async (t) => {
+    const attempts = { generic: 0, branded: 0 };
+    const generic = task({
+      name: 'generic-non-retryable',
+      run: async () => {
+        attempts.generic++;
+        throw new NonRetryableError('permanent');
+      },
+    });
+    const branded = task({
+      name: 'branded-non-retryable',
+      run: async () => {
+        attempts.branded++;
+        throw nonRetryable(new Error('declined'));
+      },
+    });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [generic, branded] });
+    const retry = { maxAttempts: 5, baseMs: 10 };
+    const a = await jobs.push('generic-non-retryable', null, { retry });
+    const b = await jobs.push('branded-non-retryable', null, { retry });
+    t.equal((await jobs.wait(a.id, { timeoutMs: 10_000 })).status, 'dead');
+    t.equal((await jobs.wait(b.id, { timeoutMs: 10_000 })).status, 'dead');
+    t.deepEqual(attempts, { generic: 1, branded: 1 }, 'neither job was retried');
   });
   it('retry() requeues a dead job', async (t) => {
     let failFirst = true;

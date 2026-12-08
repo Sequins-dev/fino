@@ -90,6 +90,7 @@ import {
 } from 'fino:ai/context';
 import type { HistoryStrategy, Pricing } from 'fino:ai/context';
 import { BudgetPricingError } from 'fino:ai/budget';
+import { retry } from 'fino:retry';
 import type { Budget, BudgetLease } from 'fino:ai/budget';
 import { Channel } from 'internal:stream';
 import type { Reader } from 'internal:stream';
@@ -578,6 +579,12 @@ export interface AgentResult {
  * thrown after streaming has begun are never retried — partial output cannot
  * be safely replayed.
  *
+ * The schedule and waits come from `fino:retry`: delays run on the Realm
+ * timer (virtual under `fino:sim`), each scheduled retry is published on the
+ * `fino:retry` topic with name `'fino:ai'`, and aborting the request's
+ * `signal` cancels a pending backoff wait immediately, rejecting with the
+ * abort reason.
+ *
  * ```ts no_run
  * const bot = agent({
  *   model,
@@ -1047,8 +1054,13 @@ function defaultRetryable(err: Error): boolean {
 function normalizeThrown(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Carries an error that must end the whole fallback loop, not just retries. */
+class StopFallback {
+  constructor(readonly error: Error) {}
+}
+/** Carries an error that ends retries for the current model only. */
+class NextModel {
+  constructor(readonly error: Error) {}
 }
 function historyReadCtx(model: Model, budgetTokens: number, signal?: AbortSignal) {
   return {
@@ -1190,59 +1202,68 @@ export class AgentRuntime {
           provider: providerName(activeModel),
         });
       }
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        if (attempt > 0) {
-          if (req.signal?.aborted) throw req.signal.reason;
-          const retryAfterMs =
-            lastErr instanceof ModelError && lastErr.retryAfterMs != null
-              ? lastErr.retryAfterMs
-              : Math.floor(Math.random() * Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1)));
-          onEvent?.({
-            type: 'retry',
-            attempt,
-            model: modelId(activeModel),
-            provider: providerName(activeModel),
-            delayMs: retryAfterMs,
-          });
-          await sleep(retryAfterMs);
-        }
-        const events: StreamEvent[] = [];
-        let midStream = false;
-        try {
-          for await (const ev of activeModel.stream(req)) {
-            midStream = true;
-            events.push(ev);
-            onEvent?.({
-              type: 'model_event',
-              event: ev,
-            });
-          }
-        } catch (thrown) {
-          const error = normalizeThrown(thrown);
-          if (midStream) throw error;
-          lastErr = error;
-          const retryable = retryOn ? retryOn(error) : defaultRetryable(error);
-          if (retryable && attempt < maxRetries) continue;
-          break;
-        }
-        const stop = events.find(
-          (
-            e,
-          ): e is Extract<
-            StreamEvent,
-            {
-              type: 'stop';
+      try {
+        return await retry(
+          async () => {
+            const events: StreamEvent[] = [];
+            let midStream = false;
+            try {
+              for await (const ev of activeModel.stream(req)) {
+                midStream = true;
+                events.push(ev);
+                onEvent?.({
+                  type: 'model_event',
+                  event: ev,
+                });
+              }
+            } catch (thrown) {
+              const error = normalizeThrown(thrown);
+              if (midStream) throw new StopFallback(error);
+              // An abort is the caller's decision, never a provider failure to retry.
+              if (req.signal?.aborted) throw new StopFallback(req.signal.reason);
+              const retryable = retryOn ? retryOn(error) : defaultRetryable(error);
+              throw retryable ? error : new NextModel(error);
             }
-          > => e.type === 'stop',
+            const stop = events.find(
+              (
+                e,
+              ): e is Extract<
+                StreamEvent,
+                {
+                  type: 'stop';
+                }
+              > => e.type === 'stop',
+            );
+            if (stop && (stop.reason === 'refusal' || stop.reason === 'content_filter')) {
+              throw new NextModel(new ModelError(`Model refused: ${stop.reason}`, { status: 0 }));
+            }
+            return {
+              events,
+              activeModel,
+            };
+          },
+          {
+            name: 'fino:ai',
+            maxAttempts: maxRetries + 1,
+            baseDelayMs,
+            maxDelayMs,
+            signal: req.signal,
+            // The model's own retryOn ran inside the attempt; wrappers mean stop.
+            retryOn: (error) => !(error instanceof StopFallback || error instanceof NextModel),
+            onRetry: ({ attempt, delayMs }) =>
+              onEvent?.({
+                type: 'retry',
+                attempt,
+                model: modelId(activeModel),
+                provider: providerName(activeModel),
+                delayMs,
+              }),
+          },
         );
-        if (stop && (stop.reason === 'refusal' || stop.reason === 'content_filter')) {
-          lastErr = new ModelError(`Model refused: ${stop.reason}`, { status: 0 });
-          break;
-        }
-        return {
-          events,
-          activeModel,
-        };
+      } catch (thrown) {
+        if (thrown instanceof StopFallback) throw thrown.error;
+        if (req.signal?.aborted) throw req.signal.reason;
+        lastErr = thrown instanceof NextModel ? thrown.error : normalizeThrown(thrown);
       }
     }
     throw lastErr ?? new Error('All models exhausted');

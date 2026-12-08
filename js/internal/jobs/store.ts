@@ -25,6 +25,7 @@
  */
 import { Database, type DatabaseConnection, type DbValue } from 'fino:database';
 import { v7 as uuidv7 } from 'fino:uuid';
+import { backoffDelayMs as sharedBackoffDelayMs } from 'fino:retry';
 import type { WorkflowState } from 'fino:workflow';
 import type { Store } from 'fino:store';
 import { SerialExecutor } from 'internal:serial-executor';
@@ -1380,7 +1381,9 @@ export class JobsStore {
  * The delay grows exponentially — `baseMs * factor^(attempts - 1)` — and is
  * clamped to `maxMs`. When jitter is enabled the returned value is drawn
  * uniformly from `[0, cap)` ("full jitter"), which spreads a thundering herd
- * of simultaneous retries across the whole window. `random` supplies the
+ * of simultaneous retries across the whole window. This is a thin adapter that
+ * maps the persisted `JobRetryPolicy` field names onto `fino:retry`'s
+ * `backoffDelayMs`, so jobs share the runtime-wide schedule. `random` supplies the
  * uniform `[0, 1)` sample and defaults to `Math.random`, which is
  * deterministic inside a simulated Realm. A `null` policy uses the built-in
  * defaults (`baseMs` 1000, `factor` 2, `maxMs` 60000, jitter on).
@@ -1401,11 +1404,11 @@ export function backoffDelayMs(
   attempts: number,
   random: () => number = Math.random,
 ): number {
-  const base = policy?.baseMs ?? 1e3;
-  const factor = policy?.factor ?? 2;
-  const maxMs = policy?.maxMs ?? 6e4;
-  const jitter = policy?.jitter ?? true;
-  const cap = Math.min(maxMs, base * Math.pow(factor, Math.max(0, attempts - 1)));
-  if (!jitter) return cap;
-  return random() * cap;
+  return sharedBackoffDelayMs(attempts, {
+    baseDelayMs: policy?.baseMs ?? 1e3,
+    factor: policy?.factor ?? 2,
+    maxDelayMs: policy?.maxMs ?? 6e4,
+    jitter: policy?.jitter ?? true,
+    random,
+  });
 }

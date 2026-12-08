@@ -2,6 +2,7 @@ import { after, describe, it } from 'fino:test/test';
 import { mockFetch } from 'fino:test/mock';
 import type { MockFetchCall } from 'fino:test/mock';
 import { topic } from 'fino:context/topic';
+import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
 import {
   Baggage,
   BatchLogRecordProcessor,
@@ -2113,6 +2114,106 @@ describe('fino:opentelemetry', () => {
         t.equal(result.code, 'success', '429 retry can recover');
         t.equal(received.length, 2, '429 response was retried');
         t.equal(fetchCalls.length, 2, 'two HTTP calls were made');
+      });
+    });
+    it('paces retries through the shared fino:retry schedule, including HTTP-date Retry-After', async (t) => {
+      const received: CapturedFetchRecord[] = [];
+      const fetchCalls: CapturedFetchCall[] = [];
+      const events: RetryEvent[] = [];
+      const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+        if (event.name === 'fino:opentelemetry/exporter') events.push(event);
+      });
+      try {
+        await mockFetch(async (mock) => {
+          mock
+            .post('http://127.0.0.1:4318/v1/traces')
+            .replyWith(
+              captureFetchCall(received, fetchCalls, () => new Response('busy', { status: 503 })),
+            );
+          mock.post('http://127.0.0.1:4318/v1/traces').replyWith(
+            captureFetchCall(
+              received,
+              fetchCalls,
+              () =>
+                new Response('later', {
+                  status: 503,
+                  headers: { 'retry-after': 'Thu, 01 Jan 2015 00:00:00 GMT' },
+                }),
+            ),
+          );
+          mock
+            .post('http://127.0.0.1:4318/v1/traces')
+            .replyWith(
+              captureFetchCall(received, fetchCalls, () => new Response('ok', { status: 200 })),
+            );
+          const exporter = new OTLPHttpJsonExporter({
+            endpoint: 'http://127.0.0.1:4318',
+            retry: { maxAttempts: 3, initialBackoffMillis: 5 },
+          });
+          const result = await exporter.exportSpans([
+            {
+              name: 'paced',
+              kind: 'client',
+              traceId: 'dddddddddddddddddddddddddddddddd',
+              spanId: 'dddddddddddddddd',
+              startTimeUnixNano: 1,
+              endTimeUnixNano: 2,
+              attributes: {},
+              scope: { name: 'retry.scope' },
+              resource: new Resource({ 'service.name': 'retry-test' }),
+            },
+          ]);
+          t.equal(result.code, 'success');
+          t.equal(fetchCalls.length, 3);
+        });
+      } finally {
+        handle.dispose();
+      }
+      t.deepEqual(
+        events.map((event) => [event.attempt, event.delayMs, event.retryAfter]),
+        [
+          [1, 5, false],
+          [2, 0, true],
+        ],
+        'initial backoff first, then a past HTTP-date Retry-After means retry now',
+      );
+    });
+    it('shutdown cancels a pending retry wait and fails the export', async (t) => {
+      const received: CapturedFetchRecord[] = [];
+      const fetchCalls: CapturedFetchCall[] = [];
+      await mockFetch(async (mock) => {
+        mock
+          .post('http://127.0.0.1:4318/v1/traces')
+          .replyWith(
+            captureFetchCall(
+              received,
+              fetchCalls,
+              () => new Response('later', { status: 503, headers: { 'retry-after': '60' } }),
+            ),
+          );
+        const exporter = new OTLPHttpJsonExporter({
+          endpoint: 'http://127.0.0.1:4318',
+          retry: { maxAttempts: 3, initialBackoffMillis: 1 },
+        });
+        const started = performance.now();
+        const pending = exporter.exportSpans([
+          {
+            name: 'shutdown',
+            kind: 'client',
+            traceId: 'dddddddddddddddddddddddddddddddd',
+            spanId: 'dddddddddddddddd',
+            startTimeUnixNano: 1,
+            endTimeUnixNano: 2,
+            attributes: {},
+            scope: { name: 'retry.scope' },
+            resource: new Resource({ 'service.name': 'retry-test' }),
+          },
+        ]);
+        setTimeout(() => void exporter.shutdown(), 10);
+        const result = await pending;
+        t.equal(result.code, 'failure');
+        t.equal(fetchCalls.length, 1, 'no retry after shutdown');
+        t.ok(performance.now() - started < 10_000, 'the 60s Retry-After wait was cut short');
       });
     });
   });

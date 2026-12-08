@@ -507,6 +507,15 @@ function phaseSignal(parent: AbortSignal | null, durationMs: number | null): Pha
 }
 
 /**
+ * Load runs replay transport failures immediately and never retry on status:
+ * backoff waits or replayed 429/503 responses would distort the latency and
+ * status distributions the run exists to measure.
+ */
+function loadRetryPolicy(maxAttempts: number) {
+  return { maxAttempts, baseDelayMs: 0, statuses: [] };
+}
+
+/**
  * Run fixed workers until a shared request count or monotonic deadline is met.
  *
  * The synchronous claim before each await makes request-count distribution
@@ -752,7 +761,7 @@ async function performOperation(
       body: options.body,
       signal,
       timeouts: options.timeouts,
-      retry: { attempts: options.retryAttempts },
+      retry: loadRetryPolicy(options.retryAttempts),
       decompress: options.decompress,
       redirect: options.redirect,
     });
@@ -841,7 +850,7 @@ export async function runLoadEngine(rawOptions: LoadOptions): Promise<LoadResult
     maxPendingRequests: options.maxPendingRequests,
     maxBufferedResponseBytes: options.maxBufferedResponseBytes,
     timeouts: options.timeouts,
-    retry: { attempts: options.retryAttempts },
+    retry: loadRetryPolicy(options.retryAttempts),
     decompress: options.decompress,
     ...(options.tls !== undefined ? { tls: options.tls } : {}),
   });

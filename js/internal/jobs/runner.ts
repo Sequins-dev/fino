@@ -20,9 +20,11 @@
  * Plain tasks run once per call. Durable tasks perform exactly one workflow
  * drive against a generic `Store` and report a park (a pending timer or signal
  * wait) instead of blocking on it; the scheduler owns the timers and issues a
- * fresh call when the wait is due. Retryability is derived from the error name
- * (`NonRetryableJobError` / `NonRetryableWorkflowError` opt out) so tasks can
- * signal "do not retry" without the runner knowing their domain.
+ * fresh call when the wait is due. Retryability comes from `fino:retry`'s
+ * `isRetryable()` marker (`NonRetryableError` and its `NonRetryableJobError` /
+ * `NonRetryableWorkflowError` subclasses opt out) so tasks can signal "do not
+ * retry" without the runner knowing their domain. Durable runs report failures
+ * as message strings, so those still match `NonRetryable` in the message.
  *
  * ```ts no_run
  * import { collectTasks, dispatchJob } from 'internal:jobs/runner';
@@ -40,6 +42,7 @@
  * @internal
  */
 import { Task } from '../../task.ts';
+import { isRetryable } from 'fino:retry';
 import { DurableTask } from '../../task/durable.ts';
 import type { WorkflowWait } from '../../workflow.ts';
 import type { Store } from '../../store.ts';
@@ -165,13 +168,12 @@ export function collectTasks(roots: Task[]): Map<string, Task> {
 }
 
 function errorResult(err: unknown): JobsWireResult {
-  const name = err instanceof Error ? err.name : '';
   return {
     ok: false,
     error: {
       message: err instanceof Error ? err.message : String(err),
       ...(err instanceof Error && err.stack !== undefined ? { stack: err.stack } : {}),
-      retryable: name !== 'NonRetryableJobError' && name !== 'NonRetryableWorkflowError',
+      retryable: isRetryable(err),
     },
   };
 }

@@ -32,6 +32,7 @@
 import { env } from 'fino:process';
 import { parseEventStream, EventSourceReader } from 'fino:net/http/eventstream';
 import { createSignal } from 'fino:signals';
+import { parseRetryAfter } from 'fino:retry';
 import type { StreamEvent, GenerateResult, ModelStream, ModelStreamState } from 'fino:ai/model';
 import type { SchemaBuilder } from 'fino:validate';
 /**
@@ -155,9 +156,7 @@ export class ModelListingUnsupportedError extends Error {
 function parseRetryAfterMs(headers: Record<string, string> | undefined): number | undefined {
   if (!headers) return undefined;
   const val = headers['retry-after'] ?? headers['Retry-After'];
-  if (!val) return undefined;
-  const secs = parseFloat(val);
-  return isNaN(secs) ? undefined : Math.ceil(secs * 1e3);
+  return parseRetryAfter(val);
 }
 /**
  * Minimal HTTP response shape used by provider adapters.

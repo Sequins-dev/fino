@@ -1,5 +1,5 @@
 /**
- * internal:duration — shared duration formatting helpers.
+ * internal:duration — shared duration formatting and parsing helpers.
  *
  * Renders elapsed-time measurements as compact human-readable strings with an
  * adaptive unit: nanoseconds, microseconds, milliseconds, seconds, minutes, or
@@ -16,6 +16,10 @@
  * Both entry points share the same unit ladder; they differ only in the unit
  * of the input number. Use `formatDurationNs` for high-resolution timers and
  * `formatDurationMs` for wall-clock deltas taken in milliseconds.
+ *
+ * In the other direction, `parseDurationMs` reads the compact `<n><unit>`
+ * duration strings (`250ms`, `5m`, `1d`) accepted by jobs, workflows, and CLI
+ * flags, so every user-facing duration option shares one grammar.
  *
  * ```ts no_run
  * import { formatDurationNs, formatDurationMs } from 'internal:duration';
@@ -99,4 +103,38 @@ export function formatDurationNs(ns: number): string {
  */
 export function formatDurationMs(ms: number): string {
   return formatDurationNs(ms * NS_PER_MS);
+}
+const DURATION_UNIT_MS: Record<string, number> = {
+  ms: 1,
+  s: 1e3,
+  m: 6e4,
+  h: 36e5,
+  d: 864e5,
+};
+const DURATION_RE = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/;
+/**
+ * Parse a compact duration string such as `250ms`, `10s`, `5m`, `2h`, or `1d`
+ * into milliseconds.
+ *
+ * The grammar is `<n><unit>`: a non-negative decimal number immediately
+ * followed by one of `ms`, `s`, `m`, `h`, or `d`. Surrounding whitespace is
+ * ignored; units are case-sensitive and exactly one unit is allowed, so
+ * compound forms like `1h30m` are rejected. Returns `undefined` for anything
+ * that does not match so each caller can raise an error naming its own
+ * option. This is the single grammar behind `fino:jobs` delays and `every:`
+ * schedules, `fino:workflow` sleeps, and `fino load` duration flags.
+ *
+ * ```ts no_run
+ * import { parseDurationMs } from 'internal:duration';
+ *
+ * parseDurationMs('250ms'); // 250
+ * parseDurationMs('1.5s');  // 1500
+ * parseDurationMs('2d');    // 172800000
+ * parseDurationMs('5 min'); // undefined
+ * ```
+ */
+export function parseDurationMs(text: string): number | undefined {
+  const match = DURATION_RE.exec(text.trim());
+  if (match === null) return undefined;
+  return Number(match[1]) * DURATION_UNIT_MS[match[2]!]!;
 }

@@ -6,6 +6,8 @@ import { serve, serveHttp } from 'fino:net/http/server';
 import type { AcceptedHttpRequest } from 'fino:net/http/server';
 import { Response as HttpResponse } from '../../js/net/http/index.ts';
 import { HttpClient } from 'fino:net/http/client';
+import { topic } from 'fino:context/topic';
+import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
 import { Process, execPath } from 'fino:process';
 import { EventSourceWriter } from 'fino:net/http/eventstream';
 import { BytesWriter } from 'fino:stream';
@@ -292,6 +294,86 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       const retried = await client.request('/retried');
       t.equal(await retried.text(), '/retried');
       t.equal(retried.request.attempt, 2);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+  it('retries 429/503 responses after the Retry-After delay and reports the attempt', async (t) => {
+    const hits: Array<{ path: string; at: number }> = [];
+    const server = serveHttp({ port: 0 }, async (request) => {
+      const path = new URL(request.url).pathname;
+      hits.push({ path, at: performance.now() });
+      const count = hits.filter((hit) => hit.path === path).length;
+      if (path === '/limited' && count === 1)
+        return new Response('slow down', { status: 429, headers: { 'retry-after': '1' } });
+      if (path === '/unavailable' && count < 3) return new Response('busy', { status: 503 });
+      if (path === '/post') return new Response('nope', { status: 503 });
+      return new Response(`ok ${count}`);
+    });
+    const events: RetryEvent[] = [];
+    const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+      if (event.name === 'fino:net/http/client') events.push(event);
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { maxAttempts: 3, baseDelayMs: 10, jitter: 'none' },
+    });
+    try {
+      const limited = await client.request('/limited');
+      t.equal(await limited.text(), 'ok 2');
+      t.equal(limited.request.attempt, 2);
+      const waited = hits[1]!.at - hits[0]!.at;
+      t.ok(waited >= 900, `Retry-After: 1 delayed the replay (${waited.toFixed(0)}ms)`);
+
+      const unavailable = await client.request('/unavailable');
+      t.equal(await unavailable.text(), 'ok 3');
+      t.deepEqual(
+        events.map((event) => [event.delayMs, event.retryAfter]),
+        [
+          [1000, true],
+          [10, false],
+          [20, false],
+        ],
+        'Retry-After wins when present; backoff otherwise',
+      );
+
+      const post = await client.request('/post', { method: 'POST', body: 'x' });
+      t.equal(post.status, 503, 'non-idempotent requests are never replayed');
+      await post.discard();
+      t.equal(hits.filter((hit) => hit.path === '/post').length, 1);
+    } finally {
+      handle.dispose();
+      await client.close();
+      await server.close();
+    }
+  });
+  it('returns the response when Retry-After exceeds maxRetryAfterMs and aborts a pending wait', async (t) => {
+    let calls = 0;
+    const server = serveHttp({ port: 0 }, async () => {
+      calls++;
+      return new Response('later', { status: 503, headers: { 'retry-after': '120' } });
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { maxAttempts: 4, maxRetryAfterMs: 5_000 },
+    });
+    try {
+      const res = await client.request('/');
+      t.equal(res.status, 503);
+      t.equal(await res.text(), 'later', 'the final response body is intact');
+      t.equal(calls, 1, 'a 120s Retry-After beyond maxRetryAfterMs is not waited for');
+      const exhausted = await client
+        .request('/', {
+          retry: { maxAttempts: 2, statuses: [503], maxRetryAfterMs: Infinity },
+          signal: AbortSignal.timeout(50),
+        })
+        .catch((error: unknown) => error);
+      t.ok(
+        exhausted instanceof Error || (exhausted as DOMException)?.name === 'TimeoutError',
+        'an abort during a Retry-After wait rejects instead of waiting 120s',
+      );
+      t.equal(calls, 2);
     } finally {
       await client.close();
       await server.close();

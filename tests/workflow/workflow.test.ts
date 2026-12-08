@@ -13,6 +13,8 @@ import {
 } from 'fino:workflow';
 import { v } from 'fino:validate';
 import { DiskFileSystem } from 'fino:file';
+import { topic } from 'fino:context/topic';
+import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
 function tmpPath(): string {
   return `/tmp/fino-workflow-test-${Math.floor(Math.random() * 1e9)}.db`;
 }
@@ -203,6 +205,82 @@ describe('fino:workflow', () => {
     await t.rejects(() => bad.start(null, { store }), /do not retry/);
     const failed = (await listWorkflowRuns(store)).find((s) => s.workflowId === 'non-retryable');
     t.equal(failed?.status, 'error');
+  });
+  it('waits an exponential backoff between activity and step retries', async (t) => {
+    const store = memoryStore();
+    const events: RetryEvent[] = [];
+    const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+      if (event.name === 'fino:workflow') events.push(event);
+    });
+    const attemptTimes: number[] = [];
+    try {
+      const flaky = activity({
+        id: 'backoff',
+        retry: { maxAttempts: 3, baseDelayMs: 20, jitter: 'none' },
+        async run() {
+          attemptTimes.push(performance.now());
+          if (attemptTimes.length < 3) throw new Error('try again');
+          return 'ok';
+        },
+      });
+      let stepCalls = 0;
+      const wf = workflow({
+        id: 'backoff-run',
+        async run(ctx) {
+          const fromActivity = await ctx.call(flaky, null);
+          const fromStep = await ctx.step(
+            'step',
+            () => {
+              if (++stepCalls < 2) throw new Error('step again');
+              return 'step-ok';
+            },
+            { retry: { maxAttempts: 2, baseDelayMs: 5, factor: 3, jitter: 'none' } },
+          );
+          return [fromActivity, fromStep];
+        },
+      });
+      t.deepEqual((await wf.start(null, { store })).result, ['ok', 'step-ok']);
+    } finally {
+      handle.dispose();
+    }
+    t.deepEqual(
+      events.map((event) => [event.attempt, event.delayMs]),
+      [
+        [1, 20],
+        [2, 40],
+        [1, 5],
+      ],
+      'activity waits 20ms then 40ms; the step uses its own schedule',
+    );
+    t.ok(attemptTimes[1]! - attemptTimes[0]! >= 15, 'the first retry actually waited');
+    t.ok(attemptTimes[2]! - attemptTimes[1]! >= 35, 'the second retry waited longer');
+  });
+  it('cancels a pending retry backoff when the run signal aborts', async (t) => {
+    const store = memoryStore();
+    const controller = new AbortController();
+    let attempts = 0;
+    const reason = new Error('stop the run');
+    const wf = workflow({
+      id: 'backoff-abort',
+      async run(ctx) {
+        return ctx.step(
+          'slow',
+          () => {
+            attempts++;
+            setTimeout(() => controller.abort(reason), 5);
+            throw new Error('fail');
+          },
+          { retry: { maxAttempts: 5, baseDelayMs: 60_000, jitter: 'none' } },
+        );
+      },
+    });
+    const started = performance.now();
+    await t.rejects(
+      () => wf.start(null, { store, signal: controller.signal }),
+      (error: unknown) => error === reason || (error as Error)?.message === reason.message,
+    );
+    t.equal(attempts, 1, 'no retry ran after the abort');
+    t.ok(performance.now() - started < 10_000, 'the 60s backoff was cut short');
   });
   it('waits for a signal and resumes exactly once', async (t) => {
     const store = memoryStore();
