@@ -60,6 +60,11 @@ const isLinux = os === 'linux';
 const O_RDWR = 2;
 const O_NOCTTY = isLinux ? 0x100 : 0x20000;
 const TIOCSWINSZ = isLinux ? 0x5414 : 0x80087467;
+const FIONREAD = isLinux ? 0x541b : 0x4004667f;
+const POLLIN = 1;
+// How long a wait past its deadline lets the pump consume output that was
+// already queued, before concluding the pump itself has stalled.
+const QUEUED_OUTPUT_GRACE_MS = 5000;
 const SIGKILL = 9;
 const SIGTERM = 15;
 const SIGWINCH = 28;
@@ -82,6 +87,27 @@ function slaveName(master: number): string {
   if (rc !== 0) throw new Error(`ptsname_r failed: errno ${rc}`);
   const end = buffer.indexOf(0);
   return new TextDecoder().decode(end < 0 ? buffer : buffer.subarray(0, end));
+}
+
+/** Whether `fd` has bytes to read right now, without waiting. */
+function readableNow(fd: number): boolean {
+  const pollfd = new DataView(new ArrayBuffer(8));
+  pollfd.setInt32(0, fd, true);
+  pollfd.setInt16(4, POLLIN, true);
+  return (
+    Number(lib.symbols.poll(pollfd.buffer, 1, 0)) > 0 && (pollfd.getInt16(6, true) & POLLIN) !== 0
+  );
+}
+
+/** Bytes waiting in `fd`'s terminal input queue, or `null` if unknown. */
+function queuedInput(fd: number): number | null {
+  const count = new DataView(new ArrayBuffer(4));
+  if (Number(lib.symbols.ioctl(fd, FIONREAD, count.buffer)) !== 0) return null;
+  return count.getInt32(0, true);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function setWinsize(fd: number, cols: number, rows: number): void {
@@ -197,8 +223,11 @@ export interface PtyHandle {
   resize(cols: number, rows: number): void;
   /**
    * Resolve when `predicate(term)` becomes true. Polls the screen (~15ms) and
-   * rejects after `timeout` ms (default 5000). The error includes child status,
-   * received-byte count, read-pump state and the current screen text.
+   * rejects after `timeout` ms (default 5000). Output the child wrote before
+   * the deadline still counts when this Realm was too busy to render it in
+   * time. The error includes child status, received-byte count, read-pump
+   * state, whether child output is still waiting to be read, unread child
+   * input where the platform can report it, and the current screen text.
    */
   waitFor(predicate: (term: Terminal) => boolean, options?: { timeout?: number }): Promise<void>;
   /**
@@ -232,6 +261,9 @@ class Pty implements PtyHandle {
   #readState: 'pending' | 'eof' | 'failed' = 'pending';
   #readError: string | null = null;
   #exitError: string | null = null;
+  /** Settles on the next pumped chunk or when the pump ends. @internal */
+  #output: Promise<void>;
+  #outputArrived: () => void = () => {};
 
   constructor(
     pid: number,
@@ -260,7 +292,14 @@ class Pty implements PtyHandle {
       .catch((error) => {
         this.#exitError = String(error);
       });
-    this.#pumpDone = this.#pump();
+    this.#output = this.#nextOutput();
+    this.#pumpDone = this.#pump().finally(() => this.#outputArrived());
+  }
+
+  #nextOutput(): Promise<void> {
+    return new Promise((resolve) => {
+      this.#outputArrived = resolve;
+    });
   }
 
   async #pump(): Promise<void> {
@@ -273,6 +312,9 @@ class Pty implements PtyHandle {
         }
         this.#outputBytes += result.value.byteLength;
         this.#term.write(result.value);
+        const arrived = this.#outputArrived;
+        this.#output = this.#nextOutput();
+        arrived();
       }
     } catch (error) {
       this.#readState = 'failed';
@@ -348,9 +390,16 @@ class Pty implements PtyHandle {
   ): Promise<void> {
     const timeoutMs = options?.timeout ?? 5000;
     const deadline = Date.now() + timeoutMs;
+    // Settle once: a child that never stops writing must not extend the wait.
+    let settledLateOutput = false;
     while (true) {
       if (predicate(this.#term)) return;
       if (Date.now() >= deadline) {
+        if (!settledLateOutput) {
+          settledLateOutput = true;
+          await this.#settleLateOutput();
+          continue;
+        }
         const status = this.#exitStatus;
         const child =
           status === null
@@ -361,14 +410,47 @@ class Pty implements PtyHandle {
         throw new Error(
           `waitFor timed out after ${timeoutMs}ms; child ${this.#pid}: ${child}; ` +
             `output bytes: ${this.#outputBytes}; read state: ${this.#readState}` +
+            this.#queueDiagnostic() +
             (this.#readError === null ? '' : `; read error: ${this.#readError}`) +
             (this.#exitError === null ? '' : `; exit watch error: ${this.#exitError}`) +
             '; screen:\n' +
             this.#term.text().join('\n'),
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, 15));
+      await sleep(15);
     }
+  }
+
+  /**
+   * Let output the child produced before a missed deadline reach the screen.
+   *
+   * A Realm starved past its deadline wakes with the poll timer and the
+   * master's readiness completed in the same turn, and the timer's shorter
+   * continuation re-checks the screen while the pump is still carrying the
+   * child's answer. That output arrived in time. One fresh timer round trip
+   * lets every completion already in flight finish first; bytes the pump has
+   * not even read yet get a bounded grace, after which a missing screen
+   * update is a real read stall.
+   */
+  async #settleLateOutput(): Promise<void> {
+    await sleep(0);
+    if (this.#readState !== 'pending' || this.#masterClosed || !readableNow(this.#master)) return;
+    const grace = loop.timeout(QUEUED_OUTPUT_GRACE_MS);
+    await Promise.race([this.#output, grace]);
+    grace.cancel();
+    await sleep(0);
+  }
+
+  /** Name the side that holds undelivered bytes when a wait times out. */
+  #queueDiagnostic(): string {
+    if (this.#masterClosed) return '';
+    // Only macOS keeps a parent-side slave descriptor, whose input queue holds
+    // bytes sent to the child that it has not read yet.
+    const input = this.#retainedSlave === null ? null : queuedInput(this.#retainedSlave);
+    return (
+      `; unpumped child output: ${readableNow(this.#master) ? 'yes' : 'no'}` +
+      (input === null ? '' : `; unread child input: ${input}`)
+    );
   }
 
   async waitExit(options?: { timeout?: number }): Promise<number> {

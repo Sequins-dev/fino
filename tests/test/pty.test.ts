@@ -27,6 +27,15 @@ async function withScript(
   }
 }
 
+function markerExists(path: string): boolean {
+  try {
+    fs.statSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function screenIncludes(term: { text(): string[] }, needle: string): boolean {
   return term.text().some((line) => line.includes(needle));
 }
@@ -74,6 +83,58 @@ describe('fino:test/pty', () => {
     );
   });
 
+  it('counts output that arrived before a starved wait reached its deadline', async (t) => {
+    const marker = '/tmp/fino-pty-answered-' + Math.floor(Math.random() * 1e9);
+    const source = `
+import { createTuiInput } from 'fino:tty/tui';
+import { writeStdout } from 'fino:tty';
+import { DiskFileSystem } from 'fino:file';
+const input = createTuiInput({ mouse: false });
+await writeStdout('READY\\r\\n');
+const event = await input.read();
+if (event?.type === 'key') await writeStdout('<' + event.key + '>\\r\\n');
+await new DiskFileSystem().writeFile(${JSON.stringify(marker)}, new Uint8Array(0));
+await new Promise(() => {});
+`;
+    try {
+      await withScript(source, async (pty) => {
+        await pty.waitFor((term) => screenIncludes(term, 'READY'), { timeout: 30_000 });
+        await pty.send('x');
+        const answered = pty.waitFor((term) => screenIncludes(term, '<x>'), { timeout: 100 });
+        // Block this Realm, as a saturated reactor pool does, until the child
+        // has answered and the deadline has passed. Its answer and the poll
+        // timer then complete in the same turn.
+        const started = performance.now();
+        while (!markerExists(marker) || performance.now() - started < 200) {
+          if (performance.now() - started > 30_000) break;
+        }
+        t.ok(markerExists(marker), 'the child answered while this Realm was blocked');
+        await answered;
+        t.ok(screenIncludes(pty.term, '<x>'), 'output that arrived in time satisfies the wait');
+      });
+    } finally {
+      try {
+        await fs.unlink(marker);
+      } catch {}
+    }
+  });
+
+  it('does not extend a missed deadline while the child keeps writing', async (t) => {
+    await withScript(
+      `import { writeStdout } from 'fino:tty';\nsetInterval(() => void writeStdout('.'), 5);\n`,
+      async (pty) => {
+        await pty.waitFor((term) => screenIncludes(term, '.'), { timeout: 30_000 });
+        const started = performance.now();
+        await t.rejects(
+          () => pty.waitFor(() => false, { timeout: 100 }),
+          /waitFor timed out after 100ms; child \d+: running/,
+          'continuous output does not hold a failing wait open',
+        );
+        t.ok(performance.now() - started < 5000, 'the wait ends near its deadline');
+      },
+    );
+  });
+
   it('closes an active session idempotently while I/O is pending', async (t) => {
     const dir = '/tmp/fino-pty-close-' + Math.floor(Math.random() * 1e9);
     await fs.mkdir(dir);
@@ -83,7 +144,10 @@ describe('fino:test/pty', () => {
     try {
       await t.rejects(
         () => pty.waitFor(() => false, { timeout: 1 }),
-        new RegExp(`child ${pty.pid}: running; output bytes: 0; read state: pending`),
+        new RegExp(
+          `child ${pty.pid}: running; output bytes: 0; read state: pending; ` +
+            'unpumped child output: no',
+        ),
         'timeout reports a running child whose output read is still pending',
       );
       const first = pty.close();
