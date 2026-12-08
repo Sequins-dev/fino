@@ -30,8 +30,9 @@ export interface ClipGradNormOptions {
  *
  * The norm is taken over every gradient as one vector. A parameter without a
  * gradient is skipped; when none has one, the norm is 0. A gradient named
- * twice (a parameter and its value, or one parameter listed twice) counts
- * once. Each gradient is divided by its largest magnitude before it is
+ * twice (a parameter and its value, one parameter listed twice, or one
+ * gradient tensor assigned to several parameters) counts once, and every
+ * holder of a shared gradient is left with its own live, clipped gradient. Each gradient is divided by its largest magnitude before it is
  * squared, and `f16` and `bf16` ones are widened to `f32`, so no square
  * overflows its dtype: a norm is infinite only when a gradient is. When the norm exceeds `maxNorm`, every gradient is multiplied
  * by `maxNorm / (norm + 1e-6)` (the factor PyTorch's `clip_grad_norm_` uses) and
@@ -63,20 +64,28 @@ export function clipGradNorm(
       `clipGradNorm takes an iterable of parameters or tensors, not ${describe(parameters)}`,
     );
   }
-  // One entry per gradient, not per holder: a parameter and its value name
-  // the same leaf, and must be measured and scaled once.
-  const measured: { holder: Parameter | Tensor; grad: Tensor }[] = [];
-  const seen = new Set<Tensor>();
+  // One entry per gradient tensor, with every holder of it. A parameter's
+  // gradient lives on its value, so a parameter and its value are one slot
+  // and only the first is kept; distinct slots can still share one gradient
+  // tensor, which is measured and scaled once yet must leave each holder a
+  // live gradient.
+  const byGrad = new Map<Tensor, Holder[]>();
+  const slots = new Set<Tensor>();
   for (const holder of parameters) {
     if (!(holder instanceof Parameter) && !(holder instanceof Tensor)) {
       throw new TypeError(`clipGradNorm takes parameters or tensors, not ${describe(holder)}`);
     }
     if (holder.disposed) throw new Error(`${holder} was disposed`);
+    const slot = holder instanceof Parameter ? holder.value : holder;
+    if (slots.has(slot)) continue;
     const grad = holder.grad;
-    if (grad === null || seen.has(grad)) continue;
-    seen.add(grad);
-    measured.push({ holder, grad });
+    if (grad === null) continue;
+    slots.add(slot);
+    const holders = byGrad.get(grad);
+    if (holders) holders.push(holder);
+    else byGrad.set(grad, [holder]);
   }
+  const measured = [...byGrad].map(([grad, holders]) => ({ grad, holders }));
   if (measured.length === 0) return Promise.resolve(0);
 
   // Each gradient's norm as its largest magnitude and the sum of squares of
@@ -97,13 +106,15 @@ export function clipGradNorm(
 }
 
 async function clip(
-  measured: readonly { holder: Parameter | Tensor; grad: Tensor }[],
+  measured: readonly { grad: Tensor; holders: readonly Holder[] }[],
   partials: readonly { largest: Tensor; squares: Tensor }[],
   maxNorm: number,
   errorIfNonfinite: boolean,
 ): Promise<number> {
   const unchanged = () =>
-    measured.every(({ holder, grad }) => !holder.disposed && holder.grad === grad);
+    measured.every(({ grad, holders }) =>
+      holders.every((holder) => !holder.disposed && holder.grad === grad),
+    );
   const tensors = partials.flatMap(({ largest, squares }) => [largest, squares]);
   const parts: [largest: number, squares: number][] = [];
   try {
@@ -127,22 +138,40 @@ async function clip(
   if (norm <= maxNorm) return norm;
   const scale = maxNorm / (norm + 1e-6);
 
-  const scaled = noGrad(() => measured.map(({ grad }) => keep(grad.mul(scale))));
+  // Each further holder of a shared gradient gets a detached handle on the
+  // product, realized with it, so disposing one holder's gradient (as a step
+  // does) leaves the others' intact.
+  const { scaled, copies } = noGrad(() =>
+    tidy(() => {
+      const scaled = measured.map(({ grad }) => keep(grad.mul(scale)));
+      const copies = measured.map(({ holders }, i) =>
+        holders.slice(1).map(() => keep(scaled[i]!.detach())),
+      );
+      return { scaled, copies };
+    }),
+  );
+  const made = [...scaled, ...copies.flat()];
   try {
-    await realize(...scaled);
+    await realize(...made);
     if (!unchanged()) {
       throw new Error('a gradient was replaced while it was clipped; nothing was clipped');
     }
   } catch (error) {
-    for (const tensor of scaled) tensor.dispose();
+    for (const tensor of made) tensor.dispose();
     throw error;
   }
-  // Each product is realized, so replacing (and disposing) its source is safe.
-  measured.forEach(({ holder }, i) => {
-    holder.grad = scaled[i]!;
+  // Every product is realized and every check has passed, so the assignments
+  // below cannot fail part way. Replacing a holder's gradient disposes the
+  // shared source, which no holder reads any longer.
+  measured.forEach(({ holders }, i) => {
+    holders.forEach((holder, k) => {
+      holder.grad = k === 0 ? scaled[i]! : copies[i]![k - 1]!;
+    });
   });
   return norm;
 }
+
+type Holder = Parameter | Tensor;
 
 function describe(value: unknown): string {
   if (value === null) return 'null';

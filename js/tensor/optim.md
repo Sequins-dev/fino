@@ -145,7 +145,8 @@ if (!Number.isFinite(norm)) {
 - Reading the norm is a synchronisation point: the gradients are realized
   and the norm is read back before anything is scaled.
 - A gradient named twice, such as by a parameter and its `value`, counts
-  once.
+  once. So does one gradient tensor assigned to several parameters, and
+  each of them is left its own live, clipped gradient.
 - Each gradient is divided by its largest magnitude before it is squared, so
   the norm is infinite only when a gradient is, even in `f32` or `f16`.
 - Parameters without gradients are skipped. When none has one, the norm is
