@@ -13,8 +13,12 @@ import { H3ClientSession } from 'internal:net/http/h3/client';
 import { Nghttp3Session } from 'internal:net/http/h3/session';
 import { WebTransport } from 'fino:net/http/webtransport';
 import {
+  CLOSE_WEBTRANSPORT_SESSION_CAPSULE_TYPE,
+  Http3CapsuleParser,
   SETTINGS_ENABLE_CONNECT_PROTOCOL,
   SETTINGS_H3_DATAGRAM,
+  decodeCloseWebTransportSession,
+  encodeCloseWebTransportSessionCapsule,
   SETTINGS_WT_ENABLED,
   WEBTRANSPORT_BIDI_STREAM_TYPE,
   WEBTRANSPORT_UNI_STREAM_TYPE,
@@ -644,6 +648,59 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
       await pipe.close();
     }
   });
+  it('encodes and incrementally parses CLOSE_WEBTRANSPORT_SESSION capsules', (t) => {
+    const capsule = encodeCloseWebTransportSessionCapsule(7, 'bye');
+    const parser = new Http3CapsuleParser();
+    t.deepEqual(parser.push(capsule.subarray(0, 3)), [], 'a split capsule waits for its tail');
+    const [parsed] = parser.push(capsule.subarray(3));
+    t.equal(parsed!.type, BigInt(CLOSE_WEBTRANSPORT_SESSION_CAPSULE_TYPE));
+    t.deepEqual(decodeCloseWebTransportSession(parsed!.payload), { closeCode: 7, reason: 'bye' });
+    const long = encodeCloseWebTransportSessionCapsule(1, 'é'.repeat(600));
+    const [truncated] = new Http3CapsuleParser().push(long);
+    const reason = decodeCloseWebTransportSession(truncated!.payload)!.reason;
+    t.equal(new TextEncoder().encode(reason).byteLength, 1024, 'reason is capped at 1024 bytes');
+    t.equal(reason, 'é'.repeat(512), 'truncation never splits a code point');
+    t.throws(() => encodeCloseWebTransportSessionCapsule(-1, ''), RangeError);
+  });
+  it('client close() sends CLOSE_WEBTRANSPORT_SESSION so the server session closes', async (t) => {
+    if (!available) return;
+    const pipe = h3Pipe();
+    try {
+      const { client, server, serverRun, clientTransport, serverTransport } =
+        await h3WebTransportPair(pipe);
+      clientTransport.close({ closeCode: 7, reason: 'client bye' });
+      t.deepEqual(await clientTransport.closed, { closeCode: 7, reason: 'client bye' });
+      t.deepEqual(
+        await pipe.pumpUntil(serverTransport.closed),
+        { closeCode: 7, reason: 'client bye' },
+        'server observes the client close code and reason',
+      );
+      client.destroy();
+      server.destroy();
+      await pipe.pumpUntil(serverRun.catch(() => {}));
+    } finally {
+      await pipe.close();
+    }
+  });
+  it('server close() sends CLOSE_WEBTRANSPORT_SESSION so the client session closes', async (t) => {
+    if (!available) return;
+    const pipe = h3Pipe();
+    try {
+      const { client, server, serverRun, clientTransport, serverTransport } =
+        await h3WebTransportPair(pipe);
+      serverTransport.close({ closeCode: 9, reason: 'server bye' });
+      t.deepEqual(
+        await pipe.pumpUntil(clientTransport.closed),
+        { closeCode: 9, reason: 'server bye' },
+        'client observes the server close code and reason',
+      );
+      client.destroy();
+      server.destroy();
+      await pipe.pumpUntil(serverRun.catch(() => {}));
+    } finally {
+      await pipe.close();
+    }
+  });
   it('routes server-created WebTransport unidirectional streams to the client session', async (t) => {
     if (!available) return;
     const pipe = h3Pipe();
@@ -1109,6 +1166,42 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
       );
     } finally {
       await client.close();
+      await server.close();
+    }
+  });
+  it('a self-connecting WebTransport closed before ready ends the session it later adopts', async (t) => {
+    if (!available) return;
+    const app = new App();
+    let resolveServerClosed!: (info: unknown) => void;
+    const serverClosed = new Promise((resolve) => {
+      resolveServerClosed = resolve;
+    });
+    app.route('/wt').webtransport(async (session) => {
+      resolveServerClosed(await session.closed);
+    });
+    const server = await startUnifiedH3(() =>
+      app.listen({
+        port: 0,
+        hostname: '127.0.0.1',
+        tls: { cert: TEST_CERT, key: TEST_KEY },
+        h3: true,
+      } as any),
+    );
+    try {
+      const certDer = await readPemCertificateDer(TEST_CERT);
+      const hash = await crypto.subtle.digest('SHA-256', certDer);
+      const wt = new WebTransport(`https://127.0.0.1:${server.port}/wt`, {
+        serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
+      });
+      wt.close({ closeCode: 3, reason: 'early' });
+      await t.rejects(() => wt.ready, /closed before the session was established/);
+      t.deepEqual(await wt.closed, { closeCode: 3, reason: 'early' });
+      t.deepEqual(
+        await serverClosed,
+        { closeCode: 3, reason: 'early' },
+        'the CONNECT that completed after close() is terminated with the same info',
+      );
+    } finally {
       await server.close();
     }
   });
