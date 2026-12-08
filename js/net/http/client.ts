@@ -194,7 +194,10 @@ export interface HttpClientOptions {
    * Preferred protocols, in priority order.
    *
    * The first entry is used for `request()` and for sessions that do not pass an
-   * explicit protocol. Defaults to `['http/1.1']`.
+   * explicit protocol. Defaults to `['http/1.1']`. When the list also contains
+   * `'http/1.1'`, `h2` sessions offer both through TLS ALPN and fall back to
+   * HTTP/1.1 if the peer does not select h2; without it, an `h2` request fails
+   * against a peer that cannot negotiate h2.
    */
   protocols?: readonly HttpClientProtocol[];
   /**
@@ -739,21 +742,16 @@ async function withDeadline<T>(
     }),
   ]).finally(() => clearTimeout(timer));
 }
-function normalizeProtocol(protocol: HttpClientProtocol | undefined, url: URL): HttpClientProtocol {
-  if (protocol !== undefined) return protocol;
-  return url.protocol === 'https:' ? 'http/1.1' : 'http/1.1';
-}
 function transportFor(url: URL, protocol: HttpClientProtocol): HttpClientTransport {
   if (protocol === 'h3') return 'quic';
   return url.protocol === 'https:' ? 'tls' : 'tcp';
 }
-function protocolFromResponse(
-  response: Response,
-  fallback: HttpClientProtocol,
-): HttpClientProtocol {
+// H2 and H3 responses are always stamped with their version; anything else
+// was parsed off an HTTP/1.x connection, even when the session preferred h2.
+function protocolFromResponse(response: Response): HttpClientProtocol {
   if (response.version === 'HTTP/2') return 'h2';
   if (response.version === 'HTTP/3') return 'h3';
-  return fallback;
+  return 'http/1.1';
 }
 function isIdempotent(method: string): boolean {
   const upper = method.toUpperCase();
@@ -1139,7 +1137,13 @@ export interface HttpSessionCapacity {
   readonly active: number;
   /** Requests waiting for a slot. */
   readonly pending: number;
-  /** Maximum simultaneous operations across all slots. */
+  /**
+   * Maximum simultaneous operations the slots currently admit.
+   *
+   * A slot admits one operation until its connection serves h2 or h3, then up to
+   * `maxConcurrentStreams`; HTTP/1.1 slots, including h2 sessions that
+   * negotiated down, always admit one.
+   */
   readonly limit: number;
 }
 interface CapacityWaiter {
@@ -1185,7 +1189,11 @@ export class HttpSession {
   #events: HttpSessionEvent[] = [];
   #h3Transports = new Map<string, H3Transport>();
   #activeBySlot: number[];
-  #slotEstablished: boolean[];
+  // Whether each slot's live connection was observed to multiplex (h2/h3).
+  // Unknown or HTTP/1.1 slots admit one request at a time so a negotiated-down
+  // slot never opens extra connections behind the configured limit.
+  #slotMultiplexed: boolean[];
+  readonly #fallback: boolean;
   #capacityWaiters: CapacityWaiter[] = [];
   /**
    * Stable logical session identity.
@@ -1200,32 +1208,51 @@ export class HttpSession {
   readonly origin: string;
   /**
    * Protocol pinned for every request sent through this session.
+   *
+   * An `h2` session created by a client whose `protocols` also list
+   * `'http/1.1'` offers both through TLS ALPN and serves requests over
+   * HTTP/1.1 when the peer does not select h2; `HttpResponse.protocol` reports
+   * what was actually negotiated.
    */
   readonly protocol: HttpClientProtocol;
   /**
    * Bind a session to a client, origin, protocol, and default headers.
    *
    * Applications should call `HttpClient.session()` instead, which caches and
-   * reuses sessions per `protocol:origin`.
+   * reuses sessions per `protocol:origin`. `fallback` lets an `h2` session
+   * negotiate down to HTTP/1.1 when the peer does not select h2.
    */
-  constructor(client: HttpClient, origin: URL, protocol: HttpClientProtocol, headers: Headers) {
+  constructor(
+    client: HttpClient,
+    origin: URL,
+    protocol: HttpClientProtocol,
+    headers: Headers,
+    fallback = false,
+  ) {
     this.#client = client;
+    this.#fallback = fallback && protocol === 'h2';
     this.#baseUrl = origin;
     this.#headers = headers;
     this.id = nextSessionId();
     this.origin = origin.origin;
     this.protocol = protocol;
     this.#activeBySlot = Array.from({ length: client.connections }, () => 0);
-    this.#slotEstablished = Array.from({ length: client.connections }, () => false);
+    this.#slotMultiplexed = Array.from({ length: client.connections }, () => false);
+  }
+  #slotLimit(slot: number): number {
+    return this.protocol !== 'http/1.1' && this.#slotMultiplexed[slot]
+      ? this.#client.maxConcurrentStreams
+      : 1;
   }
   /** Snapshot current local connection/stream capacity and queue depth. */
   get capacity(): HttpSessionCapacity {
-    const perConnection = this.protocol === 'http/1.1' ? 1 : this.#client.maxConcurrentStreams;
+    let limit = 0;
+    for (let slot = 0; slot < this.#activeBySlot.length; slot++) limit += this.#slotLimit(slot);
     return {
       connections: this.#activeBySlot.length,
       active: this.#activeBySlot.reduce((sum, count) => sum + count, 0),
       pending: this.#capacityWaiters.length,
-      limit: this.#activeBySlot.length * perConnection,
+      limit,
     };
   }
   /**
@@ -1265,11 +1292,7 @@ export class HttpSession {
   #availableSlot(): number {
     let selected = -1;
     for (let slot = 0; slot < this.#activeBySlot.length; slot++) {
-      const limit =
-        this.protocol === 'http/1.1' || !this.#slotEstablished[slot]
-          ? 1
-          : this.#client.maxConcurrentStreams;
-      if (this.#activeBySlot[slot]! >= limit) continue;
+      if (this.#activeBySlot[slot]! >= this.#slotLimit(slot)) continue;
       if (selected === -1 || this.#activeBySlot[slot]! < this.#activeBySlot[selected]!) {
         selected = slot;
       }
@@ -1555,14 +1578,15 @@ export class HttpSession {
             referrerPolicy: init.referrerPolicy,
             trailers: init.trailers,
             tls: init.tls ?? this.#client.tls,
-            protocol: this.protocol,
+            // 'auto' offers h2 then http/1.1 through ALPN; poolSlot keeps it off Alt-Svc h3.
+            protocol: this.#fallback ? 'auto' : this.protocol,
             poolSlot: `${this.id}:${slot}`,
             decompress: init.decompress ?? this.#client.decompress,
             maxBufferedBodyBytes: this.#client.maxBufferedResponseBytes,
             connectTimeout: timeouts.connect,
           } as any);
           const metadata = _getFetchResponseMetadata(response);
-          const servedProtocol = protocolFromResponse(response, this.protocol);
+          const servedProtocol = protocolFromResponse(response);
           connection = {
             id: metadata?.connectionId ?? nextConnectionId(),
             protocol: servedProtocol,
@@ -1576,9 +1600,10 @@ export class HttpSession {
             streamId: metadata?.streamId ?? null,
           };
         }
-        if (!this.#slotEstablished[slot]) {
-          this.#slotEstablished[slot] = true;
-          while (this.#wakeCapacityWaiter()) {}
+        const multiplexed = connection.protocol !== 'http/1.1';
+        if (this.#slotMultiplexed[slot] !== multiplexed) {
+          this.#slotMultiplexed[slot] = multiplexed;
+          if (multiplexed) while (this.#wakeCapacityWaiter()) {}
         }
         break;
       } catch (error) {
@@ -1595,7 +1620,7 @@ export class HttpSession {
             await transport.endpoint.close().catch(() => {});
           }
         }
-        if (slot !== -1 && connectionFailed) this.#slotEstablished[slot] = false;
+        if (slot !== -1 && connectionFailed) this.#slotMultiplexed[slot] = false;
         if (slot !== -1) this.#release(slot);
         slot = -1;
         if (
@@ -1611,7 +1636,7 @@ export class HttpSession {
     }
     cleanupHeaders();
     timing.responseHeadersEnd = performance.now();
-    const protocol = protocolFromResponse(response, this.protocol);
+    const protocol = protocolFromResponse(response);
     this.#currentConnection = connection;
     if (this.protocol !== 'h3') {
       const event: HttpSessionEvent = {
@@ -1736,6 +1761,9 @@ export class HttpSession {
     await Promise.all(
       this.#activeBySlot.map((_, slot) => _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`)),
     );
+    // Replacement connections renegotiate, so admit one request per slot until
+    // the new connection proves it multiplexes.
+    this.#slotMultiplexed.fill(false);
     this.#currentConnection = null;
   }
   /**
@@ -1852,11 +1880,17 @@ export class HttpClient {
     if (this.#closed) throw new Error('HTTP client closed');
   }
   async #sessionFor(url: URL, protocol?: HttpClientProtocol): Promise<HttpSession> {
-    const selected = normalizeProtocol(protocol ?? this.#protocols[0], url);
+    const selected = protocol ?? this.#protocols[0] ?? 'http/1.1';
     const key = `${selected}:${url.origin}`;
     let session = this.#sessions.get(key);
     if (session === undefined || session.state === 'closed') {
-      session = new HttpSession(this, new URL(url.origin + '/'), selected, this.#headers);
+      session = new HttpSession(
+        this,
+        new URL(url.origin + '/'),
+        selected,
+        this.#headers,
+        this.#protocols.includes('http/1.1'),
+      );
       this.#sessions.set(key, session);
     }
     return session;

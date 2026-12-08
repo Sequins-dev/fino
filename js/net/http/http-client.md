@@ -32,7 +32,7 @@ const client = new HttpClient({
 });
 ```
 
-`protocols` controls which protocol the client requests for explicit sessions. The first entry is preferred. The global `fetch()` handles protocol negotiation independently of this field; `request()` uses it to select the HTTP/2 or HTTP/3 path when an explicit session is active.
+`protocols` lists the protocols the client may speak, in priority order, and defaults to `['http/1.1']`. The first entry is used by `request()` and by sessions created without an explicit `protocol`. With `['h2', 'http/1.1']`, HTTPS requests offer both through TLS ALPN: the peer's choice wins, and `response.protocol` reports `'http/1.1'` when a server cannot speak HTTP/2. With `['h2']` alone, a request to such a server fails instead of falling back. The global `fetch()` negotiates independently of this field.
 
 ## request() and fetch()
 
