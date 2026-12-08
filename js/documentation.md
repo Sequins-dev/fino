@@ -102,6 +102,8 @@ architecture; the deep dives cover
   regression, calibration, and similarity.
 - [Tensors](./tensor.md) — lazily composed n-dimensional arrays realized as
   graphs: creation, dtypes, broadcasting, views, and memory.
+- [Neural-network layers](./tensor/nn.md) — modules, parameters, losses, and
+  atomic state-dictionary loads for building models from tensors.
 - [Text](./text.md) — tokenizers: loading published BPE and WordPiece
   vocabularies, offsets, and tokenizing a dataset.
 - [Models](./model.md) — resolving models and datasets from a hub, with

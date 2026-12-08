@@ -1,9 +1,9 @@
 # Tensor engine: contract, research findings, and landing plan
 
 Status: landing. The contract below is normative for the implementation as it
-lands. `fino:tensor` is on `main` with the reference CPU device; what the
-[landing plan](#landing-plan) has not reached yet (GPU devices, `nn`, and
-`optim`) is not.
+lands. `fino:tensor` is on `main` with the reference CPU device, and
+`fino:tensor/nn` (D1) with it; what the [landing plan](#landing-plan) has not
+reached yet (public GPU devices and `optim`) is not.
 
 ## Decision
 
@@ -961,3 +961,30 @@ The shortest path to training a transformer on the CPU is Track 0, B1–B6,
   the model tinygrad and MLX use.
 - **`arange` takes PyTorch's `(start, end, step)`**, with `arange(end)` as the
   one-argument form.
+- **A parameter is a slot, not a tensor.** Tensors are immutable, so
+  `fino:tensor/nn`'s `Parameter` holds a float leaf that requires gradients,
+  and loading a checkpoint or an optimizer step replaces it with another of the
+  same shape, dtype, and device. Layers read `parameter.value` on every
+  forward pass. A replaced value may still be read by values composed from it,
+  so it is disposed only once a later value has been realized. `optim` (D2)
+  builds on exactly this: it reads `parameter.grad`, composes the new value
+  inside `noGrad`, assigns it, and realizes the new values as one graph.
+- **Layers with random initial values require a `Generator`.** There is no
+  default seed: defaulting every layer to one seed would give two layers of
+  one shape identical weights, and a hidden global stream is the implicit
+  state the [Randomness](#randomness) contract rules out. A model built twice
+  from one seed, in one order, starts from the same values on every device.
+- **`loadStateDict` is asynchronous and atomic.** It checks every entry first
+  (missing and unexpected keys under `strict`, then liveness, dtype, shape,
+  and device), and throws one `StateDictError` listing every problem. It then
+  realizes the new values as one graph, each a `detach()` sharing its
+  source's storage, and replaces the parameters only if that succeeded and no
+  parameter was replaced or disposed while it ran. Nothing is cast or moved on
+  load; a checkpoint is created on the module's device and in its dtype.
+  `stateDict()` returns borrowed handles, so disposing one frees nothing.
+- **A module tree lives on one device.** Registration checks it, and layers
+  refuse an input on another device with an error naming both. There is no
+  `Module.to()` until tensors can move between devices.
+- **`Linear` stores its weight as `[out, in]`**, as PyTorch does, so a
+  checkpoint's layout carries over; the forward pass multiplies by a
+  transposed view.

@@ -394,6 +394,9 @@
       "fino:tensor": [
         "./js/tensor.ts"
       ],
+      "fino:tensor/nn": [
+        "./js/tensor/nn.ts"
+      ],
       "fino:test/assert": [
         "./js/test/assert.ts"
       ],
@@ -1386,6 +1389,21 @@
       ],
       "internal:tensor/movement": [
         "./js/internal/tensor/movement.ts"
+      ],
+      "internal:tensor/nn/functional": [
+        "./js/internal/tensor/nn/functional.ts"
+      ],
+      "internal:tensor/nn/init": [
+        "./js/internal/tensor/nn/init.ts"
+      ],
+      "internal:tensor/nn/layers": [
+        "./js/internal/tensor/nn/layers.ts"
+      ],
+      "internal:tensor/nn/module": [
+        "./js/internal/tensor/nn/module.ts"
+      ],
+      "internal:tensor/nn/parameter": [
+        "./js/internal/tensor/nn/parameter.ts"
       ],
       "internal:tensor/ops": [
         "./js/internal/tensor/ops.ts"
