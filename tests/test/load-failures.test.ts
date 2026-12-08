@@ -6,6 +6,10 @@
  * exited zero, silencing every sibling file. Each case runs `fino test` in a
  * child process over fixtures named `.fixture.ts`, which the suite's own glob
  * does not collect, and checks the serial and parallel runners agree.
+ *
+ * Serial runs and `--parallel --ordered` report root entries in argument order.
+ * Plain `--parallel` streams them in completion order by design, so against it
+ * only the entries, plan, and counts must agree, not their numbering.
  */
 import { describe, it } from 'fino:test/test';
 import { Process, execPath } from 'fino:process';
@@ -15,6 +19,7 @@ const FIXTURES = new URL('./fixtures/load-failures/', import.meta.url).pathname;
 const BAD_IMPORT = `${FIXTURES}bad-import.fixture.ts`;
 const THROWS_UNDEFINED = `${FIXTURES}throws-undefined.fixture.ts`;
 const PASSING = `${FIXTURES}passing.fixture.ts`;
+const SLOW_PASSING = `${FIXTURES}slow-sibling.fixture.ts`;
 const MODES = [[], ['--parallel']] as const;
 
 interface RunResult {
@@ -45,6 +50,16 @@ function plan(output: string): string[] {
     .split('\n')
     .filter((line) => /^(?:not )?ok \d+ - |^# (?:tests|pass|fail) /.test(line))
     .map((line) => line.trimEnd());
+}
+
+/** Root entries without their completion-dependent TAP numbers, plus the plan and counts. */
+function entries(output: string): string[] {
+  const lines = output.split('\n').map((line) => line.trimEnd());
+  const results = lines
+    .filter((line) => /^(?:not )?ok \d+ - /.test(line))
+    .map((line) => line.replace(/^((?:not )?ok) \d+ - /, '$1 - '))
+    .sort();
+  return [...results, ...lines.filter((line) => /^1\.\.\d+$|^# (?:tests|pass|fail) /.test(line))];
 }
 
 describe('fino test load failures', () => {
@@ -86,9 +101,33 @@ describe('fino test load failures', () => {
   }
 
   it('reports the same plan and counts from both runners', async (t) => {
-    const files = [BAD_IMPORT, PASSING, THROWS_UNDEFINED];
-    const [serial, parallel] = await Promise.all(MODES.map((mode) => runTests(mode, ...files)));
-    t.deepEqual(plan(serial!.output), plan(parallel!.output));
+    // The slow sibling settles after the broken file claimed behind it, so
+    // completion order and argument order differ on every run.
+    const files = [BAD_IMPORT, SLOW_PASSING, THROWS_UNDEFINED];
+    const [serial, ordered, streamed] = await Promise.all([
+      runTests([], ...files),
+      runTests(['--parallel', '--ordered'], ...files),
+      runTests(['--parallel'], ...files),
+    ]);
+    const serialPlan = plan(serial!.output);
+    t.deepEqual(
+      serialPlan,
+      [
+        `not ok 1 - ${BAD_IMPORT} failed to load or run`,
+        'ok 2 - slow sibling',
+        `not ok 3 - ${THROWS_UNDEFINED} failed to load or run`,
+        '# tests 3',
+        '# pass  1',
+        '# fail  2',
+      ],
+      'serial reports root entries in argument order',
+    );
+    t.deepEqual(plan(ordered!.output), serialPlan, '--ordered matches serial exactly');
+    t.deepEqual(
+      entries(streamed!.output),
+      entries(serial!.output),
+      'completion order reports the same entries, plan, and counts',
+    );
   });
 
   it('fails when nothing matches rather than passing vacuously', async (t) => {
