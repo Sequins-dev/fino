@@ -217,6 +217,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/fixtures/tsx-builtin"
     ),
     source_builtin!("internal:test-worker", "internal/test-worker"),
+    source_builtin!("internal:test-ordering", "internal/test-ordering"),
     source_builtin!("internal:tooling/files", "internal/tooling/files"),
     source_builtin!("internal:tooling/format", "internal/tooling/format"),
     source_builtin!("internal:tooling/lint", "internal/tooling/lint"),

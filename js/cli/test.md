@@ -96,13 +96,27 @@ same order as a serial run: files in discovery order, and each file's groups in
 registration order. Each group emits as one atomic block, so nested subtests,
 their plans, and the renumbered top-level points match serial output line for
 line. A group that finishes before an earlier one is held until its
-predecessors have been reported. While finished groups are held, the runner
-prints a `# waiting <time> for <group> [<test>] before reporting <n> finished
-group(s)` comment every quarter of the per-test deadline (between 250ms and
-10s), so a slow or hung first file is named rather than the run going quiet. If
-the run stalls entirely, the bail-out lists the blocking group and every
-finished but unreported group with its result. There is no completion-order
-mode; `--ordered` is accepted and changes nothing. The aggregate `1..N` plan
+predecessors have been reported.
+
+While finished groups are held, the runner writes a progress comment to
+**stderr**, never stdout, so the TAP on stdout stays identical to a serial
+run's and `2>/dev/null` suppresses it:
+
+```text
+# waiting 10.00s for tests/a.test.ts group 0 [slow test] before reporting 3 finished group(s) (2 passing, 1 failing); failing: tests/c.test.ts > c suite
+```
+
+The first comment comes after the blocking group has waited a quarter of the
+per-test deadline, clamped between 1 and 10 seconds. Each later comment for the
+same blocking group waits twice as long as the previous gap, up to one minute,
+and a new blocking group starts over. A slow or hung first file is therefore
+named, along with any failures already held behind it, rather than the run
+going quiet. If the run stalls entirely, the `Bail out!` report on stdout
+names the blocking group and lists every finished but unreported group,
+counting passes and naming failures. Under `--json` the result object, with
+that report in `output`, is still written before the process exits. There is
+no completion-order mode; `--ordered` is accepted and changes nothing, and the
+JSON result's `ordered` field is always `true`. The aggregate `1..N` plan
 is emitted at the end after every rolling registration is known, as permitted
 by TAP 13. File
 names are not added as wrapper subtests. Failure details are held until the

@@ -19,6 +19,7 @@ const HOLD = `${FIXTURES}hold.fixture.ts`;
 interface RunResult {
   code: number;
   stdout: string;
+  stderr: string;
 }
 
 async function collect(stream: AsyncIterable<Uint8Array>): Promise<string> {
@@ -30,12 +31,12 @@ async function collect(stream: AsyncIterable<Uint8Array>): Promise<string> {
 async function runTests(args: readonly string[]): Promise<RunResult> {
   const proc = new Process(execPath, ['test', ...args]);
   proc.stdin.close();
-  const [stdout, , result] = await Promise.all([
+  const [stdout, stderr, result] = await Promise.all([
     collect(proc.stdout),
     collect(proc.stderr),
     proc.wait(),
   ]);
-  return { code: result.code ?? -1, stdout };
+  return { code: result.code ?? -1, stdout, stderr };
 }
 
 /** The TAP document from a run, unwrapping the JSON reporter's `output`. */
@@ -179,20 +180,33 @@ describe('fino test --parallel report order', () => {
     }
   }
 
-  it('names the group holding back finished results', async (t) => {
-    const { stdout } = await runTests(['--parallel', '--timeout', '4000', HOLD, FAST]);
-    const waiting = stdout.split('\n').filter((line) => line.startsWith('# waiting '));
-    t.ok(waiting.length > 0, 'reports while output is blocked');
-    t.ok(
-      waiting.every((line) =>
-        line.includes(
-          `for ${HOLD} group 0 [hold slow] before reporting 2 finished group(s), 1 failing`,
-        ),
-      ),
-      `names the slow head, its running test, and what it holds back: ${waiting.join(' | ')}`,
+  it('names the group holding back finished results on stderr', async (t) => {
+    const files = ['--timeout', '4000', HOLD, FAST];
+    const [serial, parallel] = await Promise.all([
+      runTests(files),
+      runTests(['--parallel', ...files]),
+    ]);
+    const waiting = parallel.stderr.split('\n').filter((line) => line.startsWith('# waiting '));
+    const escaped = HOLD.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const expected = new RegExp(
+      `^# waiting \\S+ for ${escaped} group 0 \\[hold slow\\] before reporting \\d+ finished group\\(s\\) \\(\\d+ passing, 1 failing\\); failing: .*b-fast\\.fixture\\.ts > b fast outer`,
     );
-    const firstWait = stdout.indexOf('# waiting ');
-    t.ok(firstWait < stdout.indexOf('# Subtest: hold outer'), 'before the held results print');
-    t.deepEqual(tapProblems(stdout), [], 'the comments leave the TAP well-formed');
+    t.ok(
+      waiting.some((line) => expected.test(line)),
+      `names the blocking group, its test, and the failing held group: ${waiting.join(' | ')}`,
+    );
+    t.ok(!parallel.stdout.includes('# waiting'), 'stdout carries only the TAP stream');
+    t.deepEqual(body(parallel.stdout), body(serial.stdout), 'stdout still matches serial');
+  });
+
+  it('reports ordered output in JSON for every mode', async (t) => {
+    for (const mode of [[], ['--parallel']] as const) {
+      const { stdout } = await runTests(['--json', ...mode, FAST]);
+      t.equal(
+        (JSON.parse(stdout) as { ordered: unknown }).ordered,
+        true,
+        mode.join(' ') || 'serial',
+      );
+    }
   });
 });
