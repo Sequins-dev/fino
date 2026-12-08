@@ -34,7 +34,6 @@ import { parseEventStream, EventSourceReader } from 'fino:net/http/eventstream';
 import { createSignal } from 'fino:signals';
 import { parseRetryAfter } from 'fino:retry';
 import type { StreamEvent, GenerateResult, ModelStream, ModelStreamState } from 'fino:ai/model';
-import type { SchemaBuilder } from 'fino:validate';
 /**
  * Default Anthropic API base URL.
  *
@@ -232,41 +231,9 @@ export interface ClientLike {
     },
   ): Promise<ResponseLike>;
 }
-/**
- * Schema accepted as either a `fino:validate` builder or plain JSON Schema.
- *
- * APIs that take structured-output or tool-parameter schemas accept both
- * forms; `normalizeSchema` collapses them to plain JSON Schema before a
- * provider request is built. The type parameter carries the builder's
- * inferred value type through to callers that validate results.
- */
-export type SchemaLike<T = unknown> = SchemaBuilder<T> | Record<string, unknown>;
-/**
- * Normalize a schema builder or plain object into JSON Schema.
- *
- * Detection is structural: any object with a `schema` property is treated as
- * a `fino:validate` builder and its `.schema` is returned; anything else is
- * assumed to already be JSON Schema and passed through unchanged. This is the
- * single conversion point used by tool definitions, structured output, and
- * task schemas, so both forms behave identically everywhere.
- *
- * ```ts no_run
- * import { normalizeSchema } from 'internal:ai/shared';
- * import { v } from 'fino:validate';
- *
- * const fromBuilder = normalizeSchema(v.object({ name: v.string() }));
- * // { type: 'object', properties: { name: { type: 'string' } }, ... }
- *
- * const passthrough = normalizeSchema({ type: 'object' });
- * // { type: 'object' } — already JSON Schema, returned as-is
- * ```
- */
-export function normalizeSchema<T = unknown>(schema: SchemaLike<T>): Record<string, unknown> {
-  if (schema && typeof schema === 'object' && 'schema' in schema) {
-    return (schema as SchemaBuilder<T>).schema;
-  }
-  return schema as Record<string, unknown>;
-}
+// Schema normalization lives in fino:validate so non-AI modules (fino:task)
+// can share it without importing the AI stack.
+export { normalizeSchema, type SchemaLike } from 'fino:validate';
 /**
  * Resolve an API key from explicit options or environment variables.
  *
