@@ -71,6 +71,18 @@
  * realize them with the loss to share the work. {@link noGrad} composes
  * without recording, and {@link Tensor.detach} stops gradients at a tensor.
  *
+ * ## Mixed precision
+ *
+ * {@link autocast}`(dtype, fn)` composes `fn` with matrix products lowered
+ * to `f16` or `bf16` (their `f32` operands are cast down, unless the other
+ * operand is `f64`) and with sums, means, products, softmaxes,
+ * normalisations, and `fino:tensor/nn`'s losses kept in `f32` (their
+ * half-precision operands are cast up); every other operation promotes as
+ * usual. An `async` function is refused before it runs. Parameters stay `f32` master weights, gradients reach them as
+ * `f32` through the casts, and backward passes compose without the policy.
+ * A device that cannot hold the dtype is refused at the call. Pair it with
+ * `GradScaler` from `fino:tensor/optim` so small gradients survive.
+ *
  * ## Random numbers
  *
  * A seeded {@link Generator} makes every random tensor; there is no global
@@ -89,8 +101,11 @@
  *
  * GPU devices and moving tensors between devices are planned and not part
  * of this module yet. Layers, parameters, losses, and state dictionaries are
- * in `fino:tensor/nn`, optimizers in `fino:tensor/optim`, and safetensors
- * files in `fino:tensor/io`.
+ * in `fino:tensor/nn`, optimizers and loss scaling in `fino:tensor/optim`,
+ * and safetensors files in `fino:tensor/io`. The experimental
+ * `fino:tensor/backend`, `fino:tensor/graph`, and `fino:tensor/conformance`
+ * are for implementing devices, reading the graph, and checking a device
+ * against the reference.
  *
  * ## Example
  *
@@ -122,6 +137,8 @@
 export { Tensor, keep, realize, tidy } from 'internal:tensor/tensor';
 export type { BackwardOptions } from 'internal:tensor/tensor';
 export { enableGrad, isGradEnabled, noGrad } from 'internal:tensor/autograd';
+export { autocast, autocastDType } from 'internal:tensor/autocast';
+export type { AutocastDType } from 'internal:tensor/autocast';
 export { Generator } from 'internal:tensor/random';
 export type {
   BernoulliOptions,

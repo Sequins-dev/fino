@@ -20,6 +20,7 @@
  * @internal
  */
 import { defineGrad, gradRule, noGrad, type GradContext } from 'internal:tensor/autograd';
+import { autocast } from 'internal:tensor/autocast';
 import { arange, full, zeros } from 'internal:tensor/create';
 import { broadcastReduceAxes, formatShape, numel } from 'internal:tensor/shape';
 import { Tensor, type BackwardOptions } from 'internal:tensor/tensor';
@@ -51,38 +52,41 @@ export function backward(
     );
   }
   const order = topologicalOrder(root);
-  noGrad(() => {
-    const cotangents = new Map<Tensor, Tensor>();
-    cotangents.set(root, gradient ?? like(root, 1));
-    for (let i = order.length - 1; i >= 0; i--) {
-      const tensor = order[i]!;
-      const g = cotangents.get(tensor);
-      cotangents.delete(tensor);
-      const edge = Tensor.edge(tensor);
-      if (edge === null) {
-        if (g !== undefined) Tensor.accumulate(tensor, g);
-        continue;
+  // Each rule composes in the dtypes its forward operation saw.
+  autocast(null, () =>
+    noGrad(() => {
+      const cotangents = new Map<Tensor, Tensor>();
+      cotangents.set(root, gradient ?? like(root, 1));
+      for (let i = order.length - 1; i >= 0; i--) {
+        const tensor = order[i]!;
+        const g = cotangents.get(tensor);
+        cotangents.delete(tensor);
+        const edge = Tensor.edge(tensor);
+        if (edge === null) {
+          if (g !== undefined) Tensor.accumulate(tensor, g);
+          continue;
+        }
+        if (g === undefined) continue;
+        const needs = edge.inputs.map((input) => input instanceof Tensor && input.requiresGrad);
+        const grads = gradRule(edge.op)!({
+          g,
+          inputs: edge.inputs.map((input) =>
+            input instanceof Tensor ? Tensor.borrow(input) : input,
+          ),
+          output: Tensor.borrow(tensor),
+          attrs: edge.attrs,
+          needs,
+        });
+        edge.inputs.forEach((input, k) => {
+          const grad = grads[k];
+          if (!needs[k] || grad === null || grad === undefined) return;
+          const fitted = fit(grad, input as Tensor);
+          const previous = cotangents.get(input as Tensor);
+          cotangents.set(input as Tensor, previous === undefined ? fitted : previous.add(fitted));
+        });
       }
-      if (g === undefined) continue;
-      const needs = edge.inputs.map((input) => input instanceof Tensor && input.requiresGrad);
-      const grads = gradRule(edge.op)!({
-        g,
-        inputs: edge.inputs.map((input) =>
-          input instanceof Tensor ? Tensor.borrow(input) : input,
-        ),
-        output: Tensor.borrow(tensor),
-        attrs: edge.attrs,
-        needs,
-      });
-      edge.inputs.forEach((input, k) => {
-        const grad = grads[k];
-        if (!needs[k] || grad === null || grad === undefined) return;
-        const fitted = fit(grad, input as Tensor);
-        const previous = cotangents.get(input as Tensor);
-        cotangents.set(input as Tensor, previous === undefined ? fitted : previous.add(fitted));
-      });
-    }
-  });
+    }),
+  );
   if (!options.retainGraph) {
     for (const tensor of order) {
       const edge = Tensor.edge(tensor);

@@ -27,10 +27,14 @@ import {
   type DeviceBackend,
 } from 'internal:tensor/backend';
 import {
+  GraphPlan,
   Node,
+  Plan,
   defineOp,
   execute,
   opDef,
+  viewNode,
+  type GraphNode,
   type Attrs,
   type Meta,
   type Operand,
@@ -873,3 +877,23 @@ defineOp('detach', {
     return x.view({ shape, strides, offset });
   },
 });
+
+/** The read-only graph view of the value `tensor` names. Throws if `tensor` was disposed. */
+export function nodeOf(tensor: Tensor): GraphNode {
+  if (!(tensor instanceof Tensor)) throw new TypeError('nodeOf takes a tensor');
+  Tensor.check(tensor);
+  return viewNode(tensor.node);
+}
+
+/**
+ * The plan realizing `tensors` would run now, without running it. Throws if
+ * a tensor was disposed, or needs a value that was disposed after it was
+ * realized, as realizing would.
+ */
+export function planOf(...tensors: Tensor[]): GraphPlan {
+  for (const tensor of tensors) {
+    if (!(tensor instanceof Tensor)) throw new TypeError('planOf takes tensors');
+    Tensor.check(tensor);
+  }
+  return new GraphPlan(new Plan(tensors.map((tensor) => tensor.node)));
+}

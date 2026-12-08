@@ -44,6 +44,7 @@ import {
   normalizeAxes,
   reduceShape,
 } from 'internal:tensor/shape';
+import { autocastOperands } from 'internal:tensor/autocast';
 import { requireDType, type Operand as LaunchOperand } from 'internal:tensor/backend';
 import { defineOp, type Attrs, type Meta } from 'internal:tensor/graph';
 import { compose, type Tensor } from 'internal:tensor/tensor';
@@ -94,17 +95,20 @@ export interface ReduceOptions {
 
 /** `x` reduced by `op` over some axes. */
 export function reduce(op: ReduceOp, x: Tensor, options: ReduceOptions = {}): Tensor {
-  return compose(op, [x], { axes: options.axes ?? null, keep: options.keep ?? false });
+  return compose(op, autocastOperands(op, [x]), {
+    axes: options.axes ?? null,
+    keep: options.keep ?? false,
+  });
 }
 
 /** Softmax of float `x` along `axis`; each line sums to one. */
 export function softmax(x: Tensor, axis = -1): Tensor {
-  return compose('softmax', [x], { axis });
+  return compose('softmax', autocastOperands('softmax', [x]), { axis });
 }
 
 /** Log-softmax of float `x` along `axis`, computed without forming the softmax. */
 export function logSoftmax(x: Tensor, axis = -1): Tensor {
-  return compose('logSoftmax', [x], { axis });
+  return compose('logSoftmax', autocastOperands('logSoftmax', [x]), { axis });
 }
 
 /** Options for {@link layerNorm} and {@link rmsNorm}. */
@@ -137,7 +141,7 @@ function normalization(op: LineOp, x: Tensor, options: NormOptions): Tensor {
   const { weight, bias } = options;
   const operands = [x, weight, bias].filter((tensor): tensor is Tensor => tensor !== undefined);
   // Every backend computes with the same epsilon: the f32 a kernel parameter holds.
-  return compose(op, operands, {
+  return compose(op, autocastOperands(op, operands), {
     axis: options.axis ?? -1,
     epsilon: Math.fround(raw),
     weight: weight !== undefined,

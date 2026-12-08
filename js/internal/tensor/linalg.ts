@@ -15,12 +15,14 @@ import { produce, type DeviceArray } from 'internal:tensor/array';
 import { promote } from 'internal:tensor/dtype';
 import { broadcastStrides, matmulShape } from 'internal:tensor/shape';
 import type { TensorDesc } from 'internal:tensor/backend';
+import { autocastOperands } from 'internal:tensor/autocast';
 import { cast } from 'internal:tensor/dispatch';
 import { defineOp, type Meta } from 'internal:tensor/graph';
 import { compose, type Tensor } from 'internal:tensor/tensor';
 
-/** The matrix product `a @ b`. */
-export function matmul(a: Tensor, b: Tensor): Tensor {
+/** The matrix product `a @ b`, lowered to half precision inside an `autocast` scope. */
+export function matmul(left: Tensor, right: Tensor): Tensor {
+  const [a, b] = autocastOperands('matmul', [left, right]) as [Tensor, Tensor];
   const dtype = promote(a.dtype, b.dtype);
   if (dtype === 'bool') throw new TypeError('matmul is not defined for bool; cast it first');
   return compose('matmul', [

@@ -20,8 +20,7 @@
  * Run against the reference device itself, the suite proves only that every
  * case executes; the report marks that run as the oracle's.
  *
- * This becomes public as `fino:tensor/conformance` with the experimental
- * backend surface (landing plan D4).
+ * It is public, and experimental, as `fino:tensor/conformance`.
  *
  * @internal
  */

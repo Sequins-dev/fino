@@ -83,6 +83,12 @@ export class DeviceRegistry {
     this.#entries.sort((a, b) => b.provider.priority - a.provider.priority || a.order - b.order);
   }
 
+  /** Whether `type`'s provider has been probed, or is being probed. */
+  probed(type: string): boolean {
+    const entry = this.#entries.find((candidate) => candidate.provider.type === type);
+    return entry !== undefined && (entry.devices !== null || entry.pending !== null);
+  }
+
   /** Registered device types, in the order `'auto'` tries them. */
   types(): string[] {
     return this.#entries.map((entry) => entry.provider.type);
@@ -280,3 +286,48 @@ function checkProbe(type: string, result: unknown): Error | null {
 
 /** The registry the tensor runtime uses in this Realm. */
 export const defaultRegistry = new DeviceRegistry();
+
+/** Device types Fino registers itself, which public registration never replaces. */
+const BUILTIN_TYPES: ReadonlySet<string> = new Set(['cpu', 'blas']);
+
+/**
+ * Register `provider` with this Realm's registry. Its devices become
+ * resolvable by type, and by `'auto'` when its priority is the highest with
+ * a device to offer.
+ *
+ * It may replace a provider of the same type only while that provider has
+ * never been probed. A built-in type (`cpu`, the reference oracle that
+ * keeps `'auto'` from failing, and `blas`) is never replaced, and neither
+ * is a type whose devices were resolved, since tensors may already live on
+ * them and would otherwise reach the new provider's backends.
+ */
+export function registerProvider(provider: BackendProvider): void {
+  if (provider === null || typeof provider !== 'object' || typeof provider.probe !== 'function') {
+    throw new TypeError('a provider is an object with a type, a priority, and a probe() method');
+  }
+  const type = String(provider.type);
+  if (BUILTIN_TYPES.has(type)) {
+    throw new Error(`device type '${type}' is built in and cannot be replaced`);
+  }
+  if (defaultRegistry.probed(type)) {
+    throw new Error(
+      `device type '${type}' is already registered and its devices were resolved; it cannot be replaced`,
+    );
+  }
+  if (provider.probeSync !== undefined && typeof provider.probeSync !== 'function') {
+    throw new TypeError(
+      `provider '${String(provider.type)}' has a probeSync that is not a function`,
+    );
+  }
+  defaultRegistry.register(provider);
+}
+
+/** This Realm's registered device types, in the order `'auto'` tries them. */
+export function registeredTypes(): string[] {
+  return defaultRegistry.types();
+}
+
+/** The probes that threw in this Realm, in the order they ran. */
+export function probeFailures(): readonly ProbeFailure[] {
+  return defaultRegistry.failures();
+}

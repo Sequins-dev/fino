@@ -394,6 +394,15 @@
       "fino:tensor": [
         "./js/tensor.ts"
       ],
+      "fino:tensor/backend": [
+        "./js/tensor/backend.ts"
+      ],
+      "fino:tensor/conformance": [
+        "./js/tensor/conformance.ts"
+      ],
+      "fino:tensor/graph": [
+        "./js/tensor/graph.ts"
+      ],
       "fino:tensor/io": [
         "./js/tensor/io.ts"
       ],
@@ -1354,6 +1363,9 @@
       "internal:tensor/array": [
         "./js/internal/tensor/array.ts"
       ],
+      "internal:tensor/autocast": [
+        "./js/internal/tensor/autocast.ts"
+      ],
       "internal:tensor/autograd": [
         "./js/internal/tensor/autograd.ts"
       ],
@@ -1425,6 +1437,9 @@
       ],
       "internal:tensor/optim/rules": [
         "./js/internal/tensor/optim/rules.ts"
+      ],
+      "internal:tensor/optim/scaler": [
+        "./js/internal/tensor/optim/scaler.ts"
       ],
       "internal:tensor/optim/schedule": [
         "./js/internal/tensor/optim/schedule.ts"

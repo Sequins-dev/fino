@@ -26,6 +26,8 @@ describe('fino:tensor: surface', () => {
       'Generator',
       'Tensor',
       'arange',
+      'autocast',
+      'autocastDType',
       'concat',
       'device',
       'devices',

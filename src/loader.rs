@@ -783,6 +783,9 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:tensor/nn", "tensor/nn"),
     source_builtin!("fino:tensor/optim", "tensor/optim"),
     source_builtin!("fino:tensor/io", "tensor/io"),
+    source_builtin!("fino:tensor/graph", "tensor/graph"),
+    source_builtin!("fino:tensor/backend", "tensor/backend"),
+    source_builtin!("fino:tensor/conformance", "tensor/conformance"),
     source_builtin!("fino:format/markdown", "format/markdown"),
     source_builtin!("fino:format/mdx", "format/mdx"),
     source_builtin!("fino:template", "template"),
@@ -989,6 +992,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/linalg", "internal/tensor/linalg"),
     source_builtin!("internal:tensor/create", "internal/tensor/create"),
     source_builtin!("internal:tensor/autograd", "internal/tensor/autograd"),
+    source_builtin!("internal:tensor/autocast", "internal/tensor/autocast"),
     source_builtin!("internal:tensor/grads", "internal/tensor/grads"),
     source_builtin!("internal:tensor/gradcheck", "internal/tensor/gradcheck"),
     source_builtin!("internal:tensor/random", "internal/tensor/random"),
@@ -1011,6 +1015,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:tensor/optim/rules", "internal/tensor/optim/rules"),
     source_builtin!("internal:tensor/optim/clip", "internal/tensor/optim/clip"),
+    source_builtin!(
+        "internal:tensor/optim/scaler",
+        "internal/tensor/optim/scaler"
+    ),
     source_builtin!(
         "internal:tensor/optim/schedule",
         "internal/tensor/optim/schedule"
