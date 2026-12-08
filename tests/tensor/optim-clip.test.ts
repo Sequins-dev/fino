@@ -64,6 +64,37 @@ describe('fino:tensor/optim clipGradNorm', () => {
     t.ok(near((await values(b.grad!))[0]!, -2 / (2 + 1e-6)));
   });
 
+  it('clips a gradient tensor two parameters share once, and both keep a live copy', async (t) => {
+    using a = param([0, 0], [3, 4]);
+    using b = param([0, 0], null);
+    const shared = a.grad!;
+    b.grad = shared;
+    t.ok(near(await clipGradNorm([a, b], 1), 5), 'the shared gradient is measured once');
+    t.ok(a.grad !== shared && b.grad !== shared, 'both holders are given the clipped gradient');
+    t.ok(!a.grad!.disposed && !b.grad!.disposed, 'neither holder is left a disposed gradient');
+    const scale = 1 / (5 + 1e-6);
+    for (const [name, p] of [
+      ['a', a],
+      ['b', b],
+    ] as const) {
+      const g = await values(p.grad!);
+      t.ok(near(g[0]!, 3 * scale) && near(g[1]!, 4 * scale), `${name}.grad ${g} is scaled once`);
+    }
+    // A step disposes one holder's gradient; the other must stay readable.
+    a.grad = null;
+    t.ok(!b.grad!.disposed, 'clearing one holder leaves the other gradient alive');
+    t.ok(near((await values(b.grad!))[1]!, 4 * scale));
+  });
+
+  it('treats a parameter and its value as one gradient slot', async (t) => {
+    using a = param([0, 0], [3, 4]);
+    t.ok(near(await clipGradNorm([a, a.value], 1), 5));
+    t.ok(!a.grad!.disposed, 'the slot keeps a live gradient');
+    t.equal(a.grad, a.value.grad);
+    const g = await values(a.grad!);
+    t.ok(near(Math.hypot(g[0]!, g[1]!), 1, 1e-5), `scaled once: ${g}`);
+  });
+
   it('measures zero gradients as 0 and leaves them', async (t) => {
     using a = param([1, 2], [0, 0]);
     const grad = a.grad!;
