@@ -918,18 +918,30 @@ function _raceAbort<T>(
  *
  * Expiry rejects with a `TimeoutError` whose message is `HTTP connection
  * timeout`; a value that arrives after either deadline or abort goes to
- * `onLate` so a late socket is closed rather than leaked.
+ * `onLate` so a late socket is closed rather than leaked. A deadline that has
+ * already passed rejects at once, so a step that is already settled (a literal
+ * address, a cached lookup) cannot win a zero-delay timer race.
+ *
+ * @internal Exported for regression tests.
  */
-function _raceConnectDeadline<T>(
+export function _raceConnectDeadline<T>(
   signal: MinimalAbortSignal | null | undefined,
   promise: Promise<T>,
   deadline: number | null,
   onLate?: (value: T) => void,
 ): Promise<T> {
   if (deadline === null) return _raceAbort(signal, promise);
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) {
+    promise.then(
+      (value) => onLate?.(value),
+      () => {},
+    );
+    return Promise.reject(timeoutError('HTTP connection timeout'));
+  }
   return withDeadline(() => promise, {
     signal,
-    timeoutMs: Math.max(0, deadline - performance.now()),
+    timeoutMs: remaining,
     timeoutReason: timeoutError('HTTP connection timeout'),
     onLate,
   });
