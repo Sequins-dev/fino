@@ -1935,16 +1935,23 @@ export class RouteBuilder extends BuilderBranch<RouteBuilder> {
   /** Mount a JSON-RPC service at this route. Terminal.
    *
    * POST requests dispatch as JSON-RPC 2.0 messages; other methods return 405
-   * with an `Allow` header.
+   * with an `Allow` header. The route's `HttpContext` is passed to the
+   * service's HTTP handler, so `JsonRpcService` handlers see it as
+   * `ctx.context` — including values set by middleware on this route's
+   * chain, such as `ctx.user` from `bearerAuth()`.
    *
    * ```ts no_run
    * import { JsonRpcService } from 'fino:jsonrpc';
+   * import { bearerAuth } from 'fino:security/oauth';
+   * import type { HttpContext } from 'fino:net/http/app';
    * const svc = new JsonRpcService();
-   * svc.method('add').handle((p) => (p as { a: number; b: number }).a + (p as { a: number; b: number }).b);
-   * app.route('/rpc').rpc(svc);
+   * svc.method('whoami').handle((_params, ctx) => (ctx.context as HttpContext).user);
+   * app.route('/rpc').layer(bearerAuth(jwks)).rpc(svc);
    * ```
    */
-  rpc(service: { httpHandler(): (req: Request) => Promise<Response> }): RouteBuilder {
+  rpc(service: {
+    httpHandler(): (req: Request, context?: unknown) => Promise<Response>;
+  }): RouteBuilder {
     const handler = service.httpHandler();
     registerOperation(
       {
@@ -1953,7 +1960,7 @@ export class RouteBuilder extends BuilderBranch<RouteBuilder> {
         parent: this._node,
       },
       'http',
-      (ctx) => handler(ctx.request),
+      (ctx) => handler(ctx.request, ctx),
     );
     return this;
   }

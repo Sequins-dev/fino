@@ -178,6 +178,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:ai/skill` | not yet benchmarked |
 | `fino:ai/eval` | not yet benchmarked |
 | `fino:jsonrpc` | not yet benchmarked |
+| `fino:jsonrpc/transport` | not yet benchmarked |
 | `fino:ai/mcp` | not yet benchmarked |
 | `fino:workflow` | not yet benchmarked |
 | `fino:task` | not yet benchmarked |

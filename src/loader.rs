@@ -1110,6 +1110,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:tty/prompt", "tty/prompt"),
     source_builtin!("fino:context/topic", "context/topic"),
     source_builtin!("fino:jsonrpc", "jsonrpc"),
+    source_builtin!("fino:jsonrpc/transport", "jsonrpc/transport"),
     source_builtin!("fino:workflow", "workflow"),
     source_builtin!("fino:task", "task"),
     source_builtin!("fino:task/durable", "task/durable"),

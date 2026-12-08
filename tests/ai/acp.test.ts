@@ -148,6 +148,74 @@ async function withServer(
 }
 
 describe('fino:ai/acp', () => {
+  it('validates method params with schemas and names the failing path', async (t) => {
+    await withServer(scriptedModel([endTurn('unused')]), async (client) => {
+      const reject = async (method: string, params: unknown): Promise<JsonRpcError> => {
+        try {
+          await client.call(method, params);
+        } catch (error) {
+          t.ok(error instanceof JsonRpcError, `${method} rejects with JsonRpcError`);
+          t.equal((error as JsonRpcError).code, INVALID_PARAMS, `${method} uses INVALID_PARAMS`);
+          return error as JsonRpcError;
+        }
+        throw new Error(`${method} unexpectedly succeeded`);
+      };
+      t.equal(
+        (await reject('initialize', { protocolVersion: 1.5 })).message,
+        'protocolVersion expected integer',
+      );
+      await client.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+      t.equal(
+        (await reject('session/new', { cwd: 'relative', mcpServers: [] })).message,
+        'cwd must be an absolute path',
+      );
+      t.equal((await reject('session/new', { cwd: cwd() })).message, 'mcpServers is required');
+      const header = { name: 'x', value: '1' };
+      t.equal(
+        (
+          await reject('session/new', {
+            cwd: cwd(),
+            mcpServers: [{ type: 'http', name: 'h', url: 'ftp://x', headers: [] }],
+          })
+        ).message,
+        'mcpServers[0].url must be an absolute HTTP or HTTPS URL',
+      );
+      t.equal(
+        (
+          await reject('session/new', {
+            cwd: cwd(),
+            mcpServers: [{ type: 'http', name: 'h', url: 'https://x', headers: [header, header] }],
+          })
+        ).message,
+        'mcpServers[0].headers contains duplicate names',
+      );
+      t.equal(
+        (await reject('session/new', { cwd: cwd(), mcpServers: [{ name: 's', args: [] }] }))
+          .message,
+        'mcpServers[0] stdio servers require command and args',
+      );
+      t.equal(
+        (await reject('session/list', { cursor: '01' })).message,
+        'cursor is not a valid session list cursor',
+      );
+      t.equal(
+        (
+          await reject('session/prompt', {
+            sessionId: 'any',
+            prompt: [{ type: 'resource', resource: { uri: 'file:///a', text: 't', blob: 'b' } }],
+          })
+        ).message,
+        'prompt[0].resource must contain exactly one of text or blob',
+      );
+      t.equal(
+        (
+          await reject('session/prompt', { sessionId: 'any', prompt: [{ type: 'video' }] })
+        ).message.startsWith('prompt[0].type must be one of'),
+        true,
+      );
+    });
+  });
+
   it('rejects invalid paths and ambiguous embedded resources', async (t) => {
     await withServer(scriptedModel([endTurn('unused')]), async (client) => {
       await client.call('initialize', { protocolVersion: 1, clientCapabilities: {} });

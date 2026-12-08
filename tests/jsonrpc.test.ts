@@ -743,3 +743,79 @@ describe('fino:jsonrpc — JsonRpcServer', () => {
     }
   });
 });
+describe('fino:jsonrpc — params schemas and request context', () => {
+  const call = (method: string, params?: unknown) =>
+    JSON.stringify({ jsonrpc: '2.0', method, id: 1, ...(params !== undefined ? { params } : {}) });
+  it('uses the per-method invalid-params message and keeps issues as data', async (t) => {
+    const { v } = await import('fino:validate');
+    const svc = new JsonRpcService()
+      .method('fixed')
+      .params(v.object({ name: v.string() }), { message: 'Invalid fixed params' })
+      .handle(() => 'ok')
+      .method('derived')
+      .params(v.object({ name: v.string() }), {
+        message: (issues) => `${issues[0]!.path} ${issues[0]!.message}`,
+      })
+      .handle(() => 'ok');
+    const fixed = JSON.parse((await svc.handle(call('fixed', {})))!);
+    t.equal(fixed.error.code, INVALID_PARAMS);
+    t.equal(fixed.error.message, 'Invalid fixed params');
+    t.equal(fixed.error.data[0].path, 'name', 'issues are the error data');
+    const derived = JSON.parse((await svc.handle(call('derived', { name: 1 })))!);
+    t.equal(derived.error.message, 'name expected string');
+  });
+  it('passes the parsed params, with schema defaults, to the handler', async (t) => {
+    const { v } = await import('fino:validate');
+    const svc = new JsonRpcService()
+      .method('page')
+      .params(v.object({ size: v.integer().default(10) }).default({}))
+      .handle((params) => params);
+    t.deepEqual(JSON.parse((await svc.handle(call('page')))!).result, { size: 10 });
+    t.deepEqual(JSON.parse((await svc.handle(call('page', { size: 3 })))!).result, { size: 3 });
+  });
+  it('exposes the adapter context through handle(), httpHandler(), and peers', async (t) => {
+    const svc = new JsonRpcService().method('ctx').handle((_params, ctx) => ctx.context ?? null);
+    const viaHandle = JSON.parse((await svc.handle(call('ctx'), { context: 'direct' }))!);
+    t.equal(viaHandle.result, 'direct');
+    const legacy = JSON.parse((await svc.handle(call('ctx'), new AbortController().signal))!);
+    t.equal(legacy.result, null, 'positional signal still works without context');
+    const response = await svc.httpHandler()(
+      new Request('http://rpc.test/', { method: 'POST', body: call('ctx') }),
+      { user: 'ada' },
+    );
+    t.deepEqual(((await response.json()) as { result: unknown }).result, { user: 'ada' });
+    const { memoryTransportPair } = await import('fino:jsonrpc/transport');
+    const [a, b] = memoryTransportPair();
+    const server = new JsonRpcPeer(b, svc, { context: 'peer' });
+    {
+      await using client = new JsonRpcPeer(a);
+      t.equal(await client.call('ctx'), 'peer');
+    }
+    await server.done;
+    t.ok(true, 'asyncDispose closed the transport and ended the remote loop');
+  });
+  it('App.rpc() hands the HttpContext, including middleware values, to handlers', async (t) => {
+    const { App } = await import('fino:net/http/app');
+    const svc = new JsonRpcService().method('whoami').handle((_params, ctx) => {
+      const http = ctx.context as { user?: unknown; route?: string };
+      return { user: http.user, route: http.route };
+    });
+    const app = new App();
+    app
+      .route('/rpc')
+      .use((ctx) => {
+        ctx.user = { sub: ctx.request.headers.get('authorization') };
+      })
+      // The global and fino:net/http Request types differ only nominally.
+      .rpc(svc as never);
+    const res = await app.handle(
+      new Request('http://app.test/rpc', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ada' },
+        body: call('whoami'),
+      }) as never,
+    );
+    const json = (await (res as unknown as Response).json()) as { result: unknown };
+    t.deepEqual(json.result, { user: { sub: 'Bearer ada' }, route: '/rpc' });
+  });
+});

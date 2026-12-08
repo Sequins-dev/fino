@@ -226,6 +226,9 @@
       "fino:jsonrpc": [
         "./js/jsonrpc.ts"
       ],
+      "fino:jsonrpc/transport": [
+        "./js/jsonrpc/transport.ts"
+      ],
       "fino:load": [
         "./js/load.ts"
       ],

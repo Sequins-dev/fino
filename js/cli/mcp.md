@@ -81,6 +81,6 @@ commands.
 
 The command is a thin binding over `createWorkspaceTools()` from
 `fino:ai/tools` and `mcpServer()` from `fino:ai/mcp`, served with
-`streamTransport()` over `stdin()` and `stdout()`, or with
+`streamTransport()` from `fino:jsonrpc/transport` over `stdin()` and `stdout()`, or with
 `MCPServer.httpHandler()` behind a bearer-token check on `serveHttp()`.
 Compose those directly to serve a different tool set.

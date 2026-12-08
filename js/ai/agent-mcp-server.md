@@ -117,6 +117,25 @@ Use stdio-style transports for local tools, editor integrations, tests, or
 process-per-client deployments. The server can serve any JSON-RPC string
 transport through `server.serve(transport)`.
 
+MCP uses the shared carriers from `fino:jsonrpc/transport` (re-exported by
+`fino:ai/mcp`): `streamTransport()` for newline-delimited stdio,
+`stdioTransport()` for a child process, `messageTransport()` to serve an MCP
+endpoint to another Realm over its port or over a WebSocket, and
+`memoryTransportPair()` for in-process tests:
+
+```ts
+import { JsonRpcPeer } from 'fino:jsonrpc';
+import { memoryTransportPair } from 'fino:jsonrpc/transport';
+
+const [clientSide, serverSide] = memoryTransportPair();
+void server.serve(serverSide);
+await using peer = new JsonRpcPeer(clientSide);
+await peer.call('tools/list');
+```
+
+Malformed request params are rejected by `fino:validate` schemas with
+`INVALID_PARAMS` (-32602) before any tool, resource, or prompt callback runs.
+
 Use `server.listen()` only for small local servers and tests. For composed
 services, mount the handler into the application router.
 

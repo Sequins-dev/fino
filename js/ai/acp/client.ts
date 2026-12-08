@@ -10,9 +10,11 @@ import {
   hasSensitiveFormField,
   invalidParams,
   isRecord,
-  parseUrl,
-  requireAbsolutePath,
+  absolutePath,
+  checkParams,
+  httpUrl,
 } from 'internal:ai/acp/codec';
+import { v } from 'fino:validate';
 import type {
   AcpClientCapabilities,
   AcpCreateTerminalOptions,
@@ -22,6 +24,11 @@ import type {
   AcpSessionUpdate,
   AcpTerminalOutput,
 } from 'internal:ai/acp/schema';
+
+// Outbound arguments are checked with the same schemas as inbound params.
+const pathArgs = v.object({ path: absolutePath() });
+const terminalArgs = v.object({ cwd: absolutePath().nullable().optional() });
+const urlArgs = v.object({ url: httpUrl() });
 
 /**
  * Agent-side view of one negotiated ACP client.
@@ -77,7 +84,7 @@ export class AcpClient {
     opts: { line?: number; limit?: number; meta?: AcpMeta; signal?: AbortSignal } = {},
   ): Promise<{ content: string; _meta?: AcpMeta }> {
     this.#requireCapability(this.#capabilities.fs?.readTextFile === true, 'fs.readTextFile');
-    requireAbsolutePath(path, 'path');
+    checkParams(pathArgs, { path });
     return (await this.#requirePeer().call(
       'fs/read_text_file',
       {
@@ -97,7 +104,7 @@ export class AcpClient {
     opts: { meta?: AcpMeta; signal?: AbortSignal } = {},
   ): Promise<{ _meta?: AcpMeta }> {
     this.#requireCapability(this.#capabilities.fs?.writeTextFile === true, 'fs.writeTextFile');
-    requireAbsolutePath(path, 'path');
+    checkParams(pathArgs, { path });
     return (await this.#requirePeer().call(
       'fs/write_text_file',
       {
@@ -115,7 +122,7 @@ export class AcpClient {
     signal?: AbortSignal,
   ): Promise<{ terminalId: string; _meta?: AcpMeta }> {
     this.#requireCapability(this.#capabilities.terminal === true, 'terminal');
-    if (opts.cwd !== undefined && opts.cwd !== null) requireAbsolutePath(opts.cwd, 'cwd');
+    checkParams(terminalArgs, opts);
     return (await this.#requirePeer().call(
       'terminal/create',
       { sessionId: this.#sessionId, ...structuredClone(opts) },
@@ -176,7 +183,7 @@ export class AcpClient {
       }
     } else if (request.mode === 'url') {
       this.#requireCapability(isRecord(this.#capabilities.elicitation?.url), 'elicitation.url');
-      parseUrl(request.url, 'url');
+      checkParams(urlArgs, request);
       if (this.#urlElicitations.has(request.elicitationId)) {
         throw new JsonRpcError(
           `Duplicate elicitation id: ${request.elicitationId}`,

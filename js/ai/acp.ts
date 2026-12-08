@@ -26,6 +26,17 @@
  * so ACP and ordinary durable agent sessions share the same immutable history
  * graph and optimistic thread commits.
  *
+ * ## Protocol layering
+ *
+ * ACP runs on `fino:jsonrpc`: every method's params are checked by a
+ * `fino:validate` schema before its handler runs, so malformed params fail
+ * with `INVALID_PARAMS` (-32602) and a message naming the first failing path
+ * (for example `cwd must be an absolute path`). Validation precedes the
+ * initialization and authentication checks. `acpStdioTransport()` is the
+ * shared newline-delimited carrier from `fino:jsonrpc/transport`; any other
+ * transport there — such as `messageTransport()` over a Realm port — works
+ * with `serve()` too.
+ *
  * ```ts no_run
  * import { acpServer, acpStdioTransport } from 'fino:ai/acp';
  * import { agent } from 'fino:ai/agent';

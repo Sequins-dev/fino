@@ -298,6 +298,16 @@ svc.method('ping').handle(() => 'pong');
 app.route('/rpc').rpc(svc);
 ```
 
+Each handler receives the route's `HttpContext` as `ctx.context`, after the route's middleware and producers have run. Authentication results therefore reach RPC methods without a side channel:
+
+```ts
+import { bearerAuth } from 'fino:security/oauth';
+import type { HttpContext } from 'fino:net/http/app';
+
+svc.method('whoami').handle((_params, ctx) => (ctx.context as HttpContext).user);
+app.route('/rpc').layer(bearerAuth(jwks)).rpc(svc);
+```
+
 ## Dispatching manually
 
 `app.handle()` dispatches a synthetic request for testing or embedding inside another handler:
