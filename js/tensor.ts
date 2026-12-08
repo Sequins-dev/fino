@@ -87,8 +87,9 @@
  *
  * ## Not yet here
  *
- * GPU devices and moving tensors between devices, `nn` layers, and
- * optimisers are planned and not part of this module yet.
+ * GPU devices, moving tensors between devices, and optimisers are planned
+ * and not part of this module yet. Layers, parameters, losses, and state
+ * dictionaries are in `fino:tensor/nn`.
  *
  * ## Example
  *
