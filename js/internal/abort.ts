@@ -4,7 +4,8 @@
  * This is the one place runtime code turns signals and timeouts into waits:
  * `onAbort()` subscribes, `withAbort()` races an operation against a signal,
  * `abortScope()` owns a linked signal with an optional deadline, and
- * `withDeadline()` composes the two. Expiry defaults to `timeoutError()`, a
+ * `withDeadline()` composes the two, and `idleDeadline()` restarts one inactivity
+ * deadline across a sequence of waits. Expiry defaults to `timeoutError()`, a
  * `TimeoutError` DOMException, and timers come from the Realm (`setTimeout`),
  * so a simulated Realm drives them on virtual time. Use `sleep()` from
  * `fino:retry` for an abortable delay.
@@ -217,4 +218,84 @@ export function withDeadline<T>(
     }
     return result;
   }, scope.signal).finally(scope.dispose);
+}
+
+/** Options for `idleDeadline()`. */
+export interface IdleDeadlineOptions {
+  /** Reason for expiry; defaults to a TimeoutError DOMException. */
+  timeoutReason?: unknown;
+  /** Schedule an asynchronous callback and return its idempotent cancellation. */
+  schedule?: ((callback: () => void, delayMs: number) => () => void) | undefined;
+}
+
+/** A restartable inactivity deadline shared by a sequence of waits. */
+export interface IdleDeadline {
+  /**
+   * Wait for `promise`, rejecting if it does not settle within the idle
+   * window. The window restarts for every wait and does not run between waits,
+   * so time a consumer spends between reads never counts. Once expired, every
+   * later wait rejects with the same reason.
+   */
+  race<T>(promise: PromiseLike<T>): Promise<T>;
+  /** Cancel a pending timer. Repeated calls are safe. */
+  dispose(): void;
+}
+
+/**
+ * Create an inactivity deadline for a sequence of waits, such as the gaps
+ * between response-body chunks.
+ *
+ * One expiry promise and one timer slot serve the whole sequence, so a
+ * per-wait deadline costs a timer reset rather than a fresh scope, signal,
+ * listener, and timer. Expiry rejects the pending wait with `timeoutReason`,
+ * defaulting to `timeoutError()`. Rejecting does not stop the awaited
+ * operation; the caller owns cancelling it. Invalid `timeoutMs` throws
+ * `RangeError`.
+ */
+export function idleDeadline(timeoutMs: number, options: IdleDeadlineOptions = {}): IdleDeadline {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0)
+    throw new RangeError('timeoutMs must be finite and non-negative');
+  const schedule =
+    options.schedule ??
+    ((callback: () => void, ms: number) => {
+      const handle = setTimeout(callback, ms);
+      return () => clearTimeout(handle);
+    });
+  let rejectExpired!: (reason: unknown) => void;
+  const expired = new Promise<never>((_, reject) => {
+    rejectExpired = reject;
+  });
+  expired.catch(() => {});
+  let expiredReason: { value: unknown } | null = null;
+  let cancel: (() => void) | null = null;
+  const fire = () => {
+    cancel = null;
+    expiredReason = {
+      value: options.timeoutReason === undefined ? timeoutError() : options.timeoutReason,
+    };
+    rejectExpired(expiredReason.value);
+  };
+  const disarm = () => {
+    const pending = cancel;
+    cancel = null;
+    pending?.();
+  };
+  return {
+    race<T>(promise: PromiseLike<T>): Promise<T> {
+      if (expiredReason !== null) return Promise.reject(expiredReason.value);
+      disarm();
+      cancel = schedule(fire, timeoutMs);
+      return Promise.race([promise, expired]).then(
+        (value) => {
+          disarm();
+          return value;
+        },
+        (error: unknown) => {
+          disarm();
+          throw error;
+        },
+      );
+    },
+    dispose: disarm,
+  };
 }

@@ -51,7 +51,7 @@
  * - Server-Sent Events: https://html.spec.whatwg.org/multipage/server-sent-events.html
  * - WebSocket: https://www.rfc-editor.org/rfc/rfc6455
  */
-import { onAbort, abortScope, timeoutError, withDeadline } from 'internal:abort';
+import { onAbort, abortScope, idleDeadline, timeoutError, withDeadline } from 'internal:abort';
 import {
   parseRetryAfter,
   retry as retryOperation,
@@ -966,18 +966,22 @@ async function* responseBody(
   const body = response.body;
   if (body === null) return;
   const iterator = (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+  // One idle deadline serves every chunk wait of this body.
+  const idle =
+    bodyIdleMs === undefined
+      ? null
+      : idleDeadline(Math.max(0, bodyIdleMs), {
+          timeoutReason: timeoutError(`HTTP response body idle timeout after ${bodyIdleMs}ms`),
+        });
   try {
     while (true) {
-      const result = await raceTimeout(
-        iterator.next(),
-        bodyIdleMs,
-        `HTTP response body idle timeout after ${bodyIdleMs}ms`,
-      );
+      const result = await (idle === null ? iterator.next() : idle.race(iterator.next()));
       if (result.done) break;
       if (timing.firstResponseByte === undefined) timing.firstResponseByte = performance.now();
       yield result.value;
     }
   } finally {
+    idle?.dispose();
     if (typeof iterator.return === 'function') {
       try {
         await iterator.return();

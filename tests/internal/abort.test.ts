@@ -330,4 +330,70 @@ describe('internal cancellation helpers', () => {
       t.deepEqual(onTime, [], 'a value that wins is not reported late');
     });
   });
+  it('idleDeadline restarts one timer slot per wait and does not run between waits', async (t) => {
+    let live = 0;
+    let scheduled = 0;
+    let fire: (() => void) | null = null;
+    const schedule = (callback: () => void, delay: number) => {
+      t.equal(delay, 30);
+      scheduled++;
+      live++;
+      fire = callback;
+      let cancelled = false;
+      return () => {
+        if (cancelled) return;
+        cancelled = true;
+        live--;
+        fire = null;
+      };
+    };
+    const reason = new Error('idle');
+    const idle = helpers.idleDeadline(30, { timeoutReason: reason, schedule });
+    for (let i = 0; i < 50; i++) {
+      t.equal(await idle.race(Promise.resolve(i)), i);
+      t.equal(live, 0, 'no timer runs between waits');
+    }
+    t.equal(scheduled, 50, 'one timer reset per wait');
+    await t.rejects(() => idle.race(Promise.reject(new Error('read failed'))), /read failed/);
+    t.equal(live, 0, 'a failed wait releases its timer');
+
+    const pending = deferred<string>();
+    const waiting = idle.race(pending.promise);
+    t.equal(live, 1);
+    const expire = fire!;
+    live--; // a timer that fires is no longer live
+    fire = null;
+    expire();
+    await t.rejects(
+      () => waiting,
+      (error: unknown) => error === reason,
+    );
+    await t.rejects(
+      () => idle.race(Promise.resolve('late')),
+      (error: unknown) => error === reason,
+    );
+    t.equal(live, 0, 'an expired deadline schedules nothing more');
+    pending.resolve('ignored');
+
+    const disposed = helpers.idleDeadline(30, { schedule });
+    void disposed.race(new Promise(() => {}));
+    t.equal(live, 1);
+    disposed.dispose();
+    disposed.dispose();
+    t.equal(live, 0, 'dispose cancels the pending timer');
+    t.throws(() => helpers.idleDeadline(-1), RangeError);
+  });
+
+  it('idleDeadline expires on the Realm timer with the standard TimeoutError', async (t) => {
+    await onVirtualTime(async (clock) => {
+      const idle = helpers.idleDeadline(25);
+      const waiting = idle.race(new Promise(() => {}));
+      t.equal(clock.earliest(), 25);
+      clock.advance();
+      await t.rejects(
+        () => waiting,
+        (error: unknown) => (error as Error).name === 'TimeoutError',
+      );
+    });
+  });
 });

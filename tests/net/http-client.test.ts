@@ -208,6 +208,40 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       await server.close();
     }
   });
+  it('reuses one body-idle deadline per response instead of one per chunk', async (t) => {
+    const chunks = 200;
+    const server = serveHttp({ port: 0 }, () => {
+      return new Response({
+        [Symbol.asyncIterator]: async function* () {
+          for (let i = 0; i < chunks; i++) {
+            yield new TextEncoder().encode('x');
+            await Promise.resolve();
+          }
+        },
+      });
+    });
+    const client = new HttpClient({ baseUrl: `http://127.0.0.1:${server.port}` });
+    const Original = globalThis.AbortController;
+    let controllers = 0;
+    try {
+      const response = await client.request('/', { timeouts: { bodyIdle: 5_000 } });
+      globalThis.AbortController = class extends Original {
+        constructor() {
+          super();
+          controllers++;
+        }
+      };
+      let received = 0;
+      for await (const chunk of response.body!) received += chunk.byteLength;
+      globalThis.AbortController = Original;
+      t.equal(received, chunks, 'every chunk arrives');
+      t.ok(controllers < 5, `reading ${chunks} chunks created ${controllers} abort controllers`);
+    } finally {
+      globalThis.AbortController = Original;
+      await client.close();
+      await server.close();
+    }
+  });
   it('applies headers/body-idle deadlines and content decoding policy', async (t) => {
     let releaseHeaders!: () => void;
     const headersGate = new Promise<void>((resolve) => {
