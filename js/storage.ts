@@ -16,6 +16,7 @@ import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
 import { FileSystem, type ByteWriter, type FileHandle } from 'internal:file/provider';
 import { Stat } from 'internal:file/stat';
 import type { Path } from './file/path.ts';
+import { parse as parseXml, type XmlElement } from './format/xml.ts';
 
 export interface S3Credentials {
   /** Access key id used in the SigV4 credential scope. */
@@ -115,6 +116,20 @@ export interface S3ClientOptions {
 }
 
 /**
+ * Options for `S3Client.getObject()`.
+ */
+export interface S3GetObjectOptions {
+  /**
+   * Inclusive byte range sent as a signed `Range: bytes=start-end` header.
+   *
+   * Omit `end` to read through the end of the object. Servers may answer with
+   * `206 Partial Content` holding just the range or ignore the header and
+   * return the full object with `200`; callers must check the status.
+   */
+  range?: { start: number | bigint; end?: number | bigint };
+}
+
+/**
  * Options for `S3Client.listObjectsV2()`.
  */
 export interface S3ListObjectsOptions {
@@ -136,6 +151,27 @@ export interface S3ListObjectsResult {
   isTruncated: boolean;
   /** Token to pass as `continuationToken` for the next page. */
   nextContinuationToken?: string;
+}
+
+function xmlChild(parent: XmlElement, name: string): XmlElement | undefined {
+  for (const node of parent.children)
+    if (node.type === 'element' && node.name === name) return node;
+  return undefined;
+}
+
+function xmlChildren(parent: XmlElement, name: string): XmlElement[] {
+  return parent.children.filter(
+    (node): node is XmlElement => node.type === 'element' && node.name === name,
+  );
+}
+
+function xmlText(parent: XmlElement, name: string): string | undefined {
+  const el = xmlChild(parent, name);
+  if (el === undefined) return undefined;
+  let out = '';
+  for (const node of el.children)
+    if (node.type === 'text' || node.type === 'cdata') out += node.data;
+  return out;
 }
 
 function hex(bytes: Uint8Array): string {
@@ -339,8 +375,9 @@ export class S3Client {
     key: string,
     body?: BodyInit,
     query?: Record<string, string | undefined>,
+    headers?: HeadersInit,
   ): Promise<Response> {
-    const req = await signS3Request(new Request(this.#url(key, query), { method, body }), {
+    const req = await signS3Request(new Request(this.#url(key, query), { method, body, headers }), {
       region: this.#region,
       credentials: this.#credentials,
       now: this.#clock(),
@@ -356,9 +393,29 @@ export class S3Client {
     const res = await this.#request('HEAD', key);
     return { size: Number(res.headers.get('content-length') ?? 0), etag: res.headers.get('etag') };
   }
-  /** Download an object as a standard `Response`. */
-  async getObject(key: string): Promise<Response> {
-    return await this.#request('GET', key);
+  /**
+   * Download an object as a standard `Response`.
+   *
+   * With `range`, the request carries a signed `Range` header. Check the
+   * response status: `206` holds only the requested bytes, while a server that
+   * ignores ranges answers `200` with the full object. A range starting past
+   * the end of the object rejects with an `S3Error` whose status is `416`.
+   *
+   * ```ts no_run
+   * import { S3Client } from 'fino:storage';
+   *
+   * const client = new S3Client({ region: 'us-east-1', bucket: 'logs', credentials });
+   * const res = await client.getObject('app.log', { range: { start: 0, end: 1023 } });
+   * const head = res.status === 206 ? await res.bytes() : (await res.bytes()).subarray(0, 1024);
+   * ```
+   */
+  async getObject(key: string, options: S3GetObjectOptions = {}): Promise<Response> {
+    const range = options.range;
+    if (range === undefined) return await this.#request('GET', key);
+    const end = range.end === undefined ? '' : String(range.end);
+    return await this.#request('GET', key, undefined, undefined, {
+      range: `bytes=${String(range.start)}-${end}`,
+    });
   }
   /** Upload or replace an object. */
   async putObject(key: string, body: BodyInit): Promise<void> {
@@ -376,29 +433,24 @@ export class S3Client {
       'continuation-token': options.continuationToken,
       'max-keys': options.maxKeys === undefined ? undefined : String(options.maxKeys),
     });
-    const text = await res.text();
-    const objects = [...text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map((match) => {
-      const block = match[1]!;
-      return {
-        key: /<Key>([\s\S]*?)<\/Key>/.exec(block)?.[1] ?? '',
-        size: Number(/<Size>(\d+)<\/Size>/.exec(block)?.[1] ?? 0),
-        etag: /<ETag>"?([\s\S]*?)"?<\/ETag>/.exec(block)?.[1],
-        lastModified: /<LastModified>([\s\S]*?)<\/LastModified>/.exec(block)?.[1],
-      };
-    });
+    const root = parseXml(await res.text()).root;
+    const objects = xmlChildren(root, 'Contents').map((entry) => ({
+      key: xmlText(entry, 'Key') ?? '',
+      size: Number(xmlText(entry, 'Size') ?? 0),
+      etag: xmlText(entry, 'ETag')?.replace(/^"(.*)"$/s, '$1'),
+      lastModified: xmlText(entry, 'LastModified'),
+    }));
     return {
       objects,
-      isTruncated: /<IsTruncated>true<\/IsTruncated>/.test(text),
-      nextContinuationToken: /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(
-        text,
-      )?.[1],
+      isTruncated: xmlText(root, 'IsTruncated')?.trim() === 'true',
+      nextContinuationToken: xmlText(root, 'NextContinuationToken'),
     };
   }
   /** Start a multipart upload and return its upload id. */
   async createMultipartUpload(key: string): Promise<S3MultipartUpload> {
     const res = await this.#request('POST', key, undefined, { uploads: '' });
-    const text = await res.text();
-    return { key, uploadId: /<UploadId>([\s\S]*?)<\/UploadId>/.exec(text)?.[1] ?? '' };
+    const root = parseXml(await res.text()).root;
+    return { key, uploadId: xmlText(root, 'UploadId') ?? '' };
   }
   /** Upload one multipart part. */
   async uploadPart(
@@ -495,7 +547,23 @@ class S3File implements FileHandle {
     return new TextDecoder().decode(await this.bytes());
   }
   async pread(pos: number | bigint, len: number): Promise<Uint8Array> {
-    return (await this.bytes()).subarray(Number(pos), Number(pos) + len);
+    const start = Number(pos);
+    if (len <= 0) return new Uint8Array();
+    if (this.#mode.includes('w') && this.#buffer !== null)
+      return this.#buffer.subarray(start, start + len);
+    const end = BigInt(pos) + BigInt(len) - 1n;
+    let res: Response;
+    try {
+      res = await this.#client.getObject(this.#key, { range: { start: pos, end } });
+    } catch (err) {
+      // 416 means the range starts at or past EOF: a positional read returns no bytes.
+      if (err instanceof S3Error && err.status === 416) return new Uint8Array();
+      throw err;
+    }
+    const body = await res.bytes();
+    // A server that ignores Range replies 200 with the whole object.
+    if (res.status !== 206) return body.subarray(start, start + len);
+    return body.byteLength > len ? body.subarray(0, len) : body;
   }
   async pwrite(_pos: number | bigint, _data: Uint8Array): Promise<number> {
     throw new Error('S3FileSystem positional writes are not supported');
@@ -518,6 +586,8 @@ class S3File implements FileHandle {
  * The adapter maps paths to object keys and supports object-shaped operations
  * such as open, read, write, stat, and unlink. Directory handles, symlinks,
  * rename, truncate, and positional writes are intentionally unsupported.
+ * Positional reads fetch only the requested bytes with a ranged `GET`, falling
+ * back to slicing the full body when a server ignores `Range`.
  * Writers snapshot accepted bytes, so callers can reuse their buffers before
  * `flush()` uploads the accumulated object.
  */
