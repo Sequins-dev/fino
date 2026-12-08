@@ -73,7 +73,7 @@ import { onAbort, withAbort } from 'internal:abort';
 import { serveHttp } from 'fino:net/http/server';
 import type { ServeServer } from 'fino:net/http/server';
 import { compile } from 'fino:validate';
-import type { CompiledValidator, JsonSchema, SchemaBuilder, ValidationIssue } from 'fino:validate';
+import type { CompiledValidator, SchemaLike, ValidationIssue } from 'fino:validate';
 /** Standard JSON-RPC parse error code for invalid JSON payloads. */
 export const PARSE_ERROR = -32700;
 /** Standard JSON-RPC invalid request code for malformed request objects. */
@@ -275,7 +275,7 @@ export interface MethodMeta {
   /** Human-readable method description for registries or discovery endpoints. */
   description?: string;
   /** JSON Schema or `fino:validate` builder used to validate request params. */
-  params?: JsonSchema | SchemaBuilder;
+  params?: SchemaLike;
   /** How failed params validation is reported; see `ParamsOptions`. */
   paramsOptions?: ParamsOptions;
   /** Admission check run before params validation; see `MethodBuilder.guard()`. */
@@ -372,7 +372,7 @@ export class MethodBuilder {
    * `'Invalid params'`) as the message; failing notifications are dropped.
    * The handler receives the parsed value, with schema defaults applied.
    */
-  params(schema: JsonSchema | SchemaBuilder, opts: ParamsOptions = {}): this {
+  params(schema: SchemaLike, opts: ParamsOptions = {}): this {
     this.#meta = {
       ...this.#meta,
       params: schema,

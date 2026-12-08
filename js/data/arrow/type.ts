@@ -788,6 +788,23 @@ export const uint64 = (): IntType => ({
   signed: false,
 });
 /**
+ * Builds the integer type with the given width and signedness.
+ *
+ * Decoders that read a width and sign from metadata (Arrow IPC, Parquet,
+ * database column descriptions) use this instead of choosing a factory.
+ * Widths other than 8, 16, 32, and 64 throw `RangeError`.
+ *
+ * ```ts no_run
+ * import { intType } from 'fino:data/arrow';
+ * const t = intType(16, false); // same as uint16()
+ * ```
+ */
+export function intType(bitWidth: number, signed: boolean): IntType {
+  if (bitWidth !== 8 && bitWidth !== 16 && bitWidth !== 32 && bitWidth !== 64)
+    throw new RangeError(`unsupported integer bit width ${bitWidth}`);
+  return { kind: 'int', typeId: 2, bitWidth, signed };
+}
+/**
  * Builds a half-precision (16-bit) floating-point type.
  *
  * ```ts no_run

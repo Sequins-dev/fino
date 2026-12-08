@@ -365,6 +365,14 @@ describe('fino:validate schema normalization and inference', () => {
     t.equal(normalizeSchema(foreign), foreign.schema, 'structural builder detection');
   });
 
+  it('compile() and parse() accept a compiled validator instead of treating it as an empty schema', async (t) => {
+    const { compile, parse, safeParse } = await import('fino:validate');
+    const compiled = compile(v.object({ port: v.integer() }));
+    t.throws(() => parse(compiled, { port: 'x' }), /port: expected integer/);
+    t.equal(safeParse(compiled, { port: 1 }).success, true);
+    t.equal(compile(compiled).schema, compiled.schema, 'recompiling reuses the same JSON Schema');
+  });
+
   it('v.object() infers required and optional property types', (t) => {
     const schema = v.object({
       name: v.string(),
