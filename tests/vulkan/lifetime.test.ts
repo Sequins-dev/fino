@@ -83,6 +83,25 @@ describe('vulkan availability (stand-in)', () => {
     }
   });
 
+  it('refuses a Realm that cannot wait off the event loop, releasing everything', async (t) => {
+    const fake = new FakeVulkan();
+    fake.waitError = new Error('async FFI is unavailable in a sandbox Realm');
+    const opened = tryOpenDevice({ library: fake.library });
+    t.equal(opened.device, null);
+    t.match(opened.reason!, /native waits off the event loop.*sandbox Realm/);
+    t.deepEqual(fake.violations, []);
+    t.equal(fake.live.fences, 0, 'the probe fence is destroyed');
+    t.equal(fake.live.devices, 0, 'the device is destroyed');
+    t.equal(fake.calls.at(-1), 'vkDestroyInstance', 'the instance is released last');
+
+    const usable = new FakeVulkan();
+    const device = open(usable);
+    t.ok(usable.calls.includes('vkWaitForFences'), 'opening probes a native wait');
+    t.equal(usable.waits[0], 0n, 'the probe does not block');
+    await device.dispose();
+    clean(t, usable);
+  });
+
   it('refuses an index past the devices present, releasing the instance', (t) => {
     const fake = new FakeVulkan();
     t.throws(
@@ -412,6 +431,7 @@ describe('vulkan lifetime (stand-in)', () => {
       const fake = new FakeVulkan();
       fake.hold = true;
       const device = open(fake, options);
+      const probes = fake.waits.length;
       const queues = [device.createQueue(), device.createQueue()];
       const work = queues.flatMap((queue) => [
         queue.submit([]),
@@ -422,9 +442,9 @@ describe('vulkan lifetime (stand-in)', () => {
       t.ok(fake.waiting <= queues.length, `at most one native wait per queue (${fake.waiting})`);
       fake.complete();
       await Promise.all(work);
-      t.ok(fake.waits.length > 0, 'completion was waited for');
+      t.ok(fake.waits.length > probes, 'completion was waited for');
       t.ok(
-        fake.waits.every((ns) => ns > 0n && ns <= sliceNs),
+        fake.waits.slice(probes).every((ns) => ns > 0n && ns <= sliceNs),
         'every native wait had a finite timeout within the slice',
       );
       await device.dispose();
@@ -518,6 +538,76 @@ describe('vulkan lifetime (stand-in)', () => {
       await device.dispose();
       clean(t, fake);
     });
+
+    it(
+      `keeps work an unexplained wait failure may still use, and leaks it (${mode})`,
+      { timeout: 10_000 },
+      async (t) => {
+        const fake = new FakeVulkan();
+        fake.hold = true;
+        const device = open(fake, { ...options, waitTimeoutMs: hangMs });
+        const queue = device.createQueue();
+        const src = device.allocate(4);
+        const dst = device.allocate(4);
+        const cause = new Error('async FFI is unavailable in a sandbox Realm');
+        fake.waitError = cause;
+        const work = queue.submit([{ op: 'copy', src, dst, size: 4 }]);
+        await t.rejects(
+          () => work,
+          (error: unknown) =>
+            error instanceof VulkanError &&
+            error.code === 'VK_ERROR_UNKNOWN' &&
+            error.cause === cause,
+        );
+        t.equal(device.failure?.code, 'VK_ERROR_UNKNOWN', 'the device refuses later work');
+        src.close();
+        queue.close();
+        await t.rejects(() => device.dispose(), /leaked/);
+        for (const call of [
+          'vkFreeCommandBuffers',
+          'vkDestroyBuffer',
+          'vkDestroyCommandPool',
+          'vkDestroySemaphore',
+          'vkDestroyDevice',
+        ]) {
+          t.notOk(fake.calls.includes(call), `${call} was not called under possibly live work`);
+        }
+        t.equal(fake.live.commandBuffers, 1, 'the command buffer is kept');
+        t.deepEqual(fake.violations, []);
+      },
+    );
+
+    it(
+      `does not treat a waiting queue as hung while another queue retires work (${mode})`,
+      { timeout: 10_000 },
+      async (t) => {
+        const fake = new FakeVulkan();
+        fake.hold = true;
+        const timeout = 200;
+        const device = open(fake, { ...options, waitTimeoutMs: timeout });
+        const busy = device.createQueue();
+        const waiting = device.createQueue();
+        // The shared VkQueue finishes the backlog first, one submission per
+        // quarter timeout, so the waiting queue's head sits for over two timeouts.
+        const backlog = Array.from({ length: 10 }, () => busy.submit([]));
+        const last = waiting.submit([]);
+        const started = performance.now();
+        const timer = setInterval(() => fake.complete(1), timeout / 4);
+        try {
+          await Promise.all([...backlog, last]);
+        } finally {
+          clearInterval(timer);
+        }
+        const elapsed = performance.now() - started;
+        t.ok(
+          elapsed > 2 * timeout,
+          `the waiting queue waited past the timeout (${elapsed.toFixed(0)} ms)`,
+        );
+        t.equal(device.failure, null, 'the device is not declared hung');
+        await device.dispose();
+        clean(t, fake);
+      },
+    );
 
     it(`fails the device when a submit reports it lost (${mode})`, async (t) => {
       const fake = new FakeVulkan();

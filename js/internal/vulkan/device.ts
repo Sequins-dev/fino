@@ -14,10 +14,13 @@
  * supports Vulkan 1.2 timelines, and with a fence per submission otherwise.
  * One pump per queue waits on the oldest submission with a finite timeout on
  * Fino's blocking pool, so the event loop never blocks and at most one pool
- * thread waits per queue. A device that makes no progress for
- * `waitTimeoutMs` is treated as hung: every pending submission rejects with a
- * `VK_TIMEOUT` {@link VulkanError}. `VK_ERROR_DEVICE_LOST` rejects them the
- * same way. Either failure refuses all later work.
+ * thread waits per queue. Opening a device checks that the Realm can run
+ * such a wait; a sandbox Realm cannot, so it gets a reason instead of a device.
+ * A device on which no queue retires work for `waitTimeoutMs` is treated as
+ * hung: every pending submission rejects with a `VK_TIMEOUT`
+ * {@link VulkanError}. `VK_ERROR_DEVICE_LOST` rejects them the same way, and
+ * so does a wait that fails for any other reason. Every failure refuses all
+ * later work, and only a lost device frees what its pending work held.
  *
  * Lifetimes: closing a buffer or queue stops new work using it, and its
  * native objects are released once the submissions using them have
@@ -390,6 +393,10 @@ export function tryOpenDevice(
       waitTimeoutMs,
       waitSliceMs,
     });
+    if (typeof device === 'string') {
+      lib.symbols.vkDestroyInstance(instance, null);
+      return { device: null, reason: device };
+    }
     return { device, reason: null };
   } catch (error) {
     lib.symbols.vkDestroyInstance(instance, null);
@@ -409,7 +416,7 @@ function createDevice(
   chosen: Candidate,
   wantTimeline: boolean,
   waits: { waitTimeoutMs: number; waitSliceMs: number },
-): VulkanDevice {
+): VulkanDevice | string {
   const deviceApi = VkPhysicalDeviceProperties.u32(chosen.properties, 'apiVersion');
   const [major, minor] = versionOf(deviceApi);
   const modern = (v: number) => {
@@ -469,6 +476,12 @@ function createDevice(
       sync: timeline ? 'timeline' : 'fence',
       portability,
     });
+    // Last, so nothing after it can throw while its wait is outstanding.
+    const probe = probeWaits(lib, device);
+    if (typeof probe === 'string') {
+      lib.symbols.vkDestroyDevice(device, null);
+      return probe;
+    }
     return new VulkanDevice({
       lib,
       instance,
@@ -477,12 +490,40 @@ function createDevice(
       family: chosen.family,
       types,
       info,
+      probe,
       ...waits,
     });
   } catch (error) {
     lib.symbols.vkDestroyDevice(device, null);
     throw error;
   }
+}
+
+/**
+ * Check that this Realm can run a native wait off the event loop before any
+ * work depends on one. Async FFI is unavailable in a sandbox Realm, whose
+ * thread-local policy does not cover the shared blocking pool, and a device
+ * that cannot wait can never tell when its work is done. Returns the reason
+ * on refusal; otherwise a promise that settles once the probe has returned
+ * and released its fence, which dispose awaits before destroying the device.
+ */
+function probeWaits(lib: VulkanLibrary, device: NativePointer): Promise<void> | string {
+  const out = slot();
+  const info = new ArrayBuffer(VkFenceCreateInfo.size);
+  VkFenceCreateInfo.write(info, { sType: StructureType.FenceCreateInfo });
+  check('vkCreateFence', lib.symbols.vkCreateFence(device, info, null, out));
+  const fences = BigUint64Array.of(readU64(out));
+  const release = () => lib.symbols.vkDestroyFence(device, fences[0]!, null);
+  let waiting: Promise<number>;
+  try {
+    // An unsignalled fence and a zero timeout: the wait returns VK_TIMEOUT at once.
+    waiting = lib.symbols.vkWaitForFences(device, 1, fences, 1, 0n);
+  } catch (error) {
+    release();
+    const detail = error instanceof Error ? error.message : String(error);
+    return `Vulkan needs native waits off the event loop, which this Realm cannot run: ${detail}`;
+  }
+  return waiting.then(release, release);
 }
 
 /** Native objects behind one buffer. */
@@ -519,6 +560,7 @@ let deviceLive: (device: VulkanDevice) => void;
 let deviceParts: (device: VulkanDevice) => DeviceParts;
 let deviceFail: (device: VulkanDevice, error: VulkanError, release: boolean) => void;
 let deviceDestroyed: (device: VulkanDevice) => boolean;
+let deviceProgress: (device: VulkanDevice, now?: number) => number;
 
 interface DeviceParts {
   lib: VulkanLibrary;
@@ -528,6 +570,8 @@ interface DeviceParts {
   family: number;
   types: MemoryType[];
   info: VulkanDeviceInfo;
+  /** Settles once the open-time wait probe has returned and released its fence. */
+  probe: Promise<void>;
   waitTimeoutMs: number;
   waitSliceMs: number;
 }
@@ -544,6 +588,9 @@ export class VulkanDevice {
   #failure: VulkanError | null = null;
   #disposing: Promise<void> | null = null;
   #destroyed = false;
+  // When any queue last retired work. Every queue submits to one VkQueue, so
+  // a backlog on one delays the rest; progress anywhere shows the device lives.
+  #progress = performance.now();
 
   constructor(parts: DeviceParts) {
     this.#parts = parts;
@@ -716,6 +763,7 @@ export class VulkanDevice {
   }
 
   async #drain(): Promise<void> {
+    await this.#parts.probe;
     // Pumps stop on their own when work retires or the device fails.
     await Promise.all([...this.#queues].map((queue) => queueShutdown(queue)));
     if ([...this.#queues].some((queue) => queuePending(queue) > 0)) {
@@ -775,6 +823,10 @@ export class VulkanDevice {
       for (const queue of device.#queues) queueAbandon(queue, error, release);
     };
     deviceDestroyed = (device) => device.#destroyed;
+    deviceProgress = (device, now) => {
+      if (now !== undefined) device.#progress = now;
+      return device.#progress;
+    };
   }
 }
 
@@ -1113,11 +1165,14 @@ export class VulkanQueue {
    */
   async #drive(salvage: boolean): Promise<void> {
     const { waitTimeoutMs, waitSliceMs } = deviceParts(this.#device);
-    let progress = performance.now();
+    // The clock runs from whichever is later: this pump starting, or the last
+    // retirement on any queue of the device.
+    const started = performance.now();
+    const idle = () => performance.now() - Math.max(started, deviceProgress(this.#device));
     try {
       while (this.#pending.length > 0) {
         if (!salvage && this.#device.failure) return;
-        const remaining = waitTimeoutMs - (performance.now() - progress);
+        const remaining = waitTimeoutMs - idle();
         const slice = BigInt(Math.max(1, Math.ceil(Math.min(waitSliceMs, remaining)))) * 1_000_000n;
         let result: number;
         let call = 'vkWaitSemaphores';
@@ -1143,8 +1198,8 @@ export class VulkanQueue {
             throw new VulkanError(call, result, 'the device failed while work was pending');
           }
           if (this.#retire() > 0) {
-            progress = performance.now();
-          } else if (performance.now() - progress >= waitTimeoutMs) {
+            deviceProgress(this.#device, performance.now());
+          } else if (idle() >= waitTimeoutMs) {
             if (salvage) return;
             throw new VulkanError(
               call,
@@ -1153,11 +1208,15 @@ export class VulkanQueue {
             );
           }
         } catch (error) {
+          // Only a device that reports itself lost has abandoned its work. After
+          // any other failure the GPU may still be using what the work holds, so
+          // it is kept, as after a hang, and dispose leaks it.
           const failure =
             error instanceof VulkanError
               ? error
-              : new VulkanError(call, VkResult.DeviceLost, String(error));
-          // A lost device has abandoned its work, so what it held may be freed.
+              : new VulkanError(call, VkResult.Unknown, `the wait failed: ${String(error)}`, {
+                  cause: error,
+                });
           const lost = failure.result === VkResult.DeviceLost;
           deviceFail(this.#device, failure, lost);
           this.#abandon(failure, lost);

@@ -46,6 +46,7 @@ export const VkResult = {
   ExtensionNotPresent: -7,
   FeatureNotPresent: -8,
   IncompatibleDriver: -9,
+  Unknown: -13,
 } as const;
 
 const NAMES: Record<number, string> = {
@@ -88,9 +89,9 @@ export class VulkanError extends Error {
   readonly result: number;
   readonly code: string;
 
-  constructor(call: string, result: number, detail?: string) {
+  constructor(call: string, result: number, detail?: string, options?: ErrorOptions) {
     const code = resultName(result);
-    super(detail ? `${call}: ${detail} (${code})` : `${call} failed with ${code}`);
+    super(detail ? `${call}: ${detail} (${code})` : `${call} failed with ${code}`, options);
     this.name = 'VulkanError';
     this.call = call;
     this.result = result;

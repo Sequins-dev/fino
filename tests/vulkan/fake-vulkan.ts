@@ -131,6 +131,11 @@ export class FakeVulkan {
   timelineEnabled = false;
   /** Hold submissions until `complete()`. */
   hold = false;
+  /**
+   * Thrown synchronously by every native wait while set, as async FFI does in
+   * a sandbox Realm, instead of returning a promise.
+   */
+  waitError: Error | null = null;
 
   #options: Required<Omit<FakeOptions, 'fail'>>;
   #next = 1n;
@@ -254,6 +259,7 @@ export class FakeVulkan {
 
   #wait(name: string, timeout: bigint, objects: bigint[], ready: () => boolean): Promise<number> {
     this.calls.push(name);
+    if (this.waitError) throw this.waitError;
     this.waits.push(timeout);
     if (timeout > this.#options.maxWaitNs) {
       return Promise.reject(new Error(`${name} was given an unbounded timeout of ${timeout} ns`));
