@@ -62,7 +62,9 @@
  * no `tidy` disposes them. Forward passes compose ordinary tensors, so
  * `tidy` around a step disposes its intermediates as usual.
  *
- * Optimizers, which take these steps for you, are in `fino:tensor/optim`.
+ * Optimizers, which take these steps for you, are in `fino:tensor/optim`,
+ * and `fino:tensor/io` saves and loads state dictionaries as safetensors
+ * files.
  *
  * ## Example
  *

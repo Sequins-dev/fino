@@ -42,6 +42,13 @@ import {
 import { Stat } from './stat.ts';
 import { FdWriter } from '../stream.ts';
 import type { Path } from '../../file/path.ts';
+
+// pread and pwrite return isize, so V8's fast call takes their i64 offset as a
+// Number; a BigInt argument would send every call down the slow path.
+function offsetArg(pos: number | bigint): number | bigint {
+  if (typeof pos === 'number' && Number.isSafeInteger(pos)) return pos;
+  return BigInt(pos);
+}
 /**
  * An opened file handle over a single POSIX descriptor.
  *
@@ -379,7 +386,7 @@ export class File {
     if (this.#closed) throw new Error('File is closed');
     if (len === 0) return new Uint8Array(0);
     const buf = new ArrayBuffer(len);
-    const n = Number(lib.symbols.pread(this.#fd, buf, len, BigInt(pos)));
+    const n = Number(lib.symbols.pread(this.#fd, buf, len, offsetArg(pos)));
     if (n < 0) throwErrno('pread', this.#path.toString());
     return new Uint8Array(buf, 0, n);
   }
@@ -409,7 +416,7 @@ export class File {
    */
   pwriteSync(pos: number | bigint, data: Uint8Array): number {
     if (this.#closed) throw new Error('File is closed');
-    const n = Number(lib.symbols.pwrite(this.#fd, data, data.byteLength, BigInt(pos)));
+    const n = Number(lib.symbols.pwrite(this.#fd, data, data.byteLength, offsetArg(pos)));
     if (n < 0) throwErrno('pwrite', this.#path.toString());
     return n;
   }

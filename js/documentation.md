@@ -107,6 +107,8 @@ architecture; the deep dives cover
 - [Optimizers](./tensor/optim.md) — SGD, Adam, and AdamW with parameter
   groups, gradient clipping, learning-rate schedules, and checkpointable
   state.
+- [Saving and loading tensors](./tensor/io.md) — safetensors files and bytes
+  for model checkpoints, validated as untrusted input.
 - [Text](./text.md) — tokenizers: loading published BPE and WordPiece
   vocabularies, offsets, and tokenizing a dataset.
 - [Models](./model.md) — resolving models and datasets from a hub, with

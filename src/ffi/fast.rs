@@ -77,13 +77,27 @@ pub fn build_fast_cfunction(sym: &FfiSymbol) -> Option<CFunction> {
     let cfi: &'static CFunctionInfo = Box::leak(Box::new(CFunctionInfo::new(
         ret_info,
         arg_infos_slice,
-        Int64Representation::BigInt,
+        int64_representation(&sym.result_type),
     )));
 
     let is_void = sym.result_type == NativeType::Void;
     let trampoline = select_trampoline(arity, is_void)?;
 
     Some(CFunction::new(trampoline, cfi))
+}
+
+/// How V8 represents 64-bit integers crossing this fast call.
+///
+/// The representation applies to the result as well as the parameters, and
+/// the result is what callers observe: `usize` and `isize` results are
+/// numbers on the slow path, so their fast calls must return numbers too, or a
+/// result would change type once V8 optimizes the call site. A 64-bit
+/// parameter given the other representation only falls back to the slow path.
+fn int64_representation(result_type: &NativeType) -> Int64Representation {
+    match result_type {
+        NativeType::USize | NativeType::ISize => Int64Representation::Number,
+        _ => Int64Representation::BigInt,
+    }
 }
 
 pub fn classify_fast_call(param_types: &[NativeType], result_type: &NativeType) -> FastCallKind {

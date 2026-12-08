@@ -2,7 +2,8 @@
 
 Status: landing. The contract below is normative for the implementation as it
 lands. `fino:tensor` is on `main` with the reference CPU device, and
-`fino:tensor/nn` (D1) and `fino:tensor/optim` (D2) with it; what the
+`fino:tensor/nn` (D1), `fino:tensor/optim` (D2), and `fino:tensor/io` with
+the end-to-end transformer test (D3) with it; what the
 [landing plan](#landing-plan) has not reached yet (public GPU devices) is
 not.
 
@@ -1032,3 +1033,34 @@ The shortest path to training a transformer on the CPU is Track 0, B1–B6,
 - **`Linear` stores its weight as `[out, in]`**, as PyTorch does, so a
   checkpoint's layout carries over; the forward pass multiplies by a
   transposed view.
+- **Model files are safetensors, read as hostile input.** `fino:tensor/io`
+  reads and writes safetensors, which #29 chose too: it is what published
+  weights use, it holds exactly the bytes a tensor's storage does, and it
+  executes nothing. A reader checks the header length against a limit
+  (100 MiB by default) and the file before reading it, refuses duplicate
+  JSON member names at any depth (which `JSON.parse` silently resolves),
+  unknown fields, dtypes fino has no dtype for, and shapes whose byte size
+  is not a safe integer, and requires the byte ranges to tile the data
+  section exactly. That last rule, the reference implementation's, rules
+  out overlapping ranges, gaps, and trailing bytes at once, so nothing is
+  allocated beyond the file's size. `JSON.parse` also builds whatever a
+  header describes, and tens of millions of containers in 100 MiB exhaust
+  the heap, which ends the process; so the header text is first scanned
+  against the format's shape (depth, no containers in arrays, short
+  arrays, at most 2^21 tensors, integer literals only) by a reusable
+  `internal:value/json` scanner, and a header that passes builds a bounded
+  number of objects. Misaligned offsets are accepted, since
+  each tensor is copied; writers align every tensor to its element size and
+  are deterministic. A file is streamed once, in order, through the file
+  system's asynchronous reader. A save is a partial file renamed into place,
+  followed by a best-effort directory sync.
+  #29's `.npy` support does not land: nothing needs it.
+- **The miniature transformer trains on lavapipe from `tests/vulkan`.** The
+  lavapipe CI job runs that directory only, so the GPU half of the D3 test
+  lives there, sharing its model and task with the CPU half through
+  `tests/tensor/fixtures/transformer.ts`. The task is sequence reversal,
+  which no model can learn without attending, checked by exact greedy
+  decoding of held-out sequences rather than a loss threshold alone. The
+  deterministic CPU run must reverse all 64 held-out rows; GPU reductions
+  sum in another order, so GPU runs must reverse at least 60 with a looser
+  loss bound.

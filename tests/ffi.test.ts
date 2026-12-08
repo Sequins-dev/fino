@@ -346,3 +346,33 @@ describe('usizeBig / isizeBig return types', () => {
     t.equal(n, 5n, 'strlen("hello") === 5n');
   });
 });
+describe('64-bit results once V8 optimizes the call', () => {
+  // V8 switches a hot call site to the fast-call path after some thousands of
+  // calls; a result must keep the type the slow path gave it.
+  const LIBC = os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6';
+  const CALLS = 30_000;
+  const lib = dlopen(LIBC, {
+    strlen: { parameters: ['buffer'], result: 'usize' },
+    atol: { parameters: ['buffer'], result: 'isize' },
+    atoll: { parameters: ['buffer'], result: 'i64' },
+  });
+  const big = dlopen(LIBC, { strlen: { parameters: ['buffer'], result: 'usizeBig' } });
+  const hello = new TextEncoder().encode('hello\0');
+  const negative = new TextEncoder().encode('-42\0');
+
+  function results(call: () => unknown): Set<unknown> {
+    const seen = new Set<unknown>();
+    for (let i = 0; i < CALLS; i++) seen.add(call());
+    return seen;
+  }
+
+  it('keeps usize and isize results numbers', (t) => {
+    t.deepEqual([...results(() => lib.symbols.strlen(hello))], [5]);
+    t.deepEqual([...results(() => lib.symbols.atol(negative))], [-42]);
+  });
+
+  it('keeps i64 and usizeBig results bigints', (t) => {
+    t.deepEqual([...results(() => lib.symbols.atoll(negative))], [-42n]);
+    t.deepEqual([...results(() => big.symbols.strlen(hello))], [5n]);
+  });
+});

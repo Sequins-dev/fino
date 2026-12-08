@@ -89,7 +89,8 @@
  *
  * GPU devices and moving tensors between devices are planned and not part
  * of this module yet. Layers, parameters, losses, and state dictionaries are
- * in `fino:tensor/nn`, and optimizers in `fino:tensor/optim`.
+ * in `fino:tensor/nn`, optimizers in `fino:tensor/optim`, and safetensors
+ * files in `fino:tensor/io`.
  *
  * ## Example
  *
