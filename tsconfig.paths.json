@@ -82,6 +82,9 @@
       "fino:bytes/cursor": [
         "./js/bytes/cursor.ts"
       ],
+      "fino:bytes/random-access": [
+        "./js/bytes/random-access.ts"
+      ],
       "fino:cache": [
         "./js/cache.ts"
       ],

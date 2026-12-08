@@ -41,6 +41,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:bytes` | `benchmarks/bytes.bench.ts` |
 | `fino:bytes/cursor` | `benchmarks/bytes/cursor.bench.ts` |
 | `fino:bytes/checksum` | `benchmarks/bytes/checksum.bench.ts` |
+| `fino:bytes/random-access` | `benchmarks/bytes/random-access.bench.ts` |
 | `fino:process` | `benchmarks/process.bench.ts` |
 | `fino:context` | `benchmarks/context/index.bench.ts` |
 | `fino:ui` | `benchmarks/ui.bench.ts` |

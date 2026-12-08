@@ -281,6 +281,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:bytes", "bytes"),
     source_builtin!("fino:bytes/cursor", "bytes/cursor"),
     source_builtin!("fino:bytes/checksum", "bytes/checksum"),
+    source_builtin!("fino:bytes/random-access", "bytes/random-access"),
     source_builtin!("internal:serial-executor", "internal/serial-executor"),
     source_builtin!("internal:reorder-buffer", "internal/reorder-buffer"),
     source_builtin!("internal:map-concurrent", "internal/map-concurrent"),

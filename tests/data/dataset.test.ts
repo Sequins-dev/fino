@@ -1,7 +1,9 @@
 import { describe, it } from 'fino:test/test';
 import { Database } from 'fino:database/sqlite';
-import { RecordBatch, tableToIPC } from 'fino:data/arrow';
-import { writeParquet } from 'fino:data/parquet';
+import { RecordBatch, Table, tableToIPC } from 'fino:data/arrow';
+import { readParquet, writeParquet } from 'fino:data/parquet';
+import { DiskFileSystem } from 'fino:file';
+import { bytesSource, trackReads } from 'fino:bytes/random-access';
 import {
   DataLoader,
   Dataset,
@@ -568,5 +570,42 @@ describe('jsonlDataset line framing', () => {
       break;
     }
     t.ok(closed, 'source generator finalized');
+  });
+});
+
+describe('dataset random-access sources', () => {
+  it('reads Parquet row groups lazily and leaves the source open', async (t) => {
+    const file = await new DiskFileSystem().open('tests/fixtures/parquet/row-groups.parquet', 'r');
+    const bytes = await file.bytes();
+    await file.close();
+    const source = trackReads(bytesSource(bytes));
+    const all = await collect<RecordBatch>(parquetDataset(source));
+    const fullReads = source.stats.reads;
+    t.ok(all.length > 1, 'one batch per row group');
+    t.deepEqual(
+      all.flatMap((batch) => batch.toArray()),
+      readParquet(bytes).toArray(),
+    );
+
+    source.stats.reads = 0;
+    source.stats.bytes = 0;
+    for await (const _ of parquetDataset(source)) break;
+    t.equal(source.stats.reads, fullReads - (all.length - 1), 'early stop skips later row groups');
+    t.equal((await source.read(0, 4)).byteLength, 4, 'dataset does not close the source');
+  });
+
+  it('reads Arrow IPC file batches lazily from a source', async (t) => {
+    // Batches larger than the 64 KiB tail probe so the second body needs its own read.
+    const ids = (start: number) => Array.from({ length: 40_000 }, (_, i) => start + i);
+    const batches = [RecordBatch.from({ id: ids(0) }), RecordBatch.from({ id: ids(40_000) })];
+    const bytes = tableToIPC(Table.from(batches), { format: 'file' });
+    const source = trackReads(bytesSource(bytes));
+    const seen: unknown[] = [];
+    for await (const batch of arrowDataset(source)) {
+      seen.push(...batch.toArray());
+      break;
+    }
+    t.deepEqual(seen, batches[0]!.toArray());
+    t.ok(source.stats.bytes < bytes.byteLength, 'second batch body was not fetched');
   });
 });

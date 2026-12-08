@@ -42,8 +42,9 @@
 import { collectBytes } from 'fino:bytes';
 import { readLines } from 'internal:stream/text';
 import { parseStream, type CsvParseOptions } from 'fino:format/csv';
-import { RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
-import { readParquet } from 'fino:data/parquet';
+import { ArrowFile, RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
+import { ParquetFile, readParquet } from 'fino:data/parquet';
+import { isRandomAccessSource, type RandomAccessSource } from 'fino:bytes/random-access';
 import type { Database, SqlValue } from 'fino:database/sqlite';
 import { Realm, type RealmOptions } from 'fino:realm';
 
@@ -1266,6 +1267,7 @@ export function jsonlDataset<T = unknown>(
  * Arrow values accepted by `arrowDataset`.
  */
 export type ArrowDatasetSource =
+  | RandomAccessSource
   | RecordBatch
   | Table
   | Uint8Array
@@ -1277,11 +1279,19 @@ export type ArrowDatasetSource =
  * Expose Arrow tables, batches, or IPC input as a record-batch stream.
  *
  * Existing `RecordBatch` and `Table` objects are yielded without copying.
- * IPC byte inputs use `RecordBatchReader`; its current streaming helper
- * buffers bytes before decode, matching the underlying reader contract.
+ * A `RandomAccessSource` (`fino:bytes/random-access`) must hold an IPC *file*
+ * and is read lazily with `ArrowFile`: the footer first, then one batch per
+ * step, so early termination skips the remaining batches. The dataset does not
+ * close a source it was given. Other IPC byte inputs use `RecordBatchReader`,
+ * whose streaming helper buffers bytes before decode.
  */
 export function arrowDataset(source: ArrowDatasetSource): IterableDataset<RecordBatch> {
   return new IterableDataset<RecordBatch>(async function* (context) {
+    if (isRandomAccessSource(source)) {
+      await using file = await ArrowFile.open(source, { closeSource: false });
+      yield* file.batches();
+      return;
+    }
     if (source instanceof RecordBatch) {
       yield source;
       return;
@@ -1299,14 +1309,24 @@ export function arrowDataset(source: ArrowDatasetSource): IterableDataset<Record
 }
 
 /**
- * Decode a complete or chunked Parquet file as Arrow record batches.
+ * Decode a Parquet file as Arrow record batches, one per row group.
  *
- * Parquet footer discovery requires the complete file, so chunked sources are
- * bounded by the file size rather than by one row group. Each decoded row
- * group is then yielded as its own `RecordBatch`.
+ * Pass a `RandomAccessSource` (`fino:bytes/random-access`: files, HTTP range
+ * requests, S3 objects) to read lazily with `ParquetFile`: only the footer and
+ * then one row group at a time are fetched, so memory is bounded by a row
+ * group and early termination skips the rest. The dataset does not close a
+ * source it was given. Byte and chunked `ByteSource` inputs must be collected
+ * whole first, because Parquet's footer sits at the end of the file.
  */
-export function parquetDataset(source: ByteSource): IterableDataset<RecordBatch> {
+export function parquetDataset(
+  source: ByteSource | RandomAccessSource,
+): IterableDataset<RecordBatch> {
   return new IterableDataset<RecordBatch>(async function* (context) {
+    if (isRandomAccessSource(source)) {
+      await using file = await ParquetFile.open(source, { closeSource: false });
+      yield* file.batches();
+      return;
+    }
     const table = readParquet(await collectBytes(bytes(source, context)));
     yield* table.batches;
   });

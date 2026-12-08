@@ -5,8 +5,11 @@
  * Built from discrete parts rather than a bundled engine: Thrift compact
  * metadata (`internal:format/thrift`), page compression (`fino:compress`:
  * snappy/gzip/zstd/brotli), and Arrow (`fino:data/arrow`) as the in-memory
- * representation. `readParquet` decodes a file to an Arrow `Table`, with
- * optional top-level projection and row-group selection; `writeParquet` serializes an Arrow
+ * representation. `readParquet` decodes in-memory file bytes to an Arrow
+ * `Table`, with optional top-level projection and row-group selection;
+ * `ParquetFile` reads lazily from any `RandomAccessSource` (file, HTTP range
+ * requests, S3, memory — see `fino:bytes/random-access`), fetching the footer
+ * first and then only the selected column chunks; `writeParquet` serializes an Arrow
  * `Table`/`RecordBatch` to Parquet bytes as a single row group, with
  * `ParquetWriteOptions` selecting the compression codec, value encoding,
  * dictionary encoding, and data page version. Malformed or unsupported input
@@ -37,8 +40,9 @@
 /**
  * Decode a Parquet file into an Arrow `Table`.
  *
- * Accepts the complete file as a `Uint8Array` or `ArrayBuffer` — the format's
- * footer-last layout requires the whole file, so there is no streaming form.
+ * Accepts the complete file as a `Uint8Array` or `ArrayBuffer`. To avoid
+ * loading a large file, open it with `ParquetFile.open()` over a
+ * `RandomAccessSource` instead, which reads the footer and selected chunks only.
  * `ParquetReadOptions.columns` projects top-level fields without decoding
  * unused chunks, while `rowGroups` selects zero-based groups. Without options,
  * every row group becomes one Arrow `RecordBatch` in the returned table (a
@@ -64,6 +68,25 @@
  * ```
  */
 export { readParquet, type ParquetReadOptions } from './reader.ts';
+/**
+ * Lazily read Parquet file over a `RandomAccessSource`.
+ *
+ * `ParquetFile.open(source)` reads the footer only; `read()` and `batches()`
+ * fetch just the selected columns' chunks of the selected row groups. See the
+ * class documentation for ownership and I/O behavior.
+ *
+ * ```ts no_run
+ * import { ParquetFile } from 'fino:data/parquet';
+ * import { openFileSource } from 'fino:bytes/random-access';
+ * import { DiskFileSystem } from 'fino:file';
+ *
+ * await using file = await ParquetFile.open(
+ *   await openFileSource(new DiskFileSystem(), '/data/events.parquet'),
+ * );
+ * const table = await file.read({ columns: ['user', 'ts'], rowGroups: [0] });
+ * ```
+ */
+export { ParquetFile, type ParquetOpenOptions, type ParquetFileReadOptions } from './reader.ts';
 /**
  * Serialize an Arrow `Table` or `RecordBatch` to Parquet file bytes.
  *

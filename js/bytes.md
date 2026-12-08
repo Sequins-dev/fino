@@ -15,6 +15,7 @@ simulation journal — are built on them.
 | `fino:bytes` | Views and copies, concatenation and collection, comparison, base64, base64url, and hex |
 | `fino:bytes/cursor` | Reading and writing binary formats: fixed-width integers, floats, LEB128, zig-zag, QUIC varints, bit packing |
 | `fino:bytes/checksum` | CRC-32, CRC-32C, and FNV-1a |
+| `fino:bytes/random-access` | Ranged reads from files, memory, HTTP, and object storage without loading the whole object |
 
 ## Views and ownership
 
@@ -129,6 +130,39 @@ Each function accepts the previous result, so streaming is just chaining.
 CRC-32 matches zlib, ZIP, gzip, and PNG; CRC-32C matches iSCSI, ext4, and
 Snappy framing. FNV-1a gives cheap deterministic keys. None of them protect
 against deliberate tampering — use `crypto.subtle.digest` or HMAC for that.
+
+## Random-access sources
+
+A `RandomAccessSource` is the smallest contract for reading a byte range out
+of something too large, or too remote, to load: `size()` plus
+`read(offset, length)`, with `close()` and `Symbol.asyncDispose`. A read is
+short only at end of input, invalid ranges throw `RangeError` before any I/O,
+and every call accepts an `AbortSignal`.
+
+```ts no_run
+import { DiskFileSystem } from 'fino:file';
+import { httpSource, openFileSource, readRanges } from 'fino:bytes/random-access';
+import { ParquetFile } from 'fino:data/parquet';
+
+await using local = await openFileSource(new DiskFileSystem(), 'events.parquet');
+await using remote = httpSource('https://example.com/events.parquet');
+
+const [head, tail] = await readRanges(local, [
+  { offset: 0, length: 4 },
+  { offset: (await local.size()) - 8, length: 8 },
+]);
+
+await using file = await ParquetFile.open(remote);
+const fares = await file.read({ columns: ['fare'] });
+```
+
+Adapters cover in-memory bytes (`bytesSource`), any positional file handle
+(`fileHandleSource`, `openFileSource` — including memory and simulated
+filesystems), HTTP range requests (`httpSource`), and S3-compatible objects
+(`S3Client.openSource` in `fino:storage`). `readRanges` coalesces nearby ranges
+into fewer reads, and `trackReads` counts what a reader actually fetched.
+`ParquetFile` and `ArrowFile` read the footer first and then only the column
+chunks or record batches you ask for.
 
 ## What is out of scope
 

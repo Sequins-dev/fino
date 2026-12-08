@@ -24,7 +24,10 @@
  * — and `tableFromIPC` decodes either format back into a `Table`. The
  * `RecordBatchReader`/`RecordBatchFileReader` and
  * `RecordBatchStreamWriter`/`RecordBatchFileWriter` classes expose the same
- * machinery batch by batch. Malformed input throws `ArrowParseError`, which
+ * machinery batch by batch. `ArrowFile.open()` reads a file-format IPC file
+ * lazily from a `RandomAccessSource` (`fino:bytes/random-access`): the footer
+ * first, then only the batches requested. Malformed input throws
+ * `ArrowParseError`, which
  * carries the failing byte offset and renders a hex dump of the offending
  * region; structural misuse (ragged columns, mismatched schemas) throws
  * `ArrowError`.
@@ -52,6 +55,8 @@ export { ArrowError, ArrowParseError } from './errors.ts';
 export {
   RecordBatchReader,
   RecordBatchFileReader,
+  ArrowFile,
+  type ArrowFileOpenOptions,
   tableFromIPC,
   RecordBatchStreamWriter,
   RecordBatchFileWriter,
