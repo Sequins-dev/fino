@@ -66,7 +66,7 @@ import { DiskFileSystem } from '../../file/fs.ts';
 import { join, normalize } from '../../file/path.ts';
 import { CookieJar } from '../../security/cookie.ts';
 import { compile } from '../../validate.ts';
-import { Headers, Request, Response } from './index.ts';
+import { Headers, Request, Response, isResponse } from './index.ts';
 import { serve } from './server.ts';
 import type {
   AcceptedHttpRequest,
@@ -1145,7 +1145,7 @@ async function runStack(
   return dispatch(0);
 }
 async function finalize(ctx: HttpContext, res: HttpHandlerResult): Promise<void> {
-  if (res instanceof Response) {
+  if (isResponse(res)) {
     const applySession = ctx.__sessionApply as undefined | ((res: Response) => Promise<void>);
     await applySession?.(res);
     if (ctx.cookies instanceof CookieJar) ctx.cookies._apply(res);
@@ -1580,7 +1580,7 @@ export class App extends RouterBase<App> {
           }
           return;
         }
-        if (res instanceof Response) {
+        if (isResponse(res)) {
           if (ctx.__upgraded === undefined) {
             await finalize(ctx, res);
             await incoming.reject(res);
@@ -2165,7 +2165,7 @@ export const schema = {
       async (_ctx, next) => {
         const res = await next();
         if (
-          res instanceof Response &&
+          isResponse(res) &&
           res.status === Number(status) &&
           contentTypeFromResponse(res) === content
         ) {
