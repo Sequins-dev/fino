@@ -39,9 +39,13 @@ describe('reactor admission for blocked native callbacks', () => {
     t.ok(result.comparisons > 100, `the sort made ${result.comparisons} callbacks`);
     // In plain FIFO order every comparison waits behind each busy Realm's next
     // step, about `busyRealms` steps per callback (measured at ~4.8 of 6).
-    // Admitted first, a callback waits at most for the step already running.
+    // Admitted first, a callback waits at most for the step already running,
+    // so the count stays near one step per callback. Steps also run while the
+    // sort is between callbacks and around its start and end, which CI has
+    // measured slightly above one per callback (342 for 338), so the bound
+    // allows twice that: still well clear of FIFO's ~4.8.
     t.ok(
-      result.busySteps <= result.comparisons,
+      result.busySteps <= result.comparisons * 2,
       `${result.busySteps} busy steps ran during ${result.comparisons} callbacks`,
     );
   });
