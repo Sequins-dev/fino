@@ -394,6 +394,9 @@
       "fino:tensor": [
         "./js/tensor.ts"
       ],
+      "fino:tensor/io": [
+        "./js/tensor/io.ts"
+      ],
       "fino:tensor/nn": [
         "./js/tensor/nn.ts"
       ],
@@ -1387,6 +1390,9 @@
       "internal:tensor/graph": [
         "./js/internal/tensor/graph.ts"
       ],
+      "internal:tensor/io": [
+        "./js/internal/tensor/io.ts"
+      ],
       "internal:tensor/linalg": [
         "./js/internal/tensor/linalg.ts"
       ],
@@ -1434,6 +1440,9 @@
       ],
       "internal:tensor/registry": [
         "./js/internal/tensor/registry.ts"
+      ],
+      "internal:tensor/safetensors": [
+        "./js/internal/tensor/safetensors.ts"
       ],
       "internal:tensor/scalar": [
         "./js/internal/tensor/scalar.ts"
@@ -1716,6 +1725,9 @@
       ],
       "internal:value/equal": [
         "./js/internal/value/equal.ts"
+      ],
+      "internal:value/json": [
+        "./js/internal/value/json.ts"
       ],
       "internal:vulkan": [
         "./js/internal/vulkan/device.ts"

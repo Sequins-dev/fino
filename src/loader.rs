@@ -230,6 +230,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:statistics", "internal/statistics"),
     source_builtin!("internal:value/equal", "internal/value/equal"),
     source_builtin!("internal:value/canonical", "internal/value/canonical"),
+    source_builtin!("internal:value/json", "internal/value/json"),
     source_builtin!("internal:hash/fnv64", "internal/hash/fnv64"),
     source_builtin!("internal:store/facade", "internal/store/facade"),
     source_builtin!("internal:load", "internal/load"),
@@ -781,6 +782,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:tensor", "tensor"),
     source_builtin!("fino:tensor/nn", "tensor/nn"),
     source_builtin!("fino:tensor/optim", "tensor/optim"),
+    source_builtin!("fino:tensor/io", "tensor/io"),
     source_builtin!("fino:format/markdown", "format/markdown"),
     source_builtin!("fino:format/mdx", "format/mdx"),
     source_builtin!("fino:template", "template"),
@@ -1013,6 +1015,8 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:tensor/optim/schedule",
         "internal/tensor/optim/schedule"
     ),
+    source_builtin!("internal:tensor/safetensors", "internal/tensor/safetensors"),
+    source_builtin!("internal:tensor/io", "internal/tensor/io"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",

@@ -173,7 +173,7 @@ const state = optimizer.stateDict();
 Everything but the buffers is plain data that can be written as JSON. The
 buffers are borrowed tensors, like a module's state dictionary: disposing
 them frees nothing, and they stay valid until the next step. Save them with
-`bytes()`. Parameters are named by their position across the groups, in
+[`fino:tensor/io`](./io.md), which shows a complete optimizer checkpoint. Parameters are named by their position across the groups, in
 order, so the state fits an optimizer made over the same parameters in the
 same order.
 

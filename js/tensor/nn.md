@@ -108,21 +108,20 @@ await realize(...parameters.map((parameter) => parameter.value));
 
 `model.stateDict()` maps every parameter path to its current value. The
 tensors are borrowed: disposing them frees nothing, and they stay valid until
-their parameter is replaced. Read them out to save a checkpoint:
+their parameter is replaced. Save them to a safetensors file with
+[`fino:tensor/io`](./io.md), and load one back onto the model's device:
 
 ```ts no_run
-import { fromBytes } from 'fino:tensor';
+import { loadSafetensors, saveSafetensors } from 'fino:tensor/io';
 
-const saved: Record<string, { bytes: Uint8Array; shape: readonly number[] }> = {};
-for (const [path, value] of model.stateDict()) {
-  saved[path] = { bytes: await value.bytes(), shape: value.shape };
-}
+await saveSafetensors('model.safetensors', model.stateDict());
 
-const state = new Map(
-  Object.entries(saved).map(([path, { bytes, shape }]) => [path, fromBytes(bytes, shape, 'f32')]),
-);
-await model.loadStateDict(state);
+using loaded = await loadSafetensors('model.safetensors', { device: model.device! });
+await model.loadStateDict(loaded.tensors);
 ```
+
+The values are also available directly: `await value.bytes()` reads a
+tensor's storage, and `fromBytes` from `fino:tensor` makes one from bytes.
 
 `loadStateDict` is atomic. It checks every entry before changing anything:
 
@@ -133,8 +132,8 @@ await model.loadStateDict(state);
 If anything is wrong the call itself throws a `StateDictError` (it does not
 return a rejected promise), whose `problems` list every mismatch at once,
 with the module untouched. Nothing is cast or moved: create
-a checkpoint's tensors on the model's device and in its dtype, as `fromBytes`
-above does. The new values are then realized together, and the parameters
+a checkpoint's tensors on the model's device and in its dtype, as the
+`device` option above does. The new values are then realized together, and the parameters
 are replaced only if that succeeds and nothing replaced or disposed them in
 the meantime; otherwise the returned promise rejects, as the later of two
 overlapping loads does. A load that fails at any point leaves every
