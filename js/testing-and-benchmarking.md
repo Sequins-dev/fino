@@ -65,10 +65,12 @@ the pool size, which otherwise reserves one online processor for main-thread
 coordination while retaining at least two reactors on multi-processor hosts. At
 most one group per file Realm executes at a time. Structured group results are
 buffered and merged into one
-top-level TAP stream in completion order by default. Each group emits as an
-atomic block as soon as it settles. Pass `--ordered` to emit those blocks in
-deterministic registration order instead. The aggregate plan is emitted at the
-end, after every rolling registration is known. Failure details follow the
+top-level TAP stream in the same order as a serial run. Each group emits as an
+atomic block once every earlier group has been reported; a `# waiting`
+comment on stderr names the group being waited on while finished results are
+held behind it, so stdout matches a serial run. The
+aggregate plan is emitted at the end, after every rolling registration is
+known. Failure details follow the
 final summary, and process-level stdout/stderr is suppressed so raw Realm or
 child process writes cannot interleave with TAP.
 

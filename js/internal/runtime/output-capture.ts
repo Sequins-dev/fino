@@ -57,6 +57,8 @@ export interface CapturedProcessOutput {
 export interface ProcessOutputCapture {
   /** Write a protocol line to the original stdout, bypassing capture. */
   writeStdoutLine(line?: string): void;
+  /** Write a diagnostic line to the original stderr, bypassing capture. */
+  writeStderrLine(line?: string): void;
   /** Restore stdout/stderr and return the bounded captured streams. */
   finish(): Promise<CapturedProcessOutput>;
 }
@@ -152,6 +154,9 @@ export function captureProcessOutput(maxBytes: number = 1024 * 1024): ProcessOut
   return {
     writeStdoutLine(line: string = ''): void {
       writeLine(active ? stdout.saved : 1, line);
+    },
+    writeStderrLine(line: string = ''): void {
+      writeLine(active ? stderr.saved : 2, line);
     },
     finish(): Promise<CapturedProcessOutput> {
       if (finishPromise !== undefined) return finishPromise;

@@ -7,9 +7,8 @@
  * child process over fixtures named `.fixture.ts`, which the suite's own glob
  * does not collect, and checks the serial and parallel runners agree.
  *
- * Serial runs and `--parallel --ordered` report root entries in argument order.
- * Plain `--parallel` streams them in completion order by design, so against it
- * only the entries, plan, and counts must agree, not their numbering.
+ * Both runners report root entries in argument order, so their TAP result lines
+ * and counts must agree exactly.
  */
 import { describe, it } from 'fino:test/test';
 import { Process, execPath } from 'fino:process';
@@ -52,16 +51,6 @@ function plan(output: string): string[] {
     .map((line) => line.trimEnd());
 }
 
-/** Root entries without their completion-dependent TAP numbers, plus the plan and counts. */
-function entries(output: string): string[] {
-  const lines = output.split('\n').map((line) => line.trimEnd());
-  const results = lines
-    .filter((line) => /^(?:not )?ok \d+ - /.test(line))
-    .map((line) => line.replace(/^((?:not )?ok) \d+ - /, '$1 - '))
-    .sort();
-  return [...results, ...lines.filter((line) => /^1\.\.\d+$|^# (?:tests|pass|fail) /.test(line))];
-}
-
 describe('fino test load failures', () => {
   for (const mode of MODES) {
     const label = mode.length === 0 ? 'serial' : 'parallel';
@@ -102,12 +91,12 @@ describe('fino test load failures', () => {
 
   it('reports the same plan and counts from both runners', async (t) => {
     // The slow sibling settles after the broken file claimed behind it, so
-    // completion order and argument order differ on every run.
+    // a runner reporting in completion order would disagree with serial.
     const files = [BAD_IMPORT, SLOW_PASSING, THROWS_UNDEFINED];
-    const [serial, ordered, streamed] = await Promise.all([
+    const [serial, parallel, ordered] = await Promise.all([
       runTests([], ...files),
-      runTests(['--parallel', '--ordered'], ...files),
       runTests(['--parallel'], ...files),
+      runTests(['--parallel', '--ordered'], ...files),
     ]);
     const serialPlan = plan(serial!.output);
     t.deepEqual(
@@ -122,12 +111,8 @@ describe('fino test load failures', () => {
       ],
       'serial reports root entries in argument order',
     );
-    t.deepEqual(plan(ordered!.output), serialPlan, '--ordered matches serial exactly');
-    t.deepEqual(
-      entries(streamed!.output),
-      entries(serial!.output),
-      'completion order reports the same entries, plan, and counts',
-    );
+    t.deepEqual(plan(parallel!.output), serialPlan, '--parallel matches serial exactly');
+    t.deepEqual(plan(ordered!.output), serialPlan, 'the compatibility --ordered flag does too');
   });
 
   it('fails when nothing matches rather than passing vacuously', async (t) => {
