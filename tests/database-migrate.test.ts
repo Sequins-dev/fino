@@ -16,6 +16,8 @@ import {
   toSqlModuleSource,
 } from 'fino:database/sql';
 import { Database as GenericDatabase, sql, type SqlFragment } from 'fino:database';
+import { ImportMap, Realm } from 'fino:realm';
+import { digest } from 'internal:openssl';
 
 if (!sqliteAvailable) {
   if (process.env['FINO_REQUIRE_SQLITE'] === '1') {
@@ -165,16 +167,122 @@ SELECT {{! cols }} FROM t WHERE a = {{ a }} AND {{ where }} AND k = {{ opts['k']
   });
 
   it('composes fragments structurally without renumbering literal $n text', (t) => {
-    const literal = sql.raw("'price $1' || $$ SELECT $1 + 1 $$");
-    const tagged = sql`SELECT ${literal}, ${5}, ${sql`${6}`}`;
-    t.equal(tagged.text('postgres'), "SELECT 'price $1' || $$ SELECT $1 + 1 $$, $1, $2");
-    t.deepEqual(tagged.values, [5, 6]);
+    const price = sql.raw("'price $1'");
+    const body = sql.raw('$$ SELECT $1 + 1 $$');
+    const tagged = sql`SELECT ${1}, ${price}, ${2}, ${body}, ${sql`${3}`}`;
+    t.equal(tagged.text('postgres'), "SELECT $1, 'price $1', $2, $$ SELECT $1 + 1 $$, $3");
+    t.deepEqual(tagged.values, [1, 2, 3]);
+    const joined = sql.join([1, price, 2, body]);
+    t.equal(joined.text('postgres'), "$1, 'price $1', $2, $$ SELECT $1 + 1 $$");
     const mod = compileSqlModule(
-      parseSqlModule('-- function q(lit: unknown, v: number)\nSELECT {{! lit }}, {{ v }}'),
+      parseSqlModule(
+        '-- function q(a: number, lit: unknown, b: number, fn: unknown)\nSELECT {{ a }}, {{! lit }}, {{ b }}, {{! fn }}',
+      ),
     );
-    const query = mod.q!(literal, 7);
-    t.equal(query.text('postgres'), "SELECT 'price $1' || $$ SELECT $1 + 1 $$, $1");
-    t.deepEqual(query.values, [7]);
+    const query = mod.q!(1, price, 2, body);
+    t.equal(query.text('postgres'), "SELECT $1, 'price $1', $2, $$ SELECT $1 + 1 $$");
+    t.deepEqual(query.values, [1, 2]);
+  });
+
+  it('rejects type-predicate return types with the file and line', (t) => {
+    for (const ret of ['x is string', 'asserts x', 'asserts x is string']) {
+      t.throws(
+        () =>
+          parseSqlModule(`-- function ok()\nSELECT 1\n-- function r(x): ${ret}\nSELECT 1`, {
+            source: 'p.sql',
+          }),
+        (err) =>
+          err instanceof MigrationParseError &&
+          err.source === 'p.sql' &&
+          err.lineNum === 3 &&
+          /type predicate/.test(err.message),
+        ret,
+      );
+    }
+    t.throws(
+      () =>
+        parseSqlModule('-- function a()\nSELECT 1\n-- function a()\nSELECT 2', { source: 'd.sql' }),
+      (err) =>
+        err instanceof MigrationParseError && err.lineNum === 3 && /duplicate/.test(err.message),
+    );
+  });
+
+  it('keeps __proto__ and constructor as plain function names', async (t) => {
+    const text =
+      '-- function __proto__()\nSELECT 1\n-- function constructor()\nSELECT {{! __proto__ }}, 2';
+    const mod = compileSqlModule(parseSqlModule(text));
+    t.equal(Object.getPrototypeOf(mod), null);
+    t.deepEqual(Object.keys(mod), ['__proto__', 'constructor']);
+    t.equal(mod['constructor']!().text('sqlite'), 'SELECT SELECT 1, 2');
+    const dir = tmpName('proto');
+    await mkdirp(dir);
+    await writeText(`${dir}/proto.sql`, text);
+    const imported = (await import(`file://${dir}/proto.sql`)) as {
+      default: Record<string, () => SqlFragment>;
+    };
+    t.ok(Object.hasOwn(imported.default, '__proto__'), '__proto__ is an own export');
+    t.equal(imported.default['__proto__']!().text('sqlite'), 'SELECT 1');
+    t.equal(imported.default['constructor']!().text('sqlite'), 'SELECT SELECT 1, 2');
+  });
+
+  it('composes sibling functions in imported .sql modules like compileSqlModule', async (t) => {
+    const dir = tmpName('siblings');
+    await mkdirp(dir);
+    await writeText(
+      `${dir}/siblings.sql`,
+      `-- function cols()
+id, name
+-- function byId(id: number)
+SELECT {{! cols }} FROM users WHERE id = {{ id }}
+`,
+    );
+    const mod = (await import(`file://${dir}/siblings.sql`)) as {
+      byId(id: number): SqlFragment;
+    };
+    const query = mod.byId(4);
+    t.equal(query.text('postgres'), 'SELECT id, name FROM users WHERE id = $1');
+    t.deepEqual(query.values, [4]);
+  });
+
+  it('names the .sql file when a Realm blocks fino:database/sql', async (t) => {
+    const dir = tmpName('realm');
+    await mkdirp(dir);
+    await writeText(`${dir}/q.sql`, '-- function q()\nSELECT 1\n');
+    await writeText(
+      `${dir}/entry.ts`,
+      `export default async () => {
+  try {
+    const mod = await import('./q.sql');
+    return 'loaded ' + mod.q().text('sqlite');
+  } catch (err) {
+    return String(err);
+  }
+};
+`,
+    );
+    const files = [
+      { pattern: './q.sql', directive: 'inherit' as const },
+      { pattern: 'file://*', directive: 'inherit' as const },
+    ];
+    {
+      using realm = new Realm<() => Promise<string>>({
+        entry: `${dir}/entry.ts`,
+        overrides: ImportMap.deny(files),
+      });
+      const message = await realm.call();
+      t.ok(/SQL module \S*q\.sql needs 'fino:database\/sql'/.test(message), message);
+      t.ok(message.includes("pattern: 'fino:database/sql'"), 'says which specifier to allow');
+    }
+    {
+      using realm = new Realm<() => Promise<string>>({
+        entry: `${dir}/entry.ts`,
+        overrides: ImportMap.deny([
+          ...files,
+          { pattern: 'fino:database/sql', directive: 'inherit' },
+        ]),
+      });
+      t.equal(await realm.call(), 'loaded SELECT 1');
+    }
   });
 
   it('splices only branded fragments, never look-alike objects', async (t) => {
@@ -495,6 +603,47 @@ DROP TABLE users;
     t.ok(fragment, 'fragment passed through unrendered');
     t.equal(fragment.text('postgres'), "UPDATE t SET doc = doc WHERE doc ? 'k:x' AND id = $1");
     t.deepEqual(fragment.values, [1]);
+  });
+
+  it('rejects look-alike statements before checksumming them', async (t) => {
+    await using db = await GenericDatabase.open(':memory:');
+    const forged = {
+      kind: 'sql',
+      values: [],
+      text(): string {
+        throw new Error('text() must not be called on a forged statement');
+      },
+    };
+    await t.rejects(
+      () => migrate(db, [defineMigration({ id: '001_x', up: () => forged as never })]),
+      (err: unknown) => err instanceof MigrationError && /sql fragments/.test(String(err)),
+    );
+  });
+
+  it('checksums bound values the way earlier releases rendered them inline', async (t) => {
+    const dir = tmpName('legacy');
+    await mkdirp(dir);
+    await writeText(`${dir}/001_t.sql`, '-- function up(v)\nUPDATE t SET v = {{ v }}\n');
+    await using db = await GenericDatabase.open(':memory:');
+    await migrate(db, []);
+    // Earlier releases called up() without arguments and spliced the
+    // undefined parameter inline as text.
+    const recorded = [...digest('sha-256', new TextEncoder().encode('UPDATE t SET v = undefined'))]
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+    await db
+      .prepare(
+        'INSERT INTO fino_migrations(id, name, checksum, direction, applied_at, duration_ms) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run('001_t', 't', recorded, 'up', 1, 0);
+    const applied = await migrate(db, await loadMigrations(`${dir}/*.sql`));
+    t.deepEqual(applied, [], 'recorded checksum still matches; no drift');
+    const tagged = defineMigration({ id: '002_q', up: ({ sql }) => sql`SELECT ${"it's"}, ${2}` });
+    const [record] = await migrate(db, [tagged]);
+    const expected = [...digest('sha-256', new TextEncoder().encode("SELECT it\\'s, 2"))]
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+    t.equal(record!.checksum, expected, 'strings use the legacy backslash rendering');
   });
 
   it('keeps checksums of directive migrations equal to their plain SQL text', async (t) => {

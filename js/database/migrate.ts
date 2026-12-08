@@ -17,6 +17,16 @@
  * changes, planning fails with a `MigrationError` before any later migration
  * runs.
  *
+ * Upgrading from releases that spliced SQL module placeholders into the text:
+ * a fragment's bound values are checksummed with that old inline rendering
+ * (`String(value)`, quotes and backslashes backslash-escaped), so checksums
+ * recorded by those releases still match. A directive migration that wrapped
+ * a placeholder in quotes (`'{{ x }}'`) no longer parses; removing the quotes
+ * changes its text and so its checksum, and planning then reports drift.
+ * Recover by pinning the recorded checksum on that migration —
+ * `migrations.map((m) => (m.id === '003_x' ? { ...m, checksum: recorded } : m))`
+ * — or by updating its row in the history table.
+ *
  * By default each migration executes inside `db.transaction()`, so a failing
  * statement leaves behind neither partial schema changes nor a history row.
  * Pass `transaction: false` for statements that cannot run inside a
@@ -361,20 +371,23 @@ async function resolveBody(body: MigrationBody, ctx: MigrationContext): Promise<
   return Array.isArray(value) ? value : [value];
 }
 
-function describeValue(value: unknown): string {
-  if (value instanceof Uint8Array) return `bytes:${hex(value)}`;
-  if (value instanceof Date) return `date:${value.toISOString()}`;
-  return `${typeof value}:${String(value)}`;
+// Before SQL modules bound their placeholders, each value was spliced into
+// the text as String(value) with quotes and backslashes backslash-escaped.
+// Checksums keep that rendering so migrations recorded by earlier releases
+// do not report drift.
+function legacyLiteral(value: unknown): string {
+  const text = String(value);
+  return typeof value === 'string' ? text.replace(/['\\]/g, (ch) => '\\' + ch) : text;
 }
 
-// A value-free fragment checksums exactly like the equivalent string, so
-// directive migrations keep the checksums they recorded before they produced
-// fragments.
 function checksumText(statement: SqlInput): string {
   if (typeof statement === 'string') return statement;
-  const text = statement.text('sqlite');
-  if (statement.values.length === 0) return text;
-  return `${text}\n-- values: ${statement.values.map(describeValue).join(', ')}`;
+  if (!Fragment.is(statement))
+    throw new MigrationError('Migration statements must be SQL strings or sql fragments');
+  let text = '';
+  for (const part of Fragment.parts(statement))
+    text += typeof part === 'string' ? part : legacyLiteral(statement.values[part]);
+  return text;
 }
 
 async function checksumFor(

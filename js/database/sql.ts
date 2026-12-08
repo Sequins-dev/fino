@@ -381,6 +381,9 @@ function parseSignature(
       type: param.typeAnnotation ? span(param.typeAnnotation.typeAnnotation) : 'string',
     };
   });
+  // The return type is emitted in an `as` cast, where predicates are invalid.
+  if (fn.returnType?.typeAnnotation.type === 'TSTypePredicate')
+    fail('function return type must be a type, not a type predicate');
   const returnType = fn.returnType ? span(fn.returnType.typeAnnotation) : DEFAULT_RETURN_TYPE;
   return { params, returnType };
 }
@@ -475,6 +478,8 @@ export function parseSqlModule(text: string, options: ParseSqlModuleOptions = {}
       continue;
     }
     const name = meta[1]!;
+    if (functions.some((fn) => fn.name === name))
+      throw new MigrationParseError(`duplicate function: ${name}`, source, i + 1);
     const { params, returnType } = parseSignature(name, meta[2]!, source, i + 1);
     const description: string[] = [];
     const sqlLines: string[] = [];
@@ -619,8 +624,10 @@ function renderParts(
  * import it. `{ bind }` parts become bound parameters (a `SqlFragment` value
  * is spliced), while string and `{ raw }` parts are inserted into the SQL
  * text verbatim — treat them exactly like `sql.raw()`, never as a place for
- * untrusted input. Throws `TypeError` for malformed parts and `Error` for an
- * invalid or missing placeholder path.
+ * untrusted input. A `{ raw }` part naming an own key of `siblings` that is
+ * not also a key of `values` calls that function with no arguments and
+ * splices its fragment. Throws `TypeError` for malformed parts or siblings
+ * and `Error` for an invalid or missing placeholder path.
  *
  * ```ts no_run
  * import { renderSqlModuleParts } from 'fino:database/sql';
@@ -632,10 +639,18 @@ function renderParts(
 export function renderSqlModuleParts(
   parts: readonly SqlTemplatePart[],
   values: Record<string, unknown>,
+  siblings?: Record<string, () => SqlFragment>,
 ): SqlFragment {
   if (!Array.isArray(parts) || !parts.every(isTemplatePart))
     throw new TypeError('renderSqlModuleParts expects SQL template parts');
-  return renderParts(parts, values, null);
+  if (
+    siblings !== undefined &&
+    (typeof siblings !== 'object' ||
+      siblings === null ||
+      !Object.values(siblings).every((fn) => typeof fn === 'function'))
+  )
+    throw new TypeError('renderSqlModuleParts siblings must be an object of functions');
+  return renderParts(parts, values, siblings ?? null);
 }
 
 /**
@@ -683,7 +698,9 @@ export function renderSqlModuleParts(
 export function compileSqlModule(
   ir: SqlModuleIR,
 ): Record<string, (...args: unknown[]) => SqlFragment> {
-  const functions: Record<string, (...args: unknown[]) => SqlFragment> = {};
+  // Null prototype so names such as `__proto__` or `constructor` are plain
+  // own keys rather than prototype mutations or inherited lookups.
+  const functions: Record<string, (...args: unknown[]) => SqlFragment> = Object.create(null);
   for (const fn of ir.functions) {
     const parts = templateParts(fn.sql, ir.dialect);
     functions[fn.name] = (...args: unknown[]) =>
@@ -708,11 +725,13 @@ export function compileSqlModule(
  * parameters, exactly like `compileSqlModule()`.
  *
  * The generated module imports `renderSqlModuleParts` from
- * `fino:database/sql`, so a Realm that imports `.sql` files must allow that
- * specifier; this keeps the fragments it returns branded like `sql` tag
- * fragments. Generated identifiers use the reserved `__fino_` prefix. Unlike
- * `compileSqlModule()`, raw placeholders in generated code only read
- * argument values — they do not splice sibling functions.
+ * `fino:database/sql` (with top-level `await import()`), so a Realm that
+ * imports `.sql` files must allow that specifier; this keeps the fragments
+ * it returns branded like `sql` tag fragments. When the Realm blocks it,
+ * loading fails with an error naming the `.sql` file and the specifier to
+ * allow. Generated identifiers use the reserved `__fino_` prefix. Raw
+ * placeholders compose sibling functions exactly as in
+ * `compileSqlModule()`.
  *
  * This is how the module loader supports importing `.sql` files directly: the
  * file is parsed, converted with this function, and transpiled like any other
@@ -730,21 +749,28 @@ export function compileSqlModule(
  * `));
  *
  * source.includes('export function up(input: User): SqlFragment'); // true
- * source.includes('export default { up, down };');                 // true
+ * source.includes('const __fino_sql_module = { up, down };');     // true
  * ```
  */
 export function toSqlModuleSource(ir: SqlModuleIR): string {
   const out: string[] = [];
-  out.push(`import { renderSqlModuleParts as __fino_sql_render } from 'fino:database/sql';`);
   if (!ir.imports.some((statement) => /\bSqlFragment\b/.test(statement)))
     out.push(`import type { SqlFragment } from 'fino:database';`);
   out.push(...ir.imports);
-  const parts = Object.fromEntries(
-    ir.functions.map((fn) => [fn.name, templateParts(fn.sql, ir.dialect)]),
-  );
+  const missing = `SQL module ${ir.source} needs 'fino:database/sql' at runtime; allow it in this Realm's import map, e.g. { pattern: 'fino:database/sql', directive: 'inherit' }`;
   out.push('');
-  out.push(`const __fino_sql_parts = ${JSON.stringify(parts)};`);
-  for (const fn of ir.functions) {
+  // A dynamic import lets a Realm that blocks the runtime report which .sql
+  // file needed it instead of a bare blocked-specifier error.
+  out.push('let __fino_sql_render: (...args: any[]) => SqlFragment;');
+  out.push('try {');
+  out.push("  ({ renderSqlModuleParts: __fino_sql_render } = await import('fino:database/sql'));");
+  out.push('} catch (cause) {');
+  out.push(`  throw new Error(${JSON.stringify(missing)}, { cause });`);
+  out.push('}');
+  out.push(
+    `const __fino_sql_parts = ${JSON.stringify(ir.functions.map((fn) => templateParts(fn.sql, ir.dialect)))};`,
+  );
+  ir.functions.forEach((fn, index) => {
     const params = fn.params.map((param) => `${param.name}: ${param.type}`).join(', ');
     out.push('');
     if (fn.description.length > 0)
@@ -755,12 +781,14 @@ export function toSqlModuleSource(ir: SqlModuleIR): string {
       );
     out.push(`export function ${fn.name}(${params}): ${fn.returnType} {`);
     out.push(
-      `  return __fino_sql_render(__fino_sql_parts[${JSON.stringify(fn.name)}], { ${fn.params.map((p) => p.name).join(', ')} }) as ${fn.returnType};`,
+      `  return __fino_sql_render(__fino_sql_parts[${index}], { ${fn.params.map((p) => p.name).join(', ')} }, __fino_sql_module) as ${fn.returnType};`,
     );
     out.push('}');
-  }
+  });
   out.push('');
-  out.push(`export default { ${ir.functions.map((fn) => fn.name).join(', ')} };`);
+  // Shorthand properties are own keys even for names like __proto__.
+  out.push(`const __fino_sql_module = { ${ir.functions.map((fn) => fn.name).join(', ')} };`);
+  out.push('export default __fino_sql_module;');
   out.push('');
   return out.join('\n');
 }
