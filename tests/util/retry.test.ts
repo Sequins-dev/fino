@@ -87,7 +87,20 @@ describe('backoffDelayMs', () => {
     t.equal(backoffDelayMs(1, { jitter: 'none' }), 100);
     t.equal(backoffDelayMs(30, { jitter: 'none' }), 30_000);
     t.equal(backoffDelayMs(30, { baseDelayMs: 1, maxDelayMs: Infinity, jitter: 'none' }), 2 ** 29);
-    t.equal(backoffDelayMs(5, { baseDelayMs: 0 }), 0, 'zero base never samples');
+    t.equal(backoffDelayMs(5, { baseDelayMs: 0 }), 0, 'zero cap yields zero');
+  });
+  it('draws exactly one jitter sample per call, even for a zero cap', (t) => {
+    let draws = 0;
+    const random = () => {
+      draws++;
+      return 0.5;
+    };
+    backoffDelayMs(1, { baseDelayMs: 0, random });
+    backoffDelayMs(1, { baseDelayMs: 0, jitter: 'equal', random });
+    backoffDelayMs(4, { baseDelayMs: 10, random });
+    t.equal(draws, 3, 'one draw per jittered call');
+    backoffDelayMs(1, { baseDelayMs: 10, jitter: 'none', random });
+    t.equal(draws, 3, 'unjittered policies never draw');
   });
   it('rejects invalid schedules', (t) => {
     t.throws(() => backoffDelayMs(1, { baseDelayMs: -1 }), RangeError);
@@ -104,12 +117,36 @@ describe('parseRetryAfter', () => {
     t.equal(parseRetryAfter(' 0 '), 0);
     t.equal(parseRetryAfter('1.5'), 1500, 'fractional seconds are tolerated');
   });
+  it('accepts the obsolete RFC 850 and asctime date forms', (t) => {
+    t.equal(parseRetryAfter('Wednesday, 21-Oct-15 07:28:10 GMT', now), 10_000);
+    t.equal(parseRetryAfter('Wed Oct 21 07:28:20 2015', now), 20_000);
+    t.equal(parseRetryAfter('Sun Nov  6 08:49:37 1994', now), 0, 'single-digit asctime day');
+  });
+  it('reports an unrepresentably large delta as Infinity', (t) => {
+    t.equal(parseRetryAfter('9'.repeat(400)), Infinity);
+  });
   it('parses an HTTP-date relative to the injected clock', (t) => {
     t.equal(parseRetryAfter('Wed, 21 Oct 2015 07:28:30 GMT', now), 30_000);
     t.equal(parseRetryAfter('Wed, 21 Oct 2015 07:27:00 GMT', now), 0, 'past dates clamp to zero');
   });
   it('returns undefined for missing or malformed values', (t) => {
-    for (const bad of [undefined, null, '', '   ', '-1', 'soon', '12abc', '1e3']) {
+    for (const bad of [
+      undefined,
+      null,
+      '',
+      '   ',
+      '-1',
+      'soon',
+      '12abc',
+      '1e3',
+      'a 1',
+      'soon 5',
+      'Thu, 21 Oct 2015 07:28:30 GMT', // wrong weekday
+      'Wed, 31 Feb 2015 07:28:30 GMT', // impossible day
+      'Wed, 21 Oct 2015 25:00:00 GMT',
+      '2015-10-21T07:28:30Z',
+      'October 21, 2015',
+    ]) {
       t.equal(parseRetryAfter(bad as any, now), undefined, JSON.stringify(bad));
     }
   });
@@ -153,7 +190,8 @@ describe('non-retryable marker', () => {
     t.equal(retryAfterHintMs({ retryAfterMs: 250 }), 250);
     t.equal(retryAfterHintMs({ retryAfterMs: -1 }), undefined);
     t.equal(retryAfterHintMs({ retryAfterMs: null }), undefined);
-    t.equal(retryAfterHintMs({ retryAfterMs: Infinity }), undefined);
+    t.equal(retryAfterHintMs({ retryAfterMs: Infinity }), Infinity, 'unbounded is a hint');
+    t.equal(retryAfterHintMs({ retryAfterMs: Number.NaN }), undefined);
     t.equal(retryAfterHintMs(7), undefined);
   });
 });
@@ -284,6 +322,22 @@ describe('retry', () => {
     const { calls, fn } = failTimes(1, hinted);
     await t.rejects(() => retry(fn, { maxRetryAfterMs: 60_000 }), /f1/);
     t.deepEqual(calls, [1], 'a hint beyond maxRetryAfterMs ends the loop');
+  });
+  it('stops on an unbounded Retry-After instead of falling back to backoff', async (t) => {
+    const clock = recordingSchedule();
+    const overflow = parseRetryAfter('9'.repeat(400));
+    const { calls, fn } = failTimes(5, (n) =>
+      Object.assign(new Error(`f${n}`), { retryAfterMs: overflow }),
+    );
+    await t.rejects(() => retry(fn, { maxAttempts: 5, schedule: clock.schedule }), /f1/);
+    t.deepEqual(calls, [1]);
+    t.deepEqual(clock.delays, []);
+  });
+  it('treats maxAttempts: Infinity as an unbounded budget', async (t) => {
+    const clock = recordingSchedule();
+    const { calls, fn } = failTimes(7);
+    t.equal(await retry(fn, { maxAttempts: Infinity, schedule: clock.schedule }), 'ok@8');
+    t.equal(calls.length, 8);
   });
   it('aborts mid-delay with the signal reason and never calls fn again', async (t) => {
     const clock = heldSchedule();

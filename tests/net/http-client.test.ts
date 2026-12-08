@@ -379,6 +379,62 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       await server.close();
     }
   });
+  it('keeps the legacy attempts-only policy: no status retries and no backoff', async (t) => {
+    let calls = 0;
+    const server = serveHttp({ port: 0 }, async () => {
+      calls++;
+      return new HttpResponse('busy', { status: 503, headers: { 'retry-after': '0' } });
+    });
+    const events: RetryEvent[] = [];
+    const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+      if (event.name === 'fino:net/http/client') events.push(event);
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { attempts: 3 },
+    });
+    try {
+      const res = await client.request('/');
+      t.equal(res.status, 503, 'the 503 comes straight back');
+      t.equal(res.request.attempt, 1);
+      await res.discard();
+      t.equal(calls, 1, 'attempts alone never replays a response');
+      const optedIn = await client.request('/', { retry: { statuses: [503] } });
+      await optedIn.discard();
+      t.equal(calls, 4, 'naming a new field opts in to status retries');
+      t.deepEqual(
+        events.map((event) => event.retryAfter),
+        [true, true],
+      );
+    } finally {
+      handle.dispose();
+      await client.close();
+      await server.close();
+    }
+  });
+  it('returns the response for an unbounded Retry-After even without a limit', async (t) => {
+    let calls = 0;
+    const server = serveHttp({ port: 0 }, async () => {
+      calls++;
+      return new HttpResponse('never', {
+        status: 503,
+        headers: { 'retry-after': '9'.repeat(400) },
+      });
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { maxAttempts: 3, maxRetryAfterMs: Infinity },
+    });
+    try {
+      const res = await client.request('/');
+      t.equal(res.status, 503);
+      await res.discard();
+      t.equal(calls, 1, 'an overflowing Retry-After is not retried after a short backoff');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });
 describe('HttpClient protocol sessions', { exclusive: true }, () => {
   it(

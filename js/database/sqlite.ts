@@ -57,6 +57,7 @@
  * ```
  */
 import { SerialExecutor } from 'internal:serial-executor';
+import { retry } from 'fino:retry';
 import { Context } from 'fino:context';
 import { Pointer } from 'fino:ffi';
 import { DiskFileSystem } from 'fino:file';
@@ -1001,7 +1002,9 @@ export class Database {
    * Callers that know they will write can use `immediate` so lock contention
    * is resolved when the transaction starts instead of during a later write.
    * When `options.busyTimeoutMs` is positive, a busy lock acquisition retries
-   * asynchronously until that deadline; `fn` is still invoked at most once.
+   * asynchronously (every 10ms, through `fino:retry`, so it follows virtual time
+   * and publishes on the `fino:retry` topic) until that deadline; `fn` is still
+   * invoked at most once.
    * The public `transaction()` helper preserves SQLite's default `deferred`
    * behavior.
    *
@@ -1036,20 +1039,17 @@ export class Database {
       ? Math.max(0, Math.floor(configuredTimeout))
       : 0;
     const deadline = Date.now() + busyTimeoutMs;
-    while (true) {
-      try {
-        await this.exec(TRANSACTION_BEGIN[mode]);
-        break;
-      } catch (error) {
-        const remainingMs = deadline - Date.now();
-        if (!(error instanceof SqliteError) || error.code !== SQLITE_BUSY || remainingMs <= 0) {
-          throw error;
-        }
-        await new Promise<void>((resolve) =>
-          setTimeout(resolve, Math.min(TRANSACTION_RETRY_DELAY_MS, remainingMs)),
-        );
-      }
-    }
+    // Poll at a fixed interval until the deadline; the final poll may land up
+    // to one interval past it.
+    await retry(() => this.exec(TRANSACTION_BEGIN[mode]), {
+      name: 'fino:database/sqlite',
+      maxAttempts: Infinity,
+      baseDelayMs: TRANSACTION_RETRY_DELAY_MS,
+      factor: 1,
+      jitter: 'none',
+      retryOn: (error) =>
+        error instanceof SqliteError && error.code === SQLITE_BUSY && Date.now() < deadline,
+    });
     try {
       const result = await fn();
       await this.exec('COMMIT');

@@ -61,7 +61,7 @@
  */
 import { abortScope, type AbortScope } from 'internal:abort';
 import { parseDurationMs } from 'internal:duration';
-import { NonRetryableError, retry, type BackoffOptions } from 'fino:retry';
+import { NonRetryableError, isRetryable, retry, type BackoffOptions } from 'fino:retry';
 import { SerialExecutor } from 'internal:serial-executor';
 import type { Store } from 'fino:store';
 import { compile } from 'fino:validate';
@@ -87,6 +87,14 @@ export type WorkflowStatus = 'running' | 'waiting' | 'done' | 'error' | 'cancell
  * backoff and full jitter before the next try, on the Realm timer (virtual
  * time under `fino:sim`). The wait is cancelled, and the workflow rejects
  * with the abort reason, when the run's `signal` aborts.
+ *
+ * Backoff waits are in-memory and are **not checkpointed**: only a completed
+ * step is persisted. If the process crashes or the drive is abandoned during
+ * a wait, the resumed run replays the step from attempt 1 with a fresh
+ * budget. Waits also count against whatever bounds the drive — a durable
+ * job's lease and timeout, or a caller's deadline — so keep
+ * `maxAttempts` × `maxDelayMs` well inside them, or use a durable
+ * `ctx.sleep()` between steps for long pauses.
  *
  * ## Fields
  *
@@ -284,6 +292,16 @@ export interface WorkflowState {
      * Stack trace when the thrown value provided one.
      */
     stack?: string;
+    /**
+     * Error name, when the thrown value had one other than `Error`.
+     */
+    name?: string;
+    /**
+     * `false` when the thrown value carried `fino:retry`'s non-retryable
+     * marker. Recorded so a durable job runner in another Realm can stop
+     * retrying without the original error object.
+     */
+    retryable?: false;
   };
 }
 /**
@@ -985,10 +1003,7 @@ export class WorkflowRun<In = unknown, Out = unknown> {
       state = {
         ...runtime.state,
         status: 'error',
-        error: {
-          message: e.message,
-          ...(e.stack !== undefined ? { stack: e.stack } : {}),
-        },
+        error: workflowErrorRecord(err),
       };
       delete state.waitingOn;
       this.#state = state;
@@ -1234,12 +1249,29 @@ function runWithRetry<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   const requested = Number(options.maxAttempts ?? 1);
+  // Pick fields explicitly so an option added to WorkflowRetryOptions never
+  // leaks into the shared core by accident (or overrides signal and name).
   return retry(() => fn(), {
-    ...options,
     maxAttempts: Number.isFinite(requested) ? requested : 1,
+    baseDelayMs: options.baseDelayMs,
+    factor: options.factor,
+    maxDelayMs: options.maxDelayMs,
+    jitter: options.jitter,
+    random: options.random,
+    retryOn: options.retryOn,
     signal,
     name: 'fino:workflow',
   });
+}
+function workflowErrorRecord(err: unknown): NonNullable<WorkflowState['error']> {
+  const e = err as Error | undefined;
+  const name = typeof e?.name === 'string' && e.name !== 'Error' ? e.name : undefined;
+  return {
+    message: e instanceof Error ? e.message : String(err),
+    ...(e?.stack !== undefined ? { stack: e.stack } : {}),
+    ...(name !== undefined ? { name } : {}),
+    ...(isRetryable(err) ? {} : { retryable: false as const }),
+  };
 }
 function validateValue(schema: unknown, value: unknown, message: string): void {
   if (!schema) return;

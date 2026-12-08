@@ -174,6 +174,27 @@ describe('fino:jobs local mode', () => {
     t.equal((await jobs.wait(b.id, { timeoutMs: 10_000 })).status, 'dead');
     t.deepEqual(attempts, { generic: 1, branded: 1 }, 'neither job was retried');
   });
+  it('rejects an invalid retry policy when the job or schedule is created', async (t) => {
+    const noop = task({ name: 'noop-policy', run: async () => null });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [noop] });
+    await t.rejects(
+      () => jobs.push('noop-policy', null, { retry: { baseMs: -1 } }),
+      /retry\.baseMs must be a finite non-negative number/,
+    );
+    await t.rejects(
+      () => jobs.push('noop-policy', null, { retry: { maxMs: Number.NaN } }),
+      RangeError,
+    );
+    await t.rejects(
+      () => jobs.push('noop-policy', null, { retry: { jitter: 'yes' as any } }),
+      /retry\.jitter must be a boolean/,
+    );
+    await t.rejects(
+      () =>
+        jobs.schedule('bad-policy', 'noop-policy', null, { every: '1h', retry: { factor: -2 } }),
+      /retry\.factor/,
+    );
+  });
   it('retry() requeues a dead job', async (t) => {
     let failFirst = true;
     const flaky = task({

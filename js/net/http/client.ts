@@ -132,7 +132,9 @@ export interface HttpClientTimeouts {
  * retried: a transport error before response headers arrive, and a response
  * whose status is in `statuses` (default `429` and `503`). A retried
  * response's body is discarded unread; the final attempt's response is always
- * returned, whatever its status.
+ * returned, whatever its status. A policy that sets only the legacy `attempts`
+ * field keeps its original contract — immediate transport retries and no
+ * status retries — so existing configurations do not change behavior.
  *
  * Waits come from `fino:retry`: exponential backoff with jitter shaped by
  * `baseDelayMs`, `factor`, `maxDelayMs`, and `jitter` (defaults `100`, `2`,
@@ -153,7 +155,11 @@ export interface HttpClientTimeouts {
 export interface HttpClientRetryOptions {
   /** Total attempts, including the initial send. Defaults to `1` (no retries). */
   maxAttempts?: number;
-  /** Older spelling of `maxAttempts`; used when `maxAttempts` is absent. */
+  /**
+   * Older spelling of `maxAttempts`, used when `maxAttempts` is absent. When it
+   * is the only field set, the policy keeps its original behavior: transport
+   * failures are replayed immediately and responses are never retried.
+   */
   attempts?: number;
   /** Backoff cap in milliseconds after the first failure. Defaults to `100`. */
   baseDelayMs?: number;
@@ -169,6 +175,16 @@ export interface HttpClientRetryOptions {
   maxRetryAfterMs?: number;
 }
 const DEFAULT_RETRY_STATUSES: readonly number[] = [429, 503];
+/** Fields whose absence (with only `attempts` set) selects the legacy policy. */
+const LEGACY_RETRY_UNSET = [
+  'maxAttempts',
+  'baseDelayMs',
+  'factor',
+  'maxDelayMs',
+  'jitter',
+  'statuses',
+  'maxRetryAfterMs',
+] as const satisfies readonly (keyof HttpClientRetryOptions)[];
 /** Internal marker for a response status the retry policy chose to replay. */
 class HttpRetryableStatusError extends Error {
   readonly retryAfterMs: number | undefined;
@@ -1540,7 +1556,10 @@ export class HttpSession {
       retry.maxAttempts ?? retry.attempts ?? 1,
       retry.maxAttempts !== undefined ? 'retry.maxAttempts' : 'retry.attempts',
     );
-    const retryStatuses = new Set(retry.statuses ?? DEFAULT_RETRY_STATUSES);
+    // The legacy { attempts } shape keeps its original contract: immediate
+    // transport retries and never a status retry. Any newer field opts in.
+    const legacyRetry = LEGACY_RETRY_UNSET.every((key) => retry[key] === undefined);
+    const retryStatuses = new Set(legacyRetry ? [] : (retry.statuses ?? DEFAULT_RETRY_STATUSES));
     const maxRetryAfterMs = retry.maxRetryAfterMs ?? retry.maxDelayMs ?? 3e4;
     const replayable = isReplayable(init.body);
     const userSignal = init.signal ?? null;
@@ -1689,7 +1708,11 @@ export class HttpSession {
       if (current >= attempts || !canRetry || !retryStatuses.has(response.status)) return;
       const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
       // A server asking for a longer pause than the policy allows gets its response back.
-      if (retryAfterMs !== undefined && retryAfterMs > maxRetryAfterMs) return;
+      if (
+        retryAfterMs !== undefined &&
+        (retryAfterMs > maxRetryAfterMs || !Number.isFinite(retryAfterMs))
+      )
+        return;
       await response.body?.cancel(undefined).catch(() => {});
       this.#release(slot);
       slot = -1;
@@ -1699,7 +1722,7 @@ export class HttpSession {
       await retryOperation(sendOnce, {
         name: 'fino:net/http/client',
         maxAttempts: attempts,
-        baseDelayMs: retry.baseDelayMs,
+        baseDelayMs: legacyRetry ? 0 : retry.baseDelayMs,
         factor: retry.factor,
         maxDelayMs: retry.maxDelayMs,
         jitter: retry.jitter,

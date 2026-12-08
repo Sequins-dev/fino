@@ -239,10 +239,20 @@ function toRunAt(delay: number | string | Date | undefined): number {
 }
 
 function retryPolicy(partial?: Partial<JobRetryPolicy>): JobRetryPolicy {
-  return {
+  const policy = {
     ...DEFAULT_RETRY,
     ...partial,
   };
+  for (const key of ['baseMs', 'factor', 'maxMs'] as const) {
+    const value = policy[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+      throw new RangeError(
+        `retry.${key} must be a finite non-negative number, got ${String(value)}`,
+      );
+  }
+  if (typeof policy.jitter !== 'boolean')
+    throw new TypeError(`retry.jitter must be a boolean, got ${String(policy.jitter)}`);
+  return policy;
 }
 
 function parkRunAt(waitingOn: WorkflowWait): number {

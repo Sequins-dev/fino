@@ -60,7 +60,7 @@ After a failure, `retry()` rethrows instead of waiting when, in order:
 2. the `signal` has aborted;
 3. the error is marked non-retryable;
 4. `retryOn(error, attempt)` returns `false`;
-5. the error's Retry-After hint exceeds `maxRetryAfterMs`.
+5. the error's Retry-After hint exceeds `maxRetryAfterMs` or is unbounded.
 
 The non-retryable marker always wins, even over a `retryOn` that would allow
 the retry. Use `retryOn` for policy ("only retry network errors"); use the
@@ -87,8 +87,9 @@ symbols but keeps its name. `NonRetryableJobError` (`fino:jobs`) and
 
 Servers often say how long to wait. `parseRetryAfter(header, now)` understands
 both forms of the HTTP `Retry-After` header — delta-seconds (`"120"`) and an
-HTTP-date — and returns milliseconds, or `undefined` when the value is missing
-or malformed.
+HTTP-date in any of the three RFC 9110 forms — and returns milliseconds, or
+`undefined` when the value is missing or malformed. Free text is rejected
+rather than guessed at.
 
 To pass such a hint through `retry()`, attach it to the thrown error as a
 `retryAfterMs` number. The hint replaces the computed backoff verbatim: it is
@@ -143,9 +144,10 @@ topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
 | Subsystem | Options | Notes |
 | --------- | ------- | ----- |
 | `fino:jobs` | `JobRetryPolicy` (`maxAttempts`, `baseMs`, `factor`, `maxMs`, `jitter`) | Durable: the schedule computes each requeue's `runAt`. |
-| `fino:workflow` | `WorkflowRetryOptions` (`maxAttempts` plus the backoff fields and `retryOn`) | Activity and step retries; cancelled by the run's `signal`. Name `fino:workflow`. |
+| `fino:workflow` | `WorkflowRetryOptions` (`maxAttempts` plus the backoff fields and `retryOn`) | Activity and step retries; cancelled by the run's `signal`. Waits are not checkpointed. Name `fino:workflow`. |
 | `fino:ai` agents | `RetryOptions` (`maxRetries`, `baseDelayMs`, `maxDelayMs`, `retryOn`) | Per model before fallback; honors provider Retry-After; the request `signal` cancels waits. Name `fino:ai`. |
-| `HttpClient` | `HttpClientRetryOptions` (`maxAttempts`/`attempts`, backoff fields, `statuses`, `maxRetryAfterMs`) | Idempotent, replayable requests only; retries transport errors and 429/503 responses, honoring Retry-After. Name `fino:net/http/client`. |
+| `HttpClient` | `HttpClientRetryOptions` (`maxAttempts`/`attempts`, backoff fields, `statuses`, `maxRetryAfterMs`) | Idempotent, replayable requests only; retries transport errors and 429/503 responses, honoring Retry-After. A policy with only the legacy `attempts` keeps immediate transport retries and no status retries. Name `fino:net/http/client`. |
+| SQLite transactions | `busyTimeoutMs` | Polls a busy lock every 10ms until the deadline. Name `fino:database/sqlite`. |
 | OTLP exporters | `retry` (`maxAttempts`, `initialBackoffMillis`) | Unjittered doubling; honors Retry-After; `shutdown()` cancels waits. Name `fino:opentelemetry/exporter`. |
 
 `fino load` passes its `--retry` budget to `HttpClient` with no backoff and no

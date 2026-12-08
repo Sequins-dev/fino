@@ -610,6 +610,12 @@ export interface RetryOptions {
    * Overrides which errors are retryable. By default only `ModelError`s with
    * status 429 or 5xx are retried. Model implementations that throw another
    * JavaScript value are normalized to `Error` before this predicate runs.
+   *
+   * An error carrying `fino:retry`'s non-retryable marker (a
+   * `NonRetryableError`, `nonRetryable(error)`, or `retryable: false`) is
+   * never retried, even when this predicate returns `true`; the marker takes
+   * precedence so code that knows a failure is permanent always wins. Such an
+   * error still advances to the next `fallback` model.
    */
   retryOn?: (error: Error) => boolean;
 }

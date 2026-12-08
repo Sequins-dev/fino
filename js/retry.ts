@@ -45,7 +45,8 @@
  * 3. the error carries the non-retryable marker (`isRetryable()` is false) —
  *    the marker always wins, even over a permissive `retryOn`;
  * 4. `retryOn(error, attempt)` returns `false`;
- * 5. the error carries a Retry-After hint larger than `maxRetryAfterMs`.
+ * 5. the error carries a Retry-After hint larger than `maxRetryAfterMs`, or an
+ *    unbounded (`Infinity`) one.
  *
  * Otherwise it waits and calls `fn` again. The final error is rethrown as-is,
  * never wrapped, so callers see the same value they would without retries.
@@ -262,7 +263,8 @@ export interface RetryEvent {
  * retry predicate, Retry-After handling, cancellation, and observation hooks.
  *
  * - `maxAttempts` — total attempts including the first. Default `3`; values
- *   below `1` behave as `1`.
+ *   below `1` (and `NaN`) behave as `1`. `Infinity` means no budget, for
+ *   loops bounded by `retryOn` (a deadline, say) or by `signal`.
  * - `retryOn(error, attempt)` — return `false` to stop on this error. Default:
  *   retry everything not marked non-retryable.
  * - `honorRetryAfter` — use an error's `retryAfterMs` hint as the delay.
@@ -422,8 +424,9 @@ export function isRetryable(error: unknown): boolean {
 /**
  * Read the Retry-After hint carried by an error, in milliseconds.
  *
- * Returns the error's `retryAfterMs` property when it is a finite,
- * non-negative number, and `undefined` otherwise.
+ * Returns the error's `retryAfterMs` property when it is a non-negative
+ * number, and `undefined` otherwise. `Infinity` is a valid hint — a server
+ * asking for an unbounded wait — and `retry()` treats it as "give up".
  *
  * ```ts no_run
  * import { retryAfterHintMs } from 'fino:retry';
@@ -436,7 +439,7 @@ export function retryAfterHintMs(error: unknown): number | undefined {
   if ((typeof error !== 'object' || error === null) && typeof error !== 'function')
     return undefined;
   const value = (error as { retryAfterMs?: unknown }).retryAfterMs;
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+  return typeof value === 'number' && !Number.isNaN(value) && value >= 0 ? value : undefined;
 }
 
 /**
@@ -444,14 +447,19 @@ export function retryAfterHintMs(error: unknown): number | undefined {
  *
  * Accepts both forms defined by
  * [RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3):
- * delta-seconds (a non-negative integer such as `"120"`) and an HTTP-date
- * (such as `"Wed, 21 Oct 2015 07:28:00 GMT"`). Fractional seconds are
- * tolerated. A date in the past yields `0`. `now` is the clock, in epoch
- * milliseconds, used to resolve dates; it defaults to `Date.now()`, which is
- * virtual inside a simulated Realm.
+ * delta-seconds (a non-negative integer such as `"120"`) and an HTTP-date.
+ * Dates must be one of the three
+ * [RFC 9110 §5.6.7](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.7)
+ * forms — IMF-fixdate (`"Wed, 21 Oct 2015 07:28:00 GMT"`), or the obsolete
+ * RFC 850 and asctime forms — with a weekday that matches the date. Fractional
+ * seconds are tolerated; a delta too large to represent yields `Infinity`. A
+ * date in the past yields `0`. `now` is the clock, in epoch milliseconds,
+ * used to resolve dates (and two-digit RFC 850 years); it defaults to
+ * `Date.now()`, which is virtual inside a simulated Realm.
  *
- * Returns `undefined` for a missing, empty, negative, or unparseable value so
- * callers fall back to their backoff schedule.
+ * Returns `undefined` for a missing, empty, negative, or unparseable value —
+ * including free text such as `"soon 5"` — so callers fall back to their
+ * backoff schedule.
  *
  * ```ts no_run
  * import { parseRetryAfter } from 'fino:retry';
@@ -469,12 +477,69 @@ export function parseRetryAfter(
   const text = value.trim();
   if (text === '') return undefined;
   if (/^\d+(?:\.\d+)?$/.test(text)) return Math.ceil(Number(text) * 1e3);
-  // Only an HTTP-date contains letters; this rejects bare negative numbers,
-  // which Date.parse would otherwise read as years.
-  if (!/[a-z]/i.test(text)) return undefined;
-  const at = Date.parse(text);
-  if (Number.isNaN(at)) return undefined;
-  return Math.max(0, at - now);
+  const at = parseHttpDate(text, now);
+  return at === undefined ? undefined : Math.max(0, at - now);
+}
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const LONG_WEEKDAYS = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const IMF_FIXDATE =
+  /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const RFC850_DATE =
+  /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const ASCTIME_DATE =
+  /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) ([A-Z][a-z]{2}) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+
+/**
+ * Parse the three HTTP-date forms of RFC 9110 §5.6.7 to epoch milliseconds.
+ * The weekday must match the date and every field must be in range, so free
+ * text that a lenient `Date.parse` would accept is rejected.
+ */
+function parseHttpDate(text: string, now: number): number | undefined {
+  let weekday: number;
+  let day: string;
+  let month: string;
+  let year: number;
+  let time: [string, string, string];
+  let match = IMF_FIXDATE.exec(text);
+  if (match !== null) {
+    weekday = WEEKDAYS.indexOf(match[1]!);
+    [day, month] = [match[2]!, match[3]!];
+    year = Number(match[4]);
+    time = [match[5]!, match[6]!, match[7]!];
+  } else if ((match = RFC850_DATE.exec(text)) !== null) {
+    weekday = LONG_WEEKDAYS.indexOf(match[1]!);
+    [day, month] = [match[2]!, match[3]!];
+    // A two-digit year more than 50 years in the future means the past century.
+    const currentYear = new Date(now).getUTCFullYear();
+    year = Math.floor(currentYear / 100) * 100 + Number(match[4]);
+    if (year > currentYear + 50) year -= 100;
+    time = [match[5]!, match[6]!, match[7]!];
+  } else if ((match = ASCTIME_DATE.exec(text)) !== null) {
+    weekday = WEEKDAYS.indexOf(match[1]!);
+    [month, day] = [match[2]!, match[3]!.trim()];
+    year = Number(match[7]);
+    time = [match[4]!, match[5]!, match[6]!];
+  } else {
+    return undefined;
+  }
+  const monthIndex = MONTHS.indexOf(month);
+  const [hours, minutes, seconds] = time.map(Number) as [number, number, number];
+  if (monthIndex < 0 || hours > 23 || minutes > 59 || seconds > 60) return undefined;
+  const at = Date.UTC(year, monthIndex, Number(day), hours, minutes, Math.min(seconds, 59));
+  const date = new Date(at);
+  // Reject impossible days (31 Feb) and a weekday that contradicts the date.
+  if (date.getUTCDate() !== Number(day) || date.getUTCDay() !== weekday) return undefined;
+  return at;
 }
 
 function nonNegative(name: string, value: number): number {
@@ -496,8 +561,9 @@ function jitterMode(jitter: RetryJitter | undefined): 'full' | 'equal' | 'none' 
  *
  * The cap is `min(maxDelayMs, baseDelayMs * factor^(failures - 1))`; values of
  * `failures` below 1 are treated as 1. `jitter` then spreads the cap (see
- * `RetryJitter`), drawing samples from `random`. The function is pure given
- * `random`. Throws `RangeError` for a negative or `NaN` `baseDelayMs`,
+ * `RetryJitter`), drawing samples from `random`. Any jittered policy draws
+ * exactly one sample per call, even when the cap is `0`, so a seeded sequence
+ * advances predictably. The function is pure given `random`. Throws `RangeError` for a negative or `NaN` `baseDelayMs`,
  * `factor`, or `maxDelayMs`, or an unknown `jitter`. `maxDelayMs` may be
  * `Infinity` for an unbounded schedule.
  *
@@ -519,8 +585,11 @@ export function backoffDelayMs(failures: number, options: BackoffOptions = {}): 
   const exponent = Math.max(0, Math.floor(failures) - 1);
   const grown = base === 0 ? 0 : base * Math.pow(factor, exponent);
   const cap = Math.min(max, Number.isNaN(grown) ? max : grown);
-  if (mode === 'none' || cap === 0) return cap;
+  if (mode === 'none') return cap;
+  // Draw a sample even for a zero cap so seeded random sequences advance by
+  // exactly one value per jittered delay, whatever the policy.
   const sample = (options.random ?? Math.random)();
+  if (cap === 0) return 0;
   if (mode === 'equal') return cap / 2 + (sample * cap) / 2;
   return sample * cap;
 }
@@ -609,7 +678,12 @@ export async function retry<T>(
   options: RetryOptions = {},
 ): Promise<T> {
   const requested = options.maxAttempts ?? 3;
-  const maxAttempts = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : 1;
+  const maxAttempts =
+    requested === Infinity
+      ? Infinity
+      : Number.isFinite(requested)
+        ? Math.max(1, Math.floor(requested))
+        : 1;
   const signal = options.signal ?? undefined;
   const honorRetryAfter = options.honorRetryAfter ?? true;
   const maxRetryAfterMs = options.maxRetryAfterMs ?? Infinity;
@@ -626,7 +700,8 @@ export async function retry<T>(
       if (!isRetryable(error)) throw error;
       if (options.retryOn !== undefined && !options.retryOn(error, attempt)) throw error;
       const hint = honorRetryAfter ? retryAfterHintMs(error) : undefined;
-      if (hint !== undefined && hint > maxRetryAfterMs) throw error;
+      // A hint beyond the limit (or an unbounded one) means "not within this call".
+      if (hint !== undefined && (hint > maxRetryAfterMs || !Number.isFinite(hint))) throw error;
       const delayMs = hint ?? backoffDelayMs(attempt, options);
       const event: RetryEvent = {
         name: options.name,

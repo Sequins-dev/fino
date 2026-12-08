@@ -81,7 +81,10 @@ export type JobStatus =
  *
  * Every field is required here; `JobsPushOptions.retry` and
  * `JobsScheduleOptions.retry` accept a `Partial<JobRetryPolicy>` and merge it
- * over the service defaults.
+ * over the service defaults. The merged policy is validated when the job or
+ * schedule is created: `baseMs`, `factor`, and `maxMs` must be finite
+ * non-negative numbers (`RangeError` otherwise) and `jitter` a boolean
+ * (`TypeError`). The schedule itself is `fino:retry`'s `backoffDelayMs`.
  *
  * ```ts no_run
  * import type { JobRetryPolicy } from 'fino:jobs';

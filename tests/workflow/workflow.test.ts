@@ -255,6 +255,45 @@ describe('fino:workflow', () => {
     t.ok(attemptTimes[1]! - attemptTimes[0]! >= 15, 'the first retry actually waited');
     t.ok(attemptTimes[2]! - attemptTimes[1]! >= 35, 'the second retry waited longer');
   });
+  it('passes only known retry fields to the shared retry core', async (t) => {
+    const store = memoryStore();
+    let leaked = 0;
+    const events: RetryEvent[] = [];
+    const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => events.push(event));
+    let calls = 0;
+    try {
+      const wf = workflow({
+        id: 'retry-fields',
+        async run(ctx) {
+          return ctx.step(
+            'flaky',
+            () => {
+              if (++calls < 2) throw new Error('again');
+              return calls;
+            },
+            {
+              retry: {
+                maxAttempts: 2,
+                baseDelayMs: 0,
+                // Not WorkflowRetryOptions fields: must not reach retry().
+                onRetry: () => leaked++,
+                name: 'spoofed',
+                honorRetryAfter: false,
+              } as any,
+            },
+          );
+        },
+      });
+      t.equal((await wf.start(null, { store })).result, 2);
+    } finally {
+      handle.dispose();
+    }
+    t.equal(leaked, 0, 'an unknown onRetry was not passed through');
+    t.deepEqual(
+      events.map((event) => event.name),
+      ['fino:workflow'],
+    );
+  });
   it('cancels a pending retry backoff when the run signal aborts', async (t) => {
     const store = memoryStore();
     const controller = new AbortController();

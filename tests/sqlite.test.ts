@@ -2,6 +2,8 @@ import { describe, it } from 'fino:test/test';
 import { Database, sqliteAvailable, vec, vecDecode } from 'fino:database/sqlite';
 import { DiskFileSystem } from 'fino:file';
 import { env } from 'fino:process';
+import { topic } from 'fino:context/topic';
+import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
 if (!sqliteAvailable) {
   if (process.env['FINO_REQUIRE_SQLITE'] === '1') {
     throw new Error('libsqlite3 not found and FINO_REQUIRE_SQLITE=1');
@@ -458,6 +460,10 @@ describe('fino:database/sqlite — transactions', () => {
       });
       await lockAcquired;
       let timedOutCalls = 0;
+      const busyRetries: RetryEvent[] = [];
+      const busyTopic = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+        if (event.name === 'fino:database/sqlite') busyRetries.push(event);
+      });
       await t.rejects(
         () =>
           right._transaction(
@@ -470,7 +476,13 @@ describe('fino:database/sqlite — transactions', () => {
         /database is locked/,
         'busy acquisition rejects at its deadline',
       );
+      busyTopic.dispose();
       t.equal(timedOutCalls, 0, 'timed-out transaction never invokes its callback');
+      t.ok(busyRetries.length >= 1, 'busy polls go through the shared retry core');
+      t.ok(
+        busyRetries.every((event) => event.delayMs === 10),
+        'busy polls keep their fixed 10ms interval',
+      );
       let contenderCalls = 0;
       const contender = right._transaction(
         'immediate',

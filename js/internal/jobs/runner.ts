@@ -24,7 +24,8 @@
  * `isRetryable()` marker (`NonRetryableError` and its `NonRetryableJobError` /
  * `NonRetryableWorkflowError` subclasses opt out) so tasks can signal "do not
  * retry" without the runner knowing their domain. Durable runs report failures
- * as message strings, so those still match `NonRetryable` in the message.
+ * as plain records; their `name` and `retryable: false` fields carry the
+ * marker, with a `NonRetryable` message match kept for older records.
  *
  * ```ts no_run
  * import { collectTasks, dispatchJob } from 'internal:jobs/runner';
@@ -259,8 +260,12 @@ export async function dispatchJob(
         error: {
           message: handle.error?.message ?? `durable run ended with status ${handle.status}`,
           ...(handle.error?.stack !== undefined ? { stack: handle.error.stack } : {}),
+          // The structured record decides; the message regex covers records
+          // persisted before names and markers were recorded.
           retryable:
-            handle.status !== 'cancelled' && !/NonRetryable/.test(handle.error?.message ?? ''),
+            handle.status !== 'cancelled' &&
+            isRetryable(handle.error ?? {}) &&
+            !/NonRetryable/.test(handle.error?.message ?? ''),
         },
       };
     }
