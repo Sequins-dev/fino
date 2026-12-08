@@ -40,6 +40,7 @@ export {
   MAGIC,
   VERSION_1_0,
   VERSION_1_3,
+  VERSION_1_4,
   GENERATOR,
   GLSL_STD_450,
   Op,

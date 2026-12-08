@@ -14,9 +14,16 @@ import { registerFakeKernels, scaleParams, scaleProgram } from './kernels.ts';
 
 const quick = { waitTimeoutMs: 10_000, waitSliceMs: 5 };
 
-function open(options: FakeOptions = {}): { fake: FakeVulkan; driver: GpuDriver } {
+function open(
+  options: FakeOptions = {},
+  maxPooledStaging?: number,
+): { fake: FakeVulkan; driver: GpuDriver } {
   const fake = new FakeVulkan(options);
-  const opened = tryOpenVulkanDriver({ library: fake.library, ...quick });
+  const opened = tryOpenVulkanDriver({
+    library: fake.library,
+    ...quick,
+    ...(maxPooledStaging === undefined ? {} : { maxPooledStaging }),
+  });
   if (!opened.driver) throw new Error(opened.reason);
   return { fake, driver: opened.driver };
 }
@@ -151,6 +158,26 @@ describe('vulkan driver (stand-in)', () => {
     t.equal(fake.live.buffers, 1 + 4, 'the pool keeps four');
     queue.close();
     t.equal(fake.live.buffers, 1, 'closing the queue frees its staging');
+    await driver.dispose();
+    clean(t, fake);
+  });
+
+  it('stages a transfer above the pooled size in its own buffer, closed after use', async (t) => {
+    const { fake, driver } = open({}, 8192);
+    const queue = driver.createQueue();
+    const buffer = driver.createBuffer(8192 + 64);
+    const data = new Uint8Array(8192 + 64).fill(7);
+    for (let round = 0; round < 2; round++) {
+      const before = created(fake);
+      const [read] = await queue.submit([
+        { kind: 'write', buffer, data },
+        { kind: 'read', buffer, byteLength: data.byteLength },
+      ]);
+      t.deepEqual([...read!], [...data]);
+      t.equal(created(fake), before + 1, `round ${round} staged in a new buffer`);
+      t.equal(fake.live.buffers, 1, 'and closed it rather than pooling it');
+    }
+    queue.close();
     await driver.dispose();
     clean(t, fake);
   });

@@ -21,6 +21,9 @@ export const MAGIC = 0x07230203;
 /** Version word for SPIR-V 1.3 (Vulkan 1.1), the baseline this emitter targets. */
 export const VERSION_1_3 = 0x00010300;
 
+/** Version word for SPIR-V 1.4, which removed the `BufferBlock` decoration. */
+export const VERSION_1_4 = 0x00010400;
+
 /** Version word for SPIR-V 1.0 (Vulkan 1.0). */
 export const VERSION_1_0 = 0x00010000;
 

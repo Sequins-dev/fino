@@ -74,7 +74,7 @@ import { Pointer } from 'fino:ffi';
 import type { NativePointer } from 'fino:ffi';
 import { env } from 'internal:process';
 import { Held } from 'internal:gpu/held';
-import { MAGIC, StorageClass, VERSION_1_3, reflectCompute } from 'internal:spirv';
+import { MAGIC, StorageClass, VERSION_1_3, VERSION_1_4, reflectCompute } from 'internal:spirv';
 import { VkResult, VulkanError, check, vulkanLibrary, type VulkanLibrary } from './loader.ts';
 import {
   Access,
@@ -1356,6 +1356,12 @@ export class VulkanDevice {
       if (set !== 0 || binding >= bindings || !storageBuffer) {
         throw new TypeError(
           `Vulkan program ${entry} declares a resource at set ${set}, binding ${binding} that is not one of its ${bindings} storage buffers in set 0`,
+        );
+      }
+      // SPIR-V 1.4 removed the BufferBlock decoration that marks a Uniform storage buffer.
+      if (storageClass === StorageClass.Uniform && version >= VERSION_1_4) {
+        throw new TypeError(
+          `Vulkan program ${entry} declares a Uniform buffer decorated BufferBlock, which SPIR-V 1.4 and later removed; declare storage buffers in the StorageBuffer class`,
         );
       }
       // Before 1.3, the StorageBuffer class needs an extension a Vulkan 1.0 device may lack.

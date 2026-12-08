@@ -183,8 +183,11 @@ describe('vulkan device features (stand-in)', () => {
 });
 
 /** A SPIR-V 1.0 compute module binding one u32 storage buffer, declared as `form` says. */
-function oneBuffer(form: 'BufferBlock' | 'StorageBuffer' | 'Uniform'): Uint32Array {
-  const m = new SpirvModule({ version: 0x10000 });
+function oneBuffer(
+  form: 'BufferBlock' | 'StorageBuffer' | 'Uniform',
+  version = 0x10000,
+): Uint32Array {
+  const m = new SpirvModule({ version });
   const voidT = m.typeVoid();
   const u32 = m.typeInt(32, false);
   const array = m.typeRuntimeArray(u32);
@@ -207,8 +210,8 @@ function oneBuffer(form: 'BufferBlock' | 'StorageBuffer' | 'Uniform'): Uint32Arr
 }
 
 describe('vulkan storage-buffer forms (stand-in)', () => {
-  const program = (form: Parameters<typeof oneBuffer>[0]) => ({
-    words: oneBuffer(form),
+  const program = (form: Parameters<typeof oneBuffer>[0], version?: number) => ({
+    words: oneBuffer(form, version),
     entry: 'main',
     bindings: 1,
     paramBytes: 0,
@@ -241,6 +244,17 @@ describe('vulkan storage-buffer forms (stand-in)', () => {
       await device.dispose();
       clean(t, fake);
     }
+  });
+
+  it('refuses BufferBlock from SPIR-V 1.4, which removed it', async (t) => {
+    const { fake, device } = open({ apiVersion: makeVersion(1, 2) });
+    t.throws(
+      () => device.compile(program('BufferBlock', 0x10400)),
+      /declares a Uniform buffer decorated BufferBlock, which SPIR-V 1\.4 and later removed/,
+    );
+    (await device.compile(program('BufferBlock', 0x10300))).close();
+    await device.dispose();
+    clean(t, fake);
   });
 
   it('refuses a uniform buffer, which is not a storage buffer', async (t) => {

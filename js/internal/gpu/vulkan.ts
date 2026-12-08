@@ -91,6 +91,20 @@ const POOLED_STAGING = 4;
 /** The smallest staging buffer allocated, so small submissions share a few. */
 const MIN_STAGING = 4096;
 
+/**
+ * The largest staging buffer rounded up to a power of two and pooled, unless
+ * `maxPooledStaging` says otherwise. Larger transfers get an exact-size buffer
+ * that is closed after use: rounding 1.1 GB to 2 GB can exceed a device's
+ * allocation limit, and pooling it would keep that much host memory held.
+ */
+const MAX_POOLED_STAGING = 64 * 2 ** 20;
+
+/** Options for opening a Vulkan driver. */
+export interface VulkanDriverOptions extends Omit<VulkanDeviceOptions, 'accept'> {
+  /** Largest staging buffer, in bytes, rounded up and kept for reuse. */
+  maxPooledStaging?: number;
+}
+
 /** A Vulkan queue, its staging buffers, and what holds back its next submission. */
 interface Queue {
   readonly queue: VulkanQueue;
@@ -263,6 +277,7 @@ export function vulkanRequirements(info: VulkanDeviceInfo): string | null {
 /** The native half of a driver on `device`, which it owns from now on. */
 export function vulkanNative(
   device: VulkanDevice,
+  maxPooledStaging = MAX_POOLED_STAGING,
 ): GpuNative<VulkanBuffer, VulkanPipeline, Queue, Recording> {
   const { limits, features } = device.info;
 
@@ -270,13 +285,18 @@ export function vulkanNative(
   const takeStaging = (queue: Queue, bytes: number): VulkanBuffer => {
     const fit = queue.staging.findIndex((buffer) => buffer.byteLength >= bytes);
     if (fit >= 0) return queue.staging.splice(fit, 1)[0]!;
-    const size = Math.max(MIN_STAGING, 2 ** Math.ceil(Math.log2(bytes)));
+    const size =
+      bytes > maxPooledStaging ? bytes : Math.max(MIN_STAGING, 2 ** Math.ceil(Math.log2(bytes)));
     return device.allocate(size, { memory: 'host' });
   };
 
   /** Keep `buffer` for `queue`'s later submissions, or close it if the pool is full or gone. */
   const returnStaging = (queue: Queue, buffer: VulkanBuffer) => {
-    if (queue.queue.closed || queue.staging.length >= POOLED_STAGING) {
+    if (
+      queue.queue.closed ||
+      queue.staging.length >= POOLED_STAGING ||
+      buffer.byteLength > maxPooledStaging
+    ) {
       buffer.close();
       return;
     }
@@ -390,16 +410,15 @@ export function vulkanNative(
  * loader, driver, or device, or a device that cannot run the kernels.
  */
 export function tryOpenVulkanDriver(
-  options: Omit<VulkanDeviceOptions, 'accept'> = {},
+  options: VulkanDriverOptions = {},
 ): { driver: GpuDriver; reason: null } | { driver: null; reason: string } {
-  const opened = tryOpenDevice({ ...options, accept: vulkanRequirements });
+  const { maxPooledStaging, ...deviceOptions } = options;
+  const opened = tryOpenDevice({ ...deviceOptions, accept: vulkanRequirements });
   if (opened.device === null) return { driver: null, reason: opened.reason };
-  return { driver: createDriver(vulkanNative(opened.device)), reason: null };
+  return { driver: createDriver(vulkanNative(opened.device, maxPooledStaging)), reason: null };
 }
 
 /** A driver on the chosen Vulkan device, or `null` where there is none it can use. */
-export function openVulkanDriver(
-  options: Omit<VulkanDeviceOptions, 'accept'> = {},
-): GpuDriver | null {
+export function openVulkanDriver(options: VulkanDriverOptions = {}): GpuDriver | null {
   return tryOpenVulkanDriver(options).driver;
 }

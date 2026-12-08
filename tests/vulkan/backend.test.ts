@@ -70,6 +70,8 @@ if (probe.driver) {
     it('keeps a multiply and an add as two roundings', async (t) => {
       const gpu = new GpuBackend(driver());
       // a * a rounds away its last bit; a fused multiply-add would keep it.
+      // Only a driver that contracts can fail this: lavapipe, CI's device,
+      // never does, so tests/kernel/spirv.test.ts checks the decorations.
       const a = 1 + 2 ** -12;
       const x = fromValues(gpu, [a, a, 2, 3], [4], 'f32');
       await realize(x);
