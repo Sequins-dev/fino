@@ -49,7 +49,8 @@ export const RECORD_TYPES = {
   NSEC3PARAM: QTYPE_NSEC3PARAM,
 };
 
-const DEFAULT_SERVERS = [
+/** Public resolvers used when `/etc/resolv.conf` names no usable nameserver. */
+export const DEFAULT_SERVERS = [
   {
     ip: '8.8.8.8',
     family: 'ipv4',
