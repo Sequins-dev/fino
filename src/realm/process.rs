@@ -238,9 +238,17 @@ fn spawn_realm_child(exe: &std::path::Path, child_fd: RawFd) -> std::io::Result<
         }
     }
     let result = (|| unsafe {
-        for fd in [0, 1, 2, child_fd] {
-            check(posix_spawn_file_actions_addinherit_np(&mut actions, fd))?;
+        // posix_spawn refuses to inherit a closed descriptor, while the fork
+        // path simply left it closed; skip standard streams the host closed.
+        for fd in [0, 1, 2] {
+            if libc::fcntl(fd, libc::F_GETFD) >= 0 {
+                check(posix_spawn_file_actions_addinherit_np(&mut actions, fd))?;
+            }
         }
+        check(posix_spawn_file_actions_addinherit_np(
+            &mut actions,
+            child_fd,
+        ))?;
         // Match std::process::Command: the child starts with an empty signal
         // mask and default SIGPIPE disposition.
         let mut empty: libc::sigset_t = std::mem::zeroed();

@@ -7,6 +7,7 @@ import { task } from 'fino:task';
 import { sqliteAvailable } from 'fino:database/sqlite';
 import { env, exit } from 'fino:process';
 import * as loop from 'internal:runtime/loop';
+import { JobsStore } from 'internal:jobs/store';
 import { topic } from 'fino:context/topic';
 import { otelRuntimeTopic } from 'fino:opentelemetry';
 
@@ -246,6 +247,42 @@ describe('fino:jobs local mode', () => {
     } finally {
       for (const subscription of subscriptions) subscription.dispose();
     }
+  });
+  it('keeps a cancel or requeue that happened when its announcement cannot read the job', async (t) => {
+    const recovering = task({ name: 'announce-unreadable', run: async () => 'ran' });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [recovering] });
+    const events: Array<Record<string, unknown>> = [];
+    const subscriptions = (['cancel', 'requeue'] as const).map((operation) =>
+      topic<Record<string, unknown>>(otelRuntimeTopic('jobs', 'job', operation)).subscribe(
+        (event) => {
+          events.push({ operation, jobId: event.jobId, status: event.status });
+        },
+      ),
+    );
+    const job = await jobs.push('announce-unreadable', null, { delay: '1h' });
+    const getJob = JobsStore.prototype.getJob;
+    JobsStore.prototype.getJob = () => Promise.reject(new Error('store unavailable'));
+    let cancelled: boolean;
+    let requeued: boolean;
+    try {
+      cancelled = await jobs.cancel(job.id);
+      requeued = await jobs.retry(job.id);
+    } finally {
+      JobsStore.prototype.getJob = getJob;
+      for (const subscription of subscriptions) subscription.dispose();
+    }
+    t.equal(cancelled, true, 'the cancel still reports its change');
+    t.equal(requeued, true, 'the requeue still reports its change');
+    t.deepEqual(
+      events,
+      [
+        { operation: 'cancel', jobId: job.id, status: undefined },
+        { operation: 'requeue', jobId: job.id, status: undefined },
+      ],
+      'both are announced without the unreadable details',
+    );
+    const done = await jobs.wait(job.id, { timeoutMs: 10_000 });
+    t.equal(done.status, 'done', 'the requeued job was woken and ran');
   });
   it('cancels a pending job', async (t) => {
     const never = task({

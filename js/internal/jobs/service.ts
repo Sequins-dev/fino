@@ -531,8 +531,8 @@ export class JobsService {
   async retry(id: string): Promise<boolean> {
     const changed = await this.#store.retry(id);
     if (changed) {
-      await this.#publishStateChange(_topicRequeue, 'requeue', id);
       this.#wake();
+      await this.#publishStateChange(_topicRequeue, 'requeue', id);
     }
     return changed;
   }
@@ -550,7 +550,12 @@ export class JobsService {
     id: string,
   ): Promise<void> {
     if (!channel.hasSubscribers) return;
-    const job = await this.#store.getJob(id);
+    // The change already happened: failing to read its details must not turn
+    // the caller's successful cancel or requeue into a rejection.
+    let job: Awaited<ReturnType<JobsStore['getJob']>> = null;
+    try {
+      job = await this.#store.getJob(id);
+    } catch {}
     channel.publish(
       otelRuntimeEvent('jobs', 'job', operation, {
         jobId: id,
