@@ -213,11 +213,12 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
     const groups: ParamGroup<H>[] = [];
     const seen = new Set<Parameter>();
     for (const init of normalize(params)) {
-      const group = { ...base } as Hyperparameters;
+      const group = {} as Hyperparameters;
+      for (const [name, value] of Object.entries(base)) group[name] = copy(value as Hyperparameter);
       for (const [name, value] of Object.entries(init)) {
         if (name === 'params' || value === undefined) continue;
         this.#checkName(`groups[${groups.length}]`, name);
-        group[name] = value as Hyperparameter;
+        group[name] = copy(value as Hyperparameter);
       }
       const members: Parameter[] = [];
       for (const parameter of init.params) {
@@ -258,7 +259,13 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
     return [...this.#parameters];
   }
 
-  /** Steps this optimizer has taken, counting those a loaded state dictionary records. */
+  /**
+   * Steps this optimizer has taken, counting those a loaded state dictionary
+   * records. Every `step()` that commits counts, including one in which no
+   * parameter had a gradient, so a schedule indexed by it follows the
+   * training loop rather than which parameters happened to be updated.
+   * Per-parameter update counts are in {@link stateDict}.
+   */
   get steps(): number {
     return this.#steps;
   }
@@ -287,7 +294,20 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
    */
   step(options: StepOptions = {}): Promise<void> {
     this.#check();
-    const also = [...(options.with ?? [])];
+    if (options === null || typeof options !== 'object') {
+      throw new TypeError(`step takes an options object, not ${describeValue(options)}`);
+    }
+    const given: unknown = options.with ?? [];
+    if (
+      given === null ||
+      typeof given !== 'object' ||
+      typeof (given as Partial<Iterable<unknown>>)[Symbol.iterator] !== 'function'
+    ) {
+      throw new TypeError(
+        `step({ with }) takes an iterable of tensors, not ${describeValue(given)}`,
+      );
+    }
+    const also = [...(given as Iterable<Tensor>)];
     for (const tensor of also) {
       if (!(tensor instanceof Tensor)) {
         throw new TypeError(`step({ with }) takes tensors, not ${describeValue(tensor)}`);
@@ -371,9 +391,11 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
    * The buffers are then realized together, and the promise rejects if that
    * fails or this optimizer steps, loads, or is disposed while it runs.
    * Whether it throws or rejects, nothing has changed. Once it resolves, the
-   * groups hold the loaded hyperparameters, a parameter missing from `state`
-   * starts afresh, and each buffer shares its source's storage, so the caller
-   * may dispose what it passed. Nothing is cast or moved.
+   * groups hold the loaded hyperparameters, and a parameter missing from
+   * `state`, or whose entry has none of the buffers its rule keeps, starts
+   * afresh: its next update is its first, with no buffers and a step count of
+   * 1. Each loaded buffer shares its source's storage, so the caller may
+   * dispose what it passed. Nothing is cast or moved.
    */
   loadStateDict(state: OptimizerStateDict<H>): Promise<void> {
     this.#check();
@@ -446,9 +468,15 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
 
   /**
    * Compose `parameter`'s next value and state from its current `value`, its
-   * gradient `grad`, the buffers the previous update kept (`null` before the
-   * first), the 1-based number of this update `step`, and its group's
-   * hyperparameters `group`.
+   * gradient `grad`, the buffers the previous update kept, the 1-based
+   * number of this update `step`, and its group's hyperparameters `group`.
+   *
+   * `state` holds exactly {@link stateNames} of `group`, or is `null`: before
+   * the parameter's first update, and whenever the kept state lacks any of
+   * those buffers (a load that left them out, or a hyperparameter change that
+   * needs one not kept yet). A `null` state also restarts `step` at 1, so a
+   * rule never sees a partial set of buffers or a step count they do not
+   * match.
    *
    * It runs inside `noGrad` and a `tidy`, so it composes freely: the base
    * keeps what it returns and disposes the rest. It must not dispose `value`,
@@ -481,11 +509,18 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
 
   #compose(parameter: Parameter, grad: Tensor, group: ParamGroup<H>): Pending {
     const before = parameter.value;
-    const previous = this.#state.get(parameter) ?? null;
-    const step = (previous?.step ?? 0) + 1;
     const hyper = this.#hyperparameters(group);
-    const { value, buffers } = this.update(before, grad, previous?.buffers ?? null, step, hyper);
     const names = this.stateNames(hyper);
+    // A rule sees all of the buffers it keeps or none: state that lacks any
+    // (none kept yet, or a load that left them out) starts the rule afresh,
+    // step count included, so a bias correction never pairs a late step with
+    // fresh moments.
+    const stored = this.#state.get(parameter);
+    const covered = stored !== undefined && names.every((name) => name in stored.buffers);
+    const previous: Record<string, Tensor> | null = covered ? {} : null;
+    if (previous) for (const name of names) previous[name] = stored!.buffers[name]!;
+    const step = (covered ? stored!.step : 0) + 1;
+    const { value, buffers } = this.update(before, grad, previous, step, hyper);
     // Own everything before checking, so a refused update releases what it
     // made and never what it returned (which may be the value or gradient).
     const kept: Record<string, Tensor> = {};
@@ -575,7 +610,9 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
     this.#generation++;
     this.#steps = steps;
     this.#groups.forEach((group, g) => {
-      Object.assign(group, structuredClone(groups[g]));
+      for (const [name, value] of Object.entries(groups[g]!)) {
+        (group as unknown as Hyperparameters)[name] = copy(value);
+      }
     });
     for (const parameter of this.#parameters) {
       const entry = views.get(parameter);
@@ -813,4 +850,9 @@ function describeValue(value: unknown): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (value === null) return 'null';
   return typeof value;
+}
+
+/** A group's own copy of a hyperparameter, so no array is shared or mutated in place. */
+function copy(value: Hyperparameter): Hyperparameter {
+  return Array.isArray(value) ? (Object.freeze([...value]) as unknown as Hyperparameter) : value;
 }

@@ -1017,13 +1017,18 @@ The shortest path to training a transformer on the CPU is Track 0, B1–B6,
   buffers as borrowed tensors. `loadStateDict` checks it all synchronously
   and throws nn's `StateDictError`, then realizes and swaps as nn does.
   Buffers must be all or none of what the update rule keeps, so a parameter
-  that stepped before momentum was switched on still round trips.
+  that stepped before momentum was switched on still round trips. A rule
+  never sees a partial set: when the kept state lacks any buffer it needs,
+  its next update is passed no state and restarts the step count at 1, so
+  Adam's bias correction never pairs a late step with fresh moments.
 - **`clipGradNorm` never scales by a non-finite norm.** PyTorch multiplies
   by `maxNorm / norm` regardless, which turns every gradient into NaN or
   zero. Here a NaN or infinite norm leaves the gradients alone and is
   returned (or rejected with `errorIfNonfinite`), so the loop can skip the
-  step. Squares of `f16` and `bf16` gradients are summed in `f32`, and
-  partial sums per device are added on the host.
+  step. Each gradient is reduced on its device to its largest magnitude and
+  the sum of squares of itself divided by that, so no square overflows its
+  dtype (`f16` and `bf16` widen to `f32`), and the host combines them in
+  `f64`. A gradient reached through two holders counts once.
 - **`Linear` stores its weight as `[out, in]`**, as PyTorch does, so a
   checkpoint's layout carries over; the forward pass multiplies by a
   transposed view.

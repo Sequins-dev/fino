@@ -514,3 +514,66 @@ describe('fino:tensor/optim atomicity and concurrency', () => {
     for (const p of ps) p.dispose();
   });
 });
+
+describe('fino:tensor/optim partial state and failed with tensors', () => {
+  for (const [name, make] of [
+    ['Adam', (p: Parameter) => new Adam([p], { lr: 0.05 })],
+    ['AdamW', (p: Parameter) => new AdamW([p], { lr: 0.05, weightDecay: 0.1 })],
+  ] as const) {
+    it(`${name}: starts afresh from a checkpoint without buffers`, async (t) => {
+      using p = new Parameter(tensor(INITIAL[0]!, { dtype: 'f32' }));
+      using optimizer = make(p);
+      for (let i = 0; i < 3; i++) {
+        p.grad = tensor(GRADS[i]!, { dtype: 'f32' });
+        await optimizer.step();
+      }
+      const saved = optimizer.stateDict();
+      await optimizer.loadStateDict({ ...saved, state: { 0: { step: 3, buffers: {} } } });
+      const before = await values(p.value);
+
+      // The same update a fresh optimizer takes from the same value.
+      using q = new Parameter(tensor(before, { dtype: 'f32' }));
+      using fresh = make(q);
+      p.grad = tensor(GRADS[3]!, { dtype: 'f32' });
+      q.grad = tensor(GRADS[3]!, { dtype: 'f32' });
+      await optimizer.step();
+      await fresh.step();
+      t.deepEqual(await values(p.value), await values(q.value), `${optimizer.constructor.name}`);
+      t.equal(optimizer.stateDict().state[0]!.step, 1, 'the step count restarted');
+      t.deepEqual(Object.keys(optimizer.stateDict().state[0]!.buffers), ['expAvg', 'expAvgSq']);
+
+      // And it keeps stepping afterwards.
+      p.grad = tensor(GRADS[4]!, { dtype: 'f32' });
+      await optimizer.step();
+      t.equal(optimizer.stateDict().state[0]!.step, 2);
+    });
+  }
+
+  it('changes nothing when a with tensor fails to realize', async (t) => {
+    const ps = params();
+    using optimizer = new Adam(ps, { lr: 0.1 });
+    grads(ps, 0);
+    await optimizer.step();
+    const before = await snapshot(ps);
+    const state = await stateValues(optimizer.stateDict());
+    const values0 = ps.map((p) => p.value);
+    const operand = tensor([1, 2], { dtype: 'f32' });
+    await realize(operand);
+    const broken = operand.mul(2);
+    operand.dispose(); // what the with tensor was composed from is gone
+    grads(ps, 1);
+    await t.rejects(() => optimizer.step({ with: [broken] }), /disposed after it was realized/);
+    t.deepEqual(await snapshot(ps), before);
+    t.deepEqual(
+      ps.map((p) => p.value),
+      values0,
+    );
+    t.deepEqual(await stateValues(optimizer.stateDict()), state);
+    t.equal(optimizer.steps, 1);
+    t.ok(
+      ps.every((p) => p.grad !== null),
+      'the gradients were not consumed',
+    );
+    for (const p of ps) p.dispose();
+  });
+});

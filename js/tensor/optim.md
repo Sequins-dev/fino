@@ -54,6 +54,8 @@ Things to know about a step:
   none. To clear gradients without stepping, call `optimizer.zeroGrad()`.
 - **A parameter without a gradient is skipped**, and its state does not
   advance: Adam's bias correction counts each parameter's own steps.
+  `optimizer.steps` still counts every committed `step()`, even one in which
+  no parameter had a gradient, so a schedule indexed by it follows the loop.
 - **Programmer errors throw from the call.** A disposed parameter or
   optimizer, or a hyperparameter out of range, throws before anything is
   composed.
@@ -142,6 +144,10 @@ if (!Number.isFinite(norm)) {
 
 - Reading the norm is a synchronisation point: the gradients are realized
   and the norm is read back before anything is scaled.
+- A gradient named twice, such as by a parameter and its `value`, counts
+  once.
+- Each gradient is divided by its largest magnitude before it is squared, so
+  the norm is infinite only when a gradient is, even in `f32` or `f16`.
 - Parameters without gradients are skipped. When none has one, the norm is
   0.
 - `f16` and `bf16` gradients are squared and summed in `f32`, so the norm
@@ -184,8 +190,10 @@ way as `Module.loadStateDict`:
    If anything failed, or the optimizer stepped or loaded meanwhile, the
    promise rejects and nothing has changed.
 
-A parameter missing from the loaded state starts afresh, as if it had never
-been updated. Nothing is cast or moved, so a checkpoint for another device is
+A parameter missing from the loaded state, or whose entry leaves out the
+buffers its update rule keeps, starts afresh: its next update is its first,
+with zeroed moments and a step count of 1, so bias correction stays
+consistent. Nothing is cast or moved, so a checkpoint for another device is
 recreated there with `fromBytes` first.
 
 ## Memory

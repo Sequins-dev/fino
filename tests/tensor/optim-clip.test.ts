@@ -126,7 +126,7 @@ describe('fino:tensor/optim clipGradNorm', () => {
     t.throws(() => clipGradNorm([a], -1), /maxNorm must be a number of at least 0, not -1/);
     t.throws(() => clipGradNorm([a], Number.NaN), /not NaN/);
     t.throws(() => clipGradNorm([a], '1' as never), /maxNorm must be/);
-    t.throws(() => clipGradNorm([5 as never], 1), /takes parameters or tensors, not number/);
+    t.throws(() => clipGradNorm([5 as never], 1), /takes parameters or tensors, not 5/);
     const gone = param([0], [1]);
     gone.dispose();
     t.throws(() => clipGradNorm([a, gone], 1), /was disposed/);
@@ -201,5 +201,66 @@ describe('fino:tensor/optim schedules', () => {
     t.throws(() => schedule(-1), /a step index is a whole number of at least 0, not -1/);
     t.throws(() => schedule(0.5), /not 0\.5/);
     t.throws(() => warmup(2, 1)(Number.NaN), /not NaN/);
+  });
+});
+
+describe('fino:tensor/optim clipGradNorm review fixes', () => {
+  it('throws synchronously when parameters is not iterable', (t) => {
+    t.throws(
+      () => clipGradNorm(undefined as never, 1),
+      /iterable of parameters or tensors, not undefined/,
+    );
+    t.throws(() => clipGradNorm(null as never, 1), /iterable of parameters or tensors, not null/);
+    t.throws(() => clipGradNorm(5 as never, 1), /iterable of parameters or tensors, not 5/);
+  });
+
+  it('measures and scales a gradient named by two holders once', async (t) => {
+    using a = param([0, 0], [3, 4]);
+    t.ok(near(await clipGradNorm([a, a.value], 1), 5), 'a parameter and its value count once');
+    const got = await values(a.grad!);
+    t.ok(near(got[0]!, 3 / (5 + 1e-6)) && near(got[1]!, 4 / (5 + 1e-6)), `scaled once: ${got}`);
+    t.ok(near(await clipGradNorm([a, a, a.value], 10), 1, 1e-5));
+  });
+
+  it('measures f32 gradients whose squares overflow f32 without overflowing', async (t) => {
+    using a = param([0, 0], [3e20, 4e20]);
+    using b = param([0], [1]);
+    const norm = await clipGradNorm([a, b], 1);
+    t.ok(Number.isFinite(norm) && near(norm, 5e20, 1e-6), `norm ${norm}`);
+    const got = await values(a.grad!);
+    t.ok(near(got[0]!, 0.6, 1e-5) && near(got[1]!, 0.8, 1e-5), `clipped: ${got}`);
+    // The largest magnitude itself overflowing is still infinite.
+    using c = param([0], [Infinity]);
+    t.equal(await clipGradNorm([b, c], 1), Infinity);
+  });
+
+  it('changes nothing when a gradient is replaced while the scaled ones realize', async (t) => {
+    class Swapping extends Parameter {
+      reads = 0;
+      replacement: Tensor | null = null;
+      override get grad(): Tensor | null {
+        // Read 1 collects, read 2 checks after measuring, read 3 checks after scaling.
+        if (++this.reads === 3) super.grad = this.replacement;
+        return super.grad;
+      }
+      override set grad(value: Tensor | null) {
+        super.grad = value;
+      }
+    }
+    using a = param([0, 0], [30, 40]);
+    using b = new Swapping(tensor([0], { dtype: 'f32' }));
+    b.grad = tensor([1], { dtype: 'f32' });
+    b.reads = 0;
+    const replacement = tensor([7], { dtype: 'f32' });
+    b.replacement = replacement;
+    const aGrad = a.grad;
+    await t.rejects(
+      () => clipGradNorm([a, b], 1),
+      /a gradient was replaced while it was clipped; nothing was clipped/,
+    );
+    t.equal(b.reads, 3, 'the replacement landed in the scaling phase');
+    t.equal(a.grad, aGrad, 'a keeps its unclipped gradient');
+    t.deepEqual(await values(a.grad!), [30, 40]);
+    t.equal(b.grad, replacement);
   });
 });

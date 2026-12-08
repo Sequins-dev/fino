@@ -561,3 +561,48 @@ describe('fino:tensor/optim convergence', () => {
     );
   });
 });
+
+describe('fino:tensor/optim review fixes', () => {
+  it('throws clear errors for bad step options', (t) => {
+    using p = param();
+    using optimizer = new SGD([p], { lr: 0.1 });
+    t.throws(() => optimizer.step(null as never), /step takes an options object, not null/);
+    t.throws(() => optimizer.step(5 as never), /step takes an options object, not 5/);
+    t.throws(
+      () => optimizer.step({ with: 5 as never }),
+      /step\(\{ with \}\) takes an iterable of tensors, not 5/,
+    );
+    t.equal(optimizer.steps, 0);
+  });
+
+  it('gives every group its own frozen copy of array hyperparameters', async (t) => {
+    using a = param();
+    using b = param();
+    const betas: [number, number] = [0.8, 0.9];
+    using optimizer = new Adam([{ params: [a] }, { params: [b] }], { betas });
+    const [first, second] = optimizer.groups;
+    t.notEqual(first!.betas, second!.betas, 'groups do not share one array');
+    t.notEqual(first!.betas, betas, "nor the caller's");
+    betas[0] = 0.1;
+    t.deepEqual(first!.betas, [0.8, 0.9], 'changing the options changes no group');
+    t.throws(() => {
+      (first!.betas as unknown as number[])[0] = 0.5;
+    }, TypeError);
+    first!.betas = [0.5, 0.5];
+    t.deepEqual(second!.betas, [0.8, 0.9], 'assigning one group leaves the other');
+    const state = optimizer.stateDict();
+    await optimizer.loadStateDict(state);
+    t.notEqual(optimizer.groups[0]!.betas, state.groups[0]!.betas, 'a load copies too');
+    t.ok(Object.isFrozen(optimizer.groups[0]!.betas));
+  });
+
+  it('counts a step in which no parameter had a gradient', async (t) => {
+    using p = param();
+    using optimizer = new Adam([p], { lr: 0.1 });
+    await optimizer.step();
+    await optimizer.step();
+    t.equal(optimizer.steps, 2, 'steps follows the loop');
+    t.deepEqual(optimizer.stateDict().state, {}, 'but no parameter was updated');
+    t.deepEqual(await values(p.value), INITIAL);
+  });
+});
