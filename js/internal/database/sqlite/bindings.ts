@@ -22,25 +22,8 @@
  * @internal
  */
 import { dlopen, Pointer } from 'fino:ffi';
-import { env, os } from 'internal:process';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 export { Pointer };
-const _IS_DARWIN = os === 'darwin';
-const _OVERRIDE = env.FINO_SQLITE_LIBRARY;
-const _PLATFORM_CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib',
-      '/usr/local/opt/sqlite/lib/libsqlite3.dylib',
-      '/opt/local/lib/libsqlite3.dylib',
-      '/usr/lib/libsqlite3.dylib',
-    ]
-  : [
-      'libsqlite3.so.0',
-      '/usr/lib/x86_64-linux-gnu/libsqlite3.so.0',
-      '/usr/lib/aarch64-linux-gnu/libsqlite3.so.0',
-      '/usr/lib/libsqlite3.so.0',
-      '/usr/local/lib/libsqlite3.so',
-    ];
-const _CANDIDATES = _OVERRIDE ? [_OVERRIDE, ..._PLATFORM_CANDIDATES] : _PLATFORM_CANDIDATES;
 const _SYMBOLS = {
   sqlite3_open_v2: {
     parameters: ['buffer', 'pointer', 'i32', 'pointer'],
@@ -191,15 +174,9 @@ const _SYMBOLS = {
     result: 'i32',
   },
 };
-let _lib: ReturnType<typeof dlopen> | null = null;
-let _libPath: string | null = null;
-for (const path of _CANDIDATES) {
-  try {
-    _lib = dlopen(path, _SYMBOLS);
-    _libPath = path;
-    break;
-  } catch {}
-}
+const _opened = openFirst(libraryCandidates('sqlite3'), _SYMBOLS);
+const _lib: ReturnType<typeof dlopen> | null = _opened?.value ?? null;
+const _libPath: string | null = _opened?.candidate ?? null;
 /**
  * The candidate path `libsqlite3` was loaded from, or `null` when none
  * loaded. A bare library name (resolved by the dynamic loader's search path)

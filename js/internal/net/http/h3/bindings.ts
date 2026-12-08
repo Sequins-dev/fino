@@ -50,7 +50,7 @@
  * @internal
  */
 import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
-import { os } from 'internal:process';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import {
   TextEncoder as _TextEncoder,
   TextDecoder as _TextDecoder,
@@ -66,24 +66,6 @@ import {
  * tooling and the H3 layout constants from a single specifier.
  */
 export { Pointer, FfiCallback };
-const _IS_DARWIN = os === 'darwin';
-const _CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/libnghttp3/lib/libnghttp3.dylib',
-      '/opt/homebrew/lib/libnghttp3.dylib',
-      '/usr/local/lib/libnghttp3.dylib',
-      '/opt/local/lib/libnghttp3.dylib',
-    ]
-  : [
-      null,
-      'libnghttp3.so.9',
-      'libnghttp3.so',
-      '/usr/lib64/libnghttp3.so.9',
-      '/usr/lib/x86_64-linux-gnu/libnghttp3.so',
-      '/usr/lib/aarch64-linux-gnu/libnghttp3.so',
-      '/usr/lib/libnghttp3.so',
-      '/usr/local/lib/libnghttp3.so',
-    ];
 const _SYMBOLS = {
   nghttp3_strerror: {
     parameters: ['i32'],
@@ -170,13 +152,8 @@ const _SYMBOLS = {
     result: 'void',
   },
 };
-let _lib: ReturnType<typeof dlopen> | null = null;
-for (const path of _CANDIDATES) {
-  try {
-    _lib = dlopen(path, _SYMBOLS);
-    break;
-  } catch {}
-}
+const _lib: ReturnType<typeof dlopen> | null =
+  openFirst(libraryCandidates('nghttp3'), _SYMBOLS)?.value ?? null;
 /**
  * Whether libnghttp3 was found and loaded on this host.
  *

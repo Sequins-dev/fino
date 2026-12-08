@@ -127,6 +127,7 @@
  */
 import { Pointer } from 'fino:ffi';
 import { lib as socketLib, networkInterfaces as nativeNetworkInterfaces } from 'internal:io/socket';
+import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
 import * as loop from '../internal/runtime/loop.ts';
@@ -400,10 +401,9 @@ export interface NetworkInterface {
 }
 const isDarwin = os === 'darwin';
 const isLinux = os === 'linux';
-const errnoFn = isDarwin ? '__error' : '__errno_location';
 const lib = socketLib;
 function getErrno(): number {
-  return Pointer.readI32(lib.symbols[errnoFn]!() as ArrayBuffer, 0);
+  return readErrno(lib);
 }
 // Native datagram ancillary-data layouts on supported 64-bit platforms.
 const IOVEC_SIZE = 16;

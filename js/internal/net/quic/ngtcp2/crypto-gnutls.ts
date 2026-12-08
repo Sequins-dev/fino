@@ -3,7 +3,8 @@
  *
  * QUIC needs a TLS 1.3 stack wired into ngtcp2's cryptographic callbacks. This
  * module is the GnuTLS backend for that coupling: it dlopens
- * `libngtcp2_crypto_gnutls`, `libgnutls`, and libc (for `free`), then exposes
+ * `libngtcp2_crypto_gnutls` and `libgnutls` (freeing their buffers through
+ * `internal:runtime/libc`), then exposes
  * the narrow set of credential and session operations the generic QUIC crypto
  * adapter (`internal:net/quic/ngtcp2/crypto`) needs. It is the fallback backend,
  * selected when the preferred OpenSSL backend (`crypto-ossl`) is absent — on
@@ -50,8 +51,9 @@
  *
  * @internal
  */
-import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
-import { os } from 'internal:process';
+import { FfiCallback, Pointer, type dlopen, type NativeSymbolMap } from 'fino:ffi';
+import { libraryCandidates, openFirst, type LibraryCandidate } from 'internal:ffi/library';
+import { freeNative } from 'internal:runtime/libc';
 /**
  * Re-export of the FFI `Pointer` helper for reading and writing native memory.
  *
@@ -59,40 +61,6 @@ import { os } from 'internal:process';
  * `GnutlsSession` reach for it without importing `fino:ffi` separately.
  */
 export { Pointer };
-const _IS_DARWIN = os === 'darwin';
-const _CRYPTO_CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/libngtcp2/lib/libngtcp2_crypto_gnutls.dylib',
-      '/opt/homebrew/lib/libngtcp2_crypto_gnutls.dylib',
-      '/usr/local/opt/libngtcp2/lib/libngtcp2_crypto_gnutls.dylib',
-      '/usr/local/lib/libngtcp2_crypto_gnutls.dylib',
-      '/opt/local/lib/libngtcp2_crypto_gnutls.dylib',
-    ]
-  : [
-      'libngtcp2_crypto_gnutls.so.8',
-      'libngtcp2_crypto_gnutls.so.2',
-      'libngtcp2_crypto_gnutls.so',
-      '/usr/lib/x86_64-linux-gnu/libngtcp2_crypto_gnutls.so.8',
-      '/usr/lib/aarch64-linux-gnu/libngtcp2_crypto_gnutls.so.8',
-      '/usr/lib/x86_64-linux-gnu/libngtcp2_crypto_gnutls.so.2',
-      '/usr/lib/aarch64-linux-gnu/libngtcp2_crypto_gnutls.so.2',
-      '/usr/local/lib/libngtcp2_crypto_gnutls.so',
-    ];
-const _GNUTLS_CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/gnutls/lib/libgnutls.dylib',
-      '/opt/homebrew/lib/libgnutls.dylib',
-      '/usr/local/opt/gnutls/lib/libgnutls.dylib',
-      '/usr/local/lib/libgnutls.dylib',
-      '/opt/local/lib/libgnutls.dylib',
-    ]
-  : [
-      'libgnutls.so.30',
-      'libgnutls.so',
-      '/usr/lib/x86_64-linux-gnu/libgnutls.so.30',
-      '/usr/lib/aarch64-linux-gnu/libgnutls.so.30',
-      '/usr/local/lib/libgnutls.so',
-    ];
 const _CRYPTO_SYMBOLS = {
   ngtcp2_crypto_gnutls_configure_client_session: {
     parameters: ['pointer'],
@@ -373,43 +341,25 @@ const _GNUTLS_SYMBOLS = {
     result: 'i32',
   },
 };
-const _LIBC_SYMBOLS = {
-  free: {
-    parameters: ['pointer'],
-    result: 'void',
-  },
-};
-function tryOpen<
-  T extends Record<
-    string,
-    {
-      parameters: string[];
-      result: string;
-    }
-  >,
->(paths: string[], symbols: T): ReturnType<typeof dlopen<T>> | null {
-  for (const path of paths) {
-    try {
-      return dlopen(path, symbols);
-    } catch {}
-  }
-  return null;
+// The symbol tables are declared loosely; keep their inferred shapes.
+function tryOpen<T extends Record<string, { parameters: string[]; result: string }>>(
+  candidates: LibraryCandidate[],
+  symbols: T,
+): ReturnType<typeof dlopen<T>> | null {
+  const opened = openFirst(candidates, symbols as unknown as NativeSymbolMap);
+  return (opened?.value ?? null) as ReturnType<typeof dlopen<T>> | null;
 }
-const _crypto = tryOpen(_CRYPTO_CANDIDATES, _CRYPTO_SYMBOLS);
-const _gnutls = tryOpen(_GNUTLS_CANDIDATES, _GNUTLS_SYMBOLS);
-const _libc = tryOpen(
-  _IS_DARWIN ? ['/usr/lib/libSystem.B.dylib'] : ['libc.so.6', 'libc.so'],
-  _LIBC_SYMBOLS,
-);
+const _crypto = tryOpen(libraryCandidates('ngtcp2_crypto_gnutls'), _CRYPTO_SYMBOLS);
+const _gnutls = tryOpen(libraryCandidates('gnutls'), _GNUTLS_SYMBOLS);
 /**
  * Whether the GnuTLS QUIC backend can be used in this process.
  *
- * True only when all three shared libraries — `libngtcp2_crypto_gnutls`,
- * `libgnutls`, and libc — were found and loaded at import time. When false,
+ * True only when both shared libraries — `libngtcp2_crypto_gnutls` and
+ * `libgnutls` — were found and loaded at import time. When false,
  * every factory in this module will throw, so callers (notably the `crypto`
  * adapter) should gate on this and fall back to the OpenSSL backend.
  */
-export const cryptoGnutlsAvailable = _crypto !== null && _gnutls !== null && _libc !== null;
+export const cryptoGnutlsAvailable = _crypto !== null && _gnutls !== null;
 /**
  * The backend tag `'gnutls'` when this backend is available, otherwise `null`.
  *
@@ -604,7 +554,7 @@ function freeGnutlsTicketKey(key: ArrayBuffer): void {
   const size = new DataView(key).getUint32(GNUTLS_DATUM_SIZE_OFFSET, true);
   if (data === null || size === 0) return;
   gnutlsSym!.gnutls_memset(data, 0, size);
-  _libc!.symbols.free(data);
+  freeNative(data);
 }
 function enableServerSessionTickets(session: ArrayBuffer, key: ArrayBuffer | null): void {
   if (key === null) return;
@@ -626,8 +576,8 @@ function priorityString(cipherSuites: readonly string[] | null): string {
 /**
  * Asserts that the GnuTLS QUIC backend loaded, throwing a specific error otherwise.
  *
- * Throws `Error` naming the first missing library — `libngtcp2_crypto_gnutls`,
- * `libgnutls`, or libc — so a misconfigured host produces an actionable message
+ * Throws `Error` naming the first missing library — `libngtcp2_crypto_gnutls`
+ * or `libgnutls` — so a misconfigured host produces an actionable message
  * instead of a null-dereference later. Use it as a guard before reaching for
  * `sym`, `ptr`, or `gnutlsSym` directly; the higher-level factories call it for
  * you.
@@ -642,7 +592,6 @@ function priorityString(cipherSuites: readonly string[] | null): string {
 export function requireCryptoGnutls(): void {
   if (_crypto === null) throw new Error('libngtcp2_crypto_gnutls not found');
   if (_gnutls === null) throw new Error('libgnutls not found');
-  if (_libc === null) throw new Error('libc not found');
 }
 /**
  * Performs one-time global GnuTLS initialization for this process.
@@ -1210,7 +1159,7 @@ export function exportGnutlsSession(session: GnutlsSession): Uint8Array | null {
   try {
     return Pointer.copyFrom(data, len) as Uint8Array;
   } finally {
-    _libc!.symbols.free(data);
+    freeNative(data);
   }
 }
 /**

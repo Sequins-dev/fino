@@ -37,24 +37,9 @@
  *
  * @internal
  */
-import { dlopen, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
-import { os } from 'internal:process';
+import { type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
-const isDarwin = os === 'darwin';
-function tryOpen<TSymbols extends NativeSymbolMap>(
-  paths: string[],
-  symbols: TSymbols,
-): DynamicLibrary<TSymbols> | null {
-  for (const p of paths) {
-    try {
-      return dlopen(p, symbols);
-    } catch (_) {}
-  }
-  return null;
-}
-const snappyPaths = isDarwin
-  ? ['/opt/homebrew/lib/libsnappy.dylib', '/usr/local/lib/libsnappy.dylib', 'libsnappy.dylib']
-  : ['libsnappy.so.1', 'libsnappy.so'];
 const snappySymbols = {
   snappy_compress: {
     parameters: ['buffer', 'usize', 'buffer', 'buffer'],
@@ -74,7 +59,7 @@ const snappySymbols = {
   },
 } satisfies NativeSymbolMap;
 type SnappyLibrary = DynamicLibrary<typeof snappySymbols>;
-const snappy = tryOpen(snappyPaths, snappySymbols);
+const snappy = openFirst(libraryCandidates('snappy'), snappySymbols)?.value ?? null;
 /**
  * Whether `libsnappy` was loaded. Snappy helpers throw when this is false.
  *

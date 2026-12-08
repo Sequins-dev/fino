@@ -266,6 +266,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:globals/global", "globals/global"),
     source_builtin!("internal:ui/web/client", "internal/ui/web/client"),
+    // internal: native library search
+    source_builtin!("internal:ffi/library", "internal/ffi/library"),
     // internal: compression
     source_builtin!("internal:compress/common", "internal/compress/common"),
     source_builtin!("internal:compress/zlib", "internal/compress/zlib"),
@@ -357,6 +359,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:runtime/loop", "internal/runtime/loop"),
     source_builtin!("internal:io/platform", "internal/io/platform"),
+    source_builtin!("internal:io/clock", "internal/io/clock"),
+    source_builtin!("internal:io/pty", "internal/io/pty"),
     source_builtin!("internal:io/file", "internal/io/file"),
     source_builtin!("internal:io/watch", "internal/io/watch"),
     source_builtin!("internal:io/stream", "internal/io/stream"),

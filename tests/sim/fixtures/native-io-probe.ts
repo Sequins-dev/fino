@@ -3,6 +3,7 @@ import { DiskFileSystem } from 'fino:file';
 import { Socket, networkInterfaces } from 'fino:net/socket';
 import { argv, cwd, env, execPath, pid, Process } from 'fino:process';
 import { isatty } from 'fino:tty';
+import { openPty } from 'fino:test/pty';
 
 async function attempt(operation: () => unknown): Promise<string> {
   try {
@@ -23,5 +24,6 @@ export default async function () {
     ),
     interfaces: await attempt(() => networkInterfaces()),
     process: await attempt(() => new Process('/bin/echo', ['escaped']).wait()),
+    pty: await attempt(async () => (await openPty('/bin/echo', ['escaped'])).close()),
   };
 }

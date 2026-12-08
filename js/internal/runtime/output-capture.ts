@@ -16,10 +16,10 @@
  */
 import { dlopen } from 'fino:ffi';
 import { os } from 'internal:process';
+import { LIBC } from 'internal:io/platform';
 import { FdReader } from '../stream.ts';
 import { writeLine } from './libc.ts';
 
-const LIBC = os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6';
 const F_GETFL = 3;
 const F_SETFL = 4;
 const F_SETFD = 2;

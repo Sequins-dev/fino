@@ -25,17 +25,13 @@
  *
  * @internal
  */
-import { dlopen } from 'fino:ffi';
 import type { NativeSymbolMap } from 'fino:ffi';
-import { env } from 'internal:process';
-
-/** Where a loader may be installed when `FINO_VULKAN_LIBRARY` is unset. */
-const CANDIDATES: readonly string[] = [
-  'libvulkan.so.1',
-  'libvulkan.1.dylib',
-  '/usr/local/lib/libvulkan.1.dylib',
-  '/opt/homebrew/lib/libvulkan.1.dylib',
-];
+import {
+  describeFailures,
+  libraryCandidates,
+  openFirst,
+  type LoadFailure,
+} from 'internal:ffi/library';
 
 /** `VkResult` codes the layer acts on. */
 export const VkResult = {
@@ -232,17 +228,13 @@ export interface VulkanLibrary {
 let opened: { library: VulkanLibrary } | { reason: string } | undefined;
 
 function open(): { library: VulkanLibrary } | { reason: string } {
-  const override = env.FINO_VULKAN_LIBRARY;
-  const paths = override ? [override] : CANDIDATES;
-  const failures: string[] = [];
-  for (const path of paths) {
-    try {
-      return { library: dlopen(path, SYMBOLS) as VulkanLibrary };
-    } catch (error) {
-      failures.push(`${path}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  return { reason: `no Vulkan loader could be opened (${failures.join('; ')})` };
+  // FINO_VULKAN_LIBRARY, when set, replaces the registry's candidates.
+  const failures: LoadFailure[] = [];
+  const opened = openFirst(libraryCandidates('vulkan'), SYMBOLS, (failure) =>
+    failures.push(failure),
+  );
+  if (opened !== null) return { library: opened.value as VulkanLibrary };
+  return { reason: `no Vulkan loader could be opened (${describeFailures(failures)})` };
 }
 
 /**

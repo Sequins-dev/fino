@@ -69,10 +69,10 @@
  */
 import { Pointer } from 'fino:ffi';
 import { lib as streamLib } from 'internal:io/stream';
+import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 import { Stat } from 'internal:file/stat';
 import * as loop from 'internal:runtime/loop';
-const errnoFn = os === 'darwin' ? '__error' : '__errno_location';
 const EAGAIN = os === 'darwin' ? 35 : 11;
 const lib = streamLib;
 // iovec layout on 64-bit: { void *iov_base (8 bytes), size_t iov_len (8 bytes) }
@@ -81,7 +81,7 @@ const MAX_IOV = 16;
 const F_GETFL = 3;
 const O_NONBLOCK = os === 'darwin' ? 4 : 2048;
 function getErrno(): number {
-  return Pointer.readI32(lib.symbols[errnoFn]!() as ArrayBuffer, 0);
+  return readErrno(lib);
 }
 // ---------------------------------------------------------------------------
 // Reader<T> — generic async producer of values

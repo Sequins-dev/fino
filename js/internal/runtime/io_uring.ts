@@ -126,6 +126,7 @@
  */
 import { dlopen, Pointer } from 'fino:ffi';
 import { timespecParts } from 'internal:runtime/clock';
+import { readErrno } from 'internal:io/platform';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -378,7 +379,7 @@ function syscall(
   );
 }
 function errno(): number {
-  return Pointer.readI32(lib.symbols.__errno_location(), 0);
+  return readErrno(lib);
 }
 function enter(ringFd: number, toSubmit: number, minComplete: number, flags: number): number {
   let result: number;

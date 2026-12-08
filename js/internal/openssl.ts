@@ -29,7 +29,7 @@
  * @internal
  */
 import { dlopen, FfiCallback, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
-import { os } from 'internal:process';
+import { libraryCandidates, loadFirst, type LibraryCandidate } from 'internal:ffi/library';
 import { randomOverride } from 'internal:runtime/random';
 import { encodeUtf8, decodeUtf8 } from './encoding.ts';
 /**
@@ -90,41 +90,12 @@ export interface CipherResult {
 }
 type DigestAlgorithm = 'sha-1' | 'sha-256' | 'sha-384' | 'sha-512';
 type CipherAlgorithm = 'aes-128-gcm' | 'aes-256-gcm' | 'aes-128-cbc' | 'aes-256-cbc';
-const isDarwin = os === 'darwin';
 // ---------------------------------------------------------------------------
 // Library search paths
 // ---------------------------------------------------------------------------
-// On macOS 26+ loading the bare unversioned 'libcrypto.dylib' / 'libssl.dylib'
-// resolves to the system library that no longer has a stable ABI — dyld now
-// aborts instead of warning. Use explicit versioned paths (Homebrew OpenSSL 4,
-// 3, or legacy 1.1) and never fall back to the bare name on macOS. Homebrew
-// keeps OpenSSL keg-only, so search its stable opt paths before global links.
-const _cryptoPaths: (string | null)[] = isDarwin
-  ? [
-      '/opt/homebrew/opt/openssl@4/lib/libcrypto.4.dylib',
-      '/usr/local/opt/openssl@4/lib/libcrypto.4.dylib',
-      '/opt/homebrew/lib/libcrypto.4.dylib',
-      '/usr/local/lib/libcrypto.4.dylib',
-      '/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib',
-      '/usr/local/opt/openssl@3/lib/libcrypto.3.dylib',
-      '/opt/homebrew/lib/libcrypto.3.dylib',
-      '/usr/local/lib/libcrypto.3.dylib',
-      '/usr/local/lib/libcrypto.1.1.dylib',
-    ]
-  : [null, 'libcrypto.so.4', 'libcrypto.so.3', 'libcrypto.so.1.1', 'libcrypto.so'];
-const _sslPaths: (string | null)[] = isDarwin
-  ? [
-      '/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib',
-      '/usr/local/opt/openssl@4/lib/libssl.4.dylib',
-      '/opt/homebrew/lib/libssl.4.dylib',
-      '/usr/local/lib/libssl.4.dylib',
-      '/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib',
-      '/usr/local/opt/openssl@3/lib/libssl.3.dylib',
-      '/opt/homebrew/lib/libssl.3.dylib',
-      '/usr/local/lib/libssl.3.dylib',
-      '/usr/local/lib/libssl.1.1.dylib',
-    ]
-  : [null, 'libssl.so.4', 'libssl.so.3', 'libssl.so.1.1', 'libssl.so'];
+// See LIBRARIES in internal:ffi/library for why macOS never tries a bare name.
+const _cryptoPaths: LibraryCandidate[] = libraryCandidates('libcrypto');
+const _sslPaths: LibraryCandidate[] = libraryCandidates('libssl');
 // ---------------------------------------------------------------------------
 // FFI symbol tables
 // ---------------------------------------------------------------------------
@@ -888,15 +859,10 @@ type CryptoLibrary = DynamicLibrary<typeof _cryptoSymbols>;
 type SslLibrary = DynamicLibrary<typeof _sslSymbols>;
 type SslQuicLibrary = DynamicLibrary<typeof _sslQuicSymbols>;
 function _tryOpen<TSymbols extends NativeSymbolMap>(
-  paths: (string | null)[],
+  paths: LibraryCandidate[],
   symbols: TSymbols,
 ): DynamicLibrary<TSymbols> | null {
-  for (const p of paths) {
-    try {
-      return dlopen(p, symbols);
-    } catch (_) {}
-  }
-  return null;
+  return loadFirst(paths, (path) => dlopen(path, symbols))?.value ?? null;
 }
 function _samePointer(left: ArrayBuffer, right: ArrayBuffer): boolean {
   return new DataView(left).getBigUint64(0, true) === new DataView(right).getBigUint64(0, true);
@@ -906,22 +872,21 @@ function _loadLibraries(): {
   ssl: SslLibrary | null;
   quic: SslQuicLibrary | null;
 } {
-  for (const path of _sslPaths) {
-    try {
-      // Resolve crypto through libssl's dependency graph, keeping opaque keys,
-      // certificates, contexts, and sessions in the same OpenSSL instance.
-      const library = dlopen(path, { ..._cryptoSymbols, ..._sslSymbols });
-      const quic = _tryOpen([path], _sslQuicSymbols);
-      return {
-        crypto: library,
-        ssl: library,
-        quic:
-          quic !== null && _samePointer(quic.pointers.SSL_CTX_new, library.pointers.SSL_CTX_new)
-            ? quic
-            : null,
-      };
-    } catch {}
-  }
+  const tls = loadFirst(_sslPaths, (path) => {
+    // Resolve crypto through libssl's dependency graph, keeping opaque keys,
+    // certificates, contexts, and sessions in the same OpenSSL instance.
+    const library = dlopen(path, { ..._cryptoSymbols, ..._sslSymbols });
+    const quic = _tryOpen([path], _sslQuicSymbols);
+    return {
+      crypto: library,
+      ssl: library,
+      quic:
+        quic !== null && _samePointer(quic.pointers.SSL_CTX_new, library.pointers.SSL_CTX_new)
+          ? quic
+          : null,
+    };
+  });
+  if (tls !== null) return tls.value;
   return { crypto: _tryOpen(_cryptoPaths, _cryptoSymbols), ssl: null, quic: null };
 }
 const { crypto: _libcrypto, ssl: _libssl, quic: _libsslQuic } = _loadLibraries();

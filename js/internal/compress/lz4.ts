@@ -40,8 +40,8 @@
  *
  * @internal
  */
-import { dlopen, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
-import { os } from 'internal:process';
+import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
 /**
  * Options accepted by the LZ4 backend.
@@ -72,21 +72,6 @@ export interface Lz4CompressionOptions {
    */
   level?: number;
 }
-const isDarwin = os === 'darwin';
-function tryOpen<TSymbols extends NativeSymbolMap>(
-  paths: string[],
-  symbols: TSymbols,
-): DynamicLibrary<TSymbols> | null {
-  for (const p of paths) {
-    try {
-      return dlopen(p, symbols);
-    } catch (_) {}
-  }
-  return null;
-}
-const lz4Paths = isDarwin
-  ? ['/opt/homebrew/lib/liblz4.dylib', '/usr/local/lib/liblz4.dylib', 'liblz4.dylib']
-  : ['liblz4.so.1', 'liblz4.so'];
 const lz4Symbols = {
   LZ4F_isError: {
     parameters: ['usize'],
@@ -134,7 +119,7 @@ const lz4Symbols = {
   },
 } satisfies NativeSymbolMap;
 type Lz4Library = DynamicLibrary<typeof lz4Symbols>;
-const lz4 = tryOpen(lz4Paths, lz4Symbols);
+const lz4 = openFirst(libraryCandidates('lz4'), lz4Symbols)?.value ?? null;
 /**
  * Whether the platform `liblz4` library was found and loaded.
  *

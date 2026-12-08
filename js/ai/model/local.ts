@@ -65,6 +65,7 @@ import type {
 import type { Pricing } from 'fino:ai/context';
 import { dlopen, FfiCallback, Pointer, structType } from 'fino:ffi';
 import { env, os } from 'fino:process';
+import { libraryCandidates, loadFirst, openFirst } from 'internal:ffi/library';
 import { DiskFileSystem } from 'fino:file';
 import { dirname, join } from 'fino:file/path';
 import { HttpClient } from 'fino:net/http/client';
@@ -906,27 +907,7 @@ function installGgmlLogSilencer(ggml: ReturnType<typeof dlopen>): void {
   ggml.symbols.ggml_log_set(getSilentLogCallback().pointer, Pointer.null());
 }
 function candidateLibraryPaths(): string[] {
-  const paths: string[] = [];
-  if (env.LLAMA_CPP_LIBRARY) paths.push(env.LLAMA_CPP_LIBRARY);
-  if (env.FINO_LLAMA_LIBRARY) paths.push(env.FINO_LLAMA_LIBRARY);
-  if (os === 'darwin') {
-    paths.push(
-      'libllama.dylib',
-      '/opt/homebrew/lib/libllama.dylib',
-      '/usr/local/lib/libllama.dylib',
-    );
-  } else if (os === 'linux') {
-    paths.push(
-      'libllama.so',
-      '/usr/local/lib/libllama.so',
-      '/usr/lib/libllama.so',
-      '/usr/lib/x86_64-linux-gnu/libllama.so',
-      '/usr/lib/aarch64-linux-gnu/libllama.so',
-    );
-  } else {
-    paths.push('llama.dll');
-  }
-  return [...new Set(paths)];
+  return [...new Set(libraryCandidates('llama', os, env) as string[])];
 }
 function candidateGgmlPaths(llamaPath: string): string[] {
   const paths: string[] = [];
@@ -936,17 +917,7 @@ function candidateGgmlPaths(llamaPath: string): string[] {
       `${llamaPath.slice(0, slash)}/libggml.dylib`,
       `${llamaPath.slice(0, slash)}/libggml.so`,
     );
-  if (os === 'darwin') {
-    paths.push('libggml.dylib', '/opt/homebrew/lib/libggml.dylib', '/usr/local/lib/libggml.dylib');
-  } else if (os === 'linux') {
-    paths.push(
-      'libggml.so',
-      '/usr/local/lib/libggml.so',
-      '/usr/lib/libggml.so',
-      '/usr/lib/x86_64-linux-gnu/libggml.so',
-      '/usr/lib/aarch64-linux-gnu/libggml.so',
-    );
-  }
+  paths.push(...(libraryCandidates('ggml', os) as string[]));
   return [...new Set(paths)];
 }
 function candidateGgmlBackendPaths(llamaPath: string): string[] {
@@ -995,12 +966,7 @@ function loadPreferredGgmlBackends(ggml: ReturnType<typeof dlopen>, llamaPath: s
   return loaded;
 }
 function tryOpenGgml(llamaPath: string): ReturnType<typeof dlopen> | null {
-  for (const path of candidateGgmlPaths(llamaPath)) {
-    try {
-      return dlopen(path, GGML_SYMBOLS);
-    } catch {}
-  }
-  return null;
+  return openFirst(candidateGgmlPaths(llamaPath), GGML_SYMBOLS)?.value ?? null;
 }
 function tryOpenBindings(path: string): LocalLlamaBindings | null {
   try {
@@ -1010,11 +976,7 @@ function tryOpenBindings(path: string): LocalLlamaBindings | null {
   }
 }
 function resolveDefaultBindings(): LocalLlamaBindings | null {
-  for (const path of candidateLibraryPaths()) {
-    const bindings = tryOpenBindings(path);
-    if (bindings) return bindings;
-  }
-  return null;
+  return loadFirst(candidateLibraryPaths(), tryOpenBindings)?.value ?? null;
 }
 const defaultBindings = resolveDefaultBindings();
 /**

@@ -24,6 +24,7 @@ export const SIMULATED_IO_FAMILIES: Readonly<Record<string, string>> = {
   'internal:io/stream': 'streamLib as lib',
   'internal:io/socket': 'socketLib as lib, networkInterfaces',
   'internal:io/terminal': 'terminalLib as lib, terminalModeLib as modeLib',
+  'internal:io/pty': 'ptyLib as lib',
   'internal:io/cwd': 'cwdLib as lib',
   'internal:io/process': 'processInfo as info, processLib as lib, pipe2Lib',
   'internal:io/spawn': 'spawnLib as lib, spawnChdirLib, spawnInheritLib, spawnCloseFromLib',
@@ -62,6 +63,7 @@ export function networkInterfaces(): never {
 export const terminalLib = denied('terminal', { isatty: () => 0 });
 // Without termios, terminal sizes use their defaults and raw mode is refused.
 export const terminalModeLib = null;
+export const ptyLib = denied('pty');
 export const cwdLib = denied('cwd', {
   getcwd(buffer: ArrayBuffer) {
     new Uint8Array(buffer).set([47, 0]);

@@ -751,6 +751,9 @@
       "internal:encoding": [
         "./js/internal/encoding.ts"
       ],
+      "internal:ffi/library": [
+        "./js/internal/ffi/library.ts"
+      ],
       "internal:file/bindings": [
         "./js/internal/file/bindings.ts"
       ],
@@ -892,6 +895,9 @@
       "internal:hash/fnv64": [
         "./js/internal/hash/fnv64.ts"
       ],
+      "internal:io/clock": [
+        "./js/internal/io/clock.ts"
+      ],
       "internal:io/cwd": [
         "./js/internal/io/cwd.ts"
       ],
@@ -903,6 +909,9 @@
       ],
       "internal:io/process": [
         "./js/internal/io/process.ts"
+      ],
+      "internal:io/pty": [
+        "./js/internal/io/pty.ts"
       ],
       "internal:io/security": [
         "./js/internal/io/security.ts"

@@ -45,8 +45,8 @@
  * @internal
  */
 import { os } from 'internal:process';
-import { Pointer } from 'fino:ffi';
 import { lib as watchLib } from 'internal:io/watch';
+import { readErrno } from 'internal:io/platform';
 import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
 /**
  * True when the runtime is running on macOS.
@@ -244,7 +244,7 @@ let _parseEvents: ((buf: ArrayBuffer, n: number) => InotifyEvent[]) | null = nul
 if (!isDarwin) {
   const lib = watchLib!;
   function errnoVal(): number {
-    return Pointer.readI32(lib.symbols.__errno_location(), 0);
+    return readErrno(lib);
   }
   _inotifyInit = function inotifyInit(): number {
     const fd = lib.symbols.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC);
