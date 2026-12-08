@@ -9,7 +9,8 @@
  *
  * ## Grants
  *
- * Every tool is bounded by a `SandboxFilesystemGrant`, the same grant shape
+ * Every tool reaches files only through a `ScopedFileSystem`
+ * (`fino:file/scoped`) built from a `SandboxFilesystemGrant`, the same grant shape
  * `fino:ai/sandbox` uses, checked by the same canonical-path rule. Relative
  * paths resolve against `cwd`. Reads must resolve, after following links,
  * beneath a read root; writes and edits beneath a write root. The default
@@ -63,7 +64,7 @@ import { v } from 'fino:validate';
 import { DiskFileSystem, Glob } from 'fino:file';
 import { dirname, isAbsolute, join, relative, resolve } from 'fino:file/path';
 import { env, os, Process, SIGKILL, type ProcessSandboxOptions } from 'fino:process';
-import { FilesystemGrant } from 'internal:ai/filesystem-grant';
+import { FileSystemScopeError, ScopedFileSystem } from 'fino:file/scoped';
 import { defineTool } from 'internal:ai/define-tool';
 import { onAbort } from 'internal:abort';
 
@@ -159,7 +160,7 @@ const encoder = new TextEncoder();
 
 interface Workspace {
   cwd: string;
-  grant: FilesystemGrant;
+  files: ScopedFileSystem;
   approval: boolean;
 }
 
@@ -174,7 +175,7 @@ function workspace(opts: WorkspaceToolOptions): Workspace {
   }
   return {
     cwd,
-    grant: new FilesystemGrant(opts.filesystem ?? { read: [cwd], write: [cwd] }),
+    files: new ScopedFileSystem({ ...(opts.filesystem ?? { read: [cwd], write: [cwd] }), cwd }),
     approval: approval === 'mutations',
   };
 }
@@ -204,9 +205,11 @@ function display(ws: Workspace, path: string): string {
 /** Resolve a readable path, or describe why not. */
 async function readablePath(ws: Workspace, path: string): Promise<string | { error: string }> {
   try {
-    const canonical = await ws.grant.readable(resolve(ws.cwd, path).toString());
-    return canonical ?? { error: `${path} is outside the granted read roots` };
+    return await ws.files.resolve(path, 'read');
   } catch (error) {
+    if (error instanceof FileSystemScopeError) {
+      return { error: error.message.replace(error.path, path) };
+    }
     return { error: `Cannot read ${path}: ${message(error)}` };
   }
 }
@@ -214,9 +217,11 @@ async function readablePath(ws: Workspace, path: string): Promise<string | { err
 /** Resolve a writable path, or describe why not. */
 async function writablePath(ws: Workspace, path: string): Promise<string | { error: string }> {
   try {
-    const canonical = await ws.grant.writable(resolve(ws.cwd, path).toString());
-    return canonical ?? { error: `${path} is outside the granted write roots` };
+    return await ws.files.resolve(path, 'write');
   } catch (error) {
+    if (error instanceof FileSystemScopeError) {
+      return { error: error.message.replace(error.path, path) };
+    }
     return { error: `Cannot write ${path}: ${message(error)}` };
   }
 }
@@ -304,7 +309,7 @@ export function readFileTool(opts: WorkspaceToolOptions): Tool {
       if (typeof target !== 'string') return failure(target.error);
       let text: string;
       try {
-        text = decoder.decode(await fs.readFile(target));
+        text = decoder.decode(await ws.files.readFile(target));
       } catch (error) {
         return failure(`Cannot read ${path}: ${message(error)}`);
       }
@@ -404,8 +409,8 @@ export function searchFilesTool(opts: WorkspaceToolOptions): Tool {
           if (filter && !filter.test(shown)) continue;
           let bytes: Uint8Array;
           try {
-            if ((await fs.stat(file)).size > MAX_SEARCH_FILE_BYTES) continue;
-            bytes = await fs.readFile(file);
+            if ((await ws.files.stat(file)).size > MAX_SEARCH_FILE_BYTES) continue;
+            bytes = await ws.files.readFile(file);
           } catch {
             continue;
           }
@@ -434,16 +439,16 @@ export function searchFilesTool(opts: WorkspaceToolOptions): Tool {
 }
 
 /** Create `dir` and any missing parents. */
-async function makeDirectories(dir: string): Promise<void> {
+async function makeDirectories(files: ScopedFileSystem, dir: string): Promise<void> {
   try {
-    if ((await fs.stat(dir)).isDirectory()) return;
+    if ((await files.stat(dir)).isDirectory()) return;
   } catch (error) {
     if ((error as { code?: string }).code !== 'ENOENT') throw error;
   }
   const parent = dirname(dir).toString();
-  if (parent !== dir) await makeDirectories(parent);
+  if (parent !== dir) await makeDirectories(files, parent);
   try {
-    await fs.mkdir(dir);
+    await files.mkdir(dir);
   } catch (error) {
     if ((error as { code?: string }).code !== 'EEXIST') throw error;
   }
@@ -479,8 +484,8 @@ export function writeFileTool(opts: WorkspaceToolOptions): Tool {
       const target = await writablePath(ws, path);
       if (typeof target !== 'string') return failure(target.error);
       try {
-        await makeDirectories(dirname(target).toString());
-        await fs.writeFile(target, encoder.encode(content));
+        await makeDirectories(ws.files, dirname(target).toString());
+        await ws.files.writeFile(target, encoder.encode(content));
       } catch (error) {
         return failure(`Cannot write ${path}: ${message(error)}`);
       }
@@ -534,7 +539,7 @@ export function editFileTool(opts: WorkspaceToolOptions): Tool {
       if (typeof target !== 'string') return failure(target.error);
       let text: string;
       try {
-        text = decoder.decode(await fs.readFile(target));
+        text = decoder.decode(await ws.files.readFile(target));
       } catch (error) {
         return failure(`Cannot read ${path}: ${message(error)}`);
       }
@@ -549,7 +554,7 @@ export function editFileTool(opts: WorkspaceToolOptions): Tool {
         ? parts.join(newText)
         : parts[0] + newText + parts.slice(1).join(oldText);
       try {
-        await fs.writeFile(target, encoder.encode(next));
+        await ws.files.writeFile(target, encoder.encode(next));
       } catch (error) {
         return failure(`Cannot write ${path}: ${message(error)}`);
       }
@@ -634,15 +639,15 @@ async function existing(roots: readonly string[]): Promise<string[]> {
 
 /** The strict default: granted roots plus system roots, no network in either direction. */
 async function defaultSandbox(
-  grant: FilesystemGrant,
+  files: ScopedFileSystem,
   systemRoots: readonly string[],
 ): Promise<ProcessSandboxOptions> {
   const deny = [{ action: 'deny' as const, destination: '*' }];
   return {
     mode: 'strict',
     filesystem: {
-      readonly: [...(await existing([...systemRoots, ...grant.read]))],
-      writable: [...(await existing(grant.write))],
+      readonly: [...(await existing([...systemRoots, ...files.readRoots]))],
+      writable: [...(await existing(files.writeRoots))],
     },
     network: { outbound: deny, inbound: deny },
   };
@@ -738,7 +743,7 @@ export function commandTool<Args extends object>(opts: CommandToolOptions<Args>)
     throw new TypeError('systemRoots must be absolute paths');
   }
   // Resolved per call so roots created after construction are honoured.
-  const policy = async () => opts.sandbox ?? defaultSandbox(ws.grant, systemRoots);
+  const policy = async () => opts.sandbox ?? defaultSandbox(ws.files, systemRoots);
   const maxTimeoutMs = opts.maxTimeoutMs ?? 600_000;
   if (!Number.isSafeInteger(maxTimeoutMs) || maxTimeoutMs < 1) {
     throw new RangeError('maxTimeoutMs must be a positive integer');

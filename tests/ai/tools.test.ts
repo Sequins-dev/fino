@@ -132,6 +132,11 @@ describe('fino:ai/tools', () => {
       t.equal(denied.isError, true, path);
       t.ok(/outside the granted read roots/.test(denied.content), denied.content);
     }
+    const probe = await call(read, { path: '../outside/missing.txt' });
+    t.ok(
+      probe.isError && /outside the granted read roots/.test(probe.content),
+      `missing paths outside the roots are denials, not existence leaks: ${probe.content}`,
+    );
     const missing = await call(read, { path: 'missing.txt' });
     t.ok(missing.isError && /Cannot read missing\.txt.*ENOENT/.test(missing.content));
     const widened = readFileTool({ cwd: s.root, filesystem: { read: [s.root, s.outside] } });

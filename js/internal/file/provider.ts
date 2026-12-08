@@ -6,7 +6,7 @@
  *   - DiskFileSystem — POSIX filesystem backed by libc syscalls (fino:file)
  *   - MemoryFileSystem — in-memory tree (fino:file/memory)
  *   - OverlayFileSystem — copy-on-write layer over a base provider (future)
- *   - RestrictedFileSystem — path-allowlist enforcement (future)
+ *   - ScopedFileSystem — granted read/write roots over a base provider (fino:file/scoped)
  *   - S3FileSystem — remote object storage via fetch() (future)
  *
  * The `readFile` and `writeFile` convenience methods are implemented here on

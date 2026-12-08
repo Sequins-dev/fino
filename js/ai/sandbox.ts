@@ -6,7 +6,9 @@
  * in that synthetic module is checked and executed by the parent. Ambient
  * network globals are removed before user source evaluates.
  *
- * Grants are explicit values, not booleans: filesystem grants name roots,
+ * Grants are explicit values, not booleans: filesystem grants name roots
+ * (enforced by a `ScopedFileSystem` from `fino:file/scoped`, so traversal,
+ * link escapes, and existence probes outside them are denied),
  * network grants name origins and methods, subprocess grants name binaries,
  * and environment/secret grants contain only the names visible to the child.
  * Resource limits bound capability calls and transferred bytes. Subprocesses
@@ -36,8 +38,7 @@
 import { collectBytes } from 'fino:bytes';
 import { onAbort, withDeadline } from 'internal:abort';
 import { topic } from 'fino:context/topic';
-import { DiskFileSystem } from 'fino:file';
-import { FilesystemGrant } from 'internal:ai/filesystem-grant';
+import { FileSystemScopeError, ScopedFileSystem } from 'fino:file/scoped';
 import { Process, SIGKILL } from 'fino:process';
 import type { ProcessSandboxOptions } from 'fino:process';
 import { Facade, ImportMap, Realm } from 'fino:realm';
@@ -45,7 +46,6 @@ const CAPABILITY_SPECIFIER = 'fino:ai/sandbox/capabilities';
 const auditTopic = topic<SandboxAuditEvent>('fino:ai/sandbox');
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const fs = new DiskFileSystem();
 /**
  * Filesystem roots visible to sandbox code.
  */
@@ -157,6 +157,21 @@ function positiveInteger(name: string, value: number | undefined, fallback: numb
   }
   return resolved;
 }
+/** Resolve `target` through the scope, calling `denied` when it is out of bounds. */
+async function scoped(
+  files: ScopedFileSystem,
+  target: string,
+  access: 'read' | 'write',
+  denied: () => never,
+): Promise<string> {
+  try {
+    return await files.resolve(target, access);
+  } catch (error) {
+    if (error instanceof FileSystemScopeError) denied();
+    throw error;
+  }
+}
+
 function normalizeResources(input: SandboxResourceGrant = {}): NormalizedResources {
   return {
     maxOperations: positiveInteger('resources.maxOperations', input.maxOperations, 100),
@@ -246,7 +261,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
    */
   constructor(source: string, options: AISandboxOptions = {}) {
     this.#resources = normalizeResources(options.resources);
-    const grant = new FilesystemGrant(options.filesystem);
+    const files = new ScopedFileSystem(options.filesystem ?? {});
     const origins = new Set(
       (options.network?.origins ?? []).map((origin) => new URL(origin).origin),
     );
@@ -324,16 +339,16 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
         })
         .handle('readText', async (path) => {
           const target = String(path);
-          if (grant.read.length === 0)
+          if (files.readRoots.length === 0)
             deny('filesystem.read', `Filesystem read is not granted for ${target}`, target);
-          const canonical = await grant.readable(target);
-          if (canonical === null)
-            deny('filesystem.read', `Filesystem read is not granted for ${target}`, target);
+          const canonical = await scoped(files, target, 'read', () =>
+            deny('filesystem.read', `Filesystem read is not granted for ${target}`, target),
+          );
           return consume(
             'filesystem.read',
             target,
           )(async () => {
-            const bytes = await fs.readFile(canonical);
+            const bytes = await files.readFile(canonical);
             if (bytes.byteLength > this.#resources.maxReadBytes) {
               deny(
                 'resource.bytes',
@@ -346,11 +361,11 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
         })
         .handle('writeText', async (path, text) => {
           const target = String(path);
-          if (grant.write.length === 0)
+          if (files.writeRoots.length === 0)
             deny('filesystem.write', `Filesystem write is not granted for ${target}`, target);
-          const canonical = await grant.writable(target);
-          if (canonical === null)
-            deny('filesystem.write', `Filesystem write is not granted for ${target}`, target);
+          const canonical = await scoped(files, target, 'write', () =>
+            deny('filesystem.write', `Filesystem write is not granted for ${target}`, target),
+          );
           const bytes = encoder.encode(String(text));
           if (bytes.byteLength > this.#resources.maxWriteBytes) {
             deny(
@@ -363,7 +378,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
             'filesystem.write',
             target,
           )(async () => {
-            await fs.writeFile(canonical, bytes);
+            await files.writeFile(canonical, bytes);
           });
         })
         .handle('fetchText', async (url, init) => {
