@@ -1094,6 +1094,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),
+    source_builtin!("internal:format/xml", "internal/format/xml"),
     source_builtin!("fino:format/yaml", "format/yaml"),
     // test
     source_builtin!("fino:test/assert", "test/assert"),

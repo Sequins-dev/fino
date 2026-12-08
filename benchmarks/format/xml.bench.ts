@@ -71,4 +71,10 @@ bench('parseStream', (b) => {
     for await (const _ of parseStream(src)) {
     }
   });
+  // Small chunks split most tokens; incremental parsing keeps this linear.
+  b.measure('5K items × 64B chunks', async () => {
+    const src = await xmlStream(LARGE_XML, 64);
+    for await (const _ of parseStream(src)) {
+    }
+  });
 });

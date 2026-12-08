@@ -96,6 +96,33 @@ export interface ScannerOptions {
    * ```
    */
   filename?: string;
+  /**
+   * Position of the buffer's first byte within a larger logical source.
+   *
+   * Incremental parsers that discard consumed input and rescan only an
+   * unconsumed tail use this to keep diagnostics in document coordinates.
+   * Line and column tracking start at `origin.line` and `origin.column`
+   * (each defaulting to `1`), so `line`, `column`, and `mark()` report
+   * source positions. Byte offsets used for scanning — `offset`, mark
+   * offsets, `jump()`, `text()`, and `bytesSlice()` — stay relative to the
+   * buffer. Only `error()` adds `origin.offset` to report an absolute byte
+   * offset, and rendered snippets number lines from the origin. Defaults to the
+   * start of the source.
+   *
+   * ```ts no_run
+   * import { Scanner } from 'fino:parsing/scanner';
+   *
+   * // The tail "<b>" starts at byte 10, line 2, column 4 of the whole document.
+   * const tail = new Scanner('<b>', {
+   *   encoding: 'utf-8',
+   *   origin: { offset: 10, line: 2, column: 4 },
+   * });
+   * tail.eat();
+   * tail.error('bad').offset; // 11
+   * tail.error('bad').column; // 5
+   * ```
+   */
+  origin?: ScannerMark;
 }
 /**
  * Saved scanner position, including line and column when text tracking is active.
@@ -237,6 +264,15 @@ export class ParseError extends Error {
    */
   #detail: string;
   /**
+   * Private property `#origin` used by `ParseError`.
+   *
+   * Source position of the first byte of `#source`, so rendering can index a
+   * tail buffer while reporting document coordinates.
+   *
+   * @internal
+   */
+  #origin: { offset: number; line: number; column: number };
+  /**
    * Parser format label, such as `'csv'`, `'xml'`, or `'parse'`.
    *
    * This is copied from `ScannerOptions.format` or the explicit constructor
@@ -344,6 +380,7 @@ export class ParseError extends Error {
       column?: number;
       length?: number;
       source: Uint8Array;
+      origin?: ScannerMark;
     },
   ) {
     super(message);
@@ -356,6 +393,11 @@ export class ParseError extends Error {
     this.column = opts.column;
     this.length = opts.length ?? 1;
     this.#source = opts.source;
+    this.#origin = {
+      offset: opts.origin?.offset ?? 0,
+      line: opts.origin?.line ?? 1,
+      column: opts.origin?.column ?? 1,
+    };
   }
   /**
    * Render a diagnostic snippet for humans.
@@ -374,10 +416,10 @@ export class ParseError extends Error {
   render(options?: { color?: boolean; contextLines?: number }): string {
     const color = options?.color ?? false;
     const ctx = options?.contextLines ?? 0;
+    const origin = this.#origin;
     if (this.line !== undefined && this.column !== undefined) {
       return _textSnippet(
         this.#source,
-        this.offset,
         this.line,
         this.column,
         this.length,
@@ -386,11 +428,14 @@ export class ParseError extends Error {
         this.#detail,
         color,
         ctx,
+        origin.line,
+        origin.column,
       );
     }
     return _binaryDump(
       this.#source,
       this.offset,
+      origin.offset,
       this.length,
       this.filename,
       this.format,
@@ -616,6 +661,23 @@ export class Scanner {
    */
   #filename: string | undefined;
   /**
+   * Private property `#originOffset` used by `Scanner`.
+   *
+   * Absolute source offset of buffer byte 0, added only to error offsets.
+   *
+   * @internal
+   */
+  #originOffset: number = 0;
+  /**
+   * Private property `#origin` used by `Scanner`.
+   *
+   * Origin forwarded to parse errors for snippet rendering, or `undefined`
+   * when the buffer starts the source.
+   *
+   * @internal
+   */
+  #origin: ScannerMark | undefined = undefined;
+  /**
    * Create a scanner over string or byte input.
    *
    * String input is encoded as UTF-8 and defaults to UTF-8 text mode. Byte
@@ -639,6 +701,13 @@ export class Scanner {
     this.#view = new DataView(this.#buf.buffer, this.#buf.byteOffset, this.#buf.byteLength);
     this.#format = options?.format ?? 'parse';
     this.#filename = options?.filename;
+    const origin = options?.origin;
+    if (origin !== undefined) {
+      this.#originOffset = origin.offset;
+      this.#line = origin.line ?? 1;
+      this.#col = origin.column ?? 1;
+      this.#origin = { offset: origin.offset, line: this.#line, column: this.#col };
+    }
   }
   /**
    * Current byte offset from the start of the scanner buffer.
@@ -1687,24 +1756,26 @@ export class Scanner {
     const toMark: ScannerMark | undefined =
       span !== undefined && 'from' in span ? span.to : undefined;
     const length = toMark !== undefined ? Math.max(1, toMark.offset - at.offset) : 1;
+    const offset = this.#originOffset + at.offset;
     let locStr: string;
     if (at.line !== undefined) {
       locStr = `line ${at.line}, column ${at.column}`;
       if (this.#filename) locStr += ` (${this.#filename})`;
     } else {
-      const hex = at.offset.toString(16).toUpperCase().padStart(4, '0');
-      locStr = `offset 0x${hex} (${at.offset})`;
+      const hex = offset.toString(16).toUpperCase().padStart(4, '0');
+      locStr = `offset 0x${hex} (${offset})`;
     }
     const message = `${this.#format}: ${detail} at ${locStr}`;
     return new ParseError(message, {
       detail,
       format: this.#format,
       filename: this.#filename,
-      offset: at.offset,
+      offset,
       line: at.line,
       column: at.column,
       length,
       source: this.#buf,
+      origin: this.#origin,
     });
   }
   // PRIVATE
@@ -1997,7 +2068,6 @@ function _isProtocolTokenCode(code: number): boolean {
 }
 function _textSnippet(
   source: Uint8Array,
-  offset: number,
   line: number,
   column: number,
   length: number,
@@ -2006,28 +2076,35 @@ function _textSnippet(
   detail: string,
   color: boolean,
   contextLines: number,
+  originLine: number,
+  originColumn: number,
 ): string {
   const RESET = color ? '\x1B[0m' : '';
   const RED = color ? '\x1B[31m' : '';
   const CYAN = color ? '\x1B[36m' : '';
   const src = decodeUtf8(source, false, false);
   const lines = src.split('\n');
-  const errLine = lines[line - 1] ?? '';
+  // `source` may be a tail starting at (originLine, originColumn); index it
+  // with buffer-relative coordinates but print document line numbers.
+  const lineBase = originLine - 1;
+  const relLine = line - lineBase;
+  const relColumn = relLine === 1 ? column - originColumn + 1 : column;
+  const errLine = lines[relLine - 1] ?? '';
   const lineCol = `line ${line}, column ${column}`;
   const loc = filename ? `${lineCol} (${filename})` : lineCol;
   let out = `${RED}${format} parse error${RESET} at ${CYAN}${loc}${RESET}\n`;
-  const maxLineNum = Math.min(lines.length, line + contextLines);
+  const maxLineNum = Math.min(lines.length, relLine + contextLines) + lineBase;
   const gutterW = String(maxLineNum).length;
   const emptyG = ' '.repeat(gutterW + 1);
-  const lineGutter = (n: number) => String(n).padStart(gutterW);
+  const lineGutter = (n: number) => String(n + lineBase).padStart(gutterW);
   out += `${emptyG}|\n`;
-  for (let i = Math.max(0, line - 1 - contextLines); i < line - 1; i++) {
+  for (let i = Math.max(0, relLine - 1 - contextLines); i < relLine - 1; i++) {
     out += `${lineGutter(i + 1)} | ${lines[i] ?? ''}\n`;
   }
   // Truncate very long lines, keeping caret visible
   const MAX_LINE = 120;
   let displayLine = errLine;
-  let displayCol = column - 1;
+  let displayCol = relColumn - 1;
   if (errLine.length > MAX_LINE) {
     const half = Math.floor(MAX_LINE / 2);
     const start = Math.max(0, displayCol - half);
@@ -2036,18 +2113,19 @@ function _textSnippet(
     displayLine = pre + errLine.slice(start, start + MAX_LINE) + suf;
     displayCol = displayCol - start + (pre ? 1 : 0);
   }
-  out += `${RED}${lineGutter(line)}${RESET} | ${displayLine}\n`;
-  const caretLen = Math.max(1, Math.min(length, errLine.length - (column - 1)));
+  out += `${RED}${lineGutter(relLine)}${RESET} | ${displayLine}\n`;
+  const caretLen = Math.max(1, Math.min(length, errLine.length - (relColumn - 1)));
   const caret = '^' + '~'.repeat(caretLen - 1);
   out += `${emptyG}| ${' '.repeat(displayCol)}${RED}${caret}${RESET} ${detail}\n`;
-  for (let i = line; i < Math.min(lines.length, line + contextLines); i++) {
+  for (let i = relLine; i < Math.min(lines.length, relLine + contextLines); i++) {
     out += `${lineGutter(i + 1)} | ${lines[i] ?? ''}\n`;
   }
   return out;
 }
 function _binaryDump(
   source: Uint8Array,
-  offset: number,
+  absoluteOffset: number,
+  originOffset: number,
   length: number,
   filename: string | undefined,
   format: string,
@@ -2057,15 +2135,17 @@ function _binaryDump(
   const RESET = color ? '\x1B[0m' : '';
   const RED = color ? '\x1B[31m' : '';
   const CYAN = color ? '\x1B[36m' : '';
+  // Index the (possibly tail) buffer relatively; label with source offsets.
+  const offset = absoluteOffset - originOffset;
   const loc = filename
-    ? `${filename} offset 0x${offset.toString(16).padStart(4, '0')} (${offset})`
-    : `0x${offset.toString(16).padStart(4, '0')} (${offset})`;
+    ? `${filename} offset 0x${absoluteOffset.toString(16).padStart(4, '0')} (${absoluteOffset})`
+    : `0x${absoluteOffset.toString(16).padStart(4, '0')} (${absoluteOffset})`;
   let out = `${RED}${format} parse error${RESET} at ${CYAN}${loc}${RESET}\n`;
   // Show 1-2 rows of 16 bytes centered on the error offset
   const rowStart = Math.max(0, Math.floor(offset / 16) - 1) * 16;
   const rowEnd = Math.min(source.length, rowStart + 32);
   for (let row = rowStart; row < rowEnd; row += 16) {
-    const rowAddr = row.toString(16).padStart(8, '0');
+    const rowAddr = (row + originOffset).toString(16).padStart(8, '0');
     let hex = '';
     let ascii = '';
     for (let i = 0; i < 16; i++) {
