@@ -100,6 +100,17 @@ export function opDef(name: string): OpDef {
   return def;
 }
 
+/** `value` with every object and array reachable from it frozen. */
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Reflect.ownKeys(value)) {
+      deepFreeze((value as Record<PropertyKey, unknown>)[key]);
+    }
+  }
+  return value;
+}
+
 let nextId = 0;
 
 /** One value in the graph: an operation applied to operands, or a realized leaf. */
@@ -128,7 +139,9 @@ export class Node {
     this.op = op;
     this.#operands = Object.freeze([...operands]);
     this.attrText = canonicalText(inferred.attrs);
-    this.attrs = Object.freeze(structuredClone(inferred.attrs));
+    // Frozen all the way down: attributes decide what `run` computes and
+    // what the plan hash says, and graph views hand them out.
+    this.attrs = deepFreeze(structuredClone(inferred.attrs));
     this.shape = Object.freeze([...inferred.shape]);
     this.dtype = inferred.dtype;
     this.backend = backend;
@@ -414,7 +427,7 @@ export class GraphNode {
     return this.#node.op;
   }
 
-  /** The operation's attributes: frozen plain data. */
+  /** The operation's attributes: plain data, frozen at every depth. */
   get attrs(): Attrs {
     return this.#node.attrs;
   }

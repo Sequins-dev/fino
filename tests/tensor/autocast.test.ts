@@ -20,7 +20,7 @@ import {
   type AutocastDType,
   type Tensor,
 } from 'fino:tensor';
-import { Linear, Sequential } from 'fino:tensor/nn';
+import { Linear, Sequential, crossEntropy, mseLoss, nllLoss } from 'fino:tensor/nn';
 import { toleranceFor, withinTolerance } from 'fino:tensor/conformance';
 import { nodeOf } from 'fino:tensor/graph';
 import { registerDelegating } from './fixtures/out-of-tree-backend.ts';
@@ -81,6 +81,47 @@ describe('autocast: policy', () => {
     // Under bf16, an f16 operand is not narrowed again, and promotes with the
     // lowered one as the contract says: f16 with bf16 is f32.
     t.equal(autocast('bf16', () => half.matmul(tensor([[1], [2]], { dtype: 'f32' }))).dtype, 'f32');
+  });
+
+  it('lowers nothing when the other matmul operand is f64', async (t) => {
+    // 1 + 2^-20 is exact in f32 and f64 but rounds to 1 in f16.
+    const fine = tensor([[1 + 2 ** -20]], { dtype: 'f32' });
+    const wide = tensor([[1]], { dtype: 'f64' });
+    for (const dtype of HALVES) {
+      for (const [left, right] of [
+        [fine, wide],
+        [wide, fine],
+      ] as const) {
+        const product = autocast(dtype, () => left.matmul(right));
+        t.equal(product.dtype, 'f64');
+        t.equal(
+          await product.item(),
+          1 + 2 ** -20,
+          `the f32 side keeps its precision under ${dtype}`,
+        );
+      }
+    }
+  });
+
+  it('keeps losses in f32, so a large difference cannot overflow the square', async (t) => {
+    const prediction = tensor([300, -1], { dtype: 'f16' });
+    const target = tensor([0, 0], { dtype: 'f16' });
+    t.equal(await mseLoss(prediction, target).item(), Infinity, 'in f16 the square overflows');
+    const loss = autocast('f16', () => mseLoss(prediction, target));
+    t.equal(loss.dtype, 'f32');
+    t.equal(await loss.item(), (300 ** 2 + 1) / 2);
+    const none = autocast('f16', () => mseLoss(prediction, target, { reduction: 'none' }));
+    t.deepEqual(Array.from(await none.data(), Number), [90000, 1], 'unreduced too');
+    const logits = tensor([[1, 2, 3]], { dtype: 'f16' });
+    const classes = tensor([2], { dtype: 'i32' });
+    for (const reduction of ['mean', 'sum', 'none'] as const) {
+      t.equal(autocast('bf16', () => crossEntropy(logits, classes, { reduction })).dtype, 'f32');
+      t.equal(
+        autocast('f16', () => nllLoss(logits, classes, { reduction })).dtype,
+        'f32',
+        `nllLoss with reduction ${reduction}`,
+      );
+    }
   });
 
   it('keeps reductions and line operations in f32', (t) => {
@@ -146,6 +187,41 @@ describe('autocast: scopes', () => {
     t.throws(() => autocast('f64' as never, () => 0), /lowers to 'f16' or 'bf16'/);
     t.throws(() => autocast('f16', 1 as never), /needs a function/);
     t.throws(() => autocast('f16', async () => 0), /cannot run an async function/);
+    t.equal(autocastDType(), null);
+  });
+
+  it('refuses an async function before any of it runs', (t) => {
+    let ran = false;
+    const a = tensor(
+      [
+        [1, 2],
+        [3, 4],
+      ],
+      { dtype: 'f32' },
+    );
+    let composed: Tensor | null = null;
+    t.throws(
+      () =>
+        autocast('f16', async () => {
+          ran = true;
+          composed = a.matmul(a);
+        }),
+      /cannot run an async function/,
+    );
+    t.equal(ran, false, 'its synchronous part never ran under the policy');
+    t.equal(composed, null);
+  });
+
+  it('handles the rejection of a returned thenable it refuses', (t) => {
+    const handlers: unknown[] = [];
+    const thenable = {
+      then(_onFulfilled: unknown, onRejected: unknown) {
+        handlers.push(onRejected);
+      },
+    };
+    t.throws(() => autocast('f16', () => thenable), /returns a promise/);
+    t.equal(handlers.length, 1, 'a handler was attached');
+    t.equal(typeof handlers[0], 'function', 'so a rejection is never unhandled');
     t.equal(autocastDType(), null);
   });
 

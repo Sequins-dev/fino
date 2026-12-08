@@ -37,7 +37,6 @@ describe('fino:tensor/graph: nodes', () => {
     t.equal(node.dtype, 'f32');
     t.deepEqual({ ...node.device }, { type: 'cpu', index: 0 });
     t.deepEqual(node.attrs, { axes: [0], keep: true }, 'as infer normalized them');
-    t.ok(Object.isFrozen(node.attrs), 'attrs are frozen');
     t.equal(node.realized, false);
     const [mul] = node.operands as GraphNode[];
     t.equal(mul!.op, 'mul');
@@ -49,6 +48,28 @@ describe('fino:tensor/graph: nodes', () => {
     t.equal(mul!.operands[0], nodeOf(x), 'an operand view is the operand tensor’s view');
     t.match(String(node), /GraphNode\(\d+: sum \[1\] f32\)/);
     t.equal('settle' in node || 'release' in node, false, 'a view cannot change the graph');
+  });
+
+  it('cannot be used to change what a tensor computes, at any depth', async (t) => {
+    const x = tensor(
+      [
+        [1, 2, 3],
+        [4, 5, 6],
+      ],
+      { dtype: 'f32' },
+    );
+    const y = x.permute([1, 0]);
+    const node = nodeOf(y);
+    const before = planOf(y).hash;
+    const order = node.attrs.order as number[];
+    t.deepEqual([...order], [1, 0]);
+    t.throws(() => order.reverse(), TypeError, 'nested attribute data is frozen');
+    t.throws(() => {
+      (order as number[])[0] = 0;
+    }, TypeError);
+    t.deepEqual([...(nodeOf(y).attrs.order as number[])], [1, 0], 'the attribute is unchanged');
+    t.equal(planOf(y).hash, before, 'the plan is unchanged');
+    t.deepEqual(Array.from(await y.data(), Number), [1, 4, 2, 5, 3, 6], 'it computes the same');
   });
 
   it('reports the device a node lives on', (t) => {

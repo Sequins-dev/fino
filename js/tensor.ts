@@ -74,10 +74,11 @@
  * ## Mixed precision
  *
  * {@link autocast}`(dtype, fn)` composes `fn` with matrix products lowered
- * to `f16` or `bf16` (their `f32` operands are cast down) and with sums,
- * means, products, softmaxes, and normalisations kept in `f32` (their
+ * to `f16` or `bf16` (their `f32` operands are cast down, unless the other
+ * operand is `f64`) and with sums, means, products, softmaxes,
+ * normalisations, and `fino:tensor/nn`'s losses kept in `f32` (their
  * half-precision operands are cast up); every other operation promotes as
- * usual. Parameters stay `f32` master weights, gradients reach them as
+ * usual. An `async` function is refused before it runs. Parameters stay `f32` master weights, gradients reach them as
  * `f32` through the casts, and backward passes compose without the policy.
  * A device that cannot hold the dtype is refused at the call. Pair it with
  * `GradScaler` from `fino:tensor/optim` so small gradients survive.

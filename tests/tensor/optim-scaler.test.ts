@@ -62,15 +62,49 @@ describe('GradScaler: scaling and unscaling', () => {
     t.equal(await clipGradNorm([p], 100), Math.hypot(3, 3));
   });
 
-  it('counts a gradient shared by two parameters once', async (t) => {
-    const p = parameter();
-    const q = parameter();
+  it('unscales a gradient tensor two parameters share once, and both keep it', async (t) => {
+    const p = parameter([1, 2]);
+    const q = parameter([5, 6]);
     using optimizer = new SGD([p, q], { lr: 1 });
     const scaler = new GradScaler({ initScale: 4 });
     backward(scaler, p, 1);
-    q.grad = p.grad!.detach();
+    const shared = p.grad!;
+    q.grad = shared;
+    t.equal(q.grad, p.grad, 'the very same tensor');
     t.equal(await scaler.unscale(optimizer), true);
-    t.deepEqual(await values(p.grad!), [1, 1]);
+    t.ok(p.grad !== null && q.grad !== null && !p.grad.disposed && !q.grad.disposed);
+    t.deepEqual(await values(p.grad!), [1, 1], 'divided once, not twice');
+    t.deepEqual(await values(q.grad!), [1, 1], 'the other holder sees the quotient too');
+    t.equal(await scaler.step(optimizer), true);
+    scaler.update();
+    t.deepEqual(await values(p.value), [0, 1]);
+    t.deepEqual(await values(q.value), [4, 5], 'both parameters stepped');
+  });
+
+  it('leaves every holder of a shared gradient alone when unscaling fails', async (t) => {
+    const p = parameter();
+    const q = parameter();
+    const r = parameter();
+    using optimizer = new SGD([p, q, r], { lr: 1 });
+    const scaler = new GradScaler({ initScale: 4 });
+    backward(scaler, p, 1);
+    backward(scaler, r, 1);
+    const shared = p.grad!;
+    q.grad = shared;
+    const pending = scaler.unscale(optimizer);
+    // Replacing another parameter's gradient mid-flight fails the unscale.
+    r.grad = tensor([9, 9], { dtype: 'f32' });
+    await t.rejects(() => pending, /replaced while it was unscaled/);
+    t.equal(p.grad, shared, 'the first holder kept its gradient');
+    t.equal(q.grad, shared, 'and so did the second');
+    t.ok(!shared.disposed, 'and it is still usable');
+    t.deepEqual(await values(q.grad!), [4, 4]);
+    t.equal(await scaler.unscale(optimizer), true, 'a retry unscales all three');
+    t.deepEqual(await Promise.all([p, q, r].map((x) => values(x.grad!))), [
+      [1, 1],
+      [1, 1],
+      [2.25, 2.25],
+    ]);
   });
 
   it('resolves true with nothing to unscale', async (t) => {
@@ -192,7 +226,10 @@ describe('GradScaler: training', () => {
 
 describe('GradScaler: misuse', () => {
   it('refuses options out of range', (t) => {
-    t.throws(() => new GradScaler({ initScale: 0 }), /initScale must be a positive finite f32/);
+    t.throws(() => new GradScaler({ initScale: 0 }), /initScale must be a normal, finite f32/);
+    // 1 / 1e-40 overflows f32, so every unscale would fail.
+    t.throws(() => new GradScaler({ initScale: 1e-40 }), /initScale must be a normal, finite f32/);
+    t.equal(new GradScaler({ initScale: 2 ** -126 }).lossScale, 2 ** -126);
     t.throws(() => new GradScaler({ initScale: 2 ** 128 }), /initScale must be/);
     t.throws(
       () => new GradScaler({ growthFactor: 1 }),
@@ -318,6 +355,51 @@ describe('GradScaler: state', () => {
     t.match((error as Error).message, /does not fit the grad scaler; nothing was loaded/);
     t.deepEqual(scaler.stateDict(), before, 'nothing changed');
     t.throws(() => scaler.loadStateDict(null as never), StateDictError);
+  });
+
+  it('refuses a subnormal scale and prototype-named fields on load', (t) => {
+    const scaler = new GradScaler({ initScale: 8 });
+    const problems = (state: unknown) => {
+      try {
+        scaler.loadStateDict(state as GradScalerStateDict);
+      } catch (error) {
+        return (error as StateDictError).problems.map((p) => `${p.key}:${p.kind}`);
+      }
+      return [];
+    };
+    const valid = scaler.stateDict();
+    t.deepEqual(problems({ ...valid, scale: 1e-40 }), ['scale:value']);
+    t.deepEqual(problems({ ...valid, toString: 1 }), ['toString:unexpected']);
+    t.deepEqual(problems({ ...valid, constructor: 1 }), ['constructor:unexpected']);
+    // A field inherited rather than owned is missing.
+    const { scale: _scale, ...owned } = valid;
+    const inherited = Object.assign(Object.create({ scale: 8 }) as object, owned);
+    t.deepEqual(problems(inherited), ['scale:missing']);
+    t.equal(scaler.lossScale, 8, 'nothing was loaded');
+  });
+
+  it('does not count an iteration whose optimizer step rejected as clean', async (t) => {
+    const p = parameter();
+    using optimizer = new SGD([p], { lr: 1 });
+    const scaler = new GradScaler({ initScale: 4, growthInterval: 1 });
+    backward(scaler, p, 1);
+    await scaler.unscale(optimizer);
+    // Stand in for a step that fails while realizing, such as a lost device.
+    const original = optimizer.step.bind(optimizer);
+    optimizer.step = () => Promise.reject(new Error('device lost'));
+    await t.rejects(() => scaler.step(optimizer), /device lost/);
+    scaler.update();
+    t.equal(scaler.lossScale, 4, 'no growth');
+    t.equal(scaler.stateDict().growthTracker, 0, 'and no clean step counted');
+
+    // A retry that succeeds counts as usual.
+    backward(scaler, p, 1);
+    await scaler.unscale(optimizer);
+    await t.rejects(() => scaler.step(optimizer), /device lost/);
+    optimizer.step = original;
+    t.equal(await scaler.step(optimizer), true, 'the step may be retried');
+    scaler.update();
+    t.equal(scaler.lossScale, 8, 'a successful retry is a clean step');
   });
 
   it('refuses a load in the middle of an iteration', async (t) => {

@@ -100,6 +100,11 @@ reference `cpu` provider until something registers another.
   that way, and must reach the same answer as `await device()`.
 - A probe that throws counts as finding no devices; `probeFailures()` keeps
   the error.
+- Registering a type that is already registered replaces its provider only
+  while nothing has probed it. The built-in `cpu` (the oracle, which keeps
+  `'auto'` from failing) and `blas` types are never replaced, and neither is
+  a type whose devices were resolved, since tensors may already live on
+  them.
 
 A device that cannot hold a dtype is refused when a tensor of it is created,
 with `requireDType`'s error naming the device and the dtypes it holds.

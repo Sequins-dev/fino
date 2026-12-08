@@ -7,6 +7,7 @@
  *
  * @internal
  */
+import { autocastOperands } from 'internal:tensor/autocast';
 import { isFloat } from 'internal:tensor/dtype';
 import type { Generator } from 'internal:tensor/random';
 import { formatShape } from 'internal:tensor/shape';
@@ -41,7 +42,9 @@ export function dropout(x: Tensor, p: number, generator: Generator): Tensor {
 /** The squared difference between `prediction` and `target`, which must broadcast to `prediction`'s shape. */
 export function mseLoss(prediction: Tensor, target: Tensor, options: LossOptions = {}): Tensor {
   checkFloat('mseLoss', prediction);
-  const difference = prediction.sub(target);
+  // Under autocast, a half-precision square overflows above a difference of 256.
+  const [predicted, wanted] = autocastOperands('mseLoss', [prediction, target]) as [Tensor, Tensor];
+  const difference = predicted.sub(wanted);
   if (formatShape(difference.shape) !== formatShape(prediction.shape)) {
     throw new RangeError(
       `mseLoss target ${formatShape(target.shape)} must broadcast to the prediction's ${formatShape(prediction.shape)}`,
@@ -84,7 +87,8 @@ export function nllLoss(
   if (isFloat(targets.dtype) || targets.dtype === 'bool') {
     throw new TypeError(`class targets must be integers, not ${targets.dtype}`);
   }
-  const picked = logProbabilities.gather(-1, targets.reshape([...batch, 1])).reshape(batch);
+  const [scores] = autocastOperands('nllLoss', [logProbabilities]) as [Tensor];
+  const picked = scores.gather(-1, targets.reshape([...batch, 1])).reshape(batch);
   return reduce(picked.neg(), options);
 }
 

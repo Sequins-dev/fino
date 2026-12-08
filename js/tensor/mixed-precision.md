@@ -52,13 +52,15 @@ moment it is composed:
 
 | Operations | Inside the scope |
 |---|---|
-| `matmul` (and so `Linear`, attention) | `f32` operands are cast to `dtype`; `f64` and integer operands are left alone. |
-| `sum`, `mean`, `prod`, `softmax`, `logSoftmax`, `layerNorm`, `rmsNorm` | `f16` and `bf16` operands are cast to `f32`. |
+| `matmul` (and so `Linear`, attention) | `f32` operands are cast to `dtype`; integer operands are left alone, and nothing is lowered when either operand is `f64`. |
+| `sum`, `mean`, `prod`, `softmax`, `logSoftmax`, `layerNorm`, `rmsNorm`, and `fino:tensor/nn`'s `mseLoss`, `nllLoss`, and `crossEntropy` | `f16` and `bf16` operands are cast to `f32`. |
 | everything else | composed as usual, so operands promote as always. |
 
 The second list is there because those results either overflow half
-precision (a sum of a few thousand ordinary values passes 65504) or lose the
-precision a loss depends on. Everything else promotes normally, so a lowered
+precision (a sum of a few thousand ordinary values, or a squared difference
+above 256, passes 65504) or lose the precision a loss depends on. A product
+with an `f64` operand promotes to `f64` anyway, so lowering its other
+operand would only throw away precision. Everything else promotes normally, so a lowered
 product added to an `f32` bias is `f32` again, which is why a `Linear` layer
 with a bias returns `f32` under autocast.
 
@@ -68,9 +70,11 @@ composes with the policy off, so each gradient rule works in the dtypes its
 forward operation did. A result under autocast equals the same program with
 those casts written out, bit for bit.
 
-Scopes nest, `autocast(null, fn)` turns the policy off inside one, and an
-async `fn` is refused: whatever it composed after its first `await` would
-escape the scope. A device that cannot hold `dtype` is refused when a product
+Scopes nest, and `autocast(null, fn)` turns the policy off inside one. An
+`async` `fn` is refused before it runs: whatever it composed after its first
+`await` would escape the scope. A plain function that returns a promise is
+refused too, after it has run; the promise gets a rejection handler, so its
+failure is never reported as unhandled. A device that cannot hold `dtype` is refused when a product
 is composed, with an error naming the device and the dtypes it holds.
 
 `f16` and `bf16` are storage formats in Fino: operations compute in `f32` and
@@ -97,11 +101,14 @@ The factor adapts:
   counts a skipped step (`skippedSteps`).
 - `update()` ends the iteration: after any overflow the scale is multiplied
   by `backoffFactor` (0.5); after `growthInterval` (2000) clean steps in a row
-  it is multiplied by `growthFactor` (2). The scale always stays a normal,
-  finite `f32` value.
+  it is multiplied by `growthFactor` (2). An iteration in which an
+  optimizer's step rejected leaves both alone. The scale always stays a
+  normal, finite `f32` value, so `1 / scale` is finite too.
 
-Each optimizer is unscaled and stepped at most once per iteration, and
-`update()` must follow. A scaler expects `f32` master weights: it refuses a
+Each optimizer is unscaled and stepped at most once per iteration (a step
+that rejected may be retried), and `update()` must follow. Parameters that
+hold one gradient tensor are divided once, and each keeps a handle on the
+quotient. A scaler expects `f32` master weights: it refuses a
 half-precision gradient, which would already have overflowed.
 
 ## Checkpoints

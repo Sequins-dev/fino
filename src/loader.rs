@@ -1015,7 +1015,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:tensor/optim/rules", "internal/tensor/optim/rules"),
     source_builtin!("internal:tensor/optim/clip", "internal/tensor/optim/clip"),
-    source_builtin!("internal:tensor/optim/scaler", "internal/tensor/optim/scaler"),
+    source_builtin!(
+        "internal:tensor/optim/scaler",
+        "internal/tensor/optim/scaler"
+    ),
     source_builtin!(
         "internal:tensor/optim/schedule",
         "internal/tensor/optim/schedule"

@@ -15,12 +15,16 @@
  * - **Lowered**: `matmul`. It is where a device's throughput is, and its
  *   error is averaged over a reduction that accumulates in `f32` (or wider)
  *   whatever it reads, rather than compounded through a chain. `f32`
- *   operands are cast down; `f64` and integer operands are left alone.
- * - **Kept in `f32`**: the reductions `sum`, `mean`, and `prod`, and the
- *   line operations `softmax`, `logSoftmax`, `layerNorm`, and `rmsNorm`.
- *   Their results either overflow half precision (a sum or product of
- *   ordinary values passes 65504 in `f16`) or lose the precision a loss
- *   and its gradients depend on. `f16` and `bf16` operands are cast up.
+ *   operands are cast down; integer operands are left alone, and nothing is
+ *   lowered when an operand is `f64`, since the product promotes to `f64`
+ *   anyway and lowering would only discard the other operand's precision.
+ * - **Kept in `f32`**: the reductions `sum`, `mean`, and `prod`; the
+ *   line operations `softmax`, `logSoftmax`, `layerNorm`, and `rmsNorm`;
+ *   and the losses `mseLoss` and `nllLoss` (and so `crossEntropy`) of
+ *   `fino:tensor/nn`. Their results either overflow half precision (a sum
+ *   or product of ordinary values, or a squared difference above 256,
+ *   passes 65504 in `f16`) or lose the precision a loss and its gradients
+ *   depend on. `f16` and `bf16` operands are cast up.
  *
  * Every other operation composes as usual, so its operands promote as the
  * contract says: a lowered product added to an `f32` bias is `f32` again.
@@ -52,11 +56,14 @@ export const AUTOCAST_F32: readonly string[] = Object.freeze([
   'logSoftmax',
   'layerNorm',
   'rmsNorm',
+  'mseLoss',
+  'nllLoss',
 ]);
 
 const lowered = new Set(AUTOCAST_LOWERED);
 const widened = new Set(AUTOCAST_F32);
 const scopes: (AutocastDType | null)[] = [];
+const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as FunctionConstructor;
 
 /** The dtype the innermost {@link autocast} scope lowers to, or `null` outside one. */
 export function autocastDType(): AutocastDType | null {
@@ -69,8 +76,12 @@ export function autocastDType(): AutocastDType | null {
  * inside an enclosing scope.
  *
  * Throws a `TypeError` when `dtype` is not `'f16'`, `'bf16'`, or `null`,
- * and when `fn` returns a promise: whatever it composed after its first
- * `await` would escape the scope, so await outside it instead.
+ * and when `fn` is an `async` function, before calling it: whatever it
+ * composed after its first `await` would escape the scope, so await
+ * outside it instead. A plain function that returns a promise or other
+ * thenable has already run by then; that also throws, after a rejection
+ * handler is attached to the thenable so its failure is not reported as
+ * unhandled (the caller never receives it to handle).
  */
 export function autocast<T>(dtype: AutocastDType | null, fn: () => T): T {
   if (dtype !== null && dtype !== 'f16' && dtype !== 'bf16') {
@@ -79,6 +90,9 @@ export function autocast<T>(dtype: AutocastDType | null, fn: () => T): T {
     );
   }
   if (typeof fn !== 'function') throw new TypeError('autocast needs a function to run');
+  if ((fn as unknown) instanceof AsyncFunction) {
+    throw new TypeError('autocast cannot run an async function; await outside it');
+  }
   scopes.push(dtype);
   let result: T;
   try {
@@ -86,8 +100,10 @@ export function autocast<T>(dtype: AutocastDType | null, fn: () => T): T {
   } finally {
     scopes.pop();
   }
-  if (typeof (result as { then?: unknown } | null)?.then === 'function') {
-    throw new TypeError('autocast cannot run an async function; await outside it');
+  const then = (result as { then?: unknown } | null)?.then;
+  if (typeof then === 'function') {
+    then.call(result, undefined, () => {});
+    throw new TypeError('autocast cannot run a function that returns a promise; await outside it');
   }
   return result;
 }
@@ -108,6 +124,11 @@ export function autocastOperands<T extends Tensor | number>(
   if (lowered.has(op)) {
     from = ['f32'];
     to = dtype;
+    // An f64 operand promotes the product to f64, so lowering the others
+    // would only lose their precision.
+    if (operands.some((operand) => operand instanceof Tensor && operand.dtype === 'f64')) {
+      return operands;
+    }
   } else if (widened.has(op)) {
     from = ['f16', 'bf16'];
     to = 'f32';

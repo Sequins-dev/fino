@@ -46,7 +46,9 @@
  * delegating to it and replace operations one at a time.
  *
  * Providers are per Realm: each Realm has its own registry, holding only the
- * reference `cpu` provider until something registers another.
+ * built-in providers until something registers another. Public registration
+ * never replaces a built-in type (`cpu`, `blas`) or a type whose devices
+ * were resolved.
  *
  * ## Example
  *

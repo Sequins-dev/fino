@@ -16,6 +16,7 @@ import {
   probeFailures,
   registerProvider,
   registeredTypes,
+  ReferenceBackend,
   requireDType,
   type DeviceBackend,
 } from 'fino:tensor/backend';
@@ -192,6 +193,36 @@ describe('the public registry', () => {
       /invalid priority/,
     );
     t.ok(!registeredTypes().includes('x'), 'nothing was registered');
+  });
+
+  it('never replaces a built-in provider, or one whose devices were resolved', async (t) => {
+    const provider = (type: string) => {
+      const backend = new ReferenceBackend(0, type);
+      return {
+        type,
+        priority: 5,
+        probe: () => Promise.resolve([backend]),
+        probeSync: () => [backend],
+      };
+    };
+    for (const type of ['cpu', 'blas']) {
+      t.throws(() => registerProvider(provider(type)), /is built in and cannot be replaced/);
+    }
+    t.equal((await device('auto')).type, 'cpu', "'auto' still resolves to the reference oracle");
+    const report = await runConformance('cpu', { filter: 'matmul' });
+    t.ok(report.oracle && report.failed === 0, 'the oracle is still the reference backend');
+
+    registerDelegating('oottestresolved');
+    await device('oottestresolved');
+    t.throws(
+      () => registerProvider({ ...provider('oottestresolved'), priority: -1 }),
+      /its devices were resolved; it cannot be replaced/,
+    );
+
+    // A provider nothing has probed yet may still be replaced.
+    registerProvider({ ...provider('oottestunprobed'), priority: -1 });
+    registerDelegating('oottestunprobed');
+    t.equal((await device('oottestunprobed')).type, 'oottestunprobed');
   });
 
   it('reports a probe that throws, and resolves past it', async (t) => {

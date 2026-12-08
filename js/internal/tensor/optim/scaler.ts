@@ -37,7 +37,7 @@ const F32_MIN_NORMAL = 2 ** -126;
 
 /** Options for a {@link GradScaler}. */
 export interface GradScalerOptions {
-  /** The first loss scale, a positive finite `f32` value. Defaults to `65536` (2^16). */
+  /** The first loss scale, a normal finite `f32` value (at least 2^-126). Defaults to `65536` (2^16). */
   initScale?: number | undefined;
   /** What the scale is multiplied by after {@link growthInterval} clean steps; above 1. Defaults to 2. */
   growthFactor?: number | undefined;
@@ -65,8 +65,9 @@ interface Rule {
 
 const RULES: Readonly<Record<keyof GradScalerStateDict, Rule>> = {
   scale: {
-    test: (v) => typeof v === 'number' && v > 0 && v <= F32_MAX,
-    describe: 'a positive finite f32 number',
+    // A subnormal scale would make 1 / scale overflow f32 when unscaling.
+    test: (v) => typeof v === 'number' && v >= F32_MIN_NORMAL && v <= F32_MAX,
+    describe: 'a normal, finite f32 number (2^-126 up to the largest f32)',
   },
   growthFactor: {
     test: (v) => typeof v === 'number' && v > 1 && Number.isFinite(v),
@@ -108,6 +109,8 @@ export class GradScaler {
   #stepped = new Set<AnyOptimizer>();
   #inFlight = new Set<AnyOptimizer>();
   #stepping = new Set<AnyOptimizer>();
+  // Optimizers whose `optimizer.step` rejected this iteration and was not retried successfully.
+  #failed = new Set<AnyOptimizer>();
 
   /** Throws a `RangeError` naming any option outside its range. */
   constructor(options: GradScalerOptions = {}) {
@@ -160,7 +163,9 @@ export class GradScaler {
    *
    * Call it before reading or clipping gradients; {@link step} calls it
    * when it has not been. Each gradient is replaced with its realized
-   * quotient, so `clipGradNorm` afterwards sees true magnitudes.
+   * quotient, so `clipGradNorm` afterwards sees true magnitudes. Parameters
+   * that hold the same gradient tensor are divided once, and each receives
+   * its own realized handle on the quotient.
    *
    * Throws synchronously when `optimizer` is not an optimizer or was
    * disposed, when it was already unscaled since the last {@link update},
@@ -174,34 +179,42 @@ export class GradScaler {
     if (this.#found.has(optimizer) || this.#inFlight.has(optimizer)) {
       throw new Error('this optimizer was already unscaled since the last update()');
     }
-    const measured: { parameter: Parameter; grad: Tensor }[] = [];
-    const seen = new Set<Tensor>();
+    // One entry per gradient tensor, with every parameter holding it.
+    const byGrad = new Map<Tensor, Parameter[]>();
     for (const parameter of optimizer.parameters()) {
       if (parameter.disposed) throw new Error(`${parameter} was disposed`);
       const grad = parameter.grad;
-      if (grad === null || seen.has(grad)) continue;
+      if (grad === null) continue;
       if (grad.dtype === 'f16' || grad.dtype === 'bf16') {
         throw new TypeError(
           `${parameter} has a ${grad.dtype} gradient; loss scaling needs f32 master weights, with autocast doing the half-precision work`,
         );
       }
-      seen.add(grad);
-      measured.push({ parameter, grad });
+      const holders = byGrad.get(grad);
+      if (holders) holders.push(parameter);
+      else byGrad.set(grad, [parameter]);
     }
+    const measured = [...byGrad].map(([grad, holders]) => ({ grad, holders }));
     this.#inFlight.add(optimizer);
     return this.#unscale(optimizer, measured).finally(() => this.#inFlight.delete(optimizer));
   }
 
   async #unscale(
     optimizer: AnyOptimizer,
-    measured: readonly { parameter: Parameter; grad: Tensor }[],
+    measured: readonly { grad: Tensor; holders: readonly Parameter[] }[],
   ): Promise<boolean> {
     const inverse = 1 / this.#scale;
     // One `bool` per device: whether every unscaled element on it is finite.
     // `x - x` is 0 exactly when `x` is finite; infinity and NaN give NaN.
-    const { unscaled, flags } = noGrad(() =>
+    // Each further holder of a shared gradient gets a detached handle on the
+    // quotient, realized with it, so disposing one holder's gradient (as a
+    // step does) leaves the others' intact.
+    const { unscaled, copies, flags } = noGrad(() =>
       tidy(() => {
         const unscaled = measured.map(({ grad }) => keep(grad.mul(inverse)));
+        const copies = measured.map(({ holders }, i) =>
+          holders.slice(1).map(() => keep(unscaled[i]!.detach())),
+        );
         const byDevice = new Map<string, Tensor>();
         for (const value of unscaled) {
           const finite = value.sub(value).eq(0).all();
@@ -209,28 +222,33 @@ export class GradScaler {
           const previous = byDevice.get(key);
           byDevice.set(key, previous ? previous.logicalAnd(finite) : finite);
         }
-        return { unscaled, flags: [...byDevice.values()].map(keep) };
+        return { unscaled, copies, flags: [...byDevice.values()].map(keep) };
       }),
     );
+    const made = [...unscaled, ...copies.flat()];
     let finite = true;
     try {
-      await realize(...unscaled, ...flags);
+      await realize(...made, ...flags);
       for (const flag of flags) if ((await flag.item()) === 0) finite = false;
-      const unchanged = measured.every(
-        ({ parameter, grad }) => !parameter.disposed && parameter.grad === grad,
+      const unchanged = measured.every(({ grad, holders }) =>
+        holders.every((parameter) => !parameter.disposed && parameter.grad === grad),
       );
       if (!unchanged) {
         throw new Error('a gradient was replaced while it was unscaled; nothing was unscaled');
       }
     } catch (error) {
-      for (const tensor of unscaled) tensor.dispose();
+      for (const tensor of made) tensor.dispose();
       throw error;
     } finally {
       for (const flag of flags) flag.dispose();
     }
-    // Each quotient is realized, so replacing (and disposing) its source is safe.
-    measured.forEach(({ parameter }, i) => {
-      parameter.grad = unscaled[i]!;
+    // Every quotient is realized and every check has passed, so the
+    // assignments below cannot fail part way. Replacing a holder's gradient
+    // disposes the shared source, which no holder reads any longer.
+    measured.forEach(({ holders }, i) => {
+      holders.forEach((parameter, k) => {
+        parameter.grad = k === 0 ? unscaled[i]! : copies[i]![k - 1]!;
+      });
     });
     this.#found.set(optimizer, !finite);
     return finite;
@@ -244,8 +262,10 @@ export class GradScaler {
    * A skipped step clears the gradients, as `zeroGrad()` does, leaves every
    * parameter and the optimizer's state as they were, and still realizes
    * the tensors in `options.with`. Otherwise it is `optimizer.step(options)`.
-   * Throws synchronously when `optimizer` was already stepped since the
-   * last update.
+   * When that rejects, this rejects with its error and the optimizer may be
+   * stepped again; until a retry succeeds, {@link update} does not count the
+   * iteration as a clean step. Throws synchronously when `optimizer` was
+   * already stepped since the last update.
    */
   step(optimizer: AnyOptimizer, options: StepOptions = {}): Promise<boolean> {
     this.#checkOptimizer(optimizer);
@@ -265,7 +285,13 @@ export class GradScaler {
       this.#skipped++;
       return false;
     }
-    await optimizer.step(options);
+    try {
+      await optimizer.step(options);
+    } catch (error) {
+      this.#failed.add(optimizer);
+      throw error;
+    }
+    this.#failed.delete(optimizer);
     this.#stepped.add(optimizer);
     return true;
   }
@@ -274,7 +300,10 @@ export class GradScaler {
    * End the iteration and adapt the scale: multiply it by the backoff
    * factor if any optimizer unscaled since the last update had non-finite
    * gradients, otherwise count a clean step and multiply it by the growth
-   * factor once the count reaches the growth interval. The scale stays a
+   * factor once the count reaches the growth interval. An iteration in which
+   * an optimizer's step rejected (and was not retried successfully) did not
+   * overflow and did not train, so it leaves the scale and the count alone.
+   * The scale stays a
    * normal, finite `f32` value: growth that would overflow it, or backoff
    * that would take it below the smallest normal, leaves it as it is.
    *
@@ -289,14 +318,17 @@ export class GradScaler {
       throw new Error('update() needs an unscale() or step() since the last update');
     }
     const overflowed = [...this.#found.values()].some(Boolean);
+    const failed = this.#failed.size > 0;
     this.#found.clear();
     this.#stepped.clear();
+    this.#failed.clear();
     if (overflowed) {
       const next = this.#scale * this.#backoffFactor;
       if (next >= F32_MIN_NORMAL) this.#scale = next;
       this.#growthTracker = 0;
       return;
     }
+    if (failed) return;
     this.#growthTracker++;
     if (this.#growthTracker < this.#growthInterval) return;
     this.#growthTracker = 0;
@@ -338,7 +370,7 @@ export class GradScaler {
     const record = state as unknown as Record<string, unknown>;
     const problems: StateDictProblem[] = [];
     for (const [key, rule] of Object.entries(RULES)) {
-      if (!(key in record)) problems.push({ key, kind: 'missing' });
+      if (!Object.hasOwn(record, key)) problems.push({ key, kind: 'missing' });
       else if (!rule.test(record[key])) {
         problems.push({
           key,
@@ -349,7 +381,7 @@ export class GradScaler {
       }
     }
     for (const key of Object.keys(record)) {
-      if (!(key in RULES)) problems.push({ key, kind: 'unexpected' });
+      if (!Object.hasOwn(RULES, key)) problems.push({ key, kind: 'unexpected' });
     }
     if (problems.length > 0) throw new StateDictError(problems, 'grad scaler');
     this.#scale = state.scale;
