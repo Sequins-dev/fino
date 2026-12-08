@@ -92,6 +92,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:opentelemetry/sdk` | `benchmarks/opentelemetry/sdk.bench.ts` |
 | `fino:opentelemetry/traces` | `benchmarks/opentelemetry/traces.bench.ts` |
 | `fino:parsing/scanner` | `benchmarks/parsing/scanner.bench.ts` |
+| `fino:ratelimit` | `benchmarks/ratelimit.bench.ts` |
 | `fino:retry` | `benchmarks/retry.bench.ts` |
 | `fino:semver` | `benchmarks/semver.bench.ts` |
 
