@@ -14,6 +14,7 @@
  *
  * @internal
  */
+import { fnv1a64 } from 'fino:bytes/checksum';
 import { DiskFileSystem } from 'fino:file';
 import { dirname, extname, isAbsolute, join, normalize, relative, resolve } from 'fino:file/path';
 import { cwd, pid } from '../../process.ts';
@@ -296,12 +297,7 @@ export function offsetToLineColumn(source: string, target: number): GeneratedPos
 
 /** Compute the stable content hash stored in coverage artifacts. @internal */
 export function sourceHash(bytes: Uint8Array): string {
-  let hash = 0xcbf29ce484222325n;
-  for (const byte of bytes) {
-    hash ^= BigInt(byte);
-    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-  }
-  return `fnv64:${hash.toString(16).padStart(16, '0')}`;
+  return `fnv64:${fnv1a64(bytes).toString(16).padStart(16, '0')}`;
 }
 
 /** Construct a two-decimal coverage metric. @internal */

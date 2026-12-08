@@ -38,6 +38,9 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:database/postgres` | not yet benchmarked |
 | `fino:database/sqlite` | `benchmarks/database/sqlite.bench.ts` |
 | `fino:stream` | `benchmarks/stream.bench.ts` |
+| `fino:bytes` | `benchmarks/bytes.bench.ts` |
+| `fino:bytes/cursor` | `benchmarks/bytes/cursor.bench.ts` |
+| `fino:bytes/checksum` | `benchmarks/bytes/checksum.bench.ts` |
 | `fino:process` | `benchmarks/process.bench.ts` |
 | `fino:context` | `benchmarks/context/index.bench.ts` |
 | `fino:ui` | `benchmarks/ui.bench.ts` |

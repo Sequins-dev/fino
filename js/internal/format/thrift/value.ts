@@ -182,7 +182,9 @@ export function skip(protocol: Protocol, type: number): void {
       protocol.readDouble();
       return;
     case TType.STRING:
-      protocol.readBinary();
+      // The wire type cannot say whether the field is text or binary, so
+      // skip it without decoding either way.
+      protocol.skipString();
       return;
     case TType.STRUCT: {
       protocol.readStructBegin();

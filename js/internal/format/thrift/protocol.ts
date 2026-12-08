@@ -298,6 +298,8 @@ export interface Protocol {
   readString(): string;
   /** Reads an opaque binary blob. */
   readBinary(): Uint8Array;
+  /** Advances past a STRING/binary value without decoding or copying it. */
+  skipString(): void;
   /** Finished output bytes (writer mode only). */
   bytes(): Uint8Array;
   /** Reader cursor position in bytes (reader mode); how much has been consumed. */
@@ -324,7 +326,7 @@ export interface Protocol {
  * class MyProtocol extends ProtocolBase implements Protocol {
  *   writeI32(value: number): void {
  *     // this.writer is present because the instance was built without input
- *     this.writer.writeI32BE(value);
+ *     this.writer.writeInt32(value);
  *   }
  *   // ...remaining Protocol methods
  * }

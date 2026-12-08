@@ -45,6 +45,7 @@
  *
  * @internal
  */
+import { fnv1a32Text } from 'fino:bytes/checksum';
 const source = `
 const htmlTypes = new Set(
   'a abbr address area article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark menu meta meter nav noscript object ol optgroup option output p picture pre progress q rp rt ruby s samp script search section select slot small source span strong style sub summary sup table tbody td template textarea tfoot th thead time title tr track u ul var video wbr'.split(' ')
@@ -446,12 +447,7 @@ api.connectLive = connectLive;
 `;
 
 function hash(value: string): string {
-  let out = 2166136261;
-  for (let i = 0; i < value.length; i++) {
-    out ^= value.charCodeAt(i);
-    out = Math.imul(out, 16777619);
-  }
-  return (out >>> 0).toString(16);
+  return fnv1a32Text(value).toString(16);
 }
 
 /**

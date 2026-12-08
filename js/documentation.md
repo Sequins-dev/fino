@@ -95,6 +95,8 @@ architecture; the deep dives cover
   byte streams, buffered I/O state, and async-iterable transforms.
 - [Retries and Backoff](./retry.md) — one retry policy for any operation:
   backoff, jitter, Retry-After, cancellation, and the non-retryable marker.
+- [Bytes, Encodings, and Binary Formats](./bytes.md) — byte views, base64 and
+  hex, binary cursors and varints, and checksums.
 - [Modules and Packages](./modules-and-packages.md) — the import model, public
   API boundaries, and npm installation.
 - [Testing and Benchmarking](./testing-and-benchmarking.md) — the built-in

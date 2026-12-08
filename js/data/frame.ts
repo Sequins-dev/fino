@@ -36,6 +36,7 @@
  * const table = await report.collect();
  * ```
  */
+import { encodeHex } from 'fino:bytes';
 import {
   Field,
   RecordBatch,
@@ -793,8 +794,7 @@ function keyPart(value: unknown): string {
   if (value === null) return 'null';
   if (value === undefined) return 'undefined';
   if (typeof value === 'bigint') return `bigint:${value}`;
-  if (value instanceof Uint8Array)
-    return `bytes:${Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+  if (value instanceof Uint8Array) return `bytes:${encodeHex(value)}`;
   return `${typeof value}:${JSON.stringify(value)}`;
 }
 function rowKey(batch: RecordBatch, keys: string[], index: number): string | null {

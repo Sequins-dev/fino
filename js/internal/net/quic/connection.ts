@@ -405,7 +405,6 @@ const {
   compatibleVersionList,
   ptrField,
   copyFromPtr,
-  _HEX_BYTE,
   cidKey,
   makeCid,
   randomBytes,
@@ -1340,8 +1339,8 @@ export class QuicConnection extends EventTarget {
         `QUIC DATAGRAM size ${payload.byteLength} exceeds maxFrameSize ${this.#options.datagrams.maxFrameSize}`,
       );
     }
-    if (earlyData) this.#reserveEarlyDataBytes(payload.byteLength);
-    if (earlyData) this.#startDeferredHandshake();
+    // Validate against the peer's limit before reserving early-data budget,
+    // so a rejected DATAGRAM never consumes 0-RTT bytes.
     const peerMaxPayload = this.#peerMaxDatagramPayload();
     if (peerMaxPayload === 0) {
       throw new Error('peer did not negotiate QUIC DATAGRAM support');
@@ -1351,6 +1350,8 @@ export class QuicConnection extends EventTarget {
         `QUIC DATAGRAM size ${payload.byteLength} exceeds peer maxDatagramPayload ${peerMaxPayload}`,
       );
     }
+    if (earlyData) this.#reserveEarlyDataBytes(payload.byteLength);
+    if (earlyData) this.#startDeferredHandshake();
     const id = this.#nextDatagramId++;
     if (
       this.#options.datagrams.maxPending > 0 &&

@@ -24,6 +24,7 @@
  *   const ver = version(id.toString()); // 4
  * ```
  */
+import { decodeHex, encodeHex } from 'fino:bytes';
 import { randBytes, cryptoAvailable } from '../internal/openssl.ts';
 // ---------------------------------------------------------------------------
 // Helpers
@@ -36,21 +37,15 @@ function _randomBytes(n: number): Uint8Array {
   randBytes(buf, n);
   return new Uint8Array(buf);
 }
-function _hexByte(b: number): string {
-  return b.toString(16).padStart(2, '0');
-}
 function _bytesToString(b: Uint8Array): string {
-  const h = Array.from(b).map(_hexByte).join('');
+  const h = encodeHex(b);
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 // Validate canonical form: xxxxxxxx-xxxx-Mxxx-Nxxx-xxxxxxxxxxxx (lowercase hex)
 const _RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function _parse(str: string): Uint8Array {
   if (!_RE.test(str)) throw new Error(`Invalid UUID: "${str}"`);
-  const hex = str.replace(/-/g, '');
-  const out = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return out;
+  return decodeHex(str.replace(/-/g, ''));
 }
 // ---------------------------------------------------------------------------
 // v7 monotonic state

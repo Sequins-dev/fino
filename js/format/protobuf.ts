@@ -42,12 +42,13 @@
  * Conformance map:
  *
  * - tags and wire types: `_wireType`, `Writer.tag`, and `Reader.tag`
- * - base-128 varints and ZigZag: `Writer.varint`, `Reader.varint`,
- *   `_encodeScalar`, and `_decodeScalar`
+ * - base-128 varints and ZigZag: the `fino:bytes/cursor` reader and writer
+ *   that `Writer` and `Reader` extend, driven by `_encodeScalar` and
+ *   `_decodeScalar`
  * - length-delimited strings, bytes, and submessages: `_encodeValue` and
  *   `_decodeValue`
  * - packed/expanded repeated fields and last-one-wins: `_decodeMessage`
- * - unknown-field skipping, including deprecated groups: `Reader.skip`
+ * - unknown-field skipping, including deprecated groups: `Reader.skipField`
  *
  * Authoritative references:
  *
@@ -56,6 +57,7 @@
  * - Protocol Buffers language specification:
  *   https://protobuf.dev/reference/protobuf/proto3-spec/
  */
+import { ByteReader, ByteWriter } from 'fino:bytes/cursor';
 
 const _textEncoder = new TextEncoder();
 const _textDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -189,125 +191,35 @@ interface RuntimeField {
   optional: boolean;
 }
 
-class Writer {
-  #buffer = new Uint8Array(64);
-  #length = 0;
-
-  #reserve(additional: number): void {
-    const required = this.#length + additional;
-    if (required <= this.#buffer.byteLength) return;
-    let capacity = this.#buffer.byteLength;
-    while (capacity < required) capacity *= 2;
-    const next = new Uint8Array(capacity);
-    next.set(this.#buffer);
-    this.#buffer = next;
-  }
-
-  byte(value: number): void {
-    this.#reserve(1);
-    this.#buffer[this.#length++] = value;
-  }
-
-  bytes(value: Uint8Array): void {
-    this.#reserve(value.byteLength);
-    this.#buffer.set(value, this.#length);
-    this.#length += value.byteLength;
-  }
-
-  varint(value: bigint): void {
-    if (value < 0n || value > 0xffffffffffffffffn) {
-      throw new ProtobufError(`varint is outside the unsigned 64-bit range: ${value}`);
-    }
-    while (value >= 0x80n) {
-      this.byte(Number(value & 0x7fn) | 0x80);
-      value >>= 7n;
-    }
-    this.byte(Number(value));
+class Writer extends ByteWriter {
+  constructor() {
+    super(64);
   }
 
   tag(fieldNumber: number, wireType: number): void {
-    this.varint(BigInt(fieldNumber * 8 + wireType));
+    this.writeVarUint(fieldNumber * 8 + wireType);
   }
 
   lengthDelimited(value: Uint8Array): void {
-    this.varint(BigInt(value.byteLength));
-    this.bytes(value);
-  }
-
-  fixed32(value: number, signed: boolean): void {
-    const bytes = new Uint8Array(4);
-    const view = new DataView(bytes.buffer);
-    if (signed) view.setInt32(0, value, true);
-    else view.setUint32(0, value, true);
-    this.bytes(bytes);
-  }
-
-  float(value: number): void {
-    const bytes = new Uint8Array(4);
-    new DataView(bytes.buffer).setFloat32(0, value, true);
-    this.bytes(bytes);
-  }
-
-  fixed64(value: bigint, signed: boolean): void {
-    const bytes = new Uint8Array(8);
-    const view = new DataView(bytes.buffer);
-    if (signed) view.setBigInt64(0, value, true);
-    else view.setBigUint64(0, value, true);
-    this.bytes(bytes);
-  }
-
-  double(value: number): void {
-    const bytes = new Uint8Array(8);
-    new DataView(bytes.buffer).setFloat64(0, value, true);
-    this.bytes(bytes);
+    this.writeVarUint(value.byteLength);
+    this.writeBytes(value);
   }
 
   finish(): Uint8Array {
-    return this.#buffer.slice(0, this.#length);
+    return this.bytes().slice();
   }
 }
 
-class Reader {
-  readonly bytes: Uint8Array;
-  offset = 0;
-  readonly end: number;
-
-  constructor(bytes: Uint8Array, start = 0, end = bytes.byteLength) {
-    this.bytes = bytes;
-    this.offset = start;
-    this.end = end;
-  }
-
-  get done(): boolean {
-    return this.offset >= this.end;
-  }
-
-  #require(size: number): void {
-    if (size < 0 || this.offset + size > this.end) {
-      throw new ProtobufError('truncated protobuf message', this.offset);
-    }
-  }
-
-  varint(): bigint {
-    const start = this.offset;
-    let value = 0n;
-    for (let shift = 0n; shift < 70n; shift += 7n) {
-      this.#require(1);
-      const byte = this.bytes[this.offset++]!;
-      if (shift === 63n && byte > 1) {
-        throw new ProtobufError('varint exceeds 64 bits', start);
-      }
-      value |= BigInt(byte & 0x7f) << shift;
-      if ((byte & 0x80) === 0) return value;
-    }
-    throw new ProtobufError('varint exceeds 10 bytes', start);
+class Reader extends ByteReader {
+  protected override error(message: string, offset: number): Error {
+    return new ProtobufError(message, offset);
   }
 
   tag(): { number: number; wireType: number } {
-    const offset = this.offset;
-    const tag = this.varint();
-    const wireType = Number(tag & 7n);
-    const number = Number(tag >> 3n);
+    const offset = this.position;
+    const tag = this.readVarUint();
+    const wireType = tag & 7;
+    const number = Math.floor(tag / 8);
     if (number < 1 || number > _maxFieldNumber) {
       throw new ProtobufError(`invalid field number ${number}`, offset);
     }
@@ -318,70 +230,23 @@ class Reader {
   }
 
   length(): number {
-    const offset = this.offset;
-    const value = this.varint();
-    if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new ProtobufError('length exceeds JavaScript safe integer range', offset);
-    }
-    const length = Number(value);
-    this.#require(length);
+    const offset = this.position;
+    const length = this.readVarUint();
+    if (length > this.remaining) throw new ProtobufError('truncated protobuf message', offset);
     return length;
   }
 
-  slice(length: number): Uint8Array {
-    this.#require(length);
-    const value = this.bytes.subarray(this.offset, this.offset + length);
-    this.offset += length;
-    return value;
-  }
-
-  fixed32(signed: boolean): number {
-    this.#require(4);
-    const view = new DataView(this.bytes.buffer, this.bytes.byteOffset + this.offset, 4);
-    this.offset += 4;
-    return signed ? view.getInt32(0, true) : view.getUint32(0, true);
-  }
-
-  float(): number {
-    this.#require(4);
-    const value = new DataView(
-      this.bytes.buffer,
-      this.bytes.byteOffset + this.offset,
-      4,
-    ).getFloat32(0, true);
-    this.offset += 4;
-    return value;
-  }
-
-  fixed64(signed: boolean): bigint {
-    this.#require(8);
-    const view = new DataView(this.bytes.buffer, this.bytes.byteOffset + this.offset, 8);
-    this.offset += 8;
-    return signed ? view.getBigInt64(0, true) : view.getBigUint64(0, true);
-  }
-
-  double(): number {
-    this.#require(8);
-    const value = new DataView(
-      this.bytes.buffer,
-      this.bytes.byteOffset + this.offset,
-      8,
-    ).getFloat64(0, true);
-    this.offset += 8;
-    return value;
-  }
-
-  skip(wireType: number, fieldNumber: number): void {
+  skipField(wireType: number, fieldNumber: number): void {
     if (wireType === 0) {
-      this.varint();
+      this.readBigVarUint();
       return;
     }
     if (wireType === 1) {
-      this.slice(8);
+      this.skip(8);
       return;
     }
     if (wireType === 2) {
-      this.slice(this.length());
+      this.skip(this.length());
       return;
     }
     if (wireType === 3) {
@@ -389,22 +254,22 @@ class Reader {
         const tag = this.tag();
         if (tag.wireType === 4) {
           if (tag.number !== fieldNumber) {
-            throw new ProtobufError('mismatched end-group field number', this.offset);
+            throw new ProtobufError('mismatched end-group field number', this.position);
           }
           return;
         }
-        this.skip(tag.wireType, tag.number);
+        this.skipField(tag.wireType, tag.number);
       }
-      throw new ProtobufError('unterminated group', this.offset);
+      throw new ProtobufError('unterminated group', this.position);
     }
     if (wireType === 4) {
-      throw new ProtobufError('unexpected end-group tag', this.offset);
+      throw new ProtobufError('unexpected end-group tag', this.position);
     }
     if (wireType === 5) {
-      this.slice(4);
+      this.skip(4);
       return;
     }
-    throw new ProtobufError(`invalid wire type ${wireType}`, this.offset);
+    throw new ProtobufError(`invalid wire type ${wireType}`, this.position);
   }
 }
 
@@ -451,34 +316,33 @@ function _bigint(value: unknown, type: ScalarType, signed: boolean): bigint {
 function _encodeScalar(writer: Writer, type: ScalarType, value: unknown): void {
   if (type === 'bool') {
     if (typeof value !== 'boolean') throw new ProtobufError('bool field requires a boolean');
-    writer.varint(value ? 1n : 0n);
+    writer.writeUint8(value ? 1 : 0);
   } else if (type === 'int32' || type === 'enum') {
     const number = _integer(value, type, -0x80000000, 0x7fffffff);
-    writer.varint(BigInt.asUintN(64, BigInt(number)));
+    // Negative int32 values are sign-extended to ten bytes on the wire.
+    writer.writeVarUint(number >= 0 ? number : BigInt.asUintN(64, BigInt(number)));
   } else if (type === 'uint32') {
-    writer.varint(BigInt(_integer(value, type, 0, 0xffffffff)));
+    writer.writeVarUint(_integer(value, type, 0, 0xffffffff));
   } else if (type === 'sint32') {
-    const number = BigInt(_integer(value, type, -0x80000000, 0x7fffffff));
-    writer.varint(BigInt.asUintN(32, (number << 1n) ^ (number >> 31n)));
+    writer.writeZigZag32(_integer(value, type, -0x80000000, 0x7fffffff));
   } else if (type === 'int64') {
-    writer.varint(BigInt.asUintN(64, _bigint(value, type, true)));
+    writer.writeVarUint(BigInt.asUintN(64, _bigint(value, type, true)));
   } else if (type === 'uint64') {
-    writer.varint(_bigint(value, type, false));
+    writer.writeVarUint(_bigint(value, type, false));
   } else if (type === 'sint64') {
-    const number = _bigint(value, type, true);
-    writer.varint(BigInt.asUintN(64, (number << 1n) ^ (number >> 63n)));
+    writer.writeBigZigZag(_bigint(value, type, true));
   } else if (type === 'fixed32') {
-    writer.fixed32(_integer(value, type, 0, 0xffffffff), false);
+    writer.writeUint32(_integer(value, type, 0, 0xffffffff), true);
   } else if (type === 'sfixed32') {
-    writer.fixed32(_integer(value, type, -0x80000000, 0x7fffffff), true);
+    writer.writeInt32(_integer(value, type, -0x80000000, 0x7fffffff), true);
   } else if (type === 'float') {
-    writer.float(_number(value, type));
+    writer.writeFloat32(_number(value, type), true);
   } else if (type === 'fixed64') {
-    writer.fixed64(_bigint(value, type, false), false);
+    writer.writeBigUint64(_bigint(value, type, false), true);
   } else if (type === 'sfixed64') {
-    writer.fixed64(_bigint(value, type, true), true);
+    writer.writeBigInt64(_bigint(value, type, true), true);
   } else if (type === 'double') {
-    writer.double(_number(value, type));
+    writer.writeFloat64(_number(value, type), true);
   } else {
     throw new ProtobufError(`${type} is not a scalar wire value`);
   }
@@ -530,39 +394,39 @@ function _isDefault(type: ScalarType | AnyCodec, value: unknown): boolean {
 }
 
 function _decodeScalar(reader: Reader, type: ScalarType): unknown {
-  if (type === 'bool') return reader.varint() !== 0n;
-  if (type === 'int32' || type === 'enum') return Number(BigInt.asIntN(32, reader.varint()));
-  if (type === 'uint32') return Number(BigInt.asUintN(32, reader.varint()));
-  if (type === 'sint32') {
-    const value = BigInt.asUintN(32, reader.varint());
-    return Number(BigInt.asIntN(32, (value >> 1n) ^ -(value & 1n)));
+  if (type === 'bool') {
+    const start = reader.position;
+    if (reader.readVarUint32() !== 0) return true;
+    // Zero low bits: only the full 64-bit value decides.
+    reader.seek(start);
+    return reader.readBigVarUint() !== 0n;
   }
-  if (type === 'int64') return BigInt.asIntN(64, reader.varint());
-  if (type === 'uint64') return BigInt.asUintN(64, reader.varint());
-  if (type === 'sint64') {
-    const value = BigInt.asUintN(64, reader.varint());
-    return BigInt.asIntN(64, (value >> 1n) ^ -(value & 1n));
-  }
-  if (type === 'fixed32') return reader.fixed32(false);
-  if (type === 'sfixed32') return reader.fixed32(true);
-  if (type === 'float') return reader.float();
-  if (type === 'fixed64') return reader.fixed64(false);
-  if (type === 'sfixed64') return reader.fixed64(true);
-  if (type === 'double') return reader.double();
-  throw new ProtobufError(`${type} is not a scalar wire value`, reader.offset);
+  if (type === 'int32' || type === 'enum') return reader.readVarUint32() | 0;
+  if (type === 'uint32') return reader.readVarUint32();
+  if (type === 'sint32') return reader.readZigZag32();
+  if (type === 'int64') return BigInt.asIntN(64, reader.readBigVarUint());
+  if (type === 'uint64') return reader.readBigVarUint();
+  if (type === 'sint64') return reader.readBigZigZag();
+  if (type === 'fixed32') return reader.readUint32(true);
+  if (type === 'sfixed32') return reader.readInt32(true);
+  if (type === 'float') return reader.readFloat32(true);
+  if (type === 'fixed64') return reader.readBigUint64(true);
+  if (type === 'sfixed64') return reader.readBigInt64(true);
+  if (type === 'double') return reader.readFloat64(true);
+  throw new ProtobufError(`${type} is not a scalar wire value`, reader.position);
 }
 
 function _decodeValue(reader: Reader, type: ScalarType | AnyCodec): unknown {
-  if (_isCodec(type)) return type.decode(reader.slice(reader.length()));
+  if (_isCodec(type)) return type.decode(reader.readBytes(reader.length()));
   if (type === 'string') {
-    const offset = reader.offset;
+    const offset = reader.position;
     try {
-      return _textDecoder.decode(reader.slice(reader.length()));
+      return _textDecoder.decode(reader.readBytes(reader.length()));
     } catch {
       throw new ProtobufError('string field is not valid UTF-8', offset);
     }
   }
-  if (type === 'bytes') return reader.slice(reader.length()).slice();
+  if (type === 'bytes') return reader.readBytes(reader.length()).slice();
   return _decodeScalar(reader, type);
 }
 
@@ -674,19 +538,19 @@ function _decodeMessage(
     const tag = reader.tag();
     const field = byNumber.get(tag.number);
     if (field === undefined) {
-      reader.skip(tag.wireType, tag.number);
+      reader.skipField(tag.wireType, tag.number);
       continue;
     }
     const wireType = _wireType(field.type);
     if (field.repeated && _isPackable(field.type) && tag.wireType === 2) {
       const length = reader.length();
-      const packed = new Reader(reader.slice(length));
+      const packed = new Reader(reader.readBytes(length));
       const list = value[field.name] as unknown[];
       while (!packed.done) list.push(_decodeScalar(packed, field.type as ScalarType));
       continue;
     }
     if (tag.wireType !== wireType) {
-      reader.skip(tag.wireType, tag.number);
+      reader.skipField(tag.wireType, tag.number);
       continue;
     }
     const decoded = _decodeValue(reader, field.type);

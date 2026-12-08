@@ -33,6 +33,8 @@
  *
  * @internal
  */
+// Decoders build thrift's reader so truncated pages raise ThriftError like
+// the rest of the Parquet metadata path.
 import { ByteReader } from 'internal:format/thrift';
 import { PType, ParquetError } from './types.ts';
 import { decodeRleHybrid } from './levels.ts';
@@ -227,6 +229,6 @@ function toBytes(value: unknown): Uint8Array {
 export function decodeDictionaryIndices(bytes: Uint8Array, count: number): number[] {
   if (bytes.byteLength === 0) return count === 0 ? [] : new Array(count).fill(0);
   const r = new ByteReader(bytes);
-  const bitWidth = r.readU8();
+  const bitWidth = r.readUint8();
   return decodeRleHybrid(r, bitWidth, count);
 }

@@ -88,6 +88,7 @@
  *   - POSIX pax/tar format: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html
  *   - gzip file format: https://www.rfc-editor.org/rfc/rfc1952
  */
+import { crc32 } from 'fino:bytes/checksum';
 import { DiskFileSystem } from './file/fs.ts';
 import { ConfinedDirectory } from './internal/file/confined.ts';
 import { compress, decompress } from 'fino:compress';
@@ -564,25 +565,6 @@ function dosToDate(dosDate: number, dosTime: number): Date {
   const minute = (dosTime >> 5) & 63;
   const second = (dosTime & 31) * 2;
   return new Date(year, Math.max(0, month), Math.max(1, day), hour, minute, second);
-}
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let j = 0; j < 8; j++) {
-      c = c & 1 ? 3988292384 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-function crc32(data: ArchiveInput): number {
-  const bytes = toU8(data);
-  let crc = 4294967295;
-  for (let i = 0; i < bytes.byteLength; i++) {
-    crc = CRC32_TABLE[(crc ^ bytes[i]!) & 255]! ^ (crc >>> 8);
-  }
-  return (crc ^ 4294967295) >>> 0;
 }
 function writeAscii(view: Uint8Array, offset: number, width: number, value: string | number): void {
   const text = String(value);

@@ -103,7 +103,7 @@
  *
  * WHATWG Fetch Standard: https://fetch.spec.whatwg.org/
  */
-import { collectBytes } from 'internal:bytes';
+import { collectBytes, decodeBase64, encodeBase64 } from 'fino:bytes';
 import { lookup } from 'fino:net/dns';
 import { Socket } from 'fino:net/socket';
 import { TlsSocket } from 'fino:net/tls';
@@ -128,7 +128,7 @@ import type { CancelablePromise } from 'internal:runtime/loop';
 import * as openssl from '../internal/openssl.ts';
 import { _resolveObjectURL } from './url.ts';
 import { _getBlobBytes } from './blob.ts';
-import { atob, DOMException } from './encoding.ts';
+import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
@@ -528,10 +528,12 @@ function _percentDecodeDataBytes(input: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 function _base64DataBytes(input: string): Uint8Array {
-  const binary = atob(input.replace(/[\t\n\f\r ]+/g, ''));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
+  // Lenient decoding is the WHATWG forgiving-base64 algorithm.
+  try {
+    return decodeBase64(input);
+  } catch {
+    throw new TypeError('fetch: data URL is not valid base64');
+  }
 }
 function _fetchDataURL(url: string, method: string): Response {
   const comma = url.indexOf(',');
@@ -1605,19 +1607,7 @@ function _checkIntegrity(bytes: Uint8Array, integrity: string): void {
   };
   const alg = algMap[hashAlias];
   if (!alg) throw new TypeError(`integrity: unsupported hash algorithm "${hashAlias}"`);
-  const actual = openssl.digest(alg, bytes);
-  // base64-encode actual
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  let actualB64 = '';
-  for (let i = 0; i < actual.length; i += 3) {
-    const b0 = actual[i]!;
-    const b1 = actual[i + 1] ?? 0;
-    const b2 = actual[i + 2] ?? 0;
-    actualB64 += chars[b0 >> 2]! + chars[((b0 & 3) << 4) | (b1 >> 4)]!;
-    actualB64 += i + 1 < actual.length ? chars[((b1 & 15) << 2) | (b2 >> 6)]! : '=';
-    actualB64 += i + 2 < actual.length ? chars[b2 & 63]! : '=';
-  }
-  if (actualB64 !== expectedB64) {
+  if (encodeBase64(openssl.digest(alg, bytes)) !== expectedB64) {
     throw new TypeError(`integrity check failed: expected ${token}`);
   }
 }

@@ -43,48 +43,19 @@
  *
  * @internal
  */
+import { decodeBase64, encodeBase64, encodeHex } from 'fino:bytes';
 import { digest, hmac, pbkdf2 } from '../../openssl.ts';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-const b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 function bytes(value: string): Uint8Array {
   return enc.encode(value);
 }
-function hex(input: Uint8Array): string {
-  return Array.from(input, (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-function base64(input: Uint8Array): string {
-  let out = '';
-  for (let index = 0; index < input.length; index += 3) {
-    const a = input[index]!;
-    const b = input[index + 1];
-    const c = input[index + 2];
-    out += b64chars[a >> 2];
-    out += b === undefined ? b64chars[(a & 3) << 4] + '==' : b64chars[((a & 3) << 4) | (b >> 4)];
-    if (b !== undefined)
-      out +=
-        c === undefined
-          ? b64chars[(b & 15) << 2] + '='
-          : b64chars[((b & 15) << 2) | (c >> 6)] + b64chars[c & 63];
-  }
-  return out;
-}
 function unbase64(value: string): Uint8Array {
-  const clean = value.replace(/=+$/, '');
-  const out: number[] = [];
-  let buffer = 0;
-  let bits = 0;
-  for (const ch of clean) {
-    const n = b64chars.indexOf(ch);
-    if (n < 0) throw new Error('Invalid base64');
-    buffer = (buffer << 6) | n;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push((buffer >> bits) & 0xff);
-    }
+  try {
+    return decodeBase64(value);
+  } catch {
+    throw new Error('Invalid base64');
   }
-  return new Uint8Array(out);
 }
 function xor(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length);
@@ -130,8 +101,8 @@ function saslName(name: string): string {
  * ```
  */
 export function md5Password(password: string, user: string, salt: Uint8Array): string {
-  const inner = hex(md5(bytes(password + user)));
-  return 'md5' + hex(md5(new Uint8Array([...bytes(inner), ...salt])));
+  const inner = encodeHex(md5(bytes(password + user)));
+  return 'md5' + encodeHex(md5(new Uint8Array([...bytes(inner), ...salt])));
 }
 function md5(data: Uint8Array): Uint8Array {
   const msgLen = data.length;
@@ -251,7 +222,7 @@ export class ScramSha256Client {
    */
   constructor(password: string, nonce?: string) {
     this.#password = password;
-    this.#nonce = nonce ?? base64(crypto.getRandomValues(new Uint8Array(18)));
+    this.#nonce = nonce ?? encodeBase64(crypto.getRandomValues(new Uint8Array(18)));
   }
   /**
    * Builds and records the client-first-message-bare for a username.
@@ -339,8 +310,8 @@ export class ScramSha256Client {
     const clientSignature = hmac('sha-256', storedKey, bytes(authMessage));
     const clientProof = xor(clientKey, clientSignature);
     const serverKey = hmac('sha-256', saltedPassword, bytes('Server Key'));
-    this.#serverSignature = base64(hmac('sha-256', serverKey, bytes(authMessage)));
-    return `${clientFinalWithoutProof},p=${base64(clientProof)}`;
+    this.#serverSignature = encodeBase64(hmac('sha-256', serverKey, bytes(authMessage)));
+    return `${clientFinalWithoutProof},p=${encodeBase64(clientProof)}`;
   }
   /**
    * Authenticates the server from its final SCRAM message.

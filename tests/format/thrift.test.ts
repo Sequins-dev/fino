@@ -458,6 +458,55 @@ describe('thrift skip', () => {
     });
   }
 });
+describe('thrift skip of STRING values', () => {
+  for (const [name, Ctor] of PROTOCOLS) {
+    it(`${name}: skips text and binary without decoding`, (t) => {
+      const w = new Ctor();
+      w.writeStructBegin();
+      w.writeFieldBegin('', TType.STRING, 1);
+      w.writeString('quote " slash \\ unicode \u00e9 \u{1f600} \n');
+      w.writeFieldEnd();
+      w.writeFieldBegin('', TType.STRING, 2);
+      w.writeBinary(new Uint8Array([0xff, 0xfe, 0x00, 0x80]));
+      w.writeFieldEnd();
+      w.writeFieldBegin('', TType.I32, 3);
+      w.writeI32(77);
+      w.writeFieldEnd();
+      w.writeFieldStop();
+      w.writeStructEnd();
+      const r = new Ctor(w.bytes());
+      const decode = () => {
+        throw new Error('skip must not decode');
+      };
+      (r as { readString: () => string }).readString = decode;
+      (r as { readBinary: () => Uint8Array }).readBinary = decode as () => Uint8Array;
+      r.readStructBegin();
+      for (const id of [1, 2]) {
+        const f = r.readFieldBegin();
+        t.equal(f.id, id);
+        skip(r, f.type);
+        r.readFieldEnd();
+      }
+      t.equal(r.readFieldBegin().id, 3);
+      t.equal(r.readI32(), 77, 'reached the field after both skipped strings');
+    });
+
+    it(`${name}: raises ThriftError for a truncated skipped string`, (t) => {
+      const w = new Ctor();
+      w.writeStructBegin();
+      w.writeFieldBegin('', TType.STRING, 1);
+      w.writeString('truncate me please');
+      w.writeFieldEnd();
+      w.writeFieldStop();
+      w.writeStructEnd();
+      const bytes = w.bytes();
+      const r = new Ctor(bytes.subarray(0, bytes.indexOf(0x6d /* 'm' */)));
+      r.readStructBegin();
+      const f = r.readFieldBegin();
+      t.throws(() => skip(r, f.type), ThriftError);
+    });
+  }
+});
 describe('thrift compact known byte vectors', () => {
   it('zig-zag + field header + bool-in-header', (t) => {
     const w = new CompactProtocol();
@@ -518,6 +567,21 @@ describe('thrift binary strict + legacy', () => {
     t.equal(h.name, 'go', 'legacy name');
     t.equal(h.type, TMessageType.CALL, 'legacy type');
     t.equal(h.seqid, 11, 'legacy seqid');
+  });
+});
+describe('thrift JSON binary', () => {
+  it('reads padded and unpadded base64 and rejects malformed binary', (t) => {
+    const read = (text: string) => {
+      const r = new JSONProtocol(new TextEncoder().encode(text));
+      return r.readBinary();
+    };
+    const w = new JSONProtocol();
+    w.writeBinary(new Uint8Array([0xfb, 0xff, 0x01]));
+    t.equal(new TextDecoder().decode(w.bytes()), '"+/8B"');
+    t.deepEqual(read('"AQ=="'), new Uint8Array([1]));
+    t.deepEqual(read('"AQ"'), new Uint8Array([1]));
+    t.throws(() => read('"A"'), ThriftError, 'impossible length');
+    t.throws(() => read('"A*=="'), ThriftError, 'foreign character');
   });
 });
 describe('thrift cross-protocol independence + errors', () => {

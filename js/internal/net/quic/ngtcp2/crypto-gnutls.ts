@@ -51,6 +51,7 @@
  *
  * @internal
  */
+import { encodeHex } from 'fino:bytes';
 import { FfiCallback, Pointer, type dlopen, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst, type LibraryCandidate } from 'internal:ffi/library';
 import { freeNative } from 'internal:runtime/libc';
@@ -471,9 +472,7 @@ function datumBytes(datum: ArrayBuffer | null): Uint8Array {
   return Pointer.copyFrom(data, len) as Uint8Array;
 }
 function hex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i++) out += bytes[i].toString(16).padStart(2, '0');
-  return out;
+  return encodeHex(bytes);
 }
 function checkedPointerHandle(out: ArrayBuffer, context: string): ArrayBuffer {
   if (pointerAddress(out) === 0n) throw new Error(`${context} returned NULL`);

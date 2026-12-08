@@ -364,7 +364,7 @@ export interface SrvRecord {
  * import { Resolver } from 'fino:net/dns';
  *
  * const [ds] = await new Resolver({ dnssec: true }).resolve('example.com', 'DS');
- * const hex = Array.from(ds.digest, (b) => b.toString(16).padStart(2, '0')).join('');
+ * const hex = encodeHex(ds.digest); // from 'fino:bytes'
  * console.log(ds.keyTag, ds.algorithm, ds.digestType, hex);
  * ```
  */

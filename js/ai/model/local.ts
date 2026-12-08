@@ -50,7 +50,7 @@
  * }
  * ```
  */
-import { collectBytes } from 'internal:bytes';
+import { collectBytes } from 'fino:bytes';
 import type {
   ContentPart,
   GenerateRequest,

@@ -53,7 +53,7 @@ import {
 } from 'fino:retry';
 import { resolveQuicOptions } from '../../internal/net/quic/core.ts';
 import { connectionSecurityKey } from '../../internal/net/http/pool.ts';
-import { collectBytes } from 'internal:bytes';
+import { collectBytes } from 'fino:bytes';
 import { Headers, Request, Response, buildWireResponse } from './index.ts';
 import {
   fetch as runtimeFetch,

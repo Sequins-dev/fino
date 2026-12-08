@@ -42,6 +42,7 @@
  * - SMTP AUTH: https://www.rfc-editor.org/rfc/rfc4954
  * - DKIM: https://www.rfc-editor.org/rfc/rfc6376
  */
+import { encodeBase64 } from 'fino:bytes';
 import { hmac, digest } from './internal/openssl.ts';
 import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
 
@@ -240,7 +241,7 @@ export function renderMessage(message: EmailMessage): string {
       const content =
         typeof attachment.content === 'string'
           ? attachment.content
-          : btoa(String.fromCharCode(...attachment.content));
+          : encodeBase64(attachment.content);
       parts.push(
         `--${boundary}\r\nContent-Type: ${attachment.contentType ?? 'application/octet-stream'}\r\nContent-Disposition: attachment; filename="${attachment.filename}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${content}\r\n`,
       );
@@ -280,7 +281,7 @@ export async function send(
 }
 
 function b64(value: string): string {
-  return btoa(value);
+  return encodeBase64(value);
 }
 
 function dotStuff(data: string): string {

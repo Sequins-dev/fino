@@ -7,6 +7,7 @@
  *
  * @internal
  */
+import { fnv1a64Text } from 'fino:bytes/checksum';
 
 /** A source of random numbers and bytes. @internal */
 export interface RandomSource {
@@ -38,12 +39,7 @@ function normalizeSeed(seed: number | bigint | string): bigint {
   if (typeof seed === 'bigint') return seed & MASK_64;
   if (typeof seed === 'number') return BigInt(Math.floor(seed)) & MASK_64;
 
-  let hash = 0xcbf29ce484222325n;
-  for (let index = 0; index < seed.length; index++) {
-    hash = (hash ^ BigInt(seed.charCodeAt(index))) & MASK_64;
-    hash = (hash * 0x100000001b3n) & MASK_64;
-  }
-  return hash;
+  return fnv1a64Text(seed);
 }
 
 function rotateLeft(value: number, shift: number): number {

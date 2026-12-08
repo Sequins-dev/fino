@@ -7,6 +7,14 @@ import * as arrow from 'fino:data/arrow';
 import { Field } from 'fino:data/arrow';
 import { zstdAvailable, snappyAvailable } from 'fino:compress';
 import { readFileMetaData, readPageHeader, writePageHeader } from 'internal:data/parquet/metadata';
+import {
+  decodeDeltaBinaryPacked,
+  decodeDeltaLengthByteArray,
+  encodeDeltaBinaryPacked,
+  encodeDeltaLengthByteArray,
+} from 'internal:data/parquet/delta';
+import { decodeDictionaryIndices } from 'internal:data/parquet/encoding';
+import { ThriftError } from 'internal:format/thrift';
 function roundTrip(
   batch: arrow.RecordBatch,
   compression?: 'uncompressed' | 'snappy' | 'gzip' | 'zstd' | 'brotli',
@@ -562,6 +570,33 @@ describe('parquet errors', () => {
       () => readParquet(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])),
       ParquetError,
       'bad magic',
+    );
+  });
+});
+
+describe('parquet page decoder errors', () => {
+  it('raises ThriftError for truncated delta and RLE pages', (t) => {
+    const delta = encodeDeltaBinaryPacked([1, 5, 9, 1000, -3, 77]);
+    t.deepEqual(decodeDeltaBinaryPacked(delta, 6), [1n, 5n, 9n, 1000n, -3n, 77n]);
+    t.throws(
+      () => decodeDeltaBinaryPacked(delta.subarray(0, delta.byteLength - 3), 6),
+      ThriftError,
+    );
+    const lengths = encodeDeltaLengthByteArray([new Uint8Array([1, 2, 3])]);
+    t.throws(
+      () => decodeDeltaLengthByteArray(lengths.subarray(0, lengths.byteLength - 1), 1),
+      ThriftError,
+    );
+    // Bit width 3, then a bit-packed run header promising 8 values with no data.
+    t.throws(() => decodeDictionaryIndices(new Uint8Array([3, 0x03]), 8), ThriftError);
+  });
+
+  it('raises ThriftError for a delta miniblock wider than 64 bits', (t) => {
+    // block 128, 4 miniblocks, 2 values, first 0, min delta 0, widths [65,0,0,0].
+    const page = new Uint8Array([0x80, 0x01, 4, 2, 0, 0, 65, 0, 0, 0, ...new Array(16).fill(0xff)]);
+    t.throws(
+      () => decodeDeltaBinaryPacked(page, 2),
+      (e) => e instanceof ThriftError && /bit width 65/.test(String(e)),
     );
   });
 });

@@ -27,7 +27,7 @@
  * ```
  *
  */
-import { collectBytes } from 'internal:bytes';
+import { collectBytes } from 'fino:bytes';
 import { Task, type TaskContext } from '../task.ts';
 import { DiskFileSystem } from '../file/fs.ts';
 import { cwd, env, Process } from '../process.ts';

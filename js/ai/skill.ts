@@ -40,6 +40,7 @@
  * const bot = agent({ model: openai({ model: 'gpt-4o' }), skills: registry });
  * ```
  */
+import { decodeBase64 } from 'fino:bytes';
 import { tool } from 'fino:ai/tool';
 import type { Tool } from 'fino:ai/tool';
 import { v } from 'fino:validate';
@@ -395,7 +396,7 @@ function firstString(obj: unknown, keys: string[]): string | undefined {
 function decodeGithubContent(value: unknown): string | null {
   if (!isRecord(value)) return null;
   if (typeof value.content === 'string') {
-    if (value.encoding === 'base64') return atob(value.content.replace(/\s+/g, ''));
+    if (value.encoding === 'base64') return new TextDecoder().decode(decodeBase64(value.content));
     return value.content;
   }
   if (typeof value.download_url === 'string') return null;

@@ -398,7 +398,6 @@ const {
   compatibleVersionList,
   ptrField,
   copyFromPtr,
-  _HEX_BYTE,
   cidKey,
   makeCid,
   randomBytes,

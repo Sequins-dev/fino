@@ -42,56 +42,14 @@
  *
  * @internal
  */
-import { ByteReader, ByteWriter } from 'internal:format/thrift';
+import { BitReader, BitWriter, type ByteReader, ByteWriter } from 'fino:bytes/cursor';
+// Decoders build thrift's reader so truncated pages raise ThriftError like
+// the rest of the Parquet metadata path.
+import { ByteReader as ThriftReader } from 'internal:format/thrift';
 import { PType } from './types.ts';
 const BLOCK_SIZE = 128;
 const MINIBLOCKS = 4;
 const VALUES_PER_MINIBLOCK = BLOCK_SIZE / MINIBLOCKS;
-// LSB-first bit reader/writer over bigint (widths up to 64).
-class BitReader {
-  #r: ByteReader;
-  #cur = 0n;
-  #bits = 0;
-  constructor(r: ByteReader) {
-    this.#r = r;
-  }
-  read(bitWidth: number): bigint {
-    while (this.#bits < bitWidth) {
-      this.#cur |= BigInt(this.#r.readU8()) << BigInt(this.#bits);
-      this.#bits += 8;
-    }
-    const mask = (1n << BigInt(bitWidth)) - 1n;
-    const val = this.#cur & mask;
-    this.#cur >>= BigInt(bitWidth);
-    this.#bits -= bitWidth;
-    return val;
-  }
-}
-class BitWriter {
-  #w: ByteWriter;
-  #cur = 0n;
-  #bits = 0;
-  constructor(w: ByteWriter) {
-    this.#w = w;
-  }
-  write(value: bigint, bitWidth: number): void {
-    const mask = (1n << BigInt(bitWidth)) - 1n;
-    this.#cur |= (value & mask) << BigInt(this.#bits);
-    this.#bits += bitWidth;
-    while (this.#bits >= 8) {
-      this.#w.writeU8(Number(this.#cur & 255n));
-      this.#cur >>= 8n;
-      this.#bits -= 8;
-    }
-  }
-  flush(): void {
-    if (this.#bits > 0) {
-      this.#w.writeU8(Number(this.#cur & 255n));
-      this.#cur = 0n;
-      this.#bits = 0;
-    }
-  }
-}
 function bitsFor(value: bigint): number {
   let n = value < 0n ? -value : value;
   let bits = 0;
@@ -126,24 +84,24 @@ function bitsFor(value: bigint): number {
  * @internal
  */
 export function decodeDeltaBinaryPacked(bytes: Uint8Array, count: number): bigint[] {
-  const r = new ByteReader(bytes);
-  const blockSize = Number(r.readVarint());
-  const miniblocks = Number(r.readVarint());
-  const totalCount = Number(r.readVarint());
+  const r = new ThriftReader(bytes);
+  const blockSize = r.readVarUint();
+  const miniblocks = r.readVarUint();
+  const totalCount = r.readVarUint();
   const valuesPerMiniblock = blockSize / miniblocks;
   const out: bigint[] = [];
   if (totalCount === 0) return out;
-  let value = r.readZigzag64();
+  let value = r.readBigZigZag();
   out.push(value);
   while (out.length < totalCount && out.length < count) {
-    const minDelta = r.readZigzag64();
+    const minDelta = r.readBigZigZag();
     const widths: number[] = [];
-    for (let m = 0; m < miniblocks; m++) widths.push(r.readU8());
+    for (let m = 0; m < miniblocks; m++) widths.push(r.readUint8());
     const bits = new BitReader(r);
     for (let m = 0; m < miniblocks && out.length < totalCount; m++) {
       const width = widths[m]!;
       for (let i = 0; i < valuesPerMiniblock; i++) {
-        const rel = width === 0 ? 0n : bits.read(width);
+        const rel = width === 0 ? 0n : bits.readBig(width);
         value += minDelta + rel;
         if (out.length < totalCount) out.push(value);
       }
@@ -177,19 +135,19 @@ export function decodeDeltaBinaryPacked(bytes: Uint8Array, count: number): bigin
  */
 export function encodeDeltaBinaryPacked(values: (number | bigint)[]): Uint8Array {
   const w = new ByteWriter();
-  w.writeVarint(BLOCK_SIZE);
-  w.writeVarint(MINIBLOCKS);
-  w.writeVarint(values.length);
+  w.writeVarUint(BLOCK_SIZE);
+  w.writeVarUint(MINIBLOCKS);
+  w.writeVarUint(values.length);
   if (values.length === 0) return w.bytes();
   const vals = values.map((v) => BigInt(v));
-  w.writeZigzag64(vals[0]!);
+  w.writeBigZigZag(vals[0]!);
   const deltas: bigint[] = [];
   for (let i = 1; i < vals.length; i++) deltas.push(vals[i]! - vals[i - 1]!);
   for (let start = 0; start < deltas.length; start += BLOCK_SIZE) {
     const block = deltas.slice(start, start + BLOCK_SIZE);
     let minDelta = block[0]!;
     for (const d of block) if (d < minDelta) minDelta = d;
-    w.writeZigzag64(minDelta);
+    w.writeBigZigZag(minDelta);
     // Compute per-miniblock bit widths.
     const rels = block.map((d) => d - minDelta);
     const widths: number[] = [];
@@ -201,14 +159,14 @@ export function encodeDeltaBinaryPacked(values: (number | bigint)[]): Uint8Array
       }
       widths.push(maxBits);
     }
-    for (const width of widths) w.writeU8(width);
+    for (const width of widths) w.writeUint8(width);
     const bits = new BitWriter(w);
     for (let m = 0; m < MINIBLOCKS; m++) {
       const width = widths[m]!;
       if (width === 0) continue;
       for (let i = 0; i < VALUES_PER_MINIBLOCK; i++) {
         const idx = m * VALUES_PER_MINIBLOCK + i;
-        bits.write(idx < rels.length ? rels[idx]! : 0n, width);
+        bits.writeBig(idx < rels.length ? rels[idx]! : 0n, width);
       }
       bits.flush();
     }
@@ -237,7 +195,7 @@ export function encodeDeltaBinaryPacked(values: (number | bigint)[]): Uint8Array
  * @internal
  */
 export function decodeDeltaLengthByteArray(bytes: Uint8Array, count: number): Uint8Array[] {
-  const r = new ByteReader(bytes);
+  const r = new ThriftReader(bytes);
   const lengths = decodeDeltaHeaderInline(r, count);
   const out: Uint8Array[] = [];
   for (let i = 0; i < count; i++) out.push(r.readBytes(Number(lengths[i]!)).slice());
@@ -272,23 +230,23 @@ export function encodeDeltaLengthByteArray(values: Uint8Array[]): Uint8Array {
 }
 // Decode a delta-binary-packed length stream embedded at the reader cursor.
 function decodeDeltaHeaderInline(r: ByteReader, count: number): bigint[] {
-  const blockSize = Number(r.readVarint());
-  const miniblocks = Number(r.readVarint());
-  const totalCount = Number(r.readVarint());
+  const blockSize = r.readVarUint();
+  const miniblocks = r.readVarUint();
+  const totalCount = r.readVarUint();
   const valuesPerMiniblock = blockSize / miniblocks;
   const out: bigint[] = [];
   if (totalCount === 0) return out;
-  let value = r.readZigzag64();
+  let value = r.readBigZigZag();
   out.push(value);
   while (out.length < totalCount) {
-    const minDelta = r.readZigzag64();
+    const minDelta = r.readBigZigZag();
     const widths: number[] = [];
-    for (let m = 0; m < miniblocks; m++) widths.push(r.readU8());
+    for (let m = 0; m < miniblocks; m++) widths.push(r.readUint8());
     const bits = new BitReader(r);
     for (let m = 0; m < miniblocks && out.length < totalCount; m++) {
       const width = widths[m]!;
       for (let i = 0; i < valuesPerMiniblock; i++) {
-        const rel = width === 0 ? 0n : bits.read(width);
+        const rel = width === 0 ? 0n : bits.readBig(width);
         value += minDelta + rel;
         if (out.length < totalCount) out.push(value);
       }
@@ -319,7 +277,7 @@ function decodeDeltaHeaderInline(r: ByteReader, count: number): bigint[] {
  * @internal
  */
 export function decodeDeltaByteArray(bytes: Uint8Array, count: number): Uint8Array[] {
-  const r = new ByteReader(bytes);
+  const r = new ThriftReader(bytes);
   const prefixLengths = decodeDeltaHeaderInline(r, count);
   const suffixLengths = decodeDeltaHeaderInline(r, count);
   const out: Uint8Array[] = [];

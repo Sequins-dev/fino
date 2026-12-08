@@ -10,6 +10,7 @@
  *
  * @internal
  */
+import { decodeBase64, encodeBase64 } from 'fino:bytes';
 import { EnvelopeKind, type EnvelopeKindValue } from 'internal:realm/envelope';
 import { deserialize } from 'internal:serializer';
 import type {
@@ -140,38 +141,27 @@ function errorText(value: unknown): string {
   return String(value);
 }
 
-function toBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-function isCanonicalBase64(text: string): boolean {
-  return (
-    text.length % 4 === 0 &&
-    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)
-  );
-}
-
-function fromBase64(text: string): Uint8Array {
-  if (!isCanonicalBase64(text)) {
-    throw invalidCassette('frame parts must contain canonical base64');
+function decodePart(text: string, index: number): Uint8Array {
+  try {
+    return decodeBase64(text, { strict: true });
+  } catch {
+    throw invalidCassette(`frame ${index} parts must contain canonical base64`);
   }
-  const binary = atob(text);
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
 function invalidCassette(reason: string): TypeError {
   return new TypeError(`Invalid simulation cassette: ${reason}`);
 }
 
-function parseCassette(value: unknown): Cassette {
+// Validation decodes each part once; callers reuse the bytes it returns.
+function parseCassette(value: unknown): { cassette: Cassette; parts: Uint8Array[][] } {
   if (typeof value !== 'object' || value === null) {
     throw invalidCassette('expected an object');
   }
   const candidate = value as { version?: unknown; frames?: unknown };
   if (candidate.version !== 1) throw invalidCassette('version 1 is required');
   if (!Array.isArray(candidate.frames)) throw invalidCassette('frames must be an array');
+  const decoded: Uint8Array[][] = [];
   for (const [index, valueFrame] of candidate.frames.entries()) {
     if (typeof valueFrame !== 'object' || valueFrame === null) {
       throw invalidCassette(`frame ${index} must be an object`);
@@ -194,23 +184,23 @@ function parseCassette(value: unknown): Cassette {
     if (!Array.isArray(frame.parts) || frame.parts.length === 0) {
       throw invalidCassette(`frame ${index} must have serialized parts`);
     }
+    const parts: Uint8Array[] = [];
     for (const part of frame.parts) {
       if (typeof part !== 'string') {
         throw invalidCassette(`frame ${index} parts must be base64 strings`);
       }
-      if (!isCanonicalBase64(part)) {
-        throw invalidCassette(`frame ${index} parts must contain canonical base64`);
-      }
+      parts.push(decodePart(part, index));
     }
+    decoded.push(parts);
   }
-  return candidate as Cassette;
+  return { cassette: candidate as Cassette, parts: decoded };
 }
 
 /** Restore persisted frames to the runtime transport frame contract. @internal */
 export function decodeCassette(value: unknown): TransportFrame[] {
-  const cassette = parseCassette(value);
+  const { cassette, parts: decoded } = parseCassette(value);
   return cassette.frames.map((frame, sequence) => {
-    const parts = frame.parts.map(fromBase64);
+    const parts = decoded[sequence]!;
     return {
       sequence,
       direction: frame.direction,
@@ -451,7 +441,7 @@ export class SimJournal {
         direction: frame.direction,
         kind: frame.kind,
         correlation: frame.correlation,
-        parts: frame.parts.map(toBase64),
+        parts: frame.parts.map((part) => encodeBase64(part)),
       })),
     };
   }

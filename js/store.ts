@@ -35,6 +35,7 @@
  * await sqlite.namespace('users').set('ada', { name: 'Ada' });
  * ```
  */
+import { decodeBase64, encodeBase64 } from 'fino:bytes';
 import { Database } from 'fino:database/sqlite';
 import type { FileSystem } from 'internal:file/provider';
 import { v4 as uuidv4 } from 'fino:uuid';
@@ -365,26 +366,13 @@ type EncodedNode =
   | ['array', EncodedNode[]]
   | ['object', Array<[string, EncodedNode]>];
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-function base64ToBytes(value: string): Uint8Array {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
 function encodeNode(value: unknown, seen: Set<object>): EncodedNode {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new TypeError('SQLite store values require finite numbers');
     return value;
   }
-  if (value instanceof Uint8Array) return ['bytes', bytesToBase64(value)];
+  if (value instanceof Uint8Array) return ['bytes', encodeBase64(value)];
   if (typeof value !== 'object')
     throw new TypeError(`SQLite store cannot encode ${typeof value} values`);
   if (seen.has(value)) throw new TypeError('SQLite store cannot encode cyclic values');
@@ -402,7 +390,7 @@ function encodeNode(value: unknown, seen: Set<object>): EncodedNode {
 
 function decodeNode(value: EncodedNode): unknown {
   if (!Array.isArray(value)) return value;
-  if (value[0] === 'bytes') return base64ToBytes(value[1]);
+  if (value[0] === 'bytes') return decodeBase64(value[1]);
   if (value[0] === 'array') return value[1].map(decodeNode);
   return Object.fromEntries(value[1].map(([key, item]) => [key, decodeNode(item)]));
 }

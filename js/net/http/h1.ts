@@ -57,7 +57,7 @@ import {
 } from './index.ts';
 import type { Request } from './index.ts';
 import { TextEncoder as _TextEncoder } from '../../globals/encoding.ts';
-import { atob } from '../../globals/encoding.ts';
+import { decodeBase64Url } from 'fino:bytes';
 import type { BytesReader, BytesWriter } from '../../internal/stream.ts';
 import type {
   ServerDriver,
@@ -101,13 +101,14 @@ const EMPTY_BYTES = new Uint8Array(0);
 // ---------------------------------------------------------------------------
 // h2c Upgrade helpers
 // ---------------------------------------------------------------------------
-function _decodeBase64Url(s: string): Uint8Array {
-  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-  const raw = atob(padded);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
+function _decodeH2cSettings(req: Request): Uint8Array | null {
+  const header = req.headers.get('http2-settings');
+  if (header === null) return null;
+  try {
+    return decodeBase64Url(header.trim());
+  } catch {
+    return null;
+  }
 }
 function _isH2cUpgrade(req: Request): boolean {
   if ((req.headers.get('upgrade') ?? '').toLowerCase() !== 'h2c') return false;
@@ -583,7 +584,17 @@ export class H1ServerDriver implements ServerDriver {
             const seq = nextSeq++;
             stopAfterSeq = seq;
             parserDone = true;
-            const settingsPayload = _decodeBase64Url(req.headers.get('http2-settings') ?? '');
+            const settingsPayload = _decodeH2cSettings(req);
+            if (settingsPayload === null) {
+              // RFC 7540 §3.2.1: never upgrade without one valid HTTP2-Settings.
+              pending.set(seq, {
+                kind: 'response',
+                prepared: await makeCloseResponse(400, 'Bad Request', req.version),
+                closeAfter: true,
+              });
+              notify();
+              break;
+            }
             pending.set(seq, {
               kind: 'upgrade',
               conn: new _H2cUpgradeTakeover(

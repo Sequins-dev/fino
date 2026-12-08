@@ -74,6 +74,7 @@
 import { Blob, File } from './blob.ts';
 import { encodeUtf8 } from 'internal:encoding';
 import { randBytes } from '../internal/openssl.ts';
+import { encodeBase64Url } from 'fino:bytes';
 // ---------------------------------------------------------------------------
 // Multipart/form-data serialization
 // ---------------------------------------------------------------------------
@@ -88,23 +89,7 @@ import { randBytes } from '../internal/openssl.ts';
 export function _createMultipartBoundary(): string {
   const bytes = new ArrayBuffer(18);
   randBytes(bytes, 18);
-  return '----fino-formdata-' + _base64urlEncodeBytes(new Uint8Array(bytes));
-}
-function _base64urlEncodeBytes(bytes: Uint8Array): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 3) {
-    const a = bytes[i]!;
-    const b = bytes[i + 1];
-    const c = bytes[i + 2];
-    out += chars[a >> 2]!;
-    out += chars[((a & 3) << 4) | ((b ?? 0) >> 4)]!;
-    if (b === undefined) break;
-    out += chars[((b & 15) << 2) | ((c ?? 0) >> 6)]!;
-    if (c === undefined) break;
-    out += chars[c & 63]!;
-  }
-  return out;
+  return '----fino-formdata-' + encodeBase64Url(new Uint8Array(bytes));
 }
 // Escape content-disposition parameter values so names cannot inject headers.
 function _escapeParameter(s: string): string {

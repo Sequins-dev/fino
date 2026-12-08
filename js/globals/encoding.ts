@@ -192,57 +192,45 @@ function decodeUtf16(
 // ---------------------------------------------------------------------------
 // Base64 — btoa / atob
 // ---------------------------------------------------------------------------
-const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-// Reverse lookup: char code → 6-bit value (or -1 for invalid, -2 for '=').
-const BASE64_DECODE = new Int8Array(256).fill(-1);
-for (let i = 0; i < 64; i++) BASE64_DECODE[BASE64_CHARS.charCodeAt(i)] = i;
-BASE64_DECODE[61] = -2;
 /**
  * Encode a Latin-1 binary string to base64 (web `btoa`).
  *
  * Each character of the input is treated as one byte, so the input must be a
  * "binary string" whose character codes are all in [0, 255]. Throws a
- * TypeError if any character code is greater than 255 — encode real text to
+ * `DOMException` named `InvalidCharacterError` if any character code is
+ * greater than 255 — encode real text to
  * UTF-8 bytes with `TextEncoder` first if it may contain non-Latin-1
  * characters. The output is standard base64 with `=` padding.
  *
  * ```ts no_run
  * btoa('hi'); // "aGk="
  *
- * // Base64-encode arbitrary bytes:
- * const bytes = new TextEncoder().encode('héllo');
- * const b64 = btoa(String.fromCharCode(...bytes));
+ * // For bytes or UTF-8 text, prefer fino:bytes, which skips the binary string:
+ * import { encodeBase64 } from 'fino:bytes';
+ * encodeBase64('héllo'); // "aMOpbGxv"
  * ```
  */
 export function btoa(data: string): string {
   const str = String(data);
   for (let i = 0; i < str.length; i++) {
     if (str.charCodeAt(i) > 255) {
-      throw new TypeError(
+      throw new DOMException(
         'btoa: The string to be encoded contains characters outside of the Latin1 range.',
+        'InvalidCharacterError',
       );
     }
   }
-  let out = '';
-  for (let i = 0; i < str.length; i += 3) {
-    const b0 = str.charCodeAt(i);
-    const b1 = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
-    const b2 = i + 2 < str.length ? str.charCodeAt(i + 2) : 0;
-    const rem = str.length - i;
-    out += BASE64_CHARS[b0 >> 2];
-    out += BASE64_CHARS[((b0 & 3) << 4) | (b1 >> 4)];
-    out += rem > 1 ? BASE64_CHARS[((b1 & 15) << 2) | (b2 >> 6)] : '=';
-    out += rem > 2 ? BASE64_CHARS[b2 & 63] : '=';
-  }
-  return out;
+  const bytes = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) bytes[i] = str.charCodeAt(i);
+  return bytes.toBase64();
 }
 /**
  * Decode a base64 string to a Latin-1 binary string (web `atob`).
  *
  * Each character of the result holds one decoded byte. ASCII whitespace
  * (space, tab, LF, CR, FF) in the input is ignored, and missing `=` padding
- * is accepted for valid 2- and 3-character remainders. Throws a TypeError on
- * any other malformed input: characters outside the base64 alphabet,
+ * is accepted for valid 2- and 3-character remainders. Throws a
+ * `DOMException` named `InvalidCharacterError` on any other malformed input: characters outside the base64 alphabet,
  * misplaced padding, or a whitespace-stripped length of `% 4 == 1` (which no
  * padding can make valid).
  *
@@ -250,35 +238,26 @@ export function btoa(data: string): string {
  * atob('aGk='); // "hi"
  * atob('aGk');  // "hi" — missing padding accepted
  *
- * // Recover bytes from base64:
- * const bytes = Uint8Array.from(atob('aGk='), (c) => c.charCodeAt(0));
+ * // To recover bytes, prefer fino:bytes:
+ * import { decodeBase64 } from 'fino:bytes';
+ * decodeBase64('aGk='); // Uint8Array [104, 105]
  * ```
  */
 export function atob(encodedData: string): string {
-  // Strip ASCII whitespace per the spec (spaces, tabs, newlines, CR, FF).
-  let str = String(encodedData).replace(/[\t\n\f\r ]/g, '');
-  // Per spec, length % 4 == 1 is always invalid. Pad 2- and 3-remainder
-  // strings so the 4-byte loop below works without requiring explicit padding.
-  const rem = str.length % 4;
-  if (rem === 1) {
-    throw new TypeError('atob: The string to be decoded is not correctly encoded.');
-  } else if (rem === 2) {
-    str += '==';
-  } else if (rem === 3) {
-    str += '=';
+  // The engine's lenient decoder implements the WHATWG forgiving-base64
+  // algorithm: ASCII whitespace is skipped and padding is optional.
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.fromBase64(String(encodedData));
+  } catch {
+    throw new DOMException(
+      'atob: The string to be decoded is not correctly encoded.',
+      'InvalidCharacterError',
+    );
   }
   let out = '';
-  for (let i = 0; i < str.length; i += 4) {
-    const v0 = BASE64_DECODE[str.charCodeAt(i)]!;
-    const v1 = BASE64_DECODE[str.charCodeAt(i + 1)]!;
-    const v2 = BASE64_DECODE[str.charCodeAt(i + 2)]!;
-    const v3 = BASE64_DECODE[str.charCodeAt(i + 3)]!;
-    if (v0 < 0 || v1 < 0 || v2 === -1 || v3 === -1 || (v2 === -2 && v3 !== -2)) {
-      throw new TypeError('atob: The string to be decoded is not correctly encoded.');
-    }
-    out += String.fromCharCode((v0 << 2) | (v1 >> 4));
-    if (v2 !== -2) out += String.fromCharCode(((v1 & 15) << 4) | (v2 >> 2));
-    if (v3 !== -2) out += String.fromCharCode(((v2 & 3) << 6) | v3);
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
   }
   return out;
 }

@@ -126,7 +126,7 @@
  *
  * @internal
  */
-import { collectBytes } from 'internal:bytes';
+import { collectBytes } from 'fino:bytes';
 import { TextDecoder } from '../../globals/encoding.ts';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
 import { AbortController, AbortSignal } from '../../globals/abort.ts';
