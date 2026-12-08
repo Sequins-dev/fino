@@ -780,6 +780,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:uuid", "uuid"),
     source_builtin!("fino:tensor", "tensor"),
     source_builtin!("fino:tensor/nn", "tensor/nn"),
+    source_builtin!("fino:tensor/optim", "tensor/optim"),
     source_builtin!("fino:format/markdown", "format/markdown"),
     source_builtin!("fino:format/mdx", "format/mdx"),
     source_builtin!("fino:template", "template"),
@@ -1002,6 +1003,16 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/tensor/nn/functional"
     ),
     source_builtin!("internal:tensor/nn/layers", "internal/tensor/nn/layers"),
+    source_builtin!(
+        "internal:tensor/optim/optimizer",
+        "internal/tensor/optim/optimizer"
+    ),
+    source_builtin!("internal:tensor/optim/rules", "internal/tensor/optim/rules"),
+    source_builtin!("internal:tensor/optim/clip", "internal/tensor/optim/clip"),
+    source_builtin!(
+        "internal:tensor/optim/schedule",
+        "internal/tensor/optim/schedule"
+    ),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",

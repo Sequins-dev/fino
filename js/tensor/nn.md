@@ -12,7 +12,8 @@ rules, and run on any device that runs those operations.
 It provides what a transformer needs and no more: `Linear`, `Embedding`,
 `LayerNorm`, `RMSNorm`, `Dropout`, `Sequential`, `MultiHeadAttention`, and a
 pre-norm `TransformerBlock`; the `crossEntropy`, `nllLoss`, and `mseLoss`
-losses; and the Xavier and Kaiming initialisers. Optimisers are not here yet.
+losses; and the Xavier and Kaiming initialisers. Optimizers are in
+[`fino:tensor/optim`](./optim.md).
 
 ## Building a model
 

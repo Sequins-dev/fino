@@ -14,8 +14,9 @@ exactness, not speed: every float reduction accumulates in `f64`. It is the
 oracle that GPU backends will be tested against. It differentiates
 automatically, in reverse mode, and draws reproducible random numbers from
 explicit seeds. Layers, parameters, and losses for building models are in
-[`fino:tensor/nn`](./tensor/nn.md). GPU devices and optimisers are planned
-and not yet available.
+[`fino:tensor/nn`](./tensor/nn.md), and optimizers in
+[`fino:tensor/optim`](./tensor/optim.md). GPU devices are planned and not
+yet available.
 
 ## Describe, then realize
 
