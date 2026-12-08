@@ -337,6 +337,9 @@
       "fino:realm/self": [
         "./js/realm/self.ts"
       ],
+      "fino:retry": [
+        "./js/retry.ts"
+      ],
       "fino:security": [
         "./js/security/index.ts"
       ],

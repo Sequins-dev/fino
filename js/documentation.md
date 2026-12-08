@@ -93,6 +93,8 @@ architecture; the deep dives cover
   streams, capabilities and isolation, context and topics.
 - [Readers, Writers, and Channels](./streams.md) — typed rendezvous channels,
   byte streams, buffered I/O state, and async-iterable transforms.
+- [Retries and Backoff](./retry.md) — one retry policy for any operation:
+  backoff, jitter, Retry-After, cancellation, and the non-retryable marker.
 - [Modules and Packages](./modules-and-packages.md) — the import model, public
   API boundaries, and npm installation.
 - [Testing and Benchmarking](./testing-and-benchmarking.md) — the built-in

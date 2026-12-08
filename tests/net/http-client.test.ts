@@ -6,6 +6,8 @@ import { serve, serveHttp } from 'fino:net/http/server';
 import type { AcceptedHttpRequest } from 'fino:net/http/server';
 import { Response as HttpResponse } from '../../js/net/http/index.ts';
 import { HttpClient } from 'fino:net/http/client';
+import { topic } from 'fino:context/topic';
+import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
 import { Process, execPath } from 'fino:process';
 import { EventSourceWriter } from 'fino:net/http/eventstream';
 import { BytesWriter } from 'fino:stream';
@@ -292,6 +294,159 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       const retried = await client.request('/retried');
       t.equal(await retried.text(), '/retried');
       t.equal(retried.request.attempt, 2);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+  it('retries 429/503 responses after the Retry-After delay and reports the attempt', async (t) => {
+    const hits: Array<{ path: string; at: number }> = [];
+    const server = serveHttp({ port: 0 }, async (request) => {
+      const path = new URL(request.url).pathname;
+      hits.push({ path, at: performance.now() });
+      const count = hits.filter((hit) => hit.path === path).length;
+      if (path === '/limited' && count === 1)
+        return new HttpResponse('slow down', { status: 429, headers: { 'retry-after': '1' } });
+      if (path === '/unavailable' && count < 3) return new HttpResponse('busy', { status: 503 });
+      if (path === '/post') return new HttpResponse('nope', { status: 503 });
+      return new HttpResponse(`ok ${count}`);
+    });
+    const events: RetryEvent[] = [];
+    const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+      if (event.name === 'fino:net/http/client') events.push(event);
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { maxAttempts: 3, baseDelayMs: 10, jitter: 'none' },
+    });
+    try {
+      const limited = await client.request('/limited');
+      t.equal(await limited.text(), 'ok 2');
+      t.equal(limited.request.attempt, 2);
+      const waited = hits[1]!.at - hits[0]!.at;
+      t.ok(waited >= 900, `Retry-After: 1 delayed the replay (${waited.toFixed(0)}ms)`);
+
+      const unavailable = await client.request('/unavailable');
+      t.equal(await unavailable.text(), 'ok 3');
+      t.deepEqual(
+        events.map((event) => [event.delayMs, event.retryAfter]),
+        [
+          [1000, true],
+          [10, false],
+          [20, false],
+        ],
+        'Retry-After wins when present; backoff otherwise',
+      );
+
+      const post = await client.request('/post', { method: 'POST', body: 'x' });
+      t.equal(post.status, 503, 'non-idempotent requests are never replayed');
+      await post.discard();
+      t.equal(hits.filter((hit) => hit.path === '/post').length, 1);
+    } finally {
+      handle.dispose();
+      await client.close();
+      await server.close();
+    }
+  });
+  it('returns the response when Retry-After exceeds maxRetryAfterMs and aborts a pending wait', async (t) => {
+    let calls = 0;
+    const server = serveHttp({ port: 0 }, async () => {
+      calls++;
+      return new HttpResponse('later', { status: 503, headers: { 'retry-after': '120' } });
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { maxAttempts: 4, maxRetryAfterMs: 5_000 },
+    });
+    try {
+      const res = await client.request('/');
+      t.equal(res.status, 503);
+      t.equal(await res.text(), 'later', 'the final response body is intact');
+      t.equal(calls, 1, 'a 120s Retry-After beyond maxRetryAfterMs is not waited for');
+      // Abort only once the 120s wait has begun, however slow the first attempt is.
+      const controller = new AbortController();
+      const reason = new Error('caller gave up');
+      const waits: RetryEvent[] = [];
+      const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+        if (event.name !== 'fino:net/http/client') return;
+        waits.push(event);
+        setTimeout(() => controller.abort(reason), 5);
+      });
+      const started = performance.now();
+      const aborted = await client
+        .request('/', {
+          retry: { maxAttempts: 2, statuses: [503], maxRetryAfterMs: Infinity },
+          signal: controller.signal,
+        })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+        .finally(() => handle.dispose());
+      t.equal(aborted, reason, 'an abort during a Retry-After wait rejects with its reason');
+      t.deepEqual(
+        waits.map((event) => event.delayMs),
+        [120_000],
+        'the abort landed during the Retry-After wait',
+      );
+      t.ok(performance.now() - started < 60_000, 'the 120s wait was cut short');
+      t.equal(calls, 2, 'no attempt ran after the abort');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+  it('keeps the legacy attempts-only policy: no status retries and no backoff', async (t) => {
+    let calls = 0;
+    const server = serveHttp({ port: 0 }, async () => {
+      calls++;
+      return new HttpResponse('busy', { status: 503, headers: { 'retry-after': '0' } });
+    });
+    const events: RetryEvent[] = [];
+    const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+      if (event.name === 'fino:net/http/client') events.push(event);
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { attempts: 3 },
+    });
+    try {
+      const res = await client.request('/');
+      t.equal(res.status, 503, 'the 503 comes straight back');
+      t.equal(res.request.attempt, 1);
+      await res.discard();
+      t.equal(calls, 1, 'attempts alone never replays a response');
+      const optedIn = await client.request('/', { retry: { statuses: [503] } });
+      await optedIn.discard();
+      t.equal(calls, 4, 'naming a new field opts in to status retries');
+      t.deepEqual(
+        events.map((event) => event.retryAfter),
+        [true, true],
+      );
+    } finally {
+      handle.dispose();
+      await client.close();
+      await server.close();
+    }
+  });
+  it('returns the response for an unbounded Retry-After even without a limit', async (t) => {
+    let calls = 0;
+    const server = serveHttp({ port: 0 }, async () => {
+      calls++;
+      return new HttpResponse('never', {
+        status: 503,
+        headers: { 'retry-after': '9'.repeat(400) },
+      });
+    });
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      retry: { maxAttempts: 3, maxRetryAfterMs: Infinity },
+    });
+    try {
+      const res = await client.request('/');
+      t.equal(res.status, 503);
+      await res.discard();
+      t.equal(calls, 1, 'an overflowing Retry-After is not retried after a short backoff');
     } finally {
       await client.close();
       await server.close();

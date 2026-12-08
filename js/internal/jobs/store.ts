@@ -25,6 +25,7 @@
  */
 import { Database, type DatabaseConnection, type DbValue } from 'fino:database';
 import { v7 as uuidv7 } from 'fino:uuid';
+import { backoffDelayMs as sharedBackoffDelayMs } from 'fino:retry';
 import type { WorkflowState } from 'fino:workflow';
 import type { Store } from 'fino:store';
 import { SerialExecutor } from 'internal:serial-executor';
@@ -1380,10 +1381,15 @@ export class JobsStore {
  * The delay grows exponentially — `baseMs * factor^(attempts - 1)` — and is
  * clamped to `maxMs`. When jitter is enabled the returned value is drawn
  * uniformly from `[0, cap)` ("full jitter"), which spreads a thundering herd
- * of simultaneous retries across the whole window. `random` supplies the
+ * of simultaneous retries across the whole window. This is a thin adapter that
+ * maps the persisted `JobRetryPolicy` field names onto `fino:retry`'s
+ * `backoffDelayMs`, so jobs share the runtime-wide schedule. `random` supplies the
  * uniform `[0, 1)` sample and defaults to `Math.random`, which is
  * deterministic inside a simulated Realm. A `null` policy uses the built-in
- * defaults (`baseMs` 1000, `factor` 2, `maxMs` 60000, jitter on).
+ * defaults (`baseMs` 1000, `factor` 2, `maxMs` 60000, jitter on). It never
+ * throws: a persisted policy with negative numbers retries immediately, junk
+ * numbers fall back to the defaults, and any truthy `jitter` enables jitter.
+ * A jittered policy always draws exactly one `random` sample.
  *
  * ```ts no_run
  * import { backoffDelayMs } from 'internal:jobs/store';
@@ -1401,11 +1407,22 @@ export function backoffDelayMs(
   attempts: number,
   random: () => number = Math.random,
 ): number {
-  const base = policy?.baseMs ?? 1e3;
-  const factor = policy?.factor ?? 2;
-  const maxMs = policy?.maxMs ?? 6e4;
-  const jitter = policy?.jitter ?? true;
-  const cap = Math.min(maxMs, base * Math.pow(factor, Math.max(0, attempts - 1)));
-  if (!jitter) return cap;
-  return random() * cap;
+  return sharedBackoffDelayMs(attempts, {
+    baseDelayMs: persistedDelay(policy?.baseMs, 1e3),
+    factor: persistedDelay(policy?.factor, 2),
+    maxDelayMs: persistedDelay(policy?.maxMs, 6e4),
+    jitter: policy?.jitter == null ? true : Boolean(policy.jitter),
+    random,
+  });
+}
+
+/**
+ * Coerce one persisted policy number into a value the shared schedule accepts.
+ * Rows written before enqueue-time validation may hold negative numbers (which
+ * meant "retry immediately", so they clamp to 0) or junk (which uses the
+ * default). The job-failure path must never throw over a stored policy.
+ */
+function persistedDelay(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) return fallback;
+  return Math.max(0, value);
 }

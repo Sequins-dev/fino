@@ -28,6 +28,7 @@
  * @internal
  */
 import { brotliAvailable, compress } from 'fino:compress';
+import { parseRetryAfter, retry } from 'fino:retry';
 import { Baggage, Resource, nowUnixNano, requireRecord } from './common.ts';
 import type {
   Attributes,
@@ -199,6 +200,8 @@ function responseHeadersObject(response: Response): Record<string, string> {
 async function postOtlp(
   cfg: {
     isShutdown(): boolean;
+    /** Aborted by `shutdown()` so a pending retry wait ends immediately. */
+    shutdownSignal: AbortSignal;
     baseEndpoint: string;
     signalEndpoints: Record<OtlpSignal, string | undefined>;
     headers: Record<string, string>;
@@ -219,10 +222,8 @@ async function postOtlp(
   const { body, encoding } = encodeCompressedBody(sourceBody, cfg.compression);
   const requestBody = toFetchBody(encoding ? body : typeof rawBody === 'string' ? rawBody : body);
   const url = signalUrl(cfg.baseEndpoint, cfg.signalEndpoints, path);
-  let attempt = 0;
-  let backoff = cfg.retry.initialBackoffMillis;
-  while (attempt < cfg.retry.maxAttempts) {
-    attempt++;
+  const attemptExport = async (): Promise<ExportResult> => {
+    if (cfg.isShutdown()) return { code: 'failure' };
     let signal: AbortSignal | undefined;
     if (cfg.timeoutMillis > 0 && typeof AbortSignal.timeout === 'function') {
       signal = AbortSignal.timeout(cfg.timeoutMillis);
@@ -254,11 +255,9 @@ async function postOtlp(
         return globalThis.fetch(url, init);
       });
     } catch (error) {
-      cfg.onError?.(error instanceof Error ? error : new Error(String(error)));
-      if (attempt >= cfg.retry.maxAttempts) return { code: 'failure' };
-      if (backoff > 0) await new Promise((resolve) => setTimeout(resolve, backoff));
-      backoff = backoff > 0 ? backoff * 2 : 0;
-      continue;
+      const failure = error instanceof Error ? error : new Error(String(error));
+      cfg.onError?.(failure);
+      throw failure;
     }
     let responseText = '';
     try {
@@ -266,42 +265,43 @@ async function postOtlp(
     } catch {
       responseText = '';
     }
+    const responseHeaders = responseHeadersObject(response);
     cfg.onResponse?.({
       signal: path,
       url,
       status: response.status,
       ok: Boolean(response.ok),
-      headers: responseHeadersObject(response),
+      headers: responseHeaders,
       bodyText: responseText,
     });
     const partialSuccess = response.ok ? parsePartialSuccessText(responseText) : null;
     if (partialSuccess) cfg.onPartialSuccess?.(partialSuccess);
     if (response.ok) return { code: 'success' };
-    cfg.onError?.(
-      new Error(
-        `OTLP ${path} export failed with status ${response.status}${responseText ? ` body=${responseText}` : ''}`,
-      ),
+    const failure = new Error(
+      `OTLP ${path} export failed with status ${response.status}${responseText ? ` body=${responseText}` : ''}`,
     );
+    cfg.onError?.(failure);
     // 4xx errors (except 429 Too Many Requests) are not retryable.
     if (response.status >= 400 && response.status < 500 && response.status !== 429)
       return { code: 'failure' };
-    if (attempt >= cfg.retry.maxAttempts) return { code: 'failure' };
-    // Respect Retry-After header if present (supports seconds and HTTP-date).
-    const retryAfterHeader = responseHeadersObject(response)['retry-after'];
-    const retryAfterMs = parseRetryAfterHeader(retryAfterHeader);
-    const waitMs = retryAfterMs != null ? retryAfterMs : backoff;
-    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
-    backoff = backoff > 0 ? backoff * 2 : 0;
+    // A Retry-After header (seconds or HTTP-date) overrides the backoff.
+    const retryAfterMs = parseRetryAfter(responseHeaders['retry-after']);
+    throw retryAfterMs === undefined ? failure : Object.assign(failure, { retryAfterMs });
+  };
+  try {
+    return await retry(attemptExport, {
+      name: 'fino:opentelemetry/exporter',
+      maxAttempts: cfg.retry.maxAttempts,
+      // Deterministic doubling from initialBackoffMillis, unbounded, as before.
+      baseDelayMs: cfg.retry.initialBackoffMillis,
+      factor: 2,
+      maxDelayMs: Infinity,
+      jitter: 'none',
+      signal: cfg.shutdownSignal,
+    });
+  } catch {
+    return { code: 'failure' };
   }
-  return { code: 'failure' };
-}
-function parseRetryAfterHeader(value: unknown): number | null {
-  if (typeof value !== 'string' || !value) return null;
-  const seconds = Number(value.trim());
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1e3;
-  const date = new Date(value).getTime();
-  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
-  return null;
 }
 function jsonAnyValue(value: unknown): Record<string, unknown> {
   if (value instanceof Baggage) return { stringValue: value.toString() };
@@ -703,6 +703,9 @@ function normalizeStatus(
  * failures surface only through the returned code and the `onError` callback.
  * Retries honor a `Retry-After` header (seconds or HTTP-date) when present,
  * otherwise they use exponential backoff seeded from `initialBackoffMillis`.
+ * The loop is `fino:retry`'s `retry()`: waits use the Realm timer, each
+ * scheduled retry is published on the `fino:retry` topic, and `shutdown()`
+ * cancels a pending wait so the export resolves to failure immediately.
  *
  * ```typescript no_run
  * import { OTLPHttpJsonExporter } from 'internal:opentelemetry/exporters';
@@ -747,6 +750,8 @@ export class OTLPHttpJsonExporter {
   #onResponse: OtlpExporterOptions['onResponse'] | null;
   /** Set once `shutdown()` runs; after this every export short-circuits to failure. */
   #isShutdown: boolean;
+  /** Aborted by `shutdown()` to cancel pending retry waits. */
+  #shutdown = new AbortController();
   /**
    * Creates an exporter bound to a collector endpoint and export policy.
    *
@@ -804,6 +809,7 @@ export class OTLPHttpJsonExporter {
     return postOtlp(
       {
         isShutdown: () => this.#isShutdown,
+        shutdownSignal: this.#shutdown.signal,
         baseEndpoint: this.#baseEndpoint,
         signalEndpoints: this.#signalEndpoints,
         headers: this.#headers,
@@ -900,5 +906,6 @@ export class OTLPHttpJsonExporter {
    */
   async shutdown(): Promise<void> {
     this.#isShutdown = true;
+    this.#shutdown.abort(new Error('OTLP exporter shut down'));
   }
 }

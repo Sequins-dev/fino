@@ -5,6 +5,7 @@
 import { describe, it } from 'fino:test/test';
 import { Jobs } from 'fino:jobs';
 import { durableTask } from 'fino:task/durable';
+import { nonRetryable } from 'fino:retry';
 import { sqliteAvailable } from 'fino:database/sqlite';
 import { env, exit } from 'fino:process';
 import * as loop from 'internal:runtime/loop';
@@ -60,6 +61,22 @@ describe('fino:jobs durable tasks', { exclusive: true }, () => {
     const done = await jobs.wait(job.id, { timeoutMs: 10_000 });
     t.equal(done.status, 'done', 'scheduler resumed and completed the job');
     t.equal(phases.join(','), 'before,after', 'steps did not re-run across the park');
+  });
+  it('a non-retryable marker dead-letters a durable job without the name in its message', async (t) => {
+    let attempts = 0;
+    const declined = durableTask({
+      name: 'declined',
+      run: async (_input: unknown, ctx) =>
+        ctx.step('charge', () => {
+          attempts++;
+          throw nonRetryable(new Error('card declined'));
+        }),
+    });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [declined], pollIntervalMs: 50 });
+    const job = await jobs.push('declined', null, { retry: { maxAttempts: 4, baseMs: 10 } });
+    const dead = await jobs.wait(job.id, { timeoutMs: 10_000 });
+    t.equal(dead.status, 'dead', 'the structured retryable:false record stops retries');
+    t.equal(attempts, 1, 'no durable retry ran');
   });
   it('signal() wakes a signal-parked job', async (t) => {
     const gate = durableTask({

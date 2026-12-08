@@ -40,6 +40,7 @@
  *
  * @internal
  */
+import { parseDurationMs } from 'internal:duration';
 
 /**
  * Parsed cron specification: the sorted, deduplicated set of allowed values for
@@ -139,15 +140,6 @@ const ALIASES: Record<string, string> = {
   '@monthly': '0 0 1 * *',
   '@yearly': '0 0 1 1 *',
   '@annually': '0 0 1 1 *',
-};
-
-const DURATION_RE = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/;
-const DURATION_SCALE: Record<string, number> = {
-  ms: 1,
-  s: 1e3,
-  m: 6e4,
-  h: 36e5,
-  d: 864e5,
 };
 
 interface FieldRange {
@@ -273,11 +265,10 @@ export function parseCron(spec: string): ScheduleSpec {
   if (text.length === 0) throw new Error('cron expression is empty');
   if (text.startsWith('every:')) {
     const duration = text.slice('every:'.length).trim();
-    const match = DURATION_RE.exec(duration);
-    if (match === null) {
+    const intervalMs = parseDurationMs(duration);
+    if (intervalMs === undefined) {
       throw new Error(`every: duration "${duration}" must match <n><ms|s|m|h|d>`);
     }
-    const intervalMs = Number(match[1]) * DURATION_SCALE[match[2]!]!;
     if (!(intervalMs > 0)) {
       throw new Error(`every: interval must be positive, got "${duration}"`);
     }

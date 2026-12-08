@@ -71,6 +71,7 @@ import {
   type WorkflowWait,
 } from '../workflow.ts';
 import { Context } from 'fino:context';
+import { isRetryable } from 'fino:retry';
 import { memoryStore, type Store } from 'fino:store';
 
 /**
@@ -168,6 +169,10 @@ export interface DurableRunHandle {
   error?: {
     message: string;
     stack?: string;
+    /** Error name when it was not plain `Error`. */
+    name?: string;
+    /** `false` when the failure carried `fino:retry`'s non-retryable marker. */
+    retryable?: false;
   };
 }
 
@@ -215,17 +220,17 @@ function _composeContext(taskCtx: TaskContext, wctx: WorkflowContext): DurableTa
   };
 }
 
-function _errorFromUnknown(err: unknown): {
-  message: string;
-  stack?: string;
-} {
+function _errorFromUnknown(err: unknown): NonNullable<DurableRunHandle['error']> {
+  const marker = isRetryable(err) ? {} : { retryable: false as const };
   if (err instanceof Error) {
     return {
       message: err.message,
       ...(err.stack !== undefined ? { stack: err.stack } : {}),
+      ...(err.name !== 'Error' ? { name: err.name } : {}),
+      ...marker,
     };
   }
-  return { message: String(err) };
+  return { message: String(err), ...marker };
 }
 
 /**

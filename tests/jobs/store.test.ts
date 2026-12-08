@@ -280,6 +280,49 @@ describe('JobsStore', () => {
       }
     }
   });
+  it('backoff never throws over a persisted policy and keeps one random draw', (t) => {
+    const legacy = (fields: Record<string, unknown>) =>
+      ({ maxAttempts: 5, baseMs: 1000, factor: 2, maxMs: 6_000, jitter: true, ...fields }) as any;
+    t.equal(
+      backoffDelayMs(legacy({ baseMs: -50 }), 3, () => 0.5),
+      0,
+      'negative base retries now',
+    );
+    t.equal(
+      backoffDelayMs(legacy({ maxMs: -1 }), 3, () => 0.5),
+      0,
+      'negative max retries now',
+    );
+    t.equal(
+      backoffDelayMs(legacy({ factor: -2 }), 3, () => 0.5),
+      0,
+      'negative factor clamps',
+    );
+    t.equal(
+      backoffDelayMs(legacy({ baseMs: 'x', maxMs: null }), 2, () => 0.5),
+      1000,
+      'junk numbers fall back to the defaults',
+    );
+    t.equal(
+      backoffDelayMs(legacy({ jitter: 'yes' }), 2, () => 0.5),
+      1000,
+      'truthy jitter',
+    );
+    t.equal(
+      backoffDelayMs(legacy({ jitter: 0 }), 2, () => 0.5),
+      2000,
+      'falsy jitter',
+    );
+    let draws = 0;
+    const counting = () => {
+      draws++;
+      return 0.5;
+    };
+    backoffDelayMs(legacy({ baseMs: 0 }), 1, counting);
+    backoffDelayMs(legacy({ baseMs: -10 }), 1, counting);
+    backoffDelayMs(legacy({}), 1, counting);
+    t.equal(draws, 3, 'every jittered delay draws exactly once, as before');
+  });
   it('DDL is idempotent across opens', async (t) => {
     const path = tempPath();
     const first = await JobsStore.open(path);

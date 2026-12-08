@@ -28,6 +28,7 @@
  */
 import { DiskFileSystem } from '../file/fs.ts';
 import { cwd } from '../process.ts';
+import { parseDurationMs } from 'internal:duration';
 import { formatLoadResult, formatLoadScenarioResult, runLoad, runLoadScenario } from '../load.ts';
 import type {
   LoadOptions,
@@ -80,21 +81,14 @@ interface LoadCommandInput {
   quiet?: unknown;
 }
 
-const DURATION_UNITS: Readonly<Record<string, number>> = {
-  ms: 1,
-  s: 1000,
-  m: 60_000,
-  h: 3_600_000,
-};
-
 /** Parse a CLI duration such as `250ms`, `10s`, `2m`, or `1h`. @internal */
 function parseLoadDuration(value: unknown, option: string): number {
   const text = String(value).trim().toLowerCase();
-  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h)$/.exec(text);
-  if (match === null) {
+  const ms = parseDurationMs(text);
+  if (ms === undefined) {
     throw new TypeError(`fino load: ${option} must be a duration such as 250ms, 10s, 2m, or 1h`);
   }
-  return Number(match[1]) * DURATION_UNITS[match[2]!]!;
+  return ms;
 }
 
 function optionalDuration(value: unknown, option: string): number | undefined {

@@ -51,6 +51,7 @@ import type { RealmOptions } from './realm/index.ts';
 import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 import { subscribeMatching } from 'fino:context/topic';
+import { NonRetryableError } from 'fino:retry';
 
 /**
  * Job lifecycle states stored in `JobRecord.status`.
@@ -80,7 +81,10 @@ export type JobStatus =
  *
  * Every field is required here; `JobsPushOptions.retry` and
  * `JobsScheduleOptions.retry` accept a `Partial<JobRetryPolicy>` and merge it
- * over the service defaults.
+ * over the service defaults. The merged policy is validated when the job or
+ * schedule is created: `baseMs`, `factor`, and `maxMs` must be finite
+ * non-negative numbers (`RangeError` otherwise) and `jitter` a boolean
+ * (`TypeError`). The schedule itself is `fino:retry`'s `backoffDelayMs`.
  *
  * ```ts no_run
  * import type { JobRetryPolicy } from 'fino:jobs';
@@ -266,6 +270,12 @@ export interface ScheduleRecord {
  * succeed on a retry — malformed input, a permanent 4xx from an upstream
  * service, or a business-rule rejection.
  *
+ * It is a subclass of `fino:retry`'s `NonRetryableError`, so it carries the
+ * runtime-wide non-retryable marker and also stops `retry()` loops. Throwing
+ * a plain `NonRetryableError` (or `NonRetryableWorkflowError`) from a task
+ * dead-letters the job the same way. The error name is kept because it is
+ * what survives when a worker Realm reports the failure across the Facade.
+ *
  * ```ts no_run
  * import { task } from 'fino:task';
  * import { NonRetryableJobError } from 'fino:jobs';
@@ -281,10 +291,10 @@ export interface ScheduleRecord {
  * });
  * ```
  */
-export class NonRetryableJobError extends Error {
-  /** Construct the error with a human-readable failure reason. */
-  constructor(message: string) {
-    super(message);
+export class NonRetryableJobError extends NonRetryableError {
+  /** Construct the error with a human-readable failure reason and optional `cause`. */
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
     this.name = 'NonRetryableJobError';
   }
 }

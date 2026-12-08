@@ -345,7 +345,7 @@
   "tests/net/websocket.test.ts": 18,
   "tests/net/webtransport.test.ts": 7,
   "tests/opentelemetry-http.integration.test.ts": 2,
-  "tests/opentelemetry.test.ts": 18,
+  "tests/opentelemetry.test.ts": 2,
   "tests/postgres-client.test.ts": 7,
   "tests/realm/broadcast.test.ts": 6,
   "tests/realm/fixtures/cpu-parallel.ts": 2,

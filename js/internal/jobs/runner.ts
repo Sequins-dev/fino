@@ -20,9 +20,12 @@
  * Plain tasks run once per call. Durable tasks perform exactly one workflow
  * drive against a generic `Store` and report a park (a pending timer or signal
  * wait) instead of blocking on it; the scheduler owns the timers and issues a
- * fresh call when the wait is due. Retryability is derived from the error name
- * (`NonRetryableJobError` / `NonRetryableWorkflowError` opt out) so tasks can
- * signal "do not retry" without the runner knowing their domain.
+ * fresh call when the wait is due. Retryability comes from `fino:retry`'s
+ * `isRetryable()` marker (`NonRetryableError` and its `NonRetryableJobError` /
+ * `NonRetryableWorkflowError` subclasses opt out) so tasks can signal "do not
+ * retry" without the runner knowing their domain. Durable runs report failures
+ * as plain records; their `name` and `retryable: false` fields carry the
+ * marker, with a `NonRetryable` message match kept for older records.
  *
  * ```ts no_run
  * import { collectTasks, dispatchJob } from 'internal:jobs/runner';
@@ -40,6 +43,7 @@
  * @internal
  */
 import { Task } from '../../task.ts';
+import { isRetryable } from 'fino:retry';
 import { DurableTask } from '../../task/durable.ts';
 import type { WorkflowWait } from '../../workflow.ts';
 import type { Store } from '../../store.ts';
@@ -165,13 +169,12 @@ export function collectTasks(roots: Task[]): Map<string, Task> {
 }
 
 function errorResult(err: unknown): JobsWireResult {
-  const name = err instanceof Error ? err.name : '';
   return {
     ok: false,
     error: {
       message: err instanceof Error ? err.message : String(err),
       ...(err instanceof Error && err.stack !== undefined ? { stack: err.stack } : {}),
-      retryable: name !== 'NonRetryableJobError' && name !== 'NonRetryableWorkflowError',
+      retryable: isRetryable(err),
     },
   };
 }
@@ -257,8 +260,12 @@ export async function dispatchJob(
         error: {
           message: handle.error?.message ?? `durable run ended with status ${handle.status}`,
           ...(handle.error?.stack !== undefined ? { stack: handle.error.stack } : {}),
+          // The structured record decides; the message regex covers records
+          // persisted before names and markers were recorded.
           retryable:
-            handle.status !== 'cancelled' && !/NonRetryable/.test(handle.error?.message ?? ''),
+            handle.status !== 'cancelled' &&
+            isRetryable(handle.error ?? {}) &&
+            !/NonRetryable/.test(handle.error?.message ?? ''),
         },
       };
     }
