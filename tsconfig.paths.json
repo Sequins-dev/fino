@@ -718,6 +718,9 @@
       "internal:data/parquet/writer": [
         "./js/data/parquet/writer.ts"
       ],
+      "internal:database/fragment": [
+        "./js/internal/database/fragment.ts"
+      ],
       "internal:database/lexer": [
         "./js/internal/database/lexer.ts"
       ],

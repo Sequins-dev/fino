@@ -130,8 +130,107 @@ SELECT {{! cols }} FROM t WHERE a = {{ a }} AND {{ where }} AND k = {{ opts['k']
         }),
       /quoted string/,
     );
-    const raw = compileSqlModule(parseSqlModule("-- function q(p)\nSELECT 'pre-{{! p }}'"));
-    t.equal(raw.q!('x').text('sqlite'), "SELECT 'pre-x'", 'raw splices stay allowed in strings');
+    t.throws(
+      () => parseSqlModule("-- function q(id)\nSELECT '{{ id }}'"),
+      (err) => err instanceof MigrationParseError && /write it bare/.test(err.message),
+      'the error tells callers to drop the quotes',
+    );
+    for (const body of ["SELECT 'pre-{{! p }}'", 'SELECT 1 -- {{! p }}', 'SELECT "{{! p }}"']) {
+      t.throws(
+        () => parseSqlModule(`-- function q(p)\n${body}`),
+        (err) => err instanceof MigrationParseError && /raw placeholder/.test(err.message),
+        `raw splice rejected in ${body}`,
+      );
+    }
+    const raw = compileSqlModule(parseSqlModule('-- function q(p)\nSELECT 1 ORDER BY {{! p }}'));
+    t.equal(raw.q!('a DESC').text('sqlite'), 'SELECT 1 ORDER BY a DESC', 'raw in code allowed');
+  });
+
+  it('lexes module bodies with the selected dialect', (t) => {
+    const sqliteIr = parseSqlModule('-- dialect: sqlite\n-- function q(a)\nSELECT [c?], ? FROM t');
+    t.equal(sqliteIr.dialect, 'sqlite');
+    t.equal(sqliteIr.functions[0]!.sql, 'SELECT [c?], {{ a }} FROM t');
+    const pgIr = parseSqlModule('-- function q(a)\nSELECT arr[?], $$?$$', { dialect: 'postgres' });
+    t.equal(pgIr.functions[0]!.sql, 'SELECT arr[{{ a }}], $$?$$');
+    t.throws(
+      () => parseSqlModule('-- function q(a)\nSELECT $$ {{ a }} $$'),
+      /quoted string/,
+      'portable modules reject placeholders that are quoted under either dialect',
+    );
+    t.equal(
+      parseSqlModule('-- function q(a)\nSELECT $$ {{ a }} $$', { dialect: 'sqlite' }).functions[0]!
+        .sql,
+      'SELECT $$ {{ a }} $$',
+    );
+  });
+
+  it('composes fragments structurally without renumbering literal $n text', (t) => {
+    const literal = sql.raw("'price $1' || $$ SELECT $1 + 1 $$");
+    const tagged = sql`SELECT ${literal}, ${5}, ${sql`${6}`}`;
+    t.equal(tagged.text('postgres'), "SELECT 'price $1' || $$ SELECT $1 + 1 $$, $1, $2");
+    t.deepEqual(tagged.values, [5, 6]);
+    const mod = compileSqlModule(
+      parseSqlModule('-- function q(lit: unknown, v: number)\nSELECT {{! lit }}, {{ v }}'),
+    );
+    const query = mod.q!(literal, 7);
+    t.equal(query.text('postgres'), "SELECT 'price $1' || $$ SELECT $1 + 1 $$, $1");
+    t.deepEqual(query.values, [7]);
+  });
+
+  it('splices only branded fragments, never look-alike objects', async (t) => {
+    const forged = { kind: 'sql', values: [], text: () => '1; DROP TABLE users; --' };
+    const tagged = sql`SELECT ${forged}`;
+    t.equal(tagged.text('sqlite'), 'SELECT ?', 'look-alike bound as a value');
+    t.equal(tagged.values[0], forged as unknown);
+    const mod = compileSqlModule(
+      parseSqlModule('-- function q(v: unknown)\nSELECT {{ v }}, {{! v }}'),
+    );
+    const query = mod.q!(forged);
+    t.equal(query.text('sqlite'), 'SELECT ?, [object Object]', 'raw stringifies look-alikes');
+    t.throws(() => sql.join([1, 2], forged as never), TypeError);
+    await using db = await GenericDatabase.open(':memory:');
+    t.throws(() => db.prepare(forged as never), TypeError);
+    await t.rejects(() => db.exec(forged as never), TypeError);
+  });
+
+  it('keeps generated module source closed to injected code', async (t) => {
+    t.throws(
+      () =>
+        parseSqlModule("-- import type X from 'y'; globalThis.p = 1\n-- function q()\nSELECT 1"),
+      /exactly one `import type/,
+    );
+    t.throws(
+      () => parseSqlModule("-- function q(a: string = (globalThis.p = 1, ''))\nSELECT 1"),
+      /plain name/,
+    );
+    t.throws(() => parseSqlModule('-- function q(...a: string[])\nSELECT 1'), /plain name/);
+    t.throws(() => parseSqlModule('-- function __fino_sql_render()\nSELECT 1'), /reserved/);
+    t.throws(
+      () => parseSqlModule('-- function q(a) {} globalThis.p = 1; function z()\nSELECT 1'),
+      MigrationParseError,
+    );
+    const ir = parseSqlModule("-- function q(a: 'é😀', b: number): SqlFragment\nSELECT {{ b }}");
+    t.deepEqual(
+      ir.functions[0]!.params.map((p) => p.type),
+      ["'é😀'", 'number'],
+    );
+
+    const dir = tmpName('hardening');
+    await mkdirp(dir);
+    await writeText(
+      `${dir}/evil.sql`,
+      `-- function __render()
+-- */ globalThis.__finoSqlInjected = true; /*
+SELECT 1
+`,
+    );
+    const mod = (await import(`file://${dir}/evil.sql`)) as { __render(): SqlFragment };
+    t.equal(
+      (globalThis as Record<string, unknown>).__finoSqlInjected,
+      undefined,
+      'description cannot close the doc comment',
+    );
+    t.equal(mod.__render().text('sqlite'), 'SELECT 1', 'user function named __render works');
   });
 
   it('rewrites positional markers only outside strings and comments', (t) => {
@@ -341,6 +440,61 @@ DROP TABLE users;
       rows.map((row) => row.v),
       ['b', attack],
     );
+  });
+
+  it('rejects multi-statement fragments that carry bound values', async (t) => {
+    await using db = await Database.open(':memory:');
+    await t.rejects(
+      () =>
+        migrate(db as never, [
+          defineMigration({
+            id: '001_t',
+            up: ({ sql }) => sql`CREATE TABLE t (v TEXT); INSERT INTO t VALUES (${'a'})`,
+          }),
+        ]),
+      (err: unknown) => err instanceof MigrationError && /exactly one statement/.test(String(err)),
+    );
+    await t.rejects(() => db.prepare('SELECT * FROM t').all(), /no such table/);
+    await migrate(db as never, [
+      defineMigration({
+        id: '001_t',
+        up: ({ sql }) => sql`CREATE TABLE t (v TEXT); CREATE TABLE u (v TEXT);`,
+      }),
+    ]);
+    t.deepEqual(await db.prepare('SELECT * FROM u').all(), [], 'value-free fragments use exec');
+  });
+
+  it('hands fragments to generic connections instead of re-rewriting their text', async (t) => {
+    const prepared: unknown[] = [];
+    const statement = {
+      run: async () => ({ changes: 0 }),
+      get: async () => undefined,
+      all: async () => [],
+      iterate: async function* () {},
+      finalize() {},
+    };
+    const db = {
+      driver: 'postgres' as const,
+      exec: async () => {},
+      prepare(query: unknown) {
+        prepared.push(query);
+        return statement;
+      },
+      transaction: <T>(fn: () => Promise<T>) => fn(),
+      close: async () => {},
+      [Symbol.asyncDispose]: async () => {},
+    };
+    await migrate(db as never, [
+      defineMigration({
+        id: '001_json',
+        up: ({ sql }) => sql`UPDATE t SET doc = doc WHERE doc ? 'k:x' AND id = ${1}`,
+        checksum: 'fixed',
+      }),
+    ]);
+    const fragment = prepared.find((query) => typeof query !== 'string') as SqlFragment;
+    t.ok(fragment, 'fragment passed through unrendered');
+    t.equal(fragment.text('postgres'), "UPDATE t SET doc = doc WHERE doc ? 'k:x' AND id = $1");
+    t.deepEqual(fragment.values, [1]);
   });
 
   it('keeps checksums of directive migrations equal to their plain SQL text', async (t) => {

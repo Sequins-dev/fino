@@ -19,8 +19,16 @@
  * `int8` becomes a `BigInt`, `bytea` values are decoded to `Uint8Array`,
  * and everything else — including `json`/`jsonb`, which stay as their JSON
  * text so rows remain `DbValue`s like SQLite's — is returned as a string.
- * `Uint8Array` parameters are sent in binary format, so they bind to
- * `bytea` byte-for-byte.
+ * `Uint8Array` parameters are always `bytea` values: they are sent in binary
+ * format, so a `bytea` target receives them byte-for-byte. Do not bind a
+ * `Uint8Array` to `json`/`jsonb`, `uuid`, numeric, or other non-`bytea`
+ * parameters — the server would read the bytes as that type's binary wire
+ * format — pass a string instead (a `text` target receives the bytes as
+ * UTF-8 text).
+ *
+ * Breaking change: `json`/`jsonb` columns used to be parsed into objects;
+ * they now arrive as JSON text, so `row.payload.field` becomes
+ * `JSON.parse(row.payload as string).field`.
  *
  * ```ts no_run
  * import { PostgresDatabase } from 'fino:database/postgres';
@@ -291,8 +299,9 @@ async function* toAsyncChunks(
  * call. Positional parameters use Postgres `$1`, `$2`, ... placeholders and
  * are sent in text format — `Date` values as ISO 8601 strings,
  * `null`/`undefined` as SQL `NULL`, and everything else via `String()` —
- * except `Uint8Array` values, which are sent as raw bytes in binary format
- * (the `bytea` binary representation).
+ * except `Uint8Array` values, which are `bytea` values sent as raw bytes in
+ * binary format. Bind non-`bytea` types (`jsonb`, `uuid`, numbers, ...) as
+ * strings or numbers, never as `Uint8Array`.
  *
  * ```ts no_run
  * import { PostgresDatabase } from 'fino:database/postgres';

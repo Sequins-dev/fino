@@ -32,7 +32,15 @@
  * await rollback(db, migrations);  // undo the most recent migration
  * ```
  */
-import { sql, type DatabaseConnection, type SqlInput } from 'fino:database';
+import {
+  PostgresDatabase,
+  sql,
+  sqlite,
+  type DatabaseConnection,
+  type SqlInput,
+} from 'fino:database';
+import { Fragment } from 'internal:database/fragment';
+import { hasMultipleStatements } from 'internal:database/lexer';
 import { DiskFileSystem } from 'fino:file';
 import type { FileSystem } from 'internal:file/provider';
 import { digest } from 'internal:openssl';
@@ -170,7 +178,9 @@ export interface MigrationContext {
  * executed in order (one `db.exec()` per entry; blank entries are skipped),
  * or a function receiving a `MigrationContext`. Functions may return SQL to
  * execute, or perform their work directly through `ctx.db` and return
- * nothing. A fragment with bound values runs as a single prepared statement;
+ * nothing. A fragment with bound values runs as a single prepared statement
+ * and must contain exactly one statement (a `MigrationError` is thrown
+ * otherwise); value-free fragments run through `db.exec()` like strings;
  * directive `.sql` migrations produce fragments through
  * `fino:database/sql`.
  *
@@ -494,16 +504,35 @@ async function runStatements(db: DatabaseConnection, statements: SqlInput[]): Pr
   for (const statement of statements) await runStatement(db, statement);
 }
 
-// Fragments are rendered here rather than handed to db.exec() so migrations
-// also run on concrete engine connections, which accept only SQL text.
+// Engine connections (PostgresDatabase, sqlite.Database) take only SQL text,
+// so fragments are rendered for them; any other DatabaseConnection receives
+// the fragment itself so it is never re-run through string placeholder
+// rewriting (which would treat a jsonb `?` or `:name` as a parameter).
+function isEngineConnection(db: DatabaseConnection): boolean {
+  return db instanceof PostgresDatabase || db instanceof sqlite.Database;
+}
+
 async function runStatement(db: DatabaseConnection, statement: SqlInput): Promise<void> {
   if (typeof statement === 'string') {
     if (statement.trim()) await db.exec(statement);
     return;
   }
-  const text = statement.text(db.driver === 'postgres' ? 'postgres' : 'sqlite');
-  if (statement.values.length > 0) await db.prepare(text).run(...statement.values);
-  else if (text.trim()) await db.exec(text);
+  if (!Fragment.is(statement))
+    throw new MigrationError('Migration statements must be SQL strings or sql fragments');
+  const dialect = db.driver === 'postgres' ? 'postgres' : 'sqlite';
+  const text = statement.text(dialect);
+  if (statement.values.length === 0) {
+    if (text.trim()) await db.exec(text);
+    return;
+  }
+  // A prepared statement compiles only the first statement, so the rest of a
+  // multi-statement fragment would be dropped silently.
+  if (hasMultipleStatements(text, dialect))
+    throw new MigrationError(
+      'A migration fragment with bound values must contain exactly one statement; split it into an array of fragments',
+    );
+  if (isEngineConnection(db)) await db.prepare(text).run(...statement.values);
+  else await db.prepare(statement).run();
 }
 
 async function record(

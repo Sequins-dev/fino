@@ -1,35 +1,68 @@
 import { describe, it } from 'fino:test/test';
-import { sqlRegions } from 'internal:database/lexer';
+import { hasMultipleStatements, sqlRegions } from 'internal:database/lexer';
 
-function split(text: string): Array<[string, string]> {
-  return sqlRegions(text).map((region: { kind: string; start: number; end: number }) => [
+type Dialect = 'sqlite' | 'postgres';
+
+function split(text: string, dialect: Dialect = 'postgres'): Array<[string, string]> {
+  return sqlRegions(text, dialect).map((region: { kind: string; start: number; end: number }) => [
     region.kind,
     text.slice(region.start, region.end),
   ]);
 }
 
 describe('internal:database/lexer', () => {
-  it('separates code from strings, identifiers, and comments', (t) => {
-    t.deepEqual(split(`SELECT 'a''?' , "c""?" -- x?\n/* a /* b */ ? */ ?`), [
-      ['code', 'SELECT '],
-      ['string', "'a''?'"],
-      ['code', ' , '],
-      ['identifier', '"c""?"'],
-      ['code', ' '],
-      ['comment', '-- x?'],
-      ['code', '\n'],
+  it('separates code from strings, identifiers, and comments in both dialects', (t) => {
+    for (const dialect of ['sqlite', 'postgres'] as const) {
+      t.deepEqual(split(`SELECT 'a''?' , "c""?" -- x?\n/* ? */ ?`, dialect), [
+        ['code', 'SELECT '],
+        ['string', "'a''?'"],
+        ['code', ' , '],
+        ['identifier', '"c""?"'],
+        ['code', ' '],
+        ['comment', '-- x?'],
+        ['code', '\n'],
+        ['comment', '/* ? */'],
+        ['code', ' ?'],
+      ]);
+    }
+  });
+
+  it('nests block comments only in Postgres', (t) => {
+    const text = '/* a /* b */ ? */ ?';
+    t.deepEqual(split(text, 'postgres'), [
       ['comment', '/* a /* b */ ? */'],
       ['code', ' ?'],
     ]);
+    t.deepEqual(split(text, 'sqlite'), [
+      ['comment', '/* a /* b */'],
+      ['code', ' ? */ ?'],
+    ]);
   });
 
-  it('honors backslash escapes only in E strings', (t) => {
-    t.deepEqual(split(`E'a\\'?' ?`), [
+  it('quotes backtick and bracket identifiers only in SQLite', (t) => {
+    t.deepEqual(split('SELECT `a?`, [b?] , ?', 'sqlite'), [
+      ['code', 'SELECT '],
+      ['identifier', '`a?`'],
+      ['code', ', '],
+      ['identifier', '[b?]'],
+      ['code', ' , ?'],
+    ]);
+    t.deepEqual(split('SELECT arr[?]', 'postgres'), [['code', 'SELECT arr[?]']]);
+  });
+
+  it('honors backslash escapes only in Postgres E strings', (t) => {
+    t.deepEqual(split(`E'a\\'?' ?`, 'postgres'), [
       ['code', 'E'],
       ['string', `'a\\'?'`],
       ['code', ' ?'],
     ]);
-    t.deepEqual(split(`'a\\' ?'`), [
+    t.deepEqual(split(`'a\\' ?'`, 'postgres'), [
+      ['string', `'a\\'`],
+      ['code', ' ?'],
+      ['string', `'`],
+    ]);
+    t.deepEqual(split(`E'a\\' ?'`, 'sqlite'), [
+      ['code', 'E'],
       ['string', `'a\\'`],
       ['code', ' ?'],
       ['string', `'`],
@@ -37,14 +70,16 @@ describe('internal:database/lexer', () => {
     t.deepEqual(split(`TYPE'x'`)[1], ['string', `'x'`]);
   });
 
-  it('treats dollar-quoted bodies as opaque but not positional $n parameters', (t) => {
-    t.deepEqual(split('SELECT $1, $$?$$, $fn$ ? $x$ $fn$, a$b$'), [
+  it('treats Postgres dollar-quoted bodies as opaque, including Unicode tags', (t) => {
+    t.deepEqual(split('SELECT $1, $$?$$, $fn$ ? $x$ $fn$, a$b$, $é$ ? $é$'), [
       ['code', 'SELECT $1, '],
       ['dollar', '$$?$$'],
       ['code', ', '],
       ['dollar', '$fn$ ? $x$ $fn$'],
-      ['code', ', a$b$'],
+      ['code', ', a$b$, '],
+      ['dollar', '$é$ ? $é$'],
     ]);
+    t.deepEqual(split('SELECT $$?$$', 'sqlite'), [['code', 'SELECT $$?$$']]);
   });
 
   it('extends unterminated regions to the end and covers empty input', (t) => {
@@ -57,6 +92,19 @@ describe('internal:database/lexer', () => {
       ['comment', '/* open'],
     ]);
     t.deepEqual(split('$$ open'), [['dollar', '$$ open']]);
+    t.deepEqual(split('a [open', 'sqlite'), [
+      ['code', 'a '],
+      ['identifier', '[open'],
+    ]);
     t.deepEqual(split(''), []);
+  });
+
+  it('detects multiple statements outside strings and comments', (t) => {
+    t.equal(hasMultipleStatements('SELECT 1', 'sqlite'), false);
+    t.equal(hasMultipleStatements('SELECT 1;  -- done\n;', 'sqlite'), false);
+    t.equal(hasMultipleStatements("SELECT ';'; ", 'sqlite'), false);
+    t.equal(hasMultipleStatements('SELECT 1; SELECT 2', 'sqlite'), true);
+    t.equal(hasMultipleStatements("SELECT 1; 'x'", 'sqlite'), true);
+    t.equal(hasMultipleStatements('SELECT $$a;b$$', 'postgres'), false);
   });
 });
