@@ -7,7 +7,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     os::fd::{FromRawFd, OwnedFd, RawFd},
     rc::Rc,
     sync::{
@@ -432,6 +432,7 @@ fn readiness_snapshot(owner: Option<u32>) -> serde_json::Value {
                     "queuedEvents": inner.events.len(),
                     "readyEntries": inner.ready.len(),
                     "urgentEntries": inner.urgent.len(),
+                    "offloaded": inner.offloaded.iter().copied().collect::<Vec<_>>(),
                     "shutdown": inner.shutdown,
                     "attachedWorkers": inner.attached_workers,
                 }),
@@ -979,6 +980,29 @@ fn deactivate(workload: &mut Workload, active: ActiveWorkload) {
     drop(locker);
 }
 
+/// A parked realm in transit to or from a blocking-pool thread.
+struct OffloadedItem(PoolItem);
+
+// SAFETY: as for `TransferWorkload`, the isolate is exited whenever the item
+// crosses threads, and exactly one thread owns it at a time.
+unsafe impl Send for OffloadedItem {}
+
+/// Realms handed to a blocking-pool thread so far, for diagnostics and tests.
+static OFFLOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Enter `workload` on this thread and run its queued `offload()` calls.
+fn run_offloaded_calls(workload: &mut Workload) {
+    let mut active = activate(workload);
+    {
+        let context_global = workload.context.clone();
+        v8::scope!(let isolate_scope, &mut *active.locker);
+        let context = v8::Local::new(isolate_scope, &context_global);
+        let scope = &mut v8::ContextScope::new(isolate_scope, context);
+        crate::async_rt::service_offloaded_calls(scope, &workload.state);
+    }
+    deactivate(workload, active);
+}
+
 /// How long the main realm waits before re-signalling a realm whose remaining
 /// work has no pollable descriptor (V8 background tasks, `Atomics.waitAsync`).
 const SCHEDULER_POLL_INTERVAL_MS: f64 = 1.0;
@@ -995,6 +1019,8 @@ enum Slice {
     Quiescent { polling: bool },
     /// The realm still has work, but another ready Realm can use the thread.
     Preempted,
+    /// The realm queued `offload()` calls, which must run off the reactor.
+    Offload,
     /// The realm finished.
     Settled,
 }
@@ -1055,6 +1081,9 @@ fn drive_slice(
             // resolved Promise another turn to install handles, finish the
             // realm, or queue more host work.
             progress = true;
+        }
+        if crate::async_rt::has_offloaded_calls(&workload.state) {
+            return Ok(Slice::Offload);
         }
         if !progress {
             let polling = workload
@@ -1213,6 +1242,10 @@ struct PoolSharedInner {
     /// active owners: knowing *where* a realm is entered is what lets a signal
     /// wake the one worker that can actually run it.
     residents: HashMap<u32, usize>,
+    /// Realms running `offload()` calls on a blocking-pool thread. They are
+    /// neither parked nor resident: no worker may claim them, and their wakes
+    /// keep their place in the lanes until they return.
+    offloaded: HashSet<u32>,
     /// Workers blocked in `claim`, in the order they parked.
     waiting: VecDeque<usize>,
     /// Per-worker wake-ups. All share `inner` as their mutex, so a signal can
@@ -1245,6 +1278,11 @@ impl PoolSharedInner {
     fn wake_target(&self, owner: u32) -> Option<usize> {
         if let Some(worker) = self.residents.get(&owner).copied() {
             return Some(worker);
+        }
+        // An offloaded realm is claimable only once it returns, and returning
+        // wakes a worker itself.
+        if self.offloaded.contains(&owner) {
+            return None;
         }
         self.waiting.front().copied()
     }
@@ -1292,6 +1330,8 @@ impl PoolSharedInner {
 struct PoolShared {
     inner: Mutex<PoolSharedInner>,
     wake: WakePipe,
+    /// Signalled, under `inner`, whenever an offloaded realm returns.
+    offload_returned: Condvar,
 }
 
 impl PoolShared {
@@ -1304,6 +1344,7 @@ impl PoolShared {
             urgent: VecDeque::new(),
             pending_signals: HashMap::new(),
             residents: HashMap::new(),
+            offloaded: HashSet::new(),
             waiting: VecDeque::new(),
             wakes: Vec::new(),
             shutdown: false,
@@ -1312,6 +1353,7 @@ impl PoolShared {
         Self {
             inner: Mutex::new(inner),
             wake: WakePipe::new().expect("wake pipe"),
+            offload_returned: Condvar::new(),
         }
     }
 
@@ -1350,7 +1392,9 @@ impl PoolShared {
 
     fn signal_inner(inner: &mut PoolSharedInner, owner: u32) -> bool {
         if inner.shutdown
-            || (!inner.parked.contains_key(&owner) && !inner.residents.contains_key(&owner))
+            || (!inner.parked.contains_key(&owner)
+                && !inner.residents.contains_key(&owner)
+                && !inner.offloaded.contains(&owner))
         {
             SIGNALS_DROPPED.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -1414,6 +1458,7 @@ impl PoolShared {
                 *owner != current
                     && inner.pending_signals.contains_key(owner)
                     && !inner.residents.contains_key(owner)
+                    && !inner.offloaded.contains(owner)
             })
     }
 
@@ -1441,7 +1486,9 @@ impl PoolShared {
             if !inner.pending_signals.contains_key(&owner) {
                 continue;
             }
-            if inner.residents.contains_key(&owner) && Some(owner) != current {
+            if (inner.residents.contains_key(&owner) && Some(owner) != current)
+                || inner.offloaded.contains(&owner)
+            {
                 skipped.push(owner);
                 continue;
             }
@@ -1512,6 +1559,46 @@ impl PoolShared {
         inner.parked.insert(owner, item);
         // The realm is claimable by anyone now; one worker is enough to take it.
         inner.wake_any();
+    }
+
+    /// Hand an entered realm with queued `offload()` calls to a blocking-pool
+    /// thread, freeing this reactor worker for other realms.
+    fn offload(self: &Arc<Self>, resident: Resident) {
+        let Resident { mut item, active } = resident;
+        let owner = item.owner;
+        deactivate(item.live_mut(), active);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.residents.remove(&owner);
+            inner.offloaded.insert(owner);
+        }
+        OFFLOADS.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::clone(self);
+        let item = OffloadedItem(item);
+        crate::async_rt::blocking::spawn(move || {
+            let OffloadedItem(mut item) = item;
+            run_offloaded_calls(item.live_mut());
+            shared.return_offloaded(item);
+        });
+    }
+
+    /// Park a realm whose offloaded calls returned and queue it: settling their
+    /// promises left work only a reactor worker can run.
+    fn return_offloaded(&self, item: PoolItem) {
+        let owner = item.owner;
+        let mut inner = self.inner.lock().unwrap();
+        inner.offloaded.remove(&owner);
+        inner.parked.insert(owner, item);
+        if !inner.shutdown {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                inner.pending_signals.entry(owner)
+            {
+                entry.insert(1);
+                inner.ready.push_back(owner);
+            }
+            inner.wake_any();
+        }
+        self.offload_returned.notify_all();
     }
 
     fn finish(&self, owner: u32) {
@@ -1656,6 +1743,12 @@ fn run_worker(worker: usize, shared: Arc<PoolShared>, stop: Arc<AtomicBool>, wak
                 shared.mark_runnable(owner);
                 current_state = CurrentState::Runnable;
                 current = Some(resident);
+                continue;
+            }
+            Ok(Slice::Offload) => {
+                realm_phase(owner, "offloaded");
+                shared.offload(resident);
+                current_state = CurrentState::Idle;
                 continue;
             }
             Ok(Slice::Quiescent { polling }) => {
@@ -2241,6 +2334,8 @@ fn reactor_pool_stats(
         ("residents", inner.residents.len() as f64),
         ("ready", inner.ready.len() as f64),
         ("urgent", inner.urgent.len() as f64),
+        ("offloaded", inner.offloaded.len() as f64),
+        ("offloads", OFFLOADS.load(Ordering::Relaxed) as f64),
         ("waitingWorkers", inner.waiting.len() as f64),
         ("workers", inner.wakes.len() as f64),
         ("queuedEvents", inner.events.len() as f64),
@@ -2400,6 +2495,11 @@ fn take_stopped_pool(
         // alive until they observe shutdown and release their borrow.
         inner.shutdown = true;
         inner.wake_all();
+        // An offloaded realm returns to `parked`, where the caller disposes
+        // it. Its calls are finite native work, so waiting here is bounded.
+        while !inner.offloaded.is_empty() {
+            inner = pool.offload_returned.wait(inner).unwrap();
+        }
     }
     Ok(registered.take().unwrap())
 }
@@ -3071,6 +3171,93 @@ mod tests {
             pool.inner.lock().unwrap().urgent,
             VecDeque::from([held]),
             "left at the front for the worker that holds it"
+        );
+    }
+
+    #[test]
+    fn an_offloaded_realm_keeps_its_wakes_until_it_returns() {
+        let pool = Arc::new(PoolShared::new());
+        let (worker, wake) = pool.register_worker();
+        let away = next_owner();
+        let other = next_owner();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.offloaded.insert(away);
+            inner.parked.insert(other, pending_item(other));
+        }
+        assert!(
+            pool.signal_urgent(away),
+            "an offloaded realm still records wakes"
+        );
+        assert!(pool.signal(other));
+        {
+            let inner = pool.inner.lock().unwrap();
+            assert_eq!(inner.wake_target(away), None, "no worker can run it yet");
+        }
+        assert!(
+            !pool.should_yield(other),
+            "an offloaded realm cannot take the worker"
+        );
+        assert_eq!(claim_order(&pool, worker, &wake, 1), [other]);
+        assert_eq!(
+            pool.inner.lock().unwrap().urgent,
+            VecDeque::from([away]),
+            "its wake keeps its place"
+        );
+        pool.return_offloaded(pending_item(away));
+        {
+            let inner = pool.inner.lock().unwrap();
+            assert!(!inner.offloaded.contains(&away));
+            assert_eq!(
+                inner
+                    .urgent
+                    .iter()
+                    .chain(inner.ready.iter())
+                    .filter(|o| **o == away)
+                    .count(),
+                1,
+                "returning does not queue it twice"
+            );
+        }
+        assert_eq!(claim_order(&pool, worker, &wake, 1), [away]);
+    }
+
+    #[test]
+    fn a_returning_realm_is_queued_even_without_a_wake() {
+        let pool = Arc::new(PoolShared::new());
+        let (worker, wake) = pool.register_worker();
+        let away = next_owner();
+        pool.inner.lock().unwrap().offloaded.insert(away);
+        pool.return_offloaded(pending_item(away));
+        assert_eq!(
+            claim_order(&pool, worker, &wake, 1),
+            [away],
+            "settled offload promises are work only a worker can run"
+        );
+    }
+
+    #[test]
+    fn pool_shutdown_waits_for_offloaded_realms_to_return() {
+        let pool = Arc::new(PoolShared::new());
+        let away = next_owner();
+        pool.inner.lock().unwrap().offloaded.insert(away);
+        let registry = Mutex::new(Some(Arc::clone(&pool)));
+        let returning = Arc::clone(&pool);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            returning.return_offloaded(pending_item(away));
+        });
+        let stopped = take_stopped_pool(&registry).unwrap();
+        thread.join().unwrap();
+        let inner = stopped.inner.lock().unwrap();
+        assert!(inner.offloaded.is_empty());
+        assert!(
+            inner.parked.contains_key(&away),
+            "the returned realm is parked for disposal"
+        );
+        assert!(
+            !inner.pending_signals.contains_key(&away),
+            "a stopped pool queues nothing"
         );
     }
 

@@ -665,6 +665,13 @@ declare module 'internal:async-context' {
    */
   export function scheduleSync(fn: () => void): void;
   /**
+   * Run `fn` with an empty JS stack, off any shared reactor thread, and settle
+   * the returned Promise with its outcome. The Realm runs nothing else until
+   * `fn` returns. Use `offload()` from `internal:runtime/loop`, which keeps
+   * the Realm alive while calls are queued.
+   */
+  export function offload<T>(fn: () => T): Promise<T>;
+  /**
    * Read the current continuation-preserved embedder data value.
    */
   export function getCPED(): unknown;

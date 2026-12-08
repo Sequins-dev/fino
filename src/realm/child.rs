@@ -289,6 +289,10 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
                 if crate::async_rt::service_scheduled_sync_call(scope, &state_rc) {
                     pump_and_checkpoint(scope);
                 }
+                // A child isolate owns its thread; offloaded calls run inline.
+                if crate::async_rt::service_offloaded_calls(scope, &state_rc) {
+                    pump_and_checkpoint(scope);
+                }
             }
 
             break 'step should_continue;

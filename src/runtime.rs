@@ -255,6 +255,11 @@ pub fn run(process_env: ProcessEnv) -> Result<(), String> {
                     // Drain foreground tasks + microtasks produced by resolving the promise.
                     pump_and_checkpoint(scope);
                 }
+                // This Realm owns its thread, so offloaded calls run here: no
+                // shared reactor thread is held while they block.
+                if crate::async_rt::service_offloaded_calls(scope, &state_rc) {
+                    pump_and_checkpoint(scope);
+                }
             }
 
             break 'step should_continue;

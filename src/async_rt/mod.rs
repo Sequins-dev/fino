@@ -671,10 +671,40 @@ pub fn service_scheduled_sync_call(
     let (Some(fn_ref), Some(resolver_ref)) = (maybe_fn, maybe_resolver) else {
         return false;
     };
+    call_and_settle(scope, &fn_ref, &resolver_ref);
+    true
+}
+
+/// Report whether `offload()` has queued calls the host has not run yet.
+pub fn has_offloaded_calls(state: &Rc<RefCell<FinoState>>) -> bool {
+    !state.borrow().offload_calls.is_empty()
+}
+
+/// Run every call queued by `offload()`, in order, on the current thread.
+///
+/// Calls queued while these run (a call may itself offload) wait for the next
+/// boundary, so one pass is bounded by the queue it started with. Returns
+/// `true` when any call ran.
+pub fn service_offloaded_calls(scope: &mut v8::PinScope, state: &Rc<RefCell<FinoState>>) -> bool {
+    let calls = std::mem::take(&mut state.borrow_mut().offload_calls);
+    let serviced = !calls.is_empty();
+    for (fn_ref, resolver_ref) in calls {
+        call_and_settle(scope, &fn_ref, &resolver_ref);
+    }
+    serviced
+}
+
+/// Call `fn_ref` under a fresh `TryCatch` and settle `resolver_ref` with its
+/// return value or thrown exception.
+fn call_and_settle(
+    scope: &mut v8::PinScope,
+    fn_ref: &v8::Global<v8::Function>,
+    resolver_ref: &v8::Global<v8::PromiseResolver>,
+) {
     let call_result: Result<v8::Global<v8::Value>, v8::Global<v8::Value>> = {
         let receiver: v8::Local<v8::Value> = v8::undefined(scope).into();
         v8::tc_scope!(tc, scope);
-        let function = v8::Local::new(tc, &fn_ref);
+        let function = v8::Local::new(tc, fn_ref);
         match function.call(tc, receiver, &[]) {
             Some(result) => Ok(v8::Global::new(tc, result)),
             None => {
@@ -683,7 +713,7 @@ pub fn service_scheduled_sync_call(
             }
         }
     };
-    let resolver = v8::Local::new(scope, &resolver_ref);
+    let resolver = v8::Local::new(scope, resolver_ref);
     match call_result {
         Ok(result) => {
             let result = v8::Local::new(scope, &result);
@@ -694,5 +724,4 @@ pub fn service_scheduled_sync_call(
             let _ = resolver.reject(scope, exception);
         }
     }
-    true
 }

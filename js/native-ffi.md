@@ -97,7 +97,9 @@ Keep the library containing it loaded until release. Ownership roots are
 released explicitly or at teardown; garbage collection is not a cleanup signal.
 
 Mark long-running symbols `async: true` so they run on the native
-blocking pool instead of stalling the JS event loop.
+blocking pool instead of stalling the JS event loop. Each JS callback such a
+call makes must wait for its Realm to be scheduled and answer it, so prefer
+`async: true` for native work that rarely calls back.
 
 The full `fino:ffi` surface — types, struct layout, callbacks, and pointer
 helpers — is documented in the generated API reference.

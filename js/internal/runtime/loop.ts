@@ -67,7 +67,7 @@
  *
  * @internal
  */
-import { drainMicrotasks, hasPendingV8Tasks } from 'internal:async-context';
+import { drainMicrotasks, hasPendingV8Tasks, offload as hostOffload } from 'internal:async-context';
 import type { VirtualTimerQueue } from 'internal:runtime/virtual-timers';
 import * as backend from 'internal:runtime/loop-backend';
 import {
@@ -518,8 +518,40 @@ export function alive(): boolean {
     // main realm arming it, or the awaiting caller would never settle.
     _installs.size > 0 ||
     hasPendingV8Tasks() ||
-    _atomicsWaiters > 0
+    _atomicsWaiters > 0 ||
+    _offloads > 0
   );
+}
+
+/** Calls queued by `offload()` that have not settled yet. */
+let _offloads = 0;
+
+/**
+ * Run synchronous work that would otherwise hold a shared thread hostage.
+ *
+ * `fn` runs with an empty JS stack at the Realm's next loop boundary. A
+ * reactor-scheduled Realm first leaves the reactor and runs it on a
+ * blocking-pool thread, so a synchronous native call that calls back into JS,
+ * such as SQLite stepping through its JS VFS, runs every callback inline on
+ * that thread instead of hopping back to a reactor thread for each one. A Realm
+ * with its own thread runs it there. Either way the Realm runs nothing else
+ * until `fn` returns, so keep each call to one bounded unit of native work.
+ * Queued calls run in order; the Realm stays alive until they settle.
+ *
+ * ```ts no_run
+ * import { offload } from 'internal:runtime/loop';
+ *
+ * const answer = await offload(() => 6 * 7);
+ * ```
+ *
+ * @internal
+ */
+export function offload<T>(fn: () => T): Promise<T> {
+  const settled = hostOffload(fn);
+  _offloads++;
+  return settled.finally(() => {
+    _offloads--;
+  });
 }
 
 /**
@@ -590,6 +622,7 @@ export function _activeHandleCounts(): {
   vnodes: number;
   pendingInstalls: number;
   atomicsWaiters: number;
+  offloads: number;
   pendingV8Tasks: boolean;
 } {
   return {
@@ -604,6 +637,7 @@ export function _activeHandleCounts(): {
     vnodes: _vnodes.size,
     pendingInstalls: _installs.size,
     atomicsWaiters: _atomicsWaiters,
+    offloads: _offloads,
     pendingV8Tasks: hasPendingV8Tasks(),
   };
 }
