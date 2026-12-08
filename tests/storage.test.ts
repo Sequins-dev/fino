@@ -1,10 +1,60 @@
 import { describe, it } from 'fino:test/test';
-import { S3Client, S3FileSystem, presignS3Url, signS3Request } from 'fino:storage';
+import { S3Client, S3Error, S3FileSystem, presignS3Url, signS3Request } from 'fino:storage';
 
 const credentials = {
   accessKeyId: 'AKIDEXAMPLE',
   secretAccessKey: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
 };
+
+// S3Client takes `typeof fetch`, but it always passes a single Request.
+const fakeFetch = (handler: (req: Request) => Promise<Response>): typeof fetch =>
+  ((input: RequestInfo | URL) => handler(input as Request)) as typeof fetch;
+
+const body = (bytes: Uint8Array): ArrayBuffer => bytes.slice().buffer as ArrayBuffer;
+
+interface RangeServer {
+  fs: S3FileSystem;
+  requests: Request[];
+}
+
+// Fake object store that honours inclusive single byte ranges like S3, or
+// ignores Range entirely when `honourRange` is false.
+function rangeServer(object: Uint8Array, honourRange = true): RangeServer {
+  const requests: Request[] = [];
+  const fs = new S3FileSystem(
+    new S3Client({
+      endpoint: 'https://s3.example.test',
+      region: 'us-test-1',
+      bucket: 'bucket',
+      credentials,
+      fetch: fakeFetch(async (req) => {
+        requests.push(req);
+        const range = req.headers.get('range');
+        if (!honourRange || range === null) return new Response(body(object));
+        const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+        if (match === null) return new Response('bad range', { status: 400 });
+        const start = Number(match[1]);
+        if (start >= object.byteLength)
+          return new Response(null, {
+            status: 416,
+            headers: { 'content-range': `bytes */${object.byteLength}` },
+          });
+        const end = Math.min(
+          match[2] === '' ? object.byteLength - 1 : Number(match[2]),
+          object.byteLength - 1,
+        );
+        return new Response(body(object.subarray(start, end + 1)), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${object.byteLength}` },
+        });
+      }),
+    }),
+  );
+  return { fs, requests };
+}
+
+const listing = (body: string): string =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${body}</ListBucketResult>`;
 
 describe('fino:storage', () => {
   it('snapshots accepted writes before the object upload is flushed', async (t) => {
@@ -31,6 +81,7 @@ describe('fino:storage', () => {
       chunk[0] = 3;
       await writer.flush();
       t.deepEqual(uploaded, new Uint8Array([1, 2]));
+      t.deepEqual(await file.pread(1, 5), new Uint8Array([2]), 'reads the flushed buffer');
     } finally {
       await file.close();
     }
@@ -123,5 +174,151 @@ describe('fino:storage', () => {
     t.equal((await fs.stat('/note.txt')).size, 5);
     await fs.unlink('/note.txt');
     await t.rejects(() => fs.stat('/note.txt'), /S3/);
+  });
+
+  it('reads positional ranges with a signed Range header', async (t) => {
+    const object = new TextEncoder().encode('0123456789');
+    const { fs, requests } = rangeServer(object);
+    const file = await fs.open('/data.bin');
+    try {
+      t.equal(new TextDecoder().decode(await file.pread(2, 3)), '234');
+      t.equal(requests.length, 1);
+      const req = requests[0]!;
+      t.equal(req.method, 'GET');
+      t.equal(req.headers.get('range'), 'bytes=2-4');
+      t.match(req.headers.get('authorization') ?? '', /SignedHeaders=[^,]*\brange\b/);
+      t.equal(new TextDecoder().decode(await file.pread(8n, 5)), '89', 'short read at EOF');
+      t.equal(requests[1]!.headers.get('range'), 'bytes=8-12');
+      t.deepEqual(await file.pread(10, 4), new Uint8Array(), 'read at EOF is empty');
+      t.deepEqual(await file.pread(25, 4), new Uint8Array(), 'read past EOF is empty');
+      t.deepEqual(await file.pread(3, 0), new Uint8Array(), 'zero-length read');
+      t.equal(requests.length, 4, 'zero-length read sends no request');
+    } finally {
+      await file.close();
+    }
+  });
+
+  it('slices the full body when a server ignores Range', async (t) => {
+    const object = new TextEncoder().encode('0123456789');
+    const { fs, requests } = rangeServer(object, false);
+    const file = await fs.open('/data.bin');
+    try {
+      t.equal(new TextDecoder().decode(await file.pread(2, 3)), '234');
+      t.equal(new TextDecoder().decode(await file.pread(8, 5)), '89');
+      t.deepEqual(await file.pread(20, 5), new Uint8Array());
+      t.equal(requests[0]!.headers.get('range'), 'bytes=2-4');
+    } finally {
+      await file.close();
+    }
+  });
+
+  it('propagates non-range failures from positional reads', async (t) => {
+    const fs = new S3FileSystem(
+      new S3Client({
+        endpoint: 'https://s3.example.test',
+        region: 'us-test-1',
+        credentials,
+        fetch: fakeFetch(async () => new Response(null, { status: 403 })),
+      }),
+    );
+    const file = await fs.open('/data.bin');
+    try {
+      await t.rejects(
+        () => file.pread(0, 4),
+        (err: unknown) => err instanceof S3Error && err.status === 403,
+      );
+    } finally {
+      await file.close();
+    }
+  });
+
+  it('sends open-ended and explicit ranges from getObject', async (t) => {
+    const calls: Request[] = [];
+    const client = new S3Client({
+      endpoint: 'https://s3.example.test',
+      region: 'us-test-1',
+      credentials,
+      fetch: fakeFetch(async (req) => {
+        calls.push(req);
+        return new Response('x', { status: 206 });
+      }),
+    });
+    t.equal((await client.getObject('k', { range: { start: 5 } })).status, 206);
+    await client.getObject('k', { range: { start: 1n, end: 9n } });
+    await client.getObject('k');
+    t.equal(calls[0]!.headers.get('range'), 'bytes=5-');
+    t.equal(calls[1]!.headers.get('range'), 'bytes=1-9');
+    t.equal(calls[2]!.headers.get('range'), null);
+  });
+
+  it('decodes XML entities in listed keys and continuation tokens', async (t) => {
+    const queries: URLSearchParams[] = [];
+    const pages = [
+      listing(
+        '<Name>bucket</Name><IsTruncated>true</IsTruncated>' +
+          '<Contents><Key>a&amp;b &lt;c&gt; &quot;d&quot; &apos;e&apos;</Key>' +
+          '<LastModified>2020-01-02T03:04:05.000Z</LastModified>' +
+          '<ETag>&quot;etag1&quot;</ETag><Size>12</Size></Contents>' +
+          '<Contents><Key><![CDATA[raw<&>]]></Key><Size>0</Size></Contents>' +
+          '<NextContinuationToken>tok&amp;en/+=</NextContinuationToken>',
+      ),
+      listing(
+        '<IsTruncated>false</IsTruncated><Contents><Key>z&#x2603;</Key><Size>3</Size></Contents>',
+      ),
+    ];
+    const client = new S3Client({
+      endpoint: 'https://s3.example.test',
+      region: 'us-test-1',
+      bucket: 'bucket',
+      credentials,
+      fetch: fakeFetch(async (req) => {
+        queries.push(new URL(req.url).searchParams);
+        return new Response(pages[queries.length - 1]);
+      }),
+    });
+    const first = await client.listObjectsV2({ prefix: 'a&', maxKeys: 2 });
+    t.deepEqual(first, {
+      objects: [
+        {
+          key: 'a&b <c> "d" \'e\'',
+          size: 12,
+          etag: 'etag1',
+          lastModified: '2020-01-02T03:04:05.000Z',
+        },
+        { key: 'raw<&>', size: 0, etag: undefined, lastModified: undefined },
+      ],
+      isTruncated: true,
+      nextContinuationToken: 'tok&en/+=',
+    });
+    const second = await client.listObjectsV2({
+      continuationToken: first.nextContinuationToken ?? '',
+    });
+    t.equal(queries[0]!.get('prefix'), 'a&');
+    t.equal(queries[0]!.get('max-keys'), '2');
+    t.equal(queries[1]!.get('continuation-token'), 'tok&en/+=');
+    t.deepEqual(
+      second.objects.map((o) => o.key),
+      ['z\u2603'],
+    );
+    t.equal(second.isTruncated, false);
+    t.equal(second.nextContinuationToken, undefined);
+  });
+
+  it('decodes multipart upload ids and rejects malformed listings', async (t) => {
+    const client = new S3Client({
+      endpoint: 'https://s3.example.test',
+      region: 'us-test-1',
+      credentials,
+      fetch: fakeFetch(
+        async (req) =>
+          new Response(
+            new URL(req.url).searchParams.has('uploads')
+              ? '<InitiateMultipartUploadResult><UploadId>up&amp;1</UploadId></InitiateMultipartUploadResult>'
+              : '<ListBucketResult><Contents>',
+          ),
+      ),
+    });
+    t.equal((await client.createMultipartUpload('k')).uploadId, 'up&1');
+    await t.rejects(() => client.listObjectsV2());
   });
 });
