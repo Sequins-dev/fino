@@ -18,5 +18,6 @@ export const lib = dlopen(LIBC, {
   open: { parameters: ['buffer', 'i32', 'i32'], result: 'i32', variadic: 2 },
   // ioctl is variadic; the trailing argument must use the variadic ABI.
   ioctl: { parameters: ['i32', 'u64', 'buffer'], result: 'i32', variadic: 2 },
+  poll: { parameters: ['buffer', 'usize', 'i32'], result: 'i32' },
   [errnoFn]: { parameters: [], result: 'pointer' },
 });
