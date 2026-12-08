@@ -1,6 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { os } from 'internal:process';
+import { lib } from 'internal:io/file';
 const tmpDir = os === 'darwin' ? '/tmp' : '/tmp';
 const testFile = `${tmpDir}/fino-file-rnd-${Date.now()}.bin`;
 const fs = new DiskFileSystem();
@@ -67,5 +68,49 @@ describe('FileHandle — random-access methods', () => {
     t.deepEqual(Array.from(got), [0, 0, 9, 8, 0], 'offset write is correct');
     await f.close();
     await fs.unlink(testFile);
+  });
+});
+describe('FileHandle — positional offsets reach libc as numbers', () => {
+  // pread and pwrite return isize, so V8's fast call takes their i64 offset
+  // as a Number; a BigInt offset would force every call onto the slow path.
+  async function offsets(
+    fn: (file: Awaited<ReturnType<DiskFileSystem['open']>>) => Promise<unknown>,
+  ) {
+    const seen: string[] = [];
+    const symbols = lib.symbols as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const original = { pread: symbols.pread!, pwrite: symbols.pwrite! };
+    for (const name of ['pread', 'pwrite'] as const) {
+      symbols[name] = (...args: unknown[]) => {
+        seen.push(`${name} ${typeof args[3]}`);
+        return original[name](...args);
+      };
+    }
+    const path = `${tmpDir}/fino-file-offsets-${crypto.randomUUID()}.bin`;
+    const f = await fs.open(path, 'w+');
+    try {
+      await fn(f);
+    } finally {
+      symbols.pread = original.pread;
+      symbols.pwrite = original.pwrite;
+      await f.close();
+      await fs.unlink(path);
+    }
+    return seen;
+  }
+
+  it('passes a safe-integer offset as a number', async (t) => {
+    const seen = await offsets(async (f) => {
+      await f.pwrite(3, new Uint8Array([7, 8]));
+      t.deepEqual([...(await f.pread(3, 2))], [7, 8]);
+    });
+    t.deepEqual(seen, ['pwrite number', 'pread number']);
+  });
+
+  it('still accepts a bigint offset', async (t) => {
+    const seen = await offsets(async (f) => {
+      await f.pwrite(5n, new Uint8Array([9]));
+      t.deepEqual([...(await f.pread(5n, 1))], [9]);
+    });
+    t.deepEqual(seen, ['pwrite bigint', 'pread bigint']);
   });
 });

@@ -35,6 +35,7 @@ import {
   loss,
   reversedRows,
   train,
+  GPU_BAR,
   trainsToConvergence,
 } from './fixtures/transformer.ts';
 
@@ -161,7 +162,7 @@ describe('a miniature transformer on Metal', () => {
   }
   it('trains to convergence and reverses held-out sequences', { timeout: 300_000 }, async (t) => {
     const baseline = await liveBuffers('gpumetal');
-    const model = await trainsToConvergence(t, 'gpumetal');
+    const model = await trainsToConvergence(t, 'gpumetal', GPU_BAR);
     model.dispose();
     t.equal(await liveBuffers('gpumetal'), baseline, 'every buffer came back');
   });

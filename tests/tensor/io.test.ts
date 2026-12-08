@@ -167,6 +167,16 @@ describe('safetensors bytes', () => {
       await code(() => encodeSafetensors({ a }, { metadata: { n: 1 as unknown as string } })),
       'invalid',
     );
+    // UTF-8 cannot encode a lone surrogate, so a reader could not decode the name.
+    t.equal(await code(() => encodeSafetensors({ 'w\ud800': a })), 'invalid');
+    t.equal(await code(() => encodeSafetensors({ '\udc00': a })), 'invalid');
+    t.equal(await code(() => encodeSafetensors({ a }, { metadata: { k: 'v\ud800' } })), 'invalid');
+    t.equal(await code(() => encodeSafetensors({ a }, { metadata: { '\udfff': 'v' } })), 'invalid');
+    using pair = decodeSafetensors(
+      await encodeSafetensors({ 'w😀': a }, { metadata: { '😀': 'ok' } }),
+      { device: 'cpu' },
+    );
+    t.deepEqual([...pair.tensors.keys()], ['w😀'], 'a surrogate pair is fine');
     t.match(String(await caught(() => encodeSafetensors({ disposed }))), /disposed/);
     t.ok((await caught(() => encodeSafetensors(null as never))) instanceof TypeError);
   });
@@ -192,14 +202,25 @@ describe('safetensors bytes', () => {
   });
 });
 
-/** A file system whose writes fail after `writes` succeed, to interrupt a save. */
-class FailingWrites extends MemoryFileSystem {
-  writes: number;
-  constructor(writes: number) {
-    super();
-    this.writes = writes;
+/** A step of a save that {@link FaultyFiles} can make fail. */
+type Fault = 'sync' | 'close' | 'rename';
+
+/**
+ * A file system that fails chosen steps of a save: writes after `writes`
+ * succeed, and any step in `faults`. It logs each open, sync, and rename so a
+ * test can see what a save attempted.
+ */
+class FaultyFiles extends MemoryFileSystem {
+  writes = Infinity;
+  faults = new Set<Fault>();
+  log: string[] = [];
+  override async rename(from: string, to: string) {
+    this.log.push(`rename ${to}`);
+    if (this.faults.has('rename')) throw new Error('rename refused');
+    return super.rename(from, to);
   }
   override async open(path: string, mode = 'r') {
+    this.log.push(`open ${path} ${mode}`);
     const handle = await super.open(path, mode);
     const owner = this;
     return new Proxy(handle, {
@@ -208,6 +229,40 @@ class FailingWrites extends MemoryFileSystem {
           return async (position: number, data: Uint8Array) => {
             if (owner.writes-- <= 0) throw new Error('disk full');
             return target.pwrite(position, data);
+          };
+        }
+        if (key === 'sync') {
+          return async () => {
+            owner.log.push(`sync ${path}`);
+            if (owner.faults.has('sync')) throw new Error('sync failed');
+            return target.sync();
+          };
+        }
+        if (key === 'close') {
+          return async () => {
+            await target.close();
+            if (owner.faults.has('close')) throw new Error('close failed');
+          };
+        }
+        const value = Reflect.get(target, key, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }
+}
+
+/** A disk file system that logs which paths it synced. */
+class SyncLog extends DiskFileSystem {
+  synced: string[] = [];
+  override async open(path: string, mode = 'r') {
+    const handle = await super.open(path, mode);
+    const owner = this;
+    return new Proxy(handle, {
+      get(target, key, receiver) {
+        if (key === 'sync') {
+          return async () => {
+            owner.synced.push(String(path));
+            return target.sync();
           };
         }
         const value = Reflect.get(target, key, receiver);
@@ -293,7 +348,7 @@ describe('safetensors files', () => {
   });
 
   it('replaces a file only once the new one is complete', async (t) => {
-    const fs = new FailingWrites(Infinity);
+    const fs = new FaultyFiles();
     using a = tensor([1, 2, 3], { dtype: 'f32' });
     using b = tensor([4, 5, 6], { dtype: 'f32' });
     await saveSafetensors('/m.safetensors', { a }, { fs });
@@ -307,6 +362,62 @@ describe('safetensors files', () => {
     await saveSafetensors('/m.safetensors', { b }, { fs });
     using contents = await loadSafetensors('/m.safetensors', { fs, device: 'cpu' });
     t.deepEqual([...contents.tensors.keys()], ['b']);
+  });
+
+  for (const fault of ['sync', 'close', 'rename'] as const) {
+    it(`keeps the old file when the ${fault} fails`, async (t) => {
+      const fs = new FaultyFiles();
+      using a = tensor([1, 2, 3], { dtype: 'f32' });
+      using b = tensor([4, 5, 6], { dtype: 'f32' });
+      await saveSafetensors('/m.safetensors', { a }, { fs });
+      const before = await fs.readFile('/m.safetensors');
+      fs.faults.add(fault);
+      const error = await caught(() => saveSafetensors('/m.safetensors', { b }, { fs }));
+      t.match(String(error), new RegExp(`${fault} (failed|refused)`));
+      fs.faults.clear();
+      t.equal(
+        (await fs.readFile('/m.safetensors')).join(),
+        before.join(),
+        'the old file is intact',
+      );
+      t.deepEqual(await names(fs), ['m.safetensors'], 'the partial file was removed');
+    });
+  }
+
+  it('reports the write that failed rather than a close that then fails', async (t) => {
+    const fs = new FaultyFiles();
+    using a = tensor([1, 2, 3], { dtype: 'f32' });
+    fs.writes = 0;
+    fs.faults.add('close');
+    const error = await caught(() => saveSafetensors('/m.safetensors', { a }, { fs }));
+    t.match(String(error), /disk full/);
+    t.deepEqual(await names(fs), [], 'the partial file was removed');
+  });
+
+  it('syncs the directory after the rename where it can be opened', async (t) => {
+    const fs = new FaultyFiles();
+    await fs.mkdir('/models');
+    using a = tensor([1], { dtype: 'f32' });
+    await saveSafetensors('/models/m.safetensors', { a }, { fs });
+    const renamed = fs.log.indexOf('rename /models/m.safetensors');
+    t.ok(renamed > 0, fs.log.join('; '));
+    t.equal(fs.log[renamed + 1], 'open /models r', 'the directory is opened after the rename');
+    // The memory file system cannot open a directory, so the save still succeeds.
+    using contents = await loadSafetensors('/models/m.safetensors', { fs, device: 'cpu' });
+    t.deepEqual([...contents.tensors.keys()], ['a']);
+
+    const disk = new SyncLog();
+    const dir = `/tmp/fino-tensor-io-${crypto.randomUUID()}`;
+    await disk.mkdir(dir);
+    try {
+      await saveSafetensors(`${dir}/m.safetensors`, { a }, { fs: disk });
+      t.equal(disk.synced.length, 2, disk.synced.join('; '));
+      t.match(disk.synced[0]!, /\.partial$/, 'the file is synced before the rename');
+      t.equal(disk.synced[1], dir, 'then its directory');
+    } finally {
+      for (const name of await names(disk, dir)) await disk.unlink(`${dir}/${name}`);
+      await disk.rmdir(dir);
+    }
   });
 
   it('checks the size limit before reading the file', async (t) => {

@@ -46,9 +46,17 @@
  *
  * - the file may be at most `maxBytes` (unlimited by default) and its header
  *   at most `maxHeaderBytes` (100 MiB by default), both checked first;
+ * - the header text is scanned before it is parsed and refused at the first
+ *   byte that a header could not hold: nesting deeper than an entry's
+ *   arrays, an object or array inside an array, an array of more than 64
+ *   values, more than 2,097,152 tensors, or a number with a
+ *   fraction or exponent (`1.0` and `1e0` included). A header the scan
+ *   passes builds a bounded number of objects, so a 100 MiB header cannot
+ *   exhaust the heap;
  * - the header must be UTF-8 JSON beginning with `{` that names no member
  *   twice, holding only tensor entries and an optional `__metadata__` object
- *   of strings, each entry with exactly `dtype`, `shape`, and `data_offsets`;
+ *   of strings, each entry with exactly `dtype`, `shape`, and `data_offsets`,
+ *   and no name or string holding an unpaired surrogate;
  * - every dtype must be one fino:tensor has (`F64`, `F32`, `F16`, `BF16`,
  *   `I64`, `I32`, `U8`, and `BOOL`), every shape at most rank 8 with a byte
  *   size that is a safe integer, and every byte range exactly that size;
@@ -70,8 +78,15 @@
  * deterministic and aligned: tensors are laid out from the widest element
  * size to the narrowest and by name within a size, after a header padded to
  * a multiple of 8 bytes, so every tensor starts at a multiple of its element
- * size. A save writes a partial file beside the target, syncs it, and renames
- * it into place, so a failure never leaves a half-written file at `path`.
+ * size. A save writes a partial file beside the target, syncs it, renames
+ * it into place, and then syncs the directory where the file system allows,
+ * so a failure never leaves a half-written file at `path`. Names and
+ * metadata holding an unpaired surrogate are refused, since UTF-8 cannot
+ * hold one.
+ *
+ * The rename replaces whatever was at `path`: a symbolic link there becomes
+ * a regular file rather than the file it pointed to being written, and the
+ * new file has the file system's default permissions, not the old file's.
  *
  * Reading accepts any valid file, including one whose tensors are not aligned
  * or are in any order; each tensor's bytes are copied rather than viewed.

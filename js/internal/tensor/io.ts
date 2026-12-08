@@ -13,6 +13,7 @@
  * @internal
  */
 import { DiskFileSystem, type FileSystem } from 'fino:file';
+import { dirname } from 'fino:file/path';
 import type { StateDict } from 'internal:tensor/nn/module';
 import type { DeviceSpec } from 'internal:tensor/registry';
 import { Tensor, realize } from 'internal:tensor/tensor';
@@ -40,7 +41,7 @@ export interface ReadSafetensorsOptions extends SafetensorsLimits {
 /** Options for {@link loadSafetensors}. */
 export interface LoadSafetensorsOptions extends ReadSafetensorsOptions {
   /** The file system to read from. Defaults to a `DiskFileSystem`. */
-  fs?: FileSystem | undefined;
+  fs?: FileSystem | DiskFileSystem | undefined;
 }
 
 /** Options for {@link encodeSafetensors}. */
@@ -52,7 +53,7 @@ export interface EncodeSafetensorsOptions {
 /** Options for {@link saveSafetensors}. */
 export interface SaveSafetensorsOptions extends EncodeSafetensorsOptions {
   /** The file system to write to. Defaults to a `DiskFileSystem`. */
-  fs?: FileSystem | undefined;
+  fs?: FileSystem | DiskFileSystem | undefined;
 }
 
 /**
@@ -192,7 +193,13 @@ export async function encodeSafetensors(
 /**
  * Write `state` to the safetensors file `path`. The file appears complete or
  * not at all: it is written beside the target, synced, and then renamed over
- * it, and a failure removes the partial file.
+ * it, and a failure removes the partial file. Where the file system lets a
+ * directory be opened, the directory is synced after the rename so the new
+ * name survives a crash too.
+ *
+ * The rename replaces whatever was at `path`: a symbolic link there is
+ * replaced by a regular file rather than followed, and the new file has the
+ * file system's default permissions rather than the old file's.
  */
 export async function saveSafetensors(
   path: string,
@@ -204,20 +211,50 @@ export async function saveSafetensors(
   const partial = `${path}.${crypto.randomUUID()}.partial`;
   const file = await fs.open(partial, 'w');
   try {
+    let failed = false;
     try {
       await writeAll(file, 0, plan.header);
       for (const entry of plan.entries) {
         await writeAll(file, plan.dataStart + entry.begin, await named.get(entry.name)!.bytes());
       }
       await file.sync();
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
-      await file.close();
+      // A close that fails after a failed write must not hide the write's error.
+      await file.close().catch((error: unknown) => {
+        if (!failed) throw error;
+      });
     }
     await fs.rename(partial, path);
   } catch (error) {
     await fs.unlink(partial).catch(() => {});
     throw error;
   }
+  await syncDirectory(fs, dirname(path).toString());
+}
+
+/**
+ * fsync the directory holding a renamed file, so the rename itself is
+ * durable. This is best effort: a file system that cannot open or sync a
+ * directory, such as an in-memory one, has already made the rename visible,
+ * and the save has succeeded either way.
+ */
+async function syncDirectory(
+  fs: {
+    open(path: string, mode: string): Promise<{ sync(): Promise<void>; close(): Promise<void> }>;
+  },
+  directory: string,
+): Promise<void> {
+  let handle: { sync(): Promise<void>; close(): Promise<void> };
+  try {
+    handle = await fs.open(directory, 'r');
+  } catch {
+    return;
+  }
+  await handle.sync().catch(() => {});
+  await handle.close().catch(() => {});
 }
 
 async function writeAll(

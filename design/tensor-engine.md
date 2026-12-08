@@ -1043,14 +1043,24 @@ The shortest path to training a transformer on the CPU is Track 0, B1–B6,
   is not a safe integer, and requires the byte ranges to tile the data
   section exactly. That last rule, the reference implementation's, rules
   out overlapping ranges, gaps, and trailing bytes at once, so nothing is
-  allocated beyond the file's size. Misaligned offsets are accepted, since
+  allocated beyond the file's size. `JSON.parse` also builds whatever a
+  header describes, and tens of millions of containers in 100 MiB exhaust
+  the heap, which ends the process; so the header text is first scanned
+  against the format's shape (depth, no containers in arrays, short
+  arrays, at most 2^21 tensors, integer literals only) by a reusable
+  `internal:value/json` scanner, and a header that passes builds a bounded
+  number of objects. Misaligned offsets are accepted, since
   each tensor is copied; writers align every tensor to its element size and
   are deterministic. A file is streamed once, in order, through the file
-  system's asynchronous reader. A save is a partial file renamed into place.
+  system's asynchronous reader. A save is a partial file renamed into place,
+  followed by a best-effort directory sync.
   #29's `.npy` support does not land: nothing needs it.
 - **The miniature transformer trains on lavapipe from `tests/vulkan`.** The
   lavapipe CI job runs that directory only, so the GPU half of the D3 test
   lives there, sharing its model and task with the CPU half through
   `tests/tensor/fixtures/transformer.ts`. The task is sequence reversal,
   which no model can learn without attending, checked by exact greedy
-  decoding of held-out sequences rather than a loss threshold alone.
+  decoding of held-out sequences rather than a loss threshold alone. The
+  deterministic CPU run must reverse all 64 held-out rows; GPU reductions
+  sum in another order, so GPU runs must reverse at least 60 with a looser
+  loss bound.

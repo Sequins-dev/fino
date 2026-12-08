@@ -732,3 +732,47 @@ describe('structuredClone', () => {
     }
   });
 });
+
+describe('TextDecoder — large inputs', () => {
+  // Decoding one character at a time into a rope exhausted the 1 GiB heap,
+  // which ends the process, at about 100 MB, the largest safetensors header.
+  it('decodes 100 MB of ASCII, fatal or not', (t) => {
+    const bytes = new Uint8Array(100 * 1024 * 1024).fill(0x7b);
+    for (const options of [{ fatal: true }, { ignoreBOM: true }]) {
+      const text = new TextDecoder('utf-8', options).decode(bytes);
+      t.equal(text.length, bytes.length, JSON.stringify(options));
+      t.equal(text.charCodeAt(text.length - 1), 0x7b);
+    }
+  });
+
+  it('decodes 100 MB of multi-byte text in fatal mode', (t) => {
+    const unit = new TextEncoder().encode('é\u{1F600}a');
+    const count = Math.floor((100 * 1024 * 1024) / unit.length);
+    const bytes = new Uint8Array(unit.length * count);
+    for (let i = 0; i < count; i++) bytes.set(unit, i * unit.length);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    t.equal(text.length, count * 4);
+    t.equal(text.slice(-8), 'é\u{1F600}aé\u{1F600}a');
+  });
+
+  it('keeps surrogate pairs, replacements, and the BOM right across chunk boundaries', (t) => {
+    // Shift a pair across each position near the 32768-unit chunk edge.
+    for (let pad = 32760; pad < 32772; pad++) {
+      const bytes = new Uint8Array([
+        0xef,
+        0xbb,
+        0xbf,
+        ...new Uint8Array(pad).fill(0x61),
+        0xf0,
+        0x9f,
+        0x98,
+        0x80,
+        0xff,
+        0x62,
+      ]);
+      const text = new TextDecoder().decode(bytes);
+      t.equal(text, 'a'.repeat(pad) + '\u{1F600}�b', `pad ${pad}`);
+      t.equal(new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes).charCodeAt(0), 0xfeff);
+    }
+  });
+});

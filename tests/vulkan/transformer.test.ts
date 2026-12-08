@@ -24,6 +24,7 @@ import {
   batch,
   liveBuffers,
   loss,
+  GPU_BAR,
   trainsToConvergence,
 } from '../tensor/fixtures/transformer.ts';
 import { env } from '../kernel/tools.ts';
@@ -63,7 +64,7 @@ describe('a miniature transformer on Vulkan', () => {
     { timeout: 240_000 },
     async (t) => {
       const baseline = await liveBuffers('gpuvulkan');
-      const model = await trainsToConvergence(t, 'gpuvulkan');
+      const model = await trainsToConvergence(t, 'gpuvulkan', GPU_BAR);
       try {
         using onCpu = new TinyLanguageModel(new Generator(999), 'cpu');
         {

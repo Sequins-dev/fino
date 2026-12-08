@@ -15,6 +15,7 @@ import { backendFor } from 'internal:tensor/create';
 import { poolFor } from 'internal:tensor/pool';
 import {
   DEFAULT_MAX_HEADER_BYTES,
+  MAX_TENSORS,
   headerLength,
   layout,
   parseHeader,
@@ -117,6 +118,25 @@ describe('safetensors refuses malformed files', () => {
     ],
     ['a missing field', file({ a: { dtype: 'U8', shape: [1] } }, [1]), 'structure', /data_offsets/],
     ['an empty name', file({ '': entry('U8', [1], 0, 1) }, [1]), 'structure'],
+    // Escapes let valid UTF-8 JSON spell a lone surrogate, which no UTF-8 writer can.
+    [
+      'a name with a lone surrogate',
+      file('{"w\\ud800":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}', [1]),
+      'syntax',
+      /surrogate/,
+    ],
+    [
+      'a metadata key with a lone surrogate',
+      file('{"__metadata__":{"\\udc00":"v"}}'),
+      'syntax',
+      /surrogate/,
+    ],
+    [
+      'a metadata value with a lone surrogate',
+      file('{"__metadata__":{"k":"v\\ud83d"}}'),
+      'syntax',
+      /surrogate/,
+    ],
     ['an unknown dtype', file({ a: entry('F17', [1], 0, 4) }, [0, 0, 0, 0]), 'dtype', /unknown/],
     ['an unsupported dtype', file({ a: entry('I8', [1], 0, 1) }, [1]), 'dtype', /cannot hold/],
     ['a lowercase dtype', file({ a: entry('f32', [1], 0, 4) }, [0, 0, 0, 0]), 'dtype'],
@@ -131,7 +151,24 @@ describe('safetensors refuses malformed files', () => {
       'shape',
     ],
     ['a negative size', file({ a: entry('U8', [-1], 0, 0) }), 'shape'],
-    ['a fractional size', file({ a: entry('U8', [1.5], 0, 1) }, [1]), 'shape'],
+    [
+      'a fractional size',
+      file({ a: entry('U8', [1.5], 0, 1) }, [1]),
+      'structure',
+      /integer literal/,
+    ],
+    [
+      'a size written 1.0',
+      file('{"a":{"dtype":"U8","shape":[1.0],"data_offsets":[0,1]}}', [1]),
+      'structure',
+      /1\.0 at byte/,
+    ],
+    [
+      'a size written 1e0',
+      file('{"a":{"dtype":"U8","shape":[1e0],"data_offsets":[0,1]}}', [1]),
+      'structure',
+      /1e0 at byte/,
+    ],
     ['a string size', file({ a: entry('U8', ['1' as unknown as number], 0, 1) }, [1]), 'shape'],
     ['rank 9', file({ a: entry('U8', [1, 1, 1, 1, 1, 1, 1, 1, 1], 0, 1) }, [1]), 'shape', /rank 9/],
     ['an unaddressable shape', file({ a: entry('F64', [2 ** 26, 2 ** 26, 4], 0, 8) }), 'shape'],
@@ -142,7 +179,19 @@ describe('safetensors refuses malformed files', () => {
     ],
     ['one offset', file({ a: { dtype: 'U8', shape: [1], data_offsets: [0] } }, [1]), 'offsets'],
     ['negative offsets', file({ a: entry('U8', [1], -1, 0) }, [1]), 'offsets'],
-    ['fractional offsets', file({ a: entry('U8', [1], 0.5, 1.5) }, [1]), 'offsets'],
+    ['fractional offsets', file({ a: entry('U8', [1], 0.5, 1.5) }, [1]), 'structure'],
+    [
+      'an offset written 1.0',
+      file('{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1.0]}}', [1]),
+      'structure',
+      /integer literal/,
+    ],
+    [
+      'an offset written 0E0',
+      file('{"a":{"dtype":"U8","shape":[1],"data_offsets":[0E0,1]}}', [1]),
+      'structure',
+      /integer literal/,
+    ],
     [
       'an end before the begin',
       file({ a: entry('U8', [0], 1, 0) }, [1]),
@@ -229,6 +278,47 @@ describe('safetensors refuses malformed files', () => {
     const bytes = file({ a: entry('F32', [1], 0, 4), b: entry('BOOL', [1], 4, 5) }, [...f32(1), 7]);
     t.equal(refusal(bytes).code, 'value');
     t.equal(live(), before);
+  });
+});
+
+// JSON.parse builds whatever a header describes, and tens of millions of
+// containers in a 100 MiB header exhaust the heap, which ends the process.
+// The header text is scanned against the format's shape first; these are
+// scaled-down versions of headers that crashed the process before that.
+describe('safetensors refuses a hostile header before parsing it', () => {
+  it('refuses deep nesting at the fourth level', (t) => {
+    const deep = '{"a":'.repeat(1_000_000);
+    const error = refusal(file(deep));
+    t.equal(error.code, 'structure', error.message);
+    t.match(error.message, /deeper than 3 at byte 15\b/);
+  });
+
+  it('refuses nested arrays at the second one', (t) => {
+    const deep = '{"a":' + '['.repeat(1_000_000);
+    const error = refusal(file(deep));
+    t.equal(error.code, 'structure', error.message);
+    t.match(error.message, /an array holds a container at byte 6\b/);
+  });
+
+  it('refuses a container inside an array at the first one', (t) => {
+    const wide = '{"a":[' + '{},'.repeat(1_000_000) + '{}]}';
+    const error = refusal(file(wide));
+    t.equal(error.code, 'structure', error.message);
+    t.match(error.message, /an array holds a container at byte 6\b/);
+  });
+
+  it('refuses a long array', (t) => {
+    const long = `{"a":{"dtype":"U8","shape":[${'1,'.repeat(1_000_000)}1],"data_offsets":[0,1]}}`;
+    const error = refusal(file(long, [1]));
+    t.equal(error.code, 'structure', error.message);
+    t.match(error.message, /more than 64 values/);
+  });
+
+  it('refuses more members than tensors it allows', (t) => {
+    const members = Array.from({ length: MAX_TENSORS + 2 }, (_, i) => `"${i}":{}`);
+    const error = refusal(file(`{${members.join(',')}}`));
+    t.equal(error.code, 'limit', error.message);
+    t.match(error.message, new RegExp(`more than ${MAX_TENSORS} tensors`));
   });
 });
 

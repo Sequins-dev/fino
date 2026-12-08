@@ -209,7 +209,7 @@ function readFileRangeSync(path: string, offset: number, length: number): Uint8A
   if (fd < 0) return null;
   try {
     const out = new Uint8Array(length);
-    const n = Number(libc.symbols.pread(fd, out, length, BigInt(offset)));
+    const n = Number(libc.symbols.pread(fd, out, length, offset));
     return n === length ? out : null;
   } finally {
     libc.symbols.close(fd);

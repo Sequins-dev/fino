@@ -62,35 +62,38 @@ export function encodeUtf8(str: string): Uint8Array {
  * In fatal mode malformed sequences throw `TypeError`; otherwise malformed
  * bytes are replaced with U+FFFD. When `skipBom` is true, an initial UTF-8 BOM
  * is omitted.
+ *
+ * Output is built from fixed-size chunks of UTF-16 code units, so memory
+ * stays proportional to the input: appending one character at a time would
+ * make a rope node per character, which exhausts the heap on inputs of a few
+ * tens of megabytes.
  */
 export function decodeUtf8(
   bytes: Uint8Array,
   fatal: boolean = false,
   skipBom: boolean = true,
 ): string {
-  if (!fatal && skipBom) {
-    let ascii = true;
-    for (let k = 0; k < bytes.length; k++) {
-      if (bytes[k]! >= 128) {
-        ascii = false;
-        break;
-      }
-    }
-    if (ascii) {
-      if (bytes.length <= 65536)
-        return String.fromCharCode.apply(null, bytes as unknown as number[]);
-      let out = '';
-      for (let k = 0; k < bytes.length; k += 65536) {
-        out += String.fromCharCode.apply(null, bytes.subarray(k, k + 65536) as unknown as number[]);
-      }
-      return out;
-    }
-  }
-  let str = '';
+  // ASCII is valid UTF-8 and holds no BOM, whatever the mode.
+  if (isAscii(bytes)) return codeUnitsToString(bytes);
+  // A UTF-8 sequence never decodes to more UTF-16 units than it has bytes.
+  const units = new Uint16Array(Math.max(2, Math.min(bytes.length, CHUNK)));
+  const parts: string[] = [];
+  let n = 0;
   let i = 0;
   let first = true;
   while (i < bytes.length) {
+    // Leave room for a surrogate pair.
+    if (n > units.length - 2) {
+      parts.push(codeUnitsToString(units.subarray(0, n)));
+      n = 0;
+    }
     const b0 = bytes[i]!;
+    if (b0 < 128 && !first) {
+      // Copy an ASCII run up to the end of the buffer in one tight loop.
+      const stop = Math.min(bytes.length, i + units.length - n);
+      while (i < stop && bytes[i]! < 128) units[n++] = bytes[i++]!;
+      continue;
+    }
     let cp: number;
     let seqLen: number;
     if (b0 < 128) {
@@ -108,7 +111,7 @@ export function decodeUtf8(
     } else {
       if (fatal)
         throw new TypeError(`TextDecoder: invalid byte 0x${b0.toString(16)} at index ${i}`);
-      str += '\uFFFD';
+      units[n++] = 0xfffd;
       i++;
       continue;
     }
@@ -123,7 +126,7 @@ export function decodeUtf8(
       if (invalidSecond) {
         if (fatal)
           throw new TypeError(`TextDecoder: invalid byte 0x${b1.toString(16)} at index ${i + 1}`);
-        str += '\uFFFD';
+        units[n++] = 0xfffd;
         i++;
         continue;
       }
@@ -146,7 +149,7 @@ export function decodeUtf8(
     }
     if (!valid) {
       if (fatal) throw new TypeError(`TextDecoder: incomplete sequence at index ${i}`);
-      str += '\uFFFD';
+      units[n++] = 0xfffd;
       i += missingContinuation ? bytes.length - i : invalidContinuationOffset;
       continue;
     }
@@ -159,7 +162,7 @@ export function decodeUtf8(
     ) {
       if (fatal)
         throw new TypeError(`TextDecoder: invalid code point U+${cp.toString(16)} at index ${i}`);
-      str += '\uFFFD';
+      units[n++] = 0xfffd;
       i += seqLen;
       continue;
     }
@@ -170,12 +173,36 @@ export function decodeUtf8(
     }
     first = false;
     if (cp < 65536) {
-      str += String.fromCharCode(cp);
+      units[n++] = cp;
     } else {
       cp -= 65536;
-      str += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023));
+      units[n++] = 55296 + (cp >> 10);
+      units[n++] = 56320 + (cp & 1023);
     }
     i += seqLen;
   }
-  return str;
+  parts.push(codeUnitsToString(units.subarray(0, n)));
+  return parts.length === 1 ? parts[0]! : parts.join('');
+}
+
+/** Code units per `String.fromCharCode` call: well under engine argument limits. */
+const CHUNK = 0x8000;
+
+function isAscii(bytes: Uint8Array): boolean {
+  for (let k = 0; k < bytes.length; k++) {
+    if (bytes[k]! >= 128) return false;
+  }
+  return true;
+}
+
+/** A string of the code units in `units`, converted a chunk at a time. */
+function codeUnitsToString(units: Uint8Array | Uint16Array): string {
+  if (units.length <= CHUNK) return String.fromCharCode.apply(null, units as unknown as number[]);
+  const parts: string[] = [];
+  for (let k = 0; k < units.length; k += CHUNK) {
+    parts.push(
+      String.fromCharCode.apply(null, units.subarray(k, k + CHUNK) as unknown as number[]),
+    );
+  }
+  return parts.join('');
 }

@@ -13,9 +13,12 @@
  * - the header length is at least the 2 bytes of `{}`, at most
  *   {@link DEFAULT_MAX_HEADER_BYTES} (or the caller's limit), and inside the
  *   file;
+ * - the header text passes a scan against the format's shape before
+ *   `JSON.parse` sees it (see `HEADER_LIMITS`), so no header can build more
+ *   than a bounded number of objects;
  * - the header is UTF-8, begins with `{`, is JSON, names no member twice at
  *   any depth, and holds only tensor entries and an optional `__metadata__`
- *   object of strings;
+ *   object of strings, with no unpaired surrogate in any name or string;
  * - each entry has exactly `dtype`, `shape`, and `data_offsets`; its dtype
  *   is one fino:tensor has; its shape is at most rank 8 of safe non-negative
  *   integers whose byte size is a safe integer; and its offsets are safe
@@ -37,7 +40,7 @@
  */
 import { DTYPES, dtypeInfo, type DType } from 'internal:tensor/dtype';
 import { MAX_RANK } from 'internal:tensor/shape';
-import { StrictJsonError, parseStrictJson } from 'internal:value/json';
+import { StrictJsonError, parseStrictJson, type JsonLimits } from 'internal:value/json';
 
 /** The header length prefix, in bytes. */
 export const PREFIX_BYTES = 8;
@@ -48,6 +51,31 @@ export const PREFIX_BYTES = 8;
  * below a denial of service.
  */
 export const DEFAULT_MAX_HEADER_BYTES = 100 * 1024 * 1024;
+
+/**
+ * The most tensors a header may describe: about the most a 100 MiB header
+ * of the shortest entries can hold, and orders of magnitude beyond any real
+ * model.
+ */
+export const MAX_TENSORS = 1 << 21;
+
+/**
+ * The shape every header has, enforced on its text before it is parsed: a
+ * root object of entries and `__metadata__`, each an object of flat arrays
+ * or strings, so nothing nests deeper than 3 or puts a container in an
+ * array, an array holds at most a shape's or offsets' few integers, and
+ * the containers number at most three per tensor and the members of any
+ * object at most one per tensor plus `__metadata__`. `JSON.parse` never sees a
+ * document that could build more than that.
+ */
+const HEADER_LIMITS: JsonLimits = Object.freeze({
+  maxDepth: 3,
+  scalarArrays: true,
+  maxArrayLength: 64,
+  maxMembers: MAX_TENSORS + 1,
+  maxContainers: 3 * MAX_TENSORS + 2,
+  integerNumbers: true,
+});
 
 /** The header key that holds free-form string metadata rather than a tensor. */
 export const METADATA_KEY = '__metadata__';
@@ -255,17 +283,9 @@ export function parseHeader(header: Uint8Array, byteLength: number): Safetensors
   }
   let parsed: unknown;
   try {
-    parsed = parseStrictJson(text);
+    parsed = parseStrictJson(text, HEADER_LIMITS);
   } catch (cause) {
-    const error = cause as StrictJsonError;
-    if (error.duplicate !== null) {
-      throw new SafetensorsError(
-        'duplicate',
-        `the header names ${JSON.stringify(error.duplicate)} twice in one object`,
-        { cause },
-      );
-    }
-    throw new SafetensorsError('syntax', `the header is not JSON: ${error.message}`, { cause });
+    throw headerRefusal(cause as StrictJsonError);
   }
   if (!isRecord(parsed)) {
     throw new SafetensorsError('structure', 'the header is not a JSON object');
@@ -283,6 +303,44 @@ export function parseHeader(header: Uint8Array, byteLength: number): Safetensors
   }
   checkCoverage(entries, byteLength - dataStart);
   return Object.freeze({ entries: Object.freeze(entries), metadata, dataStart });
+}
+
+/** The SafetensorsError for a header the JSON scan or parse refused. */
+function headerRefusal(error: StrictJsonError): SafetensorsError {
+  const options = { cause: error };
+  switch (error.reason) {
+    case 'duplicate':
+      return new SafetensorsError(
+        'duplicate',
+        `the header names ${JSON.stringify(error.duplicate)} twice in one object`,
+        options,
+      );
+    case 'containers':
+    case 'members':
+      return new SafetensorsError(
+        'limit',
+        `the header describes more than ${MAX_TENSORS} tensors: ${error.message}`,
+        options,
+      );
+    case 'syntax':
+      return new SafetensorsError('syntax', `the header is not JSON: ${error.message}`, options);
+    default:
+      // Depth, containers in arrays, long arrays, and non-integer numbers
+      // cannot occur in a header of the documented shape.
+      return new SafetensorsError(
+        'structure',
+        `the header is not shaped like a safetensors header: ${error.message}`,
+        options,
+      );
+  }
+}
+
+/**
+ * Whether `text` is well-formed Unicode: no unpaired surrogate, which UTF-8
+ * cannot encode, so a reader of the file could not decode it.
+ */
+export function isWellFormed(text: string): boolean {
+  return text.isWellFormed();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -304,6 +362,12 @@ export function checkMetadata(value: unknown, where: string): Record<string, str
         `${where}'s ${METADATA_KEY} entry ${JSON.stringify(key)} must be a string, not ${describe(item)}`,
       );
     }
+    if (!isWellFormed(key) || !isWellFormed(item)) {
+      throw new SafetensorsError(
+        code === 'invalid' ? code : 'syntax',
+        `${where}'s ${METADATA_KEY} entry ${JSON.stringify(key)} has an unpaired surrogate, which UTF-8 cannot hold`,
+      );
+    }
     pairs.push([key, item]);
   }
   // fromEntries defines each key as its own property, so `__proto__` stays data.
@@ -319,6 +383,12 @@ function describe(value: unknown): string {
 function checkEntry(name: string, value: unknown): SafetensorsEntry {
   const label = `tensor ${JSON.stringify(name)}`;
   if (name === '') throw new SafetensorsError('structure', 'a tensor has an empty name');
+  if (!isWellFormed(name)) {
+    throw new SafetensorsError(
+      'syntax',
+      `tensor ${JSON.stringify(name)} has a name with an unpaired surrogate, which UTF-8 cannot hold`,
+    );
+  }
   if (!isRecord(value)) {
     throw new SafetensorsError('structure', `${label} is ${describe(value)}, not an object`);
   }
@@ -498,6 +568,12 @@ export function layout(
   for (const { name } of descriptions) {
     if (typeof name !== 'string' || name === '') {
       throw new SafetensorsError('invalid', 'a tensor name must be a non-empty string');
+    }
+    if (!isWellFormed(name)) {
+      throw new SafetensorsError(
+        'invalid',
+        `${JSON.stringify(name)} has an unpaired surrogate, which UTF-8 cannot hold`,
+      );
     }
     if (name === METADATA_KEY) {
       throw new SafetensorsError('invalid', `${METADATA_KEY} names the metadata, not a tensor`);

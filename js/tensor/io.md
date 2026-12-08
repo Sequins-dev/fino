@@ -85,15 +85,20 @@ rule:
 
 | `code` | Refused when |
 |---|---|
-| `limit` | The file exceeds `maxBytes` (unlimited by default) or its header exceeds `maxHeaderBytes` (100 MiB by default). Both are checked before anything else is read. |
+| `limit` | The file exceeds `maxBytes` (unlimited by default) or its header exceeds `maxHeaderBytes` (100 MiB by default), both checked before anything else is read; or the header describes more than 2,097,152 tensors. |
 | `truncated` | The file ends before its header length or header, or its size changes while it is read. |
-| `syntax` | The header is shorter than `{}`, does not begin with `{`, is not UTF-8, or is not JSON. |
+| `syntax` | The header is shorter than `{}`, does not begin with `{`, is not UTF-8, or is not JSON, or a name or metadata string holds an unpaired surrogate (which JSON escapes can spell but UTF-8 cannot hold). |
 | `duplicate` | Any object in the header names a member twice. |
-| `structure` | An entry is not an object, has a field other than `dtype`, `shape`, and `data_offsets` or lacks one, has an empty name, or `__metadata__` is not an object of strings. |
+| `structure` | The header nests deeper than an entry's arrays, puts an object or array inside an array, has an array of more than 64 values, or writes a number with a fraction or exponent (`1.0` and `1e0` included); or an entry is not an object, has a field other than `dtype`, `shape`, and `data_offsets` or lacks one, has an empty name, or `__metadata__` is not an object of strings. |
 | `dtype` | A dtype is unknown, or one fino:tensor has no dtype for. |
 | `shape` | A shape is not an array of non-negative safe integers, has a rank above 8, or describes more bytes than can be addressed. |
 | `offsets` | A byte range is malformed or differs from its shape's size, or the ranges leave a gap, overlap, start after 0, or end anywhere but the end of the file. |
 | `value` | A `BOOL` tensor holds a byte other than 0 or 1. |
+
+The header's text is scanned before it is parsed, in one pass that keeps
+only a few counters, and is refused at the first byte that no header could
+hold. A header that passes describes a bounded number of objects and arrays,
+so even a 100 MiB header cannot exhaust the heap while it is parsed.
 
 The ranges must cover the data section exactly, so every byte belongs to
 exactly one tensor. A small file therefore cannot describe many large
@@ -139,8 +144,17 @@ Reading accepts any valid file, including one written by another library
 whose tensors are unaligned or in another order.
 
 A save writes a partial file beside the target, syncs it, and only then
-renames it over `path`. A failure part way removes the partial file, and any
-earlier file at `path` is left intact.
+renames it over `path`, then syncs the directory so the rename itself is
+durable where the file system allows opening a directory. A failure part way
+removes the partial file and reports the first error, and any earlier file at
+`path` is left intact. Names and metadata holding an unpaired surrogate are
+refused with `invalid`, since UTF-8 cannot hold one.
+
+The rename replaces whatever is at `path`. A symbolic link there is replaced
+by a regular file, so the file it pointed to is left unchanged, and the new
+file has the file system's default permissions rather than the old file's.
+Save to the link's target, or set permissions after the save, when either
+matters.
 
 ## File systems
 
