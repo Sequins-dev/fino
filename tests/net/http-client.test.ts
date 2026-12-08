@@ -3,6 +3,8 @@
  */
 import { describe, it } from 'fino:test/test';
 import { serve, serveHttp } from 'fino:net/http/server';
+import type { AcceptedHttpRequest } from 'fino:net/http/server';
+import { Response as HttpResponse } from '../../js/net/http/index.ts';
 import { HttpClient } from 'fino:net/http/client';
 import { Process, execPath } from 'fino:process';
 import { EventSourceWriter } from 'fino:net/http/eventstream';
@@ -18,6 +20,8 @@ import {
   _fetchH3PoolHas,
   _fetchH1PoolState,
   _resetFetchH2Pool,
+  _resetFetchAltSvc,
+  _fetchAltSvcHas,
 } from 'internal:globals/fetch';
 import type { Event, EventTarget } from 'internal:globals/eventtarget';
 import * as loop from 'internal:runtime/loop';
@@ -422,6 +426,176 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
         await client.close();
         await server.close();
         await _resetFetchH2Pool();
+      }
+    },
+  );
+  it(
+    'h2 preference with an http/1.1 entry negotiates down against an HTTP/1.1-only TLS peer',
+    { skip: skipH2 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let count = 0;
+      const server = serveHttp(
+        { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] } },
+        async (request) => {
+          if (new URL(request.url).pathname === '/slow') await gate;
+          return new HttpResponse(`h1:${++count}`);
+        },
+      );
+      const client = new HttpClient({
+        baseUrl: `https://127.0.0.1:${server.port}`,
+        protocols: ['h2', 'http/1.1'],
+        tls: { rejectUnauthorized: false },
+      });
+      try {
+        const first = await client.request('/one');
+        t.equal(first.protocol, 'http/1.1', 'response reports the negotiated protocol');
+        t.equal(first.session.protocol, 'h2', 'session keeps its preferred protocol');
+        t.equal(first.connection?.alpnProtocol, 'http/1.1');
+        t.equal(first.connection?.transport, 'tls');
+        t.equal(await first.text(), 'h1:1');
+        t.ok(!_fetchH2PoolHas(`https://127.0.0.1:${server.port}`), 'no H2 pool entry');
+
+        const slow = client.request('/slow');
+        const queued = client.request('/queued');
+        await Promise.resolve();
+        t.deepEqual(
+          first.session.capacity,
+          { connections: 1, active: 1, pending: 1, limit: 1 },
+          'a negotiated-down slot admits one request at a time',
+        );
+        release();
+        // An unread HTTP/1.1 response holds its slot, so drain each in order.
+        const a = await slow;
+        t.equal(await a.text(), 'h1:2');
+        const b = await queued;
+        t.equal(await b.text(), 'h1:3');
+        t.equal(a.connection?.id, first.connection?.id, 'slot reuses its one connection');
+        t.equal(
+          b.connection?.id,
+          first.connection?.id,
+          'queued request reuses the same connection',
+        );
+        t.equal(b.connection?.reused, true);
+      } finally {
+        release();
+        await client.close();
+        await server.close();
+        await _resetFetchH2Pool();
+      }
+    },
+  );
+  it('h2-only preference still rejects an HTTP/1.1-only TLS peer', { skip: skipH2 }, async (t) => {
+    await _resetFetchH2Pool();
+    const server = serveHttp(
+      { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] } },
+      async () => new HttpResponse('h1'),
+    );
+    const client = new HttpClient({
+      baseUrl: `https://127.0.0.1:${server.port}`,
+      protocols: ['h2'],
+      tls: { rejectUnauthorized: false },
+    });
+    try {
+      await t.rejects(() => client.request('/'), /ALPN did not negotiate h2/);
+    } finally {
+      await client.close();
+      await server.close();
+      await _resetFetchH2Pool();
+    }
+  });
+  it(
+    'reconnect admits one request per slot until the new connection multiplexes',
+    {
+      skip: skipH2,
+    },
+    async (t) => {
+      await _resetFetchH2Pool();
+      const server = serveHttp(
+        { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } },
+        async () => new HttpResponse('ok'),
+      );
+      const client = new HttpClient({
+        baseUrl: `https://127.0.0.1:${server.port}`,
+        protocols: ['h2', 'http/1.1'],
+        maxConcurrentStreams: 8,
+        tls: { rejectUnauthorized: false },
+      });
+      try {
+        const session = await client.session(`https://127.0.0.1:${server.port}`);
+        t.equal(session.capacity.limit, 1, 'unproven slot admits one request');
+        const first = await session.request({ path: '/' });
+        t.equal(first.protocol, 'h2');
+        await first.text();
+        t.equal(session.capacity.limit, 8, 'h2 slot multiplexes after the first response');
+        await session.reconnect({ reason: 'test' });
+        t.equal(session.capacity.limit, 1, 'replacement connection must renegotiate');
+        const again = await session.request({ path: '/' });
+        t.equal(again.protocol, 'h2');
+        await again.text();
+        t.equal(session.capacity.limit, 8);
+      } finally {
+        await client.close();
+        await server.close();
+        await _resetFetchH2Pool();
+      }
+    },
+  );
+  it(
+    'negotiating sessions stay on their TLS slot when the origin advertises Alt-Svc h3',
+    { skip: skipH2 || skipH3 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      let tlsRequests = 0;
+      let h3Requests = 0;
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+        },
+        async (incoming) => {
+          const accepted = (await incoming.accept()) as AcceptedHttpRequest;
+          if (incoming.protocol === 'h3') {
+            h3Requests++;
+            await accepted.respond(new HttpResponse('h3'));
+            return;
+          }
+          await accepted.respond(
+            new HttpResponse(`tls:${++tlsRequests}`, {
+              headers: { 'alt-svc': `h3=":${server.port}"; ma=60` },
+            }),
+          );
+        },
+      );
+      await server.ready;
+      const origin = `https://127.0.0.1:${server.port}`;
+      const client = new HttpClient({
+        baseUrl: origin,
+        protocols: ['h2', 'http/1.1'],
+        tls: { rejectUnauthorized: false },
+      });
+      try {
+        const first = await client.request('/one');
+        t.equal(await first.text(), 'tls:1');
+        t.ok(_fetchAltSvcHas(origin), 'Alt-Svc entry is cached');
+        const second = await client.request('/two');
+        t.equal(second.protocol, 'http/1.1');
+        t.equal(await second.text(), 'tls:2', 'HttpClient slot ignores the Alt-Svc upgrade');
+        t.equal(h3Requests, 0);
+      } finally {
+        await client.close();
+        await _resetFetchH3Pool();
+        await _resetFetchAltSvc();
+        await _resetFetchH2Pool();
+        await server.close();
       }
     },
   );

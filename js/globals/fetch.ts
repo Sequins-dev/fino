@@ -1081,7 +1081,15 @@ async function _singleFetch(
       lease: null,
     };
   }
-  if (protocol === 'auto' && isHttps && h3Available && _isReplayableForH3(body)) {
+  // HttpClient pool slots own their transport; HttpClient drives h3 itself, so
+  // a slot request never jumps to a shared Alt-Svc h3 connection.
+  if (
+    protocol === 'auto' &&
+    poolSlot === undefined &&
+    isHttps &&
+    h3Available &&
+    _isReplayableForH3(body)
+  ) {
     const target = _getAltSvc(origin);
     if (target !== null) {
       try {
