@@ -52,6 +52,7 @@ import type {
   StopReason,
   ToolCall,
 } from 'fino:ai/model';
+import type { Pricing } from 'fino:ai/context';
 import type { SseEvent } from 'fino:net/http/eventstream';
 import {
   resolveApiKey,
@@ -423,6 +424,7 @@ class AnthropicModel implements Model {
       stopSequences: true,
     },
   };
+  readonly pricing?: Pricing;
   readonly dimensions = 0;
   #client: ClientLike;
   #apiKey: string;
@@ -442,8 +444,10 @@ class AnthropicModel implements Model {
     temperature: number | undefined,
     topP: number | undefined,
     providerOptions: Record<string, unknown> | undefined,
+    pricing?: Pricing,
   ) {
     this.id = modelName;
+    if (pricing) this.pricing = pricing;
     this.name = modelName;
     this.#client = client;
     this.#apiKey = apiKey;
@@ -624,6 +628,7 @@ class AnthropicModelProvider implements ModelProvider {
       opts.temperature ?? this.#temperature,
       opts.topP ?? this.#topP,
       opts.providerOptions ?? this.#providerOptions,
+      opts.pricing,
     );
   }
   #info(entry: Record<string, unknown>): ModelInfo {
@@ -758,5 +763,6 @@ export function anthropic(opts: ProviderOptions = {}): Model {
     opts.temperature,
     opts.topP,
     opts.providerOptions,
+    opts.pricing,
   );
 }

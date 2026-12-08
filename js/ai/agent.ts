@@ -55,7 +55,11 @@
  * conversation.close();
  * ```
  */
-import { AgentRuntime, streamText as runtimeStreamText } from 'internal:ai/runtime';
+import {
+  AgentRuntime,
+  assertBudgetPriced,
+  streamText as runtimeStreamText,
+} from 'internal:ai/runtime';
 import type {
   AgentRuntimeOptions,
   AgentState,
@@ -359,6 +363,7 @@ export class Agent {
    */
   constructor(opts: AgentOptions) {
     this.name = opts.name;
+    assertBudgetPriced(opts);
     const { history, ...runtimeOpts } = opts;
     this.#historyFactory = history ?? ((initial) => appendOnlyHistoryStrategy(initial));
     this.#opts = {

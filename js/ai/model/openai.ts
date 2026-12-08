@@ -50,6 +50,7 @@ import type {
   StopReason,
   ToolCall,
 } from 'fino:ai/model';
+import type { Pricing } from 'fino:ai/context';
 import type { SseEvent } from 'fino:net/http/eventstream';
 import {
   resolveApiKey,
@@ -378,6 +379,7 @@ class OpenAIModel implements Model {
       stopSequences: true,
     },
   };
+  readonly pricing?: Pricing;
   readonly dimensions: number;
   #client: ClientLike;
   #apiKey: string;
@@ -402,8 +404,10 @@ class OpenAIModel implements Model {
     providerOptions: Record<string, unknown> | undefined,
     dimensions: number,
     embeddingModel: string,
+    pricing?: Pricing,
   ) {
     this.id = modelName;
+    if (pricing) this.pricing = pricing;
     this.name = modelName;
     this.dimensions = dimensions;
     this.#client = client;
@@ -609,6 +613,7 @@ class OpenAIModelProvider implements ModelProvider {
       opts.providerOptions ?? this.#providerOptions,
       opts.dimensions ?? this.#dimensions,
       'text-embedding-3-small',
+      opts.pricing,
     );
   }
   #info(entry: Record<string, unknown>): ModelInfo {
@@ -738,5 +743,6 @@ export function openai(opts: ProviderOptions = {}): Model {
     opts.providerOptions,
     opts.dimensions ?? 0,
     'text-embedding-3-small',
+    opts.pricing,
   );
 }

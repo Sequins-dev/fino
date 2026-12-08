@@ -62,6 +62,7 @@ import type {
   ModelStream,
   StreamEvent,
 } from 'fino:ai/model';
+import type { Pricing } from 'fino:ai/context';
 import { dlopen, FfiCallback, Pointer, structType } from 'fino:ffi';
 import { env, os } from 'fino:process';
 import { DiskFileSystem } from 'fino:file';
@@ -1142,6 +1143,8 @@ function assertSupported(req: GenerateRequest): void {
     );
   }
 }
+// Local inference has no per-token bill, so USD budgets can price it explicitly.
+const LOCAL_PRICING: Pricing = Object.freeze({ inputPer1M: 0, outputPer1M: 0 });
 class LocalLlamaModel implements Model {
   readonly id: string;
   readonly name: string;
@@ -1173,6 +1176,7 @@ class LocalLlamaModel implements Model {
     },
     local: true,
   };
+  readonly pricing: Pricing;
   readonly dimensions = 0;
   #bindings: LocalLlamaBindings;
   #handle: unknown;
@@ -1189,6 +1193,7 @@ class LocalLlamaModel implements Model {
   constructor(id: string, bindings: LocalLlamaBindings, handle: unknown, opts: LocalModelOptions) {
     this.id = id;
     this.name = id;
+    this.pricing = opts.pricing ?? LOCAL_PRICING;
     this.#bindings = bindings;
     this.#handle = handle;
     this.#defaults = {
@@ -1315,6 +1320,7 @@ class LocalModelProvider implements ModelProvider {
       id: entry.id,
       provider: this.provider,
       ...(entry.displayName ? { displayName: entry.displayName } : {}),
+      pricing: this.#opts.pricing ?? LOCAL_PRICING,
       capabilities: {
         streaming: true,
         toolCalling: false,

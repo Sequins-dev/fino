@@ -18,7 +18,30 @@
  * });
  * const bot = agent({ model, budget: tenantBudget, defaults: { maxTokens: 1000 } });
  * ```
+ *
+ * USD limits need a price for every model an agent may call (its primary and
+ * fallbacks). Agents resolve pricing from `agent({ pricing })`, then the
+ * budget's `pricing`, then the model's own `pricing`, then the built-in
+ * `PRICING` table in `fino:ai/context`. When a `usd` limit is set and no
+ * source prices a model, the agent throws `BudgetPricingError` at
+ * construction, or before the first model call if the limit was granted
+ * later, instead of silently counting that model as free. Local models are
+ * priced at zero by their provider.
+ *
+ * ```ts no_run
+ * import { agent } from 'fino:ai/agent';
+ * import { Budget } from 'fino:ai/budget';
+ * import { openai } from 'fino:ai/model';
+ *
+ * // Use your provider's current published rates.
+ * const budget = new Budget({
+ *   usd: 2,
+ *   pricing: { 'my-gateway-model': { inputPer1M: 0.5, outputPer1M: 1.5 } },
+ * });
+ * const bot = agent({ model: openai({ model: 'my-gateway-model' }), budget });
+ * ```
  */
+import type { Pricing } from 'fino:ai/context';
 import type { Usage } from 'fino:ai/model';
 import { SuspendSignal } from 'fino:ai/tool';
 /**
@@ -43,6 +66,12 @@ export interface BudgetOptions extends BudgetLimits {
   onExhausted?: 'error' | 'suspend';
   /** Deterministic clock hook for tests and virtual schedulers. */
   clock?: () => number;
+  /**
+   * Per-model USD pricing keyed by model name. Overrides a model's own
+   * `pricing` and the built-in table; an agent's `pricing` option overrides
+   * this in turn.
+   */
+  pricing?: Record<string, Pricing>;
 }
 /**
  * Audited increase to an existing budget.
@@ -75,6 +104,8 @@ export interface BudgetSnapshot {
   reservedUsd: number;
   /** Append-only approval history. */
   grants: BudgetGrant[];
+  /** Per-model pricing overrides retained across restore, when configured. */
+  pricing?: Record<string, Pricing>;
 }
 /**
  * Error thrown when a budget configured with `onExhausted: 'error'` is spent.
@@ -90,6 +121,28 @@ export class BudgetExceededError extends Error {
     this.name = 'BudgetExceededError';
     this.limit = limit;
     this.snapshot = snapshot;
+  }
+}
+/**
+ * Error thrown when a budget with a `usd` limit is used with a model whose
+ * price cannot be resolved.
+ *
+ * This is a configuration error, not exhaustion: it is thrown even when the
+ * budget uses `onExhausted: 'suspend'`, and no provider call is made. Fix it by
+ * passing `pricing` to `agent()` or the `Budget`, or by constructing the model
+ * with `pricing`.
+ */
+export class BudgetPricingError extends Error {
+  /** Name of the model that has no resolvable pricing. */
+  readonly model: string;
+  /** Create a pricing error. Applications normally receive this from an agent. */
+  constructor(model: string) {
+    super(
+      `AI budget has a usd limit but no pricing is known for model "${model}"; ` +
+        'pass `pricing` to agent() or Budget, or construct the model with `pricing`',
+    );
+    this.name = 'BudgetPricingError';
+    this.model = model;
   }
 }
 /**
@@ -140,6 +193,7 @@ export class Budget {
   #reservedTokens = 0;
   #reservedUsd = 0;
   #grants: BudgetGrant[] = [];
+  #pricing: Record<string, Pricing> | undefined;
   /**
    * Create a new unspent budget.
    */
@@ -152,6 +206,7 @@ export class Budget {
         : { wallClockMs: nonNegative('wallClockMs', options.wallClockMs) }),
     };
     this.#onExhausted = options.onExhausted ?? 'error';
+    this.#pricing = options.pricing ? structuredClone(options.pricing) : undefined;
     this.#clock = options.clock ?? Date.now;
     this.#startedAt = this.#clock();
   }
@@ -171,12 +226,26 @@ export class Budget {
       ...snapshot.limits,
       onExhausted: snapshot.onExhausted,
       clock: options.clock,
+      ...(snapshot.pricing ? { pricing: snapshot.pricing } : {}),
     });
     budget.#startedAt = snapshot.startedAt;
     budget.#usedTokens = snapshot.usedTokens;
     budget.#usedUsd = snapshot.usedUsd;
     budget.#grants = snapshot.grants.map((grant) => ({ ...grant }));
     return budget;
+  }
+  /**
+   * Whether a `usd` ceiling is currently enforced, including one added by a
+   * grant.
+   */
+  get hasUsdLimit(): boolean {
+    return this.#limits.usd !== undefined;
+  }
+  /**
+   * Per-model pricing overrides configured on this budget, keyed by model name.
+   */
+  get pricing(): Readonly<Record<string, Pricing>> | undefined {
+    return this.#pricing;
   }
   /**
    * Check committed usage and elapsed time without reserving capacity.
@@ -267,6 +336,7 @@ export class Budget {
       reservedTokens: this.#reservedTokens,
       reservedUsd: this.#reservedUsd,
       grants: this.#grants.map((grant) => ({ ...grant })),
+      ...(this.#pricing ? { pricing: structuredClone(this.#pricing) } : {}),
     };
   }
   /** @internal */

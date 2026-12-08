@@ -160,7 +160,7 @@ export type {
   ToolApprovalRequest,
   ToolApprovalHandler,
 } from 'fino:ai/runtime';
-export { Budget, BudgetExceededError, BudgetLease } from 'fino:ai/budget';
+export { Budget, BudgetExceededError, BudgetLease, BudgetPricingError } from 'fino:ai/budget';
 export type { BudgetGrant, BudgetLimits, BudgetOptions, BudgetSnapshot } from 'fino:ai/budget';
 export { GatewayPolicy, GatewayRateLimitError, gatewayModel, modelFacade } from 'fino:ai/gateway';
 export type {

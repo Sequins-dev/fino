@@ -294,4 +294,20 @@ describe('local llama.cpp model adapter', () => {
     });
     t.equal(binding.opened[0].path, '/tmp/tiny.gguf');
   });
+  it('prices local models at zero unless configured otherwise', async (t) => {
+    const provider = localProvider({
+      models: [{ id: 'free', model: '/tmp/free.gguf' }],
+      bindings: fakeBinding() as never,
+    });
+    const [info] = await provider.listModels();
+    t.deepEqual(info!.pricing, { inputPer1M: 0, outputPer1M: 0 });
+    const model = await info!.create();
+    t.deepEqual(model.pricing, { inputPer1M: 0, outputPer1M: 0 });
+    const metered = await localProvider({
+      bindings: fakeBinding() as never,
+      pricing: { inputPer1M: .01, outputPer1M: .02 },
+      models: [{ id: 'metered', model: '/tmp/m.gguf' }],
+    }).createModel('metered');
+    t.deepEqual(metered.pricing, { inputPer1M: .01, outputPer1M: .02 });
+  });
 });
