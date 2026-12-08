@@ -789,6 +789,40 @@ describe('CLI commands: test', () => {
           stdout.includes('exceeded its 250ms timeout'),
           'the failure reports the deadline it exceeded',
         );
+        t.ok(
+          stdout.includes('# leaked handles: still alive 5000ms after the last test reported'),
+          'the still-pending timer is reported once the grace period ends',
+        );
+      },
+    );
+  });
+  it('exits once finished Realms tear down instead of waiting out the leak grace', async (t) => {
+    await withTempProject(
+      {
+        'worker.ts': 'export default function double(value: number) { return value * 2; }\n',
+        'realm.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { Realm } from 'fino:realm';",
+          "const entry = new URL('./worker.ts', import.meta.url).pathname;",
+          "test('calls a disposed scheduled Realm', async (t) => {",
+          '  using realm = new Realm<(value: number) => number>({ entry });',
+          '  t.equal(await realm.call(21), 42);',
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const started = performance.now();
+        const { stdout, result } = await runCli(['test', 'realm.test.ts'], { cwd: dir });
+        const elapsed = performance.now() - started;
+        t.equal(result.code, 0, 'the run passes');
+        t.ok(!stdout.includes('# leaked handles'), 'nothing is reported as leaked');
+        // The runner allows 5000ms for remaining handles to close; a run whose
+        // Realm teardown finishes first must not sit out the rest of it.
+        t.ok(
+          elapsed < 5_000,
+          `the run exits before the leak grace elapses (${Math.round(elapsed)}ms)`,
+        );
       },
     );
   });
