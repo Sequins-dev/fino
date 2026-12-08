@@ -24,8 +24,9 @@ import {
   nllLoss,
   xavierNormal,
   xavierUniform,
+  type Layer,
 } from 'fino:tensor/nn';
-import { Generator, realize, tensor, type Tensor } from 'fino:tensor';
+import { Generator, noGrad, realize, tensor, type Tensor } from 'fino:tensor';
 import { gradCheck } from 'internal:tensor/gradcheck';
 
 const values = async (t: Tensor) => Array.from(await t.data(), Number);
@@ -583,5 +584,118 @@ describe('nn: initialisers', () => {
         /gain must be a finite number above 0/,
       );
     }
+  });
+});
+
+describe('nn: review follow-ups', () => {
+  it('crossEntropy stays finite for logits whose softmax underflows', async (t) => {
+    using logits = tensor(
+      [
+        [1000, 0, -1000],
+        [-1000, 0, 1000],
+      ],
+      { dtype: 'f32' },
+    );
+    const losses = await values(crossEntropy(logits, tensor([0, 0]), { reduction: 'none' }));
+    t.ok(near(losses, [0, 2000]), `got ${losses}`);
+  });
+
+  it('refuses a dropout probability outside [0, 1) on attention and blocks', (t) => {
+    const generator = new Generator(1);
+    for (const dropout of [-0.1, 1, Number.NaN]) {
+      t.throws(
+        () => new MultiHeadAttention(4, 2, { generator, dropout }),
+        /dropout probability must be in \[0, 1\)/,
+      );
+      t.throws(
+        () => new TransformerBlock(4, 2, { generator, dropout }),
+        /dropout probability must be in \[0, 1\)/,
+      );
+    }
+  });
+
+  it('refuses a normalisation epsilon that is negative or not finite', (t) => {
+    for (const epsilon of [-1e-5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      t.throws(
+        () => new LayerNorm(4, { epsilon }),
+        /LayerNorm epsilon must be a finite number of at least 0/,
+      );
+      t.throws(
+        () => new RMSNorm(4, { epsilon }),
+        /RMSNorm epsilon must be a finite number of at least 0/,
+      );
+    }
+    t.throws(
+      () => new TransformerBlock(4, 2, { generator: new Generator(1), epsilon: -1 }),
+      /epsilon/,
+    );
+  });
+
+  it('applies bias to every linear layer of a block', (t) => {
+    using block = new TransformerBlock(4, 2, { generator: new Generator(1), bias: false });
+    t.deepEqual(
+      [...block.namedParameters().keys()].filter((path) => path.endsWith('.bias')),
+      ['norm1.bias', 'norm2.bias'],
+    );
+  });
+
+  /** Every parameter gradient of `module` on `x` against `f64` central differences. */
+  async function parameterGradCheck(module: Layer, x: Tensor): Promise<string[]> {
+    const cotangent = new Generator(99).normal(noGrad(() => module.forward(x)).shape, {
+      dtype: 'f64',
+    });
+    const objective = () => noGrad(() => module.forward(x).mul(cotangent).sum());
+    module.zeroGrad();
+    const loss = module.forward(x).mul(cotangent).sum();
+    loss.backward();
+    const named = [...module.namedParameters()];
+    await realize(loss, ...named.map(([, parameter]) => parameter.grad!));
+    const mismatches: string[] = [];
+    const eps = 1e-6;
+    for (const [path, parameter] of named) {
+      const analytic = await values(parameter.grad!);
+      const base = await values(parameter.value);
+      const set = (data: number[]) => {
+        parameter.value = tensor(Float64Array.from(data)).reshape(parameter.shape);
+      };
+      for (let i = 0; i < base.length; i++) {
+        const bumped = [...base];
+        bumped[i] = base[i]! + eps;
+        set(bumped);
+        const up = await objective().item();
+        bumped[i] = base[i]! - eps;
+        set(bumped);
+        const down = await objective().item();
+        const numeric = (up - down) / (2 * eps);
+        if (!(Math.abs(analytic[i]! - numeric) <= 1e-5 + 1e-3 * Math.abs(numeric))) {
+          mismatches.push(`${path}[${i}]: ${analytic[i]} against ${numeric}`);
+        }
+      }
+      set(base);
+    }
+    return mismatches;
+  }
+
+  it('MultiHeadAttention passes gradcheck with respect to every parameter, in f64', async (t) => {
+    for (const causal of [false, true]) {
+      using layer = new MultiHeadAttention(4, 2, {
+        generator: new Generator(3),
+        causal,
+        dtype: 'f64',
+      });
+      using x = new Generator(4).normal([1, 3, 4], { dtype: 'f64' });
+      t.deepEqual(await parameterGradCheck(layer, x), [], causal ? 'causal' : 'full');
+    }
+  });
+
+  it('TransformerBlock passes gradcheck with respect to every parameter, in f64', async (t) => {
+    using block = new TransformerBlock(4, 2, {
+      generator: new Generator(7),
+      causal: true,
+      mlpRatio: 1,
+      dtype: 'f64',
+    });
+    using x = new Generator(8).normal([1, 2, 4], { dtype: 'f64' });
+    t.deepEqual(await parameterGradCheck(block, x), []);
   });
 });

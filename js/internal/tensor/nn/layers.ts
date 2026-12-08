@@ -169,7 +169,7 @@ export class LayerNorm extends Module implements Layer {
   constructor(size: number, options: NormLayerOptions = {}) {
     super();
     this.size = checkSize('LayerNorm', 'size', size);
-    this.epsilon = options.epsilon ?? 1e-5;
+    this.epsilon = checkEpsilon('LayerNorm', options.epsilon);
     const affine = options.affine ?? true;
     const where = place('LayerNorm', options);
     this.#weight = affine ? this.registerParameter('weight', full([size], 1, where)) : null;
@@ -214,7 +214,7 @@ export class RMSNorm extends Module implements Layer {
   constructor(size: number, options: NormLayerOptions = {}) {
     super();
     this.size = checkSize('RMSNorm', 'size', size);
-    this.epsilon = options.epsilon ?? 1e-5;
+    this.epsilon = checkEpsilon('RMSNorm', options.epsilon);
     this.#weight =
       (options.affine ?? true)
         ? this.registerParameter('weight', full([size], 1, place('RMSNorm', options)))
@@ -251,9 +251,7 @@ export class Dropout extends Module implements Layer {
   /** Dropout with probability `p`, drawing masks from `options.generator`. */
   constructor(p: number, options: { generator: Generator }) {
     super();
-    if (typeof p !== 'number' || !(p >= 0 && p < 1)) {
-      throw new RangeError(`dropout probability must be in [0, 1), not ${String(p)}`);
-    }
+    checkProbability(p);
     this.p = p;
     this.#generator = requireGenerator('Dropout', options);
   }
@@ -293,7 +291,7 @@ export class Sequential extends Module implements Layer {
 
 /** Options for {@link MultiHeadAttention}. */
 export interface AttentionOptions extends RandomLayerOptions {
-  /** Whether the four projections have biases. On by default. */
+  /** Whether the query, key, value, and output projections have biases. On by default. */
   bias?: boolean | undefined;
   /**
    * Whether each position may attend only to itself and earlier positions,
@@ -344,7 +342,7 @@ export class MultiHeadAttention extends Module implements Layer {
     this.#key = this.registerModule('key', new Linear(dim, dim, projection));
     this.#value = this.registerModule('value', new Linear(dim, dim, projection));
     this.#out = this.registerModule('out', new Linear(dim, dim, projection));
-    const p = options.dropout ?? 0;
+    const p = checkProbability(options.dropout ?? 0);
     this.#dropout = p > 0 ? this.registerModule('dropout', new Dropout(p, options)) : null;
   }
 
@@ -384,6 +382,11 @@ export class MultiHeadAttention extends Module implements Layer {
 
 /** Options for {@link TransformerBlock}. */
 export interface TransformerBlockOptions extends AttentionOptions {
+  /**
+   * Whether every linear layer has a bias: the four attention projections and
+   * both feed-forward layers. On by default.
+   */
+  bias?: boolean | undefined;
   /** The feed-forward hidden width as a multiple of `dim`. 4 by default. */
   mlpRatio?: number | undefined;
   /** The epsilon of both layer norms. `1e-5` by default. */
@@ -423,7 +426,7 @@ export class TransformerBlock extends Module implements Layer {
     this.#norm2 = this.registerModule('norm2', new LayerNorm(dim, norm));
     this.#fc1 = this.registerModule('fc1', new Linear(dim, hidden, options));
     this.#fc2 = this.registerModule('fc2', new Linear(hidden, dim, options));
-    const p = options.dropout ?? 0;
+    const p = checkProbability(options.dropout ?? 0);
     this.#dropout = p > 0 ? this.registerModule('dropout', new Dropout(p, options)) : null;
   }
 
@@ -448,6 +451,23 @@ function requireGenerator(
     );
   }
   return generator;
+}
+
+function checkProbability(p: number): number {
+  if (typeof p !== 'number' || !(p >= 0 && p < 1)) {
+    throw new RangeError(`dropout probability must be in [0, 1), not ${String(p)}`);
+  }
+  return p;
+}
+
+function checkEpsilon(layer: string, epsilon: number | undefined): number {
+  const value = epsilon ?? 1e-5;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(
+      `${layer} epsilon must be a finite number of at least 0, not ${String(value)}`,
+    );
+  }
+  return value;
 }
 
 function checkSize(layer: string, name: string, value: number): number {

@@ -117,23 +117,22 @@ export class Module {
 
   /**
    * Register `value` as the parameter `name` and return its
-   * {@link Parameter}. A tensor is wrapped in a new parameter that takes
-   * ownership of it; a parameter is registered as it is, so two modules can
-   * share one. `name` must be non-empty, contain no `.`, and not already name
+   * {@link Parameter}. A tensor is wrapped in a new parameter holding a
+   * private view of it, so the tensor stays the caller's; a parameter is
+   * registered as it is, so two modules can share one. `name` must be non-empty, contain no `.`, and not already name
    * a parameter or child here, and the parameter must be on the same device
    * as everything else in this module's tree.
    */
   protected registerParameter(name: string, value: Tensor | Parameter): Parameter {
     this.#check();
     this.#checkName(name);
-    const parameter = value instanceof Parameter ? value : new Parameter(value);
-    if (parameter.disposed) throw new Error(`parameter '${name}' was disposed`);
-    try {
-      this.#checkDevice(name, parameter.device);
-    } catch (error) {
-      if (parameter !== value) parameter.dispose();
-      throw error;
+    if (value instanceof Parameter && value.disposed) {
+      throw new Error(`parameter '${name}' was disposed`);
     }
+    // Checked before wrapping, so a refused tensor leaves no parameter behind.
+    if (value instanceof Tensor && !value.disposed) this.#checkDevice(name, value.device);
+    const parameter = value instanceof Parameter ? value : new Parameter(value);
+    this.#checkDevice(name, parameter.device);
     this.#parameters.set(name, parameter);
     return parameter;
   }
@@ -234,15 +233,17 @@ export class Module {
 
   /**
    * Replace parameters' values with the tensors `state` names by path, and
-   * resolve once they hold them.
+   * return a promise that resolves once they hold them.
    *
-   * The load is atomic. Every entry is checked first: with `strict` (the
-   * default) the keys must be exactly this module's parameter paths, and
-   * each tensor must be live and match its parameter's shape, dtype, and
-   * device. Any problem rejects with a {@link StateDictError} listing all of
-   * them. The new values are then realized together; if that fails, or a
-   * parameter is replaced or disposed while it runs, the load rejects. In
-   * every case of rejection, no parameter has changed.
+   * The load is atomic. Every entry is checked first, synchronously: with
+   * `strict` (the default) the keys must be exactly this module's parameter
+   * paths, and each tensor must be live and match its parameter's shape,
+   * dtype, and device. Any problem throws a {@link StateDictError} from this
+   * call, listing all of them, as a disposed module throws; these are
+   * programmer errors. The new values are then realized together, and the
+   * promise rejects if that fails or a parameter is replaced or disposed
+   * while it runs, as when two loads overlap and the first one finishes
+   * first. Whether it throws or rejects, no parameter has changed.
    *
    * Nothing is cast or moved: a checkpoint made on another device or in
    * another dtype must be created on this module's device and in its dtype
@@ -250,7 +251,7 @@ export class Module {
    * copying it, so the caller may dispose the tensors it passed once the
    * load resolves. Loaded values start without gradients.
    */
-  async loadStateDict(state: StateDict, options: LoadStateDictOptions = {}): Promise<void> {
+  loadStateDict(state: StateDict, options: LoadStateDictOptions = {}): Promise<void> {
     const strict = options.strict ?? true;
     const own = this.namedParameters();
     const entries: [string, unknown][] =
@@ -285,6 +286,11 @@ export class Module {
     }
     if (problems.length > 0) throw new StateDictError(problems);
 
+    return this.#load(assignments);
+  }
+
+  /** Realize the checked `assignments` as one graph, then swap them in if nothing changed. */
+  async #load(assignments: ReadonlyMap<Parameter, Tensor>): Promise<void> {
     const targets = [...assignments.keys()];
     const before = targets.map((parameter) => parameter.value);
     const values = [...assignments.values()].map((source) => keep(source.detach()));
@@ -302,8 +308,10 @@ export class Module {
       for (const value of values) value.dispose();
       throw error;
     }
+    // Each parameter takes its own view of the realized value, so these go.
     targets.forEach((parameter, i) => {
       parameter.value = values[i]!;
+      values[i]!.dispose();
     });
   }
 

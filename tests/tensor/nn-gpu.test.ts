@@ -142,10 +142,12 @@ describe('nn on GPU devices', () => {
       using cpu = new LanguageModel(1, 'cpu');
       using gpu = new LanguageModel(2, device);
       const before = gpu.stateDict();
-      const error = await gpu.loadStateDict(cpu.stateDict()).then(
-        () => null,
-        (caught: unknown) => caught,
-      );
+      let error: unknown = null;
+      try {
+        void gpu.loadStateDict(cpu.stateDict());
+      } catch (caught) {
+        error = caught;
+      }
       t.ok(error instanceof StateDictError);
       const problems = (error as StateDictError).problems;
       t.equal(problems.length, gpu.namedParameters().size);

@@ -7,16 +7,27 @@
  * {@link Parameter.value} is a leaf tensor that requires gradients, replaced
  * as a whole by another of the same shape, dtype, and device.
  *
- * The slot owns its value. A value it replaced is still what anything
- * composed from it before the replacement reads, so it is disposed only once
- * a later value has been realized, and every tensor the slot still holds is
- * disposed with it.
+ * The slot owns its value, and only its value. A tensor given to it is
+ * never adopted: the slot holds a private `detach()` of it, which shares its
+ * storage, so two slots given one tensor, a slot given back a value it held
+ * before, or a slot given another module's state-dictionary handle each hold
+ * a handle nothing else can dispose. When the given tensor is already
+ * realized, the view is made at once, so it outlives the tensor it came from.
+ *
+ * A value the slot replaced is still what anything composed from it before
+ * the replacement reads, so it is disposed only once the current value has
+ * been realized, and every tensor the slot still holds is disposed with it.
+ * An optimizer must therefore realize the new values (`parameter.value`, not
+ * the tensors it assigned) as targets of each step; otherwise each step's
+ * value is composed from the previous one and the chain, and the replaced
+ * values it reads, grow every step.
  *
  * @internal
  */
 import { isFloat, type DType } from 'internal:tensor/dtype';
 import { formatDevice, sameDevice, type Device } from 'internal:tensor/backend';
 import { formatShape } from 'internal:tensor/shape';
+import { execute } from 'internal:tensor/graph';
 import { Tensor, keep } from 'internal:tensor/tensor';
 
 /**
@@ -27,27 +38,34 @@ import { Tensor, keep } from 'internal:tensor/tensor';
  * Replacing the value keeps the shape, dtype, and device fixed, so a layer
  * built for one value works with every later one. Read {@link value} each
  * time you compose with it rather than holding on to the tensor.
+ *
+ * The parameter never takes the tensors it is given: it holds a private view
+ * of each, sharing storage, so the caller still owns and disposes what it
+ * passed. An optimizer step assigns a new value and then realizes
+ * `parameter.value` with the rest of the step; until the current value is
+ * realized, the values it replaced are kept alive for it.
  */
 export class Parameter {
   #value: Tensor;
-  // Values this slot replaced, oldest first. Each is disposed once a later
-  // value is realized, since until then the values after it may still read it.
+  // Values this slot replaced, oldest first, never including #value. They
+  // are disposed once #value is realized, since until then it may read them.
   #retired: Tensor[] = [];
   #disposed = false;
 
   /**
-   * A parameter holding `value`, which it takes ownership of: the parameter
-   * disposes it when it is replaced or the parameter is disposed, and no
-   * `tidy` disposes it. `value` must be a live float leaf, and is made to
-   * require gradients if it does not already.
+   * A parameter holding a private view of `value`, a live float leaf. The
+   * view requires gradients and no `tidy` disposes it; `value` itself is
+   * left as it was, and stays the caller's to dispose. If `value` is not
+   * realized yet, realize the parameter before disposing `value`.
    */
   constructor(value: Tensor) {
     this.#value = adopt(value);
   }
 
   /**
-   * The current value. Compose with it afresh after a replacement: an
-   * earlier value is disposed once its replacement is realized.
+   * The current value, a handle the parameter owns. Compose with it afresh
+   * after a replacement: an earlier value is disposed once the current one is
+   * realized. Do not dispose it; dispose the parameter.
    */
   get value(): Tensor {
     this.#check();
@@ -56,13 +74,14 @@ export class Parameter {
   }
 
   /**
-   * Replace the value with `next`, a live float leaf of the same shape, dtype,
-   * and device, which the parameter takes ownership of. An optimizer step
-   * composes `next` from the current value inside `noGrad`, so it is a leaf.
+   * Replace the value with a private view of `next`, a live float leaf of the
+   * same shape, dtype, and device, which stays the caller's. An optimizer step
+   * composes `next` from the current value inside `noGrad`, so it is a leaf,
+   * then realizes `parameter.value`.
    *
-   * The replaced value, and its gradient, are disposed once `next`, or a
-   * value that later replaces it, has been realized. Realize anything you
-   * composed from the old value before then. `next` starts without a gradient.
+   * The replaced value, and its gradient, are disposed once the new value has
+   * been realized. Realize anything you composed from the old value before
+   * then. The new value starts without a gradient.
    */
   set value(next: Tensor) {
     this.#check();
@@ -146,20 +165,20 @@ export class Parameter {
     }
   }
 
-  // A realized value no longer reads anything, so every value replaced before
-  // the latest realized one can go, including replacements that were never
-  // realized themselves because a later one was realized through them.
+  // A realized value reads nothing, so once the current one is realized every
+  // replaced value can go. An earlier realized one proves nothing: the current
+  // value may have been composed from a value older than it.
   #sweep(): void {
-    let latest = this.#value.realized ? this.#retired.length : -1;
-    for (let i = this.#retired.length - 1; latest < 0 && i > 0; i--) {
-      if (this.#retired[i]!.realized) latest = i;
-    }
-    if (latest <= 0) return;
-    for (const retired of this.#retired.splice(0, latest)) retired.dispose();
+    if (!this.#value.realized || this.#retired.length === 0) return;
+    for (const retired of this.#retired.splice(0)) retired.dispose();
   }
 }
 
-/** Check that `value` can be a parameter's value, and make it one. */
+/**
+ * Check that `value` can be a parameter's value, and return a private view of
+ * it that requires gradients. The view of a realized value is realized now,
+ * which launches nothing, so it no longer depends on `value`'s handle.
+ */
 function adopt(value: Tensor): Tensor {
   if (!(value instanceof Tensor)) {
     throw new TypeError(`a parameter holds a tensor, not ${typeof value}`);
@@ -176,8 +195,9 @@ function adopt(value: Tensor): Tensor {
   if (value.node.released) {
     throw new Error(`a parameter cannot hold ${describe(value)}: its value was disposed`);
   }
-  if (!value.requiresGrad) value.setRequiresGrad();
-  return keep(value);
+  const view = keep(value.detach()).setRequiresGrad();
+  if (value.realized) execute([view.node]);
+  return view;
 }
 
 function describe(tensor: Tensor): string {

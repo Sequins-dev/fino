@@ -79,11 +79,12 @@ describe('nn: surface', () => {
 });
 
 describe('nn: parameters', () => {
-  it('holds a float leaf that requires gradients', (t) => {
+  it('holds a float leaf that requires gradients', async (t) => {
     const raw = tensor([1, 2, 3], F32);
     using parameter = new Parameter(raw);
-    t.equal(parameter.value, raw, 'the tensor itself, not a copy');
-    t.ok(raw.requiresGrad, 'made to require gradients');
+    t.notEqual(parameter.value, raw, 'a private view, not the tensor given');
+    t.ok(parameter.value.isLeaf && parameter.value.requiresGrad);
+    t.deepEqual(await values(parameter.value), [1, 2, 3]);
     t.deepEqual(parameter.shape, [3]);
     t.equal(parameter.dtype, 'f32');
     t.equal(parameter.device.type, 'cpu');
@@ -129,42 +130,57 @@ describe('nn: parameters', () => {
     t.equal(parameter.value, before, 'a refused replacement changes nothing');
   });
 
-  it('disposes a replaced value, with its gradient, once the replacement is realized', async (t) => {
+  it('disposes a replaced value, with its gradient, once the current value is realized', async (t) => {
     using parameter = new Parameter(tensor([1, 2], F32));
     const first = parameter.value;
     first.mul(first).sum().backward();
     await realize(first.grad!);
     const firstGrad = first.grad!;
-    const second = noGrad(() => first.sub(firstGrad.mul(0.5)));
-    parameter.value = second;
+    parameter.value = noGrad(() => first.sub(firstGrad.mul(0.5)));
+    const second = parameter.value;
     t.notOk(first.disposed, 'the replacement still reads it');
     t.equal(parameter.grad, null, 'the replacement starts without a gradient');
     t.ok(second.requiresGrad);
-    await realize(parameter.value);
+    await realize(second);
     t.deepEqual(await values(parameter.value), [0, 0]);
     t.ok(first.disposed, 'swept once the replacement holds its value');
     t.ok(firstGrad.disposed);
 
-    // A chain of unrealized replacements keeps every link until the next one is realized.
-    const third = noGrad(() => second.add(1));
-    parameter.value = third;
-    const fourth = noGrad(() => third.add(1));
-    parameter.value = fourth;
+    // A chain of unrealized replacements keeps every link until the current value is realized.
+    parameter.value = noGrad(() => second.add(1));
+    const third = parameter.value;
+    parameter.value = noGrad(() => third.add(1));
+    const fourth = parameter.value;
     t.notOk(second.disposed);
     t.notOk(third.disposed);
     await realize(fourth);
     t.deepEqual(await values(parameter.value), [2, 2]);
     t.ok(second.disposed && third.disposed);
+    t.notOk(fourth.disposed);
+  });
+
+  it('keeps every replaced value while the current one is unrealized, even after a later one was', async (t) => {
+    using parameter = new Parameter(tensor([1, 2], F32));
+    const first = parameter.value;
+    await realize(first);
+    parameter.value = noGrad(() => first.mul(3));
+    await realize(parameter.value);
+    // Composed from the oldest value, which must survive the realized one between.
+    parameter.value = noGrad(() => first.add(10));
+    t.notOk(first.disposed);
+    t.deepEqual(await values(parameter.value), [11, 12]);
   });
 
   it('disposes every value it still holds when it is disposed', async (t) => {
     const parameter = new Parameter(tensor([1, 2], F32));
     const first = parameter.value;
     await realize(first);
-    const second = noGrad(() => first.add(1));
-    parameter.value = second;
+    const next = noGrad(() => first.add(1));
+    parameter.value = next;
+    const second = parameter.value;
     parameter.dispose();
     t.ok(first.disposed && second.disposed);
+    t.notOk(next.disposed, "what the caller assigned stays the caller's");
     t.throws(() => {
       parameter.value = tensor([1, 2], F32);
     }, /was disposed/);
@@ -222,7 +238,8 @@ describe('nn: modules', () => {
       () => pair.register('stray', stray),
       /'stray' is on gpufake:0, but Pair holds its parameters on cpu:0/,
     );
-    t.ok(stray.disposed, 'a tensor refused before it was wrapped is not leaked');
+    t.notOk(stray.disposed, "a refused tensor stays the caller's");
+    stray.dispose();
     using elsewhere = new Linear(2, 2, { generator, device: 'gpufake' });
     t.throws(() => pair.register('elsewhere', elsewhere), /'elsewhere' is on gpufake:0/);
     t.equal(pair.namedParameters().size, 3, 'nothing was registered');
@@ -331,5 +348,57 @@ describe('nn: memory', () => {
     t.notOk(layer.weight.value.realized);
     using zero = zeros([1]);
     t.notOk(zero.realized);
+  });
+});
+
+describe('nn: a parameter owns a private value', () => {
+  it('keeps its value when another parameter it was copied from takes a step', async (t) => {
+    const generator = new Generator(1);
+    using embed = new Linear(2, 2, { generator });
+    using head = new Linear(2, 2, { generator });
+    await realize(embed.weight.value);
+    head.weight.value = embed.weight.value;
+    const want = await values(head.weight.value);
+    embed.weight.value = noGrad(() => embed.weight.value.mul(2));
+    await realize(embed.weight.value);
+    t.notOk(embed.weight.value.disposed, 'the step swept what embed replaced');
+    t.deepEqual(await values(head.weight.value), want);
+  });
+
+  it('can roll back to a value it held before', async (t) => {
+    using parameter = new Parameter(tensor([1, 2], F32));
+    const first = parameter.value;
+    await realize(first);
+    parameter.value = noGrad(() => first.mul(2));
+    await realize(parameter.value);
+    parameter.value = first;
+    t.notOk(parameter.value.disposed);
+    t.deepEqual(await values(parameter.value), [1, 2]);
+    parameter.value = noGrad(() => parameter.value.add(1));
+    await realize(parameter.value);
+    t.deepEqual(await values(parameter.value), [2, 3]);
+  });
+
+  it('keeps a value assigned from another module state dictionary after that module moves on', async (t) => {
+    using source = new Linear(2, 2, { generator: new Generator(1) });
+    using target = new Linear(2, 2, { generator: new Generator(2) });
+    await realize(source.weight.value);
+    target.weight.value = source.stateDict().get('weight')!;
+    const want = await values(target.weight.value);
+    source.weight.value = noGrad(() => source.weight.value.add(1));
+    await realize(source.weight.value);
+    t.notOk(source.weight.value.disposed, 'the source swept its replaced value');
+    t.deepEqual(await values(target.weight.value), want);
+  });
+
+  it('leaves the tensor it was given to its caller', async (t) => {
+    using raw = tensor([1, 2], F32);
+    await realize(raw);
+    const parameter = new Parameter(raw);
+    t.notEqual(parameter.value, raw);
+    t.notOk(raw.requiresGrad, 'the caller tensor is unchanged');
+    parameter.dispose();
+    t.notOk(raw.disposed);
+    t.deepEqual(await values(raw), [1, 2]);
   });
 });

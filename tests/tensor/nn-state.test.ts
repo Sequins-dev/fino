@@ -148,7 +148,7 @@ describe('nn: state-dictionary round trips', () => {
       alias: weight,
     });
     t.deepEqual(await values(tied.layer.weight.value), [1, 2, 3, 4]);
-    await t.rejects(
+    t.throws(
       () =>
         tied.loadStateDict({
           'layer.weight': weight,
@@ -186,9 +186,9 @@ describe('nn: refused loads change nothing', () => {
     const before = await snapshot(module);
     let caught: unknown;
     try {
-      await module.loadStateDict(state as Map<string, Tensor>);
+      void module.loadStateDict(state as Map<string, Tensor>);
     } catch (error) {
-      caught = error;
+      caught = error; // synchronously: a mismatch is a programmer error
     }
     t.ok(caught instanceof StateDictError, 'a StateDictError');
     const error = caught as StateDictError;
@@ -325,7 +325,7 @@ describe('nn: refused loads change nothing', () => {
     using module = model(1);
     const state = new Map<string, unknown>([['1.bias', tensor([1, 2, 3], { dtype: 'f32' })]]);
     const before = await snapshot(module);
-    await t.rejects(
+    t.throws(
       () => module.loadStateDict(state as Map<string, Tensor>, { strict: false }),
       StateDictError,
     );
@@ -355,7 +355,11 @@ describe('nn: refused loads change nothing', () => {
     const replacement = noGrad(() => weight.value.mul(3));
     weight.value = replacement;
     await t.rejects(() => loading, /replaced or disposed while the state dictionary loaded/);
-    t.equal(weight.value, replacement, 'the concurrent replacement stands');
+    t.deepEqual(
+      await values(weight.value),
+      await values(replacement),
+      'the concurrent replacement stands',
+    );
     const bias = module.namedParameters().get('0.bias')!;
     t.notOk(bias.value.disposed);
   });
@@ -366,5 +370,61 @@ describe('nn: refused loads change nothing', () => {
     module.dispose();
     await t.rejects(() => loading, /replaced or disposed/);
     t.throws(() => module.stateDict(), /was disposed/);
+  });
+});
+
+describe('nn: load errors and concurrency', () => {
+  it('throws a mismatch synchronously, at the call', (t) => {
+    using module = model(1);
+    let pending: Promise<void> | undefined;
+    t.throws(() => {
+      pending = module.loadStateDict(new Map());
+    }, StateDictError);
+    pending?.catch(() => {});
+    t.equal(pending, undefined, 'no promise was returned');
+    const gone = model(2);
+    gone.dispose();
+    t.throws(() => {
+      pending = gone.loadStateDict(new Map());
+    }, /was disposed/);
+  });
+
+  it('lets the first of two concurrent loads win and rejects the second', async (t) => {
+    using module = model(1);
+    using first = model(2);
+    using second = model(3);
+    const a = module.loadStateDict(first.stateDict());
+    const b = module.loadStateDict(second.stateDict());
+    await a;
+    await t.rejects(() => b, /replaced or disposed while the state dictionary loaded/);
+    for (const [path, value] of first.stateDict()) {
+      t.deepEqual(
+        await values(module.namedParameters().get(path)!.value),
+        await values(value),
+        path,
+      );
+    }
+  });
+
+  it('loads one tensor into two parameters that are not shared', async (t) => {
+    using module = new Sequential(
+      new Linear(2, 2, { generator: new Generator(1) }),
+      new Linear(2, 2, { generator: new Generator(2) }),
+    );
+    const state = module.stateDict();
+    using bias = tensor([0.5, -0.5], { dtype: 'f32' });
+    state.set('0.bias', bias);
+    state.set('1.bias', bias);
+    await module.loadStateDict(state);
+    const [left, right] = [
+      module.namedParameters().get('0.bias')!,
+      module.namedParameters().get('1.bias')!,
+    ];
+    t.notEqual(left, right);
+    t.notEqual(left.value, right.value, 'each holds its own value');
+    left.value = noGrad(() => left.value.mul(4));
+    await realize(left.value);
+    t.deepEqual(await values(left.value), [2, -2]);
+    t.deepEqual(await values(right.value), [0.5, -0.5]);
   });
 });

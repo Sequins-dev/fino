@@ -90,8 +90,13 @@ await realize(...parameters.map((parameter) => parameter.value));
 
 - Layers read `parameter.value` on every forward pass, so they always use the
   latest value.
-- A replaced value, and its gradient, are disposed once a later value has
-  been realized. Realize anything you composed from the old value first.
+- A parameter never takes the tensor you assign: it holds a private view
+  that shares its storage, so the tensor stays yours to dispose. Assigning one
+  tensor to two parameters gives each its own value.
+- A replaced value, and its gradient, are disposed once the current value has
+  been realized. Realize anything you composed from the old value first, and
+  realize `parameter.value` (not the tensor you assigned) after each step, or
+  each new value is composed from the last and the chain keeps growing.
 - A new value starts without a gradient. `model.zeroGrad()` clears every
   gradient without replacing values.
 - `model.train()` and `model.eval()` switch the whole tree. `Dropout` is the
@@ -124,13 +129,15 @@ await model.loadStateDict(state);
   `{ strict: false }`;
 - each tensor must be live and match its parameter's shape, dtype, and device.
 
-If anything is wrong it throws a `StateDictError` whose `problems` list every
-mismatch at once, with the module untouched. Nothing is cast or moved: create
+If anything is wrong the call itself throws a `StateDictError` (it does not
+return a rejected promise), whose `problems` list every mismatch at once,
+with the module untouched. Nothing is cast or moved: create
 a checkpoint's tensors on the model's device and in its dtype, as `fromBytes`
 above does. The new values are then realized together, and the parameters
 are replaced only if that succeeds and nothing replaced or disposed them in
-the meantime. A load that fails at any point leaves every parameter holding
-exactly what it held before.
+the meantime; otherwise the returned promise rejects, as the later of two
+overlapping loads does. A load that fails at any point leaves every
+parameter holding exactly what it held before.
 
 Loaded values share the given tensors' storage rather than copying it, so the
 tensors you passed may be disposed once the load resolves.

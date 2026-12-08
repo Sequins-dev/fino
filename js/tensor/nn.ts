@@ -21,8 +21,11 @@
  * a float leaf tensor that requires gradients, and loading a checkpoint or
  * taking an optimizer step replaces it with another of the same shape, dtype,
  * and device. Layers read `parameter.value` on every forward pass, so they
- * see each replacement. A replaced value is disposed once its replacement is
- * realized; realize anything you composed from the old value before then.
+ * see each replacement. A parameter never takes the tensor it is given: it
+ * holds a private view sharing its storage, so the tensor stays yours. A
+ * replaced value is disposed once the current value is realized; realize
+ * anything you composed from the old value before then, and realize
+ * `parameter.value` after each replacement so the values do not chain.
  * Gradients accumulate on the current value: `parameter.grad`, cleared with
  * `module.zeroGrad()`.
  *
@@ -46,9 +49,9 @@
  * `module.stateDict()` maps every parameter path to its current value.
  * `await module.loadStateDict(state)` is atomic: it checks every entry against
  * the module (missing and unexpected keys, shape, dtype, device, and disposed
- * tensors), throws a {@link StateDictError} listing every problem, realizes
- * the new values as one graph, and replaces parameters only once all of that
- * has succeeded. A failed load leaves the module exactly as it was. Nothing is
+ * tensors) and throws a {@link StateDictError} listing every problem from the
+ * call itself, then realizes the new values as one graph and replaces
+ * parameters only once all of that has succeeded. A failed load leaves the module exactly as it was. Nothing is
  * cast or moved on load.
  *
  * ## Modes and memory
