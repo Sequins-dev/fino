@@ -7,9 +7,12 @@
 //! ## IPC
 //!
 //! A close-on-exec Unix socketpair gives a bidirectional channel. Parent keeps
-//! `fd[0]` (non-blocking, registered with the event loop). The pre-exec child
-//! sweep closes every unrelated descriptor and preserves only `fd[1]`, which a
-//! bridge thread reads into an mpsc channel so `native_recv` works unchanged.
+//! `fd[0]` (non-blocking, registered with the event loop). The child inherits
+//! only stdio and `fd[1]`, which a bridge thread reads into an mpsc channel so
+//! `native_recv` works unchanged. macOS spawns with `posix_spawn` and
+//! `POSIX_SPAWN_CLOEXEC_DEFAULT`, which the kernel applies before the child
+//! runs; other platforms mark every other descriptor close-on-exec in the
+//! forked child before `exec`.
 //!
 //! ## Message framing
 //!
@@ -25,7 +28,7 @@
 //! ## Bootstrap flow
 //!
 //! Parent writes the serialised `SpawnConfig` as the first framed message
-//! immediately after `fork+exec`.  The child reads it (blocking) before
+//! immediately after spawning the child.  The child reads it (blocking) before
 //! entering the event loop.  Subsequent messages are normal `ThreadMessage`
 //! frames exchanged via the bridge.
 
@@ -128,6 +131,7 @@ fn create_cloexec_pipe() -> std::io::Result<[RawFd; 2]> {
     Ok(fds)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn mark_open_fds_cloexec(max_fd: RawFd) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -159,9 +163,152 @@ fn mark_open_fds_cloexec(max_fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn prepare_child_exec_fds(child_fd: RawFd, max_fd: RawFd) -> std::io::Result<()> {
     mark_open_fds_cloexec(max_fd)?;
     set_cloexec(child_fd, false)
+}
+
+/// Start `exe --realm-child <child_fd>` and return its pid.
+///
+/// The child must inherit stdio and its transport socket, and nothing else:
+/// descriptors owned by concurrently running Realms must neither leak into it
+/// nor stay open in a half-started child. On macOS `posix_spawn` applies
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT` in the kernel, so the window in which the new
+/// process shares this process's descriptors lasts microseconds. A `pre_exec`
+/// sweep would instead force `fork`, then make one `fcntl` call per possible
+/// descriptor (up to `RLIMIT_NOFILE`, often 2^20, about 100 ms) while blocking
+/// the calling reactor thread and holding every parent descriptor open.
+#[cfg(target_os = "macos")]
+fn spawn_realm_child(exe: &std::path::Path, child_fd: RawFd) -> std::io::Result<libc::pid_t> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn posix_spawn_file_actions_addinherit_np(
+            actions: *mut libc::posix_spawn_file_actions_t,
+            fd: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    fn check(result: libc::c_int) -> std::io::Result<()> {
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(result))
+        }
+    }
+
+    let to_cstring = |bytes: &[u8]| {
+        CString::new(bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "argument contains NUL")
+        })
+    };
+    let argv_storage = [
+        to_cstring(exe.as_os_str().as_bytes())?,
+        to_cstring(b"--realm-child")?,
+        to_cstring(child_fd.to_string().as_bytes())?,
+    ];
+    let env_storage = std::env::vars_os()
+        .map(|(key, value)| {
+            let mut entry = key.as_bytes().to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value.as_bytes());
+            to_cstring(&entry)
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut argv: Vec<*mut libc::c_char> = argv_storage
+        .iter()
+        .map(|arg| arg.as_ptr().cast_mut())
+        .collect();
+    argv.push(std::ptr::null_mut());
+    let mut envp: Vec<*mut libc::c_char> = env_storage
+        .iter()
+        .map(|entry| entry.as_ptr().cast_mut())
+        .collect();
+    envp.push(std::ptr::null_mut());
+
+    let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+    let mut attrs: libc::posix_spawnattr_t = std::ptr::null_mut();
+    unsafe {
+        check(libc::posix_spawn_file_actions_init(&mut actions))?;
+        if let Err(error) = check(libc::posix_spawnattr_init(&mut attrs)) {
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            return Err(error);
+        }
+    }
+    let result = (|| unsafe {
+        for fd in [0, 1, 2, child_fd] {
+            check(posix_spawn_file_actions_addinherit_np(&mut actions, fd))?;
+        }
+        // Match std::process::Command: the child starts with an empty signal
+        // mask and default SIGPIPE disposition.
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        check(libc::posix_spawnattr_setsigmask(&mut attrs, &empty))?;
+        let mut defaults: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut defaults);
+        libc::sigaddset(&mut defaults, libc::SIGPIPE);
+        check(libc::posix_spawnattr_setsigdefault(&mut attrs, &defaults))?;
+        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+            | libc::POSIX_SPAWN_SETSIGMASK
+            | libc::POSIX_SPAWN_SETSIGDEF;
+        check(libc::posix_spawnattr_setflags(
+            &mut attrs,
+            flags as libc::c_short,
+        ))?;
+        let mut pid: libc::pid_t = 0;
+        check(libc::posix_spawn(
+            &mut pid,
+            argv[0],
+            &actions,
+            &attrs,
+            argv.as_ptr(),
+            envp.as_ptr(),
+        ))?;
+        Ok(pid)
+    })();
+    unsafe {
+        libc::posix_spawnattr_destroy(&mut attrs);
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+    }
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_realm_child(exe: &std::path::Path, child_fd: RawFd) -> std::io::Result<libc::pid_t> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--realm-child").arg(child_fd.to_string());
+
+    // A process Realm receives exactly one inherited runtime descriptor: its
+    // transport socket. Mark every other descriptor close-on-exec in the forked
+    // child, including descriptors owned by concurrently running Realms.
+    let configured_max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let max_fd = if configured_max_fd > 3 {
+        RawFd::try_from(configured_max_fd).unwrap_or(65_536)
+    } else {
+        65_536
+    };
+    unsafe {
+        cmd.pre_exec(move || prepare_child_exec_fds(child_fd, max_fd));
+    }
+    let child = cmd.spawn()?;
+    let pid = child.id() as libc::pid_t;
+    std::mem::forget(child); // reaping is handled by the reader thread
+    Ok(pid)
+}
+
+/// Kill and reap a spawned child whose Realm failed before its bridge started.
+fn abandon_child(pid: libc::pid_t) {
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        let mut status = 0;
+        while libc::waitpid(pid, &mut status, 0) < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -408,8 +555,6 @@ pub struct SpawnArgs {
 
 /// Spawn a new process realm and return the parent-side handle.
 pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String> {
-    use std::os::unix::process::CommandExt;
-
     let fds = create_cloexec_socketpair().map_err(|error| format!("socketpair: {error}"))?;
     let (parent_fd, child_fd) = (fds[0], fds[1]);
 
@@ -472,29 +617,12 @@ pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String
         close_fds(&cfds);
         error.to_string()
     })?;
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--realm-child").arg(child_fd.to_string());
-
-    // A process Realm receives exactly one inherited runtime descriptor: its
-    // transport socket. Mark every other descriptor close-on-exec in the forked
-    // child, including descriptors owned by concurrently running Realms.
-    let configured_max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    let max_fd = if configured_max_fd > 3 {
-        RawFd::try_from(configured_max_fd).unwrap_or(65_536)
-    } else {
-        65_536
-    };
-    unsafe {
-        cmd.pre_exec(move || prepare_child_exec_fds(child_fd, max_fd));
-    }
-
-    let mut child = cmd.spawn().map_err(|error| {
+    let child_pid = spawn_realm_child(&exe, child_fd).map_err(|error| {
         close_fds(&fds);
         close_fds(&wfds);
         close_fds(&cfds);
         format!("spawn: {error}")
     })?;
-    let child_pid = child.id() as libc::pid_t;
 
     // Parent closes the child's fd.
     unsafe { libc::close(child_fd) };
@@ -505,8 +633,7 @@ pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String
         close_fds(&[parent_fd]);
         close_fds(&wfds);
         close_fds(&cfds);
-        let _ = child.kill();
-        let _ = child.wait();
+        abandon_child(child_pid);
         return Err(format!("write config: {error}"));
     }
 
@@ -515,11 +642,9 @@ pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String
         close_fds(&[parent_fd]);
         close_fds(&wfds);
         close_fds(&cfds);
-        let _ = child.kill();
-        let _ = child.wait();
+        abandon_child(child_pid);
         return Err(format!("process realm socket nonblocking: {error}"));
     }
-    std::mem::forget(child); // reaping is handled by the reader thread
     // All bridge access retains this descriptor. Shutdown belongs to the Realm
     // handle, while the final close waits for both bridge threads to finish.
     let socket = Arc::new(unsafe { OwnedFd::from_raw_fd(parent_fd) });
