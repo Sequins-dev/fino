@@ -4,6 +4,7 @@
 import { describe, it } from 'fino:test/test';
 import { Realm, ImportMap } from 'fino:realm';
 import { loopFd } from 'internal:runtime/loop';
+import { sleep } from 'fino:retry';
 import type realmDataFn from './fixtures/realm-data-fn.ts';
 import type loopFdFn from './fixtures/loop-fd-fn.ts';
 describe('Realm lifecycle', () => {
@@ -133,5 +134,62 @@ describe('Realm.fromSource', () => {
     );
     await realm.run();
     t.ok(true, 'caller import rules and source entry rule both applied');
+  });
+});
+
+/** Resolve with `'exited'` when `run()` settles, or `'hung'` after `ms`. */
+async function exitsWithin(realm: Realm, ms: number): Promise<'exited' | 'hung'> {
+  const exited = realm.run().then(
+    () => 'exited' as const,
+    () => 'exited' as const,
+  );
+  const timer = new AbortController();
+  const hung = sleep(ms, { signal: timer.signal }).then(
+    () => 'hung' as const,
+    () => 'exited' as const,
+  );
+  try {
+    return await Promise.race([exited, hung]);
+  } finally {
+    timer.abort();
+  }
+}
+
+describe('Realm termination', () => {
+  it('terminate() still reaches the child after realm.port.close()', async (t) => {
+    const realm = Realm.fromSource('export default () => 1;');
+    try {
+      await sleep(50);
+      realm.port.close();
+      realm.terminate();
+      t.equal(await exitsWithin(realm, 10_000), 'exited', 'run() settles after terminate');
+    } finally {
+      realm.terminate({ force: true });
+    }
+  });
+
+  it('await using a Realm and its port, in either order, ends the child', async (t) => {
+    const realm = Realm.fromSource('export default () => 1;');
+    try {
+      await sleep(50);
+      {
+        await using _realm = realm;
+        await using _port = realm.port;
+      }
+      t.equal(await exitsWithin(realm, 10_000), 'exited', 'port disposed before the realm');
+    } finally {
+      realm.terminate({ force: true });
+    }
+  });
+
+  it('non-force terminate() ends a script Realm whose top level awaits a timer', async (t) => {
+    const realm = Realm.fromSource('await new Promise((resolve) => setTimeout(resolve, 600_000));');
+    try {
+      await sleep(50);
+      realm.terminate();
+      t.equal(await exitsWithin(realm, 10_000), 'exited', 'a pending timer does not keep it alive');
+    } finally {
+      realm.terminate({ force: true });
+    }
   });
 });
