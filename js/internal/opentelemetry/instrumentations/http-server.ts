@@ -112,6 +112,9 @@ export class HttpServerInstrumentation {
         'http.request.method': start.method,
         'http.route': start.route,
         ...(start.url ? { 'url.full': start.url } : {}),
+        ...((start as { protocol?: string }).protocol
+          ? { 'network.protocol.version': (start as { protocol?: string }).protocol! }
+          : {}),
       }),
       endAttributes: (end) =>
         end.statusCode !== undefined ? { 'http.response.status_code': end.statusCode } : {},

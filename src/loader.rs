@@ -630,6 +630,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:net/http/server", "net/http/server"),
     source_builtin!("internal:net/http/stream", "internal/net/http/stream"),
     source_builtin!(
+        "internal:net/http/server-telemetry",
+        "internal/net/http/server-telemetry"
+    ),
+    source_builtin!(
         "internal:net/http/h2/bindings",
         "internal/net/http/h2/bindings"
     ),
@@ -809,6 +813,18 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!(
         "internal:opentelemetry/instrumentations/retry",
         "internal/opentelemetry/instrumentations/retry"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/tracing-topic",
+        "internal/opentelemetry/instrumentations/tracing-topic"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/quic",
+        "internal/opentelemetry/instrumentations/quic"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/runtime-events",
+        "internal/opentelemetry/instrumentations/runtime-events"
     ),
     source_builtin!("internal:opentelemetry/sdk", "internal/opentelemetry/sdk"),
     source_builtin!("fino:opentelemetry", "opentelemetry"),

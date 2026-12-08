@@ -122,6 +122,13 @@ export class FetchInstrumentation {
       }),
       endAttributes: (end) =>
         end.statusCode ? { 'http.response.status_code': end.statusCode } : {},
+      // A refused redirect fails with the response status still known.
+      errorAttributes: (error) => ({
+        ...(error.statusCode ? { 'http.response.status_code': error.statusCode } : {}),
+        ...(error.error !== undefined
+          ? { 'error.message': String((error.error as Error)?.message || error.error) }
+          : {}),
+      }),
       inject: (start) => start.headers || {},
       snapshotInjected: true,
       status: (end) =>
@@ -137,7 +144,7 @@ export class FetchInstrumentation {
         attributes: (start, end, failed) =>
           definedAttributes({
             'http.request.method': start.method,
-            'http.response.status_code': failed ? undefined : end?.statusCode,
+            'http.response.status_code': end?.statusCode,
             ...errorTypeAttributes(end, failed),
           }),
       },

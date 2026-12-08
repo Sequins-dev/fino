@@ -77,6 +77,15 @@ function _requestPayload(
     : { specifier, method, args };
 }
 
+/** A fresh `facade.call` message, or `null` when nothing observes the topic. */
+function _callMessage(
+  specifier: string,
+  method: string,
+  mode: FacadeCallMessage['mode'],
+): FacadeCallMessage | null {
+  return _facadeCallOp.hasSubscribers ? { specifier, method, mode, carrier: {} } : null;
+}
+
 /** Run `send` inside a `facade.call` operation when it has subscribers. */
 function _traced<R>(
   specifier: string,
@@ -84,8 +93,8 @@ function _traced<R>(
   mode: FacadeCallMessage['mode'],
   send: (message: FacadeCallMessage | null) => R,
 ): R {
-  if (!_facadeCallOp.hasSubscribers) return send(null);
-  const message: FacadeCallMessage = { specifier, method, mode, carrier: {} };
+  const message = _callMessage(specifier, method, mode);
+  if (message === null) return send(null);
   return _facadeCallOp.trace(message, () => send(message));
 }
 // ---------------------------------------------------------------------------
@@ -358,7 +367,8 @@ export function callStream(
   method: string,
   args: unknown[],
 ): AsyncIterable<unknown> {
-  return _traced(specifier, method, 'stream', (message) => {
+  const message = _callMessage(specifier, method, 'stream');
+  const open = (): AsyncIterable<unknown> => {
     const reqId = _nextId++;
     const channel = new UnboundedChannel<unknown>();
     _pendingStreams.set(reqId, channel);
@@ -368,7 +378,16 @@ export function callStream(
       _requestPayload(specifier, method, args, message),
     );
     return channel.reader;
+  };
+  if (message === null) return open();
+  // The span covers the whole stream: it starts here (filling the carrier the
+  // request sends) and ends when the consumer drains, fails, or abandons it.
+  let reader: AsyncIterable<unknown> | undefined;
+  const traced = _facadeCallOp.traceIterable(message, {
+    [Symbol.asyncIterator]: () => reader![Symbol.asyncIterator](),
   });
+  reader = open();
+  return traced;
 }
 /**
  * Deliver a chunk to a pending streaming call.
@@ -626,13 +645,20 @@ const _pendingSinks = new Map<number, WriteSink>();
  * ```
  */
 export function callSink(specifier: string, method: string, args: unknown[]): WriteSink {
-  return _traced(specifier, method, 'sink', (message) => {
-    const reqId = _nextId++;
-    const sink = new WriteSink(reqId);
-    _pendingSinks.set(reqId, sink);
-    _sendControl(EnvelopeKind.SinkStart, reqId, _requestPayload(specifier, method, args, message));
-    return sink;
-  });
+  const message = _callMessage(specifier, method, 'sink');
+  // The span lasts until the parent handler settles the sink's result.
+  const scope = message === null ? null : _facadeCallOp.open(message);
+  const reqId = _nextId++;
+  const sink = new WriteSink(reqId);
+  _pendingSinks.set(reqId, sink);
+  _sendControl(EnvelopeKind.SinkStart, reqId, _requestPayload(specifier, method, args, message));
+  if (scope !== null) {
+    sink.result.then(
+      () => scope.end(),
+      (error: unknown) => scope.fail(error),
+    );
+  }
+  return sink;
 }
 /**
  * Settle a sink's result promise with a successful value.

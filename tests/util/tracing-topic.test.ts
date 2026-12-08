@@ -3,7 +3,7 @@
  * one operation, context binding, and the zero-cost unobserved path.
  */
 import { describe, it } from 'fino:test/test';
-import { tracingTopic } from 'fino:context/topic';
+import { topic, tracingTopic } from 'fino:context/topic';
 import { Context } from 'fino:context';
 describe('TracingTopic', () => {
   const unique = (label: string) => `test:tracing:${label}:${Math.random()}`;
@@ -79,5 +79,39 @@ describe('TracingTopic', () => {
     t.equal(inside, 'ctx:b', 'bound value visible across awaits');
     sub.dispose();
     binding.dispose();
+  });
+  it('a throwing context transform never fails the operation', async (t) => {
+    const ops = tracingTopic<{ id: string }>(unique('bad-transform'));
+    const context = new Context<string>('tracing-bad-transform');
+    const binding = ops.start.bindContext(context, () => {
+      throw new Error('transform exploded');
+    });
+    const failures: unknown[] = [];
+    const sub = ops.end.subscribe(() => {});
+    const flow = topic('execution-flow:error').subscribe((event) => failures.push(event));
+    try {
+      const result = await ops.trace({ id: 't' }, async () => context.get() ?? 'unbound');
+      t.equal(result, 'unbound', 'operation ran without the failed binding');
+    } finally {
+      flow.dispose();
+      sub.dispose();
+      binding.dispose();
+    }
+    t.equal(failures.length, 1, 'transform failure reported on execution-flow:error');
+  });
+  it('open() scopes end once and record failures', (t) => {
+    const ops = tracingTopic<{ id: string; error?: unknown }>(unique('scope'));
+    const events: string[] = [];
+    const handles = (['start', 'end', 'error'] as const).map((phase) =>
+      ops[phase].subscribe((msg) => events.push(`${phase}:${msg.id}`)),
+    );
+    const ok = ops.open({ id: 'ok' });
+    ok.end();
+    ok.end();
+    const bad = ops.open({ id: 'bad' });
+    bad.fail(new Error('nope'));
+    bad.end();
+    handles.forEach((h) => h.dispose());
+    t.deepEqual(events, ['start:ok', 'end:ok', 'start:bad', 'error:bad', 'end:bad']);
   });
 });

@@ -3647,7 +3647,23 @@ export function getActiveBaggage(): Baggage {
  * ```
  */
 export function currentActiveTelemetryContext(): ActiveTelemetryContext | undefined {
-  return activeTelemetryContext.get();
+  return activeTelemetryContext.get() ?? processRootTelemetryContext;
+}
+/** Context inherited from the launching process (`TRACEPARENT`), if any. */
+let processRootTelemetryContext: ActiveTelemetryContext | undefined;
+/**
+ * Make `context` the parent of every span started outside any other active
+ * context, for the rest of the process: how a process launched with
+ * `TRACEPARENT` joins its launcher's trace. Pass `undefined` to clear it.
+ *
+ * ```typescript no_run
+ * import { setProcessRootTelemetryContext } from 'internal:opentelemetry/common';
+ *
+ * setProcessRootTelemetryContext({ traceId: '0af7651916cd43dd8448eb211c80319c', spanId: 'b7ad6b7169203331', traceFlags: 1 });
+ * ```
+ */
+export function setProcessRootTelemetryContext(context: ActiveTelemetryContext | undefined): void {
+  processRootTelemetryContext = context;
 }
 /**
  * Runs a function with the given telemetry context installed as active for its async scope.

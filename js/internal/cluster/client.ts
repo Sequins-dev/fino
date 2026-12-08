@@ -139,7 +139,7 @@ import {
 import { readable, removeRead } from 'internal:runtime/loop';
 import { RealmPort, type RealmLink } from 'internal:realm/transport-port';
 import { env } from 'internal:process';
-import { runtimeTopic, runtimeTracingTopic } from 'internal:diagnostics';
+import { runtimeTopic, runtimeTracingTopic, sanitizeTraceCarrier } from 'internal:diagnostics';
 import type { TraceCarriers } from 'fino:context/topic';
 import { runtimeLogger } from 'internal:runtime-log';
 
@@ -610,7 +610,11 @@ export class ClusterClient {
                 nodeId: this.nodeId,
                 spawnReqId: msg.spawnReqId,
                 entry: msg.config.entry,
-                ...(msg.trace ? { parent: msg.trace } : {}),
+                // A peer node is a less-trusted source: adopt only a
+                // validated traceparent/tracestate, never baggage.
+                ...(sanitizeTraceCarrier(msg.trace)
+                  ? { parent: sanitizeTraceCarrier(msg.trace)! }
+                  : {}),
               },
               accept,
             )

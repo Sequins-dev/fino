@@ -71,6 +71,7 @@ import {
 import { buildWireRequest } from '../../../../net/http/index.ts';
 import { quicIncomingStreamHook } from '../../quic/endpoint.ts';
 import { publishNetworkTopic } from '../../quic/core.ts';
+import { traceServerRequest } from '../server-telemetry.ts';
 import {
   encodeCloseWebTransportSessionCapsule,
   inspectWebTransportStreamPrefix,
@@ -738,7 +739,12 @@ export class H3ServerDriver {
         request: req,
       }));
       try {
-        const result = await handler(req, context);
+        const result = await traceServerRequest(
+          req,
+          '3',
+          async () => handler(req, context),
+          (value) => (value instanceof Response ? value.status : undefined),
+        );
         if (!(result instanceof Response)) throw new TypeError('handler did not return a Response');
         response = result;
       } catch {

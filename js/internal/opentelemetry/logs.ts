@@ -52,6 +52,7 @@ import {
 } from './common.ts';
 import type { Attributes, LogRecord, ScopeInfo, TraceContext } from './common.ts';
 import { getActiveSpanContext } from './traces.ts';
+import { setLogRecordEmitter } from '../diagnostics.ts';
 /**
  * Numeric severity levels from the OpenTelemetry log data model.
  *
@@ -807,3 +808,9 @@ export function runWithLoggerProvider<R>(provider: LoggerProvider, fn: () => R):
 export function runWithoutLoggerProvider<R>(fn: () => R): R {
   return loggerProviderContext.runWithValue(null, fn);
 }
+// fino:log's createOtelSink reaches the log pipeline through this neutral hook.
+setLogRecordEmitter((scope, record) =>
+  getLoggerProvider()
+    .getLogger(scope)
+    .emitRecord(record as Partial<LogRecord>),
+);

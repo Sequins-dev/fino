@@ -42,28 +42,53 @@ import { DiskFileSystem } from '../../file/fs.ts';
 import {
   BatchLogRecordProcessor,
   BatchSpanProcessor,
-  ClusterInstrumentation,
-  DnsInstrumentation,
-  FetchInstrumentation,
-  GenAiInstrumentation,
-  HttpServerInstrumentation,
-  JobsInstrumentation,
-  ProcessInstrumentation,
-  RealmInstrumentation,
-  RetryInstrumentation,
-  WorkflowInstrumentation,
+  defaultInstrumentations,
   LoggerProvider,
   MeterProvider,
   OtelSDK,
   OTLPHttpJsonExporter,
   PeriodicMetricReader,
   Resource,
-  SocketInstrumentation,
-  TraceTopicInstrumentation,
-  TlsInstrumentation,
   TracerProvider,
 } from '../../opentelemetry.ts';
 import { registerShutdownHook } from '../shutdown.ts';
+import { sanitizeTraceCarrier } from '../diagnostics.ts';
+import { setProcessRootTelemetryContext } from './common.ts';
+import type { TextMapPropagator } from './common.ts';
+/**
+ * Join the launching process's trace: when the environment carries a valid
+ * `TRACEPARENT` (and optionally `TRACESTATE`), the OpenTelemetry environment
+ * carrier, make it the parent of this process's root spans. The inherited
+ * environment is untrusted input, so only a validated traceparent and a
+ * bounded tracestate are adopted. Returns whether a context was adopted.
+ *
+ * ```ts no_run
+ * import { adoptEnvironmentTraceContext } from 'internal:opentelemetry/bootstrap';
+ *
+ * adoptEnvironmentTraceContext({ TRACEPARENT: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01' }, sdk.propagator);
+ * ```
+ *
+ * @internal
+ */
+export function adoptEnvironmentTraceContext(
+  environment: Record<string, string | undefined>,
+  propagator: TextMapPropagator,
+): boolean {
+  const carrier = sanitizeTraceCarrier({
+    traceparent: environment.TRACEPARENT,
+    tracestate: environment.TRACESTATE,
+  });
+  if (carrier === undefined) return false;
+  const context = propagator.extract(carrier);
+  if (!context?.traceId || !context.spanId) return false;
+  setProcessRootTelemetryContext({
+    traceId: context.traceId,
+    spanId: context.spanId,
+    traceFlags: context.traceFlags ?? 1,
+    ...(context.traceState ? { traceState: context.traceState } : {}),
+  });
+  return true;
+}
 function logOtelDebug(prefix: string, value: unknown): void {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
   console.error(`[otel] ${prefix}: ${text}`);
@@ -248,22 +273,9 @@ export async function createCliOtelRuntime(endpoint: string, script: string, deb
       new BatchLogRecordProcessor(exporter, { scheduledDelayMillis: intervalMs }),
     ],
     metricReaders: [new PeriodicMetricReader(exporter, { intervalMs })],
-    instrumentations: [
-      new TraceTopicInstrumentation(),
-      new HttpServerInstrumentation(),
-      new FetchInstrumentation(),
-      new DnsInstrumentation(),
-      new SocketInstrumentation(),
-      new TlsInstrumentation(),
-      new JobsInstrumentation(),
-      new GenAiInstrumentation(),
-      new RealmInstrumentation(),
-      new WorkflowInstrumentation(),
-      new ProcessInstrumentation(),
-      new ClusterInstrumentation(),
-      new RetryInstrumentation(),
-    ],
+    instrumentations: defaultInstrumentations(),
   }).start();
+  adoptEnvironmentTraceContext(env as Record<string, string | undefined>, sdk.propagator);
   registerShutdownHook(async () => {
     await sdk.shutdown();
   });

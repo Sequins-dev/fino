@@ -210,3 +210,137 @@ export function setActiveTraceContextGetter(getter: () => ActiveTraceContext | n
 export function getActiveTraceContext(): ActiveTraceContext | null {
   return activeTraceContextGetter();
 }
+
+/** W3C caps: tracestate is at most 32 list members; fino also caps its length. */
+const MAX_TRACESTATE_LENGTH = 512;
+const MAX_TRACESTATE_MEMBERS = 32;
+const TRACEPARENT = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+const TRACESTATE_KEY =
+  /^(?:[a-z][a-z0-9_\-*/]{0,255}|[a-z0-9][a-z0-9_\-*/]{0,240}@[a-z][a-z0-9_\-*/]{0,13})$/;
+const TRACESTATE_VALUE = /^[\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e]$/;
+
+function carrierValue(carrier: Record<string, unknown>, name: string): unknown {
+  if (name in carrier) return carrier[name];
+  for (const key of Object.keys(carrier)) if (key.toLowerCase() === name) return carrier[key];
+  return undefined;
+}
+
+/** A valid W3C `traceparent` (lowercased), or `undefined`. */
+function validTraceparent(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length !== 55) return undefined;
+  const match = TRACEPARENT.exec(value);
+  if (match === null) return undefined;
+  const [, version, traceId, spanId] = match;
+  if (version === 'ff' || /^0+$/.test(traceId!) || /^0+$/.test(spanId!)) return undefined;
+  return value;
+}
+
+/** A `tracestate` obeying W3C list rules within fino's length cap, or `undefined`. */
+function validTracestate(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_TRACESTATE_LENGTH) {
+    return undefined;
+  }
+  const members = value
+    .split(',')
+    .map((member) => member.trim())
+    .filter((member) => member.length > 0);
+  if (members.length === 0 || members.length > MAX_TRACESTATE_MEMBERS) return undefined;
+  const keys = new Set<string>();
+  for (const member of members) {
+    const eq = member.indexOf('=');
+    if (eq <= 0) return undefined;
+    const key = member.slice(0, eq);
+    if (!TRACESTATE_KEY.test(key) || !TRACESTATE_VALUE.test(member.slice(eq + 1))) return undefined;
+    if (keys.has(key)) return undefined;
+    keys.add(key);
+  }
+  return members.join(',');
+}
+
+/**
+ * Reduce a trace carrier received from a less-trusted source (a child Realm,
+ * a database row, a cluster peer, an inherited environment) to a validated
+ * `traceparent` plus an optional bounded, well-formed `tracestate`.
+ *
+ * Everything else (notably `baggage`) is dropped, so an untrusted producer
+ * can neither inject baggage into this Realm's active context nor grow the
+ * context that propagates onward. Returns `undefined` when no valid
+ * `traceparent` is present. Keys are matched case-insensitively.
+ *
+ * ```ts no_run
+ * import { sanitizeTraceCarrier } from 'internal:diagnostics';
+ *
+ * const parent = sanitizeTraceCarrier(frame.trace);
+ * ```
+ *
+ * @internal
+ */
+export function sanitizeTraceCarrier(carrier: unknown): Record<string, string> | undefined {
+  if (carrier === null || typeof carrier !== 'object' || Array.isArray(carrier)) return undefined;
+  const record = carrier as Record<string, unknown>;
+  const traceparent = validTraceparent(carrierValue(record, 'traceparent'));
+  if (traceparent === undefined) return undefined;
+  const tracestate = validTracestate(carrierValue(record, 'tracestate'));
+  return tracestate === undefined ? { traceparent } : { traceparent, tracestate };
+}
+
+/**
+ * A log record handed to the telemetry log pipeline (OTel log data model
+ * field names), without depending on any telemetry implementation.
+ *
+ * ```ts no_run
+ * import type { DiagnosticLogRecord } from 'internal:diagnostics';
+ *
+ * const record: DiagnosticLogRecord = { body: 'started', severityText: 'INFO', severityNumber: 9 };
+ * ```
+ *
+ * @internal
+ */
+export interface DiagnosticLogRecord {
+  body: string;
+  severityText: string;
+  severityNumber: number;
+  attributes?: Record<string, unknown>;
+  traceId?: string;
+  spanId?: string;
+  traceFlags?: number;
+}
+
+let logRecordEmitter: ((scope: string, record: DiagnosticLogRecord) => void) | null = null;
+
+/**
+ * Install the function that delivers log records to the telemetry log
+ * pipeline. The OpenTelemetry logs module registers itself when loaded.
+ *
+ * ```ts no_run
+ * import { setLogRecordEmitter } from 'internal:diagnostics';
+ *
+ * setLogRecordEmitter((scope, record) => provider.getLogger(scope).emitRecord(record));
+ * ```
+ *
+ * @internal
+ */
+export function setLogRecordEmitter(
+  emitter: ((scope: string, record: DiagnosticLogRecord) => void) | null,
+): void {
+  logRecordEmitter = emitter;
+}
+
+/**
+ * Deliver `record` to the telemetry log pipeline under logger `scope`.
+ * Returns `false` (dropping the record) when no telemetry implementation is
+ * loaded, which is also when no log exporter could exist.
+ *
+ * ```ts no_run
+ * import { emitLogRecord } from 'internal:diagnostics';
+ *
+ * emitLogRecord('app', { body: 'started', severityText: 'INFO', severityNumber: 9 });
+ * ```
+ *
+ * @internal
+ */
+export function emitLogRecord(scope: string, record: DiagnosticLogRecord): boolean {
+  if (logRecordEmitter === null) return false;
+  logRecordEmitter(scope, record);
+  return true;
+}

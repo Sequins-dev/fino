@@ -68,6 +68,7 @@ import {
   runtimeEvent as otelRuntimeEvent,
   runtimeTopic,
   runtimeTracingTopic,
+  sanitizeTraceCarrier,
 } from '../diagnostics.ts';
 import type { TraceCarriers } from '../../context/topic.ts';
 import { runtimeLogger } from '../runtime-log.ts';
@@ -1092,7 +1093,11 @@ export class JobsService {
       message = { jobId: job.id, task: job.task, queue: job.queue, attempt: job.attempts };
       // Link the run to the enqueue that produced it (stored only when the
       // enqueue happened with telemetry active).
-      const enqueued = await this.#store.getTraceContext(job.id).catch(() => null);
+      // The row may have been written by another process sharing the
+      // database, so only a validated traceparent/tracestate is linked.
+      const enqueued = sanitizeTraceCarrier(
+        await this.#store.getTraceContext(job.id).catch(() => null),
+      );
       if (enqueued) message.links = [enqueued];
     }
     const run = async (): Promise<void> => {

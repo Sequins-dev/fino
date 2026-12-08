@@ -56,7 +56,7 @@
  *
  * @internal
  */
-import { topic } from '../../../context/topic.ts';
+import { subscribeMatching, topic } from '../../../context/topic.ts';
 import { runtimeTopicName } from '../../diagnostics.ts';
 import type { SubscriptionHandle } from '../../../context/topic.ts';
 import { nowUnixNano, randomHex, runWithActiveContext, snapshotCarrier } from '../common.ts';
@@ -156,6 +156,12 @@ export interface SpanFamily<S extends object = Message, E extends object = S> {
   parent?(start: S): CarrierLike | undefined;
   /** Never fall back to the active span when no remote parent is present. */
   remoteParentOnly?: boolean;
+  /**
+   * Also inject the active baggage into the outbound carrier. Only for
+   * boundaries into code this Realm trusts (for example a parent calling its
+   * own child Realm); the default propagates trace identity and tracestate.
+   */
+  propagateBaggage?: boolean;
   /** Link carriers; defaults to `start.links`. */
   links?(start: S): CarrierLike[] | undefined;
   /** Carrier to inject the started span into; defaults to `start.carrier`. */
@@ -195,34 +201,42 @@ export interface SpanFamily<S extends object = Message, E extends object = S> {
 export interface EventFamily<E extends object = Message> {
   /** Instrumentation scope name stamped on spans and metrics. */
   scope: string;
-  /** Full topic name. */
-  topic: string;
+  /**
+   * Full topic name, or a predicate over topic names: every topic it accepts
+   * (now or when later created) is recorded, and each callback receives the
+   * topic's name. Matching subscribes only once a matching topic exists.
+   */
+  topic: string | ((name: string) => boolean);
   /** Instant span to record per event; omit for metrics-only events. */
   span?: {
     /** Span name. */
-    name(event: E): string;
+    name(event: E, topic: string): string;
     /** Span kind (`internal` by default). */
     kind?: string;
     /** Span attributes. */
-    attributes?(event: E): Attributes;
+    attributes?(event: E, topic: string): Attributes;
     /** Span status; defaults to `OK`. */
-    status?(event: E): SpanStatus;
+    status?(event: E, topic: string): SpanStatus;
+    /** Record a span only for events this accepts (metrics still count all). */
+    when?(event: E, topic: string): boolean;
   };
   /** Metrics recorded per event. */
   metrics?: {
     /** Counter incremented once per event. */
     count?: MetricSpec;
     /** Attributes for `count`. */
-    attributes?(event: E): Attributes;
+    attributes?(event: E, topic: string): Attributes;
     /** Additional measurements derived from the event. */
-    extra?(event: E): MetricMeasurement[];
+    extra?(event: E, topic: string): MetricMeasurement[];
   };
   /** Hook run per event, e.g. to emit a log record. */
-  onEvent?(event: E, sdk: OtelSdkLike): void;
+  onEvent?(event: E, sdk: OtelSdkLike, topic: string): void;
 }
 
 interface SpanState {
   start: object;
+  /** False when a non-sampled parent means the span is not recorded. */
+  recording: boolean;
   traceId: string;
   spanId: string;
   parentSpanId: string | null;
@@ -240,6 +254,16 @@ const activeContextBinding = {
     return context ? runWithActiveContext(context, fn) : fn();
   },
 };
+
+/** Report a failure inside an instrumentation without disturbing the producer. */
+function reportInstrumentationError(scope: string, error: unknown): void {
+  try {
+    topic('execution-flow:error').publish({
+      error: error instanceof Error ? error : new Error(String(error)),
+      topicName: `instrumentation:${scope}`,
+    });
+  } catch (_) {}
+}
 
 function errorMessage(error: unknown): string {
   return String((error as Error)?.message || error);
@@ -371,7 +395,17 @@ export function instrumentSpans<S extends object = Message, E extends object = S
     return state;
   };
 
+  // Observer failures (a throwing propagator, extractor, or attribute
+  // builder) must never fail the instrumented operation.
   const begin = (start: S): SpanState | undefined => {
+    try {
+      return beginUnsafe(start);
+    } catch (error) {
+      reportInstrumentationError(family.scope, error);
+      return undefined;
+    }
+  };
+  const beginUnsafe = (start: S): SpanState | undefined => {
     if (!isTracerProviderContextEnabled()) return undefined;
     if (keyOf && keyOf(start) === undefined) return undefined;
     const existing = lookup(start);
@@ -382,10 +416,14 @@ export function instrumentSpans<S extends object = Message, E extends object = S
     const traceId = parent?.traceId || randomHex(32);
     const spanId = randomHex(16);
     const traceFlags = inherited?.traceFlags ?? 1;
+    // Parent-based sampling: a parent that was not sampled keeps its children
+    // unrecorded, while the context still propagates with the same flags.
+    const recording = (traceFlags & 1) === 1;
     const kind =
       typeof family.kind === 'function' ? family.kind(start) : (family.kind ?? 'internal');
     const state: SpanState = {
       start,
+      recording,
       traceId,
       spanId,
       parentSpanId: parent?.spanId || null,
@@ -403,12 +441,18 @@ export function instrumentSpans<S extends object = Message, E extends object = S
     };
     const carrier = family.inject ? family.inject(start) : message.carrier;
     if (carrier !== null && typeof carrier === 'object') {
-      sdk.propagator.inject(carrier, { traceId, spanId, traceFlags });
+      sdk.propagator.inject(carrier, {
+        traceId,
+        spanId,
+        traceFlags,
+        ...(inherited?.traceState ? { traceState: inherited.traceState } : {}),
+        ...(family.propagateBaggage && inherited?.baggage ? { baggage: inherited.baggage } : {}),
+      });
       if (family.snapshotInjected) state.injectedHeaders = snapshotCarrier(carrier);
     }
     if (keyOf) keyed.set(keyOf(start), state);
     else byIdentity.set(start, state);
-    if (family.recordStart) {
+    if (family.recordStart && recording) {
       const resource = resourceOf(start);
       sdk.recordSpanStart({
         name: family.name(start),
@@ -428,6 +472,13 @@ export function instrumentSpans<S extends object = Message, E extends object = S
   const finish = (event: E, failed: boolean): void => {
     const state = take(event);
     if (!state || !isTracerProviderContextEnabled()) return;
+    try {
+      finishState(state, event, failed);
+    } catch (error) {
+      reportInstrumentationError(family.scope, error);
+    }
+  };
+  const finishState = (state: SpanState, event: E, failed: boolean): void => {
     const start = state.start as S;
     const error = (event as Message).error;
     const endTimeUnixNano = timeOf(event);
@@ -437,9 +488,14 @@ export function instrumentSpans<S extends object = Message, E extends object = S
         ? family.errorAttributes
           ? family.errorAttributes(event, start)
           : { 'error.message': errorMessage(error) }
-        : family.endAttributes
-          ? family.endAttributes(event, start)
-          : {}),
+        : {
+            // An end event can still report a failure (for example a redirect
+            // the caller refused); keep its message unless the family overrides.
+            ...(error instanceof Error || (typeof error === 'string' && error)
+              ? { 'error.message': errorMessage(error) }
+              : {}),
+            ...(family.endAttributes ? family.endAttributes(event, start) : {}),
+          }),
     };
     const status: SpanStatus = failed
       ? family.errorStatus
@@ -477,7 +533,7 @@ export function instrumentSpans<S extends object = Message, E extends object = S
       ...(state.injectedHeaders ? { injectedHeaders: state.injectedHeaders } : {}),
       status,
     };
-    sdk.recordSpan(span);
+    if (state.recording) sdk.recordSpan(span);
     const metrics = family.metrics;
     if (metrics) {
       const metricAttributes = metrics.attributes ? metrics.attributes(start, event, failed) : {};
@@ -549,29 +605,31 @@ export function instrumentEvents<E extends object = Message>(
   sdk: OtelSdkLike,
   family: EventFamily<E>,
 ): Disposable {
-  const handle: SubscriptionHandle = topic<E>(family.topic).subscribe((event) => {
+  const record = (event: E, name: string): void => {
     if (!isTracerProviderContextEnabled()) return;
     const message = event as Message;
     const time = timeOf(event);
-    if (family.span) {
+    if (family.span && (family.span.when === undefined || family.span.when(event, name))) {
       const remote = extract(sdk, message.parent);
-      const { parent } = startContext(remote, false);
+      const { parent, inherited } = startContext(remote, false);
       const resource = resourceOf(event);
       const links = linkRecords(sdk, message.links);
-      sdk.recordSpan({
-        name: family.span.name(event),
-        kind: family.span.kind ?? 'internal',
-        traceId: parent?.traceId || randomHex(32),
-        spanId: randomHex(16),
-        ...(parent?.spanId ? { parentSpanId: parent.spanId } : {}),
-        startTimeUnixNano: time,
-        endTimeUnixNano: time,
-        attributes: family.span.attributes ? family.span.attributes(event) : {},
-        scope: { name: family.scope },
-        ...(resource ? { resource } : {}),
-        ...(links.length > 0 ? { links } : {}),
-        status: family.span.status ? family.span.status(event) : { code: 'OK' },
-      });
+      // Parent-based sampling, as for operation spans.
+      if (((inherited?.traceFlags ?? 1) & 1) === 1)
+        sdk.recordSpan({
+          name: family.span.name(event, name),
+          kind: family.span.kind ?? 'internal',
+          traceId: parent?.traceId || randomHex(32),
+          spanId: randomHex(16),
+          ...(parent?.spanId ? { parentSpanId: parent.spanId } : {}),
+          startTimeUnixNano: time,
+          endTimeUnixNano: time,
+          attributes: family.span.attributes ? family.span.attributes(event, name) : {},
+          scope: { name: family.scope },
+          ...(resource ? { resource } : {}),
+          ...(links.length > 0 ? { links } : {}),
+          status: family.span.status ? family.span.status(event, name) : { code: 'OK' },
+        });
     }
     const metrics = family.metrics;
     if (metrics?.count) {
@@ -582,16 +640,21 @@ export function instrumentEvents<E extends object = Message>(
           ...metrics.count,
           kind: 'counter',
           value: 1,
-          attributes: metrics.attributes ? metrics.attributes(event) : {},
+          attributes: metrics.attributes ? metrics.attributes(event, name) : {},
         },
         time,
       );
     }
-    for (const measurement of metrics?.extra?.(event) ?? []) {
+    for (const measurement of metrics?.extra?.(event, name) ?? []) {
       recordMeasurement(sdk, family.scope, measurement, time);
     }
-    family.onEvent?.(event, sdk);
-  });
+    family.onEvent?.(event, sdk, name);
+  };
+  const source = family.topic;
+  const handle: SubscriptionHandle =
+    typeof source === 'string'
+      ? topic<E>(source).subscribe((event) => record(event, source))
+      : subscribeMatching<E>(source, record);
   return handle;
 }
 

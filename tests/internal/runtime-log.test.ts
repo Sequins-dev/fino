@@ -63,4 +63,21 @@ describe('runtimeLogger', () => {
     t.equal(mine[0]?.fields.peer, 'node-1', 'fields preserved');
     t.ok(mine[1]?.error, 'error attached to the record');
   });
+  it('falls back to console.error when fino:log cannot be loaded', async (t) => {
+    const log = runtimeLogger('fino:test-runtime-log-denied', () =>
+      Promise.reject(new Error('denied')),
+    );
+    const records: LogRecord[] = [];
+    const subscription = subscribeLogs((record) => records.push(record), { level: 'debug' });
+    const capture = captureConsoleError();
+    try {
+      log.warn('still visible');
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    } finally {
+      capture.restore();
+      subscription.dispose();
+    }
+    t.equal(capture.lines.length, 1, 'message reached stderr');
+    t.ok(String(capture.lines[0]?.join(' ')).includes('still visible'));
+  });
 });

@@ -48,6 +48,8 @@ function spawnSpans(sdk: OtelSdkLike, operation: 'spawn' | 'accept'): Disposable
     scope: 'fino.cluster',
     topics: runtimeTopics('cluster', operation),
     kind: operation === 'spawn' ? 'client' : 'server',
+    // An accepted spawn parents only on the requesting node's carrier.
+    remoteParentOnly: operation === 'accept',
     name: () => `cluster ${operation}`,
     attributes: (start) =>
       definedAttributes({

@@ -1126,6 +1126,9 @@
       "internal:net/http/pool": [
         "./js/internal/net/http/pool.ts"
       ],
+      "internal:net/http/server-telemetry": [
+        "./js/internal/net/http/server-telemetry.ts"
+      ],
       "internal:net/http/session": [
         "./js/net/http/session.ts"
       ],
@@ -1219,11 +1222,17 @@
       "internal:opentelemetry/instrumentations/process": [
         "./js/internal/opentelemetry/instrumentations/process.ts"
       ],
+      "internal:opentelemetry/instrumentations/quic": [
+        "./js/internal/opentelemetry/instrumentations/quic.ts"
+      ],
       "internal:opentelemetry/instrumentations/realm": [
         "./js/internal/opentelemetry/instrumentations/realm.ts"
       ],
       "internal:opentelemetry/instrumentations/retry": [
         "./js/internal/opentelemetry/instrumentations/retry.ts"
+      ],
+      "internal:opentelemetry/instrumentations/runtime-events": [
+        "./js/internal/opentelemetry/instrumentations/runtime-events.ts"
       ],
       "internal:opentelemetry/instrumentations/socket": [
         "./js/internal/opentelemetry/instrumentations/socket.ts"
@@ -1233,6 +1242,9 @@
       ],
       "internal:opentelemetry/instrumentations/trace-topic": [
         "./js/internal/opentelemetry/instrumentations/trace-topic.ts"
+      ],
+      "internal:opentelemetry/instrumentations/tracing-topic": [
+        "./js/internal/opentelemetry/instrumentations/tracing-topic.ts"
       ],
       "internal:opentelemetry/instrumentations/workflow": [
         "./js/internal/opentelemetry/instrumentations/workflow.ts"

@@ -20,8 +20,6 @@ const OTEL_MODULES = ['opentelemetry.ts', 'opentelemetry/', 'internal/openteleme
 const ALLOWED_IMPORTS: Record<string, readonly string[]> = {
   // CLI `--otel` wiring starts the SDK for the process.
   'internal/bootstrap.ts': ['internal:opentelemetry/bootstrap', 'fino:opentelemetry'],
-  // createOtelSink exports log records; trace correlation of log records.
-  'log.ts': ['./opentelemetry/traces.ts', './opentelemetry/logs.ts'],
   // OpenTelemetryReporter owns a dedicated SDK for evaluation results.
   'ai/eval.ts': ['fino:opentelemetry/sdk'],
 };
@@ -29,7 +27,10 @@ const ALLOWED_IMPORTS: Record<string, readonly string[]> = {
 /** OTel API entry points that start or record telemetry directly. */
 const FORBIDDEN_CALLS =
   /\b(getTracerProvider|getMeterProvider|startSpan|startActiveSpan|runWithActiveSpan|getTracer|getMeter)\s*\(/;
-const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*)['"]([^'"]*opentelemetry[^'"]*)['"]/g;
+// Static (`from '…'`), side-effect (`import '…'`), and dynamic (`import('…')`,
+// including template literals) imports whose specifier names opentelemetry.
+const IMPORT_SPECIFIER =
+  /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"`])([^'"`]*opentelemetry[^'"`]*)\1/g;
 
 async function sources(dir: string, prefix = ''): Promise<string[]> {
   const out: string[] = [];
@@ -57,20 +58,31 @@ describe('OpenTelemetry API boundary', () => {
       const code = stripComments(new TextDecoder().decode(await fs.readFile(root + rel)));
       const allowed = ALLOWED_IMPORTS[rel] ?? [];
       for (const match of code.matchAll(IMPORT_SPECIFIER)) {
-        if (!allowed.includes(match[1]!)) violations.push(`${rel} imports ${match[1]}`);
+        if (!allowed.includes(match[2]!)) violations.push(`${rel} imports ${match[2]}`);
       }
       const call = FORBIDDEN_CALLS.exec(code);
-      if (call && rel !== 'log.ts') violations.push(`${rel} calls ${call[1]}()`);
+      if (call) violations.push(`${rel} calls ${call[1]}()`);
     }
     t.deepEqual(violations, [], 'publish a topic and instrument it instead');
   });
 
   it('flags a direct OTel import or tracer call', (t) => {
-    const sample = "import { getTracerProvider } from 'fino:opentelemetry';\nstartSpan('x');";
+    const sample = [
+      "import { getTracerProvider } from 'fino:opentelemetry';",
+      "import 'fino:opentelemetry/traces';",
+      "await import('internal:opentelemetry/sdk');",
+      'await import(`fino:opentelemetry/${name}`);',
+      "startSpan('x');",
+    ].join('\n');
     t.deepEqual(
-      [...sample.matchAll(IMPORT_SPECIFIER)].map((m) => m[1]),
-      ['fino:opentelemetry'],
-      'import detected',
+      [...sample.matchAll(IMPORT_SPECIFIER)].map((m) => m[2]),
+      [
+        'fino:opentelemetry',
+        'fino:opentelemetry/traces',
+        'internal:opentelemetry/sdk',
+        'fino:opentelemetry/${name}',
+      ],
+      'static, side-effect, dynamic, and template-literal imports detected',
     );
     t.ok(FORBIDDEN_CALLS.test(sample), 'tracer call detected');
     t.notOk(FORBIDDEN_CALLS.test(stripComments('/** startSpan(x) */')), 'doc comments ignored');

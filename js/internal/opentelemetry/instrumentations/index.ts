@@ -259,3 +259,50 @@ export { ClusterInstrumentation } from './cluster.ts';
  * @internal
  */
 export { RetryInstrumentation } from './retry.ts';
+/**
+ * Spans for application-defined tracing topics (`tracingTopic(name)`).
+ *
+ * See `internal:opentelemetry/instrumentations/tracing-topic` for the mapping.
+ *
+ * ```ts no_run
+ * import { TracingTopicInstrumentation } from 'internal:opentelemetry/instrumentations/index';
+ *
+ * const disposable = new TracingTopicInstrumentation({ topics: ['app:job'] }).enable(sdk);
+ * disposable.dispose();
+ * ```
+ *
+ * @internal
+ */
+export { TracingTopicInstrumentation } from './tracing-topic.ts';
+export type { TracingTopicInstrumentationOptions, TracingTopicSpec } from './tracing-topic.ts';
+/**
+ * QUIC session and stream lifetime spans, HTTP/3 client request spans, and
+ * QUIC event metrics.
+ *
+ * See `internal:opentelemetry/instrumentations/quic` for the mapping.
+ *
+ * ```ts no_run
+ * import { QuicInstrumentation } from 'internal:opentelemetry/instrumentations/index';
+ *
+ * const disposable = new QuicInstrumentation().enable(sdk);
+ * disposable.dispose();
+ * ```
+ *
+ * @internal
+ */
+export { QuicInstrumentation } from './quic.ts';
+/**
+ * Sandbox audit, UI error, process signal, and subscriber-error telemetry.
+ *
+ * See `internal:opentelemetry/instrumentations/runtime-events` for the mapping.
+ *
+ * ```ts no_run
+ * import { RuntimeEventsInstrumentation } from 'internal:opentelemetry/instrumentations/index';
+ *
+ * const disposable = new RuntimeEventsInstrumentation().enable(sdk);
+ * disposable.dispose();
+ * ```
+ *
+ * @internal
+ */
+export { RuntimeEventsInstrumentation } from './runtime-events.ts';

@@ -34,13 +34,15 @@ const sdk = new OtelSDK({
 }).start();
 ```
 
+Omitting `instrumentations` installs every built-in instrumentation, the same set that `defaultInstrumentations()` returns. An explicit list, including `[]`, installs exactly what it names. To extend the defaults, spread them: `instrumentations: [...defaultInstrumentations(), new TracingTopicInstrumentation({ topics: ['app:billing:charge'] })]`.
+
 `start()` calls `enable(sdk)` on each instrumentation, which installs topic subscriptions. `shutdown()` calls `dispose()` on each, which removes subscriptions and clears buffered state.
 
 Instrumentations only record spans while a tracer provider context is active. If the tracer provider context is suppressed (for example, inside the OTLP exporter's recursive-instrumentation guard), no spans are emitted.
 
 ## HttpServerInstrumentation
 
-Produces server spans for incoming HTTP requests handled by fino's HTTP server.
+Produces server spans for incoming HTTP requests handled by fino's HTTP/1.1, HTTP/2, and HTTP/3 servers. All three publish the same `http.server` topics.
 
 **Span name:** `<METHOD> <route>` — for example, `GET /orders/:id`
 
@@ -53,6 +55,7 @@ Produces server spans for incoming HTTP requests handled by fino's HTTP server.
 | `http.request.method` | HTTP method (`GET`, `POST`, etc.) |
 | `http.route` | Matched route pattern |
 | `url.full` | Full request URL |
+| `network.protocol.version` | `1.1`, `2`, or `3` |
 | `http.response.status_code` | Response status code (on end or error) |
 | `error.message` | Error message (on error events) |
 
@@ -176,12 +179,16 @@ Traces Realm lifecycle and cross-Realm calls, and carries the trace across the R
 | Span | Kind | Notes |
 |---|---|---|
 | `realm spawn` | `internal` | Instant span per Realm constructed. |
+| `realm` | `internal` | The Realm's lifetime, from construction until it exits or is terminated. `realm.terminated` and `realm.terminate.forced` record how it ended, and a failed exit sets `ERROR`. |
+| `realm terminate` | `internal` | Instant span when `terminate()` is called. |
 | `realm call` | `client` | Parent side of `realm.call()`. |
 | `realm serve` | `server` | Child side, parented on the caller's `realm call` span. |
 | `workload <kind>` | `internal` | Lifetime of an orchestrator workload (the `fino run` app Realm or a job pool), with `ERROR` status when it fails. |
-| `facade <specifier>#<method>` | `client` / `server` | A child-side Facade call (`client`) and the parent handler that serves it (`server`). The handler span is the call span's child. |
+| `facade <specifier>#<method>` | `client` / `server` | A child-side Facade call (`client`) and the parent handler that serves it (`server`). The handler span is the call span's child. A streaming call's spans last until the stream completes, fails, or is cancelled, and each pull runs inside the span. |
 
-**Metrics:** `fino.realm.spawns`, `fino.realm.call.duration`, `fino.realm.serve.duration`, `fino.facade.call.duration`, `fino.facade.serve.duration`, and `fino.workload.duration`.
+**Trust boundary:** The parent treats carriers from a child as untrusted. A Facade handler span keeps only a validated `traceparent` and a bounded `tracestate`, never adopts the child's baggage, and parents only on the incoming carrier, never on context that was active when the Realm was created. `realm.call()` forwards the caller's baggage to the child, which is a trusted direction.
+
+**Metrics:** `fino.realm.spawns`, `fino.realm.lifetime`, `fino.realm.terminations`, `fino.realm.call.duration`, `fino.realm.serve.duration`, `fino.facade.call.duration`, `fino.facade.serve.duration`, and `fino.workload.duration`.
 
 ## WorkflowInstrumentation
 
@@ -200,7 +207,7 @@ Traces `fino:workflow` runs.
 
 **Span name:** `exec <executable>`, kind `client`. The span lasts from spawn until `wait()` observes the exit, and has `ERROR` status for a non-zero exit code or a signal.
 
-**Propagation:** The child's environment receives `TRACEPARENT`, plus `TRACESTATE` when set. These are the OpenTelemetry environment-variable carrier names, so instrumented children join the trace.
+**Propagation:** The child's environment receives `TRACEPARENT`, plus `TRACESTATE` when set. These are the OpenTelemetry environment-variable carrier names (keys uppercased, other characters replaced by `_`), so instrumented children join the trace. An explicit `env` that already sets `TRACEPARENT` is left untouched. Sandboxed spawns are traced but receive no trace variables, because their environment is exactly what the sandbox policy grants. A `fino` child started with telemetry enabled reads `TRACEPARENT`/`TRACESTATE` at startup and parents its root spans on it.
 
 **Metrics:** `fino.process.duration`.
 
@@ -209,7 +216,7 @@ Traces `fino:workflow` runs.
 | Span | Kind | Notes |
 |---|---|---|
 | `cluster spawn` | `client` | On the node requesting a remote Realm spawn. Its context travels in the `SPAWN` frame. |
-| `cluster accept` | `server` | On the accepting node, parented on the remote `cluster spawn` span. |
+| `cluster accept` | `server` | On the accepting node, parented only on the remote `cluster spawn` span. The frame's carrier is validated, oversized entries are dropped, and baggage is ignored. |
 | `cluster peer up`, `cluster peer down`, `cluster realm exit` | `internal` | Instant spans for membership and lifecycle changes. |
 
 **Metrics:** `fino.cluster.spawn.duration`, `fino.cluster.accept.duration`, `fino.cluster.peer.changes`, and `fino.cluster.realm.exits`.
@@ -217,6 +224,33 @@ Traces `fino:workflow` runs.
 ## RetryInstrumentation
 
 Subscribes to the public `fino:retry` topic. Each retry that `retry()` schedules produces an instant `retry <name>` span and increments the `fino.retry.attempts` counter. The span records the attempt number, the delay, whether `Retry-After` was used, and the error type.
+
+## QuicInstrumentation
+
+Maps the QUIC endpoint, session, and stream topics and the HTTP/3 client topics.
+
+| Span | Kind | Notes |
+|---|---|---|
+| `QUIC session` | `client` / `server` | From session creation until it closes. `ERROR` when it closes with an error. |
+| `QUIC stream` | `internal` | From stream open (or receipt) until it closes. |
+| `QUIC handshake`, `QUIC error`, `QUIC stream reset` | `internal` | Instant spans. Session and endpoint errors (`QUIC error`, with the topic in `fino.quic.event`) and resets have `ERROR` status. |
+| `<METHOD> <url>` | `client` | One HTTP/3 client request. The status code comes from the response headers. |
+
+HTTP/3 server requests are traced by `HttpServerInstrumentation`.
+
+**Metrics:** `fino.quic.session.duration`, `fino.quic.handshakes`, `fino.quic.errors`, `fino.quic.events` (every other QUIC and HTTP/3 event, by event name), and `http.client.request.duration`.
+
+## RuntimeEventsInstrumentation
+
+Maps runtime audit and error topics that are not operations.
+
+| Topic | Span | Metric |
+|---|---|---|
+| `fino:ai/sandbox` | `sandbox <capability>` with `ERROR` status, for denials and wall-clock kills only | `fino.ai.sandbox.capability.uses`, by capability and outcome |
+| `fino:ui/render:error`, `fino:ui/action:error`, `fino:ui/sweep:error` | `ui <kind> error` | `fino.ui.errors` |
+| `fino:ui/sweep` | none | `fino.ui.sweeps` |
+| `process:<SIGNAL>` | `signal <SIGNAL>` | `fino.process.signals` |
+| `execution-flow:error` | `subscriber error`, with the failing topic in `fino.topic.name` | `fino.execution_flow.errors` |
 
 ## Network metrics
 
@@ -248,6 +282,35 @@ A message can carry three optional trace fields, and the built-in subsystems use
 - `parent`: a carrier received from elsewhere, used as the span's parent.
 - `links`: stored carriers, recorded as span links.
 
+For operations that hand back a stream, `traceIterable(message, iterable)` keeps the operation open until the stream completes, fails, or is cancelled, and runs each pull inside the contexts bound at start. `open(message)` returns a `TracingScope` for operations whose end is signalled later.
+
+## TracingTopicInstrumentation
+
+Records spans for application tracing topics, such as the one above. Name the topics to trace:
+
+```typescript
+import { OtelSDK, TracingTopicInstrumentation, defaultInstrumentations } from 'fino:opentelemetry/sdk';
+
+const sdk = new OtelSDK({
+  instrumentations: [
+    ...defaultInstrumentations(),
+    new TracingTopicInstrumentation({
+      topics: [
+        {
+          name: 'app:billing:charge',
+          spanName: (message) => `charge ${message.orderId}`,
+          kind: 'client',
+          attributes: (message) => ({ 'order.id': message.orderId }),
+          durationMetric: 'app.billing.charge.duration',
+        },
+      ],
+    }),
+  ],
+}).start();
+```
+
+A plain string traces a topic under its own name with kind `internal`. The operation runs inside its span, an error sets `ERROR` status and records the exception, and the `carrier`, `parent`, and `links` fields work as described above.
+
 ## TraceTopicInstrumentation
 
 Bridges user-created spans (from `getTracerProvider().getTracer(...)`) into the SDK span pipeline. Without this instrumentation, spans published through the trace API topic are not delivered to the SDK's span processors.
@@ -255,6 +318,12 @@ Bridges user-created spans (from `getTracerProvider().getTracer(...)`) into the 
 This instrumentation is required for manual tracing to work end-to-end with the SDK. Include it in every production SDK configuration. It is always included when using the `--otlp-endpoint` CLI bootstrap.
 
 `TraceTopicInstrumentation` subscribes to scoped trace topics. It buffers in-flight spans keyed by span ID, accumulates mutations (attribute, event, link, status, rename), and delivers the final assembled record to the SDK's processors when the span ends. Spans that have been open for more than five minutes without an end event are evicted automatically.
+
+## Sampling and trace state
+
+Instrumentations follow the parent's sampling decision. When the parent context is not sampled (`traceFlags` without bit `01`), child spans are not recorded, but their context still propagates with the unsampled flag, and duration metrics are still recorded. Outbound carriers keep the active `tracestate`. Baggage is propagated only across `realm.call()`.
+
+A failure inside an instrumentation, such as a throwing propagator or attribute builder, never fails the traced operation. It is reported on the `execution-flow:error` topic instead.
 
 ## When to enable each instrumentation
 
@@ -265,6 +334,6 @@ The CLI bootstrap (`--otlp-endpoint`) installs every built-in instrumentation au
 - Enable `FetchInstrumentation` on any process that makes outgoing `fetch` calls.
 - Enable `DnsInstrumentation`, `SocketInstrumentation`, and `TlsInstrumentation` when you want network-level visibility inside traces. These produce child spans that make latency breakdowns visible in trace viewers.
 - Enable `GenAiInstrumentation` for agent and evaluation telemetry.
-- Enable `JobsInstrumentation`, `WorkflowInstrumentation`, `RealmInstrumentation`, `ProcessInstrumentation`, `ClusterInstrumentation`, and `RetryInstrumentation` for the matching subsystems. Enable them on both sides of a boundary to propagate traces across it.
+- Enable `JobsInstrumentation`, `WorkflowInstrumentation`, `RealmInstrumentation`, `ProcessInstrumentation`, `ClusterInstrumentation`, `RetryInstrumentation`, `QuicInstrumentation`, and `RuntimeEventsInstrumentation` for the matching subsystems. Enable them on both sides of a boundary to propagate traces across it.
 
 Unused instrumentations have no overhead when disabled.

@@ -56,6 +56,16 @@ export interface RuntimeLogger {
   error(message: string, fields?: Fields, appendError?: boolean): void;
 }
 
+function loadLogModule(): Promise<{ createLogger(options: { name: string }): Logger }> {
+  return import('fino:log') as Promise<typeof import('../log.ts')>;
+}
+
+function printFallback(message: string, fields: Fields | undefined, appendError: boolean): void {
+  const error = fields?.error;
+  if (appendError && error !== undefined) console.error(message, error);
+  else console.error(message);
+}
+
 function hasSink(name: string, level: LogLevel): boolean {
   return (
     topic('fino:log').hasSubscribers ||
@@ -76,7 +86,10 @@ function hasSink(name: string, level: LogLevel): boolean {
  *
  * @internal
  */
-export function runtimeLogger(name: string): RuntimeLogger {
+export function runtimeLogger(
+  name: string,
+  load: () => Promise<{ createLogger(options: { name: string }): Logger }> = loadLogModule,
+): RuntimeLogger {
   // fino:log is loaded lazily: a sink subscribing means the application has
   // already loaded it, while runtimes without one never pay for the module.
   let logger: Promise<Logger> | undefined;
@@ -88,16 +101,18 @@ export function runtimeLogger(name: string): RuntimeLogger {
     appendError: boolean,
   ): void => {
     if (hasSink(name, level)) {
-      logger ??= (import('fino:log') as Promise<typeof import('../log.ts')>).then((mod) =>
-        mod.createLogger({ name }),
+      logger ??= load().then((mod) => mod.createLogger({ name }));
+      void logger.then(
+        (resolved) => resolved.log(level, message, fields ?? {}),
+        // fino:log can be unavailable (for example denied by a Realm's import
+        // map); a diagnostic must still reach stderr rather than vanish.
+        () => {
+          if (fallback) printFallback(message, fields, appendError);
+        },
       );
-      void logger.then((resolved) => resolved.log(level, message, fields ?? {}));
       return;
     }
-    if (!fallback) return;
-    const error = fields?.error;
-    if (appendError && error !== undefined) console.error(message, error);
-    else console.error(message);
+    if (fallback) printFallback(message, fields, appendError);
   };
   return {
     debug: (message, fields) => emit('debug', message, fields, false, false),

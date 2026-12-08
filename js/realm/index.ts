@@ -83,8 +83,9 @@ import {
   runtimeEvent as otelRuntimeEvent,
   runtimeTopic,
   runtimeTracingTopic,
+  sanitizeTraceCarrier,
 } from '../internal/diagnostics.ts';
-import type { TraceCarriers } from '../context/topic.ts';
+import type { TraceCarriers, TracingScope } from '../context/topic.ts';
 import { registerShutdownHook } from '../internal/shutdown.ts';
 import { transpile as transpileTypeScript } from '../format/typescript.ts';
 import {
@@ -112,6 +113,16 @@ interface FacadeServeMessage extends TraceCarriers {
   mode: 'call' | 'stream' | 'sink';
 }
 const _realmCallOp = runtimeTracingTopic<RealmCallMessage>('realm', 'call');
+/** Message for a Realm's lifetime: `start` at construction, `end` at exit. */
+interface RealmLifetimeMessage {
+  kind: string;
+  entry?: string;
+  terminated?: boolean;
+  forced?: boolean;
+  error?: unknown;
+}
+const _realmLifetimeOp = runtimeTracingTopic<RealmLifetimeMessage>('realm', 'lifetime');
+const _topicRealmTerminate = runtimeTopic('realm', 'terminate', 'start');
 const _facadeServeOp = runtimeTracingTopic<FacadeServeMessage>('facade', 'serve');
 /** Wrap a Call payload with the trace carrier a subscriber filled, if any. */
 function _callPayload(args: unknown[], message: TraceCarriers | null): Record<string, unknown> {
@@ -903,15 +914,17 @@ function _getOrCreateRpcRegistry(
     const method = body.method ?? '';
     const args = body.args ?? [];
     // A child with telemetry sends its facade-call span context as `trace`;
-    // the handler runs as a child of it.
-    const parent = (body as { trace?: Record<string, string> }).trace;
-    const serve = <R>(mode: FacadeServeMessage['mode'], fn: () => R): R =>
-      _facadeServeOp.hasSubscribers
-        ? _facadeServeOp.trace(
-            { specifier: body.specifier ?? '', method, mode, ...(parent ? { parent } : {}) },
-            fn,
-          )
-        : fn();
+    // the handler runs as a child of it. The child may be less trusted than
+    // this Realm, so only a validated traceparent/tracestate is adopted.
+    const serveMessage = (mode: FacadeServeMessage['mode']): FacadeServeMessage | null => {
+      if (!_facadeServeOp.hasSubscribers) return null;
+      const parent = sanitizeTraceCarrier((body as { trace?: unknown }).trace);
+      return { specifier: body.specifier ?? '', method, mode, ...(parent ? { parent } : {}) };
+    };
+    const serve = <R>(mode: FacadeServeMessage['mode'], fn: () => R): R => {
+      const message = serveMessage(mode);
+      return message === null ? fn() : _facadeServeOp.trace(message, fn);
+    };
     if (envelope.kind === EnvelopeKind.SinkStart) {
       const sinkFn = entry.sinks.get(method);
       if (!sinkFn) {
@@ -936,14 +949,19 @@ function _getOrCreateRpcRegistry(
     }
     const streamFn = entry.streams.get(method);
     if (streamFn) {
+      // The serve span lasts for the whole stream, and every pull from the
+      // handler's iterable runs inside it.
+      const message = serveMessage('stream');
+      const scope = message === null ? null : _facadeServeOp.open(message);
       let iterable: AsyncIterable<unknown>;
       try {
-        iterable = serve('stream', () => streamFn(...args));
+        iterable = scope ? scope.run(() => streamFn(...args)) : streamFn(...args);
       } catch (err: unknown) {
+        scope?.fail(err);
         fail(reqId, err);
         return true;
       }
-      void streamOut(reqId, iterable).catch(() => {});
+      void streamOut(reqId, scope ? scope.iterate(iterable) : iterable).catch(() => {});
       return true;
     }
     const scalarFn = entry.scalar.get(method);
@@ -951,15 +969,26 @@ function _getOrCreateRpcRegistry(
       fail(reqId, `No handler for ${body.specifier}#${method}`);
       return true;
     }
-    new Promise<unknown>((res) => res(serve('call', () => scalarFn(...args)))).then(
+    // A scalar handler may return an async iterable; its span then stays open
+    // until that stream finishes instead of ending at the first await.
+    const message = serveMessage('call');
+    const scope = message === null ? null : _facadeServeOp.open(message);
+    new Promise<unknown>((res) =>
+      res(scope ? scope.run(() => scalarFn(...args)) : scalarFn(...args)),
+    ).then(
       (result) => {
         if (_isAsyncIterable(result)) {
-          void streamOut(reqId, result as AsyncIterable<unknown>).catch(() => {});
+          const stream = result as AsyncIterable<unknown>;
+          void streamOut(reqId, scope ? scope.iterate(stream) : stream).catch(() => {});
         } else {
+          scope?.end();
           _sendResult(port, registry, reqId, result);
         }
       },
-      (err: unknown) => fail(reqId, err),
+      (err: unknown) => {
+        scope?.fail(err);
+        fail(reqId, err);
+      },
     );
     return true;
   });
@@ -2115,6 +2144,10 @@ export class Realm<F extends RealmFn = RealmFn> {
   port: MessagePort | RealmPort | ProcessPort | ClusterPort;
   /** Completion driven by the process scheduler for a scheduled realm. @internal */
   #scheduledCompletion: Promise<void> | null = null;
+  /** Lifetime telemetry scope, open only while a subscriber observes Realm lifetimes. */
+  #lifetime: TracingScope<RealmLifetimeMessage> | null = null;
+  /** Message shared with `#lifetime`, updated on terminate. */
+  #lifetimeMessage: RealmLifetimeMessage | null = null;
   /**
    * Memoised exit promise for a process realm.
    *
@@ -2553,6 +2586,18 @@ export class Realm<F extends RealmFn = RealmFn> {
         }),
       );
     }
+    if (_realmLifetimeOp.hasSubscribers) {
+      this.#lifetimeMessage = {
+        kind: this.#kind,
+        ...(opts.entry !== undefined ? { entry: String(opts.entry) } : {}),
+      };
+      this.#lifetime = _realmLifetimeOp.open(this.#lifetimeMessage);
+      const lifetime = this.#lifetime;
+      this.#scheduledCompletion?.then(
+        () => lifetime.end(),
+        (error: unknown) => lifetime.fail(error),
+      );
+    }
   }
   /** Spawn a fresh child handle using the stored watch opts. @internal */
   /**
@@ -2670,6 +2715,13 @@ export class Realm<F extends RealmFn = RealmFn> {
         this.#exited = true;
       };
       void this.#processCompletion.then(exited, exited);
+      const lifetime = this.#lifetime;
+      if (lifetime !== null) {
+        this.#processCompletion.then(
+          () => lifetime.end(),
+          (error: unknown) => lifetime.fail(error),
+        );
+      }
     }
     return this.#processCompletion;
   }
@@ -2839,6 +2891,16 @@ export class Realm<F extends RealmFn = RealmFn> {
     } = {},
   ): void {
     this.#watchTerminated = true;
+    if (_topicRealmTerminate.hasSubscribers) {
+      _topicRealmTerminate.publish({ kind: this.#kind, force: options.force === true });
+    }
+    if (this.#lifetimeMessage !== null) {
+      this.#lifetimeMessage.terminated = true;
+      this.#lifetimeMessage.forced = options.force === true;
+      // A scheduled Realm's lifetime ends when its completion settles; other
+      // kinds may never be awaited, so termination ends theirs.
+      if (this.#kind !== 'scheduled') this.#lifetime?.end();
+    }
     if (this.#kind === 'scheduled') {
       this.#disposeScheduledShutdownRegistration();
       this.#postTerminate(this.port as RealmPort);

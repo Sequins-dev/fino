@@ -145,16 +145,33 @@ interface ProcessRunMessage extends TraceCarriers, TracingMessage {
 const _processRunOp = runtimeTracingTopic<ProcessRunMessage>('process', 'run');
 
 /**
- * Child environment carrying the parent's trace context, using the
- * OpenTelemetry environment-variable carrier names (`TRACEPARENT`, …).
+ * OpenTelemetry environment-carrier key for a propagation field: uppercased,
+ * with every character outside `[A-Z0-9_]` replaced by `_`
+ * (`traceparent` → `TRACEPARENT`).
+ */
+function _envCarrierKey(key: string): string {
+  return key.toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+}
+
+/**
+ * Child environment carrying the parent's trace context through the
+ * OpenTelemetry environment carrier (`TRACEPARENT`, `TRACESTATE`, …).
+ *
+ * A caller that set `TRACEPARENT` in an explicit `env` keeps it: the
+ * caller decided which trace the child joins, so nothing is overwritten. An
+ * inherited ambient `TRACEPARENT` is replaced, since this spawn's span is the
+ * child's parent.
  */
 function _envWithTraceContext(
   base: Record<string, string>,
   carrier: Record<string, string> | undefined,
+  explicit: boolean,
 ): Record<string, string> {
   if (carrier === undefined || Object.keys(carrier).length === 0) return base;
+  if (explicit && base.TRACEPARENT !== undefined) return base;
   const next = { ...base };
-  for (const [key, value] of Object.entries(carrier)) next[key.toUpperCase()] = value;
+  if (!explicit) delete next.TRACESTATE;
+  for (const [key, value] of Object.entries(carrier)) next[_envCarrierKey(key)] = value;
   return next;
 }
 const { os, arch, args, env, execPath } = info;
@@ -1643,6 +1660,8 @@ export class Process {
         isLinux && landlockAvailable(),
       );
       this.#pid = launched.pid;
+      // Sandboxed children are traced but never receive TRACEPARENT: their
+      // environment is exactly what the sandbox policy grants.
       if (_processRunOp.hasSubscribers) {
         this.#telemetry = { command, sandboxed: true, pid: launched.pid };
         _processRunOp.start.publish(this.#telemetry);
@@ -1681,7 +1700,7 @@ export class Process {
       telemetry = { command, sandboxed: false, carrier: {} };
       _processRunOp.start.publish(telemetry);
       const childEnv = (opts.env ?? env) as Record<string, string>;
-      const traced = _envWithTraceContext(childEnv, telemetry.carrier);
+      const traced = _envWithTraceContext(childEnv, telemetry.carrier, opts.env !== undefined);
       if (traced !== childEnv) spawnOpts = { ...opts, env: traced };
     }
     let spawned: { pid: number; stdinFd: number; stdoutFd: number; stderrFd: number };

@@ -499,32 +499,35 @@ const EnvelopeMessage = defineMessage<WireEnvelope>({
 const MAX_TRACE_ENTRIES = 8;
 const MAX_TRACE_TEXT = 1024;
 
-function encodeTrace(value: unknown): WireTrace {
-  if (!isRecord(value)) throw protocolError('trace must be an object');
-  const entries = Object.entries(value);
-  if (entries.length > MAX_TRACE_ENTRIES) throw protocolError('trace has too many entries');
-  return {
-    entries: entries.map(([key, entry]) => {
-      if (typeof entry !== 'string') throw protocolError('trace values must be strings');
-      if (key.length > MAX_TRACE_TEXT || entry.length > MAX_TRACE_TEXT) {
-        throw protocolError('trace entry is too long');
-      }
-      return { key, value: entry };
-    }),
-  };
+/**
+ * Bounded copy of a trace carrier: string entries within the size caps, at
+ * most `MAX_TRACE_ENTRIES` of them. Telemetry is best-effort, so oversize or
+ * malformed data is dropped rather than failing the frame that carries it.
+ */
+function boundedTraceEntries(entries: Iterable<[unknown, unknown]>): WireTraceEntry[] {
+  const out: WireTraceEntry[] = [];
+  for (const [key, value] of entries) {
+    if (out.length >= MAX_TRACE_ENTRIES) break;
+    if (typeof key !== 'string' || typeof value !== 'string') continue;
+    if (key.length === 0 || key.length > MAX_TRACE_TEXT || value.length > MAX_TRACE_TEXT) continue;
+    out.push({ key, value });
+  }
+  return out;
 }
 
-function decodeTrace(value: WireTrace): Record<string, string> {
-  if (value.entries.length > MAX_TRACE_ENTRIES) throw protocolError('trace has too many entries');
+function encodeTrace(value: unknown): WireTrace | undefined {
+  if (!isRecord(value)) return undefined;
+  const entries = boundedTraceEntries(Object.entries(value));
+  return entries.length > 0 ? { entries } : undefined;
+}
+
+function decodeTrace(value: WireTrace): Record<string, string> | undefined {
+  const entries = boundedTraceEntries(
+    (value.entries ?? []).map((entry) => [entry.key, entry.value] as [unknown, unknown]),
+  );
+  if (entries.length === 0) return undefined;
   const out: Record<string, string> = {};
-  for (const entry of value.entries) {
-    const key = requiredWireString(entry.key, 'trace.key');
-    const text = requiredWireString(entry.value, 'trace.value');
-    if (key.length > MAX_TRACE_TEXT || text.length > MAX_TRACE_TEXT) {
-      throw protocolError('trace entry is too long');
-    }
-    out[key] = text;
-  }
+  for (const entry of entries) out[entry.key!] = entry.value!;
   return out;
 }
 
@@ -712,7 +715,7 @@ function toWire(msg: ClusterMessage): WireEnvelope {
         spawnReqId: parseHandleId(msg.spawnReqId, 'spawnReqId'),
         parentPortId: parseClusterId(msg.parentPortId, 'parentPortId'),
         config: encodeSpawnConfig(msg.config),
-        ...(msg.trace === undefined ? {} : { trace: encodeTrace(msg.trace) }),
+        ...(encodeTrace(msg.trace) ? { trace: encodeTrace(msg.trace)! } : {}),
         ...base,
       };
     case 'SPAWN_ACK':
@@ -821,7 +824,7 @@ export function decode(bytes: Uint8Array | ArrayBuffer): ClusterMessage {
           'parentPortId',
         ),
         config: decodeSpawnConfig(value.config),
-        ...(value.trace === undefined ? {} : { trace: decodeTrace(value.trace) }),
+        ...(value.trace && decodeTrace(value.trace) ? { trace: decodeTrace(value.trace)! } : {}),
       };
     case MessageKind.SPAWN_ACK: {
       const childPortId = requiredWireString(value.childPortId, 'childPortId');

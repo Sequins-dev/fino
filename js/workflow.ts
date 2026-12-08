@@ -67,7 +67,7 @@ import type { Store } from 'fino:store';
 import { compile } from 'fino:validate';
 import { topic } from 'fino:context/topic';
 import type { TraceCarriers } from 'fino:context/topic';
-import { runtimeTopic, runtimeTracingTopic } from 'internal:diagnostics';
+import { runtimeTopic, runtimeTracingTopic, sanitizeTraceCarrier } from 'internal:diagnostics';
 import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 let idCounter = 0;
@@ -992,7 +992,10 @@ export class WorkflowRun<In = unknown, Out = unknown> {
       workflowId: resumed.workflowId,
       runId: resumed.runId,
       mode: 'resume',
-      ...(resumed.traceContext ? { links: [resumed.traceContext] } : {}),
+      // Run state comes back from a store, so only a validated context links.
+      ...(sanitizeTraceCarrier(resumed.traceContext)
+        ? { links: [sanitizeTraceCarrier(resumed.traceContext)!] }
+        : {}),
     };
     return runOp.trace(message, async () => this.#finishRun(message, await this.#drive(resumed)));
   }

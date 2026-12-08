@@ -63,6 +63,9 @@ function facadeSpans(sdk: OtelSdkLike, operation: 'call' | 'serve'): Disposable 
     scope: 'fino.facade',
     topics: runtimeTopics('facade', operation),
     kind: operation === 'call' ? 'client' : 'server',
+    // A handler span parents only on the child's carrier: the context active
+    // when the port listener was installed is unrelated to this request.
+    remoteParentOnly: operation === 'serve',
     name: (start) => `facade ${start.specifier}#${start.method}`,
     attributes: (start) =>
       definedAttributes({
@@ -131,11 +134,54 @@ export class RealmInstrumentation {
           attributes: (event) => definedAttributes({ 'realm.kind': event.kind }),
         },
       }),
+      instrumentSpans<RealmMessage & { terminated?: boolean; forced?: boolean }>(sdk, {
+        scope: 'fino.realm',
+        topics: runtimeTopics('realm', 'lifetime'),
+        name: () => 'realm',
+        activate: false,
+        attributes: (start) =>
+          definedAttributes({ 'realm.kind': start.kind, 'realm.entry': start.entry }),
+        endAttributes: (end) =>
+          definedAttributes({
+            'realm.terminated': end.terminated,
+            'realm.terminate.forced': end.forced,
+          }),
+        recordException: true,
+        metrics: {
+          duration: { name: 'fino.realm.lifetime', description: 'Lifetime of Realms' },
+          attributes: (start, end, failed) =>
+            definedAttributes({
+              'realm.kind': start.kind,
+              'realm.terminated': end?.terminated,
+              ...errorTypeAttributes(end, failed),
+            }),
+        },
+      }),
+      instrumentEvents<RealmMessage & { force?: boolean }>(sdk, {
+        scope: 'fino.realm',
+        topic: runtimeTopicName('realm', 'terminate', 'start'),
+        span: {
+          name: () => 'realm terminate',
+          attributes: (event) =>
+            definedAttributes({ 'realm.kind': event.kind, 'realm.terminate.forced': event.force }),
+        },
+        metrics: {
+          count: {
+            name: 'fino.realm.terminations',
+            unit: '{realm}',
+            description: 'Realms terminated by their owner',
+          },
+          attributes: (event) =>
+            definedAttributes({ 'realm.kind': event.kind, 'realm.terminate.forced': event.force }),
+        },
+      }),
       instrumentSpans<RealmMessage>(sdk, {
         scope: 'fino.realm',
         topics: runtimeTopics('realm', 'call'),
         kind: 'client',
         name: () => 'realm call',
+        // The parent trusts the child it calls, so baggage flows down.
+        propagateBaggage: true,
         attributes: (start) => definedAttributes({ 'realm.kind': start.kind }),
         metrics: {
           duration: { name: 'fino.realm.call.duration', description: 'Duration of Realm calls' },
@@ -148,6 +194,7 @@ export class RealmInstrumentation {
         topics: runtimeTopics('realm', 'serve'),
         kind: 'server',
         name: () => 'realm serve',
+        remoteParentOnly: true,
         metrics: {
           duration: {
             name: 'fino.realm.serve.duration',
