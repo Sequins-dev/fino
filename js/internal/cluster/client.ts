@@ -484,6 +484,13 @@ export class ClusterClient {
     await this.#transport.close();
   }
   /**
+   * Dispose asynchronously: equivalent to `stop()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+  /**
    * Dispatch one inbound cluster message.
    *
    * Membership messages update `#peers` (PEER_DOWN also fails exit waiters

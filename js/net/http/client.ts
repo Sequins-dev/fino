@@ -51,7 +51,7 @@
  * - Server-Sent Events: https://html.spec.whatwg.org/multipage/server-sent-events.html
  * - WebSocket: https://www.rfc-editor.org/rfc/rfc6455
  */
-import { onAbort, abortScope } from 'internal:abort';
+import { onAbort, abortScope, timeoutError, withDeadline } from 'internal:abort';
 import {
   parseRetryAfter,
   retry as retryOperation,
@@ -839,19 +839,16 @@ function nonNegativeInteger(value: number, name: string): number {
   }
   return value;
 }
-async function withDeadline<T>(
+function raceTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number | undefined,
   message: string,
 ): Promise<T> {
   if (timeoutMs === undefined) return promise;
-  let timer!: ReturnType<typeof setTimeout>;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), Math.max(0, timeoutMs));
-    }),
-  ]).finally(() => clearTimeout(timer));
+  return withDeadline(() => promise, {
+    timeoutMs: Math.max(0, timeoutMs),
+    timeoutReason: timeoutError(message),
+  });
 }
 function transportFor(url: URL, protocol: HttpClientProtocol): HttpClientTransport {
   if (protocol === 'h3') return 'quic';
@@ -971,22 +968,11 @@ async function* responseBody(
   const iterator = (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
   try {
     while (true) {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const next = iterator.next();
-      const result =
-        bodyIdleMs === undefined
-          ? await next
-          : await Promise.race([
-              next,
-              new Promise<never>((_, reject) => {
-                timer = setTimeout(
-                  () => reject(new Error(`HTTP response body idle timeout after ${bodyIdleMs}ms`)),
-                  bodyIdleMs,
-                );
-              }),
-            ]).finally(() => {
-              if (timer !== null) clearTimeout(timer);
-            });
+      const result = await raceTimeout(
+        iterator.next(),
+        bodyIdleMs,
+        `HTTP response body idle timeout after ${bodyIdleMs}ms`,
+      );
       if (result.done) break;
       if (timing.firstResponseByte === undefined) timing.firstResponseByte = performance.now();
       yield result.value;
@@ -1216,6 +1202,13 @@ export class HttpResponse {
         await body.cancel();
       } catch (_) {}
     }
+  }
+  /**
+   * Dispose asynchronously: equivalent to `close()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
   /**
    * Drop a response with explicit wire semantics.
@@ -1495,7 +1488,7 @@ export class HttpSession {
     const target = await resolveH3ConnectAddress(url);
     const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
     try {
-      const conn = await withDeadline(
+      const conn = await raceTimeout(
         endpoint.connect({
           ...quic,
           address: target.address,
@@ -1611,7 +1604,7 @@ export class HttpSession {
         ? {}
         : {
             timeoutMs: timeouts.total,
-            timeoutReason: new Error(`HTTP request total timeout after ${timeouts.total}ms`),
+            timeoutReason: timeoutError(`HTTP request total timeout after ${timeouts.total}ms`),
           }),
     });
     let headersDeadline: ReturnType<typeof abortScope>;
@@ -1621,7 +1614,9 @@ export class HttpSession {
           ? {}
           : {
               timeoutMs: timeouts.headers,
-              timeoutReason: new Error(`HTTP response headers timeout after ${timeouts.headers}ms`),
+              timeoutReason: timeoutError(
+                `HTTP response headers timeout after ${timeouts.headers}ms`,
+              ),
             },
       );
     } catch (error) {
@@ -1935,6 +1930,13 @@ export class HttpSession {
       reason: options.reason,
     });
   }
+  /**
+   * Dispose asynchronously: equivalent to `close()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
 }
 /**
  * Reusable HTTP client that owns shared policy and logical sessions.
@@ -2179,5 +2181,12 @@ export class HttpClient {
     if (this.#closed) return;
     this.#closed = true;
     await this.closeIdleSessions();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `close()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 }

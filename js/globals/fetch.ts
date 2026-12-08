@@ -131,6 +131,7 @@ import { _getBlobBytes } from './blob.ts';
 import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
+import { timeoutError, withAbort, withDeadline } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
 // ---------------------------------------------------------------------------
 // Constants
@@ -910,26 +911,15 @@ function _raceAbort<T>(
   signal: MinimalAbortSignal | null | undefined,
   promise: Promise<T>,
 ): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  const activeSignal = signal;
-  return new Promise(function raceAbortExecutor(resolve, reject) {
-    function onAbort() {
-      reject(activeSignal.reason);
-    }
-    activeSignal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      function onFulfilled(v) {
-        activeSignal.removeEventListener('abort', onAbort);
-        resolve(v);
-      },
-      function onRejected(e) {
-        activeSignal.removeEventListener('abort', onAbort);
-        reject(e);
-      },
-    );
-  });
+  return signal ? withAbort(() => promise, signal) : promise;
 }
+/**
+ * Race a connection step against the signal and the connect deadline.
+ *
+ * Expiry rejects with a `TimeoutError` whose message is `HTTP connection
+ * timeout`; a value that arrives after either deadline or abort goes to
+ * `onLate` so a late socket is closed rather than leaked.
+ */
 function _raceConnectDeadline<T>(
   signal: MinimalAbortSignal | null | undefined,
   promise: Promise<T>,
@@ -937,23 +927,12 @@ function _raceConnectDeadline<T>(
   onLate?: (value: T) => void,
 ): Promise<T> {
   if (deadline === null) return _raceAbort(signal, promise);
-  const remaining = deadline - performance.now();
-  if (remaining <= 0) return Promise.reject(new Error('HTTP connection timeout'));
-  let timedOut = false;
-  let timer!: ReturnType<typeof setTimeout>;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      reject(new Error('HTTP connection timeout'));
-    }, remaining);
+  return withDeadline(() => promise, {
+    signal,
+    timeoutMs: Math.max(0, deadline - performance.now()),
+    timeoutReason: timeoutError('HTTP connection timeout'),
+    onLate,
   });
-  promise.then(
-    (value) => {
-      if (timedOut) onLate?.(value);
-    },
-    () => {},
-  );
-  return Promise.race([_raceAbort(signal, promise), timeout]).finally(() => clearTimeout(timer));
 }
 /**
  * Wrap a body async iterable with socket cleanup on completion or error.

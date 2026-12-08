@@ -7,6 +7,7 @@
 import { Event, EventTarget } from '../../../globals/eventtarget.ts';
 import { BytesReader, BytesWriter, Channel } from '../../stream.ts';
 import * as loop from '../../runtime/loop.ts';
+import { timeoutError } from 'internal:abort';
 import {
   lib as fileLib,
   cstr as fileCstr,
@@ -2004,7 +2005,7 @@ export class QuicConnection extends EventTarget {
     this.#handshakeTimer = this.#runtime.setTimer(timeoutMs, () => {
       this.#handshakeTimer = null;
       if (this.#closed || this.#state !== 'connecting') return;
-      this.#fail(new Error('QUIC handshake timed out'));
+      this.#fail(timeoutError('QUIC handshake timed out'));
     });
   }
   #makePreferredAddressParams(): PreferredAddressParams | null {
@@ -3232,7 +3233,7 @@ export class QuicConnection extends EventTarget {
       this.#stats.streamsIdleTimedOut++;
       this.#releaseStreamData(streamId);
       this.#extendMaxStreamsOnRemoteClose(streamId);
-      stream[quicStreamInternals.closeFromConnection](new Error('QUIC stream idle timeout'));
+      stream[quicStreamInternals.closeFromConnection](timeoutError('QUIC stream idle timeout'));
       this.#scheduleWriteDrain();
     }
   }

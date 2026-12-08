@@ -304,6 +304,13 @@ export class ManualMetricReader extends MetricReader {
     this.#batch = [];
     return out;
   }
+  /**
+   * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.shutdown();
+  }
 }
 /**
  * Wraps a `ManualMetricReader` in a cold signal that re-collects on an interval.
@@ -443,6 +450,13 @@ export class BatchSpanProcessor extends SpanProcessor {
   async shutdown(): Promise<void> {
     await this.forceFlush();
   }
+  /**
+   * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.shutdown();
+  }
 }
 /**
  * A log-record processor that applies attribute limits and exports in batches.
@@ -543,6 +557,13 @@ export class BatchLogRecordProcessor extends LogRecordProcessor {
   /** Flushes remaining logs; the exporter itself is not closed here. */
   async shutdown(): Promise<void> {
     await this.forceFlush();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.shutdown();
   }
 }
 /**
@@ -672,6 +693,13 @@ export class PeriodicMetricReader extends MetricReader {
       this.#timer = null;
     }
     await this.forceFlush();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.shutdown();
   }
 }
 /**
@@ -1103,6 +1131,13 @@ export class OtelSDK {
     this.#metricAggregates.clear();
     this.#metricDeltaAggregates.clear();
     this.#started = false;
+  }
+  /**
+   * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.shutdown();
   }
 }
 export {

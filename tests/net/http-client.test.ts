@@ -240,11 +240,15 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
     try {
       await t.rejects(
         () => client.request('/connect-timeout', { timeouts: { connect: 0 } }),
-        /connection timeout/,
+        (error: unknown) =>
+          (error as Error).name === 'TimeoutError' &&
+          /connection timeout/.test((error as Error).message),
       );
       await t.rejects(
         () => client.request('/headers-timeout', { timeouts: { headers: 20 } }),
-        /headers timeout/,
+        (error: unknown) =>
+          (error as Error).name === 'TimeoutError' &&
+          /headers timeout/.test((error as Error).message),
       );
       // Hold virtual time until each successful I/O step has completed, then
       // advance the deadline being tested without a 20ms wall-clock race.
@@ -254,7 +258,12 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
         const idle = await client.request('/body-timeout', { timeouts: { bodyIdle: 20 } });
         const iterator = idle.body![Symbol.asyncIterator]();
         t.equal(new TextDecoder().decode((await iterator.next()).value), 'first');
-        const idleRejected = t.rejects(() => iterator.next(), /body idle timeout/);
+        const idleRejected = t.rejects(
+          () => iterator.next(),
+          (error: unknown) =>
+            (error as Error).name === 'TimeoutError' &&
+            /body idle timeout/.test((error as Error).message),
+        );
         t.equal(clock.earliest(), 20, 'body idle deadline is armed for the next chunk');
         clock.advance();
         await idleRejected;

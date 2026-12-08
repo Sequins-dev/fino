@@ -968,4 +968,11 @@ export class PostgresPool {
       waiter.reject(new Error('postgres pool is closed'));
     this.#total = 0;
   }
+  /**
+   * Dispose asynchronously: equivalent to `close()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
 }

@@ -248,6 +248,13 @@ export class SeedServer {
     await this.#transport.close();
   }
   /**
+   * Dispose asynchronously: equivalent to `stop()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+  /**
    * Run one heartbeat timeout sweep for deterministic internal tests.
    *
    * Production uses the periodic timer started by `start()`. Tests call this

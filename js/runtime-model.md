@@ -61,6 +61,42 @@ observable contract: pending async work wakes the loop, readiness callbacks are
 rescheduled after backpressure or `EAGAIN`, and completed operations resume
 their waiting promises through the runtime loop.
 
+## Resource Lifetimes and Deadlines
+
+Anything that can be closed participates in explicit resource management.
+Clients, servers, sessions, sockets, ports, watchers, Realms, sandboxes, local
+models, and SDK components implement `Symbol.asyncDispose`, so `await using`
+releases them on every exit path, including a thrown error. Types whose close
+is synchronous also implement `Symbol.dispose` for plain `using`.
+
+Disposal runs each type's canonical verb and nothing more: `close()` for most
+resources, `terminate()` for Realms and AI sandboxes, `stop()` for cluster
+endpoints, terminal apps, and job runners, and `shutdown()` for OpenTelemetry
+components, whose name the OpenTelemetry specification fixes. The named verb
+remains available, and repeated disposal is harmless. Where the verb is
+fire-and-forget, so is disposal: disposing a `WebSocket` starts its close
+handshake, and disposing a `Realm` does not wait for the child to exit. The one
+deliberate difference is `WebTransport`, whose W3C `close()` returns nothing;
+its async disposal also waits for `closed` to settle.
+
+```ts no_run
+import { HttpClient } from 'fino:net/http/client';
+
+await using client = new HttpClient({ baseUrl: 'https://api.example.com' });
+const response = await client.request('/status', { timeouts: { total: 5_000 } });
+console.log(response.status);
+```
+
+Deadlines run on the Realm's timers, so a simulated Realm (`fino:sim`) expires
+them on virtual time without waiting. A runtime deadline that expires rejects
+with a `TimeoutError` `DOMException`, the same reason
+`AbortSignal.timeout()` uses; each subsystem keeps its own message, such as
+`HTTP connection timeout`. Domain errors keep their established shape: DNS
+reports a Node-style `ETIMEOUT` code and an AI sandbox's wall-clock limit a
+`SandboxDeniedError`. New duration options are named `timeoutMs` and take
+milliseconds; older `timeout` options keep working, and specification-defined
+names such as OpenTelemetry's `timeoutMillis` keep the spec's spelling.
+
 ## Byte Flow
 
 Fino's lower-level I/O APIs often represent streams as

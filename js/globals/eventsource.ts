@@ -499,6 +499,14 @@ export class EventSource extends EventTarget {
   [Symbol.dispose](): void {
     this.close();
   }
+  /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
   // ---------------------------------------------------------------------------
   // Internal: connection and reconnection loop
   // ---------------------------------------------------------------------------

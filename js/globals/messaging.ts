@@ -588,6 +588,14 @@ export class MessagePort extends EventTarget {
     this.close();
   }
   /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
+  /**
    * Message event handler property.
    *
    * Assigning a function registers it as a message listener and starts the

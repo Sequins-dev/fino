@@ -686,6 +686,19 @@ export class WebTransport {
     });
   }
   /**
+   * Dispose asynchronously: calls `close()` with the default close info, then
+   * waits for `closed` to settle. A transport that already failed disposes
+   * without rethrowing its failure, which `ready` and `closed` already
+   * reported. Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+    await this.closed.then(
+      () => {},
+      () => {},
+    );
+  }
+  /**
    * Snapshot session-level statistics.
    *
    * Prefers counters reported by the underlying QUIC connection; when a field

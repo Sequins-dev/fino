@@ -318,6 +318,17 @@ export class AgentSession {
     this.#closed = true;
     this.#active?.abort(reason);
   }
+  /**
+   * Dispose synchronously: equivalent to `close()`, so a session can be held
+   * with `using`. Repeated disposal is harmless.
+   */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+  /** Dispose asynchronously: equivalent to `close()`, for `await using`. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
 }
 /**
  * Reusable, concurrency-safe definition of an agent loop.

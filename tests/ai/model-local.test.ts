@@ -7,6 +7,7 @@ import {
   LocalModelUnsupportedError,
 } from 'fino:ai/model/local';
 import { local as topLevelLocal, hasLlamaCpp as topLevelHasLlamaCpp } from 'fino:ai/model';
+import type { LocalModel } from 'fino:ai/model';
 import { DiskFileSystem } from 'fino:file';
 import { join } from 'fino:file/path';
 type FakeBinding = {
@@ -92,11 +93,7 @@ describe('local llama.cpp model adapter', () => {
           `expected non-empty generated text, got ${JSON.stringify(result.text)}`,
         );
       } finally {
-        (
-          model as {
-            close?: () => void;
-          }
-        ).close?.();
+        model.close();
       }
     },
   );
@@ -137,6 +134,29 @@ describe('local llama.cpp model adapter', () => {
     t.equal(result.stopReason, 'end_turn');
     t.equal(binding.generated.length, 1);
     t.ok(binding.generated[0].includes('User: Say hi.'));
+  });
+  it('disposes the llama.cpp context through close() exactly once', async (t) => {
+    const binding = fakeBinding('scoped');
+    let model: LocalModel;
+    {
+      await using held = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+      model = held;
+      t.deepEqual(binding.closed, [], 'context stays open inside the scope');
+    }
+    t.deepEqual(binding.closed, [1], 'await using closes the context');
+    await model[Symbol.asyncDispose]();
+    model[Symbol.dispose]();
+    model.close();
+    t.deepEqual(binding.closed, [1], 'repeated disposal is harmless');
+    await t.rejects(
+      () => model.generate({ messages: [{ role: 'user', content: 'late' }] }),
+      /is closed/,
+    );
+    const syncBinding = fakeBinding('sync');
+    {
+      using _scoped = await local({ model: '/tmp/model.gguf', bindings: syncBinding as never });
+    }
+    t.deepEqual(syncBinding.closed, [1], 'using closes the context synchronously');
   });
   it('streams generated output through the ModelStream interface', async (t) => {
     const model = await local({

@@ -2844,4 +2844,14 @@ export class Realm<F extends RealmFn = RealmFn> {
   [Symbol.dispose](): void {
     this.terminate();
   }
+  /**
+   * Dispose asynchronously: equivalent to `terminate()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   * Like `terminate()`, it does not wait for the child to exit; await `run()`
+   * first when the exit itself matters.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
 }

@@ -1004,11 +1004,12 @@ export interface ProviderOptions {
   pricing?: Pricing;
 }
 /**
- * Option and source types for the local llama.cpp adapter, re-exported so
+ * Model, option, and source types for the local llama.cpp adapter, re-exported so
  * `local()` and `localProvider()` callers can type their configuration without
  * importing internal modules.
  */
 export type {
+  LocalModel,
   LocalModelOptions,
   LocalProviderOptions,
   LocalModelSource,
@@ -1306,8 +1307,9 @@ export const LocalModelUnsupportedError = SharedLocalModelUnsupportedError;
  * The model source can be a local GGUF path or an explicit Hugging Face GGUF
  * file. Construction is async because Hugging Face sources may need to be
  * downloaded into the local cache before llama.cpp opens them. Throws
- * `LocalModelLibraryError` when no usable `libllama` can be loaded. Close
- * long-lived models with `model.close?.()` to release the llama.cpp handle.
+ * `LocalModelLibraryError` when no usable `libllama` can be loaded. The
+ * returned `LocalModel` owns the llama.cpp handle: release it with
+ * `model.close()` or hold the model with `await using`.
  *
  * ```ts no_run
  * import { local } from 'fino:ai/model';

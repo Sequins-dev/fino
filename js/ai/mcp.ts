@@ -2078,6 +2078,13 @@ export class MCPClient {
   async close(): Promise<void> {
     await this.#peer.close();
   }
+  /**
+   * Dispose asynchronously: equivalent to `close()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
 }
 /**
  * Create an `MCPClient`.

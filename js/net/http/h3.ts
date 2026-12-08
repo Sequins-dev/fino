@@ -164,6 +164,8 @@ export interface H3Server {
   readonly hostname: string;
   /** Stop accepting connections and gracefully drain active HTTP/3 requests. */
   close(): Promise<void>;
+  /** Equivalent to `close()`, for `await using`. Repeated disposal is harmless. */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 /** Controls available while an HTTP/3 request handler is producing a response. */
 export type H3ServerContext = InternalH3ServerContext;
@@ -308,7 +310,7 @@ export async function serve(
         });
       runs.add(run);
     });
-    return {
+    const server: H3Server = {
       get port() {
         return listener.address.port;
       },
@@ -328,7 +330,11 @@ export async function serve(
         })();
         return closePromise;
       },
+      [Symbol.asyncDispose]() {
+        return server.close();
+      },
     };
+    return server;
   } catch (e) {
     await endpoint.close();
     throw e;

@@ -166,6 +166,14 @@ export abstract class BaseTransportPort extends EventTarget {
     this.close();
   }
   /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
+  /**
    * Observe this endpoint's ordered frame stream at the serialized boundary.
    *
    * Filters receive metadata before serialized data is copied. Each matching

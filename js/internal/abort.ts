@@ -1,6 +1,14 @@
 /**
  * internal:abort — disposable cancellation subscriptions, waits, and deadlines.
  *
+ * This is the one place runtime code turns signals and timeouts into waits:
+ * `onAbort()` subscribes, `withAbort()` races an operation against a signal,
+ * `abortScope()` owns a linked signal with an optional deadline, and
+ * `withDeadline()` composes the two. Expiry defaults to `timeoutError()`, a
+ * `TimeoutError` DOMException, and timers come from the Realm (`setTimeout`),
+ * so a simulated Realm drives them on virtual time. Use `sleep()` from
+ * `fino:retry` for an abortable delay.
+ *
  * These Realm-local mechanisms retain AbortSignal's reason and compose with
  * caller-owned resource policy. Rejecting a wait does not stop its operation;
  * callers must cancel or close underlying work themselves. Disposal removes
@@ -88,9 +96,9 @@ export function withAbort<T>(
 /** Deadline configuration. The default scheduler uses Realm-owned timers. */
 export interface AbortScopeOptions {
   /** Parent signal whose cancellation is forwarded with its exact reason. */
-  signal?: AbortSource | null;
+  signal?: AbortSource | null | undefined;
   /** Optional finite non-negative delay in milliseconds. */
-  timeoutMs?: number;
+  timeoutMs?: number | undefined;
   /** Reason for expiry; defaults to a TimeoutError DOMException. */
   timeoutReason?: unknown;
   /** Schedule an asynchronous callback and return its idempotent cancellation. */
@@ -143,9 +151,7 @@ export function abortScope(options: AbortScopeOptions = {}): AbortScope {
       timer = schedule(
         () =>
           controller.abort(
-            options.timeoutReason === undefined
-              ? new DOMException('The operation timed out.', 'TimeoutError')
-              : options.timeoutReason,
+            options.timeoutReason === undefined ? timeoutError() : options.timeoutReason,
           ),
         delay,
       );
@@ -156,4 +162,59 @@ export function abortScope(options: AbortScopeOptions = {}): AbortScope {
     }
   }
   return { signal: controller.signal, abort: (reason) => controller.abort(reason), dispose };
+}
+
+/**
+ * Create the runtime's standard expiry reason: a `TimeoutError` DOMException.
+ *
+ * It is an `Error` whose `name` is `'TimeoutError'`, matching
+ * `AbortSignal.timeout()` and `abortScope()` defaults. Pass `message` to keep a
+ * subsystem's established wording.
+ */
+export function timeoutError(message = 'The operation timed out.'): DOMException {
+  return new DOMException(message, 'TimeoutError');
+}
+
+/** Options for `withDeadline()`. */
+export interface DeadlineOptions<T> extends AbortScopeOptions {
+  /**
+   * Receive a value fulfilled after the deadline or parent cancellation won,
+   * so the caller can release a resource (such as a socket) nobody awaits.
+   */
+  onLate?: ((value: T) => void) | undefined;
+}
+
+/**
+ * Run `operation` under an owned `abortScope()` and wait for it, the parent
+ * signal, or the deadline, whichever settles first.
+ *
+ * `operation` receives the scope's signal so it can cancel actively or attach
+ * expiry side effects with `onAbort()`; it is not started when the parent is
+ * already aborted. Expiry rejects with `timeoutReason`, defaulting to
+ * `timeoutError()`. The scope's timer and parent subscription are released on
+ * every settlement path. Invalid `timeoutMs` rejects with `RangeError`.
+ */
+export function withDeadline<T>(
+  operation: (signal: AbortSignal) => T | PromiseLike<T>,
+  options: DeadlineOptions<T> = {},
+): Promise<T> {
+  let scope: AbortScope;
+  try {
+    scope = abortScope(options);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  const onLate = options.onLate;
+  return withAbort(() => {
+    const result = operation(scope.signal);
+    if (onLate !== undefined) {
+      Promise.resolve(result).then(
+        (value) => {
+          if (scope.signal.aborted) onLate(value);
+        },
+        () => {},
+      );
+    }
+    return result;
+  }, scope.signal).finally(scope.dispose);
 }

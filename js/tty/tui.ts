@@ -148,6 +148,10 @@ export interface TuiApp {
   update(element: VNode): void;
   /** Stop rendering and restore terminal screen, cursor, mouse, and raw-mode state. */
   stop(): void;
+  /** Equivalent to `stop()`, for `using`. Repeated disposal is harmless. */
+  [Symbol.dispose](): void;
+  /** Equivalent to `stop()`, for `await using`. Repeated disposal is harmless. */
+  [Symbol.asyncDispose](): Promise<void>;
   /** Raw input reader when input was enabled. */
   input?: TuiInput;
   /** The most recently painted frame. */
@@ -492,6 +496,17 @@ export class TuiInput {
     this.#restoreRaw?.();
     this.#restoreRaw = null;
   }
+  /**
+   * Dispose synchronously: equivalent to `close()`, so a reader can be held
+   * with `using`. Repeated disposal is harmless.
+   */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+  /** Dispose asynchronously: equivalent to `close()`, for `await using`. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
 }
 /**
  * Create a raw terminal input reader for TUI applications.
@@ -737,6 +752,12 @@ export function render(element: VNode | (() => VNode), options: RenderOptions = 
         root = null;
         restoreTerminal();
       }
+    },
+    [Symbol.dispose](): void {
+      this.stop();
+    },
+    async [Symbol.asyncDispose](): Promise<void> {
+      this.stop();
     },
   };
   if (input) {

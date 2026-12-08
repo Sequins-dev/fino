@@ -1,5 +1,18 @@
 import { describe, it } from 'fino:test/test';
+import * as loop from 'internal:runtime/loop';
+import { VirtualTimerQueue } from 'internal:runtime/virtual-timers';
 const helpers = await import('../../js/internal/abort.ts');
+
+/** Run `body` with Realm timers on a virtual clock that only `advance()` moves. */
+async function onVirtualTime(body: (clock: VirtualTimerQueue) => Promise<void>): Promise<void> {
+  const clock = new VirtualTimerQueue(0);
+  loop._setVirtualTimerQueue(clock, () => true);
+  try {
+    await body(clock);
+  } finally {
+    loop._setVirtualTimerQueue(null);
+  }
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -189,5 +202,132 @@ describe('internal cancellation helpers', () => {
     t.equal(inherited.signal.reason, 'parent');
     t.equal(timers, 0, 'pre-aborted parents do not start a timer');
     t.throws(() => helpers.abortScope({ timeoutMs: -1 }), RangeError);
+  });
+
+  it('timeoutError is a TimeoutError DOMException that keeps the message', (t) => {
+    const fallback = helpers.timeoutError();
+    t.ok(fallback instanceof Error);
+    t.ok(fallback instanceof DOMException);
+    t.equal(fallback.name, 'TimeoutError');
+    t.equal(fallback.message, 'The operation timed out.');
+    t.equal(helpers.timeoutError('dns: slow').message, 'dns: slow');
+  });
+
+  it('withDeadline expires on the Realm timer with the standard TimeoutError', async (t) => {
+    await onVirtualTime(async (clock) => {
+      const work = deferred<number>();
+      let seen: AbortSignal | undefined;
+      const result = helpers.withDeadline(
+        (signal) => {
+          seen = signal;
+          return work.promise;
+        },
+        { timeoutMs: 60_000 },
+      );
+      const check = t.rejects(
+        () => result,
+        (error: unknown) => {
+          t.equal((error as Error).name, 'TimeoutError');
+          return true;
+        },
+      );
+      t.equal(clock.earliest(), 60_000, 'deadline is armed on the virtual clock');
+      clock.advance();
+      await check;
+      t.equal(seen?.aborted, true, 'the operation observes expiry through its signal');
+      t.equal(clock.earliest(), null, 'no timer remains after expiry');
+      work.resolve(1);
+    });
+  });
+
+  it('withDeadline settles first with the operation and releases its timer and parent', async (t) => {
+    await onVirtualTime(async (clock) => {
+      const tracked = trackedSignal();
+      const value = await helpers.withDeadline(async () => 7, {
+        signal: tracked.signal,
+        timeoutMs: 1_000,
+      });
+      t.equal(value, 7);
+      t.equal(tracked.listeners(), 0, 'parent subscription removed');
+      t.equal(clock.earliest(), null, 'deadline timer cancelled');
+      await t.rejects(
+        () =>
+          helpers.withDeadline(
+            async () => {
+              throw new Error('boom');
+            },
+            { timeoutMs: 1_000 },
+          ),
+        /boom/,
+      );
+      t.equal(clock.earliest(), null, 'timer cancelled after rejection');
+    });
+  });
+
+  it('withDeadline forwards parent cancellation and custom expiry reasons', async (t) => {
+    await onVirtualTime(async (clock) => {
+      const tracked = trackedSignal();
+      const parentReason = new Error('parent gone');
+      const cancelled = helpers.withDeadline(() => new Promise<never>(() => {}), {
+        signal: tracked.signal,
+        timeoutMs: 1_000,
+      });
+      tracked.controller.abort(parentReason);
+      t.equal(await cancelled.catch((error) => error), parentReason, 'exact parent reason');
+      t.equal(clock.earliest(), null);
+
+      const reason = new Error('domain timeout');
+      const expired = helpers.withDeadline(() => new Promise<never>(() => {}), {
+        timeoutMs: 5,
+        timeoutReason: reason,
+      });
+      clock.advance();
+      t.equal(await expired.catch((error) => error), reason, 'custom expiry reason');
+
+      let started = 0;
+      const pre = new AbortController();
+      pre.abort('early');
+      await t.rejects(
+        () =>
+          helpers.withDeadline(
+            () => {
+              started++;
+              return 1;
+            },
+            { signal: pre.signal, timeoutMs: 5 },
+          ),
+        (error: unknown) => error === 'early',
+      );
+      t.equal(started, 0, 'pre-aborted parents do not start the operation');
+      await t.rejects(() => helpers.withDeadline(() => 1, { timeoutMs: Number.NaN }), RangeError);
+    });
+  });
+
+  it('withDeadline hands values that lose the race to onLate', async (t) => {
+    await onVirtualTime(async (clock) => {
+      const work = deferred<string>();
+      const late: string[] = [];
+      const result = helpers.withDeadline(() => work.promise, {
+        timeoutMs: 10,
+        onLate: (value) => late.push(value),
+      });
+      clock.advance();
+      await t.rejects(() => result, /timed out/);
+      work.resolve('socket');
+      await Promise.resolve();
+      await Promise.resolve();
+      t.deepEqual(late, ['socket'], 'late value is released');
+
+      const onTime: string[] = [];
+      t.equal(
+        await helpers.withDeadline(async () => 'ok', {
+          timeoutMs: 10,
+          onLate: (v) => onTime.push(v),
+        }),
+        'ok',
+      );
+      await Promise.resolve();
+      t.deepEqual(onTime, [], 'a value that wins is not reported late');
+    });
   });
 });
