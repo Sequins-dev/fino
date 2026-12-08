@@ -182,3 +182,77 @@ export function formatDiagnostics(diagnostics: ToolDiagnostic[]): string {
   }
   return lines.join('\n');
 }
+/**
+ * Error thrown by a tooling run that completed but found problems.
+ *
+ * The message is the one-line summary the CLI prints; `diagnostics` holds the
+ * structured per-location problems (parse errors, lint findings) and `files`
+ * lists whole files implicated without a location, such as files that
+ * `fino fmt --check` would reformat. JSON-mode commands catch it to report
+ * `ok: false` with the detail instead of losing it to a plain error line.
+ *
+ * ```ts no_run
+ * import { ToolFailure } from 'internal:tooling/report';
+ *
+ * try {
+ *   await runLint({ files: [], fix: false });
+ * } catch (err) {
+ *   if (err instanceof ToolFailure) console.log(err.diagnostics.length);
+ * }
+ * ```
+ *
+ * @internal
+ */
+export class ToolFailure extends Error {
+  /** Structured diagnostics found by the run. */
+  readonly diagnostics: ToolDiagnostic[];
+  /** Files implicated as a whole, without a source location. */
+  readonly files: string[];
+  constructor(message: string, diagnostics: ToolDiagnostic[] = [], files: string[] = []) {
+    super(message);
+    this.name = 'ToolFailure';
+    this.diagnostics = diagnostics;
+    this.files = files;
+  }
+}
+/**
+ * Fields a JSON-mode tooling command reports for a failed run.
+ *
+ * A {@link ToolFailure} contributes its diagnostics and implicated files; any
+ * other error (for example an input discovery failure) reports its message
+ * with no diagnostics, so JSON consumers always receive the same shape.
+ * Diagnostics become plain JSON records that omit unknown location fields.
+ *
+ * ```ts no_run
+ * import { toolFailureFields } from 'internal:tooling/report';
+ *
+ * const { message, diagnostics } = toolFailureFields(new Error('fino lint: no such file'));
+ * ```
+ *
+ * @internal
+ */
+export function toolFailureFields(error: unknown): {
+  message: string;
+  diagnostics: Record<string, string | number>[];
+  files: string[];
+} {
+  if (error instanceof ToolFailure)
+    return {
+      message: error.message,
+      diagnostics: error.diagnostics.map(diagnosticRecord),
+      files: error.files,
+    };
+  return {
+    message: error instanceof Error ? error.message : String(error),
+    diagnostics: [],
+    files: [],
+  };
+}
+/** Copy a diagnostic into a plain JSON record, dropping absent fields. */
+function diagnosticRecord(diagnostic: ToolDiagnostic): Record<string, string | number> {
+  const record: Record<string, string | number> = {};
+  for (const [key, value] of Object.entries(diagnostic)) {
+    if (typeof value === 'string' || typeof value === 'number') record[key] = value;
+  }
+  return record;
+}

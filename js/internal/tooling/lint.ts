@@ -32,7 +32,7 @@
  */
 import { lint as lintSource } from '../../format/typescript.ts';
 import { discoverSourceFiles, readSourceFile, writeSourceFile } from './files.ts';
-import { formatDiagnostics, type ToolDiagnostic } from './report.ts';
+import { formatDiagnostics, ToolFailure, type ToolDiagnostic } from './report.ts';
 /**
  * Inputs that control a single `runLint` invocation.
  *
@@ -130,7 +130,7 @@ export async function runLint(options: RunLintOptions): Promise<string> {
     const suffix = options.fix
       ? `fixed ${fixed} file${fixed === 1 ? '' : 's'}, ${diagnostics.length} remaining`
       : `${diagnostics.length} diagnostic${diagnostics.length === 1 ? '' : 's'}`;
-    throw new Error(`fino lint: ${suffix}`);
+    throw new ToolFailure(`fino lint: ${suffix}`, diagnostics);
   }
   if (options.fix) return `fino lint: fixed ${fixed} file${fixed === 1 ? '' : 's'}, 0 remaining`;
   return files.length === 0

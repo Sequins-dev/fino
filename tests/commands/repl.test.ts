@@ -1,6 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { Realm } from 'fino:realm';
 import { Process, env, execPath } from 'fino:process';
+import { openPty, type PtyHandle } from 'fino:test/pty';
 const encodeUtf8 = (value: string): Uint8Array => new TextEncoder().encode(value);
 const decodeUtf8 = (value: ArrayBuffer | ArrayBufferView): string =>
   new TextDecoder().decode(value);
@@ -16,7 +17,7 @@ async function readAll(reader: AsyncIterable<Uint8Array>): Promise<string> {
   }
   return decodeUtf8(merged);
 }
-async function runRepl(input: string): Promise<{
+async function runRepl(input: string | Uint8Array): Promise<{
   stdout: string;
   stderr: string;
   result: Awaited<ReturnType<Process['wait']>>;
@@ -26,7 +27,7 @@ async function runRepl(input: string): Promise<{
     if (value !== undefined) childEnv[key] = value;
   }
   const proc = new Process(execPath, ['repl'], { env: childEnv });
-  await proc.stdin.write(encodeUtf8(input));
+  await proc.stdin.write(typeof input === 'string' ? encodeUtf8(input) : input);
   proc.stdin.close();
   const [stdout, stderr, result] = await Promise.all([
     readAll(proc.stdout),
@@ -213,5 +214,82 @@ describe('REPL CLI', () => {
     t.equal(ctrlD.stderr, '', 'Ctrl-D does not write stderr');
     t.equal(ctrlC.result.code, 0, 'Ctrl-C exits successfully');
     t.equal(ctrlC.stderr, '', 'Ctrl-C does not write stderr');
+  });
+});
+
+// The pty child competes with other suite processes for startup time.
+const PTY_STARTUP = { timeout: 30_000 };
+const screen = (pty: PtyHandle): string => pty.term.text().join('\n');
+async function withPtyRepl(run: (pty: PtyHandle) => Promise<void>): Promise<void> {
+  const pty = await openPty(execPath, ['repl'], {
+    cols: 80,
+    rows: 24,
+    env: { PATH: env.PATH ?? '/usr/bin:/bin', ...(env.HOME ? { HOME: env.HOME } : {}) },
+  });
+  try {
+    await pty.waitFor((term) => term.text().some((line) => line.trimEnd() === '>'), PTY_STARTUP);
+    await run(pty);
+  } finally {
+    await pty.close();
+  }
+}
+describe('REPL terminal input', () => {
+  it('decodes UTF-8 input split across terminal reads', async (t) => {
+    await withPtyRepl(async (pty) => {
+      await pty.send('"é');
+      // Split the four-byte emoji and three-byte CJK character mid-sequence.
+      await pty.send(new Uint8Array([0xf0, 0x9f]));
+      await pty.send(new Uint8Array([0x98, 0x80, 0xe4]));
+      await pty.send(new Uint8Array([0xb8, 0xad]));
+      await pty.send('".length + ":" + "é😀中"');
+      await pty.sendKey('enter');
+      await pty.waitFor((term) => term.text().some((line) => line.startsWith('4:é😀中')));
+      t.ok(screen(pty).includes('> "é😀中".length'), 'the input line echoes decoded characters');
+      t.notOk(screen(pty).includes('Ã'), 'input bytes are not widened to Latin-1');
+      await pty.send('.exit');
+      await pty.sendKey('enter');
+      t.equal(await pty.waitExit(PTY_STARTUP), 0, 'the REPL exits cleanly');
+    });
+  });
+  it('edits around non-BMP characters as whole code points', async (t) => {
+    await withPtyRepl(async (pty) => {
+      await pty.send('"a😀b😀c"');
+      await pty.sendKey('left');
+      await pty.sendKey('left');
+      await pty.sendKey('backspace');
+      await pty.sendKey('left');
+      await pty.sendKey('left');
+      await pty.send('\x1B[3~');
+      await pty.send('X');
+      await pty.sendKey('enter');
+      await pty.waitFor((term) => term.text().some((line) => line === 'aXbc'));
+      t.notOk(screen(pty).includes('\uFFFD'), 'no surrogate half is left behind');
+    });
+  });
+});
+describe('REPL CLI UTF-8 input', () => {
+  it('replaces malformed UTF-8 without swallowing the following key', async (t) => {
+    // A truncated two-byte lead (0xC3) followed by Enter, then a stray
+    // continuation byte (0xA9) inside a string literal.
+    const bytes = new Uint8Array([
+      ...encodeUtf8('"a'),
+      0xc3,
+      ...encodeUtf8('"\n"'),
+      0xa9,
+      ...encodeUtf8('b".length\n.exit\n'),
+    ]);
+    const { stdout, stderr, result } = await runRepl(bytes);
+    t.equal(result.code, 0, 'malformed input does not end the session');
+    t.equal(stderr, '', 'malformed input does not write stderr');
+    t.ok(
+      stdout.includes('> a\uFFFD\n'),
+      'a truncated sequence decodes to U+FFFD and Enter still submits',
+    );
+    t.ok(stdout.includes('> 2\n'), 'a stray continuation byte decodes to one U+FFFD');
+  });
+  it('decodes multi-byte characters from piped input', async (t) => {
+    const { stdout, result } = await runRepl('"é😀中"\n.exit\n');
+    t.equal(result.code, 0, 'UTF-8 repl exits successfully');
+    t.ok(stdout.includes('> é😀中\n'), 'multi-byte characters round-trip through the REPL');
   });
 });
