@@ -94,6 +94,7 @@ for (const timeline of syncs) {
         queues: 1,
         pending: 0,
         compiling: 0,
+        recordings: 0,
       });
     });
 
@@ -168,7 +169,15 @@ for (const timeline of syncs) {
       queue.close();
       t.deepEqual(
         device.usage(),
-        { buffers: 2, bufferBytes: 2 * size, pipelines: 0, queues: 1, pending: 1, compiling: 0 },
+        {
+          buffers: 2,
+          bufferBytes: 2 * size,
+          pipelines: 0,
+          queues: 1,
+          pending: 1,
+          compiling: 0,
+          recordings: 0,
+        },
         'nothing is released while the copy is pending',
       );
       t.throws(() => queue.submit([]), /closed/);
@@ -180,6 +189,7 @@ for (const timeline of syncs) {
         queues: 0,
         pending: 0,
         compiling: 0,
+        recordings: 0,
       });
     });
 
@@ -218,6 +228,7 @@ for (const timeline of syncs) {
         queues: 0,
         pending: 0,
         compiling: 0,
+        recordings: 0,
       });
       await device.dispose();
     });
@@ -236,6 +247,7 @@ for (const timeline of syncs) {
         queues: 0,
         pending: 0,
         compiling: 0,
+        recordings: 0,
       });
     });
   });

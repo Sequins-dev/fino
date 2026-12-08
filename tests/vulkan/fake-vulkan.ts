@@ -105,6 +105,42 @@ export interface FakeOptions {
   maxWaitNs?: bigint;
   /** Limits to report instead of the defaults. */
   limits?: Partial<FakeLimits>;
+  /** Optional features the device supports; all by default. */
+  features?: Partial<Record<FakeFeature, boolean>>;
+  /** Device extensions to list; none by default. */
+  extensions?: readonly string[];
+  /** Float widths whose NaN, infinities, and signed zeros a module may preserve; both by default. */
+  infNanPreserve?: { f16: boolean; f32: boolean };
+  /**
+   * The driver to report: its `VkDriverId`, name, and `driverVersion`. An
+   * unnamed driver (id 0) by default.
+   */
+  driver?: { id: number; name: string; version: number };
+}
+
+/** The optional features the stand-in can report and have enabled. */
+export type FakeFeature =
+  | 'shaderInt8'
+  | 'storageBuffer8BitAccess'
+  | 'shaderFloat16'
+  | 'shaderInt16'
+  | 'storageBuffer16BitAccess';
+
+/** Where each feature lives: the structure type that holds it, and its offset there. */
+const FEATURE_FIELDS: readonly (readonly [FakeFeature, number, number])[] = [
+  ['shaderInt8', StructureType.PhysicalDeviceShaderFloat16Int8Features, 20],
+  ['shaderFloat16', StructureType.PhysicalDeviceShaderFloat16Int8Features, 16],
+  ['storageBuffer8BitAccess', StructureType.PhysicalDevice8BitStorageFeatures, 16],
+  ['storageBuffer16BitAccess', StructureType.PhysicalDevice16BitStorageFeatures, 16],
+  // shaderInt16 is the 42nd boolean of VkPhysicalDeviceFeatures, at offset 16.
+  ['shaderInt16', StructureType.PhysicalDeviceFeatures2, 16 + 41 * 4],
+];
+
+/** Each structure in the `pNext` chain starting at `next`, as its type and address. */
+function* chainOf(next: bigint): Generator<{ type: number; address: bigint }> {
+  for (let at = next; at !== 0n; at = Pointer.readU64(handle(at), 8)) {
+    yield { type: Pointer.readU32(handle(at), 0), address: at };
+  }
 }
 
 interface Copy {
@@ -133,6 +169,10 @@ interface Dispatch {
 
 interface CommandBuffer {
   pool: bigint;
+  /** `VkCommandBufferUsageFlags` it was begun with. */
+  flags: number;
+  /** How many times it has been submitted. */
+  submitted: number;
   ops: (Copy | Dispatch)[];
   barriers: number;
   bound: { pipeline: bigint; set: bigint; params: Uint8Array };
@@ -187,6 +227,16 @@ function memory(address: bigint, length: number): Uint8Array {
   return Pointer.copyFrom(handle(address), length);
 }
 
+/** The NUL-terminated string at a raw address. */
+function cString(address: bigint): string {
+  const bytes: number[] = [];
+  for (let at = 0; ; at++) {
+    const byte = Pointer.readU8(handle(address), at);
+    if (byte === 0) return new TextDecoder().decode(Uint8Array.from(bytes));
+    bytes.push(byte);
+  }
+}
+
 function u64At(address: bigint, index = 0): bigint {
   return Pointer.readU64(handle(address), index * 8);
 }
@@ -206,6 +256,10 @@ export class FakeVulkan {
   lost = false;
   /** Whether the timeline feature was enabled at device creation. */
   timelineEnabled = false;
+  /** Optional features enabled at device creation. */
+  readonly enabledFeatures = new Set<FakeFeature>();
+  /** Extensions enabled at device creation. */
+  readonly enabledExtensions: string[] = [];
   /** Hold submissions until `complete()`. */
   hold = false;
   /** Hold compiles until `finishCompiles()`. */
@@ -220,7 +274,14 @@ export class FakeVulkan {
    */
   waitError: Error | null = null;
 
-  #options: Required<Omit<FakeOptions, 'fail' | 'limits'>> & { limits: FakeLimits };
+  #options: Required<
+    Omit<FakeOptions, 'fail' | 'limits' | 'features' | 'infNanPreserve' | 'driver'>
+  > & {
+    driver: { id: number; name: string; version: number };
+    infNanPreserve: { f16: boolean; f32: boolean };
+    limits: FakeLimits;
+    features: Record<FakeFeature, boolean>;
+  };
   #next = 1n;
   #buffers = new Map<bigint, { size: number; memory: bigint }>();
   #memory = new Map<bigint, { bytes: Uint8Array; host: boolean }>();
@@ -251,6 +312,17 @@ export class FakeVulkan {
       ],
       maxWaitNs: options.maxWaitNs ?? 1_000_000_000n,
       limits: { ...DEFAULT_LIMITS, ...options.limits },
+      features: {
+        shaderInt8: true,
+        storageBuffer8BitAccess: true,
+        shaderFloat16: true,
+        shaderInt16: true,
+        storageBuffer16BitAccess: true,
+        ...options.features,
+      },
+      extensions: options.extensions ?? [],
+      infNanPreserve: options.infNanPreserve ?? { f16: true, f32: true },
+      driver: options.driver ?? { id: 0, name: '', version: 0 },
     };
     this.fail = { ...options.fail };
     this.library = { symbols: this.#symbols() as VulkanLibrary['symbols'] };
@@ -487,6 +559,7 @@ export class FakeVulkan {
         'vkGetPhysicalDeviceProperties',
         (_pd: unknown, out: Uint8Array) => {
           writeU32(out, options.apiVersion, 0);
+          writeU32(out, options.driver.version, 4);
           writeU32(out, 0x1234, 8);
           writeU32(out, 2, 16);
           out.set(new TextEncoder().encode('stand-in'), 20);
@@ -537,20 +610,46 @@ export class FakeVulkan {
       vkGetPhysicalDeviceFeatures2: log(
         'vkGetPhysicalDeviceFeatures2',
         (_pd: unknown, out: Uint8Array) => {
-          const next = new DataView(out.buffer, out.byteOffset).getBigUint64(8, true);
-          if (
-            next &&
-            Pointer.readU32(handle(next), 0) ===
-              StructureType.PhysicalDeviceTimelineSemaphoreFeatures
-          ) {
-            Pointer.writeU32(handle(next), 16, options.timeline ? 1 : 0);
+          const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+          const shaderInt16 = FEATURE_FIELDS.find(([name]) => name === 'shaderInt16')![2];
+          view.setUint32(shaderInt16, options.features.shaderInt16 ? 1 : 0, true);
+          for (const { type, address } of chainOf(view.getBigUint64(8, true))) {
+            if (type === StructureType.PhysicalDeviceTimelineSemaphoreFeatures) {
+              Pointer.writeU32(handle(address), 16, options.timeline ? 1 : 0);
+            }
+            for (const [name, holder, offset] of FEATURE_FIELDS) {
+              if (holder === type) {
+                Pointer.writeU32(handle(address), offset, options.features[name] ? 1 : 0);
+              }
+            }
+          }
+        },
+      ),
+      vkGetPhysicalDeviceProperties2: log(
+        'vkGetPhysicalDeviceProperties2',
+        (_pd: unknown, out: Uint8Array) => {
+          const next = new DataView(out.buffer, out.byteOffset, out.byteLength).getBigUint64(
+            8,
+            true,
+          );
+          for (const { type, address } of chainOf(next)) {
+            if (type === StructureType.PhysicalDeviceDriverProperties) {
+              Pointer.writeU32(handle(address), 16, options.driver.id);
+              Pointer.copyTo(
+                handle(address + 20n),
+                new TextEncoder().encode(`${options.driver.name}\0`),
+              );
+            }
+            if (type !== StructureType.PhysicalDeviceFloatControlsProperties) continue;
+            Pointer.writeU32(handle(address), 24, options.infNanPreserve.f16 ? 1 : 0);
+            Pointer.writeU32(handle(address), 28, options.infNanPreserve.f32 ? 1 : 0);
           }
         },
       ),
       vkEnumerateDeviceExtensionProperties: log(
         'vkEnumerateDeviceExtensionProperties',
         (_pd: unknown, _layer: unknown, count: Uint8Array, out: Uint8Array | null) =>
-          names(count, out, []),
+          names(count, out, [...options.extensions]),
       ),
       vkCreateDevice: create('vkCreateDevice', (args) => {
         this.#devices++;
@@ -652,6 +751,8 @@ export class FakeVulkan {
           const pool = new DataView(info).getBigUint64(16, true);
           this.#commandBuffers.set(id, {
             pool,
+            flags: 0,
+            submitted: 0,
             ops: [],
             barriers: 0,
             bound: { pipeline: 0n, set: 0n, params: new Uint8Array(0) },
@@ -671,7 +772,11 @@ export class FakeVulkan {
           }
         },
       ),
-      vkBeginCommandBuffer: log('vkBeginCommandBuffer', () => this.#forced('vkBeginCommandBuffer')),
+      vkBeginCommandBuffer: log('vkBeginCommandBuffer', (cb: ArrayBuffer, info: ArrayBuffer) => {
+        const state = this.#commandBuffers.get(idOf(cb));
+        if (state) state.flags = new DataView(info).getUint32(16, true);
+        return this.#forced('vkBeginCommandBuffer');
+      }),
       vkEndCommandBuffer: log('vkEndCommandBuffer', () => this.#forced('vkEndCommandBuffer')),
       vkCmdCopyBuffer: log(
         'vkCmdCopyBuffer',
@@ -709,6 +814,20 @@ export class FakeVulkan {
             this.violations.push(
               'signalled a timeline value without the timeline feature and type',
             );
+          }
+          const state = this.#commandBuffers.get(commandBuffer);
+          if (state) {
+            // ONE_TIME_SUBMIT forbids a second submission; without SIMULTANEOUS_USE
+            // a buffer may not be submitted again while it is pending.
+            if (state.submitted > 0 && state.flags & 0x1) {
+              this.violations.push(
+                `vkQueueSubmit of one-time command buffer ${commandBuffer} again`,
+              );
+            }
+            if (this.#inFlight(commandBuffer) && !(state.flags & 0x4)) {
+              this.violations.push(`vkQueueSubmit of pending command buffer ${commandBuffer}`);
+            }
+            state.submitted++;
           }
           const objects = this.#usedBy(commandBuffer);
           this.#batches.push({ commandBuffer, semaphore, value, fence, objects });
@@ -1021,11 +1140,24 @@ export class FakeVulkan {
 
   /** Note whether device creation requested the timeline feature. */
   #noteDevice(info: ArrayBuffer): void {
-    const next = VkDeviceCreateInfo.u64(info, 'pNext');
-    this.timelineEnabled =
-      next !== 0n &&
-      Pointer.readU32(handle(next), 0) === StructureType.PhysicalDeviceTimelineSemaphoreFeatures &&
-      Pointer.readU32(handle(next), 16) === 1;
+    this.timelineEnabled = false;
+    this.enabledFeatures.clear();
+    for (const { type, address } of chainOf(VkDeviceCreateInfo.u64(info, 'pNext'))) {
+      if (type === StructureType.PhysicalDeviceTimelineSemaphoreFeatures) {
+        this.timelineEnabled = Pointer.readU32(handle(address), 16) === 1;
+      }
+      for (const [name, holder, offset] of FEATURE_FIELDS) {
+        if (holder !== type || Pointer.readU32(handle(address), offset) === 0) continue;
+        if (!this.#options.features[name]) this.violations.push(`enabled unsupported ${name}`);
+        this.enabledFeatures.add(name);
+      }
+    }
+    const count = VkDeviceCreateInfo.u32(info, 'enabledExtensionCount');
+    const list = VkDeviceCreateInfo.u64(info, 'ppEnabledExtensionNames');
+    this.enabledExtensions.length = 0;
+    for (let i = 0; i < count; i++) {
+      this.enabledExtensions.push(cString(u64At(list, i)));
+    }
   }
 
   /** Note a created semaphore and whether it is a timeline. */

@@ -353,6 +353,174 @@ export function driverConformance(name: string, make: () => GpuDriver | Promise<
     });
   });
 
+  describe(`${name}: capture and replay`, () => {
+    /** A recording of `y = -x` over two elements, read back. */
+    const negate = async () => {
+      const { driver, cache, queue } = await fresh();
+      const pipeline = await cache.pipeline(neg);
+      const x = driver.createBuffer(8);
+      const y = driver.createBuffer(8);
+      const recording = queue.capture([
+        kernelDispatch(neg, pipeline, { buffers: { [NEG_IN]: x, [NEG_OUT]: y }, ...negLaunch(2) }),
+        { kind: 'read', buffer: y, byteLength: 8 },
+      ]);
+      return { driver, cache, queue, pipeline, x, y, recording };
+    };
+
+    it('replays over whatever its buffers hold, and captures without running', async (t) => {
+      const { driver, queue, x, y, recording } = await negate();
+      await queue.submit([
+        { kind: 'write', buffer: x, data: f32([1, 2]) },
+        { kind: 'write', buffer: y, data: f32([9, 9]) },
+      ]);
+      const [unrun] = await queue.submit([{ kind: 'read', buffer: y, byteLength: 8 }]);
+      t.deepEqual(floats(unrun!), [9, 9], 'capturing ran nothing');
+      t.deepEqual(floats((await queue.replay(recording))[0]!), [-1, -2]);
+      await queue.submit([{ kind: 'write', buffer: x, data: f32([5, -6]) }]);
+      t.deepEqual(floats((await queue.replay(recording))[0]!), [-5, 6], 'the new values');
+      t.equal(driver.usage().recordings, 1);
+      recording.close();
+      recording.close();
+      t.ok(recording.closed);
+      t.equal(driver.usage().recordings, 0);
+      await driver.dispose();
+    });
+
+    it('snapshots written bytes at capture and writes them on every replay', async (t) => {
+      const { driver, cache, queue } = await fresh();
+      const pipeline = await cache.pipeline(neg);
+      const x = driver.createBuffer(8);
+      const data = f32([7, 8]);
+      const recording = queue.capture([
+        { kind: 'write', buffer: x, data },
+        kernelDispatch(neg, pipeline, { buffers: { [NEG_IN]: x, [NEG_OUT]: x }, ...negLaunch(2) }),
+        { kind: 'read', buffer: x, byteLength: 8 },
+        { kind: 'read', buffer: x, offset: 4, byteLength: 0 },
+      ]);
+      data.fill(0);
+      const first = await queue.replay(recording);
+      const second = await queue.replay(recording);
+      t.deepEqual(floats(first[0]!), [-7, -8]);
+      t.deepEqual(floats(second[0]!), [-7, -8], 'the write ran again before the kernel');
+      t.equal(first[1]!.byteLength, 0);
+      first[0]!.fill(1);
+      t.deepEqual(
+        floats((await queue.replay(recording))[0]!),
+        [-7, -8],
+        'results are fresh copies',
+      );
+      await driver.dispose();
+    });
+
+    it('orders replays with submissions, even while one is in flight', async (t) => {
+      const { driver, queue, x, recording } = await negate();
+      const order: string[] = [];
+      const track = <T>(name: string, work: Promise<T>) =>
+        work.then((value) => {
+          order.push(name);
+          return value;
+        });
+      const write = (values: number[]) =>
+        queue.submit([{ kind: 'write', buffer: x, data: f32(values) }]);
+      void track('w1', write([1, 1]));
+      const first = track('r1', queue.replay(recording));
+      void track('w2', write([2, 3]));
+      const second = track('r2', queue.replay(recording));
+      void track('w3', write([4, 5]));
+      const third = track('r3', queue.replay(recording));
+      const results = await Promise.all([first, second, third]);
+      t.deepEqual(
+        results.map((reads) => floats(reads[0]!)),
+        [
+          [-1, -1],
+          [-2, -3],
+          [-4, -5],
+        ],
+        'each replay saw the writes made before it, and no later one',
+      );
+      t.deepEqual(order, ['w1', 'r1', 'w2', 'r2', 'w3', 'r3']);
+      await driver.dispose();
+    });
+
+    it('refuses what it could not submit, and recordings it cannot run', async (t) => {
+      const { driver, cache, queue, pipeline, x, y, recording } = await negate();
+      const other = driver.createQueue();
+      const spare = driver.createBuffer(4);
+      spare.close();
+      t.throws(() => queue.capture([{ kind: 'read', buffer: spare, byteLength: 1 }]), /closed/);
+      t.throws(() => queue.capture([{ kind: 'read', buffer: x, byteLength: 9 }]), /lie outside/);
+      t.throws(() => queue.capture('nope' as never), /capture requires an array/);
+      t.throws(() => other.replay(recording), /another queue/);
+      t.throws(() => queue.replay({} as never), /not from this driver/);
+      t.equal(driver.usage().recordings, 1, 'no refused capture was kept');
+      const mine = await cache.pipeline(neg);
+      const z = driver.createBuffer(8);
+      const naming = queue.capture([
+        kernelDispatch(neg, mine, { buffers: { [NEG_IN]: z, [NEG_OUT]: y }, ...negLaunch(2) }),
+      ]);
+      z.close();
+      t.throws(() => queue.replay(naming), /names a buffer or pipeline that has been closed/);
+      recording.close();
+      t.throws(() => queue.replay(recording), /recording is closed/);
+      other.close();
+      t.throws(() => other.capture([]), /queue is closed/);
+      queue.close();
+      t.throws(() => queue.replay(naming), /queue is closed/);
+      t.equal(driver.usage().pending, 0, 'nothing refused was submitted');
+      naming.close();
+      pipeline.close();
+      await driver.dispose();
+    });
+
+    it('keeps its queue, buffers, and pipelines until it is closed', async (t) => {
+      const { driver, queue, pipeline, x, y, recording } = await negate();
+      const replaying = queue.replay(recording);
+      x.close();
+      y.close();
+      pipeline.close();
+      queue.close();
+      recording.close();
+      await replaying;
+      t.deepEqual(driver.usage(), {
+        buffers: 0,
+        bufferBytes: 0,
+        pipelines: 0,
+        queues: 0,
+        recordings: 0,
+        pending: 0,
+      });
+      const kept = await negate();
+      kept.x.close();
+      kept.pipeline.close();
+      kept.queue.close();
+      t.equal(kept.driver.usage().buffers, 2, 'a closed buffer it names is kept');
+      t.equal(kept.driver.usage().pipelines, 1, 'and a closed pipeline');
+      t.equal(kept.driver.usage().queues, 1, 'and its closed queue');
+      kept.recording.close();
+      t.deepEqual(
+        [kept.driver.usage().buffers, kept.driver.usage().pipelines, kept.driver.usage().queues],
+        [1, 0, 0],
+        'released with the recording, all but the open buffer',
+      );
+      await driver.dispose();
+      await kept.driver.dispose();
+    });
+
+    it('is released by dispose, after replays in flight', async (t) => {
+      const { driver, queue, x, recording } = await negate();
+      await queue.submit([{ kind: 'write', buffer: x, data: f32([3, 4]) }]);
+      const replaying = queue.replay(recording);
+      const disposing = driver.dispose();
+      t.throws(() => queue.replay(recording), /disposed/);
+      t.throws(() => queue.capture([]), /disposed/);
+      t.deepEqual(floats((await replaying)[0]!), [-3, -4], 'the replay in flight completed');
+      await disposing;
+      t.ok(recording.closed);
+      t.equal(driver.usage().recordings, 0);
+      t.equal(driver.usage().buffers, 0);
+    });
+  });
+
   describe(`${name}: lifetimes`, () => {
     it('keeps closed buffers and pipelines until submitted work settles', async (t) => {
       const { driver, cache, queue } = await fresh();
@@ -405,6 +573,7 @@ export function driverConformance(name: string, make: () => GpuDriver | Promise<
         bufferBytes: 24,
         pipelines: 1,
         queues: 1,
+        recordings: 0,
         pending: 1,
       });
       const disposing = driver.dispose();
@@ -421,6 +590,7 @@ export function driverConformance(name: string, make: () => GpuDriver | Promise<
         bufferBytes: 0,
         pipelines: 0,
         queues: 0,
+        recordings: 0,
         pending: 0,
       });
       t.ok(x.closed && pipeline.closed && queue.closed);

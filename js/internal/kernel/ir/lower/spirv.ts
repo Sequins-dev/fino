@@ -13,6 +13,16 @@
  * - Scalar parameters are one push-constant block, each field at a 4-byte offset.
  * - Workgroup size is baked with `OpExecutionMode LocalSize`.
  *
+ * Float arithmetic is exact unless `fastMath` is set: every `OpFAdd`,
+ * `OpFSub`, `OpFMul`, `OpFDiv`, `OpFRem`, and `OpFNegate` is decorated
+ * `NoContraction`, so a driver may not fuse `a * b + c` into one rounding.
+ * That is the guarantee the MSL lowering gets from `fp contract(off)`, and
+ * elementwise fusion depends on it to store what unfused kernels store.
+ * The entry point also declares `SignedZeroInfNanPreserve` for each float
+ * width it uses, through `SPV_KHR_float_controls`: without it a Vulkan
+ * driver may assume no operand is NaN or infinite, and MoltenVK compiles
+ * with Metal's fast math, which folds the `x != x` NaN test to false.
+ *
  * References: [SPIR-V specification](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html).
  * This lowering emits the Vulkan 1.1 shader environment; it does not execute kernels.
  *
@@ -55,6 +65,15 @@ export interface SpirvOptions {
 
   /** Emit debug names. Useful with `spirv-dis`, costs words. */
   names?: boolean;
+  /**
+   * Let the driver relax float semantics: contract `a * b + c` into one
+   * fused multiply-add, and assume no NaN, infinity, or signed zero. Off by
+   * default: every float operation is decorated `NoContraction` and the
+   * entry point preserves NaN, infinities, and signed zeros, which a Vulkan
+   * device supports where it reports `shaderSignedZeroInfNanPreserveFloat32`
+   * (and `Float16` for kernels using 16-bit floats).
+   */
+  fastMath?: boolean;
   /**
    * Target capabilities.
    *
@@ -136,6 +155,8 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
     throw new Error('kernel exceeds target parameter limit');
   const caps = options.caps ?? {};
   const m = new SpirvModule({ names: options.names });
+  /** Whether the module declares a 16-bit float, whose semantics need preserving too. */
+  let usesHalf = false;
   const env = new TypeEnv(ir);
 
   const u32 = m.typeInt(32, false);
@@ -151,6 +172,7 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
       case 'f32':
         return f32;
       case 'f16':
+        usesHalf = true;
         if (!caps.f16) {
           throw new Error(
             'kernel needs f16 but the target lacks 16-bit storage; lower with caps.f16 or specialize to f32',
@@ -231,6 +253,14 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
       ? { scalar: 'u32' as const, lanes: b.elem.lanes }
       : storageValType(b.elem);
     const elemType = valType(storage);
+    // Narrow types in a storage buffer need their own storage capability.
+    const width = intWidth(storage.scalar);
+    if (width === 16) m.capability(Capability.StorageBuffer16BitAccess);
+    if (width === 8) {
+      m.capability(Capability.StorageBuffer8BitAccess);
+      // Core from SPIR-V 1.5; these modules are 1.3.
+      m.extension('SPV_KHR_8bit_storage');
+    }
     const runtime = m.typeRuntimeArray(elemType);
     m.decorate(runtime, Decoration.ArrayStride, scalarBytes(storage.scalar) * storage.lanes);
     const block = m.typeStruct([runtime]);
@@ -302,6 +332,16 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
   }
 
   const fn = m.beginFunction(voidT, m.typeFunction(voidT));
+
+  /** Float operations a driver could contract with a neighbour, changing their rounding. */
+  const contractible = new Set<number>([Op.FAdd, Op.FSub, Op.FMul, Op.FDiv, Op.FRem, Op.FNegate]);
+  const exact = options.fastMath !== true;
+  /** Emit an arithmetic instruction, forbidding contraction unless fast math is on. */
+  function arith(opcode: number, resultType: Id, operands: readonly Id[]): Id {
+    const id = fn.emit(opcode, resultType, operands);
+    if (exact && contractible.has(opcode)) m.decorate(id, Decoration.NoContraction);
+    return id;
+  }
 
   /** Load a built-in, resolving `globalSize` to numGroups * workgroup size. */
   function readBuiltin(which: string, dim: 0 | 1 | 2): Id {
@@ -585,14 +625,14 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
           const product = fn.emit(Op.UMulExtended, pair, [left(), right()]);
           return fn.emit(Op.CompositeExtract, u32, [product, 1]);
         }
-        return fn.emit(binOpcode(e.op, aType.scalar), resultType, [left(), right()]);
+        return arith(binOpcode(e.op, aType.scalar), resultType, [left(), right()]);
       }
       case 'un': {
         const t = typeOf(e.a, env);
         const resultType = valType(t);
         if (e.op === 'neg') {
           const float = t.scalar === 'f32' || t.scalar === 'f16';
-          return fn.emit(float ? Op.FNegate : Op.SNegate, resultType, [expr(e.a)]);
+          return arith(float ? Op.FNegate : Op.SNegate, resultType, [expr(e.a)]);
         }
         if (e.op === 'abs') {
           const float = t.scalar === 'f32' || t.scalar === 'f16';
@@ -805,7 +845,7 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
       () => {
         const old = fn.emit(Op.AtomicLoad, u32, [asU32, scope, semantics]);
         const oldF = fn.emit(Op.Bitcast, f32, [old]);
-        const sum = fn.emit(Op.FAdd, f32, [oldF, addend]);
+        const sum = arith(Op.FAdd, f32, [oldF, addend]);
         const sumBits = fn.emit(Op.Bitcast, u32, [sum]);
         const seen = fn.emit(Op.AtomicCompareExchange, u32, [
           asU32,
@@ -828,6 +868,13 @@ export function lowerToSPIRV(ir: KernelIR, options: SpirvOptions = {}): Uint32Ar
 
   m.entryPoint(ExecutionModel.GLCompute, fn.id, ir.name, iface);
   m.executionMode(fn.id, ExecutionMode.LocalSize, ir.wg[0], ir.wg[1], ir.wg[2]);
+  if (exact) {
+    // Core from SPIR-V 1.4; these modules are 1.3.
+    m.extension('SPV_KHR_float_controls');
+    m.capability(Capability.SignedZeroInfNanPreserve);
+    m.executionMode(fn.id, ExecutionMode.SignedZeroInfNanPreserve, 32);
+    if (usesHalf) m.executionMode(fn.id, ExecutionMode.SignedZeroInfNanPreserve, 16);
+  }
   m.name(fn.id, ir.name);
   return m.assemble();
 }

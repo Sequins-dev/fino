@@ -32,6 +32,21 @@
  * compilation then runs on Fino's blocking pool, so a slow driver compiler
  * stalls no reactor thread. A dispatch binds buffer ranges through a
  * descriptor set from a pool its queue reuses once the submission retires.
+ * A storage buffer may be declared in either of SPIR-V's forms: the
+ * `StorageBuffer` class, or a `Uniform` block decorated `BufferBlock`; a
+ * module older than SPIR-V 1.3 may use the first only where the device has
+ * `VK_KHR_storage_buffer_storage_class`, which Vulkan 1.1 made core.
+ *
+ * Features: 8-bit and 16-bit storage and arithmetic are enabled when the
+ * device is created wherever it supports them, and reported in
+ * {@link VulkanDeviceInfo.features}, because a module using a feature that
+ * was not enabled is invalid usage, not a refused module. So is whether a
+ * module may ask for NaN, infinities, and signed zeros to be preserved.
+ *
+ * Recordings: {@link VulkanQueue.record} checks and records commands into a
+ * command buffer once, and {@link VulkanQueue.replay} submits it again, as
+ * one queue submission with no recording on the host. A recording binds
+ * buffers, not values, and keeps what it names alive until it is closed.
  *
  * Lifetimes: closing a buffer, pipeline, or queue stops new work using it,
  * and its native objects are released once the submissions using them have
@@ -59,12 +74,13 @@ import { Pointer } from 'fino:ffi';
 import type { NativePointer } from 'fino:ffi';
 import { env } from 'internal:process';
 import { Held } from 'internal:gpu/held';
-import { MAGIC, StorageClass, reflectCompute } from 'internal:spirv';
+import { MAGIC, StorageClass, VERSION_1_3, reflectCompute } from 'internal:spirv';
 import { VkResult, VulkanError, check, vulkanLibrary, type VulkanLibrary } from './loader.ts';
 import {
   Access,
   Arena,
   BufferUsage,
+  CORE_FEATURE,
   DEVICE_TYPES,
   DescriptorType,
   MemoryProperty,
@@ -93,10 +109,16 @@ import {
   VkMemoryAllocateInfo,
   VkMemoryBarrier,
   VkMemoryRequirements,
+  VkPhysicalDevice16BitStorageFeatures,
+  VkPhysicalDevice8BitStorageFeatures,
   VkPhysicalDeviceFeatures2,
+  VkPhysicalDeviceDriverProperties,
+  VkPhysicalDeviceFloatControlsProperties,
   VkPhysicalDeviceLimits,
   VkPhysicalDeviceMemoryProperties,
   VkPhysicalDeviceProperties,
+  VkPhysicalDeviceProperties2,
+  VkPhysicalDeviceShaderFloat16Int8Features,
   VkPhysicalDeviceTimelineSemaphoreFeatures,
   VkPipelineLayoutCreateInfo,
   VkPipelineShaderStageCreateInfo,
@@ -132,6 +154,54 @@ export interface VulkanDeviceInfo {
   /** The newest SPIR-V version word the device accepts, such as `0x10500` for 1.5. */
   readonly spirvVersion: number;
   readonly limits: VulkanLimits;
+  /** Optional features, each enabled where the device supports it. */
+  readonly features: VulkanFeatures;
+  /** The driver implementing the device. */
+  readonly driver: VulkanDriverIdentity;
+}
+
+/**
+ * Which driver implements a device, for working around a known driver's
+ * defects. The id and name need Vulkan 1.2 or `VK_KHR_driver_properties`.
+ */
+export interface VulkanDriverIdentity {
+  /** The registered `VkDriverId`, such as 14 for MoltenVK, or null where it cannot be queried. */
+  readonly id: number | null;
+  /** The driver's own name, or empty where it cannot be queried. */
+  readonly name: string;
+  /** `driverVersion`, encoded as the driver chooses. */
+  readonly version: number;
+}
+
+/**
+ * Optional features compute modules may use. Each is enabled when the device
+ * is created wherever the device supports it, since a module using a feature
+ * that was not enabled is invalid usage rather than a refused module.
+ */
+export interface VulkanFeatures {
+  /** 8-bit integers in storage buffers: `shaderInt8` and `storageBuffer8BitAccess`. */
+  readonly int8Storage: boolean;
+  /**
+   * 16-bit floats and integers in storage buffers: `shaderFloat16`,
+   * `shaderInt16`, and `storageBuffer16BitAccess`.
+   */
+  readonly halfStorage: boolean;
+  /**
+   * SPIR-V's `StorageBuffer` storage class in a module older than SPIR-V 1.3.
+   * Vulkan 1.1 made it core; a Vulkan 1.0 device needs
+   * `VK_KHR_storage_buffer_storage_class`.
+   */
+  readonly storageBufferClass: boolean;
+  /**
+   * Whether a module may ask, with the `SignedZeroInfNanPreserve` execution
+   * mode, that 32-bit float operations keep NaN, infinities, and the sign of
+   * zero (`shaderSignedZeroInfNanPreserveFloat32`). Without it a driver may
+   * assume no float is NaN or infinite. Needs Vulkan 1.2 or
+   * `VK_KHR_shader_float_controls`.
+   */
+  readonly infNanPreserve32: boolean;
+  /** The same for 16-bit floats (`shaderSignedZeroInfNanPreserveFloat16`). */
+  readonly infNanPreserve16: boolean;
 }
 
 /** The device limits compute work is checked against before it reaches the driver. */
@@ -164,6 +234,12 @@ export interface VulkanDeviceOptions {
   readonly waitTimeoutMs?: number;
   /** The longest single native wait. Defaults to 100 ms. */
   readonly waitSliceMs?: number;
+  /**
+   * Why the caller cannot use the chosen device, or null if it can. A device
+   * refused this way is destroyed before it is returned, and its reason
+   * becomes the reason there is no device.
+   */
+  readonly accept?: (info: VulkanDeviceInfo) => string | null;
 }
 
 /** Native objects the device still holds. */
@@ -176,6 +252,8 @@ export interface VulkanUsage {
   readonly pending: number;
   /** Compilations not yet settled. */
   readonly compiling: number;
+  /** Recordings not yet released. */
+  readonly recordings: number;
 }
 
 /**
@@ -234,6 +312,7 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_SLICE_MS = 100;
 const COMMAND_POOL_TRANSIENT = 0x1;
 const ONE_TIME_SUBMIT = 0x1;
+const SIMULTANEOUS_USE = 0x4;
 const INSTANCE_ENUMERATE_PORTABILITY = 0x1;
 const SEMAPHORE_TIMELINE = 1;
 const EXTENSION_STRIDE = 260;
@@ -409,6 +488,191 @@ function supportsTimeline(lib: VulkanLibrary, device: Candidate): boolean {
   return VkPhysicalDeviceTimelineSemaphoreFeatures.u32(timeline, 'timelineSemaphore') !== 0;
 }
 
+/** A NUL-terminated string from `size` bytes at `offset` of `buffer`. */
+function cString(buffer: ArrayBuffer, offset: number, size: number): string {
+  const bytes = new Uint8Array(buffer, offset, size);
+  const end = bytes.indexOf(0);
+  return new TextDecoder().decode(bytes.subarray(0, end < 0 ? size : end));
+}
+
+/**
+ * Which driver implements `chosen`, at API minor version `minor`. The
+ * driver properties are queried only where Vulkan 1.2 or their extension
+ * makes chaining them valid.
+ */
+function queryDriver(
+  lib: VulkanLibrary,
+  chosen: Candidate,
+  minor: number,
+  available: readonly string[],
+  arena: Arena,
+): VulkanDriverIdentity {
+  const version = VkPhysicalDeviceProperties.u32(chosen.properties, 'driverVersion');
+  if (minor < 1 || (minor < 2 && !available.includes('VK_KHR_driver_properties'))) {
+    return { id: null, name: '', version };
+  }
+  const driver = arena.struct(VkPhysicalDeviceDriverProperties, {
+    sType: StructureType.PhysicalDeviceDriverProperties,
+  });
+  const properties = arena.struct(VkPhysicalDeviceProperties2, {
+    sType: StructureType.PhysicalDeviceProperties2,
+    pNext: driver,
+  });
+  lib.symbols.vkGetPhysicalDeviceProperties2(chosen.handle, new Uint8Array(properties));
+  return {
+    id: VkPhysicalDeviceDriverProperties.u32(driver, 'driverID'),
+    name: cString(driver, VkPhysicalDeviceDriverProperties.offsetOf('driverName'), 256),
+    version,
+  };
+}
+
+/** What {@link queryFeatures} found, and what device creation must enable to use it. */
+interface FeaturePlan {
+  readonly features: VulkanFeatures;
+  /** Device extensions to enable. */
+  readonly extensions: string[];
+  /** Feature structures to chain into `VkDeviceCreateInfo`, with what to enable set. */
+  readonly chain: ArrayBuffer[];
+}
+
+/**
+ * The optional features `chosen` supports at API minor version `minor`
+ * (the older of the device's and the instance's), and how to enable them.
+ * A feature structure is queried only where its version or extension makes
+ * it valid to: chaining an unknown structure is itself invalid usage.
+ */
+function queryFeatures(
+  lib: VulkanLibrary,
+  chosen: Candidate,
+  minor: number,
+  available: readonly string[],
+  arena: Arena,
+): FeaturePlan {
+  const extensions: string[] = [];
+  const storageBufferClass =
+    minor >= 1 || available.includes('VK_KHR_storage_buffer_storage_class');
+  if (minor < 1 && storageBufferClass) extensions.push('VK_KHR_storage_buffer_storage_class');
+  // vkGetPhysicalDeviceFeatures2 and 16-bit storage are Vulkan 1.1.
+  if (minor < 1) {
+    return {
+      features: {
+        int8Storage: false,
+        halfStorage: false,
+        storageBufferClass,
+        infNanPreserve32: false,
+        infNanPreserve16: false,
+      },
+      extensions,
+      chain: [],
+    };
+  }
+  const has = (extension: string) => minor >= 2 || available.includes(extension);
+  let infNanPreserve32 = false;
+  let infNanPreserve16 = false;
+  if (has('VK_KHR_shader_float_controls')) {
+    const controls = arena.struct(VkPhysicalDeviceFloatControlsProperties, {
+      sType: StructureType.PhysicalDeviceFloatControlsProperties,
+    });
+    const properties = arena.struct(VkPhysicalDeviceProperties2, {
+      sType: StructureType.PhysicalDeviceProperties2,
+      pNext: controls,
+    });
+    lib.symbols.vkGetPhysicalDeviceProperties2(chosen.handle, new Uint8Array(properties));
+    const preserves = (bits: 16 | 32) =>
+      VkPhysicalDeviceFloatControlsProperties.u32(
+        controls,
+        `shaderSignedZeroInfNanPreserveFloat${bits}`,
+      ) !== 0;
+    infNanPreserve32 = preserves(32);
+    infNanPreserve16 = preserves(16);
+    if (minor < 2 && infNanPreserve32) extensions.push('VK_KHR_shader_float_controls');
+  }
+  const storage16 = arena.struct(VkPhysicalDevice16BitStorageFeatures, {
+    sType: StructureType.PhysicalDevice16BitStorageFeatures,
+  });
+  const storage8 = has('VK_KHR_8bit_storage')
+    ? arena.struct(VkPhysicalDevice8BitStorageFeatures, {
+        sType: StructureType.PhysicalDevice8BitStorageFeatures,
+        pNext: storage16,
+      })
+    : null;
+  const arithmetic = has('VK_KHR_shader_float16_int8')
+    ? arena.struct(VkPhysicalDeviceShaderFloat16Int8Features, {
+        sType: StructureType.PhysicalDeviceShaderFloat16Int8Features,
+        pNext: storage8 ?? storage16,
+      })
+    : null;
+  const core = arena.struct(VkPhysicalDeviceFeatures2, {
+    sType: StructureType.PhysicalDeviceFeatures2,
+    pNext: arithmetic ?? storage8 ?? storage16,
+  });
+  lib.symbols.vkGetPhysicalDeviceFeatures2(chosen.handle, new Uint8Array(core));
+  const int16Offset = VkPhysicalDeviceFeatures2.offsetOf('features') + CORE_FEATURE.shaderInt16;
+  const flag = (
+    struct: ArrayBuffer | null,
+    type: typeof VkPhysicalDevice16BitStorageFeatures,
+    field: string,
+  ) => struct !== null && type.u32(struct, field) !== 0;
+  const int8Storage =
+    flag(arithmetic, VkPhysicalDeviceShaderFloat16Int8Features, 'shaderInt8') &&
+    flag(storage8, VkPhysicalDevice8BitStorageFeatures, 'storageBuffer8BitAccess');
+  const halfStorage =
+    flag(arithmetic, VkPhysicalDeviceShaderFloat16Int8Features, 'shaderFloat16') &&
+    flag(storage16, VkPhysicalDevice16BitStorageFeatures, 'storageBuffer16BitAccess') &&
+    new DataView(core).getUint32(int16Offset, true) !== 0;
+  if (minor < 2) {
+    if (int8Storage) extensions.push('VK_KHR_8bit_storage');
+    if (int8Storage || halfStorage) extensions.push('VK_KHR_shader_float16_int8');
+  }
+  // Request exactly the features used, and only from structures whose feature is used.
+  const chain: ArrayBuffer[] = [];
+  if (int8Storage || halfStorage) {
+    chain.push(
+      arena.struct(VkPhysicalDeviceShaderFloat16Int8Features, {
+        sType: StructureType.PhysicalDeviceShaderFloat16Int8Features,
+        shaderFloat16: halfStorage ? 1 : 0,
+        shaderInt8: int8Storage ? 1 : 0,
+      }),
+    );
+  }
+  if (int8Storage) {
+    chain.push(
+      arena.struct(VkPhysicalDevice8BitStorageFeatures, {
+        sType: StructureType.PhysicalDevice8BitStorageFeatures,
+        storageBuffer8BitAccess: 1,
+      }),
+    );
+  }
+  if (halfStorage) {
+    chain.push(
+      arena.struct(VkPhysicalDevice16BitStorageFeatures, {
+        sType: StructureType.PhysicalDevice16BitStorageFeatures,
+        storageBuffer16BitAccess: 1,
+      }),
+    );
+    const enabled = arena.struct(VkPhysicalDeviceFeatures2, {
+      sType: StructureType.PhysicalDeviceFeatures2,
+    });
+    new DataView(enabled).setUint32(int16Offset, 1, true);
+    chain.push(enabled);
+  }
+  return {
+    features: { int8Storage, halfStorage, storageBufferClass, infNanPreserve32, infNanPreserve16 },
+    extensions,
+    chain,
+  };
+}
+
+/** Link `structs` through their `pNext` fields, in order, and return the first. */
+function linkChain(structs: readonly ArrayBuffer[]): ArrayBuffer | null {
+  structs.forEach((struct, index) => {
+    const next = structs[index + 1];
+    // Every chained structure starts with sType, then pNext at offset 8.
+    new DataView(struct).setBigUint64(8, next ? Pointer.addr(next) : 0n, true);
+  });
+  return structs[0] ?? null;
+}
+
 interface MemoryType {
   readonly flags: number;
   /** Bytes in the type's heap; a larger allocation is invalid usage, not an error result. */
@@ -505,10 +769,15 @@ export function tryOpenDevice(
       lib.symbols.vkDestroyInstance(instance, null);
       return { device: null, reason: chosen };
     }
-    const device = createDevice(lib, instance, api, chosen, options.timeline !== false, {
-      waitTimeoutMs,
-      waitSliceMs,
-    });
+    const device = createDevice(
+      lib,
+      instance,
+      api,
+      chosen,
+      options.timeline !== false,
+      { waitTimeoutMs, waitSliceMs },
+      options.accept,
+    );
     if (typeof device === 'string') {
       lib.symbols.vkDestroyInstance(instance, null);
       return { device: null, reason: device };
@@ -532,6 +801,7 @@ function createDevice(
   chosen: Candidate,
   wantTimeline: boolean,
   waits: { waitTimeoutMs: number; waitSliceMs: number },
+  accept: VulkanDeviceOptions['accept'],
 ): VulkanDevice | string {
   const deviceApi = VkPhysicalDeviceProperties.u32(chosen.properties, 'apiVersion');
   const [major, minor] = versionOf(deviceApi);
@@ -546,18 +816,27 @@ function createDevice(
   );
   // A portability driver must have its subset extension enabled explicitly.
   const portability = available.includes('VK_KHR_portability_subset');
-  const enabled = portability ? ['VK_KHR_portability_subset'] : [];
-
+  // The device runs at the older of the version it reports and the one requested.
+  const [, instanceMinor] = versionOf(instanceApi);
+  const effective = major > 1 ? instanceMinor : Math.min(minor, instanceMinor);
   const arena = new Arena();
+  const plan = queryFeatures(lib, chosen, effective, available, arena);
+  const driver = queryDriver(lib, chosen, effective, available, arena);
+  const enabled = [...(portability ? ['VK_KHR_portability_subset'] : []), ...plan.extensions];
+  const chain = [...plan.chain];
+  if (timeline) {
+    chain.push(
+      arena.struct(VkPhysicalDeviceTimelineSemaphoreFeatures, {
+        sType: StructureType.PhysicalDeviceTimelineSemaphoreFeatures,
+        timelineSemaphore: 1,
+      }),
+    );
+  }
+
   const info = arena.struct(VkDeviceCreateInfo, {
     sType: StructureType.DeviceCreateInfo,
     // An unrequested feature is a validation error at first use, not a fallback.
-    pNext: timeline
-      ? arena.struct(VkPhysicalDeviceTimelineSemaphoreFeatures, {
-          sType: StructureType.PhysicalDeviceTimelineSemaphoreFeatures,
-          timelineSemaphore: 1,
-        })
-      : null,
+    pNext: linkChain(chain),
     queueCreateInfoCount: 1,
     pQueueCreateInfos: arena.struct(VkDeviceQueueCreateInfo, {
       sType: StructureType.DeviceQueueCreateInfo,
@@ -577,17 +856,10 @@ function createDevice(
     const types = memoryTypes(lib, chosen.handle);
     const unified =
       MemoryProperty.DeviceLocal | MemoryProperty.HostVisible | MemoryProperty.HostCoherent;
-    const nameBytes = new Uint8Array(
-      chosen.properties,
-      VkPhysicalDeviceProperties.offsetOf('deviceName'),
-      256,
-    );
-    const end = nameBytes.indexOf(0);
-    // The device runs at the older of the version it reports and the one requested.
-    const [, instanceMinor] = versionOf(instanceApi);
-    const effective = major > 1 ? instanceMinor : Math.min(minor, instanceMinor);
     const info: VulkanDeviceInfo = Object.freeze({
-      name: new TextDecoder().decode(nameBytes.subarray(0, end < 0 ? 256 : end)) || 'Vulkan device',
+      name:
+        cString(chosen.properties, VkPhysicalDeviceProperties.offsetOf('deviceName'), 256) ||
+        'Vulkan device',
       type: chosen.type,
       vendorId: VkPhysicalDeviceProperties.u32(chosen.properties, 'vendorID'),
       apiVersion: `${major}.${minor}`,
@@ -596,7 +868,14 @@ function createDevice(
       portability,
       spirvVersion: SPIRV_FOR_MINOR[Math.min(effective, SPIRV_FOR_MINOR.length - 1)]!,
       limits: limitsOf(chosen.properties),
+      features: Object.freeze(plan.features),
+      driver: Object.freeze(driver),
     });
+    const refused = accept?.(info) ?? null;
+    if (refused !== null) {
+      lib.symbols.vkDestroyDevice(device, null);
+      return refused;
+    }
     // Last, so nothing after it can throw while its wait is outstanding.
     const probe = probeWaits(lib, device);
     if (typeof probe === 'string') {
@@ -678,9 +957,17 @@ interface QueueHandles {
   descriptorPools: DescriptorPool[];
 }
 
+/** Native objects behind one recording, and the buffers and pipelines it names. */
+interface RecordingHandles {
+  readonly commandBuffer: NativePointer;
+  readonly descriptors: DescriptorPool | null;
+  readonly uses: readonly Held<unknown>[];
+}
+
 /** One submission from record to retirement. */
 interface Pending {
-  readonly commandBuffer: NativePointer;
+  /** Freed at retirement; null for a replay, whose recording owns it. */
+  readonly commandBuffer: NativePointer | null;
   readonly value: bigint;
   readonly fence: bigint;
   readonly descriptors: DescriptorPool | null;
@@ -745,6 +1032,11 @@ let deviceParts: (device: VulkanDevice) => DeviceParts;
 let deviceFail: (device: VulkanDevice, error: VulkanError, release: boolean) => void;
 let deviceDestroyed: (device: VulkanDevice) => boolean;
 let deviceProgress: (device: VulkanDevice, now?: number) => number;
+let deviceRecordings: (device: VulkanDevice) => Set<VulkanRecording>;
+let recordingState: (recording: VulkanRecording) => {
+  queue: VulkanQueue;
+  held: Held<RecordingHandles>;
+};
 
 interface DeviceParts {
   lib: VulkanLibrary;
@@ -774,6 +1066,7 @@ export class VulkanDevice {
   /** What each compile's native calls read on another thread, held until they return. */
   #compileArenas = new Set<Arena>();
   #queues = new Set<VulkanQueue>();
+  #recordings = new Set<VulkanRecording>();
   #failure: VulkanError | null = null;
   #disposing: Promise<void> | null = null;
   #destroyed = false;
@@ -967,6 +1260,7 @@ export class VulkanDevice {
       queues: this.#queues.size,
       pending,
       compiling: this.#compiling.size,
+      recordings: this.#recordings.size,
     };
   }
 
@@ -1006,6 +1300,8 @@ export class VulkanDevice {
         `${this.info.name} did not finish its work within ${this.#parts.waitTimeoutMs} ms; its native objects were leaked rather than freed under the device`,
       );
     }
+    // A recording holds its queue, buffers, and pipelines, so it goes first.
+    for (const recording of [...this.#recordings]) recording.close();
     for (const queue of [...this.#queues]) queue.close();
     for (const held of [...this.#pipelines]) held.close();
     for (const held of [...this.#buffers]) held.close();
@@ -1056,10 +1352,20 @@ export class VulkanDevice {
         cause: error,
       });
     }
-    for (const { set, binding, storageClass } of shape.descriptors) {
-      if (set !== 0 || binding >= bindings || storageClass !== StorageClass.StorageBuffer) {
+    for (const { set, binding, storageBuffer, storageClass } of shape.descriptors) {
+      if (set !== 0 || binding >= bindings || !storageBuffer) {
         throw new TypeError(
-          `Vulkan program ${entry} declares a resource at set ${set}, binding ${binding} outside its ${bindings} storage buffers in set 0`,
+          `Vulkan program ${entry} declares a resource at set ${set}, binding ${binding} that is not one of its ${bindings} storage buffers in set 0`,
+        );
+      }
+      // Before 1.3, the StorageBuffer class needs an extension a Vulkan 1.0 device may lack.
+      if (
+        storageClass === StorageClass.StorageBuffer &&
+        version < VERSION_1_3 &&
+        !this.info.features.storageBufferClass
+      ) {
+        throw new TypeError(
+          `Vulkan program ${entry} declares a StorageBuffer-class buffer, which SPIR-V ${version >>> 16}.${(version >>> 8) & 0xff} allows only through VK_KHR_storage_buffer_storage_class, and ${this.info.name} lacks it; declare storage buffers as Uniform variables decorated BufferBlock`,
         );
       }
     }
@@ -1251,6 +1557,7 @@ export class VulkanDevice {
 
   static {
     deviceLive = (device) => device.#live();
+    deviceRecordings = (device) => device.#recordings;
     deviceParts = (device) => device.#parts;
     deviceFail = (device, error, release) => {
       if (device.#failure) return;
@@ -1403,6 +1710,38 @@ function range(value: unknown, what: string): number {
 }
 
 /**
+ * Commands recorded once for repeated submission. Obtain through
+ * {@link VulkanQueue.record}; submit through {@link VulkanQueue.replay}.
+ */
+export class VulkanRecording {
+  #queue: VulkanQueue;
+  #held: Held<RecordingHandles>;
+
+  static {
+    recordingState = (recording) => ({ queue: recording.#queue, held: recording.#held });
+  }
+
+  constructor(queue: VulkanQueue, held: Held<RecordingHandles>) {
+    this.#queue = queue;
+    this.#held = held;
+  }
+
+  /** Whether the recording is closed. */
+  get closed(): boolean {
+    return this.#held.closed;
+  }
+
+  /** Stop new replays; native objects are released once pending replays complete. */
+  close(): void {
+    this.#held.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+}
+
+/**
  * Ordered submission to the device's compute queue. Obtain through
  * {@link VulkanDevice.createQueue}.
  */
@@ -1466,6 +1805,81 @@ export class VulkanQueue {
       return this.#record(records, [...uses]);
     } catch (error) {
       for (const held of uses) held.done();
+      this.#held.done();
+      if (error instanceof VulkanError && error.result === VkResult.DeviceLost) {
+        deviceFail(this.#device, error, true);
+      }
+      return Promise.reject(error);
+    }
+  }
+
+  /**
+   * Record `commands` once, as a command buffer {@link replay} can submit any
+   * number of times, so repeating the same work costs one queue submission
+   * and no recording. The commands are checked, and their parameters copied,
+   * as `submit` does. What a recording binds is buffers, not their contents:
+   * each replay runs over whatever they hold then. The recording keeps this
+   * queue and every buffer and pipeline it names from being released until
+   * it is closed and its replays have completed.
+   */
+  record(commands: readonly VulkanCommand[]): VulkanRecording {
+    if (this.#held.closed) throw new Error('Vulkan queue is closed');
+    deviceLive(this.#device);
+    if (!Array.isArray(commands)) {
+      throw new TypeError('Vulkan record requires an array of commands');
+    }
+    const uses = new Set<Held<unknown>>();
+    const records = commands.map((command, index) => this.#command(command, index, uses));
+    let encoded;
+    try {
+      encoded = this.#encode(records, true);
+    } catch (error) {
+      if (error instanceof VulkanError && error.result === VkResult.DeviceLost) {
+        deviceFail(this.#device, error, true);
+      }
+      throw error;
+    }
+    for (const held of uses) held.use();
+    this.#held.use();
+    const recordings = deviceRecordings(this.#device);
+    const recording: VulkanRecording = new VulkanRecording(
+      this,
+      new Held<RecordingHandles>({ ...encoded, uses: [...uses] }, (owned) => {
+        recordings.delete(recording);
+        this.#freeCommandBuffer(owned.commandBuffer);
+        if (owned.descriptors) this.#returnDescriptorPool(owned.descriptors, true);
+        for (const held of owned.uses) held.done();
+        this.#held.done();
+      }),
+    );
+    recordings.add(recording);
+    return recording;
+  }
+
+  /**
+   * Submit `recording`, made by this queue's {@link record}. Ordered and
+   * resolved exactly as a `submit` of its commands would be. Throws, having
+   * submitted nothing, if the recording or a buffer or pipeline it names has
+   * been closed, or the queue or device refuses work.
+   */
+  replay(recording: VulkanRecording): Promise<void> {
+    if (this.#held.closed) throw new Error('Vulkan queue is closed');
+    deviceLive(this.#device);
+    if (!(recording instanceof VulkanRecording)) {
+      throw new TypeError('Vulkan replay requires a recording');
+    }
+    const { queue, held } = recordingState(recording);
+    if (queue !== this) throw new TypeError('the Vulkan recording belongs to another queue');
+    if (held.closed) throw new Error('Vulkan recording is closed');
+    if (held.handle.uses.some((use) => use.closed)) {
+      throw new Error('Vulkan recording names a buffer or pipeline that has been closed');
+    }
+    held.use();
+    this.#held.use();
+    try {
+      return this.#enqueue(held.handle.commandBuffer, null, [held as Held<unknown>], false);
+    } catch (error) {
+      held.done();
       this.#held.done();
       if (error instanceof VulkanError && error.result === VkResult.DeviceLost) {
         deviceFail(this.#device, error, true);
@@ -1595,10 +2009,17 @@ export class VulkanQueue {
     return held;
   }
 
-  #record(records: (CopyRecord | DispatchRecord)[], uses: Held<unknown>[]): Promise<void> {
+  /**
+   * Record `records` into a new command buffer, with descriptor sets from a
+   * pool it then owns. On failure everything made is released and the error
+   * thrown. A reusable buffer may be submitted again, even while pending.
+   */
+  #encode(
+    records: readonly (CopyRecord | DispatchRecord)[],
+    reusable: boolean,
+  ): { commandBuffer: NativePointer; descriptors: DescriptorPool | null } {
     const lib = this.#lib;
     const native = deviceParts(this.#device).device;
-    const handles = this.#held.handle;
     const arena = new Arena();
     const out = slot();
     // A dispatch with no groups records nothing, so it needs no descriptor set.
@@ -1608,7 +2029,6 @@ export class VulkanQueue {
     const bound = dispatches.filter((dispatch) => dispatch.bindings.length > 0);
     const descriptors = bound.length > 0 ? this.#descriptorPool(bound) : null;
     let commandBuffer: NativePointer = null;
-    let fence = 0n;
     try {
       const sets = descriptors ? this.#descriptorSets(descriptors, bound, arena) : new Map();
       check(
@@ -1617,7 +2037,7 @@ export class VulkanQueue {
           native,
           arena.struct(VkCommandBufferAllocateInfo, {
             sType: StructureType.CommandBufferAllocateInfo,
-            commandPool: handles.pool,
+            commandPool: this.#held.handle.pool,
             commandBufferCount: 1,
           }),
           out,
@@ -1630,7 +2050,7 @@ export class VulkanQueue {
           commandBuffer,
           arena.struct(VkCommandBufferBeginInfo, {
             sType: StructureType.CommandBufferBeginInfo,
-            flags: ONE_TIME_SUBMIT,
+            flags: reusable ? SIMULTANEOUS_USE : ONE_TIME_SUBMIT,
           }),
         ),
       );
@@ -1658,7 +2078,30 @@ export class VulkanQueue {
       // Makes device writes available to host reads once the submission completes.
       this.#barrier(commandBuffer, PipelineStage.Host, Access.MemoryWrite, Access.HostRead);
       check('vkEndCommandBuffer', lib.symbols.vkEndCommandBuffer(commandBuffer));
+      return { commandBuffer, descriptors };
+    } catch (error) {
+      if (commandBuffer) this.#freeCommandBuffer(commandBuffer);
+      if (descriptors) this.#returnDescriptorPool(descriptors, true);
+      throw error;
+    }
+  }
 
+  /**
+   * Submit a recorded command buffer and track it until it retires. `owned`
+   * objects are released at retirement; a recording's are not. Throws, having
+   * submitted nothing, if the submission fails.
+   */
+  #enqueue(
+    commandBuffer: NativePointer,
+    descriptors: DescriptorPool | null,
+    uses: Held<unknown>[],
+    owned: boolean,
+  ): Promise<void> {
+    const lib = this.#lib;
+    const handles = this.#held.handle;
+    const arena = new Arena();
+    let fence = 0n;
+    try {
       const value = this.#counter + 1n;
       const timeline = this.#device.info.sync === 'timeline';
       if (!timeline) fence = this.#fence();
@@ -1681,13 +2124,12 @@ export class VulkanQueue {
         lib.symbols.vkQueueSubmit(deviceParts(this.#device).queue, 1, info, fence),
       );
       this.#counter = value;
-      const submitted = commandBuffer;
       return new Promise<void>((resolve, reject) => {
         this.#pending.push({
-          commandBuffer: submitted,
+          commandBuffer: owned ? commandBuffer : null,
           value,
           fence,
-          descriptors,
+          descriptors: owned ? descriptors : null,
           uses,
           resolve,
           reject,
@@ -1697,7 +2139,16 @@ export class VulkanQueue {
       });
     } catch (error) {
       if (fence) handles.fences.push(fence);
-      if (commandBuffer) this.#freeCommandBuffer(commandBuffer);
+      throw error;
+    }
+  }
+
+  #record(records: (CopyRecord | DispatchRecord)[], uses: Held<unknown>[]): Promise<void> {
+    const { commandBuffer, descriptors } = this.#encode(records, false);
+    try {
+      return this.#enqueue(commandBuffer, descriptors, uses, true);
+    } catch (error) {
+      this.#freeCommandBuffer(commandBuffer);
       if (descriptors) this.#returnDescriptorPool(descriptors, true);
       throw error;
     }
@@ -2017,7 +2468,7 @@ export class VulkanQueue {
 
   /** Free a retired submission's objects, then settle it. */
   #release(entry: Pending, reusable: boolean): void {
-    this.#freeCommandBuffer(entry.commandBuffer);
+    if (entry.commandBuffer) this.#freeCommandBuffer(entry.commandBuffer);
     if (entry.fence) {
       if (reusable) this.#held.handle.fences.push(entry.fence);
       else this.#lib.symbols.vkDestroyFence(deviceParts(this.#device).device, entry.fence, null);

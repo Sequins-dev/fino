@@ -339,6 +339,7 @@ describe('vulkan lifetime (stand-in)', () => {
         queues: 0,
         pending: 0,
         compiling: 0,
+        recordings: 0,
       });
     });
 
@@ -368,6 +369,7 @@ describe('vulkan lifetime (stand-in)', () => {
         queues: 2,
         pending: 1,
         compiling: 0,
+        recordings: 0,
       });
       t.notOk(fake.calls.includes('vkDestroyBuffer'), 'the buffer outlives its pending use');
       t.notOk(fake.calls.includes('vkDestroyCommandPool'), 'the queue outlives its pending work');
@@ -387,6 +389,7 @@ describe('vulkan lifetime (stand-in)', () => {
         queues: 1,
         pending: 0,
         compiling: 0,
+        recordings: 0,
       });
       t.deepEqual([...new Float32Array(dst.read().buffer)], [1.5, -2], 'the copy completed first');
       t.deepEqual(fake.violations, []);

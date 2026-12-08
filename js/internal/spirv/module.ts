@@ -189,6 +189,13 @@ export class SpirvModule {
     );
   }
 
+  /** `OpTypeMatrix`: `columns` columns of the vector type `column`. */
+  typeMatrix(column: Id, columns: number): Id {
+    return this.#intern(`mat:${column}:${columns}`, (id) =>
+      this.#types.op(Op.TypeMatrix, [id, column, columns]),
+    );
+  }
+
   /** `OpTypeArray` with a constant length id. */
   typeArray(element: Id, lengthConst: Id): Id {
     return this.#intern(`arr:${element}:${lengthConst}`, (id) =>

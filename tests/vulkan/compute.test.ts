@@ -181,6 +181,7 @@ for (const timeline of syncs) {
         queues: 0,
         pending: 0,
         compiling: 0,
+        recordings: 0,
       });
     });
 

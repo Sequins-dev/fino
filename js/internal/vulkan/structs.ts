@@ -200,6 +200,12 @@ export const StructureType = {
   CommandBufferBeginInfo: 42,
   MemoryBarrier: 46,
   PhysicalDeviceFeatures2: 1000059000,
+  PhysicalDeviceProperties2: 1000059001,
+  PhysicalDeviceShaderFloat16Int8Features: 1000082000,
+  PhysicalDevice16BitStorageFeatures: 1000083000,
+  PhysicalDevice8BitStorageFeatures: 1000177000,
+  PhysicalDeviceDriverProperties: 1000196000,
+  PhysicalDeviceFloatControlsProperties: 1000197000,
   PhysicalDeviceTimelineSemaphoreFeatures: 1000207000,
   SemaphoreTypeCreateInfo: 1000207002,
   TimelineSemaphoreSubmitInfo: 1000207003,
@@ -324,7 +330,10 @@ export const VkPhysicalDeviceMemoryProperties = new VkStruct(
   520,
 );
 
-/** `VkPhysicalDeviceFeatures2`, whose 55 core feature booleans are not read. */
+/**
+ * `VkPhysicalDeviceFeatures2`. Its 55 core feature booleans are one opaque
+ * field; {@link CORE_FEATURE} locates the few read or enabled here.
+ */
 export const VkPhysicalDeviceFeatures2 = new VkStruct(
   'VkPhysicalDeviceFeatures2',
   [
@@ -333,6 +342,86 @@ export const VkPhysicalDeviceFeatures2 = new VkStruct(
     ['features', 'bytes:220'],
   ],
   240,
+);
+
+/** Byte offsets within `VkPhysicalDeviceFeatures` of the core features used here. */
+export const CORE_FEATURE = { shaderInt16: 41 * 4 } as const;
+
+/** `VkPhysicalDeviceProperties2`, whose core properties are read through {@link VkPhysicalDeviceProperties}. */
+export const VkPhysicalDeviceProperties2 = new VkStruct(
+  'VkPhysicalDeviceProperties2',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['properties', 'bytes:824'],
+  ],
+  840,
+);
+
+/** `VkPhysicalDeviceDriverProperties`: which driver implements the device. */
+export const VkPhysicalDeviceDriverProperties = new VkStruct(
+  'VkPhysicalDeviceDriverProperties',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['driverID', 'u32'],
+    ['driverName', 'bytes:256'],
+    ['driverInfo', 'bytes:256'],
+    ['conformanceVersion', 'bytes:4'],
+  ],
+  536,
+);
+
+export const VkPhysicalDeviceFloatControlsProperties = new VkStruct(
+  'VkPhysicalDeviceFloatControlsProperties',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['denormBehaviorIndependence', 'u32'],
+    ['roundingModeIndependence', 'u32'],
+    ['shaderSignedZeroInfNanPreserveFloat16', 'u32'],
+    ['shaderSignedZeroInfNanPreserveFloat32', 'u32'],
+    ['shaderSignedZeroInfNanPreserveFloat64', 'u32'],
+    // Denorm preserve, denorm flush, and the two rounding modes, each for 16, 32, and 64 bits.
+    ['modes', 'bytes:48'],
+  ],
+  88,
+);
+
+export const VkPhysicalDevice16BitStorageFeatures = new VkStruct(
+  'VkPhysicalDevice16BitStorageFeatures',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['storageBuffer16BitAccess', 'u32'],
+    ['uniformAndStorageBuffer16BitAccess', 'u32'],
+    ['storagePushConstant16', 'u32'],
+    ['storageInputOutput16', 'u32'],
+  ],
+  32,
+);
+
+export const VkPhysicalDevice8BitStorageFeatures = new VkStruct(
+  'VkPhysicalDevice8BitStorageFeatures',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['storageBuffer8BitAccess', 'u32'],
+    ['uniformAndStorageBuffer8BitAccess', 'u32'],
+    ['storagePushConstant8', 'u32'],
+  ],
+  32,
+);
+
+export const VkPhysicalDeviceShaderFloat16Int8Features = new VkStruct(
+  'VkPhysicalDeviceShaderFloat16Int8Features',
+  [
+    ['sType', 'u32'],
+    ['pNext', 'ptr'],
+    ['shaderFloat16', 'u32'],
+    ['shaderInt8', 'u32'],
+  ],
+  24,
 );
 
 export const VkPhysicalDeviceTimelineSemaphoreFeatures = new VkStruct(
