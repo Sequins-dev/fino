@@ -280,6 +280,10 @@ describe('fino:ai/tools', () => {
     setTimeout(() => controller.abort(), 50);
     await t.rejects(() => pending);
     t.ok(Date.now() - started < 4_000, 'cancellation kills the command');
+    const preAborted = AbortSignal.abort();
+    const preStarted = Date.now();
+    await t.rejects(() => call(shell, { command: 'sleep 5' }, preAborted));
+    t.ok(Date.now() - preStarted < 4_000, 'an already-aborted signal kills the command');
   });
 });
 

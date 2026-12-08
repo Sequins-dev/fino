@@ -19,6 +19,7 @@ import { DiskFileSystem } from '../../file/fs.ts';
 import { Process, env, execPath, pid } from '../../process.ts';
 import { makeTree, removeTree } from '../file/tree.ts';
 import { userCacheDir } from '../user-cache.ts';
+import { onAbort } from 'internal:abort';
 
 const fs = new DiskFileSystem();
 const decoder = new TextDecoder();
@@ -103,7 +104,7 @@ async function runDocBuild(
   const child = new Process(execPath, [...args, ...inputs], { cwd });
   child.stdin.close();
   const kill = () => child.kill();
-  signal?.addEventListener('abort', kill, { once: true });
+  const releaseAbort = onAbort(signal, kill);
   try {
     const [, stderr, status] = await Promise.all([
       readAll(child.stdout),
@@ -115,7 +116,7 @@ async function runDocBuild(
       throw new Error(`fino doc build exited with ${status.code}: ${stderr.trim().slice(-2000)}`);
     }
   } finally {
-    signal?.removeEventListener('abort', kill);
+    releaseAbort();
   }
 }
 

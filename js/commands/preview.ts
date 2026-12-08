@@ -16,6 +16,7 @@ import { resolve } from '../file/path.ts';
 import { catalogPreviews, runPreviewHtml, runPreviewTui } from 'fino:ui/preview';
 import type { PreviewGroup } from 'fino:ui/preview';
 import { validatePreviewGroups } from 'internal:ui/preview';
+import { whenAborted } from 'internal:abort';
 
 async function loadPreviews(path: string, cwd: string): Promise<PreviewGroup[]> {
   const module = (await import(resolve(cwd, path).toString())) as {
@@ -27,13 +28,6 @@ async function loadPreviews(path: string, cwd: string): Promise<PreviewGroup[]> 
   } catch (error) {
     throw new TypeError(`${path} does not export valid preview groups`, { cause: error });
   }
-}
-
-async function waitForAbort(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return;
-  await new Promise<void>((resolveWait) => {
-    signal.addEventListener('abort', resolveWait, { once: true });
-  });
 }
 
 /** The `preview` subcommand mounted by the root Fino CLI. */
@@ -60,7 +54,7 @@ const command = new Task({
     try {
       await server.ready;
       await ctx.writer.writeText(`preview serving on http://127.0.0.1:${server.port}\n`);
-      await waitForAbort(ctx.signal);
+      await whenAborted(ctx.signal);
     } finally {
       await server.close();
     }

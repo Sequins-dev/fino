@@ -299,3 +299,15 @@ export function idleDeadline(timeoutMs: number, options: IdleDeadlineOptions = {
     dispose: disarm,
   };
 }
+
+/**
+ * Resolve with the abort reason once `signal` aborts, immediately when it
+ * already has. The single listener is removed when it fires; a signal that
+ * never aborts keeps it, so use this only for waits that last until
+ * cancellation, such as a server command serving until it is stopped.
+ */
+export function whenAborted(signal: AbortSource): Promise<unknown> {
+  return new Promise((resolve) => {
+    onAbort(signal, resolve);
+  });
+}

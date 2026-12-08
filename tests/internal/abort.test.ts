@@ -396,4 +396,13 @@ describe('internal cancellation helpers', () => {
       );
     });
   });
+  it('whenAborted resolves with the reason and holds one listener until then', async (t) => {
+    t.equal(await helpers.whenAborted(AbortSignal.abort('early')), 'early');
+    const tracked = trackedSignal();
+    const waiting = helpers.whenAborted(tracked.signal);
+    t.equal(tracked.listeners(), 1);
+    tracked.controller.abort('late');
+    t.equal(await waiting, 'late');
+    t.equal(tracked.listeners(), 0, 'the listener is removed when it fires');
+  });
 });
