@@ -34,15 +34,15 @@ import type { Store } from 'fino:store';
  * A job is *active* while its status is one of `pending`, `claimed`,
  * `running`, or `waiting` — these are the states the dedupe unique index and
  * the `ACTIVE_STATUSES` filter treat as occupying a `(queue, dedupeKey)`
- * slot. The remaining states are terminal (`done`, `error`, `dead`,
- * `cancelled`) and never block a re-push.
+ * slot. The remaining states are terminal (`done`, `dead`, `cancelled`) and
+ * never block a re-push.
  *
  * The normal forward path is `pending` → `claimed` → `running` → `done`. A
- * worker that fails may requeue back to `pending` (a retry) or, once attempts
- * are exhausted, land in `dead`. Durable jobs that yield to a timer or signal
- * move to `waiting` and are woken back to `pending`. `error` is the resting
- * state for a non-retryable failure that was not dead-lettered, and
- * `cancelled` marks a job stopped by an operator.
+ * worker that fails with a retryable error and attempts remaining requeues
+ * back to `pending` with its `error` column set to the last failure; a
+ * non-retryable failure, or one that exhausts its attempts, lands in `dead`.
+ * Durable jobs that yield to a timer or signal move to `waiting` and are
+ * woken back to `pending`. `cancelled` marks a job stopped by an operator.
  */
 export type JobStatus =
   | 'pending'
@@ -50,7 +50,6 @@ export type JobStatus =
   | 'running'
   | 'waiting'
   | 'done'
-  | 'error'
   | 'dead'
   | 'cancelled';
 /**
@@ -59,8 +58,9 @@ export type JobStatus =
  * Serialized to JSON in the `backoff` column and consumed by
  * `backoffDelayMs`. `baseMs` is the delay after the first failure, each
  * further attempt multiplies by `factor`, and the result is clamped to
- * `maxMs`. When `jitter` is set the delay is randomized within the upper half
- * of the cap so a burst of simultaneous failures does not retry in lockstep.
+ * `maxMs`. When `jitter` is set the delay is drawn uniformly from `[0, cap)`
+ * ("full jitter") so a burst of simultaneous failures does not retry in
+ * lockstep.
  * `maxAttempts` records the ceiling the policy was created with, though the
  * store enforces the per-job `maxAttempts` column at claim time.
  *
@@ -85,7 +85,7 @@ export interface JobRetryPolicy {
   factor: number;
   /** Upper bound in milliseconds the computed delay is clamped to. */
   maxMs: number;
-  /** Whether to randomize the delay within the upper half of the cap. */
+  /** Whether to draw the delay uniformly from `[0, cap)` instead of using the cap. */
   jitter: boolean;
 }
 /**
@@ -187,8 +187,6 @@ export interface QueueStats {
   waiting: number;
   /** Jobs that completed successfully. */
   done: number;
-  /** Jobs resting in a non-retryable failed state. */
-  error: number;
   /** Jobs dead-lettered after exhausting attempts. */
   dead: number;
   /** Jobs cancelled by an operator. */
@@ -360,6 +358,16 @@ function rowToSchedule(row: Record<string, DbValue>): ScheduleRecord {
 }
 
 const ACTIVE_STATUSES = "('pending','claimed','running','waiting')";
+
+/**
+ * Whether `status` is terminal: the job will not run again unless an operator
+ * calls `retry()`. A retrying job is `pending`, not terminal.
+ *
+ * @internal
+ */
+export function isTerminalJobStatus(status: JobStatus): boolean {
+  return status === 'done' || status === 'dead' || status === 'cancelled';
+}
 
 /**
  * The persistence layer for `fino:jobs`: jobs, schedules, and workflow-run
@@ -970,7 +978,7 @@ export class JobsStore {
     });
   }
   /**
-   * Requeue a terminal job (dead/error/cancelled) from scratch, keeping its
+   * Requeue a terminal job (dead/cancelled) from scratch, keeping its
    * workflow linkage so a durable job resumes rather than restarts.
    *
    * @internal
@@ -978,7 +986,7 @@ export class JobsStore {
   retry(id: string): Promise<boolean> {
     return this.#op(async () => {
       const stmt = this.#db.prepare(
-        `UPDATE jobs SET status = 'pending', attempts = 0, run_at = :now, error = NULL, finished_at = NULL, updated_at = :now WHERE id = :id AND status IN ('dead','error','cancelled')`,
+        `UPDATE jobs SET status = 'pending', attempts = 0, run_at = :now, error = NULL, finished_at = NULL, updated_at = :now WHERE id = :id AND status IN ('dead','cancelled')`,
       );
       try {
         const { changes } = await stmt.run({
@@ -1066,7 +1074,6 @@ export class JobsStore {
       running: 0,
       waiting: 0,
       done: 0,
-      error: 0,
       dead: 0,
       cancelled: 0,
       oldestPendingAt: null,
@@ -1375,11 +1382,12 @@ export class JobsStore {
  * attempts have already completed.
  *
  * The delay grows exponentially — `baseMs * factor^(attempts - 1)` — and is
- * clamped to `maxMs`. When jitter is enabled the returned value is randomized
- * across the upper half of that cap (`cap/2` up to `cap`), which keeps a floor
- * of `cap/2` so tests can assert bounds while still spreading out a thundering
- * herd of simultaneous retries. A `null` policy uses the built-in defaults
- * (`baseMs` 1000, `factor` 2, `maxMs` 60000, jitter on).
+ * clamped to `maxMs`. When jitter is enabled the returned value is drawn
+ * uniformly from `[0, cap)` ("full jitter"), which spreads a thundering herd
+ * of simultaneous retries across the whole window. `random` supplies the
+ * uniform `[0, 1)` sample and defaults to `Math.random`, which is
+ * deterministic inside a simulated Realm. A `null` policy uses the built-in
+ * defaults (`baseMs` 1000, `factor` 2, `maxMs` 60000, jitter on).
  *
  * ```ts no_run
  * import { backoffDelayMs } from 'internal:jobs/store';
@@ -1392,12 +1400,16 @@ export class JobsStore {
  *
  * @internal
  */
-export function backoffDelayMs(policy: JobRetryPolicy | null, attempts: number): number {
+export function backoffDelayMs(
+  policy: JobRetryPolicy | null,
+  attempts: number,
+  random: () => number = Math.random,
+): number {
   const base = policy?.baseMs ?? 1e3;
   const factor = policy?.factor ?? 2;
   const maxMs = policy?.maxMs ?? 6e4;
   const jitter = policy?.jitter ?? true;
   const cap = Math.min(maxMs, base * Math.pow(factor, Math.max(0, attempts - 1)));
   if (!jitter) return cap;
-  return cap / 2 + Math.random() * (cap / 2);
+  return random() * cap;
 }

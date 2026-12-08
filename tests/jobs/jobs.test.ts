@@ -8,6 +8,7 @@ import { sqliteAvailable } from 'fino:database/sqlite';
 import { env, exit } from 'fino:process';
 import * as loop from 'internal:runtime/loop';
 import { JobsStore } from 'internal:jobs/store';
+import { JobsService } from 'internal:jobs/service';
 import { topic } from 'fino:context/topic';
 import { otelRuntimeTopic } from 'fino:opentelemetry';
 
@@ -365,6 +366,129 @@ describe('fino:jobs local mode', () => {
     t.ok(runs >= 1, 'schedule fired');
     t.equal(maxConcurrent, 1, 'overlapping firings were skipped');
     await jobs.unschedule('slow-cron');
+  });
+  it('a retrying job stays pending with its error and wait() resolves on the retry', async (t) => {
+    let attempts = 0;
+    let failed!: () => void;
+    const firstFailure = new Promise<void>((resolve) => (failed = resolve));
+    const onceFlaky = task({
+      name: 'once-flaky',
+      run: async () => {
+        attempts++;
+        if (attempts === 1) {
+          failed();
+          throw new Error('transient');
+        }
+        return 'ok';
+      },
+    });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [onceFlaky] });
+    const job = await jobs.push('once-flaky', null, {
+      retry: { maxAttempts: 3, baseMs: 400, maxMs: 400, jitter: false },
+    });
+    const waited = jobs.wait(job.id, { timeoutMs: 10_000 });
+    await firstFailure;
+    let between = await jobs.get(job.id);
+    for (let i = 0; i < 100 && between?.error === null; i++) {
+      await loop.timeout(5);
+      between = await jobs.get(job.id);
+    }
+    t.equal(between?.status, 'pending', 'a failure awaiting retry is pending, not terminal');
+    t.equal(between?.error?.message, 'transient', 'the pending job records the last failure');
+    const final = await waited;
+    t.equal(final.status, 'done', 'wait() kept waiting through the retry');
+    t.equal(attempts, 2, 'the retry ran');
+    const stats = await new Promise<Record<string, unknown>>((resolve) => {
+      const signal = jobs.stats();
+      const dispose = signal.subscribe((value) => {
+        if (value.done >= 1) {
+          queueMicrotask(() => dispose());
+          resolve({ ...value });
+        }
+      });
+    });
+    t.deepEqual(
+      Object.keys(stats).sort(),
+      ['cancelled', 'dead', 'done', 'oldestPendingAt', 'pending', 'running', 'waiting'],
+      'stats have no count for the never-written error status',
+    );
+  });
+  it('wait() resolves a job its signal missed finishing instead of timing out', async (t) => {
+    const quick = task({ name: 'missed-finish', run: async () => 'ran' });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [quick] });
+    // Serve stale pending rows so the watch signal never observes completion,
+    // as when another writer finishes the job without a local event.
+    const getJob = JobsStore.prototype.getJob;
+    let stale = true;
+    JobsStore.prototype.getJob = async function (this: JobsStore, id: string) {
+      const job = await getJob.call(this, id);
+      return stale && job !== null ? { ...job, status: 'pending' as const, result: null } : job;
+    };
+    let final;
+    try {
+      const job = await jobs.push('missed-finish', null);
+      const waited = jobs.wait(job.id, { timeoutMs: 400 });
+      for (let i = 0; i < 200; i++) {
+        const [row] = await jobs.list({ status: 'done' });
+        if (row?.id === job.id) break;
+        await loop.timeout(10);
+      }
+      stale = false;
+      final = await waited;
+    } finally {
+      JobsStore.prototype.getJob = getJob;
+    }
+    t.equal(final.status, 'done', 'the timeout re-read found the terminal job');
+    t.equal(final.result, 'ran', 'the final record is returned');
+  });
+  it('wait() rejects at its timeout even when the final read fails', async (t) => {
+    await using jobs = await Jobs.open({ path: tempPath() });
+    const job = await jobs.push('unprocessed', null, { delay: '1h' });
+    const getJob = JobsStore.prototype.getJob;
+    let outcome: string;
+    try {
+      const waited = jobs.wait(job.id, { timeoutMs: 100 });
+      await loop.timeout(20);
+      JobsStore.prototype.getJob = () => Promise.reject(new Error('store unavailable'));
+      outcome = await Promise.race([
+        waited.then(
+          () => 'resolved',
+          (err: Error) => err.message,
+        ),
+        loop.timeout(3_000).then(() => 'hung'),
+      ]);
+    } finally {
+      JobsStore.prototype.getJob = getJob;
+    }
+    t.equal(outcome, `timed out waiting for job ${job.id}`, 'the wait settles with a timeout');
+  });
+  it('service waitFor never sleeps past its deadline', async (t) => {
+    await using svc = await JobsService.open({ path: tempPath() });
+    const job = await svc.push('unprocessed', null, { delay: '1h' });
+    const timeoutMs = 700;
+    // Record when each poll sleep would wake; the service poller is not
+    // started, so every timer armed during the wait is a waitFor sleep.
+    const realSetTimeout = globalThis.setTimeout;
+    const wakes: number[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      wakes.push(Date.now() + (ms ?? 0));
+      return realSetTimeout(fn, ms);
+    }) as typeof setTimeout;
+    const deadline = Date.now() + timeoutMs;
+    let message = '';
+    try {
+      await svc.waitFor(job.id, { timeoutMs });
+    } catch (err) {
+      message = (err as Error).message;
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    t.equal(message, `timed out waiting for job ${job.id} (status: pending)`, 'times out');
+    t.ok(wakes.length > 0, 'polled with sleeps');
+    const latest = Math.max(...wakes);
+    // A small slack absorbs the clock tick between computing the deadline
+    // here and inside waitFor; unclamped 250ms sleeps overshoot by far more.
+    t.ok(latest <= deadline + 5, `last sleep wakes ${latest - deadline}ms after the deadline`);
   });
   it('rejects duplicate task names across processors', async (t) => {
     const a = task({
