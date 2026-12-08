@@ -68,6 +68,8 @@ const _topicEnd = topic(otelRuntimeTopic('jobs', 'job', 'end'));
 const _topicRetry = topic(otelRuntimeTopic('jobs', 'job', 'retry'));
 const _topicDead = topic(otelRuntimeTopic('jobs', 'job', 'dead'));
 const _topicPark = topic(otelRuntimeTopic('jobs', 'job', 'park'));
+const _topicCancel = topic(otelRuntimeTopic('jobs', 'job', 'cancel'));
+const _topicRequeue = topic(otelRuntimeTopic('jobs', 'job', 'requeue'));
 const _topicScheduleFire = topic(otelRuntimeTopic('jobs', 'schedule', 'fire'));
 const _topicLeaseExpire = topic(otelRuntimeTopic('jobs', 'lease', 'expire'));
 
@@ -512,8 +514,10 @@ export class JobsService {
    *
    * @internal
    */
-  cancel(id: string): Promise<boolean> {
-    return this.#store.cancel(id);
+  async cancel(id: string): Promise<boolean> {
+    const changed = await this.#store.cancel(id);
+    if (changed) await this.#publishStateChange(_topicCancel, 'cancel', id);
+    return changed;
   }
   /**
    * Requeue a terminal job for another attempt and wake the scheduler.
@@ -526,8 +530,38 @@ export class JobsService {
    */
   async retry(id: string): Promise<boolean> {
     const changed = await this.#store.retry(id);
-    if (changed) this.#wake();
+    if (changed) {
+      this.#wake();
+      await this.#publishStateChange(_topicRequeue, 'requeue', id);
+    }
     return changed;
+  }
+  /**
+   * Announce a state change made outside a processor attempt.
+   *
+   * Job and queue watchers refresh from these events, so a cancel or requeue
+   * is visible immediately instead of at their next periodic reconcile.
+   *
+   * @internal
+   */
+  async #publishStateChange(
+    channel: typeof _topicCancel,
+    operation: 'cancel' | 'requeue',
+    id: string,
+  ): Promise<void> {
+    if (!channel.hasSubscribers) return;
+    // The change already happened: failing to read its details must not turn
+    // the caller's successful cancel or requeue into a rejection.
+    let job: Awaited<ReturnType<JobsStore['getJob']>> = null;
+    try {
+      job = await this.#store.getJob(id);
+    } catch {}
+    channel.publish(
+      otelRuntimeEvent('jobs', 'job', operation, {
+        jobId: id,
+        ...(job === null ? {} : { task: job.task, queue: job.queue, status: job.status }),
+      }),
+    );
   }
   /**
    * Deliver an external signal to a parked durable job and wake it.

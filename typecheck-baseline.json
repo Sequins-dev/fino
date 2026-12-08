@@ -275,7 +275,7 @@
   "tests/ffi-function.test.ts": 5,
   "tests/ffi-resource.test.ts": 1,
   "tests/ffi.test.ts": 25,
-  "tests/file/disposal.test.ts": 9,
+  "tests/file/disposal.test.ts": 5,
   "tests/file/truncation.test.ts": 1,
   "tests/fixtures/acp-mcp-server.ts": 2,
   "tests/fixtures/cli-otel-child-realms.ts": 1,

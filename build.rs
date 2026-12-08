@@ -231,10 +231,15 @@ fn process_dir(src_root: &Path, src_dir: &Path, out_root: &Path) {
 }
 
 /// Strip TypeScript types from a file and write the result as a .mjs file in OUT_DIR.
+///
+/// The source map is written as the base64 `data:` URL that V8 receives as the
+/// module's source-map URL. Encoding it here, once per build, keeps every Realm
+/// startup from parsing, re-serializing, and base64-encoding each builtin's map;
+/// the loader decodes the JSON lazily only when a stack trace or tool needs it.
 fn process_ts(src_root: &Path, src_path: &Path, out_root: &Path) {
     let rel = src_path.strip_prefix(src_root).unwrap();
     let out_path = out_root.join(rel).with_extension("mjs");
-    let map_path = out_root.join(rel).with_extension("mjs.map");
+    let map_path = out_root.join(rel).with_extension("mjs.mapurl");
 
     fs::create_dir_all(out_path.parent().unwrap()).expect("failed to create output directory");
 
@@ -246,7 +251,7 @@ fn process_ts(src_root: &Path, src_path: &Path, out_root: &Path) {
 
     fs::write(&out_path, stripped.code)
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
-    fs::write(&map_path, stripped.map.to_json_string())
+    fs::write(&map_path, stripped.map.to_data_url())
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", map_path.display()));
 }
 

@@ -19,7 +19,8 @@ use crate::{
 enum BuiltinKind {
     Source {
         code: &'static str,
-        source_map: &'static str,
+        /// Build-time base64 `data:` URL of the module's source map.
+        source_map_url: &'static str,
         /// Virtual source path (without extension) used for relative-import
         /// resolution and import.meta.filename. Stored here so the separate
         /// `builtin_source_path` lookup can be derived from BUILTINS directly,
@@ -35,17 +36,17 @@ type BuiltinEntry = (&'static str, BuiltinKind);
 const LOOP_BACKEND_SRC: &str =
     include_str!(concat!(env!("OUT_DIR"), "/js/internal/runtime/kqueue.mjs"));
 #[cfg(target_os = "macos")]
-const LOOP_BACKEND_MAP: &str = include_str!(concat!(
+const LOOP_BACKEND_MAP_URL: &str = include_str!(concat!(
     env!("OUT_DIR"),
-    "/js/internal/runtime/kqueue.mjs.map"
+    "/js/internal/runtime/kqueue.mjs.mapurl"
 ));
 #[cfg(not(target_os = "macos"))]
 const LOOP_BACKEND_SRC: &str =
     include_str!(concat!(env!("OUT_DIR"), "/js/internal/runtime/linux.mjs"));
 #[cfg(not(target_os = "macos"))]
-const LOOP_BACKEND_MAP: &str = include_str!(concat!(
+const LOOP_BACKEND_MAP_URL: &str = include_str!(concat!(
     env!("OUT_DIR"),
-    "/js/internal/runtime/linux.mjs.map"
+    "/js/internal/runtime/linux.mjs.mapurl"
 ));
 
 macro_rules! source_builtin {
@@ -54,7 +55,12 @@ macro_rules! source_builtin {
             $specifier,
             BuiltinKind::Source {
                 code: include_str!(concat!(env!("OUT_DIR"), "/js/", $path, ".mjs")),
-                source_map: include_str!(concat!(env!("OUT_DIR"), "/js/", $path, ".mjs.map")),
+                source_map_url: include_str!(concat!(
+                    env!("OUT_DIR"),
+                    "/js/",
+                    $path,
+                    ".mjs.mapurl"
+                )),
                 path: $path,
             },
         )
@@ -342,7 +348,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:runtime/loop-backend",
         BuiltinKind::Source {
             code: LOOP_BACKEND_SRC,
-            source_map: LOOP_BACKEND_MAP,
+            source_map_url: LOOP_BACKEND_MAP_URL,
             path: "internal/runtime/loop-backend",
         },
     ),
@@ -1277,8 +1283,8 @@ fn load_builtin_source_override<'s>(
             return None;
         }
     };
-    register_source_map_from_json(scope, spec, &stripped.map);
-    compile_source_module(scope, &stripped.code, spec, Some(stripped.map.as_str()))
+    let source_map_url = register_source_map_from_json(scope, spec, &stripped.map);
+    compile_source_module(scope, &stripped.code, spec, source_map_url.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,7 +1419,7 @@ fn get_source_map(
             .borrow()
             .source_maps
             .get(&resource)
-            .map(|cache| cache.map.to_json_string())
+            .and_then(|cache| cache.map().map(|map| map.to_json_string()))
     });
     match json {
         Some(json) => match v8::String::new(scope, &json) {
@@ -1452,11 +1458,16 @@ fn builtin_source_map(
     mut rv: v8::ReturnValue,
 ) {
     let specifier = args.get(0).to_rust_string_lossy(scope);
-    let map = BUILTINS.iter().find_map(|(candidate, kind)| match kind {
-        BuiltinKind::Source { source_map, .. } if *candidate == specifier => Some(*source_map),
-        _ => None,
-    });
-    match map.and_then(|json| v8::String::new(scope, json)) {
+    let json = BUILTINS
+        .iter()
+        .find_map(|(candidate, kind)| match kind {
+            BuiltinKind::Source { source_map_url, .. } if *candidate == specifier => {
+                Some(*source_map_url)
+            }
+            _ => None,
+        })
+        .and_then(crate::state::source_map_json_from_data_url);
+    match json.and_then(|json| v8::String::new(scope, &json)) {
         Some(value) => rv.set(value.into()),
         None => rv.set(v8::null(scope).into()),
     }
@@ -2245,8 +2256,8 @@ fn get_or_load_builtin_inner<'s>(
         }
 
         Some(ImportDirective::Source { code, source_map }) => {
-            register_source_map_from_json(scope, spec, &source_map);
-            let m = compile_source_module(scope, &code, spec, Some(&source_map))?;
+            let source_map_url = register_source_map_from_json(scope, spec, &source_map);
+            let m = compile_source_module(scope, &code, spec, source_map_url.as_deref())?;
             if let Some(id) = m.script_id() {
                 let mut st = state_rc.borrow_mut();
                 if let Some(path) = source_specifier_path(spec) {
@@ -2266,7 +2277,7 @@ fn get_or_load_builtin_inner<'s>(
         }
 
         Some(ImportDirective::Facade(synthetic_spec)) => {
-            let (code, source_map) = if let Some(module_specifier) = &synthetic_spec.module {
+            let (code, source_map_url) = if let Some(module_specifier) = &synthetic_spec.module {
                 match BUILTINS
                     .iter()
                     .find(|(candidate, _)| *candidate == module_specifier.as_str())
@@ -2274,9 +2285,11 @@ fn get_or_load_builtin_inner<'s>(
                     Some((
                         _,
                         BuiltinKind::Source {
-                            code, source_map, ..
+                            code,
+                            source_map_url,
+                            ..
                         },
-                    )) => ((*code).to_string(), Some(*source_map)),
+                    )) => ((*code).to_string(), Some(*source_map_url)),
                     Some(_) => {
                         let msg = v8::String::new(
                             scope,
@@ -2302,14 +2315,14 @@ fn get_or_load_builtin_inner<'s>(
                     None,
                 )
             };
-            if let Some(source_map) = source_map {
-                register_source_map_from_json(scope, &synthetic_spec.specifier, source_map);
+            if let Some(source_map_url) = source_map_url {
+                register_embedded_source_map(scope, &synthetic_spec.specifier, source_map_url);
             }
             // Compile with the facade specifier so import-rule `from`-clause
             // matching works. Facade specifiers (e.g. "fino:file") fall under
             // fino:* in the default rules, granting access to internal:* without
             // explicit builtin_specifiers registration.
-            let m = compile_source_module(scope, &code, &synthetic_spec.specifier, source_map)?;
+            let m = compile_source_module(scope, &code, &synthetic_spec.specifier, source_map_url)?;
             if let Some(id) = m.script_id() {
                 state_rc
                     .borrow_mut()
@@ -2370,14 +2383,14 @@ fn get_or_load_builtin_inner<'s>(
     let module = match kind {
         BuiltinKind::Source {
             code,
-            source_map,
+            source_map_url,
             path,
         } => {
             let m = if let Some(m) = load_builtin_source_override(scope, spec, path) {
                 m
             } else {
-                register_source_map_from_json(scope, spec, source_map);
-                compile_source_module(scope, code, spec, Some(source_map))?
+                register_embedded_source_map(scope, spec, source_map_url);
+                compile_source_module(scope, code, spec, Some(source_map_url))?
             };
             if let Some(id) = m.script_id() {
                 state_rc
@@ -2442,12 +2455,12 @@ fn load_fs_module_uncached<'s>(
         compile_source_module(scope, &src, &resource_name, None)
     } else if is_typescript(path) || is_mdx(path) || is_sql(path) {
         let stripped = transpile_typescript(scope, path, &text)?;
-        register_source_map_from_json(scope, &resource_name, &stripped.map);
+        let source_map_url = register_source_map_from_json(scope, &resource_name, &stripped.map);
         compile_source_module(
             scope,
             &stripped.code,
             &resource_name,
-            Some(stripped.map.as_str()),
+            source_map_url.as_deref(),
         )
     } else {
         compile_source_module(scope, &text, &resource_name, None)
@@ -2463,12 +2476,11 @@ pub fn compile_source_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source_text: &str,
     resource_name: &str,
-    source_map_json: Option<&str>,
+    source_map_url: Option<&str>,
 ) -> Option<v8::Local<'s, v8::Module>> {
     let name = v8::String::new(scope, resource_name)?;
-    let source_map_url = source_map_json
-        .and_then(|json| SourceMap::from_json_string(json).ok())
-        .and_then(|map| v8::String::new(scope, &map.to_data_url()))
+    let source_map_url = source_map_url
+        .and_then(|url| v8::String::new(scope, url))
         .map(|value| value.into());
     let hdo = v8::PrimitiveArray::new(scope, 1);
     hdo.set(scope, 0, name.into());
@@ -2497,14 +2509,30 @@ pub fn register_source_map(scope: &mut v8::PinScope, resource_name: &str, map: S
     );
 }
 
+/// Decode and register a runtime-produced source map, returning the `data:`
+/// URL to compile the module with, or `None` when the JSON is not a map.
 pub fn register_source_map_from_json(
     scope: &mut v8::PinScope,
     resource_name: &str,
     source_map_json: &str,
+) -> Option<String> {
+    let map = SourceMap::from_json_string(source_map_json).ok()?;
+    let url = map.to_data_url();
+    register_source_map(scope, resource_name, map);
+    Some(url)
+}
+
+/// Register a builtin's build-time source map without decoding it; stack-trace
+/// mapping and `getSourceMap` decode it on first use.
+pub fn register_embedded_source_map(
+    scope: &mut v8::PinScope,
+    resource_name: &str,
+    source_map_url: &'static str,
 ) {
-    if let Ok(map) = SourceMap::from_json_string(source_map_json) {
-        register_source_map(scope, resource_name, map);
-    }
+    get_state(scope).borrow_mut().source_maps.insert(
+        resource_name.to_string(),
+        crate::state::SourceMapCache::from_data_url(source_map_url),
+    );
 }
 
 /// Register a module's script_id as a builtin so `internal:*` imports are

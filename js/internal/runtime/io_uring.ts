@@ -125,6 +125,7 @@
  * @internal
  */
 import { dlopen, Pointer } from 'fino:ffi';
+import { timespecParts } from 'internal:runtime/clock';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -920,8 +921,7 @@ export function removeSignal(loop: IoUringLoop, signo: number): void {
 export function addTimer(loop: IoUringLoop, id: number, ms: number): void {
   const buf = new ArrayBuffer(16);
   const view = new DataView(buf);
-  const sec = Math.floor(ms / 1e3);
-  const nsec = (ms % 1e3) * 1e6;
+  const [sec, nsec] = timespecParts(ms);
   view.setBigInt64(0, BigInt(sec), true);
   view.setBigInt64(8, BigInt(nsec), true);
   loop.timerBufs.set(id, buf);
@@ -1014,8 +1014,7 @@ export function wait(loop: IoUringLoop, timeoutMs: number | null = null): CqeEve
     const waitTimerId = loop.nextWaitTimerId++;
     const buf = new ArrayBuffer(16);
     const view = new DataView(buf);
-    const sec = Math.floor(timeoutMs / 1e3);
-    const nsec = (timeoutMs % 1e3) * 1e6;
+    const [sec, nsec] = timespecParts(timeoutMs);
     view.setBigInt64(0, BigInt(sec), true);
     view.setBigInt64(8, BigInt(nsec), true);
     loop.waitTimerBufs.set(waitTimerId, buf);

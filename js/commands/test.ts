@@ -976,6 +976,8 @@ async function expandArg(arg: string): Promise<string[]> {
  * fall idle before it treats the remainder as a leak.
  */
 const SHUTDOWN_GRACE_MS = 5_000;
+/** How often the runner re-checks for idleness during that grace period. */
+const SHUTDOWN_IDLE_CHECK_MS = 10;
 /**
  * Fail the run if the Realm is still held open once the results are in.
  *
@@ -1050,9 +1052,18 @@ async function importSerialFiles(files: readonly string[], deadlineMs: number): 
 }
 async function reportLeakedHandles(ownsProcess: boolean): Promise<boolean> {
   if (!ownsProcess || !loopAlive()) return false;
-  const grace = loopTimeout(SHUTDOWN_GRACE_MS);
-  grace.unref();
-  await grace;
+  // The command is driven until it settles, so an unreferenced timer still
+  // fires after every other handle has closed. Re-check liveness often: a run
+  // whose last Realm is still tearing down when the results arrive should exit
+  // as soon as it falls idle, not after the whole grace period.
+  const deadline = performance.now() + SHUTDOWN_GRACE_MS;
+  while (loopAlive()) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    const step = loopTimeout(Math.min(SHUTDOWN_IDLE_CHECK_MS, remaining));
+    step.unref();
+    await step;
+  }
   if (!loopAlive()) return false;
   const counts = activeHandleCounts();
   const held = Object.entries(counts)

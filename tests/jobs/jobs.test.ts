@@ -7,6 +7,9 @@ import { task } from 'fino:task';
 import { sqliteAvailable } from 'fino:database/sqlite';
 import { env, exit } from 'fino:process';
 import * as loop from 'internal:runtime/loop';
+import { JobsStore } from 'internal:jobs/store';
+import { topic } from 'fino:context/topic';
+import { otelRuntimeTopic } from 'fino:opentelemetry';
 
 if (!sqliteAvailable) {
   if (env.FINO_REQUIRE_SQLITE === '1') throw new Error('sqlite required but unavailable');
@@ -168,6 +171,118 @@ describe('fino:jobs local mode', () => {
     const done = await jobs.wait(job.id, { timeoutMs: 10_000 });
     t.equal(done.status, 'done', 'requeued job completed');
     t.equal(done.result, 'recovered', 'second run result recorded');
+  });
+  it('announces cancel and requeue so watchers refresh without reconciling', async (t) => {
+    let failFirst = true;
+    const flaky = task({
+      name: 'announced',
+      run: async () => {
+        if (failFirst) {
+          failFirst = false;
+          throw new NonRetryableJobError('first time fails');
+        }
+        return 'recovered';
+      },
+    });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [flaky] });
+    const events: Array<{ operation: string; jobId: unknown; queue: unknown; status: unknown }> =
+      [];
+    const subscriptions = (['cancel', 'requeue'] as const).map((operation) =>
+      topic<Record<string, unknown>>(otelRuntimeTopic('jobs', 'job', operation)).subscribe(
+        (event) => {
+          events.push({ operation, jobId: event.jobId, queue: event.queue, status: event.status });
+        },
+      ),
+    );
+    try {
+      const dead = await jobs.push('announced', null, { queue: 'audit' });
+      t.equal((await jobs.wait(dead.id, { timeoutMs: 10_000 })).status, 'dead');
+      t.equal(await jobs.retry(dead.id), true, 'dead job requeued');
+      t.deepEqual(
+        events,
+        [{ operation: 'requeue', jobId: dead.id, queue: 'audit', status: 'pending' }],
+        'requeue is announced once the store changed',
+      );
+      t.equal((await jobs.wait(dead.id, { timeoutMs: 10_000 })).status, 'done');
+
+      const delayed = await jobs.push('announced', null, { delay: '1h', queue: 'audit' });
+      t.equal(await jobs.cancel(delayed.id), true, 'pending job cancelled');
+      t.equal(await jobs.cancel(delayed.id), false, 'a second cancel changes nothing');
+      t.deepEqual(
+        events.slice(1),
+        [{ operation: 'cancel', jobId: delayed.id, queue: 'audit', status: 'cancelled' }],
+        'only the cancel that changed state is announced',
+      );
+
+      // A watcher refreshes on that event rather than its five-second reconcile.
+      // The requeued job may already be claimed when the watcher reads it, so
+      // any status after `cancelled` shows the refresh happened.
+      const watched = jobs.job(delayed.id);
+      const statuses: string[] = [];
+      let leftCancelled!: () => void;
+      const refreshed = new Promise<void>((resolve) => {
+        leftCancelled = resolve;
+      });
+      const stop = watched.subscribe((value) => {
+        if (!value) return;
+        statuses.push(value.status);
+        if (value.status !== 'cancelled') leftCancelled();
+      });
+      try {
+        while (statuses.length === 0) await loop.timeout(10);
+        t.equal(statuses[0], 'cancelled', 'the watcher starts from the cancelled state');
+        t.equal(await jobs.retry(delayed.id), true, 'cancelled job requeued');
+        const reconcile = loop.timeout(4_000);
+        const winner = await Promise.race([
+          refreshed.then(() => 'event'),
+          reconcile.then(() => 'reconcile'),
+        ]);
+        reconcile.cancel();
+        t.equal(winner, 'event', 'the watcher saw the requeue before any reconcile');
+        t.equal(events.at(-1)?.operation, 'requeue');
+        t.equal((await jobs.wait(delayed.id, { timeoutMs: 10_000 })).status, 'done');
+      } finally {
+        stop();
+      }
+    } finally {
+      for (const subscription of subscriptions) subscription.dispose();
+    }
+  });
+  it('keeps a cancel or requeue that happened when its announcement cannot read the job', async (t) => {
+    const recovering = task({ name: 'announce-unreadable', run: async () => 'ran' });
+    await using jobs = await Jobs.open({ path: tempPath(), tasks: [recovering] });
+    const events: Array<Record<string, unknown>> = [];
+    const subscriptions = (['cancel', 'requeue'] as const).map((operation) =>
+      topic<Record<string, unknown>>(otelRuntimeTopic('jobs', 'job', operation)).subscribe(
+        (event) => {
+          events.push({ operation, jobId: event.jobId, status: event.status });
+        },
+      ),
+    );
+    const job = await jobs.push('announce-unreadable', null, { delay: '1h' });
+    const getJob = JobsStore.prototype.getJob;
+    JobsStore.prototype.getJob = () => Promise.reject(new Error('store unavailable'));
+    let cancelled: boolean;
+    let requeued: boolean;
+    try {
+      cancelled = await jobs.cancel(job.id);
+      requeued = await jobs.retry(job.id);
+    } finally {
+      JobsStore.prototype.getJob = getJob;
+      for (const subscription of subscriptions) subscription.dispose();
+    }
+    t.equal(cancelled, true, 'the cancel still reports its change');
+    t.equal(requeued, true, 'the requeue still reports its change');
+    t.deepEqual(
+      events,
+      [
+        { operation: 'cancel', jobId: job.id, status: undefined },
+        { operation: 'requeue', jobId: job.id, status: undefined },
+      ],
+      'both are announced without the unreadable details',
+    );
+    const done = await jobs.wait(job.id, { timeoutMs: 10_000 });
+    t.equal(done.status, 'done', 'the requeued job was woken and ran');
   });
   it('cancels a pending job', async (t) => {
     const never = task({

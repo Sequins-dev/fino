@@ -5,6 +5,7 @@ import { describe, it } from 'fino:test/test';
 import * as loop from 'internal:runtime/loop';
 import * as backend from 'internal:runtime/loop-backend';
 import * as fileBindings from 'internal:file/bindings';
+import { timespecParts } from 'internal:runtime/clock';
 import * as sock from 'fino:net/socket';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decodeUtf8 = (b: ArrayBuffer | ArrayBufferView): string => new TextDecoder().decode(b);
@@ -121,6 +122,23 @@ describe('Backend contract', () => {
       backend.destroy(raw as never);
     }
   });
+  it('arms timers and waits for fractional millisecond durations', (t) => {
+    // Deadlines computed as `deadline - performance.now()` are fractional;
+    // the io_uring backend once threw converting them to a 64-bit timespec.
+    const raw = backend.create();
+    try {
+      backend.addTimer(raw, 7, 2.345678);
+      let fired = false;
+      for (let i = 0; i < 100 && !fired; i++) {
+        for (const ev of backend.wait(raw, 20.123456)) {
+          if (ev.filter === backend.EVFILT_TIMER && ev.ident === 7) fired = true;
+        }
+      }
+      t.ok(fired, 'the fractional timer fires through a fractional wait');
+    } finally {
+      backend.destroy(raw);
+    }
+  });
   it('removes absent readiness watches from a fresh backend', (t) => {
     const raw = backend.create();
     try {
@@ -132,12 +150,33 @@ describe('Backend contract', () => {
     }
   });
 });
+describe('timespecParts', () => {
+  it('splits milliseconds into whole seconds and integer nanoseconds', (t) => {
+    t.deepEqual(timespecParts(0), [0, 0], 'zero');
+    t.deepEqual(timespecParts(1500), [1, 500_000_000], 'whole milliseconds');
+    t.deepEqual(timespecParts(7.123456789), [0, 7_123_457], 'rounds to the nearest nanosecond');
+    t.deepEqual(timespecParts(999.9999999), [1, 0], 'rounding carries into seconds');
+    t.deepEqual(timespecParts(600_000.25), [600, 250_000], 'large fractional durations');
+    t.deepEqual(timespecParts(-3.5), [0, 0], 'negative durations clamp to zero');
+    let integral = true;
+    for (let i = 0; i < 1000; i++) {
+      const [sec, nsec] = timespecParts(i * 1.000123 + 0.000017);
+      if (!Number.isInteger(sec) || !Number.isInteger(nsec) || nsec >= 1e9) integral = false;
+    }
+    t.ok(integral, 'parts are always integers with nanoseconds below one second');
+  });
+});
 describe('Basic operations', () => {
   it('timeout() resolves after delay', (t) => {
     const t0 = Date.now();
     wait(loop.timeout(50));
     const elapsed = Date.now() - t0;
     t.ok(elapsed >= 40, 'at least 40ms elapsed (' + elapsed + 'ms)');
+  });
+  it('timeout() accepts a fractional delay', (t) => {
+    const t0 = performance.now();
+    wait(loop.timeout(5.678901));
+    t.ok(performance.now() - t0 >= 4, 'the fractional delay elapsed');
   });
   it('multiple sequential timeouts', (t) => {
     for (let i = 0; i < 3; i++) {

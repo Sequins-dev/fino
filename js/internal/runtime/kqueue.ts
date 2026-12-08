@@ -109,6 +109,7 @@
  * @internal
  */
 import { dlopen, Pointer } from 'fino:ffi';
+import { timespecParts } from 'internal:runtime/clock';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -403,8 +404,7 @@ function readI64(view: DataView, offset: number): number {
 function makeTimespec(ms: number | null): ArrayBuffer | null {
   if (ms === null) return null;
   if (ms === 0) return _zeroTs;
-  const sec = Math.floor(ms / 1e3);
-  const nsec = (ms % 1e3) * 1e6;
+  const [sec, nsec] = timespecParts(ms);
   writeI64(_tsView, 0, sec);
   writeI64(_tsView, 8, nsec);
   return _tsBuf;

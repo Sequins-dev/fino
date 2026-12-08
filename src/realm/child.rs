@@ -158,18 +158,20 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
         scope.set_continuation_preserved_embedder_data(initial_frame.into());
 
         let bootstrap_src = include_str!(concat!(env!("OUT_DIR"), "/js/internal/bootstrap.mjs"));
-        let bootstrap_map =
-            include_str!(concat!(env!("OUT_DIR"), "/js/internal/bootstrap.mjs.map"));
+        let bootstrap_map_url = include_str!(concat!(
+            env!("OUT_DIR"),
+            "/js/internal/bootstrap.mjs.mapurl"
+        ));
 
         let t = timing_enabled().then(Instant::now);
         let bootstrap_module = {
             v8::tc_scope!(tc, scope);
-            loader::register_source_map_from_json(tc, "internal/bootstrap.mjs", bootstrap_map);
+            loader::register_embedded_source_map(tc, "internal/bootstrap.mjs", bootstrap_map_url);
             match loader::compile_source_module(
                 tc,
                 bootstrap_src,
                 "internal/bootstrap.mjs",
-                Some(bootstrap_map),
+                Some(bootstrap_map_url),
             ) {
                 Some(m) => m,
                 None => {

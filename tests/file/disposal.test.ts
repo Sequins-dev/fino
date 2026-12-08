@@ -11,32 +11,54 @@ const libc = dlopen(os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6'
   read: { parameters: ['i32', 'buffer', 'usize'], result: 'isize' },
   close: { parameters: ['i32'], result: 'i32' },
 });
+const F_GETFL = 3;
+const F_SETFL = 4;
+const F_SETFD = 2;
+const FD_CLOEXEC = 1;
 function openPipe() {
   const fds = new Int32Array(2);
   if (libc.symbols.pipe(fds.buffer) !== 0) throw new Error('pipe failed');
   const nonblocking = os === 'darwin' ? 4 : 2048;
+  // Close-on-exec keeps processes spawned concurrently by other Realms from
+  // inheriting the write end, which would hold the pipe open past the close
+  // under test.
   if (
-    libc.symbols.fcntl(fds[0], 4, nonblocking) !== 0 ||
-    (libc.symbols.fcntl(fds[0], 3, 0) & nonblocking) === 0
+    libc.symbols.fcntl(fds[0], F_SETFD, FD_CLOEXEC) !== 0 ||
+    libc.symbols.fcntl(fds[1], F_SETFD, FD_CLOEXEC) !== 0 ||
+    libc.symbols.fcntl(fds[0], F_SETFL, nonblocking) !== 0 ||
+    (libc.symbols.fcntl(fds[0], F_GETFL, 0) & nonblocking) === 0
   ) {
     libc.symbols.close(fds[0]);
     libc.symbols.close(fds[1]);
     throw new Error('nonblocking pipe setup failed');
   }
   const buffer = new ArrayBuffer(16);
+  let writerOwned = true;
   return {
-    fd: fds[1],
+    /** Hand the write end to a File, which becomes responsible for closing it. */
+    take(): number {
+      writerOwned = false;
+      return fds[1];
+    },
     // EOF identifies this pipe's write endpoint even if its numeric descriptor
-    // has already been reused by another concurrently running Realm.
+    // has already been reused by another concurrently running Realm. A process
+    // spawned concurrently by another Realm holds a copy of every descriptor
+    // for the microseconds before its exec closes them, so allow a brief
+    // overlap; a descriptor that was never released still reads as open.
     closed() {
-      let count: number;
-      do {
-        count = Number(libc.symbols.read(fds[0], buffer, buffer.byteLength));
-      } while (count > 0);
-      return count === 0;
+      const deadline = performance.now() + 250;
+      for (;;) {
+        let count: number;
+        do {
+          count = Number(libc.symbols.read(fds[0], buffer, buffer.byteLength));
+        } while (count > 0);
+        if (count === 0) return true;
+        if (performance.now() >= deadline) return false;
+      }
     },
     [Symbol.dispose]() {
-      if (!this.closed()) libc.symbols.close(fds[1]);
+      // Never close a handed-off number again: another Realm may reuse it.
+      if (writerOwned) libc.symbols.close(fds[1]);
       libc.symbols.close(fds[0]);
     },
   };
@@ -66,7 +88,7 @@ describe('File disposal after failures', () => {
   for (const sync of [false, true]) {
     it(`releases the descriptor when ${sync ? 'synchronous' : 'asynchronous'} writer flushing throws`, async (t) => {
       using pipe = openPipe();
-      const fd = pipe.fd;
+      const fd = pipe.take();
       t.ok(fd >= 0);
       const file = new File(fd, {}, '/test-pipe', 'w');
       const writer = file.writer();
@@ -92,7 +114,7 @@ describe('File disposal after failures', () => {
   }
   it('disposes the descriptor when the using block throws', async (t) => {
     using pipe = openPipe();
-    const fd = pipe.fd;
+    const fd = pipe.take();
     const failure = new Error('body failed');
     let caught;
     try {
@@ -111,7 +133,7 @@ describe('File disposal after failures', () => {
     const flushFailure = new Error('flush failed');
     let caught;
     try {
-      await using file = new File(pipe.fd, {}, '/test-pipe', 'w');
+      await using file = new File(pipe.take(), {}, '/test-pipe', 'w');
       file.writer().flush = async () => {
         throw flushFailure;
       };
@@ -126,7 +148,7 @@ describe('File disposal after failures', () => {
   });
   it('awaits a close already in progress when disposing after an exception', async (t) => {
     using pipe = openPipe();
-    const fd = pipe.fd;
+    const fd = pipe.take();
     const file = new File(fd, {}, '/test-pipe', 'w');
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {

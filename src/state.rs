@@ -12,13 +12,34 @@ use oxc_sourcemap::{SourceMap, Token};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use v8;
 
-pub struct SourceMapCache {
-    pub map: SourceMap,
-    pub lines: Vec<Vec<Token>>,
+/// Prefix of the base64 JSON `data:` URLs produced by `SourceMap::to_data_url`.
+pub const SOURCE_MAP_DATA_URL_PREFIX: &str = "data:application/json;charset=utf-8;base64,";
+
+/// Decode the JSON text of a source map from its base64 `data:` URL.
+pub fn source_map_json_from_data_url(url: &str) -> Option<String> {
+    let encoded = url.strip_prefix(SOURCE_MAP_DATA_URL_PREFIX)?;
+    let bytes = base64_simd::STANDARD
+        .decode_to_vec(encoded.as_bytes())
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
-impl SourceMapCache {
-    pub fn new(map: SourceMap) -> Self {
+/// Where a registered source map comes from before it is first needed.
+enum SourceMapSource {
+    /// A map the loader already decoded, such as one for a transpiled user module.
+    Decoded(SourceMap),
+    /// A builtin's map embedded at build time as a `data:` URL.
+    Embedded(&'static str),
+}
+
+/// A decoded source map with its tokens grouped by generated line.
+struct IndexedSourceMap {
+    map: SourceMap,
+    lines: Vec<Vec<Token>>,
+}
+
+impl IndexedSourceMap {
+    fn new(map: SourceMap) -> Self {
         let mut lines: Vec<Vec<Token>> = Vec::new();
         for token in map.get_tokens() {
             let dst_line = token.get_dst_line() as usize;
@@ -29,9 +50,58 @@ impl SourceMapCache {
         }
         Self { map, lines }
     }
+}
+
+/// A module's source map, decoded and indexed on first use.
+///
+/// Every Realm registers a map for each module it compiles, but only modules
+/// that appear in a mapped stack trace or coverage report are ever looked up,
+/// so decoding is deferred until then. An undecodable map behaves as absent.
+pub struct SourceMapCache {
+    source: std::cell::RefCell<Option<SourceMapSource>>,
+    indexed: std::cell::OnceCell<Option<IndexedSourceMap>>,
+}
+
+impl SourceMapCache {
+    pub fn new(map: SourceMap) -> Self {
+        Self::from_source(SourceMapSource::Decoded(map))
+    }
+
+    /// Register a build-time `data:` URL without decoding it.
+    pub fn from_data_url(url: &'static str) -> Self {
+        Self::from_source(SourceMapSource::Embedded(url))
+    }
+
+    fn from_source(source: SourceMapSource) -> Self {
+        Self {
+            source: std::cell::RefCell::new(Some(source)),
+            indexed: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn indexed(&self) -> Option<&IndexedSourceMap> {
+        self.indexed
+            .get_or_init(|| {
+                let map = match self.source.borrow_mut().take()? {
+                    SourceMapSource::Decoded(map) => map,
+                    SourceMapSource::Embedded(url) => {
+                        let json = source_map_json_from_data_url(url)?;
+                        SourceMap::from_json_string(&json).ok()?
+                    }
+                };
+                Some(IndexedSourceMap::new(map))
+            })
+            .as_ref()
+    }
+
+    /// The decoded map, or `None` when it could not be decoded.
+    pub fn map(&self) -> Option<&SourceMap> {
+        self.indexed().map(|indexed| &indexed.map)
+    }
 
     pub fn lookup(&self, line: u32, col: u32) -> Option<(String, u32, u32)> {
-        let tokens = self.lines.get(line as usize)?;
+        let indexed = self.indexed()?;
+        let tokens = indexed.lines.get(line as usize)?;
         let idx = match tokens.binary_search_by_key(&col, |token| token.get_dst_col()) {
             Ok(mut index) => {
                 while index > 0 && tokens[index - 1].get_dst_col() == col {
@@ -43,7 +113,7 @@ impl SourceMapCache {
         };
         let token = tokens.get(idx)?;
         let source_id = token.get_source_id()?;
-        let source = self.map.get_source(source_id)?.to_string();
+        let source = indexed.map.get_source(source_id)?.to_string();
         Some((source, token.get_src_line(), token.get_src_col()))
     }
 }
@@ -603,6 +673,74 @@ pub unsafe fn root_queue_ptr(state_rc: &Rc<RefCell<FinoState>>) -> *const v8::Mi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two generated lines: line 0 maps to a.ts 0:0, line 1 col 2 maps to a.ts 1:0.
+    const MAP_JSON: &str = r#"{"version":3,"sources":["a.ts"],"sourcesContent":["let a: number = 1;\nthrow a;\n"],"names":[],"mappings":"AAAA;EACA"}"#;
+
+    fn leak(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+
+    #[test]
+    fn source_map_data_url_round_trips_json() {
+        let map = SourceMap::from_json_string(MAP_JSON).unwrap();
+        let url = map.to_data_url();
+        assert!(url.starts_with(SOURCE_MAP_DATA_URL_PREFIX));
+        assert_eq!(
+            source_map_json_from_data_url(&url).as_deref(),
+            Some(map.to_json_string().as_str())
+        );
+        assert_eq!(
+            source_map_json_from_data_url("data:text/plain;base64,e30="),
+            None
+        );
+        assert_eq!(
+            source_map_json_from_data_url(&format!("{SOURCE_MAP_DATA_URL_PREFIX}%%%")),
+            None
+        );
+    }
+
+    #[test]
+    fn embedded_source_map_decodes_lazily_like_a_decoded_one() {
+        let decoded = SourceMapCache::new(SourceMap::from_json_string(MAP_JSON).unwrap());
+        let url = leak(SourceMap::from_json_string(MAP_JSON).unwrap().to_data_url());
+        let embedded = SourceMapCache::from_data_url(url);
+        assert!(
+            embedded.indexed.get().is_none(),
+            "registration must not decode"
+        );
+
+        for (line, col) in [(0, 0), (0, 5), (1, 2), (1, 9), (1, 0), (2, 0)] {
+            assert_eq!(embedded.lookup(line, col), decoded.lookup(line, col));
+        }
+        assert_eq!(
+            embedded.lookup(1, 4),
+            Some(("a.ts".to_string(), 1, 0)),
+            "column after a token maps to that token"
+        );
+        assert_eq!(embedded.lookup(1, 0), None, "column before the first token");
+        assert_eq!(
+            embedded.map().map(SourceMap::to_json_string),
+            decoded.map().map(SourceMap::to_json_string)
+        );
+    }
+
+    #[test]
+    fn undecodable_embedded_source_map_behaves_as_absent() {
+        for url in [
+            "not a data url",
+            leak(format!("{SOURCE_MAP_DATA_URL_PREFIX}%%%")),
+            leak(format!(
+                "{SOURCE_MAP_DATA_URL_PREFIX}{}",
+                base64_simd::STANDARD.encode_to_string(b"{\"version\":")
+            )),
+        ] {
+            let cache = SourceMapCache::from_data_url(url);
+            assert_eq!(cache.lookup(0, 0), None);
+            assert!(cache.map().is_none());
+            assert!(cache.map().is_none(), "a failed decode is remembered");
+        }
+    }
 
     fn rule(pattern: &str, directive: ImportDirective) -> ImportRule {
         ImportRule {

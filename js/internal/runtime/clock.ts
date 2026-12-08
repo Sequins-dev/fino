@@ -75,3 +75,19 @@ export function timeOriginMillis(): number {
 export function wallMillis(): number {
   return activeClock().wallMillis();
 }
+
+/**
+ * Split a millisecond duration into the whole seconds and nanoseconds of a
+ * kernel `timespec`, rounded to the nearest nanosecond.
+ *
+ * Durations are often fractional (`deadline - performance.now()`), and both
+ * parts must be integers before they are written as 64-bit fields. Negative
+ * durations clamp to zero.
+ *
+ * @internal
+ */
+export function timespecParts(ms: number): [seconds: number, nanoseconds: number] {
+  const total = Math.max(0, Math.round(ms * 1e6));
+  const seconds = Math.floor(total / 1e9);
+  return [seconds, total - seconds * 1e9];
+}
