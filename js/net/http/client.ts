@@ -22,6 +22,11 @@
  * HTTP/2 and HTTP/3 WebSocket attempts reject with a clear Extended CONNECT
  * error until those transports support it.
  *
+ * Without configured `protocols`, sessions negotiate: `https:` connections
+ * offer `h2, http/1.1` through TLS ALPN and cleartext stays on HTTP/1.1. The
+ * cleartext `Upgrade: h2c` mechanism is deliberately not used because
+ * RFC 9113 §3.1 deprecates it (see `HttpSessionProtocol`).
+ *
  * ```ts no_run
  * import { HttpClient } from 'fino:net/http/client';
  *
@@ -41,6 +46,8 @@
  * Learn more:
  * - Fetch: https://fetch.spec.whatwg.org/
  * - HTTP semantics: https://www.rfc-editor.org/rfc/rfc9110
+ * - HTTP/2 (protocol discovery, §3): https://www.rfc-editor.org/rfc/rfc9113
+ * - TLS ALPN: https://www.rfc-editor.org/rfc/rfc7301
  * - Server-Sent Events: https://html.spec.whatwg.org/multipage/server-sent-events.html
  * - WebSocket: https://www.rfc-editor.org/rfc/rfc6455
  */
@@ -74,7 +81,7 @@ import { resolveH3ConnectAddress } from '../../internal/net/http/h3/resolve.ts';
 /**
  * Application-level protocol a client or session may speak.
  *
- * `'http/1.1'` uses persistent, non-pipelined connections and is the default.
+ * `'http/1.1'` uses persistent, non-pipelined connections.
  * `'h2'` multiplexes over persistent HTTP/2 slots. `'h3'` multiplexes over
  * persistent QUIC transports until `reconnect()` or `close()`.
  * The value pins how a session behaves; the actual protocol a given response was
@@ -88,6 +95,33 @@ import { resolveH3ConnectAddress } from '../../internal/net/http/h3/resolve.ts';
  * ```
  */
 export type HttpClientProtocol = 'http/1.1' | 'h2' | 'h3';
+/**
+ * How a session chooses its protocol: one pinned `HttpClientProtocol`, or
+ * `'auto'` negotiation.
+ *
+ * `'auto'` is the default for clients that do not configure `protocols`. Every
+ * connection starts HTTP/1.1-capable:
+ *
+ * - `https:` connections offer `h2, http/1.1` through TLS ALPN, so the
+ *   server's selection is its advertisement of HTTP/2 support (RFC 9113 §3.2,
+ *   RFC 7301). A server that does not select `h2` is spoken to over HTTP/1.1.
+ * - `http:` stays on HTTP/1.1. The cleartext `Upgrade: h2c` mechanism is
+ *   deliberately not used because RFC 9113 §3.1 deprecates it.
+ *
+ * `'auto'` sessions do not follow `Alt-Svc` to HTTP/3; pin `'h3'` to use it.
+ * The protocol a response was actually served on is reported by
+ * `HttpResponse.protocol` and `HttpConnectionInfo.protocol`
+ * (`HttpSession.currentConnection`).
+ *
+ * ```ts no_run
+ * import { HttpClient } from 'fino:net/http/client';
+ *
+ * const client = new HttpClient();
+ * const res = await client.request('https://api.example.com/');
+ * console.log(res.session.protocol, res.protocol); // 'auto' 'h2'
+ * ```
+ */
+export type HttpSessionProtocol = 'auto' | HttpClientProtocol;
 /**
  * Physical transport carrying a connection, reported by `HttpConnectionInfo`.
  *
@@ -212,8 +246,9 @@ function _quicCaFromTls(ca: string | undefined): { file: string } | undefined {
 /**
  * Configuration for `new HttpClient()`.
  *
- * Every field is optional; an empty object yields an HTTP/1.1 client with no
- * base URL and no default headers, so requests must pass absolute URLs. The
+ * Every field is optional; an empty object yields a client that negotiates
+ * its protocol (see `HttpSessionProtocol`'s `'auto'`) with no base URL and no
+ * default headers, so requests must pass absolute URLs. The
  * base URL resolves relative paths for `request()`, `sse()`, `websocket()`, and
  * `webtransport()`. Default headers are merged into every request and can be
  * overridden per call. `protocols` lists preferences in priority order.
@@ -265,7 +300,11 @@ export interface HttpClientOptions {
    * Preferred protocols, in priority order.
    *
    * The first entry is used for `request()` and for sessions that do not pass an
-   * explicit protocol. Defaults to `['http/1.1']`. When the list also contains
+   * explicit protocol. When omitted or empty, sessions negotiate (`'auto'`):
+   * `https:` offers `h2, http/1.1` through TLS ALPN and cleartext stays on
+   * HTTP/1.1 (`Upgrade: h2c` is deliberately not used; RFC 9113 §3.1
+   * deprecates it). An explicit list pins: `['http/1.1']` never offers `h2`,
+   * and `['h3']` always speaks HTTP/3. When the list also contains
    * `'http/1.1'`, `h2` sessions offer both through TLS ALPN and fall back to
    * HTTP/1.1 if the peer does not select h2; without it, an `h2` request fails
    * against a peer that cannot negotiate h2.
@@ -412,8 +451,9 @@ export interface HttpSessionRequest extends HttpRequestInit {
 /**
  * Options for `HttpClient.session()`.
  *
- * `protocol` pins the returned session to a single protocol; when omitted the
- * session adopts the client's first configured protocol. Sessions are cached
+ * `protocol` pins the returned session to a single protocol, or `'auto'` to
+ * negotiate; when omitted the session adopts the client's first configured
+ * protocol, or `'auto'` when the client configures none. Sessions are cached
  * per `protocol:origin`, so requesting the same origin with a different
  * protocol yields a distinct session.
  *
@@ -426,11 +466,11 @@ export interface HttpSessionRequest extends HttpRequestInit {
  */
 export interface HttpSessionOptions {
   /**
-   * Pin the session to one protocol.
+   * Pin the session to one protocol, or `'auto'` to negotiate.
    *
-   * Defaults to the client's first configured protocol.
+   * Defaults to the client's first configured protocol, or `'auto'`.
    */
-  protocol?: HttpClientProtocol;
+  protocol?: HttpSessionProtocol;
 }
 /**
  * Options for `HttpSession.reconnect()`.
@@ -885,7 +925,7 @@ function unsupportedWebSocket(protocol: HttpClientProtocol): Error {
     `WebSocket over ${protocol} requires Extended CONNECT, which is not supported yet`,
   );
 }
-function unsupportedWebTransport(protocol: HttpClientProtocol): Error {
+function unsupportedWebTransport(protocol: HttpSessionProtocol): Error {
   return new Error(`WebTransport over ${protocol} is not supported; use an h3 session`);
 }
 function resolveWebTransportUrl(baseUrl: string | URL | undefined, input: string | URL): URL {
@@ -1282,10 +1322,11 @@ export class HttpSession {
    *
    * An `h2` session created by a client whose `protocols` also list
    * `'http/1.1'` offers both through TLS ALPN and serves requests over
-   * HTTP/1.1 when the peer does not select h2; `HttpResponse.protocol` reports
-   * what was actually negotiated.
+   * HTTP/1.1 when the peer does not select h2. An `'auto'` session negotiates
+   * HTTP/1.1 or `h2`. `HttpResponse.protocol` and
+   * `currentConnection.protocol` report what was actually negotiated.
    */
-  readonly protocol: HttpClientProtocol;
+  readonly protocol: HttpSessionProtocol;
   /**
    * Bind a session to a client, origin, protocol, and default headers.
    *
@@ -1296,7 +1337,7 @@ export class HttpSession {
   constructor(
     client: HttpClient,
     origin: URL,
-    protocol: HttpClientProtocol,
+    protocol: HttpSessionProtocol,
     headers: Headers,
     fallback = false,
   ) {
@@ -1659,8 +1700,9 @@ export class HttpSession {
             referrerPolicy: init.referrerPolicy,
             trailers: init.trailers,
             tls: init.tls ?? this.#client.tls,
-            // 'auto' offers h2 then http/1.1 through ALPN; poolSlot keeps it off Alt-Svc h3.
-            protocol: this.#fallback ? 'auto' : this.protocol,
+            // 'auto' offers h2 then http/1.1 through ALPN (cleartext stays h1);
+            // poolSlot keeps it off Alt-Svc h3.
+            protocol: this.#fallback || this.protocol === 'auto' ? 'auto' : this.protocol,
             poolSlot: `${this.id}:${slot}`,
             decompress: init.decompress ?? this.#client.decompress,
             maxBufferedBodyBytes: this.#client.maxBufferedResponseBytes,
@@ -1800,15 +1842,16 @@ export class HttpSession {
    * Open a WebSocket pinned to this session's origin and headers.
    *
    * Rewrites the URL scheme to `ws:`/`wss:`, merges session headers into the
-   * upgrade request, and resolves once the socket is open. Only HTTP/1.1
-   * sessions are supported; an `h2` or `h3` session throws because WebSocket
+   * upgrade request, and resolves once the socket is open. Only HTTP/1.1 and
+   * `'auto'` sessions are supported (both upgrade over HTTP/1.1); an `h2` or
+   * `h3` session throws because WebSocket
    * over those protocols needs Extended CONNECT, which is not yet implemented.
    */
   async websocket(
     path: string | URL,
     options: HttpWebSocketOptions = {},
   ): Promise<WebSocketConnection> {
-    if (this.protocol !== 'http/1.1') throw unsupportedWebSocket(this.protocol);
+    if (this.protocol === 'h2' || this.protocol === 'h3') throw unsupportedWebSocket(this.protocol);
     const url = resolveWebSocketUrl(this.#baseUrl, path);
     const headers = mergeHeaders(this.#headers, options.headers);
     const socket = WebSocketConnection.connect(url, {
@@ -1926,7 +1969,7 @@ export class HttpSession {
 export class HttpClient {
   readonly #baseUrl?: URL;
   readonly #headers: Headers;
-  readonly #protocols: readonly HttpClientProtocol[];
+  readonly #protocols: readonly HttpSessionProtocol[];
   readonly #sessions = new Map<string, HttpSession>();
   #closed = false;
   /**
@@ -1950,15 +1993,18 @@ export class HttpClient {
   /**
    * Create a client with the given default policy.
    *
-   * All options are optional; the defaults are no base URL, no headers, and the
-   * single protocol `http/1.1`. Throws `TypeError` if `baseUrl` is not an
+   * All options are optional; the defaults are no base URL, no headers, and
+   * `'auto'` protocol negotiation. Throws `TypeError` if `baseUrl` is not an
    * `http:` or `https:` URL.
    */
   constructor(options: HttpClientOptions = {}) {
     this.#baseUrl =
       options.baseUrl !== undefined ? resolveHttpUrl(undefined, options.baseUrl) : undefined;
     this.#headers = new Headers(options.headers);
-    this.#protocols = options.protocols ?? ['http/1.1'];
+    this.#protocols =
+      options.protocols === undefined || options.protocols.length === 0
+        ? ['auto']
+        : options.protocols;
     this.tls = options.tls;
     this.connections = positiveInteger(options.connections ?? 1, 'connections');
     this.maxConcurrentStreams = positiveInteger(
@@ -1980,8 +2026,8 @@ export class HttpClient {
   #assertOpen(): void {
     if (this.#closed) throw new Error('HTTP client closed');
   }
-  async #sessionFor(url: URL, protocol?: HttpClientProtocol): Promise<HttpSession> {
-    const selected = protocol ?? this.#protocols[0] ?? 'http/1.1';
+  async #sessionFor(url: URL, protocol?: HttpSessionProtocol): Promise<HttpSession> {
+    const selected = protocol ?? this.#protocols[0]!;
     const key = `${selected}:${url.origin}`;
     let session = this.#sessions.get(key);
     if (session === undefined || session.state === 'closed') {
@@ -2002,7 +2048,8 @@ export class HttpClient {
    * Accepts a string, `URL`, or Fetch `Request`; a `Request` contributes its
    * method, headers, and body, which `init` can still override. The target is
    * resolved against the client base URL, routed through the pooled session for
-   * its origin, and sent on the client's first protocol. Throws `TypeError` for
+   * its origin, and sent on the client's first protocol (negotiated by default).
+   * Throws `TypeError` for
    * non-HTTP(S) URLs and throws if the client has been closed.
    *
    * ```ts no_run

@@ -32,7 +32,27 @@ const client = new HttpClient({
 });
 ```
 
-`protocols` lists the protocols the client may speak, in priority order, and defaults to `['http/1.1']`. The first entry is used by `request()` and by sessions created without an explicit `protocol`. With `['h2', 'http/1.1']`, HTTPS requests offer both through TLS ALPN: the peer's choice wins, and `response.protocol` reports `'http/1.1'` when a server cannot speak HTTP/2. With `['h2']` alone, a request to such a server fails instead of falling back. The global `fetch()` negotiates independently of this field.
+`protocols` lists the protocols the client may speak, in priority order. The first entry is used by `request()` and by sessions created without an explicit `protocol`.
+
+### Default negotiation
+
+When `protocols` is omitted (or empty), sessions negotiate (`session.protocol === 'auto'`):
+
+- Every connection starts HTTP/1.1-capable. Over `https:` the TLS handshake offers `h2, http/1.1` through ALPN, so the server's selection is its advertisement of HTTP/2 support ([RFC 9113 §3.2](https://www.rfc-editor.org/rfc/rfc9113#section-3.2), [RFC 7301](https://www.rfc-editor.org/rfc/rfc7301)). A server that does not select `h2` is spoken to over HTTP/1.1.
+- Cleartext `http:` stays on HTTP/1.1. The `Upgrade: h2c` mechanism is deliberately not used because [RFC 9113 §3.1](https://www.rfc-editor.org/rfc/rfc9113#section-3.1) deprecates it.
+- Negotiating sessions do not follow `Alt-Svc` advertisements to HTTP/3; use `protocols: ['h3']` (or an explicit H3 session) to speak HTTP/3.
+
+`response.protocol` and `response.connection.protocol` (also `session.currentConnection.protocol`) report what each request was actually served on:
+
+```ts
+const client = new HttpClient({ baseUrl: 'https://api.example.com' });
+const res = await client.request('/users');
+console.log(res.session.protocol, res.protocol); // 'auto' 'h2' (when the server selects h2)
+```
+
+### Explicit protocol lists
+
+An explicit list pins behavior. `['http/1.1']` never offers `h2`. With `['h2', 'http/1.1']`, HTTPS requests offer both through TLS ALPN: the peer's choice wins, and `response.protocol` reports `'http/1.1'` when a server cannot speak HTTP/2. With `['h2']` alone, a request to such a server fails instead of falling back. Use `['h3']` to require HTTP/3.
 
 ## request() and fetch()
 
