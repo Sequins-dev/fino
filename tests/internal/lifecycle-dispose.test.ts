@@ -382,10 +382,10 @@ describe('lifecycle disposal', () => {
       new ClusterClient(clientTransport as never, 'node-a') as never,
       'stop',
     );
-    t.ok(clientTransport.closed >= 1, 'cluster client closed its transport');
+    t.equal(clientTransport.closed, 1, 'repeated stops close the cluster client transport once');
     const seedTransport = new FakeTransport('seed');
     await checkDisposal(t, 'SeedServer', new SeedServer(seedTransport as never) as never, 'stop');
-    t.ok(seedTransport.closed >= 1, 'seed closed its transport');
+    t.equal(seedTransport.closed, 1, 'repeated stops close the seed transport once');
   });
 
   it('OpenTelemetry components dispose through shutdown()', async (t) => {

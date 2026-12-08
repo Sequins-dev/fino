@@ -273,6 +273,8 @@ export class ClusterClient {
    * @internal
    */
   #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  /** The single stop, shared by repeated stop() and disposal calls. */
+  #stopped: Promise<void> | null = null;
   /**
    * Create a worker-side cluster client.
    *
@@ -447,8 +449,8 @@ export class ClusterClient {
    * Stop heartbeats, close relays, reject pending spawns, and close transport.
    *
    * Realm-exit waiters are invoked with an error message so `Realm.run()` and
-   * `Realm.call()` settle instead of hanging. Calling `stop()` repeatedly is
-   * tolerated, but the closed transport cannot be reused.
+   * `Realm.call()` settle instead of hanging. Repeated calls share the first
+   * stop, so the transport is closed once; it cannot be reused afterwards.
    *
    * ```ts no_run
    * import { ClusterClient } from 'internal:cluster/client';
@@ -456,7 +458,11 @@ export class ClusterClient {
    * await client.stop();
    * ```
    */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.#stopped ??= this.#stop();
+    return this.#stopped;
+  }
+  async #stop(): Promise<void> {
     if (this.#heartbeatTimer !== null) {
       clearInterval(this.#heartbeatTimer);
       this.#heartbeatTimer = null;
