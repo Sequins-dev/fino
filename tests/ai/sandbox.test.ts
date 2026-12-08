@@ -2,7 +2,7 @@ import { describe, it } from 'fino:test/test';
 import { topic } from 'fino:context/topic';
 import { DiskFileSystem } from 'fino:file';
 import { AISandbox, type SandboxAuditEvent } from 'fino:ai/sandbox';
-import { serveHttp } from 'fino:net/http/server';
+import { serveHttp, type HttpHandlerResult } from 'fino:net/http/server';
 import { Process, processSandboxCapabilities } from 'fino:process';
 import { sleep } from 'fino:retry';
 
@@ -20,6 +20,8 @@ async function rejection(run: () => Promise<unknown>): Promise<unknown> {
   }
   throw new Error('expected rejection');
 }
+/** The global Response type differs nominally from the server's handler result. */
+const respond = (response: Response) => response as unknown as HttpHandlerResult;
 function strictProcessExecAvailable(): boolean {
   const capabilities = processSandboxCapabilities();
   const requiredFeature = capabilities.platform === 'linux' ? 'landlock' : 'macos-seatbelt';
@@ -260,6 +262,114 @@ describe('AI sandbox', () => {
       };
       t.equal(result.status, 200);
       t.equal(result.body, 'GET:/allowed');
+    } finally {
+      sandbox.terminate();
+      await server.close();
+    }
+  });
+  it('mediates the global fetch through the network grant', async (t) => {
+    const server = serveHttp({ port: 0 }, async (request) => {
+      const body = new Uint8Array(await request.arrayBuffer());
+      return respond(
+        new Response(new Uint8Array([...body].reverse()), {
+          status: 201,
+          statusText: 'Made',
+          headers: {
+            'x-echo': `${request.method} ${request.headers.get('x-probe')}`,
+          },
+        }),
+      );
+    });
+    const origin = `http://127.0.0.1:${server.port}`;
+    const events: SandboxAuditEvent[] = [];
+    const handle = topic<SandboxAuditEvent>('fino:ai/sandbox').subscribe((event) =>
+      events.push(event),
+    );
+    const sandbox = new AISandbox(
+      `
+      export default async (origin: string) => {
+        const response = await fetch(origin + '/upload', {
+          method: 'POST',
+          headers: { 'x-probe': 'yes' },
+          body: new Uint8Array([1, 2, 3]),
+        });
+        let denied = '';
+        try {
+          await fetch('http://127.0.0.1:1/other');
+        } catch (error) {
+          denied = String(error);
+        }
+        return {
+          isResponse: response instanceof Response,
+          status: response.status,
+          statusText: response.statusText,
+          url: response.url,
+          echo: response.headers.get('x-echo'),
+          body: [...new Uint8Array(await response.arrayBuffer())],
+          denied,
+          webSocket: typeof globalThis.WebSocket,
+        };
+      };
+    `,
+      { network: { origins: [origin], methods: ['POST'] } },
+    );
+    try {
+      const result = (await sandbox.call(origin)) as Record<string, unknown>;
+      t.deepEqual(
+        { ...result, denied: undefined },
+        {
+          isResponse: true,
+          status: 201,
+          statusText: 'Made',
+          url: `${origin}/upload`,
+          echo: 'POST yes',
+          body: [3, 2, 1],
+          denied: undefined,
+          webSocket: 'undefined',
+        },
+      );
+      t.match(String(result.denied), /network request is not granted: GET/i);
+      t.ok(
+        events.some(
+          (event) =>
+            event.capability === 'network' && event.outcome === 'used' && event.target === origin,
+        ),
+      );
+      t.ok(events.some((event) => event.capability === 'network' && event.outcome === 'denied'));
+    } finally {
+      sandbox.terminate();
+      handle.dispose();
+      await server.close();
+    }
+  });
+  it('bounds mediated fetch responses and refuses redirects', async (t) => {
+    const server = serveHttp({ port: 0 }, (request) =>
+      new URL(request.url).pathname === '/redirect'
+        ? respond(new Response(null, { status: 302, headers: { location: '/large' } }))
+        : respond(new Response('x'.repeat(64))),
+    );
+    const origin = `http://127.0.0.1:${server.port}`;
+    const sandbox = new AISandbox(
+      `
+      const attempt = async (url: string) => {
+        try {
+          await fetch(url);
+          return 'ok';
+        } catch (error) {
+          return String(error);
+        }
+      };
+      export default async (origin: string) => ({
+        large: await attempt(origin + '/large'),
+        redirect: await attempt(origin + '/redirect'),
+      });
+    `,
+      { network: { origins: [origin] }, resources: { maxNetworkBytes: 16 } },
+    );
+    try {
+      const result = (await sandbox.call(origin)) as { large: string; redirect: string };
+      t.match(result.large, /byte limit/i);
+      t.ok(result.redirect !== 'ok', `redirect refused: ${result.redirect}`);
     } finally {
       sandbox.terminate();
       await server.close();

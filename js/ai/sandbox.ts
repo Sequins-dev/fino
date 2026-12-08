@@ -6,6 +6,15 @@
  * in that synthetic module is checked and executed by the parent. Ambient
  * network globals are removed before user source evaluates.
  *
+ * With a `network` grant, the child's global `fetch` is a mediated
+ * implementation rather than ambient network: it serializes the standard
+ * `Request` into the parent's `request` capability, the parent checks the
+ * origin and method allowlist, performs the request without following
+ * redirects, bounds the body by `resources.maxNetworkBytes`, and the child
+ * receives a standard `Response`. Without a grant, `fetch` stays undefined.
+ * `WebSocket`, `EventSource`, and other streaming network globals are always
+ * removed. `fetchText()` remains for code that wants a plain-text result.
+ *
  * Grants are explicit values, not booleans: filesystem grants name roots
  * (enforced by a `ScopedFileSystem` from `fino:file/scoped`, so traversal,
  * link escapes, and existence probes outside them are denied),
@@ -33,6 +42,17 @@
  *   filesystem: { read: ['/srv/input'] },
  * });
  * console.log(await sandbox.call('/srv/input/prompt.txt'));
+ * ```
+ *
+ * ```ts no_run
+ * import { AISandbox } from 'fino:ai/sandbox';
+ *
+ * // `fetch` here is mediated by the parent; other origins are denied.
+ * using sandbox = new AISandbox(
+ *   `export default async () => (await fetch('https://api.example.com/v1/items')).json();`,
+ *   { network: { origins: ['https://api.example.com'] } },
+ * );
+ * console.log(await sandbox.call());
  * ```
  */
 import { collectBytes } from 'fino:bytes';
@@ -142,6 +162,35 @@ export class SandboxDeniedError extends Error {
     this.target = target;
   }
 }
+/**
+ * Serialized request accepted by the `request` capability. Sandbox code
+ * normally calls the global `fetch`, which produces this shape.
+ */
+export interface SandboxRequest {
+  /** Absolute `http:` or `https:` URL. */
+  url: string;
+  /** HTTP method. Defaults to `GET`. */
+  method?: string;
+  /** Header name/value pairs. */
+  headers?: [string, string][];
+  /** Request body bytes. */
+  body?: Uint8Array;
+}
+/**
+ * Serialized response returned by the `request` capability.
+ */
+export interface SandboxResponse {
+  /** Final response URL. */
+  url: string;
+  /** HTTP status code. */
+  status: number;
+  /** HTTP status text. */
+  statusText: string;
+  /** Header name/value pairs. */
+  headers: [string, string][];
+  /** Response body bytes, bounded by `resources.maxNetworkBytes`. */
+  body: Uint8Array;
+}
 interface NormalizedResources {
   maxOperations: number;
   maxReadBytes: number;
@@ -221,14 +270,51 @@ async function collectShared(
   return collectBytes(checkedChunks());
 }
 
-function hardenedSource(source: string): string {
-  return `
+/**
+ * Child-side `fetch` that serializes a standard `Request` into the parent's
+ * `request` capability and rebuilds a standard `Response`. The parent applies
+ * the network grant; the child never holds a socket.
+ */
+const MEDIATED_FETCH = `
+import { request as __finoSandboxRequest } from '${CAPABILITY_SPECIFIER}';
+const __finoNullBodyStatus = new Set([101, 103, 204, 205, 304]);
+const __finoSandboxFetch = async function fetch(input, init) {
+  const request = new Request(input, init);
+  const signal = request.signal;
+  signal.throwIfAborted();
+  const body = request.body === null ? undefined : new Uint8Array(await request.arrayBuffer());
+  const pending = __finoSandboxRequest({
+    url: request.url,
+    method: request.method,
+    headers: [...request.headers],
+    body,
+  });
+  const result = await new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+  const response = new Response(__finoNullBodyStatus.has(result.status) ? null : result.body, {
+    status: result.status,
+    statusText: result.statusText,
+    headers: result.headers,
+  });
+  Object.defineProperty(response, 'url', { value: result.url });
+  return response;
+};
+`;
+/**
+ * Remove ambient network globals before user source evaluates. With a network
+ * grant, `fetch` is replaced by the Facade-mediated implementation instead.
+ */
+function hardenedSource(source: string, mediatedFetch: boolean): string {
+  return `${mediatedFetch ? MEDIATED_FETCH : ''}
 for (const name of [
   'fetch', 'EventSource', 'WebSocket', 'WebTransport',
   'WebTransportDatagramDuplexStream', 'BroadcastChannel'
 ]) {
   Object.defineProperty(globalThis, name, {
-    value: undefined,
+    value: ${mediatedFetch ? "name === 'fetch' ? __finoSandboxFetch : undefined" : 'undefined'},
     writable: false,
     enumerable: false,
     configurable: false,
@@ -314,6 +400,53 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
         }
       };
     };
+    /** Authorize one HTTP request against the network grant, then perform it. */
+    const send = <T>(
+      target: string,
+      requestedMethod: unknown,
+      headers: HeadersInit | undefined,
+      body: string | Uint8Array | undefined,
+      shape: (response: SandboxResponse) => T,
+    ): Promise<T> => {
+      let parsed: URL;
+      try {
+        parsed = new URL(target);
+      } catch {
+        deny('network', `Network URL is invalid: ${target}`, target);
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        deny('network', `Network protocol is not granted: ${parsed.protocol}`, parsed.protocol);
+      }
+      const method = String(requestedMethod ?? 'GET').toUpperCase();
+      if (!origins.has(parsed.origin) || !methods.has(method)) {
+        deny('network', `Network request is not granted: ${method} ${target}`, parsed.origin);
+      }
+      return consume(
+        'network',
+        parsed.origin,
+      )(async () => {
+        if (this.#lifetime.signal.aborted) throw this.#lifetime.signal.reason;
+        // Redirects could leave the granted origins, so they are never followed.
+        const response = await fetch(parsed.href, {
+          method,
+          headers,
+          ...(body === undefined ? {} : { body: body as BodyInit }),
+          redirect: 'error',
+          signal: this.#lifetime.signal,
+        });
+        const bytes =
+          response.body === null
+            ? new Uint8Array()
+            : await collect(response.body, this.#resources.maxNetworkBytes);
+        return shape({
+          url: response.url || parsed.href,
+          status: response.status,
+          statusText: response.statusText,
+          headers: [...response.headers],
+          body: bytes,
+        });
+      });
+    };
     const createFacade = () =>
       new Facade(CAPABILITY_SPECIFIER, [
         'environment',
@@ -321,6 +454,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
         'readText',
         'writeText',
         'fetchText',
+        'request',
         'spawn',
       ])
         .handle('environment', (name) => {
@@ -381,61 +515,33 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
             await files.writeFile(canonical, bytes);
           });
         })
-        .handle('fetchText', async (url, init) => {
-          const target = String(url);
-          let parsed: URL;
-          try {
-            parsed = new URL(target);
-          } catch {
-            deny('network', `Network URL is invalid: ${target}`, target);
+        .handle('fetchText', (url, init) => {
+          const options = (init ?? {}) as {
+            method?: unknown;
+            headers?: HeadersInit;
+            body?: string;
+          };
+          return send(String(url), options.method, options.headers, options.body, (response) => ({
+            status: response.status,
+            headers: Object.fromEntries(response.headers),
+            body: decoder.decode(response.body),
+          }));
+        })
+        .handle('request', (input) => {
+          const request = (input ?? {}) as Partial<SandboxRequest>;
+          const body = request.body;
+          if (body !== undefined && !(body instanceof Uint8Array)) {
+            deny('network', 'Network request body must be bytes');
           }
-          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-            deny('network', `Network protocol is not granted: ${parsed.protocol}`, parsed.protocol);
-          }
-          const method = String(
-            (
-              init as
-                | {
-                    method?: unknown;
-                  }
-                | undefined
-            )?.method ?? 'GET',
-          ).toUpperCase();
-          if (!origins.has(parsed.origin) || !methods.has(method)) {
-            deny('network', `Network request is not granted: ${method} ${target}`, parsed.origin);
-          }
-          return consume(
-            'network',
-            parsed.origin,
-          )(async () => {
-            const response = await fetch(target, {
-              method,
-              headers: (
-                init as
-                  | {
-                      headers?: HeadersInit;
-                    }
-                  | undefined
-              )?.headers,
-              body: (
-                init as
-                  | {
-                      body?: string;
-                    }
-                  | undefined
-              )?.body,
-              redirect: 'error',
-            });
-            const body =
-              response.body === null
-                ? new Uint8Array()
-                : await collect(response.body, this.#resources.maxNetworkBytes);
-            return {
-              status: response.status,
-              headers: Object.fromEntries(response.headers),
-              body: decoder.decode(body),
-            };
-          });
+          return send(
+            String(request.url),
+            request.method,
+            Array.isArray(request.headers)
+              ? request.headers.map(([k, v]): [string, string] => [String(k), String(v)])
+              : undefined,
+            body,
+            (response) => response,
+          );
         })
         .handle('spawn', async (command, args) => {
           const executable = String(command);
@@ -516,7 +622,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
           });
         });
     this.#createRealm = () =>
-      Realm.fromSource<F>(hardenedSource(source), {
+      Realm.fromSource<F>(hardenedSource(source, options.network !== undefined), {
         process: true,
         otlpEndpoint: false,
         overrides: ImportMap.deny([
