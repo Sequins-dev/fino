@@ -205,6 +205,21 @@ describe('ModelRegistry', () => {
     });
     t.equal(direct.id, 'gpt-4o');
   });
+  it('provider createModel passes per-model pricing through', async (t) => {
+    const pricing = { inputPer1M: .5, outputPer1M: 1.5 };
+    const o = await openaiProvider({ apiKey: 'k', client: fakeClient([]) as never }).createModel(
+      'gpt-x',
+      {
+        pricing,
+      },
+    );
+    const a = await anthropicProvider({ apiKey: 'k', client: fakeClient([]) as never }).createModel(
+      'claude-x',
+      { pricing },
+    );
+    t.deepEqual(o.pricing, pricing);
+    t.deepEqual(a.pricing, pricing);
+  });
   it('throws ModelError when model listing fails', async (t) => {
     const provider = openaiProvider({
       apiKey: 'openai-key',

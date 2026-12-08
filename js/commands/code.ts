@@ -28,8 +28,9 @@
  *
  * `--max-cost <usd>` caps what this invocation spends across the agent and
  * its sub-agents: the model call that would exceed it fails and ends the
- * turn. Spend is priced from `fino:ai/context`'s `PRICING`, so a model
- * missing from that table is refused rather than counted as free.
+ * turn. Spend is priced from the model's own `pricing` (local models are
+ * free) or `fino:ai/context`'s `PRICING`, so a model neither prices is
+ * refused rather than counted as free.
  *
  * Besides the file tools and `shell`, the agent gets Fino's own commands as
  * tools: `docs_search` and `docs_show` over the project's `fino doc build`

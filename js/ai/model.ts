@@ -60,6 +60,7 @@ import {
   LocalModelUnsupportedError as SharedLocalModelUnsupportedError,
 } from 'internal:ai/model/local';
 import type { ReadonlySignal } from 'fino:signals';
+import type { Pricing } from 'fino:ai/context';
 /**
  * Chat message role understood by all providers.
  *
@@ -726,6 +727,14 @@ export interface ChatModel {
    */
   readonly capabilities?: ModelCapabilities;
   /**
+   * Per-million-token USD pricing for this model, when known.
+   *
+   * Providers fill this when they know the rate (local models are priced at
+   * zero); callers can set it through construction options. Budgets with a
+   * `usd` limit reject a model whose pricing cannot be resolved.
+   */
+  readonly pricing?: Pricing;
+  /**
    * Start a streaming generation.
    *
    * This is the canonical execution path; adapters implement streaming first
@@ -820,6 +829,13 @@ export interface ModelCreateOptions {
    * Additional provider headers merged with the provider's configured headers.
    */
   headers?: Record<string, string>;
+  /**
+   * Per-million-token USD pricing exposed as `Model.pricing`.
+   *
+   * Set this for models the built-in `PRICING` table does not cover so USD
+   * budgets and cost accounting can price them.
+   */
+  pricing?: Pricing;
 }
 /**
  * Discovered model entry returned by a `ModelProvider`.
@@ -859,6 +875,10 @@ export interface ModelInfo {
    * Capabilities inferred by the provider adapter for this model.
    */
   readonly capabilities?: Model['capabilities'];
+  /**
+   * Per-million-token USD pricing the provider knows for this model id.
+   */
+  readonly pricing?: Pricing;
   /**
    * Raw provider metadata for callers that need provider-specific fields.
    */
@@ -976,6 +996,12 @@ export interface ProviderOptions {
   providerOptions?: Record<string, unknown>;
   /** Embedding vector dimensions for providers that support embeddings. */
   dimensions?: number;
+  /**
+   * Per-million-token USD pricing exposed as `Model.pricing` by the
+   * single-model factories. Provider factories take pricing per
+   * `createModel()` call instead.
+   */
+  pricing?: Pricing;
 }
 /**
  * Option and source types for the local llama.cpp adapter, re-exported so

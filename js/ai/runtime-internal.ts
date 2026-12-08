@@ -84,11 +84,12 @@ import type { SkillRegistry } from 'fino:ai/skill';
 import {
   MessageHistory,
   appendOnlyHistoryStrategy,
-  costOf,
   estimateTokens,
-  PRICING,
+  resolvePricing,
+  usageCost,
 } from 'fino:ai/context';
-import type { HistoryStrategy } from 'fino:ai/context';
+import type { HistoryStrategy, Pricing } from 'fino:ai/context';
+import { BudgetPricingError } from 'fino:ai/budget';
 import type { Budget, BudgetLease } from 'fino:ai/budget';
 import { Channel } from 'internal:stream';
 import type { Reader } from 'internal:stream';
@@ -758,6 +759,37 @@ export interface AgentRuntimeOptions {
    * model-facing history view.
    */
   budget?: Budget;
+  /**
+   * Per-model USD pricing keyed by model name, used for `state.cost` and
+   * budget accounting.
+   *
+   * Takes precedence over the budget's `pricing`, the model's own `pricing`,
+   * and the built-in `PRICING` table. When the budget has a `usd` limit and
+   * none of these price the primary or a fallback model, the agent throws
+   * `BudgetPricingError` rather than counting that model as free.
+   */
+  pricing?: Record<string, Pricing>;
+}
+/**
+ * Throw `BudgetPricingError` when `opts.budget` enforces a `usd` limit and
+ * the primary or a fallback model has no resolvable pricing.
+ *
+ * Shared by `agent()` (configuration time) and each model call (a grant can
+ * add a `usd` limit later) so both apply the same resolution order.
+ */
+export function assertBudgetPriced(opts: {
+  model: Model;
+  fallback?: Model[] | undefined;
+  budget?: Budget | undefined;
+  pricing?: Record<string, Pricing> | undefined;
+}): void {
+  const budget = opts.budget;
+  if (!budget?.hasUsdLimit) return;
+  for (const model of [opts.model, ...(opts.fallback ?? [])]) {
+    if (!resolvePricing(model, opts.pricing, budget.pricing)) {
+      throw new BudgetPricingError(model.name);
+    }
+  }
 }
 let runCounter = 0;
 function newRunId(): string {
@@ -1085,6 +1117,7 @@ export class AgentRuntime {
   #historyStrategy: HistoryStrategy;
   #budgetTokens: number;
   #budget?: Budget;
+  #pricing: Record<string, Pricing> | undefined;
   /**
    * Builds the runtime from resolved options.
    *
@@ -1104,6 +1137,8 @@ export class AgentRuntime {
     this.#historyStrategy = opts.history ?? appendOnlyHistoryStrategy();
     this.#budgetTokens = opts.budgetTokens ?? 2e5;
     this.#budget = opts.budget;
+    this.#pricing = opts.pricing;
+    this.#assertBudgetPriced();
     let baseInstructions = opts.instructions;
     const baseTools = [...(opts.tools ?? [])];
     if (opts.skills) {
@@ -1344,6 +1379,8 @@ export class AgentRuntime {
     };
     let budgetLease: BudgetLease | undefined;
     if (this.#budget) {
+      // Re-checked per call: a grant can add a usd limit after construction.
+      this.#assertBudgetPriced();
       const predictedUsage = {
         inputTokens: estimateTokens(effectiveMessages),
         outputTokens: this.#defaults.maxTokens ?? 4096,
@@ -1351,7 +1388,7 @@ export class AgentRuntime {
       try {
         budgetLease = this.#budget.reserve({
           tokens: predictedUsage.inputTokens + predictedUsage.outputTokens,
-          usd: costOf(predictedUsage, this.#model.name, PRICING),
+          usd: this.#costOf(predictedUsage, this.#model),
         });
       } catch (error) {
         if (error instanceof SuspendSignal) {
@@ -1409,7 +1446,7 @@ export class AgentRuntime {
           budgetLease?.release();
           throw error;
         }
-        budgetLease?.commit(rawTurn.usage, costOf(rawTurn.usage, activeModel.name, PRICING));
+        budgetLease?.commit(rawTurn.usage, this.#costOf(rawTurn.usage, activeModel));
         const elapsed = (Date.now() - t0) / 1e3;
         let turnText = rawTurn.text;
         if (this.#guardrails?.output && turnText) {
@@ -1934,6 +1971,22 @@ export class AgentRuntime {
     }
     return false;
   }
+  #pricingFor(model: Model): Pricing | undefined {
+    return resolvePricing(model, this.#pricing, this.#budget?.pricing);
+  }
+  #costOf(usage: Usage, model: Model): number {
+    const pricing = this.#pricingFor(model);
+    return pricing ? usageCost(usage, pricing) : 0;
+  }
+  #assertBudgetPriced(): void {
+    if (!this.#budget?.hasUsdLimit) return;
+    assertBudgetPriced({
+      model: this.#model,
+      fallback: this.#fallback,
+      budget: this.#budget,
+      pricing: this.#pricing,
+    });
+  }
   async #foldStep(
     raw: {
       state: AgentState;
@@ -1949,7 +2002,7 @@ export class AgentRuntime {
     cost: number;
   }> {
     const delta = subUsage(raw.state.usage, prevState.usage);
-    const newCost = runningCost + costOf(delta, raw.activeModel.name, PRICING);
+    const newCost = runningCost + this.#costOf(delta, raw.activeModel);
     const newMessages = raw.appendedMessages ?? raw.state.messages.slice(prevState.messages.length);
     for (const msg of newMessages) {
       await this.#historyStrategy.onAppend(msg, {

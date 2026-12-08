@@ -58,7 +58,7 @@ import {
   type ModelProvider,
 } from 'fino:ai/model';
 import { Budget } from 'fino:ai/budget';
-import { PRICING } from 'fino:ai/context';
+import { PRICING, resolvePricing } from 'fino:ai/context';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import {
   Session,
@@ -307,7 +307,9 @@ export function createCodeModelCatalog(opts: {
         }
       });
       cached = {
-        models: opts.priced ? models.filter((info) => Object.hasOwn(PRICING, info.id)) : models,
+        models: opts.priced
+          ? models.filter((info) => info.pricing || Object.hasOwn(PRICING, info.id))
+          : models,
         errors,
       };
       return cached;
@@ -323,11 +325,12 @@ export function createCodeModelCatalog(opts: {
 }
 
 /**
- * Refuse a model whose spend `fino:ai/context` cannot price, since a cost
- * limit would silently count its calls as free.
+ * Refuse a model whose spend `resolvePricing()` cannot price (neither the
+ * model's own `pricing` nor the built-in table), since a cost limit would
+ * otherwise reject it on the first call.
  */
 export function requirePricedModel(model: Model): Model {
-  if (!Object.hasOwn(PRICING, model.name)) {
+  if (!resolvePricing(model)) {
     throw new TypeError(
       `fino code: --max-cost cannot price model "${model.name}"; ` +
         `priced models: ${Object.keys(PRICING).join(', ')}`,

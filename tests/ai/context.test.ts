@@ -8,6 +8,8 @@ import {
   estimateTokens,
   PRICING,
   costOf,
+  resolvePricing,
+  usageCost,
   maxTokens,
   maxCost,
 } from 'fino:ai/context';
@@ -310,6 +312,9 @@ describe('costOf', () => {
     const cost = costOf(usage, 'claude-opus-4-8');
     t.equal(cost, 6.25, '$6.25 per million cache write');
   });
+  it('ignores inherited object keys instead of returning NaN', (t) => {
+    t.equal(costOf({ inputTokens: 10, outputTokens: 10 }, 'toString'), 0);
+  });
   it('PRICING table has all expected models', async (t) => {
     const expected = ['claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5'];
     for (const model of expected) {
@@ -318,6 +323,36 @@ describe('costOf', () => {
   });
 });
 // ── maxTokens / maxCost ───────────────────────────────────────────────────────
+describe('resolvePricing', () => {
+  const builtIn = PRICING['claude-haiku-4-5']!;
+  const own = { inputPer1M: 7, outputPer1M: 7 };
+  const first = { inputPer1M: 1, outputPer1M: 1 };
+  const second = { inputPer1M: 2, outputPer1M: 2 };
+  it('prefers explicit tables in order, then the model, then the built-in table', (t) => {
+    const model = { name: 'claude-haiku-4-5', pricing: own };
+    t.equal(
+      resolvePricing(model, { 'claude-haiku-4-5': first }, { 'claude-haiku-4-5': second }),
+      first,
+    );
+    t.equal(resolvePricing(model, undefined, { 'claude-haiku-4-5': second }), second);
+    t.equal(resolvePricing(model, { other: first }), own);
+    t.equal(resolvePricing({ name: 'claude-haiku-4-5' }), builtIn);
+  });
+  it('returns undefined for unpriced models and inherited keys', (t) => {
+    t.equal(resolvePricing({ name: 'gpt-unpriced' }), undefined);
+    t.equal(resolvePricing({ name: 'constructor' }, {}), undefined);
+  });
+  it('keeps zero pricing distinct from unpriced', (t) => {
+    const zero = { inputPer1M: 0, outputPer1M: 0 };
+    t.equal(resolvePricing({ name: 'local', pricing: zero }), zero);
+    t.equal(usageCost({ inputTokens: 1e6, outputTokens: 1e6 }, zero), 0);
+  });
+  it('usageCost bills cache tokens only when rates are defined', (t) => {
+    const usage = { inputTokens: 1e6, outputTokens: 0, cacheReadInputTokens: 1e6 };
+    t.equal(usageCost(usage, first), 1);
+    t.equal(usageCost(usage, { ...first, cacheReadPer1M: .5 }), 1.5);
+  });
+});
 describe('maxTokens', () => {
   it('returns false below the limit', async (t) => {
     const cond = maxTokens(100);

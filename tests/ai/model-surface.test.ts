@@ -113,6 +113,28 @@ describe('model surface — responseFormat (structured output)', () => {
     t.equal(a.provider, 'anthropic', 'Anthropic nested specifier creates Anthropic model');
     t.equal(a.id, 'claude-direct');
   });
+  it('single-model factories expose configured pricing and leave it unset otherwise', (t) => {
+    const pricing = { inputPer1M: 1, outputPer1M: 2 };
+    const o = openai({
+      client: makeOpenAIClient('ok') as never,
+      model: 'gpt-p',
+      apiKey: 'k',
+      pricing,
+    });
+    const a = anthropic({
+      client: makeAnthropicClient('ok') as never,
+      model: 'claude-p',
+      apiKey: 'k',
+      pricing,
+    });
+    t.deepEqual(o.pricing, pricing);
+    t.deepEqual(a.pricing, pricing);
+    t.equal(openai({ client: makeOpenAIClient('ok') as never, apiKey: 'k' }).pricing, undefined);
+    t.equal(
+      anthropic({ client: makeAnthropicClient('ok') as never, apiKey: 'k' }).pricing,
+      undefined,
+    );
+  });
   it('providers expose explicit id, provider, and capabilities metadata', async (t) => {
     const o = openai({
       client: makeOpenAIClient('ok') as never,

@@ -25,7 +25,8 @@
  *
  * Alongside the history substrate, the module carries the budget helpers that
  * strategies and agent loops share: `estimateTokens()` for cheap size checks,
- * the `PRICING` table and `costOf()` for converting reported usage into USD,
+ * the `PRICING` table, `resolvePricing()`, `usageCost()`, and `costOf()` for
+ * converting reported usage into USD,
  * and the `maxTokens()` / `maxCost()` stop predicates for bounding agent runs.
  *
  * ```ts no_run
@@ -866,8 +867,10 @@ export interface Pricing {
  * Built-in pricing table for bundled provider model ids.
  *
  * Keyed by model name as reported in usage accounting. Pass a custom table to
- * `costOf()` to extend or override these rates — the built-in table is a
- * fallback, not a registry.
+ * `costOf()`, set `pricing` on a model, or pass `pricing` to `agent()` or a
+ * `Budget` to extend or override these rates — the built-in table is a
+ * fallback, not a registry, and deliberately covers only verified Anthropic
+ * rates.
  */
 export const PRICING: Record<string, Pricing> = {
   'claude-fable-5': {
@@ -908,11 +911,69 @@ export const PRICING: Record<string, Pricing> = {
   },
 };
 /**
+ * Resolve the pricing that applies to `model`.
+ *
+ * Explicit tables are consulted first, in the order given, by `model.name`.
+ * The model's own `pricing` (filled by its provider or construction options)
+ * comes next, and the built-in `PRICING` table is the last resort. Returns
+ * `undefined` when no source prices the model; callers decide whether that is
+ * an error. A local model priced at zero resolves to a zero `Pricing`, which
+ * is distinct from `undefined`.
+ *
+ * ```ts no_run
+ * import { resolvePricing } from 'fino:ai/context';
+ * import { openai } from 'fino:ai/model';
+ *
+ * // Use your provider's current published rates.
+ * const model = openai({ model: 'my-gateway-model' });
+ * const pricing = resolvePricing(model, {
+ *   'my-gateway-model': { inputPer1M: 0.5, outputPer1M: 1.5 },
+ * });
+ * ```
+ */
+export function resolvePricing(
+  model: Pick<Model, 'name' | 'pricing'>,
+  ...tables: Array<Record<string, Pricing> | undefined>
+): Pricing | undefined {
+  for (const table of tables) {
+    if (table && Object.hasOwn(table, model.name)) return table[model.name];
+  }
+  if (model.pricing) return model.pricing;
+  return Object.hasOwn(PRICING, model.name) ? PRICING[model.name] : undefined;
+}
+/**
+ * Calculate USD cost for reported usage at a known per-million-token rate.
+ *
+ * Cache read/write tokens are billed only when both `pricing` defines a cache
+ * rate and the usage reports the corresponding token count.
+ *
+ * ```ts no_run
+ * import { usageCost } from 'fino:ai/context';
+ *
+ * const usd = usageCost({ inputTokens: 2000, outputTokens: 500 }, { inputPer1M: 3, outputPer1M: 15 });
+ * ```
+ */
+export function usageCost(usage: Usage, pricing: Pricing): number {
+  const inputCost = (usage.inputTokens / 1e6) * pricing.inputPer1M;
+  const outputCost = (usage.outputTokens / 1e6) * pricing.outputPer1M;
+  const cacheReadCost =
+    pricing.cacheReadPer1M != null && usage.cacheReadInputTokens != null
+      ? (usage.cacheReadInputTokens / 1e6) * pricing.cacheReadPer1M
+      : 0;
+  const cacheWriteCost =
+    pricing.cacheWritePer1M != null && usage.cacheCreationInputTokens != null
+      ? (usage.cacheCreationInputTokens / 1e6) * pricing.cacheWritePer1M
+      : 0;
+  return inputCost + outputCost + cacheReadCost + cacheWriteCost;
+}
+/**
  * Calculate approximate USD cost for reported usage.
  *
  * Unknown models return `0` unless a custom pricing table contains `modelName`.
- * Cache read/write tokens are billed only when both the pricing entry defines
- * a cache rate and the usage reports the corresponding token count.
+ * Use `resolvePricing()` with `usageCost()` when an unpriced model must be
+ * distinguished from a free one. Cache read/write tokens are billed only when
+ * both the pricing entry defines a cache rate and the usage reports the
+ * corresponding token count.
  *
  * ```ts no_run
  * import { costOf } from 'fino:ai/context';
@@ -924,19 +985,8 @@ export const PRICING: Record<string, Pricing> = {
  * ```
  */
 export function costOf(usage: Usage, modelName: string, pricing?: Record<string, Pricing>): number {
-  const p = (pricing ?? PRICING)[modelName];
-  if (!p) return 0;
-  const inputCost = (usage.inputTokens / 1e6) * p.inputPer1M;
-  const outputCost = (usage.outputTokens / 1e6) * p.outputPer1M;
-  const cacheReadCost =
-    p.cacheReadPer1M != null && usage.cacheReadInputTokens != null
-      ? (usage.cacheReadInputTokens / 1e6) * p.cacheReadPer1M
-      : 0;
-  const cacheWriteCost =
-    p.cacheWritePer1M != null && usage.cacheCreationInputTokens != null
-      ? (usage.cacheCreationInputTokens / 1e6) * p.cacheWritePer1M
-      : 0;
-  return inputCost + outputCost + cacheReadCost + cacheWriteCost;
+  const table = pricing ?? PRICING;
+  return Object.hasOwn(table, modelName) ? usageCost(usage, table[modelName]!) : 0;
 }
 // ── Stop conditions ───────────────────────────────────────────────────────────
 /**
@@ -967,9 +1017,11 @@ export function maxTokens(n: number): (
 /**
  * Create a stop predicate that triggers once estimated cost reaches `usd`.
  *
- * Cost comes from the run state's accumulated `cost`, which is populated when
- * the model id is present in the pricing table. A missing cost is treated as
- * `0`, so runs against unpriced models never stop on this condition.
+ * Cost comes from the run state's accumulated `cost`, priced from the agent's
+ * `pricing` option, its budget's `pricing`, the model's own `pricing`, or the
+ * built-in `PRICING` table, in that order. Unpriced models accumulate `0`,
+ * so they never stop on this condition; use a `Budget` with a `usd` limit
+ * when an unpriced model must be rejected instead.
  *
  * ```ts no_run
  * import { agent } from 'fino:ai/agent';

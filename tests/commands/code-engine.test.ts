@@ -671,6 +671,8 @@ describe('CodeEngine spend limit', () => {
     t.throws(() => createCostBudget(1, model), /cannot price model "scripted"/);
     t.throws(() => requirePricedModel(model), /claude-haiku-4-5/, 'names the priced models');
     t.equal(requirePricedModel(priced(model)).name, PRICED);
+    const selfPriced = { ...model, pricing: { inputPer1M: 0, outputPer1M: 0 } };
+    t.equal(requirePricedModel(selfPriced), selfPriced, 'model-provided pricing counts');
     t.equal(createCostBudget(2.5, priced(model)).snapshot().limits.usd, 2.5);
   });
 

@@ -133,6 +133,45 @@ const result = await classifier.generate('Cannot access admin billing settings.'
 console.log(result.object);
 ```
 
+## Pricing and Spend Limits
+
+`result.usage` reports tokens; turning tokens into dollars needs a price per
+model. Fino resolves that price in this order:
+
+1. the `pricing` table passed to `agent()`, keyed by model name;
+2. the `pricing` table passed to `new Budget()`;
+3. the model's own `pricing`, set through the `pricing` option of `openai()`,
+   `anthropic()`, or a provider's `createModel()`;
+4. the built-in `PRICING` table in `fino:ai/context`.
+
+The built-in table only covers Anthropic models whose rates are verified, so
+OpenAI and OpenAI-compatible models need pricing from one of the first three
+sources. `local()` models are priced at zero by their provider.
+
+A `Budget` with a `usd` limit never counts an unpriced model as free. `agent()`
+throws `BudgetPricingError` when the primary or a fallback model has no price,
+and the agent rechecks before each model call in case a grant added a `usd`
+limit later. The error is thrown even for `onExhausted: 'suspend'` budgets,
+because it is a configuration mistake rather than spent capacity.
+
+```ts no_run
+import { agent } from 'fino:ai/agent';
+import { Budget } from 'fino:ai/budget';
+import { openai } from 'fino:ai/model';
+
+// Illustrative rates: use your provider's current published pricing.
+const model = openai({
+  model: 'my-gateway-model',
+  pricing: { inputPer1M: 0.5, outputPer1M: 1.5 },
+});
+const bot = agent({ model, budget: new Budget({ usd: 2 }) });
+const result = await bot.generate('Summarize the release notes.');
+console.log(result.cost);
+```
+
+Token-only budgets and `maxCost()` stop conditions do not require pricing; an
+unpriced model contributes `0` to `state.cost`.
+
 ## When to Use an Agent Instead
 
 Move up to `fino:ai/agent` when any of these are true:

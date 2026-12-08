@@ -1,14 +1,29 @@
 import { describe, it } from 'fino:test/test';
 import { agent } from 'fino:ai/agent';
-import { Budget, BudgetExceededError } from 'fino:ai/budget';
+import { Budget, BudgetExceededError, BudgetPricingError } from 'fino:ai/budget';
+import type { Pricing } from 'fino:ai/context';
 import { session } from 'fino:ai/session';
 import { memoryStore } from 'fino:store';
 import { tool } from 'fino:ai/tool';
 import type { GenerateRequest, Model, ModelStream, StreamEvent } from 'fino:ai/model';
 import { ModelStreamImpl } from 'internal:ai/shared';
-function usageModel(calls: { count: number }): Model {
+function thrown(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+function usageModel(
+  calls: { count: number },
+  name = 'budget-test',
+  pricing?: Pricing,
+  usage = { inputTokens: 3, outputTokens: 2 },
+): Model {
   return {
-    name: 'budget-test',
+    name,
+    ...(pricing ? { pricing } : {}),
     dimensions: 0,
     stream(_request: GenerateRequest): ModelStream {
       calls.count++;
@@ -20,10 +35,7 @@ function usageModel(calls: { count: number }): Model {
         };
         yield {
           type: 'usage',
-          usage: {
-            inputTokens: 3,
-            outputTokens: 2,
-          },
+          usage,
         };
         yield {
           type: 'stop',
@@ -40,6 +52,140 @@ function usageModel(calls: { count: number }): Model {
     },
   };
 }
+// 1M input + 1M output tokens per call keeps USD arithmetic exact.
+const MILLION = { inputTokens: 1e6, outputTokens: 1e6 };
+describe('USD budget pricing', () => {
+  it('rejects an unpriced model at configuration time instead of counting $0', (t) => {
+    const calls = { count: 0 };
+    const err = thrown(() =>
+      agent({ model: usageModel(calls, 'gpt-unpriced'), budget: new Budget({ usd: 1 }) }),
+    );
+    if (!(err instanceof BudgetPricingError)) throw new Error('expected BudgetPricingError');
+    t.equal(err.model, 'gpt-unpriced');
+    t.match(err.message, /gpt-unpriced/);
+    t.equal(calls.count, 0);
+  });
+  it('rejects an unpriced fallback model', (t) => {
+    const calls = { count: 0 };
+    const err = thrown(() =>
+      agent({
+        model: usageModel(calls, 'claude-sonnet-4-6'),
+        fallback: [usageModel(calls, 'backup-unpriced')],
+        budget: new Budget({ usd: 1 }),
+      }),
+    );
+    if (!(err instanceof BudgetPricingError)) throw new Error('expected BudgetPricingError');
+    t.equal(err.model, 'backup-unpriced');
+  });
+  it('rejects an unpriced model before calling the provider when a grant adds a usd limit', async (t) => {
+    const calls = { count: 0 };
+    const control = new Budget({ tokens: 1e9, onExhausted: 'suspend' });
+    const bot = agent({ model: usageModel(calls, 'gpt-unpriced'), budget: control });
+    t.equal((await bot.generate('hi')).text, 'ok', 'token-only budgets need no pricing');
+    control.grant({ usd: 1 });
+    await t.rejects(() => bot.generate('again'), BudgetPricingError);
+    t.equal(calls.count, 1, 'pricing error is raised before the provider call');
+  });
+  it('does not require pricing when the budget has no usd limit', async (t) => {
+    const calls = { count: 0 };
+    const bot = agent({
+      model: usageModel(calls, 'gpt-unpriced'),
+      budget: new Budget({ tokens: 1e9 }),
+    });
+    t.equal((await bot.generate('hi')).text, 'ok');
+  });
+  it('trips with explicit agent pricing', async (t) => {
+    const calls = { count: 0 };
+    const control = new Budget({ usd: 3 });
+    const bot = agent({
+      model: usageModel(calls, 'gpt-explicit', undefined, MILLION),
+      budget: control,
+      pricing: { 'gpt-explicit': { inputPer1M: 1, outputPer1M: 1 } },
+      defaults: { maxTokens: 1 },
+    });
+    await bot.generate('hi');
+    t.equal(control.snapshot().usedUsd, 2);
+    await bot.generate('hi');
+    t.equal(control.snapshot().usedUsd, 4);
+    await t.rejects(() => bot.generate('hi'), BudgetExceededError);
+    t.equal(calls.count, 2);
+  });
+  it('trips with budget pricing and survives a snapshot restore', async (t) => {
+    const calls = { count: 0 };
+    const control = new Budget({
+      usd: 1,
+      pricing: { 'gpt-budget': { inputPer1M: .5, outputPer1M: .5 } },
+    });
+    const restored = Budget.fromSnapshot(control.snapshot());
+    const bot = agent({
+      model: usageModel(calls, 'gpt-budget', undefined, MILLION),
+      budget: restored,
+      defaults: { maxTokens: 1 },
+    });
+    await bot.generate('hi');
+    t.equal(restored.snapshot().usedUsd, 1);
+    await t.rejects(() => bot.generate('hi'), BudgetExceededError);
+  });
+  it('trips with model-provided pricing', async (t) => {
+    const calls = { count: 0 };
+    const control = new Budget({ usd: 1.5 });
+    const bot = agent({
+      model: usageModel(calls, 'gpt-model', { inputPer1M: 1, outputPer1M: 1 }, MILLION),
+      budget: control,
+      defaults: { maxTokens: 1 },
+    });
+    await bot.generate('hi');
+    t.equal(control.snapshot().usedUsd, 2);
+    await t.rejects(() => bot.generate('hi'), BudgetExceededError);
+    t.equal(calls.count, 1);
+  });
+  it('resolves explicit agent pricing over budget, model, and built-in pricing', async (t) => {
+    const calls = { count: 0 };
+    const control = new Budget({
+      usd: 100,
+      pricing: { 'claude-sonnet-4-6': { inputPer1M: 10, outputPer1M: 10 } },
+    });
+    const model = usageModel(
+      calls,
+      'claude-sonnet-4-6',
+      { inputPer1M: 20, outputPer1M: 20 },
+      MILLION,
+    );
+    await agent({
+      model,
+      budget: control,
+      pricing: { 'claude-sonnet-4-6': { inputPer1M: 1, outputPer1M: 2 } },
+      defaults: { maxTokens: 1 },
+    }).generate('hi');
+    t.equal(control.snapshot().usedUsd, 3, 'agent pricing wins');
+    const budgetOnly = new Budget({ usd: 100, pricing: control.snapshot().pricing! });
+    await agent({ model, budget: budgetOnly, defaults: { maxTokens: 1 } }).generate('hi');
+    t.equal(budgetOnly.snapshot().usedUsd, 20, 'budget pricing beats model pricing');
+    const modelOnly = new Budget({ usd: 100 });
+    await agent({ model, budget: modelOnly, defaults: { maxTokens: 1 } }).generate('hi');
+    t.equal(modelOnly.snapshot().usedUsd, 40, 'model pricing beats the built-in table');
+  });
+  it('keeps the built-in Claude pricing path unchanged', async (t) => {
+    const calls = { count: 0 };
+    const control = new Budget({ usd: 100 });
+    const result = await agent({
+      model: usageModel(calls, 'claude-sonnet-4-6', undefined, MILLION),
+      budget: control,
+      defaults: { maxTokens: 1 },
+    }).generate('hi');
+    t.equal(control.snapshot().usedUsd, 18);
+    t.equal(result.cost, 18, 'run cost uses the same resolution');
+  });
+  it('accepts zero pricing as priced', async (t) => {
+    const calls = { count: 0 };
+    const control = new Budget({ usd: 1 });
+    await agent({
+      model: usageModel(calls, 'local-gguf', { inputPer1M: 0, outputPer1M: 0 }, MILLION),
+      budget: control,
+    }).generate('hi');
+    t.equal(control.snapshot().usedUsd, 0);
+  });
+});
 describe('AI budgets', () => {
   it('checks the budget before a model call and records actual usage', async (t) => {
     const calls = { count: 0 };
