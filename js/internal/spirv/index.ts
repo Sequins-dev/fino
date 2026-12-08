@@ -65,3 +65,5 @@ export { SpirvModule, FnBuilder } from './module.ts';
 export type { Id, SpirvModuleOptions } from './module.ts';
 export { disassemble, formatDisassembly, countOp } from './disasm.ts';
 export type { DisasmInstruction } from './disasm.ts';
+export { reflectCompute } from './reflect.ts';
+export type { SpirvComputeInterface, SpirvDescriptor } from './reflect.ts';

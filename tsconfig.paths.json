@@ -1318,6 +1318,9 @@
       "internal:spirv/opcodes": [
         "./js/internal/spirv/opcodes.ts"
       ],
+      "internal:spirv/reflect": [
+        "./js/internal/spirv/reflect.ts"
+      ],
       "internal:spirv/writer": [
         "./js/internal/spirv/writer.ts"
       ],
