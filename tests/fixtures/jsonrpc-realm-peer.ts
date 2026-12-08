@@ -2,7 +2,8 @@
  * Realm fixture — a JSON-RPC peer over this Realm's own port.
  *
  * Serves `add`, whose result is doubled by calling the parent's `double`, so a
- * single parent call proves both directions of the transport.
+ * single parent call proves both directions of the transport, and `hang`, which
+ * never answers.
  */
 import { JsonRpcPeer, JsonRpcService } from 'fino:jsonrpc';
 import { messageTransport } from 'fino:jsonrpc/transport';
@@ -19,5 +20,7 @@ service.method('add').handle(async (params, ctx) => {
   const doubled = (await peer.call('double', { value: a + b })) as number;
   return { doubled, context: ctx.context };
 });
+// Never answers, so the parent can observe what happens when the Realm dies.
+service.method('hang').handle(() => new Promise<never>(() => {}));
 await peer.notify('ready');
 await new Promise<void>(() => {});

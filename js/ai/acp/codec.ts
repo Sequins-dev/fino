@@ -46,7 +46,11 @@ const paramsOptions = { message: paramsMessage };
 function checkParams<T>(schema: SchemaBuilder, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) {
-    throw new JsonRpcError(paramsMessage(result.issues), INVALID_PARAMS, result.issues);
+    // Match JsonRpcService: report capped issues without echoing the values.
+    const data = result.issues
+      .slice(0, 10)
+      .map(({ path, keyword, message }) => ({ path, keyword, message }));
+    throw new JsonRpcError(paramsMessage(result.issues), INVALID_PARAMS, data);
   }
   return result.value as T;
 }

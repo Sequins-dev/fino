@@ -819,3 +819,60 @@ describe('fino:jsonrpc — params schemas and request context', () => {
     t.deepEqual(json.result, { user: { sub: 'Bearer ada' }, route: '/rpc' });
   });
 });
+describe('fino:jsonrpc — guards and invalid-params data', () => {
+  const call = (method: string, params?: unknown, id: number | null = 1) =>
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method,
+      ...(id !== null ? { id } : {}),
+      ...(params !== undefined ? { params } : {}),
+    });
+  it('runs the guard before params validation, for requests and notifications', async (t) => {
+    const { v } = await import('fino:validate');
+    const order: string[] = [];
+    let open = false;
+    const svc = new JsonRpcService()
+      .method('gated')
+      .guard((ctx) => {
+        order.push(`guard:${String(ctx.id)}`);
+        if (!open) throw new JsonRpcError('Not ready', -32002);
+      })
+      .params(v.object({ n: v.integer() }))
+      .handle((params) => {
+        order.push('handler');
+        return params;
+      });
+    const blocked = JSON.parse((await svc.handle(call('gated', { n: 'bad' })))!);
+    t.equal(blocked.error.code, -32002, 'gate error wins over invalid params');
+    open = true;
+    const invalid = JSON.parse((await svc.handle(call('gated', { n: 'bad' })))!);
+    t.equal(invalid.error.code, INVALID_PARAMS, 'params checked once the gate passes');
+    t.equal(await svc.handle(call('gated', { n: 2 }, null)), null);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    t.deepEqual(order, ['guard:1', 'guard:1', 'guard:undefined', 'handler']);
+  });
+  it('omits failing values from issue data unless opted in, and caps the list', async (t) => {
+    const { v } = await import('fino:validate');
+    const secret = { token: 'sk-secret', body: 'x'.repeat(64) };
+    const shape: Record<string, unknown> = {};
+    for (let i = 0; i < 15; i++) shape[`f${i}`] = v.string();
+    const svc = new JsonRpcService()
+      .method('quiet')
+      .params(v.object({ ...shape, nested: v.object({}).refine(() => false, 'rejected') }))
+      .handle(() => null)
+      .method('loud')
+      .params(v.object({ nested: v.object({}).refine(() => false, 'rejected') }), {
+        includeValues: true,
+        maxIssues: 1,
+      })
+      .handle(() => null);
+    const quiet = await svc.handle(call('quiet', { nested: secret }));
+    t.ok(!quiet!.includes('sk-secret'), 'values are not echoed by default');
+    const quietError = JSON.parse(quiet!).error as { data: Array<Record<string, unknown>> };
+    t.equal(quietError.data.length, 10, 'issues capped at 10 by default');
+    t.deepEqual(Object.keys(quietError.data[0]!).sort(), ['keyword', 'message', 'path']);
+    const loud = JSON.parse((await svc.handle(call('loud', { nested: secret })))!).error;
+    t.equal(loud.data.length, 1, 'maxIssues honored');
+    t.deepEqual(loud.data[0].value, secret, 'includeValues opts in to values');
+  });
+});

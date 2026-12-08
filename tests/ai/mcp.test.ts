@@ -1772,3 +1772,28 @@ describe('fino:ai/mcp — params validation', () => {
     await server.close();
   });
 });
+describe('fino:ai/mcp — null arguments', () => {
+  it('treats null tools/call and prompts/get arguments as none', async (t) => {
+    const { memoryTransportPair } = await import('fino:ai/mcp');
+    const seen: unknown[] = [];
+    const server = mcpServer({
+      tools: [tool({ name: 'noop', description: 'noop', parameters: {}, execute: () => 'ok' })],
+      prompts: [],
+      getPrompt: (_name, args) => {
+        seen.push(args);
+        return { messages: [] };
+      },
+    });
+    const [clientSide, serverSide] = memoryTransportPair();
+    const serving = server.serve(serverSide);
+    const peer = new JsonRpcPeer(clientSide);
+    const called = (await peer.call('tools/call', { name: 'noop', arguments: null })) as {
+      isError?: boolean;
+    };
+    t.notEqual(called.isError, true, 'null tool arguments are accepted');
+    await peer.call('prompts/get', { name: 'p', arguments: null });
+    t.deepEqual(seen, [{}], 'null prompt arguments become {}');
+    await peer.close();
+    await serving;
+  });
+});

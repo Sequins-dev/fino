@@ -364,7 +364,10 @@ describe('fino:jsonrpc/transport — sseTransport', () => {
       url: 'http://rpc.test/events',
       request: sseRequest('event: message\ndata: {}\n\n', []),
     });
+    // Inbound messages wait for a reader (backpressure), so consume them.
+    const drained = collect(noEndpoint.receive());
     const failure = await errorOf(() => noEndpoint.send('x'));
+    await drained;
     t.ok(failure instanceof JsonRpcError && /before endpoint event/.test(failure.message));
 
     let cleaned = 0;
@@ -380,5 +383,94 @@ describe('fino:jsonrpc/transport — sseTransport', () => {
     await closing[Symbol.asyncDispose]();
     t.ok((await errorOf(() => send)) instanceof JsonRpcError, 'pending send rejected');
     t.equal(cleaned, 1, 'injected cleanup ran');
+  });
+});
+
+describe('fino:jsonrpc/transport — closure, backpressure, and limits', () => {
+  it('rejects sends after the remote endpoint closes', async (t) => {
+    const endpoint = new FakeEndpoint();
+    const transport = messageTransport(endpoint);
+    endpoint.emit('close');
+    const failure = await errorOf(() => transport.send('late'));
+    t.ok(failure instanceof JsonRpcError && failure.message === 'Connection closed');
+    t.deepEqual(endpoint.posted, [], 'nothing posted to a closed endpoint');
+  });
+  it('closing while connecting rejects pending sends and stops waiting for open', async (t) => {
+    const socket = new FakeEndpoint(0);
+    const transport = messageTransport(socket);
+    const pending = transport.send('never');
+    await transport.close();
+    t.ok((await errorOf(() => pending)) instanceof JsonRpcError, 'pending send rejected');
+    socket.emit('open');
+    await Promise.resolve();
+    t.deepEqual(socket.posted, [], 'a late open does not deliver the message');
+  });
+  it('closes when the optional signal aborts', async (t) => {
+    const { port1 } = new MessageChannel();
+    const controller = new AbortController();
+    const peer = new JsonRpcPeer(messageTransport(port1, { signal: controller.signal }));
+    const call = peer.call('anything');
+    controller.abort();
+    t.ok((await errorOf(() => call)) instanceof JsonRpcError, 'pending call rejected');
+    await peer.done;
+  });
+  it('rejects pending calls when the Realm behind a port terminates', async (t) => {
+    const realm = new Realm({
+      entry: new URL('./fixtures/jsonrpc-realm-peer.ts', import.meta.url).pathname,
+    });
+    let markReady!: () => void;
+    const ready = new Promise<void>((resolve) => (markReady = resolve));
+    const service = new JsonRpcService().method('ready').handle(() => markReady());
+    const peer = new JsonRpcPeer(messageTransport(realm.port, { closeEndpoint: false }), service);
+    const running = realm.run();
+    await ready;
+    const hung = peer.call('hang');
+    realm.terminate();
+    await running.catch(() => {});
+    const failure = await errorOf(() => hung);
+    t.ok(failure instanceof JsonRpcError && /closed/i.test(failure.message));
+    await peer.done;
+  });
+  it('paces an event stream by the consumer instead of buffering it', async (t) => {
+    let produced = 0;
+    async function* endless(): AsyncIterable<Uint8Array> {
+      yield enc.encode('event: endpoint\ndata: /post\n\n');
+      for (;;) {
+        produced++;
+        yield enc.encode(`event: message\ndata: {"n":${produced}}\n\n`);
+      }
+    }
+    const transport = sseTransport({
+      url: 'http://rpc.test/events',
+      request: async () => ({ status: 200, body: endless() }),
+    });
+    const reader = transport.receive()[Symbol.asyncIterator]();
+    t.equal(JSON.parse((await reader.next()).value as string).n, 1);
+    for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    t.ok(produced <= 3, `stream read ahead by at most a couple of events (read ${produced})`);
+    await transport.close();
+  });
+  it('bounds NDJSON lines with a configurable maxLineLength', async (t) => {
+    const limited = streamTransport({
+      input: chunks('{"ok":1}\n', 'x'.repeat(16)),
+      output: sink().output,
+      maxLineLength: 8,
+    });
+    const received: string[] = [];
+    const failure = await errorOf(async () => {
+      for await (const line of limited.receive()) received.push(line);
+    });
+    t.deepEqual(received, ['{"ok":1}'], 'messages within the limit are delivered');
+    t.ok(
+      failure instanceof RangeError && /exceeds maxLineLength \(8 /.test(failure.message),
+      'overflow is a clear RangeError',
+    );
+    t.throws(() => streamTransport({ input: chunks(), output: sink().output, maxLineLength: 0 }));
+    const unlimited = streamTransport({
+      input: chunks('y'.repeat(32) + '\n'),
+      output: sink().output,
+      maxLineLength: Infinity,
+    });
+    t.equal((await collect(unlimited.receive()))[0]!.length, 32);
   });
 });

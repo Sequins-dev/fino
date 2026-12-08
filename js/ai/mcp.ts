@@ -998,12 +998,14 @@ const listParams = [
 ] as const;
 const toolCallParams = v.object({
   name: v.string(),
-  arguments: v.object({}).optional(),
+  // Absent or null arguments mean none; other non-objects are rejected.
+  arguments: v.object({}).nullable().optional(),
 });
 const uriParams = v.object({ uri: v.string() });
 const promptGetParams = v.object({
   name: v.string(),
-  arguments: v.object({}).optional(),
+  // Absent or null arguments mean none; other non-objects are rejected.
+  arguments: v.object({}).nullable().optional(),
 });
 // roots/list takes no params beyond the optional `_meta` every request allows.
 const rootsListParams = v
@@ -1115,7 +1117,7 @@ export class MCPServer {
       .method('tools/call')
       .params(toolCallParams, { message: 'Invalid tools/call params' })
       .handle(async (raw, ctx) => {
-        const params = raw as { name: string; arguments?: Record<string, unknown> };
+        const params = raw as { name: string; arguments?: Record<string, unknown> | null };
         const selected = this.#tools.find((tool) => tool.name === params.name);
         if (!selected) throw new JsonRpcError(`Unknown tool: ${params.name}`, INVALID_PARAMS);
         const toolCtx: ToolRunContext = {
@@ -1179,7 +1181,7 @@ export class MCPServer {
       .method('prompts/get')
       .params(promptGetParams, { message: 'Invalid prompts/get params' })
       .handle(async (raw, ctx) => {
-        const params = raw as { name: string; arguments?: Record<string, unknown> };
+        const params = raw as { name: string; arguments?: Record<string, unknown> | null };
         if (!this.#getPrompt)
           throw new JsonRpcError(`Unknown prompt: ${params.name}`, INVALID_PARAMS);
         return this.#getPrompt(params.name, params.arguments ?? {}, {

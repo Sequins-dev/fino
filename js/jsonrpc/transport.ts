@@ -58,7 +58,7 @@ import type { Transport } from 'fino:jsonrpc';
 import { Process } from 'fino:process';
 import { HttpClient } from 'fino:net/http/client';
 import { parseEventStream } from 'fino:net/http/eventstream';
-import { UnboundedChannel } from 'internal:stream';
+import { Channel, UnboundedChannel } from 'internal:stream';
 import type { Writer } from 'internal:stream';
 import { readLines } from 'internal:stream/text';
 
@@ -92,7 +92,7 @@ function disposable(transport: Transport): DisposableTransport {
  * End a channel's write side without waiting for the reader to drain it;
  * buffered messages stay readable and the reader then sees end-of-stream.
  */
-function endChannel(ch: UnboundedChannel<string>): void {
+function endChannel(ch: { writer: Writer<string> }): void {
   if (!ch.writer.closed) void ch.writer.close().catch(() => {});
 }
 /** Serialize async work so a failed step rejects only its own caller. */
@@ -152,11 +152,33 @@ export interface StreamTransportOptions {
    * `stdout()`, which it does not own.
    */
   close?: 'output' | 'input';
+  /**
+   * Largest accepted message, in UTF-16 code units, before its newline.
+   * Defaults to 16 MiB (`16 * 1024 * 1024`); pass `Infinity` to disable.
+   * A longer line ends `receive()` with a `RangeError` so a peer that never
+   * sends a newline cannot grow memory without bound.
+   */
+  maxLineLength?: number;
 }
-async function* nonEmptyLines(source: AsyncIterable<Uint8Array>): AsyncIterable<string> {
-  for await (const line of readLines(source, { fatal: true })) {
-    const trimmed = line.trim();
-    if (trimmed) yield trimmed;
+/** Default `streamTransport()` line limit: 16 MiB of UTF-16 code units. */
+const DEFAULT_MAX_LINE_LENGTH = 16 * 1024 * 1024;
+async function* nonEmptyLines(
+  source: AsyncIterable<Uint8Array>,
+  maxLineLength: number,
+): AsyncIterable<string> {
+  try {
+    for await (const line of readLines(source, { fatal: true, maxLineLength })) {
+      const trimmed = line.trim();
+      if (trimmed) yield trimmed;
+    }
+  } catch (error) {
+    if (error instanceof RangeError && /maxLineLength/.test(error.message)) {
+      throw new RangeError(
+        `JSON-RPC message exceeds maxLineLength (${maxLineLength} characters without a newline)`,
+        { cause: error },
+      );
+    }
+    throw error;
   }
 }
 /**
@@ -171,7 +193,8 @@ async function* nonEmptyLines(source: AsyncIterable<Uint8Array>): AsyncIterable<
  * when the sink writes asynchronously, and a failed write rejects only its
  * own `send()`. `receive()` yields each non-empty input line with surrounding
  * whitespace trimmed, joining lines split across chunks; invalid UTF-8 ends
- * it with an error rather than being replaced. `close()` waits for pending
+ * it with an error rather than being replaced, and so does a line longer than
+ * `opts.maxLineLength` (16 MiB by default). `close()` waits for pending
  * sends, then shuts the side chosen by `opts.close`; later calls are no-ops.
  *
  * ```ts no_run
@@ -187,6 +210,9 @@ async function* nonEmptyLines(source: AsyncIterable<Uint8Array>): AsyncIterable<
  * ```
  */
 export function streamTransport(opts: StreamTransportOptions): DisposableTransport {
+  const maxLineLength = opts.maxLineLength ?? DEFAULT_MAX_LINE_LENGTH;
+  if (maxLineLength !== Infinity && (!Number.isSafeInteger(maxLineLength) || maxLineLength < 1))
+    throw new RangeError('maxLineLength must be a positive safe integer or Infinity');
   const enc = new TextEncoder();
   const enqueue = serialQueue();
   let closing: Promise<void> | null = null;
@@ -198,7 +224,7 @@ export function streamTransport(opts: StreamTransportOptions): DisposableTranspo
       });
     },
     receive(): AsyncIterable<string> {
-      return nonEmptyLines(opts.input);
+      return nonEmptyLines(opts.input, maxLineLength);
     },
     close(): Promise<void> {
       closing ??= enqueue(async () => {
@@ -232,6 +258,8 @@ export interface StdioTransportOptions {
   env?: Record<string, string>;
   /** Working directory for the child process. */
   cwd?: string;
+  /** Inbound message size limit; see `StreamTransportOptions.maxLineLength`. */
+  maxLineLength?: number;
 }
 /**
  * Spawn a child process and speak newline-delimited JSON-RPC over its pipes.
@@ -256,7 +284,11 @@ export function stdioTransport(opts: StdioTransportOptions): DisposableTransport
     ...(opts.env ? { env: opts.env } : {}),
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
   });
-  return streamTransport({ input: proc.stdout, output: proc.stdin });
+  return streamTransport({
+    input: proc.stdout,
+    output: proc.stdin,
+    ...(opts.maxLineLength !== undefined ? { maxLineLength: opts.maxLineLength } : {}),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +340,9 @@ export interface HttpTransportOptions {
  * Responses may be a JSON body (one message, or empty for notifications) or a
  * `text/event-stream` whose `data` fields are messages; both feed the single
  * `receive()` iterable, as does the optional standalone event stream. SSE
- * `data: [DONE]` sentinels are ignored. `send()` rejects with `JsonRpcError`
+ * `data: [DONE]` sentinels are ignored. Event streams are read only as fast
+ * as `receive()` is consumed, so a fast server is paced by the client rather
+ * than buffered without bound. `send()` rejects with `JsonRpcError`
  * (`INTERNAL_ERROR`, message `HTTP <status>`) when the endpoint answers with a
  * non-2xx status. `close()` ends `receive()` and releases the HTTP client.
  *
@@ -324,7 +358,9 @@ export interface HttpTransportOptions {
  * ```
  */
 export function httpTransport(opts: HttpTransportOptions): DisposableTransport {
-  const ch = new UnboundedChannel<string>();
+  // Rendezvous: each write waits for the reader, so a fast server cannot
+  // grow client memory without bound; it is paced by the consumer.
+  const ch = new Channel<string>();
   const client = new HttpClient({ baseUrl: opts.url });
   const extraHeaders = opts.headers ?? {};
   const sessionHeader = opts.sessionHeader?.toLowerCase();
@@ -390,7 +426,10 @@ export function httpTransport(opts: HttpTransportOptions): DisposableTransport {
         return;
       }
       const text = (await res.text()).trim();
-      if (text && !ch.writer.closed) await ch.writer.write(text);
+      // Hand the reply over without waiting for the reader: a peer's receive
+      // loop may itself be the caller of send(). The body is already in memory,
+      // and outstanding replies are bounded by outstanding sends.
+      if (text && !ch.writer.closed) void ch.writer.write(text).catch(() => {});
     },
     receive(): AsyncIterable<string> {
       return ch.reader;
@@ -507,7 +546,9 @@ export interface SseTransportOptions {
  * ```
  */
 export function sseTransport(opts: SseTransportOptions): DisposableTransport {
-  const ch = new UnboundedChannel<string>();
+  // Rendezvous: each write waits for the reader, so a fast server cannot
+  // grow client memory without bound; it is paced by the consumer.
+  const ch = new Channel<string>();
   const headers = opts.headers ?? {};
   const endpointEvent = opts.endpointEvent ?? 'endpoint';
   const messageEvent = opts.messageEvent ?? 'message';
@@ -595,7 +636,9 @@ export function sseTransport(opts: SseTransportOptions): DisposableTransport {
  * `MessagePort`, a Realm's `port` (and `fino:realm/self`'s `port` inside the
  * child), `BroadcastChannel`, and `WebSocket` all satisfy it. The endpoint
  * must provide `postMessage()` or `send()`, dispatch `message` events whose
- * `data` is a string (or UTF-8 bytes), and may dispatch `close`.
+ * `data` is a string (or UTF-8 bytes), and may dispatch `close`. Realm ports
+ * dispatch `close` when they close, which happens when the Realm exits or is
+ * terminated; `WebSocket` dispatches it when the socket closes.
  *
  * ```ts no_run
  * import type { MessageEndpoint } from 'fino:jsonrpc/transport';
@@ -636,6 +679,14 @@ export interface MessageTransportOptions {
    * own `fino:realm/self` port.
    */
   closeEndpoint?: boolean;
+  /**
+   * Close the transport when this signal aborts.
+   *
+   * Use it for endpoints that cannot report their peer going away, such as a
+   * plain `MessagePort` (ports have no close event): pending calls on a
+   * `JsonRpcPeer` then reject instead of waiting forever.
+   */
+  signal?: AbortSignal;
 }
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
 function messageText(data: unknown): string | null {
@@ -654,9 +705,13 @@ function messageText(data: unknown): string | null {
  * (ports queue messages until started) and inbound messages are buffered
  * until read, so nothing is lost before `receive()` is iterated.
  *
- * On a `WebSocket` still connecting, sends wait for `open`. `receive()` ends
- * when the endpoint dispatches `close` or this transport closes; `close()`
- * also closes the endpoint unless `opts.closeEndpoint` is `false`.
+ * On a `WebSocket` still connecting, sends wait for `open` and reject if it
+ * closes first. The transport closes when the endpoint dispatches `close`
+ * (a Realm port closing because its Realm exited, or a socket closing), when
+ * `opts.signal` aborts, or on `close()`: `receive()` ends — so a
+ * `JsonRpcPeer` rejects its pending calls — and later sends reject with
+ * `JsonRpcError('Connection closed')`. `close()` also closes the endpoint
+ * unless `opts.closeEndpoint` is `false`.
  *
  * ```ts no_run
  * import { JsonRpcPeer } from 'fino:jsonrpc';
@@ -673,11 +728,13 @@ export function messageTransport(
   endpoint: MessageEndpoint,
   opts: MessageTransportOptions = {},
 ): DisposableTransport {
+  // Inbound events cannot be paused, so arrivals are buffered until read.
   const ch = new UnboundedChannel<string>();
   let closed = false;
   let opened: Promise<void> | null = null;
+  let stopOpenWait: (() => void) | null = null;
   const onMessage = (event: { data?: unknown }): void => {
-    if (ch.writer.closed) return;
+    if (closed) return;
     let text: string | null;
     try {
       text = messageText(event.data);
@@ -686,10 +743,22 @@ export function messageTransport(
     }
     if (text !== null) void ch.writer.write(text).catch(() => {});
   };
+  const onAbort = (): void => closeTransport();
+  // Stop listening and end receive(); idempotent. Runs for remote closure
+  // (`close` event), an aborted signal, and local close().
   const finish = (): void => {
+    if (closed) return;
+    closed = true;
     endpoint.removeEventListener('message', onMessage);
     endpoint.removeEventListener('close', finish);
+    opts.signal?.removeEventListener('abort', onAbort);
+    stopOpenWait?.();
     endChannel(ch);
+  };
+  const closeTransport = (): void => {
+    if (closed) return;
+    finish();
+    if (opts.closeEndpoint !== false) endpoint.close?.();
   };
   endpoint.addEventListener('message', onMessage);
   endpoint.addEventListener('close', finish);
@@ -697,18 +766,21 @@ export function messageTransport(
   if (endpoint.readyState === 0) {
     opened = new Promise<void>((resolve, reject) => {
       const onOpen = (): void => {
-        endpoint.removeEventListener('close', onEarlyClose);
+        stopOpenWait = null;
+        endpoint.removeEventListener('open', onOpen);
         resolve();
       };
-      const onEarlyClose = (): void => {
+      stopOpenWait = (): void => {
+        stopOpenWait = null;
         endpoint.removeEventListener('open', onOpen);
         reject(new JsonRpcError('Connection closed', INTERNAL_ERROR));
       };
       endpoint.addEventListener('open', onOpen);
-      endpoint.addEventListener('close', onEarlyClose);
     });
     void opened.catch(() => {});
   }
+  if (opts.signal?.aborted) closeTransport();
+  else opts.signal?.addEventListener('abort', onAbort, { once: true });
   const post = (message: string): void => {
     if (endpoint.postMessage) endpoint.postMessage(message);
     else if (endpoint.send) endpoint.send(message);
@@ -718,16 +790,14 @@ export function messageTransport(
     async send(message: string): Promise<void> {
       if (closed) throw new JsonRpcError('Connection closed', INTERNAL_ERROR);
       if (opened) await opened;
+      if (closed) throw new JsonRpcError('Connection closed', INTERNAL_ERROR);
       post(message);
     },
     receive(): AsyncIterable<string> {
       return ch.reader;
     },
     close(): void {
-      if (closed) return;
-      closed = true;
-      finish();
-      if (opts.closeEndpoint !== false) endpoint.close?.();
+      closeTransport();
     },
   });
 }

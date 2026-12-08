@@ -31,8 +31,11 @@
  * ACP runs on `fino:jsonrpc`: every method's params are checked by a
  * `fino:validate` schema before its handler runs, so malformed params fail
  * with `INVALID_PARAMS` (-32602) and a message naming the first failing path
- * (for example `cwd must be an absolute path`). Validation precedes the
- * initialization and authentication checks. `acpStdioTransport()` is the
+ * (for example `cwd must be an absolute path`). Connection-state gates run
+ * first, through `MethodBuilder.guard()`: an uninitialized connection gets
+ * `INVALID_REQUEST`, a repeated `initialize` gets "already initialized", and
+ * an unauthenticated one gets `auth_required` (-32000) before its params are
+ * looked at. `acpStdioTransport()` is the
  * shared newline-delimited carrier from `fino:jsonrpc/transport`; any other
  * transport there — such as `messageTransport()` over a Realm port — works
  * with `serve()` too.

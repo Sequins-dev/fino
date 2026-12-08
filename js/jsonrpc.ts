@@ -31,7 +31,10 @@
  *
  * Register a `fino:validate` schema with `.params(schema, { message })` so
  * malformed params are rejected with `INVALID_PARAMS` before the handler
- * runs; the handler receives the parsed value. Every handler also gets a
+ * runs; the handler receives the parsed value. The error `data` lists at most
+ * ten issues and omits the offending values unless `includeValues` is set.
+ * `.guard(fn)` runs before validation for state checks a protocol orders
+ * first, such as "not initialized" or "authentication required". Every handler also gets a
  * `RequestContext` whose `context` slot is filled by the adapter that fed
  * the message in: `App.rpc()` passes the route's `HttpContext` (so auth
  * middleware results reach handlers), and `JsonRpcPeer` passes its
@@ -273,8 +276,10 @@ export interface MethodMeta {
   description?: string;
   /** JSON Schema or `fino:validate` builder used to validate request params. */
   params?: JsonSchema | SchemaBuilder;
-  /** Error message for failed params validation; see `ParamsOptions`. */
-  invalidParamsMessage?: string | ((issues: ValidationIssue[]) => string);
+  /** How failed params validation is reported; see `ParamsOptions`. */
+  paramsOptions?: ParamsOptions;
+  /** Admission check run before params validation; see `MethodBuilder.guard()`. */
+  guard?: (ctx: RequestContext) => void | Promise<void>;
 }
 /**
  * Options for `MethodBuilder.params()`.
@@ -282,8 +287,13 @@ export interface MethodMeta {
  * Protocols built on JSON-RPC often prescribe or test the `message` of an
  * `INVALID_PARAMS` error. `message` replaces the default `'Invalid params'`
  * with a fixed string, or with a function of the validation issues (for
- * example, naming the first failing path). The error `data` always carries
- * the issues.
+ * example, naming the first failing path).
+ *
+ * The error `data` is the issue list as `{ path, keyword, message }`
+ * entries, capped at `maxIssues` (default 10). Issues omit the offending
+ * `value` unless `includeValues` is `true`: a failing value can be a whole
+ * object, and echoing it would reflect client-supplied content (file bodies,
+ * environment secrets) back over the wire and into logs.
  *
  * ```ts no_run
  * import { JsonRpcService } from 'fino:jsonrpc';
@@ -298,6 +308,23 @@ export interface MethodMeta {
 export interface ParamsOptions {
   /** Message for the `INVALID_PARAMS` error. Defaults to `'Invalid params'`. */
   message?: string | ((issues: ValidationIssue[]) => string);
+  /** Include each issue's failing `value` in the error `data`. Defaults to `false`. */
+  includeValues?: boolean;
+  /** Maximum number of issues reported in the error `data`. Defaults to `10`. */
+  maxIssues?: number;
+}
+const DEFAULT_MAX_ISSUES = 10;
+function invalidParamsError(issues: ValidationIssue[], opts: ParamsOptions = {}) {
+  const message =
+    typeof opts.message === 'function' ? opts.message(issues) : (opts.message ?? 'Invalid params');
+  const data = issues
+    .slice(0, opts.maxIssues ?? DEFAULT_MAX_ISSUES)
+    .map(({ path, keyword, message: text, value }) =>
+      opts.includeValues === true
+        ? { path, keyword, message: text, value }
+        : { path, keyword, message: text },
+    );
+  return { code: INVALID_PARAMS, message, data };
 }
 // ---------------------------------------------------------------------------
 // JsonRpcService — structured method registry and single-message dispatcher
@@ -349,7 +376,24 @@ export class MethodBuilder {
     this.#meta = {
       ...this.#meta,
       params: schema,
-      ...(opts.message !== undefined ? { invalidParamsMessage: opts.message } : {}),
+      paramsOptions: opts,
+    };
+    return this;
+  }
+  /**
+   * Run an admission check before params validation and the handler.
+   *
+   * Use it for state gates a protocol orders ahead of argument checks —
+   * "not initialized", "authentication required". A thrown `JsonRpcError`
+   * becomes the response (any other error becomes `INTERNAL_ERROR`), so a
+   * gated client sees the gate's error rather than `INVALID_PARAMS`. The guard
+   * receives the same `RequestContext` as the handler; for notifications a
+   * throwing guard drops the message.
+   */
+  guard(fn: (ctx: RequestContext) => void | Promise<void>): this {
+    this.#meta = {
+      ...this.#meta,
+      guard: fn,
     };
     return this;
   }
@@ -396,8 +440,9 @@ export class JsonRpcService {
   /**
    * Start registering a method by name.
    *
-   * Chain `.description()` or `.params()` before `.handle()` when the method
-   * needs registry metadata or input validation.
+   * Chain `.description()`, `.guard()`, or `.params()` before `.handle()`
+   * when the method needs registry metadata, an admission check, or input
+   * validation. Per message the order is guard, params, handler.
    */
   method(name: string): MethodBuilder {
     return new MethodBuilder((handler, meta) => {
@@ -521,32 +566,43 @@ export class JsonRpcService {
       }
       return null;
     }
-    let params = m.params;
-    if (entry.validator !== null) {
+    const validate = ():
+      | { ok: true; params: unknown }
+      | { ok: false; issues: ValidationIssue[] } => {
+      if (entry.validator === null) return { ok: true, params: m.params };
       const check = entry.validator.safeParse(m.params);
-      if (!check.success) {
-        if (id === undefined) return null;
-        const custom = entry.meta.invalidParamsMessage;
+      return check.success
+        ? { ok: true, params: check.value }
+        : { ok: false, issues: check.issues };
+    };
+    const guard = entry.meta.guard;
+    // Notification (no id) — fire and forget; failures are never reported.
+    if (id === undefined) {
+      const ctx = { id: undefined, ...ctxBase };
+      if (guard === undefined) {
+        const checked = validate();
+        if (checked.ok) void Promise.resolve(entry.handler(checked.params, ctx)).catch(() => {});
+        return null;
+      }
+      void (async () => {
+        await guard(ctx);
+        const checked = validate();
+        if (checked.ok) await entry.handler(checked.params, ctx);
+      })().catch(() => {});
+      return null;
+    }
+    const ctx = { id, ...ctxBase };
+    try {
+      if (guard !== undefined) await guard(ctx);
+      const checked = validate();
+      if (!checked.ok) {
         return JSON.stringify({
           jsonrpc: '2.0',
-          error: {
-            code: INVALID_PARAMS,
-            message:
-              typeof custom === 'function' ? custom(check.issues) : (custom ?? 'Invalid params'),
-            data: check.issues,
-          },
+          error: invalidParamsError(checked.issues, entry.meta.paramsOptions),
           id,
         });
       }
-      params = check.value;
-    }
-    // Notification (no id) — fire and forget
-    if (id === undefined) {
-      void Promise.resolve(entry.handler(params, { id: undefined, ...ctxBase })).catch(() => {});
-      return null;
-    }
-    try {
-      const result = await entry.handler(params, { id, ...ctxBase });
+      const result = await entry.handler(checked.params, ctx);
       return JSON.stringify({
         jsonrpc: '2.0',
         result,
