@@ -100,17 +100,29 @@ export class QuicInstrumentation {
    * ```
    */
   enable(sdk: OtelSdkLike): Disposable {
-    // HTTP/3 requests are identified by (connection, stream id); connections
-    // get a small per-instrumentation number so the pair forms a Map key.
-    const connectionIds = new WeakMap<object, number>();
-    let nextConnectionId = 0;
-    const requestKey = (event: QuicMessage): string | undefined => {
+    // HTTP/3 requests are identified by (connection, stream id). Each pair maps
+    // to a key object owned by its connection, so in-flight request state and
+    // response statuses are released with the connection even when a request
+    // never ends, and dropped as soon as it does.
+    const requestKeys = new WeakMap<object, Map<string, object>>();
+    const requestKey = (event: QuicMessage, create = false): object | undefined => {
       if (!event.connection || event.streamId === undefined) return undefined;
-      let id = connectionIds.get(event.connection);
-      if (id === undefined) connectionIds.set(event.connection, (id = ++nextConnectionId));
-      return `${id}:${String(event.streamId)}`;
+      let streams = requestKeys.get(event.connection);
+      if (streams === undefined) {
+        if (!create) return undefined;
+        requestKeys.set(event.connection, (streams = new Map()));
+      }
+      const id = String(event.streamId);
+      let key = streams.get(id);
+      if (key === undefined && create) streams.set(id, (key = {}));
+      return key;
     };
-    const statuses = new Map<string, number>();
+    const releaseRequest = (event: QuicMessage): void => {
+      if (event.connection && event.streamId !== undefined) {
+        requestKeys.get(event.connection)?.delete(String(event.streamId));
+      }
+    };
+    const statuses = new WeakMap<object, number>();
     const sessionSpans = (role: 'client' | 'server') =>
       instrumentSpans<QuicMessage>(sdk, {
         scope: 'fino.quic',
@@ -213,10 +225,16 @@ export class QuicInstrumentation {
         scope: 'fino.quic',
         topic: 'http3.client.response.headers',
         onEvent: (event) => {
+          // Only requests whose span started have a key; others leave no state.
           const key = requestKey(event);
           if (key !== undefined && typeof event.status === 'number')
             statuses.set(key, event.status);
         },
+      }),
+      instrumentEvents<QuicMessage>(sdk, {
+        scope: 'fino.quic',
+        topic: 'http3.client.request.start',
+        onEvent: (event) => void requestKey(event, true),
       }),
       instrumentSpans<QuicMessage>(sdk, {
         scope: 'fino.quic',
@@ -237,11 +255,13 @@ export class QuicInstrumentation {
             'network.protocol.version': '3',
           }),
         endAttributes: (end) => {
-          const status = statuses.get(requestKey(end) ?? '');
+          const key = requestKey(end);
+          const status = key === undefined ? undefined : statuses.get(key);
           return definedAttributes({ 'http.response.status_code': status });
         },
         status: (end) => {
-          const status = statuses.get(requestKey(end) ?? '') ?? 0;
+          const key = requestKey(end);
+          const status = (key === undefined ? undefined : statuses.get(key)) ?? 0;
           return status >= 500 ? { code: 'ERROR', message: String(status) } : { code: 'OK' };
         },
         recordException: true,
@@ -251,9 +271,9 @@ export class QuicInstrumentation {
             description: 'Duration of HTTP client requests',
           },
           attributes: (start, end, failed) => {
-            const key = requestKey(end ?? start) ?? '';
-            const status = statuses.get(key);
-            statuses.delete(key);
+            const key = requestKey(end ?? start);
+            const status = key === undefined ? undefined : statuses.get(key);
+            releaseRequest(end ?? start);
             return definedAttributes({
               'http.request.method': start.method,
               'http.response.status_code': status,

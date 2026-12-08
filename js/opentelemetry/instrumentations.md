@@ -34,7 +34,7 @@ const sdk = new OtelSDK({
 }).start();
 ```
 
-Omitting `instrumentations` installs every built-in instrumentation, the same set that `defaultInstrumentations()` returns. An explicit list, including `[]`, installs exactly what it names. To extend the defaults, spread them: `instrumentations: [...defaultInstrumentations(), new TracingTopicInstrumentation({ topics: ['app:billing:charge'] })]`.
+Omitting `instrumentations` installs every built-in instrumentation, the same set that `defaultInstrumentations()` returns. An explicit list, including `[]`, installs exactly what it names. To extend the defaults, spread them: `instrumentations: [...defaultInstrumentations(), new ApplicationTopicInstrumentation({ topics: ['app:billing:charge'] })]`.
 
 `start()` calls `enable(sdk)` on each instrumentation, which installs topic subscriptions. `shutdown()` calls `dispose()` on each, which removes subscriptions and clears buffered state.
 
@@ -179,7 +179,7 @@ Traces Realm lifecycle and cross-Realm calls, and carries the trace across the R
 | Span | Kind | Notes |
 |---|---|---|
 | `realm spawn` | `internal` | Instant span per Realm constructed. |
-| `realm` | `internal` | The Realm's lifetime, from construction until it exits or is terminated. `realm.terminated` and `realm.terminate.forced` record how it ended, and a failed exit sets `ERROR`. |
+| `realm` | `internal` | The Realm's lifetime, from construction until it exits or is terminated. It is the root of its own trace, with a link to the span that was active when the Realm was created, so it never outlives its parent. `realm.terminated` and `realm.terminate.forced` record how it ended, and a failed exit sets `ERROR`. A process, sandbox, or remote Realm that is garbage-collected without being run or terminated ends as abandoned. |
 | `realm terminate` | `internal` | Instant span when `terminate()` is called. |
 | `realm call` | `client` | Parent side of `realm.call()`. |
 | `realm serve` | `server` | Child side, parented on the caller's `realm call` span. |
@@ -282,19 +282,19 @@ A message can carry three optional trace fields, and the built-in subsystems use
 - `parent`: a carrier received from elsewhere, used as the span's parent.
 - `links`: stored carriers, recorded as span links.
 
-For operations that hand back a stream, `traceIterable(message, iterable)` keeps the operation open until the stream completes, fails, or is cancelled, and runs each pull inside the contexts bound at start. `open(message)` returns a `TracingScope` for operations whose end is signalled later.
+For operations that hand back a stream, `traceIterable(message, iterable)` keeps the operation open until the stream completes, fails, or is cancelled, and runs each pull inside the contexts bound at start. `open(message)` returns a `TracingScope` for operations whose end is signalled later. Call `scope.endWhenCollected(owner)` so the operation ends with `abandoned` set if `owner` is garbage-collected first. `traceIterable` does this for you.
 
-## TracingTopicInstrumentation
+## ApplicationTopicInstrumentation
 
 Records spans for application tracing topics, such as the one above. Name the topics to trace:
 
 ```typescript
-import { OtelSDK, TracingTopicInstrumentation, defaultInstrumentations } from 'fino:opentelemetry/sdk';
+import { OtelSDK, ApplicationTopicInstrumentation, defaultInstrumentations } from 'fino:opentelemetry/sdk';
 
 const sdk = new OtelSDK({
   instrumentations: [
     ...defaultInstrumentations(),
-    new TracingTopicInstrumentation({
+    new ApplicationTopicInstrumentation({
       topics: [
         {
           name: 'app:billing:charge',
@@ -321,9 +321,11 @@ This instrumentation is required for manual tracing to work end-to-end with the 
 
 ## Sampling and trace state
 
-Instrumentations follow the parent's sampling decision. When the parent context is not sampled (`traceFlags` without bit `01`), child spans are not recorded, but their context still propagates with the unsampled flag, and duration metrics are still recorded. Outbound carriers keep the active `tracestate`. Baggage is propagated only across `realm.call()`.
+Instrumentations follow the parent's sampling decision. When the parent context is not sampled (`traceFlags` without bit `01`), child spans are not recorded, but their context still propagates with the unsampled flag, and duration metrics are still recorded. The SDK's `sampler` then filters the spans that were recorded; see [SDK setup](./sdk-setup.md#how-sampling-interacts-with-propagation). Outbound carriers keep the active `tracestate`. Baggage is propagated only across `realm.call()`.
 
 A failure inside an instrumentation, such as a throwing propagator or attribute builder, never fails the traced operation. It is reported on the `execution-flow:error` topic instead.
+
+A span whose owner is garbage-collected before the operation ends, such as a stream consumer that stopped iterating without calling `return()`, ends with `ERROR` status, the message `abandoned`, and the attribute `fino.abandoned: true`.
 
 ## When to enable each instrumentation
 

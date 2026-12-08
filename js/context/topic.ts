@@ -523,8 +523,20 @@ export interface TracingMessage extends TraceCarriers {
   error?: unknown;
   /** Set when a consumer abandoned the operation (for example a stream's `return()`). */
   cancelled?: boolean;
+  /** Set when the owner of an open scope was garbage-collected before it ended. */
+  abandoned?: boolean;
 }
 const tracingRegistry = new Map<string, TracingTopic<any>>();
+/**
+ * Ends scopes whose owner (a stream consumer's iterator, a Realm wrapper) was
+ * collected while the scope was still open. The held value is the scope, never
+ * the owner, so registration does not keep the owner alive.
+ */
+const abandonedScopes = new FinalizationRegistry<TracingScope<any>>(abandonCollectedScope);
+/** Registry callback: end a scope whose owner was collected. @internal */
+export function abandonCollectedScope(scope: TracingScope<any>): void {
+  scope.abandon();
+}
 /**
  * A family of three topics describing one operation's lifecycle.
  *
@@ -718,6 +730,7 @@ export class TracingScope<T extends object = Record<string, unknown>> {
   #message: T & TracingMessage;
   #snapshot: Snapshot | null;
   #done: boolean;
+  #ownerToken: object | null = null;
   /**
    * Create a scope; use `TracingTopic.open()` instead.
    *
@@ -785,9 +798,9 @@ export class TracingScope<T extends object = Record<string, unknown>> {
         throw error;
       }
     };
-    return {
+    const wrapped: AsyncIterable<V> = {
       [Symbol.asyncIterator](): AsyncIterator<V> {
-        return {
+        const consumer: AsyncIterator<V> = {
           next: () => step((it) => it.next(), false),
           return: (value?: unknown) =>
             step((it) => it.return?.(value) as Promise<IteratorResult<V>> | undefined, true),
@@ -797,8 +810,55 @@ export class TracingScope<T extends object = Record<string, unknown>> {
               throw error;
             }, false),
         };
+        // The consumer now owns the stream: track its iterator instead.
+        scope.endWhenCollected(consumer);
+        return consumer;
       },
     };
+    scope.endWhenCollected(wrapped);
+    return wrapped;
+  }
+  /**
+   * End this scope with `abandoned` set when `owner` is garbage-collected
+   * while the scope is still open, so an operation whose consumer was dropped
+   * (an iterator never drained, a wrapper never awaited) does not stay open
+   * forever. A later registration replaces the earlier owner. Ending the scope
+   * releases the registration.
+   *
+   * ```ts
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const ops = tracingTopic<{ id: string }>('app:session');
+   * const session = { id: 's-1' };
+   * ops.open(session).endWhenCollected(session);
+   * ```
+   */
+  endWhenCollected(owner: object): void {
+    if (this.#done) return;
+    this.#releaseOwner();
+    this.#ownerToken = {};
+    abandonedScopes.register(owner, this, this.#ownerToken);
+  }
+  /**
+   * End this scope because its owner went away without ending it, setting
+   * `abandoned` on the message. No-op once the scope has ended.
+   *
+   * ```ts
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const scope = tracingTopic<{ id: string }>('app:session').open({ id: 's-1' });
+   * scope.abandon();
+   * ```
+   */
+  abandon(): void {
+    if (this.#done) return;
+    this.#message.abandoned = true;
+    this.end();
+  }
+  #releaseOwner(): void {
+    if (this.#ownerToken === null) return;
+    abandonedScopes.unregister(this.#ownerToken);
+    this.#ownerToken = null;
   }
   /**
    * Publish `end` once.
@@ -812,6 +872,7 @@ export class TracingScope<T extends object = Record<string, unknown>> {
   end(): void {
     if (this.#done) return;
     this.#done = true;
+    this.#releaseOwner();
     this.#topic.end.publish(this.#message);
   }
   /**
@@ -826,6 +887,7 @@ export class TracingScope<T extends object = Record<string, unknown>> {
   fail(error: unknown): void {
     if (this.#done) return;
     this.#done = true;
+    this.#releaseOwner();
     this.#message.error = error;
     this.#topic.error.publish(this.#message);
     this.#topic.end.publish(this.#message);

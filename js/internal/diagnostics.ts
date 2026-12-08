@@ -211,40 +211,58 @@ export function getActiveTraceContext(): ActiveTraceContext | null {
   return activeTraceContextGetter();
 }
 
-/** W3C caps: tracestate is at most 32 list members; fino also caps its length. */
+/** W3C caps tracestate at 32 list members; fino also caps its serialized length. */
 const MAX_TRACESTATE_LENGTH = 512;
 const MAX_TRACESTATE_MEMBERS = 32;
 const TRACEPARENT = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+/** Upper bound on an accepted future-version traceparent, so parsing stays bounded. */
+const MAX_TRACEPARENT_LENGTH = 512;
 const TRACESTATE_KEY =
   /^(?:[a-z][a-z0-9_\-*/]{0,255}|[a-z0-9][a-z0-9_\-*/]{0,240}@[a-z][a-z0-9_\-*/]{0,13})$/;
 const TRACESTATE_VALUE = /^[\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e]$/;
 
 function carrierValue(carrier: Record<string, unknown>, name: string): unknown {
-  if (name in carrier) return carrier[name];
+  if (Object.hasOwn(carrier, name)) return carrier[name];
   for (const key of Object.keys(carrier)) if (key.toLowerCase() === name) return carrier[key];
   return undefined;
 }
 
-/** A valid W3C `traceparent` (lowercased), or `undefined`. */
+/**
+ * A valid W3C `traceparent`, or `undefined`. Input must already be lowercase
+ * hex. Version `00` must be exactly 55 characters. A higher version may append
+ * `-`-separated fields; its first four fields are parsed as version `00` and
+ * the result is re-encoded as version `00`, the version fino propagates.
+ */
 function validTraceparent(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length !== 55) return undefined;
-  const match = TRACEPARENT.exec(value);
+  if (typeof value !== 'string' || value.length < 55 || value.length > MAX_TRACEPARENT_LENGTH) {
+    return undefined;
+  }
+  const version = value.slice(0, 2);
+  if (version === '00' ? value.length !== 55 : value.length > 55 && value[55] !== '-') {
+    return undefined;
+  }
+  const match = TRACEPARENT.exec(value.slice(0, 55));
   if (match === null) return undefined;
-  const [, version, traceId, spanId] = match;
+  const [, , traceId, spanId, flags] = match;
   if (version === 'ff' || /^0+$/.test(traceId!) || /^0+$/.test(spanId!)) return undefined;
-  return value;
+  return version === '00' ? value : `00-${traceId}-${spanId}-${flags}`;
 }
 
-/** A `tracestate` obeying W3C list rules within fino's length cap, or `undefined`. */
+/**
+ * A `tracestate` obeying W3C list rules, or `undefined` when any member is
+ * malformed or a key repeats. A list over fino's member or length cap keeps
+ * its leading members and drops trailing ones, as W3C allows when truncating.
+ */
 function validTracestate(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_TRACESTATE_LENGTH) {
+  // Bound the work done on hostile input before splitting it.
+  if (typeof value !== 'string' || value.length === 0 || value.length > 64 * 1024) {
     return undefined;
   }
   const members = value
     .split(',')
     .map((member) => member.trim())
     .filter((member) => member.length > 0);
-  if (members.length === 0 || members.length > MAX_TRACESTATE_MEMBERS) return undefined;
+  if (members.length === 0) return undefined;
   const keys = new Set<string>();
   for (const member of members) {
     const eq = member.indexOf('=');
@@ -254,7 +272,15 @@ function validTracestate(value: unknown): string | undefined {
     if (keys.has(key)) return undefined;
     keys.add(key);
   }
-  return members.join(',');
+  let kept = 0;
+  let length = 0;
+  for (const member of members) {
+    const next = length + (kept > 0 ? 1 : 0) + member.length;
+    if (kept === MAX_TRACESTATE_MEMBERS || next > MAX_TRACESTATE_LENGTH) break;
+    length = next;
+    kept++;
+  }
+  return kept === 0 ? undefined : members.slice(0, kept).join(',');
 }
 
 /**

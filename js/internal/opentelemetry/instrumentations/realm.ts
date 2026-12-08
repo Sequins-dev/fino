@@ -139,6 +139,7 @@ export class RealmInstrumentation {
         topics: runtimeTopics('realm', 'lifetime'),
         name: () => 'realm',
         activate: false,
+        root: true,
         attributes: (start) =>
           definedAttributes({ 'realm.kind': start.kind, 'realm.entry': start.entry }),
         endAttributes: (end) =>

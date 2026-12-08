@@ -2597,6 +2597,9 @@ export class Realm<F extends RealmFn = RealmFn> {
         () => lifetime.end(),
         (error: unknown) => lifetime.fail(error),
       );
+      // A process, sandbox, or remote Realm whose wrapper is dropped without
+      // run() or terminate() would otherwise leave its lifetime open forever.
+      if (this.#kind !== 'scheduled') lifetime.endWhenCollected(this);
     }
   }
   /** Spawn a fresh child handle using the stored watch opts. @internal */
@@ -2664,8 +2667,14 @@ export class Realm<F extends RealmFn = RealmFn> {
           new Promise<void>((resolve, reject) => {
             // A remote realm's lifecycle is entirely cluster transport events.
             cluster.onRealmExit(childPortId, (error?: string) => {
-              if (error) reject(new Error(error));
-              else resolve();
+              if (error) {
+                const failure = new Error(error);
+                this.#lifetime?.fail(failure);
+                reject(failure);
+              } else {
+                this.#lifetime?.end();
+                resolve();
+              }
             });
           }),
       );
@@ -2805,6 +2814,9 @@ export class Realm<F extends RealmFn = RealmFn> {
           new Promise<Awaited<ReturnType<F>>>((resolve, reject) => {
             let settled = false;
             cluster.onRealmExit(childPortId, (error?: string) => {
+              // The cluster reports each exit once; whoever observes it ends the lifetime.
+              if (error) this.#lifetime?.fail(new Error(error));
+              else this.#lifetime?.end();
               if (settled) return;
               settled = true;
               if (error) reject(new Error(error));

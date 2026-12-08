@@ -1,10 +1,10 @@
 /**
- * internal:opentelemetry/instrumentations/tracing-topic — spans for
+ * internal:opentelemetry/instrumentations/application-topic — spans for
  * application-defined tracing topics.
  *
  * Libraries can stay observable without depending on OpenTelemetry by
  * describing their operations with `tracingTopic(name)` from
- * `fino:context/topic`. `TracingTopicInstrumentation` turns the named tracing
+ * `fino:context/topic`. `ApplicationTopicInstrumentation` turns the named tracing
  * topics into spans: one span per traced operation, from its `start` phase to
  * its `end` (or `error`) phase, correlated by message identity.
  *
@@ -15,9 +15,9 @@
  * `scope.run(fn)`, and `scope.iterate(...)` runs with the span active.
  *
  * ```ts no_run
- * import { TracingTopicInstrumentation } from 'internal:opentelemetry/instrumentations/tracing-topic';
+ * import { ApplicationTopicInstrumentation } from 'internal:opentelemetry/instrumentations/application-topic';
  *
- * const handle = new TracingTopicInstrumentation({ topics: ['app:billing:charge'] }).enable(sdk);
+ * const handle = new ApplicationTopicInstrumentation({ topics: ['app:billing:charge'] }).enable(sdk);
  * handle.dispose();
  * ```
  *
@@ -30,9 +30,9 @@ import { disposeAll, errorTypeAttributes, instrumentSpans } from './_topic-spans
  * One tracing topic to record, with optional span naming and attributes.
  *
  * ```ts no_run
- * import type { TracingTopicSpec } from 'internal:opentelemetry/instrumentations/tracing-topic';
+ * import type { ApplicationTopicSpec } from 'internal:opentelemetry/instrumentations/application-topic';
  *
- * const spec: TracingTopicSpec = {
+ * const spec: ApplicationTopicSpec = {
  *   name: 'app:billing:charge',
  *   spanName: (message) => `charge ${message.orderId}`,
  *   kind: 'client',
@@ -41,7 +41,7 @@ import { disposeAll, errorTypeAttributes, instrumentSpans } from './_topic-spans
  *
  * @internal
  */
-export interface TracingTopicSpec {
+export interface ApplicationTopicSpec {
   /** Tracing topic name, as passed to `tracingTopic(name)`. */
   name: string;
   /** Span name for one operation; defaults to the topic name. */
@@ -57,20 +57,20 @@ export interface TracingTopicSpec {
 }
 
 /**
- * Options for `TracingTopicInstrumentation`.
+ * Options for `ApplicationTopicInstrumentation`.
  *
  * ```ts no_run
- * import type { TracingTopicInstrumentationOptions } from 'internal:opentelemetry/instrumentations/tracing-topic';
+ * import type { ApplicationTopicInstrumentationOptions } from 'internal:opentelemetry/instrumentations/application-topic';
  *
- * const options: TracingTopicInstrumentationOptions = { topics: ['app:job'], scope: 'my-lib' };
+ * const options: ApplicationTopicInstrumentationOptions = { topics: ['app:job'], scope: 'my-lib' };
  * ```
  *
  * @internal
  */
-export interface TracingTopicInstrumentationOptions {
+export interface ApplicationTopicInstrumentationOptions {
   /** Tracing topics to record: bare names or detailed specs. */
-  topics: ReadonlyArray<string | TracingTopicSpec>;
-  /** Instrumentation scope name for the spans; defaults to `fino.tracing-topic`. */
+  topics: ReadonlyArray<string | ApplicationTopicSpec>;
+  /** Instrumentation scope name for the spans; defaults to `fino.application-topic`. */
   scope?: string;
 }
 
@@ -78,16 +78,16 @@ export interface TracingTopicInstrumentationOptions {
  * Instrumentation for application tracing topics. See the module overview.
  *
  * ```ts no_run
- * import { TracingTopicInstrumentation } from 'internal:opentelemetry/instrumentations/tracing-topic';
+ * import { ApplicationTopicInstrumentation } from 'internal:opentelemetry/instrumentations/application-topic';
  *
- * const instrumentation = new TracingTopicInstrumentation({ topics: ['app:job'] });
+ * const instrumentation = new ApplicationTopicInstrumentation({ topics: ['app:job'] });
  * ```
  *
  * @internal
  */
-export class TracingTopicInstrumentation {
+export class ApplicationTopicInstrumentation {
   /** Normalized topic specs recorded by `enable`. */
-  #specs: TracingTopicSpec[];
+  #specs: ApplicationTopicSpec[];
   /** Scope name stamped on every span. */
   #scope: string;
 
@@ -95,23 +95,23 @@ export class TracingTopicInstrumentation {
    * Choose the tracing topics to record.
    *
    * ```ts no_run
-   * import { TracingTopicInstrumentation } from 'internal:opentelemetry/instrumentations/tracing-topic';
+   * import { ApplicationTopicInstrumentation } from 'internal:opentelemetry/instrumentations/application-topic';
    *
-   * new TracingTopicInstrumentation({ topics: [{ name: 'app:job', kind: 'consumer' }] });
+   * new ApplicationTopicInstrumentation({ topics: [{ name: 'app:job', kind: 'consumer' }] });
    * ```
    */
-  constructor(options: TracingTopicInstrumentationOptions) {
+  constructor(options: ApplicationTopicInstrumentationOptions) {
     if (!options || !Array.isArray(options.topics)) {
-      throw new TypeError('TracingTopicInstrumentation: options.topics must be an array');
+      throw new TypeError('ApplicationTopicInstrumentation: options.topics must be an array');
     }
     this.#specs = options.topics.map((topic) => {
       const spec = typeof topic === 'string' ? { name: topic } : topic;
       if (typeof spec?.name !== 'string' || spec.name.length === 0) {
-        throw new TypeError('TracingTopicInstrumentation: every topic needs a non-empty name');
+        throw new TypeError('ApplicationTopicInstrumentation: every topic needs a non-empty name');
       }
       return spec;
     });
-    this.#scope = options.scope ?? 'fino.tracing-topic';
+    this.#scope = options.scope ?? 'fino.application-topic';
   }
 
   /**
@@ -119,9 +119,9 @@ export class TracingTopicInstrumentation {
    * The returned disposable removes every subscription.
    *
    * ```ts no_run
-   * import { TracingTopicInstrumentation } from 'internal:opentelemetry/instrumentations/tracing-topic';
+   * import { ApplicationTopicInstrumentation } from 'internal:opentelemetry/instrumentations/application-topic';
    *
-   * const handle = new TracingTopicInstrumentation({ topics: ['app:job'] }).enable(sdk);
+   * const handle = new ApplicationTopicInstrumentation({ topics: ['app:job'] }).enable(sdk);
    * handle.dispose();
    * ```
    */

@@ -64,12 +64,12 @@ export {
   SocketInstrumentation,
   TlsInstrumentation,
   TraceTopicInstrumentation,
-  TracingTopicInstrumentation,
+  ApplicationTopicInstrumentation,
   WorkflowInstrumentation,
 } from '../internal/opentelemetry/sdk.ts';
 export type {
-  TracingTopicInstrumentationOptions,
-  TracingTopicSpec,
+  ApplicationTopicInstrumentationOptions,
+  ApplicationTopicSpec,
 } from '../internal/opentelemetry/instrumentations/index.ts';
 export {
   Baggage,

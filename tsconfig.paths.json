@@ -1198,6 +1198,9 @@
       "internal:opentelemetry/instrumentations/_topic-spans": [
         "./js/internal/opentelemetry/instrumentations/_topic-spans.ts"
       ],
+      "internal:opentelemetry/instrumentations/application-topic": [
+        "./js/internal/opentelemetry/instrumentations/application-topic.ts"
+      ],
       "internal:opentelemetry/instrumentations/cluster": [
         "./js/internal/opentelemetry/instrumentations/cluster.ts"
       ],
@@ -1242,9 +1245,6 @@
       ],
       "internal:opentelemetry/instrumentations/trace-topic": [
         "./js/internal/opentelemetry/instrumentations/trace-topic.ts"
-      ],
-      "internal:opentelemetry/instrumentations/tracing-topic": [
-        "./js/internal/opentelemetry/instrumentations/tracing-topic.ts"
       ],
       "internal:opentelemetry/instrumentations/workflow": [
         "./js/internal/opentelemetry/instrumentations/workflow.ts"

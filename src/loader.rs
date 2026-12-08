@@ -815,8 +815,8 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/opentelemetry/instrumentations/retry"
     ),
     source_builtin!(
-        "internal:opentelemetry/instrumentations/tracing-topic",
-        "internal/opentelemetry/instrumentations/tracing-topic"
+        "internal:opentelemetry/instrumentations/application-topic",
+        "internal/opentelemetry/instrumentations/application-topic"
     ),
     source_builtin!(
         "internal:opentelemetry/instrumentations/quic",

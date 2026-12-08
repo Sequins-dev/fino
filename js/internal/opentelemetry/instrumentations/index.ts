@@ -262,19 +262,22 @@ export { RetryInstrumentation } from './retry.ts';
 /**
  * Spans for application-defined tracing topics (`tracingTopic(name)`).
  *
- * See `internal:opentelemetry/instrumentations/tracing-topic` for the mapping.
+ * See `internal:opentelemetry/instrumentations/application-topic` for the mapping.
  *
  * ```ts no_run
- * import { TracingTopicInstrumentation } from 'internal:opentelemetry/instrumentations/index';
+ * import { ApplicationTopicInstrumentation } from 'internal:opentelemetry/instrumentations/index';
  *
- * const disposable = new TracingTopicInstrumentation({ topics: ['app:job'] }).enable(sdk);
+ * const disposable = new ApplicationTopicInstrumentation({ topics: ['app:job'] }).enable(sdk);
  * disposable.dispose();
  * ```
  *
  * @internal
  */
-export { TracingTopicInstrumentation } from './tracing-topic.ts';
-export type { TracingTopicInstrumentationOptions, TracingTopicSpec } from './tracing-topic.ts';
+export { ApplicationTopicInstrumentation } from './application-topic.ts';
+export type {
+  ApplicationTopicInstrumentationOptions,
+  ApplicationTopicSpec,
+} from './application-topic.ts';
 /**
  * QUIC session and stream lifetime spans, HTTP/3 client request spans, and
  * QUIC event metrics.

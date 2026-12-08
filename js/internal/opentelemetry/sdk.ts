@@ -75,7 +75,7 @@ import {
   ProcessInstrumentation,
   ClusterInstrumentation,
   RetryInstrumentation,
-  TracingTopicInstrumentation,
+  ApplicationTopicInstrumentation,
   QuicInstrumentation,
   RuntimeEventsInstrumentation,
 } from './instrumentations/index.ts';
@@ -1201,7 +1201,7 @@ export {
   ProcessInstrumentation,
   ClusterInstrumentation,
   RetryInstrumentation,
-  TracingTopicInstrumentation,
+  ApplicationTopicInstrumentation,
   QuicInstrumentation,
   RuntimeEventsInstrumentation,
 };

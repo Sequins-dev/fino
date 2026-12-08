@@ -648,6 +648,7 @@ export class H1ServerDriver implements ServerDriver {
               method: req.method,
               route,
               url: req.url,
+              protocol: req.version.startsWith('HTTP/') ? req.version.slice(5) : req.version,
               headers: Object.fromEntries(req.headers.entries()),
               timeUnixNano: Date.now() * 1e6,
             });

@@ -157,6 +157,12 @@ export interface SpanFamily<S extends object = Message, E extends object = S> {
   /** Never fall back to the active span when no remote parent is present. */
   remoteParentOnly?: boolean;
   /**
+   * Start a new trace instead of parenting on the active span, linking to it.
+   * For long-lived spans (such as a Realm's lifetime) that would otherwise
+   * outlive the operation that created them. A remote parent still applies.
+   */
+  root?: boolean;
+  /**
    * Also inject the active baggage into the outbound carrier. Only for
    * boundaries into code this Realm trusts (for example a parent calling its
    * own child Realm); the default propagates trace identity and tracestate.
@@ -334,6 +340,19 @@ function startContext(
   return { parent: active?.traceId && active.spanId ? active : null, inherited: active };
 }
 
+function withCreatorLink(
+  links: SpanLinkRecord[],
+  creator: TraceContext | null | undefined,
+): SpanLinkRecord[] {
+  if (!creator?.traceId || !creator.spanId) return links;
+  links.push({
+    traceId: creator.traceId,
+    spanId: creator.spanId,
+    ...(creator.traceState ? { traceState: creator.traceState } : {}),
+  });
+  return links;
+}
+
 function linkRecords(sdk: OtelSdkLike, carriers: CarrierLike[] | undefined): SpanLinkRecord[] {
   if (!Array.isArray(carriers)) return [];
   const links: SpanLinkRecord[] = [];
@@ -374,11 +393,33 @@ function linkRecords(sdk: OtelSdkLike, carriers: CarrierLike[] | undefined): Spa
  *
  * @internal
  */
+/** A map that holds object keys weakly and primitive keys strongly. */
+class WeakableMap<V> {
+  #objects = new WeakMap<object, V>();
+  #primitives = new Map<unknown, V>();
+  #isObject(key: unknown): key is object {
+    return (typeof key === 'object' && key !== null) || typeof key === 'function';
+  }
+  get(key: unknown): V | undefined {
+    return this.#isObject(key) ? this.#objects.get(key) : this.#primitives.get(key);
+  }
+  set(key: unknown, value: V): void {
+    if (this.#isObject(key)) this.#objects.set(key, value);
+    else this.#primitives.set(key, value);
+  }
+  delete(key: unknown): void {
+    if (this.#isObject(key)) this.#objects.delete(key);
+    else this.#primitives.delete(key);
+  }
+}
+
 export function instrumentSpans<S extends object = Message, E extends object = S>(
   sdk: OtelSdkLike,
   family: SpanFamily<S, E>,
 ): Disposable {
-  const keyed = new Map<unknown, SpanState>();
+  // Object keys (a connection, a stream) are held weakly, so a span whose end
+  // never arrives does not keep its transport object alive.
+  const keyed = new WeakableMap<SpanState>();
   const byIdentity = new WeakMap<object, SpanState>();
   const keyOf = family.key;
   const lookup = (event: S | E): SpanState | undefined =>
@@ -412,7 +453,11 @@ export function instrumentSpans<S extends object = Message, E extends object = S
     if (existing) return existing;
     const message = start as Message;
     const remote = extract(sdk, family.parent ? family.parent(start) : message.parent);
-    const { parent, inherited } = startContext(remote, family.remoteParentOnly === true);
+    const creator = family.root === true && !remote ? getActiveSpanContext() : undefined;
+    const { parent, inherited } = startContext(
+      remote,
+      family.remoteParentOnly === true || family.root === true,
+    );
     const traceId = parent?.traceId || randomHex(32);
     const spanId = randomHex(16);
     const traceFlags = inherited?.traceFlags ?? 1;
@@ -430,7 +475,10 @@ export function instrumentSpans<S extends object = Message, E extends object = S
       startTimeUnixNano: timeOf(start),
       kind,
       attributes: family.attributes ? family.attributes(start) : {},
-      links: linkRecords(sdk, family.links ? family.links(start) : message.links),
+      links: withCreatorLink(
+        linkRecords(sdk, family.links ? family.links(start) : message.links),
+        creator,
+      ),
       context: {
         traceId,
         spanId,
@@ -495,15 +543,19 @@ export function instrumentSpans<S extends object = Message, E extends object = S
               ? { 'error.message': errorMessage(error) }
               : {}),
             ...(family.endAttributes ? family.endAttributes(event, start) : {}),
+            ...((event as Message).abandoned === true ? { 'fino.abandoned': true } : {}),
           }),
     };
+    const abandoned = !failed && (event as Message).abandoned === true;
     const status: SpanStatus = failed
       ? family.errorStatus
         ? family.errorStatus(event, start)
         : { code: 'ERROR', message: errorMessage(error) }
-      : family.status
-        ? family.status(event, start)
-        : { code: 'OK' };
+      : abandoned
+        ? { code: 'ERROR', message: 'abandoned' }
+        : family.status
+          ? family.status(event, start)
+          : { code: 'OK' };
     const events: SpanEventRecord[] = failed ? [] : (family.endEvents?.(event, start) ?? []);
     if (failed && family.recordException && error !== undefined) {
       events.push({

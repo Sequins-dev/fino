@@ -18,7 +18,7 @@ import {
   QuicInstrumentation,
   RealmInstrumentation,
   RuntimeEventsInstrumentation,
-  TracingTopicInstrumentation,
+  ApplicationTopicInstrumentation,
   W3CTraceContextPropagator,
   getActiveBaggage,
   getActiveSpanContext,
@@ -34,7 +34,7 @@ import { runtimeEvent, runtimeTopicName, sanitizeTraceCarrier } from 'internal:d
 import { genAiAgent } from 'internal:ai/telemetry-topics';
 import { traceServerRequest } from 'internal:net/http/server-telemetry';
 import { Facade, ImportMap, Realm, type RealmFn } from 'fino:realm';
-import { Process } from 'fino:process';
+import { Process, env, execPath } from 'fino:process';
 import type echoFn from './realm/fixtures/echo-fn.ts';
 import type facadeCallFn from './realm/fixtures/facade-call.ts';
 import type facadeStreamFn from './realm/fixtures/facade-stream-fn.ts';
@@ -160,9 +160,33 @@ describe('untrusted inbound carriers', () => {
       traceparent: TRACEPARENT,
     });
     const many = Array.from({ length: 33 }, (_, i) => `k${i}=v`).join(',');
-    t.deepEqual(sanitizeTraceCarrier({ traceparent: TRACEPARENT, tracestate: many }), {
+    t.equal(
+      sanitizeTraceCarrier({ traceparent: TRACEPARENT, tracestate: many })?.tracestate,
+      many.split(',').slice(0, 32).join(','),
+      'over 32 members keeps the leading 32',
+    );
+    const wide = Array.from({ length: 6 }, (_, i) => `k${i}=${'v'.repeat(100)}`);
+    t.equal(
+      sanitizeTraceCarrier({ traceparent: TRACEPARENT, tracestate: wide.join(',') })?.tracestate,
+      wide.slice(0, 4).join(','),
+      'over 512 characters drops trailing members',
+    );
+  });
+
+  it('accepts future traceparent versions and ignores inherited carrier fields', (t) => {
+    const future = `cc-${TRACE_ID}-${SPAN_ID}-01-what-the-future-holds`;
+    t.deepEqual(sanitizeTraceCarrier({ traceparent: future }), { traceparent: TRACEPARENT });
+    t.deepEqual(sanitizeTraceCarrier({ traceparent: `cc-${TRACE_ID}-${SPAN_ID}-01` }), {
       traceparent: TRACEPARENT,
     });
+    t.equal(sanitizeTraceCarrier({ traceparent: `cc-${TRACE_ID}-${SPAN_ID}-01x` }), undefined);
+    t.equal(
+      sanitizeTraceCarrier({ traceparent: `${TRACEPARENT}-extra` }),
+      undefined,
+      'v00 is exact',
+    );
+    const inherited = Object.create({ traceparent: TRACEPARENT });
+    t.equal(sanitizeTraceCarrier(inherited), undefined, 'prototype fields are not carrier fields');
   });
 
   it('a child cannot inject baggage or a huge tracestate into the parent', async (t) => {
@@ -329,7 +353,7 @@ describe('SDK defaults', () => {
 
 describe('propagation details', () => {
   const traced = (name: string) =>
-    new TracingTopicInstrumentation({ topics: [{ name, spanName: () => name }] });
+    new ApplicationTopicInstrumentation({ topics: [{ name, spanName: () => name }] });
 
   it('outbound carriers keep the active tracestate but not baggage', async (t) => {
     const name = 'test:boundary:tracestate';
@@ -375,6 +399,24 @@ describe('propagation details', () => {
     await sdk.flush();
     const exec = exporter.getFinishedSpans().filter((s) => s.name === 'exec sh')[1];
     t.equal(ambient, `00-${exec?.traceId}-${exec?.spanId}-01|unset`, 'injected under TRACEPARENT');
+    await sdk.shutdown();
+  });
+
+  it('injecting TRACEPARENT replaces stale trace variables in any letter case', async (t) => {
+    const { sdk } = setup([new ProcessInstrumentation()]);
+    const stale = await collect(
+      new Process('/usr/bin/env', [], {
+        env: { PATH: '/usr/bin:/bin', TRACESTATE: 'stale=1', tracestate: 'stale=2' },
+      }),
+    );
+    const lines = stale.split('\n').filter((line) => /^trace/i.test(line));
+    t.equal(lines.length, 1, `only the injected TRACEPARENT remains: ${lines.join(' ')}`);
+    t.ok(lines[0]?.startsWith('TRACEPARENT=00-'));
+    const kept = await collect(
+      new Process('/usr/bin/env', [], { env: { PATH: '/usr/bin:/bin', traceparent: TRACEPARENT } }),
+    );
+    t.ok(kept.includes(`traceparent=${TRACEPARENT}`), 'lowercase explicit traceparent kept');
+    t.notOk(kept.includes('TRACEPARENT='), 'nothing injected beside it');
     await sdk.shutdown();
   });
 
@@ -446,10 +488,10 @@ describe('error attributes', () => {
   });
 });
 
-describe('TracingTopicInstrumentation', () => {
+describe('ApplicationTopicInstrumentation', () => {
   it('records spans for application tracing topics', async (t) => {
     const { exporter, sdk } = setup([
-      new TracingTopicInstrumentation({
+      new ApplicationTopicInstrumentation({
         topics: [
           'test:app:plain',
           {
@@ -486,8 +528,8 @@ describe('TracingTopicInstrumentation', () => {
   });
 
   it('rejects malformed options', (t) => {
-    t.throws(() => new TracingTopicInstrumentation({} as never), /topics must be an array/);
-    t.throws(() => new TracingTopicInstrumentation({ topics: [''] }), /non-empty name/);
+    t.throws(() => new ApplicationTopicInstrumentation({} as never), /topics must be an array/);
+    t.throws(() => new ApplicationTopicInstrumentation({ topics: [''] }), /non-empty name/);
   });
 });
 
@@ -508,6 +550,55 @@ describe('remaining runtime topics', () => {
       spans.some((s) => s.name === 'realm terminate'),
       'terminate event recorded',
     );
+    await sdk.shutdown();
+  });
+
+  it('a Realm lifetime is a root span linked to the span that created it', async (t) => {
+    const { exporter, sdk } = setup([new RealmInstrumentation()]);
+    const realm = runWithActiveContext(
+      { traceId: TRACE_ID, spanId: SPAN_ID, traceFlags: 1 },
+      () => new Realm<typeof echoFn>({ entry: fixture('echo-fn.ts') }),
+    );
+    await realm.call('x');
+    realm.terminate();
+    await realm.run().catch(() => {});
+    await sdk.flush();
+    const lifetime = exporter.getFinishedSpans().find((s) => s.name === 'realm');
+    t.ok(lifetime, 'lifetime span recorded');
+    t.equal(lifetime?.parentSpanId, undefined, 'not parented on the creating span');
+    t.notEqual(lifetime?.traceId, TRACE_ID, 'its own trace');
+    t.ok(
+      lifetime?.links?.some((link) => link.traceId === TRACE_ID && link.spanId === SPAN_ID),
+      'linked to the creating span',
+    );
+    await sdk.shutdown();
+  });
+
+  it('collected stream consumers and never-run Realms end their spans as abandoned', async (t) => {
+    const proc = new Process(execPath, ['tests/fixtures/otel-abandoned-scopes.ts'], {
+      env: { ...env, FINO_ALLOW_NATIVES_SYNTAX: '1' },
+    });
+    const output = await collect(proc);
+    const result = JSON.parse(output.trim().split('\n').at(-1) ?? '{}');
+    t.deepEqual(result.abandoned, ['realm', 'test:gc:stream'], 'both spans ended as abandoned');
+    t.equal(
+      result.connectionFreed,
+      true,
+      'an unclosed QUIC session does not retain its connection',
+    );
+  });
+
+  it('TracingScope.abandon ends with an abandoned ERROR status', async (t) => {
+    const name = 'test:boundary:abandon';
+    const { exporter, sdk } = setup([new ApplicationTopicInstrumentation({ topics: [name] })]);
+    const scope = tracingTopic(name).open({});
+    scope.abandon();
+    scope.end();
+    await sdk.flush();
+    const spans = exporter.getFinishedSpans().filter((s) => s.name === name);
+    t.equal(spans.length, 1);
+    t.equal(spans[0]?.status?.code, 'ERROR');
+    t.equal(spans[0]?.attributes?.['fino.abandoned'], true);
     await sdk.shutdown();
   });
 
@@ -579,6 +670,43 @@ describe('remaining runtime topics', () => {
     ]) {
       t.ok(metrics.has(name), `${name} recorded`);
     }
+    await sdk.shutdown();
+  });
+
+  it('HTTP/3 response statuses never outlive or precede their request span', async (t) => {
+    const { exporter, sdk } = setup([new QuicInstrumentation()]);
+    const connection = {};
+    topic('http3.client.response.headers').publish({ connection, streamId: 4n, status: 503 });
+    topic('http3.client.request.start').publish({
+      connection,
+      streamId: 4n,
+      method: 'GET',
+      url: 'https://q/one',
+    });
+    topic('http3.client.request.end').publish({ connection, streamId: 4n });
+    topic('http3.client.request.start').publish({
+      connection,
+      streamId: 8n,
+      method: 'GET',
+      url: 'https://q/two',
+    });
+    topic('http3.client.response.headers').publish({ connection, streamId: 8n, status: 200 });
+    topic('http3.client.request.end').publish({ connection, streamId: 8n });
+    topic('http3.client.request.start').publish({
+      connection,
+      streamId: 8n,
+      method: 'GET',
+      url: 'https://q/three',
+    });
+    topic('http3.client.request.end').publish({ connection, streamId: 8n });
+    await sdk.flush();
+    const status = (url: string) =>
+      exporter.getFinishedSpans().find((s) => s.name === `GET ${url}`)?.attributes?.[
+        'http.response.status_code'
+      ];
+    t.equal(status('https://q/one'), undefined, 'headers before the span started are ignored');
+    t.equal(status('https://q/two'), 200);
+    t.equal(status('https://q/three'), undefined, 'a reused stream id starts clean');
     await sdk.shutdown();
   });
 

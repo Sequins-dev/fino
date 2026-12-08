@@ -9,6 +9,12 @@ import * as loop from 'internal:runtime/loop';
 import { quicAvailable } from 'fino:net/quic';
 import { h3Available } from 'internal:net/http/h3/bindings';
 import { startClusterOnAvailablePort } from '../cluster/test-helpers.ts';
+import {
+  BatchSpanProcessor,
+  InMemoryExporter,
+  OtelSDK,
+  RealmInstrumentation,
+} from 'fino:opentelemetry';
 import type echoFn from './fixtures/echo-fn.ts';
 import type errorFn from './fixtures/error-fn.ts';
 import type facadeCallFn from './fixtures/facade-call.ts';
@@ -147,6 +153,33 @@ describe('Realm remote mode', { exclusive: true }, () => {
         () => withTimeout(realm.run(), 3e3, 'remote bootstrap error'),
         /deliberate top-level error/,
       );
+    });
+  });
+  it('a remote Realm lifetime span ends when the remote Realm exits', async (t) => {
+    await withRemoteWorker(async () => {
+      const exporter = new InMemoryExporter();
+      const sdk = new OtelSDK({
+        spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
+        instrumentations: [new RealmInstrumentation()],
+      }).start();
+      try {
+        const ok = new Realm({ entry: fixture('hello.ts'), remote: true });
+        await withTimeout(ok.run(), 3e3, 'remote run');
+        const bad = new Realm({ entry: fixture('throw-at-toplevel.ts'), remote: true });
+        await withTimeout(bad.run(), 3e3, 'remote failing run').catch(() => {});
+        await sdk.flush();
+        const lifetimes = exporter
+          .getFinishedSpans()
+          .filter((s) => s.name === 'realm' && s.attributes?.['realm.kind'] === 'remote');
+        t.equal(lifetimes.length, 2, 'both lifetimes ended without terminate()');
+        t.deepEqual(
+          lifetimes.map((s) => s.status?.code).sort(),
+          ['ERROR', 'OK'],
+          'a failed remote exit fails its lifetime',
+        );
+      } finally {
+        await sdk.shutdown();
+      }
     });
   });
   it('terminate() settles a running remote realm', async (t) => {

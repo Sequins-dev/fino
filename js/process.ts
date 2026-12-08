@@ -157,10 +157,11 @@ function _envCarrierKey(key: string): string {
  * Child environment carrying the parent's trace context through the
  * OpenTelemetry environment carrier (`TRACEPARENT`, `TRACESTATE`, …).
  *
- * A caller that set `TRACEPARENT` in an explicit `env` keeps it: the
- * caller decided which trace the child joins, so nothing is overwritten. An
- * inherited ambient `TRACEPARENT` is replaced, since this spawn's span is the
- * child's parent.
+ * A caller that set `TRACEPARENT` (in any letter case) in an explicit `env`
+ * keeps it: the caller decided which trace the child joins, so nothing is
+ * overwritten. Otherwise every existing `TRACEPARENT`/`TRACESTATE` variant is
+ * removed before injecting, so the child never pairs this span with a stale
+ * `TRACESTATE` from another trace.
  */
 function _envWithTraceContext(
   base: Record<string, string>,
@@ -168,9 +169,13 @@ function _envWithTraceContext(
   explicit: boolean,
 ): Record<string, string> {
   if (carrier === undefined || Object.keys(carrier).length === 0) return base;
-  if (explicit && base.TRACEPARENT !== undefined) return base;
+  const keys = Object.keys(base);
+  if (explicit && keys.some((key) => _envCarrierKey(key) === 'TRACEPARENT')) return base;
   const next = { ...base };
-  if (!explicit) delete next.TRACESTATE;
+  for (const key of keys) {
+    const normalized = _envCarrierKey(key);
+    if (normalized === 'TRACEPARENT' || normalized === 'TRACESTATE') delete next[key];
+  }
   for (const [key, value] of Object.entries(carrier)) next[_envCarrierKey(key)] = value;
   return next;
 }

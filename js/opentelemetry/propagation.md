@@ -123,7 +123,7 @@ The runtime also carries trace context across its own boundaries when the matchi
 - **Cluster:** `SPAWN` frames carry the requesting node's span context.
 - **Processes:** children receive `TRACEPARENT` and `TRACESTATE` in their environment.
 
-Outbound carriers include the active `tracestate`. Baggage crosses only `realm.call()`, from a parent to its child. Carriers that arrive from a less trusted side are sanitized before use: a child Realm's Facade frames, stored job and workflow rows, and cluster frames keep only a valid `traceparent` and a `tracestate` of at most 512 characters that follows the W3C list rules. Their baggage is never adopted.
+Outbound carriers include the active `tracestate`. Baggage crosses only `realm.call()`, from a parent to its child. Carriers that arrive from a less trusted side are sanitized before use: a child Realm's Facade frames, stored job and workflow rows, and cluster frames keep only a valid `traceparent` and a `tracestate` that follows the W3C list rules. A `traceparent` with a future version is accepted by reading its first four fields, and is re-encoded as version `00`. A `tracestate` longer than 512 characters or 32 members keeps its leading members and drops the trailing ones. A malformed `tracestate` is dropped entirely. Their baggage is never adopted.
 
 A `fino` process started with telemetry enabled adopts `TRACEPARENT` and `TRACESTATE` from its environment, so its root spans join the launcher's trace.
 
