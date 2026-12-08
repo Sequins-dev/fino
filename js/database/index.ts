@@ -20,7 +20,8 @@
  * for SQLite and `$n` for Postgres while carrying bound values separately from
  * the SQL text. Plain string queries prepared on a Postgres connection are
  * additionally normalized: `?` positional and `:name` named placeholders are
- * rewritten to `$n` (quoted regions and `::` casts are left untouched), so the
+ * rewritten to `$n` (quoted strings, comments, dollar-quoted bodies, and `::`
+ * casts are left untouched), so the
  * same query string works against both engines.
  *
  * Connections implement `Symbol.asyncDispose`, so `await using` closes them
@@ -38,6 +39,7 @@
  */
 import * as sqlite from 'fino:database/sqlite';
 import { PostgresDatabase } from 'fino:database/postgres';
+import { sqlRegions } from 'internal:database/lexer';
 /**
  * Identifier for the concrete engine behind a connection.
  *
@@ -422,45 +424,34 @@ function postgresPlaceholderPlan(query: string): {
 } {
   const tokens: PlaceholderToken[] = [];
   let text = '';
-  let quote: "'" | '"' | null = null;
-  for (let index = 0; index < query.length; index++) {
-    const ch = query[index]!;
-    if (quote !== null) {
-      text += ch;
-      if (ch === quote) {
-        if (query[index + 1] === quote) {
-          text += query[++index]!;
-        } else {
-          quote = null;
-        }
+  for (const region of sqlRegions(query)) {
+    if (region.kind !== 'code') {
+      text += query.slice(region.start, region.end);
+      continue;
+    }
+    for (let index = region.start; index < region.end; index++) {
+      const ch = query[index]!;
+      if (ch === '?') {
+        tokens.push({ kind: 'positional' });
+        text += `$${tokens.length}`;
+        continue;
       }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
+      if (ch === ':' && query[index + 1] === ':') {
+        text += '::';
+        index++;
+        continue;
+      }
+      if (ch === ':' && /[A-Za-z_]/.test(query[index + 1] ?? '')) {
+        let end = index + 2;
+        while (end < region.end && /[A-Za-z0-9_]/.test(query[end]!)) end++;
+        const name = query.slice(index + 1, end);
+        tokens.push({ kind: 'named', name });
+        text += `$${tokens.length}`;
+        index = end - 1;
+        continue;
+      }
       text += ch;
-      continue;
     }
-    if (ch === '?') {
-      tokens.push({ kind: 'positional' });
-      text += `$${tokens.length}`;
-      continue;
-    }
-    if (ch === ':' && query[index + 1] === ':') {
-      text += '::';
-      index++;
-      continue;
-    }
-    if (ch === ':' && /[A-Za-z_]/.test(query[index + 1] ?? '')) {
-      let end = index + 2;
-      while (/[A-Za-z0-9_]/.test(query[end] ?? '')) end++;
-      const name = query.slice(index + 1, end);
-      tokens.push({ kind: 'named', name });
-      text += `$${tokens.length}`;
-      index = end - 1;
-      continue;
-    }
-    text += ch;
   }
   return {
     text,

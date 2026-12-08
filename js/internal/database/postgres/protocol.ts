@@ -14,9 +14,10 @@
  * use this module directly only when building protocol-level tooling such as
  * proxies or test harnesses.
  *
- * Values travel in text format: `encodeBind` sends zero format codes so all
- * parameters and result columns default to text, and `DataRow` values come
- * back as raw bytes for the caller to decode.
+ * Result columns travel in text format and `DataRow` values come back as raw
+ * bytes for the caller to decode (`decodeByteaText` handles `bytea`).
+ * Parameters default to text; `encodeBind` accepts per-parameter format
+ * codes so binary values such as `bytea` can be sent verbatim.
  *
  * ```ts no_run
  * import {
@@ -331,11 +332,14 @@ export function encodeDescribe(kind: 'statement' | 'portal', name = ''): Uint8Ar
  * Creates the portal named `portal` (usually `''` for the unnamed portal)
  * from the prepared statement named `statement`. Each entry in `values`
  * becomes one `$n` parameter: `null` is sent as SQL NULL, strings are UTF-8
- * encoded, and `Uint8Array` values are sent verbatim. No format codes are
- * transmitted, so the server treats every parameter — and every result
- * column — as text; byte values must therefore contain the text
- * representation, not binary-format data. The server replies with
- * `BindComplete`.
+ * encoded, and `Uint8Array` values are sent verbatim. `paramFormats` holds
+ * the parameter format codes exactly as the protocol defines them: empty
+ * (every parameter is text), one code applied to all parameters, or one code
+ * per parameter, where `0` is text and `1` is binary. A `Uint8Array` sent
+ * with format `0` must contain the type's text representation; with format
+ * `1` it is the type's binary representation (for `bytea`, the raw bytes).
+ * Result columns are always requested in text format. The server replies
+ * with `BindComplete`.
  *
  * ```ts no_run
  * import { encodeBind } from 'internal:database/postgres/protocol';
@@ -348,6 +352,7 @@ export function encodeBind(
   portal: string,
   statement: string,
   values: Array<string | Uint8Array | null>,
+  paramFormats: number[] = [],
 ): Uint8Array {
   const valueChunks: Uint8Array[] = [];
   for (const value of values) {
@@ -362,12 +367,61 @@ export function encodeBind(
     concat([
       cstring(portal),
       cstring(statement),
-      i16(0),
+      i16(paramFormats.length),
+      ...paramFormats.map(i16),
       i16(values.length),
       ...valueChunks,
       i16(0),
     ]),
   );
+}
+const HEX_DIGIT = /^[0-9a-fA-F]*$/;
+
+/**
+ * Decodes a `bytea` column value received in text format into raw bytes.
+ *
+ * Accepts both server output formats: `hex` (`\x` followed by two hex digits
+ * per byte, the default since PostgreSQL 9.0) and the legacy `escape` format
+ * (printable bytes as-is, `\\` for a backslash, and `\ooo` octal escapes).
+ * Throws on malformed input rather than returning corrupted bytes.
+ *
+ * https://www.postgresql.org/docs/current/datatype-binary.html
+ *
+ * ```ts no_run
+ * import { decodeByteaText } from 'internal:database/postgres/protocol';
+ *
+ * decodeByteaText(new TextEncoder().encode('\\x00ff')); // Uint8Array [0, 255]
+ * ```
+ */
+export function decodeByteaText(text: Uint8Array): Uint8Array {
+  if (text[0] === 0x5c && text[1] === 0x78) {
+    const digits = dec.decode(text.subarray(2));
+    if (digits.length % 2 !== 0 || !HEX_DIGIT.test(digits))
+      throw new Error('postgres: malformed bytea hex value');
+    const out = new Uint8Array(digits.length / 2);
+    for (let index = 0; index < out.length; index++)
+      out[index] = parseInt(digits.slice(index * 2, index * 2 + 2), 16);
+    return out;
+  }
+  const out = new Uint8Array(text.length);
+  let length = 0;
+  for (let index = 0; index < text.length; index++) {
+    const byte = text[index]!;
+    if (byte !== 0x5c) {
+      out[length++] = byte;
+      continue;
+    }
+    if (text[index + 1] === 0x5c) {
+      out[length++] = 0x5c;
+      index++;
+      continue;
+    }
+    const octal = dec.decode(text.subarray(index + 1, index + 4));
+    if (!/^[0-3][0-7]{2}$/.test(octal)) throw new Error('postgres: malformed bytea escape value');
+    out[length++] = parseInt(octal, 8);
+    index += 3;
+  }
+  return out.slice(0, length);
 }
 /**
  * Encodes an Execute message that runs a bound portal.

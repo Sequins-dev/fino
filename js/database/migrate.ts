@@ -32,7 +32,7 @@
  * await rollback(db, migrations);  // undo the most recent migration
  * ```
  */
-import { sql, type DatabaseConnection } from 'fino:database';
+import { sql, type DatabaseConnection, type SqlInput } from 'fino:database';
 import { DiskFileSystem } from 'fino:file';
 import type { FileSystem } from 'internal:file/provider';
 import { digest } from 'internal:openssl';
@@ -46,7 +46,6 @@ export {
   toSqlModuleSource,
 } from 'fino:database/sql';
 export type {
-  CompileSqlModuleOptions,
   ParseSqlModuleOptions,
   SqlFunctionIR,
   SqlModuleIR,
@@ -87,7 +86,7 @@ export class MigrationError extends Error {
  * A reversible database migration.
  *
  * Migrations are identified and ordered by `id`, so ids should sort in the
- * order migrations must run. `up` and `down` may be SQL strings, arrays of SQL
+ * order migrations must run. `up` and `down` may be SQL strings or `SqlFragment`s, arrays of
  * statements, or functions that return SQL (see `MigrationBody`). `down` is
  * required only when a rollback includes the migration.
  *
@@ -167,19 +166,24 @@ export interface MigrationContext {
 /**
  * SQL body accepted by migration execution.
  *
- * A body is a single SQL string, an array of statements executed in order (one
- * `db.exec()` per entry; blank entries are skipped), or a function receiving a
- * `MigrationContext`. Functions may return SQL to execute, or perform their
- * work directly through `ctx.db` and return nothing.
+ * A body is a single SQL string or `SqlFragment`, an array of statements
+ * executed in order (one `db.exec()` per entry; blank entries are skipped),
+ * or a function receiving a `MigrationContext`. Functions may return SQL to
+ * execute, or perform their work directly through `ctx.db` and return
+ * nothing. A fragment with bound values runs as a single prepared statement;
+ * directive `.sql` migrations produce fragments through
+ * `fino:database/sql`.
  *
  * When the migration has no explicit `checksum`, its `up` body is resolved to
  * text for checksumming — which invokes function bodies — so functions should
  * either be pure SQL generators or be paired with an explicit `checksum`.
  */
 export type MigrationBody =
-  | string
-  | string[]
-  | ((ctx: MigrationContext) => void | string | string[] | Promise<void | string | string[]>);
+  | SqlInput
+  | SqlInput[]
+  | ((
+      ctx: MigrationContext,
+    ) => void | SqlInput | SqlInput[] | Promise<void | SqlInput | SqlInput[]>);
 
 /**
  * One row of migration history.
@@ -341,10 +345,26 @@ function hex(bytes: Uint8Array): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function resolveBody(body: MigrationBody, ctx: MigrationContext): Promise<string[]> {
+async function resolveBody(body: MigrationBody, ctx: MigrationContext): Promise<SqlInput[]> {
   const value = typeof body === 'function' ? await body(ctx) : body;
   if (value === undefined) return [];
   return Array.isArray(value) ? value : [value];
+}
+
+function describeValue(value: unknown): string {
+  if (value instanceof Uint8Array) return `bytes:${hex(value)}`;
+  if (value instanceof Date) return `date:${value.toISOString()}`;
+  return `${typeof value}:${String(value)}`;
+}
+
+// A value-free fragment checksums exactly like the equivalent string, so
+// directive migrations keep the checksums they recorded before they produced
+// fragments.
+function checksumText(statement: SqlInput): string {
+  if (typeof statement === 'string') return statement;
+  const text = statement.text('sqlite');
+  if (statement.values.length === 0) return text;
+  return `${text}\n-- values: ${statement.values.map(describeValue).join(', ')}`;
 }
 
 async function checksumFor(
@@ -353,7 +373,7 @@ async function checksumFor(
   db: DatabaseConnection,
 ): Promise<string> {
   if (migration.checksum) return migration.checksum;
-  const sqlText = (await resolveBody(body, { db, migration, sql })).join('\n');
+  const sqlText = (await resolveBody(body, { db, migration, sql })).map(checksumText).join('\n');
   return hex(digest('sha-256', enc.encode(sqlText)));
 }
 
@@ -470,10 +490,20 @@ export async function planMigrations(
   return { applied, pending };
 }
 
-async function runStatements(db: DatabaseConnection, statements: string[]): Promise<void> {
-  for (const statement of statements) {
+async function runStatements(db: DatabaseConnection, statements: SqlInput[]): Promise<void> {
+  for (const statement of statements) await runStatement(db, statement);
+}
+
+// Fragments are rendered here rather than handed to db.exec() so migrations
+// also run on concrete engine connections, which accept only SQL text.
+async function runStatement(db: DatabaseConnection, statement: SqlInput): Promise<void> {
+  if (typeof statement === 'string') {
     if (statement.trim()) await db.exec(statement);
+    return;
   }
+  const text = statement.text(db.driver === 'postgres' ? 'postgres' : 'sqlite');
+  if (statement.values.length > 0) await db.prepare(text).run(...statement.values);
+  else if (text.trim()) await db.exec(text);
 }
 
 async function record(

@@ -288,6 +288,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:database/sqlite/vfs",
         "internal/database/sqlite/vfs"
     ),
+    source_builtin!("internal:database/lexer", "internal/database/lexer"),
     source_builtin!(
         "internal:database/postgres/protocol",
         "internal/database/postgres/protocol"

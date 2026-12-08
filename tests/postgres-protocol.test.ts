@@ -1,6 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import {
   decodeBackendMessage,
+  decodeByteaText,
   encodeBind,
   encodeCancelRequest,
   encodeParse,
@@ -34,6 +35,21 @@ describe('Postgres protocol messages', () => {
       '50000000150053454c45435420243100000100000017',
     );
     t.equal(hex(encodeBind('', '', ['42'])), '42000000120000000000010000000234320000');
+  });
+  it('encodes Bind parameter format codes', (t) => {
+    t.equal(
+      hex(encodeBind('', '', [new Uint8Array([0, 255]), 'a'], [1, 0])),
+      '420000001b000000020001000000020000000200ff00000001610000',
+    );
+  });
+  it('decodes bytea text in hex and escape formats', (t) => {
+    const bytes = (text: string) => [...decodeByteaText(new TextEncoder().encode(text))];
+    t.deepEqual(bytes('\\x'), []);
+    t.deepEqual(bytes('\\x00ff5C27'), [0, 255, 0x5c, 0x27]);
+    t.deepEqual(bytes("a\\\\b\\000\\377'"), [0x61, 0x5c, 0x62, 0, 255, 0x27]);
+    t.throws(() => bytes('\\x0'), /malformed bytea hex/);
+    t.throws(() => bytes('\\xzz'), /malformed bytea hex/);
+    t.throws(() => bytes('\\9'), /malformed bytea escape/);
   });
   it('encodes SASL initial and response password messages', (t) => {
     t.equal(

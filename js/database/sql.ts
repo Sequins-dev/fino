@@ -10,16 +10,23 @@
  * ... from '...'` preserves TypeScript type imports for the generated module,
  * and `-- function name(params): ReturnType` starts a named function whose
  * body is every SQL line up to the next directive. Comment lines between the
- * directive and the first SQL line become the function's description; both
- * parameter types and the return type default to `string` when omitted.
- * Positional `?` markers in the body are rewritten to named placeholders in
- * parameter order.
+ * directive and the first SQL line become the function's description;
+ * parameter types default to `string` and the return type to `SqlFragment`.
+ * Positional `?` markers outside quoted strings and comments are rewritten
+ * to named placeholders in parameter order.
  *
- * Placeholders come in two forms. `{{ path }}` resolves a dotted or bracketed
- * path (`input.id`, `rows[0]`, `opts['key']`) against the call arguments and
- * escapes string values as SQL literals. `{{! path }}` splices the value raw
- * and is intended only for trusted SQL fragments such as `ORDER BY` clauses —
- * never user input.
+ * Generated functions return a `SqlFragment` (the same structural shape the
+ * `sql` tag in `fino:database` produces), never a SQL string: pass it to
+ * `db.prepare()` or `db.exec()`. Placeholders come in two forms.
+ * `{{ path }}` resolves a dotted or bracketed path (`input.id`, `rows[0]`,
+ * `opts['key']`) against the call arguments and binds the value as a
+ * statement parameter, so it can never change the SQL text. Write it bare,
+ * not inside quotes (`WHERE id = {{ input.id }}`); a bound placeholder inside
+ * a quoted string or comment is a parse error. A value that is itself a
+ * `SqlFragment` is spliced with its own bound values. `{{! path }}` is
+ * UNSAFE: it splices `String(value)` into the SQL text verbatim and is
+ * intended only for trusted, program-controlled fragments such as `ORDER BY`
+ * clauses — never user input.
  *
  * The parser validates TypeScript syntax but does not type-check imported
  * declarations. The pipeline has two consumers: `compileSqlModule()` produces
@@ -34,19 +41,23 @@
  * const queries = compileSqlModule(parseSqlModule(`
  * -- import type { User } from './types.ts'
  *
- * -- function findUser(input: User): string
+ * -- function findUser(input: User)
  * -- Find one user by id.
- * SELECT * FROM users WHERE id = '{{ input.id }}'
+ * SELECT * FROM users WHERE id = {{ input.id }}
  *
  * -- function listUsers(order: string)
  * SELECT * FROM users ORDER BY {{! order }}
  * `));
  *
- * queries.findUser({ id: "O'Brien" });        // quotes escaped safely
+ * const query = queries.findUser({ id: "O'Brien" });
+ * query.text('sqlite');                       // 'SELECT * FROM users WHERE id = ?'
+ * query.values;                               // ["O'Brien"] — bound, never spliced
  * queries.listUsers('created_at DESC');       // raw fragment, trusted input only
  * ```
  */
 import { parse as parseTypeScript } from 'fino:format/typescript';
+import type { SqlFragment } from 'fino:database';
+import { sqlRegions, type SqlRegion } from 'internal:database/lexer';
 
 /**
  * Error thrown when a SQL module cannot be parsed.
@@ -127,11 +138,11 @@ export interface SqlParamIR {
  *
  * const [fn] = parseSqlModule(`-- function findUser(input: { id: string })
  * -- Look up a single user.
- * SELECT * FROM users WHERE id = '{{ input.id }}'
+ * SELECT * FROM users WHERE id = {{ input.id }}
  * `).functions;
  *
  * fn.name;        // 'findUser'
- * fn.returnType;  // 'string'
+ * fn.returnType;  // 'SqlFragment'
  * fn.description; // ['Look up a single user.']
  * ```
  */
@@ -147,8 +158,9 @@ export interface SqlFunctionIR {
    */
   params: SqlParamIR[];
   /**
-   * TypeScript return type annotation, defaulting to `string` when the
-   * directive has none.
+   * TypeScript return type annotation, defaulting to `SqlFragment` when the
+   * directive has none. It only annotates generated source; every function
+   * returns a `SqlFragment` at runtime.
    */
   returnType: string;
   /**
@@ -212,28 +224,32 @@ export interface ParseSqlModuleOptions {
   source?: string;
 }
 
-/**
- * Options for compiling SQL functions.
- *
- * ```ts no_run
- * import { compileSqlModule, parseSqlModule, escapeSqlLiteral } from 'fino:database/sql';
- *
- * const queries = compileSqlModule(parseSqlModule("-- function q(id)\nSELECT * FROM t WHERE id = '{{ id }}'"), {
- *   escape: (value) => escapeSqlLiteral(value, 'postgres'),
- * });
- * ```
- */
-export interface CompileSqlModuleOptions {
-  /**
-   * Escape function applied to every `{{ path }}` placeholder value before
-   * interpolation. Defaults to `escapeSqlLiteral` in its SQLite dialect.
-   */
-  escape?: (value: unknown) => unknown;
-}
-
 const META_RE = /^\s*--\s*function\s+([A-Za-z_][A-Za-z0-9_]*)(\(.*\)(?::\s*.+?)?)\s*$/;
 const IMPORT_RE = /^\s*--\s*(import\s+type\s+.+?)\s*;?\s*$/;
-const PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[(?:\d+|'[^']+'|"[^"]+")\])*$/;
+const PLACEHOLDER_RE = /\{\{(!?)\s*([^}]+?)\s*\}\}/g;
+const DEFAULT_RETURN_TYPE = 'SqlFragment';
+
+// Placeholder paths may contain quotes (`opts['key']`), so they are masked
+// out before lexing to keep them from opening a string region.
+function maskedRegions(sqlText: string): SqlRegion[] {
+  return sqlRegions(sqlText.replace(PLACEHOLDER_RE, (match) => '_'.repeat(match.length)));
+}
+
+function regionKindAt(regions: SqlRegion[], offset: number): SqlRegion['kind'] {
+  return regions.find((region) => offset >= region.start && offset < region.end)?.kind ?? 'code';
+}
+
+// Offset of the first bound placeholder inside a string or comment, or -1.
+function misplacedPlaceholder(sqlText: string): number {
+  const regions = maskedRegions(sqlText);
+  for (const match of sqlText.matchAll(PLACEHOLDER_RE)) {
+    if (match[1] !== '!' && regionKindAt(regions, match.index!) !== 'code') return match.index!;
+  }
+  return -1;
+}
+
+const MISPLACED_MESSAGE =
+  'bound placeholder {{ ... }} is inside a quoted string or comment; remove the quotes — values are bound as parameters';
 
 function parseTsOrThrow(source: string, filename: string, lineNum: number, original: string): void {
   const parsed = parseTypeScript(source, { filename, sourceType: 'ts' });
@@ -318,7 +334,9 @@ function parseSignature(
     splitParam(param, source, lineNum),
   );
   const rest = raw.slice(close + 1).trim();
-  const returnType = rest.startsWith(':') ? rest.slice(1).trim() || 'string' : 'string';
+  const returnType = rest.startsWith(':')
+    ? rest.slice(1).trim() || DEFAULT_RETURN_TYPE
+    : DEFAULT_RETURN_TYPE;
   return { params, returnType };
 }
 
@@ -333,10 +351,19 @@ function validateSqlLine(sqlLine: string, source: string, lineNum: number): void
 
 function normalizePositional(sqlText: string, params: SqlParamIR[]): string {
   let index = 0;
-  return sqlText.replace(/\?/g, () => {
-    const param = params[index++];
-    return param ? `{{ ${param.name} }}` : '?';
-  });
+  let out = '';
+  for (const region of maskedRegions(sqlText)) {
+    const slice = sqlText.slice(region.start, region.end);
+    if (region.kind !== 'code') {
+      out += slice;
+      continue;
+    }
+    out += slice.replace(/\?/g, () => {
+      const param = params[index++];
+      return param ? `{{ ${param.name} }}` : '?';
+    });
+  }
+  return out;
 }
 
 /**
@@ -349,29 +376,31 @@ function normalizePositional(sqlText: string, params: SqlParamIR[]): string {
  * A function's body runs from its directive to the next directive or end of
  * input. Comment lines before the first SQL line are captured as the
  * function's description; comment lines and blank lines never become part of
- * the SQL body. Positional `?` markers are rewritten to `{{ param }}`
- * placeholders in declaration order, and any `?` beyond the parameter count
- * is left untouched. Lines outside any directive are ignored, so a plain SQL
- * file with no directives parses to an empty module.
+ * the SQL body. Positional `?` markers outside quoted strings, quoted
+ * identifiers, comments, and dollar-quoted bodies are rewritten to
+ * `{{ param }}` placeholders in declaration order, and any `?` beyond the
+ * parameter count is left untouched. Lines outside any directive are
+ * ignored, so a plain SQL file with no directives parses to an empty module.
  *
  * Throws `MigrationParseError` when a directive fails TypeScript validation,
- * a parameter name is invalid, or a SQL line has unbalanced or empty
- * placeholder braces.
+ * a parameter name is invalid, a SQL line has unbalanced or empty
+ * placeholder braces, or a bound `{{ path }}` placeholder sits inside a
+ * quoted string or comment (where it could not be a statement parameter).
  *
  * ```ts no_run
  * import { parseSqlModule } from 'fino:database/sql';
  *
  * const ir = parseSqlModule(`-- import type { User } from './types.ts'
  *
- * -- function findUser(input: User): string
+ * -- function findUser(input: User)
  * -- Find a user by id.
- * SELECT * FROM users WHERE id = '{{ input.id }}'
+ * SELECT * FROM users WHERE id = {{ input.id }}
  *
  * -- function byStatus(status)
- * SELECT * FROM users WHERE status = '?'
+ * SELECT * FROM users WHERE status = ? AND note <> 'why?'
  * `, { source: 'queries.sql' });
  *
- * ir.functions[1].sql; // "SELECT * FROM users WHERE status = '{{ status }}'"
+ * ir.functions[1].sql; // "SELECT * FROM users WHERE status = {{ status }} AND note <> 'why?'"
  * ```
  */
 export function parseSqlModule(text: string, options: ParseSqlModuleOptions = {}): SqlModuleIR {
@@ -398,6 +427,7 @@ export function parseSqlModule(text: string, options: ParseSqlModuleOptions = {}
     const { params, returnType } = parseSignature(name, meta[2]!, source, i + 1);
     const description: string[] = [];
     const sqlLines: string[] = [];
+    const sqlLineNums: number[] = [];
     let seenSql = false;
     i++;
     while (i < lines.length) {
@@ -410,113 +440,167 @@ export function parseSqlModule(text: string, options: ParseSqlModuleOptions = {}
         const sqlLine = lines[i]!.trimEnd();
         validateSqlLine(sqlLine, source, i + 1);
         sqlLines.push(sqlLine);
+        sqlLineNums.push(i + 1);
       }
       i++;
     }
-    functions.push({
-      name,
-      params,
-      returnType,
-      description,
-      sql: normalizePositional(sqlLines.join('\n'), params),
-    });
+    const sql = normalizePositional(sqlLines.join('\n'), params);
+    const misplaced = misplacedPlaceholder(sql);
+    if (misplaced !== -1) {
+      const line = sqlLineNums[sql.slice(0, misplaced).split('\n').length - 1]!;
+      throw new MigrationParseError(MISPLACED_MESSAGE, source, line);
+    }
+    functions.push({ name, params, returnType, description, sql });
   }
   return { imports, functions, source };
 }
 
 /**
- * Escape a value for SQL literal interpolation.
+ * Escape a string for use inside a single-quoted SQL literal.
  *
- * Strings use backslash escaping by default: the SQLite dialect prefixes
- * single quotes and backslashes with `\`. PostgreSQL mode doubles single
- * quotes and leaves backslashes untouched. Non-string values (numbers,
- * booleans, `null`) pass through unchanged.
+ * Single quotes are doubled (`'` → `''`), which is the only escape standard
+ * SQL, SQLite, and PostgreSQL (with the default
+ * `standard_conforming_strings = on`) recognize inside `'...'`. Backslashes
+ * are ordinary characters in both dialects and are left untouched. The
+ * `dialect` argument is accepted for compatibility and does not change the
+ * result. Non-string values (numbers, booleans, `null`) pass through
+ * unchanged. The caller must still wrap the result in quotes.
  *
- * This is the default escape function for `compileSqlModule()`; pass a bound
- * dialect through `CompileSqlModuleOptions.escape` to switch databases.
+ * Prefer bound parameters — `{{ path }}` placeholders in SQL modules or the
+ * `sql` tag in `fino:database` — over building literals by hand. This helper
+ * is for the rare SQL that cannot take parameters, such as DDL defaults.
  *
  * ```ts no_run
  * import { escapeSqlLiteral } from 'fino:database/sql';
  *
- * escapeSqlLiteral("O'Brien");             // "O\\'Brien"
- * escapeSqlLiteral("O'Brien", 'postgres'); // "O''Brien"
+ * escapeSqlLiteral("O'Brien");             // "O''Brien"
+ * escapeSqlLiteral("x' OR 1=1 --");        // "x'' OR 1=1 --"
  * escapeSqlLiteral(42);                    // 42
  * ```
  */
 export function escapeSqlLiteral(
   value: unknown,
-  dialect: 'sqlite' | 'postgres' = 'sqlite',
+  _dialect: 'sqlite' | 'postgres' = 'sqlite',
 ): unknown {
   if (typeof value !== 'string') return value;
-  if (dialect === 'postgres') return value.replaceAll("'", "''");
-  return value.replace(/['\\]/g, (ch) => '\\' + ch);
+  return value.replaceAll("'", "''");
 }
 
-function pathParts(path: string): Array<string | number> {
-  const parts: Array<string | number> = [];
-  path.replace(
-    /([A-Za-z_$][\w$]*)|\[(\d+|'[^']+'|"[^"]+")\]/g,
-    (_, ident: string | undefined, bracket: string | undefined) => {
-      if (ident !== undefined) parts.push(ident);
-      else if (/^\d+$/.test(bracket!)) parts.push(Number(bracket));
-      else parts.push(bracket!.slice(1, -1));
-      return '';
-    },
-  );
+/** One piece of a compiled SQL template. */
+type SqlTemplatePart = string | { bind: string } | { raw: string };
+
+function templateParts(sqlText: string): SqlTemplatePart[] {
+  if (misplacedPlaceholder(sqlText) !== -1) throw new Error(MISPLACED_MESSAGE);
+  const parts: SqlTemplatePart[] = [];
+  let cursor = 0;
+  for (const match of sqlText.matchAll(PLACEHOLDER_RE)) {
+    if (match.index! > cursor) parts.push(sqlText.slice(cursor, match.index));
+    parts.push(match[1] === '!' ? { raw: match[2]! } : { bind: match[2]! });
+    cursor = match.index! + match[0].length;
+  }
+  if (cursor < sqlText.length) parts.push(sqlText.slice(cursor));
   return parts;
 }
 
-function readPath(values: Record<string, unknown>, path: string): unknown {
-  if (!PATH_RE.test(path)) throw new Error(`Invalid SQL placeholder path: ${path}`);
-  let cur: unknown = values;
-  for (const part of pathParts(path)) {
-    if (cur === null || cur === undefined || !(part in Object(cur)))
-      throw new Error(`Missing SQL placeholder value: ${path}`);
-    cur = (cur as Record<string | number, unknown>)[part];
+// Renders template parts into a structural SqlFragment. It must stay
+// self-contained (no references to module scope): toSqlModuleSource() embeds
+// its source text so generated `.sql` modules need no runtime import.
+function renderSqlFragment(
+  parts: SqlTemplatePart[],
+  values: Record<string, unknown>,
+  siblings: Record<string, () => unknown> | null,
+): SqlFragment {
+  const pathRe = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[(?:\d+|'[^']+'|"[^"]+")\])*$/;
+  const out: Array<string | number> = [];
+  const bound: unknown[] = [];
+  const read = (path: string): unknown => {
+    if (!pathRe.test(path)) throw new Error(`Invalid SQL placeholder path: ${path}`);
+    let cur: unknown = values;
+    for (const match of path.matchAll(/([A-Za-z_$][\w$]*)|\[(\d+|'[^']+'|"[^"]+")\]/g)) {
+      const bracket = match[2];
+      const part = match[1] ?? (/^\d+$/.test(bracket!) ? Number(bracket) : bracket!.slice(1, -1));
+      if (cur === null || cur === undefined || !(part in Object(cur)))
+        throw new Error(`Missing SQL placeholder value: ${path}`);
+      cur = (cur as Record<string | number, unknown>)[part];
+    }
+    return cur;
+  };
+  const isFragment = (value: unknown): value is SqlFragment =>
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === 'sql' &&
+    typeof (value as { text?: unknown }).text === 'function' &&
+    Array.isArray((value as { values?: unknown }).values);
+  const splice = (fragment: SqlFragment): void => {
+    const offset = bound.length;
+    const text = fragment.text('postgres');
+    let cursor = 0;
+    for (const match of text.matchAll(/\$(\d+)/g)) {
+      if (match.index! > cursor) out.push(text.slice(cursor, match.index));
+      out.push(offset + Number(match[1]) - 1);
+      cursor = match.index! + match[0].length;
+    }
+    if (cursor < text.length) out.push(text.slice(cursor));
+    bound.push(...fragment.values);
+  };
+  for (const part of parts) {
+    if (typeof part === 'string') {
+      out.push(part);
+      continue;
+    }
+    if ('raw' in part) {
+      const sibling =
+        siblings && Object.hasOwn(siblings, part.raw) && !Object.hasOwn(values, part.raw)
+          ? siblings[part.raw]
+          : undefined;
+      const value = sibling ? sibling() : read(part.raw);
+      if (isFragment(value)) splice(value);
+      else out.push(String(value ?? ''));
+      continue;
+    }
+    const value = read(part.bind);
+    if (isFragment(value)) splice(value);
+    else {
+      out.push(bound.length);
+      bound.push(value);
+    }
   }
-  return cur;
-}
-
-function renderFunctionBody(
-  sqlText: string,
-  params: SqlParamIR[],
-  functions: Record<string, (...args: unknown[]) => string>,
-  args: unknown[],
-  escapeFn: (value: unknown) => unknown,
-): string {
-  const values = Object.fromEntries(params.map((param, index) => [param.name, args[index]]));
-  return sqlText
-    .replace(/\{\{!\s*([^}]+?)\s*\}\}/g, (_, rawPath: string) => {
-      const path = rawPath.trim();
-      if (
-        !path.includes('.') &&
-        !path.includes('[') &&
-        functions[path] &&
-        params.every((p) => p.name !== path)
-      )
-        return String(functions[path]());
-      return String(readPath(values, path) ?? '');
-    })
-    .replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_, rawPath: string) =>
-      String(escapeFn(readPath(values, rawPath.trim()))),
-    );
+  return {
+    kind: 'sql',
+    values: bound as SqlFragment['values'],
+    text(dialect: 'sqlite' | 'postgres'): string {
+      let sqlText = '';
+      for (const piece of out) {
+        if (typeof piece === 'string') sqlText += piece;
+        else sqlText += dialect === 'postgres' ? `$${piece + 1}` : '?';
+      }
+      return sqlText;
+    },
+  };
 }
 
 /**
  * Compile a parsed SQL module into callable JavaScript functions.
  *
  * Each generated function takes positional arguments matching the directive's
- * parameter list and returns the rendered SQL string. `{{ path }}`
- * placeholders resolve dotted or bracketed paths against those arguments and
- * are escaped; `{{! path }}` placeholders are raw and must only receive
- * trusted SQL fragments. A raw placeholder whose path is a bare name of
- * another function in the same module (and not a parameter) calls that
- * function with no arguments and splices its output, which allows shared SQL
- * fragments to be composed.
+ * parameter list and returns a `SqlFragment` ready for `db.prepare()` or
+ * `db.exec()` on any `fino:database` connection. `{{ path }}` placeholders
+ * resolve dotted or bracketed paths against those arguments and become bound
+ * parameters — the value never enters the SQL text, so it cannot change the
+ * statement. A bound value that is itself a `SqlFragment` is spliced inline
+ * with its values renumbered, as with the `sql` tag.
  *
- * Rendering throws if a placeholder path is malformed or if any segment of
- * the path is missing from the arguments. Nullish raw values render as an
- * empty string.
+ * `{{! path }}` placeholders are UNSAFE raw splices: `String(value)` is
+ * inserted into the SQL text verbatim (a `SqlFragment` value is spliced with
+ * its bound values), so they must only receive trusted, program-controlled
+ * SQL. A raw placeholder whose path is a bare name of another function in the
+ * same module (and not a parameter) calls that function with no arguments and
+ * splices its fragment, which allows shared SQL pieces to be composed.
+ *
+ * Throws when a bound placeholder sits inside a quoted string or comment.
+ * Calling a function throws if a placeholder path is malformed or if any
+ * segment of the path is missing from the arguments. Nullish raw values
+ * render as an empty string.
  *
  * ```ts no_run
  * import { compileSqlModule, parseSqlModule } from 'fino:database/sql';
@@ -525,42 +609,46 @@ function renderFunctionBody(
  * id, name, status
  *
  * -- function findUser(input: { id: string })
- * SELECT {{! userColumns }} FROM users WHERE id = '{{ input.id }}'
+ * SELECT {{! userColumns }} FROM users WHERE id = {{ input.id }}
  * `));
  *
- * queries.findUser({ id: "O'Brien" });
- * // "SELECT id, name, status FROM users WHERE id = 'O\\'Brien'"
+ * const query = queries.findUser({ id: "O'Brien" });
+ * query.text('postgres'); // 'SELECT id, name, status FROM users WHERE id = $1'
+ * query.values;           // ["O'Brien"]
+ * await db.prepare(query).get();
  * ```
  */
 export function compileSqlModule(
   ir: SqlModuleIR,
-  options: CompileSqlModuleOptions = {},
-): Record<string, (...args: unknown[]) => string> {
-  const escapeFn = options.escape ?? escapeSqlLiteral;
-  const functions: Record<string, (...args: unknown[]) => string> = {};
+): Record<string, (...args: unknown[]) => SqlFragment> {
+  const functions: Record<string, (...args: unknown[]) => SqlFragment> = {};
   for (const fn of ir.functions) {
+    const parts = templateParts(fn.sql);
     functions[fn.name] = (...args: unknown[]) =>
-      renderFunctionBody(fn.sql, fn.params, functions, args, escapeFn);
+      renderSqlFragment(
+        parts,
+        Object.fromEntries(fn.params.map((param, index) => [param.name, args[index]])),
+        functions,
+      );
     Object.defineProperty(functions[fn.name], 'name', { value: fn.name });
   }
   return functions;
-}
-
-function jsString(value: string): string {
-  return JSON.stringify(value);
 }
 
 /**
  * Generate a TypeScript module from parsed SQL functions.
  *
  * Type imports are preserved, named functions are exported with their
- * declared parameter and return types, and the default export contains every
- * generated function by name. Function descriptions become doc comments on
- * the exports. The generated source is self-contained: placeholder path
- * reading and SQLite-style literal escaping are inlined as private helpers,
- * so the output has no runtime dependency on this module. Unlike
- * `compileSqlModule()`, raw placeholders in generated code only read argument
- * values — they do not splice sibling functions.
+ * declared parameter and return types (`SqlFragment` by default), and the
+ * default export contains every generated function by name. Function
+ * descriptions become doc comments on the exports. Each function returns a
+ * `SqlFragment` whose `{{ path }}` values are bound parameters, exactly like
+ * `compileSqlModule()`. The generated source is self-contained: the
+ * fragment renderer is inlined as a private helper and the `SqlFragment`
+ * import is type-only, so the output has no runtime dependency on this
+ * module and works in Realms whose import map denies `fino:database`.
+ * Unlike `compileSqlModule()`, raw placeholders in generated code only read
+ * argument values — they do not splice sibling functions.
  *
  * This is how the module loader supports importing `.sql` files directly: the
  * file is parsed, converted with this function, and transpiled like any other
@@ -577,48 +665,26 @@ function jsString(value: string): string {
  * DROP TABLE users;
  * `));
  *
- * source.includes('export function up(input: User): string'); // true
- * source.includes('export default { up, down };');            // true
+ * source.includes('export function up(input: User): SqlFragment'); // true
+ * source.includes('export default { up, down };');                 // true
  * ```
  */
 export function toSqlModuleSource(ir: SqlModuleIR): string {
   const out: string[] = [];
+  if (!ir.imports.some((statement) => /\bSqlFragment\b/.test(statement)))
+    out.push(`import type { SqlFragment } from 'fino:database';`);
   out.push(...ir.imports);
-  if (ir.imports.length > 0) out.push('');
-  out.push('function __escape(value: unknown): unknown {');
-  out.push('  if (typeof value !== "string") return value;');
-  out.push('  return value.replace(/[\'\\\\]/g, (ch) => "\\\\" + ch);');
-  out.push('}');
-  out.push('function __read(values: Record<string, unknown>, path: string): unknown {');
-  out.push('  const parts: Array<string | number> = [];');
-  out.push(
-    '  path.replace(/([A-Za-z_$][\\w$]*)|\\[(\\d+|\\\'[^\\\']+\\\'|"[^"]+")\\]/g, (_: string, ident: string | undefined, bracket: string | undefined) => {',
-  );
-  out.push('    if (ident !== undefined) parts.push(ident);');
-  out.push('    else if (/^\\d+$/.test(bracket!)) parts.push(Number(bracket));');
-  out.push('    else parts.push(bracket!.slice(1, -1));');
-  out.push('    return "";');
-  out.push('  });');
-  out.push('  let cur: any = values;');
-  out.push('  for (const part of parts) {');
-  out.push(
-    '    if (cur === null || cur === undefined || !(part in Object(cur))) throw new Error(`Missing SQL placeholder value: ${path}`);',
-  );
-  out.push('    cur = cur[part];');
-  out.push('  }');
-  out.push('  return cur;');
-  out.push('}');
+  out.push('');
+  out.push(`const __render = ${renderSqlFragment.toString()};`);
   for (const fn of ir.functions) {
     const params = fn.params.map((param) => `${param.name}: ${param.type}`).join(', ');
     out.push('');
+    out.push(`const __${fn.name}_parts = ${JSON.stringify(templateParts(fn.sql))};`);
     if (fn.description.length > 0)
       out.push('/**', ...fn.description.map((line) => ` * ${line}`), ' */');
     out.push(`export function ${fn.name}(${params}): ${fn.returnType} {`);
     out.push(
-      `  const __values: Record<string, unknown> = { ${fn.params.map((p) => p.name).join(', ')} };`,
-    );
-    out.push(
-      `  return ${jsString(fn.sql)}.replace(/\\{\\{!\\s*([^}]+?)\\s*\\}\\}/g, (_, p) => String(__read(__values, String(p).trim()) ?? "")).replace(/\\{\\{\\s*([^}]+?)\\s*\\}\\}/g, (_, p) => String(__escape(__read(__values, String(p).trim())))) as ${fn.returnType};`,
+      `  return __render(__${fn.name}_parts, { ${fn.params.map((p) => p.name).join(', ')} }, null) as ${fn.returnType};`,
     );
     out.push('}');
   }

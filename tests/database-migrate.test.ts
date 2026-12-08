@@ -9,7 +9,13 @@ import {
   migrate,
   rollback,
 } from 'fino:database/migrate';
-import { compileSqlModule, parseSqlModule, toSqlModuleSource } from 'fino:database/sql';
+import {
+  compileSqlModule,
+  escapeSqlLiteral,
+  parseSqlModule,
+  toSqlModuleSource,
+} from 'fino:database/sql';
+import { Database as GenericDatabase, sql, type SqlFragment } from 'fino:database';
 
 if (!sqliteAvailable) {
   if (process.env['FINO_REQUIRE_SQLITE'] === '1') {
@@ -59,26 +65,101 @@ WHERE id = {{ input.id }}
     t.deepEqual(ir.functions[0]!.description, ['Find a user by nested fields.']);
   });
 
-  it('renders structural placeholders and raw trusted fragments', (t) => {
+  it('binds structural placeholders and splices raw trusted fragments', (t) => {
     const mod = compileSqlModule(
       parseSqlModule(`-- function byUser(input: { id: string; status: string; order: string })
 SELECT * FROM users
-WHERE id = '{{ input.id }}'
-  AND status = '{{ input.status }}'
+WHERE id = {{ input.id }}
+  AND status = {{ input.status }}
 ORDER BY {{! input.order }}
 `),
     );
+    const query = mod.byUser!({ id: "O'Brien", status: 'active', order: 'created_at DESC' });
+    t.equal(query.kind, 'sql');
     t.equal(
-      mod.byUser({ id: "O'Brien", status: 'active', order: 'created_at DESC' }),
-      "SELECT * FROM users\nWHERE id = 'O\\'Brien'\n  AND status = 'active'\nORDER BY created_at DESC",
+      query.text('sqlite'),
+      'SELECT * FROM users\nWHERE id = ?\n  AND status = ?\nORDER BY created_at DESC',
     );
+    t.equal(
+      query.text('postgres'),
+      'SELECT * FROM users\nWHERE id = $1\n  AND status = $2\nORDER BY created_at DESC',
+    );
+    t.deepEqual(query.values, ["O'Brien", 'active']);
+  });
+
+  it('composes sibling functions and fragment values with renumbered parameters', (t) => {
+    const mod = compileSqlModule(
+      parseSqlModule(`-- function cols()
+id, name
+-- function q(a: number, where: unknown, opts: Record<string, string>)
+SELECT {{! cols }} FROM t WHERE a = {{ a }} AND {{ where }} AND k = {{ opts['k'] }}
+`),
+    );
+    const query = mod.q!(1, sql`b = ${2} AND c = ${3}`, { k: 'v' });
+    t.equal(
+      query.text('postgres'),
+      'SELECT id, name FROM t WHERE a = $1 AND b = $2 AND c = $3 AND k = $4',
+    );
+    t.deepEqual(query.values, [1, 2, 3, 'v']);
+    t.throws(() => mod.q!(1, 'x', {}), /opts\['k'\]/);
+  });
+
+  it('rejects bound placeholders inside quoted strings or comments', (t) => {
+    t.throws(
+      () =>
+        parseSqlModule("-- function q(id)\nSELECT *\nFROM t WHERE id = '{{ id }}'", {
+          source: 'q.sql',
+        }),
+      (err) =>
+        err instanceof MigrationParseError &&
+        err.lineNum === 3 &&
+        /quoted string/.test(err.message),
+    );
+    t.throws(
+      () => parseSqlModule('-- function q(id)\nSELECT 1 /* {{ id }} */'),
+      MigrationParseError,
+    );
+    t.throws(
+      () =>
+        compileSqlModule({
+          imports: [],
+          source: 'manual',
+          functions: [
+            { name: 'q', params: [], returnType: 'SqlFragment', description: [], sql: "'{{ x }}'" },
+          ],
+        }),
+      /quoted string/,
+    );
+    const raw = compileSqlModule(parseSqlModule("-- function q(p)\nSELECT 'pre-{{! p }}'"));
+    t.equal(raw.q!('x').text('sqlite'), "SELECT 'pre-x'", 'raw splices stay allowed in strings');
+  });
+
+  it('rewrites positional markers only outside strings and comments', (t) => {
+    const ir = parseSqlModule(
+      '-- function q(a, b)\nSELECT ?, \'what?\', "c?" -- why?\nFROM t WHERE x = ? /* ? */',
+    );
+    t.equal(
+      ir.functions[0]!.sql,
+      'SELECT {{ a }}, \'what?\', "c?" -- why?\nFROM t WHERE x = {{ b }} /* ? */',
+    );
+  });
+
+  it('escapes SQL literals by doubling quotes in every dialect', async (t) => {
+    t.equal(escapeSqlLiteral("O'Brien"), "O''Brien");
+    t.equal(escapeSqlLiteral("O'Brien", 'postgres'), "O''Brien");
+    t.equal(escapeSqlLiteral("a\\' OR 1=1 --"), "a\\'' OR 1=1 --");
+    t.equal(escapeSqlLiteral(42), 42);
+    await using db = await Database.open(':memory:');
+    const attack = "x\\' OR 1=1 --";
+    const row = await db.prepare(`SELECT '${escapeSqlLiteral(attack)}' AS v`).get();
+    t.equal(row!.v, attack, 'escaped literal round-trips verbatim in SQLite');
   });
 
   it('throws on missing structural fields', (t) => {
     const mod = compileSqlModule(
       parseSqlModule('-- function q(input: { id: string })\nSELECT {{ input.id }}'),
     );
-    t.throws(() => mod.q({}), /input\.id/);
+    t.throws(() => mod.q!({}), /input\.id/);
   });
 
   it('generates a module source with type imports and up/down exports', (t) => {
@@ -93,10 +174,14 @@ DROP TABLE users;
     );
     t.ok(source.includes(`import type { User } from './types.ts';`), 'type import is preserved');
     t.ok(
-      source.includes('export function up(input: User): string'),
+      source.includes('export function up(input: User): SqlFragment'),
       'up is exported with its type signature',
     );
-    t.ok(source.includes('export function down(): string'), 'down is exported');
+    t.ok(source.includes('export function down(): SqlFragment'), 'down is exported');
+    t.ok(
+      source.includes("import type { SqlFragment } from 'fino:database';"),
+      'fragment type import is type-only',
+    );
   });
 
   it('reports TypeScript signature errors as MigrationParseError', (t) => {
@@ -113,22 +198,54 @@ DROP TABLE users;
       `${dir}/queries.sql`,
       `-- import type { User } from './types.ts'
 -- function findUser(input: User)
-SELECT * FROM users WHERE id = '{{ input.id }}'
+SELECT * FROM users WHERE id = {{ input.id }}
 
 -- function allUsers()
 SELECT * FROM users
 `,
     );
     const mod = (await import(`file://${dir}/queries.sql`)) as {
-      findUser(input: { id: string }): string;
-      allUsers(): string;
+      findUser(input: { id: string }): SqlFragment;
+      allUsers(): SqlFragment;
       default: {
-        findUser(input: { id: string }): string;
-        allUsers(): string;
+        findUser(input: { id: string }): SqlFragment;
+        allUsers(): SqlFragment;
       };
     };
-    t.equal(mod.findUser({ id: "O'Brien" }), "SELECT * FROM users WHERE id = 'O\\'Brien'");
-    t.equal(mod.default.allUsers(), 'SELECT * FROM users');
+    const query = mod.findUser({ id: "O'Brien" });
+    t.equal(query.text('sqlite'), 'SELECT * FROM users WHERE id = ?');
+    t.equal(query.text('postgres'), 'SELECT * FROM users WHERE id = $1');
+    t.deepEqual(query.values, ["O'Brien"]);
+    t.equal(mod.default.allUsers().text('sqlite'), 'SELECT * FROM users');
+  });
+
+  it('keeps injection attempts in imported .sql modules inert on SQLite', async (t) => {
+    const dir = tmpName('inject');
+    await mkdirp(dir);
+    await writeText(
+      `${dir}/users.sql`,
+      `-- function byName(name: string)
+SELECT id FROM users WHERE name = {{ name }}
+
+-- function byPositional(name: string)
+SELECT id FROM users WHERE name = ? AND note <> 'any?'
+`,
+    );
+    const mod = (await import(`file://${dir}/users.sql`)) as {
+      byName(name: string): SqlFragment;
+      byPositional(name: string): SqlFragment;
+    };
+    await using db = await GenericDatabase.open(':memory:');
+    await db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, note TEXT DEFAULT '')");
+    await db.prepare('INSERT INTO users (name) VALUES (?), (?)').run('Ada', "O'Brien");
+    for (const attack of ["x' OR 1=1 --", "x\\' OR 1=1 --", "' OR ''='"]) {
+      t.deepEqual(await db.prepare(mod.byName(attack)).all(), [], `byName ${attack}`);
+      t.deepEqual(await db.prepare(mod.byPositional(attack)).all(), [], `positional ${attack}`);
+    }
+    const ids = async (query: SqlFragment) =>
+      (await db.prepare(query).all()).map((row) => Number(row.id));
+    t.deepEqual(await ids(mod.byName("O'Brien")), [2]);
+    t.deepEqual(await ids(mod.byPositional('Ada')), [1]);
   });
 });
 
@@ -207,6 +324,34 @@ DROP TABLE users;
     t.equal(row!.name, 'Grace');
     await rollback(db, migrations);
     await t.rejects(() => db.prepare('SELECT * FROM users').all(), /no such table|prepare/i);
+  });
+
+  it('runs SqlFragment bodies with bound values on concrete connections', async (t) => {
+    await using db = await Database.open(':memory:');
+    const attack = "x' OR 1=1 --";
+    await migrate(db, [
+      defineMigration({ id: '001_t', up: 'CREATE TABLE t (v TEXT)' }),
+      defineMigration({
+        id: '002_seed',
+        up: ({ sql }) => [sql`INSERT INTO t VALUES (${attack})`, sql`INSERT INTO t VALUES ('b')`],
+      }),
+    ]);
+    const rows = await db.prepare('SELECT v FROM t ORDER BY v').all();
+    t.deepEqual(
+      rows.map((row) => row.v),
+      ['b', attack],
+    );
+  });
+
+  it('keeps checksums of directive migrations equal to their plain SQL text', async (t) => {
+    const dir = tmpName('checksum');
+    await mkdirp(dir);
+    const body = 'CREATE TABLE users (id TEXT PRIMARY KEY);';
+    await writeText(`${dir}/001_users.sql`, `-- function up()\n${body}\n`);
+    await using db = await GenericDatabase.open(':memory:');
+    await migrate(db, [defineMigration({ id: '001_users', up: body })]);
+    const applied = await migrate(db, await loadMigrations(`${dir}/*.sql`));
+    t.deepEqual(applied, [], 'no checksum drift and nothing re-applied');
   });
 
   it('rolls back transaction state when a migration fails', async (t) => {
