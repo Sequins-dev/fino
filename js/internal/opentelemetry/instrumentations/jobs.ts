@@ -43,22 +43,20 @@
  *
  * @internal
  */
-import { topic } from '../../../context/topic.ts';
-import { nowUnixNano, otelRuntimeTopic } from '../common.ts';
-import type { Disposable, OtelSdkLike } from '../common.ts';
-import { createRuntimeClientSpan } from './_runtime-client.ts';
-import { isTracerProviderContextEnabled } from '../traces.ts';
+import type { Attributes, Disposable, OtelSdkLike } from '../common.ts';
+import {
+  definedAttributes,
+  disposeAll,
+  errorTypeAttributes,
+  instrumentEvents,
+  instrumentSpans,
+  runtimeTopics,
+} from './_topic-spans.ts';
+import { runtimeTopicName } from '../../diagnostics.ts';
 
 /**
- * Shape of the `jobs.job.start` and `jobs.job.end` runtime topic payloads.
- *
- * Emitted by the `fino:jobs` service around each dispatch attempt. The start
- * event carries the identifying fields (`jobId`, `task`, `queue`, `attempt`);
- * the end event repeats them and adds `durationMs` and `status`. Every field is
- * optional because the instrumentation treats the payload defensively — only
- * `jobId` is required to correlate, and a `task` is used purely for the span
- * name. `resource` is typed as `never`: job events never carry a resource, so
- * the span factory always receives `undefined` for it.
+ * Fields a `fino:jobs` runtime topic message may carry. Every field is
+ * optional because each phase and event publishes a different subset.
  *
  * @internal
  */
@@ -68,11 +66,53 @@ interface JobsRuntimeEvent {
   queue?: string;
   attempt?: number;
   status?: string;
+  outcome?: string;
   durationMs?: number;
+  deduped?: boolean;
+  message?: string;
+  nextRunAt?: number;
+  workflowRunId?: string;
+  waitingOn?: { type?: string } | null;
+  scheduleId?: string;
+  skipped?: boolean;
+  error?: unknown;
   timeUnixNano?: number;
-  resource?: never;
 }
 
+function jobAttributes(event: JobsRuntimeEvent): Attributes {
+  return definedAttributes({
+    'job.id': event.jobId,
+    'job.task': event.task,
+    'job.queue': event.queue,
+    'job.attempt': event.attempt,
+  });
+}
+
+function jobsEvent(
+  sdk: OtelSdkLike,
+  operation: string,
+  phase: string,
+  name: string,
+  metric: string,
+  description: string,
+  attributes: (event: JobsRuntimeEvent) => Attributes,
+  failed = false,
+): Disposable {
+  return instrumentEvents<JobsRuntimeEvent>(sdk, {
+    scope: 'jobs',
+    topic: runtimeTopicName('jobs', operation, phase),
+    span: {
+      name: () => name,
+      attributes,
+      ...(failed ? { status: (event) => ({ code: 'ERROR', message: event.message ?? name }) } : {}),
+    },
+    metrics: {
+      count: { name: metric, unit: '{job}', description },
+      attributes: (event) =>
+        definedAttributes({ 'job.task': event.task, 'job.queue': event.queue }),
+    },
+  });
+}
 /**
  * Instrumentation that records one span per background-job execution attempt.
  *
@@ -105,103 +145,158 @@ interface JobsRuntimeEvent {
  */
 export class JobsInstrumentation {
   /**
-   * In-flight job executions keyed by job id, buffered between start and end.
+   * Subscribe to the `fino:jobs` topics and begin recording spans and metrics.
    *
-   * A `jobs.job.start` populates this map with the fields needed to shape the
-   * eventual span; the matching `jobs.job.end` reads and deletes the entry.
-   * Entries only exist for the window between the two events, so the map size
-   * tracks the number of jobs currently executing.
+   * - `jobs.enqueue` (operation): a `producer` span `enqueue <task>` with
+   *   `job.task`, `job.queue`, `job.id`, and `job.deduped`; its context is
+   *   stored with the job so runs can link back to it. Counts
+   *   `fino.job.enqueued`.
+   * - `jobs.job` (operation): a span `JOB <task>` per attempt with `job.id`,
+   *   `job.task`, `job.queue`, `job.attempt`, and `job.outcome`, linked to the
+   *   enqueue span and active while the task runs. Status is `ERROR` when the
+   *   attempt ended `failed` or threw. Records `fino.job.duration` (seconds,
+   *   by task, queue, and outcome).
+   * - `jobs.job.retry`, `.dead`, `.park`, `.cancel`, `.requeue`,
+   *   `jobs.schedule.fire`, and `jobs.lease.expire` (events): an instant span
+   *   each plus a matching `fino.job.*` counter.
    *
-   * @internal
-   */
-  #active = new Map<
-    string,
-    {
-      task?: string;
-      queue?: string;
-      attempt?: number;
-      startTimeUnixNano: number;
-    }
-  >();
-  /**
-   * Subscribe to the jobs lifecycle topics and begin recording spans.
-   *
-   * Attaches listeners to `jobs.job.start` and `jobs.job.end`. Start events are
-   * buffered by job id; end events flush a completed span into `sdk.recordSpan`.
-   * The span's timestamps come from the event `timeUnixNano` when present,
-   * falling back to {@link nowUnixNano} at the moment each event is handled.
-   *
-   * The returned disposable removes both subscriptions; call it during SDK
-   * shutdown so the instrumentation stops observing topic traffic. Calling
-   * `enable` more than once on the same instance creates independent
-   * subscriptions that share the one `#active` map, so prefer a single call per
-   * instance.
+   * The returned disposable removes every subscription.
    *
    * ```ts no_run
    * import { JobsInstrumentation } from 'internal:opentelemetry/instrumentations/jobs';
-   * import { getSpanProcessor } from 'internal:opentelemetry/traces.ts';
    *
-   * const handle = new JobsInstrumentation().enable({
-   *   recordSpan(span) { getSpanProcessor()?.onEnd(span); },
-   * });
-   *
-   * // ... jobs are dispatched and recorded as `JOB <task>` spans ...
-   *
+   * const handle = new JobsInstrumentation().enable(sdk);
    * handle.dispose();
    * ```
    *
    * @internal
    */
   enable(sdk: OtelSdkLike): Disposable {
-    const onStart = topic<JobsRuntimeEvent>(otelRuntimeTopic('jobs', 'job', 'start')).subscribe(
-      (event) => {
-        if (!isTracerProviderContextEnabled()) return;
-        if (event.jobId === undefined) return;
-        this.#active.set(event.jobId, {
-          ...(event.task !== undefined ? { task: event.task } : {}),
-          ...(event.queue !== undefined ? { queue: event.queue } : {}),
-          ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
-          startTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-        });
-      },
-    );
-    const onEnd = topic<JobsRuntimeEvent>(otelRuntimeTopic('jobs', 'job', 'end')).subscribe(
-      (event) => {
-        if (!isTracerProviderContextEnabled()) return;
-        if (event.jobId === undefined) return;
-        const span = this.#active.get(event.jobId);
-        if (!span) return;
-        this.#active.delete(event.jobId);
-        const failed = event.status === 'failed';
-        sdk.recordSpan(
-          createRuntimeClientSpan(
-            `JOB ${span.task ?? 'unknown'}`,
-            'jobs',
-            event.resource,
-            span.startTimeUnixNano,
-            event.timeUnixNano || nowUnixNano(),
-            {
-              'job.id': event.jobId,
-              ...(span.task !== undefined ? { 'job.task': span.task } : {}),
-              ...(span.queue !== undefined ? { 'job.queue': span.queue } : {}),
-              ...(span.attempt !== undefined ? { 'job.attempt': span.attempt } : {}),
-              ...(event.status !== undefined ? { 'job.outcome': event.status } : {}),
-            },
-            failed
-              ? {
-                  code: 'ERROR',
-                  message: `job attempt ended with status ${event.status}`,
-                }
-              : { code: 'OK' },
-          ),
-        );
-      },
-    );
-    return {
-      dispose() {
-        onStart.dispose();
-        onEnd.dispose();
-      },
-    };
+    return disposeAll([
+      instrumentSpans<JobsRuntimeEvent>(sdk, {
+        scope: 'jobs',
+        topics: runtimeTopics('jobs', 'enqueue'),
+        kind: 'producer',
+        name: (start) => `enqueue ${start.task ?? 'unknown'}`,
+        attributes: (start) =>
+          definedAttributes({ 'job.task': start.task, 'job.queue': start.queue }),
+        endAttributes: (end) =>
+          definedAttributes({ 'job.id': end.jobId, 'job.deduped': end.deduped }),
+        metrics: {
+          count: { name: 'fino.job.enqueued', unit: '{job}', description: 'Jobs enqueued' },
+          attributes: (start, end, failed) =>
+            definedAttributes({
+              'job.task': start.task,
+              'job.queue': start.queue,
+              'job.deduped': end?.deduped,
+              ...errorTypeAttributes(end, failed),
+            }),
+        },
+      }),
+      instrumentSpans<JobsRuntimeEvent>(sdk, {
+        scope: 'jobs',
+        topics: runtimeTopics('jobs', 'job'),
+        key: (event) => event.jobId,
+        kind: 'client',
+        name: (start) => `JOB ${start.task ?? 'unknown'}`,
+        attributes: jobAttributes,
+        endAttributes: (end) => (end.status !== undefined ? { 'job.outcome': end.status } : {}),
+        status: (end) =>
+          end.status === 'failed'
+            ? { code: 'ERROR', message: `job attempt ended with status ${end.status}` }
+            : { code: 'OK' },
+        recordException: true,
+        metrics: {
+          duration: { name: 'fino.job.duration', description: 'Duration of job attempts' },
+          attributes: (start, end, failed) =>
+            definedAttributes({
+              'job.task': start.task,
+              'job.queue': start.queue,
+              'job.outcome': failed ? 'error' : end?.status,
+              ...errorTypeAttributes(end, failed),
+            }),
+        },
+      }),
+      jobsEvent(
+        sdk,
+        'job',
+        'retry',
+        'JOB retry',
+        'fino.job.retries',
+        'Job attempts scheduled for retry',
+        (event) =>
+          definedAttributes({
+            ...jobAttributes(event),
+            'error.message': event.message,
+            'job.next_run_at': event.nextRunAt,
+          }),
+      ),
+      jobsEvent(
+        sdk,
+        'job',
+        'dead',
+        'JOB dead',
+        'fino.job.dead',
+        'Jobs moved to the dead-letter state',
+        (event) => definedAttributes({ ...jobAttributes(event), 'error.message': event.message }),
+        true,
+      ),
+      jobsEvent(
+        sdk,
+        'job',
+        'park',
+        'JOB park',
+        'fino.job.parked',
+        'Durable jobs parked waiting',
+        (event) =>
+          definedAttributes({
+            ...jobAttributes(event),
+            'workflow.run.id': event.workflowRunId,
+            'workflow.wait.type': event.waitingOn?.type,
+          }),
+      ),
+      jobsEvent(
+        sdk,
+        'job',
+        'cancel',
+        'JOB cancel',
+        'fino.job.cancelled',
+        'Jobs cancelled',
+        (event) => definedAttributes({ ...jobAttributes(event), 'job.status': event.status }),
+      ),
+      jobsEvent(
+        sdk,
+        'job',
+        'requeue',
+        'JOB requeue',
+        'fino.job.requeued',
+        'Jobs requeued manually',
+        (event) => definedAttributes({ ...jobAttributes(event), 'job.status': event.status }),
+      ),
+      jobsEvent(
+        sdk,
+        'schedule',
+        'fire',
+        'JOB schedule fire',
+        'fino.job.schedule.fires',
+        'Schedule firings',
+        (event) =>
+          definedAttributes({
+            'job.schedule.id': event.scheduleId,
+            'job.id': event.jobId,
+            'job.schedule.skipped': event.skipped,
+          }),
+      ),
+      jobsEvent(
+        sdk,
+        'lease',
+        'expire',
+        'JOB lease expire',
+        'fino.job.lease.expirations',
+        'Expired job leases',
+        (event) =>
+          definedAttributes({ ...jobAttributes(event), 'job.lease.outcome': event.outcome }),
+      ),
+    ]);
   }
 }

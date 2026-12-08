@@ -93,6 +93,11 @@ describe('OpenTelemetry HTTP Integration', () => {
         'server span recorded path route',
       );
       t.equal(
+        serverSpan.attributes?.['network.protocol.version'],
+        '1.1',
+        'server span recorded the HTTP/1.1 protocol version',
+      );
+      t.equal(
         clientSpan.attributes?.['http.response.status_code'],
         200,
         'client span recorded status',

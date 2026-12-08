@@ -51,13 +51,13 @@ import { agent } from 'fino:ai/agent';
 import {
   OtelSDK,
   BatchSpanProcessor,
+  GenAiInstrumentation,
   TraceTopicInstrumentation,
   PeriodicExportingMetricReader,
   OTLPHttpJsonExporter,
 } from 'fino:opentelemetry/sdk';
 import type { Resource } from 'fino:opentelemetry/sdk';
-import { getLoggerProvider, LogRecordBuilder, SeverityNumber } from 'fino:opentelemetry/logs';
-import { getMeterProvider } from 'fino:opentelemetry/metrics';
+import { genAiEvaluation } from 'internal:ai/telemetry-topics';
 import { createSignal } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 import { Dataset } from 'fino:data/dataset';
@@ -972,8 +972,10 @@ export function semanticSimilarity(model: EmbeddingModel, min: number): Scorer {
  *
  * Provide `exporter` (a pre-built exporter instance) or `endpoint` (an
  * OTLP/HTTP JSON collector URL) to have the reporter start and own a
- * dedicated OpenTelemetry SDK for the run. With neither, the reporter emits
- * through whatever logger and meter providers are already registered.
+ * dedicated OpenTelemetry SDK for the run. With neither, the reporter only
+ * publishes `gen_ai.evaluation.result` topic events, which reach an exporter
+ * through any running SDK that enables `GenAiInstrumentation` (the CLI
+ * `--otlp-endpoint` bootstrap does).
  *
  * ```ts no_run
  * import { OpenTelemetryReporter } from 'fino:ai/eval';
@@ -1008,18 +1010,22 @@ export interface OpenTelemetryReporterOptions {
 /**
  * Eval reporter that emits OpenTelemetry GenAI evaluation telemetry.
  *
- * For each scorer result of each case it records a
- * `gen_ai.client.evaluation.score` histogram point and emits a
+ * For each scorer result of each case it publishes a
+ * `gen_ai.evaluation.result` topic event (`internal:ai/telemetry-topics`).
+ * `GenAiInstrumentation` turns each event into a
+ * `gen_ai.client.evaluation.score` histogram point and a
  * `gen_ai.evaluation.result` log event carrying the score value, a
  * `pass`/`fail` label, and the explanation when present. Case-level
  * `conversationId`/`responseId` become `gen_ai.conversation.id` and
- * `gen_ai.response.id` attributes.
+ * `gen_ai.response.id` attributes. The reporter itself never calls the
+ * OpenTelemetry API.
  *
  * When constructed with an `exporter` or `endpoint`, `onStart()` boots a
- * dedicated `OtelSDK` and `onFinish()` flushes and shuts it down, so each run
- * is self-contained. Without either option the reporter emits through the
- * ambient logger/meter providers and never owns an SDK. Test outcomes are
- * unchanged either way — the telemetry is purely additive.
+ * dedicated `OtelSDK` (with `GenAiInstrumentation`) and `onFinish()`
+ * flushes and shuts it down, so each run is self-contained. Without either
+ * option the events reach whichever running SDK enables
+ * `GenAiInstrumentation`. Test outcomes are unchanged either way — the
+ * telemetry is purely additive.
  *
  * ```ts no_run
  * import { evaluate, exactMatch, OpenTelemetryReporter } from 'fino:ai/eval';
@@ -1060,7 +1066,7 @@ export class OpenTelemetryReporter extends EvalReporter {
     if (exp) {
       const sdkOpts: Record<string, unknown> = {
         spanProcessors: [new BatchSpanProcessor(exp as never, { scheduledDelayMillis: 0 })],
-        instrumentations: [new TraceTopicInstrumentation()],
+        instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
         exporters: [exp],
         metricReaders: [new PeriodicExportingMetricReader(exp as never)],
       };
@@ -1070,32 +1076,21 @@ export class OpenTelemetryReporter extends EvalReporter {
     void suite;
   }
   /**
-   * Records one histogram point and one log event per scorer result on the
-   * `fino.ai.eval` meter and logger.
+   * Publishes one `gen_ai.evaluation.result` topic event per scorer result.
+   * `GenAiInstrumentation` turns each into a `gen_ai.client.evaluation.score`
+   * histogram point and a `gen_ai.evaluation.result` log event.
    */
   async onCase(r: EvalCaseReport): Promise<void> {
-    const logger = getLoggerProvider().getLogger('fino.ai.eval');
-    const meter = getMeterProvider().getMeter('fino.ai.eval');
-    const evalScoreHist = meter.createHistogram('gen_ai.client.evaluation.score', {
-      unit: '1',
-      description: 'GenAI evaluation score',
-    });
+    if (!genAiEvaluation.hasSubscribers) return;
     for (const [scorerName, sr] of Object.entries(r.scores)) {
-      const attrs: Record<string, unknown> = { 'gen_ai.evaluation.name': scorerName };
-      if (r.conversationId) attrs['gen_ai.conversation.id'] = r.conversationId;
-      if (r.responseId) attrs['gen_ai.response.id'] = r.responseId;
-      evalScoreHist.record(sr.value, attrs);
-      logger.emitRecord(
-        new LogRecordBuilder()
-          .setEventName('gen_ai.evaluation.result')
-          .setSeverity('INFO', SeverityNumber.INFO)
-          .setAttributes({
-            ...attrs,
-            'gen_ai.evaluation.score.value': sr.value,
-            'gen_ai.evaluation.score.label': sr.pass ? 'pass' : 'fail',
-            ...(sr.explanation ? { 'gen_ai.evaluation.explanation': sr.explanation } : {}),
-          }),
-      );
+      genAiEvaluation.publish({
+        name: scorerName,
+        value: sr.value,
+        pass: sr.pass,
+        ...(sr.explanation ? { explanation: sr.explanation } : {}),
+        ...(r.conversationId ? { conversationId: r.conversationId } : {}),
+        ...(r.responseId ? { responseId: r.responseId } : {}),
+      });
     }
   }
   /**

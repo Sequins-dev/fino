@@ -295,6 +295,12 @@ export interface InsertJob {
   dedupeKey?: string | null;
   /** Owning schedule id when emitted by a schedule, else omitted. */
   scheduleId?: string | null;
+  /**
+   * Trace-context carrier of the enqueuing operation, stored beside the job
+   * when non-empty so the run can link back to its enqueuer. Only populated
+   * while telemetry subscribers are present.
+   */
+  traceContext?: Record<string, string> | null;
 }
 
 function toNum(v: DbValue): number {
@@ -516,7 +522,11 @@ export class JobsStore {
         updated_at BIGINT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id);
-      CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);`);
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
+      CREATE TABLE IF NOT EXISTS job_trace_context (
+        job_id  TEXT PRIMARY KEY,
+        carrier TEXT NOT NULL
+      );`);
     return new JobsStore(db);
   }
   /**
@@ -665,10 +675,41 @@ export class JobsStore {
         deduped: true,
       };
     }
+    if (job.traceContext && Object.keys(job.traceContext).length > 0) {
+      const trace = this.#db.prepare(
+        'INSERT INTO job_trace_context (job_id, carrier) VALUES (:id, :carrier) ON CONFLICT(job_id) DO NOTHING',
+      );
+      try {
+        await trace.run({ id, carrier: JSON.stringify(job.traceContext) });
+      } finally {
+        trace.finalize();
+      }
+    }
     return {
       job: (await this.#getJobRaw(id))!,
       deduped: false,
     };
+  }
+  /**
+   * The trace-context carrier stored when job `id` was enqueued with
+   * telemetry active, or `null` when none was recorded.
+   *
+   * @internal
+   */
+  getTraceContext(id: string): Promise<Record<string, string> | null> {
+    return this.#op(async () => {
+      const stmt = this.#db.prepare('SELECT carrier FROM job_trace_context WHERE job_id = :id');
+      try {
+        const row = await stmt.get({ id });
+        if (row === undefined) return null;
+        const carrier = parseJsonOrNull(row.carrier);
+        return carrier !== null && typeof carrier === 'object'
+          ? (carrier as Record<string, string>)
+          : null;
+      } finally {
+        stmt.finalize();
+      }
+    });
   }
   /**
    * Find the active job holding a dedupe key.

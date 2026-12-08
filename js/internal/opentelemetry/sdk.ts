@@ -69,6 +69,15 @@ import {
   SocketInstrumentation,
   TlsInstrumentation,
   JobsInstrumentation,
+  GenAiInstrumentation,
+  RealmInstrumentation,
+  WorkflowInstrumentation,
+  ProcessInstrumentation,
+  ClusterInstrumentation,
+  RetryInstrumentation,
+  ApplicationTopicInstrumentation,
+  QuicInstrumentation,
+  RuntimeEventsInstrumentation,
 } from './instrumentations/index.ts';
 import { applyLogLimits } from './logs.ts';
 import {
@@ -745,6 +754,40 @@ function applySamplingResult(
   };
 }
 /**
+ * Fresh instances of every built-in runtime instrumentation: manual-trace
+ * delivery, HTTP server and fetch, DNS, sockets, TLS, QUIC and HTTP/3, jobs,
+ * GenAI, Realms and Facades, workflows, processes, cluster, retries, and
+ * runtime events (sandbox audits, UI errors, signals, subscriber errors).
+ *
+ * `OtelSDK` uses this set when `instrumentations` is omitted, and the CLI
+ * `--otlp-endpoint` bootstrap installs it too.
+ *
+ * ```ts no_run
+ * import { OtelSDK, defaultInstrumentations } from 'fino:opentelemetry/sdk';
+ *
+ * const sdk = new OtelSDK({ instrumentations: defaultInstrumentations() }).start();
+ * ```
+ */
+export function defaultInstrumentations(): Instrumentation[] {
+  return [
+    new TraceTopicInstrumentation(),
+    new HttpServerInstrumentation(),
+    new FetchInstrumentation(),
+    new DnsInstrumentation(),
+    new SocketInstrumentation(),
+    new TlsInstrumentation(),
+    new JobsInstrumentation(),
+    new GenAiInstrumentation(),
+    new RealmInstrumentation(),
+    new WorkflowInstrumentation(),
+    new ProcessInstrumentation(),
+    new ClusterInstrumentation(),
+    new RetryInstrumentation(),
+    new QuicInstrumentation(),
+    new RuntimeEventsInstrumentation(),
+  ];
+}
+/**
  * The cross-signal collection engine that turns runtime telemetry into exports.
  *
  * An `OtelSDK` ties together processors, readers, exporters, a sampler, a
@@ -822,7 +865,9 @@ export class OtelSDK {
    * When no exporters are given a single OTLP HTTP JSON exporter is used; when
    * several are given they are wrapped in a fan-out exporter feeding the default
    * `BatchSpanProcessor`. A plain object passed as `resource` is normalized into
-   * a `Resource`.
+   * a `Resource`. Omitting `instrumentations` installs every built-in
+   * instrumentation (`defaultInstrumentations()`); pass an explicit array,
+   * even an empty one, to choose exactly which are enabled.
    */
   constructor(
     options: {
@@ -849,7 +894,8 @@ export class OtelSDK {
     this.#metricReaders = options.metricReaders || [];
     this.#sampler = options.sampler || new AlwaysOnSampler();
     this.#propagator = options.propagator || new W3CTraceContextPropagator();
-    this.#instrumentations = options.instrumentations || [];
+    // Omitted means "instrument the runtime"; an explicit list stays exact.
+    this.#instrumentations = options.instrumentations ?? defaultInstrumentations();
     this.#views = options.views || [];
     this.#metricCardinalityLimit = options.metricCardinalityLimit || Number.POSITIVE_INFINITY;
     this.#spanLimits = options.spanLimits || {};
@@ -1149,4 +1195,13 @@ export {
   SocketInstrumentation,
   TlsInstrumentation,
   JobsInstrumentation,
+  GenAiInstrumentation,
+  RealmInstrumentation,
+  WorkflowInstrumentation,
+  ProcessInstrumentation,
+  ClusterInstrumentation,
+  RetryInstrumentation,
+  ApplicationTopicInstrumentation,
+  QuicInstrumentation,
+  RuntimeEventsInstrumentation,
 };

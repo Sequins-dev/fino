@@ -16,6 +16,13 @@
  * from *consuming* context (application code): the publisher never needs to
  * know which contexts downstream code cares about.
  *
+ * A `TracingTopic` (`tracingTopic(name)`) groups the `start`, `error`, and
+ * `end` topics of one operation. `trace(message, fn)` publishes a single
+ * shared message object through those phases around `fn`. That is the
+ * contract the runtime's own subsystems use to stay observable:
+ * OpenTelemetry instrumentations subscribe to these topics, and core code
+ * never imports a tracer. Without subscribers, `trace()` is exactly `fn()`.
+ *
  * ```ts no_run
  *   import { topic } from 'fino:context/topic';
  *   import { Context } from 'fino:context';
@@ -32,7 +39,7 @@
  *   });
  * ```
  */
-import type { Context } from './index.ts';
+import { snapshotAll, type Context, type Snapshot } from './index.ts';
 // ---------------------------------------------------------------------------
 // Global topic registry (get-or-create by name)
 // ---------------------------------------------------------------------------
@@ -347,14 +354,7 @@ export class Topic<T = unknown> {
       try {
         fn(msg);
       } catch (err) {
-        if (this.#name !== 'execution-flow:error') {
-          try {
-            topic('execution-flow:error').publish({
-              error: err instanceof Error ? err : new Error(String(err)),
-              topicName: this.#name,
-            });
-          } catch (_) {}
-        }
+        this.#reportFailure(err);
       }
     }
   }
@@ -455,10 +455,466 @@ export class Topic<T = unknown> {
     if (binding === undefined) return fn();
     const { ctx, transform } = binding;
     const self = this;
-    return ctx.runWithValue(transform(msg), function runNextBinding() {
+    let value: unknown;
+    try {
+      value = transform(msg);
+    } catch (err) {
+      // A failing observer binding must never fail the observed operation:
+      // report it like a throwing subscriber and leave that context unset.
+      this.#reportFailure(err);
+      return this.#runWithBindings(msg, index + 1, fn);
+    }
+    return ctx.runWithValue(value, function runNextBinding() {
       return self.#runWithBindings(msg, index + 1, fn);
     });
   }
+  /** Forward an observer failure to `execution-flow:error`, never rethrowing. */
+  #reportFailure(err: unknown): void {
+    if (this.#name === 'execution-flow:error') return;
+    try {
+      topic('execution-flow:error').publish({
+        error: err instanceof Error ? err : new Error(String(err)),
+        topicName: this.#name,
+      });
+    } catch (_) {}
+  }
+}
+// ---------------------------------------------------------------------------
+// Tracing topics
+// ---------------------------------------------------------------------------
+/**
+ * Trace-context carriers an operation message may hold.
+ *
+ * Producers never interpret these fields; they only move them across a
+ * boundary. A subscriber such as an OpenTelemetry instrumentation writes the
+ * current trace context into `carrier` when the operation starts (so the
+ * producer can transmit or store it), reads `parent` as the remote parent of
+ * the operation, and reads each entry of `links` as a causal link. All three
+ * are plain string maps (for example `{ traceparent: '00-…' }`) so they
+ * survive structured cloning, JSON, and wire protocols unchanged.
+ *
+ * ```ts no_run
+ * import type { TraceCarriers } from 'fino:context/topic';
+ *
+ * const message: TraceCarriers = { carrier: {} };
+ * ```
+ */
+export interface TraceCarriers {
+  /** Empty map a subscriber fills with the started operation's trace context. */
+  carrier?: Record<string, string>;
+  /** Trace context received from another Realm, process, node, or store. */
+  parent?: Record<string, string>;
+  /** Trace contexts the operation is causally linked to but not parented by. */
+  links?: Array<Record<string, string>>;
+}
+/**
+ * Message fields a `TracingTopic` sets while tracing an operation.
+ *
+ * `trace()` assigns `error` before publishing on the `error` topic.
+ *
+ * ```ts no_run
+ * import type { TracingMessage } from 'fino:context/topic';
+ *
+ * const message: TracingMessage = {};
+ * ```
+ */
+export interface TracingMessage extends TraceCarriers {
+  /** The thrown value or rejection reason, set before `error` is published. */
+  error?: unknown;
+  /** Set when a consumer abandoned the operation (for example a stream's `return()`). */
+  cancelled?: boolean;
+  /** Set when the owner of an open scope was garbage-collected before it ended. */
+  abandoned?: boolean;
+}
+const tracingRegistry = new Map<string, TracingTopic<any>>();
+/**
+ * Ends scopes whose owner (a stream consumer's iterator, a Realm wrapper) was
+ * collected while the scope was still open. The held value is the scope, never
+ * the owner, so registration does not keep the owner alive.
+ */
+const abandonedScopes = new FinalizationRegistry<TracingScope<any>>(abandonCollectedScope);
+/** Registry callback: end a scope whose owner was collected. @internal */
+export function abandonCollectedScope(scope: TracingScope<any>): void {
+  scope.abandon();
+}
+/**
+ * A family of three topics describing one operation's lifecycle.
+ *
+ * `start`, `end`, and `error` are ordinary registry topics named
+ * `<name>:start`, `<name>:end`, and `<name>:error`, so existing subscribers and
+ * `subscribeMatching()` see them like any other topic. `trace(message, fn)`
+ * publishes the *same mutable message object* on `start` (entering every
+ * context bound to `start` for the duration of `fn`, including its awaited
+ * continuations), then on exactly one of `end` or `error` when `fn` settles.
+ * Because the object is shared, a subscriber can correlate phases by identity
+ * and the producer can attach outcome fields (status codes, token counts) to
+ * the message inside `fn` before it returns.
+ *
+ * When no topic in the family has a subscriber, `trace()` calls `fn` directly:
+ * no message is published and no context is entered, so producers can keep
+ * the call unconditional on hot paths. Build expensive messages only after
+ * checking `hasSubscribers`.
+ *
+ * ```ts no_run
+ * import { tracingTopic } from 'fino:context/topic';
+ *
+ * const queries = tracingTopic<{ sql: string; rows?: number }>('db:query');
+ * const rows = await queries.trace({ sql: 'select 1' }, async () => {
+ *   const result = [{ one: 1 }];
+ *   return result;
+ * });
+ * ```
+ */
+export class TracingTopic<T extends object = Record<string, unknown>> {
+  /** Published with the message before the operation runs. */
+  readonly start: Topic<T & TracingMessage>;
+  /**
+   * Published with the message once the operation settles, after `error` when
+   * it failed, so `end` subscribers observe every completion.
+   */
+  readonly end: Topic<T & TracingMessage>;
+  /** Published with the message (its `error` set) when the operation throws or rejects. */
+  readonly error: Topic<T & TracingMessage>;
+  /**
+   * Create a tracing family over the registry topics `<name>:start`,
+   * `<name>:end`, and `<name>:error`.
+   *
+   * Prefer `tracingTopic(name)`, which caches one instance per name.
+   *
+   * ```ts no_run
+   * import { TracingTopic } from 'fino:context/topic';
+   *
+   * const family = new TracingTopic('cache:fill');
+   * ```
+   */
+  constructor(name: string) {
+    this.start = topic(`${name}:start`);
+    this.end = topic(`${name}:end`);
+    this.error = topic(`${name}:error`);
+  }
+  /**
+   * Report whether any topic in the family has a subscriber.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * if (tracingTopic('db:query').hasSubscribers) {
+   *   // build a detailed message
+   * }
+   * ```
+   */
+  get hasSubscribers(): boolean {
+    return this.start.hasSubscribers || this.end.hasSubscribers || this.error.hasSubscribers;
+  }
+  /**
+   * Trace one operation: publish `message` on `start`, run `fn` inside the
+   * contexts bound to `start`, then publish the same object on `end`. A failure
+   * first sets `message.error` and publishes on `error`, then on `end`.
+   *
+   * Synchronous results publish `end` before returning. A thenable result
+   * publishes when it settles, and the returned promise resolves or rejects
+   * with the original outcome. Errors are always rethrown unchanged. With no
+   * subscribers, this is exactly `fn()`.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const jobs = tracingTopic<{ id: string; status?: string }>('app:job');
+   * const message = { id: 'job-1' } as { id: string; status?: string };
+   * await jobs.trace(message, async () => {
+   *   message.status = 'done';
+   * });
+   * ```
+   */
+  trace<R>(message: T & TracingMessage, fn: () => R): R {
+    if (!this.hasSubscribers) return fn();
+    const self = this;
+    return this.start.runWithValue(message, function runTraced(): R {
+      let result: R;
+      try {
+        result = fn();
+      } catch (error) {
+        message.error = error;
+        self.error.publish(message);
+        self.end.publish(message);
+        throw error;
+      }
+      if (
+        result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        typeof (result as { then?: unknown }).then === 'function'
+      ) {
+        return (result as unknown as PromiseLike<unknown>).then(
+          function onTracedResolve(value) {
+            self.end.publish(message);
+            return value;
+          },
+          function onTracedReject(error: unknown) {
+            message.error = error;
+            self.error.publish(message);
+            self.end.publish(message);
+            throw error;
+          },
+        ) as R;
+      }
+      self.end.publish(message);
+      return result;
+    });
+  }
+  /**
+   * Open an operation whose lifetime is not one call: publish `message` on
+   * `start` now and return a scope that ends it later.
+   *
+   * Use this for streams, sinks, and other work that settles after the call
+   * that began it returns. `scope.run(fn)` re-enters the contexts bound to
+   * `start` (so work done later still runs inside the operation's span), and
+   * `end()` / `fail(error)` publish the terminal phases exactly once. With no
+   * subscribers the scope is inert.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const uploads = tracingTopic<{ id: string }>('app:upload');
+   * const scope = uploads.open({ id: 'u1' });
+   * try {
+   *   await scope.run(() => sendChunks());
+   *   scope.end();
+   * } catch (error) {
+   *   scope.fail(error);
+   * }
+   * ```
+   */
+  open(message: T & TracingMessage): TracingScope<T> {
+    if (!this.hasSubscribers) return new TracingScope(this, message, null);
+    return new TracingScope(this, message, this.start.runWithValue(message, snapshotAll));
+  }
+  /**
+   * Trace an async iterable for its whole consumption: `start` when called,
+   * every `next()` inside the operation's contexts, then `end` when the
+   * iterable completes, `error` + `end` when it throws, and `end` with
+   * `message.cancelled` when the consumer stops early. With no subscribers
+   * the iterable is returned unchanged.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const scans = tracingTopic<{ prefix: string }>('app:scan');
+   * for await (const row of scans.traceIterable({ prefix: 'u:' }, scan('u:'))) {
+   *   console.log(row);
+   * }
+   * ```
+   */
+  traceIterable<V>(message: T & TracingMessage, iterable: AsyncIterable<V>): AsyncIterable<V> {
+    if (!this.hasSubscribers) return iterable;
+    return this.open(message).iterate(iterable);
+  }
+}
+/**
+ * Lifetime of one operation opened with `TracingTopic.open()`.
+ *
+ * `run(fn)` executes `fn` inside the contexts bound when the operation
+ * started. `end()` and `fail(error)` publish the terminal phases; only the
+ * first terminal call has any effect, so racing completion and cancellation
+ * paths are safe.
+ *
+ * ```ts no_run
+ * import { tracingTopic } from 'fino:context/topic';
+ *
+ * const scope = tracingTopic<{ id: string }>('app:op').open({ id: 'op-1' });
+ * scope.run(() => doWork());
+ * scope.end();
+ * ```
+ */
+export class TracingScope<T extends object = Record<string, unknown>> {
+  #topic: TracingTopic<T>;
+  #message: T & TracingMessage;
+  #snapshot: Snapshot | null;
+  #done: boolean;
+  #ownerToken: object | null = null;
+  /**
+   * Create a scope; use `TracingTopic.open()` instead.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const scope = tracingTopic('app:op').open({});
+   * ```
+   *
+   * @internal
+   */
+  constructor(topic: TracingTopic<T>, message: T & TracingMessage, snapshot: Snapshot | null) {
+    this.#topic = topic;
+    this.#message = message;
+    this.#snapshot = snapshot;
+    this.#done = snapshot === null;
+  }
+  /**
+   * Run `fn` inside the operation's bound contexts (or directly when inert).
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const scope = tracingTopic('app:op').open({});
+   * const value = scope.run(() => 42);
+   * ```
+   */
+  run<R>(fn: () => R): R {
+    return this.#snapshot ? this.#snapshot.runWithValue(fn) : fn();
+  }
+  /**
+   * Wrap `iterable` so its consumption belongs to this operation: each step
+   * runs inside the bound contexts, completion calls `end()`, a thrown error
+   * calls `fail()`, and an early `return()` marks the message `cancelled`
+   * and ends it. An inert scope returns `iterable` unchanged.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const scope = tracingTopic<{ id: string }>('app:feed').open({ id: 'f1' });
+   * for await (const item of scope.iterate(feed())) console.log(item);
+   * ```
+   */
+  iterate<V>(iterable: AsyncIterable<V>): AsyncIterable<V> {
+    if (this.#snapshot === null) return iterable;
+    const scope = this;
+    const message = this.#message;
+    let iterator: AsyncIterator<V> | undefined;
+    const step = async (
+      call: (it: AsyncIterator<V>) => Promise<IteratorResult<V>> | undefined,
+      cancel: boolean,
+    ): Promise<IteratorResult<V>> => {
+      try {
+        iterator ??= scope.run(() => iterable[Symbol.asyncIterator]());
+        const pending = scope.run(() => call(iterator!));
+        const result =
+          pending === undefined
+            ? ({ done: true, value: undefined } as IteratorResult<V>)
+            : await pending;
+        if (cancel) message.cancelled = true;
+        if (result.done || cancel) scope.end();
+        return result;
+      } catch (error) {
+        scope.fail(error);
+        throw error;
+      }
+    };
+    const wrapped: AsyncIterable<V> = {
+      [Symbol.asyncIterator](): AsyncIterator<V> {
+        const consumer: AsyncIterator<V> = {
+          next: () => step((it) => it.next(), false),
+          return: (value?: unknown) =>
+            step((it) => it.return?.(value) as Promise<IteratorResult<V>> | undefined, true),
+          throw: (error?: unknown) =>
+            step((it) => {
+              if (it.throw) return it.throw(error);
+              throw error;
+            }, false),
+        };
+        // The consumer now owns the stream: track its iterator instead.
+        scope.endWhenCollected(consumer);
+        return consumer;
+      },
+    };
+    scope.endWhenCollected(wrapped);
+    return wrapped;
+  }
+  /**
+   * End this scope with `abandoned` set when `owner` is garbage-collected
+   * while the scope is still open, so an operation whose consumer was dropped
+   * (an iterator never drained, a wrapper never awaited) does not stay open
+   * forever. A later registration replaces the earlier owner. Ending the scope
+   * releases the registration.
+   *
+   * ```ts
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const ops = tracingTopic<{ id: string }>('app:session');
+   * const session = { id: 's-1' };
+   * ops.open(session).endWhenCollected(session);
+   * ```
+   */
+  endWhenCollected(owner: object): void {
+    if (this.#done) return;
+    this.#releaseOwner();
+    this.#ownerToken = {};
+    abandonedScopes.register(owner, this, this.#ownerToken);
+  }
+  /**
+   * End this scope because its owner went away without ending it, setting
+   * `abandoned` on the message. No-op once the scope has ended.
+   *
+   * ```ts
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const scope = tracingTopic<{ id: string }>('app:session').open({ id: 's-1' });
+   * scope.abandon();
+   * ```
+   */
+  abandon(): void {
+    if (this.#done) return;
+    this.#message.abandoned = true;
+    this.end();
+  }
+  #releaseOwner(): void {
+    if (this.#ownerToken === null) return;
+    abandonedScopes.unregister(this.#ownerToken);
+    this.#ownerToken = null;
+  }
+  /**
+   * Publish `end` once.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * tracingTopic('app:op').open({}).end();
+   * ```
+   */
+  end(): void {
+    if (this.#done) return;
+    this.#done = true;
+    this.#releaseOwner();
+    this.#topic.end.publish(this.#message);
+  }
+  /**
+   * Record `error` on the message and publish `error` then `end`, once.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * tracingTopic('app:op').open({}).fail(new Error('boom'));
+   * ```
+   */
+  fail(error: unknown): void {
+    if (this.#done) return;
+    this.#done = true;
+    this.#releaseOwner();
+    this.#message.error = error;
+    this.#topic.error.publish(this.#message);
+    this.#topic.end.publish(this.#message);
+  }
+}
+/**
+ * Get or create the shared `TracingTopic` for `name`.
+ *
+ * Every call with the same name returns the same instance, whose phase topics
+ * are the registry topics `<name>:start`, `<name>:end`, and `<name>:error`.
+ *
+ * ```ts no_run
+ * import { tracingTopic } from 'fino:context/topic';
+ *
+ * const calls = tracingTopic<{ method: string }>('rpc:call');
+ * calls.start.subscribe((message) => console.log('calling', message.method));
+ * ```
+ */
+export function tracingTopic<T extends object = Record<string, unknown>>(
+  name: string,
+): TracingTopic<T> {
+  let family = tracingRegistry.get(name);
+  if (family === undefined) {
+    family = new TracingTopic<T>(name);
+    tracingRegistry.set(name, family);
+  }
+  return family as TracingTopic<T>;
 }
 // ---------------------------------------------------------------------------
 // Handle types

@@ -38,10 +38,13 @@
  *
  * @internal
  */
-import { topic } from '../../../context/topic.ts';
-import { installRequestContext, nowUnixNano, otelRuntimeTopic, randomHex } from '../common.ts';
-import type { Attributes, Disposable, OtelSdkLike, RuntimeHttpRequestEvent } from '../common.ts';
-import { isTracerProviderContextEnabled } from '../traces.ts';
+import type { Disposable, OtelSdkLike, RuntimeHttpRequestEvent } from '../common.ts';
+import {
+  definedAttributes,
+  errorTypeAttributes,
+  instrumentSpans,
+  runtimeTopics,
+} from './_topic-spans.ts';
 /**
  * Turns runtime HTTP server request events into OpenTelemetry server spans.
  *
@@ -72,166 +75,70 @@ import { isTracerProviderContextEnabled } from '../traces.ts';
  */
 export class HttpServerInstrumentation {
   /**
-   * In-flight spans awaiting their end or error event, keyed by request id.
+   * Subscribe to the HTTP server request topics and begin recording server spans.
    *
-   * A start event inserts an entry holding the span's identity (trace and span
-   * ids, optional parent span id), its start timestamp, kind, and the attributes
-   * gathered so far. The matching end or error event reads the entry to finalize
-   * the span, then deletes it. Entries persist only for the lifetime of a
-   * request, so a request that emits no terminal event leaves a small residual
-   * entry until the process ends.
+   * At request start the incoming `traceparent`/`tracestate` headers are
+   * extracted through the SDK propagator; the extracted context becomes the
+   * span's parent, otherwise the span is a new root. Span processors are
+   * notified at start, and the span context is activated for the handler
+   * (the server publishes its start event with `runWithValue`), so handler
+   * code and nested instrumentations parent to the request automatically.
    *
-   * @internal
-   */
-  #active = new Map<
-    string,
-    {
-      traceId: string;
-      spanId: string;
-      parentSpanId: string | null;
-      startTimeUnixNano: number;
-      kind: string;
-      attributes: Attributes;
-    }
-  >();
-  /**
-   * Subscribes to the HTTP server runtime topics and returns a teardown handle.
+   * The finished span is named `<METHOD> <route>` with `http.request.method`,
+   * `http.route`, `url.full`, `http.response.status_code`, and `error.message`
+   * on handler failure; status is `ERROR` for 5xx responses and failures.
+   * Each request also records one `http.server.request.duration` histogram
+   * point (seconds, by method, route, and status code).
    *
-   * The `sdk` must expose `propagator.extract()` to read inbound trace context
-   * from request headers, `recordSpanStart()` to notify processors before the
-   * handler runs, and `recordSpan()` to emit each completed span. Spans are named
-   * `<method> <route>` (falling back to `HTTP` and `/`), carry `http.request.method`,
-   * `http.route`, and `url.full` attributes, use server kind, and are scoped to
-   * `http.server`. End events add `http.response.status_code` and set the status
-   * to `ERROR` for codes 500 and above, otherwise `OK`; error events add
-   * `error.message` and always set `ERROR`. When the request's start event was
-   * dropped (or the tracer provider context is disabled at start time) there is
-   * no recorded span, and the corresponding end or error event is a no-op.
-   *
-   * The returned disposable's `dispose()` unsubscribes all three topic handlers.
-   * Call it before enabling again to avoid duplicate subscriptions.
+   * The returned disposable removes every subscription.
    *
    * ```ts no_run
    * import { HttpServerInstrumentation } from 'internal:opentelemetry/instrumentations/http-server';
    *
    * const handle = new HttpServerInstrumentation().enable(sdk);
-   * try {
-   *   // ...run the server; each request produces a parented server span...
-   * } finally {
-   *   handle.dispose();
-   * }
+   * handle.dispose();
    * ```
    *
    * @internal
    */
   enable(sdk: OtelSdkLike): Disposable {
-    const onStart = topic<RuntimeHttpRequestEvent>(
-      otelRuntimeTopic('http.server', 'request', 'start'),
-    ).subscribe((event) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const extracted = sdk.propagator.extract(event.headers || {}) || {};
-      const traceId = extracted.traceId || randomHex(32);
-      const spanId = randomHex(16);
-      const startTimeUnixNano = event.timeUnixNano || nowUnixNano();
-      const attributes: Attributes = {
-        'http.request.method': event.method,
-        'http.route': event.route,
-        ...(event.url ? { 'url.full': event.url } : {}),
-      };
-      this.#active.set(event.requestId, {
-        traceId,
-        spanId,
-        parentSpanId: extracted.spanId || null,
-        startTimeUnixNano,
-        kind: 'server',
-        attributes,
-      });
-      // Notify processors of span start before the handler runs.
-      sdk.recordSpanStart({
-        name: `${event.method || 'HTTP'} ${event.route || '/'}`,
-        kind: 'server',
-        traceId,
-        spanId,
-        parentSpanId: extracted.spanId || null,
-        startTimeUnixNano,
-        attributes,
-        scope: { name: 'http.server' },
-        ...(event.resource ? { resource: event.resource } : {}),
-      });
-      // Install the span context so the handler runs inside it, allowing user
-      // code and downstream instrumentations (fetch, DNS, socket, TLS) to
-      // create properly-parented child spans.
-      installRequestContext(event.requestId, {
-        traceId,
-        spanId,
-        traceFlags: extracted.traceFlags ?? 1,
-      });
-    });
-    const onEnd = topic<RuntimeHttpRequestEvent>(
-      otelRuntimeTopic('http.server', 'request', 'end'),
-    ).subscribe((event) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const span = this.#active.get(event.requestId);
-      if (!span) return;
-      this.#active.delete(event.requestId);
-      sdk.recordSpan({
-        name: `${span.attributes['http.request.method']} ${span.attributes['http.route'] || event.route || '/'}`,
-        kind: 'server',
-        traceId: span.traceId,
-        spanId: span.spanId,
-        parentSpanId: span.parentSpanId,
-        startTimeUnixNano: span.startTimeUnixNano,
-        endTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-        attributes: {
-          ...span.attributes,
-          ...(event.statusCode !== undefined
-            ? { 'http.response.status_code': event.statusCode }
-            : {}),
+    return instrumentSpans<RuntimeHttpRequestEvent>(sdk, {
+      scope: 'http.server',
+      topics: runtimeTopics('http.server', 'request'),
+      key: (event) => event.requestId,
+      kind: 'server',
+      name: (start, end) => `${start.method || 'HTTP'} ${start.route || end?.route || '/'}`,
+      attributes: (start) => ({
+        'http.request.method': start.method,
+        'http.route': start.route,
+        ...(start.url ? { 'url.full': start.url } : {}),
+        ...((start as { protocol?: string }).protocol
+          ? { 'network.protocol.version': (start as { protocol?: string }).protocol! }
+          : {}),
+      }),
+      endAttributes: (end) =>
+        end.statusCode !== undefined ? { 'http.response.status_code': end.statusCode } : {},
+      parent: (start) => start.headers || {},
+      remoteParentOnly: true,
+      inject: () => undefined,
+      recordStart: true,
+      status: (end) =>
+        (end.statusCode || 0) >= 500
+          ? { code: 'ERROR', message: String(end.statusCode) }
+          : { code: 'OK' },
+      metrics: {
+        duration: {
+          name: 'http.server.request.duration',
+          description: 'Duration of HTTP server requests',
         },
-        scope: { name: 'http.server' },
-        ...(event.resource ? { resource: event.resource } : {}),
-        status:
-          (event.statusCode || 0) >= 500
-            ? {
-                code: 'ERROR',
-                message: String(event.statusCode),
-              }
-            : { code: 'OK' },
-      });
-    });
-    const onError = topic<RuntimeHttpRequestEvent>(
-      otelRuntimeTopic('http.server', 'request', 'error'),
-    ).subscribe((event) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const span = this.#active.get(event.requestId);
-      if (!span) return;
-      this.#active.delete(event.requestId);
-      sdk.recordSpan({
-        name: `${span.attributes['http.request.method']} ${span.attributes['http.route'] || event.route || '/'}`,
-        kind: 'server',
-        traceId: span.traceId,
-        spanId: span.spanId,
-        parentSpanId: span.parentSpanId,
-        startTimeUnixNano: span.startTimeUnixNano,
-        endTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-        attributes: {
-          ...span.attributes,
-          'error.message': String((event.error as Error)?.message || event.error),
-        },
-        scope: { name: 'http.server' },
-        ...(event.resource ? { resource: event.resource } : {}),
-        status: {
-          code: 'ERROR',
-          message: String((event.error as Error)?.message || event.error),
-        },
-      });
-    });
-    return {
-      dispose() {
-        onStart.dispose();
-        onEnd.dispose();
-        onError.dispose();
+        attributes: (start, end, failed) =>
+          definedAttributes({
+            'http.request.method': start.method,
+            'http.route': start.route,
+            'http.response.status_code': failed ? undefined : end?.statusCode,
+            ...errorTypeAttributes(end, failed),
+          }),
       },
-    };
+    });
   }
 }

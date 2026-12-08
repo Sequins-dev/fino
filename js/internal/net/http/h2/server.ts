@@ -69,6 +69,7 @@
 import { Channel, type BufferedBytesReader, type BytesWriter } from '../../../stream.ts';
 import type { ServerDriver, ServerHandler, ServerDriverOptions } from 'internal:net/http/driver';
 import { isConnectionTakeover } from 'internal:net/http/driver';
+import { traceServerRequest } from '../server-telemetry.ts';
 import { Request, Response, Headers } from '../../../../net/http/index.ts';
 import { Scanner } from '../../../../parsing/scanner.ts';
 import { HttpBodyQueue, HttpStreamError } from '../stream.ts';
@@ -869,7 +870,12 @@ function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: nu
     });
     let res: Response;
     try {
-      const result = await handler(req);
+      const result = await traceServerRequest(
+        req,
+        '2',
+        async () => handler(req),
+        (value) => (value instanceof Response ? value.status : undefined),
+      );
       // Check again: RST_STREAM may have arrived while the handler was running.
       if (stream.cancelled) return;
       if (result instanceof Response) {

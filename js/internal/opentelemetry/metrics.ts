@@ -240,8 +240,12 @@ export class UpDownCounter {
     });
   }
 }
-// OTel spec default explicit bucket boundaries.
-const DEFAULT_HISTOGRAM_BOUNDARIES = [
+/**
+ * OpenTelemetry specification default explicit histogram bucket boundaries.
+ *
+ * @internal
+ */
+export const DEFAULT_HISTOGRAM_BOUNDARIES = [
   0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1e3, 2500, 5e3, 7500, 1e4,
 ];
 /**

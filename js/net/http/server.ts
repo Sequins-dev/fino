@@ -74,6 +74,9 @@ import type { ConnectionTakeover, ServerHandler, ServerResult } from 'internal:n
 import type { Request, Response } from './index.ts';
 import { Response as HttpResponse } from './index.ts';
 import type { Address, ListenOptions } from '../socket.ts';
+import { runtimeLogger } from '../../internal/runtime-log.ts';
+
+const serveLog = runtimeLogger('fino:serve');
 // H2 client preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 const _H2_PREFACE = new Uint8Array([
   80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10,
@@ -876,7 +879,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
       _checkDone();
     }
   })().catch(function swallowAcceptError(err: unknown) {
-    console.error('[serve] acceptLoop DIED:', err);
+    serveLog.error('[serve] acceptLoop DIED:', { error: err }, true);
   });
   return {
     get address() {

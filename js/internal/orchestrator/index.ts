@@ -27,6 +27,19 @@ import { Realm, type ImportRule, type RealmOptions } from '../../realm/index.ts'
 import { createJobsCheckpointFacade, createJobsControlFacade } from '../jobs/control.ts';
 import { createSignal } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
+import { runtimeTopic } from '../diagnostics.ts';
+
+/** Workload lifetime events: `start` on register, `end` (with status) on release. */
+const _workloadStart = runtimeTopic<{ id: string; kind: WorkloadKind }>(
+  'orchestrator',
+  'workload',
+  'start',
+);
+const _workloadEnd = runtimeTopic<{ id: string; kind: WorkloadKind; status: WorkloadStatus }>(
+  'orchestrator',
+  'workload',
+  'end',
+);
 
 /**
  * Kind of a managed workload.
@@ -100,6 +113,7 @@ export function registerWorkload(kind: WorkloadKind, handle: unknown): Workload 
   };
   _workloads.set(workload.id, workload);
   _workloadsSignal.set(workloads());
+  if (_workloadStart.hasSubscribers) _workloadStart.publish({ id: workload.id, kind });
   return workload;
 }
 
@@ -114,6 +128,9 @@ export function releaseWorkload(id: string, status: Exclude<WorkloadStatus, 'run
   workload.status = status;
   _workloads.delete(id);
   _workloadsSignal.set(workloads());
+  if (_workloadEnd.hasSubscribers) {
+    _workloadEnd.publish({ id, kind: workload.kind, status });
+  }
 }
 
 /**

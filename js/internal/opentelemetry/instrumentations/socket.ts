@@ -41,11 +41,8 @@
  *
  * @internal
  */
-import { topic } from '../../../context/topic.ts';
-import { nowUnixNano, otelRuntimeTopic } from '../common.ts';
-import type { Disposable, OtelSdkLike, RuntimeSocketEvent, SpanStatus } from '../common.ts';
-import { createRuntimeClientSpan } from './_runtime-client.ts';
-import { isTracerProviderContextEnabled } from '../traces.ts';
+import type { Disposable, OtelSdkLike, RuntimeSocketEvent } from '../common.ts';
+import { errorTypeAttributes, instrumentSpans, runtimeTopics } from './_topic-spans.ts';
 /**
  * Turns runtime socket-connect topic events into client spans.
  *
@@ -81,118 +78,51 @@ import { isTracerProviderContextEnabled } from '../traces.ts';
  */
 export class SocketInstrumentation {
   /**
-   * In-flight connects awaiting their end or error event, keyed by connect id.
+   * Subscribes to the socket connect topics and streams completed spans to the sink.
    *
-   * A `socket.connect.start` event inserts an entry capturing the details needed
-   * to build the span later — request correlation id, request hop, peer host and
-   * port, transport, and the start timestamp. The matching `end`/`error` event
-   * removes the entry and emits the span; entries therefore live only for the
-   * duration of a single connect. Because insertion is gated on tracer context
-   * being enabled, the map stays empty when tracing is off.
+   * Each finished connect produces one client span named
+   * `CONNECT <host>:<port>` with `net.transport` (default `tcp`),
+   * `net.peer.name`, `net.peer.port`, the originating `runtime.request_id` and
+   * `runtime.request_hop` when present, and `error.message` on failure. It
+   * also records one `fino.socket.connect.duration` histogram point (seconds,
+   * attributed by `net.transport` and `error.type` on failure).
    *
-   * @internal
-   */
-  #active = new Map<
-    string,
-    {
-      requestId?: string;
-      hop?: number;
-      host?: string;
-      port?: number;
-      transport: string;
-      startTimeUnixNano: number;
-    }
-  >();
-  /**
-   * Subscribe to the socket-connect topics and record a client span per connect.
-   *
-   * Subscribes to `socket.connect.start`, `socket.connect.end`, and
-   * `socket.connect.error`. Each successful connect produces a span with status
-   * `OK`; each failed connect produces a span with status `ERROR` carrying the
-   * error message. Every span is named `CONNECT <host>:<port>` and carries
-   * network attributes (`net.transport`, `net.peer.name`, `net.peer.port`) plus,
-   * when the originating request supplied them, `runtime.request_id` and
-   * `runtime.request_hop`, and on failure `error.message`. Completed spans are
-   * handed to `sdk.recordSpan`; this method never records them itself, so the
-   * caller's sink decides how they are exported.
-   *
-   * The returned disposable removes all three subscriptions. It must be invoked
-   * during SDK shutdown to avoid leaking subscriptions and holding the instance
-   * (and any not-yet-finished map entries) alive.
+   * The returned disposable removes every subscription; dispose it during SDK
+   * shutdown.
    *
    * ```ts no_run
-   *   import { SocketInstrumentation } from 'internal:opentelemetry/instrumentations/socket';
-   *   import { getSpanProcessor } from 'internal:opentelemetry/traces.ts';
+   * import { SocketInstrumentation } from 'internal:opentelemetry/instrumentations/socket';
    *
-   *   const subscription = new SocketInstrumentation().enable({
-   *     recordSpan(span) {
-   *       getSpanProcessor()?.onEnd(span);
-   *     },
-   *   });
-   *
-   *   // tear down when the tracer provider shuts down
-   *   subscription.dispose();
+   * const disposable = new SocketInstrumentation().enable(sdk);
+   * disposable.dispose();
    * ```
    *
    * @internal
    */
   enable(sdk: OtelSdkLike): Disposable {
-    const onStart = topic<RuntimeSocketEvent>(
-      otelRuntimeTopic('socket', 'connect', 'start'),
-    ).subscribe((event) => {
-      if (!isTracerProviderContextEnabled()) return;
-      this.#active.set(event.connectId, {
-        ...(event.requestId ? { requestId: event.requestId } : {}),
-        ...(event.hop !== undefined ? { hop: event.hop } : {}),
-        ...(event.host ? { host: event.host } : {}),
-        ...(event.port !== undefined ? { port: event.port } : {}),
-        transport: event.transport || 'tcp',
-        startTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-      });
-    });
-    const finish = (event: RuntimeSocketEvent, status: SpanStatus) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const span = this.#active.get(event.connectId);
-      if (!span) return;
-      this.#active.delete(event.connectId);
-      sdk.recordSpan(
-        createRuntimeClientSpan(
-          `CONNECT ${span.host}:${span.port}`,
-          'socket',
-          event.resource,
-          span.startTimeUnixNano,
-          event.timeUnixNano || nowUnixNano(),
-          {
-            'net.transport': span.transport,
-            'net.peer.name': span.host,
-            'net.peer.port': span.port,
-            ...(span.requestId ? { 'runtime.request_id': span.requestId } : {}),
-            ...(typeof span.hop === 'number' ? { 'runtime.request_hop': span.hop } : {}),
-            ...(event.error
-              ? { 'error.message': String((event.error as Error)?.message || event.error) }
-              : {}),
-          },
-          status,
-        ),
-      );
-    };
-    const onEnd = topic<RuntimeSocketEvent>(otelRuntimeTopic('socket', 'connect', 'end')).subscribe(
-      (event) => finish(event, { code: 'OK' }),
-    );
-    const onError = topic<RuntimeSocketEvent>(
-      otelRuntimeTopic('socket', 'connect', 'error'),
-    ).subscribe((event) =>
-      finish(event, {
-        code: 'ERROR',
-        message: String((event.error as Error)?.message || event.error),
+    return instrumentSpans<RuntimeSocketEvent>(sdk, {
+      scope: 'socket',
+      topics: runtimeTopics('socket', 'connect'),
+      key: (event) => event.connectId,
+      kind: 'client',
+      name: (start) => `CONNECT ${start.host}:${start.port}`,
+      attributes: (start) => ({
+        'net.transport': start.transport || 'tcp',
+        'net.peer.name': start.host,
+        'net.peer.port': start.port,
+        ...(start.requestId ? { 'runtime.request_id': start.requestId } : {}),
+        ...(typeof start.hop === 'number' ? { 'runtime.request_hop': start.hop } : {}),
       }),
-    );
-    return {
-      dispose() {
-        onStart.dispose();
-        onEnd.dispose();
-        onError.dispose();
+      metrics: {
+        duration: {
+          name: 'fino.socket.connect.duration',
+          description: 'Duration of outbound socket connects',
+        },
+        attributes: (start, end, failed) => ({
+          'net.transport': start.transport || 'tcp',
+          ...errorTypeAttributes(end, failed),
+        }),
       },
-    };
+    });
   }
 }

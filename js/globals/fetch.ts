@@ -122,7 +122,10 @@ import { H3ClientSession } from '../internal/net/http/h3/client.ts';
 import { h3Available } from '../internal/net/http/h3/bindings.ts';
 import { brotliAvailable, createDecompressor } from 'fino:compress';
 import { topic } from 'fino:context/topic';
-import { otelRuntimeEvent, otelRuntimeTopic } from '../internal/opentelemetry/common.ts';
+import {
+  runtimeEvent as otelRuntimeEvent,
+  runtimeTopicName as otelRuntimeTopic,
+} from '../internal/diagnostics.ts';
 import * as loop from 'internal:runtime/loop';
 import type { CancelablePromise } from 'internal:runtime/loop';
 import * as openssl from '../internal/openssl.ts';

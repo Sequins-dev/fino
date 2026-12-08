@@ -45,18 +45,32 @@ export {
   PeriodicExportingMetricReader,
   PeriodicMetricReader,
   SpanProcessor,
+  defaultInstrumentations,
   metricsSignal,
 } from '../internal/opentelemetry/sdk.ts';
 export {
+  ClusterInstrumentation,
   DnsInstrumentation,
   FetchInstrumentation,
+  GenAiInstrumentation,
   HttpServerInstrumentation,
   JobsInstrumentation,
   OTLPHttpJsonExporter,
+  ProcessInstrumentation,
+  QuicInstrumentation,
+  RealmInstrumentation,
+  RetryInstrumentation,
+  RuntimeEventsInstrumentation,
   SocketInstrumentation,
   TlsInstrumentation,
   TraceTopicInstrumentation,
+  ApplicationTopicInstrumentation,
+  WorkflowInstrumentation,
 } from '../internal/opentelemetry/sdk.ts';
+export type {
+  ApplicationTopicInstrumentationOptions,
+  ApplicationTopicSpec,
+} from '../internal/opentelemetry/instrumentations/index.ts';
 export {
   Baggage,
   BaseProvider,

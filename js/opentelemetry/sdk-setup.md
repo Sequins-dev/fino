@@ -129,6 +129,15 @@ class RateSampler extends Sampler {
 }
 ```
 
+#### How sampling interacts with propagation
+
+Sampling happens in two stages:
+
+1. **Recording follows the parent.** A runtime instrumentation records a span only when its parent context is sampled, which means bit `01` is set in the parent's `traceFlags`. The parent context is either the active span or an incoming `traceparent`. A span whose parent is unsampled is never recorded, but its context still propagates downstream with the unsampled flag, so the whole trace stays consistent across processes and Realms. Spans with no parent start a sampled trace.
+2. **The sampler filters afterwards.** Every recorded span is passed to `sampler.shouldSample()` before it reaches the span processors. Dropping a span here does not change the flags that were already propagated for it, so downstream services still treat that trace as sampled. To make an upstream decision apply downstream, have the root service send unsampled `traceparent` flags.
+
+Duration metrics are recorded either way, so sampling never skews counts or histograms.
+
 ### views
 
 An array of `MetricView` objects. Views are applied when the SDK records each metric observation. They can rename instruments, filter attribute keys, or change aggregation type:

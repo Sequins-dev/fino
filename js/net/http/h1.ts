@@ -75,11 +75,12 @@ import * as loop from '../../internal/runtime/loop.ts';
 import { topic } from '../../context/topic.ts';
 import { Scanner } from '../../parsing/scanner.ts';
 import {
-  consumeRequestContext,
-  otelRuntimeEvent,
-  otelRuntimeTopic,
-  runWithActiveContext,
-} from '../../internal/opentelemetry/common.ts';
+  runtimeEvent as otelRuntimeEvent,
+  runtimeTopicName as otelRuntimeTopic,
+} from '../../internal/diagnostics.ts';
+import { runtimeLogger } from '../../internal/runtime-log.ts';
+
+const serveLog = runtimeLogger('fino:serve');
 // ---------------------------------------------------------------------------
 // Module-level shared state
 // ---------------------------------------------------------------------------
@@ -634,23 +635,24 @@ export class H1ServerDriver implements ServerDriver {
           let keepAlive = _shouldKeepAlive(req.headers, req.version);
           if (!keepAlive && seq < stopAfterSeq) stopAfterSeq = seq;
           inFlight++;
+          // Published through runWithValue below so telemetry bound to the
+          // start topic (the request span) stays active for the handler.
+          let _startEvent: Record<string, unknown> | null = null;
           if (_topicRequestStart.hasSubscribers) {
             let route = '/';
             try {
               route = new URL(req.url).pathname;
             } catch (_) {}
-            _topicRequestStart.publish(
-              otelRuntimeEvent('http.server', 'request', 'start', {
-                requestId,
-                method: req.method,
-                route,
-                url: req.url,
-                headers: Object.fromEntries(req.headers.entries()),
-                timeUnixNano: Date.now() * 1e6,
-              }),
-            );
+            _startEvent = otelRuntimeEvent('http.server', 'request', 'start', {
+              requestId,
+              method: req.method,
+              route,
+              url: req.url,
+              protocol: req.version.startsWith('HTTP/') ? req.version.slice(5) : req.version,
+              headers: Object.fromEntries(req.headers.entries()),
+              timeUnixNano: Date.now() * 1e6,
+            });
           }
-          const _requestContext = otelActive ? consumeRequestContext(requestId) : null;
           if (req.hasBody) bodyDrainCount++;
           const _handleAsync = async () => {
             let res: Response | ConnectionTakeover;
@@ -788,8 +790,8 @@ export class H1ServerDriver implements ServerDriver {
             inFlight--;
             notify();
           };
-          void (_requestContext
-            ? runWithActiveContext(_requestContext, _handleAsync)
+          void (_startEvent
+            ? _topicRequestStart.runWithValue(_startEvent, _handleAsync)
             : _handleAsync());
           bufferedOnly = !req.hasBody;
           if (req.hasBody) break;
@@ -812,7 +814,7 @@ export class H1ServerDriver implements ServerDriver {
             try {
               await entry.conn._takeOver(reader, writer);
             } catch (err) {
-              console.error('fino:serve WebSocket upgrade failed:', err);
+              serveLog.error('fino:serve WebSocket upgrade failed:', { error: err }, true);
             }
             return;
           }

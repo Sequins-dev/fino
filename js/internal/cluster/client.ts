@@ -139,6 +139,38 @@ import {
 import { readable, removeRead } from 'internal:runtime/loop';
 import { RealmPort, type RealmLink } from 'internal:realm/transport-port';
 import { env } from 'internal:process';
+import { runtimeTopic, runtimeTracingTopic, sanitizeTraceCarrier } from 'internal:diagnostics';
+import type { TraceCarriers } from 'fino:context/topic';
+import { runtimeLogger } from 'internal:runtime-log';
+
+const clusterLog = runtimeLogger('fino:cluster');
+
+/** Message shared by the `cluster.spawn` phases (requesting node). */
+interface ClusterSpawnMessage extends TraceCarriers {
+  nodeId: string;
+  spawnReqId: string;
+  entry: string;
+  childPortId?: string;
+}
+/** Message shared by the `cluster.accept` phases (node hosting the realm). */
+interface ClusterAcceptMessage extends TraceCarriers {
+  nodeId: string;
+  spawnReqId: string;
+  entry: string;
+  childPortId?: string;
+}
+/** Message published on cluster membership and realm-exit events. */
+interface ClusterEventMessage {
+  nodeId: string;
+  peerId?: string;
+  realmId?: string;
+  error?: string;
+}
+const _spawnOp = runtimeTracingTopic<ClusterSpawnMessage>('cluster', 'spawn');
+const _acceptOp = runtimeTracingTopic<ClusterAcceptMessage>('cluster', 'accept');
+const _peerUpTopic = runtimeTopic<ClusterEventMessage>('cluster', 'peer', 'up');
+const _peerDownTopic = runtimeTopic<ClusterEventMessage>('cluster', 'peer', 'down');
+const _realmExitTopic = runtimeTopic<ClusterEventMessage>('cluster', 'realm', 'exit');
 const HEARTBEAT_MS = 2500;
 function heartbeatIntervalMs(): number {
   const configured = Number(env.FINO_CLUSTER_HEARTBEAT_INTERVAL_MS);
@@ -409,17 +441,33 @@ export class ClusterClient {
    */
   spawnRemote(parentPortId: string, config: SerializedSpawnConfig): Promise<string> {
     const spawnReqId = `${this.nodeId}-${this.#localHandle++}`;
-    return new Promise<string>((resolve, reject) => {
-      this.#pendingSpawns.set(spawnReqId, {
-        resolve,
-        reject,
+    const send = (message: ClusterSpawnMessage | null) =>
+      new Promise<string>((resolve, reject) => {
+        this.#pendingSpawns.set(spawnReqId, {
+          resolve,
+          reject,
+        });
+        const trace = message?.carrier;
+        this.#transport.send('__seed__', {
+          t: 'SPAWN',
+          spawnReqId,
+          parentPortId,
+          config,
+          ...(trace !== undefined && Object.keys(trace).length > 0 ? { trace } : {}),
+        });
       });
-      this.#transport.send('__seed__', {
-        t: 'SPAWN',
-        spawnReqId,
-        parentPortId,
-        config,
-      });
+    if (!_spawnOp.hasSubscribers) return send(null);
+    // The spawn span's context rides on SPAWN so the hosting node's accept
+    // span (and the realm's work) joins this trace.
+    const message: ClusterSpawnMessage = {
+      nodeId: this.nodeId,
+      spawnReqId,
+      entry: config.entry,
+      carrier: {},
+    };
+    return _spawnOp.trace(message, async () => {
+      message.childPortId = await send(message);
+      return message.childPortId;
     });
   }
   /**
@@ -517,10 +565,16 @@ export class ClusterClient {
       }
       case 'PEER_UP': {
         this.#peers.set(msg.peer.nodeId, msg.peer);
+        if (_peerUpTopic.hasSubscribers) {
+          _peerUpTopic.publish({ nodeId: this.nodeId, peerId: msg.peer.nodeId });
+        }
         break;
       }
       case 'PEER_DOWN': {
         this.#peers.delete(msg.nodeId);
+        if (_peerDownTopic.hasSubscribers) {
+          _peerDownTopic.publish({ nodeId: this.nodeId, peerId: msg.nodeId });
+        }
         const error = `fino:cluster — peer ${msg.nodeId} disconnected`;
         for (const [realmId, handler] of [...this.#exitHandlers.entries()]) {
           if (nodeIdFromId(realmId) !== msg.nodeId) continue;
@@ -549,7 +603,23 @@ export class ClusterClient {
         break;
       }
       case 'SPAWN': {
-        this.#handleSpawn(msg).catch((err: unknown) => {
+        const accept = () => this.#handleSpawn(msg);
+        (_acceptOp.hasSubscribers
+          ? _acceptOp.trace(
+              {
+                nodeId: this.nodeId,
+                spawnReqId: msg.spawnReqId,
+                entry: msg.config.entry,
+                // A peer node is a less-trusted source: adopt only a
+                // validated traceparent/tracestate, never baggage.
+                ...(sanitizeTraceCarrier(msg.trace)
+                  ? { parent: sanitizeTraceCarrier(msg.trace)! }
+                  : {}),
+              },
+              accept,
+            )
+          : accept()
+        ).catch((err: unknown) => {
           this.#transport.send('__seed__', {
             t: 'SPAWN_ACK',
             spawnReqId: msg.spawnReqId,
@@ -623,7 +693,7 @@ export class ClusterClient {
       // Refuse the frame rather than handing mismatched bytes to a
       // deserializer; a decode failure here is a peer compatibility problem,
       // not a malformed message from a healthy peer.
-      console.error(String(err));
+      clusterLog.error(String(err), { error: err });
       return;
     }
     const localPort = this.#portHandlers.get(msg.toPort);
@@ -631,7 +701,9 @@ export class ClusterClient {
       try {
         localPort._deliver(msg.payload);
       } catch (err: unknown) {
-        console.error(`fino:cluster PORT_MSG decode error (parent port): ${err}`);
+        clusterLog.error(`fino:cluster PORT_MSG decode error (parent port): ${err}`, {
+          error: err,
+        });
       }
       return;
     }
@@ -643,11 +715,18 @@ export class ClusterClient {
         scheduledRealmSend(relay.realmHandle, header ?? new Uint8Array(), mainBuf, stores, []);
       }
     } catch (err: unknown) {
-      console.error(`fino:cluster PORT_MSG decode error (relay): ${err}`);
+      clusterLog.error(`fino:cluster PORT_MSG decode error (relay): ${err}`, { error: err });
     }
   }
   /** Notify or buffer the parent-side waiter after its final message arrived. */
   #deliverRealmExit(msg: RealmExitMessage): void {
+    if (_realmExitTopic.hasSubscribers) {
+      _realmExitTopic.publish({
+        nodeId: this.nodeId,
+        realmId: msg.realmId,
+        ...(msg.error ? { error: msg.error } : {}),
+      });
+    }
     const handler = this.#exitHandlers.get(msg.realmId);
     if (handler) {
       this.#exitHandlers.delete(msg.realmId);
@@ -828,7 +907,7 @@ export class ClusterClient {
         });
         if (sent instanceof Promise) relay.pendingSends.push(sent);
       } catch (err: unknown) {
-        console.error(`fino:cluster relay drain error: ${err}`);
+        clusterLog.error(`fino:cluster relay drain error: ${err}`, { error: err });
       }
     }
   }

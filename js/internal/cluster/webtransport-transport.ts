@@ -51,6 +51,7 @@ import { Response } from 'internal:net/http/wire';
 import type { ClusterTransport } from './transport.ts';
 import { SerialExecutor } from '../serial-executor.ts';
 import { decode, encode, nodeIdFromId, type ClusterMessage } from './protocol.ts';
+import { runtimeLogger } from '../runtime-log.ts';
 import {
   canonicalPortPair,
   ClusterStreamFrameReader,
@@ -59,6 +60,8 @@ import {
   encodeClusterStreamMetadata,
   type ClusterStreamMetadata,
 } from './webtransport-framing.ts';
+
+const clusterLog = runtimeLogger('fino:cluster');
 /**
  * Default HTTP/3 path the cluster WebTransport endpoint is served and dialed on.
  *
@@ -444,7 +447,7 @@ export class WebTransportSeedTransport implements ClusterTransport {
         }
         const wt = await incoming.accept({ protocols: [CLUSTER_PROTOCOL] });
         void this.#handleSession(wt).catch((err: unknown) => {
-          console.error(`fino:cluster seed WebTransport session error: ${err}`);
+          clusterLog.error(`fino:cluster seed WebTransport session error: ${err}`, { error: err });
         });
       },
     );
@@ -476,7 +479,7 @@ export class WebTransportSeedTransport implements ClusterTransport {
     return conn.sends
       .send(() => sendControlMessage(conn.wt, msg))
       .catch((err: unknown) => {
-        console.error(`fino:cluster seed control write failed: ${err}`);
+        clusterLog.error(`fino:cluster seed control write failed: ${err}`, { error: err });
       });
   }
   /**
@@ -616,7 +619,9 @@ export class WebTransportSeedTransport implements ClusterTransport {
           },
         ).catch((err: unknown) => {
           if (!isExpectedCloseError(err))
-            console.error(`fino:cluster seed received malformed WebTransport stream: ${err}`);
+            clusterLog.error(`fino:cluster seed received malformed WebTransport stream: ${err}`, {
+              error: err,
+            });
           if (peerNodeId !== null) this.#emitPeerDown(peerNodeId);
         });
       }
@@ -777,7 +782,7 @@ export class WebTransportWorkerTransport implements ClusterTransport {
     return this.#sends
       .send(() => sendControlMessage(wt, msg))
       .catch((err: unknown) => {
-        console.error(`fino:cluster worker control write failed: ${err}`);
+        clusterLog.error(`fino:cluster worker control write failed: ${err}`, { error: err });
       });
   }
   /**
@@ -912,7 +917,9 @@ export class WebTransportWorkerTransport implements ClusterTransport {
       initialMetadata,
     ).catch((err: unknown) => {
       if (!isExpectedCloseError(err))
-        console.error(`fino:cluster worker received malformed WebTransport stream: ${err}`);
+        clusterLog.error(`fino:cluster worker received malformed WebTransport stream: ${err}`, {
+          error: err,
+        });
     });
   }
   #emitSeedDown(): void {

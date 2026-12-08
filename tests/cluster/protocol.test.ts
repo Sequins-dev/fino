@@ -71,6 +71,53 @@ describe('ClusterMessage encode/decode', () => {
       });
     }
   });
+  it('SPAWN carries a trace carrier only when one was set', (t) => {
+    const base = {
+      t: 'SPAWN' as const,
+      spawnReqId: 'req-2',
+      parentPortId: 'nodeA/p-1',
+      config: { entry: './fn.ts', root: '/app', rules: [] },
+    };
+    const traceparent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+    const traced = roundTrip({ ...base, trace: { traceparent, tracestate: 'k=v' } });
+    t.ok(traced.t === 'SPAWN' && traced.trace !== undefined, 'trace field survives');
+    if (traced.t === 'SPAWN') {
+      t.deepEqual(traced.trace, { traceparent, tracestate: 'k=v' }, 'carrier entries decoded');
+    }
+    const untraced = roundTrip(base);
+    t.ok(untraced.t === 'SPAWN' && !('trace' in untraced), 'absent carrier stays absent');
+  });
+  it('SPAWN drops oversized or malformed trace data instead of failing the frame', (t) => {
+    const base = {
+      t: 'SPAWN' as const,
+      spawnReqId: 'req-3',
+      parentPortId: 'nodeA/p-2',
+      config: { entry: './fn.ts', root: '/app', rules: [] },
+    };
+    const traceparent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+    const many = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`k${i}`, 'v']));
+    const capped = roundTrip({ ...base, trace: many });
+    t.equal(
+      capped.t === 'SPAWN' ? Object.keys(capped.trace ?? {}).length : -1,
+      8,
+      'entry count capped at 8',
+    );
+    const mixed = roundTrip({
+      ...base,
+      trace: {
+        traceparent,
+        tracestate: 'x'.repeat(1025),
+        bogus: 1 as unknown as string,
+      },
+    });
+    t.deepEqual(
+      mixed.t === 'SPAWN' ? mixed.trace : null,
+      { traceparent },
+      'oversize and non-string entries dropped, valid ones kept',
+    );
+    const empty = roundTrip({ ...base, trace: { tracestate: 'x'.repeat(2000) } });
+    t.ok(empty.t === 'SPAWN' && !('trace' in empty), 'nothing valid means no trace field');
+  });
   it('SPAWN_ACK round-trips', (t) => {
     const ok: ClusterMessage = {
       t: 'SPAWN_ACK',

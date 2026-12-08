@@ -37,8 +37,7 @@
 import { Context, type ContextScope } from './context/index.ts';
 import { topic } from './context/topic.ts';
 import { writeLine } from 'internal:runtime/libc';
-import { getActiveSpanContext } from './opentelemetry/traces.ts';
-import { getLoggerProvider, SeverityNumber } from './opentelemetry/logs.ts';
+import { emitLogRecord, getActiveTraceContext } from './internal/diagnostics.ts';
 /**
  * Normalized severity level accepted by loggers and sinks.
  *
@@ -278,12 +277,13 @@ const levels: Record<LogLevel, number> = {
   fatal: 60,
 };
 const severityNumbers: Record<LogLevel, number> = {
-  trace: SeverityNumber.TRACE,
-  debug: SeverityNumber.DEBUG,
-  info: SeverityNumber.INFO,
-  warn: SeverityNumber.WARN,
-  error: SeverityNumber.ERROR,
-  fatal: SeverityNumber.FATAL,
+  // OpenTelemetry log data model severity numbers.
+  trace: 1,
+  debug: 5,
+  info: 9,
+  warn: 13,
+  error: 17,
+  fatal: 21,
 };
 const logContext = new Context<Fields>('fino:log:context');
 const logTopic = topic<LogRecord>('fino:log');
@@ -555,7 +555,7 @@ export class Logger {
   log(level: LogLevel, message: unknown, fields: Fields = {}): void {
     const normalizedLevel = normalizeLevel(level);
     if (!shouldEmit(normalizedLevel, this.#level)) return;
-    const activeSpan = getActiveSpanContext();
+    const activeSpan = getActiveTraceContext();
     const error = normalizeError(message) ?? normalizeError((fields as Fields).error);
     const record: LogRecord = {
       timestamp: new Date().toISOString(),
@@ -758,8 +758,7 @@ export function createConsoleSink(options: WriteSinkOptions = {}) {
  */
 export function createOtelSink(options: SinkOptions = {}) {
   return subscribeLogs((record) => {
-    const logger = getLoggerProvider().getLogger(record.logger);
-    logger.emitRecord({
+    emitLogRecord(record.logger, {
       body: record.message,
       severityText: record.level.toUpperCase(),
       severityNumber: severityNumbers[record.level],

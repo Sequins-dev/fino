@@ -8,6 +8,13 @@ import { h2Available, h2Version } from '../../js/net/http/h2.ts';
 import { H2ClientDriver } from '../../js/internal/net/http/h2/client.ts';
 import { Nghttp2Session } from '../../js/internal/net/http/h2/session.ts';
 import { serveHttp } from 'fino:net/http/server';
+import {
+  BatchSpanProcessor,
+  HttpServerInstrumentation,
+  InMemoryExporter,
+  OtelSDK,
+  getActiveSpanContext,
+} from 'fino:opentelemetry';
 import { Socket } from 'fino:net/socket';
 import { TlsSocket } from 'fino:net/tls';
 import * as loop from 'internal:runtime/loop';
@@ -717,6 +724,34 @@ describe('H2ClientDriver', () => {
     await server.close();
     t.equal(res.status, 200, 'status is 200');
     t.equal(text, 'hello from h2 client', 'body received correctly');
+  });
+  it('records an http.server span for each HTTP/2 request', async (t) => {
+    if (!h2Available) return;
+    const exporter = new InMemoryExporter();
+    const sdk = new OtelSDK({
+      spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
+      instrumentations: [new HttpServerInstrumentation()],
+    }).start();
+    let handlerSpanId: string | undefined;
+    const handler = async () => {
+      handlerSpanId = getActiveSpanContext()?.spanId;
+      return new Response('traced', { status: 202 });
+    };
+    const server = serveHttp({ port: 0 }, handler as unknown as Parameters<typeof serveHttp>[1]);
+    try {
+      const res = await h2ClientFetch(server.port, '/orders');
+      await res.text();
+      t.equal(res.status, 202);
+    } finally {
+      await server.close();
+    }
+    await sdk.flush();
+    const span = exporter.getFinishedSpans().find((s) => s.name === 'GET /orders');
+    t.equal(span?.kind, 'server', 'h2 request produced a server span');
+    t.equal(span?.attributes?.['http.response.status_code'], 202, 'status recorded');
+    t.equal(span?.attributes?.['network.protocol.version'], '2', 'protocol recorded');
+    t.equal(handlerSpanId, span?.spanId, 'handler runs inside the request span');
+    await sdk.shutdown();
   });
   it('POST / sends body and handler echoes it', async (t) => {
     if (!h2Available) return;

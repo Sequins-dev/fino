@@ -77,9 +77,12 @@ import type { ReadonlySignal } from 'fino:signals';
 import { Tool, toToolDefinition, SuspendSignal } from 'fino:ai/tool';
 import type { ToolRunContext } from 'fino:ai/tool';
 import { Context } from 'fino:context';
-import { getTracerProvider, runWithActiveSpan } from 'fino:opentelemetry/traces';
-import { getMeterProvider } from 'fino:opentelemetry/metrics';
-import { getLoggerProvider, LogRecordBuilder, SeverityNumber } from 'fino:opentelemetry/logs';
+import { genAiAgent, genAiChat, genAiTool } from 'internal:ai/telemetry-topics';
+import type {
+  GenAiAgentMessage,
+  GenAiChatMessage,
+  GenAiToolMessage,
+} from 'internal:ai/telemetry-topics';
 import type { SkillRegistry } from 'fino:ai/skill';
 import {
   MessageHistory,
@@ -1437,243 +1440,147 @@ export class AgentRuntime {
     }
     const provider = providerName(this.#model);
     const requestModel = modelId(this.#model);
-    const tracer = getTracerProvider().getTracer('fino.ai');
-    const startAttrs: Record<string, unknown> = {
-      'gen_ai.operation.name': 'chat',
-      'gen_ai.provider.name': provider,
-      'gen_ai.request.model': requestModel,
-      'gen_ai.request.stream': true,
+    // Model-call telemetry flows through the gen_ai.chat topics; the message
+    // collects the outcome (active model, usage, finish reason) as it runs.
+    const chat: GenAiChatMessage = {
+      provider,
+      requestModel,
+      ...(this.#defaults.temperature != null ? { temperature: this.#defaults.temperature } : {}),
+      ...(this.#defaults.maxTokens != null ? { maxTokens: this.#defaults.maxTokens } : {}),
     };
-    if (this.#defaults.temperature != null) {
-      startAttrs['gen_ai.request.temperature'] = this.#defaults.temperature;
-    }
-    if (this.#defaults.maxTokens != null) {
-      startAttrs['gen_ai.request.max_tokens'] = this.#defaults.maxTokens;
-    }
-    const stepSpan = tracer.startSpan(`chat ${requestModel}`, { attributes: startAttrs });
-    try {
-      return await runWithActiveSpan(stepSpan, async () => {
-        if (state.signal?.aborted) throw state.signal.reason;
-        const t0 = Date.now();
-        let streamed: {
-          events: StreamEvent[];
-          activeModel: Model;
-        };
-        try {
-          streamed = await this.#streamWithRetryAndFallback(req, onEvent);
-        } catch (error) {
-          budgetLease?.release();
-          throw error;
-        }
-        const { events: buf, activeModel } = streamed;
-        let rawTurn: GenerateResult;
-        try {
-          rawTurn = await assembleResult(asyncOf(buf));
-        } catch (error) {
-          budgetLease?.release();
-          throw error;
-        }
-        budgetLease?.commit(rawTurn.usage, this.#costOf(rawTurn.usage, activeModel));
-        const elapsed = (Date.now() - t0) / 1e3;
-        let turnText = rawTurn.text;
-        if (this.#guardrails?.output && turnText) {
-          const gr = await this.#guardrails.output(turnText);
-          onEvent?.({
-            type: 'guardrail',
-            stage: 'output',
-            action: gr.action,
-            reason: gr.reason,
-          });
-          if (gr.action === 'block')
-            throw new GuardrailError(gr.reason ?? 'Output blocked by guardrail', gr.reason);
-          if (gr.action === 'redact') turnText = gr.text ?? turnText;
-        }
-        const turn = {
-          ...rawTurn,
-          text: turnText,
-        };
-        const activeProvider = providerName(activeModel);
-        const activeModelId = modelId(activeModel);
-        if (activeModel !== this.#model) {
-          stepSpan.setAttribute('gen_ai.request.model', activeModelId);
-          stepSpan.setAttribute('gen_ai.provider.name', activeProvider);
-        }
-        const chatAttrs = {
-          'gen_ai.operation.name': 'chat',
-          'gen_ai.provider.name': activeProvider,
-          'gen_ai.request.model': activeModelId,
-        };
-        const meter = getMeterProvider().getMeter('fino.ai');
-        meter
-          .createHistogram('gen_ai.client.operation.duration', {
-            unit: 's',
-            description: 'GenAI operation duration',
-          })
-          .record(elapsed, chatAttrs);
-        meter
-          .createHistogram('gen_ai.client.token.usage', {
-            unit: '{token}',
-            description: 'Measures number of input and output tokens used',
-          })
-          .record(turn.usage.inputTokens, {
-            ...chatAttrs,
-            'gen_ai.token.type': 'input',
-          });
-        meter
-          .createHistogram('gen_ai.client.token.usage', {
-            unit: '{token}',
-            description: 'Measures number of input and output tokens used',
-          })
-          .record(turn.usage.outputTokens, {
-            ...chatAttrs,
-            'gen_ai.token.type': 'output',
-          });
-        const logAttrs: Record<string, unknown> = {
-          'gen_ai.operation.name': 'chat',
-          'gen_ai.provider.name': activeProvider,
-          'gen_ai.request.model': activeModelId,
-          'gen_ai.response.finish_reasons': [turn.stopReason],
-        };
-        if (this.#captureContent) {
-          logAttrs['gen_ai.input.messages'] = req.messages;
-          if (system) logAttrs['gen_ai.system_instructions'] = system;
-        }
-        getLoggerProvider()
-          .getLogger('fino.ai')
-          .emitRecord(
-            new LogRecordBuilder()
-              .setEventName('gen_ai.client.inference.operation.details')
-              .setSeverity('INFO', SeverityNumber.INFO)
-              .setAttributes(logAttrs),
-          );
-        const toolUseParts: ToolUsePart[] = turn.toolCalls.map((tc) => ({
-          type: 'tool_use',
-          id: tc.id,
-          name: tc.name,
-          args: tc.args,
-        }));
-        const assistantContent: ContentPart[] = [];
-        if (turn.text)
-          assistantContent.push({
-            type: 'text',
-            text: turn.text,
-          });
-        assistantContent.push(...toolUseParts);
-        const newMessages: ModelMessage[] = [
-          ...effectiveMessages,
-          {
-            role: 'assistant',
-            content:
-              assistantContent.length === 1 && turnText && !toolUseParts.length
-                ? turnText
-                : assistantContent,
-          },
-        ];
-        const newUsage = addUsage(state.usage, turn.usage);
-        const stepIndex = state.stepIndex + 1;
-        const stopReason: StopReason = turn.stopReason;
-        stepSpan.setAttribute('gen_ai.response.finish_reasons', [stopReason]);
-        stepSpan.setAttribute('gen_ai.usage.input_tokens', turn.usage.inputTokens);
-        stepSpan.setAttribute('gen_ai.usage.output_tokens', turn.usage.outputTokens);
-        if (turn.usage.cacheReadInputTokens != null) {
-          stepSpan.setAttribute(
-            'gen_ai.usage.cache_read.input_tokens',
-            turn.usage.cacheReadInputTokens,
-          );
-        }
-        if (turn.usage.cacheCreationInputTokens != null) {
-          stepSpan.setAttribute(
-            'gen_ai.usage.cache_creation.input_tokens',
-            turn.usage.cacheCreationInputTokens,
-          );
-        }
-        if (turn.usage.localCacheReadInputTokens != null) {
-          stepSpan.setAttribute(
-            'gen_ai.usage.local_cache_read.input_tokens',
-            turn.usage.localCacheReadInputTokens,
-          );
-        }
-        if (turn.usage.localCacheReadOutputTokens != null) {
-          stepSpan.setAttribute(
-            'gen_ai.usage.local_cache_read.output_tokens',
-            turn.usage.localCacheReadOutputTokens,
-          );
-        }
-        if (stopReason !== 'tool_use') {
-          const nextState: AgentState = {
-            messages: newMessages,
-            stepIndex,
-            usage: newUsage,
-            signal: state.signal,
-          };
-          stepSpan.end({ status: { code: 'OK' } });
-          return {
-            state: nextState,
-            done: true,
-            stopReason,
-            turn: {
-              text: turn.text,
-              toolUseParts: [],
-            },
-            activeModel,
-            appendedMessages: [newMessages[newMessages.length - 1]!],
-          };
-        }
-        const { toolResults, suspend } = await this.#runTools(
-          toolUseParts,
-          newMessages,
-          state,
-          runId,
-          activeToolsMap,
-          onEvent,
-        );
-        const toolResultParts: ContentPart[] = toolResults.map(({ part, result }) => ({
-          type: 'tool_result',
-          toolCallId: part.id,
-          content: result.content,
-          ...(result.isError ? { isError: true } : {}),
-        }));
-        const messagesWithResults: ModelMessage[] = [
-          ...newMessages,
-          ...(toolResultParts.length > 0
-            ? [
-                {
-                  role: 'user' as const,
-                  content: toolResultParts,
-                },
-              ]
-            : []),
-        ];
+    return genAiChat.trace(chat, async () => {
+      if (state.signal?.aborted) throw state.signal.reason;
+      let streamed: {
+        events: StreamEvent[];
+        activeModel: Model;
+      };
+      try {
+        streamed = await this.#streamWithRetryAndFallback(req, onEvent);
+      } catch (error) {
+        budgetLease?.release();
+        throw error;
+      }
+      const { events: buf, activeModel } = streamed;
+      let rawTurn: GenerateResult;
+      try {
+        rawTurn = await assembleResult(asyncOf(buf));
+      } catch (error) {
+        budgetLease?.release();
+        throw error;
+      }
+      budgetLease?.commit(rawTurn.usage, this.#costOf(rawTurn.usage, activeModel));
+      let turnText = rawTurn.text;
+      if (this.#guardrails?.output && turnText) {
+        const gr = await this.#guardrails.output(turnText);
+        onEvent?.({
+          type: 'guardrail',
+          stage: 'output',
+          action: gr.action,
+          reason: gr.reason,
+        });
+        if (gr.action === 'block')
+          throw new GuardrailError(gr.reason ?? 'Output blocked by guardrail', gr.reason);
+        if (gr.action === 'redact') turnText = gr.text ?? turnText;
+      }
+      const turn = {
+        ...rawTurn,
+        text: turnText,
+      };
+      chat.activeProvider = providerName(activeModel);
+      chat.activeModel = modelId(activeModel);
+      chat.finishReason = turn.stopReason;
+      chat.usage = turn.usage;
+      if (this.#captureContent) {
+        chat.inputMessages = req.messages;
+        if (system) chat.systemInstructions = system;
+      }
+      const toolUseParts: ToolUsePart[] = turn.toolCalls.map((tc) => ({
+        type: 'tool_use',
+        id: tc.id,
+        name: tc.name,
+        args: tc.args,
+      }));
+      const assistantContent: ContentPart[] = [];
+      if (turn.text)
+        assistantContent.push({
+          type: 'text',
+          text: turn.text,
+        });
+      assistantContent.push(...toolUseParts);
+      const newMessages: ModelMessage[] = [
+        ...effectiveMessages,
+        {
+          role: 'assistant',
+          content:
+            assistantContent.length === 1 && turnText && !toolUseParts.length
+              ? turnText
+              : assistantContent,
+        },
+      ];
+      const newUsage = addUsage(state.usage, turn.usage);
+      const stepIndex = state.stepIndex + 1;
+      const stopReason: StopReason = turn.stopReason;
+      if (stopReason !== 'tool_use') {
         const nextState: AgentState = {
-          messages: messagesWithResults,
+          messages: newMessages,
           stepIndex,
           usage: newUsage,
           signal: state.signal,
         };
-        stepSpan.end({ status: { code: 'OK' } });
-        if (suspend) {
-          onEvent?.({
-            type: 'suspend',
-            stepIndex: state.stepIndex,
-            reason: suspend.message,
-            payload: suspend.payload,
-          });
-          return {
-            state: nextState,
-            done: false,
-            suspend,
-            stopReason,
-            turn: {
-              text: turn.text,
-              toolUseParts,
-            },
-            activeModel,
-            appendedMessages: messagesWithResults.slice(newMessages.length - 1),
-          };
-        }
+        return {
+          state: nextState,
+          done: true,
+          stopReason,
+          turn: {
+            text: turn.text,
+            toolUseParts: [],
+          },
+          activeModel,
+          appendedMessages: [newMessages[newMessages.length - 1]!],
+        };
+      }
+      const { toolResults, suspend } = await this.#runTools(
+        toolUseParts,
+        newMessages,
+        state,
+        runId,
+        activeToolsMap,
+        onEvent,
+      );
+      const toolResultParts: ContentPart[] = toolResults.map(({ part, result }) => ({
+        type: 'tool_result',
+        toolCallId: part.id,
+        content: result.content,
+        ...(result.isError ? { isError: true } : {}),
+      }));
+      const messagesWithResults: ModelMessage[] = [
+        ...newMessages,
+        ...(toolResultParts.length > 0
+          ? [
+              {
+                role: 'user' as const,
+                content: toolResultParts,
+              },
+            ]
+          : []),
+      ];
+      const nextState: AgentState = {
+        messages: messagesWithResults,
+        stepIndex,
+        usage: newUsage,
+        signal: state.signal,
+      };
+      if (suspend) {
+        onEvent?.({
+          type: 'suspend',
+          stepIndex: state.stepIndex,
+          reason: suspend.message,
+          payload: suspend.payload,
+        });
         return {
           state: nextState,
           done: false,
+          suspend,
           stopReason,
           turn: {
             text: turn.text,
@@ -1682,18 +1589,19 @@ export class AgentRuntime {
           activeModel,
           appendedMessages: messagesWithResults.slice(newMessages.length - 1),
         };
-      });
-    } catch (err) {
-      stepSpan.recordException?.(err);
-      stepSpan.setAttribute('error.type', (err as Error)?.name ?? 'Error');
-      stepSpan.end({
-        status: {
-          code: 'ERROR',
-          message: String(err),
+      }
+      return {
+        state: nextState,
+        done: false,
+        stopReason,
+        turn: {
+          text: turn.text,
+          toolUseParts,
         },
-      });
-      throw err;
-    }
+        activeModel,
+        appendedMessages: messagesWithResults.slice(newMessages.length - 1),
+      };
+    });
   }
   async #runTools(
     toolUseParts: ToolUsePart[],
@@ -1712,160 +1620,119 @@ export class AgentRuntime {
     }>;
     suspend?: SuspendSignal;
   }> {
-    const tracer = getTracerProvider().getTracer('fino.ai');
     const sig = state.signal ?? new AbortController().signal;
     const settled = await Promise.allSettled(
-      toolUseParts.map(async (part) => {
-        const toolSpan = tracer.startSpan(`execute_tool ${part.name}`, {
-          attributes: {
-            'gen_ai.operation.name': 'execute_tool',
-            'gen_ai.tool.name': part.name,
-            'gen_ai.tool.call.id': part.id,
-            'gen_ai.tool.type': 'function',
-          },
-        });
-        const t = toolsMap.get(part.name);
-        if (!t) {
-          toolSpan.setAttribute('error.type', 'UnknownToolError');
-          toolSpan.end({ status: { code: 'ERROR' } });
-          return {
-            part,
-            result: {
-              content: `Unknown tool: ${part.name}`,
-              isError: true as const,
+      toolUseParts.map((part) => {
+        // Tool telemetry flows through the gen_ai.execute_tool topics; soft
+        // failures are marked on the message, thrown errors end it on `error`.
+        const toolMessage: GenAiToolMessage = { toolName: part.name, callId: part.id };
+        return genAiTool.trace(toolMessage, async () => {
+          const t = toolsMap.get(part.name);
+          if (!t) {
+            toolMessage.errorType = 'UnknownToolError';
+            return {
+              part,
+              result: {
+                content: `Unknown tool: ${part.name}`,
+                isError: true as const,
+              },
+            };
+          }
+          onEvent?.({
+            type: 'tool_start',
+            stepIndex: state.stepIndex,
+            id: part.id,
+            name: part.name,
+            args: part.args,
+            ...(t.requiresApproval ? { awaitingApproval: true } : {}),
+          });
+          if (t.requiresApproval && !this.#requestToolApproval) {
+            throw new SuspendSignal(`Approval required for tool: ${part.name}`, {
+              type: 'tool_approval',
+              toolCallId: part.id,
+              toolName: part.name,
+              args: part.args,
+              ...(t.risk !== undefined ? { risk: t.risk } : {}),
+              ...(t.sideEffects !== undefined ? { sideEffects: t.sideEffects } : {}),
+            });
+          }
+          if (t.requiresApproval) {
+            const request: ToolApprovalRequest = {
+              type: 'tool_approval',
+              toolCallId: part.id,
+              toolName: part.name,
+              args: part.args,
+              ...(t.risk !== undefined ? { risk: t.risk } : {}),
+              ...(t.sideEffects !== undefined ? { sideEffects: t.sideEffects } : {}),
+            };
+            const approval = await this.#requestToolApproval!(request, { signal: sig });
+            const approved =
+              approval === true || (isRecord(approval) && approval.approved === true);
+            if (!approved) {
+              const reason =
+                isRecord(approval) && typeof approval.reason === 'string'
+                  ? approval.reason
+                  : 'not approved';
+              const result = {
+                content: `Tool call rejected: ${reason}`,
+                isError: true as const,
+              };
+              toolMessage.errorType = 'ToolRejectedError';
+              onEvent?.({
+                type: 'tool_result',
+                stepIndex: state.stepIndex,
+                id: part.id,
+                name: part.name,
+                result: result.content,
+                isError: true,
+              });
+              return { part, result };
+            }
+          }
+          const ctx: ToolRunContext = {
+            signal: sig,
+            toolCallId: part.id,
+            step: state.stepIndex,
+            runId,
+            messages: newMessages,
+            history: state.history,
+            suspend: (sOpts?) => {
+              throw new SuspendSignal(sOpts?.reason, sOpts?.payload);
             },
           };
-        }
-        onEvent?.({
-          type: 'tool_start',
-          stepIndex: state.stepIndex,
-          id: part.id,
-          name: part.name,
-          args: part.args,
-          ...(t.requiresApproval ? { awaitingApproval: true } : {}),
-        });
-        if (t.requiresApproval && !this.#requestToolApproval) {
-          throw new SuspendSignal(`Approval required for tool: ${part.name}`, {
-            type: 'tool_approval',
-            toolCallId: part.id,
-            toolName: part.name,
-            args: part.args,
-            ...(t.risk !== undefined ? { risk: t.risk } : {}),
-            ...(t.sideEffects !== undefined ? { sideEffects: t.sideEffects } : {}),
-          });
-        }
-        if (t.requiresApproval) {
-          const request: ToolApprovalRequest = {
-            type: 'tool_approval',
-            toolCallId: part.id,
-            toolName: part.name,
-            args: part.args,
-            ...(t.risk !== undefined ? { risk: t.risk } : {}),
-            ...(t.sideEffects !== undefined ? { sideEffects: t.sideEffects } : {}),
-          };
-          const approval = await this.#requestToolApproval!(request, { signal: sig });
-          const approved = approval === true || (isRecord(approval) && approval.approved === true);
-          if (!approved) {
-            const reason =
-              isRecord(approval) && typeof approval.reason === 'string'
-                ? approval.reason
-                : 'not approved';
-            const result = {
-              content: `Tool call rejected: ${reason}`,
-              isError: true as const,
-            };
-            toolSpan.setAttribute('error.type', 'ToolRejectedError');
-            toolSpan.end({ status: { code: 'ERROR' } });
+          try {
+            const result = await t.invoke(part.args, ctx);
+            if (result.isError) {
+              toolMessage.errorType = 'ToolError';
+              toolMessage.errorMessage =
+                typeof result.content === 'string' ? result.content : 'tool error';
+            }
             onEvent?.({
               type: 'tool_result',
               stepIndex: state.stepIndex,
               id: part.id,
               name: part.name,
               result: result.content,
-              isError: true,
+              ...(result.isError ? { isError: true } : {}),
             });
-            return { part, result };
+            return {
+              part,
+              result,
+            };
+          } catch (thrown) {
+            const error = normalizeThrown(thrown);
+            if (error.name !== 'SuspendSignal') {
+              onEvent?.({
+                type: 'tool_error',
+                stepIndex: state.stepIndex,
+                id: part.id,
+                name: part.name,
+                message: error.message,
+              });
+            }
+            throw error;
           }
-        }
-        const ctx: ToolRunContext = {
-          signal: sig,
-          toolCallId: part.id,
-          step: state.stepIndex,
-          runId,
-          messages: newMessages,
-          history: state.history,
-          suspend: (sOpts?) => {
-            throw new SuspendSignal(sOpts?.reason, sOpts?.payload);
-          },
-        };
-        const toolT0 = Date.now();
-        try {
-          const result = await runWithActiveSpan(toolSpan, () => t.invoke(part.args, ctx));
-          const toolElapsed = (Date.now() - toolT0) / 1e3;
-          getMeterProvider()
-            .getMeter('fino.ai')
-            .createHistogram('gen_ai.client.operation.duration', {
-              unit: 's',
-              description: 'GenAI operation duration',
-            })
-            .record(toolElapsed, {
-              'gen_ai.operation.name': 'execute_tool',
-              'gen_ai.tool.name': part.name,
-            });
-          if (result.isError) {
-            toolSpan.recordException?.(
-              new Error(typeof result.content === 'string' ? result.content : 'tool error'),
-            );
-            toolSpan.setAttribute('error.type', 'ToolError');
-            toolSpan.end({ status: { code: 'ERROR' } });
-          } else {
-            toolSpan.end({ status: { code: 'OK' } });
-          }
-          onEvent?.({
-            type: 'tool_result',
-            stepIndex: state.stepIndex,
-            id: part.id,
-            name: part.name,
-            result: result.content,
-            ...(result.isError ? { isError: true } : {}),
-          });
-          return {
-            part,
-            result,
-          };
-        } catch (thrown) {
-          const error = normalizeThrown(thrown);
-          const toolElapsed = (Date.now() - toolT0) / 1e3;
-          getMeterProvider()
-            .getMeter('fino.ai')
-            .createHistogram('gen_ai.client.operation.duration', {
-              unit: 's',
-              description: 'GenAI operation duration',
-            })
-            .record(toolElapsed, {
-              'gen_ai.operation.name': 'execute_tool',
-              'gen_ai.tool.name': part.name,
-              'error.type': error.name,
-            });
-          toolSpan.recordException?.(error);
-          toolSpan.setAttribute('error.type', error.name);
-          toolSpan.end({
-            status: {
-              code: 'ERROR',
-              message: error.message,
-            },
-          });
-          if (error.name !== 'SuspendSignal') {
-            onEvent?.({
-              type: 'tool_error',
-              stepIndex: state.stepIndex,
-              id: part.id,
-              name: part.name,
-              message: error.message,
-            });
-          }
-          throw error;
-        }
+        });
       }),
     );
     let suspend: SuspendSignal | undefined;
@@ -2070,16 +1937,13 @@ export class AgentRuntime {
     const runId = newRunId();
     const provider = providerName(this.#model);
     const requestModel = modelId(this.#model);
-    const tracer = getTracerProvider().getTracer('fino.ai');
-    const runAttrs: Record<string, unknown> = {
-      'gen_ai.operation.name': 'invoke_agent',
-      'gen_ai.provider.name': provider,
-      'gen_ai.request.model': requestModel,
-      'gen_ai.conversation.id': runId,
+    // Run telemetry flows through the gen_ai.invoke_agent topics.
+    const run: GenAiAgentMessage = {
+      provider,
+      requestModel,
+      conversationId: runId,
+      ...(this.#agentName ? { agentName: this.#agentName } : {}),
     };
-    if (this.#agentName) runAttrs['gen_ai.agent.name'] = this.#agentName;
-    const runSpan = tracer.startSpan('invoke_agent', { attributes: runAttrs });
-    const runT0 = Date.now();
     let activeToolsMap = toolsMap;
     let activeToolDefs = toolDefs;
     let activeToolChoice = toolChoice;
@@ -2118,137 +1982,86 @@ export class AgentRuntime {
     }
     history = this.#historyStrategy.history;
     let runningCost = initialState.cost ?? 0;
-    try {
-      return await runWithActiveSpan(runSpan, async () => {
-        const runState = {
-          runId,
-          stepIndex: 0,
-          signal: initialState.signal,
+    return genAiAgent.trace(run, async () => {
+      const runState = {
+        runId,
+        stepIndex: 0,
+        signal: initialState.signal,
+      };
+      return runContext.runWithValue(runState, async () => {
+        let state = {
+          ...initialState,
+          history,
         };
-        return runContext.runWithValue(runState, async () => {
-          let state = {
-            ...initialState,
-            history,
-          };
-          const steps: AgentState[] = [];
-          let finalText = '';
-          let finalStopReason: StopReason = 'end_turn';
-          while (true) {
-            runState.stepIndex = state.stepIndex;
-            const prevState = state;
-            onEvent?.({
-              type: 'step_start',
-              stepIndex: state.stepIndex,
-              model: requestModel,
-              provider,
-            });
-            const r = await this.#step(
-              state,
-              activeToolsMap,
-              activeToolDefs,
-              activeToolChoice,
-              onEvent,
-              runId,
-              responseFormat,
-            );
-            onEvent?.({
-              type: 'step_end',
-              stepIndex: state.stepIndex,
-              stopReason: r.stopReason,
-              model: modelId(r.activeModel),
-              provider: providerName(r.activeModel),
-            });
-            steps.push(r.state);
-            const folded = await this.#foldStep(r, prevState, history, runningCost);
-            runningCost = folded.cost;
-            history = folded.history;
-            state = folded.state;
-            finalStopReason = r.stopReason;
-            finalText = r.turn.text;
-            if (capture) {
-              if (capture.captured) break;
-              if (r.done) throw new Error('Model did not call respond tool for structured output');
-              if (r.suspend)
-                throw new Error('Structured output run suspended before respond was called');
-              if (capture.retried)
-                throw new Error('Structured output validation failed after repair');
-              capture.retried = true;
-            } else if (
-              r.suspend ||
-              r.done ||
-              this.#stopWhen.some((c) => c(state, { stopReason: r.stopReason }))
-            ) {
-              break;
-            }
-          }
-          const runElapsed = (Date.now() - runT0) / 1e3;
-          getMeterProvider()
-            .getMeter('fino.ai')
-            .createHistogram('gen_ai.client.operation.duration', {
-              unit: 's',
-              description: 'GenAI operation duration',
-            })
-            .record(runElapsed, {
-              'gen_ai.operation.name': 'invoke_agent',
-              'gen_ai.provider.name': provider,
-              'gen_ai.request.model': requestModel,
-            });
-          runSpan.setAttribute('gen_ai.response.finish_reasons', [finalStopReason]);
-          runSpan.setAttribute('gen_ai.usage.input_tokens', state.usage.inputTokens);
-          runSpan.setAttribute('gen_ai.usage.output_tokens', state.usage.outputTokens);
-          if (state.usage.localCacheReadInputTokens != null) {
-            runSpan.setAttribute(
-              'gen_ai.usage.local_cache_read.input_tokens',
-              state.usage.localCacheReadInputTokens,
-            );
-          }
-          if (state.usage.localCacheReadOutputTokens != null) {
-            runSpan.setAttribute(
-              'gen_ai.usage.local_cache_read.output_tokens',
-              state.usage.localCacheReadOutputTokens,
-            );
-          }
-          runSpan.end({ status: { code: 'OK' } });
-          const result: AgentResult = {
-            text: finalText,
-            messages: state.messages,
-            steps,
-            usage: state.usage,
-            cost: runningCost,
-            stopReason: finalStopReason,
-          };
-          if (capture) result.object = capture.args;
+        const steps: AgentState[] = [];
+        let finalText = '';
+        let finalStopReason: StopReason = 'end_turn';
+        while (true) {
+          runState.stepIndex = state.stepIndex;
+          const prevState = state;
           onEvent?.({
-            type: 'final',
-            result,
+            type: 'step_start',
+            stepIndex: state.stepIndex,
+            model: requestModel,
+            provider,
           });
-          return result;
+          const r = await this.#step(
+            state,
+            activeToolsMap,
+            activeToolDefs,
+            activeToolChoice,
+            onEvent,
+            runId,
+            responseFormat,
+          );
+          onEvent?.({
+            type: 'step_end',
+            stepIndex: state.stepIndex,
+            stopReason: r.stopReason,
+            model: modelId(r.activeModel),
+            provider: providerName(r.activeModel),
+          });
+          steps.push(r.state);
+          const folded = await this.#foldStep(r, prevState, history, runningCost);
+          runningCost = folded.cost;
+          history = folded.history;
+          state = folded.state;
+          finalStopReason = r.stopReason;
+          finalText = r.turn.text;
+          if (capture) {
+            if (capture.captured) break;
+            if (r.done) throw new Error('Model did not call respond tool for structured output');
+            if (r.suspend)
+              throw new Error('Structured output run suspended before respond was called');
+            if (capture.retried)
+              throw new Error('Structured output validation failed after repair');
+            capture.retried = true;
+          } else if (
+            r.suspend ||
+            r.done ||
+            this.#stopWhen.some((c) => c(state, { stopReason: r.stopReason }))
+          ) {
+            break;
+          }
+        }
+        run.finishReason = finalStopReason;
+        run.usage = state.usage;
+        const result: AgentResult = {
+          text: finalText,
+          messages: state.messages,
+          steps,
+          usage: state.usage,
+          cost: runningCost,
+          stopReason: finalStopReason,
+        };
+        if (capture) result.object = capture.args;
+        onEvent?.({
+          type: 'final',
+          result,
         });
+        return result;
       });
-    } catch (err) {
-      const runElapsed = (Date.now() - runT0) / 1e3;
-      getMeterProvider()
-        .getMeter('fino.ai')
-        .createHistogram('gen_ai.client.operation.duration', {
-          unit: 's',
-          description: 'GenAI operation duration',
-        })
-        .record(runElapsed, {
-          'gen_ai.operation.name': 'invoke_agent',
-          'gen_ai.provider.name': provider,
-          'gen_ai.request.model': requestModel,
-          'error.type': (err as Error)?.name ?? 'Error',
-        });
-      runSpan.recordException?.(err);
-      runSpan.setAttribute('error.type', (err as Error)?.name ?? 'Error');
-      runSpan.end({
-        status: {
-          code: 'ERROR',
-          message: String(err),
-        },
-      });
-      throw err;
-    }
+    });
   }
   /**
    * Run one model/tool step from an existing state.

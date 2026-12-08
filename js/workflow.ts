@@ -66,6 +66,8 @@ import { SerialExecutor } from 'internal:serial-executor';
 import type { Store } from 'fino:store';
 import { compile } from 'fino:validate';
 import { topic } from 'fino:context/topic';
+import type { TraceCarriers } from 'fino:context/topic';
+import { runtimeTopic, runtimeTracingTopic, sanitizeTraceCarrier } from 'internal:diagnostics';
 import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 let idCounter = 0;
@@ -273,6 +275,12 @@ export interface WorkflowState {
    */
   key?: string;
   /**
+   * Trace context of the operation that started the run, recorded only when a
+   * telemetry subscriber was listening. Later resumes link their spans to it,
+   * so a run that spans many processes stays one causal story.
+   */
+  traceContext?: Record<string, string>;
+  /**
    * Current timer or signal wait when `status` is `waiting`.
    */
   waitingOn?: WorkflowWait;
@@ -324,6 +332,35 @@ export interface WorkflowSignal {
    */
   receivedAt: number;
 }
+/** Message shared by the `workflow.run` operation phases. */
+interface WorkflowRunMessage extends TraceCarriers {
+  workflowId: string;
+  runId: string;
+  mode: 'start' | 'resume';
+  status?: string;
+}
+/** Message shared by the `workflow.step` operation phases. */
+interface WorkflowStepMessage extends TraceCarriers {
+  workflowId: string;
+  runId: string;
+  stepId: string;
+  index: number;
+  activity?: boolean;
+}
+/** Message published on the `workflow.wait` and `workflow.signal` events. */
+interface WorkflowEventMessage {
+  workflowId: string;
+  runId: string;
+  type?: string;
+  id?: string;
+  name?: string;
+  dueAt?: number;
+  timeoutAt?: number;
+}
+const runOp = runtimeTracingTopic<WorkflowRunMessage>('workflow', 'run');
+const stepOp = runtimeTracingTopic<WorkflowStepMessage>('workflow', 'step');
+const waitTopic = runtimeTopic<WorkflowEventMessage>('workflow', 'wait', 'start');
+const signalTopic = runtimeTopic<WorkflowEventMessage>('workflow', 'signal', 'deliver');
 function workflowRunTopic(runId: string) {
   return topic<{ runId: string; version: number; deleted?: boolean }>(`fino:workflow:run:${runId}`);
 }
@@ -840,6 +877,9 @@ export class Workflow<In = unknown, Out = unknown> {
       delete next.waitingOn;
       return next;
     });
+    if (signalTopic.hasSubscribers) {
+      signalTopic.publish({ workflowId: this.id, runId: opts.runId, name: opts.name });
+    }
   }
   /**
    * Drive the user-supplied workflow body.
@@ -907,8 +947,27 @@ export class WorkflowRun<In = unknown, Out = unknown> {
       ...(this.#key !== undefined ? { key: this.#key } : {}),
     };
     this.#state = state;
-    await this.#save(state);
-    return this.#drive(state);
+    if (!runOp.hasSubscribers) {
+      await this.#save(state);
+      return this.#drive(state);
+    }
+    const message: WorkflowRunMessage = {
+      workflowId: state.workflowId,
+      runId: state.runId,
+      mode: 'start',
+      carrier: {},
+    };
+    return runOp.trace(message, async () => {
+      const carrier = message.carrier;
+      if (carrier && Object.keys(carrier).length > 0) state.traceContext = carrier;
+      await this.#save(state);
+      return this.#finishRun(message, await this.#drive(state));
+    });
+  }
+  /** Record a traced run's outcome on its message. @internal */
+  #finishRun(message: WorkflowRunMessage, result: WorkflowResult<Out>): WorkflowResult<Out> {
+    message.status = result.status;
+    return result;
   }
   /**
    * Resume this run from durable state.
@@ -927,7 +986,18 @@ export class WorkflowRun<In = unknown, Out = unknown> {
       if (current.status === 'cancelled' || current.status === 'done') return current;
       return { ...current, status: 'running' };
     });
-    return this.#drive(this.#state);
+    const resumed = this.#state;
+    if (!runOp.hasSubscribers) return this.#drive(resumed);
+    const message: WorkflowRunMessage = {
+      workflowId: resumed.workflowId,
+      runId: resumed.runId,
+      mode: 'resume',
+      // Run state comes back from a store, so only a validated context links.
+      ...(sanitizeTraceCarrier(resumed.traceContext)
+        ? { links: [sanitizeTraceCarrier(resumed.traceContext)!] }
+        : {}),
+    };
+    return runOp.trace(message, async () => this.#finishRun(message, await this.#drive(resumed)));
   }
   /**
    * Mark an active run as cancelled and clear its pending wait.
@@ -1108,12 +1178,29 @@ class WorkflowRuntime<In, Out> {
       throw new Error(`Workflow wait mismatch at index ${index}`);
     return completed;
   }
-  async #step<T>(id: string, fn: () => Promise<T> | T, retry?: WorkflowRetryOptions): Promise<T> {
+  async #step<T>(
+    id: string,
+    fn: () => Promise<T> | T,
+    retry?: WorkflowRetryOptions,
+    activity = false,
+  ): Promise<T> {
     const index = this.#callIndex++;
     const completed = this.#replay(index, id, 'step');
     if (completed) return completed.result as T;
     this.#signal?.throwIfAborted();
-    const result = await runWithRetry(fn, retry, this.#signal);
+    const execute = () => runWithRetry(fn, retry, this.#signal);
+    const result = stepOp.hasSubscribers
+      ? await stepOp.trace(
+          {
+            workflowId: this.#workflow.id,
+            runId: this.#state.runId,
+            stepId: id,
+            index,
+            ...(activity ? { activity: true } : {}),
+          },
+          execute,
+        )
+      : await execute();
     await this.#complete(index, id, result);
     return result;
   }
@@ -1135,6 +1222,7 @@ class WorkflowRuntime<In, Out> {
         return output;
       },
       retry ?? activity.retry,
+      true,
     );
   }
   async #sleep(id: string, duration: number | string | Date): Promise<void> {
@@ -1156,6 +1244,7 @@ class WorkflowRuntime<In, Out> {
           stepIndex: index,
         },
       };
+      this.#publishWait({ type: 'timer', id, dueAt });
       this.#state = await this.#checkpoint(this.state, this.#consumedSignals);
       throw new WaitSignal();
     }
@@ -1204,8 +1293,19 @@ class WorkflowRuntime<In, Out> {
         ...(timeoutAt !== undefined ? { timeoutAt } : {}),
       },
     };
+    this.#publishWait({
+      type: 'signal',
+      id: name,
+      name,
+      ...(timeoutAt !== undefined ? { timeoutAt } : {}),
+    });
     this.#state = await this.#checkpoint(this.state, this.#consumedSignals);
     throw new WaitSignal();
+  }
+  /** Announce that the run is parking on a timer or signal. @internal */
+  #publishWait(wait: Omit<WorkflowEventMessage, 'workflowId' | 'runId'>): void {
+    if (!waitTopic.hasSubscribers) return;
+    waitTopic.publish({ workflowId: this.#workflow.id, runId: this.#state.runId, ...wait });
   }
   async #complete(
     index: number,

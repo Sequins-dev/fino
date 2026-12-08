@@ -19,6 +19,7 @@ import {
   BatchSpanProcessor,
   BatchLogRecordProcessor,
   TraceTopicInstrumentation,
+  GenAiInstrumentation,
   PeriodicExportingMetricReader,
 } from 'fino:opentelemetry/sdk';
 import { DiskFileSystem } from 'fino:file';
@@ -520,7 +521,7 @@ describe('OpenTelemetryReporter', () => {
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
       logRecordProcessors: [new BatchLogRecordProcessor(exporter, { scheduledDelayMillis: 0 })],
       metricReaders: [new PeriodicExportingMetricReader(exporter)],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const reporter = new OpenTelemetryReporter();
     await reporter.onStart({
@@ -584,7 +585,7 @@ describe('OpenTelemetryReporter', () => {
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
       logRecordProcessors: [new BatchLogRecordProcessor(exporter, { scheduledDelayMillis: 0 })],
       metricReaders: [new PeriodicExportingMetricReader(exporter)],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const reporter = new OpenTelemetryReporter();
     await reporter.onStart({
@@ -672,7 +673,7 @@ describe('OpenTelemetryReporter', () => {
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
       logRecordProcessors: [new BatchLogRecordProcessor(exporter, { scheduledDelayMillis: 0 })],
       metricReaders: [new PeriodicExportingMetricReader(exporter)],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const reporter = new OpenTelemetryReporter();
     await reporter.onStart({
