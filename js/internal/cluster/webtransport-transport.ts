@@ -49,6 +49,7 @@ import type {
 } from 'fino:net/http/webtransport';
 import { Response } from 'internal:net/http/wire';
 import type { ClusterTransport } from './transport.ts';
+import { SerialExecutor } from '../serial-executor.ts';
 import { decode, encode, nodeIdFromId, type ClusterMessage } from './protocol.ts';
 import {
   canonicalPortPair,
@@ -192,7 +193,32 @@ export interface WebTransportWorkerConnectOptions {
 }
 interface PeerConnection {
   wt: WebTransport;
-  queue: Promise<void>;
+  sends: ClusterSendQueue;
+}
+/**
+ * Per-connection FIFO for outbound cluster writes.
+ *
+ * Writes to one WebTransport session run one at a time so frames leave in send
+ * order. Each `send()` promise settles with its own write's outcome — a failed
+ * write rejects that caller instead of being swallowed — and does not block
+ * later writes. Callers that fire and forget are safe: the rejection is marked
+ * handled, so an ignored failure never becomes an unhandled rejection.
+ * `close()` stops admission and waits for accepted writes to settle.
+ *
+ * @internal
+ */
+export class ClusterSendQueue {
+  readonly #serial = new SerialExecutor();
+  /** Run `write` after every earlier write; resolves or rejects with its outcome. */
+  send(write: () => Promise<void>): Promise<void> {
+    const result = this.#serial.run(write);
+    result.catch(() => {});
+    return result;
+  }
+  /** Stop accepting writes and wait for accepted ones to settle. */
+  close(): Promise<void> {
+    return this.#serial.close();
+  }
 }
 function normalizePath(path: string | undefined): string {
   if (path === undefined || path === '') return DEFAULT_CLUSTER_PATH;
@@ -242,11 +268,6 @@ async function finishWriter(writer: StreamWriter): Promise<void> {
   } finally {
     releaseWriter(writer);
   }
-}
-function enqueueConnectionSend(conn: PeerConnection, task: () => Promise<void>): Promise<void> {
-  const next = conn.queue.catch(() => {}).then(task);
-  conn.queue = next.catch(() => {});
-  return conn.queue;
 }
 async function readClusterStream(
   stream: WebTransportBidirectionalStream,
@@ -437,7 +458,8 @@ export class WebTransportSeedTransport implements ClusterTransport {
    * logical port pair; all other messages go on a control-tagged stream. If no
    * worker with that node ID is currently connected the send is dropped
    * silently and resolves immediately — peer loss is reported separately via a
-   * synthetic `PEER_DOWN`. Control-write failures are logged rather than
+   * synthetic `PEER_DOWN`. A failed `PORT_MSG` write rejects this call
+   * without blocking later writes. Control-write failures are logged rather than
    * surfaced to the caller so a single bad connection cannot reject the router's
    * send loop.
    *
@@ -449,13 +471,13 @@ export class WebTransportSeedTransport implements ClusterTransport {
     const conn = this.#connections.get(to);
     if (conn === undefined) return Promise.resolve();
     if (isPortMessage(msg)) {
-      return enqueueConnectionSend(conn, () => sendPortMessage(conn.wt, msg));
+      return conn.sends.send(() => sendPortMessage(conn.wt, msg));
     }
-    return enqueueConnectionSend(conn, () => sendControlMessage(conn.wt, msg)).catch(
-      (err: unknown) => {
+    return conn.sends
+      .send(() => sendControlMessage(conn.wt, msg))
+      .catch((err: unknown) => {
         console.error(`fino:cluster seed control write failed: ${err}`);
-      },
-    );
+      });
   }
   /**
    * Send a message to every connected worker.
@@ -530,7 +552,7 @@ export class WebTransportSeedTransport implements ClusterTransport {
     this.#server = null;
     this.#closePromise = (async () => {
       const results = await Promise.allSettled([
-        ...connections.map((conn) => conn.queue),
+        ...connections.map((conn) => conn.sends.close()),
         ...(server === null ? [] : [server.close()]),
       ]);
       const failure = results.find(
@@ -583,7 +605,7 @@ export class WebTransportSeedTransport implements ClusterTransport {
               peerNodeId = msg.nodeId;
               this.#connections.set(peerNodeId, {
                 wt,
-                queue: Promise.resolve(),
+                sends: new ClusterSendQueue(),
               });
             }
             const from = peerNodeId ?? (msg.t === 'HELLO' ? msg.nodeId : '__unknown__');
@@ -653,7 +675,7 @@ export class WebTransportWorkerTransport implements ClusterTransport {
     from: string;
     msg: ClusterMessage;
   }> = [];
-  #queue: Promise<void> = Promise.resolve();
+  #sends = new ClusterSendQueue();
   #client: HttpClient | null = null;
   #closePromise: Promise<void> | null = null;
   #seedNodeId = '__seed__';
@@ -729,11 +751,6 @@ export class WebTransportWorkerTransport implements ClusterTransport {
       throw error;
     }
   }
-  #enqueue(task: () => Promise<void>): Promise<void> {
-    const next = this.#queue.catch(() => {}).then(task);
-    this.#queue = next.catch(() => {});
-    return this.#queue;
-  }
   /**
    * Send a message to the seed. The `_to` argument is ignored.
    *
@@ -742,7 +759,8 @@ export class WebTransportWorkerTransport implements ClusterTransport {
    * port-tagged stream; other messages go on a control stream. Sends are
    * serialized through a per-transport queue so writes complete in order. If the
    * session is not connected the send is dropped and resolves immediately.
-   * Control-write failures are logged rather than surfaced to the caller.
+   * Control-write failures are logged rather than surfaced to the caller; a
+   * failed `PORT_MSG` write rejects this call (and only this call).
    *
    * ```ts no_run
    * await worker.send('__seed__', { t: 'HEARTBEAT', ts: Date.now() });
@@ -752,13 +770,15 @@ export class WebTransportWorkerTransport implements ClusterTransport {
     if (isPortMessage(msg)) {
       const wt = this.#wt;
       if (wt === null) return Promise.resolve();
-      return this.#enqueue(() => sendPortMessage(wt, msg));
+      return this.#sends.send(() => sendPortMessage(wt, msg));
     }
     const wt = this.#wt;
     if (wt === null) return Promise.resolve();
-    return this.#enqueue(() => sendControlMessage(wt, msg)).catch((err: unknown) => {
-      console.error(`fino:cluster worker control write failed: ${err}`);
-    });
+    return this.#sends
+      .send(() => sendControlMessage(wt, msg))
+      .catch((err: unknown) => {
+        console.error(`fino:cluster worker control write failed: ${err}`);
+      });
   }
   /**
    * Always throws: broadcasting is a seed-only capability.
@@ -822,7 +842,7 @@ export class WebTransportWorkerTransport implements ClusterTransport {
     this.#client = null;
     this.#closePromise = (async () => {
       const results = await Promise.allSettled([
-        this.#queue,
+        this.#sends.close(),
         ...(client === null ? [] : [client.close()]),
       ]);
       const failure = results.find(

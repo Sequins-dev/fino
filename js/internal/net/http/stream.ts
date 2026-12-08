@@ -350,16 +350,17 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
    * the driver can treat a `false` return as a signal to reset the stream.
    */
   push(chunk: Uint8Array): boolean {
-    if (this.#closed || this.#error !== null) return false;
-    if (chunk.byteLength === 0) return true;
-    if (!this.#channel.trySend(chunk)) {
-      this.error(
-        new HttpStreamError('flow-control', 'HTTP body queue exceeded buffered byte limit'),
-      );
-      return false;
+    const length = chunk.byteLength;
+    if (length === 0) return !this.#closed && this.#error === null;
+    // The channel closes with this queue, so a terminal queue fails trySend
+    // too; checking terminal state only on failure keeps the hot path short.
+    if (this.#channel.trySend(chunk)) {
+      this.#receivedBytes += length;
+      return true;
     }
-    this.#receivedBytes += chunk.byteLength;
-    return true;
+    if (this.#closed || this.#error !== null) return false;
+    this.error(new HttpStreamError('flow-control', 'HTTP body queue exceeded buffered byte limit'));
+    return false;
   }
   /**
    * Signal end-of-body.
@@ -377,16 +378,25 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
   /**
    * Fault the stream, rejecting `closed` and all pending or future reads.
    *
-   * Chunks already buffered are still delivered before the rejection. Pass an
+   * Chunks already buffered are still delivered before the rejection. A reason
+   * that is not an `Error` (including `undefined`) is wrapped in a `transport`
+   * `HttpStreamError` so the body never reads as a clean EOF. Pass an
    * `HttpStreamError` describing the transport failure so consumers can branch
    * on its `code`. A no-op if the queue is already closed or errored, so the
    * first terminal signal wins.
    */
   error(reason: unknown): void {
     if (this.#closed || this.#error !== null) return;
-    this.#error = reason;
-    this.#closedPromise.reject(reason);
-    this.#channel.close(reason as Error);
+    // A missing or non-Error reason must still fail the body: the channel
+    // treats close() without an error as a clean EOF, which would hide a
+    // truncated body.
+    const error =
+      reason instanceof Error
+        ? reason
+        : new HttpStreamError('transport', `HTTP body stream failed: ${String(reason)}`);
+    this.#error = error;
+    this.#closedPromise.reject(error);
+    this.#channel.close(error);
   }
   async #cancel(reason: unknown): Promise<void> {
     if (this.#error !== null) return;
@@ -404,8 +414,9 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
     if (this.#onCancel !== null) await this.#onCancel(reason);
   }
   [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+    const channel = this.#channel;
     return {
-      next: () => this.#channel.receive() as Promise<IteratorResult<Uint8Array>>,
+      next: () => channel.receive() as Promise<IteratorResult<Uint8Array>>,
       return: async (reason?: unknown) => {
         await this.#cancel(reason);
         return {

@@ -3190,7 +3190,10 @@ function checkHighWaterMark(value: number): number {
  *
  * `reader` and `writer` are the standard `fino:stream` endpoints over the same
  * state, so a channel can be passed wherever a `Reader` or `Writer` is expected.
- * Iterating the channel iterates its reader. Disposing the channel cancels it.
+ * Iterating the channel iterates its reader. As with any `Reader`, leaving a
+ * `for await` loop early (`break`, `return`, or a throw) does not cancel the
+ * channel: unread values stay queued for the next receiver. Call `cancel()`
+ * (or dispose the channel) to release them. Disposing the channel cancels it.
  *
  * ```ts no_run
  * import { Channel } from 'fino:stream';
@@ -3221,6 +3224,8 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
   #closeError: Error | null = null;
   #cancelled = false;
   #cancelError: Error | null = null;
+  // False once closed or cancelled; one flag keeps the send paths to one check.
+  #accepting = true;
   #reader: Reader<T> | null = null;
   #writer: Writer<T> | null = null;
   #endpointState: ChannelEndpoint<T> | null = null;
@@ -3279,17 +3284,25 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
   static {
     closeAndDrain = (channel, error) => channel.#closeAndDrain(error);
   }
+  // Whether a value of `size` fits behind every admitted value. A zero mark is
+  // a rendezvous: nothing is admitted, not even zero-size values.
+  #fits(size: number): boolean {
+    return (
+      this.#parked === null &&
+      this.#highWaterMark !== 0 &&
+      this.#admittedSize + size <= this.#highWaterMark
+    );
+  }
   #measure(value: T): number {
-    if (this.#size === null) return 1;
-    const size = this.#size(value);
+    const size = this.#size!(value);
     if (typeof size !== 'number' || !(size >= 0))
       throw new RangeError('Channel size() must return a non-negative number');
     return size;
   }
   #sendRejection(): Error {
-    return this.#cancelled
-      ? (this.#cancelError ?? new ChannelCancelledError())
-      : new Error('Writer is closed');
+    return this.#closed
+      ? new Error('Writer is closed')
+      : (this.#cancelError ?? new ChannelCancelledError());
   }
   #append(entry: ChannelEntry<T>): void {
     if (this.#tail === null) this.#head = entry;
@@ -3310,19 +3323,21 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
    * is withdrawn.
    */
   send(value: T, options?: ChannelOperationOptions): Promise<void> {
-    if (this.#closed || this.#cancelled) return Promise.reject(this.#sendRejection());
+    if (!this.#accepting) return Promise.reject(this.#sendRejection());
     const receiver = this.#receivers.shift();
     if (receiver !== undefined) {
       receiver.resolve(readResult(value));
       return RESOLVED;
     }
-    let size: number;
-    try {
-      size = this.#measure(value);
-    } catch (error) {
-      return Promise.reject(error);
+    let size = 1;
+    if (this.#size !== null) {
+      try {
+        size = this.#measure(value);
+      } catch (error) {
+        return Promise.reject(error);
+      }
     }
-    if (this.#parked === null && this.#admittedSize + size <= this.#highWaterMark) {
+    if (this.#fits(size)) {
       this.#admittedSize += size;
       this.#append({ value, size, next: null, parked: null });
       return RESOLVED;
@@ -3349,17 +3364,19 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
    * under `highWaterMark` behind every value already queued. Returns `false`,
    * leaving the channel unchanged, when the channel is closed or cancelled or
    * the value does not fit; callers decide whether that means drop, retry, or
-   * fail. Never parks and never allocates a promise.
+   * fail. Never parks and never allocates a promise. Throws `RangeError`,
+   * leaving the channel unchanged, when `size()` returns a negative or
+   * non-numeric value (`send()` rejects with the same error).
    */
   trySend(value: T): boolean {
-    if (this.#closed || this.#cancelled) return false;
+    if (!this.#accepting) return false;
     const receiver = this.#receivers.shift();
     if (receiver !== undefined) {
       receiver.resolve(readResult(value));
       return true;
     }
-    const size = this.#measure(value);
-    if (this.#parked !== null || this.#admittedSize + size > this.#highWaterMark) return false;
+    const size = this.#size === null ? 1 : this.#measure(value);
+    if (!this.#fits(size)) return false;
     this.#admittedSize += size;
     this.#append({ value, size, next: null, parked: null });
     return true;
@@ -3386,6 +3403,7 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
   }
   #admitParked(): void {
     let entry = this.#parked;
+    if (this.#highWaterMark === 0) return;
     while (entry !== null && this.#admittedSize + entry.size <= this.#highWaterMark) {
       this.#admittedSize += entry.size;
       this.#releaseSend(entry);
@@ -3427,7 +3445,17 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
    */
   receive(options?: ChannelOperationOptions): Promise<ReadResult<T>> {
     if (this.#head !== null) return Promise.resolve(readResult(this.#shift()));
-    return this.#park(options);
+    if (this.#cancelled || this.#closed) return this.#ended();
+    if (options?.signal != null) return this.#parkAbortableRead(options.signal);
+    // The executor captures only `this`; anything else captured here would make
+    // V8 allocate a closure context on every receive, hand-offs included.
+    return new Promise<ReadResult<T>>((resolve, reject) => {
+      this.#receivers.push({ resolve, reject });
+    });
+  }
+  #ended(): Promise<ReadResult<T>> {
+    const error = this.#terminalError();
+    return error === null ? Promise.resolve(READ_DONE) : Promise.reject(error);
   }
   /**
    * Receive the next value itself rather than a `ReadResult`.
@@ -3453,19 +3481,6 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
   }
   #terminalError(): Error | null {
     return this.#cancelled ? this.#cancelError : this.#closeError;
-  }
-  #park(options: ChannelOperationOptions | undefined): Promise<ReadResult<T>> {
-    if (this.#cancelled || this.#closed) {
-      const error = this.#terminalError();
-      return error === null ? Promise.resolve(READ_DONE) : Promise.reject(error);
-    }
-    const signal = options?.signal ?? null;
-    if (signal !== null) return this.#parkAbortableRead(signal);
-    // Closures here capture only `this`: V8 allocates a context for captured
-    // locals on every call, so abortable parking lives in its own method.
-    return new Promise<ReadResult<T>>((resolve, reject) => {
-      this.#receivers.push({ resolve, reject });
-    });
   }
   #parkAbortableRead(signal: AbortSignal): Promise<ReadResult<T>> {
     return new Promise<ReadResult<T>>((resolve, reject) =>
@@ -3521,6 +3536,7 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
   close(error?: Error): void {
     if (this.#closed || this.#cancelled) return;
     this.#closed = true;
+    this.#accepting = false;
     this.#closeError = error ?? null;
     if (this.#head !== null) return;
     const receivers = this.#receivers;
@@ -3533,14 +3549,19 @@ export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
    *
    * Parked sends, and pending `writer.close()` drains, reject with `reason` or
    * a `ChannelCancelledError`. Parked and later receives resolve done without
-   * `reason`, or reject with it. Later sends reject the same way and
-   * `trySend()` returns `false`. Idempotent; the first reason wins.
+   * `reason`, or reject with it. Later sends reject the same way (or with
+   * `Error('Writer is closed')` after `close()`) and `trySend()` returns
+   * `false`. A channel already closed with an error keeps that error when
+   * cancelled without a `reason`, so a failed stream never reads as a clean
+   * end. Idempotent; the first reason wins.
    */
   cancel(reason?: Error): void {
     if (this.#cancelled) return;
     this.#cancelled = true;
-    this.#cancelError = reason ?? null;
-    const failure = reason ?? new ChannelCancelledError();
+    this.#accepting = false;
+    // A channel already closed with an error keeps reporting that error.
+    this.#cancelError = reason ?? this.#closeError;
+    const failure = this.#cancelError ?? new ChannelCancelledError();
     let entry = this.#head;
     this.#head = this.#tail = this.#parked = null;
     this.#length = this.#queuedSize = this.#admittedSize = 0;

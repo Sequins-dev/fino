@@ -321,3 +321,49 @@ describe('Channel.take', () => {
     await t.rejects(() => channel.take({ signal: AbortSignal.abort(new Error('early')) }), /early/);
   });
 });
+
+describe('Channel review regressions', () => {
+  it('keeps a close error when cancelled afterwards without a reason', async (t) => {
+    const failure = new Error('producer failed');
+    const channel = new Channel<number>({ highWaterMark: Infinity });
+    channel.trySend(1);
+    channel.close(failure);
+    channel.cancel();
+    await t.rejects(
+      () => channel.receive(),
+      (error) => error === failure,
+    );
+    await t.rejects(
+      () => channel.take(),
+      (error) => error === failure,
+    );
+    await t.rejects(() => channel.send(2), /Writer is closed/);
+  });
+
+  it('treats zero-size values as values on a rendezvous channel', async (t) => {
+    const channel = new Channel<string>({ size: () => 0 });
+    t.notOk(channel.trySend('free'), 'nothing is admitted without a reader');
+    const send = channel.send('free');
+    t.equal(await state(send), 'pending');
+    t.deepEqual(await channel.receive(), { done: false, value: 'free' });
+    t.equal(await state(send), 'fulfilled');
+  });
+
+  it('admits zero-size values within a positive mark', async (t) => {
+    const channel = new Channel<string>({ highWaterMark: 1, size: (v) => v.length });
+    t.ok(channel.trySend('a'));
+    t.ok(channel.trySend(''), 'a zero-size value fits a full but positive mark');
+    t.notOk(channel.trySend('b'));
+  });
+
+  it('leaves unread values queued when a for-await loop exits early', async (t) => {
+    const channel = new Channel<number>({ highWaterMark: Infinity });
+    for (const value of [1, 2, 3]) channel.trySend(value);
+    for await (const value of channel) {
+      t.equal(value, 1);
+      break;
+    }
+    t.notOk(channel.closed, 'breaking out does not cancel the channel');
+    t.deepEqual(channel.takeAll(), [2, 3]);
+  });
+});

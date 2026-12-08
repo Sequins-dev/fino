@@ -16,6 +16,7 @@
  * @internal
  */
 import type { NativeCommand } from './driver.ts';
+import { SerialExecutor } from '../serial-executor.ts';
 
 /** A dispatch, as {@link UnifiedMemory.dispatch} receives it. */
 export type UnifiedDispatch<B, P> = Extract<NativeCommand<B, P>, { kind: 'dispatch' }>;
@@ -84,13 +85,6 @@ export async function executeUnified<B, P>(
  * has settled, whether it fulfilled or rejected.
  */
 export function serial(): <T>(task: () => Promise<T>) => Promise<T> {
-  let tail: Promise<unknown> = Promise.resolve();
-  return (task) => {
-    const run = tail.then(task);
-    tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
-  };
+  const executor = new SerialExecutor();
+  return (task) => executor.run(task);
 }

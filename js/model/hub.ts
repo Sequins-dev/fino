@@ -300,8 +300,13 @@ export class HubClient {
     const commit = await this.resolveRevision({ type, repo, revision }, options);
     const listing = await this.listFiles({ type, repo, revision }, options);
     const wanted = listing.filter((info) => _selected(info.name, options));
-    const files = await mapConcurrent(wanted, this.#concurrency, (info) =>
-      this.#fetchOne(type, repo, revision, commit, info.name, info, options),
+    // One failed transfer aborts the others rather than letting them finish.
+    const files = await mapConcurrent(
+      wanted,
+      this.#concurrency,
+      (info, _index, signal) =>
+        this.#fetchOne(type, repo, revision, commit, info.name, info, { ...options, signal }),
+      { signal: options.signal },
     );
     const entries: Record<string, ManifestEntry> = {};
     for (const file of files) entries[file.name] = { size: file.size, sha256: file.sha256 };

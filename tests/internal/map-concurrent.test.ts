@@ -93,3 +93,71 @@ describe('mapConcurrent', () => {
       await t.rejects(() => mapConcurrent([1], concurrency, (n) => n), RangeError);
   });
 });
+
+describe('mapConcurrent cancellation of in-flight work', () => {
+  it('aborts the signal handed to running calls when another call fails', async (t) => {
+    const failure = new Error('first failure');
+    const seen: Array<{ index: number; reason: unknown }> = [];
+    const release = Promise.withResolvers<void>();
+    const result = mapConcurrent([0, 1, 2], 3, async (n, index, signal) => {
+      if (n === 0) {
+        await release.promise;
+        throw failure;
+      }
+      await new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true }),
+      );
+      seen.push({ index, reason: signal.reason });
+      throw signal.reason;
+    });
+    await flush();
+    release.resolve();
+    await t.rejects(
+      () => result,
+      (error) => error === failure,
+    );
+    t.deepEqual(
+      seen.map((entry) => entry.index).sort(),
+      [1, 2],
+      'every running call observed the abort and stopped',
+    );
+    t.ok(
+      seen.every((entry) => entry.reason === failure),
+      'the abort reason is the first failure',
+    );
+  });
+
+  it('combines the caller signal into the per-call signal', async (t) => {
+    const controller = new AbortController();
+    const reasons: unknown[] = [];
+    const result = mapConcurrent(
+      [0],
+      1,
+      (_n, _index, signal) =>
+        new Promise<number>((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              reasons.push(signal.reason);
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        }),
+      { signal: controller.signal },
+    );
+    await flush();
+    controller.abort(new Error('caller stop'));
+    await t.rejects(() => result, /caller stop/);
+    t.equal(String(reasons[0]), 'Error: caller stop');
+  });
+
+  it('leaves the per-call signal unaborted when everything succeeds', async (t) => {
+    const signals: AbortSignal[] = [];
+    await mapConcurrent([1, 2], 2, (n, _index, signal) => {
+      signals.push(signal);
+      return n;
+    });
+    t.ok(signals.every((signal) => !signal.aborted));
+  });
+});

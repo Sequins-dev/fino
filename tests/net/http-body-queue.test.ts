@@ -122,3 +122,25 @@ describe('HttpBodyQueue', () => {
     );
   });
 });
+
+describe('HttpBodyQueue error reasons', () => {
+  for (const [label, reason] of [
+    ['undefined', undefined],
+    ['null', null],
+    ['a string', 'peer went away'],
+  ] as const) {
+    it(`fails the body when error() receives ${label}`, async (t) => {
+      const body = new HttpBodyQueue();
+      body.push(bytes(2));
+      body.error(reason);
+      const isTransport = (error: unknown) =>
+        error instanceof HttpStreamError && error.code === 'transport';
+      await t.rejects(() => body.closed, isTransport);
+      const iterator = body[Symbol.asyncIterator]();
+      t.equal((await iterator.next()).value?.byteLength, 2, 'buffered bytes still drain');
+      await t.rejects(() => iterator.next(), isTransport, 'a truncated body never reads as EOF');
+      body.close();
+      t.notOk(body.push(bytes(1)), 'the first terminal signal still wins');
+    });
+  }
+});
