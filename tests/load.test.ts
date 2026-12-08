@@ -5,7 +5,8 @@ import { describe, it } from 'fino:test/test';
 import { formatLoadResult, runLoad, runLoadScenario } from 'fino:load';
 import type { LoadResult, LoadScenarioResult } from 'fino:load';
 import loadCommand from 'internal:commands/load';
-import { runArrivalPhase, runClosedLoopPhase } from 'internal:load';
+import { classifyLoadError, runArrivalPhase, runClosedLoopPhase } from 'internal:load';
+import { timeoutError } from 'internal:abort';
 import { LogHistogram } from 'internal:statistics';
 import { serve, serveHttp } from 'fino:net/http/server';
 import { App } from 'fino:net/http/app';
@@ -344,6 +345,18 @@ describe('HTTP load generation', { exclusive: true }, () => {
       release();
       await server.close();
     }
+  });
+
+  it('classifies failures as timeouts by TimeoutError name, not message text', (t) => {
+    t.equal(classifyLoadError(timeoutError('QUIC handshake timed out'), false), 'timeout');
+    t.equal(classifyLoadError(timeoutError('QUIC handshake timed out'), true), 'timeout');
+    t.equal(
+      classifyLoadError(new Error('upstream said: gateway timeout'), false),
+      'transport',
+      'a message mentioning timeout is not a deadline',
+    );
+    t.equal(classifyLoadError(new Error('socket reset'), true), 'cancelled');
+    t.equal(classifyLoadError('not an error', false), 'transport');
   });
 
   it('classifies final-header deadlines without failing the whole run', async (t) => {
