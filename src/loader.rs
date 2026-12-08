@@ -948,6 +948,9 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:objc", "internal/objc/index"),
     source_builtin!("internal:objc/completion", "internal/objc/completion"),
     source_builtin!("internal:metal/submit", "internal/metal/submit"),
+    source_builtin!("internal:vulkan", "internal/vulkan/device"),
+    source_builtin!("internal:vulkan/loader", "internal/vulkan/loader"),
+    source_builtin!("internal:vulkan/structs", "internal/vulkan/structs"),
     source_builtin!("internal:kernel/msl", "internal/kernel/ir/lower/msl"),
     source_builtin!("internal:kernel/spirv", "internal/kernel/ir/lower/spirv"),
     source_builtin!("internal:kernel/ir", "internal/kernel/ir/index"),
@@ -1010,6 +1013,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:kernel/templates/gemm",
         "internal/kernel/templates/gemm"
     ),
+    source_builtin!("internal:gpu/held", "internal/gpu/held"),
     source_builtin!("internal:gpu/driver", "internal/gpu/driver"),
     source_builtin!("internal:gpu/fake", "internal/gpu/fake"),
     source_builtin!("internal:gpu/cache", "internal/gpu/cache"),

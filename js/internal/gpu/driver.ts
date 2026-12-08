@@ -39,6 +39,7 @@
  *
  * @internal
  */
+import { Held, type Use } from './held.ts';
 
 /** How a driver takes its programs. */
 export type GpuDialect = 'msl' | 'spirv' | 'kir';
@@ -241,56 +242,6 @@ export interface GpuNative<B, P, Q> {
   execute(queue: Q, commands: readonly NativeCommand<B, P>[]): Promise<Uint8Array[]>;
   /** Release the device. Called once, after everything else is released. */
   close(): void;
-}
-
-/** What a submission holds on each handle it uses. */
-interface Use {
-  use(): void;
-  done(): void;
-}
-
-/** A native handle released once it is closed and no submission still uses it. */
-class Held<H> {
-  #handle: H;
-  #release: (handle: H) => void;
-  #users = 0;
-  #closed = false;
-  #released = false;
-
-  constructor(handle: H, release: (handle: H) => void) {
-    this.#handle = handle;
-    this.#release = release;
-  }
-
-  get closed(): boolean {
-    return this.#closed;
-  }
-
-  get handle(): H {
-    return this.#handle;
-  }
-
-  use(): void {
-    this.#users++;
-  }
-
-  done(): void {
-    this.#users--;
-    this.#settle();
-  }
-
-  close(): boolean {
-    if (this.#closed) return false;
-    this.#closed = true;
-    this.#settle();
-    return true;
-  }
-
-  #settle(): void {
-    if (!this.#closed || this.#users > 0 || this.#released) return;
-    this.#released = true;
-    this.#release(this.#handle);
-  }
 }
 
 /** Wrap a platform's native half in the shared driver contract. */
