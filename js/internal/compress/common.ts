@@ -23,7 +23,7 @@
  *
  * @internal
  */
-import { asByteView, concatBytes } from 'internal:bytes';
+import { asByteView, concatBytes } from 'fino:bytes';
 /**
  * Compression formats accepted by `fino:compress`.
  *

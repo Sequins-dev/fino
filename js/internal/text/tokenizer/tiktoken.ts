@@ -13,6 +13,7 @@
  *
  * @internal
  */
+import { decodeBase64 } from 'fino:bytes';
 import { byteToChar } from './bytes.ts';
 
 /** The pieces a tokenizer needs beyond the ranks table. */
@@ -84,26 +85,13 @@ export const TIKTOKEN_ENCODINGS: Readonly<Record<string, TiktokenEncoding>> = {
   },
 };
 
-const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-
 /** Decode standard base64, tolerating absent padding. */
 function _fromBase64(text: string): Uint8Array {
-  const source = text.replace(/=+$/, '');
-  const out = new Uint8Array(Math.floor((source.length * 6) / 8));
-  let accumulator = 0;
-  let bits = 0;
-  let at = 0;
-  for (const char of source) {
-    const value = BASE64.indexOf(char);
-    if (value === -1) throw new Error(`tiktoken: invalid base64 character "${char}"`);
-    accumulator = (accumulator << 6) | value;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out[at++] = (accumulator >> bits) & 0xff;
-    }
+  try {
+    return decodeBase64(text);
+  } catch {
+    throw new Error(`tiktoken: invalid base64 token "${text}"`);
   }
-  return out.subarray(0, at);
 }
 
 /**

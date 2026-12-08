@@ -105,9 +105,9 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * EXCEPTION, ONEWAY); `seqid` is the request/response correlation number.
    */
   writeMessageBegin(name: string, type: number, seqid: number): void {
-    this.writer.writeI32BE(VERSION_1 | (type & TYPE_MASK));
+    this.writer.writeInt32(VERSION_1 | (type & TYPE_MASK));
     this.#writeStringValue(name);
-    this.writer.writeI32BE(seqid);
+    this.writer.writeInt32(seqid);
   }
   /** No-op; the binary protocol writes no message terminator. */
   writeMessageEnd(): void {}
@@ -120,23 +120,23 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * i16 field `id`. The declared `_name` is not on the wire and is ignored.
    */
   writeFieldBegin(_name: string, type: number, id: number): void {
-    this.writer.writeU8(type);
-    this.writer.writeI16BE(id);
+    this.writer.writeUint8(type);
+    this.writer.writeInt16(id);
   }
   /** No-op; a field's extent is fixed by its type, so no end marker is written. */
   writeFieldEnd(): void {}
   /** Writes the single `STOP` byte that terminates the current struct's fields. */
   writeFieldStop(): void {
-    this.writer.writeU8(TType.STOP);
+    this.writer.writeUint8(TType.STOP);
   }
   /**
    * Writes a map header: the key type byte, the value type byte, then the i32
    * entry count. The caller writes the `size` key/value pairs that follow.
    */
   writeMapBegin(keyType: number, valueType: number, size: number): void {
-    this.writer.writeU8(keyType);
-    this.writer.writeU8(valueType);
-    this.writer.writeI32BE(size);
+    this.writer.writeUint8(keyType);
+    this.writer.writeUint8(valueType);
+    this.writer.writeInt32(size);
   }
   /** No-op; a map's extent is fixed by its declared size. */
   writeMapEnd(): void {}
@@ -145,8 +145,8 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * The caller writes the `size` elements that follow.
    */
   writeListBegin(elemType: number, size: number): void {
-    this.writer.writeU8(elemType);
-    this.writer.writeI32BE(size);
+    this.writer.writeUint8(elemType);
+    this.writer.writeInt32(size);
   }
   /** No-op; a list's extent is fixed by its declared size. */
   writeListEnd(): void {}
@@ -158,27 +158,27 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
   writeSetEnd(): void {}
   /** Writes a boolean as a single byte, `1` for true and `0` for false. */
   writeBool(value: boolean): void {
-    this.writer.writeU8(value ? 1 : 0);
+    this.writer.writeUint8(value ? 1 : 0);
   }
   /** Writes a signed 8-bit integer as one byte. */
   writeByte(value: number): void {
-    this.writer.writeU8(value);
+    this.writer.writeUint8(value);
   }
   /** Writes a signed 16-bit integer, big-endian. */
   writeI16(value: number): void {
-    this.writer.writeI16BE(value);
+    this.writer.writeInt16(value);
   }
   /** Writes a signed 32-bit integer, big-endian. */
   writeI32(value: number): void {
-    this.writer.writeI32BE(value);
+    this.writer.writeInt32(value);
   }
   /** Writes a signed 64-bit integer (as a `bigint`), big-endian. */
   writeI64(value: bigint): void {
-    this.writer.writeI64BE(value);
+    this.writer.writeBigInt64(value);
   }
   /** Writes an IEEE-754 double, big-endian. */
   writeDouble(value: number): void {
-    this.writer.writeF64BE(value);
+    this.writer.writeFloat64(value);
   }
   /** Writes a UTF-8 string with an i32 byte-length prefix. */
   writeString(value: string): void {
@@ -186,14 +186,14 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
   }
   /** Writes a raw byte string with an i32 byte-length prefix. */
   writeBinary(value: Uint8Array): void {
-    this.writer.writeI32BE(value.byteLength);
+    this.writer.writeInt32(value.byteLength);
     this.writer.writeBytes(value);
   }
   #writeStringValue(value: string): void {
-    // Encode first so the i32 length prefix is exact for multi-byte UTF-8.
-    const bytes = new TextEncoder().encode(value);
-    this.writer.writeI32BE(bytes.byteLength);
-    this.writer.writeBytes(bytes);
+    // Encode in place, then patch the i32 prefix with the exact UTF-8 length.
+    const at = this.writer.length;
+    this.writer.writeInt32(0);
+    this.writer.setUint32(at, this.writer.writeUtf8(value));
   }
   // --- reading -------------------------------------------------------------
   /**
@@ -210,7 +210,7 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * buffer is not a Thrift binary message or is misaligned.
    */
   readMessageBegin(): MessageHeader {
-    const size = this.reader.readI32BE();
+    const size = this.reader.readInt32();
     if (size < 0) {
       const version = (size & VERSION_MASK) >>> 0;
       if (version !== VERSION_1) {
@@ -222,7 +222,7 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
       }
       const type = size & TYPE_MASK;
       const name = this.#readStringValue();
-      const seqid = this.reader.readI32BE();
+      const seqid = this.reader.readInt32();
       return {
         name,
         type,
@@ -230,9 +230,9 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
       };
     }
     // Legacy (non-strict): `size` is the name length.
-    const name = this.reader.readString(size);
-    const type = this.reader.readU8();
-    const seqid = this.reader.readI32BE();
+    const name = this.reader.readUtf8(size);
+    const type = this.reader.readUint8();
+    const seqid = this.reader.readInt32();
     return {
       name,
       type,
@@ -269,14 +269,14 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * ```
    */
   readFieldBegin(): FieldHeader {
-    const type = this.reader.readU8();
+    const type = this.reader.readUint8();
     if (type === TType.STOP)
       return {
         name: '',
         type,
         id: 0,
       };
-    const id = this.reader.readI16BE();
+    const id = this.reader.readInt16();
     return {
       name: '',
       type,
@@ -290,9 +290,9 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * entry count the caller should iterate.
    */
   readMapBegin(): MapHeader {
-    const keyType = this.reader.readU8();
-    const valueType = this.reader.readU8();
-    const size = this.reader.readI32BE();
+    const keyType = this.reader.readUint8();
+    const valueType = this.reader.readUint8();
+    const size = this.reader.readInt32();
     return {
       keyType,
       valueType,
@@ -306,8 +306,8 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * caller should iterate.
    */
   readListBegin(): ListHeader {
-    const elemType = this.reader.readU8();
-    const size = this.reader.readI32BE();
+    const elemType = this.reader.readUint8();
+    const size = this.reader.readInt32();
     return {
       elemType,
       size,
@@ -323,27 +323,27 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
   readSetEnd(): void {}
   /** Reads a boolean; any non-zero byte is true. */
   readBool(): boolean {
-    return this.reader.readU8() !== 0;
+    return this.reader.readUint8() !== 0;
   }
   /** Reads a signed 8-bit integer. */
   readByte(): number {
-    return this.reader.readI8();
+    return this.reader.readInt8();
   }
   /** Reads a signed 16-bit integer, big-endian. */
   readI16(): number {
-    return this.reader.readI16BE();
+    return this.reader.readInt16();
   }
   /** Reads a signed 32-bit integer, big-endian. */
   readI32(): number {
-    return this.reader.readI32BE();
+    return this.reader.readInt32();
   }
   /** Reads a signed 64-bit integer as a `bigint`, big-endian. */
   readI64(): bigint {
-    return this.reader.readI64BE();
+    return this.reader.readBigInt64();
   }
   /** Reads an IEEE-754 double, big-endian. */
   readDouble(): number {
-    return this.reader.readF64BE();
+    return this.reader.readFloat64();
   }
   /** Reads an i32-length-prefixed UTF-8 string. */
   readString(): string {
@@ -355,11 +355,11 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
    * buffer is reused.
    */
   readBinary(): Uint8Array {
-    const size = this.reader.readI32BE();
+    const size = this.reader.readInt32();
     return this.reader.readBytes(size).slice();
   }
   #readStringValue(): string {
-    const size = this.reader.readI32BE();
-    return this.reader.readString(size);
+    const size = this.reader.readInt32();
+    return this.reader.readUtf8(size);
   }
 }

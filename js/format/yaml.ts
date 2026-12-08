@@ -53,6 +53,7 @@
  *   - YAML 1.2.2 specification: https://yaml.org/spec/1.2.2/
  *   - YAML core schema: https://yaml.org/spec/1.2.2/#103-core-schema
  */
+import { decodeBase64, encodeBase64 } from 'fino:bytes';
 import { ParseError } from 'fino:parsing/scanner';
 import { decodeUtf8 } from 'internal:encoding';
 // ---------------------------------------------------------------------------
@@ -1213,16 +1214,8 @@ function _estimateSize(value: YamlValue): number {
   return s;
 }
 function _decodeBase64(s: string): Uint8Array {
-  const cleaned = s.replace(/\s/g, '');
-  const raw = atob(cleaned);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
-function _encodeBase64(bytes: Uint8Array): string {
-  let s = '';
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]!);
-  return btoa(s);
+  // !!binary scalars may be folded or indented with any YAML whitespace.
+  return decodeBase64(s.replace(/\s/g, ''));
 }
 // ---------------------------------------------------------------------------
 // Stringifier
@@ -1291,7 +1284,7 @@ class YamlStringifier {
       return String(v);
     }
     if (typeof v === 'string') return this.#str(v);
-    if (v instanceof Uint8Array) return `!!binary ${_encodeBase64(v)}`;
+    if (v instanceof Uint8Array) return `!!binary ${encodeBase64(v)}`;
     if (v instanceof Date) return `!!timestamp ${v.toISOString()}`;
     if (Array.isArray(v)) return this.#seq(v, depth);
     if (v instanceof Map) return this.#mapMap(v, depth);

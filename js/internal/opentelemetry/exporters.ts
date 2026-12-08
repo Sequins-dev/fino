@@ -27,6 +27,7 @@
  *
  * @internal
  */
+import { encodeBase64 } from 'fino:bytes';
 import { brotliAvailable, compress } from 'fino:compress';
 import { parseRetryAfter, retry } from 'fino:retry';
 import { Baggage, Resource, nowUnixNano, requireRecord } from './common.ts';
@@ -309,11 +310,7 @@ function jsonAnyValue(value: unknown): Record<string, unknown> {
   if (typeof value === 'boolean') return { boolValue: value };
   if (typeof value === 'number' && Number.isInteger(value)) return { intValue: String(value) };
   if (typeof value === 'number') return { doubleValue: value };
-  if (value instanceof Uint8Array) {
-    let binary = '';
-    for (let i = 0; i < value.length; i++) binary += String.fromCharCode(value[i]!);
-    return { bytesValue: btoa(binary) };
-  }
+  if (value instanceof Uint8Array) return { bytesValue: encodeBase64(value) };
   if (Array.isArray(value)) return { arrayValue: { values: value.map(jsonAnyValue) } };
   if (value && typeof value === 'object') {
     return {

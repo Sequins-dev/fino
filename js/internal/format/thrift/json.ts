@@ -61,6 +61,7 @@ import {
   type MapHeader,
   type ListHeader,
 } from './protocol.ts';
+import { decodeBase64, encodeBase64 } from 'fino:bytes';
 import { TType, ThriftError } from './types.ts';
 const VERSION = 1;
 const _encoder = new TextEncoder();
@@ -91,54 +92,6 @@ const NAME_TYPE: Record<string, number> = {
   set: TType.SET,
   lst: TType.LIST,
 };
-const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const B64_INV = (() => {
-  const inv = new Int16Array(256).fill(-1);
-  for (let i = 0; i < B64.length; i++) inv[B64.charCodeAt(i)] = i;
-  return inv;
-})();
-function base64Encode(bytes: Uint8Array): string {
-  let out = '';
-  let i = 0;
-  for (; i + 3 <= bytes.byteLength; i += 3) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + B64[(n >> 6) & 63]! + B64[n & 63]!;
-  }
-  const rem = bytes.byteLength - i;
-  if (rem === 1) {
-    const n = bytes[i]! << 16;
-    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]!;
-  } else if (rem === 2) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]! + B64[(n >> 6) & 63]!;
-  }
-  return out;
-}
-function base64Decode(str: string): Uint8Array {
-  const clean = str.replace(/=+$/, '');
-  const out: number[] = [];
-  let i = 0;
-  for (; i + 4 <= clean.length; i += 4) {
-    const n =
-      (B64_INV[clean.charCodeAt(i)]! << 18) |
-      (B64_INV[clean.charCodeAt(i + 1)]! << 12) |
-      (B64_INV[clean.charCodeAt(i + 2)]! << 6) |
-      B64_INV[clean.charCodeAt(i + 3)]!;
-    out.push((n >> 16) & 255, (n >> 8) & 255, n & 255);
-  }
-  const rem = clean.length - i;
-  if (rem === 2) {
-    const n = (B64_INV[clean.charCodeAt(i)]! << 18) | (B64_INV[clean.charCodeAt(i + 1)]! << 12);
-    out.push((n >> 16) & 255);
-  } else if (rem === 3) {
-    const n =
-      (B64_INV[clean.charCodeAt(i)]! << 18) |
-      (B64_INV[clean.charCodeAt(i + 1)]! << 12) |
-      (B64_INV[clean.charCodeAt(i + 2)]! << 6);
-    out.push((n >> 16) & 255, (n >> 8) & 255);
-  }
-  return new Uint8Array(out);
-}
 // --- write/read contexts (comma/colon separators) --------------------------
 class WriteContext {
   write(_emit: (s: string) => void): void {}
@@ -426,7 +379,7 @@ export class JSONProtocol implements Protocol {
   }
   /** Writes raw bytes as an unpadded (no trailing `=`) base64 JSON string. */
   writeBinary(value: Uint8Array): void {
-    this.#writeJSONString(base64Encode(value));
+    this.#writeJSONString(encodeBase64(value, { padding: false }));
   }
   // --- read helpers --------------------------------------------------------
   #fail(detail: string): never {
@@ -709,7 +662,12 @@ export class JSONProtocol implements Protocol {
   }
   /** Reads a base64 JSON string (padded or unpadded) and returns the raw bytes. */
   readBinary(): Uint8Array {
-    return base64Decode(this.#readJSONString());
+    const text = this.#readJSONString();
+    try {
+      return decodeBase64(text);
+    } catch {
+      this.#fail('binary value is not valid base64');
+    }
   }
   /** @internal — used by the reader contexts to consume a separator char. */
   _consumeSeparator(sep: string): void {

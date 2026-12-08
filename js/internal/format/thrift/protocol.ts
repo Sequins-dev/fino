@@ -138,7 +138,7 @@ export interface FieldHeader {
  * const h = r.readMapBegin();
  * const out = new Map<string, number>();
  * for (let i = 0; i < h.size; i++) {
- *   const k = r.readString(); // h.keyType === TType.STRING
+ *   const k = r.readUtf8(); // h.keyType === TType.STRING
  *   const v = r.readI32();     // h.valueType === TType.I32
  *   out.set(k, v);
  * }
@@ -324,7 +324,7 @@ export interface Protocol {
  * class MyProtocol extends ProtocolBase implements Protocol {
  *   writeI32(value: number): void {
  *     // this.writer is present because the instance was built without input
- *     this.writer.writeI32BE(value);
+ *     this.writer.writeInt32(value);
  *   }
  *   // ...remaining Protocol methods
  * }

@@ -1,4 +1,5 @@
 import { describe, it } from 'fino:test/test';
+import { encodeBase64 } from 'fino:bytes';
 import { skill, skillRegistry } from 'fino:ai/skill';
 import { agent } from 'fino:ai/agent';
 import { ModelStreamImpl } from 'internal:ai/shared';
@@ -10,6 +11,8 @@ description: Remote review guidance
 # Remote Review
 
 Check release notes before recommending an upgrade.
+
+Naïve upgrades — café ☕ — skip changelogs.
 `;
 function scriptModel(turns: StreamEvent[][]): Model {
   let idx = 0;
@@ -125,7 +128,7 @@ function endTurn(text: string): StreamEvent[] {
   ];
 }
 function b64(text: string): string {
-  return btoa(text);
+  return encodeBase64(text);
 }
 function fakeSkillsFetch(log: string[] = []): typeof fetch {
   return (async (input: RequestInfo | URL) => {
@@ -448,6 +451,10 @@ describe('SkillRegistry', () => {
     t.ok(
       loaded.instructions.includes('Check release notes'),
       'loaded instructions from remote skill markdown',
+    );
+    t.ok(
+      loaded.instructions.includes('Naïve upgrades — café ☕'),
+      'GitHub base64 content is decoded as UTF-8',
     );
     t.deepEqual(loaded.tools, {}, 'remote skills do not register executable tools');
     t.deepEqual(

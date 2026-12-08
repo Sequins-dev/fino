@@ -56,6 +56,7 @@
  *
  * W3C Web Cryptography API: https://www.w3.org/TR/WebCryptoAPI/
  */
+import { decodeBase64Url, encodeBase64Url } from 'fino:bytes';
 import * as openssl from '../internal/openssl.ts';
 import { DOMException, QuotaExceededError, _registerCryptoKeyCloneHelper } from './encoding.ts';
 import { v4 as _uuidV4 } from 'fino:uuid';
@@ -586,28 +587,6 @@ function _deriveBitsByteLength(length: number | null | undefined): number {
   }
   return length / 8;
 }
-function _base64urlEncode(bytes: Uint8Array): string {
-  let b64 = '';
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]!;
-    const b1 = bytes[i + 1] ?? 0;
-    const b2 = bytes[i + 2] ?? 0;
-    b64 += chars[b0 >> 2]!;
-    b64 += chars[((b0 & 3) << 4) | (b1 >> 4)]!;
-    b64 += i + 1 < bytes.length ? chars[((b1 & 15) << 2) | (b2 >> 6)]! : '=';
-    b64 += i + 2 < bytes.length ? chars[b2 & 63]! : '=';
-  }
-  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-}
-function _base64urlDecode(s: string): Uint8Array {
-  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-  const raw = atob(padded);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
 // ---------------------------------------------------------------------------
 // Minimal DER TLV reader — used by RSA JWK export to parse SPKI / PKCS8 DER.
 // ---------------------------------------------------------------------------
@@ -872,7 +851,7 @@ export interface SubtleCrypto {
    *
    * ```ts no_run
    * const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc'));
-   * const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+   * const hex = encodeHex(digest); // from 'fino:bytes'
    * ```
    */
   digest(algorithm: AlgorithmIdentifier, data: BufferSource): Promise<ArrayBuffer>;
@@ -1498,14 +1477,14 @@ const subtle: SubtleCrypto = {
           throw _webCryptoError('DataError', 'importKey: OKP JWK crv must be "Ed25519"');
         if (typeof jwk.x !== 'string')
           throw _webCryptoError('DataError', 'importKey: Ed25519 JWK requires "x" field');
-        const x = _base64urlDecode(jwk.x);
+        const x = decodeBase64Url(jwk.x);
         if (x.byteLength !== 32)
           throw _webCryptoError('DataError', 'importKey: Ed25519 JWK x must be 32 bytes');
         let pkey: object;
         try {
           pkey =
             typeof jwk.d === 'string'
-              ? openssl.evpPkeyImportRawPrivateEd25519(_base64urlDecode(jwk.d))
+              ? openssl.evpPkeyImportRawPrivateEd25519(decodeBase64Url(jwk.d))
               : openssl.evpPkeyImportRawPublicEd25519(x);
         } catch (err) {
           throw _webCryptoError(
@@ -1530,9 +1509,9 @@ const subtle: SubtleCrypto = {
           ).namedCurve ??
           'P-256';
         const coordSize = openssl.ecdsaCoordSize(crv);
-        const x = _base64urlDecode(jwk.x);
-        const y = _base64urlDecode(jwk.y);
-        const d = jwk.d !== undefined ? _base64urlDecode(jwk.d) : undefined;
+        const x = decodeBase64Url(jwk.x);
+        const y = decodeBase64Url(jwk.y);
+        const d = jwk.d !== undefined ? decodeBase64Url(jwk.d) : undefined;
         // Pad coordinates to coordSize if shorter (e.g. leading zeros stripped in JWK).
         const padTo = (arr: Uint8Array): Uint8Array => {
           if (arr.length === coordSize) return arr;
@@ -1574,16 +1553,16 @@ const subtle: SubtleCrypto = {
         }
         const isPrivate = typeof jwk.d === 'string';
         const components: Parameters<typeof openssl.rsaImportComponents>[0] = {
-          n: _base64urlDecode(jwk.n),
-          e: _base64urlDecode(jwk.e),
+          n: decodeBase64Url(jwk.n),
+          e: decodeBase64Url(jwk.e),
         };
         if (isPrivate) {
-          components.d = _base64urlDecode(jwk.d!);
-          if (jwk.p) components.p = _base64urlDecode(jwk.p);
-          if (jwk.q) components.q = _base64urlDecode(jwk.q);
-          if (jwk.dp) components.dp = _base64urlDecode(jwk.dp);
-          if (jwk.dq) components.dq = _base64urlDecode(jwk.dq);
-          if (jwk.qi) components.qi = _base64urlDecode(jwk.qi);
+          components.d = decodeBase64Url(jwk.d!);
+          if (jwk.p) components.p = decodeBase64Url(jwk.p);
+          if (jwk.q) components.q = decodeBase64Url(jwk.q);
+          if (jwk.dp) components.dp = decodeBase64Url(jwk.dp);
+          if (jwk.dq) components.dq = decodeBase64Url(jwk.dq);
+          if (jwk.qi) components.qi = decodeBase64Url(jwk.qi);
         }
         let pkey: object;
         try {
@@ -1626,7 +1605,7 @@ const subtle: SubtleCrypto = {
         );
       if (typeof jwk.k !== 'string')
         throw _webCryptoError('DataError', 'importKey: JWK missing "k" field');
-      const bytes = _base64urlDecode(jwk.k);
+      const bytes = decodeBase64Url(jwk.k);
       const expectedAlg = _symmetricJwkAlg(alg.name, bytes.byteLength, alg.hash);
       if (jwk.alg !== undefined && jwk.alg !== expectedAlg) {
         throw _webCryptoError(
@@ -1884,12 +1863,12 @@ const subtle: SubtleCrypto = {
         const jwk: Record<string, unknown> = {
           kty: 'OKP',
           crv: 'Ed25519',
-          x: _base64urlEncode(x),
+          x: encodeBase64Url(x),
           key_ops: [...key.usages],
           ext: key.extractable,
         };
         if (key.type === 'private') {
-          jwk['d'] = _base64urlEncode(openssl.evpPkeyExportRawPrivateEd25519(_pkeyPtr(key)));
+          jwk['d'] = encodeBase64Url(openssl.evpPkeyExportRawPrivateEd25519(_pkeyPtr(key)));
         }
         return jwk as unknown as ArrayBuffer;
       }
@@ -1902,8 +1881,8 @@ const subtle: SubtleCrypto = {
           return {
             kty: 'RSA',
             alg: jwkAlg,
-            n: _base64urlEncode(n),
-            e: _base64urlEncode(e),
+            n: encodeBase64Url(n),
+            e: encodeBase64Url(e),
             key_ops: [...key.usages],
             ext: key.extractable,
           } as unknown as ArrayBuffer;
@@ -1914,14 +1893,14 @@ const subtle: SubtleCrypto = {
         return {
           kty: 'RSA',
           alg: jwkAlg,
-          n: _base64urlEncode(n),
-          e: _base64urlEncode(e),
-          d: _base64urlEncode(d),
-          p: _base64urlEncode(p),
-          q: _base64urlEncode(q),
-          dp: _base64urlEncode(dp),
-          dq: _base64urlEncode(dq),
-          qi: _base64urlEncode(qi),
+          n: encodeBase64Url(n),
+          e: encodeBase64Url(e),
+          d: encodeBase64Url(d),
+          p: encodeBase64Url(p),
+          q: encodeBase64Url(q),
+          dp: encodeBase64Url(dp),
+          dq: encodeBase64Url(dq),
+          qi: encodeBase64Url(qi),
           key_ops: [...key.usages],
           ext: key.extractable,
         } as unknown as ArrayBuffer;
@@ -1938,14 +1917,14 @@ const subtle: SubtleCrypto = {
         const jwk: Record<string, unknown> = {
           kty: 'EC',
           crv: crvMap[namedCurve] ?? namedCurve,
-          x: _base64urlEncode(x),
-          y: _base64urlEncode(y),
+          x: encodeBase64Url(x),
+          y: encodeBase64Url(y),
           key_ops: [...key.usages],
           ext: key.extractable,
         };
         if (key.type === 'private') {
           const d = openssl.ecPrivateKeyD(_pkeyPtr(key), openssl.ecdsaCoordSize(namedCurve));
-          jwk['d'] = _base64urlEncode(d);
+          jwk['d'] = encodeBase64Url(d);
         }
         return jwk as unknown as ArrayBuffer;
       }
@@ -1977,7 +1956,7 @@ const subtle: SubtleCrypto = {
       }
       return {
         kty: 'oct',
-        k: _base64urlEncode(keyBytes),
+        k: encodeBase64Url(keyBytes),
         alg: jwkAlg,
         key_ops: [...key.usages],
         ext: key.extractable,

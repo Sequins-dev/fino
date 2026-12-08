@@ -24,6 +24,7 @@
  *
  * @internal
  */
+import { fnv1a32Text } from 'fino:bytes/checksum';
 import type { Device } from 'internal:tensor/backend';
 import { formatDevice, sameDevice } from 'internal:tensor/backend';
 import { arange, backendFor, fullLike, linspace, tensor, zerosLike } from 'internal:tensor/create';
@@ -687,8 +688,7 @@ function makeInput(name: string, i: number, spec: InputSpec, device: Device): Te
 
 /** A reproducible generator of floats in [0, 1), seeded from `key` (FNV-1a, then mulberry32). */
 function random(key: string): () => number {
-  let state = 0x811c9dc5;
-  for (let i = 0; i < key.length; i++) state = Math.imul(state ^ key.charCodeAt(i), 0x01000193);
+  let state = fnv1a32Text(key) | 0;
   return () => {
     state = (state + 0x6d2b79f5) | 0;
     let t = state;

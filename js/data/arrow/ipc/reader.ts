@@ -32,7 +32,7 @@
  *
  * @internal
  */
-import { collectBytes } from 'internal:bytes';
+import { collectBytes } from 'fino:bytes';
 import { decompress as decompressBytes } from 'fino:compress';
 import { ArrowError, ArrowParseError, parseError } from '../errors.ts';
 import { Field, Schema } from '../schema.ts';

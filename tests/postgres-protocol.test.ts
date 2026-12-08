@@ -61,6 +61,17 @@ describe('Postgres protocol messages', () => {
       '7000000019633d626977732c723d66796b6f2c703d70726f6f66',
     );
   });
+  it('rejects truncated backend frames instead of reading past them', (t) => {
+    // DataRow claiming one 4-byte column but carrying only one byte.
+    t.throws(
+      () => decodeBackendMessage(new Uint8Array([0x44, 0, 0, 0, 11, 0, 1, 0, 0, 0, 4, 0x31])),
+      /postgres protocol: unexpected end of input/,
+    );
+    t.throws(
+      () => decodeBackendMessage(new Uint8Array([0x43, 0, 0, 0, 6, 0x53, 0x45])),
+      /postgres protocol: unterminated string/,
+    );
+  });
   it('decodes row descriptions, data rows, command completion, ready state, and notifications', (t) => {
     const rowDescription = new Uint8Array([
       0x54, 0, 0, 0, 26, 0, 1, 0x6e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff,

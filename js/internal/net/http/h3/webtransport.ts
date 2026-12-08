@@ -50,6 +50,7 @@
  *
  * @internal
  */
+import { ByteReader, ByteWriter } from 'fino:bytes/cursor';
 /**
  * Directionality of a WebTransport data stream.
  *
@@ -177,31 +178,9 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
 export function encodeQuicVarint(input: bigint | number): Uint8Array {
   const value = toBigInt(input);
   assertQuicVarint(value);
-  if (value < 64n) return new Uint8Array([Number(value)]);
-  if (value < 16384n) {
-    const out = new Uint8Array(2);
-    out[0] = 64 | Number(value >> 8n);
-    out[1] = Number(value & 255n);
-    return out;
-  }
-  if (value < 1073741824n) {
-    const out = new Uint8Array(4);
-    out[0] = 128 | Number(value >> 24n);
-    out[1] = Number((value >> 16n) & 255n);
-    out[2] = Number((value >> 8n) & 255n);
-    out[3] = Number(value & 255n);
-    return out;
-  }
-  const out = new Uint8Array(8);
-  out[0] = 192 | Number(value >> 56n);
-  out[1] = Number((value >> 48n) & 255n);
-  out[2] = Number((value >> 40n) & 255n);
-  out[3] = Number((value >> 32n) & 255n);
-  out[4] = Number((value >> 24n) & 255n);
-  out[5] = Number((value >> 16n) & 255n);
-  out[6] = Number((value >> 8n) & 255n);
-  out[7] = Number(value & 255n);
-  return out;
+  const writer = new ByteWriter(8);
+  writer.writeQuicVarint(value);
+  return writer.bytes();
 }
 /**
  * Decode a QUIC variable-length integer starting at `offset`.
@@ -236,16 +215,14 @@ export function decodeQuicVarint(
   if (!Number.isInteger(offset) || offset < 0 || offset >= bytes.byteLength) {
     throw new RangeError('QUIC varint offset is out of bounds');
   }
-  const first = bytes[offset]!;
-  const tag = first >> 6;
-  const length = 1 << tag;
-  if (offset + length > bytes.byteLength) throw new RangeError('QUIC varint is truncated');
-  let value = BigInt(first & 63);
-  for (let i = 1; i < length; i++) value = (value << 8n) | BigInt(bytes[offset + i]!);
-  return {
-    value,
-    nextOffset: offset + length,
-  };
+  const reader = new ByteReader(bytes, offset);
+  let value: bigint;
+  try {
+    value = reader.readBigQuicVarint();
+  } catch {
+    throw new RangeError('QUIC varint is truncated');
+  }
+  return { value, nextOffset: reader.position };
 }
 /**
  * Encode a SETTINGS frame payload as a flat sequence of identifier/value varints.

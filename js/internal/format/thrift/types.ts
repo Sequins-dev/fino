@@ -143,7 +143,7 @@ export const CType = {
  *
  * // Compact list header: element count and element type share a byte.
  * const elemNibble = ttypeToCompact(TType.STRING); // CType.BINARY
- * writer.writeU8(count << 4 | elemNibble);
+ * writer.writeUint8(count << 4 | elemNibble);
  * ```
  *
  * @internal

@@ -38,7 +38,8 @@
  *
  * @internal
  */
-import { atob, btoa, TextEncoder } from '../../globals/encoding.ts';
+import { compareBytes, concatBytes, decodeBase64, encodeBase64Url } from 'fino:bytes';
+import { TextEncoder } from '../../globals/encoding.ts';
 type RrsetRecord = {
   name: string;
   type: number;
@@ -133,17 +134,11 @@ const QTYPE_DNSKEY = 48;
 const QTYPE_NSEC3 = 50;
 const MAX_NSEC3_ITERATIONS = 150;
 const BASE32HEX = '0123456789ABCDEFGHIJKLMNOPQRSTUV';
-function base64Decode(value: string): Uint8Array {
-  const raw = atob(value);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
 function dnskeyRdata(flags: number, algorithm: number, publicKeyBase64: string): Uint8Array {
   return concatBytes([
     writeU16(flags),
     new Uint8Array([3, algorithm]),
-    base64Decode(publicKeyBase64),
+    decodeBase64(publicKeyBase64),
   ]);
 }
 /**
@@ -186,17 +181,6 @@ export const ROOT_TRUST_ANCHORS: DnskeyInput[] = [
   },
 ];
 const textEncoder = new TextEncoder();
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const part of parts) total += part.byteLength;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
-}
 function writeU16(value: number): Uint8Array {
   const out = new Uint8Array(2);
   new DataView(out.buffer).setUint16(0, value, false);
@@ -206,19 +190,6 @@ function writeU32(value: number): Uint8Array {
   const out = new Uint8Array(4);
   new DataView(out.buffer).setUint32(0, value >>> 0, false);
   return out;
-}
-function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  const len = Math.min(a.byteLength, b.byteLength);
-  for (let i = 0; i < len; i++) {
-    const diff = a[i]! - b[i]!;
-    if (diff !== 0) return diff;
-  }
-  return a.byteLength - b.byteLength;
-}
-function base64urlEncode(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 function dnssecError(message: string): Error & {
   code: string;
@@ -505,8 +476,8 @@ async function importDnskey(dnskeyRdata: Uint8Array): Promise<{
       'jwk',
       {
         kty: 'RSA',
-        n: base64urlEncode(modulus),
-        e: base64urlEncode(exponent),
+        n: encodeBase64Url(modulus),
+        e: encodeBase64Url(exponent),
         ext: true,
         key_ops: ['verify'],
       } as unknown as BufferSource,
@@ -533,8 +504,8 @@ async function importDnskey(dnskeyRdata: Uint8Array): Promise<{
       {
         kty: 'EC',
         crv: namedCurve,
-        x: base64urlEncode(dnskey.publicKey.slice(0, curveBytes)),
-        y: base64urlEncode(dnskey.publicKey.slice(curveBytes)),
+        x: encodeBase64Url(dnskey.publicKey.slice(0, curveBytes)),
+        y: encodeBase64Url(dnskey.publicKey.slice(curveBytes)),
         ext: true,
         key_ops: ['verify'],
       } as unknown as BufferSource,

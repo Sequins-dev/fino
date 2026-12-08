@@ -130,9 +130,9 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
    * version and message type, the sequence id as a varint, then the method name.
    */
   writeMessageBegin(name: string, type: number, seqid: number): void {
-    this.writer.writeU8(PROTOCOL_ID);
-    this.writer.writeU8((VERSION & VERSION_MASK) | ((type << TYPE_SHIFT) & 224));
-    this.writer.writeVarint(seqid >>> 0);
+    this.writer.writeUint8(PROTOCOL_ID);
+    this.writer.writeUint8((VERSION & VERSION_MASK) | ((type << TYPE_SHIFT) & 224));
+    this.writer.writeVarUint(seqid >>> 0);
     this.#writeStringValue(name);
   }
   /** No-op; the compact message body carries no trailing envelope bytes. */
@@ -169,15 +169,15 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
   writeFieldEnd(): void {}
   /** Writes the STOP byte that terminates a struct's field list. */
   writeFieldStop(): void {
-    this.writer.writeU8(CType.STOP);
+    this.writer.writeUint8(CType.STOP);
   }
   #writeFieldHeader(id: number, compactType: number): void {
     const delta = id - this.#lastFieldId;
     if (delta > 0 && delta <= 15) {
-      this.writer.writeU8((delta << 4) | compactType);
+      this.writer.writeUint8((delta << 4) | compactType);
     } else {
-      this.writer.writeU8(compactType);
-      this.writer.writeZigzag32(id);
+      this.writer.writeUint8(compactType);
+      this.writer.writeZigZag32(id);
     }
     this.#lastFieldId = id;
   }
@@ -188,11 +188,11 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
    */
   writeMapBegin(keyType: number, valueType: number, size: number): void {
     if (size === 0) {
-      this.writer.writeU8(0);
+      this.writer.writeUint8(0);
       return;
     }
-    this.writer.writeVarint(size);
-    this.writer.writeU8((ttypeToCompact(keyType) << 4) | ttypeToCompact(valueType));
+    this.writer.writeVarUint(size);
+    this.writer.writeUint8((ttypeToCompact(keyType) << 4) | ttypeToCompact(valueType));
   }
   /** No-op; the map body ends after `size` key/value pairs. */
   writeMapEnd(): void {}
@@ -204,10 +204,10 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
   writeListBegin(elemType: number, size: number): void {
     const ct = ttypeToCompact(elemType);
     if (size <= 14) {
-      this.writer.writeU8((size << 4) | ct);
+      this.writer.writeUint8((size << 4) | ct);
     } else {
-      this.writer.writeU8(240 | ct);
-      this.writer.writeVarint(size);
+      this.writer.writeUint8(240 | ct);
+      this.writer.writeVarUint(size);
     }
   }
   /** No-op; the list body ends after `size` elements. */
@@ -229,28 +229,28 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
       this.#writeFieldHeader(this.#pendingBoolId, value ? CType.BOOLEAN_TRUE : CType.BOOLEAN_FALSE);
       this.#pendingBoolId = null;
     } else {
-      this.writer.writeU8(value ? CType.BOOLEAN_TRUE : CType.BOOLEAN_FALSE);
+      this.writer.writeUint8(value ? CType.BOOLEAN_TRUE : CType.BOOLEAN_FALSE);
     }
   }
   /** Writes a single raw byte value. */
   writeByte(value: number): void {
-    this.writer.writeU8(value);
+    this.writer.writeUint8(value);
   }
   /** Writes a 16-bit integer as a zig-zag varint. */
   writeI16(value: number): void {
-    this.writer.writeZigzag32(value);
+    this.writer.writeZigZag32(value);
   }
   /** Writes a 32-bit integer as a zig-zag varint. */
   writeI32(value: number): void {
-    this.writer.writeZigzag32(value);
+    this.writer.writeZigZag32(value);
   }
   /** Writes a 64-bit integer as a zig-zag varint. */
   writeI64(value: bigint): void {
-    this.writer.writeZigzag64(value);
+    this.writer.writeBigZigZag(value);
   }
   /** Writes a double as eight little-endian bytes. */
   writeDouble(value: number): void {
-    this.writer.writeF64LE(value);
+    this.writer.writeFloat64(value, true);
   }
   /** Writes a UTF-8 string prefixed with its varint byte length. */
   writeString(value: string): void {
@@ -258,12 +258,12 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
   }
   /** Writes a raw byte buffer prefixed with its varint byte length. */
   writeBinary(value: Uint8Array): void {
-    this.writer.writeVarint(value.byteLength);
+    this.writer.writeVarUint(value.byteLength);
     this.writer.writeBytes(value);
   }
   #writeStringValue(value: string): void {
     const bytes = _encoder.encode(value);
-    this.writer.writeVarint(bytes.byteLength);
+    this.writer.writeVarUint(bytes.byteLength);
     this.writer.writeBytes(bytes);
   }
   // --- reading -------------------------------------------------------------
@@ -273,7 +273,7 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
    * the version field is not the supported version.
    */
   readMessageBegin(): MessageHeader {
-    const protocolId = this.reader.readU8();
+    const protocolId = this.reader.readUint8();
     if (protocolId !== PROTOCOL_ID) {
       _fail(
         this.#source!,
@@ -281,13 +281,13 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
         `bad compact protocol id 0x${protocolId.toString(16)}`,
       );
     }
-    const versionAndType = this.reader.readU8();
+    const versionAndType = this.reader.readUint8();
     const version = versionAndType & VERSION_MASK;
     if (version !== VERSION) {
       _fail(this.#source!, this.reader.position, `unsupported compact protocol version ${version}`);
     }
     const type = (versionAndType >> TYPE_SHIFT) & TYPE_BITS;
-    const seqid = this.reader.readVarint32() | 0;
+    const seqid = this.reader.readVarUint32() | 0;
     const name = this.#readStringValue();
     return {
       name,
@@ -319,7 +319,7 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
    * `readBool`. The `name` is always empty — it is not on the wire.
    */
   readFieldBegin(): FieldHeader {
-    const byte = this.reader.readU8();
+    const byte = this.reader.readUint8();
     const nibble = byte & 15;
     if (nibble === CType.STOP)
       return {
@@ -330,7 +330,7 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
     const modifier = (byte & 240) >> 4;
     let id: number;
     if (modifier === 0) {
-      id = this.reader.readZigzag32();
+      id = this.reader.readZigZag32();
     } else {
       id = this.#lastFieldIdRead + modifier;
     }
@@ -357,14 +357,14 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
    * type byte consumed, matching how `writeMapBegin` collapses empty maps.
    */
   readMapBegin(): MapHeader {
-    const size = this.reader.readVarint32();
+    const size = this.reader.readVarUint32();
     if (size === 0)
       return {
         keyType: TType.STOP,
         valueType: TType.STOP,
         size: 0,
       };
-    const kv = this.reader.readU8();
+    const kv = this.reader.readUint8();
     return {
       keyType: compactToTtype((kv >> 4) & 15),
       valueType: compactToTtype(kv & 15),
@@ -378,9 +378,9 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
    * short-size sentinel is expanded by reading a trailing varint size.
    */
   readListBegin(): ListHeader {
-    const sizeAndType = this.reader.readU8();
+    const sizeAndType = this.reader.readUint8();
     let size = (sizeAndType >> 4) & 15;
-    if (size === 15) size = this.reader.readVarint32();
+    if (size === 15) size = this.reader.readVarUint32();
     return {
       elemType: compactToTtype(sizeAndType & 15),
       size,
@@ -405,27 +405,27 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
       this.#pendingBoolValue = null;
       return v;
     }
-    return this.reader.readU8() === CType.BOOLEAN_TRUE;
+    return this.reader.readUint8() === CType.BOOLEAN_TRUE;
   }
   /** Reads a single signed byte. */
   readByte(): number {
-    return this.reader.readI8();
+    return this.reader.readInt8();
   }
   /** Reads a zig-zag varint as a 16-bit integer. */
   readI16(): number {
-    return this.reader.readZigzag32();
+    return this.reader.readZigZag32();
   }
   /** Reads a zig-zag varint as a 32-bit integer. */
   readI32(): number {
-    return this.reader.readZigzag32();
+    return this.reader.readZigZag32();
   }
   /** Reads a zig-zag varint as a 64-bit integer. */
   readI64(): bigint {
-    return this.reader.readZigzag64();
+    return this.reader.readBigZigZag();
   }
   /** Reads eight little-endian bytes as a double. */
   readDouble(): number {
-    return this.reader.readF64LE();
+    return this.reader.readFloat64(true);
   }
   /** Reads a varint-length-prefixed UTF-8 string. */
   readString(): string {
@@ -436,11 +436,11 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
    * safe to retain after the reader advances.
    */
   readBinary(): Uint8Array {
-    const size = this.reader.readVarint32();
+    const size = this.reader.readVarUint32();
     return this.reader.readBytes(size).slice();
   }
   #readStringValue(): string {
-    const size = this.reader.readVarint32();
-    return this.reader.readString(size);
+    const size = this.reader.readVarUint32();
+    return this.reader.readUtf8(size);
   }
 }

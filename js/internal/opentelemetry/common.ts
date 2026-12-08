@@ -33,6 +33,7 @@
  *
  * @internal
  */
+import { encodeHex } from 'fino:bytes';
 import { Context } from '../../context/index.ts';
 import { topic } from '../../context/topic.ts';
 export { topic } from '../../context/topic.ts';
@@ -2935,10 +2936,7 @@ export function nowUnixNano(): number {
  * ```
  */
 export function randomHex(length: number): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(Math.ceil(length / 2)));
-  let out = '';
-  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
-  return out.slice(0, length);
+  return encodeHex(crypto.getRandomValues(new Uint8Array(Math.ceil(length / 2)))).slice(0, length);
 }
 /**
  * Percent-encodes a value for safe use as a single colon-delimited topic segment.

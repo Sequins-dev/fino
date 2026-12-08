@@ -39,7 +39,7 @@
  * }
  * ```
  */
-import { collectBytes } from 'internal:bytes';
+import { collectBytes } from 'fino:bytes';
 import { parseStream, type CsvParseOptions } from 'fino:format/csv';
 import { RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
 import { readParquet } from 'fino:data/parquet';

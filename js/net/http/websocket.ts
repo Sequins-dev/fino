@@ -104,7 +104,8 @@
  * - WebSocket Compression Extensions: https://www.rfc-editor.org/rfc/rfc7692
  */
 import { SerialExecutor } from 'internal:serial-executor';
-import { DOMException, btoa } from '../../globals/encoding.ts';
+import { DOMException } from '../../globals/encoding.ts';
+import { encodeBase64 } from 'fino:bytes';
 import { encodeUtf8 } from 'internal:encoding';
 import { digest } from '../../internal/openssl.ts';
 import { Headers, _headerTokenList, _parseHeaders, _parseResponseLine } from './index.ts';
@@ -587,18 +588,13 @@ function _encodeFrame(
 function _handshakeKey(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
-  let binary = '';
-  for (let i = 0; i < 16; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary);
+  return encodeBase64(bytes);
 }
 /**
  *  Compute the Sec-WebSocket-Accept header value for a given Sec-WebSocket-Key. */
 function _acceptHash(key: string): string {
   const combined = encodeUtf8(key + WS_GUID);
-  const hash = digest('sha-1', combined);
-  let binary = '';
-  for (let i = 0; i < hash.byteLength; i++) binary += String.fromCharCode(hash[i]!);
-  return btoa(binary);
+  return encodeBase64(digest('sha-1', combined));
 }
 function _hasPerMessageDeflateOffer(header: string | null): boolean {
   if (!header) return false;

@@ -2,7 +2,9 @@
  * Byte, base64url, digest, and timing-safe comparison helpers for security APIs.
  *
  * These helpers are shared by public `fino:security` modules for JWT, HMAC, and
- * related encoding tasks. They are implementation support only and should not
+ * related encoding tasks. Encoding and comparison delegate to `fino:bytes`;
+ * this module adds the security-specific policies: strict canonical base64url
+ * with a stable error message, JSON segments, digests, and key normalization. They are implementation support only and should not
  * be emitted as their own generated documentation page.
  *
  * ## Example
@@ -18,7 +20,13 @@
  *
  * @internal
  */
-import { asByteView, timingSafeEqualBytes } from 'internal:bytes';
+import {
+  type BytesLike,
+  decodeBase64Url,
+  encodeBase64Url,
+  timingSafeEqualBytes,
+  toBytes as bytesOf,
+} from 'fino:bytes';
 import { digest } from '../openssl.ts';
 /**
  * Byte-oriented inputs accepted by security encoding helpers.
@@ -33,8 +41,7 @@ import { digest } from '../openssl.ts';
  *
  * @internal
  */
-export type BufferLike = string | Uint8Array | ArrayBuffer | ArrayBufferView;
-const textEncoder = new TextEncoder();
+export type BufferLike = BytesLike;
 const textDecoder = new TextDecoder();
 /**
  * Convert a string or binary view to bytes.
@@ -51,9 +58,10 @@ const textDecoder = new TextDecoder();
  * @internal
  */
 export function toBytes(value: BufferLike): Uint8Array {
-  if (typeof value === 'string') return textEncoder.encode(value);
-  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return asByteView(value);
-  throw new TypeError('Expected string, ArrayBuffer, or ArrayBufferView');
+  if (typeof value !== 'string' && !(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value)) {
+    throw new TypeError('Expected string, ArrayBuffer, or ArrayBufferView');
+  }
+  return bytesOf(value);
 }
 /**
  * Decode UTF-8 bytes with the platform `TextDecoder`.
@@ -71,18 +79,6 @@ export function toBytes(value: BufferLike): Uint8Array {
 export function utf8(bytes: Uint8Array): string {
   return textDecoder.decode(bytes);
 }
-function bytesToBinary(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 32768) {
-    out += String.fromCharCode(...bytes.subarray(i, i + 32768));
-  }
-  return out;
-}
-function binaryToBytes(binary: string): Uint8Array {
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
 /**
  * Encode bytes as unpadded base64url.
  *
@@ -97,10 +93,7 @@ function binaryToBytes(binary: string): Uint8Array {
  * @internal
  */
 export function base64urlEncode(data: BufferLike): string {
-  return btoa(bytesToBinary(toBytes(data)))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+  return encodeBase64Url(toBytes(data));
 }
 /**
  * Decode canonical unpadded base64url into bytes.
@@ -116,18 +109,11 @@ export function base64urlEncode(data: BufferLike): string {
  * @internal
  */
 export function base64urlDecode(value: string): Uint8Array {
-  if (!/^[A-Za-z0-9_-]*$/.test(value)) throw new Error('Invalid base64url string');
-  if (value.length % 4 === 1) throw new Error('Invalid base64url string');
-  const padded =
-    value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (value.length % 4)) % 4);
-  let decoded: Uint8Array;
   try {
-    decoded = binaryToBytes(atob(padded));
+    return decodeBase64Url(value, { strict: true });
   } catch {
     throw new Error('Invalid base64url string');
   }
-  if (base64urlEncode(decoded) !== value) throw new Error('Invalid base64url string');
-  return decoded;
 }
 /**
  * JSON-stringify a value and encode it as unpadded base64url.

@@ -10,6 +10,7 @@
  *
  * @internal
  */
+import { decodeBase64, encodeBase64 } from 'fino:bytes';
 import { EnvelopeKind, type EnvelopeKindValue } from 'internal:realm/envelope';
 import { deserialize } from 'internal:serializer';
 import type {
@@ -140,25 +141,21 @@ function errorText(value: unknown): string {
   return String(value);
 }
 
-function toBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
 function isCanonicalBase64(text: string): boolean {
-  return (
-    text.length % 4 === 0 &&
-    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)
-  );
+  try {
+    decodeBase64(text, { strict: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function fromBase64(text: string): Uint8Array {
-  if (!isCanonicalBase64(text)) {
+  try {
+    return decodeBase64(text, { strict: true });
+  } catch {
     throw invalidCassette('frame parts must contain canonical base64');
   }
-  const binary = atob(text);
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
 function invalidCassette(reason: string): TypeError {
@@ -451,7 +448,7 @@ export class SimJournal {
         direction: frame.direction,
         kind: frame.kind,
         correlation: frame.correlation,
-        parts: frame.parts.map(toBase64),
+        parts: frame.parts.map((part) => encodeBase64(part)),
       })),
     };
   }

@@ -28,6 +28,7 @@
  *
  * @internal
  */
+import { encodeHex } from 'fino:bytes';
 import { dlopen, FfiCallback, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, loadFirst, type LibraryCandidate } from 'internal:ffi/library';
 import { randomOverride } from 'internal:runtime/random';
@@ -1208,9 +1209,7 @@ export class IncrementalDigest {
 }
 
 function _toHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
-  return out;
+  return encodeHex(bytes);
 }
 
 // ---------------------------------------------------------------------------

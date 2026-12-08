@@ -39,6 +39,7 @@
  *
  * @internal
  */
+import { encodeBase64, encodeHex } from 'fino:bytes';
 import { DiskFileSystem } from 'fino:file';
 import { extractArchive } from 'fino:archive';
 import { cwd, env } from 'fino:process';
@@ -125,18 +126,7 @@ function strongestSupportedSri(tokens: SriToken[]): SriToken | null {
   return strongest;
 }
 function base64Digest(alg: string, bytes: Uint8Array): string {
-  const actual = openssl.digest(alg, bytes);
-  let actualB64 = '';
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  for (let i = 0; i < actual.length; i += 3) {
-    const b0 = actual[i]!;
-    const b1 = actual[i + 1] ?? 0;
-    const b2 = actual[i + 2] ?? 0;
-    actualB64 += chars[b0 >> 2]! + chars[((b0 & 3) << 4) | (b1 >> 4)]!;
-    actualB64 += i + 1 < actual.length ? chars[((b1 & 15) << 2) | (b2 >> 6)]! : '=';
-    actualB64 += i + 2 < actual.length ? chars[b2 & 63]! : '=';
-  }
-  return actualB64;
+  return encodeBase64(openssl.digest(alg, bytes));
 }
 /**
  * Verify downloaded tarball bytes against a package's npm integrity metadata.
@@ -202,10 +192,7 @@ export function verifyTarballIntegrity(
     }
   }
   if (shasum) {
-    const actual = openssl.digest('sha-1', bytes);
-    const actualHex = Array.from(actual)
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
+    const actualHex = encodeHex(openssl.digest('sha-1', bytes));
     if (actualHex !== shasum.toLowerCase()) {
       throw new Error(`Integrity check failed for ${packageId}: SHA-1 shasum mismatch`);
     }

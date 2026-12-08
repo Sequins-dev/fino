@@ -1,4 +1,5 @@
 import { describe, it } from 'fino:test/test';
+import { decodeBase64 } from 'fino:bytes';
 import { SmtpClient, dkimSign, renderMessage, send } from 'fino:email';
 
 describe('fino:email', () => {
@@ -81,6 +82,35 @@ describe('fino:email', () => {
     const transcript = writes.join('');
     t.ok(transcript.includes('..leading dot'), 'DATA body is dot-stuffed');
     t.ok(transcript.includes('\r\n.\r\n'), 'DATA is terminated');
+  });
+
+  it('encodes non-Latin-1 AUTH PLAIN credentials as UTF-8', async (t) => {
+    const writes: string[] = [];
+    const client = new SmtpClient({
+      reader: [
+        '220 mx.example.test ESMTP\r\n',
+        '250-mx.example.test\r\n250 AUTH PLAIN\r\n',
+        '235 ok\r\n',
+        '250 sender ok\r\n',
+        '250 recipient ok\r\n',
+        '354 go\r\n',
+        '250 queued\r\n',
+        '221 bye\r\n',
+      ],
+      writer: {
+        write: (chunk: string) => {
+          writes.push(chunk);
+        },
+      },
+    });
+    await client.send(
+      { from: 'a@example.test', to: 'b@example.test', subject: 'SMTP', text: 'hi' },
+      { username: 'jörg', password: 'пароль' },
+    );
+    const auth = writes.find((line) => line.startsWith('AUTH PLAIN '));
+    t.ok(auth !== undefined, 'AUTH PLAIN was sent');
+    const decoded = new TextDecoder().decode(decodeBase64(auth!.slice(11).trim()));
+    t.equal(decoded, '\0jörg\0пароль');
   });
 
   it('creates DKIM signatures', async (t) => {

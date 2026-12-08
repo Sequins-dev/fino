@@ -33,7 +33,7 @@
  * console.log(await sandbox.call('/srv/input/prompt.txt'));
  * ```
  */
-import { collectBytes } from 'internal:bytes';
+import { collectBytes } from 'fino:bytes';
 import { topic } from 'fino:context/topic';
 import { DiskFileSystem } from 'fino:file';
 import { FilesystemGrant } from 'internal:ai/filesystem-grant';

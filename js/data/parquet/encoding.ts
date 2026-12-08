@@ -33,7 +33,7 @@
  *
  * @internal
  */
-import { ByteReader } from 'internal:format/thrift';
+import { ByteReader } from 'fino:bytes/cursor';
 import { PType, ParquetError } from './types.ts';
 import { decodeRleHybrid } from './levels.ts';
 /**
@@ -227,6 +227,6 @@ function toBytes(value: unknown): Uint8Array {
 export function decodeDictionaryIndices(bytes: Uint8Array, count: number): number[] {
   if (bytes.byteLength === 0) return count === 0 ? [] : new Array(count).fill(0);
   const r = new ByteReader(bytes);
-  const bitWidth = r.readU8();
+  const bitWidth = r.readUint8();
   return decodeRleHybrid(r, bitWidth, count);
 }

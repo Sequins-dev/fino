@@ -41,7 +41,7 @@ import {
 import type { DType } from 'internal:tensor/dtype';
 import { groupRegions, type Region } from 'internal:tensor/fusion';
 import { broadcastStrides, formatShape } from 'internal:tensor/shape';
-import { Fnv64 } from 'internal:hash/fnv64';
+import { Fnv1a64 } from 'fino:bytes/checksum';
 import { canonicalText } from 'internal:value/canonical';
 
 /** An operand: another node, or a weak scalar. */
@@ -259,20 +259,23 @@ export class Plan {
    */
   get hash(): bigint {
     const position = new Map<Node, number>();
-    const fold = new Fnv64();
+    const fold = new Fnv1a64();
     const value = (node: Node) =>
       position.has(node) ? `@${position.get(node)}` : `x${node.dtype}${formatShape(node.shape)}`;
     this.nodes.forEach((node, index) => {
       position.set(node, index);
-      fold.text(node.op).text(node.attrText).text(formatDevice(node.backend.device));
-      fold.text(`${node.dtype}${formatShape(node.shape)}`);
+      fold
+        .updateText(node.op)
+        .updateText(node.attrText)
+        .updateText(formatDevice(node.backend.device));
+      fold.updateText(`${node.dtype}${formatShape(node.shape)}`);
       const operands = this.#operands[index]!;
       const references = operands.map((operand) =>
         operand instanceof Node ? value(operand) : `s${canonicalText(operand)}`,
       );
-      fold.text(references.join(','));
+      fold.updateText(references.join(','));
     });
-    fold.text(this.targets.map(value).join(','));
+    fold.updateText(this.targets.map(value).join(','));
     return fold.value;
   }
 }

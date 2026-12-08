@@ -170,6 +170,8 @@ describe('SimJournal', () => {
       { version: 1, frames: [{ ...validFrame, correlation: -1 }] },
       { version: 1, frames: [{ ...validFrame, parts: [] }] },
       { version: 1, frames: [{ ...validFrame, parts: ['not base64'] }] },
+      { version: 1, frames: [{ ...validFrame, parts: ['Zh=='] }] },
+      { version: 1, frames: [{ ...validFrame, parts: ['Zg'] }] },
     ];
 
     for (const value of malformed) {

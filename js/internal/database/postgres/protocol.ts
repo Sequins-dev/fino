@@ -41,6 +41,8 @@
  *
  * @internal
  */
+import { concatBytes, decodeHex } from 'fino:bytes';
+import { ByteReader } from 'fino:bytes/cursor';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 function utf8(value: string): Uint8Array {
@@ -50,16 +52,6 @@ function cstring(value: string): Uint8Array {
   const bytes = utf8(value);
   const out = new Uint8Array(bytes.length + 1);
   out.set(bytes);
-  return out;
-}
-function concat(chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
   return out;
 }
 function i16(value: number): Uint8Array {
@@ -73,7 +65,7 @@ function i32(value: number): Uint8Array {
   return out;
 }
 function frontend(tag: string, body: Uint8Array = new Uint8Array()): Uint8Array {
-  return concat([utf8(tag), i32(body.byteLength + 4), body]);
+  return concatBytes([utf8(tag), i32(body.byteLength + 4), body]);
 }
 /**
  * Encodes the StartupMessage that opens every connection.
@@ -103,8 +95,8 @@ export function encodeStartupMessage(params: Record<string, string>): Uint8Array
     entries.push(cstring(name), cstring(value));
   }
   entries.push(new Uint8Array([0]));
-  const body = concat(entries);
-  return concat([i32(body.byteLength + 4), body]);
+  const body = concatBytes(entries);
+  return concatBytes([i32(body.byteLength + 4), body]);
 }
 /**
  * Encodes the SSLRequest probe that asks the server to upgrade to TLS.
@@ -125,7 +117,7 @@ export function encodeStartupMessage(params: Record<string, string>): Uint8Array
  * ```
  */
 export function encodeSSLRequest(): Uint8Array {
-  return concat([i32(8), i32(80877103)]);
+  return concatBytes([i32(8), i32(80877103)]);
 }
 /**
  * Encodes a CancelRequest that aborts a query running on another connection.
@@ -145,7 +137,7 @@ export function encodeSSLRequest(): Uint8Array {
  * ```
  */
 export function encodeCancelRequest(processId: number, secretKey: Uint8Array): Uint8Array {
-  return concat([i32(12 + secretKey.byteLength), i32(80877102), i32(processId), secretKey]);
+  return concatBytes([i32(12 + secretKey.byteLength), i32(80877102), i32(processId), secretKey]);
 }
 /**
  * Encodes the Terminate message for a graceful disconnect.
@@ -265,7 +257,7 @@ export function encodeSaslInitialResponse(
   response: string | Uint8Array,
 ): Uint8Array {
   const bytes = typeof response === 'string' ? utf8(response) : response;
-  return frontend('p', concat([cstring(mechanism), i32(bytes.byteLength), bytes]));
+  return frontend('p', concatBytes([cstring(mechanism), i32(bytes.byteLength), bytes]));
 }
 /**
  * Encodes a SASLResponse continuing an in-progress SASL exchange.
@@ -304,7 +296,7 @@ export function encodeSaslResponse(response: string | Uint8Array): Uint8Array {
 export function encodeParse(statement: string, query: string, typeOids: number[] = []): Uint8Array {
   return frontend(
     'P',
-    concat([cstring(statement), cstring(query), i16(typeOids.length), ...typeOids.map(i32)]),
+    concatBytes([cstring(statement), cstring(query), i16(typeOids.length), ...typeOids.map(i32)]),
   );
 }
 /**
@@ -324,7 +316,7 @@ export function encodeParse(statement: string, query: string, typeOids: number[]
  * ```
  */
 export function encodeDescribe(kind: 'statement' | 'portal', name = ''): Uint8Array {
-  return frontend('D', concat([utf8(kind === 'statement' ? 'S' : 'P'), cstring(name)]));
+  return frontend('D', concatBytes([utf8(kind === 'statement' ? 'S' : 'P'), cstring(name)]));
 }
 /**
  * Encodes a Bind message that binds parameter values to a prepared statement.
@@ -364,7 +356,7 @@ export function encodeBind(
   }
   return frontend(
     'B',
-    concat([
+    concatBytes([
       cstring(portal),
       cstring(statement),
       i16(paramFormats.length),
@@ -398,10 +390,7 @@ export function decodeByteaText(text: Uint8Array): Uint8Array {
     const digits = dec.decode(text.subarray(2));
     if (digits.length % 2 !== 0 || !HEX_DIGIT.test(digits))
       throw new Error('postgres: malformed bytea hex value');
-    const out = new Uint8Array(digits.length / 2);
-    for (let index = 0; index < out.length; index++)
-      out[index] = parseInt(digits.slice(index * 2, index * 2 + 2), 16);
-    return out;
+    return decodeHex(digits);
   }
   const out = new Uint8Array(text.length);
   let length = 0;
@@ -441,7 +430,7 @@ export function decodeByteaText(text: Uint8Array): Uint8Array {
  * ```
  */
 export function encodeExecute(portal = '', maxRows = 0): Uint8Array {
-  return frontend('E', concat([cstring(portal), i32(maxRows)]));
+  return frontend('E', concatBytes([cstring(portal), i32(maxRows)]));
 }
 /**
  * Encodes a Close message that releases a prepared statement or portal.
@@ -457,7 +446,7 @@ export function encodeExecute(portal = '', maxRows = 0): Uint8Array {
  * ```
  */
 export function encodeClose(kind: 'statement' | 'portal', name = ''): Uint8Array {
-  return frontend('C', concat([utf8(kind === 'statement' ? 'S' : 'P'), cstring(name)]));
+  return frontend('C', concatBytes([utf8(kind === 'statement' ? 'S' : 'P'), cstring(name)]));
 }
 /**
  * Encodes a CopyData message carrying one chunk of COPY payload.
@@ -509,45 +498,9 @@ export function encodeCopyDone(): Uint8Array {
 export function encodeCopyFail(message: string): Uint8Array {
   return frontend('f', cstring(message));
 }
-class Reader {
-  readonly bytes: Uint8Array;
-  offset = 0;
-  constructor(bytes: Uint8Array) {
-    this.bytes = bytes;
-  }
-  u8(): number {
-    return this.bytes[this.offset++]!;
-  }
-  i16(): number {
-    const value = new DataView(this.bytes.buffer, this.bytes.byteOffset + this.offset, 2).getInt16(
-      0,
-      false,
-    );
-    this.offset += 2;
-    return value;
-  }
-  i32(): number {
-    const value = new DataView(this.bytes.buffer, this.bytes.byteOffset + this.offset, 4).getInt32(
-      0,
-      false,
-    );
-    this.offset += 4;
-    return value;
-  }
-  bytesN(length: number): Uint8Array {
-    const out = this.bytes.subarray(this.offset, this.offset + length);
-    this.offset += length;
-    return new Uint8Array(out);
-  }
-  cstring(): string {
-    const end = this.bytes.indexOf(0, this.offset);
-    if (end < 0) throw new Error('postgres protocol: unterminated string');
-    const value = dec.decode(this.bytes.subarray(this.offset, end));
-    this.offset = end + 1;
-    return value;
-  }
-  done(): boolean {
-    return this.offset >= this.bytes.byteLength;
+class Reader extends ByteReader {
+  protected override error(message: string): Error {
+    return new Error(`postgres protocol: ${message}`);
   }
 }
 /**
@@ -642,10 +595,10 @@ export interface RowField {
 }
 function decodeFields(reader: Reader): Record<string, string> {
   const fields: Record<string, string> = {};
-  while (!reader.done()) {
-    const code = reader.u8();
+  while (!reader.done) {
+    const code = reader.readUint8();
     if (code === 0) break;
-    fields[String.fromCharCode(code)] = reader.cstring();
+    fields[String.fromCharCode(code)] = reader.readCString();
   }
   return fields;
 }
@@ -653,10 +606,10 @@ function decodeCopy(
   type: 'CopyInResponse' | 'CopyOutResponse' | 'CopyBothResponse',
   reader: Reader,
 ): BackendMessage {
-  const format = reader.u8();
-  const count = reader.i16();
+  const format = reader.readUint8();
+  const count = reader.readInt16();
   const columnFormats: number[] = [];
-  for (let index = 0; index < count; index++) columnFormats.push(reader.i16());
+  for (let index = 0; index < count; index++) columnFormats.push(reader.readInt16());
   return { type, format, columnFormats };
 }
 /**
@@ -692,19 +645,19 @@ export function decodeBackendMessage(frame: Uint8Array): BackendMessage {
     case 'R':
       return {
         type: 'Authentication',
-        code: reader.i32(),
-        data: reader.bytesN(frame.byteLength - 9),
+        code: reader.readInt32(),
+        data: reader.readBytes(frame.byteLength - 9).slice(),
       };
     case 'K':
       return {
         type: 'BackendKeyData',
-        processId: reader.i32(),
-        secretKey: reader.bytesN(frame.byteLength - 13),
+        processId: reader.readInt32(),
+        secretKey: reader.readBytes(frame.byteLength - 13).slice(),
       };
     case 'S':
-      return { type: 'ParameterStatus', name: reader.cstring(), value: reader.cstring() };
+      return { type: 'ParameterStatus', name: reader.readCString(), value: reader.readCString() };
     case 'Z':
-      return { type: 'ReadyForQuery', status: String.fromCharCode(reader.u8()) };
+      return { type: 'ReadyForQuery', status: String.fromCharCode(reader.readUint8()) };
     case '1':
       return { type: 'ParseComplete' };
     case '2':
@@ -718,7 +671,7 @@ export function decodeBackendMessage(frame: Uint8Array): BackendMessage {
     case 'c':
       return { type: 'CopyDone' };
     case 'C':
-      return { type: 'CommandComplete', tag: reader.cstring() };
+      return { type: 'CommandComplete', tag: reader.readCString() };
     case 'E':
       return { type: 'ErrorResponse', fields: decodeFields(reader) };
     case 'N':
@@ -726,38 +679,38 @@ export function decodeBackendMessage(frame: Uint8Array): BackendMessage {
     case 'A':
       return {
         type: 'NotificationResponse',
-        processId: reader.i32(),
-        channel: reader.cstring(),
-        payload: reader.cstring(),
+        processId: reader.readInt32(),
+        channel: reader.readCString(),
+        payload: reader.readCString(),
       };
     case 't': {
-      const count = reader.i16();
+      const count = reader.readInt16();
       const typeOids: number[] = [];
-      for (let index = 0; index < count; index++) typeOids.push(reader.i32());
+      for (let index = 0; index < count; index++) typeOids.push(reader.readInt32());
       return { type: 'ParameterDescription', typeOids };
     }
     case 'T': {
-      const count = reader.i16();
+      const count = reader.readInt16();
       const fields: RowField[] = [];
       for (let index = 0; index < count; index++) {
         fields.push({
-          name: reader.cstring(),
-          tableOid: reader.i32(),
-          columnAttribute: reader.i16(),
-          typeOid: reader.i32(),
-          typeSize: reader.i16(),
-          typeModifier: reader.i32(),
-          format: reader.i16(),
+          name: reader.readCString(),
+          tableOid: reader.readInt32(),
+          columnAttribute: reader.readInt16(),
+          typeOid: reader.readInt32(),
+          typeSize: reader.readInt16(),
+          typeModifier: reader.readInt32(),
+          format: reader.readInt16(),
         });
       }
       return { type: 'RowDescription', fields };
     }
     case 'D': {
-      const count = reader.i16();
+      const count = reader.readInt16();
       const values: Array<Uint8Array | null> = [];
       for (let index = 0; index < count; index++) {
-        const len = reader.i32();
-        values.push(len < 0 ? null : reader.bytesN(len));
+        const len = reader.readInt32();
+        values.push(len < 0 ? null : reader.readBytes(len).slice());
       }
       return { type: 'DataRow', values };
     }
@@ -768,8 +721,8 @@ export function decodeBackendMessage(frame: Uint8Array): BackendMessage {
     case 'W':
       return decodeCopy('CopyBothResponse', reader);
     case 'd':
-      return { type: 'CopyData', data: reader.bytesN(frame.byteLength - 5) };
+      return { type: 'CopyData', data: reader.readBytes(frame.byteLength - 5).slice() };
     default:
-      return { type: 'Unknown', tag, body: reader.bytesN(frame.byteLength - 5) };
+      return { type: 'Unknown', tag, body: reader.readBytes(frame.byteLength - 5).slice() };
   }
 }

@@ -7,9 +7,9 @@ import {
   copyBytes,
   equalBytes,
   timingSafeEqualBytes,
-} from 'internal:bytes';
+} from 'fino:bytes';
 
-describe('internal byte primitives', () => {
+describe('fino:bytes primitives', () => {
   it('creates aliased views over exact visible byte spans', (t) => {
     const buffer = new ArrayBuffer(8);
     const bytes = new Uint8Array(buffer);

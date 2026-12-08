@@ -10,7 +10,7 @@
  * SQLite VFS compatibility because that path currently requires synchronous
  * provider methods.
  */
-import { concatBytes, copyBytes } from 'internal:bytes';
+import { concatBytes, copyBytes, encodeHex } from 'fino:bytes';
 import { hmac, digest } from './internal/openssl.ts';
 import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
 import { FileSystem, type ByteWriter, type FileHandle } from 'internal:file/provider';
@@ -174,10 +174,6 @@ function xmlText(parent: XmlElement, name: string): string | undefined {
   return out;
 }
 
-function hex(bytes: Uint8Array): string {
-  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 function amzDate(date: Date): string {
   return date.toISOString().replace(/[:-]|\.\d{3}/g, '');
 }
@@ -245,9 +241,9 @@ export async function signS3Request(input: Request, options: S3SignOptions): Pro
     'AWS4-HMAC-SHA256',
     stamp,
     scope,
-    hex(digest('sha-256', toBytes(canonical))),
+    encodeHex(digest('sha-256', toBytes(canonical))),
   ].join('\n');
-  const signature = hex(
+  const signature = encodeHex(
     hmac(
       'sha-256',
       signingKey(options.credentials.secretAccessKey, date, options.region, service),
@@ -298,9 +294,9 @@ export async function presignS3Url(
     'AWS4-HMAC-SHA256',
     stamp,
     scope,
-    hex(digest('sha-256', toBytes(canonical))),
+    encodeHex(digest('sha-256', toBytes(canonical))),
   ].join('\n');
-  const signature = hex(
+  const signature = encodeHex(
     hmac(
       'sha-256',
       signingKey(options.credentials.secretAccessKey, date, options.region, service),

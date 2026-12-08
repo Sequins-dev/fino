@@ -42,6 +42,7 @@
  * await rollback(db, migrations);  // undo the most recent migration
  * ```
  */
+import { encodeHex } from 'fino:bytes';
 import {
   PostgresDatabase,
   sql,
@@ -361,10 +362,6 @@ function validateTableName(name: string): string {
   return name;
 }
 
-function hex(bytes: Uint8Array): string {
-  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 async function resolveBody(body: MigrationBody, ctx: MigrationContext): Promise<SqlInput[]> {
   const value = typeof body === 'function' ? await body(ctx) : body;
   if (value === undefined) return [];
@@ -397,7 +394,7 @@ async function checksumFor(
 ): Promise<string> {
   if (migration.checksum) return migration.checksum;
   const sqlText = (await resolveBody(body, { db, migration, sql })).map(checksumText).join('\n');
-  return hex(digest('sha-256', enc.encode(sqlText)));
+  return encodeHex(digest('sha-256', enc.encode(sqlText)));
 }
 
 async function ensureHistory(db: DatabaseConnection, tableName: string): Promise<void> {

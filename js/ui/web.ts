@@ -26,6 +26,8 @@
  * ui.get('/').handle(page(() => h('main', null, 'Hello')));
  * ```
  */
+import { encodeHex } from 'fino:bytes';
+import { fnv1a32Text } from 'fino:bytes/checksum';
 import { KeyedSerialExecutor } from 'internal:serial-executor';
 import { EventSourceWriter } from 'fino:net/http/eventstream';
 import { topic } from 'fino:context/topic';
@@ -310,10 +312,7 @@ interface RenderEnv {
 let currentRender: RenderEnv | null = null;
 const locks = new KeyedSerialExecutor<string>();
 function randomId(prefix: string): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  let hex = '';
-  for (const byte of bytes) hex += byte.toString(16).padStart(2, '0');
-  return `${prefix}_${hex}`;
+  return `${prefix}_${encodeHex(crypto.getRandomValues(new Uint8Array(16)))}`;
 }
 function pageUrl(ctx: HttpContext): URL {
   const url = new URL(ctx.request.url);
@@ -502,12 +501,7 @@ function findInputValue(node: VNode, name: string): unknown {
   return undefined;
 }
 function hashHtml(html: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < html.length; i++) {
-    hash ^= html.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16);
+  return fnv1a32Text(html).toString(16);
 }
 class ServerView {
   readonly def: ViewDefinition;

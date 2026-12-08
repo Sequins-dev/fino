@@ -170,7 +170,6 @@ describe('builtin module layout', () => {
   it('marks private implementation modules as internal', async (t) => {
     const fs = new DiskFileSystem('/');
     for (const path of [
-      'js/internal/bytes.ts',
       'js/internal/encoding.ts',
       'js/internal/net/dnssec.ts',
       'js/internal/net/http/h3/bindings.ts',

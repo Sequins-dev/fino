@@ -520,6 +520,21 @@ describe('thrift binary strict + legacy', () => {
     t.equal(h.seqid, 11, 'legacy seqid');
   });
 });
+describe('thrift JSON binary', () => {
+  it('reads padded and unpadded base64 and rejects malformed binary', (t) => {
+    const read = (text: string) => {
+      const r = new JSONProtocol(new TextEncoder().encode(text));
+      return r.readBinary();
+    };
+    const w = new JSONProtocol();
+    w.writeBinary(new Uint8Array([0xfb, 0xff, 0x01]));
+    t.equal(new TextDecoder().decode(w.bytes()), '"+/8B"');
+    t.deepEqual(read('"AQ=="'), new Uint8Array([1]));
+    t.deepEqual(read('"AQ"'), new Uint8Array([1]));
+    t.throws(() => read('"A"'), ThriftError, 'impossible length');
+    t.throws(() => read('"A*=="'), ThriftError, 'foreign character');
+  });
+});
 describe('thrift cross-protocol independence + errors', () => {
   it('compact and binary produce different bytes for the same struct', (t) => {
     const build = (Ctor: ProtoCtor) => {

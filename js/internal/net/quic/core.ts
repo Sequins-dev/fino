@@ -58,7 +58,8 @@
  * @internal
  */
 import { Event, EventTarget } from '../../../globals/eventtarget.ts';
-import { atob } from '../../../globals/encoding.ts';
+import { decodeBase64, decodeHex, encodeHex } from 'fino:bytes';
+import { ByteReader, quicVarintLength } from 'fino:bytes/cursor';
 import { encodeUtf8 } from '../../encoding.ts';
 import {
   BytesReader,
@@ -2337,18 +2338,14 @@ export function decodeHexDatagram(input: string): Uint8Array {
   if (text.length % 2 !== 0) throw new TypeError('QUIC DATAGRAM hex data must have an even length');
   if (!/^[0-9a-fA-F]*$/.test(text))
     throw new TypeError('QUIC DATAGRAM hex data contains invalid characters');
-  const out = new Uint8Array(text.length / 2);
-  for (let i = 0; i < out.byteLength; i++) {
-    const byte = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
-    out[i] = byte;
-  }
-  return out;
+  return decodeHex(text);
 }
 export function decodeBase64Datagram(input: string): Uint8Array {
-  const raw = atob(input);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
+  try {
+    return decodeBase64(input);
+  } catch {
+    throw new TypeError('QUIC DATAGRAM base64 data is not valid base64');
+  }
 }
 export function normalizeDatagramSource(
   data: QuicDatagramBytes,
@@ -2472,12 +2469,7 @@ export function normalizeDatagrams(
     maxSendAttempts,
   };
 }
-export function quicVarintLength(value: number): number {
-  if (value < 64) return 1;
-  if (value < 16384) return 2;
-  if (value < 1073741824) return 4;
-  return 8;
-}
+export { quicVarintLength };
 export function maxDatagramPayload(maxFrameSize: number): number {
   if (maxFrameSize < 2) return 0;
   let payload = maxFrameSize - 2;
@@ -3212,13 +3204,9 @@ export function copyFromPtr(ptr: ArrayBuffer | null, len: number): Uint8Array {
   if (ptr === null || len === 0) return new Uint8Array();
   return Pointer.copyFrom(ptr, len) as Uint8Array;
 }
-export const _HEX_BYTE: string[] = [];
-for (let i = 0; i < 256; i++) _HEX_BYTE.push(i.toString(16).padStart(2, '0'));
 export function cidKey(cid: Uint8Array | string): string {
   if (typeof cid === 'string') return cid;
-  let out = '';
-  for (let i = 0; i < cid.length; i++) out += _HEX_BYTE[cid[i]!];
-  return out;
+  return encodeHex(cid);
 }
 export function makeCid(bytes: Uint8Array): ArrayBuffer {
   const cid = new ArrayBuffer(NGTCP2_CID_SIZE);
@@ -3311,30 +3299,13 @@ export function readPacketVarint(
   offset: number;
 } | null {
   if (offset >= packet.byteLength) return null;
-  const first = packet[offset];
-  const length = 1 << (first >>> 6);
-  if (offset + length > packet.byteLength) return null;
-  if (length === 1)
-    return {
-      value: first & 63,
-      offset: offset + 1,
-    };
-  if (length === 2)
-    return {
-      value: ((first & 63) << 8) | packet[offset + 1],
-      offset: offset + 2,
-    };
-  if (length === 4) {
-    return {
-      value:
-        (first & 63) * 16777216 +
-        (packet[offset + 1] << 16) +
-        (packet[offset + 2] << 8) +
-        packet[offset + 3],
-      offset: offset + 4,
-    };
+  try {
+    const reader = new ByteReader(packet, offset);
+    const value = reader.readQuicVarint();
+    return { value, offset: reader.position };
+  } catch {
+    return null;
   }
-  return null;
 }
 export function parseInitialTokenHeader(packet: Uint8Array): {
   version: number;

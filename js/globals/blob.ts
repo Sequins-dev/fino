@@ -86,7 +86,8 @@
  * ```
  *
  */
-import { btoa, DOMException, TextDecoder, _registerBlobCloneHelper } from './encoding.ts';
+import { DOMException, TextDecoder, _registerBlobCloneHelper } from './encoding.ts';
+import { encodeBase64 } from 'fino:bytes';
 import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
 import { Event, EventTarget } from './eventtarget.ts';
 import { ReadableStream } from './webstreams.ts';
@@ -715,7 +716,7 @@ function _readBlobResult(blob: Blob, kind: FileReaderReadKind, label?: string): 
   if (kind === 'binaryString') return _bytesToBinaryString(bytes);
   if (kind === 'dataURL') {
     const type = blob.type.length === 0 ? 'application/octet-stream' : blob.type;
-    return `data:${type};base64,${btoa(_bytesToBinaryString(bytes))}`;
+    return `data:${type};base64,${encodeBase64(bytes)}`;
   }
   return _decodeFileReaderText(bytes, blob, label);
 }

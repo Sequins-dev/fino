@@ -30,7 +30,7 @@
  *
  * @internal
  */
-import { ByteReader } from 'internal:format/thrift';
+import { ByteReader } from 'fino:bytes/cursor';
 import { PType, Encoding, PageType, Compression, ParquetError } from './types.ts';
 import type { ColumnDescriptor } from './schema.ts';
 import { readPageHeader, type ColumnMetaData } from './metadata.ts';
