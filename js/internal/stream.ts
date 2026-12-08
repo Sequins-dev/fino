@@ -7,9 +7,12 @@
  *     Generic async producers/consumers of any value type T. They are stable
  *     facades over state that owns ordering, back-pressure, closure, and error
  *     propagation. Reader also implements the async iterator protocol.
- *     Channel connects one Reader and Writer as a zero-capacity rendezvous:
- *     each write remains pending until one read accepts it. UnboundedChannel is
- *     the explicit producer-ahead specialization.
+ *     Channel is the one in-memory value queue behind both endpoints. Its
+ *     `highWaterMark` and `size()` choose the policy: the default `0` is a
+ *     rendezvous where each write waits for a read, a finite mark bounds queued
+ *     values or bytes, and UnboundedChannel (`Infinity`) lets producers run
+ *     ahead. Channel also exposes direct `send`/`trySend`/`receive` with
+ *     abort signals for protocol code that needs synchronous admission.
  *
  *   BytesReader extends Reader<Uint8Array>
  *   BytesWriter extends Writer<ArrayBuffer | ArrayBufferView>
@@ -3049,266 +3052,560 @@ export class FdWriter extends BufferedBytesWriter {
   }
 }
 // ---------------------------------------------------------------------------
-// Channel<T> — connected Writer/Reader pair sharing an in-memory buffer
+// Channel<T> — one FIFO value channel with size-based capacity
 // ---------------------------------------------------------------------------
-// Shared internal state contract between channel halves — not exported.
-interface ChannelState<T> extends ReadableState<T>, WritableState<T> {
-  push(value: T): Promise<void>;
-  end(error?: Error): void;
-  read(): Promise<ReadResult<T>>;
-  cancelWaiters(error?: Error): void;
-}
-class RendezvousChannelState<T> implements ChannelState<T> {
-  done = false;
-  closing = false;
-  readerClosed = false;
-  readerError: Error | null = null;
-  writerError: Error | null = null;
-  writes: Array<{
-    value: T;
-    resolve: () => void;
-    reject: (error: unknown) => void;
-  }> = [];
-  closeWaiters: Array<{ resolve(): void; reject(error: unknown): void }> = [];
-  waiters: Array<{
-    resolve: (v: ReadResult<T>) => void;
-    reject: (e: unknown) => void;
-  }> = [];
-  push(value: T): Promise<void> {
-    if (this.readerClosed) return Promise.reject(this.readerError ?? new ChannelCancelledError());
-    if (this.closing) return Promise.reject(new Error('Writer is closed'));
-    const w = this.waiters.shift();
-    if (w) {
-      w.resolve(readResult(value));
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve, reject) => {
-      this.writes.push({ value, resolve, reject });
-    });
-  }
-  write(value: T): Promise<void> {
-    return this.push(value);
-  }
-  flush(): Promise<void> {
-    return Promise.resolve();
-  }
-  closeWriter(error?: Error): Promise<void> {
-    if (this.closing)
-      return this.done
-        ? Promise.resolve()
-        : new Promise<void>((resolve, reject) => this.closeWaiters.push({ resolve, reject }));
-    this.closing = true;
-    this.writerError = error ?? null;
-    this.#finishClose();
-    if (this.done) return Promise.resolve();
-    return new Promise<void>((resolve, reject) => this.closeWaiters.push({ resolve, reject }));
-  }
-  closeReader(error?: Error): void {
-    this.cancelWaiters(error);
-  }
-  end(error?: Error): void {
-    if (this.closing) return;
-    this.closing = true;
-    this.writerError = error ?? null;
-    this.#finishClose();
-  }
-  #finishClose(): void {
-    if (this.done || !this.closing || this.writes.length > 0) return;
-    this.done = true;
-    const ws = this.waiters;
-    this.waiters = [];
-    for (const w of ws) {
-      if (this.writerError === null) w.resolve(READ_DONE);
-      else w.reject(this.writerError);
-    }
-    const closes = this.closeWaiters;
-    this.closeWaiters = [];
-    for (const close of closes) close.resolve();
-  }
-  read(): Promise<ReadResult<T>> {
-    const write = this.writes.shift();
-    if (write !== undefined) {
-      write.resolve();
-      this.#finishClose();
-      return Promise.resolve(readResult(write.value));
-    }
-    if (this.done)
-      return this.writerError === null
-        ? Promise.resolve(READ_DONE)
-        : Promise.reject(this.writerError);
-    return new Promise<ReadResult<T>>((resolve, reject) => {
-      this.waiters.push({
-        resolve,
-        reject,
-      });
-    });
-  }
-  cancelWaiters(error?: Error): void {
-    this.readerClosed = true;
-    this.readerError = error ?? null;
-    const reason = error ?? new ChannelCancelledError();
-    const writes = this.writes;
-    this.writes = [];
-    for (const write of writes) write.reject(reason);
-    for (const close of this.closeWaiters.splice(0)) close.reject(reason);
-    const ws = this.waiters;
-    this.waiters = [];
-    for (const w of ws) {
-      if (error === undefined) w.resolve(READ_DONE);
-      else w.reject(error);
-    }
-  }
-}
-interface ChannelNode<T> {
-  value: T;
-  next: ChannelNode<T> | null;
-}
-class UnboundedChannelState<T> implements ChannelState<T> {
-  #head: ChannelNode<T> | null = null;
-  #tail: ChannelNode<T> | null = null;
-  #done = false;
-  #writerError: Error | null = null;
-  #readerClosed = false;
-  #readerError: Error | null = null;
-  #closeWaiters: Array<{ resolve(): void; reject(error: unknown): void }> = [];
-  #waiters: Array<{
-    resolve: (value: ReadResult<T>) => void;
-    reject: (error: unknown) => void;
-  }> = [];
-  push(value: T): Promise<void> {
-    if (this.#readerClosed) return Promise.reject(this.#readerError ?? new ChannelCancelledError());
-    if (this.#done) return Promise.reject(new Error('Writer is closed'));
-    const waiter = this.#waiters.shift();
-    if (waiter !== undefined) {
-      waiter.resolve(readResult(value));
-      return Promise.resolve();
-    }
-    const node = { value, next: null };
-    if (this.#tail === null) {
-      this.#head = node;
-    } else {
-      this.#tail.next = node;
-    }
-    this.#tail = node;
-    return Promise.resolve();
-  }
-  write(value: T): Promise<void> {
-    return this.push(value);
-  }
-  flush(): Promise<void> {
-    return Promise.resolve();
-  }
-  closeWriter(error?: Error): Promise<void> {
-    this.end(error);
-    if (this.#head === null) return Promise.resolve();
-    return new Promise((resolve, reject) => this.#closeWaiters.push({ resolve, reject }));
-  }
-  closeReader(error?: Error): void {
-    this.cancelWaiters(error);
-  }
-  end(error?: Error): void {
-    if (this.#done) return;
-    this.#done = true;
-    this.#writerError = error ?? null;
-    const waiters = this.#waiters;
-    this.#waiters = [];
-    if (this.#head !== null) return;
-    for (const waiter of waiters) {
-      if (error === undefined) waiter.resolve(READ_DONE);
-      else waiter.reject(error);
-    }
-  }
-  read(): Promise<ReadResult<T>> {
-    const node = this.#head;
-    if (node !== null) {
-      this.#head = node.next;
-      if (this.#head === null) this.#tail = null;
-      if (this.#head === null && this.#done)
-        for (const waiter of this.#closeWaiters.splice(0)) waiter.resolve();
-      return Promise.resolve(readResult(node.value));
-    }
-    if (this.#writerError !== null) return Promise.reject(this.#writerError);
-    if (this.#done) return Promise.resolve(READ_DONE);
-    return new Promise<ReadResult<T>>((resolve, reject) => {
-      this.#waiters.push({ resolve, reject });
-    });
-  }
-  cancelWaiters(error?: Error): void {
-    this.#readerClosed = true;
-    this.#readerError = error ?? null;
-    const reason = error ?? new ChannelCancelledError();
-    this.#head = null;
-    this.#tail = null;
-    for (const waiter of this.#closeWaiters.splice(0)) waiter.reject(reason);
-    const waiters = this.#waiters;
-    this.#waiters = [];
-    for (const waiter of waiters) {
-      if (error === undefined) waiter.resolve(READ_DONE);
-      else waiter.reject(error);
-    }
-  }
-}
 /**
- * Zero-capacity in-memory Writer/Reader pair.
+ * Capacity policy for a `Channel`.
  *
- * Each `writer.write(value)` remains pending until one `reader.read()` accepts
- * that value. Overlapping reads and writes pair in FIFO order, providing
- * back-pressure without retaining producer-ahead values. `writer.close()`
- * signals EOF after admitted writes are consumed. Closing the reader rejects
- * unread writes. `writer.close(error)` drains admitted values and then surfaces
- * the terminal error to the reader.
- *
- * Use `UnboundedChannel` only when producers must run ahead of consumers and
- * unbounded memory growth is acceptable.
+ * `highWaterMark` is the total size the channel may hold before a `send()`
+ * waits. `size(value)` measures one value for that budget, so the same channel
+ * can bound a count of messages (the default size of `1`) or a number of bytes
+ * (`size: (chunk) => chunk.byteLength`).
  *
  * ```ts no_run
  * import { Channel } from 'fino:stream';
- * const ch = new Channel();
- * const consume = (async () => {
- *   for await (const value of ch.reader) console.log(value);
- * })();
- * await ch.writer.write(1);
- * await ch.writer.write(2);
- * await ch.writer.close();
- * await consume;
+ *
+ * // Up to 1 MiB of unread chunks before producers wait.
+ * const body = new Channel<Uint8Array>({
+ *   highWaterMark: 1024 * 1024,
+ *   size: (chunk) => chunk.byteLength,
+ * });
  * ```
  */
-export class Channel<T> {
+export interface ChannelOptions<T> {
   /**
-   * Producer half of the channel.
+   * Total queued size accepted without waiting for a receiver.
    *
-   * `write(value)` waits for the reader to accept the value. `close()` signals
-   * EOF after admitted values. `close(error)` drains them and then surfaces a
-   * terminal error.
+   * Defaults to `0`, a rendezvous where every send waits for a receiver to take
+   * its value. `Infinity` never applies backpressure. Must be a non-negative
+   * number; a value whose size would carry the queue past this mark is still
+   * queued in FIFO order, but its `send()` settles only once enough earlier
+   * values are taken (or a receiver takes it).
    */
-  readonly writer: Writer<T>;
+  highWaterMark?: number;
   /**
-   * Consumer half of the channel.
+   * Measure one value against `highWaterMark`.
    *
-   * A standard `Reader<T>`: iterate it with `for await`, drive it with
-   * `reader.read()`, or feed another `Writer` with `writer.pipe(reader)`.
+   * Defaults to counting every value as `1`. It is called once per value, when
+   * the value is offered, and must return a non-negative number.
    */
-  readonly reader: Reader<T>;
+  size?: (value: T) => number;
+}
+/**
+ * Cancellation for one `Channel.send()` or `Channel.receive()` call.
+ *
+ * Aborting a parked send removes its value from the queue before any receiver
+ * sees it. Aborting a parked receive removes the receiver without consuming a
+ * value. Either call rejects with the signal's `reason`. A call that already
+ * completed is unaffected.
+ */
+export interface ChannelOperationOptions {
+  /** Abort signal for this call. Passing `null` is equivalent to omitting it. */
+  signal?: AbortSignal | null;
+}
+// Settlement for a send parked beyond the high-water mark.
+interface ParkedSend {
+  resolve(): void;
+  reject(reason: unknown): void;
+  signal: AbortSignal | null;
+  onAbort: (() => void) | null;
+}
+interface ChannelEntry<T> {
+  value: T;
+  size: number;
+  next: ChannelEntry<T> | null;
+  parked: ParkedSend | null;
+}
+// One parked receive. Every receiver has this two-field shape so the hand-off
+// path stays monomorphic; take() and abortable receives wrap the functions.
+interface ChannelReceiver<T> {
+  resolve(result: ReadResult<T>): void;
+  reject(reason: unknown): void;
+}
+const RESOLVED = Promise.resolve();
+function settleEnd<T>(receiver: ChannelReceiver<T>, error: Error | null): void {
+  if (error === null) receiver.resolve(READ_DONE);
+  else receiver.reject(error);
+}
+let closeAndDrain: <T>(channel: Channel<T>, error?: Error) => Promise<void>;
+// Shared Reader/Writer state for one channel. A class keeps the facades'
+// state calls monomorphic across channels, unlike per-instance closures.
+class ChannelEndpoint<T> implements ReadableState<T>, WritableState<T> {
+  readonly #channel: Channel<T>;
+  constructor(channel: Channel<T>) {
+    this.#channel = channel;
+  }
+  read(): Promise<ReadResult<T>> {
+    return this.#channel.receive();
+  }
+  closeReader(error?: Error): void {
+    this.#channel.cancel(error);
+  }
+  write(value: T): Promise<void> {
+    return this.#channel.send(value);
+  }
+  flush(): Promise<void> {
+    return RESOLVED;
+  }
+  closeWriter(error?: Error): Promise<void> {
+    return closeAndDrain(this.#channel, error);
+  }
+}
+function checkHighWaterMark(value: number): number {
+  if (typeof value !== 'number' || !(value >= 0))
+    throw new RangeError('highWaterMark must be a non-negative number');
+  return value;
+}
+/**
+ * In-memory FIFO channel with optional backpressure, cancellation, and
+ * `Reader`/`Writer` endpoints.
+ *
+ * A channel is the single queueing mechanism behind Fino's value streams:
+ * rendezvous hand-off, bounded buffering, unbounded producer-ahead queues, and
+ * byte-budgeted protocol bodies are the same object with a different
+ * `highWaterMark` and `size`. Values are always delivered in send order and
+ * receivers are served in arrival order.
+ *
+ * ## Producing
+ *
+ * - `send(value)` queues the value and resolves once it is within the
+ *   high-water mark or a receiver takes it. It accepts an abort signal.
+ * - `trySend(value)` is the synchronous variant for native callbacks: it hands
+ *   the value to a waiting receiver or queues it when it fits, and otherwise
+ *   returns `false` without queueing anything.
+ * - `close(error?)` stops admission. Receivers drain values queued before the
+ *   close and then observe EOF, or the supplied terminal `error`.
+ *
+ * ## Consuming
+ *
+ * - `receive()` resolves with `{ done: false, value }`, or `{ done: true }`
+ *   after a clean close drains. It accepts an abort signal.
+ * - `take()` resolves with the value itself and rejects at the end, for
+ *   queues whose end is exceptional.
+ * - `takeAll()` synchronously removes everything currently queued, for
+ *   hand-over to another consumer.
+ * - `cancel(reason?)` is consumer-side termination: queued values are dropped,
+ *   parked sends reject (with `reason` or a `ChannelCancelledError`), and later
+ *   receives see EOF, or reject with `reason` when one is given.
+ *
+ * `reader` and `writer` are the standard `fino:stream` endpoints over the same
+ * state, so a channel can be passed wherever a `Reader` or `Writer` is expected.
+ * Iterating the channel iterates its reader. As with any `Reader`, leaving a
+ * `for await` loop early (`break`, `return`, or a throw) does not cancel the
+ * channel: unread values stay queued for the next receiver. Call `cancel()`
+ * (or dispose the channel) to release them. Disposing the channel cancels it.
+ *
+ * ```ts no_run
+ * import { Channel } from 'fino:stream';
+ *
+ * const jobs = new Channel<string>({ highWaterMark: 16 });
+ * const worker = (async () => {
+ *   for await (const job of jobs) console.log('run', job);
+ * })();
+ * await jobs.send('a');
+ * await jobs.send('b');
+ * jobs.close();
+ * await worker;
+ * ```
+ */
+export class Channel<T> implements AsyncIterable<T>, AsyncDisposable {
+  readonly #highWaterMark: number;
+  readonly #size: ((value: T) => number) | null;
+  #head: ChannelEntry<T> | null = null;
+  #tail: ChannelEntry<T> | null = null;
+  // First entry whose send is still parked; every entry before it is admitted.
+  #parked: ChannelEntry<T> | null = null;
+  #admittedSize = 0;
+  #queuedSize = 0;
+  #length = 0;
+  #receivers: ChannelReceiver<T>[] = [];
+  #drainWaiters: Array<{ resolve(): void; reject(reason: unknown): void }> = [];
+  #closed = false;
+  #closeError: Error | null = null;
+  #cancelled = false;
+  #cancelError: Error | null = null;
+  // False once closed or cancelled; one flag keeps the send paths to one check.
+  #accepting = true;
+  #reader: Reader<T> | null = null;
+  #writer: Writer<T> | null = null;
+  #endpointState: ChannelEndpoint<T> | null = null;
   /**
-   * Create a connected zero-capacity writer/reader pair.
+   * Create an empty channel.
    *
-   * The two halves share rendezvous state but no value buffer. Reads and writes
-   * pair in FIFO order.
+   * With no options the channel is a rendezvous: `send()` settles only when a
+   * receiver takes the value. Throws `RangeError` for a negative or non-numeric
+   * `highWaterMark`.
    */
-  constructor() {
-    const buf = new RendezvousChannelState<T>();
-    this.writer = new Writer(buf);
-    this.reader = new Reader(buf);
+  constructor(options: ChannelOptions<T> = {}) {
+    this.#highWaterMark = checkHighWaterMark(options.highWaterMark ?? 0);
+    this.#size = options.size ?? null;
+  }
+  /** The configured high-water mark. */
+  get highWaterMark(): number {
+    return this.#highWaterMark;
+  }
+  /** Number of values queued and not yet received, including parked sends. */
+  get length(): number {
+    return this.#length;
+  }
+  /** Total `size()` of the values counted by `length`. */
+  get queuedSize(): number {
+    return this.#queuedSize;
+  }
+  /** Number of `receive()` calls currently parked waiting for a value. */
+  get waitingReceivers(): number {
+    return this.#receivers.length;
+  }
+  /** Whether the channel stopped accepting values through `close()` or `cancel()`. */
+  get closed(): boolean {
+    return this.#closed || this.#cancelled;
+  }
+  /**
+   * Producer endpoint over this channel.
+   *
+   * `writer.write(value)` is `send(value)`. `writer.close(error?)` closes the
+   * channel and resolves once every queued value has been received; it rejects
+   * if the channel is cancelled first.
+   */
+  get writer(): Writer<T> {
+    return (this.#writer ??= new Writer<T>(this.#endpoint()));
+  }
+  /**
+   * Consumer endpoint over this channel.
+   *
+   * `reader.read()` is `receive()`. `reader.close(error?)` is `cancel(error)`.
+   */
+  get reader(): Reader<T> {
+    return (this.#reader ??= new Reader<T>(this.#endpoint()));
+  }
+  #endpoint(): ChannelEndpoint<T> {
+    return (this.#endpointState ??= new ChannelEndpoint(this));
+  }
+  static {
+    closeAndDrain = (channel, error) => channel.#closeAndDrain(error);
+  }
+  // Whether a value of `size` fits behind every admitted value. A zero mark is
+  // a rendezvous: nothing is admitted, not even zero-size values.
+  #fits(size: number): boolean {
+    return (
+      this.#parked === null &&
+      this.#highWaterMark !== 0 &&
+      this.#admittedSize + size <= this.#highWaterMark
+    );
+  }
+  #measure(value: T): number {
+    const size = this.#size!(value);
+    if (typeof size !== 'number' || !(size >= 0))
+      throw new RangeError('Channel size() must return a non-negative number');
+    return size;
+  }
+  #sendRejection(): Error {
+    return this.#closed
+      ? new Error('Writer is closed')
+      : (this.#cancelError ?? new ChannelCancelledError());
+  }
+  #append(entry: ChannelEntry<T>): void {
+    if (this.#tail === null) this.#head = entry;
+    else this.#tail.next = entry;
+    this.#tail = entry;
+    this.#length++;
+    this.#queuedSize += entry.size;
+  }
+  /**
+   * Offer one value and resolve once it is within capacity or received.
+   *
+   * A waiting receiver takes the value immediately. Otherwise the value joins
+   * the FIFO; the promise resolves when the queued size ahead of and including
+   * it fits `highWaterMark`. Rejects with `Error('Writer is closed')` after
+   * `close()`, with the cancellation reason (or `ChannelCancelledError`) when
+   * the channel is or becomes cancelled, and with the signal's reason when
+   * `options.signal` aborts while the send is parked, in which case the value
+   * is withdrawn.
+   */
+  send(value: T, options?: ChannelOperationOptions): Promise<void> {
+    if (!this.#accepting) return Promise.reject(this.#sendRejection());
+    const receiver = this.#receivers.shift();
+    if (receiver !== undefined) {
+      receiver.resolve(readResult(value));
+      return RESOLVED;
+    }
+    let size = 1;
+    if (this.#size !== null) {
+      try {
+        size = this.#measure(value);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    if (this.#fits(size)) {
+      this.#admittedSize += size;
+      this.#append({ value, size, next: null, parked: null });
+      return RESOLVED;
+    }
+    return this.#parkSend(value, size, options?.signal ?? null);
+  }
+  #parkSend(value: T, size: number, signal: AbortSignal | null): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    return new Promise<void>((resolve, reject) => {
+      const parked: ParkedSend = { resolve, reject, signal, onAbort: null };
+      const entry: ChannelEntry<T> = { value, size, next: null, parked };
+      if (signal !== null) {
+        parked.onAbort = () => this.#withdraw(entry);
+        signal.addEventListener('abort', parked.onAbort, { once: true });
+      }
+      this.#append(entry);
+      if (this.#parked === null) this.#parked = entry;
+    });
+  }
+  /**
+   * Offer one value without waiting.
+   *
+   * Hands the value to a waiting receiver, or queues it when its size fits
+   * under `highWaterMark` behind every value already queued. Returns `false`,
+   * leaving the channel unchanged, when the channel is closed or cancelled or
+   * the value does not fit; callers decide whether that means drop, retry, or
+   * fail. Never parks and never allocates a promise. Throws `RangeError`,
+   * leaving the channel unchanged, when `size()` returns a negative or
+   * non-numeric value (`send()` rejects with the same error).
+   */
+  trySend(value: T): boolean {
+    if (!this.#accepting) return false;
+    const receiver = this.#receivers.shift();
+    if (receiver !== undefined) {
+      receiver.resolve(readResult(value));
+      return true;
+    }
+    const size = this.#size === null ? 1 : this.#measure(value);
+    if (!this.#fits(size)) return false;
+    this.#admittedSize += size;
+    this.#append({ value, size, next: null, parked: null });
+    return true;
+  }
+  #withdraw(entry: ChannelEntry<T>): void {
+    let previous: ChannelEntry<T> | null = null;
+    let node = this.#head;
+    while (node !== null && node !== entry) {
+      previous = node;
+      node = node.next;
+    }
+    if (node === null) return;
+    if (previous === null) this.#head = entry.next;
+    else previous.next = entry.next;
+    if (this.#tail === entry) this.#tail = previous;
+    if (this.#parked === entry) this.#parked = entry.next;
+    this.#length--;
+    this.#queuedSize -= entry.size;
+    const parked = entry.parked!;
+    entry.parked = null;
+    parked.reject(parked.signal!.reason);
+    this.#admitParked();
+    this.#notifyDrained();
+  }
+  #admitParked(): void {
+    let entry = this.#parked;
+    if (this.#highWaterMark === 0) return;
+    while (entry !== null && this.#admittedSize + entry.size <= this.#highWaterMark) {
+      this.#admittedSize += entry.size;
+      this.#releaseSend(entry);
+      entry = entry.next;
+    }
+    this.#parked = entry;
+  }
+  #releaseSend(entry: ChannelEntry<T>): void {
+    const parked = entry.parked;
+    if (parked === null) return;
+    entry.parked = null;
+    if (parked.onAbort !== null) parked.signal!.removeEventListener('abort', parked.onAbort);
+    parked.resolve();
+  }
+  #shift(): T {
+    const entry = this.#head!;
+    this.#head = entry.next;
+    if (this.#head === null) this.#tail = null;
+    this.#length--;
+    this.#queuedSize -= entry.size;
+    if (entry === this.#parked) {
+      this.#parked = entry.next;
+      this.#releaseSend(entry);
+    } else {
+      this.#admittedSize -= entry.size;
+    }
+    if (this.#parked !== null) this.#admitParked();
+    if (this.#head === null && this.#closed) this.#notifyDrained();
+    return entry.value;
+  }
+  /**
+   * Receive the next value in FIFO order.
+   *
+   * Resolves `{ done: false, value }` immediately when a value is queued, or
+   * parks until one is sent. After `close()` drains it resolves `{ done: true }`,
+   * or rejects with the close error. After `cancel()` it resolves done, or
+   * rejects with the cancellation reason. Rejects with the signal's reason when
+   * `options.signal` aborts while parked; no value is consumed in that case.
+   */
+  receive(options?: ChannelOperationOptions): Promise<ReadResult<T>> {
+    if (this.#head !== null) return Promise.resolve(readResult(this.#shift()));
+    if (this.#cancelled || this.#closed) return this.#ended();
+    if (options?.signal != null) return this.#parkAbortableRead(options.signal);
+    // The executor captures only `this`; anything else captured here would make
+    // V8 allocate a closure context on every receive, hand-offs included.
+    return new Promise<ReadResult<T>>((resolve, reject) => {
+      this.#receivers.push({ resolve, reject });
+    });
+  }
+  #ended(): Promise<ReadResult<T>> {
+    const error = this.#terminalError();
+    return error === null ? Promise.resolve(READ_DONE) : Promise.reject(error);
+  }
+  /**
+   * Receive the next value itself rather than a `ReadResult`.
+   *
+   * Identical to `receive()` except at the end: after a clean `close()` or
+   * `cancel()` it rejects with `Error('Channel is closed')` instead of
+   * resolving done. Use it where the end of the channel is exceptional, such as
+   * an accept queue that is always closed with an explicit error.
+   */
+  take(options?: ChannelOperationOptions): Promise<T> {
+    if (this.#head !== null) return Promise.resolve(this.#shift());
+    if (this.#cancelled || this.#closed)
+      return Promise.reject(this.#terminalError() ?? new Error('Channel is closed'));
+    return new Promise<T>((resolve, reject) => {
+      const unwrap = (result: ReadResult<T>): void => {
+        if (result.done) reject(new Error('Channel is closed'));
+        else resolve(result.value);
+      };
+      const signal = options?.signal ?? null;
+      if (signal === null) this.#receivers.push({ resolve: unwrap, reject });
+      else this.#parkAbortable(signal, unwrap, reject);
+    });
+  }
+  #terminalError(): Error | null {
+    return this.#cancelled ? this.#cancelError : this.#closeError;
+  }
+  #parkAbortableRead(signal: AbortSignal): Promise<ReadResult<T>> {
+    return new Promise<ReadResult<T>>((resolve, reject) =>
+      this.#parkAbortable(signal, resolve, reject),
+    );
+  }
+  #parkAbortable(
+    signal: AbortSignal,
+    resolve: (result: ReadResult<T>) => void,
+    reject: (reason: unknown) => void,
+  ): void {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = (): void => {
+      const index = this.#receivers.indexOf(receiver);
+      if (index !== -1) this.#receivers.splice(index, 1);
+      reject(signal.reason);
+    };
+    const receiver: ChannelReceiver<T> = {
+      resolve(result) {
+        signal.removeEventListener('abort', onAbort);
+        resolve(result);
+      },
+      reject(reason) {
+        signal.removeEventListener('abort', onAbort);
+        reject(reason);
+      },
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    this.#receivers.push(receiver);
+  }
+  /**
+   * Remove and return every queued value, oldest first, without waiting.
+   *
+   * Parked sends whose values are taken resolve. Use it to hand a backlog to a
+   * consumer that switches from receiving to a direct callback.
+   */
+  takeAll(): T[] {
+    const values: T[] = [];
+    while (this.#head !== null) values.push(this.#shift());
+    return values;
+  }
+  /**
+   * Stop accepting values; receivers drain what is queued, then see the end.
+   *
+   * Without `error`, drained receivers observe `{ done: true }`. With `error`,
+   * they reject with it after every earlier value. Parked sends keep their
+   * place and still resolve as their values are received. A no-op once the
+   * channel is closed or cancelled, so the first terminal signal wins.
+   */
+  close(error?: Error): void {
+    if (this.#closed || this.#cancelled) return;
+    this.#closed = true;
+    this.#accepting = false;
+    this.#closeError = error ?? null;
+    if (this.#head !== null) return;
+    const receivers = this.#receivers;
+    this.#receivers = [];
+    for (const receiver of receivers) settleEnd(receiver, this.#closeError);
+    this.#notifyDrained();
+  }
+  /**
+   * Consumer-side termination: drop queued values and refuse further sends.
+   *
+   * Parked sends, and pending `writer.close()` drains, reject with `reason` or
+   * a `ChannelCancelledError`. Parked and later receives resolve done without
+   * `reason`, or reject with it. Later sends reject the same way (or with
+   * `Error('Writer is closed')` after `close()`) and `trySend()` returns
+   * `false`. A channel already closed with an error keeps that error when
+   * cancelled without a `reason`, so a failed stream never reads as a clean
+   * end. Idempotent; the first reason wins.
+   */
+  cancel(reason?: Error): void {
+    if (this.#cancelled) return;
+    this.#cancelled = true;
+    this.#accepting = false;
+    // A channel already closed with an error keeps reporting that error.
+    this.#cancelError = reason ?? this.#closeError;
+    const failure = this.#cancelError ?? new ChannelCancelledError();
+    let entry = this.#head;
+    this.#head = this.#tail = this.#parked = null;
+    this.#length = this.#queuedSize = this.#admittedSize = 0;
+    while (entry !== null) {
+      const parked = entry.parked;
+      if (parked !== null) {
+        entry.parked = null;
+        if (parked.onAbort !== null) parked.signal!.removeEventListener('abort', parked.onAbort);
+        parked.reject(failure);
+      }
+      entry = entry.next;
+    }
+    for (const waiter of this.#drainWaiters.splice(0)) waiter.reject(failure);
+    const receivers = this.#receivers;
+    this.#receivers = [];
+    for (const receiver of receivers) settleEnd(receiver, this.#cancelError);
+  }
+  #closeAndDrain(error?: Error): Promise<void> {
+    this.close(error);
+    if (this.#head === null) return RESOLVED;
+    return new Promise<void>((resolve, reject) => this.#drainWaiters.push({ resolve, reject }));
+  }
+  #notifyDrained(): void {
+    if (this.#head !== null || this.#drainWaiters.length === 0) return;
+    for (const waiter of this.#drainWaiters.splice(0)) waiter.resolve();
+  }
+  /** Iterate received values through `reader`. */
+  [Symbol.asyncIterator](): AsyncIterator<T> {
+    return this.reader;
+  }
+  /** Cancel the channel when leaving an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    this.cancel();
+    return RESOLVED;
   }
 }
 /**
- * Unbounded in-memory Writer/Reader pair.
+ * `Channel` with no capacity limit: sends never wait for a receiver.
  *
- * Writes resolve after appending to an internal linked FIFO, without waiting
- * for a reader. Reads remove values from the head in constant time. The queue
- * has no capacity limit, so a producer can retain arbitrary memory if it
- * outpaces its consumer. Writer close drains accepted values before EOF;
- * reader close releases unread values.
+ * Equivalent to `new Channel({ highWaterMark: Infinity })`. Writes resolve
+ * after appending to the FIFO, so a producer that outpaces its consumer retains
+ * arbitrary memory; prefer a finite `highWaterMark` unless that is acceptable.
+ * Writer close drains accepted values before EOF; reader close releases unread
+ * values.
  *
  * ```ts no_run
  * import { UnboundedChannel } from 'fino:stream';
@@ -3320,15 +3617,9 @@ export class Channel<T> {
  * for await (const value of channel.reader) console.log(value);
  * ```
  */
-export class UnboundedChannel<T> {
-  /** Writer that accepts values into the unbounded FIFO. */
-  readonly writer: Writer<T>;
-  /** Reader that removes accepted values in FIFO order. */
-  readonly reader: Reader<T>;
-  /** Create an empty unbounded channel. */
-  constructor() {
-    const state = new UnboundedChannelState<T>();
-    this.writer = new Writer(state);
-    this.reader = new Reader(state);
+export class UnboundedChannel<T> extends Channel<T> {
+  /** Create an empty unbounded channel, optionally with a custom `size()` for `queuedSize`. */
+  constructor(options: Omit<ChannelOptions<T>, 'highWaterMark'> = {}) {
+    super({ ...options, highWaterMark: Infinity });
   }
 }

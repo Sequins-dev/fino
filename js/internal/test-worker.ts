@@ -14,6 +14,7 @@
  */
 import { recordRealmState } from 'internal:scheduler-native';
 import { env } from '../process.ts';
+import { SerialExecutor } from './serial-executor.ts';
 import { allowInternalForTests } from 'internal:loader-hooks';
 import { port } from 'fino:realm/self';
 import { runShutdownHooks } from 'internal:shutdown';
@@ -109,16 +110,12 @@ export default async function runTestFile(
   report('registered');
   const count = loadError === undefined ? prepared!.count : 1;
   let remaining = count;
-  let finish!: () => void;
-  const finished = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: finished, resolve: finish } = Promise.withResolvers<void>();
   const started = new Set<number>();
-  let executionTail = Promise.resolve();
-  let acknowledgeCompletion!: () => void;
-  const completionAcknowledged = new Promise<void>((resolve) => {
-    acknowledgeCompletion = resolve;
-  });
+  // Groups run one at a time in start order; one failing group never stalls later ones.
+  const executions = new SerialExecutor();
+  const { promise: completionAcknowledged, resolve: acknowledgeCompletion } =
+    Promise.withResolvers<void>();
   const onMessage = (event: Event) => {
     const message = (event as MessageEvent).data as
       | TestGroupStart
@@ -132,7 +129,7 @@ export default async function runTestFile(
     const index = message.index;
     if (!Number.isSafeInteger(index) || index < 0 || index >= count || started.has(index)) return;
     started.add(index);
-    executionTail = executionTail.then(async () => {
+    void executions.run(async () => {
       let result: TestGroupResult;
       if (loadError !== undefined) {
         result = {

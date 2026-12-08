@@ -40,6 +40,7 @@
  * @internal
  */
 import { Facade } from '../../realm/index.ts';
+import { Channel } from '../stream.ts';
 import { registerShutdownHook } from '../shutdown.ts';
 import { createStoreFacade } from '../store/facade.ts';
 import type { JobsService, JobProcessor } from './service.ts';
@@ -114,8 +115,9 @@ class InlineRelay implements JobProcessor {
   readonly taskNames: string[];
   /** Maximum number of calls the service keeps in flight against this relay at once. */
   readonly capacity: number;
-  #buffer: JobsWireCall[] = [];
-  #takers: ((call: JobsWireCall) => void)[] = [];
+  // Due calls waiting for the client; unbounded because `capacity` already
+  // bounds how many calls the service keeps in flight against this relay.
+  #calls = new Channel<JobsWireCall>({ highWaterMark: Infinity });
   #pending = new Map<string, (result: JobsWireResult) => void>();
   constructor(taskNames: string[], capacity: number) {
     this.taskNames = taskNames;
@@ -130,9 +132,7 @@ class InlineRelay implements JobProcessor {
   run(call: JobsWireCall): Promise<JobsWireResult> {
     return new Promise<JobsWireResult>((resolve) => {
       this.#pending.set(call.jobId, resolve);
-      const taker = this.#takers.shift();
-      if (taker !== undefined) taker(call);
-      else this.#buffer.push(call);
+      this.#calls.trySend(call);
     });
   }
   /**
@@ -141,9 +141,7 @@ class InlineRelay implements JobProcessor {
    * which loops on this method forever.
    */
   next(): Promise<JobsWireCall> {
-    const buffered = this.#buffer.shift();
-    if (buffered !== undefined) return Promise.resolve(buffered);
-    return new Promise<JobsWireCall>((resolve) => this.#takers.push(resolve));
+    return this.#calls.take();
   }
   /**
    * Report the result of an inline call, resolving the `run` promise parked

@@ -27,6 +27,7 @@ import { Database, type DatabaseConnection, type DbValue } from 'fino:database';
 import { v7 as uuidv7 } from 'fino:uuid';
 import type { WorkflowState } from 'fino:workflow';
 import type { Store } from 'fino:store';
+import { SerialExecutor } from 'internal:serial-executor';
 
 /**
  * The lifecycle state of a job, stored verbatim in the `status` column.
@@ -414,14 +415,14 @@ export function isTerminalJobStatus(status: JobStatus): boolean {
 export class JobsStore {
   #db: DatabaseConnection;
   /**
-   * Private property `#last` — tail of the internal operation queue. The
-   * sqlite bindings cannot interleave statement execution across await
-   * points on one connection (it segfaults), so every store operation runs
-   * strictly after the previous one.
+   * Private property `#serial` — the internal operation queue. The sqlite
+   * bindings cannot interleave statement execution across await points on one
+   * connection (it segfaults), so every store operation runs strictly after
+   * the previous one. Operations never nest, so the gate cannot self-deadlock.
    *
    * @internal
    */
-  #last: Promise<unknown> = Promise.resolve();
+  #serial = new SerialExecutor();
   private constructor(db: DatabaseConnection) {
     this.#db = db;
   }
@@ -431,12 +432,7 @@ export class JobsStore {
    * @internal
    */
   #op<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#last.then(fn, fn);
-    this.#last = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+    return this.#serial.run(fn);
   }
   /**
    * Open (and create/migrate) a jobs store at `path`.

@@ -88,6 +88,7 @@ import {
   type CoverageRealmContext,
 } from 'internal:coverage';
 import { UnboundedChannel } from '../internal/stream.ts';
+import { SerialExecutor } from '../internal/serial-executor.ts';
 // Pre-cache OTel topic instances for realm lifecycle events.
 // Gated on hasSubscribers so realms that don't use OTel pay no cost.
 const _topicRealmSpawn = topic(otelRuntimeTopic('realm', 'spawn', 'start'));
@@ -2210,8 +2211,19 @@ export class Realm<F extends RealmFn = RealmFn> {
    * @internal
    */
   #activeChildPort: ProcessPort | null = null;
-  /** Parent-owned writes triggered by child runtime envelopes. @internal */
-  #channelWork: Promise<void> = Promise.resolve();
+  /** Parent-owned writes triggered by child runtime envelopes, run in arrival order. @internal */
+  #channelWork = new SerialExecutor();
+  /** First failure among `#channelWork` writes, reported at the completion barrier. @internal */
+  #channelFailure: { error: unknown } | null = null;
+  /**
+   * Wait for every channel write accepted so far, then report the first failure.
+   *
+   * @internal
+   */
+  async #channelBarrier(): Promise<void> {
+    await this.#channelWork.drain();
+    if (this.#channelFailure !== null) throw this.#channelFailure.error;
+  }
   /** Route final child coverage through the parent-owned artifact writer. @internal */
   #configureCoveragePort(
     port: RealmPort | ProcessPort,
@@ -2220,7 +2232,11 @@ export class Realm<F extends RealmFn = RealmFn> {
     if (coverage === undefined) return;
     port._addControlHandler((envelope: Envelope, value: unknown) => {
       if (envelope.kind !== EnvelopeKind.Coverage) return false;
-      this.#channelWork = this.#channelWork.then(() => acceptRealmCoverage(coverage, value));
+      this.#channelWork
+        .run(() => acceptRealmCoverage(coverage, value))
+        .catch((error: unknown) => {
+          this.#channelFailure ??= { error };
+        });
       return true;
     });
   }
@@ -2325,7 +2341,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       removeRead(scheduled.completionFd);
       port.close();
       closeScheduledRealm(scheduled.handle);
-      await this.#channelWork;
+      await this.#channelBarrier();
       if (status.kind === 'error') {
         const message = status.error ?? 'scheduled realm failed';
         const error = new Error(message.replace(/^Error:\s*/, '').split('\n', 1)[0]);
@@ -2604,7 +2620,7 @@ export class Realm<F extends RealmFn = RealmFn> {
         reject,
       );
     })
-      .then(() => this.#channelWork)
+      .then(() => this.#channelBarrier())
       .finally(() => (this.#activeChildPort ?? this.port).close());
     return this.#processCompletion;
   }

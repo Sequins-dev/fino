@@ -62,6 +62,7 @@ import {
   nodeIdFromId,
 } from './protocol.ts';
 import { serialize, deserialize } from 'internal:serializer';
+import { ReorderBuffer } from '../reorder-buffer.ts';
 import {
   decodeEnvelope,
   encodeEnvelope,
@@ -161,10 +162,6 @@ interface RealmRelay {
 }
 type PortMessage = Extract<ClusterMessage, { t: 'PORT_MSG' }>;
 type RealmExitMessage = Extract<ClusterMessage, { t: 'REALM_EXIT' }>;
-interface PortSequenceState {
-  next: number;
-  pending: Map<number, PortMessage>;
-}
 // ---------------------------------------------------------------------------
 // ClusterClient
 // ---------------------------------------------------------------------------
@@ -244,7 +241,7 @@ export class ClusterClient {
    */
   #exitedRealms = new Map<string, string | undefined>();
   /** Inbound frames buffered until each source port's next sequence arrives. */
-  #inboundPortSequences = new Map<string, PortSequenceState>();
+  #inboundPortSequences = new Map<string, ReorderBuffer<PortMessage>>();
   /** Exit frames waiting for every preceding port message to be delivered. */
   #pendingRealmExits = new Map<string, RealmExitMessage>();
   /** Next sequence number for each local source port. */
@@ -595,22 +592,15 @@ export class ClusterClient {
   }
   /** Buffer out-of-order streams and return the newly contiguous frames. */
   #takeOrderedPortMessages(msg: PortMessage): PortMessage[] {
-    let state = this.#inboundPortSequences.get(msg.fromPort);
-    if (!state) {
-      state = { next: 1, pending: new Map() };
-      this.#inboundPortSequences.set(msg.fromPort, state);
+    let buffer = this.#inboundPortSequences.get(msg.fromPort);
+    if (!buffer) {
+      buffer = new ReorderBuffer<PortMessage>(1);
+      this.#inboundPortSequences.set(msg.fromPort, buffer);
     }
-    if (msg.seq < state.next || state.pending.has(msg.seq)) return [];
-    state.pending.set(msg.seq, msg);
-    const ready: PortMessage[] = [];
-    while (state.pending.has(state.next)) {
-      ready.push(state.pending.get(state.next)!);
-      state.pending.delete(state.next++);
-    }
-    return ready;
+    return buffer.accept(msg.seq, msg);
   }
   #deliveredPortSequence(fromPort: string): number {
-    return (this.#inboundPortSequences.get(fromPort)?.next ?? 1) - 1;
+    return this.#inboundPortSequences.get(fromPort)?.released ?? 0;
   }
   /** Deliver one ordered port frame to its local parent port or child relay. */
   #deliverPortMessage(msg: PortMessage): void {

@@ -146,7 +146,7 @@
   "js/internal/ui/preview-tui.ts": 4,
   "js/jobs.ts": 2,
   "js/jsonrpc.ts": 5,
-  "js/model/hub.ts": 2,
+  "js/model/hub.ts": 1,
   "js/module.ts": 1,
   "js/net/dns.ts": 2,
   "js/net/http.ts": 1,

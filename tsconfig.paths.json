@@ -1006,6 +1006,9 @@
       "internal:loader": [
         "./js/internal/loader.ts"
       ],
+      "internal:map-concurrent": [
+        "./js/internal/map-concurrent.ts"
+      ],
       "internal:metal": [
         "./js/internal/metal/memory.ts"
       ],
@@ -1236,6 +1239,9 @@
       ],
       "internal:realm/transport-port": [
         "./js/internal/realm/transport-port.ts"
+      ],
+      "internal:reorder-buffer": [
+        "./js/internal/reorder-buffer.ts"
       ],
       "internal:repl-handler": [
         "./js/internal/repl/handler.ts"

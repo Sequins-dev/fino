@@ -771,10 +771,8 @@ export class H3ServerDriver {
               conn.addEventListener('close', () => resolve(), { once: true });
               conn.addEventListener('error', () => resolve(), { once: true });
             });
-      let resolveLocalStreamsReady!: () => void;
-      const localStreamsReady = new Promise<void>((resolve) => {
-        resolveLocalStreamsReady = resolve;
-      });
+      const { promise: localStreamsReady, resolve: resolveLocalStreamsReady } =
+        Promise.withResolvers<void>();
       // Install the incoming-stream hook early so bidirectional streams from the
       // client are captured even if they arrive during local setup. The hook
       // bypasses the QuicStreamEvent/EventTarget/#streamQueue path (the driver is

@@ -5,7 +5,7 @@
  */
 
 import { Event, EventTarget } from '../../../globals/eventtarget.ts';
-import { BytesReader, BytesWriter } from '../../stream.ts';
+import { BytesReader, BytesWriter, Channel } from '../../stream.ts';
 import * as loop from '../../runtime/loop.ts';
 import {
   lib as fileLib,
@@ -345,7 +345,6 @@ const {
   RealQuicDatagramTransportFactory,
   realQuicDatagramTransportFactory,
   requireQuic,
-  AsyncQueue,
   ByteQueue,
   QuicBytesReader,
   QuicBytesWriter,
@@ -597,7 +596,8 @@ export class QuicConnection extends EventTarget {
     (_, i) => new Uint8Array(this.#ptrArena, i * _PTR_SIZE, _PTR_SIZE),
   );
   #pathCache = new Map<string, NativePath>();
-  #streamQueue = new AsyncQueue<QuicStream>('QUIC connection is closed');
+  // Closed only with an explicit error, so take() drains then rejects with it.
+  #streamQueue = new Channel<QuicStream>({ highWaterMark: Infinity });
   #incomingStreamHook: ((stream: QuicStream) => void) | null = null;
   #datagramQueue = new ByteQueue();
   #streams = new Map<number, QuicStream>();
@@ -1098,7 +1098,7 @@ export class QuicConnection extends EventTarget {
    * ```
    */
   acceptStream(): Promise<QuicStream> {
-    return this.#streamQueue.shift();
+    return this.#streamQueue.take();
   }
   // Internal fast path for the h3 drivers: when set, incoming streams are handed
   // straight to this callback (deferred past the native callback) instead of
@@ -1112,7 +1112,7 @@ export class QuicConnection extends EventTarget {
   set [quicIncomingStreamHook](hook: ((stream: QuicStream) => void) | null) {
     this.#incomingStreamHook = hook;
     if (hook !== null) {
-      const backlog = this.#streamQueue.drainBuffered();
+      const backlog = this.#streamQueue.takeAll();
       for (const stream of backlog) hook(stream);
     }
   }
@@ -3704,10 +3704,10 @@ export class QuicConnection extends EventTarget {
         }
         if (inNativeCallback()) {
           this.#dispatch(new QuicStreamEvent('stream', { stream }));
-          this.#streamQueue.push(stream);
+          this.#streamQueue.trySend(stream);
           return stream;
         }
-        this.#streamQueue.push(stream);
+        this.#streamQueue.trySend(stream);
         this.#dispatch(new QuicStreamEvent('stream', { stream }));
       }
     }

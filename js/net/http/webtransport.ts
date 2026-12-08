@@ -404,17 +404,7 @@ type PromiseState<T> = {
 const kFromHttp3 = Symbol('WebTransport.fromHttp3');
 const kAcceptIncomingQuicStream = Symbol('WebTransport.acceptIncomingQuicStream');
 function deferred<T>(): PromiseState<T> {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return {
-    promise,
-    resolve,
-    reject,
-  };
+  return Promise.withResolvers<T>();
 }
 /**
  * WebTransport session over HTTP/3.

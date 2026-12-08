@@ -802,12 +802,11 @@ export class H3ClientSession {
     })();
     const body = bodySourceFromInit(url, init);
     const responsePromise = new Promise<Response>((resolve, reject) => {
-      let trailerResolve!: (headers: Headers) => void;
-      let trailerReject!: (reason: unknown) => void;
-      const trailers = new Promise<Headers>((trResolve, trReject) => {
-        trailerResolve = trResolve;
-        trailerReject = trReject;
-      });
+      const {
+        promise: trailers,
+        resolve: trailerResolve,
+        reject: trailerReject,
+      } = Promise.withResolvers<Headers>();
       void trailers.catch(() => {});
       const pending: PendingRequest = {
         method: method.toUpperCase(),

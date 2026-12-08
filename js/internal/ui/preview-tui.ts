@@ -147,10 +147,7 @@ export async function runPreviewTui(groups: PreviewGroup[]): Promise<void> {
     return args;
   };
 
-  let finish!: () => void;
-  const done = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: done, resolve: finish } = Promise.withResolvers<void>();
   const view = (): VNode => {
     const preview = findPreview(groups, selected.get());
     const args = preview === undefined ? undefined : argsFor(preview);

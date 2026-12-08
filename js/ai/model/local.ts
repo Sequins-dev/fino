@@ -71,6 +71,7 @@ import { dirname, join } from 'fino:file/path';
 import { HttpClient } from 'fino:net/http/client';
 import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
 import { ModelStreamImpl } from 'internal:ai/shared';
+import { SerialExecutor } from 'internal:serial-executor';
 import type { ClientLike, ResponseLike } from 'internal:ai/shared';
 const DEFAULT_MAX_TOKENS = 512;
 const DEFAULT_CACHE_DIR = '.fino/models';
@@ -1150,7 +1151,8 @@ class LocalLlamaModel implements Model {
     topK?: number;
     stopSequences: string[];
   };
-  #queue: Promise<unknown> = Promise.resolve();
+  // One llama.cpp context: generations run one at a time, failures do not block later ones.
+  #generations = new SerialExecutor();
   #closed = false;
   constructor(id: string, bindings: LocalLlamaBindings, handle: unknown, opts: LocalModelOptions) {
     this.id = id;
@@ -1216,9 +1218,9 @@ class LocalLlamaModel implements Model {
       topK: this.#defaults.topK,
       stopSequences: req.stopSequences ?? this.#defaults.stopSequences,
     };
-    const run = this.#queue.then(() => this.#bindings.generate(this.#handle, prompt, options));
-    this.#queue = run.catch(() => undefined);
-    return await run;
+    return await this.#generations.run(() =>
+      this.#bindings.generate(this.#handle, prompt, options),
+    );
   }
 }
 /**

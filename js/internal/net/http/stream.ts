@@ -46,6 +46,7 @@
  *
  * @internal
  */
+import { Channel } from '../../stream.ts';
 /**
  * Protocol-neutral HTTP stream identifier.
  *
@@ -225,10 +226,6 @@ export class HttpStreamError extends Error {
     this.protocolCode = options.protocolCode ?? null;
   }
 }
-interface QueueWaiter {
-  resolve(value: IteratorResult<Uint8Array>): void;
-  reject(reason: unknown): void;
-}
 /**
  * Construction options for `HttpBodyQueue`.
  *
@@ -259,7 +256,10 @@ const DEFAULT_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 /**
  * Bounded async byte queue shared by HTTP/2 and HTTP/3 streams.
  *
- * This is the concrete backing for `HttpStreamBody`. The producer side
+ * This is the concrete backing for `HttpStreamBody`: an HTTP policy adapter
+ * over a byte-sized `Channel` (`highWaterMark` = `maxBufferedBytes`,
+ * `size` = `byteLength`) that adds received-byte accounting, the `closed`
+ * promise, and the flow-control/cancellation error mapping. The producer side
  * (`push`, `close`, `error`) is synchronous so native protocol callbacks can
  * decide immediately whether a stream exceeded local buffering limits and reset
  * accordingly. The consumer side is a normal async iterator, so request and
@@ -297,17 +297,12 @@ const DEFAULT_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
  * @internal
  */
 export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
-  #chunks: Uint8Array[] = [];
-  #waiters: QueueWaiter[] = [];
+  readonly #channel: Channel<Uint8Array>;
   #closed = false;
   #error: unknown = null;
-  #queuedBytes = 0;
   #receivedBytes = 0;
-  readonly #maxBufferedBytes: number;
   readonly #onCancel: ((reason: unknown) => void | Promise<void>) | null;
-  readonly #closedPromise: Promise<void>;
-  #resolveClosed!: () => void;
-  #rejectClosed!: (reason: unknown) => void;
+  readonly #closedPromise: PromiseWithResolvers<void>;
   /**
    * Create an empty queue, optionally overriding the buffered-byte bound and
    * installing a consumer-cancellation hook for the protocol driver.
@@ -315,13 +310,13 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
    * With no options the bound defaults to 16 MiB.
    */
   constructor(options: HttpBodyQueueOptions = {}) {
-    this.#maxBufferedBytes = options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES;
-    this.#onCancel = options.onCancel ?? null;
-    this.#closedPromise = new Promise<void>((resolve, reject) => {
-      this.#resolveClosed = resolve;
-      this.#rejectClosed = reject;
+    this.#channel = new Channel<Uint8Array>({
+      highWaterMark: options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES,
+      size: byteLengthOf,
     });
-    void this.#closedPromise.catch(() => {});
+    this.#onCancel = options.onCancel ?? null;
+    this.#closedPromise = Promise.withResolvers<void>();
+    void this.#closedPromise.promise.catch(() => {});
   }
   /** Total non-empty bytes accepted by `push()` since construction. */
   get receivedBytes(): number {
@@ -329,7 +324,7 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
   }
   /** Bytes currently buffered and awaiting consumer reads. */
   get queuedBytes(): number {
-    return this.#queuedBytes;
+    return this.#channel.queuedSize;
   }
   /**
    * Promise that resolves once EOF is reached and rejects if the stream errors.
@@ -339,7 +334,7 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
    * safe to read `closed` lazily without triggering an unhandled rejection.
    */
   get closed(): Promise<void> {
-    return this.#closedPromise;
+    return this.#closedPromise.promise;
   }
   /**
    * Offer one body chunk to the queue.
@@ -355,29 +350,17 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
    * the driver can treat a `false` return as a signal to reset the stream.
    */
   push(chunk: Uint8Array): boolean {
+    const length = chunk.byteLength;
+    if (length === 0) return !this.#closed && this.#error === null;
+    // The channel closes with this queue, so a terminal queue fails trySend
+    // too; checking terminal state only on failure keeps the hot path short.
+    if (this.#channel.trySend(chunk)) {
+      this.#receivedBytes += length;
+      return true;
+    }
     if (this.#closed || this.#error !== null) return false;
-    if (chunk.byteLength === 0) return true;
-    if (
-      this.#queuedBytes + chunk.byteLength > this.#maxBufferedBytes &&
-      this.#waiters.length === 0
-    ) {
-      this.error(
-        new HttpStreamError('flow-control', 'HTTP body queue exceeded buffered byte limit'),
-      );
-      return false;
-    }
-    this.#receivedBytes += chunk.byteLength;
-    const waiter = this.#waiters.shift();
-    if (waiter) {
-      waiter.resolve({
-        done: false,
-        value: chunk,
-      });
-    } else {
-      this.#chunks.push(chunk);
-      this.#queuedBytes += chunk.byteLength;
-    }
-    return true;
+    this.error(new HttpStreamError('flow-control', 'HTTP body queue exceeded buffered byte limit'));
+    return false;
   }
   /**
    * Signal end-of-body.
@@ -389,64 +372,51 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
   close(): void {
     if (this.#closed || this.#error !== null) return;
     this.#closed = true;
-    this.#resolveClosed();
-    const waiters = this.#waiters.splice(0);
-    for (const waiter of waiters)
-      waiter.resolve({
-        done: true,
-        value: undefined as any,
-      });
+    this.#closedPromise.resolve();
+    this.#channel.close();
   }
   /**
    * Fault the stream, rejecting `closed` and all pending or future reads.
    *
-   * Pass an `HttpStreamError` describing the transport failure so consumers can
-   * branch on its `code`. A no-op if the queue is already closed or errored, so
-   * the first terminal signal wins.
+   * Chunks already buffered are still delivered before the rejection. A reason
+   * that is not an `Error` (including `undefined`) is wrapped in a `transport`
+   * `HttpStreamError` so the body never reads as a clean EOF. Pass an
+   * `HttpStreamError` describing the transport failure so consumers can branch
+   * on its `code`. A no-op if the queue is already closed or errored, so the
+   * first terminal signal wins.
    */
   error(reason: unknown): void {
     if (this.#closed || this.#error !== null) return;
-    this.#error = reason;
-    this.#rejectClosed(reason);
-    const waiters = this.#waiters.splice(0);
-    for (const waiter of waiters) waiter.reject(reason);
+    // A missing or non-Error reason must still fail the body: the channel
+    // treats close() without an error as a clean EOF, which would hide a
+    // truncated body.
+    const error =
+      reason instanceof Error
+        ? reason
+        : new HttpStreamError('transport', `HTTP body stream failed: ${String(reason)}`);
+    this.#error = error;
+    this.#closedPromise.reject(error);
+    this.#channel.close(error);
   }
   async #cancel(reason: unknown): Promise<void> {
     if (this.#error !== null) return;
-    this.#chunks.length = 0;
-    this.#queuedBytes = 0;
-    if (this.#closed) return;
+    if (this.#closed) {
+      this.#channel.cancel();
+      return;
+    }
     const error =
       reason instanceof HttpStreamError
         ? reason
         : new HttpStreamError('cancelled', 'HTTP body consumption was cancelled');
-    this.error(error);
+    this.#error = error;
+    this.#closedPromise.reject(error);
+    this.#channel.cancel(error);
     if (this.#onCancel !== null) await this.#onCancel(reason);
   }
   [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+    const channel = this.#channel;
     return {
-      next: () => {
-        if (this.#chunks.length > 0) {
-          const value = this.#chunks.shift()!;
-          this.#queuedBytes -= value.byteLength;
-          return Promise.resolve({
-            done: false,
-            value,
-          });
-        }
-        if (this.#error !== null) return Promise.reject(this.#error);
-        if (this.#closed)
-          return Promise.resolve({
-            done: true,
-            value: undefined as any,
-          });
-        return new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
-          this.#waiters.push({
-            resolve,
-            reject,
-          });
-        });
-      },
+      next: () => channel.receive() as Promise<IteratorResult<Uint8Array>>,
       return: async (reason?: unknown) => {
         await this.#cancel(reason);
         return {
@@ -456,6 +426,9 @@ export class HttpBodyQueue implements AsyncIterable<Uint8Array> {
       },
     };
   }
+}
+function byteLengthOf(chunk: Uint8Array): number {
+  return chunk.byteLength;
 }
 /**
  * Convert a numeric HTTP/2 stream ID to the shared `HttpStreamId` bigint form.
