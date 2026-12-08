@@ -235,6 +235,8 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
   #operations = 0;
   #called = false;
   #terminated = false;
+  /** Aborted by terminate() so granted subprocesses die with the sandbox. */
+  #lifetime = new AbortController();
   /**
    * Validate grants and prepare source for a deny-by-default process Realm.
    *
@@ -455,6 +457,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
                 },
                 process: { allowedBinaries: [executable] },
               } satisfies ProcessSandboxOptions);
+            if (this.#lifetime.signal.aborted) throw this.#lifetime.signal.reason;
             const process = new Process(executable, argv, {
               env: options.subprocess?.environment ?? {},
               sandbox: policy,
@@ -475,6 +478,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
                   ]);
                 },
                 {
+                  signal: this.#lifetime.signal,
                   timeoutMs,
                   timeoutReason: new SandboxDeniedError(
                     'resource.wallClock',
@@ -561,11 +565,13 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
     }
   }
   /**
-   * Stop the process Realm. Repeated calls are harmless.
+   * Stop the process Realm and kill any granted subprocess it is still running.
+   * Repeated calls are harmless.
    */
   terminate(): void {
     if (this.#terminated) return;
     this.#terminated = true;
+    this.#lifetime.abort(new Error('AI sandbox is terminated'));
     for (const realm of this.#active) realm.terminate({ force: true });
     this.#active.clear();
   }
