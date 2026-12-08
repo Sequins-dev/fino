@@ -393,3 +393,45 @@ describe('agent memory', () => {
     }
   });
 });
+
+describe('SqliteMemory search index', () => {
+  it('sees rows written through another handle on the same file', async (t) => {
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    const a = await SqliteMemory.open({ path, embedder: keywordEmbedder(), fs });
+    const b = await SqliteMemory.open({ path, embedder: keywordEmbedder(), fs });
+    try {
+      const input = (text: string, embedding: number[]) => ({
+        text,
+        scope: { type: 'shared' as const, namespace: 'ws' },
+        labels: {},
+        importance: 0.5,
+        createdAt: 1,
+        expiresAt: null,
+        embedding: new Float32Array(embedding),
+      });
+      await a.put(input('refund policy', [1, 0, 0, 0]));
+      await b.put(input('deploy steps', [0, 1, 0, 0]));
+      const query = { namespace: 'ws', embedding: new Float32Array([1, 0, 0, 0]), limit: 5 };
+      t.deepEqual(
+        (await b.search(query)).map((hit) => [hit.text, hit.similarity]),
+        [
+          ['refund policy', 1],
+          ['deploy steps', 0],
+        ],
+      );
+      await a.put(input('refund window', [1, 0, 0, 0]));
+      t.deepEqual((await b.search({ ...query, limit: 2 })).map((hit) => hit.text).sort(), [
+        'refund policy',
+        'refund window',
+      ]);
+      t.deepEqual(await b.search({ ...query, namespace: 'other' }), [], 'namespaces stay isolated');
+    } finally {
+      await a.close();
+      await b.close();
+      try {
+        await fs.unlink(path);
+      } catch {}
+    }
+  });
+});

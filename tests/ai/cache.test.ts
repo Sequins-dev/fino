@@ -273,3 +273,77 @@ describe('fino:ai/cache exact keys', () => {
     );
   });
 });
+
+describe('fino:ai/cache semantic index', () => {
+  function vectorEmbedder(vectors: Record<string, number[]>, dimensions = 2): EmbeddingModel {
+    return {
+      id: 'vectors',
+      name: 'vectors',
+      provider: 'test',
+      dimensions,
+      async embed(texts: string[]) {
+        return texts.map((text) => {
+          const key = Object.keys(vectors).find((word) => text.includes(word));
+          return new Float32Array(key ? vectors[key]! : [0, 1]);
+        });
+      },
+    };
+  }
+  const ask = (content: string) => ({ messages: [{ role: 'user' as const, content }] });
+
+  it('scores persisted lookups by cosine similarity, like in-memory ones', async (t) => {
+    // cos([1,0],[3,4]) = 0.6 while the old sqlite-vec score was 1/(1+L2) ≈ 0.26.
+    const embedder = vectorEmbedder({ alpha: [1, 0], beta: [3, 4] });
+    const path = `/tmp/fino-ai-cache-semantic-${Math.floor(Math.random() * 1e9)}.db`;
+    for (const persisted of [false, true]) {
+      const base = fakeModel();
+      const model = cachedModel(base, {
+        cache: cache(memoryStore()),
+        semantic: {
+          cache: cache(memoryStore()),
+          embedder,
+          threshold: 0.55,
+          ...(persisted ? { path: `${path}.${Date.now()}` } : {}),
+        },
+      });
+      await model.generate(ask('alpha'));
+      const hit = await model.generate(ask('beta'));
+      t.equal(base.calls, 1, `${persisted ? 'persisted' : 'memory'} index hits at cosine 0.6`);
+      t.ok(Math.abs((hit.providerMetadata?.finoCache as { score: number }).score - 0.6) < 1e-6);
+    }
+  });
+
+  it('stops matching a vector once its record expires from the semantic cache', async (t) => {
+    let now = 0;
+    const clock = { now: () => now };
+    const base = fakeModel();
+    const model = cachedModel(base, {
+      cache: cache(memoryStore({ clock }), { clock }),
+      ttlMs: 100,
+      semantic: { cache: cache(memoryStore({ clock }), { clock }), embedder: fakeEmbedder() },
+    });
+    await model.generate(ask('refund please'));
+    await model.generate(ask('I want a refund now'));
+    t.equal(base.calls, 1, 'semantic hit while fresh');
+    now = 1_000;
+    const miss = await model.generate(ask('return my refund'));
+    t.equal(base.calls, 2, 'expired record is not served');
+    t.deepEqual(miss.providerMetadata?.finoCache, { hit: false, tier: null });
+  });
+
+  it('persists the vector index at path across cachedModel instances', async (t) => {
+    const path = `/tmp/fino-ai-cache-semantic-${Math.floor(Math.random() * 1e9)}.db`;
+    const records = cache(memoryStore());
+    const make = (base: Model) =>
+      cachedModel(base, {
+        cache: cache(memoryStore()),
+        semantic: { cache: records, embedder: fakeEmbedder(), path },
+      });
+    const first = fakeModel();
+    await make(first).generate(ask('refund please'));
+    const second = fakeModel();
+    const hit = await make(second).generate(ask('return it'));
+    t.equal(second.calls, 0, 'a new instance finds the persisted vector');
+    t.equal((hit.providerMetadata?.finoCache as { tier: string }).tier, 'semantic');
+  });
+});

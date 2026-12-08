@@ -17,9 +17,9 @@
  * - **Semantic** — opt-in via `semantic`. The user-facing request text
  *   (system prompt plus role-prefixed message text) is embedded, and a prior
  *   result is reused when its similarity score meets the configured
- *   threshold. Lookup is a brute-force cosine scan over an index kept in the
- *   semantic cache, or a sqlite-vec KNN query when a `path` is configured and
- *   vector support is available.
+ *   threshold. Lookup is an exact cosine search over a `VectorIndex`
+ *   (`fino:ml/vector`), the same index `fino:ai/memory` uses, so a threshold
+ *   means cosine similarity whether or not the index is persisted.
  *
  * Both `generate()` and `stream()` are cached. A streamed miss forwards
  * provider events unchanged while recording them; a hit replays an
@@ -50,13 +50,13 @@
  * ```
  */
 import type { Cache } from 'fino:cache';
-import { Database, vec } from 'fino:database/sqlite';
+import { VectorIndex } from 'fino:ml/vector';
+import { sqliteStore } from 'fino:store';
 import type { FileSystem } from 'internal:file/provider';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { canonicalKey } from 'internal:value/canonical';
-import { cosineSimilarity } from 'fino:ml/metrics';
 import type {
-  EmbeddingModel,
+  Embedder,
   GenerateRequest,
   GenerateResult,
   Model,
@@ -72,12 +72,16 @@ import type {
  * entirely — for both lookup and writes — on requests with tool context
  * (declared `tools`, or `tool_use`/`tool_result` message parts).
  *
- * By default the index of embeddings and results lives in `cache` under a
- * reserved key and is scanned with brute-force cosine similarity, which suits
- * small working sets. Setting `path` adds a persistent SQLite store queried
- * via sqlite-vec KNN; when the sqlite-vec extension is unavailable or the
- * embedder reports zero `dimensions`, lookup silently falls back to the
- * in-cache index.
+ * Embeddings go into a cosine `VectorIndex` from `fino:ml/vector`, one per
+ * options object, and the result each one points at is stored in `cache`
+ * with the same TTL as the exact tier. The index is process-local unless
+ * `path` is set, in which case its vectors persist in a SQLite `fino:store`
+ * at that path. A hit is served only while its record is still in `cache`;
+ * a vector whose record expired is dropped from the index on the next lookup
+ * that reaches it, so pair a persistent `path` with a durable `cache` to
+ * keep hits across restarts. The index width is the embedder's
+ * `dimensions`, or the width of the first embedding when that is `0`;
+ * embeddings of any other width are ignored.
  *
  * ```ts no_run
  * import { cache } from 'fino:cache';
@@ -98,13 +102,13 @@ import type {
  * ```
  */
 export interface SemanticCacheOptions {
-  /** Cache holding the semantic index of embeddings and cached results. */
+  /** Cache holding semantically matched results, keyed by their exact key. */
   cache: Cache;
   /** Embedding model used to compare request text. */
-  embedder: EmbeddingModel;
+  embedder: Embedder;
   /** Minimum similarity score for a semantic hit. Defaults to `0.92`. */
   threshold?: number;
-  /** Optional SQLite database path for sqlite-vec backed semantic lookup. */
+  /** Optional SQLite database path that persists the semantic vector index. */
   path?: string;
   /** Optional filesystem provider for the semantic SQLite store. */
   fs?: FileSystem;
@@ -136,8 +140,9 @@ export interface CachedModelOptions {
   /** Exact cache backend. */
   cache: Cache;
   /**
-   * TTL applied to stored exact entries and to the in-cache semantic index.
-   * Rows in a `path`-backed semantic SQLite store are not expired.
+   * TTL applied to stored exact entries and to semantically matched records.
+   * A persisted semantic vector outlives its record but stops matching once
+   * the record expires.
    */
   ttlMs?: number;
   /** Optional semantic tier. */
@@ -158,21 +163,14 @@ type CachedRecord = {
   embedding?: number[];
 };
 
-type SemanticIndex = Array<{
-  key: string;
+type SemanticRecord = {
   requestText: string;
-  embedding: number[];
   result: GenerateResult;
   events: StreamEvent[];
-}>;
-
-type SemanticDbState = {
-  db: Database;
-  available: boolean;
 };
 
-const semanticIndexKey = '__fino_ai_semantic_index__';
-const semanticDbs = new WeakMap<SemanticCacheOptions, Promise<SemanticDbState>>();
+const semanticRecordPrefix = '__fino_ai_semantic__:';
+const semanticIndexes = new WeakMap<SemanticCacheOptions, Promise<VectorIndex>>();
 
 function modelIdentity(model: Model): Record<string, unknown> {
   return {
@@ -260,7 +258,7 @@ function savedUsage(usage: Usage): Usage {
 }
 
 function cachedResult(
-  record: CachedRecord | SemanticIndex[number],
+  record: CachedRecord | SemanticRecord,
   tier: CacheTier,
   score?: number,
 ): GenerateResult {
@@ -275,7 +273,7 @@ function cachedResult(
 }
 
 function cachedEvents(
-  record: CachedRecord | SemanticIndex[number],
+  record: CachedRecord | SemanticRecord,
   tier: CacheTier,
   score?: number,
 ): StreamEvent[] {
@@ -319,30 +317,52 @@ function streamFromEvents(events: StreamEvent[]): ModelStream {
   return new ModelStreamImpl(gen());
 }
 
+/**
+ * The semantic tier's vector index for `opts`, opened on first use with the
+ * width of the first embedding (or `embedder.dimensions` when positive) and
+ * persisted in a SQLite store when `path` is set.
+ */
+function semanticIndex(opts: SemanticCacheOptions, dimensions: number): Promise<VectorIndex> {
+  let promise = semanticIndexes.get(opts);
+  if (!promise) {
+    const width = opts.embedder.dimensions > 0 ? opts.embedder.dimensions : dimensions;
+    promise = (async () => {
+      if (!opts.path) return new VectorIndex({ dimensions: width, metric: 'cosine' });
+      const store = await sqliteStore({
+        path: opts.path,
+        namespace: 'fino:ai:cache:semantic',
+        ...(opts.fs ? { fs: opts.fs } : {}),
+      });
+      return VectorIndex.open({ dimensions: width, metric: 'cosine', store });
+    })();
+    semanticIndexes.set(opts, promise);
+    promise.catch(() => semanticIndexes.delete(opts));
+  }
+  return promise;
+}
+
+async function embedOne(opts: SemanticCacheOptions, text: string): Promise<Float32Array | null> {
+  const [embedding] = await opts.embedder.embed([text]);
+  return embedding && embedding.length > 0 ? embedding : null;
+}
+
 async function semanticLookup(
   opts: SemanticCacheOptions | undefined,
   req: GenerateRequest,
-): Promise<{ record: SemanticIndex[number]; score: number } | null> {
+): Promise<{ record: SemanticRecord; score: number } | null> {
   if (!opts || hasToolContext(req)) return null;
-  const sqliteHit = await semanticSqliteLookup(opts, req);
-  if (sqliteHit) return sqliteHit;
-  const index = (await opts.cache.get<SemanticIndex>(semanticIndexKey)) ?? [];
-  if (index.length === 0) return null;
-  const [embedding] = await opts.embedder.embed([requestText(req)]);
+  const embedding = await embedOne(opts, requestText(req));
   if (!embedding) return null;
-  const query = [...embedding];
-  let best: SemanticIndex[number] | null = null;
-  let bestScore = -1;
-  for (const item of index) {
-    if (item.embedding.length !== query.length) continue;
-    const score = cosineSimilarity(query, item.embedding);
-    if (score > bestScore) {
-      best = item;
-      bestScore = score;
-    }
+  const index = await semanticIndex(opts, embedding.length);
+  if (embedding.length !== index.dimensions || index.size === 0) return null;
+  const matches = index.search(embedding, { limit: 10, minScore: opts.threshold ?? 0.92 });
+  for (const match of matches) {
+    const record = await opts.cache.get<SemanticRecord>(semanticRecordPrefix + match.id);
+    if (record) return { record, score: match.score };
+    // The record expired from `cache`; its vector must not match again.
+    await index.remove(match.id);
   }
-  const threshold = opts.threshold ?? 0.92;
-  return best && bestScore >= threshold ? { record: best, score: bestScore } : null;
+  return null;
 }
 
 async function rememberSemantic(
@@ -353,124 +373,17 @@ async function rememberSemantic(
   ttlMs: number | undefined,
 ): Promise<void> {
   if (!opts || hasToolContext(req)) return;
-  const [embedding] = await opts.embedder.embed([record.requestText]);
+  const embedding = await embedOne(opts, record.requestText);
   if (!embedding) return;
-  await rememberSemanticSqlite(opts, key, record, embedding);
-  const index = ((await opts.cache.get<SemanticIndex>(semanticIndexKey)) ?? []).filter(
-    (item) => item.key !== key,
-  );
-  index.push({
-    key,
+  const index = await semanticIndex(opts, embedding.length);
+  if (embedding.length !== index.dimensions) return;
+  const stored: SemanticRecord = {
     requestText: record.requestText,
-    embedding: [...embedding],
     result: record.result,
     events: record.events,
-  });
-  await opts.cache.set(semanticIndexKey, index, { ttlMs });
-}
-
-async function semanticDb(opts: SemanticCacheOptions): Promise<SemanticDbState | null> {
-  if (!opts.path) return null;
-  let promise = semanticDbs.get(opts);
-  if (!promise) {
-    promise = (async () => {
-      const db = await Database.open(opts.path!, { fs: opts.fs });
-      await db.exec(`CREATE TABLE IF NOT EXISTS fino_ai_cache_semantic (
-        key TEXT PRIMARY KEY,
-        request_text TEXT NOT NULL,
-        result TEXT NOT NULL,
-        events TEXT NOT NULL,
-        embedding BLOB NOT NULL
-      )`);
-      let available = opts.embedder.dimensions > 0 && db.vectorsAvailable;
-      if (available) {
-        try {
-          await db.exec(
-            `CREATE VIRTUAL TABLE IF NOT EXISTS fino_ai_cache_semantic_vec USING vec0(embedding float[${opts.embedder.dimensions}])`,
-          );
-        } catch {
-          available = false;
-        }
-      }
-      return { db, available };
-    })();
-    semanticDbs.set(opts, promise);
-  }
-  return promise;
-}
-
-async function semanticSqliteLookup(
-  opts: SemanticCacheOptions,
-  req: GenerateRequest,
-): Promise<{ record: SemanticIndex[number]; score: number } | null> {
-  const state = await semanticDb(opts);
-  if (!state?.available) return null;
-  const [embedding] = await opts.embedder.embed([requestText(req)]);
-  if (!embedding) return null;
-  const knn = state.db.prepare(
-    `SELECT rowid, distance FROM fino_ai_cache_semantic_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance`,
-  );
-  let rows: Record<string, unknown>[];
-  try {
-    rows = await knn.all(vec(embedding), 10);
-  } finally {
-    knn.finalize();
-  }
-  const threshold = opts.threshold ?? 0.92;
-  for (const row of rows) {
-    const score = 1 / (1 + Number(row.distance));
-    if (score < threshold) continue;
-    const found = await state.db
-      .prepare(
-        `SELECT key, request_text, result, events, embedding FROM fino_ai_cache_semantic WHERE rowid = ?`,
-      )
-      .get(row.rowid as bigint);
-    if (!found) continue;
-    return {
-      score,
-      record: {
-        key: found.key as string,
-        requestText: found.request_text as string,
-        embedding: [...embedding],
-        result: JSON.parse(found.result as string) as GenerateResult,
-        events: JSON.parse(found.events as string) as StreamEvent[],
-      },
-    };
-  }
-  return null;
-}
-
-async function rememberSemanticSqlite(
-  opts: SemanticCacheOptions,
-  key: string,
-  record: CachedRecord,
-  embedding: Float32Array,
-): Promise<void> {
-  const state = await semanticDb(opts);
-  if (!state?.available) return;
-  await state.db
-    .prepare(
-      `INSERT OR REPLACE INTO fino_ai_cache_semantic(key, request_text, result, events, embedding) VALUES(?, ?, ?, ?, ?)`,
-    )
-    .run(
-      key,
-      record.requestText,
-      JSON.stringify(record.result),
-      JSON.stringify(record.events),
-      new Uint8Array(embedding.buffer.slice(0)),
-    );
-  const row = await state.db
-    .prepare(`SELECT rowid FROM fino_ai_cache_semantic WHERE key = ?`)
-    .get(key);
-  if (!row) return;
-  try {
-    await state.db
-      .prepare(`DELETE FROM fino_ai_cache_semantic_vec WHERE rowid = ?`)
-      .run(row.rowid as bigint);
-  } catch {}
-  await state.db
-    .prepare(`INSERT INTO fino_ai_cache_semantic_vec(rowid, embedding) VALUES(?, ?)`)
-    .run(row.rowid as bigint, vec(embedding));
+  };
+  await opts.cache.set(semanticRecordPrefix + key, stored, ttlMs === undefined ? {} : { ttlMs });
+  await index.add(key, embedding);
 }
 
 function withCacheMetadata(result: GenerateResult, hit: boolean): GenerateResult {

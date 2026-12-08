@@ -825,11 +825,37 @@ export interface ChatModel {
   generate(req: GenerateRequest): Promise<GenerateResult>;
 }
 /**
- * Provider-neutral embedding model adapter.
+ * The one embedding contract every Fino consumer accepts.
+ *
+ * Semantic memory (`fino:ai/memory`), the semantic response cache
+ * (`fino:ai/cache`), and semantic eval scorers all take an `Embedder`, so a
+ * remote provider's `EmbeddingModel`, a local or tensor-backed embedder, or
+ * a test double are interchangeable wherever vectors are needed. Vectors feed
+ * a `VectorIndex` from `fino:ml/vector`.
+ *
+ * ```ts no_run
+ * import type { Embedder } from 'fino:ai/model';
+ *
+ * const hashing: Embedder = {
+ *   dimensions: 2,
+ *   async embed(texts) {
+ *     return texts.map((text) => new Float32Array([text.length, 1]));
+ *   },
+ * };
+ * ```
+ */
+export interface Embedder {
+  /** Width of every vector returned by `embed()`. Must be positive to be searchable. */
+  readonly dimensions: number;
+  /** Embed a batch of texts into vectors, one per input in the same order. */
+  embed(texts: string[]): Promise<Float32Array[]>;
+}
+/**
+ * Provider-neutral embedding model adapter: an `Embedder` with identity.
  *
  * Kept separate from `ChatModel` so chat-only providers and test doubles do
- * not need fake embedding methods. Memory and semantic-eval APIs accept this
- * narrower contract.
+ * not need fake embedding methods. Consumers accept the narrower `Embedder`;
+ * the identity fields here are for registries, telemetry, and pricing.
  *
  * ```ts no_run
  * import type { EmbeddingModel } from 'fino:ai/model';
@@ -842,7 +868,7 @@ export interface ChatModel {
  * }
  * ```
  */
-export interface EmbeddingModel {
+export interface EmbeddingModel extends Embedder {
   /** Stable embedding model identifier. */
   readonly id: string;
   /** Model name; historically the same value as `id`. */

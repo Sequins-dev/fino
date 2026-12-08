@@ -3,7 +3,8 @@
  *
  * Memory stores embedding-backed facts and behaviours, not conversation
  * history. `SqliteMemory` supplies durable storage, uses sqlite-vec for scoped
- * cosine search when available, and falls back to an exact scan otherwise.
+ * cosine search when available, and otherwise falls back to an exact
+ * in-memory `VectorIndex` (`fino:ml/vector`) loaded once at open.
  * `agentMemory()` adds recall policy, labels, bounded utility evidence,
  * optional reinforcement, and optional forgetting. Controllers sharing a
  * namespace and store see the same committed memories, including from
@@ -34,14 +35,10 @@
 import { SerialExecutor } from 'internal:serial-executor';
 import { Database, vec, vecDecode } from 'fino:database/sqlite';
 import { Tool } from 'fino:ai/tool';
+import type { Embedder } from 'fino:ai/model';
+import { VectorIndex } from 'fino:ml/vector';
 
-/** Minimal embedding provider required by semantic memory. */
-export interface Embedder {
-  /** Embed texts in input order. Every vector must have `dimensions` values. */
-  embed(texts: string[]): Promise<Float32Array[]>;
-  /** Fixed width of vectors produced by `embed()`. Must be positive. */
-  readonly dimensions: number;
-}
+export type { Embedder } from 'fino:ai/model';
 
 /** A durable shared scope or a semi-ephemeral session scope. */
 export type MemoryScope =
@@ -348,17 +345,10 @@ function parseRecord(row: Record<string, unknown>): MemoryRecord {
   };
 }
 
-function cosine(left: Float32Array, right: Float32Array): number {
-  let dot = 0;
-  let leftNorm = 0;
-  let rightNorm = 0;
-  const length = Math.min(left.length, right.length);
-  for (let i = 0; i < length; i++) {
-    dot += left[i]! * right[i]!;
-    leftNorm += left[i]! * left[i]!;
-    rightNorm += right[i]! * right[i]!;
-  }
-  return leftNorm === 0 || rightNorm === 0 ? 0 : dot / Math.sqrt(leftNorm * rightNorm);
+/** Scope coordinates kept beside each vector in the exact-search index. */
+interface VectorScope {
+  namespace: string;
+  scope: string;
 }
 
 function vectorScopeKey(scope: MemoryScope): string {
@@ -380,13 +370,24 @@ export class SqliteMemory implements MemoryStore {
   #db: Database;
   #embedder: Embedder;
   #vectorSearch: boolean;
+  // Exact cosine index used when sqlite-vec is unavailable. It mirrors
+  // memory_entries, which is append-only, so catching up on rowids above the
+  // last one seen also picks up rows written by other handles on the file.
+  #index: VectorIndex<VectorScope> | null;
+  #indexedRowid = 0;
   #closed = false;
   #writes = new SerialExecutor();
 
-  private constructor(db: Database, embedder: Embedder, vectorSearch: boolean) {
+  private constructor(
+    db: Database,
+    embedder: Embedder,
+    vectorSearch: boolean,
+    index: VectorIndex<VectorScope> | null,
+  ) {
     this.#db = db;
     this.#embedder = embedder;
     this.#vectorSearch = vectorSearch;
+    this.#index = index;
   }
 
   /** Embedding search is available whenever the configured dimension is positive. */
@@ -497,7 +498,31 @@ export class SqliteMemory implements MemoryStore {
         vectorSearch = false;
       }
     }
-    return new SqliteMemory(db, opts.embedder, vectorSearch);
+    const index = vectorSearch
+      ? null
+      : new VectorIndex<VectorScope>({ dimensions: opts.embedder.dimensions, metric: 'cosine' });
+    const memory = new SqliteMemory(db, opts.embedder, vectorSearch, index);
+    await memory.#catchUpIndex();
+    return memory;
+  }
+
+  async #catchUpIndex(): Promise<void> {
+    const index = this.#index;
+    if (index === null) return;
+    const rows = this.#db.prepare(`SELECT rowid, id, namespace, scope_type, session_id, embedding
+      FROM memory_entries WHERE rowid > ? ORDER BY rowid`);
+    try {
+      for (const row of await rows.all(this.#indexedRowid)) {
+        const scope = parseScope(row);
+        await index.add(row.id as string, vecDecode(row.embedding as Uint8Array), {
+          namespace: scope.namespace,
+          scope: vectorScopeKey(scope),
+        });
+        this.#indexedRowid = Number(row.rowid);
+      }
+    } finally {
+      rows.finalize();
+    }
   }
 
   #write<T>(operation: () => Promise<T>): Promise<T> {
@@ -610,24 +635,25 @@ export class SqliteMemory implements MemoryStore {
     this.#validateEmbedding(input.embedding);
     if (input.limit <= 0) return [];
     if (this.#vectorSearch) return this.#searchVectors(input);
-    const sql = input.sessionId
-      ? `SELECT * FROM memory_entries WHERE namespace = ? AND
-          (scope_type = 'shared' OR (scope_type = 'session' AND session_id = ?))`
-      : `SELECT * FROM memory_entries WHERE namespace = ? AND scope_type = 'shared'`;
-    const stmt = this.#db.prepare(sql);
+    await this.#catchUpIndex();
+    const session = input.sessionId ? `session:${input.sessionId}` : null;
+    const matches = this.#index!.search(input.embedding, {
+      limit: input.limit,
+      filter: (_id, at) =>
+        at.namespace === input.namespace && (at.scope === 'shared' || at.scope === session),
+    });
+    if (matches.length === 0) return [];
+    const load = this.#db.prepare(
+      `SELECT * FROM memory_entries WHERE id IN (${matches.map(() => '?').join(', ')})`,
+    );
     try {
-      const rows = input.sessionId
-        ? await stmt.all(input.namespace, input.sessionId)
-        : await stmt.all(input.namespace);
+      const similarities = new Map(matches.map((match) => [match.id, match.score]));
+      const rows = await load.all(...matches.map((match) => match.id));
       return rows
-        .map((row) => ({
-          ...parseRecord(row),
-          similarity: cosine(input.embedding, vecDecode(row.embedding as Uint8Array)),
-        }))
-        .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id))
-        .slice(0, input.limit);
+        .map((row) => ({ ...parseRecord(row), similarity: similarities.get(row.id as string)! }))
+        .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id));
     } finally {
-      stmt.finalize();
+      load.finalize();
     }
   }
 
