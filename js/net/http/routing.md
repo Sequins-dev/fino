@@ -216,6 +216,17 @@ import { App, staticFiles } from 'fino:net/http/app';
 const assets = app.layer(staticFiles('/var/www', { index: 'index.html', prefix: '/static/' }));
 ```
 
+Only `GET` and `HEAD` are served. Request paths are percent-decoded and normalized, and anything that resolves outside the root is rejected with 403. Responses stream the file and carry a `Content-Type` from the extension (unknown types are `application/octet-stream`; extend the table with `mimeTypes`), a strong `ETag`, `Last-Modified`, and `Accept-Ranges: bytes`. Conditional requests follow RFC 9110: a matching `If-None-Match` or an unchanged `If-Modified-Since` returns 304, and a failed `If-Match` or `If-Unmodified-Since` returns 412. A single-range `Range` returns 206 with `Content-Range` (honoring `If-Range`), an unsatisfiable one returns 416, and multi-range requests receive the whole file.
+
+Files are read through a `FileSystem`, so the same middleware serves from memory or a simulation:
+
+```ts
+import { MemoryFileSystem } from 'fino:file/memory';
+
+const fs = new MemoryFileSystem({ '/site/index.html': '<h1>hello</h1>' });
+app.layer(staticFiles('/site', { fs, cacheControl: 'max-age=60' }));
+```
+
 ## Routers and mounting
 
 `Router` is a reusable route collection. `mount()` is a terminal on a route builder: it resolves the router's operations into the target under the route's path, with anything accumulated on the branch prepended. A mounted router carries all of its operations — protocol routes included — and cannot be changed afterwards; registering on an already-mounted router throws.
