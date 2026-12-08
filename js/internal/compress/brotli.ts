@@ -40,8 +40,8 @@
  *
  * @internal
  */
-import { dlopen, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
-import { os } from 'internal:process';
+import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
 /**
  * Options used by the Brotli backend.
@@ -68,32 +68,6 @@ export interface BrotliCompressionOptions {
    */
   level?: number;
 }
-const isDarwin = os === 'darwin';
-function tryOpen<TSymbols extends NativeSymbolMap>(
-  paths: string[],
-  symbols: TSymbols,
-): DynamicLibrary<TSymbols> | null {
-  for (const p of paths) {
-    try {
-      return dlopen(p, symbols);
-    } catch (_) {}
-  }
-  return null;
-}
-const brotliEncPaths = isDarwin
-  ? [
-      '/opt/homebrew/lib/libbrotlienc.dylib',
-      '/usr/local/lib/libbrotlienc.dylib',
-      'libbrotlienc.dylib',
-    ]
-  : ['libbrotlienc.so.1', 'libbrotlienc.so'];
-const brotliDecPaths = isDarwin
-  ? [
-      '/opt/homebrew/lib/libbrotlidec.dylib',
-      '/usr/local/lib/libbrotlidec.dylib',
-      'libbrotlidec.dylib',
-    ]
-  : ['libbrotlidec.so.1', 'libbrotlidec.so'];
 const brotliEncSymbols = {
   BrotliEncoderCreateInstance: {
     parameters: ['pointer', 'pointer', 'pointer'],
@@ -156,8 +130,8 @@ const brotliDecSymbols = {
 } satisfies NativeSymbolMap;
 type BrotliEncoderLibrary = DynamicLibrary<typeof brotliEncSymbols>;
 type BrotliDecoderLibrary = DynamicLibrary<typeof brotliDecSymbols>;
-const brotliEncoder = tryOpen(brotliEncPaths, brotliEncSymbols);
-const brotliDecoder = tryOpen(brotliDecPaths, brotliDecSymbols);
+const brotliEncoder = openFirst(libraryCandidates('brotlienc'), brotliEncSymbols)?.value ?? null;
+const brotliDecoder = openFirst(libraryCandidates('brotlidec'), brotliDecSymbols)?.value ?? null;
 /**
  * Whether both Brotli encoder and decoder libraries were loaded.
  *

@@ -130,8 +130,8 @@
 import console from '../globals/console.ts';
 import { formatDurationNs } from 'internal:duration';
 import { RunningStatistics } from 'internal:statistics';
-import { env, os } from 'internal:process';
-import { dlopen } from 'fino:ffi';
+import { env } from 'internal:process';
+import { monotonicNanos } from 'internal:io/clock';
 // ---------------------------------------------------------------------------
 // High-resolution timer (nanoseconds) — mirrors benc.h bench_now()
 // ---------------------------------------------------------------------------
@@ -147,45 +147,7 @@ function minDurationNs(): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_MIN_NS;
 }
 /** Returns a monotonic nanosecond timestamp as a Number. */
-const now = (() => {
-  if (os === 'darwin') {
-    // mach_continuous_time() returns ticks; multiply by numer/denom for ns.
-    const lib = dlopen('/usr/lib/libSystem.B.dylib', {
-      mach_continuous_time: {
-        parameters: [],
-        result: 'u64',
-      },
-      mach_timebase_info: {
-        parameters: ['buffer'],
-        result: 'i32',
-      },
-    });
-    // mach_timebase_info_data_t: { uint32_t numer; uint32_t denom; }
-    const tbiBuf = new ArrayBuffer(8);
-    lib.symbols.mach_timebase_info(tbiBuf);
-    const tbView = new DataView(tbiBuf);
-    const numer = tbView.getUint32(0, true);
-    const denom = tbView.getUint32(4, true);
-    return () => (Number(lib.symbols.mach_continuous_time()) * numer) / denom;
-  } else {
-    // clock_gettime(CLOCK_MONOTONIC, &ts) — struct timespec { time_t tv_sec; long tv_nsec; }
-    const CLOCK_MONOTONIC = 1;
-    const lib = dlopen('libc.so.6', {
-      clock_gettime: {
-        parameters: ['i32', 'buffer'],
-        result: 'i32',
-      },
-    });
-    const tsBuf = new ArrayBuffer(16);
-    return () => {
-      lib.symbols.clock_gettime(CLOCK_MONOTONIC, tsBuf);
-      const v = new DataView(tsBuf);
-      const sec = Number(v.getBigInt64(0, true));
-      const nsec = Number(v.getBigInt64(8, true));
-      return sec * SECONDS + nsec;
-    };
-  }
-})();
+const now = monotonicNanos;
 // ---------------------------------------------------------------------------
 // Human-readable number formatting — mirrors bench_human_number()
 // ---------------------------------------------------------------------------

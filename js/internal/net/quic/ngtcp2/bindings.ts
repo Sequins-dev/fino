@@ -61,7 +61,7 @@
  * @internal
  */
 import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
-import { os } from 'internal:process';
+import { libraryCandidates, loadFirst } from 'internal:ffi/library';
 /**
  * Re-exports of the `fino:ffi` primitives that QUIC callers need alongside these
  * bindings.
@@ -74,23 +74,6 @@ import { os } from 'internal:process';
  * specifier.
  */
 export { FfiCallback, Pointer };
-const _IS_DARWIN = os === 'darwin';
-const _CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/libngtcp2/lib/libngtcp2.dylib',
-      '/opt/homebrew/lib/libngtcp2.dylib',
-      '/usr/local/opt/libngtcp2/lib/libngtcp2.dylib',
-      '/usr/local/lib/libngtcp2.dylib',
-      '/opt/local/lib/libngtcp2.dylib',
-    ]
-  : [
-      null,
-      'libngtcp2.so.16',
-      'libngtcp2.so',
-      '/usr/lib/x86_64-linux-gnu/libngtcp2.so.16',
-      '/usr/lib/aarch64-linux-gnu/libngtcp2.so.16',
-      '/usr/local/lib/libngtcp2.so',
-    ];
 const _SYMBOLS = {
   ngtcp2_version: {
     parameters: ['i32'],
@@ -552,19 +535,23 @@ function tryOpenStatelessReset(path: string | null): StatelessResetWriter | null
     }
   }
 }
-for (const path of _CANDIDATES) {
-  try {
+const _opened = loadFirst(
+  libraryCandidates('ngtcp2'),
+  (path) => {
     const lib = dlopen(path, _SYMBOLS);
     const statelessResetWriter = tryOpenStatelessReset(path);
-    if (statelessResetWriter === null) continue;
-    _lib = lib;
-    _statelessResetWriter = statelessResetWriter;
-    _resetStreamAtWriter = tryOpenResetStreamAt(path);
-    break;
-  } catch (error) {
+    if (statelessResetWriter === null) return null;
+    return { lib, statelessResetWriter, resetStreamAtWriter: tryOpenResetStreamAt(path) };
+  },
+  ({ candidate, error }) => {
     const message = error instanceof Error ? error.message : String(error);
-    _loadErrors.push(`${path}: ${message}`);
-  }
+    _loadErrors.push(`${candidate}: ${message}`);
+  },
+);
+if (_opened !== null) {
+  _lib = _opened.value.lib;
+  _statelessResetWriter = _opened.value.statelessResetWriter;
+  _resetStreamAtWriter = _opened.value.resetStreamAtWriter;
 }
 /**
  * Whether a usable libngtcp2 was loaded at module init.

@@ -33,8 +33,8 @@
  *
  * @internal
  */
-import { dlopen, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
-import { os } from 'internal:process';
+import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import {
   concat,
   toU8,
@@ -67,21 +67,6 @@ export interface ZlibCompressionOptions {
    */
   level?: number;
 }
-const isDarwin = os === 'darwin';
-function tryOpen<TSymbols extends NativeSymbolMap>(
-  paths: string[],
-  symbols: TSymbols,
-): DynamicLibrary<TSymbols> | null {
-  for (const p of paths) {
-    try {
-      return dlopen(p, symbols);
-    } catch (_) {}
-  }
-  return null;
-}
-const zlibPaths = isDarwin
-  ? ['/usr/lib/libz.1.dylib', '/opt/homebrew/lib/libz.dylib', 'libz.dylib']
-  : ['libz.so.1', 'libz.so'];
 const zlibSymbols = {
   deflateInit2_: {
     parameters: ['buffer', 'i32', 'i32', 'i32', 'i32', 'i32', 'buffer', 'i32'],
@@ -117,7 +102,7 @@ const zlibSymbols = {
   },
 } satisfies NativeSymbolMap;
 type ZlibLibrary = DynamicLibrary<typeof zlibSymbols>;
-const zlib = tryOpen(zlibPaths, zlibSymbols);
+const zlib = openFirst(libraryCandidates('zlib'), zlibSymbols)?.value ?? null;
 if (!zlib) throw new Error('fino:compress: could not load zlib');
 function requireZlib(): ZlibLibrary {
   if (zlib === null) throw new Error('fino:compress: could not load zlib');

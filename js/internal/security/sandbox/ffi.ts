@@ -30,6 +30,7 @@
  */
 import { Pointer } from 'fino:ffi';
 import { lib as securityLib, errnoLib } from 'internal:io/security';
+import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 const isLinux = os === 'linux';
 /**
@@ -72,12 +73,10 @@ export const libc = securityLib;
  * ```
  */
 export function errno(): number {
+  const lib = isLinux ? libc : errnoLib;
+  if (lib == null) return 0;
   try {
-    const ptr = isLinux ? libc.symbols.__errno_location() : errnoLib?.symbols.__error();
-    if (ptr == null) return 0;
-    return Number(
-      (Pointer as unknown as { readI32(p: unknown, off: number): number }).readI32(ptr, 0),
-    );
+    return readErrno(lib);
   } catch (_) {
     return 0;
   }

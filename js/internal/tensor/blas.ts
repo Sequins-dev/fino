@@ -22,6 +22,7 @@
  */
 import { dlopen } from 'fino:ffi';
 import { env, os } from 'internal:process';
+import { LIBRARIES, loadFirst, platformCandidates } from 'internal:ffi/library';
 import type { BackendProvider, Stream, TensorDesc } from 'internal:tensor/backend';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { numel, unravel } from 'internal:tensor/shape';
@@ -60,9 +61,7 @@ export interface GemmArgs<T extends Floats> {
 
 /** Where a platform BLAS usually is, most specific first. */
 export function blasCandidates(platform = os): string[] {
-  return platform === 'darwin'
-    ? ['/System/Library/Frameworks/Accelerate.framework/Accelerate']
-    : ['libopenblas.so.0', 'libopenblas.so', 'libcblas.so.3', 'libblas.so.3'];
+  return platformCandidates(LIBRARIES.blas, platform) as string[];
 }
 
 /**
@@ -75,14 +74,8 @@ export function loadBlas(
   setting = env.FINO_TENSOR_BLAS,
 ): Gemm | null {
   if (setting === 'off') return null;
-  for (const library of setting ? [setting] : candidates) {
-    try {
-      return bind(library);
-    } catch {
-      // Not there, or not a CBLAS: try the next one.
-    }
-  }
-  return null;
+  // A candidate that is not there, or not a CBLAS, fails and the next is tried.
+  return loadFirst(setting ? [setting] : candidates, bind)?.value ?? null;
 }
 
 function bind(library: string): Gemm {

@@ -56,7 +56,7 @@
  * @internal
  */
 import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
-import { os } from 'internal:process';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import {
   TextEncoder as _TextEncoder,
   TextDecoder as _TextDecoder,
@@ -91,22 +91,6 @@ export { Pointer };
  * @internal
  */
 export { FfiCallback };
-const _IS_DARWIN = os === 'darwin';
-const _CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/libnghttp2/lib/libnghttp2.dylib',
-      '/opt/homebrew/lib/libnghttp2.dylib',
-      '/usr/local/lib/libnghttp2.dylib',
-      '/opt/local/lib/libnghttp2.dylib',
-    ]
-  : [
-      null,
-      'libnghttp2.so.14',
-      '/usr/lib/x86_64-linux-gnu/libnghttp2.so.14',
-      '/usr/lib/aarch64-linux-gnu/libnghttp2.so.14',
-      '/usr/lib/libnghttp2.so.14',
-      '/usr/local/lib/libnghttp2.so',
-    ];
 const _SYMBOLS = {
   nghttp2_version: {
     parameters: ['i32'],
@@ -261,13 +245,8 @@ const _SYMBOLS = {
     result: 'i32',
   },
 };
-let _lib: ReturnType<typeof dlopen> | null = null;
-for (const path of _CANDIDATES) {
-  try {
-    _lib = dlopen(path, _SYMBOLS);
-    break;
-  } catch {}
-}
+const _lib: ReturnType<typeof dlopen> | null =
+  openFirst(libraryCandidates('nghttp2'), _SYMBOLS)?.value ?? null;
 /**
  * Whether libnghttp2 was found and loaded.
  *

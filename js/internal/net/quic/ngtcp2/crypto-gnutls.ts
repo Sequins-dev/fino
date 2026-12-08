@@ -50,7 +50,8 @@
  *
  * @internal
  */
-import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
+import { FfiCallback, Pointer, type dlopen, type NativeSymbolMap } from 'fino:ffi';
+import { libraryCandidates, openFirst, type LibraryCandidate } from 'internal:ffi/library';
 import { os } from 'internal:process';
 /**
  * Re-export of the FFI `Pointer` helper for reading and writing native memory.
@@ -60,39 +61,6 @@ import { os } from 'internal:process';
  */
 export { Pointer };
 const _IS_DARWIN = os === 'darwin';
-const _CRYPTO_CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/libngtcp2/lib/libngtcp2_crypto_gnutls.dylib',
-      '/opt/homebrew/lib/libngtcp2_crypto_gnutls.dylib',
-      '/usr/local/opt/libngtcp2/lib/libngtcp2_crypto_gnutls.dylib',
-      '/usr/local/lib/libngtcp2_crypto_gnutls.dylib',
-      '/opt/local/lib/libngtcp2_crypto_gnutls.dylib',
-    ]
-  : [
-      'libngtcp2_crypto_gnutls.so.8',
-      'libngtcp2_crypto_gnutls.so.2',
-      'libngtcp2_crypto_gnutls.so',
-      '/usr/lib/x86_64-linux-gnu/libngtcp2_crypto_gnutls.so.8',
-      '/usr/lib/aarch64-linux-gnu/libngtcp2_crypto_gnutls.so.8',
-      '/usr/lib/x86_64-linux-gnu/libngtcp2_crypto_gnutls.so.2',
-      '/usr/lib/aarch64-linux-gnu/libngtcp2_crypto_gnutls.so.2',
-      '/usr/local/lib/libngtcp2_crypto_gnutls.so',
-    ];
-const _GNUTLS_CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/gnutls/lib/libgnutls.dylib',
-      '/opt/homebrew/lib/libgnutls.dylib',
-      '/usr/local/opt/gnutls/lib/libgnutls.dylib',
-      '/usr/local/lib/libgnutls.dylib',
-      '/opt/local/lib/libgnutls.dylib',
-    ]
-  : [
-      'libgnutls.so.30',
-      'libgnutls.so',
-      '/usr/lib/x86_64-linux-gnu/libgnutls.so.30',
-      '/usr/lib/aarch64-linux-gnu/libgnutls.so.30',
-      '/usr/local/lib/libgnutls.so',
-    ];
 const _CRYPTO_SYMBOLS = {
   ngtcp2_crypto_gnutls_configure_client_session: {
     parameters: ['pointer'],
@@ -379,24 +347,16 @@ const _LIBC_SYMBOLS = {
     result: 'void',
   },
 };
-function tryOpen<
-  T extends Record<
-    string,
-    {
-      parameters: string[];
-      result: string;
-    }
-  >,
->(paths: string[], symbols: T): ReturnType<typeof dlopen<T>> | null {
-  for (const path of paths) {
-    try {
-      return dlopen(path, symbols);
-    } catch {}
-  }
-  return null;
+// The symbol tables are declared loosely; keep their inferred shapes.
+function tryOpen<T extends Record<string, { parameters: string[]; result: string }>>(
+  candidates: LibraryCandidate[],
+  symbols: T,
+): ReturnType<typeof dlopen<T>> | null {
+  const opened = openFirst(candidates, symbols as unknown as NativeSymbolMap);
+  return (opened?.value ?? null) as ReturnType<typeof dlopen<T>> | null;
 }
-const _crypto = tryOpen(_CRYPTO_CANDIDATES, _CRYPTO_SYMBOLS);
-const _gnutls = tryOpen(_GNUTLS_CANDIDATES, _GNUTLS_SYMBOLS);
+const _crypto = tryOpen(libraryCandidates('ngtcp2_crypto_gnutls'), _CRYPTO_SYMBOLS);
+const _gnutls = tryOpen(libraryCandidates('gnutls'), _GNUTLS_SYMBOLS);
 const _libc = tryOpen(
   _IS_DARWIN ? ['/usr/lib/libSystem.B.dylib'] : ['libc.so.6', 'libc.so'],
   _LIBC_SYMBOLS,

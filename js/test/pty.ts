@@ -37,7 +37,8 @@
  * await pty.close();
  * ```
  */
-import { dlopen, Pointer } from 'fino:ffi';
+import { lib } from 'internal:io/pty';
+import { readErrno } from 'internal:io/platform';
 import { os, env as baseEnv } from 'internal:process';
 import { encodeUtf8 } from 'internal:encoding';
 import { Terminal } from 'internal:tty/vt';
@@ -55,8 +56,6 @@ import {
 export type { Terminal };
 
 const isLinux = os === 'linux';
-const LIBC = os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6';
-const errnoFn = os === 'darwin' ? '__error' : '__errno_location';
 
 const O_RDWR = 2;
 const O_NOCTTY = isLinux ? 0x100 : 0x20000;
@@ -66,20 +65,8 @@ const SIGTERM = 15;
 const SIGWINCH = 28;
 const CATCHABLE_SIGNALS = [1, 2, 3, 13, 14, 15, 28];
 
-const lib = dlopen(LIBC, {
-  posix_openpt: { parameters: ['i32'], result: 'i32' },
-  tcdrain: { parameters: ['i32'], result: 'i32', async: true },
-  grantpt: { parameters: ['i32'], result: 'i32' },
-  unlockpt: { parameters: ['i32'], result: 'i32' },
-  ptsname_r: { parameters: ['i32', 'buffer', 'usize'], result: 'i32' },
-  open: { parameters: ['buffer', 'i32', 'i32'], result: 'i32', variadic: 2 },
-  // ioctl is variadic; the trailing argument must use the variadic ABI.
-  ioctl: { parameters: ['i32', 'u64', 'buffer'], result: 'i32', variadic: 2 },
-  [errnoFn]: { parameters: [], result: 'pointer' },
-});
-
 function getErrno(): number {
-  return Pointer.readI32(lib.symbols[errnoFn]!() as ArrayBuffer, 0);
+  return readErrno(lib);
 }
 
 function cstr(s: string): Uint8Array {

@@ -9,7 +9,6 @@ const JS_ROOT = new URL('../../js/', import.meta.url).pathname;
 // Builtins that may bind the C library outside internal:io, and why. Anything
 // else reaching host I/O must go through a family so simulations can close it.
 const DIRECT_LIBC_ALLOWED: Record<string, string> = {
-  'globals/time.ts': 'monotonic clock; simulations install virtual time',
   'internal/loader.ts': 'module resolution performed by the trusted loader',
   'internal/net/quic/ngtcp2/crypto-gnutls.ts': 'free() for library-owned buffers',
   'internal/runtime/io_uring.ts': 'readiness backend',
@@ -17,9 +16,16 @@ const DIRECT_LIBC_ALLOWED: Record<string, string> = {
   'internal/runtime/poll.ts': 'readiness backend',
   'internal/runtime/libc.ts': 'diagnostic output and processor count',
   'internal/runtime/output-capture.ts': 'fino test CLI output capture',
-  'test/bench.ts': 'monotonic clock for benchmarks',
-  'test/pty.ts': 'test harness terminal driver',
 };
+
+// The one module that reads errno; every other caller goes through readErrno.
+const ERRNO_READER = 'internal/io/platform.ts';
+// Re-deriving the errno symbol name, or calling it directly, re-implements it.
+const ERRNO_GETTER =
+  /['"](?:__error|__errno_location)['"]|\.(?:__error|__errno_location)\(|\[errnoFn\]!?\(/;
+// Opening a C library by name, directly or through internal:ffi/library.
+const OPENS_LIBRARY = /\b(?:dlopen|openFirst|loadFirst)\(/;
+const NAMES_LIBC = /libSystem|libc\.so|\bLIBC\b/;
 
 async function sources(fs: DiskFileSystem, dir: string, prefix = ''): Promise<string[]> {
   const found: string[] = [];
@@ -114,10 +120,62 @@ describe('internal:io families', () => {
     for (const file of await sources(fs, JS_ROOT)) {
       if (file.startsWith('internal/io/') || file in DIRECT_LIBC_ALLOWED) continue;
       const text = decoder.decode(await fs.readFile(`${JS_ROOT}${file}`));
-      if (/\bdlopen\(/.test(text) && /libSystem|libc\.so|\bLIBC\b/.test(text)) {
+      if (OPENS_LIBRARY.test(text) && NAMES_LIBC.test(text)) {
         unexpected.push(file);
       }
     }
     t.deepEqual(unexpected, [], 'bind host libc through an internal:io family');
+  });
+
+  it('read errno only through internal:io/platform', async (t) => {
+    const fs = new DiskFileSystem();
+    const unexpected: string[] = [];
+    for (const file of await sources(fs, JS_ROOT)) {
+      if (file === ERRNO_READER) continue;
+      const text = decoder.decode(await fs.readFile(`${JS_ROOT}${file}`));
+      if (ERRNO_GETTER.test(text)) unexpected.push(file);
+    }
+    t.deepEqual(unexpected, [], 'call readErrno(lib) instead of re-deriving the errno getter');
+  });
+
+  it('recognize the patterns they guard against', (t) => {
+    t.ok(ERRNO_GETTER.test("const errnoFn = os === 'darwin' ? '__error' : '__errno_location';"));
+    t.ok(ERRNO_GETTER.test('return Pointer.readI32(lib.symbols.__errno_location(), 0);'));
+    t.ok(ERRNO_GETTER.test('Pointer.readI32(lib.symbols[errnoFn]!() as ArrayBuffer, 0)'));
+    t.notOk(ERRNO_GETTER.test('  __errno_location: { parameters: [], result: "pointer" },'));
+    t.notOk(ERRNO_GETTER.test('  [errnoFn]: { parameters: [], result: "pointer" },'));
+    t.ok(OPENS_LIBRARY.test("openFirst(['libc.so.6'], symbols)"));
+    t.ok(OPENS_LIBRARY.test('const lib = dlopen(LIBC, {'));
+  });
+
+  it('let a Realm replace the monotonic clock behind performance', async (t) => {
+    // Each reading advances 5ms, so performance.now() reports exactly the
+    // replacement's elapsed time since the platform clock was installed.
+    const clock = `
+      let ticks = 0;
+      export function monotonicNanos() { ticks += 1; return ticks * 5e6; }
+    `;
+    const entry = `
+      export default function () {
+        const first = performance.now();
+        const second = performance.now();
+        return [first, second];
+      }
+    `;
+    using realm = new Realm({
+      entry: 'internal:clock-probe',
+      overrides: ImportMap.inherit([
+        {
+          pattern: 'internal:io/clock',
+          directive: { type: 'source', code: clock, source_map: '' },
+        },
+        {
+          pattern: 'internal:clock-probe',
+          directive: { type: 'source', code: entry, source_map: '' },
+        },
+      ]),
+    });
+    const [first, second] = (await realm.call()) as [number, number];
+    t.equal(second - first, 5, 'performance.now() reads the replacement clock');
   });
 });

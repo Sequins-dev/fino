@@ -43,7 +43,7 @@
  * @internal
  */
 import { dlopen, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
-import { os } from 'internal:process';
+import { libraryCandidates, loadFirst } from 'internal:ffi/library';
 import { isOpenSslLibraryCompatible } from '../../../openssl.ts';
 /**
  * Re-export of the `fino:ffi` `Pointer` helper.
@@ -53,23 +53,6 @@ import { isOpenSslLibraryCompatible } from '../../../openssl.ts';
  * from this module instead of reaching into `fino:ffi` separately.
  */
 export { Pointer };
-const _IS_DARWIN = os === 'darwin';
-const _CANDIDATES = _IS_DARWIN
-  ? [
-      '/opt/homebrew/opt/libngtcp2/lib/libngtcp2_crypto_ossl.dylib',
-      '/opt/homebrew/lib/libngtcp2_crypto_ossl.dylib',
-      '/usr/local/opt/libngtcp2/lib/libngtcp2_crypto_ossl.dylib',
-      '/usr/local/lib/libngtcp2_crypto_ossl.dylib',
-      '/opt/local/lib/libngtcp2_crypto_ossl.dylib',
-    ]
-  : [
-      null,
-      'libngtcp2_crypto_ossl.so.0',
-      'libngtcp2_crypto_ossl.so',
-      '/usr/lib/x86_64-linux-gnu/libngtcp2_crypto_ossl.so.0',
-      '/usr/lib/aarch64-linux-gnu/libngtcp2_crypto_ossl.so.0',
-      '/usr/local/lib/libngtcp2_crypto_ossl.so',
-    ];
 const _SYMBOLS = {
   SSL_new: { parameters: ['pointer'], result: 'pointer' },
   EVP_PKEY_free: { parameters: ['pointer'], result: 'void' },
@@ -197,17 +180,13 @@ const _SYMBOLS = {
 } satisfies NativeSymbolMap;
 let _lib: DynamicLibrary<typeof _SYMBOLS> | null = null;
 let _incompatibleOpenSsl = false;
-for (const path of _CANDIDATES) {
-  try {
+_lib =
+  loadFirst(libraryCandidates('ngtcp2_crypto_ossl'), (path) => {
     const library = dlopen(path, _SYMBOLS);
-    if (!isOpenSslLibraryCompatible(library.pointers)) {
-      _incompatibleOpenSsl = true;
-      continue;
-    }
-    _lib = library;
-    break;
-  } catch {}
-}
+    if (isOpenSslLibraryCompatible(library.pointers)) return library;
+    _incompatibleOpenSsl = true;
+    return null;
+  })?.value ?? null;
 /**
  * Whether a compatible `libngtcp2_crypto_ossl` was opened at import time.
  *

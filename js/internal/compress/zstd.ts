@@ -38,8 +38,8 @@
  *
  * @internal
  */
-import { dlopen, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
-import { os } from 'internal:process';
+import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
+import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
 /**
  * Options accepted by the Zstandard compression entry points.
@@ -69,21 +69,6 @@ export interface ZstdCompressionOptions {
    */
   level?: number;
 }
-const isDarwin = os === 'darwin';
-function tryOpen<TSymbols extends NativeSymbolMap>(
-  paths: string[],
-  symbols: TSymbols,
-): DynamicLibrary<TSymbols> | null {
-  for (const p of paths) {
-    try {
-      return dlopen(p, symbols);
-    } catch (_) {}
-  }
-  return null;
-}
-const zstdPaths = isDarwin
-  ? ['/opt/homebrew/lib/libzstd.dylib', '/usr/local/lib/libzstd.dylib', 'libzstd.dylib']
-  : ['libzstd.so.1', 'libzstd.so'];
 const zstdSymbols = {
   ZSTD_compressBound: {
     parameters: ['usize'],
@@ -139,7 +124,7 @@ const zstdSymbols = {
   },
 } satisfies NativeSymbolMap;
 type ZstdLibrary = DynamicLibrary<typeof zstdSymbols>;
-const zstd = tryOpen(zstdPaths, zstdSymbols);
+const zstd = openFirst(libraryCandidates('zstd'), zstdSymbols)?.value ?? null;
 /**
  * Whether the platform `libzstd` could be loaded.
  *

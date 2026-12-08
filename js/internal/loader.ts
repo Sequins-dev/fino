@@ -35,7 +35,7 @@
  * @internal
  */
 import { dlopen } from 'fino:ffi';
-import { os } from 'internal:process';
+import { LIBC } from 'internal:io/platform';
 import { encodeUtf8, decodeUtf8 } from './encoding.ts';
 import {
   registerResolve,
@@ -46,7 +46,6 @@ import {
 import { transpile as transpileTypeScript } from 'fino:format/typescript';
 import { compileMdx } from 'fino:format/mdx';
 import { parseSqlModule, toSqlModuleSource } from 'fino:database/sql';
-const LIBC = os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6';
 const lib = dlopen(LIBC, {
   realpath: {
     parameters: ['buffer', 'buffer'],

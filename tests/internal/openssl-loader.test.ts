@@ -1,5 +1,6 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
+import { libraryCandidates } from 'internal:ffi/library';
 const decodeUtf8 = (value: Uint8Array) => new TextDecoder().decode(value);
 const adapterSpecifier = 'internal:net/quic/ngtcp2/crypto-ossl';
 const nativeAdapter = (await import(
@@ -172,39 +173,28 @@ export function dlopen(path) {
     );
   });
 
-  it('searches versioned libraries in keg-only Homebrew OpenSSL installations', async (t) => {
-    const source = decodeUtf8(await new DiskFileSystem().readFile('js/internal/openssl.ts'));
+  it('searches versioned libraries in keg-only Homebrew OpenSSL installations', (t) => {
     for (const prefix of ['/opt/homebrew', '/usr/local']) {
-      for (const library of ['crypto', 'ssl']) {
+      for (const library of ['crypto', 'ssl'] as const) {
         t.ok(
-          source.includes(`'${prefix}/opt/openssl@3/lib/lib${library}.3.dylib'`),
+          libraryCandidates(`lib${library}`, 'darwin', {}).includes(
+            `${prefix}/opt/openssl@3/lib/lib${library}.3.dylib`,
+          ),
           `finds ${library} in the ${prefix} OpenSSL keg without brew link`,
         );
       }
     }
   });
-  it('does not use unversioned macOS OpenSSL dylib candidates', async (t) => {
-    const fs = new DiskFileSystem();
-    const source = decodeUtf8(await fs.readFile('js/internal/openssl.ts'));
-    t.equal(
-      source.includes("'/opt/homebrew/lib/libcrypto.dylib'"),
-      false,
-      'omits Homebrew unversioned libcrypto',
-    );
-    t.equal(
-      source.includes("'/usr/local/lib/libcrypto.dylib'"),
-      false,
-      'omits Intel Homebrew unversioned libcrypto',
-    );
-    t.equal(
-      source.includes("'/opt/homebrew/lib/libssl.dylib'"),
-      false,
-      'omits Homebrew unversioned libssl',
-    );
-    t.equal(
-      source.includes("'/usr/local/lib/libssl.dylib'"),
-      false,
-      'omits Intel Homebrew unversioned libssl',
-    );
+  it('does not use unversioned macOS OpenSSL dylib candidates', (t) => {
+    for (const library of ['crypto', 'ssl'] as const) {
+      const candidates = libraryCandidates(`lib${library}`, 'darwin', {});
+      for (const prefix of ['/opt/homebrew', '/usr/local']) {
+        t.notOk(
+          candidates.includes(`${prefix}/lib/lib${library}.dylib`),
+          `omits ${prefix} unversioned lib${library}`,
+        );
+      }
+      t.notOk(candidates.includes(`lib${library}.dylib`), `omits bare lib${library}`);
+    }
   });
 });

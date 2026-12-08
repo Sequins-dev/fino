@@ -30,6 +30,7 @@
  */
 import { Pointer } from 'fino:ffi';
 import { lib as fileLib } from 'internal:io/file';
+import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 import { usesProcessReadiness } from 'internal:scheduler-native';
 import { encodeUtf8, decodeUtf8 } from '../encoding.ts';
@@ -172,7 +173,6 @@ const processReadiness = usesProcessReadiness();
 if (!isDarwin && !processReadiness) {
   asyncOps = await import('internal:runtime/loop-backend');
 }
-const errnoFn = isDarwin ? '__error' : '__errno_location';
 /**
  * Platform libc handle with filesystem-related symbols.
  *
@@ -243,8 +243,7 @@ export function throwErrno(syscall: string, path: string): never {
  * @internal
  */
 export function lastErrno(): number {
-  const getErrno = lib.symbols[errnoFn] as () => object;
-  return Pointer.readI32(getErrno(), 0);
+  return readErrno(lib);
 }
 /**
  * Throw an error annotated with an explicit errno value.

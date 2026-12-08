@@ -7,9 +7,13 @@ const AMBIENT_ESCAPE_PROBE = new URL('./fixtures/ambient-escape-probe.ts', impor
 const UNDECLARED_IMPORT_PROBE = new URL('./fixtures/undeclared-import-probe.ts', import.meta.url)
   .pathname;
 const NATIVE_IO_PROBE = new URL('./fixtures/native-io-probe.ts', import.meta.url).pathname;
-const INHERITED_HOST_MODULES = ['fino:file', 'fino:net/socket', 'fino:process', 'fino:tty'].map(
-  (pattern) => ({ pattern, directive: 'inherit' as const }),
-);
+const INHERITED_HOST_MODULES = [
+  'fino:file',
+  'fino:net/socket',
+  'fino:process',
+  'fino:tty',
+  'fino:test/pty',
+].map((pattern) => ({ pattern, directive: 'inherit' as const }));
 
 describe('simulation hermeticity', { exclusive: true }, () => {
   it('rejects ambient capabilities that bypass Facades and the journal', async (t) => {
@@ -45,6 +49,7 @@ describe('simulation hermeticity', { exclusive: true }, () => {
       'fino:sim — socket.if_nameindex is unavailable in a simulation',
     );
     t.equal(report.result.process, 'fino:sim — process.pipe is unavailable in a simulation');
+    t.equal(report.result.pty, 'fino:sim — pty.posix_openpt is unavailable in a simulation');
   });
 
   it('lets a harness admit a virtual device by replacing one I/O family', async (t) => {

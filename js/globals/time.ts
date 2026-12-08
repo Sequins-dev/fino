@@ -55,53 +55,11 @@
  * - High Resolution Time: https://www.w3.org/TR/hr-time-3/
  */
 import * as loop from 'internal:runtime/loop';
-import { os } from 'internal:process';
-import { dlopen } from 'fino:ffi';
+import { monotonicNanos } from 'internal:io/clock';
 import { elapsedMillis, installPlatformClock, timeOriginMillis } from 'internal:runtime/clock';
 import { EventTarget } from './eventtarget.ts';
 const realDateNow = Date.now;
-// ---------------------------------------------------------------------------
-// High-resolution monotonic timer (nanoseconds) — mirrors bench.mjs
-// ---------------------------------------------------------------------------
-const _getNanos = (() => {
-  if (os === 'darwin') {
-    const lib = dlopen('/usr/lib/libSystem.B.dylib', {
-      mach_continuous_time: {
-        parameters: [],
-        result: 'u64',
-      },
-      mach_timebase_info: {
-        parameters: ['buffer'],
-        result: 'i32',
-      },
-    });
-    const tbiBuf = new ArrayBuffer(8);
-    lib.symbols.mach_timebase_info(tbiBuf);
-    const tbView = new DataView(tbiBuf);
-    const numer = tbView.getUint32(0, true);
-    const denom = tbView.getUint32(4, true);
-    return function getMachNanos() {
-      return (Number(lib.symbols.mach_continuous_time()) * numer) / denom;
-    };
-  } else {
-    const CLOCK_MONOTONIC = 1;
-    const lib = dlopen('libc.so.6', {
-      clock_gettime: {
-        parameters: ['i32', 'buffer'],
-        result: 'i32',
-      },
-    });
-    const tsBuf = new ArrayBuffer(16);
-    return function getClockNanos() {
-      lib.symbols.clock_gettime(CLOCK_MONOTONIC, tsBuf);
-      const v = new DataView(tsBuf);
-      const sec = Number(v.getBigInt64(0, true));
-      const nsec = Number(v.getBigInt64(8, true));
-      return sec * 1e9 + nsec;
-    };
-  }
-})();
-installPlatformClock({ monotonicNanos: _getNanos, wallMillis: realDateNow });
+installPlatformClock({ monotonicNanos, wallMillis: realDateNow });
 // ---------------------------------------------------------------------------
 // performance
 // ---------------------------------------------------------------------------

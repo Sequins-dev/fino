@@ -110,6 +110,7 @@
  */
 import { dlopen, Pointer } from 'fino:ffi';
 import { timespecParts } from 'internal:runtime/clock';
+import { readErrno } from 'internal:io/platform';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -410,7 +411,7 @@ function makeTimespec(ms: number | null): ArrayBuffer | null {
   return _tsBuf;
 }
 function errno(): number {
-  return Pointer.readI32(lib.symbols.__error(), 0);
+  return readErrno(lib);
 }
 // ---------------------------------------------------------------------------
 // kevent wrapper — registers changes and/or waits for events
