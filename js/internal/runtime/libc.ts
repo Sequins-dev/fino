@@ -96,6 +96,10 @@ function openLibc(): DynamicLibrary<{
     parameters: ['i32'];
     result: 'isize';
   };
+  free: {
+    parameters: ['pointer'];
+    result: 'void';
+  };
 }> {
   const candidates = ['/usr/lib/libSystem.B.dylib', 'libc.so.6', 'libc.so'];
   for (const path of candidates) {
@@ -116,6 +120,10 @@ function openLibc(): DynamicLibrary<{
         sysconf: {
           parameters: ['i32'],
           result: 'isize',
+        },
+        free: {
+          parameters: ['pointer'],
+          result: 'void',
         },
       });
     } catch (_) {}
@@ -239,6 +247,23 @@ export function printfRaw(str: string): void {
  */
 export function getpid(): number {
   return _lib.symbols.getpid();
+}
+/**
+ * Release memory a native library allocated with the C allocator, via
+ * `free(3)`. Only pass a pointer the library documents as caller-freed with
+ * `free`; anything else corrupts the heap.
+ *
+ * ```ts no_run
+ * import { freeNative } from 'internal:runtime/libc';
+ *
+ * declare const ownedByCaller: ArrayBuffer;
+ * freeNative(ownedByCaller);
+ * ```
+ *
+ * @internal
+ */
+export function freeNative(pointer: ArrayBuffer): void {
+  _lib.symbols.free(pointer);
 }
 /**
  * Close the native library handle abstraction.

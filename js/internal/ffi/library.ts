@@ -395,10 +395,16 @@ export function openFirst<TSymbols extends NativeSymbolMap>(
  * @internal
  */
 export function describeFailures(failures: readonly LoadFailure[]): string {
-  return failures
-    .map(({ candidate, error }) => {
-      const message = error instanceof Error ? error.message : String(error);
-      return `${candidate ?? '(process)'}: ${message}`;
-    })
-    .join('; ');
+  return failures.map(describeFailure).join('; ');
+}
+
+/** Name a candidate in messages; the process image is `(process)`. @internal */
+export function candidateLabel(candidate: LibraryCandidate): string {
+  return candidate ?? '(process)';
+}
+
+/** Render one failed attempt as `candidate: message`. @internal */
+export function describeFailure({ candidate, error }: LoadFailure): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return `${candidateLabel(candidate)}: ${message}`;
 }

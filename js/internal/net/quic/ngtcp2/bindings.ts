@@ -61,7 +61,12 @@
  * @internal
  */
 import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
-import { libraryCandidates, loadFirst } from 'internal:ffi/library';
+import {
+  candidateLabel,
+  describeFailure,
+  libraryCandidates,
+  loadFirst,
+} from 'internal:ffi/library';
 /**
  * Re-exports of the `fino:ffi` primitives that QUIC callers need alongside these
  * bindings.
@@ -490,7 +495,9 @@ function tryOpenResetStreamAt(path: string | null): ResetStreamAtWriter | null {
     } catch (error2) {
       const message1 = error1 instanceof Error ? error1.message : String(error1);
       const message2 = error2 instanceof Error ? error2.message : String(error2);
-      _loadErrors.push(`${path}: reset_stream_at unavailable (${message1}; ${message2})`);
+      _loadErrors.push(
+        `${candidateLabel(path)}: reset_stream_at unavailable (${message1}; ${message2})`,
+      );
       return null;
     }
   }
@@ -530,7 +537,9 @@ function tryOpenStatelessReset(path: string | null): StatelessResetWriter | null
     } catch (error1) {
       const message2 = error2 instanceof Error ? error2.message : String(error2);
       const message1 = error1 instanceof Error ? error1.message : String(error1);
-      _loadErrors.push(`${path}: stateless reset writer unavailable (${message2}; ${message1})`);
+      _loadErrors.push(
+        `${candidateLabel(path)}: stateless reset writer unavailable (${message2}; ${message1})`,
+      );
       return null;
     }
   }
@@ -543,10 +552,7 @@ const _opened = loadFirst(
     if (statelessResetWriter === null) return null;
     return { lib, statelessResetWriter, resetStreamAtWriter: tryOpenResetStreamAt(path) };
   },
-  ({ candidate, error }) => {
-    const message = error instanceof Error ? error.message : String(error);
-    _loadErrors.push(`${candidate}: ${message}`);
-  },
+  (failure) => _loadErrors.push(describeFailure(failure)),
 );
 if (_opened !== null) {
   _lib = _opened.value.lib;

@@ -110,7 +110,7 @@
   "js/internal/net/quic/core.ts": 279,
   "js/internal/net/quic/listener.ts": 20,
   "js/internal/net/quic/ngtcp2/bindings.ts": 4,
-  "js/internal/net/quic/ngtcp2/crypto-gnutls.ts": 56,
+  "js/internal/net/quic/ngtcp2/crypto-gnutls.ts": 54,
   "js/internal/net/quic/ngtcp2/crypto.ts": 5,
   "js/internal/net/quic/stream.ts": 33,
   "js/internal/net/simulated-provider.ts": 6,

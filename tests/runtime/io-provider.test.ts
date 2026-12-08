@@ -10,7 +10,6 @@ const JS_ROOT = new URL('../../js/', import.meta.url).pathname;
 // else reaching host I/O must go through a family so simulations can close it.
 const DIRECT_LIBC_ALLOWED: Record<string, string> = {
   'internal/loader.ts': 'module resolution performed by the trusted loader',
-  'internal/net/quic/ngtcp2/crypto-gnutls.ts': 'free() for library-owned buffers',
   'internal/runtime/io_uring.ts': 'readiness backend',
   'internal/runtime/kqueue.ts': 'readiness backend',
   'internal/runtime/poll.ts': 'readiness backend',
@@ -20,9 +19,14 @@ const DIRECT_LIBC_ALLOWED: Record<string, string> = {
 
 // The one module that reads errno; every other caller goes through readErrno.
 const ERRNO_READER = 'internal/io/platform.ts';
-// Re-deriving the errno symbol name, or calling it directly, re-implements it.
+// Re-deriving the errno symbol name, or reaching the bound getter through a
+// library's symbols in any form, re-implements it. Family declarations bind
+// the symbol as an object key and stay allowed.
 const ERRNO_GETTER =
-  /['"](?:__error|__errno_location)['"]|\.(?:__error|__errno_location)\(|\[errnoFn\]!?\(/;
+  /['"](?:__error|__errno_location)['"]|\.(?:__error|__errno_location)\b|\bsymbols\s*(?:\?\.)?\[\s*errnoFn\s*\]/;
+// Only the io families declare the getter, so only they name errnoFn.
+const ERRNO_SYMBOL = /\berrnoFn\b/;
+const IO_FAMILIES = 'internal/io/';
 // Opening a C library by name, directly or through internal:ffi/library.
 const OPENS_LIBRARY = /\b(?:dlopen|openFirst|loadFirst)\(/;
 const NAMES_LIBC = /libSystem|libc\.so|\bLIBC\b/;
@@ -133,7 +137,8 @@ describe('internal:io families', () => {
     for (const file of await sources(fs, JS_ROOT)) {
       if (file === ERRNO_READER) continue;
       const text = decoder.decode(await fs.readFile(`${JS_ROOT}${file}`));
-      if (ERRNO_GETTER.test(text)) unexpected.push(file);
+      const namesSymbol = !file.startsWith(IO_FAMILIES) && ERRNO_SYMBOL.test(text);
+      if (ERRNO_GETTER.test(text) || namesSymbol) unexpected.push(file);
     }
     t.deepEqual(unexpected, [], 'call readErrno(lib) instead of re-deriving the errno getter');
   });
@@ -144,6 +149,11 @@ describe('internal:io families', () => {
     t.ok(ERRNO_GETTER.test('Pointer.readI32(lib.symbols[errnoFn]!() as ArrayBuffer, 0)'));
     t.notOk(ERRNO_GETTER.test('  __errno_location: { parameters: [], result: "pointer" },'));
     t.notOk(ERRNO_GETTER.test('  [errnoFn]: { parameters: [], result: "pointer" },'));
+    t.ok(ERRNO_GETTER.test('const getErrno = lib.symbols[errnoFn] as () => object;'));
+    t.ok(ERRNO_GETTER.test('const getErrno = lib.symbols?.[ errnoFn ];'));
+    t.ok(ERRNO_GETTER.test('const { __error } = lib.symbols; f(lib.symbols.__error);'));
+    t.ok(ERRNO_SYMBOL.test("import { LIBC, errnoFn } from 'internal:io/platform';"));
+    t.notOk(ERRNO_SYMBOL.test('return readErrno(lib);'));
     t.ok(OPENS_LIBRARY.test("openFirst(['libc.so.6'], symbols)"));
     t.ok(OPENS_LIBRARY.test('const lib = dlopen(LIBC, {'));
   });
