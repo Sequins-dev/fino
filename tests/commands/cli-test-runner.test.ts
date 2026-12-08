@@ -364,7 +364,7 @@ describe('CLI commands: test', () => {
       );
     });
   });
-  it('suppresses raw and nested Realm output outside the TAP stream', async (t) => {
+  it('keeps raw and nested Realm output out of the TAP points', async (t) => {
     await withTempProject(
       {
         'child.ts': "console.log('nested process Realm noise');\n",
@@ -388,16 +388,20 @@ describe('CLI commands: test', () => {
           cwd: dir,
         });
         t.equal(result.code, 0, 'noisy passing test exits successfully');
-        t.equal(stderr, '', 'raw stderr is suppressed');
         t.ok(stdout.includes('ok 1 - contains noisy output'), 'ordinary TAP result is retained');
-        for (const noise of [
-          'console noise',
-          'raw stdout noise',
-          'raw stderr noise',
-          'nested process Realm noise',
-        ]) {
-          t.ok(!stdout.includes(noise), `${noise} is absent from TAP stdout`);
-        }
+        t.ok(!stdout.includes('console noise'), 'passing console output stays captured');
+        const out = stdout.split('\n');
+        t.ok(
+          out.indexOf('# raw stdout noise') >= 0 &&
+            out.indexOf('# raw stdout noise') < out.indexOf('ok 1 - contains noisy output'),
+          'raw stdout is a TAP comment inside its group',
+        );
+        t.ok(
+          out.indexOf('# nested process Realm noise') > out.indexOf('ok 1 - contains noisy output'),
+          'process Realm stdout follows the last group as a comment',
+        );
+        t.ok(stderr.split('\n').includes('raw stderr noise'), 'raw stderr stays on stderr');
+        t.ok(!stdout.includes('raw stderr noise'), 'raw stderr never reaches stdout');
       },
     );
   });
@@ -789,10 +793,9 @@ describe('CLI commands: test', () => {
           stdout.includes('exceeded its 250ms timeout'),
           'the failure reports the deadline it exceeded',
         );
-        t.ok(
-          stdout.includes('# leaked handles: still alive 5000ms after the last test reported'),
-          'the still-pending timer is reported once the grace period ends',
-        );
+        // The body's timer lives in the file's test Realm, which is released
+        // once its result is reported, so it cannot hold the runner open.
+        t.notOk(stdout.includes('# leaked handles'), 'the hung body does not leak into the runner');
       },
     );
   });

@@ -54,8 +54,8 @@
  * output clean. Failing tests print a final `# Failure details` section with
  * their captured stdout, stderr, and thrown errors. The CLI exposes this as
  * `fino test --show-output=failures|always|never`: `failures` is the default,
- * `always` streams output live for debugging, and `never` suppresses captured
- * output even when tests fail.
+ * `always` writes it with each group as the group is reported, and `never`
+ * suppresses captured output even when tests fail.
  *
  * The release contract is intentionally smaller than Node's `node:test` API:
  * TAP output, name filters, skip reasons, per-test metadata, duration
@@ -1213,6 +1213,32 @@ export function _prepareRun(options: RunOptions = {}): PreparedTestRun {
   return prepared;
 }
 
+let _activeRuns = 0;
+/**
+ * One line of a prepared entry's output. `raw` marks bytes written to the
+ * Realm's standard output or error outside console capture -- direct writer
+ * output, or console output while no capture was installed -- which a
+ * coordinator shows as written rather than as TAP.
+ *
+ * @internal
+ */
+export interface TestOutputRecord extends ConsoleCaptureRecord {
+  raw?: true;
+}
+/** Output of the prepared entry now running in this Realm, if any. */
+let _entryOutput: TestOutputRecord[] | null = null;
+/**
+ * Append uncaptured output to the prepared entry now running, in program order
+ * with its TAP and console records. Returns `false` when no entry is running,
+ * so the caller keeps the record itself.
+ *
+ * @internal
+ */
+export function _appendEntryOutput(record: TestOutputRecord): boolean {
+  if (_entryOutput === null) return false;
+  _entryOutput.push(record);
+  return true;
+}
 /**
  * Execute one top-level entry from a prepared registration snapshot.
  *
@@ -1225,7 +1251,6 @@ export function _prepareRun(options: RunOptions = {}): PreparedTestRun {
  *
  * @internal
  */
-let _activeRuns = 0;
 export async function _runPreparedEntry(
   prepared: PreparedTestRun,
   index: number,
@@ -1244,9 +1269,11 @@ export async function _runPreparedEntry(
     state.consumed[index] = true;
     if (state.consumed.every(Boolean)) _preparedRuns.delete(prepared);
     const entry = state.entries[index]!;
-    const output: ConsoleCaptureRecord[] = [];
+    const output: TestOutputRecord[] = [];
     const showOutput = options.showOutput ?? 'failures';
     const release = _pushConsoleCapture((record) => output.push(record));
+    const previousEntryOutput = _entryOutput;
+    _entryOutput = output;
     let result: RunResult;
     try {
       result = await _runEntries(
@@ -1261,9 +1288,12 @@ export async function _runPreparedEntry(
         null,
       );
     } finally {
+      _entryOutput = previousEntryOutput;
       release();
     }
-    const plan = output.findIndex((record) => record.fd === 1 && record.text === '1..1');
+    const plan = output.findIndex(
+      (record) => record.fd === 1 && record.raw !== true && record.text === '1..1',
+    );
     if (plan >= 0) output.splice(plan, 1);
     return {
       output,

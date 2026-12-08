@@ -180,22 +180,17 @@ describe('fino test --parallel report order', () => {
     }
   }
 
-  it('names the group holding back finished results on stderr', async (t) => {
+  it('holds finished results without progress comments', async (t) => {
+    // b-fast finishes, including a failure, while the hold fixture is still
+    // running; nothing about that wait may be written to either stream.
     const files = ['--timeout', '4000', HOLD, FAST];
     const [serial, parallel] = await Promise.all([
       runTests(files),
       runTests(['--parallel', ...files]),
     ]);
-    const waiting = parallel.stderr.split('\n').filter((line) => line.startsWith('# waiting '));
-    const escaped = HOLD.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const expected = new RegExp(
-      `^# waiting \\S+ for ${escaped} group 0 \\[hold slow\\] before reporting \\d+ finished group\\(s\\) \\(\\d+ passing, 1 failing\\); failing: .*b-fast\\.fixture\\.ts > b fast outer`,
-    );
-    t.ok(
-      waiting.some((line) => expected.test(line)),
-      `names the blocking group, its test, and the failing held group: ${waiting.join(' | ')}`,
-    );
-    t.ok(!parallel.stdout.includes('# waiting'), 'stdout carries only the TAP stream');
+    t.equal(parallel.code, serial.code, 'both runners exit with the same status');
+    t.notOk(/^# waiting/m.test(parallel.stderr), 'no waiting comment on stderr');
+    t.notOk(/^# waiting/m.test(parallel.stdout), 'no waiting comment on stdout');
     t.deepEqual(body(parallel.stdout), body(serial.stdout), 'stdout still matches serial');
   });
 

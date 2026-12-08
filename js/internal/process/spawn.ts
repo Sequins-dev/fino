@@ -238,10 +238,15 @@ export function closeFd(fd: number): void {
   lib.symbols.close(fd);
 }
 
-export function setFdNonblocking(fd: number): void {
-  const flags = Number(lib.symbols.fcntl(fd, F_GETFL, 0));
+/** Descriptor-flag access for {@link setFdNonblocking}. */
+export interface FcntlIo {
+  readonly symbols: { fcntl(fd: number, command: number, value: number): number | bigint };
+}
+
+export function setFdNonblocking(fd: number, io: FcntlIo = lib): void {
+  const flags = Number(io.symbols.fcntl(fd, F_GETFL, 0));
   if (flags < 0) throw new Error(`fcntl(F_GETFL) failed on fd ${fd}`);
-  if (Number(lib.symbols.fcntl(fd, F_SETFL, flags | O_NONBLOCK)) < 0) {
+  if (Number(io.symbols.fcntl(fd, F_SETFL, flags | O_NONBLOCK)) < 0) {
     throw new Error(`fcntl(F_SETFL) failed on fd ${fd}`);
   }
 }

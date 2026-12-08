@@ -967,6 +967,9 @@
       "internal:io/spawn": [
         "./js/internal/io/spawn.ts"
       ],
+      "internal:io/stdio": [
+        "./js/internal/io/stdio.ts"
+      ],
       "internal:io/stream": [
         "./js/internal/io/stream.ts"
       ],
@@ -1401,6 +1404,9 @@
       ],
       "internal:runtime/random": [
         "./js/internal/runtime/random.ts"
+      ],
+      "internal:runtime/virtual-stdio": [
+        "./js/internal/runtime/virtual-stdio.ts"
       ],
       "internal:runtime/virtual-timers": [
         "./js/internal/runtime/virtual-timers.ts"

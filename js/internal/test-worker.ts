@@ -7,8 +7,18 @@
  * are structured-clone-safe buffered TAP records. A worker serializes its own
  * entries because they share module state, while different file Realms overlap.
  *
- * Shutdown hooks run only after every registered entry settles. Direct writes
- * to stdout or stderr still bypass console capture.
+ * Shutdown hooks run only after every registered entry settles.
+ *
+ * The coordinator creates this Realm with virtual standard output (see
+ * `internal:runtime/virtual-stdio`), so every byte the Realm writes to stdout
+ * or stderr — through console while no capture is installed, `fino:process`
+ * writers, or `fino:log` sinks — arrives here instead of the terminal. Each
+ * line joins the output of the entry running when it was written, in order
+ * with that entry's TAP lines, marked `raw` and tagged with its descriptor.
+ * Lines written between entries are prepended to the next entry; lines written
+ * after the last entry, including by shutdown hooks, travel with the completion
+ * message. Retained output is capped at {@link TEST_REALM_OUTPUT_LIMIT_BYTES}
+ * per Realm; the rest is counted and replaced by one marker line.
  *
  * @internal
  */
@@ -20,10 +30,18 @@ import { port } from 'fino:realm/self';
 import { runShutdownHooks } from 'internal:shutdown';
 import { _activeHandleCounts } from 'internal:runtime/loop';
 import { installProcessExitHandler } from 'internal:process/exit';
-import type { ConsoleCaptureRecord } from 'internal:globals/console';
-import type { RunOptions } from '../test/test.ts';
+import { setStdioSink, StdioLineSplitter } from 'internal:runtime/virtual-stdio';
+import type { RunOptions, TestOutputRecord } from '../test/test.ts';
 
 const COMPLETION_ACK_TIMEOUT_MS = 1_000;
+/**
+ * Uncaptured stdout and stderr bytes one test Realm may retain for the
+ * coordinator. Output beyond it is discarded and replaced by a marker line, so
+ * a runaway writer cannot grow the worker or the coordinator without bound.
+ *
+ * @internal
+ */
+export const TEST_REALM_OUTPUT_LIMIT_BYTES = 1024 * 1024;
 
 /** Registration message sent after a test module's top level has run. @internal */
 export interface TestFileRegistration {
@@ -39,8 +57,8 @@ export interface TestGroupStart {
 
 /** Plain structured-clone-safe result for one top-level test entry. @internal */
 export interface TestGroupResult {
-  /** Buffered TAP records for one root entry. */
-  output: ConsoleCaptureRecord[];
+  /** Buffered TAP, console, and raw output records for one root entry. */
+  output: TestOutputRecord[];
   /** Structured failure details held until the aggregate summary. */
   diagnostics: Array<import('../test/test.ts').PreparedTestEntryResult['diagnostics'][number]>;
   tests: number;
@@ -68,6 +86,8 @@ export interface TestGroupCompletion {
 /** Completion sent after every entry and Realm shutdown hook settles. @internal */
 export interface TestFileCompletion {
   kind: 'fino:test:complete';
+  /** Raw output written after the last entry settled, including by shutdown hooks. */
+  output?: TestOutputRecord[];
   shutdownError?: string;
   activeHandles?: string;
 }
@@ -97,6 +117,23 @@ export default async function runTestFile(
   report('loading');
   allowInternalForTests();
   const testModule = await import('fino:test/test');
+  // Output written while no entry runs: before the first, between entries, and
+  // after the last. It is handed to the next entry, or to the completion.
+  let between: TestOutputRecord[] = [];
+  const lines = new StdioLineSplitter(
+    ({ fd, text }) => {
+      const record: TestOutputRecord = { fd, text, raw: true };
+      if (!testModule._appendEntryOutput(record)) between.push(record);
+    },
+    TEST_REALM_OUTPUT_LIMIT_BYTES,
+    specifier,
+  );
+  setStdioSink((fd, bytes) => lines.write(fd, bytes));
+  const takeBetween = (): TestOutputRecord[] => {
+    const taken = between;
+    between = [];
+    return taken;
+  };
   let prepared: ReturnType<typeof testModule._prepareRun> | undefined;
   let loadError: string | undefined;
   try {
@@ -130,6 +167,7 @@ export default async function runTestFile(
     if (!Number.isSafeInteger(index) || index < 0 || index >= count || started.has(index)) return;
     started.add(index);
     void executions.run(async () => {
+      const preceding = takeBetween();
       let result: TestGroupResult;
       if (loadError !== undefined) {
         result = {
@@ -173,6 +211,10 @@ export default async function runTestFile(
           };
         }
       }
+      // A line the entry left unterminated ends here; it is reported ahead of
+      // whatever the next entry writes.
+      lines.flush();
+      if (preceding.length > 0) result.output = [...preceding, ...result.output];
       port.postMessage({
         kind: 'fino:test:result',
         index,
@@ -207,6 +249,16 @@ export default async function runTestFile(
       activeHandles: JSON.stringify(_activeHandleCounts()),
     };
   }
+  lines.flush();
+  if (lines.dropped > 0) {
+    between.push({
+      fd: 2,
+      text: `# ${specifier} discarded ${lines.dropped} bytes of output past the ${TEST_REALM_OUTPUT_LIMIT_BYTES}-byte limit`,
+      raw: true,
+    });
+  }
+  const trailing = takeBetween();
+  if (trailing.length > 0) completion.output = trailing;
   report('completion-ack');
   port.postMessage(completion);
   let ackTimeout: ReturnType<typeof setTimeout> | undefined;

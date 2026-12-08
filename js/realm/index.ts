@@ -2166,6 +2166,8 @@ export class Realm<F extends RealmFn = RealmFn> {
   #scheduledRules: ImportRule[] = [];
   /** Removes this realm from its owning workload's shutdown stack. @internal */
   #scheduledShutdownRegistration: { dispose(): void } | null = null;
+  /** Set by `terminate()`: shutdown then only waits for the requested exit. @internal */
+  #terminateRequested = false;
   /** Calls whose response still owns this realm during shutdown. @internal */
   #activeCalls = 0;
   /** A one-shot call result starts child shutdown; its hooks must finish normally. @internal */
@@ -2427,6 +2429,28 @@ export class Realm<F extends RealmFn = RealmFn> {
       }
     })();
   }
+  /**
+   * Keep the owning workload's shutdown waiting for this local child Realm.
+   *
+   * An idle child that never returned a call result (or a watch child) is
+   * forced to stop; any other child, including one already asked to terminate,
+   * is awaited so its shutdown hooks run and its final coverage shard reaches
+   * this Realm before this Realm itself exits.
+   *
+   * @internal
+   */
+  #registerChildShutdown(watching: () => boolean, completion: () => Promise<void>): void {
+    this.#scheduledShutdownRegistration = registerShutdownHook(() => {
+      if (
+        !this.#terminateRequested &&
+        this.#activeCalls === 0 &&
+        (!this.#callReturned || watching())
+      ) {
+        this.terminate({ force: true });
+      }
+      return completion().catch(() => {});
+    });
+  }
   /** Stop retaining this realm in its owning workload's shutdown stack. @internal */
   #disposeScheduledShutdownRegistration(): void {
     this.#scheduledShutdownRegistration?.dispose();
@@ -2542,6 +2566,10 @@ export class Realm<F extends RealmFn = RealmFn> {
       const wakeReadFd = getProcessSocketFd(handle) as number;
       this.port = new ProcessPort(wakeReadFd, handle);
       this.#configureCoveragePort(this.port, bootstrapData?.coverage);
+      this.#registerChildShutdown(
+        () => this.#watchOpts !== null,
+        () => this.#threadExit(),
+      );
     } else {
       if (!usesProcessReadiness()) {
         throw new Error(
@@ -2555,12 +2583,10 @@ export class Realm<F extends RealmFn = RealmFn> {
       this.#scheduledOpts = opts.watch ? opts : null;
       this.#scheduledRules = rules;
       this.#scheduledCompletion = this.#startScheduledRealm(opts, rules, false, bootstrapData);
-      this.#scheduledShutdownRegistration = registerShutdownHook(() => {
-        if (this.#activeCalls === 0 && (!this.#callReturned || this.#scheduledOpts !== null)) {
-          this.terminate({ force: true });
-        }
-        return this.#scheduledCompletion!.catch(() => {});
-      });
+      this.#registerChildShutdown(
+        () => this.#scheduledOpts !== null,
+        () => this.#scheduledCompletion!,
+      );
       const scheduledExited = () => {
         this.#exited = true;
         this.#disposeScheduledShutdownRegistration();
@@ -2876,7 +2902,12 @@ export class Realm<F extends RealmFn = RealmFn> {
         port._postControl(EnvelopeKind.Call, 0, _callPayload(args, message));
       });
     }
-    return base.finally(() => this.#activeCalls--);
+    return base.finally(() => {
+      this.#activeCalls--;
+      // A settled call means the child ran its entry: shutdown should let it
+      // finish normally rather than force it to stop.
+      this.#callReturned = true;
+    });
   }
   /**
    * Signal the child realm to stop.
@@ -2903,6 +2934,7 @@ export class Realm<F extends RealmFn = RealmFn> {
     } = {},
   ): void {
     this.#watchTerminated = true;
+    this.#terminateRequested = true;
     if (_topicRealmTerminate.hasSubscribers) {
       _topicRealmTerminate.publish({ kind: this.#kind, force: options.force === true });
     }
@@ -2914,7 +2946,6 @@ export class Realm<F extends RealmFn = RealmFn> {
       if (this.#kind !== 'scheduled') this.#lifetime?.end();
     }
     if (this.#kind === 'scheduled') {
-      this.#disposeScheduledShutdownRegistration();
       this.#postTerminate(this.port as RealmPort);
       // A realm spinning in synchronous JavaScript never returns to its loop to
       // observe the request above, and holds its reactor thread until it does.

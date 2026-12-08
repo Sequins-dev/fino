@@ -57,11 +57,11 @@ describe('vulkan availability', () => {
     for await (const _ of proc.stderr) {
     }
     t.equal((await proc.wait()).code, 0, out);
-    const reason = /^REASON (.*)$/m.exec(out)?.[1] ?? '';
+    const reason = /^# REASON (.*)$/m.exec(out)?.[1] ?? '';
     t.match(reason, /no Vulkan loader could be opened/);
     t.ok(reason.includes(missing), 'the override is the path tried');
     t.notOk(/libvulkan\.(so\.1|1\.dylib):/.test(reason), 'no fallback past an explicit override');
-    t.match(out, /^DEVICE null$/m);
+    t.match(out, /^# DEVICE null$/m);
   });
 });
 

@@ -35,13 +35,16 @@ can be consumed by TAP tooling.
 | `--timeout` | number | Per-test deadline in milliseconds. Defaults to `60000`; `0` waits forever. |
 | `--show-output` | `failures`, `always`, or `never` | Control captured console output. Defaults to `failures`. |
 | `--durations` | boolean | Add TAP duration metadata to result lines. |
-| `--parallel` | boolean | Run each test file in an isolated Realm, with bounded top-level group concurrency. |
+| `--parallel` | boolean | Run test files concurrently, with bounded top-level group concurrency. Output is unchanged. |
 | `--ordered` | boolean | Accepted for compatibility. Parallel output is always in serial order. |
 | `--coverage[=<path>]` | path | Collect native V8 coverage. A bare flag writes `coverage/coverage.json`; a custom path must use `=`. |
 
 Console output is captured by default and printed for failures. Use
-`--show-output=always` for live debugging output or `--show-output=never` to
-suppress captured output in failure details.
+`--show-output=always` to print it with each group, or `--show-output=never`
+to suppress captured output in failure details. Output a test writes outside
+console capture, such as `stdout()` and `stderr()` writes from
+`fino:process`, is written with its group whatever the mode; see
+[Test output](#test-output).
 
 ## Deadlines
 
@@ -66,7 +69,7 @@ it('replays the full cassette', { timeout: 300_000 }, async (t) => {
 });
 ```
 
-Under `--parallel` the coordinator derives its own deadlines from this value.
+The coordinator derives its own deadlines from this value.
 Each test or lifecycle-hook transition renews the worker deadline. It uses the
 current test’s timeout (including an override or `0`) plus 30 seconds of slack;
 a group of healthy tests can therefore run longer than one test’s limit. Hooks
@@ -74,9 +77,11 @@ use the run default. Console output and unrelated timers do not renew it. A
 worker that stops reporting progress, or fails to exit within the stall threshold,
 is reported as a named lifecycle failure.
 
-## Parallel files
+## Test files and `--parallel`
 
-`--parallel` runs every matched test file in its own Realm. The command defaults
+Every matched test file runs in its own test Realm, one at a time by default.
+`--parallel` changes only how many run at once; the output is the same bytes
+either way (see [Test output](#test-output)). Under `--parallel` the command defaults
 to ten executing top-level test groups per configured reactor thread. Set
 `FINO_TEST_CONCURRENCY` to a positive integer to change that per-reactor amount,
 or `FINO_REACTOR_THREADS` to control the underlying reactor pool. The reactor
@@ -96,23 +101,11 @@ same order as a serial run: files in discovery order, and each file's groups in
 registration order. Each group emits as one atomic block, so nested subtests,
 their plans, and the renumbered top-level points match serial output line for
 line. A group that finishes before an earlier one is held until its
-predecessors have been reported.
-
-While finished groups are held, the runner writes a progress comment to
-**stderr**, never stdout, so the TAP on stdout stays identical to a serial
-run's and `2>/dev/null` suppresses it:
-
-```text
-# waiting 10.00s for tests/a.test.ts group 0 [slow test] before reporting 3 finished group(s) (2 passing, 1 failing); failing: tests/c.test.ts > c suite
-```
-
-The first comment comes after the blocking group has waited a quarter of the
-per-test deadline, clamped between 1 and 10 seconds. Each later comment for the
-same blocking group waits twice as long as the previous gap, up to one minute,
-and a new blocking group starts over. A slow or hung first file is therefore
-named, along with any failures already held behind it, rather than the run
-going quiet. If the run stalls entirely, the `Bail out!` report on stdout
-names the blocking group and lists every finished but unreported group,
+predecessors have been reported. Holding a result only delays when it is
+written: a group releases its admission slot as soon as it settles, so the next
+group starts whether or not earlier output has been written, and nothing is
+written while results are held. If the run stalls entirely, the `Bail out!`
+report on stdout names the blocking group and lists every finished but unreported group,
 counting passes and naming failures. Under `--json` the result object, with
 that report in `output`, is still written before the process exits. There is
 no completion-order mode; `--ordered` is accepted and changes nothing, and the
@@ -120,11 +113,50 @@ JSON result's `ordered` field is always `true`. The aggregate `1..N` plan
 is emitted at the end after every rolling registration is known, as permitted
 by TAP 13. File
 names are not added as wrapper subtests. Failure details are held until the
-final aggregate summary. In parallel mode, `--show-output=always` includes a
-group's console output as TAP comments when its result is emitted; it is not
-live. Raw stdout and stderr from test Realms and their child processes are
-captured at the process boundary and suppressed so they cannot corrupt the TAP
-stream.
+final aggregate summary.
+
+## Test output
+
+`fino test` and `fino test --parallel` write identical stdout and stderr for
+the same inputs. The only value that depends on timing is the `# time` line in
+the summary (and the `duration=` metadata `--durations` adds). Holding output in serial
+order means a slow file delays the output of faster files after it, so output
+can arrive in bursts; it never delays their execution. A file that fails to load
+or run is one `not ok` point at its place in that order, and the `1..N` plan
+follows the last point in both modes.
+
+Each test Realm runs with virtual standard output. Everything it writes to
+stdout or stderr -- console output, `stdout()` and `stderr()` from
+`fino:process`, `fino:log` sinks -- is buffered with the group that was
+running when it was written, in order with that group's TAP lines, and written
+when the group is reported. Nothing a test Realm writes reaches the terminal
+live, so concurrent files never interleave.
+
+- stdout output is written as TAP comments (`# text`) inside the group's block,
+  so a test that prints something shaped like TAP cannot corrupt the stream.
+  stderr output is written to stderr, as written.
+- Console output keeps the `--show-output` rules: captured per test, written
+  with the group under `always`, and otherwise only in failure details. Other
+  output is written in every mode.
+- Output written before a file's first group, or between groups, is written
+  ahead of the next group. Output written after the last group, including by
+  shutdown hooks, is written once the file's Realm completes, before any later
+  file's groups. A line left without a newline ends with its group.
+- Each test Realm keeps at most 1 MiB of output written through its virtual
+  stdout and stderr. Beyond that, one
+  `# <file> wrote more than 1048576 bytes of output; the rest is discarded`
+  line marks the cut on stderr, and the count of discarded bytes follows the
+  file's last group.
+
+A few writers bypass a test Realm's virtual output. Process Realms are separate
+processes that inherit the runner's stdout and stderr, and Realms a test
+creates inherit the virtual output but not its buffer, so their writes reach the
+host descriptors. The runner captures those descriptors at the process boundary
+(up to 1 MiB each) and writes what arrived after the last group, under a
+`# stdout not attributed to a test file ...` or `# stderr not attributed ...`
+header, on the descriptor it was written to. Child processes started with
+`fino:process` never inherit stdout or stderr; their output is piped to the
+test, which can forward it with `stdout()`.
 
 A top-level group that measures process-global state or strict latency can pass
 `{ exclusive: true }` to `test`, `suite`, `describe`, or a nested `it`. The

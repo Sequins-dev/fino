@@ -41,7 +41,7 @@
   "js/commands/root.ts": 16,
   "js/commands/run.ts": 1,
   "js/commands/task.ts": 1,
-  "js/commands/test.ts": 9,
+  "js/commands/test.ts": 7,
   "js/config.ts": 12,
   "js/data/arrow/batch.ts": 1,
   "js/data/arrow/cdata.ts": 5,
