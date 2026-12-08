@@ -224,6 +224,48 @@ describe('Basic GET / POST', () => {
       },
     );
   });
+  it('uploads a ReadableStream body with duplex: "half" (Fetch Request constructor)', async (t) => {
+    const stream = (text: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
+    await withServer(
+      async (req) => new Response(await req.text()),
+      async (url) => {
+        const direct = await fetch(url, {
+          method: 'POST',
+          body: stream('direct'),
+          duplex: 'half',
+        } as RequestInit);
+        t.equal(await direct.text(), 'direct');
+        const viaRequest = await fetch(
+          new Request(url, {
+            method: 'POST',
+            body: stream('request'),
+            duplex: 'half',
+          } as RequestInit),
+        );
+        t.equal(await viaRequest.text(), 'request');
+        await t.rejects(
+          () => fetch(url, { method: 'POST', body: stream('missing') }),
+          /requires duplex: "half"/,
+        );
+        await t.rejects(
+          () => fetch(url, { method: 'POST', body: 'x', duplex: 'full' } as unknown as RequestInit),
+          /duplex must be "half"/,
+        );
+        const locked = stream('locked');
+        locked.getReader();
+        await t.rejects(
+          () => fetch(url, { method: 'POST', body: locked, duplex: 'half' } as RequestInit),
+          /disturbed or locked/,
+        );
+      },
+    );
+  });
   it('response.json() parses JSON body', async (t) => {
     await withServer(
       () => Response.json({ hello: 'world' }),

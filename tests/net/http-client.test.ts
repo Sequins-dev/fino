@@ -6,7 +6,7 @@ import { serve, serveHttp } from 'fino:net/http/server';
 import type { AcceptedHttpRequest } from 'fino:net/http/server';
 import { Response as HttpResponse } from '../../js/net/http/index.ts';
 // The builtin wire Response class used by the runtime's own servers.
-import { Response as WireResponse } from 'internal:net/http/wire';
+import { Request as WireRequest, Response as WireResponse } from 'internal:net/http/wire';
 import { HttpClient } from 'fino:net/http/client';
 import { topic } from 'fino:context/topic';
 import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
@@ -155,6 +155,45 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       const res = await client.fetch('/');
       t.equal(res.status, 200);
       t.deepEqual(await res.json(), { ok: true });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+  it('streams ReadableStream request bodies with or without duplex', async (t) => {
+    const server = serveHttp(
+      { port: 0 },
+      async (request) => new HttpResponse(await request.text()),
+    );
+    const client = new HttpClient({ baseUrl: `http://127.0.0.1:${server.port}` });
+    const stream = (text: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
+    try {
+      const implicit = await client.request('/', { method: 'POST', body: stream('implicit') });
+      t.equal(await implicit.text(), 'implicit');
+      const explicit = await client.request('/', {
+        method: 'POST',
+        body: stream('explicit'),
+        duplex: 'half',
+      });
+      t.equal(await explicit.text(), 'explicit');
+      const fromRequest = await client.fetch(
+        new WireRequest(`http://127.0.0.1:${server.port}/`, {
+          method: 'POST',
+          body: stream('request'),
+          duplex: 'half',
+        }),
+      );
+      t.equal(await fromRequest.text(), 'request');
+      await t.rejects(
+        () => client.request('/', { method: 'POST', body: 'x', duplex: 'full' as 'half' }),
+        /duplex must be "half"/,
+      );
     } finally {
       await client.close();
       await server.close();

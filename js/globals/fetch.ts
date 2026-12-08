@@ -134,6 +134,7 @@ import { _getBlobBytes } from './blob.ts';
 import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
+import { ReadableStream, isReadableStreamDisturbed } from './webstreams.ts';
 import { timeoutError, withAbort, withDeadline } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
 // ---------------------------------------------------------------------------
@@ -215,6 +216,13 @@ export interface FetchInit {
    * requests must not have a body.
    */
   body?: unknown;
+  /**
+   * Request duplex mode. Required as `'half'` when `body` is a
+   * `ReadableStream`, exactly as in the Fetch Standard's `Request`
+   * constructor; any other value throws a TypeError. Half-duplex means the
+   * whole request body is sent before the response body is consumed.
+   */
+  duplex?: 'half';
   /**
    * Abort signal used to cancel connection setup, redirects, uploads, and
    * streaming response reads. Rejects with `signal.reason`.
@@ -1110,6 +1118,7 @@ async function _singleFetch(
         headers: new Headers(headers),
         body: body !== null ? (body as any) : undefined,
         trailers: trailers ?? undefined,
+        duplex: 'half',
         signal,
       } as any);
       _appendTrustedHeaders(outReq, trustedHeaders);
@@ -1137,6 +1146,7 @@ async function _singleFetch(
         headers: reqHeaders,
         body: body !== null ? (body as any) : undefined,
         trailers: trailers ?? undefined,
+        duplex: 'half',
         signal,
       } as any);
       _appendTrustedHeaders(outReq, trustedHeaders);
@@ -1370,6 +1380,7 @@ async function _singleFetch(
         headers: new Headers(headers),
         body: body !== null ? (body as any) : undefined,
         trailers: trailers ?? undefined,
+        duplex: 'half',
         signal,
       } as any);
       _appendTrustedHeaders(outReq, trustedHeaders);
@@ -1403,6 +1414,7 @@ async function _singleFetch(
       headers: reqHeaders,
       body: body !== null ? (body as any) : undefined,
       trailers: trailers ?? undefined,
+      duplex: 'half',
       signal,
     } as any);
     _appendTrustedHeaders(outReq, trustedHeaders);
@@ -1661,6 +1673,23 @@ async function _buildFinalResponseWithIntegrity(
 // Public API
 // ---------------------------------------------------------------------------
 /**
+ * Apply the Fetch Standard Request-constructor duplex checks to `init`.
+ * The wire requests built below always pass `duplex: 'half'`, so the caller's
+ * opt-in has to be enforced here, once, at the public boundary.
+ */
+function _validateDuplex(init: FetchInit): void {
+  if (init.duplex !== undefined && init.duplex !== 'half') {
+    throw new TypeError('fetch: Request duplex must be "half"');
+  }
+  if (!(init.body instanceof ReadableStream)) return;
+  if (init.duplex !== 'half') {
+    throw new TypeError('fetch: Request with ReadableStream body requires duplex: "half"');
+  }
+  if (init.body.locked || isReadableStreamDisturbed(init.body)) {
+    throw new TypeError('fetch: Request body stream is disturbed or locked');
+  }
+}
+/**
  * Fetch a resource over HTTP or HTTPS.
  *
  * Follows the WHATWG Fetch API core flow with Fino Request, Response, and
@@ -1744,6 +1773,7 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
   }
   // Apply init overrides
   if (init) {
+    _validateDuplex(init);
     if (init.method !== undefined) baseMethod = _normalizeFetchMethod(String(init.method));
     if (init.headers !== undefined) baseHeaders = new Headers(init.headers)._setGuard('request');
     if (init.body !== undefined) baseBody = init.body;
