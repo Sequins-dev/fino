@@ -53,16 +53,10 @@ import { serveHttp, type HttpRequestHandler } from 'fino:net/http/server';
 import { randomToken } from 'fino:security/random';
 import { timingSafeEqualString } from '../internal/security/encoding.ts';
 import { version } from 'internal:process';
+import { whenAborted } from 'internal:abort';
 
 const HTTP_PATH = '/mcp';
 const DEFAULT_PORT = 3090;
-
-async function waitForAbort(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return;
-  await new Promise<void>((resolveWait) => {
-    signal.addEventListener('abort', () => resolveWait(), { once: true });
-  });
-}
 
 /** Whether `header` is exactly `Bearer <token>`, compared without early exit. */
 function hasBearer(header: string | null, token: string): boolean {
@@ -143,7 +137,7 @@ const command = new Task({
     if (!http) {
       const transport = streamTransport({ input: stdin(), output: stdout(), close: 'input' });
       const served = server.serve(transport);
-      await Promise.race([served, waitForAbort(ctx.signal)]);
+      await Promise.race([served, whenAborted(ctx.signal)]);
       if (ctx.signal.aborted) await transport.close();
       return;
     }
@@ -162,7 +156,7 @@ const command = new Task({
           `fino mcp serving on ${url}\n${generated ? `token: ${token}\n` : ''}`,
         );
       }
-      await waitForAbort(ctx.signal);
+      await whenAborted(ctx.signal);
     } finally {
       await listener.close();
     }

@@ -371,6 +371,14 @@ export class ObservableGauge {
   dispose(): void {
     this.#handle?.dispose?.();
   }
+  /** Equivalent to `dispose()`, for `using`. Repeated disposal is harmless. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+  /** Equivalent to `dispose()`, for `await using`. Repeated disposal is harmless. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.dispose();
+  }
 }
 /**
  * A synchronous gauge — records the latest sampled value of something that varies.

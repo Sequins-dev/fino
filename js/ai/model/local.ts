@@ -1108,7 +1108,37 @@ function assertSupported(req: GenerateRequest): void {
 }
 // Local inference has no per-token bill, so USD budgets can price it explicitly.
 const LOCAL_PRICING: Pricing = Object.freeze({ inputPer1M: 0, outputPer1M: 0 });
-class LocalLlamaModel implements Model {
+/**
+ * A chat model backed by an open llama.cpp context.
+ *
+ * Returned by `local()`. The model owns native llama.cpp state until it is
+ * closed: `close()`, `[Symbol.dispose]()`, and `[Symbol.asyncDispose]()` all
+ * release the context, so a model can be held with `using` or `await using`.
+ * Closing is idempotent and never frees the context under a running
+ * generation: that generation completes, queued and later ones reject, and the
+ * context is freed afterwards. Only `await using` waits for the release.
+ *
+ * ```ts no_run
+ * import { local } from 'fino:ai/model/local';
+ *
+ * await using model = await local({ model: './models/tiny.gguf' });
+ * const result = await model.generate({ messages: [{ role: 'user', content: 'Hi' }] });
+ * console.log(result.text);
+ * ```
+ */
+export interface LocalModel extends Model {
+  /**
+   * Close the model. New and queued generations reject at once; a generation
+   * already running finishes, and the llama.cpp context is freed after it
+   * returns. Repeated calls are harmless.
+   */
+  close(): void;
+  /** Equivalent to `close()`, for `using`; the context is freed once running work drains. */
+  [Symbol.dispose](): void;
+  /** Like `close()`, and resolves once the llama.cpp context has been freed. */
+  [Symbol.asyncDispose](): Promise<void>;
+}
+class LocalLlamaModel implements LocalModel {
   readonly id: string;
   readonly name: string;
   readonly provider = 'local';
@@ -1154,6 +1184,7 @@ class LocalLlamaModel implements Model {
   // One llama.cpp context: generations run one at a time, failures do not block later ones.
   #generations = new SerialExecutor();
   #closed = false;
+  #released: Promise<void> | null = null;
   constructor(id: string, bindings: LocalLlamaBindings, handle: unknown, opts: LocalModelOptions) {
     this.id = id;
     this.name = id;
@@ -1203,12 +1234,29 @@ class LocalLlamaModel implements Model {
     throw new LocalModelUnsupportedError('Local llama.cpp embeddings are not supported yet.');
   }
   close(): void {
-    if (this.#closed) return;
+    void this.#release();
+  }
+  [Symbol.dispose](): void {
+    void this.#release();
+  }
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.#release();
+  }
+  /**
+   * Refuse new and queued generations at once, but free the native context only
+   * after the generation already running on it has returned.
+   */
+  #release(): Promise<void> {
+    if (this.#released !== null) return this.#released;
     this.#closed = true;
-    this.#bindings.close(this.#handle);
+    this.#released = this.#generations.close().then(() => this.#bindings.close(this.#handle));
+    // close() and the sync dispose hook cannot report a release failure;
+    // asyncDispose() still rejects with it.
+    this.#released.catch(() => {});
+    return this.#released;
   }
   async #generateText(req: GenerateRequest): Promise<string> {
-    if (this.#closed) throw new Error(`Local model "${this.id}" is closed`);
+    if (this.#closed) throw this.#closedError();
     assertSupported(req);
     const prompt = renderPrompt(req);
     const options: LocalGenerateOptions = {
@@ -1218,9 +1266,14 @@ class LocalLlamaModel implements Model {
       topK: this.#defaults.topK,
       stopSequences: req.stopSequences ?? this.#defaults.stopSequences,
     };
-    return await this.#generations.run(() =>
-      this.#bindings.generate(this.#handle, prompt, options),
-    );
+    return await this.#generations.run(() => {
+      // Work queued before close() must not reach a context being released.
+      if (this.#closed) throw this.#closedError();
+      return this.#bindings.generate(this.#handle, prompt, options);
+    });
+  }
+  #closedError(): Error {
+    return new Error(`Local model "${this.id}" is closed`);
   }
 }
 /**
@@ -1232,8 +1285,8 @@ class LocalLlamaModel implements Model {
  * module defaults (512 max tokens, temperature 0.8, top-k 40, top-p 0.95); a
  * temperature of `0` or below switches to deterministic greedy sampling.
  * Concurrent `generate()` and `stream()` calls are serialized on the single
- * llama.cpp context. Close long-lived models with `model.close?.()` when your
- * application is done with them.
+ * llama.cpp context. The returned `LocalModel` owns that context: close it with
+ * `model.close()` or hold it with `await using` when your application is done.
  *
  * Throws `LocalModelLibraryError` when libllama cannot be loaded, and a plain
  * `Error` when the source is not a `.gguf` file, a Hugging Face download
@@ -1258,7 +1311,7 @@ class LocalLlamaModel implements Model {
  * }
  * ```
  */
-export async function local(opts: LocalModelOptions): Promise<Model> {
+export async function local(opts: LocalModelOptions): Promise<LocalModel> {
   const bindings = requireBindings(opts);
   const path = await resolveModelPath(opts);
   const handle = await bindings.open(path, {

@@ -59,7 +59,7 @@
  * await routeTicket.signal({ store, runId: run.runId, name: 'approval', payload: true });
  * ```
  */
-import { abortScope, type AbortScope } from 'internal:abort';
+import { abortScope, timeoutError, type AbortScope } from 'internal:abort';
 import { parseDurationMs } from 'internal:duration';
 import { NonRetryableError, isRetryable, retry, type BackoffOptions } from 'fino:retry';
 import { SerialExecutor } from 'internal:serial-executor';
@@ -1191,7 +1191,7 @@ class WorkflowRuntime<In, Out> {
           ? toDueAt(opts.timeout)
           : undefined;
     if (timeoutAt !== undefined && Date.now() >= timeoutAt) {
-      throw new Error(`Workflow signal "${name}" timed out`);
+      throw timeoutError(`Workflow signal "${name}" timed out`);
     }
     this.#state = {
       ...this.#state,

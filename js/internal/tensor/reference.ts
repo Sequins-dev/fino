@@ -511,6 +511,14 @@ export class ReferenceBackend implements DeviceBackend {
     for (const buffer of this.#buffers) buffer.release();
     this.#buffers.clear();
   }
+  /** Equivalent to `dispose()`, for `using`. Repeated disposal is harmless. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+  /** Equivalent to `dispose()`, for `await using`. Repeated disposal is harmless. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.dispose();
+  }
 
   /**
    * An operand's elements in `shape`'s row-major order: a tensor's read from

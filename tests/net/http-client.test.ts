@@ -208,6 +208,40 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       await server.close();
     }
   });
+  it('reuses one body-idle deadline per response instead of one per chunk', async (t) => {
+    const chunks = 200;
+    const server = serveHttp({ port: 0 }, (() => {
+      return new Response({
+        [Symbol.asyncIterator]: async function* () {
+          for (let i = 0; i < chunks; i++) {
+            yield new TextEncoder().encode('x');
+            await Promise.resolve();
+          }
+        },
+      } as never);
+    }) as never);
+    const client = new HttpClient({ baseUrl: `http://127.0.0.1:${server.port}` });
+    const Original = globalThis.AbortController;
+    let controllers = 0;
+    try {
+      const response = await client.request('/', { timeouts: { bodyIdle: 5_000 } });
+      globalThis.AbortController = class extends Original {
+        constructor() {
+          super();
+          controllers++;
+        }
+      };
+      let received = 0;
+      for await (const chunk of response.body!) received += chunk.byteLength;
+      globalThis.AbortController = Original;
+      t.equal(received, chunks, 'every chunk arrives');
+      t.ok(controllers < 5, `reading ${chunks} chunks created ${controllers} abort controllers`);
+    } finally {
+      globalThis.AbortController = Original;
+      await client.close();
+      await server.close();
+    }
+  });
   it('applies headers/body-idle deadlines and content decoding policy', async (t) => {
     let releaseHeaders!: () => void;
     const headersGate = new Promise<void>((resolve) => {
@@ -240,11 +274,15 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
     try {
       await t.rejects(
         () => client.request('/connect-timeout', { timeouts: { connect: 0 } }),
-        /connection timeout/,
+        (error: unknown) =>
+          (error as Error).name === 'TimeoutError' &&
+          /connection timeout/.test((error as Error).message),
       );
       await t.rejects(
         () => client.request('/headers-timeout', { timeouts: { headers: 20 } }),
-        /headers timeout/,
+        (error: unknown) =>
+          (error as Error).name === 'TimeoutError' &&
+          /headers timeout/.test((error as Error).message),
       );
       // Hold virtual time until each successful I/O step has completed, then
       // advance the deadline being tested without a 20ms wall-clock race.
@@ -254,7 +292,12 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
         const idle = await client.request('/body-timeout', { timeouts: { bodyIdle: 20 } });
         const iterator = idle.body![Symbol.asyncIterator]();
         t.equal(new TextDecoder().decode((await iterator.next()).value), 'first');
-        const idleRejected = t.rejects(() => iterator.next(), /body idle timeout/);
+        const idleRejected = t.rejects(
+          () => iterator.next(),
+          (error: unknown) =>
+            (error as Error).name === 'TimeoutError' &&
+            /body idle timeout/.test((error as Error).message),
+        );
         t.equal(clock.earliest(), 20, 'body idle deadline is armed for the next chunk');
         clock.advance();
         await idleRejected;

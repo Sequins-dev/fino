@@ -2087,6 +2087,9 @@ export class Realm<F extends RealmFn = RealmFn> {
    * @internal
    */
   #processCompletion: Promise<void> | null = null;
+  /** Set once the child is known to have exited; its native handle may be gone. */
+  #exited = false;
+  #exitObserved = false;
   /** Construction data retained only while a scheduled watch realm may reload. @internal */
   #scheduledOpts: RealmOptions | null = null;
   /** Import rules rebound to a replacement scheduled watch port. @internal */
@@ -2487,10 +2490,11 @@ export class Realm<F extends RealmFn = RealmFn> {
         }
         return this.#scheduledCompletion!.catch(() => {});
       });
-      void this.#scheduledCompletion.then(
-        () => this.#disposeScheduledShutdownRegistration(),
-        () => this.#disposeScheduledShutdownRegistration(),
-      );
+      const scheduledExited = () => {
+        this.#exited = true;
+        this.#disposeScheduledShutdownRegistration();
+      };
+      void this.#scheduledCompletion.then(scheduledExited, scheduledExited);
     }
     // Bind any Facade overrides so the parent-side RPC dispatcher is wired up.
     if (rules.length > 0) {
@@ -2622,6 +2626,13 @@ export class Realm<F extends RealmFn = RealmFn> {
     })
       .then(() => this.#channelBarrier())
       .finally(() => (this.#activeChildPort ?? this.port).close());
+    if (!this.#exitObserved) {
+      this.#exitObserved = true;
+      const exited = () => {
+        this.#exited = true;
+      };
+      void this.#processCompletion.then(exited, exited);
+    }
     return this.#processCompletion;
   }
   /**
@@ -2801,7 +2812,7 @@ export class Realm<F extends RealmFn = RealmFn> {
     this.#watchTerminated = true;
     if (this.#kind === 'scheduled') {
       this.#disposeScheduledShutdownRegistration();
-      (this.port as RealmPort)._postControl(EnvelopeKind.Terminate, 0, null);
+      this.#postTerminate(this.port as RealmPort);
       // A realm spinning in synchronous JavaScript never returns to its loop to
       // observe the request above, and holds its reactor thread until it does.
       // Forcing interrupts execution so the thread is released.
@@ -2813,7 +2824,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       forceSandboxContext(this.#handle);
       this.port.close();
     } else if (this.#kind === 'sandbox') {
-      (this.port as RealmPort)._postControl(EnvelopeKind.Terminate, 0, null);
+      this.#postTerminate(this.port as RealmPort);
       this.port.close();
     } else if (this.#kind === 'process' && options.force === true) {
       killProcessContext(this.#handle);
@@ -2824,9 +2835,18 @@ export class Realm<F extends RealmFn = RealmFn> {
       // port.  Use #activeChildPort when set (updated by #spawnChild on reload)
       // so the terminate message reaches the currently-running child.
       const activePort = this.#activeChildPort ?? (this.port as ProcessPort);
-      activePort._postControl(EnvelopeKind.Terminate, 0, null);
+      this.#postTerminate(activePort);
       activePort.close();
     }
+  }
+  /**
+   * Ask a live child to stop, even when application code already closed
+   * `realm.port`: the port's closed state must not strand the child and leave
+   * `run()` pending. A child that has exited needs no request.
+   */
+  #postTerminate(port: RealmPort): void {
+    if (this.#exited) return;
+    port._postControlEvenIfClosed(EnvelopeKind.Terminate, 0, null);
   }
   /**
    * Explicit resource management hook.
@@ -2843,5 +2863,15 @@ export class Realm<F extends RealmFn = RealmFn> {
    */
   [Symbol.dispose](): void {
     this.terminate();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `terminate()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   * Like `terminate()`, it does not wait for the child to exit; await `run()`
+   * first when the exit itself matters.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
   }
 }

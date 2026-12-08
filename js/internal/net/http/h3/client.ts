@@ -66,13 +66,19 @@ import type { QuicConnection, QuicStream } from 'fino:net/quic';
 import {
   WebTransport,
   _acceptIncomingQuicWebTransportStream,
+  _closeHttp3WebTransportFromPeer,
   _fromHttp3WebTransport,
 } from '../../../../net/http/webtransport.ts';
 import type { WebTransportOptions } from '../../../../net/http/webtransport.ts';
 import { quicIncomingStreamHook } from '../../quic/endpoint.ts';
 import { quicConnectionInternals } from '../../quic/connection.ts';
 import { publishNetworkTopic } from '../../quic/core.ts';
-import { inspectWebTransportStreamPrefix } from './webtransport.ts';
+import {
+  encodeCloseWebTransportSessionCapsule,
+  inspectWebTransportStreamPrefix,
+  watchWebTransportPeerClose,
+  webTransportSessionBody,
+} from './webtransport.ts';
 import { MAX_H3_ORIGINS, normalizeH3Origin } from './origin.ts';
 
 const EARLY_DATA_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE']);
@@ -226,6 +232,9 @@ function bodySourceFromInit(url: string | URL, init?: H3RequestInit): H3BodySour
   if (init.body instanceof ArrayBuffer) {
     return init.body.byteLength > 0 ? new Uint8Array(init.body) : undefined;
   }
+  // Open-ended bodies, such as a WebTransport CONNECT stream, stream as given.
+  if (typeof (init.body as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function')
+    return init.body as unknown as AsyncIterable<Uint8Array>;
   const stream = new Request(url, init).body;
   return stream === null ? undefined : (stream as any);
 }
@@ -925,17 +934,34 @@ export class H3ClientSession {
       }
     }
     headers.push([':protocol', 'webtransport-h3']);
-    const response = await this.request(url, {
-      ...init,
-      method: 'CONNECT',
-      headers,
-    } as H3RequestInit);
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`WebTransport over HTTP/3 rejected with status ${response.status}`);
+    // The CONNECT stream stays open for the session's lifetime; closing it
+    // (capsule plus FIN) is how either side ends the session.
+    const sessionBody = webTransportSessionBody();
+    const flush = () => {
+      try {
+        if (!this.#closed) this.#session.drainWrites();
+      } catch {}
+    };
+    let response: Response;
+    try {
+      response = await this.request(url, {
+        ...init,
+        method: 'CONNECT',
+        headers,
+        body: sessionBody.body,
+      } as H3RequestInit);
+    } catch (error) {
+      sessionBody.finish();
+      throw error;
     }
     const streamId = (response as any).__h3StreamId as bigint | undefined;
-    if (streamId === undefined)
-      throw new Error('WebTransport over HTTP/3 response did not expose a CONNECT stream id');
+    if (response.status < 200 || response.status >= 300 || streamId === undefined) {
+      sessionBody.finish();
+      flush();
+      if (streamId === undefined && response.status >= 200 && response.status < 300)
+        throw new Error('WebTransport over HTTP/3 response did not expose a CONNECT stream id');
+      throw new Error(`WebTransport over HTTP/3 rejected with status ${response.status}`);
+    }
     const wt = _fromHttp3WebTransport(String(url), {
       connection: this.#conn,
       sessionStreamId: streamId,
@@ -943,7 +969,20 @@ export class H3ClientSession {
       protocol: response.headers.get('sec-webtransport-protocol') ?? '',
       options: init.webTransportOptions,
       routeIncomingStreams: false,
+      closeSession: (info) => {
+        sessionBody.finish(encodeCloseWebTransportSessionCapsule(info.closeCode, info.reason));
+        flush();
+      },
     });
+    const responseBody = response.body as unknown as AsyncIterable<Uint8Array> | null;
+    if (responseBody !== null) {
+      void watchWebTransportPeerClose(responseBody, (info) => {
+        _closeHttp3WebTransportFromPeer(wt, info ?? {});
+        // The peer finished its side; finish ours so the CONNECT stream closes.
+        sessionBody.finish();
+        flush();
+      });
+    }
     this.#webTransports.set(streamId, wt);
     wt.closed.finally(() => this.#webTransports.delete(streamId)).catch(() => {});
     return wt;

@@ -420,6 +420,14 @@ export class Watcher {
     this.close();
   }
   /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
+  /**
    * Return an async iterator of filesystem events.
    *
    * `next()` yields queued events immediately and otherwise waits until an

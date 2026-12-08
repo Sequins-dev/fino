@@ -166,6 +166,14 @@ export abstract class BaseTransportPort extends EventTarget {
     this.close();
   }
   /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
+  /**
    * Observe this endpoint's ordered frame stream at the serialized boundary.
    *
    * Filters receive metadata before serialized data is copied. Each matching
@@ -264,8 +272,9 @@ export abstract class BaseTransportPort extends EventTarget {
     envelope: Envelope,
     message: unknown,
     transferOrOpts?: Transferable[] | StructuredSerializeOptions,
+    deliverWhenClosed = false,
   ): void {
-    if (this._closed) {
+    if (this._closed && !deliverWhenClosed) {
       this.#trace('send-closed', envelope);
       return;
     }
@@ -334,6 +343,20 @@ export abstract class BaseTransportPort extends EventTarget {
     transfer?: Transferable[],
   ): void {
     this._postEnvelope({ kind, correlation }, message, transfer);
+  }
+  /**
+   * Send a control frame even when application code has closed this port.
+   *
+   * Closing `realm.port` stops application messaging, but the owning Realm
+   * still needs to deliver a termination request over the same link: dropping
+   * it would leave the child running and its `run()` pending forever. Only
+   * links that stay usable after `close()` (reactor-pooled, sandbox, and
+   * process links) may use this.
+   *
+   * @internal
+   */
+  _postControlEvenIfClosed(kind: Envelope['kind'], correlation: number, message: unknown): void {
+    this._postEnvelope({ kind, correlation }, message, undefined, true);
   }
   /**
    * Send an already serialized control payload.

@@ -327,6 +327,27 @@ describe('fino:database/postgres client', () => {
       );
     }
   });
+  it('a concurrent close does not resolve before the in-flight close finishes', async (t) => {
+    await withFakePostgres(t, async (url) => {
+      const db = await PostgresDatabase.open(url);
+      const order: string[] = [];
+      const first = db.close().then(() => order.push('first'));
+      const second = db.close().then(() => order.push('second'));
+      await Promise.all([first, second]);
+      t.deepEqual(order, ['first', 'second'], 'the second close waited for the first');
+      await db.close();
+      t.throws(() => db.prepare('SELECT 1'), /closed/);
+
+      const pool = new PostgresPool(url, { max: 1 });
+      const poolOrder: string[] = [];
+      await Promise.all([
+        pool.close().then(() => poolOrder.push('first')),
+        pool.close().then(() => poolOrder.push('second')),
+      ]);
+      t.deepEqual(poolOrder, ['first', 'second'], 'pool closes share the first close');
+    });
+  });
+
   it('reuses and closes idle pooled connections', async (t) => {
     await withFakePostgres(
       t,

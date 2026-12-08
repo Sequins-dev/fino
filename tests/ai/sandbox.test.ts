@@ -3,7 +3,15 @@ import { topic } from 'fino:context/topic';
 import { DiskFileSystem } from 'fino:file';
 import { AISandbox, type SandboxAuditEvent } from 'fino:ai/sandbox';
 import { serveHttp } from 'fino:net/http/server';
-import { processSandboxCapabilities } from 'fino:process';
+import { Process, processSandboxCapabilities } from 'fino:process';
+import { sleep } from 'fino:retry';
+
+/** Whether a process whose command line contains `marker` is still running. */
+async function processRunning(marker: string): Promise<boolean> {
+  const probe = new Process('/usr/bin/pgrep', ['-f', marker]);
+  const { code } = await probe.wait();
+  return code === 0;
+}
 async function rejection(run: () => Promise<unknown>): Promise<unknown> {
   try {
     await run();
@@ -385,6 +393,41 @@ describe('AI sandbox', () => {
       }
     } finally {
       sandbox.terminate();
+    }
+  });
+  it('terminate() kills a granted subprocess that is still running', async (t) => {
+    if (!strictProcessExecAvailable()) {
+      t.ok(true, 'strict process-exec enforcement is unavailable on this host');
+      return;
+    }
+    // A unique duration doubles as a marker pgrep can find.
+    const marker = `${600 + Math.floor(Math.random() * 1000)}.25`;
+    const sandbox = new AISandbox(
+      `
+      import { spawn } from 'fino:ai/sandbox/capabilities';
+      export default () => spawn('/bin/sleep', ['${marker}']);
+    `,
+      { subprocess: { commands: ['/bin/sleep'], timeoutMs: 600_000 } },
+    );
+    const call = sandbox.call().catch((error) => error);
+    try {
+      let started = false;
+      for (let i = 0; i < 100 && !started; i++) {
+        await sleep(50);
+        started = await processRunning(`sleep ${marker}`);
+      }
+      t.ok(started, 'the granted subprocess is running');
+      sandbox.terminate();
+      let running = true;
+      for (let i = 0; i < 100 && running; i++) {
+        await sleep(50);
+        running = await processRunning(`sleep ${marker}`);
+      }
+      t.equal(running, false, 'terminate() killed the subprocess');
+      await call;
+    } finally {
+      sandbox.terminate();
+      await new Process('/usr/bin/pkill', ['-f', `sleep ${marker}`]).wait();
     }
   });
 });

@@ -408,6 +408,14 @@ export class Compressor implements CompressionTransform {
   [Symbol.dispose](): void {
     this.close();
   }
+  /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
 }
 /**
  * Stateful decompressor for chunked writes or async iterable transforms.
@@ -611,6 +619,14 @@ export class Decompressor implements CompressionTransform {
    */
   [Symbol.dispose](): void {
     this.close();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
   }
 }
 /**

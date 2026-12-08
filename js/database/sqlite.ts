@@ -732,6 +732,13 @@ export class Statement {
   [Symbol.dispose](): void {
     this.finalize();
   }
+  /**
+   * Dispose asynchronously: equivalent to `finalize()`, for `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
 }
 // ---------------------------------------------------------------------------
 // Database

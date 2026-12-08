@@ -18,13 +18,7 @@ import { App } from '../net/http/app.ts';
 import { cwd } from '../process.ts';
 import { Task } from '../task.ts';
 import { Presentation } from '../ui/slides.ts';
-
-async function waitForAbort(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return;
-  await new Promise<void>((resolveWait) => {
-    signal.addEventListener('abort', () => resolveWait(), { once: true });
-  });
-}
+import { whenAborted } from 'internal:abort';
 
 /** Serve one MDX or component-module slide deck until the command is stopped. */
 const command = new Task({
@@ -62,7 +56,7 @@ const command = new Task({
       await ctx.writer.writeText(`Presenter: ${origin}/_presenter\n`);
       if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1')
         await ctx.writer.writeText('Presenter controls are reachable on the bound network.\n');
-      await waitForAbort(ctx.signal);
+      await whenAborted(ctx.signal);
     } finally {
       if (server) await server.close();
       if (loaded) await presentation.close();

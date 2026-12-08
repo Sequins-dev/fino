@@ -65,12 +65,18 @@ import type { QuicConnection, QuicStream } from 'fino:net/quic';
 import {
   WebTransport,
   _acceptIncomingQuicWebTransportStream,
+  _closeHttp3WebTransportFromPeer,
   _fromHttp3WebTransport,
 } from '../../../../net/http/webtransport.ts';
 import { buildWireRequest } from '../../../../net/http/index.ts';
 import { quicIncomingStreamHook } from '../../quic/endpoint.ts';
 import { publishNetworkTopic } from '../../quic/core.ts';
-import { inspectWebTransportStreamPrefix } from './webtransport.ts';
+import {
+  encodeCloseWebTransportSessionCapsule,
+  inspectWebTransportStreamPrefix,
+  watchWebTransportPeerClose,
+  webTransportSessionBody,
+} from './webtransport.ts';
 import { normalizeH3Origins } from './origin.ts';
 /**
  * Request handler for an HTTP/3 server.
@@ -588,10 +594,24 @@ export class H3ServerDriver {
           });
           (request as any).methodOverride = 'CONNECT';
           (request as any).protocol = 'webtransport-h3';
+          // The CONNECT stream stays open for the session's lifetime; closing it
+          // (capsule plus FIN) is how either side ends the session.
+          const sessionBody = webTransportSessionBody();
+          const flush = () => {
+            try {
+              if (!session.isClosed) session.drainWrites();
+            } catch {}
+          };
           const wt = _fromHttp3WebTransport(url, {
             connection: conn,
             sessionStreamId: st.streamId,
             routeIncomingStreams: false,
+            closeSession: (info) => {
+              sessionBody.finish(
+                encodeCloseWebTransportSessionCapsule(info.closeCode, info.reason),
+              );
+              flush();
+            },
           });
           let result: WebTransport | Response;
           try {
@@ -600,21 +620,27 @@ export class H3ServerDriver {
             result = new Response('Internal Server Error', { status: 500 });
           }
           if (result instanceof WebTransport) {
-            webTransports.set(st.streamId, result);
-            result.closed
+            const accepted = result;
+            webTransports.set(st.streamId, accepted);
+            accepted.closed
               .finally(() => {
                 webTransports.delete(st.streamId);
-                // WebTransport's local close settles the session abstraction,
-                // but its extended-CONNECT stream is deliberately open-ended.
-                // Release that stream from nghttp3 as part of the same lifecycle
-                // transition so a later server drain cannot wait on it forever.
-                if (!session.isClosed) session.cancelStream(st.streamId);
+                // However the session ended, end our half of the CONNECT stream
+                // (after any close capsule) so a later server drain does not
+                // wait on an open-ended stream.
+                sessionBody.finish();
+                flush();
               })
               .catch(() => {});
-            session.submitResponse(st.streamId, [[':status', '200']], keepConnectOpenBody());
+            void watchWebTransportPeerClose(st.body, (info) => {
+              _closeHttp3WebTransportFromPeer(accepted, info ?? {});
+              if (accepted !== wt) _closeHttp3WebTransportFromPeer(wt, info ?? {});
+            });
+            session.submitResponse(st.streamId, [[':status', '200']], sessionBody.body);
             session.drainWrites();
             return;
           }
+          sessionBody.finish();
           session.submitResponse(
             st.streamId,
             [[':status', String(result.status)]],
@@ -874,9 +900,6 @@ export class H3ServerDriver {
       this.#connection = null;
     }
   }
-}
-async function* keepConnectOpenBody(): AsyncIterable<Uint8Array> {
-  await new Promise<never>(() => {});
 }
 function concatBytes(parts: Uint8Array[]): Uint8Array {
   if (parts.length === 1) return parts[0]!;

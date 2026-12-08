@@ -8,6 +8,7 @@ import { simulate, sweep } from 'fino:sim';
 const HARNESS_GUEST = new URL('./fixtures/harness-guest.ts', import.meta.url).pathname;
 const EFFECTS_GUEST = new URL('../runtime/fixtures/deterministic-effects.ts', import.meta.url)
   .pathname;
+const DEADLINE_GUEST = new URL('./fixtures/deadline-guest.ts', import.meta.url).pathname;
 const LATENCY_GUEST = new URL('../runtime/fixtures/facade-latency.ts', import.meta.url).pathname;
 
 describe('simulate()', { exclusive: true }, () => {
@@ -135,6 +136,20 @@ describe('simulate()', { exclusive: true }, () => {
     t.equal(result.elapsed, 25);
     t.deepEqual(result.order, ['timer', 'response']);
     t.deepEqual(result.chunkTimes, [25, 50]);
+  });
+
+  it('expires runtime deadlines on the guest virtual clock', async (t) => {
+    const started = performance.now();
+    const report = await simulate({
+      entry: DEADLINE_GUEST,
+      overrides: [{ pattern: 'internal:abort', directive: 'inherit' }],
+    });
+    t.deepEqual(report.result, {
+      elapsed: 60_000,
+      name: 'TimeoutError',
+      message: 'The operation timed out.',
+    });
+    t.ok(performance.now() - started < 30_000, 'a 60s deadline does not wait in real time');
   });
 });
 

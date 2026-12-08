@@ -220,6 +220,9 @@ function abortError(message: string): Error {
 export class AgentSession {
   #runtime: AgentRuntime;
   #active: AbortController | null = null;
+  /** Settles when the active turn has fully unwound; awaited by async disposal. */
+  #settled: Promise<void> | null = null;
+  #settle: (() => void) | null = null;
   #closed = false;
   /** @internal Construct sessions through `Agent.createSession()`. */
   constructor(runtime: AgentRuntime) {
@@ -234,10 +237,18 @@ export class AgentSession {
     if (this.#active) throw new AgentSessionBusyError();
     const controller = new AbortController();
     this.#active = controller;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#settled = promise;
+    this.#settle = resolve;
     return signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   }
   #finish(controller: AbortController): void {
-    if (this.#active === controller) this.#active = null;
+    if (this.#active !== controller) return;
+    this.#active = null;
+    this.#settled = null;
+    const settle = this.#settle;
+    this.#settle = null;
+    settle?.();
   }
   /** Run one isolated turn while retaining this session's prior history. */
   async generate(input: string | RunInput): Promise<AgentResult> {
@@ -317,6 +328,22 @@ export class AgentSession {
     if (this.#closed) return;
     this.#closed = true;
     this.#active?.abort(reason);
+  }
+  /**
+   * Dispose synchronously: equivalent to `close()`, so a session can be held
+   * with `using`. Repeated disposal is harmless.
+   */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+  /**
+   * Dispose asynchronously: `close()`, then wait for an active turn to finish
+   * unwinding, so tools and model streams it started have stopped by the time
+   * an `await using` scope exits. Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+    await this.#settled;
   }
 }
 /**

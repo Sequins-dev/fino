@@ -51,6 +51,8 @@ import {
 } from './store.ts';
 import { parseCron, nextOccurrence } from './cron.ts';
 import { parseDurationMs } from 'internal:duration';
+import { timeoutError } from 'internal:abort';
+import { sleep } from 'fino:retry';
 import { collectTasks, dispatchJob, type JobsWireCall, type JobsWireResult } from './runner.ts';
 import { Realm, type ImportRule, type RealmOptions } from '../../realm/index.ts';
 import { createStoreFacade } from '../store/facade.ts';
@@ -651,11 +653,11 @@ export class JobsService {
       if (isTerminalJobStatus(job.status)) return job;
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw new Error(`timed out waiting for job ${id} (status: ${job.status})`);
+        throw timeoutError(`timed out waiting for job ${id} (status: ${job.status})`);
       }
       // Clamp so the final poll happens at the deadline rather than up to one
       // full interval after it.
-      await new Promise<void>((res) => setTimeout(res, Math.min(interval, remaining)));
+      await sleep(Math.min(interval, remaining));
       interval = Math.min(interval * 2, 250);
     }
   }

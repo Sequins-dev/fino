@@ -3011,6 +3011,15 @@ export class WebSocket extends EventTarget {
   [Symbol.dispose](): void {
     this.close();
   }
+  /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   * Like `close()`, it starts the close handshake and does not wait for it.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
 }
 function _setConstructorLength(ctor: Function, length: number): void {
   Object.defineProperty(ctor, 'length', {

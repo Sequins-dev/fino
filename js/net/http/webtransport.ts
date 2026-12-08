@@ -395,6 +395,12 @@ export interface Http3WebTransportInit {
   options?: WebTransportOptions;
   /** Set `false` when the owner routes incoming QUIC streams itself through the internal stream-routing hook. */
   routeIncomingStreams?: boolean;
+  /**
+   * Terminate the session on the wire after a local `close()`: the HTTP/3
+   * driver sends a CLOSE_WEBTRANSPORT_SESSION capsule and FIN on the CONNECT
+   * stream. Not called when the peer or the connection ended the session.
+   */
+  closeSession?: (info: { closeCode: number; reason: string }) => void;
 }
 type PromiseState<T> = {
   promise: Promise<T>;
@@ -403,6 +409,7 @@ type PromiseState<T> = {
 };
 const kFromHttp3 = Symbol('WebTransport.fromHttp3');
 const kAcceptIncomingQuicStream = Symbol('WebTransport.acceptIncomingQuicStream');
+const kPeerClose = Symbol('WebTransport.peerClose');
 function deferred<T>(): PromiseState<T> {
   return Promise.withResolvers<T>();
 }
@@ -458,6 +465,12 @@ export class WebTransport {
   #supportsReliableOnly = false;
   #datagramsReceived = 0;
   #bytesReceived = 0;
+  /** Wire-level session termination supplied by the HTTP/3 driver. */
+  #closeSession: Http3WebTransportInit['closeSession'] | null = null;
+  /** Connected transport this self-connecting instance forwards to. */
+  #adopted: WebTransport | null = null;
+  /** Info passed to a local `close()`, forwarded to a session adopted afterwards. */
+  #localCloseInfo: WebTransportCloseInfo = {};
   /**
    * Create a transport for `url` and begin connecting.
    *
@@ -517,6 +530,10 @@ export class WebTransport {
     const transport = new WebTransport(String(url), {}, false);
     transport.#attachHttp3(init);
     return transport;
+  }
+  /** @internal */
+  [kPeerClose](info: WebTransportCloseInfo): void {
+    this.#finishClose(info);
   }
   /** @internal */
   [kAcceptIncomingQuicStream](stream: any, firstChunk: Uint8Array): void {
@@ -674,16 +691,47 @@ export class WebTransport {
   /**
    * Close the session cleanly.
    *
-   * Settles the transport's local state: the datagram readable and both
-   * incoming stream queues close, `draining` resolves, and `closed` resolves
-   * with the provided close info (defaulting to code `0` and an empty reason).
-   * Calling `close()` on an already-closed transport is a no-op.
+   * Terminates the session on the wire, as WebTransport over HTTP/3 specifies:
+   * a CLOSE_WEBTRANSPORT_SESSION capsule carrying the close code and reason
+   * (truncated to 1024 UTF-8 bytes) is sent on the CONNECT stream, followed by
+   * FIN, so the peer's `closed` resolves with the same info. Locally, the
+   * datagram readable and both incoming stream queues close, `draining`
+   * resolves, and `closed` resolves with the provided info (defaulting to
+   * code `0` and an empty reason). Closing before the session is established
+   * rejects `ready` and abandons the pending CONNECT. A self-connecting
+   * transport also closes the `HttpClient` it created. Calling `close()` on
+   * an already-closed or failed transport is a no-op.
    */
   close(info: WebTransportCloseInfo = {}): void {
-    this.#finishClose({
+    if (this.#state === 'closed' || this.#state === 'failed') return;
+    const closeInfo = {
       closeCode: info.closeCode ?? 0,
       reason: info.reason ?? '',
-    });
+    };
+    const adopted = this.#adopted;
+    const closeSession = this.#closeSession;
+    this.#localCloseInfo = closeInfo;
+    this.#finishClose(closeInfo);
+    if (adopted !== null) {
+      adopted.close(closeInfo);
+      return;
+    }
+    try {
+      closeSession?.(closeInfo);
+    } catch {}
+  }
+  /**
+   * Dispose asynchronously: calls `close()` with the default close info, then
+   * waits for `closed` to settle. A transport that already failed disposes
+   * without rethrowing its failure, which `ready` and `closed` already
+   * reported. Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+    await this.closed.then(
+      () => {},
+      () => {},
+    );
   }
   /**
    * Snapshot session-level statistics.
@@ -740,6 +788,9 @@ export class WebTransport {
         baseUrl: parsed.origin,
         protocols: ['h3'],
       });
+      // The client exists only for this session; release it however the session ends.
+      const release = () => void client.close().catch(() => {});
+      this.#closed.promise.then(release, release);
       const connected = await client.webtransport(parsed.pathname + parsed.search, options as any);
       this.#adopt(connected);
       await connected.ready;
@@ -748,6 +799,12 @@ export class WebTransport {
     }
   }
   #adopt(other: WebTransport): void {
+    if (this.#state === 'closed' || this.#state === 'failed') {
+      // close() won the race with the CONNECT; end the session it produced.
+      other.close(this.#localCloseInfo);
+      return;
+    }
+    this.#adopted = other;
     this.#state = other.#state;
     this.#connection = other.#connection;
     this.#sessionStreamId = other.#sessionStreamId;
@@ -774,6 +831,7 @@ export class WebTransport {
   }
   #attachHttp3(init: Http3WebTransportInit): void {
     if (this.#state === 'closed' || this.#state === 'failed') return;
+    this.#closeSession = init.closeSession ?? null;
     this.#connection = init.connection;
     this.#sessionStreamId = BigInt(init.sessionStreamId);
     this.#responseHeaders = init.responseHeaders ?? null;
@@ -891,8 +949,14 @@ export class WebTransport {
       throw new Error('WebTransport is closed, unavailable, or not ready');
   }
   #finishClose(info: WebTransportCloseInfo = {}): void {
-    if (this.#state === 'closed') return;
+    if (this.#state === 'closed' || this.#state === 'failed') return;
+    const wasConnecting = this.#state === 'connecting';
     this.#state = 'closed';
+    if (wasConnecting) {
+      // ready never resolved; settle it so awaiting callers do not hang.
+      this.#ready.reject(new Error('WebTransport closed before the session was established'));
+      this.#ready.promise.catch(() => {});
+    }
     const closeInfo = {
       closeCode: info.closeCode ?? 0,
       reason: info.reason ?? '',
@@ -930,6 +994,18 @@ export function _fromHttp3WebTransport(
   init: Http3WebTransportInit,
 ): WebTransport {
   return WebTransport[kFromHttp3](url, init);
+}
+/**
+ * End a session because the peer closed it: a CLOSE_WEBTRANSPORT_SESSION
+ * capsule or FIN arrived on the CONNECT stream. Nothing is sent back.
+ *
+ * @internal
+ */
+export function _closeHttp3WebTransportFromPeer(
+  transport: WebTransport,
+  info: WebTransportCloseInfo,
+): void {
+  transport[kPeerClose](info);
 }
 /**
  * Route an incoming QUIC stream into an existing WebTransport session.

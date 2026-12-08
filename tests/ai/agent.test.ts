@@ -475,3 +475,52 @@ describe('Agent', () => {
     conversation.close();
   });
 });
+describe('AgentSession disposal', () => {
+  function abortableModel(events: string[], started: () => void): Model {
+    return {
+      name: 'abortable-model',
+      stream(req: GenerateRequest): ModelStream {
+        async function* gen(): AsyncGenerator<StreamEvent> {
+          started();
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) resolve();
+            req.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          events.push('model unwound');
+          throw req.signal?.reason ?? new Error('aborted');
+        }
+        return new ModelStreamImpl(gen());
+      },
+      async generate() {
+        throw new Error('use stream');
+      },
+    };
+  }
+
+  it('await using waits for the aborted active turn to unwind', async (t) => {
+    const events: string[] = [];
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let turn!: Promise<unknown>;
+    {
+      await using conversation = agent({
+        model: abortableModel(events, markStarted),
+      }).createSession();
+      turn = conversation.generate('hello').catch((error: Error) => error);
+      await started;
+    }
+    events.push('scope exited');
+    t.deepEqual(events, ['model unwound', 'scope exited'], 'disposal waited for the turn');
+    t.equal(((await turn) as Error).name, 'AbortError', 'the turn was aborted by close()');
+  });
+
+  it('async disposal of an idle or already-closed session resolves at once', async (t) => {
+    const conversation = agent({ model: abortableModel([], () => {}) }).createSession();
+    await conversation[Symbol.asyncDispose]();
+    await conversation[Symbol.asyncDispose]();
+    t.ok(true, 'idle disposal settles');
+  });
+});

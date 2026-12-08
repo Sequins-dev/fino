@@ -128,6 +128,8 @@ export interface InlineApp {
    * drain normally works too; awaiting only matters before `exit()`.
    */
   stop(): Promise<void>;
+  /** Equivalent to `stop()`, for `await using`. Repeated disposal is harmless. */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -492,6 +494,9 @@ export function renderInline(
         root = null;
       }
       return restoreTerminal();
+    },
+    [Symbol.asyncDispose](): Promise<void> {
+      return this.stop();
     },
   };
 

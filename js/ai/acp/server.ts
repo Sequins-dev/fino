@@ -1105,6 +1105,13 @@ export class AcpServer {
     if (this.#peer === peer) this.#peer = null;
     this.#initialized = false;
   }
+  /**
+   * Dispose asynchronously: equivalent to `close()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
 }
 
 /** Create a complete stable ACP v1 server. */

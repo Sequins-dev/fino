@@ -184,12 +184,13 @@ export class SeedServer {
   /**
    * Interval handle for the periodic heartbeat sweep.
    *
-   * `null` until `start()` and again after `stop()`, which uses it to make
-   * repeated `stop()` calls harmless.
+   * `null` until `start()` and again after `stop()`.
    *
    * @internal
    */
   #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  /** The single stop, shared by repeated stop() and disposal calls. */
+  #stopped: Promise<void> | null = null;
   /**
    * Create a seed server around an already-created WebTransport seed transport.
    *
@@ -228,8 +229,8 @@ export class SeedServer {
    * Stop heartbeat monitoring and close the underlying transport.
    *
    * Pending workers are not sent a graceful shutdown message; the transport
-   * closes sockets and higher layers observe peer-down handling. Calling
-   * `stop()` after the timer is already cleared is harmless.
+   * closes sockets and higher layers observe peer-down handling. Repeated
+   * calls share the first stop, so the transport is closed once.
    *
    * ```ts no_run
    * import { WebTransportSeedTransport } from 'internal:cluster/webtransport-transport';
@@ -238,7 +239,11 @@ export class SeedServer {
    * await seed.stop();
    * ```
    */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.#stopped ??= this.#stop();
+    return this.#stopped;
+  }
+  async #stop(): Promise<void> {
     if (this.#heartbeatTimer !== null) {
       clearInterval(this.#heartbeatTimer);
       this.#heartbeatTimer = null;
@@ -246,6 +251,13 @@ export class SeedServer {
     this.#portSequences.clear();
     this.#pendingRealmExits.clear();
     await this.#transport.close();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `stop()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
   /**
    * Run one heartbeat timeout sweep for deterministic internal tests.

@@ -36,7 +36,7 @@
   "js/commands/coverage.ts": 9,
   "js/commands/doc.ts": 12,
   "js/commands/load.ts": 7,
-  "js/commands/preview.ts": 3,
+  "js/commands/preview.ts": 2,
   "js/commands/repl.ts": 2,
   "js/commands/root.ts": 16,
   "js/commands/run.ts": 1,

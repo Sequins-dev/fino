@@ -65,6 +65,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'fino:file/path';
 import { env, os, Process, SIGKILL, type ProcessSandboxOptions } from 'fino:process';
 import { FilesystemGrant } from 'internal:ai/filesystem-grant';
 import { defineTool } from 'internal:ai/define-tool';
+import { onAbort } from 'internal:abort';
 
 /**
  * Options shared by every workspace tool.
@@ -799,7 +800,7 @@ export function commandTool<Args extends object>(opts: CommandToolOptions<Args>)
         timedOut = true;
         stop();
       }, timeoutMs);
-      ctx.signal.addEventListener('abort', stop, { once: true });
+      const releaseAbort = onAbort(ctx.signal, stop);
       try {
         try {
           await proc.ready;
@@ -834,7 +835,7 @@ export function commandTool<Args extends object>(opts: CommandToolOptions<Args>)
         return timedOut || result.code !== 0 ? failure(content) : content;
       } finally {
         clearTimeout(timer);
-        ctx.signal.removeEventListener('abort', stop);
+        releaseAbort();
       }
     },
   });

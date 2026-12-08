@@ -52,6 +52,7 @@ import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 import { subscribeMatching } from 'fino:context/topic';
 import { NonRetryableError } from 'fino:retry';
+import { timeoutError } from 'internal:abort';
 
 /**
  * Job lifecycle states stored in `JobRecord.status`.
@@ -787,7 +788,7 @@ export class Jobs {
         }
         finish(() =>
           reject(
-            new Error(`timed out waiting for job ${id}${job ? ` (status: ${job.status})` : ''}`),
+            timeoutError(`timed out waiting for job ${id}${job ? ` (status: ${job.status})` : ''}`),
           ),
         );
       }, opts.timeoutMs ?? 3e4);

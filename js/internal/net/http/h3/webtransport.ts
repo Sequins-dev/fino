@@ -680,3 +680,158 @@ export function inspectWebTransportStreamPrefix(bytes: Uint8Array):
     return { state: 'not-webtransport' };
   }
 }
+/** Capsule type that ends a WebTransport session (draft-ietf-webtrans-http3, section 5). */
+export const CLOSE_WEBTRANSPORT_SESSION_CAPSULE_TYPE = 0x2843;
+/** Longest application error message a CLOSE_WEBTRANSPORT_SESSION capsule may carry. */
+export const MAX_WEBTRANSPORT_CLOSE_REASON_BYTES = 1024;
+
+/** One decoded HTTP capsule (RFC 9297 section 3.2). */
+export interface Http3Capsule {
+  type: bigint;
+  payload: Uint8Array;
+}
+
+/**
+ * Encode a CLOSE_WEBTRANSPORT_SESSION capsule.
+ *
+ * The payload is a 32-bit application error code followed by a UTF-8 message.
+ * A reason longer than 1024 bytes is truncated on a code-point boundary, as the
+ * draft requires senders to keep the message within that limit.
+ */
+export function encodeCloseWebTransportSessionCapsule(code: number, reason: string): Uint8Array {
+  if (!Number.isInteger(code) || code < 0 || code > 0xffffffff)
+    throw new RangeError('WebTransport close code must be a 32-bit unsigned integer');
+  let message = new TextEncoder().encode(reason);
+  if (message.byteLength > MAX_WEBTRANSPORT_CLOSE_REASON_BYTES) {
+    let end = MAX_WEBTRANSPORT_CLOSE_REASON_BYTES;
+    // Step back over UTF-8 continuation bytes so the cut never splits a code point.
+    while (end > 0 && (message[end]! & 0xc0) === 0x80) end--;
+    message = message.subarray(0, end);
+  }
+  const type = encodeQuicVarint(CLOSE_WEBTRANSPORT_SESSION_CAPSULE_TYPE);
+  const length = encodeQuicVarint(4 + message.byteLength);
+  const out = new Uint8Array(type.byteLength + length.byteLength + 4 + message.byteLength);
+  out.set(type, 0);
+  out.set(length, type.byteLength);
+  const offset = type.byteLength + length.byteLength;
+  new DataView(out.buffer).setUint32(offset, code);
+  out.set(message, offset + 4);
+  return out;
+}
+
+/** Decode a CLOSE_WEBTRANSPORT_SESSION payload into close info, or `null` if malformed. */
+export function decodeCloseWebTransportSession(
+  payload: Uint8Array,
+): { closeCode: number; reason: string } | null {
+  if (payload.byteLength < 4) return null;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    closeCode: view.getUint32(0),
+    reason: new TextDecoder().decode(payload.subarray(4)),
+  };
+}
+
+/**
+ * Incrementally split a CONNECT stream's bytes into capsules.
+ *
+ * `push()` returns every capsule completed by the new bytes and keeps any
+ * trailing partial capsule for the next call.
+ */
+export class Http3CapsuleParser {
+  #pending: Uint8Array = new Uint8Array(0);
+  push(chunk: Uint8Array): Http3Capsule[] {
+    let bytes = chunk;
+    if (this.#pending.byteLength > 0) {
+      bytes = new Uint8Array(this.#pending.byteLength + chunk.byteLength);
+      bytes.set(this.#pending, 0);
+      bytes.set(chunk, this.#pending.byteLength);
+    }
+    const capsules: Http3Capsule[] = [];
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      let type;
+      let length;
+      try {
+        type = decodeQuicVarint(bytes, offset);
+        length = decodeQuicVarint(bytes, type.nextOffset);
+      } catch {
+        break;
+      }
+      const end = length.nextOffset + Number(length.value);
+      if (end > bytes.byteLength) break;
+      capsules.push({ type: type.value, payload: bytes.slice(length.nextOffset, end) });
+      offset = end;
+    }
+    this.#pending = bytes.slice(offset);
+    return capsules;
+  }
+}
+
+/**
+ * The body a WebTransport endpoint sends on its CONNECT stream.
+ *
+ * The stream stays open while the session lives. `finish()` optionally writes
+ * one final chunk (a CLOSE_WEBTRANSPORT_SESSION capsule) and then ends the
+ * body, which sends FIN. `finished` resolves once the body has ended. Repeated
+ * `finish()` calls are ignored.
+ */
+export function webTransportSessionBody(): {
+  body: AsyncIterable<Uint8Array>;
+  finish(last?: Uint8Array): void;
+  finished: Promise<void>;
+} {
+  let release!: (last: Uint8Array | undefined) => void;
+  const ended = new Promise<Uint8Array | undefined>((resolve) => {
+    release = resolve;
+  });
+  let markFinished!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    markFinished = resolve;
+  });
+  let done = false;
+  return {
+    body: (async function* () {
+      try {
+        const last = await ended;
+        if (last !== undefined && last.byteLength > 0) yield last;
+      } finally {
+        markFinished();
+      }
+    })(),
+    finish(last?: Uint8Array) {
+      if (done) return;
+      done = true;
+      release(last);
+    },
+    finished,
+  };
+}
+
+/**
+ * Read the peer's half of a CONNECT stream until it ends and report how the
+ * peer closed the session.
+ *
+ * `onClose` receives the CLOSE_WEBTRANSPORT_SESSION info when the peer sent
+ * one, or `null` for a bare FIN. It is not called when reading fails; the
+ * connection's own close or error path settles the session then. Other
+ * capsule types are ignored, as the draft requires for unknown capsules.
+ */
+export async function watchWebTransportPeerClose(
+  body: AsyncIterable<Uint8Array>,
+  onClose: (info: { closeCode: number; reason: string } | null) => void,
+): Promise<void> {
+  const parser = new Http3CapsuleParser();
+  let info: { closeCode: number; reason: string } | null = null;
+  try {
+    for await (const chunk of body) {
+      for (const capsule of parser.push(chunk)) {
+        if (capsule.type === BigInt(CLOSE_WEBTRANSPORT_SESSION_CAPSULE_TYPE)) {
+          info = decodeCloseWebTransportSession(capsule.payload) ?? info;
+        }
+      }
+    }
+  } catch {
+    return;
+  }
+  onClose(info);
+}

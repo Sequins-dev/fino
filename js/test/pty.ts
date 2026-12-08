@@ -38,6 +38,7 @@
  * ```
  */
 import { lib } from 'internal:io/pty';
+import { timeoutError } from 'internal:abort';
 import { readErrno } from 'internal:io/platform';
 import { os, env as baseEnv } from 'internal:process';
 import { encodeUtf8 } from 'internal:encoding';
@@ -241,6 +242,8 @@ export interface PtyHandle {
    * after the child has already exited.
    */
   close(): Promise<void>;
+  /** Equivalent to `close()`, for `await using`. */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 class Pty implements PtyHandle {
@@ -460,7 +463,7 @@ class Pty implements PtyHandle {
       this.#exit.then((status) => status),
       timer.then(() => null),
     ]);
-    if (result === null) throw new Error(`waitExit timed out after ${timeoutMs}ms`);
+    if (result === null) throw timeoutError(`waitExit timed out after ${timeoutMs}ms`);
     timer.cancel();
     return result.code ?? 128 + (result.signal ?? 0);
   }
@@ -468,6 +471,10 @@ class Pty implements PtyHandle {
   close(): Promise<void> {
     if (this.#closePromise === null) this.#closePromise = this.#doClose();
     return this.#closePromise;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   async #doClose(): Promise<void> {

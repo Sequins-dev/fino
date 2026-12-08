@@ -339,6 +339,20 @@ function loadHistogramSnapshot(histogram: LogHistogram): LoadHistogramSnapshot {
   };
 }
 
+/**
+ * Classify a failed request. Deadlines are recognized by `error.name ===
+ * 'TimeoutError'`, the DOMException name every runtime deadline uses, rather
+ * than by message text, so a timeout reported as "timed out" still counts.
+ */
+export function classifyLoadError(
+  error: unknown,
+  phaseAborted: boolean,
+): 'timeout' | 'cancelled' | 'transport' {
+  if (error instanceof Error && error.name === 'TimeoutError') return 'timeout';
+  if (phaseAborted) return 'cancelled';
+  return 'transport';
+}
+
 class LoadRecorder {
   readonly #knownConnectionIds = new Map<string, true>();
   readonly #knownConnectionLimit: number;
@@ -465,9 +479,9 @@ class LoadRecorder {
   }
 
   recordError(error: unknown, phaseSignal: AbortSignal): void {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/timeout/i.test(message)) this.counters.timedOut++;
-    else if (phaseSignal.aborted) this.counters.cancelled++;
+    const failure = classifyLoadError(error, phaseSignal.aborted);
+    if (failure === 'timeout') this.counters.timedOut++;
+    else if (failure === 'cancelled') this.counters.cancelled++;
     else this.counters.transportFailed++;
     const rawName = error instanceof Error && error.name !== '' ? error.name : 'Error';
     const name =

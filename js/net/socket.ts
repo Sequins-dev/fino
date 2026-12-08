@@ -362,6 +362,8 @@ export interface Server {
   close(): void;
   /** Explicit resource-management hook for `using` declarations. */
   [Symbol.dispose](): void;
+  /** Equivalent to `close()`, for `await using`. Repeated disposal is harmless. */
+  [Symbol.asyncDispose](): Promise<void>;
   /** Iterate accepted sockets until the server is closed or accept throws.
    *
    * ```ts no_run
@@ -2296,6 +2298,14 @@ export class Socket {
     this.close();
   }
   /**
+   * Dispose asynchronously: equivalent to `close()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
+  /**
    * Open a non-blocking TCP or Unix-domain client connection.
    *
    * Resolves with a connected `Socket`. Throws on connection errors; temporary
@@ -2382,6 +2392,9 @@ export class Socket {
         close(serverFd);
       },
       [Symbol.dispose]() {
+        this.close();
+      },
+      async [Symbol.asyncDispose]() {
         this.close();
       },
       [Symbol.asyncIterator]() {

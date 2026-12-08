@@ -905,4 +905,11 @@ export class OTLPHttpJsonExporter {
     this.#isShutdown = true;
     this.#shutdown.abort(new Error('OTLP exporter shut down'));
   }
+  /**
+   * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
+   * `await using`. Repeated disposal is harmless.
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.shutdown();
+  }
 }

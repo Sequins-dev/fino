@@ -34,6 +34,7 @@
  * ```
  */
 import { collectBytes } from 'fino:bytes';
+import { onAbort, withDeadline } from 'internal:abort';
 import { topic } from 'fino:context/topic';
 import { DiskFileSystem } from 'fino:file';
 import { FilesystemGrant } from 'internal:ai/filesystem-grant';
@@ -234,6 +235,8 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
   #operations = 0;
   #called = false;
   #terminated = false;
+  /** Aborted by terminate() so granted subprocesses die with the sandbox. */
+  #lifetime = new AbortController();
   /**
    * Validate grants and prepare source for a deny-by-default process Realm.
    *
@@ -454,35 +457,36 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
                 },
                 process: { allowedBinaries: [executable] },
               } satisfies ProcessSandboxOptions);
+            if (this.#lifetime.signal.aborted) throw this.#lifetime.signal.reason;
             const process = new Process(executable, argv, {
               env: options.subprocess?.environment ?? {},
               sandbox: policy,
             });
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            const timeout = new Promise<never>((_resolve, reject) => {
-              timer = setTimeout(() => {
-                try {
-                  process.kill(SIGKILL);
-                } catch {}
-                reject(
-                  new SandboxDeniedError(
+            try {
+              const output = { length: 0 };
+              const [stdout, stderr, result] = await withDeadline(
+                (signal) => {
+                  onAbort(signal, () => {
+                    try {
+                      process.kill(SIGKILL);
+                    } catch {}
+                  });
+                  return Promise.all([
+                    collectShared(process.stdout, this.#resources.maxProcessOutputBytes, output),
+                    collectShared(process.stderr, this.#resources.maxProcessOutputBytes, output),
+                    process.wait(),
+                  ]);
+                },
+                {
+                  signal: this.#lifetime.signal,
+                  timeoutMs,
+                  timeoutReason: new SandboxDeniedError(
                     'resource.wallClock',
                     `Sandbox subprocess exceeded ${timeoutMs}ms`,
                     executable,
                   ),
-                );
-              }, timeoutMs);
-            });
-            try {
-              const output = { length: 0 };
-              const [stdout, stderr, result] = await Promise.race([
-                Promise.all([
-                  collectShared(process.stdout, this.#resources.maxProcessOutputBytes, output),
-                  collectShared(process.stderr, this.#resources.maxProcessOutputBytes, output),
-                  process.wait(),
-                ]),
-                timeout,
-              ]);
+                },
+              );
               return {
                 ...result,
                 stdout: decoder.decode(stdout),
@@ -493,8 +497,6 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
                 process.kill(SIGKILL);
               } catch {}
               throw error;
-            } finally {
-              if (timer !== undefined) clearTimeout(timer);
             }
           });
         });
@@ -522,22 +524,27 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
     this.#called = true;
     const realm = this.#createRealm();
     this.#active.add(realm);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        this.terminate();
-        const reason = `Sandbox call exceeded ${this.#resources.wallClockMs}ms`;
-        auditTopic.publish({
-          capability: 'resource.wallClock',
-          outcome: 'denied',
-          reason,
-          timestamp: Date.now(),
-        });
-        reject(new SandboxDeniedError('resource.wallClock', reason));
-      }, this.#resources.wallClockMs);
-    });
+    const wallClockReason = `Sandbox call exceeded ${this.#resources.wallClockMs}ms`;
     try {
-      const result = await Promise.race([realm.call(...args), timeout]);
+      const result = await withDeadline(
+        (signal) => {
+          // The scope has no parent, so it aborts only when the wall clock expires.
+          onAbort(signal, () => {
+            this.terminate();
+            auditTopic.publish({
+              capability: 'resource.wallClock',
+              outcome: 'denied',
+              reason: wallClockReason,
+              timestamp: Date.now(),
+            });
+          });
+          return realm.call(...args);
+        },
+        {
+          timeoutMs: this.#resources.wallClockMs,
+          timeoutReason: new SandboxDeniedError('resource.wallClock', wallClockReason),
+        },
+      );
       auditTopic.publish({
         capability: 'execute',
         outcome: 'used',
@@ -553,17 +560,18 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
       });
       throw error;
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
       realm.terminate({ force: true });
       this.#active.delete(realm);
     }
   }
   /**
-   * Stop the process Realm. Repeated calls are harmless.
+   * Stop the process Realm and kill any granted subprocess it is still running.
+   * Repeated calls are harmless.
    */
   terminate(): void {
     if (this.#terminated) return;
     this.#terminated = true;
+    this.#lifetime.abort(new Error('AI sandbox is terminated'));
     for (const realm of this.#active) realm.terminate({ force: true });
     this.#active.clear();
   }
@@ -572,5 +580,13 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
    */
   [Symbol.dispose](): void {
     this.terminate();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `terminate()` (through
+   * `[Symbol.dispose]()`), so the value also works with `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
   }
 }

@@ -728,8 +728,10 @@ if (_childEntry) {
     // A call-mode Realm is a one-shot execution container. Once its call,
     // shutdown hooks, and coverage have completed, ambient handles cannot own
     // the container indefinitely; disposing the isolate releases them. Script
-    // Realms retain ordinary event-loop liveness until explicitly terminated.
-    () => _callHandlerInstalled,
+    // Realms retain ordinary event-loop liveness until explicitly terminated;
+    // an explicit terminate() request ends them the same way once shutdown
+    // hooks have run, even while timers or other handles are still pending.
+    () => _callHandlerInstalled || _externalTerminate,
   );
   // ---------------------------------------------------------------------------
   // Watch mode — file-change reload loop

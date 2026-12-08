@@ -141,6 +141,14 @@ bounded histograms for queue, final-header (TTFB), download, and total latency.
 Machine output records header names and non-secret TLS configuration, never
 header values, certificate paths, or key material.
 
+A request counts as timed out when its error is a `TimeoutError`, the name
+every runtime deadline uses, whatever its message says. The `errors` map is
+keyed by error name, so deadline failures appear under `TimeoutError`.
+Schema-version-2 results produced before runtime deadlines adopted that name
+recorded them under `Error`, and counted only messages containing
+"timeout" as timed out; compare those runs by the `timedOut` counter, not by
+the `errors` keys.
+
 Scenario output has a separate versioned result: session outcomes, peak active
 sessions, application bytes/messages reported by the script, bounded error
 classes, and fixed-size logarithmic histograms for custom metrics. Metric names

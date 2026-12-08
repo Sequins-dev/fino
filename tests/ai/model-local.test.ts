@@ -7,6 +7,7 @@ import {
   LocalModelUnsupportedError,
 } from 'fino:ai/model/local';
 import { local as topLevelLocal, hasLlamaCpp as topLevelHasLlamaCpp } from 'fino:ai/model';
+import type { LocalModel } from 'fino:ai/model';
 import { DiskFileSystem } from 'fino:file';
 import { join } from 'fino:file/path';
 type FakeBinding = {
@@ -92,11 +93,7 @@ describe('local llama.cpp model adapter', () => {
           `expected non-empty generated text, got ${JSON.stringify(result.text)}`,
         );
       } finally {
-        (
-          model as {
-            close?: () => void;
-          }
-        ).close?.();
+        model.close();
       }
     },
   );
@@ -137,6 +134,59 @@ describe('local llama.cpp model adapter', () => {
     t.equal(result.stopReason, 'end_turn');
     t.equal(binding.generated.length, 1);
     t.ok(binding.generated[0].includes('User: Say hi.'));
+  });
+  it('disposes the llama.cpp context through close() exactly once', async (t) => {
+    const binding = fakeBinding('scoped');
+    let model: LocalModel;
+    {
+      await using held = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+      model = held;
+      t.deepEqual(binding.closed, [], 'context stays open inside the scope');
+    }
+    t.deepEqual(binding.closed, [1], 'await using closes the context');
+    await model[Symbol.asyncDispose]();
+    model[Symbol.dispose]();
+    model.close();
+    t.deepEqual(binding.closed, [1], 'repeated disposal is harmless');
+    await t.rejects(
+      () => model.generate({ messages: [{ role: 'user', content: 'late' }] }),
+      /is closed/,
+    );
+    const syncBinding = fakeBinding('sync');
+    {
+      using _scoped = await local({ model: '/tmp/model.gguf', bindings: syncBinding as never });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    t.deepEqual(syncBinding.closed, [1], 'using releases an idle context right away');
+  });
+  it('frees the context only after the running generation returns and rejects queued work', async (t) => {
+    const binding = fakeBinding('unused');
+    let finishRunning!: (text: string) => void;
+    let calls = 0;
+    binding.generate = function (_handle, prompt) {
+      calls++;
+      this.generated.push(prompt);
+      return new Promise<string>((resolve) => {
+        finishRunning = resolve;
+      });
+    };
+    const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+    const message = { messages: [{ role: 'user' as const, content: 'go' }] };
+    const running = model.generate(message);
+    for (let i = 0; i < 5 && calls === 0; i++) await Promise.resolve();
+    t.equal(calls, 1, 'first generation is running on the context');
+    const queued = model.generate(message);
+    const disposed = model[Symbol.asyncDispose]();
+    await t.rejects(() => model.generate(message), /is closed/, 'new work is refused at once');
+    await Promise.resolve();
+    t.deepEqual(binding.closed, [], 'context is not freed under a running generation');
+    finishRunning('finished');
+    t.equal((await running).text, 'finished', 'running generation completes');
+    await t.rejects(() => queued, /is closed/, 'queued work rejects instead of using a freed context');
+    await disposed;
+    t.equal(calls, 1, 'queued generation never reached the bindings');
+    t.deepEqual(binding.closed, [1], 'context freed after the queue drained');
   });
   it('streams generated output through the ModelStream interface', async (t) => {
     const model = await local({
