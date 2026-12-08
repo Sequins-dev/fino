@@ -447,18 +447,38 @@ export async function verifyBearerJwt(
 /**
  * App middleware that validates a JWT bearer token and stores it on `ctx.user`.
  *
- * The middleware returns `401 Unauthorized` when verification fails. On
- * success it writes the verified JWT result to `ctx.user` and calls `next()`.
+ * On success it writes the verified JWT result to `ctx.user` and calls
+ * `next()`. Otherwise it answers `401 Unauthorized` with the RFC 6750 §3
+ * challenge: `WWW-Authenticate: Bearer` when the request carried no bearer
+ * token, and `Bearer error="invalid_token"` when a token was present but did
+ * not verify. Use it as an App layer:
+ *
+ * ```ts no_run
+ * import { bearerAuth } from 'fino:security/oauth';
+ *
+ * app.route('/api').layer(bearerAuth(jwks, { issuer: 'https://id.example' }));
+ * ```
  */
 export function bearerAuth(keys: JwtKeyInput, options: JwtVerifyOptions = {}) {
   return async function bearerAuthMiddleware(
-    ctx: { request: Request; user?: unknown },
-    next: () => Promise<Response>,
-  ): Promise<Response> {
+    // Structural so it fits App contexts and any other { request } carrier.
+    ctx: { request: { headers: { get(name: string): string | null } }; user?: unknown },
+    next: () => Promise<unknown>,
+  ): Promise<any> {
+    const header = ctx.request.headers.get('authorization');
+    if (header === null || !/^Bearer\s+\S/i.test(header)) {
+      return new Response('Unauthorized', {
+        status: 401,
+        headers: { 'www-authenticate': 'Bearer' },
+      });
+    }
     try {
-      ctx.user = await verifyBearerJwt(ctx.request.headers.get('authorization'), keys, options);
+      ctx.user = await verifyBearerJwt(header, keys, options);
     } catch {
-      return new Response('Unauthorized', { status: 401 });
+      return new Response('Unauthorized', {
+        status: 401,
+        headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+      });
     }
     return await next();
   };

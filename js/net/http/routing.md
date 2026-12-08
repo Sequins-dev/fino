@@ -206,6 +206,26 @@ import { App, errorHandler } from 'fino:net/http/app';
 const guarded = app.layer(errorHandler({ expose: false })); // set expose: true in development
 ```
 
+## Security layers
+
+`cors()`, `securityHeaders()`, `bearerAuth()`, and `oauth()` are ordinary layers, so they compose with the rest of the stack:
+
+```ts
+import { App, bearerAuth, cors, errorHandler, securityHeaders } from 'fino:net/http/app';
+
+const app = new App();
+const site = app.layer(
+  cors({ allowOrigins: ['https://app.example'], allowHeaders: ['authorization'], credentials: true }),
+  securityHeaders({ contentSecurityPolicy: "default-src 'self'" }),
+  errorHandler(),
+);
+site.route('/api').layer(bearerAuth(jwks, { audience: 'api' })).get('/me').handle((ctx) => Response.json(ctx.user));
+```
+
+`cors()` implements the server side of the Fetch CORS protocol. It answers a preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) itself with `204` and the allow-origin, -methods, -headers, -credentials, and -max-age fields, so the preflight never reaches a route; a disallowed origin gets the `204` without them. Other requests with an `Origin` run normally and gain allow-origin, -credentials, and -expose-headers. Responses vary on `Origin`. Register it with `app.layer()` on the app itself so it also runs for paths whose routes only handle other methods, and outside `errorHandler()` so error responses carry CORS headers.
+
+`securityHeaders()` adds the `fino:security/headers` defaults to every response without overriding headers a handler set. `bearerAuth()` verifies a JWT bearer token into `ctx.user` and answers `401` with an RFC 6750 `WWW-Authenticate: Bearer` challenge (`error="invalid_token"` when a token was present). `oauth()` serves an authorization-code + PKCE login at `/auth/login` and its callback at `/auth/callback` (both configurable) and passes every other request through.
+
 ## Static files
 
 `staticFiles` serves files from a local directory and falls through to downstream middleware on misses:

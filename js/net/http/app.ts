@@ -34,6 +34,14 @@
  * choose and close their cache backend; the middleware owns only session
  * lifecycle and cookie policy.
  *
+ * Security concerns are layers too, so they compose in the same stack as
+ * everything else: `cors()` implements the server side of the Fetch CORS
+ * protocol (answering preflights itself), `securityHeaders()` adds the
+ * `fino:security/headers` defaults, `bearerAuth()` verifies a JWT bearer token
+ * into `ctx.user` with RFC 6750 challenges, and `oauth()` serves an
+ * authorization-code + PKCE login and callback. Install `cors()` with
+ * `app.layer()` on the app itself, outside `errorHandler()`.
+ *
  * OpenAPI generation targets OpenAPI 3.1 and embeds JSON Schema objects from
  * `fino:validate` directly. Middleware can describe documentation effects with
  * `defineMiddleware(fn, meta)` and `defineProducer(fn, meta)`, making runtime
@@ -60,6 +68,8 @@
  * - OpenAPI 3.1: https://spec.openapis.org/oas/v3.1.0
  * - URLPattern: https://wicg.github.io/urlpattern/
  * - HTTP cookies: https://www.rfc-editor.org/rfc/rfc6265
+ * - Fetch CORS protocol: https://fetch.spec.whatwg.org/#http-cors-protocol
+ * - Bearer tokens: https://www.rfc-editor.org/rfc/rfc6750
  */
 import { Context } from '../../context/index.ts';
 import { DiskFileSystem, type FileSystem } from '../../file/fs.ts';
@@ -89,6 +99,14 @@ import { WebTransport } from './webtransport.ts';
 import { EventSourceWriter } from './eventstream.ts';
 import { Channel } from '../../internal/stream.ts';
 export { CookieJar } from '../../security/cookie.ts';
+export { bearerAuth } from '../../security/oauth.ts';
+export {
+  cors,
+  oauth,
+  securityHeaders,
+  type CorsPolicy,
+  type OAuthLayerOptions,
+} from './security.ts';
 export { SessionConflictError, sessions } from './session.ts';
 export type {
   Session,
