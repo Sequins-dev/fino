@@ -150,7 +150,7 @@
  * ```ts no_run
  * import { Resolver } from 'fino:net/dns';
  *
- * const resolver = new Resolver({ timeout: 1_000, retries: 2 });
+ * const resolver = new Resolver({ timeoutMs: 1_000, retries: 2 });
  * resolver.setServers(['1.1.1.1', '8.8.8.8']);
  * const addresses = await resolver.resolve('example.com', 'A');
  * ```
@@ -791,20 +791,26 @@ export interface DnsResponse {
 /**
  * Resolver timeout and retry controls.
  *
- * Defaults are `timeout: 5000` milliseconds and `retries: 2`. The timeout is
+ * Defaults are `timeoutMs: 5000` and `retries: 2`. The timeout is
  * applied per query attempt; after all servers and retries fail, resolution
  * throws an `ETIMEOUT` error with the hostname attached.
  *
  * ```ts no_run
- * const resolver = new Resolver({ timeout: 1000, retries: 1 });
+ * const resolver = new Resolver({ timeoutMs: 1000, retries: 1 });
  * ```
  */
 export interface ResolverOptions {
-  /** Per-attempt timeout in milliseconds.
+  /** Per-attempt timeout in milliseconds. Defaults to 5000.
    *
    * ```ts no_run
-   * const resolver = new Resolver({ timeout: 750 });
+   * const resolver = new Resolver({ timeoutMs: 750 });
    * ```
+   */
+  timeoutMs?: number;
+  /**
+   * Deprecated alias of `timeoutMs`; ignored when `timeoutMs` is set.
+   *
+   * @deprecated Use `timeoutMs`.
    */
   timeout?: number;
   /** Number of retry rounds across the configured nameserver list.
@@ -974,7 +980,7 @@ function formatRecords(records: DnsResourceRecord[], rrtype: RecordTypeName): Dn
  * ```ts no_run
  * import { Resolver } from 'fino:net/dns';
  *
- * const resolver = new Resolver({ timeout: 1500 });
+ * const resolver = new Resolver({ timeoutMs: 1500 });
  * const addrs = await resolver.resolve('example.com', 'A');
  * ```
  */
@@ -1076,13 +1082,13 @@ export class Resolver {
    * loaded lazily, so constructing a resolver performs no I/O.
    *
    * ```ts no_run
-   * const resolver = new Resolver({ timeout: 1000, retries: 1 });
+   * const resolver = new Resolver({ timeoutMs: 1000, retries: 1 });
    * ```
    */
   constructor(opts: ResolverOptions = {}) {
     this.#servers = null;
     this.#serversLoaded = null;
-    this.#timeout = opts.timeout ?? 5e3;
+    this.#timeout = opts.timeoutMs ?? opts.timeout ?? 5e3;
     this.#retries = opts.retries ?? 2;
     this.#dnssec = opts.dnssec === true;
     this.#dnssecCache = {

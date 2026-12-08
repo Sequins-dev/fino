@@ -231,10 +231,10 @@ const command = new Task({
     const connectTimeout = optionalDuration(input['connect-timeout'], '--connect-timeout');
     const headersTimeout = optionalDuration(input['headers-timeout'], '--headers-timeout');
     const bodyIdleTimeout = optionalDuration(input['body-idle-timeout'], '--body-idle-timeout');
-    if (timeout !== undefined) timeouts.total = timeout;
-    if (connectTimeout !== undefined) timeouts.connect = connectTimeout;
-    if (headersTimeout !== undefined) timeouts.headers = headersTimeout;
-    if (bodyIdleTimeout !== undefined) timeouts.bodyIdle = bodyIdleTimeout;
+    if (timeout !== undefined) timeouts.timeoutMs = timeout;
+    if (connectTimeout !== undefined) timeouts.connectTimeoutMs = connectTimeout;
+    if (headersTimeout !== undefined) timeouts.headersTimeoutMs = headersTimeout;
+    if (bodyIdleTimeout !== undefined) timeouts.bodyIdleTimeoutMs = bodyIdleTimeout;
     const tls: LoadTlsOptions = {};
     if (input.ca !== undefined) tls.ca = String(input.ca);
     if (input.cert !== undefined) tls.cert = String(input.cert);

@@ -674,6 +674,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:net/http/h3/client", "internal/net/http/h3/client"),
     source_builtin!("internal:net/http/h3", "net/http/h3"),
     source_builtin!("internal:net/http/pool", "internal/net/http/pool"),
+    source_builtin!(
+        "internal:net/http/client-timeouts",
+        "internal/net/http/client-timeouts"
+    ),
     source_builtin!("fino:net/http/eventstream", "net/http/eventstream"),
     source_builtin!("fino:net/http/eventsource", "globals/eventsource"),
     source_builtin!("fino:net/http/websocket", "net/http/websocket"),

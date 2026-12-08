@@ -1081,6 +1081,9 @@
       "internal:net/dnssec": [
         "./js/internal/net/dnssec.ts"
       ],
+      "internal:net/http/client-timeouts": [
+        "./js/internal/net/http/client-timeouts.ts"
+      ],
       "internal:net/http/conditional": [
         "./js/internal/net/http/conditional.ts"
       ],
