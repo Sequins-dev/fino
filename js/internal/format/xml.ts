@@ -236,7 +236,7 @@ export class XmlParser {
     const sc = this.#sc;
     const useNs = this.#opts.namespaces !== false;
     const nsFrame: Record<string, string> = {};
-    const name = sc.eatWhile((c) => c !== 32 && c !== 9 && c !== 10 && c !== 47 && c !== 62);
+    const name = sc.eatWhile((c) => !_isXmlSpace(c) && c !== 47 && c !== 62);
     if (!name) throw sc.error('expected element name');
     this.#validateName(name);
     if (useNs) this.#validateQName(name);
@@ -248,9 +248,7 @@ export class XmlParser {
       sc.skipWhitespace();
       const ch = sc.peek();
       if (ch === '/' || ch === '>') break;
-      const aname = sc.eatWhile(
-        (c) => c !== 61 && c !== 32 && c !== 9 && c !== 10 && c !== 47 && c !== 62,
-      );
+      const aname = sc.eatWhile((c) => c !== 61 && !_isXmlSpace(c) && c !== 47 && c !== 62);
       if (!aname) break;
       this.#validateName(aname);
       if (useNs && aname !== 'xmlns' && !aname.startsWith('xmlns:')) this.#validateQName(aname);
@@ -365,7 +363,7 @@ export class XmlParser {
   #parseEndTagName(): string {
     const sc = this.#sc;
     const useNs = this.#opts.namespaces !== false;
-    const closeName = sc.eatWhile((c) => c !== 32 && c !== 9 && c !== 10 && c !== 13 && c !== 62);
+    const closeName = sc.eatWhile((c) => !_isXmlSpace(c) && c !== 62);
     if (!closeName) throw sc.error('expected element name');
     this.#validateName(closeName);
     if (useNs) {
@@ -505,7 +503,7 @@ export class XmlParser {
   #parsePI(allowXmlDeclaration = false): XmlPI {
     const sc = this.#sc;
     sc.expect('?');
-    const target = sc.eatWhile((c) => c !== 32 && c !== 9 && c !== 10 && c !== 63 && c !== 62);
+    const target = sc.eatWhile((c) => !_isXmlSpace(c) && c !== 63 && c !== 62);
     if (!target) throw sc.error('expected processing instruction target');
     this.#validateName(target);
     if (this.#opts.namespaces !== false) this.#validateNCName(target);
@@ -555,7 +553,7 @@ export class XmlParser {
       if (s.endsWith('<!ENTITY')) {
         const entityMark = sc.mark();
         sc.skipWhitespace();
-        const ename = sc.eatWhile((c) => c !== 32 && c !== 9 && c !== 10);
+        const ename = sc.eatWhile((c) => !_isXmlSpace(c));
         this.#validateName(ename);
         if (this.#opts.namespaces !== false) this.#validateNCName(ename);
         sc.skipWhitespace();

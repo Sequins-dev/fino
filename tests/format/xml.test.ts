@@ -4,6 +4,7 @@ import {
   stringify,
   parseStream,
   type XmlDocument,
+  type XmlElement,
   type XmlEvent,
   type XmlNode,
   type XmlParseOptions,
@@ -661,6 +662,8 @@ describe('fino:format/xml — parseStream incremental equivalence', () => {
     'doctype the literal-aware end hint misjudges': '<!DOCTYPE r SYSTEM "["> ]><r>x</r>',
     'mixed content': '<r>a<b>c</b>d<e/>f<!--g-->h<![CDATA[i]]>j</r>',
     'CRLF whitespace': '<r>\r\n  <a x="1"\r\n  />\r\n</r>\r\n',
+    'carriage returns after names and between attributes':
+      '<!DOCTYPE r [<!ENTITY\re\r"v">]><r\r\n x="1"\ry="&e;"\r\n><?go\r\nnow?><a\r/></r\r\n>',
   };
   for (const [name, xml] of Object.entries(DOCS)) {
     it(`matches parse() one byte at a time: ${name}`, async (t) => {
@@ -700,6 +703,45 @@ describe('fino:format/xml — parseStream incremental equivalence', () => {
     for (const c of xmlCorpus) {
       if (c.expected !== 'parse-err' || c.skip) continue;
       t.ok(await rejects(bytewise(c.input)), c.id);
+    }
+  });
+});
+describe('fino:format/xml — whitespace after names', () => {
+  // XML S is space, tab, CR, and LF; CR must end a name like the others.
+  it('accepts CR and CRLF after element names and between attributes', (t) => {
+    const doc = parse('<a\r\n x="1"\ry="2"\r\n><b\r/><c\t\rz="3"\r></c\r\n></a\r>');
+    t.equal(doc.root.name, 'a');
+    t.deepEqual(doc.root.attributes, { x: '1', y: '2' });
+    const [b, c] = doc.root.children as XmlElement[];
+    t.equal(b!.name, 'b');
+    t.equal(c!.name, 'c');
+    t.deepEqual(c!.attributes, { z: '3' });
+  });
+  it('accepts CR after processing-instruction targets and DTD entity names', (t) => {
+    const doc = parse('<!DOCTYPE r [<!ENTITY\re\r"v">]><r>&e;<?go\r\nnow?></r>');
+    t.deepEqual(doc.root.children, [
+      { type: 'text', data: 'v' },
+      { type: 'pi', target: 'go', data: 'now' },
+    ]);
+  });
+  it('streams CRLF inside tags identically when split between CR and LF', async (t) => {
+    const xml = '<a\r\n x="1"\r\n><b\r\n/></a\r\n>';
+    const bytes = new TextEncoder().encode(xml);
+    const expected: XmlEvent[] = [
+      { type: 'startElement', name: 'a', prefix: null, namespace: null, attributes: { x: '1' } },
+      { type: 'startElement', name: 'b', prefix: null, namespace: null, attributes: {} },
+      { type: 'endElement', name: 'b' },
+      { type: 'endElement', name: 'a' },
+    ];
+    for (let cut = 0; cut < bytes.length; cut++) {
+      if (bytes[cut] !== 13) continue;
+      const src = (async function* () {
+        yield bytes.slice(0, cut + 1);
+        yield bytes.slice(cut + 1);
+      })();
+      const events: XmlEvent[] = [];
+      for await (const ev of parseStream(src)) events.push(ev);
+      t.deepEqual(events, expected, `split after CR at ${cut}`);
     }
   });
 });
