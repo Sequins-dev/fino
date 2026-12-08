@@ -62,6 +62,7 @@ import { Pointer } from 'fino:ffi';
 import { DiskFileSystem } from 'fino:file';
 import type { FileSystem } from 'internal:file/provider';
 import { env } from 'internal:process';
+import { offload } from 'internal:runtime/loop';
 import { registerShutdownHook } from 'internal:shutdown';
 import {
   sqliteAvailable,
@@ -351,19 +352,13 @@ export class Statement {
    *
    * @internal
    */
-  async #compile(): Promise<ArrayBuffer> {
+  #compile(): ArrayBuffer {
     if (this.#finalized) throw new Error('Statement is finalized');
     if (this.#ptr) return this.#ptr;
     const s = requireSqlite().symbols;
     const sqlBuf = cstr(this.#sql);
     const ppStmt = new ArrayBuffer(8);
-    const rc = (await s.sqlite3_prepare_v2(
-      this.#db.ptr,
-      sqlBuf,
-      -1,
-      Pointer.of(ppStmt),
-      null,
-    )) as number;
+    const rc = s.sqlite3_prepare_v2(this.#db.ptr, sqlBuf, -1, Pointer.of(ppStmt), null) as number;
     if (rc !== SQLITE_OK) {
       throw new Error(`sqlite3_prepare_v2: ${dbErrMsg(this.#db.ptr)}`);
     }
@@ -524,20 +519,22 @@ export class Statement {
     changes: number;
     lastInsertRowid: bigint;
   }> {
-    return this.#db._serialize(async () => {
-      const ptr = await this.#compile();
-      this.#resolveParams(ptr, params);
-      const s = requireSqlite().symbols;
-      const rc = (await s.sqlite3_step(ptr)) as number;
-      s.sqlite3_reset(ptr);
-      if (rc !== SQLITE_DONE && rc !== SQLITE_ROW) {
-        throw new Error(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`);
-      }
-      return {
-        changes: s.sqlite3_changes(this.#db.ptr) as number,
-        lastInsertRowid: s.sqlite3_last_insert_rowid(this.#db.ptr) as bigint,
-      };
-    });
+    return this.#db._serialize(() =>
+      offload(() => {
+        const ptr = this.#compile();
+        this.#resolveParams(ptr, params);
+        const s = requireSqlite().symbols;
+        const rc = s.sqlite3_step(ptr) as number;
+        s.sqlite3_reset(ptr);
+        if (rc !== SQLITE_DONE && rc !== SQLITE_ROW) {
+          throw new Error(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`);
+        }
+        return {
+          changes: s.sqlite3_changes(this.#db.ptr) as number,
+          lastInsertRowid: s.sqlite3_last_insert_rowid(this.#db.ptr) as bigint,
+        };
+      }),
+    );
   }
   /**
    * Execute and return the first row.
@@ -556,22 +553,24 @@ export class Statement {
    * ```
    */
   get(...params: SqlValue[]): Promise<Record<string, SqlValue> | undefined> {
-    return this.#db._serialize(async () => {
-      const ptr = await this.#compile();
-      this.#resolveParams(ptr, params);
-      const s = requireSqlite().symbols;
-      const rc = (await s.sqlite3_step(ptr)) as number;
-      if (rc === SQLITE_ROW) {
-        const row = this.#readRow(ptr);
+    return this.#db._serialize(() =>
+      offload(() => {
+        const ptr = this.#compile();
+        this.#resolveParams(ptr, params);
+        const s = requireSqlite().symbols;
+        const rc = s.sqlite3_step(ptr) as number;
+        if (rc === SQLITE_ROW) {
+          const row = this.#readRow(ptr);
+          s.sqlite3_reset(ptr);
+          return row;
+        }
         s.sqlite3_reset(ptr);
-        return row;
-      }
-      s.sqlite3_reset(ptr);
-      if (rc !== SQLITE_DONE) {
-        throw new Error(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`);
-      }
-      return undefined;
-    });
+        if (rc !== SQLITE_DONE) {
+          throw new Error(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`);
+        }
+        return undefined;
+      }),
+    );
   }
   /**
    * Execute and return all rows.
@@ -590,26 +589,30 @@ export class Statement {
    * ```
    */
   all(...params: SqlValue[]): Promise<Record<string, SqlValue>[]> {
-    return this.#db._serialize(async () => {
-      const ptr = await this.#compile();
-      this.#resolveParams(ptr, params);
-      const s = requireSqlite().symbols;
-      const rows: Record<string, SqlValue>[] = [];
-      while (true) {
-        const rc = (await s.sqlite3_step(ptr)) as number;
-        if (rc === SQLITE_ROW) {
-          rows.push(this.#readRow(ptr));
-          continue;
-        }
-        if (rc === SQLITE_DONE) {
-          break;
+    // One offload covers the whole result set: the Realm pays one trip off
+    // the reactor rather than one per row.
+    return this.#db._serialize(() =>
+      offload(() => {
+        const ptr = this.#compile();
+        this.#resolveParams(ptr, params);
+        const s = requireSqlite().symbols;
+        const rows: Record<string, SqlValue>[] = [];
+        while (true) {
+          const rc = s.sqlite3_step(ptr) as number;
+          if (rc === SQLITE_ROW) {
+            rows.push(this.#readRow(ptr));
+            continue;
+          }
+          if (rc === SQLITE_DONE) {
+            break;
+          }
+          s.sqlite3_reset(ptr);
+          throw new Error(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`);
         }
         s.sqlite3_reset(ptr);
-        throw new Error(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`);
-      }
-      s.sqlite3_reset(ptr);
-      return rows;
-    });
+        return rows;
+      }),
+    );
   }
   /**
    * Async-iterate rows one at a time.
@@ -634,22 +637,26 @@ export class Statement {
     // Serialize per step (not the whole iteration) so consumers may run other
     // operations on this connection between rows; multiple active statements
     // are legal as long as native calls never overlap.
-    const ptr = await this.#db._serialize(async () => {
-      const compiled = await this.#compile();
-      this.#resolveParams(compiled, params);
-      return compiled;
-    });
+    const ptr = await this.#db._serialize(() =>
+      offload(() => {
+        const compiled = this.#compile();
+        this.#resolveParams(compiled, params);
+        return compiled;
+      }),
+    );
     const s = requireSqlite().symbols;
     try {
       while (true) {
-        const step = await this.#db._serialize(async () => {
-          // finalize() between rows frees the native statement.
-          if (this.#ptr !== ptr) throw new Error('Statement is finalized');
-          const rc = (await s.sqlite3_step(ptr)) as number;
-          if (rc === SQLITE_ROW) return { rc, row: this.#readRow(ptr) };
-          if (rc === SQLITE_DONE) return { rc };
-          return { rc, error: dbErrMsg(this.#db.ptr) };
-        });
+        const step = await this.#db._serialize(() =>
+          offload(() => {
+            // finalize() between rows frees the native statement.
+            if (this.#ptr !== ptr) throw new Error('Statement is finalized');
+            const rc = s.sqlite3_step(ptr) as number;
+            if (rc === SQLITE_ROW) return { rc, row: this.#readRow(ptr) };
+            if (rc === SQLITE_DONE) return { rc };
+            return { rc, error: dbErrMsg(this.#db.ptr) };
+          }),
+        );
         if (step.rc === SQLITE_ROW) {
           yield step.row!;
           continue;
@@ -871,31 +878,30 @@ export class Database {
     vfs.register(false);
     const pathBuf = cstr(path);
     const ppDb = new ArrayBuffer(8);
-    // FULLMUTEX (serialized) mode: connection calls hop across blocking-pool
-    // threads, and although the per-connection queue prevents overlap, the
-    // connection-internal mutex is cheap insurance. It is not a substitute for
-    // the queue on the Realm thread: see `_whenIdle()`.
+    // FULLMUTEX (serialized) mode: offloaded connection calls run on whichever
+    // blocking-pool thread the Realm visits, and although the per-connection
+    // queue prevents overlap, the connection-internal mutex is cheap insurance.
     let flags = SQLITE_OPEN_FULLMUTEX;
     if (opts.readonly) {
       flags |= SQLITE_OPEN_READONLY;
     } else {
       flags |= SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     }
-    const rc = (await s.sqlite3_open_v2(
-      pathBuf,
-      Pointer.of(ppDb),
-      flags,
-      vfs.nameCstrPointer,
-    )) as number;
-    // After the call, ppDb's backing store contains the sqlite3* address.
-    // A fino pointer is an 8-byte ArrayBuffer with the address, so ppDb IS the db pointer.
-    const dbAddr = new DataView(ppDb).getBigUint64(0, true);
-    if (rc !== SQLITE_OK) {
+    const error = await offload(() => {
+      const rc = s.sqlite3_open_v2(pathBuf, Pointer.of(ppDb), flags, vfs.nameCstrPointer) as number;
+      if (rc === SQLITE_OK) return null;
+      // On failure ppDb may still hold a handle that carries the message.
+      const dbAddr = new DataView(ppDb).getBigUint64(0, true);
       const msg = dbAddr !== 0n ? dbErrMsg(ppDb) : `error code ${rc}`;
-      if (dbAddr !== 0n) await s.sqlite3_close_v2(ppDb);
+      if (dbAddr !== 0n) s.sqlite3_close_v2(ppDb);
+      return msg;
+    });
+    if (error !== null) {
       vfs.unregister();
-      throw new Error(`sqlite3_open_v2: ${msg}`);
+      throw new Error(`sqlite3_open_v2: ${error}`);
     }
+    // ppDb's backing store now holds the sqlite3* address. A fino pointer is
+    // an 8-byte ArrayBuffer with the address, so ppDb IS the db pointer.
     return new Database(ppDb, vfs, opts.safeIntegers ?? true);
   }
   /**
@@ -917,15 +923,15 @@ export class Database {
    */
   exec(sql: string): Promise<void> {
     this.#checkOpen();
-    return this._serialize(async () => {
-      const s = requireSqlite().symbols;
-      const sqlBuf = cstr(sql);
-      const rc = (await s.sqlite3_exec(this.#ptr, sqlBuf, null, null, null)) as number;
-      void sqlBuf;
-      if (rc !== SQLITE_OK) {
-        throw new SqliteError(`sqlite3_exec: ${dbErrMsg(this.#ptr)}`, rc);
-      }
-    });
+    return this._serialize(() =>
+      offload(() => {
+        const s = requireSqlite().symbols;
+        const rc = s.sqlite3_exec(this.#ptr, cstr(sql), null, null, null) as number;
+        if (rc !== SQLITE_OK) {
+          throw new SqliteError(`sqlite3_exec: ${dbErrMsg(this.#ptr)}`, rc);
+        }
+      }),
+    );
   }
   /**
    * Compile a SQL statement and return a reusable Statement.
@@ -954,11 +960,13 @@ export class Database {
    * Run `fn` strictly after every previously queued operation on this
    * connection.
    *
-   * Async native sqlite calls execute on blocking-pool threads, and a
-   * connection (and its JS VFS trampoline) must never be entered concurrently
-   * — statement wrappers route every step/compile through this queue. Resolves
-   * or rejects with `fn`'s own outcome; a rejected predecessor does not block
-   * the queue.
+   * Native calls that can reach the JS VFS (open, prepare, step, exec, close)
+   * run through `offload()`, so their VFS callbacks run inline on the thread
+   * driving SQLite instead of hopping to a reactor thread per file operation.
+   * This queue orders those calls per connection: an iterator, a transaction,
+   * and a later statement must observe each other's effects in call order.
+   * Resolves or rejects with `fn`'s own outcome; a rejected predecessor does
+   * not block the queue.
    *
    * @internal
    */
@@ -966,13 +974,9 @@ export class Database {
     return this.#opQueue.run(fn);
   }
   /**
-   * Run a synchronous native call that enters the connection mutex once no
-   * queued operation is in flight: immediately when the queue is idle,
-   * otherwise as the next queued operation.
-   *
-   * Calling it from the Realm thread while a pool thread holds the mutex
-   * deadlocks when that thread is inside a VFS callback, because the callback
-   * waits for this Realm to run it while this Realm waits for the mutex.
+   * Run a synchronous native call once no queued operation is pending:
+   * immediately when the queue is idle, otherwise as the next queued
+   * operation, so it cannot free a statement a queued call is about to use.
    *
    * @internal
    */
@@ -1253,12 +1257,14 @@ export class Database {
     this.#closed = true;
     this.#shutdownRegistration?.dispose();
     this.#shutdownRegistration = null;
-    await this._serialize(async () => {
-      for (const stmt of Array.from(this.#statements)) stmt._release();
-      this.#statements.clear();
-      await requireSqlite().symbols.sqlite3_close_v2(this.#ptr);
-      if (this.#vfs) this.#vfs.unregister();
-    });
+    await this._serialize(() =>
+      offload(() => {
+        for (const stmt of Array.from(this.#statements)) stmt._release();
+        this.#statements.clear();
+        requireSqlite().symbols.sqlite3_close_v2(this.#ptr);
+        if (this.#vfs) this.#vfs.unregister();
+      }),
+    );
   }
   /**
    * Alias for `close()`, letting a connection participate in `await using`

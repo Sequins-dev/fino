@@ -29,6 +29,7 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "drainMicrotasks",
         "hasPendingV8Tasks",
         "scheduleSync",
+        "offload",
         "runLoop",
     ]
     .iter()
@@ -65,6 +66,7 @@ fn eval_steps<'a>(
     crate::set_fn!(scope, module, "drainMicrotasks", drain_microtasks);
     crate::set_fn!(scope, module, "hasPendingV8Tasks", has_pending_v8_tasks);
     crate::set_fn!(scope, module, "scheduleSync", schedule_sync);
+    crate::set_fn!(scope, module, "offload", offload);
     crate::set_fn!(scope, module, "runLoop", run_loop);
 
     Some(v8::undefined(scope).into())
@@ -135,6 +137,30 @@ fn schedule_sync(
         eprintln!("[async-context] scheduleSync queued");
     }
 
+    rv.set(promise.into());
+}
+
+/// Queue `fn` to run with an empty JS stack, off any shared reactor thread.
+///
+/// A reactor-scheduled Realm leaves the reactor at its next step boundary and
+/// runs every queued call on a blocking-pool thread, so synchronous native work
+/// that calls back into JS (such as SQLite's JS VFS) neither holds a reactor
+/// thread nor hops back to one per callback. A Realm with its own thread runs
+/// the calls at its next loop boundary. Either way the Realm runs nothing else
+/// until the calls return. Returns a Promise settled with `fn`'s outcome.
+fn offload(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Ok(fn_obj) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
+        crate::v8util::throw_type_error(scope, "offload: expected a function");
+        return;
+    };
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    get_state(scope).borrow_mut().offload_calls.push_back((
+        v8::Global::new(scope, fn_obj),
+        v8::Global::new(scope, resolver),
+    ));
     rv.set(promise.into());
 }
 

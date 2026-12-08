@@ -666,6 +666,7 @@ describe('CLI commands: test', () => {
               vnodes: 0,
               pendingInstalls: 0,
               atomicsWaiters: 0,
+              offloads: 0,
               pendingV8Tasks: false,
             },
             'only the worker control port remains before the acknowledgement',

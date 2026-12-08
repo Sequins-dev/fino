@@ -325,6 +325,11 @@ pub struct FinoState {
     pub sync_call_fn: Option<v8::Global<v8::Function>>,
     /// Promise resolver to settle after calling sync_call_fn.
     pub sync_call_resolver: Option<v8::Global<v8::PromiseResolver>>,
+    /// Calls queued by JS `offload()` (internal:async-context), in order. The
+    /// host runs them with an empty JS stack on a thread outside the reactor
+    /// budget and settles each resolver with the call's outcome.
+    pub offload_calls:
+        std::collections::VecDeque<(v8::Global<v8::Function>, v8::Global<v8::PromiseResolver>)>,
 
     // ---------------------------------------------------------------------------
     // Pending resolutions from Rust async futures (future_to_promise)
@@ -479,6 +484,7 @@ impl FinoState {
             scheduler_polling_fn: None,
             sync_call_fn: None,
             sync_call_resolver: None,
+            offload_calls: std::collections::VecDeque::new(),
             pending_resolutions: Rc::new(RefCell::new(Vec::new())),
             tla_resolvers: Vec::new(),
             cpu_profiler: None,
@@ -546,6 +552,7 @@ impl FinoState {
             scheduler_polling_fn: None,
             sync_call_fn: None,
             sync_call_resolver: None,
+            offload_calls: std::collections::VecDeque::new(),
             pending_resolutions: Rc::new(RefCell::new(Vec::new())),
             tla_resolvers: Vec::new(),
             cpu_profiler: None,
