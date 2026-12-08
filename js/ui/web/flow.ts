@@ -39,6 +39,7 @@ import type { Handler, HttpContext } from 'fino:net/http/app';
 import type { JsonSchema } from 'fino:validate';
 import { loadWorkflowRun, saveWorkflowRun, type Workflow, type WorkflowState } from 'fino:workflow';
 import type { Store } from 'fino:store';
+import { KeyedSerialExecutor } from 'internal:serial-executor';
 
 /** Durable-state key recording which session owns a run. */
 const OWNER_KEY = 'fino:ui/flow:owner';
@@ -113,24 +114,9 @@ function coerce(value: unknown): unknown {
 // Plain Store.set() has no compare-and-swap, so serialize per run. Two tabs
 // hold different view snapshots and would otherwise both pass their own revision
 // check and interleave a signal with a resume.
-const runLocks = new Map<string, Promise<void>>();
-async function withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
-  const previous = runLocks.get(runId) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  runLocks.set(
-    runId,
-    previous.then(() => current),
-  );
-  await previous;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (runLocks.get(runId) === current) runLocks.delete(runId);
-  }
+const runLocks = new KeyedSerialExecutor<string>();
+function withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+  return runLocks.run(runId, fn);
 }
 
 // The view render function is synchronous and receives no HttpContext, so the

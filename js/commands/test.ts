@@ -177,14 +177,10 @@ async function prepareParallelFile(
   let canStart = true;
   let startFailure: string | undefined;
   let workerCompletion: TestFileCompletion | undefined;
-  let resolveCompletionReported!: (completion: TestFileCompletion) => void;
-  const completionReported = new Promise<TestFileCompletion>((resolve) => {
-    resolveCompletionReported = resolve;
-  });
-  let resolveRegistration!: (tests: TestFileRegistration['tests']) => void;
-  const registration = new Promise<TestFileRegistration['tests']>((resolve) => {
-    resolveRegistration = resolve;
-  });
+  const { promise: completionReported, resolve: resolveCompletionReported } =
+    Promise.withResolvers<TestFileCompletion>();
+  const { promise: registration, resolve: resolveRegistration } =
+    Promise.withResolvers<TestFileRegistration['tests']>();
   const finishRegistration = (tests: TestFileRegistration['tests'], startable: boolean) => {
     if (registered) return;
     registered = true;
@@ -327,10 +323,8 @@ async function prepareParallelFile(
       let lastProgress = 'awaiting worker progress';
       let expiry: ReturnType<typeof loopTimeout> | undefined;
       let generation = 0;
-      let expire!: () => void;
-      const expired = new Promise<null>((resolve) => {
-        expire = () => resolve(null);
-      });
+      const { promise: expired, resolve: resolveExpired } = Promise.withResolvers<null>();
+      const expire = (): void => resolveExpired(null);
       const arm = (stage: string, nextDeadline: number): void => {
         deadline = nextDeadline;
         lastProgress = stage;
@@ -737,20 +731,15 @@ async function runParallelTests(
       let previous: Promise<void> | undefined;
       for (let index = 0; index < test.registeredTests.length; index++) {
         const { exclusive } = test.registeredTests[index]!;
-        let release!: () => void;
-        const settled = new Promise<void>((resolve) => {
-          release = resolve;
-        });
+        const { promise: settled, resolve: release } = Promise.withResolvers<void>();
         const ready = previous;
         previous = settled;
         const resolver = channel.claim();
         const groupLabel = `${file.display} group ${index}${exclusive ? ' (exclusive)' : ''}`;
         const task = (async () => {
           await resolver.schedule({ exclusive, ready });
-          let forceGroup!: (result: ParallelTestResult) => void;
-          const forced = new Promise<ParallelTestResult>((resolve) => {
-            forceGroup = resolve;
-          });
+          const { promise: forced, resolve: forceGroup } =
+            Promise.withResolvers<ParallelTestResult>();
           const tracked: InFlightGroup = {
             label: groupLabel,
             stage: 'scheduled',

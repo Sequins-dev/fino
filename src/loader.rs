@@ -280,6 +280,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:stream/text", "internal/stream/text"),
     source_builtin!("fino:stream", "stream"),
     source_builtin!("internal:serial-executor", "internal/serial-executor"),
+    source_builtin!("internal:reorder-buffer", "internal/reorder-buffer"),
+    source_builtin!("internal:map-concurrent", "internal/map-concurrent"),
     source_builtin!("internal:openssl", "internal/openssl"),
     // sqlite
     source_builtin!(

@@ -291,14 +291,7 @@ export class Watcher {
    *
    * @internal
    */
-  #closePromise: Promise<void>;
-  /**
-   * Resolver for `#closePromise`, captured at construction and invoked by
-   * `close()`.
-   *
-   * @internal
-   */
-  #resolveClose!: () => void;
+  #closeSignal = Promise.withResolvers<void>();
   /**
    * Create a filesystem watcher.
    *
@@ -316,10 +309,6 @@ export class Watcher {
    */
   constructor(options: WatchOptions = {}) {
     this.#recursive = options.recursive ?? false;
-    const watcher = this;
-    this.#closePromise = new Promise(function captureCloseResolve(resolve) {
-      watcher.#resolveClose = resolve;
-    });
     if (!isDarwin) {
       this.#inotifyFd = inotifyInit();
       this.#runReadLoop();
@@ -386,7 +375,7 @@ export class Watcher {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#resolveClose();
+    this.#closeSignal.resolve();
     if (isDarwin) {
       for (const [fd] of this.#fds) {
         loopMod.removeVnode(fd);
@@ -738,7 +727,7 @@ export class Watcher {
   async #runReadLoop(): Promise<void> {
     const buf = new ArrayBuffer(8192);
     const closedTag = Symbol('closed');
-    const closedSignal = this.#closePromise.then(() => closedTag);
+    const closedSignal = this.#closeSignal.promise.then(() => closedTag);
     while (!this.#closed) {
       // Race between becoming readable and the watcher being closed.
       const winner = await Promise.race([

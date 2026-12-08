@@ -5,8 +5,10 @@
  * `internal:stream` so application code and internal modules share the same
  * class identities. Reader and Writer are stable endpoint facades; their
  * shared state owns delivery order, back-pressure, closure, and failure.
- * Channel is a zero-capacity rendezvous, while UnboundedChannel is the
- * explicit producer-ahead specialization. Decode bytes with `decodeText`, frame text with `splitLines`, or compose
+ * Channel is the one in-memory value queue: by default a zero-capacity
+ * rendezvous, bounded by a `highWaterMark` measured with an optional `size()`,
+ * or unbounded as UnboundedChannel. It offers `send`/`trySend`/`receive` with
+ * abort signals alongside its `reader` and `writer` endpoints. Decode bytes with `decodeText`, frame text with `splitLines`, or compose
  * both with `readLines`. Transform values with async iterables and wrap the result with Reader.from().
  *
  * `FdReader` and `FdWriter` borrow nonblocking POSIX descriptors. They retry
@@ -45,6 +47,8 @@ export {
 } from 'internal:stream';
 export type {
   BytesReadOptions,
+  ChannelOperationOptions,
+  ChannelOptions,
   ReaderCloseCallback,
   ReadResult,
   WriterCloseCallback,

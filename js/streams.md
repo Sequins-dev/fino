@@ -50,10 +50,32 @@ await channel.writer.close();
 await consumer;
 ```
 
-Use `UnboundedChannel<T>` when the producer must be allowed to run ahead. Its
-linked buffer grows until the reader catches up, so it trades back-pressure for
-potentially unbounded memory use. It should be an explicit choice rather than
-the default channel behavior.
+Pass a `highWaterMark` to let producers run a bounded distance ahead. The mark
+counts values by default; a `size()` function measures something else, such as
+bytes. A write resolves once the values queued ahead of and including it fit
+the mark, so one oversized value still flows, it just waits for a reader.
+
+```ts no_run
+import { Channel } from 'fino:stream';
+
+const body = new Channel<Uint8Array>({
+  highWaterMark: 1024 * 1024,
+  size: (chunk) => chunk.byteLength,
+});
+```
+
+Use `UnboundedChannel<T>` (a `Channel` with `highWaterMark: Infinity`) when the
+producer must be allowed to run ahead without limit. Its linked buffer grows
+until the reader catches up, so it trades back-pressure for potentially
+unbounded memory use. It should be an explicit choice rather than the default
+channel behavior.
+
+Every channel also offers a direct API next to its `reader` and `writer`:
+`send(value, { signal })` and `receive({ signal })` accept abort signals,
+`trySend(value)` admits a value synchronously only when it fits (for native
+callbacks that cannot wait), `take()` resolves the bare value and rejects at
+the end, `close(error?)` ends production after queued values drain, and
+`cancel(reason?)` or `await using` drops queued values and refuses more.
 
 ## Transform values with async iterables
 

@@ -63,6 +63,7 @@ import { encodeUtf8 } from '../../encoding.ts';
 import {
   BytesReader,
   BytesWriter,
+  Channel,
   type BytesReadableState,
   type BytesWritableState,
   type ReadResult,
@@ -2039,45 +2040,6 @@ export const realQuicDatagramTransportFactory = new RealQuicDatagramTransportFac
 export function requireQuic(): void {
   requireNgtcp2();
   requireCrypto();
-}
-export class AsyncQueue<T> {
-  #items: T[] = [];
-  #waiters: QueueResolver<T>[] = [];
-  #closed = false;
-  #closeError: Error;
-  constructor(closeMessage: string) {
-    this.#closeError = new Error(closeMessage);
-  }
-  push(item: T): void {
-    if (this.#closed) return;
-    const waiter = this.#waiters.shift();
-    if (waiter) waiter.resolve(item);
-    else this.#items.push(item);
-  }
-  shift(): Promise<T> {
-    if (this.#items.length > 0) return Promise.resolve(this.#items.shift()!);
-    if (this.#closed) return Promise.reject(this.#closeError);
-    return new Promise((resolve, reject) => {
-      this.#waiters.push({
-        resolve,
-        reject,
-      });
-    });
-  }
-  // Remove and return all currently-buffered items without awaiting. Used to
-  // hand a backlog to a consumer switching from the queue to a direct callback,
-  // so items pushed before the callback was installed are not lost.
-  drainBuffered(): T[] {
-    if (this.#items.length === 0) return [];
-    return this.#items.splice(0);
-  }
-  close(error: Error = this.#closeError): void {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.#closeError = error;
-    const waiters = this.#waiters.splice(0);
-    for (const waiter of waiters) waiter.reject(error);
-  }
 }
 export class ByteQueue {
   #chunks: Uint8Array[] = [];
@@ -4914,7 +4876,8 @@ export class CidRoutingTable<T = QuicConnection> {
 export class QuicEndpoint extends EventTarget {
   #listeners: QuicListener[] = [];
   #connections = new Set<QuicConnection>();
-  #acceptQueue = new AsyncQueue<QuicConnection>('QUIC endpoint is closed');
+  // Closed only with an explicit error, so take() drains then rejects with it.
+  #acceptQueue = new Channel<QuicConnection>({ highWaterMark: Infinity });
   #rejectedInitialCids = new Set<string>();
   #statelessResetTokens = new Map<string, QuicConnection>();
   #retryBucket: QuicTokenBucket;
@@ -5527,7 +5490,7 @@ export class QuicEndpoint extends EventTarget {
    * ```
    */
   accept(): Promise<QuicConnection> {
-    return this.#acceptQueue.shift();
+    return this.#acceptQueue.take();
   }
   /**
    * Immediately close the endpoint and destroy every connection.
@@ -5676,10 +5639,10 @@ export class QuicEndpoint extends EventTarget {
   [quicEndpointInternals.accept](connection: QuicConnection): void {
     if (inNativeCallback()) {
       this.#dispatch(new QuicConnectionEvent('connection', { connection }));
-      this.#acceptQueue.push(connection);
+      this.#acceptQueue.trySend(connection);
       return;
     }
-    this.#acceptQueue.push(connection);
+    this.#acceptQueue.trySend(connection);
     this.#dispatch(new QuicConnectionEvent('connection', { connection }));
   }
   [quicEndpointInternals.removeListener](listener: QuicListener): void {

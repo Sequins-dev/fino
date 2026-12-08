@@ -109,16 +109,11 @@ export default async function runTestFile(
   report('registered');
   const count = loadError === undefined ? prepared!.count : 1;
   let remaining = count;
-  let finish!: () => void;
-  const finished = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: finished, resolve: finish } = Promise.withResolvers<void>();
   const started = new Set<number>();
   let executionTail = Promise.resolve();
-  let acknowledgeCompletion!: () => void;
-  const completionAcknowledged = new Promise<void>((resolve) => {
-    acknowledgeCompletion = resolve;
-  });
+  const { promise: completionAcknowledged, resolve: acknowledgeCompletion } =
+    Promise.withResolvers<void>();
   const onMessage = (event: Event) => {
     const message = (event as MessageEvent).data as
       | TestGroupStart

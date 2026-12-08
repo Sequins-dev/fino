@@ -452,23 +452,13 @@ export class WriteSink {
    */
   readonly #reqId: number;
   /**
-   * Resolver captured from the `result` promise's executor.
-   *
-   * Invoked by `_resolve` when the parent's terminal response arrives, settling
-   * `result` with the handler's return value.
-   *
-   * @internal
-   */
-  #resolve!: (v: unknown) => void;
-  /**
-   * Rejecter captured from the `result` promise's executor.
-   *
-   * Invoked by `_reject` when the parent reports a failure, rejecting `result`
+   * Settlement for `result`: `_resolve` fulfils it with the handler's return
+   * value when the parent's terminal response arrives; `_reject` rejects it
    * with an `Error` built from the reported message.
    *
    * @internal
    */
-  #reject!: (e: Error) => void;
+  readonly #settle = Promise.withResolvers<unknown>();
   /**
    * Create a sink bound to a request ID.
    *
@@ -482,10 +472,7 @@ export class WriteSink {
    */
   constructor(reqId: number) {
     this.#reqId = reqId;
-    this.result = new Promise<unknown>((res, rej) => {
-      this.#resolve = res;
-      this.#reject = rej;
-    });
+    this.result = this.#settle.promise;
   }
   /**
    * Push a chunk to the parent.
@@ -555,7 +542,7 @@ export class WriteSink {
    * @internal
    */
   _resolve(v: unknown) {
-    this.#resolve(v);
+    this.#settle.resolve(v);
   }
   /**
    * Settle `result` with an `Error` built from `e`.
@@ -566,7 +553,7 @@ export class WriteSink {
    * @internal
    */
   _reject(e: string) {
-    this.#reject(new Error(e));
+    this.#settle.reject(new Error(e));
   }
 }
 const _pendingSinks = new Map<number, WriteSink>();

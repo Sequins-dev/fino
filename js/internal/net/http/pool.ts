@@ -385,12 +385,11 @@ export class H2PoolEntry {
     const hasBody = requestBody !== null || hasTrailers;
     const streamId = this.#session.submitRequest(requestHeaders, hasBody);
     const reused = this.#requestCount++ > 0;
-    let trailerResolve!: (headers: Headers) => void;
-    let trailerReject!: (reason: unknown) => void;
-    const trailers = new Promise<Headers>((resolve, reject) => {
-      trailerResolve = resolve;
-      trailerReject = reject;
-    });
+    const {
+      promise: trailers,
+      resolve: trailerResolve,
+      reject: trailerReject,
+    } = Promise.withResolvers<Headers>();
     void trailers.catch(() => {});
     const body = new HttpBodyQueue({
       maxBufferedBytes: this.#maxBufferedBodyBytes,

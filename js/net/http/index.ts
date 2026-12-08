@@ -235,17 +235,7 @@ function _makeTrailersDeferred(): {
   reject: (e: Error) => void;
   promise: Promise<Headers>;
 } {
-  let resolve!: (h: Headers) => void;
-  let reject!: (e: Error) => void;
-  const promise = new Promise<Headers>(function makeTrailersDeferredExecutor(res, rej) {
-    resolve = res;
-    reject = rej;
-  });
-  return {
-    resolve,
-    reject,
-    promise,
-  };
+  return Promise.withResolvers<Headers>();
 }
 function _contentTypeEssence(headers: Headers): string {
   return (headers.get('content-type') ?? '').split(';', 1)[0]!.trim().toLowerCase();

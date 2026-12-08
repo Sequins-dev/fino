@@ -1004,10 +1004,8 @@ export class AcpServer {
       throw new JsonRpcError('Session already has an active prompt', INVALID_REQUEST);
     const controller = new AbortController();
     record.activeController = controller;
-    let markDone!: () => void;
-    record.activeDone = new Promise<void>((resolve) => {
-      markDone = resolve;
-    });
+    const { promise: activeDone, resolve: markDone } = Promise.withResolvers<void>();
+    record.activeDone = activeDone;
     const signal = AbortSignal.any([controller.signal, ctx.signal]);
     let execution: ReturnType<Agent['createSession']> | null = null;
     let resultPromise: Promise<unknown> | null = null;

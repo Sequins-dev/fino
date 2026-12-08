@@ -61,6 +61,7 @@ import { parseEventStream } from 'fino:net/http/eventstream';
 import { Channel, UnboundedChannel } from 'internal:stream';
 import type { Writer } from 'internal:stream';
 import { readLines } from 'internal:stream/text';
+import { SerialExecutor } from 'internal:serial-executor';
 
 /**
  * A `Transport` that also releases itself through `await using`.
@@ -97,12 +98,8 @@ function endChannel(ch: { writer: Writer<string> }): void {
 }
 /** Serialize async work so a failed step rejects only its own caller. */
 function serialQueue(): (work: () => Promise<void>) => Promise<void> {
-  let pending: Promise<unknown> = Promise.resolve();
-  return (work) => {
-    const next = pending.then(work);
-    pending = next.catch(() => {});
-    return next;
-  };
+  const executor = new SerialExecutor();
+  return (work) => executor.run(work);
 }
 
 // ---------------------------------------------------------------------------
@@ -554,15 +551,14 @@ export function sseTransport(opts: SseTransportOptions): DisposableTransport {
   const messageEvent = opts.messageEvent ?? 'message';
   const httpClient = opts.request ? null : new HttpClient();
   const request: SseHttpRequest = opts.request ?? ((url, init) => httpClient!.request(url, init));
-  let endpointResolve!: (endpoint: string) => void;
-  let endpointReject!: (error: unknown) => void;
+  const {
+    promise: endpoint,
+    resolve: endpointResolve,
+    reject: endpointReject,
+  } = Promise.withResolvers<string>();
   let endpointSettled = false;
   let closed = false;
   let body: (AsyncIterable<Uint8Array> & { close?(): Promise<void> | void }) | null = null;
-  const endpoint = new Promise<string>((resolve, reject) => {
-    endpointResolve = resolve;
-    endpointReject = reject;
-  });
   void endpoint.catch(() => {});
   void (async () => {
     try {

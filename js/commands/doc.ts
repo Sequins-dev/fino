@@ -63,6 +63,7 @@ import { parse as parseYaml } from '../format/yaml.ts';
 import { Scanner } from '../parsing/scanner.ts';
 import * as sqlite from '../database/sqlite.ts';
 import { timeout } from 'internal:runtime/loop';
+import { mapConcurrent } from 'internal:map-concurrent';
 import { ensureBuiltinDocs } from '../internal/docs/builtin.ts';
 import { defaultDocsCacheRoot, type DocsBuild } from '../internal/docs/cache.ts';
 import {
@@ -4224,23 +4225,14 @@ async function packageBuilds(
   signal: AbortSignal | undefined,
 ): Promise<PackageBuild[]> {
   const cacheRoot = defaultDocsCacheRoot();
-  const results: PackageBuild[] = new Array(packages.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < packages.length) {
-      const index = next++;
-      const pkg = packages[index]!;
-      try {
-        results[index] = { pkg, build: await ensurePackageDocs(pkg, { cacheRoot, signal }) };
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        results[index] = { pkg, error: error instanceof Error ? error.message : String(error) };
-      }
+  return mapConcurrent(packages, PACKAGE_BUILD_CONCURRENCY, async (pkg): Promise<PackageBuild> => {
+    try {
+      return { pkg, build: await ensurePackageDocs(pkg, { cacheRoot, signal }) };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { pkg, error: error instanceof Error ? error.message : String(error) };
     }
-  };
-  const workers = Math.min(PACKAGE_BUILD_CONCURRENCY, packages.length);
-  await Promise.all(Array.from({ length: workers }, worker));
-  return results;
+  });
 }
 function renderUndocumented(builds: PackageBuild[]): string {
   const failed = builds.filter((entry) => entry.error !== undefined);

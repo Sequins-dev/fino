@@ -39,12 +39,9 @@ import type { ClusterSeedTransport } from './transport.ts';
 import { type ClusterMessage } from './protocol.ts';
 import { RealmRegistry } from './registry.ts';
 import { env } from 'internal:process';
+import { ReorderBuffer } from '../reorder-buffer.ts';
 type PortMessage = Extract<ClusterMessage, { t: 'PORT_MSG' }>;
 type RealmExitMessage = Extract<ClusterMessage, { t: 'REALM_EXIT' }>;
-interface PortSequenceState {
-  next: number;
-  pending: Map<number, PortMessage>;
-}
 /** Default milliseconds between heartbeat timeout sweeps. */
 const HEARTBEAT_INTERVAL_MS = 2500;
 /** Default milliseconds of heartbeat silence before a peer is declared down. */
@@ -181,7 +178,7 @@ export class SeedServer {
    */
   #portNodes = new Map<string, string>();
   /** Per-source ordering for PORT_MSG frames received on independent streams. */
-  #portSequences = new Map<string, PortSequenceState>();
+  #portSequences = new Map<string, ReorderBuffer<PortMessage>>();
   /** Realm exits held until their declared final port message is routed. */
   #pendingRealmExits = new Map<string, RealmExitMessage>();
   /**
@@ -385,22 +382,15 @@ export class SeedServer {
   }
   /** Buffer frames until the next sequence for a source port is available. */
   #takeOrderedPortMessages(msg: PortMessage): PortMessage[] {
-    let state = this.#portSequences.get(msg.fromPort);
-    if (!state) {
-      state = { next: 1, pending: new Map() };
-      this.#portSequences.set(msg.fromPort, state);
+    let buffer = this.#portSequences.get(msg.fromPort);
+    if (!buffer) {
+      buffer = new ReorderBuffer<PortMessage>(1);
+      this.#portSequences.set(msg.fromPort, buffer);
     }
-    if (msg.seq < state.next || state.pending.has(msg.seq)) return [];
-    state.pending.set(msg.seq, msg);
-    const ready: PortMessage[] = [];
-    while (state.pending.has(state.next)) {
-      ready.push(state.pending.get(state.next)!);
-      state.pending.delete(state.next++);
-    }
-    return ready;
+    return buffer.accept(msg.seq, msg);
   }
   #routedPortSequence(fromPort: string): number {
-    return (this.#portSequences.get(fromPort)?.next ?? 1) - 1;
+    return this.#portSequences.get(fromPort)?.released ?? 0;
   }
   /** Forward an ordered exit and remove the exited realm subtree. */
   #handleRealmExit(msg: RealmExitMessage): void {

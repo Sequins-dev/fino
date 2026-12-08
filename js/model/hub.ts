@@ -30,6 +30,8 @@
  */
 import { DiskFileSystem } from 'fino:file';
 import { cwd, env } from 'fino:process';
+import { mapConcurrent } from 'internal:map-concurrent';
+import { SerialExecutor } from 'internal:serial-executor';
 import {
   ModelCache,
   defaultCacheRoot,
@@ -182,7 +184,7 @@ export class HubClient {
   #concurrency: number;
   #offline: boolean;
   /** Serializes read-modify-write cycles on the lockfile. */
-  #lockWrites: Promise<unknown> = Promise.resolve();
+  #lockWrites = new SerialExecutor();
 
   constructor(options: HubClientOptions = {}) {
     this.#endpoint = (options.endpoint ?? HUGGING_FACE_ENDPOINT).replace(/\/+$/, '');
@@ -298,7 +300,7 @@ export class HubClient {
     const commit = await this.resolveRevision({ type, repo, revision }, options);
     const listing = await this.listFiles({ type, repo, revision }, options);
     const wanted = listing.filter((info) => _selected(info.name, options));
-    const files = await this.#pooled(wanted, (info) =>
+    const files = await mapConcurrent(wanted, this.#concurrency, (info) =>
       this.#fetchOne(type, repo, revision, commit, info.name, info, options),
     );
     const entries: Record<string, ManifestEntry> = {};
@@ -444,13 +446,11 @@ export class HubClient {
   ): Promise<void> {
     const path = this.#lockfilePath;
     if (path === null || Object.keys(files).length === 0) return;
-    const run = this.#lockWrites.then(async () => {
+    // A failed write rejects only this call; later writes still run.
+    await this.#lockWrites.run(async () => {
       const lock = await readLockfile(path);
       await writeLockfile(path, pin(lock, type, repo, revision, commit, files));
     });
-    // Keep the chain alive even if this write fails, so later writes still run.
-    this.#lockWrites = run.catch(() => {});
-    await run;
   }
 
   /** Ask the hub what a revision resolves to and what it contains. */
@@ -503,23 +503,6 @@ export class HubClient {
       headers.authorization = `Bearer ${this.#token}`;
     }
     return headers;
-  }
-
-  /** Run `worker` over `items` with at most `concurrency` in flight. */
-  async #pooled<T, R>(items: readonly T[], worker: (item: T) => Promise<R>): Promise<R[]> {
-    const out = new Array<R>(items.length);
-    let next = 0;
-    const runners = new Array(Math.min(this.#concurrency, items.length))
-      .fill(null)
-      .map(async () => {
-        for (;;) {
-          const index = next++;
-          if (index >= items.length) return;
-          out[index] = await worker(items[index]);
-        }
-      });
-    await Promise.all(runners);
-    return out;
   }
 }
 

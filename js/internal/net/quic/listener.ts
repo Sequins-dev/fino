@@ -338,7 +338,6 @@ const {
   RealQuicDatagramTransportFactory,
   realQuicDatagramTransportFactory,
   requireQuic,
-  AsyncQueue,
   ByteQueue,
   QuicBytesReader,
   QuicBytesWriter,

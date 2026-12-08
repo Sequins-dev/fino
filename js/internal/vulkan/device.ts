@@ -1237,8 +1237,7 @@ export class VulkanDevice {
   compile(program: VulkanProgram): Promise<VulkanPipeline> {
     this.#live();
     const checked = this.#checkProgram(program);
-    let finish!: () => void;
-    const done = new Promise<void>((resolve) => (finish = resolve));
+    const { promise: done, resolve: finish } = Promise.withResolvers<void>();
     this.#compiling.add(done);
     // Settles the bookkeeping before the caller's continuation runs.
     return this.#build(checked).finally(() => {
