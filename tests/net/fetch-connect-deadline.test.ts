@@ -15,12 +15,14 @@ function delay<T>(ms: number, value: T): Promise<T> {
 describe('fetch connect deadline', () => {
   it('connectTimeout: 0 fails before connecting, even to a literal loopback address', async (t) => {
     let requests = 0;
-    const server = serveHttp({ port: 0, hostname: '127.0.0.1' }, () => {
+    const server = serveHttp({ port: 0, hostname: '127.0.0.1' }, (() => {
       requests++;
       return new Response('reached');
-    });
+    }) as never);
     try {
-      const error = await fetch(`http://127.0.0.1:${server.port}/`, { connectTimeout: 0 }).then(
+      const error = await fetch(`http://127.0.0.1:${server.port}/`, {
+        connectTimeout: 0,
+      } as never).then(
         () => null,
         (failure: Error) => failure,
       );
@@ -39,7 +41,7 @@ describe('fetch connect deadline', () => {
         _raceConnectDeadline(null, Promise.resolve('ready'), performance.now() - 1, (value) =>
           late.push(value),
         ),
-      (error: Error) => error.name === 'TimeoutError',
+      (error: unknown) => (error as Error).name === 'TimeoutError',
     );
     await Promise.resolve();
     t.deepEqual(late, ['ready'], 'the settled value is handed to onLate');
@@ -52,8 +54,9 @@ describe('fetch connect deadline', () => {
         _raceConnectDeadline(null, delay(40, 'slow'), performance.now() + 5, (value) =>
           late.push(value),
         ),
-      (error: Error) =>
-        error.name === 'TimeoutError' && error.message === 'HTTP connection timeout',
+      (error: unknown) =>
+        (error as Error).name === 'TimeoutError' &&
+        (error as Error).message === 'HTTP connection timeout',
     );
     t.deepEqual(late, [], 'nothing is late yet');
     await delay(60, null);
@@ -81,7 +84,7 @@ describe('fetch connect deadline', () => {
             lateSocket = socket;
             socket.close();
           }),
-        (error: Error) => error.name === 'TimeoutError',
+        (error: unknown) => (error as Error).name === 'TimeoutError',
       );
       const socket = await connecting;
       await Promise.resolve();

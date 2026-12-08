@@ -207,7 +207,7 @@ describe('lifecycle disposal', () => {
       ],
       [
         'fino:net/http/server serve()',
-        async () => httpServe({ port: 0 }, () => new Response('ok')),
+        async () => httpServe({ port: 0 }, (() => new Response('ok')) as never),
       ],
       [
         'internal:net/http/h3 serve()',

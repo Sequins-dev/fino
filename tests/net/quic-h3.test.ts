@@ -1189,7 +1189,7 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
     );
     try {
       const certDer = await readPemCertificateDer(TEST_CERT);
-      const hash = await crypto.subtle.digest('SHA-256', certDer);
+      const hash = await crypto.subtle.digest('SHA-256', certDer as BufferSource);
       const wt = new WebTransport(`https://127.0.0.1:${server.port}/wt`, {
         serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
       });

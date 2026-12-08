@@ -210,7 +210,7 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
   });
   it('reuses one body-idle deadline per response instead of one per chunk', async (t) => {
     const chunks = 200;
-    const server = serveHttp({ port: 0 }, () => {
+    const server = serveHttp({ port: 0 }, (() => {
       return new Response({
         [Symbol.asyncIterator]: async function* () {
           for (let i = 0; i < chunks; i++) {
@@ -218,8 +218,8 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
             await Promise.resolve();
           }
         },
-      });
-    });
+      } as never);
+    }) as never);
     const client = new HttpClient({ baseUrl: `http://127.0.0.1:${server.port}` });
     const Original = globalThis.AbortController;
     let controllers = 0;

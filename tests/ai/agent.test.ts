@@ -479,7 +479,6 @@ describe('AgentSession disposal', () => {
   function abortableModel(events: string[], started: () => void): Model {
     return {
       name: 'abortable-model',
-      dimensions: 0,
       stream(req: GenerateRequest): ModelStream {
         async function* gen(): AsyncGenerator<StreamEvent> {
           started();
@@ -495,9 +494,6 @@ describe('AgentSession disposal', () => {
       },
       async generate() {
         throw new Error('use stream');
-      },
-      async embed() {
-        return [];
       },
     };
   }
