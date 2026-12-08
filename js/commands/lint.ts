@@ -25,6 +25,7 @@
  */
 import { Task } from '../task.ts';
 import { runLint } from '../internal/tooling/lint.ts';
+import { toolFailureFields } from '../internal/tooling/report.ts';
 /**
  * The `lint` command task, mounted as a subcommand by the root Fino CLI.
  *
@@ -32,7 +33,9 @@ import { runLint } from '../internal/tooling/lint.ts';
  * `fino lint: 12 files checked`, or `fino lint: fixed 2 files, 0 remaining`
  * with `--fix`). When `--json` is requested it instead writes — and returns —
  * a result object of the shape `{ command: 'lint', ok: true, fix, files,
- * message }`.
+ * message, diagnostics: [] }`. On failure in `--json` mode it first writes the
+ * same shape with `ok: false` and the remaining `diagnostics`, then throws so
+ * the CLI still exits nonzero.
  *
  * Throws after reportable failures so `internal/main.ts` preserves standard
  * CLI exit behavior: when diagnostics remain, the grouped per-file report is
@@ -69,10 +72,28 @@ const command = new Task({
   ) {
     const files = Array.isArray(input.files) ? input.files.map(String) : [];
     const fix = input.fix === true;
-    const message = await runLint({
-      files,
-      fix,
-    });
+    let message: string;
+    try {
+      message = await runLint({
+        files,
+        fix,
+      });
+    } catch (error) {
+      if (ctx.writer.mode === 'json') {
+        const failure = toolFailureFields(error);
+        // Write the result before failing, so callers see the report and the
+        // CLI still exits nonzero.
+        await ctx.writer.writeJson({
+          command: 'lint',
+          ok: false,
+          fix,
+          files,
+          message: failure.message,
+          diagnostics: failure.diagnostics,
+        });
+      }
+      throw error;
+    }
     if (ctx.writer.mode === 'json') {
       const result = {
         command: 'lint',
@@ -80,6 +101,7 @@ const command = new Task({
         fix,
         files,
         message,
+        diagnostics: [],
       };
       await ctx.writer.writeJson(result);
       return result;

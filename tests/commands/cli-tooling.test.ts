@@ -224,3 +224,81 @@ describe('CLI commands: tooling', () => {
     );
   });
 });
+
+describe('CLI commands: tooling JSON results', () => {
+  it('fmt --check --json reports ok false with the files that would reformat', async (t) => {
+    await withTempProject({ 'src/app.ts': 'const value = "hello";\n' }, async (dir) => {
+      const { stdout, result } = await runCli(['fmt', '--check', '--json'], { cwd: dir });
+      t.equal(result.code, 1, 'a failing JSON run still exits nonzero');
+      const report = JSON.parse(stdout);
+      t.equal(report.command, 'fmt');
+      t.equal(report.ok, false, 'the JSON result reports failure');
+      t.equal(report.check, true);
+      t.equal(report.message, 'fino fmt: 1 file would reformat');
+      t.deepEqual(report.diagnostics, [], 'no parse diagnostics are reported');
+      t.equal(report.changed.length, 1, 'the file that would reformat is listed');
+      t.ok(report.changed[0].endsWith('src/app.ts'));
+    });
+  });
+  it('fmt --json reports parse diagnostics with ok false', async (t) => {
+    await withTempProject({ 'src/bad.ts': 'const = ;\n' }, async (dir, fs) => {
+      const before = await fs.readFile(dir + '/src/bad.ts');
+      const { stdout, result } = await runCli(['fmt', '--json'], { cwd: dir });
+      t.equal(result.code, 1, 'parse errors exit nonzero');
+      const report = JSON.parse(stdout);
+      t.equal(report.ok, false);
+      t.ok(report.diagnostics.length > 0, 'parse diagnostics are reported');
+      const [diagnostic] = report.diagnostics;
+      t.ok(diagnostic.file.endsWith('src/bad.ts'), 'the diagnostic names its file');
+      t.equal(typeof diagnostic.message, 'string');
+      t.equal(diagnostic.line, 1, 'the diagnostic carries its location');
+      t.equal(await fs.readFile(dir + '/src/bad.ts'), before, 'the unparsable file is untouched');
+    });
+  });
+  it('fmt --json reports ok true with empty diagnostics on success', async (t) => {
+    await withTempProject({ 'src/app.ts': "const value = 'hello';\n" }, async (dir) => {
+      const { stdout, result } = await runCli(['fmt', '--check', '--json'], { cwd: dir });
+      t.equal(result.code, 0);
+      const report = JSON.parse(stdout);
+      t.equal(report.ok, true);
+      t.deepEqual(report.diagnostics, []);
+      t.deepEqual(report.changed, []);
+    });
+  });
+  it('lint --json reports ok false with diagnostics', async (t) => {
+    await withTempProject({ 'src/app.ts': 'debugger;\n' }, async (dir) => {
+      const { stdout, result } = await runCli(['lint', '--json'], { cwd: dir });
+      t.equal(result.code, 1, 'lint diagnostics exit nonzero in JSON mode');
+      const report = JSON.parse(stdout);
+      t.equal(report.command, 'lint');
+      t.equal(report.ok, false);
+      t.equal(report.fix, false);
+      t.equal(report.message, 'fino lint: 1 diagnostic');
+      t.equal(report.diagnostics.length, 1);
+      const [diagnostic] = report.diagnostics;
+      t.equal(diagnostic.code, 'no-debugger');
+      t.ok(diagnostic.file.endsWith('src/app.ts'));
+      t.equal(diagnostic.line, 1);
+    });
+  });
+  it('lint --json reports discovery errors with ok false', async (t) => {
+    await withTempProject({ 'src/app.ts': 'export const a = 1;\n' }, async (dir) => {
+      const { stdout, result } = await runCli(['lint', '--json', 'missing'], { cwd: dir });
+      t.equal(result.code, 1);
+      const report = JSON.parse(stdout);
+      t.equal(report.ok, false);
+      t.match(report.message, /^fino lint: /, 'the discovery error message is reported');
+      t.deepEqual(report.diagnostics, []);
+      t.deepEqual(report.files, ['missing']);
+    });
+  });
+  it('lint --json reports ok true with empty diagnostics on success', async (t) => {
+    await withTempProject({ 'src/app.ts': 'export const a = 1;\n' }, async (dir) => {
+      const { stdout, result } = await runCli(['lint', '--json'], { cwd: dir });
+      t.equal(result.code, 0);
+      const report = JSON.parse(stdout);
+      t.equal(report.ok, true);
+      t.deepEqual(report.diagnostics, []);
+    });
+  });
+});

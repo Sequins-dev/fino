@@ -27,13 +27,17 @@
  */
 import { Task } from '../task.ts';
 import { runFormat } from '../internal/tooling/format.ts';
+import { toolFailureFields } from '../internal/tooling/report.ts';
 /**
  * The `fmt` command task, mounted as a subcommand by the root Fino CLI.
  *
  * On success the task returns a one-line summary string (for example
  * `fino fmt: formatted 2 files` or `fino fmt: no changes`). When `--json` is
  * requested it instead writes — and returns — a result object of the shape
- * `{ command: 'fmt', ok: true, check, files, message }`.
+ * `{ command: 'fmt', ok: true, check, files, message, diagnostics: [], changed: [] }`.
+ * On failure in `--json` mode it first writes the same shape with `ok: false`,
+ * the parse `diagnostics`, and the `changed` files `--check` would reformat,
+ * then throws so the CLI still exits nonzero.
  *
  * Throws after reportable failures so `internal/main.ts` preserves standard
  * CLI exit behavior: parse diagnostics in any input file, or — in `--check`
@@ -69,10 +73,29 @@ const command = new Task({
   ) {
     const files = Array.isArray(input.files) ? input.files.map(String) : [];
     const check = input.check === true;
-    const message = await runFormat({
-      files,
-      check,
-    });
+    let message: string;
+    try {
+      message = await runFormat({
+        files,
+        check,
+      });
+    } catch (error) {
+      if (ctx.writer.mode === 'json') {
+        const failure = toolFailureFields(error);
+        // Write the result before failing, so callers see the report and the
+        // CLI still exits nonzero.
+        await ctx.writer.writeJson({
+          command: 'fmt',
+          ok: false,
+          check,
+          files,
+          message: failure.message,
+          diagnostics: failure.diagnostics,
+          changed: failure.files,
+        });
+      }
+      throw error;
+    }
     if (ctx.writer.mode === 'json') {
       const result = {
         command: 'fmt',
@@ -80,6 +103,8 @@ const command = new Task({
         check,
         files,
         message,
+        diagnostics: [],
+        changed: [],
       };
       await ctx.writer.writeJson(result);
       return result;

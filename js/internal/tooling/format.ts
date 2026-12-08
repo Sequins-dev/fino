@@ -34,7 +34,7 @@
  */
 import { format as formatSource } from '../../format/typescript.ts';
 import { discoverSourceFiles, readSourceFile, writeSourceFile } from './files.ts';
-import { displayPath, formatDiagnostics, type ToolDiagnostic } from './report.ts';
+import { displayPath, formatDiagnostics, ToolFailure, type ToolDiagnostic } from './report.ts';
 /**
  * Inputs that control a single `runFormat` invocation.
  *
@@ -131,12 +131,17 @@ export async function runFormat(options: RunFormatOptions): Promise<string> {
   }
   if (diagnostics.length > 0) {
     console.error(formatDiagnostics(diagnostics));
-    throw new Error(`fino fmt: ${diagnostics.length} error${diagnostics.length === 1 ? '' : 's'}`);
+    throw new ToolFailure(
+      `fino fmt: ${diagnostics.length} error${diagnostics.length === 1 ? '' : 's'}`,
+      diagnostics,
+    );
   }
   if (options.check && changed.length > 0) {
     console.error(changed.map((file) => `${displayPath(file)} would reformat`).join('\n'));
-    throw new Error(
+    throw new ToolFailure(
       `fino fmt: ${changed.length} file${changed.length === 1 ? '' : 's'} would reformat`,
+      [],
+      changed,
     );
   }
   if (options.check)

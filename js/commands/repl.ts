@@ -47,8 +47,10 @@ import { Realm } from '../realm/index.ts';
 import { stdin, stdout } from '../process.ts';
 import { stdinIsTTY, stdoutIsTTY } from '../tty.ts';
 import { enterRawMode } from '../internal/tty/bindings.ts';
-import { TextEncoder as _TextEncoder } from '../globals/encoding.ts';
+import { stringWidth } from '../internal/tty/width.ts';
+import { TextDecoder as _TextDecoder, TextEncoder as _TextEncoder } from '../globals/encoding.ts';
 const enc = new _TextEncoder();
+const utf8 = new _TextDecoder();
 async function print(text: string): Promise<void> {
   await stdout().write(enc.encode(text));
   await stdout().flush();
@@ -89,15 +91,73 @@ type ReplKey =
   | { type: 'home' }
   | { type: 'end' }
   | { type: 'unknown' };
-function decodeReplKey(
-  first: number,
-  readByte: () => Promise<number | null>,
-): Promise<ReplKey> | ReplKey {
+/**
+ * Byte input with one byte of pushback.
+ *
+ * Terminal reads can split a UTF-8 sequence or escape sequence anywhere, so
+ * keys are decoded by pulling bytes one at a time. Pushback lets the UTF-8
+ * decoder return a byte that ended a malformed sequence (for example Enter
+ * after a truncated lead byte) so it is still interpreted as its own key.
+ *
+ * @internal
+ */
+class ReplByteSource {
+  #pending: number | null = null;
+  readonly #readByte: () => Promise<number | null>;
+  constructor(readByte: () => Promise<number | null>) {
+    this.#readByte = readByte;
+  }
+  read(): Promise<number | null> {
+    if (this.#pending === null) return this.#readByte();
+    const byte = this.#pending;
+    this.#pending = null;
+    return Promise.resolve(byte);
+  }
+  unread(byte: number): void {
+    this.#pending = byte;
+  }
+}
+/** Total bytes in the UTF-8 sequence a lead byte starts, or 0 if invalid. */
+function utf8SequenceLength(lead: number): number {
+  if (lead >= 0xc2 && lead <= 0xdf) return 2;
+  if (lead >= 0xe0 && lead <= 0xef) return 3;
+  if (lead >= 0xf0 && lead <= 0xf4) return 4;
+  return 0;
+}
+/**
+ * Decode one UTF-8 character whose lead byte has already been read.
+ *
+ * Continuation bytes are awaited across reads. A malformed or truncated
+ * sequence yields U+FFFD and pushes back the offending byte, matching
+ * TextDecoder's replacement behavior without swallowing a following key.
+ */
+async function decodeUtf8Char(lead: number, source: ReplByteSource): Promise<string> {
+  const length = utf8SequenceLength(lead);
+  if (length === 0) return '\uFFFD';
+  const bytes = new Uint8Array(length);
+  bytes[0] = lead;
+  for (let i = 1; i < length; i++) {
+    const next = await source.read();
+    if (next === null) return '\uFFFD';
+    if ((next & 0xc0) !== 0x80) {
+      source.unread(next);
+      return '\uFFFD';
+    }
+    bytes[i] = next;
+  }
+  // TextDecoder rejects overlong forms and surrogate code points.
+  return utf8.decode(bytes);
+}
+function decodeReplKey(first: number, source: ReplByteSource): Promise<ReplKey> | ReplKey {
   if (first === 10 || first === 13) return { type: 'enter' };
   if (first === 3) return { type: 'ctrl-c' };
   if (first === 4) return { type: 'ctrl-d' };
   if (first === 127 || first === 8) return { type: 'backspace' };
-  if (first !== 27) return { type: 'text', value: String.fromCharCode(first) };
+  if (first < 0x80 && first !== 27) return { type: 'text', value: String.fromCharCode(first) };
+  if (first >= 0x80) {
+    return decodeUtf8Char(first, source).then((value): ReplKey => ({ type: 'text', value }));
+  }
+  const readByte = () => source.read();
   return (async () => {
     const second = await readByte();
     if (second === null) return { type: 'unknown' };
@@ -124,6 +184,20 @@ function decodeReplKey(
         return { type: 'unknown' };
     }
   })();
+}
+/** Index of the code point before `index`, keeping surrogate pairs whole. */
+function previousBoundary(line: string, index: number): number {
+  if (index <= 0) return 0;
+  const low = line.charCodeAt(index - 1);
+  const high = index >= 2 ? line.charCodeAt(index - 2) : 0;
+  const pair = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
+  return index - (pair ? 2 : 1);
+}
+/** Index of the code point after `index`, keeping surrogate pairs whole. */
+function nextBoundary(line: string, index: number): number {
+  if (index >= line.length) return line.length;
+  const code = line.codePointAt(index) ?? 0;
+  return index + (code > 0xffff ? 2 : 1);
 }
 // Simple bracket/quote balance heuristic for multi-line continuation.
 // Returns true if the input looks complete (safe to send), false if more input expected.
@@ -262,9 +336,11 @@ async function runReplCommand(): Promise<void> {
   }
   async function redrawInput(promptText: string, line: string, cursor: number): Promise<void> {
     if (!rawInput) return;
-    const right = Array.from(line.slice(cursor)).length;
+    // Wide characters (CJK, emoji) occupy two terminal cells.
+    const right = stringWidth(line.slice(cursor));
     await terminalPrint('\r' + promptText + line + '\x1B[K' + (right > 0 ? `\x1B[${right}D` : ''));
   }
+  const input = new ReplByteSource(() => stdin().readByte());
   async function readLine(promptText: string): Promise<string | null> {
     await terminalPrompt(promptText);
     let line = '';
@@ -272,9 +348,9 @@ async function runReplCommand(): Promise<void> {
     let historyIndex: number | null = null;
     let draft = '';
     while (true) {
-      const b = await stdin().readByte();
+      const b = await input.read();
       if (b === null) return null;
-      const key = await decodeReplKey(b, () => stdin().readByte());
+      const key = await decodeReplKey(b, input);
       if (key.type === 'enter') {
         if (rawInput) await terminalPrint('\n');
         break;
@@ -282,12 +358,12 @@ async function runReplCommand(): Promise<void> {
       if (key.type === 'ctrl-c') return null;
       if (key.type === 'ctrl-d' && line.length === 0) return null;
       if (key.type === 'left') {
-        cursor = Math.max(0, cursor - 1);
+        cursor = previousBoundary(line, cursor);
         await redrawInput(promptText, line, cursor);
         continue;
       }
       if (key.type === 'right') {
-        cursor = Math.min(line.length, cursor + 1);
+        cursor = nextBoundary(line, cursor);
         await redrawInput(promptText, line, cursor);
         continue;
       }
@@ -331,15 +407,16 @@ async function runReplCommand(): Promise<void> {
       }
       if (key.type === 'backspace') {
         if (cursor > 0) {
-          line = line.slice(0, cursor - 1) + line.slice(cursor);
-          cursor--;
+          const start = previousBoundary(line, cursor);
+          line = line.slice(0, start) + line.slice(cursor);
+          cursor = start;
           await redrawInput(promptText, line, cursor);
         }
         continue;
       }
       if (key.type === 'delete') {
         if (cursor < line.length) {
-          line = line.slice(0, cursor) + line.slice(cursor + 1);
+          line = line.slice(0, cursor) + line.slice(nextBoundary(line, cursor));
           await redrawInput(promptText, line, cursor);
         }
         continue;
