@@ -138,7 +138,7 @@ export interface FieldHeader {
  * const h = r.readMapBegin();
  * const out = new Map<string, number>();
  * for (let i = 0; i < h.size; i++) {
- *   const k = r.readUtf8(); // h.keyType === TType.STRING
+ *   const k = r.readString(); // h.keyType === TType.STRING
  *   const v = r.readI32();     // h.valueType === TType.I32
  *   out.set(k, v);
  * }
@@ -298,6 +298,8 @@ export interface Protocol {
   readString(): string;
   /** Reads an opaque binary blob. */
   readBinary(): Uint8Array;
+  /** Advances past a STRING/binary value without decoding or copying it. */
+  skipString(): void;
   /** Finished output bytes (writer mode only). */
   bytes(): Uint8Array;
   /** Reader cursor position in bytes (reader mode); how much has been consumed. */

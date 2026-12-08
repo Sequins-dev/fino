@@ -1906,7 +1906,7 @@ describe('QUIC simulator conformance', () => {
           sessionStore,
           earlyData: {
             replaySafe: true,
-            maxBytes: 4096,
+            maxBytes: 32,
           },
           datagrams: { enabled: true },
         },
@@ -1926,6 +1926,13 @@ describe('QUIC simulator conformance', () => {
           /peer did not negotiate QUIC DATAGRAM support/,
           '0-RTT DATAGRAM rejects from remembered peer parameters without DATAGRAM support',
         );
+        for (let i = 0; i < 3; i++) {
+          await t.rejects(() => early.sendDatagram(new Uint8Array(24)), /peer did not negotiate/);
+        }
+        // Rejected DATAGRAMs must not consume the 32-byte 0-RTT budget.
+        const stream = await early.openBidirectionalStream();
+        await stream.writer.write(new Uint8Array(32));
+        t.ok(true, 'the full 0-RTT budget is still available after rejected DATAGRAMs');
         await pipe.pumpUntil(accepted);
       } finally {
         await earlyClient.close();

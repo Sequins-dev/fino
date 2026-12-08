@@ -875,6 +875,39 @@ describe('H2 server — h2c Upgrade (RFC 7540 §3.2)', () => {
     t.equal(stream1Status, 200, 'stream 1 response status 200');
     t.equal(stream1Body, 'upgraded:/', 'stream 1 response body correct');
   });
+  it('rejects an h2c upgrade with a malformed HTTP2-Settings header with 400', async (t) => {
+    if (!h2Available) return;
+    let handled = 0;
+    // Cast like the other handlers here: the ambient and runtime Response types differ.
+    const server = serveHttp({ port: 0, allowH2cUpgrade: true }, (async () => {
+      handled++;
+      return new Response('nope');
+    }) as any);
+    const port = server.port;
+    const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port });
+    const [reader, writer] = sock.split();
+    await writer.write(
+      _enc.encode(
+        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade, HTTP2-Settings\r\n` +
+          `Upgrade: h2c\r\nHTTP2-Settings: !!not*base64!!\r\n\r\n`,
+      ),
+    );
+    await writer.flush();
+    const resp = await readHeaders(reader);
+    t.ok(resp.startsWith('HTTP/1.1 400'), `malformed settings rejected: ${resp.split('\r\n')[0]}`);
+    t.equal(handled, 0, 'handler never ran for the rejected upgrade');
+    await writer.close();
+    // The server keeps serving other connections after the rejection.
+    const sock2 = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port });
+    const [reader2, writer2] = sock2.split();
+    await writer2.write(
+      _enc.encode(`GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`),
+    );
+    await writer2.flush();
+    t.ok((await readHeaders(reader2)).startsWith('HTTP/1.1 200'), 'server still serves');
+    await writer2.close();
+    await server.close();
+  });
   it('normal h1 requests still work when allowH2cUpgrade is true but client does not upgrade', async (t) => {
     if (!h2Available) return;
     const server = serveHttp(

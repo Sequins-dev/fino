@@ -59,7 +59,6 @@
  */
 import { Event, EventTarget } from '../../../globals/eventtarget.ts';
 import { decodeBase64, decodeHex, encodeHex } from 'fino:bytes';
-import { ByteReader, quicVarintLength } from 'fino:bytes/cursor';
 import { encodeUtf8 } from '../../encoding.ts';
 import {
   BytesReader,
@@ -2469,15 +2468,30 @@ export function normalizeDatagrams(
     maxSendAttempts,
   };
 }
-export { quicVarintLength };
+/**
+ * Bytes a QUIC varint of `value` occupies: 1, 2, 4, or 8.
+ *
+ * Unlike `fino:bytes/cursor`'s validating `quicVarintLength`, this never
+ * throws: it sizes peer-supplied transport parameters converted with
+ * `Number()`, which may round up past 2^62 - 1, so anything at or above
+ * 2^30 is simply the eight-byte form.
+ */
+export function quicVarintLength(value: number): 1 | 2 | 4 | 8 {
+  if (value < 0x40) return 1;
+  if (value < 0x4000) return 2;
+  if (value < 0x40000000) return 4;
+  return 8;
+}
 export function maxDatagramPayload(maxFrameSize: number): number {
-  if (maxFrameSize < 2) return 0;
-  let payload = maxFrameSize - 2;
-  const overhead = 1 + quicVarintLength(payload);
-  if (overhead + payload > maxFrameSize) {
-    payload = maxFrameSize - 1 - quicVarintLength(maxFrameSize - 3);
+  // A DATAGRAM frame is one type byte, a varint length, then the payload
+  // (RFC 9221 §4). Take the first length width whose payload still fits it.
+  if (!(maxFrameSize >= 2)) return 0;
+  for (const width of [1, 2, 4, 8] as const) {
+    const payload = maxFrameSize - 1 - width;
+    if (payload < 0) return 0;
+    if (quicVarintLength(payload) <= width) return payload;
   }
-  return Math.max(0, payload);
+  return 0;
 }
 export function normalizePreferredAddress(
   input: QuicPreferredAddressOptions | undefined,
@@ -3298,14 +3312,17 @@ export function readPacketVarint(
   value: number;
   offset: number;
 } | null {
-  if (offset >= packet.byteLength) return null;
-  try {
-    const reader = new ByteReader(packet, offset);
-    const value = reader.readQuicVarint();
-    return { value, offset: reader.position };
-  } catch {
-    return null;
-  }
+  // Inline decode: this runs per Initial packet, so avoid a reader/DataView.
+  if (!(offset >= 0) || offset >= packet.byteLength) return null;
+  const first = packet[offset]!;
+  const length = 1 << (first >>> 6);
+  const end = offset + length;
+  if (end > packet.byteLength) return null;
+  let value = first & 0x3f;
+  for (let i = offset + 1; i < end; i++) value = value * 256 + packet[i]!;
+  // Eight-byte values above 2^53 - 1 cannot be represented exactly.
+  if (!Number.isSafeInteger(value)) return null;
+  return { value, offset: end };
 }
 export function parseInitialTokenHeader(packet: Uint8Array): {
   version: number;

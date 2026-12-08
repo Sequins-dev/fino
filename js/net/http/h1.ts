@@ -101,6 +101,15 @@ const EMPTY_BYTES = new Uint8Array(0);
 // ---------------------------------------------------------------------------
 // h2c Upgrade helpers
 // ---------------------------------------------------------------------------
+function _decodeH2cSettings(req: Request): Uint8Array | null {
+  const header = req.headers.get('http2-settings');
+  if (header === null) return null;
+  try {
+    return decodeBase64Url(header.trim());
+  } catch {
+    return null;
+  }
+}
 function _isH2cUpgrade(req: Request): boolean {
   if ((req.headers.get('upgrade') ?? '').toLowerCase() !== 'h2c') return false;
   const scanner = new Scanner(req.headers.get('connection') ?? '', {
@@ -575,7 +584,17 @@ export class H1ServerDriver implements ServerDriver {
             const seq = nextSeq++;
             stopAfterSeq = seq;
             parserDone = true;
-            const settingsPayload = decodeBase64Url(req.headers.get('http2-settings') ?? '');
+            const settingsPayload = _decodeH2cSettings(req);
+            if (settingsPayload === null) {
+              // RFC 7540 §3.2.1: never upgrade without one valid HTTP2-Settings.
+              pending.set(seq, {
+                kind: 'response',
+                prepared: await makeCloseResponse(400, 'Bad Request', req.version),
+                closeAfter: true,
+              });
+              notify();
+              break;
+            }
             pending.set(seq, {
               kind: 'upgrade',
               conn: new _H2cUpgradeTakeover(

@@ -575,6 +575,15 @@ function _requiredHash(
   if (value === undefined) throw _webCryptoError('DataError', `${name} is required`);
   return value;
 }
+// RFC 7518 fields are unpadded base64url; WebCrypto reports bad encodings as
+// DataError rather than leaking the decoder's SyntaxError.
+function _jwkBytes(value: string, field: string): Uint8Array {
+  try {
+    return decodeBase64Url(value);
+  } catch {
+    throw _webCryptoError('DataError', `importKey: JWK "${field}" is not valid base64url`);
+  }
+}
 function _toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
@@ -1477,14 +1486,14 @@ const subtle: SubtleCrypto = {
           throw _webCryptoError('DataError', 'importKey: OKP JWK crv must be "Ed25519"');
         if (typeof jwk.x !== 'string')
           throw _webCryptoError('DataError', 'importKey: Ed25519 JWK requires "x" field');
-        const x = decodeBase64Url(jwk.x);
+        const x = _jwkBytes(jwk.x, 'x');
         if (x.byteLength !== 32)
           throw _webCryptoError('DataError', 'importKey: Ed25519 JWK x must be 32 bytes');
         let pkey: object;
         try {
           pkey =
             typeof jwk.d === 'string'
-              ? openssl.evpPkeyImportRawPrivateEd25519(decodeBase64Url(jwk.d))
+              ? openssl.evpPkeyImportRawPrivateEd25519(_jwkBytes(jwk.d, 'd'))
               : openssl.evpPkeyImportRawPublicEd25519(x);
         } catch (err) {
           throw _webCryptoError(
@@ -1509,9 +1518,9 @@ const subtle: SubtleCrypto = {
           ).namedCurve ??
           'P-256';
         const coordSize = openssl.ecdsaCoordSize(crv);
-        const x = decodeBase64Url(jwk.x);
-        const y = decodeBase64Url(jwk.y);
-        const d = jwk.d !== undefined ? decodeBase64Url(jwk.d) : undefined;
+        const x = _jwkBytes(jwk.x, 'x');
+        const y = _jwkBytes(jwk.y, 'y');
+        const d = jwk.d !== undefined ? _jwkBytes(jwk.d, 'd') : undefined;
         // Pad coordinates to coordSize if shorter (e.g. leading zeros stripped in JWK).
         const padTo = (arr: Uint8Array): Uint8Array => {
           if (arr.length === coordSize) return arr;
@@ -1553,16 +1562,16 @@ const subtle: SubtleCrypto = {
         }
         const isPrivate = typeof jwk.d === 'string';
         const components: Parameters<typeof openssl.rsaImportComponents>[0] = {
-          n: decodeBase64Url(jwk.n),
-          e: decodeBase64Url(jwk.e),
+          n: _jwkBytes(jwk.n, 'n'),
+          e: _jwkBytes(jwk.e, 'e'),
         };
         if (isPrivate) {
-          components.d = decodeBase64Url(jwk.d!);
-          if (jwk.p) components.p = decodeBase64Url(jwk.p);
-          if (jwk.q) components.q = decodeBase64Url(jwk.q);
-          if (jwk.dp) components.dp = decodeBase64Url(jwk.dp);
-          if (jwk.dq) components.dq = decodeBase64Url(jwk.dq);
-          if (jwk.qi) components.qi = decodeBase64Url(jwk.qi);
+          components.d = _jwkBytes(jwk.d!, 'd');
+          if (jwk.p) components.p = _jwkBytes(jwk.p, 'p');
+          if (jwk.q) components.q = _jwkBytes(jwk.q, 'q');
+          if (jwk.dp) components.dp = _jwkBytes(jwk.dp, 'dp');
+          if (jwk.dq) components.dq = _jwkBytes(jwk.dq, 'dq');
+          if (jwk.qi) components.qi = _jwkBytes(jwk.qi, 'qi');
         }
         let pkey: object;
         try {
@@ -1605,7 +1614,7 @@ const subtle: SubtleCrypto = {
         );
       if (typeof jwk.k !== 'string')
         throw _webCryptoError('DataError', 'importKey: JWK missing "k" field');
-      const bytes = decodeBase64Url(jwk.k);
+      const bytes = _jwkBytes(jwk.k, 'k');
       const expectedAlg = _symmetricJwkAlg(alg.name, bytes.byteLength, alg.hash);
       if (jwk.alg !== undefined && jwk.alg !== expectedAlg) {
         throw _webCryptoError(

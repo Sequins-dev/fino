@@ -669,6 +669,23 @@ export class JSONProtocol implements Protocol {
       this.#fail('binary value is not valid base64');
     }
   }
+  /** Skips a JSON string literal without building the decoded value. */
+  skipString(): void {
+    this.#ctxRead();
+    this.#expect('"');
+    const input = this.#in;
+    let ip = this.#ip;
+    while (ip < input.length) {
+      const c = input.charCodeAt(ip++);
+      if (c === 0x22) {
+        this.#ip = ip;
+        return;
+      }
+      if (c === 0x5c) ip += input.charCodeAt(ip) === 0x75 ? 5 : 1;
+    }
+    this.#ip = input.length;
+    this.#fail('unterminated JSON string');
+  }
   /** @internal — used by the reader contexts to consume a separator char. */
   _consumeSeparator(sep: string): void {
     this.#skipWs();

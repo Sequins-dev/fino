@@ -144,11 +144,13 @@ describe('fino:bytes/cursor fixed width', () => {
     t.equal(r.readUint32(), 1000);
     t.equal(r.readUint16(true), 0xabcd);
     t.equal(r.readUint8(), 9);
-    t.throws(() => w.setUint32(w.length - 2, 1), RangeError);
-    t.throws(() => w.setUint8(-1, 1), RangeError);
+    t.throws(() => w.setUint32(w.length - 2, 1), ByteCursorError);
+    t.throws(() => w.setUint16(w.length - 1, 1), ByteCursorError);
+    t.throws(() => w.setUint8(-1, 1), ByteCursorError);
+    t.throws(() => w.setUint8(0.5, 1), ByteCursorError);
     w.reset();
     t.equal(w.length, 0);
-    t.throws(() => new ByteWriter(-1), RangeError);
+    t.throws(() => new ByteWriter(-1), ByteCursorError);
   });
 });
 
@@ -170,11 +172,13 @@ describe('fino:bytes/cursor windows and errors', () => {
     r.seek(2);
     r.skip(1);
     t.equal(r.readUint8(), 2);
-    t.throws(() => r.seek(5), RangeError);
+    t.throws(() => r.seek(5), ByteCursorError);
+    t.throws(() => r.seek(1.5), ByteCursorError);
     t.throws(() => r.skip(1), ByteCursorError);
     t.throws(() => r.readBytes(-1), ByteCursorError);
-    t.throws(() => new ByteReader(new Uint8Array(2), 1, 3), RangeError);
-    t.throws(() => new ByteReader(new Uint8Array(2), 2, 1), RangeError);
+    t.throws(() => new ByteReader(new Uint8Array(2), 1, 3), ByteCursorError);
+    t.throws(() => new ByteReader(new Uint8Array(2), 2, 1), ByteCursorError);
+    t.throws(() => new ByteReader(new Uint8Array(2), 0.5), ByteCursorError);
     t.throws(() => new ByteReader([1] as never), TypeError);
   });
 
@@ -190,6 +194,12 @@ describe('fino:bytes/cursor windows and errors', () => {
       () => r.readVarUint(),
       (e) => e instanceof CodecError && /truncated varint/.test(String(e)),
     );
+    // Every reader failure, not just reads, goes through the hook.
+    t.throws(() => r.seek(9), CodecError);
+    t.throws(() => new CodecReader(new Uint8Array(1), 0, 2), CodecError);
+    const bits = new BitReader(r);
+    t.throws(() => bits.read(3.5), CodecError);
+    t.throws(() => bits.readBig(65), CodecError);
   });
 });
 
@@ -407,9 +417,25 @@ describe('fino:bytes/cursor bit packing', () => {
     t.equal(r.read(2), 3);
     r.align();
     t.equal(bytes.readUint8(), 0xaa);
-    t.throws(() => r.read(33), RangeError);
-    t.throws(() => r.readBig(65), RangeError);
-    t.throws(() => bits.write(1, -1), RangeError);
-    t.throws(() => bits.writeBig(1n, 1.5), RangeError);
+    t.throws(() => r.read(33), ByteCursorError);
+    t.throws(() => r.readBig(65), ByteCursorError);
+    t.throws(() => bits.write(1, -1), ByteCursorError);
+    t.throws(() => bits.writeBig(1n, 1.5), ByteCursorError);
+  });
+
+  it('rejects fractional and NaN widths without consuming input', (t) => {
+    const bytes = new ByteReader(new Uint8Array([0xff, 0xff]));
+    const r = new BitReader(bytes);
+    t.throws(() => r.read(3.5), ByteCursorError);
+    t.throws(() => r.read(NaN), ByteCursorError);
+    t.throws(() => r.readBig(40.5), ByteCursorError);
+    t.equal(bytes.position, 0, 'no byte was pulled by a rejected width');
+    t.equal(r.read(3), 7);
+    const w = new ByteWriter();
+    const bits = new BitWriter(w);
+    t.throws(() => bits.write(1, 2.5), ByteCursorError);
+    t.throws(() => bits.write(1, NaN), ByteCursorError);
+    bits.flush();
+    t.equal(w.length, 0, 'nothing was written for a rejected width');
   });
 });

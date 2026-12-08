@@ -95,6 +95,10 @@ export class ByteCursorError extends RangeError {
 
 const TWO_POW_32 = 0x100000000;
 
+// Lets BitReader raise through a reader's error hook without exposing a
+// public failure method on ByteReader.
+const FAIL = Symbol('ByteReader.fail');
+
 /**
  * Bounds-checked forward cursor over a window of a `Uint8Array`.
  *
@@ -120,7 +124,9 @@ export class ByteReader {
 
   /**
    * Read `bytes` from `start` (default `0`) up to but excluding `end`
-   * (default `bytes.byteLength`). An invalid window throws `RangeError`.
+   * (default `bytes.byteLength`). An invalid window throws through the
+   * `error` hook (`ByteCursorError` by default); overrides run before the
+   * subclass's own fields are initialized, so they must not rely on them.
    */
   constructor(bytes: Uint8Array, start = 0, end = bytes.byteLength) {
     if (!(bytes instanceof Uint8Array))
@@ -132,7 +138,10 @@ export class ByteReader {
       end < start ||
       end > bytes.byteLength
     ) {
-      throw new RangeError('ByteReader window is outside the input');
+      throw this.error(
+        `ByteReader window [${start}, ${end}) is outside the input of ${bytes.byteLength} byte(s)`,
+        Number.isInteger(start) && start >= 0 ? start : 0,
+      );
     }
     this.#bytes = bytes;
     this.#view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -151,6 +160,11 @@ export class ByteReader {
 
   #fail(message: string, offset: number): never {
     throw this.error(message, offset);
+  }
+
+  /** @internal Raise through the error hook on behalf of a BitReader. */
+  [FAIL](message: string): never {
+    this.#fail(message, this.#pos);
   }
 
   #need(n: number): number {
@@ -189,11 +203,11 @@ export class ByteReader {
 
   /**
    * Move the cursor to absolute `position`, which must lie within the
-   * reader's window. Throws `RangeError` otherwise.
+   * reader's window. Throws through the `error` hook otherwise.
    */
   seek(position: number): void {
     if (!Number.isInteger(position) || position < 0 || position > this.#end) {
-      throw new RangeError(`ByteReader cannot seek to ${position}`);
+      this.#fail(`cannot seek to ${position}`, this.#pos);
     }
     this.#pos = position;
   }
@@ -504,7 +518,7 @@ export class ByteWriter {
    */
   constructor(initialCapacity = 256) {
     if (!Number.isSafeInteger(initialCapacity) || initialCapacity < 0) {
-      throw new RangeError('ByteWriter capacity must be a non-negative safe integer');
+      writerFail(`ByteWriter capacity ${initialCapacity} must be a non-negative safe integer`, 0);
     }
     this.#buf = new Uint8Array(Math.max(16, initialCapacity));
     this.#view = new DataView(this.#buf.buffer);
@@ -535,7 +549,7 @@ export class ByteWriter {
 
   #patch(offset: number, n: number): void {
     if (!Number.isInteger(offset) || offset < 0 || offset + n > this.#len) {
-      throw new RangeError(`ByteWriter cannot patch ${n} byte(s) at ${offset}`);
+      writerFail(`cannot patch ${n} byte(s) at ${offset}`, this.#len);
     }
   }
 
@@ -809,10 +823,12 @@ export function quicVarintLength(value: number | bigint): 1 | 2 | 4 | 8 {
   return 8;
 }
 
-function checkWidth(width: number, max: number): void {
-  if (!Number.isInteger(width) || width < 0 || width > max) {
-    throw new RangeError(`bit width must be an integer from 0 to ${max}`);
-  }
+function validWidth(width: number, max: number): boolean {
+  return Number.isInteger(width) && width >= 0 && width <= max;
+}
+
+function widthMessage(width: number, max: number): string {
+  return `bit width ${width} must be an integer from 0 to ${max}`;
 }
 
 /**
@@ -836,7 +852,7 @@ export class BitReader {
 
   /** Read an unsigned value of `width` bits (0–32). */
   read(width: number): number {
-    if (width > 32 || width < 0) checkWidth(width, 32);
+    if (!validWidth(width, 32)) this.#reader[FAIL](widthMessage(width, 32));
     let value = 0;
     let got = 0;
     let current = this.#current;
@@ -859,7 +875,7 @@ export class BitReader {
 
   /** Read an unsigned value of `width` bits (0–64) as a `bigint`. */
   readBig(width: number): bigint {
-    checkWidth(width, 64);
+    if (!validWidth(width, 64)) this.#reader[FAIL](widthMessage(width, 64));
     if (width <= 32) return BigInt(this.read(width));
     const low = this.read(32);
     return (BigInt(this.read(width - 32)) << 32n) | BigInt(low);
@@ -889,7 +905,7 @@ export class BitWriter {
 
   /** Append the low `width` bits (0–32) of `value`. */
   write(value: number, width: number): void {
-    if (width > 32 || width < 0) checkWidth(width, 32);
+    if (!validWidth(width, 32)) writerFail(widthMessage(width, 32), this.#writer.length);
     let current = this.#current;
     let bits = this.#bits;
     let remaining = width;
@@ -912,7 +928,7 @@ export class BitWriter {
 
   /** Append the low `width` bits (0–64) of a `bigint`. */
   writeBig(value: bigint, width: number): void {
-    checkWidth(width, 64);
+    if (!validWidth(width, 64)) writerFail(widthMessage(width, 64), this.#writer.length);
     if (width <= 32) {
       this.write(Number(BigInt.asUintN(32, value)), width);
       return;

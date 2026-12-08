@@ -7,6 +7,7 @@ import {
   cidKey,
   decodeBase64Datagram,
   decodeHexDatagram,
+  maxDatagramPayload,
   quicVarintLength,
   readPacketVarint,
 } from 'internal:net/quic/core';
@@ -23,6 +24,11 @@ describe('QUIC packet byte helpers', () => {
     t.deepEqual(readPacketVarint(eight, 0), { value: 256, offset: 8 }, 'eight-byte form');
     const huge = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
     t.equal(readPacketVarint(huge, 0), null, 'unsafe eight-byte values are rejected');
+    const maxSafe = new Uint8Array([0xc0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    t.deepEqual(readPacketVarint(maxSafe, 0), { value: Number.MAX_SAFE_INTEGER, offset: 8 });
+    const pastSafe = new Uint8Array([0xc0, 0x20, 0, 0, 0, 0, 0, 0]);
+    t.equal(readPacketVarint(pastSafe, 0), null, '2^53 is rejected');
+    t.equal(readPacketVarint(packet, -1), null, 'negative offset');
   });
 
   it('sizes varints at each boundary', (t) => {
@@ -30,7 +36,21 @@ describe('QUIC packet byte helpers', () => {
       [0, 63, 64, 16383, 16384, 2 ** 30 - 1, 2 ** 30].map(quicVarintLength),
       [1, 1, 2, 2, 4, 4, 8],
     );
-    t.throws(() => quicVarintLength(2n ** 62n), RangeError);
+    t.equal(quicVarintLength(Number(2n ** 62n - 1n)), 8, 'rounded peer values do not throw');
+  });
+
+  it('sizes DATAGRAM payloads for peer limits up to the varint ceiling', (t) => {
+    t.equal(maxDatagramPayload(0), 0);
+    t.equal(maxDatagramPayload(1), 0);
+    t.equal(maxDatagramPayload(2), 0);
+    t.equal(maxDatagramPayload(65), 63, 'one-byte length prefix');
+    t.equal(maxDatagramPayload(66), 63, 'prefix grows to two bytes');
+    t.equal(maxDatagramPayload(1200), 1197);
+    // A legal max_datagram_frame_size of 2^62 - 1 rounds up to 2^62 as a number.
+    for (const raw of [2n ** 62n - 1n, 2n ** 62n - 300n, 2n ** 62n - 512n]) {
+      const limit = maxDatagramPayload(Number(raw));
+      t.ok(Number.isFinite(limit) && limit > 2 ** 61, `peer limit ${raw} yields a payload size`);
+    }
   });
 
   it('keys connection ids by lowercase hex', (t) => {

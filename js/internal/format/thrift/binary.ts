@@ -358,6 +358,10 @@ export class BinaryProtocol extends ProtocolBase implements Protocol {
     const size = this.reader.readInt32();
     return this.reader.readBytes(size).slice();
   }
+  /** Skips an i32-length-prefixed string without decoding it. */
+  skipString(): void {
+    this.reader.skip(this.reader.readInt32());
+  }
   #readStringValue(): string {
     const size = this.reader.readInt32();
     return this.reader.readUtf8(size);

@@ -39,7 +39,7 @@
  *
  * @internal
  */
-import { BitReader, BitWriter, ByteReader, ByteWriter } from 'fino:bytes/cursor';
+import { BitReader, BitWriter, type ByteReader, ByteWriter } from 'fino:bytes/cursor';
 /**
  * Minimum bit width needed to represent every value in `0..maxValue`.
  *

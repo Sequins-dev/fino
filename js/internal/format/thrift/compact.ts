@@ -439,6 +439,10 @@ export class CompactProtocol extends ProtocolBase implements Protocol {
     const size = this.reader.readVarUint32();
     return this.reader.readBytes(size).slice();
   }
+  /** Skips a varint-length-prefixed string without decoding it. */
+  skipString(): void {
+    this.reader.skip(this.reader.readVarUint32());
+  }
   #readStringValue(): string {
     const size = this.reader.readVarUint32();
     return this.reader.readUtf8(size);

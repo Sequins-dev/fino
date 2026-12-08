@@ -197,7 +197,8 @@ function decodeUtf16(
  *
  * Each character of the input is treated as one byte, so the input must be a
  * "binary string" whose character codes are all in [0, 255]. Throws a
- * TypeError if any character code is greater than 255 — encode real text to
+ * `DOMException` named `InvalidCharacterError` if any character code is
+ * greater than 255 — encode real text to
  * UTF-8 bytes with `TextEncoder` first if it may contain non-Latin-1
  * characters. The output is standard base64 with `=` padding.
  *
@@ -213,8 +214,9 @@ export function btoa(data: string): string {
   const str = String(data);
   for (let i = 0; i < str.length; i++) {
     if (str.charCodeAt(i) > 255) {
-      throw new TypeError(
+      throw new DOMException(
         'btoa: The string to be encoded contains characters outside of the Latin1 range.',
+        'InvalidCharacterError',
       );
     }
   }
@@ -227,8 +229,8 @@ export function btoa(data: string): string {
  *
  * Each character of the result holds one decoded byte. ASCII whitespace
  * (space, tab, LF, CR, FF) in the input is ignored, and missing `=` padding
- * is accepted for valid 2- and 3-character remainders. Throws a TypeError on
- * any other malformed input: characters outside the base64 alphabet,
+ * is accepted for valid 2- and 3-character remainders. Throws a
+ * `DOMException` named `InvalidCharacterError` on any other malformed input: characters outside the base64 alphabet,
  * misplaced padding, or a whitespace-stripped length of `% 4 == 1` (which no
  * padding can make valid).
  *
@@ -248,7 +250,10 @@ export function atob(encodedData: string): string {
   try {
     bytes = Uint8Array.fromBase64(String(encodedData));
   } catch {
-    throw new TypeError('atob: The string to be decoded is not correctly encoded.');
+    throw new DOMException(
+      'atob: The string to be decoded is not correctly encoded.',
+      'InvalidCharacterError',
+    );
   }
   let out = '';
   for (let i = 0; i < bytes.length; i += 0x8000) {

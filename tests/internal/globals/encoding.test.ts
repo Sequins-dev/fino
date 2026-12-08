@@ -292,6 +292,18 @@ describe('atob', () => {
     // 'AA=A' is invalid: = at position 2 must be paired with = at position 3
     t.throws(() => atob('AA=A'), undefined, '"AA=A" is invalid padding');
     t.throws(() => atob('A=AA'), undefined, '"A=AA" is invalid padding');
+    // HTML spec: invalid input is a DOMException named InvalidCharacterError.
+    const isInvalidChar = (e: unknown) =>
+      e instanceof DOMException && e.name === 'InvalidCharacterError' && !(e instanceof TypeError);
+    for (const bad of ['!!!!', 'a', 'abcda', 'AA=A', 'Zh=', 'Zg=a']) {
+      t.throws(
+        () => atob(bad),
+        isInvalidChar,
+        `atob(${JSON.stringify(bad)}) InvalidCharacterError`,
+      );
+    }
+    t.throws(() => btoa('€'), isInvalidChar, 'btoa non-Latin-1 InvalidCharacterError');
+    t.equal(atob(' Zm 9v\n'), 'foo', 'forgiving-base64 skips ASCII whitespace');
   });
 });
 // ---------------------------------------------------------------------------

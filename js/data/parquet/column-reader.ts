@@ -30,7 +30,9 @@
  *
  * @internal
  */
-import { ByteReader } from 'fino:bytes/cursor';
+// Decoders build thrift's reader so truncated pages raise ThriftError like
+// the rest of the Parquet metadata path.
+import { ByteReader } from 'internal:format/thrift';
 import { PType, Encoding, PageType, Compression, ParquetError } from './types.ts';
 import type { ColumnDescriptor } from './schema.ts';
 import { readPageHeader, type ColumnMetaData } from './metadata.ts';

@@ -1890,6 +1890,29 @@ describe('WebCrypto release error names', { skip }, () => {
       rejectsWithName('DataError'),
       'malformed symmetric JWK uses DataError',
     );
+    // A standard-alphabet or otherwise invalid base64url field is DataError.
+    for (const k of ['AAAAAAAAAAAAAAAAAAAAAA+/', 'AAAA AAAA!', 'A']) {
+      await t.rejects(
+        () =>
+          crypto.subtle.importKey('jwk', { kty: 'oct', k } as JsonWebKey, 'AES-GCM', true, [
+            'encrypt',
+          ]),
+        rejectsWithName('DataError'),
+        `invalid base64url k ${JSON.stringify(k)} uses DataError`,
+      );
+    }
+    await t.rejects(
+      () =>
+        crypto.subtle.importKey(
+          'jwk',
+          { kty: 'RSA', n: 'not*base64', e: 'AQAB' } as JsonWebKey,
+          { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+          true,
+          ['verify'],
+        ),
+      rejectsWithName('DataError'),
+      'invalid base64url RSA modulus uses DataError',
+    );
     await t.rejects(
       () =>
         crypto.subtle.importKey(

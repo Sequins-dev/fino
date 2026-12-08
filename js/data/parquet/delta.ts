@@ -42,7 +42,10 @@
  *
  * @internal
  */
-import { BitReader, BitWriter, ByteReader, ByteWriter } from 'fino:bytes/cursor';
+import { BitReader, BitWriter, type ByteReader, ByteWriter } from 'fino:bytes/cursor';
+// Decoders build thrift's reader so truncated pages raise ThriftError like
+// the rest of the Parquet metadata path.
+import { ByteReader as ThriftReader } from 'internal:format/thrift';
 import { PType } from './types.ts';
 const BLOCK_SIZE = 128;
 const MINIBLOCKS = 4;
@@ -81,7 +84,7 @@ function bitsFor(value: bigint): number {
  * @internal
  */
 export function decodeDeltaBinaryPacked(bytes: Uint8Array, count: number): bigint[] {
-  const r = new ByteReader(bytes);
+  const r = new ThriftReader(bytes);
   const blockSize = r.readVarUint();
   const miniblocks = r.readVarUint();
   const totalCount = r.readVarUint();
@@ -192,7 +195,7 @@ export function encodeDeltaBinaryPacked(values: (number | bigint)[]): Uint8Array
  * @internal
  */
 export function decodeDeltaLengthByteArray(bytes: Uint8Array, count: number): Uint8Array[] {
-  const r = new ByteReader(bytes);
+  const r = new ThriftReader(bytes);
   const lengths = decodeDeltaHeaderInline(r, count);
   const out: Uint8Array[] = [];
   for (let i = 0; i < count; i++) out.push(r.readBytes(Number(lengths[i]!)).slice());
@@ -274,7 +277,7 @@ function decodeDeltaHeaderInline(r: ByteReader, count: number): bigint[] {
  * @internal
  */
 export function decodeDeltaByteArray(bytes: Uint8Array, count: number): Uint8Array[] {
-  const r = new ByteReader(bytes);
+  const r = new ThriftReader(bytes);
   const prefixLengths = decodeDeltaHeaderInline(r, count);
   const suffixLengths = decodeDeltaHeaderInline(r, count);
   const out: Uint8Array[] = [];
