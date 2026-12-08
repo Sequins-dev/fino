@@ -89,7 +89,7 @@ export function createFakeDriver(options: FakeDriverOptions = {}): FakeGpuDriver
     },
   };
   let created = 0;
-  const driver = createDriver<Uint8Array, FakePipeline, number>({
+  const driver = createDriver<Uint8Array, FakePipeline, number, unknown>({
     info,
     createBuffer(byteLength) {
       log.push(`alloc ${byteLength}`);

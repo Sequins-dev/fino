@@ -289,6 +289,15 @@ Promised:
 - NaN and infinity are never silently replaced. Fast-math relaxations that
   would change either are disabled.
 
+On Vulkan, disabling them takes more than leaving them out. A driver may
+assume no float is NaN or infinite unless the module's entry point asks
+otherwise, so every kernel declares the `SignedZeroInfNanPreserve` execution
+mode (`SPV_KHR_float_controls`) for 32-bit floats, and for 16-bit floats where
+it uses them. A device that cannot honour it for 32-bit floats is refused, and
+`f16` is offered only where it can for 16-bit floats too. MoltenVK before 1.4
+reports the property but compiles with Metal's fast math regardless, so it is
+refused by version (see the research below).
+
 ### Randomness
 
 All randomness flows through an explicit, seeded `Generator`. There is no
@@ -375,9 +384,11 @@ steps would store one at a time. That rules out two things:
 - An interior value whose dtype the kernel type cannot hold exactly. The GPU
   backend keeps `f16` and `bf16` interiors in memory.
 - Floating-point contraction. Metal fuses `a * b + c` into one `fma` unless the
-  source says `#pragma METAL fp contract(off)`, which the MSL lowering now
-  emits. The Vulkan adapter needs the same guarantee from SPIR-V
-  (`NoContraction`) before it fuses.
+  source says `#pragma METAL fp contract(off)`, which the MSL lowering
+  emits. The SPIR-V lowering decorates every float add, subtract, multiply,
+  divide, remainder, and negation `NoContraction` instead; MoltenVK 1.4.2
+  contracts without it, lavapipe does not. Both lowerings drop these
+  guarantees only for a kernel cache built with `fastMath`.
 
 The GPU backend fuses unary, binary, and compare operations that share a kernel
 type. Each step is a named value computed once, so a step read twice is not
@@ -407,6 +418,32 @@ never has to handle its absence.
 
 v1 has no cost model; placement is driven by correctness. A region is never
 given to a target that cannot run every node in it.
+
+#### Capture and replay
+
+Capture and replay are defined at the driver, not the tensor layer.
+`queue.capture(commands)` checks a submission as `submit` would and returns a
+`GpuRecording` without running anything; `queue.replay(recording)` runs it
+again, ordered, faulted, and resolved exactly like a `submit` of the same
+commands. A recording binds buffers, not their contents: each replay runs over
+whatever they hold then, while each `write`'s bytes and each dispatch's
+parameters are copied at capture. It keeps its queue, buffers, and pipelines
+alive until it is closed, `usage().recordings` counts it, and replaying one
+that names a buffer or pipeline closed since throws. `dispose()` drains
+replays in flight with everything else, then closes recordings before queues.
+
+A driver whose native layer cannot record runs a replay as a fresh submission
+of the captured commands. Vulkan records one command buffer for simultaneous
+use, with a host staging buffer of its own for the writes' bytes and the reads,
+so a replay is one queue submission with nothing encoded or checked on the
+host. Because a recording's reads share that staging, a replay of one with reads
+is issued only after the previous replay's reads have been copied out, and work
+submitted behind it on the queue waits for it in turn, keeping submission order.
+
+The tensor layer does not use it yet. Replaying a realization needs the plan
+hash above plus the same buffers on every step, which means pinning the pool
+allocations a captured plan used and rebinding its external inputs. That, and
+when a captured plan is evicted, remain open.
 
 ### Memory and disposal
 
@@ -738,6 +775,19 @@ work is interleaved with it and slow when it runs alone. That is a hypothesis,
 not a finding. Quote the slow figure as pessimistic, not as the kernel's
 capability.
 
+### MoltenVK before 1.4 ignores float controls
+
+MoltenVK 1.2.5, from the 1.3.261 SDK, reports
+`shaderSignedZeroInfNanPreserveFloat32`, accepts modules that declare
+`SignedZeroInfNanPreserve`, and still computes `max(NaN, 2)` as 2: it compiles
+every shader with Metal's fast math. `MVK_CONFIG_FAST_MATH_ENABLED=0` restores
+NaN, confirming the cause. MoltenVK 1.4.2 honours the execution mode, and
+removing it from the lowering makes the same tensor conformance case fail
+there. MoltenVK's release notes add SPIR-V fast-math execution modes in 1.4.0,
+so the Vulkan adapter refuses MoltenVK (`VK_DRIVER_ID_MOLTENVK`) below that
+`driverVersion`, with the reason. A property a driver reports is a claim, and
+the conformance suite is what tests it.
+
 ### A second Vulkan implementation is required
 
 On a Mac, the SPIR-V emitter's output is only ever executed by MoltenVK. Three
@@ -872,7 +922,12 @@ engine.
    1. device lifetime, with a draining dispose, bounded waits, and the lavapipe
       CI job;
    2. pipelines compiled off the reactor thread, plus dispatch;
-   3. the driver adapter and capture/replay.
+   3. the driver adapter and capture/replay. The adapter keeps every tensor
+      buffer in device-local memory and runs each submission as one command
+      buffer, writes and reads included, staging through a few host buffers
+      pooled per queue. It needs SPIR-V 1.3, 8-bit storage, and 32-bit NaN
+      preservation. Subgroup operations and float atomics stay off (see
+      below). Capture/replay is the driver-level mechanism above.
 
 **Track D: public layers**
 

@@ -1019,6 +1019,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:gpu/cache", "internal/gpu/cache"),
     source_builtin!("internal:gpu/unified", "internal/gpu/unified"),
     source_builtin!("internal:gpu/metal", "internal/gpu/metal"),
+    source_builtin!("internal:gpu/vulkan", "internal/gpu/vulkan"),
     source_builtin!("internal:gpu/backend", "internal/gpu/backend"),
     source_builtin!("internal:spirv", "internal/spirv/index"),
     source_builtin!("internal:spirv/writer", "internal/spirv/writer"),

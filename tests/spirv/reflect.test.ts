@@ -109,6 +109,44 @@ describe('SPIR-V compute reflection', () => {
     t.equal(reflectCompute(words, 'main').pushConstantBytes, 108);
   });
 
+  it('sizes push-constant matrices from their member layout', (t) => {
+    /** A block holding a 3-column matrix of 4-float columns, at offset 0. */
+    const words = (layout: (m: SpirvModule, block: number) => void) =>
+      module({
+        decorate(m) {
+          const matrix = m.typeMatrix(m.typeVector(m.typeFloat(32), 4), 3);
+          const block = m.typeStruct([matrix]);
+          m.decorate(block, Decoration.Block);
+          m.memberDecorate(block, 0, Decoration.Offset, 0);
+          layout(m, block);
+          m.globalVariable(
+            m.typePointer(StorageClass.PushConstant, block),
+            StorageClass.PushConstant,
+          );
+        },
+      });
+    const columnMajor = words((m, block) => {
+      m.memberDecorate(block, 0, Decoration.ColMajor);
+      m.memberDecorate(block, 0, Decoration.MatrixStride, 16);
+    });
+    // Two whole 16-byte column strides, then a last column of four floats.
+    t.equal(reflectCompute(columnMajor, 'main').pushConstantBytes, 48);
+    const rowMajor = words((m, block) => {
+      m.memberDecorate(block, 0, Decoration.RowMajor);
+      m.memberDecorate(block, 0, Decoration.MatrixStride, 16);
+    });
+    // Four rows of three floats each: three whole strides, then twelve bytes.
+    t.equal(reflectCompute(rowMajor, 'main').pushConstantBytes, 60);
+    t.throws(
+      () =>
+        reflectCompute(
+          words(() => {}),
+          'main',
+        ),
+      /push-constant matrix %\d+ has no MatrixStride/,
+    );
+  });
+
   it('collects descriptors in set and binding order', (t) => {
     const words = module({
       decorate(m) {

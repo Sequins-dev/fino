@@ -28,11 +28,22 @@
  * - **Snapshots.** Bytes a `write` or a dispatch's parameters carry are
  *   copied at submission, so the caller may reuse its memory at once. A
  *   `read` resolves with a fresh copy, in command order.
- * - **Lifetimes.** Closing a buffer, pipeline, or queue stops new work using
- *   it; work already submitted keeps it alive until that work settles.
+ * - **Capture and replay.** `capture` checks a submission once and prepares
+ *   it to run again; `replay` runs it, ordered, faulted, and resolved exactly
+ *   as submitting the same commands would be, without checking or encoding
+ *   them again. That is how a step repeated every iteration reaches the
+ *   device as one prepared submission. What a recording holds is buffers,
+ *   not their contents: each replay computes over whatever they hold then.
+ *   Bytes a `write` or a dispatch's parameters carry are snapshotted at
+ *   capture and written again on each replay.
+ * - **Lifetimes.** Closing a buffer, pipeline, queue, or recording stops new
+ *   work using it; work already submitted keeps it alive until that work
+ *   settles. A recording also keeps its queue and every buffer and pipeline
+ *   it names alive until it is closed, but replaying one that names a closed
+ *   buffer or pipeline throws, since closing them refused new work.
  *   `dispose()` refuses new work, waits for every submission and compilation
- *   in flight, then releases everything the driver still holds, so nothing
- *   is freed under the device.
+ *   in flight, then releases everything the driver still holds, recordings
+ *   first, so nothing is freed under the device.
  *
  * Buffer contents are unspecified until written. A dispatch with no groups
  * along some axis does nothing.
@@ -148,6 +159,17 @@ export type GpuCommand =
       readonly byteLength: number;
     };
 
+/**
+ * A submission prepared once to run again. Obtain through
+ * {@link GpuQueue.capture}; run through that queue's {@link GpuQueue.replay}.
+ */
+export interface GpuRecording {
+  readonly closed: boolean;
+  /** Stop new replays; release it once replays in flight settle. Idempotent. */
+  close(): void;
+  [Symbol.dispose](): void;
+}
+
 /** An ordered stream of submissions. Obtain through {@link GpuDriver.createQueue}. */
 export interface GpuQueue {
   readonly closed: boolean;
@@ -157,6 +179,17 @@ export interface GpuQueue {
    * to this queue have settled, with each `read` command's bytes in order.
    */
   submit(commands: readonly GpuCommand[]): Promise<Uint8Array[]>;
+  /**
+   * Validate `commands` as `submit` does, throwing if any is invalid, and
+   * prepare them to run through {@link replay} without running them now.
+   */
+  capture(commands: readonly GpuCommand[]): GpuRecording;
+  /**
+   * Run `recording`, captured on this queue, as submitting its commands
+   * would. Throws, running nothing, if the recording is closed or from
+   * another queue, or names a buffer or pipeline that has been closed.
+   */
+  replay(recording: GpuRecording): Promise<Uint8Array[]>;
   /** Refuse new submissions; pending ones still run. Idempotent. */
   close(): void;
   [Symbol.dispose](): void;
@@ -168,6 +201,8 @@ export interface GpuUsage {
   readonly bufferBytes: number;
   readonly pipelines: number;
   readonly queues: number;
+  /** Recordings not yet released. */
+  readonly recordings: number;
   /** Submissions and compilations not yet settled. */
   readonly pending: number;
 }
@@ -225,8 +260,15 @@ export type NativeCommand<B, P> =
  * reference-counted. {@link createDriver} calls each `release` exactly once,
  * only after every submission using the handle has settled, and `close`
  * last of all.
+ *
+ * `capture`, `replay`, and `releaseRecording` are optional, as a set. A
+ * platform without them gets capture and replay that run the checked
+ * commands through `execute` again; one with them can prepare the work
+ * once, as Vulkan records a command buffer. A recording is captured and
+ * replayed on one queue, and released before that queue and before any
+ * buffer or pipeline it names.
  */
-export interface GpuNative<B, P, Q> {
+export interface GpuNative<B, P, Q, R = unknown> {
   readonly info: GpuDriverInfo;
   createBuffer(byteLength: number): B;
   releaseBuffer(buffer: B): void;
@@ -240,13 +282,30 @@ export interface GpuNative<B, P, Q> {
    * device fault, skipping the remaining commands.
    */
   execute(queue: Q, commands: readonly NativeCommand<B, P>[]): Promise<Uint8Array[]>;
-  /** Release the device. Called once, after everything else is released. */
-  close(): void;
+  /** Prepare checked `commands` to run on `queue` again, without running them. */
+  capture?(queue: Q, commands: readonly NativeCommand<B, P>[]): R;
+  /** Run `recording` as `execute` would run the commands it was captured from. */
+  replay?(queue: Q, recording: R): Promise<Uint8Array[]>;
+  releaseRecording?(recording: R): void;
+  /**
+   * Release the device. Called once, after everything else is released;
+   * `dispose()` settles as the returned promise does.
+   */
+  close(): void | Promise<void>;
 }
 
 /** Wrap a platform's native half in the shared driver contract. */
-export function createDriver<B, P, Q>(native: GpuNative<B, P, Q>): GpuDriver {
-  return new Driver(native);
+export function createDriver<B, P, Q, R>(native: GpuNative<B, P, Q, R>): GpuDriver {
+  return new Driver(native as GpuNative<B, P, Q, unknown>);
+}
+
+/** What a recording holds: its native form, and what it names. */
+interface RecordingState<Q> {
+  readonly queue: Q;
+  /** The native recording, or the checked commands where the platform has none. */
+  readonly native: unknown;
+  /** Every buffer and pipeline the recording names. */
+  readonly uses: readonly Held<unknown>[];
 }
 
 type Bytes = ArrayBuffer | ArrayBufferView;
@@ -276,16 +335,17 @@ function frozenInfo(info: GpuDriverInfo): GpuDriverInfo {
 
 class Driver<B, P, Q> implements GpuDriver {
   readonly info: GpuDriverInfo;
-  #native: GpuNative<B, P, Q>;
+  #native: GpuNative<B, P, Q, unknown>;
   #buffers = new Map<DriverBuffer<B>, Held<B>>();
   #pipelines = new Map<DriverPipeline<P>, Held<P>>();
   #queues = new Set<DriverQueue<B, P, Q>>();
+  #recordings = new Map<DriverRecording, Held<RecordingState<Q>>>();
   #pending = new Set<Promise<unknown>>();
   /** Everything this driver made, so a released handle reads as closed, not foreign. */
   #made = new WeakSet<object>();
   #disposing: Promise<void> | null = null;
 
-  constructor(native: GpuNative<B, P, Q>) {
+  constructor(native: GpuNative<B, P, Q, unknown>) {
     this.#native = native;
     this.info = frozenInfo(native.info);
   }
@@ -364,6 +424,7 @@ class Driver<B, P, Q> implements GpuDriver {
       bufferBytes,
       pipelines: this.#pipelines.size,
       queues: this.#queues.size,
+      recordings: this.#recordings.size,
       pending: this.#pending.size,
     };
   }
@@ -379,10 +440,12 @@ class Driver<B, P, Q> implements GpuDriver {
 
   async #drain(): Promise<void> {
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
+    // A recording holds its queue, buffers, and pipelines, so it goes first.
+    for (const recording of [...this.#recordings.keys()]) recording.close();
     for (const queue of [...this.#queues]) queue.close();
     for (const pipeline of [...this.#pipelines.keys()]) pipeline.close();
     for (const buffer of [...this.#buffers.keys()]) buffer.close();
-    this.#native.close();
+    await this.#native.close();
   }
 
   #live(): void {
@@ -434,14 +497,7 @@ class Driver<B, P, Q> implements GpuDriver {
 
   /** Validate and resolve one submission, then run it. */
   run(queue: Q, commands: readonly GpuCommand[]): Promise<Uint8Array[]> {
-    this.#live();
-    if (!Array.isArray(commands)) throw new TypeError('GPU submit requires an array of commands');
-    const used = new Set<Use>();
-    const resolved: NativeCommand<B, P>[] = [];
-    commands.forEach((command, index) => {
-      const native = this.#resolve(command, index, used);
-      if (native) resolved.push(native);
-    });
+    const { resolved, used } = this.#resolveAll(commands, 'submit');
     for (const held of used) held.use();
     let running: Promise<Uint8Array[]>;
     try {
@@ -455,13 +511,77 @@ class Driver<B, P, Q> implements GpuDriver {
     });
   }
 
-  #buffer(value: unknown, at: string, used: Set<Use>): Held<B> {
+  /** Check every command, throwing at the first invalid one, and resolve them to native ones. */
+  #resolveAll(commands: readonly GpuCommand[], what: string) {
+    this.#live();
+    if (!Array.isArray(commands)) throw new TypeError(`GPU ${what} requires an array of commands`);
+    const used = new Set<Held<unknown>>();
+    const resolved: NativeCommand<B, P>[] = [];
+    commands.forEach((command, index) => {
+      const native = this.#resolve(command, index, used);
+      if (native) resolved.push(native);
+    });
+    return { resolved, used };
+  }
+
+  /**
+   * Check and prepare one submission for replay on `queue`, holding the
+   * queue (through `queueHeld`) and everything it names until it is closed.
+   */
+  capture(queue: Q, queueHeld: Use, commands: readonly GpuCommand[]): GpuRecording {
+    const { resolved, used } = this.#resolveAll(commands, 'capture');
+    const native = this.#native.capture ? this.#native.capture(queue, resolved) : resolved;
+    for (const held of used) held.use();
+    queueHeld.use();
+    const recording: DriverRecording = new DriverRecording(
+      () => this.#recordings.get(recording) as Held<unknown> | undefined,
+    );
+    this.#made.add(recording);
+    this.#recordings.set(
+      recording,
+      new Held<RecordingState<Q>>({ queue, native, uses: [...used] }, (state) => {
+        this.#recordings.delete(recording);
+        this.#native.releaseRecording?.(state.native);
+        for (const held of state.uses) held.done();
+        queueHeld.done();
+      }),
+    );
+    return recording;
+  }
+
+  /** Check that `recording` can run on `queue` now, then run it. */
+  replay(queue: Q, recording: GpuRecording): Promise<Uint8Array[]> {
+    this.#live();
+    if (!(recording instanceof DriverRecording) || !this.#made.has(recording)) {
+      throw new TypeError('GPU replay: the recording is not from this driver');
+    }
+    const held = this.#recordings.get(recording);
+    if (!held || held.closed) throw new Error('GPU replay: the recording is closed');
+    const state = held.handle;
+    if (state.queue !== queue)
+      throw new TypeError('GPU replay: the recording is from another queue');
+    if (state.uses.some((use) => use.closed)) {
+      throw new Error('GPU replay: the recording names a buffer or pipeline that has been closed');
+    }
+    held.use();
+    let running: Promise<Uint8Array[]>;
+    try {
+      running = this.#native.replay
+        ? this.#native.replay(queue, state.native)
+        : this.#native.execute(queue, state.native as NativeCommand<B, P>[]);
+    } catch (error) {
+      running = Promise.reject(error);
+    }
+    return running.finally(() => held.done());
+  }
+
+  #buffer(value: unknown, at: string, used: Set<Held<unknown>>): Held<B> {
     if (!(value instanceof DriverBuffer) || !this.#made.has(value)) {
       throw new TypeError(`${at}: the buffer is not from this driver`);
     }
     const held = this.#buffers.get(value);
     if (!held || held.closed) throw new Error(`${at}: the buffer is closed`);
-    used.add(held);
+    used.add(held as Held<unknown>);
     return held;
   }
 
@@ -476,7 +596,11 @@ class Driver<B, P, Q> implements GpuDriver {
     return { buffer: buffer.handle, start, size };
   }
 
-  #resolve(command: GpuCommand, index: number, used: Set<Use>): NativeCommand<B, P> | null {
+  #resolve(
+    command: GpuCommand,
+    index: number,
+    used: Set<Held<unknown>>,
+  ): NativeCommand<B, P> | null {
     const at = `GPU command ${index} (${String(command?.kind)})`;
     switch (command?.kind) {
       case 'write': {
@@ -535,7 +659,7 @@ class Driver<B, P, Q> implements GpuDriver {
   #dispatch(
     command: Extract<GpuCommand, { kind: 'dispatch' }>,
     at: string,
-    used: Set<Use>,
+    used: Set<Held<unknown>>,
   ): NativeCommand<B, P> | null {
     const { limits } = this.info;
     if (!(command.pipeline instanceof DriverPipeline) || !this.#made.has(command.pipeline)) {
@@ -543,7 +667,7 @@ class Driver<B, P, Q> implements GpuDriver {
     }
     const pipeline = this.#pipelines.get(command.pipeline);
     if (!pipeline || pipeline.closed) throw new Error(`${at}: the pipeline is closed`);
-    used.add(pipeline);
+    used.add(pipeline as Held<unknown>);
     const layout = command.pipeline.layout;
     if (!Array.isArray(command.buffers) || command.buffers.length !== layout.bindings) {
       throw new TypeError(
@@ -635,6 +759,26 @@ class DriverPipeline<P> implements GpuPipeline {
   }
 }
 
+class DriverRecording implements GpuRecording {
+  #held: () => Held<unknown> | undefined;
+
+  constructor(held: () => Held<unknown> | undefined) {
+    this.#held = held;
+  }
+
+  get closed(): boolean {
+    return this.#held()?.closed ?? true;
+  }
+
+  close(): void {
+    this.#held()?.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+}
+
 class DriverQueue<B, P, Q> implements GpuQueue {
   #driver: Driver<B, P, Q>;
   #held: Held<Q>;
@@ -651,11 +795,25 @@ class DriverQueue<B, P, Q> implements GpuQueue {
   }
 
   submit(commands: readonly GpuCommand[]): Promise<Uint8Array[]> {
+    return this.#ordered(() => this.#driver.run(this.#held.handle, commands));
+  }
+
+  capture(commands: readonly GpuCommand[]): GpuRecording {
+    if (this.#held.closed) throw new Error('GPU queue is closed');
+    return this.#driver.capture(this.#held.handle, this.#held, commands);
+  }
+
+  replay(recording: GpuRecording): Promise<Uint8Array[]> {
+    return this.#ordered(() => this.#driver.replay(this.#held.handle, recording));
+  }
+
+  /** Start `start`'s work, resolving after every earlier submission to this queue. */
+  #ordered(start: () => Promise<Uint8Array[]>): Promise<Uint8Array[]> {
     if (this.#held.closed) throw new Error('GPU queue is closed');
     this.#held.use();
     let running: Promise<Uint8Array[]>;
     try {
-      running = this.#driver.run(this.#held.handle, commands);
+      running = start();
     } catch (error) {
       this.#held.done();
       throw error;

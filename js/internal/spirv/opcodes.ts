@@ -21,6 +21,9 @@ export const MAGIC = 0x07230203;
 /** Version word for SPIR-V 1.3 (Vulkan 1.1), the baseline this emitter targets. */
 export const VERSION_1_3 = 0x00010300;
 
+/** Version word for SPIR-V 1.4, which removed the `BufferBlock` decoration. */
+export const VERSION_1_4 = 0x00010400;
+
 /** Version word for SPIR-V 1.0 (Vulkan 1.0). */
 export const VERSION_1_0 = 0x00010000;
 
@@ -50,6 +53,7 @@ export const Op = {
   TypeInt: 21,
   TypeFloat: 22,
   TypeVector: 23,
+  TypeMatrix: 24,
   TypeArray: 28,
   TypeRuntimeArray: 29,
   TypeStruct: 30,
@@ -168,6 +172,7 @@ export const Capability = {
   StorageBuffer16BitAccess: 4433,
   UniformAndStorageBuffer16BitAccess: 4434,
   StorageBuffer8BitAccess: 4448,
+  SignedZeroInfNanPreserve: 4466,
   VulkanMemoryModel: 5345,
   AtomicFloat32AddEXT: 6033,
 } as const;
@@ -182,7 +187,11 @@ export const MemoryModel = { Simple: 0, GLSL450: 1, OpenCL: 2, Vulkan: 3 } as co
 export const ExecutionModel = { Vertex: 0, Fragment: 4, GLCompute: 5, Kernel: 6 } as const;
 
 /** Execution modes. */
-export const ExecutionMode = { LocalSize: 17, LocalSizeId: 38 } as const;
+export const ExecutionMode = {
+  LocalSize: 17,
+  LocalSizeId: 38,
+  SignedZeroInfNanPreserve: 4461,
+} as const;
 
 /** Storage classes. */
 export const StorageClass = {
@@ -201,6 +210,7 @@ export const StorageClass = {
 /** Decorations. */
 export const Decoration = {
   Block: 2,
+  BufferBlock: 3,
   RowMajor: 4,
   ColMajor: 5,
   ArrayStride: 6,
@@ -218,6 +228,7 @@ export const Decoration = {
   SpecId: 1,
   RelaxedPrecision: 0,
   Coherent: 23,
+  NoContraction: 42,
 } as const;
 
 /** Built-in variable kinds. */

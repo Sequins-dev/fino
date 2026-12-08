@@ -10,7 +10,8 @@
  * module before any driver sees it:
  *
  * - the named `GLCompute` entry point and its workgroup size;
- * - every descriptor (set and binding) the module declares; and
+ * - every descriptor (set and binding) the module declares, and whether it
+ *   is a storage buffer, in either of the forms SPIR-V has for one; and
  * - the bytes its push-constant block spans.
  *
  * It reads only the instructions it needs and is not a validator; validate
@@ -41,6 +42,12 @@ export interface SpirvDescriptor {
   readonly binding: number;
   /** The variable's storage class: `StorageBuffer`, `Uniform`, or `UniformConstant`. */
   readonly storageClass: number;
+  /**
+   * Whether it is a storage buffer: a `StorageBuffer` variable, the form
+   * SPIR-V 1.3 made core, or a `Uniform` variable whose block is decorated
+   * `BufferBlock`, the form SPIR-V 1.0 to 1.2 use.
+   */
+  readonly storageBuffer: boolean;
 }
 
 /** What a compute entry point needs from the pipeline that runs it. */
@@ -57,13 +64,24 @@ export interface SpirvComputeInterface {
 const OP_EXECUTION_MODE_ID = 331;
 const OP_SPEC_CONSTANT_COMPOSITE = 51;
 
-/** Byte sizes of the types a push-constant block can contain. */
+/** How a structure member lays out the matrix it holds. */
+interface MatrixLayout {
+  /** `MatrixStride`: bytes between consecutive columns, or rows when row-major. */
+  readonly stride: number;
+  readonly rowMajor: boolean;
+}
+
+/**
+ * Byte sizes of the types a push-constant block can contain. A size is the
+ * extent from the type's first byte to its last, so a block's size is the
+ * range a pipeline layout must cover.
+ */
 function sizer(
   types: Map<number, number[]>,
   decorations: Map<string, number>,
   constants: Map<number, number>,
 ) {
-  const size = (id: number): number => {
+  const size = (id: number, matrix?: MatrixLayout): number => {
     const type = types.get(id);
     if (!type) throw new Error(`SPIR-V push constants use undeclared type %${id}`);
     const [opcode, ...operands] = type;
@@ -75,14 +93,33 @@ function sizer(
         return 4;
       case Op.TypeVector:
         return size(operands[0]!) * operands[1]!;
+      case Op.TypeMatrix: {
+        // The layout comes from the member holding the matrix, which must say it.
+        if (!matrix) throw new Error(`SPIR-V push-constant matrix %${id} has no MatrixStride`);
+        const column = types.get(operands[0]!);
+        if (!column || column[0] !== Op.TypeVector) {
+          throw new Error(`SPIR-V push-constant matrix %${id} has no vector column type`);
+        }
+        const rows = column[2]!;
+        const columns = operands[1]!;
+        // Whole strides between the vectors the layout stores, then one last vector.
+        const [vectors, length] = matrix.rowMajor ? [rows, columns] : [columns, rows];
+        return (vectors - 1) * matrix.stride + length * size(column[1]!);
+      }
       case Op.TypeStruct: {
         let end = 0;
         operands.forEach((member, index) => {
-          const offset = decorations.get(`${id}:${index}:${Decoration.Offset}`);
+          const at = `${id}:${index}:`;
+          const offset = decorations.get(at + Decoration.Offset);
           if (offset === undefined) {
             throw new Error(`SPIR-V push-constant member ${index} of %${id} has no Offset`);
           }
-          end = Math.max(end, offset + size(member));
+          const stride = decorations.get(at + Decoration.MatrixStride);
+          const layout =
+            stride === undefined
+              ? undefined
+              : { stride, rowMajor: decorations.has(at + Decoration.RowMajor) };
+          end = Math.max(end, offset + size(member, layout));
         });
         return end;
       }
@@ -99,6 +136,15 @@ function sizer(
     }
   };
   return size;
+}
+
+/** The block type a resource of pointee `type` declares, looking through arrays of blocks. */
+function blockOf(types: Map<number, number[]>, type: number | undefined): number | undefined {
+  const declared = type === undefined ? undefined : types.get(type);
+  if (declared?.[0] === Op.TypeArray || declared?.[0] === Op.TypeRuntimeArray) {
+    return blockOf(types, declared[1]);
+  }
+  return type;
 }
 
 /**
@@ -172,6 +218,7 @@ export function reflectCompute(words: Uint32Array, entry: string): SpirvComputeI
       case Op.TypeInt:
       case Op.TypeFloat:
       case Op.TypeVector:
+      case Op.TypeMatrix:
       case Op.TypeArray:
       case Op.TypeRuntimeArray:
       case Op.TypeStruct:
@@ -242,7 +289,17 @@ export function reflectCompute(words: Uint32Array, entry: string): SpirvComputeI
     if (binding === undefined || set === undefined) {
       throw new Error(`SPIR-V resource %${id} has no descriptor set and binding`);
     }
-    descriptors.push({ set, binding, storageClass });
+    descriptors.push({
+      set,
+      binding,
+      storageClass,
+      storageBuffer:
+        storageClass === StorageClass.StorageBuffer ||
+        (storageClass === StorageClass.Uniform &&
+          decorations.has(
+            `${blockOf(types, pointers.get(variable.type))}::${Decoration.BufferBlock}`,
+          )),
+    });
   }
   descriptors.sort((a, b) => a.set - b.set || a.binding - b.binding);
   return Object.freeze({

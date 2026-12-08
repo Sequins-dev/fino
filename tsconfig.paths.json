@@ -859,6 +859,9 @@
       "internal:gpu/unified": [
         "./js/internal/gpu/unified.ts"
       ],
+      "internal:gpu/vulkan": [
+        "./js/internal/gpu/vulkan.ts"
+      ],
       "internal:hash/fnv64": [
         "./js/internal/hash/fnv64.ts"
       ],

@@ -208,7 +208,7 @@ function scripted() {
       runs.push(run);
       return run.promise;
     },
-    close: () => released.push('device'),
+    close: () => void released.push('device'),
   };
   return { native, runs, released, executed };
 }

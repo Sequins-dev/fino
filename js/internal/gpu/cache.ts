@@ -5,9 +5,12 @@
  * the program: each kernel is lowered to the driver's dialect and compiled
  * once, however many callers ask for it, including while its compilation is
  * still in flight. A failed compilation is not cached, so it is retried the
- * next time it is asked for. Lowering options are fixed per cache: Metal is
- * compiled without fast math, whose NaN and infinity relaxations would make
- * results differ from the other dialects and from the interpreter.
+ * next time it is asked for. Lowering options are fixed per cache, and fast
+ * math is off unless a cache asks for it: its NaN and infinity relaxations,
+ * and contracting `a * b + c` into one rounding, would make results differ
+ * from the other dialects, from the interpreter, and between a fused kernel
+ * and the unfused kernels it replaces. MSL gets `fp contract(off)`; SPIR-V
+ * gets `NoContraction` on every float operation.
  *
  * A kernel the device cannot run (one needing a feature it lacks, or more
  * threads or parameter bytes than it allows) is refused synchronously, and
@@ -35,6 +38,12 @@ import type {
 export interface KernelCacheOptions {
   /** The Metal Shading Language version to target. Defaults to `'3.0'`. */
   mslVersion?: MslOptions['version'];
+  /**
+   * Let the device's compiler relax float semantics: contraction, and on
+   * Metal NaN and infinity assumptions. Defaults to false, which keeps each
+   * operation's rounding and every NaN and infinity.
+   */
+  fastMath?: boolean;
 }
 
 /** What a cache has done, for tests and diagnostics. */
@@ -80,7 +89,10 @@ export function programFor(
     case 'msl':
       return {
         dialect: 'msl',
-        source: lowerToMSL(ir, { version: options.mslVersion ?? '3.0', fastMath: false }),
+        source: lowerToMSL(ir, {
+          version: options.mslVersion ?? '3.0',
+          fastMath: options.fastMath ?? false,
+        }),
         entry: ir.name,
       };
     case 'spirv':
@@ -92,6 +104,7 @@ export function programFor(
             maxParamBytes: info.limits.maxParamBytes,
           },
           caps: { ...info.features },
+          fastMath: options.fastMath ?? false,
         }),
         entry: ir.name,
       };

@@ -133,7 +133,11 @@ describe('vulkan compile against a stand-in', () => {
       ['wrong magic', { ...scale, words: scale.words.map((w, i) => (i ? w : 1)) }, /SPIR-V module/],
       ['empty entry', { ...scale, entry: '' }, /non-empty string/],
       ['missing entry', { ...scale, entry: 'other' }, /no entry point named other/],
-      ['fewer bindings', { ...scale, bindings: 1 }, /binding 1 outside its 1 storage buffers/],
+      [
+        'fewer bindings',
+        { ...scale, bindings: 1 },
+        /binding 1 that is not one of its 1 storage buffers/,
+      ],
       ['fewer parameter bytes', { ...scale, paramBytes: 8 }, /reads 12 parameter bytes/],
       ['unaligned parameters', { ...scale, paramBytes: 14 }, /multiple of 4/],
       ['too many parameters', { ...scale, paramBytes: 260 }, /up to 256/],
