@@ -65,7 +65,7 @@ their waiting promises through the runtime loop.
 
 Anything that can be closed participates in explicit resource management.
 Clients, servers, sessions, sockets, ports, watchers, Realms, sandboxes, local
-models, and SDK components implement `Symbol.asyncDispose`, so `await using`
+models, child processes, and SDK components implement `Symbol.asyncDispose`, so `await using`
 releases them on every exit path, including a thrown error. Types whose close
 is synchronous also implement `Symbol.dispose` for plain `using`.
 
@@ -78,6 +78,17 @@ fire-and-forget, so is disposal: disposing a `WebSocket` starts its close
 handshake, and disposing a `Realm` does not wait for the child to exit. The one
 deliberate difference is `WebTransport`, whose W3C `close()` returns nothing;
 its async disposal also waits for `closed` to settle.
+
+Some types have no close verb but still own something to release. A
+`Process` is disposed by sending `SIGKILL` to a child that has not been
+reaped and then waiting for it to exit, so leaving a scope never strands a
+running child or a zombie; send a gentler signal with `kill()` first when the
+child needs time to clean up. SQLite statements dispose through `finalize()`,
+and tensors, modules, parameters, optimizers, topic subscriptions, and
+observable gauges dispose through `dispose()`. Handles over durable work are
+the exception: a `Session` or `WorkflowRun` owns no resources, and its
+`cancel()` records a durable outcome, so leaving a scope does not cancel the
+work it names.
 
 ```ts no_run
 import { HttpClient } from 'fino:net/http/client';

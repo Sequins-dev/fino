@@ -2,9 +2,11 @@
  * Every public closable participates in explicit resource management.
  *
  * The guard introspects each public builtin's runtime exports: a class whose
- * instances can be closed, stopped, terminated, destroyed, or shut down must
- * also implement `Symbol.asyncDispose`. The per-type cases then prove that
- * `await using` reaches the canonical verb and that repeated disposal is safe.
+ * instances can be closed, stopped, terminated, destroyed, shut down, killed,
+ * cancelled, or disposed (including `Symbol.dispose`) must also implement
+ * `Symbol.asyncDispose`. A second guard checks the objects that public
+ * factories return. The per-type cases then prove that `await using` reaches
+ * the canonical verb and that repeated disposal is safe.
  */
 import { describe, it } from 'fino:test/test';
 import { builtinSources } from 'internal:loader-hooks';
@@ -34,27 +36,73 @@ import {
 import { ClusterClient } from 'internal:cluster/client';
 import { SeedServer } from 'internal:cluster/seed';
 import type { GenerateRequest, Model, ModelStream } from 'fino:ai/model';
+import { local } from 'fino:ai/model/local';
+import { serve as h3Serve, h3Available } from 'internal:net/http/h3';
+import { quicAvailable } from 'fino:net/quic';
+import { serve as httpServe } from 'fino:net/http/server';
+import { openPty } from 'fino:test/pty';
+import { Process, execPath } from 'fino:process';
+import { DiskFileSystem } from 'fino:file';
+import { Database, sqliteAvailable } from 'fino:database/sqlite';
+import { Generator, tensor } from 'fino:tensor';
+import { Linear, Parameter } from 'fino:tensor/nn';
+import { SGD } from 'fino:tensor/optim';
+import { topic } from 'fino:context/topic';
+import { getMeterProvider } from 'fino:opentelemetry';
 
-const VERBS = ['close', 'stop', 'terminate', 'destroy', 'shutdown'] as const;
+/** Run inside a terminal: the TUI factories need a TTY to start. */
+const TUI_FACTORIES = `
+import { h } from 'fino:ui';
+import { Text, render } from 'fino:tty/tui';
+import { renderInline } from 'fino:tty/inline';
+import { writeStdout } from 'fino:tty';
+const results = [];
+{
+  const app = render(h(Text, null, 'tui'), { input: false });
+  results.push('tui=' + typeof app[Symbol.asyncDispose] + '/' + typeof app[Symbol.dispose]);
+  await using _app = app;
+}
+{
+  const app = renderInline(h(Text, null, 'inline'), { input: false });
+  results.push('inline=' + typeof app[Symbol.asyncDispose]);
+  await using _app = app;
+}
+await writeStdout('FACTORIES ' + results.join(' ') + '\\r\\n');
+`;
+
+const VERBS = [
+  'close',
+  'stop',
+  'terminate',
+  'destroy',
+  'shutdown',
+  'kill',
+  'cancel',
+  'dispose',
+] as const;
 
 /**
  * Exported classes that deliberately do not implement `Symbol.asyncDispose`.
  * Every entry needs a reason a reviewer can check.
  */
 const ALLOWLIST: Record<string, string> = {
-  'fino:opentelemetry/sdk#SpanProcessor':
+  // fino:opentelemetry/sdk (re-exported by fino:opentelemetry)
+  SpanProcessor:
     'Extension contract: the SDK owns processor lifetime and calls shutdown(); callers pass structural object literals, so a required dispose member would break them. Concrete processors dispose.',
-  'fino:opentelemetry/sdk#LogRecordProcessor':
+  LogRecordProcessor:
     'Extension contract: the SDK owns processor lifetime and calls shutdown(); callers pass structural object literals. Concrete processors dispose.',
-  'fino:opentelemetry/sdk#MetricReader':
+  MetricReader:
     'Extension contract: the SDK owns reader lifetime and calls shutdown(); callers pass structural object literals. Concrete readers dispose.',
+  // fino:ai/session (re-exported by fino:ai)
+  Session:
+    'cancel() records a durable cancelled outcome in the conversation store; the handle owns no resources, and leaving a scope must not cancel durable work.',
+  // fino:workflow
+  WorkflowRun:
+    'cancel() durably cancels the stored workflow run; the handle owns no resources, and leaving a scope must not cancel durable work.',
+  // fino:ai/subagents
+  SubagentPool:
+    'cancel(id) cancels one child run by id; it is not a teardown of the pool, which owns no resources of its own.',
 };
-
-function allowlistKey(specifier: string, name: string): string {
-  // `fino:opentelemetry` re-exports the SDK classes; key them by their home module.
-  const home = specifier === 'fino:opentelemetry' ? 'fino:opentelemetry/sdk' : specifier;
-  return `${home}#${name}`;
-}
 
 type Closable = { [Symbol.asyncDispose](): Promise<void> } & Record<string, unknown>;
 
@@ -66,7 +114,7 @@ async function checkDisposal(
   t: { equal: Function; ok: Function },
   label: string,
   value: Closable,
-  verb: (typeof VERBS)[number],
+  verb: string,
 ): Promise<void> {
   const original = value[verb] as (...args: unknown[]) => unknown;
   let calls = 0;
@@ -129,12 +177,14 @@ describe('lifecycle disposal', () => {
       for (const [name, value] of Object.entries(exports)) {
         if (typeof value !== 'function' || value.prototype === undefined) continue;
         const proto = value.prototype as Record<PropertyKey, unknown>;
-        if (!VERBS.some((verb) => typeof proto[verb] === 'function')) continue;
+        const closable =
+          typeof proto[Symbol.dispose] === 'function' ||
+          VERBS.some((verb) => typeof proto[verb] === 'function');
+        if (!closable) continue;
         closables++;
         if (typeof proto[Symbol.asyncDispose] === 'function') continue;
-        const key = allowlistKey(specifier, name);
-        if (key in ALLOWLIST) {
-          used.add(key);
+        if (name in ALLOWLIST) {
+          used.add(name);
           continue;
         }
         missing.push(`${specifier} ${name}`);
@@ -147,6 +197,114 @@ describe('lifecycle disposal', () => {
       [],
       'every allowlist entry is still needed',
     );
+  });
+
+  it('objects returned by public factories implement Symbol.asyncDispose', async (t) => {
+    const factories: Array<[string, () => Promise<object | null>]> = [
+      [
+        'fino:net/socket Socket.listen()',
+        async () => Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 }),
+      ],
+      [
+        'fino:net/http/server serve()',
+        async () => httpServe({ port: 0 }, () => new Response('ok')),
+      ],
+      [
+        'internal:net/http/h3 serve()',
+        async () =>
+          quicAvailable && h3Available
+            ? h3Serve(
+                {
+                  port: 0,
+                  certificateFile: 'tests/net/fixtures/test.crt',
+                  privateKeyFile: 'tests/net/fixtures/test.key',
+                },
+                () => new Response('ok'),
+              )
+            : null,
+      ],
+      [
+        'fino:ai/model/local local()',
+        async () =>
+          local({
+            model: '/tmp/model.gguf',
+            bindings: {
+              async open() {
+                return 1;
+              },
+              async generate() {
+                return '';
+              },
+              close() {},
+            } as never,
+          }),
+      ],
+      ['fino:jsonrpc/transport memoryTransportPair()', async () => memoryTransportPair()[0]],
+      ['fino:test/pty openPty()', async () => openPty('/bin/sh', ['-c', 'sleep 30'])],
+    ];
+    for (const [label, create] of factories) {
+      const value = (await create()) as Closable | null;
+      if (value === null) {
+        t.ok(true, `${label}: unavailable on this host`);
+        continue;
+      }
+      t.equal(typeof value[Symbol.asyncDispose], 'function', `${label} result is async-disposable`);
+      await value[Symbol.asyncDispose]();
+    }
+    // TuiApp and InlineApp need a terminal, so they are checked in a pty child.
+    const dir = `/tmp/fino-dispose-factories-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    const files = new DiskFileSystem();
+    await files.mkdir(dir);
+    await files.writeFile(`${dir}/factories.ts`, new TextEncoder().encode(TUI_FACTORIES));
+    await using pty = await openPty(execPath, [`${dir}/factories.ts`], { cols: 80, rows: 8 });
+    await pty.waitFor((term) => term.text().join('').includes('FACTORIES'), { timeout: 30_000 });
+    const line = pty.term.text().join('');
+    t.ok(line.includes('tui=function/function'), `fino:tty/tui render() result disposes: ${line}`);
+    t.ok(
+      line.includes('inline=function'),
+      `fino:tty/inline renderInline() result disposes: ${line}`,
+    );
+    t.equal(await pty.waitExit(), 0, 'both apps restored the terminal and exited');
+  });
+
+  it('processes, statements, tensors, and handles dispose through their verb', async (t) => {
+    const child = new Process('/bin/sleep', ['30']);
+    await checkDisposal(t, 'Process', child as never, 'kill');
+    const status = await child.wait().catch((error: Error) => error);
+    t.ok(status instanceof Error, 'disposal already reaped the child, so wait() reports it');
+    const exited = new Process('/usr/bin/true', []);
+    await exited.wait();
+    await exited[Symbol.asyncDispose]();
+    t.ok(true, 'disposing an already-reaped process does not signal it');
+
+    if (sqliteAvailable) {
+      await using db = await Database.open(':memory:');
+      await checkDisposal(t, 'Statement', db.prepare('SELECT 1') as never, 'finalize');
+    }
+
+    const value = tensor([1, 2], { dtype: 'f32' });
+    await checkDisposal(t, 'Tensor', value as never, 'dispose');
+    t.equal(value.disposed, true);
+    const linear = new Linear(2, 2, { generator: new Generator(1) });
+    await checkDisposal(t, 'Module', linear as never, 'dispose');
+    t.equal(linear.disposed, true);
+    const parameter = new Parameter(tensor([1], { dtype: 'f32' }));
+    const optimizer = new SGD([parameter], { lr: 0.1 });
+    await checkDisposal(t, 'Optimizer', optimizer as never, 'dispose');
+    t.equal(optimizer.disposed, true);
+    await checkDisposal(t, 'Parameter', parameter as never, 'dispose');
+
+    const events = topic<number>('fino:test:lifecycle-dispose');
+    let delivered = 0;
+    const subscription = events.subscribe(() => delivered++);
+    await checkDisposal(t, 'SubscriptionHandle', subscription as never, 'dispose');
+    events.publish(1);
+    t.equal(delivered, 0, 'a disposed subscription receives nothing');
+
+    const gauge = getMeterProvider()
+      .getMeter('lifecycle-dispose')
+      .createObservableGauge('lifecycle.dispose', () => ({ value: 1 }));
+    await checkDisposal(t, 'ObservableGauge', gauge as never, 'dispose');
   });
 
   it('streams, watchers, ports, and sockets dispose through close()', async (t) => {

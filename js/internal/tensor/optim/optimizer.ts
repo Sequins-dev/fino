@@ -465,6 +465,13 @@ export abstract class Optimizer<H extends HyperparameterSet<H> = Hyperparameters
   [Symbol.dispose](): void {
     this.dispose();
   }
+  /**
+   * Dispose asynchronously: equivalent to `dispose()`, for `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
 
   /**
    * Compose `parameter`'s next value and state from its current `value`, its

@@ -517,6 +517,14 @@ export class SubscriptionHandle {
   dispose(): void {
     this.#dispose();
   }
+  /** Equivalent to `dispose()`, for `using`. Repeated disposal is harmless. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+  /** Equivalent to `dispose()`, for `await using`. Repeated disposal is harmless. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.dispose();
+  }
 }
 /**
  * Disposable handle returned from context bindings.
@@ -575,5 +583,13 @@ export class BindingHandle {
    */
   dispose(): void {
     this.#dispose();
+  }
+  /** Equivalent to `dispose()`, for `using`. Repeated disposal is harmless. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+  /** Equivalent to `dispose()`, for `await using`. Repeated disposal is harmless. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.dispose();
   }
 }

@@ -1556,6 +1556,11 @@ export class Process {
    * @internal
    */
   #waitStarted: boolean;
+  /** The single reaping wait, shared by `wait()` and disposal. */
+  #waiting: Promise<WaitResult> | null = null;
+  /** Set once the child has been reaped; its pid may then be reused. */
+  #reaped = false;
+  #disposed: Promise<void> | null = null;
   /**
    * Spawn a child process.
    *
@@ -1917,6 +1922,10 @@ export class Process {
   async wait(): Promise<WaitResult> {
     if (this.#waitStarted) throw new Error(`Process ${this.#pid} has already been waited`);
     this.#waitStarted = true;
+    this.#waiting = this.#reap();
+    return this.#waiting;
+  }
+  async #reap(): Promise<WaitResult> {
     try {
       await this.#ready;
     } catch (error) {
@@ -1927,6 +1936,7 @@ export class Process {
       throw error;
     }
     const status = await watchChildExit(this.#pid);
+    this.#reaped = true;
     // Reap descendants the direct child left behind. A per-spawn cgroup takes
     // down its whole tree via cgroup.kill; otherwise the child was made a
     // process-group leader and kill(-pgid) reaps any orphans in that group.
@@ -1941,6 +1951,36 @@ export class Process {
     this.#cgroupPath = undefined;
     this.#descendantCleanup = undefined;
     return status;
+  }
+  /**
+   * Kill the process if it is still running and wait for it to be reaped.
+   *
+   * Disposal sends `SIGKILL`, which cannot be caught or ignored, so leaving an
+   * `await using` scope always completes; send `SIGTERM` with `kill()` and
+   * await `wait()` first when the child needs a graceful shutdown. A process
+   * that has already been reaped is not signalled. Disposal shares an
+   * in-flight `wait()`, never rejects, and repeated disposal is harmless.
+   *
+   * ```ts no_run
+   * import { Process } from 'fino:process';
+   *
+   * await using proc = new Process('/bin/sleep', ['60']);
+   * // leaving the scope kills and reaps the child
+   * ```
+   */
+  [Symbol.asyncDispose](): Promise<void> {
+    this.#disposed ??= (async () => {
+      if (!this.#reaped) {
+        try {
+          this.kill(SIGKILL);
+        } catch {}
+      }
+      try {
+        if (this.#waiting !== null) await this.#waiting;
+        else await this.wait();
+      } catch {}
+    })();
+    return this.#disposed;
   }
   /**
    * Send `signal` to the process, defaulting to `SIGTERM`.

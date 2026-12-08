@@ -81,6 +81,13 @@ export class SafetensorsContents {
   [Symbol.dispose](): void {
     this.dispose();
   }
+  /**
+   * Dispose asynchronously: equivalent to `dispose()`, for `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
 }
 
 /**
