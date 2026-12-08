@@ -842,10 +842,17 @@ export class PostgresDatabase {
    * Terminates the connection.
    *
    * Sends the protocol `Terminate` message on a best-effort basis and
-   * closes the socket. Idempotent; after closing, `prepare()` throws.
+   * closes the socket. Idempotent: concurrent and repeated calls share the
+   * first close, so none resolves before the socket is closed. After closing,
+   * `prepare()` throws.
    */
-  async close(): Promise<void> {
-    if (this.#closed) return;
+  close(): Promise<void> {
+    this.#closing ??= this.#close();
+    return this.#closing;
+  }
+  /** The single close, shared by repeated and concurrent close() calls. */
+  #closing: Promise<void> | null = null;
+  async #close(): Promise<void> {
     this.#closed = true;
     try {
       await this.#writer.write(encodeTerminate());
@@ -959,9 +966,16 @@ export class PostgresPool {
   /**
    * Closes the pool: closes every idle connection and rejects queued
    * `connect()` calls. Checked-out connections are not interrupted; they
-   * are closed when released.
+   * are closed when released. Concurrent and repeated calls share the first
+   * close.
    */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    this.#closing ??= this.#close();
+    return this.#closing;
+  }
+  /** The single close, shared by repeated and concurrent close() calls. */
+  #closing: Promise<void> | null = null;
+  async #close(): Promise<void> {
     this.#closed = true;
     await Promise.all(this.#idle.splice(0).map((db) => db.close()));
     for (const waiter of this.#waiters.splice(0))
