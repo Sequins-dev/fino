@@ -239,20 +239,46 @@ describe('JobsStore', () => {
     t.equal(retried.status, 'pending', 'retry requeues');
     t.equal(retried.attempts, 0, 'retry resets attempts');
   });
-  it('backoff delay stays within half-jitter bounds', (t) => {
-    const policy = { maxAttempts: 5, baseMs: 1000, factor: 2, maxMs: 60_000, jitter: true };
-    for (let attempt = 1; attempt <= 4; attempt++) {
-      const cap = Math.min(60_000, 1000 * Math.pow(2, attempt - 1));
-      for (let i = 0; i < 20; i++) {
-        const d = backoffDelayMs(policy, attempt);
-        if (d < cap / 2 || d > cap) {
-          t.ok(false, `delay ${d} outside [${cap / 2}, ${cap}] for attempt ${attempt}`);
-          return;
-        }
+  it('backoff delay uses full jitter over [0, cap)', (t) => {
+    const policy = { maxAttempts: 5, baseMs: 1000, factor: 2, maxMs: 6_000, jitter: true };
+    t.equal(
+      backoffDelayMs(policy, 3, () => 0),
+      0,
+      'the lowest sample retries immediately',
+    );
+    t.equal(
+      backoffDelayMs(policy, 3, () => 0.25),
+      1000,
+      'samples scale the whole window',
+    );
+    t.equal(
+      backoffDelayMs(policy, 3, () => 0.5),
+      2000,
+      'the midpoint is half the cap',
+    );
+    t.equal(
+      backoffDelayMs(policy, 5, () => 0.5),
+      3000,
+      'the window is clamped to maxMs',
+    );
+    t.ok(backoffDelayMs(policy, 3, () => 1 - 2 ** -53) < 4000, 'the cap itself is excluded');
+    t.equal(
+      backoffDelayMs({ ...policy, jitter: false }, 3, () => 0),
+      4000,
+      'no-jitter is exact',
+    );
+    t.equal(
+      backoffDelayMs(null, 2, () => 0.5),
+      1000,
+      'null policy uses default jitter',
+    );
+    for (let i = 0; i < 50; i++) {
+      const d = backoffDelayMs(policy, 3);
+      if (d < 0 || d >= 4000) {
+        t.ok(false, `default random delay ${d} outside [0, 4000)`);
+        return;
       }
     }
-    t.ok(true, 'all sampled delays within bounds');
-    t.equal(backoffDelayMs({ ...policy, jitter: false }, 3), 4000, 'no-jitter delay is exact');
   });
   it('DDL is idempotent across opens', async (t) => {
     const path = tempPath();

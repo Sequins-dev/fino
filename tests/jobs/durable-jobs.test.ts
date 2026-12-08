@@ -24,7 +24,7 @@ async function waitUntilWaiting(jobs: Jobs, id: string): Promise<void> {
   while (Date.now() < deadline) {
     const job = (await jobs.get(id))!;
     if (job.status === 'waiting') return;
-    if (['done', 'error', 'dead', 'cancelled'].includes(job.status)) {
+    if (['done', 'dead', 'cancelled'].includes(job.status)) {
       throw new Error(`job reached ${job.status} before it parked`);
     }
     await loop.timeout(10);

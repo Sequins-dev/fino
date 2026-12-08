@@ -42,6 +42,7 @@
 import {
   JobsStore,
   backoffDelayMs,
+  isTerminalJobStatus,
   type JobRecord,
   type JobRetryPolicy,
   type JobStatus,
@@ -469,7 +470,7 @@ export class JobsService {
    * With no filter, returns recent jobs across all queues.
    *
    * ```ts no_run
-   * const failing = await svc.list({ status: 'error', queue: 'mail', limit: 50 });
+   * const failing = await svc.list({ status: 'dead', queue: 'mail', limit: 50 });
    * ```
    *
    * @internal
@@ -615,9 +616,11 @@ export class JobsService {
    * Poll until a job reaches a terminal state and resolve with its final
    * record.
    *
-   * Terminal states are `done`, `error`, `dead`, and `cancelled`. This is a
-   * convenience for scripts and tests; it polls with exponential backoff
-   * (starting at 10ms, capped at 250ms) rather than subscribing to events.
+   * Terminal states are `done`, `dead`, and `cancelled`; a job awaiting a
+   * retry is `pending` and keeps the wait going. This is a convenience for
+   * scripts and tests; it polls with exponential backoff (starting at 10ms,
+   * capped at 250ms, never sleeping past the deadline) rather than
+   * subscribing to events.
    *
    * Throws if the job disappears while polling, or if `timeoutMs` (default
    * 30000) elapses before the job finishes.
@@ -641,18 +644,14 @@ export class JobsService {
     while (true) {
       const job = await this.#store.getJob(id);
       if (job === null) throw new Error(`job ${id} not found`);
-      if (
-        job.status === 'done' ||
-        job.status === 'error' ||
-        job.status === 'dead' ||
-        job.status === 'cancelled'
-      ) {
-        return job;
-      }
-      if (Date.now() >= deadline) {
+      if (isTerminalJobStatus(job.status)) return job;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
         throw new Error(`timed out waiting for job ${id} (status: ${job.status})`);
       }
-      await new Promise<void>((res) => setTimeout(res, interval));
+      // Clamp so the final poll happens at the deadline rather than up to one
+      // full interval after it.
+      await new Promise<void>((res) => setTimeout(res, Math.min(interval, remaining)));
       interval = Math.min(interval * 2, 250);
     }
   }

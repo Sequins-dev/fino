@@ -55,8 +55,12 @@ import { subscribeMatching } from 'fino:context/topic';
 /**
  * Job lifecycle states stored in `JobRecord.status`.
  *
- * Terminal states are `done`, `error`, `dead`, and `cancelled`; `wait()`
- * resolves when a job reaches one of those states.
+ * Terminal states are `done`, `dead`, and `cancelled`; `wait()` resolves
+ * when a job reaches one of those states. A job whose attempt fails with a
+ * retryable error and has attempts remaining returns to `pending` (with
+ * `error` set to that failure and `runAt` set to the backoff deadline), so
+ * `wait()` keeps waiting through retries. A non-retryable failure, or one
+ * that exhausts `maxAttempts`, moves the job to `dead`.
  */
 export type JobStatus =
   | 'pending'
@@ -64,7 +68,6 @@ export type JobStatus =
   | 'running'
   | 'waiting'
   | 'done'
-  | 'error'
   | 'dead'
   | 'cancelled';
 
@@ -72,8 +75,8 @@ export type JobStatus =
  * Retry/backoff policy copied onto each job.
  *
  * Attempts are delayed by `baseMs * factor ** (attempt - 1)`, capped at
- * `maxMs`. When `jitter` is true, the computed delay is randomized between
- * zero and the capped delay to avoid retry bursts.
+ * `maxMs`. When `jitter` is true, the delay is drawn uniformly from
+ * `[0, capped)` ("full jitter") to avoid retry bursts.
  *
  * Every field is required here; `JobsPushOptions.retry` and
  * `JobsScheduleOptions.retry` accept a `Partial<JobRetryPolicy>` and merge it
@@ -100,7 +103,7 @@ export interface JobRetryPolicy {
   factor: number;
   /** Ceiling on the computed delay so backoff does not grow without bound. */
   maxMs: number;
-  /** When true, randomize each delay in `[0, computed]` to spread out retry bursts. */
+  /** When true, draw each delay uniformly from `[0, computed)` to spread out retry bursts. */
   jitter: boolean;
 }
 
@@ -118,7 +121,7 @@ export interface JobRetryPolicy {
  *
  * const jobs = await Jobs.open({ path: './.fino/jobs.db' });
  * const record = await jobs.get('job-id');
- * if (record !== null && record.status === 'error') {
+ * if (record !== null && record.status === 'dead') {
  *   console.error(`${record.task} failed after ${record.attempts} attempts:`, record.error?.message);
  * }
  * ```
@@ -200,8 +203,6 @@ export interface QueueStats {
   waiting: number;
   /** Jobs that completed successfully. */
   done: number;
-  /** Jobs that failed their last attempt and may still retry. */
-  error: number;
   /** Jobs that exhausted retries or were dead-lettered. */
   dead: number;
   /** Jobs cancelled before completion. */
@@ -459,7 +460,6 @@ function emptyQueueStats(): QueueStats {
     running: 0,
     waiting: 0,
     done: 0,
-    error: 0,
     dead: 0,
     cancelled: 0,
     oldestPendingAt: null,
@@ -641,9 +641,14 @@ export class Jobs {
     return lazy<JobRecord | null>(null, (set) => {
       let active = true;
       const refresh = () => {
-        void this.get(id).then((job) => {
-          if (active) set(job);
-        });
+        // Signals have no error channel; a failed read (closed store) keeps
+        // the last value and the next refresh tries again.
+        this.get(id).then(
+          (job) => {
+            if (active) set(job);
+          },
+          () => {},
+        );
       };
       refresh();
       const handle = subscribeMatching<Record<string, unknown>>(isJobsRuntimeTopic, (event) => {
@@ -697,7 +702,7 @@ export class Jobs {
     return this.#backend.cancel(id);
   }
   /**
-   * Requeue a dead, errored, or cancelled job from attempt zero. Durable
+   * Requeue a dead or cancelled job from attempt zero. Durable
    * jobs keep their workflow run and resume from the last checkpoint.
    */
   retry(id: string): Promise<boolean> {
@@ -717,7 +722,21 @@ export class Jobs {
     return this.#backend.signal(id, name, payload);
   }
   /**
-   * Wait for a job to reach a terminal state.
+   * Wait for a job to reach a terminal state (`done`, `dead`, or
+   * `cancelled`) and resolve with its final record.
+   *
+   * Retries do not end the wait: a failed attempt that will be retried
+   * leaves the job `pending`. Rejects with a "timed out" error naming the
+   * last observed status if `timeoutMs` (default 30000) elapses first.
+   *
+   * ```ts no_run
+   * import { Jobs } from 'fino:jobs';
+   *
+   * await using jobs = await Jobs.open({ path: './.fino/jobs.db' });
+   * const job = await jobs.push('resize', { id: 'photo-1' });
+   * const final = await jobs.wait(job.id, { timeoutMs: 60_000 });
+   * if (final.status === 'dead') console.error(final.error?.message);
+   * ```
    */
   wait(
     id: string,
@@ -726,7 +745,7 @@ export class Jobs {
     } = {},
   ): Promise<JobRecord> {
     if (this.#control !== null) return this.#backend.waitFor(id, opts);
-    const terminal = new Set<JobStatus>(['done', 'error', 'dead', 'cancelled']);
+    const terminal = new Set<JobStatus>(['done', 'dead', 'cancelled']);
     const signal = this.job(id);
     return new Promise<JobRecord>((resolve, reject) => {
       let settled = false;
@@ -743,7 +762,19 @@ export class Jobs {
         if (terminal.has(job.status)) finish(() => resolve(job));
       });
       timer = setTimeout(async () => {
-        const job = await this.get(id);
+        // The signal only refreshes on local runtime events and a slow
+        // reconcile, so re-read once: a job finished by another writer
+        // resolves instead of timing out, and a failed read (for example a
+        // closed store) still settles the wait rather than hanging it.
+        let job: JobRecord | null = null;
+        try {
+          job = await this.get(id);
+        } catch {}
+        if (job !== null && terminal.has(job.status)) {
+          const final = job;
+          finish(() => resolve(final));
+          return;
+        }
         finish(() =>
           reject(
             new Error(`timed out waiting for job ${id}${job ? ` (status: ${job.status})` : ''}`),
