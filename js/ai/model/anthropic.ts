@@ -50,6 +50,7 @@ import type {
   ModelStream,
   TextPart,
   StopReason,
+  ReasoningPart,
   ToolCall,
 } from 'fino:ai/model';
 import type { Pricing } from 'fino:ai/context';
@@ -122,6 +123,14 @@ function convertContentPart(part: { type: string; [k: string]: unknown }): Recor
       tool_use_id: part.toolCallId,
       content: part.content,
       ...(part.isError ? { is_error: true } : {}),
+    };
+  }
+  if (part.type === 'reasoning') {
+    if (part.redactedData != null) return { type: 'redacted_thinking', data: part.redactedData };
+    return {
+      type: 'thinking',
+      thinking: part.text,
+      ...(part.signature != null ? { signature: part.signature } : {}),
     };
   }
   if (part.type === 'document') {
@@ -251,6 +260,8 @@ interface AnthropicStreamState {
       type: string;
       id?: string;
       name?: string;
+      data?: string;
+      signature?: string;
     }
   >;
   inputTokens: number;
@@ -281,9 +292,19 @@ function mapAnthropicEvent(event: SseEvent, state: AnthropicStreamState): Stream
           type: string;
           id?: string;
           name?: string;
+          data?: string;
+          thinking?: string;
+          signature?: string;
         };
       };
-      state.blocks.set(frame.index, frame.content_block);
+      state.blocks.set(frame.index, { ...frame.content_block });
+      if (frame.content_block.type === 'thinking' && frame.content_block.thinking) {
+        results.push({
+          type: 'reasoning_delta',
+          index: frame.index,
+          text: frame.content_block.thinking,
+        });
+      }
       if (frame.content_block.type === 'tool_use') {
         results.push({
           type: 'tool_call_start',
@@ -301,9 +322,16 @@ function mapAnthropicEvent(event: SseEvent, state: AnthropicStreamState): Stream
           type: string;
           text?: string;
           partial_json?: string;
+          thinking?: string;
+          signature?: string;
         };
       };
-      if (frame.delta.type === 'text_delta' && frame.delta.text) {
+      if (frame.delta.type === 'thinking_delta' && frame.delta.thinking) {
+        results.push({ type: 'reasoning_delta', index: frame.index, text: frame.delta.thinking });
+      } else if (frame.delta.type === 'signature_delta' && frame.delta.signature != null) {
+        const block = state.blocks.get(frame.index);
+        if (block) block.signature = (block.signature ?? '') + frame.delta.signature;
+      } else if (frame.delta.type === 'text_delta' && frame.delta.text) {
         results.push({
           type: 'text_delta',
           index: frame.index,
@@ -328,6 +356,14 @@ function mapAnthropicEvent(event: SseEvent, state: AnthropicStreamState): Stream
           type: 'tool_call_end',
           index: frame.index,
         });
+      } else if (block?.type === 'thinking') {
+        results.push({
+          type: 'reasoning_end',
+          index: frame.index,
+          ...(block.signature ? { signature: block.signature } : {}),
+        });
+      } else if (block?.type === 'redacted_thinking' && block.data != null) {
+        results.push({ type: 'reasoning_end', index: frame.index, redactedData: block.data });
       }
       break;
     }
@@ -364,9 +400,18 @@ function normalizeAnthropicResponse(data: Record<string, unknown>): GenerateResu
   const content = (data.content as Array<Record<string, unknown>>) ?? [];
   let text = '';
   const toolCalls: ToolCall[] = [];
+  const reasoning: ReasoningPart[] = [];
   for (const block of content) {
     if (block.type === 'text') {
       text += block.text as string;
+    } else if (block.type === 'thinking') {
+      reasoning.push({
+        type: 'reasoning',
+        text: (block.thinking as string) ?? '',
+        ...(typeof block.signature === 'string' ? { signature: block.signature } : {}),
+      });
+    } else if (block.type === 'redacted_thinking') {
+      reasoning.push({ type: 'reasoning', text: '', redactedData: block.data as string });
     } else if (block.type === 'tool_use') {
       toolCalls.push({
         id: block.id as string,
@@ -379,6 +424,7 @@ function normalizeAnthropicResponse(data: Record<string, unknown>): GenerateResu
   return {
     text,
     toolCalls,
+    ...(reasoning.length > 0 ? { reasoning } : {}),
     stopReason: mapStopReason((data.stop_reason as string) ?? 'end_turn'),
     usage: {
       inputTokens: usage.input_tokens ?? 0,

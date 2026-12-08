@@ -66,8 +66,11 @@ import type {
 } from 'fino:ai/model';
 import {
   assembleResult,
+  addUsage,
+  createModelStreamBuffers,
   foldModelStreamEvent,
   initialModelStreamState,
+  type ModelStreamBuffers,
   ModelError,
   normalizeSchema,
 } from 'internal:ai/shared';
@@ -929,12 +932,13 @@ function foldAgentEvent(
   state: AgentRunView,
   modelState: ModelStreamState,
   event: AgentEvent,
-  textByIndex: Map<number, string>,
+  buffers: ModelStreamBuffers,
 ): AgentRunView {
   switch (event.type) {
     case 'model_event': {
-      const nextModel = foldModelStreamEvent(modelState, event.event, textByIndex);
+      const nextModel = foldModelStreamEvent(modelState, event.event, buffers);
       modelState.text = nextModel.text;
+      modelState.reasoning = nextModel.reasoning;
       modelState.usage = nextModel.usage;
       modelState.stopReason = nextModel.stopReason;
       return {
@@ -1001,33 +1005,6 @@ function providerName(model: Model): string {
 }
 function modelId(model: Model): string {
   return model.id ?? model.name;
-}
-function addUsage(a: Usage, b: Usage): Usage {
-  return {
-    inputTokens: a.inputTokens + b.inputTokens,
-    outputTokens: a.outputTokens + b.outputTokens,
-    ...(a.cacheReadInputTokens != null || b.cacheReadInputTokens != null
-      ? { cacheReadInputTokens: (a.cacheReadInputTokens ?? 0) + (b.cacheReadInputTokens ?? 0) }
-      : {}),
-    ...(a.cacheCreationInputTokens != null || b.cacheCreationInputTokens != null
-      ? {
-          cacheCreationInputTokens:
-            (a.cacheCreationInputTokens ?? 0) + (b.cacheCreationInputTokens ?? 0),
-        }
-      : {}),
-    ...(a.localCacheReadInputTokens != null || b.localCacheReadInputTokens != null
-      ? {
-          localCacheReadInputTokens:
-            (a.localCacheReadInputTokens ?? 0) + (b.localCacheReadInputTokens ?? 0),
-        }
-      : {}),
-    ...(a.localCacheReadOutputTokens != null || b.localCacheReadOutputTokens != null
-      ? {
-          localCacheReadOutputTokens:
-            (a.localCacheReadOutputTokens ?? 0) + (b.localCacheReadOutputTokens ?? 0),
-        }
-      : {}),
-  };
 }
 function subUsage(a: Usage, b: Usage): Usage {
   return {
@@ -1500,7 +1477,9 @@ export class AgentRuntime {
         name: tc.name,
         args: tc.args,
       }));
-      const assistantContent: ContentPart[] = [];
+      // Reasoning leads the assistant turn so providers that sign it (Anthropic
+      // extended thinking) accept the tool calls that follow.
+      const assistantContent: ContentPart[] = [...(turn.reasoning ?? [])];
       if (turn.text)
         assistantContent.push({
           type: 'text',
@@ -2341,9 +2320,9 @@ export class AgentRuntime {
     const w = ch.writer;
     const state = createSignal<AgentRunView>(initialAgentRunView());
     const modelState = initialModelStreamState();
-    const textByIndex = new Map<number, string>();
+    const buffers = createModelStreamBuffers();
     const onEvent = (ev: AgentEvent) => {
-      state.set((current) => foldAgentEvent(current, modelState, ev, textByIndex));
+      state.set((current) => foldAgentEvent(current, modelState, ev, buffers));
       void w.write(ev);
     };
     const result = this.#runWithOutput(

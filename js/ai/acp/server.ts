@@ -758,6 +758,14 @@ export class AcpServer {
               status: 'in_progress',
               rawInput: part.args,
             });
+          } else if (part.type === 'reasoning') {
+            if (part.text) {
+              await record.client.update({
+                sessionUpdate: 'agent_thought_chunk',
+                content: modelPartToAcp(part),
+                messageId,
+              });
+            }
           } else {
             await record.client.update({
               sessionUpdate: 'agent_message_chunk',
@@ -967,6 +975,11 @@ export class AcpServer {
     if (event.type === 'model_event' && event.event.type === 'text_delta') {
       await record.client.update({
         sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: event.event.text },
+      });
+    } else if (event.type === 'model_event' && event.event.type === 'reasoning_delta') {
+      await record.client.update({
+        sessionUpdate: 'agent_thought_chunk',
         content: { type: 'text', text: event.event.text },
       });
     } else if (event.type === 'tool_start') {

@@ -79,6 +79,38 @@ const result = await assembleResult(model.stream({
 console.log(result.stopReason);
 ```
 
+## Reasoning
+
+Reasoning models stream their deliberation separately from the answer, as
+`reasoning_delta` events. A block of reasoning may close with a
+`reasoning_end` carrying the provider's signature or an encrypted
+(`redactedData`) payload. The folded result keeps the parts in
+`result.reasoning`, and `usage.reasoningTokens` reports how many output
+tokens went to reasoning when the provider breaks that out (OpenAI-compatible
+APIs do; Anthropic bills thinking inside `outputTokens` without a split).
+
+```ts no_run
+import { anthropic } from 'fino:ai/model';
+
+const model = anthropic({ model: 'claude-sonnet-4-6' });
+const stream = model.stream({
+  messages: [{ role: 'user', content: 'Is 2^61 - 1 prime?' }],
+  providerOptions: { anthropic: { thinking: { type: 'enabled', budget_tokens: 4096 } } },
+});
+for await (const event of stream) {
+  if (event.type === 'reasoning_delta') showThinking(event.text);
+  if (event.type === 'text_delta') showAnswer(event.text);
+}
+```
+
+When you continue a tool-calling conversation yourself, put
+`result.reasoning` at the start of the assistant message, before its
+`tool_use` parts: Anthropic rejects a tool turn whose signed thinking was
+dropped. Agents do this for you, and surface reasoning as `model_event`s
+whose `event.type` is `reasoning_delta`; `streamText()` yields only answer
+text. Adapters without a reasoning input (OpenAI chat completions) drop
+reasoning parts from requests.
+
 ## Native Structured Output
 
 Native `responseFormat` is a provider request feature. It asks the adapter to

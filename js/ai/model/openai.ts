@@ -239,6 +239,22 @@ interface OpenAIStreamState {
   >;
   seenFinish: boolean;
 }
+/**
+ * Reasoning text on a chat-completions message or delta. OpenAI-compatible
+ * servers disagree on the field: DeepSeek and vLLM send `reasoning_content`,
+ * OpenRouter and Ollama send `reasoning`.
+ */
+function reasoningText(message: Record<string, unknown>): string {
+  if (typeof message.reasoning_content === 'string') return message.reasoning_content;
+  if (typeof message.reasoning === 'string') return message.reasoning;
+  return '';
+}
+/** `completion_tokens_details.reasoning_tokens`, when the server reports it. */
+function reasoningTokenCount(usage: Record<string, unknown>): number | undefined {
+  const details = usage.completion_tokens_details as Record<string, unknown> | undefined;
+  const count = details?.reasoning_tokens;
+  return typeof count === 'number' ? count : undefined;
+}
 function mapOpenAIEvent(event: SseEvent, state: OpenAIStreamState): StreamEvent[] {
   if (event.data === '[DONE]') return [];
   let chunk: Record<string, unknown>;
@@ -253,11 +269,13 @@ function mapOpenAIEvent(event: SseEvent, state: OpenAIStreamState): StreamEvent[
     const u = chunk.usage as Record<string, unknown>;
     const details = u.prompt_tokens_details as Record<string, number> | undefined;
     const cached = details?.cached_tokens ?? 0;
+    const reasoningTokens = reasoningTokenCount(u);
     results.push({
       type: 'usage',
       usage: {
         inputTokens: (u.prompt_tokens as number) ?? 0,
         outputTokens: (u.completion_tokens as number) ?? 0,
+        ...(reasoningTokens != null ? { reasoningTokens } : {}),
         ...(cached ? { cacheReadInputTokens: cached } : {}),
       },
     });
@@ -265,6 +283,10 @@ function mapOpenAIEvent(event: SseEvent, state: OpenAIStreamState): StreamEvent[
   }
   for (const choice of choices) {
     const delta = (choice.delta as Record<string, unknown>) ?? {};
+    const reasoning = reasoningText(delta);
+    if (reasoning) {
+      results.push({ type: 'reasoning_delta', index: 0, text: reasoning });
+    }
     if (typeof delta.content === 'string' && delta.content) {
       results.push({
         type: 'text_delta',
@@ -318,6 +340,7 @@ function normalizeOpenAIResponse(data: Record<string, unknown>): GenerateResult 
   const choice = choices[0] ?? {};
   const message = (choice.message as Record<string, unknown>) ?? {};
   const text = (message.content as string | null) ?? '';
+  const reasoning = reasoningText(message);
   const toolCalls: ToolCall[] = [];
   if (Array.isArray(message.tool_calls)) {
     for (const tc of message.tool_calls as Array<Record<string, unknown>>) {
@@ -336,13 +359,16 @@ function normalizeOpenAIResponse(data: Record<string, unknown>): GenerateResult 
   const usage = (data.usage as Record<string, unknown>) ?? {};
   const details = usage.prompt_tokens_details as Record<string, number> | undefined;
   const cached = details?.cached_tokens ?? 0;
+  const reasoningTokens = reasoningTokenCount(usage);
   return {
     text,
     toolCalls,
+    ...(reasoning ? { reasoning: [{ type: 'reasoning' as const, text: reasoning }] } : {}),
     stopReason: mapFinishReason((choice.finish_reason as string) ?? 'stop'),
     usage: {
       inputTokens: (usage.prompt_tokens as number) ?? 0,
       outputTokens: (usage.completion_tokens as number) ?? 0,
+      ...(reasoningTokens != null ? { reasoningTokens } : {}),
       ...(cached ? { cacheReadInputTokens: cached } : {}),
     },
     providerMetadata: { openai: data },

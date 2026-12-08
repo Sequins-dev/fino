@@ -302,6 +302,35 @@ describe('fino:ai/acp', () => {
     });
   });
 
+  it('streams model reasoning as agent_thought_chunk updates, separate from the message', async (t) => {
+    await withServer(
+      scriptedModel([
+        [{ type: 'reasoning_delta', index: 0, text: 'pondering' }, ...endTurn('answer')],
+      ]),
+      async (client, updates) => {
+        await client.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+        const created = (await client.call('session/new', { cwd: cwd(), mcpServers: [] })) as {
+          sessionId: string;
+        };
+        await client.call('session/prompt', {
+          sessionId: created.sessionId,
+          prompt: [{ type: 'text', text: 'think' }],
+        });
+        const chunks = (
+          updates as Array<{ update?: { sessionUpdate?: string; content?: { text?: string } } }>
+        )
+          .map((u) => u.update)
+          .filter(
+            (u) =>
+              u?.sessionUpdate === 'agent_thought_chunk' ||
+              u?.sessionUpdate === 'agent_message_chunk',
+          )
+          .map((u) => `${u!.sessionUpdate}:${u!.content?.text}`);
+        t.deepEqual(chunks, ['agent_thought_chunk:pondering', 'agent_message_chunk:answer']);
+      },
+    );
+  });
+
   it('initializes, creates an isolated session, and streams baseline prompt content', async (t) => {
     const requests: GenerateRequest[] = [];
     await withServer(
