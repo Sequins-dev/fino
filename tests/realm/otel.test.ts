@@ -50,16 +50,14 @@ describe('Realm OTel topics', () => {
     t.equal(result, 'hello', 'call returned correct result');
     const data = ev.value as {
       kind?: string;
-      topic?: string;
       domain?: string;
       operation?: string;
       phase?: string;
     };
     t.equal(data.kind, 'scheduled', 'call event carries kind');
-    t.equal(data.topic, T_REALM_CALL, 'event.topic matches subscription name');
     t.equal(data.domain, 'realm', 'event.domain is "realm"');
     t.equal(data.operation, 'call', 'event.operation is "call"');
-    t.equal(data.phase, 'start', 'event.phase is "start"');
+    t.equal(data.phase, undefined, 'tracing messages are shared across phases, so carry no phase');
   });
   it('fino.realm.call.end fires after call() resolves', async (t) => {
     const endTopic = topic(T_REALM_END);
@@ -74,15 +72,13 @@ describe('Realm OTel topics', () => {
     const data = ev.value as {
       kind?: string;
       durationMs?: number;
-      topic?: string;
-      phase?: string;
+      domain?: string;
     };
     t.equal(data.kind, 'scheduled', 'end event carries kind');
     t.ok(typeof data.durationMs === 'number' && data.durationMs >= 0, 'durationMs is non-negative');
-    t.equal(data.topic, T_REALM_END, 'end event.topic matches');
-    t.equal(data.phase, 'end', 'end event.phase is "end"');
+    t.equal(data.domain, 'realm', 'end event carries the operation identity');
   });
-  it('fino.realm.call.end fires with error:true when call() rejects', async (t) => {
+  it('fino.realm.call.end fires carrying the error when call() rejects', async (t) => {
     const endTopic = topic(T_REALM_END);
     const iter = endTopic[Symbol.asyncIterator]();
     const realm = new Realm<typeof errorFn>({
@@ -95,10 +91,10 @@ describe('Realm OTel topics', () => {
     const ev = await pendingEnd;
     iter.return!();
     const data = ev.value as {
-      error?: boolean;
+      error?: unknown;
       durationMs?: number;
     };
-    t.ok(data.error === true, 'end event has error:true on rejection');
+    t.ok(data.error instanceof Error, 'end event carries the rejection error');
     t.ok(typeof data.durationMs === 'number' && data.durationMs >= 0, 'durationMs present');
   });
 });

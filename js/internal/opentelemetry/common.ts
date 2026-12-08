@@ -36,6 +36,7 @@
 import { encodeHex } from 'fino:bytes';
 import { Context } from '../../context/index.ts';
 import { topic } from '../../context/topic.ts';
+import { runtimeEvent, runtimeTopicName } from '../diagnostics.ts';
 export { topic } from '../../context/topic.ts';
 /**
  * Open-ended key/value map of attributes attached to spans, logs, metrics, and resources.
@@ -4068,7 +4069,7 @@ export function otelTopic(signal: string, scope: ScopeInfo, ...suffixes: string[
  * ```
  */
 export function otelRuntimeTopic(domain: string, operation: string, phase: string): string {
-  return `otel:runtime:${encodeSegment(domain)}:${encodeSegment(operation)}:${encodeSegment(phase)}`;
+  return runtimeTopicName(domain, operation, phase);
 }
 /**
  * Wraps a runtime event payload with standard envelope fields for publishing.
@@ -4104,21 +4105,5 @@ export function otelRuntimeEvent<TPayload extends Record<string, unknown>>(
   phase: string;
   correlationId: unknown;
 } {
-  const topicName = otelRuntimeTopic(domain, operation, phase);
-  return {
-    schemaVersion: OTEL_SCHEMA_VERSION,
-    topic: topicName,
-    family: 'runtime',
-    domain,
-    operation,
-    phase,
-    correlationId:
-      payload.requestId ||
-      payload.lookupId ||
-      payload.connectId ||
-      payload.handshakeId ||
-      payload.spanId ||
-      null,
-    ...payload,
-  };
+  return runtimeEvent(domain, operation, phase, payload);
 }

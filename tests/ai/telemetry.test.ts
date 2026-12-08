@@ -9,6 +9,7 @@ import {
   BatchSpanProcessor,
   BatchLogRecordProcessor,
   TraceTopicInstrumentation,
+  GenAiInstrumentation,
   PeriodicExportingMetricReader,
   Resource,
 } from 'fino:opentelemetry/sdk';
@@ -92,7 +93,7 @@ describe('agent telemetry', () => {
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
       logRecordProcessors: [new BatchLogRecordProcessor(exporter, { scheduledDelayMillis: 0 })],
       metricReaders: [new PeriodicExportingMetricReader(exporter)],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
       resource: new Resource({ 'service.name': 'test' }),
     }).start();
     const echo = tool({
@@ -159,7 +160,7 @@ describe('agent telemetry', () => {
     const exporter = new InMemoryExporter();
     const sdk = new OtelSDK({
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const throwTool = tool({
       name: 'fail',
@@ -202,7 +203,7 @@ describe('agent telemetry', () => {
     const exporter = new InMemoryExporter();
     const sdk = new OtelSDK({
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const badTool = tool({
       name: 'bad',
@@ -239,7 +240,7 @@ describe('agent telemetry', () => {
     const sdk = new OtelSDK({
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
       metricReaders: [new PeriodicExportingMetricReader(exporter)],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const h = agent({ model: scriptModel([endTurn('hello')]) });
     await h.generate({
@@ -278,7 +279,7 @@ describe('agent telemetry', () => {
     const sdk = new OtelSDK({
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
       logRecordProcessors: [new BatchLogRecordProcessor(exporter, { scheduledDelayMillis: 0 })],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const h = agent({ model: scriptModel([endTurn('hi')]) });
     await h.generate({
@@ -308,7 +309,7 @@ describe('agent telemetry', () => {
     const sdk = new OtelSDK({
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
       logRecordProcessors: [new BatchLogRecordProcessor(exporter, { scheduledDelayMillis: 0 })],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const h = agent({
       model: scriptModel([endTurn('hi')]),
@@ -342,7 +343,7 @@ describe('agent telemetry', () => {
     const exporter = new InMemoryExporter();
     const sdk = new OtelSDK({
       spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
-      instrumentations: [new TraceTopicInstrumentation()],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
     }).start();
     const h = agent({
       model: scriptModel([endTurn('done')]),

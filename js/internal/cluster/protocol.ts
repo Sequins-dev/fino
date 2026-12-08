@@ -269,6 +269,11 @@ export type ClusterMessage =
       spawnReqId: string;
       parentPortId: string;
       config: SerializedSpawnConfig;
+      /**
+       * Trace context of the requesting node's spawn span (for example
+       * `{ traceparent }`), present only when telemetry was active there.
+       */
+      trace?: Record<string, string>;
     }
   | {
       t: 'SPAWN_ACK';
@@ -391,8 +396,18 @@ interface WireSpawnConfig {
   bootstrapData?: WireBootstrapData;
 }
 
+interface WireTraceEntry {
+  key?: string;
+  value?: string;
+}
+
+interface WireTrace {
+  entries: WireTraceEntry[];
+}
+
 interface WireEnvelope {
   kind: number;
+  trace?: WireTrace;
   nodeId?: string;
   load?: WireLoad;
   peers: WirePeer[];
@@ -450,6 +465,13 @@ const SpawnConfigMessage = defineMessage<WireSpawnConfig>({
   rules: { number: 3, type: RuleMessage, repeated: true },
   bootstrapData: { number: 4, type: BootstrapDataMessage, optional: true },
 });
+const TraceEntryMessage = defineMessage<WireTraceEntry>({
+  key: { number: 1, type: 'string', optional: true },
+  value: { number: 2, type: 'string', optional: true },
+});
+const TraceMessage = defineMessage<WireTrace>({
+  entries: { number: 1, type: TraceEntryMessage, repeated: true },
+});
 const EnvelopeMessage = defineMessage<WireEnvelope>({
   kind: { number: 1, type: 'enum' },
   nodeId: { number: 2, type: 'string', optional: true },
@@ -470,7 +492,41 @@ const EnvelopeMessage = defineMessage<WireEnvelope>({
   payload: { number: 17, type: 'bytes', repeated: true },
   seq: { number: 18, type: 'uint64', optional: true },
   payloadFormat: { number: 19, type: 'uint32', optional: true },
+  trace: { number: 20, type: TraceMessage, optional: true },
 });
+
+/** Upper bounds keeping a hostile trace carrier from inflating SPAWN frames. */
+const MAX_TRACE_ENTRIES = 8;
+const MAX_TRACE_TEXT = 1024;
+
+function encodeTrace(value: unknown): WireTrace {
+  if (!isRecord(value)) throw protocolError('trace must be an object');
+  const entries = Object.entries(value);
+  if (entries.length > MAX_TRACE_ENTRIES) throw protocolError('trace has too many entries');
+  return {
+    entries: entries.map(([key, entry]) => {
+      if (typeof entry !== 'string') throw protocolError('trace values must be strings');
+      if (key.length > MAX_TRACE_TEXT || entry.length > MAX_TRACE_TEXT) {
+        throw protocolError('trace entry is too long');
+      }
+      return { key, value: entry };
+    }),
+  };
+}
+
+function decodeTrace(value: WireTrace): Record<string, string> {
+  if (value.entries.length > MAX_TRACE_ENTRIES) throw protocolError('trace has too many entries');
+  const out: Record<string, string> = {};
+  for (const entry of value.entries) {
+    const key = requiredWireString(entry.key, 'trace.key');
+    const text = requiredWireString(entry.value, 'trace.value');
+    if (key.length > MAX_TRACE_TEXT || text.length > MAX_TRACE_TEXT) {
+      throw protocolError('trace entry is too long');
+    }
+    out[key] = text;
+  }
+  return out;
+}
 
 function stringArray(value: unknown, key: string): string[] {
   if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
@@ -656,6 +712,7 @@ function toWire(msg: ClusterMessage): WireEnvelope {
         spawnReqId: parseHandleId(msg.spawnReqId, 'spawnReqId'),
         parentPortId: parseClusterId(msg.parentPortId, 'parentPortId'),
         config: encodeSpawnConfig(msg.config),
+        ...(msg.trace === undefined ? {} : { trace: encodeTrace(msg.trace) }),
         ...base,
       };
     case 'SPAWN_ACK':
@@ -764,6 +821,7 @@ export function decode(bytes: Uint8Array | ArrayBuffer): ClusterMessage {
           'parentPortId',
         ),
         config: decodeSpawnConfig(value.config),
+        ...(value.trace === undefined ? {} : { trace: decodeTrace(value.trace) }),
       };
     case MessageKind.SPAWN_ACK: {
       const childPortId = requiredWireString(value.childPortId, 'childPortId');

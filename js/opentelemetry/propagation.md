@@ -115,7 +115,17 @@ When `W3CTraceContextPropagator.inject` is called, active baggage is serialized 
 
 `HttpServerInstrumentation` extracts trace context from incoming HTTP request headers automatically. The span it creates for the request is parented to the remote trace. Handler code runs inside the extracted span context.
 
-For other transports (raw TCP, WebSocket, message queues), you must call `inject` and `extract` yourself.
+The runtime also carries trace context across its own boundaries when the matching instrumentation is enabled:
+
+- **Realms and Facades:** call frames carry the caller's span context, so the child's `realm serve` span, its Facade calls, and the parent's Facade handlers stay in one trace.
+- **Jobs:** the enqueue span's context is stored with the job, and each run links to it.
+- **Workflows:** the start span's context is stored in the run state, and resumed segments link to it.
+- **Cluster:** `SPAWN` frames carry the requesting node's span context.
+- **Processes:** children receive `TRACEPARENT` and `TRACESTATE` in their environment.
+
+With telemetry off, nothing is injected: frames, job rows, run state, and child environments are unchanged.
+
+For other transports (raw TCP, WebSocket, external message queues), you must call `inject` and `extract` yourself.
 
 ## Dual context stores
 

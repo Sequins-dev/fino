@@ -37,6 +37,7 @@
  */
 import { Context } from '../../context/index.ts';
 import { Topic, topic } from '../../context/topic.ts';
+import { setActiveTraceContextGetter } from '../diagnostics.ts';
 import {
   Baggage,
   BaseProvider,
@@ -988,3 +989,6 @@ export function runWithActiveSpan<R>(span: Span, fn: () => R): R {
   );
 }
 registerActiveSpanContextGetter(getActiveSpanContext);
+// Producers outside the telemetry layer (fino:log) read the active trace through
+// the neutral diagnostics hook rather than importing this module.
+setActiveTraceContextGetter(getActiveSpanContext);

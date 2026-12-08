@@ -16,6 +16,13 @@
  * from *consuming* context (application code): the publisher never needs to
  * know which contexts downstream code cares about.
  *
+ * A `TracingTopic` (`tracingTopic(name)`) groups the `start`, `error`, and
+ * `end` topics of one operation. `trace(message, fn)` publishes a single
+ * shared message object through those phases around `fn`. That is the
+ * contract the runtime's own subsystems use to stay observable:
+ * OpenTelemetry instrumentations subscribe to these topics, and core code
+ * never imports a tracer. Without subscribers, `trace()` is exactly `fn()`.
+ *
  * ```ts no_run
  *   import { topic } from 'fino:context/topic';
  *   import { Context } from 'fino:context';
@@ -459,6 +466,198 @@ export class Topic<T = unknown> {
       return self.#runWithBindings(msg, index + 1, fn);
     });
   }
+}
+// ---------------------------------------------------------------------------
+// Tracing topics
+// ---------------------------------------------------------------------------
+/**
+ * Trace-context carriers an operation message may hold.
+ *
+ * Producers never interpret these fields; they only move them across a
+ * boundary. A subscriber such as an OpenTelemetry instrumentation writes the
+ * current trace context into `carrier` when the operation starts (so the
+ * producer can transmit or store it), reads `parent` as the remote parent of
+ * the operation, and reads each entry of `links` as a causal link. All three
+ * are plain string maps (for example `{ traceparent: '00-…' }`) so they
+ * survive structured cloning, JSON, and wire protocols unchanged.
+ *
+ * ```ts no_run
+ * import type { TraceCarriers } from 'fino:context/topic';
+ *
+ * const message: TraceCarriers = { carrier: {} };
+ * ```
+ */
+export interface TraceCarriers {
+  /** Empty map a subscriber fills with the started operation's trace context. */
+  carrier?: Record<string, string>;
+  /** Trace context received from another Realm, process, node, or store. */
+  parent?: Record<string, string>;
+  /** Trace contexts the operation is causally linked to but not parented by. */
+  links?: Array<Record<string, string>>;
+}
+/**
+ * Message fields a `TracingTopic` sets while tracing an operation.
+ *
+ * `trace()` assigns `error` before publishing on the `error` topic.
+ *
+ * ```ts no_run
+ * import type { TracingMessage } from 'fino:context/topic';
+ *
+ * const message: TracingMessage = {};
+ * ```
+ */
+export interface TracingMessage extends TraceCarriers {
+  /** The thrown value or rejection reason, set before `error` is published. */
+  error?: unknown;
+}
+const tracingRegistry = new Map<string, TracingTopic<any>>();
+/**
+ * A family of three topics describing one operation's lifecycle.
+ *
+ * `start`, `end`, and `error` are ordinary registry topics named
+ * `<name>:start`, `<name>:end`, and `<name>:error`, so existing subscribers and
+ * `subscribeMatching()` see them like any other topic. `trace(message, fn)`
+ * publishes the *same mutable message object* on `start` (entering every
+ * context bound to `start` for the duration of `fn`, including its awaited
+ * continuations), then on exactly one of `end` or `error` when `fn` settles.
+ * Because the object is shared, a subscriber can correlate phases by identity
+ * and the producer can attach outcome fields (status codes, token counts) to
+ * the message inside `fn` before it returns.
+ *
+ * When no topic in the family has a subscriber, `trace()` calls `fn` directly:
+ * no message is published and no context is entered, so producers can keep
+ * the call unconditional on hot paths. Build expensive messages only after
+ * checking `hasSubscribers`.
+ *
+ * ```ts no_run
+ * import { tracingTopic } from 'fino:context/topic';
+ *
+ * const queries = tracingTopic<{ sql: string; rows?: number }>('db:query');
+ * const rows = await queries.trace({ sql: 'select 1' }, async () => {
+ *   const result = [{ one: 1 }];
+ *   return result;
+ * });
+ * ```
+ */
+export class TracingTopic<T extends object = Record<string, unknown>> {
+  /** Published with the message before the operation runs. */
+  readonly start: Topic<T & TracingMessage>;
+  /**
+   * Published with the message once the operation settles, after `error` when
+   * it failed, so `end` subscribers observe every completion.
+   */
+  readonly end: Topic<T & TracingMessage>;
+  /** Published with the message (its `error` set) when the operation throws or rejects. */
+  readonly error: Topic<T & TracingMessage>;
+  /**
+   * Create a tracing family over the registry topics `<name>:start`,
+   * `<name>:end`, and `<name>:error`.
+   *
+   * Prefer `tracingTopic(name)`, which caches one instance per name.
+   *
+   * ```ts no_run
+   * import { TracingTopic } from 'fino:context/topic';
+   *
+   * const family = new TracingTopic('cache:fill');
+   * ```
+   */
+  constructor(name: string) {
+    this.start = topic(`${name}:start`);
+    this.end = topic(`${name}:end`);
+    this.error = topic(`${name}:error`);
+  }
+  /**
+   * Report whether any topic in the family has a subscriber.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * if (tracingTopic('db:query').hasSubscribers) {
+   *   // build a detailed message
+   * }
+   * ```
+   */
+  get hasSubscribers(): boolean {
+    return this.start.hasSubscribers || this.end.hasSubscribers || this.error.hasSubscribers;
+  }
+  /**
+   * Trace one operation: publish `message` on `start`, run `fn` inside the
+   * contexts bound to `start`, then publish the same object on `end`. A failure
+   * first sets `message.error` and publishes on `error`, then on `end`.
+   *
+   * Synchronous results publish `end` before returning. A thenable result
+   * publishes when it settles, and the returned promise resolves or rejects
+   * with the original outcome. Errors are always rethrown unchanged. With no
+   * subscribers, this is exactly `fn()`.
+   *
+   * ```ts no_run
+   * import { tracingTopic } from 'fino:context/topic';
+   *
+   * const jobs = tracingTopic<{ id: string; status?: string }>('app:job');
+   * const message = { id: 'job-1' } as { id: string; status?: string };
+   * await jobs.trace(message, async () => {
+   *   message.status = 'done';
+   * });
+   * ```
+   */
+  trace<R>(message: T & TracingMessage, fn: () => R): R {
+    if (!this.hasSubscribers) return fn();
+    const self = this;
+    return this.start.runWithValue(message, function runTraced(): R {
+      let result: R;
+      try {
+        result = fn();
+      } catch (error) {
+        message.error = error;
+        self.error.publish(message);
+        self.end.publish(message);
+        throw error;
+      }
+      if (
+        result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        typeof (result as { then?: unknown }).then === 'function'
+      ) {
+        return (result as unknown as PromiseLike<unknown>).then(
+          function onTracedResolve(value) {
+            self.end.publish(message);
+            return value;
+          },
+          function onTracedReject(error: unknown) {
+            message.error = error;
+            self.error.publish(message);
+            self.end.publish(message);
+            throw error;
+          },
+        ) as R;
+      }
+      self.end.publish(message);
+      return result;
+    });
+  }
+}
+/**
+ * Get or create the shared `TracingTopic` for `name`.
+ *
+ * Every call with the same name returns the same instance, whose phase topics
+ * are the registry topics `<name>:start`, `<name>:end`, and `<name>:error`.
+ *
+ * ```ts no_run
+ * import { tracingTopic } from 'fino:context/topic';
+ *
+ * const calls = tracingTopic<{ method: string }>('rpc:call');
+ * calls.start.subscribe((message) => console.log('calling', message.method));
+ * ```
+ */
+export function tracingTopic<T extends object = Record<string, unknown>>(
+  name: string,
+): TracingTopic<T> {
+  let family = tracingRegistry.get(name);
+  if (family === undefined) {
+    family = new TracingTopic<T>(name);
+    tracingRegistry.set(name, family);
+  }
+  return family as TracingTopic<T>;
 }
 // ---------------------------------------------------------------------------
 // Handle types

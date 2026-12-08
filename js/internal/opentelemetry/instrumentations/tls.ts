@@ -35,11 +35,8 @@
  *
  * @internal
  */
-import { topic } from '../../../context/topic.ts';
-import { nowUnixNano, otelRuntimeTopic } from '../common.ts';
-import type { Disposable, OtelSdkLike, RuntimeTlsEvent, SpanStatus } from '../common.ts';
-import { createRuntimeClientSpan } from './_runtime-client.ts';
-import { isTracerProviderContextEnabled } from '../traces.ts';
+import type { Disposable, OtelSdkLike, RuntimeTlsEvent } from '../common.ts';
+import { errorTypeAttributes, instrumentSpans, runtimeTopics } from './_topic-spans.ts';
 /**
  * Runtime TLS handshake instrumentation.
  *
@@ -69,113 +66,54 @@ import { isTracerProviderContextEnabled } from '../traces.ts';
  */
 export class TlsInstrumentation {
   /**
-   * Tracks in-flight TLS handshakes between their start and end/error events.
+   * Subscribes to the TLS handshake topics and streams completed spans to the sink.
    *
-   * Keyed by the handshake id carried on every `RuntimeTlsEvent`, each entry
-   * captures the peer hostname and port, the originating runtime request id and
-   * hop when the handshake belongs to an outgoing request, and the start
-   * timestamp used as the span's start time. Entries are inserted on
-   * `tls.handshake.start` and removed when the matching end or error event
-   * finishes the span, so the map only ever holds handshakes still negotiating.
+   * Each finished handshake produces one client span named
+   * `TLS <hostname>:<port>` with `server.address`, `server.port`,
+   * `tls.protocol.name` when negotiated, the originating `runtime.request_id`
+   * and `runtime.request_hop` when present, and `error.message` on failure. It
+   * also records one `fino.tls.handshake.duration` histogram point (seconds,
+   * `error.type` on failure).
    *
-   * @internal
-   */
-  #active = new Map<
-    string,
-    {
-      requestId?: string;
-      hop?: number;
-      hostname?: string;
-      port?: number;
-      startTimeUnixNano: number;
-    }
-  >();
-  /**
-   * Subscribes to the TLS handshake topics and streams completed spans to `sdk`.
-   *
-   * Attaches three subscriptions — start, end, and error — to the runtime's TLS
-   * handshake topics. `sdk` need only supply a `recordSpan` method; each finished
-   * handshake is passed to it as a client span named `TLS <hostname>:<port>`
-   * carrying `server.address`/`server.port`, the negotiated `tls.protocol.name`,
-   * the originating `runtime.request_id`/`runtime.request_hop` when the handshake
-   * belongs to an outgoing request, and `error.message` on failure. Successful
-   * handshakes get an `OK` status; failed ones get `ERROR` with the error text.
-   *
-   * The returned `Disposable` removes all three subscriptions; call its `dispose`
-   * during shutdown to detach cleanly. While the tracer provider context is
-   * disabled every callback is a no-op, so no spans are buffered when tracing is
-   * off.
+   * The returned disposable removes every subscription; dispose it during SDK
+   * shutdown.
    *
    * ```ts no_run
    * import { TlsInstrumentation } from 'internal:opentelemetry/instrumentations/tls';
    *
-   * const disposable = new TlsInstrumentation().enable({
-   *   recordSpan(span) {
-   *     console.log('tls span', span.name);
-   *   },
-   * });
-   *
-   * // Stop recording TLS handshake spans.
+   * const disposable = new TlsInstrumentation().enable(sdk);
    * disposable.dispose();
    * ```
    *
    * @internal
    */
   enable(sdk: OtelSdkLike): Disposable {
-    const onStart = topic<RuntimeTlsEvent>(otelRuntimeTopic('tls', 'handshake', 'start')).subscribe(
-      (event) => {
-        if (!isTracerProviderContextEnabled()) return;
-        this.#active.set(event.handshakeId, {
-          ...(event.requestId ? { requestId: event.requestId } : {}),
-          ...(event.hop !== undefined ? { hop: event.hop } : {}),
-          ...(event.hostname ? { hostname: event.hostname } : {}),
-          ...(event.port !== undefined ? { port: event.port } : {}),
-          startTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-        });
+    const protocol = (event: RuntimeTlsEvent) =>
+      event.protocol ? { 'tls.protocol.name': event.protocol } : {};
+    return instrumentSpans<RuntimeTlsEvent>(sdk, {
+      scope: 'tls',
+      topics: runtimeTopics('tls', 'handshake'),
+      key: (event) => event.handshakeId,
+      kind: 'client',
+      name: (start) => `TLS ${start.hostname}:${start.port}`,
+      attributes: (start) => ({
+        'server.address': start.hostname,
+        'server.port': start.port,
+        ...(start.requestId ? { 'runtime.request_id': start.requestId } : {}),
+        ...(typeof start.hop === 'number' ? { 'runtime.request_hop': start.hop } : {}),
+      }),
+      endAttributes: protocol,
+      errorAttributes: (event) => ({
+        ...protocol(event),
+        'error.message': String((event.error as Error)?.message || event.error),
+      }),
+      metrics: {
+        duration: {
+          name: 'fino.tls.handshake.duration',
+          description: 'Duration of TLS client handshakes',
+        },
+        attributes: (_start, end, failed) => errorTypeAttributes(end, failed),
       },
-    );
-    const finish = (event: RuntimeTlsEvent, status: SpanStatus) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const span = this.#active.get(event.handshakeId);
-      if (!span) return;
-      this.#active.delete(event.handshakeId);
-      sdk.recordSpan(
-        createRuntimeClientSpan(
-          `TLS ${span.hostname}:${span.port}`,
-          'tls',
-          event.resource,
-          span.startTimeUnixNano,
-          event.timeUnixNano || nowUnixNano(),
-          {
-            'server.address': span.hostname,
-            'server.port': span.port,
-            ...(event.protocol ? { 'tls.protocol.name': event.protocol } : {}),
-            ...(span.requestId ? { 'runtime.request_id': span.requestId } : {}),
-            ...(typeof span.hop === 'number' ? { 'runtime.request_hop': span.hop } : {}),
-            ...(event.error
-              ? { 'error.message': String((event.error as Error)?.message || event.error) }
-              : {}),
-          },
-          status,
-        ),
-      );
-    };
-    const onEnd = topic<RuntimeTlsEvent>(otelRuntimeTopic('tls', 'handshake', 'end')).subscribe(
-      (event) => finish(event, { code: 'OK' }),
-    );
-    const onError = topic<RuntimeTlsEvent>(otelRuntimeTopic('tls', 'handshake', 'error')).subscribe(
-      (event) =>
-        finish(event, {
-          code: 'ERROR',
-          message: String((event.error as Error)?.message || event.error),
-        }),
-    );
-    return {
-      dispose() {
-        onStart.dispose();
-        onEnd.dispose();
-        onError.dispose();
-      },
-    };
+    });
   }
 }

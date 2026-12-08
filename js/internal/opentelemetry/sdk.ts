@@ -69,6 +69,12 @@ import {
   SocketInstrumentation,
   TlsInstrumentation,
   JobsInstrumentation,
+  GenAiInstrumentation,
+  RealmInstrumentation,
+  WorkflowInstrumentation,
+  ProcessInstrumentation,
+  ClusterInstrumentation,
+  RetryInstrumentation,
 } from './instrumentations/index.ts';
 import { applyLogLimits } from './logs.ts';
 import {
@@ -1149,4 +1155,10 @@ export {
   SocketInstrumentation,
   TlsInstrumentation,
   JobsInstrumentation,
+  GenAiInstrumentation,
+  RealmInstrumentation,
+  WorkflowInstrumentation,
+  ProcessInstrumentation,
+  ClusterInstrumentation,
+  RetryInstrumentation,
 };

@@ -79,7 +79,12 @@ import { serialize } from 'internal:serializer';
 import { EnvelopeKind, type Envelope } from 'internal:realm/envelope';
 import type { ClusterClient } from 'internal:cluster/client';
 import { ClusterPort, getCluster } from 'fino:cluster';
-import { topic, otelRuntimeTopic, otelRuntimeEvent } from '../internal/opentelemetry/common.ts';
+import {
+  runtimeEvent as otelRuntimeEvent,
+  runtimeTopic,
+  runtimeTracingTopic,
+} from '../internal/diagnostics.ts';
+import type { TraceCarriers } from '../context/topic.ts';
 import { registerShutdownHook } from '../internal/shutdown.ts';
 import { transpile as transpileTypeScript } from '../format/typescript.ts';
 import {
@@ -89,11 +94,32 @@ import {
 } from 'internal:coverage';
 import { UnboundedChannel } from '../internal/stream.ts';
 import { SerialExecutor } from '../internal/serial-executor.ts';
-// Pre-cache OTel topic instances for realm lifecycle events.
-// Gated on hasSubscribers so realms that don't use OTel pay no cost.
-const _topicRealmSpawn = topic(otelRuntimeTopic('realm', 'spawn', 'start'));
-const _topicRealmCall = topic(otelRuntimeTopic('realm', 'call', 'start'));
-const _topicRealmCallEnd = topic(otelRuntimeTopic('realm', 'call', 'end'));
+// Realm lifecycle and RPC topics. Every producer gates on hasSubscribers (or
+// uses TracingTopic.trace, which does) so realms without telemetry pay nothing.
+const _topicRealmSpawn = runtimeTopic('realm', 'spawn', 'start');
+/** Message shared by the `realm.call` operation phases (parent side). */
+interface RealmCallMessage extends TraceCarriers {
+  domain: 'realm';
+  operation: 'call';
+  kind: string;
+  durationMs?: number;
+  error?: unknown;
+}
+/** Message shared by the `facade.call` operation phases (parent handler side). */
+interface FacadeServeMessage extends TraceCarriers {
+  specifier: string;
+  method: string;
+  mode: 'call' | 'stream' | 'sink';
+}
+const _realmCallOp = runtimeTracingTopic<RealmCallMessage>('realm', 'call');
+const _facadeServeOp = runtimeTracingTopic<FacadeServeMessage>('facade', 'serve');
+/** Wrap a Call payload with the trace carrier a subscriber filled, if any. */
+function _callPayload(args: unknown[], message: TraceCarriers | null): Record<string, unknown> {
+  const carrier = message?.carrier;
+  return carrier !== undefined && Object.keys(carrier).length > 0
+    ? { args, trace: carrier }
+    : { args };
+}
 // ---------------------------------------------------------------------------
 // Import rule types
 // ---------------------------------------------------------------------------
@@ -876,6 +902,16 @@ function _getOrCreateRpcRegistry(
     if (!entry) return false;
     const method = body.method ?? '';
     const args = body.args ?? [];
+    // A child with telemetry sends its facade-call span context as `trace`;
+    // the handler runs as a child of it.
+    const parent = (body as { trace?: Record<string, string> }).trace;
+    const serve = <R>(mode: FacadeServeMessage['mode'], fn: () => R): R =>
+      _facadeServeOp.hasSubscribers
+        ? _facadeServeOp.trace(
+            { specifier: body.specifier ?? '', method, mode, ...(parent ? { parent } : {}) },
+            fn,
+          )
+        : fn();
     if (envelope.kind === EnvelopeKind.SinkStart) {
       const sinkFn = entry.sinks.get(method);
       if (!sinkFn) {
@@ -884,7 +920,9 @@ function _getOrCreateRpcRegistry(
       }
       const source = new UnboundedChannel<unknown>();
       wsSources.set(reqId, source);
-      new Promise<unknown>((resolve) => resolve(sinkFn(args, source.reader))).then(
+      new Promise<unknown>((resolve) =>
+        resolve(serve('sink', () => sinkFn(args, source.reader))),
+      ).then(
         (result) => {
           wsSources.delete(reqId);
           _sendResult(port, registry, reqId, result);
@@ -900,7 +938,7 @@ function _getOrCreateRpcRegistry(
     if (streamFn) {
       let iterable: AsyncIterable<unknown>;
       try {
-        iterable = streamFn(...args);
+        iterable = serve('stream', () => streamFn(...args));
       } catch (err: unknown) {
         fail(reqId, err);
         return true;
@@ -913,7 +951,7 @@ function _getOrCreateRpcRegistry(
       fail(reqId, `No handler for ${body.specifier}#${method}`);
       return true;
     }
-    new Promise<unknown>((res) => res(scalarFn(...args))).then(
+    new Promise<unknown>((res) => res(serve('call', () => scalarFn(...args)))).then(
       (result) => {
         if (_isAsyncIterable(result)) {
           void streamOut(reqId, result as AsyncIterable<unknown>).catch(() => {});
@@ -2654,12 +2692,25 @@ export class Realm<F extends RealmFn = RealmFn> {
   call(...args: Parameters<F>): Promise<Awaited<ReturnType<F>>> {
     const callStart = performance.now();
     const kind = this.#kind;
+    // A subscriber fills `carrier` at start; it travels with the Call frame so
+    // the child's handling of the call joins the caller's trace.
+    const message: RealmCallMessage | null = _realmCallOp.hasSubscribers
+      ? { domain: 'realm', operation: 'call', kind, carrier: {} }
+      : null;
+    if (message === null) return this.#dispatchCall(kind, args, null);
+    return _realmCallOp.trace(message, () =>
+      this.#dispatchCall(kind, args, message).finally(() => {
+        message.durationMs = performance.now() - callStart;
+      }),
+    );
+  }
+  /** Send one Call frame to the child and settle with its response. @internal */
+  #dispatchCall(
+    kind: string,
+    args: unknown[],
+    message: RealmCallMessage | null,
+  ): Promise<Awaited<ReturnType<F>>> {
     this.#activeCalls++;
-    // Capture at call time so the end event is always published when start was.
-    const startPublished = _topicRealmCall.hasSubscribers;
-    if (startPublished) {
-      _topicRealmCall.publish(otelRuntimeEvent('realm', 'call', 'start', { kind }));
-    }
     let base: Promise<Awaited<ReturnType<F>>>;
     if (kind === 'scheduled') {
       const port = this.port as RealmPort;
@@ -2680,7 +2731,7 @@ export class Realm<F extends RealmFn = RealmFn> {
           return true;
         });
         port.start();
-        port._postControl(EnvelopeKind.Call, 0, { args });
+        port._postControl(EnvelopeKind.Call, 0, _callPayload(args, message));
         void this.#scheduledCompletion!.then(
           () => {
             if (settled) return;
@@ -2736,7 +2787,7 @@ export class Realm<F extends RealmFn = RealmFn> {
             });
             clusterPort.addEventListener('message', handler as any);
             clusterPort.start();
-            clusterPort._postControl(EnvelopeKind.Call, 0, { args });
+            clusterPort._postControl(EnvelopeKind.Call, 0, _callPayload(args, message));
           }),
       );
     } else {
@@ -2758,32 +2809,10 @@ export class Realm<F extends RealmFn = RealmFn> {
           return true;
         });
         port.start();
-        port._postControl(EnvelopeKind.Call, 0, { args });
+        port._postControl(EnvelopeKind.Call, 0, _callPayload(args, message));
       });
     }
-    const tracked = base.finally(() => this.#activeCalls--);
-    if (!startPublished && !_topicRealmCallEnd.hasSubscribers) return tracked;
-    return tracked.then(
-      (result) => {
-        _topicRealmCallEnd.publish(
-          otelRuntimeEvent('realm', 'call', 'end', {
-            kind,
-            durationMs: performance.now() - callStart,
-          }),
-        );
-        return result;
-      },
-      (err: unknown) => {
-        _topicRealmCallEnd.publish(
-          otelRuntimeEvent('realm', 'call', 'end', {
-            kind,
-            durationMs: performance.now() - callStart,
-            error: true,
-          }),
-        );
-        throw err;
-      },
-    );
+    return base.finally(() => this.#activeCalls--);
   }
   /**
    * Signal the child realm to stop.

@@ -50,6 +50,44 @@ import { nativeSend } from 'internal:thread-port';
 import { encodeEnvelope, EnvelopeKind } from 'internal:realm/envelope';
 import { serialize } from 'internal:serializer';
 import { UnboundedChannel } from 'internal:stream';
+import { runtimeTracingTopic } from 'internal:diagnostics';
+import type { TraceCarriers } from 'fino:context/topic';
+
+/** Message shared by the `facade.call` operation phases (child caller side). */
+interface FacadeCallMessage extends TraceCarriers {
+  specifier: string;
+  method: string;
+  mode: 'call' | 'stream' | 'sink';
+}
+const _facadeCallOp = runtimeTracingTopic<FacadeCallMessage>('facade', 'call');
+
+/**
+ * Request payload for a facade call; carries the caller's trace context as
+ * `trace` only when a telemetry subscriber filled the carrier.
+ */
+function _requestPayload(
+  specifier: string,
+  method: string,
+  args: unknown[],
+  message: FacadeCallMessage | null,
+): Record<string, unknown> {
+  const carrier = message?.carrier;
+  return carrier !== undefined && Object.keys(carrier).length > 0
+    ? { specifier, method, args, trace: carrier }
+    : { specifier, method, args };
+}
+
+/** Run `send` inside a `facade.call` operation when it has subscribers. */
+function _traced<R>(
+  specifier: string,
+  method: string,
+  mode: FacadeCallMessage['mode'],
+  send: (message: FacadeCallMessage | null) => R,
+): R {
+  if (!_facadeCallOp.hasSubscribers) return send(null);
+  const message: FacadeCallMessage = { specifier, method, mode, carrier: {} };
+  return _facadeCallOp.trace(message, () => send(message));
+}
 // ---------------------------------------------------------------------------
 // Transport selection
 //
@@ -177,13 +215,19 @@ function _sendControl(kind: number, reqId: number, payload: unknown): void {
  * ```
  */
 export function call(specifier: string, method: string, args: unknown[]): Promise<unknown> {
-  const reqId = _nextId++;
-  return new Promise<unknown>((resolve, reject) => {
-    _pending.set(reqId, {
-      resolve,
-      reject,
+  return _traced(specifier, method, 'call', (message) => {
+    const reqId = _nextId++;
+    return new Promise<unknown>((resolve, reject) => {
+      _pending.set(reqId, {
+        resolve,
+        reject,
+      });
+      _sendControl(
+        EnvelopeKind.RpcRequest,
+        reqId,
+        _requestPayload(specifier, method, args, message),
+      );
     });
-    _sendControl(EnvelopeKind.RpcRequest, reqId, { specifier, method, args });
   });
 }
 /**
@@ -314,11 +358,17 @@ export function callStream(
   method: string,
   args: unknown[],
 ): AsyncIterable<unknown> {
-  const reqId = _nextId++;
-  const channel = new UnboundedChannel<unknown>();
-  _pendingStreams.set(reqId, channel);
-  _sendControl(EnvelopeKind.RpcStreamRequest, reqId, { specifier, method, args });
-  return channel.reader;
+  return _traced(specifier, method, 'stream', (message) => {
+    const reqId = _nextId++;
+    const channel = new UnboundedChannel<unknown>();
+    _pendingStreams.set(reqId, channel);
+    _sendControl(
+      EnvelopeKind.RpcStreamRequest,
+      reqId,
+      _requestPayload(specifier, method, args, message),
+    );
+    return channel.reader;
+  });
 }
 /**
  * Deliver a chunk to a pending streaming call.
@@ -576,11 +626,13 @@ const _pendingSinks = new Map<number, WriteSink>();
  * ```
  */
 export function callSink(specifier: string, method: string, args: unknown[]): WriteSink {
-  const reqId = _nextId++;
-  const sink = new WriteSink(reqId);
-  _pendingSinks.set(reqId, sink);
-  _sendControl(EnvelopeKind.SinkStart, reqId, { specifier, method, args });
-  return sink;
+  return _traced(specifier, method, 'sink', (message) => {
+    const reqId = _nextId++;
+    const sink = new WriteSink(reqId);
+    _pendingSinks.set(reqId, sink);
+    _sendControl(EnvelopeKind.SinkStart, reqId, _requestPayload(specifier, method, args, message));
+    return sink;
+  });
 }
 /**
  * Settle a sink's result promise with a successful value.

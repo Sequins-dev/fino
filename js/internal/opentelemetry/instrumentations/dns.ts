@@ -37,11 +37,8 @@
  *
  * @internal
  */
-import { topic } from '../../../context/topic.ts';
-import { nowUnixNano, otelRuntimeTopic } from '../common.ts';
-import type { Disposable, OtelSdkLike, RuntimeDnsEvent, SpanStatus } from '../common.ts';
-import { createRuntimeClientSpan } from './_runtime-client.ts';
-import { isTracerProviderContextEnabled } from '../traces.ts';
+import type { Disposable, OtelSdkLike, RuntimeDnsEvent } from '../common.ts';
+import { errorTypeAttributes, instrumentSpans, runtimeTopics } from './_topic-spans.ts';
 /**
  * Turns runtime DNS lookup events into client spans.
  *
@@ -71,116 +68,54 @@ import { isTracerProviderContextEnabled } from '../traces.ts';
  */
 export class DnsInstrumentation {
   /**
-   * In-flight lookups awaiting an end or error event, keyed by lookup id.
-   *
-   * A start event inserts an entry carrying the fields needed to build the span
-   * later: the hostname, the optional originating request id and hop, and the
-   * lookup's start timestamp in Unix nanoseconds. The matching end or error
-   * event reads and deletes the entry so each lookup produces exactly one span
-   * and the map does not accumulate stale entries. Entries are only inserted
-   * while recording is enabled, so lookups that begin while tracing is paused
-   * are never tracked.
-   *
-   * @internal
-   */
-  #active = new Map<
-    string,
-    {
-      requestId?: string;
-      hop?: number;
-      hostname?: string;
-      startTimeUnixNano: number;
-    }
-  >();
-  /**
    * Subscribes to the DNS lookup topics and streams completed spans to the sink.
    *
-   * Each finished lookup produces one client span named `DNS <hostname>`. The
-   * span's timestamps come from the start and end/error events, and its
-   * attributes are populated only where data is available:
-   * `dns.question.name` from the hostname, `dns.answer.address` from the
-   * resolved address, `net.sock.family` from the socket family,
-   * `runtime.request_id` and `runtime.request_hop` when the lookup was
-   * triggered inside an instrumented request, and `error.message` on failure.
-   * End events yield an `OK` status; error events yield an `ERROR` status
-   * carrying the error message. When an active trace context exists the span is
-   * parented to it, otherwise it starts a fresh trace.
+   * Each finished lookup produces one client span named `DNS <hostname>`
+   * carrying `dns.question.name`, `dns.answer.address` and `net.sock.family`
+   * when resolved, `runtime.request_id`/`runtime.request_hop` when triggered
+   * inside an instrumented request, and `error.message` on failure. End events
+   * yield an `OK` status and error events an `ERROR` status with the message.
+   * Each lookup also records one `dns.lookup.duration` histogram point
+   * (seconds, `error.type` on failure). The span joins the trace active when
+   * the lookup started, or starts a new one.
    *
-   * Call this exactly once per instance. The returned disposable removes all
-   * three topic subscriptions and must be invoked during SDK shutdown to avoid
-   * leaking them; dropping the reference without disposing leaves the
-   * instrumentation subscribed for the lifetime of the process.
+   * The returned disposable removes every subscription; dispose it during SDK
+   * shutdown.
    *
    * ```ts no_run
    * import { DnsInstrumentation } from 'internal:opentelemetry/instrumentations/dns';
    *
-   * const disposable = new DnsInstrumentation().enable({
-   *   recordSpan(span) {
-   *     if (span.status?.code === 'ERROR') {
-   *       console.warn('DNS lookup failed:', span.attributes['error.message']);
-   *     }
-   *   },
-   * });
-   *
+   * const disposable = new DnsInstrumentation().enable(sdk);
    * disposable.dispose();
    * ```
    *
    * @internal
    */
   enable(sdk: OtelSdkLike): Disposable {
-    const onStart = topic<RuntimeDnsEvent>(otelRuntimeTopic('dns', 'lookup', 'start')).subscribe(
-      (event) => {
-        if (!isTracerProviderContextEnabled()) return;
-        this.#active.set(event.lookupId, {
-          ...(event.requestId ? { requestId: event.requestId } : {}),
-          ...(event.hop !== undefined ? { hop: event.hop } : {}),
-          ...(event.hostname ? { hostname: event.hostname } : {}),
-          startTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-        });
+    const resolved = (event: RuntimeDnsEvent) => ({
+      ...(event.address ? { 'dns.answer.address': event.address } : {}),
+      ...(event.family ? { 'net.sock.family': event.family } : {}),
+    });
+    return instrumentSpans<RuntimeDnsEvent>(sdk, {
+      scope: 'dns',
+      topics: runtimeTopics('dns', 'lookup'),
+      key: (event) => event.lookupId,
+      kind: 'client',
+      name: (start) => `DNS ${start.hostname}`,
+      attributes: (start) => ({
+        'dns.question.name': start.hostname,
+        ...(start.requestId ? { 'runtime.request_id': start.requestId } : {}),
+        ...(typeof start.hop === 'number' ? { 'runtime.request_hop': start.hop } : {}),
+      }),
+      endAttributes: resolved,
+      errorAttributes: (event) => ({
+        ...resolved(event),
+        'error.message': String((event.error as Error)?.message || event.error),
+      }),
+      metrics: {
+        duration: { name: 'dns.lookup.duration', description: 'Duration of DNS lookups' },
+        attributes: (_start, end, failed) => errorTypeAttributes(end, failed),
       },
-    );
-    const finish = (event: RuntimeDnsEvent, status: SpanStatus) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const span = this.#active.get(event.lookupId);
-      if (!span) return;
-      this.#active.delete(event.lookupId);
-      sdk.recordSpan(
-        createRuntimeClientSpan(
-          `DNS ${span.hostname}`,
-          'dns',
-          event.resource,
-          span.startTimeUnixNano,
-          event.timeUnixNano || nowUnixNano(),
-          {
-            'dns.question.name': span.hostname,
-            ...(event.address ? { 'dns.answer.address': event.address } : {}),
-            ...(event.family ? { 'net.sock.family': event.family } : {}),
-            ...(span.requestId ? { 'runtime.request_id': span.requestId } : {}),
-            ...(typeof span.hop === 'number' ? { 'runtime.request_hop': span.hop } : {}),
-            ...(event.error
-              ? { 'error.message': String((event.error as Error)?.message || event.error) }
-              : {}),
-          },
-          status,
-        ),
-      );
-    };
-    const onEnd = topic<RuntimeDnsEvent>(otelRuntimeTopic('dns', 'lookup', 'end')).subscribe(
-      (event) => finish(event, { code: 'OK' }),
-    );
-    const onError = topic<RuntimeDnsEvent>(otelRuntimeTopic('dns', 'lookup', 'error')).subscribe(
-      (event) =>
-        finish(event, {
-          code: 'ERROR',
-          message: String((event.error as Error)?.message || event.error),
-        }),
-    );
-    return {
-      dispose() {
-        onStart.dispose();
-        onEnd.dispose();
-        onError.dispose();
-      },
-    };
+    });
   }
 }

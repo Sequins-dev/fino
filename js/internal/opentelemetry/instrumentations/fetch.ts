@@ -46,10 +46,13 @@
  *
  * @internal
  */
-import { topic } from '../../../context/topic.ts';
-import { nowUnixNano, otelRuntimeTopic, randomHex, snapshotCarrier } from '../common.ts';
-import type { Disposable, OtelSdkLike, RuntimeHttpRequestEvent, SpanStatus } from '../common.ts';
-import { getActiveSpanContext, isTracerProviderContextEnabled } from '../traces.ts';
+import type { Disposable, OtelSdkLike, RuntimeHttpRequestEvent } from '../common.ts';
+import {
+  definedAttributes,
+  errorTypeAttributes,
+  instrumentSpans,
+  runtimeTopics,
+} from './_topic-spans.ts';
 /**
  * Runtime fetch client instrumentation.
  *
@@ -83,149 +86,61 @@ import { getActiveSpanContext, isTracerProviderContextEnabled } from '../traces.
  */
 export class FetchInstrumentation {
   /**
-   * Map of in-flight fetch requests keyed by runtime request id.
+   * Subscribe to the fetch request topics and begin recording client spans.
    *
-   * Each entry captures the span state allocated at request start — trace id,
-   * span id, parent span id, start timestamp, span kind, method and url when
-   * known, and a snapshot of the headers injected by the propagator — and is
-   * removed when the matching end or error event finalizes the span. Entries only
-   * exist for requests observed while recording was enabled, which is why finish
-   * handlers tolerate a missing entry. This state is internal to the running
-   * instrumentation and has no application-facing contract.
+   * At request start a span id is allocated (joining the active trace when one
+   * exists) and its context is injected into the outgoing request headers via
+   * the SDK propagator, so the remote server sees a `traceparent`. The
+   * finished span is named `<METHOD> <url>` with `http.request.method`,
+   * `url.full`, `http.response.status_code`, and `error.message` on network
+   * failure, and carries the injected headers as `injectedHeaders`. Status is
+   * `ERROR` for 5xx responses and failures. Each request also records one
+   * `http.client.request.duration` histogram point (seconds, by method and
+   * status code).
    *
-   * @internal
-   */
-  #active = new Map<
-    string,
-    {
-      traceId: string;
-      spanId: string;
-      parentSpanId: string | null;
-      startTimeUnixNano: number;
-      kind: string;
-      method?: string;
-      url?: string;
-      injectedHeaders: Record<string, unknown>;
-    }
-  >();
-  /**
-   * Subscribe to the fetch lifecycle topics and begin emitting client spans.
-   *
-   * The supplied SDK must expose a `propagator` with an `inject(carrier, ctx)`
-   * method and a `recordSpan(span)` sink. On each `fetch.request.start` the
-   * propagator injects trace headers into the outgoing request's header carrier;
-   * on `fetch.request.end` or `fetch.request.error` the finished span is passed
-   * to `recordSpan`. Completed spans use client kind, are named `<method> <url>`,
-   * and carry `http.request.method`, `url.full`, `http.response.status_code`,
-   * and `error.message` attributes when those fields are present, along with the
-   * request resource and the snapshot of injected headers. End events with a
-   * status of 500 or above are recorded with an `ERROR` status whose message is
-   * the status code; error events are recorded with `ERROR` and the error's
-   * message; all other completions are `OK`.
-   *
-   * Nothing is emitted while tracer-provider context recording is disabled: both
-   * the start and finish handlers check the recording flag and return early, so
-   * toggling recording at runtime cleanly starts and stops span production. The
-   * returned disposable tears down all three topic subscriptions; call it to
-   * fully detach the instrumentation.
+   * The returned disposable removes every subscription.
    *
    * ```ts no_run
    * import { FetchInstrumentation } from 'internal:opentelemetry/instrumentations/fetch';
    *
-   * const disposable = new FetchInstrumentation().enable({
-   *   propagator: {
-   *     inject(carrier, ctx) { carrier.traceparent = `00-${ctx.traceId}-${ctx.spanId}-01`; },
-   *   },
-   *   recordSpan(span) {
-   *     console.log(span.name, span.attributes?.['http.response.status_code'], span.status?.code);
-   *   },
-   * });
-   *
-   * await fetch('https://example.com/health');
-   * disposable.dispose();
+   * const handle = new FetchInstrumentation().enable(sdk);
+   * handle.dispose();
    * ```
    *
    * @internal
    */
   enable(sdk: OtelSdkLike): Disposable {
-    const onStart = topic<RuntimeHttpRequestEvent>(
-      otelRuntimeTopic('fetch', 'request', 'start'),
-    ).subscribe((event) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const parent = getActiveSpanContext();
-      const traceId = parent?.traceId || randomHex(32);
-      const spanId = randomHex(16);
-      const carrier = event.headers || {};
-      sdk.propagator.inject(carrier, {
-        traceId,
-        spanId,
-        traceFlags: 1,
-      });
-      this.#active.set(event.requestId, {
-        traceId,
-        spanId,
-        parentSpanId: parent?.spanId || null,
-        startTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-        kind: 'client',
-        ...(event.method ? { method: event.method } : {}),
-        ...(event.url ? { url: event.url } : {}),
-        injectedHeaders: snapshotCarrier(carrier),
-      });
-    });
-    const finish = (event: RuntimeHttpRequestEvent, status: SpanStatus) => {
-      if (!isTracerProviderContextEnabled()) return;
-      const span = this.#active.get(event.requestId);
-      if (!span) return;
-      this.#active.delete(event.requestId);
-      sdk.recordSpan({
-        name: `${span.method} ${span.url}`,
-        kind: 'client',
-        traceId: span.traceId,
-        spanId: span.spanId,
-        parentSpanId: span.parentSpanId,
-        startTimeUnixNano: span.startTimeUnixNano,
-        endTimeUnixNano: event.timeUnixNano || nowUnixNano(),
-        attributes: {
-          ...(span.method ? { 'http.request.method': span.method } : {}),
-          ...(span.url ? { 'url.full': span.url } : {}),
-          ...(event.statusCode ? { 'http.response.status_code': event.statusCode } : {}),
-          ...(event.error
-            ? { 'error.message': String((event.error as Error)?.message || event.error) }
-            : {}),
-        },
-        scope: { name: 'fetch' },
-        ...(event.resource ? { resource: event.resource } : {}),
-        injectedHeaders: span.injectedHeaders,
-        status,
-      });
-    };
-    const onEnd = topic<RuntimeHttpRequestEvent>(
-      otelRuntimeTopic('fetch', 'request', 'end'),
-    ).subscribe((event) => {
-      finish(
-        event,
-        (event.statusCode || 0) >= 500
-          ? {
-              code: 'ERROR',
-              message: String(event.statusCode),
-            }
+    return instrumentSpans<RuntimeHttpRequestEvent>(sdk, {
+      scope: 'fetch',
+      topics: runtimeTopics('fetch', 'request'),
+      key: (event) => event.requestId,
+      kind: 'client',
+      name: (start) => `${start.method} ${start.url}`,
+      attributes: (start) => ({
+        ...(start.method ? { 'http.request.method': start.method } : {}),
+        ...(start.url ? { 'url.full': start.url } : {}),
+      }),
+      endAttributes: (end) =>
+        end.statusCode ? { 'http.response.status_code': end.statusCode } : {},
+      inject: (start) => start.headers || {},
+      snapshotInjected: true,
+      status: (end) =>
+        (end.statusCode || 0) >= 500
+          ? { code: 'ERROR', message: String(end.statusCode) }
           : { code: 'OK' },
-      );
-    });
-    const onError = topic<RuntimeHttpRequestEvent>(
-      otelRuntimeTopic('fetch', 'request', 'error'),
-    ).subscribe((event) => {
-      finish(event, {
-        code: 'ERROR',
-        message: String((event.error as Error)?.message || event.error),
-      });
-    });
-    return {
-      dispose() {
-        onStart.dispose();
-        onEnd.dispose();
-        onError.dispose();
+      activate: false,
+      metrics: {
+        duration: {
+          name: 'http.client.request.duration',
+          description: 'Duration of HTTP client requests',
+        },
+        attributes: (start, end, failed) =>
+          definedAttributes({
+            'http.request.method': start.method,
+            'http.response.status_code': failed ? undefined : end?.statusCode,
+            ...errorTypeAttributes(end, failed),
+          }),
       },
-    };
+    });
   }
 }

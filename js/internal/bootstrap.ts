@@ -72,6 +72,7 @@ import {
   recordRealmState,
 } from 'internal:scheduler-native';
 import { EnvelopeKind } from 'internal:realm/envelope';
+import { runtimeTracingTopic } from 'internal:diagnostics';
 import { wakeFd } from 'internal:async-runtime';
 import { registerRealmProfiling } from 'internal:process-profiler';
 import { env } from '../process.ts';
@@ -510,7 +511,7 @@ if (_childEntry) {
   // Start the port early so control frames — a termination request, or a call
   // that arrives before the entry module finishes loading — are observed during
   // module loading. An early call is queued and replayed once its handler is up.
-  let _earlyCall: unknown[] | null = null;
+  let _earlyCall: { args?: unknown[]; trace?: Record<string, string> } | null = null;
   let _callHandlerInstalled = false;
   if (_childPort !== undefined) {
     _childPort.start();
@@ -521,7 +522,7 @@ if (_childEntry) {
         return true;
       }
       if (envelope.kind === EnvelopeKind.Call && !_callHandlerInstalled) {
-        _earlyCall = ((value ?? {}) as { args?: unknown[] }).args ?? [];
+        _earlyCall = (value ?? {}) as { args?: unknown[]; trace?: Record<string, string> };
         return true;
       }
       return false;
@@ -600,8 +601,19 @@ if (_childEntry) {
         // replying with its result. _childDone is set after the function
         // returns; do NOT set it here.
         const _fn = _entryCallable;
-        const _invoke = (args: unknown[]): void => {
-          new Promise<unknown>((res) => res(_fn(...args))).then(
+        // `realm.serve` traces this Realm answering its parent's call; a
+        // parent with telemetry sends its span context as `trace`.
+        const _serveOp = runtimeTracingTopic<{ parent?: Record<string, string> }>('realm', 'serve');
+        const _invoke = (frame: { args?: unknown[]; trace?: Record<string, string> }): void => {
+          const args = frame.args ?? [];
+          const run = () => _fn(...args);
+          new Promise<unknown>((res) =>
+            res(
+              _serveOp.hasSubscribers
+                ? _serveOp.trace(frame.trace ? { parent: frame.trace } : {}, run)
+                : run(),
+            ),
+          ).then(
             function _callOk(result: unknown) {
               _childPort!._postControl(EnvelopeKind.CallResult, 0, result);
               _childDone = true;
@@ -618,7 +630,7 @@ if (_childEntry) {
         };
         _childPort._addControlHandler((envelope, value) => {
           if (envelope.kind !== EnvelopeKind.Call) return false;
-          _invoke(((value ?? {}) as { args?: unknown[] }).args ?? []);
+          _invoke((value ?? {}) as { args?: unknown[]; trace?: Record<string, string> });
           return true;
         });
         // Stop the early-call queue and replay anything it captured.

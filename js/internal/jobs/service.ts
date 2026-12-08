@@ -64,18 +64,42 @@ import {
   type WorkflowWait,
 } from '../../workflow.ts';
 import type { Store } from '../../store.ts';
-import { topic, otelRuntimeTopic, otelRuntimeEvent } from '../opentelemetry/common.ts';
+import {
+  runtimeEvent as otelRuntimeEvent,
+  runtimeTopic,
+  runtimeTracingTopic,
+} from '../diagnostics.ts';
+import type { TraceCarriers } from '../../context/topic.ts';
+import { runtimeLogger } from '../runtime-log.ts';
 
-const _topicEnqueue = topic(otelRuntimeTopic('jobs', 'job', 'enqueue'));
-const _topicStart = topic(otelRuntimeTopic('jobs', 'job', 'start'));
-const _topicEnd = topic(otelRuntimeTopic('jobs', 'job', 'end'));
-const _topicRetry = topic(otelRuntimeTopic('jobs', 'job', 'retry'));
-const _topicDead = topic(otelRuntimeTopic('jobs', 'job', 'dead'));
-const _topicPark = topic(otelRuntimeTopic('jobs', 'job', 'park'));
-const _topicCancel = topic(otelRuntimeTopic('jobs', 'job', 'cancel'));
-const _topicRequeue = topic(otelRuntimeTopic('jobs', 'job', 'requeue'));
-const _topicScheduleFire = topic(otelRuntimeTopic('jobs', 'schedule', 'fire'));
-const _topicLeaseExpire = topic(otelRuntimeTopic('jobs', 'lease', 'expire'));
+const jobsLog = runtimeLogger('fino:jobs');
+
+/** Message shared by the `jobs.enqueue` operation phases. */
+interface EnqueueMessage extends TraceCarriers {
+  task: string;
+  queue: string;
+  jobId?: string;
+  deduped?: boolean;
+}
+/** Message shared by the `jobs.job` (run) operation phases. */
+interface RunMessage extends TraceCarriers {
+  jobId: string;
+  task: string;
+  queue: string;
+  attempt: number;
+  durationMs?: number;
+  status?: string;
+}
+const _enqueueOp = runtimeTracingTopic<EnqueueMessage>('jobs', 'enqueue');
+const _runOp = runtimeTracingTopic<RunMessage>('jobs', 'job');
+const _topicEnqueue = runtimeTopic('jobs', 'job', 'enqueue');
+const _topicRetry = runtimeTopic('jobs', 'job', 'retry');
+const _topicDead = runtimeTopic('jobs', 'job', 'dead');
+const _topicPark = runtimeTopic('jobs', 'job', 'park');
+const _topicCancel = runtimeTopic('jobs', 'job', 'cancel');
+const _topicRequeue = runtimeTopic('jobs', 'job', 'requeue');
+const _topicScheduleFire = runtimeTopic('jobs', 'schedule', 'fire');
+const _topicLeaseExpire = runtimeTopic('jobs', 'lease', 'expire');
 
 /**
  * A destination the scheduler can dispatch claimed jobs to.
@@ -378,17 +402,35 @@ export class JobsService {
   async push(task: string, input: unknown, opts: PushOptions = {}): Promise<JobRecord> {
     if (this.#closed) throw new Error('jobs service is closed');
     const retry = retryPolicy(opts.retry);
-    const { job, deduped } = await this.#store.insertJob({
-      queue: opts.queue ?? 'default',
-      task,
-      input,
-      runAt: toRunAt(opts.delay),
-      priority: opts.priority ?? 0,
-      maxAttempts: retry.maxAttempts,
-      backoff: retry,
-      timeoutMs: opts.timeoutMs ?? null,
-      dedupeKey: opts.key ?? null,
-    });
+    const queue = opts.queue ?? 'default';
+    const insert = (traceContext?: Record<string, string>) =>
+      this.#store.insertJob({
+        queue,
+        task,
+        input,
+        runAt: toRunAt(opts.delay),
+        priority: opts.priority ?? 0,
+        maxAttempts: retry.maxAttempts,
+        backoff: retry,
+        timeoutMs: opts.timeoutMs ?? null,
+        dedupeKey: opts.key ?? null,
+        ...(traceContext ? { traceContext } : {}),
+      });
+    let inserted: Awaited<ReturnType<typeof insert>>;
+    if (_enqueueOp.hasSubscribers) {
+      // The enqueue span injects its context into `carrier`; storing it with
+      // the job lets every later run link back to this enqueue.
+      const message: EnqueueMessage = { task, queue, carrier: {} };
+      inserted = await _enqueueOp.trace(message, async () => {
+        const result = await insert(message.carrier);
+        message.jobId = result.job.id;
+        message.deduped = result.deduped;
+        return result;
+      });
+    } else {
+      inserted = await insert();
+    }
+    const { job, deduped } = inserted;
     if (_topicEnqueue.hasSubscribers) {
       _topicEnqueue.publish(
         otelRuntimeEvent('jobs', 'job', 'enqueue', {
@@ -888,8 +930,9 @@ export class JobsService {
       }
       await this.#claimAndDispatch(now);
     } catch (err) {
-      console.error(
+      jobsLog.error(
         `fino:jobs scheduler tick failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+        { error: err },
       );
     } finally {
       this.#ticking = false;
@@ -1044,18 +1087,15 @@ export class JobsService {
     const processor = this.#processorFor(job.task)!;
     this.#inFlightByProcessor.set(processor, (this.#inFlightByProcessor.get(processor) ?? 0) + 1);
     const startedAt = Date.now();
-    const startPublished = _topicStart.hasSubscribers;
-    if (startPublished) {
-      _topicStart.publish(
-        otelRuntimeEvent('jobs', 'job', 'start', {
-          jobId: job.id,
-          task: job.task,
-          queue: job.queue,
-          attempt: job.attempts,
-        }),
-      );
+    let message: RunMessage | null = null;
+    if (_runOp.hasSubscribers) {
+      message = { jobId: job.id, task: job.task, queue: job.queue, attempt: job.attempts };
+      // Link the run to the enqueue that produced it (stored only when the
+      // enqueue happened with telemetry active).
+      const enqueued = await this.#store.getTraceContext(job.id).catch(() => null);
+      if (enqueued) message.links = [enqueued];
     }
-    try {
+    const run = async (): Promise<void> => {
       await this.#store.markRunning(job.id);
       const result = await processor.run({
         kind: 'run',
@@ -1109,18 +1149,13 @@ export class JobsService {
           );
         }
       }
-      if (startPublished || _topicEnd.hasSubscribers) {
-        _topicEnd.publish(
-          otelRuntimeEvent('jobs', 'job', 'end', {
-            jobId: job.id,
-            task: job.task,
-            queue: job.queue,
-            attempt: job.attempts,
-            durationMs: Date.now() - startedAt,
-            status: 'parked' in result ? 'waiting' : result.ok ? 'done' : 'failed',
-          }),
-        );
+      if (message) {
+        message.durationMs = Date.now() - startedAt;
+        message.status = 'parked' in result ? 'waiting' : result.ok ? 'done' : 'failed';
       }
+    };
+    try {
+      await (message ? _runOp.trace(message, run) : run());
     } finally {
       this.#inFlight.delete(job.id);
       this.#inFlightByProcessor.set(

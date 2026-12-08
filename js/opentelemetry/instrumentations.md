@@ -3,7 +3,7 @@ weight: 25
 ---
 # Runtime Instrumentations
 
-Instrumentations produce spans automatically for runtime I/O events without requiring changes to application code. They subscribe to fino's internal runtime topic events and emit spans to the SDK. Each instrumentation is a class that implements `enable(sdk)`.
+Instrumentations produce spans and metrics automatically for runtime events without requiring changes to application code. Runtime subsystems never call the OpenTelemetry API themselves: they publish what they do on `fino:context/topic` topics, and the instrumentations subscribe to those topics and record spans, metrics, and logs through the SDK. Each instrumentation is a class that implements `enable(sdk)`. With no instrumentation enabled, nothing subscribes, and the topics cost one `hasSubscribers` check.
 
 All instrumentation classes are imported from `fino:opentelemetry/sdk`.
 
@@ -140,6 +140,114 @@ Produces client spans for TLS handshakes.
 | `runtime.request_hop` | Hop count within the request pipeline |
 | `error.message` | Error message (on handshake failure) |
 
+## JobsInstrumentation
+
+Traces `fino:jobs` work from enqueue to completion.
+
+| Span | Kind | Notes |
+|---|---|---|
+| `enqueue <task>` | `producer` | Recorded around `push()`. Its trace context is stored with the job. |
+| `JOB <task>` | `client` | One span per attempt, linked to the enqueue span, even across restarts and across processes that share the database. `job.outcome` holds the attempt result. Failed attempts have `ERROR` status. |
+| `JOB retry`, `JOB dead`, `JOB park`, `JOB cancel`, `JOB requeue`, `JOB schedule fire`, `JOB lease expire` | `internal` | Instant spans for lifecycle transitions. |
+
+**Metrics:** `fino.job.enqueued`, `fino.job.duration` (seconds), plus one counter per lifecycle transition: `fino.job.retries`, `fino.job.dead`, `fino.job.parked`, `fino.job.cancelled`, `fino.job.requeued`, `fino.job.schedule.fires`, and `fino.job.lease.expirations`.
+
+## GenAiInstrumentation
+
+Records the OpenTelemetry GenAI semantic conventions for `fino:ai` agents and evaluations.
+
+| Span | Kind | Notes |
+|---|---|---|
+| `invoke_agent` | `internal` | One per agent run, with `gen_ai.conversation.id`, `gen_ai.agent.name`, finish reasons, and token usage. |
+| `chat <model>` | `client` | One per model step. `gen_ai.request.model` and `gen_ai.provider.name` name the model that answered, after any fallback. |
+| `execute_tool <name>` | `internal` | One per tool call. A tool result flagged `isError` sets `error.type` and `ERROR` status. |
+| `evaluation <name>` | `internal` | One per scored evaluation case. |
+
+**Metrics:** `gen_ai.client.operation.duration`, `gen_ai.client.token.usage` (input and output), and `gen_ai.client.evaluation.score`.
+
+**Logs:** `gen_ai.client.inference.operation.details` is correlated to the chat span. It includes message content only when the agent captures content. Evaluations also produce `gen_ai.evaluation.result`.
+
+Agent and evaluation telemetry requires this instrumentation. `OpenTelemetryReporter` installs it on its own SDK.
+
+## RealmInstrumentation
+
+Traces Realm lifecycle and cross-Realm calls, and carries the trace across the Realm boundary.
+
+| Span | Kind | Notes |
+|---|---|---|
+| `realm spawn` | `internal` | Instant span per Realm constructed. |
+| `realm call` | `client` | Parent side of `realm.call()`. |
+| `realm serve` | `server` | Child side, parented on the caller's `realm call` span. |
+| `workload <kind>` | `internal` | Lifetime of an orchestrator workload (the `fino run` app Realm or a job pool), with `ERROR` status when it fails. |
+| `facade <specifier>#<method>` | `client` / `server` | A child-side Facade call (`client`) and the parent handler that serves it (`server`). The handler span is the call span's child. |
+
+**Metrics:** `fino.realm.spawns`, `fino.realm.call.duration`, `fino.realm.serve.duration`, `fino.facade.call.duration`, `fino.facade.serve.duration`, and `fino.workload.duration`.
+
+## WorkflowInstrumentation
+
+Traces `fino:workflow` runs.
+
+| Span | Kind | Notes |
+|---|---|---|
+| `workflow <id>` | `internal` | One per run segment; `workflow.run.mode` is `start` or `resume`. The run state stores the trace context of the starting span, so each resumed segment links to it. |
+| `workflow step <id>` | `internal` | One per step that executes. Replayed steps are not traced. |
+| `workflow wait` | `internal` | Instant span when a run parks on a timer or a signal. |
+| `workflow signal <name>` | `producer` | Instant span when a signal is delivered. |
+
+**Metrics:** `fino.workflow.run.duration`, `fino.workflow.step.duration`, `fino.workflow.waits`, and `fino.workflow.signals`.
+
+## ProcessInstrumentation
+
+**Span name:** `exec <executable>`, kind `client`. The span lasts from spawn until `wait()` observes the exit, and has `ERROR` status for a non-zero exit code or a signal.
+
+**Propagation:** The child's environment receives `TRACEPARENT`, plus `TRACESTATE` when set. These are the OpenTelemetry environment-variable carrier names, so instrumented children join the trace.
+
+**Metrics:** `fino.process.duration`.
+
+## ClusterInstrumentation
+
+| Span | Kind | Notes |
+|---|---|---|
+| `cluster spawn` | `client` | On the node requesting a remote Realm spawn. Its context travels in the `SPAWN` frame. |
+| `cluster accept` | `server` | On the accepting node, parented on the remote `cluster spawn` span. |
+| `cluster peer up`, `cluster peer down`, `cluster realm exit` | `internal` | Instant spans for membership and lifecycle changes. |
+
+**Metrics:** `fino.cluster.spawn.duration`, `fino.cluster.accept.duration`, `fino.cluster.peer.changes`, and `fino.cluster.realm.exits`.
+
+## RetryInstrumentation
+
+Subscribes to the public `fino:retry` topic. Each retry that `retry()` schedules produces an instant `retry <name>` span and increments the `fino.retry.attempts` counter. The span records the attempt number, the delay, whether `Retry-After` was used, and the error type.
+
+## Network metrics
+
+The network instrumentations also record duration histograms in seconds: `http.server.request.duration`, `http.client.request.duration`, `dns.lookup.duration`, `fino.socket.connect.duration`, and `fino.tls.handshake.duration`.
+
+## Instrumenting your own topics
+
+The runtime instrumentations are built on tracing topics. Library code can use the same mechanism to stay observable without depending on OpenTelemetry. `tracingTopic(name)` from `fino:context/topic` publishes one shared message object on `<name>:start`, then on `<name>:error` if the operation fails, then on `<name>:end`. When nothing subscribes, `trace()` is exactly `fn()`.
+
+```typescript
+import { tracingTopic } from 'fino:context/topic';
+
+interface ChargeMessage {
+  orderId: string;
+  carrier?: Record<string, string>;
+  error?: unknown;
+}
+const charges = tracingTopic<ChargeMessage>('app:billing:charge');
+
+export function charge(orderId: string, send: (trace?: Record<string, string>) => Promise<void>) {
+  const message: ChargeMessage = { orderId, carrier: {} };
+  return charges.trace(message, () => send(message.carrier));
+}
+```
+
+A message can carry three optional trace fields, and the built-in subsystems use them to propagate traces:
+
+- `carrier`: an instrumentation injects the span context into it, so the producer can forward it.
+- `parent`: a carrier received from elsewhere, used as the span's parent.
+- `links`: stored carriers, recorded as span links.
+
 ## TraceTopicInstrumentation
 
 Bridges user-created spans (from `getTracerProvider().getTracer(...)`) into the SDK span pipeline. Without this instrumentation, spans published through the trace API topic are not delivered to the SDK's span processors.
@@ -150,11 +258,13 @@ This instrumentation is required for manual tracing to work end-to-end with the 
 
 ## When to enable each instrumentation
 
-The CLI bootstrap (`--otlp-endpoint`) installs all six instrumentations automatically. For custom SDK configurations:
+The CLI bootstrap (`--otlp-endpoint`) installs every built-in instrumentation automatically. For custom SDK configurations:
 
 - Enable `TraceTopicInstrumentation` whenever you use manual tracing. Without it, spans never reach your exporters.
 - Enable `HttpServerInstrumentation` on any process that handles HTTP requests through fino's server.
 - Enable `FetchInstrumentation` on any process that makes outgoing `fetch` calls.
 - Enable `DnsInstrumentation`, `SocketInstrumentation`, and `TlsInstrumentation` when you want network-level visibility inside traces. These produce child spans that make latency breakdowns visible in trace viewers.
+- Enable `GenAiInstrumentation` for agent and evaluation telemetry.
+- Enable `JobsInstrumentation`, `WorkflowInstrumentation`, `RealmInstrumentation`, `ProcessInstrumentation`, `ClusterInstrumentation`, and `RetryInstrumentation` for the matching subsystems. Enable them on both sides of a boundary to propagate traces across it.
 
 Unused instrumentations have no overhead when disabled.

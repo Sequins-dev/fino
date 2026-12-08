@@ -722,6 +722,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:cluster/seed", "internal/cluster/seed"),
     source_builtin!("internal:cluster/client", "internal/cluster/client"),
     source_builtin!("fino:cluster", "cluster"),
+    source_builtin!("internal:diagnostics", "internal/diagnostics"),
+    source_builtin!("internal:runtime-log", "internal/runtime-log"),
     source_builtin!("internal:opentelemetry/core", "internal/opentelemetry/core"),
     source_builtin!(
         "internal:opentelemetry/common",
@@ -779,6 +781,34 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!(
         "internal:opentelemetry/instrumentations/jobs",
         "internal/opentelemetry/instrumentations/jobs"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/_topic-spans",
+        "internal/opentelemetry/instrumentations/_topic-spans"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/gen-ai",
+        "internal/opentelemetry/instrumentations/gen-ai"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/realm",
+        "internal/opentelemetry/instrumentations/realm"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/workflow",
+        "internal/opentelemetry/instrumentations/workflow"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/process",
+        "internal/opentelemetry/instrumentations/process"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/cluster",
+        "internal/opentelemetry/instrumentations/cluster"
+    ),
+    source_builtin!(
+        "internal:opentelemetry/instrumentations/retry",
+        "internal/opentelemetry/instrumentations/retry"
     ),
     source_builtin!("internal:opentelemetry/sdk", "internal/opentelemetry/sdk"),
     source_builtin!("fino:opentelemetry", "opentelemetry"),
@@ -1173,6 +1203,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:ai/acp/storage", "ai/acp/storage"),
     source_builtin!("internal:ai/acp/transport", "ai/acp/transport"),
     source_builtin!("internal:ai/shared", "ai/shared"),
+    source_builtin!("internal:ai/telemetry-topics", "ai/telemetry-topics"),
     source_builtin!("internal:ai/define-tool", "ai/define-tool"),
     source_builtin!("internal:ai/filesystem-grant", "ai/filesystem-grant"),
     source_builtin!("internal:ai/runtime", "ai/runtime-internal"),

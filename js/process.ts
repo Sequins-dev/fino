@@ -126,8 +126,37 @@ import {
   watchChildExit,
 } from './internal/process/spawn.ts';
 import { topic, Topic } from './context/topic.ts';
+import type { TraceCarriers, TracingMessage } from './context/topic.ts';
+import { runtimeTracingTopic } from './internal/diagnostics.ts';
 import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
+
+/**
+ * Message shared by the `process.run` phases: `start` before the child is
+ * spawned, `end` once `wait()` observes its exit, `error` if spawning fails.
+ */
+interface ProcessRunMessage extends TraceCarriers, TracingMessage {
+  command: string;
+  sandboxed: boolean;
+  pid?: number;
+  code?: number | null;
+  signal?: number | null;
+}
+const _processRunOp = runtimeTracingTopic<ProcessRunMessage>('process', 'run');
+
+/**
+ * Child environment carrying the parent's trace context, using the
+ * OpenTelemetry environment-variable carrier names (`TRACEPARENT`, …).
+ */
+function _envWithTraceContext(
+  base: Record<string, string>,
+  carrier: Record<string, string> | undefined,
+): Record<string, string> {
+  if (carrier === undefined || Object.keys(carrier).length === 0) return base;
+  const next = { ...base };
+  for (const [key, value] of Object.entries(carrier)) next[key.toUpperCase()] = value;
+  return next;
+}
 const { os, arch, args, env, execPath } = info;
 /**
  * Options for spawning a child process.
@@ -1562,6 +1591,13 @@ export class Process {
   #reaped = false;
   #disposed: Promise<void> | null = null;
   /**
+   * Telemetry message for this child's `process.run` operation, present only
+   * when a subscriber was listening at spawn time.
+   *
+   * @internal
+   */
+  #telemetry: ProcessRunMessage | undefined;
+  /**
    * Spawn a child process.
    *
    * The command should be an executable path accepted by `posix_spawnp(3)`.
@@ -1607,6 +1643,10 @@ export class Process {
         isLinux && landlockAvailable(),
       );
       this.#pid = launched.pid;
+      if (_processRunOp.hasSubscribers) {
+        this.#telemetry = { command, sandboxed: true, pid: launched.pid };
+        _processRunOp.start.publish(this.#telemetry);
+      }
       this.#stdin = new FdWriter(launched.stdinFd, function closeStdin() {
         closeFd(launched.stdinFd);
       });
@@ -1634,7 +1674,29 @@ export class Process {
       return;
     }
     const sandboxReport = resolveSandboxReport(opts.sandbox);
-    const spawned = this.#spawnWithPipes(command, [command, ...cmdArgs], opts);
+    let telemetry: ProcessRunMessage | undefined;
+    let spawnOpts = opts;
+    if (_processRunOp.hasSubscribers) {
+      // A subscriber fills `carrier`; the child inherits it as TRACEPARENT.
+      telemetry = { command, sandboxed: false, carrier: {} };
+      _processRunOp.start.publish(telemetry);
+      const childEnv = (opts.env ?? env) as Record<string, string>;
+      const traced = _envWithTraceContext(childEnv, telemetry.carrier);
+      if (traced !== childEnv) spawnOpts = { ...opts, env: traced };
+    }
+    let spawned: { pid: number; stdinFd: number; stdoutFd: number; stderrFd: number };
+    try {
+      spawned = this.#spawnWithPipes(command, [command, ...cmdArgs], spawnOpts);
+    } catch (error) {
+      if (telemetry !== undefined) {
+        telemetry.error = error;
+        _processRunOp.error.publish(telemetry);
+        _processRunOp.end.publish(telemetry);
+      }
+      throw error;
+    }
+    if (telemetry !== undefined) telemetry.pid = spawned.pid;
+    this.#telemetry = telemetry;
     this.#pid = spawned.pid;
     this.#stdin = new FdWriter(spawned.stdinFd, function closeStdin() {
       closeFd(spawned.stdinFd);
@@ -1932,10 +1994,17 @@ export class Process {
       const status = await this.#reaping!;
       // Killing a process mid-setup is expected to abort that setup; report
       // the signal it died from rather than the aborted handshake.
-      if (this.#earlySignal !== undefined) return status;
+      if (this.#earlySignal !== undefined) return this.#publishExit(status);
+      const telemetry = this.#telemetry;
+      if (telemetry !== undefined) {
+        this.#telemetry = undefined;
+        telemetry.error = error;
+        _processRunOp.error.publish(telemetry);
+        _processRunOp.end.publish(telemetry);
+      }
       throw error;
     }
-    const status = await watchChildExit(this.#pid);
+    const status = this.#publishExit(await watchChildExit(this.#pid));
     this.#reaped = true;
     // Reap descendants the direct child left behind. A per-spawn cgroup takes
     // down its whole tree via cgroup.kill; otherwise the child was made a
@@ -1950,6 +2019,16 @@ export class Process {
     }
     this.#cgroupPath = undefined;
     this.#descendantCleanup = undefined;
+    return status;
+  }
+  /** End this child's `process.run` operation with its exit status. @internal */
+  #publishExit<T extends WaitResult>(status: T): T {
+    const telemetry = this.#telemetry;
+    if (telemetry === undefined) return status;
+    this.#telemetry = undefined;
+    telemetry.code = status.code;
+    telemetry.signal = status.signal;
+    _processRunOp.end.publish(telemetry);
     return status;
   }
   /**

@@ -48,14 +48,20 @@ export {
   metricsSignal,
 } from '../internal/opentelemetry/sdk.ts';
 export {
+  ClusterInstrumentation,
   DnsInstrumentation,
   FetchInstrumentation,
+  GenAiInstrumentation,
   HttpServerInstrumentation,
   JobsInstrumentation,
   OTLPHttpJsonExporter,
+  ProcessInstrumentation,
+  RealmInstrumentation,
+  RetryInstrumentation,
   SocketInstrumentation,
   TlsInstrumentation,
   TraceTopicInstrumentation,
+  WorkflowInstrumentation,
 } from '../internal/opentelemetry/sdk.ts';
 export {
   Baggage,

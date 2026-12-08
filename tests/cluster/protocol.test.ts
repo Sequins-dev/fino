@@ -71,6 +71,42 @@ describe('ClusterMessage encode/decode', () => {
       });
     }
   });
+  it('SPAWN carries a trace carrier only when one was set', (t) => {
+    const base = {
+      t: 'SPAWN' as const,
+      spawnReqId: 'req-2',
+      parentPortId: 'nodeA/p-1',
+      config: { entry: './fn.ts', root: '/app', rules: [] },
+    };
+    const traceparent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+    const traced = roundTrip({ ...base, trace: { traceparent, tracestate: 'k=v' } });
+    t.ok(traced.t === 'SPAWN' && traced.trace !== undefined, 'trace field survives');
+    if (traced.t === 'SPAWN') {
+      t.deepEqual(traced.trace, { traceparent, tracestate: 'k=v' }, 'carrier entries decoded');
+    }
+    const untraced = roundTrip(base);
+    t.ok(untraced.t === 'SPAWN' && !('trace' in untraced), 'absent carrier stays absent');
+  });
+  it('SPAWN rejects oversized or malformed trace carriers', (t) => {
+    const base = {
+      t: 'SPAWN' as const,
+      spawnReqId: 'req-3',
+      parentPortId: 'nodeA/p-2',
+      config: { entry: './fn.ts', root: '/app', rules: [] },
+    };
+    const many = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, 'v']));
+    t.throws(() => encode({ ...base, trace: many }), /too many entries/, 'entry cap enforced');
+    t.throws(
+      () => encode({ ...base, trace: { traceparent: 'x'.repeat(1025) } }),
+      /too long/,
+      'entry length cap enforced',
+    );
+    t.throws(
+      () => encode({ ...base, trace: { traceparent: 1 as unknown as string } }),
+      /must be strings/,
+      'non-string values rejected',
+    );
+  });
   it('SPAWN_ACK round-trips', (t) => {
     const ok: ClusterMessage = {
       t: 'SPAWN_ACK',

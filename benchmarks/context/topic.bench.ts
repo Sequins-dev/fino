@@ -3,7 +3,7 @@
  *
  * Run with: cargo run -- bench benchmarks/context/topic.bench.ts
  */
-import { topic } from 'fino:context/topic';
+import { topic, tracingTopic } from 'fino:context/topic';
 import { bench } from 'fino:bench';
 const messages = topic<{
   value: number;
@@ -15,4 +15,13 @@ bench('Topic publish/subscribe', (b) => {
     subscription.dispose();
   });
   b.measure('publish without subscribers', () => messages.publish({ value: 1 }));
+});
+const traced = tracingTopic<{ value: number }>('bench:tracing');
+const observed = tracingTopic<{ value: number }>('bench:tracing:observed');
+observed.end.subscribe(() => undefined);
+const work = () => 1;
+bench('TracingTopic trace', (b) => {
+  b.measure('direct call baseline', work);
+  b.measure('trace without subscribers', () => traced.trace({ value: 1 }, work));
+  b.measure('trace with an end subscriber', () => observed.trace({ value: 1 }, work));
 });
