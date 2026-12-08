@@ -140,12 +140,12 @@ pub fn run(process_env: ProcessEnv) -> Result<(), String> {
 
         // Compile and evaluate internal/main.mjs.
         let main_src = include_str!(concat!(env!("OUT_DIR"), "/js/internal/main.mjs"));
-        let main_map = include_str!(concat!(env!("OUT_DIR"), "/js/internal/main.mjs.map"));
+        let main_map_url = include_str!(concat!(env!("OUT_DIR"), "/js/internal/main.mjs.mapurl"));
 
         let main_module = {
             v8::tc_scope!(tc, scope);
-            loader::register_source_map_from_json(tc, "internal:main", main_map);
-            match loader::compile_source_module(tc, main_src, "internal:main", Some(main_map)) {
+            loader::register_embedded_source_map(tc, "internal:main", main_map_url);
+            match loader::compile_source_module(tc, main_src, "internal:main", Some(main_map_url)) {
                 Some(m) => m,
                 None => {
                     let msg = catch_message(tc)

@@ -21,6 +21,7 @@ oxc_span = { git = "https://github.com/oxc-project/oxc.git", rev = "990763453c9b
 oxc_transformer = { git = "https://github.com/oxc-project/oxc.git", rev = "990763453c9bddc9f0337ec7ec15a63cc8b0a3d9" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64-simd = "0.8"
 async-executor = "1"
 futures-channel = "0.3"
 blocking = "1"
