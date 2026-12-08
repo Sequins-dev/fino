@@ -2,8 +2,9 @@
 
 Status: landing. The contract below is normative for the implementation as it
 lands. `fino:tensor` is on `main` with the reference CPU device, and
-`fino:tensor/nn` (D1) with it; what the [landing plan](#landing-plan) has not
-reached yet (public GPU devices and `optim`) is not.
+`fino:tensor/nn` (D1) and `fino:tensor/optim` (D2) with it; what the
+[landing plan](#landing-plan) has not reached yet (public GPU devices) is
+not.
 
 ## Decision
 
@@ -996,6 +997,33 @@ The shortest path to training a transformer on the CPU is Track 0, B1–B6,
 - **A module tree lives on one device.** Registration checks it, and layers
   refuse an input on another device with an error naming both. There is no
   `Module.to()` until tensors can move between devices.
+- **An optimizer step realizes, then assigns.** `fino:tensor/optim` composes
+  every update inside `noGrad` and a `tidy`, realizes the new values and
+  the optimizer's state as one graph, and only then assigns each parameter
+  its realized value. Assigning a realized value realizes `parameter.value`
+  at once (the slot's view launches nothing), which satisfies the rule above
+  and disposes the replaced value and its gradient in the same step, so a
+  step consumes the gradients. Realizing before assigning also makes a step
+  atomic: a failure leaves every parameter and every buffer as it was. A step
+  that overlaps another step or a load, or a parameter replaced directly
+  while it runs, is detected by a generation counter and the identity of
+  each parameter's value, and the later one rejects, as overlapping
+  `loadStateDict` calls do.
+- **Optimizer state is per parameter and keyed by position.** Each
+  parameter keeps its own step count (so Adam's bias correction counts the
+  steps that parameter took) and named buffers in its own shape, dtype, and
+  device. `stateDict()` names parameters by index across the groups, as
+  PyTorch does, with hyperparameters and step counts as plain data and the
+  buffers as borrowed tensors. `loadStateDict` checks it all synchronously
+  and throws nn's `StateDictError`, then realizes and swaps as nn does.
+  Buffers must be all or none of what the update rule keeps, so a parameter
+  that stepped before momentum was switched on still round trips.
+- **`clipGradNorm` never scales by a non-finite norm.** PyTorch multiplies
+  by `maxNorm / norm` regardless, which turns every gradient into NaN or
+  zero. Here a NaN or infinite norm leaves the gradients alone and is
+  returned (or rejected with `errorIfNonfinite`), so the loop can skip the
+  step. Squares of `f16` and `bf16` gradients are summed in `f32`, and
+  partial sums per device are added on the host.
 - **`Linear` stores its weight as `[out, in]`**, as PyTorch does, so a
   checkpoint's layout carries over; the forward pass multiplies by a
   transposed view.

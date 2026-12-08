@@ -397,6 +397,9 @@
       "fino:tensor/nn": [
         "./js/tensor/nn.ts"
       ],
+      "fino:tensor/optim": [
+        "./js/tensor/optim.ts"
+      ],
       "fino:test/assert": [
         "./js/test/assert.ts"
       ],
@@ -1407,6 +1410,18 @@
       ],
       "internal:tensor/ops": [
         "./js/internal/tensor/ops.ts"
+      ],
+      "internal:tensor/optim/clip": [
+        "./js/internal/tensor/optim/clip.ts"
+      ],
+      "internal:tensor/optim/optimizer": [
+        "./js/internal/tensor/optim/optimizer.ts"
+      ],
+      "internal:tensor/optim/rules": [
+        "./js/internal/tensor/optim/rules.ts"
+      ],
+      "internal:tensor/optim/schedule": [
+        "./js/internal/tensor/optim/schedule.ts"
       ],
       "internal:tensor/pool": [
         "./js/internal/tensor/pool.ts"

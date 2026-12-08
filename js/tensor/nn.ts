@@ -62,7 +62,7 @@
  * no `tidy` disposes them. Forward passes compose ordinary tensors, so
  * `tidy` around a step disposes its intermediates as usual.
  *
- * Optimizers are not part of this module yet.
+ * Optimizers, which take these steps for you, are in `fino:tensor/optim`.
  *
  * ## Example
  *

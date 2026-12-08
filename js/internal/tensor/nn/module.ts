@@ -46,7 +46,8 @@ export type StateDictProblemKind =
   | 'shape'
   | 'dtype'
   | 'device'
-  | 'tied';
+  | 'tied'
+  | 'value';
 
 /** One entry a state-dictionary load refused. */
 export interface StateDictProblem {
@@ -54,25 +55,34 @@ export interface StateDictProblem {
   readonly key: string;
   /** What is wrong with it. */
   readonly kind: StateDictProblemKind;
-  /** The module's side, where the kind compares two things. */
+  /** The receiving side (the module, or the optimizer), where the kind compares two things. */
   readonly expected?: string;
   /** The state dictionary's side, where the kind compares two things. */
   readonly actual?: string;
 }
 
 /**
- * Thrown by {@link Module.loadStateDict} when any entry does not fit the
- * module. It lists every problem, not just the first, and the module is
- * unchanged.
+ * Thrown by {@link Module.loadStateDict}, and by an optimizer's
+ * `loadStateDict` in `fino:tensor/optim`, when any entry does not fit what
+ * loads it. It lists every problem, not just the first, and nothing is
+ * changed.
+ *
+ * Most kinds name a tensor entry. `value` names a plain entry, such as an
+ * optimizer's learning rate or step count, whose value is not allowed:
+ * `actual` is the value and `expected` describes what is.
  */
 export class StateDictError extends Error {
   /** Every entry that was refused, in the order they were checked. */
   readonly problems: readonly StateDictProblem[];
 
-  constructor(problems: readonly StateDictProblem[]) {
+  /**
+   * An error listing `problems`. `target` names what refused them, such as
+   * `module` (the default) or `optimizer`, in the message.
+   */
+  constructor(problems: readonly StateDictProblem[], target = 'module') {
     super(
-      `the state dictionary does not fit the module; nothing was loaded:\n${problems
-        .map((problem) => `  ${formatProblem(problem)}`)
+      `the state dictionary does not fit the ${target}; nothing was loaded:\n${problems
+        .map((problem) => `  ${formatProblem(problem, target)}`)
         .join('\n')}`,
     );
     this.name = 'StateDictError';
@@ -399,8 +409,15 @@ export class Module {
   }
 }
 
-/** Why `source` cannot replace `parameter`'s value, or null when it can. */
-function mismatch(key: string, parameter: Parameter, source: unknown): StateDictProblem | null {
+/**
+ * @internal Why `source` cannot stand for a tensor shaped like `parameter`
+ * (the same shape, dtype, and device) under `key`, or null when it can.
+ */
+export function mismatch(
+  key: string,
+  parameter: { readonly shape: readonly number[]; readonly dtype: string; readonly device: Device },
+  source: unknown,
+): StateDictProblem | null {
   if (!(source instanceof Tensor)) {
     return { key, kind: 'invalid', actual: source === null ? 'null' : typeof source };
   }
@@ -427,20 +444,24 @@ function mismatch(key: string, parameter: Parameter, source: unknown): StateDict
   return null;
 }
 
-function formatProblem(problem: StateDictProblem): string {
+function formatProblem(problem: StateDictProblem, target: string): string {
   const { key, kind, expected, actual } = problem;
   switch (kind) {
     case 'missing':
       return `${key}: missing from the state dictionary`;
     case 'unexpected':
-      return `${key}: not a parameter of the module`;
+      return target === 'module'
+        ? `${key}: not a parameter of the module`
+        : `${key}: not expected by the ${target}`;
     case 'invalid':
       return `${key}: is ${actual}, not a tensor`;
     case 'disposed':
       return `${key}: the tensor was disposed`;
     case 'tied':
       return `${key}: names a parameter shared with an earlier key, but a different tensor`;
+    case 'value':
+      return `${key}: is ${actual}, but must be ${expected}`;
     default:
-      return `${key}: ${kind} is ${actual}, but the module's is ${expected}`;
+      return `${key}: ${kind} is ${actual}, but the ${target}'s is ${expected}`;
   }
 }

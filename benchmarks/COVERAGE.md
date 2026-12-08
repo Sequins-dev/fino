@@ -98,6 +98,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:uuid` | `benchmarks/uuid.bench.ts` |
 | `fino:tensor` | `benchmarks/tensor.bench.ts` |
 | `fino:tensor/nn` | `benchmarks/tensor/nn.bench.ts` |
+| `fino:tensor/optim` | `benchmarks/tensor/optim.bench.ts` |
 | `fino:format/markdown` | `benchmarks/format/markdown.bench.ts` |
 | `fino:format/mdx` | not yet benchmarked |
 | `fino:template` | `benchmarks/template.bench.ts` |

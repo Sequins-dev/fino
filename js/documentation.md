@@ -104,6 +104,9 @@ architecture; the deep dives cover
   graphs: creation, dtypes, broadcasting, views, and memory.
 - [Neural-network layers](./tensor/nn.md) — modules, parameters, losses, and
   atomic state-dictionary loads for building models from tensors.
+- [Optimizers](./tensor/optim.md) — SGD, Adam, and AdamW with parameter
+  groups, gradient clipping, learning-rate schedules, and checkpointable
+  state.
 - [Text](./text.md) — tokenizers: loading published BPE and WordPiece
   vocabularies, offsets, and tokenizing a dataset.
 - [Models](./model.md) — resolving models and datasets from a hub, with
