@@ -405,6 +405,66 @@ describe('Scanner — error and ParseError', () => {
   });
 });
 // ── Mixed binary + text ────────────────────────────────────────────────────
+describe('Scanner — origin for tail buffers', () => {
+  const doc = 'ab\ncd <x>\nyz';
+  // Tail starting at "<x>" (byte 6, line 2, column 4) of `doc`.
+  function tail() {
+    return new Scanner(doc.slice(6), {
+      encoding: 'utf-8',
+      format: 'demo',
+      origin: { offset: 6, line: 2, column: 4 },
+    });
+  }
+  it('tracks lines and columns from the origin while keeping buffer offsets', (t) => {
+    const s = tail();
+    t.equal(s.line, 2);
+    t.equal(s.column, 4);
+    s.eat(2);
+    t.equal(s.offset, 2, 'scanning offsets stay buffer-relative');
+    t.deepEqual(s.mark(), { offset: 2, line: 2, column: 6 });
+    s.eat(2);
+    t.equal(s.line, 3, 'newline advances from the origin line');
+    t.equal(s.column, 1);
+  });
+  it('reports errors in source coordinates identical to a whole-source scanner', (t) => {
+    const whole = new Scanner(doc, { encoding: 'utf-8', format: 'demo' });
+    whole.eat(8);
+    const s = tail();
+    s.eat(2);
+    const a = whole.error('bad');
+    const b = s.error('bad');
+    t.equal(b.offset, 8);
+    t.equal(b.offset, a.offset);
+    t.equal(b.line, a.line);
+    t.equal(b.column, a.column);
+    t.equal(b.message, a.message);
+    const from = s.mark();
+    s.eat();
+    t.equal(s.error('span', { from, to: s.mark() }).offset, 8, 'span marks are translated');
+  });
+  it('renders the tail snippet with document line numbers and an aligned caret', (t) => {
+    const s = tail();
+    s.eat(1);
+    const rendered = s.error('bad name').render();
+    t.ok(rendered.includes('line 2, column 5'), rendered);
+    t.ok(rendered.includes('2 | <x>'), rendered);
+    t.ok(rendered.includes('|  ^ bad name'), rendered);
+    s.eat(3);
+    const next = s.error('later').render({ contextLines: 1 });
+    t.ok(next.includes('3 | yz'), next);
+    t.ok(next.includes('2 | <x>'), next);
+  });
+  it('labels binary dumps with absolute offsets', (t) => {
+    const s = new Scanner(new Uint8Array([1, 2, 3]), { format: 'bin', origin: { offset: 0x20 } });
+    s.eatBytes(1);
+    const err = s.error('bad byte');
+    t.equal(err.offset, 0x21);
+    t.ok(err.message.includes('offset 0x0021 (33)'), err.message);
+    const dump = err.render();
+    t.ok(dump.includes('0x0021 (33)'), dump);
+    t.ok(dump.includes('00000020  01 02 03'), dump);
+  });
+});
 describe('Scanner — mixed binary/text (HTTP/1-style)', () => {
   it('reads ASCII headers then binary body', (t) => {
     // Simulated HTTP/1 response: status line + one header + CRLF + binary body

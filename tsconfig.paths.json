@@ -802,6 +802,9 @@
       "internal:format/thrift/value": [
         "./js/internal/format/thrift/value.ts"
       ],
+      "internal:format/xml": [
+        "./js/internal/format/xml.ts"
+      ],
       "internal:globals/abort": [
         "./js/globals/abort.ts"
       ],

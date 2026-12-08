@@ -1,5 +1,15 @@
 import { describe, it } from 'fino:test/test';
-import { parse, stringify, parseStream, type XmlEvent } from 'fino:format/xml';
+import {
+  parse,
+  stringify,
+  parseStream,
+  type XmlDocument,
+  type XmlEvent,
+  type XmlNode,
+  type XmlParseOptions,
+} from 'fino:format/xml';
+import { XmlEventReader } from 'internal:format/xml';
+import { ParseError } from 'fino:parsing/scanner';
 import { DiskFileSystem } from 'fino:file';
 import { loadCorpus, runCorpus, type CorpusCase } from './_corpus.ts';
 describe('fino:format/xml — parse basics', () => {
@@ -563,5 +573,294 @@ describe('fino:format/xml — security fixtures', () => {
     const bytes = await file.bytes();
     await file.close();
     t.throws(() => parse(bytes), /too deep/i);
+  });
+});
+describe('fino:format/xml — parseStream incremental equivalence', () => {
+  const enc = new TextEncoder();
+  // Depth-first event walk of the tree parse() builds: the contract
+  // parseStream() must reproduce regardless of chunking.
+  function treeEvents(doc: XmlDocument): XmlEvent[] {
+    const out: XmlEvent[] = [];
+    const walk = (node: XmlNode): void => {
+      switch (node.type) {
+        case 'element':
+          out.push({
+            type: 'startElement',
+            name: node.name,
+            prefix: node.prefix,
+            namespace: node.namespace,
+            attributes: node.attributes,
+          });
+          for (const child of node.children) walk(child);
+          out.push({ type: 'endElement', name: node.name });
+          return;
+        case 'pi':
+          out.push({ type: 'pi', target: node.target, data: node.data });
+          return;
+        case 'doctype':
+          return;
+        default:
+          out.push({ type: node.type, data: node.data });
+      }
+    };
+    walk(doc.root);
+    return out;
+  }
+  function chunked(bytes: Uint8Array, cuts: number[]): AsyncIterable<Uint8Array> {
+    return (async function* () {
+      let pos = 0;
+      for (const cut of [...cuts, bytes.length]) {
+        // Copy so the parser cannot rely on the caller keeping chunks alive.
+        if (cut > pos) yield bytes.slice(pos, cut);
+        pos = cut;
+      }
+    })();
+  }
+  function bytewise(bytes: Uint8Array): AsyncIterable<Uint8Array> {
+    return chunked(
+      bytes,
+      Array.from({ length: bytes.length }, (_, i) => i),
+    );
+  }
+  async function collect(
+    src: AsyncIterable<Uint8Array>,
+    options: XmlParseOptions = {},
+  ): Promise<XmlEvent[]> {
+    const events: XmlEvent[] = [];
+    for await (const ev of parseStream(src, options)) events.push(ev);
+    return events;
+  }
+  async function rejects(src: AsyncIterable<Uint8Array>): Promise<boolean> {
+    try {
+      await collect(src);
+    } catch (error) {
+      if (error instanceof ParseError) return true;
+      throw error;
+    }
+    return false;
+  }
+  const DOCS: Record<string, string> = {
+    'mid-tag and attributes': '<root a="1" b=\'two\'><child x="y"/></root>',
+    'quoted > and = in attribute values': '<r a="x>y" b = \'=>"\'><c d="<!---->"/></r>'.replace(
+      '<!---->',
+      '--&gt;',
+    ),
+    'mid-entity': '<r a="&amp;&#x41;&lt;">x&amp;y&#65;&#x1F600;z&quot;</r>',
+    'internal DTD entity': '<!DOCTYPE r [<!ENTITY who "wor&#108;d">]><r>hello &who;!</r>',
+    'mid-CDATA': '<r><![CDATA[a]b]]c<x>&amp;]]></r>',
+    'mid-comment': '<r><!-- a - b --><!----></r>',
+    'mid-text across many chunks': '<r>the quick brown fox jumps over the lazy dog</r>',
+    'processing instructions': '<?xml version="1.0"?><?pre a?><r><?go now ?>t<?x?></r>',
+    'multibyte UTF-8': '<r ä="é">naïve 😀 日本語<ü/></r>',
+    namespaces:
+      '<ns:root xmlns:ns="urn:a" xmlns="urn:d"><ns:c ns:at="1">a</ns:c><plain>b</plain></ns:root>',
+    'prolog and epilog':
+      '<?xml version="1.0"?>\n<!-- lead -->\n<!DOCTYPE r>\n<r>\n  <a/>\n</r>\n<!-- tail --><?after ok?>\n',
+    // The parser counts the quoted '[' as subset depth, so the first '>' is not
+    // the end; streaming must retry instead of truncating the doctype.
+    'doctype the literal-aware end hint misjudges': '<!DOCTYPE r SYSTEM "["> ]><r>x</r>',
+    'mixed content': '<r>a<b>c</b>d<e/>f<!--g-->h<![CDATA[i]]>j</r>',
+    'CRLF whitespace': '<r>\r\n  <a x="1"\r\n  />\r\n</r>\r\n',
+  };
+  for (const [name, xml] of Object.entries(DOCS)) {
+    it(`matches parse() one byte at a time: ${name}`, async (t) => {
+      const bytes = enc.encode(xml);
+      const expected = treeEvents(parse(bytes));
+      t.deepEqual(await collect(bytewise(bytes)), expected);
+    });
+    it(`matches parse() at every two-chunk split: ${name}`, async (t) => {
+      const bytes = enc.encode(xml);
+      const expected = treeEvents(parse(bytes));
+      for (let cut = 1; cut < bytes.length; cut++) {
+        t.deepEqual(await collect(chunked(bytes, [cut])), expected, `split at ${cut}`);
+      }
+    });
+  }
+  it('emits exactly one whole text event per character-data run', async (t) => {
+    const events = await collect(bytewise(enc.encode('<r>hello world</r>')));
+    t.deepEqual(events, [
+      { type: 'startElement', name: 'r', prefix: null, namespace: null, attributes: {} },
+      { type: 'text', data: 'hello world' },
+      { type: 'endElement', name: 'r' },
+    ]);
+  });
+  it('applies trim like parse()', async (t) => {
+    const xml = enc.encode('<r>\n  <a> x </a>\n  <b/>\n</r>');
+    const expected = treeEvents(parse(xml, { trim: true }));
+    t.deepEqual(await collect(bytewise(xml), { trim: true }), expected);
+    t.equal(expected.filter((e) => e.type === 'text').length, 1, 'whitespace runs dropped');
+  });
+  it('matches parse() on every valid xmlconf corpus document fed one byte at a time', async (t) => {
+    for (const c of xmlCorpus) {
+      if (c.expected === 'parse-err' || c.skip) continue;
+      t.deepEqual(await collect(bytewise(c.input)), treeEvents(parse(c.input)), c.id);
+    }
+  });
+  it('rejects every invalid xmlconf corpus document fed one byte at a time', async (t) => {
+    for (const c of xmlCorpus) {
+      if (c.expected !== 'parse-err' || c.skip) continue;
+      t.ok(await rejects(bytewise(c.input)), c.id);
+    }
+  });
+});
+describe('fino:format/xml — parseStream incremental emission and memory', () => {
+  const enc = new TextEncoder();
+  function drain(gen: Iterable<XmlEvent>): string[] {
+    return Array.from(gen, (e) =>
+      e.type === 'startElement' || e.type === 'endElement' ? `${e.type}:${e.name}` : e.type,
+    );
+  }
+  it('yields events as soon as their tokens complete and holds back unterminated text', (t) => {
+    const reader = new XmlEventReader();
+    t.deepEqual(drain(reader.push(enc.encode('<root><a/>par'))), [
+      'startElement:root',
+      'startElement:a',
+      'endElement:a',
+    ]);
+    t.equal(reader.bufferedBytes, 3, 'only the pending text run is retained');
+    t.deepEqual(drain(reader.push(enc.encode('tial'))), [], 'text waits for the next markup');
+    t.deepEqual(drain(reader.push(enc.encode('<'))), ['text']);
+    t.deepEqual(drain(reader.push(enc.encode('/root>'))), ['endElement:root']);
+    t.equal(reader.bufferedBytes, 0);
+    t.deepEqual(drain(reader.end()), []);
+  });
+  it('parses a large document linearly with retained bytes bounded by the largest token', (t) => {
+    const item = '<item id="0000">some text &amp; more</item>\n';
+    const count = 20_000;
+    const xml = enc.encode(`<items>\n${item.repeat(count)}</items>`);
+    const largestToken = 'some text &amp; more'.length;
+    for (const size of [1, 7, 4096]) {
+      const reader = new XmlEventReader();
+      let maxBuffered = 0;
+      let events = 0;
+      for (let pos = 0; pos < xml.length; pos += size) {
+        for (const _ of reader.push(xml.subarray(pos, pos + size))) events++;
+        maxBuffered = Math.max(maxBuffered, reader.bufferedBytes);
+      }
+      for (const _ of reader.end()) events++;
+      // start/text/end plus a newline text per item, the root pair, and the
+      // newline after the root start tag.
+      t.equal(events, count * 4 + 3, `event count with ${size}-byte chunks`);
+      t.ok(
+        maxBuffered < largestToken + size,
+        `retained ${maxBuffered} bytes with ${size}-byte chunks (largest token ${largestToken})`,
+      );
+    }
+  });
+  it('retains a long text run only until it completes, then releases it', (t) => {
+    const reader = new XmlEventReader();
+    drain(reader.push(enc.encode('<r>')));
+    const run = 'x'.repeat(100_000);
+    for (let i = 0; i < run.length; i += 1000)
+      drain(reader.push(enc.encode(run.slice(i, i + 1000))));
+    t.equal(reader.bufferedBytes, run.length);
+    t.deepEqual(drain(reader.push(enc.encode('</r>'))), ['text', 'endElement:r']);
+    t.equal(reader.bufferedBytes, 0);
+  });
+  it('calls the external entity resolver once rather than once per chunk', async (t) => {
+    let calls = 0;
+    const xml = enc.encode(
+      `<!DOCTYPE r [<!ENTITY e SYSTEM "safe">]><r>${'<a>&e;</a>'.repeat(50)}</r>`,
+    );
+    const src = (async function* () {
+      for (let i = 0; i < xml.length; i += 3) yield xml.slice(i, i + 3);
+    })();
+    let texts = 0;
+    for await (const ev of parseStream(src, {
+      resolveExternalEntities: () => {
+        calls++;
+        return 'ok';
+      },
+    })) {
+      if (ev.type === 'text' && ev.data === 'ok') texts++;
+    }
+    t.equal(texts, 50);
+    t.equal(calls, 1, 'the prolog is parsed once, not reparsed for every chunk');
+  });
+});
+describe('fino:format/xml — parseStream errors', () => {
+  const enc = new TextEncoder();
+  function bytewise(bytes: Uint8Array): AsyncIterable<Uint8Array> {
+    return (async function* () {
+      for (let i = 0; i < bytes.length; i++) yield bytes.slice(i, i + 1);
+    })();
+  }
+  async function streamError(
+    src: AsyncIterable<Uint8Array>,
+    options: XmlParseOptions = {},
+    seen: XmlEvent[] = [],
+  ): Promise<ParseError> {
+    try {
+      for await (const ev of parseStream(src, options)) seen.push(ev);
+    } catch (error) {
+      if (error instanceof ParseError) return error;
+      throw error;
+    }
+    throw new Error('expected parseStream to throw');
+  }
+  function parseError(input: string, options: XmlParseOptions = {}): ParseError {
+    try {
+      parse(input, options);
+    } catch (error) {
+      if (error instanceof ParseError) return error;
+      throw error;
+    }
+    throw new Error('expected parse to throw');
+  }
+  const BAD: Record<string, [string, RegExp, XmlParseOptions?]> = {
+    'mismatched close tag on a later line': [
+      '<?xml version="1.0"?>\n<root>\n  <a>text</b>\n</root>',
+      /mismatched close tag/,
+    ],
+    'undefined entity mid-text': ['<r>\n  ok &nope; more</r>', /undefined entity/],
+    'invalid character in comment': ['<r><!-- \u0001 --></r>', /invalid XML character/],
+    'duplicate attribute': ['<r>\n<a x="1"\n x="2"/></r>', /duplicate attribute/],
+    'unbound prefix': ['<r>\n  <p:x/></r>', /unbound namespace prefix/],
+    'content after root': ['<r/>\n  <again/>', /content after root/],
+    'text after root': ['<r/>\ntrailing', /content after root/],
+    'unclosed root at end of input': ['<r>\n  <a>text</a>', /unclosed element <r>/],
+    'unterminated CDATA at end of input': ['<r><![CDATA[ab', /unterminated CDATA/],
+    'no root element': ['<?xml version="1.0"?>\n<!-- only -->\n', /no root element/],
+    'non-markup before root': ['  x<r/>', /expected </],
+    'nesting depth': ['<a><b><c><d/></c></b></a>', /too deep/, { maxDepth: 3 }],
+    'multibyte text before error': ['<r>日本語\n😀</q></r>', /mismatched close tag/],
+  };
+  for (const [name, [xml, pattern, options]] of Object.entries(BAD)) {
+    it(`reports the same error and position as parse(): ${name}`, async (t) => {
+      const expected = parseError(xml, options);
+      t.match(expected.message, pattern);
+      const actual = await streamError(bytewise(enc.encode(xml)), options);
+      t.equal(actual.message, expected.message);
+      t.equal(actual.offset, expected.offset, 'offset');
+      t.equal(actual.line, expected.line, 'line');
+      t.equal(actual.column, expected.column, 'column');
+      const oneChunk = await streamError(
+        (async function* () {
+          yield enc.encode(xml);
+        })(),
+        options,
+      );
+      t.equal(oneChunk.message, expected.message, 'single chunk');
+    });
+  }
+  it('renders the error with the document line number and the offending token', async (t) => {
+    const xml = '<root>\n  <a>text</b>\n</root>';
+    const error = await streamError(bytewise(enc.encode(xml)));
+    const expected = parseError(xml);
+    const rendered = error.render();
+    t.ok(rendered.includes(`line 2, column ${expected.column}`), rendered);
+    t.ok(rendered.includes('2 | </b>'), rendered);
+    t.ok(
+      rendered.includes('|     ^ mismatched close tag'),
+      'caret follows the tail-relative column',
+    );
+  });
+  it('yields events preceding the error before throwing', async (t) => {
+    const seen: XmlEvent[] = [];
+    await streamError(bytewise(enc.encode('<r><a>x</a></b>')), {}, seen);
+    t.deepEqual(
+      seen.map((e) => e.type),
+      ['startElement', 'startElement', 'text', 'endElement'],
+    );
   });
 });
