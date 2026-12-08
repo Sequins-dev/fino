@@ -451,6 +451,7 @@ describe('fino:database/sqlite — transactions', () => {
     const lockReleased = new Promise<void>((resolve) => (releaseLock = resolve));
     let reportLockAcquired!: () => void;
     const lockAcquired = new Promise<void>((resolve) => (reportLockAcquired = resolve));
+    let busyTopic: { dispose(): void } | undefined;
     try {
       await left.exec('CREATE TABLE t (v INTEGER)');
       const holder = left._transaction('immediate', async () => {
@@ -460,10 +461,6 @@ describe('fino:database/sqlite — transactions', () => {
       });
       await lockAcquired;
       let timedOutCalls = 0;
-      const busyRetries: RetryEvent[] = [];
-      const busyTopic = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
-        if (event.name === 'fino:database/sqlite') busyRetries.push(event);
-      });
       await t.rejects(
         () =>
           right._transaction(
@@ -476,13 +473,17 @@ describe('fino:database/sqlite — transactions', () => {
         /database is locked/,
         'busy acquisition rejects at its deadline',
       );
-      busyTopic.dispose();
       t.equal(timedOutCalls, 0, 'timed-out transaction never invokes its callback');
-      t.ok(busyRetries.length >= 1, 'busy polls go through the shared retry core');
-      t.ok(
-        busyRetries.every((event) => event.delayMs === 10),
-        'busy polls keep their fixed 10ms interval',
-      );
+      // The holder keeps the lock until the contender has reported a busy poll,
+      // so that poll is guaranteed however slowly BEGIN returns on this host.
+      const busyRetries: RetryEvent[] = [];
+      let reportBusy!: () => void;
+      const firstBusy = new Promise<void>((resolve) => (reportBusy = resolve));
+      busyTopic = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+        if (event.name !== 'fino:database/sqlite') return;
+        busyRetries.push(event);
+        reportBusy();
+      });
       let contenderCalls = 0;
       const contender = right._transaction(
         'immediate',
@@ -493,15 +494,25 @@ describe('fino:database/sqlite — transactions', () => {
         // Allow scheduling delay after the lock is released on busy CI workers.
         { busyTimeoutMs: 10_000 },
       );
-      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      // If no busy retry is ever published, the contender rejects at its
+      // deadline and this race fails the test instead of hanging.
+      await Promise.race([firstBusy, contender]);
       t.equal(contenderCalls, 0, 'contender waits without invoking its callback');
+      t.ok(busyRetries.length >= 1, 'busy polls go through the shared retry core');
       releaseLock();
       await Promise.all([holder, contender]);
+      busyTopic.dispose();
+      busyTopic = undefined;
+      t.ok(
+        busyRetries.every((event) => event.delayMs === 10),
+        'busy polls keep their fixed 10ms interval',
+      );
       t.equal(contenderCalls, 1, 'contender callback runs once after acquiring the lock');
       const row = await left.prepare('SELECT SUM(v) AS sum FROM t').get();
       t.equal(row!['sum'], 3n, 'both transactions committed');
     } finally {
       releaseLock();
+      busyTopic?.dispose();
       await left.close();
       await right.close();
       try {

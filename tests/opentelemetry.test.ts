@@ -2197,6 +2197,13 @@ describe('fino:opentelemetry', () => {
           endpoint: 'http://127.0.0.1:4318',
           retry: { maxAttempts: 3, initialBackoffMillis: 1 },
         });
+        // Shut down only once the 60s wait has begun, however slow the first POST is.
+        const waits: RetryEvent[] = [];
+        const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+          if (event.name !== 'fino:opentelemetry/exporter') return;
+          waits.push(event);
+          setTimeout(() => void exporter.shutdown(), 5);
+        });
         const started = performance.now();
         const pending = exporter.exportSpans([
           {
@@ -2211,9 +2218,14 @@ describe('fino:opentelemetry', () => {
             resource: new Resource({ 'service.name': 'retry-test' }),
           },
         ]);
-        setTimeout(() => void exporter.shutdown(), 10);
         const result = await pending;
         t.equal(result.code, 'failure');
+        handle.dispose();
+        t.deepEqual(
+          waits.map((event) => event.delayMs),
+          [60_000],
+          'shutdown landed during the Retry-After wait',
+        );
         t.equal(fetchCalls.length, 1, 'no retry after shutdown');
         t.ok(performance.now() - started < 10_000, 'the 60s Retry-After wait was cut short');
       });

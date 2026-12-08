@@ -363,17 +363,34 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       t.equal(res.status, 503);
       t.equal(await res.text(), 'later', 'the final response body is intact');
       t.equal(calls, 1, 'a 120s Retry-After beyond maxRetryAfterMs is not waited for');
-      const exhausted = await client
+      // Abort only once the 120s wait has begun, however slow the first attempt is.
+      const controller = new AbortController();
+      const reason = new Error('caller gave up');
+      const waits: RetryEvent[] = [];
+      const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+        if (event.name !== 'fino:net/http/client') return;
+        waits.push(event);
+        setTimeout(() => controller.abort(reason), 5);
+      });
+      const started = performance.now();
+      const aborted = await client
         .request('/', {
           retry: { maxAttempts: 2, statuses: [503], maxRetryAfterMs: Infinity },
-          signal: AbortSignal.timeout(50),
+          signal: controller.signal,
         })
-        .catch((error: unknown) => error);
-      t.ok(
-        exhausted instanceof Error || (exhausted as DOMException)?.name === 'TimeoutError',
-        'an abort during a Retry-After wait rejects instead of waiting 120s',
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+        .finally(() => handle.dispose());
+      t.equal(aborted, reason, 'an abort during a Retry-After wait rejects with its reason');
+      t.deepEqual(
+        waits.map((event) => event.delayMs),
+        [120_000],
+        'the abort landed during the Retry-After wait',
       );
-      t.equal(calls, 2);
+      t.ok(performance.now() - started < 60_000, 'the 120s wait was cut short');
+      t.equal(calls, 2, 'no attempt ran after the abort');
     } finally {
       await client.close();
       await server.close();

@@ -166,16 +166,27 @@ describe('agent resilience', () => {
     const h = agent({ model, retry: { maxRetries: 3 } });
     const controller = new AbortController();
     const reason = new Error('user cancelled');
-    setTimeout(() => controller.abort(reason), 10);
+    // Abort only after the 60s wait has begun, however slow the first attempt is.
+    const waits: number[] = [];
+    const handle = topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
+      if (event.name !== 'fino:ai') return;
+      waits.push(event.delayMs);
+      setTimeout(() => controller.abort(reason), 5);
+    });
     const started = performance.now();
-    await t.rejects(
-      () =>
-        h.generate({
-          messages: [{ role: 'user', content: 'hi' }],
-          signal: controller.signal,
-        }),
-      (error: unknown) => error === reason,
-    );
+    try {
+      await t.rejects(
+        () =>
+          h.generate({
+            messages: [{ role: 'user', content: 'hi' }],
+            signal: controller.signal,
+          }),
+        (error: unknown) => error === reason,
+      );
+    } finally {
+      handle.dispose();
+    }
+    t.deepEqual(waits, [60_000], 'the abort landed during the Retry-After wait');
     t.ok(performance.now() - started < 5_000, 'the 60s Retry-After wait was cut short');
     t.equal(callCount(), 1, 'no attempt ran after the abort');
   });
