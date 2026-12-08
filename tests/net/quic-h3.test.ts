@@ -1169,15 +1169,27 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
       await server.close();
     }
   });
-  it('a self-connecting WebTransport closed before ready ends the session it later adopts', async (t) => {
+  it('a self-connecting WebTransport closed before ready abandons its CONNECT without hanging', async (t) => {
     if (!available) return;
+    // Every wait is bounded so a regression fails with a message instead of
+    // the 60s test timeout.
+    const within = <T>(label: string, promise: Promise<T>, ms = 5_000): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms}ms`)), ms);
+      });
+      return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+    };
     const app = new App();
-    let resolveServerClosed!: (info: unknown) => void;
-    const serverClosed = new Promise((resolve) => {
-      resolveServerClosed = resolve;
-    });
+    const serverSessions: Promise<unknown>[] = [];
     app.route('/wt').webtransport(async (session) => {
-      resolveServerClosed(await session.closed);
+      serverSessions.push(
+        session.closed.then(
+          () => 'closed',
+          () => 'closed',
+        ),
+      );
+      await session.closed.catch(() => {});
     });
     const server = await startUnifiedH3(() =>
       app.listen({
@@ -1194,15 +1206,20 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
         serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
       });
       wt.close({ closeCode: 3, reason: 'early' });
-      await t.rejects(() => wt.ready, /closed before the session was established/);
-      t.deepEqual(await wt.closed, { closeCode: 3, reason: 'early' });
-      t.deepEqual(
-        await serverClosed,
-        { closeCode: 3, reason: 'early' },
-        'the CONNECT that completed after close() is terminated with the same info',
+      await t.rejects(() => within('ready', wt.ready), /closed before the session was established/);
+      t.deepEqual(await within('closed', wt.closed), { closeCode: 3, reason: 'early' });
+      await within('asyncDispose', wt[Symbol.asyncDispose]());
+      wt.close({ closeCode: 4, reason: 'again' });
+      t.deepEqual(await wt.closed, { closeCode: 3, reason: 'early' }, 'a later close is a no-op');
+      // Closing released the transport's own HttpClient, which abandons the
+      // CONNECT; any session the server did see must end rather than linger.
+      const lingering = await within('server sessions', Promise.all(serverSessions));
+      t.ok(
+        lingering.every((state) => state === 'closed'),
+        'no server session outlives close()',
       );
     } finally {
-      await server.close();
+      await within('server.close', server.close());
     }
   });
   it('GET request/response round-trip', async (t) => {
