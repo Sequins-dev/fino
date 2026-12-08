@@ -16,11 +16,13 @@
 import {
   Generator,
   arange,
+  autocast,
   concat,
   full,
   noGrad,
   tensor,
   tidy,
+  type AutocastDType,
   type DeviceSpec,
   type Tensor,
 } from 'fino:tensor';
@@ -32,7 +34,7 @@ import {
   TransformerBlock,
   crossEntropy,
 } from 'fino:tensor/nn';
-import { AdamW, clipGradNorm } from 'fino:tensor/optim';
+import { AdamW, GradScaler, clipGradNorm } from 'fino:tensor/optim';
 import type { Assert } from 'fino:test/assert';
 import { backendFor } from 'internal:tensor/create';
 import { poolFor } from 'internal:tensor/pool';
@@ -135,6 +137,13 @@ export async function settle(device: DeviceSpec): Promise<void> {
   await probe.data();
 }
 
+/** The half precision `device` holds for autocast, preferring `f16`, or null for none. */
+export function halfFor(device: DeviceSpec): AutocastDType | null {
+  const { dtypes } = backendFor(device).caps;
+  if (dtypes.includes('f16')) return 'f16';
+  return dtypes.includes('bf16') ? 'bf16' : null;
+}
+
 /** The live buffers in `device`'s pool, once its queued frees have run. */
 export async function liveBuffers(device: DeviceSpec): Promise<number> {
   await settle(device);
@@ -146,6 +155,12 @@ export interface TrainOptions {
   steps: number;
   seed?: number;
   lr?: number;
+  /**
+   * Train with mixed precision: compose the forward pass under
+   * `autocast(dtype)` over the f32 parameters, and scale the loss with a
+   * `GradScaler`, which skips steps whose gradients overflow.
+   */
+  autocast?: AutocastDType;
 }
 
 /** A trained model with what its training did. */
@@ -157,6 +172,8 @@ export interface TrainResult {
   norms: number[];
   /** The device's live buffers after each step. */
   live: number[];
+  /** Whether each step updated the parameters; a scaler skips steps whose gradients overflowed. */
+  taken: boolean[];
   /** A generator for held-out examples, independent of the training stream. */
   heldOut: Generator;
 }
@@ -176,14 +193,29 @@ export async function train(device: DeviceSpec, options: TrainOptions): Promise<
   const losses: number[] = [];
   const norms: number[] = [];
   const live: number[] = [];
+  const taken: boolean[] = [];
+  const scaler = options.autocast ? new GradScaler() : null;
   try {
     for (let step = 0; step < options.steps; step++) {
       const examples = batch(data, BATCH, device);
-      const value = loss(model, examples);
+      const value = autocast(options.autocast ?? null, () => loss(model, examples));
       try {
-        value.backward();
+        if (scaler) {
+          using scaled = scaler.scale(value);
+          scaled.backward();
+          // Clipping must see the true gradients, so unscale first.
+          await scaler.unscale(optimizer);
+        } else {
+          value.backward();
+        }
         norms.push(await clipGradNorm(model.parameters(), 1));
-        await optimizer.step({ with: [value] });
+        if (scaler) {
+          taken.push(await scaler.step(optimizer, { with: [value] }));
+          scaler.update();
+        } else {
+          await optimizer.step({ with: [value] });
+          taken.push(true);
+        }
         losses.push(await value.item());
       } finally {
         value.dispose();
@@ -195,7 +227,7 @@ export async function train(device: DeviceSpec, options: TrainOptions): Promise<
     model.dispose();
     throw error;
   }
-  return { model, losses, norms, live, heldOut };
+  return { model, losses, norms, live, taken, heldOut };
 }
 
 /**
@@ -271,26 +303,35 @@ export async function trainsToConvergence(
   t: Assert,
   device: string,
   bar: ConvergenceBar = CPU_BAR,
+  options: Pick<TrainOptions, 'autocast'> = {},
 ): Promise<TinyLanguageModel> {
   const pool = poolFor(backendFor(device));
   const baseline = await liveBuffers(device);
   const leaked = pool.stats().leaked;
-  const run = await train(device, { steps: STEPS });
-  const { model, losses, norms, live } = run;
+  const run = await train(device, { steps: STEPS, ...options });
+  const { model, losses, norms, live, taken } = run;
+  const label = options.autocast ? `${device} under autocast('${options.autocast}')` : device;
 
   t.ok(
     losses[0]! > CHANCE * 0.75,
-    `${device} starts near chance: ${losses[0]!.toFixed(3)} (chance ${CHANCE.toFixed(3)})`,
+    `${label} starts near chance: ${losses[0]!.toFixed(3)} (chance ${CHANCE.toFixed(3)})`,
   );
   const final = losses.slice(-5).reduce((a, b) => a + b, 0) / 5;
   t.ok(
     final < bar.maxLoss,
-    `${device} converges: the last five losses average ${final.toFixed(4)} (bar ${bar.maxLoss})`,
+    `${label} converges: the last five losses average ${final.toFixed(4)} (bar ${bar.maxLoss})`,
   );
-  t.ok(norms.every(Number.isFinite), `${device} gradient norms stay finite`);
+  t.ok(
+    norms.every((norm, i) => !taken[i] || Number.isFinite(norm)),
+    `${label} gradient norms are finite on every step taken`,
+  );
+  t.ok(
+    taken.filter(Boolean).length >= STEPS * 0.9,
+    `${label} takes at least 90% of its steps: ${taken.filter(Boolean).length} of ${STEPS}`,
+  );
   t.ok(
     live.every((count) => count === live[0]),
-    `${device} live buffers stay level across steps: ${[...new Set(live)]}`,
+    `${label} live buffers stay level across steps: ${[...new Set(live)]}`,
   );
 
   const held = batch(run.heldOut, HELD_OUT, device);
@@ -300,7 +341,7 @@ export async function trainsToConvergence(
     const right = exact(got, want);
     t.ok(
       right >= bar.minExact,
-      `${device} reverses ${right} of ${HELD_OUT} held-out sequences (bar ${bar.minExact})`,
+      `${label} reverses ${right} of ${HELD_OUT} held-out sequences (bar ${bar.minExact})`,
     );
   } finally {
     held.dispose();
@@ -310,8 +351,8 @@ export async function trainsToConvergence(
   const parameters = model.parameters().length;
   t.ok(
     (await liveBuffers(device)) <= baseline + parameters,
-    `${device} keeps only the parameters once training ends`,
+    `${label} keeps only the parameters once training ends`,
   );
-  t.equal(pool.stats().leaked, leaked, `${device} leaves nothing to the collector`);
+  t.equal(pool.stats().leaked, leaked, `${label} leaves nothing to the collector`);
   return model;
 }

@@ -4,7 +4,8 @@
  * A small two-layer network on the reference CPU device: one SGD-with-
  * momentum step and one AdamW step over precomputed gradients, a
  * `clipGradNorm` over the same gradients, and an optimizer
- * `loadStateDict`. Gradients are realized in setup and refreshed by
+ * `loadStateDict`, and a `GradScaler` unscale and step, which adds the
+ * finiteness check and the division mixed precision needs to an AdamW step. Gradients are realized in setup and refreshed by
  * assignment, so each measurement times the optimizer's work alone.
  *
  * Run with: cargo run -- bench benchmarks/tensor/optim.bench.ts
@@ -12,7 +13,7 @@
 import { bench } from 'fino:bench';
 import { Generator, realize, type Tensor } from 'fino:tensor';
 import { Linear, Sequential, type Parameter } from 'fino:tensor/nn';
-import { AdamW, SGD, clipGradNorm, type Optimizer } from 'fino:tensor/optim';
+import { AdamW, GradScaler, SGD, clipGradNorm, type Optimizer } from 'fino:tensor/optim';
 
 const DIM = 64;
 
@@ -78,6 +79,15 @@ bench('tensor optim', (b) => {
     fn: async (state) => {
       assignGrads(state);
       await clipGradNorm(state.parameters, 1e-3);
+    },
+    teardown: release,
+  });
+  b.measure(`cpu GradScaler unscale and AdamW step, two ${DIM}x${DIM} layers`, {
+    setup: async () => ({ ...(await fixture(adamW)), scaler: new GradScaler({ initScale: 1 }) }),
+    fn: async (state) => {
+      assignGrads(state);
+      await state.scaler.step(state.optimizer);
+      state.scaler.update();
     },
     teardown: release,
   });

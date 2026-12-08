@@ -78,6 +78,20 @@
  * resolves to it so the loop can skip the step, or rejects with
  * `errorIfNonfinite`.
  *
+ * ## Mixed precision
+ *
+ * A `GradScaler` is the loss scaling that training under `fino:tensor`'s
+ * `autocast` needs, over `f32` master weights. `scaler.scale(loss)`
+ * multiplies the loss by the current scale before `backward()`, so small
+ * gradients survive half precision; `await scaler.unscale(optimizer)`
+ * divides the gradients back and checks every element is finite (call it
+ * before `clipGradNorm`); `await scaler.step(optimizer)` steps only when
+ * they were, otherwise clearing them and counting a skipped step; and
+ * `scaler.update()` backs the scale off after an overflow or grows it after
+ * `growthInterval` clean steps. Its `stateDict()` is plain data, and
+ * `loadStateDict` checks it all and throws one `StateDictError` or changes
+ * everything.
+ *
  * ## Memory
  *
  * An optimizer owns its state, not the parameters: `optimizer.dispose()`, or
@@ -130,6 +144,12 @@ export { SGD, Adam, AdamW } from 'internal:tensor/optim/rules';
 export type { AdamOptions, SGDOptions } from 'internal:tensor/optim/rules';
 export { clipGradNorm } from 'internal:tensor/optim/clip';
 export type { ClipGradNormOptions } from 'internal:tensor/optim/clip';
+export { GradScaler } from 'internal:tensor/optim/scaler';
+export type {
+  AnyOptimizer,
+  GradScalerOptions,
+  GradScalerStateDict,
+} from 'internal:tensor/optim/scaler';
 export { cosineDecay, stepDecay, warmup } from 'internal:tensor/optim/schedule';
 export type {
   CosineDecayOptions,

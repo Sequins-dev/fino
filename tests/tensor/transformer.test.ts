@@ -12,6 +12,11 @@
  * bit-identical outputs. On Metal, where a device opens, it trains to the
  * same standard. Vulkan runs in `tests/vulkan/transformer.test.ts`, which
  * the lavapipe CI job runs.
+ *
+ * Mixed precision trains the same model under `autocast` with a
+ * `GradScaler`, over f32 master weights: on the CPU in both `f16` and
+ * `bf16` to the CPU's exact bar, and on Metal in the half precision the
+ * device holds.
  */
 import { describe, it } from 'fino:test/test';
 import { MemoryFileSystem } from 'fino:file/memory';
@@ -35,7 +40,9 @@ import {
   loss,
   reversedRows,
   train,
+  CPU_BAR,
   GPU_BAR,
+  halfFor,
   trainsToConvergence,
 } from './fixtures/transformer.ts';
 
@@ -155,6 +162,25 @@ describe('a miniature transformer on the CPU', () => {
   });
 });
 
+describe('a miniature transformer with mixed precision on the CPU', () => {
+  for (const dtype of ['f16', 'bf16'] as const) {
+    it(
+      `trains to convergence under autocast('${dtype}') with loss scaling`,
+      { timeout: 180_000 },
+      async (t) => {
+        const baseline = await liveBuffers('cpu');
+        const model = await trainsToConvergence(t, 'cpu', CPU_BAR, { autocast: dtype });
+        t.ok(
+          model.parameters().every((parameter) => parameter.dtype === 'f32'),
+          'the master weights stay f32',
+        );
+        model.dispose();
+        t.equal(await liveBuffers('cpu'), baseline, 'every buffer came back');
+      },
+    );
+  }
+});
+
 describe('a miniature transformer on Metal', () => {
   if (!metal) {
     it('needs a Metal device', (t) => t.ok(true, 'no Metal device here; skipped'));
@@ -163,6 +189,15 @@ describe('a miniature transformer on Metal', () => {
   it('trains to convergence and reverses held-out sequences', { timeout: 300_000 }, async (t) => {
     const baseline = await liveBuffers('gpumetal');
     const model = await trainsToConvergence(t, 'gpumetal', GPU_BAR);
+    model.dispose();
+    t.equal(await liveBuffers('gpumetal'), baseline, 'every buffer came back');
+  });
+
+  it('trains to convergence with mixed precision', { timeout: 300_000 }, async (t) => {
+    const half = halfFor('gpumetal');
+    if (half === null) return t.ok(true, 'this Metal device holds no half precision; skipped');
+    const baseline = await liveBuffers('gpumetal');
+    const model = await trainsToConvergence(t, 'gpumetal', GPU_BAR, { autocast: half });
     model.dispose();
     t.equal(await liveBuffers('gpumetal'), baseline, 'every buffer came back');
   });

@@ -11,6 +11,9 @@
  * works on a second Vulkan implementation, as `design/tensor-engine.md`
  * requires. Without a usable device the suite is absent and the availability
  * test says why; `FINO_REQUIRE_VULKAN=1` makes that a failure.
+ *
+ * It also trains with mixed precision (`autocast` and a `GradScaler` over
+ * f32 master weights) in the half precision the device holds.
  */
 import { describe, it } from 'fino:test/test';
 import { Generator, noGrad } from 'fino:tensor';
@@ -25,6 +28,7 @@ import {
   liveBuffers,
   loss,
   GPU_BAR,
+  halfFor,
   trainsToConvergence,
 } from '../tensor/fixtures/transformer.ts';
 import { env } from '../kernel/tools.ts';
@@ -95,4 +99,13 @@ describe('a miniature transformer on Vulkan', () => {
       t.equal(await liveBuffers('gpuvulkan'), baseline, 'every buffer came back');
     },
   );
+
+  it('trains to convergence with mixed precision', { timeout: 240_000 }, async (t) => {
+    const half = halfFor('gpuvulkan');
+    if (half === null) return t.ok(true, 'this Vulkan device holds no half precision; skipped');
+    const baseline = await liveBuffers('gpuvulkan');
+    const model = await trainsToConvergence(t, 'gpuvulkan', GPU_BAR, { autocast: half });
+    model.dispose();
+    t.equal(await liveBuffers('gpuvulkan'), baseline, 'every buffer came back');
+  });
 });

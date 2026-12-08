@@ -2,10 +2,12 @@
 
 Status: landing. The contract below is normative for the implementation as it
 lands. `fino:tensor` is on `main` with the reference CPU device, and
-`fino:tensor/nn` (D1), `fino:tensor/optim` (D2), and `fino:tensor/io` with
-the end-to-end transformer test (D3) with it; what the
-[landing plan](#landing-plan) has not reached yet (public GPU devices) is
-not.
+`fino:tensor/nn` (D1), `fino:tensor/optim` (D2), `fino:tensor/io` with
+the end-to-end transformer test (D3), and mixed precision with the
+experimental `fino:tensor/graph`, `fino:tensor/backend`, and
+`fino:tensor/conformance` (D4) with it; what the
+[landing plan](#landing-plan) has not reached yet (public GPU devices, and
+`partition`) is not.
 
 ## Decision
 
@@ -1064,3 +1066,37 @@ The shortest path to training a transformer on the CPU is Track 0, B1–B6,
   deterministic CPU run must reverse all 64 held-out rows; GPU reductions
   sum in another order, so GPU runs must reverse at least 60 with a looser
   loss bound.
+- **Mixed precision is a composition-time policy plus loss scaling.**
+  `autocast(dtype, fn)` in `fino:tensor` applies a two-list policy as
+  operations are composed, since composition is synchronous: `matmul` has
+  its `f32` operands cast to `f16` or `bf16`, and `sum`, `mean`, `prod`,
+  `softmax`, `logSoftmax`, `layerNorm`, and `rmsNorm` have half-precision
+  operands cast to `f32`; everything else promotes as usual, so a biased
+  `Linear` returns `f32`. Each entry is a claim about numerics, so the lists
+  grow with evidence rather than by analogy with other frameworks. The casts
+  are ordinary graph operations, so parameters stay `f32` master weights
+  and receive `f32` gradients; `backward()` composes with the policy off.
+  A device that cannot hold the dtype is refused when a product is composed.
+  `GradScaler` in `fino:tensor/optim` follows PyTorch's `GradScaler`:
+  `scale(loss)`, `unscale(optimizer)` (before `clipGradNorm`), `step`, then
+  `update()`, with growth, backoff, and an interval. Unscaling realizes the
+  quotients and one finiteness flag per device, so it is a synchronisation
+  point like clipping; a step with non-finite gradients clears them and
+  never reaches the optimizer. The scale stays a normal, finite `f32`
+  value, since it is a weak scalar of an `f32` loss. Its state is plain
+  data, and `loadStateDict` is synchronous (there is nothing to realize)
+  and atomic, throwing nn's `StateDictError`.
+- **The experimental subpaths are curated, not the internals.**
+  `fino:tensor/backend` exports the `DeviceBackend` contract and its types,
+  device helpers, `requireDType`, the dtype facts and half-precision bit
+  conversions a backend needs to round as the reference does, the operation
+  lists, `ReferenceBackend` to delegate to, and `registerProvider`,
+  `registeredTypes`, and `probeFailures` over the Realm's registry.
+  `fino:tensor/graph` exports read-only `GraphNode` and `GraphPlan` views
+  (`nodeOf`, `planOf`, `opNames`), never the mutable `Node` or the
+  executor; `partition` is not implemented yet. `fino:tensor/conformance`
+  exports the suite, `gradCheck`, and the tolerance helpers. A delegating
+  backend in `tests/tensor/fixtures`, loaded in a Realm with `internal:*`
+  blocked, passes the suite through the public surface alone; the
+  [Stability](#stability) gate still needs one maintained outside this
+  repository.

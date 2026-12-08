@@ -32,6 +32,7 @@
 import { produce, type DeviceArray } from 'internal:tensor/array';
 import {
   formatDevice,
+  type Device,
   type DeviceBackend,
   type FusedArg,
   type FusedProgram,
@@ -387,5 +388,118 @@ function checkResult(node: Node, array: DeviceArray): void {
     throw new Error(
       `${node.op} produced ${formatShape(array.shape)} ${array.dtype}, but was inferred to produce ${formatShape(node.shape)} ${node.dtype}`,
     );
+  }
+}
+
+/**
+ * A read-only view of one graph {@link Node}, for graph consumers: what a
+ * tensor will compute, never a way to change or run it. Views are cached,
+ * so the same node always gives the same view.
+ */
+export class GraphNode {
+  #node: Node;
+
+  /** @internal Use {@link viewNode}. */
+  constructor(node: Node) {
+    this.#node = node;
+  }
+
+  /** Unique within the Realm; names the value in plans and errors. */
+  get id(): number {
+    return this.#node.id;
+  }
+
+  /** The registered operation, as {@link opNames} lists it. */
+  get op(): string {
+    return this.#node.op;
+  }
+
+  /** The operation's attributes: frozen plain data. */
+  get attrs(): Attrs {
+    return this.#node.attrs;
+  }
+
+  /** The shape the result has. */
+  get shape(): readonly number[] {
+    return this.#node.shape;
+  }
+
+  /** The dtype the result has. */
+  get dtype(): DType {
+    return this.#node.dtype;
+  }
+
+  /** The device the result lives on. */
+  get device(): Device {
+    return this.#node.backend.device;
+  }
+
+  /**
+   * The operands still needed to compute this node: other nodes and weak
+   * scalars, in order. Empty for a leaf, and once the node is realized,
+   * since a realized node lets go of what made it.
+   */
+  get operands(): readonly (GraphNode | number)[] {
+    return this.#node.operands.map((operand) =>
+      operand instanceof Node ? viewNode(operand) : operand,
+    );
+  }
+
+  /** Whether the node holds its realized value. */
+  get realized(): boolean {
+    return this.#node.realized;
+  }
+
+  /** Whether the node's realized value was freed, so it can never be computed again. */
+  get released(): boolean {
+    return this.#node.released;
+  }
+
+  /** The node as `GraphNode(id: op shape dtype)`, for logs. */
+  toString(): string {
+    return `GraphNode(${this.#node.id}: ${this.#node.describe()})`;
+  }
+}
+
+const views = new WeakMap<Node, GraphNode>();
+
+/** The {@link GraphNode} view of `node`. */
+export function viewNode(node: Node): GraphNode {
+  let view = views.get(node);
+  if (!view) views.set(node, (view = new GraphNode(node)));
+  return view;
+}
+
+/**
+ * A read-only view of a {@link Plan}: the nodes one realization of some
+ * targets would run, in the order it would run them, and the structural
+ * hash of that work. Making one runs nothing.
+ */
+export class GraphPlan {
+  #plan: Plan;
+
+  /** @internal Use `planOf` in `fino:tensor/graph`. */
+  constructor(plan: Plan) {
+    this.#plan = plan;
+  }
+
+  /** Every unrealized node the targets need, each after its operands, each once. */
+  get nodes(): readonly GraphNode[] {
+    return this.#plan.nodes.map(viewNode);
+  }
+
+  /** The targets, each once, in the order given. */
+  get targets(): readonly GraphNode[] {
+    return this.#plan.targets.map(viewNode);
+  }
+
+  /**
+   * A 64-bit FNV-1a hash of the plan's structure: operations, attributes,
+   * devices, shapes, dtypes, how values flow between nodes, and which nodes
+   * are targets, but never which values. Two steps of a loop doing the same
+   * work on new inputs hash equal.
+   */
+  get hash(): bigint {
+    return this.#plan.hash;
   }
 }

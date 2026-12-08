@@ -109,6 +109,15 @@ architecture; the deep dives cover
   state.
 - [Saving and loading tensors](./tensor/io.md) — safetensors files and bytes
   for model checkpoints, validated as untrusted input.
+- [Mixed precision](./tensor/mixed-precision.md) — `autocast` over `f32`
+  master weights, and dynamic loss scaling with a checkpointable
+  `GradScaler`.
+- [Writing a tensor backend](./tensor/backend.md) — the experimental device
+  backend interface and provider registry for out-of-tree devices.
+- [Checking a tensor backend](./tensor/conformance.md) — the experimental
+  conformance suite against the reference oracle, and `gradCheck`.
+- [Reading the tensor graph](./tensor/graph.md) — experimental read-only
+  views of the lazy graph and the plans that realize it.
 - [Text](./text.md) — tokenizers: loading published BPE and WordPiece
   vocabularies, offsets, and tokenizing a dataset.
 - [Models](./model.md) — resolving models and datasets from a hub, with

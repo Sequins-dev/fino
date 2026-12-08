@@ -280,3 +280,30 @@ function checkProbe(type: string, result: unknown): Error | null {
 
 /** The registry the tensor runtime uses in this Realm. */
 export const defaultRegistry = new DeviceRegistry();
+
+/**
+ * Register `provider` with this Realm's registry, replacing any provider of
+ * the same device type. Its devices become resolvable by type, and by
+ * `'auto'` when its priority is the highest with a device to offer.
+ */
+export function registerProvider(provider: BackendProvider): void {
+  if (provider === null || typeof provider !== 'object' || typeof provider.probe !== 'function') {
+    throw new TypeError('a provider is an object with a type, a priority, and a probe() method');
+  }
+  if (provider.probeSync !== undefined && typeof provider.probeSync !== 'function') {
+    throw new TypeError(
+      `provider '${String(provider.type)}' has a probeSync that is not a function`,
+    );
+  }
+  defaultRegistry.register(provider);
+}
+
+/** This Realm's registered device types, in the order `'auto'` tries them. */
+export function registeredTypes(): string[] {
+  return defaultRegistry.types();
+}
+
+/** The probes that threw in this Realm, in the order they ran. */
+export function probeFailures(): readonly ProbeFailure[] {
+  return defaultRegistry.failures();
+}
