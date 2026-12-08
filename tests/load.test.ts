@@ -365,7 +365,7 @@ describe('HTTP load generation', { exclusive: true }, () => {
       t.equal(result.counters.completed, 0);
       t.equal(result.counters.timedOut, 2);
       t.equal(result.counters.transportFailed, 0);
-      t.equal(result.errors['Error'], 2);
+      t.equal(result.errors['TimeoutError'], 2, 'deadline errors are classed as TimeoutError');
     } finally {
       release();
       await server.close();
