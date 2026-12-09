@@ -238,6 +238,40 @@ describe('GPU backend', () => {
       },
       'accumulating into every other element',
     );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        // Rows 2 and 0 of a [3, 2] view striding over every other half float.
+        const x = tensor(b, 'f16', new Uint16Array([0x3c00, 0x4000, 0x4200, 0x4400]), [2, 2]);
+        const out = tensor(b, 'f16', new Uint16Array(12).fill(0x7e00), [3, 2], {
+          strides: [4, 2],
+          offset: 1,
+        });
+        b.indexAxis('slice', 'put', x, tensor(b, 'i32', new Int32Array([2, 0]), [2]), out, 0, s);
+        return out;
+      },
+      'putting rows into a strided view',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        const x = tensor(b, 'bool', new Uint8Array([1, 1, 0]), [3]);
+        const out = tensor(b, 'bool', new Uint8Array([0, 0, 0, 1, 1]), [5]);
+        b.indexAxis(
+          'element',
+          'put',
+          x,
+          tensor(b, 'i32', new Int32Array([4, 0, 3]), [3]),
+          out,
+          0,
+          s,
+        );
+        return out;
+      },
+      'putting bool elements',
+    );
     gpu.dispose();
   });
 

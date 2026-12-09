@@ -68,7 +68,9 @@ export interface Inferred {
 export interface RunContext {
   /**
    * Whether the operand named by {@link OpDef.consumes} may be overwritten:
-   * nothing else can observe its storage, so the result may reuse it.
+   * nothing else can observe its storage, and its elements fill that
+   * storage one to one ({@link DeviceArray.dense}), so the result may reuse
+   * it as a fresh contiguous array.
    */
   readonly inPlace: boolean;
 }
@@ -83,11 +85,13 @@ export interface OpDef {
   /** Produce `node`'s result from its realized `operands`, in operand order. */
   run(node: Node, operands: readonly (DeviceArray | number)[], context: RunContext): DeviceArray;
   /**
-   * The index of an operand this node consumes, or null. A consumed operand
-   * that was realized before this plan is released once the plan has run, and
-   * {@link RunContext.inPlace} tells `run` when it may write into its storage
-   * instead of copying: the operand has no other consumer in the plan, is not
-   * a target, and holds the only reference to its storage.
+   * The index of an operand this node consumes, or null. The node owns a
+   * consumed operand that was realized before it: realizing the node releases
+   * it once the plan has run or failed, and releasing the node unrealized
+   * releases it too. {@link RunContext.inPlace} tells `run` when it may
+   * write into the operand's storage instead of copying: the operand has no
+   * other consumer in the plan, is not a target, holds the only reference to
+   * its storage, and is dense.
    */
   consumes?(node: Node): number | null;
   /**
@@ -201,9 +205,19 @@ export class Node {
     this.#payload = null;
   }
 
-  /** Free the realized result. Nodes composed from this one can no longer be realized. */
+  /**
+   * Free the realized result. Nodes composed from this one can no longer be
+   * realized. An unrealized node frees nothing of its own, but releases the
+   * value it consumes, which only it could still have used, following a
+   * chain of unrealized consumers without recursing.
+   */
   release(): void {
-    if (!this.#array) return;
+    if (!this.#array) {
+      let operand = consumedOperand(this);
+      while (operand !== null && !operand.#array) operand = consumedOperand(operand);
+      operand?.release();
+      return;
+    }
     this.#array.dispose();
     this.#array = null;
     this.#released = true;
@@ -212,6 +226,13 @@ export class Node {
   describe(): string {
     return `${this.op} ${formatShape(this.shape)} ${this.dtype}`;
   }
+}
+
+/** The operand node `node` consumes, as {@link OpDef.consumes} names it, or null. */
+function consumedOperand(node: Node): Node | null {
+  const index = opDef(node.op).consumes?.(node) ?? null;
+  const operand = index === null ? undefined : node.operands[index];
+  return operand instanceof Node ? operand : null;
 }
 
 /**
@@ -319,18 +340,18 @@ export function execute(targets: readonly Node[]): Plan {
   const results = new Map<Node, DeviceArray>();
   const valueOf = (operand: Operand) =>
     operand instanceof Node ? (operand.array ?? results.get(operand)!) : operand;
-  // Values realized before this plan that a node consumed; released once it has run.
+  // Values realized before this plan that a node consumes. The plan owns
+  // them now, so they are released once it has run, or failed.
   const consumed = new Set<Node>();
+  for (const node of order) {
+    const operand = consumedOperand(node);
+    if (operand?.realized && !wanted.has(operand)) consumed.add(operand);
+  }
   const contextFor = (node: Node): RunContext => {
-    const index = opDef(node.op).consumes?.(node) ?? null;
-    const operand = index === null ? undefined : node.operands[index];
-    if (!(operand instanceof Node)) return NOT_IN_PLACE;
-    if (!results.has(operand) && !wanted.has(operand)) consumed.add(operand);
-    const exclusive =
-      uses.get(operand) === 1 &&
-      !wanted.has(operand) &&
-      (valueOf(operand) as DeviceArray).exclusive;
-    return exclusive ? IN_PLACE : NOT_IN_PLACE;
+    const operand = consumedOperand(node);
+    if (operand === null || uses.get(operand) !== 1 || wanted.has(operand)) return NOT_IN_PLACE;
+    const array = valueOf(operand) as DeviceArray;
+    return array.exclusive && array.dense ? IN_PLACE : NOT_IN_PLACE;
   };
   try {
     for (const region of fuse(order, wanted)) {
@@ -355,6 +376,9 @@ export function execute(targets: readonly Node[]): Plan {
     }
   } catch (error) {
     for (const array of results.values()) array.dispose();
+    // A consumed value may already have been written in place, and nothing
+    // else may read it, so a failed plan releases it as a successful one does.
+    for (const node of consumed) node.release();
     throw error;
   }
   // Every intermediate was freed after its last consumer, so only targets remain.

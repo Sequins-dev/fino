@@ -646,11 +646,16 @@ export class Tensor {
     return new Tensor(tensor.node, false);
   }
 
+  /** @internal Whether `tensor` owns its node, so it could be given up with {@link surrender}. */
+  static owns(tensor: Tensor): boolean {
+    return tensor.#owned;
+  }
+
   /**
    * @internal Give up `tensor`'s handle without freeing its value, so an
    * operation that consumes it can take its storage: the handle is disposed,
-   * and the node is released once a plan consuming it runs. Throws for a
-   * borrowed handle, which has nothing to give.
+   * and the node consuming it owns the value from then on (see
+   * `OpDef.consumes`). Throws for a borrowed handle, which has nothing to give.
    */
   static surrender(tensor: Tensor): void {
     tensor.#check();
