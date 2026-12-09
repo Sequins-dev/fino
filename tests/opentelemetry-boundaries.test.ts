@@ -70,6 +70,24 @@ function facadeRealm<F extends RealmFn>(facade: Facade, entry: string): Realm<F>
   });
 }
 
+/** Await `promise`, failing with a diagnostic naming `what` after `ms`. */
+async function within<T>(promise: Promise<T>, what: string, ms = 5000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms waiting for ${what}`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The clock span timestamps use, so comparisons with them cannot drift. */
+function spanClockNs(): number {
+  return (performance.timeOrigin + performance.now()) * 1e6;
+}
+
 async function collect(proc: Process): Promise<string> {
   proc.stdin.close();
   const chunks: Uint8Array[] = [];
@@ -252,20 +270,28 @@ describe('stream lifetimes', () => {
   it('a parent stream handler runs inside its serve span until the stream ends', async (t) => {
     const { exporter, sdk } = setup([new RealmInstrumentation()]);
     const pulls: Array<string | undefined> = [];
+    // Ordering is observed on the serve topic itself rather than inferred from
+    // timestamps, so a loaded machine cannot reorder the evidence.
+    const events: string[] = [];
+    const ends = topic(runtimeTopicName('facade', 'serve', 'end')).subscribe(() =>
+      events.push('end'),
+    );
     let lastYieldNs = 0;
     const facade = new Facade('fino:test-facade', []).stream('chunks', async function* () {
       for (let i = 0; i < 3; i++) {
         await new Promise((resolve) => setTimeout(resolve, 20));
         pulls.push(getActiveSpanContext()?.spanId);
-        lastYieldNs = Date.now() * 1e6;
+        events.push(`yield ${i}`);
+        lastYieldNs = spanClockNs();
         yield i;
       }
     });
     const realm = facadeRealm<typeof facadeStreamFn>(facade, 'facade-stream-fn.ts');
     try {
-      t.deepEqual(await realm.call(), [0, 1, 2]);
+      t.deepEqual(await within(realm.call(), 'the streamed Facade call'), [0, 1, 2]);
     } finally {
       realm.terminate();
+      ends.dispose();
     }
     await sdk.flush();
     const serve = exporter
@@ -273,7 +299,11 @@ describe('stream lifetimes', () => {
       .find((s) => s.name === 'facade fino:test-facade#chunks' && s.kind === 'server');
     t.ok(serve, 'serve span recorded');
     t.deepEqual(pulls, [serve?.spanId, serve?.spanId, serve?.spanId], 'every pull ran in the span');
-    t.ok((serve?.endTimeUnixNano ?? 0) >= lastYieldNs - 5e6, 'span ended after the stream');
+    t.deepEqual(events, ['yield 0', 'yield 1', 'yield 2', 'end'], 'span ended after the stream');
+    t.ok(
+      (serve?.endTimeUnixNano ?? 0) >= lastYieldNs,
+      `span end ${serve?.endTimeUnixNano} not before the last yield ${lastYieldNs}`,
+    );
     await sdk.shutdown();
   });
 
@@ -536,11 +566,24 @@ describe('ApplicationTopicInstrumentation', () => {
 describe('remaining runtime topics', () => {
   it('Realm lifetime is a span that ends at termination', async (t) => {
     const { exporter, sdk } = setup([new RealmInstrumentation()]);
-    const realm = new Realm<typeof echoFn>({ entry: fixture('echo-fn.ts') });
-    await realm.call('x');
-    realm.terminate();
-    await realm.run().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // A Realm that has answered a call may exit on its own before terminate()
+    // runs, ending its lifetime without `realm.terminated`. This entry stays
+    // alive until terminated, so only termination can end the lifetime.
+    const realm = new Realm({ entry: fixture('messaging-echo.ts') });
+    const ready = new Promise<void>((resolve) => {
+      realm.port.onmessage = (event: Event) => {
+        if ((event as MessageEvent).data === 'ready') resolve();
+      };
+    });
+    const run = realm.run().catch(() => {});
+    try {
+      await within(ready, 'the Realm to start');
+    } finally {
+      realm.terminate();
+    }
+    // The lifetime ends in a reaction registered at construction, so it has
+    // run by the time `run()` settles.
+    await within(run, 'the terminated Realm to exit');
     await sdk.flush();
     const spans = exporter.getFinishedSpans();
     const lifetime = spans.find((s) => s.name === 'realm');
