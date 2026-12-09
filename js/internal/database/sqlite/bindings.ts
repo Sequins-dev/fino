@@ -186,6 +186,41 @@ const _opened = openFirst(libraryCandidates('sqlite3'), _SYMBOLS);
 const _lib: ReturnType<typeof dlopen> | null = _opened?.value ?? null;
 const _libPath: string | null = _opened?.candidate ?? null;
 /**
+ * Bind one symbol from the loaded library, or `null` when this libsqlite3
+ * lacks it. Kept out of `_SYMBOLS`, where one missing symbol would fail the
+ * whole load and make SQLite look absent.
+ */
+function openOptionalSymbol<T>(name: string, parameters: string[], result: string): T | null {
+  if (_lib === null) return null;
+  try {
+    const lib = dlopen(_libPath, { [name]: { parameters, result } } as never) as unknown as {
+      symbols: Record<string, unknown>;
+    };
+    return (lib.symbols[name] as T | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+/**
+ * SQLite functions newer than the oldest supported libsqlite3, each `null`
+ * when the loaded library predates it. Callers fall back to a conservative
+ * rule; tests may replace an entry to exercise that fallback.
+ *
+ * - `sqlite3_txn_state` (SQLite 3.34+): the connection's transaction state.
+ *
+ * ```typescript no_run
+ * import { optionalSqlite } from 'internal:database/sqlite/bindings';
+ * console.log(optionalSqlite.sqlite3_txn_state !== null);
+ * ```
+ *
+ * @internal
+ */
+export const optionalSqlite: {
+  sqlite3_txn_state: ((db: ArrayBuffer, schema: null) => number) | null;
+} = {
+  sqlite3_txn_state: openOptionalSymbol('sqlite3_txn_state', ['pointer', 'pointer'], 'i32'),
+};
+/**
  * The candidate path `libsqlite3` was loaded from, or `null` when none
  * loaded. A bare library name (resolved by the dynamic loader's search path)
  * is reported as given.

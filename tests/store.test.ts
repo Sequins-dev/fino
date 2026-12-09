@@ -234,11 +234,18 @@ describe('fino:store', () => {
     const fs = new DiskFileSystem();
     const left = await sqliteStore({ path, fs });
     const right = await sqliteStore({ path, fs });
+    const { Database: SqliteDatabase } = await import('fino:database/sqlite');
+    const holder = await SqliteDatabase.open(path);
     try {
-      for (let round = 0; round < 16; round++) {
+      for (let round = 0; round < 4; round++) {
         await left.set('shared', round);
         const initial = await left.atomic.getEntry('shared');
-        const results = await Promise.all([
+        // Both commits start while another connection holds the write lock,
+        // so each BEGIN IMMEDIATE finds the database busy and has to wait,
+        // and the two contend for the lock once it is released.
+        await holder.exec('BEGIN IMMEDIATE');
+        let settled = false;
+        const pending = Promise.all([
           left.atomic.commit({
             checks: [{ key: 'shared', ifVersion: initial!.version }],
             writes: [{ key: 'shared', value: round * 2 + 1 }],
@@ -247,11 +254,18 @@ describe('fino:store', () => {
             checks: [{ key: 'shared', ifVersion: initial!.version }],
             writes: [{ key: 'shared', value: round * 2 + 2 }],
           }),
-        ]);
+        ]).finally(() => {
+          settled = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        t.notOk(settled, 'both commits wait for the held write lock');
+        await holder.exec('ROLLBACK');
+        const results = await pending;
         t.equal(results.filter(Boolean).length, 1, 'exactly one contender commits');
         t.ok([round * 2 + 1, round * 2 + 2].includes((await left.get<number>('shared'))!));
       }
     } finally {
+      await holder.close();
       await left.close();
       await right.close();
       try {
@@ -584,6 +598,43 @@ describe('database-backed stores', () => {
     try {
       const store = await databaseStore(db);
       await t.rejects(() => store.set('a', 1), /deadlock detected/, 'other errors are not retried');
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('retries a SQLite commit that failed with an extended SQLITE_BUSY code', async (t) => {
+    const inner = await Database.open(':memory:');
+    const begins: string[] = [];
+    // SQLITE_BUSY_RECOVERY (261) and SQLITE_BUSY_SNAPSHOT (517): primary code 5.
+    const busyCodes = [261, 517];
+    const db: DatabaseConnection = {
+      driver: 'sqlite',
+      exec: async (query) => {
+        const text = String(query);
+        if (text === 'BEGIN IMMEDIATE') {
+          begins.push(text);
+          const code = busyCodes.shift();
+          if (code !== undefined) {
+            throw Object.assign(new Error('database is locked'), { code });
+          }
+        }
+        return inner.exec(text);
+      },
+      prepare: (query) => inner.prepare(query),
+      transaction: (fn) => inner.transaction(fn),
+      exclusive: (fn) => inner.exclusive(fn),
+      get inTransaction() {
+        return inner.inTransaction ?? false;
+      },
+      close: () => inner.close(),
+      [Symbol.asyncDispose]: () => inner.close(),
+    };
+    try {
+      const store = await databaseStore(db);
+      await store.set('a', 1);
+      t.equal(await store.get('a'), 1, 'the commit succeeded once the lock was free');
+      t.equal(begins.length, 3, 'both extended busy codes were retried');
     } finally {
       await db.close();
     }
