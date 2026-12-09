@@ -860,3 +860,78 @@ describe('serve() client abort mid-stream', () => {
     },
   );
 });
+
+// Forced close frees native state (nghttp2 sessions, SSL objects) while
+// handlers, writers, and pooled clients may still be mid-call. Each round mixes
+// idle, in-flight, and signal-ignoring late responders, so native frees race
+// every later use; a use-after-free shows up as a crash, not an assertion.
+describe('serve() forced close native lifetime stress', () => {
+  it('survives repeated forced closes with late h1/h2 responders', { skip: skipH2 }, async (t) => {
+    const rounds = 12;
+    let settled = 0;
+    for (let round = 0; round < rounds; round++) {
+      const late: Promise<unknown>[] = [];
+      const server = serveHttp({ port: 0, tls, closeTimeoutMs: 30 }, async (req) => {
+        const path = new URL(req.url).pathname;
+        if (path === '/fast') return new Response('fast');
+        if (path === '/stream') return new Response(signalledBody(req.signal) as never);
+        // Far beyond the socket buffers for a client that never reads: the
+        // TLS write parks on WANT_WRITE and the forced close frees the SSL*.
+        if (path === '/big') return new Response(new Uint8Array(8 * 1024 * 1024));
+        // Trailers produced after the forced close freed the nghttp2 session.
+        if (path === '/trailers') {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(enc.encode('body'));
+            },
+            pull(controller) {
+              return delay(5).then(() => controller.close());
+            },
+          });
+          return new Response(body as never, {
+            trailers: () => delay(60).then(() => new Headers({ 'x-done': '1' })),
+          });
+        }
+        // Ignores its signal and answers after the session was force-closed.
+        const answered = delay(60).then(
+          () =>
+            new Response('late', {
+              headers: { 'x-round': String(round) },
+            }),
+        );
+        late.push(answered);
+        return answered;
+      });
+      const h2 = new HttpClient({ protocols: ['h2'], tls: { rejectUnauthorized: false } });
+      const h1 = new HttpClient({ protocols: ['http/1.1'], tls: { rejectUnauthorized: false } });
+      const base = `https://127.0.0.1:${server.port}`;
+      try {
+        await (await h2.request(`${base}/fast`)).text();
+        const paths = ['/late', '/stream', '/big', '/trailers', '/fast'];
+        // Headers only: response bodies are never read, so large writes stall.
+        const pending = new Set<string>();
+        const track = (label: string, request: Promise<Response>) => {
+          pending.add(label);
+          return request.then((r) => r.status).finally(() => pending.delete(label));
+        };
+        const requests = paths.flatMap((path) => [
+          track(`h2 ${path}`, h2.request(`${base}${path}`)),
+          track(`h1 ${path}`, h1.request(`${base}${path}`)),
+        ]);
+        await delay(10);
+        await within(server.close(), 3_000, `close() round ${round}`);
+        const outcomes = await within(Promise.allSettled(requests), 5_000, 'requests settle').catch(
+          (error: Error) => {
+            throw new Error(`${error.message} (round ${round}, pending: ${[...pending]})`);
+          },
+        );
+        settled += outcomes.length;
+        await within(Promise.allSettled(late), 3_000, `late handlers round ${round}`);
+        await delay(20);
+      } finally {
+        await within(Promise.allSettled([h2.close(), h1.close()]), 3_000, 'client close');
+      }
+    }
+    t.equal(settled, rounds * 10, 'every request settled');
+  });
+});

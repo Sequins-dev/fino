@@ -347,11 +347,13 @@ export class H2PoolEntry {
    */
   drainWrite(): Promise<void> {
     const drainH2PoolWrites = async () => {
-      if (this.#closed) return;
-      while (this.#session.wantWrite()) {
+      // The receive loop can tear the session down while a write is awaited;
+      // re-check before every native call so nothing touches a freed session.
+      while (!this.#closed && this.#session.wantWrite()) {
         const bytes = this.#session.flush();
         if (bytes && bytes.byteLength > 0) await this.#writer.write(bytes);
       }
+      if (this.#closed) return;
       await this.#writer.flush();
     };
     return new Promise<void>((resolve, reject) => {

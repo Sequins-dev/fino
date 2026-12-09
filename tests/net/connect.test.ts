@@ -635,6 +635,44 @@ describe('dial over loopback', () => {
     }
   });
 
+  it('a TlsWriter blocked on a stalled peer never touches SSL after a forced socket close', async (t) => {
+    const context = createTlsServerContext({
+      cert: new URL('./fixtures/test.crt', import.meta.url).pathname,
+      key: new URL('./fixtures/test.key', import.meta.url).pathname,
+    });
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const cleanup: Array<{ close(): void }> = [listener];
+    try {
+      const accepted = (async () => {
+        const tcp = await listener.accept();
+        return TlsSocket.accept(tcp!.fd, context.ctx);
+      })();
+      // The client completes the handshake and then never reads.
+      const client = await TlsSocket.connect(listener.address, { rejectUnauthorized: false });
+      cleanup.push(client);
+      const server = await accepted;
+      const [, writer] = server.split();
+      // Far beyond the socket buffers, so SSL_write parks on WANT_WRITE.
+      const writing = (async () => {
+        await writer.write(new Uint8Array(32 * 1024 * 1024));
+        await writer.flush();
+      })();
+      void writing.catch(() => {});
+      await loop.timeout(50);
+      // Forced close (as server.close() does after closeTimeoutMs): the SSL*
+      // is freed while the write is parked. The writer's readiness wait times
+      // out after 100 ms and must notice the socket is gone before SSL_write.
+      server.close();
+      await t.rejects(
+        () => within(writing, 2_000, 'the parked write'),
+        /TLS socket closed during write/,
+      );
+    } finally {
+      for (const c of cleanup) c.close();
+      for (const callback of context.callbacks) (callback as { close?: () => void }).close?.();
+    }
+  });
+
   it('a TlsReader closed after its socket leaves the reused descriptor alone', async (t) => {
     const context = createTlsServerContext({
       cert: new URL('./fixtures/test.crt', import.meta.url).pathname,
