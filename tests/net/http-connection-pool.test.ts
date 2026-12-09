@@ -247,6 +247,37 @@ describe('ConnectionPool — draining and retire', () => {
     t.deepEqual(closed, [other.id], 'evict closes');
     t.deepEqual(retired, [conn.id], 'evict does not also run the retire hook');
   });
+
+  it('closeAll() and evictWhere() also close retired connections still draining', async (t) => {
+    const { pool, make, closed, draining } = drainingPool();
+    const a = make();
+    const b = make();
+    const gone = make();
+    pool.add('a#1', a);
+    pool.add('b#1', b);
+    pool.add('g#1', gone);
+    for (const conn of [a, b, gone]) draining.add(conn.id);
+    t.equal(pool.get('a#1'), undefined);
+    t.equal(pool.get('b#1'), undefined);
+    t.equal(pool.get('g#1'), undefined);
+    t.deepEqual(
+      pool.draining().map((conn) => conn.id),
+      [a.id, b.id, gone.id],
+      'retired connections stay tracked',
+    );
+    t.deepEqual(closed, [], 'retiring closes nothing');
+    gone.alive = false;
+    t.deepEqual(
+      pool.draining().map((conn) => conn.id),
+      [a.id, b.id],
+      'a retired connection that closed itself is dropped',
+    );
+    await pool.evictWhere((key) => key.startsWith('a#'));
+    t.deepEqual(closed, [a.id], 'evictWhere closes only matching retired connections');
+    await pool.closeAll();
+    t.deepEqual(closed, [a.id, b.id], 'closeAll closes the rest, and never the dead one');
+    t.deepEqual(pool.draining(), []);
+  });
 });
 
 describe('Alt-Svc (RFC 7838)', () => {

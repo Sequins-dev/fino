@@ -504,6 +504,7 @@ export class H2PoolEntry {
       this.#resetIdleTimer();
       this.#session.submitRstStream(stream.streamId, H2_CANCEL);
       await this.drainWrite().catch(() => {});
+      this.#closeIfDrained();
     }
   }
   // -------------------------------------------------------------------------
@@ -679,6 +680,7 @@ export class H2PoolEntry {
     }
     this.#streams.delete(streamId);
     this.#resetIdleTimer();
+    this.#closeIfDrained();
   }
   /**
    * Apply peer GOAWAY state to this entry.
@@ -708,7 +710,7 @@ export class H2PoolEntry {
         this.#streams.delete(activeStreamId);
       }
     }
-    if (this.#streams.size === 0) void this.close();
+    this.#closeIfDrained();
   }
   /**
    * Apply transport failure teardown to this entry.
@@ -834,7 +836,15 @@ export class H2PoolEntry {
     s.trailerResolve(s.trailerHeaders);
     this.#streams.delete(s.streamId);
     this.#resetIdleTimer();
-    if (this.#goingAway && this.#streams.size === 0) void this.close();
+    this.#closeIfDrained();
+  }
+  /**
+   * Close a going-away entry once its last stream is gone. A going-away entry
+   * has no idle timer and has left the pool map, so every path that removes
+   * a stream must call this or the session stays open forever.
+   */
+  #closeIfDrained(): void {
+    if (this.#goingAway && !this.#closed && this.#streams.size === 0) void this.close();
   }
   /** Fault a stream without disturbing other multiplexed requests. */
   #failStream(s: StreamDeferred, err: unknown): void {
@@ -869,7 +879,7 @@ export class H2PoolEntry {
       await this.drainWrite();
     } finally {
       this.#resetIdleTimer();
-      if (this.#goingAway && this.#streams.size === 0) void this.close();
+      this.#closeIfDrained();
     }
   }
   /**

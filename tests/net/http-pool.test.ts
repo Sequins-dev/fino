@@ -469,6 +469,65 @@ describe('H2ConnectionPool — eviction', () => {
     t.ok(pool.get(origin) === undefined, 'pool.get() returns undefined after evict');
     await server.close();
   });
+  it('a peer RST of the last stream after GOAWAY closes the retired entry', { skip }, async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = serveHttp({ port: 0 }, (async () => {
+      await gate;
+      return new Response('never');
+    }) as never);
+    const port = server.port;
+    const pool = new H2ConnectionPool();
+    const origin = `http://127.0.0.1:${port}`;
+    const entry = await connectPoolEntry(port);
+    try {
+      pool.add(origin, entry);
+      const first = entry.send(makeReq(`${origin}/first`) as never);
+      void first.catch(() => {});
+      await loop.timeout(20);
+      entry.handleGoaway(1, 0);
+      t.equal(pool.get(origin), undefined, 'the entry is retired');
+      entry.handleStreamClose(1, 8);
+      await t.rejects(() => first, /closed with error 8/);
+      await loop.timeout(20);
+      t.equal(entry.closed, true, 'removing the last stream closes the drained entry');
+    } finally {
+      release();
+      await entry.close();
+      await server.close();
+    }
+  });
+  it('closeAll() closes a retired entry that is still draining', { skip }, async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = serveHttp({ port: 0 }, (async () => {
+      await gate;
+      return new Response('never');
+    }) as never);
+    const port = server.port;
+    const pool = new H2ConnectionPool();
+    const origin = `http://127.0.0.1:${port}`;
+    const entry = await connectPoolEntry(port);
+    try {
+      pool.add(origin, entry);
+      const first = entry.send(makeReq(`${origin}/first`) as never);
+      void first.catch(() => {});
+      await loop.timeout(20);
+      entry.handleGoaway(1, 0);
+      t.equal(pool.get(origin), undefined, 'the entry is retired');
+      t.equal(entry.closed, false, 'it is still draining its stream');
+      await pool.closeAll();
+      t.equal(entry.closed, true, 'closeAll reaches the retired entry');
+    } finally {
+      release();
+      await entry.close();
+      await server.close();
+    }
+  });
   it('a GOAWAY retires the entry but lets its in-flight request finish', { skip }, async (t) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {

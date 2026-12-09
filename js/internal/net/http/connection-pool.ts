@@ -29,7 +29,9 @@
  * - `retire()` stops new requests from reaching a connection without closing
  *   it, so in-flight requests finish. The policy's `retire` hook then owns
  *   closing it once it drains; the same hook runs for draining connections
- *   and for one replaced by `add()`.
+ *   and for one replaced by `add()`. Retired connections stay tracked under
+ *   their key until they close, so `evictWhere()` and `closeAll()` still
+ *   close them: shutting the pool down never leaves a draining session open.
  *
  * ```ts no_run
  * import { ConnectionPool } from 'internal:net/http/connection-pool';
@@ -81,6 +83,8 @@ export interface PoolAcquisition<C> {
 /** Keyed pool of reusable connections. See the module documentation for the contract. */
 export class ConnectionPool<C> {
   #entries = new Map<string, C>();
+  /** Retired connections still open, with the key they were pooled under. */
+  #draining = new Map<C, string>();
   #pending = new Map<string, Promise<C>>();
   /** Cancellation flags of in-flight connects, set when their key is evicted. */
   #pendingCancel = new Map<string, { cancelled: boolean }>();
@@ -100,7 +104,11 @@ export class ConnectionPool<C> {
     }
   }
 
-  #retire(conn: C): void {
+  #retire(key: string, conn: C): void {
+    for (const [old] of this.#draining) {
+      if (!this.#policy.isAlive(old)) this.#draining.delete(old);
+    }
+    this.#draining.set(conn, key);
     try {
       this.#policy.retire?.(conn);
     } catch {}
@@ -117,7 +125,7 @@ export class ConnectionPool<C> {
     if (this.#policy.isDraining?.(conn) !== true) return conn;
     // Closing it would fail the requests it still carries.
     this.#entries.delete(key);
-    this.#retire(conn);
+    this.#retire(key, conn);
     return undefined;
   }
 
@@ -164,7 +172,7 @@ export class ConnectionPool<C> {
     }
     const replaced = this.#entries.get(key);
     this.#entries.set(key, conn);
-    if (replaced !== undefined && replaced !== conn) this.#retire(replaced);
+    if (replaced !== undefined && replaced !== conn) this.#retire(key, replaced);
   }
 
   /**
@@ -226,6 +234,16 @@ export class ConnectionPool<C> {
     if (this.#entries.get(key) === conn) this.#entries.delete(key);
   }
 
+  /** Retired connections that are still open, for diagnostics and tests. */
+  draining(): C[] {
+    const out: C[] = [];
+    for (const [conn] of this.#draining) {
+      if (this.#policy.isAlive(conn)) out.push(conn);
+      else this.#draining.delete(conn);
+    }
+    return out;
+  }
+
   /** Whether a connect for `key` is in flight. */
   connecting(key: string): boolean {
     return this.#pending.has(key);
@@ -239,7 +257,7 @@ export class ConnectionPool<C> {
     const pooled = this.#entries.get(key);
     if (pooled === undefined || (conn !== undefined && pooled !== conn)) return undefined;
     this.#entries.delete(key);
-    this.#retire(pooled);
+    this.#retire(key, pooled);
     return pooled;
   }
 
@@ -252,12 +270,14 @@ export class ConnectionPool<C> {
     const matches = pooled !== undefined && (conn === undefined || pooled === conn);
     if (matches) this.#entries.delete(key);
     const target = conn ?? (matches ? pooled : undefined);
+    if (target !== undefined) this.#draining.delete(target);
     return target === undefined ? Promise.resolve() : this.#close(target);
   }
 
   /**
-   * Close and remove every connection whose key matches `predicate`, and
-   * cancel matching connects still in flight.
+   * Close and remove every connection whose key matches `predicate`,
+   * including retired connections still draining, and cancel matching
+   * connects still in flight.
    */
   async evictWhere(predicate: (key: string) => boolean): Promise<void> {
     for (const key of [...this.#pending.keys()]) {
@@ -272,6 +292,11 @@ export class ConnectionPool<C> {
       if (!predicate(key)) continue;
       this.#entries.delete(key);
       closes.push(this.#close(conn));
+    }
+    for (const [conn, key] of [...this.#draining]) {
+      if (!predicate(key)) continue;
+      this.#draining.delete(conn);
+      if (this.#policy.isAlive(conn)) closes.push(this.#close(conn));
     }
     await Promise.allSettled(closes);
   }
