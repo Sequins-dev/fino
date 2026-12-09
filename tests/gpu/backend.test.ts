@@ -272,6 +272,88 @@ describe('GPU backend', () => {
       },
       'putting bool elements',
     );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        // A transposed [2, 2] window of half floats at [1, 2] of a [3, 4]
+        // view striding over every other element, past an offset.
+        const x = tensor(b, 'f16', new Uint16Array([0x3c00, 0x4000, 0x4200, 0x4400]), [2, 2], {
+          strides: [1, 2],
+        });
+        const out = tensor(b, 'f16', new Uint16Array(26).fill(0x7e00), [3, 4], {
+          strides: [8, 2],
+          offset: 1,
+        });
+        b.copyAt!(x, tensor(b, 'i32', new Int32Array([1, 2]), [2]), out, s);
+        return out;
+      },
+      'copying a window into a strided view',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        const x = tensor(b, 'bool', new Uint8Array([1, 1, 0]), [1, 3]);
+        const out = tensor(b, 'bool', new Uint8Array(10), [2, 5]);
+        b.copyAt!(x, tensor(b, 'i32', new Int32Array([1, 1]), [2]), out, s);
+        return out;
+      },
+      'copying a bool window, neighbouring bytes from different invocations',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        const out = tensor(b, 'i32', new Int32Array([5]), []);
+        b.copyAt!(
+          tensor(b, 'i32', new Int32Array([-3]), []),
+          tensor(b, 'i32', new Int32Array(0), [0]),
+          out,
+          s,
+        );
+        return out;
+      },
+      'copying a scalar, which has no start',
+    );
+    gpu.dispose();
+  });
+
+  it('raises copyAt starts out of range at the next sync, having written nothing', async (t) => {
+    const gpu = fake();
+    const x = tensor(gpu, 'f32', f32(1, 2), [1, 2]);
+    const out = tensor(gpu, 'f32', f32(0, 0, 0, 0, 0, 0), [2, 3]);
+    for (const starts of [
+      [0, 2],
+      [-1, 0],
+      [2, 0],
+    ]) {
+      gpu.copyAt(x, tensor(gpu, 'i32', new Int32Array(starts), [2]), out, gpu.defaultStream);
+      await t.rejects(
+        () => gpu.sync(gpu.defaultStream),
+        /copyAt starts are out of range for \[1, 2\] in \[2, 3\]/,
+        `starts [${starts.join(', ')}]`,
+      );
+    }
+    t.deepEqual([...new Float32Array((await contents(gpu, out)).buffer)], [0, 0, 0, 0, 0, 0]);
+    // An empty window writes nothing and reads no start.
+    const none = tensor(gpu, 'f32', f32(), [0, 2]);
+    gpu.copyAt(none, tensor(gpu, 'i32', new Int32Array([9, 9]), [2]), out, gpu.defaultStream);
+    await gpu.sync(gpu.defaultStream);
+    t.throws(
+      () => gpu.copyAt(x, tensor(gpu, 'f32', f32(0, 0), [2]), out, gpu.defaultStream),
+      /copyAt starts for rank 2 are an i32 tensor of shape \[2\]/,
+    );
+    t.throws(
+      () =>
+        gpu.copyAt(
+          tensor(gpu, 'f32', f32(1, 2, 3, 4), [1, 4]),
+          tensor(gpu, 'i32', new Int32Array(2), [2]),
+          out,
+          gpu.defaultStream,
+        ),
+      /cannot copy \[1, 4\] into \[2, 3\]/,
+    );
     gpu.dispose();
   });
 
