@@ -341,8 +341,8 @@ export function suppressSignalDefault(signo: number): void {
 /**
  * Stop delivering `signo` through the loop and release its backing resources.
  *
- * After this call the signal reverts to its default disposition for the
- * process. Removing a signal that was never registered is a no-op.
+ * Once no other watch claims the signal, it gets back the disposition it had
+ * before Fino claimed it (`SIG_IGN` for `SIGPIPE`, say). Removing a signal that was never registered is a no-op.
  *
  * ```ts no_run
  * import * as linux from 'internal:runtime/linux';

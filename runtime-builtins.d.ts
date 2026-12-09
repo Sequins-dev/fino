@@ -647,15 +647,25 @@ declare module 'internal:process' {
    */
   export function watchSignal(signo: number): number;
   /**
-   * Close a watch returned by `watchSignal`. The last watch of a signal
-   * restores its default disposition.
+   * Close a watch returned by `watchSignal`. When nothing else claims the
+   * signal, it gets back the disposition it had before Fino first claimed it.
    */
   export function unwatchSignal(fd: number): void;
   /**
-   * Discard `signo`'s deliveries, instead of running its default action,
-   * until a watch exists.
+   * Discard `signo`'s deliveries, instead of running its current action,
+   * until a watch exists; the last watch or hold to leave restores it.
    */
   export function suppressSignal(signo: number): void;
+  /**
+   * Claim `signo` for a backend that receives it by other means (kqueue's
+   * `EVFILT_SIGNAL`), stopping its current action. Holds are counted.
+   */
+  export function holdSignal(signo: number): void;
+  /**
+   * Drop one `holdSignal` claim. When nothing else claims the signal, it
+   * gets back the disposition it had before Fino first claimed it.
+   */
+  export function releaseSignal(signo: number): void;
 }
 
 /**

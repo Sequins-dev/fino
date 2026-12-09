@@ -1261,10 +1261,11 @@ export function signal(signo: number, callback: () => void, forToken?: number): 
 }
 /**
  * Remove a signal watch previously registered with `signal()` and restore the
- * signal's default OS disposition.
+ * signal's previous OS disposition.
  *
- * After this returns, the signal once again triggers its normal OS action (for
- * example terminating the process on `SIGTERM`). A no-op when no watch is
+ * Once no other watch claims the signal, it once again takes the action it had
+ * before Fino watched it: terminating the process on `SIGTERM`, say, or
+ * nothing for `SIGPIPE`, which Fino ignores. A no-op when no watch is
  * registered for `signo`, so it is safe to call unconditionally.
  *
  * ```ts no_run

@@ -410,7 +410,7 @@ export function addSignal(loop: PollLoop, signo: number): void {
  *
  * Drops the fd from the persistent-read set, forgets both signal↔fd mappings,
  * and closes the watch. A no-op if `signo` is not currently watched. The last
- * watch of a signal in the process restores its default disposition.
+ * watch of a signal in the process restores the disposition it had before.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';

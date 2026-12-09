@@ -873,7 +873,7 @@ export function addSignal(loop: IoUringLoop, signo: number, userData: number = s
 }
 /**
  * Remove the signal watch for `signo`; the last watch of a signal in the
- * process restores its default disposition.
+ * process restores the disposition it had before.
  *
  * ```typescript no_run
  * import * as uring from 'internal:runtime/io_uring';
