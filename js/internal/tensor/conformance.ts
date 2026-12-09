@@ -452,6 +452,33 @@ export function conformanceCases(): ConformanceCase[] {
     atol: 32 * 24 * 2 * (1 / 254 + 2 ** -11),
   });
   add({
+    name: 'rope',
+    covers: ['rope'],
+    // Three positions of two heads of six, rotating the leading four values.
+    inputs: [{ shape: [3, 2, 6] }, { shape: [3, 2] }, { shape: [3, 2] }],
+    run: ([x, cos, sin]) => [
+      rope(x!, cos!, sin!, { mode: 'normal' }),
+      rope(x!, cos!, sin!, { mode: 'neox' }),
+    ],
+    reduction: 2,
+  });
+  add({
+    name: 'attention',
+    covers: ['attention'],
+    // Four query heads share two key heads; two queries at positions 3 and 4
+    // of a cache of six, read through a view of its first five.
+    inputs: [{ shape: [4, 2, 5] }, { shape: [2, 6, 5] }, { shape: [2, 6, 3] }],
+    run: ([q, k, v]) => [
+      attention(q!, k!.slice([null, { end: 5 }]), v!.slice([null, { end: 5 }]), {
+        scale: 0.5,
+        offset: 3,
+      }),
+      attention(q!, k!, v!, { scale: 1, offset: 0 }),
+    ],
+    reduction: 6,
+  });
+
+  add({
     name: 'sliceUpdate',
     covers: ['sliceUpdate'],
     inputs: [
@@ -480,32 +507,6 @@ export function conformanceCases(): ConformanceCase[] {
     inputs: [{ shape: [4, 6] }, { shape: [2, 3] }, { shape: [2], dtype: 'i32', values: [3, 0] }],
     run: ([base, block, at]) => sliceUpdate(base!, block!, at!),
     rejects: /out of range/,
-  });
-  add({
-    name: 'rope',
-    covers: ['rope'],
-    // Three positions of two heads of six, rotating the leading four values.
-    inputs: [{ shape: [3, 2, 6] }, { shape: [3, 2] }, { shape: [3, 2] }],
-    run: ([x, cos, sin]) => [
-      rope(x!, cos!, sin!, { mode: 'normal' }),
-      rope(x!, cos!, sin!, { mode: 'neox' }),
-    ],
-    reduction: 2,
-  });
-  add({
-    name: 'attention',
-    covers: ['attention'],
-    // Four query heads share two key heads; two queries at positions 3 and 4
-    // of a cache of six, read through a view of its first five.
-    inputs: [{ shape: [4, 2, 5] }, { shape: [2, 6, 5] }, { shape: [2, 6, 3] }],
-    run: ([q, k, v]) => [
-      attention(q!, k!.slice([null, { end: 5 }]), v!.slice([null, { end: 5 }]), {
-        scale: 0.5,
-        offset: 3,
-      }),
-      attention(q!, k!, v!, { scale: 1, offset: 0 }),
-    ],
-    reduction: 6,
   });
 
   // -- indexing
