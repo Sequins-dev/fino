@@ -104,11 +104,14 @@ structured-cloneable value and produce byte-identical ids:
 
 ```ts no_run
 import { DataLoader, jsonlDataset } from 'fino:data/dataset';
+import { DiskFileSystem } from 'fino:file';
 import { Tokenizer } from 'fino:text/tokenizer';
 
 const spec = (await Tokenizer.fromFile('./tokenizer.json')).toJSON();
 
-const loader = new DataLoader(jsonlDataset('./corpus.jsonl'), {
+// A string source is JSONL content, so read the file into bytes first.
+const corpus = await new DiskFileSystem().readFile('./corpus.jsonl');
+const loader = new DataLoader(jsonlDataset(corpus), {
   batchSize: 32,
   collate: (rows) => {
     // Workers rebuild from the spec rather than sharing an instance.
