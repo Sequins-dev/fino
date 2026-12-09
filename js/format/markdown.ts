@@ -149,6 +149,11 @@ export type MarkdownNode =
   | {
       kind: 'list';
       ordered: boolean;
+      /**
+       * Number of the first item of an ordered list, present only when it is
+       * not `1` (for example `3` for a list written `3. a`, `4. b`).
+       */
+      start?: number;
       tight: boolean;
       items: MarkdownListItem[];
     }
@@ -314,6 +319,7 @@ function listMarker(
       ordered: boolean;
       rest: string;
       markerWidth: number;
+      number?: number;
     }
   | undefined {
   if (line.indent < baseIndent) return undefined;
@@ -325,12 +331,13 @@ function listMarker(
       rest: unordered[2]!,
       markerWidth: unordered[1]!.length + 1,
     };
-  const ordered = /^(\d+[.)])\s+(.+)$/.exec(current);
+  const ordered = /^((\d{1,9})[.)])\s+(.+)$/.exec(current);
   if (ordered)
     return {
       ordered: true,
-      rest: ordered[2]!,
+      rest: ordered[3]!,
       markerWidth: ordered[1]!.length + 1,
+      number: Number(ordered[2]),
     };
   return undefined;
 }
@@ -405,6 +412,9 @@ function splitTableRow(line: string): string[] {
   return cells;
 }
 function parseTableDelimiter(line: string): TableAlign[] | undefined {
+  // Delimiter rows hold only pipes, dashes, colons, and spaces; an escaped
+  // character makes the line ordinary text.
+  if (line.includes('\\')) return undefined;
   const cells = splitTableRow(line);
   const align: TableAlign[] = [];
   for (const cell of cells) {
@@ -440,7 +450,7 @@ function isBlockStart(state: ParseState, baseIndent: number): boolean {
   const text = line.raw.slice(baseIndent);
   return Boolean(
     referenceDefinition(line.raw) ||
-    /^```/.test(text) ||
+    /^`{3,}[^`]*$/.test(text) ||
     heading(text) ||
     thematicBreak(text) ||
     /^> ?/.test(text) ||
@@ -472,14 +482,17 @@ function parseBlocks(state: ParseState, baseIndent = 0, stopOnListMarker = false
       continue;
     }
     const text = line.raw.slice(baseIndent);
-    const fence = /^```(.*)$/.exec(text);
+    const fence = /^(`{3,})([^`]*)$/.exec(text);
     if (fence) {
-      const info = splitFenceInfo(fence[1] ?? '');
+      const info = splitFenceInfo(fence[2] ?? '');
+      // A closing fence is at least as long as the opening one, so code may
+      // contain shorter backtick runs.
+      const closing = new RegExp(`^\`{${fence[1]!.length},}\\s*$`);
       const code: string[] = [];
       state.index++;
       while (
         state.index < state.lines.length &&
-        !/^```\s*$/.test(state.lines[state.index]!.raw.slice(baseIndent))
+        !closing.test(state.lines[state.index]!.raw.slice(baseIndent))
       ) {
         const current = state.lines[state.index]!;
         code.push(current.raw.slice(Math.min(baseIndent, current.raw.length)));
@@ -637,9 +650,11 @@ function parseList(state: ParseState, baseIndent: number): MarkdownNode | undefi
     }
     items.push(item);
   }
+  const start = marker.number;
   return {
     kind: 'list',
     ordered,
+    ...(ordered && start !== undefined && start !== 1 ? { start } : {}),
     tight: !loose,
     items,
   };
@@ -914,7 +929,9 @@ function renderList(
   options: MarkdownOptions,
 ): string {
   const tag = list.ordered ? 'ol' : 'ul';
-  const output = [`<${tag}>`];
+  const start =
+    list.ordered && list.start !== undefined && list.start !== 1 ? ` start="${list.start}"` : '';
+  const output = [`<${tag}${start}>`];
   for (const item of list.items) {
     const body = renderNodes(item.nodes, options, list.tight);
     const task =
@@ -1025,13 +1042,47 @@ function prefixLines(text: string, first: string, rest: string): string {
     .map((line, index) => (line === '' ? '' : (index === 0 ? first : rest) + line))
     .join('\n');
 }
+/**
+ * Escape paragraph lines that the parser would otherwise read as the start of
+ * another block (heading, list item, quote, fence, thematic break, HTML
+ * block, reference definition, table delimiter, or setext underline). The
+ * backslash renders as nothing, so the text renders as written.
+ */
+function escapeParagraph(text: string): string {
+  const lines = text.split('\n');
+  return lines
+    .map((line, index) => {
+      const startsBlock =
+        /^#{1,6}(?:\s|$)/.test(line) ||
+        /^[-*+]\s/.test(line) ||
+        /^>/.test(line) ||
+        /^`{3,}/.test(line) ||
+        thematicBreak(line) ||
+        htmlBlockStart(line) ||
+        disallowedRawHtmlTag(line) ||
+        referenceDefinition(line) !== undefined ||
+        (index > 0 &&
+          (setextHeading(line) !== undefined || parseTableDelimiter(line) !== undefined));
+      // Escape every backtick of a fence run so the rest is not a code span.
+      if (/^`{3,}/.test(line)) return line.replace(/^`+/, (run) => run.replace(/`/g, '\\`'));
+      if (startsBlock) return `\\${line}`;
+      // "12. text" / "12) text": escape the delimiter, not the digits.
+      return line.replace(/^(\d{1,9})([.)])(\s)/, '$1\\$2$3');
+    })
+    .join('\n');
+}
+function codeFence(code: string): string {
+  let longest = 0;
+  for (const run of code.match(/`+/g) ?? []) longest = Math.max(longest, run.length);
+  return '`'.repeat(Math.max(3, longest + 1));
+}
 function stringifyNodes(nodes: MarkdownNode[], options: MarkdownStringifyOptions): string {
   return nodes.map((node) => stringifyNode(node, options)).join('\n\n');
 }
 function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): string {
   switch (node.kind) {
     case 'paragraph':
-      return node.text;
+      return escapeParagraph(node.text);
     case 'heading':
       return node.text === '' ? '#'.repeat(node.level) : `${'#'.repeat(node.level)} ${node.text}`;
     case 'thematicBreak':
@@ -1040,7 +1091,8 @@ function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): s
       return node.html;
     case 'code': {
       const info = [node.lang, node.meta].filter((part) => part !== '').join(' ');
-      return `\`\`\`${info}\n${node.code === '' ? '' : `${node.code}\n`}\`\`\``;
+      const fence = codeFence(node.code);
+      return `${fence}${info}\n${node.code === '' ? '' : `${node.code}\n`}${fence}`;
     }
     case 'blockquote':
       return stringifyNodes(node.nodes, options)
@@ -1062,7 +1114,9 @@ function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): s
     }
     case 'list': {
       const items = node.items.map((item, index) => {
-        const marker = node.ordered ? `${index + 1}. ` : `${options.bullet ?? '-'} `;
+        const marker = node.ordered
+          ? `${(node.start ?? 1) + index}. `
+          : `${options.bullet ?? '-'} `;
         const nodes = item.nodes.slice();
         const first = nodes[0];
         if (item.task !== undefined && first?.kind === 'paragraph')
@@ -1080,15 +1134,18 @@ function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): s
  * Serialize a parsed document back to Markdown source.
  *
  * The output is normalized rather than a byte-for-byte reproduction: headings
- * use ATX `#` markers, code uses backtick fences, lists use `options.bullet`
- * (default `-`) or `1.` numbering, tables are re-padded, and reference
- * definitions are appended at the end. Inline text is emitted exactly as
- * stored in the tree. For documents produced by `parse()`, re-parsing the
- * output yields an equal tree (`parse(stringify(doc))` deep-equals `doc`).
+ * use ATX `#` markers, code uses backtick fences longer than any backtick run
+ * in the code, lists use `options.bullet` (default `-`) or numbering from the
+ * list's `start`, tables are re-padded, and reference definitions are
+ * appended at the end. Inline text is emitted as stored in the tree, except
+ * that a paragraph line which would start another block (`# `, `- `, `1. `,
+ * `>`, `---`, a fence, an HTML block, …) gets a backslash escape so it stays
+ * paragraph text. For documents produced by `parse()`, re-parsing the output
+ * yields an equal tree (`parse(stringify(doc))` deep-equals `doc`).
+ * `document.references` may be omitted.
  *
- * Constructs the parser cannot distinguish stay ambiguous: two adjacent lists
- * of the same kind merge into one list when re-parsed, and code containing a
- * bare ```` ``` ```` line cannot be fenced.
+ * Two adjacent lists of the same kind stay ambiguous: they merge into one list
+ * when re-parsed.
  *
  * ```ts no_run
  * import { parse, stringify } from 'fino:format/markdown';
@@ -1100,12 +1157,14 @@ function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): s
  * ```
  */
 export function stringify(
-  document: MarkdownDocument,
+  document: Pick<MarkdownDocument, 'nodes'> & Partial<Pick<MarkdownDocument, 'references'>>,
   options: MarkdownStringifyOptions = {},
 ): string {
   const blocks: string[] = [];
   if (document.nodes.length > 0) blocks.push(stringifyNodes(document.nodes, options));
-  const references = Object.entries(document.references).map(([id, href]) => `[${id}]: ${href}`);
+  const references = Object.entries(document.references ?? {}).map(
+    ([id, href]) => `[${id}]: ${href}`,
+  );
   if (references.length > 0) blocks.push(references.join('\n'));
   return blocks.length === 0 ? '' : `${blocks.join('\n\n')}\n`;
 }

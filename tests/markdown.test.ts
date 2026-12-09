@@ -265,6 +265,69 @@ describe('fino:format/markdown stringify', () => {
     t.equal(stringify({ nodes: [], references: {} }), '', 'empty document');
   });
 
+  it('escapes paragraph lines that would start another block', (t) => {
+    const lines = [
+      '# not a heading',
+      '- not a bullet',
+      '+ nor this',
+      '* nor this',
+      '12. not a list',
+      '3) nor this',
+      '> not a quote',
+      '---',
+      '```not a fence',
+      '<div>not html</div>',
+      '[id]: /not-a-reference',
+    ];
+    for (const line of lines) {
+      const doc = { nodes: [{ kind: 'paragraph' as const, text: `intro\n${line}` }] };
+      const reparsed = parse(stringify(doc));
+      t.equal(reparsed.nodes.length, 1, `${JSON.stringify(line)} stays in the paragraph`);
+      t.equal(reparsed.nodes[0]?.kind, 'paragraph');
+      const literal = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      t.equal(
+        renderHtml(reparsed),
+        `<p>intro\n${literal}</p>`,
+        `${JSON.stringify(line)} renders as written`,
+      );
+      const first = parse(stringify({ nodes: [{ kind: 'paragraph', text: line }] }));
+      t.equal(first.nodes[0]?.kind, 'paragraph', `${JSON.stringify(line)} as the first line`);
+    }
+    for (const underline of ['===', '---', '--- | ---']) {
+      const doc = { nodes: [{ kind: 'paragraph' as const, text: `a | b\n${underline}` }] };
+      t.equal(
+        parse(stringify(doc)).nodes[0]?.kind,
+        'paragraph',
+        `${underline} is not a setext/table`,
+      );
+    }
+  });
+
+  it('fences code with more backticks than the code contains', (t) => {
+    const code = 'before\n```\ninside\n````\nafter';
+    const doc = { nodes: [{ kind: 'code' as const, lang: 'md', meta: '', code }] };
+    const source = stringify(doc);
+    t.ok(source.startsWith('`````md\n'), 'fence longer than the longest backtick run');
+    t.deepEqual(parse(source).nodes, doc.nodes, 'code containing fences round-trips');
+    roundTrips(t, '````\n```\nnested\n```\n````\n');
+  });
+
+  it('accepts a document without references', (t) => {
+    t.equal(stringify({ nodes: [{ kind: 'paragraph', text: 'hi' }] }), 'hi\n');
+  });
+
+  it('keeps ordered list start numbers', (t) => {
+    const doc = parse('3. three\n4. four\n');
+    const list = doc.nodes[0];
+    t.equal(list?.kind === 'list' ? list.start : undefined, 3, 'start parsed');
+    t.equal(stringify(doc), '3. three\n4. four\n', 'start stringified');
+    t.ok(renderHtml(doc).startsWith('<ol start="3">'), 'start rendered');
+    const one = parse('1. a\n2. b\n').nodes[0];
+    t.equal(one?.kind === 'list' && 'start' in one, false, 'no start for lists from 1');
+    t.ok(renderHtml('1. a\n').startsWith('<ol>'), 'plain <ol> for lists from 1');
+    roundTrips(t, '0. zero\n1. one\n\n- x\n\n7) seven\n');
+  });
+
   it('keeps the deprecated names as aliases', async (t) => {
     const markdown = await import('fino:format/markdown');
     const source = '# Hi\n\n**bold** [x][x]\n\n[x]: /x';
