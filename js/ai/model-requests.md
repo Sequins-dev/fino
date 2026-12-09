@@ -238,3 +238,13 @@ Move up to `fino:ai/agent` when any of these are true:
 Model requests are best when they are small, explicit, and disposable. Keep
 state in the caller or use higher-level AI modules when state becomes part of
 the behavior.
+
+## Local Models
+
+`local()` from `fino:ai/model/local` runs a GGUF model through the system
+llama.cpp library behind the same `Model` interface. Hugging Face sources
+resolve through `fino:model/hub`, so the file is downloaded once into the
+shared content-addressed cache, verified, and pinned in `models.lock`; pass
+`hub` to share a client, lockfile, or transport. `stream()` emits a
+`text_delta` per sampled token, holding back text that could still complete a
+stop sequence, and usage reports the real prompt and output token counts.
