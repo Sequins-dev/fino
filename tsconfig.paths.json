@@ -1081,6 +1081,9 @@
       "internal:net/dnssec": [
         "./js/internal/net/dnssec.ts"
       ],
+      "internal:net/http/conditional": [
+        "./js/internal/net/http/conditional.ts"
+      ],
       "internal:net/http/driver": [
         "./js/net/http/driver.ts"
       ],
@@ -1128,6 +1131,9 @@
       ],
       "internal:net/http/h3/webtransport": [
         "./js/internal/net/http/h3/webtransport.ts"
+      ],
+      "internal:net/http/mime": [
+        "./js/internal/net/http/mime.ts"
       ],
       "internal:net/http/pool": [
         "./js/internal/net/http/pool.ts"

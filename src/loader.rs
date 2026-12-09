@@ -630,6 +630,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:net/http/server", "net/http/server"),
     source_builtin!("internal:net/http/stream", "internal/net/http/stream"),
     source_builtin!(
+        "internal:net/http/conditional",
+        "internal/net/http/conditional"
+    ),
+    source_builtin!("internal:net/http/mime", "internal/net/http/mime"),
+    source_builtin!(
         "internal:net/http/server-telemetry",
         "internal/net/http/server-telemetry"
     ),
