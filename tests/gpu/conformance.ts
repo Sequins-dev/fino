@@ -15,6 +15,24 @@ import {
 } from 'internal:kernel/templates';
 import { KernelCache, kernelDispatch, layoutOf, programFor } from 'internal:gpu/cache';
 import type { GpuBuffer, GpuDriver } from 'internal:gpu/driver';
+import type { DeviceBackend } from 'internal:tensor/backend';
+import type { CaseResult, ConformanceReport } from 'internal:tensor/conformance';
+
+/**
+ * The skipped cases in `report` that a capability `backend` declares does
+ * not explain. A case may be skipped only for a dtype missing from
+ * `caps.dtypes` or a quantized type missing from `quant.types`, so a new
+ * case on a type the device lacks needs no change here, while a skip naming
+ * something the device claims to support is a regression.
+ */
+export function unexplainedSkips(report: ConformanceReport, backend: DeviceBackend): CaseResult[] {
+  const declared = new Set<string>([...backend.caps.dtypes, ...(backend.quant?.types ?? [])]);
+  return report.results.filter((result) => {
+    if (result.status !== 'skipped') return false;
+    const missing = /does not support (\S+?)(?: weights)?;/.exec(String(result.detail))?.[1];
+    return missing === undefined || declared.has(missing);
+  });
+}
 
 /** `-x` over contiguous `f32`. */
 export const neg: Kernel = elementwise(
