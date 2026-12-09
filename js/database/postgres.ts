@@ -348,6 +348,20 @@ async function* toAsyncChunks(
   }
 }
 /**
+ * One result column of a prepared statement, as reported by
+ * `PostgresStatement.columns()`.
+ */
+export interface PostgresColumn {
+  /** Column name, or the alias assigned in the query. */
+  name: string;
+  /** Always `null`: the wire protocol identifies types by OID. */
+  declaredType: null;
+  /** OID of the column's type in `pg_type`, e.g. `23` for `int4`. */
+  typeOid: number;
+  /** Type modifier such as a `varchar` length or `numeric` precision; `-1` when none. */
+  typeModifier: number;
+}
+/**
  * A prepared statement bound to a `PostgresDatabase` connection.
  *
  * Created by `PostgresDatabase.prepare()`. Each execution round-trips the
@@ -402,9 +416,42 @@ export class PostgresStatement {
   get(...params: DbValue[]): Promise<DbRow | undefined> {
     return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows[0]);
   }
+  /**
+   * Describes the result columns without executing the statement.
+   *
+   * Each column carries the type OID from the server's `RowDescription`;
+   * `declaredType` is always `null` because the wire protocol reports types
+   * by OID, not by name. Costs one round trip.
+   */
+  async columns(): Promise<PostgresColumn[]> {
+    const fields = await this.#db._describe(this.#sql, this.#name);
+    return fields.map((field) => ({
+      name: field.name,
+      declaredType: null,
+      typeOid: field.typeOid,
+      typeModifier: field.typeModifier,
+    }));
+  }
   /** Executes the statement and resolves with every returned row. */
   all(...params: DbValue[]): Promise<DbRow[]> {
     return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows);
+  }
+  /**
+   * Executes the statement and resolves with every returned row as an array
+   * of values in column order, so columns that share a name each keep their
+   * value.
+   */
+  values(...params: DbValue[]): Promise<DbValue[][]> {
+    return this.#db
+      ._execute(this.#sql, params, this.#name, true)
+      .then((result) => result.rows as unknown as DbValue[][]);
+  }
+  /**
+   * Executes the statement and yields each returned row as an array of values
+   * in column order. Like `iterate()`, rows are fetched in one exchange.
+   */
+  async *iterateValues(...params: DbValue[]): AsyncGenerator<DbValue[]> {
+    for (const row of await this.values(...params)) yield row;
   }
   /**
    * Executes the statement and yields each returned row.
@@ -462,6 +509,9 @@ export class PostgresDatabase {
    * startup and updated whenever the server reports a change mid-session.
    */
   readonly parameters = new Map<string, string>();
+  #transactionStatus = 'I';
+  // The error that aborted the open transaction block, until it ends.
+  #abortCause: PostgresError | undefined;
   #reader!: BufferedBytesReader;
   #writer!: BufferedBytesWriter;
   #socket!: Socket | TlsSocket;
@@ -506,6 +556,22 @@ export class PostgresDatabase {
     const db = new PostgresDatabase();
     await db.#connect(parseTarget(target, options));
     return db;
+  }
+  /**
+   * Whether the server reports an open transaction block on this connection
+   * (including a failed one awaiting `ROLLBACK`), from the status byte of the
+   * last `ReadyForQuery`.
+   *
+   * ```ts no_run
+   * import { PostgresDatabase } from 'fino:database/postgres';
+   *
+   * await using db = await PostgresDatabase.open('postgres://ada@localhost/app');
+   * await db.exec('BEGIN');
+   * console.log(db.inTransaction); // true
+   * ```
+   */
+  get inTransaction(): boolean {
+    return this.#transactionStatus !== 'I';
   }
   /**
    * Signal holding the most recent `NOTIFY` received on this connection, or
@@ -667,23 +733,53 @@ export class PostgresDatabase {
    * to become ready again, surfacing server errors. Backs `exec()`; part of
    * the driver-internal surface shared with `fino:database`.
    */
-  async _simple(query: string): Promise<void> {
-    await this._serialize(async () => {
+  async _simple(query: string): Promise<string | undefined> {
+    return this._serialize(async () => {
       await this.#writer.write(encodeQuery(query));
       await this.#writer.flush();
-      await this.#untilReady(() => {});
+      let tag: string | undefined;
+      await this.#untilReady((message) => {
+        if (message.type === 'CommandComplete') tag = message.tag;
+      });
+      return tag;
+    });
+  }
+  /**
+   * Parses `query` and describes its result columns without executing it
+   * (Parse/Describe statement/Sync). Backs `PostgresStatement.columns()`.
+   */
+  async _describe(query: string, statement = ''): Promise<RowField[]> {
+    return this._serialize(async () => {
+      await this.#writer.write(encodeParse(statement, query));
+      await this.#writer.write(encodeDescribe('statement', statement));
+      await this.#writer.write(encodeSync());
+      await this.#writer.flush();
+      let fields: RowField[] = [];
+      let error: Error | undefined;
+      while (true) {
+        const message = decodeBackendMessage(await readFrame(this.#reader));
+        this.#handleAsync(message);
+        if (message.type === 'RowDescription') fields = message.fields;
+        else if (message.type === 'ErrorResponse')
+          error ??= new Error(message.fields.M ?? 'postgres describe failed');
+        else if (message.type === 'ReadyForQuery') break;
+      }
+      if (error) throw error;
+      return fields;
     });
   }
   /**
    * Runs one extended-protocol exchange (Parse/Bind/Describe/Execute/Sync)
    * and collects the decoded rows, affected-row count, and command tag.
    * Backs `PostgresStatement`; part of the driver-internal surface shared
-   * with `fino:database`.
+   * with `fino:database`. With `positional`, each row is an array of values
+   * in column order instead of a name-keyed record.
    */
   async _execute(
     query: string,
     params: DbValue[] = [],
     statement = '',
+    positional = false,
   ): Promise<{ rows: DbRow[]; changes: number; command?: string }> {
     return this._serialize(async () => {
       await this.#writer.write(encodeParse(statement, query));
@@ -700,6 +796,13 @@ export class PostgresDatabase {
       await this.#untilReady((message) => {
         if (message.type === 'RowDescription') fields = message.fields;
         else if (message.type === 'DataRow') {
+          if (positional) {
+            const row = fields.map((field, index) =>
+              decodeValue(field, message.values[index] ?? null),
+            );
+            rows.push(row as unknown as DbRow);
+            return;
+          }
           const row: DbRow = {};
           for (let index = 0; index < fields.length; index++)
             row[fields[index]!.name] = decodeValue(fields[index]!, message.values[index] ?? null);
@@ -727,29 +830,48 @@ export class PostgresDatabase {
   ): Promise<void> {
     let failure: PostgresError | undefined;
     while (true) {
-      let frame: Uint8Array;
-      try {
-        frame = await readFrame(this.#reader);
-      } catch (error) {
-        this.#lost = failure ?? (error as Error);
+      const message = await this.#readMessage(failure, fallback);
+      if (message.type === 'ReadyForQuery') break;
+      if (message.type === 'ErrorResponse') failure ??= new PostgresError(message.fields, fallback);
+      else if (!failure) onMessage(message);
+    }
+    if (failure) {
+      // A failed statement inside a transaction block aborts the block; keep
+      // the cause so transaction() can report why COMMIT rolled back.
+      if (this.#transactionStatus === 'E') this.#abortCause ??= failure;
+      throw failure;
+    }
+  }
+  /**
+   * Reads and decodes the next backend message after a session is
+   * established. End-of-stream and FATAL/PANIC errors end the session: the
+   * connection is marked lost and the error (`held`, when a server error
+   * is already pending) is thrown.
+   */
+  async #readMessage(held?: Error, fallback = 'postgres query failed'): Promise<BackendMessage> {
+    let frame: Uint8Array;
+    try {
+      frame = await readFrame(this.#reader);
+    } catch (error) {
+      this.#lost = held ?? (error as Error);
+      throw this.#lost;
+    }
+    const message = decodeBackendMessage(frame);
+    this.#handleAsync(message);
+    if (message.type === 'ErrorResponse') {
+      const severity = message.fields.V ?? message.fields.S;
+      if (severity === 'FATAL' || severity === 'PANIC') {
+        this.#lost = new PostgresError(message.fields, fallback);
         throw this.#lost;
       }
-      const message = decodeBackendMessage(frame);
-      this.#handleAsync(message);
-      if (message.type === 'ReadyForQuery') break;
-      if (message.type === 'ErrorResponse') {
-        const error = new PostgresError(message.fields, fallback);
-        if (error.severity === 'FATAL' || error.severity === 'PANIC') {
-          this.#lost = error;
-          throw error;
-        }
-        failure ??= error;
-      } else if (!failure) onMessage(message);
     }
-    if (failure) throw failure;
+    return message;
   }
   #handleAsync(message: BackendMessage): void {
-    if (message.type === 'ParameterStatus') this.parameters.set(message.name, message.value);
+    if (message.type === 'ReadyForQuery') {
+      this.#transactionStatus = message.status;
+      if (message.status !== 'E') this.#abortCause = undefined;
+    } else if (message.type === 'ParameterStatus') this.parameters.set(message.name, message.value);
     else if (message.type === 'NotificationResponse') this.#notifications.set(message);
     else if (message.type === 'NoticeResponse') {
       // Notices are intentionally non-fatal; callers can use server logs for now.
@@ -760,7 +882,10 @@ export class PostgresDatabase {
    *
    * Issues `BEGIN` before calling `fn`, `COMMIT` when it resolves, and
    * `ROLLBACK` when it rejects; rollback failures are swallowed so the
-   * original error propagates. Transactions do not nest — a nested call
+   * original error propagates. If a statement failed inside `fn` and `fn`
+   * caught the error, the server answers `COMMIT` with `ROLLBACK`; that
+   * rejects with a `PostgresError` (SQLSTATE `25P02`) whose `cause` is the
+   * failure that aborted the transaction. Transactions do not nest — a nested call
    * issues a second `BEGIN`, which Postgres warns about and ignores.
    *
    * ```ts no_run
@@ -774,7 +899,16 @@ export class PostgresDatabase {
     await this.exec('BEGIN');
     try {
       const result = await fn();
-      await this.exec('COMMIT');
+      const cause = this.#abortCause;
+      if ((await this._simple('COMMIT')) === 'ROLLBACK') {
+        const error = new PostgresError({
+          S: 'ERROR',
+          C: '25P02',
+          M: 'postgres: the transaction was rolled back because a statement in it failed',
+        });
+        if (cause) Object.defineProperty(error, 'cause', { value: cause, configurable: true });
+        throw error;
+      }
       return result;
     } catch (err) {
       try {
@@ -869,8 +1003,7 @@ export class PostgresDatabase {
       await this.#writer.flush();
       let command: string | undefined;
       while (true) {
-        const message = decodeBackendMessage(await readFrame(this.#reader));
-        this.#handleAsync(message);
+        const message = await this.#readMessage(undefined, 'postgres copy failed');
         if (message.type === 'CopyInResponse') break;
         if (message.type === 'ErrorResponse') {
           // The server follows the error with ReadyForQuery; consume it too.

@@ -1,6 +1,8 @@
 /**
  * Tiny llama-family GGUF models built in memory, with every weight decoded,
- * for tests of the model runtime and the engines that run it.
+ * for tests of the model runtime and the engines that run it. A `phi3`
+ * model fuses its projections as Phi-3 GGUFs do, so `weights` holds the
+ * fused `attn_qkv` and `ffn_up` matrices.
  */
 import { dequantize, ggmlTypeByName, writeGguf, type GgufEntryInput } from 'fino:format/gguf';
 import { toF16Bits } from 'internal:tensor/dtype';
@@ -24,6 +26,8 @@ export interface Shape {
   outputBias?: boolean;
   linearScale?: number;
   freqFactors?: boolean;
+  /** Give each layer QK-norm weights; the default for qwen3. */
+  qkNorm?: boolean;
   extra?: Record<string, GgufEntryInput>;
   drop?: string;
 }
@@ -32,7 +36,7 @@ export interface Fixture {
   bytes: Uint8Array;
   /** Every tensor decoded to f32, by name. */
   weights: Map<string, { dims: number[]; values: Float32Array }>;
-  shape: Required<Omit<Shape, 'extra' | 'drop' | 'linearScale' | 'outputBias'>> & {
+  shape: Required<Omit<Shape, 'extra' | 'drop' | 'linearScale' | 'outputBias' | 'qkNorm'>> & {
     linearScale: number;
   };
 }
@@ -49,6 +53,32 @@ export function rng(seed: number): () => number {
 
 export function f32Bytes(values: Float32Array): Uint8Array {
   return new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
+}
+
+interface TensorSpec {
+  name: string;
+  dims: number[];
+  type: string;
+  data: Uint8Array;
+}
+
+/** Replace the matrices `parts` with one named `name` holding their rows in order. */
+function fuse(specs: TensorSpec[], name: string, parts: string[]): void {
+  const pieces = parts.map(
+    (part) =>
+      specs.splice(
+        specs.findIndex((s) => s.name === part),
+        1,
+      )[0]!,
+  );
+  const data = new Uint8Array(pieces.reduce((n, p) => n + p.data.byteLength, 0));
+  let offset = 0;
+  for (const piece of pieces) {
+    data.set(piece.data, offset);
+    offset += piece.data.byteLength;
+  }
+  const rows = pieces.reduce((n, p) => n + p.dims[1]!, 0);
+  specs.push({ name, dims: [pieces[0]!.dims[0]!, rows], type: pieces[0]!.type, data });
 }
 
 export function buildModel(options: Shape = {}): Fixture {
@@ -70,7 +100,7 @@ export function buildModel(options: Shape = {}): Fixture {
   const { arch, vocab, d, heads, kvHeads, ff, layers } = shape;
   const headDim = d / heads;
   const random = rng(1234 + layers * 7 + d);
-  const specs: { name: string; dims: number[]; type: string; data: Uint8Array }[] = [];
+  const specs: TensorSpec[] = [];
   const f32 = (name: string, dims: number[], scale = 0.5, offset = 0) => {
     const n = dims.reduce((a, b) => a * b, 1);
     const values = Float32Array.from({ length: n }, () => offset + random() * scale);
@@ -109,6 +139,10 @@ export function buildModel(options: Shape = {}): Fixture {
       f32(`${p}.attn_k.bias`, [kvHeads * headDim], 0.1);
       f32(`${p}.attn_v.bias`, [kvHeads * headDim], 0.1);
     }
+    if (options.qkNorm ?? arch === 'qwen3') {
+      f32(`${p}.attn_q_norm.weight`, [headDim], 0.2, 1);
+      f32(`${p}.attn_k_norm.weight`, [headDim], 0.2, 1);
+    }
     matrix(`${p}.attn_output.weight`, heads * headDim, d);
     if (options.outputBias) f32(`${p}.attn_output.bias`, [d], 0.1);
     f32(`${p}.ffn_norm.weight`, [d], 0.2, 1);
@@ -119,6 +153,18 @@ export function buildModel(options: Shape = {}): Fixture {
   f32('output_norm.weight', [d], 0.2, 1);
   if (!shape.tied) f32('output.weight', [d, vocab], 1 / Math.sqrt(d));
   if (shape.freqFactors) f32('rope_freqs.weight', [shape.ropeDims / 2], 1, 2);
+  // Phi-3 GGUFs fuse q, k, v into attn_qkv and gate, up into ffn_up, rows in that order.
+  if (arch === 'phi3') {
+    for (let i = 0; i < layers; i++) {
+      const p = `blk.${i}`;
+      fuse(
+        specs,
+        `${p}.attn_qkv.weight`,
+        ['q', 'k', 'v'].map((m) => `${p}.attn_${m}.weight`),
+      );
+      fuse(specs, `${p}.ffn_up.weight`, [`${p}.ffn_gate.weight`, `${p}.ffn_up.weight`]);
+    }
+  }
 
   const key = (name: string) => `${arch}.${name}`;
   const metadata: Record<string, GgufEntryInput> = {

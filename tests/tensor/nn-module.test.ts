@@ -311,7 +311,12 @@ describe('nn: modules', () => {
 describe('nn: memory', () => {
   it('returns the pool to its baseline after a training step and disposal', async (t) => {
     const pool = poolFor(backendFor('cpu'));
-    const baseline = pool.stats();
+    // Buffers taken and not returned by disposal. The collector freeing an
+    // earlier test's leftover moves a buffer from live to leaked, so the sum
+    // does not depend on when garbage collection runs; a buffer this test
+    // failed to dispose counts whether or not it has been collected yet.
+    const held = () => pool.stats().live + pool.stats().leaked;
+    const baseline = held();
     const generator = new Generator(5);
     const model = new Sequential(
       new Embedding(8, 4, { generator }),
@@ -326,18 +331,18 @@ describe('nn: memory', () => {
       const parameters = model.parameters();
       await realize(loss, ...parameters.map((parameter) => parameter.grad!));
       for (const parameter of parameters) {
-        parameter.value = noGrad(() => parameter.value.sub(parameter.grad!.mul(0.01)));
+        // tidy disposes the scaled gradient; only the new value survives.
+        parameter.value = tidy(() => noGrad(() => parameter.value.sub(parameter.grad!.mul(0.01))));
       }
       await realize(...parameters.map((parameter) => parameter.value));
       loss.dispose();
     }
     await model.loadStateDict(model.stateDict());
-    t.ok(pool.stats().live > baseline.live, 'the model holds its parameters');
+    t.ok(held() > baseline, 'the model holds its parameters');
     model.dispose();
     ids.dispose();
     targets.dispose();
-    t.equal(pool.stats().live, baseline.live, 'every buffer came back');
-    t.equal(pool.stats().leaked, baseline.leaked, 'nothing was left to the collector');
+    t.equal(held(), baseline, 'every buffer came back by disposal, none left to the collector');
   });
 
   it('builds without allocating: parameters are realized when first used', (t) => {

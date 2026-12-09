@@ -606,15 +606,44 @@ export function fromSqlType(declared: string, dialect: SqlDialect): DataType {
   return dialect === 'sqlite' ? fromSqliteType(declared) : fromPostgresType(declared);
 }
 
-function fromSqliteType(declared: string): DataType {
+/** A SQLite column type affinity. */
+export type SqliteAffinity = 'INTEGER' | 'TEXT' | 'BLOB' | 'REAL' | 'NUMERIC';
+
+/**
+ * Return the SQLite type affinity of a declared column type, following the
+ * rules of section 3.1 of SQLite's datatype documentation, applied in order.
+ *
+ * ```ts
+ * import { sqliteAffinity } from 'fino:data/schema';
+ *
+ * sqliteAffinity('VARCHAR(20)'); // 'TEXT'
+ * sqliteAffinity('DATETIME'); // 'NUMERIC'
+ * ```
+ */
+export function sqliteAffinity(declared: string): SqliteAffinity {
   const name = declared.toUpperCase();
-  if (name.includes('INT')) return intType(64, true);
-  if (name.includes('CHAR') || name.includes('CLOB') || name.includes('TEXT')) return utf8();
-  if (name.includes('BLOB') || name.trim() === '') return binary();
-  if (name.includes('REAL') || name.includes('FLOA') || name.includes('DOUB')) return float64();
-  if (name.includes('BOOL')) return bool();
+  if (name.includes('INT')) return 'INTEGER';
+  if (name.includes('CHAR') || name.includes('CLOB') || name.includes('TEXT')) return 'TEXT';
+  if (name.includes('BLOB') || name.trim() === '') return 'BLOB';
+  if (name.includes('REAL') || name.includes('FLOA') || name.includes('DOUB')) return 'REAL';
+  return 'NUMERIC';
+}
+
+function fromSqliteType(declared: string): DataType {
+  switch (sqliteAffinity(declared)) {
+    case 'INTEGER':
+      return intType(64, true);
+    case 'TEXT':
+      return utf8();
+    case 'BLOB':
+      return binary();
+    case 'REAL':
+      return float64();
+  }
   // The remaining names have NUMERIC affinity; recognise the conventional
   // declarations whose values are not plain numbers.
+  const name = declared.toUpperCase();
+  if (name.includes('BOOL')) return bool();
   if (name.includes('JSON')) return utf8();
   if (name.includes('DATETIME') || name.includes('TIMESTAMP'))
     return timestamp(TimeUnit.MICROSECOND, null);

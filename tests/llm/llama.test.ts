@@ -4,13 +4,17 @@
  * prefill, incremental decode through the KV cache, qwen2's neox RoPE,
  * attention biases on any architecture, tied output, partial and scaled
  * RoPE, and the refusals. reference-parity.test.ts checks every family
- * against llama.cpp and transformers.
+ * against llama.cpp and transformers; model-spec.test.ts covers the GGUF
+ * front end's other refusals.
  */
 import { describe, it } from 'fino:test/test';
 import { parseGguf, type GgufEntryInput } from 'fino:format/gguf';
 import { fromF16Bits, toF16Bits } from 'internal:tensor/dtype';
 import { ReferenceBackend } from 'internal:tensor/reference';
-import { llamaConfig, LlamaModel } from 'internal:llm/llama';
+import { UnsupportedModelError } from 'internal:llm/errors';
+import { ggufModelSpec } from 'internal:llm/gguf-spec';
+import { LlamaModel } from 'internal:llm/llama';
+import type { ModelSpec } from 'internal:llm/spec';
 import { buildModel, type Fixture, type Shape } from './fixtures/tiny-model.ts';
 
 const cpu = new ReferenceBackend();
@@ -164,50 +168,84 @@ async function checkPrefill(
   }
 }
 
-describe('internal:llm/llama — config', () => {
+function specOf(options: Shape): ModelSpec {
+  return ggufModelSpec(parseGguf(buildModel(options).bytes));
+}
+
+function refusal(fn: () => unknown): UnsupportedModelError {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof UnsupportedModelError) return error;
+    throw error;
+  }
+  throw new Error('expected an UnsupportedModelError');
+}
+
+describe('internal:llm/llama — GGUF spec', () => {
   it('reads the hyperparameters', (t) => {
-    const { bytes } = buildModel({ arch: 'qwen2', ropeDims: 4, linearScale: 4 });
-    const config = llamaConfig(parseGguf(bytes).metadata, 24);
-    t.deepEqual(
-      { ...config },
-      {
-        architecture: 'qwen2',
-        vocabSize: 24,
-        contextLength: 64,
-        embedding: 32,
-        layers: 2,
-        feedForward: 64,
+    const spec = specOf({ arch: 'qwen2', ropeDims: 4, linearScale: 4 });
+    const { weights, ...rest } = spec;
+    t.deepEqual(rest, {
+      kind: 'decoder',
+      family: 'qwen2',
+      format: 'gguf',
+      layers: 2,
+      hidden: 32,
+      intermediate: 64,
+      vocab: 24,
+      maxPositions: 64,
+      attention: {
         heads: 4,
         kvHeads: 2,
         headDim: 8,
-        ropeDims: 4,
-        ropeBase: 10000,
-        ropeMode: 'neox',
-        ropeFreqScale: 0.25,
-        epsilon: Math.fround(1e-5),
-        embeddingScale: 1,
-        activation: 'silu',
+        qkvBias: false,
+        outBias: false,
+        qkNorm: false,
+        causal: true,
+        window: null,
+        scale: 1 / Math.sqrt(8),
+        softcap: null,
       },
-    );
-    t.ok(Object.isFrozen(config));
+      rope: { base: 10000, dims: 4, mode: 'neox', scaling: { type: 'linear', factor: 4 } },
+      norm: { kind: 'rms', epsilon: Math.fround(1e-5), offset: 0 },
+      mlp: { kind: 'swiglu', activation: 'silu', bias: false },
+      tiedEmbeddings: false,
+      embedScale: 1,
+      finalSoftcap: null,
+      tokens: { bos: null, eos: [], pad: null },
+    });
+    t.deepEqual(weights['layers.1.attn.k'], {
+      name: 'blk.1.attn_k.weight',
+      type: 'F32',
+      shape: [16, 32],
+    });
+    t.ok(Object.isFrozen(spec) && Object.isFrozen(spec.attention) && Object.isFrozen(weights));
+    t.deepEqual(structuredClone(spec), spec);
   });
 
   it('reads qwen3 and gemma', (t) => {
-    const read = (arch: string) => llamaConfig(parseGguf(buildModel({ arch }).bytes).metadata, 24);
-    const qwen3 = read('qwen3');
-    t.equal(qwen3.ropeMode, 'neox');
-    t.equal(qwen3.embeddingScale, 1);
-    t.equal(qwen3.activation, 'silu');
-    const gemma = read('gemma');
-    t.equal(gemma.ropeMode, 'neox');
-    t.equal(gemma.embeddingScale, Math.fround(Math.sqrt(32)));
-    t.equal(gemma.activation, 'geluTanh');
-    t.equal(read('llama').ropeMode, 'normal');
+    const qwen3 = specOf({ arch: 'qwen3' });
+    t.equal(qwen3.rope!.mode, 'neox');
+    t.ok(qwen3.attention.qkNorm);
+    t.equal(qwen3.embedScale, 1);
+    t.equal(qwen3.mlp.activation, 'silu');
+    const gemma = specOf({ arch: 'gemma' });
+    t.equal(gemma.rope!.mode, 'neox');
+    t.equal(gemma.embedScale, Math.fround(Math.sqrt(32)));
+    t.deepEqual({ ...gemma.mlp }, { kind: 'geglu', activation: 'geluTanh', bias: false });
+    t.equal(gemma.norm.offset, 1);
+    // GGUF norm weights already hold Gemma's 1 + w.
+    t.equal(gemma.weights['norm']!.offset, undefined);
+    t.equal(specOf({}).rope!.mode, 'normal');
+    t.equal(specOf({ arch: 'mistral' }).rope!.mode, 'normal');
   });
 
   it('reads the linear RoPE factor as llama.cpp does', (t) => {
-    const scale = (extra: Record<string, GgufEntryInput>) =>
-      llamaConfig(parseGguf(buildModel({ extra }).bytes).metadata, 24).ropeFreqScale;
+    const scale = (extra: Record<string, GgufEntryInput>) => {
+      const scaling = specOf({ extra }).rope!.scaling;
+      return scaling.type === 'linear' ? 1 / scaling.factor : 1;
+    };
     const f32 = (value: number): GgufEntryInput => ({ type: 'f32', value });
     const type = (value: string): GgufEntryInput => ({ type: 'string', value });
     // The older key, with or without a scaling type.
@@ -233,29 +271,40 @@ describe('internal:llm/llama — config', () => {
       /llama.rope.scale_linear is missing/,
     );
     t.throws(() => scale({ 'llama.rope.scale_linear': f32(-2) }), /must not be negative/);
+    // Per-frequency factors combine with a linear factor.
+    t.deepEqual(
+      { ...specOf({ freqFactors: true, linearScale: 2 }).rope!.scaling },
+      { type: 'factors', factor: 2 },
+    );
   });
 
-  it('refuses what it cannot run', (t) => {
+  it('refuses what it cannot run, naming the piece', (t) => {
     const config = (extra: Record<string, GgufEntryInput>, arch = 'llama') =>
-      llamaConfig(parseGguf(buildModel({ arch, extra }).bytes).metadata, 24);
-    t.throws(() => config({}, 'phi3'), /architecture 'phi3' is not supported/);
-    t.throws(
-      () => config({ 'llama.expert_count': { type: 'u32', value: 8 } }),
-      /llama model: mixture-of-experts models are not supported; expert_count is 8/,
-    );
+      specOf({ arch, extra });
+    const arch = refusal(() => config({}, 'falcon'));
+    t.deepEqual({ ...arch.missing }, { kind: 'architecture', name: 'falcon' });
+    t.match(arch.message, /architecture 'falcon' is not supported; supported: llama, mistral/);
+    const moe = refusal(() => config({ 'llama.expert_count': { type: 'u32', value: 8 } }));
+    t.deepEqual({ ...moe.missing }, { kind: 'config-value', name: 'llama.expert_count', value: 8 });
+    t.match(moe.message, /mixture-of-experts models are not supported; llama.expert_count is 8/);
     t.throws(
       () => config({ 'qwen2.expert_count': { type: 'u32', value: 4 } }, 'qwen2'),
-      /mixture-of-experts models are not supported; expert_count is 4/,
+      /mixture-of-experts models are not supported; qwen2.expert_count is 4/,
     );
     t.equal(config({ 'llama.expert_count': { type: 'u32', value: 0 } }).layers, 2);
-    t.throws(
-      () => config({ 'llama.attention.value_length': { type: 'u32', value: 4 } }),
-      /attention.value_length 4 must equal attention.key_length 8/,
+    const value = refusal(() =>
+      config({ 'llama.attention.value_length': { type: 'u32', value: 4 } }),
     );
-    t.throws(
-      () => config({ 'llama.rope.scaling.type': { type: 'string', value: 'yarn' } }),
-      /rope scaling 'yarn' is not supported/,
+    t.equal(value.missing.name, 'llama.attention.value_length');
+    t.match(value.message, /attention.value_length 4 must equal attention.key_length 8/);
+    const yarn = refusal(() =>
+      config({ 'llama.rope.scaling.type': { type: 'string', value: 'yarn' } }),
     );
+    t.deepEqual(
+      { ...yarn.missing },
+      { kind: 'config-value', name: 'llama.rope.scaling.type', value: 'yarn' },
+    );
+    t.match(yarn.message, /rope scaling 'yarn' is not supported/);
     t.throws(
       () => config({ 'llama.attention.head_count_kv': { type: 'u32', value: 3 } }),
       /not a multiple of head_count_kv/,
@@ -272,7 +321,10 @@ describe('internal:llm/llama — config', () => {
       () => config({ 'llama.feed_forward_length': { type: 'string', value: 'x' } }),
       /must be a number/,
     );
-    t.throws(() => llamaConfig(new Map(), 0), /general.architecture is missing/);
+    t.throws(
+      () => ggufModelSpec({ metadata: new Map(), tensors: [] }),
+      /general.architecture is missing/,
+    );
   });
 });
 
@@ -299,8 +351,8 @@ describe('internal:llm/llama — forward against a float64 oracle', () => {
 
   it('requires qwen3 query and key norms', async (t) => {
     await t.rejects(
-      () => load(buildModel({ arch: 'qwen3', layers: 1 })),
-      /tensor blk.0.attn_q_norm.weight is missing/,
+      () => load(buildModel({ arch: 'qwen3', layers: 1, qkNorm: false })),
+      /blk.0.attn_q_norm.weight \(layers.0.attn.qNorm\) is missing/,
     );
   });
 
@@ -366,12 +418,12 @@ describe('internal:llm/llama — forward against a float64 oracle', () => {
   it('refuses a file with a missing or misshapen tensor', async (t) => {
     await t.rejects(
       () => load(buildModel({ drop: 'blk.0.ffn_up.weight' })),
-      /tensor blk.0.ffn_up.weight is missing/,
+      /blk.0.ffn_up.weight \(layers.0.mlp.up\) is missing/,
     );
     await t.rejects(
       () =>
         load(buildModel({ extra: { 'llama.feed_forward_length': { type: 'u32', value: 32 } } })),
-      /blk.0.ffn_gate.weight must be 32 x 32 in ggml order; got 32 x 64/,
+      /blk.0.ffn_gate.weight \(layers.0.mlp.gate\) must be \[32, 32\], not \[64, 32\]/,
     );
   });
 });

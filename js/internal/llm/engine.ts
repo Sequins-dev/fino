@@ -71,8 +71,17 @@ export function finoEngineBindings(): LocalLlamaBindings {
         const vocab = ggufVocab(file.metadata);
         backend = new CpuSimdBackend(0, { threads: engineThreads(options.threads) });
         model = await LlamaModel.load(file, backend);
+        // Without a requested size the session picks its default, clamped to a
+        // sliding window shorter than it (Phi-3-mini's 2047).
+        const { contextSize } = options;
+        if (contextSize !== undefined && contextSize > model.maxCacheCapacity) {
+          throw new RangeError(
+            `contextSize ${contextSize} exceeds the model's ${model.maxCacheCapacity}-position ` +
+              'sliding window; pass a smaller contextSize or omit it to use the window',
+          );
+        }
         const session = await Session.create(model, vocab, {
-          contextSize: options.contextSize,
+          ...(contextSize === undefined ? {} : { contextSize }),
           batchSize: options.batchSize,
         });
         return { file, backend, model, session };

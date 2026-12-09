@@ -615,6 +615,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:net/simulated-provider",
         "internal/net/simulated-provider"
     ),
+    source_builtin!("internal:net/address", "internal/net/address"),
     source_builtin!("internal:net/dns-provider", "internal/net/dns-provider"),
     source_builtin!("internal:net/dns-wire", "internal/net/dns-wire"),
     source_builtin!("internal:net/dnssec", "internal/net/dnssec"),
@@ -676,6 +677,12 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:net/http/h3/server", "internal/net/http/h3/server"),
     source_builtin!("internal:net/http/h3/client", "internal/net/http/h3/client"),
     source_builtin!("internal:net/http/h3", "net/http/h3"),
+    source_builtin!("internal:net/connect", "internal/net/connect"),
+    source_builtin!("internal:net/http/alt-svc", "internal/net/http/alt-svc"),
+    source_builtin!(
+        "internal:net/http/connection-pool",
+        "internal/net/http/connection-pool"
+    ),
     source_builtin!("internal:net/http/pool", "internal/net/http/pool"),
     source_builtin!(
         "internal:net/http/client-timeouts",
@@ -869,6 +876,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:storage", "storage"),
     source_builtin!("fino:email", "email"),
     source_builtin!("internal:security/encoding", "internal/security/encoding"),
+    source_builtin!("internal:mime/encoding", "internal/mime/encoding"),
     // Child-process sandbox: self-sandboxing launcher and its supporting modules.
     source_builtin!(
         "internal:security/sandbox/ffi",
@@ -947,6 +955,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:data/dataset", "data/dataset"),
     source_builtin!("fino:data/frame", "data/frame"),
     source_builtin!("fino:data/schema", "data/schema"),
+    source_builtin!("fino:data/sql", "data/sql"),
     source_builtin!("fino:data/parquet", "data/parquet/index"),
     source_builtin!("internal:data/parquet/types", "data/parquet/types"),
     source_builtin!("internal:data/parquet/metadata", "data/parquet/metadata"),
@@ -968,6 +977,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:data/parquet/writer", "data/parquet/writer"),
     // ml
     source_builtin!("fino:ml/metrics", "ml/metrics/index"),
+    source_builtin!("fino:ml/vector", "ml/vector"),
     source_builtin!("internal:ml/metrics/shared", "ml/metrics/shared"),
     source_builtin!("internal:ml/metrics/confusion", "ml/metrics/confusion"),
     source_builtin!(
@@ -1123,6 +1133,9 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/safetensors", "internal/tensor/safetensors"),
     source_builtin!("internal:tensor/io", "internal/tensor/io"),
     source_builtin!("internal:tensor/checkpoint", "internal/tensor/checkpoint"),
+    source_builtin!("internal:llm/errors", "internal/llm/errors"),
+    source_builtin!("internal:llm/files", "internal/llm/files"),
+    source_builtin!("internal:llm/hf", "internal/llm/hf"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",
@@ -1196,6 +1209,12 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
     source_builtin!("internal:llm/vocab", "internal/llm/vocab"),
+    source_builtin!("internal:llm/spec", "internal/llm/spec"),
+    source_builtin!("internal:llm/registry", "internal/llm/registry"),
+    source_builtin!("internal:llm/gguf-spec", "internal/llm/gguf-spec"),
+    source_builtin!("internal:llm/hf-spec", "internal/llm/hf-spec"),
+    source_builtin!("internal:llm/blocks", "internal/llm/blocks"),
+    source_builtin!("internal:llm/decoder", "internal/llm/decoder"),
     source_builtin!("internal:llm/llama", "internal/llm/llama"),
     source_builtin!("internal:llm/generate", "internal/llm/generate"),
     source_builtin!("internal:llm/engine", "internal/llm/engine"),

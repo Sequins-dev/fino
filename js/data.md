@@ -174,3 +174,25 @@ const column = fromPostgresOid(1184); // timestamp(µs, 'UTC')
 
 Conversions keep meaning rather than storage layout. A type with no
 counterpart in the target throws `TypeError` instead of being guessed.
+
+## Databases
+
+`fino:data/sql` moves rows between `fino:database` connections and Arrow.
+`queryTable()` and `queryBatches()` type each column from the driver's column
+metadata (`DatabaseStatement.columns()`: SQLite declared types, PostgreSQL type
+OIDs) through `fino:data/schema`; `insertTable()` creates a table from an Arrow
+schema and inserts every row in one transaction:
+
+```ts no_run
+import { Database } from 'fino:database';
+import { readParquet } from 'fino:data/parquet';
+import { insertTable, queryTable } from 'fino:data/sql';
+
+await using db = await Database.open(':memory:');
+await insertTable(db, 'trips', readParquet(bytes));
+const byVendor = await queryTable(db, 'SELECT vendor, avg(fare) AS fare FROM trips GROUP BY vendor');
+```
+
+Columns with no usable declaration are inferred from their values, and a value
+that does not fit its column's type throws a `TypeError` naming the column and
+row rather than being coerced.

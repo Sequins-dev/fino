@@ -6,6 +6,7 @@
  */
 import { describe, it } from 'fino:test/test';
 import { local, type LocalModel, type StreamEvent } from 'fino:ai/model';
+import type { LocalLlamaBindings, LocalOpenOptions } from 'fino:ai/model/local';
 import { DiskFileSystem } from 'fino:file';
 import { openGguf, type GgufEntryInput } from 'fino:format/gguf';
 import { byteAlphabet } from 'fino:text/tokenizer';
@@ -14,7 +15,7 @@ import { Session } from 'internal:llm/generate';
 import { LlamaModel } from 'internal:llm/llama';
 import { ggufVocab } from 'internal:llm/vocab';
 import { CpuSimdBackend } from 'internal:tensor/cpu-simd';
-import { buildModel } from './fixtures/tiny-model.ts';
+import { buildModel, type Shape } from './fixtures/tiny-model.ts';
 
 // A byte-level vocabulary: ids 0-255 are the bytes, 256 ends generation.
 const EOS = 256;
@@ -36,8 +37,13 @@ const VOCAB: Record<string, GgufEntryInput> = {
 
 const fs = new DiskFileSystem();
 
-async function withModelFile<T>(run: (path: string) => Promise<T>): Promise<T> {
-  const { bytes } = buildModel({ vocab: 257, type: 'Q8_0', extra: VOCAB });
+async function withModelFile<T>(run: (path: string) => Promise<T>, shape: Shape = {}): Promise<T> {
+  const { bytes } = buildModel({
+    vocab: 257,
+    type: 'Q8_0',
+    ...shape,
+    extra: { ...VOCAB, ...shape.extra },
+  });
   const path = `/tmp/fino-engine-${Date.now()}-${Math.floor(Math.random() * 1e9)}.gguf`;
   await fs.writeFile(path, bytes);
   try {
@@ -168,6 +174,71 @@ describe('internal:llm/engine — local({ engine: "fino" })', () => {
         }),
       /ENOENT/,
     );
+  });
+
+  // Phi-3-mini's 2047-token window is shorter than the 4096 default; this
+  // tiny phi3 model's 32-token window is shorter than 4096 the same way.
+  const PHI3: Shape = {
+    arch: 'phi3',
+    extra: { 'phi3.attention.sliding_window': { type: 'u32', value: 32 } },
+  };
+  const OPEN: LocalOpenOptions = { threads: 1, batchSize: 8, gpuLayers: 0 };
+
+  it('clamps its default context to a sliding window shorter than 4096', async (t) => {
+    await withModelFile(async (path) => {
+      const bindings = finoEngineBindings();
+      const handle = await bindings.open(path, OPEN);
+      try {
+        t.equal((handle as { session: Session }).session.contextSize, 32);
+      } finally {
+        await bindings.close(handle);
+      }
+      // local() leaves the size to the engine when the caller gives none.
+      await using model = await local({
+        model: path,
+        engine: 'fino',
+        temperature: 0,
+        maxTokens: 4,
+      });
+      const events = await collect(model);
+      t.equal(events.at(-1)!.type, 'stop');
+    }, PHI3);
+  });
+
+  it('refuses an explicit contextSize beyond the sliding window', async (t) => {
+    await withModelFile(async (path) => {
+      await t.rejects(
+        () => local({ model: path, engine: 'fino', contextSize: 64 }),
+        /contextSize 64 exceeds the model's 32-position sliding window; pass a smaller contextSize or omit it/,
+      );
+      const bindings = finoEngineBindings();
+      const handle = await bindings.open(path, { ...OPEN, contextSize: 32 });
+      t.equal((handle as { session: Session }).session.contextSize, 32);
+      await bindings.close(handle);
+    }, PHI3);
+  });
+
+  it('passes contextSize to the fino engine only when given; llama.cpp gets 4096', async (t) => {
+    const opened: LocalOpenOptions[] = [];
+    const bindings: LocalLlamaBindings = {
+      async open(_path, options) {
+        opened.push(options);
+        return {};
+      },
+      async generate() {
+        return '';
+      },
+      close() {},
+    };
+    for (const engine of ['fino', 'llama.cpp'] as const) {
+      await (await local({ model: '/tmp/model.gguf', engine, bindings })).close();
+      await (await local({ model: '/tmp/model.gguf', engine, bindings, contextSize: 99 })).close();
+    }
+    t.deepEqual(
+      opened.map((o) => o.contextSize),
+      [undefined, 99, 4096, 99],
+    );
+    t.ok(!('contextSize' in opened[0]!), 'the fino engine gets no contextSize key');
   });
 
   it('picks a thread count from the reactor pool for threads: 0', (t) => {
