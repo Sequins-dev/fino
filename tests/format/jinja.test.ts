@@ -516,3 +516,252 @@ describe('fino:format/jinja — real chat templates', () => {
     );
   });
 });
+
+describe('fino:format/jinja — untrusted templates', () => {
+  const budget = /exceeded its allocation budget of \d+ characters and list items/;
+
+  it('checks size-dependent allocations against the budget before allocating', (t) => {
+    // Each of these would allocate hundreds of megabytes, or abort the
+    // process, if it allocated before checking.
+    const huge = 200_000_000;
+    t.throws(() => r(`{{ 'a'|center(${huge})|length }}`), budget);
+    t.throws(() => r(`{{ 'ab' * ${huge} }}`), budget);
+    t.throws(() => r(`{{ ([1, 2] * ${huge})|length }}`), budget);
+    t.throws(() => r(`{{ 'a\\nb'|indent(${huge}) }}`), budget);
+    t.throws(() => r(`{{ [1]|batch(${huge}, 0)|length }}`), budget);
+    t.throws(() => r(`{{ [[1]]|tojson(indent=${huge}) }}`), budget);
+    t.throws(() => r(`{{ ('a' * 1000)|replace('a', 'b' * 100000) }}`), budget);
+    t.throws(() => r(`{{ ('a' * 1000).replace('a', 'b' * 100000) }}`), budget);
+    t.throws(() => r(`{{ '{}'.format('x' * 1000) }}`, {}, { maxAllocation: 1500 }), budget);
+    t.throws(() => r(`{{ ('&' * 4000000)|e }}`), budget);
+    // Shared references cannot amplify past the budget when printed or joined.
+    const shared = "{% set a = ['x' * 1000] * 1000 %}";
+    t.throws(() => r(`${shared}{{ a|join|length }}`, {}, { maxAllocation: 500_000 }), budget);
+    t.throws(() => r(`${shared}{{ ','.join(a)|length }}`, {}, { maxAllocation: 500_000 }), budget);
+    t.throws(() => r(`${shared}{{ ([a] * 1000)|length }}{{ [a] * 1000 }}`), budget);
+    t.throws(() => r(`${shared}{{ ([a] * 1000)|tojson|length }}`), budget);
+  });
+
+  it('charges repeated growth cumulatively', (t) => {
+    t.throws(
+      () =>
+        r(
+          "{% set ns = namespace(s='ab') %}{% for i in range(40) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}",
+        ),
+      budget,
+    );
+    t.throws(
+      () =>
+        r(
+          '{% set ns = namespace(l=[1]) %}{% for i in range(40) %}{% set ns.l = ns.l + ns.l %}{% endfor %}',
+        ),
+      budget,
+    );
+    t.throws(
+      () =>
+        r(
+          "{% set l = [] %}{% for i in range(1000) %}{% set _ = l.append('x' * 100000) %}{% endfor %}",
+        ),
+      budget,
+    );
+    t.throws(
+      () =>
+        r(
+          "{% for i in range(100) %}{% set s = 'x' * 1000 %}{% endfor %}",
+          {},
+          { maxAllocation: 50_000 },
+        ),
+      budget,
+    );
+    t.equal(
+      r(
+        "{% for i in range(10) %}{% set s = 'x' * 1000 %}{% endfor %}ok",
+        {},
+        { maxAllocation: 50_000 },
+      ),
+      'ok',
+    );
+    // Allocations within the budget still work.
+    t.equal(
+      r("{{ 'ab' * 3 }} {{ [1] * 2 }} {{ 'x'|center(5) }}|{{ 'a\\nb'|indent(2) }}"),
+      'ababab [1, 1]   x  |a\n  b',
+    );
+    t.throws(() => compileJinja('x', { maxAllocation: 0 }), RangeError);
+  });
+
+  it('caps the total output, including one large value', (t) => {
+    t.throws(() => r("{{ 'a' * 2000000 }}"), /output exceeded 1048576 characters/);
+    t.throws(
+      () =>
+        r(
+          "{% macro m() %}{{ 'a' * 1000 }}{% endmacro %}{% for i in range(2000) %}{{ m() }}{% endfor %}",
+        ),
+      /output exceeded 1048576 characters/,
+    );
+  });
+
+  it('indexes strings by code point without copying them', (t) => {
+    t.equal(
+      r('{{ s[1] }}|{{ s[-1] }}|{{ s|length }}|{{ s[1:] }}|{{ s|first }}|{{ s[::-1] }}', {
+        s: 'a😀b',
+      }),
+      '😀|b|3|😀b|a|b😀a',
+    );
+    t.equal(r('{{ s[3] }}|{{ s[-4] }}', { s: 'a😀b' }), '|');
+    // A large string from the context is indexed and measured without being
+    // spread into an array, which the budget would refuse.
+    const big = 'x'.repeat(1_000_000) + 'y';
+    t.equal(
+      r('{{ s[-1] }}{{ s[1000000] }}{{ s|length }}', { s: big }, { maxAllocation: 100 }),
+      'yy1000001',
+    );
+    const pairs = '😀'.repeat(100_000) + 'z';
+    t.equal(
+      r('{{ s[-1] }}{{ s[100000] }}{{ s|length }}', { s: pairs }, { maxAllocation: 100 }),
+      'zz100001',
+    );
+    // Iterating a string still materializes it, and is charged.
+    t.throws(() => r('{% for c in s %}{% endfor %}', { s: big }, { maxAllocation: 100 }), budget);
+  });
+
+  it('never mutates caller data', (t) => {
+    const context = { xs: [1], nested: { list: ['a'] }, shared: [] as unknown[] };
+    const template = compileJinja(
+      "{% set _ = xs.append(2) %}{% set _ = nested.list.append('b') %}{{ xs }} {{ nested.list }}",
+    );
+    t.equal(template.render(context), "[1, 2] ['a', 'b']");
+    t.equal(
+      template.render(context),
+      "[1, 2] ['a', 'b']",
+      'a second render starts from the same data',
+    );
+    t.deepEqual(context.xs, [1]);
+    t.deepEqual(context.nested.list, ['a']);
+    const globals = { items: [1] };
+    t.equal(r('{% set _ = items.append(9) %}{{ items }}', {}, { globals }), '[1, 9]');
+    t.deepEqual(globals.items, [1]);
+    // A list a global function returns is copied too.
+    const owned = [1];
+    t.equal(
+      r('{% set l = f() %}{% set _ = l.append(2) %}{{ l }}', {}, { globals: { f: () => owned } }),
+      '[1, 2]',
+    );
+    t.deepEqual(owned, [1]);
+    // Shared and cyclic references stay shared and cyclic in the copy.
+    const cyclic: unknown[] = [1];
+    cyclic.push(cyclic);
+    t.equal(r('{{ c }}', { c: cyclic }), '[1, [...]]');
+    t.throws(() => r('{{ c|tojson }}', { c: cyclic }), /Circular reference detected/);
+    const list = ['x'];
+    t.equal(r('{% set _ = a.append(1) %}{{ b }}', { a: list, b: list }), "['x', 1]");
+  });
+
+  it('looks up only own methods and keys', (t) => {
+    t.equal(
+      r("{{ 'x'.constructor }}|{{ 'x'.__proto__ }}|{{ 'x'.constructor is defined }}"),
+      '||False',
+    );
+    t.equal(
+      r('{{ xs.constructor }}|{{ d.constructor }}|{{ d.toString }}', { xs: [], d: {} }),
+      '||',
+    );
+    t.throws(() => r("{{ 'x'.constructor('y') }}"), /'undefined' object is not callable/);
+    t.equal(
+      r(
+        "{% set d = {'__proto__': 1, 'constructor': 2} %}{{ d }} {{ d['__proto__'] }} {{ d.constructor }} {{ d|length }}",
+      ),
+      "{'__proto__': 1, 'constructor': 2} 1 2 2",
+    );
+    t.equal(
+      r("{{ dict({'__proto__': 3}) }} {{ dict({'__proto__': 3}).__proto__ }}"),
+      "{'__proto__': 3} 3",
+    );
+    t.equal(r("{{ {'__proto__': {'polluted': 1} }.polluted }}|{{ {}.polluted }}"), '|');
+    // A JSON-parsed __proto__ key is an own key, and stays one.
+    const parsed = JSON.parse('{"__proto__": {"x": 1}}') as Record<string, unknown>;
+    t.equal(
+      r("{{ d.x }}|{{ d['__proto__'].x }}|{{ d }}", { d: parsed }),
+      "|1|{'__proto__': {'x': 1}}",
+    );
+    t.equal(({} as Record<string, unknown>).polluted, undefined);
+  });
+
+  it('limits nesting while parsing and rendering', (t) => {
+    const deep = 20_000;
+    const nested = /nested deeper than 256 levels/;
+    t.throws(() => compileJinja(`{{ ${'('.repeat(deep)}1${')'.repeat(deep)} }}`), nested);
+    t.throws(() => compileJinja(`{{ ${'['.repeat(deep)}${']'.repeat(deep)} }}`), nested);
+    t.throws(() => compileJinja(`{{ ${'not '.repeat(deep)}1 }}`), nested);
+    t.throws(() => compileJinja(`{{ ${'-'.repeat(deep)}1 }}`), nested);
+    t.throws(
+      () => compileJinja(`${'{% if 1 %}'.repeat(deep)}${'{% endif %}'.repeat(deep)}`),
+      nested,
+    );
+    // Left-associative chains parse in a loop, so the renderer bounds them.
+    const chain = compileJinja(`{{ ${Array(deep).fill('1').join(' + ')} }}`);
+    t.throws(() => chain.render(), nested);
+    t.throws(() => r(`{{ x${'|trim'.repeat(deep)} }}`, { x: 'a' }), nested);
+    // Moderate nesting still works.
+    t.equal(r(`{{ ${'('.repeat(100)}1${')'.repeat(100)} }}`), '1');
+    t.equal(r(`{{ ${Array(100).fill('1').join(' + ')} }}`), '100');
+    t.equal(r(`${'{% if 1 %}'.repeat(100)}y${'{% endif %}'.repeat(100)}`), 'y');
+  });
+
+  it('reports every internal failure as a JinjaError', (t) => {
+    // Data nested beyond the stack overflows while being copied or printed.
+    let data: unknown = 'leaf';
+    for (let i = 0; i < 200_000; i++) data = [data];
+    t.throws(() => r('{{ d }}', { d: data }), JinjaError);
+    t.throws(() => r('{{ d }}', { d: data }), /nested too deeply/);
+    // A throwing getter in caller data surfaces as a JinjaError.
+    const hostile = {
+      get boom(): string {
+        throw new TypeError('getter failed');
+      },
+    };
+    t.throws(() => r('{{ x }}', { x: hostile }), JinjaError);
+    t.throws(() => r('{{ x }}', { x: hostile }), /getter failed/);
+  });
+});
+
+// Byte-exact renderings by Hugging Face transformers; see
+// fixtures/chat-templates/README.md.
+interface HfCase {
+  name: string;
+  context: Record<string, unknown>;
+  expected?: string;
+  error?: string;
+}
+const hfRendered = JSON.parse(
+  new TextDecoder().decode(
+    await fs.readFile(
+      new URL('./fixtures/chat-templates/hf-rendered.json', import.meta.url).pathname,
+    ),
+  ),
+) as { families: Record<string, { repo: string; template: string; cases: HfCase[] }> };
+
+describe('fino:format/jinja — Hugging Face renderings', () => {
+  for (const [family, { repo, template, cases }] of Object.entries(hfRendered.families)) {
+    it(`matches apply_chat_template byte for byte: ${family} (${repo})`, (t) => {
+      const compiled = compileJinja(template);
+      const globals = {
+        // The fixtures pass date_string, so no template should read the clock.
+        strftime_now: () => {
+          throw new Error('strftime_now called');
+        },
+      };
+      t.ok(cases.length > 0);
+      for (const c of cases) {
+        if (c.error !== undefined) {
+          t.throws(
+            () => compiled.render(c.context, globals),
+            (error: unknown) => error instanceof JinjaError && error.message === c.error,
+            `${family}/${c.name} raises`,
+          );
+        } else {
+          t.equal(compiled.render(c.context, globals), c.expected, `${family}/${c.name}`);
+        }
+      }
+    });
+  }
+});

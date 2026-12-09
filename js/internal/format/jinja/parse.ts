@@ -10,10 +10,12 @@
  * @internal
  */
 import {
+  asJinjaError,
   JinjaError,
   segment,
   type LexOptions,
   type Position,
+  type Segment,
   type Token,
 } from 'internal:format/jinja/lex';
 
@@ -122,6 +124,13 @@ const CONSTANTS: Readonly<Record<string, unknown>> = {
   None: null,
 };
 
+/**
+ * The deepest a template may nest statements, expressions, and (while
+ * rendering) blocks and expressions together, so neither parsing nor
+ * rendering can overflow the stack.
+ */
+export const MAX_NESTING = 256;
+
 const COMPARE = new Set(['==', '!=', '<', '>', '<=', '>=']);
 const UNSUPPORTED = new Set([
   'include',
@@ -138,6 +147,7 @@ const UNSUPPORTED = new Set([
 class Expressions {
   #tokens: readonly Token[];
   #i = 0;
+  #depth = 0;
   readonly #at: Position;
 
   constructor(tokens: readonly Token[], at: Position) {
@@ -207,7 +217,22 @@ class Expressions {
     return { k: 'tuple', items };
   }
 
+  // Runs one level of recursive descent, failing past MAX_NESTING.
+  #nested<T>(parse: () => T): T {
+    if (++this.#depth > MAX_NESTING)
+      this.fail(`expression nested deeper than ${MAX_NESTING} levels`);
+    try {
+      return parse();
+    } finally {
+      this.#depth--;
+    }
+  }
+
   conditional(): Expr {
+    return this.#nested(() => this.#conditional());
+  }
+
+  #conditional(): Expr {
     const then = this.or();
     if (!this.isName('if')) return then;
     this.next();
@@ -241,7 +266,7 @@ class Expressions {
   not(): Expr {
     if (this.isName('not')) {
       this.next();
-      return { k: 'unary', op: 'not', value: this.not() };
+      return { k: 'unary', op: 'not', value: this.#nested(() => this.not()) };
     }
     return this.compare();
   }
@@ -308,7 +333,7 @@ class Expressions {
     let value: Expr;
     if (this.isOp('-') || this.isOp('+')) {
       const op = this.next().value as string;
-      value = { k: 'unary', op, value: this.unary(false) };
+      value = { k: 'unary', op, value: this.#nested(() => this.unary(false)) };
     } else {
       value = this.postfix(this.primary());
     }
@@ -515,8 +540,16 @@ interface Frame {
 
 /** Parse a template into nodes. Throws {@link JinjaError}. */
 export function parseTemplate(source: string, options: LexOptions): TemplateNode[] {
-  const segments = segment(source, options);
+  try {
+    return parseSegments(segment(source, options));
+  } catch (error) {
+    throw asJinjaError(error);
+  }
+}
+
+function parseSegments(segments: readonly Segment[]): TemplateNode[] {
   let i = 0;
+  let depth = 0;
 
   // Parse nodes until a statement named in `stops`; returns the stop's parser.
   const parseBody = (
@@ -567,6 +600,16 @@ export function parseTemplate(source: string, options: LexOptions): TemplateNode
   };
 
   const parseStatement = (keyword: string, tag: Expressions, at: Position): TemplateNode => {
+    if (++depth > MAX_NESTING)
+      throw new JinjaError(`blocks nested deeper than ${MAX_NESTING} levels`, at.line, at.column);
+    try {
+      return parseKeyword(keyword, tag, at);
+    } finally {
+      depth--;
+    }
+  };
+
+  const parseKeyword = (keyword: string, tag: Expressions, at: Position): TemplateNode => {
     const frame = { tag: keyword, at };
     switch (keyword) {
       case 'if':

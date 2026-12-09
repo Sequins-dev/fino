@@ -24,6 +24,18 @@ export class JinjaError extends Error {
   }
 }
 
+/**
+ * Any failure while parsing or rendering, as a {@link JinjaError}, so a
+ * caller handling untrusted templates catches one error type. A stack
+ * overflow from data nested too deeply becomes a nesting error.
+ */
+export function asJinjaError(error: unknown): JinjaError {
+  if (error instanceof JinjaError) return error;
+  if (error instanceof RangeError && /call stack/i.test(error.message))
+    return new JinjaError('template or data nested too deeply');
+  return new JinjaError(error instanceof Error ? error.message : String(error));
+}
+
 /** A position in the template source. */
 export interface Position {
   readonly line: number;

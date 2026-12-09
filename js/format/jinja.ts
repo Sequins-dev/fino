@@ -62,10 +62,20 @@
  * Templates compile to an AST once and render many times. Rendering is pure:
  * the template sees only the context and globals it is given, values are
  * plain data, and calls reach only the functions listed above or passed in.
- * Rendering is bounded by `maxOutput` characters (1 MiB by default),
- * `maxSteps` evaluation steps (1,000,000), and a call depth of 64, so a
- * template cannot hang or exhaust memory. Errors in syntax or evaluation
- * throw {@link JinjaError} with a line and column.
+ * The context and global values are copied before rendering, so a template
+ * never mutates caller data (`list.append` changes only the copy), and dict
+ * keys such as `__proto__` or `constructor` are ordinary keys.
+ *
+ * Templates are treated as untrusted input. A render is bounded by
+ * `maxOutput` characters of output (1 MiB by default), `maxSteps`
+ * evaluation steps (1,000,000), `maxAllocation` characters and list items
+ * built in intermediate values (16 Mi), a call depth of 64, and a nesting
+ * depth of 256 for statements and expressions. Operations whose result size
+ * depends on an argument, such as `'a' * n`, `center`, `indent`, `batch`,
+ * `join`, and `tojson`, check the budget before allocating. So a template
+ * cannot hang, exhaust memory, or overflow the stack. Every failure, in
+ * syntax, evaluation, or a limit, throws {@link JinjaError}, with a line and
+ * column when one is known.
  *
  * `trimBlocks` (drop the first newline after a block tag) and
  * `lstripBlocks` (strip whitespace before a block tag on its line) default
@@ -118,6 +128,12 @@ export interface JinjaOptions {
   maxOutput?: number;
   /** The most evaluation steps a render may take. Defaults to 1,000,000. */
   maxSteps?: number;
+  /**
+   * The most characters and list items a render may build in intermediate
+   * strings and lists, summed over the render. Defaults to 16 Mi
+   * (16,777,216).
+   */
+  maxAllocation?: number;
 }
 
 /** A function a template may call: positional arguments, then keyword arguments. */
@@ -147,7 +163,8 @@ export class JinjaTemplate {
   /**
    * Render with the variables in `context`. `globals` adds functions (or
    * values) the template can call by name. Context values shadow globals,
-   * and both shadow the built-in globals. Throws a {@link JinjaError} for an
+   * and both shadow the built-in globals. Both are copied first, so the
+   * render never mutates them. Throws a {@link JinjaError} for an
    * evaluation error, a `raise_exception` call, or an exceeded limit.
    */
   render(
@@ -179,6 +196,7 @@ export function compileJinja(source: string, options: JinjaOptions = {}): JinjaT
   return new JinjaTemplate(nodes, {
     maxOutput: limit(options.maxOutput, 1024 * 1024, 'maxOutput'),
     maxSteps: limit(options.maxSteps, 1_000_000, 'maxSteps'),
+    maxAllocation: limit(options.maxAllocation, 16 * 1024 * 1024, 'maxAllocation'),
   });
 }
 

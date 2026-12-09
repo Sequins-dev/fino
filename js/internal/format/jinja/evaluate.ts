@@ -8,23 +8,128 @@
  * templates use `namespace`), and a macro sees the template's top-level
  * variables but not its caller's.
  *
- * Every node and expression evaluated counts one step, and the output and
- * call depth are bounded, so no template can run forever or grow without
- * bound.
+ * Templates are untrusted input. Every node and expression evaluated counts
+ * one step; the output, call depth, and nesting depth are bounded; and every
+ * operation that builds a string or list is charged against an allocation
+ * budget, checked before an operation whose size depends on its arguments
+ * (`*`, `center`, `indent`, `join`, `tojson`, …) allocates. So no
+ * template can run forever, exhaust memory, or overflow the stack: each limit
+ * throws a {@link JinjaError}. Rendering never mutates caller data: the
+ * context and global values are copied at the boundary, into dicts without a
+ * prototype.
  *
  * @internal
  */
 import { encodeHex } from 'fino:bytes';
-import { JinjaError, type Position } from 'internal:format/jinja/lex';
-import type { Expr, SetTarget, TemplateNode } from 'internal:format/jinja/parse';
+import { asJinjaError, JinjaError, type Position } from 'internal:format/jinja/lex';
+import {
+  MAX_NESTING,
+  type Expr,
+  type SetTarget,
+  type TemplateNode,
+} from 'internal:format/jinja/parse';
 
 /** Bounds on one render. */
 export interface RenderLimits {
   readonly maxOutput: number;
   readonly maxSteps: number;
+  readonly maxAllocation: number;
 }
 
 const MAX_DEPTH = 64;
+
+/**
+ * Characters and list items a render may still allocate. Rendering is
+ * synchronous, so the active budget lives here for the length of one render;
+ * {@link evaluateTemplate} saves and restores it, so a global that renders
+ * another template re-entrantly gets its own.
+ */
+class Budget {
+  readonly max: number;
+  used = 0;
+  constructor(max: number) {
+    this.max = max;
+  }
+
+  /** Throws unless `size` more units fit, without spending them. */
+  check(size: number, at?: Position): void {
+    if (!(this.used + size <= this.max))
+      fail(`template exceeded its allocation budget of ${this.max} characters and list items`, at);
+  }
+
+  spend(size: number, at?: Position): void {
+    this.check(size, at);
+    this.used += size;
+  }
+}
+
+let budget = new Budget(Infinity);
+
+/** Charges a new string or list against the budget. */
+function charge<T>(value: T, at?: Position): T {
+  if (typeof value === 'string' || Array.isArray(value)) budget.spend(value.length, at);
+  return value;
+}
+
+/** A string built in pieces, checked against the budget as it grows. */
+class Writer {
+  readonly #parts: string[] = [];
+  #size = 0;
+  readonly #at: Position | undefined;
+  constructor(at?: Position) {
+    this.#at = at;
+  }
+
+  push(text: string): void {
+    this.#size += text.length;
+    budget.check(this.#size, this.#at);
+    this.#parts.push(text);
+  }
+
+  toString(): string {
+    return this.#parts.join('');
+  }
+}
+
+/** A dict with no prototype, so a `__proto__` key is an ordinary key. */
+function newDict(): Record<string, unknown> {
+  return Object.create(null) as Record<string, unknown>;
+}
+
+function dictOf(entries: Iterable<readonly [string, unknown]>): Record<string, unknown> {
+  const dict = newDict();
+  for (const [key, value] of entries) dict[key] = value;
+  return dict;
+}
+
+// Strings index by code point, as in Python. Most strings have no surrogate
+// pairs, so code points are UTF-16 units; the last string checked is cached
+// so a loop indexing one string does not rescan it.
+const SURROGATE = /[\uD800-\uDFFF]/;
+let lastScanned = '';
+let lastHasPairs = false;
+
+function hasPairs(value: string): boolean {
+  if (value !== lastScanned) {
+    lastScanned = value;
+    lastHasPairs = SURROGATE.test(value);
+  }
+  return lastHasPairs;
+}
+
+function codePointLength(value: string): number {
+  if (!hasPairs(value)) return value.length;
+  let n = 0;
+  for (const _ of value) n++;
+  return n;
+}
+
+function codePointAt(value: string, index: number): string | undefined {
+  if (!hasPairs(value)) return value[index];
+  let i = 0;
+  for (const ch of value) if (i++ === index) return ch;
+  return undefined;
+}
 
 /** Jinja's undefined value. */
 class Undefined {
@@ -149,13 +254,39 @@ function pyQuote(value: string): string {
 
 /** Python `repr`. */
 function pyRepr(value: unknown): string {
-  if (typeof value === 'string') return pyQuote(value);
-  if (Array.isArray(value)) return `[${value.map(pyRepr).join(', ')}]`;
-  if (isDict(value))
-    return `{${dictEntries(value)
-      .map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`)
-      .join(', ')}}`;
-  return pyStr(value);
+  const out = new Writer();
+  reprInto(value, out, new Set());
+  return out.toString();
+}
+
+function reprInto(value: unknown, out: Writer, open: Set<unknown>): void {
+  const list = Array.isArray(value);
+  if (!list && !isDict(value)) {
+    out.push(typeof value === 'string' ? pyQuote(value) : pyStr(value));
+    return;
+  }
+  // Python prints a container inside itself as `[...]` or `{...}`.
+  if (open.has(value)) {
+    out.push(list ? '[...]' : '{...}');
+    return;
+  }
+  open.add(value);
+  out.push(list ? '[' : '{');
+  let first = true;
+  for (const entry of list ? (value as unknown[]) : dictEntries(value)) {
+    if (!first) out.push(', ');
+    first = false;
+    if (list) {
+      reprInto(entry, out, open);
+    } else {
+      const [k, v] = entry as [unknown, unknown];
+      reprInto(k, out, open);
+      out.push(': ');
+      reprInto(v, out, open);
+    }
+  }
+  out.push(list ? ']' : '}');
+  open.delete(value);
 }
 
 /** Python `str`, which is what `{{ }}` prints. */
@@ -218,13 +349,16 @@ function iterate(value: unknown, at?: Position): unknown[] {
     return [];
   }
   if (Array.isArray(value)) return value;
-  if (typeof value === 'string') return [...value];
+  if (typeof value === 'string') {
+    budget.spend(value.length, at);
+    return [...value];
+  }
   if (isDict(value)) return dictEntries(value).map(([key]) => key);
   return fail(`'${typeName(value)}' object is not iterable`, at);
 }
 
 function length(value: unknown, at?: Position): number {
-  if (typeof value === 'string') return [...value].length;
+  if (typeof value === 'string') return codePointLength(value);
   if (Array.isArray(value)) return value.length;
   if (value instanceof Map) return value.size;
   if (isDict(value)) return Object.keys(value).length;
@@ -248,9 +382,12 @@ function pySlice(
   step: unknown,
   at?: Position,
 ): unknown {
-  const items =
+  // A string without surrogate pairs indexes like an array of its code points.
+  const items: ArrayLike<unknown> =
     typeof value === 'string'
-      ? [...value]
+      ? hasPairs(value)
+        ? (budget.spend(value.length, at), [...value])
+        : value
       : Array.isArray(value)
         ? value
         : fail(`cannot slice ${typeName(value)}`, at);
@@ -279,9 +416,10 @@ function pySlice(
 function pyIndex(value: unknown, key: unknown, at?: Position): unknown {
   if (Array.isArray(value) || typeof value === 'string') {
     if (typeof key !== 'number' || !Number.isInteger(key)) return UNDEFINED;
-    const items = typeof value === 'string' ? [...value] : value;
-    const i = key < 0 ? key + items.length : key;
-    return i >= 0 && i < items.length ? items[i] : UNDEFINED;
+    const n = typeof value === 'string' ? codePointLength(value) : value.length;
+    const i = key < 0 ? key + n : key;
+    if (i < 0 || i >= n) return UNDEFINED;
+    return typeof value === 'string' ? codePointAt(value, i) : value[i];
   }
   if (isDict(value)) return dictGet(value, key);
   if (value instanceof Namespace)
@@ -334,8 +472,19 @@ function pySplit(value: string, sep: unknown, maxsplit: unknown): string[] {
   return [...parts.slice(0, limit), parts.slice(limit).join(separator)];
 }
 
-function replaceCount(value: string, old: string, replacement: string, count: unknown): string {
+function replaceCount(
+  value: string,
+  old: string,
+  replacement: string,
+  count: unknown,
+  at?: Position,
+): string {
   const limit = count === undefined || count === UNDEFINED ? -1 : toInt(count, -1);
+  let found = old === '' ? value.length + 1 : 0;
+  if (old !== '')
+    for (let i = value.indexOf(old); i >= 0; i = value.indexOf(old, i + old.length)) found++;
+  if (limit >= 0) found = Math.min(found, limit);
+  budget.check(value.length + found * Math.max(0, replacement.length - old.length), at);
   if (limit < 0) return value.split(old).join(replacement);
   let out = '';
   let rest = value;
@@ -372,12 +521,14 @@ function toJson(
   ensureAscii: boolean,
   at?: Position,
 ): string {
+  const indentWidth = typeof indent === 'number' ? Math.max(0, Math.trunc(indent)) : 0;
+  budget.check(indentWidth, at);
   const indentText =
     indent === undefined || indent === null || indent === UNDEFINED
       ? null
       : typeof indent === 'number'
-        ? ' '.repeat(Math.max(0, indent))
-        : String(indent);
+        ? ' '.repeat(indentWidth)
+        : pyStr(indent);
   let itemSep = indentText === null ? ', ' : ',';
   let keySep = ': ';
   if (Array.isArray(separators) && separators.length === 2) {
@@ -390,50 +541,81 @@ function toJson(
       ? json.replace(/[\u007f-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
       : json;
   };
+  const out = new Writer(at);
+  // Each newline and its indentation, written piece by piece so a deep
+  // document with a wide indent is checked as it grows.
+  const newline = (depth: number): void => {
+    out.push('\n');
+    for (let i = 0; i < depth; i++) out.push(indentText!);
+  };
   const seen = new Set<unknown>();
-  const dump = (item: unknown, depth: number): string => {
-    if (item === null || item === UNDEFINED || item === undefined) return 'null';
-    if (item === true) return 'true';
-    if (item === false) return 'false';
+  const dump = (item: unknown, depth: number): void => {
+    if (item === null || item === UNDEFINED || item === undefined) return out.push('null');
+    if (item === true) return out.push('true');
+    if (item === false) return out.push('false');
     if (typeof item === 'number')
-      return Number.isFinite(item)
-        ? String(item)
-        : Number.isNaN(item)
-          ? 'NaN'
-          : item > 0
-            ? 'Infinity'
-            : '-Infinity';
-    if (typeof item === 'string') return quote(item);
-    if (item instanceof Namespace) return dump(Object.fromEntries(item.values), depth);
+      return out.push(
+        Number.isFinite(item)
+          ? String(item)
+          : Number.isNaN(item)
+            ? 'NaN'
+            : item > 0
+              ? 'Infinity'
+              : '-Infinity',
+      );
+    if (typeof item === 'string') return out.push(quote(item));
+    if (item instanceof Namespace) {
+      if (seen.has(item)) fail('Circular reference detected', at);
+      seen.add(item);
+      dump(dictOf(item.values), depth);
+      seen.delete(item);
+      return;
+    }
     const isList = Array.isArray(item);
     if (!isList && !isDict(item))
       return fail(`Object of type ${typeName(item)} is not JSON serializable`, at);
     if (seen.has(item)) fail('Circular reference detected', at);
     seen.add(item);
-    let parts: string[];
+    let entries: [unknown, unknown][];
     if (isList) {
-      parts = (item as unknown[]).map((x) => dump(x, depth + 1));
+      entries = (item as unknown[]).map((x) => [undefined, x]);
     } else {
-      let entries = dictEntries(item as Record<string, unknown>);
+      entries = dictEntries(item as Record<string, unknown>);
       if (sortKeys)
         entries = entries.sort(([a], [b]) =>
           String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0,
         );
-      parts = entries.map(
-        ([k, v]) => `${quote(typeof k === 'string' ? k : pyStr(k))}${keySep}${dump(v, depth + 1)}`,
-      );
     }
+    out.push(isList ? '[' : '{');
+    entries.forEach(([k, v], i) => {
+      if (i > 0) out.push(itemSep);
+      if (indentText !== null) newline(depth + 1);
+      if (!isList) {
+        out.push(quote(typeof k === 'string' ? k : pyStr(k)));
+        out.push(keySep);
+      }
+      dump(v, depth + 1);
+    });
+    if (indentText !== null && entries.length > 0) newline(depth);
+    out.push(isList ? ']' : '}');
     seen.delete(item);
-    const [open, close] = isList ? ['[', ']'] : ['{', '}'];
-    if (parts.length === 0) return open + close;
-    if (indentText === null) return open + parts.join(itemSep) + close;
-    const inner = '\n' + indentText.repeat(depth + 1);
-    return open + inner + parts.join(itemSep + inner) + '\n' + indentText.repeat(depth) + close;
   };
-  return dump(value, 0);
+  dump(value, 0);
+  return out.toString();
 }
 
-function htmlEscape(value: string): string {
+const ESCAPE_GROWTH = new Map([
+  ['&', 4],
+  ['<', 3],
+  ['>', 3],
+  ['"', 4],
+  ["'", 4],
+]);
+
+function htmlEscape(value: string, at?: Position): string {
+  let size = value.length;
+  for (const c of value) size += ESCAPE_GROWTH.get(c) ?? 0;
+  budget.check(size, at);
   return value.replace(
     /[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&#34;', "'": '&#39;' })[c]!,
@@ -441,6 +623,15 @@ function htmlEscape(value: string): string {
 }
 
 type Fn = (args: unknown[], kwargs: Record<string, unknown>) => unknown;
+
+/** `sep.join(items)`, checked against the budget before it is built. */
+function joinChecked(items: readonly unknown[], sep: string, at?: Position): string {
+  const parts = items.map((item) => pyStr(item));
+  let size = Math.max(0, parts.length - 1) * sep.length;
+  for (const part of parts) size += part.length;
+  budget.check(size, at);
+  return parts.join(sep);
+}
 
 /** Bound methods on strings, lists, and dicts that templates call. */
 function method(object: unknown, name: string): Callable | null {
@@ -460,23 +651,27 @@ function method(object: unknown, name: string): Callable | null {
       title: () => title(s),
       capitalize: () => capitalize(s),
       replace: ([old, replacement, count]) =>
-        replaceCount(s, String(old), String(replacement), count),
+        replaceCount(s, pyStr(old), pyStr(replacement), count),
       find: ([needle]) => s.indexOf(String(needle)),
       count: ([needle]) =>
         String(needle) === '' ? s.length + 1 : s.split(String(needle)).length - 1,
-      join: ([items]) => iterate(items).map(pyStr).join(s),
+      join: ([items]) => joinChecked(iterate(items), s),
       format: (args) => {
-        let i = 0;
-        return s.replace(/\{\}/g, () => pyStr(args[i++]));
+        const pieces = s.split('{}');
+        return joinChecked(
+          pieces.flatMap((piece, i) => (i === 0 ? [piece] : [pyStr(args[i - 1]), piece])),
+          '',
+        );
       },
     };
-    const fn = methods[name];
-    return fn ? new Callable(name, fn) : null;
+    // Own properties only, so `constructor` or `__proto__` is not a method.
+    return Object.hasOwn(methods, name) ? new Callable(name, methods[name]!) : null;
   }
   if (Array.isArray(object)) {
     const list = object;
     if (name === 'append') {
       return new Callable(name, ([item]) => {
+        budget.spend(1);
         list.push(item);
         return null;
       });
@@ -518,6 +713,7 @@ class Renderer {
   readonly #limits: RenderLimits;
   #steps = 0;
   #depth = 0;
+  #nesting = 0;
   #output = 0;
   readonly #root: Scope;
   readonly #globals: Map<string, unknown>;
@@ -529,17 +725,11 @@ class Renderer {
   ) {
     this.#limits = limits;
     this.#globals = new Map(Object.entries(builtinGlobals()));
-    for (const [name, value] of Object.entries(globals)) {
-      this.#globals.set(
-        name,
-        typeof value === 'function' ? new Callable(name, value as Fn) : value,
-      );
-    }
+    const seen = new Map<object, unknown>();
+    for (const [name, value] of Object.entries(globals))
+      this.#globals.set(name, importValue(value, name, seen));
     this.#root = new Map(
-      Object.entries(context).map(([k, v]) => [
-        k,
-        typeof v === 'function' ? new Callable(k, v as Fn) : v,
-      ]),
+      Object.entries(context).map(([name, value]) => [name, importValue(value, name, seen)]),
     );
   }
 
@@ -554,9 +744,17 @@ class Renderer {
       this.#block(nodes, [this.#root], out);
     } catch (error) {
       if (error === BREAK || error === CONTINUE) fail("'break' or 'continue' outside a loop");
-      throw error;
+      throw asJinjaError(error);
     }
     return out.join('');
+  }
+
+  // Counts one level of block or expression nesting. The caller decrements
+  // on return; a throw ends the render, except break and continue, after
+  // which #for restores the count, so no try/finally is needed on this path.
+  #enter(at?: Position): void {
+    if (++this.#nesting > MAX_NESTING)
+      fail(`template nested deeper than ${MAX_NESTING} levels`, at);
   }
 
   #emit(out: string[], text: string, at?: Position): void {
@@ -593,6 +791,12 @@ class Renderer {
   }
 
   #block(nodes: readonly TemplateNode[], scopes: Scope[], out: string[]): void {
+    this.#enter();
+    this.#blockNodes(nodes, scopes, out);
+    this.#nesting--;
+  }
+
+  #blockNodes(nodes: readonly TemplateNode[], scopes: Scope[], out: string[]): void {
     for (const node of nodes) {
       this.step();
       switch (node.k) {
@@ -655,6 +859,7 @@ class Renderer {
       return;
     }
     const loop = new LoopContext(items);
+    const nesting = this.#nesting;
     for (let i = 0; i < items.length; i++) {
       this.step(node.at);
       loop.index0 = i;
@@ -663,9 +868,9 @@ class Renderer {
       try {
         this.#block(node.body, [...scopes, scope], out);
       } catch (error) {
+        if (error !== BREAK && error !== CONTINUE) throw error;
+        this.#nesting = nesting;
         if (error === BREAK) break;
-        if (error === CONTINUE) continue;
-        throw error;
       }
     }
   }
@@ -700,9 +905,7 @@ class Renderer {
         scope.set('varargs', args.slice(node.params.length));
         scope.set(
           'kwargs',
-          Object.fromEntries(
-            Object.entries(kwargs).filter(([k]) => !node.params.some((p) => p.name === k)),
-          ),
+          dictOf(Object.entries(kwargs).filter(([k]) => !node.params.some((p) => p.name === k))),
         );
         const captured: string[] = [];
         this.#block(node.body, [this.#root, scope], captured);
@@ -717,7 +920,7 @@ class Renderer {
     if (!(callee instanceof Callable)) fail(`'${typeName(callee)}' object is not callable`, at);
     if (++this.#depth > MAX_DEPTH) fail(`calls nested deeper than ${MAX_DEPTH}`, at);
     try {
-      return callee.call(args, kwargs);
+      return charge(callee.call(args, kwargs), at);
     } catch (error) {
       if (error instanceof JinjaError) throw error;
       return fail(`${callee.name}: ${error instanceof Error ? error.message : String(error)}`, at);
@@ -733,18 +936,27 @@ class Renderer {
   ): [unknown[], Record<string, unknown>] {
     return [
       args.map((arg) => this.#eval(arg, scopes)),
-      Object.fromEntries(kwargs.map(([k, v]) => [k, this.#eval(v, scopes)])),
+      dictOf(kwargs.map(([k, v]) => [k, this.#eval(v, scopes)])),
     ];
   }
 
   #applyFilter(filter: Expr, value: unknown, scopes: Scope[]): unknown {
     const f = filter as Extract<Expr, { k: 'filter' }>;
     const [args, kwargs] = this.#arguments(f.args, f.kwargs, scopes);
-    return this.#filter(f.name, value, args, kwargs, scopes, f.at);
+    const result = this.#filter(f.name, value, args, kwargs, scopes, f.at);
+    // A filter that returns its input allocated nothing.
+    return result === value ? result : charge(result, f.at);
   }
 
   #eval(expr: Expr, scopes: Scope[]): unknown {
     this.step();
+    this.#enter('at' in expr ? expr.at : undefined);
+    const value = this.#evalNode(expr, scopes);
+    this.#nesting--;
+    return value;
+  }
+
+  #evalNode(expr: Expr, scopes: Scope[]): unknown {
     switch (expr.k) {
       case 'literal':
         return expr.value;
@@ -755,7 +967,7 @@ class Renderer {
       case 'tuple':
         return expr.items.map((item) => this.#eval(item, scopes));
       case 'dict': {
-        const dict: Record<string, unknown> = {};
+        const dict = newDict();
         for (const [key, value] of expr.pairs)
           dict[pyStr(this.#eval(key, scopes))] = this.#eval(value, scopes);
         return dict;
@@ -769,11 +981,13 @@ class Renderer {
         return value === UNDEFINED && typeof key === 'string' ? attribute(object, key) : value;
       }
       case 'slice':
-        return pySlice(
-          this.#eval(expr.object, scopes),
-          expr.start ? this.#eval(expr.start, scopes) : null,
-          expr.stop ? this.#eval(expr.stop, scopes) : null,
-          expr.step ? this.#eval(expr.step, scopes) : null,
+        return charge(
+          pySlice(
+            this.#eval(expr.object, scopes),
+            expr.start ? this.#eval(expr.start, scopes) : null,
+            expr.stop ? this.#eval(expr.stop, scopes) : null,
+            expr.step ? this.#eval(expr.step, scopes) : null,
+          ),
         );
       case 'call': {
         const callee = this.#eval(expr.callee, scopes);
@@ -838,22 +1052,36 @@ class Renderer {
         return contains(b, a, at);
       case 'not in':
         return !contains(b, a, at);
-      case '~':
-        return pyStr(a) + pyStr(b);
+      case '~': {
+        const left = pyStr(a);
+        const right = pyStr(b);
+        budget.spend(left.length + right.length, at);
+        return left + right;
+      }
       case '+':
         if (numbers) return Number(a) + Number(b);
-        if (typeof a === 'string' && typeof b === 'string') return a + b;
-        if (Array.isArray(a) && Array.isArray(b)) return [...a, ...b];
+        if (
+          (typeof a === 'string' && typeof b === 'string') ||
+          (Array.isArray(a) && Array.isArray(b))
+        ) {
+          budget.spend(a.length + b.length, at);
+          return typeof a === 'string' ? a + b : [...(a as unknown[]), ...(b as unknown[])];
+        }
         break;
       case '-':
         if (numbers) return Number(a) - Number(b);
         break;
       case '*':
         if (numbers) return Number(a) * Number(b);
-        if (typeof a === 'string' && typeof b === 'number')
-          return a.repeat(Math.max(0, Math.trunc(b)));
-        if (Array.isArray(a) && typeof b === 'number')
-          return Array.from({ length: Math.max(0, Math.trunc(b)) }, () => a).flat();
+        if ((typeof a === 'string' || Array.isArray(a)) && typeof b === 'number') {
+          const times = Number.isFinite(b) ? Math.max(0, Math.trunc(b)) : 0;
+          // Checked before allocating: the product may be far beyond memory.
+          budget.spend(a.length * times, at);
+          if (typeof a === 'string') return a.repeat(times);
+          const out: unknown[] = [];
+          for (let i = 0; i < times; i++) for (const item of a) out.push(item);
+          return out;
+        }
         break;
       case '/':
         if (numbers) {
@@ -987,7 +1215,7 @@ class Renderer {
         return str();
       case 'escape':
       case 'e':
-        return htmlEscape(str());
+        return htmlEscape(str(), at);
       case 'trim':
         return stripChars(str(), arg(0, 'chars', undefined), true, true);
       case 'upper':
@@ -1004,20 +1232,27 @@ class Renderer {
           pyStr(arg(0, 'old', '')),
           pyStr(arg(1, 'new', '')),
           arg(2, 'count', undefined),
+          at,
         );
       case 'center': {
         const width = toInt(arg(0, 'width', 80));
         const text = str();
+        budget.check(Math.max(width, text.length), at);
         const total = Math.max(0, width - text.length);
         const left = Math.floor(total / 2) + (total % 2 && width % 2 ? 1 : 0);
         return ' '.repeat(left) + text + ' '.repeat(total - left);
       }
       case 'indent': {
         const width = arg(0, 'width', 4);
-        const pad = typeof width === 'string' ? width : ' '.repeat(toInt(width));
+        const padWidth = typeof width === 'string' ? width.length : Math.max(0, toInt(width));
+        budget.check(padWidth, at);
+        const pad = typeof width === 'string' ? width : ' '.repeat(padWidth);
         const first = truthy(arg(1, 'first', false));
         const blank = truthy(arg(2, 'blank', false));
-        const lines = str().split('\n');
+        const text = str();
+        const lines = text.split('\n');
+        // At most every line gains the pad.
+        budget.check(text.length + lines.length * padWidth, at);
         return lines
           .map((line, i) =>
             (i === 0 && !first) || (!blank && line.trim() === '' && i > 0) ? line : pad + line,
@@ -1030,6 +1265,7 @@ class Renderer {
       case 'count':
         return length(value, at);
       case 'first':
+        if (typeof value === 'string') return codePointAt(value, 0) ?? UNDEFINED;
         return iterate(value, at)[0] ?? UNDEFINED;
       case 'last': {
         const items = iterate(value, at);
@@ -1043,9 +1279,11 @@ class Renderer {
           : [...iterate(value, at)].reverse();
       case 'join': {
         const attr = arg(1, 'attribute', undefined);
-        return iterate(value, at)
-          .map((item) => pyStr(attributeOf(item, attr)))
-          .join(pyStr(arg(0, 'd', '')));
+        return joinChecked(
+          iterate(value, at).map((item) => attributeOf(item, attr)),
+          pyStr(arg(0, 'd', '')),
+          at,
+        );
       }
       case 'default':
       case 'd': {
@@ -1152,7 +1390,10 @@ class Renderer {
         const out: unknown[][] = [];
         for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
         if (args.length > 1 && out.length && out[out.length - 1]!.length < size) {
-          while (out[out.length - 1]!.length < size) out[out.length - 1]!.push(args[1]);
+          const last = out[out.length - 1]!;
+          // The fill is checked before it is built: `size` is arbitrary.
+          budget.spend(size - last.length, at);
+          while (last.length < size) last.push(args[1]);
         }
         return out;
       }
@@ -1192,6 +1433,7 @@ function builtinGlobals(): Record<string, unknown> {
       if (step === 0) throw new Error('range() arg 3 must not be zero');
       const count = Math.max(0, Math.ceil((stop - start) / step));
       if (count > 1_000_000) throw new Error('range() is too large');
+      budget.check(count);
       return Array.from({ length: count }, (_, i) => start + i * step);
     }),
     namespace: new Callable('namespace', (args, kwargs) => {
@@ -1202,7 +1444,7 @@ function builtinGlobals(): Record<string, unknown> {
       return ns;
     }),
     dict: new Callable('dict', (args, kwargs) => {
-      const out: Record<string, unknown> = {};
+      const out = newDict();
       for (const source of args)
         if (isDict(source)) for (const [k, v] of dictEntries(source)) out[String(k)] = v;
       return Object.assign(out, kwargs);
@@ -1213,6 +1455,39 @@ function builtinGlobals(): Record<string, unknown> {
   };
 }
 
+/**
+ * A caller's value as template data: lists and dicts are copied (dicts with
+ * no prototype), so rendering never mutates or reaches through caller
+ * objects, and functions become callables whose results are imported too.
+ * `seen` keeps shared and cyclic references shared and cyclic in the copy.
+ */
+function importValue(value: unknown, name: string, seen: Map<object, unknown>): unknown {
+  if (typeof value === 'function') {
+    const fn = value as Fn;
+    return new Callable(name, (args, kwargs) => importValue(fn(args, kwargs), name, new Map()));
+  }
+  if (value === null || typeof value !== 'object' || value instanceof Callable) return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (const item of value) copy.push(importValue(item, name, seen));
+    return copy;
+  }
+  if (value instanceof Map) {
+    const copy = new Map<unknown, unknown>();
+    seen.set(value, copy);
+    for (const [k, v] of value) copy.set(k, importValue(v, String(k), seen));
+    return copy;
+  }
+  if (!isDict(value)) return value;
+  const source = value as Record<string, unknown>;
+  const copy = newDict();
+  seen.set(value, copy);
+  for (const key of Object.keys(source)) copy[key] = importValue(source[key], key, seen);
+  return copy;
+}
+
 /** Render parsed `nodes` with `context`, `globals`, and `limits`. */
 export function evaluateTemplate(
   nodes: readonly TemplateNode[],
@@ -1220,5 +1495,13 @@ export function evaluateTemplate(
   globals: Record<string, unknown>,
   limits: RenderLimits,
 ): string {
-  return new Renderer(context, globals, limits).render(nodes);
+  const outer = budget;
+  budget = new Budget(limits.maxAllocation);
+  try {
+    return new Renderer(context, globals, limits).render(nodes);
+  } catch (error) {
+    throw asJinjaError(error);
+  } finally {
+    budget = outer;
+  }
 }
