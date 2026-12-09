@@ -488,6 +488,8 @@ fn read_exact(fd: RawFd, buf: &mut [u8]) -> std::io::Result<()> {
 #[derive(Serialize, Deserialize)]
 pub struct SpawnConfig {
     pub entry_path: String,
+    #[serde(default)]
+    pub entry_policy: crate::state::EntryPolicy,
     pub import_rules: Vec<ImportRule>,
     pub root: String,
     pub args: Vec<String>,
@@ -554,6 +556,7 @@ impl Drop for ProcessRealmHandle {
 pub struct SpawnArgs {
     pub process_env: crate::state::ProcessEnv,
     pub entry_path: String,
+    pub entry_policy: crate::state::EntryPolicy,
     pub import_rules: Vec<ImportRule>,
     pub package_map_json: Option<String>,
     pub watch_mode: bool,
@@ -595,6 +598,7 @@ pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String
     // Serialise spawn config.
     let cfg = SpawnConfig {
         entry_path: args.entry_path,
+        entry_policy: args.entry_policy,
         import_rules: args.import_rules,
         root: args.process_env.root.to_string_lossy().into_owned(),
         args: args.process_env.args.clone(),
@@ -810,6 +814,7 @@ pub fn run_process_child(socket_fd: RawFd, config: SpawnConfig) -> Result<(), St
         package_map_json: config.package_map_json,
         import_rules: config.import_rules,
         entry_path: config.entry_path,
+        entry_policy: config.entry_policy,
         channel_rx,
         channel_tx,
         wake_read_fd: wake_read,

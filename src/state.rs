@@ -253,7 +253,7 @@ impl ImportAuthority {
 ///
 /// `mode == Rpc` is the cross-realm Facade path (original behaviour).
 /// `mode == Direct` is the same-realm `SyntheticModule` path (values by identity).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyntheticSpec {
     pub specifier: String,
     /// Scalar exports.
@@ -283,7 +283,7 @@ pub struct SyntheticSpec {
 /// What to do when a module import matches a rule.
 ///
 /// Serialised as a JSON object with a `"type"` discriminator field.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ImportDirective {
     /// Use whatever the parent realm says for this specifier.
@@ -305,7 +305,7 @@ pub enum ImportDirective {
 ///
 /// Rules are evaluated in declaration order; the **last matching rule wins**.
 /// `from` restricts the rule to imports originating from a specific module.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImportRule {
     /// Pattern matching the importing module's specifier. Absent = all modules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +313,35 @@ pub struct ImportRule {
     /// Pattern matching the specifier being imported.
     pub pattern: ImportPattern,
     pub directive: ImportDirective,
+}
+
+/// How a Realm's bootstrap may import its entry.
+///
+/// The bootstrap imports the entry with builtin authority, so the entry is
+/// resolved as its creator would see it rather than under the child's own
+/// (possibly deny-all) rules: the child's definitions of the entry name
+/// (`source`, Facade, remap) apply, then only the `inherited_rules` copied
+/// from the creating Realm decide, with the creator's module as importer.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntryPolicy {
+    /// Created by the runtime or from a builtin-minted entry token: the entry
+    /// is imported with builtin authority.
+    #[serde(default)]
+    pub trusted: bool,
+    /// Number of leading `import_rules` inherited from the creating Realm.
+    #[serde(default)]
+    pub inherited_rules: usize,
+    /// Identity of the module that created this Realm, as an import `from`.
+    #[serde(default)]
+    pub importer: Option<String>,
+}
+
+/// A single-use grant, minted by a builtin, to start a Realm from `entry` with
+/// child rules that begin with exactly `rules`.
+#[derive(Clone, Debug)]
+pub struct EntryToken {
+    pub entry: String,
+    pub rules: Vec<ImportRule>,
 }
 
 /// Evaluate the import rule list and return the directive for `(from, spec)`.
@@ -477,6 +506,10 @@ pub struct FinoState {
     /// evaluating `internal/bootstrap.mjs` in the child context. The child's bootstrap
     /// reads this via `internal:realm-bridge.getEntryPath()`.
     pub entry_path: Option<String>,
+    /// How the bootstrap imports `entry_path`; see [`EntryPolicy`].
+    pub entry_policy: EntryPolicy,
+    /// Unspent entry tokens minted in this Realm, keyed by random id.
+    pub entry_tokens: HashMap<String, EntryToken>,
 
     /// Termination flag for child Realms. The parent sets this to `true` via
     /// `terminateChild()` from `internal:realm-native`. The child's `isDone`
@@ -592,6 +625,11 @@ impl FinoState {
             cpu_profiler: None,
             process_profile: None,
             entry_path: None,
+            entry_policy: EntryPolicy {
+                trusted: true,
+                ..EntryPolicy::default()
+            },
+            entry_tokens: HashMap::new(),
             terminated: false,
             reload_requested: false,
             watch_mode: false,
@@ -661,6 +699,8 @@ impl FinoState {
             cpu_profiler: None,
             process_profile: None,
             entry_path,
+            entry_policy: EntryPolicy::default(),
+            entry_tokens: HashMap::new(),
             terminated: false,
             reload_requested: false,
             watch_mode,

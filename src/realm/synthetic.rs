@@ -46,15 +46,29 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s))
 }
 
+/// Emit one export whose value is `value`. Names are arbitrary strings, so
+/// each is bound to a generated local and exported under a quoted name;
+/// `"default"` becomes the default export.
+fn push_export(lines: &mut Vec<String>, index: usize, name: &str, value: String) {
+    lines.push(format!(
+        "const __e{index} = {value};\nexport {{ __e{index} as {} }};",
+        json_str(name)
+    ));
+}
+
 fn create_direct_source(spec: &SyntheticSpec) -> String {
     let spec_json = json_str(&spec.specifier);
     let mut lines = vec![
         "import { __direct } from 'internal:synthetic-direct';".to_string(),
         format!("const __s = {spec_json};"),
     ];
-    for name in &spec.exports {
-        let name_json = json_str(name);
-        lines.push(format!("export const {name} = __direct(__s, {name_json});"));
+    for (index, name) in spec.exports.iter().enumerate() {
+        push_export(
+            &mut lines,
+            index,
+            name,
+            format!("__direct(__s, {})", json_str(name)),
+        );
     }
     lines.join("\n")
 }
@@ -81,23 +95,18 @@ fn create_rpc_source(spec: &SyntheticSpec) -> String {
     };
 
     let mut lines = vec![import_line.to_string(), format!("const __s = {spec_json};")];
-    for name in &spec.exports {
-        let name_json = json_str(name);
-        lines.push(format!(
-            "export const {name} = (...args) => __rpc(__s, {name_json}, args);"
-        ));
-    }
-    for name in &spec.streams {
-        let name_json = json_str(name);
-        lines.push(format!(
-            "export const {name} = (...args) => __rpcStream(__s, {name_json}, args);"
-        ));
-    }
-    for name in &spec.sinks {
-        let name_json = json_str(name);
-        lines.push(format!(
-            "export const {name} = (...args) => __rpcSink(__s, {name_json}, args);"
-        ));
+    let kinds = [
+        ("__rpc", &spec.exports),
+        ("__rpcStream", &spec.streams),
+        ("__rpcSink", &spec.sinks),
+    ];
+    let mut index = 0;
+    for (call, names) in kinds {
+        for name in names {
+            let value = format!("(...args) => {call}(__s, {}, args)", json_str(name));
+            push_export(&mut lines, index, name, value);
+            index += 1;
+        }
     }
     lines.join("\n")
 }
@@ -106,10 +115,28 @@ fn create_rpc_source(spec: &SyntheticSpec) -> String {
 // Install / uninstall (Direct mode only — called by internal:synthetic-install)
 // ---------------------------------------------------------------------------
 
+/// Whether `specifier` begins with a URI scheme such as `fino:` or `app:`.
+fn has_scheme(specifier: &str) -> bool {
+    let Some((scheme, _)) = specifier.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+/// Install a same-Realm synthetic module. Scheme-prefixed names are refused so
+/// an installed module can never stand in for a builtin or a remote resource.
 pub fn install_synthetic_module(
     scope: &mut v8::PinScope,
     spec: &SyntheticSpec,
 ) -> Result<(), String> {
+    if spec.specifier.is_empty() || has_scheme(&spec.specifier) {
+        return Err(format!(
+            "SyntheticModule specifier '{}' must not use a URI scheme",
+            spec.specifier
+        ));
+    }
     let state_rc = get_state(scope);
 
     if state_rc
@@ -157,19 +184,21 @@ pub fn install_synthetic_module(
     Ok(())
 }
 
+/// Remove a module `install_synthetic_module` installed, and nothing else.
 pub fn uninstall_synthetic_module(scope: &mut v8::PinScope, specifier: &str) -> Result<(), String> {
     let state_rc = get_state(scope);
-    let mut st = state_rc.borrow_mut();
-
-    if st.builtin_cache.remove(specifier).is_none() {
+    let is_installed = |rule: &ImportRule| matches!(&rule.directive, ImportDirective::Installed { specifier: s } if s == specifier);
+    if !state_rc.borrow().import_rules.iter().any(is_installed) {
         return Err(format!("SyntheticModule not installed: {specifier}"));
     }
-
-    st.builtin_specifiers.retain(|_, v| v.as_str() != specifier);
-    st.import_rules.retain(|rule| {
-        !matches!(&rule.directive, ImportDirective::Installed { specifier: s } if s == specifier)
-    });
-
+    let removed = state_rc.borrow_mut().builtin_cache.remove(specifier);
+    let script_id = removed.and_then(|global| v8::Local::new(scope, &global).script_id());
+    let mut st = state_rc.borrow_mut();
+    if let Some(id) = script_id {
+        st.builtin_specifiers.remove(&id);
+        st.module_authority.remove(&id);
+    }
+    st.import_rules.retain(|rule| !is_installed(rule));
     Ok(())
 }
 
@@ -222,12 +251,13 @@ fn js_install(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv
 
     let mut exports = Vec::with_capacity(exports_arr.length() as usize);
     for i in 0..exports_arr.length() {
-        let item = exports_arr
-            .get_index(scope, i)
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        if let Some(s) = item.to_string(scope) {
-            exports.push(s.to_rust_string_lossy(scope));
-        }
+        let Some(item) = exports_arr.get_index(scope, i) else {
+            return;
+        };
+        let Some(name) = item.to_string(scope) else {
+            return;
+        };
+        exports.push(name.to_rust_string_lossy(scope));
     }
 
     let spec = SyntheticSpec {
@@ -307,7 +337,7 @@ mod tests {
         assert!(src.contains("import { call as __rpc } from 'internal:parent-rpc';"));
         assert!(!src.contains("callStream"));
         assert!(src.contains(r#"const __s = "fino:empty";"#));
-        assert!(!src.contains("export const"));
+        assert!(!src.contains("export"));
     }
 
     #[test]
@@ -323,9 +353,8 @@ mod tests {
     fn rpc_single_export_generates_forwarding_function() {
         let spec = rpc_spec("fino:file", &["readFile"], &[], &[]);
         let src = create_module_source(&spec);
-        assert!(
-            src.contains(r#"export const readFile = (...args) => __rpc(__s, "readFile", args);"#)
-        );
+        assert!(src.contains(r#"const __e0 = (...args) => __rpc(__s, "readFile", args);"#));
+        assert!(src.contains(r#"export { __e0 as "readFile" };"#));
         assert!(!src.contains("callStream"));
     }
 
@@ -334,10 +363,9 @@ mod tests {
         let spec = rpc_spec("fino:file", &["stat"], &["read"], &[]);
         let src = create_module_source(&spec);
         assert!(src.contains("callStream as __rpcStream"));
-        assert!(src.contains(r#"export const stat = (...args) => __rpc(__s, "stat", args);"#));
-        assert!(
-            src.contains(r#"export const read = (...args) => __rpcStream(__s, "read", args);"#)
-        );
+        assert!(src.contains(r#"const __e0 = (...args) => __rpc(__s, "stat", args);"#));
+        assert!(src.contains(r#"const __e1 = (...args) => __rpcStream(__s, "read", args);"#));
+        assert!(src.contains(r#"export { __e1 as "read" };"#));
     }
 
     #[test]
@@ -346,9 +374,8 @@ mod tests {
         let src = create_module_source(&spec);
         assert!(src.contains("callSink as __rpcSink"));
         assert!(!src.contains("callStream"));
-        assert!(
-            src.contains(r#"export const write = (...args) => __rpcSink(__s, "write", args);"#)
-        );
+        assert!(src.contains(r#"const __e1 = (...args) => __rpcSink(__s, "write", args);"#));
+        assert!(src.contains(r#"export { __e1 as "write" };"#));
     }
 
     #[test]
@@ -372,9 +399,36 @@ mod tests {
         let src = create_module_source(&spec);
         assert!(src.contains("import { __direct } from 'internal:synthetic-direct';"));
         assert!(src.contains(r#"const __s = "appConfig";"#));
-        assert!(src.contains(r#"export const API_KEY = __direct(__s, "API_KEY");"#));
-        assert!(src.contains(r#"export const PORT = __direct(__s, "PORT");"#));
+        assert!(src.contains(r#"const __e0 = __direct(__s, "API_KEY");"#));
+        assert!(src.contains(r#"export { __e1 as "PORT" };"#));
         assert!(!src.contains("__rpc"));
+    }
+
+    #[test]
+    fn export_names_cannot_inject_source() {
+        let name = "x = 1; import 'internal:io/platform'; export const y";
+        for spec in [direct_spec("m", &[name]), rpc_spec("m", &[name], &[], &[])] {
+            let src = create_module_source(&spec);
+            // The name survives only as a quoted string literal.
+            assert!(!src.replace(&json_str(name), "").contains("internal:io"));
+            assert!(src.contains(&format!("export {{ __e0 as {} }};", json_str(name))));
+        }
+    }
+
+    #[test]
+    fn default_export_name_is_quoted() {
+        let src = create_module_source(&direct_spec("m", &["default"]));
+        assert!(src.contains(r#"export { __e0 as "default" };"#));
+    }
+
+    #[test]
+    fn scheme_detection_matches_uri_schemes() {
+        for spec in ["fino:x", "internal:x", "app:x", "a+b.c-d:x", "https://x"] {
+            assert!(has_scheme(spec), "{spec}");
+        }
+        for spec in ["plain", "./rel:x", "/abs:x", "1a:x", ":x", "a b:x"] {
+            assert!(!has_scheme(spec), "{spec}");
+        }
     }
 
     #[test]

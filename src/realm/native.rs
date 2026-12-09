@@ -30,8 +30,9 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "getProcessSocketFd",
         "getProcessCompletionFd",
         "killProcessContext",
-        // Import policy
-        "resolveImportDirective",
+        // Child Realm authorization
+        "mintEntryToken",
+        "importAsUser",
     ]
     .iter()
     .map(|n| v8::String::new(scope, n).unwrap())
@@ -86,80 +87,64 @@ fn eval_steps<'a>(
         get_process_completion_fd
     );
     crate::set_fn!(scope, module, "killProcessContext", kill_process_context);
-    crate::set_fn!(
-        scope,
-        module,
-        "resolveImportDirective",
-        resolve_import_directive
-    );
+    crate::set_fn!(scope, module, "mintEntryToken", mint_entry_token);
+    crate::set_fn!(scope, module, "importAsUser", import_as_user);
 
     Some(v8::undefined(scope).into())
 }
 
 // ---------------------------------------------------------------------------
-// Import policy query
+// Child Realm authorization: rules, entry tokens, and the entry importer
 // ---------------------------------------------------------------------------
 
-/// `resolveImportDirective(spec, childRules)` reports how `spec` resolves for
-/// an anonymous user importer under this Realm's rules merged with
-/// `childRules` (validated exactly as a child Realm's overrides are).
-///
-/// Returns `{ type, target? }`, where `type` is `none`, `inherit`, `block`,
-/// `remap`, `source`, `facade`, or `installed`. Callers decide policy.
-fn resolve_import_directive(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    use crate::state::ImportDirective;
-
-    let spec = args
-        .get(0)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let rules = match parse_and_merge_rules(scope, args.get(1)) {
-        Ok(rules) => rules,
-        Err(message) => {
-            let msg = v8::String::new(scope, &message).unwrap();
-            let exception = v8::Exception::error(scope, msg);
-            scope.throw_exception(exception);
-            return;
-        }
-    };
-    let (kind, target) = match resolve_directive(&rules, None, &spec) {
-        None => ("none", None),
-        Some(ImportDirective::Inherit) => ("inherit", None),
-        Some(ImportDirective::Block) => ("block", None),
-        Some(ImportDirective::Remap { target }) => ("remap", Some(target.clone())),
-        Some(ImportDirective::Source { .. }) => ("source", None),
-        Some(ImportDirective::Facade(..)) => ("facade", None),
-        Some(ImportDirective::Installed { .. }) => ("installed", None),
-    };
-    let result = v8::Object::new(scope);
-    let type_key = v8::String::new(scope, "type").unwrap();
-    let type_value = v8::String::new(scope, kind).unwrap();
-    result.set(scope, type_key.into(), type_value.into());
-    if let Some(target) = target {
-        let target_key = v8::String::new(scope, "target").unwrap();
-        let target_value = v8::String::new(scope, &target).unwrap();
-        result.set(scope, target_key.into(), target_value.into());
-    }
-    rv.set(result.into());
+/// A failure while reading child rules: either a JavaScript exception is
+/// already pending on the scope, or a message the caller should throw.
+pub(crate) enum ChildRulesError {
+    Thrown,
+    Message(String),
 }
 
-// ---------------------------------------------------------------------------
-// Shared helper: parse and merge import rules from JSON
-// ---------------------------------------------------------------------------
-
-/// Returns true if `child_pattern` could match `spec`.
-fn child_covers(child_pattern: &crate::state::ImportPattern, spec: &str) -> bool {
-    use crate::state::ImportPattern;
-    match child_pattern {
-        ImportPattern::CatchAll => true,
-        ImportPattern::Prefix(p) => spec.starts_with(p.as_str()),
-        ImportPattern::Exact(e) => e == spec,
+impl From<String> for ChildRulesError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
     }
+}
+
+impl ChildRulesError {
+    /// Throw `prefix: message` unless an exception is already pending.
+    pub(crate) fn throw(self, scope: &mut v8::PinScope, prefix: &str) {
+        if let Self::Message(message) = self {
+            crate::v8util::throw_error(scope, &format!("{prefix}: {message}"));
+        }
+    }
+}
+
+/// Read a child rule array (or the legacy JSON string form) exactly once.
+///
+/// Rule objects cross the native call directly; serde converts them into the
+/// Rust representation that is then checked and used, so no later read of a
+/// JavaScript getter or `toJSON` can change what was authorized.
+fn parse_child_rules(
+    scope: &mut v8::PinScope,
+    rules_arg: v8::Local<v8::Value>,
+) -> Result<Vec<ImportRule>, ChildRulesError> {
+    if rules_arg.is_null_or_undefined() {
+        return Ok(Vec::new());
+    }
+    let json = if rules_arg.is_string() {
+        rules_arg.to_string(scope)
+    } else {
+        v8::json::stringify(scope, rules_arg)
+    };
+    let Some(json) = json else {
+        return Err(ChildRulesError::Thrown);
+    };
+    let json = json.to_rust_string_lossy(scope);
+    if json.is_empty() || json == "null" {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&json)
+        .map_err(|e| ChildRulesError::Message(format!("invalid import rules JSON: {e}")))
 }
 
 /// Intersection of the import map's exact, prefix and catch-all patterns.
@@ -176,6 +161,16 @@ fn intersect_pattern(
         (Prefix(a), Prefix(b)) if a.starts_with(b) => Some(Prefix(a.clone())),
         (Prefix(a), Prefix(b)) if b.starts_with(a) => Some(Prefix(b.clone())),
         _ => None,
+    }
+}
+
+/// One specifier inside `pattern`, used to probe the parent's effective policy.
+fn representative(pattern: &crate::state::ImportPattern) -> &str {
+    use crate::state::ImportPattern::*;
+    match pattern {
+        Exact(value) => value,
+        Prefix(prefix) => prefix,
+        CatchAll => "x:__narrowing_probe__",
     }
 }
 
@@ -213,36 +208,117 @@ fn append_inherited(merged: &mut Vec<ImportRule>, parent: &[ImportRule], child: 
     }
 }
 
+/// Specifiers whose modules builtins import. Defining or redirecting one would
+/// hand builtin code a module authored by the rule's writer.
+fn names_builtin_or_file(spec: &str) -> bool {
+    spec.starts_with("fino:")
+        || spec.starts_with("internal:")
+        || spec.starts_with("internal/")
+        || spec.starts_with("file:")
+        || spec.starts_with('/')
+}
+
+/// Whether `pattern` can match an `internal:*` specifier.
+fn covers_internal(pattern: &crate::state::ImportPattern) -> bool {
+    use crate::state::ImportPattern::*;
+    match pattern {
+        Exact(value) => value.starts_with("internal:"),
+        Prefix(prefix) => {
+            prefix.starts_with("internal:") || "internal:".starts_with(prefix.as_str())
+        }
+        CatchAll => true,
+    }
+}
+
+/// Whether a `from` pattern can select a builtin importer (`fino:*`,
+/// `internal:*`, or the child bootstrap), as opposed to user modules.
+fn from_selects_builtins(pattern: &crate::state::ImportPattern) -> bool {
+    use crate::state::ImportPattern::*;
+    match pattern {
+        Exact(value) => {
+            names_builtin_or_file(value) && !value.starts_with("file:") && !value.starts_with('/')
+        }
+        Prefix(prefix) => ["fino:", "internal:", "internal/"]
+            .iter()
+            .any(|ns| prefix.starts_with(ns) || ns.starts_with(prefix.as_str())),
+        // An unscoped rule; equivalent to omitting `from`.
+        CatchAll => false,
+    }
+}
+
+/// Rules only a builtin may author, through an entry token: they redirect or
+/// replace private modules, or target builtin importers specifically.
+fn check_unprivileged(rule: &ImportRule) -> Result<(), String> {
+    use crate::state::ImportDirective;
+    if matches!(
+        rule.directive,
+        ImportDirective::Block | ImportDirective::Inherit
+    ) {
+        return Ok(());
+    }
+    if rule.from.as_ref().is_some_and(from_selects_builtins) {
+        return Err(format!(
+            "child import rule scoped from builtin importer {:?} requires builtin authority",
+            rule.from
+        ));
+    }
+    if covers_internal(&rule.pattern) {
+        return Err(format!(
+            "child import rule ({:?}) replaces private builtins and requires builtin authority",
+            rule.pattern
+        ));
+    }
+    match &rule.directive {
+        ImportDirective::Remap { target } if target.starts_with("internal:") => Err(format!(
+            "child Remap to private builtin '{target}' requires builtin authority"
+        )),
+        ImportDirective::Facade(spec) if spec.specifier.starts_with("internal:") => Err(format!(
+            "Facade specifier '{}' names a private builtin",
+            spec.specifier
+        )),
+        ImportDirective::Installed { .. } => {
+            Err("installed-module rules are created only by SyntheticModule".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Capability-narrowing check for a single child rule.
 ///
-/// For every parent `Block` rule, derive a representative specifier and test
-/// whether the child's pattern would cover it. If the parent's last-match-wins
-/// resolution is still `Block` for that specifier, the child is attempting to
-/// escalate — return an error.
-///
-/// Covers all three pattern shapes (Exact, Prefix, CatchAll) in the child.
+/// For every parent `Block` rule, probe a specifier in the intersection of its
+/// pattern and the child's. If the parent's last-match-wins resolution there is
+/// still `Block`, the child is attempting to escalate. A `source` or Facade
+/// rule defining one exact name outside the builtin and file namespaces is
+/// exempt: its module is authored by the child and runs with the child's
+/// authority, so it re-grants nothing the parent denied.
 fn narrowing_check(
     parent_rules: &[crate::state::ImportRule],
     child_rule: &crate::state::ImportRule,
 ) -> Result<(), String> {
-    use crate::state::ImportDirective;
+    use crate::state::{ImportDirective, ImportPattern};
 
-    // Check 1: pattern-based escalation (child pattern overlaps a blocked specifier).
-    for parent_rule in parent_rules {
-        if !matches!(parent_rule.directive, ImportDirective::Block) {
-            continue;
-        }
-        // Choose a representative specifier for this blocked parent pattern.
-        let repr: &str = match &parent_rule.pattern {
-            crate::state::ImportPattern::Exact(s) => s.as_str(),
-            crate::state::ImportPattern::Prefix(p) => p.as_str(),
-            // CatchAll blocks everything; any literal works as representative.
-            crate::state::ImportPattern::CatchAll => "internal:__cap_check__",
-        };
-        if child_covers(&child_rule.pattern, repr) {
-            // Confirm the parent's effective (last-match-wins) resolution is Block.
-            let parent_dir = resolve_directive(parent_rules, None, repr);
-            if matches!(parent_dir, Some(ImportDirective::Block)) {
+    let defines_private_name = matches!(
+        child_rule.directive,
+        ImportDirective::Source { .. } | ImportDirective::Facade(..)
+    ) && matches!(&child_rule.pattern, ImportPattern::Exact(name) if !names_builtin_or_file(name));
+
+    if !defines_private_name {
+        for parent_rule in parent_rules {
+            if !matches!(parent_rule.directive, ImportDirective::Block) {
+                continue;
+            }
+            let Some(overlap) = intersect_pattern(&parent_rule.pattern, &child_rule.pattern) else {
+                continue;
+            };
+            let repr = representative(&overlap);
+            let from = match &parent_rule.from {
+                Some(ImportPattern::Exact(from)) => Some(from.as_str()),
+                _ => None,
+            };
+            if matches!(
+                resolve_directive(parent_rules, from, repr),
+                Some(ImportDirective::Block)
+            ) {
                 return Err(format!(
                     "child import rule ({:?}) escalates past parent block on '{repr}'",
                     child_rule.pattern
@@ -251,13 +327,8 @@ fn narrowing_check(
         }
     }
 
-    // Check 2: Remap target escalation — the target of a Remap must not itself
-    // resolve to a parent-blocked specifier.
-    // Guest builtins hold no host authority and are themselves blocked from user
-    // importers, so a Realm may point its builtins at them (e.g. fail-closed I/O).
-    if let ImportDirective::Remap { target } = &child_rule.directive
-        && !target.starts_with(crate::loader::GUEST_BUILTIN_PREFIX)
-    {
+    // A Remap target must not itself resolve to a parent-blocked specifier.
+    if let ImportDirective::Remap { target } = &child_rule.directive {
         let target_dir = resolve_directive(parent_rules, None, target);
         if matches!(target_dir, Some(ImportDirective::Block)) {
             return Err(format!(
@@ -267,6 +338,179 @@ fn narrowing_check(
     }
 
     Ok(())
+}
+
+/// Merge child rules after the parent's so last-match-wins lets the child
+/// override any pattern it names. `Inherit` selects the parent's effective
+/// policy within its scope. The first `privileged` rules were authorized by a
+/// builtin's entry token and skip validation; every later rule must narrow the
+/// parent and may not touch private builtins.
+pub(crate) fn merge_child_rules(
+    parent_rules: &[ImportRule],
+    child_rules: Vec<ImportRule>,
+    privileged: usize,
+) -> Result<Vec<ImportRule>, String> {
+    use crate::state::ImportDirective;
+
+    let mut merged = parent_rules.to_vec();
+    for (index, rule) in child_rules.into_iter().enumerate() {
+        if matches!(rule.directive, ImportDirective::Inherit) {
+            append_inherited(&mut merged, parent_rules, &rule);
+            continue;
+        }
+        if index >= privileged {
+            check_unprivileged(&rule)?;
+            if !matches!(rule.directive, ImportDirective::Block) {
+                narrowing_check(parent_rules, &rule)?;
+            }
+        }
+        merged.push(rule);
+    }
+    Ok(merged)
+}
+
+/// Identity of the innermost non-builtin module on the JavaScript stack: the
+/// code that asked a builtin to create a Realm. Builtin frames are skipped by
+/// their recorded authority, which user code cannot change.
+fn creator_identity(scope: &mut v8::PinScope) -> Result<Option<String>, String> {
+    const FRAME_LIMIT: usize = 512;
+    let Some(trace) = v8::StackTrace::current_stack_trace(scope, FRAME_LIMIT) else {
+        return Ok(None);
+    };
+    let count = trace.get_frame_count();
+    let state_rc = get_state(scope);
+    for index in 0..count {
+        let Some(frame) = trace.get_frame(scope, index) else {
+            continue;
+        };
+        let Ok(id) = i32::try_from(frame.get_script_id()) else {
+            continue;
+        };
+        let st = state_rc.borrow();
+        if st.module_authority.get(&id) == Some(&crate::state::ImportAuthority::Builtin) {
+            continue;
+        }
+        return Ok(crate::loader::module_identity(&st, id));
+    }
+    if count >= FRAME_LIMIT {
+        return Err("cannot identify the Realm's creator: the stack is too deep".to_string());
+    }
+    Ok(None)
+}
+
+/// Authorize a child Realm's entry and rules, returning the merged rules and
+/// the policy its bootstrap uses to import the entry.
+///
+/// Without a token the child's rules are fully validated and the entry is
+/// imported as the creating module would import it. A token minted by a
+/// builtin (`mintEntryToken`) is spent here: the entry must match and the
+/// child rules must begin with exactly the rules it authorized.
+pub(crate) fn authorize_child(
+    scope: &mut v8::PinScope,
+    entry: &str,
+    rules_arg: v8::Local<v8::Value>,
+    token_arg: v8::Local<v8::Value>,
+) -> Result<(Vec<ImportRule>, crate::state::EntryPolicy), ChildRulesError> {
+    let child_rules = parse_child_rules(scope, rules_arg)?;
+    let token = if token_arg.is_null_or_undefined() {
+        None
+    } else {
+        let Some(id) = token_arg.to_string(scope) else {
+            return Err(ChildRulesError::Thrown);
+        };
+        Some(id.to_rust_string_lossy(scope))
+    };
+    let state_rc = get_state(scope);
+    let parent_rules = state_rc.borrow().import_rules.clone();
+    let privileged = match token {
+        None => None,
+        Some(id) => {
+            let grant = state_rc
+                .borrow_mut()
+                .entry_tokens
+                .remove(&id)
+                .ok_or_else(|| "unknown or spent entry token".to_string())?;
+            if grant.entry != entry {
+                return Err("entry token was minted for a different entry"
+                    .to_string()
+                    .into());
+            }
+            if child_rules.len() < grant.rules.len()
+                || child_rules[..grant.rules.len()] != grant.rules[..]
+            {
+                return Err("entry token was minted for different import rules"
+                    .to_string()
+                    .into());
+            }
+            Some(grant.rules.len())
+        }
+    };
+    let merged = merge_child_rules(&parent_rules, child_rules, privileged.unwrap_or(0))?;
+    let policy = crate::state::EntryPolicy {
+        trusted: privileged.is_some(),
+        inherited_rules: parent_rules.len(),
+        importer: if privileged.is_some() {
+            None
+        } else {
+            creator_identity(scope)?
+        },
+    };
+    Ok((merged, policy))
+}
+
+/// `mintEntryToken(entry, rules)` — grant one Realm creation from `entry` whose
+/// child rules begin with exactly `rules`, both checked by the loader rather
+/// than by the caller. Only builtins can import this module; the returned id is
+/// random, single-use, and valid only in this Realm.
+fn mint_entry_token(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(entry) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let entry = entry.to_rust_string_lossy(scope);
+    let rules = match parse_child_rules(scope, args.get(1)) {
+        Ok(rules) => rules,
+        Err(error) => {
+            error.throw(scope, "mintEntryToken");
+            return;
+        }
+    };
+    let mut bytes = [0u8; 16];
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        crate::v8util::throw_error(scope, "mintEntryToken: no entropy available");
+        return;
+    }
+    let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    get_state(scope)
+        .borrow_mut()
+        .entry_tokens
+        .insert(id.clone(), crate::state::EntryToken { entry, rules });
+    let Some(value) = v8::String::new(scope, &id) else {
+        return;
+    };
+    rv.set(value.into());
+}
+
+/// `importAsUser(specifier)` — dynamically import a caller-named module with
+/// user authority and no referrer, so the builtin performing the import lends
+/// it none of its own authority.
+fn import_as_user(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(spec) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let spec = spec.to_rust_string_lossy(scope);
+    if let Some(promise) =
+        crate::loader::import_with_authority(scope, &spec, crate::state::ImportAuthority::User)
+    {
+        rv.set(promise.into());
+    }
 }
 
 /// Resolve the package map JSON for a child realm.
@@ -284,67 +528,6 @@ pub(crate) fn resolve_child_package_map(
     } else {
         get_state(scope).borrow().package_map_json.clone()
     }
-}
-
-/// Parse a child rule array (or the legacy JSON string form) and merge it with
-/// the parent's import rules.
-///
-/// The child's rules are appended after the parent's so that last-match-wins
-/// semantics mean the child overrides the parent for any pattern it specifies.
-///
-/// `Inherit` selects the parent's effective policy within the child rule's scope.
-///
-/// At merge time, child rules are validated for capability narrowing: a child
-/// rule that would grant access to a specifier the parent has blocked is rejected.
-pub(crate) fn parse_and_merge_rules(
-    scope: &mut v8::PinScope,
-    rules_arg: v8::Local<v8::Value>,
-) -> Result<Vec<ImportRule>, String> {
-    use crate::state::ImportDirective;
-
-    // Get the parent's rules.
-    let parent_rules = get_state(scope).borrow().import_rules.clone();
-
-    // Rule objects cross the synthetic-module call directly. JSON is only the
-    // local serde conversion into Rust's existing ImportRule representation;
-    // no JSON string is carried between isolates or threads.
-    let json_str = if rules_arg.is_string() {
-        rules_arg
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default()
-    } else {
-        v8::json::stringify(scope, rules_arg)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default()
-    };
-
-    if json_str.is_empty() || json_str == "null" || json_str == "[]" {
-        return Ok(parent_rules);
-    }
-
-    let child_specific: Vec<ImportRule> =
-        serde_json::from_str(&json_str).map_err(|e| format!("invalid import rules JSON: {e}"))?;
-
-    let mut merged = parent_rules.clone();
-    for rule in child_specific {
-        if matches!(rule.directive, ImportDirective::Inherit) {
-            append_inherited(&mut merged, &parent_rules, &rule);
-            continue;
-        }
-        // Capability narrowing: reject non-Block, non-Inherit rules that would
-        // grant access to a specifier the parent has blocked.
-        // Inherit is exempted: it defers to the parent's rule and cannot escalate.
-        if !matches!(
-            rule.directive,
-            ImportDirective::Block | ImportDirective::Inherit
-        ) {
-            narrowing_check(&parent_rules, &rule)?;
-        }
-        merged.push(rule);
-    }
-
-    Ok(merged)
 }
 
 // ---------------------------------------------------------------------------
@@ -390,27 +573,25 @@ fn create_sandbox_context(
         if !root.is_empty() {
             process_env.root = std::path::PathBuf::from(root);
         }
-        let entry_path = args
-            .get(1)
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let import_rules = match parse_and_merge_rules(scope, args.get(2)) {
-            Ok(rules) => rules,
-            Err(error) => {
-                let msg =
-                    v8::String::new(scope, &format!("createSandboxContext: {error}")).unwrap();
-                let exception = v8::Exception::error(scope, msg);
-                scope.throw_exception(exception);
-                return;
-            }
+        let Some(entry_path) = args.get(1).to_string(scope) else {
+            return;
         };
+        let entry_path = entry_path.to_rust_string_lossy(scope);
+        let (import_rules, entry_policy) =
+            match authorize_child(scope, &entry_path, args.get(2), args.get(5)) {
+                Ok(authorized) => authorized,
+                Err(error) => {
+                    error.throw(scope, "createSandboxContext");
+                    return;
+                }
+            };
         let package_map_json = resolve_child_package_map(scope, &process_env.root);
         let realm_data = optional_string_arg(scope, args.get(3));
         let realm_bootstrap_data = optional_string_arg(scope, args.get(4));
         let handle = match thread::spawn_sandbox_realm(thread::SpawnConfig {
             process_env,
             entry_path,
+            entry_policy,
             import_rules,
             package_map_json,
             realm_data,
@@ -598,20 +779,19 @@ fn create_process_context(
         process_env.root = std::path::PathBuf::from(root_s);
     }
 
-    let entry_path = entry_arg
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-
-    let import_rules = match parse_and_merge_rules(scope, rules_arg) {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = v8::String::new(scope, &format!("createProcessContext: {e}")).unwrap();
-            let exc = v8::Exception::error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+    let Some(entry_path) = entry_arg.to_string(scope) else {
+        return;
     };
+    let entry_path = entry_path.to_rust_string_lossy(scope);
+
+    let (import_rules, entry_policy) =
+        match authorize_child(scope, &entry_path, rules_arg, args.get(6)) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                error.throw(scope, "createProcessContext");
+                return;
+            }
+        };
 
     let package_map_json = resolve_child_package_map(scope, &process_env.root);
 
@@ -623,6 +803,7 @@ fn create_process_context(
     let spawn_args = process::SpawnArgs {
         process_env,
         entry_path,
+        entry_policy,
         import_rules,
         package_map_json,
         watch_mode,
@@ -946,24 +1127,92 @@ mod tests {
         assert!(narrowing_check(&parent, &child).is_err());
     }
 
-    #[test]
-    fn catchall_covers_everything() {
-        assert!(child_covers(&ImportPattern::CatchAll, "fino:ffi"));
-        assert!(child_covers(&ImportPattern::CatchAll, "internal:x"));
+    fn source_rule(pattern: &str) -> ImportRule {
+        rule(
+            pattern,
+            ImportDirective::Source {
+                code: String::new(),
+                source_map: String::new(),
+            },
+        )
     }
 
     #[test]
-    fn prefix_covers_matching_prefix() {
-        let p = ImportPattern::parse("fino:*");
-        assert!(child_covers(&p, "fino:ffi"));
-        assert!(!child_covers(&p, "internal:x"));
+    fn catchall_parent_block_rejects_overlapping_definitions() {
+        let parent = vec![block_rule("*"), rule("fino:path", ImportDirective::Inherit)];
+        assert!(narrowing_check(&parent, &source_rule("fino:fs")).is_err());
+        assert!(narrowing_check(&parent, &source_rule("fino:*")).is_err());
+        assert!(narrowing_check(&parent, &remap_rule("x:alias", "fino:fs")).is_err());
+        // A private name the child authors re-grants nothing.
+        assert!(narrowing_check(&parent, &source_rule("app:module")).is_ok());
+        // The parent still admits fino:path, so redefining it is not escalation.
+        assert!(narrowing_check(&parent, &source_rule("fino:path")).is_ok());
     }
 
     #[test]
-    fn exact_covers_only_itself() {
-        let p = ImportPattern::parse("fino:ffi");
-        assert!(child_covers(&p, "fino:ffi"));
-        assert!(!child_covers(&p, "fino:ffi/extra"));
-        assert!(!child_covers(&p, "internal:x"));
+    fn importer_scoped_parent_block_is_checked() {
+        let mut scoped = block_rule("fino:fs");
+        scoped.from = Some(ImportPattern::parse("file:///app/a.ts"));
+        let parent = vec![scoped];
+        assert!(narrowing_check(&parent, &source_rule("fino:fs")).is_err());
+        assert!(narrowing_check(&parent, &source_rule("fino:path")).is_ok());
+    }
+
+    #[test]
+    fn intersection_of_patterns() {
+        let p = ImportPattern::parse;
+        assert_eq!(intersect_pattern(&p("*"), &p("fino:*")), Some(p("fino:*")));
+        assert_eq!(
+            intersect_pattern(&p("fino:*"), &p("fino:fs")),
+            Some(p("fino:fs"))
+        );
+        assert_eq!(
+            intersect_pattern(&p("fino:*"), &p("fino:fs/*")),
+            Some(p("fino:fs/*"))
+        );
+        assert_eq!(intersect_pattern(&p("fino:*"), &p("internal:*")), None);
+        assert_eq!(intersect_pattern(&p("fino:fs"), &p("fino:path")), None);
+    }
+
+    #[test]
+    fn unprivileged_rules_cannot_touch_private_builtins() {
+        let mut scoped = source_rule("fino:fs");
+        scoped.from = Some(ImportPattern::parse("internal/bootstrap.mjs"));
+        for bad in [
+            source_rule("internal:io/platform"),
+            source_rule("intern*"),
+            source_rule("*"),
+            remap_rule("fino:alias", "internal:guest/io/file"),
+            remap_rule("internal:io/file", "fino:fs"),
+            scoped,
+            rule(
+                "app:x",
+                ImportDirective::Installed {
+                    specifier: "app:x".to_string(),
+                },
+            ),
+        ] {
+            assert!(check_unprivileged(&bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            block_rule("internal:*"),
+            rule("internal:*", ImportDirective::Inherit),
+            source_rule("app:module"),
+            remap_rule("app:alias", "fino:path"),
+        ] {
+            assert!(check_unprivileged(&ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn privileged_prefix_skips_validation_only_for_its_rules() {
+        let parent = vec![block_rule("internal:*")];
+        let remap = remap_rule("internal:io/file", "internal:guest/io/file");
+        assert!(merge_child_rules(&parent, vec![remap.clone()], 1).is_ok());
+        assert!(merge_child_rules(&parent, vec![remap.clone()], 0).is_err());
+        assert!(
+            merge_child_rules(&parent, vec![block_rule("*"), remap], 1).is_err(),
+            "rules after the authorized prefix are validated"
+        );
     }
 }

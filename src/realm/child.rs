@@ -32,6 +32,8 @@ pub struct ChildConfig {
     pub package_map_json: Option<String>,
     pub import_rules: Vec<ImportRule>,
     pub entry_path: String,
+    /// How the bootstrap may import `entry_path`.
+    pub entry_policy: crate::state::EntryPolicy,
     /// Receives messages sent from the partner (parent).
     pub channel_rx: mpsc::Receiver<ThreadMessage>,
     /// Sends messages to the partner (parent).
@@ -151,6 +153,7 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
             config.realm_bootstrap_data,
             config.reload_requested_signal,
         );
+        state.entry_policy = config.entry_policy;
         state.sandboxed_thread = config.sandboxed_thread;
         state.sandbox_cgroup_path = config.sandbox_cgroup_path;
         scope.set_slot(Rc::new(RefCell::new(state)));

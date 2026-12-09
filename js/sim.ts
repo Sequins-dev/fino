@@ -42,7 +42,8 @@ import { createSeededRandom } from 'internal:runtime/random';
 import { bindRpcFaults } from 'internal:sim/faults';
 import { SIMULATED_IO_FAMILIES } from 'internal:sim/io';
 import { CassetteReplay, SimJournal as InternalSimJournal } from 'internal:sim/journal';
-import { assertEntryAuthority, builtinEntry } from 'internal:realm/entry-authority';
+import { normaliseRules } from 'internal:realm/entry-authority';
+import { mintEntryToken } from 'internal:realm-native';
 import type { Cassette, CassetteFrame, SimCall, SimCallKind } from 'internal:sim/journal';
 
 export type { Cassette, CassetteFrame, SimCall, SimCallKind };
@@ -282,7 +283,7 @@ export interface SimulateOptions {
    *
    * Checked with the caller's authority like `RealmOptions.entry`: private
    * `internal:*` modules and modules the caller's import rules block are
-   * refused before the simulation starts.
+   * refused: the guest imports the entry with user authority.
    */
   entry: string;
   /** Arguments passed to the entry module's default export. */
@@ -397,30 +398,45 @@ export async function simulate<Result = unknown>(
 ): Promise<SimReport<Result>> {
   const seed = options.seed ?? 0;
   const startTime = options.startTime ?? DEFAULT_START_TIME;
-  const entry = resolveEntry(options.entry);
+  const entry = resolveEntry(String(options.entry));
   const world = worldRules(options.world ?? {});
-  // The guest imports the entry with builtin authority, so the caller's own
-  // authority must admit it; only the guest itself is a builtin entry.
-  assertEntryAuthority('fino:sim', entry, [...world, ...(options.overrides ?? [])], cwd());
-  using realm = new Realm<(entry: string, args: unknown[]) => Result>(
-    builtinEntry({
-      entry: 'internal:sim/guest',
-      deterministic: {
-        seed,
-        startTime,
-        ...(options.faults?.latency === undefined
-          ? {}
-          : { responseLatency: options.faults.latency }),
-      },
-      overrides: ImportMap.deny([
-        { pattern: 'internal:runtime/loop', directive: 'inherit' },
-        { pattern: entry, directive: 'inherit' },
-        ...simulatedIoRules(),
-        ...world,
-        ...(options.overrides ?? []),
-      ]),
-    }),
-  );
+  const overrides = [...(options.overrides ?? [])];
+  // A harness may replace one simulated I/O family with module source; that
+  // source runs with user authority, so only those exact replacements join
+  // the rules this builtin authorizes.
+  const families: ImportRule[] = [];
+  const callerRules: ImportRule[] = [];
+  const wire = normaliseRules(overrides);
+  for (const [index, rule] of wire.entries()) {
+    const family = /^internal:io\/(.+)$/.exec(rule.pattern)?.[1];
+    const replacesFamily =
+      rule.from === undefined &&
+      rule.directive.type === 'source' &&
+      family !== undefined &&
+      SIMULATED_IO_FAMILIES.includes(family);
+    if (replacesFamily) families.push(rule as ImportRule);
+    else callerRules.push(overrides[index]!);
+  }
+  // Only these runtime rules are the builtin's own; the token authorizes them
+  // and the private guest entry. World and other caller rules follow as the
+  // caller's rules and are validated like any child rule. The guest imports
+  // the caller's entry with user authority, inside those rules.
+  const runtimeRules = ImportMap.deny([
+    { pattern: 'internal:runtime/loop', directive: 'inherit' },
+    { pattern: entry, directive: 'inherit' },
+    ...simulatedIoRules(),
+    ...families,
+  ]).toRules();
+  using realm = new Realm<(entry: string, args: unknown[]) => Result>({
+    entry: 'internal:sim/guest',
+    entryToken: mintEntryToken('internal:sim/guest', normaliseRules(runtimeRules)),
+    deterministic: {
+      seed,
+      startTime,
+      ...(options.faults?.latency === undefined ? {} : { responseLatency: options.faults.latency }),
+    },
+    overrides: [...runtimeRules, ...world, ...callerRules],
+  });
   const journal = new InternalSimJournal();
   const recording = options.cassette?.mode === 'record';
   const stopObservation = recording ? journal.record(realm.port) : journal.observe(realm.port);

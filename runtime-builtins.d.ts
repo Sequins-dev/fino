@@ -1125,13 +1125,16 @@ declare module 'internal:realm-native' {
    */
   export function getProcessSocketFd(context: unknown): number;
   /**
-   * Report how `spec` resolves for an anonymous user importer under this
-   * Realm's rules merged with `childRules` (validated like child overrides).
+   * Authorize one child Realm creation from `entry` whose import rules begin
+   * with exactly `rules`. Pass the returned single-use token to the Realm
+   * creation native; those leading rules then skip child-rule validation and
+   * the entry loads with builtin authority.
    */
-  export function resolveImportDirective(
-    spec: string,
-    childRules: readonly object[],
-  ): { type: string; target?: string };
+  export function mintEntryToken(entry: string, rules: readonly object[]): string;
+  /**
+   * Dynamically import `specifier` with user authority and no referrer.
+   */
+  export function importAsUser(specifier: string): Promise<Record<string, unknown>>;
 }
 
 /**

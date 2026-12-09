@@ -9,6 +9,8 @@
  * @internal
  */
 
+import { importAsUser } from 'internal:realm-native';
+
 const FETCH_SPECIFIER = 'fino:net/fetch';
 const BLOCKED_GLOBALS = [
   'WebSocket',
@@ -84,7 +86,9 @@ function installHermeticGlobals(): void {
 export default async function runSimulationEntry(entry: string, args: unknown[]): Promise<unknown> {
   installHermeticGlobals();
   installFetchAdapter();
-  const module = await import(entry);
+  // The entry is the caller's module: import it with user authority, not
+  // this builtin's, so the guest's rules decide what it may name.
+  const module = await importAsUser(entry);
   if (typeof module.default !== 'function') {
     throw new TypeError(`fino:sim — entry '${entry}' must default-export a function`);
   }

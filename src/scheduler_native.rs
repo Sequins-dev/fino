@@ -52,6 +52,7 @@ unsafe impl Send for TransferWorkload {}
 /// and initialize the workload.
 struct PendingWorkloadInner {
     entry: String,
+    entry_policy: crate::state::EntryPolicy,
     process_env: ProcessEnv,
     package_map_json: Option<String>,
     import_rules: Vec<crate::state::ImportRule>,
@@ -784,6 +785,7 @@ fn set_scheduler_polling_required(
 fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, String> {
     let PendingWorkloadInner {
         entry,
+        entry_policy,
         process_env,
         package_map_json,
         import_rules,
@@ -856,6 +858,7 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
             realm_bootstrap_data,
             reload_requested_signal,
         );
+        state.entry_policy = entry_policy;
         state.scheduler_workload_owner = owner;
         state.uses_process_readiness = true;
         scope.set_slot(Rc::new(RefCell::new(state)));
@@ -1861,6 +1864,11 @@ fn create_workload(
         owner,
         inner: Some(Box::new(PendingWorkloadInner {
             entry,
+            // The process's main program, named by the host that started it.
+            entry_policy: crate::state::EntryPolicy {
+                trusted: true,
+                ..Default::default()
+            },
             process_env,
             package_map_json,
             import_rules,
@@ -1909,10 +1917,10 @@ fn create_scheduled_realm(
     let entry = if entry_value.is_null_or_undefined() {
         String::new()
     } else {
-        entry_value
-            .to_string(scope)
-            .map(|value| value.to_rust_string_lossy(scope))
-            .unwrap_or_default()
+        let Some(entry) = entry_value.to_string(scope) else {
+            return;
+        };
+        entry.to_rust_string_lossy(scope)
     };
     let repl_mode = args.get(6).boolean_value(scope);
     if entry.is_empty() && !repl_mode {
@@ -1928,13 +1936,14 @@ fn create_scheduled_realm(
     if !root.is_empty() {
         process_env.root = std::path::PathBuf::from(root);
     }
-    let import_rules = match crate::realm::native::parse_and_merge_rules(scope, args.get(2)) {
-        Ok(rules) => rules,
-        Err(error) => {
-            v8util::throw_error(scope, &format!("createScheduledRealm: {error}"));
-            return;
-        }
-    };
+    let (import_rules, entry_policy) =
+        match crate::realm::native::authorize_child(scope, &entry, args.get(2), args.get(7)) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                error.throw(scope, "createScheduledRealm");
+                return;
+            }
+        };
     let package_map_json =
         crate::realm::native::resolve_child_package_map(scope, &process_env.root);
     let watch_mode = args.get(3).boolean_value(scope);
@@ -2007,6 +2016,7 @@ fn create_scheduled_realm(
         owner,
         inner: Some(Box::new(PendingWorkloadInner {
             entry,
+            entry_policy,
             process_env,
             package_map_json,
             import_rules,

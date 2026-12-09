@@ -60,7 +60,7 @@ The `directive` field in each rule is one of:
 - `'inherit'` — fall back to the parent's rule for this specifier. The effective behavior depends on whatever the parent allows.
 - `'block'` — reject the import with a module-not-found error.
 - `{ type: 'remap', target: string }` — resolve the import as if the child had imported `target` instead. Useful for aliasing a virtual specifier to a real module.
-- `{ type: 'source', code: string, source_map: string }` — inject an in-memory module with the given source text as the result of the import. The source has the authority of the code that wrote the rule, not of a builtin: its own imports, including re-exports and dynamic `import()`, obey this Realm's rules even when the rule gives it a `fino:*` or `internal:*` specifier.
+- `{ type: 'source', code: string, source_map: string }` — inject an in-memory module with the given source text as the result of the import. The source has the authority of the code that wrote the rule, not of a builtin: its own imports, including re-exports and dynamic `import()`, obey this Realm's rules whatever specifier the rule gives it.
 - A `Facade` instance — expose a parent-backed virtual module. The runtime normalizes the facade to its wire directive automatically.
 
 ## Per-importer targeting with `from`
@@ -88,9 +88,13 @@ new Realm({
 });
 ```
 
-This is enforced by the Rust-side loader before the child realm is created. There is no way for a JS-level rule to bypass it. A remap may target an `internal:guest/*` builtin, which exists to be substituted into a less privileged Realm; user code still cannot import that target.
+This is enforced by the Rust-side loader before the child realm is created. There is no way for a JS-level rule to bypass it. For every parent `block` rule, the loader probes the overlap of its pattern with each child rule, honoring the parent rule's `from`, and refuses any child rule the parent still blocks there. A `source` or Facade rule that defines one exact name outside `fino:`, `internal:` and file paths is exempt: the child authors that module, so it re-grants nothing.
 
-A Realm's entry is checked with the caller's authority, because the child's bootstrap imports it as a builtin: `internal:*` entries, entries that remap to one, and entries the caller's own rules block are refused. `fino:sim` checks its `entry` the same way.
+Some rules can only be written by runtime builtins: rules that define, remap to or cover an `internal:*` specifier, rules scoped `from` a builtin importer (`fino:*`, `internal:*`, or the child bootstrap), Facades named `internal:*`, and installed-module rules. Builtins pass them with a single-use entry token minted for that exact entry and rule list.
+
+A Realm's entry is imported with the authority of the module that created the Realm. Names the child's own `source`, Facade or remap rules define are honored; everything else must be something the creator could import under its Realm's rules, evaluated for that creating module. File entries are checked after resolution, including extension probing and the symlink target. `internal:*` entries are refused unless a builtin authorized them. `fino:sim` imports its `entry` inside the simulated Realm with user authority.
+
+Remote Realms are a weaker boundary: the worker re-checks the entry and rules against its own Realm, but does not know the requesting Realm's rules. Granting `fino:cluster` delegates the authority of every worker the Realm can reach.
 
 Import authority belongs to each compiled module, not to its specifier. Only builtins embedded in the runtime may import other builtins past a Block rule; modules synthesized from a `source` rule, a Facade body, or a `SyntheticModule` are evaluated with the import rules of the Realm whose map defined them.
 

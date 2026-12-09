@@ -52,11 +52,7 @@ import {
   killProcessContext,
 } from 'internal:realm-native';
 import { getRealmBootstrapData } from 'internal:realm-bridge';
-import {
-  assertEntryAuthority,
-  isBuiltinEntry,
-  normaliseRules,
-} from 'internal:realm/entry-authority';
+import { normaliseRules, type WireRule } from 'internal:realm/entry-authority';
 import type { DeterministicEffectsConfig } from 'internal:runtime/deterministic-effects';
 import { os } from 'internal:process';
 import { MessagePort, type MessageEvent } from '../globals/messaging.ts';
@@ -252,9 +248,6 @@ export interface ImportRule {
   directive: ImportDirectiveSer | Facade;
 }
 /** Serialise a rule array to the JSON string used by process realm bridges. */
-function serialiseRules(rules: ImportRule[]): string {
-  return JSON.stringify(normaliseRules(rules));
-}
 /** Serialise `RealmOptions.data` to the JSON string the Rust bridge stores. */
 function serializeRealmData(data: unknown): string | undefined {
   if (data === undefined) return undefined;
@@ -1567,10 +1560,12 @@ export interface RealmOptions {
    * The path is resolved by the runtime loader using the realm root and import
    * rules. The module may default-export a function for `Realm.call()`.
    *
-   * The entry is checked with the caller's authority before the Realm starts:
-   * `internal:*` entries, entries that remap to one, and entries the caller's
-   * own import rules block are refused. A `fino:*` module, a file, or a module
-   * defined by one of this Realm's `source` or Facade rules is accepted.
+   * The runtime imports the entry with the authority of the module that
+   * created the Realm, never its own: the entry must be something that module
+   * could import under its Realm's rules (checked against the resolved file,
+   * including symlink targets), or a module that the new Realm's own `source`
+   * or Facade rules define. `internal:*` entries, and entries that remap to
+   * one, are refused.
    *
    * ```ts no_run
    * import type { RealmOptions } from 'fino:realm';
@@ -1579,6 +1574,14 @@ export interface RealmOptions {
    * ```
    */
   entry: string;
+  /**
+   * Single-use authorization minted by a runtime builtin for exactly this
+   * entry and the leading import rules it names. User code cannot obtain one;
+   * it lets builtins start Realms from private modules.
+   *
+   * @internal
+   */
+  entryToken?: string;
   /**
    * Filesystem root for module resolution.
    *
@@ -1678,6 +1681,14 @@ export interface RealmOptions {
    * prior call to `startCluster()` or `joinCluster()` from `fino:cluster`.
    * Messaging uses the cluster PORT_MSG protocol over WebTransport.
    * Mutually exclusive with `process`.
+   *
+   * A remote Realm is a weaker boundary than a local one: the worker checks
+   * the entry and the import rules it receives against its own Realm, with no
+   * entry token, so private builtins and rules that only builtins may author
+   * are refused there. It does not know the requesting Realm's rules, so the
+   * spawned Realm runs under the worker's baseline policy narrowed by the
+   * rules sent. Granting a Realm `fino:cluster` therefore delegates the
+   * authority of every worker it can reach.
    *
    * ```ts no_run
    * import type { RealmOptions } from 'fino:realm';
@@ -1788,7 +1799,7 @@ export interface RealmSourceOptions extends Omit<RealmOptions, 'entry' | 'watch'
   /**
    * Module specifier assigned to the source entry.
    *
-   * When omitted, Fino generates a unique `fino:realm/source/...` specifier.
+   * When omitted, Fino generates a unique `realm:source/...` specifier.
    * Provide an absolute file path or `file://` URL when relative imports inside
    * the source should resolve from a specific directory.
    */
@@ -2228,7 +2239,7 @@ export class Realm<F extends RealmFn = RealmFn> {
    *
    * @internal
    */
-  #watchSerializedRules = '[]';
+  #watchSerializedRules: WireRule[] = [];
   /**
    * Private property `#watchTerminated` used by `Realm`.
    *
@@ -2338,7 +2349,7 @@ export class Realm<F extends RealmFn = RealmFn> {
     ) {
       throw new Error('fino:realm — watch is not supported for source entrypoints');
     }
-    const specifier = options.specifier ?? `fino:realm/source/${_nextSourceRealmId++}.ts`;
+    const specifier = options.specifier ?? `realm:source/${_nextSourceRealmId++}.ts`;
     const transpiled = transpileTypeScript(source, {
       filename: specifier,
       sourceType: 'ts',
@@ -2373,17 +2384,19 @@ export class Realm<F extends RealmFn = RealmFn> {
   #startScheduledRealm(
     opts: RealmOptions,
     rules: ImportRule[],
+    wireRules: WireRule[],
     reloading = false,
     bootstrapData = realmBootstrapData(opts),
   ): Promise<void> {
     const scheduled = createScheduledRealm(
       opts.root ?? '',
-      opts.entry,
-      normaliseRules(rules),
+      opts.entry as string,
+      wireRules,
       opts.watch ?? false,
       opts.data,
       bootstrapData,
       opts.repl ?? false,
+      reloading ? undefined : opts.entryToken,
     );
     this.#handle = scheduled.handle;
     const port = createScheduledPort(scheduled.portWakeFd, scheduled.handle);
@@ -2414,7 +2427,12 @@ export class Realm<F extends RealmFn = RealmFn> {
         throw error;
       }
       if (status.kind === 'reload' && !this.#watchTerminated && this.#scheduledOpts !== null) {
-        return this.#startScheduledRealm(this.#scheduledOpts, this.#scheduledRules, true);
+        return this.#startScheduledRealm(
+          this.#scheduledOpts,
+          this.#scheduledRules,
+          this.#watchSerializedRules,
+          true,
+        );
       }
     })();
   }
@@ -2442,7 +2460,15 @@ export class Realm<F extends RealmFn = RealmFn> {
    *
    * @param opts Realm construction and loader options.
    */
-  constructor(opts: RealmOptions) {
+  constructor(options: RealmOptions) {
+    // Read every caller-supplied option exactly once. The copy and the rule
+    // snapshot below are what the loader authorizes and what every later
+    // step, including watch reloads, uses.
+    const opts: RealmOptions = { ...options };
+    if (opts.entry !== undefined) opts.entry = String(opts.entry);
+    if (opts.root !== undefined) opts.root = String(opts.root);
+    if (opts.entryToken !== undefined) opts.entryToken = String(opts.entryToken);
+    const overrides = opts.overrides;
     const isolatedModes = [opts.sandbox !== undefined, opts.process, opts.remote].filter(
       Boolean,
     ).length;
@@ -2464,27 +2490,30 @@ export class Realm<F extends RealmFn = RealmFn> {
     if (repl && (opts.process || opts.remote || opts.watch)) {
       throw new Error('fino:realm — repl: true is not supported with process, remote, or watch');
     }
-    const rules =
-      opts.overrides instanceof ImportMap ? opts.overrides.toRules() : [...(opts.overrides ?? [])];
-    // The child bootstrap imports its entry with builtin authority, so the
-    // caller's own authority must admit the entry before it is handed over.
-    if (opts.entry !== undefined && !isBuiltinEntry(opts)) {
-      assertEntryAuthority('fino:realm', String(opts.entry), rules, opts.root || cwd());
+    if (opts.entryToken !== undefined && (opts.watch || opts.remote)) {
+      throw new Error('fino:realm — entryToken is single-use and cannot watch or run remotely');
     }
+    const rules: ImportRule[] = (
+      overrides instanceof ImportMap ? overrides.toRules() : [...(overrides ?? [])]
+    ).map((rule) => ({
+      ...(rule.from !== undefined ? { from: rule.from } : {}),
+      pattern: rule.pattern,
+      directive: rule.directive,
+    }));
     if (repl) {
       rules.push({
         pattern: 'internal:repl-handler',
         directive: 'inherit',
       });
     }
-    const serializedRules = rules.length > 0 ? serialiseRules(rules) : '[]';
+    const wireRules = normaliseRules(rules);
     const serializedData = serializeRealmData(opts.data);
     if (opts.remote && serializedData !== undefined) {
       throw new Error('fino:realm — data is not supported with remote: true');
     }
+    this.#watchSerializedRules = wireRules;
     if (opts.watch) {
       this.#watchOpts = opts;
-      this.#watchSerializedRules = serializedRules;
     }
     if (opts.remote) {
       const cluster = getCluster();
@@ -2502,7 +2531,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       const config = {
         entry: opts.entry,
         root: opts.root ?? '',
-        rules: normaliseRules(rules),
+        rules: wireRules,
         ...(bootstrapData === undefined ? {} : { bootstrapData }),
       };
       this.#spawnPromise = cluster.spawnRemote(portId, config).then((childPortId: string) => {
@@ -2515,9 +2544,10 @@ export class Realm<F extends RealmFn = RealmFn> {
       const handle = createSandboxContext(
         opts.root ?? '',
         opts.entry,
-        serializedRules,
+        wireRules,
         serializedData,
         bootstrapData === undefined ? undefined : JSON.stringify(bootstrapData),
+        opts.entryToken,
       ) as number;
       this.#handle = handle;
       const wakeReadFd = getSandboxPortWakeReadFd(handle) as number;
@@ -2529,10 +2559,11 @@ export class Realm<F extends RealmFn = RealmFn> {
       const handle = createProcessContext(
         opts.root ?? '',
         opts.entry,
-        serializedRules,
+        wireRules,
         watch,
         serializedData,
         bootstrapData === undefined ? undefined : JSON.stringify(bootstrapData),
+        opts.entryToken,
       ) as number;
       this.#handle = handle;
       const wakeReadFd = getProcessSocketFd(handle) as number;
@@ -2550,7 +2581,13 @@ export class Realm<F extends RealmFn = RealmFn> {
       this.port = undefined as unknown as RealmPort;
       this.#scheduledOpts = opts.watch ? opts : null;
       this.#scheduledRules = rules;
-      this.#scheduledCompletion = this.#startScheduledRealm(opts, rules, false, bootstrapData);
+      this.#scheduledCompletion = this.#startScheduledRealm(
+        opts,
+        rules,
+        wireRules,
+        false,
+        bootstrapData,
+      );
       this.#scheduledShutdownRegistration = registerShutdownHook(() => {
         if (this.#activeCalls === 0 && (!this.#callReturned || this.#scheduledOpts !== null)) {
           this.terminate({ force: true });

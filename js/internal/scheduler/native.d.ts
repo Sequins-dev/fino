@@ -22,6 +22,7 @@ export function createScheduledRealm(
   realmData: unknown,
   bootstrapData: unknown,
   repl: boolean,
+  entryToken?: string,
 ): {
   handle: number;
   owner: number;
