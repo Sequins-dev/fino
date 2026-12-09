@@ -1099,6 +1099,9 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/safetensors", "internal/tensor/safetensors"),
     source_builtin!("internal:tensor/io", "internal/tensor/io"),
     source_builtin!("internal:tensor/checkpoint", "internal/tensor/checkpoint"),
+    source_builtin!("internal:llm/errors", "internal/llm/errors"),
+    source_builtin!("internal:llm/files", "internal/llm/files"),
+    source_builtin!("internal:llm/hf", "internal/llm/hf"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",

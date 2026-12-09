@@ -237,6 +237,47 @@ describe('openSafetensorsCheckpoint', () => {
     t.equal(checkpoint.tensors[0]!.file, 'w.safetensors');
   });
 
+  it('locates shards through locateShard when given', async (t) => {
+    const fs = new MemoryFileSystem();
+    await sharded(fs, '/src');
+    await fs.mkdir('/index');
+    await fs.rename('/src/model.safetensors.index.json', '/index/model.safetensors.index.json');
+    const asked: string[] = [];
+    await using checkpoint = await openSafetensorsCheckpoint(
+      '/index/model.safetensors.index.json',
+      {
+        fs,
+        locateShard: async (shard) => {
+          asked.push(shard);
+          return `/src/${shard}`;
+        },
+      },
+    );
+    t.deepEqual(asked, ['model-00001-of-00002.safetensors', 'model-00002-of-00002.safetensors']);
+    t.deepEqual(
+      checkpoint.shards.map((shard) => shard.path),
+      ['/src/model-00001-of-00002.safetensors', '/src/model-00002-of-00002.safetensors'],
+    );
+    t.deepEqual(
+      checkpoint.tensors.map((info) => info.file),
+      [
+        'model-00001-of-00002.safetensors',
+        'model-00001-of-00002.safetensors',
+        'model-00002-of-00002.safetensors',
+      ],
+      'tensors still name the shard as the index does',
+    );
+    const failing = await caught(() =>
+      openSafetensorsCheckpoint('/index/model.safetensors.index.json', {
+        fs,
+        locateShard: (shard) => {
+          throw new Error(`cannot fetch ${shard}`);
+        },
+      }),
+    );
+    t.match(String(failing), /cannot fetch model-00001/);
+  });
+
   it('reports a missing path as the file system does', async (t) => {
     const error = await caught(() =>
       openSafetensorsCheckpoint('/none', { fs: new MemoryFileSystem() }),
