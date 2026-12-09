@@ -565,6 +565,9 @@
       "internal:ai/model/local": [
         "./js/ai/model/local.ts"
       ],
+      "internal:ai/model/local-runtime": [
+        "./js/ai/model/local-runtime.ts"
+      ],
       "internal:ai/model/openai": [
         "./js/ai/model/openai.ts"
       ],
@@ -1089,6 +1092,9 @@
       ],
       "internal:model/hub/lockfile": [
         "./js/internal/model/hub/lockfile.ts"
+      ],
+      "internal:model/source": [
+        "./js/internal/model/source.ts"
       ],
       "internal:net/dns-provider": [
         "./js/internal/net/dns-provider.ts"

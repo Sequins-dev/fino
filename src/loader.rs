@@ -984,6 +984,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:model/hub/download", "internal/model/hub/download"),
     source_builtin!("internal:text/stop", "internal/text/stop"),
     source_builtin!("internal:llm/sampling", "internal/llm/sampling"),
+    source_builtin!("internal:model/source", "internal/model/source"),
     source_builtin!("fino:text/tokenizer", "text/tokenizer"),
     source_builtin!(
         "internal:text/tokenizer/normalized",
@@ -1243,6 +1244,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:ai/acp/storage", "ai/acp/storage"),
     source_builtin!("internal:ai/acp/transport", "ai/acp/transport"),
     source_builtin!("internal:ai/shared", "ai/shared"),
+    source_builtin!("internal:ai/model/local-runtime", "ai/model/local-runtime"),
     source_builtin!("internal:ai/telemetry-topics", "ai/telemetry-topics"),
     source_builtin!("internal:ai/define-tool", "ai/define-tool"),
     source_builtin!("internal:ai/runtime", "ai/runtime-internal"),
