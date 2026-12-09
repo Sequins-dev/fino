@@ -181,6 +181,9 @@
       "fino:data/schema": [
         "./js/data/schema.ts"
       ],
+      "fino:data/sql": [
+        "./js/data/sql.ts"
+      ],
       "fino:database": [
         "./js/database/index.ts"
       ],

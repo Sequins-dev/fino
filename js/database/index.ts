@@ -100,6 +100,25 @@ export type DbParams = DbValue | Record<string, DbValue>;
  */
 export type DbRow = Record<string, DbValue>;
 /**
+ * One result column of a prepared statement, from
+ * `DatabaseStatement.columns()`.
+ *
+ * SQLite reports the declared type from `CREATE TABLE` (`null` for
+ * expressions). PostgreSQL reports the type OID from its `RowDescription`
+ * and leaves `declaredType` `null`. `fino:data/sql` maps either to Arrow
+ * types through `fino:data/schema`.
+ */
+export interface DbColumn {
+  /** Result column name. */
+  name: string;
+  /** Declared column type text, or `null` when the driver has none. */
+  declaredType: string | null;
+  /** PostgreSQL type OID; absent for SQLite. */
+  typeOid?: number;
+  /** PostgreSQL type modifier (`-1` when none); absent for SQLite. */
+  typeModifier?: number;
+}
+/**
  * Outcome of a statement executed with `DatabaseStatement.run()`.
  *
  * `changes` is always present; the other fields depend on the engine that
@@ -172,6 +191,13 @@ export interface DatabaseStatement {
    * invalid.
    */
   finalize(): void;
+  /**
+   * Describe the result columns without executing the statement.
+   *
+   * SQLite reads them from the compiled statement; PostgreSQL costs one
+   * Parse/Describe round trip. Statements that return no rows report `[]`.
+   */
+  columns(): Promise<DbColumn[]>;
 }
 /**
  * Engine-agnostic connection contract returned by `Database.open()`.
@@ -524,6 +550,9 @@ class GenericStatement implements DatabaseStatement {
   finalize(): void {
     this.#inner.finalize();
   }
+  columns(): Promise<DbColumn[]> {
+    return this.#inner.columns() as Promise<DbColumn[]>;
+  }
   get driver(): DatabaseDriver {
     return this.#driver;
   }
@@ -559,6 +588,7 @@ class GenericDatabase implements DatabaseConnection {
         all: (...params: DbParams[]) => stmt.all(...plan.bind(params)),
         iterate: (...params: DbParams[]) => stmt.iterate(...plan.bind(params)),
         finalize: () => stmt.finalize(),
+        columns: () => stmt.columns(),
       });
     }
     if (rendered.values.length === 0) return new GenericStatement(this.driver, this.#section, stmt);
@@ -568,6 +598,7 @@ class GenericDatabase implements DatabaseConnection {
       all: (...params: DbParams[]) => stmt.all(...rendered.values, ...params),
       iterate: (...params: DbParams[]) => stmt.iterate(...rendered.values, ...params),
       finalize: () => stmt.finalize(),
+      columns: () => stmt.columns(),
     });
   }
   transaction<T>(fn: () => Promise<T>): Promise<T> {

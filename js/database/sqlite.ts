@@ -253,6 +253,21 @@ class SqliteError extends Error {
  * ```
  */
 export type SqlValue = null | undefined | bigint | number | string | Uint8Array;
+/**
+ * One result column of a prepared statement, as reported by
+ * `Statement.columns()`.
+ *
+ * `declaredType` is the column's declared type from `CREATE TABLE` (via
+ * `sqlite3_column_decltype`), or `null` for an expression or a column with no
+ * declared type. SQLite is dynamically typed, so values may still differ from
+ * the declaration.
+ */
+export interface SqliteColumn {
+  /** Result column name, or its zero-based index when unnamed. */
+  name: string;
+  /** Declared type text such as `'INTEGER'` or `'VARCHAR(20)'`; `null` when none. */
+  declaredType: string | null;
+}
 function _readColumn(stmtPtr: ArrayBuffer, col: number, safeIntegers: boolean): SqlValue {
   const s = requireSqlite().symbols;
   const type = s.sqlite3_column_type(stmtPtr, col) as number;
@@ -624,6 +639,35 @@ export class Statement {
           throw new SqliteError(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`, rc);
         }
         return undefined;
+      }),
+    );
+  }
+  /**
+   * Describe the statement's result columns without executing it.
+   *
+   * Compiles the statement if needed and reads each column's name and declared
+   * type. Statements that return no rows report an empty list.
+   *
+   * ```ts no_run
+   * import { Database } from 'fino:database/sqlite';
+   *
+   * const db = await Database.open(':memory:');
+   * await db.exec('CREATE TABLE t (id INTEGER, name TEXT)');
+   * const columns = await db.prepare('SELECT id, name, 1 + 1 AS two FROM t').columns();
+   * // [{ name: 'id', declaredType: 'INTEGER' }, { name: 'name', declaredType: 'TEXT' },
+   * //  { name: 'two', declaredType: null }]
+   * ```
+   */
+  columns(): Promise<SqliteColumn[]> {
+    return this.#db._serialize(() =>
+      offload(() => {
+        const ptr = this.#compile();
+        const names = this.#getColNames(ptr);
+        const s = requireSqlite().symbols;
+        return names.map((name, i) => {
+          const decl = s.sqlite3_column_decltype!(ptr, i) as ArrayBuffer | null;
+          return { name, declaredType: decl ? readCStr(decl) : null };
+        });
       }),
     );
   }
