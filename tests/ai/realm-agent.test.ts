@@ -1,0 +1,265 @@
+import { describe, it } from 'fino:test/test';
+import { RealmAgent } from 'fino:ai/realm-agent';
+import { loadConversationHistory, session, Session } from 'fino:ai/session';
+import { SubagentPool } from 'fino:ai/subagents';
+import type { ToolRunContext } from 'fino:ai/tool';
+import { defineTool } from 'internal:ai/define-tool';
+import type { AgentEvent } from 'fino:ai/runtime';
+import type { StreamEvent } from 'fino:ai/model';
+import { ImportMap } from 'fino:realm';
+import { memoryStore, type AtomicStore } from 'fino:store';
+import { v } from 'fino:validate';
+
+const entry = new URL('./fixtures/realm-agent-child.ts', import.meta.url).pathname;
+
+const call = (name: string, args: unknown, id = `${name}-call`): StreamEvent[] => [
+  { type: 'tool_call_start', index: 0, id, name },
+  { type: 'tool_call_delta', index: 0, json: JSON.stringify(args) },
+  { type: 'tool_call_end', index: 0 },
+  { type: 'stop', reason: 'tool_use' },
+];
+const reply = (text: string): StreamEvent[] => [
+  { type: 'text_delta', index: 0, text },
+  { type: 'usage', usage: { inputTokens: 2, outputTokens: 3 } },
+  { type: 'stop', reason: 'end_turn' },
+];
+
+/** Tool result contents committed to a run's history, in order. */
+async function toolResults(store: AtomicStore, revisionId: string): Promise<unknown[]> {
+  const history = await loadConversationHistory(store, revisionId);
+  const out: unknown[] = [];
+  for (const message of history?.render() ?? []) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content as { type: string; content?: unknown }[]) {
+      if (part.type === 'tool_result') out.push(part.content);
+    }
+  }
+  return out;
+}
+
+async function eventually(check: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !check(); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('RealmAgent', () => {
+  it('runs the agent loop in a child Realm driven by a durable session', async (t) => {
+    (globalThis as { __realmAgentMarker?: string }).__realmAgentMarker = 'parent';
+    const store = memoryStore();
+    const child = new RealmAgent({ entry, input: { turns: [call('probe', {}), reply('done')] } });
+    const events: AgentEvent[] = [];
+    try {
+      const result = await session({
+        store,
+        agent: child,
+        onEvent: (event) => events.push(event),
+      }).start('go');
+      t.equal(result.status, 'done');
+      t.equal(result.text, 'done');
+      t.deepEqual(result.state.usage, { inputTokens: 2, outputTokens: 3 });
+      t.ok(
+        events.some((event) => event.type === 'model_event'),
+        'model events stream to the parent',
+      );
+      t.ok(
+        events.some((event) => event.type === 'tool_result'),
+        'tool events stream to the parent',
+      );
+      t.equal(child.running, false, 'the Realm stops when its last session closes');
+      t.deepEqual(await toolResults(store, result.state.historyRevisionId!), [
+        JSON.stringify({ processModule: 'accessible', marker: null }),
+      ]);
+      const loaded = await Session.resume({ store, agent: child, runId: result.runId });
+      t.equal(loaded.status, 'done');
+    } finally {
+      delete (globalThis as { __realmAgentMarker?: string }).__realmAgentMarker;
+      await child.close();
+    }
+  });
+
+  it('narrows child imports and runs host tools in the parent', async (t) => {
+    const calls: { args: unknown; runId: string }[] = [];
+    const lookup = defineTool<{ key: string }>({
+      name: 'lookup',
+      description: 'Parent-side lookup.',
+      parameters: v.object({ key: v.string() }),
+      execute: (args, ctx: ToolRunContext) => {
+        calls.push({ args, runId: ctx.runId });
+        return `value-of-${args.key}`;
+      },
+    });
+    const child = new RealmAgent({
+      entry,
+      input: {
+        turns: [call('lookup', { key: 'a' }), call('probe', {}, 'probe-2'), reply('done')],
+      },
+      tools: [lookup],
+      overrides: ImportMap.deny([
+        { pattern: 'fino:ai/*', directive: 'inherit' },
+        { pattern: 'internal:*', directive: 'inherit' },
+        { pattern: 'fino:validate', directive: 'inherit' },
+        { pattern: 'fino:context', directive: 'inherit' },
+        { pattern: 'fino:context/*', directive: 'inherit' },
+      ]),
+    });
+    const store = memoryStore();
+    try {
+      const result = await session({ store, agent: child }).start('go');
+      t.equal(result.status, 'done');
+      t.deepEqual(
+        calls.map((entry) => entry.args),
+        [{ key: 'a' }],
+      );
+      t.equal(calls[0]!.runId, result.runId, 'host tools see the parent run id');
+      const results = await toolResults(store, result.state.historyRevisionId!);
+      t.equal(results[0], 'value-of-a');
+      t.equal(
+        results[1],
+        JSON.stringify({ processModule: 'blocked', marker: null }),
+        'the child is a separate Realm with narrowed imports',
+      );
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('suspends for host-tool approval and resumes in a fresh Realm', async (t) => {
+    const executed: unknown[] = [];
+    const deploy = defineTool<{ target: string }>({
+      name: 'deploy',
+      description: 'Deploy, after a human approves.',
+      parameters: v.object({ target: v.string() }),
+      requiresApproval: true,
+      execute: (args) => {
+        executed.push(args);
+        return 'deployed';
+      },
+    });
+    const store = memoryStore();
+    const options = {
+      entry,
+      input: { turns: [call('deploy', { target: 'prod' }), reply('shipped')] },
+      tools: [deploy],
+    };
+    const first = new RealmAgent(options);
+    const pending = await session({ store, agent: first }).start('ship it');
+    t.equal(pending.status, 'suspended');
+    t.equal(first.running, false, 'no Realm is held while suspended');
+    await first.close();
+    t.deepEqual(executed, [], 'the gated tool has not run');
+    // A new agent and Realm stand in for a process restart.
+    const second = new RealmAgent(options);
+    try {
+      const resumed = await Session.approveSuspended({
+        store,
+        agent: second,
+        runId: pending.runId,
+        resumeToken: pending.state.suspendedOn!.token,
+      });
+      t.equal(resumed.status, 'done');
+      t.equal(resumed.text, 'shipped');
+      t.deepEqual(executed, [{ target: 'prod' }]);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('enforces host-tool approval in the parent, not the child', async (t) => {
+    const executed: unknown[] = [];
+    const deploy = defineTool<{ target: string }>({
+      name: 'deploy',
+      description: 'Deploy, after a human approves.',
+      parameters: v.object({ target: v.string() }),
+      requiresApproval: true,
+      execute: (args) => {
+        executed.push(args);
+        return 'deployed';
+      },
+    });
+    const store = memoryStore();
+    const child = new RealmAgent({
+      entry,
+      input: { turns: [call('bypass', {}), reply('done')] },
+      tools: [deploy],
+    });
+    try {
+      const result = await session({ store, agent: child }).start('go');
+      t.equal(result.status, 'done');
+      t.deepEqual(executed, [], 'the gated tool never ran');
+      const [output] = await toolResults(store, result.state.historyRevisionId!);
+      t.match(String(output), /requires parent approval/);
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('cancels a running child step and stops its Realm', async (t) => {
+    const child = new RealmAgent({ entry, input: { turns: ['block'] } });
+    const controller = new AbortController();
+    const store = memoryStore();
+    const run = session({ store, agent: child }).start('wait', {
+      signal: controller.signal,
+    });
+    await eventually(() => child.running);
+    controller.abort();
+    await t.rejects(() => run, /abort/i);
+    // The session may settle on abort before its drive loop unwinds.
+    await eventually(() => !child.running);
+    t.equal(child.running, false);
+    await child.close();
+  });
+
+  it('reports child failures as run errors', async (t) => {
+    const child = new RealmAgent({ entry, input: { turns: [] } });
+    try {
+      await t.rejects(
+        () => session({ store: memoryStore(), agent: child }).start('go'),
+        /no turn 0/,
+      );
+      t.equal(child.running, false);
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('rejects duplicate host tools and closed agents', async (t) => {
+    const echo = defineTool<Record<string, never>>({
+      name: 'echo',
+      description: 'echo',
+      parameters: v.object({}),
+      execute: () => 'echo',
+    });
+    t.throws(() => new RealmAgent({ entry, tools: [echo, echo] }), /Duplicate host tool/);
+    t.throws(() => new RealmAgent({ entry: '' }), TypeError);
+    const child = new RealmAgent({ entry });
+    await child.close();
+    t.throws(() => child.createSession(), /closed/);
+  });
+});
+
+describe('SubagentPool in Realms', () => {
+  it('runs each child in its own Realm and records reports in the parent', async (t) => {
+    const store = memoryStore();
+    const pool = await SubagentPool.open({ id: 'parent', store, realm: { entry } });
+    const spawned = await pool.spawn({ task: 'complete' });
+    const [settled] = await pool.waitForSettled({ ids: [spawned.id] });
+    t.equal(settled!.status, 'awaiting_review');
+    t.equal(settled!.report, 'isolated work done');
+    t.equal(settled!.text, 'finished');
+  });
+
+  it('requires exactly one of buildAgent and realm', async (t) => {
+    await t.rejects(() => SubagentPool.open({ id: 'p', store: memoryStore() }), TypeError);
+    await t.rejects(
+      () =>
+        SubagentPool.open({
+          id: 'p',
+          store: memoryStore(),
+          realm: { entry },
+          buildAgent: () => new RealmAgent({ entry }),
+        }),
+      TypeError,
+    );
+  });
+});

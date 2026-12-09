@@ -46,6 +46,9 @@
       "fino:ai/model/openai": [
         "./js/ai/model/openai.ts"
       ],
+      "fino:ai/realm-agent": [
+        "./js/ai/realm-agent.ts"
+      ],
       "fino:ai/runtime": [
         "./js/ai/runtime.ts"
       ],

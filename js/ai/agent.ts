@@ -187,6 +187,32 @@ export interface AgentSessionOptions {
   /** Inline approval host used only by this session. */
   requestToolApproval?: ToolApprovalHandler;
 }
+/**
+ * One step-driven conversation: the part of `AgentSession` that durable
+ * runners such as `fino:ai/session` drive between checkpoints.
+ */
+export interface SteppableSession {
+  /** Advance one explicit state. */
+  step(state: AgentState): Promise<StepResult>;
+  /** Resolve one pending approval and continue the step. */
+  approveTool(
+    state: AgentState,
+    request: ToolApprovalRequest,
+    approval: unknown,
+  ): Promise<StepResult>;
+  /** Abort active work and release the session. Repeated calls are harmless. */
+  close(reason?: unknown): void;
+}
+/**
+ * Anything that can open step-driven sessions over a restored history.
+ *
+ * `Agent` is the in-process implementation; `RealmAgent` from
+ * `fino:ai/realm-agent` runs the same loop inside an isolated Realm.
+ */
+export interface SteppableAgent {
+  /** Open a session seeded with `opts.history`. */
+  createSession(opts?: { history?: MessageHistory }): SteppableSession;
+}
 /** Raised when two turns try to use the same `AgentSession` concurrently. */
 export class AgentSessionBusyError extends Error {
   /** Create the deterministic overlapping-turn error. */

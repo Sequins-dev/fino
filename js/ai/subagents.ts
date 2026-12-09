@@ -26,6 +26,13 @@
  * `buildAgent` as `ctx.completeTool`; the report is shown to the parent when
  * the run that made it is reviewed.
  *
+ * ## Isolation
+ *
+ * Pass `realm` instead of `buildAgent` to run every child's agent loop in its
+ * own Realm through `fino:ai/realm-agent`. Its import rules narrow what the
+ * child may load, `subagent_complete` runs in the parent as a host tool, and
+ * all durable state — threads, approvals, reports — stays in the parent.
+ *
  * ## Storage model
  *
  * The pool stores one small record per child — spec, name, thread id, the
@@ -75,7 +82,9 @@
  * await parent.start('Split the audit across two sub-agents and merge their findings.');
  * ```
  */
-import type { Agent } from 'fino:ai/agent';
+import type { SteppableAgent } from 'fino:ai/agent';
+import { RealmAgent } from 'fino:ai/realm-agent';
+import type { ImportMap, ImportRule } from 'fino:realm';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import type { ModelMessage, Usage } from 'fino:ai/model';
 import type { Tool } from 'fino:ai/tool';
@@ -166,14 +175,49 @@ export interface SubagentPoolOptions {
   id: string;
   /** Store shared with the parent session. */
   store: AtomicStore;
-  /** Build a child agent; called on spawn and again whenever a run is driven. */
-  buildAgent: (spec: SubagentSpec, ctx: SubagentBuildContext) => Agent | Promise<Agent>;
+  /**
+   * Build a child agent; called on spawn and again whenever a run is driven.
+   * Return an in-process `Agent`, or a `RealmAgent` to isolate the child.
+   * Exactly one of `buildAgent` and `realm` is required.
+   */
+  buildAgent?: (
+    spec: SubagentSpec,
+    ctx: SubagentBuildContext,
+  ) => SteppableAgent | Promise<SteppableAgent>;
+  /**
+   * Run every child's agent loop in its own Realm instead of in-process.
+   *
+   * `entry` must default-export `serveAgent(factory)` from
+   * `fino:ai/realm-agent`. The factory receives `{ id, spec }` as its input
+   * and the `subagent_complete` proxy in `ctx.tools`; the completion report
+   * still records in the parent. `overrides` narrows what the child may
+   * import — it can never regain a module the parent was denied.
+   */
+  realm?: SubagentRealmOptions;
   /**
    * Observer for each child's live agent events — streamed output and tool
    * activity — tagged with the child id. Events are not persisted; a child
    * resumed by `open()` reports only what happens from then on.
    */
   onEvent?: (id: string, event: AgentEvent) => void;
+}
+
+/** Realm placement for `SubagentPoolOptions.realm`. */
+export interface SubagentRealmOptions {
+  /** Absolute path of the child entry module. */
+  entry: string;
+  /** Import rules for every child Realm. Defaults to inheriting the parent's map. */
+  overrides?: ImportMap | ImportRule[];
+  /** Run each child in a separate OS process. */
+  process?: boolean;
+}
+
+/** Input the `serveAgent` factory receives for a pool child. */
+export interface SubagentRealmInput {
+  /** Pool-assigned child id. */
+  id: string;
+  /** The child's spec. */
+  spec: SubagentSpec;
 }
 
 interface SubagentRecord {
@@ -302,6 +346,9 @@ export class SubagentPool {
     if (typeof opts.id !== 'string' || opts.id === '') {
       throw new TypeError('subagent pool id must be a non-empty string');
     }
+    if ((opts.buildAgent === undefined) === (opts.realm === undefined)) {
+      throw new TypeError('subagent pool needs exactly one of buildAgent and realm');
+    }
     const pool = new SubagentPool(opts);
     const entries = await pool.#records().list<SubagentRecord>({ prefix: pool.#prefix() });
     const records = entries.map((entry) => entry.value).sort((a, b) => a.index - b.index);
@@ -408,11 +455,9 @@ export class SubagentPool {
     delete child.failure;
     this.#publish();
     void (async () => {
+      let realmAgent: RealmAgent | undefined;
       try {
-        const agent = await this.#opts.buildAgent(structuredClone(child.record.spec), {
-          id: child.record.id,
-          completeTool: this.#completeTool(child.record.id),
-        });
+        const agent = await this.#buildAgent(child, (built) => (realmAgent = built));
         const result = await action({
           store: this.#opts.store,
           agent,
@@ -437,11 +482,38 @@ export class SubagentPool {
           run !== null && (run.runId !== before?.runId || run.status !== before?.status);
         if (!committed) child.failure = message(error);
       } finally {
+        await realmAgent?.close();
         child.live = false;
         delete child.abort;
         this.#publish();
       }
     })();
+  }
+
+  #buildAgent(
+    child: Child,
+    onRealm: (agent: RealmAgent) => void,
+  ): SteppableAgent | Promise<SteppableAgent> {
+    const completeTool = this.#completeTool(child.record.id);
+    const realm = this.#opts.realm;
+    if (!realm) {
+      return this.#opts.buildAgent!(structuredClone(child.record.spec), {
+        id: child.record.id,
+        completeTool,
+      });
+    }
+    const agent = new RealmAgent({
+      entry: realm.entry,
+      input: {
+        id: child.record.id,
+        spec: structuredClone(child.record.spec),
+      } satisfies SubagentRealmInput,
+      tools: [completeTool],
+      ...(realm.overrides ? { overrides: realm.overrides } : {}),
+      ...(realm.process ? { process: true } : {}),
+    });
+    onRealm(agent);
+    return agent;
   }
 
   /**
