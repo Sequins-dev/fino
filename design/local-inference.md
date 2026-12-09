@@ -318,8 +318,15 @@ the registry before any weight is read, and refusals throw an
 - **Unknown architecture.** `model_type`, `architectures`, or GGUF
   `general.architecture` matches no entry. The error names the value and lists
   the supported ones.
-- **Remote code.** `auto_map` is present, or the architecture needs
-  `trust_remote_code`. Custom Python is never executed or imitated.
+- **Remote code.** The architecture needs `trust_remote_code`: `auto_map` is
+  present and `model_type` or an `architectures` class matches no entry.
+  Custom Python is never executed or imitated. As in transformers without
+  `trust_remote_code`, an `auto_map` is ignored when `model_type` and
+  `architectures` match a registered entry, because the repository's copy of
+  the code is then never used. Phi-3's repositories still carry one from
+  before transformers shipped Phi-3. A `tokenizer_config.json` `auto_map` is
+  ignored on the same condition only when `tokenizer.json` describes the
+  tokenizer as data.
 - **Unrecognized configuration key.** Each entry consumes a known set of keys
   and declares the rest ignorable, either by name (for example
   `transformers_version`, `use_cache`, `initializer_range`) or from a shared
@@ -338,10 +345,12 @@ the registry before any weight is read, and refusals throw an
 Tests cover each refusal with a minimal fixture configuration.
 
 `UnsupportedModelError` and `ModelFileError` live in `internal:llm/errors`
-(#299). That PR makes the refusals that the files alone decide: remote code,
-weights only as PyTorch pickles, an adapter without its base model, and
-unimplemented pooling. The refusals that need the registry (architecture,
-configuration keys and values) land with it in P3b. The P3a GGUF runtime
+(#299). That PR makes the refusals that the files alone decide: weights only
+as PyTorch pickles, an adapter without its base model, and unimplemented
+pooling. It refuses an `auto_map` unless its caller says the architecture is
+native, since only the registry knows. The refusals that need the registry
+(architecture, configuration keys and values) land with it in P3b, which
+supplies that predicate. The P3a GGUF runtime
 (#294) refuses an unknown architecture, and any RoPE scaling type other than
 `none` and `linear`, with a plain `TypeError` until then. It reads llama3's
 per-frequency factors from the `rope_freqs.weight` tensor, as llama.cpp does.
