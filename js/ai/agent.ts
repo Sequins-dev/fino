@@ -210,6 +210,11 @@ export interface SteppableSession {
  * `fino:ai/realm-agent` runs the same loop inside an isolated Realm.
  */
 export interface SteppableAgent {
+  /**
+   * Names of the tools the agent declares, in declaration order. Durable
+   * drivers fingerprint these to detect a changed tool set across deploys.
+   */
+  readonly toolNames: readonly string[];
   /** Open a session seeded with `opts.history`. */
   createSession(opts?: { history?: MessageHistory }): SteppableSession;
 }

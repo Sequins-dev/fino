@@ -10,6 +10,8 @@ import { ModelStreamImpl } from 'internal:ai/shared';
 import { ImportMap } from 'fino:realm';
 import { memoryStore, type AtomicStore } from 'fino:store';
 import { v } from 'fino:validate';
+import { runAgent } from 'fino:ai/agent-workflow';
+import { workflow } from 'fino:workflow';
 
 const entry = new URL('./fixtures/realm-agent-child.ts', import.meta.url).pathname;
 const maliciousEntry = new URL('./fixtures/realm-agent-malicious.ts', import.meta.url).pathname;
@@ -258,6 +260,37 @@ describe('RealmAgent', () => {
       t.match(String(output), /not today|denied|rejected/i);
     } finally {
       await second.close();
+    }
+  });
+
+  it('runs under a durable workflow, fingerprinted by its host tools', async (t) => {
+    const lookup = defineTool<{ key: string }>({
+      name: 'lookup',
+      description: 'Parent-side lookup.',
+      parameters: v.object({ key: v.string() }),
+      execute: () => 'value',
+    });
+    const store = memoryStore();
+    const child = new RealmAgent({
+      entry,
+      input: { turns: [reply('flowed')] },
+      tools: [lookup],
+      overrides: fixtureImports,
+    });
+    t.deepEqual(child.toolNames, ['lookup']);
+    try {
+      const wf = workflow({
+        id: 'realm-flow',
+        async run(ctx) {
+          const result = await runAgent(ctx, { id: 'child', store, agent: child, input: 'go' });
+          return result.text ?? null;
+        },
+      });
+      const done = await wf.start(undefined, { store });
+      t.equal(done.status, 'done');
+      t.equal(done.result, 'flowed');
+    } finally {
+      await child.close();
     }
   });
 

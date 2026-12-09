@@ -644,12 +644,21 @@ export class RealmAgent implements SteppableAgent {
     });
   }
 
-  /** @internal Look up a host tool's parent-side descriptor. */
-  /** Names of the parent's host tools. */
+  /**
+   * Names of the parent's host tools, in declaration order. Tools the child
+   * defines for itself are invisible to the parent, so durable drivers
+   * fingerprint only these.
+   */
+  get toolNames(): readonly string[] {
+    return [...this.#hostTools.keys()];
+  }
+
+  /** @internal Names of the parent's host tools, for history checks. */
   get hostToolNames(): ReadonlySet<string> {
     return new Set(this.#hostTools.keys());
   }
 
+  /** @internal Look up a host tool's parent-side descriptor. */
   descriptor(name: string): HostToolDescriptor | undefined {
     return this.#descriptors.find((descriptor) => descriptor.name === name);
   }
