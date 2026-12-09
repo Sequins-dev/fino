@@ -15,7 +15,11 @@
 import { describe, it } from 'fino:test/test';
 import { Database, SqliteBusyError, SqliteError, sqliteAvailable } from 'fino:database/sqlite';
 import { Realm } from 'fino:realm';
-import { optionalSqlite } from 'internal:database/sqlite/bindings';
+import {
+  openOptionalSymbol,
+  optionalSqlite,
+  requireSqlite,
+} from 'internal:database/sqlite/bindings';
 import { _offloadsStarted } from 'internal:runtime/loop';
 import { env, execPath, exit, Process } from 'fino:process';
 import type sqliteChildFn from './realm/fixtures/sqlite-child-fn.ts';
@@ -397,6 +401,25 @@ describe('sqlite concurrency', () => {
       const row = await db.prepare('SELECT count(*) AS n FROM t').get();
       t.equal(Number(row!.n), 2000, `busyTimeoutMs ${busyTimeoutMs}: every statement ran`);
     }
+  });
+
+  it('binds a missing optional symbol as null without failing the library load', async (t) => {
+    t.equal(
+      openOptionalSymbol('fino_sqlite3_no_such_symbol', ['pointer'], 'i32'),
+      null,
+      'a symbol this libsqlite3 lacks binds as null',
+    );
+    t.equal(
+      typeof openOptionalSymbol('sqlite3_libversion_number', [], 'i32'),
+      'function',
+      'a present symbol still binds',
+    );
+    t.ok(
+      (requireSqlite().symbols.sqlite3_libversion_number!() as number) > 0,
+      'the main symbol table is still loaded',
+    );
+    await using db = await Database.open(':memory:');
+    t.equal(Number((await db.prepare('SELECT 1 AS one').get())!.one), 1, 'SQLite still works');
   });
 
   it('waits only in autocommit mode when libsqlite3 lacks sqlite3_txn_state', async (t) => {
