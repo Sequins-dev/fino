@@ -7,6 +7,8 @@
 import { describe, it } from 'fino:test/test';
 import { topic } from 'fino:context/topic';
 import { Socket, type Address } from 'fino:net/socket';
+import { TlsSocket } from 'fino:net/tls';
+import * as loop from 'internal:runtime/loop';
 import { lookupAll } from 'fino:net/dns';
 import { runtimeTopicName } from 'internal:diagnostics';
 import { dial, type DialOptions } from 'internal:net/connect';
@@ -437,6 +439,34 @@ describe('dial telemetry', () => {
     }
   });
 
+  it('closes the lookup span with an error when the dial is aborted mid-resolution', async (t) => {
+    const events: string[] = [];
+    const handles = (['start', 'end', 'error'] as const).map((phase) =>
+      topic(runtimeTopicName('dns', 'lookup', phase)).subscribe((raw) => {
+        const event = raw as { lookupId?: string; error?: unknown };
+        if (event.lookupId !== 'dns-mid') return;
+        events.push(phase === 'error' ? `error:${(event.error as Error).message}` : phase);
+      }),
+    );
+    try {
+      const h = harness();
+      const controller = new AbortController();
+      const dialing = dial({
+        hostname: 'example.test',
+        port: 80,
+        trace: { id: 'mid' },
+        signal: controller.signal,
+        ...h.options,
+      });
+      await tick();
+      controller.abort(new Error('caller gave up'));
+      await t.rejects(() => dialing, /caller gave up/);
+      t.deepEqual(events, ['start', 'error:caller gave up'], 'the span ends exactly once');
+    } finally {
+      for (const handle of handles) handle.dispose();
+    }
+  });
+
   it('publishes a lookup pair for IP literals without resolver I/O', async (t) => {
     const events: { topic: string; hostname?: string | undefined; address?: string }[] = [];
     const handles = (['start', 'end', 'error'] as const).map((phase) =>
@@ -498,6 +528,77 @@ describe('dial over loopback', () => {
       );
       socket.close();
       (await listener.accept())?.close();
+    } finally {
+      listener.close();
+    }
+  });
+
+  it('Socket.connect aborted while its SYN is unanswered withdraws the watch', async (t) => {
+    // TEST-NET-1 (RFC 5737) is unrouted: the SYN goes unanswered, so the
+    // connect is still pending in writableOrAbort() when the signal fires.
+    const blackhole = { family: 'ipv4' as const, ip: '192.0.2.1', port: 9 };
+    const writesBefore = loop._activeHandleCounts().writes;
+    const controller = new AbortController();
+    const reason = new Error('stop connecting');
+    const connecting = Socket.connect(blackhole, { signal: controller.signal });
+    const timer = setTimeout(() => controller.abort(reason), 100);
+    const outcome = await within(
+      connecting.then(
+        (socket) => {
+          socket.close();
+          return null;
+        },
+        (error: unknown) => error,
+      ),
+      3_000,
+      'connect after abort',
+    );
+    clearTimeout(timer);
+    if (outcome !== reason) {
+      // A host with no route at all refuses before the abort; nothing to test.
+      t.ok(outcome instanceof Error, 'the network refused the connect before the abort');
+      return;
+    }
+    t.equal(loop._activeHandleCounts().writes, writesBefore, 'the write watch was withdrawn');
+  });
+
+  it('TlsSocket.upgrade settles on abort during a stalled handshake', async (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    try {
+      const peerClosed = (async () => {
+        const peer = await listener.accept();
+        if (peer === null) throw new Error('expected a connection');
+        const [reader] = peer.split();
+        for await (const _chunk of reader as AsyncIterable<unknown>) {
+          // Swallow the ClientHello and never answer.
+        }
+        peer.close();
+      })();
+      const socket = await Socket.connect(listener.address);
+      const controller = new AbortController();
+      const reason = new Error('handshake abandoned');
+      const upgrading = TlsSocket.upgrade(socket, {
+        rejectUnauthorized: false,
+        signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(reason), 100);
+      const error = await within(
+        upgrading.then(
+          () => null,
+          (e: unknown) => e,
+        ),
+        3_000,
+        'TLS upgrade after abort',
+      );
+      t.equal(error, reason, 'the handshake rejects with the abort reason');
+      socket.close();
+      await within(peerClosed, 3_000, 'peer EOF after closing the abandoned socket');
+      t.equal(
+        loop._activeHandleCounts().reads,
+        readsBefore,
+        'no readiness watch outlives the dial',
+      );
     } finally {
       listener.close();
     }

@@ -254,10 +254,17 @@ export function createTlsServerContext(opts: TlsServerContextOptions): {
 // ---------------------------------------------------------------------------
 // Async TLS handshake helper
 // ---------------------------------------------------------------------------
+/**
+ * Drive a non-blocking handshake to completion. `signal` abandons it: the
+ * pending readiness watch is withdrawn, the WANT_WRITE fallback timer is
+ * cancelled, and the call rejects with the signal's reason so the caller can
+ * free the SSL objects before the descriptor is closed.
+ */
 async function _doHandshake(
   ssl: object,
   fd: number,
   handshakeFn: (ssl: object) => number | Promise<number>,
+  signal?: AbortSignal,
 ): Promise<void> {
   // Ensure fd is non-blocking — required for the non-blocking SSL_connect/SSL_accept loop.
   // connectTcp and accept already set non-blocking mode, but upgrade() may receive an
@@ -266,21 +273,25 @@ async function _doHandshake(
   let iter = 0;
   while (true) {
     iter++;
+    if (signal?.aborted) throw signal.reason;
     const ret = await handshakeFn(ssl);
     if (ret === 1) {
       return;
     }
     const err = openssl.sslGetError(ssl, ret);
     if (err === openssl.SSL_ERROR_WANT_READ) {
-      await loop.readable(fd);
+      await loop.readableOrAbort(fd, signal);
     } else if (err === openssl.SSL_ERROR_WANT_WRITE) {
       // Use a timeout fallback: on macOS, kqueue may not deliver EVFILT_WRITE
       // when the peer RSTs while we're write-blocked during handshake. Without
       // this, the fd leaks (sslFree and fd close never happen).
       const t = loop.timeout(100);
-      await Promise.race([loop.writable(fd), t]);
-      t.cancel();
-      loop.removeWrite(fd);
+      try {
+        await Promise.race([loop.writableOrAbort(fd, signal), t]);
+      } finally {
+        t.cancel();
+        loop.removeWrite(fd);
+      }
     } else {
       throw new Error('TLS handshake failed (error=' + err + '): ' + openssl.getErrorString());
     }
@@ -788,7 +799,7 @@ export class TlsSocket extends Socket {
       opts,
       addr.family === 'ipv4' || addr.family === 'ipv6' ? addr.ip : null,
     );
-    const fd = await connectTcp(addr);
+    const fd = await connectTcp(addr, opts);
     try {
       return await TlsSocket._handshakeClient(fd, addr, hostname, opts);
     } catch (e) {
@@ -802,6 +813,10 @@ export class TlsSocket extends Socket {
    *
    * On failure, the original socket fd remains caller-owned. This allows the
    * caller to decide whether to close or recover it.
+   *
+   * `opts.signal` abandons a pending handshake: its readiness watch is
+   * withdrawn, the SSL objects are freed, and the call rejects with the
+   * signal's reason, leaving the fd for the caller to close.
    *
    * ```ts no_run
    * const raw = await Socket.connect(addr);
@@ -896,7 +911,7 @@ export class TlsSocket extends Socket {
       openssl.sslSetHostname(ssl, hostname);
     }
     try {
-      await _doHandshake(ssl, fd, openssl.sslConnect);
+      await _doHandshake(ssl, fd, openssl.sslConnect, opts.signal);
     } catch (e) {
       openssl.sslFree(ssl);
       openssl.sslCtxFree(sslCtx);

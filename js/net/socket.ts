@@ -2043,8 +2043,7 @@ export async function connectTcp(addr: Address, opts: ConnectOptions = {}): Prom
     // Non-blocking connect returns immediately (EINPROGRESS).
     // Wait for writable, then check SO_ERROR for the actual result.
     connect(fd, addr);
-    if (signal === undefined) await loop.writable(fd);
-    else await writableOrAbort(fd, signal);
+    await loop.writableOrAbort(fd, signal);
     const errBuf = getsockopt(fd, SOL_SOCKET, SO_ERROR);
     const errno = new DataView(errBuf).getInt32(0, true);
     if (errno !== 0) {
@@ -2055,23 +2054,6 @@ export async function connectTcp(addr: Address, opts: ConnectOptions = {}): Prom
     close(fd);
     throw err;
   }
-}
-/**
- * Wait for `fd` to become writable, or reject with `signal.reason` after
- * withdrawing the readiness watch so the caller can close the descriptor.
- */
-function writableOrAbort(fd: number, signal: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      loop.removeWrite(fd);
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    loop.writable(fd).then(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    });
-  });
 }
 // ---------------------------------------------------------------------------
 // Socket — bidirectional connection that splits into Reader + Writer
