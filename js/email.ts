@@ -218,6 +218,13 @@ function list(value: EmailAddress | EmailAddress[]): string[] {
   return Array.isArray(value) ? value : [value];
 }
 
+/**
+ * Reply bounds. RFC 5321 §4.5.3.1.5 limits a reply line to 512 octets; the
+ * slack covers lenient servers while keeping a hostile one from growing the
+ * buffer or the continuation list without end.
+ */
+const MAX_REPLY_LINE = 4096;
+const MAX_REPLY_LINES = 256;
 /** RFC 5322 msg-id: `<left@right>`, printable ASCII without whitespace or angle brackets. */
 const MESSAGE_ID = /^<[\x21-\x3b\x3d\x3f-\x7e]+@[\x21-\x3b\x3d\x3f-\x7e]+>$/;
 /** RFC 2046 bchars, leaving room for the `-alt` suffix within the 70-character limit. */
@@ -488,7 +495,12 @@ export interface SmtpConnectOptions {
   allowInsecureAuth?: boolean;
   /** Name announced in `EHLO`; defaults to `localhost`. */
   localName?: string;
-  /** Deadline in milliseconds for connecting, TLS, greeting, and authentication. */
+  /**
+   * Deadline in milliseconds for connecting, TLS, greeting, and authentication.
+   * Without it, the connect (including an implicit-TLS handshake) and the
+   * STARTTLS handshake are each bounded by `commandTimeoutMs`, so a server
+   * that stalls mid-handshake cannot hang `connect()`.
+   */
   timeoutMs?: number;
   /**
    * Deadline in milliseconds for each command write and each reply on the
@@ -562,6 +574,8 @@ export class SmtpClient implements EmailTransport {
   #extensions = new Map<string, string>();
   #queue: Promise<unknown> = Promise.resolve();
   #closed = false;
+  // Set by close(): new sends are refused while queued ones still run.
+  #closing: Promise<void> | null = null;
   #commandTimeoutMs: number | undefined = undefined;
   #closeTimeoutMs = 5_000;
   #lastCommand = 'greeting';
@@ -621,12 +635,17 @@ export class SmtpClient implements EmailTransport {
         port,
         tls: security === 'tls' ? (options.tls ?? {}) : null,
         signal: scope.signal,
-        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        // Without timeoutMs the per-command deadline bounds the connect and
+        // any implicit-TLS handshake, so a stalled peer cannot hang it.
+        timeoutMs: options.timeoutMs ?? client.#commandTimeoutMs,
         timeoutMessage: 'SMTP connection timeout',
       });
       client.#hostname = options.hostname;
       client.#attach(socket, security === 'tls');
-      await withAbort(() => client.#open(options, security, port, localName), scope.signal);
+      await withAbort(
+        () => client.#open(options, security, port, localName, scope.signal),
+        scope.signal,
+      );
       return client;
     } catch (error) {
       client.#closed = true;
@@ -669,6 +688,7 @@ export class SmtpClient implements EmailTransport {
     security: 'tls' | 'starttls' | 'none',
     port: number,
     localName: string,
+    signal: AbortSignal,
   ): Promise<void> {
     await this.#expect(220);
     await this.#ehlo(localName);
@@ -683,10 +703,15 @@ export class SmtpClient implements EmailTransport {
       // RFC 3207 §4.2: anything already buffered was sent before TLS and must
       // not be trusted as part of the secured session.
       if (this.#buffer !== '') throw new Error('SMTP server sent data before the TLS handshake');
+      // The handshake is one more exchange: bounded by the per-command
+      // deadline and cancelled with connection setup.
       const secured = await upgradeTls(this.#socket as Socket, {
         hostname: options.hostname,
         port,
         tls: options.tls ?? null,
+        signal,
+        timeoutMs: this.#commandTimeoutMs,
+        timeoutMessage: 'SMTP STARTTLS handshake timed out',
       });
       this.#attach(secured, true);
       await this.#ehlo(localName);
@@ -706,6 +731,9 @@ export class SmtpClient implements EmailTransport {
   async #readLine(): Promise<string> {
     for (;;) {
       const newline = this.#buffer.indexOf('\n');
+      if (newline > MAX_REPLY_LINE || (newline < 0 && this.#buffer.length > MAX_REPLY_LINE)) {
+        throw new Error(`SMTP reply line exceeds ${MAX_REPLY_LINE} characters`);
+      }
       if (newline >= 0) {
         const line = this.#buffer.slice(0, newline).replace(/\r$/, '');
         this.#buffer = this.#buffer.slice(newline + 1);
@@ -730,6 +758,9 @@ export class SmtpClient implements EmailTransport {
       if (!/^\d{3}([ -]|$)/.test(line)) throw new Error(`SMTP malformed reply: ${line}`);
       lines.push(line.slice(4));
       if (line[3] !== '-') return { code, lines };
+      if (lines.length >= MAX_REPLY_LINES) {
+        throw new Error(`SMTP reply exceeds ${MAX_REPLY_LINES} lines`);
+      }
     }
   }
 
@@ -842,6 +873,11 @@ export class SmtpClient implements EmailTransport {
     message: EmailMessage,
     options: { username?: string; password?: string } = {},
   ): Promise<EmailSendResult> {
+    // Checked now, not when the queued send starts: a send made before
+    // close() still runs, and one made after it is refused.
+    if (this.#closed || this.#closing !== null) {
+      return Promise.reject(new Error('SMTP client is closed'));
+    }
     const run = this.#queue.then(() => this.#send(message, options));
     this.#queue = run.catch(() => {});
     return run;
@@ -901,9 +937,16 @@ export class SmtpClient implements EmailTransport {
    * closed when it expires, failing anything still pending). Idempotent; a
    * client built from a caller-supplied connection is only marked closed.
    */
-  async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
+  close(): Promise<void> {
+    if (this.#closing !== null) return this.#closing;
+    if (this.#closed) return Promise.resolve();
+    this.#closing = this.#close().finally(() => {
+      this.#closed = true;
+    });
+    return this.#closing;
+  }
+
+  async #close(): Promise<void> {
     const socket = this.#socket;
     if (socket === null) {
       await this.#queue;

@@ -69,6 +69,10 @@ interface ServerOptions {
   rejectRecipient?: string;
   /** Never answer this verb (the connection stays open). */
   stallOn?: string;
+  /** Answer STARTTLS with 220, then never run the TLS handshake. */
+  stallTls?: boolean;
+  /** Raw greeting to send instead of the default 220 line. */
+  greeting?: string;
 }
 
 /** Minimal scripted SMTP server; records every command line it receives. */
@@ -83,7 +87,7 @@ function smtpServer(options: ServerOptions = {}) {
     if (socket === null) return;
     conn = lineConn(socket);
     if (options.greet === false) return;
-    await conn.send('220 mx.example.test ESMTP\r\n');
+    await conn.send(options.greeting ?? '220 mx.example.test ESMTP\r\n');
     for (;;) {
       const line = await conn.line();
       if (line === null) return;
@@ -101,6 +105,7 @@ function smtpServer(options: ServerOptions = {}) {
         await conn.send(text.slice(7));
       } else if (verb === 'STARTTLS') {
         await conn.send('220 ready\r\n');
+        if (options.stallTls) return;
         await conn.startTls();
       } else if (verb === 'AUTH') await conn.send('235 ok\r\n');
       else if (verb === 'MAIL' || verb === 'RSET') await conn.send('250 ok\r\n');
@@ -377,6 +382,128 @@ describe('SmtpClient sessions: recipients, SMTPUTF8, and deadlines', () => {
       await within(client.close(), 3_000, 'close()');
       await within(server.done, 3_000, 'server seeing the socket close');
       t.equal(server.commands.at(-1), 'QUIT');
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe('SmtpClient handshake deadlines, close ordering, and reply bounds', () => {
+  it(
+    'bounds a stalled STARTTLS handshake by commandTimeoutMs without timeoutMs',
+    { skip: skipTls },
+    async (t) => {
+      const server = smtpServer({ extensions: ['STARTTLS'], stallTls: true });
+      try {
+        await t.rejects(
+          () =>
+            within(
+              SmtpClient.connect({
+                hostname: '127.0.0.1',
+                port: server.port,
+                commandTimeoutMs: 200,
+              }),
+              5_000,
+              'connect() with a stalled STARTTLS handshake',
+            ),
+          (error: unknown) =>
+            (error as Error).name === 'TimeoutError' &&
+            (error as Error).message === 'SMTP STARTTLS handshake timed out',
+        );
+      } finally {
+        server.close();
+      }
+    },
+  );
+
+  it(
+    'cancels a stalled STARTTLS handshake with the connect signal',
+    { skip: skipTls },
+    async (t) => {
+      const server = smtpServer({ extensions: ['STARTTLS'], stallTls: true });
+      try {
+        const controller = new AbortController();
+        const reason = new Error('stop connecting');
+        setTimeout(() => controller.abort(reason), 200);
+        await t.rejects(
+          () =>
+            within(
+              SmtpClient.connect({
+                hostname: '127.0.0.1',
+                port: server.port,
+                signal: controller.signal,
+              }),
+              5_000,
+              'connect() after abort',
+            ),
+          (error: unknown) => error === reason,
+        );
+      } finally {
+        server.close();
+      }
+    },
+  );
+
+  it('bounds a stalled implicit-TLS handshake without timeoutMs', { skip: skipTls }, async (t) => {
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const port = (listener.address as { port: number }).port;
+    // Accept and never answer the ClientHello.
+    const accepted = listener.accept();
+    try {
+      await t.rejects(
+        () =>
+          within(
+            SmtpClient.connect({
+              hostname: '127.0.0.1',
+              port,
+              security: 'tls',
+              tls: { rejectUnauthorized: false },
+              commandTimeoutMs: 200,
+            }),
+            5_000,
+            'connect() with a stalled implicit-TLS handshake',
+          ),
+        (error: unknown) => (error as Error).name === 'TimeoutError',
+      );
+    } finally {
+      (await accepted)?.close();
+      listener.close();
+    }
+  });
+
+  it('lets a send made before close() finish, then refuses new sends', async (t) => {
+    const server = smtpServer();
+    try {
+      const client = await plain(server.port);
+      const sending = client.send(message('b@example.test'));
+      await client.close();
+      t.deepEqual((await sending).accepted, ['b@example.test'], 'the in-flight send completed');
+      await t.rejects(() => client.send(message('c@example.test')), /closed/);
+      await within(server.done, 3_000, 'server seeing QUIT');
+      t.deepEqual(
+        server.commands.map((c) => c.split(/[ :]/)[0]),
+        ['EHLO', 'MAIL', 'RCPT', 'DATA', 'QUIT'],
+        'QUIT follows the queued transaction',
+      );
+      t.equal(server.messages.length, 1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('rejects an over-long reply line', async (t) => {
+    const server = smtpServer({ greeting: `220 ${'a'.repeat(5_000)}\r\n` });
+    try {
+      await t.rejects(() => plain(server.port), /reply line exceeds 4096 characters/);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('rejects a reply with unbounded continuation lines', async (t) => {
+    const server = smtpServer({ greeting: '220-more\r\n'.repeat(300) + '220 done\r\n' });
+    try {
+      await t.rejects(() => plain(server.port), /reply exceeds 256 lines/);
     } finally {
       server.close();
     }
