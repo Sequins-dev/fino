@@ -17,7 +17,20 @@
  *
  * Control tokens, user-defined tokens, and the end-of-generation tokens
  * llama.cpp recognizes by name become added tokens, matched before the model
- * runs.
+ * runs. GGUF stores no per-token strip attributes, only `token_type`, so the
+ * lstrip/rstrip flags follow llama.cpp's per-model rules (see
+ * {@link stripRules}).
+ *
+ * The SentencePiece space prefix follows the Hugging Face tokenizer the GGUF
+ * was converted from. The converter writes `tokenizer.ggml.add_space_prefix`
+ * for a Llama-family model only when its `tokenizer_config.json` sets
+ * `add_prefix_space`, which makes Hugging Face use a non-legacy `Metaspace`
+ * that prefixes only the start of the input, and only when it does not
+ * already begin with a space. Without the key, every text segment, including
+ * one that follows a special token, gets the prefix, as in the legacy
+ * normalizer and in llama.cpp. llama.cpp applies the legacy rule to both, so
+ * for vocabularies such as Mistral v0.3's it differs from Hugging Face; this
+ * module keeps the Hugging Face ids the model was trained on.
  *
  * @internal
  */
@@ -176,8 +189,8 @@ export interface GgufVocab {
   readonly tokenizer: Tokenizer;
   /**
    * The bytes a token contributes to generated text, as llama.cpp's
-   * `token_to_piece` renders them. Control tokens render only when `special`
-   * is set. A multi-byte character may span tokens, so decode the
+   * `token_to_piece` renders them. Control and unknown tokens render their text
+   * only when `special` is set; unused tokens render nothing. A multi-byte character may span tokens, so decode the
    * concatenation with a streaming `TextDecoder`.
    */
   pieceBytes(id: number, special?: boolean): Uint8Array;
@@ -309,6 +322,58 @@ function checkId(id: number | null, size: number): number | null {
   return id === null || id < 0 || id >= size ? null : id;
 }
 
+/** Per-token strip flags for the added tokens of one vocabulary. */
+export interface StripRule {
+  readonly lstrip: ReadonlySet<number>;
+  readonly rstrip: ReadonlySet<number>;
+}
+
+/**
+ * The added-token strip flags llama.cpp sets by model, tokenizer, and
+ * architecture name (`llama_vocab::impl::load`):
+ *
+ * - Jina v2 vocabularies and the `nomic-bert-moe` and `jina-bert-v3`
+ *   architectures lstrip `<mask>`; ModernBERT lstrips `[MASK]`.
+ * - Phi-3 rstrips every added token except `<unk>`, `<s>`, and
+ *   `<|endoftext|>`, so `<|user|>\n` and `<|end|>\n` swallow the newline.
+ *   llama.cpp recognizes Phi-3 by a `phi-3` or `phi3` model name; the
+ *   current converter names it "Phi 3 …", so the `phi3` architecture
+ *   counts too, which matches the Hugging Face tokenizer.
+ */
+export function stripRules(
+  metadata: ReadonlyMap<string, GgufValue>,
+  tokens: readonly string[],
+  added: readonly number[],
+): StripRule {
+  const text = (key: string) => {
+    const value = metadata.get(key);
+    return typeof value === 'string' ? value : '';
+  };
+  const name = text('general.name').toLowerCase();
+  const pre = text('tokenizer.ggml.pre');
+  const arch = text('general.architecture');
+  const has = (value: string, parts: readonly string[]) =>
+    parts.some((part) => value.includes(part));
+  const idOf = (content: string) => {
+    const id = tokens.indexOf(content);
+    return id < 0 ? [] : [id];
+  };
+  if (
+    has(pre, ['jina-v2-de', 'jina-v2-es', 'jina-v2-code']) ||
+    has(arch, ['nomic-bert-moe', 'jina-bert-v3'])
+  ) {
+    return { lstrip: new Set(idOf('<mask>')), rstrip: new Set() };
+  }
+  if (has(name, ['phi-3', 'phi3']) || arch === 'phi3') {
+    const rstrip = new Set([...added, ...idOf('</s>')]);
+    for (const content of ['<unk>', '<s>', '<|endoftext|>'])
+      for (const id of idOf(content)) rstrip.delete(id);
+    return { lstrip: new Set(), rstrip };
+  }
+  if (name.includes('modern-bert')) return { lstrip: new Set(idOf('[MASK]')), rstrip: new Set() };
+  return { lstrip: new Set(), rstrip: new Set() };
+}
+
 /** Build the tokenizer and generation metadata from a GGUF file's metadata. */
 export function ggufVocab(metadata: ReadonlyMap<string, GgufValue>): GgufVocab {
   const model = metadata.get('tokenizer.ggml.model');
@@ -377,24 +442,27 @@ export function ggufVocab(metadata: ReadonlyMap<string, GgufValue>): GgufVocab {
   const addBos =
     flag(metadata, 'tokenizer.ggml.add_bos_token') ?? (model === 'llama' || family!.addBos);
   const addEos = flag(metadata, 'tokenizer.ggml.add_eos_token') ?? false;
-  const addSpacePrefix = flag(metadata, 'tokenizer.ggml.add_space_prefix') ?? model === 'llama';
+  const declaredSpacePrefix = flag(metadata, 'tokenizer.ggml.add_space_prefix');
+  const addSpacePrefix = declaredSpacePrefix ?? model === 'llama';
 
-  const added: AddedTokenSpec[] = [];
+  const addedIds: number[] = [];
   for (let i = 0; i < size; i++) {
     const type = tokenTypes[i];
     const isUnknown = type === TOKEN_TYPE.unknown || i === unkId;
     if (type !== TOKEN_TYPE.control && type !== TOKEN_TYPE.userDefined && !isUnknown) continue;
     if (tokens[i] === '') continue;
-    added.push({
-      id: i,
-      content: tokens[i]!,
-      single_word: false,
-      lstrip: false,
-      rstrip: false,
-      normalized: false,
-      special: type !== TOKEN_TYPE.userDefined,
-    });
+    addedIds.push(i);
   }
+  const strip = stripRules(metadata, tokens, addedIds);
+  const added: AddedTokenSpec[] = addedIds.map((i) => ({
+    id: i,
+    content: tokens[i]!,
+    single_word: false,
+    lstrip: strip.lstrip.has(i),
+    rstrip: strip.rstrip.has(i),
+    normalized: false,
+    special: tokenTypes[i] !== TOKEN_TYPE.userDefined,
+  }));
 
   let spec: TokenizerSpec;
   if (model === 'gpt2') {
@@ -423,13 +491,19 @@ export function ggufVocab(metadata: ReadonlyMap<string, GgufValue>): GgufVocab {
     const scores = numberArray(metadata, 'tokenizer.ggml.scores', size);
     if (!scores) fail('tokenizer.ggml.scores is missing');
     const escape = { type: 'Replace', pattern: { String: ' ' }, content: '▁' };
+    // An explicit prefix flag means Hugging Face's non-legacy Metaspace; see the module comment.
+    const firstOnly = declaredSpacePrefix === true;
     spec = {
       version: '1.0',
       added_tokens: added,
-      normalizer: addSpacePrefix
-        ? { type: 'Sequence', normalizers: [{ type: 'Prepend', prepend: '▁' }, escape] }
-        : escape,
-      pre_tokenizer: null,
+      normalizer: firstOnly
+        ? null
+        : addSpacePrefix
+          ? { type: 'Sequence', normalizers: [{ type: 'Prepend', prepend: '▁' }, escape] }
+          : escape,
+      pre_tokenizer: firstOnly
+        ? { type: 'Metaspace', replacement: '▁', prepend_scheme: 'first', split: false }
+        : null,
       post_processor: postProcessor(bosId, eosId, addBos, addEos, tokens),
       decoder: {
         type: 'Sequence',
@@ -474,7 +548,6 @@ export function ggufVocab(metadata: ReadonlyMap<string, GgufValue>): GgufVocab {
     return Uint8Array.from(bytes);
   };
   const EMPTY = new Uint8Array(0);
-  const UNKNOWN_PIECE = encoder.encode('▅');
 
   return {
     model,
@@ -496,16 +569,19 @@ export function ggufVocab(metadata: ReadonlyMap<string, GgufValue>): GgufVocab {
       if (!Number.isInteger(token) || token < 0 || token >= size) {
         throw new RangeError(`token ${token} is outside the ${size}-token vocabulary`);
       }
+      // Mirrors llama_vocab::impl::token_to_piece: unknown and control tokens
+      // show their text only when special tokens are rendered, and unused,
+      // undefined, or (for gpt2) byte tokens render as nothing.
       const type = tokenTypes[token];
-      if (type === TOKEN_TYPE.control) return special ? encoder.encode(tokens[token]) : EMPTY;
-      if (type === TOKEN_TYPE.unknown)
-        return model === 'llama' ? UNKNOWN_PIECE : special ? encoder.encode(tokens[token]) : EMPTY;
+      if (type === TOKEN_TYPE.control || type === TOKEN_TYPE.unknown)
+        return special ? encoder.encode(tokens[token]) : EMPTY;
       if (type === TOKEN_TYPE.userDefined) return encoder.encode(tokens[token]);
+      if (type === TOKEN_TYPE.normal) return (pieces[token] ??= normalPiece(tokens[token]!));
       if (type === TOKEN_TYPE.byte && model === 'llama') {
         const hex = /^<0x([0-9A-Fa-f]{2})>$/.exec(tokens[token]!);
         if (hex) return Uint8Array.of(parseInt(hex[1]!, 16));
       }
-      return (pieces[token] ??= normalPiece(tokens[token]!));
+      return EMPTY;
     },
   };
 }

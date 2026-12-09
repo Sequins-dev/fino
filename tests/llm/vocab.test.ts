@@ -1,15 +1,18 @@
 import { describe, it } from 'fino:test/test';
-import { openGguf, type GgufValue } from 'fino:format/gguf';
+import { decompress } from 'fino:compress';
+import { DiskFileSystem } from 'fino:file';
+import { openGguf, parseGguf, type GgufValue } from 'fino:format/gguf';
 import { env, Process } from 'fino:process';
 import { byteAlphabet, Tokenizer } from 'fino:text/tokenizer';
 import {
   ggufVocab,
   sentencePieceMerges,
+  stripRules,
   SUPPORTED_PRE_TOKENIZERS,
   TOKEN_TYPE,
 } from 'internal:llm/vocab';
 
-const { normal, unknown, control, userDefined, byte } = TOKEN_TYPE;
+const { normal, unknown, control, userDefined, unused, byte } = TOKEN_TYPE;
 const decoder = new TextDecoder();
 
 // A byte-level BPE vocabulary: ids 0-255 are the bytes, then merges and specials.
@@ -83,6 +86,28 @@ function spmMetadata(
 
 const encode = (metadata: Map<string, GgufValue>, text: string) =>
   ggufVocab(metadata).tokenizer.encode(text).ids;
+
+// Append tokens (text, type, score) to a vocabulary built by one of the helpers above.
+function withTokens(
+  metadata: Map<string, GgufValue>,
+  extra: readonly (readonly [string, number])[],
+): Map<string, number> {
+  const tokens = [...(metadata.get('tokenizer.ggml.tokens') as string[])];
+  const types = [...(metadata.get('tokenizer.ggml.token_type') as Int32Array)];
+  const scores = metadata.get('tokenizer.ggml.scores') as Float32Array | undefined;
+  const values = scores ? [...scores] : null;
+  const ids = new Map<string, number>();
+  for (const [text, type] of extra) {
+    ids.set(text, tokens.length);
+    tokens.push(text);
+    types.push(type);
+    values?.push(0);
+  }
+  metadata.set('tokenizer.ggml.tokens', tokens);
+  metadata.set('tokenizer.ggml.token_type', Int32Array.from(types));
+  if (values) metadata.set('tokenizer.ggml.scores', Float32Array.from(values));
+  return ids;
+}
 
 describe('internal:llm/vocab — byte-level BPE (gpt2)', () => {
   it('encodes with the merges, control tokens, and user-defined tokens', (t) => {
@@ -216,13 +241,140 @@ describe('internal:llm/vocab — SentencePiece (llama)', () => {
     t.deepEqual([...vocab.pieceBytes(3 + 0x0a)], [0x0a]);
     t.equal(vocab.pieceBytes(1).length, 0);
     t.equal(decoder.decode(vocab.pieceBytes(1, true)), '<s>');
-    t.equal(
-      decoder.decode(vocab.pieceBytes(0)),
-      '▅',
-      'the unknown token renders as llama.cpp does',
-    );
+    t.equal(vocab.pieceBytes(0).length, 0, 'the unknown token is hidden, as llama.cpp does');
+    t.equal(decoder.decode(vocab.pieceBytes(0, true)), '<unk>', 'and shown with special tokens');
     t.deepEqual([vocab.bosId, vocab.eosId, vocab.unkId, vocab.padId], [1, 2, 0, null]);
     t.deepEqual([...vocab.eogIds], [2]);
+  });
+
+  it('renders unused and undefined tokens as nothing, as llama.cpp does', (t) => {
+    const { metadata } = spmMetadata();
+    const ids = withTokens(metadata, [
+      ['<unused0>', unused],
+      ['undefined', 0],
+    ]);
+    const vocab = ggufVocab(metadata);
+    for (const id of ids.values()) {
+      t.equal(vocab.pieceBytes(id).length, 0);
+      t.equal(vocab.pieceBytes(id, true).length, 0, 'even when special tokens are shown');
+    }
+    const gpt2 = gpt2Metadata();
+    const gpt2Ids = withTokens(gpt2, [
+      ['<unk>', unknown],
+      ['<0x41>', byte],
+    ]);
+    const bpe = ggufVocab(gpt2);
+    t.equal(bpe.pieceBytes(gpt2Ids.get('<unk>')!).length, 0);
+    t.equal(decoder.decode(bpe.pieceBytes(gpt2Ids.get('<unk>')!, true)), '<unk>');
+    t.equal(bpe.pieceBytes(gpt2Ids.get('<0x41>')!).length, 0, 'byte tokens exist only in SPM');
+  });
+
+  it('prefixes only the start of the input when the GGUF declares add_space_prefix', (t) => {
+    const declared = spmMetadata(undefined, { 'tokenizer.ggml.add_space_prefix': true });
+    const { ids } = declared;
+    t.deepEqual(encode(declared.metadata, 'a'), [1, ids.spaceA]);
+    t.deepEqual(encode(declared.metadata, ' a'), [1, ids.spaceA], 'no second mark');
+    t.deepEqual(encode(declared.metadata, '<s>a</s>a'), [1, 1, ids.a, 2, ids.a]);
+    t.deepEqual(encode(declared.metadata, '<s> a'), [1, 1, ids.spaceA]);
+    t.equal(ggufVocab(declared.metadata).tokenizer.decode([1, ids.spaceA, ids.a]), 'aa');
+    // Without the key every segment gets the prefix, as in the legacy normalizer.
+    const legacy = spmMetadata();
+    t.deepEqual(encode(legacy.metadata, ' a'), [1, ids.space, ids.spaceA]);
+    t.deepEqual(encode(legacy.metadata, '<s>a</s>a'), [1, 1, ids.spaceA, 2, ids.spaceA]);
+  });
+
+  it('rstrips Phi-3 added tokens, as llama.cpp does', (t) => {
+    const phi3 = (extra: Record<string, GgufValue>) => {
+      const { metadata, ids } = spmMetadata(undefined, extra);
+      const added = withTokens(metadata, [
+        ['<|endoftext|>', control],
+        ['<|user|>', control],
+        ['<|assistant|>', control],
+        ['<|system|>', control],
+        ['<|end|>', control],
+        ['<|tool|>', userDefined],
+      ]);
+      return { metadata, ids, added };
+    };
+    for (const extra of [
+      { 'general.architecture': 'phi3' },
+      { 'general.name': 'Phi-3 mini' },
+      { 'general.name': 'my-PHI3-finetune' },
+    ]) {
+      const { metadata, ids, added } = phi3(extra);
+      const vocab = ggufVocab(metadata);
+      const user = added.get('<|user|>')!;
+      const end = added.get('<|end|>')!;
+      const assistant = added.get('<|assistant|>')!;
+      t.deepEqual(
+        vocab.tokenizer.encode('<|user|>\na<|end|>\n<|assistant|>\n', { addSpecialTokens: false })
+          .ids,
+        [user, ids.spaceA, end, assistant],
+        JSON.stringify(extra),
+      );
+      const flags = new Map(
+        (vocab.spec.added_tokens as { content: string; rstrip: boolean }[]).map((token) => [
+          token.content,
+          token.rstrip,
+        ]),
+      );
+      for (const content of [
+        '<|user|>',
+        '<|assistant|>',
+        '<|system|>',
+        '<|end|>',
+        '</s>',
+        '<|tool|>',
+      ])
+        t.equal(flags.get(content), true, content);
+      for (const content of ['<unk>', '<s>', '<|endoftext|>']) t.equal(flags.get(content), false);
+      t.deepEqual(
+        vocab.tokenizer.encode('</s> a', { addSpecialTokens: false }).ids,
+        [2, ids.spaceA],
+        '</s> swallows the space, and the next segment is prefixed again',
+      );
+      t.deepEqual(
+        vocab.tokenizer.encode('<s> a', { addSpecialTokens: false }).ids,
+        [1, ids.space, ids.spaceA],
+        '<s> keeps the space',
+      );
+    }
+    const other = phi3({ 'general.name': 'Llama 2', 'general.architecture': 'llama' });
+    t.deepEqual(
+      encode(other.metadata, '<|user|>\na'),
+      [1, other.added.get('<|user|>')!, other.ids.space, 3 + 0x0a, other.ids.a],
+      'other models keep the whitespace after a special token',
+    );
+  });
+
+  it('lstrips mask tokens for the vocabularies llama.cpp names', (t) => {
+    const tokens = ['<s>', '<mask>', '[MASK]', 'a'];
+    const metadata = (entries: Record<string, string>) => new Map(Object.entries(entries));
+    const jina = stripRules(metadata({ 'tokenizer.ggml.pre': 'jina-v2-code' }), tokens, [0, 1]);
+    t.deepEqual([...jina.lstrip], [1]);
+    t.deepEqual([...jina.rstrip], []);
+    t.deepEqual(
+      [...stripRules(metadata({ 'general.architecture': 'jina-bert-v3' }), tokens, []).lstrip],
+      [1],
+    );
+    t.deepEqual(
+      [
+        ...stripRules(metadata({ 'general.name': 'ModernBERT modern-bert-base' }), tokens, [])
+          .lstrip,
+      ],
+      [2],
+    );
+    const none = stripRules(metadata({ 'general.name': 'Gemma' }), tokens, [0, 1, 2]);
+    t.deepEqual([none.lstrip.size, none.rstrip.size], [0, 0]);
+    t.deepEqual(
+      [...stripRules(metadata({ 'tokenizer.ggml.pre': 'jina-v2-de' }), ['a'], []).lstrip],
+      [],
+      'a missing <mask> is skipped',
+    );
+    // The lstrip flag reaches the tokenizer.
+    const gpt2 = gpt2Metadata({ 'tokenizer.ggml.pre': 'jina-v2-es' });
+    const mask = withTokens(gpt2, [['<mask>', control]]).get('<mask>')!;
+    t.deepEqual(encode(gpt2, 'hello <mask>'), [259, mask]);
   });
 
   it('ranks merges by the merged piece score, then by the ids of its halves', (t) => {
@@ -311,6 +463,72 @@ describe('internal:llm/vocab — metadata validation', () => {
       5,
     );
   });
+});
+
+// Offline parity with Hugging Face tokenizers; see fixtures/hf/README.md.
+const HF_FIXTURES = new URL('./fixtures/hf', import.meta.url).pathname;
+const HF_FAMILIES = ['smollm2', 'phi3', 'gemma2', 'mistral', 'llama3'] as const;
+
+interface HfCase {
+  readonly text: string;
+  readonly ids: readonly number[];
+  readonly ids_with_special?: readonly number[];
+  readonly chat?: string;
+}
+
+async function readFixture(name: string): Promise<Uint8Array> {
+  const file = await new DiskFileSystem().open(`${HF_FIXTURES}/${name}`, 'r');
+  try {
+    return await file.bytes();
+  } finally {
+    await file.close();
+  }
+}
+
+const hfIds = JSON.parse(decoder.decode(await readFixture('tokenizer-ids.json'))) as {
+  families: Record<string, { cases: readonly HfCase[] }>;
+};
+
+describe('internal:llm/vocab — Hugging Face parity', () => {
+  for (const family of HF_FAMILIES) {
+    it(`encodes ${family} prompts to the Hugging Face ids and decodes them back`, async (t) => {
+      const gguf = parseGguf(
+        decompress(await readFixture(`vocab/${family}.vocab.gguf.gz`), { format: 'gzip' }),
+      );
+      const vocab = ggufVocab(gguf.metadata);
+      const { tokenizer } = vocab;
+      // Byte-level BPE, and SentencePiece without a space prefix, decode to the exact input.
+      const prefixed =
+        vocab.model === 'llama' && gguf.metadata.get('tokenizer.ggml.add_space_prefix') !== false;
+      const lossless = !prefixed;
+      const cases = hfIds.families[family]!.cases;
+      t.ok(
+        cases.some((c) => c.chat),
+        'covers rendered chat prompts',
+      );
+      for (const c of cases) {
+        const label = `${family} ${JSON.stringify(c.text)}`;
+        t.deepEqual(tokenizer.encode(c.text, { addSpecialTokens: false }).ids, c.ids, label);
+        if (c.ids_with_special)
+          t.deepEqual(tokenizer.encode(c.text).ids, c.ids_with_special, label);
+        const text = tokenizer.decode(c.ids, { skipSpecialTokens: false });
+        if (lossless) t.equal(text, c.text, `${label} decodes exactly`);
+        t.deepEqual(
+          tokenizer.encode(text, { addSpecialTokens: false }).ids,
+          c.ids,
+          `${label} survives a decode round trip`,
+        );
+        // Streaming pieces agree with the tokenizer's decode, less the space prefix.
+        const stream = new TextDecoder();
+        let pieces = '';
+        for (const id of c.ids)
+          pieces += stream.decode(vocab.pieceBytes(id, true), { stream: true });
+        pieces += stream.decode();
+        if (prefixed && pieces.startsWith(' ')) pieces = pieces.slice(1);
+        t.equal(pieces, text, `${label} pieces`);
+      }
+    });
+  }
 });
 
 // Live parity: set FINO_LOCAL_PARITY_MODEL to a GGUF file and put llama-tokenize
