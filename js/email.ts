@@ -14,8 +14,13 @@
  * they share.
  *
  * Rendering guards against header injection: any CR or LF in the sender,
- * recipients, subject, or attachment filenames throws, so those fields can be
- * populated from untrusted input without smuggling extra headers.
+ * recipients, subject, or attachment filenames throws, and the Message-ID,
+ * boundary, and attachment content type are validated, so those fields can be
+ * populated from untrusted input without smuggling extra headers. Output is
+ * always 7-bit clean apart from non-ASCII addresses (which need SMTPUTF8):
+ * non-ASCII or over-long bodies are quoted-printable, non-ASCII subjects and
+ * display names are RFC 2047 encoded words, filenames use RFC 2231, and no
+ * line exceeds 998 octets.
  *
  * ```ts no_run
  * import { send, type EmailTransport } from 'fino:email';
@@ -52,6 +57,18 @@ import { abortScope, timeoutError, withAbort } from 'internal:abort';
 import { runtimeEvent, runtimeTopicName } from 'internal:diagnostics';
 import { encodeUtf8 } from 'internal:encoding';
 import { dial, upgradeTls, type DialTlsOptions } from 'internal:net/connect';
+import {
+  assertLineLengths,
+  encodeHeaderText,
+  encodeParameter,
+  encodeQuotedPrintable,
+  foldHeaderLine,
+  formatMailbox,
+  is7bitSafe,
+  isAscii,
+  normalizeLineBreaks,
+  parseMailbox,
+} from 'internal:mime/encoding';
 import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
 
 /**
@@ -90,7 +107,10 @@ export interface EmailMessage {
   from: EmailAddress;
   /** One or more recipient mailboxes, rendered comma-separated in the `To` header. */
   to: EmailAddress | EmailAddress[];
-  /** Subject line. Throws at render time if it contains CR or LF. */
+  /**
+   * Subject line. Throws at render time if it contains CR or LF; non-ASCII
+   * text is sent as RFC 2047 encoded words.
+   */
   subject: string;
   /** Plain-text body, used alone or as the fallback part of a `multipart/alternative` message. */
   text?: string;
@@ -98,9 +118,17 @@ export interface EmailMessage {
   html?: string;
   /** Override for the `Date` header; defaults to the time of rendering. */
   date?: Date;
-  /** Override for the `Message-ID` header; a generated `@fino.local` id is used when unset. */
+  /**
+   * Override for the `Message-ID` header, as `<left@right>` with no
+   * whitespace or angle brackets inside; a generated `@fino.local` id is used
+   * when unset. Anything else throws at render time.
+   */
   messageId?: string;
-  /** Explicit MIME boundary base for deterministic output in tests; random when unset. */
+  /**
+   * Explicit MIME boundary base for deterministic output in tests; random when
+   * unset. At most 66 characters from the RFC 2046 boundary alphabet (letters,
+   * digits, and `'()+_,-./:=?`), or rendering throws.
+   */
   boundary?: string;
   /** Files to attach. Any attachment switches the top-level structure to `multipart/mixed`. */
   attachments?: EmailAttachment[];
@@ -115,9 +143,16 @@ export interface EmailMessage {
  * text, and its whitespace is normalized to the same line length.
  */
 export interface EmailAttachment {
-  /** Name presented in the part's `Content-Disposition`. Throws at render time if it contains CR or LF. */
+  /**
+   * Name presented in the part's `Content-Disposition`. Throws at render time
+   * if it contains CR or LF; names that are not short printable ASCII without
+   * quotes use the RFC 2231 `filename*` form.
+   */
   filename: string;
-  /** MIME type of the part; defaults to `application/octet-stream`. */
+  /**
+   * MIME type of the part, `type/subtype` with optional `; name=value`
+   * parameters; defaults to `application/octet-stream`. Anything else throws.
+   */
   contentType?: string;
   /** Part payload: raw bytes to be base64-encoded, or a string that is already base64 text. */
   content: string | Uint8Array;
@@ -183,6 +218,24 @@ function list(value: EmailAddress | EmailAddress[]): string[] {
   return Array.isArray(value) ? value : [value];
 }
 
+/** RFC 5322 msg-id: `<left@right>`, printable ASCII without whitespace or angle brackets. */
+const MESSAGE_ID = /^<[\x21-\x3b\x3d\x3f-\x7e]+@[\x21-\x3b\x3d\x3f-\x7e]+>$/;
+/** RFC 2046 bchars, leaving room for the `-alt` suffix within the 70-character limit. */
+const BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=?]{1,66}$/;
+const TOKEN = '[A-Za-z0-9!#$&^_.+\\-]+';
+/** `type/subtype` with optional token or quoted-string parameters (no CR, LF, or embedded quotes). */
+const CONTENT_TYPE = new RegExp(
+  `^${TOKEN}/${TOKEN}(?:[ \\t]*;[ \\t]*${TOKEN}=(?:${TOKEN}|"[^"\\\\\\r\\n]*"))*$`,
+);
+
+/** A text body part: as-is when 7-bit safe, otherwise quoted-printable. */
+function textPart(subtype: 'plain' | 'html', content: string): string {
+  const [encoding, body] = is7bitSafe(content)
+    ? ['7bit', normalizeLineBreaks(content)]
+    : ['quoted-printable', encodeQuotedPrintable(content)];
+  return `Content-Type: text/${subtype}; charset=utf-8\r\nContent-Transfer-Encoding: ${encoding}\r\n\r\n${body}\r\n`;
+}
+
 /**
  * Render an email message as RFC 5322/MIME text.
  *
@@ -195,9 +248,13 @@ function list(value: EmailAddress | EmailAddress[]): string[] {
  * boundary a random `fino-` token.
  *
  * Throws if `from`, `subject`, any recipient, or any attachment filename
- * contains CR or LF. This is the header-injection guard: it means those
- * fields can carry untrusted input without allowing extra headers to be
- * smuggled into the output.
+ * contains CR or LF, if `messageId`, `boundary`, or an attachment
+ * `contentType` is malformed, or if any rendered line would exceed 998
+ * octets. This is the header-injection guard: it means those fields can carry
+ * untrusted input without allowing extra headers to be smuggled into the
+ * output. Display names are quoted (or RFC 2047 encoded) as needed, text
+ * bodies are sent as `7bit` when they can be and `quoted-printable`
+ * otherwise, and filenames fall back to RFC 2231 encoding.
  *
  * ```ts no_run
  * import { renderMessage } from 'fino:email';
@@ -219,47 +276,70 @@ export function renderMessage(message: EmailMessage): string {
   assertHeader(message.from);
   assertHeader(message.subject);
   for (const to of list(message.to)) assertHeader(to);
+  if (message.messageId !== undefined && !MESSAGE_ID.test(message.messageId)) {
+    throw new Error('Invalid email Message-ID');
+  }
+  if (message.boundary !== undefined && !BOUNDARY.test(message.boundary)) {
+    throw new Error('Invalid MIME boundary');
+  }
   const boundary = message.boundary ?? `fino-${Math.random().toString(36).slice(2)}`;
   const headers = [
-    `From: ${message.from}`,
-    `To: ${list(message.to).join(', ')}`,
-    `Subject: ${message.subject}`,
+    `From: ${formatMailbox(message.from)}`,
+    `To: ${list(message.to).map(formatMailbox).join(',\r\n ')}`,
+    foldHeaderLine(`Subject: ${encodeHeaderText(message.subject)}`),
     `Date: ${(message.date ?? new Date()).toUTCString()}`,
     `Message-ID: ${message.messageId ?? `<${Date.now().toString(36)}@fino.local>`}`,
     'MIME-Version: 1.0',
   ];
+  const attachments = message.attachments ?? [];
   let body: string;
   if (message.html !== undefined && message.text !== undefined) {
-    body = `--${boundary}-alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${message.text}\r\n--${boundary}-alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${message.html}\r\n--${boundary}-alt--\r\n`;
-    if ((message.attachments?.length ?? 0) === 0) {
+    body = `--${boundary}-alt\r\n${textPart('plain', message.text)}--${boundary}-alt\r\n${textPart('html', message.html)}--${boundary}-alt--\r\n`;
+    if (attachments.length === 0) {
       headers.push(`Content-Type: multipart/alternative; boundary="${boundary}-alt"`);
-      return headers.join('\r\n') + `\r\n\r\n${body}`;
+      return finish(headers.join('\r\n') + `\r\n\r\n${body}`);
     }
   } else if (message.html !== undefined) {
-    body = `Content-Type: text/html; charset=utf-8\r\n\r\n${message.html}\r\n`;
+    body = textPart('html', message.html);
   } else {
-    body = `Content-Type: text/plain; charset=utf-8\r\n\r\n${message.text ?? ''}\r\n`;
+    body = textPart('plain', message.text ?? '');
   }
-  if ((message.attachments?.length ?? 0) > 0) {
+  if (attachments.length > 0) {
     headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
     const parts = [
       `--${boundary}\r\n${message.html !== undefined && message.text !== undefined ? `Content-Type: multipart/alternative; boundary="${boundary}-alt"\r\n\r\n${body}` : body}`,
     ];
-    for (const attachment of message.attachments ?? []) {
+    for (const attachment of attachments) {
       assertHeader(attachment.filename);
+      const contentType = attachment.contentType ?? 'application/octet-stream';
+      // Only horizontal whitespace may separate parameters: CR or LF would end the header.
+      if (/[\r\n]/.test(contentType) || !CONTENT_TYPE.test(contentType)) {
+        throw new Error('Invalid attachment content type');
+      }
       const content = wrapBase64(
         typeof attachment.content === 'string'
           ? attachment.content
           : encodeBase64(attachment.content),
       );
       parts.push(
-        `--${boundary}\r\nContent-Type: ${attachment.contentType ?? 'application/octet-stream'}\r\nContent-Disposition: attachment; filename="${attachment.filename}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${content}\r\n`,
+        `--${boundary}\r\nContent-Type: ${contentType}\r\nContent-Disposition: attachment;${dispositionFilename(attachment.filename)}\r\nContent-Transfer-Encoding: base64\r\n\r\n${content}\r\n`,
       );
     }
     parts.push(`--${boundary}--\r\n`);
-    return headers.join('\r\n') + '\r\n\r\n' + parts.join('');
+    return finish(headers.join('\r\n') + '\r\n\r\n' + parts.join(''));
   }
-  return headers.join('\r\n') + '\r\n' + body;
+  return finish(headers.join('\r\n') + '\r\n' + body);
+}
+
+/** The filename parameter, folded onto its own line in the RFC 2231 form. */
+function dispositionFilename(filename: string): string {
+  const parameter = encodeParameter('filename', filename);
+  return parameter.startsWith('filename*') ? `\r\n ${parameter}` : ` ${parameter}`;
+}
+
+function finish(raw: string): string {
+  assertLineLengths(raw);
+  return raw;
 }
 
 /**
@@ -302,18 +382,28 @@ function wrapBase64(encoded: string): string {
   return lines.join('\r\n');
 }
 
+/**
+ * Prepare a rendered message for `DATA`: every line break, including a lone
+ * CR or LF, becomes CRLF (so no `<LF>.<CR>` style terminator can be smuggled
+ * past a lenient server), and lines starting with `.` are doubled
+ * (RFC 5321 §4.5.2).
+ */
 function dotStuff(data: string): string {
-  return data
-    .replace(/\r?\n/g, '\r\n')
+  return normalizeLineBreaks(data)
     .split('\r\n')
     .map((line) => (line.startsWith('.') ? `.${line}` : line))
     .join('\r\n');
 }
 
-/** Envelope address from a mailbox, rejecting anything that could alter the command. */
+/**
+ * Envelope address from a mailbox (the same address the header renders),
+ * rejecting anything that could alter the command.
+ */
 function envelopeAddress(mailbox: string): string {
-  const address = /<([^>]+)>/.exec(mailbox)?.[1] ?? mailbox;
-  if (/[\r\n<>\s]/.test(address)) throw new Error('Invalid SMTP envelope address');
+  const { address } = parseMailbox(mailbox);
+  if (address === '' || /[\x00-\x20\x7f<>]/.test(address)) {
+    throw new Error('Invalid SMTP envelope address');
+  }
   return address;
 }
 
@@ -400,6 +490,21 @@ export interface SmtpConnectOptions {
   localName?: string;
   /** Deadline in milliseconds for connecting, TLS, greeting, and authentication. */
   timeoutMs?: number;
+  /**
+   * Deadline in milliseconds for each command write and each reply on the
+   * session (default 300 000, the RFC 5321 §4.5.3.2 minimum for most
+   * replies). When it expires the socket is closed, the client is closed, and
+   * the pending operation rejects with a `TimeoutError`. RFC 5321 suggests
+   * allowing 10 minutes for the reply to the end of `DATA`; raise this for
+   * large messages to slow servers.
+   */
+  commandTimeoutMs?: number;
+  /**
+   * Upper bound in milliseconds for `close()` (default 5 000): waiting for
+   * in-flight sends, `QUIT`, and its reply. The socket is closed when it
+   * expires.
+   */
+  closeTimeoutMs?: number;
   /** Cancels connection setup. */
   signal?: AbortSignal;
 }
@@ -415,8 +520,10 @@ type SmtpSocket = Socket | TlsSocket;
  * secures it with implicit TLS or STARTTLS, authenticates once, and then runs
  * one mail transaction per `send()` until `close()` (or `await using`) sends
  * `QUIT`. Sends on one session are serialized, and a transaction the server
- * refuses is reset with `RSET` so the session stays usable. Each send
- * publishes `smtp:send` start/end/error runtime topics.
+ * refuses is reset with `RSET` so the session stays usable. Every command and
+ * reply is bounded by `commandTimeoutMs` (closing the session on expiry), and
+ * `close()` by `closeTimeoutMs`. Each send publishes `smtp:send`
+ * start/end/error runtime topics.
  *
  * The constructor instead wraps a caller-supplied connection: server replies
  * come from `reader` (an array of reply chunks consumed in order, or any
@@ -455,6 +562,9 @@ export class SmtpClient implements EmailTransport {
   #extensions = new Map<string, string>();
   #queue: Promise<unknown> = Promise.resolve();
   #closed = false;
+  #commandTimeoutMs: number | undefined = undefined;
+  #closeTimeoutMs = 5_000;
+  #lastCommand = 'greeting';
   /**
    * Wrap a caller-supplied connection for one-shot transactions. `reader` is
    * an array of reply chunks (copied at construction) or a reader whose
@@ -503,6 +613,8 @@ export class SmtpClient implements EmailTransport {
         : {}),
     });
     const client = new SmtpClient({ reader: [], writer: { write() {} } });
+    client.#commandTimeoutMs = options.commandTimeoutMs ?? 300_000;
+    client.#closeTimeoutMs = options.closeTimeoutMs ?? 5_000;
     try {
       const socket = await dial({
         hostname: options.hostname,
@@ -622,13 +734,38 @@ export class SmtpClient implements EmailTransport {
   }
 
   async #expect(expected: number): Promise<SmtpReply> {
-    const reply = await this.#reply();
+    const reply = await this.#bounded(() => this.#reply(), `reply to ${this.#lastCommand}`);
     if (reply.code !== expected) throw new SmtpError(expected, reply);
     return reply;
   }
 
-  async #write(line: string): Promise<void> {
-    await this.#writer.write(line);
+  async #write(line: string, command = /^[A-Za-z]+/.exec(line)?.[0] ?? 'DATA'): Promise<void> {
+    // Only the verb is recorded: an AUTH line carries credentials.
+    this.#lastCommand = command;
+    await this.#bounded(() => this.#writer.write(line), command);
+  }
+
+  /**
+   * Run one wire operation under the session's per-command deadline. On
+   * expiry the socket is closed (which also fails the stranded operation) and
+   * the client can no longer be used.
+   */
+  async #bounded<T>(operation: () => Promise<T> | T, what: string): Promise<T> {
+    const limit = this.#commandTimeoutMs;
+    if (limit === undefined || this.#socket === null) return await operation();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        this.#closed = true;
+        this.#socket?.close();
+        reject(timeoutError(`SMTP ${what} timed out after ${limit} ms`));
+      }, limit);
+    });
+    try {
+      return await Promise.race([operation(), expired]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async #ehlo(localName: string): Promise<void> {
@@ -651,19 +788,38 @@ export class SmtpClient implements EmailTransport {
     const data = dotStuff(renderMessage(message));
     const from = envelopeAddress(message.from);
     const recipients = list(message.to).map(envelopeAddress);
-    await this.#write(`MAIL FROM:<${from}>\r\n`);
+    // The body is always 7-bit; only non-ASCII addresses need SMTPUTF8
+    // (RFC 6531), which also makes the headers 8-bit.
+    const utf8 = !isAscii(from) || recipients.some((address) => !isAscii(address));
+    let parameters = '';
+    if (utf8) {
+      if (!this.#extensions.has('SMTPUTF8')) {
+        throw new Error('SMTP server does not offer SMTPUTF8, required for non-ASCII addresses');
+      }
+      parameters = this.#extensions.has('8BITMIME') ? ' BODY=8BITMIME SMTPUTF8' : ' SMTPUTF8';
+    }
+    await this.#write(`MAIL FROM:<${from}>${parameters}\r\n`);
     await this.#expect(250);
     const accepted: string[] = [];
+    const rejected: string[] = [];
+    let refusal: SmtpError | null = null;
     for (const address of recipients) {
       await this.#write(`RCPT TO:<${address}>\r\n`);
-      await this.#expect(250);
-      accepted.push(address);
+      const reply = await this.#bounded(() => this.#reply(), 'reply to RCPT');
+      if (reply.code === 250 || reply.code === 251) {
+        accepted.push(address);
+      } else {
+        rejected.push(address);
+        refusal = new SmtpError(250, reply);
+      }
     }
+    // Nobody to deliver to: fail the send (and reset the transaction).
+    if (accepted.length === 0 && refusal !== null) throw refusal;
     await this.#write('DATA\r\n');
     await this.#expect(354);
-    await this.#write(data + '\r\n.\r\n');
+    await this.#write(data + '\r\n.\r\n', 'DATA');
     await this.#expect(250);
-    return { accepted, rejected: [] };
+    return { accepted, rejected };
   }
 
   /**
@@ -675,8 +831,12 @@ export class SmtpClient implements EmailTransport {
    * issuing `AUTH PLAIN` when `username` or `password` is given, and ends
    * with `QUIT`.
    *
-   * Resolves with the accepted envelope recipients. `rejected` is always
-   * empty because a refused recipient rejects the send with `SmtpError`.
+   * Resolves with the accepted envelope recipients and, in `rejected`, those
+   * the server refused at `RCPT TO`; the message is still delivered to the
+   * accepted ones. When every recipient is refused the send rejects with the
+   * last refusal's `SmtpError`. A non-ASCII envelope address requires the
+   * server's SMTPUTF8 extension (then `MAIL FROM` carries `SMTPUTF8`, and
+   * `BODY=8BITMIME` when offered) and otherwise rejects before `MAIL FROM`.
    */
   send(
     message: EmailMessage,
@@ -736,21 +896,32 @@ export class SmtpClient implements EmailTransport {
   }
 
   /**
-   * End the session: send `QUIT`, wait for the reply, and close the socket.
-   * Idempotent; a client built from a caller-supplied connection is only
-   * marked closed.
+   * End the session: wait for in-flight sends, send `QUIT`, wait for the
+   * reply, and close the socket, all within `closeTimeoutMs` (the socket is
+   * closed when it expires, failing anything still pending). Idempotent; a
+   * client built from a caller-supplied connection is only marked closed.
    */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    await this.#queue;
     const socket = this.#socket;
-    if (socket === null) return;
+    if (socket === null) {
+      await this.#queue;
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.#closeTimeoutMs);
+    });
+    const quit = (async () => {
+      await this.#queue;
+      await this.#writer.write('QUIT\r\n');
+      await this.#reply();
+    })().catch(() => {});
     try {
-      await this.#write('QUIT\r\n');
-      await this.#expect(221);
-    } catch {
+      await Promise.race([quit, expired]);
     } finally {
+      clearTimeout(timer);
       socket.close();
     }
   }

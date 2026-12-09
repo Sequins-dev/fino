@@ -67,6 +67,8 @@ interface ServerOptions {
   extensions?: string[];
   greet?: boolean;
   rejectRecipient?: string;
+  /** Never answer this verb (the connection stays open). */
+  stallOn?: string;
 }
 
 /** Minimal scripted SMTP server; records every command line it receives. */
@@ -87,6 +89,7 @@ function smtpServer(options: ServerOptions = {}) {
       if (line === null) return;
       commands.push(line);
       const verb = line.split(' ')[0]!.toUpperCase();
+      if (verb === options.stallOn) continue;
       if (verb === 'EHLO') {
         const ext = options.extensions ?? ['AUTH PLAIN LOGIN', '8BITMIME'];
         const lines = ['mx.example.test', ...ext];
@@ -286,7 +289,214 @@ describe('SmtpClient.connect()', () => {
   });
 });
 
+/** Settle within `ms` or reject, so a regression fails instead of hanging. */
+function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what} did not settle in ${ms} ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+const plain = (port: number, extra: Record<string, unknown> = {}) =>
+  SmtpClient.connect({ hostname: '127.0.0.1', port, security: 'none', timeoutMs: 5_000, ...extra });
+
+describe('SmtpClient sessions: recipients, SMTPUTF8, and deadlines', () => {
+  it('reports refused recipients in rejected and still delivers to the rest', async (t) => {
+    const server = smtpServer({ rejectRecipient: 'nobody@' });
+    try {
+      const client = await plain(server.port);
+      const result = await client.send({
+        ...message('b@example.test'),
+        to: ['b@example.test', 'nobody@example.test', 'c@example.test'],
+      });
+      t.deepEqual(result.accepted, ['b@example.test', 'c@example.test']);
+      t.deepEqual(result.rejected, ['nobody@example.test']);
+      t.equal(server.messages.length, 1, 'DATA was sent');
+      await client.close();
+    } finally {
+      server.close();
+    }
+  });
+
+  it('requires SMTPUTF8 for non-ASCII addresses and negotiates it when offered', async (t) => {
+    const without = smtpServer({ extensions: ['8BITMIME'] });
+    try {
+      const client = await plain(without.port);
+      await t.rejects(() => client.send(message('jörg@example.test')), /SMTPUTF8/);
+      t.notOk(
+        without.commands.some((c) => c.startsWith('MAIL')),
+        'no MAIL FROM was sent',
+      );
+      await client.close();
+    } finally {
+      without.close();
+    }
+    const withUtf8 = smtpServer({ extensions: ['8BITMIME', 'SMTPUTF8'] });
+    try {
+      const client = await plain(withUtf8.port);
+      t.deepEqual((await client.send(message('jörg@example.test'))).accepted, [
+        'jörg@example.test',
+      ]);
+      t.equal(
+        withUtf8.commands.find((c) => c.startsWith('MAIL')),
+        'MAIL FROM:<ada@example.test> BODY=8BITMIME SMTPUTF8',
+      );
+      t.ok(withUtf8.commands.includes('RCPT TO:<jörg@example.test>'));
+      await client.close();
+    } finally {
+      withUtf8.close();
+    }
+  });
+
+  it('closes the session when a reply misses commandTimeoutMs', async (t) => {
+    const server = smtpServer({ stallOn: 'MAIL' });
+    try {
+      const client = await plain(server.port, { commandTimeoutMs: 100 });
+      await t.rejects(
+        () => client.send(message('b@example.test')),
+        (error: unknown) =>
+          (error as Error).name === 'TimeoutError' &&
+          (error as Error).message === 'SMTP reply to MAIL timed out after 100 ms',
+      );
+      await within(server.done, 3_000, 'server seeing the socket close');
+      await t.rejects(() => client.send(message('b@example.test')), /closed/);
+      await client.close();
+    } finally {
+      server.close();
+    }
+  });
+
+  it('bounds close() by closeTimeoutMs when QUIT is never answered', async (t) => {
+    const server = smtpServer({ stallOn: 'QUIT' });
+    try {
+      const client = await plain(server.port, { closeTimeoutMs: 100 });
+      await client.send(message('b@example.test'));
+      await within(client.close(), 3_000, 'close()');
+      await within(server.done, 3_000, 'server seeing the socket close');
+      t.equal(server.commands.at(-1), 'QUIT');
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe('SMTP message and envelope encoding', () => {
+  const base = {
+    from: 'a@example.test',
+    to: 'b@example.test',
+    subject: 'x',
+    date: new Date('2020-01-02T03:04:05Z'),
+    messageId: '<m@example.test>',
+    boundary: 'b',
+  };
+  const lines = (raw: string) => raw.split('\r\n');
+
+  it('sends ASCII bodies as 7bit and other bodies as quoted-printable', (t) => {
+    const ascii = renderMessage({ ...base, text: 'plain ascii' });
+    t.ok(ascii.includes('Content-Transfer-Encoding: 7bit\r\n\r\nplain ascii\r\n'));
+    const utf8 = renderMessage({ ...base, text: 'Grüße = 100%' });
+    t.ok(
+      utf8.includes('Content-Transfer-Encoding: quoted-printable\r\n\r\nGr=C3=BC=C3=9Fe =3D 100%'),
+    );
+    t.notOk(/[^\x00-\x7f]/.test(utf8), 'the rendered message is 7-bit');
+    const both = renderMessage({ ...base, text: 'ü', html: '<p>ü</p>' });
+    t.equal(both.match(/quoted-printable/g)?.length, 2, 'each alternative is encoded');
+  });
+
+  it('keeps every line within 998 octets', (t) => {
+    const long = renderMessage({
+      ...base,
+      text: 'word '.repeat(400),
+      subject: 'subject '.repeat(200),
+    });
+    t.ok(
+      lines(long).every((line) => line.length <= 998),
+      'no line over 998',
+    );
+    t.ok(long.includes('Content-Transfer-Encoding: quoted-printable'), 'long lines are encoded');
+    t.ok(lines(long).filter((line) => line.startsWith(' subject')).length > 1, 'subject is folded');
+    t.throws(
+      () => renderMessage({ ...base, text: 'x', subject: 'y'.repeat(1200) }),
+      /998/,
+      'an unfoldable header line throws',
+    );
+  });
+
+  it('encodes non-ASCII subjects and display names as RFC 2047 words', (t) => {
+    const raw = renderMessage({
+      ...base,
+      from: 'Jörg Müller <jorg@example.test>',
+      to: ['"Smith, Jane" <jane@example.test>', 'Evil" <x@evil.test>, "y <ok@example.test>'],
+      subject: 'Grüße aus Köln',
+      text: 'x',
+    });
+    t.ok(raw.includes('From: =?UTF-8?B?'), 'encoded display name');
+    t.ok(raw.includes('<jorg@example.test>'));
+    t.ok(raw.includes('Subject: =?UTF-8?B?'));
+    t.ok(raw.includes('"Smith, Jane" <jane@example.test>'), 'specials are quoted');
+    t.ok(
+      raw.includes('"Evil\\" <x@evil.test>, \\"y" <ok@example.test>'),
+      'quotes inside a display name are escaped, not left to open a new mailbox',
+    );
+    t.notOk(/[^\x00-\x7f]/.test(raw));
+  });
+
+  it('rejects Message-ID, boundary, and content-type injection and encodes filenames', (t) => {
+    t.throws(
+      () => renderMessage({ ...base, text: 'x', messageId: '<a@b>\r\nBcc: x' }),
+      /Message-ID/,
+    );
+    t.throws(() => renderMessage({ ...base, text: 'x', messageId: 'no-brackets@x' }), /Message-ID/);
+    t.throws(() => renderMessage({ ...base, text: 'x', boundary: 'b"\r\nX: y' }), /boundary/);
+    const attach = (attachment: Record<string, unknown>) =>
+      renderMessage({
+        ...base,
+        text: 'x',
+        attachments: [{ filename: 'a.txt', content: 'QUJD', ...attachment }],
+      });
+    t.throws(() => attach({ contentType: 'text/plain\r\nBcc: x' }), /content type/);
+    t.throws(() => attach({ contentType: 'text/plain; name="a\r\n"' }), /content type/);
+    t.throws(() => attach({ contentType: 'text/plain\r\n;x=y' }), /content type/);
+    t.throws(() => attach({ contentType: 'text/plain;\r\n x=y' }), /content type/);
+    t.ok(
+      attach({ contentType: 'text/csv; charset=utf-8' }).includes(
+        'Content-Type: text/csv; charset=utf-8',
+      ),
+    );
+    t.ok(attach({}).includes('filename="a.txt"'));
+    const quoted = attach({ filename: 'a"b.txt' });
+    t.ok(quoted.includes("filename*=UTF-8''a%22b.txt"), 'a quote forces RFC 2231');
+    const longName = attach({ filename: 'отчёт-'.repeat(20) + '.pdf' });
+    t.ok(longName.includes("filename*0*=UTF-8''"), 'long names continue');
+    t.ok(longName.includes('filename*1*='));
+    t.ok(lines(longName).every((line) => line.length <= 78));
+  });
+
+  it('normalizes lone CR and LF in DATA so no terminator can be smuggled', async (t) => {
+    const writes: string[] = [];
+    const client = new SmtpClient({
+      reader: [
+        '220 ready\r\n',
+        '250 ok\r\n',
+        '250 ok\r\n',
+        '250 ok\r\n',
+        '354 go\r\n',
+        '250 ok\r\n',
+        '221 bye\r\n',
+      ],
+      writer: { write: (chunk: string) => void writes.push(chunk) },
+    });
+    await client.send({ ...base, text: 'one\r.\rMAIL FROM:<x@evil.test>\n.\ntwo' });
+    const data = writes.find((w) => w.endsWith('\r\n.\r\n'))!;
+    t.notOk(/\r(?!\n)/.test(data), 'no lone CR');
+    t.notOk(/(?<!\r)\n/.test(data), 'no lone LF');
+    t.equal(data.match(/\r\n\.\r\n/g)?.length, 1, 'only the real terminator');
+    t.ok(data.includes('\r\n..\r\n'), 'smuggled dots are stuffed');
+  });
+
   it('wraps base64 attachment bodies at 76 characters (RFC 2045 §6.8)', (t) => {
     const bytes = new Uint8Array(300).map((_, i) => i % 256);
     const preEncoded = 'QUJD'.repeat(60);

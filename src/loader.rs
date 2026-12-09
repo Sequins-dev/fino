@@ -869,6 +869,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:storage", "storage"),
     source_builtin!("fino:email", "email"),
     source_builtin!("internal:security/encoding", "internal/security/encoding"),
+    source_builtin!("internal:mime/encoding", "internal/mime/encoding"),
     // Child-process sandbox: self-sandboxing launcher and its supporting modules.
     source_builtin!(
         "internal:security/sandbox/ffi",

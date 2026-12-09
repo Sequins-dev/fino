@@ -1060,6 +1060,9 @@
       "internal:metal/submit": [
         "./js/internal/metal/submit.ts"
       ],
+      "internal:mime/encoding": [
+        "./js/internal/mime/encoding.ts"
+      ],
       "internal:ml/metrics/calibration": [
         "./js/ml/metrics/calibration.ts"
       ],
