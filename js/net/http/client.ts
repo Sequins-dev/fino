@@ -180,7 +180,8 @@ export interface HttpClientTimeouts {
    *
    * The client reads each body up to 64 KiB ahead of the application (less if
    * `maxBufferedResponseBytes` is smaller), so a short body is fully received
-   * and frees its slot without being read. A larger or slower body that nobody
+   * and frees its slot without being read; an HTTP/2 or HTTP/3 body frees it
+   * once it fully arrives, whatever its size. A larger or slower body that nobody
    * claims for this long is cancelled — HTTP/1 closes its connection, HTTP/2
    * and HTTP/3 reset only the stream — its slot is released, and a later read
    * rejects with a `TimeoutError`. Once the body is being read, iterated, or
@@ -1005,8 +1006,13 @@ const DEFAULT_UNREAD_BODY_TIMEOUT_MS = 60_000;
  * Read-ahead bound for a response body (capped by `maxBufferedResponseBytes`).
  *
  * Small on purpose: it is enough for a short body to finish, and its
- * connection or stream to be released, without anyone reading it, while a
- * larger unread body keeps the transport's backpressure tied to the consumer.
+ * connection or stream to be released, without anyone reading it. Past it,
+ * an unread HTTP/1.1 body stops being read from the socket, so TCP
+ * backpressure reaches the server. HTTP/2 and HTTP/3 grant flow-control
+ * credit as data arrives rather than as the application reads it, so their
+ * transport keeps buffering (h2 up to `maxBufferedResponseBytes`) whatever
+ * this window holds; their stream reporting its end or failure releases the
+ * slot instead.
  */
 const RESPONSE_READ_AHEAD_BYTES = 64 * 1024;
 function byteLengthOf(chunk: Uint8Array): number {
@@ -1061,8 +1067,9 @@ function createResponseBodyLease(init: {
   };
   // The body is pulled a small window ahead of the application, so a short
   // body ending, or the transport failing, is seen even when nobody reads: the
-  // slot is released then, and the unread body replays what arrived followed by
-  // the transport's error.
+  // slot is released then. A failed body replays what the window had read,
+  // followed by the transport's error; bytes the transport still queued past
+  // the window are lost with it.
   const ahead =
     body === null
       ? null
@@ -1124,6 +1131,13 @@ function createResponseBodyLease(init: {
     return lease;
   }
   void ahead.settled.then(() => lease.end());
+  // An h2 or h3 stream that fully arrived frees its slot even while the window
+  // is full and the pump has stopped; the rest stays readable in the
+  // transport's body queue.
+  void init.transportFailure?.then(
+    () => lease.end(),
+    () => {},
+  );
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) queueMicrotask(onAbort);
   arm();

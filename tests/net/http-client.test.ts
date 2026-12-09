@@ -2486,6 +2486,51 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
       await server.close();
     }
   });
+  it(
+    'h2: releases the slot of a fully received body larger than the read-ahead window',
+    { skip: skipH2 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      // Past the 64 KiB window the read-ahead pump stops, so only the stream
+      // reporting that it ended can free the slot of a body nobody reads.
+      const large = new Uint8Array(200_000).map((_, index) => index & 0xff);
+      const server = serveHttp(
+        { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } },
+        (async (request: Request) =>
+          new Response(new URL(request.url).pathname === '/large' ? large : 'ok')) as never,
+      );
+      const client = new HttpClient({
+        baseUrl: `https://127.0.0.1:${server.port}`,
+        protocols: ['h2'],
+        connections: 1,
+        maxConcurrentStreams: 1,
+        tls: { rejectUnauthorized: false },
+        timeouts: { unreadBodyTimeoutMs: 30_000 },
+      });
+      try {
+        const session = await client.session('/');
+        const first = await session.request({ path: '/large' });
+        t.equal(first.protocol, 'h2');
+        const second = await withTimeout(
+          session.request({ path: '/queued' }),
+          'a fully received body past the read-ahead window kept its slot',
+          5e3,
+        );
+        t.equal(await second.text(), 'ok');
+        const body = new Uint8Array(await first.arrayBuffer());
+        t.equal(body.byteLength, large.byteLength, 'the unread body is still complete');
+        t.ok(
+          body.every((value, index) => value === large[index]),
+          'and byte-for-byte intact',
+        );
+        t.equal(session.capacity.active, 0, 'no slot is still held');
+      } finally {
+        await client.close();
+        await withTimeout(_resetFetchH2Pool(), 'resetting the h2 pool hung', 5e3);
+        await server.close();
+      }
+    },
+  );
   it('rejects a negative or NaN unreadBodyTimeoutMs', (t) => {
     for (const value of [-1, Number.NaN]) {
       t.throws(
@@ -2594,6 +2639,12 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
           quic: { connection: { maxIdleTimeoutMs: 1_000 } },
         });
         t.equal(first.protocol, 'h3');
+        // Let the 256 KiB body arrive so the 64 KiB read-ahead window is full
+        // and the pump has stopped reading: from then on only the stream
+        // reporting its failure out of band can free the slot. Nothing public
+        // reports bytes received on an unread body, so this is a settle delay
+        // rather than a poll; on loopback the body lands in milliseconds.
+        await loop.timeout(1_000);
         const killedAt = performance.now();
         proc.kill(9);
         await withTimeout(
