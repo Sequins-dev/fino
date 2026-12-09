@@ -342,10 +342,12 @@ describe('RealmAgent', () => {
   });
 
   it('aborts parent model requests when the step deadline passes', async (t) => {
+    let requested = false;
     let aborted = false;
     const parentModel = scriptedParentModel(
       (req) =>
         new Promise<StreamEvent[]>((_, reject) => {
+          requested = true;
           req.signal?.addEventListener('abort', () => {
             aborted = true;
             reject(req.signal!.reason);
@@ -355,14 +357,17 @@ describe('RealmAgent', () => {
     const child = new RealmAgent({
       entry: modelEntry,
       model: parentModel,
-      stepTimeoutMs: 200,
+      // Generous so a slow host still boots the child and reaches the model
+      // call before the deadline; the call itself never answers.
+      stepTimeoutMs: 2_000,
       cancelGraceMs: 100,
     });
     try {
       await t.rejects(
-        () => within(session({ store: memoryStore(), agent: child }).start('go'), 5_000, 'model'),
-        /exceeded 200ms/,
+        () => within(session({ store: memoryStore(), agent: child }).start('go'), 10_000, 'model'),
+        /exceeded 2000ms/,
       );
+      t.ok(requested, 'the child reached the parent model before the deadline');
       await eventually(() => aborted);
       t.ok(aborted, 'the parent model saw the abort');
     } finally {
@@ -409,7 +414,8 @@ describe('RealmAgent', () => {
       parameters: v.object({}),
       execute: (_args, ctx: ToolRunContext) =>
         new Promise<string>((resolve) => {
-          const timer = setTimeout(() => resolve((observed = 'never aborted')), 3_000);
+          observed = 'started';
+          const timer = setTimeout(() => resolve((observed = 'never aborted')), 8_000);
           ctx.signal.addEventListener('abort', () => {
             clearTimeout(timer);
             resolve((observed = 'aborted'));
@@ -420,15 +426,16 @@ describe('RealmAgent', () => {
       entry: maliciousEntry,
       input: { mode: 'slow-tool' },
       tools: [slow],
-      stepTimeoutMs: 200,
+      // Generous so a slow host still boots the child and starts the tool.
+      stepTimeoutMs: 2_000,
       cancelGraceMs: 100,
     });
     try {
       await t.rejects(
-        () => within(session({ store: memoryStore(), agent: child }).start('go'), 5_000, 'tool'),
-        /exceeded 200ms/,
+        () => within(session({ store: memoryStore(), agent: child }).start('go'), 10_000, 'tool'),
+        /exceeded 2000ms/,
       );
-      await eventually(() => observed !== 'still running');
+      await eventually(() => observed !== 'still running' && observed !== 'started');
       t.equal(observed, 'aborted');
     } finally {
       await child.close();
