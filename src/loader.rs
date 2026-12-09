@@ -1182,6 +1182,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
     source_builtin!("internal:llm/vocab", "internal/llm/vocab"),
+    source_builtin!("internal:llm/llama", "internal/llm/llama"),
+    source_builtin!("internal:llm/generate", "internal/llm/generate"),
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),
