@@ -8,6 +8,7 @@ import * as fileBindings from 'internal:file/bindings';
 import { timespecParts } from 'internal:runtime/clock';
 import * as sock from 'fino:net/socket';
 import { FdReader } from 'fino:stream';
+import { pid } from 'fino:process';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decodeUtf8 = (b: ArrayBuffer | ArrayBufferView): string => new TextDecoder().decode(b);
 const NOTE_WRITE = 2;
@@ -342,6 +343,25 @@ describe('I/O watchers', () => {
       closeAll(client, server, peer);
     }
   });
+  it(
+    'removeProc settles a pending proc() waiter with ReadinessWithdrawnError',
+    { skip: !fileBindings.isDarwin && 'proc() is macOS-only' },
+    async (t) => {
+      const procsBefore = loop._activeHandleCounts().procs;
+      // This process stays alive, so only the withdrawal can settle the watch.
+      const exited = loop.proc(pid);
+      loop.removeProc(pid);
+      const outcome = await Promise.race([
+        exited.then(
+          () => 'resolved',
+          (error: unknown) => error,
+        ),
+        new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 1_000)),
+      ]);
+      t.ok(outcome instanceof loop.ReadinessWithdrawnError, 'the waiter rejects, not hangs');
+      t.equal(loop._activeHandleCounts().procs, procsBefore, 'no proc watch is left registered');
+    },
+  );
   it('readableOrAbort rejects when another owner withdraws the watch', async (t) => {
     const { fd: server } = listenOnEphemeralPort();
     try {
