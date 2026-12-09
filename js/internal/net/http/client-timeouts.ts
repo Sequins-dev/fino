@@ -35,6 +35,7 @@ export function normalizeHttpClientTimeouts(
   if (headers !== undefined) out.headersTimeoutMs = headers;
   if (bodyIdle !== undefined) out.bodyIdleTimeoutMs = bodyIdle;
   if (total !== undefined) out.timeoutMs = total;
+  if (input.unreadBodyTimeoutMs !== undefined) out.unreadBodyTimeoutMs = input.unreadBodyTimeoutMs;
   return out;
 }
 

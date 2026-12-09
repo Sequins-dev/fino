@@ -1046,6 +1046,9 @@ function _outgoingRequest(url: string, options: H3RequestOptions): Request {
     method: options.method,
     headers: options.headers,
     body: options.body !== null ? (options.body as any) : undefined,
+    // fetch() already enforced the caller's duplex opt-in; this Request only
+    // derives header fields and never reads the body.
+    duplex: 'half',
   } as any);
   _appendTrustedHeaders(request, options.trustedHeaders);
   // Accept-Encoding is a forbidden request header, so the Request guard drops

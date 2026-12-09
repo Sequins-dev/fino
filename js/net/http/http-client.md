@@ -118,6 +118,8 @@ for await (const chunk of response.body ?? []) {
 
 Calling any body method or iterating `body` marks the response as consumed. To cancel the body without reading it, call `response.close()`.
 
+A response holds its connection slot until its body is released. The client reads each body ahead of your code, up to `maxBufferedResponseBytes` (16 MiB by default). A body that fits is received in full and frees its slot even if you never read it. If the connection closes or fails first, the slot is freed and reading the body rejects with the transport error. A body that is larger or still streaming, and that you leave unread for `timeouts.unreadBodyTimeoutMs` (60 s by default; `Infinity` disables it), is cancelled and its slot freed. On HTTP/1.1 that closes the connection; on HTTP/2 and HTTP/3 it resets only the stream. A response that is garbage-collected with its body still unread also frees its slot. Close responses you will not read anyway, so their slots come back at once.
+
 To pass an `HttpResponse` to code that expects a Fetch `Response`, call `toFetchResponse()`. This also marks the body as consumed from the `HttpResponse` side:
 
 ```ts

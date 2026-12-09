@@ -6,6 +6,8 @@ import * as loop from 'internal:runtime/loop';
 import {
   BufferedBytesChannelState,
   BytesChannelState,
+  ReadAhead,
+  type ReadAheadSource,
   UnboundedBytesChannelState,
 } from 'internal:stream';
 import {
@@ -1449,5 +1451,141 @@ describe('FdReader / FdWriter', { exclusive: true }, () => {
       pipe.closeRead();
       pipe.closeWrite();
     }
+  });
+});
+// A pull source driven by the test: each read waits for `push`, `end`, or `fail`.
+function scriptedSource<T>() {
+  const pending: Array<PromiseWithResolvers<{ done: boolean; value?: T }>> = [];
+  const queued: Array<{ done: boolean; value?: T } | Error> = [];
+  let reads = 0;
+  let cancelled: unknown[] | null = null;
+  const settle = (entry: { done: boolean; value?: T } | Error) => {
+    const waiter = pending.shift();
+    if (waiter === undefined) queued.push(entry);
+    else if (entry instanceof Error) waiter.reject(entry);
+    else waiter.resolve(entry);
+  };
+  const source: ReadAheadSource<T> = {
+    read() {
+      reads++;
+      const next = queued.shift();
+      if (next instanceof Error) return Promise.reject(next);
+      if (next !== undefined) return Promise.resolve(next);
+      const waiter = Promise.withResolvers<{ done: boolean; value?: T }>();
+      pending.push(waiter);
+      return waiter.promise;
+    },
+    cancel(reason) {
+      cancelled = [reason];
+      for (const waiter of pending.splice(0)) waiter.resolve({ done: true });
+    },
+  };
+  return {
+    source,
+    push: (value: T) => settle({ done: false, value }),
+    end: () => settle({ done: true }),
+    fail: (error: Error) => settle(error),
+    get reads() {
+      return reads;
+    },
+    get cancelled() {
+      return cancelled;
+    },
+  };
+}
+const flush = () => loop.timeout(0);
+describe('ReadAhead', () => {
+  it('observes the end of a source nobody reads and keeps its values readable', async (t) => {
+    const scripted = scriptedSource<string>();
+    const ahead = new ReadAhead(scripted.source, { highWaterMark: 10 });
+    let settled = false;
+    void ahead.settled.then(() => (settled = true));
+    scripted.push('a');
+    scripted.push('b');
+    scripted.end();
+    await ahead.settled;
+    t.ok(settled);
+    t.equal(ahead.state, 'ended');
+    t.equal(ahead.queuedSize, 2);
+    t.deepEqual(await ahead.receive(), { done: false, value: 'a' });
+    t.deepEqual(await ahead.receive(), { done: false, value: 'b' });
+    t.deepEqual(await ahead.receive(), { done: true, value: undefined });
+    t.equal(scripted.cancelled, null, 'an ended source is never cancelled');
+  });
+  it('delivers a source failure after the values that preceded it', async (t) => {
+    const scripted = scriptedSource<string>();
+    const ahead = new ReadAhead(scripted.source, { highWaterMark: 10 });
+    scripted.push('a');
+    scripted.fail(new Error('transport died'));
+    await ahead.settled;
+    t.equal(ahead.state, 'failed');
+    t.deepEqual(await ahead.receive(), { done: false, value: 'a' });
+    await t.rejects(() => ahead.receive(), /transport died/);
+  });
+  it('wraps a non-Error failure', async (t) => {
+    const ahead = new ReadAhead<string>(
+      { read: () => Promise.reject('plain'), cancel() {} },
+      { highWaterMark: 1 },
+    );
+    await ahead.settled;
+    t.equal(ahead.state, 'failed');
+    await t.rejects(() => ahead.receive(), /plain/);
+  });
+  it('stops pulling at highWaterMark until the consumer receives', async (t) => {
+    const scripted = scriptedSource<Uint8Array>();
+    const seen: number[] = [];
+    const ahead = new ReadAhead(scripted.source, {
+      highWaterMark: 4,
+      size: (chunk) => chunk.byteLength,
+      onValue: (chunk) => seen.push(chunk.byteLength),
+    });
+    scripted.push(new Uint8Array(3));
+    scripted.push(new Uint8Array(3));
+    scripted.push(new Uint8Array(1));
+    await flush();
+    t.equal(scripted.reads, 2, 'the pump parks on the value that does not fit');
+    t.deepEqual(seen, [3, 3], 'onValue sees each value as it leaves the source');
+    t.equal(ahead.state, 'pumping');
+    t.equal((await ahead.receive()).value?.byteLength, 3);
+    await flush();
+    t.equal(ahead.queuedSize, 4, 'the parked value and the next one now fit');
+    t.equal(scripted.reads, 4, 'receiving resumes pulling from the source');
+  });
+  it('cancel resolves a pending source read, drops queued values, and fails later receives', async (t) => {
+    const scripted = scriptedSource<string>();
+    const ahead = new ReadAhead(scripted.source, { highWaterMark: 10 });
+    scripted.push('queued');
+    await flush();
+    const reason = new Error('stop');
+    await ahead.cancel(reason);
+    t.equal(ahead.state, 'cancelled');
+    t.deepEqual(scripted.cancelled, [reason], 'the source sees the reason');
+    t.equal(ahead.queuedSize, 0);
+    await t.rejects(() => ahead.receive(), /stop/);
+    await ahead.cancel(new Error('again'));
+    t.deepEqual(scripted.cancelled, [reason], 'cancel is idempotent');
+  });
+  it('cancel without a reason ends receives cleanly and survives a throwing source', async (t) => {
+    const ahead = new ReadAhead<string>(
+      {
+        read: () => new Promise(() => {}),
+        cancel() {
+          throw new Error('cancel failed');
+        },
+      },
+      { highWaterMark: 1 },
+    );
+    const waiting = ahead.receive();
+    await ahead.cancel();
+    t.deepEqual(await waiting, { done: true, value: undefined });
+    await ahead.settled;
+  });
+  it('does not cancel a source that already failed', async (t) => {
+    const scripted = scriptedSource<string>();
+    const ahead = new ReadAhead(scripted.source, { highWaterMark: 1 });
+    scripted.fail(new Error('gone'));
+    await ahead.settled;
+    await ahead.cancel();
+    t.equal(scripted.cancelled, null);
   });
 });
