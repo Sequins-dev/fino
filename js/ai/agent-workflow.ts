@@ -5,24 +5,54 @@
  * suspends — a tool waiting for human approval, or a tool that called
  * `ctx.suspend()` for input — `runAgent()` parks the workflow on a
  * `fino:workflow` signal wait. The pending suspension is recorded in the
- * workflow's state bag. Delivering the decision is an ordinary workflow
- * signal (`resolveAgent()` builds it), and resuming the workflow continues
- * the agent. Both sides are durable: the agent's history and checkpoints live
- * in the session store, and the workflow's replay log records each advance
- * and each consumed decision. A process can therefore stop while the agent
- * is suspended and resume later through `Workflow.resume()`.
+ * workflow's state bag (read it with `pendingAgent()`). The decision is an
+ * ordinary workflow signal built by `resolveAgent()`, and resuming the
+ * workflow continues the agent. Both sides are durable: the agent's history
+ * and checkpoints live in the session store, and the workflow's replay log
+ * records each advance and each consumed decision. A process can stop while
+ * the agent is suspended and resume later through `Workflow.resume()`.
  *
- * Each advance is one checkpointed `ctx.step()`. Its body is idempotent
- * against the session store. The agent's thread id is derived from the
- * workflow run, so a replayed or re-driven step finds the run it already
- * started instead of starting a second one. An interrupted agent run is
- * re-driven from its last checkpoint, and a decision whose suspension was
- * already resolved is not applied twice.
+ * ## Decisions
+ *
+ * Every suspension waits on its own signal name, which includes the
+ * suspension's single-use token, so a decision always names the suspension
+ * it answers. `Workflow.signal()` refuses a decision for any other
+ * suspension — a stale approval can never approve a newer tool call.
+ * `resolveAgent()` validates the decision before sending it. A malformed
+ * decision that still arrives (sent without `resolveAgent()`) is ignored:
+ * the workflow keeps waiting, and the reason is recorded on the pending
+ * suspension as `ignored`.
+ *
+ * Each suspension also has a deadline (`timeout`, 24 hours by default). An
+ * expired tool approval is rejected, so the model sees that the tool did not
+ * run. An expired input request cancels the agent run and `runAgent()` throws
+ * an `AgentDecisionTimeoutError`. Pass `timeout: 'unbounded'` to wait forever.
+ *
+ * ## Delivery guarantees
+ *
+ * Each advance is one checkpointed `ctx.step()` whose body is idempotent
+ * against the session store. The agent's thread id derives from the workflow
+ * run, so a replayed step finds the run it already started, an interrupted
+ * run is re-driven from its last checkpoint, and a decision whose suspension
+ * was already resolved is not applied again. Decisions are therefore applied
+ * exactly once. Tools are at-least-once: a crash after a tool ran but before
+ * the session checkpointed its result runs that tool again on resume, so
+ * tools with side effects should be idempotent (see the "Idempotency and Side
+ * Effects" section of the Complex Tools guide).
+ *
+ * ## Versioning
+ *
+ * Checkpoints carry a format version and a fingerprint of the agent's tool
+ * names plus the optional `version` string. Resuming a run whose fingerprint
+ * no longer matches — for example after a deploy removed the tool a pending
+ * approval names — throws an `AgentWorkflowVersionError` instead of applying
+ * a decision to a different agent. Bump `version` when behavior changes
+ * without a tool-name change.
  *
  * ```ts no_run
  * import { agent } from 'fino:ai/agent';
  * import { anthropic } from 'fino:ai/model';
- * import { resolveAgent, runAgent } from 'fino:ai/agent-workflow';
+ * import { pendingAgent, resolveAgent, runAgent } from 'fino:ai/agent-workflow';
  * import { sqliteStore } from 'fino:store';
  * import { workflow } from 'fino:workflow';
  *
@@ -37,6 +67,7 @@
  *       store,
  *       agent: bot,
  *       input: `Deploy ${input.version}`,
+ *       timeout: '4h',
  *     });
  *     return result.text;
  *   },
@@ -44,7 +75,10 @@
  *
  * const run = await release.start({ version: '1.2.0' }, { store });
  * // ...later, possibly in another process:
- * await release.signal(resolveAgent({ store, runId: run.runId, id: 'deployer', approved: true }));
+ * const pending = await pendingAgent({ store, runId: run.runId, id: 'deployer' });
+ * await release.signal(
+ *   resolveAgent({ store, runId: run.runId, id: 'deployer', token: pending!.token, approved: true }),
+ * );
  * await release.resume({ store, runId: run.runId });
  * ```
  */
@@ -61,13 +95,18 @@ import {
 import type { AgentEvent } from 'fino:ai/runtime';
 import type { Usage } from 'fino:ai/model';
 import type { AtomicStore, Store } from 'fino:store';
-import type { WorkflowContext, WorkflowSignalOptions } from 'fino:workflow';
+import { parseDurationMs } from 'internal:duration';
+import { loadWorkflowRun, type WorkflowContext, type WorkflowSignalOptions } from 'fino:workflow';
+
+/** Checkpoint format version; bump when `Advance` or step naming changes. */
+const FORMAT = 1;
+const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
 /** Options for `runAgent()`. */
 export interface RunAgentOptions {
   /**
-   * Agent id, unique within the workflow. It names the step checkpoints,
-   * the signal, and the state-bag key, so keep it stable across deploys.
+   * Agent id, unique within the workflow run. It names the step checkpoints,
+   * the signals, and the state-bag key, so keep it stable across deploys.
    */
   id: string;
   /** Session store holding the agent's history and run checkpoints. */
@@ -76,21 +115,32 @@ export interface RunAgentOptions {
   agent: SessionOptions['agent'];
   /** First user message for the agent run. */
   input: string;
+  /**
+   * How long each suspension may wait for its decision: milliseconds, a
+   * duration string such as `'4h'`, or `'unbounded'`. Defaults to 24 hours.
+   */
+  timeout?: number | string;
+  /**
+   * Application version of the agent's behavior, folded into the checkpoint
+   * fingerprint alongside its tool names.
+   */
+  version?: string;
   /** Observer for live agent events. Replayed steps emit nothing. */
   onEvent?: (event: AgentEvent) => void;
 }
 
 /**
- * A decision for a suspended agent, delivered as the workflow signal payload.
+ * A decision for a suspended agent. `token` names the suspension it answers.
  *
- * For a tool-approval suspension, send `approved` (with an optional
+ * For a tool-approval suspension, send a boolean `approved` (with an optional
  * `approval` value or rejection `reason`). For any other suspension, send
  * `value`, which becomes the suspended tool's result.
  */
-export type AgentDecision =
+export type AgentDecision = { token: string } & (
   | { approved: true; approval?: unknown }
   | { approved: false; reason?: string }
-  | { value: unknown };
+  | { value: unknown }
+);
 
 /** Settled result of `runAgent()`. */
 export interface AgentWorkflowResult {
@@ -108,10 +158,42 @@ export interface AgentWorkflowResult {
 export interface PendingAgentSuspension extends SuspendReason {
   /** The agent run that is suspended. */
   runId: string;
+  /** What kind of decision the suspension needs. */
+  kind: 'approval' | 'input';
+  /** Absolute deadline in Unix milliseconds, absent when unbounded. */
+  deadline?: number;
+  /** Why the last delivered decision was ignored, when one was. */
+  ignored?: string;
+}
+
+/** Raised when a suspension's deadline passes for an input request. */
+export class AgentDecisionTimeoutError extends Error {
+  /** The agent id. */
+  readonly agentId: string;
+  /** The suspension token that expired. */
+  readonly token: string;
+  /** Create the timeout error. */
+  constructor(agentId: string, token: string) {
+    super(`Agent ${agentId} input request ${token} timed out`);
+    this.name = 'AgentDecisionTimeoutError';
+    this.agentId = agentId;
+    this.token = token;
+  }
+}
+
+/** Raised when persisted checkpoints do not match the current agent. */
+export class AgentWorkflowVersionError extends Error {
+  /** Create the version error. */
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgentWorkflowVersionError';
+  }
 }
 
 /** JSON-safe summary each advance checkpoints into the workflow replay log. */
 interface Advance {
+  format: number;
+  fingerprint: string;
   runId: string;
   status: RunState['status'];
   usage: Usage;
@@ -120,9 +202,9 @@ interface Advance {
   suspendedOn?: SuspendReason;
 }
 
-/** Signal name a workflow waits on while agent `id` is suspended. */
-export function agentSignalName(id: string): string {
-  return `fino:ai/agent:${id}`;
+/** Signal name a workflow waits on for suspension `token` of agent `id`. */
+export function agentSignalName(id: string, token: string): string {
+  return `fino:ai/agent:${id}:${token}`;
 }
 
 /** State-bag key holding agent `id`'s pending suspension while parked. */
@@ -130,19 +212,68 @@ export function agentStateKey(id: string): string {
   return `fino:ai/agent:${id}`;
 }
 
+/** Read agent `id`'s pending suspension from workflow run `runId`, if parked. */
+export async function pendingAgent(opts: {
+  store: Store;
+  runId: string;
+  id: string;
+}): Promise<PendingAgentSuspension | null> {
+  const run = await loadWorkflowRun(opts.store, opts.runId);
+  const pending = run?.state[agentStateKey(opts.id)];
+  return pending ? (structuredClone(pending) as PendingAgentSuspension) : null;
+}
+
+/** Why `decision` cannot answer a suspension of `kind`, or `null` if it can. */
+function decisionProblem(decision: unknown, kind: 'approval' | 'input'): string | null {
+  if (decision === null || typeof decision !== 'object') return 'decision must be an object';
+  const record = decision as Record<string, unknown>;
+  if (typeof record.token !== 'string' || record.token === '') return 'decision needs a token';
+  if (kind === 'approval') {
+    if (typeof record.approved !== 'boolean') return 'approval decisions need a boolean approved';
+    if (record.reason !== undefined && typeof record.reason !== 'string') {
+      return 'reason must be a string';
+    }
+    return null;
+  }
+  if (!Object.hasOwn(record, 'value')) return 'input decisions need a value';
+  return null;
+}
+
 /**
- * Build the `Workflow.signal()` options that deliver `decision` to agent `id`
- * of workflow run `runId`.
+ * Build the `Workflow.signal()` options that deliver a decision to agent `id`
+ * of workflow run `runId`. Throws `TypeError` for a malformed decision.
+ * `Workflow.signal()` then refuses it unless the run is waiting on exactly
+ * that suspension.
  */
 export function resolveAgent(
   opts: { store: Store; runId: string; id: string } & AgentDecision,
 ): WorkflowSignalOptions {
   const { store, runId, id, ...decision } = opts;
-  return { store, runId, name: agentSignalName(id), payload: decision };
+  const kind = 'value' in decision ? 'input' : 'approval';
+  const problem = decisionProblem(decision, kind);
+  if (problem) throw new TypeError(`Invalid agent decision: ${problem}`);
+  return { store, runId, name: agentSignalName(id, decision.token), payload: decision };
 }
 
-function summarize(state: RunState, text?: string): Advance {
+function timeoutMs(timeout: RunAgentOptions['timeout']): number | null {
+  if (timeout === undefined) return DEFAULT_TIMEOUT_MS;
+  if (timeout === 'unbounded') return null;
+  const ms = typeof timeout === 'number' ? timeout : parseDurationMs(timeout);
+  if (ms === undefined || !Number.isFinite(ms) || ms <= 0) {
+    throw new RangeError(`runAgent timeout must be a positive duration or 'unbounded'`);
+  }
+  return ms;
+}
+
+function fingerprint(opts: RunAgentOptions): string {
+  const tools = [...opts.agent.toolNames].sort().join(',');
+  return `${opts.version ?? ''}|${tools}`;
+}
+
+function summarize(state: RunState, print: string, text?: string): Advance {
   return {
+    format: FORMAT,
+    fingerprint: print,
     runId: state.runId,
     status: state.status,
     usage: structuredClone(state.usage),
@@ -164,20 +295,26 @@ async function existingRun(store: AtomicStore, threadId: string): Promise<RunSta
   return runs[0] ?? null;
 }
 
-function isApproval(payload: unknown): boolean {
-  return (payload as { type?: unknown } | undefined)?.type === 'tool_approval';
+function kindOf(suspendedOn: SuspendReason): 'approval' | 'input' {
+  return (suspendedOn.payload as { type?: unknown } | undefined)?.type === 'tool_approval'
+    ? 'approval'
+    : 'input';
 }
 
+type Resolution = { token: string; decision: AgentDecision } | { token: string; expired: true };
+
 /**
- * Advance the agent once: start it, re-drive an interrupted run, or apply
- * `decision` to the suspension identified by `token`. Idempotent against the
- * session store, so replaying it after a crash never duplicates work.
+ * Advance the agent once: start it, re-drive an interrupted run, or apply a
+ * resolution to the suspension identified by its token. Idempotent against
+ * the session store, so replaying it after a crash never re-applies a
+ * decision.
  */
 async function advance(
   ctx: WorkflowContext,
   opts: RunAgentOptions,
   threadId: string,
-  resolving?: { token: string; decision: AgentDecision },
+  print: string,
+  resolving?: Resolution,
 ): Promise<Advance> {
   const session: SessionOptions = {
     store: opts.store,
@@ -189,7 +326,7 @@ async function advance(
   const run = await existingRun(opts.store, threadId);
   if (!run) {
     const result = await createSession(session).start(opts.input, signal ? { signal } : {});
-    return summarize(result.state, result.text);
+    return summarize(result.state, print, result.text);
   }
   if (run.status === 'running') {
     const result = await Session.resume({
@@ -197,11 +334,11 @@ async function advance(
       runId: run.runId,
       ...(signal ? { signal } : {}),
     });
-    return summarize(result.state, result.text);
+    return summarize(result.state, print, result.text);
   }
   if (run.status !== 'suspended' || !resolving || run.suspendedOn?.token !== resolving.token) {
-    // Terminal, or the decision was already applied before a crash.
-    return summarize(run);
+    // Terminal, or the resolution was already applied before a crash.
+    return summarize(run, print);
   }
   const base = {
     ...session,
@@ -209,37 +346,61 @@ async function advance(
     resumeToken: resolving.token,
     ...(signal ? { signal } : {}),
   };
+  const kind = kindOf(run.suspendedOn);
+  if ('expired' in resolving) {
+    if (kind === 'approval') {
+      const result = await Session.rejectSuspended({
+        ...base,
+        reason: 'approval timed out',
+      });
+      return summarize(result.state, print, result.text);
+    }
+    return summarize(await Session.cancelSuspended(base), print);
+  }
   const decision = resolving.decision;
   let result;
-  if (isApproval(run.suspendedOn.payload)) {
-    if (!('approved' in decision)) {
-      throw new TypeError(`Agent ${opts.id} is waiting for a tool approval decision`);
-    }
+  if (kind === 'approval' && 'approved' in decision) {
     result = decision.approved
       ? await Session.approveSuspended({ ...base, approval: decision.approval })
       : await Session.rejectSuspended({
           ...base,
           ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
         });
-  } else {
-    if (!('value' in decision)) {
-      throw new TypeError(`Agent ${opts.id} is waiting for an input value`);
-    }
+  } else if (kind === 'input' && 'value' in decision) {
     result = await Session.resumeSuspended({ ...base, value: decision.value });
+  } else {
+    throw new TypeError(`Agent ${opts.id} decision does not match its suspension`);
   }
-  return summarize(result.state, result.text);
+  return summarize(result.state, print, result.text);
+}
+
+/** Agent ids already driven by each workflow drive, to reject duplicates. */
+const driven = new WeakMap<WorkflowContext, Set<string>>();
+
+function checkAdvance(opts: RunAgentOptions, step: Advance, print: string): Advance {
+  if (step?.format !== FORMAT) {
+    throw new AgentWorkflowVersionError(
+      `Agent ${opts.id} checkpoint has format ${String(step?.format)}; this runtime reads ${FORMAT}`,
+    );
+  }
+  if (step.fingerprint !== print) {
+    throw new AgentWorkflowVersionError(
+      `Agent ${opts.id} changed since this run was checkpointed ` +
+        `(was "${step.fingerprint}", now "${print}"); finish or cancel the run on the old version`,
+    );
+  }
+  return step;
 }
 
 /**
  * Run an agent to completion inside a workflow, parking the workflow on a
  * signal wait whenever the agent suspends.
  *
- * While parked, the workflow is `waiting` on `agentSignalName(id)`, and
- * `ctx.state` holds the pending suspension under `agentStateKey(id)`: its
- * token, reason, and payload, such as a `ToolApprovalRequest`. Send the
- * decision with `Workflow.signal(resolveAgent(...))`. A decision of the wrong
- * kind fails the workflow step. A run that ends in `error` or `cancelled`
- * throws.
+ * While parked, the workflow waits on `agentSignalName(id, token)` and
+ * `ctx.state` holds the pending suspension under `agentStateKey(id)`. Send
+ * the decision with `Workflow.signal(resolveAgent(...))`. A run that ends in
+ * `error` or `cancelled` throws. Calling `runAgent()` twice with the same
+ * `id` in one workflow run throws a `TypeError`.
  */
 export async function runAgent(
   ctx: WorkflowContext,
@@ -248,17 +409,68 @@ export async function runAgent(
   if (typeof opts.id !== 'string' || opts.id === '') {
     throw new TypeError('runAgent id must be a non-empty string');
   }
+  const ids = driven.get(ctx) ?? new Set<string>();
+  driven.set(ctx, ids);
+  if (ids.has(opts.id)) {
+    throw new TypeError(`runAgent id "${opts.id}" is already used in this workflow run`);
+  }
+  ids.add(opts.id);
+  const waitMs = timeoutMs(opts.timeout);
+  const print = fingerprint(opts);
   const threadId = `${ctx.runId}:${opts.id}`;
   const key = agentStateKey(opts.id);
-  let current = await ctx.step(`${key}#0`, () => advance(ctx, opts, threadId));
+  const step = async (name: string, resolving?: Resolution) =>
+    checkAdvance(
+      opts,
+      await ctx.step(`${key}#v${FORMAT}#${name}`, () =>
+        advance(ctx, opts, threadId, print, resolving),
+      ),
+      print,
+    );
+  let current = await step('0');
   for (let round = 1; current.status === 'suspended'; round++) {
     const suspendedOn = current.suspendedOn!;
-    ctx.state.set(key, { ...suspendedOn, runId: current.runId } satisfies PendingAgentSuspension);
-    const decision = await ctx.waitForSignal<AgentDecision>(agentSignalName(opts.id));
+    const kind = kindOf(suspendedOn);
+    const deadline =
+      waitMs === null
+        ? undefined
+        : await ctx.step(`${key}#v${FORMAT}#${round}:deadline`, () => Date.now() + waitMs);
+    const pending: PendingAgentSuspension = {
+      ...suspendedOn,
+      runId: current.runId,
+      kind,
+      ...(deadline !== undefined ? { deadline } : {}),
+    };
+    let resolving: Resolution | undefined;
+    while (!resolving) {
+      ctx.state.set(key, pending);
+      let decision: unknown;
+      try {
+        decision = await ctx.waitForSignal(
+          agentSignalName(opts.id, suspendedOn.token),
+          deadline !== undefined ? { timeout: new Date(deadline) } : {},
+        );
+      } catch (error) {
+        if ((error as Error)?.name !== 'TimeoutError') throw error;
+        resolving = { token: suspendedOn.token, expired: true };
+        break;
+      }
+      const problem =
+        decisionProblem(decision, kind) ??
+        ((decision as { token: string }).token === suspendedOn.token
+          ? null
+          : 'decision token does not match');
+      if (problem) {
+        pending.ignored = problem;
+        continue;
+      }
+      resolving = { token: suspendedOn.token, decision: decision as AgentDecision };
+    }
     ctx.state.clear(key);
-    current = await ctx.step(`${key}#${round}`, () =>
-      advance(ctx, opts, threadId, { token: suspendedOn.token, decision }),
-    );
+    current = await step(String(round), resolving);
+    if ('expired' in resolving && kind === 'input') {
+      throw new AgentDecisionTimeoutError(opts.id, suspendedOn.token);
+    }
   }
   if (current.status !== 'done') {
     throw new Error(

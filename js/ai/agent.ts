@@ -400,6 +400,13 @@ export class Agent {
     };
   }
   /**
+   * Names of the definition's base tools, in declaration order. Durable
+   * drivers fingerprint these to detect a changed tool set across deploys.
+   */
+  get toolNames(): readonly string[] {
+    return (this.#opts.tools ?? []).map((item) => item.name);
+  }
+  /**
    * Create an isolated conversation session from this reusable definition.
    *
    * `opts.history` seeds a restored or forked conversation. `opts.tools` are

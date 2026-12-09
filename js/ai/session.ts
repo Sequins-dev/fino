@@ -941,6 +941,25 @@ export class Session {
     return sess.rejectTool(opts.resumeToken, opts.reason, { signal: opts.signal });
   }
   /**
+   * Cancel a persisted suspended run after process restart.
+   *
+   * Commits a `cancelled` checkpoint for the run when it is still suspended
+   * on `opts.resumeToken`, and returns the run's state. A run that is no
+   * longer suspended on that token is returned unchanged. Throws if the run
+   * id is unknown.
+   */
+  static async cancelSuspended(
+    opts: SessionOptions & { runId: string; resumeToken: string },
+  ): Promise<RunState> {
+    const loaded = await loadAgentRun(opts.store, opts.runId);
+    if (!loaded) throw new Error(`Run ${opts.runId} not found`);
+    if (loaded.status !== 'suspended' || loaded.suspendedOn?.token !== opts.resumeToken) {
+      return loaded;
+    }
+    await new Session(opts, loaded).cancel();
+    return (await loadAgentRun(opts.store, opts.runId)) ?? loaded;
+  }
+  /**
    * Start a new run in this session thread.
    *
    * Input is a plain user string or pre-built messages. If the thread already
