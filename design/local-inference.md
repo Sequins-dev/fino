@@ -1087,4 +1087,12 @@ graph overhead most of the rest. Two kinds of change follow from that:
 - **The kernel:** an exact relaxed-dot formulation, and scale repacking if
   measured to help.
 
+**Known regression, to fix in P4.** After #294 was rebuilt on #290's
+runtime-offset `sliceUpdate` (head `29c0f463`), single-thread decode fell:
+stories15M Q4_0 to about 430 tokens per second, from about 600 to 680, and
+Qwen2.5-0.5B Q8_0 to about 38, from 40 to 47. The likely cause is that each
+cache write now builds its row index from the offset tensor, which costs about
+eight operations and three uploads per write. This has not been profiled yet.
+The tables above are the figures from before the rebuild.
+
 Memory has not been measured yet.
