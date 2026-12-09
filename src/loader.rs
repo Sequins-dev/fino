@@ -1074,6 +1074,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/grads", "internal/tensor/grads"),
     source_builtin!("internal:tensor/gradcheck", "internal/tensor/gradcheck"),
     source_builtin!("internal:tensor/random", "internal/tensor/random"),
+    source_builtin!("internal:tensor/update", "internal/tensor/update"),
     source_builtin!("internal:tensor/blas", "internal/tensor/blas"),
     source_builtin!("internal:tensor/quant-wasm", "internal/tensor/quant-wasm"),
     source_builtin!("internal:tensor/cpu-simd", "internal/tensor/cpu-simd"),

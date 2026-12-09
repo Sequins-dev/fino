@@ -1600,6 +1600,9 @@
       "internal:tensor/tensor": [
         "./js/internal/tensor/tensor.ts"
       ],
+      "internal:tensor/update": [
+        "./js/internal/tensor/update.ts"
+      ],
       "internal:test-ordering": [
         "./js/internal/test-ordering.ts"
       ],

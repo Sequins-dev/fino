@@ -211,9 +211,10 @@ export interface IndexAxisSpec {
   /**
    * `take` writes each output element from the indexed source position;
    * `accumulate` adds each source element into the indexed output position,
-   * atomically, so repeated indices sum.
+   * atomically, so repeated indices sum; `put` stores each source element at
+   * the indexed output position, leaving the rest of the output alone.
    */
-  mode: 'take' | 'accumulate';
+  mode: 'take' | 'accumulate' | 'put';
   dtype: ScalarDType;
   wg?: number;
 }
@@ -233,12 +234,14 @@ const ACCUMULABLE = new Set<ScalarDType>(['f32', 'u32']);
  * | slice   | accumulate | index add          | src    |
  * | element | take       | gather             | out    |
  * | element | accumulate | scatter add        | src    |
+ * | slice   | put        | index copy         | src    |
+ * | element | put        | scatter            | src    |
  *
  * A negative index counts from the end. An index still outside the axis
  * leaves that element alone, or writes zero when taking, and adds one to
  * `status[0]`, so the host can raise an error when it next reads the status.
  *
- * Buffers: `src`, `idx`, `out` (read-write when accumulating), `status`.
+ * Buffers: `src`, `idx`, `out` (read-write unless taking), `status`.
  * Parameters: `n` (elements walked), `extent`, `inner`, `axisSize`.
  */
 export const indexAxis: (spec: IndexAxisSpec) => Kernel = defineTemplate(
@@ -247,8 +250,10 @@ export const indexAxis: (spec: IndexAxisSpec) => Kernel = defineTemplate(
     if (spec.per !== 'slice' && spec.per !== 'element') {
       throw new TypeError(`index per must be 'slice' or 'element', not '${spec.per}'`);
     }
-    if (spec.mode !== 'take' && spec.mode !== 'accumulate') {
-      throw new TypeError(`index mode must be 'take' or 'accumulate', not '${spec.mode}'`);
+    if (spec.mode !== 'take' && spec.mode !== 'accumulate' && spec.mode !== 'put') {
+      throw new TypeError(
+        `index mode must be 'take', 'accumulate', or 'put', not '${String(spec.mode)}'`,
+      );
     }
     if (spec.mode === 'accumulate' && !ACCUMULABLE.has(spec.dtype)) {
       throw new TypeError(`cannot accumulate ${spec.dtype} atomically; use f32 or u32`);
@@ -290,6 +295,7 @@ export const indexAxis: (spec: IndexAxisSpec) => Kernel = defineTemplate(
         E.lt(index, axisSize),
         () => {
           if (take) b.store('out', i, E.load('src', indexed));
+          else if (spec.mode === 'put') b.store('out', indexed, E.load('src', i));
           else b.atomicAdd('out', indexed, E.load('src', i));
         },
         () => {

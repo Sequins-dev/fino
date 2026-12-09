@@ -44,6 +44,7 @@ import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
 import { Tensor, realize, tidy } from 'internal:tensor/tensor';
 import { dequantize, quantMatmul, quantRows } from 'internal:tensor/quant';
+import { sliceUpdate } from 'internal:tensor/update';
 
 /**
  * How an input's values are drawn: `'signed'` floats in [-2, 2),
@@ -448,6 +449,36 @@ export function conformanceCases(): ConformanceCase[] {
     // block scale, 127 * (max|x| / 127) * 2^-11; with max|x| < 2, against
     // weights of at most 128 * 0.1875 = 24, over 32 terms.
     atol: 32 * 24 * 2 * (1 / 254 + 2 ** -11),
+  });
+  add({
+    name: 'sliceUpdate',
+    covers: ['sliceUpdate'],
+    inputs: [
+      { shape: [4, 6] },
+      { shape: [2, 3] },
+      { shape: [4, 1] },
+      { shape: [2], dtype: 'i32', values: [2, 3] },
+      { shape: [3, 2, 4] },
+      { shape: [2, 1, 3] },
+      { shape: [3], dtype: 'i32', values: [1, 1, 1] },
+    ],
+    run: ([base, block, column, at, cube, piece, corner]) => [
+      sliceUpdate(base!, block!, [1, 2]),
+      sliceUpdate(base!.transpose(), block!.transpose(), [3, 1]),
+      // The donated base is an intermediate used once, so it is written in place.
+      sliceUpdate(base!.mul(2), column!, [0, 5], { donate: true }),
+      // A donated broadcast reads one position for many elements, so it is copied.
+      sliceUpdate(column!.mul(3).expand([4, 6]), block!, [1, 2], { donate: true }),
+      sliceUpdate(base!, block!, at!),
+      sliceUpdate(cube!.add(1), piece!, corner!, { donate: true }),
+    ],
+  });
+  add({
+    name: 'sliceUpdate offsets that do not fit fail the realization',
+    covers: ['sliceUpdate'],
+    inputs: [{ shape: [4, 6] }, { shape: [2, 3] }, { shape: [2], dtype: 'i32', values: [3, 0] }],
+    run: ([base, block, at]) => sliceUpdate(base!, block!, at!),
+    rejects: /out of range/,
   });
 
   // -- indexing
