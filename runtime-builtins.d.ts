@@ -640,6 +640,22 @@ declare module 'internal:process' {
    * Fino runtime version embedded at build time.
    */
   export const version: string;
+  /**
+   * Watch POSIX signal `signo` process-wide. Returns the read end of a
+   * non-blocking, close-on-exec pipe that receives one byte per delivery,
+   * whichever thread the kernel delivered the signal to.
+   */
+  export function watchSignal(signo: number): number;
+  /**
+   * Close a watch returned by `watchSignal`. The last watch of a signal
+   * restores its default disposition.
+   */
+  export function unwatchSignal(fd: number): void;
+  /**
+   * Discard `signo`'s deliveries, instead of running its default action,
+   * until a watch exists.
+   */
+  export function suppressSignal(signo: number): void;
 }
 
 /**
