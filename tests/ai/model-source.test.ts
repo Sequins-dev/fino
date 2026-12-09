@@ -65,6 +65,49 @@ function hubTransport(files: Record<string, Uint8Array<ArrayBuffer>>, commit = '
   };
 }
 
+/**
+ * A transport whose file responses wait for `release()` or their request's
+ * abort, recording each request's signal so a test sees when a transfer stops.
+ */
+function gatedTransport(bytes: Uint8Array<ArrayBuffer>, commit = 'c'.repeat(40)) {
+  const signals: AbortSignal[] = [];
+  let open!: () => void;
+  let gate = new Promise<void>((resolve) => (open = resolve));
+  const fetch = async (input: string, init: { signal?: AbortSignal } = {}) => {
+    const url = new URL(input);
+    if (url.pathname.startsWith('/api/models/')) {
+      return Response.json({
+        sha: commit,
+        siblings: [{ rfilename: 'tiny.gguf', size: bytes.byteLength }],
+      });
+    }
+    const signal = init.signal ?? new AbortController().signal;
+    signals.push(signal);
+    await new Promise<void>((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      gate.then(resolve);
+    });
+    return new Response(bytes, { headers: { 'content-length': String(bytes.byteLength) } });
+  };
+  return {
+    fetch,
+    signals,
+    release: () => open(),
+    rearm: () => {
+      gate = new Promise<void>((resolve) => (open = resolve));
+    },
+  };
+}
+
+/** Wait until `check` holds, failing after `ms` so no test can hang. */
+async function until(check: () => boolean, ms = 2_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`condition not met within ${ms}ms`);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
 const throwingHub = {
   download() {
     throw new Error('the hub must not be consulted');
@@ -217,6 +260,58 @@ describe('resolveModelFile: hub sources', () => {
     t.equal(new TextDecoder().decode(await fs.readFile(file.path)), 'weights');
   });
 
+  it('aborts the shared download once every waiter aborts, then starts afresh', async (t) => {
+    const cacheDir = await tempDir('abort-all');
+    const transport = gatedTransport(encoder.encode('weights'));
+    const hub = new HubClient({
+      endpoint: 'http://hub.test',
+      cacheDir,
+      lockfile: null,
+      token: null,
+      fetch: transport.fetch as never,
+    });
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = hub.download({ repo: 'owner/repo' }, 'tiny.gguf', { signal: first.signal });
+    const b = hub.download({ repo: 'owner/repo' }, 'tiny.gguf', { signal: second.signal });
+    await until(() => transport.signals.length === 1);
+    first.abort(new Error('first gave up'));
+    await t.rejects(() => a, /first gave up/);
+    t.equal(transport.signals[0]!.aborted, false, 'the second caller keeps it running');
+    second.abort(new Error('second gave up'));
+    await t.rejects(() => b, /second gave up/);
+    t.equal(transport.signals[0]!.aborted, true, 'the transfer stops with the last waiter');
+    // Joined immediately, before the aborted transfer has unwound.
+    const fresh = hub.download({ repo: 'owner/repo' }, 'tiny.gguf');
+    await until(() => transport.signals.length === 2);
+    t.equal(transport.signals[1]!.aborted, false, 'a later caller gets a new transfer');
+    transport.release();
+    const file = await fresh;
+    t.equal(new TextDecoder().decode(await fs.readFile(file.path)), 'weights');
+  });
+
+  it('rejects an already-aborted caller without starting or orphaning a download', async (t) => {
+    const cacheDir = await tempDir('pre-aborted');
+    const transport = gatedTransport(encoder.encode('weights'));
+    const hub = new HubClient({
+      endpoint: 'http://hub.test',
+      cacheDir,
+      lockfile: null,
+      token: null,
+      fetch: transport.fetch as never,
+    });
+    const signal = AbortSignal.abort(new Error('already gone'));
+    let pending: Promise<unknown> | undefined;
+    t.doesNotThrow(() => {
+      pending = hub.download({ repo: 'owner/repo' }, 'tiny.gguf', { signal });
+    });
+    await t.rejects(() => pending!, /already gone/);
+    t.equal(transport.signals.length, 0, 'no transfer was started');
+    transport.release();
+    const file = await hub.download({ repo: 'owner/repo' }, 'tiny.gguf');
+    t.equal(file.cached, false);
+  });
+
   it('reuses a file from the pre-hub cache layout without a request', async (t) => {
     const legacy = await tempDir('legacy');
     const dir = join(legacy, 'owner__repo', 'main').toString();
@@ -252,6 +347,39 @@ describe('resolveModelFile: { url, sha256 } sources', () => {
     const again = await resolveModelFile(source, { cacheDir, fetch: throwingFetch as never });
     t.equal(again, path, 'a cached digest needs no request');
     t.equal(transport.requests.length, 1);
+  });
+
+  it('shares a URL download without letting one caller s signal cancel the others', async (t) => {
+    const cacheDir = await tempDir('url-shared');
+    const bytes = encoder.encode('gguf payload');
+    const sha256 = await sha256Hex(bytes);
+    const transport = gatedTransport(bytes);
+    const source = { url: 'https://models.example/tiny.gguf', sha256 };
+    const fetch = transport.fetch as never;
+    const quitter = new AbortController();
+    const a = resolveModelFile(source, { cacheDir, fetch, signal: quitter.signal });
+    const stayer = new AbortController();
+    const b = resolveModelFile(source, { cacheDir, fetch, signal: stayer.signal });
+    await until(() => transport.signals.length === 1);
+    quitter.abort(new Error('quit'));
+    await t.rejects(() => a, /quit/);
+    t.equal(transport.signals[0]!.aborted, false, 'the first caller s abort is its own');
+    transport.release();
+    const path = await b;
+    t.equal(new TextDecoder().decode(await fs.readFile(path)), 'gguf payload');
+
+    const other = await tempDir('url-shared-abort');
+    transport.rearm();
+    const c = new AbortController();
+    const d = new AbortController();
+    const pc = resolveModelFile(source, { cacheDir: other, fetch, signal: c.signal });
+    const pd = resolveModelFile(source, { cacheDir: other, fetch, signal: d.signal });
+    await until(() => transport.signals.length === 2);
+    c.abort(new Error('c'));
+    d.abort(new Error('d'));
+    await t.rejects(() => pc, /c/);
+    await t.rejects(() => pd, /d/);
+    t.equal(transport.signals[1]!.aborted, true, 'the transfer stops once everyone gave up');
   });
 
   it('refuses bytes that do not match the digest and caches nothing', async (t) => {

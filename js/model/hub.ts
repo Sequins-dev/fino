@@ -32,6 +32,7 @@ import { DiskFileSystem } from 'fino:file';
 import { cwd, env } from 'fino:process';
 import { mapConcurrent } from 'internal:map-concurrent';
 import { SerialExecutor } from 'internal:serial-executor';
+import { SharedFlights } from 'internal:shared-flight';
 import {
   ModelCache,
   defaultCacheRoot,
@@ -186,10 +187,7 @@ export class HubClient {
   /** Serializes read-modify-write cycles on the lockfile. */
   #lockWrites = new SerialExecutor();
   /** Downloads in progress, shared by concurrent callers asking for one file. */
-  #inflight = new Map<
-    string,
-    { promise: Promise<HubFile>; controller: AbortController; waiters: number }
-  >();
+  #downloads = new SharedFlights<HubFile>();
 
   constructor(options: HubClientOptions = {}) {
     this.#endpoint = (options.endpoint ?? HUGGING_FACE_ENDPOINT).replace(/\/+$/, '');
@@ -233,37 +231,55 @@ export class HubClient {
    * makes a locked project's resolution reproducible and offline-capable. Pass
    * `update` to consult the hub instead.
    *
-   * Every online resolution is also recorded in the cache. When the client is
-   * offline, or the hub cannot be reached (a transport error or a 5xx), an
-   * unpinned revision falls back to the commit it last resolved to, so files
-   * already cached load without a lockfile or a network.
+   * Every online resolution is also recorded in the cache, under this client's
+   * endpoint. When the client is offline, or the hub cannot be reached (a
+   * transport error or a 5xx), an unpinned revision falls back to the commit it
+   * last resolved to on this endpoint, so files already cached load without a
+   * lockfile or a network. With `update` there is no fallback: the caller asked
+   * for the hub's current answer, so failing to get one is an error.
    */
   async resolveRevision(ref: RepoRef, options: FetchOptions = {}): Promise<string> {
+    return (await this.#resolve(ref, options)).commit;
+  }
+
+  /**
+   * Resolve a revision to a commit, with the hub's file listing when the hub
+   * was consulted for it (`null` when a pin, a commit-shaped revision, or the
+   * cache answered).
+   */
+  async #resolve(
+    ref: RepoRef,
+    options: FetchOptions,
+  ): Promise<{ commit: string; files: HubFileInfo[] | null }> {
     const { type, repo, revision } = _normalize(ref);
-    if (options.update !== true) {
+    const update = options.update === true;
+    if (!update) {
       const entry = await this.pinned({ type, repo, revision });
-      if (entry !== null) return entry.commit;
+      if (entry !== null) return { commit: entry.commit, files: null };
       // A revision that is already a commit needs no lookup.
-      if (SHA256_HEX.test(revision) || /^[0-9a-f]{40}$/.test(revision)) return revision;
+      if (SHA256_HEX.test(revision) || /^[0-9a-f]{40}$/.test(revision)) {
+        return { commit: revision, files: null };
+      }
     }
     if (this.#offline) {
-      const cached = await this.#cache.readRef(type, repo, revision);
-      if (cached !== null) return cached;
+      if (update) throw new Error(`hub: cannot update ${repo}@${revision}; the client is offline`);
+      const cached = await this.#cache.readRef(this.#endpoint, type, repo, revision);
+      if (cached !== null) return { commit: cached, files: null };
       throw new Error(`hub: ${repo}@${revision} is not pinned or cached and the client is offline`);
     }
-    let info: { commit: string };
+    let info: { commit: string; files: HubFileInfo[] };
     try {
       info = await this.#revisionInfo(type, repo, revision);
     } catch (error) {
       const status = (error as { status?: unknown }).status;
-      if (typeof status !== 'number' || status >= 500) {
-        const cached = await this.#cache.readRef(type, repo, revision);
-        if (cached !== null) return cached;
+      if (!update && (typeof status !== 'number' || status >= 500)) {
+        const cached = await this.#cache.readRef(this.#endpoint, type, repo, revision);
+        if (cached !== null) return { commit: cached, files: null };
       }
       throw error;
     }
-    await this.#cache.writeRef(type, repo, revision, info.commit);
-    return info.commit;
+    await this.#cache.writeRef(this.#endpoint, type, repo, revision, info.commit);
+    return info;
   }
 
   /**
@@ -294,28 +310,38 @@ export class HubClient {
    *
    * Concurrent calls for the same file share one transfer, so its partial file
    * is written once. The shared transfer is aborted only when every caller
-   * waiting on it has aborted.
+   * waiting on it has aborted; a later call then starts a fresh transfer.
+   *
+   * A transfer is verified against the digest the lockfile pins or, failing
+   * that, the content sha256 the hub publishes for an LFS-tracked file.
    */
   download(ref: RepoRef, name: string, options: FetchOptions = {}): Promise<HubFile> {
-    const { type, repo, revision } = _normalize(ref);
-    const key = JSON.stringify([type, repo, revision, name, options.update === true]);
-    let flight = this.#inflight.get(key);
-    if (flight === undefined) {
-      const controller = new AbortController();
-      const promise = this.#download({ type, repo, revision }, name, {
-        ...options,
-        signal: controller.signal,
-      }).finally(() => this.#inflight.delete(key));
-      flight = { promise, controller, waiters: 0 };
-      this.#inflight.set(key, flight);
+    let normalized: ReturnType<typeof _normalize>;
+    try {
+      normalized = _normalize(ref);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    return _joinFlight(flight, options.signal);
+    const { type, repo, revision } = normalized;
+    const key = JSON.stringify([type, repo, revision, name, options.update === true]);
+    return this.#downloads.run(
+      key,
+      (signal) => this.#download({ type, repo, revision }, name, { ...options, signal }),
+      options.signal,
+    );
   }
 
   async #download(ref: RepoRef, name: string, options: FetchOptions): Promise<HubFile> {
     const { type, repo, revision } = _normalize(ref);
-    const commit = await this.resolveRevision({ type, repo, revision }, options);
-    const file = await this.#fetchOne(type, repo, revision, commit, name, null, options);
+    const resolved = await this.#resolve({ type, repo, revision }, options);
+    const commit = resolved.commit;
+    // A listing from resolving the revision carries the hub's digest already;
+    // otherwise it is looked up only if the file has to be transferred.
+    const info =
+      resolved.files === null
+        ? () => this.#listedFile(type, repo, commit, name)
+        : (resolved.files.find((entry) => entry.name === name) ?? null);
+    const file = await this.#fetchOne(type, repo, revision, commit, name, info, options);
     await this.#recordPins(type, repo, revision, commit, {
       [name]: { size: file.size, sha256: file.sha256 },
     });
@@ -398,7 +424,7 @@ export class HubClient {
     revision: string,
     commit: string,
     name: string,
-    info: HubFileInfo | null,
+    lookup: HubFileInfo | null | (() => Promise<HubFileInfo | null>),
     options: FetchOptions,
   ): Promise<HubFile> {
     const base: Omit<HubFile, 'path' | 'sha256' | 'size' | 'cached'> = {
@@ -426,6 +452,15 @@ export class HubClient {
         cached: true,
       };
     }
+
+    // A pinned digest needs no listing; otherwise the hub's is consulted, unless
+    // there is no network to ask.
+    const info =
+      typeof lookup !== 'function'
+        ? lookup
+        : pinnedSha === null && !this.#offline
+          ? await lookup()
+          : null;
 
     // A digest known before the transfer — pinned, or advertised by the hub for an
     // LFS-tracked file — can be answered straight from the blob store even under a
@@ -503,6 +538,17 @@ export class HubClient {
     });
   }
 
+  /** The hub's listing entry for one file of a commit, or `null` if it has none. */
+  async #listedFile(
+    type: RepoType,
+    repo: string,
+    commit: string,
+    name: string,
+  ): Promise<HubFileInfo | null> {
+    const { files } = await this.#revisionInfo(type, repo, commit);
+    return files.find((entry) => entry.name === name) ?? null;
+  }
+
   /** Ask the hub what a revision resolves to and what it contains. */
   async #revisionInfo(
     type: RepoType,
@@ -556,40 +602,6 @@ export class HubClient {
     }
     return headers;
   }
-}
-
-/**
- * Wait for a shared download on behalf of one caller. The caller's abort
- * rejects only its own wait; the transfer stops once nobody is waiting.
- */
-function _joinFlight(
-  flight: { promise: Promise<HubFile>; controller: AbortController; waiters: number },
-  signal: AbortSignal | undefined,
-): Promise<HubFile> {
-  if (signal === undefined) {
-    flight.waiters++;
-    return flight.promise;
-  }
-  signal.throwIfAborted();
-  flight.waiters++;
-  return new Promise<HubFile>((resolve, reject) => {
-    const onAbort = () => {
-      flight.waiters--;
-      if (flight.waiters === 0) flight.controller.abort(signal.reason);
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    flight.promise.then(
-      (file) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(file);
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
 }
 
 function _tokenFromEnv(): string | null {

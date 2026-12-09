@@ -14,8 +14,11 @@
  * sources resolve through the engine-independent `internal:model/source`
  * layer: a local `.gguf` path is used as is; a hub repository and file (your
  * own `endpoint`, or Hugging Face) or a `{ url, sha256 }` location is
- * downloaded once into the content-addressed `fino:model/hub` cache, verified
- * by sha256, and loads offline afterwards. Pinning in a lockfile is opt-in.
+ * downloaded once into the content-addressed `fino:model/hub` cache and loads
+ * offline afterwards. A `{ url, sha256 }` download is verified against the
+ * given digest; a hub file against the digest its lockfile pins or, failing
+ * that, the sha256 the hub publishes for an LFS-tracked file (GGUF weights
+ * are LFS-tracked on Hugging Face). Pinning in a lockfile is opt-in.
  * Tokenization uses the vocabulary embedded in the GGUF file, which is the
  * authority for that model; `fino:text/tokenizer` is not consulted.
  *
@@ -85,7 +88,7 @@ import {
 import { modelSourceId, resolveModelFile, type ModelFileSource } from 'internal:model/source';
 import { Channel } from 'fino:stream';
 const DEFAULT_MAX_TOKENS = 512;
-/** How long close() waits for an aborted generation to return. */
+/** How long close() waits for an aborted generation to return, by default. */
 const CLOSE_TIMEOUT_MS = 30_000;
 const DEFAULT_TEMPERATURE = .8;
 const DEFAULT_TOP_K = 40;
@@ -572,6 +575,12 @@ export interface LocalModelOptions extends ModelCreateOptions {
    * from the returned text.
    */
   stopSequences?: string[];
+  /**
+   * How long `close()` waits, in milliseconds, for an aborted generation to
+   * return before giving up and leaking its native context rather than freeing
+   * it while in use. Defaults to 30000.
+   */
+  closeTimeout?: number;
   /**
    * Hub client used to resolve `{ repo, file }` sources. Defaults to one
    * client per `cacheDir`, token, `endpoint`, and `lockfile`, shared across
@@ -1256,8 +1265,10 @@ class LocalLlamaModel implements LocalModel {
   #active = new Set<AbortController>();
   #closed = false;
   #released: Promise<void> | null = null;
+  #closeTimeout: number;
   constructor(id: string, bindings: LocalLlamaBindings, handle: unknown, opts: LocalModelOptions) {
     this.id = id;
+    this.#closeTimeout = opts.closeTimeout ?? CLOSE_TIMEOUT_MS;
     this.name = id;
     this.pricing = opts.pricing ?? LOCAL_PRICING;
     this.#bindings = bindings;
@@ -1336,7 +1347,7 @@ class LocalLlamaModel implements LocalModel {
    * Refuse new and queued generations at once and abort the running one, but
    * free the native context only after that generation has returned. A
    * generation checks its signal between tokens, so it stops after the native
-   * call in progress; if it has not stopped within `CLOSE_TIMEOUT_MS` the
+   * call in progress; if it has not stopped within the close timeout the
    * release rejects and the context is leaked rather than freed under it.
    */
   #release(): Promise<void> {
@@ -1349,11 +1360,11 @@ class LocalLlamaModel implements LocalModel {
         () =>
           reject(
             new Error(
-              `Local model "${this.id}" generation did not stop within ${CLOSE_TIMEOUT_MS}ms; ` +
+              `Local model "${this.id}" generation did not stop within ${this.#closeTimeout}ms; ` +
                 'its context was not freed',
             ),
           ),
-        CLOSE_TIMEOUT_MS,
+        this.#closeTimeout,
       );
       idle.then(
         () => {
@@ -1442,6 +1453,10 @@ class LocalLlamaModel implements LocalModel {
  * ```
  */
 export async function local(opts: LocalModelOptions): Promise<LocalModel> {
+  const closeTimeout = opts.closeTimeout;
+  if (closeTimeout !== undefined && !(Number.isFinite(closeTimeout) && closeTimeout >= 0)) {
+    throw new RangeError('local: closeTimeout must be a finite, non-negative number of ms');
+  }
   const bindings = requireBindings(opts);
   const path = await resolveModelPath(opts);
   const handle = await bindings.open(path, {
