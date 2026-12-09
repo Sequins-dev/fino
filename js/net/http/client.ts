@@ -1010,7 +1010,7 @@ const DEFAULT_UNREAD_BODY_TIMEOUT_MS = 60_000;
  * an unread HTTP/1.1 body stops being read from the socket, so TCP
  * backpressure reaches the server. HTTP/2 and HTTP/3 grant flow-control
  * credit as data arrives rather than as the application reads it, so their
- * transport keeps buffering (h2 up to `maxBufferedResponseBytes`) whatever
+ * transport keeps buffering (up to `maxBufferedResponseBytes`) whatever
  * this window holds; their stream reporting its end or failure releases the
  * slot instead.
  */

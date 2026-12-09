@@ -74,6 +74,18 @@ function withTimeout<T>(promise: Promise<T>, message: string, timeoutMs = 1e3): 
   });
   return Promise.race([promise, guard]).finally(() => timer.cancel());
 }
+/** Poll `condition` until it holds, failing after `timeoutMs`; the deadline also stops the poll. */
+async function waitUntil(
+  condition: () => boolean,
+  message: string,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!condition()) {
+    if (performance.now() >= deadline) throw new Error(message);
+    await loop.timeout(20);
+  }
+}
 describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
   it('request() returns rich response metadata and body helpers', async (t) => {
     const server = serveHttp({ port: 0 }, async (request) => {
@@ -2486,51 +2498,61 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
       await server.close();
     }
   });
-  it(
-    'h2: releases the slot of a fully received body larger than the read-ahead window',
-    { skip: skipH2 },
-    async (t) => {
-      await _resetFetchH2Pool();
-      // Past the 64 KiB window the read-ahead pump stops, so only the stream
-      // reporting that it ended can free the slot of a body nobody reads.
-      const large = new Uint8Array(200_000).map((_, index) => index & 0xff);
-      const server = serveHttp(
-        { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } },
-        (async (request: Request) =>
-          new Response(new URL(request.url).pathname === '/large' ? large : 'ok')) as never,
-      );
-      const client = new HttpClient({
-        baseUrl: `https://127.0.0.1:${server.port}`,
-        protocols: ['h2'],
-        connections: 1,
-        maxConcurrentStreams: 1,
-        tls: { rejectUnauthorized: false },
-        timeouts: { unreadBodyTimeoutMs: 30_000 },
-      });
-      try {
-        const session = await client.session('/');
-        const first = await session.request({ path: '/large' });
-        t.equal(first.protocol, 'h2');
-        const second = await withTimeout(
-          session.request({ path: '/queued' }),
-          'a fully received body past the read-ahead window kept its slot',
-          5e3,
-        );
-        t.equal(await second.text(), 'ok');
-        const body = new Uint8Array(await first.arrayBuffer());
-        t.equal(body.byteLength, large.byteLength, 'the unread body is still complete');
-        t.ok(
-          body.every((value, index) => value === large[index]),
-          'and byte-for-byte intact',
-        );
-        t.equal(session.capacity.active, 0, 'no slot is still held');
-      } finally {
-        await client.close();
-        await withTimeout(_resetFetchH2Pool(), 'resetting the h2 pool hung', 5e3);
-        await server.close();
-      }
-    },
-  );
+  for (const protocol of ['h2', 'h3'] as const) {
+    it(
+      `${protocol}: releases the slot of a fully received body larger than the read-ahead window`,
+      { skip: protocol === 'h2' ? skipH2 : skipH3 },
+      async (t) => {
+        await _resetFetchH2Pool();
+        // Past the 64 KiB window the read-ahead pump stops, so only the stream
+        // reporting that it ended can free the slot of a body nobody reads.
+        const large = new Uint8Array(200_000).map((_, index) => index & 0xff);
+        const handler = (request: Request) =>
+          new Response(new URL(request.url).pathname === '/large' ? large : 'ok');
+        const server =
+          protocol === 'h2'
+            ? serveHttp({ port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } }, handler as never)
+            : await h3Serve(
+                {
+                  port: 0,
+                  hostname: '127.0.0.1',
+                  certificateFile: CERT_PATH,
+                  privateKeyFile: KEY_PATH,
+                },
+                handler,
+              );
+        const client = new HttpClient({
+          protocols: [protocol],
+          connections: 1,
+          maxConcurrentStreams: 1,
+          tls: { rejectUnauthorized: false },
+          timeouts: { unreadBodyTimeoutMs: 30_000 },
+        });
+        try {
+          const session = await client.session(`https://127.0.0.1:${server.port}`, { protocol });
+          const first = await session.request({ path: '/large' });
+          t.equal(first.protocol, protocol);
+          const second = await withTimeout(
+            session.request({ path: '/queued' }),
+            'a fully received body past the read-ahead window kept its slot',
+            5e3,
+          );
+          t.equal(await second.text(), 'ok');
+          const body = new Uint8Array(await first.arrayBuffer());
+          t.equal(body.byteLength, large.byteLength, 'the unread body is still complete');
+          t.ok(
+            body.every((value, index) => value === large[index]),
+            'and byte-for-byte intact',
+          );
+          t.equal(session.capacity.active, 0, 'no slot is still held');
+        } finally {
+          await client.close();
+          await withTimeout(_resetFetchH2Pool(), 'resetting the h2 pool hung', 5e3);
+          await server.close();
+        }
+      },
+    );
+  }
   it('rejects a negative or NaN unreadBodyTimeoutMs', (t) => {
     for (const value of [-1, Number.NaN]) {
       t.throws(
@@ -2623,14 +2645,22 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
         maxConcurrentStreams: 1,
         timeouts: { unreadBodyTimeoutMs: Infinity },
       });
+      // The client's QUIC connection, to see how much of the body has arrived.
+      const quicConnections: { stats: { bytesReceived: number } }[] = [];
+      const created = topic<{ connection: { stats: { bytesReceived: number } } }>(
+        'quic.session.created.client',
+      ).subscribe((event) => quicConnections.push(event.connection));
       try {
         const stdout = proc.stdout[Symbol.asyncIterator]();
         let banner = '';
-        while (!/port \d+\n/.test(banner)) {
-          const next = await withTimeout(stdout.next(), 'the h3 server never started', 10e3);
-          if (next.done) throw new Error(`the h3 server exited: ${banner}`);
-          banner += new TextDecoder().decode(next.value);
-        }
+        const readUntil = async (pattern: RegExp, message: string) => {
+          while (!pattern.test(banner)) {
+            const next = await withTimeout(stdout.next(), message, 10e3);
+            if (next.done) throw new Error(`the h3 server exited: ${banner}`);
+            banner += new TextDecoder().decode(next.value);
+          }
+        };
+        await readUntil(/port \d+\n/, 'the h3 server never started');
         const port = Number(/port (\d+)/.exec(banner)![1]);
         const session = await client.session(`https://127.0.0.1:${port}`, { protocol: 'h3' });
         // The per-request QUIC idle timeout bounds how long a silent peer lasts.
@@ -2639,18 +2669,18 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
           quic: { connection: { maxIdleTimeoutMs: 1_000 } },
         });
         t.equal(first.protocol, 'h3');
-        // Let the 256 KiB body arrive so the 64 KiB read-ahead window is full
-        // and the pump has stopped reading: from then on only the stream
-        // reporting its failure out of band can free the slot. Nothing public
-        // reports bytes received on an unread body, so this is a settle delay
-        // rather than a poll; on loopback the body lands in milliseconds.
-        await loop.timeout(1_000);
+        // Wait until the whole 256 KiB has arrived, so the 64 KiB read-ahead
+        // window is full and the pump has stopped reading: from then on only
+        // the stream reporting its failure out of band can free the slot.
+        await waitUntil(
+          () => quicConnections.some((connection) => connection.stats.bytesReceived >= 256 * 1024),
+          'the h3 body never arrived',
+          5e3,
+        );
         const killedAt = performance.now();
         proc.kill(9);
-        await withTimeout(
-          (async () => {
-            while (session.capacity.active !== 0) await loop.timeout(20);
-          })(),
+        await waitUntil(
+          () => session.capacity.active === 0,
           'the dead connection kept the unread body slot',
           8e3,
         );
@@ -2660,9 +2690,10 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
         );
         await t.rejects(() => first.text(), undefined, 'the unread body reports the failure');
       } finally {
+        created.dispose();
         proc.kill(9);
         await withTimeout(proc.wait(), 'the h3 server did not exit', 5e3).catch(() => {});
-        await client.close();
+        await withTimeout(client.close(), 'closing the client hung', 5e3).catch(() => {});
       }
     },
   );
