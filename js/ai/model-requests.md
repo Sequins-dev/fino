@@ -238,3 +238,56 @@ Move up to `fino:ai/agent` when any of these are true:
 Model requests are best when they are small, explicit, and disposable. Keep
 state in the caller or use higher-level AI modules when state becomes part of
 the behavior.
+
+## Local Models
+
+`local()` from `fino:ai/model/local` runs a GGUF model through the system
+llama.cpp library behind the same `Model` interface. `stream()` emits a
+`text_delta` per complete piece of text (multibyte characters are never split),
+holding back text that could still complete a stop sequence, and usage reports
+the real prompt and output token counts. Breaking out of a stream, aborting
+`signal`, or closing the model stops generation after the token in progress.
+
+The `model` source can name a file in four ways, in order of preference.
+
+A local file never touches the network or the model cache:
+
+```ts no_run
+import { local } from 'fino:ai/model/local';
+
+const model = await local({ model: './models/smol.Q4_K_M.gguf' });
+// or: await local({ model: { path: '/srv/models/smol.Q4_K_M.gguf' } });
+```
+
+A file in your own Hugging Face-compatible hub uses `endpoint`. Downloads go
+into the shared content-addressed cache from `fino:model/hub`, are verified,
+and load offline once cached:
+
+```ts no_run
+const model = await local({
+  endpoint: 'https://models.internal.example',
+  model: { repo: 'team/smol', file: 'smol.Q4_K_M.gguf', revision: 'v3' },
+});
+```
+
+Without `endpoint`, the same form resolves on the public Hugging Face hub:
+
+```ts no_run
+const model = await local({
+  model: { repo: 'bartowski/SmolLM2-135M-Instruct-GGUF', file: 'SmolLM2-135M-Instruct-Q2_K.gguf' },
+});
+```
+
+Any other HTTP(S) location needs the file's sha256, which is verified before
+the file is used:
+
+```ts no_run
+const model = await local({
+  model: { url: 'https://cdn.example/smol.Q4_K_M.gguf', sha256: '9f86d0…' },
+});
+```
+
+`local()` writes no lockfile unless you pass `lockfile` (for example
+`'./models.lock'`) to pin hub revisions to commits and digests. Files an older
+Fino downloaded into `.fino/models` are reused in place. Pass `hub` to supply
+a `HubClient` with your own transport; the removed `client` option now throws.

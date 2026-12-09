@@ -10,9 +10,17 @@
  * ## Design
  *
  * The adapter loads system `libllama` through `fino:ffi` and uses FFI
- * `StructType` descriptors for llama.cpp's by-value parameter structs. Pass a
- * local `.gguf` path, or pass an explicit Hugging Face repository and file.
- * Hugging Face sources are downloaded into a cache before the model is opened.
+ * `StructType` descriptors for llama.cpp's by-value parameter structs. Model
+ * sources resolve through the engine-independent `internal:model/source`
+ * layer: a local `.gguf` path is used as is; a hub repository and file (your
+ * own `endpoint`, or Hugging Face) or a `{ url, sha256 }` location is
+ * downloaded once into the content-addressed `fino:model/hub` cache and loads
+ * offline afterwards. A `{ url, sha256 }` download is verified against the
+ * given digest; a hub file against the digest its lockfile pins or, failing
+ * that, the sha256 the hub publishes for an LFS-tracked file (GGUF weights
+ * are LFS-tracked on Hugging Face). Pinning in a lockfile is opt-in.
+ * Tokenization uses the vocabulary embedded in the GGUF file, which is the
+ * authority for that model; `fino:text/tokenizer` is not consulted.
  *
  * The built-in direct `libllama` path tokenizes prompts, decodes batches,
  * samples tokens through llama.cpp sampler chains, detokenizes output pieces,
@@ -28,10 +36,13 @@
  * CPU variants) are registered too. All llama.cpp and ggml logging is
  * silenced so model loading does not write to stderr.
  *
- * Streaming is emulated: `stream()` runs the full generation and yields the
- * complete text as a single `text_delta` event, and reported token usage is
- * always zero. Concurrent `generate()` and `stream()` calls on one model are
- * serialized because they share a single llama.cpp context.
+ * `stream()` yields a `text_delta` as each token piece is sampled. Text that
+ * could still become a stop sequence is held back until it is ruled out, so
+ * streamed text always equals the final trimmed text. Usage reports the real
+ * prompt and generated token counts, and the stop reason distinguishes
+ * `end_turn`, `max_tokens`, and `stop_sequence`. A request `signal` stops
+ * generation between tokens. Concurrent `generate()` and `stream()` calls on
+ * one model are serialized because they share a single llama.cpp context.
  *
  * ```ts no_run
  * import { hasLlamaCpp, local } from 'fino:ai/model/local';
@@ -50,7 +61,6 @@
  * }
  * ```
  */
-import { collectBytes } from 'fino:bytes';
 import type {
   ContentPart,
   GenerateRequest,
@@ -66,15 +76,20 @@ import type { Pricing } from 'fino:ai/context';
 import { dlopen, FfiCallback, Pointer, structType } from 'fino:ffi';
 import { env, os } from 'fino:process';
 import { libraryCandidates, loadFirst, openFirst } from 'internal:ffi/library';
-import { DiskFileSystem } from 'fino:file';
-import { dirname, join } from 'fino:file/path';
-import { HttpClient } from 'fino:net/http/client';
-import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
+import { encodeUtf8 } from 'internal:encoding';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { SerialExecutor } from 'internal:serial-executor';
-import type { ClientLike, ResponseLike } from 'internal:ai/shared';
+import type { HubClient } from 'fino:model/hub';
+import {
+  decodeGeneration,
+  selectContextReset,
+  type ContextReset,
+} from 'internal:ai/model/local-runtime';
+import { modelSourceId, resolveModelFile, type ModelFileSource } from 'internal:model/source';
+import { Channel } from 'fino:stream';
 const DEFAULT_MAX_TOKENS = 512;
-const DEFAULT_CACHE_DIR = '.fino/models';
+/** How long close() waits for an aborted generation to return, by default. */
+const CLOSE_TIMEOUT_MS = 30_000;
 const DEFAULT_TEMPERATURE = .8;
 const DEFAULT_TOP_K = 40;
 const DEFAULT_TOP_P = .95;
@@ -310,23 +325,22 @@ let silentLogCallback: ReturnType<typeof FfiCallback> | null = null;
 /**
  * Source accepted by the local llama.cpp adapter.
  *
- * A plain string or the `{ path }` form names a GGUF file on disk. The
- * `{ repo, file, revision }` form names an explicit GGUF file in a Hugging
- * Face repository, downloaded into the cache directory on first use
- * (`revision` defaults to `main`). Every form must end in `.gguf` — the
- * adapter refuses to guess quantizations or resolve non-GGUF artifacts and
- * throws for anything else.
+ * In order of preference:
+ *
+ * - A plain string or `{ path }` names a GGUF file on disk. Nothing is
+ *   downloaded and no network or cache is touched.
+ * - `{ repo, file, revision }` names a GGUF file in a Hugging Face-compatible
+ *   hub — your own `endpoint` (or `hub` client), else the public Hugging
+ *   Face hub. It is downloaded into the shared model cache on first use
+ *   (`revision` defaults to `main`) and loads offline afterwards.
+ * - `{ url, sha256 }` names a GGUF file at any HTTP(S) URL. The sha256 is
+ *   required and verified before the file is used; a cached file with that
+ *   digest loads without a request.
+ *
+ * Every form must name a `.gguf` file — the adapter refuses to guess
+ * quantizations or resolve non-GGUF artifacts and throws for anything else.
  */
-export type LocalModelSource =
-  | string
-  | {
-      path: string;
-    }
-  | {
-      repo: string;
-      file: string;
-      revision?: string;
-    };
+export type LocalModelSource = ModelFileSource;
 /**
  * Internal binding shape used by tests and by the direct FFI wrapper.
  *
@@ -355,10 +369,17 @@ export interface LocalLlamaBindings {
    */
   open(path: string, options: LocalOpenOptions): Promise<unknown>;
   /**
-   * Run one full generation for `prompt` against an open handle, resolving
-   * with the output text (stop sequences already applied).
+   * Run one generation for `prompt` against an open handle. Report each
+   * sampled piece through `options.onPiece` as it is produced, and resolve
+   * with the trimmed text and token counts. Bindings that resolve with a bare
+   * string are still accepted; their output streams as one delta and their
+   * usage is reported as zero.
    */
-  generate(handle: unknown, prompt: string, options: LocalGenerateOptions): Promise<string>;
+  generate(
+    handle: unknown,
+    prompt: string,
+    options: LocalGenerateOptions,
+  ): Promise<LocalGeneration | string>;
   /**
    * Release every native resource held by `handle`.
    */
@@ -431,6 +452,33 @@ export interface LocalGenerateOptions {
    * Sequences that end generation; output is trimmed at the first match.
    */
   stopSequences: string[];
+  /**
+   * Called synchronously with each decoded piece, in order, as it is sampled.
+   */
+  onPiece?: (piece: string) => void;
+  /**
+   * Stops generation between tokens when aborted; the binding rejects with
+   * the abort reason.
+   */
+  signal?: AbortSignal;
+}
+/**
+ * Result of one binding generation.
+ *
+ * `text` has stop sequences already trimmed. `outputTokens` counts every
+ * sampled token, including one that completed a stop sequence.
+ *
+ * @internal
+ */
+export interface LocalGeneration {
+  /** Generated text with stop sequences trimmed. */
+  text: string;
+  /** Prompt tokens evaluated by the model. */
+  promptTokens: number;
+  /** Tokens sampled for the output. */
+  outputTokens: number;
+  /** Why generation stopped. */
+  stopReason: 'end_turn' | 'max_tokens' | 'stop_sequence';
 }
 /**
  * Options for creating a local llama.cpp-backed model.
@@ -475,12 +523,23 @@ export interface LocalModelOptions extends ModelCreateOptions {
    */
   libraryPath?: string;
   /**
-   * Cache directory for Hugging Face downloads. Defaults to `.fino/models`.
+   * Model cache root for downloads. Defaults to the shared `fino:model/hub`
+   * cache. Files that an older Fino stored under `.fino/models` (or under
+   * `cacheDir` in the old `<owner>__<name>/<revision>/<file>` layout) are
+   * reused instead of downloaded again.
    */
   cacheDir?: string;
+  /** Hub root for `{ repo, file }` sources. Defaults to Hugging Face. */
+  endpoint?: string;
   /**
-   * Hugging Face token for private repositories. Defaults to the `HF_TOKEN`
-   * environment variable.
+   * Lockfile that pins hub downloads to commits and digests. Defaults to none,
+   * so `local()` never writes a file you did not ask for.
+   */
+  lockfile?: string;
+  /**
+   * Hugging Face token for private repositories. Defaults to the hub client's
+   * token resolution (`HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`). Ignored when
+   * `hub` is given.
    */
   hfToken?: string;
   /**
@@ -517,11 +576,18 @@ export interface LocalModelOptions extends ModelCreateOptions {
    */
   stopSequences?: string[];
   /**
-   * HTTP client used for Hugging Face downloads.
-   *
-   * This is primarily useful for tests and custom network policy.
+   * How long `close()` waits, in milliseconds, for an aborted generation to
+   * return before giving up and leaking its native context rather than freeing
+   * it while in use. Defaults to 30000.
    */
-  client?: ClientLike;
+  closeTimeout?: number;
+  /**
+   * Hub client used to resolve `{ repo, file }` sources. Defaults to one
+   * client per `cacheDir`, token, `endpoint`, and `lockfile`, shared across
+   * `local()` calls so concurrent loads of one file download it once. Pass one
+   * to supply a custom transport.
+   */
+  hub?: HubClient;
   /**
    * Direct bindings used by tests and embedders that provide their own
    * wrapper.
@@ -668,10 +734,14 @@ class FfiLlamaBindings implements LocalLlamaBindings {
   #lib: ReturnType<typeof dlopen>;
   #ggml: ReturnType<typeof dlopen> | null = null;
   #libraryPath: string;
+  #resetContext: ContextReset | null;
   #backendInitialized = false;
   constructor(lib: ReturnType<typeof dlopen>, libraryPath: string) {
     this.#lib = lib;
     this.#libraryPath = libraryPath;
+    this.#resetContext = selectContextReset(
+      (symbols) => dlopen(libraryPath, symbols as never) as never,
+    );
   }
   async open(path: string, options: LocalOpenOptions): Promise<ArrayBuffer> {
     this.#initBackend();
@@ -697,12 +767,21 @@ class FfiLlamaBindings implements LocalLlamaBindings {
     }
     return packHandles(model, ctx);
   }
-  async generate(handle: unknown, prompt: string, options: LocalGenerateOptions): Promise<string> {
+  async generate(
+    handle: unknown,
+    prompt: string,
+    options: LocalGenerateOptions,
+  ): Promise<LocalGeneration> {
     const { model, ctx } = unpackHandles(handle as ArrayBuffer);
     const vocab = this.#lib.symbols.llama_model_get_vocab(model) as ArrayBuffer | null;
     if (vocab === null) throw new Error('llama.cpp model has no vocabulary');
+    // Each generation decodes its prompt from position 0, so the previous
+    // generation's KV cells must go first or llama_decode rejects the batch.
+    this.#resetContext?.(ctx);
     const promptTokens = this.#tokenize(vocab, prompt, true, true);
-    if (promptTokens.length === 0) return '';
+    if (promptTokens.length === 0) {
+      return { text: '', promptTokens: 0, outputTokens: 0, stopReason: 'end_turn' };
+    }
     const sampler = this.#createSampler(options);
     let promptBatch: ArrayBuffer | null = null;
     let tokenBatch: ArrayBuffer | null = null;
@@ -716,25 +795,32 @@ class FfiLlamaBindings implements LocalLlamaBindings {
         promptBatch = null;
         if (promptRc < 0) throw new Error(`llama.cpp prompt decode failed with code ${promptRc}`);
       }
-      const pieces: string[] = [];
       let pos = promptTokens.length;
-      let next = Number(this.#lib.symbols.llama_sampler_sample(sampler, ctx, -1));
-      for (let i = 0; i < options.maxTokens; i++) {
-        if (this.#isEog(vocab, next)) break;
-        const piece = this.#tokenToPiece(vocab, next);
-        pieces.push(piece);
-        const text = pieces.join('');
-        if (options.stopSequences.some((stop) => stop !== '' && text.includes(stop))) break;
-        this.#lib.symbols.llama_sampler_accept(sampler, next);
-        tokenBatch = this.#makeBatch([next], pos, true);
-        const rc = Number(await this.#lib.symbols.llama_decode(ctx, tokenBatch));
-        this.#lib.symbols.llama_batch_free(tokenBatch);
-        tokenBatch = null;
-        if (rc < 0) throw new Error(`llama.cpp decode failed with code ${rc}`);
-        pos++;
-        next = Number(this.#lib.symbols.llama_sampler_sample(sampler, ctx, -1));
-      }
-      return trimAtStop(pieces.join(''), options.stopSequences);
+      let previous: number | null = null;
+      const stepper = {
+        next: async (): Promise<Uint8Array | null> => {
+          if (previous !== null) {
+            this.#lib.symbols.llama_sampler_accept(sampler, previous);
+            tokenBatch = this.#makeBatch([previous], pos, true);
+            const rc = Number(await this.#lib.symbols.llama_decode(ctx, tokenBatch));
+            this.#lib.symbols.llama_batch_free(tokenBatch);
+            tokenBatch = null;
+            if (rc < 0) throw new Error(`llama.cpp decode failed with code ${rc}`);
+            pos++;
+          }
+          const next = Number(this.#lib.symbols.llama_sampler_sample(sampler, ctx, -1));
+          if (this.#isEog(vocab, next)) return null;
+          previous = next;
+          return this.#tokenBytes(vocab, next);
+        },
+      };
+      const decoded = await decodeGeneration(stepper, {
+        maxTokens: options.maxTokens,
+        stopSequences: options.stopSequences,
+        signal: options.signal,
+        onPiece: options.onPiece,
+      });
+      return { ...decoded, promptTokens: promptTokens.length };
     } finally {
       if (tokenBatch !== null) this.#lib.symbols.llama_batch_free(tokenBatch);
       if (promptBatch !== null) this.#lib.symbols.llama_batch_free(promptBatch);
@@ -784,14 +870,14 @@ class FfiLlamaBindings implements LocalLlamaBindings {
       capacity = Math.max(capacity * 2, -rc);
     }
   }
-  #tokenToPiece(vocab: ArrayBuffer, token: number): string {
+  #tokenBytes(vocab: ArrayBuffer, token: number): Uint8Array {
     let capacity = 32;
     for (;;) {
       const out = new Uint8Array(capacity);
       const rc = Number(
         this.#lib.symbols.llama_token_to_piece(vocab, token, out, capacity, 0, true),
       );
-      if (rc >= 0) return decodeUtf8(out.subarray(0, rc));
+      if (rc >= 0) return out.subarray(0, rc);
       capacity = Math.max(capacity * 2, -rc);
     }
   }
@@ -864,15 +950,6 @@ function readI32Array(bytes: Uint8Array, count: number): number[] {
   const out: number[] = [];
   for (let i = 0; i < count; i++) out.push(view.getInt32(i * 4, true));
   return out;
-}
-function trimAtStop(text: string, stopSequences: string[]): string {
-  let end = text.length;
-  for (const stop of stopSequences) {
-    if (stop === '') continue;
-    const idx = text.indexOf(stop);
-    if (idx >= 0 && idx < end) end = idx;
-  }
-  return end === text.length ? text : text.slice(0, end);
 }
 function packHandles(model: ArrayBuffer, ctx: ArrayBuffer): ArrayBuffer {
   const out = new ArrayBuffer(16);
@@ -1001,73 +1078,74 @@ function requireBindings(opts: LocalModelOptions): LocalLlamaBindings {
     'llama.cpp support is not available. Check hasLlamaCpp or pass libraryPath to a system libllama.',
   );
 }
-function sourceId(source: LocalModelSource): string {
-  if (typeof source === 'string') return source;
-  if ('path' in source) return source.path;
-  return `${source.repo}/${source.file}`;
-}
 function assertGguf(file: string): void {
   if (!file.toLowerCase().endsWith('.gguf')) {
     throw new Error(`Local llama.cpp models must be explicit GGUF files; got "${file}"`);
   }
 }
-async function pathExists(fs: DiskFileSystem, path: string): Promise<boolean> {
-  try {
-    await fs.stat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-async function mkdirp(fs: DiskFileSystem, path: string): Promise<void> {
-  if (path === '.' || path === '/' || (await pathExists(fs, path))) return;
-  await mkdirp(fs, dirname(path).toString());
-  try {
-    await fs.mkdir(path);
-  } catch {
-    if (!(await pathExists(fs, path))) throw new Error(`Unable to create directory ${path}`);
-  }
-}
+/** The pre-hub cache root, whose files are reused instead of re-downloaded. */
+const LEGACY_CACHE_DIR = '.fino/models';
 async function resolveModelPath(opts: LocalModelOptions): Promise<string> {
-  const source = opts.model;
-  if (typeof source === 'string') {
-    assertGguf(source);
-    return source;
+  if ((opts as { client?: unknown }).client !== undefined) {
+    throw new TypeError(
+      'local(): the client option was removed; pass hub: new HubClient({ fetch }) to control downloads',
+    );
   }
-  if ('path' in source) {
-    assertGguf(source.path);
-    return source.path;
-  }
-  assertGguf(source.file);
-  const fs = new DiskFileSystem();
-  const revision = source.revision ?? 'main';
-  const cachePath = join(
-    opts.cacheDir ?? DEFAULT_CACHE_DIR,
-    source.repo.replace(/\//g, '__'),
-    revision,
-    source.file,
-  ).toString();
-  if (await pathExists(fs, cachePath)) return cachePath;
-  await mkdirp(fs, dirname(cachePath).toString());
-  const url = `https://huggingface.co/${source.repo}/resolve/${revision}/${source.file}`;
-  const token = opts.hfToken ?? env.HF_TOKEN;
-  const headers = token ? { authorization: `Bearer ${token}` } : {};
-  const client = opts.client ?? (new HttpClient() as unknown as ClientLike);
-  const res = await client.request(url, {
-    method: 'GET',
-    headers,
+  return resolveModelFile(opts.model, {
+    cacheDir: opts.cacheDir,
+    token: opts.hfToken,
+    endpoint: opts.endpoint,
+    lockfile: opts.lockfile,
+    hub: opts.hub,
+    legacyCacheDir: opts.cacheDir ?? LEGACY_CACHE_DIR,
+    accept: assertGguf,
   });
-  if (res.status < 200 || res.status >= 300) {
-    throw new Error(`Hugging Face download failed ${res.status}: ${await res.text()}`);
-  }
-  await fs.writeFile(cachePath, await responseBytes(res));
-  return cachePath;
 }
-async function responseBytes(res: ResponseLike): Promise<Uint8Array> {
-  if (res.body) {
-    return collectBytes(res.body);
+/**
+ * Holds back streamed text that could still turn into a stop sequence, so the
+ * concatenated deltas always equal the final trimmed text.
+ */
+class StopSequenceGate {
+  readonly #stops: string[];
+  #text = '';
+  #sent = 0;
+  #stopped = false;
+  constructor(stops: string[]) {
+    this.#stops = stops.filter((stop) => stop !== '');
   }
-  return encodeUtf8(await res.text());
+  /** Accept one piece and return the text that is now safe to emit. */
+  push(piece: string): string {
+    if (this.#stopped) return '';
+    this.#text += piece;
+    let safe = this.#text.length;
+    for (const stop of this.#stops) {
+      const index = this.#text.indexOf(stop);
+      if (index >= 0) {
+        this.#stopped = true;
+        safe = Math.min(safe, index);
+        continue;
+      }
+      // The longest tail of the text that begins this stop sequence.
+      for (let k = Math.min(stop.length - 1, this.#text.length); k > 0; k--) {
+        if (this.#text.endsWith(stop.slice(0, k))) {
+          safe = Math.min(safe, this.#text.length - k);
+          break;
+        }
+      }
+    }
+    return this.#take(safe);
+  }
+  /** Emit whatever of `final` has not been sent yet. */
+  finish(final: string): string {
+    if (!final.startsWith(this.#text.slice(0, this.#sent))) return '';
+    return final.slice(this.#sent);
+  }
+  #take(end: number): string {
+    if (end <= this.#sent) return '';
+    const out = this.#text.slice(this.#sent, end);
+    this.#sent = end;
+    return out;
+  }
 }
 function contentText(content: string | ContentPart[]): string {
   if (typeof content === 'string') return content;
@@ -1183,10 +1261,14 @@ class LocalLlamaModel implements LocalModel {
   };
   // One llama.cpp context: generations run one at a time, failures do not block later ones.
   #generations = new SerialExecutor();
+  /** Abort controllers of streams in progress, aborted by close(). */
+  #active = new Set<AbortController>();
   #closed = false;
   #released: Promise<void> | null = null;
+  #closeTimeout: number;
   constructor(id: string, bindings: LocalLlamaBindings, handle: unknown, opts: LocalModelOptions) {
     this.id = id;
+    this.#closeTimeout = opts.closeTimeout ?? CLOSE_TIMEOUT_MS;
     this.name = id;
     this.pricing = opts.pricing ?? LOCAL_PRICING;
     this.#bindings = bindings;
@@ -1206,24 +1288,43 @@ class LocalLlamaModel implements LocalModel {
   stream(req: GenerateRequest): ModelStream {
     const self = this;
     async function* gen(): AsyncGenerator<StreamEvent> {
-      const text = await self.#generateText(req);
-      if (text)
+      const pieces = new Channel<string>({ highWaterMark: Number.POSITIVE_INFINITY });
+      const gate = new StopSequenceGate(self.#stopSequences(req));
+      // Abandoning the stream (or close()) stops the native generation too.
+      const controller = new AbortController();
+      self.#active.add(controller);
+      const signal = req.signal
+        ? AbortSignal.any([req.signal, controller.signal])
+        : controller.signal;
+      try {
+        const run = self.#generate(req, signal, (piece) => void pieces.send(piece)).finally(() =>
+          pieces.close(),
+        );
+        // Surface a generation failure from `run`, not as an unhandled rejection.
+        run.catch(() => {});
+        for await (const piece of pieces) {
+          const text = gate.push(piece);
+          if (text) yield { type: 'text_delta', index: 0, text };
+        }
+        const result = await run;
+        const generation: LocalGeneration =
+          typeof result === 'string'
+            ? { text: result, promptTokens: 0, outputTokens: 0, stopReason: 'end_turn' }
+            : result;
+        const rest = gate.finish(generation.text);
+        if (rest) yield { type: 'text_delta', index: 0, text: rest };
         yield {
-          type: 'text_delta',
-          index: 0,
-          text,
+          type: 'usage',
+          usage: {
+            inputTokens: generation.promptTokens,
+            outputTokens: generation.outputTokens,
+          },
         };
-      yield {
-        type: 'usage',
-        usage: {
-          inputTokens: 0,
-          outputTokens: 0,
-        },
-      };
-      yield {
-        type: 'stop',
-        reason: 'end_turn',
-      };
+        yield { type: 'stop', reason: generation.stopReason };
+      } finally {
+        controller.abort(new DOMException('Local model stream was abandoned', 'AbortError'));
+        self.#active.delete(controller);
+      }
     }
     return new ModelStreamImpl(gen());
   }
@@ -1243,28 +1344,68 @@ class LocalLlamaModel implements LocalModel {
     return this.#release();
   }
   /**
-   * Refuse new and queued generations at once, but free the native context only
-   * after the generation already running on it has returned.
+   * Refuse new and queued generations at once and abort the running one, but
+   * free the native context only after that generation has returned. A
+   * generation checks its signal between tokens, so it stops after the native
+   * call in progress; if it has not stopped within the close timeout the
+   * release rejects and the context is leaked rather than freed under it.
    */
   #release(): Promise<void> {
     if (this.#released !== null) return this.#released;
     this.#closed = true;
-    this.#released = this.#generations.close().then(() => this.#bindings.close(this.#handle));
+    for (const controller of this.#active) controller.abort(this.#closedError());
+    const idle = this.#generations.close();
+    this.#released = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `Local model "${this.id}" generation did not stop within ${this.#closeTimeout}ms; ` +
+                'its context was not freed',
+            ),
+          ),
+        this.#closeTimeout,
+      );
+      idle.then(
+        () => {
+          clearTimeout(timer);
+          try {
+            resolve(this.#bindings.close(this.#handle));
+          } catch (error) {
+            reject(error);
+          }
+        },
+        (error: unknown) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
     // close() and the sync dispose hook cannot report a release failure;
     // asyncDispose() still rejects with it.
     this.#released.catch(() => {});
     return this.#released;
   }
-  async #generateText(req: GenerateRequest): Promise<string> {
+  #stopSequences(req: GenerateRequest): string[] {
+    return req.stopSequences ?? this.#defaults.stopSequences;
+  }
+  async #generate(
+    req: GenerateRequest,
+    signal: AbortSignal,
+    onPiece: (piece: string) => void,
+  ): Promise<LocalGeneration | string> {
     if (this.#closed) throw this.#closedError();
     assertSupported(req);
+    signal.throwIfAborted();
     const prompt = renderPrompt(req);
     const options: LocalGenerateOptions = {
       maxTokens: req.maxTokens ?? this.#defaults.maxTokens,
       temperature: req.temperature ?? this.#defaults.temperature,
       topP: req.topP ?? this.#defaults.topP,
       topK: this.#defaults.topK,
-      stopSequences: req.stopSequences ?? this.#defaults.stopSequences,
+      stopSequences: this.#stopSequences(req),
+      onPiece,
+      signal,
     };
     return await this.#generations.run(() => {
       // Work queued before close() must not reach a context being released.
@@ -1312,6 +1453,10 @@ class LocalLlamaModel implements LocalModel {
  * ```
  */
 export async function local(opts: LocalModelOptions): Promise<LocalModel> {
+  const closeTimeout = opts.closeTimeout;
+  if (closeTimeout !== undefined && !(Number.isFinite(closeTimeout) && closeTimeout >= 0)) {
+    throw new RangeError('local: closeTimeout must be a finite, non-negative number of ms');
+  }
   const bindings = requireBindings(opts);
   const path = await resolveModelPath(opts);
   const handle = await bindings.open(path, {
@@ -1320,7 +1465,7 @@ export async function local(opts: LocalModelOptions): Promise<LocalModel> {
     batchSize: opts.batchSize ?? 512,
     gpuLayers: opts.gpuLayers ?? 0,
   });
-  return new LocalLlamaModel(opts.id ?? sourceId(opts.model), bindings, handle, opts);
+  return new LocalLlamaModel(opts.id ?? modelSourceId(opts.model), bindings, handle, opts);
 }
 class LocalModelProvider implements ModelProvider {
   readonly provider = 'local';

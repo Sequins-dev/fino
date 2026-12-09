@@ -582,6 +582,94 @@ describe('models.lock', () => {
     }
   });
 
+  it('verifies a first, unpinned download against the hub s published digest', async (t) => {
+    const hub = await startHub(FILES);
+    try {
+      hub.state.lfs.add('model.safetensors');
+      hub.behavior.corrupt = true;
+      const client = new HubClient({
+        endpoint: hub.endpoint,
+        cacheDir: scratch().cacheDir,
+        lockfile: null,
+        token: null,
+      });
+      await t.rejects(
+        () => client.download({ repo: 'acme/bert' }, 'model.safetensors'),
+        IntegrityError,
+      );
+      // A commit-shaped revision skips resolution, so the digest is looked up.
+      await t.rejects(
+        () =>
+          client.download({ repo: 'acme/bert', revision: hub.state.commit }, 'model.safetensors'),
+        IntegrityError,
+      );
+      hub.behavior.corrupt = false;
+      const file = await client.download({ repo: 'acme/bert' }, 'model.safetensors');
+      t.equal(file.size, 4096);
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it('does not fall back to a cached resolution when asked to update', async (t) => {
+    const hub = await startHub(FILES);
+    const paths = { cacheDir: scratch().cacheDir, lockfile: null, token: null };
+    try {
+      const client = new HubClient({ endpoint: hub.endpoint, ...paths });
+      await client.resolveRevision({ repo: 'acme/bert' });
+    } finally {
+      await hub.close();
+    }
+    const client = new HubClient({ endpoint: hub.endpoint, ...paths, attempts: 1 });
+    t.equal(
+      await client.resolveRevision({ repo: 'acme/bert' }),
+      'a'.repeat(40),
+      'without update, an unreachable hub falls back to the cache',
+    );
+    await t.rejects(() => client.resolveRevision({ repo: 'acme/bert' }, { update: true }));
+    const offline = new HubClient({ endpoint: hub.endpoint, ...paths, offline: true });
+    await t.rejects(
+      () => offline.resolveRevision({ repo: 'acme/bert' }, { update: true }),
+      /cannot update .* offline/,
+    );
+  });
+
+  it('keeps cached revision resolutions per endpoint', async (t) => {
+    const hub = await startHub(FILES);
+    const cacheDir = scratch().cacheDir;
+    try {
+      const client = new HubClient({
+        endpoint: hub.endpoint,
+        cacheDir,
+        lockfile: null,
+        token: null,
+      });
+      await client.resolveRevision({ repo: 'acme/bert' });
+    } finally {
+      await hub.close();
+    }
+    const other = new HubClient({
+      endpoint: 'http://other-hub.test',
+      cacheDir,
+      lockfile: null,
+      token: null,
+      offline: true,
+    });
+    await t.rejects(
+      () => other.resolveRevision({ repo: 'acme/bert' }),
+      /not pinned or cached/,
+      'another hub s resolution of acme/bert@main is not reused',
+    );
+    const same = new HubClient({
+      endpoint: hub.endpoint,
+      cacheDir,
+      lockfile: null,
+      token: null,
+      offline: true,
+    });
+    t.equal(await same.resolveRevision({ repo: 'acme/bert' }), 'a'.repeat(40));
+  });
+
   it('rejects bytes that disagree with the pinned digest', async (t) => {
     const hub = await startHub(FILES);
     try {

@@ -22,7 +22,7 @@
   "js/ai/mcp.ts": 7,
   "js/ai/model.ts": 2,
   "js/ai/model/anthropic.ts": 4,
-  "js/ai/model/local.ts": 52,
+  "js/ai/model/local.ts": 51,
   "js/ai/model/openai.ts": 4,
   "js/ai/runtime-internal.ts": 41,
   "js/ai/sandbox.ts": 12,
