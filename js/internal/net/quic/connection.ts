@@ -3300,12 +3300,15 @@ export class QuicConnection extends EventTarget {
     this.#deferredConnectionReceiveCredit = 0;
     this.#extendConnectionReceiveCreditNow(bytes);
   }
-  [quicConnectionInternals.onStreamClose](streamId: number): void {
+  [quicConnectionInternals.onStreamClose](
+    streamId: number,
+    appErrorCode: number | null = null,
+  ): void {
     this.#peerStreamActivity.delete(streamId);
     this.#ackOutstandingStreamData(streamId);
     this.#releaseStreamData(streamId);
     this.#extendMaxStreamsOnRemoteClose(streamId);
-    this.#streams.get(streamId)?.[quicStreamInternals.closeFromConnection]();
+    this.#streams.get(streamId)?.[quicStreamInternals.closeFromConnection](undefined, appErrorCode);
   }
   [quicConnectionInternals.onStreamReset](streamId: number, code: number): void {
     this.#peerStreamActivity.delete(streamId);

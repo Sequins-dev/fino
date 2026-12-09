@@ -1420,6 +1420,51 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
       }
     },
   );
+  it('resets only the stream whose H3 response body fails', { skip: skipH3 }, async (t) => {
+    // nghttp3's read_data callback treats any error as fatal to the whole
+    // connection, so a failing body must cancel just its own stream.
+    const server = await h3Serve(
+      {
+        port: 0,
+        hostname: '127.0.0.1',
+        certificateFile: CERT_PATH,
+        privateKeyFile: KEY_PATH,
+      },
+      (request) => {
+        if (new URL(request.url).pathname !== '/broken') return new Response('healthy');
+        return new Response({
+          [Symbol.asyncIterator]: async function* () {
+            yield new TextEncoder().encode('partial');
+            throw new Error('producer failed');
+          },
+        } as never);
+      },
+    );
+    const client = new HttpClient({ protocols: ['h3'], tls: { rejectUnauthorized: false } });
+    try {
+      const session = await client.session(`https://127.0.0.1:${server.port}`, {
+        protocol: 'h3',
+      });
+      const first = await session.request({ path: '/first' });
+      t.equal(await first.text(), 'healthy');
+      const connectionId = first.connection?.id;
+      const broken = await session.request({ path: '/broken' });
+      // main rejects within milliseconds; a missing RESET_STREAM leaves the
+      // read hanging until the idle timeout. The bound's own error must not
+      // be what satisfies the rejection.
+      await t.rejects(
+        () => withTimeout(broken.text(), 'broken body never settled', 1e3),
+        (error) => !/never settled/.test(String(error)),
+        'the broken stream is reset, not left to time out',
+      );
+      const after = await session.request({ path: '/after' });
+      t.equal(await after.text(), 'healthy', 'the connection still serves requests');
+      t.equal(after.connection?.id, connectionId, 'on the same connection');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
   it('resets an unread H3 response that exceeds its buffer bound', { skip: skipH3 }, async (t) => {
     const server = await h3Serve(
       {

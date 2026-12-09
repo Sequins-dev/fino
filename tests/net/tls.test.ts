@@ -504,7 +504,7 @@ describe('TlsSocket', () => {
     bound.cancel();
     if (status === null) proc.kill();
     const [stdout, stderr] = await output;
-    t.equal(stdout.trim(), 'hello done=true write=Error', stderr);
+    t.equal(stdout.trim(), 'hello done=true write=TLS socket closed during write', stderr);
     t.equal(status?.code, 0, `the fixture exited cleanly (${JSON.stringify(status)})`);
   });
 });

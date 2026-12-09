@@ -298,13 +298,16 @@ export async function serve(
       }
       const driver = new H3ServerDriver();
       drivers.add(driver);
+      const tracked = driverOptions.drain?.connection('h3', 'quic', () => conn.destroy());
       const run = driver
         .run(conn, handler, {
           ...driverOptions,
           origins: driverOptions.origins ?? origins,
+          signal: tracked?.signal ?? driverOptions.signal,
         })
         .catch(() => {})
         .finally(() => {
+          tracked?.done();
           drivers.delete(driver);
           runs.delete(run);
         });
@@ -321,7 +324,12 @@ export async function serve(
         if (closePromise !== null) return closePromise;
         closing = true;
         closePromise = (async () => {
-          await Promise.allSettled(Array.from(drivers, (driver) => driver.shutdown()));
+          // Once every connection's run has ended (including by a forced
+          // close), a graceful shutdown still waiting on handlers is moot.
+          await Promise.race([
+            Promise.allSettled(Array.from(drivers, (driver) => driver.shutdown())),
+            Promise.allSettled([...runs]),
+          ]);
           // HTTP/3 streams are drained above. Use the endpoint's immediate
           // teardown now so upgraded, intentionally open WebTransport streams
           // cannot keep QUIC's transport-level graceful close pending forever.

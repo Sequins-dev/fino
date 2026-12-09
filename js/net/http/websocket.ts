@@ -1620,6 +1620,25 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       err.name = 'SyntaxError';
       throw err;
     }
+    await this.#closeHandshake(code, reasonBytes);
+  }
+  /**
+   * Start the closing handshake with 1001 Going Away, the code a server sends
+   * when it shuts down (RFC 6455 §7.4.1). Applications cannot send 1001
+   * through `close()`; `serve()` uses this on shutdown. Resolves like
+   * `close()`.
+   *
+   * @internal
+   *
+   * ```ts no_run
+   * await conn._closeGoingAway('Server shutting down');
+   * ```
+   */
+  async _closeGoingAway(reason: string = ''): Promise<void> {
+    if (this.#readyState === CLOSING || this.#readyState === CLOSED) return;
+    await this.#closeHandshake(1001, encodeUtf8(reason).subarray(0, 123));
+  }
+  async #closeHandshake(code: number, reasonBytes: Uint8Array): Promise<void> {
     this.#readyState = CLOSING;
     this.#closeSent = true;
     const payload = new Uint8Array(2 + reasonBytes.byteLength);

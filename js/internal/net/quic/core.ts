@@ -3990,9 +3990,17 @@ export function ensureCallbackTable(): ArrayBuffer {
       parameters: ['ignoredPointer', 'u32', 'i64', 'u64', 'pointer', 'ignoredPointer'],
       result: 'i32',
     },
-    (_conn, _flags, streamId, _appCode, userData) =>
+    (_conn, flags, streamId, appCode, userData) =>
       withNativeCallback(() => {
-        connectionFromUserData(userData)?.[quicConnectionInternals.onStreamClose](Number(streamId));
+        // NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET: the stream ended through
+        // RESET_STREAM/STOP_SENDING rather than two clean FINs. ngtcp2 has no
+        // callback for a received STOP_SENDING, so this is often the only
+        // report that the peer abandoned the stream.
+        const appErrorCode = (Number(flags) & 0x01) !== 0 ? Number(appCode) : null;
+        connectionFromUserData(userData)?.[quicConnectionInternals.onStreamClose](
+          Number(streamId),
+          appErrorCode,
+        );
         return 0;
       }),
   );
