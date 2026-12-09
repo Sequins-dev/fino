@@ -5,7 +5,7 @@
 import { describe, it } from 'fino:test/test';
 import * as arrow from 'fino:data/arrow';
 import { zstdAvailable } from 'fino:compress';
-import { bytesSource, trackReads } from 'fino:bytes/random-access';
+import { bytesSource, trackReads, type RandomAccessSource } from 'fino:bytes/random-access';
 
 function colorBatch(offset: number, rows: number): arrow.RecordBatch {
   const dictType = arrow.dictionary(0, arrow.int32(), arrow.utf8());
@@ -93,6 +93,49 @@ describe('ArrowFile lazy reads', () => {
     source.stats.reads = 0;
     await file.readBatch(0);
     t.equal(source.stats.reads, 1, 'dictionaries are cached across batches');
+  });
+
+  it('shares the dictionary load without sharing a caller signal', async (t) => {
+    const inner = bytesSource(fileBytes(2, 10));
+    let armed = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const signals: Array<AbortSignal | undefined> = [];
+    const source: RandomAccessSource = {
+      size: (options) => inner.size(options),
+      close: () => inner.close(),
+      [Symbol.asyncDispose]: () => inner.close(),
+      async read(offset, length, options = {}) {
+        if (armed) {
+          signals.push(options.signal);
+          await gate;
+        }
+        return inner.read(offset, length, options);
+      },
+    };
+    await using file = await arrow.ArrowFile.open(source);
+    armed = true;
+    const caller = new AbortController();
+    const first = file.readBatch(0, { signal: caller.signal });
+    const second = file.readBatch(1);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    caller.abort(new Error('first caller left'));
+    await t.rejects(() => first, /first caller left/);
+    release();
+    const batch = await second;
+    t.deepEqual(batch.getChild('color')!.toArray(), [
+      'green',
+      'blue',
+      'red',
+      'green',
+      'blue',
+      'red',
+      'green',
+      'blue',
+      'red',
+      'green',
+    ]);
+    t.equal(signals[0]!.aborted, false, 'the shared dictionary read was not aborted');
   });
 
   it('batches() stops fetching when the consumer stops', async (t) => {

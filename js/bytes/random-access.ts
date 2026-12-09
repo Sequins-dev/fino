@@ -55,7 +55,7 @@
  * ```
  */
 import { asByteView, concatBytes, type ByteSource } from 'fino:bytes';
-import { withAbort } from 'internal:abort';
+import { SharedOperation, withAbort } from 'internal:abort';
 
 /** Options accepted by every `RandomAccessSource` operation. */
 export interface RandomAccessReadOptions {
@@ -228,19 +228,17 @@ export function isRandomAccessSource(value: unknown): value is RandomAccessSourc
   );
 }
 
-interface SizeProbe {
-  readonly promise: Promise<number>;
-  readonly controller: AbortController;
-  // Callers still waiting; a caller without a signal pins the probe.
-  waiters: number;
-  pinned: boolean;
+/** What the first data request learned; `bytes` is null when Range was ignored. */
+interface Discovery {
+  readonly offset: number;
+  readonly bytes: Uint8Array | null;
 }
 
 // Shared lifecycle and validation for the adapters below.
 abstract class BaseSource implements RandomAccessSource {
   #closed = false;
-  #size: Promise<number> | null = null;
-  #probe: SizeProbe | null = null;
+  // One size probe shared by concurrent callers; the result is cached.
+  readonly #size = new SharedOperation<number>();
 
   protected abstract probeSize(options: RandomAccessReadOptions): Promise<number>;
   protected abstract readRange(
@@ -253,47 +251,7 @@ abstract class BaseSource implements RandomAccessSource {
 
   size(options: RandomAccessReadOptions = {}): Promise<number> {
     if (this.#closed) return Promise.reject(new Error('RandomAccessSource is closed'));
-    const signal = options.signal;
-    if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.#size !== null) return this.#size;
-    const probe = this.#probe ?? this.#startProbe();
-    probe.waiters++;
-    if (signal === undefined) {
-      probe.pinned = true;
-      return probe.promise;
-    }
-    // One caller's abort ends only its own wait; the shared probe is aborted
-    // once nobody is left waiting for it.
-    return withAbort(() => probe.promise, signal).catch((error: unknown) => {
-      if (signal.aborted && --probe.waiters === 0 && !probe.pinned && this.#probe === probe) {
-        this.#probe = null;
-        probe.controller.abort(signal.reason);
-      }
-      throw error;
-    });
-  }
-
-  #startProbe(): SizeProbe {
-    const controller = new AbortController();
-    const probe: SizeProbe = {
-      controller,
-      waiters: 0,
-      pinned: false,
-      promise: this.probeSize({ signal: controller.signal }),
-    };
-    this.#probe = probe;
-    probe.promise.then(
-      (size) => {
-        if (this.#probe !== probe) return;
-        this.#probe = null;
-        this.#size = Promise.resolve(size);
-      },
-      () => {
-        // Let a failed probe be retried.
-        if (this.#probe === probe) this.#probe = null;
-      },
-    );
-    return probe;
+    return this.#size.join(options.signal, (signal) => this.probeSize({ signal }));
   }
 
   async read(
@@ -318,9 +276,7 @@ abstract class BaseSource implements RandomAccessSource {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    const probe = this.#probe;
-    this.#probe = null;
-    probe?.controller.abort(new Error('RandomAccessSource is closed'));
+    this.#size.abort(new Error('RandomAccessSource is closed'));
     await this.release();
   }
 
@@ -464,9 +420,10 @@ class HttpSource extends BaseSource {
   #lastModified: string | null = null;
   // Whether the server honours Range; unknown until the first data response.
   #ranged: boolean | undefined;
-  #firstRead: Promise<unknown> | null = null;
+  // The first data request, which settles #ranged; concurrent reads wait on it.
+  readonly #discovery = new SharedOperation<Discovery>({ cache: false });
   // The whole body, downloaded once when the server ignores Range.
-  #whole: Promise<Uint8Array> | null = null;
+  readonly #whole = new SharedOperation<Uint8Array>();
 
   constructor(url: string | URL, options: HttpSourceOptions) {
     super();
@@ -493,11 +450,14 @@ class HttpSource extends BaseSource {
   }
 
   // Pin the version on first contact; afterwards, any other version is an error.
+  // Only a successful response describes the object: an error page's
+  // validators must neither pin nor contradict the version.
   async #checkVersion(response: Response): Promise<void> {
     if (response.status === 412) {
       await response.body?.cancel();
       throw this.#changed('precondition failed');
     }
+    if (!response.ok) return;
     const etag = response.headers.get('etag');
     const lastModified = response.headers.get('last-modified');
     if (this.#etag === null && this.#lastModified === null) {
@@ -546,7 +506,7 @@ class HttpSource extends BaseSource {
     }
     this.#ranged = false;
     const whole = await probe.bytes();
-    this.#whole = Promise.resolve(whole);
+    this.#whole.resolve(whole);
     return whole.byteLength;
   }
 
@@ -558,21 +518,61 @@ class HttpSource extends BaseSource {
   ): Promise<Uint8Array> {
     if (this.#ranged === undefined) {
       // Until one response shows whether Range works, send one request at a
-      // time, so a server that ignores Range is downloaded only once.
-      if (this.#firstRead !== null) {
-        const first = this.#firstRead;
-        await withAbort(() => first.catch(() => {}), options.signal);
-        return this.readRange(offset, length, size, options);
-      }
-      const attempt = this.#fetchRange(offset, length, size, options);
-      this.#firstRead = attempt;
-      try {
-        return await attempt;
-      } finally {
-        this.#firstRead = null;
-      }
+      // time, so a server that ignores Range is downloaded only once. Readers
+      // share that request and it is aborted only when they all give up.
+      const found = await this.#discovery.join(options.signal, (signal) =>
+        this.#discover(offset, length, size, signal),
+      );
+      if (found.bytes !== null && found.offset === offset && found.bytes.byteLength === length)
+        return found.bytes;
+      if (this.#ranged === undefined) return this.readRange(offset, length, size, options);
     }
     return this.#fetchRange(offset, length, size, options);
+  }
+
+  async #discover(
+    offset: number,
+    length: number,
+    size: number,
+    signal: AbortSignal,
+  ): Promise<Discovery> {
+    // The request outlives the discovery when the server ignores Range: its
+    // body becomes the shared whole download, aborted once its readers leave.
+    const controller = new AbortController();
+    const stop = () => controller.abort(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      const end = offset + length - 1;
+      const response = await this.#request('GET', `bytes=${offset}-${end}`, controller.signal);
+      if (response.status === 200) {
+        await this.#checkVersion(response);
+        this.#ranged = false;
+        // From here the download answers to the whole body's own waiters.
+        signal.removeEventListener('abort', stop);
+        this.#whole.adopt(this.#wholeBody(response, size), (reason) => controller.abort(reason));
+        return { offset, bytes: null };
+      }
+      return { offset, bytes: await this.#rangeBody(response, offset, length, size) };
+    } finally {
+      signal.removeEventListener('abort', stop);
+    }
+  }
+
+  #wholeBody(response: Response, size: number): Promise<Uint8Array> {
+    return response.bytes().then((bytes) => {
+      if (bytes.byteLength !== size) throw this.#changed(`size ${size} is now ${bytes.byteLength}`);
+      return bytes;
+    });
+  }
+
+  async #downloadWhole(size: number, signal: AbortSignal): Promise<Uint8Array> {
+    const response = await this.#request('GET', null, signal);
+    await this.#checkVersion(response);
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      throw new Error(`${this.#url}: ${response.status} ${response.statusText}`);
+    }
+    return this.#wholeBody(response, size);
   }
 
   async #fetchRange(
@@ -581,12 +581,32 @@ class HttpSource extends BaseSource {
     size: number,
     options: RandomAccessReadOptions,
   ): Promise<Uint8Array> {
-    if (this.#whole !== null) {
-      const whole = this.#whole;
-      return (await withAbort(() => whole, options.signal)).subarray(offset, offset + length);
+    if (this.#ranged === false) {
+      const whole = await this.#whole.join(options.signal, (signal) =>
+        this.#downloadWhole(size, signal),
+      );
+      return whole.subarray(offset, offset + length);
     }
     const end = offset + length - 1;
     const response = await this.#request('GET', `bytes=${offset}-${end}`, options.signal);
+    if (response.status === 200) {
+      // The server stopped honouring Range: switch to one shared download.
+      await this.#checkVersion(response);
+      await response.body?.cancel();
+      this.#ranged = false;
+      return this.#fetchRange(offset, length, size, options);
+    }
+    return this.#rangeBody(response, offset, length, size);
+  }
+
+  // Validate a ranged reply and return its body.
+  async #rangeBody(
+    response: Response,
+    offset: number,
+    length: number,
+    size: number,
+  ): Promise<Uint8Array> {
+    const end = offset + length - 1;
     if (response.status === 206) {
       await this.#checkVersion(response);
       this.#ranged = true;
@@ -613,24 +633,6 @@ class HttpSource extends BaseSource {
           `${this.#url}: range ${offset}-${end} returned ${body.byteLength} bytes, expected ${length}`,
         );
       return body;
-    }
-    if (response.status === 200) {
-      await this.#checkVersion(response);
-      this.#ranged = false;
-      if (this.#whole === null) {
-        const whole = response.bytes().then((bytes) => {
-          if (bytes.byteLength !== size)
-            throw this.#changed(`size ${size} is now ${bytes.byteLength}`);
-          return bytes;
-        });
-        this.#whole = whole;
-        whole.catch(() => {
-          if (this.#whole === whole) this.#whole = null;
-        });
-      } else {
-        await response.body?.cancel();
-      }
-      return this.#fetchRange(offset, length, size, options);
     }
     await this.#checkVersion(response);
     await response.body?.cancel();

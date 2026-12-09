@@ -300,6 +300,75 @@ describe('fino:bytes/random-access adapters', () => {
     await t.rejects(() => short.read(0, 4), SourceChangedError, 'full body of the wrong size');
   });
 
+  it('httpSource does not pin the version of an error response', async (t) => {
+    let failures = 1;
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.method === 'HEAD') return new Response(null, { status: 405 });
+      if (failures-- > 0)
+        return new Response('busy', {
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: { etag: '"error-page"' },
+        });
+      return new Response(DATA.slice(0, 1), {
+        status: 206,
+        headers: { etag: '"v1"', 'content-range': 'bytes 0-0/256' },
+      });
+    };
+    const source = httpSource('https://x.test/o', { fetch });
+    await t.rejects(() => source.size(), /503/);
+    t.equal(await source.size(), 256, 'the retry is not mistaken for a changed object');
+  });
+
+  it('httpSource shares an ignored-Range download until every reader gives up', async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const signals: AbortSignal[] = [];
+    // Like fetch(), the body fails once the request signal aborts.
+    const slowWhole = async (_input: string | URL | Request, init?: RequestInit) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          await Promise.race([
+            gate,
+            new Promise((_, reject) =>
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+            ),
+          ]);
+          controller.enqueue(DATA.slice());
+          controller.close();
+        },
+      });
+      return new Response(body);
+    };
+    const source = httpSource('https://x.test/o', { fetch: slowWhole, size: 256 });
+    const first = new AbortController();
+    const reads = [source.read(0, 2, { signal: first.signal }), source.read(100, 2)];
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    first.abort(new Error('first reader left'));
+    await t.rejects(() => reads[0]!, /first reader left/);
+    release();
+    t.deepEqual([...(await reads[1]!)], [100, 101], 'the other reader still gets its bytes');
+    t.equal(signals.length, 1, 'one download');
+    t.equal(signals[0]!.aborted, false, 'one reader leaving did not abort the download');
+
+    const lonely = httpSource('https://x.test/o', {
+      fetch: async (_input, init) => {
+        signals.push(init!.signal!);
+        return new Response(new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) }));
+      },
+      size: 256,
+    });
+    const only = new AbortController();
+    const pending = lonely.read(0, 2, { signal: only.signal });
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    only.abort(new Error('gone'));
+    await t.rejects(() => pending, /gone/);
+    t.equal(signals.at(-1)!.aborted, true, 'an abandoned download is aborted');
+  });
+
   it('shares one size probe without sharing a caller signal', async (t) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));

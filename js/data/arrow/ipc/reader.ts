@@ -33,6 +33,7 @@
  * @internal
  */
 import { collectBytes } from 'fino:bytes';
+import { SharedOperation } from 'internal:abort';
 import { decompress as decompressBytes } from 'fino:compress';
 import { ArrowError, ArrowParseError, parseError } from '../errors.ts';
 import { Field, Schema } from '../schema.ts';
@@ -560,7 +561,8 @@ export class ArrowFile implements AsyncDisposable {
   readonly #dataEnd: number;
   readonly #dictionaryBlocks: Block[];
   readonly #batchBlocks: Block[];
-  #dictionaries: Promise<Map<number, Vector>> | null = null;
+  // Loaded once and shared; one caller's abort does not fail the others.
+  readonly #dictionaries = new SharedOperation<Map<number, Vector>>();
 
   private constructor(
     source: RandomAccessSource,
@@ -671,28 +673,26 @@ export class ArrowFile implements AsyncDisposable {
   }
 
   #loadDictionaries(options: RandomAccessReadOptions): Promise<Map<number, Vector>> {
-    this.#dictionaries ??= (async () => {
-      const dictionaries = new Map<number, Vector>();
-      if (this.#dictionaryBlocks.length === 0) return dictionaries;
-      const dictFields = new Map<number, Field>();
-      collectDictionaryFields(this.#schema.fields, dictFields);
-      const parts = await readRanges(
-        this.#source,
-        this.#dictionaryBlocks.map((block) => blockRange(block, this.#dataEnd)),
-        options,
-      );
-      this.#dictionaryBlocks.forEach((block, i) => {
-        const { info, body } = parseBlock(parts[i]!, block);
-        if (info.headerType !== MessageHeader.DictionaryBatch || !info.dictionaryBatch)
-          throw fileError(`footer dictionary block ${i} does not point at a dictionary batch`);
-        loadDictionary(info.dictionaryBatch, body, dictFields, dictionaries);
-      });
-      return dictionaries;
-    })().catch((error: unknown) => {
-      this.#dictionaries = null;
-      throw error;
+    return this.#dictionaries.join(options.signal, (signal) => this.#readDictionaries(signal));
+  }
+
+  async #readDictionaries(signal: AbortSignal): Promise<Map<number, Vector>> {
+    const dictionaries = new Map<number, Vector>();
+    if (this.#dictionaryBlocks.length === 0) return dictionaries;
+    const dictFields = new Map<number, Field>();
+    collectDictionaryFields(this.#schema.fields, dictFields);
+    const parts = await readRanges(
+      this.#source,
+      this.#dictionaryBlocks.map((block) => blockRange(block, this.#dataEnd)),
+      { signal },
+    );
+    this.#dictionaryBlocks.forEach((block, i) => {
+      const { info, body } = parseBlock(parts[i]!, block);
+      if (info.headerType !== MessageHeader.DictionaryBatch || !info.dictionaryBatch)
+        throw fileError(`footer dictionary block ${i} does not point at a dictionary batch`);
+      loadDictionary(info.dictionaryBatch, body, dictFields, dictionaries);
     });
-    return this.#dictionaries;
+    return dictionaries;
   }
 
   /** Close the underlying source if this file owns it. Idempotent. */
