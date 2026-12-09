@@ -620,11 +620,17 @@ function fromSqliteType(declared: string): DataType {
     return timestamp(TimeUnit.MICROSECOND, null);
   if (name.trim() === 'DATE') return date32();
   const numeric = /^\s*(?:NUMERIC|DECIMAL)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)\s*$/.exec(name);
-  if (numeric) return decimalType(Number(numeric[1]), Number(numeric[2] ?? 0));
+  // Out-of-range declarations keep plain NUMERIC affinity.
+  if (numeric) return decimalType(Number(numeric[1]), Number(numeric[2] ?? 0)) ?? float64();
   return float64();
 }
 
-function decimalType(precision: number, scale: number): DataType {
+/**
+ * The Arrow decimal for a SQL NUMERIC(precision, scale), or null when no Arrow
+ * decimal holds it (precision outside 1..76, or scale outside 0..precision).
+ */
+function decimalType(precision: number, scale: number): DataType | null {
+  if (precision < 1 || precision > 76 || scale < 0 || scale > precision) return null;
   return decimal(precision, scale, precision > 38 ? 256 : 128);
 }
 
@@ -668,7 +674,10 @@ function fromPostgresType(declared: string): DataType {
     // Unconstrained NUMERIC keeps any scale, which no fixed decimal holds;
     // keep its exact text instead of rounding to a guessed scale.
     if (numeric[1] === undefined) return utf8();
-    return decimalType(Number(numeric[1]), numeric[2] === undefined ? 0 : Number(numeric[2]));
+    // Like fromPostgresOid, keep exact text when no Arrow decimal fits.
+    return (
+      decimalType(Number(numeric[1]), numeric[2] === undefined ? 0 : Number(numeric[2])) ?? utf8()
+    );
   }
   const base = name.replace(/\s*\(\d+(?:\s*,\s*\d+)?\)/, '');
   return (POSTGRES_NAMES[base] ?? utf8)();
@@ -734,9 +743,7 @@ export function fromPostgresOid(oid: number, typeModifier = -1): DataType {
     const precision = (packed >> 16) & 0xffff;
     // PostgreSQL 15+ stores the scale as a signed 11-bit value.
     const scale = ((packed & 0x7ff) ^ 1024) - 1024;
-    if (precision >= 1 && precision <= 76 && scale >= 0 && scale <= precision)
-      return decimalType(precision, scale);
-    return utf8();
+    return decimalType(precision, scale) ?? utf8();
   }
   const name = POSTGRES_OIDS[oid];
   return name === undefined ? utf8() : fromPostgresType(name);
