@@ -181,6 +181,9 @@
       "fino:data/schema": [
         "./js/data/schema.ts"
       ],
+      "fino:data/sql": [
+        "./js/data/sql.ts"
+      ],
       "fino:database": [
         "./js/database/index.ts"
       ],
@@ -261,6 +264,9 @@
       ],
       "fino:ml/metrics": [
         "./js/ml/metrics/index.ts"
+      ],
+      "fino:ml/vector": [
+        "./js/ml/vector.ts"
       ],
       "fino:model/hub": [
         "./js/model/hub.ts"
@@ -564,6 +570,9 @@
       ],
       "internal:ai/model/local": [
         "./js/ai/model/local.ts"
+      ],
+      "internal:ai/model/local-runtime": [
+        "./js/ai/model/local-runtime.ts"
       ],
       "internal:ai/model/openai": [
         "./js/ai/model/openai.ts"
@@ -1066,6 +1075,9 @@
       "internal:metal/submit": [
         "./js/internal/metal/submit.ts"
       ],
+      "internal:mime/encoding": [
+        "./js/internal/mime/encoding.ts"
+      ],
       "internal:ml/metrics/calibration": [
         "./js/ml/metrics/calibration.ts"
       ],
@@ -1099,6 +1111,15 @@
       "internal:model/hub/lockfile": [
         "./js/internal/model/hub/lockfile.ts"
       ],
+      "internal:model/source": [
+        "./js/internal/model/source.ts"
+      ],
+      "internal:net/address": [
+        "./js/internal/net/address.ts"
+      ],
+      "internal:net/connect": [
+        "./js/internal/net/connect.ts"
+      ],
       "internal:net/dns-provider": [
         "./js/internal/net/dns-provider.ts"
       ],
@@ -1108,11 +1129,17 @@
       "internal:net/dnssec": [
         "./js/internal/net/dnssec.ts"
       ],
+      "internal:net/http/alt-svc": [
+        "./js/internal/net/http/alt-svc.ts"
+      ],
       "internal:net/http/client-timeouts": [
         "./js/internal/net/http/client-timeouts.ts"
       ],
       "internal:net/http/conditional": [
         "./js/internal/net/http/conditional.ts"
+      ],
+      "internal:net/http/connection-pool": [
+        "./js/internal/net/http/connection-pool.ts"
       ],
       "internal:net/http/driver": [
         "./js/net/http/driver.ts"
@@ -1428,6 +1455,9 @@
       ],
       "internal:serial-executor": [
         "./js/internal/serial-executor.ts"
+      ],
+      "internal:shared-flight": [
+        "./js/internal/shared-flight.ts"
       ],
       "internal:shutdown": [
         "./js/internal/shutdown.ts"

@@ -461,8 +461,8 @@ function intConverted(bitWidth: number, signed: boolean): number {
  *   treated as UTC-adjusted.
  * - INT96 → nanosecond timestamp with no timezone (the legacy Impala/Hive
  *   layout), decoded to epoch nanoseconds.
- * - BYTE_ARRAY → 128-bit decimal, or `utf8` for string/enum/JSON
- *   annotations; plain `binary` otherwise.
+ * - BYTE_ARRAY → decimal (256-bit above 38 digits, 128-bit otherwise), or
+ *   `utf8` for string/enum/JSON annotations; plain `binary` otherwise.
  * - FIXED_LEN_BYTE_ARRAY → `float16`, decimal (256-bit when the element is
  *   wider than 16 bytes, 128-bit otherwise), or `fixedSizeBinary` of the
  *   declared length.

@@ -12,7 +12,9 @@ import { h2Available } from '../../js/net/http/h2.ts';
 import { createPoolEntry } from '../../js/internal/net/http/pool.ts';
 import { h3Available, serve as h3Serve } from '../../js/net/http/h3.ts';
 import { quicAvailable } from 'fino:net/quic';
-import { H2ConnectionPool } from '../../js/internal/net/http/pool.ts';
+import { serve as builtinH3Serve } from 'internal:net/http/h3';
+import { H2ConnectionPool, multiplexedHeaderFields } from '../../js/internal/net/http/pool.ts';
+import { Request as WireRequest } from 'internal:net/http/wire';
 import {
   _fetchAltSvcHas,
   _fetchH2PoolHas,
@@ -22,6 +24,9 @@ import {
   _resetFetchH2Pool,
   _resetFetchH3Pool,
   _setFetchH3HandshakeTimeoutForTest,
+  _getFetchResponseMetadata,
+  _closeFetchPoolSlot,
+  _resolveQuicAddress,
 } from 'internal:globals/fetch';
 import * as loop from 'internal:runtime/loop';
 const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
@@ -423,6 +428,30 @@ describe('H2PoolEntry — close and GOAWAY', () => {
 // ---------------------------------------------------------------------------
 // H2ConnectionPool — eviction
 // ---------------------------------------------------------------------------
+describe('multiplexedHeaderFields', () => {
+  it('keeps regular and trusted fields and drops connection-specific ones', (t) => {
+    const request = new WireRequest('https://example.test/upload', {
+      method: 'POST',
+      headers: { 'x-trace': '1', connection: 'keep-alive', 'keep-alive': 'timeout=5' },
+      body: 'hello',
+    } as never);
+    request._appendTrustedHeader('referer', 'https://example.test/page');
+    request._appendTrustedHeader('host', 'example.test');
+    const fields = multiplexedHeaderFields(request);
+    const names = fields.map(([name]) => name);
+    t.ok(names.includes('x-trace'));
+    t.ok(names.includes('referer'), 'trusted transport headers are included');
+    t.deepEqual(
+      fields.find(([name]) => name === 'content-type'),
+      ['content-type', 'text/plain;charset=UTF-8'],
+      'the body-implied content type is included',
+    );
+    for (const name of ['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade']) {
+      t.notOk(names.includes(name), name + ' is connection-specific');
+    }
+  });
+});
+
 describe('H2ConnectionPool — eviction', () => {
   it('pool.get() returns undefined for a closed entry', { skip }, async (t) => {
     if (!H2ConnectionPool) {
@@ -441,10 +470,149 @@ describe('H2ConnectionPool — eviction', () => {
     t.ok(pool.get(origin) === undefined, 'pool.get() returns undefined after evict');
     await server.close();
   });
+  it('a peer RST of the last stream after GOAWAY closes the retired entry', { skip }, async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = serveHttp({ port: 0 }, (async () => {
+      await gate;
+      return new Response('never');
+    }) as never);
+    const port = server.port;
+    const pool = new H2ConnectionPool();
+    const origin = `http://127.0.0.1:${port}`;
+    const entry = await connectPoolEntry(port);
+    try {
+      pool.add(origin, entry);
+      const first = entry.send(makeReq(`${origin}/first`) as never);
+      void first.catch(() => {});
+      await loop.timeout(20);
+      entry.handleGoaway(1, 0);
+      t.equal(pool.get(origin), undefined, 'the entry is retired');
+      entry.handleStreamClose(1, 8);
+      await t.rejects(() => first, /closed with error 8/);
+      await loop.timeout(20);
+      t.equal(entry.closed, true, 'removing the last stream closes the drained entry');
+    } finally {
+      release();
+      await entry.close();
+      await server.close();
+    }
+  });
+  it('closeAll() closes a retired entry that is still draining', { skip }, async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = serveHttp({ port: 0 }, (async () => {
+      await gate;
+      return new Response('never');
+    }) as never);
+    const port = server.port;
+    const pool = new H2ConnectionPool();
+    const origin = `http://127.0.0.1:${port}`;
+    const entry = await connectPoolEntry(port);
+    try {
+      pool.add(origin, entry);
+      const first = entry.send(makeReq(`${origin}/first`) as never);
+      void first.catch(() => {});
+      await loop.timeout(20);
+      entry.handleGoaway(1, 0);
+      t.equal(pool.get(origin), undefined, 'the entry is retired');
+      t.equal(entry.closed, false, 'it is still draining its stream');
+      await pool.closeAll();
+      t.equal(entry.closed, true, 'closeAll reaches the retired entry');
+    } finally {
+      release();
+      await entry.close();
+      await server.close();
+    }
+  });
+  it('a GOAWAY retires the entry but lets its in-flight request finish', { skip }, async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = serveHttp({ port: 0 }, (async () => {
+      await gate;
+      return new Response('drained');
+    }) as never);
+    const port = server.port;
+    const pool = new H2ConnectionPool();
+    const origin = `http://127.0.0.1:${port}`;
+    const entry = await connectPoolEntry(port);
+    try {
+      pool.add(origin, entry);
+      const first = entry.send(makeReq(`${origin}/first`) as never);
+      await loop.timeout(20);
+      entry.handleGoaway(1, 0);
+      t.equal(pool.get(origin), undefined, 'a going-away entry takes no new requests');
+      t.equal(entry.closed, false, 'the pool does not close it under the in-flight stream');
+      release();
+      const res = await first;
+      t.equal(await res.text(), 'drained', 'the in-flight request completes');
+      await loop.timeout(20);
+      t.equal(entry.closed, true, 'the entry closes itself once drained');
+    } finally {
+      release();
+      await entry.close();
+      await server.close();
+    }
+  });
 });
 // ---------------------------------------------------------------------------
 // ALPN negotiation + HTTPS pool integration
 // ---------------------------------------------------------------------------
+describe('HTTP/3 authority resolution', () => {
+  it('bounds a stalled A+AAAA lookup and aborts both queries', async (t) => {
+    const signals: { aborted: boolean }[] = [];
+    const lookup = (_host: string, opts: any) => {
+      signals.push(opts.signal);
+      return new Promise<never>(() => {});
+    };
+    const started = Date.now();
+    await t.rejects(
+      () => _resolveQuicAddress('stalled.test', 443, { lookup, timeoutMs: 50 }),
+      /HTTP\/3 DNS lookup for stalled\.test timed out/,
+    );
+    t.ok(Date.now() - started < 2_000, 'the deadline settles the lookup');
+    t.equal(signals.length, 2, 'A and AAAA are queried together');
+    t.ok(
+      signals.every((signal) => signal.aborted),
+      'both queries are cancelled',
+    );
+  });
+
+  it('prefers IPv4, falls back to IPv6, and passes literals through', async (t) => {
+    const answers = (v4: string | null, v6: string | null) => async (_host: string, opts: any) => {
+      const address = opts.family === 4 ? v4 : v6;
+      if (address === null) throw Object.assign(new Error('no records'), { code: 'ENODATA' });
+      return [{ address }];
+    };
+    t.deepEqual(
+      await _resolveQuicAddress('dual.test', 443, { lookup: answers('192.0.2.1', '2001:db8::1') }),
+      {
+        family: 'ipv4',
+        ip: '192.0.2.1',
+        port: 443,
+      },
+    );
+    t.deepEqual(
+      await _resolveQuicAddress('v6.test', 8443, { lookup: answers(null, '2001:db8::1') }),
+      {
+        family: 'ipv6',
+        ip: '2001:db8::1',
+        port: 8443,
+      },
+    );
+    t.deepEqual(await _resolveQuicAddress('[::1]', 443), { family: 'ipv6', ip: '::1', port: 443 });
+    await t.rejects(
+      () => _resolveQuicAddress('none.test', 443, { lookup: answers(null, null) }),
+      /no records/,
+    );
+  });
+});
 describe('ALPN server-side negotiation', () => {
   it('TLS server negotiates h2 via ALPN when client offers it', { skip: skipHttps }, async (t) => {
     const server = serveHttp(
@@ -915,7 +1083,209 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
     },
   );
   it(
-    'falls back and evicts broken automatic H3 alternatives',
+    'never follows a cached Alt-Svc alternative for a request with its own resolver',
+    { skip: skipGlobalH3 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      let h3Requests = 0;
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+          idleTimeoutMs: 25,
+          headersTimeoutMs: 25,
+        },
+        async (incoming) => {
+          const accepted = await incoming.accept();
+          if (!('respond' in accepted)) return;
+          if (incoming.protocol === 'h3') h3Requests++;
+          await accepted.respond(
+            new Response(incoming.protocol === 'h3' ? 'h3' : 'tls', {
+              headers: { 'alt-svc': `h3=":${server.port}"; ma=60` },
+            }) as never,
+          );
+        },
+      );
+      await server.ready;
+      const origin = httpsOrigin(server.port);
+      const seen: string[] = [];
+      try {
+        await (await fetch(`${origin}/warm`, { tls: { rejectUnauthorized: false } } as any)).text();
+        t.ok(_fetchAltSvcHas(origin), 'Alt-Svc entry is cached');
+        const vetted = await fetch(`${origin}/vetted`, {
+          tls: { rejectUnauthorized: false },
+          poolSlot: 'alt-svc-lookup',
+          altSvc: true,
+          lookup: async (hostname: string) => {
+            seen.push(hostname);
+            return { address: '127.0.0.1', family: 4 };
+          },
+        } as any);
+        t.equal(await vetted.text(), 'tls', 'the resolver-checked TCP path served the request');
+        t.deepEqual(seen, ['127.0.0.1'], 'the resolver saw the destination');
+        t.equal(h3Requests, 0, 'no request took the h3 alternative');
+      } finally {
+        await _closeFetchPoolSlot(origin, 'alt-svc-lookup');
+        await _resetFetchH3Pool();
+        await _resetFetchAltSvc();
+        await _resetFetchH2Pool();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'verifies the origin host, not the alternative host, on an Alt-Svc alternative',
+    { skip: skipGlobalH3 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      _setFetchH3HandshakeTimeoutForTest(2_000);
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+          idleTimeoutMs: 25,
+          headersTimeoutMs: 25,
+        },
+        async (incoming) => {
+          const accepted = (await incoming.accept()) as any;
+          if (incoming.protocol === 'h3') {
+            await accepted.respond(new Response('h3'));
+            return;
+          }
+          // The alternative names a different host (an IP the certificate does
+          // not cover); the connection must still be verified as localhost.
+          await accepted.respond(
+            new Response('tls', {
+              headers: { 'alt-svc': `h3="127.0.0.1:${server.port}"; ma=60` },
+            }),
+          );
+        },
+      );
+      await server.ready;
+      const origin = `https://localhost:${server.port}`;
+      try {
+        const init = { tls: { ca: CERT_PATH } } as any;
+        t.equal(await (await fetch(`${origin}/one`, init)).text(), 'tls');
+        t.equal(
+          await (await fetch(`${origin}/two`, init)).text(),
+          'h3',
+          'the alternative is verified against the origin name and used',
+        );
+      } finally {
+        _setFetchH3HandshakeTimeoutForTest(null);
+        await _resetFetchH3Pool();
+        await _resetFetchAltSvc();
+        await _resetFetchH2Pool();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'cancelling an H3 body with a read pending settles at once and frees the connection',
+    { skip: skipGlobalH3 },
+    async (t) => {
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const h3 = await builtinH3Serve(
+        { port: 0, hostname: '127.0.0.1', certificateFile: CERT_PATH, privateKeyFile: KEY_PATH },
+        async (request: Request) => {
+          if (new URL(request.url).pathname !== '/stream') return new Response('ok');
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(new TextEncoder().encode('first'));
+                await gate;
+                controller.close();
+              },
+            }),
+          );
+        },
+      );
+      const origin = httpsOrigin(h3.port);
+      const init = { protocol: 'h3', tls: { rejectUnauthorized: false } } as any;
+      const within = <T>(promise: Promise<T>, label: string) =>
+        Promise.race([
+          promise,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`${label} did not settle`)), 2_000),
+          ),
+        ]);
+      try {
+        const res = await fetch(`${origin}/stream`, init);
+        const reader = res.body!.getReader();
+        const first = await reader.read();
+        t.equal(new TextDecoder().decode(first.value), 'first');
+        const pending = reader.read();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await within(reader.cancel(new Error('stop reading')), 'cancel()');
+        const settled = await within(
+          pending.then(
+            (result) => result.done,
+            () => true,
+          ),
+          'the pending read',
+        );
+        t.equal(settled, true, 'the pending read ends with the cancel');
+        const after = await within(fetch(`${origin}/after`, init), 'the next request');
+        t.equal(await after.text(), 'ok', 'the connection still serves requests');
+      } finally {
+        release();
+        await _resetFetchH3Pool();
+        await h3.close();
+      }
+    },
+  );
+  it('a request abort keeps the shared H3 connection pooled', { skip: skipGlobalH3 }, async (t) => {
+    await _resetFetchH3Pool();
+    await _resetFetchAltSvc();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h3 = await builtinH3Serve(
+      { port: 0, hostname: '127.0.0.1', certificateFile: CERT_PATH, privateKeyFile: KEY_PATH },
+      async (request: Request) => {
+        if (new URL(request.url).pathname === '/slow') await gate;
+        return new Response('ok');
+      },
+    );
+    const origin = httpsOrigin(h3.port);
+    const init = { protocol: 'h3', tls: { rejectUnauthorized: false } } as any;
+    try {
+      t.equal(await (await fetch(`${origin}/warm`, init)).text(), 'ok');
+      const controller = new AbortController();
+      const slow = fetch(`${origin}/slow`, { ...init, signal: controller.signal });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      controller.abort(new Error('caller gave up'));
+      await t.rejects(() => slow, /caller gave up/);
+      t.ok(_fetchH3PoolHas(origin), 'the aborted request did not evict the connection');
+      const after = await fetch(`${origin}/after`, init);
+      t.equal(await after.text(), 'ok');
+      t.equal(
+        _getFetchResponseMetadata(after as never)?.reused,
+        true,
+        'the next request reuses it',
+      );
+    } finally {
+      release();
+      await _resetFetchH3Pool();
+      await h3.close();
+    }
+  });
+  it(
+    'falls back, marks a failed H3 alternative broken, and does not re-learn it',
     { skip: skipGlobalH3 },
     async (t) => {
       await _resetFetchH2Pool();
@@ -952,8 +1322,23 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
           ).text(),
           'tls:2',
         );
-        t.ok(_fetchAltSvcHas(origin), 'fallback response can advertise a fresh alternative');
+        t.ok(
+          !_fetchAltSvcHas(origin),
+          'the fallback response re-advertises the alternative, but it stays broken',
+        );
         t.ok(!_fetchH3PoolHas(origin), 'broken H3 pool entry is not retained');
+        // A broken alternative is skipped outright: with a long handshake
+        // budget a renewed attempt would stall, so a fast response proves it
+        // went straight to TCP.
+        _setFetchH3HandshakeTimeoutForTest(5_000);
+        const started = performance.now();
+        t.equal(
+          await (
+            await fetch(`${origin}/skip`, { tls: { rejectUnauthorized: false } } as any)
+          ).text(),
+          'tls:3',
+        );
+        t.ok(performance.now() - started < 2_000, 'the broken alternative is not retried');
       } finally {
         _setFetchH3HandshakeTimeoutForTest(null);
         await _resetFetchH3Pool();

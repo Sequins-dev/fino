@@ -20,6 +20,8 @@
  * @internal
  */
 
+import { Context, snapshotAll } from 'fino:context';
+
 /** Admission policy for a serial executor. */
 export interface SerialExecutorOptions {
   /** Maximum accepted operations, including the active one. Defaults to Infinity. */
@@ -165,6 +167,61 @@ export class SerialExecutor {
   /** Close admission and drain accepted work when leaving an async resource scope. */
   [Symbol.asyncDispose](): Promise<void> {
     return this.close();
+  }
+}
+
+/** Sections held by the current async flow, inherited by the work it awaits. */
+const heldSections = new Context<ReadonlySet<ExclusiveSection>>('exclusive sections');
+
+/**
+ * A FIFO mutual-exclusion section that is reentrant within its holder's
+ * async flow.
+ *
+ * `exclusive(fn)` admits one holder at a time and makes a multi-step
+ * sequence atomic against every other user of a shared resource: `run(fn)`
+ * operations and `exclusive()` calls from other flows wait until it settles.
+ * Inside the holder's flow (`fn` and everything it awaits), further `run()`
+ * and `exclusive()` calls on the same section execute directly instead of
+ * queueing behind the holder, so a held section never deadlocks itself.
+ * Work that `fn` starts but leaves running after the section settles keeps
+ * the inherited hold; do not detach work that must stay excluded.
+ *
+ * Operations run in their caller's context frame, not the frame of the
+ * operation that ran before them.
+ */
+export class ExclusiveSection {
+  readonly #gate = new SerialExecutor();
+
+  /** Whether the current async flow holds this section. */
+  get held(): boolean {
+    return heldSections.get()?.has(this) === true;
+  }
+  /** Number of queued and active operations admitted through the gate. */
+  get pending(): number {
+    return this.#gate.pending;
+  }
+  /** Run `fn` while holding the section exclusively. */
+  exclusive<T>(fn: () => T | PromiseLike<T>): Promise<T> {
+    const held = heldSections.get();
+    if (held?.has(this)) return invoke(fn);
+    const inside = new Set(held);
+    inside.add(this);
+    const frame = snapshotAll();
+    return this.#gate.run(() => frame.runWithValue(() => heldSections.runWithValue(inside, fn)));
+  }
+  /** Run one operation, waiting while another flow holds the section. */
+  run<T>(fn: () => T | PromiseLike<T>): Promise<T> {
+    if (this.held) return invoke(fn);
+    const frame = snapshotAll();
+    return this.#gate.run(() => frame.runWithValue(fn));
+  }
+}
+
+function invoke<T>(fn: () => T | PromiseLike<T>): Promise<T> {
+  try {
+    return Promise.resolve(fn());
+  } catch (error) {
+    return Promise.reject(error);
   }
 }
 

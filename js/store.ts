@@ -21,22 +21,33 @@
  * lives in `fino:cache` and delegates expiry to `expiration` when available.
  *
  * `memoryStore()` retains values by reference and performs no encoding.
- * `sqliteStore()` owns its representation and defaults to a binary codec that
- * supports ordinary JSON-like values plus nested `Uint8Array` values. Callers
- * can replace that codec for domain-specific data.
+ * `databaseStore()` runs over any `fino:database` connection (SQLite or
+ * PostgreSQL); `sqliteStore()` and `postgresStore()` open and own one. These
+ * own their representation and default to a binary codec that supports
+ * ordinary JSON-like values plus nested `Uint8Array` values. Callers can
+ * replace that codec for domain-specific data.
  *
  * ```ts no_run
- * import { memoryStore, sqliteStore } from 'fino:store';
+ * import { memoryStore, postgresStore, sqliteStore } from 'fino:store';
  *
  * const memory = memoryStore();
  * await memory.set('packet', new Uint8Array([1, 2, 3]));
  *
  * const sqlite = await sqliteStore({ path: './application.db' });
  * await sqlite.namespace('users').set('ada', { name: 'Ada' });
+ *
+ * const postgres = await postgresStore({ url: 'postgres://app@localhost/app' });
+ * await postgres.atomic.commit({ checks: [{ key: 'lock', ifVersion: null }], writes: [{ key: 'lock', value: 1 }] });
  * ```
  */
 import { decodeBase64, encodeBase64 } from 'fino:bytes';
-import { Database } from 'fino:database/sqlite';
+import {
+  Database,
+  type DatabaseConnection,
+  type DatabaseDriver,
+  type DatabaseStatement,
+} from 'fino:database';
+import { retry } from 'fino:retry';
 import type { FileSystem } from 'internal:file/provider';
 import { v4 as uuidv4 } from 'fino:uuid';
 
@@ -172,35 +183,52 @@ export interface MemoryStoreOptions {
   clock?: StoreClock;
 }
 
-/** Provider-specific value codec used by `sqliteStore()`. */
+/** Provider-specific value codec used by the database-backed stores. */
 export interface StoreCodec {
-  /** Encode one value for a SQLite BLOB column. */
+  /** Encode one value for a SQLite `BLOB` or PostgreSQL `BYTEA` column. */
   encode(value: unknown): Uint8Array;
-  /** Decode one SQLite BLOB value. */
+  /** Decode one stored value. */
   decode(bytes: Uint8Array): unknown;
 }
 
-/** Options for opening a SQLite store. */
-export interface SqliteStoreOptions {
-  /** SQLite database path. */
-  path: string;
+/** Options shared by `databaseStore()`, `postgresStore()`, and `sqliteStore()`. */
+export interface DatabaseStoreOptions {
   /** Initial namespace. Defaults to `"default"`. */
   namespace?: string;
-  /** Optional filesystem provider for the SQLite VFS. */
-  fs?: FileSystem;
   /** Provider-owned value codec. Defaults to the built-in binary codec. */
   codec?: StoreCodec;
   /** Clock used by provider-managed expiry. Defaults to `Date.now()`. */
   clock?: StoreClock;
 }
 
-/** SQLite store handle that owns its database connection. */
-export interface SqliteStore extends AtomicExpiringStore {
-  /** Close the underlying database connection. */
+/** Options for opening a SQLite store. */
+export interface SqliteStoreOptions extends DatabaseStoreOptions {
+  /** SQLite database path. */
+  path: string;
+  /** Optional filesystem provider for the SQLite VFS. */
+  fs?: FileSystem;
+}
+
+/** Options for opening a PostgreSQL store. */
+export interface PostgresStoreOptions extends DatabaseStoreOptions {
+  /** `postgres://` or `postgresql://` connection URL. */
+  url: string | URL;
+}
+
+/**
+ * Database-backed store handle. `close()` closes the connection only when the
+ * store opened it (`sqliteStore()`, `postgresStore()`).
+ */
+export interface DatabaseStore extends AtomicExpiringStore {
+  namespace(name: string): DatabaseStore;
+  /** Close the underlying connection when this store owns it. */
   close(): Promise<void>;
   /** Close the store when leaving an `await using` scope. */
   [Symbol.asyncDispose](): Promise<void>;
 }
+
+/** SQLite store handle that owns its database connection. */
+export type SqliteStore = DatabaseStore;
 
 type MemoryRecord = {
   value: unknown;
@@ -209,15 +237,17 @@ type MemoryRecord = {
 };
 
 class StoreCommitConflict extends Error {}
-const SQLITE_STORE_BUSY_TIMEOUT_MS = 5000;
-/** Expired rows a SQLite store deletes per committed write. */
-const SQLITE_SWEEP_PER_WRITE = 8;
+const STORE_BUSY_TIMEOUT_MS = 5000;
+/** Expired rows a database store deletes per committed write. */
+const STORE_SWEEP_PER_WRITE = 8;
 
 const defaultClock: StoreClock = { now: () => Date.now() };
 
-function childNamespace(parent: string, child: string): string {
+function childNamespace(parent: string, child: string, separator = '\0'): string {
   if (child.length === 0) throw new TypeError('Store namespace must not be empty');
-  return `${parent}\0${child}`;
+  if (child.includes(separator) || child.includes('\0'))
+    throw new TypeError('Store namespace must not contain NUL or the namespace separator');
+  return `${parent}${separator}${child}`;
 }
 
 function normalizedTtl(ttlMs: number): number {
@@ -402,19 +432,20 @@ type EncodedNode =
 function encodeNode(value: unknown, seen: Set<object>): EncodedNode {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new TypeError('SQLite store values require finite numbers');
+    if (!Number.isFinite(value))
+      throw new TypeError('Database store values require finite numbers');
     return value;
   }
   if (value instanceof Uint8Array) return ['bytes', encodeBase64(value)];
   if (typeof value !== 'object')
-    throw new TypeError(`SQLite store cannot encode ${typeof value} values`);
-  if (seen.has(value)) throw new TypeError('SQLite store cannot encode cyclic values');
+    throw new TypeError(`Database store cannot encode ${typeof value} values`);
+  if (seen.has(value)) throw new TypeError('Database store cannot encode cyclic values');
   seen.add(value);
   try {
     if (Array.isArray(value)) return ['array', value.map((item) => encodeNode(item, seen))];
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null)
-      throw new TypeError('SQLite store default codec accepts only plain objects and arrays');
+      throw new TypeError('Database store default codec accepts only plain objects and arrays');
     return ['object', Object.entries(value).map(([key, item]) => [key, encodeNode(item, seen)])];
   } finally {
     seen.delete(value);
@@ -431,7 +462,7 @@ function decodeNode(value: EncodedNode): unknown {
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-const defaultSqliteCodec: StoreCodec = {
+const defaultStoreCodec: StoreCodec = {
   encode(value: unknown): Uint8Array {
     if (value instanceof Uint8Array) {
       const encoded = new Uint8Array(value.byteLength + 1);
@@ -446,244 +477,329 @@ const defaultSqliteCodec: StoreCodec = {
     return encoded;
   },
   decode(bytes: Uint8Array): unknown {
-    if (bytes.byteLength === 0) throw new TypeError('SQLite store value is missing its codec tag');
+    if (bytes.byteLength === 0)
+      throw new TypeError('Database store value is missing its codec tag');
     if (bytes[0] === 0) return bytes.slice(1);
-    if (bytes[0] !== 1) throw new TypeError(`Unknown SQLite store codec tag ${bytes[0]}`);
+    if (bytes[0] !== 1) throw new TypeError(`Unknown database store codec tag ${bytes[0]}`);
     return decodeNode(JSON.parse(textDecoder.decode(bytes.slice(1))) as EncodedNode);
   },
 };
 
-class SqliteStoreImpl implements SqliteStore {
-  #db: Database;
+/** SQL differences between the drivers the database store runs on. */
+interface StoreDialect {
+  readonly blob: string;
+  readonly real: string;
+  /** Collation clause giving code-point (byte) key order. */
+  readonly binaryOrder: string;
+  readonly begin: string;
+  /**
+   * Joins nested namespace names. SQLite keeps the original NUL separator so
+   * existing stores stay readable; PostgreSQL TEXT cannot hold NUL.
+   */
+  readonly namespaceSeparator: string;
+  /** SQLSTATE/result codes after which the whole transaction may be retried. */
+  readonly retryable: (error: unknown) => boolean;
+}
+
+const STORE_DIALECTS: Record<DatabaseDriver, StoreDialect> = {
+  sqlite: {
+    blob: 'BLOB',
+    real: 'REAL',
+    binaryOrder: 'COLLATE BINARY',
+    begin: 'BEGIN IMMEDIATE',
+    namespaceSeparator: '\0',
+    retryable: () => false,
+  },
+  postgres: {
+    blob: 'BYTEA',
+    real: 'DOUBLE PRECISION',
+    binaryOrder: 'COLLATE "C"',
+    begin: 'BEGIN',
+    namespaceSeparator: '\u001f',
+    // Deadlock detected / serialization failure: the server rolled the
+    // transaction back, so re-running the whole mutation is safe.
+    retryable: (error) => {
+      const code = (error as { code?: unknown } | null)?.code;
+      return code === '40P01' || code === '40001';
+    },
+  },
+};
+
+const STORE_TRANSACTION_RETRY_MS = 10;
+const SQLITE_BUSY = 5;
+
+/** State shared by a root database store and every namespace view of it. */
+interface DatabaseStoreShared {
+  readonly db: DatabaseConnection;
+  readonly dialect: StoreDialect;
+  readonly codec: StoreCodec;
+  readonly clock: StoreClock;
+  readonly ownsDb: boolean;
+}
+
+function isBusy(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === SQLITE_BUSY;
+}
+
+class DatabaseStoreImpl implements DatabaseStore {
+  #shared: DatabaseStoreShared;
   #namespace: string;
-  #ownsDb: boolean;
-  #codec: StoreCodec;
-  #clock: StoreClock;
 
   readonly atomic: AtomicStoreCapability;
   readonly expiration: StoreExpirationCapability;
 
-  constructor(
-    db: Database,
-    namespace: string,
-    ownsDb: boolean,
-    codec: StoreCodec,
-    clock: StoreClock,
-  ) {
-    this.#db = db;
+  constructor(shared: DatabaseStoreShared, namespace: string) {
+    this.#shared = shared;
     this.#namespace = namespace;
-    this.#ownsDb = ownsDb;
-    this.#codec = codec;
-    this.#clock = clock;
     this.atomic = {
-      getEntry: <T>(key: string) => this.#getEntry<T>(key),
-      commit: (mutation) => this.#commit(mutation),
+      getEntry: <T>(key: string) => this.#run(() => this.#getEntry<T>(key)),
+      commit: (mutation) => this.#run(() => this.#commit(mutation)),
     };
     this.expiration = {
       set: async <T>(key: string, value: T, ttlMs: number) => {
-        const result = await this.#commit({ writes: [{ key, value, ttlMs }] });
-        if (!result) throw new Error('unconditional SQLite-store write failed');
+        const result = await this.#run(() => this.#commit({ writes: [{ key, value, ttlMs }] }));
+        if (!result) throw new Error('unconditional database-store write failed');
       },
     };
   }
 
-  static async open(options: SqliteStoreOptions): Promise<SqliteStoreImpl> {
-    // Reads wait for another connection's lock too, not only transactions.
-    const db = await Database.open(options.path, {
-      fs: options.fs,
-      busyTimeoutMs: SQLITE_STORE_BUSY_TIMEOUT_MS,
-    });
+  static async open(db: DatabaseConnection, options: DatabaseStoreOptions, ownsDb: boolean) {
+    const dialect = STORE_DIALECTS[db.driver];
     await db.exec(`CREATE TABLE IF NOT EXISTS fino_store_entries (
       namespace TEXT NOT NULL,
       key TEXT NOT NULL,
-      value BLOB NOT NULL,
+      value ${dialect.blob} NOT NULL,
       version TEXT NOT NULL,
-      expires_at REAL,
+      expires_at ${dialect.real},
       PRIMARY KEY(namespace, key)
     )`);
     await db.exec(`CREATE INDEX IF NOT EXISTS fino_store_entries_expiry
       ON fino_store_entries(namespace, expires_at) WHERE expires_at IS NOT NULL`);
-    return new SqliteStoreImpl(
-      db,
+    return new DatabaseStoreImpl(
+      {
+        db,
+        dialect,
+        codec: options.codec ?? defaultStoreCodec,
+        clock: options.clock ?? defaultClock,
+        ownsDb,
+      },
       options.namespace ?? 'default',
-      true,
-      options.codec ?? defaultSqliteCodec,
-      options.clock ?? defaultClock,
     );
+  }
+
+  /**
+   * Run a store operation with exclusive use of the connection. A connection
+   * is one session: a statement from another task issued while a commit is
+   * open would run inside that transaction (and be rolled back with a
+   * conflicting commit), and a read could observe placeholder rows.
+   */
+  #run<T>(fn: () => Promise<T>): Promise<T> {
+    return this.#shared.db.exclusive(fn);
+  }
+
+  async #statement<T>(query: string, fn: (stmt: DatabaseStatement) => Promise<T>): Promise<T> {
+    const stmt = this.#shared.db.prepare(query);
+    try {
+      return await fn(stmt);
+    } finally {
+      stmt.finalize();
+    }
   }
 
   async #deleteExpired(key?: string): Promise<void> {
-    const stmt = this.#db.prepare(
-      key === undefined
-        ? `DELETE FROM fino_store_entries
-           WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?`
-        : `DELETE FROM fino_store_entries
-           WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
-    );
-    try {
-      if (key === undefined) await stmt.run(this.#namespace, this.#clock.now());
-      else await stmt.run(this.#namespace, key, this.#clock.now());
-    } finally {
-      stmt.finalize();
-    }
+    const now = this.#shared.clock.now();
+    if (key === undefined)
+      await this.#statement(
+        `DELETE FROM fino_store_entries
+         WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
+        (stmt) => stmt.run(this.#namespace, now),
+      );
+    else
+      await this.#statement(
+        `DELETE FROM fino_store_entries
+         WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
+        (stmt) => stmt.run(this.#namespace, key, now),
+      );
   }
 
   async get<T = unknown>(key: string): Promise<T | null> {
-    return (await this.#getEntry<T>(key))?.value ?? null;
+    return (await this.#run(() => this.#getEntry<T>(key)))?.value ?? null;
   }
 
   async set<T = unknown>(key: string, value: T): Promise<void> {
-    const result = await this.#commit({ writes: [{ key, value }] });
-    if (!result) throw new Error('unconditional SQLite-store write failed');
+    const result = await this.#run(() => this.#commit({ writes: [{ key, value }] }));
+    if (!result) throw new Error('unconditional database-store write failed');
   }
 
-  async delete(key: string): Promise<boolean> {
-    await this.#deleteExpired(key);
-    const stmt = this.#db.prepare(`DELETE FROM fino_store_entries WHERE namespace = ? AND key = ?`);
-    try {
-      const result = await stmt.run(this.#namespace, key);
+  delete(key: string): Promise<boolean> {
+    return this.#run(async () => {
+      await this.#deleteExpired(key);
+      const result = await this.#statement(
+        `DELETE FROM fino_store_entries WHERE namespace = ? AND key = ?`,
+        (stmt) => stmt.run(this.#namespace, key),
+      );
       return Number(result.changes) > 0;
-    } finally {
-      stmt.finalize();
-    }
+    });
   }
 
-  async list<T = unknown>(options: StoreListOptions = {}): Promise<StoreEntry<T>[]> {
-    await this.#deleteExpired();
-    const prefix = options.prefix ?? '';
-    const stmt = this.#db.prepare(
-      `SELECT key, value FROM fino_store_entries
-       WHERE namespace = ? AND substr(key, 1, length(?)) = ? ORDER BY key ASC`,
-    );
-    try {
-      const rows = await stmt.all(this.#namespace, prefix, prefix);
+  list<T = unknown>(options: StoreListOptions = {}): Promise<StoreEntry<T>[]> {
+    return this.#run(async () => {
+      await this.#deleteExpired();
+      const prefix = options.prefix ?? '';
+      const rows = await this.#statement(
+        `SELECT key, value FROM fino_store_entries
+         WHERE namespace = ? AND substr(key, 1, length(CAST(? AS TEXT))) = CAST(? AS TEXT)
+         ORDER BY key ${this.#shared.dialect.binaryOrder} ASC`,
+        (stmt) => stmt.all(this.#namespace, prefix, prefix),
+      );
       return rows.map((row) => ({
         key: row.key as string,
-        value: this.#codec.decode(row.value as Uint8Array) as T,
+        value: this.#shared.codec.decode(row.value as Uint8Array) as T,
       }));
-    } finally {
-      stmt.finalize();
-    }
+    });
   }
 
-  namespace(name: string): SqliteStore {
-    return new SqliteStoreImpl(
-      this.#db,
-      childNamespace(this.#namespace, name),
-      false,
-      this.#codec,
-      this.#clock,
+  namespace(name: string): DatabaseStore {
+    return new DatabaseStoreImpl(
+      this.#shared,
+      childNamespace(this.#namespace, name, this.#shared.dialect.namespaceSeparator),
     );
   }
 
   async #getEntry<T>(key: string): Promise<VersionedStoreEntry<T> | null> {
     await this.#deleteExpired(key);
-    const stmt = this.#db.prepare(
+    const row = await this.#statement(
       `SELECT value, version FROM fino_store_entries WHERE namespace = ? AND key = ?`,
+      (stmt) => stmt.get(this.#namespace, key),
     );
-    try {
-      const row = await stmt.get(this.#namespace, key);
-      return row
-        ? {
-            key,
-            value: this.#codec.decode(row.value as Uint8Array) as T,
-            version: row.version as string,
-          }
-        : null;
-    } finally {
-      stmt.finalize();
-    }
+    return row
+      ? {
+          key,
+          value: this.#shared.codec.decode(row.value as Uint8Array) as T,
+          version: row.version as string,
+        }
+      : null;
+  }
+
+  /**
+   * Run `fn` atomically. Inside a transaction the caller already opened on
+   * this connection, `fn` runs in a savepoint so it commits or rolls back with
+   * the caller's transaction instead of ending it early. Otherwise it runs in
+   * its own write transaction, retrying a busy SQLite lock and a PostgreSQL
+   * deadlock or serialization failure for up to 5 s.
+   */
+  async #transaction(fn: () => Promise<void>): Promise<void> {
+    const { db, dialect } = this.#shared;
+    // Within the exclusive section an open transaction is the caller's own.
+    if (db.inTransaction === true) return db.transaction(fn);
+    const deadline = Date.now() + STORE_BUSY_TIMEOUT_MS;
+    await retry(
+      async () => {
+        await db.exec(dialect.begin);
+        try {
+          await fn();
+          await db.exec('COMMIT');
+        } catch (error) {
+          try {
+            await db.exec('ROLLBACK');
+          } catch {}
+          throw error;
+        }
+      },
+      {
+        name: 'fino:store',
+        maxAttempts: Infinity,
+        baseDelayMs: STORE_TRANSACTION_RETRY_MS,
+        factor: 1,
+        jitter: 'none',
+        retryOn: (error) => (isBusy(error) || dialect.retryable(error)) && Date.now() < deadline,
+      },
+    );
   }
 
   async #commit(mutation: StoreCommit): Promise<StoreCommitResult | null> {
     validateMutation(mutation, true);
+    const { db, codec, clock } = this.#shared;
     const writes = (mutation.writes ?? []).map((write) => ({
       ...write,
-      encoded: this.#codec.encode(write.value),
+      encoded: codec.encode(write.value),
       version: uuidv4().toString(),
-      expiresAt: write.ttlMs === undefined ? null : this.#clock.now() + normalizedTtl(write.ttlMs),
+      expiresAt: write.ttlMs === undefined ? null : clock.now() + normalizedTtl(write.ttlMs),
     }));
-    try {
-      const applyMutation = async () => {
-        const expired = this.#db.prepare(
-          `DELETE FROM fino_store_entries
-           WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
-        );
-        const claimMissing = this.#db.prepare(
-          `INSERT OR IGNORE INTO fino_store_entries(namespace, key, value, version, expires_at)
-           VALUES(?, ?, ?, ?, NULL)`,
-        );
-        const claimVersion = this.#db.prepare(
-          `UPDATE fino_store_entries SET version = version
-           WHERE namespace = ? AND key = ? AND version = ?`,
-        );
-        const remove = this.#db.prepare(
-          `DELETE FROM fino_store_entries WHERE namespace = ? AND key = ?`,
-        );
-        const put = this.#db.prepare(
-          `INSERT INTO fino_store_entries(namespace, key, value, version, expires_at)
-           VALUES(?, ?, ?, ?, ?)
-           ON CONFLICT(namespace, key) DO UPDATE SET
-             value = excluded.value,
-             version = excluded.version,
-             expires_at = excluded.expires_at`,
-        );
-        const sweep = this.#db.prepare(
-          `DELETE FROM fino_store_entries WHERE rowid IN (
-             SELECT rowid FROM fino_store_entries
-             WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?
-             LIMIT ${SQLITE_SWEEP_PER_WRITE})`,
-        );
-        const claimedMissing = new Set<string>();
-        try {
-          const placeholder = new Uint8Array([0]);
-          for (const check of [...(mutation.checks ?? [])].sort((a, b) =>
-            a.key.localeCompare(b.key),
-          )) {
-            await expired.run(this.#namespace, check.key, this.#clock.now());
-            const result =
-              check.ifVersion === null
-                ? await claimMissing.run(
-                    this.#namespace,
-                    check.key,
-                    placeholder,
-                    uuidv4().toString(),
-                  )
-                : await claimVersion.run(this.#namespace, check.key, check.ifVersion);
-            if (Number(result.changes) !== 1) throw new StoreCommitConflict();
-            if (check.ifVersion === null) claimedMissing.add(check.key);
-          }
-          for (const key of mutation.deletes ?? []) await remove.run(this.#namespace, key);
-          for (const write of writes)
-            await put.run(
-              this.#namespace,
-              write.key,
-              write.encoded,
-              write.version,
-              write.expiresAt,
-            );
-          const mutated = new Set([
-            ...(mutation.deletes ?? []),
-            ...writes.map((write) => write.key),
-          ]);
-          for (const key of claimedMissing) {
-            if (!mutated.has(key)) await remove.run(this.#namespace, key);
-          }
-          // Reclaim a few expired rows per write so keys that are never read
-          // again (idle rate-limit keys) do not accumulate.
-          if (writes.length > 0) await sweep.run(this.#namespace, this.#clock.now());
-        } finally {
-          sweep.finalize();
-          expired.finalize();
-          claimMissing.finalize();
-          claimVersion.finalize();
-          remove.finalize();
-          put.finalize();
+    const applyMutation = async () => {
+      const expired = db.prepare(
+        `DELETE FROM fino_store_entries
+         WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
+      );
+      const claimMissing = db.prepare(
+        `INSERT INTO fino_store_entries(namespace, key, value, version, expires_at)
+         VALUES(?, ?, ?, ?, NULL)
+         ON CONFLICT(namespace, key) DO NOTHING`,
+      );
+      const claimVersion = db.prepare(
+        `UPDATE fino_store_entries SET version = version
+         WHERE namespace = ? AND key = ? AND version = ?`,
+      );
+      const remove = db.prepare(`DELETE FROM fino_store_entries WHERE namespace = ? AND key = ?`);
+      const put = db.prepare(
+        `INSERT INTO fino_store_entries(namespace, key, value, version, expires_at)
+         VALUES(?, ?, ?, ?, ?)
+         ON CONFLICT(namespace, key) DO UPDATE SET
+           value = excluded.value,
+           version = excluded.version,
+           expires_at = excluded.expires_at`,
+      );
+      // Keyed rather than rowid-based so the statement runs on both engines.
+      const sweep = db.prepare(
+        `DELETE FROM fino_store_entries WHERE namespace = ? AND key IN (
+           SELECT key FROM fino_store_entries
+           WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?
+           LIMIT ${STORE_SWEEP_PER_WRITE})`,
+      );
+      const claimedMissing = new Set<string>();
+      try {
+        const placeholder = new Uint8Array([0]);
+        // Claim keys in one global order so concurrent commits cannot deadlock.
+        for (const check of [...(mutation.checks ?? [])].sort((a, b) =>
+          a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
+        )) {
+          await expired.run(this.#namespace, check.key, clock.now());
+          const result =
+            check.ifVersion === null
+              ? await claimMissing.run(this.#namespace, check.key, placeholder, uuidv4().toString())
+              : await claimVersion.run(this.#namespace, check.key, check.ifVersion);
+          if (Number(result.changes) !== 1) throw new StoreCommitConflict();
+          if (check.ifVersion === null) claimedMissing.add(check.key);
         }
-      };
-      await this.#db._transaction('immediate', applyMutation, {
-        busyTimeoutMs: SQLITE_STORE_BUSY_TIMEOUT_MS,
-      });
+        // Deletes and writes also run in key order, so two commits touching
+        // the same rows take their row locks in the same sequence.
+        const changes = [
+          ...(mutation.deletes ?? []).map((key) => ({ key, write: undefined })),
+          ...writes.map((write) => ({ key: write.key, write })),
+        ].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        for (const { key, write } of changes) {
+          if (write)
+            await put.run(this.#namespace, key, write.encoded, write.version, write.expiresAt);
+          else await remove.run(this.#namespace, key);
+        }
+        const mutated = new Set([...(mutation.deletes ?? []), ...writes.map((write) => write.key)]);
+        for (const key of claimedMissing) {
+          if (!mutated.has(key)) await remove.run(this.#namespace, key);
+        }
+        // Reclaim a few expired rows per write so keys that are never read
+        // again (idle rate-limit keys) do not accumulate.
+        if (writes.length > 0) await sweep.run(this.#namespace, this.#namespace, clock.now());
+      } finally {
+        sweep.finalize();
+        expired.finalize();
+        claimMissing.finalize();
+        claimVersion.finalize();
+        remove.finalize();
+        put.finalize();
+      }
+    };
+    try {
+      await this.#transaction(applyMutation);
     } catch (error) {
       if (error instanceof StoreCommitConflict) return null;
       throw error;
@@ -698,7 +814,7 @@ class SqliteStoreImpl implements SqliteStore {
   }
 
   async close(): Promise<void> {
-    if (this.#ownsDb) await this.#db.close();
+    if (this.#shared.ownsDb) await this.#shared.db.close();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -706,7 +822,78 @@ class SqliteStoreImpl implements SqliteStore {
   }
 }
 
+/**
+ * Open a store over an existing `fino:database` connection (SQLite or
+ * PostgreSQL).
+ *
+ * Entries live in a `fino_store_entries` table, created if missing, with the
+ * same layout on both engines (`BLOB`/`BYTEA` values, provider-owned codec).
+ * The store supports `atomic` and `expiration`: commits run in a write
+ * transaction (`BEGIN IMMEDIATE` on SQLite) and touch rows in key order, so
+ * concurrent commits from other connections or processes either serialize or
+ * report a conflict; a PostgreSQL deadlock or serialization failure is
+ * retried for up to 5 s. Each store operation holds the connection's
+ * `exclusive()` section, so statements and transactions from other tasks on
+ * `db` never interleave with a commit. A commit made from inside the caller's
+ * own `db.transaction()` runs in a savepoint and becomes part of that
+ * transaction: it is kept or rolled back with it. The caller keeps ownership of `db`: `close()` leaves it open.
+ *
+ * Nested namespaces are joined with NUL on SQLite and U+001F on PostgreSQL
+ * (whose TEXT cannot hold NUL); names containing either are rejected.
+ *
+ * ```ts no_run
+ * import { Database } from 'fino:database';
+ * import { databaseStore } from 'fino:store';
+ *
+ * await using db = await Database.open(process.env.DATABASE_URL ?? ':memory:');
+ * const store = await databaseStore(db, { namespace: 'sessions' });
+ * await store.expiration.set('abc', { user: 'ada' }, 60_000);
+ * ```
+ */
+export async function databaseStore(
+  db: DatabaseConnection,
+  options: DatabaseStoreOptions = {},
+): Promise<DatabaseStore> {
+  return DatabaseStoreImpl.open(db, options, false);
+}
+
+/**
+ * Open a PostgreSQL-backed store that owns its connection.
+ *
+ * Equivalent to `databaseStore()` over `Database.open(url)`, except that
+ * `close()` also closes the connection.
+ *
+ * ```ts no_run
+ * import { postgresStore } from 'fino:store';
+ *
+ * await using store = await postgresStore({ url: 'postgres://app@localhost/app' });
+ * await store.namespace('jobs').set('nightly', { lastRun: Date.now() });
+ * ```
+ */
+export async function postgresStore(options: PostgresStoreOptions): Promise<DatabaseStore> {
+  const url = String(options.url);
+  if (!/^postgres(?:ql)?:\/\//i.test(url))
+    throw new TypeError('postgresStore url must start with postgres:// or postgresql://');
+  const db = await Database.open(url);
+  try {
+    return await DatabaseStoreImpl.open(db, options, true);
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
+}
+
 /** Open a SQLite store with provider-owned binary serialization and TTL. */
-export function sqliteStore(options: SqliteStoreOptions): Promise<SqliteStore> {
-  return SqliteStoreImpl.open(options);
+export async function sqliteStore(options: SqliteStoreOptions): Promise<SqliteStore> {
+  // Reads wait for another connection's lock too, not only transactions.
+  const db = await Database.open(options.path, {
+    ...(options.fs ? { fs: options.fs } : {}),
+    busyTimeoutMs: STORE_BUSY_TIMEOUT_MS,
+  });
+  try {
+    return await DatabaseStoreImpl.open(db, options, true);
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
 }

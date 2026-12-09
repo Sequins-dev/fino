@@ -38,6 +38,7 @@
  * ```
  */
 import type {
+  EmbedOptions,
   GenerateRequest,
   GenerateResult,
   StreamEvent,
@@ -554,8 +555,9 @@ class OpenAIModel implements Model {
     }
     return normalizeOpenAIResponse((await res.json()) as Record<string, unknown>);
   }
-  async embed(texts: string[]): Promise<Float32Array[]> {
+  async embed(texts: string[], options: EmbedOptions = {}): Promise<Float32Array[]> {
     const res = (await this.#client.request(`${this.#baseUrl}/embeddings`, {
+      signal: options.signal ?? null,
       method: 'POST',
       headers: this.#authHeaders(),
       body: JSON.stringify({

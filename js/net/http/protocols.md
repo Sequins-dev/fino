@@ -136,7 +136,7 @@ serve({
 
 ### Client HTTP/3
 
-A default `HttpClient` (no `protocols`) does not follow `Alt-Svc` to HTTP/3. To speak HTTP/3, use `protocols: ['h3']` or create an explicit H3 session:
+A default `HttpClient` (no `protocols`) does not follow `Alt-Svc` to HTTP/3 unless it is created with `altSvc: true`. To always speak HTTP/3, use `protocols: ['h3']` or create an explicit H3 session. Every transport gets the same request and response processing: redirects, decompression, body `Content-Type`, and integrity.
 
 ```ts
 import { HttpClient } from 'fino:net/http/client';

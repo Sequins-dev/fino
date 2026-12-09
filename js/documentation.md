@@ -105,7 +105,7 @@ architecture; the deep dives cover
   test framework, mocks, and benchmark harness.
 - [Data](./data.md) — Apache Arrow and Parquet tooling.
 - [Machine Learning](./ml.md) — shared metrics for classification, ranking,
-  regression, calibration, and similarity.
+  regression, calibration, and similarity, plus exact vector search.
 - [Tensors](./tensor.md) — lazily composed n-dimensional arrays realized as
   graphs: creation, dtypes, broadcasting, views, and memory.
 - [Neural-network layers](./tensor/nn.md) — modules, parameters, losses, and

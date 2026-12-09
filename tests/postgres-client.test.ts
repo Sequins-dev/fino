@@ -3,6 +3,7 @@ import { Socket } from 'fino:net/socket';
 import { PostgresDatabase, PostgresError, PostgresPool } from 'fino:database/postgres';
 import { env } from 'fino:process';
 import { Database } from 'fino:database';
+import { queryTable } from 'fino:data/sql';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 function i16(value: number): Uint8Array {
@@ -163,6 +164,10 @@ async function withFakePostgres(
     errorThenCloseQuery?: RegExp;
     // Closes the socket without replying.
     closeQuery?: RegExp;
+    // Sends a FATAL error but keeps the socket open until the client leaves.
+    fatalOpenQuery?: RegExp;
+    // Answers COMMIT with the ROLLBACK tag, as for an aborted transaction.
+    rollbackOnCommit?: boolean;
     // Number of client connections to serve in turn (default 1).
     connections?: number;
   } = {},
@@ -187,6 +192,7 @@ async function withFakePostgres(
       backend('S', concat([cstring('server_version'), cstring('18.0')])),
       backend('Z', enc.encode('I')),
     );
+    let status = 'I';
     while (true) {
       const tags: string[] = [];
       let simpleQuery = '';
@@ -217,6 +223,14 @@ async function withFakePostgres(
         break;
       }
       if (response.closeQuery?.test(text)) break;
+      if (response.fatalOpenQuery?.test(text)) {
+        await writeBackend(writer, errorResponse('57P01', 'shutting down', 'FATAL'));
+        // A FATAL session never becomes ready; wait for the client to go.
+        try {
+          await readClientMessage(reader);
+        } catch {}
+        break;
+      }
       const failing = response.failQuery?.test(text);
       if (failing) {
         // A real server reports the error, skips to Sync, then is ready again.
@@ -229,6 +243,8 @@ async function withFakePostgres(
       }
       if (tags.includes('Q')) {
         response.simpleQueries?.push(simpleQuery);
+        if (/^BEGIN\b/i.test(simpleQuery)) status = 'T';
+        else if (/^(COMMIT|ROLLBACK)\b/i.test(simpleQuery)) status = 'I';
         if (/COPY\b/i.test(simpleQuery) && /FROM\s+STDIN/i.test(simpleQuery)) {
           await writeBackend(writer, backend('G', new Uint8Array([0, 0, 0])));
           while (true) {
@@ -245,11 +261,11 @@ async function withFakePostgres(
             backend('c'),
           );
         }
-        await writeBackend(
-          writer,
-          backend('C', cstring(response.command ?? 'SELECT 1')),
-          backend('Z', enc.encode('I')),
-        );
+        const tag =
+          response.rollbackOnCommit && /^COMMIT\b/i.test(simpleQuery)
+            ? 'ROLLBACK'
+            : (response.command ?? 'SELECT 1');
+        await writeBackend(writer, backend('C', cstring(tag)), backend('Z', enc.encode(status)));
         continue;
       }
       await writeBackend(
@@ -291,6 +307,16 @@ async function withFakePostgres(
   if (handlerError) throw handlerError;
 }
 describe('fino:database/postgres client', () => {
+  it('reports inTransaction from the ReadyForQuery status', async (t) => {
+    await withFakePostgres(t, async (url) => {
+      await using db = await PostgresDatabase.open(url);
+      t.equal(db.inTransaction, false, 'idle after startup');
+      await db.transaction(async () => {
+        t.equal(db.inTransaction, true, 'inside BEGIN');
+      });
+      t.equal(db.inTransaction, false, 'idle after COMMIT');
+    });
+  });
   it('stays in sync after a server error on the extended and simple protocols', async (t) => {
     await withFakePostgres(
       t,
@@ -402,6 +428,65 @@ describe('fino:database/postgres client', () => {
       );
     }
   });
+  it('describes result columns with Parse/Describe/Sync and no Bind or Execute', async (t) => {
+    const parseQueries: string[] = [];
+    const bindValues: string[][] = [];
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await Database.open(url);
+        const columns = await db.prepare('SELECT now() AS value').columns();
+        t.deepEqual(columns, [
+          { name: 'value', declaredType: null, typeOid: 1184, typeModifier: -1 },
+        ]);
+      },
+      { typeOid: 1184, parseQueries, bindValues },
+    );
+    t.deepEqual(parseQueries, ['SELECT now() AS value']);
+    t.deepEqual(bindValues, [], 'describing binds nothing');
+  });
+  it('builds typed Arrow columns from RowDescription type OIDs', async (t) => {
+    const cases: [number, string, string, unknown][] = [
+      [20, '9007199254740993', 'int', 9007199254740993n],
+      [16, 't', 'bool', true],
+      [701, '1.5', 'float', 1.5],
+      [1082, '2026-01-02', 'date', 20_455],
+      [1083, '01:02:03.5', 'time', 3_723_500_000n],
+      [1184, '2026-01-02 03:04:05.25+01', 'timestamp', 1_767_319_445_250_000n],
+      [1114, '2026-01-02 03:04:05', 'timestamp', 1_767_323_045_000_000n],
+      [1700, '12.50', 'utf8', '12.50'],
+      [1007, '{1,2}', 'utf8', '{1,2}'],
+      [
+        2950,
+        '00000000-0000-0000-0000-000000000000',
+        'utf8',
+        '00000000-0000-0000-0000-000000000000',
+      ],
+    ];
+    for (const [typeOid, value, kind, expected] of cases) {
+      await withFakePostgres(
+        t,
+        async (url) => {
+          await using db = await Database.open(url);
+          const table = await queryTable(db, 'SELECT value FROM t');
+          t.equal(table.schema.fields[0]!.type.kind, kind, `oid ${typeOid}`);
+          t.deepEqual(table.getChild('value')!.toArray(), [expected], `oid ${typeOid} value`);
+        },
+        { value, typeOid },
+      );
+    }
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await Database.open(url);
+        await t.rejects(
+          () => queryTable(db, 'SELECT value FROM t'),
+          /column "value" row 0: "infinity" is PostgreSQL infinity, which has no Arrow date value/,
+        );
+      },
+      { value: 'infinity', typeOid: 1082 },
+    );
+  });
   it('a concurrent close does not resolve before the in-flight close finishes', async (t) => {
     await withFakePostgres(t, async (url) => {
       const db = await PostgresDatabase.open(url);
@@ -463,6 +548,60 @@ describe('fino:database/postgres client', () => {
         t.ok(db.lost, 'the connection is marked lost');
       },
       { closeQuery: /SELECT 1/ },
+    );
+  });
+  it('throws FATAL at once even while the server keeps the socket open', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        const db = await PostgresDatabase.open(url);
+        const err = await db.exec('SELECT fatal').catch((e: unknown) => e);
+        t.equal(
+          (err as PostgresError).code,
+          '57P01',
+          'no wait for a ReadyForQuery that never comes',
+        );
+        t.equal(db.lost, err);
+        await db.close();
+      },
+      { fatalOpenQuery: /fatal/ },
+    );
+  });
+  it('surfaces FATAL and end-of-stream during COPY FROM STDIN and marks the session lost', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        const err = await db.copyFrom('COPY t FROM STDIN', ['1\n']).catch((e: unknown) => e);
+        t.ok(err instanceof PostgresError, 'the FATAL keeps its type');
+        t.equal((err as PostgresError).code, '57P01');
+        t.equal(db.lost, err, 'the session is lost');
+      },
+      { fatalQuery: /COPY/ },
+    );
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        await t.rejects(
+          () => db.copyFrom('COPY t FROM STDIN', ['1\n']),
+          /server closed the connection/,
+        );
+        t.ok(db.lost, 'end-of-stream marks the session lost');
+      },
+      { closeQuery: /COPY/ },
+    );
+  });
+  it('rejects transaction() when the server turns COMMIT into ROLLBACK', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        const err = await db.transaction(async () => 'done').catch((e: unknown) => e);
+        t.ok(err instanceof PostgresError, 'a rolled-back commit is an error');
+        t.equal((err as PostgresError).code, '25P02');
+      },
+      { rollbackOnCommit: true },
     );
   });
   it('discards lost pooled connections instead of reusing them', async (t) => {
@@ -595,5 +734,32 @@ describe('fino:database/postgres live server', { skip: !env.FINO_TEST_POSTGRES_U
     t.deepEqual(await db.prepare('SELECT 5 AS five').all(), [{ five: 5 }], 'after CopyFail');
     await t.rejects(() => db.copyTo('COPY missing_table TO STDOUT'), /missing_table/);
     t.deepEqual(await db.prepare('SELECT 6 AS six').all(), [{ six: 6 }], 'after copy error');
+  });
+  it('reports a transaction whose COMMIT rolled back, with the failure as cause', async (t) => {
+    await using db = await PostgresDatabase.open(env.FINO_TEST_POSTGRES_URL!);
+    await db.exec('CREATE TEMP TABLE aborted_commit (v int)');
+    const err = await db
+      .transaction(async () => {
+        await db.exec('INSERT INTO aborted_commit VALUES (1)');
+        try {
+          await db.exec('SELECT * FROM no_such_table');
+        } catch {}
+      })
+      .catch((e: unknown) => e);
+    t.ok(err instanceof PostgresError, 'the transaction rejects');
+    t.equal((err as PostgresError).code, '25P02');
+    t.match(
+      String(((err as Error).cause as Error)?.message),
+      /no_such_table/,
+      'cause is the failure',
+    );
+    t.deepEqual(await db.prepare('SELECT count(*)::int AS n FROM aborted_commit').all(), [
+      { n: 0 },
+    ]);
+    t.equal(db.inTransaction, false);
+    await db.transaction(() => db.exec('INSERT INTO aborted_commit VALUES (2)'));
+    t.deepEqual(await db.prepare('SELECT count(*)::int AS n FROM aborted_commit').all(), [
+      { n: 1 },
+    ]);
   });
 });

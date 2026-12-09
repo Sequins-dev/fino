@@ -15,8 +15,9 @@
  * tests can supply a deterministic stub; production callers rely on the
  * default `fino:net/dns` lookup.
  *
- * Both the public direct H3 helper (`fino:net/http/h3`) and the pooled
- * `HttpClient` call this to build their QUIC connect target. It is not part of
+ * The public direct H3 helper (`fino:net/http/h3`) calls this to build its
+ * QUIC connect target; pooled fetch()/HttpClient connections resolve the
+ * Alt-Svc alternative and keep the origin host as SNI. It is not part of
  * the application-facing HTTP API.
  *
  * ```ts no_run

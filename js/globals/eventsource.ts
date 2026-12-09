@@ -87,13 +87,12 @@ import type { SseEvent } from '../net/http/eventstream.ts';
 import { EventSourceReader } from '../net/http/eventstream.ts';
 import { Socket } from '../net/socket.ts';
 import { TlsSocket } from '../net/tls.ts';
-import { lookup } from '../net/dns.ts';
+import { dial } from 'internal:net/connect';
 import * as loop from '../internal/runtime/loop.ts';
 import { EventTarget, Event } from './eventtarget.ts';
 import { MessageEvent } from './messaging.ts';
 import { URL } from './url.ts';
 import { DOMException } from './encoding.ts';
-import type { Address, IPv4Address, IPv6Address } from '../net/socket.ts';
 /**
  * Options for the EventSource client connection.
  *
@@ -542,33 +541,18 @@ export class EventSource extends EventTarget {
           const port = parsed.port ? parseInt(parsed.port, 10) : isHttps ? 443 : 80;
           const path = parsed.pathname + parsed.search || '/';
           origin = parsed.origin;
-          // ---- DNS lookup -----------------------------------------------------
-          const { address, family } = await lookup(hostname, {
+          // ---- DNS, Happy Eyeballs TCP, and TLS -------------------------------
+          sock = await dial({
+            hostname,
+            port,
+            tls: isHttps
+              ? {
+                  ca: this.#tlsOptions?.ca,
+                  rejectUnauthorized: this.#tlsOptions?.rejectUnauthorized,
+                }
+              : null,
             signal: this.#connectAbort.signal,
           });
-          if (this.#readyState === CLOSED) return;
-          const addr: IPv4Address | IPv6Address =
-            family === 6
-              ? {
-                  family: 'ipv6',
-                  ip: address,
-                  port,
-                }
-              : {
-                  family: 'ipv4',
-                  ip: address,
-                  port,
-                };
-          // ---- TCP / TLS connect ----------------------------------------------
-          if (isHttps) {
-            sock = await TlsSocket.connect(addr, {
-              hostname,
-              ca: this.#tlsOptions?.ca,
-              rejectUnauthorized: this.#tlsOptions?.rejectUnauthorized,
-            });
-          } else {
-            sock = await Socket.connect(addr);
-          }
           if (this.#readyState === CLOSED) {
             _closeSocket(sock);
             return;

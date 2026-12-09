@@ -136,7 +136,9 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:model/hub` | not yet benchmarked |
 | `fino:data/parquet` | `benchmarks/data/parquet.bench.ts` |
 | `fino:data/schema` | `benchmarks/data/schema.bench.ts` |
+| `fino:data/sql` | `benchmarks/data/sql.bench.ts` |
 | `fino:ml/metrics` | `benchmarks/ml/metrics.bench.ts` |
+| `fino:ml/vector` | `benchmarks/ml/vector.bench.ts` |
 | `fino:format/csv` | `benchmarks/format/csv.bench.ts` |
 | `fino:format/flatbuffers` | `benchmarks/format/flatbuffers.bench.ts` |
 | `fino:format/protobuf` | `benchmarks/format/protobuf.bench.ts` |
@@ -153,7 +155,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:test/mock` | `benchmarks/test/mock.bench.ts` |
 | `fino:test/sim` | not yet benchmarked |
 | `fino:compress` | `benchmarks/compress.bench.ts` |
-| `fino:store` | not yet benchmarked |
+| `fino:store` | `benchmarks/store.bench.ts` |
 | `fino:cache` | not yet benchmarked |
 | `fino:email` | not yet benchmarked |
 | `fino:signals` | not yet benchmarked |

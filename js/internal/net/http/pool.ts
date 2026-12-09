@@ -68,6 +68,7 @@ import {
   NGHTTP2_FRAME_TYPE_HEADERS,
 } from './h2/bindings.ts';
 import { Channel, type BufferedBytesReader, type BytesWriter } from '../../stream.ts';
+import { ConnectionPool } from './connection-pool.ts';
 /**
  * Default idle timeout in milliseconds (60s) before an idle entry self-evicts.
  *
@@ -148,6 +149,30 @@ interface StreamDeferred {
  *
  * @internal
  */
+/** Connection-specific fields HTTP/2 and HTTP/3 forbid (RFC 9113 §8.2.2, RFC 9114 §4.2). */
+const CONNECTION_SPECIFIC = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'upgrade',
+]);
+/**
+ * A request's regular header fields for HTTP/2 or HTTP/3 `HEADERS`, without
+ * pseudo-headers and without connection-specific fields (`Host` becomes
+ * `:authority`). Trusted transport headers appended to the request are
+ * included.
+ *
+ * @internal
+ */
+export function multiplexedHeaderFields(req: Request): Array<[string, string]> {
+  const fields: Array<[string, string]> = [];
+  for (const [name, value] of req.headers.entries()) {
+    if (!CONNECTION_SPECIFIC.has(name) && !name.startsWith(':')) fields.push([name, value]);
+  }
+  return fields;
+}
+
 export class H2PoolEntry {
   /** Stable identity assigned when this physical HTTP/2 connection is created. */
   readonly id = `h2-connection-${++h2ConnectionSeq}`;
@@ -285,6 +310,10 @@ export class H2PoolEntry {
   get goingAway(): boolean {
     return this.#goingAway;
   }
+  /** Whether the session has closed; a closed entry carries no streams. */
+  get closed(): boolean {
+    return this.#closed;
+  }
   /**
    * Number of active stream deferreds tracked by this entry.
    *
@@ -369,17 +398,7 @@ export class H2PoolEntry {
       [':scheme', url.protocol.replace(':', '')],
       [':authority', url.host],
     ];
-    for (const [k, v] of req.headers.entries()) {
-      if (
-        k === 'host' ||
-        k === 'connection' ||
-        k === 'keep-alive' ||
-        k === 'transfer-encoding' ||
-        k === 'upgrade'
-      )
-        continue;
-      requestHeaders.push([k, v]);
-    }
+    requestHeaders.push(...multiplexedHeaderFields(req));
     const requestBody = req.body;
     const hasTrailers = req._hasOutTrailers();
     const hasBody = requestBody !== null || hasTrailers;
@@ -485,6 +504,7 @@ export class H2PoolEntry {
       this.#resetIdleTimer();
       this.#session.submitRstStream(stream.streamId, H2_CANCEL);
       await this.drainWrite().catch(() => {});
+      this.#closeIfDrained();
     }
   }
   // -------------------------------------------------------------------------
@@ -660,6 +680,7 @@ export class H2PoolEntry {
     }
     this.#streams.delete(streamId);
     this.#resetIdleTimer();
+    this.#closeIfDrained();
   }
   /**
    * Apply peer GOAWAY state to this entry.
@@ -689,7 +710,7 @@ export class H2PoolEntry {
         this.#streams.delete(activeStreamId);
       }
     }
-    if (this.#streams.size === 0) void this.close();
+    this.#closeIfDrained();
   }
   /**
    * Apply transport failure teardown to this entry.
@@ -815,7 +836,15 @@ export class H2PoolEntry {
     s.trailerResolve(s.trailerHeaders);
     this.#streams.delete(s.streamId);
     this.#resetIdleTimer();
-    if (this.#goingAway && this.#streams.size === 0) void this.close();
+    this.#closeIfDrained();
+  }
+  /**
+   * Close a going-away entry once its last stream is gone. A going-away entry
+   * has no idle timer and has left the pool map, so every path that removes
+   * a stream must call this or the session stays open forever.
+   */
+  #closeIfDrained(): void {
+    if (this.#goingAway && !this.#closed && this.#streams.size === 0) void this.close();
   }
   /** Fault a stream without disturbing other multiplexed requests. */
   #failStream(s: StreamDeferred, err: unknown): void {
@@ -850,7 +879,7 @@ export class H2PoolEntry {
       await this.drainWrite();
     } finally {
       this.#resetIdleTimer();
-      if (this.#goingAway && this.#streams.size === 0) void this.close();
+      this.#closeIfDrained();
     }
   }
   /**
@@ -946,146 +975,27 @@ export class H2PoolEntry {
 // H2ConnectionPool - per-realm singleton
 // ---------------------------------------------------------------------------
 /**
- * Map of HTTP/2 pool entries keyed by origin string.
+ * Per-realm HTTP/2 session pool: a `ConnectionPool` whose entries count as
+ * dead once closed (transport error, idle close, or a drained GOAWAY). An
+ * entry that received GOAWAY but still carries streams is retired, not
+ * closed: it takes no new requests and closes itself once its streams end.
  *
- * Origins are expected to be normalized `scheme://host:port` strings. The pool
- * evicts entries that are marked going away and closes all entries when asked.
- *
- * ```ts
- * import { H2ConnectionPool } from 'internal:net/http/pool';
- * const pool = new H2ConnectionPool();
- * pool.has('https://example.test:443');
- * ```
+ * `evict(key)` closes whatever the key holds; `evictPrefix()` closes every
+ * entry whose key starts with the prefix (one HttpClient slot family).
  *
  * @internal
  */
-export class H2ConnectionPool {
-  /**
-   * Live pool entries keyed by normalized `scheme://host:port` origin.
-   *
-   * @internal
-   */
-  #entries = new Map<string, H2PoolEntry>();
-  /**
-   * Return whether a live entry exists for an origin.
-   *
-   * Entries marked going away are treated as absent. The method does not create
-   * new connections.
-   *
-   * ```ts
-   * import { H2ConnectionPool } from 'internal:net/http/pool';
-   * const pool = new H2ConnectionPool();
-   * pool.has('https://example.test:443');
-   * ```
-   */
-  has(origin: string): boolean {
-    const e = this.#entries.get(origin);
-    return e !== undefined && !e.goingAway;
-  }
-  /** Return whether a live entry uses `prefix` directly or as a client slot. @internal */
-  hasPrefix(prefix: string): boolean {
-    for (const [key, entry] of this.#entries) {
-      if ((key === prefix || key.startsWith(`${prefix}#`)) && !entry.goingAway) return true;
-    }
-    return false;
-  }
-  /**
-   * Retrieve an existing live entry for an origin.
-   *
-   * Returns `undefined` when no entry exists or when the existing entry is going
-   * away. Going-away entries are evicted as a side effect.
-   *
-   * ```ts
-   * import { H2ConnectionPool } from 'internal:net/http/pool';
-   * const pool = new H2ConnectionPool();
-   * pool.get('https://example.test:443');
-   * ```
-   */
-  get(origin: string): H2PoolEntry | undefined {
-    const e = this.#entries.get(origin);
-    if (e && !e.goingAway) return e;
-    if (e) this.#entries.delete(origin);
-    return undefined;
-  }
-  /**
-   * Register a pre-built pool entry for an origin.
-   *
-   * Existing entries for the same origin are replaced without being closed, so
-   * callers should evict first when replacing a live connection.
-   *
-   * ```ts no_run
-   * import { H2ConnectionPool, createPoolEntry } from 'internal:net/http/pool';
-   * const pool = new H2ConnectionPool();
-   * pool.add('https://example.test:443', createPoolEntry(reader, writer));
-   * ```
-   */
-  add(origin: string, entry: H2PoolEntry): void {
-    this.#entries.set(origin, entry);
-  }
-  /**
-   * Forget `entry` without closing it, if it is still the one pooled for
-   * `origin`. For a caller that already owns and closes the connection, so a
-   * second, later close cannot reach a descriptor number since reused.
-   *
-   * ```ts
-   * import { H2ConnectionPool } from 'internal:net/http/pool';
-   * const pool = new H2ConnectionPool();
-   * // after pool.add(origin, entry) and a failed first send:
-   * // pool.remove(origin, entry);
-   * ```
-   */
-  remove(origin: string, entry: H2PoolEntry): void {
-    if (this.#entries.get(origin) === entry) this.#entries.delete(origin);
-  }
-  /**
-   * Remove and close a single origin entry.
-   *
-   * Unknown origins are ignored. The entry close path is asynchronous
-   * internally but the map removal happens synchronously.
-   *
-   * ```ts
-   * import { H2ConnectionPool } from 'internal:net/http/pool';
-   * const pool = new H2ConnectionPool();
-   * pool.evict('https://example.test:443');
-   * ```
-   */
-  evict(origin: string): Promise<void> {
-    const e = this.#entries.get(origin);
-    if (e) {
-      this.#entries.delete(origin);
-      return e.close();
-    }
-    return Promise.resolve();
-  }
-  /**
-   * Close and remove every pooled entry.
-   *
-   * The method iterates the current map only. Entries added after `closeAll()`
-   * starts are not part of that call.
-   *
-   * ```ts
-   * import { H2ConnectionPool } from 'internal:net/http/pool';
-   * const pool = new H2ConnectionPool();
-   * pool.closeAll();
-   * ```
-   */
-  async closeAll(): Promise<void> {
-    const closes: Promise<void>[] = [];
-    for (const [origin, e] of this.#entries) {
-      closes.push(e.close());
-      this.#entries.delete(origin);
-    }
-    await Promise.allSettled(closes);
+export class H2ConnectionPool extends ConnectionPool<H2PoolEntry> {
+  constructor() {
+    super({
+      isAlive: (entry) => !entry.closed,
+      isDraining: (entry) => entry.goingAway,
+      close: (entry) => entry.close(),
+    });
   }
   /** Close and remove entries whose internal pool key begins with `prefix`. @internal */
-  async evictPrefix(prefix: string): Promise<void> {
-    const closes: Promise<void>[] = [];
-    for (const [key, entry] of this.#entries) {
-      if (!key.startsWith(prefix)) continue;
-      this.#entries.delete(key);
-      closes.push(entry.close());
-    }
-    await Promise.allSettled(closes);
+  evictPrefix(prefix: string): Promise<void> {
+    return this.evictWhere((key) => key.startsWith(prefix));
   }
 }
 // ---------------------------------------------------------------------------

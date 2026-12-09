@@ -45,7 +45,7 @@
  * https://opentelemetry.io/docs/specs/semconv/gen-ai/
  */
 import { suite, test } from 'fino:test/test';
-import type { EmbeddingModel, Model } from 'fino:ai/model';
+import type { Embedder, Model } from 'fino:ai/model';
 import { compile } from 'fino:validate';
 import { agent } from 'fino:ai/agent';
 import {
@@ -931,7 +931,7 @@ export function llmJudge(model: Model, rubric: string): Scorer {
  * });
  * ```
  */
-export function semanticSimilarity(model: EmbeddingModel, min: number): Scorer {
+export function semanticSimilarity(model: Embedder, min: number): Scorer {
   const fn = async (output: unknown, c: EvalCase): Promise<ScoreResult> => {
     const outStr = typeof output === 'string' ? output : JSON.stringify(output);
     const expStr =
