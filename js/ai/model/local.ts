@@ -556,9 +556,10 @@ export interface LocalModelOptions extends ModelCreateOptions {
   model: LocalModelSource;
   /**
    * What runs the model. `'llama.cpp'` (the default) loads system
-   * `libllama`; `'fino'` runs llama, mistral, and qwen2 GGUF models on
-   * Fino's tensor engine, on the CPU, with no native library. Both give the
-   * same `LocalModel` API, sampling defaults, and stop handling; see
+   * `libllama`; `'fino'` runs llama, mistral, qwen2, qwen3, gemma, and
+   * phi3 GGUF models on Fino's tensor engine, on the CPU, with no native
+   * library. Both give the same `LocalModel` API, sampling defaults, and stop
+   * handling; see
    * `design/local-inference.md` for how they compare.
    */
   engine?: LocalEngine;

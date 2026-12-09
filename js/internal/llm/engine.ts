@@ -57,6 +57,27 @@ export function engineThreads(
   return Math.max(1, Math.min(AUTO_THREADS, poolWorkers - 1));
 }
 
+/**
+ * `topK` as the llama.cpp binding applies it, in the form the sampler takes
+ * (`0` keeps every token). That binding adds its top-k stage only for a
+ * positive value and passes it as an `i32`, which truncates toward zero, so
+ * `2.5` keeps 2 tokens and `0.5` keeps all. Zero, negative, NaN, and values
+ * too large for an `i32` (which keep at least the whole vocabulary) keep all.
+ */
+export function engineTopK(topK: number = DEFAULT_TOP_K): number {
+  if (!(topK > 0) || topK >= 2 ** 31) return 0;
+  return Math.trunc(topK);
+}
+
+/**
+ * `topP` as the llama.cpp binding applies it, in the form the sampler takes
+ * (`1` keeps every token). That binding adds its top-p stage only for a value
+ * strictly inside (0, 1); anything else, NaN included, disables it.
+ */
+export function engineTopP(topP: number = DEFAULT_TOP_P): number {
+  return topP > 0 && topP < 1 ? topP : 1;
+}
+
 /** Bindings that run GGUF models on the tensor engine. */
 export function finoEngineBindings(): LocalLlamaBindings {
   return {
@@ -104,8 +125,8 @@ export function finoEngineBindings(): LocalLlamaBindings {
         {
           maxTokens: options.maxTokens,
           temperature: options.temperature ?? DEFAULT_TEMPERATURE,
-          topK: options.topK ?? DEFAULT_TOP_K,
-          topP: options.topP ?? DEFAULT_TOP_P,
+          topK: engineTopK(options.topK),
+          topP: engineTopP(options.topP),
           // The llama.cpp binding's chain has no min-p stage.
           minP: 0,
           stop: options.stopSequences,

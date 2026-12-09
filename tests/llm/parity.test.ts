@@ -8,8 +8,9 @@
  * two tokens are that close they may each pick a different one, and a free
  * greedy run would diverge from there on; teacher-forcing checks every step.
  *
- * Set FINO_LOCAL_PARITY_MODEL to a llama, mistral, or qwen2 GGUF file and put
- * llama-simple on PATH (or name it with FINO_LLAMA_SIMPLE). Skipped otherwise.
+ * Set FINO_LOCAL_PARITY_MODEL to a llama, mistral, qwen2, qwen3, gemma, or phi3
+ * GGUF file and put llama-simple on PATH (or name it with FINO_LLAMA_SIMPLE).
+ * Skipped otherwise.
  */
 import { describe, it } from 'fino:test/test';
 import { openGguf } from 'fino:format/gguf';
