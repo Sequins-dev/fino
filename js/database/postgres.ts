@@ -462,6 +462,7 @@ export class PostgresDatabase {
    * startup and updated whenever the server reports a change mid-session.
    */
   readonly parameters = new Map<string, string>();
+  #transactionStatus = 'I';
   #reader!: BufferedBytesReader;
   #writer!: BufferedBytesWriter;
   #socket!: Socket | TlsSocket;
@@ -516,6 +517,22 @@ export class PostgresDatabase {
    * new notifications until its next query. Prefer `listen()` for a
    * channel-scoped async iterator.
    */
+  /**
+   * Whether the server reports an open transaction block on this connection
+   * (including a failed one awaiting `ROLLBACK`), from the status byte of the
+   * last `ReadyForQuery`.
+   *
+   * ```ts no_run
+   * import { PostgresDatabase } from 'fino:database/postgres';
+   *
+   * await using db = await PostgresDatabase.open('postgres://ada@localhost/app');
+   * await db.exec('BEGIN');
+   * console.log(db.inTransaction); // true
+   * ```
+   */
+  get inTransaction(): boolean {
+    return this.#transactionStatus !== 'I';
+  }
   get notifications(): ReadonlySignal<PostgresNotification | null> {
     return this.#notifications;
   }
@@ -749,7 +766,8 @@ export class PostgresDatabase {
     if (failure) throw failure;
   }
   #handleAsync(message: BackendMessage): void {
-    if (message.type === 'ParameterStatus') this.parameters.set(message.name, message.value);
+    if (message.type === 'ReadyForQuery') this.#transactionStatus = message.status;
+    else if (message.type === 'ParameterStatus') this.parameters.set(message.name, message.value);
     else if (message.type === 'NotificationResponse') this.#notifications.set(message);
     else if (message.type === 'NoticeResponse') {
       // Notices are intentionally non-fatal; callers can use server logs for now.

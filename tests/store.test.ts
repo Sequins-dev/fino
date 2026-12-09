@@ -296,12 +296,17 @@ describe('fino:store', () => {
  * dialect was generated; it does not prove a live server accepts it (see the
  * FINO_TEST_POSTGRES_URL test below).
  */
-async function postgresDialectConnection(): Promise<{
+async function postgresDialectConnection(
+  options: { failCommits?: number; failCode?: string } = {},
+): Promise<{
   db: DatabaseConnection;
   sql: string[];
+  runs: Array<{ sql: string; params: unknown[] }>;
 }> {
   const inner = await Database.open(':memory:');
   const sql: string[] = [];
+  const runs: Array<{ sql: string; params: unknown[] }> = [];
+  let failCommits = options.failCommits ?? 0;
   const translate = (text: string) => {
     sql.push(text);
     return text
@@ -311,13 +316,34 @@ async function postgresDialectConnection(): Promise<{
   };
   const db: DatabaseConnection = {
     driver: 'postgres',
-    exec: (query) => inner.exec(translate(String(query))),
-    prepare: (query) => inner.prepare(translate(String(query))),
+    exec: async (query) => {
+      if (String(query) === 'COMMIT' && failCommits > 0) {
+        failCommits--;
+        sql.push('COMMIT');
+        throw Object.assign(new Error('deadlock detected'), {
+          code: options.failCode ?? '40P01',
+        });
+      }
+      return inner.exec(translate(String(query)));
+    },
+    prepare: (query) => {
+      const text = String(query);
+      const stmt = inner.prepare(translate(text));
+      const run = stmt.run.bind(stmt);
+      stmt.run = (...params: any[]) => {
+        runs.push({ sql: text, params });
+        return run(...params);
+      };
+      return stmt;
+    },
     transaction: (fn) => inner.transaction(fn),
+    get inTransaction() {
+      return inner.inTransaction ?? false;
+    },
     close: () => inner.close(),
     [Symbol.asyncDispose]: () => inner.close(),
   };
-  return { db, sql };
+  return { db, sql, runs };
 }
 
 describe('database-backed stores', () => {
@@ -385,6 +411,101 @@ describe('database-backed stores', () => {
     }
   });
 
+  it('joins PostgreSQL namespaces without NUL, which TEXT columns reject', async (t) => {
+    const { db } = await postgresDialectConnection();
+    try {
+      const store = await databaseStore(db, { namespace: 'app' });
+      await store.namespace('jobs').set('nightly', 1);
+      const row = await db.prepare('SELECT namespace FROM fino_store_entries').get();
+      t.equal(row!.namespace, 'app\u001fjobs', 'nested namespace joined with U+001F');
+      t.notOk(String(row!.namespace).includes('\0'), 'no NUL reaches the server');
+      t.throws(() => store.namespace('a\u001fb'), /namespace separator/);
+      t.throws(() => store.namespace('a\0b'), /NUL/);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('keeps the SQLite NUL namespace separator for existing stores', async (t) => {
+    await using db = await Database.open(':memory:');
+    const store = await databaseStore(db, { namespace: 'app' });
+    await store.namespace('jobs').set('nightly', 1);
+    // hex() because SQLite text reads stop at the NUL.
+    const row = await db.prepare('SELECT hex(namespace) AS h FROM fino_store_entries').get();
+    t.equal(row!.h, '617070006A6F6273', 'stored as app NUL jobs');
+  });
+
+  it('runs commits inside a caller transaction as a savepoint', async (t) => {
+    await using db = await Database.open(':memory:');
+    const store = await databaseStore(db);
+    await store.set('kept', 0);
+    await t.rejects(
+      () =>
+        db.transaction(async () => {
+          await store.set('rolled-back', 1);
+          await store.atomic.commit({ writes: [{ key: 'kept', value: 1 }] });
+          throw new Error('caller aborts');
+        }),
+      /caller aborts/,
+    );
+    t.equal(await store.get('rolled-back'), null, 'store write rolled back with the caller');
+    t.equal(await store.get('kept'), 0, 'atomic commit rolled back with the caller');
+    t.equal(db.inTransaction, false, 'the caller transaction is closed');
+    await db.transaction(async () => {
+      await store.set('committed', 2);
+      t.equal(db.inTransaction, true, 'the store did not end the caller transaction early');
+    });
+    t.equal(await store.get('committed'), 2, 'store write committed with the caller');
+  });
+
+  it('retries a whole commit after a PostgreSQL deadlock or serialization failure', async (t) => {
+    for (const failCode of ['40P01', '40001']) {
+      const { db, sql } = await postgresDialectConnection({ failCommits: 2, failCode });
+      try {
+        const store = await databaseStore(db);
+        await store.set('a', 1);
+        t.equal(await store.get('a'), 1, `${failCode}: the commit succeeded on retry`);
+        t.equal(sql.filter((text) => text === 'COMMIT').length, 3, 'two failures, one success');
+      } finally {
+        await db.close();
+      }
+    }
+    const { db } = await postgresDialectConnection({ failCommits: 1, failCode: '23505' });
+    try {
+      const store = await databaseStore(db);
+      await t.rejects(() => store.set('a', 1), /deadlock detected/, 'other errors are not retried');
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('writes and deletes in key order so row locks are taken consistently', async (t) => {
+    const { db, runs } = await postgresDialectConnection();
+    try {
+      const store = await databaseStore(db);
+      await store.set('b', 0);
+      await store.set('d', 0);
+      runs.length = 0;
+      await store.atomic.commit({
+        writes: [
+          { key: 'e', value: 1 },
+          { key: 'a', value: 1 },
+        ],
+        deletes: ['d', 'b'],
+      });
+      const touched = runs
+        .filter((run) =>
+          /^\s*(INSERT INTO fino_store_entries\(namespace, key, value, version, expires_at\)\s+VALUES\(\?, \?, \?, \?, \?\)|DELETE FROM fino_store_entries WHERE namespace = \? AND key = \?)/.test(
+            run.sql,
+          ),
+        )
+        .map((run) => run.params[1]);
+      t.deepEqual(touched, ['a', 'b', 'd', 'e'], 'changes applied in key order');
+    } finally {
+      await db.close();
+    }
+  });
+
   it('postgresStore rejects non-PostgreSQL URLs before connecting', async (t) => {
     await t.rejects(() => postgresStore({ url: 'sqlite://x.db' }), /postgres:\/\//);
   });
@@ -414,6 +535,20 @@ describe('database-backed stores', () => {
           ),
         );
         t.equal(results.filter(Boolean).length, 1, 'exactly one contender commits');
+        await left.namespace('child').set('nested', 'value');
+        t.equal(await right.namespace('child').get('nested'), 'value', 'nested namespaces work');
+        await using db = await Database.open(postgresUrl!);
+        const inside = await databaseStore(db, { namespace });
+        await t.rejects(
+          () =>
+            db.transaction(async () => {
+              await inside.set('rolled-back', 1);
+              throw new Error('caller aborts');
+            }),
+          /caller aborts/,
+        );
+        t.equal(await left.get('rolled-back'), null, 'savepoint rolled back with the caller');
+        await left.namespace('child').delete('nested');
       } finally {
         for (const entry of await left.list()) await left.delete(entry.key);
         await left.close();

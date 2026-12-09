@@ -241,9 +241,11 @@ const STORE_BUSY_TIMEOUT_MS = 5000;
 
 const defaultClock: StoreClock = { now: () => Date.now() };
 
-function childNamespace(parent: string, child: string): string {
+function childNamespace(parent: string, child: string, separator = '\0'): string {
   if (child.length === 0) throw new TypeError('Store namespace must not be empty');
-  return `${parent}\0${child}`;
+  if (child.includes(separator) || child.includes('\0'))
+    throw new TypeError('Store namespace must not contain NUL or the namespace separator');
+  return `${parent}${separator}${child}`;
 }
 
 function normalizedTtl(ttlMs: number): number {
@@ -488,15 +490,36 @@ interface StoreDialect {
   /** Collation clause giving code-point (byte) key order. */
   readonly binaryOrder: string;
   readonly begin: string;
+  /**
+   * Joins nested namespace names. SQLite keeps the original NUL separator so
+   * existing stores stay readable; PostgreSQL TEXT cannot hold NUL.
+   */
+  readonly namespaceSeparator: string;
+  /** SQLSTATE/result codes after which the whole transaction may be retried. */
+  readonly retryable: (error: unknown) => boolean;
 }
 
 const STORE_DIALECTS: Record<DatabaseDriver, StoreDialect> = {
-  sqlite: { blob: 'BLOB', real: 'REAL', binaryOrder: 'COLLATE BINARY', begin: 'BEGIN IMMEDIATE' },
+  sqlite: {
+    blob: 'BLOB',
+    real: 'REAL',
+    binaryOrder: 'COLLATE BINARY',
+    begin: 'BEGIN IMMEDIATE',
+    namespaceSeparator: '\0',
+    retryable: () => false,
+  },
   postgres: {
     blob: 'BYTEA',
     real: 'DOUBLE PRECISION',
     binaryOrder: 'COLLATE "C"',
     begin: 'BEGIN',
+    namespaceSeparator: '\u001f',
+    // Deadlock detected / serialization failure: the server rolled the
+    // transaction back, so re-running the whole mutation is safe.
+    retryable: (error) => {
+      const code = (error as { code?: unknown } | null)?.code;
+      return code === '40P01' || code === '40001';
+    },
   },
 };
 
@@ -658,7 +681,10 @@ class DatabaseStoreImpl implements DatabaseStore {
   }
 
   namespace(name: string): DatabaseStore {
-    return new DatabaseStoreImpl(this.#shared, childNamespace(this.#namespace, name));
+    return new DatabaseStoreImpl(
+      this.#shared,
+      childNamespace(this.#namespace, name, this.#shared.dialect.namespaceSeparator),
+    );
   }
 
   async #getEntry<T>(key: string): Promise<VersionedStoreEntry<T> | null> {
@@ -676,27 +702,52 @@ class DatabaseStoreImpl implements DatabaseStore {
       : null;
   }
 
-  /** Run `fn` in a write transaction, retrying a busy SQLite lock for 5s. */
+  /**
+   * Run `fn` atomically. Inside a transaction the caller already opened on
+   * this connection, `fn` runs in a savepoint so it commits or rolls back with
+   * the caller's transaction instead of ending it early. Otherwise it runs in
+   * its own write transaction, retrying a busy SQLite lock and a PostgreSQL
+   * deadlock or serialization failure for up to 5 s.
+   */
   async #transaction(fn: () => Promise<void>): Promise<void> {
     const { db, dialect } = this.#shared;
-    const deadline = Date.now() + STORE_BUSY_TIMEOUT_MS;
-    await retry(() => db.exec(dialect.begin), {
-      name: 'fino:store',
-      maxAttempts: Infinity,
-      baseDelayMs: STORE_TRANSACTION_RETRY_MS,
-      factor: 1,
-      jitter: 'none',
-      retryOn: (error) => isBusy(error) && Date.now() < deadline,
-    });
-    try {
-      await fn();
-      await db.exec('COMMIT');
-    } catch (error) {
+    if (db.inTransaction === true) {
+      await db.exec('SAVEPOINT fino_store');
       try {
-        await db.exec('ROLLBACK');
-      } catch {}
-      throw error;
+        await fn();
+        await db.exec('RELEASE SAVEPOINT fino_store');
+      } catch (error) {
+        try {
+          await db.exec('ROLLBACK TO SAVEPOINT fino_store');
+          await db.exec('RELEASE SAVEPOINT fino_store');
+        } catch {}
+        throw error;
+      }
+      return;
     }
+    const deadline = Date.now() + STORE_BUSY_TIMEOUT_MS;
+    await retry(
+      async () => {
+        await db.exec(dialect.begin);
+        try {
+          await fn();
+          await db.exec('COMMIT');
+        } catch (error) {
+          try {
+            await db.exec('ROLLBACK');
+          } catch {}
+          throw error;
+        }
+      },
+      {
+        name: 'fino:store',
+        maxAttempts: Infinity,
+        baseDelayMs: STORE_TRANSACTION_RETRY_MS,
+        factor: 1,
+        jitter: 'none',
+        retryOn: (error) => (isBusy(error) || dialect.retryable(error)) && Date.now() < deadline,
+      },
+    );
   }
 
   async #commit(mutation: StoreCommit): Promise<StoreCommitResult | null> {
@@ -746,9 +797,17 @@ class DatabaseStoreImpl implements DatabaseStore {
           if (Number(result.changes) !== 1) throw new StoreCommitConflict();
           if (check.ifVersion === null) claimedMissing.add(check.key);
         }
-        for (const key of mutation.deletes ?? []) await remove.run(this.#namespace, key);
-        for (const write of writes)
-          await put.run(this.#namespace, write.key, write.encoded, write.version, write.expiresAt);
+        // Deletes and writes also run in key order, so two commits touching
+        // the same rows take their row locks in the same sequence.
+        const changes = [
+          ...(mutation.deletes ?? []).map((key) => ({ key, write: undefined })),
+          ...writes.map((write) => ({ key: write.key, write })),
+        ].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        for (const { key, write } of changes) {
+          if (write)
+            await put.run(this.#namespace, key, write.encoded, write.version, write.expiresAt);
+          else await remove.run(this.#namespace, key);
+        }
         const mutated = new Set([...(mutation.deletes ?? []), ...writes.map((write) => write.key)]);
         for (const key of claimedMissing) {
           if (!mutated.has(key)) await remove.run(this.#namespace, key);
@@ -792,12 +851,16 @@ class DatabaseStoreImpl implements DatabaseStore {
  * Entries live in a `fino_store_entries` table, created if missing, with the
  * same layout on both engines (`BLOB`/`BYTEA` values, provider-owned codec).
  * The store supports `atomic` and `expiration`: commits run in a write
- * transaction (`BEGIN IMMEDIATE` on SQLite) and claim checked rows in key
- * order, so concurrent commits from other connections or processes either
- * serialize or report a conflict. Store operations on one connection run one
- * at a time; avoid running your own transactions on the same connection while
- * store calls are in flight. The caller keeps ownership of `db`: `close()`
- * leaves it open.
+ * transaction (`BEGIN IMMEDIATE` on SQLite) and touch rows in key order, so
+ * concurrent commits from other connections or processes either serialize or
+ * report a conflict; a PostgreSQL deadlock or serialization failure is
+ * retried for up to 5 s. Store operations on one connection run one at a time.
+ * A commit made while the caller has a transaction open on `db` runs in a
+ * savepoint and becomes part of that transaction: it is kept or rolled back
+ * with it. The caller keeps ownership of `db`: `close()` leaves it open.
+ *
+ * Nested namespaces are joined with NUL on SQLite and U+001F on PostgreSQL
+ * (whose TEXT cannot hold NUL); names containing either are rejected.
  *
  * ```ts no_run
  * import { Database } from 'fino:database';
@@ -843,9 +906,12 @@ export async function postgresStore(options: PostgresStoreOptions): Promise<Data
 
 /** Open a SQLite store with provider-owned binary serialization and TTL. */
 export async function sqliteStore(options: SqliteStoreOptions): Promise<SqliteStore> {
-  const db = await Database.open(options.path, options.fs ? { fs: options.fs } : {});
+  // Reads wait for another connection's lock too, not only transactions.
+  const db = await Database.open(options.path, {
+    ...(options.fs ? { fs: options.fs } : {}),
+    busyTimeoutMs: STORE_BUSY_TIMEOUT_MS,
+  });
   try {
-    await db.exec(`PRAGMA busy_timeout=${STORE_BUSY_TIMEOUT_MS}`);
     return await DatabaseStoreImpl.open(db, options, true);
   } catch (error) {
     await db.close();

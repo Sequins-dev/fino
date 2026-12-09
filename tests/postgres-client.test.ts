@@ -187,6 +187,7 @@ async function withFakePostgres(
       backend('S', concat([cstring('server_version'), cstring('18.0')])),
       backend('Z', enc.encode('I')),
     );
+    let status = 'I';
     while (true) {
       const tags: string[] = [];
       let simpleQuery = '';
@@ -229,6 +230,8 @@ async function withFakePostgres(
       }
       if (tags.includes('Q')) {
         response.simpleQueries?.push(simpleQuery);
+        if (/^BEGIN\b/i.test(simpleQuery)) status = 'T';
+        else if (/^(COMMIT|ROLLBACK)\b/i.test(simpleQuery)) status = 'I';
         if (/COPY\b/i.test(simpleQuery) && /FROM\s+STDIN/i.test(simpleQuery)) {
           await writeBackend(writer, backend('G', new Uint8Array([0, 0, 0])));
           while (true) {
@@ -248,7 +251,7 @@ async function withFakePostgres(
         await writeBackend(
           writer,
           backend('C', cstring(response.command ?? 'SELECT 1')),
-          backend('Z', enc.encode('I')),
+          backend('Z', enc.encode(status)),
         );
         continue;
       }
@@ -291,6 +294,16 @@ async function withFakePostgres(
   if (handlerError) throw handlerError;
 }
 describe('fino:database/postgres client', () => {
+  it('reports inTransaction from the ReadyForQuery status', async (t) => {
+    await withFakePostgres(t, async (url) => {
+      await using db = await PostgresDatabase.open(url);
+      t.equal(db.inTransaction, false, 'idle after startup');
+      await db.transaction(async () => {
+        t.equal(db.inTransaction, true, 'inside BEGIN');
+      });
+      t.equal(db.inTransaction, false, 'idle after COMMIT');
+    });
+  });
   it('stays in sync after a server error on the extended and simple protocols', async (t) => {
     await withFakePostgres(
       t,

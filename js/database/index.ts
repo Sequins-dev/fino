@@ -210,6 +210,12 @@ export interface DatabaseConnection {
    * ROLLBACK when it throws (the original error is rethrown).
    */
   transaction<T>(fn: () => Promise<T>): Promise<T>;
+  /**
+   * Whether an explicit transaction is currently open on this connection.
+   * Built-in connections always report it; custom implementations may leave
+   * it `undefined` when they cannot tell.
+   */
+  readonly inTransaction?: boolean;
   /** Close the connection and release the engine's resources. */
   close(): Promise<void>;
   /**
@@ -501,6 +507,9 @@ class GenericDatabase implements DatabaseConnection {
   }
   transaction<T>(fn: () => Promise<T>): Promise<T> {
     return this.inner.transaction(fn);
+  }
+  get inTransaction(): boolean {
+    return this.inner.inTransaction;
   }
   close(): Promise<void> {
     return this.inner.close();

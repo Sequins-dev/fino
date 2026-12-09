@@ -1196,6 +1196,23 @@ export class Database {
    * await db.close();
    * ```
    */
+  /**
+   * Whether an explicit transaction is open on this connection (SQLite is not
+   * in autocommit mode).
+   *
+   * ```ts no_run
+   * import { Database } from 'fino:database/sqlite';
+   *
+   * const db = await Database.open(':memory:');
+   * await db.exec('BEGIN');
+   * console.log(db.inTransaction); // true
+   * await db.close();
+   * ```
+   */
+  get inTransaction(): boolean {
+    this.#checkOpen();
+    return !this.#autocommit();
+  }
   get vectorsAvailable(): boolean {
     this.#checkOpen();
     if (this.#vectorsAvailable !== null) return this.#vectorsAvailable;
