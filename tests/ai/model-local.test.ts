@@ -77,6 +77,55 @@ function pieceBinding(
     close() {},
   };
 }
+/**
+ * A binding that emits one piece per tick until its signal aborts (or 10k
+ * tokens), recording how it ended.
+ */
+function loopBinding() {
+  let markStarted!: () => void;
+  let markFinished!: (how: 'aborted' | 'completed') => void;
+  const binding = {
+    tokens: 0,
+    closed: [] as number[],
+    started: new Promise<void>((resolve) => (markStarted = resolve)),
+    finished: new Promise<'aborted' | 'completed'>((resolve) => (markFinished = resolve)),
+    async open() {
+      return 1;
+    },
+    async generate(_handle: unknown, _prompt: string, options: Record<string, unknown>) {
+      const signal = options.signal as AbortSignal;
+      const onPiece = options.onPiece as (piece: string) => void;
+      markStarted();
+      try {
+        for (let i = 0; i < 10_000; i++) {
+          signal.throwIfAborted();
+          binding.tokens++;
+          onPiece('x');
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+      } catch (error) {
+        markFinished('aborted');
+        throw error;
+      }
+      markFinished('completed');
+      return { text: 'x', promptTokens: 1, outputTokens: binding.tokens, stopReason: 'max_tokens' };
+    },
+    close(handle: number) {
+      binding.closed.push(handle);
+    },
+  };
+  return binding;
+}
+/** Resolve with `promise`, or reject after `ms` so no test can hang. */
+function within<T>(ms: number, promise: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 /** A hub transport serving one GGUF file from `owner/repo`. */
 function fakeHub(bytes: Uint8Array) {
   const requests: string[] = [];
@@ -301,6 +350,91 @@ describe('local llama.cpp model adapter', () => {
     t.equal(again.opened[0]!.path, opened, 'the same content-addressed file is reused');
     t.equal(resolves(), 1, 'a cached file is not downloaded again');
   });
+  it('stops the native generation when a stream is abandoned', async (t) => {
+    const binding = loopBinding();
+    const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+    for await (const event of model.stream({ messages: [{ role: 'user', content: 'go' }] })) {
+      if (event.type === 'text_delta') break;
+    }
+    const outcome = await within(2_000, binding.finished);
+    t.equal(outcome, 'aborted', 'breaking out of for-await aborts the binding signal');
+    t.ok(binding.tokens < 1_000, `generation stopped early after ${binding.tokens} tokens`);
+    await model[Symbol.asyncDispose]();
+  });
+  it('aborts the running generation on close and frees the context promptly', async (t) => {
+    const binding = loopBinding();
+    const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+    const run = model.generate({ messages: [{ role: 'user', content: 'go' }] });
+    run.catch(() => {});
+    await within(2_000, binding.started);
+    const started = Date.now();
+    await within(2_000, model[Symbol.asyncDispose]());
+    t.ok(Date.now() - started < 2_000, 'close did not wait for maxTokens');
+    t.equal(await within(2_000, binding.finished), 'aborted');
+    t.deepEqual(binding.closed, [1], 'the context is freed after the generation returns');
+    await t.rejects(() => run, /is closed/);
+  });
+  it('rejects the removed client option with a pointer to hub', async (t) => {
+    await t.rejects(
+      () =>
+        local({
+          model: { repo: 'owner/repo', file: 'tiny.Q4_K_M.gguf' },
+          client: {},
+          bindings: fakeBinding() as never,
+        } as never),
+      /client option was removed.*hub/,
+    );
+  });
+  it('opens plain and { path } sources without consulting a hub', async (t) => {
+    const hub = {
+      download() {
+        throw new Error('the hub must not be consulted');
+      },
+    } as unknown as HubClient;
+    for (const model of ['/models/tiny.gguf', { path: '/models/tiny.gguf' }]) {
+      const binding = fakeBinding();
+      await local({ model, hub, cacheDir: '/nonexistent/cache', bindings: binding as never });
+      t.equal(binding.opened[0]!.path, '/models/tiny.gguf');
+    }
+  });
+  it('opens a { url, sha256 } source after verifying it', async (t) => {
+    const cacheDir = join('/tmp', `fino-local-model-url-${Date.now()}`).toString();
+    const bytes = new TextEncoder().encode('url gguf bytes');
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const sha256 = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const fetched: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string) => {
+      fetched.push(String(input));
+      return new Response(bytes, { headers: { 'content-length': String(bytes.byteLength) } });
+    }) as typeof fetch;
+    try {
+      const binding = fakeBinding();
+      await local({
+        model: { url: 'https://models.example/tiny.gguf', sha256 },
+        cacheDir,
+        bindings: binding as never,
+      });
+      const opened = binding.opened[0]!.path;
+      t.ok(opened.startsWith(cacheDir) && opened.endsWith(sha256));
+      t.equal(
+        new TextDecoder().decode(await new DiskFileSystem().readFile(opened)),
+        'url gguf bytes',
+      );
+      await t.rejects(
+        () =>
+          local({
+            model: { url: 'https://models.example/tiny.bin', sha256 },
+            cacheDir,
+            bindings: fakeBinding() as never,
+          }),
+        /GGUF/,
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    t.deepEqual(fetched, ['https://models.example/tiny.gguf']);
+  });
   it('streams token pieces as they are sampled and reports real usage', async (t) => {
     let release!: () => void;
     const hold = new Promise<void>((resolve) => (release = resolve));
@@ -371,7 +505,8 @@ describe('local llama.cpp model adapter', () => {
       messages: [{ role: 'user', content: 'go' }],
       signal: controller.signal,
     });
-    t.equal(binding.seen[0]!.signal, controller.signal);
+    const passed = binding.seen[0]!.signal!;
+    t.ok(passed instanceof AbortSignal, 'the binding gets a signal linked to the request');
     controller.abort(new Error('stop now'));
     await t.rejects(
       () =>

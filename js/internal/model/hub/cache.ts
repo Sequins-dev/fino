@@ -178,6 +178,32 @@ export class ModelCache {
     return `${this.root}/partials/${hashKey(fileKey(type, repo, commit, path))}.partial`;
   }
 
+  /** Where the last commit a revision resolved to is recorded. */
+  refPath(type: RepoType, repo: string, revision: string): string {
+    return `${this.root}/refs/${type}s/${repoSlug(repo)}/${encodeURIComponent(revision)}`;
+  }
+
+  /** The commit `revision` last resolved to online, or `null` if never. */
+  async readRef(type: RepoType, repo: string, revision: string): Promise<string | null> {
+    const path = this.refPath(type, repo, revision);
+    if (!(await exists(path))) return null;
+    const commit = decoder.decode(await fs.readFile(path)).trim();
+    return /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(commit) ? commit : null;
+  }
+
+  /**
+   * Record what `revision` resolved to, so a later offline run can find the
+   * cached files without a lockfile. Written by rename so a reader never
+   * sees a partial value.
+   */
+  async writeRef(type: RepoType, repo: string, revision: string, commit: string): Promise<void> {
+    const path = this.refPath(type, repo, revision);
+    await ensureDir(dirname(path).toString());
+    const temp = `${path}.${hashKey(`${commit}:${Date.now()}:${Math.random()}`).slice(0, 12)}.tmp`;
+    await fs.writeFile(temp, encoder.encode(`${commit}\n`));
+    await fs.rename(temp, path);
+  }
+
   /** `true` when a blob with this digest is already stored. */
   async hasBlob(sha256: string): Promise<boolean> {
     return exists(this.blobPath(sha256));

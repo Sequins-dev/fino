@@ -185,6 +185,11 @@ export class HubClient {
   #offline: boolean;
   /** Serializes read-modify-write cycles on the lockfile. */
   #lockWrites = new SerialExecutor();
+  /** Downloads in progress, shared by concurrent callers asking for one file. */
+  #inflight = new Map<
+    string,
+    { promise: Promise<HubFile>; controller: AbortController; waiters: number }
+  >();
 
   constructor(options: HubClientOptions = {}) {
     this.#endpoint = (options.endpoint ?? HUGGING_FACE_ENDPOINT).replace(/\/+$/, '');
@@ -227,6 +232,11 @@ export class HubClient {
    * A pinned revision resolves from the lockfile without a request, which is what
    * makes a locked project's resolution reproducible and offline-capable. Pass
    * `update` to consult the hub instead.
+   *
+   * Every online resolution is also recorded in the cache. When the client is
+   * offline, or the hub cannot be reached (a transport error or a 5xx), an
+   * unpinned revision falls back to the commit it last resolved to, so files
+   * already cached load without a lockfile or a network.
    */
   async resolveRevision(ref: RepoRef, options: FetchOptions = {}): Promise<string> {
     const { type, repo, revision } = _normalize(ref);
@@ -237,9 +247,22 @@ export class HubClient {
       if (SHA256_HEX.test(revision) || /^[0-9a-f]{40}$/.test(revision)) return revision;
     }
     if (this.#offline) {
+      const cached = await this.#cache.readRef(type, repo, revision);
+      if (cached !== null) return cached;
       throw new Error(`hub: ${repo}@${revision} is not pinned or cached and the client is offline`);
     }
-    const info = await this.#revisionInfo(type, repo, revision);
+    let info: { commit: string };
+    try {
+      info = await this.#revisionInfo(type, repo, revision);
+    } catch (error) {
+      const status = (error as { status?: unknown }).status;
+      if (typeof status !== 'number' || status >= 500) {
+        const cached = await this.#cache.readRef(type, repo, revision);
+        if (cached !== null) return cached;
+      }
+      throw error;
+    }
+    await this.#cache.writeRef(type, repo, revision, info.commit);
     return info.commit;
   }
 
@@ -266,8 +289,30 @@ export class HubClient {
     return (await this.#revisionInfo(type, repo, revision)).files;
   }
 
-  /** Fetch one file, returning where it landed in the cache. */
-  async download(ref: RepoRef, name: string, options: FetchOptions = {}): Promise<HubFile> {
+  /**
+   * Fetch one file, returning where it landed in the cache.
+   *
+   * Concurrent calls for the same file share one transfer, so its partial file
+   * is written once. The shared transfer is aborted only when every caller
+   * waiting on it has aborted.
+   */
+  download(ref: RepoRef, name: string, options: FetchOptions = {}): Promise<HubFile> {
+    const { type, repo, revision } = _normalize(ref);
+    const key = JSON.stringify([type, repo, revision, name, options.update === true]);
+    let flight = this.#inflight.get(key);
+    if (flight === undefined) {
+      const controller = new AbortController();
+      const promise = this.#download({ type, repo, revision }, name, {
+        ...options,
+        signal: controller.signal,
+      }).finally(() => this.#inflight.delete(key));
+      flight = { promise, controller, waiters: 0 };
+      this.#inflight.set(key, flight);
+    }
+    return _joinFlight(flight, options.signal);
+  }
+
+  async #download(ref: RepoRef, name: string, options: FetchOptions): Promise<HubFile> {
     const { type, repo, revision } = _normalize(ref);
     const commit = await this.resolveRevision({ type, repo, revision }, options);
     const file = await this.#fetchOne(type, repo, revision, commit, name, null, options);
@@ -469,7 +514,9 @@ export class HubClient {
       `${encodeURIComponent(revision)}?blobs=true`;
     const response = await this.#fetch(url, { headers: this.#headers() });
     if (!response.ok) {
-      throw new Error(`hub: HTTP ${response.status} resolving ${repo}@${revision}`);
+      throw Object.assign(new Error(`hub: HTTP ${response.status} resolving ${repo}@${revision}`), {
+        status: response.status,
+      });
     }
     const body = (await response.json()) as {
       sha?: string;
@@ -509,6 +556,40 @@ export class HubClient {
     }
     return headers;
   }
+}
+
+/**
+ * Wait for a shared download on behalf of one caller. The caller's abort
+ * rejects only its own wait; the transfer stops once nobody is waiting.
+ */
+function _joinFlight(
+  flight: { promise: Promise<HubFile>; controller: AbortController; waiters: number },
+  signal: AbortSignal | undefined,
+): Promise<HubFile> {
+  if (signal === undefined) {
+    flight.waiters++;
+    return flight.promise;
+  }
+  signal.throwIfAborted();
+  flight.waiters++;
+  return new Promise<HubFile>((resolve, reject) => {
+    const onAbort = () => {
+      flight.waiters--;
+      if (flight.waiters === 0) flight.controller.abort(signal.reason);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    flight.promise.then(
+      (file) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(file);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 function _tokenFromEnv(): string | null {
