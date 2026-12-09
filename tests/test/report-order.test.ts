@@ -19,14 +19,15 @@ const HEADER = [
   "import { env } from 'fino:process';",
   'const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));',
   'const fs = new DiskFileSystem();',
-  // With B_DONE set, the slow file holds its first test until the fast file's
-  // shutdown hook has run: a barrier, so the fast file completes first without
-  // relying on timing. Unset (serial runs), nothing waits.
-  'async function untilFastFileShutDown() {',
+  // With B_DONE set, the slow file holds its first test until the test running
+  // `fino test` has seen the fast file's block on stdout and created B_DONE: a
+  // barrier the runner's own output closes, so the fast file is written first
+  // without relying on timing. Unset (serial runs), nothing waits.
+  'async function untilFastFileWritten() {',
   '  if (env.B_DONE === undefined) return;',
   '  const deadline = performance.now() + 20_000;',
   '  while (!(await fs.lstat(env.B_DONE).then(() => true, () => false))) {',
-  "    if (performance.now() > deadline) throw new Error('the fast file never shut down');",
+  "    if (performance.now() > deadline) throw new Error('the fast file was never written');",
   '    await delay(10);',
   '  }',
   '}',
@@ -40,7 +41,7 @@ const TREE: Record<string, string> = {
     "registerShutdownHook(() => writeLine(1, 'a shutdown stdout'));",
     "describe('a group', () => {",
     "  it('a waits', async (t) => {",
-    '    await untilFastFileShutDown();',
+    '    await untilFastFileWritten();',
     "    writeLine(1, 'a raw stdout');",
     "    writeLine(2, 'a raw stderr');",
     '    t.ok(true);',
@@ -56,10 +57,7 @@ const TREE: Record<string, string> = {
   'b-fast.test.ts': [
     ...HEADER,
     "writeLine(1, 'b load-time stdout');",
-    'registerShutdownHook(async () => {',
-    "  writeLine(1, 'b shutdown stdout');",
-    '  if (env.B_DONE !== undefined) await fs.writeFile(env.B_DONE, new Uint8Array([1]));',
-    '});',
+    "registerShutdownHook(() => writeLine(1, 'b shutdown stdout'));",
     "describe('b group', () => {",
     "  it('b passes', (t) => {",
     "    writeLine(1, 'b raw stdout');",
@@ -118,10 +116,19 @@ function assertValidRootTap(
 
 describe('fino test --report-order', () => {
   it('writes a fast later file before a slow earlier one, each as one block', async (t) => {
-    await withTempProject(TREE, async (dir) => {
+    await withTempProject(TREE, async (dir, fs) => {
+      let released = false;
       const { stdout, stderr, result } = await runCli(
         ['test', '--parallel', '--report-order=completion', ...FILES],
-        { cwd: dir, env: { B_DONE: `${dir}/b-done` } },
+        {
+          cwd: dir,
+          env: { B_DONE: `${dir}/b-done` },
+          onStdout: async (text) => {
+            if (released || !text.includes('\n# b shutdown stdout\n')) return;
+            released = true;
+            await fs.writeFile(`${dir}/b-done`, new Uint8Array([1]));
+          },
+        },
       );
       t.equal(result.code, 1, 'the run fails on the nested failure');
       assertValidRootTap(t, stdout, 'completion');
@@ -200,9 +207,9 @@ describe('fino test --report-order', () => {
   it('keeps execution concurrent in completion order', async (t) => {
     // The barrier proof from the serial-order suite: every file waits until all
     // have started, so running them one at a time would fail at the deadline.
-    // After it, each file waits for the next one's shutdown hook, so files
-    // finish in reverse order -- by a chain of barriers, not by timing -- which
-    // completion order writes as it happens.
+    // After it, file N waits for its own release, which this test grants only
+    // once file N + 1's block is on stdout. Files finish in reverse order by a
+    // chain the runner's own output closes, not by timing.
     const count = 4;
     const tree: Record<string, string> = {};
     for (let index = 0; index < count; index++) {
@@ -210,11 +217,9 @@ describe('fino test --report-order', () => {
         "import { test } from 'fino:test/test';",
         "import { DiskFileSystem } from 'fino:file';",
         "import { env } from 'fino:process';",
-        "import { registerShutdownHook } from 'internal:shutdown';",
         'const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));',
         'const fs = new DiskFileSystem();',
-        "const done = env.BARRIER_DIR + '/done';",
-        `registerShutdownHook(() => fs.writeFile(done + '/${index}', new Uint8Array([1])));`,
+        'const exists = (path: string) => fs.lstat(path).then(() => true, () => false);',
         `test('file ${index}', async (t) => {`,
         "  const dir = env.BARRIER_DIR + '/arrived';",
         `  await fs.writeFile(dir + '/${index}', new Uint8Array([1]));`,
@@ -226,14 +231,10 @@ describe('fino test --report-order', () => {
         "    if (performance.now() > deadline) throw new Error('only ' + arrived + ' files started');",
         '    await delay(10);',
         '  }',
-        ...(index === count - 1
-          ? []
-          : [
-              `  while (!(await fs.lstat(done + '/${index + 1}').then(() => true, () => false))) {`,
-              "    if (performance.now() > deadline) throw new Error('the next file never shut down');",
-              '    await delay(10);',
-              '  }',
-            ]),
+        `  while (!(await exists(env.BARRIER_DIR + '/go/${index}'))) {`,
+        "    if (performance.now() > deadline) throw new Error('never released');",
+        '    await delay(10);',
+        '  }',
         '  t.ok(true);',
         '});',
         '',
@@ -241,11 +242,25 @@ describe('fino test --report-order', () => {
     }
     await withTempProject(tree, async (dir, fs) => {
       await fs.mkdir(`${dir}/arrived`);
-      await fs.mkdir(`${dir}/done`);
+      await fs.mkdir(`${dir}/go`);
+      await fs.writeFile(`${dir}/go/${count - 1}`, new Uint8Array([1]));
+      const released = new Set<number>();
       const files = Object.keys(tree).sort();
       const { stdout, result } = await runCli(
         ['test', '--parallel', '--report-order=completion', '--timeout', '30000', ...files],
-        { cwd: dir, env: { BARRIER_DIR: dir } },
+        {
+          cwd: dir,
+          env: { BARRIER_DIR: dir },
+          // Release the previous file once this one's root point is written.
+          onStdout: async (text) => {
+            for (const match of text.matchAll(/^ok \d+ - file (\d+)$/gm)) {
+              const next = Number(match[1]) - 1;
+              if (next < 0 || released.has(next)) continue;
+              released.add(next);
+              await fs.writeFile(`${dir}/go/${next}`, new Uint8Array([1]));
+            }
+          },
+        },
       );
       t.equal(result.code, 0, `every file met at the barrier: ${stdout}`);
       assertValidRootTap(t, stdout, 'barrier');
