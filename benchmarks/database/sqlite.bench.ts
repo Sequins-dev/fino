@@ -95,6 +95,28 @@ if (!sqliteAvailable) {
       await runInsertStmt.run('tx-b');
     });
   });
+  // A seeding/migration-sized script: exec() must step it without a round
+  // trip back to JS per statement.
+  const scriptDb = await Database.open(':memory:');
+  await scriptDb.exec('CREATE TABLE seeded (id INTEGER, label TEXT)');
+  const seedScript =
+    'BEGIN; ' +
+    Array.from({ length: 5000 }, (_, i) => `INSERT INTO seeded VALUES (${i}, 'row-${i}');`).join(
+      ' ',
+    ) +
+    ' DELETE FROM seeded; COMMIT;';
+  await measureAsync('exec BEGIN + 5000 INSERT + COMMIT script', async () => {
+    await scriptDb.exec(seedScript);
+  });
+  await scriptDb.close();
+  // With busyTimeoutMs, exec() steps statements itself so a busy one can be
+  // retried alone; still one native call when nothing is busy.
+  const patientDb = await Database.open(':memory:', { busyTimeoutMs: 5000 });
+  await patientDb.exec('CREATE TABLE seeded (id INTEGER, label TEXT)');
+  await measureAsync('exec 5000-INSERT script with busyTimeoutMs', async () => {
+    await patientDb.exec(seedScript);
+  });
+  await patientDb.close();
   await measureAsync('disk/VFS open + select + close', async () => {
     const db = await Database.open(diskPath, {
       fs,
