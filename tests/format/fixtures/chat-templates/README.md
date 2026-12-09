@@ -2,16 +2,16 @@
 
 Each file is the `chat_template` field of a model's `tokenizer_config.json`,
 copied verbatim to test `fino:format/jinja` against templates models really
-ship. All come from permissively licensed repositories:
+ship:
 
-| File | Source repository | License |
-|---|---|---|
-| `qwen2.5.jinja` | `Qwen/Qwen2.5-0.5B-Instruct` | Apache-2.0 |
-| `qwen3.jinja` | `Qwen/Qwen3-0.6B` | Apache-2.0 |
-| `smollm2.jinja` | `HuggingFaceTB/SmolLM2-135M-Instruct` | Apache-2.0 |
-| `tinyllama.jinja` | `TinyLlama/TinyLlama-1.1B-Chat-v1.0` | Apache-2.0 |
-| `phi3.jinja` | `microsoft/Phi-3-mini-4k-instruct` | MIT |
-| `mistral-v0.3.jinja` | `unsloth/mistral-7b-instruct-v0.3` (mirror of `mistralai/Mistral-7B-Instruct-v0.3`) | Apache-2.0 |
+| File | Source repository | Revision | Licence |
+|---|---|---|---|
+| `qwen2.5.jinja` | `Qwen/Qwen2.5-0.5B-Instruct` | 7ae557604adf67be50417f59c2c2f167def9a775 | Apache-2.0 |
+| `qwen3.jinja` | `Qwen/Qwen3-0.6B` | c1899de289a04d12100db370d81485cdf75e47ca | Apache-2.0 |
+| `smollm2.jinja` | `HuggingFaceTB/SmolLM2-135M-Instruct` | 12fd25f77366fa6b3b4b768ec3050bf629380bac | Apache-2.0 |
+| `tinyllama.jinja` | `TinyLlama/TinyLlama-1.1B-Chat-v1.0` | fe8a4ea1ffedaf415f4da2f062534de366a451e6 | Apache-2.0 |
+| `phi3.jinja` | `microsoft/Phi-3-mini-4k-instruct` | f39ac1d28e925b323eae81227eaba4464caced4e | MIT |
+| `mistral-v0.3.jinja` | `unsloth/mistral-7b-instruct-v0.3` (mirror of `mistralai/Mistral-7B-Instruct-v0.3`) | 60b99dcbc7f853b7cd18472a607e8d045b96f03e | Apache-2.0 |
 
 ## Hugging Face renderings (`hf-rendered.json`)
 
@@ -50,7 +50,13 @@ The template text itself is included, so the tests need no download.
 
 The `unsloth/*` repositories are ungated mirrors of the corresponding Meta,
 Google, and Mistral releases, with identical tokenizer files.
-Unlike the `.jinja` files above, not all of these repositories are
-permissively licensed: the Llama templates come from repositories under Meta's
-Llama 3, 3.1, and 3.2 Community Licenses, and the Gemma templates from
-repositories under Google's Gemma Terms of Use.
+
+## Licences
+
+These fixtures come from third-party models and stay under those models'
+licences, not Fino's. Most are Apache-2.0 or MIT, but the Llama templates
+come from repositories under Meta's Llama 3, 3.1, and 3.2 Community
+Licenses, and the Gemma templates from repositories under Google's Gemma
+Terms of Use. `NOTICE` lists, per file and family, the source repository and
+revision, the licence, and the attribution each licence requires; the licence
+texts are in `licenses/`.
