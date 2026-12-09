@@ -3,7 +3,8 @@
 These files were generated once, offline, outside this repository. No Python is
 checked in and none runs in CI. `tests/llm/reference-parity.test.ts` uses them
 to compare the llama runtime's logits with Hugging Face transformers and
-llama.cpp without network access.
+llama.cpp without network access; `tests/llm/hf-parity.test.ts` uses the
+transformers logits for the safetensors models in `../hf-models`.
 
 ## Generator
 
@@ -43,9 +44,10 @@ Weights were drawn from a seeded normal distribution: σ 0.2, and norms 1 ± 0.1
 - **`<model>-f32.gguf`, `<model>-q8_0.gguf`**: `convert_hf_to_gguf.py
   --outtype f32|q8_0` of each model. They share one 128-piece SentencePiece
   tokenizer trained on synthetic text.
-- **`transformers-reference.json`**: for each model above, the f32 logits
+- **`transformers-reference.json`**: for each model above, and for the
+  `llama-bf16` and `phi3` safetensors models in `../hf-models`, the f32 logits
   transformers computes for `ids` (12 tokens) at every position. This is the
-  generator's file reduced to these six models; the values are unchanged.
+  generator's file without its BERT entry; the values are unchanged.
 - **`llamacpp-reference.json`**: llama.cpp's logits for the same ids on each
   GGUF. These were computed with the ggml CPU backend
   (`libggml-cpu-apple_m4.so`), one thread, one batch, logits requested at every
