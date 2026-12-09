@@ -283,10 +283,17 @@ async function resolveSocketAddress(target: ConnectionTarget): Promise<Address> 
     ? { family: 'ipv6', ip: resolved.address, port: target.port }
     : { family: 'ipv4', ip: resolved.address, port: target.port };
 }
+// Thrown when the server closes the socket before finishing a message
+// exchange (after a FATAL error, an admin shutdown, or a network drop).
+function connectionClosed(): Error {
+  return new Error('postgres: the server closed the connection');
+}
 async function readFrame(reader: BufferedBytesReader): Promise<Uint8Array> {
   const first = await reader.readExactly(5);
+  if (!first) throw connectionClosed();
   const length = new DataView(first.buffer, first.byteOffset + 1, 4).getInt32(0, false);
   const rest = length > 4 ? await reader.readExactly(length - 4) : new Uint8Array();
+  if (!rest) throw connectionClosed();
   const out = new Uint8Array(1 + length);
   out.set(first);
   out.set(rest, 5);
@@ -460,6 +467,9 @@ export class PostgresDatabase {
   #socket!: Socket | TlsSocket;
   #target!: ConnectionTarget;
   #closed = false;
+  // The error that ended the session (FATAL/PANIC or the server closing the
+  // socket); every later command fails with it instead of reading a dead socket.
+  #lost: Error | undefined;
   #queue = new SerialExecutor();
   #backendProcessId = 0;
   #secretKey = new Uint8Array();
@@ -601,13 +611,27 @@ export class PostgresDatabase {
     throw new Error(`postgres: unsupported authentication code ${code}`);
   }
   /**
+   * The error that ended this session, or `undefined` while it is usable.
+   *
+   * Set when the server sends a FATAL or PANIC error (for example `57P01`
+   * on an administrator shutdown or an idle-session timeout) or closes the
+   * socket mid-exchange. Every later command rejects with this error, and
+   * `PostgresPool` discards a lost connection instead of reusing it.
+   */
+  get lost(): Error | undefined {
+    return this.#lost;
+  }
+  /**
    * Chains `fn` onto the connection's command queue so protocol exchanges
    * never interleave on the socket. Backs every query method; part of the
    * driver-internal surface shared with `fino:database`, not something
    * application code needs to call.
    */
   _serialize<T>(fn: () => Promise<T>): Promise<T> {
-    return this.#queue.run(fn);
+    return this.#queue.run(() => {
+      if (this.#lost) throw this.#lost;
+      return fn();
+    });
   }
   /**
    * Creates a prepared statement for later execution.
@@ -691,6 +715,11 @@ export class PostgresDatabase {
    * ready again and then thrown: the server keeps sending messages after an
    * `ErrorResponse` (at least `ReadyForQuery`), and stopping early would hand
    * them to the next query on this connection.
+   *
+   * A FATAL or PANIC error ends the session: the server closes the socket
+   * without `ReadyForQuery`, so it is thrown at once. If the socket closes
+   * while an error is held, that server error is thrown rather than the
+   * end-of-stream. Either way the connection is marked lost.
    */
   async #untilReady(
     onMessage: (message: BackendMessage) => void,
@@ -698,11 +727,24 @@ export class PostgresDatabase {
   ): Promise<void> {
     let failure: PostgresError | undefined;
     while (true) {
-      const message = decodeBackendMessage(await readFrame(this.#reader));
+      let frame: Uint8Array;
+      try {
+        frame = await readFrame(this.#reader);
+      } catch (error) {
+        this.#lost = failure ?? (error as Error);
+        throw this.#lost;
+      }
+      const message = decodeBackendMessage(frame);
       this.#handleAsync(message);
       if (message.type === 'ReadyForQuery') break;
-      if (message.type === 'ErrorResponse') failure ??= new PostgresError(message.fields, fallback);
-      else if (!failure) onMessage(message);
+      if (message.type === 'ErrorResponse') {
+        const error = new PostgresError(message.fields, fallback);
+        if (error.severity === 'FATAL' || error.severity === 'PANIC') {
+          this.#lost = error;
+          throw error;
+        }
+        failure ??= error;
+      } else if (!failure) onMessage(message);
     }
     if (failure) throw failure;
   }
@@ -981,6 +1023,10 @@ export class PostgresPool {
     if (idle) return idle;
     if (this.#total >= this.#max)
       return new Promise((resolve, reject) => this.#waiters.push({ resolve, reject }));
+    return this.#open();
+  }
+  /** Opens a new connection counted against `max`. */
+  async #open(): Promise<PostgresDatabase> {
     this.#total++;
     try {
       return await PostgresDatabase.open(this.#target as any, this.#options);
@@ -994,11 +1040,19 @@ export class PostgresPool {
    *
    * Hands the connection to the longest-waiting `connect()` caller if any,
    * otherwise parks it idle. If the pool has been closed, the connection is
-   * closed instead.
+   * closed instead. A lost connection (see `PostgresDatabase.lost`) is
+   * closed and frees its slot; a waiting caller gets a newly opened one.
    */
   release(db: PostgresDatabase): void {
     if (this.#closed) {
       db.close();
+      return;
+    }
+    if (db.lost) {
+      this.#total--;
+      void db.close();
+      const waiter = this.#waiters.shift();
+      if (waiter) this.#open().then(waiter.resolve, waiter.reject);
       return;
     }
     const waiter = this.#waiters.shift();
