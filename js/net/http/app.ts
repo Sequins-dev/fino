@@ -65,7 +65,7 @@ import { Context } from '../../context/index.ts';
 import { DiskFileSystem } from '../../file/fs.ts';
 import { join, normalize } from '../../file/path.ts';
 import { CookieJar } from '../../security/cookie.ts';
-import { compile } from '../../validate.ts';
+import { compile, normalizeSchema } from '../../validate.ts';
 import { Headers, Request, Response, isResponse } from './index.ts';
 import { serve } from './server.ts';
 import type {
@@ -630,20 +630,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 function cloneSchema(schema: unknown): unknown {
-  if (
-    schema &&
-    typeof (
-      schema as {
-        toJSON?: unknown;
-      }
-    ).toJSON === 'function'
-  )
-    return (
-      schema as {
-        toJSON(): unknown;
-      }
-    ).toJSON();
-  return schema;
+  return isRecord(schema) ? normalizeSchema(schema) : schema;
 }
 function cloneMeta(meta: OperationMeta): OperationMeta {
   return {

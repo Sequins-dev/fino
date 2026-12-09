@@ -50,7 +50,7 @@
   "js/data/parquet/delta.ts": 1,
   "js/data/parquet/metadata.ts": 1,
   "js/data/parquet/nested.ts": 5,
-  "js/data/parquet/schema.ts": 5,
+  "js/data/parquet/schema.ts": 2,
   "js/data/parquet/writer.ts": 1,
   "js/database/migrate.ts": 2,
   "js/database/postgres.ts": 12,

@@ -21,7 +21,7 @@ import { WebSocketConnection, MessageEvent } from 'fino:net/http/websocket';
 import type { HttpServerConnection } from 'fino:net/http/server';
 import { WebTransport } from 'fino:net/http/webtransport';
 import { parseEventStream } from 'fino:net/http/eventstream';
-import { v } from 'fino:validate';
+import { compile, v } from 'fino:validate';
 import * as loop from 'internal:runtime/loop';
 // A second module instance of the HTTP primitives, distinct from the builtin.
 import { Response as CopiedResponse } from '../../js/net/http/index.ts';
@@ -379,6 +379,20 @@ describe('HTTP app OpenAPI', () => {
     t.equal(op.parameters[1].name, 'verbose');
     t.equal(op.responses['200'].description, 'OK');
     t.deepEqual(doc.servers, [{ url: 'https://api.example.test' }]);
+  });
+  it('emits JSON Schema for compiled validators in route metadata', (t) => {
+    const app = new App();
+    const ok = compile(v.object({ ok: v.boolean() }));
+    app
+      .get('/health')
+      .layer(schema.response(ok))
+      // Only the route metadata is inspected; the handler never runs.
+      .handle(() => undefined as never);
+    const doc = app.openapi({ version: '1.0.0' }) as any;
+    t.deepEqual(
+      doc.paths['/health'].get.responses['200'].content['application/json'].schema,
+      ok.schema,
+    );
   });
   it('generates operation IDs and applies last-wins metadata', (t) => {
     const app = new App();

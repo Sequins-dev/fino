@@ -50,14 +50,7 @@ import {
   int32,
   nullType,
   bool,
-  int8,
-  int16,
-  int32 as int32t,
-  int64,
-  uint8,
-  uint16,
-  uint32,
-  uint64,
+  intType,
   float16,
   float32,
   float64,
@@ -721,7 +714,7 @@ function decodeBaseType(typeTag: number, table: FbTable | null, children: Field[
     case Type.Int: {
       const bitWidth = table!.i32(0, 0);
       const signed = table!.bool(1, false);
-      return intOf(bitWidth, signed);
+      return intType(bitWidth, signed);
     }
     case Type.Float: {
       const p = table!.i16(0, 0);
@@ -780,23 +773,6 @@ function decodeBaseType(typeTag: number, table: FbTable | null, children: Field[
     default:
       throw new ArrowError(`unsupported Arrow type tag ${typeTag}`);
   }
-}
-function intOf(bitWidth: number, signed: boolean): IntType {
-  if (signed)
-    return bitWidth === 8
-      ? int8()
-      : bitWidth === 16
-        ? int16()
-        : bitWidth === 32
-          ? int32t()
-          : int64();
-  return bitWidth === 8
-    ? uint8()
-    : bitWidth === 16
-      ? uint16()
-      : bitWidth === 32
-        ? uint32()
-        : uint64();
 }
 function decodeField(table: FbTable): Field {
   const name = table.string(0) ?? '';

@@ -172,6 +172,9 @@
       "fino:data/parquet": [
         "./js/data/parquet/index.ts"
       ],
+      "fino:data/schema": [
+        "./js/data/schema.ts"
+      ],
       "fino:database": [
         "./js/database/index.ts"
       ],
