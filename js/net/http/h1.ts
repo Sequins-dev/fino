@@ -932,8 +932,20 @@ export class H1ClientDriver implements ClientDriver {
     opts: ClientDriverOptions,
   ): Promise<Response> {
     const signal = opts.signal;
-    await _raceAbort(signal, writer.pipe(serializeRequest(req)));
-    await _raceAbort(signal, writer.flush());
+    // A chunked body has no known length: it is a stream whose producer may
+    // pause between chunks, so each framed chunk is flushed as it is written
+    // rather than buffered until EOF. Length-delimited bodies keep the single
+    // coalesced flush.
+    const chunked = req._hasOutTrailers() || (req.hasBody && !req.headers.has('content-length'));
+    if (chunked) {
+      for await (const chunk of serializeRequest(req)) {
+        await _raceAbort(signal, writer.write(chunk));
+        await _raceAbort(signal, writer.flush());
+      }
+    } else {
+      await _raceAbort(signal, writer.pipe(serializeRequest(req)));
+      await _raceAbort(signal, writer.flush());
+    }
     return _raceAbort(signal, parseResponse(reader, req.method));
   }
 }

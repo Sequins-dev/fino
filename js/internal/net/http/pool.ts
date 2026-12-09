@@ -422,12 +422,14 @@ export class H2PoolEntry {
     this.#resetIdleTimer();
     const stream = this.#streams.get(streamId)!;
     const signal = req.signal;
+    // An abort settles the exchange with the signal's reason (an AbortError
+    // by default), exactly like fetch(), rather than a generic stream error.
     if (signal.aborted) {
-      await this.#cancelStream(streamId, signal.reason);
+      await this.#cancelStream(streamId, signal.reason, signal.reason);
       throw signal.reason;
     }
     const onAbort = () => {
-      void this.#cancelStream(streamId, signal.reason).catch(() => {});
+      void this.#cancelStream(streamId, signal.reason, signal.reason).catch(() => {});
     };
     signal.addEventListener('abort', onAbort, { once: true });
     stream.abortCleanup = () => signal.removeEventListener('abort', onAbort);
@@ -816,7 +818,7 @@ export class H2PoolEntry {
     if (this.#goingAway && this.#streams.size === 0) void this.close();
   }
   /** Fault a stream without disturbing other multiplexed requests. */
-  #failStream(s: StreamDeferred, err: Error): void {
+  #failStream(s: StreamDeferred, err: unknown): void {
     if (s.done) return;
     s.done = true;
     s.abortCleanup?.();
@@ -825,20 +827,22 @@ export class H2PoolEntry {
     }
     s.uploadIterator = null;
     s.body.error(err);
-    s.trailerReject(err);
-    if (!s.responseResolved) s.reject(err);
+    s.trailerReject(err as Error);
+    if (!s.responseResolved) s.reject(err as Error);
   }
   /** Reset a response stream after its consumer cancels before EOF. */
-  async #cancelStream(streamId: number, reason: unknown): Promise<void> {
+  async #cancelStream(streamId: number, reason: unknown, rejectWith?: unknown): Promise<void> {
     const s = this.#streams.get(streamId);
     if (!s || s.done) return;
     const err =
-      reason instanceof HttpStreamError
-        ? reason
-        : new HttpStreamError('cancelled', `H2 stream ${streamId} response was cancelled`, {
-            streamId,
-            protocolCode: H2_CANCEL,
-          });
+      rejectWith !== undefined
+        ? rejectWith
+        : reason instanceof HttpStreamError
+          ? reason
+          : new HttpStreamError('cancelled', `H2 stream ${streamId} response was cancelled`, {
+              streamId,
+              protocolCode: H2_CANCEL,
+            });
     this.#failStream(s, err);
     this.#streams.delete(streamId);
     try {
@@ -1017,6 +1021,21 @@ export class H2ConnectionPool {
    */
   add(origin: string, entry: H2PoolEntry): void {
     this.#entries.set(origin, entry);
+  }
+  /**
+   * Forget `entry` without closing it, if it is still the one pooled for
+   * `origin`. For a caller that already owns and closes the connection, so a
+   * second, later close cannot reach a descriptor number since reused.
+   *
+   * ```ts
+   * import { H2ConnectionPool } from 'internal:net/http/pool';
+   * const pool = new H2ConnectionPool();
+   * // after pool.add(origin, entry) and a failed first send:
+   * // pool.remove(origin, entry);
+   * ```
+   */
+  remove(origin: string, entry: H2PoolEntry): void {
+    if (this.#entries.get(origin) === entry) this.#entries.delete(origin);
   }
   /**
    * Remove and close a single origin entry.

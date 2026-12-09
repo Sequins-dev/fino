@@ -779,6 +779,59 @@ describe('Serialization', () => {
     t.ok(text.startsWith('POST /path HTTP/1.1\r\n'), 'request line correct');
     t.ok(text.includes('4\r\ndata\r\n'), 'chunked body is framed');
   });
+  it('serializeRequest — an empty stream chunk never frames as the terminator', async (t) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encodeUtf8('a'));
+        controller.enqueue(new Uint8Array(0));
+        controller.enqueue(encodeUtf8('GET /smuggled HTTP/1.1\r\nhost: x\r\n\r\n'));
+        controller.close();
+      },
+    });
+    const req = new Request('http://example.com/up', {
+      method: 'POST',
+      body,
+      duplex: 'half',
+    } as RequestInit);
+    const text = decodeUtf8(await collectBody(serializeRequest(req as never)));
+    t.equal(text.split('0\r\n\r\n').length - 1, 1, 'exactly one terminator');
+    t.ok(text.endsWith('0\r\n\r\n'), 'and it ends the message');
+    const parsed = await (Request as any).from(
+      serializeRequest(
+        new Request('http://example.com/up', {
+          method: 'POST',
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encodeUtf8('a'));
+              controller.enqueue(new Uint8Array(0));
+              controller.enqueue(encodeUtf8('b'));
+              controller.close();
+            },
+          }),
+          duplex: 'half',
+        } as RequestInit) as never,
+      ),
+    );
+    t.equal(await parsed.text(), 'ab', 'the body after the empty chunk stays in the request');
+  });
+  it('serializeResponse — an empty stream chunk never frames as the terminator', async (t) => {
+    const res = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encodeUtf8('a'));
+          controller.enqueue(new Uint8Array(0));
+          controller.enqueue(encodeUtf8('b'));
+          controller.close();
+        },
+      }),
+      { headers: { 'transfer-encoding': 'chunked' } },
+    );
+    (res as any)._version = 'HTTP/1.1';
+    const text = decodeUtf8(await collectBody(serializeResponse(res as never)));
+    t.ok(text.includes('transfer-encoding: chunked\r\n'), 'the response is chunked');
+    t.equal(text.split('0\r\n\r\n').length - 1, 1, 'exactly one terminator');
+    t.ok(text.endsWith('1\r\na\r\n1\r\nb\r\n0\r\n\r\n'), 'both data chunks precede it');
+  });
   it('serializeRequest — GET has no body', async (t) => {
     const req = new Request('http://example.com/');
     const bytes = await collectBody(serializeRequest(req));

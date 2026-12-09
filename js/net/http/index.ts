@@ -3923,7 +3923,10 @@ function _buildRequestHead(req: Request, chunked: boolean): string {
   head += '\r\n';
   return head;
 }
-/** Encode a single data chunk in HTTP chunked transfer-encoding format. */
+/**
+ * Encode a single non-empty data chunk in HTTP chunked transfer-encoding
+ * format. Callers skip empty chunks: a zero-length frame is the terminator.
+ */
 function _chunkedFrame(bytes: Uint8Array, arena?: Arena): Uint8Array {
   const hex = bytes.byteLength.toString(16);
   const totalLen = hex.length + 2 + bytes.byteLength + 2;
@@ -3978,6 +3981,10 @@ export async function* serializeResponse(res: Response, arena?: Arena): AsyncGen
   const body = res.body;
   if (body !== null) {
     for await (const chunk of body) {
+      // A zero-length chunk frame is the last-chunk marker; emitting one
+      // mid-body would end the message early and let the rest be parsed as
+      // a new message on the same connection.
+      if (chunk.byteLength === 0) continue;
       yield isChunked ? _chunkedFrame(chunk, arena) : chunk;
     }
   }
@@ -4019,6 +4026,9 @@ export async function* serializeRequest(req: Request, arena?: Arena): AsyncGener
   const body = req.body;
   if (body !== null) {
     for await (const chunk of body) {
+      // An empty chunk would frame as the `0\r\n\r\n` terminator and end the
+      // request early, smuggling what follows as a second request.
+      if (chunk.byteLength === 0) continue;
       yield chunked ? _chunkedFrame(chunk, arena) : chunk;
     }
   }

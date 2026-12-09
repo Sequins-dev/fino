@@ -134,6 +134,7 @@ import { _getBlobBytes } from './blob.ts';
 import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
+import { ReadableStream, isReadableStreamDisturbed } from './webstreams.ts';
 import { timeoutError, withAbort, withDeadline } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
 // ---------------------------------------------------------------------------
@@ -215,6 +216,13 @@ export interface FetchInit {
    * requests must not have a body.
    */
   body?: unknown;
+  /**
+   * Request duplex mode. Required as `'half'` when `body` is a
+   * `ReadableStream`, exactly as in the Fetch Standard's `Request`
+   * constructor; any other value throws a TypeError. Half-duplex means the
+   * whole request body is sent before the response body is consumed.
+   */
+  duplex?: 'half';
   /**
    * Abort signal used to cancel connection setup, redirects, uploads, and
    * streaming response reads. Rejects with `signal.reason`.
@@ -1113,8 +1121,9 @@ async function _singleFetch(
       const outReq = new Request(url, {
         method,
         headers: new Headers(headers),
-        body: body !== null ? (body as any) : undefined,
+        body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
         trailers: trailers ?? undefined,
+        duplex: 'half',
         signal,
       } as any);
       _appendTrustedHeaders(outReq, trustedHeaders);
@@ -1140,8 +1149,9 @@ async function _singleFetch(
       const outReq = new Request(url, {
         method,
         headers: reqHeaders,
-        body: body !== null ? (body as any) : undefined,
+        body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
         trailers: trailers ?? undefined,
+        duplex: 'half',
         signal,
       } as any);
       _appendTrustedHeaders(outReq, trustedHeaders);
@@ -1373,12 +1383,22 @@ async function _singleFetch(
       const outReq = new Request(url, {
         method,
         headers: new Headers(headers),
-        body: body !== null ? (body as any) : undefined,
+        body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
         trailers: trailers ?? undefined,
+        duplex: 'half',
         signal,
       } as any);
       _appendTrustedHeaders(outReq, trustedHeaders);
-      const response = await entry.send(outReq);
+      let response: Response;
+      try {
+        response = await entry.send(outReq);
+      } catch (error) {
+        // The socket closes below, so the entry pooled for it must go too or
+        // the next request to this origin is sent on a dead connection. Only
+        // forget it: the socket close is the one close of this descriptor.
+        _h2Pool.remove(effectivePoolKey, entry);
+        throw error;
+      }
       return {
         response,
         sock: null,
@@ -1406,8 +1426,9 @@ async function _singleFetch(
     const outReq = new Request(url, {
       method,
       headers: reqHeaders,
-      body: body !== null ? (body as any) : undefined,
+      body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
       trailers: trailers ?? undefined,
+      duplex: 'half',
       signal,
     } as any);
     _appendTrustedHeaders(outReq, trustedHeaders);
@@ -1666,6 +1687,65 @@ async function _buildFinalResponseWithIntegrity(
 // Public API
 // ---------------------------------------------------------------------------
 /**
+ * Bind a streaming upload to the request's abort signal.
+ *
+ * Aborting a fetch must cancel its `ReadableStream` body with the signal's
+ * reason even while the transport is parked on a pending read (a producer
+ * that never yields again). The drivers iterate the body deep inside their
+ * serializers where that read cannot be interrupted, so the stream is wrapped
+ * here, once, in a pull-through stream (`highWaterMark: 0`, so upload
+ * backpressure is unchanged) whose reader the signal can cancel.
+ */
+function _abortableUpload(body: unknown, signal: MinimalAbortSignal | null): unknown {
+  if (signal === null || !(body instanceof ReadableStream)) return body;
+  const reader = body.getReader() as {
+    read(): Promise<{ done: boolean; value?: Uint8Array }>;
+    cancel(reason?: unknown): Promise<void>;
+  };
+  const onAbort = () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  const detach = () => signal.removeEventListener('abort', onAbort);
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
+  const source = {
+    async pull(controller: { enqueue(chunk: Uint8Array): void; close(): void }) {
+      try {
+        const result = await reader.read();
+        if (result.done) {
+          detach();
+          controller.close();
+        } else controller.enqueue(result.value!);
+      } catch (error) {
+        detach();
+        throw error;
+      }
+    },
+    cancel(reason: unknown) {
+      detach();
+      return reader.cancel(reason);
+    },
+  };
+  return new ReadableStream(source as never, { highWaterMark: 0 } as never);
+}
+/**
+ * Apply the Fetch Standard Request-constructor duplex checks to `init`.
+ * The wire requests built below always pass `duplex: 'half'`, so the caller's
+ * opt-in has to be enforced here, once, at the public boundary.
+ */
+function _validateDuplex(init: FetchInit): void {
+  if (init.duplex !== undefined && init.duplex !== 'half') {
+    throw new TypeError('fetch: Request duplex must be "half"');
+  }
+  if (!(init.body instanceof ReadableStream)) return;
+  if (init.duplex !== 'half') {
+    throw new TypeError('fetch: Request with ReadableStream body requires duplex: "half"');
+  }
+  if (init.body.locked || isReadableStreamDisturbed(init.body)) {
+    throw new TypeError('fetch: Request body stream is disturbed or locked');
+  }
+}
+/**
  * Fetch a resource over HTTP or HTTPS.
  *
  * Follows the WHATWG Fetch API core flow with Fino Request, Response, and
@@ -1749,6 +1829,7 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
   }
   // Apply init overrides
   if (init) {
+    _validateDuplex(init);
     if (init.method !== undefined) baseMethod = _normalizeFetchMethod(String(init.method));
     if (init.headers !== undefined) baseHeaders = new Headers(init.headers)._setGuard('request');
     if (init.body !== undefined) baseBody = init.body;

@@ -404,6 +404,15 @@ export interface HttpRequestInit {
    */
   body?: unknown;
   /**
+   * Request duplex mode, accepted for Fetch compatibility.
+   *
+   * `HttpClient` always streams request bodies half-duplex (the whole body is
+   * sent before the response is consumed), so a `ReadableStream` or async
+   * iterable body works with or without this field. The only accepted value is
+   * `'half'`; anything else rejects with a `TypeError`.
+   */
+  duplex?: 'half';
+  /**
    * Abort signal observed by the underlying transport.
    */
   signal?: MinimalAbortSignal | null;
@@ -1629,6 +1638,9 @@ export class HttpSession {
     const legacyRetry = LEGACY_RETRY_UNSET.every((key) => retry[key] === undefined);
     const retryStatuses = new Set(legacyRetry ? [] : (retry.statuses ?? DEFAULT_RETRY_STATUSES));
     const maxRetryAfterMs = retry.maxRetryAfterMs ?? retry.maxDelayMs ?? 3e4;
+    if (init.duplex !== undefined && init.duplex !== 'half') {
+      throw new TypeError('HttpClient request duplex must be "half"');
+    }
     const replayable = isReplayable(init.body);
     const userSignal = init.signal ?? null;
     if (userSignal?.aborted) throw userSignal.reason;
@@ -1722,6 +1734,9 @@ export class HttpSession {
             method,
             headers,
             body: init.body,
+            // Streaming bodies are always sent half-duplex; Fetch requires the
+            // caller to opt in explicitly, HttpClient does not.
+            duplex: 'half',
             signal: controller.signal,
             redirect: init.redirect,
             integrity: init.integrity,
