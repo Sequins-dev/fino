@@ -1449,7 +1449,14 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
       t.equal(await first.text(), 'healthy');
       const connectionId = first.connection?.id;
       const broken = await session.request({ path: '/broken' });
-      await t.rejects(() => withTimeout(broken.text(), 'broken body settles'));
+      // main rejects within milliseconds; a missing RESET_STREAM leaves the
+      // read hanging until the idle timeout. The bound's own error must not
+      // be what satisfies the rejection.
+      await t.rejects(
+        () => withTimeout(broken.text(), 'broken body never settled', 1e3),
+        (error) => !/never settled/.test(String(error)),
+        'the broken stream is reset, not left to time out',
+      );
       const after = await session.request({ path: '/after' });
       t.equal(await after.text(), 'healthy', 'the connection still serves requests');
       t.equal(after.connection?.id, connectionId, 'on the same connection');

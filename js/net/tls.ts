@@ -362,29 +362,30 @@ export class TlsReader extends BufferedBytesReader {
    */
   #fd: number;
   #needsReadable = false;
-  #socketClosed: () => boolean;
+  #ownsFd: () => boolean;
   /**
    * Wrap OpenSSL state and a non-blocking fd as a TLS reader.
    *
    * The reader does not own the SSL pointer by itself; the close callback
-   * coordinates cleanup with the paired `TlsWriter`. `socketClosed` reports
-   * whether the owning socket already released `fd`, after which the number
-   * may belong to another descriptor and its watches must not be touched.
+   * coordinates cleanup with the paired `TlsWriter`. `ownsFd` reports whether
+   * `fd` and the shared SSL state still belong to the owning socket, with the
+   * same meaning as `FdReader`'s: once it is false the number may belong to
+   * another descriptor, so neither its watches nor the SSL object are touched.
    *
    * ```ts no_run
-   * const reader = new TlsReader(ssl, fd, onClose, () => socket.closed);
+   * const reader = new TlsReader(ssl, fd, onClose, () => !socket.closed);
    * ```
    */
   constructor(
     ssl: object,
     fd: number,
     onClose: () => void | Promise<void>,
-    socketClosed: () => boolean = () => false,
+    ownsFd: () => boolean = () => true,
   ) {
     super(onClose);
     this.#ssl = ssl;
     this.#fd = fd;
-    this.#socketClosed = socketClosed;
+    this.#ownsFd = ownsFd;
   }
   /**
    * Underlying socket file descriptor.
@@ -397,10 +398,10 @@ export class TlsReader extends BufferedBytesReader {
     return this.#fd;
   }
   #released(): boolean {
-    return this.closed || this.#socketClosed();
+    return this.closed || !this.#ownsFd();
   }
   override async close(): Promise<void> {
-    if (!this.closed && !this.#socketClosed()) {
+    if (!this.closed && this.#ownsFd()) {
       loop.removeRead(this.#fd);
       loop.removeWrite(this.#fd);
     }
@@ -527,23 +528,23 @@ export class TlsWriter extends BufferedBytesWriter {
    * Wrap OpenSSL state and a non-blocking fd as a TLS writer.
    *
    * The writer shares SSL ownership with a `TlsReader`; cleanup runs through
-   * the supplied close callback.
+   * the supplied close callback. `ownsFd` has `TlsReader`'s meaning.
    *
    * ```ts no_run
-   * const writer = new TlsWriter(ssl, fd, onClose);
+   * const writer = new TlsWriter(ssl, fd, onClose, () => !socket.closed);
    * ```
    */
-  #socketClosed: () => boolean;
+  #ownsFd: () => boolean;
   constructor(
     ssl: object,
     fd: number,
     onClose: () => void | Promise<void>,
-    socketClosed: () => boolean = () => false,
+    ownsFd: () => boolean = () => true,
   ) {
     super(onClose);
     this.#ssl = ssl;
     this.#fd = fd;
-    this.#socketClosed = socketClosed;
+    this.#ownsFd = ownsFd;
   }
   /**
    * Underlying socket file descriptor.
@@ -581,7 +582,7 @@ export class TlsWriter extends BufferedBytesWriter {
       // The shared SSL* is freed when the owning TlsSocket closes (including a
       // forced server close while this write waits for the peer). Check before
       // every SSL call, since a wait below can outlive the socket.
-      if (this.#socketClosed()) throw new Error('TLS socket closed during write');
+      if (!this.#ownsFd()) throw new Error('TLS socket closed during write');
       const slice = off === 0 ? buf : buf.subarray(off);
       const n = openssl.sslWrite(this.#ssl, slice, slice.byteLength);
       if (n > 0) {
@@ -595,12 +596,16 @@ export class TlsWriter extends BufferedBytesWriter {
         // The timeout ensures cleanup (sslWrite → SSL_ERROR_SYSCALL → throw)
         // rather than hanging and leaking the fd.
         const t = loop.timeout(100);
-        await Promise.race([loop.writable(this.#fd), t]);
-        t.cancel();
-        // After a forced close the fd number may already belong to another
-        // socket; withdrawing "its" watch would strand that socket's write.
-        if (this.#socketClosed()) throw new Error('TLS socket closed during write');
-        loop.removeWrite(this.#fd);
+        const ready = loop.writableOrAbort(this.#fd);
+        try {
+          await Promise.race([ready, t]);
+        } finally {
+          t.cancel();
+          // After a forced close the fd number may already belong to another
+          // socket; withdrawing "its" watch would strand that socket's write.
+          if (this.#ownsFd()) ready.cancel();
+        }
+        if (!this.#ownsFd()) throw new Error('TLS socket closed during write');
         if (this.closed) throw new Error('TlsWriter closed during write');
         continue;
       }
@@ -789,8 +794,8 @@ export class TlsSocket extends Socket {
       this.#closeTls();
     };
     return [
-      new TlsReader(ssl, this.fd, onBothClosed, () => this.#tlsClosed || this.closed),
-      new TlsWriter(ssl, this.fd, onBothClosed, () => this.#tlsClosed),
+      new TlsReader(ssl, this.fd, onBothClosed, () => !this.#tlsClosed && !this.closed),
+      new TlsWriter(ssl, this.fd, onBothClosed, () => !this.#tlsClosed),
     ];
   }
   /**

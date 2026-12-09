@@ -1056,6 +1056,15 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
    * OpenSSL calls them from inside SSL_accept, so this must run only once no
    * handshake can still be in progress: after the drain, when every
    * connection has settled or been force-closed (which frees its SSL).
+   *
+   * This ordering is defense in depth and has no regression test of its own.
+   * SSL_accept is a synchronous FFI call, and the handshake loop checks the
+   * closing signal before every call, so once closing aborts the parked
+   * handshakes no SSL_accept can start again. Releasing earlier is therefore
+   * only observable together with a missing handshake abort, which the
+   * stalled-handshake and ALPN use-after-free tests already cover. Keeping it
+   * after the drain still protects any future call path into OpenSSL (for
+   * example post-handshake client authentication) that the abort does not.
    */
   function releaseTls(): void {
     for (const callback of tlsCallbacks) {

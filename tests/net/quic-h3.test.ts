@@ -13,6 +13,8 @@ import { DiskFileSystem } from 'fino:file';
 import { H3ServerDriver } from 'internal:net/http/h3/server';
 import { H3ClientSession } from 'internal:net/http/h3/client';
 import { Nghttp3Session } from 'internal:net/http/h3/session';
+import { quicIncomingStreamHook } from 'internal:net/quic/endpoint';
+import * as loop from 'internal:runtime/loop';
 import { WebTransport } from 'fino:net/http/webtransport';
 import {
   CLOSE_WEBTRANSPORT_SESSION_CAPSULE_TYPE,
@@ -981,6 +983,52 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
       await server.close();
     }
   });
+  it('public server close leaves no referenced timer behind when the peer closes during shutdown', async (t) => {
+    if (!available) return;
+    const timersBefore = loop._activeHandleCounts().referencedTimers;
+    const server = await h3Serve(
+      {
+        port: 0,
+        hostname: '127.0.0.1',
+        certificateFile: TEST_CERT,
+        privateKeyFile: TEST_KEY,
+      },
+      () => new Response('ok'),
+    );
+    const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
+    try {
+      const conn = await endpoint.connect({
+        address: { family: 'ipv4', ip: '127.0.0.1', port: server.port },
+        alpnProtocols: ['h3'],
+        serverName: 'localhost',
+        verifyPeer: false,
+      });
+      const session = await H3ClientSession.create(conn);
+      const response = await session.request(`https://localhost:${server.port}/ready`);
+      t.equal(await response.text(), 'ok', 'the server driver is serving the connection');
+      // The server's close starts each driver's graceful shutdown, whose RTT
+      // wait is still pending when the peer's connection close ends the driver.
+      const closing = server.close();
+      session.close();
+      await endpoint.close();
+      // The bound's own timer is cleared before counting.
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        closing,
+        new Promise((_, reject) => {
+          bound = setTimeout(() => reject(new Error('server close never settled')), 5_000);
+        }),
+      ]).finally(() => clearTimeout(bound));
+      t.equal(
+        loop._activeHandleCounts().referencedTimers,
+        timersBefore,
+        'server close resolves without a referenced shutdown timer pending',
+      );
+    } finally {
+      await endpoint.close();
+      await server.close();
+    }
+  });
   it('public serve() and fetch() complete a real UDP POST round-trip', async (t) => {
     if (!available) return;
     let method = '';
@@ -1293,6 +1341,128 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
       await pipe.pumpUntil(serverDone);
     } finally {
       for (const subscription of subscriptions) subscription.dispose();
+      await pipe.close();
+    }
+  });
+  it('releases per-stream input tracking once failed and reset streams end', async (t) => {
+    if (!available) return;
+    const pipe = h3Pipe();
+    try {
+      const { client: clientConn, server: serverConn } = await h3Handshake(pipe);
+      const driver = new H3ServerDriver();
+      const uploadSeen = Promise.withResolvers<void>();
+      const serverDone = driver.run(serverConn, async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path === '/upload') {
+          uploadSeen.resolve();
+          // Wait on a request body the client will abandon before its FIN.
+          await request.arrayBuffer().catch(() => {});
+          return new Response('unreachable');
+        }
+        if (path !== '/broken') return new Response('healthy');
+        return new Response({
+          [Symbol.asyncIterator]: async function* () {
+            yield new TextEncoder().encode('partial');
+            throw new Error('producer failed');
+          },
+        } as never);
+      });
+      const session = await pipe.pumpUntil(H3ClientSession.create(clientConn));
+      for (let i = 0; i < 3; i++) {
+        const broken = await pipe.pumpUntil(session.request('https://localhost/broken'));
+        await t.rejects(() => pipe.pumpUntil(broken.text()), undefined, 'the failed body rejects');
+      }
+      // A request whose upload the client resets: its input never sees FIN,
+      // so only the driver's read loop ending can release its tracking.
+      const controller = new AbortController();
+      const upload = session.request('https://localhost/upload', {
+        method: 'POST',
+        body: {
+          async *[Symbol.asyncIterator]() {
+            yield new Uint8Array(16);
+            await new Promise(() => {});
+          },
+        } as never,
+        signal: controller.signal,
+      });
+      void upload.catch(() => {});
+      await pipe.pumpUntil(uploadSeen.promise);
+      controller.abort(new Error('client gave up'));
+      await t.rejects(() => pipe.pumpUntil(upload), /client gave up/);
+      const healthy = await pipe.pumpUntil(session.request('https://localhost/after'));
+      t.equal(await pipe.pumpUntil(healthy.text()), 'healthy', 'the connection still serves');
+      await pipe.runUntilSettled();
+      t.equal(driver.trackedStreamInputs, 0, 'no stream input stays tracked');
+      session.close();
+      clientConn.destroy();
+      await pipe.pumpUntil(serverDone);
+    } finally {
+      await pipe.close();
+    }
+  });
+  it('a local read shutdown and the reset answering it do not abort the request', async (t) => {
+    // ngtcp2 reports this side's own read shutdown (stopSending) as a
+    // stop-sending event, and the peer answers STOP_SENDING by resetting its
+    // sending side (RFC 9114 section 4.1.2). Neither is the client leaving.
+    if (!available) return;
+    const pipe = h3Pipe();
+    try {
+      const { client: clientConn, server: serverConn } = await h3Handshake(pipe);
+      const driver = new H3ServerDriver();
+      const gate = Promise.withResolvers<void>();
+      const firstChunkSent = Promise.withResolvers<void>();
+      let abortReason: string | null = null;
+      const serverDone = driver.run(serverConn, (request) => {
+        request.signal.addEventListener(
+          'abort',
+          () => (abortReason = String(request.signal.reason)),
+          { once: true },
+        );
+        return new Response({
+          [Symbol.asyncIterator]: async function* () {
+            yield new TextEncoder().encode('first;');
+            firstChunkSent.resolve();
+            await gate.promise;
+          },
+        } as never);
+      });
+      let requestStream: QuicStream | null = null;
+      const conn = serverConn as unknown as Record<symbol, (stream: QuicStream) => void>;
+      const hook = conn[quicIncomingStreamHook]!;
+      conn[quicIncomingStreamHook] = (stream) => {
+        if (stream.direction === 'bidirectional') requestStream ??= stream;
+        hook(stream);
+      };
+      const session = await pipe.pumpUntil(H3ClientSession.create(clientConn));
+      // The upload stays open, so the server's read side is still live when
+      // it shuts it down.
+      const uploadGate = Promise.withResolvers<void>();
+      await pipe.pumpUntil(
+        session.request('https://localhost/', {
+          method: 'POST',
+          body: {
+            async *[Symbol.asyncIterator]() {
+              yield new Uint8Array(8);
+              await uploadGate.promise;
+            },
+          } as never,
+        }),
+      );
+      await pipe.pumpUntil(firstChunkSent.promise);
+      t.ok(requestStream !== null, 'the request stream was captured');
+      const peerReset = new Promise<void>((resolve) => {
+        requestStream!.addEventListener('reset', () => resolve(), { once: true });
+      });
+      requestStream!.stopSending(0);
+      await pipe.pumpUntil(peerReset);
+      await pipe.runUntilSettled();
+      t.equal(abortReason, null, 'the request was not aborted');
+      gate.resolve();
+      uploadGate.resolve();
+      session.close();
+      clientConn.destroy();
+      await pipe.pumpUntil(serverDone);
+    } finally {
       await pipe.close();
     }
   });
@@ -3374,6 +3544,159 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
       clientConn.destroy();
     } finally {
       await pipe.close();
+    }
+  });
+});
+// An in-memory nghttp3 client/server pair: each session's QUIC writers queue
+// bytes that pump() delivers to the peer session, so session behavior can be
+// driven without a transport.
+function nghttp3Pair(server: Record<string, unknown> = {}) {
+  const noop = () => {};
+  const base = {
+    onBeginHeaders: noop,
+    onRecvHeader: noop,
+    onEndHeaders: noop,
+    onBeginTrailers: noop,
+    onRecvTrailer: noop,
+    onEndTrailers: noop,
+    onRecvData: noop,
+    onEndStream: noop,
+    onStreamClose: noop,
+    onResetStream: noop,
+  };
+  const serverSession = Nghttp3Session.createServer({ ...base, ...server } as never);
+  const clientSession = Nghttp3Session.createClient(base as never);
+  const outbox: Array<{ to: Nghttp3Session; streamId: bigint; data: Uint8Array | null }> = [];
+  const writer = (to: Nghttp3Session, streamId: bigint) => ({
+    write: async (data: Uint8Array) => void outbox.push({ to, streamId, data: data.slice() }),
+    writeSync: (data: Uint8Array) => void outbox.push({ to, streamId, data: data.slice() }),
+    close: async () => void outbox.push({ to, streamId, data: null }),
+    closeSync: () => void outbox.push({ to, streamId, data: null }),
+  });
+  const bind = (session: Nghttp3Session, peer: Nghttp3Session, ids: bigint[]) => {
+    for (const id of ids) session.addQuicStream(id, writer(peer, id));
+    session.bindControlStream(ids[0]!);
+    session.bindQpackStreams(ids[1]!, ids[2]!);
+  };
+  bind(clientSession, serverSession, [2n, 6n, 10n]);
+  bind(serverSession, clientSession, [3n, 7n, 11n]);
+  const pump = () => {
+    for (let round = 0; round < 20; round++) {
+      if (!clientSession.isClosed) clientSession.drainWrites();
+      if (!serverSession.isClosed) serverSession.drainWrites();
+      if (outbox.length === 0) return;
+      for (const { to, streamId, data } of outbox.splice(0)) {
+        if (to.isClosed) continue;
+        if (data === null) to.endStream(streamId);
+        else if (data.byteLength > 0) to.receiveStreamData(streamId, data);
+      }
+    }
+  };
+  const openRequest = (streamId: bigint, body?: Uint8Array) => {
+    clientSession.addQuicStream(streamId, writer(serverSession, streamId));
+    serverSession.addQuicStream(streamId, writer(clientSession, streamId));
+    clientSession.submitRequest(
+      streamId,
+      [
+        [':method', body === undefined ? 'GET' : 'POST'],
+        [':scheme', 'https'],
+        [':authority', 'localhost'],
+        [':path', '/'],
+      ],
+      body,
+    );
+  };
+  return {
+    clientSession,
+    serverSession,
+    pump,
+    openRequest,
+    deliver: (streamId: bigint, data: Uint8Array) =>
+      serverSession.receiveStreamData(streamId, data),
+    close() {
+      clientSession.close();
+      serverSession.close();
+    },
+  };
+}
+describe('Nghttp3Session native lifetime and stream bookkeeping', () => {
+  it('defers the native free when a callback closes the session mid-read', (t) => {
+    if (!h3Available) return;
+    let pair!: ReturnType<typeof nghttp3Pair>;
+    let closedInside = false;
+    const after: string[] = [];
+    pair = nghttp3Pair({
+      onEndHeaders() {
+        // nghttp3 is still inside nghttp3_conn_read_stream2 here, with the
+        // body and FIN of the same input still to parse.
+        pair.serverSession.close();
+        closedInside = true;
+      },
+      onRecvData() {
+        after.push('data');
+      },
+      onEndStream() {
+        after.push('end');
+      },
+    });
+    try {
+      pair.openRequest(0n, new Uint8Array(64).fill(0x61));
+      pair.pump();
+      t.ok(closedInside, 'the callback ran and closed the session');
+      t.deepEqual(after, ['data'], 'nghttp3 finished its pass on the live connection');
+      t.ok(pair.serverSession.isClosed, 'the session reports closed');
+      t.throws(() => pair.serverSession.drainWrites(), /session closed/);
+    } finally {
+      pair.close();
+    }
+  });
+  it('defers the native free when cancelStream runs a callback that closes the session', (t) => {
+    if (!h3Available) return;
+    let pair!: ReturnType<typeof nghttp3Pair>;
+    const closed: bigint[] = [];
+    pair = nghttp3Pair({
+      onStreamClose(streamId: bigint) {
+        // nghttp3_conn_close_stream calls stream_close synchronously.
+        closed.push(streamId);
+        pair.serverSession.close();
+      },
+    });
+    try {
+      pair.openRequest(0n);
+      pair.pump();
+      pair.serverSession.cancelStream(0n);
+      t.deepEqual(closed, [0n], 'stream_close ran inside cancelStream');
+      t.ok(pair.serverSession.isClosed);
+    } finally {
+      pair.close();
+    }
+  });
+  it('tracks cancelled-stream discards only while the stream input is open', (t) => {
+    if (!h3Available) return;
+    const pair = nghttp3Pair();
+    try {
+      pair.openRequest(0n, new Uint8Array(4));
+      // Withhold the client's FIN so the server's input stays open.
+      pair.clientSession.drainWrites();
+      pair.serverSession.drainWrites();
+      t.equal(pair.serverSession.trackedStreamInputs, 1, 'a registered stream has open input');
+      pair.serverSession.cancelStream(0n);
+      t.equal(pair.serverSession.trackedStreamInputs, 2, 'the cancel keeps a discard entry');
+      t.doesNotThrow(
+        () => pair.deliver(0n, new Uint8Array([0, 1, 0x61])),
+        undefined,
+        'late input after the cancel is discarded',
+      );
+      pair.serverSession.streamInputClosed(0n);
+      t.equal(pair.serverSession.trackedStreamInputs, 0, 'the input ending drops both entries');
+
+      pair.openRequest(4n);
+      pair.pump();
+      t.equal(pair.serverSession.trackedStreamInputs, 0, 'a FIN ends the input');
+      pair.serverSession.cancelStream(4n);
+      t.equal(pair.serverSession.trackedStreamInputs, 0, 'cancelling after FIN tracks nothing');
+    } finally {
+      pair.close();
     }
   });
 });

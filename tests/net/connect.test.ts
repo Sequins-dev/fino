@@ -673,6 +673,73 @@ describe('dial over loopback', () => {
     }
   });
 
+  it('a TlsWriter woken after a forced close leaves the reused descriptor alone', async (t) => {
+    const context = createTlsServerContext({
+      cert: new URL('./fixtures/test.crt', import.meta.url).pathname,
+      key: new URL('./fixtures/test.key', import.meta.url).pathname,
+    });
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const plainListener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const cleanup: Array<{ close(): void }> = [listener, plainListener];
+    try {
+      const accepted = (async () => {
+        const tcp = await listener.accept();
+        return TlsSocket.accept(tcp!.fd, context.ctx);
+      })();
+      const client = await TlsSocket.connect(listener.address, { rejectUnauthorized: false });
+      cleanup.push(client);
+      const server = await accepted;
+      const fd = server.fd;
+      const [, tlsWriter] = server.split();
+      // The client never reads, so SSL_write parks on WANT_WRITE; its wait
+      // wakes on a 100 ms timer even after the socket is gone.
+      const stale = (async () => {
+        await tlsWriter.write(new Uint8Array(32 * 1024 * 1024));
+        await tlsWriter.flush();
+      })();
+      void stale.catch(() => {});
+      await loop.timeout(30);
+      server.close();
+      // Reuse the descriptor number for a plain socket whose own write parks
+      // on writability before the stale TLS writer wakes.
+      const dialed = await Socket.connect(plainListener.address);
+      cleanup.push(dialed);
+      const peer = (await plainListener.accept())!;
+      cleanup.push(peer);
+      const reused = dialed.fd === fd ? dialed : peer.fd === fd ? peer : null;
+      if (reused === null) {
+        t.ok(true, 'the descriptor number was not reused; nothing to observe');
+        return;
+      }
+      const other = reused === dialed ? peer : dialed;
+      const [, writer] = reused.split();
+      const payload = 16 * 1024 * 1024;
+      const writing = (async () => {
+        await writer.write(new Uint8Array(payload));
+        await writer.flush();
+      })();
+      await t.rejects(
+        () => within(stale, 2_000, 'the stale write'),
+        /TLS socket closed during write/,
+      );
+      // Only now start draining: the parked write needs its writability watch.
+      const [reader] = other.split();
+      let received = 0;
+      const draining = (async () => {
+        for await (const chunk of reader as AsyncIterable<Uint8Array>) {
+          received += chunk.byteLength;
+          if (received >= payload) return;
+        }
+      })();
+      await within(writing, 5_000, "the reused descriptor's parked write");
+      await within(draining, 5_000, 'draining the reused socket');
+      t.equal(received, payload, "the stale writer kept the new socket's write watch");
+    } finally {
+      for (const c of cleanup.reverse()) c.close();
+      for (const callback of context.callbacks) (callback as { close?: () => void }).close?.();
+    }
+  });
+
   it('a TlsReader closed after its socket leaves the reused descriptor alone', async (t) => {
     const context = createTlsServerContext({
       cert: new URL('./fixtures/test.crt', import.meta.url).pathname,

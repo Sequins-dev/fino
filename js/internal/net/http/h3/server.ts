@@ -308,6 +308,19 @@ export class H3ServerDriver {
   #inFlight: Set<Promise<void>> | null = null;
   #webTransports: Map<bigint, WebTransport> | null = null;
   #shutdownPromise: Promise<void> | null = null;
+  // Ends the shutdown's RTT wait early once the connection is gone, so a
+  // finished driver never leaves that referenced timer pending.
+  #endShutdownWait: (() => void) | null = null;
+  /**
+   * Request streams whose input the session still tracks (open, or awaiting
+   * input discarded after a cancel); zero once every stream's input ended.
+   * For leak tests.
+   *
+   * @internal
+   */
+  get trackedStreamInputs(): number {
+    return this.#session?.trackedStreamInputs ?? 0;
+  }
   /**
    * Stop accepting new requests on this connection and wait for accepted
    * request streams to drain after sending GOAWAY. Idempotent.
@@ -323,7 +336,16 @@ export class H3ServerDriver {
       // handler completion so graceful shutdown does not add serial latency.
       const rttMs = this.#connection?.stats.smoothedRttMs ?? 0;
       await Promise.all([
-        new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.ceil(rttMs * 2)))),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(end, Math.max(1, Math.ceil(rttMs * 2)));
+          function end(): void {
+            clearTimeout(timer);
+            resolve();
+          }
+          this.#endShutdownWait = end;
+        }).finally(() => {
+          this.#endShutdownWait = null;
+        }),
         (async () => {
           while (this.#inFlight !== null && this.#inFlight.size > 0) {
             await Promise.allSettled([...this.#inFlight]);
@@ -885,7 +907,16 @@ export class H3ServerDriver {
           // for either. ('stopsending' events are this side's own read
           // shutdown, so they are deliberately not treated as the client
           // leaving.) abandon() is a no-op once the exchange has completed.
-          stream.addEventListener('reset', () => abandon(sid, 'RESET_STREAM'), { once: true });
+          // A reset that answers this side's own STOP_SENDING (RFC 9114 section
+          // 4.1.2 lets a server stop reading an upload it no longer needs) only
+          // ends the request body; the client still wants the response.
+          stream.addEventListener(
+            'reset',
+            () => {
+              if (!stream.readStopped) abandon(sid, 'RESET_STREAM');
+            },
+            { once: true },
+          );
           stream.addEventListener(
             'close',
             () => {
@@ -956,6 +987,8 @@ export class H3ServerDriver {
                 stream.reset(270);
               } catch {}
             }
+          } finally {
+            session.streamInputClosed(sid);
           }
         })();
       };
@@ -992,8 +1025,15 @@ export class H3ServerDriver {
     } finally {
       stopOnClosing();
       // A forced close skips the graceful drain: its handlers may never finish.
-      if (conn.state === 'closed' || forceSignal?.aborted === true) session.close();
-      else await this.shutdown();
+      if (conn.state === 'closed' || forceSignal?.aborted === true) {
+        session.close();
+        // A shutdown the server's closing started may still be waiting out its
+        // RTT window; the connection is gone, so end it and let it settle
+        // rather than resolve close with its timer pending.
+        this.#endShutdownWait?.();
+        this.#inFlight = null;
+        await this.#shutdownPromise?.catch(() => {});
+      } else await this.shutdown();
       this.#session = null;
       this.#inFlight = null;
       this.#webTransports = null;

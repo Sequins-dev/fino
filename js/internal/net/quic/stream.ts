@@ -582,9 +582,32 @@ export class QuicStream extends EventTarget {
   }
   #closeErrorCode: number | null = null;
   /**
+   * Whether this side has stopped reading the stream with `stopSending()`.
+   *
+   * A peer answers STOP_SENDING by resetting its sending side, so a later
+   * `'reset'` event on such a stream was requested by this side rather than
+   * being the peer abandoning the exchange.
+   *
+   * ```ts no_run
+   * stream.addEventListener('reset', () => {
+   *   if (!stream.readStopped) console.log('the peer aborted its request');
+   * });
+   * ```
+   */
+  get readStopped(): boolean {
+    return this.#readStopped;
+  }
+  /**
    * Application error code the stream closed with, once it has closed through
-   * RESET_STREAM or STOP_SENDING (in either direction); `null` while open or
-   * after a clean close where both sides finished with FIN.
+   * RESET_STREAM or STOP_SENDING in either direction.
+   *
+   * The code is not necessarily the peer's: once this side has stopped reading
+   * with `stopSending()`, the close reports this side's own code. A local
+   * `reset()` alone, on a stream whose incoming side then ends with FIN,
+   * reports `null`. `null` is also reported while the stream is open, after a
+   * clean close where both sides finished with FIN, and when the stream closed
+   * because its whole connection closed. Callers that must tell a peer abort
+   * from a local one should track their own resets and stop-sending calls.
    *
    * ```ts no_run
    * stream.addEventListener('close', () => {

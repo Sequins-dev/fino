@@ -144,6 +144,42 @@ describe('QUIC stream state conformance', () => {
       await pipe.close();
     }
   });
+  it("reports this side's own code after a local abort, and null after a connection close", async (t) => {
+    if (!quicAvailable) return;
+    const pipe = new QuicPipe();
+    try {
+      const { client, server } = await pipe.handshake();
+      const clientStream = await client.openBidirectionalStream();
+      const serverStreamPromise = server.acceptStream();
+      await clientStream.writer.write(encodeUtf8('request'));
+      await clientStream.writer.close();
+      const serverStream = await pipe.pumpUntil(serverStreamPromise);
+      const closed = new Promise<void>((resolve) => {
+        serverStream.addEventListener('close', () => resolve(), { once: true });
+      });
+      // Abandon the stream locally in both directions before reading its FIN.
+      serverStream.stopSending(0x10b);
+      serverStream.reset(0x10b);
+      await pipe.pumpUntil(closed);
+      t.equal(
+        serverStream.closeErrorCode,
+        0x10b,
+        'after a local stop-sending the close reports the local code',
+      );
+      const other = await client.openBidirectionalStream();
+      const otherServerPromise = server.acceptStream();
+      await other.writer.write(encodeUtf8('second'));
+      const otherServer = await pipe.pumpUntil(otherServerPromise);
+      const otherClosed = new Promise<void>((resolve) => {
+        otherServer.addEventListener('close', () => resolve(), { once: true });
+      });
+      server.destroy();
+      await pipe.pumpUntil(otherClosed);
+      t.equal(otherServer.closeErrorCode, null, 'a connection close reports no stream code');
+    } finally {
+      await pipe.close();
+    }
+  });
 
   it('rejects peer reads when RESET_STREAM arrives before data', async (t) => {
     if (!quicAvailable) return;
