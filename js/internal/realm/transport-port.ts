@@ -22,6 +22,7 @@ import {
 import { nativeSend, nativeRecv } from 'internal:thread-port';
 import { sandboxPortRecv, sandboxPortSend } from 'internal:realm-native';
 import {
+  closeScheduledRealm,
   scheduledRealmRecv,
   scheduledRealmSend,
   recordRealmState,
@@ -119,6 +120,16 @@ export abstract class BaseTransportPort extends EventTarget {
    */
   protected _closed = false;
   /**
+   * True once the transport behind this port is gone for good: its peer has
+   * exited and the native handle it addressed has been released. Unlike
+   * {@link close}, which only ends application messaging, release also drops
+   * control frames that would otherwise be delivered after close, so no send
+   * can reach a retired handle.
+   *
+   * @internal
+   */
+  protected _released = false;
+  /**
    * Current onmessage handler, kept so reassignment can remove the previously
    * registered listener.
    *
@@ -159,6 +170,28 @@ export abstract class BaseTransportPort extends EventTarget {
     // port (such as a JSON-RPC peer) learn the other side is unreachable.
     if (!wasClosed) this.dispatchEvent(new PortEvent('close'));
   }
+  /**
+   * Retire the transport after its peer has exited.
+   *
+   * The port is marked released before it closes, so a send made from a
+   * `close` listener, or from any later task or microtask, is dropped rather
+   * than addressed to the released handle. Subclasses free the handle in
+   * {@link _onRelease}. Repeated calls are ignored.
+   *
+   * @internal
+   */
+  _release(): void {
+    if (this._released) return;
+    this._released = true;
+    this.close();
+    this._onRelease();
+  }
+  /**
+   * Subclass hook run once by {@link _release} after the port has closed.
+   *
+   * @internal
+   */
+  protected _onRelease(): void {}
   /**
    * Close the port when it leaves a `using` declaration's scope.
    */
@@ -274,7 +307,7 @@ export abstract class BaseTransportPort extends EventTarget {
     transferOrOpts?: Transferable[] | StructuredSerializeOptions,
     deliverWhenClosed = false,
   ): void {
-    if (this._closed && !deliverWhenClosed) {
+    if (this._released || (this._closed && !deliverWhenClosed)) {
       this.#trace('send-closed', envelope);
       return;
     }
@@ -571,6 +604,11 @@ export interface RealmLink {
   drain(): RealmFrame[];
   /** Release transport-owned resources when the port closes. */
   close?(): void;
+  /**
+   * Free the handle this link addresses once its peer has exited. After this,
+   * {@link send} must never be called; {@link RealmPort} guarantees that.
+   */
+  release?(): void;
 }
 
 /**
@@ -621,6 +659,11 @@ export class RealmPort extends BaseTransportPort {
   protected override _onClose(): void {
     if (this.#link.wakeFd >= 0) removeRead(this.#link.wakeFd);
     this.#link.close?.();
+  }
+
+  /** @internal */
+  protected override _onRelease(): void {
+    this.#link.release?.();
   }
 
   /** Message error handler property. */
@@ -697,6 +740,7 @@ export function scheduledRealmLink(handle: number, wakeFd: number): RealmLink {
     supportsPortTransfer: true,
     send: (header, data, stores, ports) => scheduledRealmSend(handle, header, data, stores, ports),
     drain: () => scheduledRealmRecv(handle) as RealmFrame[],
+    release: () => closeScheduledRealm(handle),
   };
 }
 
