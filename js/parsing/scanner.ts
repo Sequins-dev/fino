@@ -2176,3 +2176,134 @@ function _binaryDump(
   out += `  ${detail}\n`;
   return out;
 }
+/**
+ * Options for `parseErrorAt()`.
+ *
+ * ```ts no_run
+ * import { parseErrorAt, type ParseErrorAtOptions } from 'fino:parsing/scanner';
+ *
+ * const options: ParseErrorAtOptions = { format: 'demo', filename: 'a.demo', length: 3 };
+ * parseErrorAt('abc', 0, 'bad', options);
+ * ```
+ */
+export interface ParseErrorAtOptions {
+  /**
+   * Format label used in the message. Defaults to `'parse'`.
+   *
+   * ```ts no_run
+   * import { parseErrorAt } from 'fino:parsing/scanner';
+   *
+   * parseErrorAt('x', 0, 'bad', { format: 'demo' }).format; // 'demo'
+   * ```
+   */
+  format?: string;
+  /**
+   * Optional filename recorded on the error and shown in the message.
+   *
+   * ```ts no_run
+   * import { parseErrorAt } from 'fino:parsing/scanner';
+   *
+   * parseErrorAt('x', 0, 'bad', { filename: 'a.txt' }).filename; // 'a.txt'
+   * ```
+   */
+  filename?: string;
+  /**
+   * Length of the highlighted span in UTF-16 code units; the error stores it
+   * as a UTF-8 byte length. Without it the highlight is one byte, as in
+   * `Scanner.error()`.
+   *
+   * ```ts no_run
+   * import { parseErrorAt } from 'fino:parsing/scanner';
+   *
+   * parseErrorAt('abc', 0, 'bad', { length: 2 }).length; // 2
+   * ```
+   */
+  length?: number;
+}
+/**
+ * Create a located `ParseError` for a position in a JavaScript string.
+ *
+ * Parsers that run their own cursor over a string (for speed, or because the
+ * input is already decoded) call this only when they fail. `offset` is a UTF-16
+ * index; the error reports the same UTF-8 byte offset, one-based line, and
+ * code-point column that `Scanner.error()` would for the encoded text, carries
+ * the source up to the end of the failing line so `render()` shows it with a
+ * caret, and reads `<format>: <detail> at line L, column C`. Nothing is
+ * encoded or counted until it is called. Pass a `ParseError` subclass as
+ * `ErrorClass` to brand the error. The function does not throw.
+ *
+ * ```ts no_run
+ * import { ParseError, parseErrorAt } from 'fino:parsing/scanner';
+ *
+ * class DemoError extends ParseError {
+ *   override name = 'DemoError';
+ * }
+ * const error = parseErrorAt('a\nbé?', 4, 'unexpected "?"', { format: 'demo' }, DemoError);
+ * error.message; // 'demo: unexpected "?" at line 2, column 3'
+ * error.offset; // 5 (bytes)
+ * ```
+ */
+export function parseErrorAt<E extends ParseError = ParseError>(
+  source: string,
+  offset: number,
+  detail: string,
+  options?: ParseErrorAtOptions,
+  ErrorClass?: new (message: string, opts: ConstructorParameters<typeof ParseError>[1]) => E,
+): E {
+  const at = Math.max(0, Math.min(offset, source.length));
+  const span = options?.length;
+  const end = span === undefined ? at : Math.min(source.length, at + Math.max(0, span));
+  let line = 1;
+  let lineStart = 0;
+  for (let nl = source.indexOf('\n'); nl !== -1 && nl < at; nl = source.indexOf('\n', nl + 1)) {
+    line++;
+    lineStart = nl + 1;
+  }
+  const lineEnd = source.indexOf('\n', end > at ? end - 1 : at);
+  const column = codePointCount(source, lineStart, at) + 1;
+  const format = options?.format ?? 'parse';
+  const filename = options?.filename;
+  let loc = `line ${line}, column ${column}`;
+  if (filename) loc += ` (${filename})`;
+  const Ctor = (ErrorClass ?? ParseError) as new (
+    message: string,
+    opts: ConstructorParameters<typeof ParseError>[1],
+  ) => E;
+  return new Ctor(`${format}: ${detail} at ${loc}`, {
+    detail,
+    format,
+    ...(filename !== undefined && { filename }),
+    offset: utf8Length(source, 0, at),
+    line,
+    column,
+    length: end > at ? utf8Length(source, at, end) : 1,
+    source: encodeUtf8(source.slice(0, lineEnd === -1 ? source.length : lineEnd)),
+  });
+}
+// UTF-8 byte length of `s.slice(start, end)` without encoding it. A lone
+// surrogate counts as the 3-byte replacement character it would encode to.
+function utf8Length(s: string, start: number, end: number): number {
+  let n = 0;
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < end && isLowSurrogate(s.charCodeAt(i + 1))) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
+function codePointCount(s: string, start: number, end: number): number {
+  let n = 0;
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < end && isLowSurrogate(s.charCodeAt(i + 1))) i++;
+    n++;
+  }
+  return n;
+}
+function isLowSurrogate(c: number): boolean {
+  return c >= 0xdc00 && c <= 0xdfff;
+}
