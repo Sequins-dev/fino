@@ -35,7 +35,14 @@
 import { SerialExecutor } from 'internal:serial-executor';
 import { Database, vec, vecDecode } from 'fino:database/sqlite';
 import { Tool } from 'fino:ai/tool';
-import type { Embedder } from 'fino:ai/model';
+import { embedAll, type Embedder } from 'fino:ai/model';
+import { runtimeTopic } from 'internal:diagnostics';
+
+const memorySkips = runtimeTopic<{ reason: string; id: string; error: unknown }>(
+  'ai',
+  'memory',
+  'skip',
+);
 import { VectorIndex } from 'fino:ml/vector';
 
 export type { Embedder } from 'fino:ai/model';
@@ -397,7 +404,7 @@ export class SqliteMemory implements MemoryStore {
 
   /** Embed text with the model that defines this store's vector space. */
   embed(texts: string[]): Promise<Float32Array[]> {
-    return this.#embedder.embed(texts);
+    return embedAll(this.#embedder, texts);
   }
 
   /**
@@ -514,10 +521,18 @@ export class SqliteMemory implements MemoryStore {
     try {
       for (const row of await rows.all(this.#indexedRowid)) {
         const scope = parseScope(row);
-        await index.add(row.id as string, vecDecode(row.embedding as Uint8Array), {
-          namespace: scope.namespace,
-          scope: vectorScopeKey(scope),
-        });
+        try {
+          await index.add(row.id as string, vecDecode(row.embedding as Uint8Array), {
+            namespace: scope.namespace,
+            scope: vectorScopeKey(scope),
+          });
+        } catch (error) {
+          // A row written before embeddings were validated must not make the
+          // whole store unsearchable; it stays readable but never matches.
+          if (memorySkips.hasSubscribers) {
+            memorySkips.publish({ reason: 'invalid-embedding', id: row.id as string, error });
+          }
+        }
         this.#indexedRowid = Number(row.rowid);
       }
     } finally {
@@ -532,6 +547,11 @@ export class SqliteMemory implements MemoryStore {
   #validateEmbedding(embedding: Float32Array): void {
     if (embedding.length !== this.#embedder.dimensions) {
       throw new RangeError(`Expected ${this.#embedder.dimensions} embedding values`);
+    }
+    for (let i = 0; i < embedding.length; i++) {
+      if (!Number.isFinite(embedding[i])) {
+        throw new RangeError(`Embedding has a non-finite value at ${i}`);
+      }
     }
   }
 

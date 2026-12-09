@@ -23,11 +23,87 @@ describe('fino:ml/vector VectorIndex', () => {
     );
     const index = new VectorIndex({ dimensions: 2 });
     t.equal(index.metric, 'cosine');
-    t.throws(() => index.add('', [1, 0]), TypeError);
-    t.throws(() => index.add('a', [1, 0, 0]), RangeError);
-    t.throws(() => index.add('a', [NaN, 0]), RangeError);
+    // Validation failures reject instead of throwing synchronously.
+    const bad = [index.add('', [1, 0]), index.add('a', [1, 0, 0]), index.add('a', [NaN, 0])];
+    await t.rejects(() => bad[0]!, TypeError);
+    await t.rejects(() => bad[1]!, RangeError);
+    await t.rejects(() => bad[2]!, RangeError);
+    await t.rejects(() => index.add('a', [1e39, 0]), RangeError, 'float32 overflow is non-finite');
     t.throws(() => index.search([1]), RangeError);
     t.equal(index.size, 0, 'rejected adds store nothing');
+  });
+
+  it('rejects non-finite queries and never reports a NaN score', async (t) => {
+    const index = new VectorIndex({ dimensions: 2 });
+    await index.add('a', [1, 0]);
+    t.throws(() => index.search([NaN, 0]), RangeError);
+    t.throws(() => index.search([Infinity, 0]), RangeError);
+    t.throws(() => index.search([1, NaN], { minScore: 0.99 }), RangeError);
+    t.deepEqual(
+      index.search([1, 0]).map((m) => m.score),
+      [1],
+    );
+  });
+
+  it('keeps memory and store in agreement when a write fails', async (t) => {
+    const backing = memoryStore().namespace('vectors');
+    let fail = false;
+    const store = new Proxy(backing, {
+      get(target, prop, receiver) {
+        if ((prop === 'set' || prop === 'delete') && fail) {
+          return () => Promise.reject(new Error('disk full'));
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const index = await VectorIndex.open({ dimensions: 1, store });
+    await index.add('kept', [1]);
+    fail = true;
+    await t.rejects(() => index.add('lost', [1]), /disk full/);
+    t.equal(index.has('lost'), false, 'a failed add leaves memory unchanged');
+    await t.rejects(() => index.remove('kept'), /disk full/);
+    t.equal(index.has('kept'), true, 'a failed remove keeps the entry');
+    fail = false;
+    const reopened = await VectorIndex.open({ dimensions: 1, store });
+    t.deepEqual(reopened.ids(), index.ids());
+  });
+
+  it('drops and reports invalid stored entries when onInvalid is given', async (t) => {
+    const store = memoryStore().namespace('vectors');
+    const wide = await VectorIndex.open({ dimensions: 2, store });
+    await wide.add('old', [1, 2]);
+    await store.set('junk', { hello: 'world' });
+    await store.set('nan', { v: 'AADAfwAAgD8=' });
+    const seen: string[] = [];
+    const narrow = await VectorIndex.open({
+      dimensions: 3,
+      store,
+      onInvalid: (key, error) => seen.push(`${key}:${error.name}`),
+    });
+    t.equal(narrow.size, 0);
+    t.deepEqual(seen.sort(), ['junk:TypeError', 'nan:RangeError', 'old:RangeError']);
+    t.deepEqual(await store.list(), [], 'invalid entries are deleted');
+    await narrow.add('new', [1, 2, 3]);
+    t.deepEqual((await VectorIndex.open({ dimensions: 3, store })).ids(), ['new']);
+  });
+
+  it('round-trips through a snapshot and lists metadata', async (t) => {
+    const index = new VectorIndex<{ n: number } | undefined>({ dimensions: 2, metric: 'l2' });
+    await index.add('a', [0.1, -2], { n: 1 });
+    await index.add('b', [3, 4]);
+    const snapshot = structuredClone(index.snapshot());
+    const copy = VectorIndex.fromSnapshot<{ n: number } | undefined>(snapshot);
+    t.equal(copy.metric, 'l2');
+    t.deepEqual(copy.list(), [
+      { id: 'a', metadata: { n: 1 } },
+      { id: 'b', metadata: undefined },
+    ]);
+    t.deepEqual([...copy.get('a')!.vector], [...index.get('a')!.vector]);
+    t.throws(
+      () => VectorIndex.fromSnapshot({ dimensions: 3, metric: 'l2', entries: snapshot.entries }),
+      RangeError,
+    );
   });
 
   it('returns the best matches per metric, ties by id, bounded by limit and minScore', async (t) => {

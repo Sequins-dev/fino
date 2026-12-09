@@ -434,4 +434,57 @@ describe('SqliteMemory search index', () => {
       } catch {}
     }
   });
+
+  it('rejects non-finite embeddings and skips bad rows written before validation', async (t) => {
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    const memory = await SqliteMemory.open({ path, embedder: keywordEmbedder(), fs });
+    const input = (text: string, embedding: number[]) => ({
+      text,
+      scope: { type: 'shared' as const, namespace: 'ws' },
+      labels: {},
+      importance: 0.5,
+      createdAt: 1,
+      expiresAt: null,
+      embedding: new Float32Array(embedding),
+    });
+    try {
+      await t.rejects(() => memory.put(input('poison', [NaN, 0, 0, 0])), /non-finite/);
+      await memory.put(input('refund policy', [1, 0, 0, 0]));
+      await memory.close();
+      // Simulate a row an older version stored without validation.
+      const db = await Database.open(path);
+      try {
+        const bad = new Float32Array([NaN, 1, 0, 0]);
+        await db
+          .prepare(
+            `INSERT INTO memory_entries SELECT 'bad-row', namespace, scope_type, session_id,
+              'corrupt', labels, metadata, importance, created_at, updated_at, expires_at,
+              utility, ? FROM memory_entries LIMIT 1`,
+          )
+          .run(new Uint8Array(bad.buffer));
+      } finally {
+        await db.close();
+      }
+      const reopened = await SqliteMemory.open({ path, embedder: keywordEmbedder(), fs });
+      try {
+        const hits = await reopened.search({
+          namespace: 'ws',
+          embedding: new Float32Array([1, 0, 0, 0]),
+          limit: 5,
+        });
+        t.deepEqual(
+          hits.map((hit) => hit.text),
+          ['refund policy'],
+          'the store stays searchable and the bad row never matches',
+        );
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      try {
+        await fs.unlink(path);
+      } catch {}
+    }
+  });
 });

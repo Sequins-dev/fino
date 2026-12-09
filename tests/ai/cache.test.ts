@@ -5,6 +5,7 @@ import { describe, it } from 'fino:test/test';
 import { cache } from 'fino:cache';
 import { memoryStore } from 'fino:store';
 import { cachedModel } from 'fino:ai/cache';
+import { Database } from 'fino:database/sqlite';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import type {
   EmbeddingModel,
@@ -345,5 +346,159 @@ describe('fino:ai/cache semantic index', () => {
     const hit = await make(second).generate(ask('return it'));
     t.equal(second.calls, 0, 'a new instance finds the persisted vector');
     t.equal((hit.providerMetadata?.finoCache as { tier: string }).tier, 'semantic');
+  });
+
+  it('never serves a hit for a non-finite query embedding', async (t) => {
+    let poison = false;
+    const embedder: EmbeddingModel = {
+      ...vectorEmbedder({}),
+      async embed(texts: string[]) {
+        return texts.map(() => new Float32Array(poison ? [NaN, NaN] : [1, 0]));
+      },
+    };
+    const base = fakeModel();
+    const model = cachedModel(base, {
+      cache: cache(memoryStore()),
+      semantic: { cache: cache(memoryStore()), embedder, threshold: 0.99 },
+    });
+    await model.generate(ask('refund policy'));
+    poison = true;
+    const miss = await model.generate(ask('something unrelated'));
+    t.equal(base.calls, 2, 'a NaN score never passes the threshold');
+    t.deepEqual(miss.providerMetadata?.finoCache, { hit: false, tier: null });
+  });
+
+  it('never fails a paid request because caching failed', async (t) => {
+    let mode: 'nan' | 'throw' = 'nan';
+    const embedder: EmbeddingModel = {
+      ...vectorEmbedder({}),
+      async embed(texts: string[]) {
+        if (mode === 'throw') throw new Error('embedder down');
+        return texts.map(() => new Float32Array([Infinity, 0]));
+      },
+    };
+    const base = fakeModel();
+    const model = cachedModel(base, {
+      cache: cache(memoryStore()),
+      semantic: { cache: cache(memoryStore()), embedder },
+    });
+    const first = await model.generate(ask('one'));
+    t.match(String(first.text), /answer:one/);
+    mode = 'throw';
+    const second = await model.generate(ask('two'));
+    t.match(String(second.text), /answer:two/);
+    const streamed = await model.stream(ask('three')).result();
+    t.match(String(streamed.text), /answer:three/);
+    t.equal(base.calls, 3);
+  });
+
+  it('keeps working at the same path after the embedder width changes', async (t) => {
+    const path = `/tmp/fino-ai-cache-semantic-${Math.floor(Math.random() * 1e9)}.db`;
+    const records = cache(memoryStore());
+    const make = (base: Model, embedder: EmbeddingModel) =>
+      cachedModel(base, {
+        cache: cache(memoryStore()),
+        semantic: { cache: records, embedder, path },
+      });
+    await make(fakeModel(), vectorEmbedder({ refund: [1, 0] })).generate(ask('refund'));
+    const wider = vectorEmbedder({ refund: [1, 0, 0], other: [0, 1, 0] }, 3);
+    const base = fakeModel();
+    const model = make(base, wider);
+    await model.generate(ask('refund again'));
+    await model.generate(ask('refund once more'));
+    t.equal(base.calls, 1, 'old-width vectors are dropped and new ones match');
+  });
+
+  it('keeps semantic hits across restarts in a durable cache without path', async (t) => {
+    const records = cache(memoryStore());
+    const make = (base: Model) =>
+      cachedModel(base, {
+        cache: cache(memoryStore()),
+        semantic: { cache: records, embedder: fakeEmbedder() },
+      });
+    await make(fakeModel()).generate(ask('refund please'));
+    const restarted = fakeModel();
+    const hit = await make(restarted).generate(ask('return it'));
+    t.equal(restarted.calls, 0, 'a new options object reloads the snapshot from cache');
+    t.equal((hit.providerMetadata?.finoCache as { tier: string }).tier, 'semantic');
+  });
+
+  it('migrates the legacy in-cache index and drops legacy tables', async (t) => {
+    const records = cache(memoryStore());
+    const stored = await fakeModel().generate(ask('refund please'));
+    await records.set('__fino_ai_semantic_index__', [
+      {
+        key: 'legacy-key',
+        requestText: 'user: refund please',
+        embedding: [1, 0],
+        result: stored,
+        events: [],
+      },
+      { key: 'bad', requestText: 'x', embedding: [NaN, 0], result: stored, events: [] },
+    ]);
+    const path = `/tmp/fino-ai-cache-semantic-${Math.floor(Math.random() * 1e9)}.db`;
+    const db = await Database.open(path);
+    await db.exec(`CREATE TABLE fino_ai_cache_semantic (key TEXT PRIMARY KEY)`);
+    await db.close();
+    const base = fakeModel();
+    const model = cachedModel(base, {
+      cache: cache(memoryStore()),
+      semantic: { cache: records, embedder: fakeEmbedder(), path },
+    });
+    const hit = await model.generate(ask('return it'));
+    t.equal(base.calls, 0, 'the migrated entry serves a hit');
+    t.equal(hit.text, stored.text);
+    t.equal(await records.get('__fino_ai_semantic_index__'), null, 'the legacy value is removed');
+    const check = await Database.open(path);
+    try {
+      const row = await check
+        .prepare(`SELECT name FROM sqlite_master WHERE name = 'fino_ai_cache_semantic'`)
+        .get();
+      t.equal(row, undefined, 'the legacy table is dropped');
+    } finally {
+      await check.close();
+    }
+  });
+
+  it('expires vectors with their records and caps the index size', async (t) => {
+    let now = 0;
+    const clock = { now: () => now };
+    const records = cache(memoryStore({ clock }), { clock });
+    const embedder = vectorEmbedder({ a: [1, 0], b: [0, 1], c: [1, 1], d: [1, -1] });
+    const model = cachedModel(fakeModel(), {
+      cache: cache(memoryStore({ clock }), { clock }),
+      ttlMs: 100,
+      semantic: { cache: records, embedder, maxEntries: 2, clock },
+    });
+    const size = async () =>
+      ((await records.get<{ entries: unknown[] }>('__fino_ai_semantic_index_v2__'))?.entries ?? [])
+        .length;
+    await model.generate(ask('a'));
+    now = 1;
+    await model.generate(ask('b'));
+    now = 2;
+    await model.generate(ask('c'));
+    t.equal(await size(), 2, 'the oldest vector is evicted at the cap');
+    now = 500;
+    await model.generate(ask('d'));
+    t.equal(await size(), 1, 'expired vectors are pruned on write');
+  });
+
+  it('passes the request signal to the embedder', async (t) => {
+    const seen: Array<AbortSignal | undefined> = [];
+    const embedder: EmbeddingModel = {
+      ...vectorEmbedder({}),
+      async embed(texts: string[], options?: { signal?: AbortSignal | undefined }) {
+        seen.push(options?.signal);
+        return texts.map(() => new Float32Array([1, 0]));
+      },
+    };
+    const model = cachedModel(fakeModel(), {
+      cache: cache(memoryStore()),
+      semantic: { cache: cache(memoryStore()), embedder },
+    });
+    const controller = new AbortController();
+    await model.generate({ ...ask('x'), signal: controller.signal });
+    t.ok(seen.length > 0 && seen.every((signal) => signal === controller.signal));
   });
 });

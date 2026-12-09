@@ -50,19 +50,23 @@
  * ```
  */
 import type { Cache } from 'fino:cache';
-import { VectorIndex } from 'fino:ml/vector';
+import { Database } from 'fino:database/sqlite';
+import { VectorIndex, type VectorIndexSnapshot } from 'fino:ml/vector';
 import { sqliteStore } from 'fino:store';
+import { runtimeTopic } from 'internal:diagnostics';
+import { SerialExecutor } from 'internal:serial-executor';
 import type { FileSystem } from 'internal:file/provider';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { canonicalKey } from 'internal:value/canonical';
-import type {
-  Embedder,
-  GenerateRequest,
-  GenerateResult,
-  Model,
-  ModelStream,
-  StreamEvent,
-  Usage,
+import {
+  embedAll,
+  type Embedder,
+  type GenerateRequest,
+  type GenerateResult,
+  type Model,
+  type ModelStream,
+  type StreamEvent,
+  type Usage,
 } from 'fino:ai/model';
 
 /**
@@ -74,14 +78,32 @@ import type {
  *
  * Embeddings go into a cosine `VectorIndex` from `fino:ml/vector`, one per
  * options object, and the result each one points at is stored in `cache`
- * with the same TTL as the exact tier. The index is process-local unless
- * `path` is set, in which case its vectors persist in a SQLite `fino:store`
- * at that path. A hit is served only while its record is still in `cache`;
- * a vector whose record expired is dropped from the index on the next lookup
- * that reaches it, so pair a persistent `path` with a durable `cache` to
- * keep hits across restarts. The index width is the embedder's
- * `dimensions`, or the width of the first embedding when that is `0`;
- * embeddings of any other width are ignored.
+ * with the same TTL as the exact tier.
+ *
+ * **Persistence.** Without `path`, the index is saved as one snapshot value
+ * in `cache` after every change, so a durable `cache` keeps semantic hits
+ * across restarts. With `path`, each vector is its own row in a SQLite
+ * `fino:store` at that path. Either way, the index loads once per options
+ * object: a cache must have a single writer, and two processes (or two
+ * options objects) sharing one `cache` or `path` do not see each other's
+ * new entries until they restart. Data written by older Fino versions (the
+ * `__fino_ai_semantic_index__` cache value) is migrated on first use, and
+ * the old `fino_ai_cache_semantic` tables at `path` are dropped.
+ *
+ * **Bounds.** Each vector expires with its record (`ttlMs`); expired vectors
+ * are pruned on the next write and never match. At most `maxEntries`
+ * (default 1000) vectors are kept, evicting the oldest. Every vector stays in
+ * memory: about `dimensions × 4` bytes each, so the default cap with a
+ * 1536-wide embedder is roughly 6 MiB, and a snapshot of that size is
+ * rewritten to `cache` on each change when `path` is unset.
+ *
+ * **Failures.** The semantic tier never fails a request. An embedder error,
+ * a non-finite embedding, or a store error turns a lookup into a miss and
+ * skips the write; each skip is published on the
+ * `otel:runtime:ai:semantic_cache:skip` topic. The index width is the
+ * embedder's `dimensions`, or the width of the first embedding when that is
+ * `0`. Stored vectors of another width (after an embedder change) are
+ * dropped, and embeddings of another width are ignored.
  *
  * ```ts no_run
  * import { cache } from 'fino:cache';
@@ -112,6 +134,16 @@ export interface SemanticCacheOptions {
   path?: string;
   /** Optional filesystem provider for the semantic SQLite store. */
   fs?: FileSystem;
+  /**
+   * Most vectors the semantic tier keeps; the oldest are evicted first.
+   * Defaults to 1000.
+   */
+  maxEntries?: number;
+  /**
+   * Time source for semantic vector expiry. Defaults to `Date.now`; pass the
+   * same clock as `cache` so vectors and records expire together.
+   */
+  clock?: { now(): number };
 }
 
 /**
@@ -140,9 +172,8 @@ export interface CachedModelOptions {
   /** Exact cache backend. */
   cache: Cache;
   /**
-   * TTL applied to stored exact entries and to semantically matched records.
-   * A persisted semantic vector outlives its record but stops matching once
-   * the record expires.
+   * TTL applied to stored exact entries, to semantically matched records, and
+   * to the semantic vectors that point at them.
    */
   ttlMs?: number;
   /** Optional semantic tier. */
@@ -170,7 +201,6 @@ type SemanticRecord = {
 };
 
 const semanticRecordPrefix = '__fino_ai_semantic__:';
-const semanticIndexes = new WeakMap<SemanticCacheOptions, Promise<VectorIndex>>();
 
 function modelIdentity(model: Model): Record<string, unknown> {
   return {
@@ -317,52 +347,222 @@ function streamFromEvents(events: StreamEvent[]): ModelStream {
   return new ModelStreamImpl(gen());
 }
 
+type SemanticMeta = { at: number; expiresAt?: number };
+
+type LegacySemanticEntry = {
+  key?: unknown;
+  requestText?: unknown;
+  embedding?: unknown;
+  result?: unknown;
+  events?: unknown;
+};
+
+interface SemanticState {
+  index: VectorIndex<SemanticMeta>;
+  /** Persist the index after a mutation; a no-op for a `path` store. */
+  persist(): Promise<void>;
+}
+
+/** Per-process limit on vectors the semantic tier keeps. */
+const DEFAULT_SEMANTIC_MAX_ENTRIES = 1000;
+const semanticSnapshotKey = '__fino_ai_semantic_index_v2__';
+/** The pre-`VectorIndex` semantic index: one array value in `cache`. */
+const legacySemanticIndexKey = '__fino_ai_semantic_index__';
+const semanticStates = new WeakMap<SemanticCacheOptions, Promise<SemanticState>>();
+const semanticSkips = runtimeTopic<{ reason: string; key?: string; error?: unknown }>(
+  'ai',
+  'semantic_cache',
+  'skip',
+);
+
+function reportSkip(reason: string, key?: string, error?: unknown): void {
+  if (!semanticSkips.hasSubscribers) return;
+  semanticSkips.publish({
+    reason,
+    ...(key !== undefined ? { key } : {}),
+    ...(error !== undefined ? { error } : {}),
+  });
+}
+
+function finite(vector: ArrayLike<number>): boolean {
+  for (let i = 0; i < vector.length; i++) if (!Number.isFinite(vector[i])) return false;
+  return true;
+}
+
+/** Drop the sqlite-vec tables the semantic tier used before `VectorIndex`. */
+async function dropLegacyTables(opts: SemanticCacheOptions): Promise<void> {
+  let db: Database | null = null;
+  try {
+    db = await Database.open(opts.path!, opts.fs ? { fs: opts.fs } : {});
+    for (const table of ['fino_ai_cache_semantic_vec', 'fino_ai_cache_semantic']) {
+      try {
+        await db.exec(`DROP TABLE IF EXISTS ${table}`);
+      } catch (error) {
+        // A vec0 table cannot be dropped without the sqlite-vec extension.
+        reportSkip('legacy-table', table, error);
+      }
+    }
+  } finally {
+    await db?.close();
+  }
+}
+
 /**
- * The semantic tier's vector index for `opts`, opened on first use with the
- * width of the first embedding (or `embedder.dimensions` when positive) and
- * persisted in a SQLite store when `path` is set.
+ * Move entries from the legacy single-value index in `cache` into `index`
+ * and the per-key records, then delete the legacy value.
  */
-function semanticIndex(opts: SemanticCacheOptions, dimensions: number): Promise<VectorIndex> {
-  let promise = semanticIndexes.get(opts);
-  if (!promise) {
-    const width = opts.embedder.dimensions > 0 ? opts.embedder.dimensions : dimensions;
-    promise = (async () => {
-      if (!opts.path) return new VectorIndex({ dimensions: width, metric: 'cosine' });
+async function migrateLegacy(
+  opts: SemanticCacheOptions,
+  index: VectorIndex<SemanticMeta>,
+  ttlMs: number | undefined,
+): Promise<boolean> {
+  const legacy = await opts.cache.get<LegacySemanticEntry[]>(legacySemanticIndexKey);
+  if (legacy === null) return false;
+  const now = (opts.clock ?? Date).now();
+  for (const item of Array.isArray(legacy) ? legacy : []) {
+    const embedding = item?.embedding;
+    if (
+      typeof item?.key !== 'string' ||
+      typeof item.requestText !== 'string' ||
+      !Array.isArray(embedding) ||
+      embedding.length !== index.dimensions ||
+      !finite(embedding as number[])
+    ) {
+      reportSkip('legacy-entry', typeof item?.key === 'string' ? item.key : undefined);
+      continue;
+    }
+    const record: SemanticRecord = {
+      requestText: item.requestText,
+      result: item.result as GenerateResult,
+      events: Array.isArray(item.events) ? (item.events as StreamEvent[]) : [],
+    };
+    await opts.cache.set(
+      semanticRecordPrefix + item.key,
+      record,
+      ttlMs === undefined ? {} : { ttlMs },
+    );
+    await index.add(item.key, embedding as number[], {
+      at: now,
+      ...(ttlMs !== undefined ? { expiresAt: now + ttlMs } : {}),
+    });
+  }
+  await opts.cache.delete(legacySemanticIndexKey);
+  return true;
+}
+
+/**
+ * The semantic tier's state for `opts`, opened on first use. The width is
+ * `embedder.dimensions` when positive, else the first embedding's width.
+ * With `path` the vectors live in a SQLite store at that path; without it
+ * they are kept as one snapshot value in `cache`, so a durable `cache`
+ * keeps semantic hits across restarts either way. Stored vectors of another
+ * width (an embedder change) are dropped, since this is only a cache.
+ */
+function semanticState(
+  opts: SemanticCacheOptions,
+  width: number,
+  ttlMs: number | undefined,
+): Promise<SemanticState> {
+  let promise = semanticStates.get(opts);
+  if (promise) return promise;
+  const dimensions = opts.embedder.dimensions > 0 ? opts.embedder.dimensions : width;
+  promise = (async (): Promise<SemanticState> => {
+    let state: SemanticState;
+    if (opts.path) {
+      await dropLegacyTables(opts);
       const store = await sqliteStore({
         path: opts.path,
         namespace: 'fino:ai:cache:semantic',
         ...(opts.fs ? { fs: opts.fs } : {}),
       });
-      return VectorIndex.open({ dimensions: width, metric: 'cosine', store });
-    })();
-    semanticIndexes.set(opts, promise);
-    promise.catch(() => semanticIndexes.delete(opts));
-  }
+      const index = await VectorIndex.open<SemanticMeta>({
+        dimensions,
+        metric: 'cosine',
+        store,
+        onInvalid: (key, error) => reportSkip('invalid-vector', key, error),
+      });
+      state = { index, persist: () => Promise.resolve() };
+    } else {
+      let index: VectorIndex<SemanticMeta> | null = null;
+      const snapshot = await opts.cache.get<VectorIndexSnapshot>(semanticSnapshotKey);
+      if (snapshot !== null) {
+        try {
+          index = VectorIndex.fromSnapshot<SemanticMeta>(snapshot);
+          if (index.dimensions !== dimensions || index.metric !== 'cosine') {
+            reportSkip('invalid-snapshot');
+            index = null;
+          }
+        } catch (error) {
+          reportSkip('invalid-snapshot', undefined, error);
+        }
+      }
+      const live = index ?? new VectorIndex<SemanticMeta>({ dimensions, metric: 'cosine' });
+      const writes = new SerialExecutor();
+      state = {
+        index: live,
+        persist: () => writes.run(() => opts.cache.set(semanticSnapshotKey, live.snapshot())),
+      };
+    }
+    if (await migrateLegacy(opts, state.index, ttlMs)) await state.persist();
+    return state;
+  })();
+  semanticStates.set(opts, promise);
+  promise.catch(() => semanticStates.delete(opts));
   return promise;
 }
 
-async function embedOne(opts: SemanticCacheOptions, text: string): Promise<Float32Array | null> {
-  const [embedding] = await opts.embedder.embed([text]);
-  return embedding && embedding.length > 0 ? embedding : null;
+async function embedOne(
+  opts: SemanticCacheOptions,
+  text: string,
+  signal: AbortSignal | undefined,
+): Promise<Float32Array | null> {
+  const [embedding] = await embedAll(opts.embedder, [text], signal ? { signal } : {});
+  if (!embedding || embedding.length === 0) return null;
+  if (!finite(embedding)) {
+    reportSkip('non-finite-embedding');
+    return null;
+  }
+  return embedding;
+}
+
+function expired(meta: SemanticMeta | undefined, now: number): boolean {
+  return meta?.expiresAt !== undefined && meta.expiresAt <= now;
 }
 
 async function semanticLookup(
   opts: SemanticCacheOptions | undefined,
   req: GenerateRequest,
+  ttlMs: number | undefined,
 ): Promise<{ record: SemanticRecord; score: number } | null> {
   if (!opts || hasToolContext(req)) return null;
-  const embedding = await embedOne(opts, requestText(req));
-  if (!embedding) return null;
-  const index = await semanticIndex(opts, embedding.length);
-  if (embedding.length !== index.dimensions || index.size === 0) return null;
-  const matches = index.search(embedding, { limit: 10, minScore: opts.threshold ?? 0.92 });
-  for (const match of matches) {
-    const record = await opts.cache.get<SemanticRecord>(semanticRecordPrefix + match.id);
-    if (record) return { record, score: match.score };
-    // The record expired from `cache`; its vector must not match again.
-    await index.remove(match.id);
+  try {
+    const embedding = await embedOne(opts, requestText(req), req.signal);
+    if (!embedding) return null;
+    const state = await semanticState(opts, embedding.length, ttlMs);
+    const index = state.index;
+    if (embedding.length !== index.dimensions || index.size === 0) return null;
+    const matches = index.search(embedding, { limit: 10, minScore: opts.threshold ?? 0.92 });
+    const now = (opts.clock ?? Date).now();
+    let removed = false;
+    try {
+      for (const match of matches) {
+        const record = expired(match.metadata, now)
+          ? null
+          : await opts.cache.get<SemanticRecord>(semanticRecordPrefix + match.id);
+        if (record) return { record, score: match.score };
+        // The record expired from `cache`; its vector must not match again.
+        removed = (await index.remove(match.id)) || removed;
+      }
+    } finally {
+      if (removed) await state.persist();
+    }
+    return null;
+  } catch (error) {
+    // The semantic tier is an optimization; a failure is a miss.
+    if (req.signal?.aborted) throw error;
+    reportSkip('lookup-failed', undefined, error);
+    return null;
   }
-  return null;
 }
 
 async function rememberSemantic(
@@ -373,17 +573,45 @@ async function rememberSemantic(
   ttlMs: number | undefined,
 ): Promise<void> {
   if (!opts || hasToolContext(req)) return;
-  const embedding = await embedOne(opts, record.requestText);
-  if (!embedding) return;
-  const index = await semanticIndex(opts, embedding.length);
-  if (embedding.length !== index.dimensions) return;
-  const stored: SemanticRecord = {
-    requestText: record.requestText,
-    result: record.result,
-    events: record.events,
-  };
-  await opts.cache.set(semanticRecordPrefix + key, stored, ttlMs === undefined ? {} : { ttlMs });
-  await index.add(key, embedding);
+  try {
+    const embedding = await embedOne(opts, record.requestText, req.signal);
+    if (!embedding) return;
+    const state = await semanticState(opts, embedding.length, ttlMs);
+    const index = state.index;
+    if (embedding.length !== index.dimensions) {
+      reportSkip('width-mismatch', key);
+      return;
+    }
+    const now = (opts.clock ?? Date).now();
+    // Prune expired vectors, then evict the oldest to stay under the cap.
+    const entries = index.list();
+    for (const entry of entries) {
+      if (expired(entry.metadata, now)) await index.remove(entry.id);
+    }
+    const max = opts.maxEntries ?? DEFAULT_SEMANTIC_MAX_ENTRIES;
+    const live = index
+      .list()
+      .filter((entry) => entry.id !== key)
+      .sort((a, b) => (a.metadata?.at ?? 0) - (b.metadata?.at ?? 0));
+    for (let i = 0; i < live.length - (max - 1); i++) {
+      await index.remove(live[i]!.id);
+      await opts.cache.delete(semanticRecordPrefix + live[i]!.id);
+    }
+    const stored: SemanticRecord = {
+      requestText: record.requestText,
+      result: record.result,
+      events: record.events,
+    };
+    await opts.cache.set(semanticRecordPrefix + key, stored, ttlMs === undefined ? {} : { ttlMs });
+    await index.add(key, embedding, {
+      at: now,
+      ...(ttlMs !== undefined ? { expiresAt: now + ttlMs } : {}),
+    });
+    await state.persist();
+  } catch (error) {
+    // The provider was already paid; caching must never fail the request.
+    reportSkip('remember-failed', key, error);
+  }
 }
 
 function withCacheMetadata(result: GenerateResult, hit: boolean): GenerateResult {
@@ -444,7 +672,7 @@ export function cachedModel(base: Model, opts: CachedModelOptions): Model {
     if (key === null) return null;
     const exact = await opts.cache.get<CachedRecord>(key);
     if (exact) return { result: cachedResult(exact, 'exact'), tier: 'exact' };
-    const semantic = await semanticLookup(opts.semantic, req);
+    const semantic = await semanticLookup(opts.semantic, req, opts.ttlMs);
     if (semantic)
       return {
         result: cachedResult(semantic.record, 'semantic', semantic.score),
@@ -497,7 +725,7 @@ export function cachedModel(base: Model, opts: CachedModelOptions): Model {
             yield* cachedEvents(exact, 'exact');
             return;
           }
-          const semantic = await semanticLookup(opts.semantic, req);
+          const semantic = await semanticLookup(opts.semantic, req, opts.ttlMs);
           if (semantic) {
             yield* cachedEvents(semantic.record, 'semantic', semantic.score);
             return;
