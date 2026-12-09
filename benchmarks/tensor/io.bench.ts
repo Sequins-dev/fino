@@ -7,7 +7,8 @@
  * and loading it through an in-memory file system, so each measurement
  * times the codec and the tensor work rather than a disk. The header alone
  * is measured too, for a file of many small tensors, where validation
- * dominates.
+ * dominates. Opening the same dictionary as a two-shard checkpoint and
+ * reading it tensor by tensor measures the random-access path.
  *
  * Run with: cargo run -- bench benchmarks/tensor/io.bench.ts
  */
@@ -18,6 +19,7 @@ import {
   decodeSafetensors,
   encodeSafetensors,
   loadSafetensors,
+  openSafetensorsCheckpoint,
   saveSafetensors,
 } from 'fino:tensor/io';
 import { headerLength, parseHeader } from 'internal:tensor/safetensors';
@@ -69,6 +71,36 @@ bench('tensor io', (b) => {
       await realize(...contents.tensors.values());
     },
     teardown: ({ tensors }) => release(tensors),
+  });
+
+  b.measure('open a two-shard checkpoint and read every tensor', {
+    setup: async () => {
+      const tensors = await state();
+      const fs = new MemoryFileSystem();
+      const names = [...tensors.keys()];
+      const halves = [names.slice(0, 2), names.slice(2)];
+      const weightMap: Record<string, string> = {};
+      for (const [i, half] of halves.entries()) {
+        const shard = `model-0000${i + 1}-of-00002.safetensors`;
+        await fs.writeFile(
+          `/${shard}`,
+          await encodeSafetensors(new Map(half.map((name) => [name, tensors.get(name)!]))),
+        );
+        for (const name of half) weightMap[name] = shard;
+      }
+      await fs.writeFile(
+        '/model.safetensors.index.json',
+        new TextEncoder().encode(JSON.stringify({ weight_map: weightMap })),
+      );
+      release(tensors);
+      return fs;
+    },
+    fn: async (fs) => {
+      await using checkpoint = await openSafetensorsCheckpoint('/model.safetensors.index.json', {
+        fs,
+      });
+      for (const info of checkpoint.tensors) await checkpoint.readTensor(info.name);
+    },
   });
 
   b.measure('validate a header of 2000 tensors', {
