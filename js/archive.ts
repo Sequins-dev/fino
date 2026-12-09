@@ -18,9 +18,23 @@
  * in-memory entry table and write the whole archive atomically through a
  * temporary file on `save()` or `close()`. Read-only helpers such as
  * `listArchive()` and `extractArchive()` open the archive, perform the single
- * operation, and close it for you. These are whole-archive operations, not
- * streaming reader or writer APIs; callers should avoid using them for archives
- * that are too large to hold comfortably in memory.
+ * operation, and close it for you. `Archive` holds the whole archive in memory.
+ *
+ * Every `Archive` operation goes through a `FileSystem` (`fino:file`), the
+ * host disk by default. Pass `ArchiveOpenOptions.fs` to work over
+ * `MemoryFileSystem` or a simulated filesystem instead, and
+ * `ArchiveExtractOptions.fs` to extract into a different filesystem from the
+ * one the archive was read from.
+ *
+ * ## Streaming
+ *
+ * `readArchiveStream()` yields entries one at a time from any chunk source
+ * (a file reader, a network body, an async generator) and
+ * `writeArchiveStream()` produces archive bytes as an async iterable, so large
+ * archives never need to be held whole. Tar and tar.gz stream entry content
+ * end to end; zip reading walks local headers forward (no data descriptors or
+ * ZIP64) and zip writing buffers one entry at a time because its local header
+ * records the CRC and sizes before the data.
  *
  * This release baseline intentionally supports a small, predictable archive
  * subset. ZIP64 records, ZIP data descriptors, tar PAX headers, GNU long-name
@@ -75,6 +89,15 @@
  * ```
  *
  * ```ts no_run
+ * import { readArchiveStream, writeArchiveStream } from 'fino:archive';
+ *
+ * const bytes = writeArchiveStream([{ name: 'notes.txt', data: 'hi' }], { format: 'tar.gz' });
+ * for await (const entry of readArchiveStream(bytes, { format: 'tar.gz' })) {
+ *   console.log(entry.name, await entry.text());
+ * }
+ * ```
+ *
+ * ```ts no_run
  * import { createArchive } from 'fino:archive';
  *
  * const archive = await createArchive('release.tar.gz');
@@ -91,8 +114,11 @@
 import { crc32 } from 'fino:bytes/checksum';
 import { DiskFileSystem } from './file/fs.ts';
 import { ConfinedDirectory } from './internal/file/confined.ts';
-import { compress, decompress } from 'fino:compress';
-const fs = new DiskFileSystem();
+import type { FileSystem } from './internal/file/provider.ts';
+import { Compressor, Decompressor, compress, decompress } from 'fino:compress';
+// DiskFileSystem.open() returns the richer File type, which is a FileHandle at
+// runtime but not structurally assignable under exactOptionalPropertyTypes.
+const diskFs = new DiskFileSystem() as unknown as FileSystem;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 const ZIP_LOCAL_FILE_HEADER = 67324752;
@@ -183,6 +209,23 @@ export interface ArchiveOpenOptions {
    * ```
    */
   readOnly?: boolean;
+  /**
+   * Filesystem that holds the archive, the sources read by `addFile()` and
+   * `addDirectory()`, and the extraction destination. Defaults to the host
+   * disk. Any `fino:file` provider works, including `MemoryFileSystem` and
+   * simulated filesystems.
+   *
+   * ```ts no_run
+   * import { Archive } from 'fino:archive';
+   * import { MemoryFileSystem } from 'fino:file/memory';
+   *
+   * const fs = new MemoryFileSystem();
+   * const archive = await Archive.create('/out/bundle.zip', { fs });
+   * await archive.write('hello.txt', 'hi');
+   * await archive.close();
+   * ```
+   */
+  fs?: FileSystem;
 }
 /**
  * Optional extraction policy limits.
@@ -506,7 +549,7 @@ function inferFormat(path: string, options: ArchiveOpenOptions = {}): ArchiveFor
   if (text.endsWith('.zip')) return 'zip';
   throw new Error(`Unsupported archive format for '${path}'`);
 }
-async function readFileBytes(path: string): Promise<Uint8Array> {
+async function readFileBytes(fs: FileSystem, path: string): Promise<Uint8Array> {
   const file = await fs.open(path, 'r');
   try {
     return await file.bytes();
@@ -514,7 +557,7 @@ async function readFileBytes(path: string): Promise<Uint8Array> {
     await file.close();
   }
 }
-async function exists(path: string): Promise<boolean> {
+async function exists(fs: FileSystem, path: string): Promise<boolean> {
   try {
     await fs.lstat(path);
     return true;
@@ -522,19 +565,99 @@ async function exists(path: string): Promise<boolean> {
     return false;
   }
 }
-async function ensureHostDir(path: string): Promise<void> {
+async function ensureHostDir(fs: FileSystem, path: string): Promise<void> {
   if (!path || path === '/') return;
-  if (await exists(path)) return;
+  if (await exists(fs, path)) return;
   const idx = path.lastIndexOf('/');
-  if (idx > 0) await ensureHostDir(path.slice(0, idx));
-  if (!(await exists(path))) await fs.mkdir(path);
+  if (idx > 0) await ensureHostDir(fs, path.slice(0, idx));
+  if (!(await exists(fs, path))) await fs.mkdir(path);
 }
-async function uniqueTempPath(path: string): Promise<string> {
+async function uniqueTempPath(fs: FileSystem, path: string): Promise<string> {
   for (let i = 0; i < 32; i++) {
     const candidate = `${path}.tmp-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    if (!(await exists(candidate))) return candidate;
+    if (!(await exists(fs, candidate))) return candidate;
   }
   throw new Error(`Could not allocate temporary path for '${path}'`);
+}
+/** Where extraction writes: confined beneath one root, never following links. */
+interface ExtractTarget extends Disposable {
+  ensureDirectory(relative: string): Promise<void> | void;
+  writeFile(relative: string, data: Uint8Array): Promise<void>;
+}
+
+function openExtractTarget(fs: FileSystem, root: string): ExtractTarget {
+  if (fs instanceof DiskFileSystem) {
+    const confined = ConfinedDirectory.open(root);
+    return {
+      ensureDirectory: (relative) => confined.ensureDirectory(relative),
+      writeFile: (relative, data) => confined.writeFile(relative, data),
+      [Symbol.dispose]: () => confined.close(),
+    };
+  }
+  return new FileSystemExtractTarget(fs, root);
+}
+
+/**
+ * Confined extraction over any `FileSystem` provider.
+ *
+ * Each component is checked with `lstat()` before use: an existing symbolic
+ * link or non-directory at a directory position is an error, and a symbolic
+ * link at the output file position is removed and replaced by a regular file.
+ * Unlike the host-disk path this is check-then-act, so it does not defend
+ * against a concurrent writer swapping in a link mid-extraction; providers
+ * such as memory and simulated filesystems have no such writer.
+ */
+class FileSystemExtractTarget implements ExtractTarget {
+  readonly #fs: FileSystem;
+  readonly #root: string;
+
+  constructor(fs: FileSystem, root: string) {
+    this.#fs = fs;
+    this.#root = root.replace(/\/+$/, '') || '/';
+  }
+
+  #join(parts: string[]): string {
+    return this.#root === '/' ? `/${parts.join('/')}` : `${this.#root}/${parts.join('/')}`;
+  }
+
+  async #lstat(path: string) {
+    try {
+      return await this.#fs.lstat(path);
+    } catch {
+      return null;
+    }
+  }
+
+  async ensureDirectory(relative: string): Promise<void> {
+    const parts = normalizedArchivePath(relative).split('/').filter(Boolean);
+    for (let i = 1; i <= parts.length; i++) {
+      const path = this.#join(parts.slice(0, i));
+      const stat = await this.#lstat(path);
+      if (stat === null) {
+        await this.#fs.mkdir(path);
+        continue;
+      }
+      if (stat.isSymlink() || !stat.isDirectory())
+        throw new Error(
+          `Confined path '${parts.slice(0, i).join('/')}' under '${this.#root}' is a symbolic link or not a directory`,
+        );
+    }
+  }
+
+  async writeFile(relative: string, data: Uint8Array): Promise<void> {
+    const parts = normalizedArchivePath(relative).split('/').filter(Boolean);
+    const leaf = parts.pop();
+    if (leaf === undefined) throw new Error(`Confined path '${relative}' names no file`);
+    await this.ensureDirectory(parts.join('/'));
+    const path = this.#join([...parts, leaf]);
+    const stat = await this.#lstat(path);
+    if (stat?.isSymlink()) await this.#fs.unlink(path);
+    else if (stat && !stat.isFile())
+      throw new Error(`Confined path '${relative}' under '${this.#root}' is not a regular file`);
+    await this.#fs.writeFile(path, data);
+  }
+
+  [Symbol.dispose](): void {}
 }
 function getDateParts(date: Date | number | null | undefined): DosDateParts {
   const value = date instanceof Date ? date : new Date(date ?? Date.now());
@@ -570,15 +693,19 @@ function writeAscii(view: Uint8Array, offset: number, width: number, value: stri
   const text = String(value);
   for (let i = 0; i < width; i++) view[offset + i] = i < text.length ? text.charCodeAt(i) : 0;
 }
+/**
+ * Write a NUL-terminated octal field using every digit the field allows
+ * (11 digits in a 12-byte field, so mtimes after 2004 and sizes up to 8 GiB
+ * fit). Values that do not fit throw rather than being truncated.
+ */
 function writeOctal(view: Uint8Array, offset: number, width: number, value: number): void {
   const octal = Math.max(0, Number(value || 0)).toString(8);
-  const padded = octal.padStart(Math.max(0, width - 2), '0');
-  for (let i = 0; i < width; i++) view[offset + i] = 0;
-  for (let i = 0; i < padded.length && i < width - 2; i++) {
-    view[offset + i] = padded.charCodeAt(i);
+  if (octal.length > width - 1) {
+    throw new RangeError(`Value ${value} does not fit a ${width}-byte tar header field`);
   }
-  view[offset + width - 2] = 0;
-  view[offset + width - 1] = 32;
+  const padded = octal.padStart(width - 1, '0');
+  for (let i = 0; i < width - 1; i++) view[offset + i] = padded.charCodeAt(i);
+  view[offset + width - 1] = 0;
 }
 function parseTarOctal(
   bytes: Uint8Array,
@@ -887,6 +1014,8 @@ export class Archive {
    * @internal
    */
   #entries: Map<string, LoadedArchiveEntry>;
+  /** Filesystem holding the archive, addFile() sources, and extraction output. */
+  #fs: FileSystem;
   /**
    * Create an archive handle with an explicit format.
    *
@@ -902,6 +1031,7 @@ export class Archive {
    * ```
    */
   constructor(path: string, format: ArchiveFormat, options: ArchiveOpenOptions = {}) {
+    this.#fs = options.fs ?? diskFs;
     this.#path = String(path);
     this.#format = format;
     this.#readOnly = !!options.readOnly;
@@ -974,7 +1104,10 @@ export class Archive {
    * ```
    */
   static async create(path: string, options: ArchiveOpenOptions = {}): Promise<Archive> {
-    const archive = new Archive(path, inferFormat(path, options), { readOnly: false });
+    const archive = new Archive(path, inferFormat(path, options), {
+      readOnly: false,
+      ...(options.fs ? { fs: options.fs } : {}),
+    });
     return archive;
   }
   /**
@@ -995,7 +1128,7 @@ export class Archive {
   static async open(path: string, options: ArchiveOpenOptions = {}): Promise<Archive> {
     const format = inferFormat(path, options);
     const archive = new Archive(path, format, options);
-    const bytes = await readFileBytes(path);
+    const bytes = await readFileBytes(archive.#fs, path);
     archive.#load(bytes);
     return archive;
   }
@@ -1251,8 +1384,8 @@ export class Archive {
     options: ArchiveWriteOptions = {},
   ): Promise<void> {
     this.#assertWritable();
-    const data = await readFileBytes(srcPath);
-    const stat = await fs.lstat(srcPath);
+    const data = await readFileBytes(this.#fs, srcPath);
+    const stat = await this.#fs.lstat(srcPath);
     const target = archivePath ?? basename(srcPath);
     await this.write(target, data, {
       ...options,
@@ -1279,7 +1412,7 @@ export class Archive {
    */
   async addDirectory(srcPath: string, archivePath: string = ''): Promise<void> {
     this.#assertWritable();
-    const dir = await fs.dir(srcPath);
+    const dir = (await this.#fs.dir(srcPath)) as Awaited<ReturnType<DiskFileSystem['dir']>>;
     for (const child of await dir.entries()) {
       const target = archivePath
         ? `${normalizedArchivePath(archivePath)}/${child.name}`
@@ -1361,11 +1494,13 @@ export class Archive {
    */
   async extract(destination: string, options: ArchiveExtractOptions = {}): Promise<ExtractResult> {
     this.#assertOpen();
-    await ensureHostDir(destination);
-    // Every path below the destination is resolved from its descriptor without
-    // following symbolic links, so a link already inside the destination (or
-    // swapped in mid-extraction) cannot redirect a write outside it.
-    using root = ConfinedDirectory.open(destination);
+    const targetFs = options.fs ?? this.#fs;
+    await ensureHostDir(targetFs, destination);
+    // Every path below the destination is resolved without following symbolic
+    // links, so a link already inside the destination cannot redirect a write
+    // outside it. On the host disk this uses descriptor-relative openat(2), which
+    // also defeats links swapped in mid-extraction.
+    using root = openExtractTarget(targetFs, destination);
     let extracted = 0;
     let totalBytes = 0;
     for (const name of this.#entryNames()) {
@@ -1374,7 +1509,7 @@ export class Archive {
         throw new Error(`Unsafe archive path '${entry.name}'`);
       }
       if (entry.kind === 'directory') {
-        root.ensureDirectory(entry.name);
+        await root.ensureDirectory(entry.name);
         continue;
       }
       if (options.maxEntries !== undefined && extracted + 1 > options.maxEntries) {
@@ -1416,10 +1551,10 @@ export class Archive {
   async save(): Promise<void> {
     this.#assertWritable();
     const bytes = await this.#serialize();
-    await ensureHostDir(hostDirname(this.#path));
-    const tempPath = await uniqueTempPath(this.#path);
-    await fs.writeFile(tempPath, bytes);
-    await fs.rename(tempPath, this.#path);
+    await ensureHostDir(this.#fs, hostDirname(this.#path));
+    const tempPath = await uniqueTempPath(this.#fs, this.#path);
+    await this.#fs.writeFile(tempPath, bytes);
+    await this.#fs.rename(tempPath, this.#path);
     this.#dirty = false;
   }
   /**
@@ -1614,14 +1749,75 @@ function parseZip(bytes: Uint8Array): LoadedArchiveEntry[] {
   }
   return entries;
 }
+/** Fields shared by a zip local header and its central-directory record. */
+interface ZipRecord {
+  nameBytes: Uint8Array;
+  method: number;
+  dosTime: number;
+  dosDate: number;
+  crc: number;
+  compressedSize: number;
+  size: number;
+}
+
+function zipLocalHeader(record: ZipRecord): Uint8Array {
+  const local = new Uint8Array(30 + record.nameBytes.byteLength);
+  const view = new DataView(local.buffer);
+  view.setUint32(0, ZIP_LOCAL_FILE_HEADER, true);
+  view.setUint16(4, 20, true);
+  view.setUint16(6, 0, true);
+  view.setUint16(8, record.method, true);
+  view.setUint16(10, record.dosTime, true);
+  view.setUint16(12, record.dosDate, true);
+  view.setUint32(14, record.crc, true);
+  view.setUint32(18, record.compressedSize, true);
+  view.setUint32(22, record.size, true);
+  view.setUint16(26, record.nameBytes.byteLength, true);
+  view.setUint16(28, 0, true);
+  local.set(record.nameBytes, 30);
+  return local;
+}
+
+function zipCentralHeader(record: ZipRecord, mode: number, localOffset: number): Uint8Array {
+  const central = new Uint8Array(46 + record.nameBytes.byteLength);
+  const view = new DataView(central.buffer);
+  view.setUint32(0, ZIP_CENTRAL_FILE_HEADER, true);
+  view.setUint16(4, 20, true);
+  view.setUint16(6, 20, true);
+  view.setUint16(8, 0, true);
+  view.setUint16(10, record.method, true);
+  view.setUint16(12, record.dosTime, true);
+  view.setUint16(14, record.dosDate, true);
+  view.setUint32(16, record.crc, true);
+  view.setUint32(20, record.compressedSize, true);
+  view.setUint32(24, record.size, true);
+  view.setUint16(28, record.nameBytes.byteLength, true);
+  view.setUint32(38, ((mode & 65535) << 16) >>> 0, true);
+  view.setUint32(42, localOffset, true);
+  central.set(record.nameBytes, 46);
+  return central;
+}
+
+function zipEndRecord(count: number, centralSize: number, centralOffset: number): Uint8Array {
+  const eocd = new Uint8Array(22);
+  const view = new DataView(eocd.buffer);
+  view.setUint32(0, ZIP_END_OF_CENTRAL_DIR, true);
+  view.setUint16(8, count, true);
+  view.setUint16(10, count, true);
+  view.setUint32(12, centralSize, true);
+  view.setUint32(16, centralOffset, true);
+  return eocd;
+}
+
+function zipEntryName(name: string, kind: ArchiveKind): Uint8Array {
+  return textEncoder.encode(kind === 'directory' && !name.endsWith('/') ? `${name}/` : name);
+}
+
 async function serializeZip(entries: LoadedArchiveEntry[]): Promise<Uint8Array> {
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
   let localOffset = 0;
   for (const entry of entries) {
-    const name =
-      entry.kind === 'directory' && !entry.name.endsWith('/') ? `${entry.name}/` : entry.name;
-    const nameBytes = textEncoder.encode(name);
     const bytes =
       entry.kind === 'directory'
         ? new Uint8Array(0)
@@ -1632,120 +1828,147 @@ async function serializeZip(entries: LoadedArchiveEntry[]): Promise<Uint8Array> 
       entry.kind === 'directory' ? ZIP_METHOD_STORE : (entry.method ?? ZIP_METHOD_DEFLATE);
     const compressed =
       method === ZIP_METHOD_STORE ? bytes : compress(bytes, { format: 'deflate-raw' });
-    const crc = crc32(bytes);
-    const { dosTime, dosDate } = dateToDos(entry.mtime);
+    const record: ZipRecord = {
+      nameBytes: zipEntryName(entry.name, entry.kind),
+      method,
+      ...dateToDos(entry.mtime),
+      crc: crc32(bytes),
+      compressedSize: compressed.byteLength,
+      size: bytes.byteLength,
+    };
     const mode =
       entry.kind === 'directory' ? (entry.mode ?? DEFAULT_DIR_MODE) : (entry.mode ?? DEFAULT_MODE);
-    const local = new Uint8Array(30 + nameBytes.byteLength + compressed.byteLength);
-    const localView = new DataView(local.buffer);
-    localView.setUint32(0, ZIP_LOCAL_FILE_HEADER, true);
-    localView.setUint16(4, 20, true);
-    localView.setUint16(6, 0, true);
-    localView.setUint16(8, method, true);
-    localView.setUint16(10, dosTime, true);
-    localView.setUint16(12, dosDate, true);
-    localView.setUint32(14, crc, true);
-    localView.setUint32(18, compressed.byteLength, true);
-    localView.setUint32(22, bytes.byteLength, true);
-    localView.setUint16(26, nameBytes.byteLength, true);
-    localView.setUint16(28, 0, true);
-    local.set(nameBytes, 30);
-    local.set(compressed, 30 + nameBytes.byteLength);
-    localParts.push(local);
-    const central = new Uint8Array(46 + nameBytes.byteLength);
-    const centralView = new DataView(central.buffer);
-    centralView.setUint32(0, ZIP_CENTRAL_FILE_HEADER, true);
-    centralView.setUint16(4, 20, true);
-    centralView.setUint16(6, 20, true);
-    centralView.setUint16(8, 0, true);
-    centralView.setUint16(10, method, true);
-    centralView.setUint16(12, dosTime, true);
-    centralView.setUint16(14, dosDate, true);
-    centralView.setUint32(16, crc, true);
-    centralView.setUint32(20, compressed.byteLength, true);
-    centralView.setUint32(24, bytes.byteLength, true);
-    centralView.setUint16(28, nameBytes.byteLength, true);
-    centralView.setUint16(30, 0, true);
-    centralView.setUint16(32, 0, true);
-    centralView.setUint16(34, 0, true);
-    centralView.setUint16(36, 0, true);
-    centralView.setUint32(38, ((mode & 65535) << 16) >>> 0, true);
-    centralView.setUint32(42, localOffset, true);
-    central.set(nameBytes, 46);
-    centralParts.push(central);
-    localOffset += local.byteLength;
+    const local = zipLocalHeader(record);
+    localParts.push(local, compressed);
+    centralParts.push(zipCentralHeader(record, mode, localOffset));
+    localOffset += local.byteLength + compressed.byteLength;
   }
   const centralDirectory = concatBytes(centralParts);
-  const eocd = new Uint8Array(22);
-  const eocdView = new DataView(eocd.buffer);
-  eocdView.setUint32(0, ZIP_END_OF_CENTRAL_DIR, true);
-  eocdView.setUint16(4, 0, true);
-  eocdView.setUint16(6, 0, true);
-  eocdView.setUint16(8, entries.length, true);
-  eocdView.setUint16(10, entries.length, true);
-  eocdView.setUint32(12, centralDirectory.byteLength, true);
-  eocdView.setUint32(16, localOffset, true);
-  eocdView.setUint16(20, 0, true);
+  const eocd = zipEndRecord(entries.length, centralDirectory.byteLength, localOffset);
   return concatBytes([...localParts, centralDirectory, eocd]);
 }
+/** One decoded tar header; `skip` marks link entries that are never extracted. */
+interface TarHeader {
+  name: string;
+  kind: ArchiveKind | 'skip';
+  size: number;
+  mode: number;
+  mtime: Date | null;
+}
+
+/**
+ * Validate and decode the 512-byte tar header at `offset`, enforcing the
+ * per-entry size limit for regular files.
+ */
+function parseTarHeader(bytes: Uint8Array, offset: number, maxEntryBytes: number): TarHeader {
+  const storedChecksum = parseTarOctal(bytes, offset + 148, 8, 'checksum');
+  let checksum = 0;
+  for (let i = 0; i < 512; i++) {
+    checksum += i >= 148 && i < 156 ? 32 : bytes[offset + i]!;
+  }
+  if (storedChecksum !== checksum) {
+    throw new Error('Invalid tar archive: header checksum mismatch');
+  }
+  const name = decodeUtf8(bytes.subarray(offset, offset + 100)).replace(/\0.*$/, '');
+  const mode = parseTarOctal(bytes, offset + 100, 8, 'mode') || DEFAULT_MODE;
+  const size = parseTarOctal(bytes, offset + 124, 12, 'size');
+  const mtimeValue = parseTarOctal(bytes, offset + 136, 12, 'mtime');
+  const typeFlag = bytes[offset + 156];
+  if (typeFlag === 55 || typeFlag === 76 || typeFlag === 103 || typeFlag === 120) {
+    throw new Error('Unsupported tar archive: long-name and PAX entries are not supported');
+  }
+  const prefix = decodeUtf8(bytes.subarray(offset + 345, offset + 500)).replace(/\0.*$/, '');
+  const fullName = normalizedArchivePath(prefix ? `${prefix}/${name}` : name);
+  const mtime = mtimeValue > 0 ? new Date(mtimeValue * 1e3) : null;
+  // Typeflags: 48='0'/file, 49='1'/hardlink, 50='2'/symlink, 53='5'/dir.
+  // Symlinks and hardlinks can be used to escape the extraction root, so they
+  // are skipped silently and the rest of the archive still extracts.
+  if (typeFlag === 49 || typeFlag === 50)
+    return { name: fullName, kind: 'skip', size, mode, mtime };
+  const kind: ArchiveKind = typeFlag === 53 || fullName.endsWith('/') ? 'directory' : 'file';
+  if (kind === 'file' && size > maxEntryBytes) {
+    throw new Error(
+      `Tar entry '${fullName}' is ${size} bytes, exceeding the ${maxEntryBytes}-byte limit`,
+    );
+  }
+  return {
+    name: kind === 'directory' ? fullName.replace(/\/$/, '') : fullName,
+    kind,
+    size,
+    mode,
+    mtime,
+  };
+}
+
+function tarPadding(size: number): number {
+  return (512 - (size % 512)) % 512;
+}
+
 function parseTar(bytes: Uint8Array): LoadedArchiveEntry[] {
   const entries: LoadedArchiveEntry[] = [];
   let offset = 0;
   while (offset + 512 <= bytes.byteLength) {
     if (isZeroBlock(bytes, offset)) break;
-    const storedChecksum = parseTarOctal(bytes, offset + 148, 8, 'checksum');
-    let checksum = 0;
-    for (let i = 0; i < 512; i++) {
-      checksum += i >= 148 && i < 156 ? 32 : bytes[offset + i]!;
-    }
-    if (storedChecksum !== checksum) {
-      throw new Error('Invalid tar archive: header checksum mismatch');
-    }
-    const name = decodeUtf8(bytes.subarray(offset, offset + 100)).replace(/\0.*$/, '');
-    const mode = parseTarOctal(bytes, offset + 100, 8, 'mode') || DEFAULT_MODE;
-    const size = parseTarOctal(bytes, offset + 124, 12, 'size');
-    const mtimeValue = parseTarOctal(bytes, offset + 136, 12, 'mtime');
-    const typeFlag = bytes[offset + 156];
-    if (typeFlag === 55 || typeFlag === 76 || typeFlag === 103 || typeFlag === 120) {
-      throw new Error('Unsupported tar archive: long-name and PAX entries are not supported');
-    }
-    const prefix = decodeUtf8(bytes.subarray(offset + 345, offset + 500)).replace(/\0.*$/, '');
-    const fullName = normalizedArchivePath(prefix ? `${prefix}/${name}` : name);
+    const header = parseTarHeader(bytes, offset, MAX_DECOMPRESSED_BYTES);
     const dataStart = offset + 512;
-    const dataEnd = dataStart + size;
-    // Typeflags: 48='0'/file, 49='1'/hardlink, 50='2'/symlink, 53='5'/dir.
-    // Reject symlinks and hardlinks — they can be used to escape the extraction
-    // root. Both are skipped silently so the rest of the archive still extracts.
-    if (typeFlag === 49 || typeFlag === 50) {
-      const padded2 = Math.ceil(size / 512) * 512;
-      offset = dataStart + padded2;
-      continue;
-    }
-    const kind: ArchiveKind = typeFlag === 53 || fullName.endsWith('/') ? 'directory' : 'file';
-    if (kind === 'file' && size > MAX_DECOMPRESSED_BYTES) {
-      throw new Error(
-        `Tar entry '${fullName}' is ${size} bytes, exceeding the ${MAX_DECOMPRESSED_BYTES}-byte limit`,
-      );
-    }
+    const dataEnd = dataStart + header.size;
+    offset = dataEnd + tarPadding(header.size);
+    if (header.kind === 'skip') continue;
     if (dataEnd > bytes.byteLength) {
-      throw new Error(`Invalid tar archive: truncated data for '${fullName}'`);
+      throw new Error(`Invalid tar archive: truncated data for '${header.name}'`);
     }
     const payload = bytes.slice(dataStart, dataEnd);
     entries.push({
-      name: kind === 'directory' ? fullName.replace(/\/$/, '') : fullName,
-      kind,
+      name: header.name,
+      kind: header.kind,
       size: payload.byteLength,
       compressedSize: payload.byteLength,
-      mtime: mtimeValue > 0 ? new Date(mtimeValue * 1e3) : null,
-      mode,
+      mtime: header.mtime,
+      mode: header.mode,
       method: ZIP_METHOD_STORE,
       data: payload,
     });
-    const padded = Math.ceil(size / 512) * 512;
-    offset = dataStart + padded;
   }
   return entries;
 }
+/** Encode one ustar header; names longer than 100 bytes are rejected. */
+function tarHeader(
+  entryName: string,
+  kind: ArchiveKind,
+  size: number,
+  mode: number | null | undefined,
+  mtime: Date | number | null | undefined,
+): Uint8Array {
+  const name = normalizedArchivePath(entryName);
+  const nameBytes = textEncoder.encode(name);
+  if (nameBytes.byteLength > 100) throw new Error(`Tar entry name too long: '${name}'`);
+  const header = new Uint8Array(512);
+  header.set(nameBytes, 0);
+  writeOctal(
+    header,
+    100,
+    8,
+    kind === 'directory' ? (mode ?? DEFAULT_DIR_MODE) : (mode ?? DEFAULT_MODE),
+  );
+  writeOctal(header, 108, 8, 0);
+  writeOctal(header, 116, 8, 0);
+  writeOctal(header, 124, 12, size);
+  writeOctal(
+    header,
+    136,
+    12,
+    mtime ? Math.floor(new Date(mtime).getTime() / 1e3) : Math.floor(Date.now() / 1e3),
+  );
+  for (let i = 148; i < 156; i++) header[i] = 32;
+  header[156] = kind === 'directory' ? 53 : 48;
+  writeAscii(header, 257, 6, 'ustar');
+  writeAscii(header, 263, 2, '00');
+  let checksum = 0;
+  for (let i = 0; i < 512; i++) checksum += header[i]!;
+  writeOctal(header, 148, 8, checksum);
+  return header;
+}
+
 async function serializeTar(entries: LoadedArchiveEntry[]): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
   for (const entry of entries) {
@@ -1755,38 +1978,7 @@ async function serializeTar(entries: LoadedArchiveEntry[]): Promise<Uint8Array> 
         : entry.data
           ? entry.data
           : await entry.loader!();
-    const rawName =
-      entry.kind === 'directory' && !entry.name.endsWith('/') ? `${entry.name}/` : entry.name;
-    const name = normalizedArchivePath(rawName);
-    const nameBytes = textEncoder.encode(name);
-    if (nameBytes.byteLength > 100) throw new Error(`Tar entry name too long: '${name}'`);
-    const header = new Uint8Array(512);
-    writeAscii(header, 0, nameBytes.byteLength, name);
-    writeOctal(
-      header,
-      100,
-      8,
-      entry.kind === 'directory' ? (entry.mode ?? DEFAULT_DIR_MODE) : (entry.mode ?? DEFAULT_MODE),
-    );
-    writeOctal(header, 108, 8, 0);
-    writeOctal(header, 116, 8, 0);
-    writeOctal(header, 124, 12, bytes.byteLength);
-    writeOctal(
-      header,
-      136,
-      12,
-      entry.mtime
-        ? Math.floor(new Date(entry.mtime).getTime() / 1e3)
-        : Math.floor(Date.now() / 1e3),
-    );
-    for (let i = 148; i < 156; i++) header[i] = 32;
-    header[156] = entry.kind === 'directory' ? 53 : 48;
-    writeAscii(header, 257, 6, 'ustar');
-    writeAscii(header, 263, 2, '00');
-    let checksum = 0;
-    for (let i = 0; i < 512; i++) checksum += header[i]!;
-    writeOctal(header, 148, 8, checksum);
-    parts.push(header);
+    parts.push(tarHeader(entry.name, entry.kind, bytes.byteLength, entry.mode, entry.mtime));
     if (bytes.byteLength > 0) {
       parts.push(bytes);
       const remainder = bytes.byteLength % 512;
@@ -1796,6 +1988,830 @@ async function serializeTar(entries: LoadedArchiveEntry[]): Promise<Uint8Array> 
   parts.push(new Uint8Array(1024));
   return concatBytes(parts);
 }
+/**
+ * Bytes accepted by `readArchiveStream()`: a whole buffer or a sequence of
+ * chunks, such as a file or network body.
+ *
+ * ```ts no_run
+ * import { readArchiveStream, type ArchiveStreamSource } from 'fino:archive';
+ *
+ * const source: ArchiveStreamSource = [new Uint8Array(1024)];
+ * for await (const entry of readArchiveStream(source, { format: 'tar' })) console.log(entry.name);
+ * ```
+ */
+export type ArchiveStreamSource =
+  | Uint8Array
+  | ArrayBuffer
+  | Iterable<Uint8Array>
+  | AsyncIterable<Uint8Array>;
+
+/**
+ * Options for `readArchiveStream()`.
+ *
+ * ```ts no_run
+ * import { readArchiveStream } from 'fino:archive';
+ *
+ * const source = [new Uint8Array(1024)];
+ * readArchiveStream(source, { format: 'tar', maxEntrySize: 1024 * 1024 });
+ * ```
+ */
+export interface ArchiveStreamReadOptions {
+  /**
+   * Archive container format. Streams carry no file name, so the format is
+   * always explicit.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * readArchiveStream(new Uint8Array(1024), { format: 'tar' });
+   * ```
+   */
+  format: ArchiveFormat;
+  /**
+   * Largest uncompressed file entry accepted, in bytes. Larger entries throw
+   * before any of their content is read. Defaults to 512 MiB.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * readArchiveStream(new Uint8Array(22), { format: 'zip', maxEntrySize: 4096 });
+   * ```
+   */
+  maxEntrySize?: number;
+}
+
+/**
+ * One entry yielded by `readArchiveStream()`.
+ *
+ * The body can be read once, and only until the reader advances to the next
+ * entry; unread content is skipped when iteration continues. Body chunks may
+ * be views into the source chunks, so copy them before retaining them past the
+ * next read if the source reuses its buffers.
+ *
+ * ```ts no_run
+ * import { readArchiveStream } from 'fino:archive';
+ *
+ * import { DiskFileSystem } from 'fino:file';
+ *
+ * await using file = await new DiskFileSystem().open('bundle.tar');
+ * const source = file.reader();
+ * for await (const entry of readArchiveStream(source, { format: 'tar' })) {
+ *   if (entry.name.endsWith('.json')) console.log(JSON.parse(await entry.text()));
+ * }
+ * ```
+ */
+export interface ArchiveStreamEntry {
+  /**
+   * Normalized slash-separated entry path. It is not checked for `..` or
+   * absolute segments; validate it before using it as a filesystem path.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   console.log(entry.name);
+   * }
+   * ```
+   */
+  readonly name: string;
+  /**
+   * Whether the entry is a file or directory.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   if (entry.kind === 'directory') continue;
+   * }
+   * ```
+   */
+  readonly kind: ArchiveKind;
+  /**
+   * Uncompressed size in bytes declared by the entry header.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   console.log(entry.size);
+   * }
+   * ```
+   */
+  readonly size: number;
+  /**
+   * Modification time from the header, or `null` when absent.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   console.log(entry.mtime?.toISOString());
+   * }
+   * ```
+   */
+  readonly mtime: Date | null;
+  /**
+   * POSIX mode bits. Zip local headers do not carry them, so streamed zip
+   * entries report `null`.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   console.log(entry.mode?.toString(8));
+   * }
+   * ```
+   */
+  readonly mode: number | null;
+  /**
+   * Stream the uncompressed content. Zip CRC-32 and size are verified when the
+   * last chunk has been read.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   for await (const chunk of entry.body()) console.log(chunk.byteLength);
+   * }
+   * ```
+   */
+  body(): AsyncIterable<Uint8Array>;
+  /**
+   * Read the whole uncompressed content.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   console.log((await entry.bytes()).byteLength);
+   * }
+   * ```
+   */
+  bytes(): Promise<Uint8Array>;
+  /**
+   * Read the whole content and decode it as UTF-8.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * for await (const entry of readArchiveStream(new Uint8Array(1024), { format: 'tar' })) {
+   *   console.log(await entry.text());
+   * }
+   * ```
+   */
+  text(): Promise<string>;
+}
+
+/**
+ * One entry passed to `writeArchiveStream()`.
+ *
+ * Content may be a string, bytes, or a chunk sequence. For tar, chunked
+ * content with a declared `size` is streamed straight through; without a size
+ * that entry is buffered so its header can be written first. Zip entries are
+ * buffered one at a time because local headers carry the CRC and sizes.
+ *
+ * ```ts no_run
+ * import { writeArchiveStream, type ArchiveStreamEntryInput } from 'fino:archive';
+ *
+ * const entry: ArchiveStreamEntryInput = { name: 'hello.txt', data: 'hi' };
+ * for await (const chunk of writeArchiveStream([entry], { format: 'tar' })) console.log(chunk);
+ * ```
+ */
+export interface ArchiveStreamEntryInput {
+  /**
+   * Slash-separated entry path.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * writeArchiveStream([{ name: 'docs/readme.md', data: '# hi' }], { format: 'zip' });
+   * ```
+   */
+  name: string;
+  /**
+   * Entry kind. Defaults to `directory` for names ending in `/`, else `file`.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * writeArchiveStream([{ name: 'assets', kind: 'directory' }], { format: 'tar' });
+   * ```
+   */
+  kind?: ArchiveKind;
+  /**
+   * File content. Ignored for directories.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * writeArchiveStream([{ name: 'a.bin', data: new Uint8Array([1, 2]) }], { format: 'tar' });
+   * ```
+   */
+  data?: string | Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+  /**
+   * Declared content size for chunked tar content; a mismatch throws.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * const chunks = [new Uint8Array(3), new Uint8Array(2)];
+   * writeArchiveStream([{ name: 'a.bin', data: chunks, size: 5 }], { format: 'tar' });
+   * ```
+   */
+  size?: number;
+  /**
+   * Modification time. Defaults to the current time.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * writeArchiveStream([{ name: 'a.txt', data: 'a', mtime: new Date(0) }], { format: 'tar' });
+   * ```
+   */
+  mtime?: Date | number;
+  /**
+   * POSIX mode bits. Defaults to `0o644` for files and `0o755` for directories.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * writeArchiveStream([{ name: 'run.sh', data: '#!/bin/sh', mode: 0o755 }], { format: 'tar' });
+   * ```
+   */
+  mode?: number;
+}
+
+/**
+ * Options for `writeArchiveStream()`.
+ *
+ * ```ts no_run
+ * import { writeArchiveStream } from 'fino:archive';
+ *
+ * writeArchiveStream([], { format: 'zip', compression: 'store' });
+ * ```
+ */
+export interface ArchiveStreamWriteOptions {
+  /**
+   * Archive container format.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * writeArchiveStream([], { format: 'tar.gz' });
+   * ```
+   */
+  format: ArchiveFormat;
+  /**
+   * Zip file-entry compression. Defaults to `deflate`; tar ignores it.
+   *
+   * ```ts no_run
+   * import { writeArchiveStream } from 'fino:archive';
+   *
+   * writeArchiveStream([], { format: 'zip', compression: 'store' });
+   * ```
+   */
+  compression?: ZipCompression;
+}
+
+const EMPTY_BYTES = new Uint8Array(0);
+
+/** Pull-based reader that serves exact byte counts from a chunk iterator. */
+class ChunkStream {
+  #iterator: Iterator<Uint8Array> | AsyncIterator<Uint8Array>;
+  #chunk: Uint8Array = EMPTY_BYTES;
+  #done = false;
+  constructor(source: ArchiveStreamSource) {
+    if (source instanceof ArrayBuffer) source = new Uint8Array(source);
+    if (source instanceof Uint8Array) source = [source];
+    this.#iterator =
+      Symbol.asyncIterator in source
+        ? (source as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
+        : (source as Iterable<Uint8Array>)[Symbol.iterator]();
+  }
+  /** Ensure buffered bytes are available; false at end of input. */
+  async #fill(): Promise<boolean> {
+    while (this.#chunk.byteLength === 0) {
+      if (this.#done) return false;
+      const result = await this.#iterator.next();
+      if (result.done) {
+        this.#done = true;
+        return false;
+      }
+      if (!(result.value instanceof Uint8Array)) {
+        throw new TypeError('Archive stream chunks must be Uint8Array values');
+      }
+      this.#chunk = result.value;
+    }
+    return true;
+  }
+  /** Next chunk of at most `max` bytes, or null at end of input. */
+  async readSome(max: number): Promise<Uint8Array | null> {
+    if (!(await this.#fill())) return null;
+    const take = Math.min(max, this.#chunk.byteLength);
+    const out = this.#chunk.subarray(0, take);
+    this.#chunk = this.#chunk.subarray(take);
+    return out;
+  }
+  /** Exactly `length` bytes; null only when input ended before the first byte. */
+  async readExact(length: number, label: string): Promise<Uint8Array | null> {
+    const first = await this.readSome(length);
+    if (first === null) return length === 0 ? EMPTY_BYTES : null;
+    if (first.byteLength === length) return first;
+    const out = new Uint8Array(length);
+    out.set(first);
+    let filled = first.byteLength;
+    while (filled < length) {
+      const next = await this.readSome(length - filled);
+      if (next === null) throw new Error(`Invalid archive stream: truncated ${label}`);
+      out.set(next, filled);
+      filled += next.byteLength;
+    }
+    return out;
+  }
+  async skip(length: number, label: string): Promise<void> {
+    let remaining = length;
+    while (remaining > 0) {
+      const next = await this.readSome(remaining);
+      if (next === null) throw new Error(`Invalid archive stream: truncated ${label}`);
+      remaining -= next.byteLength;
+    }
+  }
+  async close(): Promise<void> {
+    if (!this.#done) {
+      this.#done = true;
+      await this.#iterator.return?.();
+    }
+  }
+}
+
+/**
+ * Tracks one entry body: single use, invalid once the reader advances, and
+ * reports how many source bytes are still unread so they can be skipped.
+ */
+class StreamEntryBody {
+  #produce: () => AsyncGenerator<Uint8Array>;
+  #used = false;
+  #stale = false;
+  #active: AsyncGenerator<Uint8Array> | null = null;
+  constructor(produce: () => AsyncGenerator<Uint8Array>) {
+    this.#produce = produce;
+  }
+  open(name: string): AsyncIterable<Uint8Array> {
+    if (this.#stale) {
+      throw new Error(`Archive stream entry '${name}' is no longer readable; the reader moved on`);
+    }
+    if (this.#used) throw new Error(`Archive stream entry '${name}' body was already read`);
+    this.#used = true;
+    const source = this.#produce();
+    this.#active = source;
+    const body = this;
+    return {
+      async *[Symbol.asyncIterator]() {
+        try {
+          for (;;) {
+            if (body.#stale) {
+              throw new Error(
+                `Archive stream entry '${name}' is no longer readable; the reader moved on`,
+              );
+            }
+            const result = await source.next();
+            if (result.done) return;
+            yield result.value;
+          }
+        } finally {
+          await source.return(undefined);
+        }
+      },
+    };
+  }
+  async retire(): Promise<void> {
+    this.#stale = true;
+    await this.#active?.return(undefined);
+  }
+}
+
+function streamEntry(
+  header: {
+    name: string;
+    kind: ArchiveKind;
+    size: number;
+    mtime: Date | null;
+    mode: number | null;
+  },
+  body: StreamEntryBody,
+): ArchiveStreamEntry {
+  const entry: ArchiveStreamEntry = {
+    name: header.name,
+    kind: header.kind,
+    size: header.size,
+    mtime: header.mtime,
+    mode: header.mode,
+    body: () => body.open(header.name),
+    async bytes() {
+      const parts: Uint8Array[] = [];
+      let total = 0;
+      for await (const chunk of entry.body()) {
+        parts.push(chunk.slice());
+        total += chunk.byteLength;
+      }
+      return concatBytes(parts, total);
+    },
+    async text() {
+      return decodeUtf8(await entry.bytes());
+    },
+  };
+  return entry;
+}
+
+function checkEntrySize(name: string, size: number, limit: number): void {
+  if (size > limit) {
+    throw new Error(`Archive entry '${name}' is ${size} bytes, exceeding the ${limit}-byte limit`);
+  }
+}
+
+/**
+ * Read archive entries one at a time from a byte stream without buffering the
+ * whole archive.
+ *
+ * Tar and tar.gz entries are read in order from their headers. Zip is read
+ * forward through local file headers, stopping at the central directory, so
+ * entries written with data descriptors or ZIP64 records are rejected (seekable
+ * zip files with those features still need `Archive.open()`). Each body is
+ * single use and must be consumed before iteration continues; unread bodies
+ * are skipped. Tar link entries are skipped, and PAX/GNU long-name records are
+ * rejected, exactly as in `Archive.open()`. Breaking out of the loop closes the
+ * source iterator.
+ *
+ * ```ts no_run
+ * import { readArchiveStream } from 'fino:archive';
+ * import { DiskFileSystem } from 'fino:file';
+ *
+ * await using file = await new DiskFileSystem().open('logs.tar.gz');
+ * for await (const entry of readArchiveStream(file.reader(), { format: 'tar.gz' })) {
+ *   if (entry.kind === 'file') console.log(entry.name, (await entry.bytes()).byteLength);
+ * }
+ * ```
+ */
+export async function* readArchiveStream(
+  source: ArchiveStreamSource,
+  options: ArchiveStreamReadOptions,
+): AsyncGenerator<ArchiveStreamEntry, void, undefined> {
+  const format = options?.format;
+  if (format !== 'zip' && format !== 'tar' && format !== 'tar.gz') {
+    throw new TypeError(`Unsupported archive format: ${String(format)}`);
+  }
+  const limit = options.maxEntrySize ?? MAX_DECOMPRESSED_BYTES;
+  if (!Number.isSafeInteger(limit) || limit < 0) {
+    throw new RangeError('maxEntrySize must be a non-negative safe integer');
+  }
+  const input =
+    format === 'tar.gz' ? gunzipChunks(new ChunkStream(source)) : new ChunkStream(source);
+  const stream = input instanceof ChunkStream ? input : new ChunkStream(input);
+  try {
+    if (format === 'zip') yield* readZipStream(stream, limit);
+    else yield* readTarStream(stream, limit);
+  } finally {
+    await stream.close();
+  }
+}
+
+async function* gunzipChunks(stream: ChunkStream): AsyncGenerator<Uint8Array> {
+  using decompressor = new Decompressor({ format: 'gzip' });
+  try {
+    for (;;) {
+      const chunk = await stream.readSome(64 * 1024);
+      if (chunk === null) break;
+      yield* decompressor.write(chunk);
+    }
+    yield* decompressor.finish();
+  } finally {
+    await stream.close();
+  }
+}
+
+async function* readTarStream(
+  stream: ChunkStream,
+  limit: number,
+): AsyncGenerator<ArchiveStreamEntry> {
+  for (;;) {
+    const block = await stream.readExact(512, 'tar header');
+    if (block === null || isZeroBlock(block, 0)) return;
+    const header = parseTarHeader(block, 0, limit);
+    const padding = tarPadding(header.size);
+    if (header.kind === 'skip' || header.kind === 'directory') {
+      await stream.skip(header.size + padding, `tar data for '${header.name}'`);
+      if (header.kind === 'skip') continue;
+      yield streamEntry(
+        { ...header, kind: 'directory', size: 0 },
+        new StreamEntryBody(async function* () {}),
+      );
+      continue;
+    }
+    let remaining = header.size;
+    const label = `tar data for '${header.name}'`;
+    const body = new StreamEntryBody(async function* () {
+      while (remaining > 0) {
+        const chunk = await stream.readSome(remaining);
+        if (chunk === null) throw new Error(`Invalid archive stream: truncated ${label}`);
+        remaining -= chunk.byteLength;
+        yield chunk;
+      }
+    });
+    yield streamEntry({ ...header, kind: 'file' }, body);
+    await body.retire();
+    await stream.skip(remaining + padding, label);
+  }
+}
+
+async function* readZipStream(
+  stream: ChunkStream,
+  limit: number,
+): AsyncGenerator<ArchiveStreamEntry> {
+  for (;;) {
+    const fixed = await stream.readExact(30, 'zip local header');
+    if (fixed === null) throw new Error('Invalid zip archive: central directory not found');
+    const view = new DataView(fixed.buffer, fixed.byteOffset, fixed.byteLength);
+    const signature = view.getUint32(0, true);
+    if (signature === ZIP_CENTRAL_FILE_HEADER || signature === ZIP_END_OF_CENTRAL_DIR) return;
+    if (signature !== ZIP_LOCAL_FILE_HEADER) {
+      throw new Error('Invalid zip archive: local file header missing');
+    }
+    const flags = view.getUint16(6, true);
+    const method = view.getUint16(8, true);
+    const dosTime = view.getUint16(10, true);
+    const dosDate = view.getUint16(12, true);
+    const crc = view.getUint32(14, true);
+    const compressedSize = view.getUint32(18, true);
+    const size = view.getUint32(22, true);
+    const nameLength = view.getUint16(26, true);
+    const extraLength = view.getUint16(28, true);
+    if ((flags & 8) !== 0) {
+      throw new Error('Unsupported zip archive: data descriptor entries are not supported');
+    }
+    if (compressedSize === 4294967295 || size === 4294967295) {
+      throw new Error('Unsupported zip archive: ZIP64 entries are not supported');
+    }
+    const rawName = decodeUtf8(
+      (await stream.readExact(nameLength, 'zip entry name')) ?? EMPTY_BYTES,
+    );
+    await stream.skip(extraLength, 'zip extra field');
+    const kind: ArchiveKind = rawName.endsWith('/') ? 'directory' : 'file';
+    const name = normalizedArchivePath(rawName);
+    if (kind === 'file') checkEntrySize(name, size, limit);
+    if (method !== ZIP_METHOD_STORE && method !== ZIP_METHOD_DEFLATE) {
+      throw new Error(`Unsupported zip compression method ${method}`);
+    }
+    if (method === ZIP_METHOD_STORE && compressedSize !== size) {
+      throw new Error(`Invalid zip archive: size mismatch for '${name}'`);
+    }
+    let remaining = compressedSize;
+    const label = `zip data for '${name}'`;
+    const body = new StreamEntryBody(async function* () {
+      using inflater =
+        method === ZIP_METHOD_DEFLATE
+          ? new Decompressor({
+              format: 'deflate-raw',
+              maxOutputBytes: size,
+              expectedOutputBytes: size,
+            })
+          : null;
+      let checksum = 0;
+      try {
+        while (remaining > 0) {
+          const chunk = await stream.readSome(remaining);
+          if (chunk === null) throw new Error(`Invalid archive stream: truncated ${label}`);
+          remaining -= chunk.byteLength;
+          const output = inflater ? inflater.write(chunk) : [chunk];
+          for (const part of output) {
+            checksum = crc32(part, checksum);
+            yield part;
+          }
+        }
+        if (inflater) {
+          for (const part of inflater.finish()) {
+            checksum = crc32(part, checksum);
+            yield part;
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        throw new Error(`Invalid zip archive: size mismatch for '${name}'`);
+      }
+      if (checksum !== crc) throw new Error(`Invalid zip archive: CRC mismatch for '${name}'`);
+    });
+    yield streamEntry(
+      {
+        name,
+        kind,
+        size: kind === 'directory' ? 0 : size,
+        mtime: dosToDate(dosDate, dosTime),
+        mode: null,
+      },
+      body,
+    );
+    await body.retire();
+    await stream.skip(remaining, label);
+  }
+}
+
+/** Normalized metadata and content source for one entry being written. */
+interface StreamWriteEntry {
+  name: string;
+  kind: ArchiveKind;
+  mode: number;
+  mtime: Date | number | null;
+  size: number | null;
+  data: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+}
+
+function normalizeWriteEntry(input: ArchiveStreamEntryInput): StreamWriteEntry {
+  if (!input || typeof input.name !== 'string') {
+    throw new TypeError('Archive stream entries need a string name');
+  }
+  const kind: ArchiveKind = input.kind ?? (input.name.endsWith('/') ? 'directory' : 'file');
+  const name = normalizedArchivePath(input.name);
+  if (name === '') throw new TypeError(`Invalid archive entry name: '${input.name}'`);
+  const raw = kind === 'directory' ? EMPTY_BYTES : (input.data ?? EMPTY_BYTES);
+  const data = typeof raw === 'string' ? textEncoder.encode(raw) : raw;
+  const size = data instanceof Uint8Array ? data.byteLength : (input.size ?? null);
+  if (size !== null && (!Number.isSafeInteger(size) || size < 0)) {
+    throw new RangeError(`Archive entry '${name}' size must be a non-negative safe integer`);
+  }
+  return {
+    name,
+    kind,
+    mode: input.mode ?? (kind === 'directory' ? DEFAULT_DIR_MODE : DEFAULT_MODE),
+    mtime: input.mtime ?? null,
+    size,
+    data,
+  };
+}
+
+async function* entryChunks(
+  data: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>,
+): AsyncGenerator<Uint8Array> {
+  if (data instanceof Uint8Array) {
+    if (data.byteLength > 0) yield data;
+    return;
+  }
+  for await (const chunk of data) {
+    if (!(chunk instanceof Uint8Array)) {
+      throw new TypeError('Archive entry chunks must be Uint8Array values');
+    }
+    if (chunk.byteLength > 0) yield chunk;
+  }
+}
+
+async function collectChunks(data: StreamWriteEntry['data']): Promise<Uint8Array> {
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of entryChunks(data)) {
+    parts.push(chunk);
+    total += chunk.byteLength;
+  }
+  return concatBytes(parts, total);
+}
+
+/**
+ * Write an archive as a stream of byte chunks.
+ *
+ * Entries are consumed in order and may come from an async source. Tar streams
+ * chunked content with a declared `size` without buffering it, and tar.gz
+ * compresses as it goes. Zip buffers one compressed entry at a time (its local
+ * header needs the CRC and sizes), then emits the central directory last.
+ * Zip output is limited to 65535 entries and 4 GiB, since ZIP64 is not
+ * written. The output reads back with `readArchiveStream()` and
+ * `Archive.open()`.
+ *
+ * ```ts no_run
+ * import { writeArchiveStream } from 'fino:archive';
+ * import { DiskFileSystem } from 'fino:file';
+ *
+ * const chunks = writeArchiveStream(
+ *   [
+ *     { name: 'README.md', data: '# Release\n' },
+ *     { name: 'dist', kind: 'directory' },
+ *   ],
+ *   { format: 'tar.gz' },
+ * );
+ * await using file = await new DiskFileSystem().open('release.tar.gz', 'w');
+ * const writer = file.writer();
+ * for await (const chunk of chunks) await writer.write(chunk);
+ * await writer.flush();
+ * ```
+ */
+export async function* writeArchiveStream(
+  entries: Iterable<ArchiveStreamEntryInput> | AsyncIterable<ArchiveStreamEntryInput>,
+  options: ArchiveStreamWriteOptions,
+): AsyncGenerator<Uint8Array, void, undefined> {
+  const format = options?.format;
+  if (format === 'zip') {
+    yield* writeZipStream(
+      entries,
+      options.compression === 'store' ? ZIP_METHOD_STORE : ZIP_METHOD_DEFLATE,
+    );
+    return;
+  }
+  if (format === 'tar') {
+    yield* writeTarStream(entries);
+    return;
+  }
+  if (format !== 'tar.gz') throw new TypeError(`Unsupported archive format: ${String(format)}`);
+  using compressor = new Compressor({ format: 'gzip' });
+  for await (const chunk of writeTarStream(entries)) yield* compressor.write(chunk);
+  yield* compressor.finish();
+}
+
+async function* writeTarStream(
+  entries: Iterable<ArchiveStreamEntryInput> | AsyncIterable<ArchiveStreamEntryInput>,
+): AsyncGenerator<Uint8Array> {
+  for await (const input of entries) {
+    const entry = normalizeWriteEntry(input);
+    let data = entry.data;
+    let size = entry.size;
+    if (size === null) {
+      const bytes = await collectChunks(data);
+      data = bytes;
+      size = bytes.byteLength;
+    }
+    yield tarHeader(entry.name, entry.kind, size, entry.mode, entry.mtime);
+    let written = 0;
+    for await (const chunk of entryChunks(data)) {
+      written += chunk.byteLength;
+      if (written > size) break;
+      yield chunk;
+    }
+    if (written !== size) {
+      throw new Error(
+        `Archive entry '${entry.name}' declared ${size} bytes but its content ${written > size ? 'exceeded that' : `had ${written}`}`,
+      );
+    }
+    const padding = tarPadding(size);
+    if (padding > 0) yield new Uint8Array(padding);
+  }
+  yield new Uint8Array(1024);
+}
+
+async function* writeZipStream(
+  entries: Iterable<ArchiveStreamEntryInput> | AsyncIterable<ArchiveStreamEntryInput>,
+  fileMethod: number,
+): AsyncGenerator<Uint8Array> {
+  const central: Uint8Array[] = [];
+  let offset = 0;
+  let count = 0;
+  for await (const input of entries) {
+    const entry = normalizeWriteEntry(input);
+    if (++count > 65535)
+      throw new Error('Zip archive exceeds 65535 entries; ZIP64 is not supported');
+    const method = entry.kind === 'directory' ? ZIP_METHOD_STORE : fileMethod;
+    const compressed: Uint8Array[] = [];
+    let checksum = 0;
+    let size = 0;
+    let compressedSize = 0;
+    {
+      using deflater =
+        method === ZIP_METHOD_DEFLATE ? new Compressor({ format: 'deflate-raw' }) : null;
+      const keep = (parts: Uint8Array[]): void => {
+        for (const part of parts) {
+          compressed.push(part);
+          compressedSize += part.byteLength;
+        }
+      };
+      for await (const chunk of entryChunks(entry.data)) {
+        checksum = crc32(chunk, checksum);
+        size += chunk.byteLength;
+        keep(deflater ? deflater.write(chunk) : [chunk.slice()]);
+      }
+      if (deflater) keep(deflater.finish());
+    }
+    if (entry.size !== null && entry.size !== size) {
+      throw new Error(`Archive entry '${entry.name}' declared ${entry.size} bytes but had ${size}`);
+    }
+    const record: ZipRecord = {
+      nameBytes: zipEntryName(entry.name, entry.kind),
+      method,
+      ...dateToDos(entry.mtime),
+      crc: checksum,
+      compressedSize,
+      size,
+    };
+    if (size > 4294967294 || compressedSize > 4294967294 || offset > 4294967294) {
+      throw new Error('Zip archive exceeds 4 GiB; ZIP64 is not supported');
+    }
+    const local = zipLocalHeader(record);
+    central.push(zipCentralHeader(record, entry.mode, offset));
+    yield local;
+    yield* compressed;
+    offset += local.byteLength + compressedSize;
+  }
+  const directory = concatBytes(central);
+  if (offset + directory.byteLength > 4294967294) {
+    throw new Error('Zip archive exceeds 4 GiB; ZIP64 is not supported');
+  }
+  yield directory;
+  yield zipEndRecord(count, directory.byteLength, offset);
+}
+
 /**
  * Open an existing archive from disk.
  *
