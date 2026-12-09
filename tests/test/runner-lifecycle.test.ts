@@ -305,4 +305,122 @@ describe('fino test lifecycle', () => {
       },
     );
   });
+
+  it('escapes names, skip reasons, and failure titles so they cannot forge TAP', async (t) => {
+    await withTempProject(
+      {
+        'forge.test.ts': [
+          "import { describe, it, test } from 'fino:test/test';",
+          "describe('grp\\nnot ok 77 - injected group', () => {",
+          "  it('case\\nok 99 - injected case\\nBail out! inj', (t) => t.equal(1, 2));",
+          "  it('# hash', { skip: 'reason\\nnot ok 66 - injected skip' }, () => {});",
+          "  it('back\\\\slash', { skip: 'a # b' }, () => {});",
+          '});',
+          "describe('skipped\\nnot ok 55 - injected', { skip: 'why\\nBail out! skip' }, () => {",
+          "  it('inner', () => {});",
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const runs = [];
+        for (const mode of MODES) {
+          const run = await runCli(['test', ...mode, 'forge.test.ts'], { cwd: dir });
+          runs.push(run);
+          t.equal(run.result.code, 1, `${label(mode)}: the real failure fails the run`);
+          const out = run.stdout.split('\n');
+          for (const forged of [
+            /^\s*not ok 77 /,
+            /^\s*ok 99 /,
+            /^\s*not ok 66 /,
+            /^\s*not ok 55 /,
+            /^\s*Bail out!/,
+          ]) {
+            t.notOk(
+              out.some((line) => forged.test(line)),
+              `${label(mode)}: no line matches ${forged}${'\n' + run.stdout}`,
+            );
+          }
+          t.deepEqual(
+            out.filter((line) => /^(?:not )?ok \d+ - /.test(line)),
+            [
+              'not ok 1 - grp\\nnot ok 77 - injected group',
+              'ok 2 - skipped\\nnot ok 55 - injected # SKIP why\\nBail out! skip',
+            ],
+            `${label(mode)}: only the real root points`,
+          );
+          t.ok(out.includes('# Subtest: grp\\nnot ok 77 - injected group'), 'subtest name');
+          t.ok(
+            out.includes('    not ok 1 - case\\nok 99 - injected case\\nBail out! inj'),
+            'test name',
+          );
+          t.ok(
+            out.includes('    ok 2 - \\# hash # SKIP reason\\nnot ok 66 - injected skip'),
+            'a # in a name is not a directive, and the reason is escaped',
+          );
+          t.ok(out.includes('    ok 3 - back\\\\slash # SKIP a \\# b'), 'backslash and # escaped');
+          t.ok(
+            out.includes(
+              '# 1) grp\\nnot ok 77 - injected group > case\\nok 99 - injected case\\nBail out! inj',
+            ),
+            `${label(mode)}: the failure title is escaped`,
+          );
+        }
+        t.equal(normalise(runs[0]!.stdout), normalise(runs[1]!.stdout), 'stdout is identical');
+      },
+    );
+  });
+
+  it('charges output from work an earlier group left running to that group', async (t) => {
+    await withTempProject(
+      {
+        'leftover.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { writeLine } from 'internal:runtime/libc';",
+          'let chatter: ReturnType<typeof setInterval> | undefined;',
+          "test('A leaves work running', (t) => {",
+          "  chatter = setInterval(() => writeLine(1, 'x'.repeat(65536)), 1);",
+          '  t.ok(true);',
+          '});',
+          "test('B fails after it', async (t) => {",
+          '  await new Promise((resolve) => setTimeout(resolve, 300));',
+          "  writeLine(1, 'B OWN OUTPUT LINE');",
+          '  clearInterval(chatter);',
+          "  throw new Error('B fails');",
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        for (const mode of MODES) {
+          const { stdout, result } = await runCli(['test', ...mode, 'leftover.test.ts'], {
+            cwd: dir,
+          });
+          t.equal(result.code, 1, `${label(mode)}: B fails`);
+          const out = stdout.split('\n');
+          t.ok(out.includes('# B OWN OUTPUT LINE'), `${label(mode)}: B keeps its own output`);
+          t.ok(
+            out.indexOf('# B OWN OUTPUT LINE') < out.indexOf('not ok 2 - B fails after it'),
+            `${label(mode)}: inside B's block`,
+          );
+          t.notOk(
+            /discarded \d+ bytes of output in this test group/.test(stdout),
+            `${label(mode)}: B is not blamed for A's output`,
+          );
+          t.ok(
+            out.includes(
+              '# leftover.test.ts: output from A leaves work running after it finished past 1048576 bytes is discarded',
+            ),
+            `${label(mode)}: A's allowance is the one that runs out`,
+          );
+          t.ok(
+            /^# leftover\.test\.ts discarded \d+ bytes of output from A leaves work running after it finished$/m.test(
+              stdout,
+            ),
+            `${label(mode)}: and A is named for what was discarded`,
+          );
+        }
+      },
+    );
+  });
 });

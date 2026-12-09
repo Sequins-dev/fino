@@ -276,20 +276,56 @@ export default async function runTestFile(
     const origin = entryContext.get();
     return origin !== undefined && origin !== running ? origin : undefined;
   };
+  // Output from work an earlier entry left running is charged to that entry,
+  // not to whichever entry is running when it is written: each origin has its
+  // own allowance for everything it writes after it finished, so leftover
+  // work cannot cost the running entry its output or blame it for the excess.
+  const leftover = new Map<number, OutputBudget>();
+  const leftoverBudget = (origin: number): OutputBudget => {
+    let budget = leftover.get(origin);
+    if (budget === undefined) {
+      const name = names[origin] ?? String(origin);
+      budget = new OutputBudget(TEST_REALM_OUTPUT_LIMIT_BYTES, () =>
+        segment.deliver({
+          fd: 1,
+          text: `${label}: output from ${tapName(name)} after it finished past ${TEST_REALM_OUTPUT_LIMIT_BYTES} bytes is discarded`,
+          raw: true,
+          origin: name,
+        }),
+      );
+      leftover.set(origin, budget);
+    }
+    return budget;
+  };
+  const reportLeftoverDiscards = (): void => {
+    for (const [origin, budget] of leftover) {
+      if (budget.dropped === 0) continue;
+      const name = names[origin] ?? String(origin);
+      segment.deliver({
+        fd: 1,
+        text: `${label} discarded ${budget.dropped} bytes of output from ${tapName(name)} after it finished`,
+        raw: true,
+        origin: name,
+      });
+    }
+  };
   setStdioSink((fd, bytes) => {
     const origin = foreignOrigin();
     const current = segment;
     let splitter = current.splitters.get(origin);
     if (splitter === undefined) {
       const originName = origin === undefined ? undefined : names[origin];
-      splitter = new StdioLineSplitter(({ fd, text }: StdioLine) => {
-        current.deliver({
-          fd,
-          text,
-          raw: true,
-          ...(originName === undefined ? {} : { origin: originName }),
-        });
-      }, current.budget);
+      splitter = new StdioLineSplitter(
+        ({ fd, text }: StdioLine) => {
+          current.deliver({
+            fd,
+            text,
+            raw: true,
+            ...(originName === undefined ? {} : { origin: originName }),
+          });
+        },
+        origin === undefined ? current.budget : leftoverBudget(origin),
+      );
       current.splitters.set(origin, splitter);
     }
     splitter.write(fd, bytes);
@@ -456,6 +492,7 @@ export default async function runTestFile(
     await loopTimeout(Math.min(10, Math.max(1, leakDeadline - performance.now())));
     leaked = await confirmedHeldHandles(baseline);
   }
+  reportLeftoverDiscards();
   const final: TestFileFinalOutput = { kind: 'fino:test:output', output: takeBetween() };
   if (leaked.length > 0) final.leakedHandles = leaked;
   port.postMessage(final);

@@ -86,6 +86,7 @@ import { reactorPoolStats, readinessTraceSnapshot } from 'internal:scheduler-nat
 import { analyzeReadiness } from 'internal:scheduler/readiness-analysis';
 import {
   startStallWatchdog,
+  tapComment,
   tapName,
   type BlockedOutput,
   type HeldGroup,
@@ -485,7 +486,8 @@ function writeOutputRecord(
     return;
   }
   if (record.tap !== true) {
-    writers.stdout(/^\s*$/.test(record.text) ? record.text : `# ${record.text}`);
+    if (/^\s*$/.test(record.text)) writers.stdout(record.text);
+    else for (const line of tapComment('# ', record.text)) writers.stdout(line);
     return;
   }
   const match = /^(not )?ok (\d+)(\s+-\s.*)$/.exec(record.text);
@@ -542,7 +544,7 @@ function printParallelResult(
     // Also emit the reason inline. The end-of-run failure details are the only
     // other place it appears, and a run that bails out never reaches them --
     // which is exactly the run whose reason matters most.
-    for (const line of result.result.error.split('\n')) write(`# ${line}`);
+    for (const line of tapComment('# ', result.result.error)) write(line);
     diagnostics.push({
       title: `${result.file.display} ${label}`,
       errors: [result.result.error.split('\n')],
@@ -562,11 +564,11 @@ function printParallelFailureDetails(
   write('# Failure details');
   for (let index = 0; index < diagnostics.length; index++) {
     const diagnostic = diagnostics[index]!;
-    write(`# ${index + 1}) ${diagnostic.title}`);
+    write(`# ${index + 1}) ${tapName(diagnostic.title)}`);
     if (diagnostic.errors.length > 0) {
       write('# Error:');
       for (const error of diagnostic.errors) {
-        for (const line of error) write(`#   ${line}`);
+        for (const text of error) for (const line of tapComment('#   ', text)) write(line);
       }
     }
     if (showOutput === 'failures') {
@@ -574,11 +576,11 @@ function printParallelFailureDetails(
       const stderr = diagnostic.output.filter((entry) => entry.fd === 2);
       if (stdout.length > 0) {
         write('# Captured stdout:');
-        for (const entry of stdout) write(`#   ${entry.text}`);
+        for (const entry of stdout) for (const line of tapComment('#   ', entry.text)) write(line);
       }
       if (stderr.length > 0) {
         write('# Captured stderr:');
-        for (const entry of stderr) write(`#   ${entry.text}`);
+        for (const entry of stderr) for (const line of tapComment('#   ', entry.text)) write(line);
       }
     }
     if (index < diagnostics.length - 1) write('#');
@@ -752,6 +754,12 @@ interface JsonRunState {
   durationMs: number;
 }
 
+/** Signals that end an interrupted `--json` run's array before exiting. */
+const JSON_INTERRUPT_SIGNALS: readonly (readonly [string, number])[] = [
+  ['SIGINT', 2],
+  ['SIGTERM', 15],
+];
+
 /**
  * The summary element for a command that failed before it could run any test,
  * such as on an invalid option. Only run-level fields are known.
@@ -766,7 +774,6 @@ function fatalJsonSummary(
     command: 'test',
     ok: false,
     bailOut: false,
-    ...extra,
     error: errorText(error),
     tests: 0,
     passed: 0,
@@ -778,6 +785,7 @@ function fatalJsonSummary(
     diagnostics: [],
     interrupted: false,
     signal: null,
+    ...extra,
   };
 }
 
@@ -897,6 +905,17 @@ interface FileRealmRunOptions {
    * through its Realm's own, possibly virtual, standard output instead.
    */
   ownsProcess: boolean;
+  /**
+   * The command's SIGINT/SIGTERM hook under `--json`. While files run, the
+   * run sets `close` so an interruption ends the array with the run's own
+   * counts; the command closes it with a bare summary otherwise.
+   */
+  interrupt?: JsonInterrupt;
+}
+
+/** How an interrupted `--json` command closes its array. */
+interface JsonInterrupt {
+  close?: ((signal: string) => void) | undefined;
 }
 
 /** stdout/stderr access for a run that does not capture the process descriptors. */
@@ -959,22 +978,14 @@ async function runFileRealms(
       diagnostics: runnerLines,
       durationMs: performance.now() - started,
     });
-  // An interrupted --json run still ends its array, with a summary naming the
-  // signal, and exits with the conventional 128 + signal number status.
-  const signals: number[] = [];
-  if (json !== undefined && run.ownsProcess) {
-    for (const [name, signo] of [
-      ['SIGINT', 2],
-      ['SIGTERM', 15],
-    ] as const) {
-      signals.push(signo);
-      void loopSignal(signo, () => {
-        stopTimers();
-        json.stream.close(summary({ ok: false, bailOut: false, signal: name }));
-        void capture.finish();
-        processExit(128 + signo);
-      });
-    }
+  // While files run, an interrupted --json run ends its array with its own
+  // counts; the command's signal handler then exits with 128 + signal.
+  if (json !== undefined && run.interrupt !== undefined) {
+    run.interrupt.close = (name) => {
+      stopTimers();
+      json.stream.close(summary({ ok: false, bailOut: false, signal: name }));
+      void capture.finish();
+    };
   }
   // Test output written to stderr stays on stderr, so stdout carries exactly
   // the serial TAP stream (and, under --json, exactly one JSON object).
@@ -1247,7 +1258,7 @@ async function runFileRealms(
         const settle = (result: ParallelTestResult): void => {
           if (holdsOutput && resolver.index > reported) {
             buffered.set(resolver.index, {
-              label: `${tapName(file.display)} > ${parallelGroupName(result)}`,
+              label: `${tapName(file.display)} > ${tapName(parallelGroupName(result))}`,
               failed: parallelResultFailed(result),
             });
           }
@@ -1385,7 +1396,7 @@ async function runFileRealms(
     if (lifecycleErrors.length > 0) {
       write('# Realm lifecycle errors');
       for (const error of lifecycleErrors) {
-        for (const line of error.split('\n')) write(`# ${line}`);
+        for (const line of tapComment('# ', error)) write(line);
       }
       write('Bail out! parallel test Realm lifecycle failed');
       throw new Error('parallel test Realm lifecycle failed');
@@ -1405,7 +1416,7 @@ async function runFileRealms(
     throw error;
   } finally {
     stopTimers();
-    for (const signo of signals) loopRemoveSignal(signo);
+    if (run.interrupt !== undefined) run.interrupt.close = undefined;
     await capture.finish();
   }
 }
@@ -1609,8 +1620,23 @@ const command = new Task({
     // when the command fails before any test runs.
     const stream =
       ctx.writer.mode === 'json' ? new JsonArrayStream((line) => writeLine(1, line)) : undefined;
+    const ownsProcess = !testRunActive();
+    // An interrupted --json command still ends its array -- from file discovery
+    // and coverage startup to the leak check -- with a summary naming the
+    // signal, and exits with the conventional 128 + signal number status.
+    const interrupt: JsonInterrupt = {};
+    const signals = stream !== undefined && ownsProcess ? JSON_INTERRUPT_SIGNALS : [];
+    for (const [name, signo] of signals) {
+      void loopSignal(signo, () => {
+        if (interrupt.close !== undefined) interrupt.close(name);
+        else
+          stream!.close(
+            fatalJsonSummary(`interrupted by ${name}`, { interrupted: true, signal: name }),
+          );
+        processExit(128 + signo);
+      });
+    }
     try {
-      const ownsProcess = !testRunActive();
       const testFiles = Array.isArray(input.files) ? input.files : [];
       const filter = typeof input.filter === 'string' ? input.filter : undefined;
       const showOutput =
@@ -1713,6 +1739,7 @@ const command = new Task({
           concurrency,
           reportOrder,
           ownsProcess,
+          interrupt,
           ...(json === undefined ? {} : { json }),
         });
       } catch (error) {
@@ -1734,6 +1761,8 @@ const command = new Task({
     } catch (error) {
       stream?.close(fatalJsonSummary(error));
       throw error;
+    } finally {
+      for (const [, signo] of signals) loopRemoveSignal(signo);
     }
   },
   cli: {

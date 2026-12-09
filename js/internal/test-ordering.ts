@@ -15,8 +15,12 @@ import { timeout as loopTimeout } from './runtime/loop.ts';
 
 /** Time source and timer used by the watchdog. @internal */
 /**
- * Make text safe for a TAP description or comment: escape `\\` and `#`, and
- * fold line breaks into spaces.
+ * Make user-supplied text safe inside one TAP line -- a test point's
+ * description, a directive's reason, a `# Subtest:` name, or a comment.
+ *
+ * Per TAP 14, backslash and `#` are escaped, so a `#` in a name cannot start
+ * a directive; line breaks are written as the two characters `\n` (or `\r`),
+ * so text cannot end the line and start a forged point, plan, or `Bail out!`.
  *
  * @internal
  */
@@ -24,7 +28,19 @@ export function tapName(name: string): string {
   return name
     .replace(/\\/g, '\\\\')
     .replace(/#/g, '\\#')
-    .replace(/[\r\n]/g, ' ');
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r');
+}
+
+/**
+ * Split text into TAP comment lines, each beginning with `prefix` (such as
+ * `'# '`). Every line break -- LF, CRLF, or a lone CR -- starts a new comment
+ * line, so multi-line text stays inside comments.
+ *
+ * @internal
+ */
+export function tapComment(prefix: string, text: string): string[] {
+  return text.split(/\r\n|\r|\n/).map((line) => prefix + line);
 }
 
 export interface TestClock {

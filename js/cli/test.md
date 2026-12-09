@@ -191,6 +191,12 @@ live, so concurrent files never interleave.
   discarded` comment marks the cut, and `# <file> discarded N bytes of output
   in this test group` follows the group, both inside it. A chatty group never
   costs a later group its output.
+- Output a finished group's leftover work writes is charged to that group, not
+  to the group running when it lands: each origin gets its own 1 MiB for the
+  rest of the file. Past it, `# <file>: output from <group> after it finished
+  past 1048576 bytes is discarded` marks the cut, and `# <file> discarded N
+  bytes of output from <group> after it finished` is written once the file
+  completes. The running group keeps its own output and its own allowance.
 
 Realms a test creates -- scheduled, process, and sandbox Realms, and simulation
 guests -- inherit its virtual output. Their writes are forwarded over the Realm
@@ -220,11 +226,23 @@ on, the summary lists every leaking file, and the run fails, in both modes:
 # stopped its Realm rather than waiting; find the test that did not clean up
 ```
 
+### Escaping
+
+Test names, describe names, and skip reasons are escaped: a backslash becomes
+`\\` and `#` becomes `\#`, as TAP 14 specifies, and a newline or carriage
+return, which TAP 14 forbids in a description, becomes `\n` or `\r`. So a
+name cannot end its own line, start a directive, or forge a test point. Failure titles in `# Failure details` use the same
+escaping. Multi-line console output, error messages, and captured output are
+written one comment line per line.
+
 ### Interruption and invalid options
 
 `--ordered` prints a one-line deprecation warning to stderr. Under `--json`,
 SIGINT and SIGTERM end the array with a summary whose `interrupted` is `true`
-and whose `signal` names the signal, and the command exits with 130 or 143. An
+and whose `signal` names the signal, and the command exits with 130 or 143.
+This holds from the moment the command starts, including file discovery,
+coverage startup, and the leak check; while files run, the summary carries the
+run's counts so far. An
 invalid option under `--json` still prints a valid array: a lone summary whose
 `error` explains the problem.
 

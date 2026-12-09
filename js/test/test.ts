@@ -84,6 +84,7 @@ import { Assert, AssertionError, type AssertCallbacks } from './assert.ts';
 import { formatDurationMs } from 'internal:duration';
 import { scheduleSync as _scheduleSync } from 'internal:async-context';
 import { snapshotAll as _snapshotAll } from '../context/index.ts';
+import { tapName as _tapName } from '../internal/test-ordering.ts';
 import { timeout as _loopTimeout } from 'internal:runtime/loop';
 import { writeLine as _writeLine } from 'internal:runtime/libc';
 import { env as _traceEnv } from '../process.ts';
@@ -758,7 +759,7 @@ function _resultLine(
   directive: string = '',
   metadata: TestMetadata = {},
 ): string {
-  return status + ' ' + num + ' - ' + name + directive + _formatMetadata(metadata);
+  return status + ' ' + num + ' - ' + _tapName(name) + directive + _formatMetadata(metadata);
 }
 function _formatErrorLines(err: unknown): string[] {
   const lines: string[] = [];
@@ -991,7 +992,7 @@ async function _runLeaf(
   const startMs = _nowMs();
   const skipReason = inheritedSkip ?? entry.skip;
   if (skipReason !== null) {
-    const suffix = skipReason !== '' ? ' # SKIP ' + skipReason : ' # SKIP';
+    const suffix = skipReason !== '' ? ' # SKIP ' + _tapName(skipReason) : ' # SKIP';
     const skipMetadata = _durationMeta(ctx, startMs);
     _log(depth, _resultLine('ok', num, entry.name, suffix, skipMetadata));
     ctx.cases?.push(_caseResult([...path, entry.name], 'skip', skipMetadata, skipReason));
@@ -1180,7 +1181,7 @@ async function _runEntries(
         } else {
           // Group node — recurse.
           const groupStartMs = _nowMs();
-          _log(depth, '# Subtest: ' + entry.name);
+          _log(depth, '# Subtest: ' + _tapName(entry.name));
           const childSkip = groupSkip ?? entry.skip ?? null;
           const childPath = entry.kind === 'describe' ? [...path, entry.name] : path;
           const {
@@ -1201,7 +1202,7 @@ async function _runEntries(
           if (gf === 0 && gp === 0 && gs > 0) {
             // All children skipped — mark the group as skipped too.
             const suffix =
-              childSkip !== null && childSkip !== '' ? ' # SKIP ' + childSkip : ' # SKIP';
+              childSkip !== null && childSkip !== '' ? ' # SKIP ' + _tapName(childSkip) : ' # SKIP';
             _log(depth, _resultLine('ok', num, entry.name, suffix, groupMetadata));
             skipped++;
           } else if (gf === 0) {
