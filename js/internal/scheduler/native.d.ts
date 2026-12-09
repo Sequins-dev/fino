@@ -17,12 +17,11 @@ export function createWorkload(entryPath: string): {
 export function createScheduledRealm(
   root: string,
   entryPath: string,
-  rules: unknown[] | string,
+  grant: string,
   watch: boolean,
-  realmData: unknown,
+  realmData: string | undefined,
   bootstrapData: unknown,
   repl: boolean,
-  entryToken?: string,
 ): {
   handle: number;
   owner: number;

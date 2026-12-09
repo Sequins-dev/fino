@@ -125,8 +125,20 @@ fn has_scheme(specifier: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
-/// Install a same-Realm synthetic module. Scheme-prefixed names are refused so
-/// an installed module can never stand in for a builtin or a remote resource.
+/// Whether `specifier` reads as a filesystem path or a builtin's internal
+/// source path (`internal/bootstrap.mjs`) rather than a bare module name.
+fn is_path_like(specifier: &str) -> bool {
+    specifier.starts_with('/')
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier == "."
+        || specifier == ".."
+        || specifier.starts_with("internal/")
+}
+
+/// Install a same-Realm synthetic module. Scheme-prefixed and path-like names
+/// are refused so an installed module can never stand in for a builtin, a
+/// file, or a remote resource.
 pub fn install_synthetic_module(
     scope: &mut v8::PinScope,
     spec: &SyntheticSpec,
@@ -134,6 +146,12 @@ pub fn install_synthetic_module(
     if spec.specifier.is_empty() || has_scheme(&spec.specifier) {
         return Err(format!(
             "SyntheticModule specifier '{}' must not use a URI scheme",
+            spec.specifier
+        ));
+    }
+    if is_path_like(&spec.specifier) {
+        return Err(format!(
+            "SyntheticModule specifier '{}' must be a bare name, not a path",
             spec.specifier
         ));
     }
@@ -184,21 +202,37 @@ pub fn install_synthetic_module(
     Ok(())
 }
 
-/// Remove a module `install_synthetic_module` installed, and nothing else.
+/// Remove a module `install_synthetic_module` installed in this Realm, and
+/// nothing else: an `Installed` rule inherited from a parent Realm has no
+/// module here and stays in force.
 pub fn uninstall_synthetic_module(scope: &mut v8::PinScope, specifier: &str) -> Result<(), String> {
     let state_rc = get_state(scope);
-    let is_installed = |rule: &ImportRule| matches!(&rule.directive, ImportDirective::Installed { specifier: s } if s == specifier);
-    if !state_rc.borrow().import_rules.iter().any(is_installed) {
-        return Err(format!("SyntheticModule not installed: {specifier}"));
-    }
-    let removed = state_rc.borrow_mut().builtin_cache.remove(specifier);
-    let script_id = removed.and_then(|global| v8::Local::new(scope, &global).script_id());
+    let not_installed = || format!("SyntheticModule not installed in this Realm: {specifier}");
+    let cached = state_rc
+        .borrow()
+        .builtin_cache
+        .get(specifier)
+        .map(|global| v8::Local::new(scope, global));
+    let script_id = cached
+        .and_then(|module| module.script_id())
+        .ok_or_else(not_installed)?;
     let mut st = state_rc.borrow_mut();
-    if let Some(id) = script_id {
-        st.builtin_specifiers.remove(&id);
-        st.module_authority.remove(&id);
+    if st.module_authority.get(&script_id) != Some(&crate::state::ImportAuthority::SyntheticDirect)
+    {
+        return Err(not_installed());
     }
-    st.import_rules.retain(|rule| !is_installed(rule));
+    let index = st
+        .import_rules
+        .iter()
+        .rposition(|rule| matches!(&rule.directive, ImportDirective::Installed { specifier: s } if s == specifier))
+        .ok_or_else(not_installed)?;
+    if index < st.entry_policy.inherited_rules {
+        return Err(not_installed());
+    }
+    st.import_rules.remove(index);
+    st.builtin_cache.remove(specifier);
+    st.builtin_specifiers.remove(&script_id);
+    st.module_authority.remove(&script_id);
     Ok(())
 }
 
@@ -428,6 +462,16 @@ mod tests {
         }
         for spec in ["plain", "./rel:x", "/abs:x", "1a:x", ":x", "a b:x"] {
             assert!(!has_scheme(spec), "{spec}");
+        }
+    }
+
+    #[test]
+    fn path_like_specifiers_are_detected() {
+        for spec in ["/abs", "./rel", "../up", ".", "internal/bootstrap.mjs"] {
+            assert!(is_path_like(spec), "{spec}");
+        }
+        for spec in ["plain", "my-lib/sub", "internalish"] {
+            assert!(!is_path_like(spec), "{spec}");
         }
     }
 

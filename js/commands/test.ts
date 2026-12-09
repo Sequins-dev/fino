@@ -168,7 +168,7 @@ async function prepareParallelFile(
 ): Promise<PreparedParallelTest> {
   const realm = new Realm<typeof runTestFile>({
     entry: 'internal:test-worker',
-    entryToken: mintEntryToken('internal:test-worker', []),
+    entryToken: mintEntryToken('test-worker'),
   });
   const completion = realm.run();
   const abort = () => realm.terminate({ force: true });

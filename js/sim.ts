@@ -34,15 +34,14 @@
  * console.log(report.result, report.journal.entries);
  * ```
  */
-import { Facade, ImportMap, Realm, type ImportRule } from 'fino:realm';
+import { Facade, Realm, type ImportRule } from 'fino:realm';
 import { MemoryFileSystem } from 'fino:file/memory';
 import { resolve } from 'fino:file/path';
 import { cwd } from 'fino:process';
 import { createSeededRandom } from 'internal:runtime/random';
 import { bindRpcFaults } from 'internal:sim/faults';
-import { SIMULATED_IO_FAMILIES } from 'internal:sim/io';
 import { CassetteReplay, SimJournal as InternalSimJournal } from 'internal:sim/journal';
-import { normaliseRules } from 'internal:realm/entry-authority';
+import { ArrayPrototypeSlice, StringCtor } from 'internal:primordials';
 import { mintEntryToken } from 'internal:realm-native';
 import type { Cassette, CassetteFrame, SimCall, SimCallKind } from 'internal:sim/journal';
 
@@ -294,7 +293,12 @@ export interface SimulateOptions {
   startTime?: number;
   /** Parent-owned modules available to the guest, keyed by import specifier. */
   world?: Record<string, SimProvider>;
-  /** Additional rules appended after world entries. Last match wins. */
+  /**
+   * Additional rules appended after world entries. Last match wins. They are
+   * validated like any child Realm's rules; the only private-builtin rule
+   * admitted is an exact `source` replacement of one simulated I/O family
+   * (`internal:io/<family>`), which runs with the guest's user authority.
+   */
   overrides?: ImportRule[];
   /** Record Realm RPC traffic or replay it from an in-memory cassette. */
   cassette?: SimCassetteOptions;
@@ -363,17 +367,6 @@ function resolveEntry(entry: string): string {
   return resolve(cwd(), entry).toString();
 }
 
-// Builtins bypass the deny baseline, so an inherited high-level module would
-// otherwise bind host I/O directly. Remap every I/O family it could reach to a
-// registered fail-closed builtin; Realm-authored source would carry only the
-// guest's own import authority and could not reach `internal:sim/io`.
-function simulatedIoRules(): ImportRule[] {
-  return SIMULATED_IO_FAMILIES.map((family) => ({
-    pattern: `internal:io/${family}`,
-    directive: { type: 'remap', target: `internal:guest/io/${family}` },
-  }));
-}
-
 function worldRules(world: Record<string, SimProvider>): ImportRule[] {
   return Object.entries(world).map(([specifier, provider]) => ({
     pattern: specifier,
@@ -398,44 +391,24 @@ export async function simulate<Result = unknown>(
 ): Promise<SimReport<Result>> {
   const seed = options.seed ?? 0;
   const startTime = options.startTime ?? DEFAULT_START_TIME;
-  const entry = resolveEntry(String(options.entry));
+  const entry = resolveEntry(StringCtor(options.entry));
   const world = worldRules(options.world ?? {});
-  const overrides = [...(options.overrides ?? [])];
-  // A harness may replace one simulated I/O family with module source; that
-  // source runs with user authority, so only those exact replacements join
-  // the rules this builtin authorizes.
-  const families: ImportRule[] = [];
-  const callerRules: ImportRule[] = [];
-  const wire = normaliseRules(overrides);
-  for (const [index, rule] of wire.entries()) {
-    const family = /^internal:io\/(.+)$/.exec(rule.pattern)?.[1];
-    const replacesFamily =
-      rule.from === undefined &&
-      rule.directive.type === 'source' &&
-      family !== undefined &&
-      SIMULATED_IO_FAMILIES.includes(family);
-    if (replacesFamily) families.push(rule as ImportRule);
-    else callerRules.push(overrides[index]!);
-  }
-  // Only these runtime rules are the builtin's own; the token authorizes them
-  // and the private guest entry. World and other caller rules follow as the
-  // caller's rules and are validated like any child rule. The guest imports
-  // the caller's entry with user authority, inside those rules.
-  const runtimeRules = ImportMap.deny([
-    { pattern: 'internal:runtime/loop', directive: 'inherit' },
-    { pattern: entry, directive: 'inherit' },
-    ...simulatedIoRules(),
-    ...families,
-  ]).toRules();
+  const overrides = ArrayPrototypeSlice(options.overrides ?? []);
+  // The guest entry, its deny-all baseline, the caller's entry and the
+  // fail-closed I/O remaps come from a recipe Rust builds, so nothing in this
+  // Realm can alter them. World and override rules follow as the caller's own
+  // rules and are validated like any child rule; the recipe admits only exact
+  // `source` replacements of a simulated I/O family among them, which run
+  // with user authority. The guest imports the entry with user authority.
   using realm = new Realm<(entry: string, args: unknown[]) => Result>({
     entry: 'internal:sim/guest',
-    entryToken: mintEntryToken('internal:sim/guest', normaliseRules(runtimeRules)),
+    entryToken: mintEntryToken('sim-guest', entry),
     deterministic: {
       seed,
       startTime,
       ...(options.faults?.latency === undefined ? {} : { responseLatency: options.faults.latency }),
     },
-    overrides: [...runtimeRules, ...world, ...callerRules],
+    overrides: [...world, ...overrides],
   });
   const journal = new InternalSimJournal();
   const recording = options.cassette?.mode === 'record';

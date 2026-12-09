@@ -315,19 +315,39 @@ pub struct ImportRule {
     pub directive: ImportDirective,
 }
 
+/// Who authorized a Realm's entry.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EntryAuthority {
+    /// An ordinary Realm: the entry is imported as its creating module would
+    /// import it.
+    #[default]
+    Creator,
+    /// The root Realm or the process's main program, named by the host.
+    Host,
+    /// `fino test`'s worker, from the runtime's test-worker recipe.
+    TestWorker,
+    /// `simulate()`'s guest, from the runtime's sim-guest recipe.
+    SimGuest,
+}
+
+impl EntryAuthority {
+    /// Whether the entry is a fixed runtime module rather than a caller's.
+    pub fn is_runtime(self) -> bool {
+        !matches!(self, Self::Creator)
+    }
+}
+
 /// How a Realm's bootstrap may import its entry.
 ///
-/// The bootstrap imports the entry with builtin authority, so the entry is
-/// resolved as its creator would see it rather than under the child's own
-/// (possibly deny-all) rules: the child's definitions of the entry name
-/// (`source`, Facade, remap) apply, then only the `inherited_rules` copied
-/// from the creating Realm decide, with the creator's module as importer.
+/// A creator-authorized entry is resolved as its creator would see it rather
+/// than under the child's own (possibly deny-all) rules: the child's
+/// definitions of the entry name (`source`, Facade, remap) apply, then only
+/// the `inherited_rules` derived from the creating Realm decide, with the
+/// creator's module as importer.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntryPolicy {
-    /// Created by the runtime or from a builtin-minted entry token: the entry
-    /// is imported with builtin authority.
     #[serde(default)]
-    pub trusted: bool,
+    pub authority: EntryAuthority,
     /// Number of leading `import_rules` inherited from the creating Realm.
     #[serde(default)]
     pub inherited_rules: usize,
@@ -336,12 +356,34 @@ pub struct EntryPolicy {
     pub importer: Option<String>,
 }
 
-/// A single-use grant, minted by a builtin, to start a Realm from `entry` with
-/// child rules that begin with exactly `rules`.
+/// A fixed shape of runtime-authorized Realm, chosen by a builtin with
+/// `mintEntryToken(kind, …)`. Rust builds the entry and leading rules, so no
+/// JavaScript-built value carries authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryRecipe {
+    /// `internal:test-worker` with no runtime rules.
+    TestWorker,
+    /// `internal:sim/guest` in a deny-all map admitting the event loop, the
+    /// caller's entry (by inheritance), and the fail-closed I/O families.
+    SimGuest { entry: String },
+    /// Any entry and leading rules, mintable only inside the test worker,
+    /// whose test files already hold builtin authority.
+    TestRules {
+        entry: String,
+        rules: Vec<ImportRule>,
+    },
+}
+
+/// An authorization to create Realms from one entry with one merged rule
+/// list, issued by `authorizeRealm`.
 #[derive(Clone, Debug)]
-pub struct EntryToken {
+pub struct EntryGrant {
     pub entry: String,
     pub rules: Vec<ImportRule>,
+    pub policy: EntryPolicy,
+    /// Reusable grants recreate the same Realm on watch reloads; they convey
+    /// nothing their creator was not already authorized for.
+    pub reusable: bool,
 }
 
 /// Evaluate the import rule list and return the directive for `(from, spec)`.
@@ -509,7 +551,9 @@ pub struct FinoState {
     /// How the bootstrap imports `entry_path`; see [`EntryPolicy`].
     pub entry_policy: EntryPolicy,
     /// Unspent entry tokens minted in this Realm, keyed by random id.
-    pub entry_tokens: HashMap<String, EntryToken>,
+    pub entry_tokens: HashMap<String, EntryRecipe>,
+    /// Realm-creation grants issued in this Realm, keyed by random id.
+    pub entry_grants: HashMap<String, EntryGrant>,
 
     /// Termination flag for child Realms. The parent sets this to `true` via
     /// `terminateChild()` from `internal:realm-native`. The child's `isDone`
@@ -626,10 +670,11 @@ impl FinoState {
             process_profile: None,
             entry_path: None,
             entry_policy: EntryPolicy {
-                trusted: true,
+                authority: EntryAuthority::Host,
                 ..EntryPolicy::default()
             },
             entry_tokens: HashMap::new(),
+            entry_grants: HashMap::new(),
             terminated: false,
             reload_requested: false,
             watch_mode: false,
@@ -701,6 +746,7 @@ impl FinoState {
             entry_path,
             entry_policy: EntryPolicy::default(),
             entry_tokens: HashMap::new(),
+            entry_grants: HashMap::new(),
             terminated: false,
             reload_requested: false,
             watch_mode,
@@ -741,6 +787,28 @@ pub fn get_state(scope: &mut v8::PinScope) -> Rc<RefCell<FinoState>> {
 pub unsafe fn root_queue_ptr(state_rc: &Rc<RefCell<FinoState>>) -> *const v8::MicrotaskQueue {
     let st = state_rc.borrow();
     &*st.root_queue as *const v8::MicrotaskQueue
+}
+
+/// The rules as they bind a Realm created by `importer`: scoped `Block`
+/// rules that apply to the creator become unscoped, in place, so the child
+/// cannot shed them by naming its modules differently. Other scoped rules stay
+/// scoped and keep applying to the child's own importers. An unknown creator
+/// is bound by every scoped `Block`.
+pub fn creator_view(rules: &[ImportRule], importer: Option<&str>) -> Vec<ImportRule> {
+    rules
+        .iter()
+        .map(|rule| match (&rule.from, &rule.directive) {
+            (Some(from), ImportDirective::Block)
+                if importer.is_none_or(|importer| from.matches(importer)) =>
+            {
+                ImportRule {
+                    from: None,
+                    ..rule.clone()
+                }
+            }
+            _ => rule.clone(),
+        })
+        .collect()
 }
 
 /// The rules as they bind an importer whose identity is unknown: scoped

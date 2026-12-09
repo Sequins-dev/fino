@@ -1125,12 +1125,34 @@ declare module 'internal:realm-native' {
    */
   export function getProcessSocketFd(context: unknown): number;
   /**
-   * Authorize one child Realm creation from `entry` whose import rules begin
-   * with exactly `rules`. Pass the returned single-use token to the Realm
-   * creation native; those leading rules then skip child-rule validation and
-   * the entry loads with builtin authority.
+   * Select a runtime recipe for one child Realm creation and return its
+   * single-use token. Rust builds the recipe's entry and leading rules:
+   * `'test-worker'` starts `internal:test-worker`; `'sim-guest'` starts
+   * `internal:sim/guest` for the simulation `entry` behind the fail-closed
+   * I/O remaps; `'test-rules'` (test runner only) authorizes `rules` as a
+   * leading rule prefix for `entry`.
    */
-  export function mintEntryToken(entry: string, rules: readonly object[]): string;
+  export function mintEntryToken(
+    kind: 'test-worker' | 'sim-guest' | 'test-rules',
+    entry?: string,
+    rules?: readonly object[],
+  ): string;
+  /** Discard an unspent entry token. */
+  export function releaseEntryToken(token: string): void;
+  /**
+   * Validate a child Realm's entry and import rules for the calling module
+   * and return an opaque grant for the Realm creation natives. Rules are read
+   * by own data properties only. A reusable grant recreates the Realm on
+   * watch reloads.
+   */
+  export function authorizeRealm(
+    entry: string | undefined,
+    rules: readonly object[],
+    entryToken?: string,
+    reusable?: boolean,
+  ): string;
+  /** Discard a grant that will not be used again. */
+  export function releaseRealmGrant(grant: string): void;
   /**
    * Dynamically import `specifier` with user authority and no referrer.
    */

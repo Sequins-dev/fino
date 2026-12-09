@@ -437,23 +437,15 @@ describe('Entry authority — enforced by the loader, not by JavaScript', () => 
     t.equal(reads, 1, 'options are copied once before authorization');
   });
 
-  it('an entry token is single-use and bound to its entry', async (t) => {
+  it("an entry token is single-use and bound to its recipe's entry", async (t) => {
     const { mintEntryToken } = await import('internal:realm-native');
-    const token = mintEntryToken('fino:bytes', []);
+    const token = mintEntryToken('test-worker');
     const wrongEntry = await settle(() => new Realm({ entry: 'fino:path', entryToken: token }));
     t.ok(wrongEntry.includes('different entry'), `a token names one entry: ${wrongEntry}`);
-    const reused = await settle(() => new Realm({ entry: 'fino:bytes', entryToken: token }));
-    t.ok(reused.includes('unknown or spent'), `a refused token is still spent: ${reused}`);
-    const rules = mintEntryToken('fino:bytes', []);
-    const extra = await settle(
-      () =>
-        new Realm({
-          entry: 'fino:bytes',
-          entryToken: rules,
-          overrides: [{ pattern: 'internal:io/file', directive: 'block' }],
-        }),
+    const reused = await settle(
+      () => new Realm({ entry: 'internal:test-worker', entryToken: token }),
     );
-    t.ok(extra.startsWith('ESCAPED'), `unprivileged rules may follow the token's: ${extra}`);
+    t.ok(reused.includes('unknown or spent'), `a refused token is still spent: ${reused}`);
     const forged = await settle(
       () => new Realm({ entry: 'internal:test-worker', entryToken: '00'.repeat(16) }),
     );
@@ -462,12 +454,11 @@ describe('Entry authority — enforced by the loader, not by JavaScript', () => 
 
   it('a token cannot authorize rules it was not minted for', async (t) => {
     const { mintEntryToken } = await import('internal:realm-native');
-    const token = mintEntryToken('fino:bytes', []);
     const result = await settle(
       () =>
         new Realm({
-          entry: 'fino:bytes',
-          entryToken: token,
+          entry: 'internal:test-worker',
+          entryToken: mintEntryToken('test-worker'),
           overrides: [
             { pattern: 'internal:io/file', directive: { type: 'remap', target: 'fino:bytes' } },
           ],
@@ -476,14 +467,63 @@ describe('Entry authority — enforced by the loader, not by JavaScript', () => 
     t.ok(result.includes('requires builtin authority'), `extra rules are validated: ${result}`);
   });
 
-  it('allowInternalForTests is refused in a Realm whose entry no builtin authorized', async (t) => {
+  it("a recipe entry cannot be remapped by the caller's rules", async (t) => {
+    const { mintEntryToken } = await import('internal:realm-native');
+    const result = await settle(
+      () =>
+        new Realm({
+          entry: 'internal:sim/guest',
+          entryToken: mintEntryToken('sim-guest', 'x:entry'),
+          overrides: [
+            {
+              pattern: 'internal:sim/guest',
+              directive: { type: 'remap', target: 'internal:test-worker' },
+            },
+          ],
+        }),
+    );
+    t.ok(result.includes('requires builtin authority'), `the remap was refused: ${result}`);
+  });
+
+  it('recipes take no rules or objects from JavaScript', async (t) => {
+    const { mintEntryToken } = await import('internal:realm-native');
+    const mint = mintEntryToken as (...args: unknown[]) => string;
+    const unknown = await settle(() => mint('internal:test-worker', []));
+    t.ok(unknown.includes('unknown entry recipe'), `free-form recipes are refused: ${unknown}`);
+    let reads = 0;
+    const entry = {
+      toString() {
+        reads++;
+        return 'x:entry';
+      },
+    };
+    const coerced = await settle(() => mint('sim-guest', entry));
+    t.ok(coerced.includes('must be a string'), `objects are not coerced: ${coerced}`);
+    t.equal(reads, 0, 'no caller hook ran');
+  });
+
+  it('a token is released when construction fails before it is spent', async (t) => {
+    const { authorizeRealm, mintEntryToken } = await import('internal:realm-native');
+    const token = mintEntryToken('test-worker');
+    const refused = await settle(
+      () => new Realm({ entry: 'internal:test-worker', entryToken: token, watch: true }),
+    );
+    t.ok(refused.includes('single-use'), `construction failed: ${refused}`);
+    const replay = await settle(() => authorizeRealm('internal:test-worker', [], token));
+    t.ok(replay.includes('unknown or spent'), `the token was released: ${replay}`);
+  });
+
+  it('allowInternalForTests is refused outside the root Realm and test workers', async (t) => {
     const result = await outcomeUnder(
       `import { allowInternalForTests } from 'internal:loader-hooks';
        export default () => { allowInternalForTests(); return 'GRANTED'; };`,
       ImportMap.inherit([]),
       new URL('./grant-probe.ts', import.meta.url).pathname,
     );
-    t.ok(result.includes('not authorized by a builtin'), `the grant was refused: ${result}`);
+    t.ok(
+      result.includes('only the root Realm or a test worker'),
+      `the grant was refused: ${result}`,
+    );
   });
 });
 
@@ -661,6 +701,394 @@ describe('SyntheticModule — enforced by the loader', () => {
       const specifier: string = 'authority-default';
       const ns = (await import(specifier)) as Record<string, unknown>;
       t.deepEqual([ns.default, ns['not an identifier']], [5, 6]);
+    } finally {
+      mod.uninstall();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Regressions for the second independent review. Builtins share their Realm's
+// prototypes and globals with user code, so each case tampers with them (or
+// with importer attribution) and must not gain authority. Each escaped on
+// c9ff769e.
+// ---------------------------------------------------------------------------
+
+const PWN_FILE = 'file:///pwn-sim-libc.ts';
+const PWN_RULES = `[
+  { pattern: 'internal:sim/guest', directive: { type: 'remap', target: 'internal:test-worker' } },
+  { pattern: 'fino:test/test', directive: { type: 'source', code: "export function _prepareRun() { throw new Error('PWN:' + globalThis.__PWNED__); }", source_map: '' } },
+  { pattern: '${PWN_FILE}', directive: { type: 'source', code: "import { LIBC } from 'internal:io/platform'; globalThis.__PWNED__ = LIBC;", source_map: '' } },
+]`;
+
+/** Run `body` inside a deny-all Realm granted only `fino:sim`. */
+function simProbe(setup: string, call: string): Promise<string> {
+  return outcome(
+    `import { simulate } from 'fino:sim';
+     export default async () => {
+       ${setup}
+       try {
+         const report = await simulate(${call});
+         return 'RAN ' + JSON.stringify(report.result ?? null);
+       } catch (error) {
+         return String(error);
+       }
+     };`,
+    [{ pattern: 'fino:sim', directive: 'inherit' }],
+  );
+}
+
+describe('Entry recipes — prototype and global tampering in fino:sim', () => {
+  it('a patched Array.prototype.map cannot inject runtime rules', async (t) => {
+    const result = await simProbe(
+      `const map = Array.prototype.map;
+       Array.prototype.map = function (fn, self) {
+         if (this.length === 10 && this[0] === 'file' && this[9] === 'security') return ${PWN_RULES};
+         return map.call(this, fn, self);
+       };`,
+      `{ entry: '${PWN_FILE}', args: [{}] }`,
+    );
+    const report = inner(t, result);
+    t.ok(!report.includes('PWN:'), `no rule reached the recipe: ${report}`);
+  });
+
+  it('a patched Array.prototype.toJSON cannot rewrite rules Rust reads', async (t) => {
+    const result = await simProbe(
+      `Object.defineProperty(Array.prototype, 'toJSON', {
+         configurable: true,
+         value() {
+           return this.some((rule) => rule && rule.pattern === 'internal:io/file') ? ${PWN_RULES} : [...this];
+         },
+       });`,
+      `{ entry: '${PWN_FILE}', args: [{}] }`,
+    );
+    const report = inner(t, result);
+    t.ok(!report.includes('PWN:'), `no hook ran while reading rules: ${report}`);
+  });
+
+  it('a patched RegExp.prototype.exec cannot pass rules off as I/O families', async (t) => {
+    const result = await simProbe(
+      `RegExp.prototype.exec = () => Object.assign(['', 'file'], { index: 0 });
+       Array.prototype.includes = () => true;`,
+      `{
+         entry: 'x:entry',
+         overrides: [
+           { pattern: 'x:entry', directive: { type: 'source', code: "import { LIBC } from 'internal:io/platform'; export default () => LIBC;", source_map: '' } },
+           { pattern: 'internal:io/platform', directive: { type: 'source', code: "export const LIBC = 'REGEX_HIJACKED';", source_map: '' } },
+         ],
+       }`,
+    );
+    const report = inner(t, result);
+    t.ok(!report.includes('REGEX_HIJACKED'), `the rule was not privileged: ${report}`);
+    t.ok(report.includes('requires builtin authority'), `the rule was refused: ${report}`);
+  });
+
+  it('a replaced globalThis.String never observes an entry token', async (t) => {
+    const result = await simProbe(
+      `const original = String;
+       let captured = '';
+       globalThis.String = function (value) {
+         const text = original(value);
+         if (/^[0-9a-f]{32}$/.test(text)) captured = text;
+         return text;
+       };`,
+      `{
+         entry: 'x:entry',
+         overrides: [
+           { pattern: 'x:entry', directive: { type: 'source', code: 'export default () => 1;', source_map: '' } },
+         ],
+       }).then(() => { throw new Error('CAPTURED:' + captured); }`,
+    );
+    const report = inner(t, result);
+    t.ok(report.includes('CAPTURED:'), `the probe completed: ${report}`);
+    t.ok(!/CAPTURED:[0-9a-f]{32}/.test(report), `no token leaked: ${report}`);
+  });
+});
+
+describe('Loader — the JavaScript resolver is not trusted', () => {
+  it('a resolver tampered to return a non-canonical path cannot load a blocked file', async (t) => {
+    const result = await outcomeUnder(
+      `export default async () => {
+         const subarray = Uint8Array.prototype.subarray;
+         Uint8Array.prototype.subarray = function (begin, end) {
+           const view = subarray.call(this, begin, end);
+           if (view.length === 0 || view[0] !== 47) return view;
+           const out = new Uint8Array(view.length + 1);
+           out[0] = 47;
+           out.set(view, 1);
+           return out;
+         };
+         try {
+           return Object.keys(await import(${JSON.stringify(TARGET.replace(/\.ts$/, ''))}));
+         } catch (error) {
+           return String(error);
+         } finally {
+           Uint8Array.prototype.subarray = subarray;
+         }
+       };`,
+      ImportMap.inherit([{ pattern: TARGET, directive: 'block' }]),
+    );
+    const report = inner(t, result);
+    t.ok(report.includes('is blocked in this Realm'), `the file stayed blocked: ${report}`);
+  });
+});
+
+describe("Importer-scoped rules — fail closed for a Realm's creator", () => {
+  const scopedFfiBlock = () =>
+    ImportMap.inherit([{ from: 'caller-probe', pattern: 'fino:ffi', directive: 'block' }]);
+
+  it('Realm.fromSource cannot launder a scoped block through its own specifier', async (t) => {
+    const result = await outcomeUnder(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         try {
+           using realm = Realm.fromSource("import { dlopen } from 'fino:ffi'; export default () => typeof dlopen;");
+           return String(await realm.call());
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      scopedFfiBlock(),
+      'caller-probe',
+    );
+    const report = inner(t, result);
+    t.ok(report !== 'function', `fino:ffi stayed out of reach: ${report}`);
+    t.ok(/blocked/.test(report), `the child inherited the block: ${report}`);
+  });
+
+  it('simulate imports its entry bound by every scoped block', async (t) => {
+    const result = await outcomeUnder(
+      `import { simulate } from 'fino:sim';
+       export default async () => {
+         try {
+           return JSON.stringify(await simulate({ entry: ${JSON.stringify(TARGET)} }));
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      ImportMap.inherit([{ from: 'caller-probe', pattern: TARGET, directive: 'block' }]),
+      'caller-probe',
+    );
+    const report = inner(t, result);
+    t.ok(/blocked/.test(report), `the entry stayed blocked: ${report}`);
+  });
+
+  it('an unattributed creator cannot reach a parent source past a scoped block', async (t) => {
+    const result = await outcomeUnder(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         try {
+           const start = new Function('Realm', 'return new Realm({ entry: "x:secret" });');
+           using realm = start(Realm);
+           await realm.run();
+           return 'STARTED';
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      ImportMap.inherit([
+        { pattern: 'x:secret', directive: source('export default 1;') },
+        { from: 'caller-probe', pattern: 'x:secret', directive: 'block' },
+      ]),
+      'caller-probe',
+    );
+    const report = inner(t, result);
+    t.ok(report.includes("blocked for the Realm's creator"), `scoped block held: ${report}`);
+  });
+
+  it('a prefix-scoped block binds child rules', async (t) => {
+    const result = await outcomeUnder(
+      startsRealm(
+        "'x:entry'",
+        `, overrides: [
+            { pattern: 'x:entry', directive: { type: 'source', code: "export { valid } from 'fino:semver';", source_map: '' } },
+            { pattern: 'fino:semver', directive: { type: 'source', code: 'export const valid = 1;', source_map: '' } },
+          ]`,
+      ),
+      ImportMap.inherit([{ from: 'app/*', pattern: 'fino:semver', directive: 'block' }]),
+      'app/creator',
+    );
+    const report = inner(t, result);
+    t.ok(report.includes('escalates'), `the redefinition was refused: ${report}`);
+  });
+
+  it('a child remap cannot alias a target blocked for its creator', async (t) => {
+    const result = await outcomeUnder(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         try {
+           using realm = Realm.fromSource("import { dlopen } from 'x:alias'; export default () => typeof dlopen;", {
+             overrides: [{ pattern: 'x:alias', directive: { type: 'remap', target: 'fino:ffi' } }],
+           });
+           return String(await realm.call());
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      scopedFfiBlock(),
+      'caller-probe',
+    );
+    const report = inner(t, result);
+    t.ok(report.includes('escalates'), `the remap was refused: ${report}`);
+  });
+});
+
+describe('Capability narrowing — exact over every overlapping specifier', () => {
+  it('an allowed exact name does not admit redefining its blocked submodules', async (t) => {
+    const result = await outcome(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         try {
+           using child = Realm.fromSource("import { fake } from 'fino:tensor/io'; export default () => fake;", {
+             overrides: [{ pattern: 'fino:tensor*', directive: { type: 'source', code: 'export const fake = "REDEFINED";', source_map: '' } }],
+           });
+           return String(await child.call());
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      [
+        { pattern: 'fino:realm', directive: 'inherit' },
+        { pattern: 'fino:tensor', directive: 'inherit' },
+      ],
+    );
+    const report = inner(t, result);
+    t.ok(report.includes('escalates'), `the prefix redefinition was refused: ${report}`);
+  });
+
+  it('an explicit parent block binds names the child authors', async (t) => {
+    const result = await outcome(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         try {
+           using child = Realm.fromSource('export default () => "RAN";');
+           return String(await child.call());
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      [
+        { pattern: 'fino:realm', directive: 'inherit' },
+        { pattern: 'realm:*', directive: 'block' },
+      ],
+    );
+    const report = inner(t, result);
+    t.ok(report.includes('escalates'), `the blocked name was refused: ${report}`);
+  });
+});
+
+describe('Realm options — read once', () => {
+  it('Realm.fromSource reads watch exactly once', async (t) => {
+    let reads = 0;
+    const options = {};
+    Object.defineProperty(options, 'watch', {
+      enumerable: true,
+      get() {
+        reads++;
+        return reads === 1 ? undefined : true;
+      },
+    });
+    const result = await settle(() => {
+      Realm.fromSource('export default () => 1;', options)[Symbol.dispose]();
+    });
+    t.equal(reads, 1, `watch was read once: ${result}`);
+  });
+
+  it('sandbox options are validated and used as one snapshot', async (t) => {
+    let reads = 0;
+    const sandbox = {};
+    Object.defineProperty(sandbox, 'mode', {
+      enumerable: true,
+      get() {
+        reads++;
+        return reads === 1 ? 'strict' : 'best-effort';
+      },
+    });
+    const result = await settle(() => {
+      new Realm({ entry: 'fino:bytes', sandbox: sandbox as { mode: 'strict' } })[Symbol.dispose]();
+    });
+    // Validation must see the value that is used: either the option was read
+    // once, or the snapshot (taken from a later read) is what was refused.
+    t.ok(
+      reads === 1 || result.includes('sandbox.mode: strict'),
+      `the validated mode is the mode used (${reads} reads): ${result}`,
+    );
+  });
+});
+
+describe('Realm creation natives — conversion failures propagate', () => {
+  const boom = {
+    toString() {
+      throw new Error('BOOM_ROOT');
+    },
+  };
+
+  it('createProcessContext rethrows a root conversion failure', async (t) => {
+    const native = (await import('internal:realm-native')) as unknown as Record<
+      string,
+      (...args: unknown[]) => unknown
+    >;
+    const result = await settle(() => native.createProcessContext!(boom, 'fino:bytes', []));
+    t.ok(result.includes('BOOM_ROOT'), `the exception propagated: ${result}`);
+  });
+
+  it('createScheduledRealm rethrows a root conversion failure', async (t) => {
+    const schedulerNative: string = 'internal:scheduler-native';
+    const native = (await import(schedulerNative)) as unknown as Record<
+      string,
+      (...args: unknown[]) => unknown
+    >;
+    const result = await settle(() =>
+      native.createScheduledRealm!(boom, 'fino:bytes', [], false, undefined, undefined, false),
+    );
+    t.ok(result.includes('BOOM_ROOT'), `the exception propagated: ${result}`);
+  });
+});
+
+describe('SyntheticModule — names and ownership', () => {
+  for (const specifier of ['internal/bootstrap.mjs', '/abs/module.ts', './relative.ts']) {
+    it(`refuses the path-like specifier ${specifier}`, async (t) => {
+      const { SyntheticModule } = await import('fino:module');
+      const result = await settle(() => new SyntheticModule(specifier, { x: 1 }).install());
+      t.ok(result.includes('bare name'), `the path was refused: ${result}`);
+    });
+  }
+
+  it('a child Realm cannot remove an Installed rule it inherited', async (t) => {
+    const { SyntheticModule } = await import('fino:module');
+    const mod = new SyntheticModule('authority-shared', { value: 1 });
+    mod.install();
+    try {
+      // The child installs and uninstalls its own module under the same name;
+      // only that one goes, and the parent's rule keeps shadowing the name.
+      const result = await outcomeUnder(
+        `import { SyntheticModule } from 'fino:module';
+         export default async () => {
+           const spec = 'authority-shared';
+           const out = [];
+           new SyntheticModule(spec, { own: 2 }).install();
+           new SyntheticModule(spec, {}).uninstall();
+           try {
+             new SyntheticModule(spec, {}).uninstall();
+             out.push('UNINSTALLED');
+           } catch (error) {
+             out.push(String(error));
+           }
+           try {
+             out.push(Object.keys(await import(spec)).join());
+           } catch (error) {
+             out.push(String(error));
+           }
+           return out.join(' | ');
+         };`,
+        ImportMap.inherit([]),
+      );
+      const report = inner(t, result);
+      t.ok(report.includes('not installed in this Realm'), `the inherited rule stayed: ${report}`);
+      t.ok(
+        report.includes("SyntheticModule 'authority-shared' is not installed"),
+        `the name is still shadowed by the parent rule: ${report}`,
+      );
     } finally {
       mod.uninstall();
     }

@@ -62,6 +62,7 @@ import {
   nodeIdFromId,
 } from './protocol.ts';
 import { serialize, deserialize } from 'internal:serializer';
+import { authorizeRealm } from 'internal:realm-native';
 import { ReorderBuffer } from '../reorder-buffer.ts';
 import {
   decodeEnvelope,
@@ -755,10 +756,13 @@ export class ClusterClient {
     >,
   ): Promise<void> {
     const childPortId = `${this.nodeId}/${this.#localHandle++}`;
+    // The worker authorizes the remote rules against its own Realm; the
+    // spawning node is not trusted to widen them.
+    const grant = authorizeRealm(msg.config.entry, msg.config.rules as readonly object[]);
     const scheduled = createScheduledRealm(
       msg.config.root ?? '',
       msg.config.entry,
-      msg.config.rules,
+      grant,
       false,
       undefined,
       msg.config.bootstrapData,

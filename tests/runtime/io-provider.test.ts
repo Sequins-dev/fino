@@ -106,8 +106,7 @@ describe('internal:io families', () => {
     ]);
     using realm = Realm.fromSource(entry, {
       specifier,
-      overrides,
-      entryToken: mintEntryToken(specifier, normaliseRules(overrides.toRules())),
+      entryToken: mintEntryToken('test-rules', specifier, normaliseRules(overrides.toRules())),
     });
     const result = (await realm.call(new URL(import.meta.url).pathname)) as {
       fd: number;
@@ -191,8 +190,7 @@ describe('internal:io families', () => {
     ]);
     using realm = Realm.fromSource(entry, {
       specifier,
-      overrides,
-      entryToken: mintEntryToken(specifier, normaliseRules(overrides.toRules())),
+      entryToken: mintEntryToken('test-rules', specifier, normaliseRules(overrides.toRules())),
     });
     const [first, second] = (await realm.call()) as [number, number];
     t.equal(second - first, 5, 'performance.now() reads the replacement clock');

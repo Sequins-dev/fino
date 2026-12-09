@@ -144,6 +144,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/scheduler/readiness-analysis"
     ),
     source_builtin!("internal:loader", "internal/loader"),
+    source_builtin!("internal:primordials", "internal/primordials"),
     source_builtin!("internal:bootstrap", "internal/bootstrap"),
     source_builtin!("fino:realm", "realm/index"),
     source_builtin!("fino:module", "module"),
@@ -1657,18 +1658,22 @@ fn string_pairs<'s>(
 }
 
 /// Grant user modules private builtins, for the test and bench runners only.
-/// Refused unless this Realm's entry was authorized by a builtin (or it is the
-/// root), so an escaped entry check cannot reach it to widen its own rules.
+/// Refused unless this is the root Realm or a test worker started by the
+/// test-worker recipe, so no other Realm can widen its own rules.
 fn allow_internal_for_tests(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
     let state_rc = get_state(scope);
-    if !state_rc.borrow().entry_policy.trusted {
+    let authority = state_rc.borrow().entry_policy.authority;
+    if !matches!(
+        authority,
+        crate::state::EntryAuthority::Host | crate::state::EntryAuthority::TestWorker
+    ) {
         crate::v8util::throw_error(
             scope,
-            "allowInternalForTests: this Realm's entry was not authorized by a builtin",
+            "allowInternalForTests: only the root Realm or a test worker may grant private builtins",
         );
         return;
     }
@@ -2207,6 +2212,14 @@ pub(crate) fn module_identity(st: &crate::state::FinoState, script_id: i32) -> O
     })
 }
 
+/// The I/O families with a registered fail-closed `internal:guest/io/*` builtin.
+pub(crate) fn guest_io_families() -> Vec<&'static str> {
+    BUILTINS
+        .iter()
+        .filter_map(|(spec, _)| spec.strip_prefix("internal:guest/io/"))
+        .collect()
+}
+
 /// Throw `message` as an Error and return `None`.
 fn throw_none<'s, T>(scope: &mut v8::PinScope<'s, '_>, message: &str) -> Option<T> {
     if let Some(message) = v8::String::new(scope, message) {
@@ -2218,8 +2231,9 @@ fn throw_none<'s, T>(scope: &mut v8::PinScope<'s, '_>, message: &str) -> Option<
 
 /// Load a Realm's entry module with its creator's authority.
 ///
-/// A token-authorized (builtin) entry loads as the bootstrap's own import.
-/// Otherwise the entry is resolved the way its creator would resolve it: the
+/// A recipe-authorized runtime entry is loaded straight from the builtin
+/// registry, so no rule can redirect it; the host's own Realms load theirs as
+/// the bootstrap's import. Otherwise the entry is resolved the way its creator would resolve it: the
 /// child's rules may define or redirect the name, but anything they leave to
 /// the creator's Realm — a builtin, a file, or a parent rule — must be one the
 /// creator's rules (`import_rules[..inherited_rules]`) admit, evaluated for
@@ -2237,25 +2251,33 @@ fn load_realm_entry<'s>(
         let st = state_rc.borrow();
         (st.import_rules.clone(), st.entry_policy.clone())
     };
-    if policy.trusted {
-        return load_specifier(scope, entry, from, None, ImportAuthority::Builtin);
+    match policy.authority {
+        crate::state::EntryAuthority::TestWorker | crate::state::EntryAuthority::SimGuest => {
+            return load_registered_builtin(scope, entry, Some(from));
+        }
+        crate::state::EntryAuthority::Host => {
+            return load_specifier(scope, entry, from, None, ImportAuthority::Builtin);
+        }
+        crate::state::EntryAuthority::Creator => {}
     }
     let importer = policy.importer.as_deref();
-    let parent_rules = &rules[..policy.inherited_rules.min(rules.len())];
+    let split = policy.inherited_rules.min(rules.len());
     // A creator with no module identity (eval, `new Function`) must not slip
     // between importer-scoped rules: every scoped block binds it, and no
     // scoped allow does.
-    let unattributed;
-    let parent = if importer.is_none() {
-        unattributed = crate::state::unattributed_rules(parent_rules);
-        &unattributed[..]
+    let (parent, child) = if importer.is_none() {
+        (
+            crate::state::unattributed_rules(&rules[..split]),
+            crate::state::unattributed_rules(&rules[split..]),
+        )
     } else {
-        parent_rules
+        (rules[..split].to_vec(), rules[split..].to_vec())
     };
+    let parent = &parent[..];
     let mut spec = entry.to_string();
     for _ in 0..MAX_REMAP_DEPTH {
-        // Names the child's rules define are authored by the creator.
-        match resolve_directive(&rules, importer, &spec).cloned() {
+        // Names the child's own rules define are authored by the creator.
+        match resolve_directive(&child, importer, &spec).cloned() {
             Some(ImportDirective::Remap { target }) => {
                 spec = target;
                 continue;
@@ -2316,19 +2338,12 @@ fn load_realm_entry<'s>(
             return load_registered_builtin(scope, &spec, Some(from));
         }
         let path = resolve_fs_path(scope, &spec, None)?;
-        // Check every name the file answers to, including its symlink target.
-        let canonical = std::fs::canonicalize(&path).ok();
-        for candidate in std::iter::once(&path).chain(canonical.as_ref()) {
-            if fs_path_blocked(parent, importer, candidate) {
-                return throw_none(
-                    scope,
-                    &format!(
-                        "Realm entry '{entry}' ({}) is blocked for the Realm's creator",
-                        file_url_from_path(candidate)
-                    ),
-                );
-            }
-        }
+        let Some(path) = checked_fs_path(parent, importer, path) else {
+            return throw_none(
+                scope,
+                &format!("Realm entry '{entry}' is blocked for the Realm's creator"),
+            );
+        };
         return get_or_load_fs_module(scope, &path);
     }
     throw_none(
@@ -2371,18 +2386,76 @@ fn load_specifier<'s>(
     get_or_load_fs_module(scope, &path)
 }
 
-/// Import `spec` with `authority` and no referrer, settling a new promise.
-pub(crate) fn import_with_authority<'s>(
+/// Import a caller-named `spec` with user authority and no referrer, settling
+/// a new promise. With no importer to attribute it to, every importer-scoped
+/// block in this Realm binds the import, along every remap it follows.
+pub(crate) fn import_unattributed_user<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
-    authority: ImportAuthority,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
     v8::tc_scope!(tc, scope);
-    let module = load_specifier(tc, spec, "", None, authority);
+    let module = load_unattributed_user(tc, spec);
     settle_dynamic_import(tc, module, resolver);
     Some(promise)
+}
+
+fn load_unattributed_user<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    use crate::state::resolve_directive;
+    const MAX_REMAP_DEPTH: usize = 64;
+    let view = crate::state::unattributed_rules(&get_state(scope).borrow().import_rules);
+    let mut name = spec.to_string();
+    for depth in 0.. {
+        match resolve_directive(&view, None, &name) {
+            Some(ImportDirective::Block) => {
+                return throw_none(
+                    scope,
+                    &format!("Import of '{spec}' is blocked in this Realm"),
+                );
+            }
+            Some(ImportDirective::Remap { target }) if depth < MAX_REMAP_DEPTH => {
+                name = target.clone();
+            }
+            Some(ImportDirective::Remap { .. }) => {
+                return throw_none(
+                    scope,
+                    &format!("Import of '{spec}' exceeds the maximum remap depth"),
+                );
+            }
+            Some(_) => break,
+            None if name.starts_with("fino:") || name.starts_with("internal:") => break,
+            None => {
+                let path = resolve_fs_path(scope, &name, None)?;
+                let Some(path) = checked_fs_path(&view, None, path) else {
+                    return throw_none(
+                        scope,
+                        &format!("Import of '{spec}' is blocked in this Realm"),
+                    );
+                };
+                return get_or_load_fs_module(scope, &path);
+            }
+        }
+    }
+    load_specifier(scope, spec, "", None, ImportAuthority::User)
+}
+
+/// Canonicalize `path` and return it unless `rules` block it under either
+/// name, so a resolver cannot alias a blocked file through a non-canonical
+/// spelling or a symlink.
+fn checked_fs_path(
+    rules: &[crate::state::ImportRule],
+    from: Option<&str>,
+    path: PathBuf,
+) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if fs_path_blocked(rules, from, &path) || fs_path_blocked(rules, from, &canonical) {
+        return None;
+    }
+    Some(canonical)
 }
 
 /// Whether the last of `rules` naming `path` (or its file URL) for `from`
@@ -2402,10 +2475,12 @@ fn fs_path_blocked(rules: &[crate::state::ImportRule], from: Option<&str>, path:
         .is_some_and(|rule| matches!(rule.directive, ImportDirective::Block))
 }
 
-/// Resolve a filesystem specifier to an absolute `PathBuf`.
+/// Resolve a filesystem specifier to an absolute, canonical `PathBuf`.
 ///
 /// Delegates to the JS `resolve_fn` callback if one has been registered by
 /// `internal:loader`, otherwise falls back to the Rust `resolve_path` helper.
+/// The resolver runs in the importing Realm and may be tampered with, so its
+/// answer is canonicalized and checked here under both spellings.
 fn resolve_fs_specifier(
     scope: &mut v8::PinScope,
     spec: &str,
@@ -2413,22 +2488,22 @@ fn resolve_fs_specifier(
     from: Option<&str>,
 ) -> Option<PathBuf> {
     let path = resolve_fs_path(scope, spec, referrer_dir)?;
-    // A canonical path and its file URL name the same target. Evaluate them
-    // together so an explicit path allow survives a deny-all baseline, while
-    // later target denies still cover relative, package and symlink aliases.
-    let blocked = {
+    let url = file_url_from_path(&path);
+    // A path and its file URL name the same target. Evaluate them together so
+    // an explicit path allow survives a deny-all baseline, while later target
+    // denies still cover relative, package and symlink aliases.
+    let checked = {
         let state_rc = get_state(scope);
         let st = state_rc.borrow();
-        fs_path_blocked(&st.import_rules, from, &path)
+        checked_fs_path(&st.import_rules, from, path)
     };
-    if blocked {
-        let url = file_url_from_path(&path);
-        return throw_none(
+    match checked {
+        Some(path) => Some(path),
+        None => throw_none(
             scope,
             &format!("Import of '{url}' is blocked in this Realm"),
-        );
+        ),
     }
-    Some(path)
 }
 
 /// Resolve a filesystem specifier to a path, without consulting import rules.

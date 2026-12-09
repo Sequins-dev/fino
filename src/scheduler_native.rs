@@ -1824,11 +1824,9 @@ fn create_workload(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let entry = args
-        .get(0)
-        .to_string(scope)
-        .map(|value| value.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let Some(entry) = crate::realm::native::string_arg(scope, args.get(0)) else {
+        return;
+    };
     if entry.is_empty() {
         v8util::throw_error(scope, "createWorkload: entry path is required");
         return;
@@ -1866,7 +1864,7 @@ fn create_workload(
             entry,
             // The process's main program, named by the host that started it.
             entry_policy: crate::state::EntryPolicy {
-                trusted: true,
+                authority: crate::state::EntryAuthority::Host,
                 ..Default::default()
             },
             process_env,
@@ -1928,16 +1926,21 @@ fn create_scheduled_realm(
         return;
     }
     let mut process_env = get_state(scope).borrow().process_env.clone();
-    let root = args
-        .get(0)
-        .to_string(scope)
-        .map(|value| value.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let Some(root) = crate::realm::native::string_arg(scope, args.get(0)) else {
+        return;
+    };
     if !root.is_empty() {
         process_env.root = std::path::PathBuf::from(root);
     }
+    let watch_mode = args.get(3).boolean_value(scope);
+    let Ok(realm_data) = optional_string(scope, args.get(4)) else {
+        return;
+    };
+    let Ok(realm_bootstrap_data) = optional_string(scope, args.get(5)) else {
+        return;
+    };
     let (import_rules, entry_policy) =
-        match crate::realm::native::authorize_child(scope, &entry, args.get(2), args.get(7)) {
+        match crate::realm::authority::take_grant(scope, args.get(2), &entry) {
             Ok(authorized) => authorized,
             Err(error) => {
                 error.throw(scope, "createScheduledRealm");
@@ -1946,9 +1949,6 @@ fn create_scheduled_realm(
         };
     let package_map_json =
         crate::realm::native::resolve_child_package_map(scope, &process_env.root);
-    let watch_mode = args.get(3).boolean_value(scope);
-    let realm_data = optional_string(scope, args.get(4));
-    let realm_bootstrap_data = optional_string(scope, args.get(5));
     let (parent_tx, child_rx) = mpsc::channel();
     let (child_tx, parent_rx) = mpsc::channel();
     let (child_wake_read, child_wake_write) = match create_pipe() {
@@ -2070,15 +2070,20 @@ fn create_scheduled_realm(
     rv.set(result.into());
 }
 
-fn optional_string(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<String> {
+/// An optional serialized-data argument. `Err` means a conversion threw and
+/// the exception is pending.
+fn optional_string(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Result<Option<String>, ()> {
     if value.is_null_or_undefined() {
-        None
+        Ok(None)
     } else if value.is_string() {
-        value
-            .to_string(scope)
-            .map(|value| value.to_rust_string_lossy(scope))
+        Ok(Some(value.to_rust_string_lossy(scope)))
     } else {
-        v8::json::stringify(scope, value).map(|value| value.to_rust_string_lossy(scope))
+        v8::json::stringify(scope, value)
+            .map(|value| Some(value.to_rust_string_lossy(scope)))
+            .ok_or(())
     }
 }
 

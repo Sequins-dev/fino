@@ -6,12 +6,17 @@
  * rules into plain data, read exactly once, so what Rust authorizes is what
  * every later step (watch reloads, remote spawns) uses.
  *
- * Builtins that start a Realm from a private module mint a single-use token
- * with `mintEntryToken(entry, rules)` from `internal:realm-native` and pass it
- * as `entryToken`; nothing in JavaScript can stand in for one.
+ * Normalisation is a convenience, not a boundary: Rust re-reads the result by
+ * own data properties and validates every rule against the creator's
+ * authority. Builtins that start a Realm from a private module select a
+ * Rust-built recipe with `mintEntryToken(kind)` from `internal:realm-native`
+ * and pass the single-use token as `entryToken`; no rule a builtin passes
+ * from JavaScript carries more authority than its caller's.
  *
  * @internal
  */
+
+import { ArrayPrototypeMap, StringCtor, structuredClone } from 'internal:primordials';
 
 /** An import rule as accepted by `fino:realm`, before wire normalisation. @internal */
 export interface EntryRule {
@@ -53,11 +58,11 @@ export function normaliseDirective(d: unknown): { type: string; [k: string]: unk
  */
 export function normaliseRules(rules: readonly EntryRule[]): WireRule[] {
   return structuredClone(
-    rules.map((rule) => {
+    ArrayPrototypeMap(rules, (rule) => {
       const from = rule.from;
       return {
-        ...(from !== undefined ? { from: String(from) } : {}),
-        pattern: String(rule.pattern),
+        ...(from !== undefined ? { from: StringCtor(from) } : {}),
+        pattern: StringCtor(rule.pattern),
         directive: normaliseDirective(rule.directive),
       };
     }),

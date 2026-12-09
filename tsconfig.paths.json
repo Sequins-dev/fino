@@ -1366,6 +1366,9 @@
       "internal:parent-rpc": [
         "./js/internal/runtime/parent-rpc.ts"
       ],
+      "internal:primordials": [
+        "./js/internal/primordials.ts"
+      ],
       "internal:process/cwd": [
         "./js/internal/process/cwd.ts"
       ],

@@ -55,6 +55,8 @@
  *
  * @internal
  */
+// First, so every builtin shares intrinsics captured before user code runs.
+import 'internal:primordials';
 import {
   tick,
   alive,

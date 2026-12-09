@@ -609,7 +609,7 @@ describe('CLI commands: test', () => {
       async (dir) => {
         const realm = new Realm<typeof runTestFile>({
           entry: 'internal:test-worker',
-          entryToken: mintEntryToken('internal:test-worker', []),
+          entryToken: mintEntryToken('test-worker'),
         });
         let sawResult = false;
         let callSettled = false;
@@ -684,7 +684,7 @@ describe('CLI commands: test', () => {
 
         const unackedRealm = new Realm<typeof runTestFile>({
           entry: 'internal:test-worker',
-          entryToken: mintEntryToken('internal:test-worker', []),
+          entryToken: mintEntryToken('test-worker'),
         });
         const onUnackedMessage = (event: Event) => {
           const message = (event as MessageEvent).data as TestFileRegistration | undefined;
