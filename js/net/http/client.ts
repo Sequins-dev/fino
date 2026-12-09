@@ -1750,6 +1750,7 @@ export class HttpSession {
     path: string | URL,
     options: HttpWebTransportOptions = {},
   ): Promise<WebTransport> {
+    if (this.#state === 'closed') throw new Error('HTTP session closed');
     if (this.protocol !== 'h3') throw unsupportedWebTransport(this.protocol);
     const url = resolveWebTransportUrl(this.#baseUrl, path);
     const headers = mergeHeaders(this.#headers, options.headers);

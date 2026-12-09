@@ -146,7 +146,7 @@ import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
 import { ReadableStream, isReadableStreamDisturbed } from './webstreams.ts';
-import { timeoutError, withAbort, withDeadline } from 'internal:abort';
+import { timeoutError, withAbort, withDeadline, type AbortSource } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
 // ---------------------------------------------------------------------------
 // Constants
@@ -879,14 +879,21 @@ async function _connectH3(
   route: H3Route,
   quic: FetchQuicOptions,
   connectTimeout: number | undefined,
+  cancelled: AbortSource,
 ): Promise<H3PoolConnection> {
   const host = route.alt?.host ?? _urlHostname(parsed);
   const port = route.alt?.port ?? (parsed.port ? Number(parsed.port) : 443);
   const handshakeTimeoutMs =
     _h3HandshakeTimeoutMsForTest ?? (route.pinned ? undefined : H3_ALT_SVC_HANDSHAKE_MS);
-  const establish = async (): Promise<H3PoolConnection> => {
+  const establish = async (signal: AbortSource): Promise<H3PoolConnection> => {
     const address = await _resolveQuicAddress(host, port);
+    // Cancelled during the lookup: a connect not yet started has nothing to end.
+    if (signal.aborted) throw signal.reason;
     const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
+    // A cancelled pool slot or an expired deadline closes the endpoint, which
+    // ends the handshake now instead of when it times out.
+    const stop = () => void endpoint.close().catch(() => {});
+    signal.addEventListener('abort', stop, { once: true });
     let conn: QuicConnection | null = null;
     let stage = `connect ${address.ip}:${address.port}`;
     try {
@@ -927,11 +934,13 @@ async function _connectH3(
         await endpoint.close();
       } catch (_) {}
       throw _describeQuicClose(error, conn, stage);
+    } finally {
+      signal.removeEventListener('abort', stop);
     }
   };
-  if (connectTimeout === undefined) return establish();
   return withDeadline(establish, {
-    timeoutMs: Math.max(0, connectTimeout),
+    signal: cancelled,
+    timeoutMs: connectTimeout === undefined ? undefined : Math.max(0, connectTimeout),
     timeoutReason: timeoutError('HTTP/3 connection timeout'),
     onLate: (entry) => void _closeH3Connection(entry),
   });
@@ -949,7 +958,11 @@ function _acquireH3(
 ) {
   const key = _h3Key(parsed, route, quic);
   return _h3Pool
-    .acquire(key, () => _connectH3(key, parsed, route, quic, connectTimeout), signal)
+    .acquire(
+      key,
+      (cancelled) => _connectH3(key, parsed, route, quic, connectTimeout, cancelled),
+      signal,
+    )
     .catch((error: unknown) => {
       if (error !== null && typeof error === 'object' && !signal?.aborted) {
         try {
