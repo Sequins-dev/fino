@@ -5,6 +5,7 @@ import { memoryStore } from 'fino:store';
 import { simulate } from 'fino:sim';
 import {
   RATE_LIMIT_TOPIC,
+  RateLimitContentionError,
   RateLimitError,
   RateLimiter,
   type RateLimitAlgorithm,
@@ -206,6 +207,130 @@ describe('fino:ratelimit shared state', () => {
   });
 });
 
+describe('fino:ratelimit review regressions', () => {
+  /** A store whose commits resolve on a later macrotask, like a remote store. */
+  function slowStore(base = memoryStore(), failFirst = 0) {
+    let failures = failFirst;
+    const store = Object.create(base);
+    store.namespace = (name: string) => {
+      const ns = base.namespace(name);
+      return Object.assign(Object.create(ns), {
+        atomic: {
+          getEntry: (key: string) => ns.atomic.getEntry(key),
+          commit: async (mutation: any) => {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            if (failures > 0) {
+              failures--;
+              return null;
+            }
+            return ns.atomic.commit(mutation);
+          },
+        },
+      });
+    };
+    return store;
+  }
+
+  it('admits more than 32 concurrent callers when quota is free', async (t) => {
+    const limiter = new RateLimiter({ limit: 1000, windowMs: 1e9 });
+    const results = await Promise.all(Array.from({ length: 64 }, () => limiter.take('k')));
+    t.equal(results.filter((r) => r.allowed).length, 64);
+    t.equal((await limiter.take('k')).remaining, 1000 - 65);
+  });
+
+  it('backs off instead of failing when limiters race on a slow shared store', async (t) => {
+    const store = slowStore();
+    const limiters = Array.from(
+      { length: 4 },
+      () => new RateLimiter({ store, limit: 1000, windowMs: 1e9, namespace: 'shared' }),
+    );
+    const results = await Promise.all(
+      limiters.flatMap((limiter) => Array.from({ length: 16 }, () => limiter.take('k'))),
+    );
+    t.equal(results.filter((r) => r.allowed).length, 64);
+  });
+
+  it('wait() retries contention while quota exists instead of surfacing it', async (t) => {
+    const limiter = new RateLimiter({
+      store: slowStore(memoryStore(), 5),
+      limit: 10,
+      windowMs: 1e9,
+      maxContentionRetries: 1,
+    });
+    t.equal((await limiter.wait('k')).allowed, true);
+  });
+
+  it('exhausted contention retries reject with RateLimitContentionError', async (t) => {
+    const limiter = new RateLimiter({
+      store: slowStore(memoryStore(), 100),
+      limit: 10,
+      windowMs: 1e9,
+      maxContentionRetries: 2,
+    });
+    await t.rejects(() => limiter.take('k'), RateLimitContentionError);
+  });
+
+  it('does not over-admit a token bucket shared across skewed frozen clocks', async (t) => {
+    const store = memoryStore();
+    const options = { store, limit: 2, windowMs: 1000, algorithm: 'token-bucket' as const };
+    const ahead = new RateLimiter({ ...options, clock: () => 10_000 });
+    const behind = new RateLimiter({ ...options, clock: () => 5_000 });
+    let admitted = 0;
+    for (let i = 0; i < 10; i++) {
+      if ((await ahead.take('k')).allowed) admitted++;
+      if ((await behind.take('k')).allowed) admitted++;
+    }
+    t.equal(admitted, 2);
+  });
+
+  it('clamps retryAfterMs to the window when the clock goes backwards', async (t) => {
+    const c = clock(10_000);
+    for (const algorithm of ['fixed-window', 'token-bucket'] as const) {
+      c.now = 10_000;
+      const limiter = new RateLimiter({ limit: 1, windowMs: 1000, algorithm, clock: c.read });
+      t.equal((await limiter.take('k')).allowed, true);
+      c.now = 0;
+      const denied = await limiter.take('k');
+      t.equal(denied.allowed, false, algorithm);
+      t.ok(denied.retryAfterMs <= 1000, `${algorithm} retryAfterMs ${denied.retryAfterMs}`);
+    }
+  });
+
+  it('admits a sliding-window request that fits exactly despite float rounding', async (t) => {
+    // previous 15 weighted by 2/3 is 10.000000000000002 in binary floating point.
+    const c = clock(0);
+    const limiter = new RateLimiter({
+      limit: 15,
+      windowMs: 3,
+      algorithm: 'sliding-window',
+      clock: c.read,
+    });
+    t.equal((await limiter.take('k', { cost: 15 })).allowed, true);
+    c.now = 4;
+    t.equal((await limiter.take('k', { cost: 5 })).allowed, true);
+    t.equal((await limiter.take('k')).allowed, false);
+  });
+
+  it('treats malformed stored state as absent', async (t) => {
+    const store = memoryStore();
+    await store.namespace('ns').expiration!.set('k', { count: 5, resetAt: 1 }, 60_000);
+    const limiter = new RateLimiter({ store, namespace: 'ns', limit: 2, windowMs: 1000 });
+    const decision = await limiter.take('k');
+    t.equal(decision.allowed, true);
+    t.equal(decision.remaining, 1);
+  });
+
+  it('reports the clock reading the decision was made at', async (t) => {
+    const c = clock(1234);
+    const limiter = new RateLimiter({ limit: 1, windowMs: 1000, clock: c.read });
+    t.equal((await limiter.take('k')).now, 1234);
+    c.now = 1500;
+    const denied = await limiter.take('k');
+    t.equal(denied.now, 1500);
+    t.equal(denied.now + denied.retryAfterMs, 2234);
+  });
+});
+
 describe('fino:ratelimit acquire, wait, and telemetry', () => {
   it('acquire throws a RateLimitError whose hint fino:retry honors', async (t) => {
     const c = clock(0);
@@ -282,7 +407,15 @@ describe('fino:ratelimit acquire, wait, and telemetry', () => {
       ],
     });
     const hour = 3_600_000;
-    t.deepEqual(report.result, { admittedAt: [0, hour, 2 * hour] });
+    // Each retry sleeps until the window resets plus at most 100ms of jitter.
+    const { admittedAt } = report.result as { admittedAt: number[] };
+    t.equal(admittedAt.length, 3);
+    for (let i = 0; i < 3; i++) {
+      t.ok(
+        admittedAt[i]! >= i * hour && admittedAt[i]! <= i * hour + 100 * i,
+        `admission ${i} at ${admittedAt[i]}`,
+      );
+    }
     t.ok(performance.now() - wallStart < 30_000, 'no real hours elapsed');
   });
 });

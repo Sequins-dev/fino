@@ -58,6 +58,7 @@ export class GatewayRateLimitError extends RateLimitError {
         remaining: 0,
         retryAfterMs: Math.max(0, retryAt - now),
         resetAt: retryAt,
+        now,
       },
       now,
       `AI gateway rate limit exceeded for ${key}`,
@@ -108,8 +109,12 @@ export class GatewayPolicy {
     if (!key) throw new TypeError('gateway key must not be empty');
     const decision = await this.#limiter.take(key);
     if (!decision.allowed) {
-      const now = this.#clock();
-      throw new GatewayRateLimitError(key, now + decision.retryAfterMs, now, decision.limit);
+      throw new GatewayRateLimitError(
+        key,
+        decision.now + decision.retryAfterMs,
+        decision.now,
+        decision.limit,
+      );
     }
     return { remaining: decision.remaining, resetAt: decision.resetAt };
   }

@@ -46,6 +46,17 @@ function modelNamed(name: string, calls: string[]): Model {
     },
   };
 }
+describe('GatewayPolicy stored state', () => {
+  it('ignores counters written in the old {count, resetAt} format', async (t) => {
+    const store = memoryStore();
+    await store
+      .namespace('fino:ai:gateway')
+      .expiration!.set('tenant', { count: 5, resetAt: 1 }, 60_000);
+    const policy = new GatewayPolicy({ store, requests: 2, windowMs: 60_000, clock: () => 10_000 });
+    t.deepEqual(await policy.acquire('tenant'), { remaining: 1, resetAt: 70_000 });
+  });
+});
+
 describe('AI gateway policy', () => {
   it('isolates quotas per tenant and returns deterministic retry metadata', async (t) => {
     let now = 1e3;

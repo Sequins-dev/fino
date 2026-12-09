@@ -237,4 +237,32 @@ describe('fino:store', () => {
       } catch {}
     }
   });
+
+  it('reclaims expired records that are never read again', async (t) => {
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    const time = fakeClock();
+    const memory = memoryStore({ clock: time.clock });
+    const sqlite = await sqliteStore({ path, clock: time.clock });
+    try {
+      for (const store of [memory, sqlite]) {
+        for (let i = 0; i < 20; i++) await store.expiration!.set(`idle-${i}`, i, 10);
+        time.advance(20);
+        // Unrelated writes sweep a bounded number of expired records each.
+        for (let i = 0; i < 8; i++) await store.set('live', i);
+        // Rewinding the clock would resurrect any record still physically present.
+        time.advance(-20);
+        t.deepEqual(
+          (await store.list()).map((entry) => entry.key),
+          ['live'],
+        );
+        await store.delete('live');
+      }
+    } finally {
+      await sqlite.close();
+      try {
+        await fs.unlink(path);
+      } catch {}
+    }
+  });
 });

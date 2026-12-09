@@ -13,10 +13,17 @@
  *
  * Each key's state is a small record kept in an `AtomicExpiringStore`.
  * Admission is a read–modify–write guarded by an optimistic version check,
- * retried on conflict, so any number of Realms or processes sharing one store
- * (for example a `sqliteStore()`) enforce one limit together. Records expire
- * with the store's own TTL once they no longer affect a decision, so idle keys
- * cost nothing.
+ * so any number of Realms or processes sharing one store (for example a
+ * `sqliteStore()`) enforce one limit together. Within one limiter, admissions
+ * for a key run one at a time, so concurrent callers in one Realm never
+ * conflict with each other; conflicts with other limiters on the same store
+ * are retried with jittered exponential backoff. Records expire with the
+ * store's own TTL once they no longer affect a decision: `sqliteStore()` and
+ * `memoryStore()` both reclaim expired records without being read again, so
+ * idle keys do not accumulate.
+ *
+ * A record that is not this limiter's shape (for example one written by an
+ * older format under the same namespace) is treated as absent and replaced.
  *
  * Three algorithms share the same `limit` / `windowMs` contract:
  *
@@ -39,7 +46,10 @@
  * virtual inside a `fino:sim` Realm), and `wait()` sleeps through
  * `fino:retry`'s Realm timer, so a limiter in a simulated Realm advances with
  * virtual time. Decisions are a pure function of stored state, the clock, and
- * the requested cost.
+ * the requested cost. Each stored timestamp only moves forward, so callers
+ * with skewed clocks sharing one store cannot refill a bucket early, and a
+ * clock that moves backwards never asks a caller to wait longer than one
+ * window (two for the sliding window).
  *
  * ## Telemetry
  *
@@ -98,7 +108,11 @@ export interface RateLimiterOptions {
   namespace?: string | undefined;
   /** Clock returning Unix milliseconds. Default `Date.now`. */
   clock?: (() => number) | undefined;
-  /** Optimistic-commit attempts before reporting contention. Default `32`. */
+  /**
+   * Optimistic-commit attempts per admission before reporting contention,
+   * with jittered exponential backoff between them (capped at 100ms). Default
+   * `64`. Only other limiters sharing the store can cause contention.
+   */
   maxContentionRetries?: number | undefined;
 }
 
@@ -123,6 +137,8 @@ export interface RateLimitDecision {
   retryAfterMs: number;
   /** Unix milliseconds when the key returns to full capacity. */
   resetAt: number;
+  /** Clock reading (Unix milliseconds) the decision was made at. */
+  now: number;
 }
 
 /** Options for `RateLimiter.take()` and `RateLimiter.acquire()`. */
@@ -164,6 +180,22 @@ export const RATE_LIMIT_TOPIC = 'fino:ratelimit';
 const rateLimitTopic = topic<RateLimitEvent>(RATE_LIMIT_TOPIC);
 
 /**
+ * Error thrown when other writers on a shared store kept winning the
+ * optimistic commit for `maxContentionRetries` attempts. It says nothing
+ * about quota; `wait()` retries it instead of surfacing it.
+ */
+export class RateLimitContentionError extends Error {
+  /** Key whose record kept changing. */
+  readonly key: string;
+  /** Create the contention error. */
+  constructor(key: string) {
+    super(`rate limit counter contention for ${key}`);
+    this.name = 'RateLimitContentionError';
+    this.key = key;
+  }
+}
+
+/**
  * Error thrown by `RateLimiter.acquire()` when a key is over its limit.
  *
  * It carries the denial's `retryAfterMs`, which `fino:retry` honors as a
@@ -200,6 +232,21 @@ interface LimiterState {
   previous?: number;
 }
 
+function isState(value: unknown): value is LimiterState {
+  if (value === null || typeof value !== 'object') return false;
+  const state = value as Record<string, unknown>;
+  return (
+    Number.isFinite(state.at) &&
+    Number.isFinite(state.value) &&
+    (state.previous === undefined || Number.isFinite(state.previous))
+  );
+}
+
+/** Slack for floating-point accumulation in fractional weights and tokens. */
+const EPSILON = 1e-9;
+const BACKOFF_BASE_MS = 1;
+const BACKOFF_CAP_MS = 100;
+
 interface Evaluation {
   allowed: boolean;
   next: LimiterState;
@@ -223,6 +270,8 @@ export class RateLimiter {
   #algorithm: RateLimitAlgorithm;
   #clock: () => number;
   #maxContentionRetries: number;
+  /** Tail of the admission chain per key, so one limiter never races itself. */
+  #queues = new Map<string, Promise<unknown>>();
 
   /**
    * Create a limiter. Throws `RangeError` for a non-positive or non-integer
@@ -249,7 +298,7 @@ export class RateLimiter {
     this.#windowMs = options.windowMs;
     this.#algorithm = algorithm;
     this.#clock = options.clock ?? Date.now;
-    this.#maxContentionRetries = options.maxContentionRetries ?? 32;
+    this.#maxContentionRetries = options.maxContentionRetries ?? 64;
   }
 
   /** Configured units per window. */
@@ -272,8 +321,8 @@ export class RateLimiter {
    *
    * Returns the decision; state changes only when it is allowed. Rejects
    * with `TypeError` for an empty key, `RangeError` for an invalid cost, and
-   * a plain `Error` when the store keeps conflicting past
-   * `maxContentionRetries`.
+   * `RateLimitContentionError` when other writers on the store keep winning
+   * past `maxContentionRetries`.
    */
   async take(key: string, options: RateLimitTakeOptions = {}): Promise<RateLimitDecision> {
     if (typeof key !== 'string' || key === '')
@@ -282,10 +331,29 @@ export class RateLimiter {
     if (!Number.isInteger(cost) || cost <= 0 || cost > this.#limit) {
       throw new RangeError(`cost must be an integer between 1 and ${this.#limit}`);
     }
+    const previous = this.#queues.get(key) ?? Promise.resolve();
+    const run = previous.then(
+      () => this.#take(key, cost),
+      () => this.#take(key, cost),
+    );
+    const tail = run.catch(() => {});
+    this.#queues.set(key, tail);
+    void tail.then(() => {
+      if (this.#queues.get(key) === tail) this.#queues.delete(key);
+    });
+    return run;
+  }
+
+  async #take(key: string, cost: number): Promise<RateLimitDecision> {
     for (let attempt = 0; attempt < this.#maxContentionRetries; attempt++) {
+      if (attempt > 0) {
+        const ceiling = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt);
+        await sleep(Math.random() * ceiling);
+      }
       const now = this.#clock();
-      const entry = await this.#store.atomic.getEntry<LimiterState>(key);
-      const result = this.#evaluate(entry?.value ?? null, now, cost);
+      const entry = await this.#store.atomic.getEntry<unknown>(key);
+      const state = isState(entry?.value) ? entry.value : null;
+      const result = this.#evaluate(state, now, cost);
       const decision: RateLimitDecision = {
         allowed: result.allowed,
         key,
@@ -293,6 +361,7 @@ export class RateLimiter {
         remaining: result.remaining,
         retryAfterMs: result.retryAfterMs,
         resetAt: result.resetAt,
+        now,
       };
       if (!result.allowed) {
         if (rateLimitTopic.hasSubscribers) {
@@ -311,7 +380,7 @@ export class RateLimiter {
       });
       if (saved !== null) return decision;
     }
-    throw new Error(`rate limit counter contention for ${key}`);
+    throw new RateLimitContentionError(key);
   }
 
   /**
@@ -319,7 +388,7 @@ export class RateLimiter {
    */
   async acquire(key: string, options: RateLimitTakeOptions = {}): Promise<RateLimitDecision> {
     const decision = await this.take(key, options);
-    if (!decision.allowed) throw new RateLimitError(decision, this.#clock());
+    if (!decision.allowed) throw new RateLimitError(decision, decision.now);
     return decision;
   }
 
@@ -327,14 +396,27 @@ export class RateLimiter {
    * Spend `cost` units for `key`, sleeping on the Realm timer until they are
    * admitted.
    *
-   * Rejects with the signal's reason if `signal` aborts first.
+   * Waiters are not queued fairly: each sleeps until its own retry time plus
+   * up to 10% jitter, at most 100ms (so a crowd does not wake in lockstep) and then competes
+   * again, so under sustained overload an unlucky waiter can wait longer than
+   * others. Contention from other writers is retried, never surfaced. Rejects
+   * with the signal's reason if `signal` aborts first.
    */
   async wait(key: string, options: RateLimitWaitOptions = {}): Promise<RateLimitDecision> {
+    const signal = options.signal ?? undefined;
     for (;;) {
-      options.signal?.throwIfAborted();
-      const decision = await this.take(key, options);
+      signal?.throwIfAborted();
+      let decision: RateLimitDecision;
+      try {
+        decision = await this.take(key, options);
+      } catch (error) {
+        if (!(error instanceof RateLimitContentionError)) throw error;
+        await sleep(Math.random() * BACKOFF_CAP_MS, { signal });
+        continue;
+      }
       if (decision.allowed) return decision;
-      await sleep(Math.max(1, decision.retryAfterMs), { signal: options.signal ?? undefined });
+      const delay = Math.max(1, decision.retryAfterMs);
+      await sleep(delay + Math.random() * Math.min(delay * 0.1, BACKOFF_CAP_MS), { signal });
     }
   }
 
@@ -359,7 +441,7 @@ export class RateLimiter {
         allowed: false,
         next: current,
         remaining: limit - current.value,
-        retryAfterMs: Math.max(0, resetAt - now),
+        retryAfterMs: Math.min(windowMs, Math.max(0, resetAt - now)),
         resetAt,
         ttlMs: resetAt - now,
       };
@@ -396,7 +478,7 @@ export class RateLimiter {
     const overlap = 1 - (now - at) / windowMs;
     const used = previous * overlap + value;
     const resetAt = at + 2 * windowMs;
-    if (used + cost > limit) {
+    if (used + cost > limit + EPSILON) {
       // Admission needs `previous * overlap(t) + value + cost <= limit`;
       // the weight decays linearly to the end of this window, after which
       // only `value` (now previous) carries forward.
@@ -415,7 +497,7 @@ export class RateLimiter {
         allowed: false,
         next: { at, value, previous },
         remaining: Math.max(0, Math.floor(limit - used)),
-        retryAfterMs: Math.max(1, retryAfterMs),
+        retryAfterMs: Math.min(2 * windowMs, Math.max(1, retryAfterMs)),
         resetAt,
         ttlMs: resetAt - now,
       };
@@ -433,30 +515,37 @@ export class RateLimiter {
 
   #tokenBucket(state: LimiterState | null, now: number, cost: number): Evaluation {
     const limit = this.#limit;
-    const ratePerMs = limit / this.#windowMs;
-    const elapsed = state === null ? 0 : Math.max(0, now - state.at);
+    const windowMs = this.#windowMs;
+    const ratePerMs = limit / windowMs;
+    // Refill time only moves forward: a caller whose clock is behind the
+    // last writer's sees no refill instead of rewinding the bucket.
+    const at = state === null ? now : Math.max(now, state.at);
+    const elapsed = state === null ? 0 : at - state.at;
     const tokens = state === null ? limit : Math.min(limit, state.value + elapsed * ratePerMs);
-    if (tokens + 1e-9 < cost) {
-      const retryAfterMs = Math.max(1, Math.ceil((cost - tokens) / ratePerMs));
+    if (tokens + EPSILON < cost) {
+      const retryAfterMs = Math.min(
+        windowMs,
+        Math.max(1, Math.ceil(at - now + (cost - tokens) / ratePerMs)),
+      );
       const fullInMs = (limit - tokens) / ratePerMs;
       return {
         allowed: false,
-        next: { at: now, value: tokens },
-        remaining: Math.floor(tokens),
+        next: { at, value: tokens },
+        remaining: Math.floor(tokens + EPSILON),
         retryAfterMs,
-        resetAt: now + Math.ceil(fullInMs),
-        ttlMs: fullInMs,
+        resetAt: at + Math.ceil(fullInMs),
+        ttlMs: at - now + fullInMs,
       };
     }
     const left = Math.max(0, tokens - cost);
     const fullInMs = (limit - left) / ratePerMs;
     return {
       allowed: true,
-      next: { at: now, value: left },
-      remaining: Math.floor(left + 1e-9),
+      next: { at, value: left },
+      remaining: Math.floor(left + EPSILON),
       retryAfterMs: 0,
-      resetAt: now + Math.ceil(fullInMs),
-      ttlMs: fullInMs,
+      resetAt: at + Math.ceil(fullInMs),
+      ttlMs: at - now + fullInMs,
     };
   }
 }
