@@ -96,7 +96,6 @@ async function writeRepo(fs: MemoryFileSystem, dir: string, repo: Repo): Promise
   }
 }
 
-/** A local model directory holding `repo`. */
 /** A JSON file under tests/llm/fixtures. */
 async function readFixtureJson(path: string): Promise<Record<string, unknown>> {
   const file = await new DiskFileSystem().open(
@@ -110,6 +109,7 @@ async function readFixtureJson(path: string): Promise<Record<string, unknown>> {
   }
 }
 
+/** A local model directory holding `repo`. */
 async function local(repo: Repo) {
   const fs = new MemoryFileSystem();
   await writeRepo(fs, '/model', repo);
