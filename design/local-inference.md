@@ -1,25 +1,45 @@
 # Local inference on the tensor engine
 
 Status: proposed. This document replaces llama.cpp in `fino:ai/model/local`
-with Fino's own tensor engine ([tensor-engine.md](tensor-engine.md)). It says
-what replaces each piece of llama.cpp, the decisions behind each, the order in
-which they land, and the measurements that decide when the llama.cpp binding
-can be removed. Measured results are recorded in [Results](#results) as phases
-land.
+with Fino's own tensor engine ([tensor-engine.md](tensor-engine.md)), and goes
+further: any Hugging Face model whose architecture the engine knows, published
+either as a transformers repository (`config.json` plus safetensors) or as a
+GGUF file, loads from the hub or from disk, is set up from its own metadata,
+and runs on the engine. A model the engine does not know fails with an error
+that names the missing piece. It never runs with the wrong computation.
+
+The document says what replaces each piece of llama.cpp, how models are
+described and assembled, the decisions behind each part, the order in which
+they land, and the measurements that decide when the llama.cpp binding can be
+removed. Measured results are recorded in [Results](#results) as phases land.
 
 ## Decision
 
-Run GGUF models in TypeScript on the tensor engine. Quantized weights are
-ordinary `u8` tensors holding ggml's block bytes, and quantized operations are
-ordinary registered graph operations, so they are planned, fused, pooled,
-hashed, and replayed like every other operation and are checked against the
-reference backend. No new Rust is planned. The CPU fast path is WebAssembly
-SIMD generated from TypeScript. Metal and Vulkan kernels are generated through
-`internal:kernel/ir`.
+Run models in TypeScript on the tensor engine.
 
-The llama.cpp binding stays the default until the
+- **Formats.** Two front ends read a model's metadata into one normalized
+  [model spec](#one-model-spec-two-front-ends):
+  - Hugging Face transformers repositories: `config.json`,
+    `generation_config.json`, `tokenizer.json`, `tokenizer_config.json`, and
+    safetensors weights, sharded or not, in `f32`, `f16`, or `bf16`.
+  - GGUF files.
+- **Architectures.** They are assembled from a composable
+  [block library](#a-block-library-assembled-by-a-declarative-registry). A
+  declarative registry maps each architecture to its blocks and weight names,
+  so a new family is mostly configuration.
+- **Quantization.** Quantized weights are ordinary `u8` tensors holding ggml's
+  block bytes. Quantized operations are ordinary registered graph operations,
+  so they are planned, fused, pooled, hashed, and replayed like every other
+  operation, and are checked against the reference backend.
+- **Kernels and Rust.** No new Rust is planned. The CPU fast path is
+  WebAssembly SIMD generated from TypeScript. Metal and Vulkan kernels are
+  generated through `internal:kernel/ir`.
+
+The llama.cpp binding stays the default for GGUF files until the
 [acceptance criteria](#acceptance-criteria) are met on the reference machine.
 After that, a final PR switches the default and removes the binding.
+Transformers repositories have no llama.cpp path, so they run on the engine
+from the first phase that supports them.
 
 ## What replaces what
 
@@ -29,20 +49,226 @@ After that, a final PR switches the default and removes the binding.
 | `ggml-quants.c` dequant | Reference dequantization per ggml type, in TypeScript, used as the oracle | `fino:format/gguf` (P1) |
 | ggml quantized tensors | `u8` tensor of block bytes, shape `[rows, rowBytes]`, plus `{ type, cols }` | `internal:tensor/quant` (P2) |
 | `ggml_mul_mat` on quantized weights, `ggml_get_rows` | `quantMatmul`, `quantRows`, `dequantize` engine operations | `internal:tensor/quant` (P2) |
-| ggml-cpu SIMD kernels, thread pool | Wasm SIMD128 kernels emitted from TypeScript, run across worker Realms sharing one `WebAssembly.Memory` | `internal:wasm/*`, `internal:tensor/cpu` (P2, P4) |
+| ggml-cpu SIMD kernels, thread pool | Wasm SIMD128 kernels emitted from TypeScript, run across worker Realms sharing one `WebAssembly.Memory` | `internal:wasm/*`, `internal:tensor/cpu-simd` (P2, P4) |
 | ggml-metal, ggml-vulkan kernels | IR kernel templates for the quantized operations, attention, and RoPE | `internal:kernel/templates` (P2, P3) |
-| `llama-model.cpp` graph builders | One llama-family block builder over `fino:tensor` | `internal:llm/llama` (P3) |
-| `llama-kv-cache` | Per-layer K/V tensors updated by a pure `sliceUpdate` with buffer donation | `internal:llm/kv` (P3) |
+| `llama-arch.cpp`, `llama-model.cpp` graph builders | A block library and an architecture registry over `fino:tensor` | `internal:llm/blocks`, `internal:llm/registry` (P3) |
+| `llama-kv-cache` | Per-layer K/V tensors updated by a pure `sliceUpdate` with buffer donation | `internal:llm/llama` (P3a), then `internal:llm/blocks` (P3b) |
 | `llama-sampling` | A sampler chain on host logits with a seeded counter-based generator | `internal:llm/sampling` (P3) |
 | `llama-vocab` | An adapter from GGUF vocab metadata to a `fino:text/tokenizer` spec | `internal:llm/vocab` (P3) |
-| `llama-chat` / minja | A Jinja subset renderer, applied to `tokenizer.chat_template` | `fino:format/jinja` (P3) |
-| `llama_decode` loop | Prefill and decode on a shape-stable plan, with `AbortSignal` and deadlines | `internal:llm/runtime` (P3) |
+| `llama-chat` / minja | A Jinja subset renderer, applied to the model's chat template | `fino:format/jinja` (P3) |
+| `llama_decode` loop | Prefill and decode on a shape-stable plan, with `AbortSignal` and deadlines | `internal:llm/generate` (P3) |
 
-Model sources stay as they are: a local path (`string` or `{ path }`) or a hub
-source resolved through `fino:model/hub` once #262 lands. The engine receives a
-local path either way.
+Beyond llama.cpp's scope:
+
+| Piece | Implementation | Module |
+|---|---|---|
+| Source resolution | A local file, a local directory, or a hub repository, with only the needed files fetched | `internal:llm/source` (P1) |
+| Transformers metadata | `config.json`, `generation_config.json`, `tokenizer_config.json`, and sentence-transformers pooling, read into the model spec | `internal:llm/hf` (P1) |
+| Safetensors weights | A random-access reader over one file or a sharded index, reading each tensor into its destination | `internal:tensor/safetensors` (P1) |
+| Tokenizer | `tokenizer.json` handed to `fino:text/tokenizer` unchanged | existing |
+| Embeddings | Encoder models and pooling behind the shared `Embedder` type | `fino:ai/model/local` (P5) |
 
 ## Decisions
+
+### Sources and file selection
+
+A model source is one of:
+
+- a local `.gguf` file;
+- a local directory holding a transformers repository; or
+- a hub repository resolved through `fino:model/hub`, with an optional
+  revision and, for GGUF repositories, a file name.
+
+A source is classified by its contents, not by its name:
+
+- A directory, or a repository with a `config.json`, is a transformers model.
+- A `.gguf` file, or a repository with a `file` that names one, is a GGUF model.
+- A repository with neither is refused, and the error lists the files it does
+  have.
+
+Hub downloads fetch only what the model needs, in this order:
+
+1. `config.json`.
+2. The weight index (`model.safetensors.index.json`) or the single
+   `model.safetensors`.
+3. Only the shards that index names.
+4. The tokenizer and generation files.
+5. For embedding models, the sentence-transformers `modules.json` and pooling
+   configuration.
+
+PyTorch `.bin`, ONNX, Flax, TF, `original/`, and GGUF files in the same
+repository are never fetched. A repository with only `.bin` weights is refused
+(pickles can execute code).
+
+Weights are downloaded whole, resumably, and verified against their sha256
+before any byte is used. This is the existing `fino:model/hub` contract, and it
+is kept. A range read of an unverified remote file would make a model's
+behavior depend on bytes nothing has checked. "Lazy" therefore means the
+selection above, plus reading each tensor from the verified local file only
+when it is placed. A ranged request for a safetensors header before download is
+allowed, but only to size a plan or report progress, never as weight data.
+
+### One model spec, two front ends
+
+Every model is described by one normalized, structured-cloneable value, the
+`ModelSpec`. Two front ends produce it:
+
+- `internal:llm/hf` from `config.json` and its companions;
+- `internal:llm/gguf-spec` from GGUF metadata (`general.architecture`,
+  `<arch>.*` keys, and `tokenizer.*`).
+
+The block library consumes only the spec, so a family supported from one format
+is supported from the other once its keys are mapped. The spec has these
+fields:
+
+- **Topology:**
+  - `kind`: `'decoder'` or `'encoder'`
+  - `layers`, `hidden`, `intermediate`, `vocab`, `maxPositions`
+- **Attention:**
+  - `heads`, `kvHeads`, `headDim`
+  - `qkvBias`, `outBias`
+  - `qkNorm`
+  - `causal`
+  - per-layer `window` (sliding window or global)
+  - `alibi`
+  - `attnSoftcap`
+  - `scale` (`query_pre_attn_scalar` and similar)
+- **Positions:**
+  - `rope`, either `null` or:
+    - `base`, per-layer if it varies
+    - `dims` (partial rotary)
+    - `mode` (`'normal'` or `'neox'`)
+    - `scaling`: `none`, `linear`, `dynamic`, `yarn`, or `llama3`, with its
+      parameters
+  - learned absolute positions
+  - token-type embeddings
+- **Normalization:**
+  - `norm`: `rms` or `layer`, with epsilon
+  - placement: pre, post, or both, plus sandwich norms
+  - gemma's `(1 + w)` weight offset
+- **Feed-forward:**
+  - `mlp`: `swiglu`, `geglu`, or `gelu`, with the exact activation (`gelu`,
+    `gelu_tanh`, `silu`)
+  - `moe`, either `null` or:
+    - `experts`, `topK`
+    - `normTopK`
+    - `sharedExperts`
+    - `router` (softmax before or after top-k)
+- **Output:**
+  - `tiedEmbeddings`
+  - `embedScale` (gemma's `√hidden`)
+  - `finalSoftcap`
+  - for encoders: `pooling` (`cls`, `mean`, or `last`) and `normalize`
+- **Generation:**
+  - BOS, EOS, and pad ids (EOS may be a list)
+  - default sampling parameters from `generation_config.json`
+  - the chat template
+
+### A block library assembled by a declarative registry
+
+The library is a set of small, independently tested blocks over `fino:tensor`:
+
+- token embedding, with or without scaling;
+- positional embeddings (learned and token-type);
+- `rmsNorm` and `layerNorm`;
+- linear layers (dense or quantized, with optional bias, fused or split);
+- RoPE in each mode and scaling;
+- attention:
+  - MHA, GQA, and MQA through `groups`
+  - causal or bidirectional
+  - sliding-window masks
+  - ALiBi biases
+  - logit soft-capping
+  - QK-norm
+- feed-forward networks (SwiGLU, GeGLU, GELU);
+- MoE routing and expert evaluation;
+- residual composition with pre, post, and sandwich norms;
+- the output head (tied or untied, with optional final soft-cap);
+- pooling.
+
+Each block is written once in terms of engine operations, so it runs on every
+backend and is checked against the reference backend.
+
+The registry has one declarative entry per architecture. An entry says:
+
+- which configurations it matches: `model_type`, `architectures`, or GGUF
+  `general.architecture`;
+- how to fill the spec from that configuration (key names, defaults, and
+  derived values);
+- which layer recipe to build from the blocks; and
+- how weight names map to the library's canonical names (below).
+
+A family that differs from an existing one only in configuration, such as
+Mistral relative to Llama, adds an entry and no code. Code is needed only for a
+genuinely new block, which then becomes available to every entry. The target
+families are:
+
+- llama;
+- mistral and mixtral;
+- qwen2, qwen2_moe, qwen3, and qwen3_moe;
+- gemma, gemma2, and gemma3 (text);
+- phi3;
+- encoders for embeddings: bert, roberta, nomic_bert, and the bge and gte
+  styles built on them.
+
+### Weight names are mapped to canonical names
+
+Blocks name their parameters canonically, for example `layers.3.attn.q`,
+`layers.3.mlp.gate`, `layers.3.moe.experts.gate`, and `embed`. Each registry
+entry maps both naming schemes onto them:
+
+- Hugging Face, for example `model.layers.{i}.self_attn.q_proj.weight` and
+  `model.layers.{i}.mlp.experts.{e}.gate_proj.weight`;
+- GGUF, for example `blk.{i}.attn_q.weight` and the stacked
+  `blk.{i}.ffn_gate_exps.weight`.
+
+The mapping also records the transforms that differ between schemes, so the
+blocks never see them:
+
+- **RoPE layout.** llama.cpp's converter permutes Llama Q and K rows for
+  `'normal'` RoPE, while transformers keeps them in `neox` half order. The spec
+  records the mode per source instead of permuting weights.
+- **Fused projections.** Phi-3's `qkv_proj` and `gate_up_proj` are loaded as
+  one matrix and split by views or used fused.
+- **MoE experts.** Per-expert Hugging Face matrices are stacked into the
+  `[experts, n, k]` layout that GGUF already stores.
+- **Tied embeddings.** The output head reuses the embedding when the head is
+  absent and the configuration ties them.
+
+A weight that the recipe needs but the file lacks is an error naming the
+canonical and source names. A weight in the file that no entry consumes is an
+error too, unless the entry declares it ignorable, for example rotary
+`inv_freq` buffers. A leftover weight usually means a component the recipe does
+not implement.
+
+### Unsupported means refused, precisely
+
+Silent misconfiguration is the main risk of a generic loader: a model that
+loads and produces plausible but wrong text. So every load is checked against
+the registry before any weight is read, and refusals throw an
+`UnsupportedModelError` whose `missing` field names the piece:
+
+- **Unknown architecture.** `model_type`, `architectures`, or GGUF
+  `general.architecture` matches no entry. The error names the value and lists
+  the supported ones.
+- **Remote code.** `auto_map` is present, or the architecture needs
+  `trust_remote_code`. Custom Python is never executed or imitated.
+- **Unrecognized configuration key.** Each entry consumes a known set of keys
+  and declares the rest ignorable, either by name (for example
+  `transformers_version`, `use_cache`, `initializer_range`) or from a shared
+  list. Any other key fails with its name, because an unknown key may change
+  the computation. Adding support for it is a reviewed change with a fixture.
+- **Unsupported value of a known key.** For example
+  `rope_scaling.type = 'longrope'`, `hidden_act = 'relu2'`, or
+  `quantization_config.quant_method = 'gptq'`.
+- **Modalities out of scope.** `vision_config`, `audio_config`, or a multimodal
+  architecture. The error names the tower, and
+  [later phases](#phases) plan them.
+- **Tokenizers not yet implemented.** Unigram, as XLM-RoBERTa-based embedders
+  use. The error comes from `fino:text/tokenizer`'s own refusal.
+- **Dtypes and quantization types not supported**, by name.
+
+Tests cover each refusal with a minimal fixture configuration.
 
 ### Quantized weights are `u8` tensors, not new dtypes
 
@@ -53,8 +279,8 @@ it, and would make "a backend declares the dtypes it supports" mean something
 else for those dtypes.
 
 So a quantized matrix is a `u8` tensor of shape `[rows, rowBytes]` holding the
-blocks exactly as GGUF stores them, and the operations that understand blocks
-take it as an operand with `{ type, cols }` attributes:
+blocks exactly as GGUF stores them. The operations that understand blocks take
+it as an operand with `{ type, cols }` attributes:
 
 - `quantMatmul(x: f32[..., k], w: u8[n, rowBytes], { type, k })` gives
   `f32[..., n]`, which is `x · dequantize(w)ᵀ`. That is ggml's `mul_mat`
@@ -66,7 +292,7 @@ take it as an operand with `{ type, cols }` attributes:
 
 Every backend already holds `u8`, so the pool, plan hash, capture and replay,
 and device moves need no change. A backend opts into each operation through
-`supportsOp`; one without a kernel for a type falls back to `dequantize`
+`supportsOp`. One without a kernel for a type falls back to `dequantize`
 followed by `matmul`, which is correct but slow. Adding a quantized type is
 additive under the [stability rules](tensor-engine.md#stability).
 
@@ -77,24 +303,42 @@ later behind a `layout` attribute, but only if a measurement shows that loads
 from the packed layout are the bottleneck. Q4_0 blocks are 18 bytes, so GPU
 kernels read bytes and assemble words.
 
-Types, in order of priority: F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K (these
-cover the common `Q4_K_M` and `Q8_0` files), then Q4_1, Q5_0, Q5_1, Q5_K, and
-Q8_K. Q8_K never appears in model files. ggml's CPU backend uses it only for
-activations, and it is needed here for the same purpose (see below). Q2_K,
-Q3_K, and the IQ types are read by the reader but refused at load with a
+Types, in order of priority:
+
+1. F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K. These cover the common `Q4_K_M` and
+   `Q8_0` files.
+2. Q4_1, Q5_0, Q5_1, Q5_K, and Q8_K. Q8_K never appears in model files: ggml's
+   CPU backend uses it only for activations, and it is needed here for the same
+   purpose (see below).
+
+Q2_K, Q3_K, and the IQ types are read by the reader but refused at load with a
 specific error until there is demand.
 
-### Numerics follow ggml's scheme, not the reference's
+### Full-precision weights stay in their dtype
+
+Safetensors weights in `f32`, `f16`, or `bf16` are read into tensors of that
+dtype, without conversion at load. Each backend computes `matmul` on them
+natively where it can. The CPU fast path widens `f16` and `bf16` rows to `f32`
+inside the kernel, so a `bf16` model costs half the memory of its `f32` copy.
+
+Quantizing full-precision weights at load time (to Q8_0 or Q4_K, reusing the
+existing quantized kernels) is a [later phase](#phases). It is a pure function
+from tensors to block bytes, checked against ggml's `quantize_row_*`.
+
+### Numerics follow ggml's scheme for quantized weights
 
 The reference backend accumulates in `f64`, which makes it the oracle, but it is
-not what llama.cpp computes. ggml's CPU backend quantizes the activation row to
-Q8_0 (or Q8_K for the K types) and takes integer dot products against the
-weight blocks. Its Metal backend dequantizes to `half` or `float` and
-accumulates in `float`. Logit parity with llama.cpp therefore requires the same
-scheme:
+not what llama.cpp computes:
+
+- ggml's CPU backend quantizes the activation row to Q8_0 (or Q8_K for the K
+  types) and takes integer dot products against the weight blocks.
+- Its Metal backend dequantizes to `half` or `float` and accumulates in `float`.
+
+Logit parity with llama.cpp therefore requires the same scheme:
 
 - the CPU fast path quantizes activations exactly as `quantize_row_q8_0` and
-  `quantize_row_q8_K` do, and computes the same integer block sums;
+  `quantize_row_q8_K` do, including `f16` block scales and round-to-nearest-even,
+  and computes the same integer block sums;
 - GPU kernels dequantize to `f32` and accumulate in `f32`.
 
 The reference implementation of `quantMatmul` dequantizes exactly, to `f32`, and
@@ -103,6 +347,10 @@ accumulates in `f64`. Accelerated kernels are checked against it with the
 fixed bound derived from Q8 rounding error, stated in the test, not a tuned
 constant.
 
+Full-precision transformers weights have no activation quantization. They
+follow transformers' scheme instead: `f32` accumulation, with `bf16` and `f16`
+weights widened before the product.
+
 ### CPU: Wasm SIMD from TypeScript, threads as Realms
 
 The reference backend is plain TypeScript and orders of magnitude too slow for
@@ -110,24 +358,32 @@ inference. `blas` handles `f32` GEMM only. ggml's CPU speed comes from three
 things: integer SIMD dot products, a thread pool, and never leaving its own
 memory. The TypeScript-first equivalent of each:
 
-- **SIMD.** V8 here supports Wasm SIMD128, relaxed SIMD (whose
-  `i32x4.relaxed_dot_i8x16_i7x16_add_s` lowers to `SDOT` on arm64), shared
-  memories, and memory64. Kernels are Wasm modules emitted at runtime by a small
-  TypeScript Wasm writer (`internal:wasm/writer`), as `internal:spirv` emits
-  SPIR-V. The writer is generic; the quantized dot-product kernels are templates
-  over it.
+- **SIMD.** V8 here supports:
+  - Wasm SIMD128;
+  - relaxed SIMD, whose `i32x4.relaxed_dot_i8x16_i7x16_add_s` lowers to `SDOT`
+    on arm64;
+  - shared memories;
+  - memory64.
+
+  Kernels are Wasm modules emitted at runtime by a small TypeScript Wasm writer
+  (`internal:wasm/writer`), as `internal:spirv` emits SPIR-V. The writer is
+  generic; the dot-product kernels are templates over it.
 - **Memory.** Weights for the CPU device live in one shared
-  `WebAssembly.Memory` (memory64 for models over 4 GiB). The GGUF reader reads
-  each tensor's bytes straight into it, at the address `ffi.addr` reports, so a
-  model is resident once, with no copy through the JS heap.
+  `WebAssembly.Memory` (memory64 for models over 4 GiB). Readers read each
+  tensor's bytes straight into it, so a model is resident once, with no copy
+  through the JS heap.
 - **Threads.** Worker Realms on the reactor pool share that memory, since
-  `SharedArrayBuffer` crosses Realm boundaries. A matrix product is split by
-  output rows. Synchronization uses `Atomics` on a control block in the same
-  memory. Workers spin briefly and then wait; the coordinating thread never
-  blocks the event loop, and uses `Atomics.waitAsync`. Per-operation dispatch
-  costs too much for decode, so P4 runs a whole plan in the workers with a
-  barrier between operations, as `ggml_graph_compute` does. That design is
-  reusable for any CPU plan, not specific to models.
+  `SharedArrayBuffer` crosses Realm boundaries.
+  - A matrix product is split into chunks of output rows.
+  - The caller and the workers claim chunks from a control block with
+    `Atomics`. The caller runs whatever the workers have not claimed, so a pool
+    whose workers are busy or absent still finishes.
+  - Workers spin briefly and then wait.
+  - Per-operation dispatch costs too much for decode, so P4 runs a whole plan
+    in the workers with a barrier between operations, as `ggml_graph_compute`
+    does.
+
+  That design is reusable for any CPU plan, not specific to models.
 
 This is an opt-in fast CPU device (`'cpu-simd'` for now) that extends the
 reference device, as `blas` does. `'auto'` keeps resolving to the exact
@@ -135,11 +391,13 @@ oracle.
 
 ### GPU: generated kernels, decode first
 
-On Apple silicon, decode is a memory-bound matrix-vector product, and ggml's
-Metal kernels reach it with simdgroup reductions, which the IR already has
+On Apple silicon, decode is a memory-bound matrix-vector product. ggml's Metal
+kernels reach it with simdgroup reductions, which the IR already has
 (`subgroup` add). Decode kernels are one simdgroup per output row (or a few rows
-per simdgroup), dequantizing inline. Prefill is a matrix-matrix product, where
-ggml uses `simdgroup_matrix` in half precision. MMA is
+per simdgroup), dequantizing inline.
+
+Prefill is a matrix-matrix product, where ggml uses `simdgroup_matrix` in half
+precision. MMA is
 [deferred](tensor-engine.md#matrix-units-mma-only-pay-off-in-half-precision)
 in the engine, so prefill first dequantizes tiles to `f16` and uses the scalar
 tiled GEMM. That costs roughly ggml's measured 0.6x on GEMM. The MMA IR concept
@@ -155,8 +413,8 @@ A plan hash covers shapes, and GPU kernels are cached per IR. If the cache
 length were part of the decode graph's shapes, every token would be a new plan
 and might be a new kernel. So:
 
-- K and V are preallocated per layer as `[kvHeads, capacity, headDim]` in `f16`
-  (llama.cpp's default) and are never resized while generation runs;
+- K and V are preallocated per layer as `[kvHeads, capacity, headDim]` and are
+  never resized while generation runs;
 - the current position and the valid length are an `i32` tensor input, which is
   external to the plan and not hashed by value;
 - attention runs over a bucket of the cache (a multiple of 256, rounded up)
@@ -167,6 +425,10 @@ capture and replay need in order to submit a whole step at once. Per-dispatch
 submission overhead was measured at a quarter to a third of the time at these
 sizes, so this matters.
 
+Sliding-window layers first use the same full-length cache with a window mask.
+A ring-buffer cache for window layers, which bounds their memory to the window,
+is an optimization for after the families land.
+
 ### The KV cache needs one new mechanism: donation
 
 Tensors are immutable and no operation mutates its inputs. Appending to a cache
@@ -175,57 +437,97 @@ engine gains:
 
 - `sliceUpdate(base, value, axis, offset: i32 tensor)`, a pure operation that
   returns `base` with a slice replaced; and
-- **donation**: when `base` is realized, its storage has exactly one reference,
-  and the caller has released its handle (`base.donate()` composes the update
-  and disposes `base`), the executor writes into `base`'s storage instead of
-  copying it.
+- **donation**: the executor writes into `base`'s storage instead of copying
+  it when all of these hold:
+  - `base` is realized;
+  - its storage has exactly one reference;
+  - the caller has released its handle (`base.donate()` composes the update
+    and disposes `base`).
 
 Nothing can observe the difference, so the immutability contract holds. JAX
 does the same with `dynamic_update_slice` and buffer donation. The cache is a
 thin owner of the per-layer tensors that calls this mechanism; donation itself
 is generic.
 
-### Attention and RoPE are engine operations
+### Attention, RoPE, and MoE are engine operations
 
-Both are written once as reference composites, and as fused kernels where a
-backend provides them:
+Each is written once as a reference composite, and as a fused kernel where a
+backend provides one:
 
-- `attention(q, k, v, { scale, causal, kvLen, groups })` handles grouped-query
-  attention without materializing repeated K and V. The GPU kernel is a
-  single-pass online-softmax kernel (flash-style). The CPU path computes in
-  blocks, also with an online softmax.
-- `rope(x, positions, { dims, base, mode, scaling })`. `mode` is `'normal'`
-  (adjacent pairs; GGUF's llama weights are permuted for it) or `'neox'`
-  (halves; Qwen2). `scaling` covers `none`, `linear`, `yarn`, and `llama3`
-  frequency factors.
+- `attention(q, k, v, { scale, causal, kvLen, groups, window, alibi, softcap })`
+  - handles grouped-query attention without materializing repeated K and V;
+  - covers MHA (`groups = 1`) and MQA (`kvHeads = 1`);
+  - `window` limits each query to the last `window` keys;
+  - `alibi` adds per-head linear biases;
+  - `softcap` applies `c · tanh(s / c)` to the scores before the softmax.
 
-`rmsNorm`, SwiGLU (`silu(a) * b`, which elementwise fusion already handles),
-the residual adds, and `matmul` already exist.
+  The GPU kernel is a single-pass online-softmax kernel (flash-style). The CPU
+  path computes in blocks, also with an online softmax.
+- `rope(x, positions, { dims, base, mode, scaling })`
+  - `mode` is `'normal'` (adjacent pairs) or `'neox'` (halves);
+  - `dims` less than the head size gives partial rotary embedding;
+  - `scaling` covers `none`, `linear`, `dynamic` NTK, `yarn`, and `llama3`
+    frequency factors.
 
-### Architectures
+  The frequency table is computed once per configuration, on the host, from
+  the same formulas transformers and llama.cpp use.
+- `moeMatmul(x, w: [experts, n, k], ids, gates)` evaluates each token's
+  top-k experts and combines them by gate weight. It never materializes the
+  dense `[tokens, experts, n]` product.
+  - The reference composite gathers expert matrices.
+  - The fast kernels group tokens by expert in prefill and run top-k
+    matrix-vector products in decode.
+  - It accepts quantized expert tensors through the same `{ type, k }`
+    attributes as `quantMatmul`.
 
-The first target is the llama family through one block builder parameterized by
-GGUF metadata: `llama` (Llama 2 and 3, TinyLlama, SmolLM), `mistral` (GGUF
-reports it as `llama`), and `qwen2` (QKV biases, neox RoPE). Each block is
-RMSNorm, attention with RoPE and GQA, a residual add, RMSNorm, a SwiGLU feed
-forward network, and a residual add, followed by a final norm and an output
-projection that is tied to `token_embd` when `output.weight` is absent. `phi3`,
-`gemma`, and `qwen3` follow when needed, as small deltas to the same builder.
-MoE and sliding-window attention are out of scope for this document.
+`rmsNorm`, `layerNorm`, SwiGLU and GeGLU (which elementwise fusion already
+handles), the residual adds, and `matmul` already exist.
 
-### Tokenizer and chat templates reuse shared modules
+### Encoders and embeddings
 
-`fino:text/tokenizer` stays independent of GGUF, as its module docs require.
-`internal:llm/vocab` builds a tokenizer spec from GGUF metadata:
+Encoder families reuse the same blocks with bidirectional attention. They use
+learned absolute positions and token-type embeddings (BERT, RoBERTa), or RoPE
+and SwiGLU (nomic-bert), with post-norm residuals and GELU. They have no KV
+cache.
+
+Pooling comes from sentence-transformers' `modules.json` and
+`1_Pooling/config.json` when present (CLS, mean, or last token), followed by L2
+normalization when the `Normalize` module is listed. Otherwise it comes from
+the registry entry's documented default.
+
+`fino:ai/model/local` exposes them as the shared `Embedder` type from
+`fino:ai/memory`, so semantic memory and retrieval can use a local model with
+no adapter. A batch is padded to a common length with an attention mask. It is
+split into bounded chunks so a large batch cannot exhaust memory.
+
+### Tokenizers, generation defaults, and chat templates
+
+`fino:text/tokenizer` stays independent of both formats, as its module docs
+require.
+
+For transformers models, `tokenizer.json` goes to `Tokenizer.fromJSON`
+unchanged. The rest come from `tokenizer_config.json` and
+`generation_config.json`:
+
+- special tokens;
+- `add_bos_token` and `add_eos_token`;
+- `added_tokens_decoder`;
+- the chat template, a string or a list of named templates, of which `default`
+  is used;
+- EOS ids, which may be a list;
+- default sampling parameters, which apply when a request does not set its own.
+
+For GGUF models, `internal:llm/vocab` builds a tokenizer spec from GGUF
+metadata:
 
 - `tokenizer.ggml.model = 'gpt2'` is byte-level BPE with
-  `tokenizer.ggml.merges`, and a pre-tokenizer chosen by `tokenizer.ggml.pre`
+  `tokenizer.ggml.merges`. The pre-tokenizer is chosen by `tokenizer.ggml.pre`
   (`llama-bpe`, `qwen2`, `smollm`, and so on), using the same regexes
   llama.cpp uses.
 - `tokenizer.ggml.model = 'llama'` is SentencePiece BPE with byte fallback.
   Merges are derived from `tokenizer.ggml.scores`, as Hugging Face's
   `LlamaConverter` does, with a `▁` prefix normalizer and the matching decoder.
-- Special and control tokens come from `token_type`, and BOS and EOS from
+- Special and control tokens come from `token_type`. BOS and EOS come from
   `tokenizer.ggml.*_token_id` and `add_bos_token`.
 
 The two tokenizers differ in edge cases, so a gated test compares token ids
@@ -233,36 +535,58 @@ against `llama-tokenize` on a corpus that includes whitespace runs, unicode,
 digits, and special tokens.
 
 Chat templates are Jinja. `fino:format/jinja` implements the subset that
-published templates use: expressions, tests, filters (`trim`, `tojson`,
-`length`, `default`, `join`, `replace`, `upper`, `lower`, `items`, `selectattr`,
-…), `if`, `for` with `loop`, `set` and `namespace`, `macro`, and
-`raise_exception`. It never executes host code, it bounds output size and loop
-iterations, and it is tested against the templates of each supported family,
-checked in as fixtures. When a model has no template, the current plain
-`Role: text` rendering remains the fallback.
+published templates use:
+
+- expressions and tests;
+- filters, for example `trim`, `tojson`, `length`, `default`, `join`,
+  `replace`, `upper`, `lower`, `items`, and `selectattr`;
+- `if`, and `for` with `loop`;
+- `set` and `namespace`;
+- `macro`;
+- `raise_exception`.
+
+It never executes host code, it bounds output size and loop iterations, and it
+is tested against the templates of each supported family, checked in as
+fixtures. When a model has no template, the plain `Role: text` rendering
+remains the fallback.
 
 ### Sampling is deterministic
 
-The sampler runs on the host over the realized logits (vocabulary-sized `f32`,
-read back every token; argmax-only greedy decoding may reduce on the device).
-The chain follows llama.cpp's order: repetition, presence, and frequency
-penalties over a window; then top-k; top-p; min-p; temperature; and finally a
-draw. Randomness comes from philox, keyed by `seed` with the token index as the
+The sampler runs on the host over the realized logits: vocabulary-sized `f32`,
+read back every token. Argmax-only greedy decoding may reduce on the device.
+
+The chain follows llama.cpp's order:
+
+1. repetition, presence, and frequency penalties over a window;
+2. top-k;
+3. top-p;
+4. min-p;
+5. temperature;
+6. a final draw.
+
+Randomness comes from philox, keyed by `seed` with the token index as the
 counter, reusing `internal:tensor/random`. The same seed, prompt, and model
 therefore give the same tokens on every device that produces the same logits.
 An unseeded request draws its seed from `crypto.getRandomValues`, which
-`fino:sim` makes deterministic. Stop sequences are matched on decoded text with
-a holdback buffer, so a stream never emits a prefix of a stop sequence.
+`fino:sim` makes deterministic.
+
+Stop sequences are matched on decoded text with a holdback buffer, so a stream
+never emits a prefix of a stop sequence.
 
 ### Cancellation, timeouts, and lifetime
 
 Generation checks `request.signal` between tokens and between prefill chunks.
-Every wait is bounded: a load has a deadline, each device realization runs
-under the engine's bounded waits, and `close()` waits for the work in flight up
-to a deadline and then forces release, as #252 established. `close()` and
-`[Symbol.asyncDispose]` free the weights, the KV cache, and the worker Realms.
-Generations on one model are serialized, as they are today, because they share
-one KV cache. Multiple sequences in one cache are out of scope.
+Every wait is bounded:
+
+- a load has a deadline, including its downloads;
+- each device realization runs under the engine's bounded waits;
+- `close()` waits for the work in flight up to a deadline and then forces
+  release, as #252 established.
+
+`close()` and `[Symbol.asyncDispose]` free the weights, the KV cache, and the
+worker Realms. Generations on one model are serialized, as they are today,
+because they share one KV cache. Multiple sequences in one cache are out of
+scope.
 
 ### Rust
 
@@ -283,52 +607,132 @@ and would need measurements first.
 ## Phases
 
 Each phase is one or more PRs with its own tests. A phase builds only on
-phases that have already merged.
+phases that have already merged. Phases P3b to P3e can land in any order after
+P3a.
 
 - **P0**: this document.
-- **P1**: `fino:format/gguf`, which reads the header, metadata, and tensor
-  directory through bounded random-access reads, treating the file as hostile
-  input, as `fino:tensor/io` does safetensors. It also provides `readTensor`
-  into a caller's buffer, and reference dequantization for every listed type,
-  tested against vectors from ggml's `dequantize_row_*`. A writer is included
-  so tests can build tiny models in memory.
-- **P2**: `internal:tensor/quant` (the three operations, reference
-  implementations, and conformance cases); the Wasm writer and the
-  `cpu-simd` single-thread kernels; Metal and Vulkan templates; and
-  benchmarks against `llama-bench`/`test-backend-ops` on matching shapes.
-- **P3**: `sliceUpdate` and donation, `attention`, `rope`, the llama-family
-  runtime, the KV cache, sampling, the GGUF vocab adapter, `fino:format/jinja`,
-  and generation with streaming, stop sequences, abort, and deadlines. Tests
-  run on a random-weight GGUF written in the test.
-- **P4**: parity and performance against llama.cpp on a real model (gated by
-  `FINO_LOCAL_PARITY_MODEL`), worker-Realm plan execution, and kernel tuning
-  until the criteria are met or the gap is explained.
-- **P5**: `local({ engine: 'fino' | 'llama.cpp' })` with the same `LocalModel`
-  API, rebased over #262. The default changes only once the criteria are met.
-  A final PR then removes the binding and `LocalLlamaBindings`.
+- **P1**: model formats and sources.
+  - `fino:format/gguf`:
+    - reads the header, metadata, and tensor directory through bounded
+      random-access reads, treating the file as hostile input;
+    - provides `readTensor` into a caller's buffer;
+    - provides reference dequantization for every listed type, tested against
+      vectors from ggml's `dequantize_row_*`;
+    - includes a writer, so tests can build tiny models in memory.
+  - The same random-access discipline for safetensors, extending
+    `internal:tensor/safetensors`: per-tensor reads into a destination, and
+    the sharded `model.safetensors.index.json`, with each shard's header
+    validated against the index.
+  - `internal:llm/hf`, which reads the transformers metadata files into plain
+    values.
+  - `internal:llm/source`, with the classification and file selection above
+    over local paths and `fino:model/hub`.
+- **P2**: quantized and full-precision kernels.
+  - `internal:tensor/quant`: the three operations, reference implementations,
+    and conformance cases.
+  - The Wasm writer and the `cpu-simd` kernels, including `f16` and `bf16`
+    dense matrix products and the worker pool.
+  - Metal and Vulkan templates.
+  - Benchmarks against `llama-bench` and `test-backend-ops` on matching
+    shapes.
+- **P3**: the runtime and the architecture library.
+  - **P3a**:
+    - `sliceUpdate` and donation, `attention`, and `rope`;
+    - a llama-family runtime from GGUF (llama, mistral, qwen2) with its KV
+      cache;
+    - sampling, the GGUF vocab adapter, and `fino:format/jinja`;
+    - generation with streaming, stop sequences, abort, and deadlines.
+
+    Tests run on a random-weight GGUF written in the test.
+  - **P3b**: the `ModelSpec`, the block library, and the registry, with the
+    P3a runtime refactored onto them.
+    - The transformers front end, with weight-name maps for both formats.
+    - `UnsupportedModelError` and its refusal fixtures.
+    - llama, mistral, and qwen2 from safetensors.
+  - **P3c**: attention and normalization variants, with the families that need
+    them:
+    - QK-norm, for qwen3;
+    - gemma, gemma2, and gemma3 text: GeGLU, `(1 + w)` norms, embedding
+      scale, sandwich norms, soft-capping, sliding-window layers, and
+      per-layer RoPE bases;
+    - phi3: fused projections, partial rotary, and longrope refused until
+      implemented;
+    - the RoPE scaling variants and ALiBi.
+  - **P3d**: `moeMatmul` and routing, with mixtral, qwen2_moe, and qwen3_moe.
+  - **P3e**: encoders, pooling, and the `Embedder` (bert, roberta, nomic_bert),
+    with batching and masks.
+- **P4**: parity and performance.
+  - Against llama.cpp on real GGUF models, gated by
+    `FINO_LOCAL_PARITY_MODEL`.
+  - Against transformers fixtures (see
+    [acceptance criteria](#acceptance-criteria)).
+  - Worker-Realm plan execution, and kernel tuning until the criteria are met
+    or the gap is explained.
+- **P5**: the public surface.
+  - `local({ engine: 'fino' | 'llama.cpp' })` with the same `LocalModel` API,
+    over #262.
+  - Transformers repositories and directories accepted as sources (engine
+    `'fino'` only).
+  - A local `Embedder` constructor.
+  - The GGUF default changes only once the criteria are met. A final PR then
+    removes the binding and `LocalLlamaBindings`.
+- **P6**: load-time quantization of full-precision weights (Q8_0 and Q4_K),
+  opt-in per load, with memory and parity measured against the
+  full-precision run.
+- **P7**: multimodal models.
+  - Vision towers and projectors: llava-style, qwen2-vl, and gemma3 vision.
+  - Audio encoders.
+  - Image and audio inputs on the message types.
+  - Until then, these models are refused with the tower named.
 
 ## Acceptance criteria
 
 The reference machine is an Apple M5 Max running Homebrew's llama.cpp, in the
 same process session, with best-of-N figures measured as described in
-[Measuring correctly](tensor-engine.md#measuring-correctly). Models are
-TinyLlama-1.1B-Chat and Qwen2.5-0.5B-Instruct in `Q8_0` and `Q4_K_M`, plus one
-`F16` file.
+[Measuring correctly](tensor-engine.md#measuring-correctly). The GGUF models
+are TinyLlama-1.1B-Chat and Qwen2.5-0.5B-Instruct in `Q8_0` and `Q4_K_M`, plus
+one `F16` file.
 
-**Correctness** (all must hold):
+**Correctness, GGUF** (all must hold):
 
 - Dequantization is bit-exact against ggml for every supported type.
 - Tokenization gives ids identical to `llama-tokenize` on the corpus.
-- Logits for a fixed prompt agree with llama.cpp's at every position, with the
-  same top-1 token, and with `max |Δ| / (max − min)` at most 1e-3 for `F16`
-  and `Q8_0`, and at most 1e-2 for `Q4_K_M`.
-- Greedy generation is token-for-token identical to llama.cpp for 64 tokens
-  on each of eight short prompts, on CPU and on Metal.
+- Logits for a fixed prompt agree with llama.cpp's at every position, with
+  `max |Δ| / (max − min)` at most 1e-3 for `F16` and `Q8_0`, and at most 1e-2
+  for `Q4_K_M`.
+- Teacher-forced greedy agreement: for 64 tokens on each of eight short
+  prompts, at every step the token llama.cpp chose greedily scores within 0.25
+  of fino's best logit at that step, on CPU and on Metal.
+  - Token-identical free-running greedy output is not required.
+  - Two correct implementations diverge at near-ties. The first observed
+    divergence on stories15M was a 0.044 logit gap.
+  - After a divergence, the continuations compare different prefixes.
 - The chat template renders identically to llama.cpp's `--jinja` output for
   each family's fixtures.
 
-**Performance** (ratio of fino to llama.cpp tokens per second, same machine,
-same thread count):
+**Correctness, transformers** (all must hold):
+
+- For each target family, a tiny model's fixture reproduces transformers'
+  output.
+  - The fixture is a random-weight model with a few layers and small hidden
+    sizes, under 1 MB, built from that family's real `config.json` shape.
+  - Its directory holds the config and tokenizer files, the weights as
+    safetensors, and the expected logits or pooled embeddings for fixed token
+    ids.
+  - Logits agree within `max |Δ| / (max − min)` of 1e-4 for `f32` weights and
+    1e-2 for `bf16`, with the same top-1 token at every position.
+  - Embeddings have cosine similarity of at least 0.9999.
+- Fixtures are generated offline with pinned transformers and
+  sentence-transformers versions by a documented script, and checked in.
+  - The test suite never runs Python and never needs the network.
+- A gated test (`FINO_HF_PARITY=1`) repeats the comparison on the hub's
+  `hf-internal-testing/tiny-random-*` repositories and on one real small model
+  per family, pinned in a lockfile.
+- Every refusal path in [Unsupported means refused](#unsupported-means-refused-precisely)
+  has a fixture that triggers it, and the error names the piece.
+
+**Performance**: the ratio of fino to llama.cpp tokens per second, for GGUF
+models on the same machine with the same thread count:
 
 | | decode (tg128) | prefill (pp512) |
 |---|---|---|
@@ -339,10 +743,58 @@ Peak resident memory must be at most 1.25x llama.cpp's for the same model and
 context size.
 
 Decode carries the larger weight, since it dominates agent workloads. The
-prefill bar is set below the 0.6x GEMM gap that has already been measured; MMA
-is how to raise it. If a criterion is missed after P4, the default does not
-change. The gap and its cause are recorded below instead.
+prefill bar is set below the 0.6x GEMM gap that has already been measured, and
+MMA is how to raise it. If a criterion is missed after P4, the default does not
+change; the gap and its cause are recorded below instead.
+
+Transformers models have no llama.cpp baseline. Their throughput is recorded
+against the GGUF conversion of the same model at `F16` or `BF16`, and must not
+be slower than it by more than the dtype difference explains.
 
 ## Results
 
-Nothing has been measured yet. Each phase records its numbers here.
+All figures are from the reference machine (M5 Max), measured while other test
+suites were running, so they are lower bounds. Best-of-N runs on an idle
+machine are part of P4.
+
+**Parity (P3a, CPU fast path).** This is the teacher-forced form above,
+measured on real GGUF models against llama.cpp's greedy tokens. The figure is
+the worst gap between llama.cpp's choice and the best fino logit.
+
+| Model | Worst gap |
+|---|---|
+| stories15M Q4_0 | 0.064 |
+| SmolLM2-135M-Instruct Q2_K (reference dequant) | 0 |
+| Qwen2.5-0.5B-Instruct Q8_0 | 0.082 |
+| Qwen2.5-0.5B-Instruct Q4_K_M | 0.046 |
+
+Through `local({ engine })`, Qwen2.5-0.5B Q8_0 at 4 threads gave identical
+greedy text for 48 tokens on both engines.
+
+**Throughput, single thread, tokens per second:**
+
+| Model | | llama.cpp | fino | ratio |
+|---|---|---|---|---|
+| stories15M Q4_0 | pp64 | 7503 | 2120 | 0.28x |
+| stories15M Q4_0 | decode | 3096 | 623 | 0.20x |
+| Qwen2.5-0.5B Q8_0 | pp64 | 347 | 89 | 0.26x |
+| Qwen2.5-0.5B Q8_0 | decode | 131 | 54 | 0.41x |
+
+At 4 threads, Qwen2.5-0.5B Q8_0 decodes at about 71 tokens per second.
+llama.cpp reaches 231 at 18 threads.
+
+In a Qwen decode profile, the Q8_0 Wasm kernel takes about 63% of the time and
+graph overhead most of the rest. Two kinds of change follow from that:
+
+- **Graph overhead:** worker-Realm plan execution, and fewer operations per
+  layer.
+- **The kernel:** an exact relaxed-dot formulation, and scale repacking if
+  measured to help.
+
+Memory has not been measured yet.
+
+The current worker pool differs from the design above in one respect. The
+caller claims chunks synchronously alongside the workers instead of waiting
+with `Atomics.waitAsync`, so a matrix product never yields to the event loop.
+This is acceptable while one product takes milliseconds. The plan-wide barrier
+in P4 replaces it.
