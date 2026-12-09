@@ -205,9 +205,15 @@ function partText(value: unknown): string {
   }
 }
 
+/**
+ * The text a semantic lookup compares. Reasoning is left out: it is the
+ * model's private working, often signed or redacted, and says nothing about
+ * what was asked.
+ */
 function contentText(content: GenerateRequest['messages'][number]['content']): string {
   if (typeof content === 'string') return content;
   return content
+    .filter((part) => part.type !== 'reasoning')
     .map((part) => {
       if (part.type === 'text') return part.text;
       if (part.type === 'tool_result')
