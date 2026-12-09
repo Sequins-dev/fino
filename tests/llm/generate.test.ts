@@ -6,7 +6,12 @@
 import { describe, it } from 'fino:test/test';
 import type { GgufValue } from 'fino:format/gguf';
 import { byteAlphabet } from 'fino:text/tokenizer';
-import { Session, type LanguageModel, type SequenceCache } from 'internal:llm/generate';
+import {
+  DEFAULT_CONTEXT_SIZE,
+  Session,
+  type LanguageModel,
+  type SequenceCache,
+} from 'internal:llm/generate';
 import { ggufVocab, TOKEN_TYPE } from 'internal:llm/vocab';
 
 const EOS = 256;
@@ -48,6 +53,7 @@ class FakeCache implements SequenceCache {
 // After the last '>', the model spells `reply` byte by byte, then ends.
 class ScriptedModel implements LanguageModel<FakeCache> {
   readonly config = { vocabSize: 257 };
+  defaultContextSize?: (preferred: number) => number;
   readonly steps: number[][] = [];
   readonly reply: Uint8Array;
   failNext = false;
@@ -301,5 +307,27 @@ describe('internal:llm/generate — Session', () => {
       () => Session.create(small, vocab, { contextSize: 4 }),
       /257 tokens but the model only 10/,
     );
+  });
+
+  it('defaults the context to 4096, clamped by the model, and never clamps an explicit one', async (t) => {
+    t.equal(DEFAULT_CONTEXT_SIZE, 4096);
+    const unclamped = await Session.create(new ScriptedModel(''), vocab);
+    t.equal(unclamped.contextSize, 4096);
+    unclamped.dispose();
+    const asked: number[] = [];
+    const windowed = new ScriptedModel('');
+    windowed.defaultContextSize = (preferred: number) => {
+      asked.push(preferred);
+      return Math.min(preferred, 2047);
+    };
+    const clamped = await Session.create(windowed, vocab);
+    t.equal(clamped.contextSize, 2047);
+    t.deepEqual(asked, [4096]);
+    clamped.dispose();
+    // An explicit size goes to the model as given, so one it cannot hold fails there.
+    const explicit = await Session.create(windowed, vocab, { contextSize: 3000 });
+    t.equal(explicit.contextSize, 3000);
+    t.deepEqual(asked, [4096]);
+    explicit.dispose();
   });
 });

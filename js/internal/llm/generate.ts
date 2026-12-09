@@ -30,10 +30,19 @@ export interface SequenceCache {
   dispose(): void;
 }
 
+/** The context a {@link Session} gets when none is requested, unless the model holds fewer. */
+export const DEFAULT_CONTEXT_SIZE = 4096;
+
 /** What {@link Session} needs of a model. */
 export interface LanguageModel<C extends SequenceCache = SequenceCache> {
   readonly config: { readonly vocabSize: number };
   createCache(capacity: number): Promise<C>;
+  /**
+   * The capacity to use when the caller requested none: `preferred`, or
+   * less when the model cannot hold that many positions. Without it,
+   * `preferred` is used.
+   */
+  defaultContextSize?(preferred: number): number;
   /** Run `tokens` at the cache's next positions and return the last position's logits. */
   forward(cache: C, tokens: readonly number[]): Promise<Float32Array>;
 }
@@ -69,8 +78,13 @@ export interface GenerateResult {
 
 /** Options for {@link Session}. */
 export interface SessionOptions {
-  /** Positions in the cache: the longest prompt plus completion. */
-  contextSize: number;
+  /**
+   * Positions in the cache: the longest prompt plus completion. Default
+   * {@link DEFAULT_CONTEXT_SIZE}, clamped by the model's
+   * {@link LanguageModel.defaultContextSize}; a value given here is never
+   * clamped, so one the model cannot hold fails.
+   */
+  contextSize?: number;
   /** Most prompt tokens per model step. Default 512. */
   batchSize?: number;
 }
@@ -95,7 +109,7 @@ export class Session<C extends SequenceCache = SequenceCache> {
   static async create<C extends SequenceCache>(
     model: LanguageModel<C>,
     vocab: GgufVocab,
-    options: SessionOptions,
+    options: SessionOptions = {},
   ): Promise<Session<C>> {
     const batchSize = options.batchSize ?? 512;
     if (!Number.isSafeInteger(batchSize) || batchSize <= 0) {
@@ -106,7 +120,11 @@ export class Session<C extends SequenceCache = SequenceCache> {
         `the vocabulary has ${vocab.tokens.length} tokens but the model only ${model.config.vocabSize}`,
       );
     }
-    const cache = await model.createCache(options.contextSize);
+    const contextSize =
+      options.contextSize ??
+      model.defaultContextSize?.(DEFAULT_CONTEXT_SIZE) ??
+      DEFAULT_CONTEXT_SIZE;
+    const cache = await model.createCache(contextSize);
     return new Session(model, vocab, cache, batchSize);
   }
 

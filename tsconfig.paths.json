@@ -1042,6 +1042,12 @@
       "internal:kernel/templates/template": [
         "./js/internal/kernel/templates/template.ts"
       ],
+      "internal:llm/blocks": [
+        "./js/internal/llm/blocks.ts"
+      ],
+      "internal:llm/decoder": [
+        "./js/internal/llm/decoder.ts"
+      ],
       "internal:llm/errors": [
         "./js/internal/llm/errors.ts"
       ],
@@ -1051,14 +1057,26 @@
       "internal:llm/generate": [
         "./js/internal/llm/generate.ts"
       ],
+      "internal:llm/gguf-spec": [
+        "./js/internal/llm/gguf-spec.ts"
+      ],
       "internal:llm/hf": [
         "./js/internal/llm/hf.ts"
+      ],
+      "internal:llm/hf-spec": [
+        "./js/internal/llm/hf-spec.ts"
       ],
       "internal:llm/llama": [
         "./js/internal/llm/llama.ts"
       ],
+      "internal:llm/registry": [
+        "./js/internal/llm/registry.ts"
+      ],
       "internal:llm/sampling": [
         "./js/internal/llm/sampling.ts"
+      ],
+      "internal:llm/spec": [
+        "./js/internal/llm/spec.ts"
       ],
       "internal:llm/vocab": [
         "./js/internal/llm/vocab.ts"
