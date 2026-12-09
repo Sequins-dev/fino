@@ -50,7 +50,7 @@ import { DOMException, _structuredCloneWithTransferMap } from './encoding.ts';
 import { serialize, deserialize } from 'internal:serializer';
 import { getWakeReadFd } from 'internal:thread-port';
 import { transitSend, transitRecv } from 'internal:transit-port';
-import { readable, removeRead } from 'internal:runtime/loop';
+import { ignoreWithdrawn, readable, removeRead } from 'internal:runtime/loop';
 // ---------------------------------------------------------------------------
 // MessageEvent
 // ---------------------------------------------------------------------------
@@ -704,7 +704,8 @@ export class MessagePort extends EventTarget {
     const self = this;
     (async () => {
       while (!self.#closed && self.#transitHandle !== null) {
-        await readable(fd);
+        // close() withdraws the watch; the check below then ends the loop.
+        await readable(fd).catch(ignoreWithdrawn);
         if (self.#closed || self.#transitHandle === null) break;
         const msgs = (transitRecv as (h: number) => [[Uint8Array[], [number, number][]]])(
           handle,

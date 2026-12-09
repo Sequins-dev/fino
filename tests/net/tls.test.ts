@@ -121,6 +121,47 @@ describe('TlsSocket', () => {
       }
     },
   );
+  for (const closer of ['reader', 'socket'] as const) {
+    it(`a parked split read settles promptly when the ${closer} closes`, { skip }, async (t) => {
+      const server = serveHttp(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: {
+            cert: CERT_PATH,
+            key: KEY_PATH,
+          },
+        },
+        () => new Response('unused') as never,
+      );
+      try {
+        const tls = await TlsSocket.connect(
+          { family: 'ipv4', ip: '127.0.0.1', port: server.port },
+          { hostname: 'localhost', rejectUnauthorized: false },
+        );
+        const [reader, writer] = tls.split();
+        // No request is sent, so the server never writes and the read parks
+        // on the descriptor's readiness.
+        const pending = reader.read();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (closer === 'reader') await reader.close();
+        else tls.close();
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        const result = await Promise.race([
+          pending,
+          new Promise<'hung'>((resolve) => {
+            bound = setTimeout(() => resolve('hung'), 1_000);
+          }),
+        ]).finally(() => clearTimeout(bound));
+        t.notEqual(result, 'hung', 'the parked read wakes instead of hanging');
+        t.equal((result as { done: boolean }).done, true, 'and ends the stream');
+        await writer.close().catch(() => {});
+        await reader.close();
+      } finally {
+        await server.close();
+      }
+    });
+  }
   it('close() works without split and is idempotent', { skip }, async (t) => {
     const server = serveHttp(
       {
@@ -167,7 +208,7 @@ describe('TlsSocket', () => {
             key: KEY_PATH,
           },
         },
-        () => new Response('unused'),
+        () => new Response('unused') as never,
       );
       try {
         const tls = await TlsSocket.connect(

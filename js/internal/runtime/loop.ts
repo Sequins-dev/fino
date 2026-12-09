@@ -189,6 +189,11 @@ function rawBackend(): object {
   return (_raw ??= backend.create() as object);
 }
 const _reads: Map<number, (avail: number) => void> = new Map();
+// Rejecters for the pending one-shot watches above, so withdrawing a watch
+// settles its waiter instead of stranding it.
+const _readRejects: Map<number, (reason: unknown) => void> = new Map();
+const _writeRejects: Map<number, (reason: unknown) => void> = new Map();
+const _procRejects: Map<number, (reason: unknown) => void> = new Map();
 // Read tokens whose pending watches do not count toward `alive()`. Keyed by
 // descriptor rather than by watch, so each re-armed read inherits it; the
 // descriptor owner clears it before closing so a reused number starts fresh.
@@ -355,6 +360,7 @@ function _dispatch(ev: LoopEvent): void {
     traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
     if (resolve) {
       _reads.delete(token);
+      _readRejects.delete(token);
       // EV_ONESHOT: kernel already removed the filter after delivery.
       // Pass ev.data (bytes available on kqueue; 0 on io_uring) to the resolver.
       resolve(ev.data ?? 0);
@@ -372,6 +378,7 @@ function _dispatch(ev: LoopEvent): void {
     traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
     if (resolve) {
       _writes.delete(token);
+      _writeRejects.delete(token);
       // EV_ONESHOT: kernel already removed the filter after delivery.
       resolve();
     }
@@ -388,6 +395,7 @@ function _dispatch(ev: LoopEvent): void {
     traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
     if (resolve) {
       _procs.delete(token);
+      _procRejects.delete(token);
       resolve();
     }
   } else if (EVFILT_COMPLETION !== null && ev.filter === EVFILT_COMPLETION) {
@@ -712,6 +720,49 @@ export function _untrackAtomicsWaiter(): void {
 // Public I/O API
 // ---------------------------------------------------------------------------
 /**
+ * The rejection of a `readable()`, `writable()` or `proc()` watch withdrawn by
+ * `removeRead()`, `removeWrite()` or `removeProc()` before it fired.
+ *
+ * Its `name` is `'AbortError'`. A waiter that sees it should treat its
+ * descriptor as gone, not retry it.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * try {
+ *   await loop.readable(fd);
+ * } catch (error) {
+ *   if (error instanceof loop.ReadinessWithdrawnError) return null; // closed
+ *   throw error;
+ * }
+ * ```
+ */
+export class ReadinessWithdrawnError extends Error {
+  override name = 'AbortError';
+  constructor() {
+    super('readiness watch withdrawn');
+  }
+}
+function withdraw(rejects: Map<number, (reason: unknown) => void>, token: number): void {
+  const reject = rejects.get(token);
+  if (reject === undefined) return;
+  rejects.delete(token);
+  reject(new ReadinessWithdrawnError());
+}
+/**
+ * Swallow a `ReadinessWithdrawnError`, rethrowing anything else: the rejection
+ * handler for a watch its own caller may withdraw.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * void loop.readable(fd).then(onReady).catch(loop.ignoreWithdrawn);
+ * ```
+ */
+export function ignoreWithdrawn(error: unknown): void {
+  if (!(error instanceof ReadinessWithdrawnError)) throw error;
+}
+/**
  * Resolve the next time `fd` becomes readable, with the number of bytes
  * estimated to be available.
  *
@@ -733,9 +784,10 @@ export function _untrackAtomicsWaiter(): void {
  * ```
  */
 export function readable(fd: number, forToken?: number): Promise<number> {
-  return new Promise(function onReadable(resolve) {
+  return new Promise(function onReadable(resolve, reject) {
     const token = forToken ?? taskToken(fd);
     _reads.set(token, resolve);
+    _readRejects.set(token, reject);
     if (_processReadiness) {
       registerProcessReadiness(fd, EVFILT_READ, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
     } else {
@@ -762,9 +814,10 @@ export function readable(fd: number, forToken?: number): Promise<number> {
  * ```
  */
 export function writable(fd: number, forToken?: number): Promise<void> {
-  return new Promise(function onWritable(resolve) {
+  return new Promise(function onWritable(resolve, reject) {
     const token = forToken ?? taskToken(fd);
     _writes.set(token, resolve);
+    _writeRejects.set(token, reject);
     if (_processReadiness) {
       registerProcessReadiness(fd, EVFILT_WRITE, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
     } else {
@@ -782,7 +835,9 @@ export function writable(fd: number, forToken?: number): Promise<void> {
  * `cancel()` is for a caller that stops waiting for another reason (a timer
  * won a race): it withdraws the watch and detaches the abort listener, so a
  * later abort of a long-lived signal cannot withdraw a watch the descriptor's
- * next wait registered. A cancelled watch stays unsettled.
+ * next wait registered. A cancelled watch stays unsettled. A watch withdrawn
+ * by anyone else (the descriptor's owner closing it) rejects with
+ * `ReadinessWithdrawnError`.
  */
 function readinessOrAbort<T>(
   watch: () => Promise<T>,
@@ -802,12 +857,21 @@ function readinessOrAbort<T>(
   let rejectWatch!: (reason: unknown) => void;
   const promise = new Promise<T>((resolve, reject) => {
     rejectWatch = reject;
-    watch().then((value) => {
-      if (!pending) return;
-      pending = false;
-      signal?.removeEventListener('abort', onAbort);
-      resolve(value);
-    });
+    watch().then(
+      (value) => {
+        if (!pending) return;
+        pending = false;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        // Withdrawn by this wait's own abort or cancel: already settled.
+        if (!pending) return;
+        pending = false;
+        signal?.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
   });
   signal?.addEventListener('abort', onAbort, { once: true });
   return Object.assign(promise, {
@@ -955,9 +1019,10 @@ export function timeout(ms: number): CancelablePromise {
 export function proc(pid: number, forToken?: number): Promise<void> {
   if (_addProc === undefined) throw new Error('proc() is not supported on this platform');
   const token = forToken ?? taskToken(pid);
-  return new Promise(function onProc(resolve) {
+  return new Promise(function onProc(resolve, reject) {
     // Register before calling addProc so the event can never be missed.
     _procs.set(token, resolve);
+    _procRejects.set(token, reject);
     if (_processReadiness) {
       registerProcessReadiness(pid, EVFILT_PROC!, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
       return;
@@ -967,15 +1032,20 @@ export function proc(pid: number, forToken?: number): Promise<void> {
       // Process already exited — kevent rejected the filter.
       // Resolve immediately so the caller can reap the zombie with waitpid.
       _procs.delete(token);
+      _procRejects.delete(token);
       resolve();
     }
   });
 }
-/** Cancel a pending process-exit watch without settling its promise. */
+/**
+ * Cancel a pending process-exit watch. Its promise rejects with a
+ * `ReadinessWithdrawnError`, like a withdrawn `readable()` watch.
+ */
 export function removeProc(pid: number, forToken?: number): void {
   const token = forToken ?? taskToken(pid);
   if (!_procs.has(token)) return;
   _procs.delete(token);
+  withdraw(_procRejects, token);
   if (_processReadiness) {
     registerProcessReadiness(pid, EVFILT_PROC!, EV_DELETE, 0, 0, token);
   } else if (_removeProc && !hasTaskForLocalId(_procs.keys(), pid)) {
@@ -1100,9 +1170,14 @@ export function refReads(fd: number): void {
  * Abandon a pending `readable()` watch for `fd`.
  *
  * Drops the registered resolver and unregisters the read filter from the
- * backend. The pending promise is neither resolved nor rejected — it is simply
- * left unsettled — so this is for teardown paths (closing an fd, cancelling a
- * read) rather than normal completion. Safe to call when no watch is pending.
+ * backend. The pending promise rejects with a `ReadinessWithdrawnError`, so a
+ * reader parked on a descriptor that is being closed wakes and can finish
+ * (typically by reporting end of stream) instead of hanging; it never
+ * resolves, so no caller mistakes the withdrawal for readiness and touches a
+ * descriptor number the kernel may have reused. This is for teardown paths
+ * (closing an fd, cancelling a read) rather than normal completion; a caller
+ * that withdraws its own watch handles that rejection. Safe to call when no
+ * watch is pending.
  *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
@@ -1113,6 +1188,7 @@ export function refReads(fd: number): void {
 export function removeRead(fd: number, forToken?: number): void {
   const token = forToken ?? taskToken(fd);
   _reads.delete(token);
+  withdraw(_readRejects, token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_READ, EV_DELETE, 0, 0, token);
   } else if (
@@ -1129,8 +1205,8 @@ export function removeRead(fd: number, forToken?: number): void {
  * Abandon a pending `writable()` watch for `fd`.
  *
  * Mirror of `removeRead()` for the write side: drops the resolver, unregisters
- * the write filter, and leaves the pending promise unsettled. Safe to call
- * when no watch is pending.
+ * the write filter, and rejects the pending promise with a
+ * `ReadinessWithdrawnError`. Safe to call when no watch is pending.
  *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
@@ -1141,6 +1217,7 @@ export function removeRead(fd: number, forToken?: number): void {
 export function removeWrite(fd: number, forToken?: number): void {
   const token = forToken ?? taskToken(fd);
   _writes.delete(token);
+  withdraw(_writeRejects, token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_WRITE, EV_DELETE, 0, 0, token);
   } else if (!hasTaskForLocalId(_writes.keys(), fd)) {

@@ -1957,13 +1957,25 @@ export class FdReader extends BufferedBytesReader {
         onAbort();
         return;
       }
-      void loop.readable(this.#fd).then((available) => {
-        if (settled) return;
-        settled = true;
-        this.#cancelPendingRead = null;
-        cleanup();
-        resolve(available);
-      });
+      void loop.readable(this.#fd).then(
+        (available) => {
+          if (settled) return;
+          settled = true;
+          this.#cancelPendingRead = null;
+          cleanup();
+          resolve(available);
+        },
+        (error: unknown) => {
+          // This reader's own close or abort withdrew it (already settled), or
+          // the descriptor's owner did: either way the descriptor is gone.
+          if (settled) return;
+          settled = true;
+          this.#cancelPendingRead = null;
+          cleanup();
+          if (error instanceof loop.ReadinessWithdrawnError) resolve(null);
+          else reject(error);
+        },
+      );
     });
   }
   /**

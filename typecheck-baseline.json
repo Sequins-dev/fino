@@ -337,7 +337,7 @@
   "tests/net/serve.test.ts": 35,
   "tests/net/socket-class.test.ts": 4,
   "tests/net/socket.test.ts": 12,
-  "tests/net/tls.test.ts": 14,
+  "tests/net/tls.test.ts": 13,
   "tests/net/websocket.test.ts": 18,
   "tests/net/webtransport.test.ts": 7,
   "tests/opentelemetry-http.integration.test.ts": 2,
