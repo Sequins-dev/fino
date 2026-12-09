@@ -238,6 +238,8 @@ type MemoryRecord = {
 
 class StoreCommitConflict extends Error {}
 const STORE_BUSY_TIMEOUT_MS = 5000;
+/** Expired rows a database store deletes per committed write. */
+const STORE_SWEEP_PER_WRITE = 8;
 
 const defaultClock: StoreClock = { now: () => Date.now() };
 
@@ -571,6 +573,8 @@ class DatabaseStoreImpl implements DatabaseStore {
       expires_at ${dialect.real},
       PRIMARY KEY(namespace, key)
     )`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS fino_store_entries_expiry
+      ON fino_store_entries(namespace, expires_at) WHERE expires_at IS NOT NULL`);
     return new DatabaseStoreImpl(
       {
         db,
@@ -745,6 +749,13 @@ class DatabaseStoreImpl implements DatabaseStore {
            version = excluded.version,
            expires_at = excluded.expires_at`,
       );
+      // Keyed rather than rowid-based so the statement runs on both engines.
+      const sweep = db.prepare(
+        `DELETE FROM fino_store_entries WHERE namespace = ? AND key IN (
+           SELECT key FROM fino_store_entries
+           WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?
+           LIMIT ${STORE_SWEEP_PER_WRITE})`,
+      );
       const claimedMissing = new Set<string>();
       try {
         const placeholder = new Uint8Array([0]);
@@ -775,7 +786,11 @@ class DatabaseStoreImpl implements DatabaseStore {
         for (const key of claimedMissing) {
           if (!mutated.has(key)) await remove.run(this.#namespace, key);
         }
+        // Reclaim a few expired rows per write so keys that are never read
+        // again (idle rate-limit keys) do not accumulate.
+        if (writes.length > 0) await sweep.run(this.#namespace, this.#namespace, clock.now());
       } finally {
+        sweep.finalize();
         expired.finalize();
         claimMissing.finalize();
         claimVersion.finalize();
