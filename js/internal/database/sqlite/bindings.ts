@@ -187,10 +187,22 @@ const _lib: ReturnType<typeof dlopen> | null = _opened?.value ?? null;
 const _libPath: string | null = _opened?.candidate ?? null;
 /**
  * Bind one symbol from the loaded library, or `null` when this libsqlite3
- * lacks it. Kept out of `_SYMBOLS`, where one missing symbol would fail the
- * whole load and make SQLite look absent.
+ * lacks it (or no library loaded). Kept out of `_SYMBOLS`, where one missing
+ * symbol would fail the whole load and make SQLite look absent.
+ *
+ * ```typescript no_run
+ * import { openOptionalSymbol } from 'internal:database/sqlite/bindings';
+ * const txnState = openOptionalSymbol('sqlite3_txn_state', ['pointer', 'pointer'], 'i32');
+ * console.log(txnState !== null);
+ * ```
+ *
+ * @internal
  */
-function openOptionalSymbol<T>(name: string, parameters: string[], result: string): T | null {
+export function openOptionalSymbol<T>(
+  name: string,
+  parameters: string[],
+  result: string,
+): T | null {
   if (_lib === null) return null;
   try {
     const lib = dlopen(_libPath, { [name]: { parameters, result } } as never) as unknown as {

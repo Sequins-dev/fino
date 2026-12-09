@@ -190,7 +190,10 @@ export interface DatabaseOptions {
    *
    * A waiting `exec()` script stays this connection's current operation:
    * `close()`, iterator steps and every other call on the connection queue
-   * behind it for up to this long, and the wait cannot be cancelled.
+   * behind it, and the wait cannot be cancelled. The limit applies to each
+   * busy statement, not the script: the wait restarts whenever the script
+   * gets past one, so a script that meets several busy statements can hold
+   * the connection for a multiple of this time.
    *
    * ```ts no_run
    * import { Database } from 'fino:database/sqlite';
