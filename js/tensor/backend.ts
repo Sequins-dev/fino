@@ -106,6 +106,7 @@ export type {
   IndexPer,
   NormKind,
   Operand,
+  QuantKernels,
   ReduceOp,
   Stream,
   TensorDesc,

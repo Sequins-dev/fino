@@ -12,10 +12,12 @@ import { GpuBackend, gpuProvider } from 'internal:gpu/backend';
 import { createFakeDriver } from 'internal:gpu/fake';
 import { openMetalDriver } from 'internal:gpu/metal';
 import type { DeviceBackend, Stream, TensorDesc } from 'internal:tensor/backend';
-import { formatReport, runConformance } from 'internal:tensor/conformance';
+import { formatReport, runConformance, type ConformanceReport } from 'internal:tensor/conformance';
+import { backendFor } from 'internal:tensor/create';
 import type { DType } from 'internal:tensor/dtype';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry } from 'internal:tensor/registry';
+import { unexplainedSkips } from './conformance.ts';
 
 const metal = openMetalDriver();
 await metal?.dispose();
@@ -90,13 +92,33 @@ function gate() {
 }
 
 describe('GPU backend conformance', () => {
+  it('accepts a skip only for a type the backend does not declare', (t) => {
+    const backend = {
+      caps: { dtypes: ['f32', 'i32'] },
+      quant: { types: ['Q8_0'] },
+    } as unknown as DeviceBackend;
+    const skip = (name: string, detail: string) => ({ name, status: 'skipped' as const, detail });
+    const report = {
+      results: [
+        { name: 'ran', status: 'passed' },
+        skip('f64', 'device x does not support f64; it supports f32, i32'),
+        skip('q4', 'device x does not support Q4_K weights; it supports Q8_0'),
+        skip('f32', 'device x does not support f32; it supports i32'),
+        skip('q8', 'device x does not support Q8_0 weights; it supports no quantized types'),
+        skip('other', 'something else went wrong'),
+      ],
+    } as unknown as ConformanceReport;
+    t.deepEqual(
+      unexplainedSkips(report, backend).map((r) => r.name),
+      ['f32', 'q8', 'other'],
+    );
+  });
+
   for (const type of metal ? ['gpufake', 'gpumetal'] : ['gpufake']) {
     it(`passes the tensor suite on ${type}`, async (t) => {
       const report = await runConformance(type);
       t.equal(report.failed, 0, formatReport(report));
-      for (const result of report.results.filter((r) => r.status === 'skipped')) {
-        t.match(String(result.detail), /does not support (i64|f64)/, result.name);
-      }
+      t.deepEqual(unexplainedSkips(report, backendFor(type)), [], 'skips only what it lacks');
     });
   }
 });

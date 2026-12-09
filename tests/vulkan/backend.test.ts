@@ -13,10 +13,11 @@ import { GpuBackend, gpuProvider } from 'internal:gpu/backend';
 import type { GpuDriver, GpuPipelineLayout, GpuProgram } from 'internal:gpu/driver';
 import { openVulkanDriver, tryOpenVulkanDriver } from 'internal:gpu/vulkan';
 import { formatReport, runConformance } from 'internal:tensor/conformance';
+import { backendFor } from 'internal:tensor/create';
 import { binary } from 'internal:tensor/dispatch';
 import { defaultRegistry } from 'internal:tensor/registry';
 import { fromValues, realize } from 'internal:tensor/tensor';
-import { driverConformance } from '../gpu/conformance.ts';
+import { driverConformance, unexplainedSkips } from '../gpu/conformance.ts';
 import { env, findValidator, run, withFile } from '../kernel/tools.ts';
 
 const probe = tryOpenVulkanDriver();
@@ -62,9 +63,11 @@ if (probe.driver) {
     it('passes the tensor suite', async (t) => {
       const report = await runConformance('gpuvulkan');
       t.equal(report.failed, 0, formatReport(report));
-      for (const result of report.results.filter((r) => r.status === 'skipped')) {
-        t.match(String(result.detail), /does not support (i64|f64)/, result.name);
-      }
+      t.deepEqual(
+        unexplainedSkips(report, backendFor('gpuvulkan')),
+        [],
+        'skips only what it lacks',
+      );
     });
 
     it('keeps a multiply and an add as two roundings', async (t) => {

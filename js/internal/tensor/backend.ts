@@ -132,6 +132,41 @@ export interface FusedProgram {
 }
 
 /**
+ * What a backend that computes on ggml block-quantized weights provides.
+ *
+ * A quantized matrix is a `u8` tensor of shape `[rows, rowBytes]` holding
+ * ggml blocks exactly as a GGUF file stores them; `type` names the ggml type
+ * (such as `'Q4_K'`) and `k` the values per row. Each kernel must agree
+ * with dequantizing the blocks as ggml does and then computing in `f32` or
+ * wider, within the `matmul` tolerance. Kernels are only ever called for a
+ * type listed in `types`.
+ */
+export interface QuantKernels {
+  /** The ggml type names these kernels decode. */
+  readonly types: readonly string[];
+  /** `out[..., n] = x[..., k] · dequantize(w)ᵀ`, with `x` and `out` in `f32`. */
+  matmul(
+    x: TensorDesc,
+    w: TensorDesc,
+    out: TensorDesc,
+    type: string,
+    k: number,
+    stream: Stream,
+  ): void;
+  /** `out[..., k] = dequantize(w)[ids[...]]`: whole rows, as an embedding lookup. */
+  rows(
+    w: TensorDesc,
+    ids: TensorDesc,
+    out: TensorDesc,
+    type: string,
+    k: number,
+    stream: Stream,
+  ): void;
+  /** `out[n, k] = dequantize(w)` in `f32`. */
+  dequantize(w: TensorDesc, out: TensorDesc, type: string, k: number, stream: Stream): void;
+}
+
+/**
  * What a backend that can fuse elementwise operations provides. Running a
  * program it accepts must store exactly what running its steps one at a
  * time would, every intermediate rounded to its dtype; fusion only saves
@@ -156,6 +191,8 @@ export interface DeviceBackend {
   readonly caps: BackendCaps;
   /** Present where the backend runs chains of elementwise operations as one. */
   readonly fusion?: ElementwiseFusion;
+  /** Present where the backend computes on ggml block-quantized weights. */
+  readonly quant?: QuantKernels;
 
   /** Allocate `bytes` of device memory, usable by work ordered after this on `stream`. */
   alloc(bytes: number, stream: Stream): DeviceBuffer;

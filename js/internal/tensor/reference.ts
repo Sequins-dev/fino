@@ -68,9 +68,11 @@ import {
   type DeviceBuffer,
   type DeviceEvent,
   type Operand,
+  type QuantKernels,
   type Stream,
   type TensorDesc,
 } from 'internal:tensor/backend';
+import { referenceQuantKernels } from 'internal:tensor/quant-reference';
 
 /** Host memory standing in for a device allocation. */
 class ReferenceBuffer implements DeviceBuffer {
@@ -139,6 +141,11 @@ export class ReferenceBackend implements DeviceBackend {
   #streams = 1;
   #events = 0;
   #buffers = new Set<ReferenceBuffer>();
+  /** ggml block-quantized kernels: the oracle every accelerated one is checked against. */
+  readonly quant: QuantKernels = referenceQuantKernels({
+    gather: (desc) => this.#gather(desc, desc.shape, numel(desc.shape)),
+    scatter: (desc, values) => this.#scatter(desc, values as unknown as readonly Element[]),
+  });
 
   /**
    * A reference device numbered `index`. `type` names it differently for a
