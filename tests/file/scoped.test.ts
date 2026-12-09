@@ -1,8 +1,14 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { MemoryFileSystem } from 'fino:file/memory';
-import { FileSystemScopeError, ScopedFileSystem, scopedFileSystem } from 'fino:file/scoped';
+import {
+  FileSystemScopeError,
+  ScopedFileSystem,
+  scopedFileSystem,
+  type ScopedRootOptions,
+} from 'fino:file/scoped';
 import { pid } from 'fino:process';
+import type { DirEntry, FileEntry } from 'internal:file/entry';
 
 const disk = new DiskFileSystem();
 const encoder = new TextEncoder();
@@ -191,4 +197,140 @@ describe('fino:file/scoped', () => {
     t.equal(decoder.decode(await fs.readFile('a.txt')), 'a');
     await denied(t, () => fs.readFile('/b.txt'), 'outside on a memory base');
   });
+
+  it('binds dir(), entry(), and listed entries to the scope', async (t) => {
+    await using dirs = await scratch();
+    const fs = scopedFileSystem(dirs.root);
+    const root = await fs.dir(dirs.root);
+    const names = (await root.entries()).map((entry) => entry.name).sort();
+    t.deepEqual(names, [
+      'alias.txt',
+      'dangling.txt',
+      'escape-dir',
+      'escape.txt',
+      'inside.txt',
+      'sub',
+    ]);
+    await denied(t, () => root.child('..'), 'child(..) of the root');
+    await denied(t, () => root.mkdir('made'), 'mkdir through a read-only DirEntry');
+    await denied(t, () => root.remove('inside.txt'), 'remove through a read-only DirEntry');
+    const sub = (await root.entries()).find((entry) => entry.name === 'sub') as DirEntry;
+    await denied(
+      t,
+      () => sub.child('../../outside/secret.txt'),
+      'child escaping from a listed dir',
+    );
+    const file = (await fs.entry(`${dirs.root}/inside.txt`)) as FileEntry;
+    await denied(t, () => file.open('w'), 'open for write through a read-only entry');
+    t.equal(decoder.decode(await disk.readFile(`${dirs.root}/inside.txt`)), 'inside');
+    t.equal(await disk.lstat(`${dirs.root}/made`).catch(() => null), null);
+  });
+
+  it('refuses a directory swapped for an escaping link between check and use', async (t) => {
+    await using dirs = await scratch();
+    const swapped = new SwappingDisk(`${dirs.root}/sub`, async () => {
+      await disk.rename(`${dirs.root}/sub`, `${dirs.root}/sub-old`);
+      await disk.symlink(dirs.outside, `${dirs.root}/sub`);
+    });
+    const fs = scopedFileSystem(dirs.root, {
+      access: 'read-write',
+      base: swapped as unknown as ScopedRootOptions['base'],
+    });
+    await denied(
+      t,
+      () => fs.writeFile(`${dirs.root}/sub/pwn.txt`, encoder.encode('x')),
+      'write through a swapped directory',
+    );
+    t.equal(swapped.swaps, 1, 'the swap happened after the check');
+    t.equal(await disk.lstat(`${dirs.outside}/pwn.txt`).catch(() => null), null);
+  });
+
+  it('refuses a file swapped for an escaping link between check and use', async (t) => {
+    await using dirs = await scratch();
+    const target = `${dirs.root}/inside.txt`;
+    const swapped = new SwappingDisk(target, async () => {
+      await disk.unlink(target);
+      await disk.symlink(`${dirs.outside}/secret.txt`, target);
+    });
+    const fs = scopedFileSystem(dirs.root, {
+      access: 'read-write',
+      base: swapped as unknown as ScopedRootOptions['base'],
+    });
+    await denied(
+      t,
+      () => fs.writeFile(target, encoder.encode('pwned')),
+      'write through a swapped file',
+    );
+    t.equal(swapped.swaps, 1, 'the swap happened after the check');
+    t.equal(decoder.decode(await disk.readFile(`${dirs.outside}/secret.txt`)), 'secret');
+  });
+
+  it('rejects paths containing NUL bytes', async (t) => {
+    await using dirs = await scratch();
+    const fs = scopedFileSystem(dirs.root, { access: 'read-write' });
+    await denied(t, () => fs.readFile(`${dirs.root}/inside.txt\0.png`), 'NUL in a read');
+    await denied(t, () => fs.writeFile(`${dirs.root}/x\0`, encoder.encode('x')), 'NUL in a write');
+  });
+
+  it('globs only beneath the read roots', async (t) => {
+    await using dirs = await scratch();
+    const fs = scopedFileSystem(dirs.root);
+    const found: string[] = [];
+    for await (const entry of fs.glob('**', { onlyFiles: true })) found.push(entry.path.toString());
+    t.ok(
+      found.includes('inside.txt') || found.some((p) => p.endsWith('/inside.txt')),
+      found.join(),
+    );
+    t.equal(
+      found.some((p) => p.includes('secret')),
+      false,
+      'no files reached through escape-dir',
+    );
+    const outside: string[] = [];
+    for await (const entry of fs.glob('../outside/*')) outside.push(entry.path.toString());
+    t.deepEqual(outside, []);
+  });
+
+  it('lists, renames, links, and removes through descriptors on disk', async (t) => {
+    await using dirs = await scratch();
+    const fs = scopedFileSystem(dirs.root, { access: 'read-write' });
+    await fs.mkdir(`${dirs.root}/made`);
+    await fs.writeFile(`${dirs.root}/made/a.txt`, encoder.encode('a'));
+    await fs.rename(`${dirs.root}/made/a.txt`, `${dirs.root}/sub/b.txt`);
+    t.deepEqual(
+      (await fs.readdir(`${dirs.root}/sub`)).map((e) => e.name),
+      ['b.txt'],
+    );
+    await fs.symlink('b.txt', `${dirs.root}/sub/link`);
+    t.equal(await fs.readlink(`${dirs.root}/sub/link`), 'b.txt');
+    t.equal((await fs.lstat(`${dirs.root}/sub/link`)).isSymlink(), true);
+    t.equal(decoder.decode(await fs.readFile(`${dirs.root}/sub/link`)), 'a');
+    await fs.unlink(`${dirs.root}/sub/link`);
+    await fs.unlink(`${dirs.root}/sub/b.txt`);
+    await fs.rmdir(`${dirs.root}/made`);
+    t.deepEqual(await fs.readdir(`${dirs.root}/sub`), []);
+  });
 });
+
+/**
+ * A disk whose `realpath` of one path runs `swap` right after answering,
+ * reproducing a co-resident process winning the check-then-use race.
+ */
+class SwappingDisk extends DiskFileSystem {
+  swaps = 0;
+  #path: string;
+  #swap: () => Promise<void>;
+  constructor(path: string, swap: () => Promise<void>) {
+    super();
+    this.#path = path;
+    this.#swap = swap;
+  }
+  override async realpath(path: string): Promise<string> {
+    const result = await super.realpath(path);
+    if (String(path) === this.#path && this.swaps === 0) {
+      this.swaps++;
+      await this.#swap();
+    }
+    return result;
+  }
+}

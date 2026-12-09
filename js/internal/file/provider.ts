@@ -48,6 +48,15 @@ import type { Path } from '../../file/path.ts';
  *
  * @internal
  */
+/**
+ * Brand set on the host-disk provider, so wrappers such as
+ * `ScopedFileSystem` can tell the real disk (where descriptor-relative
+ * syscalls apply) from a virtual or simulated provider with the same class
+ * name.
+ *
+ * @internal
+ */
+export const HOST_DISK = Symbol.for('fino.file.hostDisk');
 export interface ByteWriter {
   /**
    * Buffer a string or byte chunk for writing.

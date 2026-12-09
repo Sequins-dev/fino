@@ -97,7 +97,7 @@ import { File } from '../internal/file/handle.ts';
 import { Entry, FileEntry, DirEntry } from '../internal/file/entry.ts';
 import { Glob, glob as globWalk, type GlobOptions } from '../internal/file/glob.ts';
 import type { Path } from './path.ts';
-import { FileSystem } from '../internal/file/provider.ts';
+import { FileSystem, HOST_DISK } from '../internal/file/provider.ts';
 /**
  * Access flag that checks whether a path exists.
  *
@@ -205,6 +205,8 @@ export {
  * ```
  */
 export class DiskFileSystem extends FileSystem {
+  /** @internal */
+  readonly [HOST_DISK] = true;
   /**
    * Stat a path, following symlinks.
    *

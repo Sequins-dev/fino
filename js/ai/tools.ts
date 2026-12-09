@@ -229,7 +229,8 @@ async function writablePath(ws: Workspace, path: string): Promise<string | { err
 /**
  * Build `list_files`: glob for file paths beneath `cwd`.
  *
- * Matches outside the read roots are omitted. Results are sorted, reported
+ * The walk goes through the workspace scope, so directories outside the read
+ * roots are never listed and matches outside them are omitted. Results are sorted, reported
  * relative to `cwd`, and capped at 500 entries. Read-only.
  *
  * ```ts no_run
@@ -252,7 +253,7 @@ export function listFilesTool(opts: WorkspaceToolOptions): Tool {
       const paths: string[] = [];
       let truncated = false;
       try {
-        for await (const entry of fs.glob(pattern, { cwd: ws.cwd, onlyFiles: true })) {
+        for await (const entry of ws.files.glob(pattern, { cwd: ws.cwd, onlyFiles: true })) {
           ctx.signal.throwIfAborted();
           const absolute = resolve(ws.cwd, entry.path.toString()).toString();
           if (typeof (await readablePath(ws, absolute)) !== 'string') continue;
@@ -336,15 +337,18 @@ export function readFileTool(opts: WorkspaceToolOptions): Tool {
  * Walk regular files beneath `dir` in name order, without following links or
  * entering skipped dirs. Sorting makes results independent of directory order.
  */
-async function* walkFiles(dir: string, signal: AbortSignal): AsyncGenerator<string> {
-  const entries = [];
-  for await (const entry of fs.glob('*', { cwd: dir, dot: true })) entries.push(entry);
+async function* walkFiles(
+  files: ScopedFileSystem,
+  dir: string,
+  signal: AbortSignal,
+): AsyncGenerator<string> {
+  const entries = await files.readdir(dir);
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const entry of entries) {
     signal.throwIfAborted();
     const path = join(dir, entry.name).toString();
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(path, signal);
+      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(files, path, signal);
     } else if (entry.isFile()) {
       yield path;
     }
@@ -404,7 +408,7 @@ export function searchFilesTool(opts: WorkspaceToolOptions): Tool {
       const matches: string[] = [];
       let truncated = false;
       try {
-        for await (const file of walkFiles(root, ctx.signal)) {
+        for await (const file of walkFiles(ws.files, root, ctx.signal)) {
           const shown = display(ws, file);
           if (filter && !filter.test(shown)) continue;
           let bytes: Uint8Array;

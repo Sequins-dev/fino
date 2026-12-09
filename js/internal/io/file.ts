@@ -154,4 +154,24 @@ export const lib = dlopen(LIBC, {
     parameters: ['i32', 'buffer', 'i32'],
     result: 'i32',
   },
+  fstatat: {
+    parameters: ['i32', 'buffer', 'buffer', 'i32'],
+    result: 'i32',
+  },
+  readlinkat: {
+    parameters: ['i32', 'buffer', 'buffer', 'usize'],
+    result: 'isize',
+  },
+  renameat: {
+    parameters: ['i32', 'buffer', 'i32', 'buffer'],
+    result: 'i32',
+  },
+  symlinkat: {
+    parameters: ['buffer', 'i32', 'buffer'],
+    result: 'i32',
+  },
+  fdopendir: {
+    parameters: ['i32'],
+    result: 'pointer',
+  },
 });

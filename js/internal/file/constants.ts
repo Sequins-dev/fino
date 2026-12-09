@@ -41,6 +41,10 @@ export const O_NOFOLLOW = isDarwin ? 256 : isLinuxArm ? 32768 : 131072;
 export const O_CLOEXEC = isDarwin ? 16777216 : 524288;
 /** Open without blocking, for example on a FIFO with no reader. */
 export const O_NONBLOCK = isDarwin ? 4 : 2048;
+/** `*at` flag: act on a final symbolic link instead of following it. */
+export const AT_SYMLINK_NOFOLLOW = isDarwin ? 0x20 : 0x100;
+/** `unlinkat` flag: remove a directory, like `rmdir(2)`. */
+export const AT_REMOVEDIR = isDarwin ? 0x80 : 0x200;
 
 /** POSIX file-type mask. */
 export const S_IFMT = 61440;
