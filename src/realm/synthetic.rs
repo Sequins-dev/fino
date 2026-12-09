@@ -25,6 +25,15 @@ use crate::v8util;
 // Source generation
 // ---------------------------------------------------------------------------
 
+/// Import authority for a generated or custom synthetic body: exactly the
+/// runtime module its stubs are built on, never general builtin authority.
+pub fn stub_authority(spec: &SyntheticSpec) -> crate::state::ImportAuthority {
+    match spec.mode {
+        SyntheticMode::Direct => crate::state::ImportAuthority::SyntheticDirect,
+        SyntheticMode::Rpc => crate::state::ImportAuthority::FacadeRpc,
+    }
+}
+
 /// Generate the JS source for a synthetic stub module.
 pub fn create_module_source(spec: &SyntheticSpec) -> String {
     match spec.mode {
@@ -115,8 +124,14 @@ pub fn install_synthetic_module(
     }
 
     let code = create_module_source(spec);
-    let module = crate::loader::compile_source_module(scope, &code, &spec.specifier, None)
-        .ok_or_else(|| format!("Failed to compile synthetic module: {}", spec.specifier))?;
+    let module = crate::loader::compile_module_with_authority(
+        scope,
+        &code,
+        &spec.specifier,
+        None,
+        stub_authority(spec),
+    )
+    .ok_or_else(|| format!("Failed to compile synthetic module: {}", spec.specifier))?;
 
     if let Some(id) = module.script_id() {
         state_rc

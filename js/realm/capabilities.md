@@ -60,7 +60,7 @@ The `directive` field in each rule is one of:
 - `'inherit'` — fall back to the parent's rule for this specifier. The effective behavior depends on whatever the parent allows.
 - `'block'` — reject the import with a module-not-found error.
 - `{ type: 'remap', target: string }` — resolve the import as if the child had imported `target` instead. Useful for aliasing a virtual specifier to a real module.
-- `{ type: 'source', code: string, source_map: string }` — inject an in-memory module with the given source text as the result of the import.
+- `{ type: 'source', code: string, source_map: string }` — inject an in-memory module with the given source text as the result of the import. The source has the authority of the code that wrote the rule, not of a builtin: its own imports, including re-exports and dynamic `import()`, obey this Realm's rules even when the rule gives it a `fino:*` or `internal:*` specifier.
 - A `Facade` instance — expose a parent-backed virtual module. The runtime normalizes the facade to its wire directive automatically.
 
 ## Per-importer targeting with `from`
@@ -88,7 +88,9 @@ new Realm({
 });
 ```
 
-This is enforced by the Rust-side loader before the child realm is created. There is no way for a JS-level rule to bypass it.
+This is enforced by the Rust-side loader before the child realm is created. There is no way for a JS-level rule to bypass it. A remap may target an `internal:guest/*` builtin, which exists to be substituted into a less privileged Realm; user code still cannot import that target.
+
+Import authority belongs to each compiled module, not to its specifier. Only builtins embedded in the runtime may import other builtins past a Block rule; modules synthesized from a `source` rule, a Facade body, or a `SyntheticModule` are evaluated with the import rules of the Realm whose map defined them.
 
 ## Import inheritance
 

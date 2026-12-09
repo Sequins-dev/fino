@@ -865,12 +865,11 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
         let source = "import 'internal:bootstrap';";
         let module = {
             v8::tc_scope!(tc, scope);
-            loader::compile_source_module(tc, source, "internal:scheduled-realm", None).ok_or_else(
-                || {
+            loader::compile_builtin_module(tc, source, "internal:scheduled-realm", None)
+                .ok_or_else(|| {
                     crate::realm::child::catch_message(tc)
                         .unwrap_or_else(|| "failed to compile scheduled realm".to_string())
-                },
-            )?
+                })?
         };
         loader::register_as_builtin(scope, module, "internal:scheduled-realm");
         {

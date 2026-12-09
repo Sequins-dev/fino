@@ -167,7 +167,7 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
         let bootstrap_module = {
             v8::tc_scope!(tc, scope);
             loader::register_embedded_source_map(tc, "internal/bootstrap.mjs", bootstrap_map_url);
-            match loader::compile_source_module(
+            match loader::compile_builtin_module(
                 tc,
                 bootstrap_src,
                 "internal/bootstrap.mjs",

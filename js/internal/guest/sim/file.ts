@@ -1,5 +1,5 @@
 /**
- * internal:sim/file — child-side `fino:file` implementation for FakeFs.
+ * internal:guest/sim/file — child-side `fino:file` implementation for FakeFs.
  *
  * This module preserves the public filesystem classes and constants while
  * forwarding stateful operations to the parent-owned simulation filesystem
@@ -108,7 +108,7 @@ const rethrow = (error: unknown, path: string): never => {
   const wrapped = new Error(message.includes(path) ? message : `${message}: ${path}`) as Error & {
     code?: string;
   };
-  if (match) wrapped.code = match[1];
+  if (match?.[1]) wrapped.code = match[1];
   throw wrapped;
 };
 const statOf = (info: FileInfo): Stat => {

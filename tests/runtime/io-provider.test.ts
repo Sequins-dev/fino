@@ -86,16 +86,20 @@ describe('internal:io families', () => {
         }
       }
     `;
-    using realm = new Realm({
-      entry: 'internal:io-probe',
+    // Realm-authored source carries its author's import authority, never a
+    // builtin's, so the replacement and probe take file identities that this
+    // test runner lets reach internal:* modules.
+    const replacement = new URL('./io-stream-replacement.ts', import.meta.url).pathname;
+    using realm = Realm.fromSource(entry, {
+      specifier: new URL('./io-probe.ts', import.meta.url).pathname,
       overrides: ImportMap.inherit([
         {
           pattern: 'internal:io/stream',
-          directive: { type: 'source', code: stream, source_map: '' },
+          directive: { type: 'remap', target: replacement },
         },
         {
-          pattern: 'internal:io-probe',
-          directive: { type: 'source', code: entry, source_map: '' },
+          pattern: replacement,
+          directive: { type: 'source', code: stream, source_map: '' },
         },
       ]),
     });

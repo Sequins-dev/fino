@@ -940,6 +940,39 @@
       "internal:gpu/vulkan": [
         "./js/internal/gpu/vulkan.ts"
       ],
+      "internal:guest/io/cwd": [
+        "./js/internal/guest/io/cwd.ts"
+      ],
+      "internal:guest/io/file": [
+        "./js/internal/guest/io/file.ts"
+      ],
+      "internal:guest/io/process": [
+        "./js/internal/guest/io/process.ts"
+      ],
+      "internal:guest/io/pty": [
+        "./js/internal/guest/io/pty.ts"
+      ],
+      "internal:guest/io/security": [
+        "./js/internal/guest/io/security.ts"
+      ],
+      "internal:guest/io/socket": [
+        "./js/internal/guest/io/socket.ts"
+      ],
+      "internal:guest/io/spawn": [
+        "./js/internal/guest/io/spawn.ts"
+      ],
+      "internal:guest/io/stream": [
+        "./js/internal/guest/io/stream.ts"
+      ],
+      "internal:guest/io/terminal": [
+        "./js/internal/guest/io/terminal.ts"
+      ],
+      "internal:guest/io/watch": [
+        "./js/internal/guest/io/watch.ts"
+      ],
+      "internal:guest/sim/file": [
+        "./js/internal/guest/sim/file.ts"
+      ],
       "internal:io/clock": [
         "./js/internal/io/clock.ts"
       ],
@@ -1455,9 +1488,6 @@
       ],
       "internal:sim/faults": [
         "./js/internal/sim/faults.ts"
-      ],
-      "internal:sim/file": [
-        "./js/internal/sim/file.ts"
       ],
       "internal:sim/guest": [
         "./js/internal/sim/guest.ts"

@@ -197,6 +197,58 @@ pub enum SyntheticMode {
     Rpc,
 }
 
+/// Import authority of one compiled module.
+///
+/// Authority belongs to the module record, never to its specifier: a module
+/// synthesized from a `Source` rule, a Facade, or `SyntheticModule` may carry
+/// any name (including `fino:*` or `internal:*`) and still evaluates its
+/// imports under the Realm's rules. Only embedded runtime sources are
+/// `Builtin`; generated stubs receive exactly the one runtime module they are
+/// built on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportAuthority {
+    /// Author-supplied code: every import obeys the Realm's rules.
+    User,
+    /// Embedded runtime source: may import other builtins past Block rules.
+    Builtin,
+    /// Generated or custom Facade body: may also import `internal:parent-rpc`.
+    FacadeRpc,
+    /// Same-realm `SyntheticModule` stub: may also import `internal:synthetic-direct`.
+    SyntheticDirect,
+}
+
+impl ImportAuthority {
+    /// Whether this authority may import `spec` regardless of a Block rule.
+    pub fn bypasses_block(self, spec: &str) -> bool {
+        match self {
+            Self::User => false,
+            Self::Builtin => true,
+            Self::FacadeRpc => spec == "internal:parent-rpc",
+            Self::SyntheticDirect => spec == "internal:synthetic-direct",
+        }
+    }
+
+    /// Stable code stored in a module's host-defined options.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::User => 0,
+            Self::Builtin => 1,
+            Self::FacadeRpc => 2,
+            Self::SyntheticDirect => 3,
+        }
+    }
+
+    /// Decode a host-defined-options code; unknown values carry no authority.
+    pub fn from_code(code: i64) -> Self {
+        match code {
+            1 => Self::Builtin,
+            2 => Self::FacadeRpc,
+            3 => Self::SyntheticDirect,
+            _ => Self::User,
+        }
+    }
+}
+
 /// Interface description for a synthetic proxy module.
 ///
 /// `mode == Rpc` is the cross-realm Facade path (original behaviour).
@@ -287,40 +339,16 @@ pub fn resolve_directive<'a>(
 
 /// Default import rules installed in the root Realm.
 ///
-/// `internal:*` is blocked from all importers; `fino:*` and `internal:*`
-/// modules are then explicitly re-allowed. This replaces the old
-/// `builtin_script_ids` allowlist entirely: any module whose specifier starts
-/// with `fino:` or `internal:` can import `internal:*`; everything else
-/// (user file-based modules, source overrides with arbitrary specifiers) cannot.
+/// `internal:*` is blocked from every importer. Embedded builtins pass that
+/// rule through their [`ImportAuthority`], which is recorded per compiled
+/// module; no rule grants authority by importer name, because Source, Facade,
+/// and synthetic modules can be given any specifier.
 pub fn default_import_rules() -> Vec<ImportRule> {
-    vec![
-        ImportRule {
-            from: None,
-            pattern: ImportPattern::Prefix("internal:".to_string()),
-            directive: ImportDirective::Block,
-        },
-        ImportRule {
-            from: Some(ImportPattern::Prefix("fino:".to_string())),
-            pattern: ImportPattern::Prefix("internal:".to_string()),
-            directive: ImportDirective::Inherit,
-        },
-        ImportRule {
-            from: Some(ImportPattern::Prefix("internal:".to_string())),
-            pattern: ImportPattern::Prefix("internal:".to_string()),
-            directive: ImportDirective::Inherit,
-        },
-        // The child-realm bootstrap script is trusted runtime code, but its
-        // dynamic imports carry the raw resource name (not a builtin
-        // specifier), so without this rule its internal:* imports would be
-        // blocked where its static ones are not. Public (fino:*) dynamic
-        // imports from the bootstrap intentionally remain subject to realm
-        // rules.
-        ImportRule {
-            from: Some(ImportPattern::Exact("internal/bootstrap.mjs".to_string())),
-            pattern: ImportPattern::Prefix("internal:".to_string()),
-            directive: ImportDirective::Inherit,
-        },
-    ]
+    vec![ImportRule {
+        from: None,
+        pattern: ImportPattern::Prefix("internal:".to_string()),
+        directive: ImportDirective::Block,
+    }]
 }
 
 /// All per-run state, stored in the V8 context slot so every Rust callback can
@@ -357,6 +385,9 @@ pub struct FinoState {
     /// from `internal:runtime/loop`) and as the `from` specifier for import-rule
     /// matching. Static BUILTINS and dynamic `Source` overrides are both stored.
     pub builtin_specifiers: HashMap<i32, String>,
+    /// Import authority by V8 script id. Absent entries are `User`; the same
+    /// value travels in each module's host-defined options for dynamic import.
+    pub module_authority: HashMap<i32, ImportAuthority>,
 
     // ---------------------------------------------------------------------------
     // Module path tracking (script_id → filesystem path for source modules)
@@ -542,6 +573,7 @@ impl FinoState {
             builtin_cache: HashMap::new(),
             fs_cache: HashMap::new(),
             builtin_specifiers: HashMap::new(),
+            module_authority: HashMap::new(),
             module_paths: HashMap::new(),
             source_maps: HashMap::new(),
             resolve_fn: None,
@@ -610,6 +642,7 @@ impl FinoState {
             builtin_cache: HashMap::new(),
             fs_cache: HashMap::new(),
             builtin_specifiers: HashMap::new(),
+            module_authority: HashMap::new(),
             module_paths: HashMap::new(),
             source_maps: HashMap::new(),
             resolve_fn: None,
@@ -875,21 +908,44 @@ mod tests {
     }
 
     #[test]
-    fn default_rules_allow_internal_for_fino_modules() {
+    fn default_rules_grant_no_authority_by_importer_name() {
         let rules = default_import_rules();
-        assert!(matches!(
-            resolve_directive(&rules, Some("fino:realm"), "internal:realm-native"),
-            Some(ImportDirective::Inherit)
-        ));
+        // Source, Facade and synthetic modules may carry builtin-looking names.
+        for from in [
+            "fino:realm",
+            "fino:realm/source/1.ts",
+            "internal:globals/global",
+            "internal/bootstrap.mjs",
+            "internal:bootstrap",
+        ] {
+            assert!(matches!(
+                resolve_directive(&rules, Some(from), "internal:io/platform"),
+                Some(ImportDirective::Block)
+            ));
+        }
     }
 
     #[test]
-    fn default_rules_allow_internal_for_internal_modules() {
-        let rules = default_import_rules();
-        assert!(matches!(
-            resolve_directive(&rules, Some("internal:globals/global"), "internal:stream"),
-            Some(ImportDirective::Inherit)
-        ));
+    fn import_authority_bypasses_only_its_grant() {
+        assert!(ImportAuthority::Builtin.bypasses_block("internal:io/platform"));
+        assert!(!ImportAuthority::User.bypasses_block("internal:parent-rpc"));
+        assert!(ImportAuthority::FacadeRpc.bypasses_block("internal:parent-rpc"));
+        assert!(!ImportAuthority::FacadeRpc.bypasses_block("internal:io/platform"));
+        assert!(!ImportAuthority::FacadeRpc.bypasses_block("fino:ffi"));
+        assert!(ImportAuthority::SyntheticDirect.bypasses_block("internal:synthetic-direct"));
+        assert!(!ImportAuthority::SyntheticDirect.bypasses_block("internal:parent-rpc"));
+        for authority in [
+            ImportAuthority::User,
+            ImportAuthority::Builtin,
+            ImportAuthority::FacadeRpc,
+            ImportAuthority::SyntheticDirect,
+        ] {
+            assert_eq!(
+                ImportAuthority::from_code(authority.code() as i64),
+                authority
+            );
+        }
+        assert_eq!(ImportAuthority::from_code(99), ImportAuthority::User);
     }
 
     #[test]
@@ -897,27 +953,5 @@ mod tests {
         let rules = default_import_rules();
         // fino:* specifiers are not explicitly covered → fall through to BUILTINS
         assert!(resolve_directive(&rules, Some("/app/main.ts"), "fino:file").is_none());
-    }
-
-    #[test]
-    fn bootstrap_dynamic_internal_import_inherits_by_default() {
-        let rules = default_import_rules();
-        assert!(matches!(
-            resolve_directive(
-                &rules,
-                Some("internal/bootstrap.mjs"),
-                "internal:opentelemetry/bootstrap"
-            ),
-            Some(&ImportDirective::Inherit)
-        ));
-        // Other non-builtin referrers stay blocked.
-        assert!(matches!(
-            resolve_directive(
-                &rules,
-                Some("/app/main.ts"),
-                "internal:opentelemetry/bootstrap"
-            ),
-            Some(&ImportDirective::Block)
-        ));
     }
 }

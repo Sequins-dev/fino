@@ -1253,7 +1253,9 @@ export class Facade {
    *   .handle('now', async () => Date.now());
    * ```
    *
-   * The source is trusted parent configuration, not guest input. Syntax and
+   * The source runs with the child Realm's import authority plus
+   * `internal:parent-rpc`; every other import obeys the child's rules, so a
+   * facade cannot hand the child a module its import map denies. Syntax and
    * module-linking errors surface when the child imports the facade.
    */
   module(source: string): this {
@@ -1274,14 +1276,19 @@ export class Facade {
    * import { Facade } from 'fino:realm';
    *
    * const files = new Facade('app:files', [])
-   *   .moduleFrom('internal:app/files-facade')
+   *   .moduleFrom('internal:guest/app/files')
    *   .handle('read', async (path) => loadFile(String(path)));
    * ```
    *
    * Calling `module()` afterwards replaces this setting, and calling
    * `moduleFrom()` replaces custom inline source.
    *
-   * @param specifier Registered source builtin containing the module implementation.
+   * Only `internal:guest/*` builtins may serve as a facade body: the body runs
+   * with builtin authority under the facade's name, so it must be a module
+   * written to be exposed to a less privileged Realm. Other specifiers fail
+   * when the child imports the facade.
+   *
+   * @param specifier Registered `internal:guest/*` builtin containing the module implementation.
    * @returns This facade for chaining.
    */
   moduleFrom(specifier: string): this {

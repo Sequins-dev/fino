@@ -193,7 +193,11 @@ fn narrowing_check(
 
     // Check 2: Remap target escalation — the target of a Remap must not itself
     // resolve to a parent-blocked specifier.
-    if let ImportDirective::Remap { target } = &child_rule.directive {
+    // Guest builtins hold no host authority and are themselves blocked from user
+    // importers, so a Realm may point its builtins at them (e.g. fail-closed I/O).
+    if let ImportDirective::Remap { target } = &child_rule.directive
+        && !target.starts_with(crate::loader::GUEST_BUILTIN_PREFIX)
+    {
         let target_dir = resolve_directive(parent_rules, None, target);
         if matches!(target_dir, Some(ImportDirective::Block)) {
             return Err(format!(

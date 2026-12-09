@@ -6,7 +6,10 @@
  * `simulate()` replaces each family with the exports below, so inheriting a
  * high-level module such as `fino:file` grants its pure logic but no host
  * effect. Each operation throws when called rather than when imported, so
- * modules still load and fail only at the effect.
+ * modules still load and fail only at the effect. Each family's replacement is
+ * the embedded builtin `internal:guest/io/<family>`, which re-exports the
+ * matching library below; a remap to a registered builtin keeps the
+ * replacement's import authority independent of any Realm-authored source.
  *
  * Observations a module needs to start receive fixed values instead of host
  * state: no arguments or environment, pid 1, working directory `/`, and no
@@ -17,19 +20,19 @@
  */
 import { os, arch } from 'internal:process';
 
-/** Families `simulate()` replaces, mapped to the exports each must provide. @internal */
-export const SIMULATED_IO_FAMILIES: Readonly<Record<string, string>> = {
-  'internal:io/file': 'fileLib as lib',
-  'internal:io/watch': 'watchLib as lib',
-  'internal:io/stream': 'streamLib as lib',
-  'internal:io/socket': 'socketLib as lib, networkInterfaces',
-  'internal:io/terminal': 'terminalLib as lib, terminalModeLib as modeLib',
-  'internal:io/pty': 'ptyLib as lib',
-  'internal:io/cwd': 'cwdLib as lib',
-  'internal:io/process': 'processInfo as info, processLib as lib, pipe2Lib',
-  'internal:io/spawn': 'spawnLib as lib, spawnChdirLib, spawnInheritLib, spawnCloseFromLib',
-  'internal:io/security': 'securityLib as lib, securityErrnoLib as errnoLib',
-};
+/** I/O families `simulate()` remaps to `internal:guest/io/<family>`. @internal */
+export const SIMULATED_IO_FAMILIES: readonly string[] = Object.freeze([
+  'file',
+  'watch',
+  'stream',
+  'socket',
+  'terminal',
+  'pty',
+  'cwd',
+  'process',
+  'spawn',
+  'security',
+]);
 
 function unavailable(operation: string): never {
   throw new Error(`fino:sim — ${operation} is unavailable in a simulation`);

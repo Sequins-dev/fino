@@ -243,7 +243,7 @@ export class FakeFs implements SimMock {
       .handle('unlink', (path) => fs.unlink(String(path)))
       .handle('rename', (from, to) => fs.rename(String(from), String(to)))
       .handle('realpath', (path) => fs.realpath(String(path)))
-      .moduleFrom('internal:sim/file');
+      .moduleFrom('internal:guest/sim/file');
   }
 }
 
@@ -356,15 +356,13 @@ function resolveEntry(entry: string): string {
 }
 
 // Builtins bypass the deny baseline, so an inherited high-level module would
-// otherwise bind host I/O directly. Replace every I/O family it could reach.
+// otherwise bind host I/O directly. Remap every I/O family it could reach to a
+// registered fail-closed builtin; Realm-authored source would carry only the
+// guest's own import authority and could not reach `internal:sim/io`.
 function simulatedIoRules(): ImportRule[] {
-  return Object.entries(SIMULATED_IO_FAMILIES).map(([pattern, names]) => ({
-    pattern,
-    directive: {
-      type: 'source',
-      code: `export { ${names} } from 'internal:sim/io';`,
-      source_map: '',
-    },
+  return SIMULATED_IO_FAMILIES.map((family) => ({
+    pattern: `internal:io/${family}`,
+    directive: { type: 'remap', target: `internal:guest/io/${family}` },
   }));
 }
 
