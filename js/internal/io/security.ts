@@ -1,7 +1,7 @@
 /**
  * internal:io/security — direct OS policy and sandbox-launcher operations.
  *
- * Simulations replace this module; see `internal:sim/io`.
+ * Simulations replace this module; see `internal:io/denied`.
  *
  * @internal
  */

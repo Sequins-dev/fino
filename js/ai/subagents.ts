@@ -191,8 +191,9 @@ export interface SubagentPoolOptions {
    * `fino:ai/realm-agent`. The factory receives `{ id, spec }` as its input
    * and the `subagent_complete` proxy in `ctx.tools`; the completion report
    * still records in the parent. Children are denied every import outside
-   * `REALM_AGENT_IMPORTS` unless `overrides` grants more, and can never
-   * regain a module the parent was denied.
+   * `REALM_AGENT_IMPORTS` unless `overrides` grants more, can never
+   * regain a module the parent was denied, and reach no host I/O unless
+   * `hostIo` is set.
    */
   realm?: SubagentRealmOptions;
   /**
@@ -213,6 +214,8 @@ export interface SubagentRealmOptions {
    * `ImportMap.inherit([])` to give children every parent module.
    */
   overrides?: ImportMap | ImportRule[];
+  /** Let children reach host I/O. See `RealmAgentOptions.hostIo`. */
+  hostIo?: boolean;
   /** Per-step deadline for each child, in milliseconds. See `RealmAgentOptions`. */
   stepTimeoutMs?: number;
   /**
@@ -525,6 +528,7 @@ export class SubagentPool {
       tools: [completeTool],
       ...(realm.overrides ? { overrides: realm.overrides } : {}),
       ...(realm.process ? { process: true } : {}),
+      ...(realm.hostIo ? { hostIo: true } : {}),
       ...(realm.stepTimeoutMs !== undefined ? { stepTimeoutMs: realm.stepTimeoutMs } : {}),
       ...(realm.cancelGraceMs !== undefined ? { cancelGraceMs: realm.cancelGraceMs } : {}),
       ...(realm.model ? { model: realm.model } : {}),

@@ -402,6 +402,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:io/stdio", "internal/io/stdio"),
     source_builtin!("internal:io/socket", "internal/io/socket"),
     source_builtin!("internal:io/terminal", "internal/io/terminal"),
+    source_builtin!("internal:io/denied", "internal/io/denied"),
     source_builtin!("internal:io/cwd", "internal/io/cwd"),
     source_builtin!("internal:io/process", "internal/io/process"),
     source_builtin!("internal:io/spawn", "internal/io/spawn"),

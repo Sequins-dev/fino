@@ -2,7 +2,7 @@
  * internal:io/stream — direct descriptor byte transfer for stream endpoints.
  *
  * Calls borrow the caller's buffer and run on its current reactor. Simulations
- * replace this module; see `internal:sim/io`.
+ * replace this module; see `internal:io/denied`.
  *
  * @internal
  */

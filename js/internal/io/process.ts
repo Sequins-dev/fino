@@ -3,7 +3,7 @@
  *
  * `info` carries the launch arguments, environment, and executable path that
  * `fino:process` exposes. Simulations replace this module with fixed virtual
- * values and fail-closed operations; see `internal:sim/io`.
+ * values and fail-closed operations; see `internal:io/denied`.
  *
  * @internal
  */

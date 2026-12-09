@@ -15,6 +15,14 @@ const entry = new URL('./fixtures/realm-agent-child.ts', import.meta.url).pathna
 const maliciousEntry = new URL('./fixtures/realm-agent-malicious.ts', import.meta.url).pathname;
 const modelEntry = new URL('./fixtures/realm-agent-model-child.ts', import.meta.url).pathname;
 const defaultEntry = new URL('./fixtures/realm-agent-default-child.ts', import.meta.url).pathname;
+const ioEntry = new URL('./fixtures/realm-agent-io-child.ts', import.meta.url).pathname;
+/** Grants the io fixture every family it imports, which must not help it. */
+const ioImports = ImportMap.deny([
+  ...REALM_AGENT_IMPORTS,
+  ...['file', 'stream', 'socket', 'terminal', 'pty', 'process', 'spawn', 'security'].map(
+    (family) => ({ pattern: `internal:io/${family}`, directive: 'inherit' as const }),
+  ),
+]);
 /** The defaults plus the internal test helpers the scripted fixture imports. */
 const fixtureImports = ImportMap.deny([
   ...REALM_AGENT_IMPORTS,
@@ -206,6 +214,48 @@ describe('RealmAgent', () => {
       t.equal(resumed.status, 'done');
       t.equal(resumed.text, 'shipped');
       t.deepEqual(executed, [{ target: 'prod' }]);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('records the result of a declined host-tool approval', async (t) => {
+    const executed: unknown[] = [];
+    const deploy = defineTool<{ target: string }>({
+      name: 'deploy',
+      description: 'Deploy, after a human approves.',
+      parameters: v.object({ target: v.string() }),
+      requiresApproval: true,
+      execute: (args) => {
+        executed.push(args);
+        return 'deployed';
+      },
+    });
+    const store = memoryStore();
+    const options = {
+      entry,
+      input: { turns: [call('deploy', { target: 'prod' }), reply('cancelled')] },
+      tools: [deploy],
+      overrides: fixtureImports,
+    };
+    const first = new RealmAgent(options);
+    const pending = await session({ store, agent: first }).start('ship it');
+    await first.close();
+    t.equal(pending.status, 'suspended');
+    const second = new RealmAgent(options);
+    try {
+      const resumed = await Session.rejectSuspended({
+        store,
+        agent: second,
+        runId: pending.runId,
+        resumeToken: pending.state.suspendedOn!.token,
+        reason: 'not today',
+      });
+      t.equal(resumed.status, 'done');
+      t.equal(resumed.text, 'cancelled');
+      t.deepEqual(executed, [], 'the declined tool never ran');
+      const [output] = await toolResults(store, resumed.state.historyRevisionId!);
+      t.match(String(output), /not today|denied|rejected/i);
     } finally {
       await second.close();
     }
@@ -447,7 +497,46 @@ describe('RealmAgent', () => {
     try {
       await t.rejects(
         () => session({ store: memoryStore(), agent: child }).start('go'),
-        /imports: model=blocked process=blocked file=blocked sandbox=blocked/,
+        /imports: model=blocked process=blocked file=blocked sandbox=blocked stdin=flag-refused,read-failed/,
+      );
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('denies every host I/O family in the child, even when import rules grant it', async (t) => {
+    const child = new RealmAgent({ entry: ioEntry, overrides: ioImports });
+    try {
+      await t.rejects(
+        () => session({ store: memoryStore(), agent: child }).start('go'),
+        new RegExp(
+          'io: file=denied stream=denied socket=denied terminal=denied pty=denied ' +
+            'process=denied spawn=denied security=denied isatty=0 env=0',
+        ),
+      );
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('gives the child host I/O only when hostIo opts in', async (t) => {
+    const child = new RealmAgent({
+      entry: ioEntry,
+      input: { observe: true },
+      overrides: ioImports,
+      hostIo: true,
+    });
+    try {
+      const error = await session({ store: memoryStore(), agent: child })
+        .start('go')
+        .then(
+          () => null,
+          (reason: unknown) => String(reason),
+        );
+      t.match(
+        String(error),
+        /io: env=[1-9]\d* pid=ran/,
+        'the host environment and process are real',
       );
     } finally {
       await child.close();
@@ -522,6 +611,7 @@ describe('RealmAgent', () => {
       ['rewrite-history', /rewrites an existing entry/],
       ['drop-entry', /is not an append to the head/],
       ['inject-user', /records a message the step cannot add/],
+      ['replay-user', /records a message the step cannot add/],
       ['rewrite-revision', /rewrites an existing revision/],
       ['unknown-parent', /does not extend the head/],
       ['unknown-head', /is not the appended head/],
@@ -540,6 +630,33 @@ describe('RealmAgent', () => {
       } finally {
         await child.close();
       }
+    }
+  });
+
+  it('rejects a recorded host-tool result the parent never ran', async (t) => {
+    const executed: unknown[] = [];
+    const lookup = defineTool<{ key: string }>({
+      name: 'lookup',
+      description: 'Parent-side lookup.',
+      parameters: v.object({ key: v.string() }),
+      execute: (args) => {
+        executed.push(args);
+        return 'value';
+      },
+    });
+    const child = new RealmAgent({
+      entry: maliciousEntry,
+      input: { mode: 'forge-host-result' },
+      tools: [lookup],
+    });
+    try {
+      await t.rejects(
+        () => session({ store: memoryStore(), agent: child }).start('go'),
+        /records a message the step cannot add/,
+      );
+      t.deepEqual(executed, [], 'the host tool never ran');
+    } finally {
+      await child.close();
     }
   });
 

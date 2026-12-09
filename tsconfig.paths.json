@@ -982,6 +982,9 @@
       "internal:io/cwd": [
         "./js/internal/io/cwd.ts"
       ],
+      "internal:io/denied": [
+        "./js/internal/io/denied.ts"
+      ],
       "internal:io/file": [
         "./js/internal/io/file.ts"
       ],
@@ -1554,9 +1557,6 @@
       ],
       "internal:sim/guest": [
         "./js/internal/sim/guest.ts"
-      ],
-      "internal:sim/io": [
-        "./js/internal/sim/io.ts"
       ],
       "internal:sim/journal": [
         "./js/internal/sim/journal.ts"

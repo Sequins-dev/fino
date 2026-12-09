@@ -16,7 +16,16 @@
  * `ImportMap.deny([...REALM_AGENT_IMPORTS, ...])`. Rules compose with the
  * parent's own map, so a child can never regain a module its parent was
  * denied. (Before this default, a child inherited every parent capability;
- * pass `ImportMap.inherit([])` explicitly to keep that behavior.) Parent
+ * pass `ImportMap.inherit([])` explicitly to keep that behavior.)
+ *
+ * Import rules alone cannot stop a builtin from reaching the host, because
+ * builtin-to-builtin imports skip `block` rules: an inherited module such as
+ * `fino:ai/tool` could reach `fino:tty` and read host stdin. So every
+ * `internal:io` family — host files, sockets, terminals, processes, and OS
+ * policy — is replaced in the child with a fail-closed implementation, as
+ * `fino:sim` does, and an inherited builtin gains no host effect whatever
+ * path it takes. A child that genuinely needs host I/O, such as a trusted
+ * coding agent, opts in with `hostIo: true`. Parent
  * functionality the child should reach without importing it directly is
  * passed as `tools`: those *host tools* execute in the parent, and the child
  * sees model-facing proxies with the same name, description, and schema.
@@ -93,11 +102,13 @@ import type {
   ModelMessage,
   StopReason,
   StreamEvent,
+  ToolResultPart,
   Usage,
 } from 'fino:ai/model';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { Context } from 'fino:context';
 import { Facade, ImportMap, Realm, type ImportRule } from 'fino:realm';
+import { deniedIoRules } from 'internal:io/denied';
 
 const HOST_SPECIFIER = 'fino:ai/realm-agent/host';
 const DEFAULT_STEP_TIMEOUT_MS = 10 * 60_000;
@@ -146,9 +157,18 @@ export interface RealmAgentOptions {
   /**
    * Import rules for the child. Defaults to `ImportMap.deny(REALM_AGENT_IMPORTS)`:
    * every import outside `REALM_AGENT_IMPORTS` is blocked. Pass
-   * `ImportMap.inherit([])` to give the child every module the parent has.
+   * `ImportMap.inherit([])` to give the child every module the parent has
+   * (with `hostIo: true` if those modules should reach the host).
    */
   overrides?: ImportMap | ImportRule[];
+  /**
+   * Let the child's modules reach host files, sockets, terminals, processes,
+   * and OS policy. Defaults to `false`: every `internal:io` family is replaced
+   * with one whose operations throw, applied after `overrides` so no import
+   * rule can restore it. Only enable this for a child you trust with the
+   * capabilities its `overrides` grant.
+   */
+  hostIo?: boolean;
   /**
    * Longest a single step may run before it is cancelled, in milliseconds.
    * Defaults to ten minutes; `Infinity` disables the deadline.
@@ -337,22 +357,79 @@ function invalidState(detail: string): Error {
   return new Error(`RealmAgent child returned invalid state: ${detail}`);
 }
 
+/** What the parent knows about a step, to judge the history the child records. */
+interface RecordPolicy {
+  /** The messages the parent sent for the step. */
+  messages: ModelMessage[];
+  /** Names of the parent's host tools. */
+  hostTools: ReadonlySet<string>;
+  /** Host-tool call ids the parent handled during the step. */
+  hostCalls: ReadonlySet<string>;
+  /** The host-tool call a human declined for this step, which never runs. */
+  declined?: string;
+}
+
 /**
- * Whether the child may record `message` as a new history entry. Assistant
- * turns and tool results are the step's own output. Any other user or system
- * message must be one the parent offered in the step's `messages`.
+ * Judges, in append order, whether the child may record each new history
+ * message:
+ * - an assistant turn is the step's own output;
+ * - a message of only tool results must answer known tool calls (from this
+ *   step's assistant turns or the messages the parent sent), and a result
+ *   for a host tool must be for a call the parent handled during the step,
+ *   or the one a human declined;
+ * - any other user or system message must be the trailing user turn the
+ *   parent supplied, at most once, so earlier history cannot be replayed.
  */
-function mayRecord(message: ModelMessage, offered: ModelMessage[]): boolean {
-  if (message?.role === 'assistant') return true;
-  if (
+class RecordChecker {
+  readonly #policy: RecordPolicy;
+  /** Known tool calls: id → tool name. */
+  readonly #calls = new Map<string, string>();
+  readonly #supplied: ModelMessage | undefined;
+  #suppliedUsed = false;
+
+  constructor(policy: RecordPolicy) {
+    this.#policy = policy;
+    for (const message of policy.messages) this.#learn(message);
+    const last = policy.messages.at(-1);
+    this.#supplied = last?.role === 'user' && !toolResultsOnly(last) ? last : undefined;
+  }
+
+  allows(message: ModelMessage): boolean {
+    if (message?.role === 'assistant') {
+      this.#learn(message);
+      return true;
+    }
+    if (toolResultsOnly(message)) {
+      return (message.content as ToolResultPart[]).every((part) => this.#answers(part));
+    }
+    if (this.#suppliedUsed || this.#supplied === undefined) return false;
+    if (!deepEqual(message, this.#supplied)) return false;
+    this.#suppliedUsed = true;
+    return true;
+  }
+
+  #answers(part: ToolResultPart): boolean {
+    const name = this.#calls.get(part.toolCallId);
+    if (name === undefined) return false;
+    if (!this.#policy.hostTools.has(name)) return true;
+    return this.#policy.hostCalls.has(part.toolCallId) || this.#policy.declined === part.toolCallId;
+  }
+
+  #learn(message: ModelMessage): void {
+    if (message?.role !== 'assistant' || !Array.isArray(message.content)) return;
+    for (const part of message.content) {
+      if (part.type === 'tool_use') this.#calls.set(part.id, part.name);
+    }
+  }
+}
+
+function toolResultsOnly(message: ModelMessage): boolean {
+  return (
     message?.role === 'user' &&
     Array.isArray(message.content) &&
     message.content.length > 0 &&
     message.content.every((part) => part.type === 'tool_result')
-  ) {
-    return true;
-  }
-  return offered.some((candidate) => deepEqual(candidate, message));
+  );
 }
 
 /**
@@ -360,15 +437,16 @@ function mayRecord(message: ModelMessage, offered: ModelMessage[]): boolean {
  *
  * The child is untrusted, so a step may only append to the head it was given:
  * new revisions form one chain from that head, each keeps its parent's
- * entries in order and adds new `turn` entries after them, and an added user
- * or system message must be one the parent offered (see `mayRecord`).
+ * entries in order and adds new `turn` entries after them, and each added
+ * message must be one the step could produce (see `RecordChecker`).
  * Ids already in the parent's graph must carry identical content.
  */
 function mergeHistory(
   base: MessageHistory | undefined,
   delta: MessageHistorySnapshot,
-  offered: ModelMessage[],
+  policy: RecordPolicy,
 ): MessageHistory {
+  const checker = new RecordChecker(policy);
   // Without a parent history the child's own empty root is the base.
   const root = delta.revisions.find((revision) => revision.parent === undefined);
   const snapshot: MessageHistorySnapshot = base
@@ -387,7 +465,7 @@ function mergeHistory(
       }
       continue;
     }
-    if (entry.kind !== 'turn' || !mayRecord(entry.message, offered)) {
+    if (entry.kind !== 'turn') {
       throw invalidState(`history entry ${entry.id} records a message the step cannot add`);
     }
     added.set(entry.id, entry);
@@ -416,6 +494,9 @@ function mergeHistory(
       throw invalidState(`history revision ${revision.id} is not an append to the head`);
     }
     for (const id of appended) {
+      if (!checker.allows(added.get(id)!.message)) {
+        throw invalidState(`history entry ${id} records a message the step cannot add`);
+      }
       entries.set(id, added.get(id)!);
       added.delete(id);
     }
@@ -564,6 +645,11 @@ export class RealmAgent implements SteppableAgent {
   }
 
   /** @internal Look up a host tool's parent-side descriptor. */
+  /** Names of the parent's host tools. */
+  get hostToolNames(): ReadonlySet<string> {
+    return new Set(this.#hostTools.keys());
+  }
+
   descriptor(name: string): HostToolDescriptor | undefined {
     return this.#descriptors.find((descriptor) => descriptor.name === name);
   }
@@ -766,7 +852,14 @@ export class RealmAgent implements SteppableAgent {
     const rules = Array.isArray(base) ? base : base.toRules();
     const realm = new Realm<Serve>({
       entry: this.#opts.entry,
-      overrides: new ImportMap([...rules, { pattern: HOST_SPECIFIER, directive: host }]),
+      overrides: new ImportMap([
+        ...rules,
+        // Last, so no caller rule can hand an inherited builtin host I/O.
+        ...(this.#opts.hostIo === true
+          ? []
+          : deniedIoRules('fino:ai/realm-agent', 'a RealmAgent child')),
+        { pattern: HOST_SPECIFIER, directive: host },
+      ]),
       ...(this.#opts.process ? { process: true } : {}),
     });
     const exited = (error: unknown) => {
@@ -801,6 +894,8 @@ export class RealmAgent implements SteppableAgent {
     const session = this.#steps.get(token);
     const signal = session?.signal;
     if (!session || !signal) throw new Error(`Host tool ${name} called outside an active step`);
+    // Handled from here on, so a result (or error) for this call may be recorded.
+    session.noteHostCall(toolCallId);
     const step = session.activeStep;
     if (hostTool.requiresApproval) {
       const approved = session.takeApproval(name, toolCallId);
@@ -857,6 +952,8 @@ class RealmAgentSession implements SteppableSession {
   #approved: ToolApprovalRequest | undefined;
   /** Parent-recorded identity of the step in flight. */
   #step: ActiveStep | undefined;
+  /** Host-tool call ids the parent handled during the step in flight. */
+  #hostCalls = new Set<string>();
   #closed = false;
 
   constructor(agent: RealmAgent, id: string) {
@@ -888,10 +985,16 @@ class RealmAgentSession implements SteppableSession {
     this.#onEvent?.(event);
   }
 
+  /** Note a host-tool call the parent handled during the step in flight. */
+  noteHostCall(toolCallId: string | undefined): void {
+    if (toolCallId) this.#hostCalls.add(toolCallId);
+  }
+
   step(state: AgentState): Promise<StepResult> {
     return this.#run(
       state,
       (wire, token) => ({ op: 'step', sessionId: this.id, token, state: wire }),
+      undefined,
       undefined,
     );
   }
@@ -913,6 +1016,7 @@ class RealmAgentSession implements SteppableSession {
         approval,
       }),
       granted ? request : undefined,
+      granted ? undefined : request.toolCallId,
     );
   }
 
@@ -945,6 +1049,7 @@ class RealmAgentSession implements SteppableSession {
     state: AgentState,
     message: (wire: WireState, token: string) => ChildOp,
     approved: ToolApprovalRequest | undefined,
+    declined: string | undefined,
   ): Promise<StepResult> {
     if (this.#closed) throw new Error('RealmAgent session is closed');
     if (this.#active) throw new Error('RealmAgent session already has an active step');
@@ -955,6 +1060,7 @@ class RealmAgentSession implements SteppableSession {
     const stepScope = new AbortController();
     this.#active = stepScope.signal;
     this.#approved = approved;
+    this.#hostCalls = new Set();
     this.#onEvent = state.onEvent;
     const history = state.history;
     const runId = runContext.get()?.runId;
@@ -991,7 +1097,12 @@ class RealmAgentSession implements SteppableSession {
       signal.throwIfAborted();
       checkProgress(state, result.state);
       const nextHistory = result.state.history
-        ? mergeHistory(history, result.state.history, state.messages)
+        ? mergeHistory(history, result.state.history, {
+            messages: state.messages,
+            hostTools: this.#agent.hostToolNames,
+            hostCalls: this.#hostCalls,
+            ...(declined !== undefined ? { declined } : {}),
+          })
         : history;
       this.childRevision = nextHistory?.revisionId;
       const next: AgentState = {
@@ -1023,6 +1134,7 @@ class RealmAgentSession implements SteppableSession {
       this.#step = undefined;
       this.#active = undefined;
       this.#approved = undefined;
+      this.#hostCalls = new Set();
       this.#onEvent = undefined;
     }
   }
