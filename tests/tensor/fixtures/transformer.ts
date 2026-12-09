@@ -144,10 +144,18 @@ export function halfFor(device: DeviceSpec): AutocastDType | null {
   return dtypes.includes('bf16') ? 'bf16' : null;
 }
 
-/** The live buffers in `device`'s pool, once its queued frees have run. */
-export async function liveBuffers(device: DeviceSpec): Promise<number> {
+/**
+ * The buffers `device`'s pool has handed out and not had back by disposal,
+ * once its queued frees have run: live ones plus those a finalizer reclaimed.
+ * The pool may be shared with earlier tests, and the collector freeing one of
+ * their leftovers moves a buffer from live to leaked, so the sum does not
+ * depend on when garbage collection runs, while a buffer this run failed to
+ * dispose counts whether or not it has been collected yet.
+ */
+export async function unreturnedBuffers(device: DeviceSpec): Promise<number> {
   await settle(device);
-  return poolFor(backendFor(device)).stats().live;
+  const { live, leaked } = poolFor(backendFor(device)).stats();
+  return live + leaked;
 }
 
 /** Options for {@link train}. */
@@ -170,7 +178,7 @@ export interface TrainResult {
   losses: number[];
   /** Each step's global gradient norm, before clipping. */
   norms: number[];
-  /** The device's live buffers after each step. */
+  /** The device's unreturned buffers after each step. */
   live: number[];
   /** Whether each step updated the parameters; a scaler skips steps whose gradients overflowed. */
   taken: boolean[];
@@ -221,7 +229,7 @@ export async function train(device: DeviceSpec, options: TrainOptions): Promise<
         value.dispose();
         examples.dispose();
       }
-      live.push(await liveBuffers(device));
+      live.push(await unreturnedBuffers(device));
     }
   } catch (error) {
     model.dispose();
@@ -305,9 +313,7 @@ export async function trainsToConvergence(
   bar: ConvergenceBar = CPU_BAR,
   options: Pick<TrainOptions, 'autocast'> = {},
 ): Promise<TinyLanguageModel> {
-  const pool = poolFor(backendFor(device));
-  const baseline = await liveBuffers(device);
-  const leaked = pool.stats().leaked;
+  const baseline = await unreturnedBuffers(device);
   const run = await train(device, { steps: STEPS, ...options });
   const { model, losses, norms, live, taken } = run;
   const label = options.autocast ? `${device} under autocast('${options.autocast}')` : device;
@@ -350,9 +356,8 @@ export async function trainsToConvergence(
   // The caller disposes the model; everything else from the run is gone.
   const parameters = model.parameters().length;
   t.ok(
-    (await liveBuffers(device)) <= baseline + parameters,
-    `${label} keeps only the parameters once training ends`,
+    (await unreturnedBuffers(device)) <= baseline + parameters,
+    `${label} keeps only the parameters once training ends, leaving nothing to the collector`,
   );
-  t.equal(pool.stats().leaked, leaked, `${label} leaves nothing to the collector`);
   return model;
 }
