@@ -749,8 +749,11 @@ function _createReader(source: AsyncByteSource) {
             value: rem,
           };
         }
-        // Pull from upstream.
+        // Pull from upstream. A fixed-length body cut short by EOF is
+        // incomplete (RFC 9112 section 8), never a clean end.
         if (!(await pull())) {
+          if (bytesLeft !== null)
+            throw new Error(`Unexpected end of stream with ${bytesLeft} body bytes left`);
           return {
             done: true,
             value: undefined,
@@ -758,6 +761,8 @@ function _createReader(source: AsyncByteSource) {
         }
         const current = buf;
         if (current === null) {
+          if (bytesLeft !== null)
+            throw new Error(`Unexpected end of stream with ${bytesLeft} body bytes left`);
           return {
             done: true,
             value: undefined,

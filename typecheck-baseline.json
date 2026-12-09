@@ -319,7 +319,7 @@
   "tests/net/fixtures/quic/interop-harness.ts": 1,
   "tests/net/fixtures/quic/sim-harness.ts": 15,
   "tests/net/http-app.test.ts": 132,
-  "tests/net/http-client.test.ts": 21,
+  "tests/net/http-client.test.ts": 20,
   "tests/net/http-pool.test.ts": 62,
   "tests/net/http-trailers.test.ts": 25,
   "tests/net/http.test.ts": 34,

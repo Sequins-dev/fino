@@ -147,7 +147,7 @@ topic<RetryEvent>(RETRY_TOPIC).subscribe((event) => {
 | `fino:workflow` | `WorkflowRetryOptions` (`maxAttempts` plus the backoff fields and `retryOn`) | Activity and step retries; cancelled by the run's `signal`. Waits are not checkpointed. Name `fino:workflow`. |
 | `fino:ai` agents | `RetryOptions` (`maxRetries`, `baseDelayMs`, `maxDelayMs`, `retryOn`) | Per model before fallback; honors provider Retry-After; the request `signal` cancels waits. Name `fino:ai`. |
 | `HttpClient` | `HttpClientRetryOptions` (`maxAttempts`/`attempts`, backoff fields, `statuses`, `maxRetryAfterMs`) | Idempotent, replayable requests only; retries transport errors and 429/503 responses, honoring Retry-After. A policy with only the legacy `attempts` keeps immediate transport retries and no status retries. Name `fino:net/http/client`. |
-| SQLite transactions | `busyTimeoutMs` | Polls a busy lock every 10ms until the deadline. Name `fino:database/sqlite`. |
+| SQLite transactions | `busyTimeoutMs` | Polls a busy lock every 10ms until it has waited `busyTimeoutMs`, counting each gap between polls at most 100ms so a stalled Realm does not use it up, and never past four times `busyTimeoutMs` of real time. Name `fino:database/sqlite`. |
 | OTLP exporters | `retry` (`maxAttempts`, `initialBackoffMillis`) | Unjittered doubling; honors Retry-After; `shutdown()` cancels waits. Name `fino:opentelemetry/exporter`. |
 
 `fino load` passes its `--retry` budget to `HttpClient` with no backoff and no

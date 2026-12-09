@@ -3640,3 +3640,120 @@ export class UnboundedChannel<T> extends Channel<T> {
     super({ ...options, highWaterMark: Infinity });
   }
 }
+/** Pull side of a source drained by `ReadAhead`: a stream reader's `read()`/`cancel()`. */
+export interface ReadAheadSource<T> {
+  read(): Promise<{ done: boolean; value?: T }>;
+  cancel(reason?: unknown): unknown;
+}
+/** Bounds and hooks for `ReadAhead`. */
+export interface ReadAheadOptions<T> {
+  /** Maximum queued size, measured by `size`, before the pump waits for a consumer. */
+  highWaterMark: number;
+  /** Measure one value; defaults to counting values. */
+  size?: (value: T) => number;
+  /** Observe each value as it leaves the source, before it is queued. */
+  onValue?: (value: T) => void;
+  /**
+   * Rejects when the source fails out of band, even while no read is pending.
+   * Lets a full `ReadAhead` report the failure without reading further ahead.
+   */
+  failure?: Promise<unknown> | null;
+}
+/**
+ * Bounded eager pump from a pull source into a `Channel`.
+ *
+ * Reads the source ahead of its consumer until `highWaterMark` worth of values
+ * is queued, so the source's end or failure is observed even when nobody is
+ * reading. Once that much is queued the pump stops reading, keeping the
+ * source's backpressure tied to the consumer; a `failure` promise still
+ * reports the source failing then. `settled` resolves once the source has ended, failed, or been
+ * cancelled; queued values remain readable afterward and a source failure is
+ * delivered to the consumer after them. `cancel()` drops queued values, cancels
+ * the source (resolving a pending read), and makes later receives reject with
+ * `reason` or end cleanly without one.
+ *
+ * ```ts no_run
+ * import { ReadAhead } from 'internal:stream';
+ *
+ * const ahead = new ReadAhead(stream.getReader(), { highWaterMark: 1 << 20, size: (c) => c.byteLength });
+ * void ahead.settled.then(() => console.log('source finished'));
+ * for (let r = await ahead.receive(); !r.done; r = await ahead.receive()) use(r.value);
+ * ```
+ */
+export class ReadAhead<T> {
+  readonly #source: ReadAheadSource<T>;
+  readonly #channel: Channel<T>;
+  readonly #onValue: ((value: T) => void) | null;
+  readonly #settled = Promise.withResolvers<void>();
+  #state: 'pumping' | 'ended' | 'failed' | 'cancelled' = 'pumping';
+  /** Start pumping `source` immediately. */
+  constructor(source: ReadAheadSource<T>, options: ReadAheadOptions<T>) {
+    this.#source = source;
+    this.#channel = new Channel<T>({
+      highWaterMark: options.highWaterMark,
+      ...(options.size === undefined ? {} : { size: options.size }),
+    });
+    this.#onValue = options.onValue ?? null;
+    options.failure?.then(undefined, (error: unknown) => {
+      if (this.#state !== 'pumping') return;
+      this.#finish('failed', error instanceof Error ? error : new Error(String(error)));
+    });
+    void this.#pump();
+  }
+  /** `'pumping'` until the source ends, fails, or is cancelled. */
+  get state(): 'pumping' | 'ended' | 'failed' | 'cancelled' {
+    return this.#state;
+  }
+  /** Resolves once the source has ended, failed, or been cancelled; never rejects. */
+  get settled(): Promise<void> {
+    return this.#settled.promise;
+  }
+  /** Size of the values queued and not yet received. */
+  get queuedSize(): number {
+    return this.#channel.queuedSize;
+  }
+  async #pump(): Promise<void> {
+    try {
+      while (this.#state === 'pumping') {
+        const result = await this.#source.read();
+        if (this.#state !== 'pumping') return;
+        if (result.done) {
+          this.#finish('ended');
+          return;
+        }
+        const value = result.value as T;
+        this.#onValue?.(value);
+        await this.#channel.send(value);
+      }
+    } catch (error) {
+      if (this.#state !== 'pumping') return;
+      this.#finish('failed', error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+  #finish(state: 'ended' | 'failed', error?: Error): void {
+    this.#state = state;
+    this.#channel.close(error);
+    this.#settled.resolve();
+  }
+  /** Receive the next queued value, waiting for the source when none is queued. */
+  receive(): Promise<ReadResult<T>> {
+    return this.#channel.receive();
+  }
+  /**
+   * Stop pumping, drop queued values, and cancel the source. Idempotent.
+   *
+   * The returned promise settles once the source's own cancellation has, and
+   * never rejects; the source is cancelled only while it is still being pumped.
+   */
+  async cancel(reason?: Error): Promise<void> {
+    if (this.#state === 'cancelled') return;
+    const pumping = this.#state === 'pumping';
+    this.#state = 'cancelled';
+    this.#channel.cancel(reason);
+    this.#settled.resolve();
+    if (!pumping) return;
+    try {
+      await this.#source.cancel(reason);
+    } catch (_) {}
+  }
+}
