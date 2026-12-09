@@ -194,6 +194,19 @@ async function assertJoinsCallerTransaction(
     await insertTable(db, table, rows, { create: false });
   });
   t.equal(await count(), 2, 'rows committed with the caller transaction');
+  // Concurrent inserts inside one caller transaction take turns as savepoints.
+  await db.transaction(async () => {
+    const results = await Promise.allSettled([
+      insertTable(db, table, rows, { create: false }),
+      insertTable(db, table, rows, { create: false }),
+    ]);
+    t.equal(
+      results.filter((result) => result.status === 'fulfilled').length,
+      2,
+      'both concurrent inserts succeed',
+    );
+  });
+  t.equal(await count(), 6, 'both concurrent inserts committed with the caller');
 }
 
 describe('insertTable', () => {
