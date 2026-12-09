@@ -556,6 +556,8 @@ export class ArrowFile implements AsyncDisposable {
   readonly #source: RandomAccessSource;
   readonly #closeSource: boolean;
   readonly #schema: Schema;
+  // Blocks must end before the footer starts.
+  readonly #dataEnd: number;
   readonly #dictionaryBlocks: Block[];
   readonly #batchBlocks: Block[];
   #dictionaries: Promise<Map<number, Vector>> | null = null;
@@ -564,12 +566,14 @@ export class ArrowFile implements AsyncDisposable {
     source: RandomAccessSource,
     closeSource: boolean,
     schema: Schema,
+    dataEnd: number,
     dictionaries: Block[],
     batches: Block[],
   ) {
     this.#source = source;
     this.#closeSource = closeSource;
     this.#schema = schema;
+    this.#dataEnd = dataEnd;
     this.#dictionaryBlocks = dictionaries;
     this.#batchBlocks = batches;
   }
@@ -617,6 +621,7 @@ export class ArrowFile implements AsyncDisposable {
         source,
         closeSource,
         footer.schema,
+        size - TRAILER - length,
         footer.dictionaries,
         footer.recordBatches,
       );
@@ -646,7 +651,7 @@ export class ArrowFile implements AsyncDisposable {
     if (block === undefined || !Number.isSafeInteger(index))
       throw new ArrowError(`batch index ${index} out of range 0..${this.#batchBlocks.length - 1}`);
     const dictionaries = await this.#loadDictionaries(options);
-    const [bytes] = await readRanges(this.#source, [blockRange(block)], options);
+    const [bytes] = await readRanges(this.#source, [blockRange(block, this.#dataEnd)], options);
     const { info, body } = parseBlock(bytes!, block);
     if (info.headerType !== MessageHeader.RecordBatch || !info.recordBatch)
       throw fileError(`footer block ${index} does not point at a record batch`);
@@ -671,7 +676,11 @@ export class ArrowFile implements AsyncDisposable {
       if (this.#dictionaryBlocks.length === 0) return dictionaries;
       const dictFields = new Map<number, Field>();
       collectDictionaryFields(this.#schema.fields, dictFields);
-      const parts = await readRanges(this.#source, this.#dictionaryBlocks.map(blockRange), options);
+      const parts = await readRanges(
+        this.#source,
+        this.#dictionaryBlocks.map((block) => blockRange(block, this.#dataEnd)),
+        options,
+      );
       this.#dictionaryBlocks.forEach((block, i) => {
         const { info, body } = parseBlock(parts[i]!, block);
         if (info.headerType !== MessageHeader.DictionaryBatch || !info.dictionaryBatch)
@@ -697,14 +706,17 @@ export class ArrowFile implements AsyncDisposable {
   }
 }
 
-function blockRange(block: Block): { offset: number; length: number } {
+// Validate a footer block before fetching it, so a corrupt length can never
+// request bytes outside the file's data region.
+function blockRange(block: Block, dataEnd: number): { offset: number; length: number } {
   const length = block.metaDataLength + block.bodyLength;
   if (
     !Number.isSafeInteger(block.offset) ||
     block.offset < 0 ||
     !Number.isSafeInteger(length) ||
     block.metaDataLength < 8 ||
-    block.bodyLength < 0
+    block.bodyLength < 0 ||
+    block.offset + length > dataEnd
   )
     throw fileError('corrupt Arrow IPC footer block');
   return { offset: block.offset, length };
@@ -721,6 +733,10 @@ function parseBlock(bytes: Uint8Array, block: Block): ParsedMessage {
   if (metaLen < 0 || 8 + metaLen > block.metaDataLength)
     parseError(bytes, 4, 'message metadata overruns its footer block');
   const info = decodeMessage(bytes.subarray(8, 8 + metaLen));
+  if (info.bodyLength > block.bodyLength)
+    throw fileError(
+      `Arrow IPC message body overruns its footer block (${info.bodyLength} > ${block.bodyLength} bytes)`,
+    );
   return {
     info,
     body: bytes.subarray(block.metaDataLength, block.metaDataLength + info.bodyLength),

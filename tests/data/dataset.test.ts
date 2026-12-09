@@ -594,6 +594,36 @@ describe('dataset random-access sources', () => {
     t.equal((await source.read(0, 4)).byteLength, 4, 'dataset does not close the source');
   });
 
+  it('passes the traversal signal to lazy file reads', async (t) => {
+    const file = await new DiskFileSystem().open('tests/fixtures/parquet/row-groups.parquet', 'r');
+    const parquet = await file.bytes();
+    await file.close();
+    const ipc = tableToIPC(Table.from([RecordBatch.from({ id: [1, 2, 3] })]), { format: 'file' });
+    for (const [name, dataset, bytes] of [
+      ['parquet', parquetDataset, parquet],
+      ['arrow', arrowDataset, ipc],
+    ] as const) {
+      const inner = bytesSource(bytes);
+      const signals: Array<AbortSignal | undefined> = [];
+      const source = {
+        size: (options?: { signal?: AbortSignal }) => inner.size(options),
+        read: (offset: number, length: number, options?: { signal?: AbortSignal }) => {
+          signals.push(options?.signal);
+          return inner.read(offset, length, options);
+        },
+        close: () => inner.close(),
+        [Symbol.asyncDispose]: () => inner.close(),
+      };
+      const controller = new AbortController();
+      for await (const _ of dataset(source).iterate({ signal: controller.signal })) break;
+      t.ok(signals.length > 1, `${name}: reads happened`);
+      t.ok(
+        signals.every((signal) => signal === controller.signal),
+        `${name}: every read carries the traversal signal`,
+      );
+    }
+  });
+
   it('reads Arrow IPC file batches lazily from a source', async (t) => {
     // Batches larger than the 64 KiB tail probe so the second body needs its own read.
     const ids = (start: number) => Array.from({ length: 40_000 }, (_, i) => start + i);

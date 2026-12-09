@@ -1288,8 +1288,9 @@ export type ArrowDatasetSource =
 export function arrowDataset(source: ArrowDatasetSource): IterableDataset<RecordBatch> {
   return new IterableDataset<RecordBatch>(async function* (context) {
     if (isRandomAccessSource(source)) {
-      await using file = await ArrowFile.open(source, { closeSource: false });
-      yield* file.batches();
+      const signal = context.signal ? { signal: context.signal } : {};
+      await using file = await ArrowFile.open(source, { closeSource: false, ...signal });
+      yield* file.batches(signal);
       return;
     }
     if (source instanceof RecordBatch) {
@@ -1323,8 +1324,9 @@ export function parquetDataset(
 ): IterableDataset<RecordBatch> {
   return new IterableDataset<RecordBatch>(async function* (context) {
     if (isRandomAccessSource(source)) {
-      await using file = await ParquetFile.open(source, { closeSource: false });
-      yield* file.batches();
+      const signal = context.signal ? { signal: context.signal } : {};
+      await using file = await ParquetFile.open(source, { closeSource: false, ...signal });
+      yield* file.batches(signal);
       return;
     }
     const table = readParquet(await collectBytes(bytes(source, context)));

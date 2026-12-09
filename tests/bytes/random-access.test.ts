@@ -8,11 +8,13 @@ import {
   openFileSource,
   readRanges,
   trackReads,
+  SourceChangedError,
   type PositionalReader,
   type RandomAccessSource,
 } from 'fino:bytes/random-access';
 
 const DATA = Uint8Array.from({ length: 256 }, (_, i) => i);
+type HttpFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 // Every adapter must satisfy the same observable contract.
 async function contract(
@@ -184,6 +186,174 @@ describe('fino:bytes/random-access adapters', () => {
       /404 Not Found/,
     );
     t.throws(() => httpSource('https://x.test/o', { size: -1 }), RangeError);
+  });
+
+  it('httpSource pins the object version and detects changes', async (t) => {
+    // A mutable object: each request sees the current version.
+    let object = DATA;
+    let etag = '"v1"';
+    const seen: Array<Record<string, string | null>> = [];
+    let honourPreconditions = true;
+    const server = async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      seen.push({
+        method: request.method,
+        ifMatch: request.headers.get('if-match'),
+        ifUnmodified: request.headers.get('if-unmodified-since'),
+      });
+      const headers: Record<string, string> = { etag };
+      if (request.method === 'HEAD')
+        return new Response(null, {
+          headers: { ...headers, 'content-length': String(object.byteLength) },
+        });
+      const ifMatch = request.headers.get('if-match');
+      if (honourPreconditions && ifMatch !== null && ifMatch !== etag)
+        return new Response(null, { status: 412, statusText: 'Precondition Failed' });
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get('range')!)!;
+      const last = Math.min(Number(end), object.byteLength - 1);
+      return new Response(object.slice(Number(start), last + 1), {
+        status: 206,
+        headers: { ...headers, 'content-range': `bytes ${start}-${last}/${object.byteLength}` },
+      });
+    };
+    const source = httpSource('https://x.test/o', { fetch: server });
+    t.deepEqual([...(await source.read(0, 2))], [0, 1]);
+    t.equal(seen[1]!.ifMatch, '"v1"', 'ranged GETs carry If-Match with the strong ETag');
+    etag = '"v2"';
+    await t.rejects(() => source.read(4, 2), SourceChangedError, '412 means the object changed');
+    honourPreconditions = false;
+    await t.rejects(() => source.read(4, 2), /changed/, 'a different ETag in the reply');
+    etag = '"v1"';
+    object = Uint8Array.from({ length: 300 }, (_, i) => i % 256);
+    await t.rejects(() => source.read(4, 2), /changed/, 'a different Content-Range total');
+
+    // Weak ETags cannot be used with If-Match; Last-Modified pins the version.
+    seen.length = 0;
+    object = DATA;
+    etag = 'W/"weak"';
+    const lastModified = 'Wed, 09 Dec 2026 00:00:00 GMT';
+    const weak = httpSource('https://x.test/o', {
+      fetch: async (input, init) => {
+        const response = await server(input, init);
+        response.headers.set('last-modified', lastModified);
+        return response;
+      },
+    });
+    await weak.read(0, 1);
+    t.deepEqual(seen[1], { method: 'GET', ifMatch: null, ifUnmodified: lastModified });
+  });
+
+  it('httpSource validates every Content-Range and body length', async (t) => {
+    const reply = (contentRange: string, body: Uint8Array<ArrayBuffer>) => async () =>
+      new Response(body, { status: 206, headers: { 'content-range': contentRange } });
+    const read = (fetch: HttpFetch) =>
+      httpSource('https://x.test/o', { fetch, size: 256 }).read(8, 4);
+    await t.rejects(() => read(reply('bytes 8-9/256', DATA.slice(8, 10))), /Content-Range/);
+    await t.rejects(() => read(reply('bytes 8-11/256', DATA.slice(8, 10))), /2 bytes/);
+    await t.rejects(() => read(reply('bytes 8-11/*', DATA.slice(8, 12))), /Content-Range/);
+  });
+
+  it('httpSource does not trust a stale or encoded HEAD length', async (t) => {
+    const { fetch } = rangeFetch(DATA);
+    const stale = httpSource('https://x.test/o', {
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.method === 'HEAD')
+          return new Response(null, { headers: { 'content-length': '100' } });
+        return fetch(input, init);
+      },
+    });
+    await t.rejects(() => stale.read(90, 20), SourceChangedError, 'no silent truncation at 100');
+    const requests: string[] = [];
+    const encoded = httpSource('https://x.test/o', {
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        requests.push(`${request.method} ${request.headers.get('range')}`);
+        if (request.method === 'HEAD')
+          return new Response(null, {
+            headers: { 'content-length': '40', 'content-encoding': 'gzip' },
+          });
+        return fetch(input, init);
+      },
+    });
+    t.equal(await encoded.size(), 256, 'a compressed Content-Length is not the object size');
+    t.deepEqual(requests, ['HEAD null', 'GET bytes=0-0']);
+  });
+
+  it('httpSource downloads an ignored-Range body once for concurrent reads', async (t) => {
+    const { fetch, requests } = rangeFetch(DATA, { honourRange: false });
+    const source = httpSource('https://x.test/o', { fetch });
+    const parts = await Promise.all([source.read(0, 2), source.read(100, 2), source.read(200, 2)]);
+    t.deepEqual(
+      parts.map((part) => [...part]),
+      [
+        [0, 1],
+        [100, 101],
+        [200, 201],
+      ],
+    );
+    t.equal(requests.filter((r) => r.method === 'GET').length, 1, 'one full download');
+    const short = httpSource('https://x.test/o', {
+      fetch: async () => new Response(DATA.slice(0, 10)),
+      size: 256,
+    });
+    await t.rejects(() => short.read(0, 4), SourceChangedError, 'full body of the wrong size');
+  });
+
+  it('shares one size probe without sharing a caller signal', async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const probes: AbortSignal[] = [];
+    const slowHead = async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      probes.push(request.signal);
+      await gate;
+      return new Response(null, { headers: { 'content-length': '256' } });
+    };
+    const source = httpSource('https://x.test/o', { fetch: slowHead });
+    const controller = new AbortController();
+    const first = source.size({ signal: controller.signal });
+    const second = source.size();
+    controller.abort(new Error('first caller gave up'));
+    await t.rejects(() => first, /first caller gave up/);
+    release();
+    t.equal(await second, 256, 'the other caller still gets the size');
+    t.equal(probes.length, 1, 'one probe');
+    t.equal(probes[0]!.aborted, false, 'the probe was not aborted by one caller');
+
+    // When every waiter gives up, the probe itself is aborted and retried later.
+    const lonely = httpSource('https://x.test/o', {
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        probes.push(request.signal);
+        return await new Promise<Response>((_, reject) =>
+          request.signal.addEventListener('abort', () => reject(request.signal.reason)),
+        );
+      },
+    });
+    const only = new AbortController();
+    const pending = lonely.size({ signal: only.signal });
+    only.abort(new Error('gone'));
+    await t.rejects(() => pending, /gone/);
+    t.equal(probes.at(-1)!.aborted, true, 'abandoned probe aborted');
+  });
+
+  it('fileHandleSource forwards the signal to pread and stops waiting on abort', async (t) => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const handle: PositionalReader = {
+      pread: (_position, _length, options) => {
+        signals.push(options?.signal);
+        return new Promise<Uint8Array>(() => {});
+      },
+      size: async () => 256,
+    };
+    const controller = new AbortController();
+    const pending = fileHandleSource(handle).read(0, 4, { signal: controller.signal });
+    for (let i = 0; i < 100 && signals.length === 0; i++)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    controller.abort(new Error('cancel pread'));
+    await t.rejects(() => pending, /cancel pread/);
+    t.equal(signals[0], controller.signal);
   });
 
   it('isRandomAccessSource recognizes sources structurally', (t) => {

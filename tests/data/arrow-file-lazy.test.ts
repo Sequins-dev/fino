@@ -37,6 +37,23 @@ function fileBytes(batches: number, rows: number, compression?: 'zstd'): Uint8Ar
   return arrow.tableToIPC(table, { format: 'file', ...(compression ? { compression } : {}) });
 }
 
+// Locate the one record-batch Block struct (int64 offset, int32 metaDataLength,
+// 4 pad bytes, int64 bodyLength) inside the footer of a single-batch file.
+function findBlock(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const footerLength = view.getInt32(bytes.byteLength - 10, true);
+  const footerStart = bytes.byteLength - 10 - footerLength;
+  for (let p = footerStart; p + 24 <= bytes.byteLength - 10; p += 4) {
+    const offset = Number(view.getBigInt64(p, true));
+    const meta = view.getInt32(p + 8, true);
+    const body = Number(view.getBigInt64(p + 16, true));
+    if (offset < 8 || meta < 8 || meta % 8 !== 0 || body <= 0) continue;
+    if (offset + meta + body === footerStart && view.getUint32(offset, true) === 0xffffffff)
+      return p;
+  }
+  throw new Error('block not found');
+}
+
 describe('ArrowFile lazy reads', () => {
   it('matches RecordBatchFileReader batch by batch, with dictionaries', async (t) => {
     const codecs: Array<'zstd' | undefined> = [undefined];
@@ -113,6 +130,21 @@ describe('ArrowFile lazy reads', () => {
     await using file = await arrow.ArrowFile.open(fileBytes(2, 3));
     await t.rejects(() => file.readBatch(2), /out of range/);
     await t.rejects(() => file.readBatch(-1), /out of range/);
+  });
+
+  it('rejects footer blocks that overrun the file or their message body', async (t) => {
+    const bytes = fileBytes(1, 3);
+    const block = findBlock(bytes);
+    const huge = bytes.slice();
+    new DataView(huge.buffer).setBigInt64(block + 16, 2n ** 40n, true);
+    await using file = await arrow.ArrowFile.open(huge);
+    await t.rejects(() => file.readBatch(0), /corrupt Arrow IPC footer block/);
+
+    const short = bytes.slice();
+    const view = new DataView(short.buffer);
+    view.setBigInt64(block + 16, view.getBigInt64(block + 16, true) - 8n, true);
+    await using truncated = await arrow.ArrowFile.open(short);
+    await t.rejects(() => truncated.readBatch(0), /body overruns/);
   });
 
   it('leaves a borrowed source open', async (t) => {
