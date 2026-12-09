@@ -2294,6 +2294,16 @@ export class Request {
     // above is already visible through the _getUnsafeHeader fallback.
     this.#unsafeHeaders?._appendTrusted(normalizedName, normalizedValue);
   }
+  /**
+   * Give a server-side request its lifetime signal. Server drivers call this
+   * before the handler runs, so `request.signal` aborts when the client
+   * abandons the request or the server force-closes it.
+   *
+   * @internal
+   */
+  _attachSignal(signal: AbortSignal): void {
+    this.#signal = signal;
+  }
   /** @internal Return an original constructor header hidden by public request guards. */
   _getUnsafeHeader(name: string): string | null {
     return (this.#unsafeHeaders ?? this.#headers).get(name);

@@ -145,7 +145,9 @@ async function startHub(files: Record<string, string>): Promise<SimulatedHub> {
     endpoint: `http://127.0.0.1:${server.port}`,
     state,
     behavior,
-    close: () => server.close(),
+    close: async () => {
+      await server.close();
+    },
   };
 }
 

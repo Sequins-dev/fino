@@ -1168,6 +1168,9 @@
       "internal:net/http/connection-pool": [
         "./js/internal/net/http/connection-pool.ts"
       ],
+      "internal:net/http/drain": [
+        "./js/internal/net/http/drain.ts"
+      ],
       "internal:net/http/driver": [
         "./js/net/http/driver.ts"
       ],

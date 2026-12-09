@@ -1021,11 +1021,15 @@ export function listenHttp(
     get port() {
       return inner.port;
     },
-    close: () => inner.close(),
+    close: async () => {
+      await inner.close();
+    },
     get ready() {
       return inner.ready;
     },
-    [Symbol.asyncDispose]: () => inner.close(),
+    [Symbol.asyncDispose]: async () => {
+      await inner.close();
+    },
   };
 }
 /**

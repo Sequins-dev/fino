@@ -2283,7 +2283,8 @@ export class Socket {
       shutdown(fd, SHUT_WR);
       onBothClosed();
     };
-    return [new FdReader(fd, onReadClose), new FdWriter(fd, onWriteClose)];
+    const ownsFd = () => !self.#closed;
+    return [new FdReader(fd, onReadClose, ownsFd), new FdWriter(fd, onWriteClose)];
   }
   /**
    * Immediately close the socket (both directions). Pending readiness watches
