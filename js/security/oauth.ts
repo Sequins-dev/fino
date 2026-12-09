@@ -484,6 +484,9 @@ export function remoteJwks(url: string | URL, options: RemoteJwksOptions = {}): 
   const now = options.now ?? Date.now;
   let cached: { set: JsonWebKeySet; fetchedAt: number } | null = null;
   let lastAttempt = Number.NEGATIVE_INFINITY;
+  // When the last fetch failed; a stale set is served without refetching
+  // until the cooldown passes, so an outage does not stall every request.
+  let failedAt = Number.NEGATIVE_INFINITY;
   let inflight: Promise<JsonWebKeySet> | null = null;
   const load = (): Promise<JsonWebKeySet> => {
     inflight ??= (async () => {
@@ -505,7 +508,11 @@ export function remoteJwks(url: string | URL, options: RemoteJwksOptions = {}): 
           { timeoutMs, timeoutReason: timeoutError(`JWKS request to ${href} timed out`) },
         );
         cached = { set, fetchedAt: now() };
+        failedAt = Number.NEGATIVE_INFINITY;
         return set;
+      } catch (error) {
+        failedAt = now();
+        throw error;
       } finally {
         inflight = null;
       }
@@ -519,6 +526,7 @@ export function remoteJwks(url: string | URL, options: RemoteJwksOptions = {}): 
       if (cached !== null) {
         if (!request.refresh && at - cached.fetchedAt < cacheMaxAgeMs) return cached.set;
         if (request.refresh && at - lastAttempt < cooldownMs) return cached.set;
+        if (at - failedAt < cooldownMs) return cached.set;
       }
       try {
         return await load();

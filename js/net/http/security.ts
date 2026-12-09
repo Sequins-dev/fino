@@ -87,6 +87,38 @@ function appendVary(headers: Headers, values: string[]): void {
  * Parse an `Access-Control-Request-Headers` value into header names, or
  * `null` when it contains something that is not a field-name token.
  */
+/**
+ * Apply `edit` to a response's headers. Responses with immutable headers
+ * (from `fetch()`, or `Response.error()`) are copied first, so a proxy route
+ * keeps working instead of failing with a TypeError. Responses whose status
+ * cannot be copied (a network error's 0, a 101 takeover) pass through.
+ */
+function withHeaders(response: Response, edit: (headers: Headers) => void): Response {
+  try {
+    edit(response.headers);
+    return response;
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
+  if (response.status < 200 || response.status > 599) return response;
+  const copy = new Response(response.body as never, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+  edit(copy.headers);
+  return copy;
+}
+
+/** The request URL, or `null` when it cannot be parsed (no usable Host). */
+function requestUrl(request: Request): URL | null {
+  try {
+    return new URL(request.url);
+  } catch {
+    return null;
+  }
+}
+
 function requestedHeaders(value: string | null): string[] | null {
   if (value === null) return [];
   const names = value
@@ -119,7 +151,8 @@ function requestedHeaders(value: string | null): string[] | null {
  * `allowOrigins: '*'` cannot be combined with `credentials: true`, and the
  * opaque origin `null` is admitted only when listed explicitly; see
  * `CorsOptions` in `fino:security/cors`. Invalid policies throw when the
- * layer is created.
+ * layer is created. A response with immutable headers, such as a proxied
+ * `fetch()` response, is copied before CORS headers are added.
  *
  * ```ts no_run
  * app.layer(cors({ allowOrigins: ['https://app.example'], allowHeaders: ['authorization'] }));
@@ -134,7 +167,9 @@ export function cors(policy: CorsPolicy): LayerMiddleware {
     const origin = requestHeader(request, 'origin');
     if (origin === null) {
       const result = await next();
-      if (policy.allowOrigins !== '*' && isResponse(result)) appendVary(result.headers, ['Origin']);
+      if (policy.allowOrigins !== '*' && isResponse(result)) {
+        return withHeaders(result, (headers) => appendVary(headers, ['Origin']));
+      }
       return result;
     }
     const requestMethod = requestHeader(request, 'access-control-request-method');
@@ -170,13 +205,13 @@ export function cors(policy: CorsPolicy): LayerMiddleware {
       ...(policy.credentials !== undefined ? { credentials: policy.credentials } : {}),
       ...(policy.exposeHeaders !== undefined ? { exposeHeaders: policy.exposeHeaders } : {}),
     });
-    appendVary(result.headers, ['Origin']);
-    if (built['access-control-allow-origin'] !== undefined) {
+    return withHeaders(result, (headers) => {
+      appendVary(headers, ['Origin']);
+      if (built['access-control-allow-origin'] === undefined) return;
       for (const [name, value] of Object.entries(built)) {
-        if (name !== 'vary') result.headers.set(name, value);
+        if (name !== 'vary') headers.set(name, value);
       }
-    }
-    return result;
+    });
   };
 }
 
@@ -188,9 +223,11 @@ export function cors(policy: CorsPolicy): LayerMiddleware {
  * defaults are those of `createSecurityHeaders()` in `fino:security/headers`
  * (`nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, HSTS,
  * and COOP). Protocol takeovers such as WebSockets pass through unchanged.
+ * A response with immutable headers, such as a proxied `fetch()` response,
+ * is copied before its headers are added.
  *
- * `Strict-Transport-Security` is sent only on secure requests: those whose URL
- * is `https:`, or, with `trustProxy: true`, whose first `X-Forwarded-Proto`
+ * `Strict-Transport-Security` is sent only on secure requests: those that
+ * arrived over TLS or QUIC, those whose URL is `https:`, or, with `trustProxy: true`, whose first `X-Forwarded-Proto`
  * value is `https`. RFC 6797 §7.2 forbids it over plain HTTP, where an
  * attacker could forge or strip it anyway. Enable `trustProxy` only behind a
  * proxy that overwrites `X-Forwarded-Proto`.
@@ -205,12 +242,13 @@ export function securityHeaders(options: SecurityHeadersLayerOptions = {}): Laye
   return async (ctx: HttpContext, next) => {
     const result = await next();
     if (!isResponse(result)) return result;
-    const secure = isSecureRequest(ctx.request, trustProxy);
-    for (const [name, value] of defaults) {
-      if (name === 'strict-transport-security' && !secure) continue;
-      if (!result.headers.has(name)) result.headers.set(name, value);
-    }
-    return result;
+    const secure = isSecureRequest(ctx, trustProxy);
+    return withHeaders(result, (headers) => {
+      for (const [name, value] of defaults) {
+        if (name === 'strict-transport-security' && !secure) continue;
+        if (!headers.has(name)) headers.set(name, value);
+      }
+    });
   };
 }
 
@@ -223,10 +261,13 @@ export interface SecurityHeadersLayerOptions extends SecurityHeadersOptions {
   trustProxy?: boolean;
 }
 
-function isSecureRequest(request: Request, trustProxy: boolean): boolean {
-  if (new URL(request.url).protocol === 'https:') return true;
+function isSecureRequest(ctx: HttpContext, trustProxy: boolean): boolean {
+  // The connection is authoritative: the HTTP/1.1 server builds http:// URLs
+  // even for requests that arrived over TLS.
+  if (ctx.connection?.secure === true) return true;
+  if (requestUrl(ctx.request)?.protocol === 'https:') return true;
   if (!trustProxy) return false;
-  const forwarded = request.headers.get('x-forwarded-proto');
+  const forwarded = ctx.request.headers.get('x-forwarded-proto');
   return forwarded?.split(',')[0]?.trim().toLowerCase() === 'https';
 }
 
@@ -268,7 +309,7 @@ export function oauth(options: OAuthLayerOptions): LayerMiddleware {
   });
   return async (ctx: HttpContext, next) => {
     if (ctx.request.method !== 'GET') return next();
-    const path = new URL(ctx.request.url).pathname;
+    const path = requestUrl(ctx.request)?.pathname;
     if (path === loginPath) return (await login(ctx.request as never)) as never;
     if (path === callbackPath) return (await callback(ctx.request as never)) as never;
     return next();

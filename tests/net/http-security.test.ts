@@ -17,6 +17,23 @@ import {
 import { generateJwk } from 'fino:security/jwk';
 import { jwtSign } from 'fino:security/jwt';
 
+const tlsAvailable = (globalThis as typeof globalThis & { tlsAvailable?: boolean }).tlsAvailable;
+const skipTls = !tlsAvailable && 'OpenSSL (libssl) not available';
+const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
+const KEY_PATH = new URL('./fixtures/test.key', import.meta.url).pathname;
+
+/** A parsed HTTP/1.1 request exactly as the server sees it, Host included or not. */
+async function wireRequest(head: string): Promise<Request> {
+  const bytes = new TextEncoder().encode(head);
+  return (await (
+    Request as unknown as { from(bytes: AsyncIterable<Uint8Array>): Promise<unknown> }
+  ).from(
+    (async function* () {
+      yield bytes;
+    })(),
+  )) as unknown as Request;
+}
+
 type Init = { method?: string; headers?: Record<string, string> };
 
 function sender(app: App) {
@@ -169,6 +186,29 @@ describe('cors() — Fetch CORS protocol, actual requests', () => {
     t.equal(res.headers.get('access-control-allow-origin'), null);
     t.equal(res.headers.get('vary'), 'Accept-Encoding, Origin');
   });
+  it('decorates responses whose headers are immutable instead of failing', async (t) => {
+    const app = new App();
+    const api = app.layer(cors({ allowOrigins: '*' }), securityHeaders());
+    // A response parsed off the wire has immutable headers, exactly like the
+    // fetch() response a proxy route returns.
+    api.get('/away').handle(async () => {
+      const head =
+        'HTTP/1.1 302 Found\r\nlocation: https://elsewhere.example/\r\ncontent-length: 0\r\n\r\n';
+      const bytes = new TextEncoder().encode(head);
+      return (await (
+        Response as unknown as { from(b: AsyncIterable<Uint8Array>): Promise<unknown> }
+      ).from(
+        (async function* () {
+          yield bytes;
+        })(),
+      )) as never;
+    });
+    const res = await sender(app)('/away', { headers: { origin: 'https://app.example' } });
+    t.equal(res.status, 302, 'the route keeps its status');
+    t.equal(res.headers.get('location'), 'https://elsewhere.example/');
+    t.equal(res.headers.get('access-control-allow-origin'), '*');
+    t.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  });
   it('decorates error responses produced inside the layer', async (t) => {
     const { send } = corsApp({ allowOrigins: '*' });
     const res = await send('/boom', { headers: { origin: 'https://app.example' } });
@@ -214,6 +254,58 @@ describe('securityHeaders()', () => {
     t.ok(viaProxy.headers.get('strict-transport-security'), 'first forwarded value wins');
     const insecure = await proxied('http://api.example/', { 'x-forwarded-proto': 'http, https' });
     t.equal(insecure.headers.get('strict-transport-security'), null);
+  });
+});
+
+describe('security layers on real requests', () => {
+  it('sends HSTS for HTTP/1.1 over TLS', { skip: skipTls }, async (t) => {
+    const app = new App();
+    app
+      .layer(securityHeaders())
+      .get('/')
+      .handle(() => new Response('ok') as never);
+    const server = app.listen({
+      port: 0,
+      hostname: '127.0.0.1',
+      tls: { cert: CERT_PATH, key: KEY_PATH },
+    });
+    try {
+      const res = await fetch(`https://127.0.0.1:${server.port}/`, {
+        tls: { rejectUnauthorized: false },
+        protocol: 'http/1.1',
+      } as RequestInit);
+      await res.text();
+      t.equal(
+        res.headers.get('strict-transport-security'),
+        'max-age=31536000; includeSubDomains',
+        'a TLS connection is secure even though the h1 request URL is http://',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+  it('handles a request without a Host header', async (t) => {
+    const app = new App();
+    app
+      .layer(
+        cors({ allowOrigins: ['https://app.example'] }),
+        securityHeaders({ trustProxy: true }),
+        oauth({
+          provider: {
+            authorizationEndpoint: 'https://issuer.example/authorize',
+            tokenEndpoint: 'https://issuer.example/token',
+            clientId: 'client',
+            redirectUri: 'https://app.example/auth/callback',
+          },
+          secret: 'x'.repeat(32),
+        } as never),
+      )
+      .get('/')
+      .handle(() => new Response('ok') as never);
+    const request = await wireRequest('GET / HTTP/1.1\r\norigin: https://app.example\r\n\r\n');
+    const res = (await app.handle(request as never)) as unknown as Response;
+    t.notEqual(res.status, 500, 'the layers do not throw on an unparseable URL');
+    t.equal(res.headers.get('strict-transport-security'), null, 'not treated as secure');
   });
 });
 

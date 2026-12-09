@@ -179,6 +179,30 @@ describe('remoteJwks()', () => {
     t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'malformed refresh keeps the stale set');
   });
 
+  it('starts the cooldown when refetching an expired set fails', async (t) => {
+    let clock = 0;
+    const { calls, fetchImpl } = source([
+      () => Response.json(set('a')),
+      () => new Response('down', { status: 503 }),
+      () => Response.json(set('b')),
+    ]);
+    const jwks = remoteJwks('https://id.example/jwks', {
+      fetch: fetchImpl,
+      cacheMaxAgeMs: 10,
+      cooldownMs: 50,
+      now: () => clock,
+    });
+    await jwks.keys();
+    clock = 20;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'the failed refetch serves the stale set');
+    t.equal(calls.length, 2);
+    clock = 69;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'no refetch during the cooldown');
+    t.equal(calls.length, 2, 'requests do not each wait on the failing endpoint');
+    clock = 70;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'b', 'retried once the cooldown passes');
+  });
+
   it('rejects a payload without a keys array', async (t) => {
     const { fetchImpl } = source([() => Response.json({ keys: 'x' })]);
     const jwks = remoteJwks('https://id.example/jwks', { fetch: fetchImpl });
