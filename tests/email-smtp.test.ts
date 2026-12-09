@@ -359,12 +359,12 @@ describe('SmtpClient sessions: recipients, SMTPUTF8, and deadlines', () => {
   it('closes the session when a reply misses commandTimeoutMs', async (t) => {
     const server = smtpServer({ stallOn: 'MAIL' });
     try {
-      const client = await plain(server.port, { commandTimeoutMs: 100 });
+      const client = await plain(server.port, { commandTimeoutMs: 1_000 });
       await t.rejects(
         () => client.send(message('b@example.test')),
         (error: unknown) =>
           (error as Error).name === 'TimeoutError' &&
-          (error as Error).message === 'SMTP reply to MAIL timed out after 100 ms',
+          (error as Error).message === 'SMTP reply to MAIL timed out after 1000 ms',
       );
       await within(server.done, 3_000, 'server seeing the socket close');
       await t.rejects(() => client.send(message('b@example.test')), /closed/);
@@ -401,7 +401,7 @@ describe('SmtpClient handshake deadlines, close ordering, and reply bounds', () 
               SmtpClient.connect({
                 hostname: '127.0.0.1',
                 port: server.port,
-                commandTimeoutMs: 200,
+                commandTimeoutMs: 1_000,
               }),
               5_000,
               'connect() with a stalled STARTTLS handshake',
