@@ -153,7 +153,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:test/mock` | `benchmarks/test/mock.bench.ts` |
 | `fino:test/sim` | not yet benchmarked |
 | `fino:compress` | `benchmarks/compress.bench.ts` |
-| `fino:store` | not yet benchmarked |
+| `fino:store` | `benchmarks/store.bench.ts` |
 | `fino:cache` | not yet benchmarked |
 | `fino:email` | not yet benchmarked |
 | `fino:signals` | not yet benchmarked |

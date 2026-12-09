@@ -2,8 +2,12 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { cache } from 'fino:cache';
+import { Database, type DatabaseConnection } from 'fino:database';
+import { env } from 'fino:process';
 import {
+  databaseStore,
   memoryStore,
+  postgresStore,
   sqliteStore,
   type AtomicExpiringStore,
   type Store,
@@ -283,4 +287,138 @@ describe('fino:store', () => {
       } catch {}
     }
   });
+});
+
+/**
+ * A `DatabaseConnection` that reports itself as PostgreSQL but executes on an
+ * in-memory SQLite database after rewriting the few dialect differences the
+ * store emits. It records every SQL text so tests can assert the PostgreSQL
+ * dialect was generated; it does not prove a live server accepts it (see the
+ * FINO_TEST_POSTGRES_URL test below).
+ */
+async function postgresDialectConnection(): Promise<{
+  db: DatabaseConnection;
+  sql: string[];
+}> {
+  const inner = await Database.open(':memory:');
+  const sql: string[] = [];
+  const translate = (text: string) => {
+    sql.push(text);
+    return text
+      .replaceAll('BYTEA', 'BLOB')
+      .replaceAll('DOUBLE PRECISION', 'REAL')
+      .replaceAll('COLLATE "C"', 'COLLATE BINARY');
+  };
+  const db: DatabaseConnection = {
+    driver: 'postgres',
+    exec: (query) => inner.exec(translate(String(query))),
+    prepare: (query) => inner.prepare(translate(String(query))),
+    transaction: (fn) => inner.transaction(fn),
+    close: () => inner.close(),
+    [Symbol.asyncDispose]: () => inner.close(),
+  };
+  return { db, sql };
+}
+
+describe('database-backed stores', () => {
+  it('databaseStore honours the store contracts over a caller-owned connection', async (t) => {
+    const db = await Database.open(':memory:');
+    try {
+      const time = fakeClock();
+      const store = await databaseStore(db, { clock: time.clock });
+      await assertStoreContract(t, store);
+      await assertAtomicContract(t, store);
+      await store.expiration!.set('ttl', 'soon', 10);
+      time.advance(11);
+      t.equal(await store.get('ttl'), null, 'expired entries are hidden');
+      await store.close();
+      t.equal(
+        (await db.prepare('SELECT count(*) AS n FROM fino_store_entries').get())!.n !== undefined,
+        true,
+        'closing a databaseStore leaves the caller connection open',
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('serializes stores that share one connection', async (t) => {
+    await using db = await Database.open(':memory:');
+    const left = await databaseStore(db, { namespace: 'left' });
+    const right = await databaseStore(db, { namespace: 'right' });
+    await Promise.all(
+      Array.from({ length: 16 }, (_, i) =>
+        (i % 2 ? left : right).atomic.commit({
+          checks: [{ key: `k${i}`, ifVersion: null }],
+          writes: [{ key: `k${i}`, value: i }],
+        }),
+      ),
+    );
+    t.equal((await left.list()).length, 8);
+    t.equal((await right.list()).length, 8, 'no commit hit "transaction within a transaction"');
+  });
+
+  it('generates the PostgreSQL dialect and honours the contracts through it', async (t) => {
+    const { db, sql } = await postgresDialectConnection();
+    try {
+      const store = await databaseStore(db);
+      await assertStoreContract(t, store);
+      await assertAtomicContract(t, store);
+      const ddl = sql.find((text) => text.includes('CREATE TABLE'))!;
+      t.match(ddl, /value BYTEA NOT NULL/);
+      t.match(ddl, /expires_at DOUBLE PRECISION/);
+      t.ok(sql.includes('BEGIN'), 'plain BEGIN starts commits');
+      t.notOk(
+        sql.some((text) => text.includes('IMMEDIATE')),
+        'no SQLite-only syntax',
+      );
+      t.ok(
+        sql.some((text) => text.includes('ORDER BY key COLLATE "C"')),
+        'byte-order listing',
+      );
+      t.notOk(
+        sql.some((text) => /INSERT OR IGNORE/.test(text)),
+        'standard ON CONFLICT clauses',
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('postgresStore rejects non-PostgreSQL URLs before connecting', async (t) => {
+    await t.rejects(() => postgresStore({ url: 'sqlite://x.db' }), /postgres:\/\//);
+  });
+
+  const postgresUrl = env.FINO_TEST_POSTGRES_URL;
+  it(
+    'postgresStore honours the store contracts on a live server',
+    { skip: postgresUrl ? false : 'set FINO_TEST_POSTGRES_URL to run against PostgreSQL' },
+    async (t) => {
+      const namespace = `test-${Math.floor(Math.random() * 1e9)}`;
+      const left = await postgresStore({ url: postgresUrl!, namespace });
+      const right = await postgresStore({ url: postgresUrl!, namespace });
+      try {
+        await assertStoreContract(t, left);
+        await assertAtomicContract(t, left);
+        const bytes = new Uint8Array([0, 1, 255]);
+        await left.set('bytes', { bytes });
+        t.deepEqual(await right.get('bytes'), { bytes });
+        await left.set('shared', 0);
+        const initial = await left.atomic.getEntry('shared');
+        const results = await Promise.all(
+          [left, right].map((store, i) =>
+            store.atomic.commit({
+              checks: [{ key: 'shared', ifVersion: initial!.version }],
+              writes: [{ key: 'shared', value: i + 1 }],
+            }),
+          ),
+        );
+        t.equal(results.filter(Boolean).length, 1, 'exactly one contender commits');
+      } finally {
+        for (const entry of await left.list()) await left.delete(entry.key);
+        await left.close();
+        await right.close();
+      }
+    },
+  );
 });
