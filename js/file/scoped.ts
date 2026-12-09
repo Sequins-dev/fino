@@ -25,13 +25,21 @@
  *   its target. A link may point anywhere — following it later is checked.
  * - Write roots do not imply read access; grant both when a caller needs both.
  * - Relative paths resolve against `cwd` when one is configured and are
- *   refused otherwise. Roots that do not exist grant nothing.
+ *   refused otherwise.
+ * - Roots are resolved once, when the scope is created, and never again. A
+ *   root that does not exist yet is pinned to the location its nearest
+ *   existing ancestor gives it, so a link planted there later grants nothing
+ *   new. On the local disk a root that existed is also pinned to its device
+ *   and inode: if it is later replaced, by a link or another directory, every
+ *   operation beneath it fails closed.
  *
  * - Paths containing a NUL byte are refused.
  *
  * Containment is checked before existence, so a scoped caller cannot probe
- * whether a path outside its roots exists: it sees `FileSystemScopeError`
- * (`code: 'EACCES'`) either way.
+ * whether a path outside its roots exists: it sees the same
+ * `FileSystemScopeError` (`code: 'EACCES'`) whether the path is missing,
+ * unreadable, or beneath a file. Inside the roots, errors are reported as
+ * themselves.
  *
  * Entries returned by `dir()`, `entry()`, `readdir()`, and `glob()` are
  * bound to the scope, so walking to a child, opening it, creating, or
@@ -44,6 +52,8 @@
  * `O_NOFOLLOW` (`internal:file/confined`). A link swapped in between the
  * check and the use, by any process sharing the filesystem, makes the
  * operation fail with `FileSystemScopeError` instead of escaping the root.
+ * A failure is reported as such a change only when the path no longer checks
+ * out the same way; listing a file is still `ENOTDIR`.
  * Hard links are ordinary directory entries: a hard link someone else placed
  * inside a root to a file outside it is followed, so do not grant roots that
  * untrusted users can hard-link into. Other providers (in-memory,
@@ -154,10 +164,30 @@ function isWriteMode(mode: string): boolean {
 }
 
 /** A checked path: the caller's absolute form, its canonical target, and the root containing it. */
+/** A granted root, resolved once when the scope is created. */
+interface PinnedRoot {
+  /** Canonical location; never resolved again. */
+  canonical: string;
+  /** Device and inode on the host disk when the root existed, else `null`. */
+  identity: { dev: number; ino: number } | null;
+}
+
+interface PinnedRoots {
+  read: PinnedRoot[];
+  write: PinnedRoot[];
+}
+
 interface Location {
   path: string;
   canonical: string;
+  /** Canonical path of the containing root. */
   root: string;
+  pin: PinnedRoot;
+  follow: boolean;
+}
+
+function errorCode(error: unknown): string | undefined {
+  return (error as { code?: string } | null)?.code;
 }
 
 function relativeTo(root: string, canonical: string): string {
@@ -192,6 +222,11 @@ export class ScopedFileSystem extends FileSystem {
   /** Directory relative paths resolve against, or `null`. */
   readonly cwd: string | null;
   #base: FileSystem;
+  /**
+   * Roots resolved at construction. Resolving a root again on each call would
+   * let a link planted at a missing or replaced root redirect the grant.
+   */
+  #pins: Promise<PinnedRoots>;
 
   /** Create a scope. Throws `TypeError` for a relative root or `cwd`. */
   constructor(options: ScopedFileSystemOptions = {}) {
@@ -207,6 +242,9 @@ export class ScopedFileSystem extends FileSystem {
     this.cwd = options.cwd === undefined ? null : normalize(options.cwd).toString();
     // DiskFileSystem implements the contract with wider optional signatures.
     this.#base = options.base ?? (new DiskFileSystem() as unknown as FileSystem);
+    this.#pins = this.#pinRoots();
+    // Surfaced by the first operation that needs the roots.
+    this.#pins.catch(() => {});
   }
 
   /**
@@ -256,7 +294,11 @@ export class ScopedFileSystem extends FileSystem {
   async open(path: Path | string, mode = 'r'): Promise<FileHandle> {
     const access: ScopeAccess = isWriteMode(mode) ? 'write' : 'read';
     const at = await this.#locate(path, access, true);
-    if (access === 'write' && mode.includes('+') && !(await this.#rootOf('read', at.canonical))) {
+    if (
+      access === 'write' &&
+      mode.includes('+') &&
+      !this.#rootOf((await this.#pins).read, at.canonical)
+    ) {
       throw new FileSystemScopeError(String(path), 'read');
     }
     return this.#run(
@@ -361,7 +403,7 @@ export class ScopedFileSystem extends FileSystem {
     if (!this.#hostDisk) return this.#base.rename(from.canonical, to.canonical);
     return this.#run(from, 'write', (dir, rel) => {
       if (to.root === from.root) return dir.rename(rel, dir, relativeTo(to.root, to.canonical));
-      const target = ConfinedDirectory.open(to.root);
+      const target = this.#openRoot(to, 'write');
       try {
         return dir.rename(rel, target, relativeTo(to.root, to.canonical));
       } finally {
@@ -448,19 +490,57 @@ export class ScopedFileSystem extends FileSystem {
   /** Check `path` for a following or non-following operation. */
   async #locate(path: Path | string, access: ScopeAccess, follow: boolean): Promise<Location> {
     const text = this.#absolute(path, access);
+    const roots = (await this.#pins)[access];
     const parent = dirname(text).toString();
     const name = basename(text);
     let canonical: string | null;
     if (follow || parent === text || name === '' || name === '.' || name === '..') {
-      canonical = await this.#canonicalTarget(text);
+      canonical = await this.#canonicalTarget(text, roots);
     } else {
-      const canonicalParent = await this.#canonicalTarget(parent);
+      const canonicalParent = await this.#canonicalTarget(parent, roots);
       canonical = canonicalParent === null ? null : join(canonicalParent, name).toString();
     }
     if (canonical === null) throw new FileSystemScopeError(String(path), access);
-    const root = await this.#rootOf(access, canonical);
-    if (root === null) throw new FileSystemScopeError(String(path), access);
-    return { path: text, canonical, root };
+    const pin = this.#rootOf(roots, canonical);
+    if (pin === null) throw new FileSystemScopeError(String(path), access);
+    return { path: text, canonical, root: pin.canonical, pin, follow };
+  }
+
+  /**
+   * Open a location's root on the host disk without following links, failing
+   * closed when the root is missing or no longer the directory pinned.
+   */
+  #openRoot(at: Location, access: ScopeAccess): ConfinedDirectory {
+    let dir: ConfinedDirectory;
+    try {
+      dir = ConfinedDirectory.openExact(at.root);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ENOENT') throw new FileSystemScopeError(at.path, access);
+      if (code === 'ELOOP' || code === 'ENOTDIR') {
+        throw new FileSystemScopeError(at.path, access, 'a granted root was replaced');
+      }
+      throw error;
+    }
+    const pinned = at.pin.identity;
+    if (pinned) {
+      const current = dir.identity();
+      if (current.dev !== pinned.dev || current.ino !== pinned.ino) {
+        dir.close();
+        throw new FileSystemScopeError(at.path, access, 'a granted root was replaced');
+      }
+    }
+    return dir;
+  }
+
+  /** Whether `at` no longer checks out the same way: a swap, not a plain error. */
+  async #changed(at: Location, access: ScopeAccess): Promise<boolean> {
+    try {
+      const again = await this.#locate(at.path, access, at.follow);
+      return again.canonical !== at.canonical || again.root !== at.root;
+    } catch {
+      return true;
+    }
   }
 
   /**
@@ -474,21 +554,16 @@ export class ScopedFileSystem extends FileSystem {
     fallback?: () => Promise<T>,
   ): Promise<T> {
     if (!this.#hostDisk && fallback) return fallback();
-    let dir: ConfinedDirectory;
-    try {
-      dir = ConfinedDirectory.open(at.root);
-    } catch (error) {
-      if (missing(error)) throw new FileSystemScopeError(at.path, access);
-      throw error;
-    }
+    const dir = this.#openRoot(at, access);
     try {
       return await confined(dir, relativeTo(at.root, at.canonical));
     } catch (error) {
-      // The checked path no longer resolves without links: it changed. (Darwin
-      // reports a link where a directory is required as ENOTDIR.) A path that
-      // was never valid fails the check above, before reaching here.
-      const code = (error as { code?: string } | null)?.code;
-      if (code === 'ELOOP' || code === 'ENOTDIR') {
+      // A link where the walk needs a directory (ELOOP, or ENOTDIR on Darwin)
+      // is either a swap since the check or an ordinary error, such as
+      // listing a file. Only a path that no longer checks out the same way is
+      // reported as changed.
+      const code = errorCode(error);
+      if ((code === 'ELOOP' || code === 'ENOTDIR') && (await this.#changed(at, access))) {
         throw new FileSystemScopeError(at.path, access, 'changed while it was being checked');
       }
       throw error;
@@ -506,19 +581,25 @@ export class ScopedFileSystem extends FileSystem {
     return resolve(this.cwd, text).toString();
   }
 
-  /** The canonical granted root containing `canonical`, or `null`. */
-  async #rootOf(access: ScopeAccess, canonical: string): Promise<string | null> {
-    for (const root of access === 'read' ? this.readRoots : this.writeRoots) {
-      let canonicalRoot: string;
-      try {
-        canonicalRoot = await this.#base.realpath(root);
-      } catch (error) {
-        if (missing(error)) continue;
-        throw error;
+  /** The pinned root containing `canonical`, or `null`. */
+  #rootOf(roots: PinnedRoot[], canonical: string): PinnedRoot | null {
+    return roots.find((root) => isWithin(canonical, root.canonical)) ?? null;
+  }
+
+  /** Resolve every root once. A root that cannot be resolved grants nothing. */
+  async #pinRoots(): Promise<PinnedRoots> {
+    const pin = async (root: string): Promise<PinnedRoot[]> => {
+      const canonical = await this.#canonicalTarget(root, null).catch(() => null);
+      if (canonical === null) return [];
+      let identity: PinnedRoot['identity'] = null;
+      if (this.#hostDisk) {
+        const stat = await this.#base.stat(canonical).catch(() => null);
+        if (stat?.isDirectory()) identity = { dev: stat.dev, ino: stat.ino };
       }
-      if (isWithin(canonical, canonicalRoot)) return canonicalRoot;
-    }
-    return null;
+      return [{ canonical, identity }];
+    };
+    const all = async (roots: readonly string[]) => (await Promise.all(roots.map(pin))).flat();
+    return { read: await all(this.readRoots), write: await all(this.writeRoots) };
   }
 
   async #isLink(path: string): Promise<boolean> {
@@ -530,19 +611,47 @@ export class ScopedFileSystem extends FileSystem {
     }
   }
 
-  /** Resolve a path that may not exist through its nearest existing ancestor. */
-  async #canonicalTarget(clean: string): Promise<string | null> {
+  /**
+   * Resolve a path that may not exist through its nearest existing ancestor.
+   *
+   * Any other failure (`ENOTDIR`, `EACCES`, ...) is reported only when the
+   * nearest resolvable ancestor is inside `roots`. Outside them it becomes
+   * `null`, the same answer as for a missing path, so failures cannot be used
+   * to probe what exists outside the scope. Pinning passes `null` roots and
+   * rejects instead.
+   */
+  async #canonicalTarget(clean: string, roots: PinnedRoot[] | null): Promise<string | null> {
     const suffix: string[] = [];
     let current = clean;
+    let failure: unknown;
     for (;;) {
+      let base: string | undefined;
       try {
-        const base = await this.#base.realpath(current);
-        return suffix.length === 0 ? base : join(base, ...suffix).toString();
+        base = await this.#base.realpath(current);
       } catch (error) {
-        if (!missing(error)) throw error;
+        if (!missing(error)) {
+          if (roots === null) throw error;
+          failure ??= error;
+        }
+      }
+      if (base !== undefined) {
+        if (failure === undefined) {
+          return suffix.length === 0 ? base : join(base, ...suffix).toString();
+        }
+        if (this.#rootOf(roots!, base)) throw failure;
+        return null;
       }
       // A dangling link would be followed by the eventual create.
-      if (await this.#isLink(current)) return null;
+      if (failure === undefined) {
+        let link = false;
+        try {
+          link = await this.#isLink(current);
+        } catch (error) {
+          if (roots === null) throw error;
+          failure = error;
+        }
+        if (link) return null;
+      }
       const parent = dirname(current).toString();
       if (parent === current) return null;
       suffix.unshift(basename(current));

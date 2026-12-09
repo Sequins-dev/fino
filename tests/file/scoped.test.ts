@@ -265,6 +265,107 @@ describe('fino:file/scoped', () => {
     t.equal(decoder.decode(await disk.readFile(`${dirs.outside}/secret.txt`)), 'secret');
   });
 
+  it('swaps a checked directory for an escaping link under every operation', async (t) => {
+    const operations: [string, (fs: ScopedFileSystem, sub: string) => Promise<unknown>][] = [
+      ['rename', (fs, sub) => fs.rename(`${sub}/a.txt`, `${sub}/b.txt`)],
+      ['symlink', (fs, sub) => fs.symlink('/etc/hosts', `${sub}/link`)],
+      ['unlink', (fs, sub) => fs.unlink(`${sub}/a.txt`)],
+      ['readdir', (fs, sub) => fs.readdir(sub)],
+      ['stat', (fs, sub) => fs.stat(`${sub}/a.txt`)],
+      ['open(r)', (fs, sub) => fs.open(`${sub}/a.txt`, 'r').then((file) => file.close())],
+    ];
+    for (const [label, operation] of operations) {
+      await using dirs = await scratch();
+      await disk.writeFile(`${dirs.root}/sub/a.txt`, encoder.encode('inside'));
+      await disk.writeFile(`${dirs.outside}/a.txt`, encoder.encode('outside'));
+      const sub = `${dirs.root}/sub`;
+      const swapped = new SwappingDisk(
+        sub,
+        async () => {
+          await disk.rename(sub, `${dirs.root}/sub-old`);
+          await disk.symlink(dirs.outside, sub);
+        },
+        true,
+      );
+      const fs = scopedFileSystem(dirs.root, {
+        access: 'read-write',
+        base: swapped as unknown as ScopedRootOptions['base'],
+      });
+      await denied(t, () => operation(fs, sub), label);
+      t.equal(swapped.swaps, 1, `${label}: the swap happened after the check`);
+      t.deepEqual(
+        (await Array.fromAsync(disk.glob('*', { cwd: dirs.outside, dot: true })))
+          .map((entry) => entry.name)
+          .sort(),
+        ['a.txt', 'secret.txt'],
+        `${label}: nothing outside changed`,
+      );
+    }
+  });
+
+  it('pins roots when the scope is created', async (t) => {
+    await using dirs = await scratch();
+    const work = `${dirs.base}/work`;
+    await disk.mkdir(work);
+    // The read root does not exist yet; the write root contains it.
+    const fs = new ScopedFileSystem({ read: [`${work}/input`], write: [work] });
+    await fs.symlink(dirs.outside, `${work}/input`);
+    await denied(t, () => fs.readFile(`${work}/input/secret.txt`), 'read through a planted root');
+    await denied(t, () => fs.readdir(`${work}/input`), 'list through a planted root');
+  });
+
+  it('fails closed when a granted root is replaced', async (t) => {
+    await using dirs = await scratch();
+    const fs = scopedFileSystem(dirs.root);
+    t.equal(decoder.decode(await fs.readFile(`${dirs.root}/inside.txt`)), 'inside');
+    await disk.rename(dirs.root, `${dirs.base}/root-old`);
+    await disk.mkdir(dirs.root);
+    await disk.writeFile(`${dirs.root}/inside.txt`, encoder.encode('replacement'));
+    await denied(t, () => fs.readFile(`${dirs.root}/inside.txt`), 'a replaced root directory');
+    await disk.rmdir(`${dirs.root}`).catch(() => {});
+    await removeTree(dirs.root);
+    await disk.symlink(dirs.outside, dirs.root);
+    await denied(t, () => fs.readFile(`${dirs.root}/secret.txt`), 'a root replaced by a link');
+  });
+
+  it('reveals nothing about paths outside the scope', async (t) => {
+    await using dirs = await scratch();
+    await disk.mkdir(`${dirs.outside}/locked`);
+    await disk.chmod(`${dirs.outside}/locked`, 0o000);
+    try {
+      const fs = scopedFileSystem(dirs.root);
+      const reasons: string[] = [];
+      for (const probe of ['secret.txt/x', 'locked/x', 'nothing/x']) {
+        const path = `${dirs.outside}/${probe}`;
+        const error = await fs.stat(path).then(
+          () => null,
+          (e: unknown) => e,
+        );
+        t.ok(error instanceof FileSystemScopeError, `${probe}: ${String(error)}`);
+        reasons.push(String((error as Error).message).replace(path, '<path>'));
+      }
+      t.equal(new Set(reasons).size, 1, `one generic denial: ${reasons.join(' | ')}`);
+    } finally {
+      await disk.chmod(`${dirs.outside}/locked`, 0o755);
+    }
+  });
+
+  it('reports ordinary errors inside the scope as themselves', async (t) => {
+    await using dirs = await scratch();
+    const fs = scopedFileSystem(dirs.root);
+    for (const [label, op] of [
+      ['readdir on a file', () => fs.readdir(`${dirs.root}/inside.txt`)],
+      ['stat beneath a file', () => fs.stat(`${dirs.root}/inside.txt/x`)],
+    ] as const) {
+      const error = await op().then(
+        () => null,
+        (e: unknown) => e,
+      );
+      t.equal((error as { code?: string } | null)?.code, 'ENOTDIR', `${label}: ${String(error)}`);
+      t.equal(error instanceof FileSystemScopeError, false, label);
+    }
+  });
+
   it('rejects paths containing NUL bytes', async (t) => {
     await using dirs = await scratch();
     const fs = scopedFileSystem(dirs.root, { access: 'read-write' });
@@ -320,14 +421,21 @@ class SwappingDisk extends DiskFileSystem {
   swaps = 0;
   #path: string;
   #swap: () => Promise<void>;
-  constructor(path: string, swap: () => Promise<void>) {
+  #prefix: boolean;
+  /** Swap once, right after resolving `path` (or, with `prefix`, anything under it). */
+  constructor(path: string, swap: () => Promise<void>, prefix = false) {
     super();
     this.#path = path;
     this.#swap = swap;
+    this.#prefix = prefix;
   }
   override async realpath(path: string): Promise<string> {
     const result = await super.realpath(path);
-    if (String(path) === this.#path && this.swaps === 0) {
+    const text = String(path);
+    const hit = this.#prefix
+      ? text.startsWith(`${this.#path}/`) || text === this.#path
+      : text === this.#path;
+    if (hit && this.swaps === 0) {
       this.swaps++;
       await this.#swap();
     }

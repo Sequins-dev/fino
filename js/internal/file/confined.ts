@@ -112,6 +112,31 @@ export class ConfinedDirectory {
     return new ConfinedDirectory(fd, path);
   }
 
+  /**
+   * Open the existing absolute directory `path` without following a link at
+   * any component, so a root replaced by a link fails (`ELOOP`, or
+   * `ENOTDIR` on Darwin) instead of being followed.
+   */
+  static openExact(path: string): ConfinedDirectory {
+    let fd = lib.symbols.open(cstr('/'), DIRECTORY_FLAGS, 0) as number;
+    if (fd < 0) throwErrno('open', '/');
+    for (const part of path.split('/').filter((piece) => piece !== '')) {
+      const next = lib.symbols.openat(fd, cstr(part), DIRECTORY_FLAGS, 0) as number;
+      const errno = lastErrno();
+      lib.symbols.close(fd);
+      if (next < 0) throwErrnoCode('openat', path, errno);
+      fd = next;
+    }
+    return new ConfinedDirectory(fd, path);
+  }
+
+  /** Device and inode of the root directory, to detect a replaced root. */
+  identity(): { dev: number; ino: number } {
+    this.#assertOpen();
+    const stat = this.#fstat(this.#fd, '.');
+    return { dev: stat.dev, ino: stat.ino };
+  }
+
   /** Create each missing directory along `relative`, refusing symbolic links. */
   ensureDirectory(relative: string): void {
     const parts = components(relative);

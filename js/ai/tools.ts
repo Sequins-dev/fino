@@ -336,19 +336,39 @@ export function readFileTool(opts: WorkspaceToolOptions): Tool {
 /**
  * Walk regular files beneath `dir` in name order, without following links or
  * entering skipped dirs. Sorting makes results independent of directory order.
+ * A file `dir` yields itself. Subdirectories that cannot be read are skipped
+ * rather than ending the walk.
  */
 async function* walkFiles(
   files: ScopedFileSystem,
   dir: string,
   signal: AbortSignal,
+  top = true,
 ): AsyncGenerator<string> {
-  const entries = await files.readdir(dir);
+  if (top && (await files.stat(dir)).isFile()) {
+    yield dir;
+    return;
+  }
+  let entries: Awaited<ReturnType<ScopedFileSystem['readdir']>>;
+  try {
+    entries = await files.readdir(dir);
+  } catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    if (
+      !top &&
+      (code === 'EACCES' || code === 'EPERM') &&
+      !(error instanceof FileSystemScopeError)
+    ) {
+      return;
+    }
+    throw error;
+  }
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const entry of entries) {
     signal.throwIfAborted();
     const path = join(dir, entry.name).toString();
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(files, path, signal);
+      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(files, path, signal, false);
     } else if (entry.isFile()) {
       yield path;
     }
@@ -359,7 +379,8 @@ async function* walkFiles(
  * Build `search_files`: grep beneath a directory with a regular expression.
  *
  * The walk starts at `path` (default `cwd`), which must be beneath a read
- * root. It never follows links, so it cannot leave that directory, and it
+ * root; a file `path` searches just that file. It never follows links, so
+ * it cannot leave that directory, skips subdirectories it cannot read, and
  * skips VCS metadata and common build output, files over 1 MiB, and files
  * with NUL bytes in their first 4 KiB. Results are capped at 200 matches.
  * Read-only.
