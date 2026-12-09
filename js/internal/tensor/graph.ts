@@ -134,6 +134,23 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+/**
+ * A frozen copy of attributes already proven plain data. Most operations
+ * carry a few numbers or strings, which a shallow copy captures without the
+ * cost of a structured clone on every node.
+ */
+function copyAttrs(attrs: Attrs): Attrs {
+  let flat = true;
+  for (const key in attrs) {
+    const value = attrs[key];
+    if (value !== null && typeof value === 'object') {
+      flat = false;
+      break;
+    }
+  }
+  return flat ? Object.freeze({ ...attrs }) : deepFreeze(structuredClone(attrs));
+}
+
 let nextId = 0;
 
 /** One value in the graph: an operation applied to operands, or a realized leaf. */
@@ -164,7 +181,7 @@ export class Node {
     this.attrText = canonicalText(inferred.attrs);
     // Frozen all the way down: attributes decide what `run` computes and
     // what the plan hash says, and graph views hand them out.
-    this.attrs = deepFreeze(structuredClone(inferred.attrs));
+    this.attrs = copyAttrs(inferred.attrs);
     this.shape = Object.freeze([...inferred.shape]);
     this.dtype = inferred.dtype;
     this.backend = backend;

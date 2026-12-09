@@ -316,6 +316,29 @@ describe('Request / Response basics', { exclusive: true }, () => {
     t.ok(response.endsWith('got it'), 'body correct');
     await server.close();
   });
+  it('a fixed-length request body cut short by EOF fails instead of reading short', async (t) => {
+    let outcome = 'handler never ran';
+    const settled = Promise.withResolvers<void>();
+    const server = serveHttp({ port: 0 }, (async (req: Request) => {
+      try {
+        outcome = `resolved "${await req.text()}"`;
+      } catch (error) {
+        outcome = String(error);
+      }
+      settled.resolve();
+      return new Response('done');
+    }) as never);
+    try {
+      const raw = `POST / HTTP/1.1\r\nHost: localhost:${server.port}\r\nContent-Length: 10\r\n\r\nhello`;
+      await roundtrip(server.port, raw).catch(() => '');
+      const timer = loop.timeout(5_000);
+      await Promise.race([settled.promise, timer]);
+      timer.cancel();
+      t.ok(/5 body bytes left/.test(outcome), `the handler sees the truncation: ${outcome}`);
+    } finally {
+      await server.close();
+    }
+  });
   it('handler throws → 500 response', async (t) => {
     const server = serveHttp({ port: 0 }, async (_req) => {
       throw new Error('boom');

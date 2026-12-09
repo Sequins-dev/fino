@@ -129,4 +129,16 @@ describe('tensor plans', () => {
     t.deepEqual(custom.node.attrs.axes, [0]);
     t.ok(Object.isFrozen(custom.node.attrs));
   });
+
+  it('copies flat attributes too, keeping -0 and NaN', (t) => {
+    const attrs: Record<string, unknown> = { dtype: 'f64', scale: -0, offset: NaN };
+    const x = full(cpu, [2], 1, 'f32');
+    const custom = compose('cast', [x], attrs);
+    attrs.dtype = 'i32';
+    t.equal(custom.node.attrs.dtype, 'f64');
+    t.ok(Object.is(custom.node.attrs.scale, -0));
+    t.ok(Number.isNaN(custom.node.attrs.offset));
+    t.ok(Object.isFrozen(custom.node.attrs));
+    t.ok(custom.node.attrs !== attrs, 'the node holds its own copy');
+  });
 });

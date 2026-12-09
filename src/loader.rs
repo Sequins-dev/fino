@@ -1097,8 +1097,20 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/blas", "internal/tensor/blas"),
     source_builtin!("internal:tensor/quant-wasm", "internal/tensor/quant-wasm"),
     source_builtin!("internal:tensor/cpu-simd", "internal/tensor/cpu-simd"),
+    source_builtin!("internal:tensor/attention", "internal/tensor/attention"),
+    source_builtin!(
+        "internal:tensor/attention-reference",
+        "internal/tensor/attention-reference"
+    ),
+    source_builtin!(
+        "internal:tensor/attention-wasm",
+        "internal/tensor/attention-wasm"
+    ),
     source_builtin!("internal:wasm/writer", "internal/wasm/writer"),
     source_builtin!("internal:wasm/arena", "internal/wasm/arena"),
+    source_builtin!("internal:wasm/pool-protocol", "internal/wasm/pool-protocol"),
+    source_builtin!("internal:wasm/pool", "internal/wasm/pool"),
+    source_builtin!("internal:wasm/pool-worker", "internal/wasm/pool-worker"),
     source_builtin!("internal:tensor/conformance", "internal/tensor/conformance"),
     source_builtin!(
         "internal:tensor/nn/parameter",
@@ -1203,6 +1215,15 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/format/gguf/container"
     ),
     source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
+    source_builtin!("internal:llm/vocab", "internal/llm/vocab"),
+    source_builtin!("internal:llm/spec", "internal/llm/spec"),
+    source_builtin!("internal:llm/registry", "internal/llm/registry"),
+    source_builtin!("internal:llm/gguf-spec", "internal/llm/gguf-spec"),
+    source_builtin!("internal:llm/hf-spec", "internal/llm/hf-spec"),
+    source_builtin!("internal:llm/blocks", "internal/llm/blocks"),
+    source_builtin!("internal:llm/decoder", "internal/llm/decoder"),
+    source_builtin!("internal:llm/llama", "internal/llm/llama"),
+    source_builtin!("internal:llm/generate", "internal/llm/generate"),
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),

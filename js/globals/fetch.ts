@@ -167,6 +167,12 @@ export interface FetchResponseMetadata {
   localAddress: unknown | null;
   remoteAddress: unknown | null;
   alpnProtocol: string | null;
+  /**
+   * Resolves once the transport has delivered the whole body and rejects when
+   * its stream or connection fails, without anything reading the body. Absent
+   * where the transport only learns that by reading (HTTP/1.1).
+   */
+  bodyClosed?: Promise<void> | null;
 }
 /** Read transport metadata recorded by the fetch implementation. @internal */
 export function _getFetchResponseMetadata(response: Response): FetchResponseMetadata | null {
@@ -1034,6 +1040,9 @@ async function _singleFetchH3(
         localAddress: entry.conn.localAddress,
         remoteAddress: entry.conn.remoteAddress,
         alpnProtocol: 'h3',
+        bodyClosed:
+          ((response as any).__h3Body as { closed?: Promise<void> } | null | undefined)?.closed ??
+          null,
       });
       return built;
     } catch (error) {
@@ -1059,6 +1068,9 @@ function _outgoingRequest(url: string, options: H3RequestOptions): Request {
     method: options.method,
     headers: options.headers,
     body: options.body !== null ? (options.body as any) : undefined,
+    // fetch() already enforced the caller's duplex opt-in; this Request only
+    // derives header fields and never reads the body.
+    duplex: 'half',
   } as any);
   _appendTrustedHeaders(request, options.trustedHeaders);
   // Accept-Encoding is a forbidden request header, so the Request guard drops

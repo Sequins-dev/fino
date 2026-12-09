@@ -822,6 +822,7 @@ export class H2PoolEntry {
           localAddress: null,
           remoteAddress: null,
           alpnProtocol: 'h2',
+          bodyClosed: hasBody ? s.body.closed : null,
         },
       });
       s.responseResolved = true;

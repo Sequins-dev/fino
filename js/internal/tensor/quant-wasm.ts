@@ -125,6 +125,18 @@ export function buildQuantKernels(
   maximumPages: number,
   f16Table: number,
 ): Readonly<Record<string, QuantKernel>> {
+  const instance = new WebAssembly.Instance(
+    new WebAssembly.Module(quantKernelModule(maximumPages, f16Table) as BufferSource),
+    { env: { memory } },
+  );
+  return Object.freeze({ ...(instance.exports as Record<string, QuantKernel>) });
+}
+
+/**
+ * The binary of the module {@link buildQuantKernels} instantiates: one export
+ * per type in {@link WASM_QUANT_TYPES}, importing a shared `env.memory`.
+ */
+export function quantKernelModule(maximumPages: number, f16Table: number): Uint8Array {
   const module = new WasmModule();
   module.importMemory('env', 'memory', { initial: 1, maximum: maximumPages, shared: true });
   const PARAMS = new Array(10).fill('i32') as 'i32'[];
@@ -143,13 +155,7 @@ export function buildQuantKernels(
   }
   module.function('F32', PARAMS, [], (code) => floatKernel(code, f16Table, false));
   module.function('F16', PARAMS, [], (code) => floatKernel(code, f16Table, true));
-  const instance = new WebAssembly.Instance(
-    new WebAssembly.Module(module.encode() as BufferSource),
-    {
-      env: { memory },
-    },
-  );
-  return Object.freeze({ ...(instance.exports as Record<string, QuantKernel>) });
+  return module.encode();
 }
 
 // Parameter indices shared by every kernel.
@@ -164,29 +170,36 @@ const K = 7;
 const J0 = 8;
 const J1 = 9;
 
-/** Locals a block body may use. */
+/** Weight rows computed together, sharing each load of `x`. */
+const GROUP = 4;
+
+/**
+ * Locals a block body may use; `wb`, `acc`, `fs`, `isum`, and `imin` have one
+ * entry per weight row in the group.
+ */
 interface BlockLocals {
   readonly table: number;
-  /** Byte offset of the current block in the weight row. */
-  readonly wb: number;
+  /** Byte offsets of the current block in each weight row. */
+  readonly wb: readonly number[];
   /** Byte offset of the current block's first value in the quantized row of `x`. */
   readonly xq: number;
   /** Byte offset of the block's first `x` scale. */
   readonly xs: number;
   /** Byte offset of the block's first 16-value byte sum. */
   readonly xb: number;
-  readonly acc: number;
-  readonly fs: number;
+  readonly acc: readonly number[];
+  readonly fs: readonly number[];
   /** A block's integer sums, before its scale. */
-  readonly isum: number;
+  readonly isum: readonly number[];
   /** A block's integer zero-point or min correction, before its scale. */
-  readonly imin: number;
+  readonly imin: readonly number[];
   readonly v: readonly number[];
   readonly f: readonly number[];
   readonly i: readonly number[];
 }
 
-type BlockBody = (code: WasmCode, l: BlockLocals) => void;
+/** Adds one block of every row in a group of `rows` weight rows into their accumulators. */
+type BlockBody = (code: WasmCode, l: BlockLocals, rows: number) => void;
 
 const ZERO = new Uint8Array(16);
 
@@ -201,35 +214,31 @@ function half(code: WasmCode, table: number, address: number, offset: number): v
 }
 
 // acc += f32(isum on the stack) * scale (the f32 in local `scale`).
-function accumulate(code: WasmCode, l: BlockLocals, scale: number): void {
+function accumulate(code: WasmCode, acc: number, scale: number): void {
   code.op('f32x4.convert_i32x4_s').get(scale).op('f32x4.splat').op('f32x4.mul');
-  code.get(l.acc).op('f32x4.add').set(l.acc);
+  code.get(acc).op('f32x4.add').set(acc);
 }
 
-// fs -= scale * factor * (byte sums at xb + offset .. as i32, `count` of them)
-function subtractSums(
-  code: WasmCode,
-  l: BlockLocals,
-  scale: number,
-  factor: number,
-  offset: number,
-  count: number,
-): void {
-  code.get(l.fs).get(scale);
-  if (factor !== 1) code.f32(factor).op('f32.mul');
+// fs -= scale * sum, both f32 locals.
+function subtract(code: WasmCode, fs: number, scale: number, sum: number): void {
+  code.get(fs).get(scale).get(sum).op('f32.mul').op('f32.sub').set(fs);
+}
+
+// The i32 sum of `count` i32 byte sums at xb + offset, left on the stack.
+function byteSums(code: WasmCode, l: BlockLocals, offset: number, count: number): void {
   code.get(l.xb).mem('i32.load', { offset });
   for (let c = 1; c < count; c++)
     code
       .get(l.xb)
       .mem('i32.load', { offset: offset + 4 * c })
       .op('i32.add');
-  code.op('f32.convert_i32_s').op('f32.mul').op('f32.sub').set(l.fs);
 }
 
 /**
- * The shared loop: for each weight row j in [j0, j1), each row r of x, the
- * blocks of the row; `body` adds one block (of `values` values and `bytes`
- * bytes) into `acc` and `fs`. `x` has one scale per `span` values.
+ * The shared loop: for each group of weight rows in [j0, j1) (four at a time,
+ * then one at a time), each row r of x, the blocks of the rows; `body` adds
+ * one block (of `values` values and `bytes` bytes) into each row's `acc` and
+ * `fs`. `x` has one scale per `span` values.
  */
 function quantizedKernel(
   code: WasmCode,
@@ -244,28 +253,39 @@ function quantizedKernel(
   const b = code.local('i32');
   const blocks = code.local('i32');
   const rowBytes = code.local('i32');
-  const wrow = code.local('i32');
+  const last = code.local('i32');
+  const perRow = (type: 'i32' | 'f32' | 'v128') =>
+    Array.from({ length: GROUP }, () => code.local(type));
   const l: BlockLocals = {
     table,
-    wb: code.local('i32'),
+    wb: perRow('i32'),
     xq: code.local('i32'),
     xs: code.local('i32'),
     xb: code.local('i32'),
-    acc: code.local('v128'),
-    fs: code.local('f32'),
-    isum: code.local('v128'),
-    imin: code.local('i32'),
+    acc: perRow('v128'),
+    fs: perRow('f32'),
+    isum: perRow('v128'),
+    imin: perRow('i32'),
     v: Array.from({ length: 8 }, () => code.local('v128')),
-    f: Array.from({ length: 4 }, () => code.local('f32')),
+    f: Array.from({ length: 6 }, () => code.local('f32')),
     i: Array.from({ length: 4 }, () => code.local('i32')),
   };
   code.get(K).i32(Math.log2(values)).op('i32.shr_u').set(blocks);
   code.get(blocks).i32(bytes).op('i32.mul').set(rowBytes);
-  code.for(j, { local: J0 }, { local: J1 }, 1, () => {
-    code.get(W).get(j).get(rowBytes).op('i32.mul').op('i32.add').set(wrow);
+  const group = (rows: number) => {
     code.for(r, 0, { local: ROWS }, 1, () => {
-      code.v128(ZERO).set(l.acc).f32(0).set(l.fs);
-      code.get(wrow).set(l.wb);
+      for (let g = 0; g < rows; g++) {
+        code.v128(ZERO).set(l.acc[g]!).f32(0).set(l.fs[g]!);
+        code
+          .get(W)
+          .get(j)
+          .i32(g)
+          .op('i32.add')
+          .get(rowBytes)
+          .op('i32.mul')
+          .op('i32.add')
+          .set(l.wb[g]!);
+      }
       // x row r: bytes at X + r*k, scales at XS + r*(k/span)*4, sums at XB + r*(k/16)*4.
       code.get(X).get(r).get(K).op('i32.mul').op('i32.add').set(l.xq);
       code
@@ -279,8 +299,8 @@ function quantizedKernel(
         .set(l.xs);
       code.get(XB).get(r).get(K).op('i32.mul').i32(2).op('i32.shr_u').op('i32.add').set(l.xb);
       code.for(b, 0, { local: blocks }, 1, () => {
-        body(code, l);
-        code.get(l.wb).i32(bytes).op('i32.add').set(l.wb);
+        body(code, l, rows);
+        for (let g = 0; g < rows; g++) code.get(l.wb[g]!).i32(bytes).op('i32.add').set(l.wb[g]!);
         code.get(l.xq).i32(values).op('i32.add').set(l.xq);
         code
           .get(l.xs)
@@ -293,19 +313,22 @@ function quantizedKernel(
           .op('i32.add')
           .set(l.xb);
       });
-      storeResult(code, l, j, r);
+      for (let g = 0; g < rows; g++) {
+        // out[r * n + j + g] = hsum(acc) + fs
+        code.get(OUT).get(r).get(N).op('i32.mul').get(j).op('i32.add').i32(g).op('i32.add');
+        code.i32(2).op('i32.shl').op('i32.add');
+        hsum(code, l.acc[g]!);
+        code.get(l.fs[g]!).op('f32.add').mem('f32.store');
+      }
     });
-  });
+  };
+  // Whole groups, then the remaining rows one at a time.
+  code.get(J1).get(J0).op('i32.sub').i32(-GROUP).op('i32.and').get(J0).op('i32.add').set(last);
+  code.for(j, { local: J0 }, { local: last }, GROUP, () => group(GROUP));
+  code.for(j, { local: last }, { local: J1 }, 1, () => group(1));
 }
 
-// out[r * n + j] = hsum(acc) + fs.
-function storeResult(code: WasmCode, l: BlockLocals, j: number, r: number): void {
-  code.get(OUT).get(r).get(N).op('i32.mul').get(j).op('i32.add').i32(2).op('i32.shl').op('i32.add');
-  hsum(code, l.acc);
-  code.get(l.fs).op('f32.add').mem('f32.store');
-}
-
-function hsum(code: WasmCode, v: number): void {
+export function hsum(code: WasmCode, v: number): void {
   code.get(v).lane('f32x4.extract_lane', 0);
   code.get(v).lane('f32x4.extract_lane', 1).op('f32.add');
   code.get(v).lane('f32x4.extract_lane', 2).op('f32.add');
@@ -313,87 +336,98 @@ function hsum(code: WasmCode, v: number): void {
 }
 
 // Q4_0: f16 d, 16 bytes of nibbles; values 0..15 are low nibbles, 16..31 high; value = d * (q - 8).
-const q4_0Block: BlockBody = (code, l) => {
-  const [q] = l.v;
-  const [scale] = l.f;
-  half(code, l.table, l.wb, 0);
-  code.get(l.xs).mem('f32.load').op('f32.mul').set(scale!);
-  code.get(l.wb).mem('v128.load', { offset: 2, align: 0 }).set(q!);
-  code.get(l.xq).mem('v128.load', { align: 0 });
-  code.get(q!).v128(splat8(0x0f)).op('v128.and');
-  code.get(l.xq).mem('v128.load', { offset: 16, align: 0 });
-  code.get(q!).i32(4).op('i8x16.shr_u');
-  code
-    .v128(ZERO)
-    .op('i32x4.relaxed_dot_i8x16_i7x16_add_s')
-    .op('i32x4.relaxed_dot_i8x16_i7x16_add_s');
-  accumulate(code, l, scale!);
-  subtractSums(code, l, scale!, 8, 0, 2);
+const q4_0Block: BlockBody = (code, l, rows) => {
+  const [x0, x1, q] = l.v;
+  const [dx, sum, scale] = l.f;
+  code.get(l.xs).mem('f32.load').set(dx!);
+  code.get(l.xq).mem('v128.load', { align: 0 }).set(x0!);
+  code.get(l.xq).mem('v128.load', { offset: 16, align: 0 }).set(x1!);
+  byteSums(code, l, 0, 2);
+  code.op('f32.convert_i32_s').f32(8).op('f32.mul').set(sum!);
+  for (let g = 0; g < rows; g++) {
+    half(code, l.table, l.wb[g]!, 0);
+    code.get(dx!).op('f32.mul').set(scale!);
+    code.get(l.wb[g]!).mem('v128.load', { offset: 2, align: 0 }).set(q!);
+    code.get(x0!).get(q!).v128(splat8(0x0f)).op('v128.and');
+    code.get(x1!).get(q!).i32(4).op('i8x16.shr_u');
+    code
+      .v128(ZERO)
+      .op('i32x4.relaxed_dot_i8x16_i7x16_add_s')
+      .op('i32x4.relaxed_dot_i8x16_i7x16_add_s');
+    accumulate(code, l.acc[g]!, scale!);
+    subtract(code, l.fs[g]!, scale!, sum!);
+  }
 };
 
 // Q8_0: f16 d, 32 signed bytes; value = d * q.
-const q8_0Block: BlockBody = (code, l) => {
-  const [w, x] = l.v;
-  const [scale] = l.f;
-  half(code, l.table, l.wb, 0);
-  code.get(l.xs).mem('f32.load').op('f32.mul').set(scale!);
-  for (const half16 of [0, 16]) {
-    code
-      .get(l.wb)
-      .mem('v128.load', { offset: 2 + half16, align: 0 })
-      .set(w!);
-    code.get(l.xq).mem('v128.load', { offset: half16, align: 0 }).set(x!);
-    code.get(w!).get(x!).op('i16x8.extmul_low_i8x16_s');
-    code.get(w!).get(x!).op('i16x8.extmul_high_i8x16_s');
-    code.op('i16x8.add').op('i32x4.extadd_pairwise_i16x8_s');
+const q8_0Block: BlockBody = (code, l, rows) => {
+  const [x0, x1, w] = l.v;
+  const [dx, scale] = l.f;
+  code.get(l.xs).mem('f32.load').set(dx!);
+  code.get(l.xq).mem('v128.load', { align: 0 }).set(x0!);
+  code.get(l.xq).mem('v128.load', { offset: 16, align: 0 }).set(x1!);
+  for (let g = 0; g < rows; g++) {
+    half(code, l.table, l.wb[g]!, 0);
+    code.get(dx!).op('f32.mul').set(scale!);
+    for (const [offset, x] of [
+      [2, x0!],
+      [18, x1!],
+    ] as const) {
+      code.get(l.wb[g]!).mem('v128.load', { offset, align: 0 }).set(w!);
+      code.get(w!).get(x).op('i16x8.extmul_low_i8x16_s');
+      code.get(w!).get(x).op('i16x8.extmul_high_i8x16_s');
+      code.op('i16x8.add').op('i32x4.extadd_pairwise_i16x8_s');
+    }
+    code.op('i32x4.add');
+    accumulate(code, l.acc[g]!, scale!);
   }
-  code.op('i32x4.add');
-  accumulate(code, l, scale!);
 };
 
 // isum += (i32x4 on the stack) * the i32 in local `scale`.
-function scaleInto(code: WasmCode, l: BlockLocals, scale: number): void {
+function scaleInto(code: WasmCode, isum: number, scale: number): void {
   code.get(scale).op('i32x4.splat').op('i32x4.mul');
-  code.get(l.isum).op('i32x4.add').set(l.isum);
+  code.get(isum).op('i32x4.add').set(isum);
 }
 
-// End a K-quant block: acc += f32(isum) * scale, fs -= minScale * f32(imin).
-function finishBlock(code: WasmCode, l: BlockLocals, scale: number, minScale: number): void {
-  code.get(l.isum);
-  accumulate(code, l, scale);
-  code.get(l.fs).get(minScale).get(l.imin).op('f32.convert_i32_s').op('f32.mul').op('f32.sub');
-  code.set(l.fs);
+// End row g's K-quant block: acc += f32(isum) * scale, fs -= minScale * f32(imin).
+function finishBlock(
+  code: WasmCode,
+  l: BlockLocals,
+  g: number,
+  scale: number,
+  minScale: number,
+): void {
+  code.get(l.isum[g]!);
+  accumulate(code, l.acc[g]!, scale);
+  code.get(l.fs[g]!).get(minScale).get(l.imin[g]!).op('f32.convert_i32_s').op('f32.mul');
+  code.op('f32.sub').set(l.fs[g]!);
 }
 
 // Q4_K: f16 d, f16 dmin, 12 bytes of packed 6-bit scales and mins, 128 bytes of nibbles.
 // Sub-block s (32 values) is d * sc[s] * q - dmin * m[s]. As in ggml, the
 // scales and mins multiply the integer sums, and d and dmin meet the block's
 // Q8_K scale once.
-const q4KBlock: BlockBody = (code, l) => {
-  const [lo0, hi0, lo1, hi1] = l.v;
-  const [d, dmin] = l.f;
-  const [sc, m] = l.i;
-  half(code, l.table, l.wb, 0);
-  code.get(l.xs).mem('f32.load').op('f32.mul').set(d!);
-  half(code, l.table, l.wb, 2);
-  code.get(l.xs).mem('f32.load').op('f32.mul').set(dmin!);
-  code.v128(ZERO).set(l.isum).i32(0).set(l.imin);
-  const scaleByte = (index: number) => code.get(l.wb).mem('i32.load8_u', { offset: 4 + index });
-  for (let c = 0; c < 4; c++) {
+const q4KBlock: BlockBody = (code, l, rows) => {
+  const [x0, x1, qa, qb] = l.v;
+  const [dx, d, dmin] = l.f;
+  const [sc, m, sum] = l.i;
+  for (let g = 0; g < rows; g++) code.v128(ZERO).set(l.isum[g]!).i32(0).set(l.imin[g]!);
+  for (let s = 0; s < 8; s++) {
+    const c = s >> 1;
+    const high = (s & 1) === 1;
     code
-      .get(l.wb)
-      .mem('v128.load', { offset: 16 + 32 * c, align: 0 })
-      .set(hi0!);
+      .get(l.xq)
+      .mem('v128.load', { offset: 32 * s, align: 0 })
+      .set(x0!);
     code
-      .get(l.wb)
-      .mem('v128.load', { offset: 32 + 32 * c, align: 0 })
-      .set(hi1!);
-    code.get(hi0!).v128(splat8(0x0f)).op('v128.and').set(lo0!);
-    code.get(hi1!).v128(splat8(0x0f)).op('v128.and').set(lo1!);
-    code.get(hi0!).i32(4).op('i8x16.shr_u').set(hi0!);
-    code.get(hi1!).i32(4).op('i8x16.shr_u').set(hi1!);
-    for (const h of [0, 1]) {
-      const s = 2 * c + h;
+      .get(l.xq)
+      .mem('v128.load', { offset: 32 * s + 16, align: 0 })
+      .set(x1!);
+    byteSums(code, l, 8 * s, 2);
+    code.set(sum!);
+    for (let g = 0; g < rows; g++) {
+      const wb = l.wb[g]!;
+      const scaleByte = (index: number) => code.get(wb).mem('i32.load8_u', { offset: 4 + index });
       if (s < 4) {
         scaleByte(s).i32(63).op('i32.and').set(sc!);
         scaleByte(s + 4)
@@ -417,80 +451,93 @@ const q4KBlock: BlockBody = (code, l) => {
         scaleByte(s).i32(6).op('i32.shr_u').i32(4).op('i32.shl').op('i32.or').set(m!);
       }
       code
-        .get(l.xq)
-        .mem('v128.load', { offset: 32 * s, align: 0 })
-        .get(h ? hi0! : lo0!);
+        .get(wb)
+        .mem('v128.load', { offset: 16 + 32 * c, align: 0 })
+        .set(qa!);
       code
-        .get(l.xq)
-        .mem('v128.load', { offset: 32 * s + 16, align: 0 })
-        .get(h ? hi1! : lo1!);
+        .get(wb)
+        .mem('v128.load', { offset: 32 + 32 * c, align: 0 })
+        .set(qb!);
+      const nibbles = (v: number) => {
+        code.get(v);
+        if (high) code.i32(4).op('i8x16.shr_u');
+        else code.v128(splat8(0x0f)).op('v128.and');
+      };
+      code.get(x0!);
+      nibbles(qa!);
+      code.get(x1!);
+      nibbles(qb!);
       code
         .v128(ZERO)
         .op('i32x4.relaxed_dot_i8x16_i7x16_add_s')
         .op('i32x4.relaxed_dot_i8x16_i7x16_add_s');
-      scaleInto(code, l, sc!);
+      scaleInto(code, l.isum[g]!, sc!);
       // imin += m[s] * (the byte sums of sub-block s's two halves)
-      code.get(l.imin).get(m!);
-      code.get(l.xb).mem('i32.load', { offset: 8 * s });
-      code
-        .get(l.xb)
-        .mem('i32.load', { offset: 8 * s + 4 })
-        .op('i32.add');
-      code.op('i32.mul').op('i32.add').set(l.imin);
+      code.get(l.imin[g]!).get(m!).get(sum!).op('i32.mul').op('i32.add').set(l.imin[g]!);
     }
   }
-  finishBlock(code, l, d!, dmin!);
+  code.get(l.xs).mem('f32.load').set(dx!);
+  for (let g = 0; g < rows; g++) {
+    half(code, l.table, l.wb[g]!, 0);
+    code.get(dx!).op('f32.mul').set(d!);
+    half(code, l.table, l.wb[g]!, 2);
+    code.get(dx!).op('f32.mul').set(dmin!);
+    finishBlock(code, l, g, d!, dmin!);
+  }
 };
 
 // Q6_K: 128 bytes of low nibbles, 64 bytes of high bit pairs, 16 signed scales, f16 d.
 // Each 16 values share a scale; value = d * sc * (q - 32) with q six bits.
-const q6KBlock: BlockBody = (code, l) => {
+const q6KBlock: BlockBody = (code, l, rows) => {
   const [qa, qb, qh, q] = l.v;
   const [d] = l.f;
   const [sc] = l.i;
-  half(code, l.table, l.wb, 208);
-  code.get(l.xs).mem('f32.load').op('f32.mul').set(d!);
-  code.v128(ZERO).set(l.isum).i32(0).set(l.imin);
   const mask = (value: number) => code.v128(splat8(value)).op('v128.and');
-  for (const h of [0, 1]) {
-    for (const l0 of [0, 16]) {
-      code
-        .get(l.wb)
-        .mem('v128.load', { offset: 64 * h + l0, align: 0 })
-        .set(qa!);
-      code
-        .get(l.wb)
-        .mem('v128.load', { offset: 64 * h + 32 + l0, align: 0 })
-        .set(qb!);
-      code
-        .get(l.wb)
-        .mem('v128.load', { offset: 128 + 32 * h + l0, align: 0 })
-        .set(qh!);
-      for (let g = 0; g < 4; g++) {
-        // Low four bits from qa or qb, high two from qh.
-        code.get(g % 2 === 0 ? qa! : qb!);
-        if (g < 2) mask(0x0f);
-        else code.i32(4).op('i8x16.shr_u');
-        code.get(qh!);
-        if (g > 0) code.i32(2 * g).op('i8x16.shr_u');
-        mask(0x03);
-        code.i32(4).op('i8x16.shl').op('v128.or').set(q!);
-        const e0 = 128 * h + 32 * g + l0;
+  for (let g = 0; g < rows; g++) {
+    const wb = l.wb[g]!;
+    code.v128(ZERO).set(l.isum[g]!).i32(0).set(l.imin[g]!);
+    for (const h of [0, 1]) {
+      for (const l0 of [0, 16]) {
         code
-          .get(l.wb)
-          .mem('i32.load8_s', { offset: 192 + 8 * h + l0 / 16 + 2 * g })
-          .set(sc!);
-        code.get(l.xq).mem('v128.load', { offset: e0, align: 0 }).get(q!).v128(ZERO);
-        code.op('i32x4.relaxed_dot_i8x16_i7x16_add_s');
-        scaleInto(code, l, sc!);
-        // imin += 32 * sc * (the byte sum of these 16 values)
-        code.get(l.imin).get(sc!);
-        code.get(l.xb).mem('i32.load', { offset: 4 * (e0 / 16) });
-        code.op('i32.mul').i32(5).op('i32.shl').op('i32.add').set(l.imin);
+          .get(wb)
+          .mem('v128.load', { offset: 64 * h + l0, align: 0 })
+          .set(qa!);
+        code
+          .get(wb)
+          .mem('v128.load', { offset: 64 * h + 32 + l0, align: 0 })
+          .set(qb!);
+        code
+          .get(wb)
+          .mem('v128.load', { offset: 128 + 32 * h + l0, align: 0 })
+          .set(qh!);
+        for (let part = 0; part < 4; part++) {
+          // Low four bits from qa or qb, high two from qh.
+          code.get(part % 2 === 0 ? qa! : qb!);
+          if (part < 2) mask(0x0f);
+          else code.i32(4).op('i8x16.shr_u');
+          code.get(qh!);
+          if (part > 0) code.i32(2 * part).op('i8x16.shr_u');
+          mask(0x03);
+          code.i32(4).op('i8x16.shl').op('v128.or').set(q!);
+          const e0 = 128 * h + 32 * part + l0;
+          code
+            .get(wb)
+            .mem('i32.load8_s', { offset: 192 + 8 * h + l0 / 16 + 2 * part })
+            .set(sc!);
+          code.get(l.xq).mem('v128.load', { offset: e0, align: 0 }).get(q!).v128(ZERO);
+          code.op('i32x4.relaxed_dot_i8x16_i7x16_add_s');
+          scaleInto(code, l.isum[g]!, sc!);
+          // imin += 32 * sc * (the byte sum of these 16 values)
+          code.get(l.imin[g]!).get(sc!);
+          code.get(l.xb).mem('i32.load', { offset: 4 * (e0 / 16) });
+          code.op('i32.mul').i32(5).op('i32.shl').op('i32.add').set(l.imin[g]!);
+        }
       }
     }
+    half(code, l.table, wb, 208);
+    code.get(l.xs).mem('f32.load').op('f32.mul').set(d!);
+    finishBlock(code, l, g, d!, d!);
   }
-  finishBlock(code, l, d!, d!);
 };
 
 /** `x` in f32 against `F32` or `F16` rows, eight values per step with a scalar tail. */
@@ -581,7 +628,7 @@ function floatKernel(code: WasmCode, table: number, f16: boolean): void {
 // i32x4 of binary16 bits on the stack -> f32x4: shift into place, rescale the
 // exponent by a multiply (which also normalizes subnormals), and restore
 // infinities, NaNs, and the sign. `t` is a scratch v128 local.
-function widenHalves(code: WasmCode, t: number): void {
+export function widenHalves(code: WasmCode, t: number): void {
   const splat = (value: number) => code.i32(value).op('i32x4.splat');
   code.tee(t);
   splat(0x7fff);

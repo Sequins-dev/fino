@@ -504,6 +504,26 @@ describe('Metaspace', () => {
     ]);
     t.equal(tokenizer.decode(encoded.ids), 'the cat', 'the prepended mark is not a space');
   });
+
+  it("prefixes only the span that starts the input under 'first'", async (t) => {
+    const tokenizer = Tokenizer.fromJSON({
+      added_tokens: [{ id: 5, content: '<s>', special: true, normalized: false }],
+      model: {
+        type: 'BPE',
+        vocab: { '▁': 0, a: 1, '▁a': 2, '▁▁': 3, '▁▁a': 4, '<s>': 5 },
+        merges: ['▁ a', '▁ ▁', '▁▁ a'],
+      },
+      pre_tokenizer: { type: 'Metaspace', replacement: '▁', prepend_scheme: 'first', split: false },
+    });
+    t.deepEqual(tokenizer.encode('a<s>a').ids, [2, 5, 1], 'no prefix after an added token');
+    t.deepEqual(tokenizer.encode('<s>a').ids, [5, 1], 'no prefix when the input starts special');
+    t.deepEqual(
+      tokenizer.encode(' a').ids,
+      [2],
+      'no second mark when the input starts with a space',
+    );
+    t.deepEqual(tokenizer.encode('<s> a').ids, [5, 2]);
+  });
 });
 
 describe('added tokens', () => {
