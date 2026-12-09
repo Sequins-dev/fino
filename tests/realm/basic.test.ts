@@ -168,6 +168,40 @@ describe('Realm termination', () => {
     }
   });
 
+  it('terminate() and sends after the child exits are no-ops, not native errors', async (t) => {
+    // The port closes as the child exits; sends made from its close event, and
+    // from microtasks queued there, run after the native handle is released
+    // but before run() settles. That window used to throw from the native send.
+    const realm = new Realm({ entry: new URL('./fixtures/hello.ts', import.meta.url).pathname });
+    const errors: unknown[] = [];
+    const attempt = (fn: () => void) => {
+      try {
+        fn();
+      } catch (error) {
+        errors.push(error);
+      }
+    };
+    const sendAll = () => {
+      attempt(() => realm.terminate());
+      attempt(() => realm.terminate({ force: true }));
+      attempt(() => realm.port.postMessage('late'));
+    };
+    let closed = 0;
+    realm.port.addEventListener('close', () => {
+      closed++;
+      sendAll();
+      queueMicrotask(sendAll);
+    });
+    await realm.run();
+    sendAll();
+    t.equal(closed, 1, 'the port closed once when the child exited');
+    t.deepEqual(
+      errors.map((error) => String(error)),
+      [],
+      'no post-exit send reached the released native handle',
+    );
+  });
+
   it('await using a Realm and its port, in either order, ends the child', async (t) => {
     const realm = Realm.fromSource('export default () => 1;');
     try {
