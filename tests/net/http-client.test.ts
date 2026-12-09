@@ -35,7 +35,6 @@ import type { Event, EventTarget } from 'internal:globals/eventtarget';
 import * as loop from 'internal:runtime/loop';
 import { VirtualTimerQueue } from 'internal:runtime/virtual-timers';
 import { compress } from 'fino:compress';
-import { Socket } from 'fino:net/socket';
 import { TlsSocket, createTlsServerContext } from 'fino:net/tls';
 import { sslCtxFree } from 'internal:openssl';
 const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
