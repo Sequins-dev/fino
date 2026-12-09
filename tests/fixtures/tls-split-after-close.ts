@@ -33,7 +33,7 @@ try {
   await writer.write(new TextEncoder().encode('late'));
   await writer.flush();
 } catch (error) {
-  writeError = (error as Error).name;
+  writeError = (error as Error).message;
 }
 console.log(`${text} done=${afterClose.done} write=${writeError}`);
 (await served).close();

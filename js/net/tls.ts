@@ -304,6 +304,27 @@ async function _doHandshake(
 // TlsReader — extends Reader with SSL_read / SSL_pending
 // ---------------------------------------------------------------------------
 /**
+ * SSL state a `TlsSocket` lends to its split halves.
+ *
+ * `ssl` reads null once the socket starts freeing the SSL object and closing
+ * `fd`; after that neither may be used, and `fd`'s number may already belong
+ * to another descriptor.
+ *
+ * ```ts no_run
+ * const ssl = session.ssl;
+ * if (ssl !== null) openssl.sslPending(ssl);
+ * ```
+ *
+ * @internal
+ */
+export interface TlsSessionLease {
+  /** The SSL object, or null once the lender released it. */
+  readonly ssl: object | null;
+  /** The socket descriptor; meaningful only while `ssl` is non-null. */
+  readonly fd: number;
+}
+const TLS_CLOSED_DURING_WRITE = 'TLS socket closed during write';
+/**
  * Read half of a TLS connection. Extends BufferedBytesReader with SSL-specific
  * I/O: uses SSL_read instead of read(2), checks SSL_pending before waiting
  * for fd readability, and classifies SSL error codes correctly.
@@ -317,28 +338,8 @@ async function _doHandshake(
  * ```
  */
 export class TlsReader extends BufferedBytesReader {
-  /**
-   * Private property `#ssl` used by `TlsReader`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #ssl = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#ssl;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #ssl: object;
+  /** SSL state lent by the owning socket; read only through `#ssl()`. */
+  #session: TlsSessionLease;
   /**
    * Private property `#fd` used by `TlsReader`.
    *
@@ -362,30 +363,22 @@ export class TlsReader extends BufferedBytesReader {
    */
   #fd: number;
   #needsReadable = false;
-  #ownsFd: () => boolean;
   /**
-   * Wrap OpenSSL state and a non-blocking fd as a TLS reader.
+   * Wrap SSL state lent by a socket, and its non-blocking fd, as a TLS reader.
    *
-   * The reader does not own the SSL pointer by itself; the close callback
-   * coordinates cleanup with the paired `TlsWriter`. `ownsFd` reports whether
-   * `fd` and the shared SSL state still belong to the owning socket, with the
-   * same meaning as `FdReader`'s: once it is false the number may belong to
-   * another descriptor, so neither its watches nor the SSL object are touched.
+   * The reader does not own the SSL object; the close callback coordinates
+   * cleanup with the paired `TlsWriter`. Once the lender releases `session`,
+   * the reader touches neither the SSL object nor `session.fd`, whose number
+   * may already belong to another descriptor.
    *
    * ```ts no_run
-   * const reader = new TlsReader(ssl, fd, onClose, () => !socket.closed);
+   * const reader = new TlsReader(session, onClose);
    * ```
    */
-  constructor(
-    ssl: object,
-    fd: number,
-    onClose: () => void | Promise<void>,
-    ownsFd: () => boolean = () => true,
-  ) {
+  constructor(session: TlsSessionLease, onClose: () => void | Promise<void>) {
     super(onClose);
-    this.#ssl = ssl;
-    this.#fd = fd;
-    this.#ownsFd = ownsFd;
+    this.#session = session;
+    this.#fd = session.fd;
   }
   /**
    * Underlying socket file descriptor.
@@ -397,11 +390,15 @@ export class TlsReader extends BufferedBytesReader {
   get fd(): number {
     return this.#fd;
   }
-  #released(): boolean {
-    return this.closed || !this.#ownsFd();
+  /**
+   * The SSL object, or null once this half or the owning socket closed. Every
+   * OpenSSL call and descriptor watch change goes through this check.
+   */
+  #ssl(): object | null {
+    return this.closed ? null : this.#session.ssl;
   }
   override async close(): Promise<void> {
-    if (!this.closed && this.#ownsFd()) {
+    if (this.#ssl() !== null) {
       loop.removeRead(this.#fd);
       loop.removeWrite(this.#fd);
     }
@@ -429,21 +426,23 @@ export class TlsReader extends BufferedBytesReader {
    */
   protected async doPullInto(buffer: Uint8Array): Promise<ReadResult<number>> {
     while (true) {
-      // The owning TlsSocket may free the shared SSL* (forced close) while this
-      // read is parked; never touch it once either side has closed.
-      if (this.#released()) return { done: true, value: undefined };
-      if (this.#needsReadable && openssl.sslPending(this.#ssl) <= 0) {
+      // The owning TlsSocket may free the shared SSL object (a forced close)
+      // while this read is parked, so look it up again after every wait.
+      let ssl = this.#ssl();
+      if (ssl === null) return { done: true, value: undefined };
+      if (this.#needsReadable && openssl.sslPending(ssl) <= 0) {
         await loop.readable(this.#fd);
-        if (this.#released()) return { done: true, value: undefined };
+        ssl = this.#ssl();
+        if (ssl === null) return { done: true, value: undefined };
       }
       this.#needsReadable = false;
-      const n = openssl.sslRead(this.#ssl, buffer, buffer.byteLength);
+      const n = openssl.sslRead(ssl, buffer, buffer.byteLength);
       if (n > 0) {
-        this.#needsReadable = openssl.sslPending(this.#ssl) <= 0;
+        this.#needsReadable = openssl.sslPending(ssl) <= 0;
         return { done: false, value: n };
       }
       if (n === 0) return { done: true, value: undefined };
-      const err = openssl.sslGetError(this.#ssl, n);
+      const err = openssl.sslGetError(ssl, n);
       if (err === openssl.SSL_ERROR_ZERO_RETURN) return { done: true, value: undefined };
       if (err === openssl.SSL_ERROR_WANT_READ) {
         this.#needsReadable = true;
@@ -480,28 +479,8 @@ export class TlsReader extends BufferedBytesReader {
  * ```
  */
 export class TlsWriter extends BufferedBytesWriter {
-  /**
-   * Private property `#ssl` used by `TlsWriter`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #ssl = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#ssl;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #ssl: object;
+  /** SSL state lent by the owning socket; read only through `#ssl()`. */
+  #session: TlsSessionLease;
   /**
    * Private property `#fd` used by `TlsWriter`.
    *
@@ -525,26 +504,31 @@ export class TlsWriter extends BufferedBytesWriter {
    */
   #fd: number;
   /**
-   * Wrap OpenSSL state and a non-blocking fd as a TLS writer.
+   * Wrap SSL state lent by a socket, and its non-blocking fd, as a TLS writer.
    *
-   * The writer shares SSL ownership with a `TlsReader`; cleanup runs through
-   * the supplied close callback. `ownsFd` has `TlsReader`'s meaning.
+   * The writer shares the lease with a `TlsReader`; cleanup runs through the
+   * supplied close callback. Once the lender releases `session`, flushes reject
+   * with "TLS socket closed during write", so `close()` rejects when the socket
+   * already closed with bytes still buffered.
    *
    * ```ts no_run
-   * const writer = new TlsWriter(ssl, fd, onClose, () => !socket.closed);
+   * const writer = new TlsWriter(session, onClose);
    * ```
    */
-  #ownsFd: () => boolean;
-  constructor(
-    ssl: object,
-    fd: number,
-    onClose: () => void | Promise<void>,
-    ownsFd: () => boolean = () => true,
-  ) {
+  constructor(session: TlsSessionLease, onClose: () => void | Promise<void>) {
     super(onClose);
-    this.#ssl = ssl;
-    this.#fd = fd;
-    this.#ownsFd = ownsFd;
+    this.#session = session;
+    this.#fd = session.fd;
+  }
+  /**
+   * The SSL object; throws once the owning socket released it. This half's own
+   * close() still flushes buffered bytes, so only the lease gates it. Every
+   * OpenSSL call and descriptor watch change goes through this check.
+   */
+  #ssl(): object {
+    const ssl = this.#session.ssl;
+    if (ssl === null) throw new Error(TLS_CLOSED_DURING_WRITE);
+    return ssl;
   }
   /**
    * Underlying socket file descriptor.
@@ -579,17 +563,15 @@ export class TlsWriter extends BufferedBytesWriter {
   protected async doFlush(buf: Uint8Array): Promise<void> {
     let off = 0;
     while (off < buf.byteLength) {
-      // The shared SSL* is freed when the owning TlsSocket closes (including a
-      // forced server close while this write waits for the peer). Check before
-      // every SSL call, since a wait below can outlive the socket.
-      if (!this.#ownsFd()) throw new Error('TLS socket closed during write');
+      // Looked up on every pass: a wait below can outlive the owning socket.
+      const ssl = this.#ssl();
       const slice = off === 0 ? buf : buf.subarray(off);
-      const n = openssl.sslWrite(this.#ssl, slice, slice.byteLength);
+      const n = openssl.sslWrite(ssl, slice, slice.byteLength);
       if (n > 0) {
         off += n;
         continue;
       }
-      const err = openssl.sslGetError(this.#ssl, n);
+      const err = openssl.sslGetError(ssl, n);
       if (err === openssl.SSL_ERROR_WANT_WRITE) {
         // Race writable with a 100ms timeout: on macOS, kqueue does not always
         // deliver EVFILT_WRITE when the peer RSTs while we're write-blocked.
@@ -603,15 +585,14 @@ export class TlsWriter extends BufferedBytesWriter {
           t.cancel();
           // After a forced close the fd number may already belong to another
           // socket; withdrawing "its" watch would strand that socket's write.
-          if (this.#ownsFd()) ready.cancel();
+          if (this.#session.ssl !== null) ready.cancel();
         }
-        if (!this.#ownsFd()) throw new Error('TLS socket closed during write');
-        if (this.closed) throw new Error('TlsWriter closed during write');
+        if (this.closed) throw new Error(TLS_CLOSED_DURING_WRITE);
         continue;
       }
       if (err === openssl.SSL_ERROR_WANT_READ) {
         await loop.readable(this.#fd);
-        if (this.closed) throw new Error('TlsWriter closed during write');
+        if (this.closed) throw new Error(TLS_CLOSED_DURING_WRITE);
         continue;
       }
       throw new Error('TLS write failed');
@@ -703,6 +684,12 @@ export class TlsSocket extends Socket {
   #negotiatedProtocol: string | null;
   #tlsClosed = false;
   /**
+   * The one view of `#ssl` and the descriptor lent to this socket's methods
+   * and split halves: `ssl` reads null from the moment `#closeTls()` starts
+   * freeing the SSL object and closing the descriptor.
+   */
+  #session: TlsSessionLease;
+  /**
    * Wrap an established TLS session.
    *
    * The constructor takes ownership of `ssl` and, when non-null, `sslCtx`.
@@ -717,6 +704,13 @@ export class TlsSocket extends Socket {
     super(fd, remoteAddr, null);
     this.#ssl = ssl;
     this.#sslCtx = sslCtx;
+    const lender = this;
+    this.#session = Object.freeze({
+      get ssl(): object | null {
+        return lender.#tlsClosed ? null : lender.#ssl;
+      },
+      fd,
+    });
     this.#negotiatedProtocol = openssl.sslGetAlpnSelected(ssl);
   }
   /**
@@ -740,8 +734,8 @@ export class TlsSocket extends Socket {
    * ```
    */
   getPeerCertificate(): Uint8Array | null {
-    if (this.#tlsClosed) return null;
-    return openssl.sslGetPeerCertificate(this.#ssl);
+    const ssl = this.#session.ssl;
+    return ssl === null ? null : openssl.sslGetPeerCertificate(ssl);
   }
   /** Return OpenSSL's peer verification result for this session.
    *
@@ -755,8 +749,9 @@ export class TlsSocket extends Socket {
    * ```
    */
   getVerifyResult(): TlsVerifyResult {
-    if (this.#tlsClosed) throw new Error('TLS socket is closed');
-    return openssl.sslGetVerifyResult(this.#ssl);
+    const ssl = this.#session.ssl;
+    if (ssl === null) throw new Error('TLS socket is closed');
+    return openssl.sslGetVerifyResult(ssl);
   }
   /** Return peer certificate and verification metadata together.
    *
@@ -787,16 +782,12 @@ export class TlsSocket extends Socket {
    * ```
    */
   split(): [TlsReader, TlsWriter] {
-    const ssl = this.#ssl;
     let closeCount = 0;
     const onBothClosed = () => {
       if (++closeCount < 2) return;
       this.#closeTls();
     };
-    return [
-      new TlsReader(ssl, this.fd, onBothClosed, () => !this.#tlsClosed && !this.closed),
-      new TlsWriter(ssl, this.fd, onBothClosed, () => !this.#tlsClosed),
-    ];
+    return [new TlsReader(this.#session, onBothClosed), new TlsWriter(this.#session, onBothClosed)];
   }
   /**
    * Close both directions immediately. Performs SSL teardown, then delegates
