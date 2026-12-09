@@ -1088,6 +1088,9 @@ export class H3ClientSession {
       trailers: () => pending.trailers,
     } as any);
     (response as any).__h3StreamId = streamId;
+    // The raw body queue, for pooled callers that must cancel a pending read
+    // at once rather than through the Response stream wrapper.
+    (response as any).__h3Body = body;
     publishNetworkTopic('http3.client.response.headers', () => ({
       connection: this.#conn,
       streamId,

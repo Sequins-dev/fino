@@ -183,6 +183,72 @@ describe('ConnectionPool', () => {
   });
 });
 
+describe('ConnectionPool — draining and retire', () => {
+  function drainingPool() {
+    const closed: number[] = [];
+    const retired: number[] = [];
+    const draining = new Set<number>();
+    let seq = 0;
+    const pool = new ConnectionPool<FakeConn>({
+      isAlive: (conn) => conn.alive,
+      isDraining: (conn) => draining.has(conn.id),
+      close: (conn) => {
+        conn.closed = true;
+        closed.push(conn.id);
+      },
+      retire: (conn) => {
+        retired.push(conn.id);
+      },
+    });
+    const make = (): FakeConn => ({ id: ++seq, alive: true, busy: false, closed: false });
+    return { pool, make, closed, retired, draining };
+  }
+
+  it('retires a draining connection from new requests without closing it', async (t) => {
+    const { pool, make, closed, retired, draining } = drainingPool();
+    const conn = make();
+    pool.add('k', conn);
+    draining.add(conn.id);
+    t.equal(pool.get('k'), undefined, 'a draining connection takes no new requests');
+    t.equal(pool.has('k'), false, 'it leaves the pool');
+    t.deepEqual(retired, [conn.id], 'the retire hook owns its drain');
+    t.deepEqual(closed, [], 'in-flight requests are not cut off');
+    const next = make();
+    const { conn: acquired, created } = await pool.acquire('k', async () => next);
+    t.equal(acquired, next, 'the next acquire dials a fresh connection');
+    t.equal(created, true);
+    t.deepEqual(retired, [conn.id], 'retired once');
+  });
+
+  it('retires a replaced connection instead of closing it', (t) => {
+    const { pool, make, closed, retired } = drainingPool();
+    const first = make();
+    const second = make();
+    pool.add('k', first);
+    pool.add('k', second);
+    t.equal(pool.get('k'), second);
+    t.deepEqual(retired, [first.id]);
+    t.deepEqual(closed, []);
+    pool.add('k', second);
+    t.deepEqual(retired, [first.id], 're-adding the same connection retires nothing');
+  });
+
+  it('retire() is identity-checked and evict() closes without the retire hook', async (t) => {
+    const { pool, make, closed, retired } = drainingPool();
+    const conn = make();
+    pool.add('k', conn);
+    t.equal(pool.retire('k', make()), undefined, 'a stale connection cannot retire the pooled one');
+    t.equal(pool.get('k'), conn);
+    t.equal(pool.retire('k'), conn);
+    t.deepEqual(retired, [conn.id]);
+    const other = make();
+    pool.add('j', other);
+    await pool.evict('j');
+    t.deepEqual(closed, [other.id], 'evict closes');
+    t.deepEqual(retired, [conn.id], 'evict does not also run the retire hook');
+  });
+});
+
 describe('Alt-Svc (RFC 7838)', () => {
   const origin = 'https://example.test:443';
 

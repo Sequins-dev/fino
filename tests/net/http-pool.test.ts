@@ -25,6 +25,7 @@ import {
   _resetFetchH3Pool,
   _setFetchH3HandshakeTimeoutForTest,
   _getFetchResponseMetadata,
+  _resolveQuicAddress,
 } from 'internal:globals/fetch';
 import * as loop from 'internal:runtime/loop';
 const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
@@ -468,10 +469,90 @@ describe('H2ConnectionPool — eviction', () => {
     t.ok(pool.get(origin) === undefined, 'pool.get() returns undefined after evict');
     await server.close();
   });
+  it('a GOAWAY retires the entry but lets its in-flight request finish', { skip }, async (t) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = serveHttp({ port: 0 }, (async () => {
+      await gate;
+      return new Response('drained');
+    }) as never);
+    const port = server.port;
+    const pool = new H2ConnectionPool();
+    const origin = `http://127.0.0.1:${port}`;
+    const entry = await connectPoolEntry(port);
+    try {
+      pool.add(origin, entry);
+      const first = entry.send(makeReq(`${origin}/first`) as never);
+      await loop.timeout(20);
+      entry.handleGoaway(1, 0);
+      t.equal(pool.get(origin), undefined, 'a going-away entry takes no new requests');
+      t.equal(entry.closed, false, 'the pool does not close it under the in-flight stream');
+      release();
+      const res = await first;
+      t.equal(await res.text(), 'drained', 'the in-flight request completes');
+      await loop.timeout(20);
+      t.equal(entry.closed, true, 'the entry closes itself once drained');
+    } finally {
+      release();
+      await entry.close();
+      await server.close();
+    }
+  });
 });
 // ---------------------------------------------------------------------------
 // ALPN negotiation + HTTPS pool integration
 // ---------------------------------------------------------------------------
+describe('HTTP/3 authority resolution', () => {
+  it('bounds a stalled A+AAAA lookup and aborts both queries', async (t) => {
+    const signals: { aborted: boolean }[] = [];
+    const lookup = (_host: string, opts: any) => {
+      signals.push(opts.signal);
+      return new Promise<never>(() => {});
+    };
+    const started = Date.now();
+    await t.rejects(
+      () => _resolveQuicAddress('stalled.test', 443, { lookup, timeoutMs: 50 }),
+      /HTTP\/3 DNS lookup for stalled\.test timed out/,
+    );
+    t.ok(Date.now() - started < 2_000, 'the deadline settles the lookup');
+    t.equal(signals.length, 2, 'A and AAAA are queried together');
+    t.ok(
+      signals.every((signal) => signal.aborted),
+      'both queries are cancelled',
+    );
+  });
+
+  it('prefers IPv4, falls back to IPv6, and passes literals through', async (t) => {
+    const answers = (v4: string | null, v6: string | null) => async (_host: string, opts: any) => {
+      const address = opts.family === 4 ? v4 : v6;
+      if (address === null) throw Object.assign(new Error('no records'), { code: 'ENODATA' });
+      return [{ address }];
+    };
+    t.deepEqual(
+      await _resolveQuicAddress('dual.test', 443, { lookup: answers('192.0.2.1', '2001:db8::1') }),
+      {
+        family: 'ipv4',
+        ip: '192.0.2.1',
+        port: 443,
+      },
+    );
+    t.deepEqual(
+      await _resolveQuicAddress('v6.test', 8443, { lookup: answers(null, '2001:db8::1') }),
+      {
+        family: 'ipv6',
+        ip: '2001:db8::1',
+        port: 8443,
+      },
+    );
+    t.deepEqual(await _resolveQuicAddress('[::1]', 443), { family: 'ipv6', ip: '::1', port: 443 });
+    await t.rejects(
+      () => _resolveQuicAddress('none.test', 443, { lookup: answers(null, null) }),
+      /no records/,
+    );
+  });
+});
 describe('ALPN server-side negotiation', () => {
   it('TLS server negotiates h2 via ALPN when client offers it', { skip: skipHttps }, async (t) => {
     const server = serveHttp(
@@ -989,6 +1070,65 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
         await _resetFetchAltSvc();
         await _resetFetchH2Pool();
         await server.close();
+      }
+    },
+  );
+  it(
+    'cancelling an H3 body with a read pending settles at once and frees the connection',
+    { skip: skipGlobalH3 },
+    async (t) => {
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const h3 = await builtinH3Serve(
+        { port: 0, hostname: '127.0.0.1', certificateFile: CERT_PATH, privateKeyFile: KEY_PATH },
+        async (request: Request) => {
+          if (new URL(request.url).pathname !== '/stream') return new Response('ok');
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(new TextEncoder().encode('first'));
+                await gate;
+                controller.close();
+              },
+            }),
+          );
+        },
+      );
+      const origin = httpsOrigin(h3.port);
+      const init = { protocol: 'h3', tls: { rejectUnauthorized: false } } as any;
+      const within = <T>(promise: Promise<T>, label: string) =>
+        Promise.race([
+          promise,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`${label} did not settle`)), 2_000),
+          ),
+        ]);
+      try {
+        const res = await fetch(`${origin}/stream`, init);
+        const reader = res.body!.getReader();
+        const first = await reader.read();
+        t.equal(new TextDecoder().decode(first.value), 'first');
+        const pending = reader.read();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await within(reader.cancel(new Error('stop reading')), 'cancel()');
+        const settled = await within(
+          pending.then(
+            (result) => result.done,
+            () => true,
+          ),
+          'the pending read',
+        );
+        t.equal(settled, true, 'the pending read ends with the cancel');
+        const after = await within(fetch(`${origin}/after`, init), 'the next request');
+        t.equal(await after.text(), 'ok', 'the connection still serves requests');
+      } finally {
+        release();
+        await _resetFetchH3Pool();
+        await h3.close();
       }
     },
   );

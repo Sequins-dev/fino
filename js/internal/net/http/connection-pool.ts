@@ -11,8 +11,10 @@
  * Contract:
  *
  * - `get()` never returns a dead connection. A connection the policy reports
- *   dead (closed, going away, or idle past its transport's idle timeout) is
- *   removed and closed before anyone can reuse it.
+ *   dead (closed, or idle past its transport's idle timeout) is removed and
+ *   closed before anyone can reuse it. A draining connection (open, but
+ *   refusing new requests after a GOAWAY) is retired instead: removed without
+ *   closing, so the requests still in flight on it finish.
  * - `acquire()` deduplicates concurrent connects per key (single flight): one
  *   connect runs and every waiter shares its result. A waiter's abort signal
  *   abandons only that waiter; the connect keeps running and its connection
@@ -25,7 +27,9 @@
  *   that exact connection is still the one pooled, so a request failing on an
  *   old connection cannot evict a newer connection other requests are using.
  * - `retire()` stops new requests from reaching a connection without closing
- *   it, so in-flight requests finish.
+ *   it, so in-flight requests finish. The policy's `retire` hook then owns
+ *   closing it once it drains; the same hook runs for draining connections
+ *   and for one replaced by `add()`.
  *
  * ```ts no_run
  * import { ConnectionPool } from 'internal:net/http/connection-pool';
@@ -50,6 +54,18 @@ export interface ConnectionPoolPolicy<C> {
    * a multiplexed session below its stream limit. Defaults to always.
    */
   canAccept?(conn: C): boolean;
+  /**
+   * Whether a live `conn` refuses new requests but still carries in-flight
+   * ones (HTTP/2 or HTTP/3 GOAWAY). Draining connections are retired, not
+   * closed. Defaults to never.
+   */
+  isDraining?(conn: C): boolean;
+  /**
+   * Called once the pool stops handing out a still-open `conn` (draining,
+   * replaced, or retired). The connection must close itself when its
+   * in-flight work ends. Errors are ignored. Defaults to doing nothing.
+   */
+  retire?(conn: C): void;
   /** Release a connection's resources. Errors are ignored. */
   close(conn: C): void | Promise<void>;
 }
@@ -84,12 +100,24 @@ export class ConnectionPool<C> {
     }
   }
 
+  #retire(conn: C): void {
+    try {
+      this.#policy.retire?.(conn);
+    } catch {}
+  }
+
   #live(key: string): C | undefined {
     const conn = this.#entries.get(key);
     if (conn === undefined) return undefined;
-    if (this.#policy.isAlive(conn)) return conn;
+    if (!this.#policy.isAlive(conn)) {
+      this.#entries.delete(key);
+      void this.#close(conn);
+      return undefined;
+    }
+    if (this.#policy.isDraining?.(conn) !== true) return conn;
+    // Closing it would fail the requests it still carries.
     this.#entries.delete(key);
-    void this.#close(conn);
+    this.#retire(conn);
     return undefined;
   }
 
@@ -134,7 +162,9 @@ export class ConnectionPool<C> {
       void this.#close(conn);
       return;
     }
+    const replaced = this.#entries.get(key);
     this.#entries.set(key, conn);
+    if (replaced !== undefined && replaced !== conn) this.#retire(replaced);
   }
 
   /**
@@ -209,6 +239,7 @@ export class ConnectionPool<C> {
     const pooled = this.#entries.get(key);
     if (pooled === undefined || (conn !== undefined && pooled !== conn)) return undefined;
     this.#entries.delete(key);
+    this.#retire(pooled);
     return pooled;
   }
 
@@ -217,8 +248,10 @@ export class ConnectionPool<C> {
    * if it is still that connection, and `conn` itself is closed either way.
    */
   evict(key: string, conn?: C): Promise<void> {
-    const pooled = this.retire(key, conn);
-    const target = conn ?? pooled;
+    const pooled = this.#entries.get(key);
+    const matches = pooled !== undefined && (conn === undefined || pooled === conn);
+    if (matches) this.#entries.delete(key);
+    const target = conn ?? (matches ? pooled : undefined);
     return target === undefined ? Promise.resolve() : this.#close(target);
   }
 

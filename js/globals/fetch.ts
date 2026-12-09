@@ -614,6 +614,10 @@ interface H3PoolConnection {
   readonly connectedAt: number;
   lastActiveAt: number;
   requests: number;
+  /** Requests dispatched on this connection whose response has not settled. */
+  inflight: number;
+  /** Set once the pool stops handing it out; it closes when `inflight` drains. */
+  retired: boolean;
 }
 /** Explicit QUIC options for an h3 request (HttpClient's `quic` init). */
 type FetchQuicOptions = Record<string, unknown> & { serverName?: string; verifyPeer?: boolean };
@@ -636,14 +640,20 @@ function _h3IdleLimitMs(conn: QuicConnection): number {
   return limits.length === 0 ? Infinity : Math.min(...limits);
 }
 function _h3Alive(entry: H3PoolConnection): boolean {
-  if (entry.session.closed || entry.session.goingAway) return false;
+  if (entry.session.closed) return false;
   if (entry.conn.closing || entry.conn.closeInfo !== null || entry.conn.state === 'closed')
     return false;
-  if (entry.session.activeRequests > 0) return true;
+  if (entry.inflight > 0 || entry.session.activeRequests > 0) return true;
+  // A drained GOAWAY connection has nothing left to finish.
+  if (entry.session.goingAway) return false;
   const limit = _h3IdleLimitMs(entry.conn);
   return performance.now() - entry.lastActiveAt < limit - Math.min(H3_IDLE_MARGIN_MS, limit / 4);
 }
+/** Connections already closing: a drained retire and closeAll() may both reach one. */
+const _closingH3 = new WeakSet<H3PoolConnection>();
 async function _closeH3Connection(entry: H3PoolConnection): Promise<void> {
+  if (_closingH3.has(entry)) return;
+  _closingH3.add(entry);
   try {
     entry.session.close();
   } catch (_) {}
@@ -657,8 +667,21 @@ async function _closeH3Connection(entry: H3PoolConnection): Promise<void> {
 /** The realm's one HTTP/3 connection pool, shared by fetch() and HttpClient. */
 const _h3Pool = new ConnectionPool<H3PoolConnection>({
   isAlive: _h3Alive,
+  // After GOAWAY the session refuses new requests but finishes the ones it
+  // carries; closing it here would strand them.
+  isDraining: (entry) => entry.session.goingAway,
+  retire: (entry) => {
+    entry.retired = true;
+    if (entry.inflight === 0) void _closeH3Connection(entry);
+  },
   close: _closeH3Connection,
 });
+/** Count a dispatched h3 request as settled; a retired, drained connection closes. */
+function _h3Settled(entry: H3PoolConnection): void {
+  entry.inflight--;
+  entry.lastActiveAt = performance.now();
+  if (entry.retired && entry.inflight === 0) void _closeH3Connection(entry);
+}
 /** The realm's Alt-Svc cache (RFC 7838), shared by fetch() and HttpClient. */
 const _altSvc = new AltSvcCache();
 let _h3HandshakeTimeoutMsForTest: number | null = null;
@@ -718,18 +741,41 @@ const H3_DNS_TIMEOUT_MS = 5_000;
  * Resolve an h3 authority. `A` and `AAAA` are queried together under a
  * deadline; IPv4 is preferred when both answer (QUIC has no Happy Eyeballs
  * race here), so IPv6-only hosts still resolve. A literal is used as-is.
+ *
+ * `options` injects the resolver and deadline so tests can prove the bound
+ * without real DNS.
+ *
+ * ```ts no_run
+ *   import { _resolveQuicAddress } from 'internal:globals/fetch';
+ *
+ *   const lookup = () => new Promise<never>(() => {});
+ *   await _resolveQuicAddress('stalled.test', 443, { lookup, timeoutMs: 50 });
+ * ```
+ *
+ * @internal
  */
-async function _resolveQuicAddress(host: string, port: number): Promise<QuicAddress> {
+export async function _resolveQuicAddress(
+  host: string,
+  port: number,
+  options: {
+    lookup?: (
+      hostname: string,
+      opts: NonNullable<Parameters<typeof lookupAll>[1]>,
+    ) => Promise<{ address: string }[]>;
+    timeoutMs?: number;
+  } = {},
+): Promise<QuicAddress> {
+  const lookup = options.lookup ?? lookupAll;
   const hostname = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   if (hostname.includes(':')) return { family: 'ipv6', ip: hostname, port };
   const [v4, v6] = await withDeadline(
     (signal) =>
       Promise.allSettled([
-        lookupAll(hostname, { family: 4, signal }),
-        lookupAll(hostname, { family: 6, signal }),
+        lookup(hostname, { family: 4, signal }),
+        lookup(hostname, { family: 6, signal }),
       ]),
     {
-      timeoutMs: H3_DNS_TIMEOUT_MS,
+      timeoutMs: options.timeoutMs ?? H3_DNS_TIMEOUT_MS,
       timeoutReason: timeoutError(`HTTP/3 DNS lookup for ${hostname} timed out`),
     },
   );
@@ -862,6 +908,8 @@ async function _connectH3(
         connectedAt: now,
         lastActiveAt: now,
         requests: 0,
+        inflight: 0,
+        retired: false,
       };
       conn.addEventListener('close', () => void _h3Pool.evict(key, entry), { once: true });
       return entry;
@@ -924,6 +972,13 @@ async function _singleFetchH3(
       options.signal,
     );
     entry.lastActiveAt = performance.now();
+    entry.inflight++;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      _h3Settled(entry);
+    };
     try {
       const h3Headers: Array<[string, string]> = [
         [':authority', parsed.host],
@@ -944,7 +999,7 @@ async function _singleFetchH3(
         status: response.status,
         statusText: response.statusText,
         headers: response.headers,
-        body: response.body === null ? null : _touchWhenDone(response.body as any, entry),
+        body: _trackH3Body(response, settle),
         url,
         redirected: false,
         inTrailers: response.trailers,
@@ -960,6 +1015,7 @@ async function _singleFetchH3(
       });
       return built;
     } catch (error) {
+      settle();
       // A request's own abort or timeout leaves the shared connection alone.
       if (options.signal?.aborted) throw error;
       if (!isH3PreDispatchError(error) && !entry.conn.closing && entry.conn.closeInfo === null)
@@ -993,16 +1049,48 @@ function _outgoingRequest(url: string, options: H3RequestOptions): Request {
   }
   return request;
 }
-/** Refresh a pooled h3 connection's idle clock when a response body ends. */
-async function* _touchWhenDone(
-  body: AsyncIterable<Uint8Array>,
-  entry: H3PoolConnection,
-): AsyncIterable<Uint8Array> {
-  try {
-    yield* body;
-  } finally {
-    entry.lastActiveAt = performance.now();
+/**
+ * The response body of a pooled h3 request, calling `settle` once when it
+ * ends, fails, or is cancelled (or at once for a bodyless response).
+ *
+ * A plain iterator rather than an async generator: a generator queues
+ * `return()` behind a pending `next()`, so cancelling a body mid-read (an SSE
+ * or long-poll consumer closing) would wait for another peer chunk and never
+ * reset the stream. Here `return()` cancels the raw body queue at once, which
+ * also settles the pending read.
+ */
+function _trackH3Body(
+  response: { readonly body: unknown },
+  settle: () => void,
+): AsyncIterable<Uint8Array> | null {
+  const marked = (response as any).__h3Body as AsyncIterable<Uint8Array> | null | undefined;
+  const raw = marked !== undefined ? marked : (response.body as AsyncIterable<Uint8Array> | null);
+  if (raw === null) {
+    settle();
+    return null;
   }
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      const inner = raw[Symbol.asyncIterator]();
+      return {
+        async next() {
+          try {
+            const result = await inner.next();
+            if (result.done) settle();
+            return result;
+          } catch (error) {
+            settle();
+            throw error;
+          }
+        },
+        async return(reason?: unknown) {
+          settle();
+          await inner.return?.(reason);
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
 }
 /**
  *  Close a socket if it is open. Idempotent. */
@@ -2315,5 +2403,7 @@ export async function _adoptFetchH3ConnectionForTest(
     connectedAt: now,
     lastActiveAt: now,
     requests: 0,
+    inflight: 0,
+    retired: false,
   });
 }

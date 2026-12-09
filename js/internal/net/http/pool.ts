@@ -310,6 +310,10 @@ export class H2PoolEntry {
   get goingAway(): boolean {
     return this.#goingAway;
   }
+  /** Whether the session has closed; a closed entry carries no streams. */
+  get closed(): boolean {
+    return this.#closed;
+  }
   /**
    * Number of active stream deferreds tracked by this entry.
    *
@@ -962,7 +966,9 @@ export class H2PoolEntry {
 // ---------------------------------------------------------------------------
 /**
  * Per-realm HTTP/2 session pool: a `ConnectionPool` whose entries count as
- * dead once they are going away (GOAWAY, transport error, or idle close).
+ * dead once closed (transport error, idle close, or a drained GOAWAY). An
+ * entry that received GOAWAY but still carries streams is retired, not
+ * closed: it takes no new requests and closes itself once its streams end.
  *
  * `evict(key)` closes whatever the key holds; `evictPrefix()` closes every
  * entry whose key starts with the prefix (one HttpClient slot family).
@@ -972,7 +978,8 @@ export class H2PoolEntry {
 export class H2ConnectionPool extends ConnectionPool<H2PoolEntry> {
   constructor() {
     super({
-      isAlive: (entry) => !entry.goingAway,
+      isAlive: (entry) => !entry.closed,
+      isDraining: (entry) => entry.goingAway,
       close: (entry) => entry.close(),
     });
   }
