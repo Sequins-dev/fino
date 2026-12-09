@@ -14,7 +14,9 @@
  *   consecutive failure (5 minutes up to 48 hours by default). Broken state
  *   is kept apart from the learned entries, so the next response advertising
  *   the same alternative does not make the client try it again before the
- *   backoff ends. `markWorking()` resets the backoff.
+ *   backoff ends. Failures reported while the alternative is already inside
+ *   its backoff (for example several requests that shared one failed
+ *   connect) do not escalate it again. `markWorking()` resets the backoff.
  *
  * The clock is injectable for deterministic tests.
  *
@@ -204,12 +206,20 @@ export class AltSvcCache {
     return state !== undefined && state.until > this.#now();
   }
 
-  /** Record that `alt` failed; it is skipped for an exponentially growing backoff. */
+  /**
+   * Record that `alt` failed; it is skipped for an exponentially growing
+   * backoff. While it is already broken the call changes nothing and returns
+   * the time left, so concurrent failures count once. Returns the backoff in
+   * milliseconds.
+   */
   markBroken(origin: string, alt: Pick<AltService, 'protocol' | 'host' | 'port'>): number {
     const key = this.#brokenKey(origin, alt);
-    const failures = (this.#broken.get(key)?.failures ?? 0) + 1;
+    const current = this.#broken.get(key);
+    const now = this.#now();
+    if (current !== undefined && current.until > now) return current.until - now;
+    const failures = (current?.failures ?? 0) + 1;
     const backoff = Math.min(this.#maxMs, this.#baseMs * 2 ** (failures - 1));
-    this.#broken.set(key, { failures, until: this.#now() + backoff });
+    this.#broken.set(key, { failures, until: now + backoff });
     return backoff;
   }
 

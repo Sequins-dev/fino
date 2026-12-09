@@ -13,7 +13,8 @@ import { createPoolEntry } from '../../js/internal/net/http/pool.ts';
 import { h3Available, serve as h3Serve } from '../../js/net/http/h3.ts';
 import { quicAvailable } from 'fino:net/quic';
 import { serve as builtinH3Serve } from 'internal:net/http/h3';
-import { H2ConnectionPool } from '../../js/internal/net/http/pool.ts';
+import { H2ConnectionPool, multiplexedHeaderFields } from '../../js/internal/net/http/pool.ts';
+import { Request as WireRequest } from 'internal:net/http/wire';
 import {
   _fetchAltSvcHas,
   _fetchH2PoolHas,
@@ -425,6 +426,30 @@ describe('H2PoolEntry — close and GOAWAY', () => {
 // ---------------------------------------------------------------------------
 // H2ConnectionPool — eviction
 // ---------------------------------------------------------------------------
+describe('multiplexedHeaderFields', () => {
+  it('keeps regular and trusted fields and drops connection-specific ones', (t) => {
+    const request = new WireRequest('https://example.test/upload', {
+      method: 'POST',
+      headers: { 'x-trace': '1', connection: 'keep-alive', 'keep-alive': 'timeout=5' },
+      body: 'hello',
+    } as never);
+    request._appendTrustedHeader('referer', 'https://example.test/page');
+    request._appendTrustedHeader('host', 'example.test');
+    const fields = multiplexedHeaderFields(request);
+    const names = fields.map(([name]) => name);
+    t.ok(names.includes('x-trace'));
+    t.ok(names.includes('referer'), 'trusted transport headers are included');
+    t.deepEqual(
+      fields.find(([name]) => name === 'content-type'),
+      ['content-type', 'text/plain;charset=UTF-8'],
+      'the body-implied content type is included',
+    );
+    for (const name of ['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade']) {
+      t.notOk(names.includes(name), name + ' is connection-specific');
+    }
+  });
+});
+
 describe('H2ConnectionPool — eviction', () => {
   it('pool.get() returns undefined for a closed entry', { skip }, async (t) => {
     if (!H2ConnectionPool) {

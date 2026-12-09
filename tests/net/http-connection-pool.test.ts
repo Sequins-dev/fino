@@ -152,6 +152,35 @@ describe('ConnectionPool', () => {
     await pool.closeAll();
     t.deepEqual(closed, [a.id, b.id]);
   });
+
+  it('never pools a connect that finishes after closeAll or a matching evictWhere', async (t) => {
+    const { pool, make, closed } = fakePool();
+    const pending = deferred<FakeConn>();
+    const waiter = pool.acquire('k', () => pending.promise);
+    await pool.closeAll();
+    const late = make();
+    pending.resolve(late);
+    await t.rejects(() => waiter, /closed while connecting/);
+    t.ok(late.closed, 'the late connection is closed');
+    t.deepEqual(closed, [late.id]);
+    t.notOk(pool.has('k'), 'nothing was pooled');
+    t.notOk(pool.connecting('k'));
+
+    const other = deferred<FakeConn>();
+    const kept = pool.acquire('slot-2|x', () => other.promise);
+    const dropped = deferred<FakeConn>();
+    const evicted = pool.acquire('slot-1|x', () => dropped.promise);
+    await pool.evictWhere((key) => key.startsWith('slot-1|'));
+    t.notOk(pool.connecting('slot-1|x'));
+    t.ok(pool.connecting('slot-2|x'), 'a non-matching connect is left alone');
+    const fresh = make();
+    other.resolve(fresh);
+    t.equal((await kept).conn, fresh);
+    t.ok(pool.has('slot-2|x'));
+    dropped.resolve(make());
+    await t.rejects(() => evicted, /closed while connecting/);
+    t.notOk(pool.has('slot-1|x'));
+  });
 });
 
 describe('Alt-Svc (RFC 7838)', () => {
@@ -203,5 +232,18 @@ describe('Alt-Svc (RFC 7838)', () => {
     t.equal(cache.markBroken(origin, first), 3_000, 'capped at brokenMaxMs');
     cache.markWorking(origin, first);
     t.equal(cache.lookup(origin)?.port, 8443, 'a success resets the backoff');
+  });
+
+  it('counts failures reported during an active backoff once', (t) => {
+    let now = 0;
+    const cache = new AltSvcCache({ now: () => now, brokenBaseMs: 1_000, brokenMaxMs: 60_000 });
+    cache.learn(origin, 'h3=":8443"');
+    const alt = cache.lookup(origin)!;
+    t.equal(cache.markBroken(origin, alt), 1_000);
+    now = 400;
+    t.equal(cache.markBroken(origin, alt), 600, 'a concurrent waiter only sees the time left');
+    t.equal(cache.markBroken(origin, alt), 600);
+    now = 1_000;
+    t.equal(cache.markBroken(origin, alt), 2_000, 'the next real failure doubles once');
   });
 });

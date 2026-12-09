@@ -17,7 +17,10 @@
  *   connect runs and every waiter shares its result. A waiter's abort signal
  *   abandons only that waiter; the connect keeps running and its connection
  *   is pooled for the next request rather than orphaned. A failed connect is
- *   reported to every waiter and leaves nothing behind.
+ *   reported to every waiter and leaves nothing behind. A connect still in
+ *   flight when its key is evicted by `evictWhere()` or `closeAll()` is
+ *   cancelled: its connection is closed when it arrives, never pooled, and
+ *   its waiters reject.
  * - `evict(key, conn)` is identity-checked: it removes the pool entry only when
  *   that exact connection is still the one pooled, so a request failing on an
  *   old connection cannot evict a newer connection other requests are using.
@@ -63,6 +66,8 @@ export interface PoolAcquisition<C> {
 export class ConnectionPool<C> {
   #entries = new Map<string, C>();
   #pending = new Map<string, Promise<C>>();
+  /** Cancellation flags of in-flight connects, set when their key is evicted. */
+  #pendingCancel = new Map<string, { cancelled: boolean }>();
   #policy: ConnectionPoolPolicy<C>;
   #closed = false;
 
@@ -147,18 +152,33 @@ export class ConnectionPool<C> {
     let pending = this.#pending.get(key);
     const created = pending === undefined;
     if (pending === undefined) {
-      const connecting = (async () => connect())();
+      const flag = { cancelled: false };
+      this.#pendingCancel.set(key, flag);
+      const connecting: Promise<C> = (async () => {
+        const conn = await connect();
+        if (flag.cancelled) {
+          void this.#close(conn);
+          throw new Error('Connection pool was closed while connecting');
+        }
+        return conn;
+      })();
       pending = connecting;
       this.#pending.set(key, connecting);
       // Registered before any waiter continuation, so the connection is pooled
       // by the time waiters resume, even if every waiter has aborted.
       connecting.then(
         (conn) => {
-          if (this.#pending.get(key) === connecting) this.#pending.delete(key);
+          if (this.#pending.get(key) === connecting) {
+            this.#pending.delete(key);
+            this.#pendingCancel.delete(key);
+          }
           this.add(key, conn);
         },
         () => {
-          if (this.#pending.get(key) === connecting) this.#pending.delete(key);
+          if (this.#pending.get(key) === connecting) {
+            this.#pending.delete(key);
+            this.#pendingCancel.delete(key);
+          }
         },
       );
     }
@@ -202,8 +222,18 @@ export class ConnectionPool<C> {
     return target === undefined ? Promise.resolve() : this.#close(target);
   }
 
-  /** Close and remove every connection whose key matches `predicate`. */
+  /**
+   * Close and remove every connection whose key matches `predicate`, and
+   * cancel matching connects still in flight.
+   */
   async evictWhere(predicate: (key: string) => boolean): Promise<void> {
+    for (const key of [...this.#pending.keys()]) {
+      if (!predicate(key)) continue;
+      const flag = this.#pendingCancel.get(key);
+      if (flag !== undefined) flag.cancelled = true;
+      this.#pending.delete(key);
+      this.#pendingCancel.delete(key);
+    }
     const closes: Promise<void>[] = [];
     for (const [key, conn] of [...this.#entries]) {
       if (!predicate(key)) continue;

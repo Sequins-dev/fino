@@ -149,6 +149,30 @@ interface StreamDeferred {
  *
  * @internal
  */
+/** Connection-specific fields HTTP/2 and HTTP/3 forbid (RFC 9113 §8.2.2, RFC 9114 §4.2). */
+const CONNECTION_SPECIFIC = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'upgrade',
+]);
+/**
+ * A request's regular header fields for HTTP/2 or HTTP/3 `HEADERS`, without
+ * pseudo-headers and without connection-specific fields (`Host` becomes
+ * `:authority`). Trusted transport headers appended to the request are
+ * included.
+ *
+ * @internal
+ */
+export function multiplexedHeaderFields(req: Request): Array<[string, string]> {
+  const fields: Array<[string, string]> = [];
+  for (const [name, value] of req.headers.entries()) {
+    if (!CONNECTION_SPECIFIC.has(name) && !name.startsWith(':')) fields.push([name, value]);
+  }
+  return fields;
+}
+
 export class H2PoolEntry {
   /** Stable identity assigned when this physical HTTP/2 connection is created. */
   readonly id = `h2-connection-${++h2ConnectionSeq}`;
@@ -370,17 +394,7 @@ export class H2PoolEntry {
       [':scheme', url.protocol.replace(':', '')],
       [':authority', url.host],
     ];
-    for (const [k, v] of req.headers.entries()) {
-      if (
-        k === 'host' ||
-        k === 'connection' ||
-        k === 'keep-alive' ||
-        k === 'transfer-encoding' ||
-        k === 'upgrade'
-      )
-        continue;
-      requestHeaders.push([k, v]);
-    }
+    requestHeaders.push(...multiplexedHeaderFields(req));
     const requestBody = req.body;
     const hasTrailers = req._hasOutTrailers();
     const hasBody = requestBody !== null || hasTrailers;

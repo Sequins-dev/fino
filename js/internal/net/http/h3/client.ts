@@ -237,7 +237,9 @@ function bodySourceFromInit(url: string | URL, init?: H3RequestInit): H3BodySour
     typeof (init.body as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function'
   )
     return init.body as unknown as AsyncIterable<Uint8Array>;
-  const stream = new Request(url, init).body;
+  // Only the body is converted: init.headers may hold pseudo-headers such as
+  // :authority, which a Request rejects.
+  const stream = new Request(url, { method: init.method ?? 'POST', body: init.body } as never).body;
   return stream === null ? undefined : (stream as any);
 }
 /** Convert an AbortSignal reason into the error surfaced by a request. @internal */
