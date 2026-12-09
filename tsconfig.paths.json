@@ -1558,6 +1558,12 @@
       "internal:tensor/pool": [
         "./js/internal/tensor/pool.ts"
       ],
+      "internal:tensor/quant": [
+        "./js/internal/tensor/quant.ts"
+      ],
+      "internal:tensor/quant-reference": [
+        "./js/internal/tensor/quant-reference.ts"
+      ],
       "internal:tensor/random": [
         "./js/internal/tensor/random.ts"
       ],
