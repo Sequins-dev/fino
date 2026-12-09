@@ -187,6 +187,29 @@ return 1;
       }
     },
   );
+  it('documents object members named by reserved words', async (t) => {
+    // A Wasm opcode table keyed by instruction name has a `return` member;
+    // its signature once failed the formatter's reparse and aborted the build.
+    const dir = appDir + '/reserved-keys';
+    await removeTree(fs, dir);
+    await ensureDir(fs, dir);
+    await fs.writeFile(
+      dir + '/opcodes.ts',
+      new TextEncoder().encode(
+        '/** Opcodes by instruction name. */\nexport const OPCODES = { return: 0x0f, nop: 0x01 };\n',
+      ),
+    );
+    const run = await runCli(['doc', './opcodes.ts'], dir);
+    t.equal(run.result.code, 0, `doc exits successfully: ${run.stderr}`);
+    // The fixture's readFile returns text, whatever its declared type.
+    const json = JSON.parse(String(await fs.readFile(dir + '/docs/api.json'))) as DocJsonOutput;
+    const opcodes = json.modules[0]!.exports.find((item) => item.name === 'OPCODES')!;
+    t.deepEqual(
+      opcodes.members.map((member) => member.name),
+      ['return', 'nop'],
+      'both members are documented',
+    );
+  });
   it('includes private and internal members only with --include-private', async (t) => {
     const docsDir = appDir + '/docs';
     const jsonPath = docsDir + '/api.json';
