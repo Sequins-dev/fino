@@ -45,7 +45,7 @@ import {
   type MlpWeights,
 } from 'internal:llm/blocks';
 import { ggufModelSpec } from 'internal:llm/gguf-spec';
-import { hfModelShape, hfModelSpec } from 'internal:llm/hf-spec';
+import { hfModelShape, hfModelSpec, isNativeHfConfig } from 'internal:llm/hf-spec';
 import { openHfCheckpoint, readHfMetadata, type HfMetadata } from 'internal:llm/hf';
 import type { ModelFileOptions, ModelFiles } from 'internal:llm/files';
 import type { ModelSpec, WeightRef } from 'internal:llm/spec';
@@ -337,6 +337,23 @@ export class DecoderModel {
   }
 
   /**
+   * The cache capacity for a caller that requested none: `preferred`,
+   * clamped to {@link DecoderModel.maxCacheCapacity}, so a model whose
+   * sliding window is shorter than the usual default still opens (Phi-3-mini
+   * gets 2047 positions rather than failing at 4096). A capacity requested
+   * explicitly is not clamped: {@link DecoderModel.createCache} refuses one
+   * beyond the window.
+   */
+  defaultContextSize(preferred: number): number {
+    if (!Number.isSafeInteger(preferred) || preferred <= 0) {
+      throw new RangeError(
+        `the preferred context size must be a positive integer; got ${preferred}`,
+      );
+    }
+    return Math.min(preferred, this.maxCacheCapacity);
+  }
+
+  /**
    * An empty cache for one sequence of up to `capacity` positions; by
    * default the trained context, or the sliding window when it is shorter.
    */
@@ -486,7 +503,7 @@ export async function openHfModel(
   options: OpenHfModelOptions = {},
 ): Promise<HfModel> {
   const fetch = options.signal ? { signal: options.signal } : {};
-  const metadata = await readHfMetadata(files, fetch);
+  const metadata = await readHfMetadata(files, { ...fetch, isNative: isNativeHfConfig });
   // Refuse on the configuration before any shard is fetched.
   hfModelShape(metadata, files.label);
   const checkpoint: SafetensorsCheckpoint = await openHfCheckpoint(files, fetch);

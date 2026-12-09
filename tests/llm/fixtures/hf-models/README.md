@@ -36,6 +36,18 @@ Weights were drawn from a seeded normal distribution: σ 0.2, and norms 1 ± 0.1
 | qwen3 | Qwen3ForCausalLM | QK-norm, head_dim 8, tied |
 | gemma | GemmaForCausalLM | `gelu_pytorch_tanh`, head_dim 8 |
 | phi3 | Phi3ForCausalLM | fused QKV and gate/up |
+| llama-llama3 | LlamaForCausalLM | llama3 RoPE scaling: factor 8, low/high frequency factors 1 and 4, original context 64, `max_position_embeddings` 512 |
+| phi3-partial | Phi3ForCausalLM | `partial_rotary_factor` 0.5: four of each head's eight dimensions rotate |
+
+`llama-llama3` and `phi3-partial` came from a second, later run of the same
+generator setup (same versions, sizes, token ids, and weight distribution;
+weight seeds 107 and 108, after the first run's 100–106). No transformers
+class runs llama3 or linear scaling together with partial rotation (Phi-3
+accepts only default and longrope RoPE, and the others rotate whole heads), so
+the two are separate models. With head_dim 8 and θ 10000, llama3's original
+context of 64 puts the four frequencies in all three of its bands;
+transformers' scaled `inv_freq` is `[1, 0.013042256236076355,
+0.0012499999720603228, 0.0001250000059371814]`.
 
 ## Expected logits
 

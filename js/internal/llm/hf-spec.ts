@@ -8,15 +8,19 @@
  * has been read at this point, so every refusal happens before any weight
  * is loaded:
  *
- * - remote code (`auto_map`), a modality tower (`vision_config`, …), or a
- *   `quantization_config`;
+ * - a modality tower (`vision_config`, …) or a `quantization_config`;
+ * - remote code (`auto_map`) for a configuration that is not native (see
+ *   {@link isNativeHfConfig}); for a native one, the `auto_map` is ignored,
+ *   as transformers ignores it without `trust_remote_code`;
  * - a `model_type` no entry matches, or an `architectures` class the entry
  *   does not run (a classification head, say);
  * - a key the entry does not declare;
  * - a declared key with a value that is not implemented: RoPE types other
- *   than `default`, `linear`, and `llama3` (YaRN, dynamic NTK, longrope, …),
- *   logit soft-capping, an activation other than SiLU or GELU, Gemma's
- *   bidirectional attention;
+ *   than `default`, `linear`, and `llama3` (YaRN, dynamic NTK, longrope, …)
+ *   or ones the family's transformers class does not run, partial rotation
+ *   for a family that rotates whole heads, logit soft-capping, an activation
+ *   other than SiLU or GELU, Gemma's bidirectional attention, Qwen2's
+ *   `use_mrope`;
  * - a tensor stored in a dtype other than `F32`, `F16`, or `BF16`, or a
  *   tensor no parameter consumes.
  *
@@ -42,6 +46,7 @@ import {
   mapWeights,
   type DirectoryTensor,
   type FamilyEntry,
+  type HfRecipe,
 } from 'internal:llm/registry';
 import {
   finishModelSpec,
@@ -141,13 +146,36 @@ function refuseArchitecture(label: string, name: string, detail: string): never 
   throw new UnsupportedModelError(label, { kind: 'architecture', name }, detail);
 }
 
-/** The entry for `config`, refusing remote code, towers, quantization, and unknown architectures. */
+/**
+ * Whether `config` names an architecture implemented natively: its
+ * `model_type` has a registry entry that runs every class in
+ * `architectures`. transformers without `trust_remote_code` uses its own
+ * class in this case and ignores an `auto_map`, and so does this runtime;
+ * pass it to `readHfMetadata` as `isNative`.
+ */
+export function isNativeHfConfig(config: Readonly<Record<string, unknown>>): boolean {
+  const modelType = config.model_type;
+  if (typeof modelType !== 'string') return false;
+  const entry = hfEntry(modelType);
+  if (!entry) return false;
+  const classes = config.architectures;
+  if (classes === undefined || classes === null) return true;
+  return (
+    Array.isArray(classes) &&
+    classes.every((c) => typeof c === 'string' && entry.hf.architectures.includes(c))
+  );
+}
+
+/** The entry for `config`, refusing towers, quantization, remote code, and unknown architectures. */
 function matchEntry(label: string, config: Json): FamilyEntry {
-  if (config.auto_map !== undefined) {
+  const autoMap = config.auto_map;
+  if (autoMap !== undefined && autoMap !== null && !isNativeHfConfig(config)) {
+    const first = isRecord(autoMap) ? Object.entries(autoMap)[0] : undefined;
     throw new UnsupportedModelError(
       label,
-      { kind: 'remote-code', name: 'auto_map' },
-      `${CONFIG} sets auto_map: the model needs custom Python code (trust_remote_code), which is never run`,
+      { kind: 'remote-code', name: first ? `${first[0]}=${String(first[1])}` : 'auto_map' },
+      `${CONFIG} sets auto_map and its architecture is not implemented natively: the model ` +
+        'needs custom Python code (trust_remote_code), which is never run',
     );
   }
   for (const key of HF_MODALITY_KEYS) {
@@ -207,8 +235,9 @@ function matchEntry(label: string, config: Json): FamilyEntry {
   return entry;
 }
 
-function activationOf(reader: Reader, key: string): Pick<MlpSpec, 'kind' | 'activation'> {
-  const value = reader.config.get(key);
+type Activation = Pick<MlpSpec, 'kind' | 'activation'>;
+
+function activationNamed(reader: Reader, key: string, value: unknown): Activation {
   switch (value) {
     case 'silu':
     case 'swish':
@@ -227,12 +256,36 @@ function activationOf(reader: Reader, key: string): Pick<MlpSpec, 'kind' | 'acti
   }
 }
 
+/** The feed-forward activation, reconciling the recipe's key with its older alias. */
+function activationOf(reader: Reader, recipe: HfRecipe): Activation {
+  const key = recipe.activationKey;
+  let value = reader.config.get(key);
+  if (value === 'gelu' && recipe.geluMeansTanh) value = 'gelu_pytorch_tanh';
+  const activation = activationNamed(reader, key, value);
+  const alias = recipe.activationAlias;
+  if (alias === null) return activation;
+  const aliasValue = reader.config.get(alias);
+  if (aliasValue === null || aliasValue === undefined) return activation;
+  const older = activationNamed(reader, alias, aliasValue);
+  if (older.activation !== activation.activation) {
+    throw reader.refuse(
+      alias,
+      aliasValue,
+      `it disagrees with ${key} = ${JSON.stringify(value)}, so transformers 4 and 5 ` +
+        'would compute different activations',
+    );
+  }
+  return activation;
+}
+
 /**
  * RoPE from `rope_parameters` (transformers 5) or `rope_theta`,
  * `rope_scaling`, and `partial_rotary_factor` (earlier versions).
  */
-function ropeOf(reader: Reader, headDim: number, topLevelPartial: boolean): RopeSpec {
+function ropeOf(reader: Reader, headDim: number, entry: FamilyEntry): RopeSpec {
   const { config } = reader;
+  const { recipe } = entry.hf;
+  const topLevelPartial = entry.hf.keys.includes('partial_rotary_factor');
   const params = config.get('rope_parameters');
   const legacy = config.get('rope_scaling');
   const topPartial = topLevelPartial ? config.get('partial_rotary_factor') : undefined;
@@ -259,6 +312,13 @@ function ropeOf(reader: Reader, headDim: number, topLevelPartial: boolean): Rope
   const name = `${source ?? 'rope_scaling'}.${typeKey}`;
   if (type !== 'default' && type !== 'linear' && type !== 'llama3') {
     throw reader.refuse(name, type, 'supported RoPE types: default, linear, llama3');
+  }
+  if (!recipe.ropeTypes.includes(type)) {
+    throw reader.refuse(
+      name,
+      type,
+      `${entry.name} models run RoPE types ${recipe.ropeTypes.join(', ')} in transformers`,
+    );
   }
   for (const key of Object.keys(values)) {
     if (!HF_ROPE_KEYS.includes(key)) {
@@ -294,6 +354,13 @@ function ropeOf(reader: Reader, headDim: number, topLevelPartial: boolean): Rope
   }
   if (!(partial > 0 && partial <= 1)) {
     throw reader.malformed('partial_rotary_factor', `must be in (0, 1], not ${partial}`);
+  }
+  if (partial !== 1 && !recipe.partialRotary) {
+    throw reader.refuse(
+      'partial_rotary_factor',
+      partial,
+      `transformers rotates whole heads for ${entry.name} models`,
+    );
   }
   const dims = Math.floor(headDim * partial);
   if (dims <= 0 || dims % 2 !== 0) {
@@ -406,6 +473,9 @@ export function hfModelShape(
   if (hf.keys.includes('use_bidirectional_attention')) {
     reader.absent('use_bidirectional_attention', 'only causal attention is implemented');
   }
+  if (hf.keys.includes('use_mrope')) {
+    reader.absent('use_mrope', 'multimodal RoPE is not implemented');
+  }
   const hidden = reader.integer('hidden_size');
   const heads = reader.integer('num_attention_heads');
   const kvHeads = reader.integer('num_key_value_heads', heads);
@@ -422,8 +492,12 @@ export function hfModelShape(
   const { recipe } = hf;
   const attentionBias =
     hf.keys.includes('attention_bias') && reader.boolean('attention_bias', false);
-  if (entry.name === 'phi3' && attentionBias) {
-    throw reader.refuse('attention_bias', true, 'Phi-3 attention biases are not implemented');
+  if (attentionBias && recipe.attentionBias === 'refuse') {
+    throw reader.refuse(
+      'attention_bias',
+      true,
+      `${entry.name} attention biases are not implemented`,
+    );
   }
   const qkvBias =
     recipe.qkvBias === 'always' || (recipe.qkvBias === 'attention_bias' && attentionBias);
@@ -451,9 +525,9 @@ export function hfModelShape(
       scale: 1 / Math.sqrt(headDim),
       softcap: null,
     },
-    rope: ropeOf(reader, headDim, hf.keys.includes('partial_rotary_factor')),
+    rope: ropeOf(reader, headDim, entry),
     norm: { kind: 'rms', epsilon: reader.number('rms_norm_eps'), offset: recipe.normOffset },
-    mlp: { ...activationOf(reader, recipe.activationKey), bias: mlpBias },
+    mlp: { ...activationOf(reader, recipe), bias: mlpBias },
     tiedEmbeddings: tied,
     embedScale: recipe.embedScale ? Math.fround(Math.sqrt(hidden)) : 1,
     finalSoftcap: null,

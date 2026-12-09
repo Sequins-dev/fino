@@ -10,7 +10,12 @@
  * - sliding windows limit the cache instead of being refused;
  * - linear and llama3 RoPE scaling, partial rotation, and tied heads;
  * - sharded checkpoints, hub repositories (refusing before any shard is
- *   fetched), and a Phi-3 GGUF written from the safetensors fixture.
+ *   fetched), and a Phi-3 GGUF written from the safetensors fixture;
+ * - real hub `config.json` files (fixtures/hf-configs), each loading or
+ *   refused with the precise piece; and
+ * - an `auto_map` ignored for native architectures, as transformers does
+ *   without `trust_remote_code`, and the default context clamped to a
+ *   sliding window.
  *
  * hf-parity.test.ts checks the logits of every fixture against transformers.
  */
@@ -22,10 +27,16 @@ import type { FetchOptions, HubFile, HubFileInfo, RepoRef } from 'fino:model/hub
 import { encodeSafetensors } from 'fino:tensor/io';
 import { ropeFactors } from 'internal:llm/blocks';
 import { DecoderModel, openHfModel } from 'internal:llm/decoder';
+import { DEFAULT_CONTEXT_SIZE } from 'internal:llm/generate';
 import { ModelFileError, UnsupportedModelError, type MissingPiece } from 'internal:llm/errors';
 import { hubModelFiles, localModelFiles, type ModelHub } from 'internal:llm/files';
 import { ggufModelSpec } from 'internal:llm/gguf-spec';
-import { hfModelShape, hfModelSpec, type HfTensorInfo } from 'internal:llm/hf-spec';
+import {
+  hfModelShape,
+  hfModelSpec,
+  isNativeHfConfig,
+  type HfTensorInfo,
+} from 'internal:llm/hf-spec';
 import {
   ConfigReader,
   FAMILIES,
@@ -215,11 +226,34 @@ describe('internal:llm/hf-spec — refusals name the piece', () => {
     t.equal(moe.missing.name, 'qwen2_moe');
   });
 
-  it('refuses remote code, towers, and quantized checkpoints', async (t) => {
-    const remote = await refusal('llama', (c) => {
-      c.auto_map = { AutoModelForCausalLM: 'modeling.Custom' };
+  it('refuses remote code for architectures it does not run, ignoring it for native ones', async (t) => {
+    const autoMap = { AutoModelForCausalLM: 'modeling.Custom' };
+    // A native model_type and class: transformers uses its own class, and so does this runtime.
+    const native = await specWith('llama', (c) => {
+      c.auto_map = autoMap;
     });
-    t.deepEqual(missingOf(remote), { kind: 'remote-code', name: 'auto_map' });
+    t.equal(native().family, 'llama');
+    // An unknown model_type or class with auto_map needs the repository's Python.
+    for (const edit of [
+      (c: Json) => (c.model_type = 'custom_llama'),
+      (c: Json) => (c.architectures = ['CustomForCausalLM']),
+    ]) {
+      const remote = await refusal('llama', (c) => {
+        c.auto_map = autoMap;
+        edit(c);
+      });
+      t.deepEqual(missingOf(remote), {
+        kind: 'remote-code',
+        name: 'AutoModelForCausalLM=modeling.Custom',
+      });
+      t.match(remote.message, /not implemented natively.*trust_remote_code/);
+    }
+    t.ok(isNativeHfConfig({ model_type: 'phi3', architectures: ['Phi3ForCausalLM'] }));
+    t.ok(isNativeHfConfig({ model_type: 'qwen2' }));
+    t.ok(!isNativeHfConfig({ model_type: 'phi3', architectures: ['Phi3ForCausalLM', 'Custom'] }));
+    t.ok(!isNativeHfConfig({ model_type: 'phi', architectures: ['PhiForCausalLM'] }));
+    t.ok(!isNativeHfConfig({ architectures: ['LlamaForCausalLM'] }));
+    t.ok(!isNativeHfConfig({ model_type: 'llama', architectures: 'LlamaForCausalLM' }));
     const vision = await refusal('llama', (c) => {
       c.vision_config = { hidden_size: 8 };
     });
@@ -264,6 +298,27 @@ describe('internal:llm/hf-spec — refusals name the piece', () => {
       c.rope_parameters = { full_attention: { rope_type: 'default', rope_theta: 10000 } };
     });
     t.equal(perLayer.missing.name, 'rope_parameters');
+    // transformers' Phi-3 runs only default and longrope RoPE.
+    const phiLinear = await refusal('phi3', (c) => {
+      c.rope_parameters = { rope_type: 'linear', rope_theta: 10000, factor: 2 };
+    });
+    t.deepEqual(missingOf(phiLinear), {
+      kind: 'config-value',
+      name: 'rope_parameters.rope_type',
+      value: 'linear',
+    });
+    t.match(phiLinear.message, /phi3 models run RoPE types default in transformers/);
+    // Only Phi-3 rotates part of each head; the others' classes rotate it whole.
+    for (const model of ['llama', 'mistral', 'qwen2', 'qwen3', 'gemma']) {
+      const partial = await refusal(model, (c) => {
+        c.rope_parameters = { rope_type: 'default', rope_theta: 10000, partial_rotary_factor: 0.5 };
+      });
+      t.deepEqual(
+        missingOf(partial),
+        { kind: 'config-value', name: 'partial_rotary_factor', value: 0.5 },
+        model,
+      );
+    }
   });
 
   it('refuses soft-capping, unknown activations, and bidirectional attention', async (t) => {
@@ -312,7 +367,88 @@ describe('internal:llm/hf-spec — refusals name the piece', () => {
     const phiBias = await refusal('phi3', (c) => {
       c.attention_bias = true;
     });
-    t.equal(phiBias.missing.name, 'attention_bias');
+    t.deepEqual(missingOf(phiBias), { kind: 'config-value', name: 'attention_bias', value: true });
+    t.match(phiBias.message, /phi3 attention biases are not implemented/);
+    // The refusal is the recipe's, not a family-name check: Phi-3's fused projections have no bias.
+    t.deepEqual(
+      FAMILIES.map((f) => [f.name, f.hf.recipe.attentionBias]),
+      [
+        ['llama', 'load'],
+        ['mistral', 'load'],
+        ['qwen2', 'load'],
+        ['qwen3', 'load'],
+        ['gemma', 'load'],
+        ['phi3', 'refuse'],
+      ],
+    );
+    const llamaBias = (
+      await specWith(
+        'llama',
+        (c) => {
+          c.attention_bias = true;
+        },
+        [
+          ...(await tensorsOf('llama')),
+          ...[0, 1].flatMap((i) =>
+            ['q', 'k', 'v', 'o'].map((p) => ({
+              name: `model.layers.${i}.self_attn.${p}_proj.bias`,
+              dtype: 'f32',
+              shape: [p === 'k' || p === 'v' ? 16 : 32],
+            })),
+          ),
+        ],
+      )
+    )();
+    t.ok(llamaBias.attention.qkvBias && llamaBias.attention.outBias);
+    const mrope = await refusal('qwen2', (c) => {
+      c.use_mrope = true;
+    });
+    t.deepEqual(missingOf(mrope), { kind: 'config-value', name: 'use_mrope', value: true });
+    t.equal(
+      (
+        await specWith('qwen2', (c) => {
+          c.use_mrope = false;
+        })
+      )().family,
+      'qwen2',
+    );
+  });
+
+  it('reads Gemma activations as transformers 4 and 5 both would', async (t) => {
+    // The released Gemma configs say hidden_act "gelu", which transformers 5
+    // rewrites to the tanh approximation, and hidden_activation null.
+    const released = (
+      await specWith('gemma', (c) => {
+        c.hidden_act = 'gelu';
+        c.hidden_activation = null;
+      })
+    )();
+    t.deepEqual({ ...released.mlp }, { kind: 'geglu', activation: 'geluTanh', bias: false });
+    const omitted = (
+      await specWith('gemma', (c) => {
+        delete c.hidden_act;
+        delete c.hidden_activation;
+      })
+    )();
+    t.equal(omitted.mlp.activation, 'geluTanh');
+    // transformers 4 used hidden_activation; exact gelu there disagrees with 5's reading.
+    const split = await refusal('gemma', (c) => {
+      c.hidden_act = 'gelu_pytorch_tanh';
+      c.hidden_activation = 'gelu';
+    });
+    t.deepEqual(missingOf(split), {
+      kind: 'config-value',
+      name: 'hidden_activation',
+      value: 'gelu',
+    });
+    t.match(split.message, /disagrees with hidden_act/);
+    // Elsewhere gelu stays exact.
+    const llama = (
+      await specWith('llama', (c) => {
+        c.hidden_act = 'gelu';
+      })
+    )();
+    t.equal(llama.mlp.activation, 'gelu');
   });
 
   it('refuses unloadable dtypes and tensors no parameter consumes', async (t) => {
@@ -568,6 +704,42 @@ describe('internal:llm/hf-spec — configuration', () => {
     compareLogits(t, 'mistral within its window', logits, want, 1e-4);
   });
 
+  it('opens a Phi-3 with an auto_map and clamps its default context to the window', async (t) => {
+    // Phi-3-mini-4k: a 2047-position window inside a 4096-position context.
+    const fs = new MemoryFileSystem();
+    await fs.mkdir('/m');
+    const config = await configOf('phi3');
+    config.sliding_window = 2047;
+    config.max_position_embeddings = 4096;
+    // Its auto_map, too, which openHfModel ignores because Phi-3 is native.
+    config.auto_map = {
+      AutoConfig: 'configuration_phi3.Phi3Config',
+      AutoModelForCausalLM: 'modeling_phi3.Phi3ForCausalLM',
+    };
+    await fs.writeFile('/m/config.json', encoder.encode(JSON.stringify(config)));
+    await fs.writeFile(
+      '/m/model.safetensors',
+      await readBytes(`${HF_MODELS}/phi3/model.safetensors`),
+    );
+    const { model, metadata } = await openHfModel(await localModelFiles('/m', { fs }), cpu);
+    using _ = model;
+    t.equal(metadata.remoteCode.length, 2);
+    t.equal(model.spec.attention.window, 2047);
+    t.equal(model.defaultContextSize(DEFAULT_CONTEXT_SIZE), 2047);
+    t.equal(model.defaultContextSize(1024), 1024);
+    t.throws(() => model.defaultContextSize(0), RangeError);
+    using cache = await model.createCache(model.defaultContextSize(DEFAULT_CONTEXT_SIZE));
+    t.equal(cache.capacity, 2047);
+    await t.rejects(
+      () => model.createCache(4096),
+      /a cache of 4096 positions exceeds the model's 2047-position sliding window/,
+    );
+    // A model without a window keeps the preferred size.
+    const { model: plain } = await openHfModel(await localModelFiles(`${HF_MODELS}/phi3`), cpu);
+    using __ = plain;
+    t.equal(plain.defaultContextSize(DEFAULT_CONTEXT_SIZE), DEFAULT_CONTEXT_SIZE);
+  });
+
   it('reads defaults for omitted keys as transformers does', async (t) => {
     const spec = (
       await specWith(
@@ -604,12 +776,111 @@ describe('internal:llm/hf-spec — configuration', () => {
     )();
     t.ok(gemma.tiedEmbeddings);
     t.equal(gemma.weights['head'], undefined);
+    // head_dim defaults to the config class's value, not hidden / heads,
+    // for Qwen3 (128) and Gemma (256); the 32-wide fixtures make 8.
+    const headDims: Record<string, number> = {};
+    for (const model of ['llama', 'mistral', 'qwen2', 'qwen3', 'gemma', 'phi3']) {
+      const config = await configOf(model);
+      delete config.head_dim;
+      headDims[model] = hfModelShape(input(config), model).shape.attention.headDim;
+    }
+    t.deepEqual(headDims, { llama: 8, mistral: 8, qwen2: 8, qwen3: 128, gemma: 256, phi3: 8 });
   });
 
   it('refuses on the configuration alone, before weights are read', async (t) => {
     const config = await configOf('llama');
     config.rope_parameters = { rope_type: 'yarn', rope_theta: 1, factor: 2 };
     t.throws(() => hfModelShape(input(config), 'x'), UnsupportedModelError);
+  });
+});
+
+/** Real hub `config.json` files (fixtures/hf-configs/README.md) and what each must give. */
+const HUB_CONFIGS: Record<string, Json | { refused: MissingPiece }> = {
+  'TinyLlama/TinyLlama-1.1B-Chat-v1.0': { family: 'llama', headDim: 64, kvHeads: 4 },
+  'HuggingFaceTB/SmolLM2-135M-Instruct': { family: 'llama', headDim: 64, kvHeads: 3 },
+  'HuggingFaceTB/SmolLM2-360M-Instruct': { family: 'llama', headDim: 64, kvHeads: 5 },
+  'HuggingFaceTB/SmolLM2-1.7B-Instruct': { family: 'llama', headDim: 64, kvHeads: 32 },
+  'Qwen/Qwen2.5-0.5B-Instruct': { family: 'qwen2', headDim: 64, qkvBias: true },
+  'Qwen/Qwen2.5-7B-Instruct': { family: 'qwen2', headDim: 128, qkvBias: true },
+  'Qwen/Qwen3-0.6B': { family: 'qwen3', headDim: 128, qkNorm: true },
+  'Qwen/Qwen3-8B': { family: 'qwen3', headDim: 128, qkNorm: true },
+  'mistralai/Mistral-7B-v0.1': { family: 'mistral', headDim: 128, window: 4096 },
+  'mistralai/Mistral-7B-Instruct-v0.3': { family: 'mistral', headDim: 128, window: null },
+  'unsloth/mistral-7b-instruct-v0.3': { family: 'mistral', headDim: 128, window: null },
+  'microsoft/Phi-3-mini-4k-instruct': { family: 'phi3', headDim: 96, window: 2047 },
+  'deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B': { family: 'qwen2', headDim: 128 },
+  'unsloth/Llama-3.2-1B-Instruct': { family: 'llama', headDim: 64, scaling: 'llama3' },
+  'unsloth/Llama-3.1-8B-Instruct': { family: 'llama', headDim: 128, scaling: 'llama3' },
+  'unsloth/gemma-2b-it': { family: 'gemma', headDim: 256, activation: 'geluTanh' },
+  'unsloth/gemma-7b': { family: 'gemma', headDim: 256, activation: 'geluTanh' },
+  'microsoft/Phi-3.5-mini-instruct': {
+    refused: { kind: 'config-value', name: 'rope_scaling.type', value: 'longrope' },
+  },
+  'unsloth/gemma-2-2b-it': { refused: { kind: 'architecture', name: 'gemma2' } },
+  'unsloth/gemma-3-1b-it': { refused: { kind: 'architecture', name: 'gemma3_text' } },
+};
+
+describe('internal:llm/hf-spec — real hub configurations', () => {
+  const dir = new URL('./fixtures/hf-configs', import.meta.url).pathname;
+
+  it('loads or refuses every recorded hub configuration as expected', async (t) => {
+    const fs = new DiskFileSystem();
+    const files: string[] = [];
+    for (const { name: owner } of await (await fs.dir(dir)).entries()) {
+      if (owner.endsWith('.md')) continue;
+      for (const { name } of await (await fs.dir(`${dir}/${owner}`)).entries()) {
+        files.push(`${owner}/${name.replace(/\.json$/, '')}`);
+      }
+    }
+    t.deepEqual(files.sort(), Object.keys(HUB_CONFIGS).sort(), 'every fixture has an expectation');
+    for (const [repo, want] of Object.entries(HUB_CONFIGS)) {
+      const config = JSON.parse(decoder.decode(await readBytes(`${dir}/${repo}.json`))) as Json;
+      const shape = () => hfModelShape(input(config), repo).shape;
+      if ('refused' in want) {
+        t.deepEqual(missingOf(refused(shape)), want.refused, repo);
+        continue;
+      }
+      const got = shape();
+      const fields: Json = {
+        family: got.family,
+        headDim: got.attention.headDim,
+        kvHeads: got.attention.kvHeads,
+        qkvBias: got.attention.qkvBias,
+        qkNorm: got.attention.qkNorm,
+        window: got.attention.window,
+        scaling: got.rope!.scaling.type,
+        activation: got.mlp.activation,
+      };
+      t.deepEqual(Object.fromEntries(Object.keys(want).map((k) => [k, fields[k]])), want, repo);
+    }
+  });
+
+  it('still refuses semantics-changing values in otherwise accepted configs', async (t) => {
+    const read = async (repo: string) =>
+      JSON.parse(decoder.decode(await readBytes(`${dir}/${repo}.json`))) as Json;
+    const deepseek = await read('deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B');
+    t.equal(deepseek.use_mrope, false);
+    t.deepEqual(
+      missingOf(refused(() => hfModelShape(input({ ...deepseek, use_mrope: true }), 'd'))),
+      {
+        kind: 'config-value',
+        name: 'use_mrope',
+        value: true,
+      },
+    );
+    const phi3 = await read('microsoft/Phi-3-mini-4k-instruct');
+    t.ok(phi3.auto_map, 'the Phi-3 config carries an auto_map');
+    const custom = { ...phi3, architectures: ['Phi3SmallForCausalLM'] };
+    t.equal(missingOf(refused(() => hfModelShape(input(custom), 'p'))).kind, 'remote-code');
+    const smol = await read('HuggingFaceTB/SmolLM2-135M-Instruct');
+    const interleaved = {
+      ...smol,
+      rope_parameters: { ...(smol.rope_parameters as Json), partial_rotary_factor: 0.5 },
+    };
+    t.equal(
+      missingOf(refused(() => hfModelShape(input(interleaved), 's'))).name,
+      'partial_rotary_factor',
+    );
   });
 });
 

@@ -5,9 +5,15 @@
  * cpu-simd, at all twelve positions of one teacher-forced sequence.
  *
  * Errors are `max |Δ| / (max − min)` over every position, the design's
- * acceptance measure: at most 1e-4 for `f32` weights and 1e-2 for `bf16`,
- * with the same top-1 token at every position. The cache is `f32`, as in
- * transformers, so nothing but summation order separates the two.
+ * acceptance measure: at most 1e-4, with the same top-1 token at every
+ * position. That holds for `bf16` weights too (measured about 3e-7), since
+ * transformers' reference widens them to `f32` exactly as the decoder does.
+ * The cache is `f32`, as in transformers, so nothing but summation order
+ * separates the two.
+ *
+ * `llama-llama3` scales RoPE by llama3's rule with an original context of
+ * 64, so its four frequencies fall in all three bands, and `phi3-partial`
+ * rotates half of each head; no transformers class runs both at once.
  *
  * The GGUF fixtures in fixtures/models are llama.cpp conversions of the same
  * models, so the two front ends must describe each one identically, apart
@@ -16,6 +22,7 @@
  */
 import { describe, it } from 'fino:test/test';
 import { openGguf } from 'fino:format/gguf';
+import { ropeFactors } from 'internal:llm/blocks';
 import { openHfModel } from 'internal:llm/decoder';
 import { localModelFiles } from 'internal:llm/files';
 import { ggufModelSpec } from 'internal:llm/gguf-spec';
@@ -45,6 +52,8 @@ const MODELS = [
   'qwen3',
   'gemma',
   'phi3',
+  'llama-llama3',
+  'phi3-partial',
 ] as const;
 
 const DEVICES: Record<string, DeviceBackend> = {
@@ -93,7 +102,7 @@ describe('internal:llm/decoder — transformers parity for safetensors models', 
           `${model} on ${deviceName}`,
           logits,
           reference.models[model]!.logits,
-          model.endsWith('bf16') ? 1e-2 : 1e-4,
+          1e-4,
         );
       });
     }
@@ -124,6 +133,38 @@ describe('internal:llm/decoder — transformers parity for safetensors models', 
     t.equal(gemma.weights['layers.0.attn.q']!.offset, undefined);
     t.ok(gemma.tiedEmbeddings);
     t.equal(gemma.embedScale, Math.fround(Math.sqrt(32)));
+  });
+
+  it('reads llama3 scaling and partial rotation as transformers does', async (t) => {
+    const llama3 = await hfSpec('llama-llama3');
+    t.deepEqual(
+      { ...llama3.rope!, scaling: { ...llama3.rope!.scaling } },
+      {
+        base: 10000,
+        dims: 8,
+        mode: 'neox',
+        scaling: {
+          type: 'llama3',
+          factor: 8,
+          lowFreqFactor: 1,
+          highFreqFactor: 4,
+          originalMaxPositions: 64,
+        },
+      },
+    );
+    // transformers' inv_freq for this config (see the README): one frequency
+    // kept, one interpolated, two divided by 8.
+    const invFreq = [1, 0.013042256236076355, 0.0012499999720603228, 0.0001250000059371814];
+    const factors = ropeFactors(llama3.rope!, null)!;
+    for (let i = 0; i < 4; i++) {
+      const base = 1 / Math.pow(10000, (2 * i) / 8);
+      t.ok(Math.abs(base / factors[i]! - invFreq[i]!) <= 1e-6 * invFreq[i]!, `frequency ${i}`);
+    }
+    t.ok(factors[1]! > 1 && factors[1]! < 8, 'the middle band is interpolated');
+    const partial = await hfSpec('phi3-partial');
+    t.equal(partial.rope!.dims, 4);
+    t.equal(partial.attention.headDim, 8);
+    t.equal(partial.rope!.scaling.type, 'none');
   });
 
   it('splits Phi-3 fused projections by rows', async (t) => {

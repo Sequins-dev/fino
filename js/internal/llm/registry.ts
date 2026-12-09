@@ -59,13 +59,40 @@ export interface WeightNames {
 export interface HfRecipe {
   /** Where the query/key/value biases come from. */
   readonly qkvBias: 'always' | 'never' | 'attention_bias';
+  /**
+   * What `attention_bias: true` does: `'load'` loads the biases
+   * {@link HfRecipe.qkvBias} and {@link HfRecipe.outBias} name, and
+   * `'refuse'` refuses the model, for a family whose transformers class has
+   * no attention biases (Phi-3's fused projection has none).
+   */
+  readonly attentionBias: 'load' | 'refuse';
   /** Where the output projection's bias comes from. */
   readonly outBias: 'never' | 'attention_bias';
   /** Where the feed-forward biases come from. */
   readonly mlpBias: 'never' | 'mlp_bias';
   readonly qkNorm: boolean;
   /** The key naming the feed-forward activation. */
-  readonly activationKey: 'hidden_act' | 'hidden_activation';
+  readonly activationKey: 'hidden_act';
+  /**
+   * An older key transformers 4 preferred to {@link HfRecipe.activationKey}
+   * (Gemma's `hidden_activation`), or `null`. When it holds a value, that
+   * value must name the same activation, or the model is refused, because
+   * the two transformers versions would compute different functions.
+   */
+  readonly activationAlias: 'hidden_activation' | null;
+  /**
+   * Whether `gelu` in {@link HfRecipe.activationKey} means the tanh
+   * approximation, as Gemma's config class rewrites it.
+   */
+  readonly geluMeansTanh: boolean;
+  /** The RoPE types the family's transformers class runs; any other is refused. */
+  readonly ropeTypes: readonly ('default' | 'linear' | 'llama3')[];
+  /**
+   * Whether the family rotates only `partial_rotary_factor` of each head.
+   * Other families' transformers classes rotate the whole head, so a factor
+   * other than 1 is refused for them.
+   */
+  readonly partialRotary: boolean;
   /** Gemma's `(1 + w)` norms: transformers stores `w`, so 1 is added at load. */
   readonly normOffset: 0 | 1;
   /** Gemma scales embeddings by `sqrt(hidden)`. */
@@ -140,12 +167,16 @@ export const HF_SHARED_KEYS: readonly string[] = Object.freeze([
 
 /**
  * `config.json` keys every entry ignores: bookkeeping, training-only
- * settings (dropout, initialization), output switches, and token ids, which
- * `internal:llm/hf` reads into the generation settings.
+ * settings (dropout, initialization), output switches, token ids, which
+ * `internal:llm/hf` reads into the generation settings, and keys other
+ * tools write that transformers never reads (transformers.js runtime hints,
+ * Unsloth's re-upload markers).
  */
 export const HF_SHARED_IGNORED: readonly string[] = Object.freeze([
   '_name_or_path',
   'architectures',
+  // Checked by internal:llm/hf-spec before any key: refused unless the architecture is native.
+  'auto_map',
   'model_type',
   'transformers_version',
   'dtype',
@@ -169,6 +200,9 @@ export const HF_SHARED_IGNORED: readonly string[] = Object.freeze([
   'pruned_heads',
   'tf_legacy_loss',
   'use_bfloat16',
+  'transformers.js_config',
+  'unsloth_fixed',
+  'unsloth_version',
 ]);
 
 /** Keys inside `rope_parameters` or `rope_scaling` that the RoPE reader understands. */
@@ -323,10 +357,15 @@ const GGUF_PHI3_WEIGHTS: WeightNames = Object.freeze({
 
 const SILU_RECIPE: HfRecipe = Object.freeze({
   qkvBias: 'never',
+  attentionBias: 'load',
   outBias: 'never',
   mlpBias: 'never',
   qkNorm: false,
   activationKey: 'hidden_act',
+  activationAlias: null,
+  geluMeansTanh: false,
+  ropeTypes: Object.freeze(['default', 'linear', 'llama3'] as const),
+  partialRotary: false,
   normOffset: 0,
   embedScale: false,
   window: 'none',
@@ -356,6 +395,10 @@ function hf(entry: HfEntry): HfEntry {
     keys: Object.freeze([...entry.keys]),
     ignored: Object.freeze([...entry.ignored]),
     defaults: Object.freeze({ ...entry.defaults }),
+    recipe: Object.freeze({
+      ...entry.recipe,
+      ropeTypes: Object.freeze([...entry.recipe.ropeTypes]),
+    }),
   });
 }
 
@@ -372,9 +415,9 @@ export const FAMILIES: readonly FamilyEntry[] = Object.freeze([
       architectures: ['LlamaForCausalLM'],
       keys: ['hidden_act', 'attention_bias', 'mlp_bias'],
       // pretraining_tp only splits matrix products into slices that sum to
-      // the same result; rope_interleaved is a nanotron key transformers
-      // never reads (SmolLM2 configs carry it).
-      ignored: ['pretraining_tp', 'rope_interleaved'],
+      // the same result; rope_interleaved and is_llama_config are nanotron
+      // keys transformers never reads (SmolLM2 configs carry them).
+      ignored: ['pretraining_tp', 'rope_interleaved', 'is_llama_config'],
       defaults: {
         num_key_value_heads: null,
         max_position_embeddings: 2048,
@@ -419,12 +462,16 @@ export const FAMILIES: readonly FamilyEntry[] = Object.freeze([
     hf: hf({
       modelTypes: ['qwen2'],
       architectures: ['Qwen2ForCausalLM'],
+      // use_mrope is a Qwen2-VL key some text configs (DeepSeek-R1-Distill)
+      // carry as false; Qwen2ForCausalLM never reads it, but true means the
+      // weights expect multimodal RoPE, so it is refused.
       keys: [
         'hidden_act',
         'sliding_window',
         'use_sliding_window',
         'max_window_layers',
         'layer_types',
+        'use_mrope',
       ],
       ignored: [],
       defaults: {
@@ -436,6 +483,7 @@ export const FAMILIES: readonly FamilyEntry[] = Object.freeze([
         use_sliding_window: false,
         sliding_window: 4096,
         max_window_layers: 28,
+        use_mrope: false,
       },
       recipe: { ...SILU_RECIPE, qkvBias: 'always', window: 'qwen' },
       weights: HF_LLAMA_WEIGHTS,
@@ -458,6 +506,7 @@ export const FAMILIES: readonly FamilyEntry[] = Object.freeze([
       ignored: [],
       defaults: {
         num_key_value_heads: 32,
+        head_dim: 128,
         max_position_embeddings: 32768,
         rms_norm_eps: 1e-6,
         tie_word_embeddings: false,
@@ -483,16 +532,19 @@ export const FAMILIES: readonly FamilyEntry[] = Object.freeze([
     hf: hf({
       modelTypes: ['gemma'],
       architectures: ['GemmaForCausalLM'],
-      keys: ['hidden_activation', 'attention_bias', 'use_bidirectional_attention'],
-      // GemmaMLP reads hidden_activation; hidden_act is a leftover that
-      // transformers no longer consults.
-      ignored: ['hidden_act'],
+      // transformers 5 reads hidden_act, rewriting the released configs'
+      // "gelu" to the tanh approximation; transformers 4 read
+      // hidden_activation (null in those configs) in preference.
+      keys: ['hidden_act', 'hidden_activation', 'attention_bias', 'use_bidirectional_attention'],
+      ignored: [],
       defaults: {
         num_key_value_heads: 16,
+        head_dim: 256,
         max_position_embeddings: 8192,
         rms_norm_eps: 1e-6,
         tie_word_embeddings: true,
-        hidden_activation: 'gelu_pytorch_tanh',
+        hidden_act: 'gelu_pytorch_tanh',
+        hidden_activation: null,
         attention_bias: false,
         use_bidirectional_attention: null,
       },
@@ -500,7 +552,8 @@ export const FAMILIES: readonly FamilyEntry[] = Object.freeze([
         ...SILU_RECIPE,
         qkvBias: 'attention_bias',
         outBias: 'attention_bias',
-        activationKey: 'hidden_activation',
+        activationAlias: 'hidden_activation',
+        geluMeansTanh: true,
         normOffset: 1,
         embedScale: true,
       },
@@ -527,7 +580,15 @@ export const FAMILIES: readonly FamilyEntry[] = Object.freeze([
         attention_bias: false,
         sliding_window: null,
       },
-      recipe: { ...SILU_RECIPE, window: 'sliding_window' },
+      // transformers' Phi-3 runs default and longrope RoPE (longrope is not
+      // implemented here) and honours partial_rotary_factor.
+      recipe: {
+        ...SILU_RECIPE,
+        attentionBias: 'refuse',
+        ropeTypes: ['default'],
+        partialRotary: true,
+        window: 'sliding_window',
+      },
       weights: HF_PHI3_WEIGHTS,
     }),
     gguf: gguf(['phi3'], { weights: GGUF_PHI3_WEIGHTS }),
