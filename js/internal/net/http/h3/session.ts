@@ -133,6 +133,7 @@ import {
   NGHTTP3_ERR_MALFORMED_HTTP_HEADER,
   NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING,
   NGHTTP3_H3_NO_ERROR,
+  NGHTTP3_H3_INTERNAL_ERROR,
   NGHTTP3_H3_MESSAGE_ERROR,
   NGHTTP3_H3_REQUEST_CANCELLED,
   buildNvArray,
@@ -238,6 +239,13 @@ export interface H3SessionCallbacks {
   onRecvSettings?(settings: ReadonlyMap<number, number>): void;
   /** Optional. One origin entry from an RFC 9412 ORIGIN frame. */
   onRecvOrigin?(origin: string): void;
+  /**
+   * Optional. The body producer for `streamId` failed (threw, or was stopped
+   * because its request was abandoned). The session has already cancelled just
+   * that stream with `H3_INTERNAL_ERROR`, keeping the connection open; the
+   * driver should reset the QUIC stream so the peer sees the failure.
+   */
+  onBodyError?(streamId: bigint, error: unknown): void;
   /** Optional. The current RFC 9412 ORIGIN frame was completely processed. */
   onEndOrigin?(): void;
 }
@@ -466,6 +474,19 @@ export class Nghttp3Session {
    * so the free waits until that pass unlocks.
    */
   #freePending = false;
+  /**
+   * Streams whose body producer failed during a native write pass. nghttp3's
+   * read_data callback has no per-stream error return (anything but
+   * WOULDBLOCK is fatal to the whole connection), so they are cancelled once
+   * the pass returns.
+   */
+  #failedBodies = new Map<bigint, unknown>();
+  /**
+   * Request streams this side cancelled. Bytes or a FIN the peer had already
+   * sent may still arrive; nghttp3 no longer knows the stream and would fail
+   * the whole connection, so that late input is dropped.
+   */
+  #cancelledStreams = new Set<bigint>();
   #ready = false;
   #shutdownStarted = false;
   #shutdownNoticeSent = false;
@@ -938,7 +959,8 @@ export class Nghttp3Session {
         }
         if (slot.error !== null) {
           this.#bodySlots.delete(streamId);
-          return NGHTTP3_ERR_FATAL;
+          this.#failedBodies.set(streamId, slot.error);
+          return NGHTTP3_ERR_WOULDBLOCK;
         }
         if (slot.bytes === null || slot.bytes.length === 0) {
           if (!slot.done) {
@@ -1188,6 +1210,7 @@ export class Nghttp3Session {
     this.#yieldedBytes.delete(streamId);
     this.#webTransportSettingsPrefixes.delete(streamId);
     this.#quicStreams.delete(streamId);
+    this.#cancelledStreams.add(streamId);
     // nghttp3 reports an error if the stream has already reached its terminal
     // callback. There is no further state to release in that case.
     this.#closeStream(streamId, errorCode);
@@ -1300,6 +1323,10 @@ export class Nghttp3Session {
   #receiveStreamInput(streamId: bigint, data: Uint8Array, fin: boolean): void {
     if (this.#locked) throw new Error('nghttp3 session operation re-entered');
     if (this.#closed) throw new Error('session closed');
+    if (this.#cancelledStreams.has(streamId)) {
+      if (fin) this.#cancelledStreams.delete(streamId);
+      return;
+    }
     this.#locked = true;
     try {
       // nghttp3 only considers a request stream closed after the transport tells
@@ -1371,6 +1398,16 @@ export class Nghttp3Session {
       this.#drainWritesInnerSync();
     } finally {
       this.#unlock();
+    }
+    this.#cancelFailedBodies();
+  }
+  /** Cancel streams whose body failed during the last write pass. */
+  #cancelFailedBodies(): void {
+    for (const [streamId, error] of this.#failedBodies) {
+      this.#failedBodies.delete(streamId);
+      if (this.#closed) return;
+      this.cancelStream(streamId, NGHTTP3_H3_INTERNAL_ERROR);
+      this.#cb.onBodyError?.(streamId, error);
     }
   }
   #copyVecBytesInto(dest: Uint8Array, baseAddr: bigint, vecLen: number): void {
@@ -1694,6 +1731,8 @@ export class Nghttp3Session {
     for (const streamId of this.#bodySlots.keys()) this.#dropBodySlot(streamId);
     this.#pendingTrailers.clear();
     this.#yieldedBytes.clear();
+    this.#cancelledStreams.clear();
+    this.#failedBodies.clear();
     this.#quicStreams.clear();
     this.#remoteEndedStreams.clear();
     this.#localEndedStreams.clear();

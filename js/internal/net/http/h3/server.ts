@@ -491,6 +491,18 @@ export class H3ServerDriver {
         }
         if (!name.startsWith(':')) st.trailerHeaders.push([name, value]);
       },
+      onBodyError(streamId) {
+        // The session already cancelled the stream; reset it at QUIC so the
+        // client's request fails instead of waiting on a body that won't come.
+        abandon(streamId, 'response body failed');
+        const stream = requestStreams.get(streamId);
+        try {
+          stream?.stopSending(0x102);
+        } catch {}
+        try {
+          stream?.reset(0x102);
+        } catch {}
+      },
       onEndTrailers(streamId) {
         const st = streams.get(streamId);
         if (!st) return;
