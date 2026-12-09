@@ -3,6 +3,7 @@ import { Socket } from 'fino:net/socket';
 import { PostgresDatabase, PostgresError, PostgresPool } from 'fino:database/postgres';
 import { env } from 'fino:process';
 import { Database } from 'fino:database';
+import { queryTable } from 'fino:data/sql';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 function i16(value: number): Uint8Array {
@@ -426,6 +427,65 @@ describe('fino:database/postgres client', () => {
         { value: '{"a":[1,2]}', typeOid },
       );
     }
+  });
+  it('describes result columns with Parse/Describe/Sync and no Bind or Execute', async (t) => {
+    const parseQueries: string[] = [];
+    const bindValues: string[][] = [];
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await Database.open(url);
+        const columns = await db.prepare('SELECT now() AS value').columns();
+        t.deepEqual(columns, [
+          { name: 'value', declaredType: null, typeOid: 1184, typeModifier: -1 },
+        ]);
+      },
+      { typeOid: 1184, parseQueries, bindValues },
+    );
+    t.deepEqual(parseQueries, ['SELECT now() AS value']);
+    t.deepEqual(bindValues, [], 'describing binds nothing');
+  });
+  it('builds typed Arrow columns from RowDescription type OIDs', async (t) => {
+    const cases: [number, string, string, unknown][] = [
+      [20, '9007199254740993', 'int', 9007199254740993n],
+      [16, 't', 'bool', true],
+      [701, '1.5', 'float', 1.5],
+      [1082, '2026-01-02', 'date', 20_455],
+      [1083, '01:02:03.5', 'time', 3_723_500_000n],
+      [1184, '2026-01-02 03:04:05.25+01', 'timestamp', 1_767_319_445_250_000n],
+      [1114, '2026-01-02 03:04:05', 'timestamp', 1_767_323_045_000_000n],
+      [1700, '12.50', 'utf8', '12.50'],
+      [1007, '{1,2}', 'utf8', '{1,2}'],
+      [
+        2950,
+        '00000000-0000-0000-0000-000000000000',
+        'utf8',
+        '00000000-0000-0000-0000-000000000000',
+      ],
+    ];
+    for (const [typeOid, value, kind, expected] of cases) {
+      await withFakePostgres(
+        t,
+        async (url) => {
+          await using db = await Database.open(url);
+          const table = await queryTable(db, 'SELECT value FROM t');
+          t.equal(table.schema.fields[0]!.type.kind, kind, `oid ${typeOid}`);
+          t.deepEqual(table.getChild('value')!.toArray(), [expected], `oid ${typeOid} value`);
+        },
+        { value, typeOid },
+      );
+    }
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await Database.open(url);
+        await t.rejects(
+          () => queryTable(db, 'SELECT value FROM t'),
+          /column "value" row 0: "infinity" is PostgreSQL infinity, which has no Arrow date value/,
+        );
+      },
+      { value: 'infinity', typeOid: 1082 },
+    );
   });
   it('a concurrent close does not resolve before the in-flight close finishes', async (t) => {
     await withFakePostgres(t, async (url) => {

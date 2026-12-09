@@ -348,6 +348,20 @@ async function* toAsyncChunks(
   }
 }
 /**
+ * One result column of a prepared statement, as reported by
+ * `PostgresStatement.columns()`.
+ */
+export interface PostgresColumn {
+  /** Column name, or the alias assigned in the query. */
+  name: string;
+  /** Always `null`: the wire protocol identifies types by OID. */
+  declaredType: null;
+  /** OID of the column's type in `pg_type`, e.g. `23` for `int4`. */
+  typeOid: number;
+  /** Type modifier such as a `varchar` length or `numeric` precision; `-1` when none. */
+  typeModifier: number;
+}
+/**
  * A prepared statement bound to a `PostgresDatabase` connection.
  *
  * Created by `PostgresDatabase.prepare()`. Each execution round-trips the
@@ -402,9 +416,42 @@ export class PostgresStatement {
   get(...params: DbValue[]): Promise<DbRow | undefined> {
     return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows[0]);
   }
+  /**
+   * Describes the result columns without executing the statement.
+   *
+   * Each column carries the type OID from the server's `RowDescription`;
+   * `declaredType` is always `null` because the wire protocol reports types
+   * by OID, not by name. Costs one round trip.
+   */
+  async columns(): Promise<PostgresColumn[]> {
+    const fields = await this.#db._describe(this.#sql, this.#name);
+    return fields.map((field) => ({
+      name: field.name,
+      declaredType: null,
+      typeOid: field.typeOid,
+      typeModifier: field.typeModifier,
+    }));
+  }
   /** Executes the statement and resolves with every returned row. */
   all(...params: DbValue[]): Promise<DbRow[]> {
     return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows);
+  }
+  /**
+   * Executes the statement and resolves with every returned row as an array
+   * of values in column order, so columns that share a name each keep their
+   * value.
+   */
+  values(...params: DbValue[]): Promise<DbValue[][]> {
+    return this.#db
+      ._execute(this.#sql, params, this.#name, true)
+      .then((result) => result.rows as unknown as DbValue[][]);
+  }
+  /**
+   * Executes the statement and yields each returned row as an array of values
+   * in column order. Like `iterate()`, rows are fetched in one exchange.
+   */
+  async *iterateValues(...params: DbValue[]): AsyncGenerator<DbValue[]> {
+    for (const row of await this.values(...params)) yield row;
   }
   /**
    * Executes the statement and yields each returned row.
@@ -698,15 +745,41 @@ export class PostgresDatabase {
     });
   }
   /**
+   * Parses `query` and describes its result columns without executing it
+   * (Parse/Describe statement/Sync). Backs `PostgresStatement.columns()`.
+   */
+  async _describe(query: string, statement = ''): Promise<RowField[]> {
+    return this._serialize(async () => {
+      await this.#writer.write(encodeParse(statement, query));
+      await this.#writer.write(encodeDescribe('statement', statement));
+      await this.#writer.write(encodeSync());
+      await this.#writer.flush();
+      let fields: RowField[] = [];
+      let error: Error | undefined;
+      while (true) {
+        const message = decodeBackendMessage(await readFrame(this.#reader));
+        this.#handleAsync(message);
+        if (message.type === 'RowDescription') fields = message.fields;
+        else if (message.type === 'ErrorResponse')
+          error ??= new Error(message.fields.M ?? 'postgres describe failed');
+        else if (message.type === 'ReadyForQuery') break;
+      }
+      if (error) throw error;
+      return fields;
+    });
+  }
+  /**
    * Runs one extended-protocol exchange (Parse/Bind/Describe/Execute/Sync)
    * and collects the decoded rows, affected-row count, and command tag.
    * Backs `PostgresStatement`; part of the driver-internal surface shared
-   * with `fino:database`.
+   * with `fino:database`. With `positional`, each row is an array of values
+   * in column order instead of a name-keyed record.
    */
   async _execute(
     query: string,
     params: DbValue[] = [],
     statement = '',
+    positional = false,
   ): Promise<{ rows: DbRow[]; changes: number; command?: string }> {
     return this._serialize(async () => {
       await this.#writer.write(encodeParse(statement, query));
@@ -723,6 +796,13 @@ export class PostgresDatabase {
       await this.#untilReady((message) => {
         if (message.type === 'RowDescription') fields = message.fields;
         else if (message.type === 'DataRow') {
+          if (positional) {
+            const row = fields.map((field, index) =>
+              decodeValue(field, message.values[index] ?? null),
+            );
+            rows.push(row as unknown as DbRow);
+            return;
+          }
           const row: DbRow = {};
           for (let index = 0; index < fields.length; index++)
             row[fields[index]!.name] = decodeValue(fields[index]!, message.values[index] ?? null);

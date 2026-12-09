@@ -253,6 +253,21 @@ class SqliteError extends Error {
  * ```
  */
 export type SqlValue = null | undefined | bigint | number | string | Uint8Array;
+/**
+ * One result column of a prepared statement, as reported by
+ * `Statement.columns()`.
+ *
+ * `declaredType` is the column's declared type from `CREATE TABLE` (via
+ * `sqlite3_column_decltype`), or `null` for an expression or a column with no
+ * declared type. SQLite is dynamically typed, so values may still differ from
+ * the declaration.
+ */
+export interface SqliteColumn {
+  /** Result column name, or its zero-based index when unnamed. */
+  name: string;
+  /** Declared type text such as `'INTEGER'` or `'VARCHAR(20)'`; `null` when none. */
+  declaredType: string | null;
+}
 function _readColumn(stmtPtr: ArrayBuffer, col: number, safeIntegers: boolean): SqlValue {
   const s = requireSqlite().symbols;
   const type = s.sqlite3_column_type(stmtPtr, col) as number;
@@ -450,14 +465,26 @@ export class Statement {
    *
    * @internal
    */
-  #readRow(ptr: ArrayBuffer): Record<string, SqlValue> {
+  #readRow = (ptr: ArrayBuffer): Record<string, SqlValue> => {
     const names = this.#getColNames(ptr);
     const row: Record<string, SqlValue> = {};
     for (let i = 0; i < names.length; i++) {
       row[names[i]!] = _readColumn(ptr, i, this.#safeIntegers);
     }
     return row;
-  }
+  };
+  /**
+   * Materialize the current row as an array in column order, so columns that
+   * share a name each keep their value.
+   *
+   * @internal
+   */
+  #readValues = (ptr: ArrayBuffer): SqlValue[] => {
+    const count = this.#getColNames(ptr).length;
+    const row = new Array<SqlValue>(count);
+    for (let i = 0; i < count; i++) row[i] = _readColumn(ptr, i, this.#safeIntegers);
+    return row;
+  };
   /**
    * Reset the statement, clear old bindings, and bind positional parameters.
    * Throws when the value count does not exactly match the statement's bind
@@ -628,6 +655,35 @@ export class Statement {
     );
   }
   /**
+   * Describe the statement's result columns without executing it.
+   *
+   * Compiles the statement if needed and reads each column's name and declared
+   * type. Statements that return no rows report an empty list.
+   *
+   * ```ts no_run
+   * import { Database } from 'fino:database/sqlite';
+   *
+   * const db = await Database.open(':memory:');
+   * await db.exec('CREATE TABLE t (id INTEGER, name TEXT)');
+   * const columns = await db.prepare('SELECT id, name, 1 + 1 AS two FROM t').columns();
+   * // [{ name: 'id', declaredType: 'INTEGER' }, { name: 'name', declaredType: 'TEXT' },
+   * //  { name: 'two', declaredType: null }]
+   * ```
+   */
+  columns(): Promise<SqliteColumn[]> {
+    return this.#db._serialize(() =>
+      offload(() => {
+        const ptr = this.#compile();
+        const names = this.#getColNames(ptr);
+        const s = requireSqlite().symbols;
+        return names.map((name, i) => {
+          const decl = s.sqlite3_column_decltype!(ptr, i) as ArrayBuffer | null;
+          return { name, declaredType: decl ? readCStr(decl) : null };
+        });
+      }),
+    );
+  }
+  /**
    * Execute and return all rows.
    *
    * This buffers every result row in memory. Use `iterate()` for large result
@@ -644,9 +700,26 @@ export class Statement {
    * ```
    */
   all(...params: SqlValue[]): Promise<Record<string, SqlValue>[]> {
-    return this.#db._whileBusy(() => this.#all(params));
+    return this.#db._whileBusy(() => this.#all(params, this.#readRow));
   }
-  #all(params: SqlValue[]): Promise<Record<string, SqlValue>[]> {
+  /**
+   * Execute and return all rows as arrays of values in column order.
+   *
+   * Unlike `all()`, columns that share a name (`SELECT a.id, b.id …`) each
+   * keep their value. Use `columns()` for the matching names and types.
+   *
+   * ```ts no_run
+   * import { Database } from 'fino:database/sqlite';
+   *
+   * const db = await Database.open(':memory:');
+   * await db.prepare('SELECT 1 AS n, 2 AS n').values(); // [[1, 2]]
+   * await db.close();
+   * ```
+   */
+  values(...params: SqlValue[]): Promise<SqlValue[][]> {
+    return this.#db._whileBusy(() => this.#all(params, this.#readValues));
+  }
+  #all<R>(params: SqlValue[], read: (ptr: ArrayBuffer) => R): Promise<R[]> {
     // One offload covers the whole result set: the Realm pays one trip off
     // the reactor rather than one per row.
     return this.#db._serialize(() =>
@@ -654,11 +727,11 @@ export class Statement {
         const ptr = this.#compile();
         this.#resolveParams(ptr, params);
         const s = requireSqlite().symbols;
-        const rows: Record<string, SqlValue>[] = [];
+        const rows: R[] = [];
         while (true) {
           const rc = s.sqlite3_step(ptr) as number;
           if (rc === SQLITE_ROW) {
-            rows.push(this.#readRow(ptr));
+            rows.push(read(ptr));
             continue;
           }
           if (rc === SQLITE_DONE) {
@@ -692,7 +765,29 @@ export class Statement {
    * await db.close();
    * ```
    */
-  async *iterate(...params: SqlValue[]): AsyncGenerator<Record<string, SqlValue>> {
+  iterate(...params: SqlValue[]): AsyncGenerator<Record<string, SqlValue>> {
+    return this.#iterate(params, this.#readRow);
+  }
+  /**
+   * Async-iterate rows one at a time as arrays of values in column order.
+   *
+   * Behaves like `iterate()`, except that columns sharing a name each keep
+   * their value.
+   *
+   * ```ts no_run
+   * import { Database } from 'fino:database/sqlite';
+   *
+   * const db = await Database.open(':memory:');
+   * for await (const [a, b] of db.prepare('SELECT 1 AS n, 2 AS n').iterateValues()) {
+   *   console.log(a, b);
+   * }
+   * await db.close();
+   * ```
+   */
+  iterateValues(...params: SqlValue[]): AsyncGenerator<SqlValue[]> {
+    return this.#iterate(params, this.#readValues);
+  }
+  async *#iterate<R>(params: SqlValue[], read: (ptr: ArrayBuffer) => R): AsyncGenerator<R> {
     // Serialize per step (not the whole iteration) so consumers may run other
     // operations on this connection between rows; multiple active statements
     // are legal as long as native calls never overlap.
@@ -704,7 +799,7 @@ export class Statement {
           // finalize() between rows frees the native statement.
           if (this.#ptr !== ptr) throw new Error('Statement is finalized');
           const rc = s.sqlite3_step(ptr!) as number;
-          if (rc === SQLITE_ROW) return { rc, row: this.#readRow(ptr!) };
+          if (rc === SQLITE_ROW) return { rc, row: read(ptr!) };
           if (rc === SQLITE_DONE) return { rc };
           const error = dbErrMsg(this.#db.ptr);
           // Reset so a busy first step can be retried from the start.

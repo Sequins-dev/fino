@@ -954,6 +954,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:data/dataset", "data/dataset"),
     source_builtin!("fino:data/frame", "data/frame"),
     source_builtin!("fino:data/schema", "data/schema"),
+    source_builtin!("fino:data/sql", "data/sql"),
     source_builtin!("fino:data/parquet", "data/parquet/index"),
     source_builtin!("internal:data/parquet/types", "data/parquet/types"),
     source_builtin!("internal:data/parquet/metadata", "data/parquet/metadata"),
