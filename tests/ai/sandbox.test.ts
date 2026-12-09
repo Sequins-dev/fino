@@ -125,6 +125,17 @@ describe('AI sandbox', () => {
     try {
       t.equal(await sandbox.call(`${root}/allowed.txt`), 'allowed');
       const denied = await rejection(() => deniedSandbox.call('/etc/hosts'));
+      const probeSandbox = new AISandbox(
+        "import { readText } from 'fino:ai/sandbox/capabilities'; export default (path: string) => readText(path);",
+        { filesystem: { read: [root] } },
+      );
+      const probe = await rejection(() =>
+        probeSandbox.call('/fino-no-such-dir/missing.txt'),
+      ).finally(() => probeSandbox.terminate());
+      t.ok(
+        probe instanceof Error && /not granted/i.test(probe.message),
+        `a missing path outside the roots is denied, not reported missing: ${String(probe)}`,
+      );
       t.ok(/not granted/i.test(String(denied)), `actionable denial: ${String(denied)}`);
       t.ok(
         events.some((event) => event.capability === 'filesystem.read' && event.outcome === 'used'),

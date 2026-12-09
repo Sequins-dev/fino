@@ -132,6 +132,11 @@ describe('fino:ai/tools', () => {
       t.equal(denied.isError, true, path);
       t.ok(/outside the granted read roots/.test(denied.content), denied.content);
     }
+    const probe = await call(read, { path: '../outside/missing.txt' });
+    t.ok(
+      probe.isError && /outside the granted read roots/.test(probe.content),
+      `missing paths outside the roots are denials, not existence leaks: ${probe.content}`,
+    );
     const missing = await call(read, { path: 'missing.txt' });
     t.ok(missing.isError && /Cannot read missing\.txt.*ENOENT/.test(missing.content));
     const widened = readFileTool({ cwd: s.root, filesystem: { read: [s.root, s.outside] } });
@@ -180,6 +185,45 @@ describe('fino:ai/tools', () => {
     t.ok((await call(search, { pattern: '(' })).isError, 'invalid expressions are errors');
     const denied = await call(search, { pattern: 'needle', path: 'escape' });
     t.ok(denied.isError && /outside the granted read roots/.test(denied.content));
+  });
+
+  it('lists and searches through the workspace scope, not the ambient disk', async (t) => {
+    await using s = await scratch();
+    await s.write(`${s.root}/granted/a.ts`, 'needle');
+    await s.write(`${s.root}/private/b.ts`, 'needle');
+    // cwd is the whole root, but only granted/ may be read.
+    const grant = { filesystem: { read: [`${s.root}/granted`] }, cwd: s.root };
+    const list = listFilesTool(grant);
+    t.equal((await call(list, { pattern: 'granted/**/*.ts' })).content, 'granted/a.ts');
+    t.equal(
+      (await call(list, { pattern: 'private/**/*.ts' })).content,
+      'No files match private/**/*.ts',
+    );
+    const search = searchFilesTool(grant);
+    const all = await call(search, { pattern: 'needle', path: 'granted' });
+    t.equal(all.content, 'granted/a.ts:1: needle');
+    const refused = await call(search, { pattern: 'needle', path: 'private' });
+    t.ok(refused.isError && /outside the granted read roots/.test(refused.content));
+  });
+
+  it('searches a single file and skips unreadable directories', async (t) => {
+    await using s = await scratch();
+    await s.write(`${s.root}/f.txt`, 'needle here');
+    await s.write(`${s.root}/open/a.txt`, 'needle open');
+    await s.write(`${s.root}/locked/b.txt`, 'needle locked');
+    const search = searchFilesTool({ cwd: s.root });
+    t.equal(
+      (await call(search, { pattern: 'needle', path: 'f.txt' })).content,
+      'f.txt:1: needle here',
+    );
+    await fs.chmod(`${s.root}/locked`, 0o000);
+    try {
+      const result = await call(search, { pattern: 'needle' });
+      t.equal(result.isError, undefined, result.content);
+      t.equal(result.content, 'f.txt:1: needle here\nopen/a.txt:1: needle open');
+    } finally {
+      await fs.chmod(`${s.root}/locked`, 0o755);
+    }
   });
 
   it('writes and edits only beneath the write roots', async (t) => {

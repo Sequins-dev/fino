@@ -6,7 +6,7 @@
  *   - DiskFileSystem — POSIX filesystem backed by libc syscalls (fino:file)
  *   - MemoryFileSystem — in-memory tree (fino:file/memory)
  *   - OverlayFileSystem — copy-on-write layer over a base provider (future)
- *   - RestrictedFileSystem — path-allowlist enforcement (future)
+ *   - ScopedFileSystem — granted read/write roots over a base provider (fino:file/scoped)
  *   - S3FileSystem — remote object storage via fetch() (future)
  *
  * The `readFile` and `writeFile` convenience methods are implemented here on
@@ -48,6 +48,15 @@ import type { Path } from '../../file/path.ts';
  *
  * @internal
  */
+/**
+ * Brand set on the host-disk provider, so wrappers such as
+ * `ScopedFileSystem` can tell the real disk (where descriptor-relative
+ * syscalls apply) from a virtual or simulated provider with the same class
+ * name.
+ *
+ * @internal
+ */
+export const HOST_DISK = Symbol.for('fino.file.hostDisk');
 export interface ByteWriter {
   /**
    * Buffer a string or byte chunk for writing.

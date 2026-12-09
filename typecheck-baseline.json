@@ -25,7 +25,7 @@
   "js/ai/model/local.ts": 52,
   "js/ai/model/openai.ts": 4,
   "js/ai/runtime-internal.ts": 41,
-  "js/ai/sandbox.ts": 14,
+  "js/ai/sandbox.ts": 12,
   "js/ai/session.ts": 14,
   "js/ai/shared.ts": 4,
   "js/ai/skill.ts": 2,

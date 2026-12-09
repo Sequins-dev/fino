@@ -720,6 +720,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:file/path", "file/path"),
     source_builtin!("fino:file/watch", "file/watch"),
     source_builtin!("fino:file/memory", "file/memory"),
+    source_builtin!("fino:file/scoped", "file/scoped"),
     source_builtin!("fino:archive", "archive"),
     // cluster
     source_builtin!("internal:cluster/protocol", "internal/cluster/protocol"),
@@ -1243,7 +1244,6 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:ai/shared", "ai/shared"),
     source_builtin!("internal:ai/telemetry-topics", "ai/telemetry-topics"),
     source_builtin!("internal:ai/define-tool", "ai/define-tool"),
-    source_builtin!("internal:ai/filesystem-grant", "ai/filesystem-grant"),
     source_builtin!("internal:ai/runtime", "ai/runtime-internal"),
     source_builtin!("internal:ai/model/anthropic", "ai/model/anthropic"),
     source_builtin!("internal:ai/model/local", "ai/model/local"),

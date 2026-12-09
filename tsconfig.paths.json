@@ -208,6 +208,9 @@
       "fino:file/path": [
         "./js/file/path.ts"
       ],
+      "fino:file/scoped": [
+        "./js/file/scoped.ts"
+      ],
       "fino:file/watch": [
         "./js/file/watch.ts"
       ],
@@ -555,9 +558,6 @@
       ],
       "internal:ai/define-tool": [
         "./js/ai/define-tool.ts"
-      ],
-      "internal:ai/filesystem-grant": [
-        "./js/ai/filesystem-grant.ts"
       ],
       "internal:ai/model/anthropic": [
         "./js/ai/model/anthropic.ts"
