@@ -10,8 +10,13 @@
  * implementation unchanged.
  *
  * It is a fast path, not an oracle: its quantized products round the
- * activations to 8 bits as ggml's CPU backend does, and are checked against
- * the reference with a tolerance derived from that rounding. Its provider
+ * activations to 8 bits exactly as ggml's scalar `quantize_row_q8_0` and
+ * `quantize_row_q8_K` do, so they agree with ggml's quantized dot products
+ * up to the order of their final `f32` additions (tests/tensor/fixtures
+ * holds ggml's own results), and are checked against the reference with a
+ * tolerance derived from that rounding. A product whose activations hold an
+ * infinity or NaN takes the reference path instead, so it gives the
+ * reference's IEEE result where ggml's quantization would give NaN. Its provider
  * ranks below the reference CPU, so `'auto'` still resolves to the exact
  * oracle; ask for `device: 'cpu-simd'` or set `FINO_TENSOR_DEVICE=cpu-simd`.
  *
@@ -43,7 +48,9 @@ import {
   buildQuantKernels,
   F16_TABLE_BYTES,
   fillF16Table,
-  QUANTIZED_INPUT,
+  ACTIVATION_FORMAT,
+  ACTIVATION_SPAN,
+  type ActivationFormat,
   type QuantKernel,
   WASM_QUANT_TYPES,
 } from 'internal:tensor/quant-wasm';
@@ -405,21 +412,24 @@ export class CpuSimdBackend extends ReferenceBackend {
     const outAt = this.#address(out, 4);
     if (xAt === null || wAt === null || outAt === null || rows === 0 || n === 0)
       return rows * n === 0;
-    if (!QUANTIZED_INPUT.has(type)) {
+    const format = ACTIVATION_FORMAT[type];
+    if (format === undefined) {
       kernel(xAt, 0, 0, wAt, outAt, rows, n, k, 0, n);
       return true;
     }
-    // Scratch: k bytes per row, then k/32 f32 scales, then k/16 i32 byte sums.
+    // Scratch: k bytes per row, then one f32 scale per span, then k/16 i32 byte sums.
     const qBytes = rows * k;
-    const sBytes = (rows * k) / 8;
+    const sBytes = ((rows * k) / ACTIVATION_SPAN[format]) * 4;
     const scratch = this.#scratchAt(qBytes + sBytes + (rows * k) / 4);
     const buffer = this.arena.memory.buffer as unknown as ArrayBuffer;
-    quantizeRows(
+    const finite = quantizeActivations(
+      format,
       new Float32Array(buffer, xAt, rows * k),
       new Int8Array(buffer, scratch, qBytes),
-      new Float32Array(buffer, scratch + qBytes, (rows * k) / 32),
+      new Float32Array(buffer, scratch + qBytes, sBytes / 4),
       new Int32Array(buffer, scratch + qBytes + sBytes, (rows * k) / 16),
     );
+    if (!finite) return false;
     kernel(scratch, scratch + qBytes, scratch + qBytes + sBytes, wAt, outAt, rows, n, k, 0, n);
     return true;
   }
@@ -458,33 +468,91 @@ export class CpuSimdBackend extends ReferenceBackend {
 }
 
 /**
- * Quantize rows of `x` to signed bytes: one scale `max|v| / 127` per 32
- * values, each value rounded to the nearest step, and the byte sum of each 16.
+ * Quantize `x` as ggml quantizes activations for a weight type whose
+ * `vec_dot_type` is `format`, into the bytes `q`, one `f32` scale per
+ * {@link ACTIVATION_SPAN} values in `scales`, and the byte sum of each 16
+ * values in `sums`. Returns `false`, leaving the outputs partly written, if
+ * `x` holds an infinity or NaN.
+ *
+ * - `Q8_0` is ggml's `quantize_row_q8_0_ref`: per 32 values,
+ *   `d = max|v| / 127` and `q = roundf(v * (1 / d))`, rounding half away from
+ *   zero, with `d` stored as binary16 (the scale written here is that
+ *   binary16 value, widened).
+ * - `Q8_K` is ggml's `quantize_row_q8_K_ref`: per 256 values, `v_max` is the
+ *   first value of largest magnitude, `iscale = -127 / v_max`,
+ *   `q = min(127, nearest_int(iscale * v))` rounding half to even, and the
+ *   scale `1 / iscale` in `f32`; a block of zeros has scale 0.
+ *
+ * Every step rounds to `f32` as ggml's C does.
  */
-export function quantizeRows(
+export function quantizeActivations(
+  format: ActivationFormat,
   x: Float32Array,
   q: Int8Array,
   scales: Float32Array,
   sums: Int32Array,
-): void {
+): boolean {
+  if (format === 'Q8_0') {
+    if (!quantizeQ8_0(x, q, scales)) return false;
+  } else if (!quantizeQ8_K(x, q, scales)) return false;
+  for (let g = 0; g < sums.length; g++) {
+    let sum = 0;
+    for (let i = 16 * g; i < 16 * g + 16; i++) sum += q[i]!;
+    sums[g] = sum;
+  }
+  return true;
+}
+
+const f32 = Math.fround;
+
+function quantizeQ8_0(x: Float32Array, q: Int8Array, scales: Float32Array): boolean {
   for (let b = 0; b < scales.length; b++) {
     const base = b * 32;
-    let max = 0;
-    for (let i = 0; i < 32; i++) max = Math.max(max, Math.abs(x[base + i]!));
-    const d = Math.fround(max / 127);
-    const inverse = d === 0 ? 0 : 1 / d;
-    scales[b] = d;
-    for (let half = 0; half < 2; half++) {
-      let sum = 0;
-      for (let i = 0; i < 16; i++) {
-        const at = base + half * 16 + i;
-        const v = Math.round(x[at]! * inverse);
-        q[at] = v;
-        sum += v;
-      }
-      sums[2 * b + half] = sum;
+    let amax = 0;
+    for (let i = base; i < base + 32; i++) {
+      const a = Math.abs(x[i]!);
+      // Also false for NaN.
+      if (!(a < Infinity)) return false;
+      if (a > amax) amax = a;
+    }
+    const d = f32(amax / 127);
+    const id = d === 0 ? 0 : f32(1 / d);
+    scales[b] = fromF16Bits(toF16Bits(d));
+    for (let i = base; i < base + 32; i++) {
+      const v = f32(x[i]! * id);
+      q[i] = v < 0 ? -Math.floor(0.5 - v) : Math.floor(v + 0.5);
     }
   }
+  return true;
+}
+
+function quantizeQ8_K(x: Float32Array, q: Int8Array, scales: Float32Array): boolean {
+  for (let b = 0; b < scales.length; b++) {
+    const base = b * 256;
+    let amax = 0;
+    let max = 0;
+    for (let i = base; i < base + 256; i++) {
+      const a = Math.abs(x[i]!);
+      if (!(a < Infinity)) return false;
+      if (a > amax) {
+        amax = a;
+        max = x[i]!;
+      }
+    }
+    if (amax === 0) {
+      scales[b] = 0;
+      q.fill(0, base, base + 256);
+      continue;
+    }
+    const iscale = f32(-127 / max);
+    for (let i = base; i < base + 256; i++) {
+      // ggml's nearest_int: adding 1.5 * 2^23 in f32 rounds to an integer, ties to even.
+      const v = f32(f32(iscale * x[i]!) + 12582912) - 12582912;
+      q[i] = Math.min(127, v);
+    }
+    scales[b] = f32(1 / iscale);
+  }
+  return true;
 }
 
 /**
