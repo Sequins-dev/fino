@@ -46,6 +46,7 @@ import { applyBinary, floatUnary } from 'internal:tensor/scalar';
 import {
   BLOCKS,
   buildQuantKernels,
+  quantKernelModule,
   F16_TABLE_BYTES,
   fillF16Table,
   ACTIVATION_FORMAT,
@@ -59,12 +60,19 @@ import type { RopeMode, TransformerKernels } from 'internal:tensor/attention-ref
 import { numel } from 'internal:tensor/shape';
 import type { DType } from 'internal:tensor/dtype';
 import { WasmArena } from 'internal:wasm/arena';
+import { WasmPool } from 'internal:wasm/pool';
 import { buildAttentionPasses, type AttentionPasses } from 'internal:tensor/attention-wasm';
 
 /** Options for {@link CpuSimdBackend}. */
 export interface CpuSimdOptions {
   /** Most Wasm pages the device's memory may grow to. Default 65536 (4 GiB). */
   maximumPages?: number;
+  /**
+   * Threads quantized products run on, the caller included: more than one
+   * starts worker Realms on the reactor pool. Results are the same for any
+   * count. Default 1.
+   */
+  threads?: number;
 }
 
 function arenaMemory(arena: WasmArena): ReferenceMemory {
@@ -91,6 +99,8 @@ export class CpuSimdBackend extends ReferenceBackend {
   override readonly transformer: TransformerKernels;
   readonly #kernels: Readonly<Record<string, QuantKernel>>;
   readonly #passes: AttentionPasses;
+  readonly #pool: WasmPool | null;
+  readonly #poolIds: Readonly<Record<string, number>>;
   #scores = -1;
   #scoresBytes = 0;
   #scratch = -1;
@@ -105,6 +115,22 @@ export class CpuSimdBackend extends ReferenceBackend {
     this.arena = arena;
     fillF16Table(arena.view(0, F16_TABLE_BYTES));
     this.#kernels = buildQuantKernels(arena.memory, arena.maximumPages, 0);
+    const threads = options.threads ?? 1;
+    if (!Number.isSafeInteger(threads) || threads < 1) {
+      throw new RangeError(`cpu-simd threads must be a positive whole number, not ${threads}`);
+    }
+    const pool =
+      threads > 1
+        ? new WasmPool({
+            memory: arena.memory,
+            modules: [quantKernelModule(arena.maximumPages, 0)],
+            workers: threads - 1,
+          })
+        : null;
+    this.#pool = pool;
+    this.#poolIds = Object.freeze(
+      pool ? Object.fromEntries(WASM_QUANT_TYPES.map((type) => [type, pool.id(0, type)])) : {},
+    );
     this.#passes = buildAttentionPasses(arena.memory, arena.maximumPages, 0);
     const reference = this.referenceQuant;
     this.quant = Object.freeze({
@@ -616,7 +642,7 @@ export class CpuSimdBackend extends ReferenceBackend {
       return rows * n === 0;
     const format = ACTIVATION_FORMAT[type];
     if (format === undefined) {
-      kernel(xAt, 0, 0, wAt, outAt, rows, n, k, 0, n);
+      this.#runKernel(kernel, type, [xAt, 0, 0, wAt, outAt, rows, n, k, 0, n]);
       return true;
     }
     // Scratch: k bytes per row, then one f32 scale per span, then k/16 i32 byte sums.
@@ -632,8 +658,40 @@ export class CpuSimdBackend extends ReferenceBackend {
       new Int32Array(buffer, scratch + qBytes + sBytes, (rows * k) / 16),
     );
     if (!finite) return false;
-    kernel(scratch, scratch + qBytes, scratch + qBytes + sBytes, wAt, outAt, rows, n, k, 0, n);
+    this.#runKernel(kernel, type, [
+      scratch,
+      scratch + qBytes,
+      scratch + qBytes + sBytes,
+      wAt,
+      outAt,
+      rows,
+      n,
+      k,
+      0,
+      n,
+    ]);
     return true;
+  }
+
+  // Output columns [j0, j1) are the last two arguments; the pool splits them in groups of four rows.
+  #runKernel(kernel: QuantKernel, type: string, args: number[]): void {
+    const pool = this.#pool;
+    if (pool === null) {
+      kernel(...(args as Parameters<QuantKernel>));
+      return;
+    }
+    pool.run(this.#poolIds[type]!, args, { lo: 8, hi: 9, count: args[6]!, step: 4 });
+  }
+
+  /** The thread pool's counters, when the device has more than one thread. */
+  get poolStats(): WasmPool['stats'] | null {
+    return this.#pool?.stats ?? null;
+  }
+
+  /** Release the device, stopping its worker Realms if it has any. */
+  override dispose(): void {
+    this.#pool?.close();
+    super.dispose();
   }
 
   // Decode only the rows looked up, exactly as the reference does.

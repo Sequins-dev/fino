@@ -125,6 +125,18 @@ export function buildQuantKernels(
   maximumPages: number,
   f16Table: number,
 ): Readonly<Record<string, QuantKernel>> {
+  const instance = new WebAssembly.Instance(
+    new WebAssembly.Module(quantKernelModule(maximumPages, f16Table) as BufferSource),
+    { env: { memory } },
+  );
+  return Object.freeze({ ...(instance.exports as Record<string, QuantKernel>) });
+}
+
+/**
+ * The binary of the module {@link buildQuantKernels} instantiates: one export
+ * per type in {@link WASM_QUANT_TYPES}, importing a shared `env.memory`.
+ */
+export function quantKernelModule(maximumPages: number, f16Table: number): Uint8Array {
   const module = new WasmModule();
   module.importMemory('env', 'memory', { initial: 1, maximum: maximumPages, shared: true });
   const PARAMS = new Array(10).fill('i32') as 'i32'[];
@@ -143,13 +155,7 @@ export function buildQuantKernels(
   }
   module.function('F32', PARAMS, [], (code) => floatKernel(code, f16Table, false));
   module.function('F16', PARAMS, [], (code) => floatKernel(code, f16Table, true));
-  const instance = new WebAssembly.Instance(
-    new WebAssembly.Module(module.encode() as BufferSource),
-    {
-      env: { memory },
-    },
-  );
-  return Object.freeze({ ...(instance.exports as Record<string, QuantKernel>) });
+  return module.encode();
 }
 
 // Parameter indices shared by every kernel.

@@ -1909,6 +1909,15 @@
       "internal:wasm/arena": [
         "./js/internal/wasm/arena.ts"
       ],
+      "internal:wasm/pool": [
+        "./js/internal/wasm/pool.ts"
+      ],
+      "internal:wasm/pool-protocol": [
+        "./js/internal/wasm/pool-protocol.ts"
+      ],
+      "internal:wasm/pool-worker": [
+        "./js/internal/wasm/pool-worker.ts"
+      ],
       "internal:wasm/writer": [
         "./js/internal/wasm/writer.ts"
       ]

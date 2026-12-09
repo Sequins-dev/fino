@@ -312,6 +312,35 @@ describe('internal:tensor/cpu-simd — device', () => {
     );
   });
 
+  it('gives bit-identical products on any number of threads', async (t) => {
+    const threaded = new CpuSimdBackend(2, { maximumPages: 1024, threads: 3 });
+    try {
+      for (let round = 0; round < 3; round++) {
+        for (const type of WASM_QUANT_TYPES) {
+          const [rows, n, k] = [2, 61, 256];
+          const bytes = weightBytes(type, n, k, 5 + round);
+          const x = inputs(rows, k);
+          const one = await product(simd, type, bytes, x, rows, n, k);
+          const three = await product(threaded, type, bytes, x, rows, n, k);
+          t.deepEqual(Array.from(three), Array.from(one), `${type} round ${round}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      t.ok(threaded.poolStats!.chunks > 0, 'the products were split across threads');
+      t.equal(simd.poolStats, null, 'a one-thread device has no pool');
+    } finally {
+      threaded.dispose();
+    }
+    t.throws(
+      () => new CpuSimdBackend(3, { threads: 0 }),
+      /threads must be a positive whole number, not 0/,
+    );
+    t.throws(
+      () => new CpuSimdBackend(3, { threads: 2.5 }),
+      /threads must be a positive whole number/,
+    );
+  });
+
   it('is an opt-in device that passes the conformance suite', async (t) => {
     t.ok(defaultRegistry.types().includes('cpu-simd'));
     const report = await runConformance('cpu-simd');

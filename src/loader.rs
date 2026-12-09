@@ -1089,6 +1089,9 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:wasm/writer", "internal/wasm/writer"),
     source_builtin!("internal:wasm/arena", "internal/wasm/arena"),
+    source_builtin!("internal:wasm/pool-protocol", "internal/wasm/pool-protocol"),
+    source_builtin!("internal:wasm/pool", "internal/wasm/pool"),
+    source_builtin!("internal:wasm/pool-worker", "internal/wasm/pool-worker"),
     source_builtin!("internal:tensor/conformance", "internal/tensor/conformance"),
     source_builtin!(
         "internal:tensor/nn/parameter",
