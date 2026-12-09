@@ -13,7 +13,7 @@
  *   waiting for that Realm to run a VFS callback).
  */
 import { describe, it } from 'fino:test/test';
-import { Database, sqliteAvailable } from 'fino:database/sqlite';
+import { Database, SqliteBusyError, SqliteError, sqliteAvailable } from 'fino:database/sqlite';
 import { Realm } from 'fino:realm';
 import { env, execPath, exit, Process } from 'fino:process';
 import type sqliteChildFn from './realm/fixtures/sqlite-child-fn.ts';
@@ -25,6 +25,22 @@ if (!sqliteAvailable) {
 }
 
 const decoder = new TextDecoder();
+
+/**
+ * Settle-tracking wrapper: `settled()` reports whether `promise` has
+ * resolved or rejected yet, without consuming its outcome.
+ */
+function track<T>(promise: Promise<T>): { promise: Promise<T>; settled: () => boolean } {
+  let done = false;
+  const tracked = promise.finally(() => {
+    done = true;
+  });
+  tracked.catch(() => {});
+  return { promise: tracked, settled: () => done };
+}
+
+/** Let several 10 ms busy-retry polls run. */
+const pause = (ms = 60) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function tempPath(): string {
   return `/tmp/fino-sqlite-conc-${Math.floor(Math.random() * 1e9)}.db`;
@@ -232,6 +248,137 @@ describe('sqlite concurrency', () => {
       1,
       'an autocommit write waits too',
     );
+  });
+
+  it('waits on every exec() path while another connection holds the write lock', async (t) => {
+    const path = tempPath();
+    const otherPath = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER)');
+    await using otherHolder = await Database.open(otherPath);
+    await otherHolder.exec('CREATE TABLE t (v INTEGER)');
+    await using db = await Database.open(path, { busyTimeoutMs: 10_000 });
+    await db.exec(`ATTACH DATABASE '${otherPath}' AS other`);
+    const waits = async (label: string, run: () => Promise<void>, lock = holder) => {
+      await lock.exec('BEGIN IMMEDIATE');
+      const pending = track(run());
+      await pause();
+      t.notOk(pending.settled(), `${label} waits while another connection writes`);
+      await lock.exec('ROLLBACK');
+      await pending.promise;
+    };
+
+    await waits('BEGIN IMMEDIATE', () => db.exec('BEGIN IMMEDIATE'));
+    await db.exec('INSERT INTO t VALUES (1); COMMIT');
+    await waits('an autocommit script', () =>
+      db.exec('INSERT INTO t VALUES (2); INSERT INTO t VALUES (3)'),
+    );
+    await waits('a write after SAVEPOINT', () =>
+      db.exec('SAVEPOINT sp; INSERT INTO t VALUES (4); RELEASE SAVEPOINT sp'),
+    );
+    t.notOk(db.inTransaction, 'RELEASE of the outermost savepoint committed');
+    // The first statement commits on its own before the second finds the
+    // attached database locked; only the second waits and runs again.
+    await waits(
+      'a later statement of a script',
+      () => db.exec('INSERT INTO t VALUES (5); INSERT INTO other.t VALUES (5)'),
+      otherHolder,
+    );
+
+    const main = (await holder.prepare('SELECT v FROM t ORDER BY v').all()).map((row) =>
+      Number(row.v),
+    );
+    t.deepEqual(main, [1, 2, 3, 4, 5], 'every statement ran exactly once');
+    const attached = await otherHolder.prepare('SELECT v FROM t').all();
+    t.equal(attached.length, 1, 'the statement that waited ran once');
+  });
+
+  it('waits on BEGIN inside transaction() with the connection busyTimeoutMs', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER)');
+    await using db = await Database.open(path, { busyTimeoutMs: 10_000 });
+    await holder.exec('BEGIN IMMEDIATE');
+    let runs = 0;
+    const tx = track(
+      db._transaction('immediate', async () => {
+        runs++;
+        await db.prepare('INSERT INTO t VALUES (1)').run();
+      }),
+    );
+    await pause();
+    t.equal(runs, 0, 'the body waits for BEGIN IMMEDIATE');
+    t.notOk(tx.settled(), 'transaction() is still waiting');
+    await holder.exec('ROLLBACK');
+    await tx.promise;
+    t.equal(runs, 1, 'the body ran once');
+    t.equal((await holder.prepare('SELECT v FROM t').all()).length, 1, 'the write committed');
+  });
+
+  it('rejects busy statements with SqliteBusyError', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (0)');
+    await using db = await Database.open(path, { busyTimeoutMs: 40 });
+    await using failFast = await Database.open(path);
+
+    await holder.exec('BEGIN IMMEDIATE');
+    try {
+      const started = Date.now();
+      await t.rejects(() => db.exec('BEGIN IMMEDIATE'), SqliteBusyError);
+      t.ok(Date.now() - started >= 40, 'retried until the deadline');
+      t.notOk(db.inTransaction, 'a busy BEGIN opens no transaction');
+      await t.rejects(
+        () => db.exec('SAVEPOINT sp; INSERT INTO t VALUES (1)'),
+        SqliteBusyError,
+        'a write after SAVEPOINT gives up at the deadline too',
+      );
+      await db.exec('ROLLBACK');
+      await t.rejects(
+        () => failFast.exec('INSERT INTO t VALUES (1)'),
+        (error) =>
+          error instanceof SqliteBusyError &&
+          error instanceof SqliteError &&
+          error.name === 'SqliteBusyError' &&
+          (error.code & 0xff) === 5 &&
+          /database is locked/.test(error.message),
+        'without busyTimeoutMs a busy exec fails at once with the typed error',
+      );
+      await t.rejects(
+        () => failFast.prepare('SELECT v FROM t').get(),
+        SqliteBusyError,
+        'a busy statement is typed the same way',
+      );
+    } finally {
+      await holder.exec('ROLLBACK');
+    }
+
+    await t.rejects(
+      () => db.exec('SELECT * FROM missing_table'),
+      (error) => error instanceof SqliteError && !(error instanceof SqliteBusyError),
+      'other failures stay plain SqliteErrors',
+    );
+    t.equal((await holder.prepare('SELECT v FROM t').all()).length, 1, 'no busy write applied');
+  });
+
+  it('fails a write inside a read transaction at once instead of waiting', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (0)');
+    await using db = await Database.open(path, { busyTimeoutMs: 10_000 });
+    await db.exec('BEGIN');
+    await db.prepare('SELECT v FROM t').get();
+    // Both connections now hold SHARED; neither can take the write lock.
+    const reader = holder.prepare('SELECT v FROM t').iterate();
+    await reader.next();
+    try {
+      const started = Date.now();
+      await t.rejects(() => db.exec('INSERT INTO t VALUES (1)'), SqliteBusyError);
+      t.ok(Date.now() - started < 5_000, 'did not wait out busyTimeoutMs');
+    } finally {
+      await reader.return(undefined);
+      await db.exec('ROLLBACK');
+    }
   });
 
   it('gives up on a busy read once busyTimeoutMs has passed', async (t) => {

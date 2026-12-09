@@ -133,6 +133,10 @@ const _SYMBOLS = {
     parameters: ['pointer'],
     result: 'i32',
   },
+  sqlite3_txn_state: {
+    parameters: ['pointer', 'pointer'],
+    result: 'i32',
+  },
   sqlite3_errcode: {
     parameters: ['pointer'],
     result: 'i32',

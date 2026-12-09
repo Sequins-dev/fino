@@ -168,14 +168,19 @@ export interface DatabaseOptions {
    * How long, in milliseconds, a statement waits for another connection's
    * lock before failing with `database is locked`.
    *
-   * The default is `0`: fail immediately, as before. When positive,
-   * `prepare`/`run`/`get`/`all` and the first step of `iterate()` retry
-   * asynchronously every 10 ms (through `fino:retry`, so virtual time applies)
-   * while the connection is in autocommit mode. Retries never re-run a
-   * statement that already returned rows to the caller, and statements inside
-   * an explicit transaction are not retried (that would only prolong a lock
-   * cycle). `PRAGMA busy_timeout` does not apply to Fino's VFS, so use this
-   * option instead.
+   * The default is `0`: fail immediately, as before. When positive, every
+   * statement path waits: `exec()` (each statement of a script separately,
+   * including `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`),
+   * `transaction()`, `run`/`get`/`all` and the first step of `iterate()`
+   * retry asynchronously every 10 ms (through `fino:retry`, so virtual time
+   * applies). Retries never re-run a statement that already returned rows to
+   * the caller or a statement that ran before it in the same script. A busy
+   * `COMMIT` keeps its transaction open and waits too. The one exception, as
+   * with SQLite's own busy handler, is a write inside a transaction that has
+   * only read so far: it fails at once, because the writer it would wait for
+   * may be waiting for this connection's read lock. Once the time has passed
+   * the statement rejects with `SqliteBusyError`. `PRAGMA busy_timeout`
+   * does not apply to Fino's VFS, so use this option instead.
    *
    * ```ts no_run
    * import { Database } from 'fino:database/sqlite';
@@ -200,8 +205,10 @@ function normalizeBusyTimeout(value: number | undefined): number {
   return Number.isFinite(timeout) ? Math.max(0, Math.floor(timeout)) : 0;
 }
 function isBusy(error: unknown): boolean {
-  return error instanceof SqliteError && (error.code & 0xff) === SQLITE_BUSY;
+  return error instanceof SqliteBusyError;
 }
+/** `sqlite3_txn_state`: a transaction that has read but not written. */
+const SQLITE_TXN_READ = 1;
 /**
  * Poll `attempt` at a fixed interval while it fails busy, until `timeoutMs`
  * has passed; the final poll may land up to one interval past the deadline.
@@ -222,13 +229,63 @@ function retryWhileBusy<T>(
   });
 }
 
-class SqliteError extends Error {
+/**
+ * A failed SQLite call. `code` is the SQLite result code (an extended code
+ * when SQLite reports one).
+ *
+ * ```ts no_run
+ * import { Database, SqliteError } from 'fino:database/sqlite';
+ *
+ * const db = await Database.open(':memory:');
+ * try {
+ *   await db.exec('SELECT * FROM missing');
+ * } catch (error) {
+ *   if (error instanceof SqliteError) console.log(error.code);
+ * }
+ * await db.close();
+ * ```
+ */
+export class SqliteError extends Error {
+  /** SQLite result code, such as `1` (`SQLITE_ERROR`). */
   readonly code: number;
 
   constructor(message: string, code: number) {
     super(message);
+    this.name = 'SqliteError';
     this.code = code;
   }
+}
+/**
+ * Another connection held a conflicting lock (`SQLITE_BUSY`) for longer than
+ * the connection's `busyTimeoutMs`, or at once when that option is `0`.
+ *
+ * The failed statement made no change. After a busy `COMMIT` the transaction
+ * is still open: commit again later or roll it back.
+ *
+ * ```ts no_run
+ * import { Database, SqliteBusyError } from 'fino:database/sqlite';
+ *
+ * const db = await Database.open('/data/app.db', { busyTimeoutMs: 1000 });
+ * try {
+ *   await db.exec('BEGIN IMMEDIATE');
+ *   await db.exec('COMMIT');
+ * } catch (error) {
+ *   if (error instanceof SqliteBusyError) console.log('still locked');
+ * }
+ * await db.close();
+ * ```
+ */
+export class SqliteBusyError extends SqliteError {
+  constructor(message: string, code: number) {
+    super(message, code);
+    this.name = 'SqliteBusyError';
+  }
+}
+/** A typed error for a failed SQLite result code. */
+function sqliteError(message: string, code: number): SqliteError {
+  return (code & 0xff) === SQLITE_BUSY
+    ? new SqliteBusyError(message, code)
+    : new SqliteError(message, code);
 }
 // ---------------------------------------------------------------------------
 // Type mapping helpers
@@ -424,7 +481,7 @@ export class Statement {
     const ppStmt = new ArrayBuffer(8);
     const rc = s.sqlite3_prepare_v2(this.#db.ptr, sqlBuf, -1, Pointer.of(ppStmt), null) as number;
     if (rc !== SQLITE_OK) {
-      throw new SqliteError(`sqlite3_prepare_v2: ${dbErrMsg(this.#db.ptr)}`, rc);
+      throw sqliteError(`sqlite3_prepare_v2: ${dbErrMsg(this.#db.ptr)}`, rc);
     }
     // ppStmt's backing store now contains the sqlite3_stmt* address (written by sqlite).
     // A fino pointer is an 8-byte ArrayBuffer with the address, so ppStmt IS the pointer.
@@ -606,7 +663,7 @@ export class Statement {
         const rc = s.sqlite3_step(ptr) as number;
         s.sqlite3_reset(ptr);
         if (rc !== SQLITE_DONE && rc !== SQLITE_ROW) {
-          throw new SqliteError(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`, rc);
+          throw sqliteError(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`, rc);
         }
         return {
           changes: s.sqlite3_changes(this.#db.ptr) as number,
@@ -648,7 +705,7 @@ export class Statement {
         }
         s.sqlite3_reset(ptr);
         if (rc !== SQLITE_DONE) {
-          throw new SqliteError(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`, rc);
+          throw sqliteError(`sqlite3: step failed: ${dbErrMsg(this.#db.ptr)}`, rc);
         }
         return undefined;
       }),
@@ -739,7 +796,7 @@ export class Statement {
           }
           const message = dbErrMsg(this.#db.ptr);
           s.sqlite3_reset(ptr);
-          throw new SqliteError(`sqlite3: step failed: ${message}`, rc);
+          throw sqliteError(`sqlite3: step failed: ${message}`, rc);
         }
         s.sqlite3_reset(ptr);
         return rows;
@@ -808,7 +865,7 @@ export class Statement {
         }),
       );
     const failed = (step: { rc: number; error?: string }) =>
-      new SqliteError(`sqlite3: step failed: ${step.error}`, step.rc);
+      sqliteError(`sqlite3: step failed: ${step.error}`, step.rc);
     // Only the compile and the first step are retried while busy: no row has
     // reached the caller yet, so starting over is invisible.
     let step = await this.#db._whileBusy(async () => {
@@ -1095,11 +1152,15 @@ export class Database {
   /**
    * Execute one or more SQL statements with no result rows.
    *
-   * This uses `sqlite3_exec()` and is best for schema setup, pragmas, and
-   * simple SQL batches. Use `prepare()` for parameter binding or reading result
-   * rows. Treat this as a trusted-SQL-only API: never concatenate untrusted
-   * user input into `exec()` strings. Throws on SQL errors or when the database
-   * is closed.
+   * Best for schema setup, pragmas, transaction control and simple SQL
+   * batches; any result rows are discarded. Use `prepare()` for parameter
+   * binding or reading result rows. Treat this as a trusted-SQL-only API:
+   * never concatenate untrusted user input into `exec()` strings. The
+   * statements run in order as one operation on this connection; each one
+   * that fails busy waits for up to `busyTimeoutMs` on its own, then rejects
+   * with `SqliteBusyError`. A failed statement stops the script, and the
+   * statements before it stay applied. Throws on SQL errors or when the
+   * database is closed.
    *
    * ```ts no_run
    * import { Database } from 'fino:database/sqlite';
@@ -1111,15 +1172,85 @@ export class Database {
    */
   exec(sql: string): Promise<void> {
     this.#checkOpen();
-    return this._serialize(() =>
-      offload(() => {
-        const s = requireSqlite().symbols;
-        const rc = s.sqlite3_exec(this.#ptr, cstr(sql), null, null, null) as number;
-        if (rc !== SQLITE_OK) {
-          throw new SqliteError(`sqlite3_exec: ${dbErrMsg(this.#ptr)}`, rc);
-        }
-      }),
-    );
+    return this.#exec(sql, this.#busyTimeoutMs);
+  }
+  /**
+   * Run each statement of `sql` in order, waiting up to `busyTimeoutMs` for
+   * every one that fails busy. Statements are compiled and stepped one at a
+   * time (not through `sqlite3_exec`) so a busy statement can be retried
+   * alone, without re-running the statements before it.
+   */
+  #exec(sql: string, busyTimeoutMs: number): Promise<void> {
+    const script = cstr(sql);
+    // One queued operation for the whole script, as `sqlite3_exec` was: no
+    // other call on this connection runs between its statements.
+    return this._serialize(async () => {
+      // Byte offset of the next statement; the trailing NUL ends the script.
+      let offset = 0;
+      while (offset < script.length - 1) {
+        const start = offset;
+        const statement = () => offload(() => this.#execStatement(script, start));
+        const next =
+          busyTimeoutMs > 0
+            ? await retryWhileBusy(statement, busyTimeoutMs, () => this.#mayWaitWhileBusy())
+            : await statement();
+        if (next <= offset) break;
+        offset = next;
+      }
+    });
+  }
+  /**
+   * Compile and run the statement at byte `offset` of `script`, discarding
+   * any rows. Returns the offset of the statement after it.
+   */
+  #execStatement(script: Uint8Array, offset: number): number {
+    this.#checkOpen();
+    const s = requireSqlite().symbols;
+    const view = script.subarray(offset);
+    // Out-parameters: the statement pointer, then the tail pointer.
+    const out = new ArrayBuffer(16);
+    const outPtr = Pointer.of(out)!;
+    const rc = s.sqlite3_prepare_v2!(
+      this.#ptr,
+      view,
+      view.length,
+      outPtr,
+      Pointer.offset(outPtr, 8),
+    ) as number;
+    if (rc !== SQLITE_OK) {
+      throw sqliteError(`sqlite3_exec: ${dbErrMsg(this.#ptr)}`, rc);
+    }
+    const words = new DataView(out);
+    const tail = words.getBigUint64(8, true);
+    const next = tail === 0n ? script.length - 1 : offset + Number(tail - Pointer.addr(view));
+    // Whitespace or a comment compiles to no statement.
+    if (words.getBigUint64(0, true) === 0n) return next;
+    const stmt = out.slice(0, 8);
+    try {
+      let step: number;
+      do step = s.sqlite3_step!(stmt) as number;
+      while (step === SQLITE_ROW);
+      if (step !== SQLITE_DONE) {
+        throw sqliteError(`sqlite3_exec: ${dbErrMsg(this.#ptr)}`, step);
+      }
+    } finally {
+      s.sqlite3_finalize!(stmt);
+    }
+    return next;
+  }
+  /**
+   * Whether a statement that just failed busy may wait and run again. A busy
+   * statement made no change, so it may, unless this connection holds a read
+   * transaction: it then keeps a SHARED lock that the writer it waits for may
+   * itself be waiting on, a cycle that only failing (and rolling back) breaks.
+   * SQLite's own busy handler draws the same line. Autocommit statements, a
+   * transaction's first lock, and `COMMIT` (whose transaction stays open
+   * when busy) all wait.
+   */
+  #mayWaitWhileBusy(): boolean {
+    if (!this.#ptr) return false;
+    const state = requireSqlite().symbols.sqlite3_txn_state!(this.#ptr, null) as number;
+    return state !== SQLITE_TXN_READ;
   }
   /**
    * Compile a SQL statement and return a reusable Statement.
@@ -1182,14 +1313,14 @@ export class Database {
    */
   /**
    * Run `attempt` again while it fails with `SQLITE_BUSY`, up to the
-   * connection's `busyTimeoutMs`. Statements inside an explicit transaction
-   * are not retried.
+   * connection's `busyTimeoutMs`, unless the connection holds a read
+   * transaction (see `#mayWaitWhileBusy`).
    *
    * @internal
    */
   _whileBusy<T>(attempt: () => Promise<T>): Promise<T> {
     if (this.#busyTimeoutMs <= 0) return attempt();
-    return retryWhileBusy(attempt, this.#busyTimeoutMs, () => this.#autocommit());
+    return retryWhileBusy(attempt, this.#busyTimeoutMs, () => this.#mayWaitWhileBusy());
   }
   #autocommit(): boolean {
     if (!this.#ptr) return false;
@@ -1203,10 +1334,11 @@ export class Database {
    *
    * Callers that know they will write can use `immediate` so lock contention
    * is resolved when the transaction starts instead of during a later write.
-   * When `options.busyTimeoutMs` is positive, a busy lock acquisition retries
-   * asynchronously (every 10ms, through `fino:retry`, so it follows virtual time
-   * and publishes on the `fino:retry` topic) until that deadline; `fn` is still
-   * invoked at most once.
+   * A busy lock acquisition retries asynchronously (every 10ms, through
+   * `fino:retry`, so it follows virtual time and publishes on the `fino:retry`
+   * topic) for `options.busyTimeoutMs`, defaulting to the connection's
+   * `busyTimeoutMs`; `fn` is still invoked at most once. A busy `COMMIT`
+   * retries for the connection's `busyTimeoutMs`.
    * The public `transaction()` helper preserves SQLite's default `deferred`
    * behavior.
    *
@@ -1236,12 +1368,15 @@ export class Database {
     options: TransactionOptions,
   ): Promise<T> {
     this.#checkOpen();
-    await retryWhileBusy(
-      () => this.exec(TRANSACTION_BEGIN[mode]),
-      normalizeBusyTimeout(options.busyTimeoutMs),
+    await this.#exec(
+      TRANSACTION_BEGIN[mode],
+      options.busyTimeoutMs === undefined
+        ? this.#busyTimeoutMs
+        : normalizeBusyTimeout(options.busyTimeoutMs),
     );
     try {
       const result = await fn();
+      // A busy COMMIT keeps the transaction open; exec() waits it out.
       await this.exec('COMMIT');
       return result;
     } catch (err) {
