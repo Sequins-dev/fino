@@ -697,29 +697,24 @@ async function fileTeardown(
 }
 
 /**
- * Write what reached the process's own stdout and stderr during a parallel
+ * The lines reporting what reached the process's own stdout or stderr during a
  * run: bytes that bypassed every test Realm's virtual output, such as native
- * FFI writes to descriptors 1 and 2. Its origin is unknown, so it follows the
- * last group, on the descriptor it was written to, under a header naming it
- * unattributed.
+ * FFI writes to descriptors 1 and 2. Its origin is unknown, so it is written
+ * under a header naming it unattributed, on the descriptor it was written to:
+ * stdout's after the last group, stderr's as one block after the whole report.
  */
-function writeUnattributedOutput(
-  captured: { stdout: CapturedOutputStream; stderr: CapturedOutputStream },
-  writers: ParallelWriters,
-): void {
-  for (const [name, stream, write] of [
-    ['stdout', captured.stdout, writers.stdout],
-    ['stderr', captured.stderr, writers.stderr],
-  ] as const) {
-    if (stream.text === '' && !stream.truncated) continue;
-    write(`# ${name} not attributed to a test file (native writes that bypassed virtual output):`);
-    const lines = stream.text.split('\n');
-    if (lines.at(-1) === '') lines.pop();
-    for (const line of lines) {
-      write(name === 'stderr' || /^\s*$/.test(line) ? line : `# ${line}`);
-    }
-    if (stream.truncated) write(`# ${name} not attributed to a test file was truncated`);
+function unattributedLines(name: 'stdout' | 'stderr', stream: CapturedOutputStream): string[] {
+  if (stream.text === '' && !stream.truncated) return [];
+  const out = [
+    `# ${name} not attributed to a test file (native writes that bypassed virtual output):`,
+  ];
+  const lines = stream.text.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  for (const line of lines) {
+    out.push(name === 'stderr' || /^\s*$/.test(line) ? line : `# ${line}`);
   }
+  if (stream.truncated) out.push(`# ${name} not attributed to a test file was truncated`);
+  return out;
 }
 
 /**
@@ -990,6 +985,8 @@ async function runFileRealms(
   // Test output written to stderr stays on stderr, so stdout carries exactly
   // the serial TAP stream (and, under --json, exactly one JSON object).
   const writers: ParallelWriters = { stdout: write, stderr: capture.writeStderrLine };
+  // Native stderr no test Realm owned, written after the report; see finally.
+  let unattributedStderr: string[] = [];
   // Set once the watchdog exists; the finally block runs it on every exit path
   // so nothing is reported after a Bail out! or a thrown failure.
   let stopTimers = (): void => {};
@@ -1351,8 +1348,13 @@ async function runFileRealms(
     // discovery order either way.
     const fileOrder = new Map(files.map((file, index) => [file.display, index]));
     leaks.sort((a, b) => fileOrder.get(a.file)! - fileOrder.get(b.file)!);
-    if (json === undefined) writeUnattributedOutput(await capture.finish(), writers);
-    else writeJsonUnattributedOutput(json.stream, await capture.finish());
+    if (json === undefined) {
+      const captured = await capture.finish();
+      for (const line of unattributedLines('stdout', captured.stdout)) writers.stdout(line);
+      unattributedStderr = unattributedLines('stderr', captured.stderr);
+    } else {
+      writeJsonUnattributedOutput(json.stream, await capture.finish());
+    }
     stopStallWatchdog();
     if (json !== undefined) {
       const countChanged = totals.total !== registeredTests;
@@ -1418,6 +1420,9 @@ async function runFileRealms(
     stopTimers();
     if (run.interrupt !== undefined) run.interrupt.close = undefined;
     await capture.finish();
+    // One write, after every report line: a reader merging stdout and stderr
+    // (a CI log, a terminal) then sees the block whole and in one place.
+    if (unattributedStderr.length > 0) writers.stderr(unattributedStderr.join('\n'));
   }
 }
 /**

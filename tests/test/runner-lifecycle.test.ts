@@ -423,4 +423,57 @@ describe('fino test lifecycle', () => {
       },
     );
   });
+
+  it('writes native stderr no test owned as one block after the whole report', async (t) => {
+    await withTempProject(
+      {
+        'native.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { dlopen } from 'fino:ffi';",
+          "import { LIBC } from 'internal:io/platform';",
+          "const libc = dlopen(LIBC, { write: { parameters: ['i32', 'buffer', 'usize'], result: 'isize' } });",
+          'const raw = (text: string) => {',
+          '  const bytes = new TextEncoder().encode(text);',
+          '  libc.symbols.write(2, bytes.buffer, bytes.byteLength);',
+          '};',
+          "test('writes past virtual output', (t) => {",
+          "  raw('native one\\nnative two\\n');",
+          '  t.ok(true);',
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const merged: string[] = [];
+        for (const mode of MODES) {
+          // Both descriptors into one pipe, as a CI log or a terminal sees them.
+          const proc = new Process(
+            '/bin/sh',
+            ['-c', `"$0" test ${mode.join(' ')} native.test.ts 2>&1`, execPath],
+            { cwd: dir },
+          );
+          proc.stdin.close();
+          const [out, , result] = await Promise.all([
+            readAll(proc.stdout),
+            readAll(proc.stderr),
+            proc.wait(),
+          ]);
+          t.equal(result.code, 0, `${label(mode)}: passes`);
+          const lines = out.split('\n');
+          const header = lines.indexOf(
+            '# stderr not attributed to a test file (native writes that bypassed virtual output):',
+          );
+          const time = lines.findIndex((line) => line.startsWith('# time  '));
+          t.ok(time >= 0 && header > time, `${label(mode)}: after the summary${'\n' + out}`);
+          t.deepEqual(
+            lines.slice(header, header + 3),
+            [lines[header], 'native one', 'native two'],
+            `${label(mode)}: one contiguous block`,
+          );
+          merged.push(normalise(out));
+        }
+        t.equal(merged[0], merged[1], 'the merged stream is identical in both modes');
+      },
+    );
+  });
 });

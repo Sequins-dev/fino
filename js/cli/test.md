@@ -206,9 +206,10 @@ when they were written, on their own descriptor, in both modes.
 Only native writes that bypass Fino's standard-output family, such as an FFI
 call to `write(1, ...)`, reach the process descriptors directly. The runner
 captures those at the process boundary (up to 1 MiB each) and always writes them
-in the same place, after the last group, under a
-`# stdout not attributed to a test file ...` or `# stderr not attributed ...`
-header, on the descriptor they were written to. Child processes started with
+in the same place, on the descriptor they were written to: stdout's after the
+last group under `# stdout not attributed to a test file ...`, and stderr's as
+one block after the whole report, summary included, under
+`# stderr not attributed ...`, so a log that merges both streams shows it whole. Child processes started with
 `fino:process` never inherit stdout or stderr; their output is piped to the
 test, which can forward it with `stdout()`.
 
