@@ -78,6 +78,25 @@ use the run default. Console output and unrelated timers do not renew it. A
 worker that stops reporting progress, or fails to exit within the stall threshold,
 is reported as a named lifecycle failure.
 
+No wait in a run is unbounded. Every one has a deadline tied to the per-test
+timeout; past it the runner forces cleanup and reports a failure for the file
+instead of hanging. `--timeout 0` disables the deadlines derived from the
+timeout, and only those:
+
+| Wait | Deadline | When it expires |
+| --- | --- | --- |
+| A test body | its timeout (default 60 s) | the test fails with `TestTimeoutError` |
+| `before`, `after`, `beforeEach`, `afterEach` | the run's timeout | the hook fails with `TestTimeoutError`, naming it |
+| Each shutdown hook in a test Realm, including waiting for a child Realm a test started | the run's timeout | the file reports `shutdown failed`; a child Realm being waited for is stopped |
+| The parent acknowledging a file's completion | 1 s | the worker finishes without it |
+| Live handles closing after the last test (the leak grace) | 5 s | the handles are reported as leaked and the Realm is stopped |
+| A file's teardown as a whole | timeout + 30 s + 1 s + 5 s | the Realm is stopped and its trailing output reported missing |
+| Every test Realm exiting at the end of the run | the stall threshold | the Realm is stopped and reported as a lifecycle error |
+| Process-boundary output capture reaching end of file | 2 s | the capture is closed and marked truncated |
+
+Outside `fino test`, a program's shutdown still waits for the child Realms it
+is using: a parent that exits while a child is working waits for that work.
+
 ## Test files and `--parallel`
 
 Every matched test file runs in its own test Realm, one at a time by default.
@@ -93,8 +112,9 @@ shared module state retains serial semantics.
 
 Files enter a rolling live-Realm window in discovery order. Each module's top
 level registers its groups, then their closures wait for group admission. When
-all groups in a file settle and its Realm exits, the next file enters the
-window. This bounds retained Realm state by the concurrency setting rather than
+all groups in a file settle and its shutdown hooks have run, the next file
+enters the window; the file's leak grace and its Realm's exit do not hold the
+slot, though the end of the run still waits, boundedly, for every Realm. This bounds retained Realm state by the concurrency setting rather than
 the total file count. Groups from different file Realms overlap; groups from
 the same file remain sequential. Results are returned to the parent as
 structured data, then merged into the ordinary top-level TAP stream in the
@@ -158,21 +178,55 @@ live, so concurrent files never interleave.
   ahead of the next group. Output written after the last group, including by
   shutdown hooks, is written once the file's Realm completes, before any later
   file's groups. A line left without a newline ends with its group.
-- Each test Realm keeps at most 1 MiB of output written through its virtual
-  stdout and stderr. Beyond that, one
-  `# <file> wrote more than 1048576 bytes of output; the rest is discarded`
-  line marks the cut on stderr, and the count of discarded bytes follows the
-  file's last group.
+- Output a test leaves running writes after its own group has finished -- from
+  a timer or a promise it did not await -- stays where it lands in order, and
+  each run of it is introduced, on the descriptor it was written to, by
+  `# output from <group> after it finished:`. The group is found through async
+  context, which follows timers and promises from the test body. When such
+  output arrives depends on the work that wrote it, so a leftover timer can
+  land in a different later group from one run to the next.
+- Each group keeps at most 1 MiB of output, stdout, stderr, and captured
+  console output together; so does the output between and after groups. Past
+  that, one `# <file>: output past 1048576 bytes in this test group is
+  discarded` comment marks the cut, and `# <file> discarded N bytes of output
+  in this test group` follows the group, both inside it. A chatty group never
+  costs a later group its output.
 
-A few writers bypass a test Realm's virtual output. Process Realms are separate
-processes that inherit the runner's stdout and stderr, and Realms a test
-creates inherit the virtual output but not its buffer, so their writes reach the
-host descriptors. The runner captures those descriptors at the process boundary
-(up to 1 MiB each) and writes what arrived after the last group, under a
+Realms a test creates -- scheduled, process, and sandbox Realms, and simulation
+guests -- inherit its virtual output. Their writes are forwarded over the Realm
+link to the Realm that created them, so they land in the group that was running
+when they were written, on their own descriptor, in both modes.
+
+Only native writes that bypass Fino's standard-output family, such as an FFI
+call to `write(1, ...)`, reach the process descriptors directly. The runner
+captures those at the process boundary (up to 1 MiB each) and always writes them
+in the same place, after the last group, under a
 `# stdout not attributed to a test file ...` or `# stderr not attributed ...`
-header, on the descriptor it was written to. Child processes started with
+header, on the descriptor they were written to. Child processes started with
 `fino:process` never inherit stdout or stderr; their output is piped to the
 test, which can forward it with `stdout()`.
+
+### Leaked handles
+
+Once a file's last test and shutdown hooks finish, its Realm gets 5 seconds for
+timers, reads, writes, and other loop handles it opened to close. A timer that
+fires and is gone within that grace is not a leak. Handles still open after it
+are reported inside the file's output, the Realm is stopped rather than waited
+on, the summary lists every leaking file, and the run fails, in both modes:
+
+```text
+# leaked handles: still alive 5000ms after the last test reported
+# timers=1
+# stopped its Realm rather than waiting; find the test that did not clean up
+```
+
+### Interruption and invalid options
+
+`--ordered` prints a one-line deprecation warning to stderr. Under `--json`,
+SIGINT and SIGTERM end the array with a summary whose `interrupted` is `true`
+and whose `signal` names the signal, and the command exits with 130 or 143. An
+invalid option under `--json` still prints a valid array: a lone summary whose
+`error` explains the problem.
 
 ### Report order
 
@@ -220,19 +274,22 @@ Every element has a `type`:
     each thrown value's lines and `output` the failing test's captured
     console records (empty under `--show-output=never`)
   - `output`: what the group wrote outside console capture, plus its console
-    output under `--show-output=always`, as `{ fd, text }` lines
+    output under `--show-output=always`, as `{ fd, text, origin? }` lines;
+    `origin` names an earlier group whose leftover work wrote the line
   - `error`: why the file failed to load or run, or `null`
 - `output` -- output outside any group: `file` names the test file whose Realm
   wrote it after its last group, or is `null` for unattributed output (with
-  `truncated`); `output` holds `{ fd, text }` lines.
+  `truncated`); `output` holds `{ fd, text, origin? }` lines.
 - `summary` -- always last: `schemaVersion`, `command`, `ok`, the inputs and
   effective options (`files`, `imported`, `filter`, `showOutput`,
   `durations`, `timeout`, `parallel`, `reportOrder`, `coverage`),
   `tests`, `passed`, `failed`, `skipped`, `durationMs`, `loadFailures`
-  (`{ file, error }`), `lifecycleErrors`, `bailOut` (whether the run bailed
-  out), `diagnostics` (the runner's own report lines, such as a stall report),
-  and `error` (a fatal error's text, or `null`). A command that fails before
-  running carries only the run-level fields.
+  (`{ file, error }`), `lifecycleErrors`, `leaks` (`{ file, handles }` for
+  each file that leaked handles), `bailOut` (whether the run bailed out),
+  `interrupted` and `signal` (the signal that stopped the run, or `null`),
+  `diagnostics` (the runner's own report lines, such as a stall report), and
+  `error` (a fatal error's text, or `null`). A command that fails before
+  running, such as on an invalid option, carries only the run-level fields.
 
 Test output never reaches stdout or stderr directly under `--json`; it is in
 the elements.

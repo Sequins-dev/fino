@@ -7,21 +7,50 @@
  * the `fino:process` `stdout()`/`stderr()` writers all write here. While the
  * Realm has installed a sink with {@link setStdioSink}, every write to
  * descriptor 1 or 2 is copied to that sink synchronously, in program order,
- * with its descriptor; nothing reaches the host descriptors. Without a sink,
- * writes pass through to the host descriptors unchanged. A Realm created by the
- * virtualized Realm inherits the rules but not the sink, so its output goes to
- * the host descriptors.
+ * with its descriptor; nothing reaches the host descriptors.
+ *
+ * A Realm created by the virtualized Realm inherits the rules but not the sink.
+ * Its writes are forwarded to the Realm that owns it as `Stdio` control
+ * envelopes, and the owner writes them through its own `internal:io/stdio`
+ * family -- into its sink, or onward to its own owner -- so output from any
+ * depth of scheduled, process, or sandbox Realms reaches the virtualized Realm
+ * that created them, in order, before the child's completion settles. A Realm
+ * with neither a sink nor an owner (or whose link to its owner is gone) writes
+ * to the host descriptors.
  *
  * {@link StdioLineSplitter} turns those byte chunks into complete lines per
- * descriptor under a byte budget, which is what a coordinator that buffers
- * output for later display needs.
+ * descriptor, charged against an {@link OutputBudget}, which is what a
+ * coordinator that buffers output for later display needs.
  *
  * @internal
  */
 // Pass-through uses the stream family, not `internal:io/stdio`: in a Realm with
 // these rules that specifier names this module.
 import { lib as host } from 'internal:io/stream';
+import { EnvelopeKind } from 'internal:realm/envelope';
 import type { ImportRule } from 'fino:realm';
+
+/** The control surface of this Realm's link to its owner, when it has one. */
+interface OwnerLink {
+  _postControlEvenIfClosed(kind: number, correlation: number, message: unknown): void;
+}
+
+/** This Realm's link to the Realm that created it, or `undefined` at the root. */
+function ownerLink(): OwnerLink | undefined {
+  return (globalThis as { realmPort?: OwnerLink }).realmPort;
+}
+
+/** Forward one write to the owning Realm; `false` when there is no usable link. */
+function forward(fd: 1 | 2, bytes: Uint8Array): boolean {
+  const link = ownerLink();
+  if (link === undefined) return false;
+  try {
+    link._postControlEvenIfClosed(EnvelopeKind.Stdio, fd, bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Receives one write to standard output (`1`) or standard error (`2`). @internal */
 export type StdioSink = (fd: 1 | 2, bytes: Uint8Array) => void;
@@ -58,15 +87,18 @@ export const lib = Object.freeze({
   symbols: Object.freeze({
     write(fd: number, buffer: Uint8Array | ArrayBuffer, length: number | bigint): number {
       const count = Number(length);
+      if (fd !== 1 && fd !== 2) return Number(host.symbols.write(fd, buffer as Uint8Array, count));
+      if (count <= 0) return count;
       const target = sink;
-      if (target === null || (fd !== 1 && fd !== 2)) {
-        return Number(host.symbols.write(fd, buffer as Uint8Array, count));
+      if (target !== null) {
+        target(fd, copyBytes(buffer, count));
+        return count;
       }
-      if (count > 0) target(fd, copyBytes(buffer, count));
-      return count;
+      if (forward(fd, copyBytes(buffer, count))) return count;
+      return Number(host.symbols.write(fd, buffer as Uint8Array, count));
     },
     fcntl(fd: number, command: number, value: number): number {
-      if (sink === null || (fd !== 1 && fd !== 2)) {
+      if ((sink === null && ownerLink() === undefined) || (fd !== 1 && fd !== 2)) {
         return Number(host.symbols.fcntl(fd, command, value));
       }
       // A virtual descriptor has no flags and accepts any it is given.
@@ -101,62 +133,80 @@ export interface StdioLine {
 }
 
 /**
+ * A byte allowance for buffered output.
+ *
+ * {@link take} admits bytes until `limit` is reached and counts the rest in
+ * {@link dropped}. The first time anything is dropped, {@link notifyExhausted}
+ * calls `onExhausted` once, so a caller can mark where output was cut.
+ *
+ * @internal
+ */
+export class OutputBudget {
+  readonly limit: number;
+  readonly #onExhausted: (() => void) | undefined;
+  #used = 0;
+  #dropped = 0;
+  #announced = false;
+
+  constructor(limit: number, onExhausted?: () => void) {
+    if (!Number.isSafeInteger(limit) || limit < 0) {
+      throw new RangeError('output budget must be a non-negative integer');
+    }
+    this.limit = limit;
+    this.#onExhausted = onExhausted;
+  }
+
+  /** Bytes refused after the limit was reached. */
+  get dropped(): number {
+    return this.#dropped;
+  }
+
+  /** Admit up to `bytes`, returning how many fit. */
+  take(bytes: number): number {
+    const admitted = Math.min(bytes, Math.max(0, this.limit - this.#used));
+    this.#used += admitted;
+    this.#dropped += bytes - admitted;
+    return admitted;
+  }
+
+  /** Call `onExhausted`, once, if anything has been dropped. */
+  notifyExhausted(): void {
+    if (this.#announced || this.#dropped === 0) return;
+    this.#announced = true;
+    this.#onExhausted?.();
+  }
+}
+
+/**
  * Split stdout and stderr byte chunks into complete UTF-8 lines.
  *
  * Each descriptor keeps its own partial line, so interleaved writes to the two
  * never splice into one line; {@link flush} emits whatever partial lines
- * remain. Retained bytes are bounded by `limitBytes`: the first write past the
- * budget emits one stderr marker line and every later byte is counted in
- * {@link dropped} instead of kept.
+ * remain. Every chunk is charged to `budget`: bytes past it are dropped, the
+ * pending partial lines are flushed, and the budget announces the cut.
  *
  * @internal
  */
 export class StdioLineSplitter {
   readonly #emit: (line: StdioLine) => void;
-  readonly #limit: number;
-  readonly #label: string;
+  readonly #budget: OutputBudget;
   readonly #decoders = { 1: new TextDecoder(), 2: new TextDecoder() };
   readonly #partial = { 1: '', 2: '' };
-  #retained = 0;
-  #dropped = 0;
 
-  /**
-   * `label` names the output in the truncation marker, for example the file
-   * whose Realm produced it.
-   */
-  constructor(emit: (line: StdioLine) => void, limitBytes: number, label: string) {
-    if (!Number.isSafeInteger(limitBytes) || limitBytes < 0) {
-      throw new RangeError('stdio line limit must be a non-negative integer');
-    }
+  constructor(emit: (line: StdioLine) => void, budget: OutputBudget) {
     this.#emit = emit;
-    this.#limit = limitBytes;
-    this.#label = label;
-  }
-
-  /** Bytes discarded after the budget was reached. */
-  get dropped(): number {
-    return this.#dropped;
+    this.#budget = budget;
   }
 
   /** Accept one chunk written to `fd`. */
   write(fd: 1 | 2, bytes: Uint8Array): void {
-    if (this.#dropped > 0) {
-      this.#dropped += bytes.byteLength;
-      return;
+    const admitted = this.#budget.take(bytes.byteLength);
+    if (admitted > 0) {
+      this.#take(fd, this.#decoders[fd].decode(bytes.subarray(0, admitted), { stream: true }));
     }
-    let keep = bytes;
-    if (this.#retained + bytes.byteLength > this.#limit) {
-      keep = bytes.subarray(0, this.#limit - this.#retained);
-      this.#dropped = bytes.byteLength - keep.byteLength;
-    }
-    this.#retained += keep.byteLength;
-    this.#take(fd, this.#decoders[fd].decode(keep, { stream: true }));
-    if (this.#dropped > 0) {
+    if (admitted < bytes.byteLength) {
       this.flush();
-      this.#emit({
-        fd: 2,
-        text: `# ${this.#label} wrote more than ${this.#limit} bytes of output; the rest is discarded`,
-      });
+      this.#budget.notifyExhausted();
     }
   }
 

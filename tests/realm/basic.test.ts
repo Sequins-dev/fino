@@ -65,6 +65,11 @@ describe('Realm lifecycle', () => {
     });
     const raw = await realm.call();
     t.equal(raw, JSON.stringify({ role: 'worker' }), 'child sees only caller-provided data');
+    // Stop the child and wait for it, so its exporter's failed flush to the
+    // unreachable collector is reported inside this test, not at some later
+    // point in the run.
+    realm.terminate();
+    await realm.run();
   });
   it('rejects empty Realm OTLP endpoints', (t) => {
     t.throws(

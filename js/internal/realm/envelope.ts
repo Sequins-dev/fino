@@ -59,6 +59,12 @@ export const EnvelopeKind = {
   RpcStreamRequest: 14,
   /** Normalized V8 coverage submitted by a child to its owning Realm. */
   Coverage: 15,
+  /**
+   * Bytes a child with virtual standard output wrote to stdout or stderr,
+   * forwarded to its owning Realm. The correlation is the descriptor (1 or 2);
+   * the payload is a `Uint8Array`.
+   */
+  Stdio: 16,
 } as const;
 
 export type EnvelopeKindValue = (typeof EnvelopeKind)[keyof typeof EnvelopeKind];

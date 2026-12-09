@@ -8,6 +8,7 @@
 import { describe, it } from 'fino:test/test';
 import { ImportMap, Realm } from 'fino:realm';
 import {
+  OutputBudget,
   StdioLineSplitter,
   virtualStdioRules,
   type StdioLine,
@@ -15,9 +16,14 @@ import {
 
 const encode = (text: string) => new TextEncoder().encode(text);
 
-function splitter(limit = 1024): { lines: StdioLine[]; split: StdioLineSplitter } {
+function splitter(limit = 1024): {
+  lines: StdioLine[];
+  split: StdioLineSplitter;
+  budget: OutputBudget;
+} {
   const lines: StdioLine[] = [];
-  return { lines, split: new StdioLineSplitter((line) => void lines.push(line), limit, 'f.ts') };
+  const budget = new OutputBudget(limit, () => lines.push({ fd: 1, text: '# cut' }));
+  return { lines, budget, split: new StdioLineSplitter((line) => void lines.push(line), budget) };
 }
 
 const PROBE = `
@@ -123,21 +129,38 @@ describe('StdioLineSplitter', () => {
     t.equal(lines.length, 2, 'a second flush has nothing left');
   });
 
-  it('keeps bytes up to its limit, then marks the cut once and counts the rest', (t) => {
-    const { lines, split } = splitter(8);
+  it('keeps bytes up to its budget, then announces the cut once and counts the rest', (t) => {
+    const { lines, split, budget } = splitter(8);
     split.write(1, encode('1234\n'));
     split.write(1, encode('5678\n9'));
     split.write(2, encode('more\n'));
     t.deepEqual(lines, [
       { fd: 1, text: '1234' },
       { fd: 1, text: '567' },
-      { fd: 2, text: '# f.ts wrote more than 8 bytes of output; the rest is discarded' },
+      { fd: 1, text: '# cut' },
     ]);
-    t.equal(split.dropped, 3 + 5, 'the cut-off bytes and every later write are counted');
+    t.equal(budget.dropped, 3 + 5, 'the cut-off bytes and every later write are counted');
+  });
+
+  it('charges every splitter sharing a budget against one limit', (t) => {
+    const lines: StdioLine[] = [];
+    let cuts = 0;
+    const budget = new OutputBudget(6, () => cuts++);
+    const a = new StdioLineSplitter((line) => void lines.push(line), budget);
+    const b = new StdioLineSplitter((line) => void lines.push(line), budget);
+    a.write(1, encode('abcd\n'));
+    b.write(2, encode('efgh\n'));
+    a.write(1, encode('ijkl\n'));
+    t.deepEqual(lines, [
+      { fd: 1, text: 'abcd' },
+      { fd: 2, text: 'e' },
+    ]);
+    t.equal(budget.dropped, 4 + 5);
+    t.equal(cuts, 1, 'the shared budget announces once');
   });
 
   it('rejects an invalid limit', (t) => {
-    t.throws(() => splitter(-1), RangeError);
-    t.throws(() => splitter(1.5), RangeError);
+    t.throws(() => new OutputBudget(-1), RangeError);
+    t.throws(() => new OutputBudget(1.5), RangeError);
   });
 });

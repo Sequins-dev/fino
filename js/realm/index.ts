@@ -76,6 +76,7 @@ import {
 } from 'internal:scheduler-native';
 import { serialize } from 'internal:serializer';
 import { EnvelopeKind, type Envelope } from 'internal:realm/envelope';
+import { lib as stdio } from 'internal:io/stdio';
 import type { ClusterClient } from 'internal:cluster/client';
 import { ClusterPort, getCluster } from 'fino:cluster';
 import {
@@ -2299,11 +2300,26 @@ export class Realm<F extends RealmFn = RealmFn> {
     await this.#channelWork.drain();
     if (this.#channelFailure !== null) throw this.#channelFailure.error;
   }
-  /** Route final child coverage through the parent-owned artifact writer. @internal */
-  #configureCoveragePort(
+  /**
+   * Handle runtime traffic a child sends its owning Realm: stdout and stderr
+   * forwarded by a child with virtual standard output, written here in arrival
+   * order through this Realm's own `internal:io/stdio` family (so it reaches a
+   * test Realm's buffer, or the next owner up), and final coverage, routed
+   * through the parent-owned artifact writer.
+   *
+   * @internal
+   */
+  #configureChildChannels(
     port: RealmPort | ProcessPort,
     coverage: CoverageRealmContext | undefined,
   ): void {
+    port._addControlHandler((envelope: Envelope, value: unknown) => {
+      if (envelope.kind !== EnvelopeKind.Stdio) return false;
+      if (value instanceof Uint8Array && value.byteLength > 0) {
+        stdio.symbols.write(envelope.correlation === 2 ? 2 : 1, value, value.byteLength);
+      }
+      return true;
+    });
     if (coverage === undefined) return;
     port._addControlHandler((envelope: Envelope, value: unknown) => {
       if (envelope.kind !== EnvelopeKind.Coverage) return false;
@@ -2399,7 +2415,10 @@ export class Realm<F extends RealmFn = RealmFn> {
     this.#handle = scheduled.handle;
     const port = createScheduledPort(scheduled.portWakeFd, scheduled.handle);
     this.port = port;
-    this.#configureCoveragePort(port, bootstrapData?.coverage);
+    this.#configureChildChannels(port, bootstrapData?.coverage);
+    // A scheduled Realm runs from construction, so its forwarded output and
+    // coverage are read from the start, whether or not the port is started.
+    port._acceptControlBeforeStart();
     registerReactorWake(scheduled.owner, scheduled.wakeFd);
     if (reloading) {
       for (const rule of rules) {
@@ -2440,16 +2459,21 @@ export class Realm<F extends RealmFn = RealmFn> {
    * @internal
    */
   #registerChildShutdown(watching: () => boolean, completion: () => Promise<void>): void {
-    this.#scheduledShutdownRegistration = registerShutdownHook(() => {
-      if (
-        !this.#terminateRequested &&
-        this.#activeCalls === 0 &&
-        (!this.#callReturned || watching())
-      ) {
-        this.terminate({ force: true });
-      }
-      return completion().catch(() => {});
-    });
+    this.#scheduledShutdownRegistration = registerShutdownHook(
+      () => {
+        if (
+          !this.#terminateRequested &&
+          this.#activeCalls === 0 &&
+          (!this.#callReturned || watching())
+        ) {
+          this.terminate({ force: true });
+        }
+        return completion().catch(() => {});
+      },
+      // When the owner bounds shutdown (a test Realm does, by its per-test
+      // timeout), a child still running past that deadline is stopped.
+      { onTimeout: () => this.terminate({ force: true }) },
+    );
   }
   /** Stop retaining this realm in its owning workload's shutdown stack. @internal */
   #disposeScheduledShutdownRegistration(): void {
@@ -2550,7 +2574,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       this.#handle = handle;
       const wakeReadFd = getSandboxPortWakeReadFd(handle) as number;
       this.port = createSandboxPort(wakeReadFd, handle);
-      this.#configureCoveragePort(this.port, bootstrapData?.coverage);
+      this.#configureChildChannels(this.port, bootstrapData?.coverage);
     } else if (opts.process) {
       this.#kind = 'process';
       const bootstrapData = realmBootstrapData(opts);
@@ -2565,7 +2589,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       this.#handle = handle;
       const wakeReadFd = getProcessSocketFd(handle) as number;
       this.port = new ProcessPort(wakeReadFd, handle);
-      this.#configureCoveragePort(this.port, bootstrapData?.coverage);
+      this.#configureChildChannels(this.port, bootstrapData?.coverage);
     } else {
       if (!usesProcessReadiness()) {
         throw new Error(
@@ -2660,7 +2684,9 @@ export class Realm<F extends RealmFn = RealmFn> {
       bootstrapData === undefined ? undefined : JSON.stringify(bootstrapData),
     ) as number;
     this.#activeChildPort = new ProcessPort(getProcessSocketFd(handle) as number, handle);
-    this.#configureCoveragePort(this.#activeChildPort, bootstrapData?.coverage);
+    this.#configureChildChannels(this.#activeChildPort, bootstrapData?.coverage);
+    // A reloaded child is already in use.
+    this.#activeChildPort._acceptControlBeforeStart();
     return handle;
   }
   /**
@@ -2714,6 +2740,10 @@ export class Realm<F extends RealmFn = RealmFn> {
    */
   #threadExit(): Promise<void> {
     const self = this;
+    // Read forwarded output and coverage once the Realm is in use, not at
+    // construction: the read would retain a Realm that is never run or called,
+    // and frames sent before now stay queued on the link until read.
+    (this.#activeChildPort ?? (this.port as RealmPort))._acceptControlBeforeStart();
     const kind = this.#kind === 'sandbox' ? 'sandbox' : 'process';
     if (kind === 'process' && this.#processCompletion === null) {
       // Registered on first use rather than at construction: the hook retains

@@ -58,6 +58,8 @@ const FAST_WRITER = [
   '',
 ].join('\n');
 
+const normalise = (text: string) => text.replace(/^((?:# )*)# time .*$/gm, '$1# time <elapsed>');
+
 function lines(text: string): string[] {
   return text.split('\n');
 }
@@ -207,7 +209,7 @@ describe('fino test --parallel virtual output', () => {
     });
   });
 
-  it('caps the output one test Realm retains and says how much it discarded', async (t) => {
+  it('caps output per group, inside the group, so a chatty group costs no later one', async (t) => {
     await withTempProject(
       {
         'loud.test.ts': [
@@ -216,36 +218,57 @@ describe('fino test --parallel virtual output', () => {
           "test('writes past the limit', (t) => {",
           "  const line = 'x'.repeat(1023);",
           '  for (let i = 0; i < 1536; i++) writeLine(1, line);',
+          "  for (let i = 0; i < 4; i++) console.log('captured ' + line);",
           '  t.ok(true);',
+          '});',
+          "test('fails after it', (t) => {",
+          "  console.log('later group output');",
+          "  writeLine(2, 'later group stderr');",
+          '  t.equal(1, 2);',
           '});',
           '',
         ].join('\n'),
       },
       async (dir) => {
-        const { stdout, stderr, result } = await runCli(['test', '--parallel', 'loud.test.ts'], {
-          cwd: dir,
-        });
-        t.equal(result.code, 0, 'the run passes');
-        const kept = lines(stdout).filter((line) => line.startsWith('# xxx')).length;
-        t.equal(kept, 1024, 'exactly the first MiB of output is kept');
-        t.match(
-          stderr,
-          /loud\.test\.ts wrote more than 1048576 bytes of output; the rest is discarded/,
-        );
-        t.match(
-          stderr,
-          /loud\.test\.ts discarded 524288 bytes of output past the 1048576-byte limit/,
-        );
-        t.ok(stdout.includes('ok 1 - writes past the limit'), 'the result is still reported');
+        for (const args of [['--parallel'], []]) {
+          const { stdout, stderr, result } = await runCli(['test', ...args, 'loud.test.ts'], {
+            cwd: dir,
+          });
+          const label = args.join(' ') || 'serial';
+          t.equal(result.code, 1, `${label}: the later group fails`);
+          const out = lines(stdout);
+          const kept = out.filter((line) => line.startsWith('# xxx')).length;
+          t.equal(kept, 1024, `${label}: exactly the first MiB of the group's output is kept`);
+          t.notOk(stdout.includes('captured xxx'), `${label}: console capture shares the cap`);
+          inOrder(
+            t,
+            out,
+            [
+              '# loud.test.ts: output past 1048576 bytes in this test group is discarded',
+              'ok 1 - writes past the limit',
+              'not ok 2 - fails after it',
+              '# 1) fails after it',
+              '#   later group output',
+            ],
+            label,
+          );
+          t.ok(
+            out.includes(
+              `# loud.test.ts discarded ${512 * 1024 + 4 * 1033} bytes of output in this test group`,
+            ),
+            `${label}: the group counts what it discarded, console capture included`,
+          );
+          t.match(stderr, /later group stderr/, `${label}: the later group's stderr is kept`);
+          t.notOk(/discarded/.test(stderr), `${label}: the markers are not on stderr`);
+        }
       },
     );
   });
 
-  it('reports process Realm output that bypasses virtual output as unattributed', async (t) => {
-    // A process Realm is a child process that inherits the host's stdout and
-    // stderr, so no test Realm sees its bytes. The runner's process-boundary
-    // capture keeps them out of the TAP stream and writes them after the last
-    // group rather than dropping them.
+  it('attributes process Realm output to the group that created it', async (t) => {
+    // A process Realm inherits the test Realm's virtual stdio and forwards its
+    // writes over its Realm link, so they land in the creating group, on their
+    // own descriptor, in both modes.
     await withTempProject(
       {
         'child.ts':
@@ -262,30 +285,72 @@ describe('fino test --parallel virtual output', () => {
         ].join('\n'),
       },
       async (dir) => {
-        const { stdout, stderr, result } = await runCli(['test', '--parallel', 'noise.test.ts'], {
-          cwd: dir,
-        });
-        t.equal(result.code, 0, 'the run passes');
+        const parallel = await runCli(['test', '--parallel', 'noise.test.ts'], { cwd: dir });
+        const serial = await runCli(['test', 'noise.test.ts'], { cwd: dir });
+        t.equal(parallel.result.code, 0, 'the run passes');
         inOrder(
           t,
-          lines(stdout),
+          lines(parallel.stdout),
+          ['# process Realm stdout', 'ok 1 - runs a process Realm', '1..1'],
+          'stdout',
+        );
+        t.notOk(parallel.stdout.includes('not attributed'), 'nothing is unattributed');
+        t.equal(parallel.stderr, '[error] process Realm stderr\n', 'stderr holds only its line');
+        t.equal(serial.stderr, parallel.stderr, 'stderr is identical without --parallel');
+      },
+    );
+  });
+
+  it('attributes scheduled Realm and simulation guest output to the creating group', async (t) => {
+    await withTempProject(
+      {
+        'child.ts': "console.log('child stdout');\nconsole.error('child stderr');\n",
+        'guest.ts': [
+          "console.log('guest stdout');",
+          "console.error('guest stderr');",
+          'export default () => 1;',
+          '',
+        ].join('\n'),
+        'children.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { Realm } from 'fino:realm';",
+          "import { simulate } from 'fino:sim';",
+          "const guest = new URL('./guest.ts', import.meta.url).pathname;",
+          "const child = new URL('./child.ts', import.meta.url).pathname;",
+          "test('first runs a scheduled Realm', async (t) => {",
+          '  await new Realm({ entry: child }).run();',
+          '  t.ok(true);',
+          '});',
+          "test('second runs a simulation guest', async (t) => {",
+          '  await simulate({ entry: guest });',
+          '  t.ok(true);',
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const parallel = await runCli(['test', '--parallel', 'children.test.ts'], { cwd: dir });
+        const serial = await runCli(['test', 'children.test.ts'], { cwd: dir });
+        t.equal(parallel.result.code, 0, `the run passes: ${parallel.stdout}${parallel.stderr}`);
+        inOrder(
+          t,
+          lines(parallel.stdout),
           [
-            'ok 1 - runs a process Realm',
-            '# stdout not attributed to a test file (process Realms, Realms created by tests, or native writes):',
-            '# process Realm stdout',
-            '1..1',
+            '# child stdout',
+            'ok 1 - first runs a scheduled Realm',
+            '# guest stdout',
+            'ok 2 - second runs a simulation guest',
           ],
           'stdout',
         );
-        inOrder(
-          t,
-          lines(stderr),
-          [
-            '# stderr not attributed to a test file (process Realms, Realms created by tests, or native writes):',
-            '[error] process Realm stderr',
-          ],
-          'stderr',
+        t.notOk(parallel.stdout.includes('not attributed'), 'nothing is unattributed');
+        t.equal(
+          parallel.stderr,
+          '[error] child stderr\n[error] guest stderr\n',
+          'stderr holds each line once, in order',
         );
+        t.equal(serial.stderr, parallel.stderr, 'stderr is identical without --parallel');
+        t.equal(normalise(serial.stdout), normalise(parallel.stdout), 'stdout is identical');
       },
     );
   });

@@ -19,6 +19,14 @@ import { os } from 'internal:process';
 import { LIBC } from 'internal:io/platform';
 import { FdReader } from '../stream.ts';
 import { writeLine } from './libc.ts';
+import { timeout as loopTimeout } from 'internal:runtime/loop';
+
+/**
+ * How long `finish()` waits for end-of-file once the descriptors are restored.
+ * A process that outlives the run and inherited the capture pipe -- a detached
+ * child, say -- would otherwise hold it open, and the wait, forever.
+ */
+const CAPTURE_EOF_GRACE_MS = 2_000;
 
 const F_GETFL = 3;
 const F_SETFL = 4;
@@ -59,7 +67,11 @@ export interface ProcessOutputCapture {
   writeStdoutLine(line?: string): void;
   /** Write a diagnostic line to the original stderr, bypassing capture. */
   writeStderrLine(line?: string): void;
-  /** Restore stdout/stderr and return the bounded captured streams. */
+  /**
+   * Restore stdout/stderr and return the bounded captured streams. A stream
+   * whose pipe is still held open by another process past a short grace
+   * period is closed and reported as truncated.
+   */
   finish(): Promise<CapturedProcessOutput>;
 }
 
@@ -165,10 +177,18 @@ export function captureProcessOutput(maxBytes: number = 1024 * 1024): ProcessOut
       lib.symbols.dup2(stderr.saved, stderr.target);
       closeFd(stdout.saved);
       closeFd(stderr.saved);
-      finishPromise = Promise.all([stdout.output, stderr.output]).then(([out, err]) => ({
-        stdout: out,
-        stderr: err,
-      }));
+      const ended = Promise.all([stdout.output, stderr.output]);
+      const expiry = loopTimeout(CAPTURE_EOF_GRACE_MS);
+      finishPromise = Promise.race([ended.then(() => true), expiry.then(() => false)]).then(
+        async (complete) => {
+          expiry.cancel();
+          if (!complete) await Promise.all([stdout.reader.close(), stderr.reader.close()]);
+          const [out, err] = await ended;
+          return complete
+            ? { stdout: out, stderr: err }
+            : { stdout: { ...out, truncated: true }, stderr: { ...err, truncated: true } };
+        },
+      );
       return finishPromise;
     },
   };

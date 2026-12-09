@@ -15,7 +15,21 @@ const HEADER = [
   "import { describe, it, test } from 'fino:test/test';",
   "import { writeLine } from 'internal:runtime/libc';",
   "import { registerShutdownHook } from 'internal:shutdown';",
+  "import { DiskFileSystem } from 'fino:file';",
+  "import { env } from 'fino:process';",
   'const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));',
+  'const fs = new DiskFileSystem();',
+  // With B_DONE set, the slow file holds its first test until the fast file's
+  // shutdown hook has run: a barrier, so the fast file completes first without
+  // relying on timing. Unset (serial runs), nothing waits.
+  'async function untilFastFileShutDown() {',
+  '  if (env.B_DONE === undefined) return;',
+  '  const deadline = performance.now() + 20_000;',
+  '  while (!(await fs.lstat(env.B_DONE).then(() => true, () => false))) {',
+  "    if (performance.now() > deadline) throw new Error('the fast file never shut down');",
+  '    await delay(10);',
+  '  }',
+  '}',
 ];
 
 /** A slow first file and a fast second one, each writing output in every slot. */
@@ -26,7 +40,7 @@ const TREE: Record<string, string> = {
     "registerShutdownHook(() => writeLine(1, 'a shutdown stdout'));",
     "describe('a group', () => {",
     "  it('a waits', async (t) => {",
-    '    await delay(600);',
+    '    await untilFastFileShutDown();',
     "    writeLine(1, 'a raw stdout');",
     "    writeLine(2, 'a raw stderr');",
     '    t.ok(true);',
@@ -42,7 +56,10 @@ const TREE: Record<string, string> = {
   'b-fast.test.ts': [
     ...HEADER,
     "writeLine(1, 'b load-time stdout');",
-    "registerShutdownHook(() => writeLine(1, 'b shutdown stdout'));",
+    'registerShutdownHook(async () => {',
+    "  writeLine(1, 'b shutdown stdout');",
+    '  if (env.B_DONE !== undefined) await fs.writeFile(env.B_DONE, new Uint8Array([1]));',
+    '});',
     "describe('b group', () => {",
     "  it('b passes', (t) => {",
     "    writeLine(1, 'b raw stdout');",
@@ -104,7 +121,7 @@ describe('fino test --report-order', () => {
     await withTempProject(TREE, async (dir) => {
       const { stdout, stderr, result } = await runCli(
         ['test', '--parallel', '--report-order=completion', ...FILES],
-        { cwd: dir },
+        { cwd: dir, env: { B_DONE: `${dir}/b-done` } },
       );
       t.equal(result.code, 1, 'the run fails on the nested failure');
       assertValidRootTap(t, stdout, 'completion');
@@ -164,6 +181,7 @@ describe('fino test --report-order', () => {
         ['--parallel'],
         ['--parallel', '--report-order=serial'],
         ['--parallel', '--ordered'],
+        ['--ordered'],
         // Without --parallel one file runs at a time, so completion is serial.
         ['--report-order=completion'],
       ]) {
@@ -171,7 +189,10 @@ describe('fino test --report-order', () => {
         const label = args.join(' ');
         t.equal(run.result.code, serial.result.code, `${label}: exits alike`);
         t.equal(normalise(run.stdout), normalise(serial.stdout), `${label}: stdout matches`);
-        t.equal(run.stderr, serial.stderr, `${label}: stderr matches`);
+        const warning = args.includes('--ordered')
+          ? '[error] fino test: --ordered is deprecated; use --report-order=serial\n'
+          : '';
+        t.equal(run.stderr, warning + serial.stderr, `${label}: stderr matches`);
       }
     });
   });
@@ -179,8 +200,9 @@ describe('fino test --report-order', () => {
   it('keeps execution concurrent in completion order', async (t) => {
     // The barrier proof from the serial-order suite: every file waits until all
     // have started, so running them one at a time would fail at the deadline.
-    // After the barrier, files finish in reverse order, which completion order
-    // writes as it happens.
+    // After it, each file waits for the next one's shutdown hook, so files
+    // finish in reverse order -- by a chain of barriers, not by timing -- which
+    // completion order writes as it happens.
     const count = 4;
     const tree: Record<string, string> = {};
     for (let index = 0; index < count; index++) {
@@ -188,9 +210,12 @@ describe('fino test --report-order', () => {
         "import { test } from 'fino:test/test';",
         "import { DiskFileSystem } from 'fino:file';",
         "import { env } from 'fino:process';",
+        "import { registerShutdownHook } from 'internal:shutdown';",
         'const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));',
+        'const fs = new DiskFileSystem();',
+        "const done = env.BARRIER_DIR + '/done';",
+        `registerShutdownHook(() => fs.writeFile(done + '/${index}', new Uint8Array([1])));`,
         `test('file ${index}', async (t) => {`,
-        '  const fs = new DiskFileSystem();',
         "  const dir = env.BARRIER_DIR + '/arrived';",
         `  await fs.writeFile(dir + '/${index}', new Uint8Array([1]));`,
         '  const deadline = performance.now() + 20_000;',
@@ -201,7 +226,14 @@ describe('fino test --report-order', () => {
         "    if (performance.now() > deadline) throw new Error('only ' + arrived + ' files started');",
         '    await delay(10);',
         '  }',
-        `  await delay(${(count - 1 - index) * 300});`,
+        ...(index === count - 1
+          ? []
+          : [
+              `  while (!(await fs.lstat(done + '/${index + 1}').then(() => true, () => false))) {`,
+              "    if (performance.now() > deadline) throw new Error('the next file never shut down');",
+              '    await delay(10);',
+              '  }',
+            ]),
         '  t.ok(true);',
         '});',
         '',
@@ -209,6 +241,7 @@ describe('fino test --report-order', () => {
     }
     await withTempProject(tree, async (dir, fs) => {
       await fs.mkdir(`${dir}/arrived`);
+      await fs.mkdir(`${dir}/done`);
       const files = Object.keys(tree).sort();
       const { stdout, result } = await runCli(
         ['test', '--parallel', '--report-order=completion', '--timeout', '30000', ...files],

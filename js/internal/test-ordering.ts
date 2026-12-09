@@ -14,6 +14,19 @@
 import { timeout as loopTimeout } from './runtime/loop.ts';
 
 /** Time source and timer used by the watchdog. @internal */
+/**
+ * Make text safe for a TAP description or comment: escape `\\` and `#`, and
+ * fold line breaks into spaces.
+ *
+ * @internal
+ */
+export function tapName(name: string): string {
+  return name
+    .replace(/\\/g, '\\\\')
+    .replace(/#/g, '\\#')
+    .replace(/[\r\n]/g, ' ');
+}
+
 export interface TestClock {
   /** Monotonic milliseconds. */
   now(): number;
