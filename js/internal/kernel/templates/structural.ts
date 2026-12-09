@@ -201,6 +201,104 @@ export function stridedCopyParams(
   return { params, groups: linearGrid(count, wg) };
 }
 
+/** Specialization of {@link copyAt}. */
+export interface CopyAtSpec {
+  rank: number;
+  dtype: ScalarDType;
+  wg?: number;
+}
+
+/**
+ * Store a contiguous `in` into the window of a strided `out` that starts at
+ * the `i32` coordinates in `at`, read when the kernel runs: a dynamic update
+ * slice, so one compiled kernel serves every position.
+ *
+ * Every invocation checks every start against its axis's `limit` (the
+ * output extent less the window's). A start out of range, negative ones
+ * included since they wrap far past any limit, stores nothing anywhere, and
+ * the first invocation adds one to `status[0]` for the host to raise.
+ *
+ * Buffers: `in`, `at`, `out`, `status`. Parameters: `n`, `base`, then
+ * `shape0..` (the window's extents), `stride0..` (the output's strides), and
+ * `limit0..`; see {@link copyAtParams}.
+ */
+export const copyAt: (spec: CopyAtSpec) => Kernel = defineTemplate(
+  'copyAt',
+  (spec: CopyAtSpec) => {
+    if (!Number.isInteger(spec.rank) || spec.rank < 1 || spec.rank > MAX_STRIDED_RANK) {
+      throw new RangeError(`copyAt rank must be 1 to ${MAX_STRIDED_RANK}, got ${spec.rank}`);
+    }
+    return { rank: spec.rank, dtype: spec.dtype, wg: checkWorkgroup(spec.wg ?? 256) };
+  },
+  (spec) => {
+    const b = new KernelBuilder(`copy_at_${spec.rank}_${spec.dtype}`, [spec.wg, 1, 1]);
+    b.buffer('in', vt(spec.dtype), 'read');
+    b.buffer('at', vt('i32'), 'read');
+    b.buffer('out', vt(spec.dtype), 'write');
+    b.buffer('status', U32, 'readwrite');
+    const n = b.param('n');
+    const base = b.param('base');
+    const axes = Array.from({ length: spec.rank }, (_, axis) => axis);
+    const shape = axes.map((axis) => b.param(`shape${axis}`));
+    const strides = axes.map((axis) => b.param(`stride${axis}`));
+    const limits = axes.map((axis) => b.param(`limit${axis}`));
+    b.gridStride(n, (i) => {
+      b.var('dst', U32, base);
+      b.var('bad', U32, E.u32(0));
+      for (const axis of axes) {
+        const start = b.letTemp(U32, E.cast(U32, E.load('at', E.u32(axis))), 's');
+        b.if(E.gt(start, limits[axis]!), () => b.assign('bad', E.u32(1)));
+        b.assign('dst', E.add(E.var('dst'), E.mul(start, strides[axis]!)));
+      }
+      // Unravel the window index from the innermost axis out, as stridedCopy does.
+      b.var('rest', U32, i);
+      for (let axis = spec.rank - 1; axis >= 0; axis--) {
+        const coord = b.letTemp(U32, E.mod(E.var('rest'), shape[axis]!), 'c');
+        b.assign('rest', E.div(E.var('rest'), shape[axis]!));
+        b.assign('dst', E.add(E.var('dst'), E.mul(coord, strides[axis]!)));
+      }
+      b.if(
+        E.eq(E.var('bad'), E.u32(0)),
+        () => b.store('out', E.var('dst'), E.load('in', i)),
+        () => b.if(E.eq(i, E.u32(0)), () => b.atomicAdd('status', E.u32(0), E.u32(1))),
+      );
+    });
+    return b.build();
+  },
+);
+
+/**
+ * Launch parameters for a {@link copyAt} of a `window` shape into an output
+ * of `shape` with `strides`, whose first element is `base` in its buffer.
+ */
+export function copyAtParams(
+  window: readonly number[],
+  shape: readonly number[],
+  strides: readonly number[],
+  base = 0,
+  wg = 256,
+): { params: Record<string, number>; groups: [number, number, number] } {
+  const rank = window.length;
+  if (
+    rank < 1 ||
+    rank > MAX_STRIDED_RANK ||
+    shape.length !== rank ||
+    strides.length !== rank ||
+    window.some((size, axis) => !Number.isSafeInteger(size) || size < 0 || size > shape[axis]!)
+  ) {
+    throw new RangeError('copyAt needs 1 to 8 axes, a window no larger than the output on each');
+  }
+  const count = window.reduce((product, size) => product * size, 1);
+  if (count > 0xffffffff) throw new RangeError(`${count} elements exceed a u32 index`);
+  const params: Record<string, number> = { n: count, base: base >>> 0 };
+  window.forEach((size, axis) => {
+    params[`shape${axis}`] = size;
+    params[`stride${axis}`] = strides[axis]! >>> 0;
+    params[`limit${axis}`] = shape[axis]! - size;
+  });
+  return { params, groups: linearGrid(count, wg) };
+}
+
 /** Specialization of {@link indexAxis}. */
 export interface IndexAxisSpec {
   /**

@@ -26,7 +26,10 @@ backend-neutral TypeScript. A `DeviceBackend` supplies:
   returns at once, and only `read` and `sync` return promises;
 - **primitive operations** over `TensorDesc`s, the only place strides
   appear: `fill`, `copyStrided`, `elementwise`, `reduce`, `softmax`,
-  `normalize`, `indexAxis`, and `matmul`;
+  `normalize`, `indexAxis`, and `matmul`, plus the optional `copyAt`,
+  which writes a window at starts read on the device and which the engine
+  otherwise composes from the others (as it also does past the backend's
+  optional `maxCopyAtRank`);
 - **facts**: its `device`, its `caps` (the dtypes it can hold, whether it
   shares memory with the host, and its class), and `supportsOp`, which a
   general backend answers with `true`.

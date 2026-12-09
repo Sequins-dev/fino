@@ -281,6 +281,29 @@ export class ReferenceBackend implements DeviceBackend {
     });
   }
 
+  copyAt(x: TensorDesc, starts: TensorDesc, out: TensorDesc, stream: Stream): void {
+    const rank = out.shape.length;
+    if (x.dtype !== out.dtype) throw new TypeError(`cannot copy ${x.dtype} into ${out.dtype}`);
+    if (starts.dtype !== 'i32') throw new TypeError(`copyAt starts are i32, not ${starts.dtype}`);
+    if (x.shape.length !== rank || x.shape.some((size, axis) => size > out.shape[axis]!)) {
+      throw new RangeError(`cannot copy ${formatShape(x.shape)} into ${formatShape(out.shape)}`);
+    }
+    const at = this.#gather(starts, [rank], rank).map(Number);
+    if (numel(x.shape) === 0) return;
+    // The window is a view of out at the starts, so the copy itself is copyStrided's.
+    let offset = out.offset;
+    for (let axis = 0; axis < rank; axis++) {
+      const start = at[axis]!;
+      if (start < 0 || start > out.shape[axis]! - x.shape[axis]!) {
+        throw new RangeError(
+          `copyAt starts [${at.join(', ')}] are out of range for ${formatShape(x.shape)} in ${formatShape(out.shape)}`,
+        );
+      }
+      offset += start * out.strides[axis]!;
+    }
+    this.copyStrided(x, { ...out, shape: x.shape, offset }, stream);
+  }
+
   elementwise(
     op: ElementwiseOp,
     inputs: readonly Operand[],
