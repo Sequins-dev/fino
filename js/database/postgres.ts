@@ -437,6 +437,23 @@ export class PostgresStatement {
     return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows);
   }
   /**
+   * Executes the statement and resolves with every returned row as an array
+   * of values in column order, so columns that share a name each keep their
+   * value.
+   */
+  values(...params: DbValue[]): Promise<DbValue[][]> {
+    return this.#db
+      ._execute(this.#sql, params, this.#name, true)
+      .then((result) => result.rows as unknown as DbValue[][]);
+  }
+  /**
+   * Executes the statement and yields each returned row as an array of values
+   * in column order. Like `iterate()`, rows are fetched in one exchange.
+   */
+  async *iterateValues(...params: DbValue[]): AsyncGenerator<DbValue[]> {
+    for (const row of await this.values(...params)) yield row;
+  }
+  /**
    * Executes the statement and yields each returned row.
    *
    * Rows are fetched eagerly in a single exchange and then yielded from
@@ -755,12 +772,14 @@ export class PostgresDatabase {
    * Runs one extended-protocol exchange (Parse/Bind/Describe/Execute/Sync)
    * and collects the decoded rows, affected-row count, and command tag.
    * Backs `PostgresStatement`; part of the driver-internal surface shared
-   * with `fino:database`.
+   * with `fino:database`. With `positional`, each row is an array of values
+   * in column order instead of a name-keyed record.
    */
   async _execute(
     query: string,
     params: DbValue[] = [],
     statement = '',
+    positional = false,
   ): Promise<{ rows: DbRow[]; changes: number; command?: string }> {
     return this._serialize(async () => {
       await this.#writer.write(encodeParse(statement, query));
@@ -777,6 +796,13 @@ export class PostgresDatabase {
       await this.#untilReady((message) => {
         if (message.type === 'RowDescription') fields = message.fields;
         else if (message.type === 'DataRow') {
+          if (positional) {
+            const row = fields.map((field, index) =>
+              decodeValue(field, message.values[index] ?? null),
+            );
+            rows.push(row as unknown as DbRow);
+            return;
+          }
           const row: DbRow = {};
           for (let index = 0; index < fields.length; index++)
             row[fields[index]!.name] = decodeValue(fields[index]!, message.values[index] ?? null);

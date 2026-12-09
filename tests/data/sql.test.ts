@@ -5,7 +5,8 @@
  * tests/postgres-client.test.ts beside the fake server.
  */
 import { describe, it } from 'fino:test/test';
-import { Database } from 'fino:database';
+import { Database, type DatabaseConnection, type SqlInput } from 'fino:database';
+import { env } from 'fino:process';
 import * as arrow from 'fino:data/arrow';
 import { Field, RecordBatch, Schema, Table, TimeUnit, typeEquals } from 'fino:data/arrow';
 import { readParquet, writeParquet } from 'fino:data/parquet';
@@ -34,6 +35,13 @@ function typeName(type: arrow.DataType): string {
   if (type.kind === 'int') return `${type.signed ? 'int' : 'uint'}${type.bitWidth}`;
   if (type.kind === 'float') return ['float16', 'float32', 'float64'][type.precision]!;
   return type.kind;
+}
+
+function assertKind(t: any, actual: arrow.DataType, expected: arrow.DataType): void {
+  t.ok(
+    typeEquals(actual, expected),
+    `${arrow.formatType(actual)} vs ${arrow.formatType(expected)}`,
+  );
 }
 
 function kinds(schema: Schema): string[] {
@@ -219,6 +227,224 @@ describe('insertTable', () => {
     await t.rejects(() => insertTable(db, 'strict', withNull, { create: false }), /NOT NULL/);
     t.equal((await db.prepare('SELECT count(*) AS n FROM strict').get())!.n, 0n, 'rolled back');
     await t.rejects(() => insertTable(db, 'x', new RecordBatch(new Schema([]), [])), /no columns/);
+  });
+});
+
+describe('fino:data/sql edge cases', () => {
+  it('keeps every column when result columns share a name', async (t) => {
+    await using db = await Database.open(':memory:');
+    const table = await queryTable(db, 'SELECT 1 AS n, 2.5 AS n');
+    t.equal(table.batches[0]!.numColumns, 2);
+    t.deepEqual(
+      table.schema.fields.map((field) => field.name),
+      ['n', 'n'],
+    );
+    t.equal(table.batches[0]!.columnAt(0)!.get(0), 1n);
+    t.equal(table.batches[0]!.columnAt(1)!.get(0), 2.5);
+    const [batch] = await Array.fromAsync(queryBatches(db, 'SELECT 1 AS n, 2 AS n'));
+    t.equal(batch!.columnAt(1)!.get(0), 2n);
+  });
+
+  it('reads NUMERIC-affinity columns as float64 across batches', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE m (v NUMERIC, d DECIMAL)');
+    await db.exec('INSERT INTO m VALUES (1, 1), (2, 2), (2.5, 3.75)');
+    const batches = await Array.fromAsync(
+      queryBatches(db, 'SELECT v, d FROM m ORDER BY rowid', [], { batchSize: 2 }),
+    );
+    t.deepEqual(kinds(batches[0]!.schema), ['v:float64', 'd:float64']);
+    t.deepEqual(
+      batches.flatMap((batch) => [...batch.getChild('v')!.toArray()]),
+      [1, 2, 2.5],
+    );
+  });
+
+  it('writes decimals scaled, pre-epoch timestamps exactly, and BC dates', async (t) => {
+    await using db = await Database.open(':memory:');
+    const schema = new Schema([
+      new Field('price', arrow.decimal(10, 2)),
+      new Field('at', arrow.timestamp(TimeUnit.MICROSECOND)),
+      new Field('ns', arrow.timestamp(TimeUnit.NANOSECOND, 'UTC')),
+      new Field('day', arrow.date32()),
+    ]);
+    // 44 BC is astronomical year -43.
+    const bc = Date.UTC(2000, 2, 15) / 86_400_000 - 2043 * 365.2425;
+    const ides = Math.round(bc);
+    const batch = new RecordBatch(schema, [
+      arrow.vectorFromArray([12345n, -5n, 7n], schema.fields[0]!.type),
+      arrow.vectorFromArray([-1n, -1_500_000n, 0n], schema.fields[1]!.type),
+      arrow.vectorFromArray([-1n, 1n, 0n], schema.fields[2]!.type),
+      arrow.vectorFromArray([ides, 2_932_897, 0], schema.fields[3]!.type),
+    ]);
+    await insertTable(db, 'p', batch);
+    const rows = await db
+      .prepare('SELECT CAST(price AS TEXT) AS price, at, ns, day FROM p ORDER BY rowid')
+      .all();
+    t.deepEqual(
+      rows.map((row) => row.price),
+      ['123.45', '-0.05', '0.07'],
+    );
+    t.deepEqual(
+      rows.map((row) => row.at),
+      ['1969-12-31T23:59:59.999999', '1969-12-31T23:59:58.500000', '1970-01-01T00:00:00.000000'],
+    );
+    t.deepEqual(
+      rows.map((row) => row.ns),
+      [
+        '1969-12-31T23:59:59.999999999Z',
+        '1970-01-01T00:00:00.000000001Z',
+        '1970-01-01T00:00:00.000000000Z',
+      ],
+    );
+    t.equal(rows[1]!.day, '10000-01-01');
+    t.match(String(rows[0]!.day), /^-0043-03-1\d$/);
+  });
+
+  it('rejects uint64 values SQLite INTEGER cannot hold', async (t) => {
+    await using db = await Database.open(':memory:');
+    const type = arrow.uint64();
+    const make = (values: bigint[]) =>
+      new RecordBatch(new Schema([new Field('u', type)]), [arrow.vectorFromArray(values, type)]);
+    await insertTable(db, 'u', make([2n ** 63n - 1n]));
+    t.equal((await db.prepare('SELECT u FROM u').get())!.u, 2n ** 63n - 1n);
+    await t.rejects(() => insertTable(db, 'u', make([2n ** 64n - 1n])), /column "u" row 0/);
+    t.equal((await db.prepare('SELECT count(*) AS n FROM u').get())!.n, 1n, 'rolled back');
+  });
+
+  it('inserts many rows per statement and supports schema-qualified tables', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec("ATTACH DATABASE ':memory:' AS aux");
+    const runs: string[] = [];
+    const counting: DatabaseConnection = {
+      driver: db.driver,
+      exec: (query: SqlInput) => db.exec(query),
+      transaction: (fn) => db.transaction(fn),
+      close: () => db.close(),
+      [Symbol.asyncDispose]: () => db.close(),
+      prepare(query: SqlInput) {
+        const statement = db.prepare(query);
+        return Object.assign(Object.create(statement), {
+          run: (...params: never[]) => {
+            runs.push(String(query));
+            return statement.run(...params);
+          },
+          finalize: () => statement.finalize(),
+        });
+      },
+    } as DatabaseConnection;
+    const n = 2_500;
+    const ids = Array.from({ length: n }, (_, i) => i);
+    const source = RecordBatch.from({ id: ids, label: ids.map((i) => `row ${i}`) });
+    t.equal(await insertTable(counting, ['aux', 'many'], source), n);
+    t.ok(runs.length < 10, `${runs.length} INSERT statements for ${n} rows`);
+    t.ok(
+      runs.every((sql) => sql.startsWith('INSERT INTO "aux"."many"')),
+      runs[0],
+    );
+    const back = await db.prepare('SELECT count(*) AS n, sum(id) AS s FROM aux.many').get();
+    t.deepEqual(back, { n: BigInt(n), s: (n * (n - 1)) / 2 });
+    t.equal(
+      (await db.prepare('SELECT label FROM aux.many WHERE id = 1234').get())!.label,
+      'row 1234',
+    );
+    await t.rejects(() => insertTable(db, [], source), /table name/);
+  });
+});
+
+const POSTGRES_URL = env.FINO_TEST_POSTGRES_URL;
+
+describe('fino:data/sql on a live PostgreSQL server', () => {
+  const options = { skip: POSTGRES_URL ? false : 'FINO_TEST_POSTGRES_URL is not set' };
+
+  it(
+    'round-trips decimals, arrays, timestamps, uint64, and qualified tables',
+    options,
+    async (t) => {
+      await using db = await Database.open(POSTGRES_URL!);
+      await db.exec('DROP SCHEMA IF EXISTS fino_sql_test CASCADE');
+      await db.exec('CREATE SCHEMA fino_sql_test');
+      try {
+        const schema = new Schema([
+          new Field('id', arrow.int32(), false),
+          new Field('price', arrow.decimal(10, 2)),
+          new Field('nums', arrow.list(new Field('item', arrow.int32(), true))),
+          new Field('words', arrow.list(new Field('item', arrow.utf8(), true))),
+          new Field('at', arrow.timestamp(TimeUnit.MICROSECOND)),
+          new Field('big', arrow.uint64()),
+          new Field('took', arrow.duration(TimeUnit.MILLISECOND)),
+        ]);
+        const rows = 1_200;
+        const ids = Array.from({ length: rows }, (_, i) => i);
+        const batch = new RecordBatch(schema, [
+          arrow.vectorFromArray(ids, arrow.int32()),
+          arrow.vectorFromArray(
+            ids.map((i) => (i === 0 ? 12345n : BigInt(i))),
+            schema.fields[1]!.type,
+          ),
+          arrow.vectorFromArray(
+            ids.map((i) => (i === 0 ? [1, null, 3] : [])),
+            schema.fields[2]!.type,
+          ),
+          arrow.vectorFromArray(
+            ids.map((i) => (i === 0 ? ['a,b', 'q"uote', 'back\\slash', null, 'NULL'] : null)),
+            schema.fields[3]!.type,
+          ),
+          arrow.vectorFromArray(
+            ids.map((i) => (i === 0 ? -1n : 0n)),
+            schema.fields[4]!.type,
+          ),
+          arrow.vectorFromArray(
+            ids.map((i) => (i === 0 ? 2n ** 64n - 1n : 1n)),
+            schema.fields[5]!.type,
+          ),
+          arrow.vectorFromArray(
+            ids.map((i) => (i === 0 ? 1_500n : 0n)),
+            schema.fields[6]!.type,
+          ),
+        ]);
+        t.equal(await insertTable(db, ['fino_sql_test', 'facts'], batch), rows);
+        const text = await db
+          .prepare(
+            'SELECT price::text AS price, nums::text AS nums, words::text AS words, at::text AS at, big::text AS big, took::text AS took FROM fino_sql_test.facts WHERE id = 0',
+          )
+          .get();
+        t.deepEqual(text, {
+          price: '123.45',
+          nums: '{1,NULL,3}',
+          words: '{"a,b","q\\"uote","back\\\\slash",NULL,"NULL"}',
+          at: '1969-12-31 23:59:59.999999',
+          big: '18446744073709551615',
+          took: '00:00:01.5',
+        });
+        const back = await queryTable(
+          db,
+          'SELECT price, big, at FROM fino_sql_test.facts WHERE id = 0',
+        );
+        assertKind(t, back.schema.fields[0]!.type, arrow.decimal(10, 2));
+        t.equal(back.getChild('price')!.get(0), 12345n);
+        t.equal(back.getChild('big')!.get(0), 2n ** 64n - 1n);
+        t.equal(back.getChild('at')!.get(0), -1n);
+      } finally {
+        await db.exec('DROP SCHEMA IF EXISTS fino_sql_test CASCADE');
+      }
+    },
+  );
+
+  it('reads oid, BC dates, and duplicate names; rejects infinity clearly', options, async (t) => {
+    await using db = await Database.open(POSTGRES_URL!);
+    const table = await queryTable(
+      db,
+      "SELECT 'pg_class'::regclass::oid AS o, '0044-03-15 BC'::date AS d, '0044-03-15 12:00:00 BC'::timestamp AS ts, 1 AS n, 2 AS n",
+    );
+    t.equal(table.getChild('o')!.get(0), 1259);
+    const days = table.getChild('d')!.get(0) as number;
+    t.equal(new Date(days * 86_400_000).getUTCFullYear(), -43);
+    t.equal(table.getChild('ts')!.get(0), BigInt(days) * 86_400_000_000n + 43_200_000_000n);
+    t.equal(table.batches[0]!.columnAt(4)!.get(0), 2);
+    await t.rejects(
+      () => queryTable(db, "SELECT 'infinity'::timestamptz AS t"),
+      /column "t" row 0: "infinity" .*no Arrow timestamp value/,
+    );
   });
 });
 

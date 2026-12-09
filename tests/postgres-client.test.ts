@@ -481,7 +481,7 @@ describe('fino:database/postgres client', () => {
         await using db = await Database.open(url);
         await t.rejects(
           () => queryTable(db, 'SELECT value FROM t'),
-          /column "value" row 0: "infinity" does not fit Arrow type date32/,
+          /column "value" row 0: "infinity" is PostgreSQL infinity, which has no Arrow date value/,
         );
       },
       { value: 'infinity', typeOid: 1082 },
