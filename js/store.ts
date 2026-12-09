@@ -210,6 +210,8 @@ type MemoryRecord = {
 
 class StoreCommitConflict extends Error {}
 const SQLITE_STORE_BUSY_TIMEOUT_MS = 5000;
+/** Expired rows a SQLite store deletes per committed write. */
+const SQLITE_SWEEP_PER_WRITE = 8;
 
 const defaultClock: StoreClock = { now: () => Date.now() };
 
@@ -245,6 +247,32 @@ function validateMutation(mutation: StoreCommit, supportsExpiration: boolean): v
     if (checkKeys.has(check.key)) throw new TypeError(`Store commit checks ${check.key} twice`);
     checkKeys.add(check.key);
   }
+}
+
+/** Records a memory store examines for expiry after each committed write. */
+const MEMORY_SWEEP_PER_WRITE = 4;
+/** Each namespace's resumable expiry scan, shared by every handle on it. */
+const memorySweeps = new WeakMap<Map<string, MemoryRecord>, Iterator<[string, MemoryRecord]>>();
+
+/**
+ * Examine a few records of `entries` for expiry, resuming where the last call
+ * stopped. Doing this on every write reclaims expired records that are never
+ * read again (idle rate-limit keys, abandoned sessions) in amortized constant
+ * time, without timers, so memory stays proportional to live data.
+ */
+function sweepExpired(entries: Map<string, MemoryRecord>, now: number): void {
+  let cursor = memorySweeps.get(entries) ?? entries.entries();
+  for (let i = 0; i < MEMORY_SWEEP_PER_WRITE; i++) {
+    let step = cursor.next();
+    if (step.done) {
+      cursor = entries.entries();
+      step = cursor.next();
+      if (step.done) break;
+    }
+    const [key, record] = step.value;
+    if (record.expiresAt !== null && record.expiresAt <= now) entries.delete(key);
+  }
+  memorySweeps.set(entries, cursor);
 }
 
 class MemoryStore implements AtomicExpiringStore {
@@ -348,11 +376,16 @@ class MemoryStore implements AtomicExpiringStore {
       });
       return { key: write.key, value: write.value, version };
     });
+    if (writes.length > 0) sweepExpired(entries, this.#clock.now());
     return { writes };
   }
 }
 
-/** Create an in-memory store that retains values without encoding or cloning. */
+/**
+ * Create an in-memory store that retains values without encoding or cloning.
+ * Expired records are dropped when read, and every write also examines a few
+ * other records, so records that are never read again are still reclaimed.
+ */
 export function memoryStore(options: MemoryStoreOptions = {}): AtomicExpiringStore {
   return new MemoryStore(new Map(), options.namespace ?? 'default', options.clock ?? defaultClock);
 }
@@ -465,6 +498,8 @@ class SqliteStoreImpl implements SqliteStore {
       expires_at REAL,
       PRIMARY KEY(namespace, key)
     )`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS fino_store_entries_expiry
+      ON fino_store_entries(namespace, expires_at) WHERE expires_at IS NOT NULL`);
     return new SqliteStoreImpl(
       db,
       options.namespace ?? 'default',
@@ -590,6 +625,12 @@ class SqliteStoreImpl implements SqliteStore {
              version = excluded.version,
              expires_at = excluded.expires_at`,
         );
+        const sweep = this.#db.prepare(
+          `DELETE FROM fino_store_entries WHERE rowid IN (
+             SELECT rowid FROM fino_store_entries
+             WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?
+             LIMIT ${SQLITE_SWEEP_PER_WRITE})`,
+        );
         const claimedMissing = new Set<string>();
         try {
           const placeholder = new Uint8Array([0]);
@@ -625,7 +666,11 @@ class SqliteStoreImpl implements SqliteStore {
           for (const key of claimedMissing) {
             if (!mutated.has(key)) await remove.run(this.#namespace, key);
           }
+          // Reclaim a few expired rows per write so keys that are never read
+          // again (idle rate-limit keys) do not accumulate.
+          if (writes.length > 0) await sweep.run(this.#namespace, this.#clock.now());
         } finally {
+          sweep.finalize();
           expired.finalize();
           claimMissing.finalize();
           claimVersion.finalize();

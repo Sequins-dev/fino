@@ -834,6 +834,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:opentelemetry/sdk", "opentelemetry/sdk"),
     source_builtin!("fino:parsing/scanner", "parsing/scanner"),
     source_builtin!("fino:retry", "retry"),
+    source_builtin!("fino:ratelimit", "ratelimit"),
     source_builtin!("fino:semver", "semver"),
     source_builtin!("fino:uuid", "uuid"),
     source_builtin!("fino:tensor", "tensor"),
