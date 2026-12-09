@@ -7,7 +7,9 @@
  * released however the update ends: realized, failed, or disposed unrealized.
  *
  * Every case runs on the reference device, the fake GPU driver, and Metal
- * and Vulkan where there is a device.
+ * and Vulkan where there is a device, all of which write the window with
+ * `copyAt`, and on a reference device without `copyAt`, where the update
+ * composes a row index and stores rows with `indexAxis`.
  */
 import { describe, it } from 'fino:test/test';
 import { gpuProvider } from 'internal:gpu/backend';
@@ -21,6 +23,7 @@ import { binary } from 'internal:tensor/dispatch';
 import { defineOp } from 'internal:tensor/graph';
 import { expand, reshape, slice, transpose } from 'internal:tensor/movement';
 import { poolFor } from 'internal:tensor/pool';
+import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry } from 'internal:tensor/registry';
 import { compose, fromValues, full, planOf, realize, Tensor } from 'internal:tensor/tensor';
 import { sliceUpdate } from 'internal:tensor/update';
@@ -39,11 +42,25 @@ register('gpufake', () => createFakeDriver(), -50);
 if (metal) register('gpumetal', () => openMetalDriver(), -60);
 if (vulkan.driver) register('gpuvulkan', () => openVulkanDriver(), -70);
 
+/** The reference device without `copyAt`, as a backend that predates it is. */
+class RowsBackend extends ReferenceBackend {}
+Object.defineProperty(RowsBackend.prototype, 'copyAt', { value: undefined });
+if (!defaultRegistry.types().includes('cpurows')) {
+  const rows = new RowsBackend(0, 'cpurows');
+  defaultRegistry.register({
+    type: 'cpurows',
+    priority: -80,
+    probe: async () => [rows],
+    probeSync: () => [rows],
+  });
+}
+
 const DEVICES = [
   'cpu',
   'gpufake',
   ...(metal ? ['gpumetal'] : []),
   ...(vulkan.driver ? ['gpuvulkan'] : []),
+  'cpurows',
 ];
 
 // A plan that fails after the update has run, whatever the backend.
@@ -256,6 +273,84 @@ for (const device of DEVICES) {
       );
     });
 
+    it('writes the window in one operation, without a row index, given copyAt', async (t) => {
+      using cache = f32(new Array(2 * 3 * 4).fill(0), [2, 3, 4]);
+      using value = f32([1, 2, 3, 4, 5, 6, 7, 8], [2, 1, 4]);
+      using at = i32([0, 2, 0], [3]);
+      await realize(cache, value, at);
+      using updated = sliceUpdate(cache, value, at);
+      const ops = planOf(updated).nodes.map((node) => node.op);
+      if (typeof backend.copyAt === 'function') {
+        t.deepEqual(ops, ['sliceUpdate'], 'tensor offsets add no operation');
+        using numeric = sliceUpdate(cache, value, [0, 1, 0]);
+        t.deepEqual(
+          planOf(numeric).nodes.map((node) => node.op),
+          ['upload', 'sliceUpdate'],
+          'numeric offsets are one upload',
+        );
+      } else {
+        t.ok(ops.length > 1, 'without copyAt the row index is computed on the device');
+        t.equal(ops.at(-1), 'sliceUpdate');
+      }
+    });
+
+    it('updates a base of more axes than copyAt takes through the row index', async (t) => {
+      // No tensor exceeds MAX_RANK, which every copyAt takes today, so lower
+      // this backend's limit below the base's rank for the test.
+      const own = Object.getOwnPropertyDescriptor(backend, 'maxCopyAtRank');
+      Object.defineProperty(backend, 'maxCopyAtRank', { value: 2, configurable: true });
+      try {
+        const shape = [2, 3, 4];
+        const original = Array.from({ length: 24 }, (_, i) => i);
+        // The block [2, 1, 2] at [0, 1, 1].
+        const expected = original.slice();
+        for (const [flat, v] of [
+          [5, -1],
+          [6, -2],
+          [17, -3],
+          [18, -4],
+        ] as const)
+          expected[flat] = v;
+        using value = f32([-1, -2, -3, -4], [2, 1, 2]);
+        using base = f32(original, shape);
+        using offsets = i32([0, 1, 1], [3]);
+        await realize(base, value, offsets);
+        using copied = sliceUpdate(base, value, [0, 1, 1]);
+        t.deepEqual(await values(copied), expected);
+        using byTensor = sliceUpdate(base, value, offsets);
+        const ops = planOf(byTensor).nodes.map((node) => node.op);
+        t.ok(ops.length > 1, `the row index is computed on the device: ${ops.join(', ')}`);
+        t.equal(ops.at(-1), 'sliceUpdate');
+        t.deepEqual(await values(byTensor), expected, 'tensor offsets take the same path');
+        t.deepEqual(await values(base), original, 'the base is unchanged');
+
+        const donated = f32(original, shape);
+        await realize(donated);
+        const storage = donated.node.array!.storage;
+        using inPlace = sliceUpdate(donated, value, [0, 1, 1], { donate: true });
+        await realize(inPlace);
+        t.equal(inPlace.node.array!.storage, storage, 'the update wrote the donated storage');
+        t.deepEqual(await values(inPlace), expected);
+
+        // An update within the limit still writes the window in one copyAt.
+        using flat = f32(original.slice(0, 6), [2, 3]);
+        using nine = f32([9], [1, 1]);
+        await realize(flat, nine);
+        using narrow = sliceUpdate(flat, nine, [1, 1]);
+        if (typeof backend.copyAt === 'function') {
+          t.deepEqual(
+            planOf(narrow).nodes.map((node) => node.op),
+            ['upload', 'sliceUpdate'],
+            'a base within the limit is one copyAt',
+          );
+        }
+        t.deepEqual(await values(narrow), [0, 1, 2, 3, 9, 5]);
+      } finally {
+        if (own) Object.defineProperty(backend, 'maxCopyAtRank', own);
+        else delete (backend as { maxCopyAtRank?: number }).maxCopyAtRank;
+      }
+    });
+
     it('places a value by tensor offsets on every axis', async (t) => {
       using base = f32(
         Array.from({ length: 2 * 3 * 4 }, (_, i) => i),
@@ -352,15 +447,20 @@ describe('internal:tensor/update — sliceUpdate checks', () => {
     t.equal(base.node.released, false);
   });
 
-  it('refuses a base with more rows than an i32 index can address', (t) => {
+  it('refuses a base with more rows than an i32 index can address, without copyAt', (t) => {
+    const rows = backendFor('cpurows');
     // Never realized, so nothing is allocated.
-    using huge = full(backend, [2 ** 28, 2, 2], 0, 'f32');
-    using one = f32([1], [1, 1, 1]);
+    using huge = full(rows, [2 ** 28, 2, 2], 0, 'f32');
+    using one = fromValues(rows, [1], [1, 1, 1], 'f32');
     t.throws(() => sliceUpdate(huge, one, [0, 0, 0]), /cannot address the 1073741824 rows/);
     // Spanning the trailing axes leaves fewer rows to address.
-    using plane = f32([1, 2, 3, 4], [1, 2, 2]);
+    using plane = fromValues(rows, [1, 2, 3, 4], [1, 2, 2], 'f32');
     using fits = sliceUpdate(huge, plane, [5, 0, 0]);
     t.deepEqual(fits.shape, [2 ** 28, 2, 2]);
+    // copyAt addresses the window by its starts, so it has no row limit.
+    using wide = full(backend, [2 ** 28, 2, 2], 0, 'f32');
+    using direct = sliceUpdate(wide, f32([1], [1, 1, 1]), [2 ** 28 - 1, 1, 1]);
+    t.deepEqual(direct.shape, [2 ** 28, 2, 2]);
   });
 
   it('runs the in-place path through a dense view only', async (t) => {
