@@ -1,6 +1,50 @@
 import { describe, it } from 'fino:test/test';
 import { Database, sql, type SqlFragment } from 'fino:database';
 import { sqliteAvailable } from 'fino:database/sqlite';
+import { env } from 'fino:process';
+import type { DatabaseConnection } from 'fino:database';
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Sibling nested transactions started together must not interleave their
+ * savepoints: rolling one back may not discard the other's work.
+ */
+async function assertSiblingScopesAreIsolated(
+  t: {
+    equal(a: unknown, b: unknown, m?: string): void;
+    deepEqual(a: unknown, b: unknown, m?: string): void;
+  },
+  db: DatabaseConnection,
+  table: string,
+): Promise<void> {
+  await db.transaction(async () => {
+    const results = await Promise.allSettled([
+      db.transaction(async () => {
+        await db.exec(`INSERT INTO ${table} VALUES ('x')`);
+        await delay(5);
+        throw new Error('x fails');
+      }),
+      db.transaction(async () => {
+        await delay(1);
+        await db.exec(`INSERT INTO ${table} VALUES ('y')`);
+        await db.transaction(async () => {
+          await db.exec(`INSERT INTO ${table} VALUES ('y-inner')`);
+        });
+      }),
+    ]);
+    t.deepEqual(
+      results.map((result) => result.status),
+      ['rejected', 'fulfilled'],
+    );
+  });
+  const rows = await db.prepare(`SELECT v FROM ${table} ORDER BY v`).all();
+  t.deepEqual(
+    rows.map((row) => row.v),
+    ['y', 'y-inner'],
+    'the failed sibling rolled back alone and the other committed',
+  );
+}
 if (!sqliteAvailable) {
   if (process.env['FINO_REQUIRE_SQLITE'] === '1')
     throw new Error('libsqlite3 not found and FINO_REQUIRE_SQLITE=1');
@@ -64,6 +108,11 @@ describe('fino:database facade', () => {
       ['exec', 'outside'],
       'statements from other tasks waited and survived the rollback',
     );
+  });
+  it('runs sibling nested transactions one after another', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE siblings (v TEXT)');
+    await assertSiblingScopesAreIsolated(t, db, 'siblings');
   });
   it('nests transaction() as a savepoint inside an open transaction', async (t) => {
     await using db = await Database.open(':memory:');
@@ -137,5 +186,16 @@ describe('fino:database facade', () => {
     t.deepEqual(order, ['section start', 'section end', 'count 3'], 'outside reads waited');
     t.equal(rows.length, 3, 'the iterator finished without holding the section');
     t.ok(!rows.includes(4), "the iterator never saw the section's uncommitted row");
+  });
+});
+
+describe('fino:database facade on a live PostgreSQL server', () => {
+  const options = {
+    skip: env.FINO_TEST_POSTGRES_URL ? false : 'FINO_TEST_POSTGRES_URL is not set',
+  };
+  it('runs sibling nested transactions one after another', options, async (t) => {
+    await using db = await Database.open(env.FINO_TEST_POSTGRES_URL!);
+    await db.exec('CREATE TEMP TABLE siblings (v text)');
+    await assertSiblingScopesAreIsolated(t, db, 'siblings');
   });
 });

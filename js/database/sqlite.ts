@@ -1180,23 +1180,6 @@ export class Database {
     return this._transaction('deferred', fn);
   }
   /**
-   * Whether the current sqlite build supports extension loading and sqlite-vec
-   * was found. Probed lazily on first access.
-   *
-   * The probe tries `FINO_SQLITE_VEC_PATH` first when present, then common
-   * platform paths, and returns `true` only when sqlite-vec actually loaded.
-   * A failed probe caches `false`. Access may enable extension loading on the
-   * connection.
-   *
-   * ```ts no_run
-   * import { Database } from 'fino:database/sqlite';
-   *
-   * const db = await Database.open(':memory:');
-   * console.log(db.vectorsAvailable);
-   * await db.close();
-   * ```
-   */
-  /**
    * Whether an explicit transaction is open on this connection (SQLite is not
    * in autocommit mode).
    *
@@ -1213,6 +1196,23 @@ export class Database {
     this.#checkOpen();
     return !this.#autocommit();
   }
+  /**
+   * Whether the current sqlite build supports extension loading and sqlite-vec
+   * was found. Probed lazily on first access.
+   *
+   * The probe tries `FINO_SQLITE_VEC_PATH` first when present, then common
+   * platform paths, and returns `true` only when sqlite-vec actually loaded.
+   * A failed probe caches `false`. Access may enable extension loading on the
+   * connection.
+   *
+   * ```ts no_run
+   * import { Database } from 'fino:database/sqlite';
+   *
+   * const db = await Database.open(':memory:');
+   * console.log(db.vectorsAvailable);
+   * await db.close();
+   * ```
+   */
   get vectorsAvailable(): boolean {
     this.#checkOpen();
     if (this.#vectorsAvailable !== null) return this.#vectorsAvailable;

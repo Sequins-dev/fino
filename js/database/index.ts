@@ -47,6 +47,16 @@ import { PostgresDatabase } from 'fino:database/postgres';
 import { sqlRegions } from 'internal:database/lexer';
 import { Fragment, FragmentBuilder } from 'internal:database/fragment';
 import { ExclusiveSection } from 'internal:serial-executor';
+import { Context } from 'fino:context';
+
+/**
+ * Per connection, the section that orders the transaction scopes nested
+ * directly inside the current one. Each scope gets a fresh section for its
+ * children, so siblings queue while deeper nesting proceeds.
+ */
+const nestedScopes = new Context<ReadonlyMap<object, ExclusiveSection>>(
+  'database transaction scopes',
+);
 /**
  * Identifier for the concrete engine behind a connection.
  *
@@ -220,7 +230,10 @@ export interface DatabaseConnection {
    * instead of landing inside it. Called while a transaction is already open
    * (from inside `fn`, or in an `exclusive()` section after a manual
    * `BEGIN`), it runs `fn` in a savepoint that is released on success and
-   * rolled back on failure, leaving the outer transaction open.
+   * rolled back on failure, leaving the outer transaction open. Nested calls
+   * started concurrently at the same level (for example under
+   * `Promise.all`) run one after another, so one savepoint's rollback never
+   * discards a sibling's work.
    */
   transaction<T>(fn: () => Promise<T>): Promise<T>;
   /**
@@ -519,6 +532,8 @@ class GenericDatabase implements DatabaseConnection {
   readonly driver: DatabaseDriver;
   readonly inner: any;
   readonly #section = new ExclusiveSection();
+  // Orders transactions started by the section holder outside any scope.
+  readonly #outermost = new ExclusiveSection();
   #savepoints = 0;
   constructor(driver: DatabaseDriver, inner: any) {
     this.driver = driver;
@@ -556,9 +571,18 @@ class GenericDatabase implements DatabaseConnection {
     });
   }
   transaction<T>(fn: () => Promise<T>): Promise<T> {
-    return this.#section.exclusive(() =>
-      this.inTransaction ? this.#savepoint(fn) : this.inner.transaction(fn),
-    );
+    if (!this.#section.held) return this.#section.exclusive(() => this.#scope(fn));
+    // Inside the holder's flow, sibling scopes (for example several nested
+    // transactions under Promise.all) take turns: interleaved savepoints on
+    // one connection would roll back each other's work.
+    const siblings = nestedScopes.get()?.get(this) ?? this.#outermost;
+    return siblings.exclusive(() => this.#scope(fn));
+  }
+  #scope<T>(fn: () => Promise<T>): Promise<T> {
+    const children = new Map(nestedScopes.get());
+    children.set(this, new ExclusiveSection());
+    const body = () => nestedScopes.runWithValue(children, fn);
+    return this.inTransaction ? this.#savepoint(body) : this.inner.transaction(body);
   }
   async #savepoint<T>(fn: () => Promise<T>): Promise<T> {
     const name = `fino_savepoint_${++this.#savepoints}`;

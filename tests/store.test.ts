@@ -347,6 +347,63 @@ async function postgresDialectConnection(
   return { db, sql, runs };
 }
 
+/** Concurrent store commits inside one caller transaction take turns. */
+async function assertConcurrentCommitsInCallerTransaction(
+  t: {
+    equal(a: unknown, b: unknown, m?: string): void;
+    deepEqual(a: unknown, b: unknown, m?: string): void;
+  },
+  db: DatabaseConnection,
+  namespace: string,
+): Promise<void> {
+  const store = await databaseStore(db, { namespace });
+  await store.set('a', 1);
+  await db.transaction(async () => {
+    const results = await Promise.allSettled([
+      store.atomic.commit({
+        checks: [{ key: 'a', ifVersion: 'stale' }],
+        writes: [{ key: 'a', value: 9 }],
+      }),
+      store.set('b', 2),
+    ]);
+    t.deepEqual(
+      results.map((result) => result.status),
+      ['fulfilled', 'fulfilled'],
+      'neither commit hit a missing savepoint',
+    );
+    t.equal(
+      (results[0] as PromiseFulfilledResult<unknown>).value,
+      null,
+      'the stale commit conflicted',
+    );
+  });
+  t.equal(await store.get('a'), 1);
+  t.equal(await store.get('b'), 2, 'the sibling write committed with the caller');
+}
+
+/** Writes reclaim expired rows that are never read again. */
+async function assertSweepsExpiredRows(
+  t: { equal(a: unknown, b: unknown, m?: string): void },
+  db: DatabaseConnection,
+  namespace: string,
+): Promise<void> {
+  const time = fakeClock();
+  const store = await databaseStore(db, { namespace, clock: time.clock });
+  for (let i = 0; i < 20; i++) await store.expiration!.set(`idle-${i}`, i, 10);
+  time.advance(20);
+  const count = async () =>
+    Number(
+      (await db
+        .prepare('SELECT count(*) AS n FROM fino_store_entries WHERE namespace = ?')
+        .get(namespace))!.n,
+    );
+  t.equal(await count(), 20, 'expired rows are still stored');
+  await store.set('live', 0);
+  t.equal(await count(), 13, 'one write reclaims eight expired rows');
+  for (let i = 1; i < 3; i++) await store.set('live', i);
+  t.equal(await count(), 1, 'only the live row remains');
+}
+
 describe('database-backed stores', () => {
   it('databaseStore honours the store contracts over a caller-owned connection', async (t) => {
     const db = await Database.open(':memory:');
@@ -501,6 +558,16 @@ describe('database-backed stores', () => {
     t.equal(Number((await db.prepare('SELECT count(*) AS n FROM audit').get())!.n), 0);
   });
 
+  it('serializes concurrent commits inside a caller transaction', async (t) => {
+    await using db = await Database.open(':memory:');
+    await assertConcurrentCommitsInCallerTransaction(t, db, 'concurrent');
+  });
+
+  it('sweeps expired rows in databaseStore', async (t) => {
+    await using db = await Database.open(':memory:');
+    await assertSweepsExpiredRows(t, db, 'sweep');
+  });
+
   it('retries a whole commit after a PostgreSQL deadlock or serialization failure', async (t) => {
     for (const failCode of ['40P01', '40001']) {
       const { db, sql } = await postgresDialectConnection({ failCommits: 2, failCode });
@@ -606,6 +673,9 @@ describe('database-backed stores', () => {
           'a conflicting commit rollback kept the concurrent caller insert',
         );
         await left.namespace('child').delete('nested');
+        await assertConcurrentCommitsInCallerTransaction(t, db, `${namespace}-concurrent`);
+        await assertSweepsExpiredRows(t, db, `${namespace}-sweep`);
+        await db.exec(`DELETE FROM fino_store_entries WHERE namespace LIKE '${namespace}-%'`);
       } finally {
         for (const entry of await left.list()) await left.delete(entry.key);
         await left.close();
