@@ -1471,6 +1471,9 @@
       "internal:tensor/blas": [
         "./js/internal/tensor/blas.ts"
       ],
+      "internal:tensor/checkpoint": [
+        "./js/internal/tensor/checkpoint.ts"
+      ],
       "internal:tensor/codec": [
         "./js/internal/tensor/codec.ts"
       ],
