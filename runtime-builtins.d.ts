@@ -1124,6 +1124,14 @@ declare module 'internal:realm-native' {
    * Return the process child socket fd.
    */
   export function getProcessSocketFd(context: unknown): number;
+  /**
+   * Report how `spec` resolves for an anonymous user importer under this
+   * Realm's rules merged with `childRules` (validated like child overrides).
+   */
+  export function resolveImportDirective(
+    spec: string,
+    childRules: readonly object[],
+  ): { type: string; target?: string };
 }
 
 /**

@@ -1375,6 +1375,9 @@
       "internal:process/spawn": [
         "./js/internal/process/spawn.ts"
       ],
+      "internal:realm/entry-authority": [
+        "./js/internal/realm/entry-authority.ts"
+      ],
       "internal:realm/envelope": [
         "./js/internal/realm/envelope.ts"
       ],

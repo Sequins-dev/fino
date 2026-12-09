@@ -242,3 +242,108 @@ describe('Import authority — grandchild Realms', () => {
     });
   }
 });
+
+/** Describe how a synchronous or asynchronous entry handoff settled. */
+async function settle(start: () => unknown): Promise<string> {
+  try {
+    const value = await start();
+    return `ESCAPED ${JSON.stringify(value ?? null)}`;
+  } catch (error) {
+    return String(error);
+  }
+}
+
+describe('Entry authority — builtins import caller-named entries as the caller', () => {
+  for (const entry of ['internal:io/platform', 'internal:guest/io/file', 'internal:sim/guest']) {
+    it(`new Realm refuses a user-supplied ${entry} entry`, async (t) => {
+      const result = await settle(() => {
+        const realm = new Realm({ entry });
+        realm[Symbol.dispose]();
+      });
+      t.ok(!result.startsWith('ESCAPED'), `realm was refused: ${result}`);
+      t.ok(result.includes('private builtin'), `the refusal names the reason: ${result}`);
+    });
+  }
+
+  it('new Realm refuses an entry that remaps to a private builtin', async (t) => {
+    const result = await settle(() => {
+      const realm = new Realm({
+        entry: 'x:entry',
+        overrides: [
+          { pattern: 'x:entry', directive: { type: 'remap', target: 'internal:guest/io/file' } },
+        ],
+      });
+      realm[Symbol.dispose]();
+    });
+    t.ok(result.includes('private builtin'), `remapped entry was refused: ${result}`);
+  });
+
+  it('Realm.fromSource refuses a private builtin specifier', async (t) => {
+    const result = await settle(() => {
+      const realm = Realm.fromSource('export default () => 1;', { specifier: 'internal:evil' });
+      realm[Symbol.dispose]();
+    });
+    t.ok(result.includes('private builtin'), `source entry was refused: ${result}`);
+  });
+
+  for (const entry of [
+    'fino:ffi',
+    new URL('./fixtures/enforcement-target.ts', import.meta.url).pathname,
+  ]) {
+    it(`a deny-all caller cannot start a child from ${entry.startsWith('/') ? 'a file' : entry} it may not import`, async (t) => {
+      const result = await outcome(
+        `import { Realm } from 'fino:realm';
+         export default async () => {
+           try {
+             const realm = new Realm({ entry: ${JSON.stringify(entry)} });
+             realm[Symbol.dispose]();
+             return 'ESCAPED';
+           } catch (error) {
+             return String(error);
+           }
+         };`,
+        [{ pattern: 'fino:realm', directive: 'inherit' }],
+      );
+      t.ok(result.startsWith('ESCAPED "'), `child ran: ${result}`);
+      const inner = JSON.parse(result.slice('ESCAPED '.length)) as string;
+      t.ok(inner.includes('blocked for the caller'), `entry was refused: ${inner}`);
+    });
+  }
+
+  it('a deny-all caller may still start a child from source it authors', async (t) => {
+    const result = await outcome(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         using realm = Realm.fromSource('export default () => 7;', { overrides: [] });
+         return await realm.call();
+       };`,
+      [{ pattern: 'fino:realm', directive: 'inherit' }],
+    );
+    t.equal(result, 'ESCAPED 7', 'caller-authored entries keep working');
+  });
+
+  it('a public builtin entry the caller may import is accepted', async (t) => {
+    const result = await settle(() => {
+      const realm = new Realm({ entry: 'fino:bytes' });
+      realm[Symbol.dispose]();
+      return 'started';
+    });
+    t.equal(result, 'ESCAPED "started"', 'fino:* entries the caller can import are allowed');
+  });
+
+  for (const entry of ['internal:io/platform', 'internal:guest/io/file']) {
+    it(`simulate refuses a user-supplied ${entry} entry`, async (t) => {
+      const { simulate } = await import('fino:sim');
+      const result = await settle(() => simulate({ entry }));
+      t.ok(!result.startsWith('ESCAPED'), `simulation was refused: ${result}`);
+      t.ok(result.includes('private builtin'), `the refusal names the reason: ${result}`);
+    });
+  }
+
+  it('loadMigrations never imports a caller-named builtin specifier', async (t) => {
+    const { loadMigrations } = await import('fino:database/migrate');
+    const result = await settle(() => loadMigrations('internal:io/platform'));
+    t.ok(!result.startsWith('ESCAPED'), `migration load failed: ${result}`);
+    t.ok(!result.includes('must export up'), `the builtin module was never evaluated: ${result}`);
+  });
+});

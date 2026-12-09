@@ -42,6 +42,7 @@ import { Task } from '../task.ts';
 import { DiskFileSystem } from 'fino:file';
 import { Realm } from 'fino:realm';
 import { allowInternalForTests } from 'internal:loader-hooks';
+import { builtinEntry } from 'internal:realm/entry-authority';
 import { startCoverage } from 'internal:coverage';
 import { formatDurationMs } from 'internal:duration';
 import { ConcurrentTaskChannel } from 'internal:concurrent-task-channel';
@@ -165,9 +166,7 @@ async function prepareParallelFile(
   options: Parameters<typeof runTestFile>[1],
   signal: AbortSignal,
 ): Promise<PreparedParallelTest> {
-  const realm = new Realm<typeof runTestFile>({
-    entry: 'internal:test-worker',
-  });
+  const realm = new Realm<typeof runTestFile>(builtinEntry({ entry: 'internal:test-worker' }));
   const completion = realm.run();
   const abort = () => realm.terminate({ force: true });
   signal.addEventListener('abort', abort, { once: true });

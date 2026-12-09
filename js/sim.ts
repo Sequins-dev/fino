@@ -42,6 +42,7 @@ import { createSeededRandom } from 'internal:runtime/random';
 import { bindRpcFaults } from 'internal:sim/faults';
 import { SIMULATED_IO_FAMILIES } from 'internal:sim/io';
 import { CassetteReplay, SimJournal as InternalSimJournal } from 'internal:sim/journal';
+import { assertEntryAuthority, builtinEntry } from 'internal:realm/entry-authority';
 import type { Cassette, CassetteFrame, SimCall, SimCallKind } from 'internal:sim/journal';
 
 export type { Cassette, CassetteFrame, SimCall, SimCallKind };
@@ -276,7 +277,13 @@ async function readFileStat(
 
 /** Options for one deterministic simulation run. */
 export interface SimulateOptions {
-  /** Entry module whose default export the harness calls. */
+  /**
+   * Entry module whose default export the harness calls.
+   *
+   * Checked with the caller's authority like `RealmOptions.entry`: private
+   * `internal:*` modules and modules the caller's import rules block are
+   * refused before the simulation starts.
+   */
   entry: string;
   /** Arguments passed to the entry module's default export. */
   args?: unknown[];
@@ -391,21 +398,29 @@ export async function simulate<Result = unknown>(
   const seed = options.seed ?? 0;
   const startTime = options.startTime ?? DEFAULT_START_TIME;
   const entry = resolveEntry(options.entry);
-  using realm = new Realm<(entry: string, args: unknown[]) => Result>({
-    entry: 'internal:sim/guest',
-    deterministic: {
-      seed,
-      startTime,
-      ...(options.faults?.latency === undefined ? {} : { responseLatency: options.faults.latency }),
-    },
-    overrides: ImportMap.deny([
-      { pattern: 'internal:runtime/loop', directive: 'inherit' },
-      { pattern: entry, directive: 'inherit' },
-      ...simulatedIoRules(),
-      ...worldRules(options.world ?? {}),
-      ...(options.overrides ?? []),
-    ]),
-  });
+  const world = worldRules(options.world ?? {});
+  // The guest imports the entry with builtin authority, so the caller's own
+  // authority must admit it; only the guest itself is a builtin entry.
+  assertEntryAuthority('fino:sim', entry, [...world, ...(options.overrides ?? [])], cwd());
+  using realm = new Realm<(entry: string, args: unknown[]) => Result>(
+    builtinEntry({
+      entry: 'internal:sim/guest',
+      deterministic: {
+        seed,
+        startTime,
+        ...(options.faults?.latency === undefined
+          ? {}
+          : { responseLatency: options.faults.latency }),
+      },
+      overrides: ImportMap.deny([
+        { pattern: 'internal:runtime/loop', directive: 'inherit' },
+        { pattern: entry, directive: 'inherit' },
+        ...simulatedIoRules(),
+        ...world,
+        ...(options.overrides ?? []),
+      ]),
+    }),
+  );
   const journal = new InternalSimJournal();
   const recording = options.cassette?.mode === 'record';
   const stopObservation = recording ? journal.record(realm.port) : journal.observe(realm.port);

@@ -90,6 +90,8 @@ new Realm({
 
 This is enforced by the Rust-side loader before the child realm is created. There is no way for a JS-level rule to bypass it. A remap may target an `internal:guest/*` builtin, which exists to be substituted into a less privileged Realm; user code still cannot import that target.
 
+A Realm's entry is checked with the caller's authority, because the child's bootstrap imports it as a builtin: `internal:*` entries, entries that remap to one, and entries the caller's own rules block are refused. `fino:sim` checks its `entry` the same way.
+
 Import authority belongs to each compiled module, not to its specifier. Only builtins embedded in the runtime may import other builtins past a Block rule; modules synthesized from a `source` rule, a Facade body, or a `SyntheticModule` are evaluated with the import rules of the Realm whose map defined them.
 
 ## Import inheritance

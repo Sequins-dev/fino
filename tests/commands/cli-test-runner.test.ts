@@ -2,6 +2,7 @@
 import { describe, it } from 'fino:test/test';
 import { Realm } from 'fino:realm';
 import * as loop from 'internal:runtime/loop';
+import { builtinEntry } from 'internal:realm/entry-authority';
 import type runTestFile from '../../js/internal/test-worker.ts';
 import type {
   TestFileCompletion,
@@ -606,7 +607,9 @@ describe('CLI commands: test', () => {
         ].join('\n'),
       },
       async (dir) => {
-        const realm = new Realm<typeof runTestFile>({ entry: 'internal:test-worker' });
+        const realm = new Realm<typeof runTestFile>(
+          builtinEntry({ entry: 'internal:test-worker' }),
+        );
         let sawResult = false;
         let callSettled = false;
         let runSettled = false;
@@ -678,7 +681,9 @@ describe('CLI commands: test', () => {
           await realm.terminate({ force: true });
         }
 
-        const unackedRealm = new Realm<typeof runTestFile>({ entry: 'internal:test-worker' });
+        const unackedRealm = new Realm<typeof runTestFile>(
+          builtinEntry({ entry: 'internal:test-worker' }),
+        );
         const onUnackedMessage = (event: Event) => {
           const message = (event as MessageEvent).data as TestFileRegistration | undefined;
           if (message?.kind !== 'fino:test:registered') return;

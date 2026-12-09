@@ -53,6 +53,7 @@ import {
 import { Fragment } from 'internal:database/fragment';
 import { hasMultipleStatements } from 'internal:database/lexer';
 import { DiskFileSystem } from 'fino:file';
+import { cwd } from 'fino:process';
 import type { FileSystem } from 'internal:file/provider';
 import { digest } from 'internal:openssl';
 import { compileSqlModule, parseSqlModule, MigrationParseError } from 'fino:database/sql';
@@ -689,6 +690,11 @@ function basename(path: string): string {
   return path.slice(path.lastIndexOf('/') + 1);
 }
 
+/** File URL for a migration path; relative paths are anchored at the working directory. */
+function migrationUrl(path: string): string {
+  return `file://${path.startsWith('/') ? path : `${cwd()}/${path}`}`;
+}
+
 function idFromPath(path: string): string {
   return basename(path).replace(/\.sql(?:\.ts)?$|\.ts$/i, '');
 }
@@ -749,10 +755,10 @@ export async function loadMigrations(
         migrationFromSql(idFromPath(path), textDecoder.decode(await fs.readFile(path)), path),
       );
     } else {
-      const mod = (await import(path.startsWith('/') ? `file://${path}` : path)) as Record<
-        string,
-        unknown
-      >;
+      // A migration is always a file. Never hand a caller-named specifier to
+      // import(): this builtin's authority would load modules the caller's
+      // own import rules deny.
+      const mod = (await import(migrationUrl(path))) as Record<string, unknown>;
       const id = typeof mod.id === 'string' ? mod.id : idFromPath(path);
       if (typeof mod.up !== 'function' && typeof mod.up !== 'string' && !Array.isArray(mod.up))
         throw new MigrationError(`Migration module ${path} must export up`);

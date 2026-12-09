@@ -52,6 +52,11 @@ import {
   killProcessContext,
 } from 'internal:realm-native';
 import { getRealmBootstrapData } from 'internal:realm-bridge';
+import {
+  assertEntryAuthority,
+  isBuiltinEntry,
+  normaliseRules,
+} from 'internal:realm/entry-authority';
 import type { DeterministicEffectsConfig } from 'internal:runtime/deterministic-effects';
 import { os } from 'internal:process';
 import { MessagePort, type MessageEvent } from '../globals/messaging.ts';
@@ -61,10 +66,11 @@ import {
   RealmPort,
   type RealmLink,
 } from 'internal:realm/transport-port';
-import type {
-  ProcessSandboxNetworkRule,
-  ProcessSandboxOptions,
-  ProcessSandboxResources,
+import {
+  cwd,
+  type ProcessSandboxNetworkRule,
+  type ProcessSandboxOptions,
+  type ProcessSandboxResources,
 } from '../process.ts';
 import { readable, removeRead } from 'internal:runtime/loop';
 import {
@@ -244,33 +250,6 @@ export interface ImportRule {
    * ```
    */
   directive: ImportDirectiveSer | Facade;
-}
-/** Normalise a user-facing directive value to the Rust wire format. */
-function normaliseDirective(d: ImportDirectiveSer | Facade): {
-  type: string;
-  [k: string]: unknown;
-} {
-  if (d === 'inherit') return { type: 'inherit' };
-  if (d === 'block') return { type: 'block' };
-  if (d instanceof Facade)
-    return d.toDirective() as {
-      type: string;
-      [k: string]: unknown;
-    };
-  if (typeof d === 'object' && 'type' in d)
-    return d as {
-      type: string;
-      [k: string]: unknown;
-    };
-  return { type: 'inherit' };
-}
-/** Normalize a rule array to the plain values accepted by native bridges. */
-function normaliseRules(rules: ImportRule[]): Record<string, unknown>[] {
-  return rules.map((r) => ({
-    ...(r.from !== undefined ? { from: r.from } : {}),
-    pattern: r.pattern,
-    directive: normaliseDirective(r.directive),
-  }));
 }
 /** Serialise a rule array to the JSON string used by process realm bridges. */
 function serialiseRules(rules: ImportRule[]): string {
@@ -1588,6 +1567,11 @@ export interface RealmOptions {
    * The path is resolved by the runtime loader using the realm root and import
    * rules. The module may default-export a function for `Realm.call()`.
    *
+   * The entry is checked with the caller's authority before the Realm starts:
+   * `internal:*` entries, entries that remap to one, and entries the caller's
+   * own import rules block are refused. A `fino:*` module, a file, or a module
+   * defined by one of this Realm's `source` or Facade rules is accepted.
+   *
    * ```ts no_run
    * import type { RealmOptions } from 'fino:realm';
    *
@@ -2482,6 +2466,11 @@ export class Realm<F extends RealmFn = RealmFn> {
     }
     const rules =
       opts.overrides instanceof ImportMap ? opts.overrides.toRules() : [...(opts.overrides ?? [])];
+    // The child bootstrap imports its entry with builtin authority, so the
+    // caller's own authority must admit the entry before it is handed over.
+    if (opts.entry !== undefined && !isBuiltinEntry(opts)) {
+      assertEntryAuthority('fino:realm', String(opts.entry), rules, opts.root || cwd());
+    }
     if (repl) {
       rules.push({
         pattern: 'internal:repl-handler',

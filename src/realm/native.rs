@@ -30,6 +30,8 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "getProcessSocketFd",
         "getProcessCompletionFd",
         "killProcessContext",
+        // Import policy
+        "resolveImportDirective",
     ]
     .iter()
     .map(|n| v8::String::new(scope, n).unwrap())
@@ -84,8 +86,66 @@ fn eval_steps<'a>(
         get_process_completion_fd
     );
     crate::set_fn!(scope, module, "killProcessContext", kill_process_context);
+    crate::set_fn!(
+        scope,
+        module,
+        "resolveImportDirective",
+        resolve_import_directive
+    );
 
     Some(v8::undefined(scope).into())
+}
+
+// ---------------------------------------------------------------------------
+// Import policy query
+// ---------------------------------------------------------------------------
+
+/// `resolveImportDirective(spec, childRules)` reports how `spec` resolves for
+/// an anonymous user importer under this Realm's rules merged with
+/// `childRules` (validated exactly as a child Realm's overrides are).
+///
+/// Returns `{ type, target? }`, where `type` is `none`, `inherit`, `block`,
+/// `remap`, `source`, `facade`, or `installed`. Callers decide policy.
+fn resolve_import_directive(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    use crate::state::ImportDirective;
+
+    let spec = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let rules = match parse_and_merge_rules(scope, args.get(1)) {
+        Ok(rules) => rules,
+        Err(message) => {
+            let msg = v8::String::new(scope, &message).unwrap();
+            let exception = v8::Exception::error(scope, msg);
+            scope.throw_exception(exception);
+            return;
+        }
+    };
+    let (kind, target) = match resolve_directive(&rules, None, &spec) {
+        None => ("none", None),
+        Some(ImportDirective::Inherit) => ("inherit", None),
+        Some(ImportDirective::Block) => ("block", None),
+        Some(ImportDirective::Remap { target }) => ("remap", Some(target.clone())),
+        Some(ImportDirective::Source { .. }) => ("source", None),
+        Some(ImportDirective::Facade(..)) => ("facade", None),
+        Some(ImportDirective::Installed { .. }) => ("installed", None),
+    };
+    let result = v8::Object::new(scope);
+    let type_key = v8::String::new(scope, "type").unwrap();
+    let type_value = v8::String::new(scope, kind).unwrap();
+    result.set(scope, type_key.into(), type_value.into());
+    if let Some(target) = target {
+        let target_key = v8::String::new(scope, "target").unwrap();
+        let target_value = v8::String::new(scope, &target).unwrap();
+        result.set(scope, target_key.into(), target_value.into());
+    }
+    rv.set(result.into());
 }
 
 // ---------------------------------------------------------------------------

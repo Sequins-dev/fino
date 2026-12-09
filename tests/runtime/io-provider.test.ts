@@ -176,16 +176,11 @@ describe('internal:io families', () => {
         return [first, second];
       }
     `;
-    using realm = new Realm({
-      entry: 'internal:clock-probe',
+    using realm = Realm.fromSource(entry, {
       overrides: ImportMap.inherit([
         {
           pattern: 'internal:io/clock',
           directive: { type: 'source', code: clock, source_map: '' },
-        },
-        {
-          pattern: 'internal:clock-probe',
-          directive: { type: 'source', code: entry, source_map: '' },
         },
       ]),
     });
