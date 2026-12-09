@@ -106,6 +106,7 @@
 import { collectBytes, decodeBase64, encodeBase64 } from 'fino:bytes';
 import { lookup } from 'fino:net/dns';
 import { Socket } from 'fino:net/socket';
+import { dial } from 'internal:net/connect';
 import { TlsSocket } from 'fino:net/tls';
 import { QuicEndpoint } from 'fino:net/quic';
 import { Request, Response, Headers, buildWireResponse } from 'internal:net/http/wire';
@@ -116,7 +117,6 @@ import {
   connectionSecurityKey,
 } from '../internal/net/http/pool.ts';
 import { h2Available } from '../internal/net/http/h2/bindings.ts';
-import type { Address } from 'fino:net/socket';
 import type { QuicAddress, QuicConnection } from 'fino:net/quic';
 import { H3ClientSession } from '../internal/net/http/h3/client.ts';
 import { h3Available } from '../internal/net/http/h3/bindings.ts';
@@ -135,7 +135,7 @@ import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
 import { ReadableStream, isReadableStreamDisturbed } from './webstreams.ts';
-import { timeoutError, withAbort, withDeadline } from 'internal:abort';
+import { withAbort } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
 // ---------------------------------------------------------------------------
 // Constants
@@ -930,39 +930,6 @@ function _raceAbort<T>(
   return signal ? withAbort(() => promise, signal) : promise;
 }
 /**
- * Race a connection step against the signal and the connect deadline.
- *
- * Expiry rejects with a `TimeoutError` whose message is `HTTP connection
- * timeout`; a value that arrives after either deadline or abort goes to
- * `onLate` so a late socket is closed rather than leaked. A deadline that has
- * already passed rejects at once, so a step that is already settled (a literal
- * address, a cached lookup) cannot win a zero-delay timer race.
- *
- * @internal Exported for regression tests.
- */
-export function _raceConnectDeadline<T>(
-  signal: MinimalAbortSignal | null | undefined,
-  promise: Promise<T>,
-  deadline: number | null,
-  onLate?: (value: T) => void,
-): Promise<T> {
-  if (deadline === null) return _raceAbort(signal, promise);
-  const remaining = deadline - performance.now();
-  if (remaining <= 0) {
-    promise.then(
-      (value) => onLate?.(value),
-      () => {},
-    );
-    return Promise.reject(timeoutError('HTTP connection timeout'));
-  }
-  return withDeadline(() => promise, {
-    signal,
-    timeoutMs: remaining,
-    timeoutReason: timeoutError('HTTP connection timeout'),
-    onLate,
-  });
-}
-/**
  * Wrap a body async iterable with socket cleanup on completion or error.
  * Also checks the AbortSignal on each `.next()` call, so long-running
  * streaming bodies respect cancellation.
@@ -1176,204 +1143,37 @@ async function _singleFetch(
       }
     }
   }
-  const connectDeadline =
-    connectTimeout === undefined ? null : performance.now() + Math.max(0, connectTimeout);
-  // ---- DNS lookup ----------------------------------------------------------
-  const lookupId = `dns-${runtime.requestId || 'fetch'}-${runtime.hop || 0}`;
-  topic(otelRuntimeTopic('dns', 'lookup', 'start')).publish(
-    otelRuntimeEvent('dns', 'lookup', 'start', {
-      lookupId,
-      requestId: runtime.requestId,
-      hop: runtime.hop,
-      hostname,
-      timeUnixNano: Date.now() * 1e6,
-    }),
-  );
-  let lookupResult;
-  try {
-    lookupResult = await _raceConnectDeadline(
-      signal,
-      lookup(_urlHostname(parsed)),
-      connectDeadline,
-    );
-  } catch (error) {
-    topic(otelRuntimeTopic('dns', 'lookup', 'error')).publish(
-      otelRuntimeEvent('dns', 'lookup', 'error', {
-        lookupId,
-        requestId: runtime.requestId,
-        hop: runtime.hop,
-        hostname,
-        error,
-        timeUnixNano: Date.now() * 1e6,
-      }),
-    );
-    throw error;
-  }
-  const { address, family } = lookupResult;
-  topic(otelRuntimeTopic('dns', 'lookup', 'end')).publish(
-    otelRuntimeEvent('dns', 'lookup', 'end', {
-      lookupId,
-      requestId: runtime.requestId,
-      hop: runtime.hop,
-      hostname,
-      address,
-      family,
-      timeUnixNano: Date.now() * 1e6,
-    }),
-  );
-  const addr: Address =
-    family === 6
+  // ---- DNS, Happy Eyeballs TCP, and TLS ----------------------------------
+  const tlsHostname = _urlHostname(parsed);
+  const sock: Socket | TlsSocket = await dial({
+    hostname: tlsHostname,
+    port,
+    tls: isHttps
       ? {
-          family: 'ipv6',
-          ip: address,
-          port,
+          hostname: tlsHostname,
+          alpn:
+            protocol === 'h2'
+              ? ['h2']
+              : protocol === 'http/1.1'
+                ? ['http/1.1']
+                : h2Available
+                  ? ['h2', 'http/1.1']
+                  : undefined,
+          ca: tls?.ca,
+          rejectUnauthorized: tls?.rejectUnauthorized,
+          cert: tls?.cert,
+          key: tls?.key,
         }
-      : {
-          family: 'ipv4',
-          ip: address,
-          port,
-        };
-  // ---- TCP / TLS connect ---------------------------------------------------
-  let sock: Socket | TlsSocket;
-  const connectId = `socket-${runtime.requestId || 'fetch'}-${runtime.hop || 0}`;
-  topic(otelRuntimeTopic('socket', 'connect', 'start')).publish(
-    otelRuntimeEvent('socket', 'connect', 'start', {
-      connectId,
+      : null,
+    signal,
+    ...(connectTimeout === undefined ? {} : { timeoutMs: Math.max(0, connectTimeout) }),
+    timeoutMessage: 'HTTP connection timeout',
+    trace: {
+      id: `${runtime.requestId || 'fetch'}-${runtime.hop || 0}`,
       requestId: runtime.requestId,
       hop: runtime.hop,
-      host: address,
-      port,
-      transport: 'tcp',
-      timeUnixNano: Date.now() * 1e6,
-    }),
-  );
-  if (isHttps) {
-    const handshakeId = `tls-${runtime.requestId || 'fetch'}-${runtime.hop || 0}`;
-    topic(otelRuntimeTopic('tls', 'handshake', 'start')).publish(
-      otelRuntimeEvent('tls', 'handshake', 'start', {
-        handshakeId,
-        requestId: runtime.requestId,
-        hop: runtime.hop,
-        hostname,
-        port,
-        timeUnixNano: Date.now() * 1e6,
-      }),
-    );
-    try {
-      const alpn =
-        protocol === 'h2'
-          ? ['h2']
-          : protocol === 'http/1.1'
-            ? ['http/1.1']
-            : h2Available
-              ? ['h2', 'http/1.1']
-              : undefined;
-      const tlsConnectP = TlsSocket.connect(addr, {
-        hostname,
-        alpn,
-        ca: tls?.ca,
-        rejectUnauthorized: tls?.rejectUnauthorized,
-        cert: tls?.cert,
-        key: tls?.key,
-      });
-      // If abort fires before the connect resolves, the socket still resolves
-      // later — close it immediately to prevent a fd leak.
-      tlsConnectP.then(
-        (s) => {
-          if (signal?.aborted) s.close();
-        },
-        () => {},
-      );
-      sock = await _raceConnectDeadline(signal, tlsConnectP, connectDeadline, (lateSocket) =>
-        lateSocket.close(),
-      );
-      topic(otelRuntimeTopic('socket', 'connect', 'end')).publish(
-        otelRuntimeEvent('socket', 'connect', 'end', {
-          connectId,
-          requestId: runtime.requestId,
-          hop: runtime.hop,
-          host: address,
-          port,
-          transport: 'tcp',
-          timeUnixNano: Date.now() * 1e6,
-        }),
-      );
-      topic(otelRuntimeTopic('tls', 'handshake', 'end')).publish(
-        otelRuntimeEvent('tls', 'handshake', 'end', {
-          handshakeId,
-          requestId: runtime.requestId,
-          hop: runtime.hop,
-          hostname,
-          port,
-          protocol: 'tls',
-          timeUnixNano: Date.now() * 1e6,
-        }),
-      );
-    } catch (error) {
-      topic(otelRuntimeTopic('socket', 'connect', 'error')).publish(
-        otelRuntimeEvent('socket', 'connect', 'error', {
-          connectId,
-          requestId: runtime.requestId,
-          hop: runtime.hop,
-          host: address,
-          port,
-          transport: 'tcp',
-          error,
-          timeUnixNano: Date.now() * 1e6,
-        }),
-      );
-      topic(otelRuntimeTopic('tls', 'handshake', 'error')).publish(
-        otelRuntimeEvent('tls', 'handshake', 'error', {
-          handshakeId,
-          requestId: runtime.requestId,
-          hop: runtime.hop,
-          hostname,
-          port,
-          error,
-          timeUnixNano: Date.now() * 1e6,
-        }),
-      );
-      throw error;
-    }
-  } else {
-    try {
-      const tcpConnectP = Socket.connect(addr);
-      tcpConnectP.then(
-        (s) => {
-          if (signal?.aborted) s.close();
-        },
-        () => {},
-      );
-      sock = await _raceConnectDeadline(signal, tcpConnectP, connectDeadline, (lateSocket) =>
-        lateSocket.close(),
-      );
-      topic(otelRuntimeTopic('socket', 'connect', 'end')).publish(
-        otelRuntimeEvent('socket', 'connect', 'end', {
-          connectId,
-          requestId: runtime.requestId,
-          hop: runtime.hop,
-          host: address,
-          port,
-          transport: 'tcp',
-          timeUnixNano: Date.now() * 1e6,
-        }),
-      );
-    } catch (error) {
-      topic(otelRuntimeTopic('socket', 'connect', 'error')).publish(
-        otelRuntimeEvent('socket', 'connect', 'error', {
-          connectId,
-          requestId: runtime.requestId,
-          hop: runtime.hop,
-          host: address,
-          port,
-          transport: 'tcp',
-          error,
-          timeUnixNano: Date.now() * 1e6,
-        }),
-      );
-      throw error;
-    }
-  }
+    },
+  });
   try {
     const [reader, writer] = sock.split();
     // ---- H2 via negotiated ALPN ----------------------------------------------
