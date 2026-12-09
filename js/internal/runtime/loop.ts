@@ -753,6 +753,107 @@ export function writable(fd: number, forToken?: number): Promise<void> {
   });
 }
 /**
+ * Race a one-shot readiness watch against `signal`.
+ *
+ * On abort the watch is withdrawn, so the stranded readiness promise can never
+ * wake on a descriptor number the kernel has since reused, and the returned
+ * promise rejects with `signal.reason`. The caller may then close `fd`.
+ *
+ * `cancel()` is for a caller that stops waiting for another reason (a timer
+ * won a race): it withdraws the watch and detaches the abort listener, so a
+ * later abort of a long-lived signal cannot withdraw a watch the descriptor's
+ * next wait registered. A cancelled watch stays unsettled.
+ */
+function readinessOrAbort<T>(
+  watch: () => Promise<T>,
+  withdraw: () => void,
+  signal: AbortSignal | undefined,
+): ReadinessWatch<T> {
+  if (signal?.aborted === true) {
+    return Object.assign(Promise.reject(signal.reason) as Promise<T>, { cancel() {} });
+  }
+  let pending = true;
+  const onAbort = () => {
+    if (!pending) return;
+    pending = false;
+    withdraw();
+    rejectWatch(signal!.reason);
+  };
+  let rejectWatch!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    rejectWatch = reject;
+    watch().then((value) => {
+      if (!pending) return;
+      pending = false;
+      signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    });
+  });
+  signal?.addEventListener('abort', onAbort, { once: true });
+  return Object.assign(promise, {
+    cancel() {
+      if (!pending) return;
+      pending = false;
+      signal?.removeEventListener('abort', onAbort);
+      withdraw();
+    },
+  });
+}
+/**
+ * A readiness wait from `readableOrAbort()` or `writableOrAbort()`.
+ *
+ * `cancel()` withdraws the watch and detaches it from the abort signal
+ * without settling the promise; it is a no-op once the wait has settled.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * const ready = loop.writableOrAbort(fd, signal);
+ * const timer = loop.timeout(100);
+ * await Promise.race([ready, timer]);
+ * ready.cancel();
+ * timer.cancel();
+ * ```
+ */
+export interface ReadinessWatch<T> extends Promise<T> {
+  /** Withdraw the watch and detach the abort listener if still pending. */
+  cancel(): void;
+}
+/**
+ * `readable(fd)` that settles on abort: the watch is withdrawn and the
+ * promise rejects with `signal.reason` instead of staying pending.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * await loop.readableOrAbort(fd, AbortSignal.timeout(5_000));
+ * ```
+ */
+export function readableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatch<number> {
+  return readinessOrAbort(
+    () => readable(fd),
+    () => removeRead(fd),
+    signal,
+  );
+}
+/**
+ * `writable(fd)` that settles on abort: the watch is withdrawn and the
+ * promise rejects with `signal.reason` instead of staying pending.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * await loop.writableOrAbort(fd, AbortSignal.timeout(5_000));
+ * ```
+ */
+export function writableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatch<void> {
+  return readinessOrAbort(
+    () => writable(fd),
+    () => removeWrite(fd),
+    signal,
+  );
+}
+/**
  * Resolve after at least `ms` milliseconds, returning a `CancelablePromise`.
  *
  * Each call allocates a fresh timer id, so timeouts are independent and may

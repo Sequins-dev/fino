@@ -285,6 +285,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:serial-executor", "internal/serial-executor"),
     source_builtin!("internal:reorder-buffer", "internal/reorder-buffer"),
     source_builtin!("internal:map-concurrent", "internal/map-concurrent"),
+    source_builtin!("internal:shared-flight", "internal/shared-flight"),
     source_builtin!("internal:openssl", "internal/openssl"),
     // sqlite
     source_builtin!(
@@ -614,6 +615,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:net/simulated-provider",
         "internal/net/simulated-provider"
     ),
+    source_builtin!("internal:net/address", "internal/net/address"),
     source_builtin!("internal:net/dns-provider", "internal/net/dns-provider"),
     source_builtin!("internal:net/dns-wire", "internal/net/dns-wire"),
     source_builtin!("internal:net/dnssec", "internal/net/dnssec"),
@@ -675,6 +677,12 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:net/http/h3/server", "internal/net/http/h3/server"),
     source_builtin!("internal:net/http/h3/client", "internal/net/http/h3/client"),
     source_builtin!("internal:net/http/h3", "net/http/h3"),
+    source_builtin!("internal:net/connect", "internal/net/connect"),
+    source_builtin!("internal:net/http/alt-svc", "internal/net/http/alt-svc"),
+    source_builtin!(
+        "internal:net/http/connection-pool",
+        "internal/net/http/connection-pool"
+    ),
     source_builtin!("internal:net/http/pool", "internal/net/http/pool"),
     source_builtin!(
         "internal:net/http/client-timeouts",
@@ -868,6 +876,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:storage", "storage"),
     source_builtin!("fino:email", "email"),
     source_builtin!("internal:security/encoding", "internal/security/encoding"),
+    source_builtin!("internal:mime/encoding", "internal/mime/encoding"),
     // Child-process sandbox: self-sandboxing launcher and its supporting modules.
     source_builtin!(
         "internal:security/sandbox/ffi",
@@ -946,6 +955,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:data/dataset", "data/dataset"),
     source_builtin!("fino:data/frame", "data/frame"),
     source_builtin!("fino:data/schema", "data/schema"),
+    source_builtin!("fino:data/sql", "data/sql"),
     source_builtin!("fino:data/parquet", "data/parquet/index"),
     source_builtin!("internal:data/parquet/types", "data/parquet/types"),
     source_builtin!("internal:data/parquet/metadata", "data/parquet/metadata"),
@@ -967,6 +977,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:data/parquet/writer", "data/parquet/writer"),
     // ml
     source_builtin!("fino:ml/metrics", "ml/metrics/index"),
+    source_builtin!("fino:ml/vector", "ml/vector"),
     source_builtin!("internal:ml/metrics/shared", "ml/metrics/shared"),
     source_builtin!("internal:ml/metrics/confusion", "ml/metrics/confusion"),
     source_builtin!(
@@ -984,6 +995,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:model/hub/download", "internal/model/hub/download"),
     source_builtin!("internal:text/stop", "internal/text/stop"),
     source_builtin!("internal:llm/sampling", "internal/llm/sampling"),
+    source_builtin!("internal:model/source", "internal/model/source"),
     source_builtin!("fino:text/tokenizer", "text/tokenizer"),
     source_builtin!(
         "internal:text/tokenizer/normalized",
@@ -1277,6 +1289,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:ai/acp/storage", "ai/acp/storage"),
     source_builtin!("internal:ai/acp/transport", "ai/acp/transport"),
     source_builtin!("internal:ai/shared", "ai/shared"),
+    source_builtin!("internal:ai/model/local-runtime", "ai/model/local-runtime"),
     source_builtin!("internal:ai/telemetry-topics", "ai/telemetry-topics"),
     source_builtin!("internal:ai/define-tool", "ai/define-tool"),
     source_builtin!("internal:ai/runtime", "ai/runtime-internal"),

@@ -5,11 +5,12 @@
  * commit, and a hub file is downloaded only when it is read, once. Reading
  * metadata fetches only the small JSON files; opening the checkpoint fetches
  * the index and then each shard. Every way the files can rule a model out
- * (remote code, pickled or adapter-only weights, unsupported pooling) throws
- * an `UnsupportedModelError` naming the piece, and malformed files throw a
- * `ModelFileError` naming the file.
+ * (remote code for a non-native architecture, pickled or adapter-only
+ * weights, unsupported pooling) throws an `UnsupportedModelError` naming the
+ * piece, and malformed files throw a `ModelFileError` naming the file.
  */
 import { describe, it } from 'fino:test/test';
+import { DiskFileSystem } from 'fino:file';
 import { MemoryFileSystem } from 'fino:file/memory';
 import { tensor } from 'fino:tensor';
 import { encodeSafetensors } from 'fino:tensor/io';
@@ -96,6 +97,19 @@ async function writeRepo(fs: MemoryFileSystem, dir: string, repo: Repo): Promise
 }
 
 /** A local model directory holding `repo`. */
+/** A JSON file under tests/llm/fixtures. */
+async function readFixtureJson(path: string): Promise<Record<string, unknown>> {
+  const file = await new DiskFileSystem().open(
+    new URL(`./fixtures/${path}`, import.meta.url).pathname,
+    'r',
+  );
+  try {
+    return JSON.parse(new TextDecoder().decode(await file.bytes())) as Record<string, unknown>;
+  } finally {
+    await file.close();
+  }
+}
+
 async function local(repo: Repo) {
   const fs = new MemoryFileSystem();
   await writeRepo(fs, '/model', repo);
@@ -458,6 +472,56 @@ describe('readHfMetadata', () => {
     );
     t.equal(error.missing.kind, 'remote-code');
     t.match(error.message, /tokenizer_config\.json sets auto_map/);
+  });
+
+  it('ignores auto_map for an architecture the caller says is native', async (t) => {
+    // Phi-3's repositories still carry the auto_map from before transformers
+    // shipped Phi3ForCausalLM; transformers ignores it without trust_remote_code.
+    const phi3 = await readFixtureJson('hf-configs/microsoft/Phi-3-mini-4k-instruct.json');
+    const repo = { ...(await fullRepo()), 'config.json': phi3 };
+    const seen: unknown[] = [];
+    const isNative = (config: Readonly<Record<string, unknown>>) => {
+      seen.push(config.model_type);
+      return config.model_type === 'phi3';
+    };
+    const metadata = await readHfMetadata(await local(repo), { isNative });
+    t.deepEqual(seen, ['phi3']);
+    t.deepEqual(metadata.config.auto_map, phi3.auto_map);
+    t.deepEqual(metadata.remoteCode, [
+      'config.json: AutoConfig=configuration_phi3.Phi3Config',
+      'config.json: AutoModelForCausalLM=modeling_phi3.Phi3ForCausalLM',
+    ]);
+    t.equal(metadata.bosTokenId, 1);
+
+    // Without a predicate, or when it says no, the same file is refused.
+    for (const options of [{}, { isNative: () => false }]) {
+      const error = await unsupported(async () => readHfMetadata(await local(repo), options));
+      t.deepEqual(error.missing, {
+        kind: 'remote-code',
+        name: 'AutoConfig=configuration_phi3.Phi3Config',
+      });
+      t.match(error.message, /config\.json sets auto_map .* not implemented natively/);
+    }
+
+    // A model without auto_map reports none.
+    const plain = await readHfMetadata(await local(await fullRepo()), { isNative });
+    t.deepEqual(plain.remoteCode, []);
+  });
+
+  it('ignores a tokenizer auto_map only when tokenizer.json describes the tokenizer', async (t) => {
+    const tokenizerConfig = { auto_map: { AutoTokenizer: ['tok.XTokenizer', null] } };
+    const repo: Repo = { ...(await fullRepo()), 'tokenizer_config.json': tokenizerConfig };
+    const isNative = () => true;
+    const metadata = await readHfMetadata(await local(repo), { isNative });
+    t.deepEqual(metadata.remoteCode, ['tokenizer_config.json: AutoTokenizer=tok.XTokenizer,']);
+    t.equal(metadata.tokenizerFile, 'tokenizer.json');
+
+    const { 'tokenizer.json': _, ...withoutTokenizer } = repo;
+    const error = await unsupported(async () =>
+      readHfMetadata(await local(withoutTokenizer), { isNative }),
+    );
+    t.equal(error.missing.kind, 'remote-code');
+    t.match(error.message, /tokenizer_config\.json sets auto_map .* no tokenizer\.json/);
   });
 
   it('decides where the weights are, refusing what is not loaded', async (t) => {

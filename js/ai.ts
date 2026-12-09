@@ -101,6 +101,7 @@ export type {
   ContentPart,
   DocumentPart,
   ChatModel,
+  Embedder,
   EmbeddingModel,
   GenerateRequest,
   GenerateResult,
@@ -216,7 +217,6 @@ export {
 export type {
   AgentMemoryOptions,
   ContextualMemoryUtility,
-  Embedder,
   MemoryCandidate,
   MemoryForgettingOptions,
   MemoryLabeler,

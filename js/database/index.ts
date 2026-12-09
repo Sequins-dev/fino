@@ -24,6 +24,11 @@
  * casts are left untouched), so the
  * same query string works against both engines.
  *
+ * Each connection is one session. `transaction()` and `exclusive()` hold
+ * the connection, so statements from other tasks wait instead of landing
+ * inside an open transaction, and a nested `transaction()` becomes a
+ * savepoint.
+ *
  * Connections implement `Symbol.asyncDispose`, so `await using` closes them
  * automatically at scope exit.
  *
@@ -41,6 +46,17 @@ import * as sqlite from 'fino:database/sqlite';
 import { PostgresDatabase } from 'fino:database/postgres';
 import { sqlRegions } from 'internal:database/lexer';
 import { Fragment, FragmentBuilder } from 'internal:database/fragment';
+import { ExclusiveSection } from 'internal:serial-executor';
+import { Context } from 'fino:context';
+
+/**
+ * Per connection, the section that orders the transaction scopes nested
+ * directly inside the current one. Each scope gets a fresh section for its
+ * children, so siblings queue while deeper nesting proceeds.
+ */
+const nestedScopes = new Context<ReadonlyMap<object, ExclusiveSection>>(
+  'database transaction scopes',
+);
 /**
  * Identifier for the concrete engine behind a connection.
  *
@@ -83,6 +99,25 @@ export type DbParams = DbValue | Record<string, DbValue>;
  * `bytea` columns arrive as `Uint8Array`.
  */
 export type DbRow = Record<string, DbValue>;
+/**
+ * One result column of a prepared statement, from
+ * `DatabaseStatement.columns()`.
+ *
+ * SQLite reports the declared type from `CREATE TABLE` (`null` for
+ * expressions). PostgreSQL reports the type OID from its `RowDescription`
+ * and leaves `declaredType` `null`. `fino:data/sql` maps either to Arrow
+ * types through `fino:data/schema`.
+ */
+export interface DbColumn {
+  /** Result column name. */
+  name: string;
+  /** Declared column type text, or `null` when the driver has none. */
+  declaredType: string | null;
+  /** PostgreSQL type OID; absent for SQLite. */
+  typeOid?: number;
+  /** PostgreSQL type modifier (`-1` when none); absent for SQLite. */
+  typeModifier?: number;
+}
 /**
  * Outcome of a statement executed with `DatabaseStatement.run()`.
  *
@@ -151,11 +186,29 @@ export interface DatabaseStatement {
    */
   iterate(...params: DbParams[]): AsyncGenerator<DbRow>;
   /**
+   * Execute the statement and resolve with every result row as an array of
+   * values in `columns()` order. Unlike `all()`, columns that share a name
+   * each keep their value.
+   */
+  values(...params: DbParams[]): Promise<DbValue[][]>;
+  /**
+   * Execute the statement and yield result rows one at a time as arrays of
+   * values in `columns()` order.
+   */
+  iterateValues(...params: DbParams[]): AsyncGenerator<DbValue[]>;
+  /**
    * Release the engine's underlying prepared statement. Call once the
    * statement will not be executed again; executing after finalization is
    * invalid.
    */
   finalize(): void;
+  /**
+   * Describe the result columns without executing the statement.
+   *
+   * SQLite reads them from the compiled statement; PostgreSQL costs one
+   * Parse/Describe round trip. Statements that return no rows report `[]`.
+   */
+  columns(): Promise<DbColumn[]>;
 }
 /**
  * Engine-agnostic connection contract returned by `Database.open()`.
@@ -208,8 +261,36 @@ export interface DatabaseConnection {
   /**
    * Run `fn` inside a transaction: BEGIN first, COMMIT when it resolves, and
    * ROLLBACK when it throws (the original error is rethrown).
+   *
+   * The transaction holds the connection's `exclusive()` section, so
+   * statements issued by other tasks on this connection wait until it ends
+   * instead of landing inside it. Called while a transaction is already open
+   * (from inside `fn`, or in an `exclusive()` section after a manual
+   * `BEGIN`), it runs `fn` in a savepoint that is released on success and
+   * rolled back on failure, leaving the outer transaction open. Nested calls
+   * started concurrently at the same level (for example under
+   * `Promise.all`) run one after another, so one savepoint's rollback never
+   * discards a sibling's work.
    */
   transaction<T>(fn: () => Promise<T>): Promise<T>;
+  /**
+   * Run `fn` with exclusive use of this connection.
+   *
+   * A connection is one session, so a multi-statement sequence such as
+   * `BEGIN … COMMIT` must not interleave with statements from other tasks.
+   * While `fn` runs, `exec()`, statement calls, `transaction()`, and
+   * `exclusive()` from other tasks on this connection wait; calls made from
+   * inside `fn` (and anything it awaits) run directly. Prefer
+   * `transaction()` for atomic writes; use this for sequences it cannot
+   * express, such as a transaction with an engine-specific `BEGIN`.
+   */
+  exclusive<T>(fn: () => Promise<T>): Promise<T>;
+  /**
+   * Whether an explicit transaction is currently open on this connection.
+   * Built-in connections always report it; custom implementations may leave
+   * it `undefined` when they cannot tell.
+   */
+  readonly inTransaction?: boolean;
   /** Close the connection and release the engine's resources. */
   close(): Promise<void>;
   /**
@@ -436,27 +517,58 @@ function postgresPlaceholderPlan(query: string): {
     },
   };
 }
+// Steps an engine iterator one row at a time through the connection's
+// section, so a long iteration never holds it between rows.
+async function* iterateIn(
+  section: ExclusiveSection,
+  rows: AsyncGenerator<DbRow>,
+): AsyncGenerator<DbRow> {
+  let done = false;
+  try {
+    while (true) {
+      const step = await section.run(() => rows.next());
+      if (step.done) {
+        done = true;
+        return;
+      }
+      yield step.value;
+    }
+  } finally {
+    if (!done) await section.run(() => rows.return(undefined));
+  }
+}
 class GenericStatement implements DatabaseStatement {
   readonly #driver: DatabaseDriver;
+  readonly #section: ExclusiveSection;
   readonly #inner: any;
-  constructor(driver: DatabaseDriver, inner: any) {
+  constructor(driver: DatabaseDriver, section: ExclusiveSection, inner: any) {
     this.#driver = driver;
+    this.#section = section;
     this.#inner = inner;
   }
   run(...params: DbParams[]): Promise<QueryResult> {
-    return this.#inner.run(...params) as Promise<QueryResult>;
+    return this.#section.run(() => this.#inner.run(...params) as Promise<QueryResult>);
   }
   get(...params: DbParams[]): Promise<DbRow | undefined> {
-    return this.#inner.get(...params) as Promise<DbRow | undefined>;
+    return this.#section.run(() => this.#inner.get(...params) as Promise<DbRow | undefined>);
   }
   all(...params: DbParams[]): Promise<DbRow[]> {
-    return this.#inner.all(...params) as Promise<DbRow[]>;
+    return this.#section.run(() => this.#inner.all(...params) as Promise<DbRow[]>);
   }
   iterate(...params: DbParams[]): AsyncGenerator<DbRow> {
-    return this.#inner.iterate(...params) as AsyncGenerator<DbRow>;
+    return iterateIn(this.#section, this.#inner.iterate(...params) as AsyncGenerator<DbRow>);
+  }
+  values(...params: DbParams[]): Promise<DbValue[][]> {
+    return this.#inner.values(...params) as Promise<DbValue[][]>;
+  }
+  iterateValues(...params: DbParams[]): AsyncGenerator<DbValue[]> {
+    return this.#inner.iterateValues(...params) as AsyncGenerator<DbValue[]>;
   }
   finalize(): void {
     this.#inner.finalize();
+  }
+  columns(): Promise<DbColumn[]> {
+    return this.#inner.columns() as Promise<DbColumn[]>;
   }
   get driver(): DatabaseDriver {
     return this.#driver;
@@ -465,13 +577,18 @@ class GenericStatement implements DatabaseStatement {
 class GenericDatabase implements DatabaseConnection {
   readonly driver: DatabaseDriver;
   readonly inner: any;
+  readonly #section = new ExclusiveSection();
+  // Orders transactions started by the section holder outside any scope.
+  readonly #outermost = new ExclusiveSection();
+  #savepoints = 0;
   constructor(driver: DatabaseDriver, inner: any) {
     this.driver = driver;
     this.inner = inner;
   }
   async exec(query: SqlInput): Promise<void> {
     const rendered = renderInput(query, this.driver);
-    if (rendered.values.length === 0) return this.inner.exec(rendered.text);
+    if (rendered.values.length === 0)
+      return this.#section.run(() => this.inner.exec(rendered.text));
     await this.prepare(query).run();
   }
   prepare(query: SqlInput): DatabaseStatement {
@@ -482,25 +599,65 @@ class GenericDatabase implements DatabaseConnection {
         : null;
     const stmt = this.inner.prepare(plan?.text ?? rendered.text);
     if (plan) {
-      return new GenericStatement(this.driver, {
+      return new GenericStatement(this.driver, this.#section, {
         run: (...params: DbParams[]) => stmt.run(...plan.bind(params)),
         get: (...params: DbParams[]) => stmt.get(...plan.bind(params)),
         all: (...params: DbParams[]) => stmt.all(...plan.bind(params)),
         iterate: (...params: DbParams[]) => stmt.iterate(...plan.bind(params)),
+        values: (...params: DbParams[]) => stmt.values(...plan.bind(params)),
+        iterateValues: (...params: DbParams[]) => stmt.iterateValues(...plan.bind(params)),
         finalize: () => stmt.finalize(),
+        columns: () => stmt.columns(),
       });
     }
-    if (rendered.values.length === 0) return new GenericStatement(this.driver, stmt);
-    return new GenericStatement(this.driver, {
+    if (rendered.values.length === 0) return new GenericStatement(this.driver, this.#section, stmt);
+    return new GenericStatement(this.driver, this.#section, {
       run: (...params: DbParams[]) => stmt.run(...rendered.values, ...params),
       get: (...params: DbParams[]) => stmt.get(...rendered.values, ...params),
       all: (...params: DbParams[]) => stmt.all(...rendered.values, ...params),
       iterate: (...params: DbParams[]) => stmt.iterate(...rendered.values, ...params),
+      values: (...params: DbParams[]) => stmt.values(...rendered.values, ...params),
+      iterateValues: (...params: DbParams[]) => stmt.iterateValues(...rendered.values, ...params),
       finalize: () => stmt.finalize(),
+      columns: () => stmt.columns(),
     });
   }
   transaction<T>(fn: () => Promise<T>): Promise<T> {
-    return this.inner.transaction(fn);
+    if (!this.#section.held) return this.#section.exclusive(() => this.#scope(fn));
+    // Inside the holder's flow, sibling scopes (for example several nested
+    // transactions under Promise.all) take turns: interleaved savepoints on
+    // one connection would roll back each other's work.
+    const siblings = nestedScopes.get()?.get(this) ?? this.#outermost;
+    return siblings.exclusive(() => this.#scope(fn));
+  }
+  #scope<T>(fn: () => Promise<T>): Promise<T> {
+    const children = new Map(nestedScopes.get());
+    children.set(this, new ExclusiveSection());
+    const body = () => nestedScopes.runWithValue(children, fn);
+    return this.inTransaction ? this.#savepoint(body) : this.inner.transaction(body);
+  }
+  async #savepoint<T>(fn: () => Promise<T>): Promise<T> {
+    const name = `fino_savepoint_${++this.#savepoints}`;
+    await this.inner.exec(`SAVEPOINT ${name}`);
+    try {
+      const result = await fn();
+      await this.inner.exec(`RELEASE SAVEPOINT ${name}`);
+      return result;
+    } catch (error) {
+      try {
+        await this.inner.exec(`ROLLBACK TO SAVEPOINT ${name}`);
+        await this.inner.exec(`RELEASE SAVEPOINT ${name}`);
+      } catch {}
+      throw error;
+    } finally {
+      this.#savepoints--;
+    }
+  }
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return this.#section.exclusive(fn);
+  }
+  get inTransaction(): boolean {
+    return this.inner.inTransaction;
   }
   close(): Promise<void> {
     return this.inner.close();

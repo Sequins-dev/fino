@@ -110,8 +110,7 @@ import { encodeUtf8 } from 'internal:encoding';
 import { digest } from '../../internal/openssl.ts';
 import { Headers, _headerTokenList, _parseHeaders, _parseResponseLine } from './index.ts';
 import { Socket } from '../socket.ts';
-import { TlsSocket } from '../tls.ts';
-import { lookup } from '../dns.ts';
+import { dial } from 'internal:net/connect';
 import * as loop from '../../internal/runtime/loop.ts';
 import { EventTarget, Event } from '../../globals/eventtarget.ts';
 import { MessageEvent } from '../../globals/messaging.ts';
@@ -120,7 +119,6 @@ import { Blob } from '../../globals/blob.ts';
 import { crypto } from '../../globals/crypto.ts';
 import { ZlibRawMessageInflater } from '../../internal/compress/zlib.ts';
 import type { BytesReader, BytesWriter } from '../../internal/stream.ts';
-import type { IPv4Address, IPv6Address } from '../socket.ts';
 import type { ConnectionTakeover } from 'internal:net/http/driver';
 // ---------------------------------------------------------------------------
 // Constants
@@ -1922,27 +1920,13 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     let writer: BytesWriter | null = null;
     let sock: Socket | null = null;
     try {
-      // DNS lookup
-      const { address, family } = await lookup(hostname, { signal: this.#connectAbort.signal });
-      if (this.#readyState === CLOSED) return;
-      const addr: IPv4Address | IPv6Address =
-        family === 6
-          ? {
-              family: 'ipv6',
-              ip: address,
-              port,
-            }
-          : {
-              family: 'ipv4',
-              ip: address,
-              port,
-            };
-      // TCP / TLS connect
-      if (isWss) {
-        sock = await TlsSocket.connect(addr, { hostname });
-      } else {
-        sock = await Socket.connect(addr);
-      }
+      // DNS, Happy Eyeballs TCP, and TLS
+      sock = (await dial({
+        hostname,
+        port,
+        tls: isWss ? {} : null,
+        signal: this.#connectAbort.signal,
+      })) as Socket;
       if (this.#readyState === CLOSED) {
         sock.close();
         return;

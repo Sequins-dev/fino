@@ -65,6 +65,10 @@ const _SYMBOLS = {
     parameters: ['pointer', 'i32'],
     result: 'pointer',
   },
+  sqlite3_column_decltype: {
+    parameters: ['pointer', 'i32'],
+    result: 'pointer',
+  },
   sqlite3_column_type: {
     parameters: ['pointer', 'i32'],
     result: 'i32',
