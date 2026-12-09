@@ -2,8 +2,9 @@
  * fino:email - transactional email messages, SMTP delivery, and DKIM signing.
  *
  * The surface is deliberately small and composable: `renderMessage()` turns an
- * `EmailMessage` into RFC 5322/MIME text, `SmtpClient` drives a complete SMTP
- * submission transaction over a caller-supplied connection, `dkimSign()`
+ * `EmailMessage` into RFC 5322/MIME text, `SmtpClient.connect()` opens an
+ * SMTP submission session (implicit TLS or STARTTLS, `AUTH PLAIN`) through
+ * the runtime's shared dialer, `dkimSign()`
  * produces a `DKIM-Signature` header, and `send()` dispatches a message to any
  * `EmailTransport`. Application code should depend on the `EmailTransport`
  * interface so the delivery mechanism — direct SMTP, a hosted provider's HTTP
@@ -44,6 +45,13 @@
  */
 import { encodeBase64 } from 'fino:bytes';
 import { hmac, digest } from './internal/openssl.ts';
+import { topic } from 'fino:context/topic';
+import type { Socket } from 'fino:net/socket';
+import type { TlsSocket } from 'fino:net/tls';
+import { abortScope, timeoutError, withAbort } from 'internal:abort';
+import { runtimeEvent, runtimeTopicName } from 'internal:diagnostics';
+import { encodeUtf8 } from 'internal:encoding';
+import { dial, upgradeTls, type DialTlsOptions } from 'internal:net/connect';
 import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
 
 /**
@@ -101,9 +109,10 @@ export interface EmailMessage {
 /**
  * Attachment rendered into a MIME message.
  *
- * Every attachment part is emitted with `Content-Transfer-Encoding: base64`.
- * `Uint8Array` content is base64-encoded during rendering; string content is
- * emitted verbatim, so a string must already be base64 text.
+ * Every attachment part is emitted with `Content-Transfer-Encoding: base64`
+ * in lines of at most 76 characters (RFC 2045 §6.8). `Uint8Array` content is
+ * base64-encoded during rendering; string content must already be base64
+ * text, and its whitespace is normalized to the same line length.
  */
 export interface EmailAttachment {
   /** Name presented in the part's `Content-Disposition`. Throws at render time if it contains CR or LF. */
@@ -238,10 +247,11 @@ export function renderMessage(message: EmailMessage): string {
     ];
     for (const attachment of message.attachments ?? []) {
       assertHeader(attachment.filename);
-      const content =
+      const content = wrapBase64(
         typeof attachment.content === 'string'
           ? attachment.content
-          : encodeBase64(attachment.content);
+          : encodeBase64(attachment.content),
+      );
       parts.push(
         `--${boundary}\r\nContent-Type: ${attachment.contentType ?? 'application/octet-stream'}\r\nContent-Disposition: attachment; filename="${attachment.filename}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${content}\r\n`,
       );
@@ -284,6 +294,14 @@ function b64(value: string): string {
   return encodeBase64(value);
 }
 
+/** RFC 2045 §6.8: base64 output lines are at most 76 characters. */
+function wrapBase64(encoded: string): string {
+  const compact = encoded.replace(/\s+/g, '');
+  const lines: string[] = [];
+  for (let i = 0; i < compact.length; i += 76) lines.push(compact.slice(i, i + 76));
+  return lines.join('\r\n');
+}
+
 function dotStuff(data: string): string {
   return data
     .replace(/\r?\n/g, '\r\n')
@@ -292,109 +310,454 @@ function dotStuff(data: string): string {
     .join('\r\n');
 }
 
+/** Envelope address from a mailbox, rejecting anything that could alter the command. */
+function envelopeAddress(mailbox: string): string {
+  const address = /<([^>]+)>/.exec(mailbox)?.[1] ?? mailbox;
+  if (/[\r\n<>\s]/.test(address)) throw new Error('Invalid SMTP envelope address');
+  return address;
+}
+
+let _smtpSeq = 0;
+
+function publishSmtp(phase: string, payload: Record<string, unknown>): void {
+  const t = topic(runtimeTopicName('smtp', 'send', phase));
+  if (t.hasSubscribers) {
+    t.publish(runtimeEvent('smtp', 'send', phase, { ...payload, timeUnixNano: Date.now() * 1e6 }));
+  }
+}
+
 /**
- * Minimal SMTP client that drives one complete submission transaction.
+ * Parsed SMTP reply (RFC 5321 §4.2): the three-digit code and the text of
+ * each reply line, without the code and separator.
+ */
+export interface SmtpReply {
+  /** Three-digit reply code. */
+  code: number;
+  /** Text of each line of a (possibly multi-line) reply. */
+  lines: string[];
+}
+
+/**
+ * Error raised when an SMTP server answers with an unexpected reply code.
  *
- * The client is connection-agnostic: server replies are consumed from the
- * `reader` queue (an array of reply lines, copied at construction, so every
- * reply the transaction will need must be supplied up front in protocol
- * order) and commands go out through `writer.write()`, which may return a
- * promise. This shape makes scripted sessions and tests straightforward —
- * the caller owns whatever produced the replies.
+ * ```ts no_run
+ * import { SmtpError } from 'fino:email';
  *
- * A single `send()` call performs the whole conversation: greeting, `EHLO`,
- * optional `AUTH PLAIN`, `MAIL FROM`, one `RCPT TO` per recipient, `DATA`
- * with the dot-stuffed rendered message, and `QUIT`.
+ * try {
+ *   await client.send(message);
+ * } catch (error) {
+ *   if (error instanceof SmtpError && error.code === 550) console.log('mailbox rejected');
+ * }
+ * ```
+ */
+export class SmtpError extends Error {
+  /** Reply code the server sent. */
+  readonly code: number;
+  /** Reply code the client expected. */
+  readonly expected: number;
+  /** Full reply from the server. */
+  readonly reply: SmtpReply;
+  /** Build an error for `reply` arriving where `expected` was required. */
+  constructor(expected: number, reply: SmtpReply) {
+    super(`SMTP expected ${expected}, got ${reply.code} ${reply.lines.join(' ')}`.trimEnd());
+    this.name = 'SmtpError';
+    this.code = reply.code;
+    this.expected = expected;
+    this.reply = reply;
+  }
+}
+
+/**
+ * Options for `SmtpClient.connect()`.
+ *
+ * ```ts no_run
+ * const options: SmtpConnectOptions = {
+ *   hostname: 'smtp.example.test',
+ *   security: 'starttls',
+ *   auth: { username: 'user', password: 'pass' },
+ *   timeoutMs: 10_000,
+ * };
+ * ```
+ */
+export interface SmtpConnectOptions {
+  /** Server host name; certificates are verified against it. */
+  hostname: string;
+  /** Server port; defaults to 465 for `'tls'` and 587 otherwise. */
+  port?: number;
+  /**
+   * Transport security: `'tls'` (implicit TLS, RFC 8314), `'starttls'`
+   * (upgrade after `EHLO`, RFC 3207; the default, and required to succeed), or
+   * `'none'` (cleartext, for local relays and tests).
+   */
+  security?: 'tls' | 'starttls' | 'none';
+  /** TLS options such as `ca` and `rejectUnauthorized`. */
+  tls?: DialTlsOptions;
+  /** Credentials for `AUTH PLAIN` (RFC 4954), sent once after the session is secured. */
+  auth?: { username: string; password: string };
+  /** Permit `AUTH` over a cleartext connection. Off by default. */
+  allowInsecureAuth?: boolean;
+  /** Name announced in `EHLO`; defaults to `localhost`. */
+  localName?: string;
+  /** Deadline in milliseconds for connecting, TLS, greeting, and authentication. */
+  timeoutMs?: number;
+  /** Cancels connection setup. */
+  signal?: AbortSignal;
+}
+
+/** Socket-shaped value the client can split, secure, and close. */
+type SmtpSocket = Socket | TlsSocket;
+
+/**
+ * SMTP submission client.
+ *
+ * `SmtpClient.connect()` opens a session over the shared runtime dialer
+ * (Happy Eyeballs, deadlines, and `dns`/`socket`/`tls` telemetry topics),
+ * secures it with implicit TLS or STARTTLS, authenticates once, and then runs
+ * one mail transaction per `send()` until `close()` (or `await using`) sends
+ * `QUIT`. Sends on one session are serialized, and a transaction the server
+ * refuses is reset with `RSET` so the session stays usable. Each send
+ * publishes `smtp:send` start/end/error runtime topics.
+ *
+ * The constructor instead wraps a caller-supplied connection: server replies
+ * come from `reader` (an array of reply chunks consumed in order, or any
+ * reader whose `read()` yields bytes or strings) and commands go out through
+ * `writer.write()`. Such a client is one-shot per `send()`: each call performs
+ * the greeting, `EHLO`, optional `AUTH PLAIN`, the transaction, and `QUIT`,
+ * which suits scripted sessions and tests.
+ *
+ * Replies may span several lines (`250-...` continuations). An unexpected
+ * reply code rejects with `SmtpError`. Envelope addresses are taken from the
+ * angle-bracket part of display-name forms and may not contain whitespace,
+ * CR, LF, or angle brackets, so untrusted input cannot inject commands.
  *
  * ```ts no_run
  * import { SmtpClient } from 'fino:email';
  *
- * const client = new SmtpClient({
- *   reader: [
- *     '220 mx.example.test ESMTP\r\n',
- *     '250-mx.example.test\r\n250 AUTH PLAIN LOGIN\r\n',
- *     '235 ok\r\n',
- *     '250 sender ok\r\n',
- *     '250 recipient ok\r\n',
- *     '354 go\r\n',
- *     '250 queued\r\n',
- *     '221 bye\r\n'
- *   ],
- *   writer: { write: (chunk) => socket.write(chunk) }
+ * await using client = await SmtpClient.connect({
+ *   hostname: 'smtp.example.test',
+ *   auth: { username: 'user', password: 'pass' },
  * });
- *
  * const result = await client.send({
  *   from: 'a@example.test',
  *   to: 'b@example.test',
  *   subject: 'Hello',
  *   text: 'Hi there'
- * }, { username: 'user', password: 'pass' });
+ * });
  * ```
  */
 export class SmtpClient implements EmailTransport {
-  #reader: string[];
+  #pull: () => Promise<string | null>;
   #writer: { write(chunk: string): void | Promise<void> };
-  /** Capture the server reply queue (copied) and the command writer for the transaction. */
+  #buffer = '';
+  #socket: SmtpSocket | null = null;
+  #hostname: string | null = null;
+  #secure = false;
+  #extensions = new Map<string, string>();
+  #queue: Promise<unknown> = Promise.resolve();
+  #closed = false;
+  /**
+   * Wrap a caller-supplied connection for one-shot transactions. `reader` is
+   * an array of reply chunks (copied at construction) or a reader whose
+   * `read()` yields bytes or strings.
+   */
   constructor(connection: {
-    reader: string[];
+    reader:
+      | string[]
+      | { read(): Promise<{ done: boolean; value?: Uint8Array | string | undefined }> };
     writer: { write(chunk: string): void | Promise<void> };
   }) {
-    this.#reader = [...connection.reader];
+    const reader = connection.reader;
+    if (Array.isArray(reader)) {
+      const replies = [...reader];
+      this.#pull = async () => replies.shift() ?? null;
+    } else {
+      const decoder = new TextDecoder();
+      this.#pull = async () => {
+        const result = await reader.read();
+        if (result.done || result.value === undefined) return null;
+        return typeof result.value === 'string'
+          ? result.value
+          : decoder.decode(result.value, { stream: true });
+      };
+    }
     this.#writer = connection.writer;
   }
-  async #read(expect: number): Promise<string> {
-    const line = this.#reader.shift() ?? '';
-    const code = Number(line.slice(0, 3));
-    if (code !== expect) throw new Error(`SMTP expected ${expect}, got ${line.trim()}`);
-    return line;
+
+  /**
+   * Open, secure, and authenticate an SMTP session.
+   *
+   * Rejects with `SmtpError` for an unexpected reply, when STARTTLS is
+   * required but not offered, when `auth` is given over cleartext without
+   * `allowInsecureAuth`, or with a `TimeoutError` when `timeoutMs` expires.
+   * The socket is closed on any failure.
+   */
+  static async connect(options: SmtpConnectOptions): Promise<SmtpClient> {
+    const security = options.security ?? 'starttls';
+    const port = options.port ?? (security === 'tls' ? 465 : 587);
+    const localName = options.localName ?? 'localhost';
+    if (/[\s<>]/.test(localName) || localName === '') throw new TypeError('Invalid EHLO name');
+    const scope = abortScope({
+      signal: options.signal ?? null,
+      ...(options.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs, timeoutReason: timeoutError('SMTP connection timeout') }
+        : {}),
+    });
+    const client = new SmtpClient({ reader: [], writer: { write() {} } });
+    try {
+      const socket = await dial({
+        hostname: options.hostname,
+        port,
+        tls: security === 'tls' ? (options.tls ?? {}) : null,
+        signal: scope.signal,
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        timeoutMessage: 'SMTP connection timeout',
+      });
+      client.#hostname = options.hostname;
+      client.#attach(socket, security === 'tls');
+      await withAbort(() => client.#open(options, security, port, localName), scope.signal);
+      return client;
+    } catch (error) {
+      client.#closed = true;
+      client.#socket?.close();
+      throw error;
+    } finally {
+      scope.dispose();
+    }
   }
+
+  /** Extensions from the most recent `EHLO` reply, keyed by upper-case keyword. */
+  get extensions(): ReadonlyMap<string, string> {
+    return this.#extensions;
+  }
+
+  /** Whether the session runs over TLS (implicit or STARTTLS). */
+  get secure(): boolean {
+    return this.#secure;
+  }
+
+  #attach(socket: SmtpSocket, secure: boolean): void {
+    const [reader, writer] = socket.split();
+    const decoder = new TextDecoder();
+    this.#socket = socket;
+    this.#secure = secure;
+    this.#pull = async () => {
+      const result = await reader.read();
+      return result.done ? null : decoder.decode(result.value, { stream: true });
+    };
+    this.#writer = {
+      write: async (chunk) => {
+        await writer.write(encodeUtf8(chunk));
+        await writer.flush();
+      },
+    };
+  }
+
+  async #open(
+    options: SmtpConnectOptions,
+    security: 'tls' | 'starttls' | 'none',
+    port: number,
+    localName: string,
+  ): Promise<void> {
+    await this.#expect(220);
+    await this.#ehlo(localName);
+    if (security === 'starttls') {
+      if (!this.#extensions.has('STARTTLS')) {
+        throw new Error(
+          'SMTP server does not offer STARTTLS; use security: "none" to allow cleartext',
+        );
+      }
+      await this.#write('STARTTLS\r\n');
+      await this.#expect(220);
+      // RFC 3207 §4.2: anything already buffered was sent before TLS and must
+      // not be trusted as part of the secured session.
+      if (this.#buffer !== '') throw new Error('SMTP server sent data before the TLS handshake');
+      const secured = await upgradeTls(this.#socket as Socket, {
+        hostname: options.hostname,
+        port,
+        tls: options.tls ?? null,
+      });
+      this.#attach(secured, true);
+      await this.#ehlo(localName);
+    }
+    if (options.auth !== undefined) {
+      if (!this.#secure && options.allowInsecureAuth !== true) {
+        throw new Error('SMTP AUTH over cleartext requires allowInsecureAuth: true');
+      }
+      const mechanisms = this.#extensions.get('AUTH');
+      if (mechanisms !== undefined && !/(^|\s)PLAIN(\s|$)/i.test(mechanisms)) {
+        throw new Error(`SMTP server does not offer AUTH PLAIN (offers: ${mechanisms})`);
+      }
+      await this.#auth(options.auth.username, options.auth.password);
+    }
+  }
+
+  async #readLine(): Promise<string> {
+    for (;;) {
+      const newline = this.#buffer.indexOf('\n');
+      if (newline >= 0) {
+        const line = this.#buffer.slice(0, newline).replace(/\r$/, '');
+        this.#buffer = this.#buffer.slice(newline + 1);
+        return line;
+      }
+      const chunk = await this.#pull();
+      if (chunk === null) {
+        if (this.#buffer === '') throw new Error('SMTP connection closed');
+        const line = this.#buffer;
+        this.#buffer = '';
+        return line;
+      }
+      this.#buffer += chunk;
+    }
+  }
+
+  async #reply(): Promise<SmtpReply> {
+    const lines: string[] = [];
+    for (;;) {
+      const line = await this.#readLine();
+      const code = Number(line.slice(0, 3));
+      if (!/^\d{3}([ -]|$)/.test(line)) throw new Error(`SMTP malformed reply: ${line}`);
+      lines.push(line.slice(4));
+      if (line[3] !== '-') return { code, lines };
+    }
+  }
+
+  async #expect(expected: number): Promise<SmtpReply> {
+    const reply = await this.#reply();
+    if (reply.code !== expected) throw new SmtpError(expected, reply);
+    return reply;
+  }
+
   async #write(line: string): Promise<void> {
     await this.#writer.write(line);
   }
+
+  async #ehlo(localName: string): Promise<void> {
+    await this.#write(`EHLO ${localName}\r\n`);
+    const reply = await this.#expect(250);
+    this.#extensions = new Map();
+    for (const line of reply.lines.slice(1)) {
+      const [keyword = '', ...params] = line.trim().split(/\s+/);
+      if (keyword !== '') this.#extensions.set(keyword.toUpperCase(), params.join(' '));
+    }
+  }
+
+  async #auth(username: string, password: string): Promise<void> {
+    await this.#write(`AUTH PLAIN ${b64(`\0${username}\0${password}`)}\r\n`);
+    await this.#expect(235);
+  }
+
+  async #transaction(message: EmailMessage): Promise<EmailSendResult> {
+    // Render first: it validates every header before anything is sent.
+    const data = dotStuff(renderMessage(message));
+    const from = envelopeAddress(message.from);
+    const recipients = list(message.to).map(envelopeAddress);
+    await this.#write(`MAIL FROM:<${from}>\r\n`);
+    await this.#expect(250);
+    const accepted: string[] = [];
+    for (const address of recipients) {
+      await this.#write(`RCPT TO:<${address}>\r\n`);
+      await this.#expect(250);
+      accepted.push(address);
+    }
+    await this.#write('DATA\r\n');
+    await this.#expect(354);
+    await this.#write(data + '\r\n.\r\n');
+    await this.#expect(250);
+    return { accepted, rejected: [] };
+  }
+
   /**
-   * Send one message through the SMTP transaction.
+   * Send one message.
    *
-   * Runs the full command sequence, checking the three-digit status code of
-   * each queued reply and throwing on any unexpected code (for example
-   * `SMTP expected 250, got 550 ...`). When `username` or `password` is
-   * provided, the client issues `AUTH PLAIN` after `EHLO`. Envelope addresses
-   * are extracted from angle-bracket display-name forms, and the rendered
-   * message is dot-stuffed before the terminating `CRLF.CRLF`.
+   * On a connected session this runs `MAIL FROM`, one `RCPT TO` per
+   * recipient, and `DATA`; credentials belong to `connect()`. On a client
+   * built from a caller-supplied connection it runs the whole conversation,
+   * issuing `AUTH PLAIN` when `username` or `password` is given, and ends
+   * with `QUIT`.
    *
    * Resolves with the accepted envelope recipients. `rejected` is always
-   * empty in the result because a refused recipient aborts the transaction
-   * with a throw instead of being collected.
+   * empty because a refused recipient rejects the send with `SmtpError`.
    */
-  async send(
+  send(
     message: EmailMessage,
     options: { username?: string; password?: string } = {},
   ): Promise<EmailSendResult> {
-    await this.#read(220);
-    await this.#write('EHLO localhost\r\n');
-    await this.#read(250);
-    if (options.username !== undefined || options.password !== undefined) {
-      await this.#write(
-        `AUTH PLAIN ${b64(`\0${options.username ?? ''}\0${options.password ?? ''}`)}\r\n`,
-      );
-      await this.#read(235);
+    const run = this.#queue.then(() => this.#send(message, options));
+    this.#queue = run.catch(() => {});
+    return run;
+  }
+
+  async #send(
+    message: EmailMessage,
+    options: { username?: string; password?: string },
+  ): Promise<EmailSendResult> {
+    if (this.#closed) throw new Error('SMTP client is closed');
+    const session = this.#socket !== null;
+    if (session && (options.username !== undefined || options.password !== undefined)) {
+      throw new TypeError('Pass credentials to SmtpClient.connect() for a connected session');
     }
-    const from = /<([^>]+)>/.exec(message.from)?.[1] ?? message.from;
-    await this.#write(`MAIL FROM:<${from}>\r\n`);
-    await this.#read(250);
-    const accepted: string[] = [];
-    for (const rcpt of list(message.to)) {
-      const addr = /<([^>]+)>/.exec(rcpt)?.[1] ?? rcpt;
-      await this.#write(`RCPT TO:<${addr}>\r\n`);
-      await this.#read(250);
-      accepted.push(addr);
+    const sendId = `smtp-${++_smtpSeq}`;
+    const detail = { sendId, hostname: this.#hostname, recipients: list(message.to).length };
+    publishSmtp('start', detail);
+    try {
+      let result: EmailSendResult;
+      if (session) {
+        result = await this.#transaction(message);
+      } else {
+        await this.#expect(220);
+        await this.#ehlo('localhost');
+        if (options.username !== undefined || options.password !== undefined) {
+          await this.#auth(options.username ?? '', options.password ?? '');
+        }
+        result = await this.#transaction(message);
+        await this.#write('QUIT\r\n');
+        await this.#expect(221);
+      }
+      publishSmtp('end', { ...detail, accepted: result.accepted?.length ?? 0 });
+      return result;
+    } catch (error) {
+      publishSmtp('error', { ...detail, error });
+      if (session) await this.#recover(error);
+      throw error;
     }
-    await this.#write('DATA\r\n');
-    await this.#read(354);
-    await this.#write(dotStuff(renderMessage(message)) + '\r\n.\r\n');
-    await this.#read(250);
-    await this.#write('QUIT\r\n');
-    await this.#read(221);
-    return { accepted, rejected: [] };
+  }
+
+  /** Reset a refused transaction; any other failure ends the session. */
+  async #recover(error: unknown): Promise<void> {
+    if (error instanceof SmtpError) {
+      try {
+        await this.#write('RSET\r\n');
+        await this.#expect(250);
+        return;
+      } catch {}
+    }
+    this.#closed = true;
+    this.#socket?.close();
+  }
+
+  /**
+   * End the session: send `QUIT`, wait for the reply, and close the socket.
+   * Idempotent; a client built from a caller-supplied connection is only
+   * marked closed.
+   */
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.#queue;
+    const socket = this.#socket;
+    if (socket === null) return;
+    try {
+      await this.#write('QUIT\r\n');
+      await this.#expect(221);
+    } catch {
+    } finally {
+      socket.close();
+    }
+  }
+
+  /** Close the session; enables `await using`. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
   }
 }
 
