@@ -1662,46 +1662,38 @@ function _abortPromise(signal: AbortSignal): {
 
 let _defaultResolver: Resolver | null = null;
 /**
- * Look up the primary address for a hostname.
+ * Look up every address of one family for a hostname, in answer order.
  *
- * This module-level helper lazily creates a shared `Resolver`. IP literals are
- * returned without DNS I/O. When `family` is omitted, this implementation
+ * This module-level helper lazily creates a shared `Resolver`. `localhost`
+ * and IP literals are answered without DNS I/O (a literal of the other family
+ * yields an empty list). When `family` is omitted, this implementation
  * queries IPv4. Missing records throw `ENOTFOUND`; malformed address responses
- * throw `ENODATA`.
+ * throw `ENODATA`. Callers that race several addresses, such as Happy
+ * Eyeballs dialers, use this instead of `lookup()`.
  *
  * ```ts no_run
- * import { lookup } from 'fino:net/dns';
+ * import { lookupAll } from 'fino:net/dns';
  *
- * const { address, family } = await lookup('example.com', { family: 4 });
+ * for (const { address } of await lookupAll('example.com', { family: 6 })) {
+ *   console.log(address);
+ * }
  * ```
  */
-export async function lookup(hostname: string, opts: LookupOptions = {}): Promise<LookupResult> {
+export async function lookupAll(
+  hostname: string,
+  opts: LookupOptions = {},
+): Promise<LookupResult[]> {
   const family = opts.family ?? 4;
   const normalizedHostname = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
   if (normalizedHostname.toLowerCase() === 'localhost') {
-    return family === 6
-      ? {
-          address: '::1',
-          family: 6,
-        }
-      : {
-          address: '127.0.0.1',
-          family: 4,
-        };
+    return [{ address: family === 6 ? '::1' : '127.0.0.1', family }];
   }
-  // If hostname is already an IP literal, return it directly without DNS lookup.
   if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)) {
-    return {
-      address: hostname,
-      family: 4,
-    };
+    return family === 4 || opts.family === undefined ? [{ address: hostname, family: 4 }] : [];
   }
   if (hostname.includes(':')) {
     // IPv6 address literal (e.g. "::1", "2001:db8::1")
-    return {
-      address: hostname,
-      family: 6,
-    };
+    return family === 6 || opts.family === undefined ? [{ address: hostname, family: 6 }] : [];
   }
   const resolver = opts.dnssec
     ? new Resolver({ dnssec: true })
@@ -1714,20 +1706,40 @@ export async function lookup(hostname: string, opts: LookupOptions = {}): Promis
     err.hostname = hostname;
     throw err;
   }
-  const address = addresses[0];
-  if (typeof address !== 'string') {
-    const err: DnsError = new Error(`dns: invalid ${rrtype} response for '${hostname}'`);
-    err.code = 'ENODATA';
-    err.hostname = hostname;
-    throw err;
-  }
-  return {
-    address,
-    family,
-  };
+  return addresses.map((address) => {
+    if (typeof address !== 'string') {
+      const err: DnsError = new Error(`dns: invalid ${rrtype} response for '${hostname}'`);
+      err.code = 'ENODATA';
+      err.hostname = hostname;
+      throw err;
+    }
+    return { address, family };
+  });
+}
+/**
+ * Look up the primary address for a hostname.
+ *
+ * Returns the first answer of `lookupAll()` with the same options. IP literals
+ * are returned as-is whatever `family` requests. When `family` is omitted,
+ * this implementation queries IPv4. Missing records throw `ENOTFOUND`;
+ * malformed address responses throw `ENODATA`.
+ *
+ * ```ts no_run
+ * import { lookup } from 'fino:net/dns';
+ *
+ * const { address, family } = await lookup('example.com', { family: 4 });
+ * ```
+ */
+export async function lookup(hostname: string, opts: LookupOptions = {}): Promise<LookupResult> {
+  // IP literals keep their own family even when another one was requested.
+  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname))
+    return { address: hostname, family: 4 };
+  if (hostname.includes(':')) return { address: hostname, family: 6 };
+  return (await lookupAll(hostname, opts))[0]!;
 }
 export default {
   Resolver,
   lookup,
+  lookupAll,
   RECORD_TYPES,
 };

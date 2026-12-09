@@ -1090,6 +1090,9 @@
       "internal:model/hub/lockfile": [
         "./js/internal/model/hub/lockfile.ts"
       ],
+      "internal:net/connect": [
+        "./js/internal/net/connect.ts"
+      ],
       "internal:net/dns-provider": [
         "./js/internal/net/dns-provider.ts"
       ],

@@ -42,6 +42,10 @@ When `protocols` is omitted (or empty), sessions negotiate (`session.protocol ==
 - Cleartext `http:` stays on HTTP/1.1. The `Upgrade: h2c` mechanism is deliberately not used because [RFC 9113 §3.1](https://www.rfc-editor.org/rfc/rfc9113#section-3.1) deprecates it.
 - Negotiating sessions do not follow `Alt-Svc` advertisements to HTTP/3; use `protocols: ['h3']` (or an explicit H3 session) to speak HTTP/3.
 
+### Address selection
+
+TCP connections from `fetch()`, `HttpClient`, `EventSource`, and the WebSocket client all go through one dialer that implements Happy Eyeballs v2 ([RFC 8305](https://www.rfc-editor.org/rfc/rfc8305)). The dialer resolves `AAAA` and `A` in parallel and waits up to 50 ms for `AAAA` once `A` has answered. It alternates address families starting with IPv6 and starts another attempt every 250 ms, or immediately after a failure. The first socket to connect wins, and the others are closed. A dual-stack host therefore works even when one family is unreachable. The connect deadline (`HttpClient`'s `timeouts.connect`) and the request's abort signal cover DNS, every TCP attempt, and the TLS handshake together. The dialer publishes `dns:lookup`, a `socket:connect` event for each attempt, and `tls:handshake` on the runtime telemetry topics.
+
 `response.protocol` and `response.connection.protocol` (also `session.currentConnection.protocol`) report what each request was actually served on:
 
 ```ts
