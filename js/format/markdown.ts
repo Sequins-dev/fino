@@ -1086,7 +1086,10 @@ function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): s
     case 'heading':
       return node.text === '' ? '#'.repeat(node.level) : `${'#'.repeat(node.level)} ${node.text}`;
     case 'thematicBreak':
-      return '---';
+      // Never `---`: straight after a paragraph line (as in a tight list
+      // item) it is a setext underline. `***` would merge with a `*` bullet
+      // into one thematic break (`* ***`), so that bullet gets `___`.
+      return options.bullet === '*' ? '___' : '***';
     case 'htmlBlock':
       return node.html;
     case 'code': {
@@ -1136,7 +1139,8 @@ function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): s
  * The output is normalized rather than a byte-for-byte reproduction: headings
  * use ATX `#` markers, code uses backtick fences longer than any backtick run
  * in the code, lists use `options.bullet` (default `-`) or numbering from the
- * list's `start`, tables are re-padded, and reference definitions are
+ * list's `start`, thematic breaks are `***` (`___` with a `*` bullet),
+ * tables are re-padded, and reference definitions are
  * appended at the end. Inline text is emitted as stored in the tree, except
  * that a paragraph line which would start another block (`# `, `- `, `1. `,
  * `>`, `---`, a fence, an HTML block, …) gets a backslash escape so it stays

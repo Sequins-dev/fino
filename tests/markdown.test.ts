@@ -316,6 +316,27 @@ describe('fino:format/markdown stringify', () => {
     t.equal(stringify({ nodes: [{ kind: 'paragraph', text: 'hi' }] }), 'hi\n');
   });
 
+  it('keeps thematic breaks in tight list items from becoming setext underlines', (t) => {
+    const source = '- text\n  ***\n- b\n';
+    const doc = parse(source);
+    t.equal(
+      (doc.nodes[0] as { items: { nodes: unknown[] }[] }).items[0]!.nodes.length,
+      2,
+      'the item holds a paragraph and a break',
+    );
+    roundTrips(t, source);
+    for (const bullet of ['-', '*', '+'] as const) {
+      for (const text of [source, '- ***\n- b\n', '1. text\n   ***\n2. b\n']) {
+        const tree = parse(text);
+        t.deepEqual(
+          parse(stringify(tree, { bullet })),
+          tree,
+          `${JSON.stringify(text)} round-trips with bullet ${bullet}`,
+        );
+      }
+    }
+  });
+
   it('keeps ordered list start numbers', (t) => {
     const doc = parse('3. three\n4. four\n');
     const list = doc.nodes[0];
