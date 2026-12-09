@@ -1030,10 +1030,23 @@ All figures are from the reference machine (M5 Max), measured while other test
 suites were running, so they are lower bounds. Best-of-N runs on an idle
 machine are part of P4.
 
-All figures below were measured on the P3a branch (#294). Its `cpu-simd`
-predates #289's exact ggml activation quantization: it quantized activations
-with one `f32` scale per 32 values for every weight type. The figures are
-re-measured once #294 is rebased onto #289.
+The real-model parity and throughput tables below were measured on the P3a
+branch (#294) before it was rebuilt on #289, when `cpu-simd` still quantized
+activations with one `f32` scale per 32 values for every weight type. They
+are re-measured in P4. The rebuilt #294 (head `29c0f463`) includes #289's
+ggml-exact activation quantization and checks tiny-model logits in CI
+(`tests/llm/reference-parity.test.ts`, six families, `F32` and `Q8_0`):
+
+| | vs llama.cpp | vs transformers |
+|---|---|---|
+| `F32` | 3.6e-4 to 5.8e-4 | 1e-4 to 5.7e-4 |
+| `Q8_0` on `cpu-simd` | 7.9e-3 to 1.3e-2 | 1.6e-2 to 4.4e-2 |
+
+Errors are relative to the logit range. At position 0, where attention has
+nothing to accumulate, `Q8_0` matches llama.cpp to about 1e-7 (5e-4 for gemma,
+whose GELU llama.cpp reads from an `f16` table). Later positions differ
+because llama.cpp's flash attention accumulates the weighted values in `f16`
+and fino accumulates in `f32`.
 
 **Parity (P3a, `cpu-simd`).** This is the teacher-forced form above,
 measured on real GGUF models against llama.cpp's greedy tokens
@@ -1087,12 +1100,20 @@ graph overhead most of the rest. Two kinds of change follow from that:
 - **The kernel:** an exact relaxed-dot formulation, and scale repacking if
   measured to help.
 
-**Known regression, to fix in P4.** After #294 was rebuilt on #290's
-runtime-offset `sliceUpdate` (head `29c0f463`), single-thread decode fell:
-stories15M Q4_0 to about 430 tokens per second, from about 600 to 680, and
-Qwen2.5-0.5B Q8_0 to about 38, from 40 to 47. The likely cause is that each
-cache write now builds its row index from the offset tensor, which costs about
-eight operations and three uploads per write. This has not been profiled yet.
-The tables above are the figures from before the rebuild.
+**Regression from runtime offsets, fixed in #302.** Rebuilding #294 on #290's
+runtime-offset `sliceUpdate` (head `29c0f463`) slowed single-thread decode,
+because each cache write built its row index on the device from about eight
+operations and three uploads. A profile of 300 stories15M decode steps put 83 ms
+in building that index against 64 ms in the write itself. #302 adds an optional
+`copyAt` backend method that writes a window at an `i32` offset tensor in one
+operation. Interleaved runs, tokens per second, best / median of 5:
+
+| Build | stories15M Q4_0 | Qwen2.5-0.5B Q8_0 |
+|---|---|---|
+| #294 `29c0f463` | 515 / 510 | 45.4 / 45.3 |
+| #294 with #302 | 682 / 674 | 49.4 / 49.4 |
+| #294 before the rebuild (`aa06fc18`) | 706 / 696 | 52.2 / 51.0 |
+
+The remaining few percent come from #289's ggml-exact activation quantization.
 
 Memory has not been measured yet.
