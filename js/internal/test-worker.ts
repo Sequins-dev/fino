@@ -65,6 +65,8 @@ export interface TestGroupResult {
   passed: number;
   failed: number;
   skipped: number;
+  /** Each test the entry ran; absent when the entry could not run. */
+  cases?: Array<import('../test/test.ts').TestCaseResult>;
   error?: string;
 }
 

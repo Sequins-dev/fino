@@ -2566,10 +2566,6 @@ export class Realm<F extends RealmFn = RealmFn> {
       const wakeReadFd = getProcessSocketFd(handle) as number;
       this.port = new ProcessPort(wakeReadFd, handle);
       this.#configureCoveragePort(this.port, bootstrapData?.coverage);
-      this.#registerChildShutdown(
-        () => this.#watchOpts !== null,
-        () => this.#threadExit(),
-      );
     } else {
       if (!usesProcessReadiness()) {
         throw new Error(
@@ -2719,6 +2715,14 @@ export class Realm<F extends RealmFn = RealmFn> {
   #threadExit(): Promise<void> {
     const self = this;
     const kind = this.#kind === 'sandbox' ? 'sandbox' : 'process';
+    if (kind === 'process' && this.#processCompletion === null) {
+      // Registered on first use rather than at construction: the hook retains
+      // this Realm, and one that is never run or called must stay collectable.
+      this.#registerChildShutdown(
+        () => this.#watchOpts !== null,
+        () => this.#threadExit(),
+      );
+    }
     this.#processCompletion ??= new Promise<void>((resolve, reject) => {
       void _awaitThreadChild(
         {

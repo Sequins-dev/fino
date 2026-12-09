@@ -36,7 +36,8 @@ can be consumed by TAP tooling.
 | `--show-output` | `failures`, `always`, or `never` | Control captured console output. Defaults to `failures`. |
 | `--durations` | boolean | Add TAP duration metadata to result lines. |
 | `--parallel` | boolean | Run test files concurrently, with bounded top-level group concurrency. Output is unchanged. |
-| `--ordered` | boolean | Accepted for compatibility. Parallel output is always in serial order. |
+| `--report-order` | `serial` or `completion` | When a finished file's output is written. Defaults to `serial`. See [Report order](#report-order). |
+| `--ordered` | boolean | Deprecated alias for `--report-order=serial`. |
 | `--coverage[=<path>]` | path | Collect native V8 coverage. A bare flag writes `coverage/coverage.json`; a custom path must use `=`. |
 
 Console output is captured by default and printed for failures. Use
@@ -106,14 +107,29 @@ written: a group releases its admission slot as soon as it settles, so the next
 group starts whether or not earlier output has been written, and nothing is
 written while results are held. If the run stalls entirely, the `Bail out!`
 report on stdout names the blocking group and lists every finished but unreported group,
-counting passes and naming failures. Under `--json` the result object, with
-that report in `output`, is still written before the process exits. There is
-no completion-order mode; `--ordered` is accepted and changes nothing, and the
-JSON result's `ordered` field is always `true`. The aggregate `1..N` plan
+counting passes and naming failures. Under `--json` the report goes into the
+summary element, which still closes the array before the process exits. The
+aggregate `1..N` plan
 is emitted at the end after every rolling registration is known, as permitted
 by TAP 13. File
 names are not added as wrapper subtests. Failure details are held until the
 final aggregate summary.
+
+A top-level group that measures process-global state or strict latency can pass
+`{ exclusive: true }` to `test`, `suite`, `describe`, or a nested `it`. The
+containing root group waits for all admitted work, reserves the channel's full
+capacity while it runs, and releases ordinary parallel admission immediately
+when it settles.
+
+Use `--filter` when a suite is large but the registered test path has a stable
+name:
+
+```sh
+fino test --filter websocket tests/net
+```
+
+The command throws when no files are supplied or expansion finds no test files.
+It is not a Node `node:test` compatibility command.
 
 ## Test output
 
@@ -158,21 +174,68 @@ header, on the descriptor it was written to. Child processes started with
 `fino:process` never inherit stdout or stderr; their output is piped to the
 test, which can forward it with `stdout()`.
 
-A top-level group that measures process-global state or strict latency can pass
-`{ exclusive: true }` to `test`, `suite`, `describe`, or a nested `it`. The
-containing root group waits for all admitted work, reserves the channel's full
-capacity while it runs, and releases ordinary parallel admission immediately
-when it settles.
+### Report order
 
-Use `--filter` when a suite is large but the registered test path has a stable
-name:
+`--report-order=completion` writes each file's buffered output as soon as that
+file's Realm completes, instead of holding it until every earlier file has been
+written. Only the moment output is written changes: admission, concurrency, and
+execution are the same as under the default `--report-order=serial`.
 
-```sh
-fino test --filter websocket tests/net
-```
+- Each file is still written as one contiguous block -- its groups, then the
+  output it wrote after its last group -- never interleaved with another file.
+- Root test points are numbered in the order they are written, each group's
+  nested subtests and plans are unchanged, and the `1..N` plan still follows
+  the last point, so the stream remains valid TAP 13.
+- The output is deliberately not byte-identical to a serial run: file order,
+  and therefore point numbers, follow completion. Without `--parallel` files
+  run one at a time, so completion order is serial order.
+- `--json` group elements follow the same order and numbering.
 
-The command throws when no files are supplied or expansion finds no test files.
-It is not a Node `node:test` compatibility command.
+`--ordered` is a deprecated alias for `--report-order=serial` and is rejected
+alongside `--report-order=completion`.
+
+## JSON output
+
+`fino test --json` writes one JSON array to stdout, streamed as the run
+progresses: `[` first, then one element per line, each element after the
+first preceded by a `,`, then `]`. Group elements are written when the TAP
+reporter would write the group, so they follow `--report-order`. Every exit
+path -- passing, failing, a bail-out, a fatal command error, a run that finds
+no tests -- closes the array with a `summary` element, so stdout always parses
+as a whole with `JSON.parse`. Messages for people (the failing command's error,
+leaked-handle reports) go to stderr. This is `schemaVersion` 2; version 1 was
+one object holding the TAP report as text.
+
+Every element has a `type`:
+
+- `group` -- one top-level group, as soon as it is reported:
+  - `number`: its root TAP point number; `file`; `name`
+  - `status`: `pass`, `fail`, or `skip`; `tests`, `passed`, `failed`,
+    `skipped`: the group's own root-point counts
+  - `cases`: every test it ran, in order, as
+    `{ path, status, skipReason?, metadata? }`; `path` is the `describe`
+    path and test name. `metadata` holds `t.meta()` values and the
+    `duration` `--durations` adds; a `bigint` is written as a string.
+  - `diagnostics`: failures as `{ title, errors, output }`; `errors` holds
+    each thrown value's lines and `output` the failing test's captured
+    console records (empty under `--show-output=never`)
+  - `output`: what the group wrote outside console capture, plus its console
+    output under `--show-output=always`, as `{ fd, text }` lines
+  - `error`: why the file failed to load or run, or `null`
+- `output` -- output outside any group: `file` names the test file whose Realm
+  wrote it after its last group, or is `null` for unattributed output (with
+  `truncated`); `output` holds `{ fd, text }` lines.
+- `summary` -- always last: `schemaVersion`, `command`, `ok`, the inputs and
+  effective options (`files`, `imported`, `filter`, `showOutput`,
+  `durations`, `timeout`, `parallel`, `reportOrder`, `coverage`),
+  `tests`, `passed`, `failed`, `skipped`, `durationMs`, `loadFailures`
+  (`{ file, error }`), `lifecycleErrors`, `bailOut` (whether the run bailed
+  out), `diagnostics` (the runner's own report lines, such as a stall report),
+  and `error` (a fatal error's text, or `null`). A command that fails before
+  running carries only the run-level fields.
+
+Test output never reaches stdout or stderr directly under `--json`; it is in
+the elements.
 
 ## Coverage
 

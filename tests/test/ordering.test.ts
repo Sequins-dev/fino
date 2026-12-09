@@ -39,11 +39,17 @@ async function runTests(args: readonly string[]): Promise<RunResult> {
   return { code: result.code ?? -1, stdout, stderr };
 }
 
-/** The TAP document from a run, unwrapping the JSON reporter's `output`. */
+/** The TAP document from a run. */
 async function tap(args: readonly string[]): Promise<string> {
-  const { stdout } = await runTests(args);
-  if (!args.includes('--json')) return stdout;
-  return (JSON.parse(stdout) as { output: string }).output;
+  return (await runTests(args)).stdout;
+}
+
+/** Root point names, in the order a TAP run wrote them. */
+function rootNames(output: string): string[] {
+  return output
+    .split('\n')
+    .map((line) => /^(?:not )?ok \d+ - (.*)$/.exec(line)?.[1])
+    .filter((name): name is string => name !== undefined);
 }
 
 /**
@@ -169,15 +175,34 @@ describe('fino test --parallel report order', () => {
     );
   });
 
-  for (const reporter of [[], ['--json']] as const) {
-    const name = reporter.length === 0 ? 'TAP' : 'JSON';
-    for (const mode of [[], ['--parallel'], ['--parallel', '--ordered']] as const) {
-      it(`${name} reporter emits well-formed TAP (${mode.join(' ') || 'serial'})`, async (t) => {
-        const output = await tap([...reporter, ...mode, SLOW, FAST]);
-        t.deepEqual(tapProblems(output), [], 'numbering and plans are consistent');
-        t.ok(output.includes('\n1..4\n'), 'root plan covers every top-level group');
-      });
-    }
+  for (const mode of [[], ['--parallel'], ['--parallel', '--ordered']] as const) {
+    it(`TAP reporter emits well-formed TAP (${mode.join(' ') || 'serial'})`, async (t) => {
+      const output = await tap([...mode, SLOW, FAST]);
+      t.deepEqual(tapProblems(output), [], 'numbering and plans are consistent');
+      t.ok(output.includes('\n1..4\n'), 'root plan covers every top-level group');
+    });
+    it(`JSON reporter streams groups in TAP order (${mode.join(' ') || 'serial'})`, async (t) => {
+      const expected = rootNames(await tap([...mode, SLOW, FAST]));
+      const elements = JSON.parse((await runTests(['--json', ...mode, SLOW, FAST])).stdout) as {
+        type: string;
+        number?: number;
+        name?: string;
+        tests?: number;
+      }[];
+      const groups = elements.filter((element) => element.type === 'group');
+      t.deepEqual(
+        groups.map((group) => group.name),
+        expected,
+        'one group element per root point, in order',
+      );
+      t.deepEqual(
+        groups.map((group) => group.number),
+        [1, 2, 3, 4],
+        'groups are numbered like root points',
+      );
+      t.equal(elements.at(-1)?.type, 'summary', 'the summary is the last element');
+      t.equal(elements.at(-1)?.tests, 4, 'the summary counts every group');
+    });
   }
 
   it('holds finished results without progress comments', async (t) => {
@@ -194,14 +219,11 @@ describe('fino test --parallel report order', () => {
     t.deepEqual(body(parallel.stdout), body(serial.stdout), 'stdout still matches serial');
   });
 
-  it('reports ordered output in JSON for every mode', async (t) => {
+  it('reports serial report order in the JSON summary by default', async (t) => {
     for (const mode of [[], ['--parallel']] as const) {
       const { stdout } = await runTests(['--json', ...mode, FAST]);
-      t.equal(
-        (JSON.parse(stdout) as { ordered: unknown }).ordered,
-        true,
-        mode.join(' ') || 'serial',
-      );
+      const summary = (JSON.parse(stdout) as { reportOrder?: unknown }[]).at(-1);
+      t.equal(summary?.reportOrder, 'serial', mode.join(' ') || 'serial');
     }
   });
 });

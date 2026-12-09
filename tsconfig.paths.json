@@ -994,6 +994,9 @@
       "internal:jobs/store": [
         "./js/internal/jobs/store.ts"
       ],
+      "internal:json-array-stream": [
+        "./js/internal/json-array-stream.ts"
+      ],
       "internal:kernel/interpret": [
         "./js/internal/kernel/interpret.ts"
       ],

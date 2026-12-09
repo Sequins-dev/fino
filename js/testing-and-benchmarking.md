@@ -71,7 +71,10 @@ buffered and merged into one
 top-level TAP stream in the same order as a serial run. Each group emits as an
 atomic block once every earlier group has been reported, so stdout matches a
 serial run; holding results never delays execution, though a slow file can make
-later output arrive in a burst. The aggregate plan is
+later output arrive in a burst. `--report-order=completion` instead writes each file as
+one contiguous block as soon as its Realm completes, with root points numbered
+in the order written; it changes no execution, and its output is deliberately
+not byte-identical to a serial run. The aggregate plan is
 emitted at the end, after every rolling registration is known. Failure details
 follow the final summary. Each test Realm has virtual standard output: whatever
 it writes to stdout or stderr is buffered with its group and written, on the

@@ -130,10 +130,26 @@ interface LeafRunResult {
 }
 interface RunContext {
   onProgress?: (name: string, timeout: number) => void;
+  /** Collects each test's outcome, in run order, for a structured reporter. */
+  cases?: TestCaseResult[];
   showOutput: ShowOutputMode;
   durations: boolean;
   /** Default per-test deadline in ms; `0` waits indefinitely. */
   timeout: number;
+}
+/**
+ * Outcome of one test (`it()` or `test()`) within a prepared top-level entry.
+ *
+ * @internal
+ */
+export interface TestCaseResult {
+  /** `describe` path and test name, outermost first. */
+  readonly path: string[];
+  readonly status: RunStatus;
+  /** Present for a skipped test; `''` when no reason was given. */
+  readonly skipReason?: string;
+  /** Values from `TestContext#meta()` and `--durations`. */
+  readonly metadata?: TestMetadata;
 }
 /**
  * Primitive value accepted by `TestContext#meta()`.
@@ -210,6 +226,8 @@ export interface PreparedTestEntryResult {
   readonly failed: number;
   /** One when the entry was skipped, otherwise zero. */
   readonly skipped: number;
+  /** Every test the entry ran, in run order. */
+  readonly cases: TestCaseResult[];
 }
 
 /** Structured-clone-safe failure detail from one prepared top-level entry. @internal */
@@ -695,6 +713,19 @@ function _formatMetadata(metadata: TestMetadata): string {
   );
   return parts.length === 0 ? '' : ' # ' + parts.join(', ');
 }
+function _caseResult(
+  path: string[],
+  status: RunStatus,
+  metadata: TestMetadata,
+  skipReason?: string,
+): TestCaseResult {
+  return {
+    path,
+    status,
+    ...(skipReason === undefined ? {} : { skipReason }),
+    ...(Object.keys(metadata).length === 0 ? {} : { metadata: { ...metadata } }),
+  };
+}
 function _resultLine(
   status: 'ok' | 'not ok',
   num: number,
@@ -905,7 +936,9 @@ async function _runLeaf(
   const skipReason = inheritedSkip ?? entry.skip;
   if (skipReason !== null) {
     const suffix = skipReason !== '' ? ' # SKIP ' + skipReason : ' # SKIP';
-    _log(depth, _resultLine('ok', num, entry.name, suffix, _durationMeta(ctx, startMs)));
+    const skipMetadata = _durationMeta(ctx, startMs);
+    _log(depth, _resultLine('ok', num, entry.name, suffix, skipMetadata));
+    ctx.cases?.push(_caseResult([...path, entry.name], 'skip', skipMetadata, skipReason));
     return {
       status: 'skip',
       diagnostic: null,
@@ -978,6 +1011,7 @@ async function _runLeaf(
       ..._durationMeta(ctx, startMs),
     };
     _log(depth, _resultLine('ok', num, entry.name, '', lineMetadata));
+    ctx.cases?.push(_caseResult([...path, entry.name], 'pass', lineMetadata));
     return {
       status: 'pass',
       diagnostic: null,
@@ -988,6 +1022,7 @@ async function _runLeaf(
       ..._durationMeta(ctx, startMs),
     };
     _log(depth, _resultLine('not ok', num, entry.name, '', lineMetadata));
+    ctx.cases?.push(_caseResult([...path, entry.name], 'fail', lineMetadata));
     return {
       status: 'fail',
       diagnostic: {
@@ -1051,10 +1086,9 @@ async function _runEntries(
       for (let i = 0; i < entries.length; i++) {
         const failedEntry = entries[i];
         if (failedEntry === undefined) continue;
-        _log(
-          depth,
-          _resultLine('not ok', i + 1, failedEntry.name, '', _durationMeta(ctx, runStartMs)),
-        );
+        const failedMetadata = _durationMeta(ctx, runStartMs);
+        _log(depth, _resultLine('not ok', i + 1, failedEntry.name, '', failedMetadata));
+        ctx.cases?.push(_caseResult([...path, failedEntry.name], 'fail', failedMetadata));
         failed++;
       }
       diagnostics.push({
@@ -1224,6 +1258,8 @@ let _activeRuns = 0;
  */
 export interface TestOutputRecord extends ConsoleCaptureRecord {
   raw?: true;
+  /** A TAP line the runner itself wrote, as opposed to a test's own output. */
+  tap?: true;
 }
 /** Output of the prepared entry now running in this Realm, if any. */
 let _entryOutput: TestOutputRecord[] | null = null;
@@ -1273,7 +1309,12 @@ export async function _runPreparedEntry(
     const showOutput = options.showOutput ?? 'failures';
     const release = _pushConsoleCapture((record) => output.push(record));
     const previousEntryOutput = _entryOutput;
+    const previousEmit = _emit;
     _entryOutput = output;
+    // TAP lines bypass console capture so a reporter can tell them from a
+    // test's console output, which shares the record stream.
+    _emit = (text) => void output.push({ fd: 1, text, tap: true });
+    const cases: TestCaseResult[] = [];
     let result: RunResult;
     try {
       result = await _runEntries(
@@ -1282,6 +1323,7 @@ export async function _runPreparedEntry(
           durations: options.durations === true,
           timeout: _runTimeout(options),
           onProgress,
+          cases,
         },
         [entry],
         0,
@@ -1289,11 +1331,10 @@ export async function _runPreparedEntry(
       );
     } finally {
       _entryOutput = previousEntryOutput;
+      _emit = previousEmit;
       release();
     }
-    const plan = output.findIndex(
-      (record) => record.fd === 1 && record.raw !== true && record.text === '1..1',
-    );
+    const plan = output.findIndex((record) => record.tap === true && record.text === '1..1');
     if (plan >= 0) output.splice(plan, 1);
     return {
       output,
@@ -1305,6 +1346,7 @@ export async function _runPreparedEntry(
       passed: result.passed,
       failed: result.failed,
       skipped: result.skipped,
+      cases,
     };
   } finally {
     _activeRuns -= 1;

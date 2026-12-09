@@ -218,6 +218,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:test-worker", "internal/test-worker"),
     source_builtin!("internal:test-ordering", "internal/test-ordering"),
+    source_builtin!("internal:json-array-stream", "internal/json-array-stream"),
     source_builtin!(
         "internal:runtime/virtual-stdio",
         "internal/runtime/virtual-stdio"

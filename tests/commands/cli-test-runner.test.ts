@@ -113,7 +113,7 @@ describe('CLI commands: test', () => {
     t.equal(stderr, '', 'test command does not write stderr');
     t.ok(stdout.includes('# pass  1'), 'test subcommand ran the requested suite');
   });
-  it('emits exactly one JSON result in --json mode, including failing runs', async (t) => {
+  it('streams one JSON array in --json mode, including failing runs', async (t) => {
     await withTempProject(
       {
         'tests/pass.test.ts': [
@@ -135,17 +135,35 @@ describe('CLI commands: test', () => {
           });
           t.equal(passed.result.code, 0, `${label}: passing run exits 0`);
           const ok = JSON.parse(passed.stdout);
-          t.equal(ok.ok, true, `${label}: stdout is one JSON object`);
-          t.ok(ok.output.includes('ok 1 - json pass'), `${label}: TAP report is returned`);
-          t.ok(!ok.output.includes('not ok'), `${label}: no failures reported`);
+          t.ok(Array.isArray(ok), `${label}: stdout is one JSON array`);
+          t.deepEqual(
+            ok.map((element: { type: string }) => element.type),
+            ['group', 'summary'],
+            `${label}: one group, then the summary`,
+          );
+          t.equal(ok[0].name, 'json pass', `${label}: the group is named`);
+          t.equal(ok[0].status, 'pass', `${label}: the group passed`);
+          t.deepEqual(
+            ok[0].cases,
+            [{ path: ['json pass', 'passes'], status: 'pass' }],
+            `${label}: each test is reported`,
+          );
+          t.equal(ok[1].ok, true, `${label}: the summary reports ok: true`);
+          t.equal(ok[1].tests, 1, `${label}: the summary counts the group`);
           const failed = await runCli(['test', '--json', ...mode, 'tests/fail.test.ts'], {
             cwd: dir,
           });
           t.equal(failed.result.code, 1, `${label}: failing run still exits nonzero`);
           const notOk = JSON.parse(failed.stdout);
-          t.equal(notOk.ok, false, `${label}: failing run reports ok: false`);
-          t.ok(notOk.output.includes('not ok 1 - json fail'), `${label}: failure is reported`);
-          t.ok(notOk.output.includes('boom'), `${label}: failure details are included`);
+          const [group, summary] = notOk;
+          t.equal(summary.type, 'summary');
+          t.equal(summary.ok, false, `${label}: failing run reports ok: false`);
+          t.equal(summary.failed, 1, `${label}: the summary counts the failure`);
+          t.equal(group.status, 'fail', `${label}: failure is reported`);
+          t.ok(
+            JSON.stringify(group.diagnostics).includes('boom'),
+            `${label}: failure details are included`,
+          );
         }
       },
     );
