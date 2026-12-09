@@ -33,7 +33,17 @@ import { env } from 'fino:process';
 import { parseEventStream, EventSourceReader } from 'fino:net/http/eventstream';
 import { createSignal } from 'fino:signals';
 import { parseRetryAfter } from 'fino:retry';
-import type { StreamEvent, GenerateResult, ModelStream, ModelStreamState } from 'fino:ai/model';
+import type {
+  StreamEvent,
+  GenerateResult,
+  ModelStream,
+  ModelStreamState,
+  ReasoningPart,
+  TextPart,
+  ToolCall,
+  ToolUsePart,
+  Usage,
+} from 'fino:ai/model';
 /**
  * Default Anthropic API base URL.
  *
@@ -339,8 +349,10 @@ export async function assembleResult(events: AsyncIterable<StreamEvent>): Promis
       parts: string[];
     }
   >();
+  const reasoningByIndex = new Map<number, ReasoningPart>();
   let inputTokens = 0;
   let outputTokens = 0;
+  let reasoningTokens: number | undefined;
   let cacheReadInputTokens: number | undefined;
   let cacheCreationInputTokens: number | undefined;
   let localCacheReadInputTokens: number | undefined;
@@ -351,6 +363,22 @@ export async function assembleResult(events: AsyncIterable<StreamEvent>): Promis
       case 'text_delta':
         textByIndex.set(event.index, (textByIndex.get(event.index) ?? '') + event.text);
         break;
+      case 'reasoning_delta': {
+        const part = reasoningByIndex.get(event.index);
+        if (part) part.text += event.text;
+        else reasoningByIndex.set(event.index, { type: 'reasoning', text: event.text });
+        break;
+      }
+      case 'reasoning_end': {
+        let part = reasoningByIndex.get(event.index);
+        if (!part) {
+          part = { type: 'reasoning', text: '' };
+          reasoningByIndex.set(event.index, part);
+        }
+        if (event.signature != null) part.signature = event.signature;
+        if (event.redactedData != null) part.redactedData = event.redactedData;
+        break;
+      }
       case 'tool_call_start':
         toolsByIndex.set(event.index, {
           id: event.id,
@@ -366,6 +394,7 @@ export async function assembleResult(events: AsyncIterable<StreamEvent>): Promis
       case 'usage':
         inputTokens = event.usage.inputTokens;
         outputTokens = event.usage.outputTokens;
+        reasoningTokens = event.usage.reasoningTokens;
         cacheReadInputTokens = event.usage.cacheReadInputTokens;
         cacheCreationInputTokens = event.usage.cacheCreationInputTokens;
         localCacheReadInputTokens = event.usage.localCacheReadInputTokens;
@@ -382,26 +411,42 @@ export async function assembleResult(events: AsyncIterable<StreamEvent>): Promis
     .sort((a, b) => a[0] - b[0])
     .map(([, t]) => t)
     .join('');
-  const toolCalls = [...toolsByIndex.entries()]
+  const toolEntries = [...toolsByIndex.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([, s]) => {
+    .map(([index, s]): [number, ToolCall] => {
       let args: unknown = {};
       try {
         args = JSON.parse(s.parts.join(''));
       } catch {}
-      return {
-        id: s.id,
-        name: s.name,
-        args,
-      };
+      return [index, { id: s.id, name: s.name, args }];
     });
+  const toolCalls = toolEntries.map(([, call]) => call);
+  const reasoningEntries = [...reasoningByIndex.entries()].sort((a, b) => a[0] - b[0]);
+  const reasoning = reasoningEntries.map(([, part]) => part);
   return {
     text,
     toolCalls,
+    ...(reasoning.length > 0
+      ? {
+          reasoning,
+          content: orderContent(
+            reasoningEntries,
+            [...textByIndex.entries()].map(([index, t]): [number, TextPart] => [
+              index,
+              { type: 'text', text: t },
+            ]),
+            toolEntries.map(([index, call]): [number, ToolUsePart] => [
+              index,
+              { type: 'tool_use', ...call },
+            ]),
+          ),
+        }
+      : {}),
     stopReason,
     usage: {
       inputTokens,
       outputTokens,
+      ...(reasoningTokens != null ? { reasoningTokens } : {}),
       ...(cacheReadInputTokens != null ? { cacheReadInputTokens } : {}),
       ...(cacheCreationInputTokens != null ? { cacheCreationInputTokens } : {}),
       ...(localCacheReadInputTokens != null ? { localCacheReadInputTokens } : {}),
@@ -420,6 +465,7 @@ export async function assembleResult(events: AsyncIterable<StreamEvent>): Promis
 export function initialModelStreamState(): ModelStreamState {
   return {
     text: '',
+    reasoning: '',
     usage: {
       inputTokens: 0,
       outputTokens: 0,
@@ -436,12 +482,98 @@ function renderTextByIndex(textByIndex: Map<number, string>): string {
 }
 
 /**
+ * Interleave a turn's parts by provider content index. Providers that share
+ * one index across kinds (OpenAI-compatible streams put reasoning, text, and
+ * the first tool call at index 0) keep reasoning first, then text, then tool
+ * calls, which is the order those parts are generated.
+ */
+function orderContent(
+  reasoning: Array<[number, ReasoningPart]>,
+  text: Array<[number, TextPart]>,
+  tools: Array<[number, ToolUsePart]>,
+): Array<ReasoningPart | TextPart | ToolUsePart> {
+  const ranked: Array<[number, number, ReasoningPart | TextPart | ToolUsePart]> = [];
+  for (const [index, part] of reasoning) ranked.push([index, 0, part]);
+  for (const [index, part] of text) if (part.text) ranked.push([index, 1, part]);
+  for (const [index, part] of tools) ranked.push([index, 2, part]);
+  ranked.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return ranked.map(([, , part]) => part);
+}
+
+/**
+ * Per-stream scratch maps used by `foldModelStreamEvent()`.
+ *
+ * @internal
+ */
+export interface ModelStreamBuffers {
+  /** Answer text accumulated per content index. */
+  text: Map<number, string>;
+  /** Reasoning text accumulated per content index. */
+  reasoning: Map<number, string>;
+}
+
+/**
+ * Create empty fold buffers for one model stream.
+ *
+ * @internal
+ */
+export function createModelStreamBuffers(): ModelStreamBuffers {
+  return { text: new Map(), reasoning: new Map() };
+}
+
+/**
+ * Sum two usage records.
+ *
+ * Required counters always add. An optional counter appears in the sum when
+ * either side reported it, so "reported zero" and "not reported" stay
+ * distinguishable across a multi-step run.
+ *
+ * @internal
+ */
+export function addUsage(a: Usage, b: Usage): Usage {
+  const sum: Usage = {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+  };
+  for (const key of OPTIONAL_USAGE_KEYS) {
+    if (a[key] != null || b[key] != null) sum[key] = (a[key] ?? 0) + (b[key] ?? 0);
+  }
+  return sum;
+}
+
+/**
+ * Subtract usage record `b` from `a`, keeping an optional counter when
+ * either side reported it (the inverse of `addUsage()`).
+ *
+ * @internal
+ */
+export function subUsage(a: Usage, b: Usage): Usage {
+  const diff: Usage = {
+    inputTokens: a.inputTokens - b.inputTokens,
+    outputTokens: a.outputTokens - b.outputTokens,
+  };
+  for (const key of OPTIONAL_USAGE_KEYS) {
+    if (a[key] != null || b[key] != null) diff[key] = (a[key] ?? 0) - (b[key] ?? 0);
+  }
+  return diff;
+}
+
+const OPTIONAL_USAGE_KEYS = [
+  'reasoningTokens',
+  'cacheReadInputTokens',
+  'cacheCreationInputTokens',
+  'localCacheReadInputTokens',
+  'localCacheReadOutputTokens',
+] as const;
+
+/**
  * Incrementally fold one provider event into a retained model stream state.
  *
  * Returns a new state object; the previous state is never mutated, which
- * keeps signal change detection reliable. The caller owns `textByIndex`, a
- * mutable per-stream map of content index to accumulated text that this
- * function updates in place on `text_delta` events. `usage` and `stop` events
+ * keeps signal change detection reliable. The caller owns `buffers`, the
+ * mutable per-stream maps of content index to accumulated answer and
+ * reasoning text, which this function updates in place on `text_delta` and
+ * `reasoning_delta` events. `usage` and `stop` events
  * replace the corresponding fields, an `error` event forces the stop reason
  * to `error`, and tool-call events leave the state unchanged.
  *
@@ -450,14 +582,20 @@ function renderTextByIndex(textByIndex: Map<number, string>): string {
 export function foldModelStreamEvent(
   state: ModelStreamState,
   event: StreamEvent,
-  textByIndex: Map<number, string>,
+  buffers: ModelStreamBuffers,
 ): ModelStreamState {
   switch (event.type) {
     case 'text_delta':
-      textByIndex.set(event.index, (textByIndex.get(event.index) ?? '') + event.text);
+      buffers.text.set(event.index, (buffers.text.get(event.index) ?? '') + event.text);
       return {
         ...state,
-        text: renderTextByIndex(textByIndex),
+        text: renderTextByIndex(buffers.text),
+      };
+    case 'reasoning_delta':
+      buffers.reasoning.set(event.index, (buffers.reasoning.get(event.index) ?? '') + event.text);
+      return {
+        ...state,
+        reasoning: renderTextByIndex(buffers.reasoning),
       };
     case 'usage':
       return {
@@ -506,7 +644,7 @@ export function foldModelStreamEvent(
 export class ModelStreamImpl implements ModelStream {
   #gen: AsyncGenerator<StreamEvent>;
   #state = createSignal<ModelStreamState>(initialModelStreamState());
-  #textByIndex = new Map<number, string>();
+  #buffers = createModelStreamBuffers();
 
   /** Wrap `gen` so its events drive both iteration and the retained state signal. */
   constructor(gen: AsyncGenerator<StreamEvent>) {
@@ -525,7 +663,7 @@ export class ModelStreamImpl implements ModelStream {
   }
 
   #fold(event: StreamEvent): void {
-    this.#state.set((state) => foldModelStreamEvent(state, event, this.#textByIndex));
+    this.#state.set((state) => foldModelStreamEvent(state, event, this.#buffers));
   }
 
   /** Iterate provider events, folding each one into `state` as it is observed. */

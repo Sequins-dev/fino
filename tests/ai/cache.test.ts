@@ -124,6 +124,42 @@ describe('fino:ai/cache', () => {
   });
 });
 
+describe('fino:ai/cache semantic text', () => {
+  it('leaves reasoning out of the text a semantic lookup embeds', async (t) => {
+    const embedded: string[] = [];
+    const embedder = fakeEmbedder();
+    const recording: EmbeddingModel = {
+      ...embedder,
+      embed: (texts: string[]) => {
+        embedded.push(...texts);
+        return embedder.embed(texts);
+      },
+    };
+    const model = cachedModel(fakeModel(), {
+      cache: cache(memoryStore()),
+      semantic: { cache: cache(memoryStore()), embedder: recording, threshold: 0.9 },
+    });
+    await model.generate({
+      messages: [
+        { role: 'user', content: 'What is the refund policy?' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: 'PRIVATE-WORKING', signature: 'SIGNED-BLOB' },
+            { type: 'text', text: 'Thirty days.' },
+          ],
+        },
+        { role: 'user', content: 'And for sale items?' },
+      ],
+    });
+    t.ok(embedded.length > 0, 'the semantic tier embedded the request');
+    for (const text of embedded) {
+      t.equal(/PRIVATE-WORKING|SIGNED-BLOB/.test(text), false, text);
+      t.ok(text.includes('Thirty days.'), 'visible text is still compared');
+    }
+  });
+});
+
 describe('fino:ai/cache exact keys', () => {
   function recordingModel(): Model & { requests: GenerateRequest[] } {
     const model = fakeModel() as Model & { requests: GenerateRequest[]; calls: number };

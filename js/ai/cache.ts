@@ -205,9 +205,15 @@ function partText(value: unknown): string {
   }
 }
 
+/**
+ * The text a semantic lookup compares. Reasoning is left out: it is the
+ * model's private working, often signed or redacted, and says nothing about
+ * what was asked.
+ */
 function contentText(content: GenerateRequest['messages'][number]['content']): string {
   if (typeof content === 'string') return content;
   return content
+    .filter((part) => part.type !== 'reasoning')
     .map((part) => {
       if (part.type === 'text') return part.text;
       if (part.type === 'tool_result')
@@ -275,11 +281,31 @@ function cachedEvents(
 ): StreamEvent[] {
   const result = cachedResult(record, tier, score);
   const out: StreamEvent[] = [];
-  if (result.text) out.push({ type: 'text_delta', index: 0, text: result.text });
-  for (const [index, call] of result.toolCalls.entries()) {
-    out.push({ type: 'tool_call_start', index, id: call.id, name: call.name });
-    out.push({ type: 'tool_call_delta', index, json: JSON.stringify(call.args) });
-    out.push({ type: 'tool_call_end', index });
+  // Replay parts at distinct indexes in their original order so the
+  // reassembled result keeps reasoning, text, and tool calls interleaved.
+  const parts = result.content ?? [
+    ...(result.reasoning ?? []),
+    ...(result.text ? [{ type: 'text' as const, text: result.text }] : []),
+    ...result.toolCalls.map((call) => ({ type: 'tool_use' as const, ...call })),
+  ];
+  for (const [index, part] of parts.entries()) {
+    if (part.type === 'text') {
+      out.push({ type: 'text_delta', index, text: part.text });
+    } else if (part.type === 'tool_use') {
+      out.push({ type: 'tool_call_start', index, id: part.id, name: part.name });
+      out.push({ type: 'tool_call_delta', index, json: JSON.stringify(part.args) });
+      out.push({ type: 'tool_call_end', index });
+    } else {
+      if (part.text) out.push({ type: 'reasoning_delta', index, text: part.text });
+      if (part.signature != null || part.redactedData != null) {
+        out.push({
+          type: 'reasoning_end',
+          index,
+          ...(part.signature != null ? { signature: part.signature } : {}),
+          ...(part.redactedData != null ? { redactedData: part.redactedData } : {}),
+        });
+      }
+    }
   }
   out.push({ type: 'usage', usage: result.usage });
   out.push({ type: 'stop', reason: result.stopReason });

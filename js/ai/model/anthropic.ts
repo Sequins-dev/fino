@@ -49,7 +49,9 @@ import type {
   ModelProvider,
   ModelStream,
   TextPart,
+  ToolUsePart,
   StopReason,
+  ReasoningPart,
   ToolCall,
 } from 'fino:ai/model';
 import type { Pricing } from 'fino:ai/context';
@@ -82,7 +84,20 @@ function mapStopReason(raw: string): StopReason {
       return 'end_turn';
   }
 }
-function convertContentPart(part: { type: string; [k: string]: unknown }): Record<string, unknown> {
+function convertContent(
+  parts: Array<{ type: string; [k: string]: unknown }>,
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const part of parts) {
+    const converted = convertContentPart(part);
+    if (converted !== null) out.push(converted);
+  }
+  return out;
+}
+function convertContentPart(part: {
+  type: string;
+  [k: string]: unknown;
+}): Record<string, unknown> | null {
   if (part.type === 'text') {
     return part.cache
       ? {
@@ -124,6 +139,13 @@ function convertContentPart(part: { type: string; [k: string]: unknown }): Recor
       ...(part.isError ? { is_error: true } : {}),
     };
   }
+  if (part.type === 'reasoning') {
+    if (part.redactedData != null) return { type: 'redacted_thinking', data: part.redactedData };
+    // Anthropic rejects thinking without its signature, so reasoning from
+    // another provider (or a fallback model) is dropped rather than replayed.
+    if (part.signature == null) return null;
+    return { type: 'thinking', thinking: part.text, signature: part.signature };
+  }
   if (part.type === 'document') {
     return {
       type: 'document',
@@ -152,26 +174,17 @@ function buildAnthropicRequest(
       system =
         typeof msg.content === 'string'
           ? msg.content
-          : (
-              msg.content as Array<{
-                type: string;
-                [k: string]: unknown;
-              }>
-            ).map(convertContentPart);
+          : convertContent(msg.content as Array<{ type: string; [k: string]: unknown }>);
       continue;
     }
-    messages.push({
-      role: msg.role,
-      content:
-        typeof msg.content === 'string'
-          ? msg.content
-          : (
-              msg.content as Array<{
-                type: string;
-                [k: string]: unknown;
-              }>
-            ).map(convertContentPart),
-    });
+    const content =
+      typeof msg.content === 'string'
+        ? msg.content
+        : convertContent(msg.content as Array<{ type: string; [k: string]: unknown }>);
+    // A message left empty after dropping unsigned reasoning is omitted:
+    // Anthropic rejects empty content.
+    if (Array.isArray(content) && content.length === 0 && msg.content.length > 0) continue;
+    messages.push({ role: msg.role, content });
   }
   if (req.system != null && system == null) {
     system =
@@ -251,6 +264,8 @@ interface AnthropicStreamState {
       type: string;
       id?: string;
       name?: string;
+      data?: string;
+      signature?: string;
     }
   >;
   inputTokens: number;
@@ -281,9 +296,19 @@ function mapAnthropicEvent(event: SseEvent, state: AnthropicStreamState): Stream
           type: string;
           id?: string;
           name?: string;
+          data?: string;
+          thinking?: string;
+          signature?: string;
         };
       };
-      state.blocks.set(frame.index, frame.content_block);
+      state.blocks.set(frame.index, { ...frame.content_block });
+      if (frame.content_block.type === 'thinking' && frame.content_block.thinking) {
+        results.push({
+          type: 'reasoning_delta',
+          index: frame.index,
+          text: frame.content_block.thinking,
+        });
+      }
       if (frame.content_block.type === 'tool_use') {
         results.push({
           type: 'tool_call_start',
@@ -301,9 +326,16 @@ function mapAnthropicEvent(event: SseEvent, state: AnthropicStreamState): Stream
           type: string;
           text?: string;
           partial_json?: string;
+          thinking?: string;
+          signature?: string;
         };
       };
-      if (frame.delta.type === 'text_delta' && frame.delta.text) {
+      if (frame.delta.type === 'thinking_delta' && frame.delta.thinking) {
+        results.push({ type: 'reasoning_delta', index: frame.index, text: frame.delta.thinking });
+      } else if (frame.delta.type === 'signature_delta' && frame.delta.signature != null) {
+        const block = state.blocks.get(frame.index);
+        if (block) block.signature = (block.signature ?? '') + frame.delta.signature;
+      } else if (frame.delta.type === 'text_delta' && frame.delta.text) {
         results.push({
           type: 'text_delta',
           index: frame.index,
@@ -328,6 +360,14 @@ function mapAnthropicEvent(event: SseEvent, state: AnthropicStreamState): Stream
           type: 'tool_call_end',
           index: frame.index,
         });
+      } else if (block?.type === 'thinking') {
+        results.push({
+          type: 'reasoning_end',
+          index: frame.index,
+          ...(block.signature ? { signature: block.signature } : {}),
+        });
+      } else if (block?.type === 'redacted_thinking' && block.data != null) {
+        results.push({ type: 'reasoning_end', index: frame.index, redactedData: block.data });
       }
       break;
     }
@@ -364,21 +404,39 @@ function normalizeAnthropicResponse(data: Record<string, unknown>): GenerateResu
   const content = (data.content as Array<Record<string, unknown>>) ?? [];
   let text = '';
   const toolCalls: ToolCall[] = [];
+  const reasoning: ReasoningPart[] = [];
+  const ordered: Array<ReasoningPart | TextPart | ToolUsePart> = [];
   for (const block of content) {
     if (block.type === 'text') {
       text += block.text as string;
+      if (block.text) ordered.push({ type: 'text', text: block.text as string });
+    } else if (block.type === 'thinking') {
+      const part: ReasoningPart = {
+        type: 'reasoning',
+        text: (block.thinking as string) ?? '',
+        ...(typeof block.signature === 'string' ? { signature: block.signature } : {}),
+      };
+      reasoning.push(part);
+      ordered.push(part);
+    } else if (block.type === 'redacted_thinking') {
+      const part: ReasoningPart = {
+        type: 'reasoning',
+        text: '',
+        redactedData: block.data as string,
+      };
+      reasoning.push(part);
+      ordered.push(part);
     } else if (block.type === 'tool_use') {
-      toolCalls.push({
-        id: block.id as string,
-        name: block.name as string,
-        args: block.input,
-      });
+      const call = { id: block.id as string, name: block.name as string, args: block.input };
+      toolCalls.push(call);
+      ordered.push({ type: 'tool_use', ...call });
     }
   }
   const usage = (data.usage as Record<string, number>) ?? {};
   return {
     text,
     toolCalls,
+    ...(reasoning.length > 0 ? { reasoning, content: ordered } : {}),
     stopReason: mapStopReason((data.stop_reason as string) ?? 'end_turn'),
     usage: {
       inputTokens: usage.input_tokens ?? 0,
