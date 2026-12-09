@@ -2241,13 +2241,20 @@ export function _closeFetchH2PoolEntryForTest(origin: string): Promise<boolean> 
 export function _resetFetchH2Pool(): Promise<void> {
   return _h2Pool.closeAll();
 }
-/** Close one HttpClient-owned H1/H2/H3 transport slot. @internal */
-export async function _closeFetchPoolSlot(origin: string, slot: string): Promise<void> {
+/**
+ * Close one HttpClient-owned H1/H2/H3 transport slot. Connects in flight are
+ * cancelled unless `options.connecting` is false. @internal
+ */
+export async function _closeFetchPoolSlot(
+  origin: string,
+  slot: string,
+  options: { connecting?: boolean } = {},
+): Promise<void> {
   const prefix = `${_originKey(new URL(origin))}#${slot}#`;
   await Promise.all([
-    _h1Pool.evictWhere((key) => key.startsWith(prefix)),
+    _h1Pool.evictWhere((key) => key.startsWith(prefix), options),
     _h2Pool.evictPrefix(prefix),
-    _h3Pool.evictWhere((key) => key.startsWith(`${slot}|${_originKey(new URL(origin))}|`)),
+    _h3Pool.evictWhere((key) => key.startsWith(`${slot}|${_originKey(new URL(origin))}|`), options),
   ]);
 }
 /** Inspect an HttpClient-owned H1 slot for focused pool tests. @internal */

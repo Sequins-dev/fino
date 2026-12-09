@@ -56,6 +56,32 @@ describe('HTTP/3 close while connecting', () => {
     t.equal(open.size, 0, 'the endpoint is closed');
   });
 
+  it('lets a QUIC connect in flight finish across a reconnect', async (t) => {
+    if (!quicAvailable) return t.ok(true, 'QUIC unavailable on this host');
+    const client = new HttpClient({ protocols: ['h3'] });
+    const { result, open } = await trackEndpoints(async ({ open, connecting }) => {
+      const session = await client.session('https://127.0.0.1:1', { protocol: 'h3' });
+      let settled: string | undefined;
+      const pending = session.webtransport('/').then(
+        () => 'connected',
+        (error: Error) => (settled = error.message),
+      );
+      await connecting;
+      await session.reconnect({ reason: 'test' });
+      // The connect is waiting out its handshake timeout, so nothing but the
+      // reconnect could settle it within this window.
+      await timeout(200);
+      const afterReconnect = { settled, open: open.size };
+      await session.close();
+      await pending;
+      return afterReconnect;
+    });
+    await client.close();
+    t.equal(result.settled, undefined, 'the reconnect does not fail the connect');
+    t.equal(result.open, 1, 'its endpoint stays open');
+    t.equal(open.size, 0, 'closing the session then ends it');
+  });
+
   it('starts no QUIC connect for a WebTransport closed before it connected', async (t) => {
     if (!quicAvailable) return t.ok(true, 'QUIC unavailable on this host');
     const { open } = await trackEndpoints(async () => {
