@@ -177,7 +177,10 @@ function encodeArray(
  *   control how a request runs, not what it asks for;
  * - a value with a `toJSON()` method (a `Date`, a compiled schema) is keyed by
  *   what that method returns, as `JSON.stringify` would encode it;
- * - byte views and `ArrayBuffer`s become `{ "$bytes": "<base64>" }`.
+ * - `Uint8Array`s and `ArrayBuffer`s become `{ "$bytes": "<base64>" }`; any
+ *   other byte view adds its type, `{ "$bytes": "<base64>", "$type":
+ *   "Float32Array" }`, so equal bytes in different element types never share
+ *   an identity.
  *
  * Anything else that is not plain data — a `Map`, a class instance, a
  * bigint, a non-finite number, a cycle — still throws `TypeError`, so a
@@ -193,9 +196,9 @@ function projectKeyValue(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (typeof AbortSignal !== 'undefined' && value instanceof AbortSignal) return OMIT;
   if (ArrayBuffer.isView(value)) {
-    return {
-      $bytes: encodeBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)),
-    };
+    const $bytes = encodeBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    const $type = Object.prototype.toString.call(value).slice(8, -1);
+    return $type === 'Uint8Array' ? { $bytes } : { $bytes, $type };
   }
   if (value instanceof ArrayBuffer) return { $bytes: encodeBase64(new Uint8Array(value)) };
   const toJSON = (value as { toJSON?: unknown }).toJSON;

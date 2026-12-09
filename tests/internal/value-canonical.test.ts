@@ -132,6 +132,22 @@ describe('internal:value/canonical canonicalKey', () => {
     t.deepEqual(JSON.parse(key).named, { signal: 'SIGTERM' });
   });
 
+  it('distinguishes byte views of different element types', (t) => {
+    const bytes = new Uint8Array([0, 0, 128, 63]);
+    const floats = new Float32Array([1]);
+    t.notEqual(canonicalKey({ v: bytes }), canonicalKey({ v: floats }));
+    t.equal(canonicalKey({ v: floats }), '{"v":{"$bytes":"AACAPw==","$type":"Float32Array"}}');
+    t.equal(
+      canonicalKey({ v: new DataView(bytes.buffer) }),
+      '{"v":{"$bytes":"AACAPw==","$type":"DataView"}}',
+    );
+    t.equal(
+      canonicalKey({ v: bytes }),
+      canonicalKey({ v: bytes.buffer }),
+      'raw bytes stay untyped',
+    );
+  });
+
   it('still refuses non-plain values without a JSON form', (t) => {
     t.throws(() => canonicalKey({ m: new Map() }), TypeError);
     t.throws(() => canonicalKey({ s: new Set([1]) }), TypeError);
