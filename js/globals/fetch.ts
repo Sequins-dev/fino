@@ -167,6 +167,12 @@ export interface FetchResponseMetadata {
   localAddress: unknown | null;
   remoteAddress: unknown | null;
   alpnProtocol: string | null;
+  /**
+   * Resolves once the transport has delivered the whole body and rejects when
+   * its stream or connection fails, without anything reading the body. Absent
+   * where the transport only learns that by reading (HTTP/1.1).
+   */
+  bodyClosed?: Promise<void> | null;
 }
 /** Read transport metadata recorded by the fetch implementation. @internal */
 export function _getFetchResponseMetadata(response: Response): FetchResponseMetadata | null {
@@ -1021,6 +1027,9 @@ async function _singleFetchH3(
         localAddress: entry.conn.localAddress,
         remoteAddress: entry.conn.remoteAddress,
         alpnProtocol: 'h3',
+        bodyClosed:
+          ((response as any).__h3Body as { closed?: Promise<void> } | null | undefined)?.closed ??
+          null,
       });
       return built;
     } catch (error) {

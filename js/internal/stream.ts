@@ -3641,13 +3641,20 @@ export interface ReadAheadOptions<T> {
   size?: (value: T) => number;
   /** Observe each value as it leaves the source, before it is queued. */
   onValue?: (value: T) => void;
+  /**
+   * Rejects when the source fails out of band, even while no read is pending.
+   * Lets a full `ReadAhead` report the failure without reading further ahead.
+   */
+  failure?: Promise<unknown> | null;
 }
 /**
  * Bounded eager pump from a pull source into a `Channel`.
  *
  * Reads the source ahead of its consumer until `highWaterMark` worth of values
  * is queued, so the source's end or failure is observed even when nobody is
- * reading. `settled` resolves once the source has ended, failed, or been
+ * reading. Once that much is queued the pump stops reading, keeping the
+ * source's backpressure tied to the consumer; a `failure` promise still
+ * reports the source failing then. `settled` resolves once the source has ended, failed, or been
  * cancelled; queued values remain readable afterward and a source failure is
  * delivered to the consumer after them. `cancel()` drops queued values, cancels
  * the source (resolving a pending read), and makes later receives reject with
@@ -3675,6 +3682,10 @@ export class ReadAhead<T> {
       ...(options.size === undefined ? {} : { size: options.size }),
     });
     this.#onValue = options.onValue ?? null;
+    options.failure?.then(undefined, (error: unknown) => {
+      if (this.#state !== 'pumping') return;
+      this.#finish('failed', error instanceof Error ? error : new Error(String(error)));
+    });
     void this.#pump();
   }
   /** `'pumping'` until the source ends, fails, or is cancelled. */

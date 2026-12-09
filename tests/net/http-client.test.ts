@@ -2254,76 +2254,116 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
       listener.close();
     }
   });
-  it(
-    'h2: a connection dying under an unread body releases its stream slot',
-    { skip: skipH2 },
-    async (t) => {
-      await _resetFetchH2Pool();
-      // Raw h2 peer. The first connection answers stream 1 with HEADERS and an
-      // unterminated DATA frame, then dies; later connections answer stream 1
-      // with a complete header-only 200.
-      const context = createTlsServerContext({ cert: CERT_PATH, key: KEY_PATH, alpn: ['h2'] });
-      const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
-      const port = (listener.address as { port: number }).port;
-      const settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
-      // HPACK 0x88 is the static-table `:status: 200`.
-      const headers = (flags: number) => [0, 0, 1, 1, flags, 0, 0, 0, 1, 0x88];
-      const data = [0, 0, 7, 0, 0, 0, 0, 0, 1, ...new TextEncoder().encode('partial')];
-      let connections = 0;
-      const served = (async () => {
-        while (true) {
-          const tcp = await listener.accept();
-          if (tcp === null) return;
-          const index = connections++;
-          const peer = await TlsSocket.accept(tcp.fd, context.ctx);
-          const [reader, writer] = peer.split();
-          await writer.write(new Uint8Array(settings));
-          await writer.flush();
-          await readUntil(reader, hasH2Headers);
-          const frames = index === 0 ? [...headers(0x4), ...data] : headers(0x5);
-          await writer.write(new Uint8Array(frames));
-          await writer.flush();
-          if (index === 0) {
-            peer.close();
-            continue;
-          }
-          void (async () => {
-            try {
-              for await (const _ of reader);
-            } catch {}
-          })();
-        }
-      })();
-      void served.catch(() => {});
-      const client = new HttpClient({
-        baseUrl: `https://127.0.0.1:${port}`,
-        protocols: ['h2'],
-        connections: 1,
-        maxConcurrentStreams: 1,
-        tls: { rejectUnauthorized: false },
-      });
-      try {
-        const session = await client.session('/');
-        const first = await session.request({ path: '/unread' });
-        t.equal(first.protocol, 'h2');
-        const queued = session.request({ path: '/queued' });
-        const second = await withTimeout(queued, 'queued H2 request stayed stranded', 5e3);
-        t.equal(second.status, 200, 'the queued request proceeds on a new connection');
-        await second.close();
-        t.equal(connections, 2);
-        await t.rejects(
-          () => first.text(),
-          /H2 connection closed/,
-          'the unread body reports the dead connection',
-        );
-        t.equal(session.capacity.active, 0, 'no slot is still held');
-      } finally {
-        await client.close();
-        await withTimeout(_resetFetchH2Pool(), 'resetting the h2 pool hung', 5e3);
-        listener.close();
-      }
+  for (const variant of [
+    { label: 'releases its stream slot', first: [7], more: [] },
+    // 80 KiB fills the read-ahead window, so the client is not reading the
+    // stream when it fails; only the stream reporting its failure frees the
+    // slot. The first 65,535 bytes use up h2's initial window; the rest waits
+    // for the client's WINDOW_UPDATE.
+    {
+      label: 'releases its slot past the read-ahead window',
+      first: [16_384, 16_384, 16_384, 16_383],
+      more: [16_384],
     },
-  );
+  ]) {
+    it(
+      `h2: a connection dying under an unread body ${variant.label}`,
+      { skip: skipH2 },
+      async (t) => {
+        await _resetFetchH2Pool();
+        // Raw h2 peer. The first connection answers stream 1 with HEADERS and an
+        // unterminated DATA frame, then dies; later connections answer stream 1
+        // with a complete header-only 200.
+        const context = createTlsServerContext({ cert: CERT_PATH, key: KEY_PATH, alpn: ['h2'] });
+        const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+        const port = (listener.address as { port: number }).port;
+        const settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+        // HPACK 0x88 is the static-table `:status: 200`.
+        const headers = (flags: number) => [0, 0, 1, 1, flags, 0, 0, 0, 1, 0x88];
+        const dataFrames = (sizes: number[]) =>
+          sizes.flatMap((size) => [
+            0,
+            size >> 8,
+            size & 0xff,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            ...new Uint8Array(size),
+          ]);
+        const hasWindowUpdate = (bytes: Uint8Array) => {
+          for (let offset = 0; offset + 9 <= bytes.byteLength; ) {
+            if (bytes[offset + 3] === 0x8) return true;
+            offset += 9 + ((bytes[offset]! << 16) | (bytes[offset + 1]! << 8) | bytes[offset + 2]!);
+          }
+          return false;
+        };
+        let connections = 0;
+        const served = (async () => {
+          while (true) {
+            const tcp = await listener.accept();
+            if (tcp === null) return;
+            const index = connections++;
+            const peer = await TlsSocket.accept(tcp.fd, context.ctx);
+            const [reader, writer] = peer.split();
+            await writer.write(new Uint8Array(settings));
+            await writer.flush();
+            await readUntil(reader, hasH2Headers);
+            const frames =
+              index === 0 ? [...headers(0x4), ...dataFrames(variant.first)] : headers(0x5);
+            await writer.write(new Uint8Array(frames));
+            await writer.flush();
+            if (index === 0) {
+              if (variant.more.length > 0) {
+                await readUntil(reader, hasWindowUpdate);
+                await writer.write(new Uint8Array(dataFrames(variant.more)));
+                await writer.flush();
+                // Let the client take it in before the connection dies.
+                await loop.timeout(100);
+              }
+              peer.close();
+              continue;
+            }
+            void (async () => {
+              try {
+                for await (const _ of reader);
+              } catch {}
+            })();
+          }
+        })();
+        void served.catch(() => {});
+        const client = new HttpClient({
+          baseUrl: `https://127.0.0.1:${port}`,
+          protocols: ['h2'],
+          connections: 1,
+          maxConcurrentStreams: 1,
+          tls: { rejectUnauthorized: false },
+        });
+        try {
+          const session = await client.session('/');
+          const first = await session.request({ path: '/unread' });
+          t.equal(first.protocol, 'h2');
+          const queued = session.request({ path: '/queued' });
+          const second = await withTimeout(queued, 'queued H2 request stayed stranded', 5e3);
+          t.equal(second.status, 200, 'the queued request proceeds on a new connection');
+          await second.close();
+          t.equal(connections, 2);
+          await t.rejects(
+            () => first.text(),
+            /H2 connection closed/,
+            'the unread body reports the dead connection',
+          );
+          t.equal(session.capacity.active, 0, 'no slot is still held');
+        } finally {
+          await client.close();
+          await withTimeout(_resetFetchH2Pool(), 'resetting the h2 pool hung', 5e3);
+          listener.close();
+        }
+      },
+    );
+  }
   it('cancels a body left unread past unreadBodyTimeoutMs and frees its slot', async (t) => {
     const gate = Promise.withResolvers<void>();
     let cancelled = 0;
@@ -2445,6 +2485,160 @@ describe('HttpClient unread response bodies', { exclusive: true }, () => {
       await client.close();
       await server.close();
     }
+  });
+  it('rejects a negative or NaN unreadBodyTimeoutMs', (t) => {
+    for (const value of [-1, Number.NaN]) {
+      t.throws(
+        () => normalizeHttpClientTimeouts({ unreadBodyTimeoutMs: value }),
+        RangeError,
+        `${value} is rejected`,
+      );
+      t.throws(() => new HttpClient({ timeouts: { unreadBodyTimeoutMs: value } }), RangeError);
+    }
+    t.deepEqual(normalizeHttpClientTimeouts({ unreadBodyTimeoutMs: Infinity }), {
+      unreadBodyTimeoutMs: Infinity,
+    });
+  });
+  it('does not cut off a slow consumer once it starts reading', async (t) => {
+    const server = serveHttp({ port: 0 }, (async () => {
+      return new Response({
+        [Symbol.asyncIterator]: async function* () {
+          // The body stays open between chunks, so only the timer could end it.
+          for (let i = 0; i < 3; i++) {
+            yield new TextEncoder().encode(`c${i};`);
+            await loop.timeout(100);
+          }
+        },
+      } as never);
+    }) as never);
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      timeouts: { unreadBodyTimeoutMs: 50 },
+    });
+    try {
+      const response = await client.request('/');
+      let text = '';
+      for await (const chunk of response.body!) {
+        text += new TextDecoder().decode(chunk);
+        // Per-chunk work longer than the unread-body timeout.
+        await loop.timeout(150);
+      }
+      t.equal(text, 'c0;c1;c2;', 'every chunk arrives');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+  it('keeps TCP backpressure on an unread HTTP/1.1 body instead of buffering it', async (t) => {
+    const chunk = new Uint8Array(64 * 1024);
+    const total = 64 * 1024 * 1024;
+    let produced = 0;
+    const server = serveHttp({ port: 0 }, (async () => {
+      return new Response({
+        [Symbol.asyncIterator]: async function* () {
+          while (produced < total) {
+            produced += chunk.byteLength;
+            yield chunk;
+          }
+        },
+      } as never);
+    }) as never);
+    const client = new HttpClient({
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      timeouts: { unreadBodyTimeoutMs: Infinity },
+    });
+    try {
+      const response = await client.request('/');
+      await loop.timeout(300);
+      // Kernel socket buffers (a few MiB on Linux loopback) plus the small
+      // read-ahead window; a 16 MiB read-ahead would pass 12 MiB on any kernel.
+      t.ok(
+        produced < 12 * 1024 * 1024,
+        `the server stayed blocked (${produced} of ${total} bytes)`,
+      );
+      let received = 0;
+      for await (const part of response.body!) received += part.byteLength;
+      t.equal(received, total, 'the whole body still arrives once read');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+  it(
+    'releases the slot when an h3 server vanishes under an unread body',
+    { skip: skipH3 },
+    async (t) => {
+      const fixture = new URL('../fixtures/h3-stalled-body-server.ts', import.meta.url).pathname;
+      const proc = new Process(execPath, ['run', fixture, CERT_PATH, KEY_PATH]);
+      proc.stdin.close();
+      const client = new HttpClient({
+        protocols: ['h3'],
+        tls: { rejectUnauthorized: false },
+        connections: 1,
+        maxConcurrentStreams: 1,
+        timeouts: { unreadBodyTimeoutMs: Infinity },
+      });
+      try {
+        const stdout = proc.stdout[Symbol.asyncIterator]();
+        let banner = '';
+        while (!/port \d+\n/.test(banner)) {
+          const next = await withTimeout(stdout.next(), 'the h3 server never started', 10e3);
+          if (next.done) throw new Error(`the h3 server exited: ${banner}`);
+          banner += new TextDecoder().decode(next.value);
+        }
+        const port = Number(/port (\d+)/.exec(banner)![1]);
+        const session = await client.session(`https://127.0.0.1:${port}`, { protocol: 'h3' });
+        // The per-request QUIC idle timeout bounds how long a silent peer lasts.
+        const first = await session.request({
+          path: '/stalled',
+          quic: { connection: { maxIdleTimeoutMs: 1_000 } },
+        });
+        t.equal(first.protocol, 'h3');
+        const killedAt = performance.now();
+        proc.kill(9);
+        await withTimeout(
+          (async () => {
+            while (session.capacity.active !== 0) await loop.timeout(20);
+          })(),
+          'the dead connection kept the unread body slot',
+          8e3,
+        );
+        t.ok(
+          performance.now() - killedAt < 5_000,
+          'the slot is released on the request idle timeout, not a default',
+        );
+        await t.rejects(() => first.text(), undefined, 'the unread body reports the failure');
+      } finally {
+        proc.kill(9);
+        await withTimeout(proc.wait(), 'the h3 server did not exit', 5e3).catch(() => {});
+        await client.close();
+      }
+    },
+  );
+  it('keeps a claimed body readable through garbage collection', async (t) => {
+    const fixture = new URL('../fixtures/http-client-claimed-body-gc.ts', import.meta.url).pathname;
+    const proc = new Process(execPath, ['run', fixture], {
+      env: { ...env, FINO_ALLOW_NATIVES_SYNTAX: '1' },
+    });
+    proc.stdin.close();
+    const decoder = new TextDecoder();
+    const readAll = async (stream: AsyncIterable<Uint8Array>) => {
+      let text = '';
+      for await (const chunk of stream) text += decoder.decode(chunk, { stream: true });
+      return text;
+    };
+    const output = Promise.all([readAll(proc.stdout), readAll(proc.stderr)]);
+    const bound = loop.timeout(20_000);
+    const exited = await Promise.race([proc.wait().then(() => true), bound.then(() => false)]);
+    bound.cancel();
+    if (!exited) proc.kill();
+    const [stdout, stderr] = await output;
+    t.ok(exited, 'the fixture exited within 20s');
+    t.deepEqual(
+      stdout.trim().split('\n'),
+      ['body ok c0;c1;c2;c3;c4;', 'fetch ok c0;c1;c2;c3;c4;'],
+      stderr,
+    );
   });
   it('releases the slot when an unread response is garbage-collected', async (t) => {
     const fixture = new URL('../fixtures/http-client-collected-body.ts', import.meta.url).pathname;

@@ -1522,6 +1522,45 @@ describe('ReadAhead', () => {
     t.deepEqual(await ahead.receive(), { done: false, value: 'a' });
     await t.rejects(() => ahead.receive(), /transport died/);
   });
+  it('reports an out-of-band failure while full and not reading', async (t) => {
+    const scripted = scriptedSource<string>();
+    const failure = Promise.withResolvers<void>();
+    const ahead = new ReadAhead(scripted.source, {
+      highWaterMark: 1,
+      failure: failure.promise,
+    });
+    scripted.push('a');
+    scripted.push('b');
+    // 'a' is queued and the pump holds 'b' waiting for room: no read is pending.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    t.equal(ahead.state, 'pumping');
+    failure.reject(new Error('connection lost'));
+    await ahead.settled;
+    t.equal(ahead.state, 'failed', 'the failure is seen without another read');
+    const received: string[] = [];
+    let failed: unknown = null;
+    try {
+      for (let r = await ahead.receive(); !r.done; r = await ahead.receive())
+        received.push(r.value);
+    } catch (error) {
+      failed = error;
+    }
+    t.deepEqual(
+      received,
+      ['a', 'b'],
+      'values that left the source before the failure stay readable',
+    );
+    t.ok(/connection lost/.test(String(failed)), 'then the failure is delivered');
+  });
+  it('ignores an out-of-band failure after it was cancelled', async (t) => {
+    const scripted = scriptedSource<string>();
+    const failure = Promise.withResolvers<void>();
+    const ahead = new ReadAhead(scripted.source, { highWaterMark: 1, failure: failure.promise });
+    await ahead.cancel();
+    failure.reject(new Error('late'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    t.equal(ahead.state, 'cancelled');
+  });
   it('wraps a non-Error failure', async (t) => {
     const ahead = new ReadAhead<string>(
       { read: () => Promise.reject('plain'), cancel() {} },

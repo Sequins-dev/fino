@@ -13,7 +13,8 @@ import type { HttpClientTimeouts } from '../../../net/http/client.ts';
  * Resolve deprecated `HttpClientTimeouts` aliases into the canonical
  * `...TimeoutMs` keys, dropping unset phases.
  *
- * The `Ms` spelling wins when a caller passes both. Used by `HttpClient` and
+ * The `Ms` spelling wins when a caller passes both. Throws a `RangeError` for a
+ * negative or NaN `unreadBodyTimeoutMs`. Used by `HttpClient` and
  * `fino:load` so every consumer reads one shape.
  *
  * ```ts no_run
@@ -35,7 +36,16 @@ export function normalizeHttpClientTimeouts(
   if (headers !== undefined) out.headersTimeoutMs = headers;
   if (bodyIdle !== undefined) out.bodyIdleTimeoutMs = bodyIdle;
   if (total !== undefined) out.timeoutMs = total;
-  if (input.unreadBodyTimeoutMs !== undefined) out.unreadBodyTimeoutMs = input.unreadBodyTimeoutMs;
+  const unread = input.unreadBodyTimeoutMs;
+  if (unread !== undefined) {
+    // Infinity disables the timeout; NaN or a negative value would fire at once.
+    if (typeof unread !== 'number' || Number.isNaN(unread) || unread < 0) {
+      throw new RangeError(
+        `unreadBodyTimeoutMs must be a non-negative number or Infinity, got ${String(unread)}`,
+      );
+    }
+    out.unreadBodyTimeoutMs = unread;
+  }
   return out;
 }
 
