@@ -13,7 +13,7 @@ import { describe, it } from 'fino:test/test';
 import { MemoryFileSystem } from 'fino:file/memory';
 import { tensor } from 'fino:tensor';
 import { encodeSafetensors } from 'fino:tensor/io';
-import type { HubFile, HubFileInfo, RepoRef } from 'fino:model/hub';
+import type { FetchOptions, HubFile, HubFileInfo, RepoRef } from 'fino:model/hub';
 import { ModelFileError, UnsupportedModelError } from 'internal:llm/errors';
 import { hubModelFiles, localModelFiles, type ModelHub } from 'internal:llm/files';
 import { hfWeights, openHfCheckpoint, readHfMetadata } from 'internal:llm/hf';
@@ -102,13 +102,26 @@ async function local(repo: Repo) {
   return localModelFiles('/model', { fs });
 }
 
-/** A fake hub serving `repo` at commit `c0ffee`, recording what it is asked for. */
+function hex(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * A fake hub serving `repo` at commit `c0ffee`, recording what it is asked
+ * for. Like the real cache, it stores each file as `/cache/blobs/<sha256>`,
+ * a path with no extension. A name in `hold` is not delivered until
+ * `release(name)` is called or the download's signal aborts.
+ */
 class FakeHub implements ModelHub {
   readonly fs = new MemoryFileSystem();
   readonly downloads: string[] = [];
+  readonly signals: (AbortSignal | undefined)[] = [];
   readonly refs: RepoRef[] = [];
+  readonly blobs = new Map<string, string>();
+  readonly hold = new Set<string>();
   resolves = 0;
   failNext = new Set<string>();
+  #released = new Map<string, () => void>();
   #repo: Repo;
 
   constructor(repo: Repo) {
@@ -116,8 +129,29 @@ class FakeHub implements ModelHub {
   }
 
   async init(): Promise<this> {
-    await writeRepo(this.fs, '/blobs', this.#repo);
+    await this.fs.mkdir('/cache');
+    await this.fs.mkdir('/cache/blobs');
+    for (const [name, value] of Object.entries(this.#repo)) {
+      const bytes = value instanceof Uint8Array ? value.slice() : encode(value);
+      const path = `/cache/blobs/${hex(await crypto.subtle.digest('SHA-256', bytes))}`;
+      await this.fs.writeFile(path, bytes);
+      this.blobs.set(name, path);
+    }
     return this;
+  }
+
+  /** Deliver a held download. */
+  release(name: string): void {
+    this.hold.delete(name);
+    this.#released.get(name)?.();
+  }
+
+  #held(name: string, signal: AbortSignal | undefined): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.#released.set(name, resolve);
+      if (signal?.aborted) reject(signal.reason);
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
   }
 
   async resolveRevision(ref: RepoRef): Promise<string> {
@@ -131,10 +165,12 @@ class FakeHub implements ModelHub {
     return Object.keys(this.#repo).map((name) => ({ name, size: null, sha256: null }));
   }
 
-  async download(ref: RepoRef, name: string): Promise<HubFile> {
+  async download(ref: RepoRef, name: string, options: FetchOptions = {}): Promise<HubFile> {
     this.refs.push(ref);
     this.downloads.push(name);
+    this.signals.push(options.signal);
     await Promise.resolve();
+    if (this.hold.has(name)) await this.#held(name, options.signal);
     if (this.failNext.delete(name)) throw new Error(`transfer of ${name} failed`);
     return {
       type: 'model',
@@ -142,7 +178,7 @@ class FakeHub implements ModelHub {
       revision: ref.revision ?? 'main',
       commit: 'c0ffee',
       name,
-      path: `/blobs/${name}`,
+      path: this.blobs.get(name)!,
       sha256: '',
       size: 0,
       cached: false,
@@ -177,7 +213,8 @@ describe('model files', () => {
       files.path('config.json'),
       files.path('config.json'),
     ]);
-    t.equal(first, '/blobs/config.json');
+    t.equal(first, hub.blobs.get('config.json'));
+    t.match(first, /^\/cache\/blobs\/[0-9a-f]{64}$/, 'a cache path has no extension');
     t.equal(second, first);
     t.deepEqual(hub.downloads, ['config.json'], 'concurrent requests share one download');
     t.ok(
@@ -189,7 +226,68 @@ describe('model files', () => {
 
     hub.failNext.add('tokenizer.json');
     t.match(String(await caught(() => files.path('tokenizer.json'))), /transfer of tokenizer/);
-    t.equal(await files.path('tokenizer.json'), '/blobs/tokenizer.json', 'a failure is retried');
+    t.equal(
+      await files.path('tokenizer.json'),
+      hub.blobs.get('tokenizer.json'),
+      'a failure is retried',
+    );
+    t.deepEqual(hub.downloads, ['config.json', 'tokenizer.json', 'tokenizer.json']);
+  });
+
+  it('lets one of several waiters abort without cancelling the shared download', async (t) => {
+    const hub = await new FakeHub(await fullRepo()).init();
+    const files = await hubModelFiles(hub, { repo: 'org/model' }, { fs: hub.fs });
+    hub.hold.add('config.json');
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = files.path('config.json', { signal: first.signal });
+    const b = files.path('config.json', { signal: second.signal });
+    await Promise.resolve();
+    first.abort(new Error('first gave up'));
+    t.match(String(await caught(() => a)), /first gave up/, 'the aborting waiter stops waiting');
+    t.ok(!hub.signals[0]!.aborted, 'the download continues for the other waiter');
+    hub.release('config.json');
+    t.equal(await b, hub.blobs.get('config.json'));
+    t.deepEqual(hub.downloads, ['config.json'], 'still one download');
+    t.equal(await files.path('config.json'), hub.blobs.get('config.json'), 'the result is kept');
+    t.deepEqual(hub.downloads, ['config.json']);
+  });
+
+  it('aborts the download once every waiter has aborted, and retries on the next request', async (t) => {
+    const hub = await new FakeHub(await fullRepo()).init();
+    const files = await hubModelFiles(hub, { repo: 'org/model' }, { fs: hub.fs });
+    hub.hold.add('config.json');
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = files.path('config.json', { signal: first.signal });
+    const b = files.path('config.json', { signal: second.signal });
+    await Promise.resolve();
+    first.abort(new Error('first gave up'));
+    await caught(() => a);
+    t.ok(!hub.signals[0]!.aborted);
+    second.abort(new Error('second gave up'));
+    t.match(String(await caught(() => b)), /second gave up/);
+    t.ok(hub.signals[0]!.aborted, 'the shared download is aborted');
+
+    hub.release('config.json');
+    t.equal(await files.path('config.json'), hub.blobs.get('config.json'));
+    t.deepEqual(hub.downloads, ['config.json', 'config.json'], 'the abandoned download restarts');
+    t.ok(!hub.signals[1]!.aborted);
+  });
+
+  it("honours a later waiter's signal and an unsignalled waiter pins the download", async (t) => {
+    const hub = await new FakeHub(await fullRepo()).init();
+    const files = await hubModelFiles(hub, { repo: 'org/model' }, { fs: hub.fs });
+    hub.hold.add('config.json');
+    const pinned = files.path('config.json');
+    const later = new AbortController();
+    const waiting = files.path('config.json', { signal: later.signal });
+    await Promise.resolve();
+    later.abort(new Error('later gave up'));
+    t.match(String(await caught(() => waiting)), /later gave up/, 'the later signal is honoured');
+    t.ok(!hub.signals[0]!.aborted, 'a waiter without a signal keeps the download alive');
+    hub.release('config.json');
+    t.equal(await pinned, hub.blobs.get('config.json'));
   });
 });
 
@@ -484,6 +582,7 @@ describe('openHfCheckpoint', () => {
     );
     hub.downloads.length = 0;
     await using checkpoint = await openHfCheckpoint(files);
+    t.notEqual(checkpoint.index, null, 'the extensionless index blob is opened as an index');
     t.deepEqual(hub.downloads, [
       'model.safetensors.index.json',
       'model-00001-of-00002.safetensors',
@@ -491,6 +590,19 @@ describe('openHfCheckpoint', () => {
     ]);
     t.ok(!hub.downloads.includes('pytorch_model.bin'), 'the pickle is never fetched');
     t.deepEqual(Array.from(new Float32Array((await checkpoint.readTensor('b')).buffer)), [3, 4, 5]);
+    t.deepEqual(Array.from(new Float32Array((await checkpoint.readTensor('a')).buffer)), [1, 2]);
+  });
+
+  it('opens a single-file hub checkpoint from its extensionless blob', async (t) => {
+    using w = tensor([7, 8], { dtype: 'f32' });
+    const hub = await new FakeHub({
+      'config.json': {},
+      'model.safetensors': await encodeSafetensors({ w }),
+    }).init();
+    const files = await hubModelFiles(hub, { repo: 'org/model' }, { fs: hub.fs });
+    await using checkpoint = await openHfCheckpoint(files);
+    t.equal(checkpoint.index, null);
+    t.deepEqual(Array.from(new Float32Array((await checkpoint.readTensor('w')).buffer)), [7, 8]);
   });
 
   it('opens a single-file local checkpoint', async (t) => {

@@ -278,6 +278,48 @@ describe('openSafetensorsCheckpoint', () => {
     t.match(String(failing), /cannot fetch model-00001/);
   });
 
+  it('opens a path whose name does not say its kind when told the kind', async (t) => {
+    const fs = new MemoryFileSystem();
+    await sharded(fs, '/src');
+    await fs.mkdir('/blobs');
+    await fs.rename('/src/model.safetensors.index.json', '/blobs/0f1e');
+    await fs.rename('/src/model-00001-of-00002.safetensors', '/blobs/2d3c');
+    const locateShard = (shard: string) => `/src/${shard}`;
+    const guessed = await refusal(() =>
+      openSafetensorsCheckpoint('/blobs/0f1e', { fs, locateShard }),
+    );
+    t.match(guessed.message, /header claims/, 'auto reads an extensionless index as a single file');
+    {
+      await using checkpoint = await openSafetensorsCheckpoint('/blobs/0f1e', {
+        fs,
+        kind: 'index',
+        locateShard: (shard) =>
+          shard === 'model-00001-of-00002.safetensors' ? '/blobs/2d3c' : locateShard(shard),
+      });
+      t.equal(checkpoint.shards.length, 2);
+      t.deepEqual(
+        Array.from(new Float32Array((await checkpoint.readTensor('c')).buffer)),
+        [7, 8, 9],
+      );
+    }
+    {
+      await using checkpoint = await openSafetensorsCheckpoint('/blobs/2d3c', { fs, kind: 'file' });
+      t.equal(checkpoint.index, null);
+      t.deepEqual(
+        checkpoint.tensors.map((info) => info.name),
+        ['a', 'b'],
+      );
+    }
+    using x = tensor([1], { dtype: 'f32' });
+    await write(fs, '/src/model.safetensors', { x });
+    const notAnIndex = await refusal(() =>
+      openSafetensorsCheckpoint('/src/model.safetensors', { fs, kind: 'index' }),
+    );
+    t.equal(notAnIndex.code, 'syntax', 'kind is not second-guessed');
+    const notADir = await caught(() => openSafetensorsCheckpoint('/src', { fs, kind: 'file' }));
+    t.ok(notADir instanceof Error, 'an explicit kind does not look inside a directory');
+  });
+
   it('reports a missing path as the file system does', async (t) => {
     const error = await caught(() =>
       openSafetensorsCheckpoint('/none', { fs: new MemoryFileSystem() }),
