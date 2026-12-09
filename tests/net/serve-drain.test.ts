@@ -910,7 +910,7 @@ describe('serve() forced close native lifetime stress', () => {
         const paths = ['/late', '/stream', '/big', '/trailers', '/fast'];
         // Headers only: response bodies are never read, so large writes stall.
         const pending = new Set<string>();
-        const track = (label: string, request: Promise<Response>) => {
+        const track = (label: string, request: Promise<{ status: number }>) => {
           pending.add(label);
           return request.then((r) => r.status).finally(() => pending.delete(label));
         };
