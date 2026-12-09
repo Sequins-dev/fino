@@ -166,7 +166,7 @@
   "js/security/jwt.ts": 14,
   "js/security/oauth.ts": 4,
   "js/storage.ts": 3,
-  "js/store.ts": 2,
+  "js/store.ts": 1,
   "js/task.ts": 12,
   "js/task/durable.ts": 2,
   "js/test/assert.ts": 1,

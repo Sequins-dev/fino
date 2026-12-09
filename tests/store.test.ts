@@ -2,8 +2,12 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { cache } from 'fino:cache';
+import { Database, type DatabaseConnection } from 'fino:database';
+import { env } from 'fino:process';
 import {
+  databaseStore,
   memoryStore,
+  postgresStore,
   sqliteStore,
   type AtomicExpiringStore,
   type Store,
@@ -283,4 +287,400 @@ describe('fino:store', () => {
       } catch {}
     }
   });
+});
+
+/**
+ * A `DatabaseConnection` that reports itself as PostgreSQL but executes on an
+ * in-memory SQLite database after rewriting the few dialect differences the
+ * store emits. It records every SQL text so tests can assert the PostgreSQL
+ * dialect was generated; it does not prove a live server accepts it (see the
+ * FINO_TEST_POSTGRES_URL test below).
+ */
+async function postgresDialectConnection(
+  options: { failCommits?: number; failCode?: string } = {},
+): Promise<{
+  db: DatabaseConnection;
+  sql: string[];
+  runs: Array<{ sql: string; params: unknown[] }>;
+}> {
+  const inner = await Database.open(':memory:');
+  const sql: string[] = [];
+  const runs: Array<{ sql: string; params: unknown[] }> = [];
+  let failCommits = options.failCommits ?? 0;
+  const translate = (text: string) => {
+    sql.push(text);
+    return text
+      .replaceAll('BYTEA', 'BLOB')
+      .replaceAll('DOUBLE PRECISION', 'REAL')
+      .replaceAll('COLLATE "C"', 'COLLATE BINARY');
+  };
+  const db: DatabaseConnection = {
+    driver: 'postgres',
+    exec: async (query) => {
+      if (String(query) === 'COMMIT' && failCommits > 0) {
+        failCommits--;
+        sql.push('COMMIT');
+        throw Object.assign(new Error('deadlock detected'), {
+          code: options.failCode ?? '40P01',
+        });
+      }
+      return inner.exec(translate(String(query)));
+    },
+    prepare: (query) => {
+      const text = String(query);
+      const stmt = inner.prepare(translate(text));
+      const run = stmt.run.bind(stmt);
+      stmt.run = (...params: any[]) => {
+        runs.push({ sql: text, params });
+        return run(...params);
+      };
+      return stmt;
+    },
+    transaction: (fn) => inner.transaction(fn),
+    exclusive: (fn) => inner.exclusive(fn),
+    get inTransaction() {
+      return inner.inTransaction ?? false;
+    },
+    close: () => inner.close(),
+    [Symbol.asyncDispose]: () => inner.close(),
+  };
+  return { db, sql, runs };
+}
+
+/** Concurrent store commits inside one caller transaction take turns. */
+async function assertConcurrentCommitsInCallerTransaction(
+  t: {
+    equal(a: unknown, b: unknown, m?: string): void;
+    deepEqual(a: unknown, b: unknown, m?: string): void;
+  },
+  db: DatabaseConnection,
+  namespace: string,
+): Promise<void> {
+  const store = await databaseStore(db, { namespace });
+  await store.set('a', 1);
+  await db.transaction(async () => {
+    const results = await Promise.allSettled([
+      store.atomic.commit({
+        checks: [{ key: 'a', ifVersion: 'stale' }],
+        writes: [{ key: 'a', value: 9 }],
+      }),
+      store.set('b', 2),
+    ]);
+    t.deepEqual(
+      results.map((result) => result.status),
+      ['fulfilled', 'fulfilled'],
+      'neither commit hit a missing savepoint',
+    );
+    t.equal(
+      (results[0] as PromiseFulfilledResult<unknown>).value,
+      null,
+      'the stale commit conflicted',
+    );
+  });
+  t.equal(await store.get('a'), 1);
+  t.equal(await store.get('b'), 2, 'the sibling write committed with the caller');
+}
+
+/** Writes reclaim expired rows that are never read again. */
+async function assertSweepsExpiredRows(
+  t: { equal(a: unknown, b: unknown, m?: string): void },
+  db: DatabaseConnection,
+  namespace: string,
+): Promise<void> {
+  const time = fakeClock();
+  const store = await databaseStore(db, { namespace, clock: time.clock });
+  for (let i = 0; i < 20; i++) await store.expiration!.set(`idle-${i}`, i, 10);
+  time.advance(20);
+  const count = async () =>
+    Number(
+      (await db
+        .prepare('SELECT count(*) AS n FROM fino_store_entries WHERE namespace = ?')
+        .get(namespace))!.n,
+    );
+  t.equal(await count(), 20, 'expired rows are still stored');
+  await store.set('live', 0);
+  t.equal(await count(), 13, 'one write reclaims eight expired rows');
+  for (let i = 1; i < 3; i++) await store.set('live', i);
+  t.equal(await count(), 1, 'only the live row remains');
+}
+
+describe('database-backed stores', () => {
+  it('databaseStore honours the store contracts over a caller-owned connection', async (t) => {
+    const db = await Database.open(':memory:');
+    try {
+      const time = fakeClock();
+      const store = await databaseStore(db, { clock: time.clock });
+      await assertStoreContract(t, store);
+      await assertAtomicContract(t, store);
+      await store.expiration!.set('ttl', 'soon', 10);
+      time.advance(11);
+      t.equal(await store.get('ttl'), null, 'expired entries are hidden');
+      await store.close();
+      t.equal(
+        (await db.prepare('SELECT count(*) AS n FROM fino_store_entries').get())!.n !== undefined,
+        true,
+        'closing a databaseStore leaves the caller connection open',
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('serializes stores that share one connection', async (t) => {
+    await using db = await Database.open(':memory:');
+    const left = await databaseStore(db, { namespace: 'left' });
+    const right = await databaseStore(db, { namespace: 'right' });
+    await Promise.all(
+      Array.from({ length: 16 }, (_, i) =>
+        (i % 2 ? left : right).atomic.commit({
+          checks: [{ key: `k${i}`, ifVersion: null }],
+          writes: [{ key: `k${i}`, value: i }],
+        }),
+      ),
+    );
+    t.equal((await left.list()).length, 8);
+    t.equal((await right.list()).length, 8, 'no commit hit "transaction within a transaction"');
+  });
+
+  it('generates the PostgreSQL dialect and honours the contracts through it', async (t) => {
+    const { db, sql } = await postgresDialectConnection();
+    try {
+      const store = await databaseStore(db);
+      await assertStoreContract(t, store);
+      await assertAtomicContract(t, store);
+      const ddl = sql.find((text) => text.includes('CREATE TABLE'))!;
+      t.match(ddl, /value BYTEA NOT NULL/);
+      t.match(ddl, /expires_at DOUBLE PRECISION/);
+      t.ok(sql.includes('BEGIN'), 'plain BEGIN starts commits');
+      t.notOk(
+        sql.some((text) => text.includes('IMMEDIATE')),
+        'no SQLite-only syntax',
+      );
+      t.ok(
+        sql.some((text) => text.includes('ORDER BY key COLLATE "C"')),
+        'byte-order listing',
+      );
+      t.notOk(
+        sql.some((text) => /INSERT OR IGNORE/.test(text)),
+        'standard ON CONFLICT clauses',
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('joins PostgreSQL namespaces without NUL, which TEXT columns reject', async (t) => {
+    const { db } = await postgresDialectConnection();
+    try {
+      const store = await databaseStore(db, { namespace: 'app' });
+      await store.namespace('jobs').set('nightly', 1);
+      const row = await db.prepare('SELECT namespace FROM fino_store_entries').get();
+      t.equal(row!.namespace, 'app\u001fjobs', 'nested namespace joined with U+001F');
+      t.notOk(String(row!.namespace).includes('\0'), 'no NUL reaches the server');
+      t.throws(() => store.namespace('a\u001fb'), /namespace separator/);
+      t.throws(() => store.namespace('a\0b'), /NUL/);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('keeps the SQLite NUL namespace separator for existing stores', async (t) => {
+    await using db = await Database.open(':memory:');
+    const store = await databaseStore(db, { namespace: 'app' });
+    await store.namespace('jobs').set('nightly', 1);
+    // hex() because SQLite text reads stop at the NUL.
+    const row = await db.prepare('SELECT hex(namespace) AS h FROM fino_store_entries').get();
+    t.equal(row!.h, '617070006A6F6273', 'stored as app NUL jobs');
+  });
+
+  it('runs commits inside a caller transaction as a savepoint', async (t) => {
+    await using db = await Database.open(':memory:');
+    const store = await databaseStore(db);
+    await store.set('kept', 0);
+    await t.rejects(
+      () =>
+        db.transaction(async () => {
+          await store.set('rolled-back', 1);
+          await store.atomic.commit({ writes: [{ key: 'kept', value: 1 }] });
+          throw new Error('caller aborts');
+        }),
+      /caller aborts/,
+    );
+    t.equal(await store.get('rolled-back'), null, 'store write rolled back with the caller');
+    t.equal(await store.get('kept'), 0, 'atomic commit rolled back with the caller');
+    t.equal(db.inTransaction, false, 'the caller transaction is closed');
+    await db.transaction(async () => {
+      await store.set('committed', 2);
+      t.equal(db.inTransaction, true, 'the store did not end the caller transaction early');
+    });
+    t.equal(await store.get('committed'), 2, 'store write committed with the caller');
+  });
+
+  it('keeps a caller statement issued during a conflicting commit', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE audit (note TEXT)');
+    const store = await databaseStore(db);
+    await store.set('lock', 1);
+    // The check fails inside the store transaction, which then rolls back.
+    const commit = store.atomic.commit({
+      checks: [{ key: 'lock', ifVersion: 'stale' }],
+      writes: [{ key: 'lock', value: 2 }],
+    });
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    const insert = db.prepare('INSERT INTO audit VALUES (?)').run('caller');
+    t.equal(await commit, null, 'the commit reports a conflict');
+    t.equal((await insert).changes, 1, 'the insert reported success');
+    t.equal(
+      Number((await db.prepare('SELECT count(*) AS n FROM audit').get())!.n),
+      1,
+      'the store rollback did not erase the caller insert',
+    );
+  });
+
+  it("does not fold a store commit into another task's transaction", async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE audit (note TEXT)');
+    const store = await databaseStore(db);
+    let opened!: () => void;
+    const open = new Promise<void>((resolve) => (opened = resolve));
+    const caller = db
+      .transaction(async () => {
+        await db.prepare('INSERT INTO audit VALUES (?)').run('caller');
+        opened();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        throw new Error('caller aborts');
+      })
+      .catch((error: Error) => error.message);
+    await open;
+    await store.set('independent', 1);
+    t.equal(await caller, 'caller aborts');
+    t.equal(await store.get('independent'), 1, 'the store commit survived the caller rollback');
+    t.equal(Number((await db.prepare('SELECT count(*) AS n FROM audit').get())!.n), 0);
+  });
+
+  it('serializes concurrent commits inside a caller transaction', async (t) => {
+    await using db = await Database.open(':memory:');
+    await assertConcurrentCommitsInCallerTransaction(t, db, 'concurrent');
+  });
+
+  it('sweeps expired rows in databaseStore', async (t) => {
+    await using db = await Database.open(':memory:');
+    await assertSweepsExpiredRows(t, db, 'sweep');
+  });
+
+  it('retries a whole commit after a PostgreSQL deadlock or serialization failure', async (t) => {
+    for (const failCode of ['40P01', '40001']) {
+      const { db, sql } = await postgresDialectConnection({ failCommits: 2, failCode });
+      try {
+        const store = await databaseStore(db);
+        await store.set('a', 1);
+        t.equal(await store.get('a'), 1, `${failCode}: the commit succeeded on retry`);
+        t.equal(sql.filter((text) => text === 'COMMIT').length, 3, 'two failures, one success');
+      } finally {
+        await db.close();
+      }
+    }
+    const { db } = await postgresDialectConnection({ failCommits: 1, failCode: '23505' });
+    try {
+      const store = await databaseStore(db);
+      await t.rejects(() => store.set('a', 1), /deadlock detected/, 'other errors are not retried');
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('writes and deletes in key order so row locks are taken consistently', async (t) => {
+    const { db, runs } = await postgresDialectConnection();
+    try {
+      const store = await databaseStore(db);
+      await store.set('b', 0);
+      await store.set('d', 0);
+      runs.length = 0;
+      await store.atomic.commit({
+        writes: [
+          { key: 'e', value: 1 },
+          { key: 'a', value: 1 },
+        ],
+        deletes: ['d', 'b'],
+      });
+      const touched = runs
+        .filter((run) =>
+          /^\s*(INSERT INTO fino_store_entries\(namespace, key, value, version, expires_at\)\s+VALUES\(\?, \?, \?, \?, \?\)|DELETE FROM fino_store_entries WHERE namespace = \? AND key = \?)/.test(
+            run.sql,
+          ),
+        )
+        .map((run) => run.params[1]);
+      t.deepEqual(touched, ['a', 'b', 'd', 'e'], 'changes applied in key order');
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('postgresStore rejects non-PostgreSQL URLs before connecting', async (t) => {
+    await t.rejects(() => postgresStore({ url: 'sqlite://x.db' }), /postgres:\/\//);
+  });
+
+  const postgresUrl = env.FINO_TEST_POSTGRES_URL;
+  it(
+    'postgresStore honours the store contracts on a live server',
+    { skip: postgresUrl ? false : 'set FINO_TEST_POSTGRES_URL to run against PostgreSQL' },
+    async (t) => {
+      const namespace = `test-${Math.floor(Math.random() * 1e9)}`;
+      const left = await postgresStore({ url: postgresUrl!, namespace });
+      const right = await postgresStore({ url: postgresUrl!, namespace });
+      try {
+        await assertStoreContract(t, left);
+        await assertAtomicContract(t, left);
+        const bytes = new Uint8Array([0, 1, 255]);
+        await left.set('bytes', { bytes });
+        t.deepEqual(await right.get('bytes'), { bytes });
+        await left.set('shared', 0);
+        const initial = await left.atomic.getEntry('shared');
+        const results = await Promise.all(
+          [left, right].map((store, i) =>
+            store.atomic.commit({
+              checks: [{ key: 'shared', ifVersion: initial!.version }],
+              writes: [{ key: 'shared', value: i + 1 }],
+            }),
+          ),
+        );
+        t.equal(results.filter(Boolean).length, 1, 'exactly one contender commits');
+        await left.namespace('child').set('nested', 'value');
+        t.equal(await right.namespace('child').get('nested'), 'value', 'nested namespaces work');
+        await using db = await Database.open(postgresUrl!);
+        const inside = await databaseStore(db, { namespace });
+        await t.rejects(
+          () =>
+            db.transaction(async () => {
+              await inside.set('rolled-back', 1);
+              throw new Error('caller aborts');
+            }),
+          /caller aborts/,
+        );
+        t.equal(await left.get('rolled-back'), null, 'savepoint rolled back with the caller');
+        await db.exec('CREATE TEMP TABLE store_audit (note text)');
+        const conflict = inside.atomic.commit({
+          checks: [{ key: 'shared', ifVersion: 'stale' }],
+          writes: [{ key: 'shared', value: 9 }],
+        });
+        await new Promise<void>((resolve) => queueMicrotask(resolve));
+        const insert = db.prepare('INSERT INTO store_audit VALUES (?)').run('caller');
+        t.equal(await conflict, null);
+        t.equal((await insert).changes, 1);
+        t.equal(
+          Number((await db.prepare('SELECT count(*) AS n FROM store_audit').get())!.n),
+          1,
+          'a conflicting commit rollback kept the concurrent caller insert',
+        );
+        await left.namespace('child').delete('nested');
+        await assertConcurrentCommitsInCallerTransaction(t, db, `${namespace}-concurrent`);
+        await assertSweepsExpiredRows(t, db, `${namespace}-sweep`);
+        await db.exec(`DELETE FROM fino_store_entries WHERE namespace LIKE '${namespace}-%'`);
+      } finally {
+        for (const entry of await left.list()) await left.delete(entry.key);
+        await left.close();
+        await right.close();
+      }
+    },
+  );
 });

@@ -188,4 +188,43 @@ describe('serial executors', () => {
     await executor.close();
     await t.rejects(() => executor.run('a', () => {}), /closed/);
   });
+  it('excludes other flows from a held section and re-enters within its holder', async (t) => {
+    const section = new sync.ExclusiveSection();
+    const order: string[] = [];
+    const hold = gate();
+    t.equal(section.held, false);
+    const holder = section.exclusive(async () => {
+      order.push('holder start');
+      t.equal(section.held, true, 'the holder flow holds the section');
+      await section.run(() => order.push('nested run'));
+      await section.exclusive(async () => order.push('nested exclusive'));
+      await hold.promise;
+      await Promise.resolve();
+      t.equal(section.held, true, 'the hold survives awaits');
+      order.push('holder end');
+      return 'held';
+    });
+    await Promise.resolve();
+    const outside = section.run(() => {
+      t.equal(section.held, false, 'outside operations do not inherit the hold');
+      order.push('outside');
+    });
+    const next = section.exclusive(async () => order.push('next holder'));
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    t.deepEqual(order, ['holder start', 'nested run', 'nested exclusive'], 'others wait');
+    hold.resolve();
+    t.equal(await holder, 'held');
+    await Promise.all([outside, next]);
+    t.deepEqual(order.slice(3), ['holder end', 'outside', 'next holder'], 'FIFO after release');
+    await t.rejects(() => section.exclusive(() => Promise.reject(new Error('x'))), /x/);
+    await t.rejects(
+      () =>
+        section.run(() => {
+          throw new Error('sync');
+        }),
+      /sync/,
+    );
+    t.equal(await section.run(() => 1), 1, 'failures do not poison the section');
+    t.equal(section.pending, 0);
+  });
 });

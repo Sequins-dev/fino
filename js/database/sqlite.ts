@@ -1180,6 +1180,23 @@ export class Database {
     return this._transaction('deferred', fn);
   }
   /**
+   * Whether an explicit transaction is open on this connection (SQLite is not
+   * in autocommit mode).
+   *
+   * ```ts no_run
+   * import { Database } from 'fino:database/sqlite';
+   *
+   * const db = await Database.open(':memory:');
+   * await db.exec('BEGIN');
+   * console.log(db.inTransaction); // true
+   * await db.close();
+   * ```
+   */
+  get inTransaction(): boolean {
+    this.#checkOpen();
+    return !this.#autocommit();
+  }
+  /**
    * Whether the current sqlite build supports extension loading and sqlite-vec
    * was found. Probed lazily on first access.
    *
