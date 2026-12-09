@@ -217,6 +217,9 @@
       "fino:format/flatbuffers": [
         "./js/format/flatbuffers.ts"
       ],
+      "fino:format/gguf": [
+        "./js/format/gguf.ts"
+      ],
       "fino:format/markdown": [
         "./js/format/markdown.ts"
       ],
@@ -816,6 +819,12 @@
       ],
       "internal:fixtures/tsx-builtin": [
         "./js/internal/fixtures/tsx-builtin.tsx"
+      ],
+      "internal:format/gguf/container": [
+        "./js/internal/format/gguf/container.ts"
+      ],
+      "internal:format/gguf/quants": [
+        "./js/internal/format/gguf/quants.ts"
       ],
       "internal:format/thrift": [
         "./js/internal/format/thrift/index.ts"
