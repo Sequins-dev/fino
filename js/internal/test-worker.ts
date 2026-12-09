@@ -40,7 +40,7 @@ import { SerialExecutor } from './serial-executor.ts';
 import { allowInternalForTests } from 'internal:loader-hooks';
 import { port } from 'fino:realm/self';
 import { runShutdownHooks } from 'internal:shutdown';
-import { _activeHandleCounts } from 'internal:runtime/loop';
+import { _activeHandleCounts, onNextTurn } from 'internal:runtime/loop';
 import { installProcessExitHandler } from 'internal:process/exit';
 import {
   OutputBudget,
@@ -90,17 +90,28 @@ const LIVE_HANDLES = [
 ] as const;
 
 /**
- * {@link heldHandles}, with an empty sample confirmed a loop turn later: a
- * timer that has just fired re-arms in a microtask that can run after the
- * first check, so one clear sample does not prove it is gone.
+ * {@link heldHandles}, sampled at the start of the next loop turn.
+ *
+ * A timer that has just fired leaves the handle counts before the reaction
+ * that re-arms it runs, so a sample taken from this function's own timer
+ * continuation can land in that gap and miss a live `setInterval`. On a slow
+ * machine every turn can fire both timers, so no number of re-checks from a
+ * continuation closes it. The start of a turn is the one point where every
+ * earlier reaction has run and nothing new has fired.
+ *
+ * @internal
  */
-async function confirmedHeldHandles(
+export async function settledHeldHandles(
   baseline: ReturnType<typeof _activeHandleCounts>,
 ): Promise<string[]> {
-  const held = heldHandles(baseline);
-  if (held.length > 0) return held;
-  await loopTimeout(0);
-  return heldHandles(baseline);
+  let held: string[] | undefined;
+  onNextTurn(() => {
+    held = heldHandles(baseline);
+  });
+  // A pending timer guarantees the turn whose start takes the sample; it is
+  // unreferenced so the sample does not count it.
+  await loopTimeout(0).unref();
+  return held ?? heldHandles(baseline);
 }
 
 /** Live handles above `baseline`, as `name=count` entries. */
@@ -487,10 +498,10 @@ export default async function runTestFile(
   // returns. Give in-flight cleanup a grace period, then name what is left so
   // the coordinator can report the leak and stop the Realm.
   const leakDeadline = performance.now() + LEAK_GRACE_MS;
-  let leaked = await confirmedHeldHandles(baseline);
+  let leaked = await settledHeldHandles(baseline);
   while (leaked.length > 0 && performance.now() < leakDeadline) {
     await loopTimeout(Math.min(10, Math.max(1, leakDeadline - performance.now())));
-    leaked = await confirmedHeldHandles(baseline);
+    leaked = await settledHeldHandles(baseline);
   }
   reportLeftoverDiscards();
   const final: TestFileFinalOutput = { kind: 'fino:test:output', output: takeBetween() };

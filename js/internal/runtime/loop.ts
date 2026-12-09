@@ -426,6 +426,41 @@ function _dispatch(ev: LoopEvent): void {
 export function flush(): void {
   if (!_processReadiness) backend.flush?.(rawBackend());
 }
+/** Callbacks for the start of the next turn; see {@link onNextTurn}. */
+let _turnStartCallbacks: (() => void)[] = [];
+/**
+ * Run `callback` synchronously at the start of the next `tick()`, before it
+ * dispatches any event.
+ *
+ * That is the loop's quiescent point: every reaction from the previous turn
+ * has run, and nothing new has fired. Inside a turn a timer that just fired
+ * has already left the handle counts while the reaction that re-arms it (a
+ * `setInterval`, say) may still be queued, so a handle count taken from a
+ * promise continuation can miss a handle that is alive. A count taken here
+ * cannot. Registering does not itself cause a turn; pair it with a pending
+ * handle (a `timeout(0)`, for instance) when nothing else will wake the loop.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * let timers = 0;
+ * loop.onNextTurn(() => {
+ *   timers = loop._activeHandleCounts().referencedTimers;
+ * });
+ * await loop.timeout(0);
+ * ```
+ *
+ * @internal
+ */
+export function onNextTurn(callback: () => void): void {
+  _turnStartCallbacks.push(callback);
+}
+function runTurnStartCallbacks(): void {
+  if (_turnStartCallbacks.length === 0) return;
+  const callbacks = _turnStartCallbacks;
+  _turnStartCallbacks = [];
+  for (const callback of callbacks) callback();
+}
 /**
  * Poll the backend for ready events, dispatch each to its registered resolver,
  * and return the number of events processed.
@@ -445,6 +480,7 @@ export function flush(): void {
  * ```
  */
 export function tick(timeoutMs: number | null): number {
+  runTurnStartCallbacks();
   // Routed completions arrive as one flat Float64Array — `COMPLETION_SLOTS`
   // scalars per event — rather than a structured clone per event.
   const batch = takeSharedLoopEvents(_workloadOwner);

@@ -235,6 +235,35 @@ describe('Basic operations', () => {
     t.equal(loop.alive(), baselineAlive, 'cleanup restores the baseline liveness state');
   });
 });
+describe('onNextTurn', () => {
+  it('runs at the next turn start, after earlier reactions and before new events', async (t) => {
+    const base = loop._activeHandleCounts().referencedTimers;
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    // Armed first, so this continuation resumes before the interval re-arms.
+    const first = loop.timeout(5);
+    const id = setInterval(() => {}, 5);
+    try {
+      Atomics.wait(cell, 0, 0, 20);
+      await first;
+      const order: string[] = [];
+      let atTurnStart = -1;
+      loop.onNextTurn(() => {
+        order.push('turn start');
+        atTurnStart = loop._activeHandleCounts().referencedTimers - base;
+      });
+      // Stall again so the interval is due in the same turn as this timer.
+      Atomics.wait(cell, 0, 0, 20);
+      await loop
+        .timeout(0)
+        .unref()
+        .then(() => order.push('timer'));
+      t.deepEqual(order, ['turn start', 'timer'], 'the callback runs before the turn dispatches');
+      t.equal(atTurnStart, 1, 'the re-armed interval is counted');
+    } finally {
+      clearInterval(id);
+    }
+  });
+});
 describe('I/O watchers', () => {
   it('readable() resolves when fd has data', (t) => {
     const { fd: server, port } = listenOnEphemeralPort();
