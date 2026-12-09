@@ -34,6 +34,10 @@
  * A crash after an effect but before its checkpoint can repeat the effect;
  * use downstream idempotency keys or transactions when repetition matters.
  *
+ * Agents participate through `runAgent()` from `fino:ai/agent-workflow`: an agent
+ * suspension (tool approval or requested input) parks the workflow on a
+ * signal wait, so agent and workflow waits are one durable model.
+ *
  * ```ts no_run
  * import { sqliteStore } from 'fino:store';
  * import { activity, workflow } from 'fino:workflow';

@@ -10,6 +10,9 @@
       "fino:ai/agent": [
         "./js/ai/agent.ts"
       ],
+      "fino:ai/agent-workflow": [
+        "./js/ai/agent-workflow.ts"
+      ],
       "fino:ai/budget": [
         "./js/ai/budget.ts"
       ],

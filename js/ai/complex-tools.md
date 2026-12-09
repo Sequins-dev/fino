@@ -160,6 +160,32 @@ next model step. For non-tool external input suspensions, `resume()` still
 injects a user message. Keep suspended payloads small and durable: ids, amounts, and reasons are
 better than live objects or process-local handles.
 
+### Suspensions Inside Workflows
+
+When the agent is one part of a larger durable process, run it from a
+`fino:workflow` with `runAgent()` from `fino:ai/agent-workflow`. An agent
+suspension then becomes a workflow signal wait. The pending approval or input
+request is stored in the workflow state bag, the decision arrives as a workflow
+signal, and `Workflow.resume()` continues both after a restart:
+
+```ts no_run
+import { resolveAgent, runAgent } from 'fino:ai/agent-workflow';
+import { workflow } from 'fino:workflow';
+
+const refund = workflow({
+  id: 'refund',
+  async run(ctx, input: { request: string }) {
+    const result = await runAgent(ctx, { id: 'agent', store, agent: bot, input: input.request });
+    return result.text;
+  },
+});
+
+const run = await refund.start({ request: 'Refund $250 for acct_123.' }, { store });
+// Later, from an approval UI in any process:
+await refund.signal(resolveAgent({ store, runId: run.runId, id: 'agent', approved: true }));
+await refund.resume({ store, runId: run.runId });
+```
+
 ## Idempotency and Side Effects
 
 Models can retry calls, sessions can resume, and transports can repeat requests.

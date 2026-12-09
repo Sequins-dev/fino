@@ -26,7 +26,8 @@
  * `RunState.suspendedOn`. Plain suspensions continue through
  * `resume(token, value)`; approval suspensions continue through
  * `approveTool()` / `rejectTool()`, or their static `*Suspended` counterparts
- * after a process restart.
+ * after a process restart. Inside a `fino:workflow`, `runAgent()` from
+ * `fino:ai/agent-workflow` maps these suspensions onto workflow signal waits.
  *
  * Every step is committed through the store's atomic capability before the
  * next one begins, so a crash never loses more than the in-flight step. The
