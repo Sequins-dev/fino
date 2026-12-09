@@ -484,6 +484,59 @@ describe('fino:ai/cache semantic index', () => {
     t.equal(await size(), 1, 'expired vectors are pruned on write');
   });
 
+  it('rejects a maxEntries that is not an integer of at least 1', (t) => {
+    for (const maxEntries of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      t.throws(
+        () =>
+          cachedModel(fakeModel(), {
+            cache: cache(memoryStore()),
+            semantic: { cache: cache(memoryStore()), embedder: vectorEmbedder({}), maxEntries },
+          }),
+        RangeError,
+        String(maxEntries),
+      );
+    }
+  });
+
+  it('deletes records whose vectors are dropped by an embedder change', async (t) => {
+    const recordsStore = memoryStore();
+    const records = cache(recordsStore);
+    const semanticKeys = async () =>
+      (await recordsStore.namespace('fino:cache:v1').list()).filter(({ key }) =>
+        key.includes('__fino_ai_semantic__:'),
+      ).length;
+    const before = cachedModel(fakeModel(), {
+      cache: cache(memoryStore()),
+      semantic: { cache: records, embedder: vectorEmbedder({ a: [1, 0] }) },
+    });
+    await before.generate(ask('a'));
+    t.equal(await semanticKeys(), 1);
+    const after = cachedModel(fakeModel(), {
+      cache: cache(memoryStore()),
+      semantic: { cache: records, embedder: vectorEmbedder({ z: [0, 0, 1] }, 3) },
+    });
+    await after.generate(ask('z'));
+    t.equal(await semanticKeys(), 1, 'only the new request s record remains');
+
+    const path = `/tmp/fino-ai-cache-dropped-${Math.floor(Math.random() * 1e9)}.db`;
+    const persistedStore = memoryStore();
+    const persisted = cache(persistedStore);
+    const count = async () =>
+      (await persistedStore.namespace('fino:cache:v1').list()).filter(({ key }) =>
+        key.includes('__fino_ai_semantic__:'),
+      ).length;
+    await cachedModel(fakeModel(), {
+      cache: cache(memoryStore()),
+      semantic: { cache: persisted, embedder: vectorEmbedder({ a: [1, 0] }), path },
+    }).generate(ask('a'));
+    t.equal(await count(), 1);
+    await cachedModel(fakeModel(), {
+      cache: cache(memoryStore()),
+      semantic: { cache: persisted, embedder: vectorEmbedder({ z: [0, 0, 1] }, 3), path },
+    }).generate(ask('z'));
+    t.equal(await count(), 1, 'a dropped persisted vector takes its record with it');
+  });
+
   it('passes the request signal to the embedder', async (t) => {
     const seen: Array<AbortSignal | undefined> = [];
     const embedder: EmbeddingModel = {

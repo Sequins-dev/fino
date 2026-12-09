@@ -136,7 +136,7 @@ export interface SemanticCacheOptions {
   fs?: FileSystem;
   /**
    * Most vectors the semantic tier keeps; the oldest are evicted first.
-   * Defaults to 1000.
+   * An integer of at least 1; defaults to 1000.
    */
   maxEntries?: number;
   /**
@@ -475,12 +475,18 @@ function semanticState(
         namespace: 'fino:ai:cache:semantic',
         ...(opts.fs ? { fs: opts.fs } : {}),
       });
+      const dropped: string[] = [];
       const index = await VectorIndex.open<SemanticMeta>({
         dimensions,
         metric: 'cosine',
         store,
-        onInvalid: (key, error) => reportSkip('invalid-vector', key, error),
+        onInvalid: (key, error) => {
+          dropped.push(key);
+          reportSkip('invalid-vector', key, error);
+        },
       });
+      // A record whose vector is gone can never be found again.
+      for (const key of dropped) await opts.cache.delete(semanticRecordPrefix + key);
       state = { index, persist: () => Promise.resolve() };
     } else {
       let index: VectorIndex<SemanticMeta> | null = null;
@@ -490,6 +496,10 @@ function semanticState(
           index = VectorIndex.fromSnapshot<SemanticMeta>(snapshot);
           if (index.dimensions !== dimensions || index.metric !== 'cosine') {
             reportSkip('invalid-snapshot');
+            // Their vectors are dropped, so the records can never match again.
+            for (const entry of index.list()) {
+              await opts.cache.delete(semanticRecordPrefix + entry.id);
+            }
             index = null;
           }
         } catch (error) {
@@ -586,7 +596,9 @@ async function rememberSemantic(
     // Prune expired vectors, then evict the oldest to stay under the cap.
     const entries = index.list();
     for (const entry of entries) {
-      if (expired(entry.metadata, now)) await index.remove(entry.id);
+      if (!expired(entry.metadata, now)) continue;
+      await index.remove(entry.id);
+      await opts.cache.delete(semanticRecordPrefix + entry.id);
     }
     const max = opts.maxEntries ?? DEFAULT_SEMANTIC_MAX_ENTRIES;
     const live = index
@@ -664,6 +676,10 @@ function withCacheMetadata(result: GenerateResult, hit: boolean): GenerateResult
  * ```
  */
 export function cachedModel(base: Model, opts: CachedModelOptions): Model {
+  const maxEntries = opts.semantic?.maxEntries;
+  if (maxEntries !== undefined && !(Number.isInteger(maxEntries) && maxEntries >= 1)) {
+    throw new RangeError('cachedModel: semantic.maxEntries must be an integer of at least 1');
+  }
   async function read(
     req: GenerateRequest,
   ): Promise<{ result: GenerateResult; tier: CacheTier; score?: number } | null> {
