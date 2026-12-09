@@ -14,11 +14,24 @@
  * Only these small files are read; weights are opened separately through
  * {@link openHfCheckpoint}, which fetches each shard when it is opened.
  *
- * Refusals happen here when the files themselves rule a model out, before
- * any architecture is considered: custom Python code (`auto_map`), weights
- * only as PyTorch pickles, an adapter without its base model, and pooling or
- * module types that are not implemented. Each throws an
- * `UnsupportedModelError` naming the piece.
+ * Refusals happen here when the files themselves rule a model out: weights
+ * only as PyTorch pickles, an adapter without its base model, pooling or
+ * module types that are not implemented, and custom Python code
+ * (`auto_map`) for an architecture the runtime does not implement. Each
+ * throws an `UnsupportedModelError` naming the piece.
+ *
+ * ## Remote code
+ *
+ * An `auto_map` names Python classes shipped in the repository. As
+ * transformers does without `trust_remote_code`, an `auto_map` is ignored
+ * when the configuration names an architecture implemented natively,
+ * because the repository's copy of the code is then never used (Phi-3's
+ * repositories keep one from before transformers shipped Phi-3). This module
+ * has no architecture registry, so the caller says which configurations are
+ * native through {@link ReadHfMetadataOptions.isNative}; without it, every
+ * `auto_map` is refused. A `tokenizer_config.json` `auto_map` is ignored on
+ * the same condition only when `tokenizer.json` describes the tokenizer as
+ * data. The ignored classes are reported in {@link HfMetadata.remoteCode}.
  *
  * @internal
  */
@@ -101,6 +114,21 @@ export interface HfMetadata {
   /** Sentence-transformers pooling, or `null` for a model without it. */
   readonly pooling: HfPooling | null;
   readonly weights: HfWeights;
+  /**
+   * `auto_map` classes ignored because the architecture is native, as
+   * `file: key=class`; empty when no file has an `auto_map`.
+   */
+  readonly remoteCode: readonly string[];
+}
+
+/** Options for {@link readHfMetadata}. */
+export interface ReadHfMetadataOptions extends ModelFileOptions {
+  /**
+   * Whether `config` names an architecture the runtime implements natively,
+   * so its `auto_map` is ignored rather than refused. Without it no
+   * architecture is native and every `auto_map` is refused.
+   */
+  readonly isNative?: (config: Readonly<Record<string, unknown>>) => boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -157,21 +185,38 @@ export function hfWeights(files: ModelFiles): HfWeights {
   );
 }
 
-/** Refuse any `auto_map` entry: the model needs Python this runtime will not run. */
-function refuseRemoteCode(files: ModelFiles, file: string, json: Json | null): void {
+/** The classes an `auto_map` names, as `key=class`. */
+function autoMapClasses(autoMap: unknown): string[] {
+  if (isRecord(autoMap)) {
+    return Object.entries(autoMap).map(([key, value]) => `${key}=${String(value)}`);
+  }
+  return Array.isArray(autoMap) ? autoMap.map(String) : [String(autoMap)];
+}
+
+/**
+ * Check one file's `auto_map`: refuse it unless `allowed`, else record its
+ * classes in `ignored`. `why` says why it is not allowed, for the message.
+ */
+function checkRemoteCode(
+  files: ModelFiles,
+  file: string,
+  json: Json | null,
+  allowed: boolean,
+  why: string,
+  ignored: string[],
+): void {
   const autoMap = json?.auto_map;
-  if (autoMap === undefined) return;
-  const classes = isRecord(autoMap)
-    ? Object.entries(autoMap).map(([key, value]) => `${key}=${String(value)}`)
-    : Array.isArray(autoMap)
-      ? autoMap.map(String)
-      : [String(autoMap)];
-  const name = classes[0] ?? 'auto_map';
+  if (autoMap === undefined || autoMap === null) return;
+  const classes = autoMapClasses(autoMap);
+  if (allowed) {
+    for (const name of classes) ignored.push(`${file}: ${name}`);
+    return;
+  }
   throw new UnsupportedModelError(
     files.label,
-    { kind: 'remote-code', name },
-    `${file} sets auto_map (${classes.join(', ')}): the model needs custom Python code ` +
-      '(trust_remote_code), which is never run',
+    { kind: 'remote-code', name: classes[0] ?? 'auto_map' },
+    `${file} sets auto_map (${classes.join(', ')}) and ${why}: the model needs custom ` +
+      'Python code (trust_remote_code), which is never run',
   );
 }
 
@@ -379,11 +424,12 @@ async function pooling(files: ModelFiles, options: ModelFileOptions): Promise<Hf
 /**
  * Read a transformers model's metadata. Requires `config.json`; every other
  * file is optional. Throws a `ModelFileError` for missing or malformed files
- * and an `UnsupportedModelError` for a model ruled out by its files alone.
+ * and an `UnsupportedModelError` for a model ruled out by its files alone,
+ * including an `auto_map` that `options.isNative` does not excuse.
  */
 export async function readHfMetadata(
   files: ModelFiles,
-  options: ModelFileOptions = {},
+  options: ReadHfMetadataOptions = {},
 ): Promise<HfMetadata> {
   if (!files.has('config.json')) {
     throw new ModelFileError(
@@ -393,16 +439,27 @@ export async function readHfMetadata(
     );
   }
   const config = await readJsonObject(files, 'config.json', options);
-  refuseRemoteCode(files, 'config.json', config);
+  const native = options.isNative?.(config) ?? false;
+  const remoteCode: string[] = [];
+  const notNative = 'its architecture is not implemented natively';
+  checkRemoteCode(files, 'config.json', config, native, notNative, remoteCode);
   const weights = hfWeights(files);
   const generationConfig = await optionalJson(files, 'generation_config.json', options);
   const tokenizerConfig = await optionalJson(files, 'tokenizer_config.json', options);
-  refuseRemoteCode(files, 'tokenizer_config.json', tokenizerConfig);
+  const tokenizerFile = files.has('tokenizer.json') ? 'tokenizer.json' : null;
+  checkRemoteCode(
+    files,
+    'tokenizer_config.json',
+    tokenizerConfig,
+    native && tokenizerFile !== null,
+    native ? 'there is no tokenizer.json describing the tokenizer as data' : notNative,
+    remoteCode,
+  );
   return Object.freeze({
     config,
     generationConfig,
     tokenizerConfig,
-    tokenizerFile: files.has('tokenizer.json') ? 'tokenizer.json' : null,
+    tokenizerFile,
     chatTemplates: await chatTemplates(files, tokenizerConfig, options),
     specialTokens: Object.freeze({
       bos: tokenString(files, tokenizerConfig, 'bos_token'),
@@ -418,6 +475,7 @@ export async function readHfMetadata(
     sampling: sampling(files, generationConfig),
     pooling: await pooling(files, options),
     weights,
+    remoteCode: Object.freeze(remoteCode),
   });
 }
 
