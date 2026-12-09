@@ -574,11 +574,29 @@ export class SmtpClient implements EmailTransport {
   #extensions = new Map<string, string>();
   #queue: Promise<unknown> = Promise.resolve();
   #closed = false;
+  // Aborted when the socket is torn down. Closing a socket does not settle a
+  // read already waiting on it, so every wire operation also races this.
+  #teardown = new AbortController();
+  #tornDown: Promise<never> = new Promise<never>((_resolve, reject) => {
+    this.#teardown.signal.addEventListener('abort', () => reject(this.#teardown.signal.reason), {
+      once: true,
+    });
+  });
   // Set by close(): new sends are refused while queued ones still run.
   #closing: Promise<void> | null = null;
   #commandTimeoutMs: number | undefined = undefined;
   #closeTimeoutMs = 5_000;
   #lastCommand = 'greeting';
+
+  /** Mark the session unusable, close the socket, and fail pending wire operations. */
+  #shutdown(): void {
+    this.#closed = true;
+    this.#socket?.close();
+    if (!this.#teardown.signal.aborted) {
+      this.#tornDown.catch(() => {});
+      this.#teardown.abort(new Error('SMTP connection closed'));
+    }
+  }
   /**
    * Wrap a caller-supplied connection for one-shot transactions. `reader` is
    * an array of reply chunks (copied at construction) or a reader whose
@@ -648,8 +666,7 @@ export class SmtpClient implements EmailTransport {
       );
       return client;
     } catch (error) {
-      client.#closed = true;
-      client.#socket?.close();
+      client.#shutdown();
       throw error;
     } finally {
       scope.dispose();
@@ -731,7 +748,12 @@ export class SmtpClient implements EmailTransport {
   async #readLine(): Promise<string> {
     for (;;) {
       const newline = this.#buffer.indexOf('\n');
-      if (newline > MAX_REPLY_LINE || (newline < 0 && this.#buffer.length > MAX_REPLY_LINE)) {
+      // The cap is on the line's text: its CRLF terminator does not count.
+      const length =
+        newline >= 0
+          ? newline - (this.#buffer[newline - 1] === '\r' ? 1 : 0)
+          : this.#buffer.length - (this.#buffer.endsWith('\r') ? 1 : 0);
+      if (length > MAX_REPLY_LINE) {
         throw new Error(`SMTP reply line exceeds ${MAX_REPLY_LINE} characters`);
       }
       if (newline >= 0) {
@@ -787,13 +809,12 @@ export class SmtpClient implements EmailTransport {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        this.#closed = true;
-        this.#socket?.close();
         reject(timeoutError(`SMTP ${what} timed out after ${limit} ms`));
+        this.#shutdown();
       }, limit);
     });
     try {
-      return await Promise.race([operation(), expired]);
+      return await Promise.race([operation(), expired, this.#tornDown]);
     } finally {
       clearTimeout(timer);
     }
@@ -927,8 +948,7 @@ export class SmtpClient implements EmailTransport {
         return;
       } catch {}
     }
-    this.#closed = true;
-    this.#socket?.close();
+    this.#shutdown();
   }
 
   /**
@@ -965,7 +985,7 @@ export class SmtpClient implements EmailTransport {
       await Promise.race([quit, expired]);
     } finally {
       clearTimeout(timer);
-      socket.close();
+      this.#shutdown();
     }
   }
 

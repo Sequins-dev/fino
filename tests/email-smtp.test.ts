@@ -12,6 +12,7 @@ import { Socket } from 'fino:net/socket';
 import { TlsSocket, createTlsServerContext } from 'fino:net/tls';
 import { tlsAvailable } from 'internal:openssl';
 import { runtimeTopicName } from 'internal:diagnostics';
+import * as loop from 'internal:runtime/loop';
 
 const skipTls = !tlsAvailable && 'OpenSSL (libssl) not available';
 const CERT_PATH = new URL('./net/fixtures/test.crt', import.meta.url).pathname;
@@ -421,10 +422,17 @@ describe('SmtpClient handshake deadlines, close ordering, and reply bounds', () 
     { skip: skipTls },
     async (t) => {
       const server = smtpServer({ extensions: ['STARTTLS'], stallTls: true });
+      const controller = new AbortController();
+      const reason = new Error('stop connecting');
+      const events: string[] = [];
+      // Abort once the handshake has started, so the signal is what ends it.
+      const handles = ['start', 'end', 'error'].map((phase) =>
+        topic(runtimeTopicName('tls', 'handshake', phase)).subscribe(() => {
+          events.push(phase);
+          if (phase === 'start') setTimeout(() => controller.abort(reason), 50);
+        }),
+      );
       try {
-        const controller = new AbortController();
-        const reason = new Error('stop connecting');
-        setTimeout(() => controller.abort(reason), 200);
         await t.rejects(
           () =>
             within(
@@ -438,7 +446,9 @@ describe('SmtpClient handshake deadlines, close ordering, and reply bounds', () 
             ),
           (error: unknown) => error === reason,
         );
+        t.deepEqual(events, ['start', 'error'], 'tls:handshake reports the aborted handshake');
       } finally {
+        for (const handle of handles) handle.dispose();
         server.close();
       }
     },
@@ -488,6 +498,59 @@ describe('SmtpClient handshake deadlines, close ordering, and reply bounds', () 
       t.equal(server.messages.length, 1);
     } finally {
       server.close();
+    }
+  });
+
+  it('leaves no timers behind when connect() fails mid-command', async (t) => {
+    // Closing the socket does not settle a read already waiting on it, so the
+    // per-command deadline must be released explicitly on failure.
+    const server = smtpServer({ stallOn: 'EHLO' });
+    const timersBefore = loop._activeHandleCounts().referencedTimers;
+    try {
+      const controller = new AbortController();
+      const reason = new Error('stop connecting');
+      const abort = setTimeout(() => controller.abort(reason), 100);
+      await t.rejects(
+        () =>
+          within(
+            SmtpClient.connect({
+              hostname: '127.0.0.1',
+              port: server.port,
+              security: 'none',
+              signal: controller.signal,
+            }),
+            5_000,
+            'connect() after abort',
+          ),
+        (error: unknown) => error === reason,
+      );
+      clearTimeout(abort);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      t.equal(
+        loop._activeHandleCounts().referencedTimers,
+        timersBefore,
+        'the commandTimeoutMs deadline is cleared',
+      );
+    } finally {
+      server.close();
+    }
+  });
+
+  it('accepts a reply line of exactly 4096 characters before its CRLF', async (t) => {
+    const text = 'a'.repeat(4096 - 4);
+    const server = smtpServer({ greeting: `220 ${text}\r\n` });
+    try {
+      const client = await plain(server.port);
+      await client.close();
+      t.ok(true, 'the CRLF is not counted against the cap');
+    } finally {
+      server.close();
+    }
+    const over = smtpServer({ greeting: `220 ${text}a\r\n` });
+    try {
+      await t.rejects(() => plain(over.port), /reply line exceeds 4096 characters/);
+    } finally {
+      over.close();
     }
   });
 
