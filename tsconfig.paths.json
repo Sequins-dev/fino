@@ -1036,6 +1036,9 @@
       "internal:kernel/templates/template": [
         "./js/internal/kernel/templates/template.ts"
       ],
+      "internal:llm/engine": [
+        "./js/internal/llm/engine.ts"
+      ],
       "internal:llm/generate": [
         "./js/internal/llm/generate.ts"
       ],
