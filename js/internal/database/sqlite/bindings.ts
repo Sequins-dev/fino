@@ -125,6 +125,10 @@ const _SYMBOLS = {
     parameters: ['pointer'],
     result: 'pointer',
   },
+  sqlite3_get_autocommit: {
+    parameters: ['pointer'],
+    result: 'i32',
+  },
   sqlite3_errcode: {
     parameters: ['pointer'],
     result: 'i32',

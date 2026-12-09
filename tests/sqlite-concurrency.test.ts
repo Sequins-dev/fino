@@ -193,4 +193,59 @@ describe('sqlite concurrency', () => {
     t.equal(Number((await count.get())!.n), 1, 'the queued write landed before the free');
     count.finalize();
   });
+  it("waits for another connection's lock on reads when busyTimeoutMs is set", async (t) => {
+    const path = tempPath();
+    await using a = await Database.open(path);
+    await a.exec('CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1)');
+    await using failFast = await Database.open(path);
+    await using patient = await Database.open(path, { busyTimeoutMs: 5000 });
+    await a.exec('BEGIN EXCLUSIVE');
+    await t.rejects(
+      () => failFast.prepare('SELECT v FROM t').get(),
+      /database is locked/,
+      'without busyTimeoutMs a locked read still fails at once',
+    );
+    let released = false;
+    const release = setTimeout(() => {
+      released = true;
+      void a.exec('COMMIT');
+    }, 50);
+    try {
+      const row = await patient.prepare('SELECT v FROM t').get();
+      t.ok(released, 'the read waited for the lock to be released');
+      t.equal(Number(row!.v), 1, 'get() succeeds after the lock is released');
+    } finally {
+      clearTimeout(release);
+    }
+    await a.exec('BEGIN EXCLUSIVE');
+    setTimeout(() => void a.exec('COMMIT'), 30);
+    t.equal((await patient.prepare('SELECT v FROM t').all()).length, 1, 'all() waits too');
+    await a.exec('BEGIN EXCLUSIVE');
+    setTimeout(() => void a.exec('COMMIT'), 30);
+    const iterated: unknown[] = [];
+    for await (const row of patient.prepare('SELECT v FROM t').iterate()) iterated.push(row.v);
+    t.equal(iterated.length, 1, 'iterate() waits for its first step');
+    await a.exec('BEGIN EXCLUSIVE');
+    setTimeout(() => void a.exec('COMMIT'), 30);
+    t.equal(
+      (await patient.prepare('INSERT INTO t VALUES (2)').run()).changes,
+      1,
+      'an autocommit write waits too',
+    );
+  });
+
+  it('gives up on a busy read once busyTimeoutMs has passed', async (t) => {
+    const path = tempPath();
+    await using a = await Database.open(path);
+    await a.exec('CREATE TABLE t (v INTEGER)');
+    await using b = await Database.open(path, { busyTimeoutMs: 40 });
+    await a.exec('BEGIN EXCLUSIVE');
+    const started = Date.now();
+    try {
+      await t.rejects(() => b.prepare('SELECT v FROM t').get(), /database is locked/);
+      t.ok(Date.now() - started >= 40, 'retried until the deadline');
+    } finally {
+      await a.exec('COMMIT');
+    }
+  });
 });

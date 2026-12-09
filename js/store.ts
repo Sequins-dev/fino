@@ -488,8 +488,11 @@ class SqliteStoreImpl implements SqliteStore {
   }
 
   static async open(options: SqliteStoreOptions): Promise<SqliteStoreImpl> {
-    const db = await Database.open(options.path, { fs: options.fs });
-    await db.exec(`PRAGMA busy_timeout=${SQLITE_STORE_BUSY_TIMEOUT_MS}`);
+    // Reads wait for another connection's lock too, not only transactions.
+    const db = await Database.open(options.path, {
+      fs: options.fs,
+      busyTimeoutMs: SQLITE_STORE_BUSY_TIMEOUT_MS,
+    });
     await db.exec(`CREATE TABLE IF NOT EXISTS fino_store_entries (
       namespace TEXT NOT NULL,
       key TEXT NOT NULL,

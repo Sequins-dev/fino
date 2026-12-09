@@ -207,6 +207,24 @@ describe('fino:store', () => {
     }
   });
 
+  it("sqliteStore reads wait for another connection's exclusive lock", async (t) => {
+    const path = tmpPath();
+    const store = await sqliteStore({ path });
+    await store.set('k', 'v');
+    const { Database } = await import('fino:database/sqlite');
+    const other = await Database.open(path);
+    try {
+      await other.exec('BEGIN EXCLUSIVE');
+      setTimeout(() => void other.exec('COMMIT'), 50);
+      t.equal(await store.get('k'), 'v', 'the read succeeds once the lock is released');
+    } finally {
+      await other.close();
+      await store.close();
+      try {
+        await new DiskFileSystem().unlink(path);
+      } catch {}
+    }
+  });
   it('sqliteStore conditional commits are atomic across connections', async (t) => {
     const path = tmpPath();
     const fs = new DiskFileSystem();
