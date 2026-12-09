@@ -1148,6 +1148,12 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:format/thrift/value",
         "internal/format/thrift/value"
     ),
+    source_builtin!("fino:format/gguf", "format/gguf"),
+    source_builtin!(
+        "internal:format/gguf/container",
+        "internal/format/gguf/container"
+    ),
+    source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),
