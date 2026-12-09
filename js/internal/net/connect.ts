@@ -25,9 +25,10 @@
  *    still in progress are aborted through their `connect` signal (closing
  *    their descriptors), sockets that connect anyway are closed, and
  *    outstanding DNS queries are cancelled.
- * 4. With `tls`, the winning socket is upgraded with `TlsSocket.upgrade()`,
+ * 4. With `tls`, the winning socket is upgraded with `upgradeTls()`,
  *    verifying the certificate against `tls.servername`/`tls.hostname` or the
- *    dialed host name.
+ *    dialed host name. A failed handshake closes the socket. `upgradeTls()` is
+ *    also exported for in-band upgrades such as SMTP STARTTLS.
  *
  * `timeoutMs` bounds the whole operation (DNS, TCP, and TLS) and rejects with a
  * `TimeoutError`; `signal` rejects with its reason. Neither leaks a socket or
@@ -487,44 +488,96 @@ export async function dial(options: DialOptions): Promise<Socket | TlsSocket> {
     });
     const tls = options.tls;
     if (tls === undefined || tls === null) return socket;
-    const servername = tls.servername ?? tls.hostname ?? hostname;
-    const handshakeId = `tls-${baseId}`;
-    publish('tls', 'handshake', 'start', {
+    return await upgradeTls(socket, {
+      hostname,
+      port: options.port,
+      tls,
+      signal: scope.signal,
+      trace: { ...correlation, id: baseId },
+    });
+  } finally {
+    scope.dispose();
+  }
+}
+
+/** Options for `upgradeTls()`. */
+export interface UpgradeTlsOptions {
+  /** Host name verified against the certificate unless `tls` names another. */
+  hostname: string;
+  /** Peer port, reported on telemetry events. */
+  port: number;
+  /** TLS options; `servername`/`hostname` override `hostname` for SNI and verification. */
+  tls?: DialTlsOptions | null | undefined;
+  /** Abandons the handshake with the signal's reason. */
+  signal?: AbortSource | null | undefined;
+  /** Handshake deadline in milliseconds; none when omitted. */
+  timeoutMs?: number | undefined;
+  /** Message of the `TimeoutError` raised when `timeoutMs` expires. */
+  timeoutMessage?: string | undefined;
+  /** Correlation fields; the handshake event id is `tls-<id>`. */
+  trace?: DialTrace | undefined;
+}
+
+/**
+ * Run a client TLS handshake on a connected socket, publishing the
+ * `tls:handshake` topics. Used by `dial()` and by in-band upgrades such as
+ * SMTP STARTTLS.
+ *
+ * On failure, abort, or timeout the plain socket is closed. An abort settles
+ * the handshake at once, even when the peer has stalled mid-handshake.
+ */
+export async function upgradeTls(socket: Socket, options: UpgradeTlsOptions): Promise<TlsSocket> {
+  const tls = options.tls ?? {};
+  const servername = tls.servername ?? tls.hostname ?? options.hostname;
+  const trace = options.trace ?? {};
+  const correlation = {
+    ...(trace.requestId !== undefined ? { requestId: trace.requestId } : {}),
+    ...(trace.hop !== undefined ? { hop: trace.hop } : {}),
+  };
+  const handshakeId = `tls-${trace.id ?? `dial-${++_dialSeq}`}`;
+  publish('tls', 'handshake', 'start', {
+    handshakeId,
+    ...correlation,
+    hostname: servername,
+    port: options.port,
+  });
+  const tlsOptions: Record<string, unknown> = { hostname: servername, servername };
+  for (const [key, value] of Object.entries(tls)) {
+    if (value !== undefined && key !== 'hostname' && key !== 'servername') tlsOptions[key] = value;
+  }
+  // The handshake honours the signal and deadline: on abort it withdraws its
+  // readiness watch, frees the SSL objects, and rejects, leaving the TCP
+  // socket ours to close.
+  const scope = abortScope({
+    signal: options.signal ?? null,
+    ...(options.timeoutMs !== undefined
+      ? {
+          timeoutMs: options.timeoutMs,
+          timeoutReason: timeoutError(options.timeoutMessage ?? 'TLS handshake timeout'),
+        }
+      : {}),
+  });
+  tlsOptions.signal = scope.signal;
+  try {
+    const secured = await TlsSocket.upgrade(socket, tlsOptions as TlsConnectOptions);
+    publish('tls', 'handshake', 'end', {
       handshakeId,
       ...correlation,
       hostname: servername,
       port: options.port,
+      protocol: 'tls',
     });
-    const tlsOptions: Record<string, unknown> = { hostname: servername, servername };
-    for (const [key, value] of Object.entries(tls)) {
-      if (value !== undefined && key !== 'hostname' && key !== 'servername')
-        tlsOptions[key] = value;
-    }
-    // The handshake honours the dial signal: on abort it withdraws its
-    // readiness watch, frees the SSL objects, and rejects, leaving the TCP
-    // socket ours to close.
-    tlsOptions.signal = scope.signal;
-    try {
-      const secured = await TlsSocket.upgrade(socket, tlsOptions as TlsConnectOptions);
-      publish('tls', 'handshake', 'end', {
-        handshakeId,
-        ...correlation,
-        hostname: servername,
-        port: options.port,
-        protocol: 'tls',
-      });
-      return secured;
-    } catch (error) {
-      closeQuietly(socket);
-      publish('tls', 'handshake', 'error', {
-        handshakeId,
-        ...correlation,
-        hostname: servername,
-        port: options.port,
-        error,
-      });
-      throw error;
-    }
+    return secured;
+  } catch (error) {
+    closeQuietly(socket);
+    publish('tls', 'handshake', 'error', {
+      handshakeId,
+      ...correlation,
+      hostname: servername,
+      port: options.port,
+      error,
+    });
+    throw error;
   } finally {
     scope.dispose();
   }
