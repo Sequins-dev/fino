@@ -2,7 +2,7 @@
  * Tests for fino:dns — Resolver, lookup, wire protocol helpers.
  */
 import { describe, it, before, after } from 'fino:test/test';
-import { Resolver, lookup } from 'fino:net/dns';
+import { Resolver, lookup, RECORD_TYPES as PUBLIC_RECORD_TYPES } from 'fino:net/dns';
 import {
   RECORD_TYPES,
   _encodeName,
@@ -316,6 +316,11 @@ class LocalDnsServer {
   }
 }
 describe('Wire protocol', () => {
+  it('fino:net/dns shares the single internal:net/dns-wire codec', (t) => {
+    // The resolver once carried a private copy of the wire codec; the public
+    // record-type table must be the shared one so both cannot drift apart.
+    t.equal(PUBLIC_RECORD_TYPES, RECORD_TYPES);
+  });
   it('_encodeName — multi-label', (t) => {
     const out = _encodeName('example.com');
     t.equal(out[0], 7, 'first label length = 7');
