@@ -426,6 +426,10 @@ describe('SQL column types', () => {
       ['DECIMAL(10,2)', arrow.decimal(10, 2)],
       ['numeric(5)', arrow.decimal(5, 0)],
       ['DECIMAL', arrow.float64()],
+      // No Arrow decimal holds these, so they keep NUMERIC affinity.
+      ['NUMERIC(77)', arrow.float64()],
+      ['DECIMAL(5,6)', arrow.float64()],
+      ['NUMERIC(0)', arrow.float64()],
       ['JSON', arrow.utf8()],
       ['jsonb', arrow.utf8()],
       // "POINT" contains INT, so SQLite's first rule gives it integer affinity.
@@ -433,6 +437,23 @@ describe('SQL column types', () => {
     ];
     for (const [declared, expected] of cases)
       assertType(t, fromSqlType(declared, 'sqlite'), expected, declared);
+  });
+
+  it('validates decimal precision, scale, and storage width', (t) => {
+    t.deepEqual(arrow.decimal(9, 2, 32).bitWidth, 32);
+    t.deepEqual(arrow.decimal(76, 0, 256).precision, 76);
+    t.equal(arrow.decimal(5, -2).scale, -2, 'Arrow allows a negative scale');
+    t.throws(
+      () => arrow.decimal(39, 0),
+      /decimal128 precision must be an integer from 1 to 38, got 39/,
+    );
+    t.throws(() => arrow.decimal(10, 0, 32), /decimal32 precision .* 1 to 9/);
+    t.throws(() => arrow.decimal(19, 0, 64), /1 to 18/);
+    t.throws(() => arrow.decimal(77, 0, 256), /1 to 76/);
+    t.throws(() => arrow.decimal(0, 0), /precision/);
+    t.throws(() => arrow.decimal(1.5, 0), /precision/);
+    t.throws(() => arrow.decimal(10, 0.5), /scale must be an integer/);
+    t.throws(() => arrow.decimal(10, 2, 96 as 128), /bitWidth must be 32, 64, 128, or 256/);
   });
 
   it('parses PostgreSQL type names, modifiers, and arrays', (t) => {
@@ -444,6 +465,11 @@ describe('SQL column types', () => {
       ['double  precision', arrow.float64()],
       ['numeric(10,2)', arrow.decimal(10, 2)],
       ['DECIMAL(50, 4)', arrow.decimal(50, 4, 256)],
+      ['numeric(76,76)', arrow.decimal(76, 76, 256)],
+      // Like fromPostgresOid, out-of-range declarations keep exact text.
+      ['numeric(77,2)', arrow.utf8()],
+      ['numeric(1000)', arrow.utf8()],
+      ['numeric(5,6)', arrow.utf8()],
       ['numeric', arrow.utf8()],
       ['character varying(12)', arrow.utf8()],
       ['timestamp(3) with time zone', arrow.timestamp(TimeUnit.MICROSECOND, 'UTC')],

@@ -4,6 +4,7 @@ import {
   authorizationUrl,
   oauthLogin,
   oauthCallback,
+  remoteJwks,
   verifyBearerJwt,
 } from 'fino:security/oauth';
 import { generateJwk } from 'fino:security/jwk';
@@ -100,5 +101,127 @@ describe('fino:security/oauth', () => {
     });
     t.equal(result.payload.sub, 'user-1');
     await t.rejects(() => verifyBearerJwt('Basic nope', key), /Bearer/);
+    const tabbed = await verifyBearerJwt(`BEARER\t\t${token}`, key, { audience: 'api' });
+    t.equal(tabbed.payload.sub, 'user-1', 'scheme is case-insensitive with any blank run');
+    await t.rejects(() => verifyBearerJwt(`Bearer ${token} ${token}`, key), /Bearer/);
+  });
+});
+
+describe('remoteJwks()', () => {
+  const set = (kid: string) => ({ keys: [{ kty: 'oct', kid, k: 'AAAA' }] });
+  function source(responses: Array<() => Response | Promise<Response>>) {
+    const calls: Array<{ url: string; signal: AbortSignal | undefined }> = [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, signal: init?.signal ?? undefined });
+      const next = responses.shift();
+      if (next === undefined) throw new Error('unexpected fetch');
+      return await next();
+    }) as unknown as typeof fetch;
+    return { calls, fetchImpl };
+  }
+
+  it('shares one request between concurrent loads and caches until maxAge', async (t) => {
+    let clock = 1_000;
+    const { calls, fetchImpl } = source([
+      () => Response.json(set('a')),
+      () => Response.json(set('b')),
+    ]);
+    const jwks = remoteJwks('https://id.example/jwks', {
+      fetch: fetchImpl,
+      cacheMaxAgeMs: 100,
+      now: () => clock,
+    });
+    t.equal(jwks.url, 'https://id.example/jwks');
+    const [first, second] = await Promise.all([jwks.keys(), jwks.keys()]);
+    t.equal(calls.length, 1, 'single flight');
+    t.equal(first, second);
+    clock += 99;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'fresh within maxAge');
+    clock += 1;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'b', 'refetched once stale');
+    t.equal(calls.length, 2);
+  });
+
+  it('rate-limits forced refreshes with the cooldown', async (t) => {
+    let clock = 0;
+    const { calls, fetchImpl } = source([
+      () => Response.json(set('a')),
+      () => Response.json(set('b')),
+    ]);
+    const jwks = remoteJwks('https://id.example/jwks', {
+      fetch: fetchImpl,
+      cooldownMs: 50,
+      now: () => clock,
+    });
+    await jwks.keys();
+    clock = 49;
+    t.equal((await jwks.keys({ refresh: true })).keys[0]!.kid, 'a', 'within cooldown');
+    t.equal(calls.length, 1);
+    clock = 50;
+    t.equal((await jwks.keys({ refresh: true })).keys[0]!.kid, 'b');
+  });
+
+  it('serves stale keys when a refresh fails and rejects when it has none', async (t) => {
+    let clock = 0;
+    const { fetchImpl } = source([
+      () => new Response('down', { status: 503 }),
+      () => Response.json(set('a')),
+      () => Response.json({ nope: true }),
+    ]);
+    const jwks = remoteJwks('https://id.example/jwks', {
+      fetch: fetchImpl,
+      cacheMaxAgeMs: 10,
+      now: () => clock,
+    });
+    await t.rejects(() => jwks.keys(), /HTTP 503/);
+    t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'the next call retries');
+    clock = 10;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'malformed refresh keeps the stale set');
+  });
+
+  it('starts the cooldown when refetching an expired set fails', async (t) => {
+    let clock = 0;
+    const { calls, fetchImpl } = source([
+      () => Response.json(set('a')),
+      () => new Response('down', { status: 503 }),
+      () => Response.json(set('b')),
+    ]);
+    const jwks = remoteJwks('https://id.example/jwks', {
+      fetch: fetchImpl,
+      cacheMaxAgeMs: 10,
+      cooldownMs: 50,
+      now: () => clock,
+    });
+    await jwks.keys();
+    clock = 20;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'the failed refetch serves the stale set');
+    t.equal(calls.length, 2);
+    clock = 69;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'a', 'no refetch during the cooldown');
+    t.equal(calls.length, 2, 'requests do not each wait on the failing endpoint');
+    clock = 70;
+    t.equal((await jwks.keys()).keys[0]!.kid, 'b', 'retried once the cooldown passes');
+  });
+
+  it('rejects a payload without a keys array', async (t) => {
+    const { fetchImpl } = source([() => Response.json({ keys: 'x' })]);
+    const jwks = remoteJwks('https://id.example/jwks', { fetch: fetchImpl });
+    await t.rejects(() => jwks.keys(), /no keys array/);
+  });
+
+  it('aborts a request that exceeds timeoutMs', async (t) => {
+    const { calls, fetchImpl } = source([
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = calls[0]!.signal!;
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+    ]);
+    const jwks = remoteJwks('https://id.example/jwks', { fetch: fetchImpl, timeoutMs: 20 });
+    await t.rejects(
+      () => jwks.keys(),
+      (error: unknown) => (error as Error).name === 'TimeoutError',
+    );
+    t.ok(calls[0]!.signal!.aborted, 'the in-flight request was aborted');
   });
 });

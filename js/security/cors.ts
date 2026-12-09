@@ -61,8 +61,14 @@ export interface CorsOptions {
   /**
    * Allowed origins as `*`, an exact-match list, or a predicate.
    *
-   * When credentials are enabled, wildcard allowance reflects the request
-   * origin instead of returning `*`, matching browser CORS requirements.
+   * `*` answers with a literal `*` and cannot be combined with `credentials`
+   * (that throws): reflecting every origin with credentials would let any
+   * site read authenticated responses. List the trusted origins or pass a
+   * predicate instead.
+   *
+   * The opaque origin `null` (sandboxed iframes, `file:` pages, some
+   * redirects) is allowed only when a list names `'null'` explicitly; it is
+   * never passed to a predicate, since any page can arrange to send it.
    *
    * ```ts no_run
    * import type { CorsOptions } from 'fino:security/cors';
@@ -111,13 +117,13 @@ export interface CorsOptions {
   /**
    * Whether to emit `access-control-allow-credentials: true`.
    *
-   * Defaults to omitted. Browsers reject credentialed responses with wildcard
-   * origins, so wildcard allowance reflects the request origin when enabled.
+   * Defaults to omitted. Credentials require an explicit origin list or
+   * predicate; combining them with `allowOrigins: '*'` throws.
    *
    * ```ts no_run
    * import type { CorsOptions } from 'fino:security/cors';
    *
-   * const options: CorsOptions = { origin: 'https://app.example', allowOrigins: '*', credentials: true };
+   * const options: CorsOptions = { origin: 'https://app.example', allowOrigins: ['https://app.example'], credentials: true };
    * ```
    */
   credentials?: boolean;
@@ -137,6 +143,9 @@ export interface CorsOptions {
 }
 function originAllowed(origin: string, allow: CorsOptions['allowOrigins']): boolean {
   if (allow === '*') return true;
+  // Opaque origins are indistinguishable from one another, so only an
+  // explicit 'null' entry may admit them.
+  if (origin === 'null') return Array.isArray(allow) && allow.includes('null');
   if (typeof allow === 'function') return allow(origin);
   return allow.includes(origin);
 }
@@ -159,7 +168,8 @@ function assertOrigin(origin: string): void {
  * The returned map always includes `vary: Origin`. It includes
  * `access-control-allow-origin` only when `origin` is non-empty and allowed.
  * List options are joined with comma and space. The function does not throw for
- * denied origins; it simply omits the allow-origin header.
+ * denied origins; it simply omits the allow-origin header. It throws when
+ * `allowOrigins: '*'` is combined with `credentials`.
  *
  * ```ts no_run
  * import { buildCorsHeaders } from 'fino:security/cors';
@@ -178,12 +188,16 @@ export function buildCorsHeaders(options: CorsOptions): HeaderMap {
   if (options.maxAge !== undefined && (!Number.isFinite(options.maxAge) || options.maxAge < 0)) {
     throw new Error('Invalid CORS maxAge');
   }
+  if (options.allowOrigins === '*' && options.credentials) {
+    throw new Error(
+      "CORS allowOrigins '*' cannot be combined with credentials; list the allowed origins or pass a predicate",
+    );
+  }
   const origin = options.origin ?? '';
   if (origin.length > 0) assertOrigin(origin);
   const headers: HeaderMap = { vary: 'Origin' };
   if (origin.length > 0 && originAllowed(origin, options.allowOrigins)) {
-    headers['access-control-allow-origin'] =
-      options.allowOrigins === '*' && !options.credentials ? '*' : origin;
+    headers['access-control-allow-origin'] = options.allowOrigins === '*' ? '*' : origin;
   }
   if (options.methods && options.methods.length > 0) {
     headers['access-control-allow-methods'] = options.methods.join(', ');

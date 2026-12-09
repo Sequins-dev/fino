@@ -84,21 +84,16 @@ describe('fino:security core helpers', () => {
     });
     t.equal(denied['access-control-allow-origin'], undefined, 'denied origin is not reflected');
     t.equal(denied.vary, 'Origin', 'denied origin still varies on Origin');
-    const wildcardCredentials = buildCorsHeaders({
-      origin: 'https://app.example',
-      allowOrigins: '*',
-      credentials: true,
-    });
-    t.equal(
-      wildcardCredentials['access-control-allow-origin'],
-      'https://app.example',
-      'wildcard with credentials reflects origin',
+    t.throws(
+      () =>
+        buildCorsHeaders({ origin: 'https://app.example', allowOrigins: '*', credentials: true }),
+      /cannot be combined with credentials/,
+      'wildcard with credentials is refused rather than reflecting any origin',
     );
-    t.equal(
-      wildcardCredentials['access-control-allow-credentials'],
-      'true',
-      'credentials header is emitted',
-    );
+    const nullByPredicate = buildCorsHeaders({ origin: 'null', allowOrigins: () => true });
+    t.equal(nullByPredicate['access-control-allow-origin'], undefined, 'null skips predicates');
+    const nullListed = buildCorsHeaders({ origin: 'null', allowOrigins: ['null'] });
+    t.equal(nullListed['access-control-allow-origin'], 'null', 'explicit null entry admits it');
     const predicate = buildCorsHeaders({
       origin: 'https://api.example',
       allowOrigins: (origin) => origin.endsWith('.example'),

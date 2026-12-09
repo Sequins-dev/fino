@@ -1,6 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { Socket } from 'fino:net/socket';
-import { PostgresDatabase, PostgresPool } from 'fino:database/postgres';
+import { PostgresDatabase, PostgresError, PostgresPool } from 'fino:database/postgres';
+import { env } from 'fino:process';
 import { Database } from 'fino:database';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -36,6 +37,20 @@ function rowDescription(name: string, oid: number): Uint8Array {
   return backend(
     'T',
     concat([i16(1), cstring(name), i32(0), i16(0), i32(oid), i16(4), i32(-1), i16(0)]),
+  );
+}
+function errorResponse(code: string, message: string, severity = 'ERROR'): Uint8Array {
+  return backend(
+    'E',
+    concat([
+      enc.encode('S'),
+      cstring(severity),
+      enc.encode('C'),
+      cstring(code),
+      enc.encode('M'),
+      cstring(message),
+      new Uint8Array([0]),
+    ]) as Uint8Array<ArrayBuffer>,
   );
 }
 function dataRow(value: string): Uint8Array {
@@ -141,12 +156,26 @@ async function withFakePostgres(
     parseQueries?: string[];
     bindValues?: string[][];
     bindMessages?: BindMessage[];
+    failQuery?: RegExp;
+    // Sends a FATAL 57P01 (admin shutdown) and closes without ReadyForQuery.
+    fatalQuery?: RegExp;
+    // Sends an ordinary ERROR, then closes without ReadyForQuery.
+    errorThenCloseQuery?: RegExp;
+    // Closes the socket without replying.
+    closeQuery?: RegExp;
+    // Number of client connections to serve in turn (default 1).
+    connections?: number;
   } = {},
 ): Promise<void> {
   const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
   const done = (async () => {
-    const sock = await server.accept();
-    if (!sock) return;
+    for (let index = 0; index < (response.connections ?? 1); index++) {
+      const sock = await server.accept();
+      if (!sock) return;
+      await serve(sock);
+    }
+  })();
+  async function serve(sock: any): Promise<void> {
     const [reader, writer] = sock.split();
     const params = await readStartup(reader);
     t.equal(params.user, 'ada', 'startup user passed through');
@@ -161,17 +190,43 @@ async function withFakePostgres(
     while (true) {
       const tags: string[] = [];
       let simpleQuery = '';
+      let parsed = '';
       while (!tags.includes('S') && !tags.includes('X') && !tags.includes('Q')) {
         const message = await readClientMessage(reader);
         tags.push(message.tag);
         if (message.tag === 'Q') simpleQuery = queryText(message.body);
-        else if (message.tag === 'P') response.parseQueries?.push(parseQueryBody(message.body));
-        else if (message.tag === 'B') {
+        else if (message.tag === 'P') {
+          parsed = parseQueryBody(message.body);
+          response.parseQueries?.push(parsed);
+        } else if (message.tag === 'B') {
           response.bindValues?.push(parseBindValues(message.body));
           response.bindMessages?.push(parseBindMessage(message.body));
         }
       }
       if (tags.includes('X')) break;
+      const text = tags.includes('Q') ? simpleQuery : parsed;
+      if (response.fatalQuery?.test(text)) {
+        await writeBackend(
+          writer,
+          errorResponse('57P01', 'terminating connection due to administrator command', 'FATAL'),
+        );
+        break;
+      }
+      if (response.errorThenCloseQuery?.test(text)) {
+        await writeBackend(writer, errorResponse('22012', 'division by zero'));
+        break;
+      }
+      if (response.closeQuery?.test(text)) break;
+      const failing = response.failQuery?.test(text);
+      if (failing) {
+        // A real server reports the error, skips to Sync, then is ready again.
+        await writeBackend(
+          writer,
+          errorResponse('22012', 'division by zero'),
+          backend('Z', enc.encode('I')),
+        );
+        continue;
+      }
       if (tags.includes('Q')) {
         response.simpleQueries?.push(simpleQuery);
         if (/COPY\b/i.test(simpleQuery) && /FROM\s+STDIN/i.test(simpleQuery)) {
@@ -208,7 +263,7 @@ async function withFakePostgres(
       );
     }
     sock.close();
-  })();
+  }
   let handlerError: unknown;
   try {
     const address = server.address as { port: number };
@@ -236,6 +291,26 @@ async function withFakePostgres(
   if (handlerError) throw handlerError;
 }
 describe('fino:database/postgres client', () => {
+  it('stays in sync after a server error on the extended and simple protocols', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        await t.rejects(() => db.prepare('SELECT 1/0').get(), /division by zero/);
+        const row = await db.prepare('SELECT $1::int AS value').get(1);
+        t.equal(row?.value, 7, 'the next query gets its own result, not leftovers');
+        await t.rejects(() => db.exec('SELECT 1/0'), /division by zero/);
+        t.equal((await db.prepare('SELECT 2').get())?.value, 7, 'simple-protocol error drained');
+        try {
+          await db.exec('SELECT 1/0');
+        } catch (err) {
+          t.ok(err instanceof PostgresError, 'server errors are PostgresError');
+          t.equal((err as PostgresError).code, '22012', 'SQLSTATE is exposed');
+        }
+      },
+      { value: '7', failQuery: /1\/0/ },
+    );
+  });
   it('opens through the concrete client and executes an extended query', async (t) => {
     await withFakePostgres(
       t,
@@ -348,6 +423,76 @@ describe('fino:database/postgres client', () => {
     });
   });
 
+  it('throws a FATAL error at once and fails later commands with it', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        const err = await db
+          .prepare('SELECT fatal')
+          .get()
+          .catch((e: unknown) => e);
+        t.ok(err instanceof PostgresError, 'the FATAL ErrorResponse is thrown');
+        t.equal((err as PostgresError).code, '57P01', 'SQLSTATE survives the closed socket');
+        t.equal((err as PostgresError).severity, 'FATAL');
+        t.equal(db.lost, err, 'the connection is marked lost');
+        const later = await db.exec('SELECT 1').catch((e: unknown) => e);
+        t.equal(later, err, 'later commands fail fast with the same error');
+      },
+      { fatalQuery: /fatal/ },
+    );
+  });
+  it('surfaces a held server error when the socket closes before ReadyForQuery', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        const err = await db.exec('SELECT 1/0').catch((e: unknown) => e);
+        t.ok(err instanceof PostgresError, 'the held ErrorResponse wins over end-of-stream');
+        t.equal((err as PostgresError).code, '22012');
+      },
+      { errorThenCloseQuery: /1\/0/ },
+    );
+  });
+  it('reports a closed connection when the socket ends without an error', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        await using db = await PostgresDatabase.open(url);
+        await t.rejects(() => db.prepare('SELECT 1').get(), /server closed the connection/);
+        t.ok(db.lost, 'the connection is marked lost');
+      },
+      { closeQuery: /SELECT 1/ },
+    );
+  });
+  it('discards lost pooled connections instead of reusing them', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        const pool = new PostgresPool(url, { max: 1 });
+        await t.rejects(() => pool.run((db) => db.exec('SELECT fatal')), /administrator/);
+        const row = await pool.run((db) => db.prepare('SELECT 1 AS value').get());
+        t.equal(row!.value, 5, 'a fresh connection replaced the lost one');
+        await pool.close();
+      },
+      { value: '5', fatalQuery: /fatal/, connections: 2 },
+    );
+  });
+  it('hands a waiter a fresh connection when a lost one is released', async (t) => {
+    await withFakePostgres(
+      t,
+      async (url) => {
+        const pool = new PostgresPool(url, { max: 1 });
+        const db = await pool.connect();
+        const waiting = pool.run((next) => next.prepare('SELECT 1 AS value').get());
+        await t.rejects(() => db.exec('SELECT fatal'), /administrator/);
+        pool.release(db);
+        t.equal((await waiting)!.value, 5, 'the waiter got a working connection');
+        await pool.close();
+      },
+      { value: '5', fatalQuery: /fatal/, connections: 2 },
+    );
+  });
   it('reuses and closes idle pooled connections', async (t) => {
     await withFakePostgres(
       t,
@@ -424,5 +569,31 @@ describe('fino:database/postgres client', () => {
       pool.release(db2);
       await pool.close();
     });
+  });
+});
+
+describe('fino:database/postgres live server', { skip: !env.FINO_TEST_POSTGRES_URL }, () => {
+  it('recovers from server errors on a real connection', async (t) => {
+    await using db = await PostgresDatabase.open(env.FINO_TEST_POSTGRES_URL!);
+    await t.rejects(() => db.prepare('SELECT 1/0 AS one').get(), /division by zero/);
+    t.deepEqual(await db.prepare('SELECT 2 AS two').all(), [{ two: 2 }]);
+    t.deepEqual(await db.prepare('SELECT 3 AS three').all(), [{ three: 3 }]);
+    await t.rejects(() => db.exec('SELECT 1/0'), /division by zero/);
+    t.deepEqual(await db.prepare('SELECT 4 AS four').all(), [{ four: 4 }]);
+    await db.exec('CREATE TEMP TABLE copy_target (v int)');
+    await t.rejects(
+      () =>
+        db.copyFrom(
+          'COPY copy_target FROM STDIN',
+          (async function* () {
+            yield '1\n';
+            throw new Error('source broke');
+          })(),
+        ),
+      /source broke/,
+    );
+    t.deepEqual(await db.prepare('SELECT 5 AS five').all(), [{ five: 5 }], 'after CopyFail');
+    await t.rejects(() => db.copyTo('COPY missing_table TO STDOUT'), /missing_table/);
+    t.deepEqual(await db.prepare('SELECT 6 AS six').all(), [{ six: 6 }], 'after copy error');
   });
 });

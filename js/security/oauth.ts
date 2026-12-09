@@ -33,7 +33,9 @@ import {
   type CookieOptions,
 } from './cookie.ts';
 import { randomBase64Url } from './random.ts';
-import { jwtVerify, type JwtKeyInput, type JwtVerifyOptions } from './jwt.ts';
+import { jwtVerify, type JwtKeyInput, type JwtResult, type JwtVerifyOptions } from './jwt.ts';
+import type { JsonWebKeySet } from './jwk.ts';
+import { timeoutError, withDeadline } from '../internal/abort.ts';
 import { sha256Base64url } from '../internal/security/encoding.ts';
 
 /**
@@ -428,38 +430,269 @@ export async function verifyIdToken(
   return await jwtVerify(token, keys, { typ: ['JWT', 'jwt'], ...options });
 }
 
+/** Options for `remoteJwks()`. */
+export interface RemoteJwksOptions {
+  /** Fetch implementation used to load the key set. */
+  fetch?: typeof fetch;
+  /** How long a fetched key set is reused before it is refetched (default 10 minutes). */
+  cacheMaxAgeMs?: number;
+  /**
+   * Minimum gap between refetches forced by an unknown `kid` (default 30
+   * seconds), so tokens naming keys that do not exist cannot hammer the
+   * provider.
+   */
+  cooldownMs?: number;
+  /** Deadline for each key-set request, including reading its body (default 5 seconds). */
+  timeoutMs?: number;
+  /** Clock in milliseconds; inject one to drive cache expiry deterministically. */
+  now?: () => number;
+}
+
+/** A remote JSON Web Key Set, fetched on demand and cached. */
+export interface RemoteJwks {
+  /** The key-set URL. */
+  readonly url: string;
+  /**
+   * Resolve the current key set. A fresh cached set is returned without I/O;
+   * `refresh: true` refetches unless the last fetch is within the cooldown.
+   * When a refetch fails and a set was fetched before, the stale set is
+   * returned rather than failing every request during a provider outage.
+   */
+  keys(options?: { refresh?: boolean }): Promise<JsonWebKeySet>;
+}
+
+/**
+ * Load signing keys from a provider's `jwks_uri`, with caching and rotation.
+ *
+ * Concurrent loads share one request. Pass the result to `bearerAuth()`,
+ * which refreshes it once (subject to `cooldownMs`) when a token names a key
+ * the cached set does not contain, so key rotation needs no restart.
+ *
+ * ```ts no_run
+ * import { bearerAuth, remoteJwks } from 'fino:security/oauth';
+ *
+ * const jwks = remoteJwks('https://id.example/.well-known/jwks.json');
+ * app.layer(bearerAuth(jwks, { issuer: 'https://id.example', audience: 'api' }));
+ * ```
+ */
+export function remoteJwks(url: string | URL, options: RemoteJwksOptions = {}): RemoteJwks {
+  const href = new URL(url).href;
+  const fetchImpl = options.fetch ?? fetch;
+  const cacheMaxAgeMs = options.cacheMaxAgeMs ?? 10 * 60_000;
+  const cooldownMs = options.cooldownMs ?? 30_000;
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const now = options.now ?? Date.now;
+  let cached: { set: JsonWebKeySet; fetchedAt: number } | null = null;
+  let lastAttempt = Number.NEGATIVE_INFINITY;
+  // When the last fetch failed; a stale set is served without refetching
+  // until the cooldown passes, so an outage does not stall every request.
+  let failedAt = Number.NEGATIVE_INFINITY;
+  let inflight: Promise<JsonWebKeySet> | null = null;
+  const load = (): Promise<JsonWebKeySet> => {
+    inflight ??= (async () => {
+      lastAttempt = now();
+      try {
+        const set = await withDeadline(
+          async (signal) => {
+            const res = await fetchImpl(href, {
+              signal,
+              headers: { accept: 'application/jwk-set+json, application/json' },
+            });
+            if (!res.ok) throw new Error(`JWKS fetch failed with HTTP ${res.status}`);
+            const body = (await res.json()) as { keys?: unknown };
+            if (body === null || typeof body !== 'object' || !Array.isArray(body.keys)) {
+              throw new Error('JWKS response has no keys array');
+            }
+            return body as JsonWebKeySet;
+          },
+          { timeoutMs, timeoutReason: timeoutError(`JWKS request to ${href} timed out`) },
+        );
+        cached = { set, fetchedAt: now() };
+        failedAt = Number.NEGATIVE_INFINITY;
+        return set;
+      } catch (error) {
+        failedAt = now();
+        throw error;
+      } finally {
+        inflight = null;
+      }
+    })();
+    return inflight;
+  };
+  return {
+    url: href,
+    async keys(request = {}) {
+      const at = now();
+      if (cached !== null) {
+        if (!request.refresh && at - cached.fetchedAt < cacheMaxAgeMs) return cached.set;
+        if (request.refresh && at - lastAttempt < cooldownMs) return cached.set;
+        if (at - failedAt < cooldownMs) return cached.set;
+      }
+      try {
+        return await load();
+      } catch (error) {
+        if (cached !== null) return cached.set;
+        throw error;
+      }
+    },
+  };
+}
+
+function isRemoteJwks(keys: JwtKeyInput | RemoteJwks): keys is RemoteJwks {
+  return typeof (keys as { keys?: unknown }).keys === 'function';
+}
+
+/** Verify against static keys, or a remote set refreshed once for an unknown `kid`. */
+async function verifyWithKeys(
+  token: string,
+  keys: JwtKeyInput | RemoteJwks,
+  options: JwtVerifyOptions,
+): Promise<JwtResult> {
+  if (!isRemoteJwks(keys)) return await jwtVerify(token, keys, options);
+  try {
+    return await jwtVerify(token, await keys.keys(), options);
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== 'No matching JWK found') throw error;
+    return await jwtVerify(token, await keys.keys({ refresh: true }), options);
+  }
+}
+
+/**
+ * Extract the token from an `Authorization` value using the `Bearer` scheme.
+ *
+ * The scheme is matched case-insensitively (RFC 9110 §11.1) and may be
+ * followed by any run of spaces or tabs; the credential must be a single
+ * RFC 6750 `b64token`. Anything else yields `null`.
+ */
+function bearerToken(header: string | null): string | null {
+  if (header === null) return null;
+  const match = /^Bearer[ \t]+([A-Za-z0-9\-._~+/]+=*)[ \t]*$/i.exec(header);
+  return match === null ? null : match[1]!;
+}
+
 /**
  * Verify an HTTP `Authorization: Bearer <jwt>` header.
  *
- * Missing or non-bearer headers reject before JWT verification. The returned
- * value is the decoded verification result from `jwtVerify()`.
+ * Missing or non-bearer headers reject before JWT verification. The scheme is
+ * case-insensitive and may be followed by any spaces or tabs. `keys` may be a
+ * static key input or a `remoteJwks()` set. The returned value is the decoded
+ * verification result from `jwtVerify()`.
  */
 export async function verifyBearerJwt(
   header: string | null,
-  keys: JwtKeyInput,
+  keys: JwtKeyInput | RemoteJwks,
   options: JwtVerifyOptions = {},
 ) {
-  if (header === null || !/^Bearer /i.test(header))
-    throw new Error('Expected Bearer authorization header');
-  return await jwtVerify(header.slice(7).trim(), keys, options);
+  const token = bearerToken(header);
+  if (token === null) throw new Error('Expected Bearer authorization header');
+  return await verifyWithKeys(token, keys, options);
+}
+
+/** Options for `bearerAuth()`. */
+export interface BearerAuthOptions extends JwtVerifyOptions {
+  /**
+   * Accept tokens with no `exp` claim. Default `false`: a token that never
+   * expires is rejected, since a leaked one would be valid forever.
+   */
+  allowMissingExpiration?: boolean;
+  /**
+   * Accept tokens for any audience. Default `false`: `audience` must be set,
+   * so a token minted for another service cannot be replayed here.
+   */
+  allowAnyAudience?: boolean;
+  /**
+   * Scopes the token must grant, all of them, read from the space-delimited
+   * `scope` claim (RFC 8693) or an `scp` array. A valid token missing one
+   * gets `403` with `error="insufficient_scope"`.
+   */
+  scopes?: string[];
+}
+
+function grantedScopes(payload: Record<string, unknown>): Set<string> {
+  const granted = new Set<string>();
+  if (typeof payload.scope === 'string') {
+    for (const scope of payload.scope.split(/\s+/)) if (scope) granted.add(scope);
+  }
+  if (Array.isArray(payload.scp)) {
+    for (const scope of payload.scp) if (typeof scope === 'string') granted.add(scope);
+  }
+  return granted;
 }
 
 /**
  * App middleware that validates a JWT bearer token and stores it on `ctx.user`.
  *
- * The middleware returns `401 Unauthorized` when verification fails. On
- * success it writes the verified JWT result to `ctx.user` and calls `next()`.
+ * On success it writes the verified JWT result to `ctx.user` and calls
+ * `next()`. Otherwise it answers with the RFC 6750 §3 challenge:
+ *
+ * - `401` with `WWW-Authenticate: Bearer` when the request carried no bearer
+ *   token;
+ * - `401` with `Bearer error="invalid_token"` when a token was present but
+ *   did not verify;
+ * - `403` with `Bearer error="insufficient_scope", scope="..."` when it
+ *   verified but lacks a scope listed in `options.scopes`.
+ *
+ * By default the token must carry `exp`, and `options.audience` is required
+ * (creating the layer without one throws). Opt out with
+ * `allowMissingExpiration` and `allowAnyAudience`. `keys` may be static or a
+ * `remoteJwks()` set.
+ *
+ * ```ts no_run
+ * import { bearerAuth, remoteJwks } from 'fino:security/oauth';
+ *
+ * const jwks = remoteJwks('https://id.example/.well-known/jwks.json');
+ * app
+ *   .route('/api')
+ *   .layer(bearerAuth(jwks, { issuer: 'https://id.example', audience: 'api', scopes: ['read'] }));
+ * ```
  */
-export function bearerAuth(keys: JwtKeyInput, options: JwtVerifyOptions = {}) {
+export function bearerAuth(keys: JwtKeyInput | RemoteJwks, options: BearerAuthOptions = {}) {
+  const { allowMissingExpiration, allowAnyAudience, scopes, ...verify } = options;
+  if (verify.audience === undefined && allowAnyAudience !== true) {
+    throw new TypeError(
+      'bearerAuth requires an audience; pass allowAnyAudience: true to accept any audience',
+    );
+  }
+  const requiredClaims = new Set(verify.requiredClaims ?? []);
+  if (allowMissingExpiration !== true) requiredClaims.add('exp');
+  const verifyOptions: JwtVerifyOptions = { ...verify, requiredClaims: [...requiredClaims] };
+  const required = scopes ?? [];
+  for (const scope of required) {
+    if (!/^[\x21\x23-\x5B\x5D-\x7E]+$/.test(scope)) throw new TypeError(`Invalid scope: ${scope}`);
+  }
   return async function bearerAuthMiddleware(
-    ctx: { request: Request; user?: unknown },
-    next: () => Promise<Response>,
-  ): Promise<Response> {
-    try {
-      ctx.user = await verifyBearerJwt(ctx.request.headers.get('authorization'), keys, options);
-    } catch {
-      return new Response('Unauthorized', { status: 401 });
+    // Structural so it fits App contexts and any other { request } carrier.
+    ctx: { request: { headers: { get(name: string): string | null } }; user?: unknown },
+    next: () => Promise<unknown>,
+  ): Promise<any> {
+    const token = bearerToken(ctx.request.headers.get('authorization'));
+    if (token === null) {
+      return new Response('Unauthorized', {
+        status: 401,
+        headers: { 'www-authenticate': 'Bearer' },
+      });
     }
+    let result: JwtResult;
+    try {
+      result = await verifyWithKeys(token, keys, verifyOptions);
+    } catch {
+      return new Response('Unauthorized', {
+        status: 401,
+        headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+      });
+    }
+    if (required.length > 0) {
+      const granted = grantedScopes(result.payload as Record<string, unknown>);
+      if (!required.every((scope) => granted.has(scope))) {
+        return new Response('Forbidden', {
+          status: 403,
+          headers: {
+            'www-authenticate': `Bearer error="insufficient_scope", scope="${required.join(' ')}"`,
+          },
+        });
+      }
+    }
+    ctx.user = result;
     return await next();
   };
 }

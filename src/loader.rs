@@ -624,6 +624,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:net/http", "net/http"),
     source_builtin!("internal:net/http/wire", "net/http/index"),
     source_builtin!("fino:net/http/app", "net/http/app"),
+    source_builtin!("internal:net/http/security", "net/http/security"),
     source_builtin!("internal:net/http/session", "net/http/session"),
     source_builtin!("internal:net/http/driver", "net/http/driver"),
     source_builtin!("internal:net/http/h1", "net/http/h1"),
@@ -720,6 +721,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:file/path", "file/path"),
     source_builtin!("fino:file/watch", "file/watch"),
     source_builtin!("fino:file/memory", "file/memory"),
+    source_builtin!("fino:file/scoped", "file/scoped"),
     source_builtin!("fino:archive", "archive"),
     // cluster
     source_builtin!("internal:cluster/protocol", "internal/cluster/protocol"),
@@ -1178,6 +1180,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/format/gguf/container"
     ),
     source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
+    source_builtin!("internal:llm/vocab", "internal/llm/vocab"),
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),
@@ -1252,7 +1255,6 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:ai/shared", "ai/shared"),
     source_builtin!("internal:ai/telemetry-topics", "ai/telemetry-topics"),
     source_builtin!("internal:ai/define-tool", "ai/define-tool"),
-    source_builtin!("internal:ai/filesystem-grant", "ai/filesystem-grant"),
     source_builtin!("internal:ai/runtime", "ai/runtime-internal"),
     source_builtin!("internal:ai/model/anthropic", "ai/model/anthropic"),
     source_builtin!("internal:ai/model/local", "ai/model/local"),

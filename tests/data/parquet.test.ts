@@ -14,6 +14,8 @@ import {
   encodeDeltaLengthByteArray,
 } from 'internal:data/parquet/delta';
 import { decodeDictionaryIndices } from 'internal:data/parquet/encoding';
+import { parquetLeafToArrow } from 'internal:data/parquet/schema';
+import { ConvertedType, PType } from 'internal:data/parquet/types';
 import { ThriftError } from 'internal:format/thrift';
 function roundTrip(
   batch: arrow.RecordBatch,
@@ -598,5 +600,31 @@ describe('parquet page decoder errors', () => {
       () => decodeDeltaBinaryPacked(page, 2),
       (e) => e instanceof ThriftError && /bit width 65/.test(String(e)),
     );
+  });
+});
+
+describe('parquet decimal leaves', () => {
+  it('reads variable-length decimals above 38 digits as decimal256', (t) => {
+    const wide = parquetLeafToArrow({
+      name: 'amount',
+      type: PType.BYTE_ARRAY,
+      convertedType: ConvertedType.DECIMAL,
+      precision: 50,
+      scale: 2,
+    } as any);
+    t.deepEqual(wide.type, arrow.decimal(50, 2, 256));
+    const big = 10n ** 49n - 1n;
+    const bytes = wide.encode(big) as Uint8Array;
+    t.equal(bytes.byteLength, 32, 'encoded in 256 bits');
+    t.equal(wide.decode(bytes), big, 'a 50-digit value survives the round trip');
+    const narrow = parquetLeafToArrow({
+      name: 'price',
+      type: PType.BYTE_ARRAY,
+      convertedType: ConvertedType.DECIMAL,
+      precision: 10,
+      scale: 2,
+    } as any);
+    t.deepEqual(narrow.type, arrow.decimal(10, 2, 128));
+    t.equal((narrow.encode(123n) as Uint8Array).byteLength, 16);
   });
 });

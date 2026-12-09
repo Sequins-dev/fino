@@ -285,6 +285,36 @@ export function throwErrnoCode(syscall: string, path: string, errno: number): ne
  *
  * @internal
  */
+/**
+ * Read every remaining entry from an open `DIR*` stream, skipping `.` and
+ * `..`, decoding the platform's `struct dirent` layout. The caller owns and
+ * closes the stream.
+ *
+ * @internal
+ */
+export function readDirents(dirPtr: object): Array<{ name: string; dtype: number }> {
+  const result: Array<{ name: string; dtype: number }> = [];
+  for (;;) {
+    const direntPtr = lib.symbols.readdir(dirPtr);
+    if (direntPtr === null) break;
+    let dtype: number;
+    let name: string;
+    if (isDarwin) {
+      // macOS struct dirent: d_namlen at 18 (u16), d_type at 20 (u8), d_name at 21
+      const namlen = Pointer.readU16(direntPtr, 18);
+      dtype = Pointer.readU8(direntPtr, 20);
+      const nameBytes = new Uint8Array(namlen);
+      for (let i = 0; i < namlen; i++) nameBytes[i] = Pointer.readU8(direntPtr, 21 + i);
+      name = decodeUtf8(nameBytes);
+    } else {
+      // Linux struct dirent: d_type at 18 (u8), d_name at 19 (null-terminated)
+      dtype = Pointer.readU8(direntPtr, 18);
+      name = readCStr(direntPtr, 19);
+    }
+    if (name !== '.' && name !== '..') result.push({ name, dtype });
+  }
+  return result;
+}
 export function readCStr(ptr: object, offset: number): string {
   const bytes = [];
   let i = 0;

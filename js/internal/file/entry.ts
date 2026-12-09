@@ -60,6 +60,22 @@ interface EntryFileSystem {
   readdir?(path: Path | string): Promise<Entry[]>;
 }
 /**
+ * Build the entry class matching `dtype`: `DirEntry` for directories,
+ * `FileEntry` for regular files, and a plain `Entry` otherwise.
+ *
+ * @internal
+ */
+export function entryFor(
+  name: string,
+  path: Path | string,
+  fs: EntryFileSystem | null,
+  dtype: number,
+): Entry {
+  if (dtype === DT_DIR) return new DirEntry(name, path, fs, dtype);
+  if (dtype === DT_REG) return new FileEntry(name, path, fs, dtype);
+  return new Entry(name, path, fs, dtype);
+}
+/**
  * Base handle for a filesystem entry. Holds the name, full path, a reference
  * to the parent FileSystem, and the `d_type` from the directory listing (used
  * for fast type checks without an extra stat call).
@@ -306,44 +322,16 @@ export class DirEntry extends Entry {
     const path = this.path;
     const s = path.toString();
     if (fs?.readdir !== undefined) return fs.readdir(path);
-    const { lib, isDarwin, Pointer, cstr, throwErrno, readCStr, decodeUtf8 } =
-      await import('./bindings.ts');
+    const { lib, cstr, throwErrno, readDirents } = await import('./bindings.ts');
     const dirPtr = lib.symbols.opendir(cstr(s));
     if (dirPtr === null) throwErrno('opendir', s);
-    const result: Entry[] = [];
+    let dirents: Array<{ name: string; dtype: number }>;
     try {
-      while (true) {
-        const direntPtr = lib.symbols.readdir(dirPtr);
-        if (direntPtr === null) break;
-        let dtype, name;
-        if (isDarwin) {
-          // macOS struct dirent: d_namlen at 18 (u16), d_type at 20 (u8), d_name at 21
-          const namlen = Pointer.readU16(direntPtr, 18);
-          dtype = Pointer.readU8(direntPtr, 20);
-          const nameBytes = new Uint8Array(namlen);
-          for (let i = 0; i < namlen; i++) {
-            nameBytes[i] = Pointer.readU8(direntPtr, 21 + i);
-          }
-          name = decodeUtf8(nameBytes);
-        } else {
-          // Linux struct dirent: d_type at 18 (u8), d_name at 19 (null-terminated)
-          dtype = Pointer.readU8(direntPtr, 18);
-          name = readCStr(direntPtr, 19);
-        }
-        if (name === '.' || name === '..') continue;
-        const childPath = path.join(name);
-        if (dtype === DT_DIR) {
-          result.push(new DirEntry(name, childPath, fs, dtype));
-        } else if (dtype === DT_REG) {
-          result.push(new FileEntry(name, childPath, fs, dtype));
-        } else {
-          result.push(new Entry(name, childPath, fs, dtype));
-        }
-      }
+      dirents = readDirents(dirPtr);
     } finally {
       lib.symbols.closedir(dirPtr);
     }
-    return result;
+    return dirents.map(({ name, dtype }) => entryFor(name, path.join(name), fs, dtype));
   }
   /**
    * Iterate directory entries asynchronously.
