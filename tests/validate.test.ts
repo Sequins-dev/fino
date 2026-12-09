@@ -361,8 +361,11 @@ describe('fino:validate schema normalization and inference', () => {
     const raw = { type: 'object' };
     t.equal(normalizeSchema(raw), raw, 'raw JSON Schema is returned unchanged');
     // Builders from another Realm's module copy fail `instanceof`, so detection is structural.
-    const foreign = { schema: { type: 'string' } };
-    t.equal(normalizeSchema(foreign), foreign.schema, 'structural builder detection');
+    const foreign = { schema: { type: 'string' }, parse() {}, safeParse() {} };
+    t.equal(normalizeSchema(foreign as never), foreign.schema, 'structural builder detection');
+    // A plain JSON Schema may carry a non-standard "schema" keyword of its own.
+    const keyword = { type: 'object', schema: { type: 'string' } };
+    t.equal(normalizeSchema(keyword), keyword, 'schema keyword alone is not a builder');
   });
 
   it('compile() and parse() accept a compiled validator instead of treating it as an empty schema', async (t) => {

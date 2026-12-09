@@ -1423,10 +1423,22 @@ export type SchemaLike<T = unknown> = SchemaBuilder<T> | CompiledValidator<T> | 
  * ```
  */
 export function normalizeSchema<T = unknown>(schema: SchemaLike<T>): JsonSchema {
-  if (schema && typeof schema === 'object' && 'schema' in schema) {
-    return (schema as SchemaBuilder<T>).schema;
-  }
+  // A raw JSON Schema may legitimately carry a non-standard "schema" key, so
+  // only unwrap values shaped like a builder.
+  if (isSchemaBuilderLike(schema)) return schema.schema;
   return schema as JsonSchema;
+}
+
+function isSchemaBuilderLike(value: unknown): value is { schema: JsonSchema } {
+  if (value instanceof SchemaBuilder) return true;
+  if (value === null || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.schema !== null &&
+    typeof candidate.schema === 'object' &&
+    typeof candidate.parse === 'function' &&
+    typeof candidate.safeParse === 'function'
+  );
 }
 /**
  * Compile a builder or raw JSON Schema object into a reusable validator.

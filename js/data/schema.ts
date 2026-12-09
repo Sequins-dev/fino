@@ -28,11 +28,19 @@
  *
  * ## Fidelity
  *
- * Conversions keep meaning, not storage details. Integer widths up to 32 bits
- * round-trip through JSON Schema `minimum`/`maximum`; 64-bit integers map to an
- * unbounded `integer` and come back as `int64`. Temporal types use the JSON
- * Schema `date`, `time`, and `date-time` formats, and binary types use
- * `contentEncoding: 'base64'`. Dictionary and run-end encodings disappear
+ * Integer widths up to 32 bits round-trip through JSON Schema
+ * `minimum`/`maximum`. Temporal types use the JSON Schema `date`, `time`,
+ * and `date-time` formats, binary types use `contentEncoding: 'base64'`, and
+ * decimals are exact strings with `format: 'decimal'`. Where those keywords
+ * cannot say which Arrow type a value had (a decimal's precision and scale, a
+ * timestamp's unit and zone, `uint64`, a duration's unit, `float32`,
+ * `date64`, `time32`, a fixed binary width, a large or view string),
+ * `toJsonSchema` adds an `x-arrow-type` keyword such as
+ * `{ kind: 'decimal', precision: 10, scale: 2, bitWidth: 128 }`, and
+ * `fromJsonSchema` restores the exact type from it. Without that hint,
+ * `date-time` reads as a UTC microsecond timestamp and `format: 'decimal'` as
+ * `utf8`. `fromJsonSchema` also treats a `null` enum member and OpenAPI 3.0
+ * `nullable: true` as making a field nullable. Dictionary and run-end encodings disappear
  * (their value type is converted). A type with no counterpart throws
  * `TypeError` naming the type, rather than guessing.
  */
@@ -43,23 +51,33 @@ import {
   IntervalUnit,
   type DataType,
   binary,
+  binaryView,
   bool,
   date32,
+  date64,
   decimal,
+  duration,
+  fixedSizeBinary,
   fixedSizeList,
+  float16,
   float32,
   float64,
   formatType,
   intType,
   interval,
+  largeBinary,
+  largeUtf8,
   list,
   map,
   nullType,
   struct,
+  time32,
   time64,
   timestamp,
+  typeEquals,
   uint32,
   utf8,
+  utf8View,
 } from 'fino:data/arrow';
 import { normalizeSchema, type JsonSchema, type SchemaLike } from 'fino:validate';
 
@@ -104,7 +122,41 @@ function structJsonSchema(fields: readonly Field[]): JsonSchema {
   return { type: 'object', properties, required, additionalProperties: false };
 }
 
+/** JSON Schema keyword that records the exact Arrow type of a scalar. */
+const ARROW_TYPE_KEY = 'x-arrow-type';
+
+// Scalar parameters that identify an Arrow type exactly; typeId is implied by
+// kind. Nested types carry their detail in their children instead.
+const HINT_PARAMS: Partial<Record<DataType['kind'], readonly string[]>> = {
+  int: ['bitWidth', 'signed'],
+  float: ['precision'],
+  decimal: ['precision', 'scale', 'bitWidth'],
+  date: ['unit'],
+  time: ['unit', 'bitWidth'],
+  timestamp: ['unit', 'timezone'],
+  duration: ['unit'],
+  interval: ['unit'],
+  fixedsizebinary: ['byteWidth'],
+  utf8: [],
+  largeutf8: [],
+  utf8view: [],
+  binary: [],
+  largebinary: [],
+  binaryview: [],
+};
+
 function typeJsonSchema(type: DataType): JsonSchema {
+  const schema = plainJsonSchema(type);
+  const params = HINT_PARAMS[type.kind];
+  // Record the exact type only where reading the plain schema back would
+  // produce a different one, so ordinary schemas stay free of extensions.
+  if (params === undefined || typeEquals(jsonType(schema, ''), type)) return schema;
+  const hint: Record<string, unknown> = { kind: type.kind };
+  for (const key of params) hint[key] = (type as unknown as Record<string, unknown>)[key];
+  return { ...schema, [ARROW_TYPE_KEY]: hint };
+}
+
+function plainJsonSchema(type: DataType): JsonSchema {
   switch (type.kind) {
     case 'null':
       return { type: 'null' };
@@ -199,6 +251,16 @@ interface Resolved {
 }
 
 function resolveNullable(schema: JsonSchema): Resolved {
+  if (typeof schema.nullable === 'boolean') {
+    // OpenAPI 3.0 spells "or null" as a sibling `nullable` keyword.
+    const { nullable, ...rest } = schema;
+    const inner = resolveNullable(rest);
+    return { schema: inner.schema, nullable: nullable || inner.nullable };
+  }
+  if (Array.isArray(schema.enum) && schema.enum.includes(null) && schema.enum.length > 1) {
+    const inner = resolveNullable({ ...schema, enum: schema.enum.filter((v) => v !== null) });
+    return { schema: inner.schema, nullable: true };
+  }
   const type = schema.type;
   if (Array.isArray(type) && type.includes('null')) {
     const rest = type.filter((t) => t !== 'null');
@@ -228,6 +290,7 @@ function jsonIntType(schema: JsonSchema): DataType {
 }
 
 function jsonType(schema: JsonSchema, path: string): DataType {
+  if (ARROW_TYPE_KEY in schema) return hintedType(schema[ARROW_TYPE_KEY], path);
   if ('const' in schema) return constType(schema.const, path);
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     const kinds = new Set(schema.enum.map((value) => constType(value, path).kind));
@@ -256,6 +319,74 @@ function jsonType(schema: JsonSchema, path: string): DataType {
       return objectType(schema, path);
   }
   throw new TypeError(`JSON Schema at ${path} has no Arrow equivalent`);
+}
+
+const TIME_UNITS = new Set<unknown>(Object.values(TimeUnit));
+
+function hintedType(hint: unknown, path: string): DataType {
+  const invalid = () =>
+    new TypeError(
+      `JSON Schema ${ARROW_TYPE_KEY} at ${path || '(root)'} is not a valid scalar Arrow type: ${JSON.stringify(hint)}`,
+    );
+  if (hint === null || typeof hint !== 'object') throw invalid();
+  const h = hint as Record<string, unknown>;
+  const count = (key: string, min: number, max: number): number => {
+    const value = h[key];
+    if (!Number.isInteger(value) || (value as number) < min || (value as number) > max)
+      throw invalid();
+    return value as number;
+  };
+  const unit = (): number => {
+    if (!TIME_UNITS.has(h.unit)) throw invalid();
+    return h.unit as number;
+  };
+  switch (h.kind) {
+    case 'int': {
+      const bitWidth = count('bitWidth', 8, 64);
+      if (![8, 16, 32, 64].includes(bitWidth) || typeof h.signed !== 'boolean') throw invalid();
+      return intType(bitWidth, h.signed);
+    }
+    case 'float':
+      return [float16, float32, float64][count('precision', 0, 2)]!();
+    case 'decimal': {
+      const bitWidth = count('bitWidth', 32, 256);
+      if (bitWidth !== 32 && bitWidth !== 64 && bitWidth !== 128 && bitWidth !== 256)
+        throw invalid();
+      const precision = count('precision', 1, 76);
+      return decimal(precision, count('scale', 0, precision), bitWidth);
+    }
+    case 'date':
+      return count('unit', 0, 1) === 0 ? date32() : date64();
+    case 'time': {
+      const bitWidth = count('bitWidth', 32, 64);
+      const value = unit();
+      if (bitWidth === 32 && value <= TimeUnit.MILLISECOND) return time32(value);
+      if (bitWidth === 64 && value >= TimeUnit.MICROSECOND) return time64(value);
+      throw invalid();
+    }
+    case 'timestamp':
+      if (h.timezone !== null && typeof h.timezone !== 'string') throw invalid();
+      return timestamp(unit(), h.timezone);
+    case 'duration':
+      return duration(unit());
+    case 'interval':
+      return interval(count('unit', 0, 2));
+    case 'fixedsizebinary':
+      return fixedSizeBinary(count('byteWidth', 1, 2 ** 31 - 1));
+    case 'utf8':
+      return utf8();
+    case 'largeutf8':
+      return largeUtf8();
+    case 'utf8view':
+      return utf8View();
+    case 'binary':
+      return binary();
+    case 'largebinary':
+      return largeBinary();
+    case 'binaryview':
+      return binaryView();
+  }
+  throw invalid();
 }
 
 function constType(value: unknown, path: string): DataType {
@@ -482,7 +613,19 @@ function fromSqliteType(declared: string): DataType {
   if (name.includes('BLOB') || name.trim() === '') return binary();
   if (name.includes('REAL') || name.includes('FLOA') || name.includes('DOUB')) return float64();
   if (name.includes('BOOL')) return bool();
+  // The remaining names have NUMERIC affinity; recognise the conventional
+  // declarations whose values are not plain numbers.
+  if (name.includes('JSON')) return utf8();
+  if (name.includes('DATETIME') || name.includes('TIMESTAMP'))
+    return timestamp(TimeUnit.MICROSECOND, null);
+  if (name.trim() === 'DATE') return date32();
+  const numeric = /^\s*(?:NUMERIC|DECIMAL)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)\s*$/.exec(name);
+  if (numeric) return decimalType(Number(numeric[1]), Number(numeric[2] ?? 0));
   return float64();
+}
+
+function decimalType(precision: number, scale: number): DataType {
+  return decimal(precision, scale, precision > 38 ? 256 : 128);
 }
 
 const POSTGRES_NAMES: Record<string, () => DataType> = {
@@ -522,13 +665,10 @@ function fromPostgresType(declared: string): DataType {
   }
   const numeric = /^(?:numeric|decimal)\s*(?:\((\d+)\s*(?:,\s*(\d+))?\))?$/.exec(name);
   if (numeric) {
-    // Unconstrained NUMERIC has no fixed precision; use the widest decimal128.
-    const precision = numeric[1] === undefined ? 38 : Number(numeric[1]);
-    return decimal(
-      precision,
-      numeric[2] === undefined ? 0 : Number(numeric[2]),
-      precision > 38 ? 256 : 128,
-    );
+    // Unconstrained NUMERIC keeps any scale, which no fixed decimal holds;
+    // keep its exact text instead of rounding to a guessed scale.
+    if (numeric[1] === undefined) return utf8();
+    return decimalType(Number(numeric[1]), numeric[2] === undefined ? 0 : Number(numeric[2]));
   }
   const base = name.replace(/\s*\(\d+(?:\s*,\s*\d+)?\)/, '');
   return (POSTGRES_NAMES[base] ?? utf8)();
@@ -573,18 +713,33 @@ const POSTGRES_ARRAY_OIDS: Record<number, number> = {
  *
  * Built-in scalar types and their one-dimensional arrays are recognised; text
  * types (`text`, `varchar`, `uuid`, `json`, …) and any unknown OID map to
- * `utf8`.
+ * `utf8`. Pass the column's type modifier (`atttypmod`) to recover a
+ * `NUMERIC(p, s)` column's precision and scale; an unconstrained `NUMERIC`
+ * (modifier `-1` or omitted) maps to `utf8` so no digits are lost.
  *
  * ```ts
  * import { fromPostgresOid } from 'fino:data/schema';
  *
  * fromPostgresOid(23).kind; // 'int' (int4)
  * fromPostgresOid(1007).kind; // 'list' (int4[])
+ * fromPostgresOid(1700, ((10 << 16) | 2) + 4); // decimal(10, 2)
  * ```
  */
-export function fromPostgresOid(oid: number): DataType {
+export function fromPostgresOid(oid: number, typeModifier = -1): DataType {
   const element = POSTGRES_ARRAY_OIDS[oid];
-  if (element !== undefined) return list(new Field('item', fromPostgresOid(element), true));
+  if (element !== undefined)
+    return list(new Field('item', fromPostgresOid(element, typeModifier), true));
+  if (oid === NUMERIC_OID && typeModifier >= 4) {
+    const packed = typeModifier - 4;
+    const precision = (packed >> 16) & 0xffff;
+    // PostgreSQL 15+ stores the scale as a signed 11-bit value.
+    const scale = ((packed & 0x7ff) ^ 1024) - 1024;
+    if (precision >= 1 && precision <= 76 && scale >= 0 && scale <= precision)
+      return decimalType(precision, scale);
+    return utf8();
+  }
   const name = POSTGRES_OIDS[oid];
   return name === undefined ? utf8() : fromPostgresType(name);
 }
+
+const NUMERIC_OID = 1700;

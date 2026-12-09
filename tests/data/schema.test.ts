@@ -21,7 +21,7 @@ import {
   toJsonSchema,
   toSqlType,
 } from 'fino:data/schema';
-import { v } from 'fino:validate';
+import { normalizeSchema, v } from 'fino:validate';
 
 const item = (type: DataType, nullable = true) => new Field('item', type, nullable);
 const describeType = (type: DataType) => JSON.stringify(type, (_, value) => value);
@@ -89,17 +89,45 @@ describe('toJsonSchema', () => {
       [arrow.bool(), { type: 'boolean' }],
       [arrow.uint8(), { type: 'integer', minimum: 0, maximum: 255 }],
       [arrow.int64(), { type: 'integer' }],
-      [arrow.uint64(), { type: 'integer', minimum: 0 }],
-      [arrow.float32(), { type: 'number' }],
-      [arrow.decimal(10, 2), { type: 'string', format: 'decimal' }],
+      [
+        arrow.uint64(),
+        {
+          type: 'integer',
+          minimum: 0,
+          'x-arrow-type': { kind: 'int', bitWidth: 64, signed: false },
+        },
+      ],
+      [arrow.float32(), { type: 'number', 'x-arrow-type': { kind: 'float', precision: 1 } }],
+      [
+        arrow.decimal(10, 2),
+        {
+          type: 'string',
+          format: 'decimal',
+          'x-arrow-type': { kind: 'decimal', precision: 10, scale: 2, bitWidth: 128 },
+        },
+      ],
       [arrow.date32(), { type: 'string', format: 'date' }],
       [arrow.time64(TimeUnit.MICROSECOND), { type: 'string', format: 'time' }],
-      [arrow.timestamp(TimeUnit.MILLISECOND, 'UTC'), { type: 'string', format: 'date-time' }],
-      [arrow.duration(), { type: 'integer' }],
+      [
+        arrow.timestamp(TimeUnit.MILLISECOND, 'UTC'),
+        {
+          type: 'string',
+          format: 'date-time',
+          'x-arrow-type': { kind: 'timestamp', unit: 1, timezone: 'UTC' },
+        },
+      ],
+      [arrow.duration(), { type: 'integer', 'x-arrow-type': { kind: 'duration', unit: 2 } }],
       [arrow.interval(IntervalUnit.MONTH_DAY_NANO), { type: 'string', format: 'duration' }],
-      [arrow.largeUtf8(), { type: 'string' }],
+      [arrow.largeUtf8(), { type: 'string', 'x-arrow-type': { kind: 'largeutf8' } }],
       [arrow.binary(), { type: 'string', contentEncoding: 'base64' }],
-      [arrow.fixedSizeBinary(16), { type: 'string', contentEncoding: 'base64' }],
+      [
+        arrow.fixedSizeBinary(16),
+        {
+          type: 'string',
+          contentEncoding: 'base64',
+          'x-arrow-type': { kind: 'fixedsizebinary', byteWidth: 16 },
+        },
+      ],
       [arrow.list(item(arrow.utf8(), false)), { type: 'array', items: { type: 'string' } }],
       [
         arrow.fixedSizeList(3, item(arrow.float64(), false)),
@@ -233,6 +261,97 @@ describe('fromJsonSchema', () => {
     t.equal(types.maybe!.nullable, true, 'type array with null is nullable even when required');
   });
 
+  it('round-trips types JSON Schema cannot express through x-arrow-type hints', (t) => {
+    const types: DataType[] = [
+      arrow.decimal(10, 2),
+      arrow.decimal(50, 4, 256),
+      arrow.timestamp(TimeUnit.MICROSECOND),
+      arrow.timestamp(TimeUnit.NANOSECOND, 'America/New_York'),
+      arrow.timestamp(TimeUnit.MILLISECOND, 'UTC'),
+      arrow.uint64(),
+      arrow.duration(TimeUnit.SECOND),
+      arrow.duration(),
+      arrow.fixedSizeBinary(16),
+      arrow.date64(),
+      arrow.time32(TimeUnit.MILLISECOND),
+      arrow.time64(TimeUnit.NANOSECOND),
+      arrow.float32(),
+      arrow.float16(),
+      arrow.interval(IntervalUnit.YEAR_MONTH),
+    ];
+    for (const type of types) {
+      const json = toJsonSchema(new Schema([new Field('x', type, true)]));
+      assertType(t, fromJsonSchema(json).fields[0]!.type, type, describeType(type));
+      t.ok(fromJsonSchema(json).fields[0]!.nullable, `${describeType(type)} stays nullable`);
+    }
+    t.deepEqual(toJsonSchema(arrow.decimal(10, 2)), {
+      type: 'string',
+      format: 'decimal',
+      'x-arrow-type': { kind: 'decimal', precision: 10, scale: 2, bitWidth: 128 },
+    });
+    // Types that round-trip without help carry no hint.
+    for (const type of [arrow.int64(), arrow.utf8(), arrow.float64(), arrow.date32()])
+      t.equal('x-arrow-type' in toJsonSchema(type), false, describeType(type));
+  });
+
+  it('reads unhinted decimals as exact strings and rejects malformed hints', (t) => {
+    const plain = fromJsonSchema({
+      type: 'object',
+      properties: { price: { type: 'string', format: 'decimal' } },
+    });
+    assertType(t, plain.fields[0]!.type, arrow.utf8(), 'unhinted decimal');
+    t.throws(
+      () =>
+        fromJsonSchema({
+          type: 'object',
+          properties: { x: { type: 'string', 'x-arrow-type': { kind: 'decimal', precision: 0 } } },
+        }),
+      /x-arrow-type at x/,
+    );
+    t.throws(
+      () =>
+        fromJsonSchema({
+          type: 'object',
+          properties: { x: { type: 'string', 'x-arrow-type': { kind: 'list' } } },
+        }),
+      /x-arrow-type at x/,
+    );
+  });
+
+  it('treats null enum members and OpenAPI nullable as nullable', (t) => {
+    const schema = fromJsonSchema({
+      type: 'object',
+      properties: {
+        mode: { enum: ['a', 'b', null] },
+        typed: { type: 'string', enum: ['a', null] },
+        legacy: { type: 'integer', nullable: true },
+        strict: { type: 'integer', nullable: false },
+      },
+      required: ['mode', 'typed', 'legacy', 'strict'],
+    });
+    const [mode, typed, legacy, strict] = schema.fields;
+    assertType(t, mode!.type, arrow.utf8(), 'enum with null');
+    t.equal(mode!.nullable, true);
+    assertType(t, typed!.type, arrow.utf8(), 'typed enum with null');
+    t.equal(typed!.nullable, true);
+    assertType(t, legacy!.type, arrow.int64(), 'nullable integer');
+    t.equal(legacy!.nullable, true);
+    t.equal(strict!.nullable, false);
+  });
+
+  it('accepts JSON Schemas whose properties include a key named "schema"', (t) => {
+    const raw = {
+      type: 'object',
+      schema: 'https://example.com/custom',
+      properties: { id: { type: 'integer' } },
+    };
+    t.equal(normalizeSchema(raw as never), raw);
+    t.deepEqual(
+      fromJsonSchema(raw as never).fields.map((f) => f.name),
+      ['id'],
+    );
+  });
+
   it('names the failing path for schemas with no Arrow equivalent', (t) => {
     t.throws(() => fromJsonSchema(v.string()), /root must be an object/);
     t.throws(
@@ -301,7 +420,14 @@ describe('SQL column types', () => {
       ['FLOAT', arrow.float64()],
       ['BOOLEAN', arrow.bool()],
       ['NUMERIC', arrow.float64()],
-      ['DATETIME', arrow.float64()],
+      ['DATETIME', arrow.timestamp(TimeUnit.MICROSECOND)],
+      ['TIMESTAMP', arrow.timestamp(TimeUnit.MICROSECOND)],
+      ['DATE', arrow.date32()],
+      ['DECIMAL(10,2)', arrow.decimal(10, 2)],
+      ['numeric(5)', arrow.decimal(5, 0)],
+      ['DECIMAL', arrow.float64()],
+      ['JSON', arrow.utf8()],
+      ['jsonb', arrow.utf8()],
       // "POINT" contains INT, so SQLite's first rule gives it integer affinity.
       ['POINT', arrow.int64()],
     ];
@@ -318,7 +444,7 @@ describe('SQL column types', () => {
       ['double  precision', arrow.float64()],
       ['numeric(10,2)', arrow.decimal(10, 2)],
       ['DECIMAL(50, 4)', arrow.decimal(50, 4, 256)],
-      ['numeric', arrow.decimal(38, 0)],
+      ['numeric', arrow.utf8()],
       ['character varying(12)', arrow.utf8()],
       ['timestamp(3) with time zone', arrow.timestamp(TimeUnit.MICROSECOND, 'UTC')],
       ['timestamp', arrow.timestamp(TimeUnit.MICROSECOND)],
@@ -345,13 +471,27 @@ describe('SQL column types', () => {
       [701, arrow.float64()],
       [1082, arrow.date32()],
       [1184, arrow.timestamp(TimeUnit.MICROSECOND, 'UTC')],
-      [1700, arrow.decimal(38, 0)],
+      [1700, arrow.utf8()],
       [3802, arrow.utf8()],
       [1007, arrow.list(item(arrow.int32()))],
       [1009, arrow.list(item(arrow.utf8()))],
       [999_999, arrow.utf8()],
     ];
     for (const [oid, expected] of cases) assertType(t, fromPostgresOid(oid), expected, String(oid));
+  });
+
+  it('decodes the numeric type modifier from a RowDescription', (t) => {
+    // atttypmod for NUMERIC(p, s) is ((p << 16) | s) + 4; -1 means unconstrained.
+    assertType(t, fromPostgresOid(1700, ((10 << 16) | 2) + 4), arrow.decimal(10, 2), '(10,2)');
+    assertType(t, fromPostgresOid(1700, ((60 << 16) | 0) + 4), arrow.decimal(60, 0, 256), '(60)');
+    assertType(t, fromPostgresOid(1700, -1), arrow.utf8(), 'unconstrained');
+    assertType(t, fromPostgresOid(23, 99), arrow.int32(), 'ignored for int4');
+    assertType(
+      t,
+      fromPostgresOid(1231, ((8 << 16) | 3) + 4),
+      arrow.list(item(arrow.decimal(8, 3))),
+      'numeric[]',
+    );
   });
 
   it('round-trips PostgreSQL DDL types for the native scalars', (t) => {
