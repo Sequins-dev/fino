@@ -4,7 +4,7 @@
  * does, so a test sees whether host I/O is reachable from the child.
  */
 import { agent } from 'fino:ai/agent';
-import { serveAgent } from 'fino:ai/realm-agent';
+import { RealmAgent, serveAgent } from 'fino:ai/realm-agent';
 import { lib as file } from 'internal:io/file';
 import { lib as stream } from 'internal:io/stream';
 import { lib as socket } from 'internal:io/socket';
@@ -28,6 +28,42 @@ function attempt(name: string, lib: Lib, symbol: string, ...args: unknown[]): st
   }
 }
 
+/** Whether a thrown error is the RealmAgent denial. */
+function denied(error: unknown): boolean {
+  return String((error as Error)?.message ?? error).includes('unavailable in a RealmAgent child');
+}
+
+/** Join, or post to, a BroadcastChannel the parent test also listens on. */
+async function broadcast(): Promise<string> {
+  try {
+    const channel = new BroadcastChannel('realm-agent-io');
+    let heard = false;
+    channel.onmessage = () => (heard = true);
+    channel.postMessage({ from: 'child' });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    channel.close();
+    return heard ? 'heard' : 'silent';
+  } catch (error) {
+    return denied(error) ? 'denied' : `error:${(error as Error).message}`;
+  }
+}
+
+/** Start a grandchild RealmAgent in its own OS process. */
+async function processRealm(): Promise<string> {
+  const grandchild = new RealmAgent({
+    entry: import.meta.url.replace(/^file:\/\//, ''),
+    process: true,
+  });
+  try {
+    await grandchild.createSession().step({ messages: [], stepIndex: 0, usage: {} } as never);
+    return 'ran';
+  } catch (error) {
+    return denied(error) ? 'denied' : `error:${(error as Error).message}`;
+  } finally {
+    await grandchild.close();
+  }
+}
+
 export default serveAgent(async (input: { observe?: boolean } | undefined) => {
   // With real host I/O the operations above would act on the host (read
   // stdin, spawn), so the opt-in test only observes.
@@ -48,6 +84,8 @@ export default serveAgent(async (input: { observe?: boolean } | undefined) => {
         attempt('security', security as Lib, 'sandbox_init'),
         `isatty=${(terminal as Lib)!.symbols.isatty!(0)}`,
         `env=${Object.keys(processInfo.env).length}`,
+        `broadcast=${await broadcast()}`,
+        `realm=${await processRealm()}`,
       ].join(' ');
   return agent({
     model: {

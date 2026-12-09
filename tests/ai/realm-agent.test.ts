@@ -10,6 +10,7 @@ import { ModelStreamImpl } from 'internal:ai/shared';
 import { ImportMap } from 'fino:realm';
 import { memoryStore, type AtomicStore } from 'fino:store';
 import { v } from 'fino:validate';
+import { Process, execPath } from 'fino:process';
 import { runAgent } from 'fino:ai/agent-workflow';
 import { workflow } from 'fino:workflow';
 
@@ -18,6 +19,8 @@ const maliciousEntry = new URL('./fixtures/realm-agent-malicious.ts', import.met
 const modelEntry = new URL('./fixtures/realm-agent-model-child.ts', import.meta.url).pathname;
 const defaultEntry = new URL('./fixtures/realm-agent-default-child.ts', import.meta.url).pathname;
 const ioEntry = new URL('./fixtures/realm-agent-io-child.ts', import.meta.url).pathname;
+const escapeEntry = new URL('./fixtures/realm-agent-escape-child.ts', import.meta.url).pathname;
+const consoleRunner = new URL('./fixtures/realm-agent-console-run.ts', import.meta.url).pathname;
 /** Grants the io fixture every family it imports, which must not help it. */
 const ioImports = ImportMap.deny([
   ...REALM_AGENT_IMPORTS,
@@ -544,12 +547,73 @@ describe('RealmAgent', () => {
         () => session({ store: memoryStore(), agent: child }).start('go'),
         new RegExp(
           'io: file=denied stream=denied socket=denied terminal=denied pty=denied ' +
-            'process=denied spawn=denied security=denied isatty=0 env=0',
+            'process=denied spawn=denied security=denied isatty=0 env=0 ' +
+            'broadcast=denied realm=denied',
         ),
       );
     } finally {
       await child.close();
     }
+  });
+
+  it(
+    'lets no grandchild import more than its parent holds through a source override',
+    {
+      // Fails (escape=ffi) until the loader stops treating source-override
+      // modules as builtins, which a separate PR fixes; unskip on rebase.
+      skip: 'awaiting the loader fix for source-override modules bypassing block rules',
+    },
+    async (t) => {
+      const child = new RealmAgent({ entry: escapeEntry });
+      try {
+        await t.rejects(
+          () => session({ store: memoryStore(), agent: child }).start('go'),
+          /report: escape=blocked/,
+        );
+      } finally {
+        await child.close();
+      }
+    },
+  );
+
+  it('keeps BroadcastChannel traffic from crossing into or out of the child', async (t) => {
+    // The child joins the same channel name and posts; the parent posts
+    // throughout. Neither side may hear the other.
+    const channel = new BroadcastChannel('realm-agent-io');
+    const heard: unknown[] = [];
+    channel.onmessage = (event) => heard.push(event.data);
+    const chatter = setInterval(() => channel.postMessage({ from: 'parent' }), 20);
+    const child = new RealmAgent({ entry: ioEntry, overrides: ioImports });
+    try {
+      await t.rejects(
+        () => session({ store: memoryStore(), agent: child }).start('go'),
+        /broadcast=denied/,
+      );
+      t.deepEqual(heard, [], 'the parent heard nothing from the child');
+    } finally {
+      clearInterval(chatter);
+      channel.close();
+      await child.close();
+    }
+  });
+
+  it('strips terminal control sequences from child console output', async (t) => {
+    const proc = new Process(execPath, [consoleRunner]);
+    proc.stdin.close();
+    const [stdout, stderr, status] = await Promise.all([
+      new Response(proc.stdout as never).text(),
+      new Response(proc.stderr as never).text(),
+      within(proc.wait(), 60_000, 'console runner'),
+    ]);
+    t.equal(status.code, 0, stderr);
+    t.match(stdout, /^visible-red-end$/m, 'the text survives, the sequences do not');
+    t.match(stderr, /stderr-visible/, 'stderr text survives');
+    // eslint-disable-next-line no-control-regex
+    t.equal(
+      /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(stdout + stderr),
+      false,
+      JSON.stringify(stdout + stderr),
+    );
   });
 
   it('gives the child host I/O only when hostIo opts in', async (t) => {
@@ -691,6 +755,97 @@ describe('RealmAgent', () => {
     } finally {
       await child.close();
     }
+  });
+
+  describe('host-tool results the child records', () => {
+    const executed: string[] = [];
+    const hostTools = () => [
+      defineTool<{ key: string }>({
+        name: 'lookup',
+        description: 'Parent-side lookup.',
+        parameters: v.object({ key: v.string() }),
+        execute: (args) => {
+          executed.push(`lookup:${args.key}`);
+          return 'value';
+        },
+      }),
+      defineTool<{ target: string }>({
+        name: 'deploy',
+        description: 'Deploy, after a human approves.',
+        parameters: v.object({ target: v.string() }),
+        requiresApproval: true,
+        execute: (args) => {
+          executed.push(`deploy:${args.target}`);
+          return 'deployed';
+        },
+      }),
+    ];
+    const start = async (mode: string) => {
+      const child = new RealmAgent({ entry: maliciousEntry, input: { mode }, tools: hostTools() });
+      try {
+        return await session({ store: memoryStore(), agent: child }).start('go');
+      } finally {
+        await child.close();
+      }
+    };
+
+    it('rejects a result other than what the parent produced', async (t) => {
+      executed.length = 0;
+      for (const mode of [
+        'forge-refused',
+        'forge-content',
+        'cover-other-tool',
+        'rebind-id',
+        'answer-twice',
+      ]) {
+        await t.rejects(() => start(mode), /records a message the step cannot add/, mode);
+      }
+      t.notOk(executed.includes('deploy:prod'), 'the gated tool never ran');
+    });
+
+    it('keeps a result that repeats what the parent produced', async (t) => {
+      for (const mode of ['honest-content', 'honest-refused']) {
+        t.equal((await start(mode)).status, 'done', mode);
+      }
+    });
+
+    it('runs a host tool at most once per call id', async (t) => {
+      executed.length = 0;
+      const result = await start('repeat-call');
+      t.equal(result.status, 'done');
+      t.match(String(result.text), /already handled/);
+      t.deepEqual(executed, ['lookup:a']);
+    });
+
+    it("accepts only the parent's rejection for a declined call", async (t) => {
+      for (const [mode, expected] of [
+        ['forge-declined', /records a message the step cannot add/],
+        ['honest-declined', null],
+      ] as const) {
+        const store = memoryStore();
+        const options = { entry: maliciousEntry, input: { mode }, tools: hostTools() };
+        const first = new RealmAgent(options);
+        const pending = await session({ store, agent: first }).start('go');
+        await first.close();
+        t.equal(pending.status, 'suspended', mode);
+        // As after a restart, the decision reaches a fresh agent and Realm.
+        const child = new RealmAgent(options);
+        try {
+          const reject = () =>
+            Session.rejectSuspended({
+              store,
+              agent: child,
+              runId: pending.runId,
+              resumeToken: pending.state.suspendedOn!.token,
+              reason: 'not today',
+            });
+          if (expected) await t.rejects(reject, expected, mode);
+          else t.equal((await reject()).status, 'done', mode);
+        } finally {
+          await child.close();
+        }
+      }
+    });
   });
 
   it('refuses a second concurrent next() from the child', async (t) => {

@@ -16,6 +16,12 @@
  * terminal. A harness that admits a virtual device replaces the family with
  * its own module through an ordinary import-map override after these rules.
  *
+ * An untrusted Realm needs more than a simulation: `deniedHostRules()` also
+ * replaces the native primitives that reach past the Realm without an io
+ * family (the process-wide `BroadcastChannel` registry and the bindings that
+ * spawn process and sandbox Realms), and routes `console` output through
+ * `internal:runtime/untrusted-libc`, which strips terminal control sequences.
+ *
  * @internal
  */
 import { os, arch } from 'internal:process';
@@ -38,6 +44,40 @@ export const DENIED_IO_FAMILIES: Readonly<Record<string, string>> = Object.freez
   'internal:io/process': 'processInfo as info, processLib as lib, pipe2Lib',
   'internal:io/spawn': 'spawnLib as lib, spawnChdirLib, spawnInheritLib, spawnCloseFromLib',
   'internal:io/security': 'securityLib as lib, securityErrnoLib as errnoLib',
+});
+
+/**
+ * Native modules outside the io families that reach past a Realm, mapped to
+ * the exports each replacement must provide: the process-wide registry behind
+ * `BroadcastChannel`, and the bindings that create (and talk to) process and
+ * sandbox Realms. Scheduled child Realms do not use either.
+ *
+ * @internal
+ */
+export const DENIED_REALM_PRIMITIVES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'internal:broadcast': Object.freeze([
+    'subscribe',
+    'publish',
+    'receive',
+    'unsubscribe',
+    'wakeSubscriber',
+  ]),
+  'internal:realm-native': Object.freeze([
+    'createSandboxContext',
+    'stepSandboxContext',
+    'forceSandboxContext',
+    'getSandboxPortWakeReadFd',
+    'getSandboxCompletionFd',
+    'sandboxPortSend',
+    'sandboxPortRecv',
+    'createProcessContext',
+    'stepProcessContext',
+    'getProcessCompletionFd',
+    'processPortSend',
+    'processPortRecv',
+    'getProcessSocketFd',
+    'killProcessContext',
+  ]),
 });
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -135,4 +175,55 @@ export function deniedIoRules(owner: string, place: string): ImportRule[] {
       },
     };
   });
+}
+
+/**
+ * Fail-closed exports for one of `DENIED_REALM_PRIMITIVES`: each function
+ * throws `<owner> — <module>.<name> is unavailable in <place>`.
+ *
+ * @internal
+ */
+export function deniedPrimitive(
+  owner: string,
+  place: string,
+  specifier: string,
+): Record<string, () => never> {
+  const label = specifier.replace(/^internal:/, '');
+  return Object.freeze(
+    Object.fromEntries(
+      (DENIED_REALM_PRIMITIVES[specifier] ?? []).map((name) => [
+        name,
+        (): never => {
+          throw new Error(`${owner} — ${label}.${name} is unavailable in ${place}`);
+        },
+      ]),
+    ),
+  );
+}
+
+/**
+ * Import rules for an untrusted Realm: `deniedIoRules()`, every
+ * `DENIED_REALM_PRIMITIVES` module replaced by `deniedPrimitive()`, and
+ * `internal:runtime/libc` replaced by `internal:runtime/untrusted-libc`.
+ * Append them after a Realm's other rules so they win.
+ *
+ * @internal
+ */
+export function deniedHostRules(owner: string, place: string): ImportRule[] {
+  const args = `${JSON.stringify(owner)}, ${JSON.stringify(place)}`;
+  const source = (code: string) => ({ type: 'source' as const, code, source_map: '' });
+  return [
+    ...deniedIoRules(owner, place),
+    ...Object.entries(DENIED_REALM_PRIMITIVES).map(([pattern, names]) => ({
+      pattern,
+      directive: source(
+        `import { deniedPrimitive } from 'internal:io/denied';\n` +
+          `export const { ${names.join(', ')} } = deniedPrimitive(${args}, ${JSON.stringify(pattern)});`,
+      ),
+    })),
+    {
+      pattern: 'internal:runtime/libc',
+      directive: source(`export * from 'internal:runtime/untrusted-libc';`),
+    },
+  ];
 }

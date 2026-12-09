@@ -355,7 +355,9 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/file/watch-bindings"
     ),
     // runtime
+    source_builtin!("internal:runtime/host-libc", "internal/runtime/host-libc"),
     source_builtin!("internal:runtime/libc", "internal/runtime/libc"),
+    source_builtin!("internal:runtime/untrusted-libc", "internal/runtime/untrusted-libc"),
     source_builtin!(
         "internal:runtime/output-capture",
         "internal/runtime/output-capture"
@@ -425,6 +427,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:ui/slides", "ui/slides"),
     source_builtin!("fino:tty", "tty"),
     source_builtin!("internal:tty/bindings", "internal/tty/bindings"),
+    source_builtin!("internal:tty/sanitize", "internal/tty/sanitize"),
     source_builtin!("fino:tty/style", "tty/style"),
     source_builtin!("fino:tty/frame", "tty/frame"),
     source_builtin!("internal:tty/width", "internal/tty/width"),
