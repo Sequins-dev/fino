@@ -967,6 +967,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:data/parquet/writer", "data/parquet/writer"),
     // ml
     source_builtin!("fino:ml/metrics", "ml/metrics/index"),
+    source_builtin!("fino:ml/vector", "ml/vector"),
     source_builtin!("internal:ml/metrics/shared", "ml/metrics/shared"),
     source_builtin!("internal:ml/metrics/confusion", "ml/metrics/confusion"),
     source_builtin!(

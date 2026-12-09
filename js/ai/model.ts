@@ -825,11 +825,89 @@ export interface ChatModel {
   generate(req: GenerateRequest): Promise<GenerateResult>;
 }
 /**
- * Provider-neutral embedding model adapter.
+ * The one embedding contract every Fino consumer accepts.
+ *
+ * Semantic memory (`fino:ai/memory`), the semantic response cache
+ * (`fino:ai/cache`), and semantic eval scorers all take an `Embedder`, so a
+ * remote provider's `EmbeddingModel`, a local or tensor-backed embedder, or
+ * a test double are interchangeable wherever vectors are needed. Vectors feed
+ * a `VectorIndex` from `fino:ml/vector`.
+ *
+ * ```ts no_run
+ * import type { Embedder } from 'fino:ai/model';
+ *
+ * const hashing: Embedder = {
+ *   dimensions: 2,
+ *   async embed(texts) {
+ *     return texts.map((text) => new Float32Array([text.length, 1]));
+ *   },
+ * };
+ * ```
+ */
+export interface Embedder {
+  /**
+   * Width of every vector returned by `embed()`: a positive integer, or `0`
+   * when the width is only known from the first vector. Memory requires a
+   * positive width; the semantic cache adopts the first vector's width.
+   */
+  readonly dimensions: number;
+  /**
+   * Most texts one `embed()` call accepts. `embedAll()` splits larger inputs
+   * into batches of this size. Absent means no limit.
+   */
+  readonly maxBatchSize?: number;
+  /**
+   * Embed a batch of texts into vectors, one per input in the same order.
+   * Implementations should stop work and reject when `options.signal`
+   * aborts.
+   */
+  embed(texts: string[], options?: EmbedOptions): Promise<Float32Array[]>;
+}
+
+/** Per-call options for `Embedder.embed()` and `embedAll()`. */
+export interface EmbedOptions {
+  /** Aborts the embedding request. */
+  signal?: AbortSignal | undefined;
+}
+
+/**
+ * Embed any number of texts with `embedder`, honoring its `maxBatchSize`.
+ *
+ * Batches run one after another in input order. Rejects when the signal
+ * aborts between batches or when a batch returns the wrong number of vectors.
+ *
+ * ```ts no_run
+ * import { embedAll } from 'fino:ai/model';
+ *
+ * const vectors = await embedAll(embedder, chunks, { signal: AbortSignal.timeout(30_000) });
+ * ```
+ */
+export async function embedAll(
+  embedder: Embedder,
+  texts: string[],
+  options: EmbedOptions = {},
+): Promise<Float32Array[]> {
+  const limit = embedder.maxBatchSize;
+  const size =
+    limit !== undefined && Number.isInteger(limit) && limit > 0 ? limit : Math.max(1, texts.length);
+  const out: Float32Array[] = [];
+  for (let start = 0; start < texts.length; start += size) {
+    options.signal?.throwIfAborted();
+    const batch = texts.slice(start, start + size);
+    const vectors = await embedder.embed(batch, options.signal ? { signal: options.signal } : {});
+    if (vectors.length !== batch.length) {
+      throw new RangeError(`embedder returned ${vectors.length} vectors for ${batch.length} texts`);
+    }
+    out.push(...vectors);
+  }
+  return out;
+}
+/**
+ * Provider-neutral embedding model adapter: an `Embedder` with identity.
  *
  * Kept separate from `ChatModel` so chat-only providers and test doubles do
- * not need fake embedding methods. Memory and semantic-eval APIs accept this
- * narrower contract.
+ * not need fake embedding methods. Consumers accept the narrower `Embedder`;
+ * the identity fields here are for registries, telemetry, and pricing.
  *
  * ```ts no_run
  * import type { EmbeddingModel } from 'fino:ai/model';
@@ -842,7 +920,7 @@ export interface ChatModel {
  * }
  * ```
  */
-export interface EmbeddingModel {
+export interface EmbeddingModel extends Embedder {
   /** Stable embedding model identifier. */
   readonly id: string;
   /** Model name; historically the same value as `id`. */

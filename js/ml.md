@@ -115,6 +115,33 @@ are genuinely undefined, such as the precision of a class that was never
 predicted, are reported as `0` rather than `NaN`, so an aggregate never turns
 into `NaN` because one class was missing.
 
+## Vector search
+
+`fino:ml/vector` holds an exact nearest-neighbour `VectorIndex` of
+id → (vector, metadata). It scores with `'cosine'` (default), `'dot'`, or
+`'l2'` — always "higher is more similar", so L2 reports the negated
+distance — and breaks ties by id, so results are deterministic.
+
+```ts no_run
+import { VectorIndex } from 'fino:ml/vector';
+import { sqliteStore } from 'fino:store';
+
+const index = await VectorIndex.open<{ path: string }>({
+  dimensions: 384,
+  store: await sqliteStore({ path: './docs-index.db' }),
+});
+await index.add('intro', introVector, { path: 'docs/intro.md' });
+const hits = index.search(queryVector, { limit: 5, minScore: 0.8 });
+```
+
+`new VectorIndex()` is memory-only; `VectorIndex.open({ store })` loads a
+`fino:store` namespace and writes every change through to it. Search is an
+exact scan over vectors kept in memory, which suits caches, agent memory,
+and document sets in the tens of thousands. The semantic tier of
+`fino:ai/cache` and the exact search in `fino:ai/memory` both use it, and
+every Fino embedding consumer accepts the one `Embedder` type from
+`fino:ai/model`.
+
 ## Data and evaluation
 
 `fino:ml/metrics` pairs with the [Data](./data.md) guide's `Dataset` and

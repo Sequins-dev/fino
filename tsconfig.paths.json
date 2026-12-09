@@ -262,6 +262,9 @@
       "fino:ml/metrics": [
         "./js/ml/metrics/index.ts"
       ],
+      "fino:ml/vector": [
+        "./js/ml/vector.ts"
+      ],
       "fino:model/hub": [
         "./js/model/hub.ts"
       ],
