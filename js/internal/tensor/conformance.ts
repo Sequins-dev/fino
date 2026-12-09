@@ -443,10 +443,11 @@ export function conformanceCases(): ConformanceCase[] {
     inputs: [{ shape: [3, 34], dtype: 'u8', values: q8Rows }, { shape: [2, 32] }],
     run: ([w, x]) => quantMatmul(x!, w!, q8),
     reduction: 32,
-    // A device may round x to 8 bits per 32-value block, as ggml does: each
-    // value moves by at most half a step, max|x| / 254 < 2 / 254, against
+    // A device may quantize x to Q8_0 as ggml does: each value moves by at
+    // most half a step, max|x| / 254, plus the binary16 rounding of the
+    // block scale, 127 * (max|x| / 127) * 2^-11; with max|x| < 2, against
     // weights of at most 128 * 0.1875 = 24, over 32 terms.
-    atol: 32 * 24 * (2 / 254),
+    atol: 32 * 24 * 2 * (1 / 254 + 2 ** -11),
   });
 
   // -- indexing

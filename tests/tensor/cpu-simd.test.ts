@@ -8,11 +8,11 @@ import { describe, it } from 'fino:test/test';
 import { dequantize as decodeBlocks, ggmlTypeByName } from 'fino:format/gguf';
 import 'internal:tensor/create';
 import { formatReport, runConformance } from 'internal:tensor/conformance';
-import { CpuSimdBackend, quantizeRows } from 'internal:tensor/cpu-simd';
+import { CpuSimdBackend, quantizeActivations } from 'internal:tensor/cpu-simd';
 import { toF16Bits } from 'internal:tensor/dtype';
 import { matmul } from 'internal:tensor/linalg';
 import { quantMatmul, quantRows, quantWeight } from 'internal:tensor/quant';
-import { QUANTIZED_INPUT, WASM_QUANT_TYPES } from 'internal:tensor/quant-wasm';
+import { ACTIVATION_FORMAT, ACTIVATION_SPAN, WASM_QUANT_TYPES } from 'internal:tensor/quant-wasm';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry } from 'internal:tensor/registry';
 import { fromValues, type Tensor } from 'internal:tensor/tensor';
@@ -51,11 +51,13 @@ function expected(
 ): Float64Array {
   const w = decodeBlocks(type, bytes, n * k);
   let xs: Float64Array = Float64Array.from(x);
-  if (QUANTIZED_INPUT.has(type)) {
+  const format = ACTIVATION_FORMAT[type];
+  if (format !== undefined) {
+    const span = ACTIVATION_SPAN[format];
     const q = new Int8Array(rows * k);
-    const scales = new Float32Array((rows * k) / 32);
-    quantizeRows(x, q, scales, new Int32Array((rows * k) / 16));
-    xs = Float64Array.from(q, (v, i) => v * scales[Math.floor(i / 32)]!);
+    const scales = new Float32Array((rows * k) / span);
+    quantizeActivations(format, x, q, scales, new Int32Array((rows * k) / 16));
+    xs = Float64Array.from(q, (v, i) => v * scales[Math.floor(i / span)]!);
   }
   const out = new Float64Array(rows * n);
   for (let r = 0; r < rows; r++) {
@@ -112,6 +114,27 @@ describe('internal:tensor/cpu-simd — quantized kernels', () => {
         t.ok(
           error <= 2e-6 * scale * Math.sqrt(k),
           `${type} ${rows}x${n}x${k}: error ${error} of ${scale}`,
+        );
+      }
+    }
+  });
+
+  it('gives the reference result for activations holding an infinity or NaN', async (t) => {
+    // Quantizing such a block would scale every value to zero and give NaN,
+    // as ggml does; the reference gives the IEEE sum instead.
+    for (const type of ['Q4_0', 'Q8_0', 'Q4_K', 'Q6_K']) {
+      for (const bad of [Infinity, -Infinity, NaN]) {
+        const k = 256;
+        const bytes = weightBytes(type, 3, k, 7);
+        const x = inputs(2, k);
+        x[k + 5] = bad;
+        const got = Array.from(await product(simd, type, bytes, x, 2, 3, k));
+        const want = Array.from(await product(cpu, type, bytes, x, 2, 3, k));
+        t.deepEqual(got.map(String), want.map(String), `${type} ${bad}`);
+        if (Number.isNaN(bad)) continue;
+        t.ok(
+          want.slice(3).some((v) => Math.abs(v) === Infinity),
+          `${type} ${bad}: an infinity, not NaN`,
         );
       }
     }
