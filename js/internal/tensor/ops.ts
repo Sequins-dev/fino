@@ -84,8 +84,8 @@ export type LineOp = 'softmax' | 'logSoftmax' | 'layerNorm' | 'rmsNorm';
 
 /** Whether an index moves whole slices along an axis or chooses per element. */
 export type IndexPer = 'slice' | 'element';
-/** Whether an indexed operation reads from the indexed side or adds into it. */
-export type IndexMode = 'take' | 'accumulate';
+/** Whether an indexed operation reads from the indexed side, adds into it, or stores into it. */
+export type IndexMode = 'take' | 'accumulate' | 'put';
 /** The four indexed operations, by `[per, mode]`. */
 export const INDEX_OPS = Object.freeze({
   indexSelect: ['slice', 'take'],

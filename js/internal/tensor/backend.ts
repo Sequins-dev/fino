@@ -317,10 +317,14 @@ export interface DeviceBackend {
    * - `accumulate`: each element of `src` is added into `out`, which already
    *   holds the values to add to, at the indexed position; repeated indices
    *   sum. `src` has `out`'s shape except along `axis`.
+   * - `put`: each element of `src` is stored into `out` at the indexed
+   *   position, and every other element of `out` keeps its value. Shapes
+   *   are as for `accumulate`. Which element lands where an index repeats
+   *   is unspecified.
    *
    * With `per: 'slice'` the index is rank 1, one entry per position along
    * the axis of the side walked (`out` when taking, `src` when
-   * accumulating). With `per: 'element'` it has the walked side's shape.
+   * accumulating or putting). With `per: 'element'` it has the walked side's shape.
    * `src` and `out` share a dtype. An index still out of range is an error:
    * the reference backend throws when the work is realized; a device
    * reports it at the next synchronisation point.

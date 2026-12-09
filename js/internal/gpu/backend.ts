@@ -735,7 +735,8 @@ export class GpuBackend implements DeviceBackend {
         const launch = indexAxisParams({ outer, extent, inner, axisSize: indexed.shape[axis]! });
         const status = this.#temp(plan, 4);
         plan.steps.push({ kind: 'write', buffer: status, data: new Uint8Array(4) });
-        // Accumulating, the kernel adds into the target, which #operation started from out.
+        // Accumulating or putting, the kernel writes into the target, which
+        // #operation started from out, so elements it does not index keep their values.
         plan.steps.push({
           kernel: indexAxis({ per, mode, dtype }),
           buffers: {
@@ -756,7 +757,7 @@ export class GpuBackend implements DeviceBackend {
           }
         };
       },
-      mode === 'accumulate',
+      mode !== 'take',
     );
   }
 
