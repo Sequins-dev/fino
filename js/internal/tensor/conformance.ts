@@ -37,6 +37,7 @@ import { BINARY_OPS, COMPARE_OPS, LOGICAL_OPS, UNARY_OPS } from 'internal:tensor
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
 import { Tensor, realize, tidy } from 'internal:tensor/tensor';
+import { sliceUpdate } from 'internal:tensor/update';
 
 /**
  * How an input's values are drawn: `'signed'` floats in [-2, 2),
@@ -406,6 +407,18 @@ export function conformanceCases(): ConformanceCase[] {
     covers: ['concat'],
     inputs: [{ shape: [2, 3] }, { shape: [2, 5] }, { shape: [2, 0] }],
     run: ([a, b, c]) => [concat([a!, b!, c!], 1), concat([a!.transpose(), b!.transpose()], 0)],
+  });
+
+  add({
+    name: 'sliceUpdate',
+    covers: ['sliceUpdate'],
+    inputs: [{ shape: [4, 6] }, { shape: [2, 3] }, { shape: [4, 1] }],
+    // The donated base is an intermediate used once, so it is written in place.
+    run: ([base, block, column]) => [
+      sliceUpdate(base!, block!, [1, 2]),
+      sliceUpdate(base!.transpose(), block!.transpose(), [3, 1]),
+      sliceUpdate(base!.mul(2), column!, [0, 5], { donate: true }),
+    ],
   });
 
   // -- indexing

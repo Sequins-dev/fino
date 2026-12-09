@@ -646,6 +646,21 @@ export class Tensor {
     return new Tensor(tensor.node, false);
   }
 
+  /**
+   * @internal Give up `tensor`'s handle without freeing its value, so an
+   * operation that consumes it can take its storage: the handle is disposed,
+   * and the node is released once a plan consuming it runs. Throws for a
+   * borrowed handle, which has nothing to give.
+   */
+  static surrender(tensor: Tensor): void {
+    tensor.#check();
+    if (!tensor.#owned) throw new TypeError('a borrowed tensor handle cannot be donated');
+    tensor.#disposed = true;
+    scopes.untrack(tensor);
+    tensor.#grad?.dispose();
+    tensor.#grad = null;
+  }
+
   /** @internal How `tensor` was composed from operands that require gradients, or `null` for a leaf. */
   static edge(tensor: Tensor): GradEdge | null {
     return tensor.#edge;

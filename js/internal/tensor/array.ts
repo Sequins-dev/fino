@@ -149,6 +149,12 @@ export class DeviceArray {
     return this.shape.every((size, axis) => size === 1 || this.#strides[axis] === expected[axis]);
   }
 
+  /** Whether this handle holds the only reference to its storage, so no other handle can see a write. */
+  get exclusive(): boolean {
+    this.#check();
+    return this.#storage.references === 1;
+  }
+
   /** The storage, for tests that need to see sharing. */
   get storage(): Storage {
     this.#check();
