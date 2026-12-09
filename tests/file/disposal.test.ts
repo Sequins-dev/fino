@@ -5,6 +5,10 @@ import { dlopen } from 'fino:ffi';
 import { os } from 'internal:process';
 import { Realm } from 'fino:realm';
 import { usesProcessReadiness } from 'internal:scheduler-native';
+
+// Realm source carries its author's import authority, so these probes take a
+// file identity that the test runner's internal:* grant for test files covers.
+const PROBE = new URL('./authority-probe.ts', import.meta.url).pathname;
 const libc = dlopen(os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
   pipe: { parameters: ['buffer'], result: 'i32' },
   fcntl: { parameters: ['i32', 'i32', 'i32'], result: 'i32', variadic: 2 },
@@ -79,7 +83,7 @@ describe('File disposal after failures', () => {
           if (result.failed) throw new Error(JSON.stringify(result.diagnostics));
         }
       `,
-        { process: true },
+        { process: true, specifier: PROBE },
       );
       await realm.run();
     });

@@ -2,10 +2,15 @@ import { describe, it } from 'fino:test/test';
 import { Realm } from 'fino:realm';
 import { timeout } from 'internal:runtime/loop';
 
+// Realm source carries its author's import authority, so these probes take a
+// file identity that the test runner's internal:* grant for test files covers.
+const PROBE = new URL('./authority-probe.ts', import.meta.url).pathname;
+
 describe('Realm completion checkpoints', () => {
   for (const startCheck of [1, 2]) {
     it(`finishes promise-only cleanup started by completion check ${startCheck}`, async (t) => {
-      const realm = Realm.fromSource(`
+      const realm = Realm.fromSource(
+        `
         // Defer this import until the bootstrap module finishes evaluating.
         const { driveLoop } = await import('internal:bootstrap');
         let checks = 0;
@@ -20,7 +25,9 @@ describe('Realm completion checkpoints', () => {
           }
           return done;
         }, () => {}, () => true);
-      `);
+      `,
+        { specifier: PROBE },
+      );
       const running = realm.run();
       const deadline = timeout(5000);
       try {
@@ -38,7 +45,8 @@ describe('Realm completion checkpoints', () => {
   }
 
   it('parks while cleanup waits for an external event', async (t) => {
-    const realm = Realm.fromSource(`
+    const realm = Realm.fromSource(
+      `
       import { port } from 'fino:realm/self';
       const { driveLoop } = await import('internal:bootstrap');
       let release;
@@ -58,7 +66,9 @@ describe('Realm completion checkpoints', () => {
         if (checks > 10 && !done) throw new Error('idle completion check is spinning');
         return done;
       }, () => {}, () => true);
-    `);
+    `,
+      { specifier: PROBE },
+    );
     let started!: () => void;
     const cleanupStarted = new Promise<void>((resolve) => (started = resolve));
     realm.port.addEventListener('message', () => started());
