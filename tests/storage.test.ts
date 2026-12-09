@@ -1,5 +1,8 @@
 import { describe, it } from 'fino:test/test';
+import { SourceChangedError } from 'fino:bytes/random-access';
 import { S3Client, S3Error, S3FileSystem, presignS3Url, signS3Request } from 'fino:storage';
+import { RecordBatch } from 'fino:data/arrow';
+import { ParquetFile, writeParquet } from 'fino:data/parquet';
 
 const credentials = {
   accessKeyId: 'AKIDEXAMPLE',
@@ -29,6 +32,8 @@ function rangeServer(object: Uint8Array, honourRange = true): RangeServer {
       credentials,
       fetch: fakeFetch(async (req) => {
         requests.push(req);
+        if (req.method === 'HEAD')
+          return new Response(null, { headers: { 'content-length': String(object.byteLength) } });
         const range = req.headers.get('range');
         if (!honourRange || range === null) return new Response(body(object));
         const match = /^bytes=(\d+)-(\d*)$/.exec(range);
@@ -196,6 +201,76 @@ describe('fino:storage', () => {
     } finally {
       await file.close();
     }
+  });
+
+  it('openSource reads Parquet columns with ranged GETs', async (t) => {
+    const rows = 20_000;
+    const batch = RecordBatch.from({
+      id: Array.from({ length: rows }, (_, i) => i),
+      label: Array.from({ length: rows }, (_, i) => `label-${i}-${'x'.repeat(200)}`),
+    });
+    const object = writeParquet(batch);
+    const { fs, requests } = rangeServer(object);
+    const client = fs.client;
+    await using file = await ParquetFile.open(await client.openSource('/data.parquet'));
+    const table = await file.read({ columns: ['id'] });
+    t.deepEqual(table.getChild('id')!.toArray(), batch.getChild('id')!.toArray());
+    t.equal(requests[0]!.method, 'HEAD', 'size comes from one HEAD');
+    const gets = requests.slice(1);
+    t.ok(gets.length > 0 && gets.every((req) => req.method === 'GET' && req.headers.has('range')));
+    const fetched = gets.reduce((sum, req) => {
+      const [, start, end] = /bytes=(\d+)-(\d+)/.exec(req.headers.get('range')!)!;
+      return sum + Math.min(Number(end), object.byteLength - 1) - Number(start) + 1;
+    }, 0);
+    t.ok(fetched < object.byteLength / 2, `fetched ${fetched} of ${object.byteLength} bytes`);
+  });
+
+  it('openSource pins the object ETag and forwards abort signals', async (t) => {
+    let object = new TextEncoder().encode('0123456789');
+    let etag = '"one"';
+    const requests: Request[] = [];
+    let hang = false;
+    const client = new S3Client({
+      endpoint: 'https://s3.example.test',
+      region: 'us-test-1',
+      bucket: 'bucket',
+      credentials,
+      fetch: fakeFetch(async (req) => {
+        requests.push(req);
+        if (req.method === 'HEAD')
+          return new Response(null, {
+            headers: { 'content-length': String(object.byteLength), etag },
+          });
+        if (hang)
+          return await new Promise<Response>((_, reject) =>
+            req.signal.addEventListener('abort', () => reject(req.signal.reason)),
+          );
+        if (req.headers.get('if-match') !== etag) return new Response(null, { status: 412 });
+        const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.get('range')!)!;
+        return new Response(body(object.subarray(Number(start), Number(end) + 1)), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${object.byteLength}`, etag },
+        });
+      }),
+    });
+    const source = await client.openSource('data.bin');
+    t.equal(new TextDecoder().decode(await source.read(2, 3)), '234');
+    t.equal(requests[1]!.headers.get('if-match'), '"one"');
+    t.ok(requests[1]!.headers.has('authorization'), 'ranged GETs are signed');
+    object = new TextEncoder().encode('abcdefghij');
+    etag = '"two"';
+    await t.rejects(() => source.read(0, 2), SourceChangedError);
+    const controller = new AbortController();
+    controller.abort(new Error('stop'));
+    await t.rejects(() => source.read(0, 2, { signal: controller.signal }), /stop/);
+    hang = true;
+    const live = new AbortController();
+    const pending = (await client.openSource('data.bin')).read(0, 1, { signal: live.signal });
+    while (requests.at(-1)!.method !== 'GET')
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    live.abort(new Error('cancel ranged GET'));
+    await t.rejects(() => pending, /cancel ranged GET/);
+    t.equal(requests.at(-1)!.signal.aborted, true, 'the signed request saw the abort');
   });
 
   it('slices the full body when a server ignores Range', async (t) => {

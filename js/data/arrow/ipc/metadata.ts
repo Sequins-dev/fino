@@ -910,4 +910,43 @@ export function decodeMessage(bytes: Uint8Array): MessageInfo {
   }
   return info;
 }
+/**
+ * Decode an Arrow IPC file footer (File.fbs `Footer`).
+ *
+ * `bytes` is the footer flatbuffer alone — the span between the last message
+ * and the trailing `int32 length` + `ARROW1` magic. Block offsets are
+ * absolute file positions.
+ *
+ * ```ts no_run
+ * import { decodeFooter } from 'internal:data/arrow/ipc/metadata';
+ *
+ * const footer = decodeFooter(footerBytes);
+ * footer.recordBatches.length; // number of record batches in the file
+ * ```
+ */
+export function decodeFooter(bytes: Uint8Array): Footer {
+  const root = FlatBuffer.from(bytes).rootTable();
+  const schemaTable = root.table(1);
+  if (schemaTable === null) throw new ArrowError('Arrow file footer has no schema');
+  const blocks = (id: number): Block[] => {
+    const vec = root.vector(id);
+    const out: Block[] = [];
+    if (vec === null) return out;
+    for (let i = 0; i < vec.length; i++) {
+      // struct Block { long offset; int metaDataLength; (pad 4) long bodyLength; }
+      const pos = vec.structAt(i, 24);
+      out.push({
+        offset: Number(vec.buffer.i64At(pos)),
+        metaDataLength: vec.buffer.i32At(pos + 8),
+        bodyLength: Number(vec.buffer.i64At(pos + 16)),
+      });
+    }
+    return out;
+  };
+  return {
+    schema: decodeSchema(schemaTable),
+    dictionaries: blocks(2),
+    recordBatches: blocks(3),
+  };
+}
 export { encodeKeyValues };

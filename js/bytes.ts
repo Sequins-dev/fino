@@ -23,7 +23,8 @@
  * Related submodules build on the same contracts: `fino:bytes/cursor` provides
  * bounds-checked readers and writers for fixed-width integers, floats, LEB128
  * and QUIC varints, zig-zag, and bit packing; `fino:bytes/checksum` provides
- * CRC-32, CRC-32C, and FNV-1a.
+ * CRC-32, CRC-32C, and FNV-1a; `fino:bytes/random-access` provides ranged reads
+ * from files, memory, HTTP, and object storage.
  *
  * ## Design
  *

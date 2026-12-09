@@ -5,7 +5,8 @@
  * `onAbort()` subscribes, `withAbort()` races an operation against a signal,
  * `abortScope()` owns a linked signal with an optional deadline, and
  * `withDeadline()` composes the two, and `idleDeadline()` restarts one inactivity
- * deadline across a sequence of waits. Expiry defaults to `timeoutError()`, a
+ * deadline across a sequence of waits, and `SharedOperation` lets many waiters
+ * share one operation that is aborted only when they all give up. Expiry defaults to `timeoutError()`, a
  * `TimeoutError` DOMException, and timers come from the Realm (`setTimeout`),
  * so a simulated Realm drives them on virtual time. Use `sleep()` from
  * `fino:retry` for an abortable delay.
@@ -310,4 +311,119 @@ export function whenAborted(signal: AbortSource): Promise<unknown> {
   return new Promise((resolve) => {
     onAbort(signal, resolve);
   });
+}
+
+interface SharedFlight<T> {
+  readonly promise: Promise<T>;
+  readonly abort: (reason: unknown) => void;
+  // Callers still waiting; a caller without a signal pins the flight.
+  waiters: number;
+  pinned: boolean;
+}
+
+/** Options for a `SharedOperation`. */
+export interface SharedOperationOptions {
+  /** Keep a successful result for later joins instead of running again. Default true. */
+  cache?: boolean;
+}
+
+/**
+ * One in-flight operation shared by many abortable waiters.
+ *
+ * `join(signal, start)` starts the operation on first use with a signal it
+ * owns, then lets each caller wait with its own signal. One caller's abort ends
+ * only that caller's wait; the operation is aborted once every waiter has
+ * aborted, unless a caller joined without a signal, which pins it. A failed or
+ * abandoned operation is forgotten so the next join starts it again; with
+ * `cache` (the default) a success is kept and served to later joins.
+ */
+export class SharedOperation<T> {
+  readonly #cache: boolean;
+  #flight: SharedFlight<T> | null = null;
+  #value: Promise<T> | null = null;
+
+  constructor(options: SharedOperationOptions = {}) {
+    this.#cache = options.cache ?? true;
+  }
+
+  /** Whether an operation is in flight or a cached result is available. */
+  get active(): boolean {
+    return this.#flight !== null || this.#value !== null;
+  }
+
+  /**
+   * Wait for the shared operation, starting it with `start` when none is in
+   * flight and no result is cached.
+   */
+  join(
+    signal: AbortSource | null | undefined,
+    start: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    // A cached result is already settled, so there is nothing to wait for.
+    if (this.#value !== null) return this.#value;
+    let flight = this.#flight;
+    if (flight === null) {
+      const controller = new AbortController();
+      flight = this.#install(
+        withAbort(() => start(controller.signal)),
+        (reason) => controller.abort(reason),
+      );
+    }
+    return this.#wait(flight, signal);
+  }
+
+  /**
+   * Share an operation that is already running. `abort` is called once every
+   * waiter that joins it has aborted. Replaces any operation in flight.
+   */
+  adopt(promise: Promise<T>, abort: (reason: unknown) => void): void {
+    this.#value = null;
+    this.#install(promise, abort);
+  }
+
+  /** Serve `value` to later joins without running the operation. */
+  resolve(value: T): void {
+    this.#flight = null;
+    this.#value = Promise.resolve(value);
+  }
+
+  /** Abort the operation in flight, if any, and forget any cached result. */
+  abort(reason: unknown): void {
+    const flight = this.#flight;
+    this.#flight = null;
+    this.#value = null;
+    flight?.abort(reason);
+  }
+
+  #install(promise: Promise<T>, abort: (reason: unknown) => void): SharedFlight<T> {
+    const flight: SharedFlight<T> = { promise, abort, waiters: 0, pinned: false };
+    this.#flight = flight;
+    promise.then(
+      (value) => {
+        if (this.#flight !== flight) return;
+        this.#flight = null;
+        if (this.#cache) this.#value = Promise.resolve(value);
+      },
+      () => {
+        if (this.#flight === flight) this.#flight = null;
+      },
+    );
+    return flight;
+  }
+
+  #wait(flight: SharedFlight<T>, signal: AbortSource | null | undefined): Promise<T> {
+    flight.waiters++;
+    if (signal == null) {
+      flight.pinned = true;
+      return flight.promise;
+    }
+    return withAbort(() => flight.promise, signal).catch((error: unknown) => {
+      if (signal.aborted && --flight.waiters === 0 && !flight.pinned && this.#flight === flight) {
+        this.#flight = null;
+        flight.abort(signal.reason);
+      }
+      throw error;
+    });
+  }
 }
