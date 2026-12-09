@@ -124,6 +124,16 @@ const textDecoder = new TextDecoder();
 const ZIP_LOCAL_FILE_HEADER = 67324752;
 const ZIP_CENTRAL_FILE_HEADER = 33639248;
 const ZIP_END_OF_CENTRAL_DIR = 101010256;
+// General-purpose flags: traditional (bit 0) and strong (bit 6) encryption,
+// data descriptor (bit 3), and UTF-8 names (bit 11).
+const ZIP_FLAG_ENCRYPTED = 0x41;
+const ZIP_FLAG_DESCRIPTOR = 0x8;
+const ZIP_FLAG_UTF8 = 0x800;
+// "Version made by": host 3 (Unix) in the high byte, so readers honour the
+// mode bits in the external attributes; spec version 2.0 in the low byte.
+const ZIP_MADE_BY_UNIX = (3 << 8) | 20;
+// Bound on one GNU long-name or PAX extended header's data.
+const MAX_TAR_EXTENSION_BYTES = 1024 * 1024;
 const ZIP_METHOD_STORE = 0;
 const ZIP_METHOD_DEFLATE = 8;
 const DEFAULT_MODE = 420;
@@ -507,6 +517,13 @@ function normalizedArchivePath(input: string): string {
     parts.push(part);
   }
   return parts.join('/');
+}
+/** Normalize a name for writing, refusing `..` components outright. */
+function writableEntryName(input: string): string {
+  if (String(input).replace(/\\/g, '/').split('/').includes('..')) {
+    throw new TypeError(`Archive entry name '${input}' contains a '..' component`);
+  }
+  return normalizedArchivePath(input);
 }
 function isUnsafeExtractPath(name: string): boolean {
   const raw = String(name).replace(/\\/g, '/');
@@ -1341,7 +1358,7 @@ export class Archive {
    */
   async write(name: string, data: ArchiveInput, options: ArchiveWriteOptions = {}): Promise<void> {
     this.#assertWritable();
-    const key = normalizedArchivePath(name);
+    const key = writableEntryName(name);
     if (!key) throw new Error('Archive entry name cannot be empty');
     const bytes = toU8(data);
     const kind: ArchiveKind =
@@ -1463,7 +1480,7 @@ export class Archive {
   async rename(oldName: string, newName: string): Promise<void> {
     this.#assertWritable();
     const sourceKey = normalizedArchivePath(oldName);
-    const targetKey = normalizedArchivePath(newName);
+    const targetKey = writableEntryName(newName);
     const entry = this.#entries.get(sourceKey);
     if (!entry) throw new Error(`Archive entry '${oldName}' not found`);
     if (this.#entries.has(targetKey)) throw new Error(`Archive entry '${newName}' already exists`);
@@ -1634,9 +1651,6 @@ function parseZip(bytes: Uint8Array): LoadedArchiveEntry[] {
       throw new Error('Invalid zip archive: central directory entry missing');
     }
     const flags = view.getUint16(offset + 8, true);
-    if ((flags & 8) !== 0) {
-      throw new Error('Unsupported zip archive: data descriptor entries are not supported');
-    }
     const method = view.getUint16(offset + 10, true);
     const dosTime = view.getUint16(offset + 12, true);
     const dosDate = view.getUint16(offset + 14, true);
@@ -1658,14 +1672,14 @@ function parseZip(bytes: Uint8Array): LoadedArchiveEntry[] {
     );
     const nameBytes = bytes.subarray(offset + 46, offset + 46 + nameLength);
     const name = decodeUtf8(nameBytes);
+    if ((flags & ZIP_FLAG_ENCRYPTED) !== 0) {
+      throw new Error(`Unsupported zip archive: encrypted entry '${name}'`);
+    }
     ensureRange(localOffset, 30, 'local file header');
     if (view.getUint32(localOffset, true) !== ZIP_LOCAL_FILE_HEADER) {
       throw new Error('Invalid zip archive: local file header missing');
     }
     const localFlags = view.getUint16(localOffset + 6, true);
-    if ((localFlags & 8) !== 0) {
-      throw new Error('Unsupported zip archive: data descriptor entries are not supported');
-    }
     const localMethod = view.getUint16(localOffset + 8, true);
     const localCrc = view.getUint32(localOffset + 14, true);
     const localCompressedSize = view.getUint32(localOffset + 18, true);
@@ -1677,12 +1691,14 @@ function parseZip(bytes: Uint8Array): LoadedArchiveEntry[] {
     const matchesName =
       localNameBytes.byteLength === nameBytes.byteLength &&
       localNameBytes.every((byte, index) => byte === nameBytes[index]);
+    // With a data descriptor the local CRC and sizes are zero; the central
+    // directory holds the real values.
+    const described = (flags & ZIP_FLAG_DESCRIPTOR) !== 0;
     if (
       localFlags !== flags ||
       localMethod !== method ||
-      localCrc !== crc ||
-      localCompressedSize !== compressedSize ||
-      localSize !== size ||
+      (!described &&
+        (localCrc !== crc || localCompressedSize !== compressedSize || localSize !== size)) ||
       !matchesName
     ) {
       throw new Error(`Invalid zip archive: local header mismatch for '${name}'`);
@@ -1760,12 +1776,17 @@ interface ZipRecord {
   size: number;
 }
 
+function zipNameFlags(nameBytes: Uint8Array): number {
+  for (const byte of nameBytes) if (byte > 127) return ZIP_FLAG_UTF8;
+  return 0;
+}
+
 function zipLocalHeader(record: ZipRecord): Uint8Array {
   const local = new Uint8Array(30 + record.nameBytes.byteLength);
   const view = new DataView(local.buffer);
   view.setUint32(0, ZIP_LOCAL_FILE_HEADER, true);
   view.setUint16(4, 20, true);
-  view.setUint16(6, 0, true);
+  view.setUint16(6, zipNameFlags(record.nameBytes), true);
   view.setUint16(8, record.method, true);
   view.setUint16(10, record.dosTime, true);
   view.setUint16(12, record.dosDate, true);
@@ -1782,9 +1803,9 @@ function zipCentralHeader(record: ZipRecord, mode: number, localOffset: number):
   const central = new Uint8Array(46 + record.nameBytes.byteLength);
   const view = new DataView(central.buffer);
   view.setUint32(0, ZIP_CENTRAL_FILE_HEADER, true);
-  view.setUint16(4, 20, true);
+  view.setUint16(4, ZIP_MADE_BY_UNIX, true);
   view.setUint16(6, 20, true);
-  view.setUint16(8, 0, true);
+  view.setUint16(8, zipNameFlags(record.nameBytes), true);
   view.setUint16(10, record.method, true);
   view.setUint16(12, record.dosTime, true);
   view.setUint16(14, record.dosDate, true);
@@ -1847,57 +1868,157 @@ async function serializeZip(entries: LoadedArchiveEntry[]): Promise<Uint8Array> 
   const eocd = zipEndRecord(entries.length, centralDirectory.byteLength, localOffset);
   return concatBytes([...localParts, centralDirectory, eocd]);
 }
-/** One decoded tar header; `skip` marks link entries that are never extracted. */
+/**
+ * One decoded tar entry header; `skip` marks link and device entries that are
+ * never extracted. `rawName` is the path as stored, before normalization.
+ */
 interface TarHeader {
   name: string;
+  rawName: string;
   kind: ArchiveKind | 'skip';
   size: number;
   mode: number;
   mtime: Date | null;
 }
 
+/** A header whose data extends the next entry (GNU long names, PAX records). */
+interface TarExtensionHeader {
+  extension: number;
+  size: number;
+}
+
+/** Values carried from extension headers to the entry they precede. */
+interface TarPending {
+  path?: string;
+  size?: number;
+  mtime?: Date;
+  sparse?: boolean;
+}
+
+// Typeflags: '0'/NUL file, '1' hardlink, '2' symlink, '3'/'4' devices, '5'
+// directory, '6' FIFO, '7' contiguous file, 'K'/'L' GNU long link/name, 'S'
+// GNU sparse, 'g'/'x' PAX global/per-file headers.
+const TAR_LINK_OR_DEVICE = new Set([49, 50, 51, 52, 54]);
+const TAR_EXTENSIONS = new Set([75, 76, 103, 120]);
+
 /**
- * Validate and decode the 512-byte tar header at `offset`, enforcing the
- * per-entry size limit for regular files.
+ * Decodes tar headers in order, folding GNU long-name and PAX extended
+ * headers into the entry that follows them. Both the buffered and streaming
+ * readers drive one decoder, so they accept exactly the same archives.
  */
-function parseTarHeader(bytes: Uint8Array, offset: number, maxEntryBytes: number): TarHeader {
-  const storedChecksum = parseTarOctal(bytes, offset + 148, 8, 'checksum');
-  let checksum = 0;
-  for (let i = 0; i < 512; i++) {
-    checksum += i >= 148 && i < 156 ? 32 : bytes[offset + i]!;
+class TarHeaderDecoder {
+  #pending: TarPending = {};
+
+  /**
+   * Validate and decode the 512-byte header at `offset`. Extension headers
+   * return their typeflag and data size; pass that data to `extend()`.
+   */
+  header(bytes: Uint8Array, offset: number, maxEntryBytes: number): TarHeader | TarExtensionHeader {
+    const storedChecksum = parseTarOctal(bytes, offset + 148, 8, 'checksum');
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) {
+      checksum += i >= 148 && i < 156 ? 32 : bytes[offset + i]!;
+    }
+    if (storedChecksum !== checksum) {
+      throw new Error('Invalid tar archive: header checksum mismatch');
+    }
+    const headerSize = parseTarOctal(bytes, offset + 124, 12, 'size');
+    const typeFlag = bytes[offset + 156]!;
+    if (TAR_EXTENSIONS.has(typeFlag)) {
+      if (headerSize > MAX_TAR_EXTENSION_BYTES) {
+        throw new Error(
+          `Invalid tar archive: extended header of ${headerSize} bytes exceeds ${MAX_TAR_EXTENSION_BYTES}`,
+        );
+      }
+      return { extension: typeFlag, size: headerSize };
+    }
+    const pending = this.#pending;
+    this.#pending = {};
+    const name = decodeUtf8(bytes.subarray(offset, offset + 100)).replace(/\0.*$/s, '');
+    const prefix = decodeUtf8(bytes.subarray(offset + 345, offset + 500)).replace(/\0.*$/s, '');
+    const rawName = pending.path ?? (prefix ? `${prefix}/${name}` : name);
+    const fullName = normalizedArchivePath(rawName);
+    if (typeFlag === 83 || pending.sparse) {
+      throw new Error(`Unsupported tar archive: sparse entry '${fullName}'`);
+    }
+    const mode = parseTarOctal(bytes, offset + 100, 8, 'mode') || DEFAULT_MODE;
+    const size = pending.size ?? headerSize;
+    const mtimeValue = parseTarOctal(bytes, offset + 136, 12, 'mtime');
+    const mtime = pending.mtime ?? (mtimeValue > 0 ? new Date(mtimeValue * 1e3) : null);
+    // Links can escape the extraction root and devices cannot be recreated
+    // safely, so both are skipped and the rest of the archive still extracts.
+    if (TAR_LINK_OR_DEVICE.has(typeFlag))
+      return { name: fullName, rawName, kind: 'skip', size, mode, mtime };
+    const kind: ArchiveKind = typeFlag === 53 || rawName.endsWith('/') ? 'directory' : 'file';
+    if (kind === 'file' && size > maxEntryBytes) {
+      throw new Error(
+        `Tar entry '${fullName}' is ${size} bytes, exceeding the ${maxEntryBytes}-byte limit`,
+      );
+    }
+    return {
+      name: kind === 'directory' ? fullName.replace(/\/$/, '') : fullName,
+      rawName,
+      kind,
+      size,
+      mode,
+      mtime,
+    };
   }
-  if (storedChecksum !== checksum) {
-    throw new Error('Invalid tar archive: header checksum mismatch');
+
+  /** Apply the data of an extension header to the next entry. */
+  extend(typeFlag: number, data: Uint8Array): void {
+    if (typeFlag === 76) {
+      this.#pending.path = decodeUtf8(data).replace(/\0.*$/s, '');
+      return;
+    }
+    // Global PAX headers and long link names change nothing that is read.
+    if (typeFlag !== 120) return;
+    for (const [key, value] of parsePaxRecords(data)) {
+      if (key === 'path') this.#pending.path = value;
+      else if (key === 'size') this.#pending.size = paxNumber(value, 'size', true);
+      else if (key === 'mtime')
+        this.#pending.mtime = new Date(Math.round(paxNumber(value, 'mtime', false) * 1e3));
+      else if (key.startsWith('GNU.sparse.')) this.#pending.sparse = true;
+    }
   }
-  const name = decodeUtf8(bytes.subarray(offset, offset + 100)).replace(/\0.*$/, '');
-  const mode = parseTarOctal(bytes, offset + 100, 8, 'mode') || DEFAULT_MODE;
-  const size = parseTarOctal(bytes, offset + 124, 12, 'size');
-  const mtimeValue = parseTarOctal(bytes, offset + 136, 12, 'mtime');
-  const typeFlag = bytes[offset + 156];
-  if (typeFlag === 55 || typeFlag === 76 || typeFlag === 103 || typeFlag === 120) {
-    throw new Error('Unsupported tar archive: long-name and PAX entries are not supported');
+}
+
+function paxNumber(value: string, key: string, integer: boolean): number {
+  const pattern = integer ? /^\d+$/ : /^-?\d+(?:\.\d+)?$/;
+  const parsed = Number(value);
+  if (
+    !pattern.test(value) ||
+    !Number.isFinite(parsed) ||
+    (integer && !Number.isSafeInteger(parsed))
+  )
+    throw new Error(`Invalid tar archive: PAX ${key} '${value}' is not a valid number`);
+  return parsed;
+}
+
+/** Parse PAX extended header records: "<length> <key>=<value>\n". */
+function parsePaxRecords(data: Uint8Array): Array<[string, string]> {
+  const records: Array<[string, string]> = [];
+  let offset = 0;
+  while (offset < data.byteLength) {
+    if (data[offset] === 0) break;
+    let space = offset;
+    while (space < data.byteLength && data[space] !== 32) space++;
+    const length = Number(decodeUtf8(data.subarray(offset, space)));
+    const end = offset + length;
+    if (
+      !Number.isSafeInteger(length) ||
+      length <= 0 ||
+      end > data.byteLength ||
+      data[end - 1] !== 10
+    )
+      throw new Error('Invalid tar archive: malformed PAX record');
+    const record = decodeUtf8(data.subarray(space + 1, end - 1));
+    const equals = record.indexOf('=');
+    if (equals <= 0) throw new Error('Invalid tar archive: malformed PAX record');
+    records.push([record.slice(0, equals), record.slice(equals + 1)]);
+    offset = end;
   }
-  const prefix = decodeUtf8(bytes.subarray(offset + 345, offset + 500)).replace(/\0.*$/, '');
-  const fullName = normalizedArchivePath(prefix ? `${prefix}/${name}` : name);
-  const mtime = mtimeValue > 0 ? new Date(mtimeValue * 1e3) : null;
-  // Typeflags: 48='0'/file, 49='1'/hardlink, 50='2'/symlink, 53='5'/dir.
-  // Symlinks and hardlinks can be used to escape the extraction root, so they
-  // are skipped silently and the rest of the archive still extracts.
-  if (typeFlag === 49 || typeFlag === 50)
-    return { name: fullName, kind: 'skip', size, mode, mtime };
-  const kind: ArchiveKind = typeFlag === 53 || fullName.endsWith('/') ? 'directory' : 'file';
-  if (kind === 'file' && size > maxEntryBytes) {
-    throw new Error(
-      `Tar entry '${fullName}' is ${size} bytes, exceeding the ${maxEntryBytes}-byte limit`,
-    );
-  }
-  return {
-    name: kind === 'directory' ? fullName.replace(/\/$/, '') : fullName,
-    kind,
-    size,
-    mode,
-    mtime,
-  };
+  return records;
 }
 
 function tarPadding(size: number): number {
@@ -1906,13 +2027,20 @@ function tarPadding(size: number): number {
 
 function parseTar(bytes: Uint8Array): LoadedArchiveEntry[] {
   const entries: LoadedArchiveEntry[] = [];
+  const decoder = new TarHeaderDecoder();
   let offset = 0;
   while (offset + 512 <= bytes.byteLength) {
     if (isZeroBlock(bytes, offset)) break;
-    const header = parseTarHeader(bytes, offset, MAX_DECOMPRESSED_BYTES);
+    const header = decoder.header(bytes, offset, MAX_DECOMPRESSED_BYTES);
     const dataStart = offset + 512;
     const dataEnd = dataStart + header.size;
     offset = dataEnd + tarPadding(header.size);
+    if ('extension' in header) {
+      if (dataEnd > bytes.byteLength)
+        throw new Error('Invalid tar archive: truncated extended header');
+      decoder.extend(header.extension, bytes.subarray(dataStart, dataEnd));
+      continue;
+    }
     if (header.kind === 'skip') continue;
     if (dataEnd > bytes.byteLength) {
       throw new Error(`Invalid tar archive: truncated data for '${header.name}'`);
@@ -1931,25 +2059,37 @@ function parseTar(bytes: Uint8Array): LoadedArchiveEntry[] {
   }
   return entries;
 }
-/** Encode one ustar header; names longer than 100 bytes are rejected. */
-function tarHeader(
-  entryName: string,
-  kind: ArchiveKind,
+/** One PAX record, whose decimal length prefix counts itself. */
+function paxRecord(key: string, value: string): string {
+  const body = ` ${key}=${value}\n`;
+  const bytes = textEncoder.encode(body).byteLength;
+  let length = bytes + 1;
+  while (String(length).length + bytes !== length) length = String(length).length + bytes;
+  return `${length}${body}`;
+}
+
+/** Split a long name into a ustar prefix (≤ 155 bytes) and name (≤ 100 bytes). */
+function ustarSplit(nameBytes: Uint8Array): [Uint8Array, Uint8Array] | null {
+  for (let i = nameBytes.byteLength - 1; i > 0; i--) {
+    if (nameBytes[i] !== 47) continue;
+    if (nameBytes.byteLength - i - 1 > 100) break;
+    if (i <= 155 && i < nameBytes.byteLength - 1)
+      return [nameBytes.subarray(0, i), nameBytes.subarray(i + 1)];
+  }
+  return null;
+}
+
+function ustarHeader(
+  nameBytes: Uint8Array,
+  prefixBytes: Uint8Array | null,
+  typeFlag: number,
   size: number,
-  mode: number | null | undefined,
+  mode: number,
   mtime: Date | number | null | undefined,
 ): Uint8Array {
-  const name = normalizedArchivePath(entryName);
-  const nameBytes = textEncoder.encode(name);
-  if (nameBytes.byteLength > 100) throw new Error(`Tar entry name too long: '${name}'`);
   const header = new Uint8Array(512);
-  header.set(nameBytes, 0);
-  writeOctal(
-    header,
-    100,
-    8,
-    kind === 'directory' ? (mode ?? DEFAULT_DIR_MODE) : (mode ?? DEFAULT_MODE),
-  );
+  header.set(nameBytes.subarray(0, 100), 0);
+  writeOctal(header, 100, 8, mode);
   writeOctal(header, 108, 8, 0);
   writeOctal(header, 116, 8, 0);
   writeOctal(header, 124, 12, size);
@@ -1960,13 +2100,45 @@ function tarHeader(
     mtime ? Math.floor(new Date(mtime).getTime() / 1e3) : Math.floor(Date.now() / 1e3),
   );
   for (let i = 148; i < 156; i++) header[i] = 32;
-  header[156] = kind === 'directory' ? 53 : 48;
+  header[156] = typeFlag;
   writeAscii(header, 257, 6, 'ustar');
   writeAscii(header, 263, 2, '00');
+  if (prefixBytes) header.set(prefixBytes, 345);
   let checksum = 0;
   for (let i = 0; i < 512; i++) checksum += header[i]!;
   writeOctal(header, 148, 8, checksum);
   return header;
+}
+
+/**
+ * Encode the header blocks for one tar entry. Names up to 100 bytes fit the
+ * ustar name field; longer names use the ustar prefix field when they split at
+ * a slash, and otherwise a preceding PAX `path` record.
+ */
+function tarHeaders(
+  entryName: string,
+  kind: ArchiveKind,
+  size: number,
+  mode: number | null | undefined,
+  mtime: Date | number | null | undefined,
+): Uint8Array[] {
+  const name = normalizedArchivePath(entryName);
+  const nameBytes = textEncoder.encode(name);
+  const typeFlag = kind === 'directory' ? 53 : 48;
+  const entryMode = kind === 'directory' ? (mode ?? DEFAULT_DIR_MODE) : (mode ?? DEFAULT_MODE);
+  if (nameBytes.byteLength <= 100)
+    return [ustarHeader(nameBytes, null, typeFlag, size, entryMode, mtime)];
+  const split = ustarSplit(nameBytes);
+  if (split) return [ustarHeader(split[1], split[0], typeFlag, size, entryMode, mtime)];
+  const pax = textEncoder.encode(paxRecord('path', name));
+  const out = [
+    ustarHeader(textEncoder.encode('././@PaxHeader'), null, 120, pax.byteLength, 420, mtime),
+    pax,
+  ];
+  const padding = tarPadding(pax.byteLength);
+  if (padding > 0) out.push(new Uint8Array(padding));
+  out.push(ustarHeader(nameBytes, null, typeFlag, size, entryMode, mtime));
+  return out;
 }
 
 async function serializeTar(entries: LoadedArchiveEntry[]): Promise<Uint8Array> {
@@ -1978,7 +2150,7 @@ async function serializeTar(entries: LoadedArchiveEntry[]): Promise<Uint8Array> 
         : entry.data
           ? entry.data
           : await entry.loader!();
-    parts.push(tarHeader(entry.name, entry.kind, bytes.byteLength, entry.mode, entry.mtime));
+    parts.push(...tarHeaders(entry.name, entry.kind, bytes.byteLength, entry.mode, entry.mtime));
     if (bytes.byteLength > 0) {
       parts.push(bytes);
       const remainder = bytes.byteLength % 512;
@@ -2038,6 +2210,19 @@ export interface ArchiveStreamReadOptions {
    * ```
    */
   maxEntrySize?: number;
+  /**
+   * Yield entries whose stored path is absolute or climbs out of the archive
+   * root with `..`. By default such an entry throws before it is yielded,
+   * because a consumer that joins `entry.name` onto a directory would write
+   * outside it. Defaults to `false`.
+   *
+   * ```ts no_run
+   * import { readArchiveStream } from 'fino:archive';
+   *
+   * readArchiveStream(new Uint8Array(1024), { format: 'tar', allowUnsafePaths: true });
+   * ```
+   */
+  allowUnsafePaths?: boolean;
 }
 
 /**
@@ -2062,8 +2247,9 @@ export interface ArchiveStreamReadOptions {
  */
 export interface ArchiveStreamEntry {
   /**
-   * Normalized slash-separated entry path. It is not checked for `..` or
-   * absolute segments; validate it before using it as a filesystem path.
+   * Normalized slash-separated entry path. Unless `allowUnsafePaths` is set,
+   * absolute paths and paths that climb out of the root with `..` are
+   * rejected before the entry is yielded.
    *
    * ```ts no_run
    * import { readArchiveStream } from 'fino:archive';
@@ -2433,14 +2619,17 @@ function checkEntrySize(name: string, size: number, limit: number): void {
  * Read archive entries one at a time from a byte stream without buffering the
  * whole archive.
  *
- * Tar and tar.gz entries are read in order from their headers. Zip is read
- * forward through local file headers, stopping at the central directory, so
- * entries written with data descriptors or ZIP64 records are rejected (seekable
- * zip files with those features still need `Archive.open()`). Each body is
- * single use and must be consumed before iteration continues; unread bodies
- * are skipped. Tar link entries are skipped, and PAX/GNU long-name records are
- * rejected, exactly as in `Archive.open()`. Breaking out of the loop closes the
- * source iterator.
+ * Tar and tar.gz entries are read in order from their headers, including GNU
+ * long names and PAX `path`, `size`, and `mtime` records; link and device
+ * entries are skipped and sparse entries rejected, exactly as in
+ * `Archive.open()`. Zip is read forward through local file headers, stopping
+ * at the central directory, so entries written with data descriptors (whose
+ * sizes come only after the data) are rejected here; `Archive.open()` reads
+ * them from the central directory. ZIP64 and encrypted entries are rejected by
+ * both. Entry paths that are absolute or escape with `..` throw unless
+ * `allowUnsafePaths` is set. Each body is single use and must be consumed
+ * before iteration continues; unread bodies are skipped. Breaking out of the
+ * loop closes the source iterator.
  *
  * ```ts no_run
  * import { readArchiveStream } from 'fino:archive';
@@ -2467,9 +2656,10 @@ export async function* readArchiveStream(
   const input =
     format === 'tar.gz' ? gunzipChunks(new ChunkStream(source)) : new ChunkStream(source);
   const stream = input instanceof ChunkStream ? input : new ChunkStream(input);
+  const allowUnsafe = options.allowUnsafePaths === true;
   try {
-    if (format === 'zip') yield* readZipStream(stream, limit);
-    else yield* readTarStream(stream, limit);
+    if (format === 'zip') yield* readZipStream(stream, limit, allowUnsafe);
+    else yield* readTarStream(stream, limit, allowUnsafe);
   } finally {
     await stream.close();
   }
@@ -2489,15 +2679,30 @@ async function* gunzipChunks(stream: ChunkStream): AsyncGenerator<Uint8Array> {
   }
 }
 
+function checkStreamPath(rawName: string, allowUnsafe: boolean): void {
+  if (!allowUnsafe && isUnsafeExtractPath(rawName)) {
+    throw new Error(`Unsafe archive entry path '${rawName}'`);
+  }
+}
+
 async function* readTarStream(
   stream: ChunkStream,
   limit: number,
+  allowUnsafe: boolean,
 ): AsyncGenerator<ArchiveStreamEntry> {
+  const decoder = new TarHeaderDecoder();
   for (;;) {
     const block = await stream.readExact(512, 'tar header');
     if (block === null || isZeroBlock(block, 0)) return;
-    const header = parseTarHeader(block, 0, limit);
+    const header = decoder.header(block, 0, limit);
     const padding = tarPadding(header.size);
+    if ('extension' in header) {
+      const data = await stream.readExact(header.size, 'tar extended header');
+      await stream.skip(padding, 'tar extended header');
+      decoder.extend(header.extension, data ?? EMPTY_BYTES);
+      continue;
+    }
+    if (header.kind !== 'skip') checkStreamPath(header.rawName, allowUnsafe);
     if (header.kind === 'skip' || header.kind === 'directory') {
       await stream.skip(header.size + padding, `tar data for '${header.name}'`);
       if (header.kind === 'skip') continue;
@@ -2526,6 +2731,7 @@ async function* readTarStream(
 async function* readZipStream(
   stream: ChunkStream,
   limit: number,
+  allowUnsafe: boolean,
 ): AsyncGenerator<ArchiveStreamEntry> {
   for (;;) {
     const fixed = await stream.readExact(30, 'zip local header');
@@ -2555,6 +2761,10 @@ async function* readZipStream(
       (await stream.readExact(nameLength, 'zip entry name')) ?? EMPTY_BYTES,
     );
     await stream.skip(extraLength, 'zip extra field');
+    if ((flags & ZIP_FLAG_ENCRYPTED) !== 0) {
+      throw new Error(`Unsupported zip archive: encrypted entry '${rawName}'`);
+    }
+    checkStreamPath(rawName, allowUnsafe);
     const kind: ArchiveKind = rawName.endsWith('/') ? 'directory' : 'file';
     const name = normalizedArchivePath(rawName);
     if (kind === 'file') checkEntrySize(name, size, limit);
@@ -2629,7 +2839,7 @@ function normalizeWriteEntry(input: ArchiveStreamEntryInput): StreamWriteEntry {
     throw new TypeError('Archive stream entries need a string name');
   }
   const kind: ArchiveKind = input.kind ?? (input.name.endsWith('/') ? 'directory' : 'file');
-  const name = normalizedArchivePath(input.name);
+  const name = writableEntryName(input.name);
   if (name === '') throw new TypeError(`Invalid archive entry name: '${input.name}'`);
   const raw = kind === 'directory' ? EMPTY_BYTES : (input.data ?? EMPTY_BYTES);
   const data = typeof raw === 'string' ? textEncoder.encode(raw) : raw;
@@ -2734,7 +2944,7 @@ async function* writeTarStream(
       data = bytes;
       size = bytes.byteLength;
     }
-    yield tarHeader(entry.name, entry.kind, size, entry.mode, entry.mtime);
+    yield* tarHeaders(entry.name, entry.kind, size, entry.mode, entry.mtime);
     let written = 0;
     for await (const chunk of entryChunks(data)) {
       written += chunk.byteLength;

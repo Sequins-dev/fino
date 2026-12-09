@@ -15,6 +15,7 @@ import {
   type ArchiveStreamEntryInput,
 } from 'fino:archive';
 import { MemoryFileSystem } from 'fino:file/memory';
+import { compress } from 'fino:compress';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decodeUtf8 = (b: Uint8Array): string => new TextDecoder().decode(b);
 const TEST_DIR = '/tmp/fino-archive-test-' + Math.floor(Math.random() * 1e6);
@@ -451,9 +452,11 @@ describe('fino:archive', () => {
   it('rejects traversal entries during extract', async (t) => {
     const archivePath = TEST_DIR + '/unsafe.zip';
     const outputDir = TEST_DIR + '/unsafe-out';
-    const archive = await createArchive(archivePath);
-    await archive.write('../escape.txt', 'nope');
-    await archive.close();
+    // Writers refuse '..', so build the hostile archive byte by byte.
+    await fs.writeFile(
+      archivePath,
+      makeStoredZip([{ name: '../escape.txt', data: encodeUtf8('nope') }]),
+    );
     await t.rejects(
       () => extractArchive(archivePath, outputDir),
       /unsafe archive path|traversal|absolute/i,
@@ -497,8 +500,8 @@ describe('fino:archive', () => {
     await fs.writeFile(TEST_DIR + '/data-descriptor.zip', dataDescriptor);
     await t.rejects(
       () => listArchive(TEST_DIR + '/data-descriptor.zip'),
-      /data descriptor/i,
-      'data descriptor entries are rejected',
+      /local header mismatch/i,
+      'a data-descriptor flag only in the central directory is inconsistent',
     );
     const zip64Marker = original.slice();
     new DataView(zip64Marker.buffer).setUint32(central + 24, 4294967295, true);
@@ -641,7 +644,7 @@ describe('fino:archive', () => {
       'extract rejects CRC mismatch',
     );
   });
-  it('rejects bad tar checksums, truncation, and unsupported long-name/PAX entries', async (t) => {
+  it('rejects bad tar checksums, truncation, and sparse entries', async (t) => {
     const payload = encodeUtf8('hello');
     const padded = new Uint8Array(512);
     padded.set(payload);
@@ -670,19 +673,14 @@ describe('fino:archive', () => {
       /truncated/i,
       'truncated tar payload is rejected',
     );
-    for (const [name, flag] of [
-      ['long-name', 76],
-      ['pax', 120],
-    ] as Array<[string, number]>) {
-      const unsupported = new Uint8Array(512 + 1024);
-      unsupported.set(makeTarHeader(name, 0, flag), 0);
-      await fs.writeFile(`${TEST_DIR}/${name}.tar`, unsupported);
-      await t.rejects(
-        () => listArchive(`${TEST_DIR}/${name}.tar`),
-        /Unsupported tar archive/i,
-        `${name} tar entry is rejected`,
-      );
-    }
+    const sparse = new Uint8Array(512 + 1024);
+    sparse.set(makeTarHeader('sparse.bin', 0, 83), 0);
+    await fs.writeFile(`${TEST_DIR}/sparse.tar`, sparse);
+    await t.rejects(
+      () => listArchive(`${TEST_DIR}/sparse.tar`),
+      /Unsupported tar archive: sparse entry 'sparse.bin'/,
+      'GNU sparse entries are rejected',
+    );
   });
   it('rejects tar numeric fields containing non-octal characters', async (t) => {
     const payload = encodeUtf8('x');
@@ -1149,5 +1147,233 @@ describe('fino:archive streaming', () => {
       /Invalid archive entry name/,
       'empty normalized name',
     );
+  });
+});
+
+// One tar member: header plus padded data.
+function tarMember(name: string, data: Uint8Array, typeflag: number): Uint8Array {
+  const out = new Uint8Array(512 + Math.ceil(data.byteLength / 512) * 512);
+  out.set(makeTarHeader(name, data.byteLength, typeflag), 0);
+  out.set(data, 512);
+  return out;
+}
+function paxRecords(fields: Record<string, string>): Uint8Array {
+  let text = '';
+  for (const [key, value] of Object.entries(fields)) {
+    const body = ` ${key}=${value}\n`;
+    let length = body.length + 1;
+    while (String(length).length + body.length !== length)
+      length = String(length).length + body.length;
+    text += `${length}${body}`;
+  }
+  return encodeUtf8(text);
+}
+function tarOf(...members: Uint8Array[]): Uint8Array {
+  const total = members.reduce((sum, m) => sum + m.byteLength, 0) + 1024;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const member of members) {
+    out.set(member, offset);
+    offset += member.byteLength;
+  }
+  return out;
+}
+async function openBytes(bytes: Uint8Array, format: ArchiveFormat): Promise<Archive> {
+  const memory = new MemoryFileSystem();
+  await memory.writeFile('/a.bin', bytes);
+  return Archive.open('/a.bin', { fs: memory, format, readOnly: true });
+}
+async function streamNames(
+  bytes: Uint8Array,
+  format: ArchiveFormat,
+  options: { allowUnsafePaths?: boolean } = {},
+): Promise<Array<[string, string]>> {
+  const out: Array<[string, string]> = [];
+  for await (const entry of readArchiveStream(split(bytes, 100), { format, ...options }))
+    out.push([entry.name, entry.kind === 'file' ? await entry.text() : '']);
+  return out;
+}
+// A zip whose entry uses a data descriptor: zeroed local CRC and sizes, real
+// values in the trailing descriptor and the central directory.
+function dataDescriptorZip(name: string, data: Uint8Array, compressed: Uint8Array): Uint8Array {
+  const out: number[] = [];
+  const central: number[] = [];
+  const nameBytes = encodeUtf8(name);
+  const crc = crc32(data);
+  pushU32(out, 67324752);
+  pushU16(out, 20);
+  pushU16(out, 8);
+  pushU16(out, 8);
+  pushU16(out, 0);
+  pushU16(out, 0);
+  pushU32(out, 0);
+  pushU32(out, 0);
+  pushU32(out, 0);
+  pushU16(out, nameBytes.byteLength);
+  pushU16(out, 0);
+  pushBytes(out, nameBytes);
+  pushBytes(out, compressed);
+  pushU32(out, 134695760);
+  pushU32(out, crc);
+  pushU32(out, compressed.byteLength);
+  pushU32(out, data.byteLength);
+  pushU32(central, 33639248);
+  pushU16(central, 798);
+  pushU16(central, 20);
+  pushU16(central, 8);
+  pushU16(central, 8);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU32(central, crc);
+  pushU32(central, compressed.byteLength);
+  pushU32(central, data.byteLength);
+  pushU16(central, nameBytes.byteLength);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU32(central, (32768 | 420) << 16);
+  pushU32(central, 0);
+  pushBytes(central, nameBytes);
+  const centralOffset = out.length;
+  pushBytes(out, Uint8Array.from(central));
+  pushU32(out, 101010256);
+  pushU16(out, 0);
+  pushU16(out, 0);
+  pushU16(out, 1);
+  pushU16(out, 1);
+  pushU32(out, central.length);
+  pushU32(out, centralOffset);
+  pushU16(out, 0);
+  return Uint8Array.from(out);
+}
+
+describe('fino:archive format coverage', () => {
+  it('Archive.open reads zip entries that use data descriptors', async (t) => {
+    const data = encodeUtf8('described '.repeat(50));
+    const zip = dataDescriptorZip('d.txt', data, compress(data, { format: 'deflate-raw' }));
+    const archive = await openBytes(zip, 'zip');
+    t.equal(decodeUtf8(await archive.read('d.txt')), decodeUtf8(data));
+    await archive.close();
+  });
+
+  it('rejects encrypted zip entries explicitly', async (t) => {
+    const zip = makeStoredZip([{ name: 'secret.txt', data: encodeUtf8('x') }]);
+    const view = new DataView(zip.buffer);
+    view.setUint16(6, 1, true);
+    view.setUint16(findSignature(zip, 33639248) + 8, 1, true);
+    await t.rejects(() => openBytes(zip, 'zip'), /encrypted entry 'secret.txt'/);
+    await t.rejects(() => streamNames(zip, 'zip'), /encrypted entry 'secret.txt'/);
+  });
+
+  it('readArchiveStream rejects unsafe entry paths unless allowed', async (t) => {
+    for (const name of ['../evil.txt', 'a/../../evil.txt', '/etc/passwd']) {
+      const tar = tarOf(tarMember(name, encodeUtf8('x'), 48));
+      await t.rejects(() => streamNames(tar, 'tar'), /Unsafe archive entry path/, `tar ${name}`);
+      const zip = makeStoredZip([{ name, data: encodeUtf8('x') }]);
+      await t.rejects(() => streamNames(zip, 'zip'), /Unsafe archive entry path/, `zip ${name}`);
+    }
+    const tar = tarOf(tarMember('../evil.txt', encodeUtf8('x'), 48));
+    t.deepEqual(await streamNames(tar, 'tar', { allowUnsafePaths: true }), [['../evil.txt', 'x']]);
+  });
+
+  it('writers reject parent-directory components', async (t) => {
+    for (const format of FORMATS)
+      await t.rejects(
+        () => collect(writeArchiveStream([{ name: 'a/../../x', data: 'x' }], { format })),
+        /'\.\.'/,
+        format,
+      );
+    const archive = await Archive.create('/w.zip', { fs: new MemoryFileSystem() });
+    await t.rejects(() => archive.write('../x', 'x'), /'\.\.'/);
+  });
+
+  it('marks UTF-8 names and a Unix creator in written zips', async (t) => {
+    const zip = await collect(
+      writeArchiveStream(
+        [
+          { name: 'café.txt', data: 'é' },
+          { name: 'plain.txt', data: 'a' },
+        ],
+        { format: 'zip' },
+      ),
+    );
+    const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    t.equal(view.getUint16(6, true) & 0x800, 0x800, 'local header UTF-8 flag');
+    const central = findSignature(zip, 33639248);
+    t.equal(view.getUint16(central + 4, true) >> 8, 3, 'version made by: Unix');
+    t.equal(view.getUint16(central + 8, true) & 0x800, 0x800, 'central UTF-8 flag');
+    const second = findSignature(zip.subarray(central + 4), 33639248) + central + 4;
+    t.equal(view.getUint16(second + 8, true) & 0x800, 0, 'ASCII names leave the flag clear');
+    const archive = await openBytes(zip, 'zip');
+    t.equal(decodeUtf8(await archive.read('café.txt')), 'é');
+    await archive.close();
+  });
+
+  it('reads GNU long names and PAX paths, sizes, and times in both readers', async (t) => {
+    const long = `${'deep/'.repeat(30)}file.txt`;
+    const gnu = tarOf(
+      tarMember('././@LongLink', encodeUtf8(`${long}\0`), 76),
+      tarMember(long.slice(0, 99), encodeUtf8('gnu'), 48),
+    );
+    const pax = tarOf(
+      tarMember('PaxHeaders/x', paxRecords({ path: `pax/${long}`, mtime: '1700000000.5' }), 120),
+      tarMember('truncated-name', encodeUtf8('pax'), 48),
+      tarMember('after.txt', encodeUtf8('plain'), 48),
+    );
+    const global = tarOf(
+      tarMember('GlobalHead', paxRecords({ comment: 'ignored' }), 103),
+      tarMember('g.txt', encodeUtf8('g'), 48),
+    );
+    t.deepEqual(await streamNames(gnu, 'tar'), [[long, 'gnu']]);
+    t.deepEqual(await streamNames(pax, 'tar'), [
+      [`pax/${long}`, 'pax'],
+      ['after.txt', 'plain'],
+    ]);
+    t.deepEqual(await streamNames(global, 'tar'), [['g.txt', 'g']]);
+    const archive = await openBytes(pax, 'tar');
+    const entries = await archive.entries();
+    t.deepEqual(entries.map((entry) => entry.name).sort(), ['after.txt', `pax/${long}`]);
+    const paxEntry = entries.find((entry) => entry.name.startsWith('pax/'));
+    t.equal(paxEntry?.mtime?.getTime(), 1_700_000_000_500);
+    t.equal(decodeUtf8(await archive.read(`pax/${long}`)), 'pax');
+    await archive.close();
+    const gnuArchive = await openBytes(gnu, 'tar');
+    t.equal(decodeUtf8(await gnuArchive.read(long)), 'gnu');
+    await gnuArchive.close();
+  });
+
+  it('writes names longer than 100 bytes through ustar prefixes or PAX', async (t) => {
+    const prefixed = `${'dir/'.repeat(30)}name.txt`;
+    const unsplittable = `${'x'.repeat(180)}.txt`;
+    const tar = await collect(
+      writeArchiveStream(
+        [
+          { name: prefixed, data: 'p' },
+          { name: unsplittable, data: 'u' },
+        ],
+        { format: 'tar' },
+      ),
+    );
+    t.deepEqual(await streamNames(tar, 'tar'), [
+      [prefixed, 'p'],
+      [unsplittable, 'u'],
+    ]);
+    const memory = new MemoryFileSystem();
+    const archive = await Archive.create('/long.tar', { fs: memory });
+    await archive.write(unsplittable, 'u');
+    await archive.close();
+    const reopened = await Archive.open('/long.tar', { fs: memory, readOnly: true });
+    t.equal(decodeUtf8(await reopened.read(unsplittable)), 'u');
+    await reopened.close();
+  });
+
+  it('rejects PAX sparse files', async (t) => {
+    const tar = tarOf(
+      tarMember('PaxHeaders/s', paxRecords({ 'GNU.sparse.major': '1', path: 's.bin' }), 120),
+      tarMember('GNUSparseFile.0/s.bin', encodeUtf8('x'), 48),
+    );
+    await t.rejects(() => streamNames(tar, 'tar'), /sparse entry 's.bin'/);
+    await t.rejects(() => openBytes(tar, 'tar'), /sparse entry 's.bin'/);
   });
 });
