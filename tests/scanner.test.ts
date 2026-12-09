@@ -1,5 +1,5 @@
 import { describe, it } from 'fino:test/test';
-import { Scanner, ParseError } from 'fino:parsing/scanner';
+import { Scanner, ParseError, parseErrorAt } from 'fino:parsing/scanner';
 // ── Binary ops ────────────────────────────────────────────────────────────
 describe('Scanner — binary ops', () => {
   it('peekByte reads without advancing', (t) => {
@@ -582,5 +582,45 @@ describe('Scanner — utf-16le encoding', () => {
     t.equal(s.eat(), 'A');
     t.equal(s.eat(), 'B');
     t.equal(s.done, true);
+  });
+});
+
+describe('parseErrorAt', () => {
+  it('locates a string offset by UTF-8 bytes, line, and code-point column', (t) => {
+    class DemoError extends ParseError {
+      override name = 'DemoError';
+    }
+    const source = 'a\n😀é?x\nnext';
+    const err = parseErrorAt(source, 5, 'bad', { format: 'demo', filename: 'f.demo' }, DemoError);
+    t.ok(err instanceof DemoError);
+    t.equal(err.message, 'demo: bad at line 2, column 3 (f.demo)');
+    t.deepEqual([err.offset, err.line, err.column, err.length], [8, 2, 3, 1]);
+    t.equal(err.filename, 'f.demo');
+    t.equal(err.format, 'demo');
+    // Matches what Scanner.error() reports for the encoded text.
+    const scanner = new Scanner(source, { encoding: 'utf-8', format: 'demo' });
+    scanner.eat(4); // code points: a, \n, 😀, é
+    const byScanner = scanner.error('bad');
+    t.deepEqual([byScanner.offset, byScanner.line, byScanner.column], [8, 2, 3]);
+  });
+
+  it('renders the failing line and measures spans in bytes', (t) => {
+    const err = parseErrorAt('a\n😀é?x\nnext', 2, 'span', { length: 3 });
+    t.deepEqual([err.offset, err.column, err.length], [2, 1, 6]);
+    t.equal(err.format, 'parse');
+    const rendered = err.render();
+    t.match(rendered, /😀é\?x/);
+    t.ok(!rendered.includes('next'), 'only the source through the failing line is kept');
+  });
+
+  it('clamps offsets and handles edges', (t) => {
+    t.deepEqual([parseErrorAt('', 0, 'empty').line, parseErrorAt('', 0, 'empty').column], [1, 1]);
+    const past = parseErrorAt('ab\ncd', 99, 'end');
+    t.deepEqual([past.offset, past.line, past.column], [5, 2, 3]);
+    t.equal(parseErrorAt('ab', -4, 'start').offset, 0);
+    // A lone surrogate counts as the 3-byte replacement it would encode to.
+    t.equal(parseErrorAt('\ud800x', 1, 'x').offset, 3);
+    const lead = parseErrorAt('\n\nx', 2, 'x');
+    t.deepEqual([lead.line, lead.column], [3, 1]);
   });
 });

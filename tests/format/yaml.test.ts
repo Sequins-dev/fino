@@ -1,5 +1,5 @@
 import { describe, it } from 'fino:test/test';
-import { parse, stringify, parseAll } from 'fino:format/yaml';
+import { parse, stringify, parseAll, YamlParseError } from 'fino:format/yaml';
 import { loadCorpus, runCorpus, type CorpusCase } from './_corpus.ts';
 import { DiskFileSystem } from 'fino:file';
 describe('fino:format/yaml — scalars', () => {
@@ -455,5 +455,175 @@ describe('fino:format/yaml — security', () => {
   it('alias_bomb.yaml parses with raised limit', (t) => {
     const result = parse(_aliasBombYaml, { maxAliasExpansion: 1e7 }) as any;
     t.ok(Array.isArray(result.e), 'top-level array under raised limit');
+  });
+});
+describe('fino:format/yaml — diagnostics on the shared Scanner', () => {
+  it('errors carry the source line, byte offset, and a located message', async (t) => {
+    const { YamlParseError } = await import('fino:format/yaml');
+    const source = 'ключ: 1\nключ: 2\n';
+    try {
+      parse(source);
+      t.fail('expected a duplicate-key error');
+    } catch (error) {
+      t.ok(error instanceof YamlParseError, 'YamlParseError instance');
+      const err = error as InstanceType<typeof YamlParseError>;
+      t.equal(err.format, 'yaml');
+      t.equal(err.line, 2);
+      t.equal(err.column, 7, 'column counts characters, not bytes');
+      // Offsets index the UTF-8 source the diagnostic renders.
+      t.equal(err.offset, new TextEncoder().encode('ключ: 1\nключ: ').length);
+      t.equal(err.message, 'yaml: duplicate key: ключ at line 2, column 7');
+      t.ok(err.render().includes('2 | ключ: 2'), 'render() shows the offending line');
+    }
+  });
+
+  // Positions match the pre-Scanner parser for every case (verified against it).
+  it('keeps line and column for errors across constructs', (t) => {
+    const cases: Array<[string, number, number]> = [
+      ['a: 1\na: 2\n', 2, 4],
+      ['a: [1, 2\n', 2, 1],
+      ['a: {b: 1\n', 2, 1],
+      ['a: "unterminated\n', 2, 1],
+      ['x:\n  y: 1\n  y: 2\n', 3, 6],
+      ['k: !!int abc\n', 1, 13],
+      ['a: !foo bar\n', 1, 8],
+      ['top:\n  - 1\n  - *nope\n', 3, 10],
+      ['a: 1\r\na: 2\r\n', 2, 4],
+    ];
+    for (const [source, line, column] of cases) {
+      try {
+        parse(source);
+        t.fail(`expected ${JSON.stringify(source)} to fail`);
+      } catch (error) {
+        const err = error as { line?: number; column?: number };
+        t.deepEqual([err.line, err.column], [line, column], JSON.stringify(source));
+      }
+    }
+  });
+
+  it('parses multi-byte content in every scalar style', (t) => {
+    t.deepEqual(
+      parse(
+        'ключ: значение # комментарий\n"κ": \'λ\'\nµ: "\\u00e9\\n😀"\nblock: |\n  ✓ one\n  ✓ two\n',
+      ),
+      {
+        ключ: 'значение',
+        κ: 'λ',
+        µ: 'é\n😀',
+        block: '✓ one\n✓ two\n',
+      },
+    );
+    t.deepEqual(parse('{a: ü, b: [ö, "ä"]}'), { a: 'ü', b: ['ö', 'ä'] });
+  });
+});
+
+describe('fino:format/yaml — line breaks, compact sequences, and depth', () => {
+  it('parses CRLF documents the same as LF documents', (t) => {
+    const lf =
+      'a: 1\nb:\n  - x\n  - y\nc:\n  d: 2\nlit: |\n  one\n  two\nfold: >\n  p\n  q\nkeep: |+\n  k\n\nend: "e"\n';
+    const crlf = lf.replace(/\n/g, '\r\n');
+    t.deepEqual(parse(crlf), parse(lf));
+    t.deepEqual(parse('a: 1\r\nb:\r\n  - x\r\n'), { a: 1, b: ['x'] });
+    t.deepEqual(parse('a:\r\n  b: 1\r\n  c: 2\r\n'), { a: { b: 1, c: 2 } });
+    t.deepEqual(parse('lit: |\r\n  x\r\n  y\r\n'), { lit: 'x\ny\n' });
+    // A lone CR is a line break too.
+    t.deepEqual(parse('a: 1\rb:\r  - x\r'), { a: 1, b: ['x'] });
+    // Mixed endings whose first line is LF still normalize the later CRLFs.
+    t.deepEqual(parse('a: 1\nb:\r\n  - x\r\n'), { a: 1, b: ['x'] });
+    t.deepEqual(parse('a: |\n  x\r\n  y\r\n'), { a: 'x\ny\n' });
+  });
+
+  it('reports CRLF error positions against the original source', (t) => {
+    for (const eol of ['\n', '\r\n']) {
+      try {
+        parse(`a: 1${eol}c: 2${eol}b: !!nope x${eol}`);
+        t.fail('expected an unknown-tag error');
+      } catch (error) {
+        const err = error as YamlParseError;
+        t.deepEqual([err.line, err.column], [3, 10]);
+        // Byte offset of the tag's end in the caller's text, CRs included.
+        t.equal(err.offset, eol === '\n' ? 19 : 21);
+      }
+    }
+    try {
+      parse('a: 1\nb: 2\r\nc: !!nope x\r\n');
+      t.fail('expected an unknown-tag error');
+    } catch (error) {
+      const err = error as YamlParseError;
+      t.deepEqual([err.line, err.column, err.offset], [3, 10, 20]);
+    }
+  });
+
+  it('accepts block sequences at their parent key indentation', (t) => {
+    const workflow =
+      'on: push\njobs:\n  build:\n    steps:\n    - name: checkout\n      uses: actions/checkout@v4\n    - name: test\n      run: npm test\n    env:\n      CI: true\n';
+    t.deepEqual(parse(workflow), {
+      on: 'push',
+      jobs: {
+        build: {
+          steps: [
+            { name: 'checkout', uses: 'actions/checkout@v4' },
+            { name: 'test', run: 'npm test' },
+          ],
+          env: { CI: true },
+        },
+      },
+    });
+    const travis = 'language: node_js\nnode_js:\n- "10"\n- "12"\nscript:\n- npm test\n';
+    t.deepEqual(parse(travis), {
+      language: 'node_js',
+      node_js: ['10', '12'],
+      script: ['npm test'],
+    });
+    t.deepEqual(parse('a:\n-\n- x\nb: 1\n'), { a: [null, 'x'], b: 1 });
+    t.deepEqual(parse('- a:\n  - 1\n  b: 2\n'), [{ a: [1], b: 2 }]);
+    t.deepEqual(parse('a:\nb: 1\n'), { a: null, b: 1 });
+  });
+
+  it('reads a quoted scalar followed by ": " as the first mapping key', (t) => {
+    const lock =
+      'importers:\n  .:\n    devDependencies:\n      \'@scope/pkg\':\n        specifier: ^4\n        version: 4.1.0\n      "other":\n        specifier: 1.0.0\n';
+    t.deepEqual(parse(lock), {
+      importers: {
+        '.': {
+          devDependencies: {
+            '@scope/pkg': { specifier: '^4', version: '4.1.0' },
+            other: { specifier: '1.0.0' },
+          },
+        },
+      },
+    });
+    t.deepEqual(parse('\'a b\': 1\n"c": 2\n'), { 'a b': 1, c: 2 });
+    t.deepEqual(parse('- "k": v\n  n: 1\n'), [{ k: 'v', n: 1 }]);
+    t.deepEqual(parse('key: "a: b"\nq: \'x: y\'\n'), { key: 'a: b', q: 'x: y' });
+    t.equal(parse('"just: text"\n'), 'just: text');
+    // A colon inside a trailing comment or after a mid-word quote is not an indicator.
+    t.deepEqual(
+      parse("browsers:\n  - name: android\n    version: '4.4' # TODO: later\nserver: ./s.js\n"),
+      { browsers: [{ name: 'android', version: '4.4' }], server: './s.js' },
+    );
+    t.deepEqual(parse('a:\n  - plain # note: x\n'), { a: ['plain'] });
+    t.deepEqual(parse("don't: stop\n"), { "don't": 'stop' });
+  });
+
+  it('caps nesting depth with a positioned YamlParseError', (t) => {
+    const deep = (n: number) => '['.repeat(n) + ']'.repeat(n);
+    for (const source of [deep(5000), '{a: '.repeat(5000) + '1' + '}'.repeat(5000)]) {
+      try {
+        parse(source);
+        t.fail('expected a depth error');
+      } catch (error) {
+        t.ok(error instanceof YamlParseError, String(error));
+        const err = error as YamlParseError;
+        t.match(err.message, /nesting depth exceeds 1000/);
+        t.equal(err.line, 1);
+      }
+    }
+    let block = '';
+    for (let i = 0; i < 1200; i++) block += ' '.repeat(i) + 'k:\n';
+    t.throws(() => parse(block), /nesting depth exceeds 1000/);
+    t.equal(JSON.stringify(parse(deep(1000))).length, 2000);
+    t.throws(() => parse('a: [[[1]]]\n', { maxDepth: 3 }), /nesting depth exceeds 3/);
+    t.deepEqual(parse('a: [[[1]]]\n', { maxDepth: 4 }), { a: [[[1]]] });
   });
 });
