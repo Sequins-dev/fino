@@ -5,13 +5,15 @@ import { SubagentPool } from 'fino:ai/subagents';
 import type { ToolRunContext } from 'fino:ai/tool';
 import { defineTool } from 'internal:ai/define-tool';
 import type { AgentEvent } from 'fino:ai/runtime';
-import type { StreamEvent } from 'fino:ai/model';
+import type { GenerateRequest, Model, StreamEvent } from 'fino:ai/model';
+import { ModelStreamImpl } from 'internal:ai/shared';
 import { ImportMap } from 'fino:realm';
 import { memoryStore, type AtomicStore } from 'fino:store';
 import { v } from 'fino:validate';
 
 const entry = new URL('./fixtures/realm-agent-child.ts', import.meta.url).pathname;
 const maliciousEntry = new URL('./fixtures/realm-agent-malicious.ts', import.meta.url).pathname;
+const modelEntry = new URL('./fixtures/realm-agent-model-child.ts', import.meta.url).pathname;
 const defaultEntry = new URL('./fixtures/realm-agent-default-child.ts', import.meta.url).pathname;
 /** The defaults plus the internal test helpers the scripted fixture imports. */
 const fixtureImports = ImportMap.deny([
@@ -19,6 +21,26 @@ const fixtureImports = ImportMap.deny([
   { pattern: 'internal:ai/define-tool', directive: 'inherit' },
   { pattern: 'internal:ai/shared', directive: 'inherit' },
 ]);
+
+/** A parent-side model whose turns `script` picks from each request. */
+function scriptedParentModel(
+  script: (req: GenerateRequest) => StreamEvent[] | Promise<StreamEvent[]>,
+): Model {
+  return {
+    id: 'parent-model',
+    name: 'parent-model',
+    provider: 'test',
+    stream(req) {
+      async function* events() {
+        yield* await script(req);
+      }
+      return new ModelStreamImpl(events());
+    },
+    generate(req) {
+      return this.stream(req).result();
+    },
+  };
+}
 
 /** Settle `promise`, or fail after `ms` so a regression cannot hang the suite. */
 function within<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -282,12 +304,143 @@ describe('RealmAgent', () => {
     t.throws(() => new RealmAgent({ entry, stepTimeoutMs: -1 }), TypeError);
   });
 
+  it('keeps every model provider out of the child by default', async (t) => {
+    t.equal(
+      REALM_AGENT_IMPORTS.some((rule) => rule.pattern === 'fino:ai/model'),
+      false,
+      'fino:ai/model is not a default grant',
+    );
+  });
+
+  it('runs the child agent on the parent model through ctx.model', async (t) => {
+    const requests: GenerateRequest[] = [];
+    const parentModel = scriptedParentModel((req) => {
+      requests.push(req);
+      const last = req.messages.at(-1);
+      if (last?.content === 'inner') return reply('inner answer');
+      return req.messages.some((message) => message.role === 'assistant')
+        ? reply('done')
+        : call('ask', {});
+    });
+    const child = new RealmAgent({ entry: modelEntry, model: parentModel });
+    try {
+      const result = await session({ store: memoryStore(), agent: child }).start('go');
+      t.equal(result.status, 'done');
+      t.equal(result.text, 'done');
+      t.equal(requests.length, 3, 'outer, inner (from a child tool), and final requests');
+      t.ok(
+        requests.every((req) => req.providerOptions === undefined),
+        "the child's providerOptions never reach the parent model",
+      );
+      t.ok(
+        requests.every((req) => req.signal instanceof AbortSignal),
+        'parent-side requests carry the step signal',
+      );
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('aborts parent model requests when the step deadline passes', async (t) => {
+    let aborted = false;
+    const parentModel = scriptedParentModel(
+      (req) =>
+        new Promise<StreamEvent[]>((_, reject) => {
+          req.signal?.addEventListener('abort', () => {
+            aborted = true;
+            reject(req.signal!.reason);
+          });
+        }),
+    );
+    const child = new RealmAgent({
+      entry: modelEntry,
+      model: parentModel,
+      stepTimeoutMs: 200,
+      cancelGraceMs: 100,
+    });
+    try {
+      await t.rejects(
+        () => within(session({ store: memoryStore(), agent: child }).start('go'), 5_000, 'model'),
+        /exceeded 200ms/,
+      );
+      await eventually(() => aborted);
+      t.ok(aborted, 'the parent model saw the abort');
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('bounds a step whose session open is never answered', async (t) => {
+    const controller = new AbortController();
+    const cancelled = new RealmAgent({
+      entry: maliciousEntry,
+      input: { mode: 'ignore-open' },
+      cancelGraceMs: 100,
+    });
+    const run = session({ store: memoryStore(), agent: cancelled }).start('go', {
+      signal: controller.signal,
+    });
+    run.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    controller.abort();
+    await t.rejects(() => within(run, 5_000, 'abort during open'), /abort/i);
+    await cancelled.close();
+    const timed = new RealmAgent({
+      entry: maliciousEntry,
+      input: { mode: 'ignore-open' },
+      stepTimeoutMs: 200,
+      cancelGraceMs: 100,
+    });
+    try {
+      await t.rejects(
+        () => within(session({ store: memoryStore(), agent: timed }).start('go'), 5_000, 'open'),
+        /exceeded 200ms/,
+      );
+    } finally {
+      await timed.close();
+    }
+  });
+
+  it('aborts host tools still running when the step deadline passes', async (t) => {
+    let observed = 'still running';
+    const slow = defineTool<Record<string, never>>({
+      name: 'slow',
+      description: 'Waits for its signal.',
+      parameters: v.object({}),
+      execute: (_args, ctx: ToolRunContext) =>
+        new Promise<string>((resolve) => {
+          const timer = setTimeout(() => resolve((observed = 'never aborted')), 3_000);
+          ctx.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            resolve((observed = 'aborted'));
+          });
+        }),
+    });
+    const child = new RealmAgent({
+      entry: maliciousEntry,
+      input: { mode: 'slow-tool' },
+      tools: [slow],
+      stepTimeoutMs: 200,
+      cancelGraceMs: 100,
+    });
+    try {
+      await t.rejects(
+        () => within(session({ store: memoryStore(), agent: child }).start('go'), 5_000, 'tool'),
+        /exceeded 200ms/,
+      );
+      await eventually(() => observed !== 'still running');
+      t.equal(observed, 'aborted');
+    } finally {
+      await child.close();
+    }
+  });
+
   it('denies every import outside REALM_AGENT_IMPORTS by default', async (t) => {
     const child = new RealmAgent({ entry: defaultEntry });
     try {
       await t.rejects(
         () => session({ store: memoryStore(), agent: child }).start('go'),
-        /imports: model=ok process=blocked file=blocked sandbox=blocked/,
+        /imports: model=blocked process=blocked file=blocked sandbox=blocked/,
       );
     } finally {
       await child.close();
@@ -360,6 +513,13 @@ describe('RealmAgent', () => {
   it('rejects child state that rewrites history or slips budgets', async (t) => {
     for (const [mode, expected] of [
       ['rewrite-history', /rewrites an existing entry/],
+      ['drop-entry', /is not an append to the head/],
+      ['inject-user', /records a message the step cannot add/],
+      ['rewrite-revision', /rewrites an existing revision/],
+      ['unknown-parent', /does not extend the head/],
+      ['unknown-head', /is not the appended head/],
+      ['nan-cost', /cost NaN/],
+      ['decreasing-cost', /cost 1 after 5/],
       ['negative-usage', /usage\.inputTokens -100/],
       ['skip-steps', /step index 50 after step 0/],
     ] as const) {
@@ -397,6 +557,7 @@ describe('RealmAgent', () => {
       parameters: v.object({ target: v.string() }),
       requiresApproval: true,
       risk: 'high',
+      sideEffects: true,
       execute: () => 'deployed',
     });
     const child = new RealmAgent({
@@ -407,7 +568,14 @@ describe('RealmAgent', () => {
     try {
       const result = await session({ store: memoryStore(), agent: child }).start('go');
       t.equal(result.status, 'suspended');
-      t.equal((result.state.suspendedOn?.payload as { risk?: string }).risk, 'high');
+      const payload = result.state.suspendedOn?.payload as {
+        risk?: string;
+        sideEffects?: boolean;
+        description?: string;
+      };
+      t.equal(payload.risk, 'high');
+      t.equal(payload.sideEffects, true, "the parent's side-effect flag, not the child's");
+      t.equal(payload.description, 'Deploy, after a human approves.');
     } finally {
       await child.close();
     }
@@ -454,6 +622,18 @@ describe('SubagentPool in Realms', () => {
     t.equal(settled!.status, 'awaiting_review');
     t.equal(settled!.report, 'isolated work done');
     t.equal(settled!.text, 'finished');
+  });
+
+  it('cancels a child that never answers its session open', async (t) => {
+    const pool = await SubagentPool.open({
+      id: 'parent',
+      store: memoryStore(),
+      realm: { entry: maliciousEntry, cancelGraceMs: 100 },
+    });
+    const spawned = await pool.spawn({ task: 'ignore-open' });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const cancelled = await within(pool.cancel(spawned.id), 5_000, 'pool.cancel');
+    t.notEqual(cancelled.status, 'working');
   });
 
   it('cancels a hung child instead of waiting on it forever', async (t) => {

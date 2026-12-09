@@ -86,7 +86,7 @@ import type { SteppableAgent } from 'fino:ai/agent';
 import { RealmAgent } from 'fino:ai/realm-agent';
 import type { ImportMap, ImportRule } from 'fino:realm';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
-import type { ModelMessage, Usage } from 'fino:ai/model';
+import type { Model, ModelMessage, Usage } from 'fino:ai/model';
 import type { Tool } from 'fino:ai/tool';
 import type { AtomicStore } from 'fino:store';
 import type { ReadonlySignal } from 'fino:signals';
@@ -222,6 +222,8 @@ export interface SubagentRealmOptions {
   cancelGraceMs?: number;
   /** Run each child in a separate OS process. */
   process?: boolean;
+  /** Parent-side model every child uses through `ctx.model`. See `RealmAgentOptions`. */
+  model?: Model;
 }
 
 /** Input the `serveAgent` factory receives for a pool child. */
@@ -525,6 +527,7 @@ export class SubagentPool {
       ...(realm.process ? { process: true } : {}),
       ...(realm.stepTimeoutMs !== undefined ? { stepTimeoutMs: realm.stepTimeoutMs } : {}),
       ...(realm.cancelGraceMs !== undefined ? { cancelGraceMs: realm.cancelGraceMs } : {}),
+      ...(realm.model ? { model: realm.model } : {}),
     });
     onRealm(agent);
     return agent;
