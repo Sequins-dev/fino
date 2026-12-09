@@ -131,6 +131,7 @@ describe('builtin module layout', () => {
       'oauth',
       'parseRequest',
       'parseResponse',
+      'remoteJwks',
       'schema',
       'securityHeaders',
       'serializeRequest',

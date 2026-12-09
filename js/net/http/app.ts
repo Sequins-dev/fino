@@ -99,13 +99,14 @@ import { WebTransport } from './webtransport.ts';
 import { EventSourceWriter } from './eventstream.ts';
 import { Channel } from '../../internal/stream.ts';
 export { CookieJar } from '../../security/cookie.ts';
-export { bearerAuth } from '../../security/oauth.ts';
+export { bearerAuth, remoteJwks, type BearerAuthOptions } from '../../security/oauth.ts';
 export {
   cors,
   oauth,
   securityHeaders,
   type CorsPolicy,
   type OAuthLayerOptions,
+  type SecurityHeadersLayerOptions,
 } from './security.ts';
 export { SessionConflictError, sessions } from './session.ts';
 export type {
@@ -1978,7 +1979,7 @@ export class RouteBuilder extends BuilderBranch<RouteBuilder> {
    * import type { HttpContext } from 'fino:net/http/app';
    * const svc = new JsonRpcService();
    * svc.method('whoami').handle((_params, ctx) => (ctx.context as HttpContext).user);
-   * app.route('/rpc').layer(bearerAuth(jwks)).rpc(svc);
+   * app.route('/rpc').layer(bearerAuth(jwks, { audience: 'api' })).rpc(svc);
    * ```
    */
   rpc(service: {

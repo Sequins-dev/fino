@@ -86,7 +86,10 @@ export interface SecurityHeadersOptions {
    * Value for `strict-transport-security`, or `false` to omit it.
    *
    * Defaults to `max-age=31536000; includeSubDomains`. Only emit HSTS on HTTPS
-   * origins that are ready to enforce HTTPS for the configured scope.
+   * origins that are ready to enforce HTTPS for the configured scope, and only
+   * on secure responses (RFC 6797 §7.2): this builder cannot see the request,
+   * but the `securityHeaders()` App layer drops the header from plain-HTTP
+   * responses.
    *
    * ```ts no_run
    * import type { SecurityHeadersOptions } from 'fino:security/headers';

@@ -10,6 +10,7 @@ import {
   cors,
   errorHandler,
   oauth,
+  remoteJwks,
   securityHeaders,
   type HttpContext,
 } from 'fino:net/http/app';
@@ -82,11 +83,23 @@ describe('cors() — Fetch CORS protocol, preflight', () => {
     t.equal(res.headers.get('access-control-allow-methods'), 'GET, PUT');
     t.equal(res.headers.get('access-control-allow-headers'), 'content-type');
   });
-  it('reflects the origin instead of * for credentialed policies', async (t) => {
-    const { send } = corsApp({ allowOrigins: '*', credentials: true });
-    const res = await send('/items', PREFLIGHT);
-    t.equal(res.headers.get('access-control-allow-origin'), 'https://app.example');
-    t.equal(res.headers.get('access-control-allow-credentials'), 'true');
+  it("refuses a '*' policy with credentials instead of reflecting every origin", (t) => {
+    t.throws(() => cors({ allowOrigins: '*', credentials: true }), /cannot be combined/);
+  });
+  it('admits the opaque null origin only when it is listed explicitly', async (t) => {
+    const nullPreflight = { ...PREFLIGHT, headers: { ...PREFLIGHT.headers, origin: 'null' } };
+    const predicate = corsApp({ allowOrigins: () => true, credentials: true });
+    const viaPredicate = await predicate.send('/items', nullPreflight);
+    t.equal(viaPredicate.headers.get('access-control-allow-origin'), null, 'never asks predicates');
+    const unlisted = corsApp({ allowOrigins: ['https://app.example'], credentials: true });
+    const denied = await unlisted.send('/items', { headers: { origin: 'null' } });
+    t.equal(denied.headers.get('access-control-allow-origin'), null);
+    const listed = corsApp({ allowOrigins: ['null'], credentials: true });
+    const allowed = await listed.send('/items', { headers: { origin: 'null' } });
+    t.equal(allowed.headers.get('access-control-allow-origin'), 'null');
+    const wildcard = corsApp({ allowOrigins: '*' });
+    const literal = await wildcard.send('/items', { headers: { origin: 'null' } });
+    t.equal(literal.headers.get('access-control-allow-origin'), '*', 'wildcard never reflects');
   });
   it('fails a preflight from a disallowed origin by omitting CORS headers', async (t) => {
     const { send, hits } = corsApp({ allowOrigins: ['https://app.example'] });
@@ -117,7 +130,15 @@ describe('cors() — Fetch CORS protocol, preflight', () => {
     t.equal(plainOptions.status, 405, 'no Access-Control-Request-Method: routed normally');
     const sameOrigin = await send('/items');
     t.equal(sameOrigin.headers.get('access-control-allow-origin'), null);
-    t.equal(sameOrigin.headers.get('vary'), 'Accept-Encoding');
+    t.equal(sameOrigin.headers.get('vary'), 'Accept-Encoding', "'*' answers never vary by origin");
+  });
+  it('varies origin-less responses on Origin when the policy depends on it', async (t) => {
+    const { send } = corsApp({ allowOrigins: ['https://app.example'] });
+    const sameOrigin = await send('/items');
+    t.equal(sameOrigin.headers.get('access-control-allow-origin'), null);
+    t.equal(sameOrigin.headers.get('vary'), 'Accept-Encoding, Origin');
+    const error = await send('/boom');
+    t.equal(error.headers.get('vary'), 'Origin', 'error responses vary too');
   });
   it('rejects an invalid policy when the layer is created', (t) => {
     t.throws(() => cors({ allowOrigins: '*', methods: ['GET POST'] }), /Invalid CORS method/);
@@ -171,6 +192,28 @@ describe('securityHeaders()', () => {
     t.equal(res.headers.get('content-security-policy'), "default-src 'self'");
     t.equal((await send('/framed')).headers.get('x-frame-options'), 'SAMEORIGIN');
     t.equal((await send('/missing')).headers.get('x-content-type-options'), 'nosniff');
+    t.equal(res.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+  });
+  it('sends HSTS only on secure requests or a trusted forwarded proto', async (t) => {
+    const build = (trustProxy?: boolean) => {
+      const app = new App();
+      const site = app.layer(securityHeaders(trustProxy === undefined ? {} : { trustProxy }));
+      site.get('/').handle(() => new Response('ok') as never);
+      return async (url: string, headers: Record<string, string> = {}) =>
+        (await app.handle(new Request(url, { headers }) as never)) as unknown as Response;
+    };
+    const plain = build();
+    const http = await plain('http://api.example/');
+    t.equal(http.headers.get('strict-transport-security'), null, 'never over plain HTTP');
+    t.equal(http.headers.get('x-content-type-options'), 'nosniff', 'other defaults still apply');
+    const forged = await plain('http://api.example/', { 'x-forwarded-proto': 'https' });
+    t.equal(forged.headers.get('strict-transport-security'), null, 'proxy header untrusted');
+    t.ok((await plain('https://api.example/')).headers.get('strict-transport-security'));
+    const proxied = build(true);
+    const viaProxy = await proxied('http://api.example/', { 'x-forwarded-proto': 'HTTPS, http' });
+    t.ok(viaProxy.headers.get('strict-transport-security'), 'first forwarded value wins');
+    const insecure = await proxied('http://api.example/', { 'x-forwarded-proto': 'http, https' });
+    t.equal(insecure.headers.get('strict-transport-security'), null);
   });
 });
 
@@ -203,8 +246,93 @@ describe('bearerAuth() — RFC 6750', () => {
     const ok = await send('/me', { headers: { authorization: `Bearer ${token}` } });
     t.equal(ok.status, 200);
     t.deepEqual(await ok.json(), { sub: 'user-1' });
+    const spaced = await send('/me', { headers: { authorization: `bearer \t  ${token} ` } });
+    t.equal(spaced.status, 200, 'case-insensitive scheme with any spaces or tabs');
+    const twoTokens = await send('/me', { headers: { authorization: `Bearer ${token} extra` } });
+    t.equal(twoTokens.headers.get('www-authenticate'), 'Bearer', 'not a single b64token');
+  });
+  it('requires an audience unless allowAnyAudience opts out', async (t) => {
+    const key = await generateJwk({ kty: 'oct', alg: 'HS256', kid: 'k1' });
+    t.throws(() => bearerAuth(key), /requires an audience/);
+    const other = await jwtSign({ sub: 'u', aud: 'other' }, key, {
+      algorithm: 'HS256',
+      header: { kid: 'k1' },
+      expiresIn: 60,
+    });
+    const send = guarded(bearerAuth(key, { allowAnyAudience: true }));
+    t.equal((await send('/me', { headers: { authorization: `Bearer ${other}` } })).status, 200);
+  });
+  it('rejects tokens without exp unless allowMissingExpiration opts out', async (t) => {
+    const key = await generateJwk({ kty: 'oct', alg: 'HS256', kid: 'k1' });
+    const forever = await jwtSign({ sub: 'u', aud: 'api' }, key, {
+      algorithm: 'HS256',
+      header: { kid: 'k1' },
+    });
+    const auth = { headers: { authorization: `Bearer ${forever}` } };
+    const strict = await guarded(bearerAuth(key, { audience: 'api' }))('/me', auth);
+    t.equal(strict.status, 401);
+    t.equal(strict.headers.get('www-authenticate'), 'Bearer error="invalid_token"');
+    const lax = guarded(bearerAuth(key, { audience: 'api', allowMissingExpiration: true }));
+    t.equal((await lax('/me', auth)).status, 200);
+  });
+  it('answers 403 insufficient_scope when a verified token lacks a scope', async (t) => {
+    const key = await generateJwk({ kty: 'oct', alg: 'HS256', kid: 'k1' });
+    const sign = (claims: Record<string, unknown>) =>
+      jwtSign({ aud: 'api', ...claims }, key, {
+        algorithm: 'HS256',
+        header: { kid: 'k1' },
+        expiresIn: 60,
+      });
+    const send = guarded(bearerAuth(key, { audience: 'api', scopes: ['read', 'write'] }));
+    const as = async (claims: Record<string, unknown>) =>
+      await send('/me', { headers: { authorization: `Bearer ${await sign(claims)}` } });
+    const partial = await as({ scope: 'read' });
+    t.equal(partial.status, 403);
+    t.equal(
+      partial.headers.get('www-authenticate'),
+      'Bearer error="insufficient_scope", scope="read write"',
+    );
+    t.equal((await as({ scope: 'write  read admin' })).status, 200, 'space-delimited scope');
+    t.equal((await as({ scp: ['read', 'write'] })).status, 200, 'scp array');
+    t.equal((await as({})).status, 403);
+    t.throws(() => bearerAuth(key, { audience: 'api', scopes: ['bad"scope'] }), /Invalid scope/);
+  });
+  it('picks up rotated keys from a remote JWKS', async (t) => {
+    const k1 = await generateJwk({ kty: 'oct', alg: 'HS256', kid: 'k1' });
+    const k2 = await generateJwk({ kty: 'oct', alg: 'HS256', kid: 'k2' });
+    let published = [k1];
+    let fetches = 0;
+    const jwks = remoteJwks('https://id.example/jwks', {
+      cooldownMs: 0,
+      fetch: (async () => {
+        fetches++;
+        return Response.json({ keys: published });
+      }) as typeof fetch,
+    });
+    const send = guarded(bearerAuth(jwks, { audience: 'api' }));
+    const token = async (key: typeof k1, kid: string) =>
+      await jwtSign({ aud: 'api' }, key, { algorithm: 'HS256', header: { kid }, expiresIn: 60 });
+    const auth = async (key: typeof k1, kid: string) => ({
+      headers: { authorization: `Bearer ${await token(key, kid)}` },
+    });
+    t.equal((await send('/me', await auth(k1, 'k1'))).status, 200);
+    t.equal((await send('/me', await auth(k1, 'k1'))).status, 200);
+    t.equal(fetches, 1, 'cached between requests');
+    published = [k1, k2];
+    t.equal((await send('/me', await auth(k2, 'k2'))).status, 200, 'unknown kid refreshes');
+    t.equal(fetches, 2);
   });
 });
+
+function guarded(layer: ReturnType<typeof bearerAuth>) {
+  const app = new App();
+  app
+    .route('/me')
+    .layer(layer)
+    .get()
+    .handle(() => new Response('ok') as never);
+  return sender(app);
+}
 
 describe('oauth()', () => {
   it('serves login and callback paths and passes everything else through', async (t) => {

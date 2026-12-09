@@ -211,20 +211,23 @@ const guarded = app.layer(errorHandler({ expose: false })); // set expose: true 
 `cors()`, `securityHeaders()`, `bearerAuth()`, and `oauth()` are ordinary layers, so they compose with the rest of the stack:
 
 ```ts
-import { App, bearerAuth, cors, errorHandler, securityHeaders } from 'fino:net/http/app';
+import { App, bearerAuth, cors, errorHandler, remoteJwks, securityHeaders } from 'fino:net/http/app';
 
+const jwks = remoteJwks('https://id.example/.well-known/jwks.json');
 const app = new App();
 const site = app.layer(
   cors({ allowOrigins: ['https://app.example'], allowHeaders: ['authorization'], credentials: true }),
   securityHeaders({ contentSecurityPolicy: "default-src 'self'" }),
   errorHandler(),
 );
-site.route('/api').layer(bearerAuth(jwks, { audience: 'api' })).get('/me').handle((ctx) => Response.json(ctx.user));
+site.route('/api').layer(bearerAuth(jwks, { audience: 'api', scopes: ['profile'] })).get('/me').handle((ctx) => Response.json(ctx.user));
 ```
 
-`cors()` implements the server side of the Fetch CORS protocol. It answers a preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) itself with `204` and the allow-origin, -methods, -headers, -credentials, and -max-age fields, so the preflight never reaches a route; a disallowed origin gets the `204` without them. Other requests with an `Origin` run normally and gain allow-origin, -credentials, and -expose-headers. Responses vary on `Origin`. Register it with `app.layer()` on the app itself so it also runs for paths whose routes only handle other methods, and outside `errorHandler()` so error responses carry CORS headers.
+`cors()` implements the server side of the Fetch CORS protocol. It answers a preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) itself with `204` and the allow-origin, -methods, -headers, -credentials, and -max-age fields, so the preflight never reaches a route; a disallowed origin gets the `204` without them. Other requests with an `Origin` run normally and gain allow-origin, -credentials, and -expose-headers. Responses vary on `Origin`, including responses to requests without one unless the policy is `'*'`. `allowOrigins: '*'` always answers a literal `*` and throws when combined with `credentials: true`; list the trusted origins or pass a predicate instead. The opaque origin `null` is admitted only when a list names `'null'` explicitly, never through a predicate. Register it with `app.layer()` on the app itself so it also runs for paths whose routes only handle other methods, and outside `errorHandler()` so error responses carry CORS headers.
 
-`securityHeaders()` adds the `fino:security/headers` defaults to every response without overriding headers a handler set. `bearerAuth()` verifies a JWT bearer token into `ctx.user` and answers `401` with an RFC 6750 `WWW-Authenticate: Bearer` challenge (`error="invalid_token"` when a token was present). `oauth()` serves an authorization-code + PKCE login at `/auth/login` and its callback at `/auth/callback` (both configurable) and passes every other request through.
+`securityHeaders()` adds the `fino:security/headers` defaults to every response without overriding headers a handler set. `Strict-Transport-Security` is sent only on `https:` requests, or, with `trustProxy: true`, when the first `X-Forwarded-Proto` value is `https` (enable that only behind a proxy that overwrites the header).
+
+`bearerAuth()` verifies a JWT bearer token into `ctx.user`. The `Bearer` scheme is case-insensitive and may be followed by any spaces or tabs. A request with no bearer token gets `401` and `WWW-Authenticate: Bearer`; a token that does not verify gets `401` with `error="invalid_token"`; a valid token missing one of `scopes` (from the `scope` or `scp` claim) gets `403` with `error="insufficient_scope"`. By default the layer requires an `audience` option and an `exp` claim; `allowAnyAudience` and `allowMissingExpiration` opt out. Keys may be static JWKs or a `remoteJwks(url)` set, which caches the provider's key set (10 minutes by default), shares concurrent fetches, applies a per-request `timeoutMs`, refetches once (rate-limited by `cooldownMs`) when a token names an unknown `kid`, and keeps serving the last good set if a refetch fails. `oauth()` serves an authorization-code + PKCE login at `/auth/login` and its callback at `/auth/callback` (both configurable) and passes every other request through.
 
 ## Static files
 
@@ -336,7 +339,7 @@ import { bearerAuth } from 'fino:security/oauth';
 import type { HttpContext } from 'fino:net/http/app';
 
 svc.method('whoami').handle((_params, ctx) => (ctx.context as HttpContext).user);
-app.route('/rpc').layer(bearerAuth(jwks)).rpc(svc);
+app.route('/rpc').layer(bearerAuth(jwks, { audience: 'api' })).rpc(svc);
 ```
 
 ## Dispatching manually

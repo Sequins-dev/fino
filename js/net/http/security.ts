@@ -16,7 +16,7 @@
  *   securityHeaders(),
  *   errorHandler(),
  * );
- * site.route('/api').layer(bearerAuth(jwks)).get('/me').handle((ctx) => Response.json(ctx.user));
+ * site.route('/api').layer(bearerAuth(jwks, { audience: 'api' })).get('/me').handle((ctx) => Response.json(ctx.user));
  * ```
  *
  * Install `cors()` with `app.layer(...)` on the app itself and register routes
@@ -39,7 +39,7 @@ import {
   type OAuthCallbackOptions,
   type OAuthLoginOptions,
 } from '../../security/oauth.ts';
-import { Headers, Response, type Request } from './index.ts';
+import { Headers, isResponse, Response, type Request } from './index.ts';
 import type { HttpContext, LayerMiddleware } from './app.ts';
 
 /** Methods advertised to preflights when `cors()` is given no `methods`. */
@@ -111,11 +111,15 @@ function requestedHeaders(value: string | null): string[] | null {
  *   `Access-Control-Allow-Origin`, `-Allow-Credentials`, and
  *   `-Expose-Headers`.
  * - Responses vary on `Origin` (and, for preflights, on the request-method
- *   and request-headers fields) so shared caches key them correctly.
+ *   and request-headers fields) so shared caches key them correctly. Unless
+ *   the policy is `'*'` (whose answer never depends on the origin), that
+ *   includes responses to requests that sent no `Origin`, so a cache cannot
+ *   serve a header-less copy to a cross-origin caller or vice versa.
  *
- * With `credentials: true`, a `'*'` origin policy reflects the request origin
- * rather than sending `*`, which browsers reject for credentialed requests.
- * Invalid policy lists throw when the layer is created.
+ * `allowOrigins: '*'` cannot be combined with `credentials: true`, and the
+ * opaque origin `null` is admitted only when listed explicitly; see
+ * `CorsOptions` in `fino:security/cors`. Invalid policies throw when the
+ * layer is created.
  *
  * ```ts no_run
  * app.layer(cors({ allowOrigins: ['https://app.example'], allowHeaders: ['authorization'] }));
@@ -128,7 +132,11 @@ export function cors(policy: CorsPolicy): LayerMiddleware {
   return async (ctx: HttpContext, next) => {
     const request = ctx.request;
     const origin = requestHeader(request, 'origin');
-    if (origin === null) return next();
+    if (origin === null) {
+      const result = await next();
+      if (policy.allowOrigins !== '*' && isResponse(result)) appendVary(result.headers, ['Origin']);
+      return result;
+    }
     const requestMethod = requestHeader(request, 'access-control-request-method');
     if (request.method === 'OPTIONS' && requestMethod !== null) {
       const headers = new Headers();
@@ -155,7 +163,7 @@ export function cors(policy: CorsPolicy): LayerMiddleware {
       return new Response(null, { status: 204, headers });
     }
     const result = await next();
-    if (!(result instanceof Response)) return result;
+    if (!isResponse(result)) return result;
     const built = buildCorsHeaders({
       origin,
       allowOrigins: policy.allowOrigins,
@@ -181,20 +189,45 @@ export function cors(policy: CorsPolicy): LayerMiddleware {
  * (`nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, HSTS,
  * and COOP). Protocol takeovers such as WebSockets pass through unchanged.
  *
+ * `Strict-Transport-Security` is sent only on secure requests: those whose URL
+ * is `https:`, or, with `trustProxy: true`, whose first `X-Forwarded-Proto`
+ * value is `https`. RFC 6797 §7.2 forbids it over plain HTTP, where an
+ * attacker could forge or strip it anyway. Enable `trustProxy` only behind a
+ * proxy that overwrites `X-Forwarded-Proto`.
+ *
  * ```ts no_run
- * app.layer(securityHeaders({ contentSecurityPolicy: "default-src 'self'" }));
+ * app.layer(securityHeaders({ contentSecurityPolicy: "default-src 'self'", trustProxy: true }));
  * ```
  */
-export function securityHeaders(options: SecurityHeadersOptions = {}): LayerMiddleware {
-  const defaults = Object.entries(createSecurityHeaders(options));
-  return async (_ctx: HttpContext, next) => {
+export function securityHeaders(options: SecurityHeadersLayerOptions = {}): LayerMiddleware {
+  const { trustProxy = false, ...headerOptions } = options;
+  const defaults = Object.entries(createSecurityHeaders(headerOptions));
+  return async (ctx: HttpContext, next) => {
     const result = await next();
-    if (!(result instanceof Response)) return result;
+    if (!isResponse(result)) return result;
+    const secure = isSecureRequest(ctx.request, trustProxy);
     for (const [name, value] of defaults) {
+      if (name === 'strict-transport-security' && !secure) continue;
       if (!result.headers.has(name)) result.headers.set(name, value);
     }
     return result;
   };
+}
+
+/** Options for the `securityHeaders()` layer. */
+export interface SecurityHeadersLayerOptions extends SecurityHeadersOptions {
+  /**
+   * Treat `X-Forwarded-Proto: https` as a secure request when deciding
+   * whether to send HSTS. Default `false`, since clients can set the header.
+   */
+  trustProxy?: boolean;
+}
+
+function isSecureRequest(request: Request, trustProxy: boolean): boolean {
+  if (new URL(request.url).protocol === 'https:') return true;
+  if (!trustProxy) return false;
+  const forwarded = request.headers.get('x-forwarded-proto');
+  return forwarded?.split(',')[0]?.trim().toLowerCase() === 'https';
 }
 
 /** Options for the `oauth()` layer. */
