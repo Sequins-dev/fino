@@ -159,7 +159,7 @@ export interface JobProcessor {
  *   id: 'worker-1',      // owner tag written onto claimed leases
  *   leaseMs: 30_000,     // how long a claim is held before the sweep recovers it
  *   pollIntervalMs: 30_000,
- *   closeTimeout: 5_000, // grace period for in-flight jobs during stop()
+ *   closeTimeoutMs: 5_000, // grace period for in-flight jobs during stop()
  * });
  * ```
  *
@@ -175,6 +175,8 @@ export interface JobsServiceOptions {
   /** Upper bound between scheduler ticks in milliseconds (default 30000); the poller re-arms sooner when work is due. */
   pollIntervalMs?: number;
   /** Grace period in milliseconds (default 5000) that `stop()` waits for in-flight dispatches to drain. */
+  closeTimeoutMs?: number;
+  /** @deprecated Use `closeTimeoutMs`. */
   closeTimeout?: number;
 }
 /**
@@ -343,7 +345,7 @@ export class JobsService {
     this.#id = opts.id ?? `jobs-${Math.random().toString(36).slice(2, 10)}`;
     this.#leaseMs = opts.leaseMs ?? 3e4;
     this.#pollIntervalMs = opts.pollIntervalMs ?? 3e4;
-    this.#closeTimeout = opts.closeTimeout ?? 5e3;
+    this.#closeTimeout = opts.closeTimeoutMs ?? opts.closeTimeout ?? 5e3;
   }
   /**
    * Open the backing sqlite store and construct the service.
@@ -1174,7 +1176,7 @@ export class JobsService {
    * Stop the scheduler, wait for an active scheduler pass, drain in-flight
    * dispatches, and close processors and the store. Waiting for the scheduler
    * pass prevents it from touching the database after close begins. In-flight
-   * work that outlives `closeTimeout` stays claimed and is recovered by the
+   * work that outlives `closeTimeoutMs` stays claimed and is recovered by the
    * lease sweep on the next start.
    *
    * Idempotent: a second call resolves immediately. After `stop()` the service

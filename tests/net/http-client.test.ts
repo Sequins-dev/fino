@@ -8,6 +8,7 @@ import { Response as HttpResponse } from '../../js/net/http/index.ts';
 // The builtin wire Response class used by the runtime's own servers.
 import { Response as WireResponse } from 'internal:net/http/wire';
 import { HttpClient } from 'fino:net/http/client';
+import { normalizeHttpClientTimeouts } from 'internal:net/http/client-timeouts';
 import { topic } from 'fino:context/topic';
 import { RETRY_TOPIC, type RetryEvent } from 'fino:retry';
 import { Process, execPath } from 'fino:process';
@@ -273,13 +274,13 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
     const client = new HttpClient({ baseUrl: origin });
     try {
       await t.rejects(
-        () => client.request('/connect-timeout', { timeouts: { connect: 0 } }),
+        () => client.request('/connect-timeout', { timeouts: { connectTimeoutMs: 0 } }),
         (error: unknown) =>
           (error as Error).name === 'TimeoutError' &&
           /connection timeout/.test((error as Error).message),
       );
       await t.rejects(
-        () => client.request('/headers-timeout', { timeouts: { headers: 20 } }),
+        () => client.request('/headers-timeout', { timeouts: { headersTimeoutMs: 20 } }),
         (error: unknown) =>
           (error as Error).name === 'TimeoutError' &&
           /headers timeout/.test((error as Error).message),
@@ -289,7 +290,9 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       const clock = new VirtualTimerQueue(0);
       loop._setVirtualTimerQueue(clock, () => true);
       try {
-        const idle = await client.request('/body-timeout', { timeouts: { bodyIdle: 20 } });
+        const idle = await client.request('/body-timeout', {
+          timeouts: { bodyIdleTimeoutMs: 20 },
+        });
         const iterator = idle.body![Symbol.asyncIterator]();
         t.equal(new TextDecoder().decode((await iterator.next()).value), 'first');
         const idleRejected = t.rejects(
@@ -302,7 +305,7 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
         clock.advance();
         await idleRejected;
 
-        const total = await client.request('/body-timeout', { timeouts: { total: 20 } });
+        const total = await client.request('/body-timeout', { timeouts: { timeoutMs: 20 } });
         t.equal(total.session.capacity.active, 1, 'unread response holds its slot');
         t.equal(clock.earliest(), clock.now() + 20, 'total deadline remains armed after headers');
         clock.advance();
@@ -319,6 +322,61 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
     } finally {
       releaseHeaders();
       releaseBody();
+      await client.close();
+      await server.close();
+    }
+  });
+  it('accepts the deprecated unsuffixed timeout keys as aliases', async (t) => {
+    t.deepEqual(
+      normalizeHttpClientTimeouts({ connect: 1, headers: 2, bodyIdle: 3, total: 4 }),
+      { connectTimeoutMs: 1, headersTimeoutMs: 2, bodyIdleTimeoutMs: 3, timeoutMs: 4 },
+      'legacy keys map onto the canonical names',
+    );
+    t.deepEqual(
+      normalizeHttpClientTimeouts({ total: 4, timeoutMs: 9, headers: 2 }),
+      { headersTimeoutMs: 2, timeoutMs: 9 },
+      'the Ms spelling wins when both are present',
+    );
+    t.deepEqual(normalizeHttpClientTimeouts(undefined), {});
+    const configured = new HttpClient({ timeouts: { total: 50, connect: 10 } });
+    t.deepEqual(configured.timeouts, { connectTimeoutMs: 10, timeoutMs: 50 });
+    const legacy = configured.timeouts as {
+      total?: number | undefined;
+      connect?: number | undefined;
+      headers?: number | undefined;
+    };
+    t.equal(legacy.total, 50, 'the pre-rename total key stays readable');
+    t.equal(legacy.connect, 10, 'the pre-rename connect key stays readable');
+    t.equal(legacy.headers, undefined, 'an unset phase stays undefined under its old key');
+    t.deepEqual(
+      Object.keys(configured.timeouts).sort(),
+      ['connectTimeoutMs', 'timeoutMs'],
+      'old keys are not enumerated',
+    );
+    // Modules are strict, so a getter-only alias would throw on assignment.
+    legacy.total = 75;
+    t.equal(configured.timeouts.timeoutMs, 75, 'writing an old key updates its canonical key');
+    legacy.connect = undefined;
+    t.deepEqual(configured.timeouts, { timeoutMs: 75 }, 'clearing an old key clears the phase');
+    await configured.close();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = serveHttp({ port: 0 }, async () => {
+      await gate;
+      return new HttpResponse('late');
+    });
+    const client = new HttpClient({ baseUrl: `http://127.0.0.1:${server.port}` });
+    try {
+      await t.rejects(
+        () => client.request('/', { timeouts: { headers: 20 } }),
+        (error: unknown) =>
+          (error as Error).name === 'TimeoutError' &&
+          /headers timeout after 20ms/.test((error as Error).message),
+      );
+    } finally {
+      release();
       await client.close();
       await server.close();
     }

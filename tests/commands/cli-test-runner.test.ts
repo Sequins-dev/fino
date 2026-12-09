@@ -796,6 +796,52 @@ describe('CLI commands: test', () => {
       },
     );
   });
+  it('a per-test timeoutMs option fails that test at its own deadline', async (t) => {
+    await withTempProject(
+      {
+        'own-deadline.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { timeout } from 'internal:runtime/loop';",
+          "test('never settles', { timeoutMs: 250 }, async () => {",
+          '  await timeout(600_000);',
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const { stdout, result } = await runCli(['test', 'own-deadline.test.ts'], { cwd: dir });
+        t.equal(result.code, 1, 'the test that outlives timeoutMs fails the run');
+        t.ok(
+          stdout.includes('exceeded its 250ms timeout'),
+          'the failure reports the timeoutMs deadline rather than the run default',
+        );
+      },
+    );
+  });
+  it('run({ timeoutMs }) sets the default deadline for every test in the run', async (t) => {
+    await withTempProject(
+      {
+        'run-deadline.ts': [
+          "import { run, test } from 'fino:test/test';",
+          "test('never settles', async () => {",
+          '  await new Promise(() => {});',
+          '});',
+          'await run({ timeoutMs: 250 });',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const { stdout, stderr, result } = await runCli(['run', 'run-deadline.ts'], {
+          cwd: dir,
+        });
+        t.equal(result.code, 1, 'the hung test fails the run');
+        t.ok(
+          (stdout + stderr).includes('exceeded its 250ms timeout'),
+          'the failure reports the run-level timeoutMs rather than the 60 s default',
+        );
+      },
+    );
+  });
   it('exits once finished Realms tear down instead of waiting out the leak grace', async (t) => {
     await withTempProject(
       {

@@ -94,7 +94,7 @@ work it names.
 import { HttpClient } from 'fino:net/http/client';
 
 await using client = new HttpClient({ baseUrl: 'https://api.example.com' });
-const response = await client.request('/status', { timeouts: { total: 5_000 } });
+const response = await client.request('/status', { timeouts: { timeoutMs: 5_000 } });
 console.log(response.status);
 ```
 

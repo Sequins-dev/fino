@@ -54,7 +54,7 @@ async function ensureService(opts: {
   path: string;
   leaseMs?: number;
   pollIntervalMs?: number;
-  closeTimeout?: number;
+  closeTimeoutMs?: number;
 }): Promise<JobsService> {
   if (_service !== undefined) {
     if (opts.path !== _servicePath) {

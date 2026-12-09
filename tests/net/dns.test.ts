@@ -1105,7 +1105,7 @@ describe('Integration', { exclusive: true }, () => {
     new DataView(lenBuf.buffer).setUint32(0, 16, true);
     ffi.symbols.getsockname(sinkFd, addrOut, lenBuf);
     const port = new DataView(addrOut.buffer).getUint16(2, false);
-    const resolver = new Resolver({ timeout: 30_000, retries: 3 });
+    const resolver = new Resolver({ timeoutMs: 30_000, retries: 3 });
     resolver.setServers([`127.0.0.1:${port}`]);
     const before = loop._activeHandleCounts();
     const controller = new AbortController();
@@ -1150,7 +1150,7 @@ describe('Integration', { exclusive: true }, () => {
     }
   });
   it('resolver — an already-aborted signal never opens a socket', async (t) => {
-    const resolver = new Resolver({ timeout: 30_000, retries: 3 });
+    const resolver = new Resolver({ timeoutMs: 30_000, retries: 3 });
     const controller = new AbortController();
     controller.abort();
     const before = loop._activeHandleCounts();
@@ -1204,20 +1204,26 @@ describe('Integration', { exclusive: true }, () => {
     new DataView(lenBuf.buffer).setUint32(0, 16, true);
     ffi.symbols.getsockname(sinkFd, addrOut, lenBuf);
     const port = new DataView(addrOut.buffer).getUint16(2, false);
-    const resolver = new Resolver({
-      timeout: 300,
-      retries: 0,
-    });
-    resolver.setServers([`127.0.0.1:${port}`]);
     try {
-      await t.rejects(
-        () => resolver.resolve4('example.com'),
-        (err) => {
-          const e = err as DnsErrorLike;
-          return /timeout|ETIMEOUT/i.test((e.message ?? '') + ' ' + (e.code ?? ''));
-        },
-        'throws timeout error for unreachable server',
-      );
+      // timeoutMs is the canonical option; timeout is its deprecated alias.
+      // Both must override the 5s default, so each attempt ends well before it.
+      for (const options of [{ timeoutMs: 300 }, { timeout: 300 }]) {
+        const resolver = new Resolver({ ...options, retries: 0 });
+        resolver.setServers([`127.0.0.1:${port}`]);
+        const started = performance.now();
+        await t.rejects(
+          () => resolver.resolve4('example.com'),
+          (err) => {
+            const e = err as DnsErrorLike;
+            return /timeout|ETIMEOUT/i.test((e.message ?? '') + ' ' + (e.code ?? ''));
+          },
+          'throws timeout error for unreachable server',
+        );
+        t.ok(
+          performance.now() - started < 3_000,
+          `${Object.keys(options)[0]} bounds the attempt instead of the 5s default`,
+        );
+      }
     } finally {
       ffi.symbols.close(sinkFd);
     }

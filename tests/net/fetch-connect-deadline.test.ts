@@ -13,7 +13,7 @@ function delay<T>(ms: number, value: T): Promise<T> {
 }
 
 describe('fetch connect deadline', () => {
-  it('connectTimeout: 0 fails before connecting, even to a literal loopback address', async (t) => {
+  it('connectTimeoutMs: 0 fails before connecting, even to a literal loopback address', async (t) => {
     let requests = 0;
     const server = serveHttp({ port: 0, hostname: '127.0.0.1' }, (() => {
       requests++;
@@ -21,7 +21,7 @@ describe('fetch connect deadline', () => {
     }) as never);
     try {
       const error = await fetch(`http://127.0.0.1:${server.port}/`, {
-        connectTimeout: 0,
+        connectTimeoutMs: 0,
       } as never).then(
         () => null,
         (failure: Error) => failure,
@@ -29,6 +29,14 @@ describe('fetch connect deadline', () => {
       t.equal(error?.name, 'TimeoutError', `rejects with a TimeoutError: ${error}`);
       t.equal(error?.message, 'HTTP connection timeout');
       t.equal(requests, 0, 'no request reaches the server');
+      const legacy = await fetch(`http://127.0.0.1:${server.port}/`, {
+        connectTimeout: 0,
+      } as never).then(
+        () => null,
+        (failure: Error) => failure,
+      );
+      t.equal(legacy?.name, 'TimeoutError', 'the pre-rename internal connectTimeout still applies');
+      t.equal(requests, 0, 'no request reaches the server under the old name either');
     } finally {
       await server.close();
     }

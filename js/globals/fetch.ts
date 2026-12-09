@@ -310,7 +310,12 @@ export interface FetchInit {
   decompress?: boolean;
   /** Per-stream unread response body bound for newly-created H2/H3 transports. @internal */
   maxBufferedBodyBytes?: number;
-  /** HttpClient-only DNS plus transport setup deadline. @internal */
+  /** HttpClient-only DNS plus transport setup deadline in milliseconds. @internal */
+  connectTimeoutMs?: number;
+  /**
+   * Pre-rename spelling of `connectTimeoutMs`, still honoured so branches that
+   * set it keep their deadline. @internal @deprecated
+   */
   connectTimeout?: number;
 }
 interface TraceRuntime {
@@ -1859,7 +1864,7 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
         computedReferer === null ? undefined : { referer: computedReferer },
         init?.poolSlot,
         init?.maxBufferedBodyBytes,
-        init?.connectTimeout,
+        init?.connectTimeoutMs ?? init?.connectTimeout,
       ));
     } catch (error) {
       topic(otelRuntimeTopic('fetch', 'request', 'error')).publish(

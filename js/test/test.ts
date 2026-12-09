@@ -171,6 +171,8 @@ export interface RunOptions {
    * A hung test otherwise costs the whole CI job timeout and reports nothing
    * about itself, so the run fails the test that hung and carries on.
    */
+  timeoutMs?: number;
+  /** @deprecated Use `timeoutMs`; `timeoutMs` wins when both are set. */
   timeout?: number;
   /**
    * Receive each line of the TAP report instead of `console.log`. The CLI's
@@ -247,6 +249,8 @@ export type RegisterOptions = {
    * rare: a test that can hang is a test that can stall CI for the job's whole
    * timeout instead of naming itself.
    */
+  timeoutMs?: number;
+  /** @deprecated Use `timeoutMs`; `timeoutMs` wins when both are set. */
   timeout?: number;
 };
 /**
@@ -393,14 +397,14 @@ function _skipReason(opts: RegisterOptions | null): string | null {
  */
 const DEFAULT_TEST_TIMEOUT_MS = 60_000;
 function _runTimeout(options: RunOptions): number {
-  const value = options.timeout;
+  const value = options.timeoutMs ?? options.timeout;
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     return DEFAULT_TEST_TIMEOUT_MS;
   }
   return value;
 }
 function _timeoutOption(opts: RegisterOptions | null): number | null {
-  const value = opts?.timeout;
+  const value = opts?.timeoutMs ?? opts?.timeout;
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
   return value;
 }

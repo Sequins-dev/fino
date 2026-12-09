@@ -15,6 +15,7 @@
  */
 import { abortScope, onAbort } from 'internal:abort';
 import { HttpClient } from '../net/http/client.ts';
+import { normalizeHttpClientTimeouts } from './net/http/client-timeouts.ts';
 import type { HttpResponse } from '../net/http/client.ts';
 import { Headers } from '../net/http/index.ts';
 import { QuicEndpoint } from '../net/quic/index.ts';
@@ -189,12 +190,8 @@ function normalizeRate(input: LoadRate | undefined): LoadRate | null {
 }
 
 function normalizeTimeouts(input: LoadOptions['timeouts']): NonNullable<LoadOptions['timeouts']> {
-  const timeouts: NonNullable<LoadOptions['timeouts']> = {
-    total: input?.total ?? DEFAULT_TIMEOUT_MS,
-  };
-  if (input?.connect !== undefined) timeouts.connect = input.connect;
-  if (input?.headers !== undefined) timeouts.headers = input.headers;
-  if (input?.bodyIdle !== undefined) timeouts.bodyIdle = input.bodyIdle;
+  const timeouts = normalizeHttpClientTimeouts(input);
+  timeouts.timeoutMs ??= DEFAULT_TIMEOUT_MS;
   for (const [name, value] of Object.entries(timeouts)) {
     if (value !== undefined) finiteNonNegative(value, `timeouts.${name}`);
   }
