@@ -36,7 +36,7 @@ import {
   batch,
   exact,
   greedy,
-  liveBuffers,
+  unreturnedBuffers,
   loss,
   reversedRows,
   train,
@@ -58,7 +58,7 @@ describe('a miniature transformer on the CPU', () => {
     'trains to convergence, reverses held-out sequences, and survives a save and load',
     { timeout: 180_000 },
     async (t) => {
-      const baseline = await liveBuffers('cpu');
+      const baseline = await unreturnedBuffers('cpu');
       const model = await trainsToConvergence(t, 'cpu');
       try {
         // Save the trained weights, load them into a model built from another seed.
@@ -86,7 +86,7 @@ describe('a miniature transformer on the CPU', () => {
       } finally {
         model.dispose();
       }
-      t.equal(await liveBuffers('cpu'), baseline, 'every buffer came back');
+      t.equal(await unreturnedBuffers('cpu'), baseline, 'every buffer came back');
     },
   );
 
@@ -168,14 +168,14 @@ describe('a miniature transformer with mixed precision on the CPU', () => {
       `trains to convergence under autocast('${dtype}') with loss scaling`,
       { timeout: 180_000 },
       async (t) => {
-        const baseline = await liveBuffers('cpu');
+        const baseline = await unreturnedBuffers('cpu');
         const model = await trainsToConvergence(t, 'cpu', CPU_BAR, { autocast: dtype });
         t.ok(
           model.parameters().every((parameter) => parameter.dtype === 'f32'),
           'the master weights stay f32',
         );
         model.dispose();
-        t.equal(await liveBuffers('cpu'), baseline, 'every buffer came back');
+        t.equal(await unreturnedBuffers('cpu'), baseline, 'every buffer came back');
       },
     );
   }
@@ -187,18 +187,18 @@ describe('a miniature transformer on Metal', () => {
     return;
   }
   it('trains to convergence and reverses held-out sequences', { timeout: 300_000 }, async (t) => {
-    const baseline = await liveBuffers('gpumetal');
+    const baseline = await unreturnedBuffers('gpumetal');
     const model = await trainsToConvergence(t, 'gpumetal', GPU_BAR);
     model.dispose();
-    t.equal(await liveBuffers('gpumetal'), baseline, 'every buffer came back');
+    t.equal(await unreturnedBuffers('gpumetal'), baseline, 'every buffer came back');
   });
 
   it('trains to convergence with mixed precision', { timeout: 300_000 }, async (t) => {
     const half = halfFor('gpumetal');
     if (half === null) return t.ok(true, 'this Metal device holds no half precision; skipped');
-    const baseline = await liveBuffers('gpumetal');
+    const baseline = await unreturnedBuffers('gpumetal');
     const model = await trainsToConvergence(t, 'gpumetal', GPU_BAR, { autocast: half });
     model.dispose();
-    t.equal(await liveBuffers('gpumetal'), baseline, 'every buffer came back');
+    t.equal(await unreturnedBuffers('gpumetal'), baseline, 'every buffer came back');
   });
 });
