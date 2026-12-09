@@ -140,7 +140,9 @@ await new Promise(() => {});
         let lateChecks = 0;
         const wait = pty.waitFor(
           () => {
-            if (Date.now() >= deadline) lateChecks++;
+            if (Date.now() >= deadline && ++lateChecks > 2) {
+              throw new Error(`waitFor kept checking ${lateChecks} rounds past its deadline`);
+            }
             return false;
           },
           { timeout: 100 },

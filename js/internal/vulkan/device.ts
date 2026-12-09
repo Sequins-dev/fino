@@ -16,9 +16,10 @@
  * Fino's blocking pool, so the event loop never blocks and at most one pool
  * thread waits per queue. Opening a device checks that the Realm can run
  * such a wait; a sandbox Realm cannot, so it gets a reason instead of a device.
- * A device on which no queue completes work for `waitTimeoutMs` (measured on
- * the `clock` option) is treated as hung: work a queue's pump has not retired
- * yet still counts. Every pending submission then rejects with a `VK_TIMEOUT`
+ * A device on which no queue completes work for `waitTimeoutMs` is treated as
+ * hung. That progress window is measured on the `clock` option, and work a
+ * queue's pump has not retired yet still counts, once per submission. Every
+ * pending submission then rejects with a `VK_TIMEOUT`
  * {@link VulkanError}. `VK_ERROR_DEVICE_LOST` rejects them the same way, and
  * so does a wait that fails for any other reason. Every failure refuses all
  * later work, and only a lost device frees what its pending work held.
@@ -986,6 +987,8 @@ interface Pending {
   readonly resolve: () => void;
   readonly reject: (error: unknown) => void;
   settled: boolean;
+  /** Counted as device progress by another queue's pump before this queue retired it. */
+  counted?: boolean;
 }
 
 /** A validated dispatch over native handles. */
@@ -2472,13 +2475,19 @@ export class VulkanQueue {
 
   /**
    * Whether the oldest submission has completed but this queue's pump has not
-   * retired it yet. Its pump waits only in bounded slices, so it retires that
-   * work on its next turn. This only reads status, so it is safe while this
+   * retired it yet, the first time that is asked about it. Counting each
+   * submission once keeps hang detection bounded even if this queue's pump
+   * never runs again. This only reads status, so it is safe while this
    * queue's own native wait reads the same objects.
    */
   #unobservedProgress(): boolean {
     const head = this.#pending[0];
-    if (head === undefined) return false;
+    if (head === undefined || head.counted) return false;
+    head.counted = this.#headDone(head);
+    return head.counted;
+  }
+
+  #headDone(head: Pending): boolean {
     const lib = this.#lib;
     const native = deviceParts(this.#device).device;
     if (this.#device.info.sync === 'timeline') {

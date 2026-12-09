@@ -117,6 +117,10 @@ describe('vulkan availability (stand-in)', () => {
     t.throws(() => tryOpenDevice({ library: fake.library, deviceIndex: -1 }), RangeError);
     t.throws(() => tryOpenDevice({ library: fake.library, waitTimeoutMs: 0 }), RangeError);
     t.throws(() => tryOpenDevice({ library: fake.library, waitSliceMs: Infinity }), RangeError);
+    t.throws(
+      () => tryOpenDevice({ library: fake.library, clock: 5 as never }),
+      /Vulkan clock must be a function/,
+    );
   });
 
   it('uses timeline semaphores only where the feature exists, and requests it', async (t) => {
@@ -486,26 +490,34 @@ describe('vulkan lifetime (stand-in)', () => {
       async (t) => {
         const fake = new FakeVulkan();
         fake.hold = true;
-        const device = open(fake, { ...options, waitTimeoutMs: hangMs });
+        // Only the test moves this clock until the verdict, so a stalled
+        // Realm can neither bring the verdict early nor make it late.
+        let now = 0;
+        let clock = () => now;
+        const device = open(fake, { ...options, waitTimeoutMs: hangMs, clock: () => clock() });
         const queue = device.createQueue();
         const other = device.createQueue();
         const buffer = device.allocate(4);
         const target = device.allocate(4);
-        const started = performance.now();
-        const stuck = queue.submit([{ op: 'copy', src: buffer, dst: target, size: 4 }]);
+        const stuck = watch(queue.submit([{ op: 'copy', src: buffer, dst: target, size: 4 }]));
         const behind = watch(other.submit([]));
-        await t.rejects(
-          () => stuck,
-          (error: unknown) =>
-            error instanceof VulkanError &&
-            error.code === 'VK_TIMEOUT' &&
-            /no progress for 60 ms/.test(error.message),
-        );
-        const elapsed = performance.now() - started;
+        now = hangMs - 1;
+        // Both pumps re-arm 5 ms slices, checking for a hang after each.
+        const waits = fake.waits.length;
+        await until(() => fake.waits.length >= waits + 4, 8000);
+        t.equal(device.failure, null, 'not hung before the timeout');
+        t.equal(stuck.value, 'pending', 'the work is still pending');
+        now = hangMs;
+        await until(() => stuck.value !== 'pending', 8000);
+        t.equal(stuck.value, 'rejected', 'rejected once the timeout passes');
         t.ok(
-          elapsed >= hangMs && elapsed < 2000,
-          `rejected after the timeout (${elapsed.toFixed(0)} ms)`,
+          stuck.error instanceof VulkanError &&
+            stuck.error.code === 'VK_TIMEOUT' &&
+            /no progress for 60 ms/.test(stuck.error.message),
+          'with a VK_TIMEOUT naming the timeout',
         );
+        // Dispose's salvage wait needs time to pass again.
+        clock = () => performance.now();
         await tick();
         t.equal(behind.value, 'rejected', 'work on other queues is rejected too');
         t.equal(device.failure?.code, 'VK_TIMEOUT');
@@ -686,6 +698,47 @@ describe('vulkan lifetime (stand-in)', () => {
       await tick();
       t.equal(second.value, 'rejected', 'pending work on the busy queue is rejected');
       t.equal(last.value, 'rejected', 'pending work on the waiting queue is rejected');
+      fake.hold = false;
+      fake.complete();
+      await device.dispose();
+      clean(t, fake);
+    });
+
+    it(`counts unretired work once, so a stuck sibling pump cannot defer a hang (${mode})`, async (t) => {
+      const fake = new FakeVulkan();
+      fake.hold = true;
+      const timeout = 200;
+      let now = 0;
+      const device = open(fake, {
+        ...options,
+        waitTimeoutMs: timeout,
+        waitSliceMs: timeout,
+        clock: () => now,
+      });
+      const busy = device.createQueue();
+      const waiting = device.createQueue();
+      const first = watch(busy.submit([]));
+      const second = watch(busy.submit([]));
+      const last = watch(waiting.submit([]));
+      await until(() => fake.waiting === 2, 8000);
+      await tick(5);
+      // The busy queue retires its first submission, then begins a wait that
+      // never returns: its pump will not run again.
+      fake.stallWaits = true;
+      fake.complete(1);
+      await until(() => first.value === 'resolved' && fake.waiting === 2, 8000);
+      fake.stallWaits = false;
+      fake.complete(1, { wake: false });
+      const waits = fake.waits.length;
+      now += timeout + 100;
+      await until(() => fake.waits.length > waits || device.failure !== null, 8000);
+      t.equal(device.failure, null, 'the finished head counts as progress once');
+      now += timeout;
+      await until(() => last.value !== 'pending', 8000);
+      t.equal(device.failure?.code, 'VK_TIMEOUT', 'hung one timeout after that progress');
+      t.equal(last.value, 'rejected', 'the waiting queue is rejected');
+      t.equal(second.value, 'rejected', 'the unretired submission is rejected too');
+      fake.releaseStalledWaits();
       fake.hold = false;
       fake.complete();
       await device.dispose();
