@@ -166,6 +166,36 @@ describe('queryBatches', () => {
   });
 });
 
+/** insertTable inside a caller transaction must commit or roll back with it. */
+async function assertJoinsCallerTransaction(
+  t: {
+    equal(a: unknown, b: unknown, m?: string): void;
+    rejects(fn: () => Promise<unknown>, re: RegExp): Promise<void>;
+  },
+  db: DatabaseConnection,
+  table: string,
+  create = 'CREATE TABLE',
+): Promise<void> {
+  const count = async () =>
+    Number((await db.prepare(`SELECT count(*) AS n FROM ${table}`).get())!.n);
+  await db.exec(`${create} ${table} (id INTEGER)`);
+  const rows = RecordBatch.from({ id: [1, 2] });
+  await t.rejects(
+    () =>
+      db.transaction(async () => {
+        t.equal(await insertTable(db, table, rows, { create: false }), 2);
+        t.equal(db.inTransaction, true, 'insertTable left the caller transaction open');
+        throw new Error('caller aborts');
+      }),
+    /caller aborts/,
+  );
+  t.equal(await count(), 0, 'rows rolled back with the caller transaction');
+  await db.transaction(async () => {
+    await insertTable(db, table, rows, { create: false });
+  });
+  t.equal(await count(), 2, 'rows committed with the caller transaction');
+}
+
 describe('insertTable', () => {
   it('creates a table from an Arrow schema and round-trips typed values', async (t) => {
     await using db = await Database.open(':memory:');
@@ -227,6 +257,10 @@ describe('insertTable', () => {
     await t.rejects(() => insertTable(db, 'strict', withNull, { create: false }), /NOT NULL/);
     t.equal((await db.prepare('SELECT count(*) AS n FROM strict').get())!.n, 0n, 'rolled back');
     await t.rejects(() => insertTable(db, 'x', new RecordBatch(new Schema([]), [])), /no columns/);
+  });
+  it('joins a caller transaction instead of committing it early', async (t) => {
+    await using db = await Database.open(':memory:');
+    await assertJoinsCallerTransaction(t, db, 'joined');
   });
 });
 
@@ -436,6 +470,10 @@ describe('fino:data/sql on a live PostgreSQL server', () => {
     },
   );
 
+  it('joins a caller transaction on PostgreSQL', options, async (t) => {
+    await using db = await Database.open(POSTGRES_URL!);
+    await assertJoinsCallerTransaction(t, db, 'joined', 'CREATE TEMP TABLE');
+  });
   it('reads oid, BC dates, and duplicate names; rejects infinity clearly', options, async (t) => {
     await using db = await Database.open(POSTGRES_URL!);
     const table = await queryTable(

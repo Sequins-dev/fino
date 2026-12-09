@@ -651,7 +651,9 @@ function encoderFor(type: DataType, driver: DatabaseDriver): Encoder {
  * columns; and other nested values (structs, maps, lists on SQLite) become
  * JSON text. A value the column cannot hold, such as a `uint64` above
  * 2⁶³ − 1 on SQLite, throws `TypeError` naming the column and row, and any
- * failure rolls back the whole insert.
+ * failure rolls back the whole insert. Called inside the caller's own
+ * `db.transaction()`, the insert runs in a savepoint and commits or rolls
+ * back with that transaction.
  *
  * ```ts no_run
  * import { Database } from 'fino:database';
