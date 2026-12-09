@@ -182,6 +182,56 @@ export interface PostgresQueryResult extends QueryResult {
    */
   command?: string;
 }
+/**
+ * A server-reported error (`ErrorResponse`), carrying the SQLSTATE `code`
+ * and the other diagnostic fields so callers can branch on error class, for
+ * example retrying `40P01` (deadlock) or `40001` (serialization failure).
+ *
+ * The connection is always left ready for the next query when one of these
+ * is thrown.
+ *
+ * ```ts no_run
+ * import { PostgresDatabase, PostgresError } from 'fino:database/postgres';
+ *
+ * await using db = await PostgresDatabase.open('postgres://ada@localhost/app');
+ * try {
+ *   await db.exec('SELECT 1/0');
+ * } catch (err) {
+ *   if (err instanceof PostgresError) console.log(err.code); // '22012'
+ * }
+ * ```
+ */
+export class PostgresError extends Error {
+  /** SQLSTATE code such as `'23505'`, or `undefined` if the server sent none. */
+  readonly code: string | undefined;
+  /** Severity such as `'ERROR'` or `'FATAL'`. */
+  readonly severity: string | undefined;
+  /** Optional secondary message (`DETAIL`). */
+  readonly detail: string | undefined;
+  /** Optional suggestion (`HINT`). */
+  readonly hint: string | undefined;
+  /** Every raw field from the `ErrorResponse`, keyed by its one-letter code. */
+  readonly fields: Readonly<Record<string, string>>;
+  /**
+   * Create an error from `ErrorResponse` fields.
+   *
+   * ```ts no_run
+   * import { PostgresError } from 'fino:database/postgres';
+   *
+   * const err = new PostgresError({ C: '40P01', M: 'deadlock detected' });
+   * console.log(err.code, err.message);
+   * ```
+   */
+  constructor(fields: Record<string, string>, fallback = 'postgres query failed') {
+    super(fields.M ?? fallback);
+    this.name = 'PostgresError';
+    this.fields = { ...fields };
+    this.code = fields.C;
+    this.severity = fields.V ?? fields.S;
+    this.detail = fields.D;
+    this.hint = fields.H;
+  }
+}
 interface ConnectionTarget {
   user: string;
   password?: string;
@@ -506,7 +556,7 @@ export class PostgresDatabase {
       } else if (message.type === 'ReadyForQuery') {
         return;
       } else if (message.type === 'ErrorResponse') {
-        throw new Error(message.fields.M ?? 'postgres authentication failed');
+        throw new PostgresError(message.fields, 'postgres authentication failed');
       }
     }
   }
@@ -597,13 +647,7 @@ export class PostgresDatabase {
     await this._serialize(async () => {
       await this.#writer.write(encodeQuery(query));
       await this.#writer.flush();
-      while (true) {
-        const message = decodeBackendMessage(await readFrame(this.#reader));
-        this.#handleAsync(message);
-        if (message.type === 'ErrorResponse')
-          throw new Error(message.fields.M ?? 'postgres query failed');
-        if (message.type === 'ReadyForQuery') return;
-      }
+      await this.#untilReady(() => {});
     });
   }
   /**
@@ -629,9 +673,7 @@ export class PostgresDatabase {
       const rows: DbRow[] = [];
       let fields: RowField[] = [];
       let command: string | undefined;
-      while (true) {
-        const message = decodeBackendMessage(await readFrame(this.#reader));
-        this.#handleAsync(message);
+      await this.#untilReady((message) => {
         if (message.type === 'RowDescription') fields = message.fields;
         else if (message.type === 'DataRow') {
           const row: DbRow = {};
@@ -639,12 +681,30 @@ export class PostgresDatabase {
             row[fields[index]!.name] = decodeValue(fields[index]!, message.values[index] ?? null);
           rows.push(row);
         } else if (message.type === 'CommandComplete') command = message.tag;
-        else if (message.type === 'ErrorResponse')
-          throw new Error(message.fields.M ?? 'postgres query failed');
-        else if (message.type === 'ReadyForQuery') break;
-      }
+      });
       return { rows, changes: command ? Number(command.match(/(\d+)$/)?.[1] ?? 0) : 0, command };
     });
+  }
+  /**
+   * Read backend messages until `ReadyForQuery`, passing each non-error
+   * message to `onMessage`. A server error is held until the connection is
+   * ready again and then thrown: the server keeps sending messages after an
+   * `ErrorResponse` (at least `ReadyForQuery`), and stopping early would hand
+   * them to the next query on this connection.
+   */
+  async #untilReady(
+    onMessage: (message: BackendMessage) => void,
+    fallback = 'postgres query failed',
+  ): Promise<void> {
+    let failure: PostgresError | undefined;
+    while (true) {
+      const message = decodeBackendMessage(await readFrame(this.#reader));
+      this.#handleAsync(message);
+      if (message.type === 'ReadyForQuery') break;
+      if (message.type === 'ErrorResponse') failure ??= new PostgresError(message.fields, fallback);
+      else if (!failure) onMessage(message);
+    }
+    if (failure) throw failure;
   }
   #handleAsync(message: BackendMessage): void {
     if (message.type === 'ParameterStatus') this.parameters.set(message.name, message.value);
@@ -770,27 +830,33 @@ export class PostgresDatabase {
         const message = decodeBackendMessage(await readFrame(this.#reader));
         this.#handleAsync(message);
         if (message.type === 'CopyInResponse') break;
-        if (message.type === 'ErrorResponse')
-          throw new Error(message.fields.M ?? 'postgres copy failed');
+        if (message.type === 'ErrorResponse') {
+          // The server follows the error with ReadyForQuery; consume it too.
+          const failure = new PostgresError(message.fields, 'postgres copy failed');
+          await this.#untilReady(() => {});
+          throw failure;
+        }
       }
+      let sourceError: { error: unknown } | undefined;
       try {
         for await (const chunk of toAsyncChunks(source))
           await this.#writer.write(encodeCopyData(chunk));
         await this.#writer.write(encodeCopyDone());
       } catch (err) {
+        sourceError = { error: err };
         await this.#writer.write(encodeCopyFail(err instanceof Error ? err.message : String(err)));
-        throw err;
       } finally {
         await this.#writer.flush();
       }
-      while (true) {
-        const message = decodeBackendMessage(await readFrame(this.#reader));
-        this.#handleAsync(message);
-        if (message.type === 'CommandComplete') command = message.tag;
-        else if (message.type === 'ErrorResponse')
-          throw new Error(message.fields.M ?? 'postgres copy failed');
-        else if (message.type === 'ReadyForQuery') break;
+      if (sourceError) {
+        // CopyFail makes the server answer ErrorResponse + ReadyForQuery;
+        // drain them so the connection stays usable, then report the cause.
+        await this.#untilReady(() => {}).catch(() => {});
+        throw sourceError.error;
       }
+      await this.#untilReady((message) => {
+        if (message.type === 'CommandComplete') command = message.tag;
+      }, 'postgres copy failed');
       return { changes: command ? Number(command.match(/(\d+)$/)?.[1] ?? 0) : 0, command };
     });
   }
@@ -811,14 +877,9 @@ export class PostgresDatabase {
       await this.#writer.write(encodeQuery(query));
       await this.#writer.flush();
       const chunks: Uint8Array[] = [];
-      while (true) {
-        const message = decodeBackendMessage(await readFrame(this.#reader));
-        this.#handleAsync(message);
+      await this.#untilReady((message) => {
         if (message.type === 'CopyData') chunks.push(message.data);
-        else if (message.type === 'ErrorResponse')
-          throw new Error(message.fields.M ?? 'postgres copy failed');
-        else if (message.type === 'ReadyForQuery') break;
-      }
+      }, 'postgres copy failed');
       return chunks;
     });
   }
