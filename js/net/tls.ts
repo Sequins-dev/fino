@@ -285,12 +285,15 @@ async function _doHandshake(
       // Use a timeout fallback: on macOS, kqueue may not deliver EVFILT_WRITE
       // when the peer RSTs while we're write-blocked during handshake. Without
       // this, the fd leaks (sslFree and fd close never happen).
+      // Cancelling the losing wait also detaches it from `signal`, so a later
+      // abort cannot withdraw a watch the live socket registers afterwards.
       const t = loop.timeout(100);
+      const ready = loop.writableOrAbort(fd, signal);
       try {
-        await Promise.race([loop.writableOrAbort(fd, signal), t]);
+        await Promise.race([ready, t]);
       } finally {
         t.cancel();
-        loop.removeWrite(fd);
+        ready.cancel();
       }
     } else {
       throw new Error('TLS handshake failed (error=' + err + '): ' + openssl.getErrorString());
@@ -359,20 +362,29 @@ export class TlsReader extends BufferedBytesReader {
    */
   #fd: number;
   #needsReadable = false;
+  #socketClosed: () => boolean;
   /**
    * Wrap OpenSSL state and a non-blocking fd as a TLS reader.
    *
    * The reader does not own the SSL pointer by itself; the close callback
-   * coordinates cleanup with the paired `TlsWriter`.
+   * coordinates cleanup with the paired `TlsWriter`. `socketClosed` reports
+   * whether the owning socket already released `fd`, after which the number
+   * may belong to another descriptor and its watches must not be touched.
    *
    * ```ts no_run
-   * const reader = new TlsReader(ssl, fd, onClose);
+   * const reader = new TlsReader(ssl, fd, onClose, () => socket.closed);
    * ```
    */
-  constructor(ssl: object, fd: number, onClose: () => void | Promise<void>) {
+  constructor(
+    ssl: object,
+    fd: number,
+    onClose: () => void | Promise<void>,
+    socketClosed: () => boolean = () => false,
+  ) {
     super(onClose);
     this.#ssl = ssl;
     this.#fd = fd;
+    this.#socketClosed = socketClosed;
   }
   /**
    * Underlying socket file descriptor.
@@ -385,8 +397,10 @@ export class TlsReader extends BufferedBytesReader {
     return this.#fd;
   }
   override async close(): Promise<void> {
-    loop.removeRead(this.#fd);
-    loop.removeWrite(this.#fd);
+    if (!this.closed && !this.#socketClosed()) {
+      loop.removeRead(this.#fd);
+      loop.removeWrite(this.#fd);
+    }
     await super.close();
   }
   /**
@@ -753,7 +767,10 @@ export class TlsSocket extends Socket {
       if (++closeCount < 2) return;
       this.#closeTls();
     };
-    return [new TlsReader(ssl, this.fd, onBothClosed), new TlsWriter(ssl, this.fd, onBothClosed)];
+    return [
+      new TlsReader(ssl, this.fd, onBothClosed, () => this.closed),
+      new TlsWriter(ssl, this.fd, onBothClosed),
+    ];
   }
   /**
    * Close both directions immediately. Performs SSL teardown, then delegates

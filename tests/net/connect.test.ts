@@ -7,7 +7,7 @@
 import { describe, it } from 'fino:test/test';
 import { topic } from 'fino:context/topic';
 import { Socket, type Address } from 'fino:net/socket';
-import { TlsSocket } from 'fino:net/tls';
+import { TlsSocket, createTlsServerContext } from 'fino:net/tls';
 import * as loop from 'internal:runtime/loop';
 import { lookupAll } from 'fino:net/dns';
 import { runtimeTopicName } from 'internal:diagnostics';
@@ -534,32 +534,120 @@ describe('dial over loopback', () => {
   });
 
   it('Socket.connect aborted while its SYN is unanswered withdraws the watch', async (t) => {
-    // TEST-NET-1 (RFC 5737) is unrouted: the SYN goes unanswered, so the
-    // connect is still pending in writableOrAbort() when the signal fires.
-    const blackhole = { family: 'ipv4' as const, ip: '192.0.2.1', port: 9 };
+    // A listener that never accepts, with a full backlog, drops further SYNs,
+    // so the next connect stays pending in writableOrAbort() until the abort.
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 }, { backlog: 1 });
+    const fillers: Socket[] = [];
     const writesBefore = loop._activeHandleCounts().writes;
-    const controller = new AbortController();
-    const reason = new Error('stop connecting');
-    const connecting = Socket.connect(blackhole, { signal: controller.signal });
-    const timer = setTimeout(() => controller.abort(reason), 100);
-    const outcome = await within(
-      connecting.then(
-        (socket) => {
-          socket.close();
-          return null;
-        },
-        (error: unknown) => error,
-      ),
-      3_000,
-      'connect after abort',
-    );
-    clearTimeout(timer);
-    if (outcome !== reason) {
-      // A host with no route at all refuses before the abort; nothing to test.
-      t.ok(outcome instanceof Error, 'the network refused the connect before the abort');
-      return;
+    try {
+      let stalled: { connecting: Promise<Socket>; controller: AbortController } | null = null;
+      for (let i = 0; i < 64 && stalled === null; i++) {
+        const controller = new AbortController();
+        const connecting = Socket.connect(listener.address, { signal: controller.signal });
+        const timer = loop.timeout(200);
+        const outcome = await Promise.race([
+          connecting.then(
+            (socket) => socket,
+            (error: unknown) => error,
+          ),
+          timer.then(() => 'pending' as const),
+        ]);
+        timer.cancel();
+        if (outcome === 'pending') stalled = { connecting, controller };
+        else if (outcome instanceof Socket) fillers.push(outcome);
+        else throw outcome;
+      }
+      if (stalled === null) throw new Error('the full backlog never left a connect pending');
+      t.equal(
+        loop._activeHandleCounts().writes,
+        writesBefore + 1,
+        'the stalled connect waits on a write watch',
+      );
+      const reason = new Error('stop connecting');
+      stalled.controller.abort(reason);
+      await t.rejects(
+        () => within(stalled.connecting, 3_000, 'connect after abort'),
+        (error: unknown) => error === reason,
+      );
+      t.equal(loop._activeHandleCounts().writes, writesBefore, 'the write watch was withdrawn');
+    } finally {
+      for (const filler of fillers) filler.close();
+      listener.close();
     }
-    t.equal(loop._activeHandleCounts().writes, writesBefore, 'the write watch was withdrawn');
+  });
+
+  it('a cancelled readiness wait detaches from its long-lived signal', async (t) => {
+    // The TLS handshake races writableOrAbort() against a timer. When the
+    // timer wins, the losing wait must stop listening to the caller's signal:
+    // aborting it later must not withdraw a watch the live socket registered.
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const client = await Socket.connect(listener.address);
+    const peer = await listener.accept();
+    if (peer === null) throw new Error('expected a connection');
+    const controller = new AbortController();
+    try {
+      const lost = loop.readableOrAbort(client.fd, controller.signal);
+      lost.cancel();
+      const live = loop.readableOrAbort(client.fd);
+      controller.abort(new Error('the long-lived signal ends later'));
+      const [, writer] = peer.split();
+      await writer.write(new TextEncoder().encode('x'));
+      await writer.flush();
+      await within(live, 3_000, 'the live readiness wait');
+      t.ok(true, 'the later abort left the live watch in place');
+      let lostSettled = false;
+      lost.then(
+        () => (lostSettled = true),
+        () => (lostSettled = true),
+      );
+      await loop.timeout(10);
+      t.equal(lostSettled, false, 'the cancelled wait stays unsettled');
+    } finally {
+      client.close();
+      peer.close();
+      listener.close();
+    }
+  });
+
+  it('a TlsReader closed after its socket leaves the reused descriptor alone', async (t) => {
+    const context = createTlsServerContext({
+      cert: new URL('./fixtures/test.crt', import.meta.url).pathname,
+      key: new URL('./fixtures/test.key', import.meta.url).pathname,
+    });
+    const tlsListener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const plainListener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const cleanup: Array<{ close(): void }> = [tlsListener, plainListener];
+    try {
+      const served = (async () => {
+        const tcp = await tlsListener.accept();
+        const server = await TlsSocket.accept(tcp!.fd, context.ctx);
+        cleanup.push(server);
+      })();
+      const client = await TlsSocket.connect(tlsListener.address, { rejectUnauthorized: false });
+      await served;
+      const [reader] = client.split();
+      const fd = client.fd;
+      client.close();
+      // The lowest free descriptor number is reused by the next socket.
+      const reused = await Socket.connect(plainListener.address);
+      cleanup.push(reused);
+      const peer = await plainListener.accept();
+      cleanup.push(peer!);
+      if (reused.fd !== fd) {
+        t.ok(true, 'the descriptor number was not reused; nothing to observe');
+        await reader.close();
+        return;
+      }
+      const live = loop.readable(reused.fd);
+      await reader.close();
+      const [, writer] = peer!.split();
+      await writer.write(new TextEncoder().encode('x'));
+      await writer.flush();
+      await within(live, 3_000, 'the reused descriptor readiness wait');
+      t.ok(true, "closing the stale reader kept the new socket's watch");
+    } finally {
+      for (const resource of cleanup.reverse()) resource.close();
+    }
   });
 
   it('TlsSocket.upgrade settles on abort during a stalled handshake', async (t) => {
