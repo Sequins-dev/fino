@@ -554,6 +554,8 @@ describe('fino:format/jinja — untrusted templates', () => {
       () =>
         r(
           '{% set ns = namespace(l=[1]) %}{% for i in range(40) %}{% set ns.l = ns.l + ns.l %}{% endfor %}',
+          {},
+          { maxAllocation: 100_000 },
         ),
       budget,
     );
@@ -721,6 +723,144 @@ describe('fino:format/jinja — untrusted templates', () => {
     };
     t.throws(() => r('{{ x }}', { x: hostile }), JinjaError);
     t.throws(() => r('{{ x }}', { x: hostile }), /getter failed/);
+    // Non-numbers given to numeric filters fail with Python's message, not
+    // a JavaScript conversion error.
+    t.throws(() => r("{{ {'a': 1}|abs }}"), /bad operand type for abs\(\): 'dict'/);
+    t.throws(() => r("{{ 'x'|round }}"), /bad operand type for round\(\): 'str'/);
+    t.throws(() => r("{{ [{'a': 1}]|sum }}"), /unsupported operand types for \+: 'int' and 'dict'/);
+    t.equal(r("{{ {'a': 1}|float }} {{ 'x'|float(2) }} {{ true|float }}"), '0 2 1');
+  });
+});
+
+// Each must fail fast with a JinjaError (or, where the answer is cheap,
+// produce it fast) rather than exhaust the heap or run for minutes.
+describe('fino:format/jinja — allocation and step metering', () => {
+  const budget = /exceeded its allocation budget of \d+ characters and list items/;
+  const steps = /exceeded \d+ evaluation steps/;
+  const quickly = (t: { ok(value: unknown, message?: string): void }, run: () => void): void => {
+    const started = Date.now();
+    run();
+    const ms = Date.now() - started;
+    t.ok(ms < 5_000, `finished in ${ms} ms`);
+  };
+
+  it('charges filters that map, select, or reject apply, as if applied directly', (t) => {
+    quickly(t, () => {
+      t.throws(() => r("{{ range(200)|map('center', 10000000)|map('length')|sum }}"), budget);
+      t.throws(() => r("{{ range(200)|map('indent', 10000000)|map('length')|sum }}"), budget);
+      t.throws(() => r("{{ range(200)|map('tojson', 10000000)|map('length')|sum }}"), budget);
+      t.throws(
+        () => r("{{ range(200)|map('string')|map('replace', '1', 'x' * 1000000)|list|length }}"),
+        budget,
+      );
+      t.throws(() => r("{{ (['&' * 1000000] * 50)|map('escape')|list|length }}"), budget);
+      t.throws(() => r("{{ (['ab' * 1000000] * 20)|map('string')|map('upper')|list }}"), budget);
+      t.throws(() => r("{{ ([range(1000)] * 20000)|map('join', ',')|list|length }}"), JinjaError);
+    });
+    // map passes the remaining arguments, and the filter result, through.
+    t.equal(r("{{ ['a', 'bb']|map('center', 4)|join('|') }}"), ' a  | bb ');
+    t.equal(r("{{ [none, 1]|map('default', 'x', true)|list }}"), "['x', 1]");
+    // select's tests are charged per item.
+    t.throws(() => r("{% set a = range(100000)|list %}{{ a|select('in', a)|list|length }}"), steps);
+  });
+
+  it('spends nested printing and joining as it goes, stopping at the budget', (t) => {
+    quickly(t, () => {
+      t.throws(
+        () => r('{% set b = range(1000000)|list %}{{ ([b] * 1000)|join|length }}'),
+        JinjaError,
+      );
+      t.throws(() => r("{% set b = ['x' * 100000] * 100 %}{{ ([b] * 1000)|join|length }}"), budget);
+      t.throws(() => r("{% set b = ['x' * 100000] * 100 %}{{ [b] * 1000 }}"), budget);
+      t.throws(() => r("{% set b = ['x' * 100000] * 100 %}{{ ([b] * 1000) ~ '' }}"), budget);
+    });
+    // A global's result is settled against the budget even though the
+    // engine cannot estimate it beforehand.
+    const big = (): string => 'x'.repeat(1_000_000);
+    t.throws(
+      () => r('{% for i in range(100) %}{% set x = big() %}{% endfor %}', {}, { globals: { big } }),
+      budget,
+    );
+  });
+
+  it('builds nothing when repeating an empty sequence or repeating zero times', (t) => {
+    quickly(t, () => {
+      t.equal(r('{{ ([] * 100000000000)|length }}'), '0');
+      t.equal(r("{{ ('' * 100000000000)|length }}"), '0');
+      t.equal(r('{{ ([1, 2] * 0)|length }}{{ ([1] * -5)|length }}'), '00');
+    });
+  });
+
+  it('dedupes by hashing, as Jinja does', (t) => {
+    quickly(t, () => t.equal(r('{{ range(100000)|unique|list|length }}'), '100000'));
+    // Case-insensitive by default; True, 1, and 1.0 are one key.
+    t.equal(r("{{ ['A', 'a', 'b', 'B', 1, true, 1.0]|unique|list }}"), "['A', 'b', 1]");
+    t.equal(r("{{ ['A', 'a']|unique(case_sensitive=true)|list }}"), "['A', 'a']");
+    t.equal(
+      r("{{ [{'k': 'X'}, {'k': 'x'}, {'k': 'y'}]|unique(attribute='k')|map(attribute='k')|list }}"),
+      "['X', 'y']",
+    );
+    // Unhashable values are compared one by one, each comparison charged.
+    t.equal(r('{{ [[1], [1], [2]]|unique|list }}'), '[[1], [2]]');
+    t.throws(() => r('{{ (range(3000)|batch(1))|unique|list|length }}'), steps);
+  });
+
+  it('charges searches per element compared and per character scanned', (t) => {
+    quickly(t, () => {
+      t.throws(
+        () =>
+          r(
+            '{% set a = range(1000000)|list %}{% for i in range(2000) %}{% if -1 in a %}x{% endif %}{% endfor %}done',
+          ),
+        steps,
+      );
+      const s = 'ab c'.repeat(250_000);
+      const few = { maxSteps: 50_000 };
+      t.throws(() => r("{{ s.count('a') }}", { s }, few), steps);
+      t.throws(() => r("{{ s.split(' ')|length }}", { s }, few), steps);
+      t.throws(() => r('{{ s|wordcount }}', { s }, few), steps);
+      t.throws(() => r("{{ 'zz' in s }}", { s }, { maxSteps: 10_000 }), steps);
+      t.throws(() => r("{% for i in range(1000) %}{{ s.find('zz') }}{% endfor %}", { s }), steps);
+      t.throws(
+        () => r('{{ a.index(-1) }}', { a: Array.from({ length: 100_000 }, (_, i) => i) }, few),
+        steps,
+      );
+      // Within the default budget the same work completes.
+      t.equal(
+        r("{{ s.count('a') }} {{ s|wordcount }} {{ s.split()|length }}", { s }),
+        '250000 250001 250001',
+      );
+    });
+  });
+
+  it('strips and splits whitespace in linear time', (t) => {
+    const spaces = ' '.repeat(200_000);
+    quickly(t, () => {
+      t.equal(r('{{ (s ~ "x")|trim|length }}', { s: spaces }), '1');
+      t.equal(r('{{ ("x" ~ s ~ "y").split()|length }}', { s: spaces }), '2');
+    });
+    t.equal(
+      r("{{ '  a  b  '.split() }} {{ ' a b c '.split(none, 1) }}"),
+      "['a', 'b'] ['a', 'b c ']",
+    );
+    t.equal(
+      r("{{ 'a,b,,c'.split(',') }} {{ 'a,b,c'.split(',', 1) }}"),
+      "['a', 'b', '', 'c'] ['a', 'b,c']",
+    );
+    t.equal(r("{{ '\\t a \\n'|trim }}|{{ ' a '.lstrip() }}|{{ ' a '.rstrip() }}|"), 'a|a | a|');
+  });
+
+  it('follows Jinja for wordcount, sort, and replace edge cases', (t) => {
+    t.equal(r("{{ 'hello, world! a-b c_d 3.14'|wordcount }}"), '7');
+    t.equal(r("{{ ['b', 'A', 'a', 'C']|sort }}"), "['A', 'a', 'b', 'C']");
+    t.equal(r("{{ ['b', 'A', 'a', 'C']|sort(case_sensitive=true) }}"), "['A', 'C', 'a', 'b']");
+    // reverse keeps equal items in their original order.
+    t.equal(r("{{ ['a', 'B', 'A', 'b']|sort(reverse=true) }}"), "['B', 'b', 'a', 'A']");
+    t.equal(r("{{ {'b': 1, 'A': 2}|dictsort }}"), "[['A', 2], ['b', 1]]");
+    t.equal(r("{{ ['b', 'A']|max }} {{ ['b', 'A']|min }}"), 'b A');
+    t.equal(r("{{ 'ab'|replace('', '-') }} {{ 'aaa'|replace('a', 'b', 2) }}"), '-a-b- bba');
+    t.equal(r("{{ 'a😀'.replace('', '|') }}"), '|a|😀|');
+    t.equal(r("{{ ['it\\'s', 'a\\\\b\\n', '\"q\"'] }}"), `["it's", 'a\\\\b\\n', '"q"']`);
   });
 });
 

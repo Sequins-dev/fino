@@ -35,7 +35,9 @@
  *   `int`, `items`, `join`, `last`, `length`, `list`, `lower`, `map`, `max`,
  *   `min`, `reject`, `rejectattr`, `replace`, `reverse`, `round`, `safe`,
  *   `select`, `selectattr`, `sort`, `string`, `sum`, `title`, `tojson`,
- *   `trim`, `unique`, `upper`, `wordcount`.
+ *   `trim`, `unique`, `upper`, `wordcount`. As in Jinja, `sort`,
+ *   `dictsort`, `unique`, `max`, and `min` compare strings
+ *   case-insensitively unless given `case_sensitive=true`.
  * - Tests: `boolean`, `callable`, `defined`, `divisibleby`, `even`,
  *   `false`, `float`, `in`, `integer`, `iterable`, `lower`, `mapping`,
  *   `none`, `number`, `odd`, `sameas`, `sequence`, `string`, `true`,
@@ -70,10 +72,16 @@
  * `maxOutput` characters of output (1 MiB by default), `maxSteps`
  * evaluation steps (1,000,000), `maxAllocation` characters and list items
  * built in intermediate values (16 Mi), a call depth of 64, and a nesting
- * depth of 256 for statements and expressions. Operations whose result size
- * depends on an argument, such as `'a' * n`, `center`, `indent`, `batch`,
- * `join`, and `tojson`, check the budget before allocating. So a template
- * cannot hang, exhaust memory, or overflow the stack. Every failure, in
+ * depth of 256 for statements and expressions. Every operation spends from
+ * the allocation budget before it builds a string or list, so a request
+ * such as `'a' * n` or `center(n)` fails without allocating, and printing,
+ * joining, or serializing a nested value is spent piece by piece, stopping
+ * at the budget. Steps are charged in proportion to work: per element
+ * compared, hashed, or passed to a filter or test, and a fraction of a step
+ * per item copied or character scanned. Filters applied through `map`,
+ * `select`, and the like are charged exactly as if the template applied
+ * them. So a template cannot hang, exhaust memory, or overflow the stack.
+ * Every failure, in
  * syntax, evaluation, or a limit, throws {@link JinjaError}, with a line and
  * column when one is known.
  *
