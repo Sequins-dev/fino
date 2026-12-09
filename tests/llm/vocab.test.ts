@@ -347,6 +347,30 @@ describe('internal:llm/vocab — SentencePiece (llama)', () => {
     );
   });
 
+  it('keeps the whitespace after Phi-4 added tokens despite the phi3 architecture', (t) => {
+    // Phi-4 converts to the phi3 architecture with a GPT-2 tokenizer, which llama.cpp
+    // b8600 pre-tokenizes as dbrx; Hugging Face strips nothing around its added tokens.
+    const metadata = gpt2Metadata({
+      'general.architecture': 'phi3',
+      'general.name': 'Phi 4',
+      'tokenizer.ggml.pre': 'dbrx',
+    });
+    const added = withTokens(metadata, [
+      ['<|im_sep|>', control],
+      ['<|end|>', control],
+    ]);
+    const vocab = ggufVocab(metadata);
+    for (const token of vocab.spec.added_tokens as { content: string; rstrip: boolean }[])
+      t.equal(token.rstrip, false, token.content);
+    const newline = byteAlphabet()[0x0a]!;
+    const id = (text: string) => vocab.tokens.indexOf(text);
+    t.deepEqual(
+      vocab.tokenizer.encode('<|im_start|>\n<|im_sep|>\n<|end|> w', { addSpecialTokens: false })
+        .ids,
+      [261, id(newline), added.get('<|im_sep|>')!, id(newline), added.get('<|end|>')!, 260],
+    );
+  });
+
   it('lstrips mask tokens for the vocabularies llama.cpp names', (t) => {
     const tokens = ['<s>', '<mask>', '[MASK]', 'a'];
     const metadata = (entries: Record<string, string>) => new Map(Object.entries(entries));

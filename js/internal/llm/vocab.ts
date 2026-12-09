@@ -337,8 +337,11 @@ export interface StripRule {
  * - Phi-3 rstrips every added token except `<unk>`, `<s>`, and
  *   `<|endoftext|>`, so `<|user|>\n` and `<|end|>\n` swallow the newline.
  *   llama.cpp recognizes Phi-3 by a `phi-3` or `phi3` model name; the
- *   current converter names it "Phi 3 …", so the `phi3` architecture
- *   counts too, which matches the Hugging Face tokenizer.
+ *   current converter names it "Phi 3 …", so a `phi3` architecture with a
+ *   SentencePiece (`llama`) vocabulary counts too, which matches the
+ *   Hugging Face tokenizer. Phi-4 also converts to the `phi3` architecture,
+ *   but with a byte-level BPE (`gpt2`) vocabulary whose added tokens keep
+ *   the whitespace beside them, so the architecture alone is not enough.
  */
 export function stripRules(
   metadata: ReadonlyMap<string, GgufValue>,
@@ -352,6 +355,7 @@ export function stripRules(
   const name = text('general.name').toLowerCase();
   const pre = text('tokenizer.ggml.pre');
   const arch = text('general.architecture');
+  const model = text('tokenizer.ggml.model');
   const has = (value: string, parts: readonly string[]) =>
     parts.some((part) => value.includes(part));
   const idOf = (content: string) => {
@@ -364,7 +368,7 @@ export function stripRules(
   ) {
     return { lstrip: new Set(idOf('<mask>')), rstrip: new Set() };
   }
-  if (has(name, ['phi-3', 'phi3']) || arch === 'phi3') {
+  if (has(name, ['phi-3', 'phi3']) || (arch === 'phi3' && model === 'llama')) {
     const rstrip = new Set([...added, ...idOf('</s>')]);
     for (const content of ['<unk>', '<s>', '<|endoftext|>'])
       for (const id of idOf(content)) rstrip.delete(id);
