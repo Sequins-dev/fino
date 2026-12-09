@@ -137,27 +137,48 @@ describe('JobsStore', () => {
   });
   it('sweeps expired leases: requeue with backoff, dead-letter when exhausted', async (t) => {
     await using store = await JobsStore.open(tempPath());
-    const fresh = await store.insertJob({
+    // Every step gets an explicit time: the store never reads the clock, so
+    // the requeue delay is measured from the sweep, not from a later
+    // Date.now() that a slow run can push past it.
+    const start = 1_000_000;
+    const sweepAt = start + 100;
+    const fixed = await store.insertJob({
       queue: 'default',
       task: 'retryable',
       input: null,
-      runAt: Date.now() - 1,
+      runAt: start - 1,
+      maxAttempts: 3,
+      backoff: { maxAttempts: 3, baseMs: 500, factor: 2, maxMs: 60_000, jitter: false },
+    });
+    // The default policy uses full jitter: any delay in [0, 1000) is valid.
+    const jittered = await store.insertJob({
+      queue: 'default',
+      task: 'retryable',
+      input: null,
+      runAt: start - 1,
       maxAttempts: 3,
     });
     const doomed = await store.insertJob({
       queue: 'default',
       task: 'doomed',
       input: null,
-      runAt: Date.now() - 1,
+      runAt: start - 1,
       maxAttempts: 1,
     });
-    const claimed = await store.claimReady('me', 50, 10);
-    t.equal(claimed.length, 2, 'both jobs claimed');
-    const swept = await store.sweepLeases(Date.now() + 100);
-    t.equal(swept.length, 2, 'both leases expired');
-    const requeued = (await store.getJob(fresh.job.id))!;
+    const claimed = await store.claimReady('me', 50, 10, start);
+    t.equal(claimed.length, 3, 'all jobs claimed');
+    t.equal((await store.sweepLeases(start + 49)).length, 0, 'unexpired leases are left alone');
+    const swept = await store.sweepLeases(sweepAt);
+    t.equal(swept.length, 3, 'every lease expired');
+    const requeued = (await store.getJob(fixed.job.id))!;
     t.equal(requeued.status, 'pending', 'attempts remaining → requeued');
-    t.ok(requeued.runAt > Date.now(), 'requeue applied backoff delay');
+    t.equal(requeued.runAt, sweepAt + 500, 'requeue applied the backoff delay from the sweep');
+    const spread = (await store.getJob(jittered.job.id))!;
+    t.equal(spread.status, 'pending', 'jittered job requeued');
+    t.ok(
+      spread.runAt >= sweepAt && spread.runAt < sweepAt + 1000,
+      'jittered delay lies within the full-jitter window',
+    );
     const dead = (await store.getJob(doomed.job.id))!;
     t.equal(dead.status, 'dead', 'attempts exhausted → dead-lettered');
     t.ok(/lease expired/.test(dead.error?.message ?? ''), 'dead-letter reason recorded');
