@@ -3,7 +3,17 @@
  *
  * Run with: cargo run -- bench benchmarks/archive.bench.ts
  */
-import { createArchive, extractArchive, listArchive, openArchive } from 'fino:archive';
+import {
+  Archive,
+  createArchive,
+  extractArchive,
+  listArchive,
+  openArchive,
+  readArchiveStream,
+  writeArchiveStream,
+  type ArchiveStreamEntryInput,
+} from 'fino:archive';
+import { MemoryFileSystem } from 'fino:file/memory';
 import { bench } from 'fino:bench';
 import { DiskFileSystem } from 'fino:file';
 const fs = new DiskFileSystem();
@@ -82,6 +92,37 @@ const tgzText = await tgzArchive.readText('hello.txt');
 const tgzBytes = await tgzArchive.read('nested/data.bin');
 await tgzArchive.close();
 const extractResult = await extractArchive(SAMPLE_ZIP, EXTRACT_DIR);
+// 8 MiB tar of 32 x 256 KiB entries, held in memory, to compare whole-archive
+// handling with the streaming reader and writer.
+const LARGE_ENTRY = new Uint8Array(256 * 1024);
+for (let i = 0; i < LARGE_ENTRY.byteLength; i++) LARGE_ENTRY[i] = (i * 7) & 255;
+function largeEntries(): ArchiveStreamEntryInput[] {
+  return Array.from({ length: 32 }, (_, i) => ({
+    name: `large/${String(i).padStart(2, '0')}.bin`,
+    data: LARGE_ENTRY,
+  }));
+}
+async function drain(chunks: AsyncIterable<Uint8Array>): Promise<Uint8Array[]> {
+  const parts: Uint8Array[] = [];
+  for await (const chunk of chunks) parts.push(chunk);
+  return parts;
+}
+const largeTarChunks = (await drain(writeArchiveStream(largeEntries(), { format: 'tar' }))).map(
+  (chunk) => chunk.slice(),
+);
+const memoryFs = new MemoryFileSystem();
+{
+  let total = 0;
+  for (const chunk of largeTarChunks) total += chunk.byteLength;
+  const whole = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of largeTarChunks) {
+    whole.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  await memoryFs.writeFile('/large.tar', whole);
+}
+
 bench('archive', (b) => {
   b.measure('listArchive zip result', () => zipEntries.length);
   b.measure('openArchive/read zip cached result', () => zipText.length + zipBytes.byteLength);
@@ -106,6 +147,52 @@ bench('archive', (b) => {
     await removeTree(EXTRACT_DIR);
     const result = await extractArchive(SAMPLE_ZIP, EXTRACT_DIR);
     if (result.entries !== 2) throw new Error('unexpected extract count');
+  });
+  b.measure('large tar first entry: Archive.open (whole archive)', async () => {
+    const archive = await Archive.open('/large.tar', { fs: memoryFs, readOnly: true });
+    try {
+      if ((await archive.read('large/00.bin')).byteLength !== LARGE_ENTRY.byteLength) {
+        throw new Error('bad entry');
+      }
+    } finally {
+      await archive.close();
+    }
+  });
+  b.measure('large tar first entry: readArchiveStream', async () => {
+    for await (const entry of readArchiveStream(largeTarChunks, { format: 'tar' })) {
+      if ((await entry.bytes()).byteLength !== LARGE_ENTRY.byteLength) throw new Error('bad entry');
+      break;
+    }
+  });
+  b.measure('large tar all entries: readArchiveStream', async () => {
+    let total = 0;
+    for await (const entry of readArchiveStream(largeTarChunks, { format: 'tar' })) {
+      for await (const chunk of entry.body()) total += chunk.byteLength;
+    }
+    if (total !== 32 * LARGE_ENTRY.byteLength) throw new Error('bad total');
+  });
+  b.measure('large tar write: Archive.create + close (memory fs)', async () => {
+    const fs = new MemoryFileSystem();
+    const archive = await Archive.create('/out.tar', { fs });
+    for (const entry of largeEntries()) await archive.write(entry.name, entry.data as Uint8Array);
+    await archive.close();
+  });
+  b.measure('large tar write: writeArchiveStream', async () => {
+    let total = 0;
+    for await (const chunk of writeArchiveStream(largeEntries(), { format: 'tar' })) {
+      total += chunk.byteLength;
+    }
+    if (total === 0) throw new Error('empty');
+  });
+  b.measure('large zip (store) write: writeArchiveStream', async () => {
+    let total = 0;
+    for await (const chunk of writeArchiveStream(largeEntries(), {
+      format: 'zip',
+      compression: 'store',
+    })) {
+      total += chunk.byteLength;
+    }
+    if (total === 0) throw new Error('empty');
   });
   b.measure('malformed archive open rejects', async () => {
     try {
