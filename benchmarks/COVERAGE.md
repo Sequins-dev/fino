@@ -168,6 +168,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:ai/tools` | not yet benchmarked |
 | `fino:ai/threads` | not yet benchmarked |
 | `fino:ai/subagents` | not yet benchmarked |
+| `fino:ai/agent-workflow` | not yet benchmarked |
 | `fino:ai` | not yet benchmarked |
 | `fino:ai/model` | not yet benchmarked |
 | `fino:ai/model/anthropic` | not yet benchmarked |
@@ -180,7 +181,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:ai/acp` | not yet benchmarked |
 | `fino:ai/memory` | not yet benchmarked |
 | `fino:ai/session` | not yet benchmarked |
-| `fino:ai/workflow` | not yet benchmarked |
+| `fino:ai/agent-workflow` | not yet benchmarked |
 | `fino:ai/skill` | not yet benchmarked |
 | `fino:ai/eval` | not yet benchmarked |
 | `fino:jsonrpc` | not yet benchmarked |

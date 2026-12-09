@@ -16,8 +16,11 @@
  *
  * State-bag writes and clears are saved with the next checkpoint, wait, or
  * final completion. Relative signal timeouts become absolute deadlines at the
- * first park and survive resumes. A queued matching signal is consumed before
- * checking the deadline, including when the driver resumes after that deadline.
+ * first park and survive resumes. `Workflow.signal()` refuses a signal once
+ * the wait's deadline has passed. A matching signal delivered before the
+ * deadline is consumed even when the driver resumes after it; one received at
+ * or after the deadline never is. A wait that times out is checkpointed as
+ * timed out, so a replay throws the same timeout instead of waiting again.
  * Replay validates call position, id, and operation kind; legacy checkpoints
  * without a kind can validate only their id.
  *
@@ -33,6 +36,10 @@
  * is cooperative: it cannot undo effects or force user promises to settle.
  * A crash after an effect but before its checkpoint can repeat the effect;
  * use downstream idempotency keys or transactions when repetition matters.
+ *
+ * Agents participate through `runAgent()` from `fino:ai/agent-workflow`: an agent
+ * suspension (tool approval or requested input) parks the workflow on a
+ * signal wait, so agent and workflow waits are one durable model.
  *
  * ```ts no_run
  * import { sqliteStore } from 'fino:store';
@@ -204,6 +211,8 @@ export interface WorkflowStepState {
    * Store-compatible structured-cloneable result reused when workflow code replays.
    */
   readonly result?: unknown;
+  /** Set on a signal wait that timed out; replay throws the timeout again. */
+  readonly timedOut?: true;
 }
 /**
  * Persisted workflow run state.
@@ -862,6 +871,10 @@ export class Workflow<In = unknown, Out = unknown> {
           `Workflow run ${opts.runId} is waiting for signal "${state.waitingOn.name}"`,
         );
       }
+      const timeoutAt = state.waitingOn.timeoutAt;
+      if (timeoutAt !== undefined && Date.now() >= timeoutAt) {
+        throw timeoutError(`Workflow run ${opts.runId} signal "${opts.name}" timed out`);
+      }
       const next: WorkflowState = {
         ...state,
         status: 'running',
@@ -1258,8 +1271,19 @@ class WorkflowRuntime<In, Out> {
   ): Promise<T> {
     const index = this.#callIndex++;
     const completed = this.#replay(index, name, 'signal');
+    if (completed?.timedOut) throw timeoutError(`Workflow signal "${name}" timed out`);
     if (completed) return completed.result as T;
-    const signalIndex = this.#state.signals.findIndex((signal) => signal.name === name);
+    const existing = this.#state.waitingOn;
+    const timeoutAt =
+      existing?.type === 'signal' && existing.stepIndex === index
+        ? existing.timeoutAt
+        : opts?.timeout !== undefined
+          ? toDueAt(opts.timeout)
+          : undefined;
+    const signalIndex = this.#state.signals.findIndex(
+      (signal) =>
+        signal.name === name && (timeoutAt === undefined || signal.receivedAt < timeoutAt),
+    );
     if (signalIndex >= 0) {
       const signal = this.#state.signals[signalIndex]!;
       this.#consumedSignals.push(signal);
@@ -1272,14 +1296,10 @@ class WorkflowRuntime<In, Out> {
       await this.#complete(index, name, signal.payload, 'signal');
       return signal.payload as T;
     }
-    const existing = this.#state.waitingOn;
-    const timeoutAt =
-      existing?.type === 'signal' && existing.stepIndex === index
-        ? existing.timeoutAt
-        : opts?.timeout !== undefined
-          ? toDueAt(opts.timeout)
-          : undefined;
     if (timeoutAt !== undefined && Date.now() >= timeoutAt) {
+      // Checkpointed so the wait no longer appears pending and a replay of
+      // this position throws the same timeout rather than waiting again.
+      await this.#complete(index, name, undefined, 'signal', true);
       throw timeoutError(`Workflow signal "${name}" timed out`);
     }
     this.#state = {
@@ -1312,6 +1332,7 @@ class WorkflowRuntime<In, Out> {
     id: string,
     result: unknown,
     kind: 'step' | 'sleep' | 'signal' = 'step',
+    timedOut = false,
   ): Promise<void> {
     await this.#completionQueue.run(async () => {
       const latest = await readWorkflowState(this.#store, this.#state.runId);
@@ -1324,6 +1345,7 @@ class WorkflowRuntime<In, Out> {
         kind,
         status: 'done',
         ...(result !== undefined ? { result } : {}),
+        ...(timedOut ? { timedOut: true as const } : {}),
       };
       let cursor = base.cursor;
       while (steps[cursor]?.status === 'done') cursor++;
