@@ -1525,6 +1525,9 @@
       "internal:tensor/conformance": [
         "./js/internal/tensor/conformance.ts"
       ],
+      "internal:tensor/cpu-simd": [
+        "./js/internal/tensor/cpu-simd.ts"
+      ],
       "internal:tensor/create": [
         "./js/internal/tensor/create.ts"
       ],
@@ -1596,6 +1599,9 @@
       ],
       "internal:tensor/quant-reference": [
         "./js/internal/tensor/quant-reference.ts"
+      ],
+      "internal:tensor/quant-wasm": [
+        "./js/internal/tensor/quant-wasm.ts"
       ],
       "internal:tensor/random": [
         "./js/internal/tensor/random.ts"
@@ -1908,6 +1914,12 @@
       ],
       "internal:vulkan/structs": [
         "./js/internal/vulkan/structs.ts"
+      ],
+      "internal:wasm/arena": [
+        "./js/internal/wasm/arena.ts"
+      ],
+      "internal:wasm/writer": [
+        "./js/internal/wasm/writer.ts"
       ]
     }
   }
