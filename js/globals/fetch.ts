@@ -343,6 +343,15 @@ export interface FetchInit {
    * Defaults to true for fetch() and false for HttpClient slots. @internal
    */
   altSvc?: boolean;
+  /**
+   * Resolver used instead of `fino:net/dns` for every TCP connection this
+   * request opens, IP literals included; it may throw to refuse a
+   * destination, and the connection targets exactly the address it returns.
+   * Requires `poolSlot` (so pooled connections made without it are never
+   * reused), is incompatible with `protocol: 'h3'`, and disables Alt-Svc.
+   * @internal
+   */
+  lookup?: (hostname: string) => Promise<{ address: string; family: number }>;
 }
 interface TraceRuntime {
   requestId?: string;
@@ -1220,6 +1229,7 @@ async function _singleFetch(
   connectTimeout?: number,
   quic?: FetchQuicOptions,
   altSvc = poolSlot === undefined,
+  resolve?: (hostname: string) => Promise<{ address: string; family: number }>,
 ): Promise<{
   response: Response;
   sock: Socket | TlsSocket | null;
@@ -1350,8 +1360,26 @@ async function _singleFetch(
   }
   // ---- DNS, Happy Eyeballs TCP, and TLS ----------------------------------
   const tlsHostname = _urlHostname(parsed);
+  const connectStart = performance.now();
+  // A caller's resolver vets every destination, literals included (dial()
+  // skips resolution for those), so the dial targets exactly the address it
+  // approved and no second lookup can answer differently.
+  const dialHostname =
+    resolve === undefined
+      ? tlsHostname
+      : (
+          await withDeadline(() => resolve(tlsHostname), {
+            signal,
+            ...(connectTimeout === undefined ? {} : { timeoutMs: Math.max(0, connectTimeout) }),
+            timeoutReason: timeoutError('HTTP connection timeout'),
+          })
+        ).address;
+  const connectRemaining =
+    connectTimeout === undefined
+      ? undefined
+      : Math.max(0, connectTimeout - (performance.now() - connectStart));
   const sock: Socket | TlsSocket = await dial({
-    hostname: tlsHostname,
+    hostname: dialHostname,
     port,
     tls: isHttps
       ? {
@@ -1371,7 +1399,7 @@ async function _singleFetch(
         }
       : null,
     signal,
-    ...(connectTimeout === undefined ? {} : { timeoutMs: Math.max(0, connectTimeout) }),
+    ...(connectRemaining === undefined ? {} : { timeoutMs: connectRemaining }),
     timeoutMessage: 'HTTP connection timeout',
     trace: {
       id: `${runtime.requestId || 'fetch'}-${runtime.hop || 0}`,
@@ -1842,6 +1870,9 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
   const signal = init && init.signal ? init.signal : null;
   const redirect = init && init.redirect ? init.redirect : 'follow';
   const protocol = init?.protocol ?? 'auto';
+  if (init?.lookup !== undefined && (protocol === 'h3' || init.poolSlot === undefined)) {
+    throw new TypeError("fetch: lookup requires poolSlot and is incompatible with protocol 'h3'");
+  }
   if (redirect !== 'follow' && redirect !== 'error' && redirect !== 'manual') {
     throw new TypeError(`fetch: invalid redirect mode '${redirect}'`);
   }
@@ -1952,7 +1983,9 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
         init?.maxBufferedBodyBytes,
         init?.connectTimeoutMs ?? init?.connectTimeout,
         init?.quic as FetchQuicOptions | undefined,
-        init?.altSvc ?? init?.poolSlot === undefined,
+        // An Alt-Svc h3 alternative would connect without the caller's resolver.
+        init?.lookup === undefined && (init?.altSvc ?? init?.poolSlot === undefined),
+        init?.lookup,
       ));
     } catch (error) {
       topic(otelRuntimeTopic('fetch', 'request', 'error')).publish(

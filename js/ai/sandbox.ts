@@ -10,8 +10,21 @@
  * implementation rather than ambient network: it serializes the standard
  * `Request` into the parent's `request` capability, the parent checks the
  * origin and method allowlist, performs the request without following
- * redirects, bounds the body by `resources.maxNetworkBytes`, and the child
- * receives a standard `Response`. Without a grant, `fetch` stays undefined.
+ * redirects, bounds the request body by `resources.maxRequestBytes` and the
+ * response body by `resources.maxNetworkBytes`, and the child receives a
+ * standard `Response`. Without a grant, `fetch` stays undefined.
+ *
+ * Parent requests never outlive the work that made them: each has a deadline
+ * (`network.timeoutMs`, default 30 seconds), an abort of the child's
+ * `Request.signal` cancels it in the parent, and every request still in
+ * flight is cancelled when `call()` settles. Unless
+ * `network.allowPrivateNetworks` is set, a granted origin is refused when
+ * its name resolves to a loopback, private, link-local (including cloud
+ * metadata), or multicast address; the check applies to the address actually
+ * connected to, so DNS rebinding cannot bypass it. Transport failures reach
+ * the child as `Network request failed: <code>` with a generic code
+ * (`dns`, `connect`, `tls`, `timeout`, `aborted`, `redirect`, or `failed`); the
+ * detailed parent-side reason goes only to the audit topic.
  * `WebSocket`, `EventSource`, and other streaming network globals are always
  * removed. `fetchText()` remains for code that wants a plain-text result.
  *
@@ -56,7 +69,10 @@
  * ```
  */
 import { collectBytes } from 'fino:bytes';
-import { onAbort, withDeadline } from 'internal:abort';
+import { abortScope, onAbort, withDeadline, type AbortScope } from 'internal:abort';
+import { lookup } from 'fino:net/dns';
+import { _closeFetchPoolSlot } from 'internal:globals/fetch';
+import { isPublicAddress } from 'internal:net/address';
 import { topic } from 'fino:context/topic';
 import { FileSystemScopeError, ScopedFileSystem } from 'fino:file/scoped';
 import { Process, SIGKILL } from 'fino:process';
@@ -66,6 +82,7 @@ const CAPABILITY_SPECIFIER = 'fino:ai/sandbox/capabilities';
 const auditTopic = topic<SandboxAuditEvent>('fino:ai/sandbox');
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+let sandboxSeq = 0;
 /**
  * Filesystem roots visible to sandbox code.
  */
@@ -83,6 +100,14 @@ export interface SandboxNetworkGrant {
   origins: string[];
   /** Allowed methods. Defaults to `GET`. */
   methods?: string[];
+  /**
+   * Permit granted origins that resolve to loopback, private, link-local, or
+   * multicast addresses. Defaults to `false`; set it only for origins you
+   * run yourself, such as a local test server.
+   */
+  allowPrivateNetworks?: boolean;
+  /** Deadline for one request, including its response body. Defaults to 30 seconds. */
+  timeoutMs?: number;
 }
 /**
  * Strictly sandboxed child-process access.
@@ -109,6 +134,8 @@ export interface SandboxResourceGrant {
   maxWriteBytes?: number;
   /** Maximum bytes returned by one HTTP response. Defaults to 1 MiB. */
   maxNetworkBytes?: number;
+  /** Maximum bytes sent in one HTTP request body. Defaults to 1 MiB. */
+  maxRequestBytes?: number;
   /** Maximum combined stdout and stderr bytes. Defaults to 1 MiB. */
   maxProcessOutputBytes?: number;
   /** Maximum elapsed time for one `call()`. Defaults to 30 seconds. */
@@ -167,6 +194,8 @@ export class SandboxDeniedError extends Error {
  * normally calls the global `fetch`, which produces this shape.
  */
 export interface SandboxRequest {
+  /** Child-assigned id that `cancelRequest(id)` aborts while the request runs. */
+  id?: string;
   /** Absolute `http:` or `https:` URL. */
   url: string;
   /** HTTP method. Defaults to `GET`. */
@@ -196,6 +225,7 @@ interface NormalizedResources {
   maxReadBytes: number;
   maxWriteBytes: number;
   maxNetworkBytes: number;
+  maxRequestBytes: number;
   maxProcessOutputBytes: number;
   wallClockMs: number;
 }
@@ -231,6 +261,11 @@ function normalizeResources(input: SandboxResourceGrant = {}): NormalizedResourc
       input.maxNetworkBytes,
       1024 * 1024,
     ),
+    maxRequestBytes: positiveInteger(
+      'resources.maxRequestBytes',
+      input.maxRequestBytes,
+      1024 * 1024,
+    ),
     maxProcessOutputBytes: positiveInteger(
       'resources.maxProcessOutputBytes',
       input.maxProcessOutputBytes,
@@ -251,6 +286,43 @@ async function collect(source: AsyncIterable<Uint8Array>, limit: number): Promis
   }
   return collectBytes(checkedChunks());
 }
+/** Parent-side detail of a mapped failure, for the audit topic only. */
+const failureDetail = new WeakMap<Error, string>();
+
+/** Generic code for a transport failure; the child never sees parent error text. */
+function failureCode(error: unknown): string {
+  const text = `${(error as { code?: unknown } | null)?.code ?? ''} ${
+    (error as { name?: unknown } | null)?.name ?? ''
+  } ${error instanceof Error ? error.message : String(error)}`;
+  if (/TimeoutError|timed out|ETIMEDOUT/i.test(text)) return 'timeout';
+  if (/AbortError|abort/i.test(text)) return 'aborted';
+  if (/redirect/i.test(text)) return 'redirect';
+  if (/EAI_|ENOTFOUND|dns|resolve|lookup|getaddrinfo/i.test(text)) return 'dns';
+  if (/tls|ssl|certificate|handshake/i.test(text)) return 'tls';
+  if (/ECONN|EHOSTUNREACH|ENETUNREACH|EPIPE|connect|socket|reset/i.test(text)) return 'connect';
+  return 'failed';
+}
+
+/**
+ * Map a request failure for the child: grant denials and limits pass through,
+ * anything else becomes `Network request failed: <code>`.
+ */
+function networkFailure(error: unknown, signal: AbortSignal): Error {
+  for (let current: unknown = error, depth = 0; current && depth < 4; depth++) {
+    if (current instanceof SandboxDeniedError) return current;
+    current = (current as { cause?: unknown }).cause;
+  }
+  if (error instanceof Error && error.message.startsWith('Network request failed: ')) return error;
+  const reason = signal.aborted ? signal.reason : undefined;
+  if (reason instanceof SandboxDeniedError) return reason;
+  const code = signal.aborted && reason !== error ? failureCode(reason) : failureCode(error);
+  const mapped = new Error(
+    `Network request failed: ${code === 'failed' && signal.aborted ? 'aborted' : code}`,
+  );
+  failureDetail.set(mapped, String(error));
+  return mapped;
+}
+
 async function collectShared(
   source: AsyncIterable<Uint8Array>,
   limit: number,
@@ -276,21 +348,30 @@ async function collectShared(
  * the network grant; the child never holds a socket.
  */
 const MEDIATED_FETCH = `
-import { request as __finoSandboxRequest } from '${CAPABILITY_SPECIFIER}';
+import {
+  request as __finoSandboxRequest,
+  cancelRequest as __finoSandboxCancel,
+} from '${CAPABILITY_SPECIFIER}';
 const __finoNullBodyStatus = new Set([101, 103, 204, 205, 304]);
+let __finoSandboxRequestSeq = 0;
 const __finoSandboxFetch = async function fetch(input, init) {
   const request = new Request(input, init);
   const signal = request.signal;
   signal.throwIfAborted();
   const body = request.body === null ? undefined : new Uint8Array(await request.arrayBuffer());
+  const id = String(++__finoSandboxRequestSeq);
   const pending = __finoSandboxRequest({
+    id,
     url: request.url,
     method: request.method,
     headers: [...request.headers],
     body,
   });
   const result = await new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
+    const abort = () => {
+      __finoSandboxCancel(id).catch(() => {});
+      reject(signal.reason);
+    };
     signal.addEventListener('abort', abort, { once: true });
     pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
@@ -338,6 +419,13 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
   #terminated = false;
   /** Aborted by terminate() so granted subprocesses die with the sandbox. */
   #lifetime = new AbortController();
+  /** Scope of the running call(); aborted when it settles. */
+  #callScope: AbortScope | null = null;
+  /** In-flight parent requests by child-assigned id, for child cancellation. */
+  #requests = new Map<string, AbortScope>();
+  /** Private connection-pool slot, closed per origin when call() settles. */
+  #poolSlot = `fino:ai/sandbox:${++sandboxSeq}`;
+  #pooledOrigins = new Set<string>();
   /**
    * Validate grants and prepare source for a deny-by-default process Realm.
    *
@@ -394,11 +482,21 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
             capability,
             target,
             outcome: 'error',
-            reason: String(error),
+            reason: (error instanceof Error && failureDetail.get(error)) || String(error),
           });
           throw error;
         }
       };
+    };
+    const allowPrivate = options.network?.allowPrivateNetworks === true;
+    const requestTimeoutMs = positiveInteger('network.timeoutMs', options.network?.timeoutMs, 3e4);
+    /** Resolve a granted host, refusing non-public addresses unless allowed. */
+    const resolveGranted = async (hostname: string) => {
+      const result = await lookup(hostname);
+      if (!allowPrivate && !isPublicAddress(result.address)) {
+        deny('network', `Network destination is not public: ${hostname}`, hostname);
+      }
+      return result;
     };
     /** Authorize one HTTP request against the network grant, then perform it. */
     const send = <T>(
@@ -407,6 +505,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
       headers: HeadersInit | undefined,
       body: string | Uint8Array | undefined,
       shape: (response: SandboxResponse) => T,
+      requestId?: string,
     ): Promise<T> => {
       let parsed: URL;
       try {
@@ -421,30 +520,78 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
       if (!origins.has(parsed.origin) || !methods.has(method)) {
         deny('network', `Network request is not granted: ${method} ${target}`, parsed.origin);
       }
+      const size =
+        body === undefined
+          ? 0
+          : typeof body === 'string'
+            ? encoder.encode(body).byteLength
+            : body.byteLength;
+      if (size > this.#resources.maxRequestBytes) {
+        deny(
+          'resource.bytes',
+          `Sandbox request body exceeds ${this.#resources.maxRequestBytes} bytes`,
+          parsed.origin,
+        );
+      }
       return consume(
         'network',
         parsed.origin,
       )(async () => {
-        if (this.#lifetime.signal.aborted) throw this.#lifetime.signal.reason;
-        // Redirects could leave the granted origins, so they are never followed.
-        const response = await fetch(parsed.href, {
-          method,
-          headers,
-          ...(body === undefined ? {} : { body: body as BodyInit }),
-          redirect: 'error',
-          signal: this.#lifetime.signal,
-        });
-        const bytes =
-          response.body === null
-            ? new Uint8Array()
-            : await collect(response.body, this.#resources.maxNetworkBytes);
-        return shape({
-          url: response.url || parsed.href,
-          status: response.status,
-          statusText: response.statusText,
-          headers: [...response.headers],
-          body: bytes,
-        });
+        const callScope = this.#callScope;
+        if (callScope === null || callScope.signal.aborted) {
+          throw new Error('AI sandbox call is not running');
+        }
+        const request = abortScope({ signal: callScope.signal });
+        if (requestId !== undefined) this.#requests.set(requestId, request);
+        try {
+          return await withDeadline(
+            async (signal) => {
+              try {
+                // Redirects could leave the granted origins, so they are never
+                // followed. The per-sandbox pool slot keeps requests off
+                // connections whose address was not checked by resolveGranted
+                // and stops connections being shared between sandboxes.
+                this.#pooledOrigins.add(parsed.origin);
+                const response = await fetch(parsed.href, {
+                  method,
+                  headers,
+                  ...(body === undefined ? {} : { body: body as BodyInit }),
+                  redirect: 'error',
+                  signal,
+                  poolSlot: this.#poolSlot,
+                  lookup: resolveGranted,
+                } as RequestInit);
+                const bytes =
+                  response.body === null
+                    ? new Uint8Array()
+                    : await collect(response.body, this.#resources.maxNetworkBytes);
+                return shape({
+                  url: response.url || parsed.href,
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: [...response.headers],
+                  body: bytes,
+                });
+              } catch (error) {
+                throw networkFailure(error, signal);
+              }
+            },
+            {
+              signal: request.signal,
+              timeoutMs: requestTimeoutMs,
+              timeoutReason: new SandboxDeniedError(
+                'resource.network',
+                `Sandbox network request exceeded ${requestTimeoutMs}ms`,
+                parsed.origin,
+              ),
+            },
+          );
+        } catch (error) {
+          throw networkFailure(error, request.signal);
+        } finally {
+          request.dispose();
+          if (requestId !== undefined) this.#requests.delete(requestId);
+        }
       });
     };
     const createFacade = () =>
@@ -455,6 +602,7 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
         'writeText',
         'fetchText',
         'request',
+        'cancelRequest',
         'spawn',
       ])
         .handle('environment', (name) => {
@@ -541,7 +689,13 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
               : undefined,
             body,
             (response) => response,
+            request.id === undefined ? undefined : String(request.id),
           );
+        })
+        // Cancelling only ever stops this sandbox's own requests, so it is not
+        // budgeted as an operation.
+        .handle('cancelRequest', async (id) => {
+          this.#requests.get(String(id))?.abort(new Error('Request aborted by the sandbox'));
         })
         .handle('spawn', async (command, args) => {
           const executable = String(command);
@@ -643,6 +797,8 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
     if (this.#terminated) throw new Error('AI sandbox is terminated');
     if (this.#called) throw new Error('AI sandbox is single-use');
     this.#called = true;
+    const callScope = abortScope({ signal: this.#lifetime.signal });
+    this.#callScope = callScope;
     const realm = this.#createRealm();
     this.#active.add(realm);
     const wallClockReason = `Sandbox call exceeded ${this.#resources.wallClockMs}ms`;
@@ -681,8 +837,13 @@ export class AISandbox<F extends (...args: any[]) => any = (...args: any[]) => a
       });
       throw error;
     } finally {
+      // Requests the child left running must not outlive the call.
+      callScope.abort(new Error('AI sandbox call finished'));
+      callScope.dispose();
       realm.terminate({ force: true });
       this.#active.delete(realm);
+      for (const origin of this.#pooledOrigins) await _closeFetchPoolSlot(origin, this.#poolSlot);
+      this.#pooledOrigins.clear();
     }
   }
   /**

@@ -1104,6 +1104,9 @@
       ],
       "internal:net/connect": [
         "./js/internal/net/connect.ts"
+  ],
+      "internal:net/address": [
+        "./js/internal/net/address.ts"
       ],
       "internal:net/dns-provider": [
         "./js/internal/net/dns-provider.ts"

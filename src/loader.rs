@@ -615,6 +615,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:net/simulated-provider",
         "internal/net/simulated-provider"
     ),
+    source_builtin!("internal:net/address", "internal/net/address"),
     source_builtin!("internal:net/dns-provider", "internal/net/dns-provider"),
     source_builtin!("internal:net/dns-wire", "internal/net/dns-wire"),
     source_builtin!("internal:net/dnssec", "internal/net/dnssec"),
