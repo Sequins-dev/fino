@@ -44,6 +44,7 @@ import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
 import { Tensor, realize, tidy } from 'internal:tensor/tensor';
 import { dequantize, quantMatmul, quantRows } from 'internal:tensor/quant';
+import { sliceUpdate } from 'internal:tensor/update';
 
 /**
  * How an input's values are drawn: `'signed'` floats in [-2, 2),
@@ -433,6 +434,18 @@ export function conformanceCases(): ConformanceCase[] {
     ],
     run: ([w, x, ids]) => [quantMatmul(x!, w!, q8), quantRows(w!, ids!, q8), dequantize(w!, q8)],
     reduction: 32,
+  });
+
+  add({
+    name: 'sliceUpdate',
+    covers: ['sliceUpdate'],
+    inputs: [{ shape: [4, 6] }, { shape: [2, 3] }, { shape: [4, 1] }],
+    // The donated base is an intermediate used once, so it is written in place.
+    run: ([base, block, column]) => [
+      sliceUpdate(base!, block!, [1, 2]),
+      sliceUpdate(base!.transpose(), block!.transpose(), [3, 1]),
+      sliceUpdate(base!.mul(2), column!, [0, 5], { donate: true }),
+    ],
   });
 
   // -- indexing
