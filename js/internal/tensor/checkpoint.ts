@@ -73,6 +73,21 @@ type ReadHandle = Pick<FileHandle, 'stat' | 'pread' | 'close'>;
 export interface OpenSafetensorsOptions extends SafetensorsLimits {
   /** The file system to read from. Defaults to a `DiskFileSystem`. */
   fs?: FileSystem | DiskFileSystem | undefined;
+  /**
+   * Where a sharded checkpoint's shard lives, given the name the index uses
+   * for it. Defaults to the file of that name beside the index. A model
+   * cache that stores files by digest, rather than in one directory per
+   * repository, resolves (and may fetch) shards here.
+   */
+  locateShard?: ((shard: string) => string | Promise<string>) | undefined;
+  /**
+   * What `path` is: a single `'file'`, an `'index'` of shards, or
+   * `'auto'` (the default) to decide from the path, a directory being
+   * looked inside and a name ending in `.index.json` being an index. A
+   * caller that stores files under names without their extension, such as
+   * a content-addressed cache, says which it has.
+   */
+  kind?: 'file' | 'index' | 'auto' | undefined;
 }
 
 /** Options for reading one tensor into a tensor object. */
@@ -486,8 +501,9 @@ async function readIndex(path: string, fs: FileSystem | DiskFileSystem): Promise
 async function openSharded(
   indexPath: string,
   fs: FileSystem | DiskFileSystem,
-  limits: SafetensorsLimits,
+  options: OpenSafetensorsOptions,
 ): Promise<SafetensorsCheckpoint> {
+  const { locateShard } = options;
   const label = basename(indexPath);
   const { metadata, shards } = parseIndex(await readIndex(indexPath, fs), label);
   const dir = dirname(indexPath);
@@ -496,7 +512,8 @@ async function openSharded(
     for (const [shard, names] of shards) {
       let file: SafetensorsFile;
       try {
-        file = await openFile(String(join(dir, shard)), fs, limits, shard);
+        const location = locateShard ? await locateShard(shard) : String(join(dir, shard));
+        file = await openFile(location, fs, options, shard);
       } catch (error) {
         if (!isMissing(error)) throw error;
         throw new SafetensorsError('structure', `${label} names shard ${shard}, which is missing`, {
@@ -537,6 +554,8 @@ async function exists(path: string, fs: FileSystem | DiskFileSystem): Promise<bo
  * - a directory, in which `model.safetensors` is used if present and
  *   `model.safetensors.index.json` otherwise, as transformers does.
  *
+ * `options.kind` overrides that choice for a path whose name does not say.
+ *
  * Rejects with a `SafetensorsError` for a checkpoint the reader refuses, and
  * with the file system's error for a missing path. Anything opened is closed
  * before rejecting.
@@ -546,6 +565,9 @@ export async function openSafetensorsCheckpoint(
   options: OpenSafetensorsOptions = {},
 ): Promise<SafetensorsCheckpoint> {
   const fs = options.fs ?? new DiskFileSystem();
+  const kind = options.kind ?? 'auto';
+  if (kind === 'index') return openSharded(path, fs, options);
+  if (kind === 'file') return openSingle(path, fs, options);
   let target = path;
   if (await isDirectory(path, fs)) {
     const single = String(join(path, SINGLE_FILE));
@@ -560,6 +582,14 @@ export async function openSafetensorsCheckpoint(
     }
   }
   if (target.endsWith('.index.json')) return openSharded(target, fs, options);
-  const file = await openFile(target, fs, options, basename(target));
+  return openSingle(target, fs, options);
+}
+
+async function openSingle(
+  path: string,
+  fs: FileSystem | DiskFileSystem,
+  limits: SafetensorsLimits,
+): Promise<SafetensorsCheckpoint> {
+  const file = await openFile(path, fs, limits, basename(path));
   return new SafetensorsCheckpoint(null, file.metadata, [file]);
 }
