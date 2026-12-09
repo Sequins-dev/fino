@@ -968,6 +968,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:model/hub/cache", "internal/model/hub/cache"),
     source_builtin!("internal:model/hub/lockfile", "internal/model/hub/lockfile"),
     source_builtin!("internal:model/hub/download", "internal/model/hub/download"),
+    source_builtin!("internal:text/stop", "internal/text/stop"),
+    source_builtin!("internal:llm/sampling", "internal/llm/sampling"),
     source_builtin!("fino:text/tokenizer", "text/tokenizer"),
     source_builtin!(
         "internal:text/tokenizer/normalized",
