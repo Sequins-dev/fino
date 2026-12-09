@@ -10,6 +10,8 @@ import { local as topLevelLocal, hasLlamaCpp as topLevelHasLlamaCpp } from 'fino
 import type { LocalModel } from 'fino:ai/model';
 import { DiskFileSystem } from 'fino:file';
 import { join } from 'fino:file/path';
+import { HubClient } from 'fino:model/hub';
+import type { StreamEvent } from 'fino:ai/model';
 type FakeBinding = {
   opened: Array<{
     path: string;
@@ -44,13 +46,55 @@ function fakeBinding(output = 'local output'): FakeBinding {
     },
   };
 }
-function textResponse(text: string, status = 200) {
+/** A binding that streams `pieces` through `onPiece`, like the FFI binding. */
+function pieceBinding(
+  pieces: string[],
+  result: { promptTokens: number; stopReason: 'end_turn' | 'max_tokens' | 'stop_sequence' },
+  hold?: Promise<void>,
+) {
+  const seen: Array<Record<string, unknown>> = [];
   return {
-    status,
-    body: null,
-    text: () => Promise.resolve(text),
-    json: () => Promise.resolve({}),
+    seen,
+    async open() {
+      return 1;
+    },
+    async generate(_handle: unknown, _prompt: string, options: Record<string, unknown>) {
+      seen.push(options);
+      const onPiece = options.onPiece as (piece: string) => void;
+      const stops = options.stopSequences as string[];
+      let text = '';
+      for (const [index, piece] of pieces.entries()) {
+        onPiece(piece);
+        text += piece;
+        if (index === 0 && hold) await hold;
+      }
+      for (const stop of stops) {
+        const at = text.indexOf(stop);
+        if (stop && at >= 0) text = text.slice(0, at);
+      }
+      return { text, outputTokens: pieces.length, ...result };
+    },
+    close() {},
   };
+}
+/** A hub transport serving one GGUF file from `owner/repo`. */
+function fakeHub(bytes: Uint8Array) {
+  const requests: string[] = [];
+  const fetch = async (input: string) => {
+    requests.push(input);
+    const url = new URL(input);
+    if (url.pathname.startsWith('/api/models/')) {
+      return Response.json({
+        sha: 'c'.repeat(40),
+        siblings: [{ rfilename: 'tiny.Q4_K_M.gguf', size: bytes.byteLength }],
+      });
+    }
+    if (url.pathname.endsWith('/tiny.Q4_K_M.gguf')) {
+      return new Response(bytes, { headers: { 'content-length': String(bytes.byteLength) } });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  return { requests, fetch };
 }
 describe('local llama.cpp model adapter', () => {
   it('exports a module-time llama.cpp availability boolean', (t) => {
@@ -69,7 +113,10 @@ describe('local llama.cpp model adapter', () => {
           file: 'SmolLM2-135M-Instruct-Q2_K.gguf',
           revision: 'main',
         },
-        cacheDir: join('/tmp', 'fino-local-model-real').toString(),
+        hub: new HubClient({
+          cacheDir: join('/tmp', 'fino-local-model-real').toString(),
+          lockfile: null,
+        }),
         contextSize: 128,
         batchSize: 32,
         threads: 2,
@@ -92,6 +139,16 @@ describe('local llama.cpp model adapter', () => {
           result.text.trim().length > 0,
           `expected non-empty generated text, got ${JSON.stringify(result.text)}`,
         );
+        t.ok(result.usage.inputTokens > 0, `prompt tokens counted: ${result.usage.inputTokens}`);
+        t.ok(result.usage.outputTokens > 0, `output tokens counted: ${result.usage.outputTokens}`);
+        const deltas: string[] = [];
+        for await (const event of model.stream({
+          messages: [{ role: 'user', content: 'Count to five: one, two,' }],
+          stopSequences: [],
+        })) {
+          if (event.type === 'text_delta') deltas.push(event.text);
+        }
+        t.ok(deltas.length > 1, `streamed per token: ${JSON.stringify(deltas)}`);
       } finally {
         model.close();
       }
@@ -183,7 +240,11 @@ describe('local llama.cpp model adapter', () => {
     t.deepEqual(binding.closed, [], 'context is not freed under a running generation');
     finishRunning('finished');
     t.equal((await running).text, 'finished', 'running generation completes');
-    await t.rejects(() => queued, /is closed/, 'queued work rejects instead of using a freed context');
+    await t.rejects(
+      () => queued,
+      /is closed/,
+      'queued work rejects instead of using a freed context',
+    );
     await disposed;
     t.equal(calls, 1, 'queued generation never reached the bindings');
     t.deepEqual(binding.closed, [1], 'context freed after the queue drained');
@@ -215,58 +276,108 @@ describe('local llama.cpp model adapter', () => {
     );
     t.equal(events.at(-1)?.type, 'stop');
   });
-  it('downloads and caches explicit Hugging Face GGUF files', async (t) => {
+  it('resolves Hugging Face GGUF files through the shared model hub', async (t) => {
     const fs = new DiskFileSystem();
     const cacheDir = join('/tmp', `fino-local-model-${Date.now()}`).toString();
     await fs.mkdir(cacheDir);
+    const transport = fakeHub(new TextEncoder().encode('gguf bytes'));
+    const hub = new HubClient({
+      endpoint: 'http://hub.test',
+      cacheDir,
+      lockfile: null,
+      token: null,
+      fetch: transport.fetch as never,
+    });
+    const source = { repo: 'owner/repo', file: 'tiny.Q4_K_M.gguf', revision: 'main' };
     const binding = fakeBinding('cached');
-    const client = {
-      requests: [] as string[],
-      async request(url: string) {
-        this.requests.push(url);
-        return textResponse('gguf bytes');
+    await local({ model: source, hub, bindings: binding });
+    const opened = binding.opened[0]!.path;
+    t.ok(opened.startsWith(cacheDir), `opened from the hub cache: ${opened}`);
+    t.equal(new TextDecoder().decode(await fs.readFile(opened)), 'gguf bytes');
+    const resolves = () => transport.requests.filter((url) => url.includes('/resolve/')).length;
+    t.equal(resolves(), 1);
+    const again = fakeBinding('cached again');
+    await local({ model: source, hub, bindings: again });
+    t.equal(again.opened[0]!.path, opened, 'the same content-addressed file is reused');
+    t.equal(resolves(), 1, 'a cached file is not downloaded again');
+  });
+  it('streams token pieces as they are sampled and reports real usage', async (t) => {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    const binding = pieceBinding(
+      ['Hel', 'lo', ' wor', 'ld', '\nUser:', ' more'],
+      {
+        promptTokens: 7,
+        stopReason: 'stop_sequence',
       },
-    };
+      hold,
+    );
     const model = await local({
-      model: {
-        repo: 'owner/repo',
-        file: 'tiny.Q4_K_M.gguf',
-        revision: 'main',
-      },
-      cacheDir,
-      client,
-      bindings: binding,
+      model: '/tmp/model.gguf',
+      bindings: binding as never,
+      stopSequences: ['\nUser:'],
     });
+    const events: StreamEvent[] = [];
+    const stream = model.stream({ messages: [{ role: 'user', content: 'go' }] });
+    const iterator = stream[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    t.deepEqual(
+      first.value,
+      { type: 'text_delta', index: 0, text: 'Hel' },
+      'first piece arrives before generation ends',
+    );
+    release();
+    for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
+      events.push(next.value);
+    }
+    const text = [
+      'Hel',
+      ...events.filter((e) => e.type === 'text_delta').map((e) => (e as { text: string }).text),
+    ].join('');
+    t.equal(text, 'Hello world', 'streamed text equals the trimmed result');
+    t.ok(events.filter((e) => e.type === 'text_delta').length >= 2, 'more than one delta');
+    t.deepEqual(
+      events.find((e) => e.type === 'usage'),
+      {
+        type: 'usage',
+        usage: { inputTokens: 7, outputTokens: 6 },
+      },
+    );
+    t.deepEqual(events.at(-1), { type: 'stop', reason: 'stop_sequence' });
+  });
+  it('holds back a partial stop sequence until it is ruled out', async (t) => {
+    const binding = pieceBinding(['abcE', 'N', 'x'], { promptTokens: 2, stopReason: 'max_tokens' });
+    const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+    const deltas: string[] = [];
+    let stop = '';
+    for await (const event of model.stream({
+      messages: [{ role: 'user', content: 'go' }],
+      stopSequences: ['END'],
+    })) {
+      if (event.type === 'text_delta') deltas.push(event.text);
+      if (event.type === 'stop') stop = event.reason;
+    }
+    t.deepEqual(deltas, ['abc', 'ENx']);
+    t.equal(stop, 'max_tokens');
+    const result = await model.generate({ messages: [{ role: 'user', content: 'go' }] });
+    t.equal(result.text, 'abcENx');
+    t.deepEqual(result.usage, { inputTokens: 2, outputTokens: 3 });
+  });
+  it('passes the request signal to the binding and rejects once aborted', async (t) => {
+    const binding = pieceBinding(['a'], { promptTokens: 1, stopReason: 'end_turn' });
+    const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+    const controller = new AbortController();
     await model.generate({
-      messages: [
-        {
-          role: 'user',
-          content: 'cached?',
-        },
-      ],
+      messages: [{ role: 'user', content: 'go' }],
+      signal: controller.signal,
     });
-    const expectedPath = join(cacheDir, 'owner__repo', 'main', 'tiny.Q4_K_M.gguf').toString();
-    t.equal(client.requests[0], 'https://huggingface.co/owner/repo/resolve/main/tiny.Q4_K_M.gguf');
-    t.equal(binding.opened[0].path, expectedPath);
-    const second = await local({
-      model: {
-        repo: 'owner/repo',
-        file: 'tiny.Q4_K_M.gguf',
-        revision: 'main',
-      },
-      cacheDir,
-      client,
-      bindings: fakeBinding('cached again'),
-    });
-    await second.generate({
-      messages: [
-        {
-          role: 'user',
-          content: 'cached again?',
-        },
-      ],
-    });
-    t.equal(client.requests.length, 1, 'cached file avoids a second download');
+    t.equal(binding.seen[0]!.signal, controller.signal);
+    controller.abort(new Error('stop now'));
+    await t.rejects(
+      () =>
+        model.generate({ messages: [{ role: 'user', content: 'go' }], signal: controller.signal }),
+      /stop now/,
+    );
   });
   it('rejects unsupported local model options clearly', async (t) => {
     await t.rejects(
