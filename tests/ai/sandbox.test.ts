@@ -2,9 +2,14 @@ import { describe, it } from 'fino:test/test';
 import { topic } from 'fino:context/topic';
 import { DiskFileSystem } from 'fino:file';
 import { AISandbox, type SandboxAuditEvent } from 'fino:ai/sandbox';
-import { serveHttp } from 'fino:net/http/server';
-import { Process, processSandboxCapabilities } from 'fino:process';
+import { serveHttp, type HttpHandlerResult } from 'fino:net/http/server';
 import { sleep } from 'fino:retry';
+import { Process, processSandboxCapabilities } from 'fino:process';
+
+/** serveHttp on an ephemeral loopback port with a plain Response handler. */
+function serve(handler: (request: Request) => Response | Promise<Response>) {
+  return serveHttp({ port: 0 }, handler as never);
+}
 
 /** Whether a process whose command line contains `marker` is still running. */
 async function processRunning(marker: string): Promise<boolean> {
@@ -20,12 +25,52 @@ async function rejection(run: () => Promise<unknown>): Promise<unknown> {
   }
   throw new Error('expected rejection');
 }
+/** The global Response type differs nominally from the server's handler result. */
+const respond = (response: Response) => response as unknown as HttpHandlerResult;
 function strictProcessExecAvailable(): boolean {
   const capabilities = processSandboxCapabilities();
   const requiredFeature = capabilities.platform === 'linux' ? 'landlock' : 'macos-seatbelt';
   return capabilities.features.some(
     (feature) => feature.name === requiredFeature && feature.available,
   );
+}
+/** An HTTP server whose responses wait until the test releases them. */
+function hangingServer() {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let started!: (value: boolean) => void;
+  const startedPromise = new Promise<boolean>((resolve) => (started = resolve));
+  let hanging = false;
+  const server = serve(async (request) => {
+    // `/started` lets a child wait until its hanging request reached here.
+    if (new URL(request.url).pathname === '/started') return new Response(String(hanging));
+    hanging = true;
+    started(true);
+    await released;
+    return new Response('late');
+  });
+  return {
+    origin: `http://127.0.0.1:${server.port}`,
+    started: Promise.race([startedPromise, sleep(5_000).then(() => false)]),
+    async close() {
+      release();
+      await server.close();
+    },
+  };
+}
+function auditEvents() {
+  const list: SandboxAuditEvent[] = [];
+  const handle = topic<SandboxAuditEvent>('fino:ai/sandbox').subscribe((event) => list.push(event));
+  return { list, dispose: () => handle.dispose() };
+}
+/** Poll `probe` for up to two seconds. */
+async function waitFor<T>(probe: () => T | undefined): Promise<T | undefined> {
+  for (let i = 0; i < 40; i++) {
+    const value = probe();
+    if (value !== undefined) return value;
+    await sleep(50);
+  }
+  return undefined;
 }
 describe('AI sandbox', () => {
   it('denies ambient modules and network globals by default', async (t) => {
@@ -250,6 +295,7 @@ describe('AI sandbox', () => {
         network: {
           origins: [origin],
           methods: ['GET'],
+          allowPrivateNetworks: true,
         },
       },
     );
@@ -265,6 +311,383 @@ describe('AI sandbox', () => {
       await server.close();
     }
   });
+  it('mediates the global fetch through the network grant', async (t) => {
+    const server = serveHttp({ port: 0 }, async (request) => {
+      const body = new Uint8Array(await request.arrayBuffer());
+      return respond(
+        new Response(new Uint8Array([...body].reverse()), {
+          status: 201,
+          statusText: 'Made',
+          headers: {
+            'x-echo': `${request.method} ${request.headers.get('x-probe')}`,
+          },
+        }),
+      );
+    });
+    const origin = `http://127.0.0.1:${server.port}`;
+    const events: SandboxAuditEvent[] = [];
+    const handle = topic<SandboxAuditEvent>('fino:ai/sandbox').subscribe((event) =>
+      events.push(event),
+    );
+    const sandbox = new AISandbox(
+      `
+      export default async (origin: string) => {
+        const response = await fetch(origin + '/upload', {
+          method: 'POST',
+          headers: { 'x-probe': 'yes' },
+          body: new Uint8Array([1, 2, 3]),
+        });
+        let denied = '';
+        try {
+          await fetch('http://127.0.0.1:1/other');
+        } catch (error) {
+          denied = String(error);
+        }
+        return {
+          isResponse: response instanceof Response,
+          status: response.status,
+          statusText: response.statusText,
+          url: response.url,
+          echo: response.headers.get('x-echo'),
+          body: [...new Uint8Array(await response.arrayBuffer())],
+          denied,
+          webSocket: typeof globalThis.WebSocket,
+        };
+      };
+    `,
+      { network: { origins: [origin], methods: ['POST'], allowPrivateNetworks: true } },
+    );
+    try {
+      const result = (await sandbox.call(origin)) as Record<string, unknown>;
+      t.deepEqual(
+        { ...result, denied: undefined },
+        {
+          isResponse: true,
+          status: 201,
+          statusText: 'Made',
+          url: `${origin}/upload`,
+          echo: 'POST yes',
+          body: [3, 2, 1],
+          denied: undefined,
+          webSocket: 'undefined',
+        },
+      );
+      t.match(String(result.denied), /network request is not granted: GET/i);
+      t.ok(
+        events.some(
+          (event) =>
+            event.capability === 'network' && event.outcome === 'used' && event.target === origin,
+        ),
+      );
+      t.ok(events.some((event) => event.capability === 'network' && event.outcome === 'denied'));
+    } finally {
+      sandbox.terminate();
+      handle.dispose();
+      await server.close();
+    }
+  });
+  it('bounds mediated fetch responses and refuses redirects', async (t) => {
+    const server = serveHttp({ port: 0 }, (request) =>
+      new URL(request.url).pathname === '/redirect'
+        ? respond(new Response(null, { status: 302, headers: { location: '/large' } }))
+        : respond(new Response('x'.repeat(64))),
+    );
+    const origin = `http://127.0.0.1:${server.port}`;
+    const sandbox = new AISandbox(
+      `
+      const attempt = async (url: string) => {
+        try {
+          await fetch(url);
+          return 'ok';
+        } catch (error) {
+          return String(error);
+        }
+      };
+      export default async (origin: string) => ({
+        large: await attempt(origin + '/large'),
+        redirect: await attempt(origin + '/redirect'),
+      });
+    `,
+      {
+        network: { origins: [origin], allowPrivateNetworks: true },
+        resources: { maxNetworkBytes: 16 },
+      },
+    );
+    try {
+      const result = (await sandbox.call(origin)) as { large: string; redirect: string };
+      t.match(result.large, /byte limit/i);
+      t.ok(result.redirect !== 'ok', `redirect refused: ${result.redirect}`);
+    } finally {
+      sandbox.terminate();
+      await server.close();
+    }
+  });
+  it('cancels requests the child leaves running when call() settles', async (t) => {
+    const hung = hangingServer();
+    const events = auditEvents();
+    const sandbox = new AISandbox(
+      `
+      export default async (origin: string) => {
+        fetch(origin + '/hang').catch(() => {});
+        for (let i = 0; i < 100; i++) {
+          if ((await (await fetch(origin + '/started')).text()) === 'true') return 'done';
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return 'never started';
+      };
+    `,
+      { network: { origins: [hung.origin], allowPrivateNetworks: true } },
+    );
+    try {
+      t.equal(await sandbox.call(hung.origin), 'done');
+      t.ok(await hung.started, 'the parent request reached the server');
+      const failed = await waitFor(() =>
+        events.list.find((e) => e.capability === 'network' && e.outcome === 'error'),
+      );
+      t.match(String(failed?.reason), /call finished/);
+    } finally {
+      sandbox.terminate();
+      events.dispose();
+      await hung.close();
+    }
+  });
+
+  it('closes its pooled connections when call() settles', async (t) => {
+    const server = serve(() => new Response('ok'));
+    const origin = `http://127.0.0.1:${server.port}`;
+    const sandbox = new AISandbox(
+      `
+      export default async (origin: string) => (await fetch(origin)).text();
+    `,
+      { network: { origins: [origin], allowPrivateNetworks: true } },
+    );
+    try {
+      t.equal(await sandbox.call(origin), 'ok');
+      // A keep-alive connection left in the pool would hold close() open.
+      const closed = await Promise.race([
+        server.close().then(() => true),
+        sleep(2_000).then(() => false),
+      ]);
+      t.ok(closed, 'the server closed without waiting on a pooled connection');
+    } finally {
+      sandbox.terminate();
+    }
+  });
+
+  it('bounds each parent request with a deadline', async (t) => {
+    const hung = hangingServer();
+    const sandbox = new AISandbox(
+      `
+      export default async (origin: string) => {
+        try {
+          await fetch(origin + '/hang');
+          return 'ok';
+        } catch (error) {
+          return String(error);
+        }
+      };
+    `,
+      {
+        network: { origins: [hung.origin], allowPrivateNetworks: true, timeoutMs: 200 },
+        resources: { wallClockMs: 10_000 },
+      },
+    );
+    try {
+      t.match(String(await sandbox.call(hung.origin)), /exceeded 200ms/);
+    } finally {
+      sandbox.terminate();
+      await hung.close();
+    }
+  });
+
+  it('cancels the parent request when the child aborts its fetch', async (t) => {
+    const hung = hangingServer();
+    const events = auditEvents();
+    const sandbox = new AISandbox(
+      `
+      export default async (origin: string) => {
+        const controller = new AbortController();
+        const pending = fetch(origin + '/hang', { signal: controller.signal });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        controller.abort();
+        const outcome = await pending.then(() => 'ok', (error) => String(error));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return outcome;
+      };
+    `,
+      { network: { origins: [hung.origin], allowPrivateNetworks: true } },
+    );
+    try {
+      t.match(String(await sandbox.call(hung.origin)), /abort/i);
+      t.ok(
+        events.list.some(
+          (e) =>
+            e.capability === 'network' &&
+            e.outcome === 'error' &&
+            /aborted by the sandbox/.test(String(e.reason)),
+        ),
+        'the parent request was cancelled while the call was still running',
+      );
+    } finally {
+      sandbox.terminate();
+      events.dispose();
+      await hung.close();
+    }
+  });
+
+  it('caps request bodies before sending', async (t) => {
+    let received = 0;
+    const server = serve(() => {
+      received++;
+      return new Response('ok');
+    });
+    const origin = `http://127.0.0.1:${server.port}`;
+    const sandbox = new AISandbox(
+      `
+      import { fetchText } from 'fino:ai/sandbox/capabilities';
+      const attempt = (run: () => Promise<unknown>) => run().then(() => 'ok', (e) => String(e));
+      export default async (origin: string) => ({
+        fetch: await attempt(() => fetch(origin, { method: 'POST', body: 'x'.repeat(16) })),
+        fetchText: await attempt(() => fetchText(origin, { method: 'POST', body: 'é'.repeat(5) })),
+        small: await attempt(() => fetch(origin, { method: 'POST', body: 'x'.repeat(8) })),
+      });
+    `,
+      {
+        network: { origins: [origin], methods: ['POST'], allowPrivateNetworks: true },
+        resources: { maxRequestBytes: 8 },
+      },
+    );
+    try {
+      const result = (await sandbox.call(origin)) as Record<string, string>;
+      t.match(result.fetch!, /request body exceeds 8 bytes/);
+      t.match(result.fetchText!, /request body exceeds 8 bytes/, 'counts encoded bytes');
+      t.equal(result.small, 'ok');
+      t.equal(received, 1);
+    } finally {
+      sandbox.terminate();
+      await server.close();
+    }
+  });
+
+  it('refuses granted origins that resolve to non-public addresses by default', async (t) => {
+    let received = 0;
+    const server = serve(() => {
+      received++;
+      return new Response('ok');
+    });
+    const sandbox = new AISandbox(
+      `
+      const attempt = (url: string) => fetch(url).then(() => 'ok', (e) => String(e));
+      export default async (port: number) => ({
+        ip: await attempt(\`http://127.0.0.1:\${port}/\`),
+        name: await attempt(\`http://localhost:\${port}/\`),
+      });
+    `,
+      {
+        network: {
+          origins: [`http://127.0.0.1:${server.port}`, `http://localhost:${server.port}`],
+        },
+      },
+    );
+    try {
+      const result = (await sandbox.call(server.port)) as Record<string, string>;
+      t.match(result.ip!, /not public/);
+      t.match(result.name!, /not public/);
+      t.equal(received, 0);
+    } finally {
+      sandbox.terminate();
+      await server.close();
+    }
+  });
+
+  it('drops Host, framing, and hop-by-hop headers the child sets', async (t) => {
+    const seen: Record<string, string | null>[] = [];
+    const server = serve(async (request) => {
+      seen.push({
+        host: request.headers.get('host'),
+        contentLength: request.headers.get('content-length'),
+        proxy: request.headers.get('proxy-authorization'),
+        custom: request.headers.get('x-custom'),
+        body: await request.text(),
+      });
+      return new Response('ok');
+    });
+    const origin = `http://127.0.0.1:${server.port}`;
+    const sandbox = new AISandbox(
+      `
+      // The capability module is reachable directly, bypassing the child's
+      // own Headers filtering, so the parent must not trust these pairs.
+      import { fetchText, request } from 'fino:ai/sandbox/capabilities';
+      const headers: [string, string][] = [
+        ['host', 'internal.example'],
+        ['content-length', '0'],
+        ['transfer-encoding', 'chunked'],
+        ['proxy-authorization', 'Basic x'],
+        ['x-custom', 'kept'],
+      ];
+      export default async (origin: string) => {
+        await request({
+          id: '1',
+          url: origin,
+          method: 'POST',
+          headers,
+          body: new TextEncoder().encode('GET /admin HTTP/1.1\\r\\n\\r\\n'),
+        });
+        await fetchText(origin, { method: 'POST', body: 'x', headers });
+        return 'done';
+      };
+    `,
+      { network: { origins: [origin], methods: ['POST'], allowPrivateNetworks: true } },
+    );
+    try {
+      t.equal(await sandbox.call(origin), 'done');
+      t.equal(seen.length, 2, 'each request arrived once, not split into two');
+      // The parent's fetch frames the body itself; the child's framing
+      // values never reach the wire, so the whole body arrives as one request.
+      t.deepEqual(
+        seen.map((h) => h.body),
+        ['GET /admin HTTP/1.1\r\n\r\n', 'x'],
+      );
+      for (const headers of seen) {
+        t.equal(headers.host, `127.0.0.1:${server.port}`, 'Host names the granted origin');
+        t.notEqual(headers.contentLength, '0');
+        t.equal(headers.proxy, null);
+        t.equal(headers.custom, 'kept', 'ordinary headers pass through');
+      }
+    } finally {
+      sandbox.terminate();
+      await server.close();
+    }
+  });
+
+  it('reports transport failures to the child with generic codes only', async (t) => {
+    // A port freed by a closed listener refuses connections (port 1 is
+    // fetch-blocked, which never reaches connect).
+    const closed = serve(() => new Response(''));
+    const port = closed.port;
+    await closed.close();
+    const events = auditEvents();
+    const sandbox = new AISandbox(
+      `
+      export default (port) => fetch(\`http://127.0.0.1:\${port}/\`).then(() => 'ok', (e) => String(e));
+    `,
+      { network: { origins: [`http://127.0.0.1:${port}`], allowPrivateNetworks: true } },
+    );
+    try {
+      const message = String(await sandbox.call(port));
+      t.match(message, /Network request failed: connect$/);
+      t.equal(/ECONN|127\.0\.0\.1/.test(message), false, message);
+      const failed = events.list.find((e) => e.capability === 'network' && e.outcome === 'error');
+      t.ok(
+        failed && failed.reason !== 'Error: Network request failed: connect',
+        'audit keeps detail',
+      );
+    } finally {
+      sandbox.terminate();
+      events.dispose();
+    }
+  });
+
   it('fails closed for network and subprocess access without grants', async (t) => {
     const networkSandbox = new AISandbox(`
       import { fetchText } from 'fino:ai/sandbox/capabilities';

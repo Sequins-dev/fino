@@ -25,6 +25,7 @@ import {
   _resetFetchH3Pool,
   _setFetchH3HandshakeTimeoutForTest,
   _getFetchResponseMetadata,
+  _closeFetchPoolSlot,
   _resolveQuicAddress,
 } from 'internal:globals/fetch';
 import * as loop from 'internal:runtime/loop';
@@ -1074,6 +1075,61 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
         t.equal(h3Requests, 2, 'both concurrent requests reached H3');
         t.ok(_fetchH3PoolHas(origin), 'one H3 pool entry remains');
       } finally {
+        await _resetFetchH3Pool();
+        await _resetFetchAltSvc();
+        await _resetFetchH2Pool();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'never follows a cached Alt-Svc alternative for a request with its own resolver',
+    { skip: skipGlobalH3 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      let h3Requests = 0;
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+          idleTimeoutMs: 25,
+          headersTimeoutMs: 25,
+        },
+        async (incoming) => {
+          const accepted = await incoming.accept();
+          if (!('respond' in accepted)) return;
+          if (incoming.protocol === 'h3') h3Requests++;
+          await accepted.respond(
+            new Response(incoming.protocol === 'h3' ? 'h3' : 'tls', {
+              headers: { 'alt-svc': `h3=":${server.port}"; ma=60` },
+            }) as never,
+          );
+        },
+      );
+      await server.ready;
+      const origin = httpsOrigin(server.port);
+      const seen: string[] = [];
+      try {
+        await (await fetch(`${origin}/warm`, { tls: { rejectUnauthorized: false } } as any)).text();
+        t.ok(_fetchAltSvcHas(origin), 'Alt-Svc entry is cached');
+        const vetted = await fetch(`${origin}/vetted`, {
+          tls: { rejectUnauthorized: false },
+          poolSlot: 'alt-svc-lookup',
+          altSvc: true,
+          lookup: async (hostname: string) => {
+            seen.push(hostname);
+            return { address: '127.0.0.1', family: 4 };
+          },
+        } as any);
+        t.equal(await vetted.text(), 'tls', 'the resolver-checked TCP path served the request');
+        t.deepEqual(seen, ['127.0.0.1'], 'the resolver saw the destination');
+        t.equal(h3Requests, 0, 'no request took the h3 alternative');
+      } finally {
+        await _closeFetchPoolSlot(origin, 'alt-svc-lookup');
         await _resetFetchH3Pool();
         await _resetFetchAltSvc();
         await _resetFetchH2Pool();
