@@ -2,11 +2,16 @@
 
 Status: proposed. This document replaces llama.cpp in `fino:ai/model/local`
 with Fino's own tensor engine ([tensor-engine.md](tensor-engine.md)), and goes
-further: any Hugging Face model whose architecture the engine knows, published
+further: a Hugging Face model whose architecture the engine knows, published
 either as a transformers repository (`config.json` plus safetensors) or as a
 GGUF file, loads from the hub or from disk, is set up from its own metadata,
 and runs on the engine. A model the engine does not know fails with an error
 that names the missing piece. It never runs with the wrong computation.
+
+The first goal is a small [supported set](#supported-set) of the most common
+families and formats, correct and fast. Breadth then grows along a
+[prioritized roadmap](#expansion-roadmap). The design keeps each step of that
+roadmap cheap: usually a registry entry, sometimes one new block.
 
 The document says what replaces each piece of llama.cpp, how models are
 described and assembled, the decisions behind each part, the order in which
@@ -40,6 +45,41 @@ The llama.cpp binding stays the default for GGUF files until the
 After that, a final PR switches the default and removes the binding.
 Transformers repositories have no llama.cpp path, so they run on the engine
 from the first phase that supports them.
+
+## Supported set
+
+The first release supports these, from both formats unless noted:
+
+| Kind | Families (`model_type` / GGUF architecture) | What they need beyond llama |
+|---|---|---|
+| Decoder | llama (Llama 2 and 3, TinyLlama, SmolLM) | none |
+| Decoder | mistral, with no sliding window, or a window at least the context length | none |
+| Decoder | qwen2 | QKV biases, neox RoPE |
+| Decoder | qwen3 (dense) | QK-norm |
+| Decoder | gemma (the first generation) | GeGLU (`gelu_tanh`), `(1 + w)` RMSNorm, embedding scale, tied head |
+| Decoder | phi3 (4k context variants) | fused QKV and gate/up projections |
+| Encoder | bert, including bge-style models | learned positions, token types, post-norm LayerNorm, GELU, pooling |
+
+Only the RoPE scaling types `none`, `linear`, and `llama3` are supported.
+The `llama3` type is what Llama 3.1 and 3.2 use.
+
+Formats:
+
+- **Safetensors**: `f32`, `f16`, `bf16`.
+- **GGUF**: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, and the K-quant files
+  `Q4_K_M`, `Q5_K_M`, and `Q6_K`. Those files are made of `Q4_K`, `Q5_K`,
+  and `Q6_K` tensors. For tensors whose row length is not a multiple of 256,
+  llama.cpp falls back to `Q5_0`, `Q5_1`, or `Q8_0`, so those are supported
+  too.
+
+Everything else is refused by name ([below](#unsupported-means-refused-precisely)).
+That includes:
+
+- a model in a listed family that uses an unsupported feature, such as a
+  Mistral sliding window shorter than the context, Phi-3's `longrope`, or
+  Qwen's YaRN;
+- an unlisted family;
+- an unlisted quantization type.
 
 ## What replaces what
 
@@ -200,16 +240,19 @@ The registry has one declarative entry per architecture. An entry says:
 
 A family that differs from an existing one only in configuration, such as
 Mistral relative to Llama, adds an entry and no code. Code is needed only for a
-genuinely new block, which then becomes available to every entry. The target
-families are:
+genuinely new block, which then becomes available to every entry. The
+[supported set](#supported-set) lists the entries of the first release, and
+the [expansion roadmap](#expansion-roadmap) the order of the rest.
 
-- llama;
-- mistral and mixtral;
-- qwen2, qwen2_moe, qwen3, and qwen3_moe;
-- gemma, gemma2, and gemma3 (text);
-- phi3;
-- encoders for embeddings: bert, roberta, nomic_bert, and the bge and gte
-  styles built on them.
+Two rules keep expansion cheap and safe:
+
+- An entry declares every configuration key it consumes or ignores.
+  Supporting a new key, or a new value of one, is therefore a reviewed change
+  with a fixture. A model whose configuration has a key no entry declares fails
+  until that change is made.
+- A new block lands with its reference composite and conformance case before
+  any entry uses it, so the first family that needs it and every later one get
+  the same checked implementation.
 
 ### Weight names are mapped to canonical names
 
@@ -305,14 +348,15 @@ kernels read bytes and assemble words.
 
 Types, in order of priority:
 
-1. F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K. These cover the common `Q4_K_M` and
-   `Q8_0` files.
-2. Q4_1, Q5_0, Q5_1, Q5_K, and Q8_K. Q8_K never appears in model files: ggml's
-   CPU backend uses it only for activations, and it is needed here for the same
-   purpose (see below).
+1. **The supported set's types.** F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K,
+   and the fallback types Q5_0 and Q5_1. Add Q8_K, which never appears in model
+   files: ggml's CPU backend uses it only for activations, and it is needed
+   here for the same purpose (see below).
+2. **Next.** Q4_1, then Q3_K and Q2_K for the smallest files, then the IQ types
+   in order of how often published files use them.
 
-Q2_K, Q3_K, and the IQ types are read by the reader but refused at load with a
-specific error until there is demand.
+Types outside the first group are read by the reader but refused at load,
+with a specific error, until they land.
 
 ### Full-precision weights stay in their dtype
 
@@ -480,15 +524,26 @@ backend provides one:
   - It accepts quantized expert tensors through the same `{ type, k }`
     attributes as `quantMatmul`.
 
+The supported set uses the core of these operations:
+
+- GQA `attention` with `causal` and `scale`;
+- `rope` in both modes, with `linear` and `llama3` scaling.
+
+The other attributes (`window`, `alibi`, `softcap`, partial rotary,
+`dynamic` and `yarn` scaling) and `moeMatmul` land with their
+[roadmap](#expansion-roadmap) items. Until then, a model that needs one is
+refused at load.
+
 `rmsNorm`, `layerNorm`, SwiGLU and GeGLU (which elementwise fusion already
 handles), the residual adds, and `matmul` already exist.
 
 ### Encoders and embeddings
 
-Encoder families reuse the same blocks with bidirectional attention. They use
-learned absolute positions and token-type embeddings (BERT, RoBERTa), or RoPE
-and SwiGLU (nomic-bert), with post-norm residuals and GELU. They have no KV
-cache.
+Encoder families reuse the same blocks with bidirectional attention. They
+have no KV cache. The supported set starts with BERT and the bge-style models
+built on it: learned absolute positions, token-type embeddings, post-norm
+LayerNorm residuals, and GELU. RoBERTa, nomic-bert (RoPE and SwiGLU in an
+encoder), and others follow on the [roadmap](#expansion-roadmap).
 
 Pooling comes from sentence-transformers' `modules.json` and
 `1_Pooling/config.json` when present (CLS, mean, or last token), followed by L2
@@ -607,8 +662,10 @@ and would need measurements first.
 ## Phases
 
 Each phase is one or more PRs with its own tests. A phase builds only on
-phases that have already merged. Phases P3b to P3e can land in any order after
-P3a.
+phases that have already merged. Phases P3b to P3d can land in any order after
+P3a. P3 to P5 cover only the [supported set](#supported-set). Everything else
+follows the [expansion roadmap](#expansion-roadmap), after the supported set
+meets its criteria.
 
 - **P0**: this document.
 - **P1**: model formats and sources.
@@ -649,18 +706,15 @@ P3a.
     - The transformers front end, with weight-name maps for both formats.
     - `UnsupportedModelError` and its refusal fixtures.
     - llama, mistral, and qwen2 from safetensors.
-  - **P3c**: attention and normalization variants, with the families that need
-    them:
+  - **P3c**: the rest of the supported decoders:
     - QK-norm, for qwen3;
-    - gemma, gemma2, and gemma3 text: GeGLU, `(1 + w)` norms, embedding
-      scale, sandwich norms, soft-capping, sliding-window layers, and
-      per-layer RoPE bases;
-    - phi3: fused projections, partial rotary, and longrope refused until
-      implemented;
-    - the RoPE scaling variants and ALiBi.
-  - **P3d**: `moeMatmul` and routing, with mixtral, qwen2_moe, and qwen3_moe.
-  - **P3e**: encoders, pooling, and the `Embedder` (bert, roberta, nomic_bert),
-    with batching and masks.
+    - GeGLU, `(1 + w)` norms, and the embedding scale, for gemma;
+    - fused projections, for phi3;
+    - the `linear` and `llama3` RoPE scaling types.
+
+    Each variant outside the supported set is refused by name.
+  - **P3d**: the bert encoder, pooling, and the `Embedder`, with batching and
+    masks.
 - **P4**: parity and performance.
   - Against llama.cpp on real GGUF models, gated by
     `FINO_LOCAL_PARITY_MODEL`.
@@ -676,22 +730,52 @@ P3a.
   - A local `Embedder` constructor.
   - The GGUF default changes only once the criteria are met. A final PR then
     removes the binding and `LocalLlamaBindings`.
-- **P6**: load-time quantization of full-precision weights (Q8_0 and Q4_K),
-  opt-in per load, with memory and parity measured against the
-  full-precision run.
-- **P7**: multimodal models.
-  - Vision towers and projectors: llava-style, qwen2-vl, and gemma3 vision.
-  - Audio encoders.
-  - Image and audio inputs on the message types.
-  - Until then, these models are refused with the tower named.
+
+## Expansion roadmap
+
+These come after the supported set meets its criteria, roughly in this order.
+The order follows how often each appears in published models, and how much
+of it is configuration rather than a new block. Each item is one or more PRs
+carrying its own fixtures, transformers or llama.cpp parity, and the removal
+of the matching refusal.
+
+1. **RoPE scaling and long context.** YaRN (Qwen2.5 long context, many
+   fine-tunes), dynamic NTK, and Phi-3's `longrope`. These are host-side
+   frequency tables, with no new kernel.
+2. **Sliding-window attention.** The `window` attribute and per-layer window
+   patterns. This covers Mistral with a short window and is a prerequisite of
+   Gemma 2 and 3. A ring-buffer KV cache for window layers follows as a memory
+   optimization.
+3. **Gemma 2 and Gemma 3 text.** Attention and final logit soft-capping,
+   sandwich norms, alternating local and global layers, and per-layer RoPE
+   bases.
+4. **Mixture of experts.** `moeMatmul` and routing, for mixtral, qwen2_moe,
+   and qwen3_moe.
+5. **More encoders.** roberta, nomic_bert (RoPE and SwiGLU in an encoder),
+   and gte-style models. A Unigram tokenizer unlocks XLM-RoBERTa-based
+   multilingual embedders.
+6. **More quantization types.** Q4_1, Q3_K, Q2_K, and the IQ types.
+7. **Load-time quantization** of full-precision weights to Q8_0 or Q4_K,
+   opt-in per load, with memory and parity measured against the
+   full-precision run.
+8. **Further families.** Phi-2 and StableLM style (partial rotary, parallel
+   residual), Falcon, OLMo, and others, in order of demand. ALiBi lands with
+   the first family that needs it.
+9. **Multimodal.**
+   - Vision towers and projectors: llava-style, qwen2-vl, and gemma3 vision.
+   - Audio encoders.
+   - Image and audio inputs on the message types.
+
+Until an item lands, a model that needs it is refused with the missing piece
+named.
 
 ## Acceptance criteria
 
 The reference machine is an Apple M5 Max running Homebrew's llama.cpp, in the
 same process session, with best-of-N figures measured as described in
 [Measuring correctly](tensor-engine.md#measuring-correctly). The GGUF models
-are TinyLlama-1.1B-Chat and Qwen2.5-0.5B-Instruct in `Q8_0` and `Q4_K_M`, plus
-one `F16` file.
+are TinyLlama-1.1B-Chat and Qwen2.5-0.5B-Instruct in `Q8_0`, `Q4_K_M`,
+`Q5_K_M`, and `Q6_K`, plus one `F16` file.
 
 **Correctness, GGUF** (all must hold):
 
