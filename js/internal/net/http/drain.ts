@@ -93,6 +93,7 @@ interface TrackedConnection {
  */
 export class RequestScope {
   readonly #controller = new AbortController();
+  readonly #body = new AbortController();
   readonly #group: DrainGroup | null;
   readonly protocol: string;
   readonly detail: string;
@@ -110,6 +111,14 @@ export class RequestScope {
     return this.#controller.signal;
   }
 
+  /**
+   * Aborted when the response body must stop: by `abort()`, but not by
+   * `notify()`. Pass it to `abortableBody()`.
+   */
+  get bodySignal(): AbortSignal {
+    return this.#body.signal;
+  }
+
   /** Whether the exchange is still running. */
   get active(): boolean {
     return !this.#ended;
@@ -120,6 +129,18 @@ export class RequestScope {
    * wrapped with `abortableBody()`. No-op once the scope has ended.
    */
   abort(reason: unknown): void {
+    if (this.#ended) return;
+    if (!this.#controller.signal.aborted) this.#controller.abort(reason);
+    if (!this.#body.signal.aborted) this.#body.abort(reason);
+  }
+
+  /**
+   * Tell the handler the client has probably gone (abort `signal`) while
+   * letting the response keep flowing. For an HTTP/1.1 EOF, which a
+   * half-closing client also sends: if the client really left, the next write
+   * fails and the driver then calls `abort()`. No-op once the scope has ended.
+   */
+  notify(reason: unknown): void {
     if (this.#ended || this.#controller.signal.aborted) return;
     this.#controller.abort(reason);
   }

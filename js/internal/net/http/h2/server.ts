@@ -988,7 +988,7 @@ function _makeCtx(
         await drainWrite();
         if (hasStreamingBody) {
           // A reset stream cancels the body's source instead of waiting on it.
-          for await (const chunk of abortableBody(responseBody as any, scope.signal)) {
+          for await (const chunk of abortableBody(responseBody as any, scope.bodySignal)) {
             if (stream.cancelled) return;
             if (chunk.byteLength === 0) continue;
             session.setStreamData(streamId, chunk);

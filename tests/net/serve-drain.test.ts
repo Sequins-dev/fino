@@ -81,6 +81,21 @@ function stalledBody(onCancel: (reason: unknown) => void): ReadableStream<Uint8A
   });
 }
 
+/**
+ * A response body that sends one chunk, then waits until `signal` aborts and
+ * fails with its reason: a producer that honours `request.signal`.
+ */
+function signalledBody(signal: AbortSignal): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(enc.encode('first'));
+    },
+    pull(controller) {
+      return aborted(signal).then((reason) => controller.error(reason));
+    },
+  });
+}
+
 /** Observe `signal` aborting, resolving with its reason. */
 function aborted(signal: AbortSignal): Promise<unknown> {
   return new Promise((resolve) => {
@@ -695,12 +710,13 @@ describe('serve() graceful close', () => {
 });
 
 describe('serve() client abort mid-stream', () => {
-  it('HTTP/1.1: a closed connection aborts the signal of a stalled stream', async (t) => {
+  // An HTTP/1.1 EOF may be a half-close, so it aborts request.signal but does
+  // not cancel the response; a producer honouring the signal stops itself.
+  it('HTTP/1.1: a closed connection aborts the signal of a waiting stream', async (t) => {
     const signalAborted = deferred<unknown>();
-    const cancelled = deferred<unknown>();
     const server = serveHttp({ port: 0, closeTimeoutMs: 5_000 }, async (req) => {
       void aborted(req.signal).then(signalAborted.resolve);
-      return new Response(stalledBody(cancelled.resolve) as never);
+      return new Response(signalledBody(req.signal) as never);
     });
     try {
       const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
@@ -711,19 +727,58 @@ describe('serve() client abort mid-stream', () => {
       sock.close();
       const reason = await within(signalAborted.promise, 2_000, 'handler signal abort');
       t.equal((reason as Error).name, 'AbortError');
-      await within(cancelled.promise, 2_000, 'response stream cancel');
     } finally {
       const report = await within(server.close(), 2_000, 'close()');
       t.equal(report.timedOut, false, 'nothing was left for close() to force');
     }
   });
 
+  it('HTTP/1.1: a half-closed client still receives the whole streamed response', async (t) => {
+    const release = deferred();
+    const server = serveHttp({ port: 0 }, async () => {
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(enc.encode('first-'));
+            await release.promise;
+            controller.enqueue(enc.encode('last'));
+            controller.close();
+          },
+        }) as never,
+        { trailers: new Headers({ 'x-done': 'yes' }) },
+      );
+    });
+    const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
+    const [reader, writer] = sock.split();
+    try {
+      await writer.write(enc.encode('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'));
+      await writer.flush();
+      await writer.close();
+      await delay(50);
+      release.resolve();
+      let text = '';
+      for (;;) {
+        const chunk = await within(reader.read(), 2_000, 'response read');
+        if (chunk.done) break;
+        text += new TextDecoder().decode(chunk.value);
+      }
+      t.ok(text.includes('first-'), 'first chunk arrived');
+      t.ok(text.includes('last'), 'the body continued after the half-close');
+      t.ok(
+        text.includes('0\r\nx-done: yes\r\n\r\n'),
+        'the chunked terminator and trailers arrived',
+      );
+    } finally {
+      sock.close();
+      await within(server.close(), 2_000, 'close()');
+    }
+  });
+
   it('HTTP/1.1: an aborted fetch aborts the handler signal', async (t) => {
     const signalAborted = deferred<unknown>();
-    const cancelled = deferred<unknown>();
     const server = serveHttp({ port: 0 }, async (req) => {
       void aborted(req.signal).then(signalAborted.resolve);
-      return new Response(stalledBody(cancelled.resolve) as never);
+      return new Response(signalledBody(req.signal) as never);
     });
     const client = new HttpClient({ protocols: ['http/1.1'] });
     try {
@@ -736,7 +791,6 @@ describe('serve() client abort mid-stream', () => {
       controller.abort(new Error('client gave up'));
       await reader.next().catch(() => {});
       await within(signalAborted.promise, 2_000, 'handler signal abort');
-      await within(cancelled.promise, 2_000, 'response stream cancel');
       t.ok(true);
     } finally {
       await client.close();

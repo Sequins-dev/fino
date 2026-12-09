@@ -502,6 +502,13 @@ export class H1ServerDriver implements ServerDriver {
       scopes.get(seq)?.end();
       scopes.delete(seq);
     }
+    // EOF on the read side: a client that left, or one that half-closed after
+    // sending its request and still reads the response. TCP cannot tell them
+    // apart, so tell handlers (request.signal) but keep writing; a departed
+    // client then fails the next write, which aborts the scopes fully.
+    function notifyScopes(reason: unknown): void {
+      for (const scope of scopes.values()) scope.notify(reason);
+    }
     function abortScopes(reason: unknown): void {
       for (const scope of scopes.values()) {
         scope.abort(reason);
@@ -605,9 +612,7 @@ export class H1ServerDriver implements ServerDriver {
             parsed = await parseNextWithTimeout(bufferedOnly);
           } catch (e) {
             parserDone = true;
-            // EOF or a reset while responses are still owed means the client
-            // has gone: abandon its requests rather than finish them unseen.
-            abortScopes(clientGone('http/1.1', 'connection closed'));
+            notifyScopes(clientGone('http/1.1', 'connection closed'));
             break;
           }
           if (parsed.kind === 'idle-timeout') {
@@ -780,7 +785,7 @@ export class H1ServerDriver implements ServerDriver {
                 keepAlive,
                 req.version,
                 req.method === 'HEAD',
-                scopes.get(seq)?.signal,
+                scopes.get(seq)?.bodySignal,
               );
               if (_topicRequestEnd.hasSubscribers) {
                 _topicRequestEnd.publish(
@@ -885,7 +890,7 @@ export class H1ServerDriver implements ServerDriver {
       try {
         await parser.parseNext();
       } catch {
-        if (!connectionFailed) abortScopes(clientGone('http/1.1', 'connection closed'));
+        if (!connectionFailed) notifyScopes(clientGone('http/1.1', 'connection closed'));
       }
     }
     async function flushResponses() {

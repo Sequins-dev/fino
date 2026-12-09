@@ -839,7 +839,7 @@ export class H3ServerDriver {
         // abandoned, instead of being pulled after the client has gone.
         respBody =
           bytes ??
-          (response.body !== null ? abortableBody(response.body, scope.signal) : undefined);
+          (response.body !== null ? abortableBody(response.body, scope.bodySignal) : undefined);
       }
       session.submitResponse(st.streamId, respHeaders, respBody, respTrailers);
       session.drainWrites();
@@ -865,10 +865,14 @@ export class H3ServerDriver {
         const sid = BigInt(stream.id);
         if (stream.direction === 'bidirectional') {
           requestStreams.set(sid, stream);
-          // STOP_SENDING: the client no longer wants this response.
+          // The client abandoning the exchange shows up at the QUIC layer, not
+          // through nghttp3: STOP_SENDING (it no longer wants the response)
+          // or RESET_STREAM (it stopped sending the request). abandon() is a
+          // no-op once the exchange has completed.
           stream.addEventListener('stopsending', () => abandon(sid, 'STOP_SENDING'), {
             once: true,
           });
+          stream.addEventListener('reset', () => abandon(sid, 'RESET_STREAM'), { once: true });
         }
         void (async () => {
           let first: Uint8Array | null = null;
@@ -912,6 +916,8 @@ export class H3ServerDriver {
               session.receiveStreamData(sid, result.value);
             }
           } catch {
+            // The request side failed (a reset or a connection error).
+            abandon(sid, 'request stream reset');
             const st = streams.get(sid);
             if (st && !st.cancelled) {
               st.cancelled = true;
