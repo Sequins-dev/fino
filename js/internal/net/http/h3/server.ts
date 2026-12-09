@@ -866,13 +866,24 @@ export class H3ServerDriver {
         if (stream.direction === 'bidirectional') {
           requestStreams.set(sid, stream);
           // The client abandoning the exchange shows up at the QUIC layer, not
-          // through nghttp3: STOP_SENDING (it no longer wants the response)
-          // or RESET_STREAM (it stopped sending the request). abandon() is a
-          // no-op once the exchange has completed.
-          stream.addEventListener('stopsending', () => abandon(sid, 'STOP_SENDING'), {
-            once: true,
-          });
+          // through nghttp3. A RESET_STREAM before the request finished is a
+          // 'reset'; a STOP_SENDING (it no longer wants the response), or a
+          // reset after the request's FIN, only surfaces as the stream closing
+          // with an application error code, since ngtcp2 reports no callback
+          // for either. ('stopsending' events are this side's own read
+          // shutdown, so they are deliberately not treated as the client
+          // leaving.) abandon() is a no-op once the exchange has completed.
           stream.addEventListener('reset', () => abandon(sid, 'RESET_STREAM'), { once: true });
+          stream.addEventListener(
+            'close',
+            () => {
+              const code = stream.closeErrorCode;
+              if (code !== null && code !== 0x100) {
+                abandon(sid, `stream closed with 0x${code.toString(16)}`);
+              }
+            },
+            { once: true },
+          );
         }
         void (async () => {
           let first: Uint8Array | null = null;

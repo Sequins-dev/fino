@@ -460,6 +460,12 @@ export class Nghttp3Session {
     }
   >();
   #closed = false;
+  /**
+   * Set when `close()` ran while a native read/write pass held `#locked`:
+   * nghttp3 may still be executing (and calling back through the trampolines),
+   * so the free waits until that pass unlocks.
+   */
+  #freePending = false;
   #ready = false;
   #shutdownStarted = false;
   #shutdownNoticeSent = false;
@@ -1331,7 +1337,7 @@ export class Nghttp3Session {
       this.#drainWritesInnerSync();
       this.#closeFullyEndedStream(streamId);
     } finally {
-      this.#locked = false;
+      this.#unlock();
     }
   }
   // -------------------------------------------------------------------------
@@ -1364,7 +1370,7 @@ export class Nghttp3Session {
     try {
       this.#drainWritesInnerSync();
     } finally {
-      this.#locked = false;
+      this.#unlock();
     }
   }
   #copyVecBytesInto(dest: Uint8Array, baseAddr: bigint, vecLen: number): void {
@@ -1505,6 +1511,7 @@ export class Nghttp3Session {
     this.#closeStream(streamId, NGHTTP3_H3_NO_ERROR);
   }
   #closeStream(streamId: bigint, errorCode: bigint): void {
+    if (this.#closed) return;
     sym!.nghttp3_conn_close_stream(this.#conn, streamId, errorCode);
     this.#scheduleDrainedCheck();
   }
@@ -1665,12 +1672,25 @@ export class Nghttp3Session {
    * session.close();
    * ```
    */
-  close(): void {
-    if (this.#closed) return;
-    this.#closed = true;
+  /** End a native pass and run a free deferred by `close()` during it. */
+  #unlock(): void {
+    this.#locked = false;
+    if (this.#freePending) {
+      this.#freePending = false;
+      this.#free();
+    }
+  }
+  /** Release the native connection and its callbacks; runs exactly once. */
+  #free(): void {
     sym!.nghttp3_conn_del(this.#conn);
     for (const cb of this.#callbacks) cb.close();
     this.#callbacks.length = 0;
+  }
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#locked) this.#freePending = true;
+    else this.#free();
     for (const streamId of this.#bodySlots.keys()) this.#dropBodySlot(streamId);
     this.#pendingTrailers.clear();
     this.#yieldedBytes.clear();

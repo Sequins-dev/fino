@@ -714,6 +714,37 @@ describe('dial over loopback', () => {
     }
   });
 
+  it('a split Socket reader closed after its socket leaves the reused descriptor alone', async (t) => {
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const cleanup: Array<{ close(): void }> = [listener];
+    try {
+      const socket = await Socket.connect(listener.address);
+      cleanup.push((await listener.accept())!);
+      const [reader] = socket.split();
+      const fd = socket.fd;
+      // Forced close of the owning socket while its reader half is still open.
+      socket.close();
+      const reused = await Socket.connect(listener.address);
+      cleanup.push(reused);
+      const peer = await listener.accept();
+      cleanup.push(peer!);
+      if (reused.fd !== fd) {
+        t.ok(true, 'the descriptor number was not reused; nothing to observe');
+        await reader.close();
+        return;
+      }
+      const live = loop.readable(reused.fd);
+      await reader.close();
+      const [, writer] = peer!.split();
+      await writer.write(new TextEncoder().encode('x'));
+      await writer.flush();
+      await within(live, 3_000, 'the reused descriptor readiness wait');
+      t.ok(true, "closing the stale reader kept the new socket's watch");
+    } finally {
+      for (const resource of cleanup.reverse()) resource.close();
+    }
+  });
+
   it('TlsSocket.upgrade settles on abort during a stalled handshake', async (t) => {
     const readsBefore = loop._activeHandleCounts().reads;
     const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });

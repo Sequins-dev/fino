@@ -17,6 +17,7 @@ import { HttpClient } from 'fino:net/http/client';
 import { Response } from '../../js/net/http/index.ts';
 import { WebSocketConnection } from 'fino:net/http/websocket';
 import { Socket } from 'fino:net/socket';
+import { TlsSocket } from 'fino:net/tls';
 import * as loop from 'internal:runtime/loop';
 import { quicAvailable } from 'fino:net/quic';
 import { h2Available } from '../../js/net/http/h2.ts';
@@ -671,18 +672,20 @@ describe('serve() graceful close', () => {
     },
   );
 
-  it('TLS: a stalled handshake is abandoned at the deadline without leaking', async (t) => {
-    const server = serveHttp({ port: 0, tls, closeTimeoutMs: 100 }, async () => new Response('ok'));
+  it('TLS: a stalled handshake is abandoned at once without leaking', async (t) => {
+    const server = serveHttp(
+      { port: 0, tls, closeTimeoutMs: 5_000 },
+      async () => new Response('ok'),
+    );
     const baseline = loop._activeHandleCounts();
     // Connect but never send a ClientHello: the server waits in SSL_accept.
     const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
     try {
       await delay(50);
+      const started = performance.now();
       const report = await within(server.close(), 3_000, 'close()');
-      t.equal(report.timedOut, true);
-      t.equal(report.forced[0]?.kind, 'connection');
-      t.equal(report.forced[0]?.protocol, 'tls');
-      t.equal(report.abandoned, false, 'the handshake stopped once aborted');
+      t.ok(performance.now() - started < 1_000, 'did not wait for closeTimeoutMs');
+      t.deepEqual(report, { timedOut: false, forced: [], abandoned: false });
       t.equal(await readsEof(sock.split()[0]), true, 'the stalled connection was closed');
       await delay(250);
       const after = loop._activeHandleCounts();
@@ -694,6 +697,40 @@ describe('serve() graceful close', () => {
     } finally {
       sock.close();
     }
+  });
+
+  it('TLS: a ClientHello sent after close() began never reaches freed callbacks', async (t) => {
+    // The SSL_CTX's ALPN callback is native code OpenSSL calls from inside
+    // SSL_accept; freeing it while a handshake can still run crashes the
+    // process (SIGSEGV) on the next ClientHello.
+    const server = serveHttp(
+      { port: 0, tls, closeTimeoutMs: 2_000 },
+      async () => new Response('ok'),
+    );
+    const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
+    await delay(50);
+    const closing = server.close();
+    await delay(20);
+    const outcome = await within(
+      TlsSocket.upgrade(sock, {
+        rejectUnauthorized: false,
+        alpn: ['h2', 'http/1.1'],
+        servername: 'localhost',
+      }).then(
+        (conn) => {
+          conn.close();
+          return 'handshake completed';
+        },
+        (error: Error) => {
+          sock.close();
+          return `handshake refused: ${error.message}`;
+        },
+      ),
+      3_000,
+      'client handshake',
+    );
+    const report = await within(closing, 3_000, 'close()');
+    t.equal(report.timedOut, false, outcome);
   });
 
   it('rejects an invalid closeTimeoutMs before binding or loading TLS', (t) => {
@@ -903,7 +940,14 @@ describe('serve() forced close native lifetime stress', () => {
         return answered;
       });
       const h2 = new HttpClient({ protocols: ['h2'], tls: { rejectUnauthorized: false } });
-      const h1 = new HttpClient({ protocols: ['http/1.1'], tls: { rejectUnauthorized: false } });
+      // Bodies are never read, and an h1 session slot frees only at body end;
+      // one slot per request keeps a response that beat the forced close from
+      // queueing the rest behind it.
+      const h1 = new HttpClient({
+        protocols: ['http/1.1'],
+        connections: 10,
+        tls: { rejectUnauthorized: false },
+      });
       const base = `https://127.0.0.1:${server.port}`;
       try {
         await (await h2.request(`${base}/fast`)).text();

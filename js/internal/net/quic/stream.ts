@@ -580,6 +580,21 @@ export class QuicStream extends EventTarget {
     });
     return this.#writable;
   }
+  #closeErrorCode: number | null = null;
+  /**
+   * Application error code the stream closed with, once it has closed through
+   * RESET_STREAM or STOP_SENDING (in either direction); `null` while open or
+   * after a clean close where both sides finished with FIN.
+   *
+   * ```ts no_run
+   * stream.addEventListener('close', () => {
+   *   if (stream.closeErrorCode !== null) console.log('aborted', stream.closeErrorCode);
+   * });
+   * ```
+   */
+  get closeErrorCode(): number | null {
+    return this.#closeErrorCode;
+  }
   /** Frozen snapshot of this stream's byte and offset counters. */
   get stats(): QuicStreamStats {
     return Object.freeze({ ...this.#stats });
@@ -858,7 +873,11 @@ export class QuicStream extends EventTarget {
     this.#stats.bytesAcked += datalen;
     this.#stats.maxOffsetAcked = Math.max(this.#stats.maxOffsetAcked, offset + datalen);
   }
-  [quicStreamInternals.closeFromConnection](error?: Error): void {
+  [quicStreamInternals.closeFromConnection](
+    error?: Error,
+    appErrorCode: number | null = null,
+  ): void {
+    this.#closeErrorCode ??= appErrorCode;
     if (
       error !== undefined &&
       (this.#incomingFinOffset === null || this.#incomingOffset < this.#incomingFinOffset)

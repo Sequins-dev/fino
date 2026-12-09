@@ -92,6 +92,7 @@ import type { Request, Response } from './index.ts';
 import { Response as HttpResponse } from './index.ts';
 import type { Address, ListenOptions } from '../socket.ts';
 import { runtimeLogger } from '../../internal/runtime-log.ts';
+import { AbortController } from '../../globals/abort.ts';
 import { DrainGroup, raceAbort } from '../../internal/net/http/drain.ts';
 import type { DrainConnection } from '../../internal/net/http/drain.ts';
 
@@ -916,12 +917,27 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
         const connSignal = tracked.signal;
         let connPromise: Promise<void>;
         if (sslCtx !== null) {
+          // A connection still handshaking when close() starts has sent no
+          // request yet, so it is idle: abandon the handshake at once rather
+          // than accept new work during the grace period.
+          const handshake = new AbortController();
+          const abortHandshake = () => {
+            handshake.abort(connSignal.reason ?? new Error('server closing'));
+          };
+          if (connSignal.aborted) abortHandshake();
+          else connSignal.addEventListener('abort', abortHandshake, { once: true });
+          const stopHandshakeOnClosing = drain.onClosing(abortHandshake);
+          const handshakeDone = () => {
+            stopHandshakeOnClosing();
+            connSignal.removeEventListener('abort', abortHandshake);
+          };
           connPromise = TlsSocket.accept(
             tcpConn.fd,
             sslCtx,
-            connSignal as unknown as AbortSignal,
+            handshake.signal as unknown as AbortSignal,
           ).then(
             async function handleTlsConn(tlsConn) {
+              handshakeDone();
               forceClose = () => tlsConn.close();
               const proto = tlsConn.negotiatedProtocol;
               const tls = tlsConn.getPeerInfo();
@@ -964,6 +980,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
               }
             },
             function tlsHandshakeError(_err: unknown) {
+              handshakeDone();
               tcpConn.close();
             },
           );
@@ -1034,27 +1051,38 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
       await this.close();
     },
   };
-  async function closeServer(): Promise<ServeCloseReport> {
-    {
-      closing = true;
-      if (closeSignalResolve) closeSignalResolve();
-      tcpServer.close();
-      for (const callback of tlsCallbacks) {
-        try {
-          (callback as { close?: () => void }).close?.();
-        } catch {}
-      }
-      tlsCallbacks = [];
-      if (sslCtx !== null) {
-        sslCtxFree(sslCtx);
-        sslCtx = null;
-      }
+  /**
+   * Release the SSL_CTX and its native callbacks (ALPN, client-cert verify).
+   * OpenSSL calls them from inside SSL_accept, so this must run only once no
+   * handshake can still be in progress: after the drain, when every
+   * connection has settled or been force-closed (which frees its SSL).
+   */
+  function releaseTls(): void {
+    for (const callback of tlsCallbacks) {
+      try {
+        (callback as { close?: () => void }).close?.();
+      } catch {}
     }
+    tlsCallbacks = [];
+    if (sslCtx !== null) {
+      sslCtxFree(sslCtx);
+      sslCtx = null;
+    }
+  }
+  async function closeServer(): Promise<ServeCloseReport> {
+    closing = true;
+    if (closeSignalResolve) closeSignalResolve();
+    tcpServer.close();
     await h3Ready.catch(() => {});
     const h3Closed = (h3Server as H3Server | null)?.close() ?? Promise.resolve();
-    const report = await drain.drain(Promise.all([finished, h3Closed]), {
-      timeoutMs: closeTimeoutMs,
-    });
+    let report: ServeCloseReport;
+    try {
+      report = await drain.drain(Promise.all([finished, h3Closed]), {
+        timeoutMs: closeTimeoutMs,
+      });
+    } finally {
+      releaseTls();
+    }
     if (report.timedOut) {
       serveLog.warn('[serve] close() forced in-flight work after closeTimeoutMs', {
         closeTimeoutMs,

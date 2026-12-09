@@ -1890,15 +1890,19 @@ export class FdReader extends BufferedBytesReader {
    *
    * @param fd POSIX file descriptor to read from.
    * @param onClose Cleanup callback invoked by `close()`.
+   * @param ownsFd Reports whether `fd` still belongs to this reader's owner.
+   *   Once the owner closes the descriptor its number can be reused by another
+   *   socket, so readiness watches are only withdrawn while this is true.
    * @internal
    */
-  constructor(fd: number, onClose: () => void | Promise<void>) {
+  constructor(fd: number, onClose: () => void | Promise<void>, ownsFd: () => boolean = () => true) {
     super(async () => {
-      loop.removeRead(fd);
+      if (ownsFd()) loop.removeRead(fd);
       this.#cancelPendingRead?.();
       await onClose();
     });
     this.#fd = fd;
+    this.#ownsFd = ownsFd;
     const flags = lib.symbols.fcntl(fd, F_GETFL, 0) as number;
     this.#readBeforeReady = os === 'linux' && flags >= 0 && (flags & O_NONBLOCK) !== 0;
     const statBuf = new ArrayBuffer(256);
@@ -1927,6 +1931,7 @@ export class FdReader extends BufferedBytesReader {
   get fd(): number {
     return this.#fd;
   }
+  #ownsFd: () => boolean;
   /** Wait for readability while allowing close or abort to settle the watch. */
   #waitReadable(signal?: AbortSignal | null): Promise<number | null> {
     return new Promise<number | null>((resolve, reject) => {
@@ -1936,7 +1941,7 @@ export class FdReader extends BufferedBytesReader {
         if (settled) return;
         settled = true;
         this.#cancelPendingRead = null;
-        loop.removeRead(this.#fd);
+        if (this.#ownsFd()) loop.removeRead(this.#fd);
         cleanup();
         reject(signal?.reason);
       };

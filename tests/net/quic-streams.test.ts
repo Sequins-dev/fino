@@ -113,6 +113,59 @@ describe('QUIC stream state conformance', () => {
       await pipe.close();
     }
   });
+  it('reports the application code a peer abandoned a finished request stream with', async (t) => {
+    // The HTTP/3 shape: the request side already ended with FIN, so a later
+    // RESET_STREAM produces no 'reset' event and ngtcp2 has no callback for a
+    // received STOP_SENDING. Closing with an application error code is the
+    // only signal that the peer walked away from the response.
+    if (!quicAvailable) return;
+    const pipe = new QuicPipe();
+    try {
+      const { client, server } = await pipe.handshake();
+      const clientStream = await client.openBidirectionalStream();
+      const serverStreamPromise = server.acceptStream();
+      await clientStream.writer.write(encodeUtf8('request'));
+      await clientStream.writer.close();
+      const serverStream = await pipe.pumpUntil(serverStreamPromise);
+      t.equal(decodeUtf8(await readAll(pipe, serverStream)), 'request', 'request read to FIN');
+      await serverStream.writer.write(encodeUtf8('partial response'));
+      const closed = new Promise<void>((resolve) => {
+        serverStream.addEventListener('close', () => resolve(), { once: true });
+      });
+      t.equal(serverStream.closeErrorCode, null, 'an open stream has no close code');
+      clientStream.stopSending(268);
+      clientStream.reset(268);
+      await pipe.pumpUntil(closed);
+      t.equal(serverStream.closeErrorCode, 268, 'the close carries the peer application code');
+    } finally {
+      await pipe.close();
+    }
+  });
+
+  it('reports no close code for a stream both sides finished cleanly', async (t) => {
+    if (!quicAvailable) return;
+    const pipe = new QuicPipe();
+    try {
+      const { client, server } = await pipe.handshake();
+      const clientStream = await client.openBidirectionalStream();
+      const serverStreamPromise = server.acceptStream();
+      await clientStream.writer.write(encodeUtf8('ping'));
+      await clientStream.writer.close();
+      const serverStream = await pipe.pumpUntil(serverStreamPromise);
+      await readAll(pipe, serverStream);
+      const closed = new Promise<void>((resolve) => {
+        serverStream.addEventListener('close', () => resolve(), { once: true });
+      });
+      await serverStream.writer.write(encodeUtf8('pong'));
+      await serverStream.writer.close();
+      t.equal(decodeUtf8(await readAll(pipe, clientStream)), 'pong');
+      await pipe.pumpUntil(closed);
+      t.equal(serverStream.closeErrorCode, null, 'a clean FIN/FIN close has no code');
+    } finally {
+      await pipe.close();
+    }
+  });
+
   it('rejects peer reads when RESET_STREAM arrives before data', async (t) => {
     if (!quicAvailable) return;
     const pipe = new QuicPipe();

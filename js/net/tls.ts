@@ -597,6 +597,9 @@ export class TlsWriter extends BufferedBytesWriter {
         const t = loop.timeout(100);
         await Promise.race([loop.writable(this.#fd), t]);
         t.cancel();
+        // After a forced close the fd number may already belong to another
+        // socket; withdrawing "its" watch would strand that socket's write.
+        if (this.#socketClosed()) throw new Error('TLS socket closed during write');
         loop.removeWrite(this.#fd);
         if (this.closed) throw new Error('TlsWriter closed during write');
         continue;
