@@ -843,10 +843,16 @@ export const float64 = (): FloatType => ({
   typeId: 3,
   precision: Precision.DOUBLE,
 });
+const DECIMAL_MAX_PRECISION: Record<number, number> = { 32: 9, 64: 18, 128: 38, 256: 76 };
 /**
  * Builds a fixed-point decimal type with `precision` total digits and
  * `scale` fractional digits. Storage defaults to 128 bits, the common width
  * for SQL-style decimals up to 38 digits.
+ *
+ * Throws `RangeError` unless `bitWidth` is 32, 64, 128, or 256 and
+ * `precision` is an integer from 1 to that width's maximum (9, 18, 38, or
+ * 76 digits), and `scale` is an integer. As in Arrow, a negative scale or a
+ * scale above the precision is allowed.
  *
  * ```ts no_run
  * import { decimal } from 'fino:data/arrow';
@@ -858,13 +864,18 @@ export const decimal = (
   precision: number,
   scale: number,
   bitWidth: 32 | 64 | 128 | 256 = 128,
-): DecimalType => ({
-  kind: 'decimal',
-  typeId: 7,
-  precision,
-  scale,
-  bitWidth,
-});
+): DecimalType => {
+  const max = DECIMAL_MAX_PRECISION[bitWidth];
+  if (max === undefined)
+    throw new RangeError(`decimal bitWidth must be 32, 64, 128, or 256, got ${bitWidth}`);
+  if (!Number.isInteger(precision) || precision < 1 || precision > max)
+    throw new RangeError(
+      `decimal${bitWidth} precision must be an integer from 1 to ${max}, got ${precision}`,
+    );
+  if (!Number.isInteger(scale))
+    throw new RangeError(`decimal scale must be an integer, got ${scale}`);
+  return { kind: 'decimal', typeId: 7, precision, scale, bitWidth };
+};
 /**
  * Builds a day-precision date type (32-bit days since the Unix epoch).
  *

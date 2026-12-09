@@ -620,12 +620,16 @@ export function parquetLeafToArrow(el: SchemaElement): {
         encode: identity,
       };
     case PType.BYTE_ARRAY:
-      if (isDecimal)
+      if (isDecimal) {
+        // Variable-length decimals may exceed 38 digits; store those in 256 bits.
+        const precision = el.precision ?? logical?.decimal?.precision ?? 38;
+        const wide = precision > 38;
         return {
-          type: decimal(el.precision ?? 38, el.scale ?? 0, 128),
+          type: decimal(precision, el.scale ?? logical?.decimal?.scale ?? 0, wide ? 256 : 128),
           decode: (v) => decimalBytesToBigInt(v as Uint8Array),
-          encode: (v) => bigIntToDecimalBytes(v as bigint, 16),
+          encode: (v) => bigIntToDecimalBytes(v as bigint, wide ? 32 : 16),
         };
+      }
       if (
         logical?.kind === 'string' ||
         converted === ConvertedType.UTF8 ||
