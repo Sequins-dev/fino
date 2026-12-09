@@ -134,10 +134,58 @@ function weakMatch(a: EntityTag, b: EntityTag): boolean {
   return a.opaque === b.opaque;
 }
 
-/** Parse an HTTP-date into milliseconds, or `null` when it is not a valid date. */
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONTH = '(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)';
+const TIME = '(\\d{2}):(\\d{2}):(\\d{2})';
+// RFC 9110 §5.6.7: IMF-fixdate, then the two obsolete forms recipients MUST
+// accept. Anything else (Date.parse's ISO strings, offsets, free text) is not
+// an HTTP-date, so the condition it carries is ignored.
+const IMF_FIXDATE = new RegExp(
+  `^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\\d{2}) ${MONTH} (\\d{4}) ${TIME} GMT$`,
+);
+const RFC850_DATE = new RegExp(
+  `^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\\d{2})-${MONTH}-(\\d{2}) ${TIME} GMT$`,
+);
+const ASCTIME_DATE = new RegExp(
+  `^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ${MONTH} ( \\d|\\d{2}) ${TIME} (\\d{4})$`,
+);
+
+function utcDate(
+  year: number,
+  month: string,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+): number | null {
+  const monthIndex = MONTHS.indexOf(month);
+  if (hour > 23 || minute > 59 || second > 60 || day < 1) return null;
+  const ms = Date.UTC(year, monthIndex, day, hour, minute, Math.min(second, 59));
+  // Reject days the month does not have (Date.UTC would roll 31 Feb into March).
+  return new Date(ms).getUTCDate() === day ? ms : null;
+}
+
+/**
+ * Parse an HTTP-date (RFC 9110 §5.6.7) into milliseconds, or `null` when the
+ * value is not one of its three permitted formats or names an impossible date.
+ */
 function parseHttpDate(value: string): number | null {
-  const ms = Date.parse(value.trim());
-  return Number.isNaN(ms) ? null : ms;
+  const text = value.trim();
+  let m = IMF_FIXDATE.exec(text);
+  if (m)
+    return utcDate(Number(m[3]), m[2]!, Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6]));
+  m = RFC850_DATE.exec(text);
+  if (m) {
+    // §5.6.7: a two-digit year more than 50 years in the future is in the past.
+    const twoDigit = Number(m[3]);
+    const thisYear = new Date().getUTCFullYear();
+    const year = 2000 + twoDigit > thisYear + 50 ? 1900 + twoDigit : 2000 + twoDigit;
+    return utcDate(year, m[2]!, Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6]));
+  }
+  m = ASCTIME_DATE.exec(text);
+  if (m)
+    return utcDate(Number(m[6]), m[1]!, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
+  return null;
 }
 
 /** Truncate a timestamp to HTTP-date (one second) resolution. */

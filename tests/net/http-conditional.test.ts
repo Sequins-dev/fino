@@ -71,6 +71,24 @@ describe('RFC 9110 §13.2.2 precondition evaluation', () => {
       'a non-matching tag ignores the date',
     );
   });
+  it('accepts only the three HTTP-date formats and real calendar dates', (t) => {
+    const check = (value: string) =>
+      evaluatePreconditions('GET', headers({ 'if-modified-since': value }), validators);
+    t.equal(check('Fri, 02 Jan 2026 03:04:05 GMT'), 'not-modified', 'IMF-fixdate');
+    t.equal(check('Friday, 02-Jan-26 03:04:05 GMT'), 'not-modified', 'obsolete RFC 850 date');
+    t.equal(check('Fri Jan  2 03:04:05 2026'), 'not-modified', 'obsolete asctime date');
+    // Date.parse would accept all of these; none is an HTTP-date, so the
+    // condition is ignored and the request proceeds.
+    t.equal(check('2026-01-02T03:04:05Z'), 'proceed', 'ISO 8601 is not an HTTP-date');
+    t.equal(check('Fri, 02 Jan 2026 03:04:05 +0000'), 'proceed', 'numeric offsets are not GMT');
+    t.equal(check('Sat, 31 Feb 2026 03:04:05 GMT'), 'proceed', 'an impossible day is rejected');
+    t.equal(check('Fri, 02 Jan 2026 25:04:05 GMT'), 'proceed', 'an impossible hour is rejected');
+    t.equal(
+      check('fri, 02 jan 2026 03:04:05 gmt'),
+      'proceed',
+      'HTTP-date tokens are case-sensitive',
+    );
+  });
   it('If-Modified-Since compares at one-second resolution and only for GET/HEAD', (t) => {
     t.equal(
       evaluatePreconditions('GET', headers({ 'if-modified-since': MODIFIED_DATE }), validators),

@@ -18,6 +18,10 @@ function memoryApp(options: Parameters<typeof staticFiles>[1] = {}) {
       '/site/data.txt': BODY,
       '/site/blob.unknownext': 'x',
       '/site/dir/nested.css': 'body{}',
+      '/site/docs/index.html': '<h1>docs</h1>',
+      '/site/.env': 'SECRET=1',
+      '/site/.git/config': '[core]',
+      '/secret/key.txt': 'outside the root',
     },
     now: () => now,
   });
@@ -35,6 +39,12 @@ function memoryApp(options: Parameters<typeof staticFiles>[1] = {}) {
       }) as never,
     )) as unknown as Response;
   return { app, fs, send, touch: () => (now += 5_000) };
+}
+
+/** Read a property, binding methods so private-field access hits the real object. */
+function bound(target: object, prop: string | symbol): unknown {
+  const value = Reflect.get(target, prop, target);
+  return typeof value === 'function' ? value.bind(target) : value;
 }
 
 describe('staticFiles over an injected FileSystem', () => {
@@ -60,8 +70,81 @@ describe('staticFiles over an injected FileSystem', () => {
     const { send } = memoryApp();
     t.equal(await (await send('/fallthrough')).text(), 'downstream');
     t.equal((await send('/missing.txt')).status, 404);
-    t.equal((await send('/dir')).status, 404);
+    t.equal((await send('/dir/')).status, 404, 'a directory without an index falls through');
     t.equal((await send('/data.txt', { method: 'POST' })).status, 404, 'POST is not served');
+  });
+  it('serves a directory index for a trailing slash and redirects the bare path', async (t) => {
+    const { send } = memoryApp();
+    const index = await send('/docs/');
+    t.equal(index.status, 200);
+    t.equal(await index.text(), '<h1>docs</h1>');
+    t.equal(index.headers.get('content-type'), 'text/html; charset=utf-8');
+    const bare = await send('/docs?page=2');
+    t.equal(bare.status, 301, 'a directory path without its slash is redirected');
+    t.equal(bare.headers.get('location'), '/docs/?page=2', 'the redirect keeps the query');
+    t.equal((await send('/')).status, 200, 'the root serves its index');
+    for (const path of ['//docs', '///docs', '/./docs', '/%2Fdocs']) {
+      const location = (await send(path)).headers.get('location');
+      t.equal(location, '/docs/', `${path} redirects to a same-origin path, never //host`);
+    }
+    const noIndex = memoryApp({ index: false });
+    t.equal((await noIndex.send('/docs/')).status, 404, 'index: false falls through');
+  });
+  it('hides dotfiles by default, and can deny or allow them', async (t) => {
+    const { send } = memoryApp();
+    t.equal((await send('/.env')).status, 404, '/.env falls through like a missing file');
+    t.equal((await send('/.git/config')).status, 404, 'a dot directory is hidden too');
+    t.equal((await send('/%2Eenv')).status, 404, 'an encoded dot is decoded first');
+    const deny = memoryApp({ dotfiles: 'deny' });
+    t.equal((await deny.send('/.env')).status, 403);
+    const allow = memoryApp({ dotfiles: 'allow' });
+    const env = await allow.send('/.env');
+    t.equal(env.status, 200);
+    t.equal(await env.text(), 'SECRET=1');
+  });
+  it('confines symlinks to the root unless followSymlinks is set', async (t) => {
+    const { fs, send } = memoryApp();
+    await fs.symlink('/secret/key.txt', '/site/leak.txt');
+    await fs.symlink('/secret', '/site/linked');
+    await fs.symlink('/site/data.txt', '/site/alias.md');
+    t.equal((await send('/leak.txt')).status, 403, 'a file link out of the root is refused');
+    t.equal((await send('/linked/key.txt')).status, 403, 'a directory link out of the root too');
+    const alias = await send('/alias.md');
+    t.equal(alias.status, 200, 'a link that stays inside the root is followed');
+    t.equal(await alias.text(), BODY);
+    t.equal(
+      alias.headers.get('content-type'),
+      'text/markdown; charset=utf-8',
+      'the media type follows the requested name',
+    );
+    const follow = memoryApp({ followSymlinks: true });
+    await follow.fs.symlink('/secret/key.txt', '/site/leak.txt');
+    t.equal(await (await follow.send('/leak.txt')).text(), 'outside the root');
+  });
+  it('fails the body when the file shrinks after it was measured', async (t) => {
+    const memory = new MemoryFileSystem({ files: { '/site/data.txt': BODY } });
+    // A stat taken before a concurrent truncation: it still reports 10 more bytes.
+    const fs = new Proxy(memory, {
+      get(target, key, receiver) {
+        if (key === 'stat') {
+          return async (path: string) => {
+            const info = await target.stat(path);
+            return new Proxy(info, {
+              get: (stat, prop) => (prop === 'size' ? Number(stat.size) + 10 : bound(stat, prop)),
+            });
+          };
+        }
+        const value = Reflect.get(target, key, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const app = new App();
+    app.layer(staticFiles('/site', { fs }));
+    const res = (await app.handle(
+      new Request('http://local/data.txt') as never,
+    )) as unknown as Response;
+    t.equal(res.headers.get('content-length'), String(BODY.length + 10));
+    await t.rejects(() => res.arrayBuffer(), /shrank while it was being served/);
   });
   it('percent-decodes paths and rejects traversal outside the root', async (t) => {
     const { send, fs } = memoryApp({ prefix: '/static/' });
@@ -185,6 +268,8 @@ describe('staticFiles over a real listener', () => {
     const root = `/tmp/fino-static-${Math.floor(Math.random() * 1e9)}`;
     await disk.mkdir(root);
     await disk.writeFile(`${root}/data.txt`, new TextEncoder().encode(BODY));
+    await disk.writeFile(`${root}-secret.txt`, new TextEncoder().encode('outside'));
+    await disk.symlink(`${root}-secret.txt`, `${root}/escape.txt`);
     const app = new App();
     app.layer(staticFiles(root));
     const server = app.listen({ port: 0, hostname: '127.0.0.1' });
@@ -197,8 +282,13 @@ describe('staticFiles over a real listener', () => {
       t.equal(head.status, 200);
       t.equal(head.headers.get('content-length'), String(BODY.length));
       t.equal(await head.text(), '');
+      const escape = await fetch(`http://127.0.0.1:${server.port}/escape.txt`);
+      t.equal(escape.status, 403, 'a disk symlink out of the root is refused');
+      await escape.text();
     } finally {
       await server.close();
+      await disk.unlink(`${root}/escape.txt`);
+      await disk.unlink(`${root}-secret.txt`);
       await disk.unlink(`${root}/data.txt`);
       await disk.rmdir(root);
     }
