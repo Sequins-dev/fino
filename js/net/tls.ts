@@ -425,10 +425,12 @@ export class TlsReader extends BufferedBytesReader {
    */
   protected async doPullInto(buffer: Uint8Array): Promise<ReadResult<number>> {
     while (true) {
-      if (this.closed) return { done: true, value: undefined };
+      // Closing the owning socket frees the shared SSL object without closing
+      // this half, so check both before every OpenSSL call.
+      if (this.closed || this.#socketClosed()) return { done: true, value: undefined };
       if (this.#needsReadable && openssl.sslPending(this.#ssl) <= 0) {
         await loop.readable(this.#fd);
-        if (this.closed) return { done: true, value: undefined };
+        if (this.closed || this.#socketClosed()) return { done: true, value: undefined };
       }
       this.#needsReadable = false;
       const n = openssl.sslRead(this.#ssl, buffer, buffer.byteLength);
@@ -518,20 +520,29 @@ export class TlsWriter extends BufferedBytesWriter {
    * @internal
    */
   #fd: number;
+  #socketClosed: () => boolean;
   /**
    * Wrap OpenSSL state and a non-blocking fd as a TLS writer.
    *
    * The writer shares SSL ownership with a `TlsReader`; cleanup runs through
-   * the supplied close callback.
+   * the supplied close callback. `socketClosed` reports whether the owning
+   * socket already freed the SSL object and released `fd`; later flushes then
+   * reject instead of touching either.
    *
    * ```ts no_run
-   * const writer = new TlsWriter(ssl, fd, onClose);
+   * const writer = new TlsWriter(ssl, fd, onClose, () => socket.closed);
    * ```
    */
-  constructor(ssl: object, fd: number, onClose: () => void | Promise<void>) {
+  constructor(
+    ssl: object,
+    fd: number,
+    onClose: () => void | Promise<void>,
+    socketClosed: () => boolean = () => false,
+  ) {
     super(onClose);
     this.#ssl = ssl;
     this.#fd = fd;
+    this.#socketClosed = socketClosed;
   }
   /**
    * Underlying socket file descriptor.
@@ -566,6 +577,11 @@ export class TlsWriter extends BufferedBytesWriter {
   protected async doFlush(buf: Uint8Array): Promise<void> {
     let off = 0;
     while (off < buf.byteLength) {
+      // Closing the owning socket frees the shared SSL object without closing
+      // this half, so check it before every OpenSSL call. This half's own
+      // close() flushes buffered bytes after marking itself closed, so only a
+      // close during a readiness wait below aborts the write.
+      if (this.#socketClosed()) throw new Error('TlsWriter closed during write');
       const slice = off === 0 ? buf : buf.subarray(off);
       const n = openssl.sslWrite(this.#ssl, slice, slice.byteLength);
       if (n > 0) {
@@ -581,7 +597,8 @@ export class TlsWriter extends BufferedBytesWriter {
         const t = loop.timeout(100);
         await Promise.race([loop.writable(this.#fd), t]);
         t.cancel();
-        loop.removeWrite(this.#fd);
+        // A closed socket's descriptor number may already belong to another.
+        if (!this.#socketClosed()) loop.removeWrite(this.#fd);
         if (this.closed) throw new Error('TlsWriter closed during write');
         continue;
       }
@@ -769,7 +786,7 @@ export class TlsSocket extends Socket {
     };
     return [
       new TlsReader(ssl, this.fd, onBothClosed, () => this.closed),
-      new TlsWriter(ssl, this.fd, onBothClosed),
+      new TlsWriter(ssl, this.fd, onBothClosed, () => this.closed),
     ];
   }
   /**

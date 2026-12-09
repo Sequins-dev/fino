@@ -9,6 +9,8 @@ import { serveHttp } from 'fino:net/http/server';
 import { TlsSocket } from 'fino:net/tls';
 import { Socket } from 'fino:net/socket';
 import { h2Available } from '../../js/net/http/h2.ts';
+import { env, execPath, Process } from 'fino:process';
+import * as loop from 'internal:runtime/loop';
 const tlsAvailable = (
   globalThis as typeof globalThis & {
     tlsAvailable?: boolean;
@@ -486,5 +488,23 @@ describe('TlsSocket', () => {
       listener.close();
       await acceptDone.catch(() => {});
     }
+  });
+  it('split halves stop using the SSL object once the socket closes', { skip }, async (t) => {
+    // close() frees the shared SSL object while the split halves stay open.
+    // The fixture reads and writes through them afterwards; malloc
+    // scribbling turns any use of the freed object into a crash.
+    const fixture = new URL('../fixtures/tls-split-after-close.ts', import.meta.url).pathname;
+    const proc = new Process(execPath, ['run', fixture, CERT_PATH, KEY_PATH], {
+      env: { ...env, MallocScribble: '1', MallocPreScribble: '1', MALLOC_PERTURB_: '85' },
+    });
+    proc.stdin.close();
+    const output = Promise.all([readAll(proc.stdout), readAll(proc.stderr)]);
+    const bound = loop.timeout(20_000);
+    const status = await Promise.race([proc.wait(), bound.then(() => null)]);
+    bound.cancel();
+    if (status === null) proc.kill();
+    const [stdout, stderr] = await output;
+    t.equal(stdout.trim(), 'hello done=true write=Error', stderr);
+    t.equal(status?.code, 0, `the fixture exited cleanly (${JSON.stringify(status)})`);
   });
 });

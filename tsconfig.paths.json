@@ -1042,8 +1042,17 @@
       "internal:kernel/templates/template": [
         "./js/internal/kernel/templates/template.ts"
       ],
+      "internal:llm/errors": [
+        "./js/internal/llm/errors.ts"
+      ],
+      "internal:llm/files": [
+        "./js/internal/llm/files.ts"
+      ],
       "internal:llm/generate": [
         "./js/internal/llm/generate.ts"
+      ],
+      "internal:llm/hf": [
+        "./js/internal/llm/hf.ts"
       ],
       "internal:llm/llama": [
         "./js/internal/llm/llama.ts"
