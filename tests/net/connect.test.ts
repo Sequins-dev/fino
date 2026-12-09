@@ -609,6 +609,32 @@ describe('dial over loopback', () => {
     }
   });
 
+  it('TlsSocket.accept() abandons a stalled handshake when its signal aborts', async (t) => {
+    const context = createTlsServerContext({
+      cert: new URL('./fixtures/test.crt', import.meta.url).pathname,
+      key: new URL('./fixtures/test.key', import.meta.url).pathname,
+    });
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    // Connected but silent: no ClientHello ever arrives.
+    const client = await Socket.connect(listener.address);
+    const tcp = (await listener.accept())!;
+    try {
+      const baseline = loop._activeHandleCounts().reads;
+      const controller = new AbortController();
+      const accepting = TlsSocket.accept(tcp.fd, context.ctx, controller.signal);
+      await loop.timeout(20);
+      t.equal(loop._activeHandleCounts().reads, baseline + 1, 'the handshake waits for the client');
+      controller.abort(new Error('server closing'));
+      await t.rejects(() => within(accepting, 1_000, 'aborted accept'), /server closing/);
+      t.equal(loop._activeHandleCounts().reads, baseline, 'the readiness watch is withdrawn');
+    } finally {
+      tcp.close();
+      client.close();
+      listener.close();
+      for (const callback of context.callbacks) (callback as { close?: () => void }).close?.();
+    }
+  });
+
   it('a TlsReader closed after its socket leaves the reused descriptor alone', async (t) => {
     const context = createTlsServerContext({
       cert: new URL('./fixtures/test.crt', import.meta.url).pathname,

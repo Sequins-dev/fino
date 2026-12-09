@@ -515,6 +515,19 @@ export class H1ServerDriver implements ServerDriver {
       notify();
     };
     opts.signal?.addEventListener('abort', onForceClose, { once: true });
+    // The server is closing: read no further requests, answer the in-flight
+    // ones with `Connection: close`, and close as soon as none remain. An idle
+    // connection therefore closes at once.
+    let closeRequested = false;
+    const stopOnClosing =
+      opts.drain?.onClosing(() => {
+        closeRequested = true;
+        if (nextSeq < stopAfterSeq) stopAfterSeq = nextSeq;
+        notify();
+      }) ?? (() => {});
+    function drainedForClose() {
+      return closeRequested && inFlight === 0 && pending.size === 0 && !flushActive;
+    }
     function notify() {
       const resolve = notifier;
       notifier = null;
@@ -541,6 +554,7 @@ export class H1ServerDriver implements ServerDriver {
     function shouldStop() {
       return (
         connectionFailed ||
+        drainedForClose() ||
         (parserDone && inFlight === 0 && pending.size === 0 && !readPumpActive && !flushActive)
       );
     }
@@ -614,6 +628,11 @@ export class H1ServerDriver implements ServerDriver {
           }
           const req = parsed.req;
           if (req === null) break;
+          // Parsed after closing began: the connection closes without it.
+          if (closeRequested) {
+            parserDone = true;
+            break;
+          }
           // h2c Upgrade: intercept at the protocol layer before calling the handler.
           if (opts.allowH2cUpgrade && h2Available && _isH2cUpgrade(req)) {
             const seq = nextSeq++;
@@ -744,7 +763,10 @@ export class H1ServerDriver implements ServerDriver {
               }
             }
             try {
-              if ((res.headers.get('connection') || '').toLowerCase().trim() === 'close') {
+              if (
+                closeRequested ||
+                (res.headers.get('connection') || '').toLowerCase().trim() === 'close'
+              ) {
                 keepAlive = false;
               }
               if (!keepAlive && seq < stopAfterSeq) stopAfterSeq = seq;
@@ -947,6 +969,7 @@ export class H1ServerDriver implements ServerDriver {
       }
     } finally {
       opts.signal?.removeEventListener('abort', onForceClose);
+      stopOnClosing();
       abortScopes(clientGone('http/1.1', 'connection closed'));
       if (opts.signal?.aborted === true) {
         // The socket was force-closed: its pending I/O is stranded, so do not

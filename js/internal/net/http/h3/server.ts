@@ -563,6 +563,7 @@ export class H3ServerDriver {
     // Request lifetimes by stream id. Kept apart from `streams`, which drops
     // a stream once its response is submitted, before a streamed body ends.
     const scopes = new Map<bigint, RequestScope>();
+    let stopOnClosing = () => {};
     const abandon = (streamId: bigint, how: string) => {
       const scope = scopes.get(streamId);
       if (scope === undefined) return;
@@ -950,6 +951,9 @@ export class H3ServerDriver {
       session.bindQpackStreams(BigInt(qencStream.id), BigInt(qdecStream.id));
       session.drainWrites();
       resolveLocalStreamsReady();
+      // The server is closing: GOAWAY, refuse new streams, and close once the
+      // accepted ones finish (the same graceful shutdown a direct close runs).
+      stopOnClosing = drain?.onClosing(() => void this.shutdown()) ?? (() => {});
       // Wait for connection close, racing a forced close that strands it.
       await raceAbort(connectionClosed, forceSignal).catch(() => {});
       for (const streamId of [...scopes.keys()]) abandon(streamId, 'connection closed');
@@ -957,6 +961,7 @@ export class H3ServerDriver {
       // wait on them.
       await raceAbort(Promise.all([...inFlight]), forceSignal).catch(() => {});
     } finally {
+      stopOnClosing();
       // A forced close skips the graceful drain: its handlers may never finish.
       if (conn.state === 'closed' || forceSignal?.aborted === true) session.close();
       else await this.shutdown();

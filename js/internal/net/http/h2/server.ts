@@ -78,6 +78,7 @@ import {
   type DrainGroup,
   type RequestScope,
 } from '../drain.ts';
+import { AbortController } from '../../../../globals/abort.ts';
 import type { AbortSignal } from '../../../../globals/abort.ts';
 import { Request, Response, Headers, isResponse } from '../../../../net/http/index.ts';
 import { Scanner } from '../../../../parsing/scanner.ts';
@@ -267,7 +268,9 @@ const _MAX_WRITEV_CHUNKS = 16;
 const _H2_PREFACE = new Uint8Array([
   80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10,
 ]);
-type H2RawStreamState = 'open' | 'halfClosedRemote' | 'closed';
+// 'refused': opened after our GOAWAY. Its header block still reaches nghttp2
+// (which ignores it but keeps HPACK in sync) and its DATA is dropped.
+type H2RawStreamState = 'open' | 'halfClosedRemote' | 'closed' | 'refused';
 interface H2RawStream {
   state: H2RawStreamState;
   outboundWindow: number;
@@ -355,6 +358,8 @@ class H2ServerFrameValidator {
   #halfClosedInCurrentPush = new Set<number>();
   #openStreams = 0;
   #outboundConnectionWindow = _INITIAL_FLOW_CONTROL_WINDOW;
+  #refuseAbove: number | null = null;
+  #refused: number[] = [];
   constructor(
     private readonly maxConcurrent: number,
     expectPreface: boolean,
@@ -370,6 +375,21 @@ class H2ServerFrameValidator {
         outboundWindow: _INITIAL_FLOW_CONTROL_WINDOW,
       });
     }
+  }
+  /**
+   * Refuse every stream the client opens from now on, for a GOAWAY sent with
+   * the returned last-stream-id. Each refused id is reported by
+   * `takeRefused()` so the caller can answer it with REFUSED_STREAM.
+   */
+  refuseNewStreams(): number {
+    this.#refuseAbove ??= this.#lastClientStreamId;
+    return this.#refuseAbove;
+  }
+  /** Stream ids refused since the last call. */
+  takeRefused(): number[] {
+    const refused = this.#refused;
+    this.#refused = [];
+    return refused;
   }
   push(chunk: Uint8Array): H2RawValidationResult {
     const combined = new Uint8Array(this.#buffer.byteLength + chunk.byteLength);
@@ -551,7 +571,7 @@ class H2ServerFrameValidator {
     streamId: number,
     length: number,
     payloadOff: number,
-  ): H2RawAction | null {
+  ): H2RawAction | 'ignore' | null {
     if (streamId === 0)
       return {
         kind: 'goaway',
@@ -576,6 +596,7 @@ class H2ServerFrameValidator {
         kind: 'goaway',
         errorCode: NGHTTP2_PROTOCOL_ERROR,
       };
+    if (s.state === 'refused') return 'ignore';
     if (s.state !== 'open')
       return {
         kind: 'rst',
@@ -595,6 +616,7 @@ class H2ServerFrameValidator {
         errorCode: NGHTTP2_PROTOCOL_ERROR,
       };
     const existing = this.#streams.get(streamId);
+    if (existing?.state === 'refused') return null;
     if (existing && existing.state !== 'open') {
       if (existing.state === 'halfClosedRemote' && !this.#halfClosedInCurrentPush.has(streamId)) {
         return {
@@ -616,6 +638,14 @@ class H2ServerFrameValidator {
         };
       }
       this.#lastClientStreamId = streamId;
+      if (this.#refuseAbove !== null) {
+        this.#streams.set(streamId, {
+          state: 'refused',
+          outboundWindow: _INITIAL_FLOW_CONTROL_WINDOW,
+        });
+        this.#refused.push(streamId);
+        return null;
+      }
       if (this.#openStreams >= this.maxConcurrent) {
         this.#streams.set(streamId, {
           state: 'closed',
@@ -807,6 +837,10 @@ interface H2ServerCtx {
   goawayReceived: () => boolean;
   callbacks: H2StreamCallbacks;
   setSession: (s: Nghttp2Session) => void;
+  /** True when no stream is dispatched or still receiving its headers. */
+  idle: () => boolean;
+  /** Called after each dispatched stream finishes. */
+  onDispatchDone: (fn: () => void) => void;
 }
 function _makeCtx(
   writer: BytesWriter,
@@ -992,6 +1026,7 @@ function _makeCtx(
       }
     } catch {}
   }
+  let afterDispatch: (() => void) | null = null;
   function startDispatch(stream: H2ServerStream): void {
     if (stream.dispatched) return;
     if (stream.cancelled) return;
@@ -1001,6 +1036,7 @@ function _makeCtx(
     inFlight.add(done);
     done.finally(function removeInflightDispatch() {
       inFlight.delete(done);
+      afterDispatch?.();
     });
   }
   const callbacks: H2StreamCallbacks = {
@@ -1328,11 +1364,29 @@ function _makeCtx(
     setSession: function setH2Session(s: Nghttp2Session) {
       session = s;
     },
+    idle: function isIdle() {
+      if (inFlight.size > 0) return false;
+      for (const s of streams.values()) if (!s.dispatched && !s.cancelled) return false;
+      return true;
+    },
+    onDispatchDone: function setAfterDispatch(fn: () => void) {
+      afterDispatch = fn;
+    },
   };
 }
 // ---------------------------------------------------------------------------
 // Shared recv loop
 // ---------------------------------------------------------------------------
+interface H2RecvControl {
+  /** Aborted when the server force-closes the connection. */
+  signal?: AbortSignal | undefined;
+  /** The server's drain group; its `closing` signal starts a graceful GOAWAY. */
+  drain?: DrainGroup | undefined;
+  /** True when no accepted stream is still running. */
+  idle?: (() => boolean) | undefined;
+  /** Registers a callback run after each dispatched stream finishes. */
+  onDispatchDone?: ((fn: () => void) => void) | undefined;
+}
 async function _recvLoop(
   reader: BufferedBytesReader,
   writer: BytesWriter,
@@ -1346,8 +1400,9 @@ async function _recvLoop(
   expectPreface: boolean,
   upgradeStream1 = false,
   optionalPreface = false,
-  signal?: AbortSignal,
+  control: H2RecvControl = {},
 ): Promise<void> {
+  const { signal, drain, idle, onDispatchDone } = control;
   const validator = new H2ServerFrameValidator(
     maxConcurrent,
     expectPreface,
@@ -1355,6 +1410,34 @@ async function _recvLoop(
     optionalPreface,
   );
   let sendFinalGoaway = true;
+  // Graceful close: once the server starts closing, send GOAWAY with the last
+  // stream id at once, refuse newer streams, and stop reading as soon as the
+  // accepted streams finish.
+  let closingGoawaySent = false;
+  const stop = new AbortController();
+  function stopIfIdle(): void {
+    if (closingGoawaySent && (idle?.() ?? inFlight.size === 0)) stop.abort();
+  }
+  async function sendClosingGoaway(): Promise<void> {
+    if (closingGoawaySent || stop.signal.aborted) return;
+    closingGoawaySent = true;
+    const lastStreamId = validator.refuseNewStreams();
+    try {
+      session.submitGoaway(lastStreamId, 0);
+      await drainWrite();
+    } catch {}
+    stopIfIdle();
+  }
+  async function refuseStreams(): Promise<void> {
+    for (const streamId of validator.takeRefused()) {
+      try {
+        await writer.write(_buildRawRstStream(streamId, NGHTTP2_REFUSED_STREAM));
+        await writer.flush();
+      } catch {}
+    }
+  }
+  onDispatchDone?.(stopIfIdle);
+  const stopOnClosing = drain?.onClosing(() => void sendClosingGoaway()) ?? (() => {});
   async function processValidatedBytes(bytes: Uint8Array | null): Promise<boolean> {
     if (!bytes || bytes.byteLength === 0) return true;
     const n = session.recv(bytes);
@@ -1403,10 +1486,11 @@ async function _recvLoop(
     // A forced close strands the pending read, so race it against `signal`.
     const chunks = reader[Symbol.asyncIterator]();
     while (true) {
-      const next = await raceAbort(chunks.next(), signal);
+      const next = await raceAbort(raceAbort(chunks.next(), signal), stop.signal);
       if (next.done === true) break;
       const validated = validator.push(next.value);
       if (!(await processValidatedBytes(validated.feed))) break;
+      await refuseStreams();
       let keepReading = true;
       for (const action of validated.actions) {
         keepReading = await processRawAction(action);
@@ -1415,8 +1499,10 @@ async function _recvLoop(
       if (!keepReading) break;
     }
   } catch (error) {
-    if (signal?.aborted !== true) throw error;
+    if (signal?.aborted !== true && !stop.signal.aborted) throw error;
   } finally {
+    stopOnClosing();
+    onDispatchDone?.(() => {});
     // Unblock streams waiting for bodies that will never arrive (connection
     // dropped before END_STREAM). Must run before Promise.all(inFlight) or
     // the await hangs indefinitely.
@@ -1434,7 +1520,7 @@ async function _recvLoop(
       void reader.close().catch(() => {});
       void writer.close().catch(() => {});
     } else {
-      if (sendFinalGoaway) {
+      if (sendFinalGoaway && !closingGoawaySent) {
         try {
           session.submitGoaway(0, 0);
         } catch {}
@@ -1556,7 +1642,12 @@ export class H2ServerDriver implements ServerDriver {
       true,
       false,
       false,
-      opts.signal,
+      {
+        signal: opts.signal,
+        drain: opts.drain,
+        idle: ctx.idle,
+        onDispatchDone: ctx.onDispatchDone,
+      },
     );
   }
   /**
@@ -1611,7 +1702,12 @@ export class H2ServerDriver implements ServerDriver {
       false,
       true,
       true,
-      opts.signal,
+      {
+        signal: opts.signal,
+        drain: opts.drain,
+        idle: ctx.idle,
+        onDispatchDone: ctx.onDispatchDone,
+      },
     );
   }
 }

@@ -873,20 +873,22 @@ export class TlsSocket extends Socket {
    *
    * `sslCtx` is borrowed from the server and is not freed by the returned
    * socket. On handshake failure, the SSL object is freed and the fd remains
-   * caller-owned.
+   * caller-owned. `signal` abandons the handshake: its readiness watch and
+   * retry timer are withdrawn, the SSL object is freed, and the call rejects
+   * with the signal's reason, so the caller can then close the fd safely.
    *
    * ```ts no_run
-   * const tls = await TlsSocket.accept(fd, sslCtx);
+   * const tls = await TlsSocket.accept(fd, sslCtx, AbortSignal.timeout(5_000));
    * ```
    */
-  static async accept(fd: number, sslCtx: object): Promise<TlsSocket> {
+  static async accept(fd: number, sslCtx: object, signal?: AbortSignal): Promise<TlsSocket> {
     _checkTlsAvailable();
     const ssl = openssl.sslNew(sslCtx);
     const verifyMode = _serverVerifyModes.get(sslCtx);
     if (verifyMode !== undefined) openssl.sslSetVerify(ssl, verifyMode);
     openssl.sslSetFd(ssl, fd);
     try {
-      await _doHandshake(ssl, fd, openssl.sslAccept);
+      await _doHandshake(ssl, fd, openssl.sslAccept, signal);
     } catch (e) {
       openssl.sslFree(ssl);
       throw e;

@@ -10,11 +10,14 @@
  *   `STOP_SENDING`), and `abortableBody()` ties the response body to the same
  *   signal, so a stalled response stream is cancelled instead of being awaited
  *   forever.
- * - A `DrainGroup` tracks a server's live request scopes and connections.
- *   `drain()` waits for the server's in-flight work up to a grace deadline,
- *   then aborts every remaining request, force-closes every remaining
- *   connection, and reports what it had to force. Nothing it waits on is
- *   unbounded.
+ * - A `DrainGroup` tracks a server's live request scopes, handlers, and
+ *   connections. `drain()` first aborts the group's `closing` signal, on
+ *   which every driver winds down gracefully: idle connections close at once,
+ *   HTTP/1.1 answers in-flight requests with `Connection: close`, HTTP/2 and
+ *   HTTP/3 send GOAWAY and refuse new streams, and WebSockets send a 1001
+ *   close frame. It waits for that up to a grace deadline, then aborts every
+ *   remaining request, force-closes every remaining connection, and reports
+ *   what it had to force. Nothing it waits on is unbounded.
  *
  * Drivers stay thin adapters: open a scope per request, report peer resets to
  * it, wrap the response body, and end the scope when the exchange is done.
@@ -51,9 +54,9 @@ export interface DrainReport {
   /** Requests aborted and connections force-closed after the deadline. */
   forced: ForcedWork[];
   /**
-   * True when work was still running even after it was aborted and its
-   * connections closed (a handler ignoring its signal). `drain()` resolves
-   * anyway; the stuck work is abandoned, not awaited.
+   * True when a handler or connection was still running `settleMs` after it
+   * was aborted and closed (a handler ignoring its signal). `drain()`
+   * resolves anyway; the stuck work is abandoned, not awaited.
    */
   abandoned: boolean;
 }
@@ -163,6 +166,56 @@ export function clientGone(protocol: string, how: string): Error {
 export class DrainGroup {
   readonly #scopes = new Set<RequestScope>();
   readonly #connections = new Set<TrackedConnection>();
+  readonly #handlers = new Set<Promise<unknown>>();
+  readonly #closing = new AbortController();
+
+  /**
+   * Aborted when the server starts closing. Drivers observe it to stop
+   * accepting new work and close connections as soon as they are idle.
+   */
+  get closing(): AbortSignal {
+    return this.#closing.signal;
+  }
+
+  /** Abort `closing`. Idempotent; `drain()` calls it first. */
+  beginClose(): void {
+    if (this.#closing.signal.aborted) return;
+    const reason = new Error('HTTP server is closing');
+    reason.name = 'AbortError';
+    this.#closing.abort(reason);
+  }
+
+  /**
+   * Run `fn` once the server starts closing (at once if it already has).
+   * Returns a function that cancels the registration.
+   */
+  onClosing(fn: () => void): () => void {
+    const signal = this.#closing.signal;
+    if (signal.aborted) {
+      fn();
+      return () => {};
+    }
+    signal.addEventListener('abort', fn, { once: true });
+    return () => signal.removeEventListener('abort', fn);
+  }
+
+  /**
+   * Track a running request handler so `drain()` can tell whether it stopped
+   * after being aborted. Returns `handler` unchanged.
+   */
+  trackHandler<T>(handler: Promise<T>): Promise<T> {
+    this.#handlers.add(handler);
+    const forget = () => {
+      this.#handlers.delete(handler);
+    };
+    handler.then(forget, forget);
+    return handler;
+  }
+
+  /** Number of request handlers that have not returned. */
+  get activeHandlers(): number {
+    return this.#handlers.size;
+  }
 
   /** @internal Called by `beginRequest()`. */
   _track(scope: RequestScope): void {
@@ -206,11 +259,13 @@ export class DrainGroup {
   }
 
   /**
-   * Wait for `work` (the server's in-flight connections) up to `timeoutMs`.
-   * If it is still running then, abort every live request, force-close every
-   * live connection, and wait at most `settleMs` more. Always resolves.
+   * Begin closing, then wait for `work` (the server's in-flight connections)
+   * up to `timeoutMs`. If it is still running then, abort every live request,
+   * force-close every live connection, and wait at most `settleMs` more for
+   * the connections and tracked handlers to stop. Always resolves.
    */
   async drain(work: Promise<unknown>, options: DrainOptions): Promise<DrainReport> {
+    this.beginClose();
     const finished = work.then(
       () => true,
       () => true,
@@ -235,7 +290,11 @@ export class DrainGroup {
         conn.close();
       } catch {}
     }
-    const settled = await within(finished, options.settleMs ?? 1_000);
+    const handlers = Promise.allSettled([...this.#handlers]);
+    const settled = await within(
+      Promise.all([finished, handlers]).then(() => true),
+      options.settleMs ?? 1_000,
+    );
     return { timedOut: true, forced, abandoned: !settled };
   }
 }

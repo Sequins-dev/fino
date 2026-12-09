@@ -599,13 +599,20 @@ export class H2PoolEntry {
    * import { createPoolEntry } from 'internal:net/http/pool';
    * const entry = createPoolEntry(reader, writer);
    * entry.handleFrameRecv(1, 0x01, 0x05);
+   * entry.handleFrameRecv(0, 0x07, 0, { lastStreamId: 1, errorCode: 0 });
    * ```
    *
    * @internal
    */
-  handleFrameRecv(streamId: number, frameType: number, frameFlags: number): void {
+  handleFrameRecv(
+    streamId: number,
+    frameType: number,
+    frameFlags: number,
+    goaway?: { lastStreamId: number; errorCode: number },
+  ): void {
     if (frameType === NGHTTP2_FRAME_TYPE_GOAWAY) {
-      this.handleGoaway(0, 0);
+      // Without the payload, assume nothing will be processed.
+      this.handleGoaway(goaway?.lastStreamId ?? 0, goaway?.errorCode ?? 0);
       return;
     }
     const s = this.#streams.get(streamId);
@@ -1030,8 +1037,8 @@ export function createPoolEntry(
     onHeader(streamId, name, value) {
       entry.handleHeader(streamId, name, value);
     },
-    onFrameRecv(streamId, type, flags) {
-      entry.handleFrameRecv(streamId, type, flags);
+    onFrameRecv(streamId, type, flags, goaway) {
+      entry.handleFrameRecv(streamId, type, flags, goaway);
     },
     onDataChunk(streamId, data) {
       entry.handleDataChunk(streamId, data);

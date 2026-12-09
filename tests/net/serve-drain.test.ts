@@ -17,6 +17,7 @@ import { HttpClient } from 'fino:net/http/client';
 import { Response } from '../../js/net/http/index.ts';
 import { WebSocketConnection } from 'fino:net/http/websocket';
 import { Socket } from 'fino:net/socket';
+import * as loop from 'internal:runtime/loop';
 import { quicAvailable } from 'fino:net/quic';
 import { h2Available } from '../../js/net/http/h2.ts';
 import { h3Available } from 'internal:net/http/h3/bindings';
@@ -302,6 +303,7 @@ describe('serve() close() with a handler that never finishes', () => {
     const report = await within(server.close(), 3_000, 'close()');
     t.equal(report.timedOut, true);
     t.equal(report.forced[0]?.detail, 'GET /ignore');
+    t.equal(report.abandoned, true, 'a handler still pending after the settle cap is reported');
     sock.close();
   });
 
@@ -387,9 +389,9 @@ describe('serve() close() with a handler that never finishes', () => {
     },
   );
 
-  it('WebSocket: force-closes an upgraded connection left open', async (t) => {
+  it('WebSocket: sends 1001 Going Away and closes cleanly', async (t) => {
     const opened = deferred();
-    const server = serve({ port: 0, closeTimeoutMs: 100 }, async (incoming) => {
+    const server = serve({ port: 0, closeTimeoutMs: 2_000 }, async (incoming) => {
       if (incoming.kind !== 'websocket') {
         await incoming.reject(new Response('no', { status: 400 }));
         return;
@@ -398,17 +400,297 @@ describe('serve() close() with a handler that never finishes', () => {
       ws.addEventListener('open', () => opened.resolve());
     });
     const client = WebSocketConnection.connect(`ws://127.0.0.1:${server.port}/ws`);
-    const clientClosed = new Promise<void>((resolve) =>
-      client.addEventListener('close', () => resolve()),
+    const clientClosed = new Promise<{ code: number; wasClean: boolean }>((resolve) =>
+      client.addEventListener('close', (event) => {
+        const close = event as unknown as { code: number; wasClean: boolean };
+        resolve({ code: close.code, wasClean: close.wasClean });
+      }),
     );
     await within(opened.promise, 2_000, 'websocket open');
+    const started = performance.now();
     const report = await within(server.close(), 3_000, 'close()');
-    t.equal(report.timedOut, true);
-    t.ok(
-      report.forced.some((work) => work.kind === 'connection' && work.protocol === 'tcp'),
-      'the upgraded connection was force-closed',
+    t.ok(performance.now() - started < 1_500, 'closed by the closing handshake, not the deadline');
+    t.deepEqual(report, { timedOut: false, forced: [], abandoned: false });
+    t.deepEqual(await within(clientClosed, 2_000, 'client close event'), {
+      code: 1001,
+      wasClean: true,
+    });
+  });
+});
+
+/** Read one HTTP/1.1 response (head plus Content-Length body) from `reader`. */
+async function readH1Response(
+  reader: ReturnType<Socket['split']>[0],
+  pending: { text: string },
+): Promise<string> {
+  for (;;) {
+    const headEnd = pending.text.indexOf('\r\n\r\n');
+    if (headEnd >= 0) {
+      const length = Number(
+        /content-length: *(\d+)/i.exec(pending.text.slice(0, headEnd))?.[1] ?? 0,
+      );
+      const end = headEnd + 4 + length;
+      if (pending.text.length >= end) {
+        const response = pending.text.slice(0, end);
+        pending.text = pending.text.slice(end);
+        return response;
+      }
+    }
+    const chunk = await within(reader.read(), 2_000, 'response read');
+    if (chunk.done) throw new Error('connection closed before a full response');
+    pending.text += new TextDecoder().decode(chunk.value);
+  }
+}
+
+/** Resolve true once `reader` reaches EOF (or a reset), false if it delivers data. */
+async function readsEof(reader: ReturnType<Socket['split']>[0]): Promise<boolean> {
+  try {
+    const chunk = await within(reader.read(), 2_000, 'EOF read');
+    return chunk.done === true;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('timed out')) throw error;
+    return true;
+  }
+}
+
+function h2Frame(type: number, flags: number, streamId: number, payload: Uint8Array): Uint8Array {
+  const frame = new Uint8Array(9 + payload.byteLength);
+  frame[0] = (payload.byteLength >> 16) & 0xff;
+  frame[1] = (payload.byteLength >> 8) & 0xff;
+  frame[2] = payload.byteLength & 0xff;
+  frame[3] = type;
+  frame[4] = flags;
+  new DataView(frame.buffer).setUint32(5, streamId & 0x7fffffff);
+  frame.set(payload, 9);
+  return frame;
+}
+
+/** A GET / request header block using HPACK static-table entries only. */
+const H2_GET_BLOCK = new Uint8Array([
+  0x82, // :method GET
+  0x84, // :path /
+  0x86, // :scheme http
+  0x01, // :authority, literal without indexing (name index 1)
+  0x09,
+  ...enc.encode('localhost'),
+]);
+
+interface H2FrameSeen {
+  type: number;
+  streamId: number;
+  payload: Uint8Array;
+}
+
+/** Collect frames from a raw HTTP/2 connection until `done` holds. */
+async function readH2FramesUntil(
+  reader: ReturnType<Socket['split']>[0],
+  done: (frames: H2FrameSeen[]) => boolean,
+): Promise<H2FrameSeen[]> {
+  const frames: H2FrameSeen[] = [];
+  let buffer = new Uint8Array(0);
+  while (!done(frames)) {
+    const chunk = await within(reader.read(), 3_000, 'h2 frame read');
+    if (chunk.done) break;
+    const merged = new Uint8Array(buffer.byteLength + chunk.value.byteLength);
+    merged.set(buffer);
+    merged.set(chunk.value, buffer.byteLength);
+    buffer = merged;
+    while (buffer.byteLength >= 9) {
+      const length = (buffer[0]! << 16) | (buffer[1]! << 8) | buffer[2]!;
+      if (buffer.byteLength < 9 + length) break;
+      frames.push({
+        type: buffer[3]!,
+        streamId: new DataView(buffer.buffer, buffer.byteOffset).getUint32(5) & 0x7fffffff,
+        payload: buffer.slice(9, 9 + length),
+      });
+      buffer = buffer.slice(9 + length);
+    }
+  }
+  return frames;
+}
+
+describe('serve() graceful close', () => {
+  it('HTTP/1.1: closes an idle keep-alive connection at once', async (t) => {
+    const server = serveHttp({ port: 0, closeTimeoutMs: 5_000 }, async () => new Response('ok'));
+    const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
+    const [reader, writer] = sock.split();
+    try {
+      await writer.write(enc.encode('GET / HTTP/1.1\r\nHost: x\r\n\r\n'));
+      await writer.flush();
+      const response = await readH1Response(reader, { text: '' });
+      t.match(response, /^HTTP\/1\.1 200/);
+      t.match(response, /connection: keep-alive/i, 'the connection stayed open');
+      const started = performance.now();
+      const report = await within(server.close(), 1_000, 'close()');
+      t.ok(performance.now() - started < 500, 'did not wait for closeTimeoutMs');
+      t.deepEqual(report, { timedOut: false, forced: [], abandoned: false });
+      t.equal(await readsEof(reader), true, 'the server closed the idle connection');
+    } finally {
+      sock.close();
+    }
+  });
+
+  it('HTTP/1.1: closes a pooled HttpClient connection at once', async (t) => {
+    const server = serveHttp({ port: 0, closeTimeoutMs: 5_000 }, async () => new Response('ok'));
+    const client = new HttpClient({ protocols: ['http/1.1'] });
+    try {
+      const res = await client.request(`http://127.0.0.1:${server.port}/`);
+      t.equal(await res.text(), 'ok');
+      const started = performance.now();
+      const report = await within(server.close(), 1_000, 'close()');
+      t.ok(performance.now() - started < 500, 'did not wait for closeTimeoutMs');
+      t.deepEqual(report, { timedOut: false, forced: [], abandoned: false });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('HTTP/1.1: finishes an in-flight request with Connection: close', async (t) => {
+    const reached = deferred();
+    const release = deferred();
+    const server = serveHttp({ port: 0, closeTimeoutMs: 5_000 }, async () => {
+      reached.resolve();
+      await release.promise;
+      return new Response('finished');
+    });
+    const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
+    const [reader, writer] = sock.split();
+    try {
+      await writer.write(enc.encode('GET / HTTP/1.1\r\nHost: x\r\n\r\n'));
+      await writer.flush();
+      await within(reached.promise, 2_000, 'handler start');
+      const closed = server.close();
+      await delay(20);
+      release.resolve();
+      const response = await readH1Response(reader, { text: '' });
+      t.match(response, /^HTTP\/1\.1 200/);
+      t.match(response, /connection: close/i, 'the response announces the close');
+      t.ok(response.endsWith('finished'));
+      t.equal(await readsEof(reader), true, 'the server closed after responding');
+      t.deepEqual(await within(closed, 2_000, 'close()'), {
+        timedOut: false,
+        forced: [],
+        abandoned: false,
+      });
+    } finally {
+      sock.close();
+    }
+  });
+
+  it('HTTP/2: closes an idle connection at once', { skip: skipH2 }, async (t) => {
+    const server = serveHttp(
+      { port: 0, tls, closeTimeoutMs: 5_000 },
+      async () => new Response('ok'),
     );
-    await within(clientClosed, 2_000, 'client close event');
+    const client = new HttpClient({ protocols: ['h2'], tls: { rejectUnauthorized: false } });
+    try {
+      const res = await client.request(`https://127.0.0.1:${server.port}/`);
+      t.equal(await res.text(), 'ok');
+      const started = performance.now();
+      const report = await within(server.close(), 1_000, 'close()');
+      t.ok(performance.now() - started < 500, 'did not wait for closeTimeoutMs');
+      t.deepEqual(report, { timedOut: false, forced: [], abandoned: false });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it(
+    'HTTP/2: sends GOAWAY at once, finishes accepted streams, refuses newer ones',
+    { skip: skipH2 },
+    async (t) => {
+      const reached = deferred();
+      const release = deferred();
+      let handled = 0;
+      const server = serveHttp({ port: 0, closeTimeoutMs: 5_000 }, async () => {
+        handled++;
+        reached.resolve();
+        await release.promise;
+        return new Response('done');
+      });
+      const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
+      const [reader, writer] = sock.split();
+      try {
+        const preface = enc.encode('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n');
+        await writer.write(preface);
+        await writer.write(h2Frame(0x4, 0, 0, new Uint8Array(0)));
+        await writer.write(h2Frame(0x1, 0x5, 1, H2_GET_BLOCK));
+        await writer.flush();
+        await within(reached.promise, 2_000, 'handler start');
+        const closed = server.close();
+        const goaway = await readH2FramesUntil(reader, (frames) =>
+          frames.some((f) => f.type === 0x7),
+        );
+        const frame = goaway.find((f) => f.type === 0x7)!;
+        const view = new DataView(frame.payload.buffer, frame.payload.byteOffset);
+        t.equal(view.getUint32(0) & 0x7fffffff, 1, 'GOAWAY names stream 1 as the last stream');
+        t.equal(view.getUint32(4), 0, 'GOAWAY carries NO_ERROR');
+        await writer.write(h2Frame(0x1, 0x5, 3, H2_GET_BLOCK));
+        await writer.flush();
+        const refused = await readH2FramesUntil(reader, (frames) =>
+          frames.some((f) => f.type === 0x3 && f.streamId === 3),
+        );
+        const rst = refused.find((f) => f.type === 0x3 && f.streamId === 3)!;
+        t.equal(
+          new DataView(rst.payload.buffer, rst.payload.byteOffset).getUint32(0),
+          0x7,
+          'REFUSED_STREAM',
+        );
+        release.resolve();
+        const finished = await readH2FramesUntil(reader, (frames) =>
+          frames.some((f) => f.type === 0x0 && f.streamId === 1),
+        );
+        t.ok(
+          finished.some((f) => f.type === 0x1 && f.streamId === 1),
+          'stream 1 got its response',
+        );
+        t.deepEqual(await within(closed, 2_000, 'close()'), {
+          timedOut: false,
+          forced: [],
+          abandoned: false,
+        });
+        t.equal(handled, 1, 'the refused stream never reached the handler');
+      } finally {
+        sock.close();
+      }
+    },
+  );
+
+  it('TLS: a stalled handshake is abandoned at the deadline without leaking', async (t) => {
+    const server = serveHttp({ port: 0, tls, closeTimeoutMs: 100 }, async () => new Response('ok'));
+    const baseline = loop._activeHandleCounts();
+    // Connect but never send a ClientHello: the server waits in SSL_accept.
+    const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: server.port });
+    try {
+      await delay(50);
+      const report = await within(server.close(), 3_000, 'close()');
+      t.equal(report.timedOut, true);
+      t.equal(report.forced[0]?.kind, 'connection');
+      t.equal(report.forced[0]?.protocol, 'tls');
+      t.equal(report.abandoned, false, 'the handshake stopped once aborted');
+      t.equal(await readsEof(sock.split()[0]), true, 'the stalled connection was closed');
+      await delay(250);
+      const after = loop._activeHandleCounts();
+      t.ok(
+        after.reads <= baseline.reads,
+        `no handshake read watch left (${after.reads} > ${baseline.reads})`,
+      );
+      t.ok(after.timers <= baseline.timers, 'no handshake retry timer left');
+    } finally {
+      sock.close();
+    }
+  });
+
+  it('rejects an invalid closeTimeoutMs before binding or loading TLS', (t) => {
+    t.throws(
+      () =>
+        serveHttp(
+          { port: 0, tls: { cert: '/nonexistent', key: '/nonexistent' }, closeTimeoutMs: -5 },
+          async () => new Response(''),
+        ),
+      RangeError,
+      'validated before the certificate is loaded',
+    );
   });
 });
 

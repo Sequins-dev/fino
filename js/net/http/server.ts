@@ -49,6 +49,23 @@
  * await server.close();
  * ```
  *
+ * Shutdown is graceful and bounded. `close()` stops accepting and tells every
+ * connection the server is closing: idle connections close at once, HTTP/1.1
+ * answers in-flight requests with `Connection: close`, HTTP/2 and HTTP/3 send
+ * GOAWAY and refuse newer streams, and WebSockets receive a 1001 Going Away
+ * close frame. Whatever is still running after `closeTimeoutMs` (default
+ * 10 s) has its `request.signal` aborted, its response stream cancelled, and
+ * its connection closed. `close()` resolves with a `ServeCloseReport` naming
+ * anything it had to force. Each request's `request.signal` is also aborted
+ * when its client goes away mid-response.
+ *
+ * Migration: `ServeServer.close()` used to resolve to `undefined`; it now
+ * resolves to a `ServeCloseReport`. Callers that ignore the result need no
+ * change. Code that returns `server.close()` from a function typed
+ * `Promise<void>`, or that implements `ServeServer`, should `await` it or
+ * return a `ServeCloseReport` (`{ timedOut: false, forced: [], abandoned: false }`
+ * for a server with nothing to drain).
+ *
  * Learn more:
  * - HTTP semantics: https://www.rfc-editor.org/rfc/rfc9110
  * - HTTP/1.1 messaging: https://www.rfc-editor.org/rfc/rfc9112
@@ -203,10 +220,14 @@ export interface ServeServer {
   /** Resolves when all requested listeners, including the optional HTTP/3 listener, are ready. */
   readonly ready: Promise<void>;
   /**
-   * Stop accepting, close the listener, release TLS state, and resolve once
-   * in-flight connections finish, waiting at most `closeTimeoutMs`. Work
-   * still running then is aborted and its connections are closed; the report
-   * names it. Safe to call more than once; later calls return the same report.
+   * Stop accepting, close the listener, release TLS state, close idle
+   * connections, and resolve once in-flight connections finish, waiting at
+   * most `closeTimeoutMs`. Work still running then is aborted and its
+   * connections are closed; the report names it. Safe to call more than once;
+   * later calls return the same report.
+   *
+   * Changed: this resolved to `undefined` before `ServeCloseReport` existed.
+   * Implementers of `ServeServer` must now resolve with a report.
    */
   close(): Promise<ServeCloseReport>;
   /** Closes the server; enables `await using` disposal. */
@@ -543,6 +564,7 @@ function _makeAcceptAdapter(
   handler: ServerAcceptHandler,
   protocol: HttpProtocol,
   transport: HttpTransport,
+  drain: DrainGroup,
   addresses?: {
     localAddress?: unknown;
     remoteAddress?: unknown;
@@ -580,6 +602,7 @@ function _makeAcceptAdapter(
             accept(options?: WebSocketAcceptOptions): Promise<WebSocketConnection> {
               assertPending('accept');
               const socket = WebSocketConnection.accept(request, options);
+              _goAwayOnClose(socket, drain);
               decision = 'accepted';
               result = socket;
               return Promise.resolve(socket);
@@ -606,7 +629,7 @@ function _makeAcceptAdapter(
               return Promise.resolve(accepted);
             },
           };
-    await handler(incoming, session);
+    await drain.trackHandler(Promise.resolve(handler(incoming, session)));
     if (decision === 'pending') throw new Error('HTTP incoming handler did not accept or reject');
     if (decision === 'accepted' && kind === 'request' && !responded)
       throw new Error('Accepted HTTP request did not respond');
@@ -618,6 +641,7 @@ function _makeWebTransportAcceptAdapter(
   handler: ServerAcceptHandler,
   protocol: HttpProtocol,
   transport: HttpTransport,
+  drain: DrainGroup,
   addresses?: {
     localAddress?: unknown;
     remoteAddress?: unknown;
@@ -651,11 +675,28 @@ function _makeWebTransportAcceptAdapter(
         return Promise.resolve(webtransport);
       },
     };
-    await handler(incoming, session);
+    await drain.trackHandler(Promise.resolve(handler(incoming, session)));
     if (decision === 'pending') throw new Error('HTTP incoming handler did not accept or reject');
     if (result === null) throw new Error('HTTP incoming handler did not produce a response');
     return result;
   };
+}
+/**
+ * When the server starts closing, send an accepted WebSocket a 1001 Going Away
+ * close frame (once it is open), so the client sees a clean closing handshake
+ * rather than a dropped connection. The connection is force-closed only if
+ * the handshake has not finished by the close deadline.
+ */
+function _goAwayOnClose(socket: WebSocketConnection, drain: DrainGroup): void {
+  const goAway = () => {
+    if (socket.readyState === WebSocketConnection.OPEN) {
+      void socket._closeGoingAway('Server shutting down').catch(() => {});
+    } else if (socket.readyState === WebSocketConnection.CONNECTING) {
+      socket.addEventListener('open', goAway, { once: true });
+    }
+  };
+  const cancel = drain.onClosing(goAway);
+  socket.addEventListener('close', cancel, { once: true });
 }
 const _h1Driver = new H1ServerDriver();
 const _h2Driver = new H2ServerDriver();
@@ -710,6 +751,10 @@ function _quicCaFromTls(ca: string | undefined): { file: string } | undefined {
  * ```
  */
 export function serve(options: ServeOptions, handler: ServerAcceptHandler): ServeServer {
+  const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
+  if (!Number.isFinite(closeTimeoutMs) || closeTimeoutMs < 0) {
+    throw new RangeError('serve: closeTimeoutMs must be a non-negative finite number');
+  }
   if (options.h3 !== undefined && options.h3 !== false) {
     if (options.tls === undefined) throw new Error('serve: h3 requires tls certificate and key');
     requireH3();
@@ -745,11 +790,6 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
   let closing = false;
   let closePromise: Promise<ServeCloseReport> | null = null;
   const drain = new DrainGroup();
-  const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
-  if (!Number.isFinite(closeTimeoutMs) || closeTimeoutMs < 0) {
-    tcpServer.close();
-    throw new RangeError('serve: closeTimeoutMs must be a non-negative finite number');
-  }
   if (boundAddress.family !== 'ipv4' && boundAddress.family !== 'ipv6') {
     for (const callback of tlsCallbacks) {
       try {
@@ -785,7 +825,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
       tls?: TlsPeerInfo | null;
     },
   ): ServerHandler {
-    return _makeAcceptAdapter(handler, protocol, transport, addresses);
+    return _makeAcceptAdapter(handler, protocol, transport, drain, addresses);
   }
   function _webTransportHandlerFor(
     protocol: HttpProtocol,
@@ -796,7 +836,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
       tls?: TlsPeerInfo | null;
     },
   ): H3WebTransportHandler {
-    return _makeWebTransportAcceptAdapter(handler, protocol, transport, addresses);
+    return _makeWebTransportAcceptAdapter(handler, protocol, transport, drain, addresses);
   }
   const h3Options = options.h3;
   let h3Server: H3Server | null = null;
@@ -876,7 +916,11 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
         const connSignal = tracked.signal;
         let connPromise: Promise<void>;
         if (sslCtx !== null) {
-          connPromise = raceAbort(TlsSocket.accept(tcpConn.fd, sslCtx), connSignal).then(
+          connPromise = TlsSocket.accept(
+            tcpConn.fd,
+            sslCtx,
+            connSignal as unknown as AbortSignal,
+          ).then(
             async function handleTlsConn(tlsConn) {
               forceClose = () => tlsConn.close();
               const proto = tlsConn.negotiatedProtocol;
@@ -927,7 +971,11 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
           connPromise = (async function handleConn() {
             const [reader, writer] = tcpConn.split();
             if (h2Available) {
-              const preface = await raceAbort(reader.peek(24), connSignal);
+              // A connection that has sent nothing yet is idle: closing ends it.
+              const preface = await raceAbort(
+                raceAbort(reader.peek(24), connSignal),
+                drain.closing,
+              );
               if (_isH2Preface(preface)) {
                 await _h2Driver.run(
                   reader,

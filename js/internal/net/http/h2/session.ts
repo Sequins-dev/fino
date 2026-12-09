@@ -41,6 +41,7 @@ import {
   h2Available,
   NGHTTP2_FRAME_TYPE_HEADERS,
   NGHTTP2_FRAME_TYPE_DATA,
+  NGHTTP2_FRAME_TYPE_GOAWAY,
   NGHTTP2_DATA_FLAG_EOF,
   NGHTTP2_DATA_FLAG_NO_END_STREAM,
   NGHTTP2_ERR_DEFERRED,
@@ -54,6 +55,9 @@ import {
   buildNvArray,
   buildSettingsArray,
 } from './bindings.ts';
+// Offsets into nghttp2_goaway, after its 16-byte nghttp2_frame_hd.
+const GOAWAY_LAST_STREAM_ID = 16;
+const GOAWAY_ERROR_CODE = 20;
 /**
  * Re-export helpers for building nghttp2 name/value and settings arrays.
  *
@@ -126,14 +130,20 @@ export interface H2StreamCallbacks {
    * Called after nghttp2 receives a complete frame.
    *
    * `frameType` and `frameFlags` are the raw nghttp2 numeric values for the
-   * completed frame.
+   * completed frame. For GOAWAY, `goaway` carries the peer's last-stream-id
+   * and error code; streams at or below that id may still complete.
    *
    * ```ts
    * const callbacks = { onBeginHeaders() {}, onHeader() {}, onFrameRecv(streamId, frameType, frameFlags) { void streamId; void frameType; void frameFlags; }, onDataChunk() {}, onStreamClose() {} };
    * callbacks.onFrameRecv(1, 0x01, 0x04);
    * ```
    */
-  onFrameRecv(streamId: number, frameType: number, frameFlags: number): void;
+  onFrameRecv(
+    streamId: number,
+    frameType: number,
+    frameFlags: number,
+    goaway?: { lastStreamId: number; errorCode: number },
+  ): void;
   /**
    * Called for one received DATA chunk.
    *
@@ -601,7 +611,16 @@ export class Nghttp2Session {
         _userData: ArrayBuffer,
       ) {
         const { streamId, type, flags } = readFrameHd(frame);
-        cb.onFrameRecv(streamId, type, flags);
+        if (type === NGHTTP2_FRAME_TYPE_GOAWAY) {
+          // nghttp2_goaway: the 16-byte frame header, then int32
+          // last_stream_id and uint32 error_code.
+          cb.onFrameRecv(streamId, type, flags, {
+            lastStreamId: Pointer.readI32(frame, GOAWAY_LAST_STREAM_ID) as number,
+            errorCode: Pointer.readU32(frame, GOAWAY_ERROR_CODE) as number,
+          });
+        } else {
+          cb.onFrameRecv(streamId, type, flags);
+        }
         return 0;
       },
     );
