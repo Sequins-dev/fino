@@ -537,8 +537,10 @@ interface DatabaseStoreShared {
   readonly ownsDb: boolean;
 }
 
+/** SQLITE_BUSY, including its extended codes (the low byte is the primary). */
 function isBusy(error: unknown): boolean {
-  return (error as { code?: unknown } | null)?.code === SQLITE_BUSY;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'number' && (code & 0xff) === SQLITE_BUSY;
 }
 
 class DatabaseStoreImpl implements DatabaseStore {
