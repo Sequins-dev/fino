@@ -122,10 +122,9 @@ describe('tensor realization', () => {
   it('reads back by realizing implicitly', async (t) => {
     using x = fromValues(cpu, [1, 4], [2], 'f32');
     using y = unary('sqrt', x);
+    using sum = binary('add', y, 1);
     t.equal(
-      await binary('add', y, 1)
-        .item()
-        .catch((error: Error) => error.message),
+      await sum.item().catch((error: Error) => error.message),
       'item() needs exactly one element, not shape [2]',
     );
     t.deepEqual(await floats(y), [1, 2]);
@@ -134,18 +133,25 @@ describe('tensor realization', () => {
       Array.from(await y.bytes()),
       Array.from(new Uint8Array(new Float32Array([1, 2]).buffer)),
     );
-    t.equal(await full(cpu, [], 7, 'i32').item(), 7);
+    // Disposed, not left to the collector: a later test's buffer count would
+    // change whenever garbage collection happened to free it.
+    using seven = full(cpu, [], 7, 'i32');
+    t.equal(await seven.item(), 7);
   });
 
   it('realizes nothing and leaks nothing when an operation fails', async (t) => {
     const pool = poolFor(cpu);
-    const baseline = pool.stats().live;
-    const x = fromValues(cpu, [1, 2], [2], 'f32');
+    // Buffers taken and not returned by disposal. The collector freeing an
+    // earlier test's leftover moves a buffer from live to leaked, so the sum
+    // does not depend on when garbage collection runs.
+    const held = () => pool.stats().live + pool.stats().leaked;
+    const baseline = held();
+    using x = fromValues(cpu, [1, 2], [2], 'f32');
     const good = unary('exp', x);
-    const bad = compose('test.fail', [good]);
+    using bad = compose('test.fail', [good]);
     await t.rejects(() => realize(good, bad), /the device refused/);
     t.notOk(good.realized, 'a failure realizes none of the targets');
-    t.equal(pool.stats().live, baseline);
+    t.equal(held(), baseline);
     await realize(good);
     t.ok(good.realized);
     good.dispose();
