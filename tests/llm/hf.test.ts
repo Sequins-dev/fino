@@ -1,0 +1,509 @@
+/**
+ * Hugging Face model files: `internal:llm/files` and `internal:llm/hf`.
+ *
+ * A model's files come from a directory or a hub repository pinned to one
+ * commit, and a hub file is downloaded only when it is read, once. Reading
+ * metadata fetches only the small JSON files; opening the checkpoint fetches
+ * the index and then each shard. Every way the files can rule a model out
+ * (remote code, pickled or adapter-only weights, unsupported pooling) throws
+ * an `UnsupportedModelError` naming the piece, and malformed files throw a
+ * `ModelFileError` naming the file.
+ */
+import { describe, it } from 'fino:test/test';
+import { MemoryFileSystem } from 'fino:file/memory';
+import { tensor } from 'fino:tensor';
+import { encodeSafetensors } from 'fino:tensor/io';
+import type { HubFile, HubFileInfo, RepoRef } from 'fino:model/hub';
+import { ModelFileError, UnsupportedModelError } from 'internal:llm/errors';
+import { hubModelFiles, localModelFiles, type ModelHub } from 'internal:llm/files';
+import { hfWeights, openHfCheckpoint, readHfMetadata } from 'internal:llm/hf';
+
+const encode = (value: unknown) =>
+  new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value));
+
+async function caught(fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await fn();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected a rejection');
+}
+
+async function unsupported(fn: () => Promise<unknown>): Promise<UnsupportedModelError> {
+  const error = await caught(fn);
+  if (!(error instanceof UnsupportedModelError)) throw error;
+  return error;
+}
+
+async function fileError(fn: () => Promise<unknown>): Promise<ModelFileError> {
+  const error = await caught(fn);
+  if (!(error instanceof ModelFileError)) throw error;
+  return error;
+}
+
+type Repo = Record<string, Uint8Array | unknown>;
+
+/** A sharded two-tensor model with every metadata file. */
+async function fullRepo(): Promise<Repo> {
+  using a = tensor([1, 2], { dtype: 'f32' });
+  using b = tensor([3, 4, 5], { dtype: 'f32' });
+  return {
+    'config.json': { model_type: 'llama', architectures: ['LlamaForCausalLM'], eos_token_id: 2 },
+    'generation_config.json': {
+      bos_token_id: 1,
+      eos_token_id: [2, 32000, 2],
+      pad_token_id: null,
+      do_sample: true,
+      temperature: 0.6,
+      top_p: 0.9,
+      top_k: 50,
+      repetition_penalty: 1.1,
+      max_new_tokens: 256,
+    },
+    'tokenizer_config.json': {
+      bos_token: '<s>',
+      eos_token: { content: '</s>', lstrip: false },
+      unk_token: null,
+      add_bos_token: true,
+      chat_template: 'from tokenizer_config',
+    },
+    'tokenizer.json': { model: { type: 'BPE' } },
+    'model.safetensors.index.json': {
+      metadata: { total_size: 20 },
+      weight_map: { a: 'model-00001-of-00002.safetensors', b: 'model-00002-of-00002.safetensors' },
+    },
+    'model-00001-of-00002.safetensors': await encodeSafetensors({ a }),
+    'model-00002-of-00002.safetensors': await encodeSafetensors({ b }),
+    'pytorch_model.bin': new Uint8Array([0x80, 0x02]),
+  };
+}
+
+async function writeRepo(fs: MemoryFileSystem, dir: string, repo: Repo): Promise<void> {
+  await fs.mkdir(dir);
+  const made = new Set([dir]);
+  for (const [name, value] of Object.entries(repo)) {
+    const parts = name.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      const sub = `${dir}/${parts.slice(0, i).join('/')}`;
+      if (!made.has(sub)) {
+        await fs.mkdir(sub);
+        made.add(sub);
+      }
+    }
+    await fs.writeFile(`${dir}/${name}`, value instanceof Uint8Array ? value : encode(value));
+  }
+}
+
+/** A local model directory holding `repo`. */
+async function local(repo: Repo) {
+  const fs = new MemoryFileSystem();
+  await writeRepo(fs, '/model', repo);
+  return localModelFiles('/model', { fs });
+}
+
+/** A fake hub serving `repo` at commit `c0ffee`, recording what it is asked for. */
+class FakeHub implements ModelHub {
+  readonly fs = new MemoryFileSystem();
+  readonly downloads: string[] = [];
+  readonly refs: RepoRef[] = [];
+  resolves = 0;
+  failNext = new Set<string>();
+  #repo: Repo;
+
+  constructor(repo: Repo) {
+    this.#repo = repo;
+  }
+
+  async init(): Promise<this> {
+    await writeRepo(this.fs, '/blobs', this.#repo);
+    return this;
+  }
+
+  async resolveRevision(ref: RepoRef): Promise<string> {
+    this.resolves++;
+    this.refs.push(ref);
+    return 'c0ffee';
+  }
+
+  async listFiles(ref: RepoRef): Promise<HubFileInfo[]> {
+    this.refs.push(ref);
+    return Object.keys(this.#repo).map((name) => ({ name, size: null, sha256: null }));
+  }
+
+  async download(ref: RepoRef, name: string): Promise<HubFile> {
+    this.refs.push(ref);
+    this.downloads.push(name);
+    await Promise.resolve();
+    if (this.failNext.delete(name)) throw new Error(`transfer of ${name} failed`);
+    return {
+      type: 'model',
+      repo: ref.repo,
+      revision: ref.revision ?? 'main',
+      commit: 'c0ffee',
+      name,
+      path: `/blobs/${name}`,
+      sha256: '',
+      size: 0,
+      cached: false,
+    };
+  }
+}
+
+describe('model files', () => {
+  it('lists a directory two levels deep, skipping hidden entries', async (t) => {
+    const files = await local({
+      'config.json': {},
+      '1_Pooling/config.json': {},
+      'a/b/too-deep.json': {},
+      '.git/HEAD': 'x',
+      '.hidden': 'x',
+    });
+    t.deepEqual(files.names, ['1_Pooling/config.json', 'config.json']);
+    t.ok(files.has('1_Pooling/config.json'));
+    t.equal(await files.path('config.json'), '/model/config.json');
+    const error = await fileError(() => files.path('nope.json'));
+    t.equal(error.code, 'missing');
+    t.equal(error.file, 'nope.json');
+  });
+
+  it('pins a hub repository to one commit and downloads each file once, on demand', async (t) => {
+    const hub = await new FakeHub(await fullRepo()).init();
+    const files = await hubModelFiles(hub, { repo: 'org/model', revision: 'main' }, { fs: hub.fs });
+    t.equal(files.label, 'org/model@c0ffee');
+    t.equal(hub.resolves, 1);
+    t.deepEqual(hub.downloads, [], 'listing downloads nothing');
+    const [first, second] = await Promise.all([
+      files.path('config.json'),
+      files.path('config.json'),
+    ]);
+    t.equal(first, '/blobs/config.json');
+    t.equal(second, first);
+    t.deepEqual(hub.downloads, ['config.json'], 'concurrent requests share one download');
+    t.ok(
+      hub.refs.slice(1).every((ref) => ref.revision === 'c0ffee'),
+      'every call after resolving names the commit',
+    );
+    t.equal((await fileError(() => files.path('absent.json'))).code, 'missing');
+    t.deepEqual(hub.downloads, ['config.json'], 'an unlisted file is never requested');
+
+    hub.failNext.add('tokenizer.json');
+    t.match(String(await caught(() => files.path('tokenizer.json'))), /transfer of tokenizer/);
+    t.equal(await files.path('tokenizer.json'), '/blobs/tokenizer.json', 'a failure is retried');
+  });
+});
+
+describe('readHfMetadata', () => {
+  it('reads a full repository', async (t) => {
+    const meta = await readHfMetadata(await local(await fullRepo()));
+    t.equal(meta.config.model_type, 'llama');
+    t.deepEqual(meta.weights, { kind: 'sharded', file: 'model.safetensors.index.json' });
+    t.equal(meta.tokenizerFile, 'tokenizer.json');
+    t.deepEqual(meta.specialTokens, { bos: '<s>', eos: '</s>', pad: null, unk: null });
+    t.equal(meta.addBos, true);
+    t.equal(meta.addEos, null);
+    t.equal(meta.bosTokenId, 1);
+    t.deepEqual(meta.eosTokenIds, [2, 32000], 'generation_config wins, deduplicated');
+    t.equal(meta.padTokenId, null);
+    t.deepEqual(meta.sampling, {
+      temperature: 0.6,
+      topP: 0.9,
+      topK: 50,
+      repetitionPenalty: 1.1,
+      maxNewTokens: 256,
+      doSample: true,
+    });
+    t.deepEqual([...meta.chatTemplates], [['default', 'from tokenizer_config']]);
+    t.equal(meta.pooling, null);
+  });
+
+  it('falls back to config.json ids and treats other files as optional', async (t) => {
+    using w = tensor([1], { dtype: 'f32' });
+    const meta = await readHfMetadata(
+      await local({
+        'config.json': { bos_token_id: 0, eos_token_id: 3 },
+        'model.safetensors': await encodeSafetensors({ w }),
+      }),
+    );
+    t.deepEqual(meta.weights, { kind: 'single', file: 'model.safetensors' });
+    t.equal(meta.bosTokenId, 0);
+    t.deepEqual(meta.eosTokenIds, [3]);
+    t.equal(meta.generationConfig, null);
+    t.equal(meta.tokenizerConfig, null);
+    t.equal(meta.tokenizerFile, null);
+    t.deepEqual(meta.sampling, {});
+    t.equal(meta.chatTemplates.size, 0);
+  });
+
+  it('prefers chat_template.jinja, then chat_template.json, and reads named templates', async (t) => {
+    const base = await fullRepo();
+    let meta = await readHfMetadata(
+      await local({
+        ...base,
+        'chat_template.jinja': '{{ messages }}',
+        'chat_template.json': { chat_template: 'from json' },
+      }),
+    );
+    t.deepEqual([...meta.chatTemplates], [['default', '{{ messages }}']]);
+    meta = await readHfMetadata(
+      await local({ ...base, 'chat_template.json': { chat_template: 'from json' } }),
+    );
+    t.deepEqual([...meta.chatTemplates], [['default', 'from json']]);
+    meta = await readHfMetadata(
+      await local({
+        ...base,
+        'tokenizer_config.json': {
+          chat_template: [
+            { name: 'default', template: 'chat' },
+            { name: 'tool_use', template: 'tools' },
+          ],
+        },
+      }),
+    );
+    t.deepEqual(
+      [...meta.chatTemplates],
+      [
+        ['default', 'chat'],
+        ['tool_use', 'tools'],
+      ],
+    );
+  });
+
+  it('reads sentence-transformers pooling', async (t) => {
+    const base = await fullRepo();
+    const modules = [
+      { idx: 0, name: '0', path: '', type: 'sentence_transformers.models.Transformer' },
+      { idx: 1, name: '1', path: '1_Pooling', type: 'sentence_transformers.models.Pooling' },
+      { idx: 2, name: '2', path: '2_Normalize', type: 'sentence_transformers.models.Normalize' },
+    ];
+    const meta = await readHfMetadata(
+      await local({
+        ...base,
+        'modules.json': modules,
+        '1_Pooling/config.json': {
+          word_embedding_dimension: 384,
+          pooling_mode_cls_token: false,
+          pooling_mode_mean_tokens: true,
+          include_prompt: false,
+        },
+      }),
+    );
+    t.deepEqual(meta.pooling, { mode: 'mean', includePrompt: false, normalize: true });
+
+    const cases: [string, Repo, string][] = [
+      [
+        'several modes',
+        {
+          '1_Pooling/config.json': { pooling_mode_cls_token: true, pooling_mode_max_tokens: true },
+        },
+        'several pooling modes',
+      ],
+      ['no mode', { '1_Pooling/config.json': {} }, 'enables no pooling mode'],
+      [
+        'weighted mean',
+        {
+          '1_Pooling/config.json': {
+            pooling_mode_mean_tokens: true,
+            pooling_mode_weightedmean_tokens: true,
+          },
+        },
+        'pooling_mode_weightedmean_tokens is not supported',
+      ],
+      [
+        'a Dense module',
+        {
+          'modules.json': [
+            ...modules,
+            { idx: 3, name: '3', path: '3_Dense', type: 'sentence_transformers.models.Dense' },
+          ],
+          '1_Pooling/config.json': { pooling_mode_cls_token: true },
+        },
+        'module sentence_transformers.models.Dense is not supported',
+      ],
+      [
+        'no Pooling module',
+        { 'modules.json': [modules[0]], '1_Pooling/config.json': {} },
+        'has no Pooling module',
+      ],
+    ];
+    for (const [name, extra, pattern] of cases) {
+      const error = await unsupported(async () =>
+        readHfMetadata(await local({ ...base, 'modules.json': modules, ...extra })),
+      );
+      t.equal(error.missing.kind, 'config-value', name);
+      t.ok(error.message.includes(pattern), `${name}: ${error.message}`);
+    }
+  });
+
+  it('refuses models that need remote code', async (t) => {
+    const base = await fullRepo();
+    let error = await unsupported(async () =>
+      readHfMetadata(
+        await local({
+          ...base,
+          'config.json': { auto_map: { AutoModelForCausalLM: 'modeling_x.XForCausalLM' } },
+        }),
+      ),
+    );
+    t.deepEqual(error.missing, {
+      kind: 'remote-code',
+      name: 'AutoModelForCausalLM=modeling_x.XForCausalLM',
+    });
+    t.match(error.message, /trust_remote_code/);
+    error = await unsupported(async () =>
+      readHfMetadata(
+        await local({
+          ...base,
+          'tokenizer_config.json': { auto_map: { AutoTokenizer: ['tok.XTokenizer', null] } },
+        }),
+      ),
+    );
+    t.equal(error.missing.kind, 'remote-code');
+    t.match(error.message, /tokenizer_config\.json sets auto_map/);
+  });
+
+  it('decides where the weights are, refusing what is not loaded', async (t) => {
+    const config = { 'config.json': {} };
+    const pickle = await unsupported(async () =>
+      readHfMetadata(await local({ ...config, 'pytorch_model.bin': new Uint8Array(1) })),
+    );
+    t.deepEqual(pickle.missing, { kind: 'weights', name: 'pytorch_model.bin' });
+    t.match(pickle.message, /safetensors/);
+    const sharded = await unsupported(async () =>
+      readHfMetadata(
+        await local({ ...config, 'pytorch_model.bin.index.json': {}, 'x/model.safetensors': {} }),
+      ),
+    );
+    t.equal(sharded.missing.name, 'pytorch_model.bin.index.json');
+    const adapter = await unsupported(async () =>
+      readHfMetadata(
+        await local({ ...config, 'adapter_config.json': {}, 'adapter_model.safetensors': {} }),
+      ),
+    );
+    t.deepEqual(adapter.missing, { kind: 'weights', name: 'adapter_config.json' });
+    const stray = await fileError(async () =>
+      readHfMetadata(await local({ ...config, 'weights.safetensors': {} })),
+    );
+    t.equal(stray.code, 'missing');
+    t.match(stray.message, /weights\.safetensors/);
+    const none = await fileError(async () => readHfMetadata(await local(config)));
+    t.match(none.message, /has no weights/);
+    t.deepEqual(
+      hfWeights(
+        await local({ ...config, 'model.safetensors': {}, 'model.safetensors.index.json': {} }),
+      ),
+      {
+        kind: 'single',
+        file: 'model.safetensors',
+      },
+    );
+  });
+
+  it('refuses malformed files by name', async (t) => {
+    const base = await fullRepo();
+    const cases: [string, Repo, string, string][] = [
+      ['no config', { 'config.json': undefined }, 'missing', 'config.json'],
+      ['config not JSON', { 'config.json': '{' }, 'syntax', 'config.json'],
+      ['duplicate member', { 'config.json': '{"a":1,"a":2}' }, 'syntax', 'config.json'],
+      ['config not an object', { 'config.json': '[1]' }, 'structure', 'config.json'],
+      [
+        'bad eos',
+        { 'generation_config.json': { eos_token_id: ['x'] } },
+        'structure',
+        'generation_config.json',
+      ],
+      [
+        'bad temperature',
+        { 'generation_config.json': { temperature: -1 } },
+        'structure',
+        'generation_config.json',
+      ],
+      [
+        'bad add_bos_token',
+        { 'tokenizer_config.json': { add_bos_token: 'yes' } },
+        'structure',
+        'tokenizer_config.json',
+      ],
+      [
+        'bad bos_token',
+        { 'tokenizer_config.json': { bos_token: 5 } },
+        'structure',
+        'tokenizer_config.json',
+      ],
+      [
+        'bad template list',
+        { 'tokenizer_config.json': { chat_template: [{ name: 'x' }] } },
+        'structure',
+        'tokenizer_config.json',
+      ],
+      [
+        'duplicate template',
+        {
+          'tokenizer_config.json': {
+            chat_template: [
+              { name: 'x', template: '1' },
+              { name: 'x', template: '2' },
+            ],
+          },
+        },
+        'structure',
+        'tokenizer_config.json',
+      ],
+      [
+        'template json without template',
+        { 'chat_template.json': {} },
+        'structure',
+        'chat_template.json',
+      ],
+    ];
+    for (const [name, change, code, file] of cases) {
+      const repo: Repo = { ...base, ...change };
+      for (const key of Object.keys(repo)) if (repo[key] === undefined) delete repo[key];
+      const error = await fileError(async () => readHfMetadata(await local(repo)));
+      t.equal(error.code, code, name);
+      t.equal(error.file, file, name);
+    }
+    const fs = new MemoryFileSystem();
+    await writeRepo(fs, '/m', base);
+    await fs.writeFile('/m/config.json', new Uint8Array([0x7b, 0xff, 0x7d]));
+    const error = await fileError(async () => readHfMetadata(await localModelFiles('/m', { fs })));
+    t.equal(error.code, 'syntax');
+    t.match(error.message, /UTF-8/);
+  });
+});
+
+describe('openHfCheckpoint', () => {
+  it('fetches metadata, then the index and only the shards it names', async (t) => {
+    const hub = await new FakeHub(await fullRepo()).init();
+    const files = await hubModelFiles(hub, { repo: 'org/model' }, { fs: hub.fs });
+    await readHfMetadata(files);
+    t.deepEqual(
+      [...hub.downloads].sort(),
+      ['config.json', 'generation_config.json', 'tokenizer_config.json'],
+      'metadata fetches no weights and not the tokenizer',
+    );
+    hub.downloads.length = 0;
+    await using checkpoint = await openHfCheckpoint(files);
+    t.deepEqual(hub.downloads, [
+      'model.safetensors.index.json',
+      'model-00001-of-00002.safetensors',
+      'model-00002-of-00002.safetensors',
+    ]);
+    t.ok(!hub.downloads.includes('pytorch_model.bin'), 'the pickle is never fetched');
+    t.deepEqual(Array.from(new Float32Array((await checkpoint.readTensor('b')).buffer)), [3, 4, 5]);
+  });
+
+  it('opens a single-file local checkpoint', async (t) => {
+    using w = tensor([7, 8], { dtype: 'f32' });
+    const files = await local({
+      'config.json': {},
+      'model.safetensors': await encodeSafetensors({ w }),
+    });
+    await using checkpoint = await openHfCheckpoint(files);
+    t.equal(checkpoint.index, null);
+    t.deepEqual(
+      checkpoint.tensors.map((info) => info.name),
+      ['w'],
+    );
+  });
+});
