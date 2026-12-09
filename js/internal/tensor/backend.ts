@@ -268,8 +268,15 @@ export interface DeviceBackend {
    *
    * Optional: without it, the engine composes the same write from ordinary
    * operations and `indexAxis`, so a backend gains only speed by adding it.
+   * A backend that takes only so many axes says so in `maxCopyAtRank`.
    */
   copyAt?(x: TensorDesc, starts: TensorDesc, out: TensorDesc, stream: Stream): void;
+  /**
+   * The most axes `copyAt` takes. The engine composes the write of an
+   * update of more axes as it does without `copyAt`, so it is only slower.
+   * Absent, `copyAt` takes any rank.
+   */
+  readonly maxCopyAtRank?: number;
   /**
    * Run an elementwise operation into `out`.
    *

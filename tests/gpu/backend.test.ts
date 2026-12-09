@@ -11,12 +11,14 @@ import { describe, it } from 'fino:test/test';
 import { GpuBackend, gpuProvider } from 'internal:gpu/backend';
 import { createFakeDriver } from 'internal:gpu/fake';
 import { openMetalDriver } from 'internal:gpu/metal';
+import { MAX_STRIDED_RANK } from 'internal:kernel/templates/structural';
 import type { DeviceBackend, Stream, TensorDesc } from 'internal:tensor/backend';
 import { formatReport, runConformance, type ConformanceReport } from 'internal:tensor/conformance';
 import { backendFor } from 'internal:tensor/create';
 import type { DType } from 'internal:tensor/dtype';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry } from 'internal:tensor/registry';
+import { MAX_RANK } from 'internal:tensor/shape';
 import { unexplainedSkips } from './conformance.ts';
 
 const metal = openMetalDriver();
@@ -337,6 +339,22 @@ describe('GPU backend', () => {
         return out;
       },
       'copying a scalar, which has no start',
+    );
+    gpu.dispose();
+  });
+
+  it('states the copyAt rank limit, which every tensor rank fits', (t) => {
+    const gpu = fake();
+    t.equal(gpu.maxCopyAtRank, MAX_STRIDED_RANK);
+    // sliceUpdate composes a higher-rank update from indexAxis instead.
+    t.ok(MAX_RANK <= gpu.maxCopyAtRank, 'no tensor has more axes than copyAt takes');
+    const shape = new Array<number>(gpu.maxCopyAtRank + 1).fill(2);
+    const x = tensor(gpu, 'f32', new Float32Array(2 ** shape.length), shape);
+    const out = tensor(gpu, 'f32', new Float32Array(2 ** shape.length), shape);
+    const starts = tensor(gpu, 'i32', new Int32Array(shape.length), [shape.length]);
+    t.throws(
+      () => gpu.copyAt(x, starts, out, gpu.defaultStream),
+      /views of up to 8 uncollapsible axes, not 9/,
     );
     gpu.dispose();
   });

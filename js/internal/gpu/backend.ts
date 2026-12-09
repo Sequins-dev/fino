@@ -379,6 +379,8 @@ export class GpuBackend implements DeviceBackend {
   readonly driver: GpuDriver;
   readonly cache: KernelCache;
   readonly defaultStream: Stream;
+  /** `copyAt` indexes the window by its output axes, which never collapse. */
+  readonly maxCopyAtRank = MAX_STRIDED_RANK;
   #streams = new Map<number, StreamState>();
   #events = 0;
   #disposed = false;

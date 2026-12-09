@@ -294,6 +294,63 @@ for (const device of DEVICES) {
       }
     });
 
+    it('updates a base of more axes than copyAt takes through the row index', async (t) => {
+      // No tensor exceeds MAX_RANK, which every copyAt takes today, so lower
+      // this backend's limit below the base's rank for the test.
+      const own = Object.getOwnPropertyDescriptor(backend, 'maxCopyAtRank');
+      Object.defineProperty(backend, 'maxCopyAtRank', { value: 2, configurable: true });
+      try {
+        const shape = [2, 3, 4];
+        const original = Array.from({ length: 24 }, (_, i) => i);
+        // The block [2, 1, 2] at [0, 1, 1].
+        const expected = original.slice();
+        for (const [flat, v] of [
+          [5, -1],
+          [6, -2],
+          [17, -3],
+          [18, -4],
+        ] as const)
+          expected[flat] = v;
+        using value = f32([-1, -2, -3, -4], [2, 1, 2]);
+        using base = f32(original, shape);
+        using offsets = i32([0, 1, 1], [3]);
+        await realize(base, value, offsets);
+        using copied = sliceUpdate(base, value, [0, 1, 1]);
+        t.deepEqual(await values(copied), expected);
+        using byTensor = sliceUpdate(base, value, offsets);
+        const ops = planOf(byTensor).nodes.map((node) => node.op);
+        t.ok(ops.length > 1, `the row index is computed on the device: ${ops.join(', ')}`);
+        t.equal(ops.at(-1), 'sliceUpdate');
+        t.deepEqual(await values(byTensor), expected, 'tensor offsets take the same path');
+        t.deepEqual(await values(base), original, 'the base is unchanged');
+
+        const donated = f32(original, shape);
+        await realize(donated);
+        const storage = donated.node.array!.storage;
+        using inPlace = sliceUpdate(donated, value, [0, 1, 1], { donate: true });
+        await realize(inPlace);
+        t.equal(inPlace.node.array!.storage, storage, 'the update wrote the donated storage');
+        t.deepEqual(await values(inPlace), expected);
+
+        // An update within the limit still writes the window in one copyAt.
+        using flat = f32(original.slice(0, 6), [2, 3]);
+        using nine = f32([9], [1, 1]);
+        await realize(flat, nine);
+        using narrow = sliceUpdate(flat, nine, [1, 1]);
+        if (typeof backend.copyAt === 'function') {
+          t.deepEqual(
+            planOf(narrow).nodes.map((node) => node.op),
+            ['upload', 'sliceUpdate'],
+            'a base within the limit is one copyAt',
+          );
+        }
+        t.deepEqual(await values(narrow), [0, 1, 2, 3, 9, 5]);
+      } finally {
+        if (own) Object.defineProperty(backend, 'maxCopyAtRank', own);
+        else delete (backend as { maxCopyAtRank?: number }).maxCopyAtRank;
+      }
+    });
+
     it('places a value by tensor offsets on every axis', async (t) => {
       using base = f32(
         Array.from({ length: 2 * 3 * 4 }, (_, i) => i),

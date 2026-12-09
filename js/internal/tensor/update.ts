@@ -39,8 +39,9 @@
  * A backend with `copyAt` runs the update as one copy into the window,
  * reading the offsets on the device. On any other backend the update
  * computes, on the device, the row of `base` each row of `value` lands in,
- * then stores the rows with `indexAxis`. Both give the same result and the
- * same errors.
+ * then stores the rows with `indexAxis`, as it also does for an update of
+ * more axes than the backend's `maxCopyAtRank`. Both give the same result
+ * and the same errors.
  *
  * Each start must satisfy `0 <= start` and `start + value extent <= base
  * extent`; nothing is clamped. Numbers are checked when the update is
@@ -100,7 +101,9 @@ export function sliceUpdate(
   const donate = options.donate ?? false;
   checkRegion(base, value);
   const layout = rowLayout(base.shape, value.shape);
-  const direct = typeof base.backend.copyAt === 'function';
+  const direct =
+    typeof base.backend.copyAt === 'function' &&
+    base.rank <= (base.backend.maxCopyAtRank ?? Infinity);
   if (!direct && (base.rank + 1) * layout.rows > MAX_INDEX) {
     throw new RangeError(
       `sliceUpdate cannot address the ${layout.rows} rows of ${formatShape(base.shape)} with an i32 index`,
