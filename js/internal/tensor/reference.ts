@@ -247,6 +247,29 @@ export class ReferenceBackend implements DeviceBackend {
     });
   }
 
+  copyAt(x: TensorDesc, starts: TensorDesc, out: TensorDesc, stream: Stream): void {
+    const rank = out.shape.length;
+    if (x.dtype !== out.dtype) throw new TypeError(`cannot copy ${x.dtype} into ${out.dtype}`);
+    if (starts.dtype !== 'i32') throw new TypeError(`copyAt starts are i32, not ${starts.dtype}`);
+    if (x.shape.length !== rank || x.shape.some((size, axis) => size > out.shape[axis]!)) {
+      throw new RangeError(`cannot copy ${formatShape(x.shape)} into ${formatShape(out.shape)}`);
+    }
+    const at = this.#gather(starts, [rank], rank).map(Number);
+    if (numel(x.shape) === 0) return;
+    // The window is a view of out at the starts, so the copy itself is copyStrided's.
+    let offset = out.offset;
+    for (let axis = 0; axis < rank; axis++) {
+      const start = at[axis]!;
+      if (start < 0 || start > out.shape[axis]! - x.shape[axis]!) {
+        throw new RangeError(
+          `copyAt starts [${at.join(', ')}] are out of range for ${formatShape(x.shape)} in ${formatShape(out.shape)}`,
+        );
+      }
+      offset += start * out.strides[axis]!;
+    }
+    this.copyStrided(x, { ...out, shape: x.shape, offset }, stream);
+  }
+
   elementwise(
     op: ElementwiseOp,
     inputs: readonly Operand[],
@@ -389,8 +412,10 @@ export class ReferenceBackend implements DeviceBackend {
     if (per !== 'slice' && per !== 'element') {
       throw new TypeError(`index per must be 'slice' or 'element', not '${String(per)}'`);
     }
-    if (mode !== 'take' && mode !== 'accumulate') {
-      throw new TypeError(`index mode must be 'take' or 'accumulate', not '${String(mode)}'`);
+    if (mode !== 'take' && mode !== 'accumulate' && mode !== 'put') {
+      throw new TypeError(
+        `index mode must be 'take', 'accumulate', or 'put', not '${String(mode)}'`,
+      );
     }
     if (src.dtype !== out.dtype) throw new TypeError(`cannot index ${src.dtype} into ${out.dtype}`);
     if (index.dtype !== 'i32') throw new TypeError(`an index must be i32, not ${index.dtype}`);
@@ -434,6 +459,25 @@ export class ReferenceBackend implements DeviceBackend {
       return (outer * axisSize + chosen) * inner + (p % inner);
     };
 
+    if (mode === 'put') {
+      // Every index was checked above, so a bad one writes nothing. Only the
+      // indexed elements are touched, and their bits are copied unchanged.
+      const from = this.#view(src);
+      const to = this.#view(out);
+      const { strides, offset } = out;
+      const rowMajor = contiguousStrides(out.shape);
+      forEachOffset(src.shape, src.strides, src.offset, (p, at) => {
+        let flat = target(p);
+        let into = offset;
+        for (let k = 0; k < rowMajor.length; k++) {
+          const coord = Math.floor(flat / rowMajor[k]!);
+          flat -= coord * rowMajor[k]!;
+          into += coord * strides[k]!;
+        }
+        to[into] = from[at]! as never;
+      });
+      return;
+    }
     if (mode === 'take') {
       const values = this.#gather(src, src.shape, numel(src.shape));
       const results = new Array<Element>(count);

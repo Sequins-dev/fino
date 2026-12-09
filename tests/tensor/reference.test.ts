@@ -170,4 +170,151 @@ describe('tensor reference backend', () => {
     const [second] = await provider.probe();
     t.equal(first, second);
   });
+
+  it('puts indexed slices bit for bit, writing nothing when an index is out of range', async (t) => {
+    const backend = new ReferenceBackend();
+    const upload = (dtype: DType, values: number[]) => {
+      const bytes = encode(dtype, values);
+      const buffer = backend.alloc(bytes.byteLength, s);
+      backend.write(buffer, 0, bytes, s);
+      return buffer;
+    };
+    // A NaN with a payload survives, as it does through copyStrided.
+    const src = backend.alloc(4, s);
+    backend.write(src, 0, new Uint8Array([0x01, 0x7e, 0x00, 0x3c]), s);
+    const out = upload('f16', [5, 5, 5, 5, 5, 5]);
+    // A [3, 2] view at offset 0 of the six elements, rows 2 and 0 replaced.
+    backend.indexAxis(
+      'slice',
+      'put',
+      desc(src, 'f16', [1, 2]),
+      desc(upload('i32', [-1]), 'i32', [1]),
+      desc(out, 'f16', [3, 2], [1, 3]),
+      0,
+      s,
+    );
+    const bytes = new Uint8Array(12);
+    await backend.read(out, 0, bytes, s);
+    t.deepEqual(
+      [...new Uint16Array(bytes.buffer)],
+      [0x4500, 0x4500, 0x7e01, 0x4500, 0x4500, 0x3c00],
+      'the last row of a transposed view, its bits unchanged',
+    );
+    const index = desc(upload('i32', [0, 3]), 'i32', [2]);
+    const before = await readAll(backend, out, 'f16');
+    t.throws(
+      () =>
+        backend.indexAxis(
+          'element',
+          'put',
+          desc(src, 'f16', [2]),
+          index,
+          desc(out, 'f16', [3]),
+          0,
+          s,
+        ),
+      /index 3 is out of range for an axis of 3/,
+    );
+    t.deepEqual(
+      await readAll(backend, out, 'f16'),
+      before,
+      'the valid index was not written either',
+    );
+    t.throws(
+      () =>
+        backend.indexAxis(
+          'slice',
+          'add' as never,
+          desc(src, 'f16', [2]),
+          index,
+          desc(out, 'f16', [3]),
+          0,
+          s,
+        ),
+      /index mode must be 'take', 'accumulate', or 'put'/,
+    );
+  });
+
+  it('copies a window at runtime starts bit for bit, writing nothing when one is out of range', async (t) => {
+    const backend = new ReferenceBackend();
+    const upload = (dtype: DType, values: number[]) => {
+      const bytes = encode(dtype, values);
+      const buffer = backend.alloc(bytes.byteLength, s);
+      backend.write(buffer, 0, bytes, s);
+      return buffer;
+    };
+    // A NaN with a payload survives, as it does through copyStrided.
+    const src = backend.alloc(4, s);
+    backend.write(src, 0, new Uint8Array([0x01, 0x7e, 0x00, 0x3c]), s);
+    const out = upload('f16', [5, 5, 5, 5, 5, 5]);
+    // The [1, 2] window at [2, 0] of a transposed [3, 2] view of the six elements.
+    backend.copyAt(
+      desc(src, 'f16', [1, 2]),
+      desc(upload('i32', [2, 0]), 'i32', [2]),
+      desc(out, 'f16', [3, 2], [1, 3]),
+      s,
+    );
+    const bytes = new Uint8Array(12);
+    await backend.read(out, 0, bytes, s);
+    t.deepEqual(
+      [...new Uint16Array(bytes.buffer)],
+      [0x4500, 0x4500, 0x7e01, 0x4500, 0x4500, 0x3c00],
+      'the last row of a transposed view, its bits unchanged',
+    );
+    const before = await readAll(backend, out, 'f16');
+    for (const starts of [
+      [3, 0],
+      [0, 1],
+      [-1, 0],
+    ]) {
+      t.throws(
+        () =>
+          backend.copyAt(
+            desc(src, 'f16', [1, 2]),
+            desc(upload('i32', starts), 'i32', [2]),
+            desc(out, 'f16', [3, 2]),
+            s,
+          ),
+        /copyAt starts \[.*\] are out of range for \[1, 2\] in \[3, 2\]/,
+      );
+    }
+    t.deepEqual(await readAll(backend, out, 'f16'), before, 'nothing was written');
+    backend.copyAt(
+      desc(src, 'f16', [0, 2]),
+      desc(upload('i32', [9, 9]), 'i32', [2]),
+      desc(out, 'f16', [3, 2]),
+      s,
+    );
+    t.deepEqual(await readAll(backend, out, 'f16'), before, 'an empty window reads no start');
+    t.throws(
+      () =>
+        backend.copyAt(
+          desc(src, 'f16', [1, 2]),
+          desc(upload('f32', [0, 0]), 'f32', [2]),
+          desc(out, 'f16', [3, 2]),
+          s,
+        ),
+      /copyAt starts are i32, not f32/,
+    );
+    t.throws(
+      () =>
+        backend.copyAt(
+          desc(src, 'f16', [1, 2]),
+          desc(upload('i32', [0]), 'i32', [1]),
+          desc(out, 'f16', [3, 2]),
+          s,
+        ),
+      /does not have the shape \[2\]/,
+    );
+    t.throws(
+      () =>
+        backend.copyAt(
+          desc(src, 'f16', [2, 1]),
+          desc(upload('i32', [0, 0]), 'i32', [2]),
+          desc(out, 'f16', [1, 3]),
+          s,
+        ),
+      /cannot copy \[2, 1\] into \[1, 3\]/,
+    );
+  });
 });

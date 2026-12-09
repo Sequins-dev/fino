@@ -58,6 +58,8 @@ import {
   MAX_STRIDED_RANK,
   UNARY,
   argReduce,
+  copyAt,
+  copyAtParams,
   elementwise,
   elementwiseLaunch,
   fill,
@@ -377,6 +379,8 @@ export class GpuBackend implements DeviceBackend {
   readonly driver: GpuDriver;
   readonly cache: KernelCache;
   readonly defaultStream: Stream;
+  /** `copyAt` indexes the window by its output axes, which never collapse. */
+  readonly maxCopyAtRank = MAX_STRIDED_RANK;
   #streams = new Map<number, StreamState>();
   #events = 0;
   #disposed = false;
@@ -546,6 +550,54 @@ export class GpuBackend implements DeviceBackend {
     this.#operation(stream, out, (plan, target) => {
       this.#stridedInto(plan, x, x.strides, target, rawStorage(x.dtype));
     });
+  }
+
+  copyAt(x: TensorDesc, starts: TensorDesc, out: TensorDesc, stream: Stream): void {
+    const rank = out.shape.length;
+    if (x.dtype !== out.dtype) throw new TypeError(`cannot copy ${x.dtype} into ${out.dtype}`);
+    if (starts.dtype !== 'i32' || starts.shape.length !== 1 || starts.shape[0] !== rank) {
+      throw new TypeError(`copyAt starts for rank ${rank} are an i32 tensor of shape [${rank}]`);
+    }
+    if (x.shape.length !== rank || x.shape.some((n, axis) => n > out.shape[axis]!)) {
+      throw new RangeError(`cannot copy [${x.shape.join(', ')}] into [${out.shape.join(', ')}]`);
+    }
+    if (size(x.shape) === 0) return;
+    if (rank === 0) {
+      // A scalar has no start to check.
+      this.copyStrided(x, out, stream);
+      return;
+    }
+    this.#live();
+    this.#storage(out.dtype);
+    this.#checkRank(rank);
+    this.#view(out);
+    const state = this.#state(stream);
+    const dtype = rawStorage(out.dtype);
+    const plan = new Plan();
+    // The kernel takes the output strides, so it stores straight into any view of out.
+    const launch = copyAtParams(x.shape, out.shape, out.strides, out.offset);
+    const status = this.#temp(plan, 4);
+    plan.steps.push({ kind: 'write', buffer: status, data: new Uint8Array(4) });
+    plan.steps.push({
+      kernel: copyAt({ rank, dtype }),
+      buffers: {
+        in: this.#packed(plan, x).binding,
+        at: this.#packed(plan, starts).binding,
+        out: this.#whole(out),
+        status,
+      },
+      params: launch.params,
+      groups: launch.groups,
+    });
+    plan.steps.push({ kind: 'read', buffer: status, byteLength: 4 });
+    plan.status = (words) => {
+      if (words[0]! > 0) {
+        throw new RangeError(
+          `copyAt starts are out of range for [${x.shape.join(', ')}] in [${out.shape.join(', ')}]`,
+        );
+      }
+    };
+    this.#submitPlan(state, plan);
   }
 
   elementwise(
@@ -735,7 +787,8 @@ export class GpuBackend implements DeviceBackend {
         const launch = indexAxisParams({ outer, extent, inner, axisSize: indexed.shape[axis]! });
         const status = this.#temp(plan, 4);
         plan.steps.push({ kind: 'write', buffer: status, data: new Uint8Array(4) });
-        // Accumulating, the kernel adds into the target, which #operation started from out.
+        // Accumulating or putting, the kernel writes into the target, which
+        // #operation started from out, so elements it does not index keep their values.
         plan.steps.push({
           kernel: indexAxis({ per, mode, dtype }),
           buffers: {
@@ -756,7 +809,7 @@ export class GpuBackend implements DeviceBackend {
           }
         };
       },
-      mode === 'accumulate',
+      mode !== 'take',
     );
   }
 

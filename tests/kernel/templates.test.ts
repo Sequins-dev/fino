@@ -16,6 +16,8 @@ import {
   arange,
   binarySpec,
   castSpec,
+  copyAt,
+  copyAtParams,
   defineTemplate,
   elementwise,
   elementwiseLaunch,
@@ -567,6 +569,110 @@ function structuralCases(): Case[] {
     },
     expect: { out: [103, 100, 100, 104, 0, 0, 40, 16], status: [0] },
   });
+
+  for (const dtype of ['f32', 'f16', 'i32'] as const) {
+    const copy = indexAxis({ per: 'slice', mode: 'put', dtype });
+    const rows = storage(vt(dtype), 6);
+    rows.set([1, 2, 3, 10, 20, 30]);
+    cases.push({
+      name: `index copy ${dtype}, leaving other and out-of-range rows alone`,
+      kernel: copy,
+      launch: {
+        ir: copy.ir,
+        ...indexAxisParams({ outer: 2, extent: 3, inner: 1, axisSize: 4 }),
+        buffers: {
+          src: rows,
+          idx: new Int32Array([1, -1, 7]),
+          out: storage(vt(dtype), 8).fill(5),
+          status: new Uint32Array(1),
+        },
+      },
+      expect: { out: [5, 1, 5, 2, 5, 10, 5, 20], status: [2] },
+    });
+  }
+
+  // Neighbouring bytes are stored by different invocations.
+  const scatterBytes = indexAxis({ per: 'element', mode: 'put', dtype: 'u8' });
+  cases.push({
+    name: 'scatter u8 per element',
+    kernel: scatterBytes,
+    launch: {
+      ir: scatterBytes.ir,
+      ...indexAxisParams({ outer: 2, extent: 3, inner: 1, axisSize: 4 }),
+      buffers: {
+        src: new Uint8Array([1, 2, 3, 4, 5, 6]),
+        idx: new Int32Array([3, 0, 2, 1, 4, -2]),
+        out: new Uint8Array(8).fill(9),
+        status: new Uint32Array(1),
+      },
+    },
+    expect: { out: [2, 9, 3, 1, 9, 4, 6, 9], status: [1] },
+  });
+
+  // A window stored at runtime starts: the expected output, elements the
+  // window misses keeping their fill, and nothing stored when a start is bad.
+  const windowed = (
+    window: number[],
+    shape: number[],
+    strides: number[],
+    base: number,
+    starts: number[],
+    length: number,
+  ): { out: number[]; status: number[] } => {
+    const out = new Array<number>(length).fill(9);
+    const fits = starts.every((start, axis) => start >= 0 && start <= shape[axis]! - window[axis]!);
+    if (!fits) return { out, status: [1] };
+    const count = window.reduce((a, b) => a * b, 1);
+    for (let i = 0; i < count; i++) {
+      let at = base;
+      for (let rest = i, axis = window.length - 1; axis >= 0; axis--) {
+        at += ((rest % window[axis]!) + starts[axis]!) * strides[axis]!;
+        rest = Math.floor(rest / window[axis]!);
+      }
+      out[at] = i + 1;
+    }
+    return { out, status: [0] };
+  };
+  const windows: [string, number[], number[], number[], number, number[], number][] = [
+    ['inside a [2, 3, 4] block', [2, 1, 2], [2, 3, 4], [12, 4, 1], 0, [0, 2, 1], 24],
+    ['into a transposed view at an offset', [2, 2], [4, 3], [1, 4], 2, [2, 1], 14],
+    ['filling the whole output', [3, 2], [3, 2], [2, 1], 0, [0, 0], 6],
+    ['past the end of an axis', [2, 1, 2], [2, 3, 4], [12, 4, 1], 0, [0, 3, 0], 24],
+    ['at a negative start', [2, 1, 2], [2, 3, 4], [12, 4, 1], 0, [0, 0, -1], 24],
+    [
+      'where the window spans an axis but the start is not zero',
+      [1, 4],
+      [3, 4],
+      [4, 1],
+      0,
+      [1, 1],
+      12,
+    ],
+  ];
+  for (const dtype of ['f32', 'f16', 'u8'] as const) {
+    for (const [name, window, shape, strides, base, starts, length] of windows) {
+      const kernel = copyAt({ rank: window.length, dtype });
+      const { params, groups } = copyAtParams(window, shape, strides, base);
+      const values = storage(vt(dtype), params.n!);
+      values.set(Array.from({ length: params.n! }, (_, i) => i + 1));
+      cases.push({
+        name: `copyAt ${dtype} ${name}`,
+        kernel,
+        launch: {
+          ir: kernel.ir,
+          groups,
+          params,
+          buffers: {
+            in: values,
+            at: new Int32Array(starts),
+            out: storage(vt(dtype), length).fill(9),
+            status: new Uint32Array(1),
+          },
+        },
+        expect: windowed(window, shape, strides, base, starts, length),
+      });
+    }
+  }
   return cases;
 }
 
@@ -707,6 +813,9 @@ describe('kernel templates', () => {
     );
     t.throws(() => binarySpec('nope', [contiguous, contiguous], 'f32'), /unknown binary/);
     t.throws(() => stridedCopy({ rank: 9, from: 'f32' }), /rank must be 1 to 8/);
+    t.throws(() => copyAt({ rank: 0, dtype: 'f32' }), /copyAt rank must be 1 to 8, got 0/);
+    t.throws(() => copyAtParams([2, 3], [2, 2], [2, 1]), /a window no larger than the output/);
+    t.throws(() => copyAtParams([2], [2, 2], [2, 1]), /1 to 8 axes/);
     t.throws(
       () => indexAxis({ per: 'slice', mode: 'accumulate', dtype: 'f16' }),
       /cannot accumulate f16 atomically/,
@@ -714,6 +823,10 @@ describe('kernel templates', () => {
     t.throws(
       () => indexAxis({ per: 'row' as never, mode: 'take', dtype: 'f32' }),
       /index per must be/,
+    );
+    t.throws(
+      () => indexAxis({ per: 'slice', mode: 'add' as never, dtype: 'f32' }),
+      /index mode must be 'take', 'accumulate', or 'put', not 'add'/,
     );
   });
 
