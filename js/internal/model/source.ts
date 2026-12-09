@@ -26,6 +26,7 @@ import { join } from 'fino:file/path';
 import { HubClient, type HubClientOptions } from 'fino:model/hub';
 import { ModelCache, defaultCacheRoot, exists } from 'internal:model/hub/cache';
 import { transfer, type FetchLike } from 'internal:model/hub/download';
+import { SharedFlights } from 'internal:shared-flight';
 
 /** A model file on disk, on a hub, or at a verified URL. */
 export type ModelFileSource =
@@ -67,7 +68,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 /** Default hub clients, one per configuration, so downloads are shared. */
 const hubs = new Map<string, HubClient>();
 /** URL downloads in progress, keyed by cache root and digest. */
-const urlFlights = new Map<string, Promise<string>>();
+const urlFlights = new SharedFlights<string>();
 
 /** A stable display identity for `source`, used as a default model id. */
 export function modelSourceId(source: ModelFileSource): string {
@@ -168,19 +169,19 @@ async function resolveUrl(
   opts.accept?.(name);
   const cache = new ModelCache(opts.cacheDir ?? defaultCacheRoot());
   if (await cache.hasBlob(sha256)) return cache.blobPath(sha256);
-  const key = `${cache.root}\0${sha256}`;
-  let flight = urlFlights.get(key);
-  if (flight === undefined) {
-    const partial = cache.partialPath('model', `url:${url.host}`, sha256, name);
-    flight = (async () => {
+  const partial = cache.partialPath('model', `url:${url.host}`, sha256, name);
+  // Each caller's signal ends only its own wait; the shared transfer stops
+  // once every caller has given up.
+  return urlFlights.run(
+    `${cache.root}\0${sha256}`,
+    async (signal) => {
       await transfer(url.href, partial, {
         expectedSha256: sha256,
+        signal,
         ...(opts.fetch ? { fetch: opts.fetch } : {}),
-        ...(opts.signal ? { signal: opts.signal } : {}),
       });
       return cache.commitBlob(partial, sha256);
-    })().finally(() => urlFlights.delete(key));
-    urlFlights.set(key, flight);
-  }
-  return flight;
+    },
+    opts.signal,
+  );
 }

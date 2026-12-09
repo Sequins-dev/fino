@@ -1441,6 +1441,9 @@
       "internal:serial-executor": [
         "./js/internal/serial-executor.ts"
       ],
+      "internal:shared-flight": [
+        "./js/internal/shared-flight.ts"
+      ],
       "internal:shutdown": [
         "./js/internal/shutdown.ts"
       ],

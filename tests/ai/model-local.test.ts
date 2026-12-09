@@ -374,6 +374,59 @@ describe('local llama.cpp model adapter', () => {
     t.deepEqual(binding.closed, [1], 'the context is freed after the generation returns');
     await t.rejects(() => run, /is closed/);
   });
+  it('gives up on close after closeTimeout and leaks rather than frees a busy context', async (t) => {
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => (markStarted = resolve));
+    let finish!: () => void;
+    const stuck = new Promise<void>((resolve) => (finish = resolve));
+    const closed: number[] = [];
+    // A native call that ignores its abort signal until the test lets it go.
+    const binding = {
+      async open() {
+        return 1;
+      },
+      async generate() {
+        markStarted();
+        await stuck;
+        return { text: '', promptTokens: 1, outputTokens: 0, stopReason: 'stop' };
+      },
+      close(handle: number) {
+        closed.push(handle);
+      },
+    };
+    const model = await local({
+      model: '/tmp/model.gguf',
+      bindings: binding as never,
+      closeTimeout: 20,
+    });
+    const run = model.generate({ messages: [{ role: 'user', content: 'go' }] });
+    run.catch(() => {});
+    await within(2_000, started);
+    try {
+      await t.rejects(
+        () => within(2_000, model[Symbol.asyncDispose]()),
+        /did not stop within 20ms; its context was not freed/,
+      );
+      t.deepEqual(closed, [], 'the context is not freed under a running generation');
+    } finally {
+      finish();
+    }
+    await within(
+      2_000,
+      run.then(
+        () => {},
+        () => {},
+      ),
+    );
+  });
+  it('rejects an invalid closeTimeout', async (t) => {
+    for (const closeTimeout of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await t.rejects(
+        () => local({ model: '/tmp/model.gguf', bindings: fakeBinding() as never, closeTimeout }),
+        /closeTimeout/,
+      );
+    }
+  });
   it('rejects the removed client option with a pointer to hub', async (t) => {
     await t.rejects(
       () =>
