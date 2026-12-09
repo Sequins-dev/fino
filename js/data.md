@@ -155,3 +155,22 @@ const restored = readParquet(bytes);
 Parquet support is intended for local interchange, fixtures, and data pipelines
 inside Fino applications. Unsupported encodings, nested shapes, or compression
 codecs should fail clearly rather than silently changing data.
+
+## Schema bridges
+
+`fino:data/schema` is the one place that converts between Arrow schemas, JSON
+Schema (and `fino:validate` builders), and SQL column types. Every bridge goes
+through Arrow, so other pairs compose:
+
+```ts no_run
+import { fromJsonSchema, fromPostgresOid, toJsonSchema, toSqlType } from 'fino:data/schema';
+import { v } from 'fino:validate';
+
+const schema = fromJsonSchema(v.object({ id: v.integer(), name: v.string().optional() }));
+const ddl = schema.fields.map((f) => `${f.name} ${toSqlType(f.type, 'sqlite')}`);
+const json = toJsonSchema(schema);
+const column = fromPostgresOid(1184); // timestamp(µs, 'UTC')
+```
+
+Conversions keep meaning rather than storage layout. A type with no
+counterpart in the target throws `TypeError` instead of being guessed.

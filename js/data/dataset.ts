@@ -40,6 +40,7 @@
  * ```
  */
 import { collectBytes } from 'fino:bytes';
+import { readLines } from 'internal:stream/text';
 import { parseStream, type CsvParseOptions } from 'fino:format/csv';
 import { RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
 import { readParquet } from 'fino:data/parquet';
@@ -1200,6 +1201,9 @@ export function csvDataset(
   );
 }
 
+/** Default `maxLineLength` for `jsonlDataset`: 64 Mi UTF-16 code units. */
+const DEFAULT_JSONL_MAX_LINE_LENGTH = 64 * 1024 * 1024;
+
 /**
  * JSON Lines parsing options.
  */
@@ -1208,36 +1212,53 @@ export interface JsonlDatasetOptions {
   reviver?: (this: unknown, key: string, value: unknown) => unknown;
   /** Ignore blank or whitespace-only lines. Defaults to `true`. */
   skipEmptyLines?: boolean;
+  /**
+   * Maximum length of one line in UTF-16 code units, excluding its terminator.
+   *
+   * Defaults to 64 Mi. A longer line (including a source that never emits a
+   * newline) fails the traversal with `RangeError` instead of buffering
+   * without bound. Pass `Infinity` to disable the limit for trusted input.
+   */
+  maxLineLength?: number;
 }
 
 /**
  * Stream newline-delimited JSON values across arbitrary UTF-8 chunk boundaries.
  *
- * Each non-empty line is parsed independently. A final line does not require a
- * trailing newline.
+ * Lines are framed by the shared `readLines` transform from `fino:stream`:
+ * LF or CRLF terminate a line, a final line does not require a trailing
+ * newline, and the unfinished line is bounded by `maxLineLength`. Each
+ * non-empty line is parsed independently; a malformed line throws
+ * `SyntaxError` naming its 1-based line number, with the `JSON.parse` error as
+ * `cause`. Early return closes the underlying byte source.
+ *
+ * ```ts no_run
+ * import { jsonlDataset } from 'fino:data/dataset';
+ *
+ * for await (const row of jsonlDataset('{"id":1}\n{"id":2}\n')) console.log(row);
+ * ```
  */
 export function jsonlDataset<T = unknown>(
   source: ByteSource,
   options: JsonlDatasetOptions = {},
 ): IterableDataset<T> {
+  const skipEmptyLines = options.skipEmptyLines ?? true;
+  const maxLineLength = options.maxLineLength ?? DEFAULT_JSONL_MAX_LINE_LENGTH;
   return new IterableDataset<T>(async function* (context) {
-    const decoder = new TextDecoder();
-    let pending = '';
-    for await (const chunk of bytes(source, context)) {
-      pending += decoder.decode(chunk, { stream: true });
-      while (true) {
-        const newline = pending.indexOf('\n');
-        if (newline < 0) break;
-        const line = pending.slice(0, newline).replace(/\r$/, '');
-        pending = pending.slice(newline + 1);
-        if ((options.skipEmptyLines ?? true) && line.trim() === '') continue;
-        yield JSON.parse(line, options.reviver) as T;
+    let lineNumber = 0;
+    for await (const line of readLines(bytes(source, context), { maxLineLength })) {
+      lineNumber++;
+      if (skipEmptyLines && line.trim() === '') continue;
+      let value: T;
+      try {
+        value = JSON.parse(line, options.reviver) as T;
+      } catch (error) {
+        throw new SyntaxError(`JSONL line ${lineNumber}: ${(error as Error).message}`, {
+          cause: error,
+        });
       }
+      yield value;
     }
-    pending += decoder.decode();
-    const line = pending.replace(/\r$/, '');
-    if (line !== '' && (!(options.skipEmptyLines ?? true) || line.trim() !== ''))
-      yield JSON.parse(line, options.reviver) as T;
   });
 }
 

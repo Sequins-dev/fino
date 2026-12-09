@@ -92,6 +92,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:opentelemetry/sdk` | `benchmarks/opentelemetry/sdk.bench.ts` |
 | `fino:opentelemetry/traces` | `benchmarks/opentelemetry/traces.bench.ts` |
 | `fino:parsing/scanner` | `benchmarks/parsing/scanner.bench.ts` |
+| `fino:ratelimit` | `benchmarks/ratelimit.bench.ts` |
 | `fino:retry` | `benchmarks/retry.bench.ts` |
 | `fino:semver` | `benchmarks/semver.bench.ts` |
 
@@ -132,6 +133,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:text/tokenizer` | `benchmarks/text/tokenizer.bench.ts` |
 | `fino:model/hub` | not yet benchmarked |
 | `fino:data/parquet` | `benchmarks/data/parquet.bench.ts` |
+| `fino:data/schema` | `benchmarks/data/schema.bench.ts` |
 | `fino:ml/metrics` | `benchmarks/ml/metrics.bench.ts` |
 | `fino:format/csv` | `benchmarks/format/csv.bench.ts` |
 | `fino:format/flatbuffers` | `benchmarks/format/flatbuffers.bench.ts` |

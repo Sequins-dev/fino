@@ -329,9 +329,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 function schemaOf(schema: unknown): JsonSchema {
-  if (schema instanceof SchemaBuilder) return schema.schema;
-  if (isRecord(schema)) return schema;
-  throw new Error('Expected JSON Schema object');
+  if (!isRecord(schema) && !(schema instanceof SchemaBuilder))
+    throw new Error('Expected JSON Schema object');
+  return normalizeSchema(schema as SchemaLike);
 }
 function cloneDefault(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
@@ -1400,14 +1400,18 @@ export const v = {
  * const raw: SchemaLike = { type: 'object' };
  * ```
  */
-export type SchemaLike<T = unknown> = SchemaBuilder<T> | JsonSchema;
+export type SchemaLike<T = unknown> = SchemaBuilder<T> | CompiledValidator<T> | JsonSchema;
 /**
- * Normalize a schema builder or plain object into JSON Schema.
+ * Normalize a schema builder, compiled validator, or plain object into JSON
+ * Schema.
  *
- * Detection is structural so builders created by another Realm's copy of this
- * module still normalize: any object with a `schema` property is treated as a
- * builder and its `.schema` is returned; anything else is assumed to already
- * be JSON Schema and is returned unchanged (no copy is made).
+ * This is the one schema-input normalizer: `compile()`, `parse()`,
+ * `fino:config`, `fino:net/http` route metadata, `fino:task`, and
+ * `fino:data/schema` all accept what it accepts. Detection is structural so
+ * builders created by another Realm's copy of this module still normalize: any
+ * object with a `schema` property is treated as a builder or validator and its
+ * `.schema` is returned; anything else is assumed to already be JSON Schema
+ * and is returned unchanged (no copy is made).
  *
  * ```ts no_run
  * import { normalizeSchema, v } from 'fino:validate';
@@ -1419,10 +1423,22 @@ export type SchemaLike<T = unknown> = SchemaBuilder<T> | JsonSchema;
  * ```
  */
 export function normalizeSchema<T = unknown>(schema: SchemaLike<T>): JsonSchema {
-  if (schema && typeof schema === 'object' && 'schema' in schema) {
-    return (schema as SchemaBuilder<T>).schema;
-  }
+  // A raw JSON Schema may legitimately carry a non-standard "schema" key, so
+  // only unwrap values shaped like a builder.
+  if (isSchemaBuilderLike(schema)) return schema.schema;
   return schema as JsonSchema;
+}
+
+function isSchemaBuilderLike(value: unknown): value is { schema: JsonSchema } {
+  if (value instanceof SchemaBuilder) return true;
+  if (value === null || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.schema !== null &&
+    typeof candidate.schema === 'object' &&
+    typeof candidate.parse === 'function' &&
+    typeof candidate.safeParse === 'function'
+  );
 }
 /**
  * Compile a builder or raw JSON Schema object into a reusable validator.

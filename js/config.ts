@@ -36,8 +36,8 @@ import { parse as parseToml } from './format/toml.ts';
 import { argv as processArgv, env as processEnv } from './process.ts';
 import { Facade } from './realm/index.ts';
 import { unsealCookie, type BufferLike } from './security/cookie.ts';
-import { ValidationError, parse as validateParse } from './validate.ts';
-import type { JsonSchema, ValidationIssue } from './validate.ts';
+import { ValidationError, normalizeSchema, parse as validateParse } from './validate.ts';
+import type { JsonSchema, SchemaLike, ValidationIssue } from './validate.ts';
 const textDecoder = new TextDecoder();
 /**
  * Plain object value produced by config sources before schema validation.
@@ -1035,22 +1035,7 @@ function parseArgv(args: string[], map: Record<string, string> = {}): ConfigValu
 // Schema-guided scalar coercion
 // ---------------------------------------------------------------------------
 function schemaObject(schema: unknown): JsonSchema {
-  if (
-    schema !== null &&
-    typeof schema === 'object' &&
-    typeof (
-      schema as {
-        toJSON?: unknown;
-      }
-    ).toJSON === 'function'
-  ) {
-    return (
-      schema as {
-        toJSON(): JsonSchema;
-      }
-    ).toJSON();
-  }
-  return schema as JsonSchema;
+  return normalizeSchema(schema as SchemaLike);
 }
 /** Coerce a single string according to the matching JSON Schema scalar type. */
 function coerceValue(value: unknown, schema: JsonSchema | null): unknown {

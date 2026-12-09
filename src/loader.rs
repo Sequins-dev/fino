@@ -630,6 +630,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:net/http/server", "net/http/server"),
     source_builtin!("internal:net/http/stream", "internal/net/http/stream"),
     source_builtin!(
+        "internal:net/http/conditional",
+        "internal/net/http/conditional"
+    ),
+    source_builtin!("internal:net/http/mime", "internal/net/http/mime"),
+    source_builtin!(
         "internal:net/http/server-telemetry",
         "internal/net/http/server-telemetry"
     ),
@@ -834,6 +839,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:opentelemetry/sdk", "opentelemetry/sdk"),
     source_builtin!("fino:parsing/scanner", "parsing/scanner"),
     source_builtin!("fino:retry", "retry"),
+    source_builtin!("fino:ratelimit", "ratelimit"),
     source_builtin!("fino:semver", "semver"),
     source_builtin!("fino:uuid", "uuid"),
     source_builtin!("fino:tensor", "tensor"),
@@ -932,6 +938,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:data/arrow/cdata", "data/arrow/cdata"),
     source_builtin!("fino:data/dataset", "data/dataset"),
     source_builtin!("fino:data/frame", "data/frame"),
+    source_builtin!("fino:data/schema", "data/schema"),
     source_builtin!("fino:data/parquet", "data/parquet/index"),
     source_builtin!("internal:data/parquet/types", "data/parquet/types"),
     source_builtin!("internal:data/parquet/metadata", "data/parquet/metadata"),

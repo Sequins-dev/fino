@@ -18,9 +18,10 @@ import {
   sessions,
 } from 'fino:net/http/app';
 import { WebSocketConnection, MessageEvent } from 'fino:net/http/websocket';
+import type { HttpServerConnection } from 'fino:net/http/server';
 import { WebTransport } from 'fino:net/http/webtransport';
 import { parseEventStream } from 'fino:net/http/eventstream';
-import { v } from 'fino:validate';
+import { compile, v } from 'fino:validate';
 import * as loop from 'internal:runtime/loop';
 // A second module instance of the HTTP primitives, distinct from the builtin.
 import { Response as CopiedResponse } from '../../js/net/http/index.ts';
@@ -379,6 +380,20 @@ describe('HTTP app OpenAPI', () => {
     t.equal(op.responses['200'].description, 'OK');
     t.deepEqual(doc.servers, [{ url: 'https://api.example.test' }]);
   });
+  it('emits JSON Schema for compiled validators in route metadata', (t) => {
+    const app = new App();
+    const ok = compile(v.object({ ok: v.boolean() }));
+    app
+      .get('/health')
+      .layer(schema.response(ok))
+      // Only the route metadata is inspected; the handler never runs.
+      .handle(() => undefined as never);
+    const doc = app.openapi({ version: '1.0.0' }) as any;
+    t.deepEqual(
+      doc.paths['/health'].get.responses['200'].content['application/json'].schema,
+      ok.schema,
+    );
+  });
   it('generates operation IDs and applies last-wins metadata', (t) => {
     const app = new App();
     app
@@ -454,6 +469,40 @@ describe('HTTP app built-ins', () => {
       res.headers.getSetCookie().some((value: string) => value.startsWith('theme=dark')),
       'cookie jar applied even though the Response is not this module instance',
     );
+  });
+  it('exposes connection metadata as ctx.connection even under a session slot', async (t) => {
+    const connection: HttpServerConnection = {
+      id: 'conn-test',
+      protocol: 'http/1.1',
+      transport: 'tcp',
+      secure: false,
+      localAddress: null,
+      remoteAddress: null,
+      tls: null,
+      closed: Promise.resolve(),
+    };
+    const app = new App();
+    const seen: Array<[unknown, unknown]> = [];
+    app.get('/plain').handle((ctx) => {
+      seen.push([ctx.connection, ctx.session]);
+      return new Response('ok') as never;
+    });
+    app
+      .value('session', () => 'app-session')
+      .get('/slotted')
+      .handle((ctx) => {
+        seen.push([ctx.connection, ctx.session]);
+        return new Response('ok') as never;
+      });
+    await app.handle(request('/plain') as never, { connection });
+    await app.handle(request('/slotted') as never, { connection });
+    // The pre-rename option name still populates the connection.
+    await app.handle(request('/plain') as never, { session: connection });
+    t.equal(seen[0]![0], connection, 'ctx.connection carries the connection');
+    t.equal(seen[0]![1], connection, 'deprecated ctx.session mirrors it');
+    t.equal(seen[1]![0], connection, 'a session slot does not hide the connection');
+    t.equal(seen[1]![1], 'app-session', 'the session slot owns ctx.session');
+    t.equal(seen[2]![0], connection, 'legacy handle({ session }) still works');
   });
   it('parses body, mutates cookies, and persists memory sessions', async (t) => {
     const app = new App();

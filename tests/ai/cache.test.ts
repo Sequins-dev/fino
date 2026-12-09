@@ -123,3 +123,117 @@ describe('fino:ai/cache', () => {
     t.equal(base.calls, 2, 'tool request bypassed semantic cache');
   });
 });
+
+describe('fino:ai/cache exact keys', () => {
+  function recordingModel(): Model & { requests: GenerateRequest[] } {
+    const model = fakeModel() as Model & { requests: GenerateRequest[]; calls: number };
+    model.requests = [];
+    const stream = model.stream.bind(model);
+    model.stream = (req) => {
+      model.requests.push(req);
+      return stream(req);
+    };
+    return model;
+  }
+
+  it('ignores signals and key order but keeps fields that are merely named signal', async (t) => {
+    const base = recordingModel();
+    const model = cachedModel(base, { cache: cache(memoryStore()) });
+    const messages = [{ role: 'user' as const, content: 'hi' }];
+    await model.generate({
+      messages,
+      maxTokens: 5,
+      temperature: 0,
+      signal: new AbortController().signal,
+    });
+    await model.generate({ temperature: 0, messages, maxTokens: 5 });
+    t.equal(base.requests.length, 1, 'signal and property order do not affect the key');
+    const tool = (signal: string) => ({
+      name: 'watch',
+      description: 'watch a signal',
+      parameters: { type: 'object', properties: { signal: { const: signal } } },
+    });
+    await model.generate({ messages, tools: [tool('SIGTERM')] });
+    await model.generate({ messages, tools: [tool('SIGINT')] });
+    t.equal(base.requests.length, 3, 'a nested "signal" field is part of the identity');
+  });
+
+  it('keys bytes by content and toJSON values by their JSON form', async (t) => {
+    const base = recordingModel();
+    const model = cachedModel(base, { cache: cache(memoryStore()) });
+    const messages = [{ role: 'user' as const, content: 'hi' }];
+    const options = (bytes: Uint8Array, at: Date) => ({ test: { bytes, at } });
+    await model.generate({
+      messages,
+      providerOptions: options(new Uint8Array([1, 2]), new Date(0)),
+    });
+    await model.generate({
+      messages,
+      providerOptions: options(new Uint8Array([1, 2]), new Date(0)),
+    });
+    t.equal(base.requests.length, 1);
+    await model.generate({
+      messages,
+      providerOptions: options(new Uint8Array([1, 3]), new Date(0)),
+    });
+    await model.generate({
+      messages,
+      providerOptions: options(new Uint8Array([1, 2]), new Date(1)),
+    });
+    t.equal(base.requests.length, 3, 'different bytes or dates are different requests');
+  });
+
+  it('bypasses requests holding values with no stable identity instead of colliding', async (t) => {
+    const base = recordingModel();
+    const model = cachedModel(base, { cache: cache(memoryStore()) });
+    const messages = [{ role: 'user' as const, content: 'hi' }];
+    // The old key serialized every Map as {}, so these two collided.
+    const first = await model.generate({
+      messages,
+      providerOptions: { test: new Map([['a', 1]]) },
+    });
+    const second = await model.generate({
+      messages,
+      providerOptions: { test: new Map([['a', 2]]) },
+    });
+    t.equal(base.requests.length, 2);
+    t.deepEqual(first.providerMetadata?.finoCache, { hit: false, tier: null });
+    t.deepEqual(second.providerMetadata?.finoCache, { hit: false, tier: null });
+    await model.generate({ messages, temperature: NaN });
+    await model.generate({ messages, temperature: NaN });
+    t.equal(base.requests.length, 4, 'non-finite numbers are uncacheable');
+  });
+
+  it('replays cached tool calls as valid JSON with every argument', async (t) => {
+    let calls = 0;
+    const base: Model = {
+      id: 'tools',
+      name: 'tools',
+      provider: 'test',
+      stream() {
+        calls++;
+        return streamFrom([
+          { type: 'tool_call_start', index: 0, id: 'c1', name: 'watch' },
+          { type: 'tool_call_delta', index: 0, json: '{"signal":"SIGTERM","pid":7}' },
+          { type: 'tool_call_end', index: 0 },
+          { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } },
+          { type: 'stop', reason: 'tool_use' },
+        ]);
+      },
+      async generate(req) {
+        return this.stream(req).result();
+      },
+    };
+    const model = cachedModel(base, { cache: cache(memoryStore()) });
+    const req = { messages: [{ role: 'user' as const, content: 'stop it' }] };
+    await model.generate(req);
+    const deltas: string[] = [];
+    for await (const event of model.stream(req))
+      if (event.type === 'tool_call_delta') deltas.push(event.json);
+    t.equal(calls, 1, 'second call is a cache hit');
+    t.deepEqual(
+      deltas.map((json) => JSON.parse(json)),
+      [{ signal: 'SIGTERM', pid: 7 }],
+    );
+  });
+});
