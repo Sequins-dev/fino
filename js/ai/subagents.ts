@@ -190,8 +190,9 @@ export interface SubagentPoolOptions {
    * `entry` must default-export `serveAgent(factory)` from
    * `fino:ai/realm-agent`. The factory receives `{ id, spec }` as its input
    * and the `subagent_complete` proxy in `ctx.tools`; the completion report
-   * still records in the parent. `overrides` narrows what the child may
-   * import — it can never regain a module the parent was denied.
+   * still records in the parent. Children are denied every import outside
+   * `REALM_AGENT_IMPORTS` unless `overrides` grants more, and can never
+   * regain a module the parent was denied.
    */
   realm?: SubagentRealmOptions;
   /**
@@ -206,8 +207,19 @@ export interface SubagentPoolOptions {
 export interface SubagentRealmOptions {
   /** Absolute path of the child entry module. */
   entry: string;
-  /** Import rules for every child Realm. Defaults to inheriting the parent's map. */
+  /**
+   * Import rules for every child Realm. Defaults to
+   * `ImportMap.deny(REALM_AGENT_IMPORTS)` from `fino:ai/realm-agent`; pass
+   * `ImportMap.inherit([])` to give children every parent module.
+   */
   overrides?: ImportMap | ImportRule[];
+  /** Per-step deadline for each child, in milliseconds. See `RealmAgentOptions`. */
+  stepTimeoutMs?: number;
+  /**
+   * How long a cancelled child step may take to stop before its Realm is
+   * terminated, in milliseconds. See `RealmAgentOptions`.
+   */
+  cancelGraceMs?: number;
   /** Run each child in a separate OS process. */
   process?: boolean;
 }
@@ -511,6 +523,8 @@ export class SubagentPool {
       tools: [completeTool],
       ...(realm.overrides ? { overrides: realm.overrides } : {}),
       ...(realm.process ? { process: true } : {}),
+      ...(realm.stepTimeoutMs !== undefined ? { stepTimeoutMs: realm.stepTimeoutMs } : {}),
+      ...(realm.cancelGraceMs !== undefined ? { cancelGraceMs: realm.cancelGraceMs } : {}),
     });
     onRealm(agent);
     return agent;

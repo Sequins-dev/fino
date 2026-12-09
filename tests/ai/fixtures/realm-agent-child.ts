@@ -11,7 +11,11 @@ import type { GenerateRequest, Model, ModelStream, StreamEvent } from 'fino:ai/m
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { v } from 'fino:validate';
 
-type Turn = StreamEvent[] | 'block';
+/**
+ * `block` waits for the step's abort signal; `hang` ignores it and never
+ * settles; `spin` busy-loops so the isolate cannot even receive a cancel.
+ */
+type Turn = StreamEvent[] | 'block' | 'hang' | 'spin';
 
 const call = (name: string, args: unknown, id = `${name}-call`): StreamEvent[] => [
   { type: 'tool_call_start', index: 0, id, name },
@@ -27,6 +31,7 @@ const reply = (text: string): StreamEvent[] => [
 
 const POOL_SCRIPTS: Record<string, Turn[]> = {
   complete: [call('subagent_complete', { summary: 'isolated work done' }), reply('finished')],
+  hang: ['hang'],
 };
 
 /** Replays turns by counting the assistant messages already in the request. */
@@ -40,6 +45,9 @@ function scriptedModel(turns: Turn[]): Model {
       const turn = turns[index];
       async function* events() {
         if (turn === undefined) throw new Error(`script has no turn ${index}`);
+        if (turn === 'hang') await new Promise(() => {});
+        // A loop the linter cannot prove endless, so later code stays reachable.
+        if (turn === 'spin') while (turn.length > 0);
         if (turn === 'block') {
           await new Promise((_, reject) => {
             const abort = () => {

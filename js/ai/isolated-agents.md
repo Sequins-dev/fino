@@ -16,13 +16,25 @@ the modules you grant.
   builds the agent inside the child Realm.
 - The parent keeps all durable state: history, checkpoints, approvals, and
   resume tokens. The child holds only the agent definition.
-- `overrides` narrows the child's imports. Rules compose with the parent's
-  own map, so a child can never regain a module its parent was denied.
+- Children start from deny-all imports. By default they may import only
+  `REALM_AGENT_IMPORTS`, the `fino:ai` modules needed to build and serve an
+  agent, plus `fino:validate`. `overrides` grants more. Rules compose with
+  the parent's own map, so a child can never regain a module its parent was
+  denied.
 - *Host tools* run in the parent. The child sees proxies with the same name,
   description, schema, and approval policy. Host tools see the parent run's
   `runId`. The parent does not trust the child: host tools run only during a
   step it is driving, and a gated host tool runs only for the call a human
-  approved, with the approved arguments.
+  approved, with the approved arguments. Approval prompts for host tools
+  carry the parent's risk label.
+- The parent checks every state the child returns. History deltas may only
+  add entries, and an existing entry id must keep its content. Step indexes
+  advance by at most one per step. Usage and cost may only grow, so a child
+  cannot reset the budgets the session enforces.
+- Every step is bounded by `stepTimeoutMs` (default ten minutes). On a
+  timeout or a cancelled session, the child is asked to stop. A child that
+  has not stopped within `cancelGraceMs` (default one second) is terminated,
+  together with any other session the same `RealmAgent` hosts.
 - Agent events stream to the session's `onEvent` as they happen. Cancelling
   the session aborts the child's step.
 - The Realm starts with the first session and stops when the last one closes.
@@ -48,7 +60,7 @@ export default serveAgent((input: { task: string }, { tools }) =>
 ## Driving It
 
 ```ts no_run
-import { RealmAgent } from 'fino:ai/realm-agent';
+import { REALM_AGENT_IMPORTS, RealmAgent } from 'fino:ai/realm-agent';
 import { session } from 'fino:ai/session';
 import { ImportMap } from 'fino:realm';
 import { sqliteStore } from 'fino:store';
@@ -57,7 +69,8 @@ const store = await sqliteStore({ path: '.fino/sessions.db' });
 await using child = new RealmAgent({
   entry: new URL('./child.ts', import.meta.url).pathname,
   input: { task: 'Summarize the report.' },
-  overrides: ImportMap.deny([{ pattern: 'fino:ai/*', directive: 'inherit' }]),
+  // Grant one more module on top of the defaults.
+  overrides: ImportMap.deny([...REALM_AGENT_IMPORTS, { pattern: 'fino:file', directive: 'inherit' }]),
 });
 const result = await session({ store, agent: child }).start('Begin.');
 ```
@@ -77,10 +90,27 @@ const pool = await SubagentPool.open({
   store,
   realm: {
     entry: new URL('./child.ts', import.meta.url).pathname,
-    overrides: ImportMap.deny([{ pattern: 'fino:ai/*', directive: 'inherit' }]),
+    stepTimeoutMs: 120_000,
   },
 });
 ```
+
+## Migrating From Inherited Imports
+
+Earlier versions gave a child every module its parent could import unless
+`overrides` said otherwise. Children are now denied by default. If a child
+imports more than `REALM_AGENT_IMPORTS`, for example a provider SDK, a local
+helper file, or `fino:file`, list those imports explicitly:
+
+```ts no_run
+overrides: ImportMap.deny([
+  ...REALM_AGENT_IMPORTS,
+  { pattern: './helpers.ts', directive: 'inherit' },
+]),
+```
+
+`ImportMap.inherit([])` restores the old behavior, but it hands the child
+every capability the parent holds.
 
 ## Boundaries
 
