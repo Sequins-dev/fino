@@ -525,6 +525,8 @@ export function alive(): boolean {
 
 /** Calls queued by `offload()` that have not settled yet. */
 let _offloads = 0;
+/** Every call ever queued by `offload()` in this Realm. */
+let _offloadTotal = 0;
 
 /**
  * Run synchronous work that would otherwise hold a shared thread hostage.
@@ -549,11 +551,29 @@ let _offloads = 0;
 export function offload<T>(fn: () => T): Promise<T> {
   const settled = hostOffload(fn);
   _offloads++;
+  _offloadTotal++;
   return settled.finally(() => {
     _offloads--;
   });
 }
 
+/**
+ * How many `offload()` calls this Realm has made so far, settled or not.
+ * Tests use the difference across an operation to count its native round
+ * trips.
+ *
+ * ```ts no_run
+ * import { _offloadsStarted } from 'internal:runtime/loop';
+ *
+ * const before = _offloadsStarted();
+ * console.log(_offloadsStarted() - before);
+ * ```
+ *
+ * @internal
+ */
+export function _offloadsStarted(): number {
+  return _offloadTotal;
+}
 /**
  * Route timers through `queue`, or restore platform timers with `null`.
  *
