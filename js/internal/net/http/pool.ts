@@ -1023,6 +1023,21 @@ export class H2ConnectionPool {
     this.#entries.set(origin, entry);
   }
   /**
+   * Forget `entry` without closing it, if it is still the one pooled for
+   * `origin`. For a caller that already owns and closes the connection, so a
+   * second, later close cannot reach a descriptor number since reused.
+   *
+   * ```ts
+   * import { H2ConnectionPool } from 'internal:net/http/pool';
+   * const pool = new H2ConnectionPool();
+   * // after pool.add(origin, entry) and a failed first send:
+   * // pool.remove(origin, entry);
+   * ```
+   */
+  remove(origin: string, entry: H2PoolEntry): void {
+    if (this.#entries.get(origin) === entry) this.#entries.delete(origin);
+  }
+  /**
    * Remove and close a single origin entry.
    *
    * Unknown origins are ignored. The entry close path is asynchronous

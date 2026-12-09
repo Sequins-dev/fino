@@ -1384,7 +1384,16 @@ async function _singleFetch(
         signal,
       } as any);
       _appendTrustedHeaders(outReq, trustedHeaders);
-      const response = await entry.send(outReq);
+      let response: Response;
+      try {
+        response = await entry.send(outReq);
+      } catch (error) {
+        // The socket closes below, so the entry pooled for it must go too or
+        // the next request to this origin is sent on a dead connection. Only
+        // forget it: the socket close is the one close of this descriptor.
+        _h2Pool.remove(effectivePoolKey, entry);
+        throw error;
+      }
       return {
         response,
         sock: null,

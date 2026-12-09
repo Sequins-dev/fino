@@ -848,6 +848,57 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
       }
     },
   );
+  it(
+    'drops a new h2 connection from the pool when its first request is aborted',
+    { skip: skipH2 },
+    async (t) => {
+      let entered!: () => void;
+      const firstEntered = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const server = serveHttp({ port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } }, (async (
+        request: Request,
+      ) => {
+        if (new URL(request.url).pathname === '/hang') {
+          entered();
+          await released;
+        }
+        return new Response('ok');
+      }) as never);
+      await _resetFetchH2Pool();
+      const origin = `https://127.0.0.1:${server.port}`;
+      const init = { tls: { rejectUnauthorized: false }, protocol: 'h2' } as RequestInit;
+      try {
+        const controller = new AbortController();
+        const first = fetch(`${origin}/hang`, { ...init, signal: controller.signal });
+        await withTimeout(firstEntered, 'the first request never reached the server', 5e3);
+        controller.abort(new Error('first request abandoned'));
+        await t.rejects(
+          () => withTimeout(first, 'the aborted request never settled', 5e3),
+          /first request abandoned/,
+        );
+        t.notOk(
+          _fetchH2PoolHas(origin),
+          'the connection that failed its first request is not pooled',
+        );
+        release();
+        const second = await withTimeout(
+          fetch(`${origin}/ok`, init),
+          'the second request did not complete',
+          5e3,
+        );
+        t.equal(await second.text(), 'ok', 'the next request gets a fresh connection');
+      } finally {
+        release();
+        await withTimeout(_resetFetchH2Pool(), 'resetting the h2 pool hung', 5e3);
+        await withTimeout(server.close(), 'server close hung', 5e3);
+      }
+    },
+  );
   it('streams H2 uploads before the source reaches EOF', { skip: skipH2 }, async (t) => {
     let releaseUpload!: () => void;
     const uploadGate = new Promise<void>((resolve) => {
