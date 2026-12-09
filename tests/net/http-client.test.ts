@@ -340,7 +340,11 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
     t.deepEqual(normalizeHttpClientTimeouts(undefined), {});
     const configured = new HttpClient({ timeouts: { total: 50, connect: 10 } });
     t.deepEqual(configured.timeouts, { connectTimeoutMs: 10, timeoutMs: 50 });
-    const legacy = configured.timeouts as { total?: number; connect?: number; headers?: number };
+    const legacy = configured.timeouts as {
+      total?: number | undefined;
+      connect?: number | undefined;
+      headers?: number | undefined;
+    };
     t.equal(legacy.total, 50, 'the pre-rename total key stays readable');
     t.equal(legacy.connect, 10, 'the pre-rename connect key stays readable');
     t.equal(legacy.headers, undefined, 'an unset phase stays undefined under its old key');
@@ -349,6 +353,11 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
       ['connectTimeoutMs', 'timeoutMs'],
       'old keys are not enumerated',
     );
+    // Modules are strict, so a getter-only alias would throw on assignment.
+    legacy.total = 75;
+    t.equal(configured.timeouts.timeoutMs, 75, 'writing an old key updates its canonical key');
+    legacy.connect = undefined;
+    t.deepEqual(configured.timeouts, { timeoutMs: 75 }, 'clearing an old key clears the phase');
     await configured.close();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {

@@ -43,8 +43,9 @@ export function normalizeHttpClientTimeouts(
  *
  * `HttpClient.timeouts` reports the `...TimeoutMs` keys, but code written
  * against the old shape still reads `connect`, `headers`, `bodyIdle`, and
- * `total`. Those are added as non-enumerable getters, so spreading, JSON, and
- * key iteration see only the canonical shape while old reads keep working.
+ * `total`. Those are added as non-enumerable accessors, so spreading, JSON, and
+ * key iteration see only the canonical shape while old reads and writes keep
+ * working; a write through an old key updates its canonical key.
  *
  * ```ts no_run
  * import {
@@ -65,6 +66,10 @@ export function withLegacyTimeoutKeys(timeouts: HttpClientTimeouts): HttpClientT
   for (const [legacy, canonical] of Object.entries(aliases)) {
     Object.defineProperty(timeouts, legacy, {
       get: () => timeouts[canonical],
+      set: (value: number | undefined) => {
+        if (value === undefined) delete timeouts[canonical];
+        else timeouts[canonical] = value;
+      },
       enumerable: false,
       configurable: true,
     });
