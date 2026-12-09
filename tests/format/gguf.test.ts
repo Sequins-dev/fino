@@ -485,6 +485,31 @@ describe("fino:format/gguf — the writer applies the reader's rules", () => {
     t.equal(file.metadata.get('b'), -(2n ** 63n));
   });
 
+  it('refuses finite f32 values that would round to an infinity', (t) => {
+    t.throws(() => writeGguf({ k: { type: 'f32', value: 1e40 } }), /k: 1e\+40 is not a valid f32/);
+    t.throws(() => writeGguf({ k: { type: 'f32', value: -1e39 } }), /not a valid f32/);
+    t.throws(
+      () => writeGguf({ k: { type: 'array', itemType: 'f32', value: [1, 3.5e38] } }),
+      /not a valid f32/,
+    );
+    // The largest f32, a value that rounds down to it, the non-finite values,
+    // and f64's wider range all read back as written.
+    const max = 3.4028234663852886e38;
+    const file = parseGguf(
+      writeGguf({
+        a: { type: 'f32', value: max },
+        b: { type: 'f32', value: 3.40282350e38 },
+        c: { type: 'array', itemType: 'f32', value: [Infinity, -Infinity, NaN] },
+        d: { type: 'f64', value: 1e300 },
+      }),
+    );
+    t.equal(file.metadata.get('a'), max);
+    t.equal(file.metadata.get('b'), max);
+    const c = file.metadata.get('c') as ArrayLike<number>;
+    t.deepEqual([c[0], c[1], Number.isNaN(c[2])], [Infinity, -Infinity, true]);
+    t.equal(file.metadata.get('d'), 1e300);
+  });
+
   it('refuses long, duplicate, and ill-formed tensor names', (t) => {
     t.throws(() => writeGguf({}, [tensor('x'.repeat(64), [1])]), /longer than 63 bytes/);
     // 32 two-byte characters are 64 UTF-8 bytes.
