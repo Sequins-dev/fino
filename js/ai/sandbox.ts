@@ -24,7 +24,11 @@
  * connected to, so DNS rebinding cannot bypass it. Transport failures reach
  * the child as `Network request failed: <code>` with a generic code
  * (`dns`, `connect`, `tls`, `timeout`, `aborted`, `redirect`, or `failed`); the
- * detailed parent-side reason goes only to the audit topic.
+ * detailed parent-side reason goes only to the audit topic. The parent's
+ * `fetch` applies the Fetch forbidden-request-header guard to the child's
+ * headers, so a child cannot set `Host`, framing (`Content-Length`,
+ * `Transfer-Encoding`), hop-by-hop, or `Proxy-*` headers, even when it calls
+ * the capability module directly instead of the global `fetch`.
  * `WebSocket`, `EventSource`, and other streaming network globals are always
  * removed. `fetchText()` remains for code that wants a plain-text result.
  *

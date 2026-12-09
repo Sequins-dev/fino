@@ -600,6 +600,66 @@ describe('AI sandbox', () => {
     }
   });
 
+  it('drops Host, framing, and hop-by-hop headers the child sets', async (t) => {
+    const seen: Record<string, string | null>[] = [];
+    const server = serve(async (request) => {
+      seen.push({
+        host: request.headers.get('host'),
+        contentLength: request.headers.get('content-length'),
+        proxy: request.headers.get('proxy-authorization'),
+        custom: request.headers.get('x-custom'),
+        body: await request.text(),
+      });
+      return new Response('ok');
+    });
+    const origin = `http://127.0.0.1:${server.port}`;
+    const sandbox = new AISandbox(
+      `
+      // The capability module is reachable directly, bypassing the child's
+      // own Headers filtering, so the parent must not trust these pairs.
+      import { fetchText, request } from 'fino:ai/sandbox/capabilities';
+      const headers: [string, string][] = [
+        ['host', 'internal.example'],
+        ['content-length', '0'],
+        ['transfer-encoding', 'chunked'],
+        ['proxy-authorization', 'Basic x'],
+        ['x-custom', 'kept'],
+      ];
+      export default async (origin: string) => {
+        await request({
+          id: '1',
+          url: origin,
+          method: 'POST',
+          headers,
+          body: new TextEncoder().encode('GET /admin HTTP/1.1\\r\\n\\r\\n'),
+        });
+        await fetchText(origin, { method: 'POST', body: 'x', headers });
+        return 'done';
+      };
+    `,
+      { network: { origins: [origin], methods: ['POST'], allowPrivateNetworks: true } },
+    );
+    try {
+      t.equal(await sandbox.call(origin), 'done');
+      t.equal(seen.length, 2, 'each request arrived once, not split into two');
+      // The parent's fetch frames the body itself; the child's framing
+      // values never reach the wire, so the whole body arrives as one request.
+      t.deepEqual(
+        seen.map((h) => h.body),
+        ['GET /admin HTTP/1.1\r\n\r\n', 'x'],
+      );
+      for (const headers of seen) {
+        t.equal(headers.host, `127.0.0.1:${server.port}`, 'Host names the granted origin');
+        t.notEqual(headers.contentLength, '0');
+        t.equal(headers.proxy, null);
+        t.equal(headers.custom, 'kept', 'ordinary headers pass through');
+      }
+    } finally {
+      sandbox.terminate();
+      await server.close();
+    }
+  });
+
   it('reports transport failures to the child with generic codes only', async (t) => {
     // A port freed by a closed listener refuses connections (port 1 is
     // fetch-blocked, which never reaches connect).

@@ -9,7 +9,8 @@
  * cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`), and
  * multicast. IPv6 forms that carry an IPv4 address (mapped `::ffff:a.b.c.d`,
  * IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, and 6to4 `2002::/16`) are
- * judged by the IPv4 address they carry.
+ * judged by the IPv4 address they carry. Local-use NAT64 `64:ff9b:1::/48`
+ * (RFC 8215) only exists inside a network, so it is never public.
  *
  * ```ts no_run
  * import { isPublicAddress } from 'internal:net/address';
@@ -100,9 +101,11 @@ export function isPublicAddress(address: string): boolean {
   if (zeroPrefix(10) && ((bytes[10] === 0xff && bytes[11] === 0xff) || zeroPrefix(12))) {
     return publicIpv4(bytes.subarray(12));
   }
-  // NAT64 64:ff9b::/96.
   if (bytes[0] === 0 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) {
+    // Well-known NAT64 64:ff9b::/96 carries a routable IPv4 address.
     if (bytes.subarray(4, 12).every((byte) => byte === 0)) return publicIpv4(bytes.subarray(12));
+    // Local-use NAT64 64:ff9b:1::/48 translates inside one network only.
+    if (bytes[4] === 0 && bytes[5] === 1) return false;
   }
   // 6to4 2002::/16 carries an IPv4 address in bits 16..47.
   if (bytes[0] === 0x20 && bytes[1] === 0x02) return publicIpv4(bytes.subarray(2, 6));
