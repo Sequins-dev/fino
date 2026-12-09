@@ -1,8 +1,10 @@
 /**
  * The llama-family transformer on the reference backend agrees with a naive
  * float64 forward pass over the same decoded weights: whole-sequence
- * prefill, incremental decode through the KV cache, qwen2's neox RoPE and
- * QKV biases, tied output, partial and scaled RoPE, and the refusals.
+ * prefill, incremental decode through the KV cache, qwen2's neox RoPE,
+ * attention biases on any architecture, tied output, partial and scaled
+ * RoPE, and the refusals. reference-parity.test.ts checks every family
+ * against llama.cpp and transformers.
  */
 import { describe, it } from 'fino:test/test';
 import {
@@ -32,6 +34,8 @@ interface Shape {
   type?: 'F32' | 'F16' | 'Q8_0' | 'Q4_K';
   tied?: boolean;
   bias?: boolean;
+  /** Also give `attn_output` a bias. */
+  outputBias?: boolean;
   linearScale?: number;
   freqFactors?: boolean;
   extra?: Record<string, GgufEntryInput>;
@@ -42,7 +46,9 @@ interface Fixture {
   bytes: Uint8Array;
   /** Every tensor decoded to f32, by name. */
   weights: Map<string, { dims: number[]; values: Float32Array }>;
-  shape: Required<Omit<Shape, 'extra' | 'drop' | 'linearScale'>> & { linearScale: number };
+  shape: Required<Omit<Shape, 'extra' | 'drop' | 'linearScale' | 'outputBias'>> & {
+    linearScale: number;
+  };
 }
 
 function rng(seed: number): () => number {
@@ -118,6 +124,7 @@ function buildModel(options: Shape = {}): Fixture {
       f32(`${p}.attn_v.bias`, [kvHeads * headDim], 0.1);
     }
     matrix(`${p}.attn_output.weight`, heads * headDim, d);
+    if (options.outputBias) f32(`${p}.attn_output.bias`, [d], 0.1);
     f32(`${p}.ffn_norm.weight`, [d], 0.2, 1);
     matrix(`${p}.ffn_gate.weight`, d, ff);
     matrix(`${p}.ffn_up.weight`, d, ff);
@@ -252,7 +259,13 @@ function oracle(fixture: Fixture, tokens: readonly number[]): Float64Array[] {
           }
         }
       }
-      const o = linear(`${p}.attn_output.weight`, attended, heads * headDim, d);
+      const o = linear(
+        `${p}.attn_output.weight`,
+        attended,
+        heads * headDim,
+        d,
+        `${p}.attn_output.bias`,
+      );
       const h1 = hs[t]!.map((v, i) => v + o[i]!);
       const y = norm(h1, `${p}.ffn_norm.weight`);
       const gate = linear(`${p}.ffn_gate.weight`, y, d, ff);
@@ -323,15 +336,73 @@ describe('internal:llm/llama — config', () => {
         ropeMode: 'neox',
         ropeFreqScale: 0.25,
         epsilon: Math.fround(1e-5),
+        embeddingScale: 1,
+        activation: 'silu',
       },
     );
     t.ok(Object.isFrozen(config));
   });
 
+  it('reads qwen3 and gemma', (t) => {
+    const read = (arch: string) => llamaConfig(parseGguf(buildModel({ arch }).bytes).metadata, 24);
+    const qwen3 = read('qwen3');
+    t.equal(qwen3.ropeMode, 'neox');
+    t.equal(qwen3.embeddingScale, 1);
+    t.equal(qwen3.activation, 'silu');
+    const gemma = read('gemma');
+    t.equal(gemma.ropeMode, 'neox');
+    t.equal(gemma.embeddingScale, Math.fround(Math.sqrt(32)));
+    t.equal(gemma.activation, 'geluTanh');
+    t.equal(read('llama').ropeMode, 'normal');
+  });
+
+  it('reads the linear RoPE factor as llama.cpp does', (t) => {
+    const scale = (extra: Record<string, GgufEntryInput>) =>
+      llamaConfig(parseGguf(buildModel({ extra }).bytes).metadata, 24).ropeFreqScale;
+    const f32 = (value: number): GgufEntryInput => ({ type: 'f32', value });
+    const type = (value: string): GgufEntryInput => ({ type: 'string', value });
+    // The older key, with or without a scaling type.
+    t.equal(scale({ 'llama.rope.scale_linear': f32(4) }), 0.25);
+    t.equal(
+      scale({ 'llama.rope.scaling.type': type('linear'), 'llama.rope.scale_linear': f32(2) }),
+      0.5,
+    );
+    // rope.scaling.factor wins over rope.scale_linear.
+    t.equal(
+      scale({ 'llama.rope.scaling.factor': f32(8), 'llama.rope.scale_linear': f32(2) }),
+      0.125,
+    );
+    // A factor of 0 means none; an explicit 'none' ignores the factor.
+    t.equal(scale({ 'llama.rope.scale_linear': f32(0) }), 1);
+    t.equal(
+      scale({ 'llama.rope.scaling.type': type('none'), 'llama.rope.scale_linear': f32(4) }),
+      1,
+    );
+    t.equal(scale({}), 1);
+    t.throws(
+      () => scale({ 'llama.rope.scaling.type': type('linear') }),
+      /llama.rope.scale_linear is missing/,
+    );
+    t.throws(() => scale({ 'llama.rope.scale_linear': f32(-2) }), /must not be negative/);
+  });
+
   it('refuses what it cannot run', (t) => {
     const config = (extra: Record<string, GgufEntryInput>, arch = 'llama') =>
       llamaConfig(parseGguf(buildModel({ arch, extra }).bytes).metadata, 24);
-    t.throws(() => config({}, 'gemma'), /architecture 'gemma' is not supported/);
+    t.throws(() => config({}, 'phi3'), /architecture 'phi3' is not supported/);
+    t.throws(
+      () => config({ 'llama.expert_count': { type: 'u32', value: 8 } }),
+      /llama model: mixture-of-experts models are not supported; expert_count is 8/,
+    );
+    t.throws(
+      () => config({ 'qwen2.expert_count': { type: 'u32', value: 4 } }, 'qwen2'),
+      /mixture-of-experts models are not supported; expert_count is 4/,
+    );
+    t.equal(config({ 'llama.expert_count': { type: 'u32', value: 0 } }).layers, 2);
+    t.throws(
+      () => config({ 'llama.attention.value_length': { type: 'u32', value: 4 } }),
+      /attention.value_length 4 must equal attention.key_length 8/,
+    );
     t.throws(
       () => config({ 'llama.rope.scaling.type': { type: 'string', value: 'yarn' } }),
       /rope scaling 'yarn' is not supported/,
@@ -369,6 +440,19 @@ describe('internal:llm/llama — forward against a float64 oracle', () => {
 
   it('qwen2: neox RoPE, QKV bias, tied output', async (t) => {
     await checkPrefill(t, { arch: 'qwen2', bias: true, tied: true });
+  });
+
+  it('applies attention biases on any architecture that has them', async (t) => {
+    await checkPrefill(t, { arch: 'llama', bias: true, outputBias: true });
+    await checkPrefill(t, { arch: 'mistral', bias: true, layers: 1 });
+    await checkPrefill(t, { arch: 'qwen2', outputBias: true, layers: 1 });
+  });
+
+  it('requires qwen3 query and key norms', async (t) => {
+    await t.rejects(
+      () => load(buildModel({ arch: 'qwen3', layers: 1 })),
+      /tensor blk.0.attn_q_norm.weight is missing/,
+    );
   });
 
   it('mistral, multi-head attention, partial RoPE', async (t) => {

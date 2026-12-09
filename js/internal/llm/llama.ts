@@ -2,11 +2,17 @@
  * internal:llm/llama - the llama-family transformer on the tensor engine.
  *
  * One block builder, configured from GGUF metadata, covers `llama` (Llama 2
- * and 3, TinyLlama, SmolLM, Mistral 7B), `mistral`, and `qwen2`. Each block
- * is RMSNorm, attention with RoPE and grouped-query heads, a residual add,
- * RMSNorm, a SwiGLU feed-forward network, and a residual add; a final
- * RMSNorm and the output projection follow, tied to the token embedding
- * when the file has no `output.weight`.
+ * and 3, TinyLlama, SmolLM, Mistral 7B), `mistral`, `qwen2`, `qwen3`, and
+ * `gemma`. Each block is RMSNorm, attention with RoPE and grouped-query
+ * heads, a residual add, RMSNorm, a gated feed-forward network (SwiGLU, or
+ * GeGLU for Gemma), and a residual add; a final RMSNorm and the output
+ * projection follow, tied to the token embedding when the file has no
+ * `output.weight`. Attention projections take their biases
+ * (`blk.N.attn_q.bias` and so on) whenever the file has them, and Qwen3's
+ * per-head query and key RMSNorms (`attn_q_norm`, `attn_k_norm`) likewise.
+ * Gemma scales the token embedding by `sqrt(embedding_length)`; its GGUF
+ * norm weights already hold Gemma's `1 + w`. Mixture-of-experts files are
+ * refused.
  *
  * Weight matrices stay in their GGUF block format as `u8` tensors and are
  * multiplied with `quantMatmul`, so a model takes about its file size in
@@ -17,7 +23,10 @@
  * RoPE angles are computed on the host the way ggml computes them, in `f32`
  * with the same running product, so positions agree with llama.cpp's.
  * Supported RoPE scaling: none, linear, and llama3-style per-frequency
- * factors (`rope_freqs.weight`). YaRN is refused rather than approximated.
+ * factors (`rope_freqs.weight`). As in llama.cpp, the linear factor is
+ * `rope.scaling.factor`, or the older `rope.scale_linear` when that is
+ * absent, and a file that names no scaling type but gives a factor scales
+ * linearly. YaRN is refused rather than approximated.
  *
  * @internal
  */
@@ -30,7 +39,16 @@ import { fromValues, realize, type Tensor } from 'internal:tensor/tensor';
 import { sliceUpdate } from 'internal:tensor/update';
 
 /** The architectures {@link LlamaModel} runs. */
-export const LLAMA_ARCHITECTURES: readonly string[] = ['llama', 'mistral', 'qwen2'];
+export const LLAMA_ARCHITECTURES: readonly string[] = [
+  'llama',
+  'mistral',
+  'qwen2',
+  'qwen3',
+  'gemma',
+];
+
+// Architectures whose RoPE rotates the two halves of each head (llama.cpp's LLAMA_ROPE_TYPE_NEOX).
+const NEOX_ARCHITECTURES: ReadonlySet<string> = new Set(['qwen2', 'qwen3', 'gemma']);
 
 /** Hyperparameters read from GGUF metadata. */
 export interface LlamaConfig {
@@ -51,6 +69,10 @@ export interface LlamaConfig {
   /** Multiplies every angle: `1 / factor` for linear scaling, otherwise 1. */
   readonly ropeFreqScale: number;
   readonly epsilon: number;
+  /** Multiplies the looked-up token embeddings: `sqrt(embedding)` for Gemma, otherwise 1. */
+  readonly embeddingScale: number;
+  /** The gate activation of the feed-forward network. */
+  readonly activation: 'silu' | 'geluTanh';
 }
 
 function fail(message: string): never {
@@ -99,15 +121,28 @@ export function llamaConfig(metadata: ReadonlyMap<string, GgufValue>, tokens: nu
     fail(`embedding_length ${embedding} is not a multiple of head_count ${heads}`);
   if (heads % kvHeads !== 0)
     fail(`head_count ${heads} is not a multiple of head_count_kv ${kvHeads}`);
+  const experts = readNumber(metadata, key('expert_count'), 0);
+  if (experts > 0) fail(`mixture-of-experts models are not supported; expert_count is ${experts}`);
   const headDim = positiveInteger(metadata, key('attention.key_length'), embedding / heads);
+  const valueDim = positiveInteger(metadata, key('attention.value_length'), headDim);
+  if (valueDim !== headDim)
+    fail(`attention.value_length ${valueDim} must equal attention.key_length ${headDim}`);
   const ropeDims = positiveInteger(metadata, key('rope.dimension_count'), headDim);
   if (ropeDims > headDim || ropeDims % 2 !== 0)
     fail(`rope.dimension_count ${ropeDims} must be even and at most ${headDim}`);
-  const scaling = metadata.get(key('rope.scaling.type')) ?? 'none';
+  // llama.cpp reads the factor from rope.scaling.factor, then the older
+  // rope.scale_linear; with no scaling type it scales linearly, and a factor
+  // of 0 means none.
+  const factorKey = metadata.has(key('rope.scaling.factor'))
+    ? key('rope.scaling.factor')
+    : key('rope.scale_linear');
+  const scaling = metadata.get(key('rope.scaling.type'));
   let ropeFreqScale = 1;
-  if (scaling === 'linear') {
-    ropeFreqScale = 1 / readNumber(metadata, key('rope.scaling.factor'));
-  } else if (scaling !== 'none') {
+  if (scaling === 'linear' || (scaling === undefined && metadata.has(factorKey))) {
+    const factor = readNumber(metadata, factorKey);
+    if (factor < 0) fail(`${factorKey} must not be negative; got ${factor}`);
+    if (factor !== 0) ropeFreqScale = 1 / factor;
+  } else if (scaling !== undefined && scaling !== 'none') {
     fail(`rope scaling '${String(scaling)}' is not supported; supported: none, linear`);
   }
   return Object.freeze({
@@ -122,9 +157,11 @@ export function llamaConfig(metadata: ReadonlyMap<string, GgufValue>, tokens: nu
     headDim,
     ropeDims,
     ropeBase: readNumber(metadata, key('rope.freq_base'), 10000),
-    ropeMode: architecture === 'qwen2' ? 'neox' : 'normal',
+    ropeMode: NEOX_ARCHITECTURES.has(architecture) ? 'neox' : 'normal',
     ropeFreqScale,
     epsilon: readNumber(metadata, key('attention.layer_norm_rms_epsilon'), 1e-5),
+    embeddingScale: architecture === 'gemma' ? Math.fround(Math.sqrt(embedding)) : 1,
+    activation: architecture === 'gemma' ? 'geluTanh' : 'silu',
   });
 }
 
@@ -142,6 +179,9 @@ interface Layer {
   readonly k: Linear;
   readonly v: Linear;
   readonly o: Linear;
+  /** Qwen3's RMSNorm weights over each query and key head, before RoPE. */
+  readonly qNorm: Tensor | null;
+  readonly kNorm: Tensor | null;
   readonly ffnNorm: Tensor;
   readonly gate: Linear;
   readonly up: Linear;
@@ -268,12 +308,10 @@ export class LlamaModel {
         owned.push(tensor);
         return tensor;
       };
-      const linear = async (
-        name: string,
-        k: number,
-        rows: number,
-        bias = false,
-      ): Promise<Linear> => {
+      const optionalVector = async (name: string, size: number): Promise<Tensor | null> =>
+        file.tensor(name) ? vector(name, size) : null;
+      // Any bias the file holds is applied; none is ignored.
+      const linear = async (name: string, k: number, rows: number): Promise<Linear> => {
         const t = info(`${name}.weight`);
         if (t.dims.length !== 2 || t.dims[0] !== k || t.dims[1] !== rows) {
           fail(`${name}.weight must be ${k} x ${rows} in ggml order; got ${t.dims.join(' x ')}`);
@@ -281,21 +319,24 @@ export class LlamaModel {
         const spec = { type: t.type.name, k };
         const weight = quantWeight(backend, await file.readTensor(t), rows, spec);
         owned.push(weight);
-        const b = bias && file.tensor(`${name}.bias`) ? await vector(`${name}.bias`, rows) : null;
-        return { weight, spec, rows, bias: b };
+        return { weight, spec, rows, bias: await optionalVector(`${name}.bias`, rows) };
       };
       const { embedding: d, heads, kvHeads, headDim, feedForward: ff, vocabSize } = config;
-      const qkvBias = config.architecture === 'qwen2';
+      // qwen3 requires its query and key norms; another architecture uses them if present.
+      const headNorm = (name: string) =>
+        config.architecture === 'qwen3' ? vector(name, headDim) : optionalVector(name, headDim);
       const embedding = await linear('token_embd', d, vocabSize);
       const layers: Layer[] = [];
       for (let i = 0; i < config.layers; i++) {
         const p = `blk.${i}`;
         layers.push({
           attnNorm: await vector(`${p}.attn_norm.weight`, d),
-          q: await linear(`${p}.attn_q`, d, heads * headDim, qkvBias),
-          k: await linear(`${p}.attn_k`, d, kvHeads * headDim, qkvBias),
-          v: await linear(`${p}.attn_v`, d, kvHeads * headDim, qkvBias),
+          q: await linear(`${p}.attn_q`, d, heads * headDim),
+          k: await linear(`${p}.attn_k`, d, kvHeads * headDim),
+          v: await linear(`${p}.attn_v`, d, kvHeads * headDim),
           o: await linear(`${p}.attn_output`, heads * headDim, d),
+          qNorm: await headNorm(`${p}.attn_q_norm.weight`),
+          kNorm: await headNorm(`${p}.attn_k_norm.weight`),
           ffnNorm: await vector(`${p}.ffn_norm.weight`, d),
           gate: await linear(`${p}.ffn_gate`, d, ff),
           up: await linear(`${p}.ffn_up`, d, ff),
@@ -384,20 +425,32 @@ export class LlamaModel {
     const scale = 1 / Math.sqrt(headDim);
 
     let h = quantRows(this.#embedding.weight, ids, this.#embedding.spec);
+    if (this.config.embeddingScale !== 1) h = h.mul(this.config.embeddingScale);
+    const { activation } = this.config;
+    // One offsets tensor for every layer's key and value writes.
+    const at = track(fromValues(this.backend, [0, start, 0], [3], 'i32'));
     const keys: Tensor[] = [];
     const values: Tensor[] = [];
     for (let i = 0; i < layers; i++) {
       const layer = this.#layers[i]!;
       const x = rmsNorm(h, { weight: layer.attnNorm, epsilon });
-      const q = rope(apply(layer.q, x).reshape([n, heads, headDim]), cosT, sinT, { mode });
-      const k = rope(apply(layer.k, x).reshape([n, kvHeads, headDim]), cosT, sinT, { mode });
+      const q = rope(
+        headNorm(apply(layer.q, x).reshape([n, heads, headDim]), layer.qNorm, epsilon),
+        cosT,
+        sinT,
+        { mode },
+      );
+      const k = rope(
+        headNorm(apply(layer.k, x).reshape([n, kvHeads, headDim]), layer.kNorm, epsilon),
+        cosT,
+        sinT,
+        { mode },
+      );
       const v = apply(layer.v, x).reshape([n, kvHeads, headDim]);
       const cached = cache.layer(i);
       // [kvHeads, n, headDim] written at [0, start, 0]; the old cache is handed over.
-      const key = sliceUpdate(cached.key, k.permute([1, 0, 2]).cast('f16'), [0, start, 0], {
-        donate: true,
-      });
-      const value = sliceUpdate(cached.value, v.permute([1, 0, 2]).cast('f16'), [0, start, 0], {
+      const key = sliceUpdate(cached.key, k.permute([1, 0, 2]).cast('f16'), at, { donate: true });
+      const value = sliceUpdate(cached.value, v.permute([1, 0, 2]).cast('f16'), at, {
         donate: true,
       });
       keys.push(key);
@@ -413,7 +466,8 @@ export class LlamaModel {
         .reshape([n, heads * headDim]);
       h = h.add(apply(layer.o, attended));
       const y = rmsNorm(h, { weight: layer.ffnNorm, epsilon });
-      const ffn = apply(layer.gate, y).silu().mul(apply(layer.up, y));
+      const gate = apply(layer.gate, y);
+      const ffn = (activation === 'silu' ? gate.silu() : gate.geluTanh()).mul(apply(layer.up, y));
       h = h.add(apply(layer.down, ffn));
     }
     let last = rmsNorm(h, { weight: this.#outputNorm, epsilon });
@@ -466,6 +520,10 @@ export class LlamaModel {
     }
     return { cos, sin };
   }
+}
+
+function headNorm(x: Tensor, weight: Tensor | null, epsilon: number): Tensor {
+  return weight ? rmsNorm(x, { weight, epsilon }) : x;
 }
 
 function apply(linear: Linear, x: Tensor): Tensor {
