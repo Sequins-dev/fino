@@ -8,6 +8,9 @@ import { h2Available, h2Version } from '../../js/net/http/h2.ts';
 import { H2ClientDriver } from '../../js/internal/net/http/h2/client.ts';
 import { Nghttp2Session } from '../../js/internal/net/http/h2/session.ts';
 import { serveHttp } from 'fino:net/http/server';
+// A second module instance of the HTTP primitives (relative import), distinct
+// from the builtin the server itself uses.
+import { Response as CopiedResponse } from '../../js/net/http/index.ts';
 import {
   BatchSpanProcessor,
   HttpServerInstrumentation,
@@ -676,6 +679,25 @@ describe('H2ClientDriver', () => {
     t.equal(res.status, 200, 'status is 200');
     t.equal(text.length, body.length, 'entire response body drained');
     t.equal(text, body, 'response body bytes are intact');
+  });
+  it('accepts a Response from another copy of the HTTP module (brand check)', async (t) => {
+    if (!h2Available) return;
+    const server = serveHttp({ port: 0 }, async (_req) => {
+      const response = new CopiedResponse('from a copy', {
+        status: 201,
+        headers: { 'x-copy': 'yes' },
+      });
+      t.notOk(response instanceof Response, 'fixture really is a foreign Response class');
+      return response;
+    });
+    try {
+      const res = await h2ClientFetch(server.port, '/');
+      t.equal(res.status, 201, 'status is preserved, not replaced by 500');
+      t.equal(res.headers.get('x-copy'), 'yes');
+      t.equal(await res.text(), 'from a copy');
+    } finally {
+      await server.close();
+    }
   });
   it('resolves responses after H2 headers before the response body finishes', async (t) => {
     if (!h2Available) return;

@@ -70,7 +70,7 @@ import { Channel, type BufferedBytesReader, type BytesWriter } from '../../../st
 import type { ServerDriver, ServerHandler, ServerDriverOptions } from 'internal:net/http/driver';
 import { isConnectionTakeover } from 'internal:net/http/driver';
 import { traceServerRequest } from '../server-telemetry.ts';
-import { Request, Response, Headers } from '../../../../net/http/index.ts';
+import { Request, Response, Headers, isResponse } from '../../../../net/http/index.ts';
 import { Scanner } from '../../../../parsing/scanner.ts';
 import { HttpBodyQueue, HttpStreamError } from '../stream.ts';
 import {
@@ -874,11 +874,11 @@ function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: nu
         req,
         '2',
         async () => handler(req),
-        (value) => (value instanceof Response ? value.status : undefined),
+        (value) => (isResponse(value) ? value.status : undefined),
       );
       // Check again: RST_STREAM may have arrived while the handler was running.
       if (stream.cancelled) return;
-      if (result instanceof Response) {
+      if (isResponse(result)) {
         res = result;
       } else if (isConnectionTakeover(result) && !result.compatibleProtocols.has('h2')) {
         try {

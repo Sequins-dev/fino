@@ -6,6 +6,7 @@ import { memoryStore } from 'fino:store';
 import {
   App,
   BuilderBranch,
+  CookieJar,
   Router,
   RouteBuilder,
   body,
@@ -21,6 +22,8 @@ import { WebTransport } from 'fino:net/http/webtransport';
 import { parseEventStream } from 'fino:net/http/eventstream';
 import { v } from 'fino:validate';
 import * as loop from 'internal:runtime/loop';
+// A second module instance of the HTTP primitives, distinct from the builtin.
+import { Response as CopiedResponse } from '../../js/net/http/index.ts';
 function request(
   path: string,
   init: {
@@ -438,6 +441,20 @@ describe('HTTP app OpenAPI', () => {
   });
 });
 describe('HTTP app built-ins', () => {
+  it('applies cookie mutations to a Response from another module copy', async (t) => {
+    const app = new App();
+    const withCookies = app.value('cookies', cookies());
+    withCookies.get('/copy').handle((ctx) => {
+      (ctx.cookies as CookieJar).set('theme', 'dark', { path: '/' });
+      return new CopiedResponse('copied');
+    });
+    const res = (await app.handle(request('/copy') as never)) as CopiedResponse;
+    t.equal(await res.text(), 'copied');
+    t.ok(
+      res.headers.getSetCookie().some((value: string) => value.startsWith('theme=dark')),
+      'cookie jar applied even though the Response is not this module instance',
+    );
+  });
   it('parses body, mutates cookies, and persists memory sessions', async (t) => {
     const app = new App();
     const stateful = app.value('cookies', cookies()).value(

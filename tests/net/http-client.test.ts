@@ -5,7 +5,7 @@ import { describe, it } from 'fino:test/test';
 import { serve, serveHttp } from 'fino:net/http/server';
 import type { AcceptedHttpRequest } from 'fino:net/http/server';
 import { Response as HttpResponse } from '../../js/net/http/index.ts';
-// The builtin wire Response: an h2 server only accepts the runtime's own class.
+// The builtin wire Response class used by the runtime's own servers.
 import { Response as WireResponse } from 'internal:net/http/wire';
 import { HttpClient } from 'fino:net/http/client';
 import { topic } from 'fino:context/topic';
