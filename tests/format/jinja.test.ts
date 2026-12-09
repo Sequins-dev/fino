@@ -1,0 +1,518 @@
+import { describe, it } from 'fino:test/test';
+import { DiskFileSystem } from 'fino:file';
+import { compileJinja, JinjaError, renderJinja } from 'fino:format/jinja';
+
+const r = (source: string, context: Record<string, unknown> = {}, options = {}) =>
+  renderJinja(source, context, options);
+
+describe('fino:format/jinja — output and literals', () => {
+  it('prints values as Python does', (t) => {
+    t.equal(r('{{ x }}', { x: 'hi' }), 'hi');
+    t.equal(r('{{ 1 }} {{ 2.5 }} {{ true }} {{ none }} {{ False }}'), '1 2.5 True None False');
+    t.equal(r("{{ ['a', 1, none, true] }}"), "['a', 1, None, True]");
+    t.equal(r("{{ {'k': \"it's\"} }}"), "{'k': \"it's\"}");
+    t.equal(r('{{ missing }}|{{ missing.attr.deeper }}|{{ x[5] }}', { x: [] }), '||');
+    t.equal(r('{{ "a" "b" }}'), 'ab');
+    t.equal(r("{{ 'line\\nbreak\\t\\u00e9' }}"), 'line\nbreak\té');
+    t.equal(r('{{ (1, 2) }}{{ () }}'), '[1, 2][]');
+    t.equal(
+      r('{{ x }}', { x: ['a\u0001\u007f\t'] }),
+      "['a\\x01\\x7f\\t']",
+      'control characters escape as in Python',
+    );
+  });
+
+  it('evaluates operators with Jinja precedence', (t) => {
+    t.equal(r('{{ 1 + 2 * 3 }} {{ (1 + 2) * 3 }} {{ 2 ** 3 ** 2 }}'), '7 9 64');
+    t.equal(r('{{ 7 // 2 }} {{ -7 // 2 }} {{ 7 % 3 }} {{ -7 % 3 }} {{ 7 / 2 }}'), '3 -4 1 2 3.5');
+    t.equal(r("{{ 'a' ~ 1 ~ none }}"), 'a1None');
+    t.equal(r("{{ 'ab' * 2 }} {{ [1] + [2] }} {{ 'x' + 'y' }}"), 'abab [1, 2] xy');
+    t.throws(() => r('{{ 1 + 2 | string }}'), /unsupported operand types for \+: 'int' and 'str'/);
+    t.equal(r("{{ 'a' + 'b' | upper }}"), 'aB');
+    t.equal(r('{{ not x is defined }}'), 'True');
+    t.equal(r('{{ 1 < 2 and 2 < 3 or false }} {{ none or "d" }} {{ 0 and 1 }}'), 'True d 0');
+    t.equal(
+      r("{{ 'b' in 'abc' }} {{ 2 in [1, 2] }} {{ 'k' in {'k': 1} }} {{ 3 not in [1] }}"),
+      'True True True True',
+    );
+    t.equal(r("{{ 'yes' if x else 'no' }} {{ 'only' if false }}|", { x: 1 }), 'yes |');
+    t.equal(r('{{ -x + +2 }}', { x: 3 }), '-1');
+    t.equal(
+      r('{{ [1, 2] == [1, 2] }} {{ {"a": 1} == {"a": 1} }} {{ 1 == true }}'),
+      'True True True',
+    );
+  });
+
+  it('indexes, slices, and calls Python methods', (t) => {
+    const ctx = { xs: [1, 2, 3, 4], s: 'Hello World', d: { a: 1, 'b c': 2 } };
+    t.equal(
+      r('{{ xs[0] }} {{ xs[-1] }} {{ xs[1:3] }} {{ xs[::-1] }} {{ xs[::2] }} {{ s[:5] }}', ctx),
+      '1 4 [2, 3] [4, 3, 2, 1] [1, 3] Hello',
+    );
+    t.equal(
+      r("{{ d.a }} {{ d['b c'] }} {{ d.get('z', 9) }} {{ d.get('z') }} {{ xs.0 }}", ctx),
+      '1 2 9 None 1',
+    );
+    t.equal(
+      r(
+        "{{ '  x  '.strip() }}|{{ 'xxaxx'.strip('x') }}|{{ ' x'.lstrip() }}|{{ 'x\\n'.rstrip('\\n') }}",
+      ),
+      'x|a|x|x',
+    );
+    t.equal(
+      r("{{ 'a,b,,c'.split(',') }} {{ ' a  b '.split() }} {{ 'a b c'.split(' ', 1) }}"),
+      "['a', 'b', '', 'c'] ['a', 'b'] ['a', 'b c']",
+    );
+    t.equal(
+      r(
+        "{{ s.startswith('He') }} {{ s.endswith(('x', 'ld')) }} {{ s.upper() }} {{ s.lower() }}",
+        ctx,
+      ),
+      'True True HELLO WORLD hello world',
+    );
+    t.equal(
+      r(
+        "{{ 'hello wORLD'.title() }} {{ 'hELLO'.capitalize() }} {{ 'aaa'.replace('a', 'b', 2) }} {{ s.find('o') }} {{ s.count('o') }}",
+        ctx,
+      ),
+      'Hello World Hello bba 4 2',
+    );
+    t.equal(r("{{ '-'.join(['a', 'b']) }} {{ '{} and {}'.format(1, 'x') }}"), 'a-b 1 and x');
+    t.equal(
+      r(
+        '{% for k, v in d.items() %}{{ k }}={{ v }};{% endfor %}{{ d.keys() }}{{ d.values() }}',
+        ctx,
+      ),
+      "a=1;b c=2;['a', 'b c'][1, 2]",
+    );
+    t.equal(r('{% set l = [] %}{% set _ = l.append(1) %}{{ l }}'), '[1]');
+  });
+});
+
+describe('fino:format/jinja — statements', () => {
+  it('branches with if, elif, and else', (t) => {
+    const tpl = compileJinja('{% if x > 1 %}big{% elif x == 1 %}one{% else %}small{% endif %}');
+    t.deepEqual(
+      [2, 1, 0].map((x) => tpl.render({ x })),
+      ['big', 'one', 'small'],
+    );
+  });
+
+  it('loops with loop variables, filters, else, break, and continue', (t) => {
+    t.equal(
+      r(
+        '{% for x in xs %}{{ loop.index }}{{ loop.index0 }}{{ loop.revindex }}{{ loop.first }}{{ loop.last }}{{ loop.length }};{% endfor %}',
+        { xs: ['a', 'b'] },
+      ),
+      '102TrueFalse2;211FalseTrue2;',
+    );
+    t.equal(
+      r('{% for x in xs if x % 2 %}{{ x }}{{ loop.index }}{% endfor %}', { xs: [1, 2, 3] }),
+      '1132',
+    );
+    t.equal(r('{% for x in [] %}x{% else %}empty{% endfor %}'), 'empty');
+    t.equal(
+      r(
+        '{% for x in xs %}{% if x == 3 %}{% break %}{% endif %}{% if x == 1 %}{% continue %}{% endif %}{{ x }}{% endfor %}',
+        { xs: [1, 2, 3, 4] },
+      ),
+      '2',
+    );
+    t.equal(r('{% for a, b in [[1, 2], [3, 4]] %}{{ a + b }}{% endfor %}'), '37');
+    t.equal(
+      r(
+        '{% for x in xs %}{{ loop.previtem }}-{{ loop.nextitem }}|{{ loop.cycle("o", "e") }} {% endfor %}',
+        { xs: [1, 2] },
+      ),
+      '-2|o 1-|e ',
+    );
+    t.equal(
+      r('{% for c in "ab" %}{{ c }}.{% endfor %}{% for k in {"x": 1} %}{{ k }}{% endfor %}'),
+      'a.b.x',
+    );
+  });
+
+  it('scopes set inside loops, and lets namespaces carry state out', (t) => {
+    t.equal(r('{% set x = 1 %}{% for i in [1] %}{% set x = 2 %}{% endfor %}{{ x }}'), '1');
+    t.equal(
+      r(
+        '{% set ns = namespace(n=0) %}{% for i in [1, 2] %}{% set ns.n = ns.n + i %}{% endfor %}{{ ns.n }}',
+      ),
+      '3',
+    );
+    t.equal(r('{% set ns = namespace() %}{% set ns.found = true %}{{ ns.found }}'), 'True');
+    t.equal(r('{% set a, b = [1, 2] %}{{ b }}{{ a }}'), '21');
+    t.equal(r('{% set body %}  hi {{ 1 }}{% endset %}[{{ body }}]'), '[  hi 1]');
+    t.equal(r('{% set body | trim | upper %}  hi  {% endset %}[{{ body }}]'), '[HI]');
+    t.throws(() => r('{% set x = 1 %}{% set x.y = 2 %}'), /non-namespace/);
+  });
+
+  it('defines and calls macros with defaults and keyword arguments', (t) => {
+    const src =
+      '{% macro tag(name, cls="c") %}<{{ name }} {{ cls }}{{ suffix }}>{% endmacro %}{{ tag("a") }}{{ tag("b", cls="d") }}{{ tag(name="e") }}';
+    t.equal(r(src, { suffix: '!' }), '<a c!><b d!><e c!>');
+  });
+
+  it('applies filter blocks and renders generation blocks', (t) => {
+    t.equal(r('{% filter upper %}abc{% endfilter %}'), 'ABC');
+    t.equal(r('{% generation %}gen{% endgeneration %}'), 'gen');
+    t.equal(r('{# a comment #}x{# another #}'), 'x');
+    t.equal(r('{% raw %}{{ not evaluated }}{% endraw %}'), '{{ not evaluated }}');
+  });
+});
+
+describe('fino:format/jinja — whitespace control', () => {
+  it('trims block newlines and strips block indentation by default, as Hugging Face does', (t) => {
+    t.equal(r('{% if true %}\n  x\n{% endif %}\n'), '  x\n');
+    t.equal(r('a\n    {% if true %}b{% endif %}'), 'a\nb');
+    t.equal(r('{{ 1 }} {% if true %}x{% endif %} {# c #}'), '1 x ');
+    t.equal(r('a\n\t {%- if true %}b{% endif %}'), 'ab');
+    t.equal(r('{{ 1 }}\n{{ 2 }}'), '1\n2');
+  });
+
+  it('honours - and + markers and the options', (t) => {
+    t.equal(r('a  {%- if true -%}  b  {%- endif -%}  c'), 'abc');
+    t.equal(r('a\n  {{- 1 -}}  \nb'), 'a1b');
+    t.equal(r('a\n  {%+ if true %}b{% endif %}'), 'a\n  b');
+    t.equal(r('{% if true %}\nx{% endif %}', {}, { trimBlocks: false }), '\nx');
+    t.equal(r('  {% if true %}x{% endif %}', {}, { lstripBlocks: false }), '  x');
+    t.equal(r('x\n', {}, {}), 'x');
+    t.equal(r('x\n', {}, { keepTrailingNewline: true }), 'x\n');
+    t.equal(r('{# c -#}\n  x'), 'x');
+    t.equal(r("{{ '%}' }}{{ '}}' }}"), '%}}}');
+  });
+});
+
+describe('fino:format/jinja — filters and tests', () => {
+  it('implements the common filters', (t) => {
+    const msgs = [
+      { role: 'user', content: 'a' },
+      { role: 'assistant', content: 'b' },
+      { role: 'user', content: 'c' },
+    ];
+    t.equal(
+      r(
+        "{{ msgs | selectattr('role', 'equalto', 'user') | map(attribute='content') | join(',') }}",
+        { msgs },
+      ),
+      'a,c',
+    );
+    t.equal(r("{{ msgs | rejectattr('role', 'eq', 'user') | list | length }}", { msgs }), '1');
+    t.equal(
+      r(
+        '{{ [1, 0, 2] | select | list }} {{ [1, 2, 3] | reject("odd") | list }} {{ [1, 2, 3, 4] | select("divisibleby", 2) | list }}',
+      ),
+      '[1, 2] [2] [2, 4]',
+    );
+    t.equal(
+      r(
+        "{{ ['b', 'a'] | sort }} {{ [3, 1] | sort(reverse=true) }} {{ msgs | sort(attribute='content') | map(attribute='role') | first }}",
+        { msgs },
+      ),
+      "['a', 'b'] [3, 1] user",
+    );
+    t.equal(r("{{ x | default('d') }} {{ '' | default('d', true) }} {{ 0 | d(5) }}"), 'd d 0');
+    t.equal(
+      r(
+        "{{ '  a  ' | trim }}|{{ 'xax' | trim('x') }}|{{ 'ab' | upper }}|{{ 'AB' | lower }}|{{ 'ab cd' | title }}|{{ 'aB' | capitalize }}",
+      ),
+      'a|a|AB|ab|Ab Cd|Ab',
+    );
+    t.equal(
+      r(
+        "{{ 'aXbX' | replace('X', '-') }} {{ [1, 2] | first }} {{ [1, 2] | last }} {{ 'abc' | reverse }} {{ [1, 2] | reverse | list }}",
+      ),
+      'a-b- 1 2 cba [2, 1]',
+    );
+    t.equal(
+      r(
+        "{{ {'b': 1, 'a': 2} | dictsort }} {{ {'a': 1} | items | list }} {{ [1, 1, 2] | unique | list }}",
+      ),
+      "[['a', 2], ['b', 1]] [['a', 1]] [1, 2]",
+    );
+    t.equal(
+      r(
+        "{{ [1, 2, 3] | sum }} {{ [3, 1] | max }} {{ [3, 1] | min }} {{ -2 | abs }} {{ '42' | int }} {{ 'x' | int(7) }} {{ '1.5' | float }} {{ 2.567 | round(2) }} {{ 2.5 | round }}",
+      ),
+      '6 3 1 2 42 7 1.5 2.57 3',
+    );
+    t.equal(
+      r(
+        "{{ 'a b c' | wordcount }} {{ [1, 2, 3] | batch(2) | list }} {{ 'x' | center(5) }}| {{ '<&>' | e }} {{ 'a\\nb' | indent(2) }} {{ 'a' | safe }}",
+      ),
+      '3 [[1, 2], [3]]   x  | &lt;&amp;&gt; a\n  b a',
+    );
+    t.equal(r("{{ msgs | map('upper') | list }}", { msgs: ['a'] }), "['A']");
+    t.equal(r("{{ x | attr('k') }} {{ x | count }}", { x: { k: 'v' } }), 'v 1');
+  });
+
+  it('serializes tojson as Hugging Face does', (t) => {
+    const value = {
+      name: 'f',
+      args: [1, 'é', null, true, { nested: '"q"\n' }],
+      empty: {},
+      list: [],
+    };
+    t.equal(
+      r('{{ v | tojson }}', { v: value }),
+      '{"name": "f", "args": [1, "é", null, true, {"nested": "\\"q\\"\\n"}], "empty": {}, "list": []}',
+    );
+    t.equal(r('{{ v | tojson(indent=2) }}', { v: { a: [1] } }), '{\n  "a": [\n    1\n  ]\n}');
+    t.equal(r('{{ v | tojson(ensure_ascii=true) }}', { v: 'é' }), '"\\u00e9"');
+    t.equal(
+      r('{{ v | tojson(sort_keys=true, separators=[",", ":"]) }}', { v: { b: 1, a: 2 } }),
+      '{"a":2,"b":1}',
+    );
+  });
+
+  it('implements the tests', (t) => {
+    const ctx = { s: 'x', n: 3, f: 1.5, l: [], d: {}, none: null };
+    const cases: [string, string][] = [
+      ['s is string', 'True'],
+      ['n is number and n is integer and f is float', 'True'],
+      ['l is sequence and d is mapping and l is iterable', 'True'],
+      ['none is none and missing is undefined and s is defined', 'True'],
+      ['n is odd and 4 is even and 9 is divisibleby 3 and 9 is divisibleby(3)', 'True'],
+      ['true is true and false is false and true is boolean', 'True'],
+      ["'ab' is lower and 'AB' is upper and 2 is in [1, 2]", 'True'],
+      ['n is eq 3 and n is ne 2 and n is lt 4 and n is gt 2 and n is le 3 and n is ge 3', 'True'],
+      ['n is == 3 and n is not sameas 4', 'True'],
+      ['range is callable', 'True'],
+    ];
+    for (const [expr, want] of cases) t.equal(r(`{{ ${expr} }}`, ctx), want, expr);
+  });
+
+  it('provides range, dict, and namespace, and caller globals', (t) => {
+    t.equal(
+      r('{{ range(3) | list }} {{ range(1, 7, 2) | list }} {{ range(3, 0, -1) | list }}'),
+      '[0, 1, 2] [1, 3, 5] [3, 2, 1]',
+    );
+    t.equal(r("{{ dict(a=1) }} {{ namespace({'x': 1}, y=2).y }}"), "{'a': 1} 2");
+    t.equal(
+      compileJinja("{{ strftime_now('%d') }}").render(
+        {},
+        { strftime_now: ([format]: unknown[]) => `date:${format}` },
+      ),
+      'date:%d',
+    );
+    t.equal(compileJinja('{{ range }}').render({ range: 'shadowed' }), 'shadowed');
+  });
+});
+
+describe('fino:format/jinja — errors and limits', () => {
+  it('reports syntax errors with positions', (t) => {
+    const cases: [string, RegExp][] = [
+      ['{{ x ', /unclosed \{\{ tag \(line 1, column 1\)/],
+      ['a\n{% if x %}', /unclosed 'if' block \(line 2, column 1\)/],
+      ['{% endif %}', /unexpected 'endif'/],
+      ['{% include "x" %}', /'include' is not supported/],
+      ['{% extends "x" %}', /'extends' is not supported/],
+      ['{% frob %}', /unknown statement 'frob'/],
+      ['{{ 1 + }}', /unexpected end of tag/],
+      ['{{ "abc }}', /unclosed \{\{ tag|unterminated string/],
+      ['{{ a b }}', /unexpected "b"/],
+      ['{{ x | }}', /unexpected end of tag/],
+      ['{% for x in y recursive %}{% endfor %}', /recursive loops are not supported/],
+      ['{{ f(a=1, 2) }}', /positional argument after keyword argument/],
+      ['{{ x[] }}', /empty subscript/],
+      ['{{ @ }}', /unexpected character "@"/],
+    ];
+    for (const [source, re] of cases) t.throws(() => compileJinja(source), re, source);
+    t.throws(() => compileJinja('{% raw %}x'), /unclosed raw block/);
+  });
+
+  it('reports evaluation errors and raise_exception', (t) => {
+    t.throws(
+      () => r("{{ raise_exception('Roles must alternate') }}"),
+      (e: unknown) => e instanceof JinjaError && e.message === 'Roles must alternate',
+    );
+    t.throws(() => r('{{ 1 + "a" }}'), /unsupported operand types for \+: 'int' and 'str'/);
+    t.throws(() => r('{{ 1 / 0 }}'), /division by zero/);
+    t.throws(() => r('{{ x | nope }}'), /unknown filter 'nope'/);
+    t.throws(() => r('{{ x is nope }}'), /unknown test 'nope'/);
+    t.throws(() => r('{{ x() }}', { x: 1 }), /'int' object is not callable/);
+    t.throws(() => r('{% for x in 5 %}{% endfor %}'), /'int' object is not iterable/);
+    t.throws(() => r('{{ 1 < "a" }}'), /cannot compare int with str/);
+    t.throws(() => r('{% break %}'), /outside a loop/);
+    t.throws(() => r('{{ 1 in "a" }}'), /requires string as left operand/);
+    t.throws(
+      () =>
+        r(
+          '{{ f() }}',
+          {},
+          {
+            globals: {
+              f: () => {
+                throw new Error('boom');
+              },
+            },
+          },
+        ),
+      /f: boom/,
+    );
+  });
+
+  it('bounds output, steps, and recursion', (t) => {
+    t.throws(
+      () => r('{% for i in range(100) %}xxxxxxxxxx{% endfor %}', {}, { maxOutput: 500 }),
+      /output exceeded 500 characters/,
+    );
+    t.throws(
+      () => r('{% for i in range(1000) %}{% for j in range(1000) %}{% endfor %}{% endfor %}'),
+      /exceeded 1000000 evaluation steps/,
+    );
+    // Each iteration counts, so empty nested loops cannot run unbounded.
+    t.throws(
+      () => r('{% for i in range(100) %}{% endfor %}', {}, { maxSteps: 50 }),
+      /exceeded 50 evaluation steps/,
+    );
+    t.equal(r('{% for i in range(10) %}{% endfor %}ok', {}, { maxSteps: 50 }), 'ok');
+    t.throws(() => r('{% macro m() %}{{ m() }}{% endmacro %}{{ m() }}'), /nested deeper than 64/);
+    t.throws(() => r('{{ range(10000000) }}'), /range\(\) is too large/);
+    t.throws(() => compileJinja('x', { maxSteps: 0 }), RangeError);
+  });
+});
+
+// Real templates from model repositories; see fixtures/chat-templates/README.md.
+const fs = new DiskFileSystem();
+const fixture = async (name: string) =>
+  compileJinja(
+    await fs
+      .readFile(new URL(`./fixtures/chat-templates/${name}.jinja`, import.meta.url).pathname)
+      .then((b) => new TextDecoder().decode(b)),
+  );
+
+const CHAT = [
+  { role: 'system', content: 'You are terse.' },
+  { role: 'user', content: 'Hi' },
+  { role: 'assistant', content: 'Hello!' },
+  { role: 'user', content: 'Bye' },
+];
+const SPECIAL = { bos_token: '<s>', eos_token: '</s>', add_generation_prompt: true };
+
+describe('fino:format/jinja — real chat templates', () => {
+  it('renders ChatML templates (Qwen2.5, Qwen3, SmolLM2)', async (t) => {
+    const chatml =
+      '<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n' +
+      '<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n';
+    for (const name of ['qwen2.5', 'qwen3', 'smollm2']) {
+      t.equal((await fixture(name)).render({ ...SPECIAL, messages: CHAT }), chatml, name);
+    }
+    // Defaults when there is no system message.
+    t.equal(
+      (await fixture('qwen2.5')).render({
+        ...SPECIAL,
+        messages: [{ role: 'user', content: 'Hi' }],
+      }),
+      '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n',
+    );
+    t.equal(
+      (await fixture('smollm2')).render({
+        messages: [{ role: 'user', content: 'Hi' }],
+        add_generation_prompt: false,
+      }),
+      '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n',
+    );
+    t.equal(
+      (await fixture('qwen3')).render({
+        ...SPECIAL,
+        messages: [{ role: 'user', content: 'Hi' }],
+        enable_thinking: false,
+      }),
+      '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+    );
+  });
+
+  it('renders Qwen tool declarations and calls', async (t) => {
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          parameters: { type: 'object', properties: { city: { type: 'string' } } },
+        },
+      },
+    ];
+    const messages = [
+      { role: 'user', content: 'Weather?' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ function: { name: 'get_weather', arguments: { city: 'Paris' } } }],
+      },
+      { role: 'tool', content: '{"temp": 20}' },
+    ];
+    const out = (await fixture('qwen2.5')).render({ ...SPECIAL, messages, tools });
+    t.ok(
+      out.includes(
+        '<tools>\n{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}\n</tools>',
+      ),
+      out,
+    );
+    t.ok(
+      out.includes(
+        '<|im_start|>assistant\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call><|im_end|>\n',
+      ),
+      out,
+    );
+    t.ok(
+      out.endsWith(
+        '<|im_start|>user\n<tool_response>\n{"temp": 20}\n</tool_response><|im_end|>\n<|im_start|>assistant\n',
+      ),
+      out,
+    );
+    const thinking = (await fixture('qwen3')).render({
+      ...SPECIAL,
+      messages: [
+        { role: 'user', content: 'Q' },
+        { role: 'assistant', content: '<think>\nhmm\n</think>\n\nA' },
+      ],
+      add_generation_prompt: false,
+    });
+    t.equal(
+      thinking,
+      '<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think>\nhmm\n</think>\n\nA<|im_end|>\n',
+    );
+  });
+
+  it('renders the Zephyr-style TinyLlama and Phi-3 templates', async (t) => {
+    t.equal(
+      (await fixture('tinyllama')).render({ ...SPECIAL, messages: CHAT }),
+      '<|system|>\nYou are terse.</s>\n<|user|>\nHi</s>\n<|assistant|>\nHello!</s>\n<|user|>\nBye</s>\n<|assistant|>\n',
+    );
+    t.equal(
+      (await fixture('phi3')).render({ ...SPECIAL, messages: CHAT }),
+      '<|system|>\nYou are terse.<|end|>\n<|user|>\nHi<|end|>\n<|assistant|>\nHello!<|end|>\n<|user|>\nBye<|end|>\n<|assistant|>\n',
+    );
+    t.equal(
+      (await fixture('phi3')).render({
+        ...SPECIAL,
+        add_generation_prompt: false,
+        messages: CHAT.slice(1, 2),
+      }),
+      '<|user|>\nHi<|end|>\n</s>',
+    );
+  });
+
+  it('renders Mistral v0.3, including its role check', async (t) => {
+    const mistral = await fixture('mistral-v0.3');
+    t.equal(
+      mistral.render({ ...SPECIAL, messages: CHAT }),
+      '<s>[INST] Hi[/INST] Hello!</s>[INST] You are terse.\n\nBye[/INST]',
+    );
+    t.throws(
+      () => mistral.render({ ...SPECIAL, messages: [{ role: 'assistant', content: 'x' }] }),
+      /conversation roles must alternate user\/assistant/,
+    );
+    const tools = [
+      {
+        type: 'function',
+        function: { name: 'f', description: 'd', parameters: { type: 'object' } },
+      },
+    ];
+    t.equal(
+      mistral.render({ ...SPECIAL, messages: [{ role: 'user', content: 'Hi' }], tools }),
+      '<s>[AVAILABLE_TOOLS] [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}][/AVAILABLE_TOOLS][INST] Hi[/INST]',
+    );
+  });
+});

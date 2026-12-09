@@ -1188,6 +1188,13 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/format/gguf/container"
     ),
     source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
+    source_builtin!("fino:format/jinja", "format/jinja"),
+    source_builtin!("internal:format/jinja/lex", "internal/format/jinja/lex"),
+    source_builtin!("internal:format/jinja/parse", "internal/format/jinja/parse"),
+    source_builtin!(
+        "internal:format/jinja/evaluate",
+        "internal/format/jinja/evaluate"
+    ),
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),

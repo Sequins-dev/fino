@@ -226,6 +226,9 @@
       "fino:format/gguf": [
         "./js/format/gguf.ts"
       ],
+      "fino:format/jinja": [
+        "./js/format/jinja.ts"
+      ],
       "fino:format/markdown": [
         "./js/format/markdown.ts"
       ],
@@ -834,6 +837,15 @@
       ],
       "internal:format/gguf/quants": [
         "./js/internal/format/gguf/quants.ts"
+      ],
+      "internal:format/jinja/evaluate": [
+        "./js/internal/format/jinja/evaluate.ts"
+      ],
+      "internal:format/jinja/lex": [
+        "./js/internal/format/jinja/lex.ts"
+      ],
+      "internal:format/jinja/parse": [
+        "./js/internal/format/jinja/parse.ts"
       ],
       "internal:format/thrift": [
         "./js/internal/format/thrift/index.ts"
