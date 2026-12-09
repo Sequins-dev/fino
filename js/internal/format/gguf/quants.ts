@@ -431,7 +431,10 @@ function unpackQ3Scales(view: DataView, at: number): Int8Array {
  * `outOffset`) as `f32`, bit for bit as ggml's `dequantize_row_*` does.
  *
  * `src` must hold exactly the blocks for `elements` values starting at its
- * first byte, and `elements` must be a whole number of blocks. Integer types
+ * first byte, and `elements` must be a whole number of blocks. `elements`
+ * and `outOffset` must be non-negative integers, and `out` must have room
+ * for `elements` values from `outOffset`; otherwise this throws a
+ * `RangeError`. Integer types
  * are converted to the nearest `f32`, as ggml's `to_float` would. A type
  * whose blocks are not decodable here (Q8_1, which ggml uses only for
  * activations and gives no `to_float`; the grid-based IQ types; TQ; MXFP4)
@@ -444,6 +447,14 @@ export function dequantizeInto(
   out: Float32Array,
   outOffset = 0,
 ): void {
+  // A negative or fractional index would write to the wrong slots (or none)
+  // of a typed array without any error, so refuse it.
+  if (!Number.isSafeInteger(elements) || elements < 0) {
+    throw new RangeError(`elements must be a non-negative integer; got ${elements}`);
+  }
+  if (!Number.isSafeInteger(outOffset) || outOffset < 0) {
+    throw new RangeError(`outOffset must be a non-negative integer; got ${outOffset}`);
+  }
   const bytes = ggmlByteLength(info, elements);
   if (bytes === null) {
     throw new RangeError(
