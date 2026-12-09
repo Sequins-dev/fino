@@ -24,8 +24,8 @@
  * ```
  */
 import {
-  parseMarkdown,
-  renderMarkdownInline,
+  parse as parseMarkdown,
+  renderInlineHtml,
   type MarkdownDocument,
   type MarkdownListItem,
   type MarkdownNode,
@@ -334,7 +334,7 @@ function mapMarkdownTags(value: string): string {
 }
 function inline(source: string, document: MarkdownDocument): string {
   const protectedSource = protectMdx(source);
-  let value = renderMarkdownInline(protectedSource.markdown, {
+  let value = renderInlineHtml(protectedSource.markdown, {
     allowRawHtml: true,
     allowUnsafeLinks: true,
     references: document.references,
