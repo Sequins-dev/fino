@@ -232,6 +232,24 @@ describe('internal:tensor/cpu-simd — typed-array fast paths', () => {
         (b) =>
           fromValues(b, values(12), [3, 4], 'f32').add(fromValues(b, values(4, 2), [4], 'f32')),
       ],
+      [
+        'broadcast of a leading-ones operand',
+        (b) =>
+          fromValues(b, values(24), [2, 3, 4], 'f32').mul(
+            fromValues(b, values(12, 6), [1, 3, 4], 'f32'),
+          ),
+      ],
+      [
+        'broadcast along a middle axis',
+        (b) =>
+          fromValues(b, values(24), [2, 3, 4], 'f32').sub(
+            fromValues(b, values(8, 7), [2, 1, 4], 'f32'),
+          ),
+      ],
+      [
+        'broadcast of a size-one operand',
+        (b) => fromValues(b, values(6), [2, 3], 'f32').add(fromValues(b, [0.5], [1, 1], 'f32')),
+      ],
       ['scalar mul', (b) => fromValues(b, values(6), [6], 'f32').mul(0.1)],
       [
         'strided sub',

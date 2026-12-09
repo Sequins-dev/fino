@@ -232,7 +232,8 @@ export class CpuSimdBackend extends ReferenceBackend {
     scale: number,
     offset: number,
   ): boolean {
-    const qAt = this.#address(q, 4);
+    // A query of several positions arrives head-major through a permuted view.
+    const qAt = this.#address(q, 4) ?? (q.dtype === 'f32' ? this.#dense(q) : null);
     const outAt = this.#address(out, 4);
     const readK = this.#strided(k);
     const readV = this.#strided(v);
@@ -363,6 +364,17 @@ export class CpuSimdBackend extends ReferenceBackend {
     ) {
       const base = at / width;
       return (i) => base + i;
+    }
+    // A dense operand broadcast along leading axes, such as a norm's weight vector.
+    if (at !== null) {
+      const first = desc.shape.findIndex((size) => size !== 1);
+      const own = first < 0 ? [] : desc.shape.slice(first);
+      const tail = shape.slice(shape.length - own.length);
+      if (own.length <= shape.length && own.every((size, a) => size === tail[a])) {
+        const base = at / width;
+        const length = numel(own);
+        return (i) => base + (i % length);
+      }
     }
     const offsets = this.#offsets(desc, shape, width);
     return (i) => offsets[i]!;
@@ -612,6 +624,24 @@ export class CpuSimdBackend extends ReferenceBackend {
       expected *= desc.shape[axis]!;
     }
     return this.bytesOf(desc).byteOffset + desc.offset * width;
+  }
+
+  #copy = -1;
+  #copyBytes = 0;
+
+  // An f32 view's elements copied row-major into a scratch buffer of the arena; its byte address.
+  #dense(desc: TensorDesc): number {
+    const count = numel(desc.shape);
+    if (count * 4 > this.#copyBytes) {
+      if (this.#copy >= 0) this.arena.free(this.#copy);
+      this.#copyBytes = Math.max(count * 4, this.#copyBytes * 2);
+      this.#copy = this.arena.allocate(this.#copyBytes);
+    }
+    const offsets = this.#offsets(desc, desc.shape, 4);
+    const { f32 } = this.#views();
+    const to = this.#copy / 4;
+    for (let i = 0; i < count; i++) f32[to + i] = f32[offsets[i]!]!;
+    return this.#copy;
   }
 
   #scratchAt(bytes: number): number {
