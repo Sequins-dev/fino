@@ -190,9 +190,9 @@ describe('quantized weights — composition checks', () => {
     using x = fromValues(fake, inputs(32), [32], 'f32');
     t.throws(
       () => quantMatmul(x, w, { type: 'Q8_0', k: 32 }),
-      /device fake:0 has no Q8_0 kernels; it supports no quantized types/,
+      /device fake:0 does not support Q8_0 weights; it supports no quantized types/,
     );
-    t.throws(() => dequantize(w, { type: 'Q8_0', k: 32 }), /has no Q8_0 kernels/);
+    t.throws(() => dequantize(w, { type: 'Q8_0', k: 32 }), /does not support Q8_0 weights/);
     t.throws(
       () =>
         quantMatmul(
@@ -200,7 +200,7 @@ describe('quantized weights — composition checks', () => {
           quantWeight(cpu, new Uint8Array(66), 1, { type: 'IQ2_XXS', k: 256 }),
           { type: 'IQ2_XXS', k: 256 },
         ),
-      /cpu:0 has no IQ2_XXS kernels; it supports F32, F16/,
+      /cpu:0 does not support IQ2_XXS weights; it supports F32, F16/,
     );
   });
 });

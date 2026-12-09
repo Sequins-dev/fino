@@ -95,7 +95,11 @@ describe('GPU backend conformance', () => {
       const report = await runConformance(type);
       t.equal(report.failed, 0, formatReport(report));
       for (const result of report.results.filter((r) => r.status === 'skipped')) {
-        t.match(String(result.detail), /does not support (i64|f64)/, result.name);
+        t.match(
+          String(result.detail),
+          /does not support (i64|f64)|supports no quantized types/,
+          result.name,
+        );
       }
     });
   }

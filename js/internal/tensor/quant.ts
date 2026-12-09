@@ -104,7 +104,7 @@ function checkWeight(
   const types = backend.quant?.types ?? [];
   if (!types.includes(spec.type)) {
     throw new TypeError(
-      `device ${formatDevice(backend.device)} has no ${spec.type} kernels` +
+      `device ${formatDevice(backend.device)} does not support ${spec.type} weights` +
         (types.length ? `; it supports ${types.join(', ')}` : '; it supports no quantized types'),
     );
   }

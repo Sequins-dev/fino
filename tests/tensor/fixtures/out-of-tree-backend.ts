@@ -21,6 +21,7 @@ import {
   type IndexPer,
   type NormKind,
   type Operand,
+  type QuantKernels,
   type ReduceOp,
   type Stream,
   type TensorDesc,
@@ -33,6 +34,8 @@ export class DelegatingBackend implements DeviceBackend {
   /** How many times each method was called. */
   readonly calls = new Map<string, number>();
   #inner = new ReferenceBackend();
+  // An optional capability group passes through whole.
+  readonly quant: QuantKernels = this.#inner.quant;
 
   constructor(type: string, dtypes?: readonly DType[]) {
     this.device = makeDevice(type, 0);

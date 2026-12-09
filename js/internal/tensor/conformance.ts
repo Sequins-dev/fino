@@ -30,13 +30,20 @@ import { formatDevice, sameDevice } from 'internal:tensor/backend';
 import { arange, backendFor, fullLike, linspace, tensor, zerosLike } from 'internal:tensor/create';
 import { concat } from 'internal:tensor/movement';
 import { where } from 'internal:tensor/dispatch';
-import { toleranceFor, withinTolerance, type DType, type HostArray } from 'internal:tensor/dtype';
+import {
+  toF16Bits,
+  toleranceFor,
+  withinTolerance,
+  type DType,
+  type HostArray,
+} from 'internal:tensor/dtype';
 import { opNames } from 'internal:tensor/graph';
 import { Generator } from 'internal:tensor/random';
 import { BINARY_OPS, COMPARE_OPS, LOGICAL_OPS, UNARY_OPS } from 'internal:tensor/ops';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
 import { Tensor, realize, tidy } from 'internal:tensor/tensor';
+import { dequantize, quantMatmul, quantRows } from 'internal:tensor/quant';
 
 /**
  * How an input's values are drawn: `'signed'` floats in [-2, 2),
@@ -406,6 +413,26 @@ export function conformanceCases(): ConformanceCase[] {
     covers: ['concat'],
     inputs: [{ shape: [2, 3] }, { shape: [2, 5] }, { shape: [2, 0] }],
     run: ([a, b, c]) => [concat([a!, b!, c!], 1), concat([a!.transpose(), b!.transpose()], 0)],
+  });
+
+  // -- quantized weights: three rows of one Q8_0 block each (an f16 scale, then 32 int8s)
+  const q8 = { type: 'Q8_0', k: 32 };
+  const q8Rows: number[] = [];
+  for (let row = 0; row < 3; row++) {
+    const scale = toF16Bits(0.0625 * (row + 1));
+    q8Rows.push(scale & 0xff, scale >>> 8);
+    for (let i = 0; i < 32; i++) q8Rows.push((row * 37 + i * 11) & 0xff);
+  }
+  add({
+    name: 'quantMatmul, quantRows, and dequantize',
+    covers: ['quantMatmul', 'quantRows', 'dequantize'],
+    inputs: [
+      { shape: [3, 34], dtype: 'u8', values: q8Rows },
+      { shape: [2, 32] },
+      { shape: [4], values: { index: 3 } },
+    ],
+    run: ([w, x, ids]) => [quantMatmul(x!, w!, q8), quantRows(w!, ids!, q8), dequantize(w!, q8)],
+    reduction: 32,
   });
 
   // -- indexing
