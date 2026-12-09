@@ -1116,7 +1116,7 @@ async function _singleFetch(
       const outReq = new Request(url, {
         method,
         headers: new Headers(headers),
-        body: body !== null ? (body as any) : undefined,
+        body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
         trailers: trailers ?? undefined,
         duplex: 'half',
         signal,
@@ -1144,7 +1144,7 @@ async function _singleFetch(
       const outReq = new Request(url, {
         method,
         headers: reqHeaders,
-        body: body !== null ? (body as any) : undefined,
+        body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
         trailers: trailers ?? undefined,
         duplex: 'half',
         signal,
@@ -1378,7 +1378,7 @@ async function _singleFetch(
       const outReq = new Request(url, {
         method,
         headers: new Headers(headers),
-        body: body !== null ? (body as any) : undefined,
+        body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
         trailers: trailers ?? undefined,
         duplex: 'half',
         signal,
@@ -1412,7 +1412,7 @@ async function _singleFetch(
     const outReq = new Request(url, {
       method,
       headers: reqHeaders,
-      body: body !== null ? (body as any) : undefined,
+      body: body !== null ? (_abortableUpload(body, signal) as any) : undefined,
       trailers: trailers ?? undefined,
       duplex: 'half',
       signal,
@@ -1672,6 +1672,48 @@ async function _buildFinalResponseWithIntegrity(
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+/**
+ * Bind a streaming upload to the request's abort signal.
+ *
+ * Aborting a fetch must cancel its `ReadableStream` body with the signal's
+ * reason even while the transport is parked on a pending read (a producer
+ * that never yields again). The drivers iterate the body deep inside their
+ * serializers where that read cannot be interrupted, so the stream is wrapped
+ * here, once, in a pull-through stream (`highWaterMark: 0`, so upload
+ * backpressure is unchanged) whose reader the signal can cancel.
+ */
+function _abortableUpload(body: unknown, signal: MinimalAbortSignal | null): unknown {
+  if (signal === null || !(body instanceof ReadableStream)) return body;
+  const reader = body.getReader() as {
+    read(): Promise<{ done: boolean; value?: Uint8Array }>;
+    cancel(reason?: unknown): Promise<void>;
+  };
+  const onAbort = () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  const detach = () => signal.removeEventListener('abort', onAbort);
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
+  const source = {
+    async pull(controller: { enqueue(chunk: Uint8Array): void; close(): void }) {
+      try {
+        const result = await reader.read();
+        if (result.done) {
+          detach();
+          controller.close();
+        } else controller.enqueue(result.value!);
+      } catch (error) {
+        detach();
+        throw error;
+      }
+    },
+    cancel(reason: unknown) {
+      detach();
+      return reader.cancel(reason);
+    },
+  };
+  return new ReadableStream(source as never, { highWaterMark: 0 } as never);
+}
 /**
  * Apply the Fetch Standard Request-constructor duplex checks to `init`.
  * The wire requests built below always pass `duplex: 'half'`, so the caller's

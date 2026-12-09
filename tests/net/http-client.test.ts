@@ -31,6 +31,9 @@ import type { Event, EventTarget } from 'internal:globals/eventtarget';
 import * as loop from 'internal:runtime/loop';
 import { VirtualTimerQueue } from 'internal:runtime/virtual-timers';
 import { compress } from 'fino:compress';
+import { Socket } from 'fino:net/socket';
+import { TlsSocket, createTlsServerContext } from 'fino:net/tls';
+import { sslCtxFree } from 'internal:openssl';
 const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
 const KEY_PATH = new URL('./fixtures/test.key', import.meta.url).pathname;
 const tlsAvailable = (
@@ -1495,4 +1498,202 @@ describe('HttpClient idle connections', () => {
       }
     });
   }
+});
+describe('HttpClient streaming uploads', { exclusive: true }, () => {
+  const encoder = new TextEncoder();
+  const protocols = [
+    { name: 'HTTP/1.1 chunked', skip: false as const, h2: false },
+    { name: 'h2', skip: skipH2, h2: true },
+  ];
+  function startServer(h2: boolean, handler: (request: Request) => Promise<Response>) {
+    const server = serveHttp(
+      h2 ? { port: 0, tls: { cert: CERT_PATH, key: KEY_PATH } } : { port: 0 },
+      handler as never,
+    );
+    const client = new HttpClient({
+      baseUrl: `${h2 ? 'https' : 'http'}://127.0.0.1:${server.port}`,
+      ...(h2 ? { protocols: ['h2'] as const, tls: { rejectUnauthorized: false } } : {}),
+    });
+    return { server, client };
+  }
+  for (const protocol of protocols) {
+    it(
+      `${protocol.name}: aborting mid-upload rejects, cancels the source, and ends the server body`,
+      { skip: protocol.skip },
+      async (t) => {
+        if (protocol.h2) await _resetFetchH2Pool();
+        let firstChunk!: (size: number) => void;
+        const gotFirst = new Promise<number>((resolve) => (firstChunk = resolve));
+        let serverEnded!: (outcome: string) => void;
+        const ended = new Promise<string>((resolve) => (serverEnded = resolve));
+        const { server, client } = startServer(protocol.h2, async (request) => {
+          const reader = request.body!.getReader();
+          try {
+            const first = await reader.read();
+            firstChunk(first.value?.byteLength ?? 0);
+            while (!(await reader.read()).done) {
+              // Drain until the aborted upload ends the body.
+            }
+            serverEnded('eof');
+          } catch {
+            serverEnded('error');
+          }
+          return new WireResponse('done') as never;
+        });
+        let cancelled = false;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('first'));
+          },
+          // The second chunk never comes: only the abort can end this upload.
+          pull: () => new Promise<void>(() => {}),
+          cancel() {
+            cancelled = true;
+          },
+        });
+        const controller = new AbortController();
+        try {
+          const pending = client.request('/', {
+            method: 'POST',
+            body,
+            duplex: 'half',
+            signal: controller.signal,
+          });
+          t.equal(await withTimeout(gotFirst, 'server never saw the first upload chunk', 3e3), 5);
+          controller.abort();
+          await t.rejects(
+            () => withTimeout(pending, 'aborted upload never settled', 3e3),
+            (error: unknown) => (error as Error).name === 'AbortError',
+          );
+          const outcome = await withTimeout(ended, 'server body never ended after abort', 3e3);
+          t.ok(outcome === 'error' || outcome === 'eof', `server body ended (${outcome})`);
+          t.ok(cancelled, 'the source stream was cancelled');
+        } finally {
+          await withTimeout(client.close(), 'client close hung', 3e3);
+          await withTimeout(server.close(), 'server close hung', 3e3);
+        }
+      },
+    );
+  }
+  it('HTTP/1.1 chunked: a stalled server applies backpressure to the source stream', async (t) => {
+    const chunkBytes = 64 * 1024;
+    const totalChunks = 256; // 16 MiB: far beyond any socket buffer.
+    let pulled = 0;
+    let releaseServer!: () => void;
+    const serverGate = new Promise<void>((resolve) => (releaseServer = resolve));
+    const { server, client } = startServer(false, async (request) => {
+      await withTimeout(serverGate, 'test never released the server', 10e3);
+      let received = 0;
+      for await (const chunk of request.body!) received += (chunk as Uint8Array).byteLength;
+      return new WireResponse(String(received)) as never;
+    });
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (pulled === totalChunks) return controller.close();
+          pulled++;
+          controller.enqueue(new Uint8Array(chunkBytes));
+        },
+      },
+      { highWaterMark: 1 },
+    );
+    try {
+      const pending = client.request('/', { method: 'POST', body, duplex: 'half' });
+      await loop.timeout(500);
+      t.ok(
+        pulled < totalChunks / 2,
+        `source paused while the server was not reading (${pulled}/${totalChunks} chunks pulled)`,
+      );
+      releaseServer();
+      const response = await withTimeout(pending, 'upload never completed', 10e3);
+      t.equal(await response.text(), String(chunkBytes * totalChunks), 'every byte arrived');
+      t.equal(pulled, totalChunks);
+    } finally {
+      releaseServer();
+      await withTimeout(client.close(), 'client close hung', 3e3);
+      await withTimeout(server.close(), 'server close hung', 3e3);
+    }
+  });
+  it(
+    'h2: the upload pauses on flow control when the peer grants no window',
+    { skip: skipH2 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      // A minimal h2 peer: completes TLS with ALPN h2 and sends its SETTINGS,
+      // then reads and discards everything without ever sending WINDOW_UPDATE.
+      // Only HTTP/2 flow control (not TCP) can stop the client from sending.
+      const context = createTlsServerContext({ cert: CERT_PATH, key: KEY_PATH, alpn: ['h2'] });
+      const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+      const port = (listener.address as { port: number }).port;
+      let peerReceived = 0;
+      let peer: TlsSocket | null = null;
+      const served = (async () => {
+        const tcp = await listener.accept();
+        peer = await TlsSocket.accept(tcp!.fd, context.ctx);
+        const [reader, writer] = peer.split();
+        await writer.write(new Uint8Array([0, 0, 0, 4, 0, 0, 0, 0, 0]));
+        await writer.flush();
+        try {
+          for await (const chunk of reader) peerReceived += chunk.byteLength;
+        } catch {
+          // The client resets or closes the connection when the test aborts.
+        }
+      })();
+      void served.catch(() => {});
+      const chunkBytes = 64 * 1024;
+      let pulled = 0;
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulled++;
+            controller.enqueue(new Uint8Array(chunkBytes));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        },
+        { highWaterMark: 1 },
+      );
+      const client = new HttpClient({
+        baseUrl: `https://127.0.0.1:${port}`,
+        protocols: ['h2'],
+        tls: { rejectUnauthorized: false },
+      });
+      const controller = new AbortController();
+      try {
+        const pending = client.request('/', {
+          method: 'POST',
+          body,
+          duplex: 'half',
+          signal: controller.signal,
+        });
+        void pending.catch(() => {});
+        await loop.timeout(500);
+        // The default stream and connection windows are 65,535 bytes: about
+        // one chunk on the wire plus the chunks queued ahead of the pump.
+        t.ok(pulled <= 4, `source paused at the flow-control window (${pulled} chunks pulled)`);
+        t.ok(peerReceived < 4 * chunkBytes, `peer saw ${peerReceived} bytes`);
+        controller.abort();
+        await t.rejects(
+          () => withTimeout(pending, 'aborted h2 upload never settled', 3e3),
+          (error: unknown) => (error as Error).name === 'AbortError',
+        );
+        await withTimeout(
+          (async () => {
+            while (!cancelled) await loop.timeout(10);
+          })(),
+          'the source stream was never cancelled',
+          3e3,
+        );
+        t.ok(cancelled, 'the source stream was cancelled');
+      } finally {
+        await withTimeout(client.close(), 'client close hung', 3e3).catch(() => {});
+        (peer as TlsSocket | null)?.close();
+        listener.close();
+        sslCtxFree(context.ctx);
+        await _resetFetchH2Pool();
+      }
+    },
+  );
 });
