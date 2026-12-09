@@ -457,6 +457,27 @@ describe('sqlite concurrency', () => {
     t.ok(optionalSqlite.sqlite3_txn_state !== null, 'this libsqlite3 provides sqlite3_txn_state');
   });
 
+  it('does not count a stall of this Realm against busyTimeoutMs', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER)');
+    await using db = await Database.open(path, { busyTimeoutMs: 600 });
+    await holder.exec('BEGIN IMMEDIATE');
+    const begin = track(db.exec('BEGIN IMMEDIATE'));
+    await pause(30);
+    // Freeze the whole Realm for longer than the timeout, as an overloaded
+    // runner can: the connection holding the lock cannot run either, so the
+    // stall says nothing about how long the lock is held.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
+    // Let the waiter poll again after the stall and find the lock still held.
+    await pause(100);
+    t.notOk(begin.settled(), 'the stall did not use up busyTimeoutMs');
+    await holder.exec('ROLLBACK');
+    await begin.promise;
+    t.ok(db.inTransaction, 'BEGIN IMMEDIATE succeeded once the lock was released');
+    await db.exec('ROLLBACK');
+  });
+
   it('gives up on a busy read once busyTimeoutMs has passed', async (t) => {
     const path = tempPath();
     await using a = await Database.open(path);

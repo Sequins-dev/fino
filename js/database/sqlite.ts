@@ -183,6 +183,12 @@ export interface DatabaseOptions {
    * the statement rejects with `SqliteBusyError`. `PRAGMA busy_timeout`
    * does not apply to Fino's VFS, so use this option instead.
    *
+   * The time is counted between polls, and one gap counts at most 100 ms:
+   * when this Realm cannot run for longer (an overloaded machine, a long
+   * synchronous task), the connection holding the lock was likely frozen
+   * too, so that stall does not use up the timeout. A connection whose Realm
+   * keeps stalling can therefore wait longer than this in wall-clock time.
+   *
    * Telling a read transaction apart needs `sqlite3_txn_state`, from SQLite
    * 3.34. With an older libsqlite3 nothing inside an explicit transaction
    * waits (a busy `COMMIT` included): only autocommit statements and the
@@ -213,6 +219,14 @@ const TRANSACTION_BEGIN: Record<TransactionMode, string> = {
   exclusive: 'BEGIN EXCLUSIVE',
 };
 const TRANSACTION_RETRY_DELAY_MS = 10;
+/**
+ * The most one gap between busy polls counts toward `busyTimeoutMs`. Polls
+ * normally land every 10 ms; a longer gap means this Realm could not run (an
+ * overloaded machine, a long synchronous task), and the connection holding
+ * the lock, often in the same process, was likely frozen too, so the gap
+ * says nothing about how long the lock is held.
+ */
+const BUSY_GAP_CREDIT_MS = 100;
 function normalizeBusyTimeout(value: number | undefined): number {
   const timeout = value ?? 0;
   return Number.isFinite(timeout) ? Math.max(0, Math.floor(timeout)) : 0;
@@ -223,10 +237,12 @@ function isBusy(error: unknown): boolean {
 /** `sqlite3_txn_state`: a transaction that has read but not written. */
 const SQLITE_TXN_READ = 1;
 /**
- * Poll `attempt` at a fixed interval while it fails busy, until `timeoutMs`
- * has passed; the final poll may land up to one interval past the deadline.
- * When `progress` reports a new value after a failure, the attempt got
- * further before failing again, and the deadline restarts from there.
+ * Poll `attempt` at a fixed interval while it fails busy, until it has
+ * waited `timeoutMs`. Waiting is measured between polls, each gap counting
+ * at most `BUSY_GAP_CREDIT_MS`, so a stall of this Realm does not use up the
+ * timeout; the final poll may land up to one interval past it. When
+ * `progress` reports a new value after a failure, the attempt got further
+ * before failing again, and the wait restarts from there.
  */
 function retryWhileBusy<T>(
   attempt: () => Promise<T>,
@@ -234,7 +250,8 @@ function retryWhileBusy<T>(
   allowed: () => boolean = () => true,
   progress: () => unknown = () => undefined,
 ): Promise<T> {
-  let deadline = Date.now() + timeoutMs;
+  let waited = 0;
+  let last = Date.now();
   let mark = progress();
   return retry(attempt, {
     name: 'fino:database/sqlite',
@@ -244,12 +261,15 @@ function retryWhileBusy<T>(
     jitter: 'none',
     retryOn: (error) => {
       if (!isBusy(error) || !allowed()) return false;
+      const now = Date.now();
+      waited += Math.min(Math.max(0, now - last), BUSY_GAP_CREDIT_MS);
+      last = now;
       const reached = progress();
       if (reached !== mark) {
         mark = reached;
-        deadline = Date.now() + timeoutMs;
+        waited = 0;
       }
-      return Date.now() < deadline;
+      return waited < timeoutMs;
     },
   });
 }
