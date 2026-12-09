@@ -264,23 +264,49 @@ describe('fino test --json', () => {
   it('follows --report-order', async (t) => {
     await withTempProject(
       {
+        // The slow file finishes only once released: after the fast file's
+        // group is on stdout, so completion order is fixed, not a race.
         'a-slow.test.ts': [
           "import { test } from 'fino:test/test';",
-          "test('slow', async (t) => { await new Promise((r) => setTimeout(r, 600)); t.ok(true); });",
+          "import { DiskFileSystem } from 'fino:file';",
+          "import { env } from 'fino:process';",
+          'const fs = new DiskFileSystem();',
+          "test('slow', async (t) => {",
+          '  const deadline = performance.now() + 20_000;',
+          "  while (!(await fs.lstat(env.BARRIER_DIR + '/go').then(() => true, () => false))) {",
+          "    if (performance.now() > deadline) throw new Error('never released');",
+          '    await new Promise((resolve) => setTimeout(resolve, 10));',
+          '  }',
+          '  t.ok(true);',
+          '});',
           '',
         ].join('\n'),
         'b-fast.test.ts':
           "import { test } from 'fino:test/test';\ntest('fast', (t) => t.ok(true));\n",
       },
-      async (dir) => {
+      async (dir, fs) => {
         const files = ['a-slow.test.ts', 'b-fast.test.ts'];
+        const go = `${dir}/go`;
         for (const [order, expected] of [
           ['serial', ['1 slow', '2 fast']],
           ['completion', ['1 fast', '2 slow']],
         ] as const) {
+          await fs.unlink(go).catch(() => {});
+          // Serial order withholds the fast group until the slow file reports,
+          // so only completion order can wait for it.
+          if (order === 'serial') await fs.writeFile(go, new Uint8Array([1]));
+          let released = order === 'serial';
           const { stdout } = await runCli(
             ['test', '--json', '--parallel', `--report-order=${order}`, ...files],
-            { cwd: dir },
+            {
+              cwd: dir,
+              env: { BARRIER_DIR: dir },
+              onStdout: async (text) => {
+                if (released || !text.includes('"name":"fast"')) return;
+                released = true;
+                await fs.writeFile(go, new Uint8Array([1]));
+              },
+            },
           );
           const elements = parse(t, stdout);
           t.deepEqual(
