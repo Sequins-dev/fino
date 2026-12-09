@@ -957,6 +957,86 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
       }
     },
   );
+  it(
+    'altSvc: true lets negotiating sessions follow Alt-Svc to h3',
+    { skip: skipH2 || skipH3 },
+    async (t) => {
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      let h3Requests = 0;
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+        },
+        async (incoming) => {
+          const accepted = (await incoming.accept()) as AcceptedHttpRequest;
+          if (incoming.protocol === 'h3') {
+            h3Requests++;
+            await accepted.respond(new Response('h3') as never);
+            return;
+          }
+          await accepted.respond(
+            new HttpResponse('tls', { headers: { 'alt-svc': `h3=":${server.port}"; ma=60` } }),
+          );
+        },
+      );
+      await server.ready;
+      const origin = `https://127.0.0.1:${server.port}`;
+      const client = new HttpClient({
+        baseUrl: origin,
+        tls: { rejectUnauthorized: false },
+        altSvc: true,
+      });
+      try {
+        t.equal(await (await client.request('/one')).text(), 'tls');
+        const second = await client.request('/two');
+        t.equal(second.protocol, 'h3', 'the opted-in client upgrades to the advertised h3');
+        t.equal(await second.text(), 'h3');
+        t.equal(second.connection?.protocol, 'h3');
+        t.equal(h3Requests, 1);
+      } finally {
+        await client.close();
+        await _resetFetchH3Pool();
+        await _resetFetchAltSvc();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'h3 sessions apply redirects and decompression exactly like other transports',
+    { skip: skipH3 },
+    async (t) => {
+      const packed = compress(new TextEncoder().encode('compressed'), { format: 'gzip' });
+      const server = await h3Serve(
+        {
+          hostname: '127.0.0.1',
+          port: 0,
+          certificateFile: CERT_PATH,
+          privateKeyFile: KEY_PATH,
+        },
+        (request: Request) =>
+          new URL(request.url).pathname === '/from'
+            ? new Response(null, { status: 302, headers: { location: '/gz' } })
+            : new Response(packed as never, {
+                headers: { 'content-encoding': 'gzip', 'content-type': 'text/plain' },
+              }),
+      );
+      const client = new HttpClient({ protocols: ['h3'], tls: { rejectUnauthorized: false } });
+      try {
+        const response = await client.request(`https://127.0.0.1:${server.port}/from`);
+        t.equal(response.status, 200, 'the redirect is followed over h3');
+        t.equal(response.protocol, 'h3');
+        t.equal(await response.text(), 'compressed', 'the body is decompressed');
+      } finally {
+        await client.close();
+        await _resetFetchH3Pool();
+        await server.close();
+      }
+    },
+  );
   it('streams H2 uploads before the source reaches EOF', { skip: skipH2 }, async (t) => {
     let releaseUpload!: () => void;
     const uploadGate = new Promise<void>((resolve) => {

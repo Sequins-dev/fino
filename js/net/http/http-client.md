@@ -40,7 +40,17 @@ When `protocols` is omitted (or empty), sessions negotiate (`session.protocol ==
 
 - Every connection starts HTTP/1.1-capable. Over `https:` the TLS handshake offers `h2, http/1.1` through ALPN, so the server's selection is its advertisement of HTTP/2 support ([RFC 9113 §3.2](https://www.rfc-editor.org/rfc/rfc9113#section-3.2), [RFC 7301](https://www.rfc-editor.org/rfc/rfc7301)). A server that does not select `h2` is spoken to over HTTP/1.1.
 - Cleartext `http:` stays on HTTP/1.1. The `Upgrade: h2c` mechanism is deliberately not used because [RFC 9113 §3.1](https://www.rfc-editor.org/rfc/rfc9113#section-3.1) deprecates it.
-- Negotiating sessions do not follow `Alt-Svc` advertisements to HTTP/3; use `protocols: ['h3']` (or an explicit H3 session) to speak HTTP/3.
+- Negotiating sessions do not follow `Alt-Svc` advertisements to HTTP/3 unless the client opts in with `altSvc: true`. Use `protocols: ['h3']` (or an explicit H3 session) to always speak HTTP/3.
+
+### HTTP/3 and Alt-Svc
+
+`HttpClient` and global `fetch()` share one connection pool. It keeps HTTP/1.1 keep-alive sockets, multiplexed h2 sessions, and h3 QUIC sessions, keyed by origin, security policy, and session slot. One `Alt-Svc` cache ([RFC 7838](https://www.rfc-editor.org/rfc/rfc7838)) serves both:
+
+- Each `Alt-Svc` field replaces the origin's alternatives. This applies to fields on h3 responses too. `ma` sets their lifetime, and `clear` removes them. After `clear`, existing h3 connections take no new requests, but in-flight ones finish.
+- An alternative's TLS name is always the **origin** host, never the alternative host, and the certificate is verified against it.
+- An alternative's QUIC handshake gets about one second. If it fails, the request falls back to TCP, and the alternative is marked broken for a backoff that starts at five minutes and doubles with each failure. Re-advertising the alternative does not shorten the backoff, so UDP-blocked networks stall at most once per backoff period.
+- Concurrent requests share one in-flight QUIC connect. A pooled connection idle past its QUIC idle timeout is discarded before reuse. A request that fails before reaching the peer on a reused connection retries on a fresh one.
+- Aborting a request, or a request timing out, never closes a connection other requests share.
 
 ### Address selection
 

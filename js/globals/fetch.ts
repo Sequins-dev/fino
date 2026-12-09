@@ -32,12 +32,20 @@
  * ## HTTP/3 and Alt-Svc
  *
  * When libnghttp3 is available, `protocol: 'h3'` forces the request over QUIC.
- * In `'auto'` mode an HTTPS response carrying an `Alt-Svc: h3=...` header
- * populates an origin-keyed cache (honouring the `ma` max-age parameter), and
- * later requests to that origin with replayable bodies (string, `Uint8Array`,
- * `ArrayBuffer`, or none) are first attempted over a pooled H3 session. If the
- * QUIC attempt fails, the cache entry is evicted and the request silently
- * falls back to TCP.
+ * In `'auto'` mode any HTTPS response (h1, h2, or h3) carrying `Alt-Svc`
+ * updates an origin-keyed RFC 7838 cache (`ma` max-age, `clear`), and later
+ * requests to that origin with replayable bodies (string, `Uint8Array`,
+ * `ArrayBuffer`, or none) are first attempted over a pooled H3 session. The
+ * QUIC handshake verifies the ORIGIN host and gets a short budget; if the
+ * alternative fails, it is marked broken with exponential backoff (a
+ * re-advertisement does not revive it) and the request falls back to TCP when
+ * that is safe (nothing was sent, or the method is idempotent).
+ *
+ * H1 keep-alive, H2, and H3 connections live in one generic origin-keyed
+ * `ConnectionPool` shared with `HttpClient`: concurrent h3 connects are
+ * deduplicated, dead (closed, going-away, or idle-expired) connections are
+ * dropped before reuse, and a request's abort never evicts a connection
+ * other requests share.
  *
  *
  * ## Redirect handling
@@ -117,8 +125,10 @@ import {
   connectionSecurityKey,
 } from '../internal/net/http/pool.ts';
 import { h2Available } from '../internal/net/http/h2/bindings.ts';
+import { ConnectionPool } from 'internal:net/http/connection-pool';
+import { AltSvcCache, type AltService } from 'internal:net/http/alt-svc';
 import type { QuicAddress, QuicConnection } from 'fino:net/quic';
-import { H3ClientSession } from '../internal/net/http/h3/client.ts';
+import { H3ClientSession, isH3PreDispatchError } from '../internal/net/http/h3/client.ts';
 import { h3Available } from '../internal/net/http/h3/bindings.ts';
 import { brotliAvailable, createDecompressor } from 'fino:compress';
 import { topic } from 'fino:context/topic';
@@ -135,7 +145,7 @@ import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
 import { ReadableStream, isReadableStreamDisturbed } from './webstreams.ts';
-import { withAbort } from 'internal:abort';
+import { timeoutError, withAbort, withDeadline } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
 // ---------------------------------------------------------------------------
 // Constants
@@ -325,6 +335,13 @@ export interface FetchInit {
    * set it keep their deadline. @internal @deprecated
    */
   connectTimeout?: number;
+  /** HttpClient-only explicit QUIC options for h3 connections. @internal */
+  quic?: Record<string, unknown>;
+  /**
+   * Whether an 'auto' request may follow a cached Alt-Svc h3 alternative.
+   * Defaults to true for fetch() and false for HttpClient slots. @internal
+   */
+  altSvc?: boolean;
 }
 interface TraceRuntime {
   requestId?: string;
@@ -350,10 +367,17 @@ interface H1Lease {
   entry: H1PoolEntry;
   release(reusable: boolean): void;
 }
-const _h1Pool = new Map<string, H1PoolEntry>();
+const _h1Pool = new ConnectionPool<H1PoolEntry>({
+  isAlive: (entry) => !entry.sock.closed,
+  canAccept: (entry) => !entry.busy,
+  close: (entry) => {
+    entry.idleTimer?.cancel();
+    _closeSocket(entry.sock);
+  },
+});
 function _acquireH1(key: string): H1Lease | null {
   const entry = _h1Pool.get(key);
-  if (entry === undefined || entry.busy || entry.sock.closed) return null;
+  if (entry === undefined) return null;
   if (entry.idleTimer !== null) {
     entry.idleTimer.cancel();
     entry.idleTimer = null;
@@ -366,9 +390,7 @@ function _h1Lease(entry: H1PoolEntry): H1Lease {
     entry,
     release(reusable) {
       if (!reusable || entry.sock.closed) {
-        entry.idleTimer?.cancel();
-        if (_h1Pool.get(entry.key) === entry) _h1Pool.delete(entry.key);
-        _closeSocket(entry.sock);
+        void _h1Pool.evict(entry.key, entry);
         return;
       }
       entry.busy = false;
@@ -377,8 +399,7 @@ function _h1Lease(entry: H1PoolEntry): H1Lease {
       void idle.then(() => {
         if (entry.idleTimer !== idle || entry.busy) return;
         entry.idleTimer = null;
-        if (_h1Pool.get(entry.key) === entry) _h1Pool.delete(entry.key);
-        _closeSocket(entry.sock);
+        void _h1Pool.evict(entry.key, entry);
       });
     },
   };
@@ -582,129 +603,63 @@ function _fetchDataURL(url: string, method: string): Response {
   });
   return finalResponse;
 }
-interface AltSvcEntry {
-  host: string;
-  port: number;
-  expiresAt: number;
+/** One pooled HTTP/3 connection. */
+interface H3PoolConnection {
+  readonly key: string;
+  readonly id: string;
+  readonly endpoint: QuicEndpoint;
+  readonly conn: QuicConnection;
+  readonly session: H3ClientSession;
+  readonly connectedAt: number;
+  lastActiveAt: number;
+  requests: number;
 }
-interface H3Target {
-  address: QuicAddress;
-  serverName: string;
+/** Explicit QUIC options for an h3 request (HttpClient's `quic` init). */
+type FetchQuicOptions = Record<string, unknown> & { serverName?: string; verifyPeer?: boolean };
+/**
+ * Handshake budget for an Alt-Svc-discovered alternative. On networks that
+ * drop UDP the QUIC handshake would otherwise stall until its own timeout;
+ * this bounds the stall before falling back to TCP and marking it broken.
+ */
+const H3_ALT_SVC_HANDSHAKE_MS = 1_000;
+/**
+ * A pooled QUIC connection idle for this close to its negotiated idle
+ * timeout is presumed already discarded by the peer and is not reused.
+ */
+const H3_IDLE_MARGIN_MS = 1_000;
+function _h3IdleLimitMs(conn: QuicConnection): number {
+  const limits = [
+    conn.localTransportParameters?.maxIdleTimeoutMs,
+    conn.remoteTransportParameters?.maxIdleTimeoutMs,
+  ].filter((value): value is number => typeof value === 'number' && value > 0);
+  return limits.length === 0 ? Infinity : Math.min(...limits);
 }
-class H3PoolEntry {
-  readonly #origin: string;
-  readonly #target: AltSvcEntry;
-  readonly #tls: FetchInit['tls'] | undefined;
-  readonly #handshakeTimeoutMs: number | null;
-  #endpoint: QuicEndpoint | null = null;
-  #conn: QuicConnection | null = null;
-  #session: H3ClientSession | null = null;
-  #ready: Promise<H3ClientSession> | null = null;
-  #closePromise: Promise<void> | null = null;
-  #closed = false;
-  #stage = 'new';
-  constructor(
-    origin: string,
-    target: AltSvcEntry,
-    tls?: FetchInit['tls'],
-    handshakeTimeoutMs: number | null = null,
-  ) {
-    this.#origin = origin;
-    this.#target = target;
-    this.#tls = tls;
-    this.#handshakeTimeoutMs = handshakeTimeoutMs;
-  }
-  async session(): Promise<H3ClientSession> {
-    if (this.#closed) throw new Error('H3 pool entry is closed');
-    if (this.#session !== null) return this.#session;
-    if (this.#ready !== null) return this.#ready;
-    this.#ready = (async () => {
-      this.#stage = 'resolve';
-      const target = await _resolveH3Target(this.#target.host, this.#target.port);
-      this.#stage = `connect ${target.address.ip}:${target.address.port}`;
-      const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
-      this.#endpoint = endpoint;
-      try {
-        const conn = await endpoint.connect({
-          address: target.address,
-          alpnProtocols: ['h3'],
-          serverName: target.serverName,
-          ...(this.#handshakeTimeoutMs !== null
-            ? { connection: { handshakeTimeoutMs: this.#handshakeTimeoutMs } }
-            : {}),
-          ...(this.#tls?.ca !== undefined ? { ca: _quicCaFromTls(this.#tls.ca) } : {}),
-          verifyPeer: this.#tls?.rejectUnauthorized !== false,
-          ...(this.#tls?.cert !== undefined ? { certificateFile: this.#tls.cert } : {}),
-          ...(this.#tls?.key !== undefined ? { privateKeyFile: this.#tls.key } : {}),
-        });
-        this.#conn = conn;
-        this.#stage = 'create h3 session';
-        conn.addEventListener(
-          'close',
-          () => {
-            _h3Pool.delete(this.#origin);
-            void this.close();
-          },
-          { once: true },
-        );
-        this.#session = await H3ClientSession.create(conn);
-        this.#stage = 'ready';
-        return this.#session;
-      } catch (error) {
-        const closeInfo = this.#conn?.closeInfo;
-        try {
-          await endpoint.close();
-        } catch {}
-        this.#endpoint = null;
-        this.#ready = null;
-        if (
-          closeInfo !== null &&
-          closeInfo !== undefined &&
-          error instanceof Error &&
-          error.message === 'QUIC connection is closed'
-        ) {
-          throw new Error(
-            `QUIC connection is closed (${closeInfo.type} ${closeInfo.errorCode}${closeInfo.reason ? `: ${closeInfo.reason}` : ''})`,
-          );
-        }
-        throw error;
-      }
-    })();
-    return this.#ready;
-  }
-  closeInfo(): QuicConnection['closeInfo'] | null {
-    return this.#conn?.closeInfo ?? null;
-  }
-  stage(): string {
-    return this.#stage;
-  }
-  setStage(stage: string): void {
-    this.#stage = stage;
-  }
-  close(): Promise<void> {
-    if (this.#closePromise !== null) return this.#closePromise;
-    if (this.#closed) return Promise.resolve();
-    this.#closed = true;
-    async function closeH3PoolEntry(entry: H3PoolEntry): Promise<void> {
-      try {
-        entry.#session?.close();
-      } catch (_) {}
-      try {
-        entry.#conn?.close();
-      } catch (_) {}
-      try {
-        await entry.#endpoint?.close();
-      } catch (_) {}
-      entry.#session = null;
-      entry.#conn = null;
-      entry.#endpoint = null;
-    }
-    this.#closePromise = closeH3PoolEntry(this);
-    return this.#closePromise;
-  }
+function _h3Alive(entry: H3PoolConnection): boolean {
+  if (entry.session.closed || entry.session.goingAway) return false;
+  if (entry.conn.closing || entry.conn.closeInfo !== null || entry.conn.state === 'closed')
+    return false;
+  if (entry.session.activeRequests > 0) return true;
+  const limit = _h3IdleLimitMs(entry.conn);
+  return performance.now() - entry.lastActiveAt < limit - Math.min(H3_IDLE_MARGIN_MS, limit / 4);
 }
-const _altSvcCache = new Map<string, AltSvcEntry>();
-const _h3Pool = new Map<string, H3PoolEntry>();
+async function _closeH3Connection(entry: H3PoolConnection): Promise<void> {
+  try {
+    entry.session.close();
+  } catch (_) {}
+  try {
+    void entry.conn.close().catch(() => {});
+  } catch (_) {}
+  try {
+    await entry.endpoint.close();
+  } catch (_) {}
+}
+/** The realm's one HTTP/3 connection pool, shared by fetch() and HttpClient. */
+const _h3Pool = new ConnectionPool<H3PoolConnection>({
+  isAlive: _h3Alive,
+  close: _closeH3Connection,
+});
+/** The realm's Alt-Svc cache (RFC 7838), shared by fetch() and HttpClient. */
+const _altSvc = new AltSvcCache();
 let _h3HandshakeTimeoutMsForTest: number | null = null;
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -735,17 +690,31 @@ function _urlHostname(url: URL): string {
   const hostname = url.hostname;
   return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
 }
-async function _resolveH3Target(host: string, port: number): Promise<H3Target> {
+/**
+ * QUIC options for an h3 connection to `origin`. The TLS server name is always
+ * the ORIGIN host (RFC 7838 §2.1: the alternative must be authoritative for
+ * the origin), never an Alt-Svc alternative host.
+ */
+function _h3QuicOptions(
+  origin: URL,
+  tls: FetchInit['tls'] | undefined,
+  quic: FetchQuicOptions | undefined,
+): FetchQuicOptions {
+  const base: FetchQuicOptions =
+    quic !== undefined
+      ? { ...quic, verifyPeer: quic.verifyPeer ?? false }
+      : {
+          verifyPeer: tls?.rejectUnauthorized !== false,
+          ...(tls?.ca !== undefined ? { ca: _quicCaFromTls(tls.ca) } : {}),
+          ...(tls?.cert !== undefined ? { certificateFile: tls.cert } : {}),
+          ...(tls?.key !== undefined ? { privateKeyFile: tls.key } : {}),
+        };
+  return { ...base, serverName: quic?.serverName ?? _urlHostname(origin) };
+}
+async function _resolveQuicAddress(host: string, port: number): Promise<QuicAddress> {
   const hostname = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  const result = await lookup(hostname, { family: hostname.includes(':') ? 6 : 4 } as any);
-  return {
-    address: {
-      family: result.family === 6 ? 'ipv6' : 'ipv4',
-      ip: result.address,
-      port,
-    },
-    serverName: hostname,
-  };
+  const result = await lookup(hostname, { family: hostname.includes(':') ? 6 : 4 });
+  return { family: result.family === 6 ? 'ipv6' : 'ipv4', ip: result.address, port };
 }
 function _isReplayableForH3(body: FetchBody | null): boolean {
   return (
@@ -755,151 +724,209 @@ function _isReplayableForH3(body: FetchBody | null): boolean {
     body instanceof ArrayBuffer
   );
 }
-function _parseAltSvcFieldValue(value: string, originUrl: URL): AltSvcEntry | 'clear' | null {
-  if (value.trim().toLowerCase() === 'clear') return 'clear';
-  for (const rawAlt of value.split(',')) {
-    const parts = rawAlt
-      .split(';')
-      .map((part) => part.trim())
-      .filter(Boolean);
-    const first = parts[0];
-    if (!first) continue;
-    const eq = first.indexOf('=');
-    if (eq < 0) continue;
-    const protocol = first.slice(0, eq).trim().toLowerCase();
-    if (protocol !== 'h3') continue;
-    let authority = first.slice(eq + 1).trim();
-    if (authority.startsWith('"') && authority.endsWith('"')) {
-      authority = authority.slice(1, -1);
-    }
-    let ma = 86400;
-    for (let i = 1; i < parts.length; i++) {
-      const param = parts[i]!;
-      const paramEq = param.indexOf('=');
-      if (paramEq < 0) continue;
-      const name = param.slice(0, paramEq).trim().toLowerCase();
-      if (name !== 'ma') continue;
-      const parsedMa = Number(
-        param
-          .slice(paramEq + 1)
-          .trim()
-          .replace(/^"|"$/g, ''),
-      );
-      if (Number.isFinite(parsedMa) && parsedMa >= 0) ma = Math.floor(parsedMa);
-    }
-    if (ma === 0) return 'clear';
-    let host = _urlHostname(originUrl);
-    let port = originUrl.port ? Number(originUrl.port) : 443;
-    if (authority.startsWith(':')) {
-      const parsedPort = Number(authority.slice(1));
-      if (!Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535) continue;
-      port = parsedPort;
-    } else {
-      try {
-        const parsed = new URL(`https://${authority}`);
-        host = _urlHostname(parsed);
-        port = parsed.port ? Number(parsed.port) : 443;
-      } catch (_) {
-        continue;
-      }
-    }
-    return {
-      host,
-      port,
-      expiresAt: Date.now() + ma * 1e3,
-    };
-  }
-  return null;
+function _describeQuicClose(error: unknown, conn: QuicConnection | null, stage: string): unknown {
+  if (!(error instanceof Error) || error.message !== 'QUIC connection is closed') return error;
+  const info = conn?.closeInfo;
+  const detail =
+    info === null || info === undefined
+      ? ''
+      : ` (${info.type} ${info.errorCode}${info.reason ? `: ${info.reason}` : ''})`;
+  const described = new Error(`QUIC connection is closed during ${stage}${detail}`);
+  return Object.assign(described, { cause: error });
 }
+/** Apply an `Alt-Svc` field from any response (h1, h2, or h3) for its origin. */
 function _processAltSvc(url: string, response: Response): void {
   const parsed = _parseHttpUrl(url);
   if (parsed.protocol !== 'https:') return;
   const header = response.headers.get('alt-svc');
   if (header === null) return;
   const origin = _originKey(parsed);
-  const parsedAltSvc = _parseAltSvcFieldValue(header, parsed);
-  if (parsedAltSvc === 'clear') {
-    _altSvcCache.delete(origin);
-    _evictH3(origin);
-  } else if (parsedAltSvc !== null) {
-    _altSvcCache.set(origin, parsedAltSvc);
+  // `clear` stops new requests from using the origin's h3 connections; their
+  // in-flight requests (including this response's body) finish normally.
+  if (_altSvc.learn(origin, header) === 'clear') {
+    for (const [key] of _h3Pool.entries()) {
+      if (key.includes(`|${origin}|`) && !key.endsWith(`|origin`)) _h3Pool.retire(key);
+    }
   }
 }
-function _getAltSvc(origin: string): AltSvcEntry | null {
-  const entry = _altSvcCache.get(origin);
-  if (entry === undefined) return null;
-  if (entry.expiresAt <= Date.now()) {
-    _altSvcCache.delete(origin);
-    _evictH3(origin);
-    return null;
-  }
-  return entry;
+/** Where an h3 request goes and how it was chosen. */
+interface H3Route {
+  /** Alt-Svc alternative, or null to use the origin's own authority (pinned h3). */
+  alt: AltService | null;
+  /** HttpClient slot that owns the connection, if any. */
+  poolSlot: string | undefined;
+  /** Pinned requests may not fall back to TCP. */
+  pinned: boolean;
 }
-function _evictH3(origin: string, poolKey?: string): void {
-  for (const [key, entry] of _h3Pool) {
-    if (poolKey !== undefined ? key !== poolKey : key !== origin && !key.startsWith(`${origin}#`))
-      continue;
-    _h3Pool.delete(key);
-    void entry.close();
-  }
+interface H3RequestOptions {
+  method: string;
+  headers: Headers;
+  body: FetchBody;
+  signal: MinimalAbortSignal | null;
+  tls: FetchInit['tls'] | undefined;
+  quic: FetchQuicOptions | undefined;
+  trailers: Headers | (() => Headers | Promise<Headers>) | undefined;
+  connectTimeout: number | undefined;
+  maxBufferedBodyBytes: number | undefined;
 }
+function _h3Key(parsed: URL, route: H3Route, quic: FetchQuicOptions): string {
+  const authority = route.alt === null ? 'origin' : `${route.alt.host}:${route.alt.port}`;
+  return `${route.poolSlot ?? ''}|${_originKey(parsed)}|${connectionSecurityKey(quic)}|${authority}`;
+}
+const H3_CONNECT_FAILED = Symbol('fetch.h3.connectFailed');
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE']);
+/**
+ * Whether an Alt-Svc h3 failure may be retried over TCP: it failed before the
+ * request reached the peer, or the method is idempotent.
+ */
+function _h3SafeToFallback(error: unknown, method: string): boolean {
+  return (
+    isH3PreDispatchError(error) ||
+    (error !== null && typeof error === 'object' && H3_CONNECT_FAILED in error) ||
+    IDEMPOTENT_METHODS.has(method)
+  );
+}
+async function _connectH3(
+  key: string,
+  parsed: URL,
+  route: H3Route,
+  quic: FetchQuicOptions,
+  connectTimeout: number | undefined,
+): Promise<H3PoolConnection> {
+  const host = route.alt?.host ?? _urlHostname(parsed);
+  const port = route.alt?.port ?? (parsed.port ? Number(parsed.port) : 443);
+  const handshakeTimeoutMs =
+    _h3HandshakeTimeoutMsForTest ?? (route.pinned ? undefined : H3_ALT_SVC_HANDSHAKE_MS);
+  const establish = async (): Promise<H3PoolConnection> => {
+    const address = await _resolveQuicAddress(host, port);
+    const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
+    let conn: QuicConnection | null = null;
+    let stage = `connect ${address.ip}:${address.port}`;
+    try {
+      conn = await endpoint.connect({
+        ...quic,
+        address,
+        alpnProtocols: ['h3'],
+        ...(handshakeTimeoutMs !== undefined ? { connection: { handshakeTimeoutMs } } : {}),
+      } as never);
+      stage = 'create h3 session';
+      const session = await H3ClientSession.create(conn, { origin: parsed.origin });
+      const now = performance.now();
+      const entry: H3PoolConnection = {
+        key,
+        id: `fetch-h3-${++_fetchConnectionSeq}`,
+        endpoint,
+        conn,
+        session,
+        connectedAt: now,
+        lastActiveAt: now,
+        requests: 0,
+      };
+      conn.addEventListener('close', () => void _h3Pool.evict(key, entry), { once: true });
+      return entry;
+    } catch (error) {
+      try {
+        await endpoint.close();
+      } catch (_) {}
+      throw _describeQuicClose(error, conn, stage);
+    }
+  };
+  if (connectTimeout === undefined) return establish();
+  return withDeadline(establish, {
+    timeoutMs: Math.max(0, connectTimeout),
+    timeoutReason: timeoutError('HTTP/3 connection timeout'),
+    onLate: (entry) => void _closeH3Connection(entry),
+  });
+}
+/**
+ * Acquire a live h3 connection for `route`, connecting at most once per pool
+ * key at a time. A request's own abort never cancels a shared connect.
+ */
+function _acquireH3(
+  parsed: URL,
+  route: H3Route,
+  quic: FetchQuicOptions,
+  connectTimeout: number | undefined,
+  signal: MinimalAbortSignal | null,
+) {
+  const key = _h3Key(parsed, route, quic);
+  return _h3Pool
+    .acquire(key, () => _connectH3(key, parsed, route, quic, connectTimeout), signal)
+    .catch((error: unknown) => {
+      if (error !== null && typeof error === 'object' && !signal?.aborted) {
+        try {
+          Object.defineProperty(error, H3_CONNECT_FAILED, { value: true });
+        } catch (_) {}
+      }
+      throw error;
+    });
+}
+/**
+ * Send one request over h3. A failure before the request reached the peer on a
+ * reused connection (it died after its idle timeout, was closed, or went away)
+ * evicts only that connection and retries once on a fresh one. The caller
+ * decides whether other failures fall back to TCP.
+ */
 async function _singleFetchH3(
   url: string,
-  method: string,
-  headers: Headers,
-  body: FetchBody,
-  tls: FetchInit['tls'] | undefined,
-  target: AltSvcEntry,
-  trailers?: Headers | (() => Headers | Promise<Headers>),
+  route: H3Route,
+  options: H3RequestOptions,
 ): Promise<Response> {
   const parsed = _parseHttpUrl(url);
-  const origin = _originKey(parsed);
-  const poolKey = _tlsPoolKey(origin, tls);
-  let entry = _h3Pool.get(poolKey);
-  if (entry === undefined) {
-    entry = new H3PoolEntry(poolKey, target, tls, _h3HandshakeTimeoutMsForTest);
-    _h3Pool.set(poolKey, entry);
-  }
-  try {
-    const session = await entry.session();
-    entry.setStage('request');
-    const h3Headers: Array<[string, string]> = [[':authority', parsed.host]];
-    headers.forEach((value, name) => {
-      if (!name.startsWith(':')) h3Headers.push([name, value]);
-    });
-    const response = await session.request(url, {
-      method,
-      headers: h3Headers,
-      body: body !== null ? (body as any) : undefined,
-      trailers: trailers as any,
-    } as any);
-    return buildWireResponse({
-      version: 'HTTP/3',
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-      body: response.body as any,
-      url,
-      redirected: false,
-      inTrailers: response.trailers,
-    });
-  } catch (error) {
-    const closeInfo = entry.closeInfo();
-    const stage = entry.stage();
-    _evictH3(origin, poolKey);
-    if (
-      closeInfo !== null &&
-      error instanceof Error &&
-      error.message === 'QUIC connection is closed'
-    ) {
-      throw new Error(
-        `QUIC connection is closed during ${stage} (${closeInfo.type} ${closeInfo.errorCode}${closeInfo.reason ? `: ${closeInfo.reason}` : ''})`,
-      );
+  const quic = _h3QuicOptions(parsed, options.tls, options.quic);
+  for (let attempt = 0; ; attempt++) {
+    const { conn: entry, created } = await _acquireH3(
+      parsed,
+      route,
+      quic,
+      options.connectTimeout,
+      options.signal,
+    );
+    entry.lastActiveAt = performance.now();
+    try {
+      const h3Headers: Array<[string, string]> = [[':authority', parsed.host]];
+      options.headers.forEach((value, name) => {
+        if (!name.startsWith(':')) h3Headers.push([name, value]);
+      });
+      const response = await entry.session.request(url, {
+        method: options.method,
+        headers: h3Headers,
+        body: options.body !== null ? (options.body as any) : undefined,
+        trailers: options.trailers as any,
+        signal: options.signal,
+        maxBufferedBodyBytes: options.maxBufferedBodyBytes,
+      } as any);
+      entry.lastActiveAt = performance.now();
+      const streamId = (response as any).__h3StreamId as bigint | undefined;
+      const built = buildWireResponse({
+        version: 'HTTP/3',
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+        body: response.body as any,
+        url,
+        redirected: false,
+        inTrailers: response.trailers,
+      });
+      _setFetchResponseMetadata(built, {
+        connectionId: entry.id,
+        connectedAt: entry.connectedAt,
+        reused: entry.requests++ > 0,
+        streamId: streamId === undefined ? null : Number(streamId),
+        localAddress: entry.conn.localAddress,
+        remoteAddress: entry.conn.remoteAddress,
+        alpnProtocol: 'h3',
+      });
+      return built;
+    } catch (error) {
+      // A request's own abort or timeout leaves the shared connection alone.
+      if (options.signal?.aborted) throw error;
+      if (!isH3PreDispatchError(error) && !entry.conn.closing && entry.conn.closeInfo === null)
+        throw error;
+      void _h3Pool.evict(entry.key, entry);
+      if (isH3PreDispatchError(error) && !created && attempt === 0) continue;
+      throw _describeQuicClose(error, entry.conn, 'request');
     }
-    if (error instanceof Error && error.message === 'QUIC connection is closed') {
-      throw new Error(`QUIC connection is closed during ${stage}`);
-    }
-    throw error;
   }
 }
 /**
@@ -1028,6 +1055,8 @@ async function _singleFetch(
   poolSlot?: string,
   maxBufferedBodyBytes?: number,
   connectTimeout?: number,
+  quic?: FetchQuicOptions,
+  altSvc = poolSlot === undefined,
 ): Promise<{
   response: Response;
   sock: Socket | TlsSocket | null;
@@ -1042,43 +1071,44 @@ async function _singleFetch(
   const origin = _originKey(parsed);
   const poolKey = _tlsPoolKey(origin, tls);
   const effectivePoolKey = poolSlot === undefined ? poolKey : `${origin}#${poolSlot}#${poolKey}`;
+  const h3Options: H3RequestOptions = {
+    method,
+    headers,
+    body,
+    signal,
+    tls,
+    quic,
+    trailers,
+    connectTimeout,
+    maxBufferedBodyBytes,
+  };
   if (protocol === 'h3') {
     if (!isHttps) throw new TypeError('fetch: protocol h3 requires an HTTPS URL');
     if (!h3Available) throw new Error('fetch: protocol h3 requires libnghttp3');
-    const target = _getAltSvc(origin) ?? {
-      host: _urlHostname(parsed),
-      port,
-      expiresAt: Number.MAX_SAFE_INTEGER,
-    };
-    const response = await _singleFetchH3(url, method, headers, body, tls, target, trailers);
-    return {
-      response,
-      sock: null,
-      lease: null,
-    };
+    const response = await _singleFetchH3(
+      url,
+      { alt: _altSvc.lookup(origin, 'h3'), poolSlot, pinned: true },
+      h3Options,
+    );
+    return { response, sock: null, lease: null };
   }
-  // HttpClient pool slots own their transport; HttpClient drives h3 itself, so
-  // a slot request never jumps to a shared Alt-Svc h3 connection.
-  if (
-    protocol === 'auto' &&
-    poolSlot === undefined &&
-    isHttps &&
-    h3Available &&
-    _isReplayableForH3(body)
-  ) {
-    const target = _getAltSvc(origin);
-    if (target !== null) {
-      try {
-        const response = await _singleFetchH3(url, method, headers, body, tls, target, trailers);
-        return {
-          response,
-          sock: null,
-          lease: null,
-        };
-      } catch (_) {
-        _altSvcCache.delete(origin);
-        _evictH3(origin, _tlsPoolKey(origin, tls));
-      }
+  // Alt-Svc (RFC 7838) upgrades 'auto' requests to h3. HttpClient slots only
+  // take part when the client opted in, and then on slot-owned connections.
+  const alt =
+    protocol === 'auto' && altSvc && isHttps && h3Available && _isReplayableForH3(body)
+      ? _altSvc.lookup(origin, 'h3')
+      : null;
+  if (alt !== null) {
+    try {
+      const response = await _singleFetchH3(url, { alt, poolSlot, pinned: false }, h3Options);
+      _altSvc.markWorking(origin, alt);
+      return { response, sock: null, lease: null };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // The alternative failed: skip it for a growing backoff so later
+      // responses re-advertising it do not stall every request on it.
+      _altSvc.markBroken(origin, alt);
+      if (!_h3SafeToFallback(error, method)) throw error;
     }
   }
   // ---- H2 pool fast-path (HTTPS only) --------------------------------------
@@ -1249,7 +1279,7 @@ async function _singleFetch(
         requests: 1,
         idleTimer: null,
       };
-      _h1Pool.set(effectivePoolKey, entry);
+      _h1Pool.add(effectivePoolKey, entry);
       _setFetchResponseMetadata(response, {
         connectionId: entry.id,
         connectedAt: entry.connectedAt,
@@ -1746,6 +1776,8 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
         init?.poolSlot,
         init?.maxBufferedBodyBytes,
         init?.connectTimeoutMs ?? init?.connectTimeout,
+        init?.quic as FetchQuicOptions | undefined,
+        init?.altSvc ?? init?.poolSlot === undefined,
       ));
     } catch (error) {
       topic(otelRuntimeTopic('fetch', 'request', 'error')).publish(
@@ -1988,20 +2020,18 @@ export function _closeFetchH2PoolEntryForTest(origin: string): Promise<boolean> 
 export function _resetFetchH2Pool(): Promise<void> {
   return _h2Pool.closeAll();
 }
-/** Close one HttpClient-owned H1/H2 transport slot. @internal */
+/** Close one HttpClient-owned H1/H2/H3 transport slot. @internal */
 export async function _closeFetchPoolSlot(origin: string, slot: string): Promise<void> {
   const prefix = `${_originKey(new URL(origin))}#${slot}#`;
-  for (const [key, h1] of _h1Pool) {
-    if (!key.startsWith(prefix)) continue;
-    _h1Pool.delete(key);
-    h1.idleTimer?.cancel();
-    _closeSocket(h1.sock);
-  }
-  await _h2Pool.evictPrefix(prefix);
+  await Promise.all([
+    _h1Pool.evictWhere((key) => key.startsWith(prefix)),
+    _h2Pool.evictPrefix(prefix),
+    _h3Pool.evictWhere((key) => key.startsWith(`${slot}|${_originKey(new URL(origin))}|`)),
+  ]);
 }
 /** Inspect an HttpClient-owned H1 slot for focused pool tests. @internal */
 export function _fetchH1PoolState(): Array<{ key: string; busy: boolean; closed: boolean }> {
-  return [..._h1Pool.values()].map((entry) => ({
+  return _h1Pool.entries().map(([, entry]) => ({
     key: entry.key,
     busy: entry.busy,
     closed: entry.sock.closed,
@@ -2022,7 +2052,7 @@ export function _fetchH1PoolState(): Array<{ key: string; busy: boolean; closed:
  * @internal
  */
 export function _fetchH3PoolHas(origin: string): boolean {
-  return [..._h3Pool.keys()].some((key) => key === origin || key.startsWith(`${origin}#`));
+  return _h3Pool.entries().some(([key]) => key.includes(`|${origin}|`));
 }
 /**
  * Close and clear all internal global fetch HTTP/3 pool entries.
@@ -2040,10 +2070,7 @@ export function _fetchH3PoolHas(origin: string): boolean {
  * @internal
  */
 export async function _resetFetchH3Pool(): Promise<void> {
-  const closes: Promise<void>[] = [];
-  for (const [, entry] of _h3Pool) closes.push(entry.close());
-  _h3Pool.clear();
-  await Promise.allSettled(closes);
+  await _h3Pool.closeAll();
 }
 /**
  * Override the fetch HTTP/3 handshake timeout for deterministic tests.
@@ -2071,10 +2098,8 @@ export function _setFetchH3HandshakeTimeoutForTest(ms: number | null): void {
   _h3HandshakeTimeoutMsForTest = ms === null ? null : Math.floor(ms);
 }
 /**
- * Return whether the internal global fetch Alt-Svc cache has a valid entry.
- *
- * Expired entries are evicted (along with any dependent H3 session) during
- * the check, so this reports `false` once an entry's `ma` lifetime lapses.
+ * Return whether the internal global fetch Alt-Svc cache has a usable h3
+ * alternative for `origin`: unexpired (`ma`) and not marked broken.
  *
  * ```ts no_run
  *   import { _fetchAltSvcHas } from 'internal:globals/fetch';
@@ -2086,7 +2111,7 @@ export function _setFetchH3HandshakeTimeoutForTest(ms: number | null): void {
  * @internal
  */
 export function _fetchAltSvcHas(origin: string): boolean {
-  return _getAltSvc(origin) !== null;
+  return _altSvc.lookup(origin, 'h3') !== null;
 }
 /**
  * Clear the internal global fetch Alt-Svc cache and dependent H3 sessions.
@@ -2103,6 +2128,84 @@ export function _fetchAltSvcHas(origin: string): boolean {
  * @internal
  */
 export async function _resetFetchAltSvc(): Promise<void> {
-  _altSvcCache.clear();
+  _altSvc.clear();
   await _resetFetchH3Pool();
+}
+/** Connection details for an h3 session handed to HttpClient. @internal */
+export interface FetchH3SessionLease {
+  session: H3ClientSession;
+  connectionId: string;
+  connectedAt: number;
+  localAddress: unknown;
+  remoteAddress: unknown;
+  reused: boolean;
+}
+/**
+ * Acquire the pooled h3 session that `fetch(url, { protocol: 'h3', poolSlot })`
+ * would use, for protocols layered on it (WebTransport). Shares the pool,
+ * single-flight connect, liveness checks, and origin-host SNI with fetch.
+ *
+ * @internal
+ */
+export async function _acquireFetchH3Session(
+  url: string,
+  options: {
+    tls?: FetchInit['tls'];
+    quic?: Record<string, unknown>;
+    poolSlot?: string;
+    connectTimeout?: number;
+    signal?: MinimalAbortSignal | null;
+  } = {},
+): Promise<FetchH3SessionLease> {
+  const parsed = _parseHttpUrl(url);
+  const quic = _h3QuicOptions(parsed, options.tls, options.quic as FetchQuicOptions | undefined);
+  const route: H3Route = {
+    alt: _altSvc.lookup(_originKey(parsed), 'h3'),
+    poolSlot: options.poolSlot,
+    pinned: true,
+  };
+  const { conn: entry } = await _acquireH3(
+    parsed,
+    route,
+    quic,
+    options.connectTimeout,
+    options.signal ?? null,
+  );
+  entry.lastActiveAt = performance.now();
+  return {
+    session: entry.session,
+    connectionId: entry.id,
+    connectedAt: entry.connectedAt,
+    localAddress: entry.conn.localAddress,
+    remoteAddress: entry.conn.remoteAddress,
+    reused: entry.requests++ > 0,
+  };
+}
+/**
+ * Pool an already-connected QUIC connection as the h3 connection
+ * `_acquireFetchH3Session()` and pinned h3 fetches would use. Test-only.
+ *
+ * @internal
+ */
+export async function _adoptFetchH3ConnectionForTest(
+  url: string,
+  conn: QuicConnection,
+  options: { tls?: FetchInit['tls']; quic?: Record<string, unknown>; poolSlot?: string } = {},
+): Promise<void> {
+  const parsed = _parseHttpUrl(url);
+  const quic = _h3QuicOptions(parsed, options.tls, options.quic as FetchQuicOptions | undefined);
+  const route: H3Route = { alt: null, poolSlot: options.poolSlot, pinned: true };
+  const key = _h3Key(parsed, route, quic);
+  const session = await H3ClientSession.create(conn, { origin: parsed.origin });
+  const now = performance.now();
+  _h3Pool.add(key, {
+    key,
+    id: `fetch-h3-${++_fetchConnectionSeq}`,
+    endpoint: { close: async () => {} } as QuicEndpoint,
+    conn,
+    session,
+    connectedAt: now,
+    lastActiveAt: now,
+    requests: 0,
+  });
 }

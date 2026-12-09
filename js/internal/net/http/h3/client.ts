@@ -233,12 +233,34 @@ function bodySourceFromInit(url: string | URL, init?: H3RequestInit): H3BodySour
     return init.body.byteLength > 0 ? new Uint8Array(init.body) : undefined;
   }
   // Open-ended bodies, such as a WebTransport CONNECT stream, stream as given.
-  if (typeof (init.body as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function')
+  if (
+    typeof (init.body as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function'
+  )
     return init.body as unknown as AsyncIterable<Uint8Array>;
   const stream = new Request(url, init).body;
   return stream === null ? undefined : (stream as any);
 }
 /** Convert an AbortSignal reason into the error surfaced by a request. @internal */
+const PRE_DISPATCH = Symbol.for('fino.net.http.h3.preDispatch');
+/** Tag an error raised before the request's stream reached the peer. */
+function preDispatch(error: unknown): unknown {
+  if (error !== null && typeof error === 'object') {
+    try {
+      Object.defineProperty(error, PRE_DISPATCH, { value: true });
+    } catch {}
+  }
+  return error;
+}
+/**
+ * Whether a request failed before any of it was sent: the session was closed
+ * or going away, the handshake failed, or no stream could be opened. Such a
+ * request can be retried on another connection without replay concerns.
+ *
+ * @internal
+ */
+export function isH3PreDispatchError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && PRE_DISPATCH in error;
+}
 function abortError(reason: unknown): Error {
   if (reason instanceof Error) return reason;
   const error = new Error(reason === undefined ? 'The operation was aborted' : String(reason));
@@ -697,17 +719,21 @@ export class H3ClientSession {
    * ```
    */
   async request(url: string | URL, init?: H3RequestInit): Promise<Response> {
-    if (this.#closed) throw new Error('H3 session is closed');
+    if (this.#closed) throw preDispatch(new Error('H3 session is closed'));
     if (init?.signal?.aborted) throw abortError(init.signal.reason);
     if (this.#goawayStreamId !== null) {
-      throw new Error(
-        `H3 stream rejected: server GOAWAY (first rejected: ${this.#goawayStreamId})`,
+      throw preDispatch(
+        new Error(`H3 stream rejected: server GOAWAY (first rejected: ${this.#goawayStreamId})`),
       );
     }
     const parsed = typeof url === 'string' ? new URL(url) : url;
     const method = init?.method ?? 'GET';
     if (!EARLY_DATA_SAFE_METHODS.has(method.toUpperCase())) {
-      await waitForHandshake(this.#conn, init?.signal);
+      try {
+        await waitForHandshake(this.#conn, init?.signal);
+      } catch (error) {
+        throw init?.signal?.aborted ? error : preDispatch(error);
+      }
     }
     const authority = getPseudoHeader(init, ':authority') ?? parsed.host;
     const requestOrigin = normalizeH3Origin(`${parsed.protocol}//${authority}`);
@@ -763,7 +789,12 @@ export class H3ClientSession {
       }
       reqHeaders.push(['priority', priorityValue]);
     }
-    const quicStream = await this.#conn.openBidirectionalStream();
+    let quicStream: QuicStream;
+    try {
+      quicStream = await this.#conn.openBidirectionalStream();
+    } catch (error) {
+      throw preDispatch(error);
+    }
     const sid = BigInt(quicStream.id);
     if (init?.signal?.aborted) {
       quicStream.stopSending(Number(NGHTTP3_H3_REQUEST_CANCELLED));
@@ -774,8 +805,8 @@ export class H3ClientSession {
     // immediately rather than letting it linger until connection close.
     if (this.#goawayStreamId !== null && sid >= this.#goawayStreamId) {
       void quicStream.writer.close();
-      throw new Error(
-        `H3 stream rejected: server GOAWAY (first rejected: ${this.#goawayStreamId})`,
+      throw preDispatch(
+        new Error(`H3 stream rejected: server GOAWAY (first rejected: ${this.#goawayStreamId})`),
       );
     }
     this.#session.addQuicStream(sid, quicStream.writer);
@@ -1007,6 +1038,18 @@ export class H3ClientSession {
   _waitForGoawayForTest(): Promise<void> {
     if (this.#goawayStreamId !== null) return Promise.resolve();
     return this.#goawayReceived;
+  }
+  /** Requests whose response has not completed yet. */
+  get activeRequests(): number {
+    return this.#pending.size;
+  }
+  /** Whether the session was closed locally. */
+  get closed(): boolean {
+    return this.#closed;
+  }
+  /** Whether the peer sent GOAWAY; no new requests are accepted. */
+  get goingAway(): boolean {
+    return this.#goawayStreamId !== null;
   }
   /** Advertised, syntactically valid origins retained from RFC 9412 frames. */
   get advertisedOrigins(): readonly string[] {

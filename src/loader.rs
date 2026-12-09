@@ -676,6 +676,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:net/http/h3/client", "internal/net/http/h3/client"),
     source_builtin!("internal:net/http/h3", "net/http/h3"),
     source_builtin!("internal:net/connect", "internal/net/connect"),
+    source_builtin!("internal:net/http/alt-svc", "internal/net/http/alt-svc"),
+    source_builtin!(
+        "internal:net/http/connection-pool",
+        "internal/net/http/connection-pool"
+    ),
     source_builtin!("internal:net/http/pool", "internal/net/http/pool"),
     source_builtin!(
         "internal:net/http/client-timeouts",

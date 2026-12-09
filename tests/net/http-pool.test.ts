@@ -12,6 +12,7 @@ import { h2Available } from '../../js/net/http/h2.ts';
 import { createPoolEntry } from '../../js/internal/net/http/pool.ts';
 import { h3Available, serve as h3Serve } from '../../js/net/http/h3.ts';
 import { quicAvailable } from 'fino:net/quic';
+import { serve as builtinH3Serve } from 'internal:net/http/h3';
 import { H2ConnectionPool } from '../../js/internal/net/http/pool.ts';
 import {
   _fetchAltSvcHas,
@@ -22,6 +23,7 @@ import {
   _resetFetchH2Pool,
   _resetFetchH3Pool,
   _setFetchH3HandshakeTimeoutForTest,
+  _getFetchResponseMetadata,
 } from 'internal:globals/fetch';
 import * as loop from 'internal:runtime/loop';
 const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
@@ -915,7 +917,95 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
     },
   );
   it(
-    'falls back and evicts broken automatic H3 alternatives',
+    'verifies the origin host, not the alternative host, on an Alt-Svc alternative',
+    { skip: skipGlobalH3 },
+    async (t) => {
+      await _resetFetchH2Pool();
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      _setFetchH3HandshakeTimeoutForTest(2_000);
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+          idleTimeoutMs: 25,
+          headersTimeoutMs: 25,
+        },
+        async (incoming) => {
+          const accepted = (await incoming.accept()) as any;
+          if (incoming.protocol === 'h3') {
+            await accepted.respond(new Response('h3'));
+            return;
+          }
+          // The alternative names a different host (an IP the certificate does
+          // not cover); the connection must still be verified as localhost.
+          await accepted.respond(
+            new Response('tls', {
+              headers: { 'alt-svc': `h3="127.0.0.1:${server.port}"; ma=60` },
+            }),
+          );
+        },
+      );
+      await server.ready;
+      const origin = `https://localhost:${server.port}`;
+      try {
+        const init = { tls: { ca: CERT_PATH } } as any;
+        t.equal(await (await fetch(`${origin}/one`, init)).text(), 'tls');
+        t.equal(
+          await (await fetch(`${origin}/two`, init)).text(),
+          'h3',
+          'the alternative is verified against the origin name and used',
+        );
+      } finally {
+        _setFetchH3HandshakeTimeoutForTest(null);
+        await _resetFetchH3Pool();
+        await _resetFetchAltSvc();
+        await _resetFetchH2Pool();
+        await server.close();
+      }
+    },
+  );
+  it('a request abort keeps the shared H3 connection pooled', { skip: skipGlobalH3 }, async (t) => {
+    await _resetFetchH3Pool();
+    await _resetFetchAltSvc();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h3 = await builtinH3Serve(
+      { port: 0, hostname: '127.0.0.1', certificateFile: CERT_PATH, privateKeyFile: KEY_PATH },
+      async (request: Request) => {
+        if (new URL(request.url).pathname === '/slow') await gate;
+        return new Response('ok');
+      },
+    );
+    const origin = httpsOrigin(h3.port);
+    const init = { protocol: 'h3', tls: { rejectUnauthorized: false } } as any;
+    try {
+      t.equal(await (await fetch(`${origin}/warm`, init)).text(), 'ok');
+      const controller = new AbortController();
+      const slow = fetch(`${origin}/slow`, { ...init, signal: controller.signal });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      controller.abort(new Error('caller gave up'));
+      await t.rejects(() => slow, /caller gave up/);
+      t.ok(_fetchH3PoolHas(origin), 'the aborted request did not evict the connection');
+      const after = await fetch(`${origin}/after`, init);
+      t.equal(await after.text(), 'ok');
+      t.equal(
+        _getFetchResponseMetadata(after as never)?.reused,
+        true,
+        'the next request reuses it',
+      );
+    } finally {
+      release();
+      await _resetFetchH3Pool();
+      await h3.close();
+    }
+  });
+  it(
+    'falls back, marks a failed H3 alternative broken, and does not re-learn it',
     { skip: skipGlobalH3 },
     async (t) => {
       await _resetFetchH2Pool();
@@ -952,8 +1042,23 @@ describe('global fetch() — HTTPS H3 Alt-Svc pool', { exclusive: true }, () => 
           ).text(),
           'tls:2',
         );
-        t.ok(_fetchAltSvcHas(origin), 'fallback response can advertise a fresh alternative');
+        t.ok(
+          !_fetchAltSvcHas(origin),
+          'the fallback response re-advertises the alternative, but it stays broken',
+        );
         t.ok(!_fetchH3PoolHas(origin), 'broken H3 pool entry is not retained');
+        // A broken alternative is skipped outright: with a long handshake
+        // budget a renewed attempt would stall, so a fast response proves it
+        // went straight to TCP.
+        _setFetchH3HandshakeTimeoutForTest(5_000);
+        const started = performance.now();
+        t.equal(
+          await (
+            await fetch(`${origin}/skip`, { tls: { rejectUnauthorized: false } } as any)
+          ).text(),
+          'tls:3',
+        );
+        t.ok(performance.now() - started < 2_000, 'the broken alternative is not retried');
       } finally {
         _setFetchH3HandshakeTimeoutForTest(null);
         await _resetFetchH3Pool();
