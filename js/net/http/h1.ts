@@ -68,6 +68,13 @@ import type {
   CancelSignal,
 } from './driver.ts';
 import { isConnectionTakeover } from './driver.ts';
+import {
+  abortableBody,
+  beginRequest,
+  clientGone,
+  type RequestScope,
+} from '../../internal/net/http/drain.ts';
+import type { AbortSignal } from '../../globals/abort.ts';
 import type { ConnectionTakeover } from './driver.ts';
 import { h2Available } from '../../internal/net/http/h2/bindings.ts';
 import { H2ServerDriver } from '../../internal/net/http/h2/server.ts';
@@ -211,6 +218,7 @@ type PendingEntry =
       kind: 'response';
       prepared: PreparedResponse;
       closeAfter: boolean;
+      scope?: RequestScope;
     }
   | {
       kind: 'upgrade';
@@ -232,6 +240,7 @@ async function _prepareResponse(
   keepAlive: boolean,
   reqVersion: string,
   head = false,
+  signal?: AbortSignal,
 ): Promise<PreparedResponse> {
   const version = reqVersion || 'HTTP/1.1';
   const connHeader = keepAlive ? 'keep-alive' : 'close';
@@ -257,7 +266,10 @@ async function _prepareResponse(
       };
     }
   }
-  const rawBody = res.body;
+  // A streamed body stops (and its source is cancelled) when the request is
+  // abandoned, instead of being awaited after the client has gone.
+  const rawBody =
+    res.body !== null && signal !== undefined ? abortableBody(res.body, signal) : res.body;
   // Chunked TE with null body still needs the terminal "0\r\n\r\n" — use slow path.
   const hasChunkedTE = (res.headers.get('transfer-encoding') || '')
     .toLowerCase()
@@ -484,6 +496,25 @@ export class H1ServerDriver implements ServerDriver {
     let notifier: (() => void) | null = null;
     let bodyDrainCount = 0;
     const maxConcurrent = opts.maxConcurrent;
+    // One scope per request whose response is not yet fully written.
+    const scopes = new Map<number, RequestScope>();
+    function endScope(seq: number): void {
+      scopes.get(seq)?.end();
+      scopes.delete(seq);
+    }
+    function abortScopes(reason: unknown): void {
+      for (const scope of scopes.values()) {
+        scope.abort(reason);
+        scope.end();
+      }
+      scopes.clear();
+    }
+    const onForceClose = () => {
+      connectionFailed = true;
+      abortScopes(opts.signal!.reason);
+      notify();
+    };
+    opts.signal?.addEventListener('abort', onForceClose, { once: true });
     function notify() {
       const resolve = notifier;
       notifier = null;
@@ -560,6 +591,9 @@ export class H1ServerDriver implements ServerDriver {
             parsed = await parseNextWithTimeout(bufferedOnly);
           } catch (e) {
             parserDone = true;
+            // EOF or a reset while responses are still owed means the client
+            // has gone: abandon its requests rather than finish them unseen.
+            abortScopes(clientGone('http/1.1', 'connection closed'));
             break;
           }
           if (parsed.kind === 'idle-timeout') {
@@ -610,6 +644,7 @@ export class H1ServerDriver implements ServerDriver {
             break;
           }
           const seq = nextSeq++;
+          scopes.set(seq, beginRequest(opts.drain, req, 'http/1.1'));
           const expect = req.headers.get('expect');
           if (expect !== null) {
             if (expect.toLowerCase().trim() === '100-continue') {
@@ -718,7 +753,13 @@ export class H1ServerDriver implements ServerDriver {
             }
             let prepared: PreparedResponse;
             try {
-              prepared = await _prepareResponse(res, keepAlive, req.version, req.method === 'HEAD');
+              prepared = await _prepareResponse(
+                res,
+                keepAlive,
+                req.version,
+                req.method === 'HEAD',
+                scopes.get(seq)?.signal,
+              );
               if (_topicRequestEnd.hasSubscribers) {
                 _topicRequestEnd.publish(
                   otelRuntimeEvent('http.server', 'request', 'end', {
@@ -801,11 +842,36 @@ export class H1ServerDriver implements ServerDriver {
         notify();
       }
     }
+    // After a `Connection: close` request nothing more is parsed, so a client
+    // leaving mid-response would go unseen. Once every handler has returned
+    // (so none can still take the connection over), watch the read side for
+    // EOF or a reset while responses are still owed.
+    let peerWatchStarted = false;
+    function shouldWatchPeer() {
+      return (
+        !peerWatchStarted &&
+        !parserDone &&
+        !connectionFailed &&
+        !readPumpActive &&
+        inFlight === 0 &&
+        nextSeq >= stopAfterSeq &&
+        (pending.size > 0 || flushActive)
+      );
+    }
+    async function watchPeer() {
+      peerWatchStarted = true;
+      try {
+        await parser.parseNext();
+      } catch {
+        if (!connectionFailed) abortScopes(clientGone('http/1.1', 'connection closed'));
+      }
+    }
     async function flushResponses() {
       if (flushActive || !hasReadyResponses()) return;
       flushActive = true;
       try {
         while (hasReadyResponses()) {
+          const entrySeq = nextWriteSeq;
           const entry = pending.get(nextWriteSeq);
           if (entry === undefined) break;
           pending.delete(nextWriteSeq);
@@ -815,10 +881,13 @@ export class H1ServerDriver implements ServerDriver {
               await entry.conn._takeOver(reader, writer);
             } catch (err) {
               serveLog.error('fino:serve WebSocket upgrade failed:', { error: err }, true);
+            } finally {
+              endScope(entrySeq);
             }
             return;
           }
           const batch: PreparedResponse[] = [];
+          const batchSeqs = [entrySeq];
           let closeAfter = false;
           batch.push(entry.prepared);
           closeAfter = entry.closeAfter;
@@ -827,6 +896,7 @@ export class H1ServerDriver implements ServerDriver {
             if (current === undefined || current.kind === 'upgrade') break;
             pending.delete(nextWriteSeq);
             batch.push(current.prepared);
+            batchSeqs.push(nextWriteSeq);
             closeAfter = current.closeAfter;
             nextWriteSeq++;
             if (closeAfter) break;
@@ -836,10 +906,18 @@ export class H1ServerDriver implements ServerDriver {
             await writer.flush();
           } catch (e) {
             connectionFailed = true;
+            // A failed write means the client is gone (or the request was
+            // abandoned mid-body): stop every handler still producing for it.
+            abortScopes(
+              opts.signal?.aborted === true
+                ? opts.signal.reason
+                : clientGone('http/1.1', 'connection reset'),
+            );
             break;
           } finally {
             arena.reset();
           }
+          for (const seq of batchSeqs) endScope(seq);
           if (closeAfter) {
             parserDone = true;
             break;
@@ -854,6 +932,7 @@ export class H1ServerDriver implements ServerDriver {
       while (true) {
         if (!readPumpActive && shouldReadMore()) void pumpReads();
         if (!flushActive && hasReadyResponses()) void flushResponses();
+        if (shouldWatchPeer()) void watchPeer();
         if (shouldStop()) break;
         await new Promise<void>((resolve) => {
           notifier = resolve;
@@ -867,8 +946,17 @@ export class H1ServerDriver implements ServerDriver {
         });
       }
     } finally {
-      await writer.close();
-      await reader.close();
+      opts.signal?.removeEventListener('abort', onForceClose);
+      abortScopes(clientGone('http/1.1', 'connection closed'));
+      if (opts.signal?.aborted === true) {
+        // The socket was force-closed: its pending I/O is stranded, so do not
+        // wait on a flush or close that can never finish.
+        void writer.close().catch(() => {});
+        void reader.close().catch(() => {});
+      } else {
+        await writer.close();
+        await reader.close();
+      }
     }
   }
 }

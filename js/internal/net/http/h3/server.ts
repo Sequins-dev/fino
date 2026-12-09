@@ -59,6 +59,15 @@
 import { DEFAULT_MAX_FIELD_SECTION_SIZE, Nghttp3Session, h3FieldSize } from './session.ts';
 import type { H3SessionCallbacks, H3SessionOptions } from './session.ts';
 import { H3BodyQueue } from './body-queue.ts';
+import {
+  abortableBody,
+  beginRequest,
+  clientGone,
+  raceAbort,
+  type DrainGroup,
+  type RequestScope,
+} from '../drain.ts';
+import type { AbortSignal } from '../../../../globals/abort.ts';
 import { h3Available } from './bindings.ts';
 import { QuicStreamEvent } from 'fino:net/quic';
 import type { QuicConnection, QuicStream } from 'fino:net/quic';
@@ -156,6 +165,20 @@ export interface H3ServerDriverOptions extends Omit<H3SessionOptions, 'webTransp
    * driver replies `400` before calling the handler.
    */
   onWebTransport?: H3WebTransportHandler;
+  /**
+   * The server's request tracker: each request gets a scope whose signal is
+   * its `request.signal`.
+   *
+   * @internal
+   */
+  drain?: DrainGroup;
+  /**
+   * Aborted when the server force-closes this connection; the driver stops
+   * waiting on handlers that ignore their aborted signal.
+   *
+   * @internal
+   */
+  signal?: AbortSignal;
 }
 const _FORBIDDEN_RESP = new Set([
   'connection',
@@ -507,11 +530,20 @@ export class H3ServerDriver {
         if (st && !st.bodyDone) {
           st.body.error(new Error(`H3 stream closed with error 0x${appErrorCode.toString(16)}`));
         }
+        // H3_NO_ERROR (0x100) closes a completed exchange; any other code
+        // means the request was abandoned before its response finished.
+        if (appErrorCode === 0x100n) {
+          scopes.get(streamId)?.end();
+          scopes.delete(streamId);
+        } else {
+          abandon(streamId, `stream closed with 0x${appErrorCode.toString(16)}`);
+        }
         streams.delete(streamId);
         requestStreams.delete(streamId);
       },
       onResetStream(streamId, appErrorCode) {
         const st = streams.get(streamId);
+        abandon(streamId, `RESET_STREAM 0x${appErrorCode.toString(16)}`);
         if (st) {
           st.cancelled = true;
           st.bodyDone = true;
@@ -527,8 +559,19 @@ export class H3ServerDriver {
         resolvePeerSettingsReceived = null;
       },
     };
+    const { drain, signal: forceSignal, ...sessionOptions } = options;
+    // Request lifetimes by stream id. Kept apart from `streams`, which drops
+    // a stream once its response is submitted, before a streamed body ends.
+    const scopes = new Map<bigint, RequestScope>();
+    const abandon = (streamId: bigint, how: string) => {
+      const scope = scopes.get(streamId);
+      if (scope === undefined) return;
+      scopes.delete(streamId);
+      scope.abort(clientGone('h3', how));
+      scope.end();
+    };
     session = Nghttp3Session.createServer(callbacks, {
-      ...options,
+      ...sessionOptions,
       webTransport: true,
       origins: advertisedOrigins,
     });
@@ -700,6 +743,8 @@ export class H3ServerDriver {
         return;
       }
       (req as any).trailerHeaders = st.trailerHeaders;
+      const scope = beginRequest(drain, req, 'h3');
+      scopes.set(st.streamId, scope);
       let response: Response;
       let acceptingInformational = true;
       const context: H3ServerContext = {
@@ -788,7 +833,12 @@ export class H3ServerDriver {
       }
       let respBody: any;
       if (st.method !== 'HEAD') {
-        respBody = (response as any)._extractBytes?.() ?? (response.body as any) ?? undefined;
+        const bytes = (response as any)._extractBytes?.() ?? null;
+        // A streamed body stops (cancelling its source) when the request is
+        // abandoned, instead of being pulled after the client has gone.
+        respBody =
+          bytes ??
+          (response.body !== null ? abortableBody(response.body, scope.signal) : undefined);
       }
       session.submitResponse(st.streamId, respHeaders, respBody, respTrailers);
       session.drainWrites();
@@ -810,9 +860,15 @@ export class H3ServerDriver {
       // bypasses the QuicStreamEvent/EventTarget/#streamQueue path (the driver is
       // the sole consumer of incoming streams here) and drains any streams that
       // arrived before installation.
-      conn[quicIncomingStreamHook] = (stream) => {
+      conn[quicIncomingStreamHook] = (stream: QuicStream) => {
         const sid = BigInt(stream.id);
-        if (stream.direction === 'bidirectional') requestStreams.set(sid, stream);
+        if (stream.direction === 'bidirectional') {
+          requestStreams.set(sid, stream);
+          // STOP_SENDING: the client no longer wants this response.
+          stream.addEventListener('stopsending', () => abandon(sid, 'STOP_SENDING'), {
+            once: true,
+          });
+        }
         void (async () => {
           let first: Uint8Array | null = null;
           try {
@@ -894,11 +950,15 @@ export class H3ServerDriver {
       session.bindQpackStreams(BigInt(qencStream.id), BigInt(qdecStream.id));
       session.drainWrites();
       resolveLocalStreamsReady();
-      // Wait for connection close.
-      await connectionClosed;
-      await Promise.all([...inFlight]);
+      // Wait for connection close, racing a forced close that strands it.
+      await raceAbort(connectionClosed, forceSignal).catch(() => {});
+      for (const streamId of [...scopes.keys()]) abandon(streamId, 'connection closed');
+      // Handlers were aborted above but may ignore it; a forced close does not
+      // wait on them.
+      await raceAbort(Promise.all([...inFlight]), forceSignal).catch(() => {});
     } finally {
-      if (conn.state === 'closed') session.close();
+      // A forced close skips the graceful drain: its handlers may never finish.
+      if (conn.state === 'closed' || forceSignal?.aborted === true) session.close();
       else await this.shutdown();
       this.#session = null;
       this.#inFlight = null;

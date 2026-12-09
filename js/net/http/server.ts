@@ -75,8 +75,11 @@ import type { Request, Response } from './index.ts';
 import { Response as HttpResponse } from './index.ts';
 import type { Address, ListenOptions } from '../socket.ts';
 import { runtimeLogger } from '../../internal/runtime-log.ts';
+import { DrainGroup, raceAbort } from '../../internal/net/http/drain.ts';
+import type { DrainConnection } from '../../internal/net/http/drain.ts';
 
 const serveLog = runtimeLogger('fino:serve');
+const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
 // H2 client preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 const _H2_PREFACE = new Uint8Array([
   80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10,
@@ -155,6 +158,13 @@ export interface ServeOptions {
   headersTimeoutMs?: number;
   /** HTTP/1 keep-alive idle timeout in milliseconds. `0` or undefined disables it. */
   idleTimeoutMs?: number;
+  /**
+   * Grace period, in milliseconds, that `close()` gives in-flight requests to
+   * finish. After it, each remaining request's `request.signal` is aborted,
+   * its response stream is cancelled, and its connection is closed.
+   * Defaults to 10000.
+   */
+  closeTimeoutMs?: number;
   /** Enable an HTTP/3 UDP listener on the same host and port. Requires `tls`. */
   h3?:
     | boolean
@@ -194,11 +204,45 @@ export interface ServeServer {
   readonly ready: Promise<void>;
   /**
    * Stop accepting, close the listener, release TLS state, and resolve once
-   * in-flight connections finish. Safe to call more than once.
+   * in-flight connections finish, waiting at most `closeTimeoutMs`. Work
+   * still running then is aborted and its connections are closed; the report
+   * names it. Safe to call more than once; later calls return the same report.
    */
-  close(): Promise<void>;
+  close(): Promise<ServeCloseReport>;
   /** Closes the server; enables `await using` disposal. */
   [Symbol.asyncDispose](): Promise<void>;
+}
+/** A request or connection that `ServeServer.close()` had to force. */
+export interface ServeForcedWork {
+  /** `'request'` for a handler still running, `'connection'` for an open connection. */
+  kind: 'request' | 'connection';
+  /** HTTP protocol of the request or connection. */
+  protocol: string;
+  /** `METHOD /path` for a request, the peer address for a connection. */
+  detail: string;
+}
+/**
+ * What `ServeServer.close()` did. When nothing was in flight past the grace
+ * period, `timedOut` is false and `forced` is empty.
+ *
+ * ```ts no_run
+ * import { serveHttp } from 'fino:net/http/server';
+ *
+ * const server = serveHttp({ port: 0, closeTimeoutMs: 2_000 }, async () => new Response('ok'));
+ * const report = await server.close();
+ * for (const work of report.forced) console.warn(work.kind, work.detail);
+ * ```
+ */
+export interface ServeCloseReport {
+  /** True when in-flight work outlasted `closeTimeoutMs` and was forced. */
+  timedOut: boolean;
+  /** Requests aborted and connections closed once the grace period ended. */
+  forced: ServeForcedWork[];
+  /**
+   * True when forced work still had not stopped a second later (a handler
+   * ignoring `request.signal`). `close()` resolves anyway; it is not awaited.
+   */
+  abandoned: boolean;
 }
 /**
  * Underlying transport carrying a connection.
@@ -647,7 +691,11 @@ function _quicCaFromTls(ca: string | undefined): { file: string } | undefined {
  * reading the final port. Startup tries up to 16 shared TCP/UDP port candidates
  * when UDP is occupied; an explicit port is never changed.
  * `close()` stops accepting, closes the listening socket, releases TLS state,
- * and resolves after in-flight connections finish. `backlog`, `reuseAddr`, and
+ * and resolves after in-flight connections finish, or after `closeTimeoutMs`
+ * (default 10 s), when it aborts each remaining request's `request.signal`,
+ * cancels its response stream, closes its connection, and reports what it
+ * forced. A client disconnecting mid-response also aborts that request's
+ * `request.signal`. `backlog`, `reuseAddr`, and
  * `reusePort` are passed to the underlying socket listener.
  *
  * ```ts no_run
@@ -695,6 +743,13 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
   });
   let boundAddress = tcpServer.address;
   let closing = false;
+  let closePromise: Promise<ServeCloseReport> | null = null;
+  const drain = new DrainGroup();
+  const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
+  if (!Number.isFinite(closeTimeoutMs) || closeTimeoutMs < 0) {
+    tcpServer.close();
+    throw new RangeError('serve: closeTimeoutMs must be a non-negative finite number');
+  }
   if (boundAddress.family !== 'ipv4' && boundAddress.family !== 'ipv6') {
     for (const callback of tlsCallbacks) {
       try {
@@ -711,12 +766,14 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
   function _checkDone() {
     if (acceptLoopDone && inFlight.size === 0 && finishResolve) finishResolve();
   }
-  function _driverOptions() {
+  function _driverOptions(signal: DrainConnection['signal']) {
     return {
       maxConcurrent: 32,
       allowH2cUpgrade: options.allowH2cUpgrade,
       headersTimeoutMs: options.headersTimeoutMs,
       idleTimeoutMs: options.idleTimeoutMs,
+      drain,
+      signal,
     };
   }
   function _handlerFor(
@@ -766,7 +823,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
             privateKeyFile: options.tls!.key,
           },
           _handlerFor('h3', 'quic') as any,
-          { onWebTransport: _webTransportHandlerFor('h3', 'quic') },
+          { onWebTransport: _webTransportHandlerFor('h3', 'quic'), drain },
         );
         return;
       } catch (error) {
@@ -807,10 +864,21 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
           closeSignal,
         ]);
         if (tcpConn === null || tcpConn === undefined) break;
+        const peer = tcpConn.remoteAddress as { ip?: string; port?: number } | undefined;
+        // Closing the TCP socket is safe until TLS takes the fd over; after
+        // that the TLS socket must close it, or the fd could be closed twice.
+        let forceClose = () => tcpConn.close();
+        const tracked = drain.connection(
+          sslCtx !== null ? 'tls' : 'tcp',
+          peer?.ip !== undefined ? `${peer.ip}:${peer.port}` : 'unknown peer',
+          () => forceClose(),
+        );
+        const connSignal = tracked.signal;
         let connPromise: Promise<void>;
         if (sslCtx !== null) {
-          connPromise = TlsSocket.accept(tcpConn.fd, sslCtx).then(
+          connPromise = raceAbort(TlsSocket.accept(tcpConn.fd, sslCtx), connSignal).then(
             async function handleTlsConn(tlsConn) {
+              forceClose = () => tlsConn.close();
               const proto = tlsConn.negotiatedProtocol;
               const tls = tlsConn.getPeerInfo();
               if (options.tls?.clientAuth === 'require' && tls.peerCertificate === null) {
@@ -828,7 +896,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
                       remoteAddress: tcpConn.remoteAddress,
                       tls,
                     }),
-                    { maxConcurrent: 32 },
+                    { maxConcurrent: 32, drain, signal: connSignal },
                   );
                 } else {
                   await _h1Driver.run(
@@ -839,7 +907,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
                       remoteAddress: tcpConn.remoteAddress,
                       tls,
                     }),
-                    _driverOptions(),
+                    _driverOptions(connSignal),
                   );
                 }
               } catch {
@@ -859,7 +927,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
           connPromise = (async function handleConn() {
             const [reader, writer] = tcpConn.split();
             if (h2Available) {
-              const preface = await reader.peek(24);
+              const preface = await raceAbort(reader.peek(24), connSignal);
               if (_isH2Preface(preface)) {
                 await _h2Driver.run(
                   reader,
@@ -868,7 +936,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
                     localAddress: tcpConn.localAddress,
                     remoteAddress: tcpConn.remoteAddress,
                   }),
-                  { maxConcurrent: 32 },
+                  { maxConcurrent: 32, drain, signal: connSignal },
                 );
                 return;
               }
@@ -880,12 +948,15 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
                 localAddress: tcpConn.localAddress,
                 remoteAddress: tcpConn.remoteAddress,
               }),
-              _driverOptions(),
+              _driverOptions(connSignal),
             );
-          })();
+          })().catch(() => {
+            tcpConn.close();
+          });
         }
         inFlight.add(connPromise);
         connPromise.finally(function cleanupConnection() {
+          tracked.done();
           inFlight.delete(connPromise);
           _checkDone();
         });
@@ -907,7 +978,16 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
     get ready() {
       return h3Ready;
     },
-    async close(): Promise<void> {
+    close(): Promise<ServeCloseReport> {
+      closePromise ??= closeServer();
+      return closePromise;
+    },
+    async [Symbol.asyncDispose](): Promise<void> {
+      await this.close();
+    },
+  };
+  async function closeServer(): Promise<ServeCloseReport> {
+    {
       closing = true;
       if (closeSignalResolve) closeSignalResolve();
       tcpServer.close();
@@ -921,14 +1001,21 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
         sslCtxFree(sslCtx);
         sslCtx = null;
       }
-      await h3Ready.catch(() => {});
-      await h3Server?.close();
-      await finished;
-    },
-    [Symbol.asyncDispose](): Promise<void> {
-      return this.close();
-    },
-  };
+    }
+    await h3Ready.catch(() => {});
+    const h3Closed = (h3Server as H3Server | null)?.close() ?? Promise.resolve();
+    const report = await drain.drain(Promise.all([finished, h3Closed]), {
+      timeoutMs: closeTimeoutMs,
+    });
+    if (report.timedOut) {
+      serveLog.warn('[serve] close() forced in-flight work after closeTimeoutMs', {
+        closeTimeoutMs,
+        forced: report.forced,
+        abandoned: report.abandoned,
+      });
+    }
+    return report;
+  }
 }
 /**
  * Start a request/response HTTP server.

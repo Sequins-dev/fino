@@ -70,6 +70,15 @@ import { Channel, type BufferedBytesReader, type BytesWriter } from '../../../st
 import type { ServerDriver, ServerHandler, ServerDriverOptions } from 'internal:net/http/driver';
 import { isConnectionTakeover } from 'internal:net/http/driver';
 import { traceServerRequest } from '../server-telemetry.ts';
+import {
+  abortableBody,
+  beginRequest,
+  clientGone,
+  raceAbort,
+  type DrainGroup,
+  type RequestScope,
+} from '../drain.ts';
+import type { AbortSignal } from '../../../../globals/abort.ts';
 import { Request, Response, Headers, isResponse } from '../../../../net/http/index.ts';
 import { Scanner } from '../../../../parsing/scanner.ts';
 import { HttpBodyQueue, HttpStreamError } from '../stream.ts';
@@ -116,6 +125,9 @@ interface H2ServerStream {
   // Set to true when client RST_STREAMs the stream. dispatchStream checks
   // this after triggerDispatch resolves and returns early if true.
   cancelled: boolean;
+  // The request's lifetime, once dispatched: aborted when the stream is reset
+  // or the connection ends before the response completes.
+  scope?: RequestScope;
   triggerDispatch: (() => void) | null;
   // Header validation state (RFC 7540 Section 8.1.2). Non-null = error code to RST with.
   seenPseudos: Set<string>;
@@ -796,7 +808,12 @@ interface H2ServerCtx {
   callbacks: H2StreamCallbacks;
   setSession: (s: Nghttp2Session) => void;
 }
-function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: number): H2ServerCtx {
+function _makeCtx(
+  writer: BytesWriter,
+  handler: ServerHandler,
+  maxConcurrent: number,
+  drain?: DrainGroup,
+): H2ServerCtx {
   const streams = new Map<number, H2ServerStream>();
   const inFlight = new Set<Promise<void>>();
   const drains = new Channel<() => Promise<void>>();
@@ -868,6 +885,16 @@ function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: nu
       body: reqBody as any,
       trailers: stream.trailerHeaders,
     });
+    const scope = beginRequest(drain, req, 'h2');
+    stream.scope = scope;
+    try {
+      await respond(stream, req, scope);
+    } finally {
+      scope.end();
+    }
+  }
+  async function respond(stream: H2ServerStream, req: Request, scope: RequestScope): Promise<void> {
+    const { streamId } = stream;
     let res: Response;
     try {
       const result = await traceServerRequest(
@@ -926,7 +953,8 @@ function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: nu
       } else {
         await drainWrite();
         if (hasStreamingBody) {
-          for await (const chunk of responseBody as any as AsyncIterable<Uint8Array>) {
+          // A reset stream cancels the body's source instead of waiting on it.
+          for await (const chunk of abortableBody(responseBody as any, scope.signal)) {
             if (stream.cancelled) return;
             if (chunk.byteLength === 0) continue;
             session.setStreamData(streamId, chunk);
@@ -1231,6 +1259,7 @@ function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: nu
         // has not yet awaited triggerDispatch (bodyDone was true at dispatch
         // time - e.g. RST_STREAM arriving before the async handler runs).
         s.cancelled = true;
+        s.scope?.abort(clientGone('h2', `RST_STREAM ${_errorCode}`));
         s.body.error(
           new HttpStreamError(
             'cancelled',
@@ -1256,6 +1285,7 @@ function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: nu
     // below would hang forever because dispatchStream is stuck at triggerDispatch.
     for (const [, s] of streams) {
       s.cancelled = true;
+      s.scope?.abort(clientGone('h2', 'connection closed'));
       s.body.error(
         new HttpStreamError(
           'transport',
@@ -1274,6 +1304,7 @@ function _makeCtx(writer: BytesWriter, handler: ServerHandler, maxConcurrent: nu
     const s = streams.get(streamId);
     if (!s) return;
     s.cancelled = true;
+    s.scope?.abort(clientGone('h2', 'stream reset'));
     s.body.error(
       new HttpStreamError('cancelled', `H2 stream ${streamId} cancelled locally`, { streamId }),
     );
@@ -1315,6 +1346,7 @@ async function _recvLoop(
   expectPreface: boolean,
   upgradeStream1 = false,
   optionalPreface = false,
+  signal?: AbortSignal,
 ): Promise<void> {
   const validator = new H2ServerFrameValidator(
     maxConcurrent,
@@ -1368,8 +1400,12 @@ async function _recvLoop(
     return true;
   }
   try {
-    for await (const chunk of reader) {
-      const validated = validator.push(chunk);
+    // A forced close strands the pending read, so race it against `signal`.
+    const chunks = reader[Symbol.asyncIterator]();
+    while (true) {
+      const next = await raceAbort(chunks.next(), signal);
+      if (next.done === true) break;
+      const validated = validator.push(next.value);
       if (!(await processValidatedBytes(validated.feed))) break;
       let keepReading = true;
       for (const action of validated.actions) {
@@ -1378,30 +1414,45 @@ async function _recvLoop(
       }
       if (!keepReading) break;
     }
+  } catch (error) {
+    if (signal?.aborted !== true) throw error;
   } finally {
     // Unblock streams waiting for bodies that will never arrive (connection
     // dropped before END_STREAM). Must run before Promise.all(inFlight) or
     // the await hangs indefinitely.
     drainStreams();
-    await Promise.all([...inFlight]);
-    if (sendFinalGoaway) {
+    // Handlers were aborted above but may ignore it; a forced close must not
+    // wait on them, nor on the socket's I/O, which the close strands.
+    const drained =
+      signal?.aborted !== true &&
+      (await raceAbort(Promise.all([...inFlight]), signal).then(
+        () => true,
+        () => false,
+      ));
+    if (!drained) {
+      session.close();
+      void reader.close().catch(() => {});
+      void writer.close().catch(() => {});
+    } else {
+      if (sendFinalGoaway) {
+        try {
+          session.submitGoaway(0, 0);
+        } catch {}
+        try {
+          await drainWrite();
+        } catch {}
+      }
+      session.close();
+      // BytesReader has no return() so breaking the for-await above does NOT
+      // close the reader. Close it explicitly so split() pairs reach closeCount=2
+      // and the socket fd is actually released. Writer close triggers fd close.
       try {
-        session.submitGoaway(0, 0);
+        await reader.close();
       } catch {}
       try {
-        await drainWrite();
+        await writer.close();
       } catch {}
     }
-    session.close();
-    // BytesReader has no return() so breaking the for-await above does NOT
-    // close the reader. Close it explicitly so split() pairs reach closeCount=2
-    // and the socket fd is actually released. Writer close triggers fd close.
-    try {
-      await reader.close();
-    } catch {}
-    try {
-      await writer.close();
-    } catch {}
   }
 }
 // ---------------------------------------------------------------------------
@@ -1484,7 +1535,7 @@ export class H2ServerDriver implements ServerDriver {
     handler: ServerHandler,
     opts: ServerDriverOptions,
   ): Promise<void> {
-    const ctx = _makeCtx(writer, handler, opts.maxConcurrent);
+    const ctx = _makeCtx(writer, handler, opts.maxConcurrent, opts.drain);
     const session = Nghttp2Session.createServer(ctx.callbacks);
     ctx.setSession(session);
     session.submitSettings([
@@ -1503,6 +1554,9 @@ export class H2ServerDriver implements ServerDriver {
       ctx.goawayReceived,
       opts.maxConcurrent,
       true,
+      false,
+      false,
+      opts.signal,
     );
   }
   /**
@@ -1532,7 +1586,7 @@ export class H2ServerDriver implements ServerDriver {
     settingsPayload: Uint8Array,
     headRequest: boolean,
   ): Promise<void> {
-    const ctx = _makeCtx(writer, handler, opts.maxConcurrent);
+    const ctx = _makeCtx(writer, handler, opts.maxConcurrent, opts.drain);
     const session = Nghttp2Session.createServer(ctx.callbacks);
     ctx.setSession(session);
     session.upgradeFromH1(settingsPayload, headRequest);
@@ -1557,6 +1611,7 @@ export class H2ServerDriver implements ServerDriver {
       false,
       true,
       true,
+      opts.signal,
     );
   }
 }
