@@ -2240,8 +2240,18 @@ fn load_realm_entry<'s>(
     if policy.trusted {
         return load_specifier(scope, entry, from, None, ImportAuthority::Builtin);
     }
-    let parent = &rules[..policy.inherited_rules.min(rules.len())];
     let importer = policy.importer.as_deref();
+    let parent_rules = &rules[..policy.inherited_rules.min(rules.len())];
+    // A creator with no module identity (eval, `new Function`) must not slip
+    // between importer-scoped rules: every scoped block binds it, and no
+    // scoped allow does.
+    let unattributed;
+    let parent = if importer.is_none() {
+        unattributed = crate::state::unattributed_rules(parent_rules);
+        &unattributed[..]
+    } else {
+        parent_rules
+    };
     let mut spec = entry.to_string();
     for _ in 0..MAX_REMAP_DEPTH {
         // Names the child's rules define are authored by the creator.

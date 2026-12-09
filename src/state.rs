@@ -743,8 +743,58 @@ pub unsafe fn root_queue_ptr(state_rc: &Rc<RefCell<FinoState>>) -> *const v8::Mi
     &*st.root_queue as *const v8::MicrotaskQueue
 }
 
+/// The rules as they bind an importer whose identity is unknown: scoped
+/// `Block` rules apply to it unconditionally, and other scoped rules (which
+/// could only grant) do not apply at all.
+pub fn unattributed_rules(rules: &[ImportRule]) -> Vec<ImportRule> {
+    rules
+        .iter()
+        .filter_map(|rule| match (&rule.from, &rule.directive) {
+            (None, _) => Some(rule.clone()),
+            (Some(_), ImportDirective::Block) => Some(ImportRule {
+                from: None,
+                ..rule.clone()
+            }),
+            (Some(_), _) => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unattributed_importers_are_bound_by_every_scoped_block() {
+        let scoped = |pattern: &str, directive| ImportRule {
+            from: Some(ImportPattern::parse("file:///app/a.ts")),
+            pattern: ImportPattern::parse(pattern),
+            directive,
+        };
+        let rules = vec![
+            ImportRule {
+                from: None,
+                pattern: ImportPattern::parse("*"),
+                directive: ImportDirective::Block,
+            },
+            scoped("fino:fs", ImportDirective::Inherit),
+            ImportRule {
+                from: None,
+                pattern: ImportPattern::parse("fino:*"),
+                directive: ImportDirective::Inherit,
+            },
+            scoped("fino:ffi", ImportDirective::Block),
+        ];
+        let view = unattributed_rules(&rules);
+        assert!(matches!(
+            resolve_directive(&view, None, "fino:ffi"),
+            Some(ImportDirective::Block)
+        ));
+        assert!(matches!(
+            resolve_directive(&view, None, "fino:path"),
+            Some(ImportDirective::Inherit)
+        ));
+        assert_eq!(view.len(), 3, "scoped allows are dropped");
+    }
+
     use super::*;
 
     // Two generated lines: line 0 maps to a.ts 0:0, line 1 col 2 maps to a.ts 1:0.

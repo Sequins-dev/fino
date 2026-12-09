@@ -544,6 +544,28 @@ describe('Entry authority — resolved like the creator would import it', () => 
     t.ok(report.includes("blocked for the Realm's creator"), `scoped block held: ${report}`);
   });
 
+  it('a creator with no module identity is bound by every scoped block', async (t) => {
+    // Code from `new Function` has no module identity; it must not slip
+    // between the caller-probe-scoped rules.
+    const result = await outcomeUnder(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         try {
+           const start = new Function('Realm', 'return new Realm({ entry: "fino:ffi" });');
+           using realm = start(Realm);
+           await realm.run();
+           return 'STARTED';
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      ImportMap.inherit([{ from: 'caller-probe', pattern: 'fino:ffi', directive: 'block' }]),
+      'caller-probe',
+    );
+    const report = inner(t, result);
+    t.ok(report.includes("blocked for the Realm's creator"), `scoped block held: ${report}`);
+  });
+
   it('a child rule scoped to the bootstrap importer is refused', async (t) => {
     const result = await outcome(
       startsRealm(
