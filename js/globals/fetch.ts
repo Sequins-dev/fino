@@ -977,16 +977,20 @@ async function _singleFetchH3(
  * itself is sent from the replayable original, not from this Request.
  */
 function _outgoingRequest(url: string, options: H3RequestOptions): Request {
-  const headers = new Headers(options.headers);
-  if (!headers.has('accept-encoding')) {
-    headers.set('accept-encoding', brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate');
-  }
   const request = new Request(url, {
     method: options.method,
-    headers,
+    headers: options.headers,
     body: options.body !== null ? (options.body as any) : undefined,
   } as any);
   _appendTrustedHeaders(request, options.trustedHeaders);
+  // Accept-Encoding is a forbidden request header, so the Request guard drops
+  // it; the h1 serializer adds it on the wire, and h3 adds it here.
+  if (!request.headers.has('accept-encoding')) {
+    request._appendTrustedHeader(
+      'accept-encoding',
+      brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate',
+    );
+  }
   return request;
 }
 /** Refresh a pooled h3 connection's idle clock when a response body ends. */
