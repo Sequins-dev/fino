@@ -383,8 +383,12 @@ export class FakeVulkan {
     for (const compile of [...this.#compiles].slice(0, count)) compile.finish();
   }
 
-  /** Finish up to `count` held submissions, in order. */
-  complete(count = Infinity): void {
+  /**
+   * Finish up to `count` held submissions, in order. With `wake: false`, the
+   * native waits on them return only when their timeouts expire, as when the
+   * GPU finishes while the waiting thread has not yet been scheduled.
+   */
+  complete(count = Infinity, { wake = true }: { wake?: boolean } = {}): void {
     for (let i = 0; i < count && this.#batches.length > 0 && !this.lost; i++) {
       const batch = this.#batches.shift()!;
       for (const op of this.#commandBuffers.get(batch.commandBuffer)?.ops ?? []) {
@@ -411,7 +415,7 @@ export class FakeVulkan {
       const semaphore = this.#semaphores.get(batch.semaphore);
       if (semaphore) semaphore.value = batch.value;
     }
-    this.#wake();
+    if (wake) this.#wake();
   }
 
   /**

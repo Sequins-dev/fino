@@ -16,8 +16,9 @@
  * Fino's blocking pool, so the event loop never blocks and at most one pool
  * thread waits per queue. Opening a device checks that the Realm can run
  * such a wait; a sandbox Realm cannot, so it gets a reason instead of a device.
- * A device on which no queue retires work for `waitTimeoutMs` is treated as
- * hung: every pending submission rejects with a `VK_TIMEOUT`
+ * A device on which no queue completes work for `waitTimeoutMs` (measured on
+ * the `clock` option) is treated as hung: work a queue's pump has not retired
+ * yet still counts. Every pending submission then rejects with a `VK_TIMEOUT`
  * {@link VulkanError}. `VK_ERROR_DEVICE_LOST` rejects them the same way, and
  * so does a wait that fails for any other reason. Every failure refuses all
  * later work, and only a lost device frees what its pending work held.
@@ -234,6 +235,12 @@ export interface VulkanDeviceOptions {
   readonly waitTimeoutMs?: number;
   /** The longest single native wait. Defaults to 100 ms. */
   readonly waitSliceMs?: number;
+  /**
+   * Monotonic milliseconds that `waitTimeoutMs` is measured on. Defaults to
+   * `performance.now`; tests and simulations inject one to make hang
+   * detection independent of how promptly the Realm is scheduled.
+   */
+  readonly clock?: () => number;
   /**
    * Why the caller cannot use the chosen device, or null if it can. A device
    * refused this way is destroyed before it is returned, and its reason
@@ -742,6 +749,10 @@ export function tryOpenDevice(
     positive(options.waitSliceMs, DEFAULT_SLICE_MS, 'wait slice'),
     waitTimeoutMs,
   );
+  if (options.clock !== undefined && typeof options.clock !== 'function') {
+    throw new TypeError('Vulkan clock must be a function returning milliseconds');
+  }
+  const clock = options.clock ?? (() => performance.now());
   const requested = deviceIndex(options.deviceIndex);
   let lib: VulkanLibrary;
   if (options.library === null) return { device: null, reason: 'no Vulkan loader was supplied' };
@@ -775,7 +786,7 @@ export function tryOpenDevice(
       api,
       chosen,
       options.timeline !== false,
-      { waitTimeoutMs, waitSliceMs },
+      { waitTimeoutMs, waitSliceMs, clock },
       options.accept,
     );
     if (typeof device === 'string') {
@@ -800,7 +811,7 @@ function createDevice(
   instanceApi: number,
   chosen: Candidate,
   wantTimeline: boolean,
-  waits: { waitTimeoutMs: number; waitSliceMs: number },
+  waits: { waitTimeoutMs: number; waitSliceMs: number; clock: () => number },
   accept: VulkanDeviceOptions['accept'],
 ): VulkanDevice | string {
   const deviceApi = VkPhysicalDeviceProperties.u32(chosen.properties, 'apiVersion');
@@ -1032,6 +1043,8 @@ let deviceParts: (device: VulkanDevice) => DeviceParts;
 let deviceFail: (device: VulkanDevice, error: VulkanError, release: boolean) => void;
 let deviceDestroyed: (device: VulkanDevice) => boolean;
 let deviceProgress: (device: VulkanDevice, now?: number) => number;
+let deviceUnobservedProgress: (device: VulkanDevice, except: VulkanQueue) => boolean;
+let queueUnobservedProgress: (queue: VulkanQueue) => boolean;
 let deviceRecordings: (device: VulkanDevice) => Set<VulkanRecording>;
 let recordingState: (recording: VulkanRecording) => {
   queue: VulkanQueue;
@@ -1050,6 +1063,8 @@ interface DeviceParts {
   probe: Promise<void>;
   waitTimeoutMs: number;
   waitSliceMs: number;
+  /** Monotonic milliseconds for hang detection. */
+  clock: () => number;
 }
 
 /** A logical device and the instance it came from. Obtain through {@link openDevice}. */
@@ -1072,10 +1087,11 @@ export class VulkanDevice {
   #destroyed = false;
   // When any queue last retired work. Every queue submits to one VkQueue, so
   // a backlog on one delays the rest; progress anywhere shows the device lives.
-  #progress = performance.now();
+  #progress: number;
 
   constructor(parts: DeviceParts) {
     this.#parts = parts;
+    this.#progress = parts.clock();
     this.#lib = parts.lib;
     this.#handle = parts.device;
     this.info = parts.info;
@@ -1574,6 +1590,12 @@ export class VulkanDevice {
       if (now !== undefined) device.#progress = now;
       return device.#progress;
     };
+    deviceUnobservedProgress = (device, except) => {
+      for (const queue of device.#queues) {
+        if (queue !== except && queueUnobservedProgress(queue)) return true;
+      }
+      return false;
+    };
   }
 }
 
@@ -1769,6 +1791,7 @@ export class VulkanQueue {
     queuePending = (queue) => queue.#pending.length;
     queueShutdown = (queue) => queue.#shutdown();
     queueAbandon = (queue, error, release) => queue.#abandon(error, release);
+    queueUnobservedProgress = (queue) => queue.#unobservedProgress();
   }
 
   constructor(device: VulkanDevice, lib: VulkanLibrary, handles: QueueHandles, forget: () => void) {
@@ -2345,11 +2368,11 @@ export class VulkanQueue {
    * failure, when `salvage` is set) the wait timeout passes again.
    */
   async #drive(salvage: boolean): Promise<void> {
-    const { waitTimeoutMs, waitSliceMs } = deviceParts(this.#device);
+    const { waitTimeoutMs, waitSliceMs, clock } = deviceParts(this.#device);
     // The clock runs from whichever is later: this pump starting, or the last
     // retirement on any queue of the device.
-    const started = performance.now();
-    const idle = () => performance.now() - Math.max(started, deviceProgress(this.#device));
+    const started = clock();
+    const idle = () => clock() - Math.max(started, deviceProgress(this.#device));
     try {
       while (this.#pending.length > 0) {
         if (!salvage && this.#device.failure) return;
@@ -2379,8 +2402,15 @@ export class VulkanQueue {
             throw new VulkanError(call, result, 'the device failed while work was pending');
           }
           if (this.#retire() > 0) {
-            deviceProgress(this.#device, performance.now());
+            deviceProgress(this.#device, clock());
           } else if (idle() >= waitTimeoutMs) {
+            // Another queue's pump may not have run since its work completed:
+            // after a stalled turn, this continuation can run first. Work the
+            // device finished is progress whether or not its pump has seen it.
+            if (deviceUnobservedProgress(this.#device, this)) {
+              deviceProgress(this.#device, clock());
+              continue;
+            }
             if (salvage) return;
             throw new VulkanError(
               call,
@@ -2438,6 +2468,30 @@ export class VulkanQueue {
       1,
       timeout,
     );
+  }
+
+  /**
+   * Whether the oldest submission has completed but this queue's pump has not
+   * retired it yet. Its pump waits only in bounded slices, so it retires that
+   * work on its next turn. This only reads status, so it is safe while this
+   * queue's own native wait reads the same objects.
+   */
+  #unobservedProgress(): boolean {
+    const head = this.#pending[0];
+    if (head === undefined) return false;
+    const lib = this.#lib;
+    const native = deviceParts(this.#device).device;
+    if (this.#device.info.sync === 'timeline') {
+      const out = slot();
+      const result = lib.symbols.vkGetSemaphoreCounterValue(
+        native,
+        this.#held.handle.semaphore,
+        out,
+      );
+      // A failing query is this queue's pump's to report; it is not progress.
+      return result === VkResult.Success && readU64(out) >= head.value;
+    }
+    return lib.symbols.vkGetFenceStatus(native, head.fence) === VkResult.Success;
   }
 
   /** Retire completed submissions in order; returns how many. */

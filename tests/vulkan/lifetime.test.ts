@@ -16,7 +16,12 @@ const sliceNs = 5_000_000n;
 
 function open(
   fake: FakeVulkan,
-  options: { timeline?: boolean; waitTimeoutMs?: number } = {},
+  options: {
+    timeline?: boolean;
+    waitTimeoutMs?: number;
+    waitSliceMs?: number;
+    clock?: () => number;
+  } = {},
 ): VulkanDevice {
   const opened = tryOpenDevice({ library: fake.library, ...quick, ...options });
   if (!opened.device) throw new Error(opened.reason);
@@ -601,37 +606,91 @@ describe('vulkan lifetime (stand-in)', () => {
       },
     );
 
-    it(
-      `does not treat a waiting queue as hung while another queue retires work (${mode})`,
-      { timeout: 10_000 },
-      async (t) => {
-        const fake = new FakeVulkan();
-        fake.hold = true;
-        const timeout = 200;
-        const device = open(fake, { ...options, waitTimeoutMs: timeout });
-        const busy = device.createQueue();
-        const waiting = device.createQueue();
-        // The shared VkQueue finishes the backlog first, one submission per
-        // quarter timeout, so the waiting queue's head sits for over two timeouts.
-        const backlog = Array.from({ length: 10 }, () => busy.submit([]));
-        const last = waiting.submit([]);
-        const started = performance.now();
-        const timer = setInterval(() => fake.complete(1), timeout / 4);
-        try {
-          await Promise.all([...backlog, last]);
-        } finally {
-          clearInterval(timer);
-        }
-        const elapsed = performance.now() - started;
-        t.ok(
-          elapsed > 2 * timeout,
-          `the waiting queue waited past the timeout (${elapsed.toFixed(0)} ms)`,
-        );
-        t.equal(device.failure, null, 'the device is not declared hung');
-        await device.dispose();
-        clean(t, fake);
-      },
-    );
+    it(`does not treat a waiting queue as hung while another queue retires work (${mode})`, async (t) => {
+      const fake = new FakeVulkan();
+      fake.hold = true;
+      const timeout = 200;
+      // Hang detection reads this clock, so only the test ages the wait; a
+      // stalled Realm cannot.
+      let now = 0;
+      const device = open(fake, { ...options, waitTimeoutMs: timeout, clock: () => now });
+      const busy = device.createQueue();
+      const waiting = device.createQueue();
+      // The shared VkQueue finishes the backlog first, one submission per
+      // three quarters of a timeout, so the waiting queue's head sits for
+      // several timeouts while no gap between retirements reaches one.
+      const backlog = Array.from({ length: 10 }, () => watch(busy.submit([])));
+      const last = watch(waiting.submit([]));
+      for (const [index, submission] of backlog.entries()) {
+        now += (timeout * 3) / 4;
+        // Both pumps re-arm 5 ms slices, checking for a hang after each.
+        const waits = fake.waits.length;
+        await until(() => fake.waits.length >= waits + 4);
+        t.equal(device.failure, null, `not hung ${now} ms after the waiting head was submitted`);
+        fake.complete(1);
+        t.ok(await until(() => submission.value === 'resolved'), `backlog ${index} retires`);
+      }
+      t.equal(last.value, 'pending', 'the waiting queue waited through every retirement');
+      t.ok(now > 2 * timeout, 'its head waited for more than two timeouts');
+      fake.complete(1);
+      t.ok(await until(() => last.value === 'resolved'), 'then its own work completes');
+      t.equal(device.failure, null, 'the device is not declared hung');
+      await device.dispose();
+      clean(t, fake);
+    });
+
+    // After a stall, both pumps' waits come due together, and the waiting
+    // queue's continuation can run before the busy queue's has retired what
+    // the device finished meanwhile.
+    async function stalledSiblings(gpuFinishes: boolean) {
+      const fake = new FakeVulkan();
+      fake.hold = true;
+      const timeout = 200;
+      let now = 0;
+      const device = open(fake, {
+        ...options,
+        waitTimeoutMs: timeout,
+        waitSliceMs: timeout,
+        clock: () => now,
+      });
+      const busy = device.createQueue();
+      const waiting = device.createQueue();
+      const first = watch(busy.submit([]));
+      const second = watch(busy.submit([]));
+      const last = watch(waiting.submit([]));
+      await until(() => fake.waiting === 2);
+      // Re-arm the busy queue's whole-timeout wait after the waiting queue's,
+      // so the waiting queue's wait times out first.
+      await tick(5);
+      fake.complete(1);
+      await until(() => first.value === 'resolved' && fake.waiting === 2);
+      now += timeout + 100;
+      if (gpuFinishes) fake.complete(1, { wake: false });
+      await until(() => second.value !== 'pending' || device.failure !== null, 2000);
+      return { fake, device, second, last };
+    }
+
+    it(`counts work another queue finished before its pump saw it (${mode})`, async (t) => {
+      const { fake, device, second, last } = await stalledSiblings(true);
+      t.equal(device.failure, null, 'finished work on the busy queue is progress');
+      t.equal(second.value, 'resolved', 'the busy queue retires it on its next turn');
+      fake.complete(1);
+      t.ok(await until(() => last.value === 'resolved'), 'the waiting queue completes');
+      await device.dispose();
+      clean(t, fake);
+    });
+
+    it(`still treats the device as hung when no queue finished anything (${mode})`, async (t) => {
+      const { fake, device, second, last } = await stalledSiblings(false);
+      t.equal(device.failure?.code, 'VK_TIMEOUT', 'the device is declared hung');
+      await tick();
+      t.equal(second.value, 'rejected', 'pending work on the busy queue is rejected');
+      t.equal(last.value, 'rejected', 'pending work on the waiting queue is rejected');
+      fake.hold = false;
+      fake.complete();
+      await device.dispose();
+      clean(t, fake);
+    });
 
     it(`fails the device when a submit reports it lost (${mode})`, async (t) => {
       const fake = new FakeVulkan();
