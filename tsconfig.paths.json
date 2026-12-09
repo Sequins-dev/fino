@@ -1159,6 +1159,9 @@
       "internal:net/http/pool": [
         "./js/internal/net/http/pool.ts"
       ],
+      "internal:net/http/security": [
+        "./js/net/http/security.ts"
+      ],
       "internal:net/http/server-telemetry": [
         "./js/internal/net/http/server-telemetry.ts"
       ],
