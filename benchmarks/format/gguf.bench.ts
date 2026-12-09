@@ -19,8 +19,8 @@ const HEADER = writeGguf({
   },
 });
 
-bench('parseGguf: 32k-token vocabulary header', () => {
-  parseGguf(HEADER);
+bench('parseGguf', (b) => {
+  b.measure('32k-token vocabulary header', () => parseGguf(HEADER));
 });
 
 // 64 Ki elements per type: random bytes with finite half-precision scales.
@@ -38,9 +38,9 @@ function blocks(name: string): Uint8Array {
   return bytes;
 }
 
-for (const name of ['F16', 'Q8_0', 'Q4_0', 'Q4_K', 'Q5_K', 'Q6_K']) {
-  const data = blocks(name);
-  bench(`dequantize ${name}: 64Ki elements`, () => {
-    dequantize(name, data, ELEMENTS);
-  });
-}
+bench('dequantize 64Ki elements', (b) => {
+  for (const name of ['F16', 'Q8_0', 'Q4_0', 'Q4_K', 'Q5_K', 'Q6_K']) {
+    const data = blocks(name);
+    b.measure(name, () => dequantize(name, data, ELEMENTS));
+  }
+});
