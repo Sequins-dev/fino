@@ -51,6 +51,7 @@ import {
   utf8,
   vectorFromArray,
 } from 'fino:data/arrow';
+import { encodeHex } from 'fino:bytes';
 import { fromPostgresOid, fromSqlType, sqliteAffinity, toSqlType } from 'fino:data/schema';
 import type {
   DatabaseConnection,
@@ -572,7 +573,7 @@ function arrayEncoder(element: Encoder): Encoder {
       if (encoded === REJECT) return REJECT;
       const text =
         encoded instanceof Uint8Array
-          ? `\\x${Array.from(encoded, (byte) => byte.toString(16).padStart(2, '0')).join('')}`
+          ? `\\x${encodeHex(encoded)}`
           : typeof encoded === 'boolean'
             ? encoded
               ? 't'

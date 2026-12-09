@@ -372,6 +372,7 @@ describe('fino:data/sql on a live PostgreSQL server', () => {
           new Field('at', arrow.timestamp(TimeUnit.MICROSECOND)),
           new Field('big', arrow.uint64()),
           new Field('took', arrow.duration(TimeUnit.MILLISECOND)),
+          new Field('blobs', arrow.list(new Field('item', arrow.binary(), true))),
         ]);
         const rows = 1_200;
         const ids = Array.from({ length: rows }, (_, i) => i);
@@ -401,11 +402,15 @@ describe('fino:data/sql on a live PostgreSQL server', () => {
             ids.map((i) => (i === 0 ? 1_500n : 0n)),
             schema.fields[6]!.type,
           ),
+          arrow.vectorFromArray(
+            ids.map((i) => (i === 0 ? [new Uint8Array([0x00, 0xab, 0xff]), null] : [])),
+            schema.fields[7]!.type,
+          ),
         ]);
         t.equal(await insertTable(db, ['fino_sql_test', 'facts'], batch), rows);
         const text = await db
           .prepare(
-            'SELECT price::text AS price, nums::text AS nums, words::text AS words, at::text AS at, big::text AS big, took::text AS took FROM fino_sql_test.facts WHERE id = 0',
+            'SELECT price::text AS price, nums::text AS nums, words::text AS words, at::text AS at, big::text AS big, took::text AS took, blobs::text AS blobs FROM fino_sql_test.facts WHERE id = 0',
           )
           .get();
         t.deepEqual(text, {
@@ -415,6 +420,7 @@ describe('fino:data/sql on a live PostgreSQL server', () => {
           at: '1969-12-31 23:59:59.999999',
           big: '18446744073709551615',
           took: '00:00:01.5',
+          blobs: '{"\\\\x00abff",NULL}',
         });
         const back = await queryTable(
           db,
