@@ -3593,6 +3593,40 @@ export class Response {
     return parseResponse(source);
   }
 }
+/**
+ * Registry-wide brand shared by every loaded copy of this module.
+ *
+ * The runtime can end up with several instances of these classes (the builtin
+ * plus a copy reached through a relative source import), so `instanceof`
+ * only recognizes one of them. `Symbol.for` keys are shared across module
+ * instances, so a brand on the prototype identifies all of them.
+ */
+const RESPONSE_BRAND = Symbol.for('fino.net.http.Response');
+/**
+ * Report whether `value` is a Fino HTTP `Response` from any loaded copy of
+ * the HTTP primitives module.
+ *
+ * Servers and middleware use this instead of `instanceof Response` so a
+ * handler may return a `Response` built from a different module instance
+ * (for example one imported by relative path) and still be served. The check
+ * is structural only to the extent of the shared brand; it does not accept
+ * arbitrary response-shaped objects.
+ *
+ * ```ts no_run
+ * import { isResponse } from 'internal:net/http/wire';
+ *
+ * if (isResponse(result)) console.log(result.status);
+ * ```
+ *
+ * @internal
+ */
+export function isResponse(value: unknown): value is Response {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    (value as { [RESPONSE_BRAND]?: unknown })[RESPONSE_BRAND] === true
+  );
+}
 function _setConstructorLength(ctor: Function, length: number): void {
   Object.defineProperty(ctor, 'length', {
     value: length,
@@ -3673,6 +3707,7 @@ _makeMembersEnumerable(Request.prototype, [
 ]);
 _setConstructorLength(Response, 0);
 _setPrototypeToStringTag(Response.prototype, 'Response');
+Object.defineProperty(Response.prototype, RESPONSE_BRAND, { value: true });
 _makeMembersEnumerable(Response, ['error', 'json', 'redirect']);
 _setMemberLength(Response, 'json', 1);
 _setMemberLength(Response, 'redirect', 1);

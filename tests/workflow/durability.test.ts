@@ -1,6 +1,6 @@
 import { describe, it } from 'fino:test/test';
 import { memoryStore } from 'fino:store';
-import { workflow, WorkflowRun, loadWorkflowRun } from 'fino:workflow';
+import { workflow, WorkflowRun, loadWorkflowRun, saveWorkflowRun } from 'fino:workflow';
 
 describe('workflow durability regressions', () => {
   it('retains state mutations across checkpoints, waits and final completion', async (t) => {
@@ -218,7 +218,7 @@ describe('workflow deadline and state restart boundaries', () => {
       Date.now = original;
     }
   });
-  it('keeps an absolute deadline and consumes delivered signals before timeout', async (t) => {
+  it('keeps an absolute deadline and consumes a signal delivered before it', async (t) => {
     const store = memoryStore();
     const original = Date.now;
     let now = 1000;
@@ -232,9 +232,104 @@ describe('workflow deadline and state restart boundaries', () => {
       now = 1500;
       const early = await wf.resume({ store, runId: first.runId });
       t.equal(early.waitingOn?.type === 'signal' && early.waitingOn.timeoutAt, 2000);
-      now = 2001;
+      now = 1999;
       await wf.signal({ store, runId: first.runId, name: 'go', payload: 42 });
-      t.equal((await wf.resume({ store, runId: first.runId })).result, 42);
+      now = 2500;
+      t.equal(
+        (await wf.resume({ store, runId: first.runId })).result,
+        42,
+        'delivered in time, consumed by a late resume',
+      );
+    } finally {
+      Date.now = original;
+    }
+  });
+
+  it('refuses a signal delivered at or after the deadline', async (t) => {
+    const store = memoryStore();
+    const original = Date.now;
+    let now = 1000;
+    Date.now = () => now;
+    try {
+      const wf = workflow({
+        id: 'late-signal',
+        run: (ctx) => ctx.waitForSignal('go', { timeout: new Date(2000) }),
+      });
+      const first = await wf.start(null, { store });
+      now = 2000;
+      await t.rejects(
+        () => wf.signal({ store, runId: first.runId, name: 'go', payload: 42 }),
+        /timed out/,
+      );
+      await t.rejects(() => wf.resume({ store, runId: first.runId }), /timed out/);
+    } finally {
+      Date.now = original;
+    }
+  });
+
+  it('never consumes a queued signal received after the deadline', async (t) => {
+    const store = memoryStore();
+    const original = Date.now;
+    let now = 1000;
+    Date.now = () => now;
+    try {
+      const wf = workflow({
+        id: 'late-queued',
+        run: (ctx) => ctx.waitForSignal('go', { timeout: new Date(2000) }),
+      });
+      const first = await wf.start(null, { store });
+      // A signal queued late by another writer (an older runtime, or a store
+      // without atomic updates).
+      const state = (await loadWorkflowRun(store, first.runId))!;
+      const late = {
+        ...state,
+        status: 'running' as const,
+        signals: [{ name: 'go', payload: 1, receivedAt: 2500 }],
+      };
+      delete (late as { waitingOn?: unknown }).waitingOn;
+      await saveWorkflowRun(store, late);
+      now = 2600;
+      await t.rejects(() => wf.resume({ store, runId: first.runId }), /timed out/);
+    } finally {
+      Date.now = original;
+    }
+  });
+
+  it('checkpoints a timed-out wait so it is no longer pending and replays the timeout', async (t) => {
+    const store = memoryStore();
+    const original = Date.now;
+    let now = 1000;
+    Date.now = () => now;
+    try {
+      const wf = workflow({
+        id: 'timed-out',
+        async run(ctx) {
+          let timedOut = false;
+          try {
+            await ctx.waitForSignal('go', { timeout: '1s' });
+          } catch (error) {
+            if ((error as Error).name !== 'TimeoutError') throw error;
+            timedOut = true;
+          }
+          const pendingAfter = await ctx.step(
+            'peek',
+            async () => (await loadWorkflowRun(store, ctx.runId))?.waitingOn?.id ?? null,
+          );
+          const next = await ctx.waitForSignal('next');
+          return { timedOut, pendingAfter, next };
+        },
+      });
+      const first = await wf.start(null, { store });
+      now = 2500;
+      const parked = await wf.resume({ store, runId: first.runId });
+      t.equal(parked.waitingOn?.type === 'signal' && parked.waitingOn.name, 'next');
+      t.equal(parked.state.steps[0]?.timedOut, true);
+      await wf.signal({ store, runId: first.runId, name: 'next', payload: 'n' });
+      now = 2600;
+      // The relative timeout would give a fresh deadline if the wait ran again.
+      const done = await wf.resume({ store, runId: first.runId });
+      t.equal(done.status, 'done');
+      t.deepEqual(done.result, { timedOut: true, pendingAfter: null, next: 'n' });
     } finally {
       Date.now = original;
     }

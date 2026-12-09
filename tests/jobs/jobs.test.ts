@@ -28,11 +28,43 @@ describe('fino:jobs local mode', () => {
     const handlesBefore = loop._activeHandleCounts();
     const jobs = await Jobs.open({
       path: tempPath(),
-      closeTimeout: 30_000,
+      closeTimeoutMs: 30_000,
     });
     await jobs.stop();
     const handlesAfter = loop._activeHandleCounts();
     t.equal(handlesAfter.timers, handlesBefore.timers, 'stop cancels its close grace timer');
+  });
+  it('closeTimeoutMs (and its closeTimeout alias) bounds stop() with a hung job', async (t) => {
+    for (const option of ['closeTimeoutMs', 'closeTimeout'] as const) {
+      let started!: () => void;
+      const running = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let release!: () => void;
+      const hang = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const stuck = task({
+        name: `stuck-${option}`,
+        run: async () => {
+          started();
+          await hang;
+        },
+      });
+      const jobs = await Jobs.open({ path: tempPath(), tasks: [stuck], [option]: 50 });
+      try {
+        await jobs.push(`stuck-${option}`, {});
+        await running;
+        const before = performance.now();
+        await jobs.stop();
+        t.ok(
+          performance.now() - before < 2_000,
+          `${option} ends stop() instead of the 5s default grace`,
+        );
+      } finally {
+        release();
+      }
+    }
   });
   it('pushes a job and runs it to completion', async (t) => {
     const echo = task({

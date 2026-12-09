@@ -9,7 +9,7 @@ import {
 import { DiskFileSystem } from 'fino:file';
 import { ImportMap, Realm } from 'fino:realm';
 import { sealCookie } from 'fino:security/cookie';
-import { v } from 'fino:validate';
+import { compile, v } from 'fino:validate';
 const TEST_DIR = '/tmp/fino-config-test-' + Math.floor(Math.random() * 1e6);
 const writeText = (fs: DiskFileSystem, path: string, text: string): Promise<void> =>
   fs.writeFile(path, new TextEncoder().encode(text));
@@ -425,6 +425,18 @@ describe('fino:config', () => {
       'array and tuple scalar values are coerced from strings',
     );
     t.equal(loaded.get('missing.path'), undefined, 'missing get path returns undefined');
+  });
+  it('coerces and validates against a compiled validator schema', async (t) => {
+    const schema = compile(v.object({ port: v.integer(), debug: v.boolean() }));
+    const loaded = await loadConfig({
+      schema,
+      sources: [{ type: 'override', value: { port: '8080', debug: 'on' } }],
+    });
+    t.deepEqual(loaded.value, { port: 8080, debug: true });
+    await t.rejects(
+      () => loadConfig({ schema, sources: [{ type: 'override', value: { port: 'x' } }] }),
+      ConfigError,
+    );
   });
   it('rejects malformed files and unknown source types', async (t) => {
     await writeText(fs, TEST_DIR + '/bad.json', '{ not json');

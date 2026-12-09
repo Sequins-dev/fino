@@ -23,7 +23,7 @@ become much smaller once it lands, and they say so.
 | Health and readiness | `fino:signals`, the orchestrator workload registry | A per-workload health signal, plus an HTTP adapter that serves liveness and readiness from it. |
 | Permission flags on `fino run` | `ImportMap.deny`, the sandbox launcher | `run` accepts only `--watch`, `--otlp-endpoint`, `--profile` and `--version`. Add import-map and allow/deny flags so the capability model reaches the CLI. |
 | `--env-file` | The `dotenv` source in `fino:config` | Small. |
-| Rate limiter, semaphore, circuit breaker | `AtomicExpiringStore`, the `GatewayPolicy` limiter in `fino:ai/gateway` | Lift the limiter out of `ai/` into a generic policy module, then add HTTP middleware. `net/http/app.ts` already shows a user-supplied `rateLimit` in a doc example. Pairs naturally with the shared retry module. |
+| Semaphore, circuit breaker, HTTP rate-limit middleware | `AtomicExpiringStore`, `fino:ratelimit` | The keyed limiter (fixed window, sliding window, token bucket) now lives in `fino:ratelimit` and backs `GatewayPolicy`. Remaining: a semaphore, a circuit breaker, and HTTP middleware over the limiter. `net/http/app.ts` already shows a user-supplied `rateLimit` in a doc example. Pairs naturally with the shared retry module. |
 | Leases and locks | The job lease in `internal/jobs/store.ts` | Generalize into store-backed leases with fencing tokens. `workflow.ts` notes that it has none. |
 | Feature flags | `fino:config`, `fino:signals` | Lower priority. |
 

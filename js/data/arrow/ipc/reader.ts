@@ -33,6 +33,7 @@
  * @internal
  */
 import { collectBytes } from 'fino:bytes';
+import { SharedOperation } from 'internal:abort';
 import { decompress as decompressBytes } from 'fino:compress';
 import { ArrowError, ArrowParseError, parseError } from '../errors.ts';
 import { Field, Schema } from '../schema.ts';
@@ -41,7 +42,16 @@ import { RecordBatch } from '../batch.ts';
 import { Table } from '../table.ts';
 import { bufferLayout, hasVariadicBuffers, type DataType } from '../type.ts';
 import {
+  bytesSource,
+  isRandomAccessSource,
+  readRanges,
+  type RandomAccessReadOptions,
+  type RandomAccessSource,
+} from 'fino:bytes/random-access';
+import {
+  decodeFooter,
   decodeMessage,
+  type Block,
   MessageHeader,
   CompressionType,
   type RecordBatchHeader,
@@ -252,6 +262,27 @@ function* iterateMessages(bytes: Uint8Array): Generator<ParsedMessage> {
     pos = bodyStart + paddedBody;
   }
 }
+function loadDictionary(
+  dictionaryBatch: NonNullable<MessageInfo['dictionaryBatch']>,
+  body: Uint8Array,
+  dictFields: Map<number, Field>,
+  dictionaries: Map<number, Vector>,
+): void {
+  const { id, isDelta, batch } = dictionaryBatch;
+  if (isDelta) throw new ArrowError('delta dictionary batches are not supported');
+  const valueField = dictFields.get(id);
+  if (valueField === undefined) throw new ArrowError(`dictionary batch for unknown id ${id}`);
+  const dictCtx: RebuildContext = {
+    nodes: batch.nodes,
+    nodeIndex: 0,
+    bodyBuffers: materializeBuffers(batch, body),
+    bufferIndex: 0,
+    variadicCounts: batch.variadicBufferCounts,
+    variadicIndex: 0,
+    dictionaries,
+  };
+  dictionaries.set(id, rebuildVector(valueField, dictCtx));
+}
 function parseAll(bytes: Uint8Array): {
   schema: Schema;
   batches: RecordBatch[];
@@ -266,20 +297,7 @@ function parseAll(bytes: Uint8Array): {
       collectDictionaryFields(schema.fields, dictFields);
     } else if (info.headerType === MessageHeader.DictionaryBatch && info.dictionaryBatch) {
       if (schema === null) parseError(bytes, 0, 'dictionary batch before schema');
-      const { id, isDelta, batch } = info.dictionaryBatch;
-      if (isDelta) throw new ArrowError('delta dictionary batches are not supported');
-      const valueField = dictFields.get(id);
-      if (valueField === undefined) throw new ArrowError(`dictionary batch for unknown id ${id}`);
-      const dictCtx: RebuildContext = {
-        nodes: batch.nodes,
-        nodeIndex: 0,
-        bodyBuffers: materializeBuffers(batch, body),
-        bufferIndex: 0,
-        variadicCounts: batch.variadicBufferCounts,
-        variadicIndex: 0,
-        dictionaries,
-      };
-      dictionaries.set(id, rebuildVector(valueField, dictCtx));
+      loadDictionary(info.dictionaryBatch, body, dictFields, dictionaries);
     } else if (info.headerType === MessageHeader.RecordBatch && info.recordBatch) {
       if (schema === null) parseError(bytes, 0, 'record batch before schema');
       batches.push(rebuildBatch(schema, info.recordBatch, body, dictionaries));
@@ -479,4 +497,248 @@ export class RecordBatchFileReader {
  */
 export function tableFromIPC(bytes: Uint8Array | ArrayBuffer): Table {
   return RecordBatchReader.from(bytes).toTable();
+}
+
+// --- lazy file reading -------------------------------------------------------
+
+/** Options for `ArrowFile.open()`. */
+export interface ArrowFileOpenOptions extends RandomAccessReadOptions {
+  /**
+   * Close the source when the `ArrowFile` closes. Defaults to `true` when the
+   * file was opened from a `RandomAccessSource`.
+   */
+  closeSource?: boolean;
+}
+
+// Trailer: int32 footer length followed by the 6-byte magic.
+const TRAILER = 10;
+const FOOTER_PROBE = 64 * 1024;
+
+function fileError(message: string): ArrowParseError {
+  return new ArrowParseError(message, {
+    detail: message,
+    format: 'arrow',
+    offset: 0,
+    source: new Uint8Array(0),
+  });
+}
+
+/**
+ * An Arrow IPC file (Feather v2) read lazily from a random-access source.
+ *
+ * The file format ends with a footer indexing every record batch, so
+ * `ArrowFile.open()` reads the leading magic and the footer only, exposing
+ * `schema` and `numBatches`. `readBatch(i)` fetches one batch's message and
+ * body; the file's dictionary batches are fetched once, on the first batch
+ * read, and shared by later reads. `batches()` streams batches in order with
+ * one in flight at a time, and `read()` collects them into a `Table`.
+ * Decoding matches `RecordBatchFileReader`. Batches are the unit of laziness:
+ * a batch is fetched whole even when only some columns are needed. The IPC
+ * stream format has no index and must still be read sequentially with
+ * `RecordBatchReader`.
+ *
+ * The file owns its source by default and closes it on `close()` /
+ * `Symbol.asyncDispose`.
+ *
+ * ```ts no_run
+ * import { ArrowFile } from 'fino:data/arrow';
+ * import { openFileSource } from 'fino:bytes/random-access';
+ * import { DiskFileSystem } from 'fino:file';
+ *
+ * await using file = await ArrowFile.open(
+ *   await openFileSource(new DiskFileSystem(), '/data/frames.arrow'),
+ * );
+ * const last = await file.readBatch(file.numBatches - 1);
+ * ```
+ *
+ * Reference: https://arrow.apache.org/docs/format/Columnar.html#ipc-file-format
+ */
+export class ArrowFile implements AsyncDisposable {
+  readonly #source: RandomAccessSource;
+  readonly #closeSource: boolean;
+  readonly #schema: Schema;
+  // Blocks must end before the footer starts.
+  readonly #dataEnd: number;
+  readonly #dictionaryBlocks: Block[];
+  readonly #batchBlocks: Block[];
+  // Loaded once and shared; one caller's abort does not fail the others.
+  readonly #dictionaries = new SharedOperation<Map<number, Vector>>();
+
+  private constructor(
+    source: RandomAccessSource,
+    closeSource: boolean,
+    schema: Schema,
+    dataEnd: number,
+    dictionaries: Block[],
+    batches: Block[],
+  ) {
+    this.#source = source;
+    this.#closeSource = closeSource;
+    this.#schema = schema;
+    this.#dataEnd = dataEnd;
+    this.#dictionaryBlocks = dictionaries;
+    this.#batchBlocks = batches;
+  }
+
+  /**
+   * Open an Arrow IPC file by reading its magic and footer.
+   *
+   * `input` may be a `RandomAccessSource` or complete file bytes. Throws
+   * `ArrowParseError` when either `ARROW1` magic is missing or the footer
+   * length is corrupt; an owned source is closed before rejecting.
+   */
+  static async open(
+    input: RandomAccessSource | Uint8Array | ArrayBuffer,
+    options: ArrowFileOpenOptions = {},
+  ): Promise<ArrowFile> {
+    const owned = isRandomAccessSource(input);
+    const source = owned ? input : bytesSource(input);
+    const closeSource = owned ? (options.closeSource ?? true) : true;
+    const readOptions = options.signal ? { signal: options.signal } : {};
+    try {
+      const size = await source.size(readOptions);
+      if (size < MAGIC.length * 2 + 4) throw fileError('not an Arrow IPC file (too short)');
+      const probe = Math.min(size, FOOTER_PROBE);
+      const [head, tail] = await readRanges(
+        source,
+        [
+          { offset: 0, length: MAGIC.length },
+          { offset: size - probe, length: probe },
+        ],
+        { ...readOptions, maxGap: 0 },
+      );
+      const trailer = tail!.subarray(probe - TRAILER);
+      for (let i = 0; i < MAGIC.length; i++)
+        if (head![i] !== MAGIC[i] || trailer[4 + i] !== MAGIC[i])
+          throw fileError('not an Arrow IPC file (missing ARROW1 magic)');
+      const length = new DataView(trailer.buffer, trailer.byteOffset, 4).getInt32(0, true);
+      if (length <= 0 || length > size - TRAILER - 8)
+        throw fileError('corrupt Arrow IPC footer length');
+      const footerBytes =
+        length + TRAILER <= probe
+          ? tail!.subarray(probe - TRAILER - length, probe - TRAILER)
+          : await source.read(size - TRAILER - length, length, readOptions);
+      const footer = decodeFooter(footerBytes);
+      return new ArrowFile(
+        source,
+        closeSource,
+        footer.schema,
+        size - TRAILER - length,
+        footer.dictionaries,
+        footer.recordBatches,
+      );
+    } catch (error) {
+      if (closeSource) await source.close();
+      throw error;
+    }
+  }
+
+  /** Schema recorded in the footer. */
+  get schema(): Schema {
+    return this.#schema;
+  }
+
+  /** Number of record batches in the file. */
+  get numBatches(): number {
+    return this.#batchBlocks.length;
+  }
+
+  /**
+   * Fetch and decode record batch `index`.
+   *
+   * Throws `ArrowError` when `index` is out of range.
+   */
+  async readBatch(index: number, options: RandomAccessReadOptions = {}): Promise<RecordBatch> {
+    const block = this.#batchBlocks[index];
+    if (block === undefined || !Number.isSafeInteger(index))
+      throw new ArrowError(`batch index ${index} out of range 0..${this.#batchBlocks.length - 1}`);
+    const dictionaries = await this.#loadDictionaries(options);
+    const [bytes] = await readRanges(this.#source, [blockRange(block, this.#dataEnd)], options);
+    const { info, body } = parseBlock(bytes!, block);
+    if (info.headerType !== MessageHeader.RecordBatch || !info.recordBatch)
+      throw fileError(`footer block ${index} does not point at a record batch`);
+    return rebuildBatch(this.#schema, info.recordBatch, body, dictionaries);
+  }
+
+  /** Decode every record batch in order, fetching each when requested. */
+  async *batches(options: RandomAccessReadOptions = {}): AsyncGenerator<RecordBatch> {
+    for (let i = 0; i < this.#batchBlocks.length; i++) yield await this.readBatch(i, options);
+  }
+
+  /** Decode the whole file into a `Table`. */
+  async read(options: RandomAccessReadOptions = {}): Promise<Table> {
+    const batches: RecordBatch[] = [];
+    for await (const batch of this.batches(options)) batches.push(batch);
+    return new Table(this.#schema, batches);
+  }
+
+  #loadDictionaries(options: RandomAccessReadOptions): Promise<Map<number, Vector>> {
+    return this.#dictionaries.join(options.signal, (signal) => this.#readDictionaries(signal));
+  }
+
+  async #readDictionaries(signal: AbortSignal): Promise<Map<number, Vector>> {
+    const dictionaries = new Map<number, Vector>();
+    if (this.#dictionaryBlocks.length === 0) return dictionaries;
+    const dictFields = new Map<number, Field>();
+    collectDictionaryFields(this.#schema.fields, dictFields);
+    const parts = await readRanges(
+      this.#source,
+      this.#dictionaryBlocks.map((block) => blockRange(block, this.#dataEnd)),
+      { signal },
+    );
+    this.#dictionaryBlocks.forEach((block, i) => {
+      const { info, body } = parseBlock(parts[i]!, block);
+      if (info.headerType !== MessageHeader.DictionaryBatch || !info.dictionaryBatch)
+        throw fileError(`footer dictionary block ${i} does not point at a dictionary batch`);
+      loadDictionary(info.dictionaryBatch, body, dictFields, dictionaries);
+    });
+    return dictionaries;
+  }
+
+  /** Close the underlying source if this file owns it. Idempotent. */
+  async close(): Promise<void> {
+    if (this.#closeSource) await this.#source.close();
+  }
+
+  /** Same as `close()`. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+}
+
+// Validate a footer block before fetching it, so a corrupt length can never
+// request bytes outside the file's data region.
+function blockRange(block: Block, dataEnd: number): { offset: number; length: number } {
+  const length = block.metaDataLength + block.bodyLength;
+  if (
+    !Number.isSafeInteger(block.offset) ||
+    block.offset < 0 ||
+    !Number.isSafeInteger(length) ||
+    block.metaDataLength < 8 ||
+    block.bodyLength < 0 ||
+    block.offset + length > dataEnd
+  )
+    throw fileError('corrupt Arrow IPC footer block');
+  return { offset: block.offset, length };
+}
+
+// One encapsulated message: [0xFFFFFFFF][int32 metaLen][metadata][padding][body].
+function parseBlock(bytes: Uint8Array, block: Block): ParsedMessage {
+  if (bytes.byteLength !== block.metaDataLength + block.bodyLength)
+    throw fileError('Arrow IPC block extends past the end of the file');
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, true) !== 0xffffffff)
+    parseError(bytes, 0, 'expected 0xFFFFFFFF continuation marker');
+  const metaLen = dv.getInt32(4, true);
+  if (metaLen < 0 || 8 + metaLen > block.metaDataLength)
+    parseError(bytes, 4, 'message metadata overruns its footer block');
+  const info = decodeMessage(bytes.subarray(8, 8 + metaLen));
+  if (info.bodyLength > block.bodyLength)
+    throw fileError(
+      `Arrow IPC message body overruns its footer block (${info.bodyLength} > ${block.bodyLength} bytes)`,
+    );
+  return {
+    info,
+    body: bytes.subarray(block.metaDataLength, block.metaDataLength + info.bodyLength),
+  };
 }

@@ -164,7 +164,10 @@ export interface LoadOptions {
   expectedBody?: string | Uint8Array;
   /** Optional failure thresholds that abort the measured phase early. */
   bailout?: LoadBailoutOptions;
-  /** Request deadline policy. Total timeout defaults to 30 seconds. */
+  /**
+   * Request deadline policy. `timeoutMs` (the total deadline) defaults to 30
+   * seconds. Deprecated unsuffixed keys are accepted as in `HttpClient`.
+   */
   timeouts?: HttpClientTimeouts;
   /** Maximum requests queued inside `HttpClient`. Defaults to the worker count. */
   maxPendingRequests?: number;
@@ -312,7 +315,7 @@ export interface LoadResultConfig {
   readonly redirect: NonNullable<HttpRequestInit['redirect']>;
   /** Non-secret TLS identity and verification summary. */
   readonly tls: LoadResultTlsConfig;
-  /** Per-request deadline policy after defaults were applied. */
+  /** Per-request deadline policy after defaults were applied, in canonical `...TimeoutMs` keys. */
   readonly timeouts: Readonly<HttpClientTimeouts>;
 }
 

@@ -237,6 +237,7 @@ function promptMessage(blocks: AcpContentBlock[]): ModelMessage {
 function modelPartToAcp(part: ContentPart): AcpContentBlock {
   switch (part.type) {
     case 'text':
+    case 'reasoning':
       return { type: 'text', text: part.text };
     case 'image':
       return { type: 'image', data: part.data, mimeType: part.mediaType };
@@ -259,7 +260,7 @@ function modelPartToAcp(part: ContentPart): AcpContentBlock {
 function modelContentToAcp(content: string | ContentPart[]): AcpContentBlock[] {
   return typeof content === 'string'
     ? [{ type: 'text', text: content }]
-    : content.map(modelPartToAcp);
+    : content.filter((part) => part.type !== 'reasoning').map(modelPartToAcp);
 }
 function acpStopReason(
   reason: StopReason,

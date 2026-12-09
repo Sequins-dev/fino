@@ -38,6 +38,8 @@ export interface GenAiUsage {
   inputTokens: number;
   /** Completion tokens. */
   outputTokens: number;
+  /** Completion tokens spent on reasoning (a subset of `outputTokens`), when reported. */
+  reasoningTokens?: number;
   /** Provider cache reads, when reported. */
   cacheReadInputTokens?: number;
   /** Provider cache writes, when reported. */

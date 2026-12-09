@@ -1,8 +1,8 @@
 /**
  * fino:ai/gateway — per-key model policy and credential-safe realm facades.
  *
- * `GatewayPolicy` uses a generic atomic store counter to smooth requests
- * over a fixed window. `gatewayModel()` applies it immediately before provider
+ * `GatewayPolicy` applies a keyed `fino:ratelimit` limiter (a fixed window by
+ * default) backed by any atomic, expiring store. `gatewayModel()` applies it immediately before provider
  * work. `modelFacade()` keeps the real model and its credentials in the parent
  * realm while exposing only generation methods to a child.
  *
@@ -22,12 +22,9 @@ import type { AtomicExpiringStore } from 'fino:store';
 import type { GenerateRequest, Model, ModelStream } from 'fino:ai/model';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { Facade } from 'fino:realm';
-interface Counter {
-  count: number;
-  resetAt: number;
-}
+import { RateLimiter, RateLimitError, type RateLimitAlgorithm } from 'fino:ratelimit';
 /**
- * Fixed-window gateway policy options.
+ * Gateway policy options.
  */
 export interface GatewayPolicyOptions {
   /** Generic store used for atomic, expiring counters. */
@@ -36,38 +33,47 @@ export interface GatewayPolicyOptions {
   requests: number;
   /** Window duration in milliseconds. */
   windowMs: number;
+  /**
+   * `fino:ratelimit` algorithm. Defaults to `'fixed-window'`, a hard quota per
+   * window starting at a key's first request.
+   */
+  algorithm?: RateLimitAlgorithm;
   /** Deterministic clock hook. Defaults to `Date.now`. */
   clock?: () => number;
 }
 /**
  * Error returned when a gateway key has exhausted its current window.
+ *
+ * It is a `RateLimitError` from `fino:ratelimit`, so `fino:retry` honors its
+ * `retryAfterMs`.
  */
-export class GatewayRateLimitError extends Error {
-  /** Rejected tenant/API key. */
-  readonly key: string;
-  /** Milliseconds until the counter window resets. */
-  readonly retryAfterMs: number;
-  /** Absolute reset timestamp. */
-  readonly retryAt: number;
-  /** Configured request limit. */
-  readonly limit: number;
+export class GatewayRateLimitError extends RateLimitError {
   /** Create structured retry metadata for a rejected key. */
   constructor(key: string, retryAt: number, now: number, limit: number) {
-    super(`AI gateway rate limit exceeded for ${key}`);
+    super(
+      {
+        allowed: false,
+        key,
+        limit,
+        remaining: 0,
+        retryAfterMs: Math.max(0, retryAt - now),
+        resetAt: retryAt,
+        now,
+      },
+      now,
+      `AI gateway rate limit exceeded for ${key}`,
+    );
     this.name = 'GatewayRateLimitError';
-    this.key = key;
-    this.retryAt = retryAt;
-    this.retryAfterMs = Math.max(0, retryAt - now);
-    this.limit = limit;
   }
 }
 /**
- * Atomic per-key request counter backed directly by `fino:store`.
+ * Per-key request policy for model calls, built on `fino:ratelimit`.
+ *
+ * Counters live in the given store under the `fino:ai:gateway` namespace, so
+ * gateways sharing a store share quotas.
  */
 export class GatewayPolicy {
-  #store: AtomicExpiringStore;
-  #requests: number;
-  #windowMs: number;
+  #limiter: RateLimiter;
   #clock: () => number;
   /**
    * Create a policy. Counters are isolated by the exact key passed to
@@ -80,51 +86,37 @@ export class GatewayPolicy {
     if (!Number.isFinite(options.windowMs) || options.windowMs <= 0) {
       throw new RangeError('windowMs must be positive');
     }
-    this.#store = options.store.namespace('fino:ai:gateway');
-    this.#requests = options.requests;
-    this.#windowMs = options.windowMs;
     this.#clock = options.clock ?? Date.now;
+    this.#limiter = new RateLimiter({
+      store: options.store,
+      namespace: 'fino:ai:gateway',
+      limit: options.requests,
+      windowMs: options.windowMs,
+      algorithm: options.algorithm ?? 'fixed-window',
+      clock: this.#clock,
+    });
   }
   /**
    * Consume one request from `key`, retrying optimistic-store conflicts.
    *
-   * Throws `GatewayRateLimitError` before provider invocation when the current
-   * window is full.
+   * Throws `GatewayRateLimitError` before provider invocation when the key is
+   * over its limit.
    */
   async acquire(key: string): Promise<{
     remaining: number;
     resetAt: number;
   }> {
     if (!key) throw new TypeError('gateway key must not be empty');
-    for (let attempt = 0; attempt < 32; attempt++) {
-      const now = this.#clock();
-      const entry = await this.#store.atomic.getEntry<Counter>(key);
-      const expired = entry === null || entry.value.resetAt <= now;
-      const current: Counter = expired
-        ? {
-            count: 0,
-            resetAt: now + this.#windowMs,
-          }
-        : entry.value;
-      if (current.count >= this.#requests) {
-        throw new GatewayRateLimitError(key, current.resetAt, now, this.#requests);
-      }
-      const next = {
-        count: current.count + 1,
-        resetAt: current.resetAt,
-      };
-      const saved = await this.#store.atomic.commit({
-        checks: [{ key, ifVersion: expired ? null : entry!.version }],
-        writes: [{ key, value: next, ttlMs: Math.max(1, current.resetAt - now) }],
-      });
-      if (saved !== null) {
-        return {
-          remaining: this.#requests - next.count,
-          resetAt: next.resetAt,
-        };
-      }
+    const decision = await this.#limiter.take(key);
+    if (!decision.allowed) {
+      throw new GatewayRateLimitError(
+        key,
+        decision.now + decision.retryAfterMs,
+        decision.now,
+        decision.limit,
+      );
     }
-    throw new Error(`AI gateway counter contention for ${key}`);
+    return { remaining: decision.remaining, resetAt: decision.resetAt };
   }
 }
 /**

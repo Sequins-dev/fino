@@ -5,10 +5,15 @@
  * requests from a local cache before calling the underlying provider. Two
  * tiers are checked in order:
  *
- * - **Exact** — always on. The key is a stable serialization of the model
- *   identity (`id`, `name`, `provider`) plus the request with object keys
- *   sorted and `signal` excluded, so property order and abort signals do not
- *   affect matching.
+ * - **Exact** — always on. The key is the canonical JSON of the model
+ *   identity (`id`, `name`, `provider`) plus the request: object keys are
+ *   sorted, live handles (`AbortSignal`s, functions) are ignored, values with
+ *   `toJSON()` are keyed by its result, and bytes are keyed by content. So
+ *   property order and abort signals do not affect matching, while a field
+ *   that merely happens to be named `signal` (inside tool arguments, say)
+ *   still does. A request holding a value with no stable identity — a `Map`,
+ *   a class instance, a non-finite number, a cycle — bypasses the cache
+ *   rather than risk colliding with another request.
  * - **Semantic** — opt-in via `semantic`. The user-facing request text
  *   (system prompt plus role-prefixed message text) is embedded, and a prior
  *   result is reused when its similarity score meets the configured
@@ -48,6 +53,7 @@ import type { Cache } from 'fino:cache';
 import { Database, vec } from 'fino:database/sqlite';
 import type { FileSystem } from 'internal:file/provider';
 import { ModelStreamImpl } from 'internal:ai/shared';
+import { canonicalKey } from 'internal:value/canonical';
 import { cosineSimilarity } from 'fino:ml/metrics';
 import type {
   EmbeddingModel,
@@ -168,17 +174,6 @@ type SemanticDbState = {
 const semanticIndexKey = '__fino_ai_semantic_index__';
 const semanticDbs = new WeakMap<SemanticCacheOptions, Promise<SemanticDbState>>();
 
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj)
-    .sort()
-    .filter((key) => key !== 'signal')
-    .map((key) => `${JSON.stringify(key)}:${stableStringify(obj[key])}`)
-    .join(',')}}`;
-}
-
 function modelIdentity(model: Model): Record<string, unknown> {
   return {
     id: model.id,
@@ -187,18 +182,43 @@ function modelIdentity(model: Model): Record<string, unknown> {
   };
 }
 
-function cacheKey(model: Model, req: GenerateRequest): string {
-  return `model:${stableStringify({ model: modelIdentity(model), req })}`;
+/**
+ * Exact-tier key for `req` against `model`, or `null` when the request holds a
+ * value with no stable identity (a `Map`, a class instance, a cycle), in which
+ * case the request bypasses the cache rather than risk a collision.
+ */
+function cacheKey(model: Model, req: GenerateRequest): string | null {
+  try {
+    return `model:${canonicalKey({ model: modelIdentity(model), req })}`;
+  } catch (error) {
+    if (error instanceof TypeError) return null;
+    throw error;
+  }
 }
 
+/** Text for an arbitrary structured part; falls back to JSON for non-plain data. */
+function partText(value: unknown): string {
+  try {
+    return canonicalKey(value);
+  } catch {
+    return JSON.stringify(value) ?? '';
+  }
+}
+
+/**
+ * The text a semantic lookup compares. Reasoning is left out: it is the
+ * model's private working, often signed or redacted, and says nothing about
+ * what was asked.
+ */
 function contentText(content: GenerateRequest['messages'][number]['content']): string {
   if (typeof content === 'string') return content;
   return content
+    .filter((part) => part.type !== 'reasoning')
     .map((part) => {
       if (part.type === 'text') return part.text;
       if (part.type === 'tool_result')
-        return typeof part.content === 'string' ? part.content : stableStringify(part.content);
-      return stableStringify(part);
+        return typeof part.content === 'string' ? part.content : partText(part.content);
+      return partText(part);
     })
     .join('\n');
 }
@@ -261,11 +281,31 @@ function cachedEvents(
 ): StreamEvent[] {
   const result = cachedResult(record, tier, score);
   const out: StreamEvent[] = [];
-  if (result.text) out.push({ type: 'text_delta', index: 0, text: result.text });
-  for (const [index, call] of result.toolCalls.entries()) {
-    out.push({ type: 'tool_call_start', index, id: call.id, name: call.name });
-    out.push({ type: 'tool_call_delta', index, json: stableStringify(call.args) });
-    out.push({ type: 'tool_call_end', index });
+  // Replay parts at distinct indexes in their original order so the
+  // reassembled result keeps reasoning, text, and tool calls interleaved.
+  const parts = result.content ?? [
+    ...(result.reasoning ?? []),
+    ...(result.text ? [{ type: 'text' as const, text: result.text }] : []),
+    ...result.toolCalls.map((call) => ({ type: 'tool_use' as const, ...call })),
+  ];
+  for (const [index, part] of parts.entries()) {
+    if (part.type === 'text') {
+      out.push({ type: 'text_delta', index, text: part.text });
+    } else if (part.type === 'tool_use') {
+      out.push({ type: 'tool_call_start', index, id: part.id, name: part.name });
+      out.push({ type: 'tool_call_delta', index, json: JSON.stringify(part.args) });
+      out.push({ type: 'tool_call_end', index });
+    } else {
+      if (part.text) out.push({ type: 'reasoning_delta', index, text: part.text });
+      if (part.signature != null || part.redactedData != null) {
+        out.push({
+          type: 'reasoning_end',
+          index,
+          ...(part.signature != null ? { signature: part.signature } : {}),
+          ...(part.redactedData != null ? { redactedData: part.redactedData } : {}),
+        });
+      }
+    }
   }
   out.push({ type: 'usage', usage: result.usage });
   out.push({ type: 'stop', reason: result.stopReason });
@@ -487,7 +527,9 @@ export function cachedModel(base: Model, opts: CachedModelOptions): Model {
     req: GenerateRequest,
   ): Promise<{ result: GenerateResult; tier: CacheTier; score?: number } | null> {
     if (opts.bypass?.(req)) return null;
-    const exact = await opts.cache.get<CachedRecord>(cacheKey(base, req));
+    const key = cacheKey(base, req);
+    if (key === null) return null;
+    const exact = await opts.cache.get<CachedRecord>(key);
     if (exact) return { result: cachedResult(exact, 'exact'), tier: 'exact' };
     const semantic = await semanticLookup(opts.semantic, req);
     if (semantic)
@@ -506,6 +548,7 @@ export function cachedModel(base: Model, opts: CachedModelOptions): Model {
   ): Promise<void> {
     if (opts.bypass?.(req)) return;
     const key = cacheKey(base, req);
+    if (key === null) return;
     const record: CachedRecord = {
       result,
       events,
@@ -534,8 +577,9 @@ export function cachedModel(base: Model, opts: CachedModelOptions): Model {
     },
     stream(req: GenerateRequest): ModelStream {
       async function* gen() {
-        if (!opts.bypass?.(req)) {
-          const exact = await opts.cache.get<CachedRecord>(cacheKey(base, req));
+        const key = opts.bypass?.(req) ? null : cacheKey(base, req);
+        if (key !== null) {
+          const exact = await opts.cache.get<CachedRecord>(key);
           if (exact) {
             yield* cachedEvents(exact, 'exact');
             return;

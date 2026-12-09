@@ -3,7 +3,19 @@
  */
 import { describe, it, before, after } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
-import { createArchive, extractArchive, listArchive, openArchive } from 'fino:archive';
+import {
+  Archive,
+  createArchive,
+  extractArchive,
+  listArchive,
+  openArchive,
+  readArchiveStream,
+  writeArchiveStream,
+  type ArchiveFormat,
+  type ArchiveStreamEntryInput,
+} from 'fino:archive';
+import { MemoryFileSystem } from 'fino:file/memory';
+import { compress } from 'fino:compress';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decodeUtf8 = (b: Uint8Array): string => new TextDecoder().decode(b);
 const TEST_DIR = '/tmp/fino-archive-test-' + Math.floor(Math.random() * 1e6);
@@ -440,9 +452,11 @@ describe('fino:archive', () => {
   it('rejects traversal entries during extract', async (t) => {
     const archivePath = TEST_DIR + '/unsafe.zip';
     const outputDir = TEST_DIR + '/unsafe-out';
-    const archive = await createArchive(archivePath);
-    await archive.write('../escape.txt', 'nope');
-    await archive.close();
+    // Writers refuse '..', so build the hostile archive byte by byte.
+    await fs.writeFile(
+      archivePath,
+      makeStoredZip([{ name: '../escape.txt', data: encodeUtf8('nope') }]),
+    );
     await t.rejects(
       () => extractArchive(archivePath, outputDir),
       /unsafe archive path|traversal|absolute/i,
@@ -486,8 +500,8 @@ describe('fino:archive', () => {
     await fs.writeFile(TEST_DIR + '/data-descriptor.zip', dataDescriptor);
     await t.rejects(
       () => listArchive(TEST_DIR + '/data-descriptor.zip'),
-      /data descriptor/i,
-      'data descriptor entries are rejected',
+      /local header mismatch/i,
+      'a data-descriptor flag only in the central directory is inconsistent',
     );
     const zip64Marker = original.slice();
     new DataView(zip64Marker.buffer).setUint32(central + 24, 4294967295, true);
@@ -630,7 +644,7 @@ describe('fino:archive', () => {
       'extract rejects CRC mismatch',
     );
   });
-  it('rejects bad tar checksums, truncation, and unsupported long-name/PAX entries', async (t) => {
+  it('rejects bad tar checksums, truncation, and sparse entries', async (t) => {
     const payload = encodeUtf8('hello');
     const padded = new Uint8Array(512);
     padded.set(payload);
@@ -659,19 +673,14 @@ describe('fino:archive', () => {
       /truncated/i,
       'truncated tar payload is rejected',
     );
-    for (const [name, flag] of [
-      ['long-name', 76],
-      ['pax', 120],
-    ] as Array<[string, number]>) {
-      const unsupported = new Uint8Array(512 + 1024);
-      unsupported.set(makeTarHeader(name, 0, flag), 0);
-      await fs.writeFile(`${TEST_DIR}/${name}.tar`, unsupported);
-      await t.rejects(
-        () => listArchive(`${TEST_DIR}/${name}.tar`),
-        /Unsupported tar archive/i,
-        `${name} tar entry is rejected`,
-      );
-    }
+    const sparse = new Uint8Array(512 + 1024);
+    sparse.set(makeTarHeader('sparse.bin', 0, 83), 0);
+    await fs.writeFile(`${TEST_DIR}/sparse.tar`, sparse);
+    await t.rejects(
+      () => listArchive(`${TEST_DIR}/sparse.tar`),
+      /Unsupported tar archive: sparse entry 'sparse.bin'/,
+      'GNU sparse entries are rejected',
+    );
   });
   it('rejects tar numeric fields containing non-octal characters', async (t) => {
     const payload = encodeUtf8('x');
@@ -777,5 +786,594 @@ describe('fino:archive', () => {
       'tar compat\n',
       'tar fixture extracts file under directory',
     );
+  });
+});
+
+async function collect(chunks: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of chunks) {
+    parts.push(chunk.slice());
+    total += chunk.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+function* split(bytes: Uint8Array, size: number): Generator<Uint8Array> {
+  for (let i = 0; i < bytes.byteLength; i += size) yield bytes.subarray(i, i + size);
+}
+
+const FORMATS: ArchiveFormat[] = ['zip', 'tar', 'tar.gz'];
+const MTIME = new Date('2024-05-06T07:08:10Z');
+
+function sampleEntries(): ArchiveStreamEntryInput[] {
+  const big = new Uint8Array(70_000);
+  for (let i = 0; i < big.byteLength; i++) big[i] = (i * 31) & 255;
+  return [
+    { name: 'docs', kind: 'directory', mtime: MTIME },
+    { name: 'docs/readme.md', data: '# hello\n', mtime: MTIME, mode: 0o600 },
+    { name: 'data/big.bin', data: split(big, 4096), size: big.byteLength, mtime: MTIME },
+    { name: 'empty.txt', data: new Uint8Array(0), mtime: MTIME },
+  ];
+}
+
+describe('fino:archive injectable filesystem', () => {
+  it('creates, opens, and extracts archives entirely inside a MemoryFileSystem', async (t) => {
+    const memory = new MemoryFileSystem();
+    const disk = new DiskFileSystem();
+    const path = `/fino-archive-memory-${Math.floor(Math.random() * 1e9)}.tar.gz`;
+    const archive = await Archive.create(path, { fs: memory });
+    await archive.write('a/b.txt', 'memory only');
+    await archive.close();
+    t.ok((await memory.lstat(path)).isFile(), 'archive written to the injected fs');
+    t.equal(await exists(disk, path), false, 'nothing written to the host disk');
+
+    const opened = await Archive.open(path, { fs: memory, readOnly: true });
+    t.equal(decodeUtf8(await opened.read('a/b.txt')), 'memory only', 'reads back from memory');
+    const result = await opened.extract('/out');
+    await opened.close();
+    t.equal(result.entries, 1, 'one file extracted');
+    t.equal(decodeUtf8(await memory.readFile('/out/a/b.txt')), 'memory only', 'extracted file');
+    t.equal(await exists(disk, '/out/a/b.txt'), false, 'extraction stayed in memory');
+  });
+
+  it('extracts a disk archive into a different filesystem via extract({ fs })', async (t) => {
+    const disk = new DiskFileSystem();
+    await disk.mkdir(TEST_DIR).catch(() => {});
+    const path = `${TEST_DIR}-cross.zip`;
+    const archive = await createArchive(path);
+    await archive.write('x/y.txt', 'cross');
+    await archive.close();
+    try {
+      const memory = new MemoryFileSystem();
+      const opened = await openArchive(path, { readOnly: true });
+      await opened.extract('/dest', { fs: memory });
+      await opened.close();
+      t.equal(decodeUtf8(await memory.readFile('/dest/x/y.txt')), 'cross', 'written to memory');
+    } finally {
+      await disk.unlink(path);
+    }
+  });
+
+  it('refuses to follow symlinks in an injected filesystem while extracting', async (t) => {
+    const memory = new MemoryFileSystem();
+    await memory.mkdir('/outside');
+    await memory.writeFile('/outside/secret.txt', encodeUtf8('untouched'));
+    const archive = await Archive.create('/links.zip', { fs: memory });
+    await archive.write('dir/file.txt', 'payload');
+    await archive.write('leaf.txt', 'replaced');
+    await archive.close();
+
+    await memory.mkdir('/dest-dir');
+    await memory.symlink('/outside', '/dest-dir/dir');
+    const first = await Archive.open('/links.zip', { fs: memory, readOnly: true });
+    await t.rejects(
+      () => first.extract('/dest-dir'),
+      /symbolic link|symlink|not a directory/i,
+      'a symlink in a directory position is rejected',
+    );
+    await first.close();
+    t.equal(await exists(memory as never, '/outside/file.txt'), false, 'nothing escaped');
+
+    await memory.mkdir('/dest-leaf');
+    await memory.symlink('/outside/secret.txt', '/dest-leaf/leaf.txt');
+    const second = await Archive.open('/links.zip', { fs: memory, readOnly: true });
+    await second.extract('/dest-leaf');
+    await second.close();
+    t.equal(
+      decodeUtf8(await memory.readFile('/outside/secret.txt')),
+      'untouched',
+      'the link target is not written through',
+    );
+    t.ok(
+      (await memory.lstat('/dest-leaf/leaf.txt')).isFile(),
+      'the leaf symlink is replaced by a regular file',
+    );
+    t.equal(decodeUtf8(await memory.readFile('/dest-leaf/leaf.txt')), 'replaced', 'leaf content');
+  });
+});
+
+describe('fino:archive tar headers', () => {
+  it('keeps full 11-digit octal mtimes instead of truncating them', async (t) => {
+    const memory = new MemoryFileSystem();
+    const archive = await Archive.create('/stamp.tar', { fs: memory });
+    await archive.write('a.txt', 'a', { mtime: MTIME });
+    await archive.close();
+    const opened = await Archive.open('/stamp.tar', { fs: memory, readOnly: true });
+    const [entry] = await opened.entries();
+    await opened.close();
+    t.equal(entry?.mtime?.getTime(), MTIME.getTime(), 'mtime survives a tar round trip');
+  });
+});
+
+describe('fino:archive streaming', () => {
+  for (const format of FORMATS) {
+    it(`round-trips ${format} through writeArchiveStream and readArchiveStream`, async (t) => {
+      const written = await collect(writeArchiveStream(sampleEntries(), { format }));
+      const seen: Array<[string, string, number, number]> = [];
+      for await (const entry of readArchiveStream(split(written, 777), { format })) {
+        const bytes = await entry.bytes();
+        seen.push([entry.name, entry.kind, entry.size, bytes.byteLength]);
+        if (entry.name === 'docs/readme.md') {
+          t.equal(decodeUtf8(bytes), '# hello\n', 'small file content');
+          t.equal(entry.mtime?.getTime(), MTIME.getTime(), 'mtime preserved');
+          t.equal(entry.mode, format === 'zip' ? null : 0o600, 'mode from tar headers only');
+        }
+        if (entry.name === 'data/big.bin') {
+          t.ok(
+            bytes.every((byte, i) => byte === ((i * 31) & 255)),
+            'large chunked file content intact',
+          );
+        }
+      }
+      t.deepEqual(
+        seen,
+        [
+          ['docs', 'directory', 0, 0],
+          ['docs/readme.md', 'file', 8, 8],
+          ['data/big.bin', 'file', 70_000, 70_000],
+          ['empty.txt', 'file', 0, 0],
+        ],
+        'entries in write order',
+      );
+    });
+
+    it(`interoperates with Archive for ${format}`, async (t) => {
+      const memory = new MemoryFileSystem();
+      const streamed = await collect(writeArchiveStream(sampleEntries(), { format }));
+      await memory.writeFile(`/streamed.${format}`, streamed);
+      const opened = await Archive.open(`/streamed.${format}`, { fs: memory, readOnly: true });
+      t.deepEqual(
+        (await opened.entries()).map((e) => e.name),
+        ['data/big.bin', 'docs', 'docs/readme.md', 'empty.txt'],
+        'Archive.open lists streamed entries',
+      );
+      t.equal(decodeUtf8(await opened.read('docs/readme.md')), '# hello\n', 'Archive reads');
+      await opened.close();
+
+      const created = await Archive.create(`/created.${format}`, { fs: memory });
+      await created.write('one.txt', 'first');
+      await created.write('two/three.txt', 'second');
+      await created.close();
+      const names: string[] = [];
+      for await (const entry of readArchiveStream(await memory.readFile(`/created.${format}`), {
+        format,
+      })) {
+        names.push(`${entry.name}=${entry.kind === 'file' ? await entry.text() : '/'}`);
+      }
+      t.deepEqual(names, ['one.txt=first', 'two/three.txt=second'], 'stream reads Archive bytes');
+    });
+
+    it(`skips unread and partially read ${format} bodies`, async (t) => {
+      const written = await collect(writeArchiveStream(sampleEntries(), { format }));
+      const names: string[] = [];
+      let readme = '';
+      for await (const entry of readArchiveStream(split(written, 1000), { format })) {
+        names.push(entry.name);
+        if (entry.name === 'data/big.bin') {
+          for await (const chunk of entry.body()) {
+            t.ok(chunk.byteLength > 0, 'got a first chunk');
+            break;
+          }
+        }
+        if (entry.name === 'docs/readme.md') readme = await entry.text();
+      }
+      t.deepEqual(names, ['docs', 'docs/readme.md', 'data/big.bin', 'empty.txt'], 'all entries');
+      t.equal(readme, '# hello\n', 'later entry still parsed after a skipped body');
+    });
+  }
+
+  it('reads entries lazily and closes the source when iteration stops early', async (t) => {
+    const written = await collect(writeArchiveStream(sampleEntries(), { format: 'tar' }));
+    let pulled = 0;
+    let closed = false;
+    async function* source(): AsyncGenerator<Uint8Array> {
+      try {
+        for (const chunk of split(written, 512)) {
+          pulled++;
+          yield chunk;
+        }
+      } finally {
+        closed = true;
+      }
+    }
+    const total = Math.ceil(written.byteLength / 512);
+    for await (const entry of readArchiveStream(source(), { format: 'tar' })) {
+      t.equal(entry.name, 'docs', 'first entry');
+      t.ok(pulled < total, `pulled ${pulled} of ${total} chunks before the first entry`);
+      break;
+    }
+    t.ok(closed, 'source iterator returned on early exit');
+  });
+
+  it('makes entry bodies single-use and invalid after the reader advances', async (t) => {
+    const written = await collect(
+      writeArchiveStream(
+        [
+          { name: 'a.txt', data: 'a' },
+          { name: 'b.txt', data: 'b' },
+        ],
+        { format: 'zip' },
+      ),
+    );
+    const entries = readArchiveStream(written, { format: 'zip' });
+    const first = (await entries.next()).value!;
+    t.equal(await first.text(), 'a', 'first body');
+    await t.rejects(() => first.text(), /already read/, 'a body reads once');
+    const second = (await entries.next()).value!;
+    await t.rejects(() => first.bytes(), /no longer readable|already read/, 'stale entry');
+    t.equal(await second.text(), 'b', 'second body');
+    t.equal((await entries.next()).done, true, 'ends at the central directory');
+  });
+
+  it('enforces maxEntrySize before reading content', async (t) => {
+    for (const format of FORMATS) {
+      const written = await collect(
+        writeArchiveStream([{ name: 'big.bin', data: new Uint8Array(4096) }], { format }),
+      );
+      await t.rejects(
+        async () => {
+          for await (const _ of readArchiveStream(written, { format, maxEntrySize: 4095 }));
+        },
+        /4096 bytes, exceeding the 4095-byte limit/,
+        `${format} entry over the limit`,
+      );
+    }
+  });
+
+  it('detects zip CRC corruption, data descriptors, and truncated tar data', async (t) => {
+    const stored = await collect(
+      writeArchiveStream([{ name: 'a.txt', data: 'abcdef' }], {
+        format: 'zip',
+        compression: 'store',
+      }),
+    );
+    const corrupt = stored.slice();
+    corrupt[35] = corrupt[35]! ^ 1;
+    await t.rejects(
+      async () => {
+        for await (const entry of readArchiveStream(corrupt, { format: 'zip' }))
+          await entry.bytes();
+      },
+      /CRC mismatch for 'a.txt'/,
+      'CRC verified once the body is consumed',
+    );
+
+    const descriptor = stored.slice();
+    descriptor[6] = descriptor[6]! | 8;
+    await t.rejects(
+      async () => {
+        for await (const _ of readArchiveStream(descriptor, { format: 'zip' }));
+      },
+      /data descriptor/,
+      'data-descriptor entries cannot be streamed',
+    );
+
+    const tar = await collect(
+      writeArchiveStream([{ name: 'a.txt', data: 'abcdef' }], { format: 'tar' }),
+    );
+    await t.rejects(
+      async () => {
+        for await (const entry of readArchiveStream(tar.subarray(0, 515), { format: 'tar' })) {
+          await entry.bytes();
+        }
+      },
+      /truncated tar data for 'a.txt'/,
+      'truncated tar content',
+    );
+  });
+
+  it('streams declared-size tar content without buffering and checks the size', async (t) => {
+    const events: string[] = [];
+    async function* body(): AsyncGenerator<Uint8Array> {
+      events.push('chunk1');
+      yield new Uint8Array(600);
+      events.push('chunk2');
+      yield new Uint8Array(400);
+    }
+    const output = writeArchiveStream([{ name: 'f.bin', data: body(), size: 1000 }], {
+      format: 'tar',
+    });
+    const header = await output.next();
+    events.push('header');
+    t.equal(header.value?.byteLength, 512, 'header first');
+    const rest = await collect({ [Symbol.asyncIterator]: () => output });
+    t.deepEqual(events, ['header', 'chunk1', 'chunk2'], 'header emitted before content is pulled');
+    t.equal(rest.byteLength, 1000 + 24 + 1024, 'content, padding, and end blocks');
+
+    await t.rejects(
+      () =>
+        collect(
+          writeArchiveStream([{ name: 'f.bin', data: [new Uint8Array(3)], size: 5 }], {
+            format: 'tar',
+          }),
+        ),
+      /declared 5 bytes/,
+      'short tar content',
+    );
+    await t.rejects(
+      () =>
+        collect(
+          writeArchiveStream([{ name: 'f.bin', data: [new Uint8Array(3)], size: 2 }], {
+            format: 'zip',
+          }),
+        ),
+      /declared 2 bytes but had 3/,
+      'zip size mismatch',
+    );
+  });
+
+  it('rejects unsupported formats and invalid entries', async (t) => {
+    await t.rejects(
+      () => collect(writeArchiveStream([], { format: 'rar' as never })),
+      /Unsupported archive format/,
+      'writer format',
+    );
+    await t.rejects(
+      async () => {
+        for await (const _ of readArchiveStream(new Uint8Array(0), { format: '7z' as never }));
+      },
+      /Unsupported archive format/,
+      'reader format',
+    );
+    await t.rejects(
+      () => collect(writeArchiveStream([{ name: './' }], { format: 'tar' })),
+      /Invalid archive entry name/,
+      'empty normalized name',
+    );
+  });
+});
+
+// One tar member: header plus padded data.
+function tarMember(name: string, data: Uint8Array, typeflag: number): Uint8Array {
+  const out = new Uint8Array(512 + Math.ceil(data.byteLength / 512) * 512);
+  out.set(makeTarHeader(name, data.byteLength, typeflag), 0);
+  out.set(data, 512);
+  return out;
+}
+function paxRecords(fields: Record<string, string>): Uint8Array {
+  let text = '';
+  for (const [key, value] of Object.entries(fields)) {
+    const body = ` ${key}=${value}\n`;
+    let length = body.length + 1;
+    while (String(length).length + body.length !== length)
+      length = String(length).length + body.length;
+    text += `${length}${body}`;
+  }
+  return encodeUtf8(text);
+}
+function tarOf(...members: Uint8Array[]): Uint8Array {
+  const total = members.reduce((sum, m) => sum + m.byteLength, 0) + 1024;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const member of members) {
+    out.set(member, offset);
+    offset += member.byteLength;
+  }
+  return out;
+}
+async function openBytes(bytes: Uint8Array, format: ArchiveFormat): Promise<Archive> {
+  const memory = new MemoryFileSystem();
+  await memory.writeFile('/a.bin', bytes);
+  return Archive.open('/a.bin', { fs: memory, format, readOnly: true });
+}
+async function streamNames(
+  bytes: Uint8Array,
+  format: ArchiveFormat,
+  options: { allowUnsafePaths?: boolean } = {},
+): Promise<Array<[string, string]>> {
+  const out: Array<[string, string]> = [];
+  for await (const entry of readArchiveStream(split(bytes, 100), { format, ...options }))
+    out.push([entry.name, entry.kind === 'file' ? await entry.text() : '']);
+  return out;
+}
+// A zip whose entry uses a data descriptor: zeroed local CRC and sizes, real
+// values in the trailing descriptor and the central directory.
+function dataDescriptorZip(name: string, data: Uint8Array, compressed: Uint8Array): Uint8Array {
+  const out: number[] = [];
+  const central: number[] = [];
+  const nameBytes = encodeUtf8(name);
+  const crc = crc32(data);
+  pushU32(out, 67324752);
+  pushU16(out, 20);
+  pushU16(out, 8);
+  pushU16(out, 8);
+  pushU16(out, 0);
+  pushU16(out, 0);
+  pushU32(out, 0);
+  pushU32(out, 0);
+  pushU32(out, 0);
+  pushU16(out, nameBytes.byteLength);
+  pushU16(out, 0);
+  pushBytes(out, nameBytes);
+  pushBytes(out, compressed);
+  pushU32(out, 134695760);
+  pushU32(out, crc);
+  pushU32(out, compressed.byteLength);
+  pushU32(out, data.byteLength);
+  pushU32(central, 33639248);
+  pushU16(central, 798);
+  pushU16(central, 20);
+  pushU16(central, 8);
+  pushU16(central, 8);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU32(central, crc);
+  pushU32(central, compressed.byteLength);
+  pushU32(central, data.byteLength);
+  pushU16(central, nameBytes.byteLength);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU16(central, 0);
+  pushU32(central, (32768 | 420) << 16);
+  pushU32(central, 0);
+  pushBytes(central, nameBytes);
+  const centralOffset = out.length;
+  pushBytes(out, Uint8Array.from(central));
+  pushU32(out, 101010256);
+  pushU16(out, 0);
+  pushU16(out, 0);
+  pushU16(out, 1);
+  pushU16(out, 1);
+  pushU32(out, central.length);
+  pushU32(out, centralOffset);
+  pushU16(out, 0);
+  return Uint8Array.from(out);
+}
+
+describe('fino:archive format coverage', () => {
+  it('Archive.open reads zip entries that use data descriptors', async (t) => {
+    const data = encodeUtf8('described '.repeat(50));
+    const zip = dataDescriptorZip('d.txt', data, compress(data, { format: 'deflate-raw' }));
+    const archive = await openBytes(zip, 'zip');
+    t.equal(decodeUtf8(await archive.read('d.txt')), decodeUtf8(data));
+    await archive.close();
+  });
+
+  it('rejects encrypted zip entries explicitly', async (t) => {
+    const zip = makeStoredZip([{ name: 'secret.txt', data: encodeUtf8('x') }]);
+    const view = new DataView(zip.buffer);
+    view.setUint16(6, 1, true);
+    view.setUint16(findSignature(zip, 33639248) + 8, 1, true);
+    await t.rejects(() => openBytes(zip, 'zip'), /encrypted entry 'secret.txt'/);
+    await t.rejects(() => streamNames(zip, 'zip'), /encrypted entry 'secret.txt'/);
+  });
+
+  it('readArchiveStream rejects unsafe entry paths unless allowed', async (t) => {
+    for (const name of ['../evil.txt', 'a/../../evil.txt', '/etc/passwd']) {
+      const tar = tarOf(tarMember(name, encodeUtf8('x'), 48));
+      await t.rejects(() => streamNames(tar, 'tar'), /Unsafe archive entry path/, `tar ${name}`);
+      const zip = makeStoredZip([{ name, data: encodeUtf8('x') }]);
+      await t.rejects(() => streamNames(zip, 'zip'), /Unsafe archive entry path/, `zip ${name}`);
+    }
+    const tar = tarOf(tarMember('../evil.txt', encodeUtf8('x'), 48));
+    t.deepEqual(await streamNames(tar, 'tar', { allowUnsafePaths: true }), [['../evil.txt', 'x']]);
+  });
+
+  it('writers reject parent-directory components', async (t) => {
+    for (const format of FORMATS)
+      await t.rejects(
+        () => collect(writeArchiveStream([{ name: 'a/../../x', data: 'x' }], { format })),
+        /'\.\.'/,
+        format,
+      );
+    const archive = await Archive.create('/w.zip', { fs: new MemoryFileSystem() });
+    await t.rejects(() => archive.write('../x', 'x'), /'\.\.'/);
+  });
+
+  it('marks UTF-8 names and a Unix creator in written zips', async (t) => {
+    const zip = await collect(
+      writeArchiveStream(
+        [
+          { name: 'café.txt', data: 'é' },
+          { name: 'plain.txt', data: 'a' },
+        ],
+        { format: 'zip' },
+      ),
+    );
+    const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    t.equal(view.getUint16(6, true) & 0x800, 0x800, 'local header UTF-8 flag');
+    const central = findSignature(zip, 33639248);
+    t.equal(view.getUint16(central + 4, true) >> 8, 3, 'version made by: Unix');
+    t.equal(view.getUint16(central + 8, true) & 0x800, 0x800, 'central UTF-8 flag');
+    const second = findSignature(zip.subarray(central + 4), 33639248) + central + 4;
+    t.equal(view.getUint16(second + 8, true) & 0x800, 0, 'ASCII names leave the flag clear');
+    const archive = await openBytes(zip, 'zip');
+    t.equal(decodeUtf8(await archive.read('café.txt')), 'é');
+    await archive.close();
+  });
+
+  it('reads GNU long names and PAX paths, sizes, and times in both readers', async (t) => {
+    const long = `${'deep/'.repeat(30)}file.txt`;
+    const gnu = tarOf(
+      tarMember('././@LongLink', encodeUtf8(`${long}\0`), 76),
+      tarMember(long.slice(0, 99), encodeUtf8('gnu'), 48),
+    );
+    const pax = tarOf(
+      tarMember('PaxHeaders/x', paxRecords({ path: `pax/${long}`, mtime: '1700000000.5' }), 120),
+      tarMember('truncated-name', encodeUtf8('pax'), 48),
+      tarMember('after.txt', encodeUtf8('plain'), 48),
+    );
+    const global = tarOf(
+      tarMember('GlobalHead', paxRecords({ comment: 'ignored' }), 103),
+      tarMember('g.txt', encodeUtf8('g'), 48),
+    );
+    t.deepEqual(await streamNames(gnu, 'tar'), [[long, 'gnu']]);
+    t.deepEqual(await streamNames(pax, 'tar'), [
+      [`pax/${long}`, 'pax'],
+      ['after.txt', 'plain'],
+    ]);
+    t.deepEqual(await streamNames(global, 'tar'), [['g.txt', 'g']]);
+    const archive = await openBytes(pax, 'tar');
+    const entries = await archive.entries();
+    t.deepEqual(entries.map((entry) => entry.name).sort(), ['after.txt', `pax/${long}`]);
+    const paxEntry = entries.find((entry) => entry.name.startsWith('pax/'));
+    t.equal(paxEntry?.mtime?.getTime(), 1_700_000_000_500);
+    t.equal(decodeUtf8(await archive.read(`pax/${long}`)), 'pax');
+    await archive.close();
+    const gnuArchive = await openBytes(gnu, 'tar');
+    t.equal(decodeUtf8(await gnuArchive.read(long)), 'gnu');
+    await gnuArchive.close();
+  });
+
+  it('writes names longer than 100 bytes through ustar prefixes or PAX', async (t) => {
+    const prefixed = `${'dir/'.repeat(30)}name.txt`;
+    const unsplittable = `${'x'.repeat(180)}.txt`;
+    const tar = await collect(
+      writeArchiveStream(
+        [
+          { name: prefixed, data: 'p' },
+          { name: unsplittable, data: 'u' },
+        ],
+        { format: 'tar' },
+      ),
+    );
+    t.deepEqual(await streamNames(tar, 'tar'), [
+      [prefixed, 'p'],
+      [unsplittable, 'u'],
+    ]);
+    const memory = new MemoryFileSystem();
+    const archive = await Archive.create('/long.tar', { fs: memory });
+    await archive.write(unsplittable, 'u');
+    await archive.close();
+    const reopened = await Archive.open('/long.tar', { fs: memory, readOnly: true });
+    t.equal(decodeUtf8(await reopened.read(unsplittable)), 'u');
+    await reopened.close();
+  });
+
+  it('rejects PAX sparse files', async (t) => {
+    const tar = tarOf(
+      tarMember('PaxHeaders/s', paxRecords({ 'GNU.sparse.major': '1', path: 's.bin' }), 120),
+      tarMember('GNUSparseFile.0/s.bin', encodeUtf8('x'), 48),
+    );
+    await t.rejects(() => streamNames(tar, 'tar'), /sparse entry 's.bin'/);
+    await t.rejects(() => openBytes(tar, 'tar'), /sparse entry 's.bin'/);
   });
 });

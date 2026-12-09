@@ -49,6 +49,9 @@ export * from './http/client.ts';
 export * from '../globals/eventsource.ts';
 export * from './http/server.ts';
 export * from './http/websocket.ts';
+// Both client.ts (the client session class) and server.ts (a deprecated alias
+// of HttpServerConnection) export HttpSession; the barrel name is the client's.
+export { HttpSession } from './http/client.ts';
 export {
   WebTransport,
   WebTransportDatagramDuplexStream,

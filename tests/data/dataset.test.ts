@@ -1,7 +1,9 @@
 import { describe, it } from 'fino:test/test';
 import { Database } from 'fino:database/sqlite';
-import { RecordBatch, tableToIPC } from 'fino:data/arrow';
-import { writeParquet } from 'fino:data/parquet';
+import { RecordBatch, Table, tableToIPC } from 'fino:data/arrow';
+import { readParquet, writeParquet } from 'fino:data/parquet';
+import { DiskFileSystem } from 'fino:file';
+import { bytesSource, trackReads } from 'fino:bytes/random-access';
 import {
   DataLoader,
   Dataset,
@@ -506,5 +508,134 @@ describe('dataset sources', () => {
       fetch: async () => new Response('missing', { status: 404, statusText: 'Not Found' }),
     });
     await t.rejects(() => collect(remote), /404 Not Found/);
+  });
+});
+
+describe('jsonlDataset line framing', () => {
+  const encode = (text: string) => new TextEncoder().encode(text);
+
+  it('bounds an unterminated line with maxLineLength', async (t) => {
+    // A source that never sends a newline must not buffer without bound.
+    async function* endless() {
+      for (let i = 0; i < 100; i++) yield encode('{"pad":"' + 'x'.repeat(64));
+    }
+    await t.rejects(
+      () => collect(jsonlDataset(endless(), { maxLineLength: 1024 })),
+      (error: unknown) =>
+        error instanceof RangeError && /maxLineLength \(1024\)/.test(String(error)),
+    );
+    const exact = '{"a":' + '1'.repeat(10) + '}';
+    t.deepEqual(
+      await collect(jsonlDataset(exact + '\n', { maxLineLength: exact.length })),
+      [{ a: 1111111111 }],
+      'a line exactly at the limit is accepted',
+    );
+  });
+
+  it('reports the 1-based line number of a malformed record', async (t) => {
+    await t.rejects(
+      () => collect(jsonlDataset('{"ok":1}\n\n{"bad":\n')),
+      (error: unknown) =>
+        error instanceof SyntaxError &&
+        /^JSONL line 3: /.test(error.message) &&
+        error.cause instanceof SyntaxError,
+    );
+  });
+
+  it('handles CRLF, blank lines, split multi-byte characters, and a final unterminated line', async (t) => {
+    const bytes = encode('{"s":"é"}\r\n  \r\n{"s":"ü"}');
+    // Split inside the two-byte "é" so decoding must carry state across chunks.
+    const split = bytes.indexOf(0xc3) + 1;
+    const chunks = [bytes.subarray(0, split), bytes.subarray(split)];
+    t.deepEqual(await collect(jsonlDataset(chunks)), [{ s: 'é' }, { s: 'ü' }]);
+    await t.rejects(
+      () => collect(jsonlDataset('{"a":1}\n\n', { skipEmptyLines: false })),
+      /JSONL line 2/,
+      'blank lines are parsed when skipEmptyLines is false',
+    );
+  });
+
+  it('closes the byte source on early return', async (t) => {
+    let closed = false;
+    async function* source() {
+      try {
+        yield encode('{"n":1}\n{"n":2}\n');
+        yield encode('{"n":3}\n');
+      } finally {
+        closed = true;
+      }
+    }
+    for await (const row of jsonlDataset<{ n: number }>(source())) {
+      t.equal(row.n, 1);
+      break;
+    }
+    t.ok(closed, 'source generator finalized');
+  });
+});
+
+describe('dataset random-access sources', () => {
+  it('reads Parquet row groups lazily and leaves the source open', async (t) => {
+    const file = await new DiskFileSystem().open('tests/fixtures/parquet/row-groups.parquet', 'r');
+    const bytes = await file.bytes();
+    await file.close();
+    const source = trackReads(bytesSource(bytes));
+    const all = await collect<RecordBatch>(parquetDataset(source));
+    const fullReads = source.stats.reads;
+    t.ok(all.length > 1, 'one batch per row group');
+    t.deepEqual(
+      all.flatMap((batch) => batch.toArray()),
+      readParquet(bytes).toArray(),
+    );
+
+    source.stats.reads = 0;
+    source.stats.bytes = 0;
+    for await (const _ of parquetDataset(source)) break;
+    t.equal(source.stats.reads, fullReads - (all.length - 1), 'early stop skips later row groups');
+    t.equal((await source.read(0, 4)).byteLength, 4, 'dataset does not close the source');
+  });
+
+  it('passes the traversal signal to lazy file reads', async (t) => {
+    const file = await new DiskFileSystem().open('tests/fixtures/parquet/row-groups.parquet', 'r');
+    const parquet = await file.bytes();
+    await file.close();
+    const ipc = tableToIPC(Table.from([RecordBatch.from({ id: [1, 2, 3] })]), { format: 'file' });
+    for (const [name, dataset, bytes] of [
+      ['parquet', parquetDataset, parquet],
+      ['arrow', arrowDataset, ipc],
+    ] as const) {
+      const inner = bytesSource(bytes);
+      const signals: Array<AbortSignal | undefined> = [];
+      const source = {
+        size: (options?: { signal?: AbortSignal }) => inner.size(options),
+        read: (offset: number, length: number, options?: { signal?: AbortSignal }) => {
+          signals.push(options?.signal);
+          return inner.read(offset, length, options);
+        },
+        close: () => inner.close(),
+        [Symbol.asyncDispose]: () => inner.close(),
+      };
+      const controller = new AbortController();
+      for await (const _ of dataset(source).iterate({ signal: controller.signal })) break;
+      t.ok(signals.length > 1, `${name}: reads happened`);
+      t.ok(
+        signals.every((signal) => signal === controller.signal),
+        `${name}: every read carries the traversal signal`,
+      );
+    }
+  });
+
+  it('reads Arrow IPC file batches lazily from a source', async (t) => {
+    // Batches larger than the 64 KiB tail probe so the second body needs its own read.
+    const ids = (start: number) => Array.from({ length: 40_000 }, (_, i) => start + i);
+    const batches = [RecordBatch.from({ id: ids(0) }), RecordBatch.from({ id: ids(40_000) })];
+    const bytes = tableToIPC(Table.from(batches), { format: 'file' });
+    const source = trackReads(bytesSource(bytes));
+    const seen: unknown[] = [];
+    for await (const batch of arrowDataset(source)) {
+      seen.push(...batch.toArray());
+      break;
+    }
+    t.deepEqual(seen, batches[0]!.toArray());
+    t.ok(source.stats.bytes < bytes.byteLength, 'second batch body was not fetched');
   });
 });

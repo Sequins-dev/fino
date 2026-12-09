@@ -87,6 +87,9 @@ export function transcriptEntries(messages: readonly ModelMessage[]): Transcript
             isError: part.isError === true,
           });
           break;
+        case 'reasoning':
+          // Model deliberation is not part of the visible transcript.
+          break;
         default:
           entries.push({
             kind: 'media',

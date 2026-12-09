@@ -228,6 +228,47 @@ type Refinement = {
   message: string;
 };
 const optionalSymbol = Symbol('fino.validate.optional');
+// Type-only brand mirroring the runtime optional marker so `v.object()` can
+// infer which properties may be absent. No value with this key exists.
+declare const optionalBrand: unique symbol;
+/**
+ * Type-level marker carried by builders returned from `optional()`.
+ *
+ * It exists only in the type system so `v.object()` can infer which shape
+ * properties may be absent; at runtime the marker is a non-enumerable symbol on
+ * the schema object.
+ */
+export interface OptionalMarker {
+  /** Phantom brand; never present at runtime. */
+  readonly [optionalBrand]: true;
+}
+/**
+ * Value type validated by a builder, or `unknown` for raw JSON Schema.
+ *
+ * ```ts no_run
+ * import { v, type Infer } from 'fino:validate';
+ *
+ * const user = v.object({ name: v.string(), age: v.integer().optional() });
+ * type User = Infer<typeof user>; // { name: string; age?: number }
+ * ```
+ */
+export type Infer<S> = S extends SchemaBuilder<infer T> ? T : unknown;
+type OptionalKeys<S> = {
+  [K in keyof S]: S[K] extends OptionalMarker ? K : never;
+}[keyof S];
+/**
+ * Object value type inferred from a `v.object()` shape.
+ *
+ * Builders marked with `optional()` become optional properties; raw JSON
+ * Schema values infer as `unknown`.
+ */
+export type InferShape<S> = {
+  [K in Exclude<keyof S, OptionalKeys<S>>]: Infer<S[K]>;
+} & {
+  [K in OptionalKeys<S>]?: Infer<S[K]>;
+} extends infer O
+  ? { [K in keyof O]: O[K] }
+  : never;
 const refinementsSymbol = Symbol('fino.validate.refinements');
 /**
  * Error thrown by `parse()` when validation fails.
@@ -288,9 +329,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 function schemaOf(schema: unknown): JsonSchema {
-  if (schema instanceof SchemaBuilder) return schema.schema;
-  if (isRecord(schema)) return schema;
-  throw new Error('Expected JSON Schema object');
+  if (!isRecord(schema) && !(schema instanceof SchemaBuilder))
+    throw new Error('Expected JSON Schema object');
+  return normalizeSchema(schema as SchemaLike);
 }
 function cloneDefault(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
@@ -807,12 +848,12 @@ export class SchemaBuilder<T = unknown> {
    * const schema = v.object({ nickname: v.string().optional() });
    * ```
    */
-  optional(): this {
+  optional(): this & OptionalMarker {
     Object.defineProperty(this.schema, optionalSymbol, {
       value: true,
       configurable: true,
     });
-    return this;
+    return this as this & OptionalMarker;
   }
   /**
    * Accept this schema or `null`.
@@ -1086,7 +1127,9 @@ class ArrayBuilder extends SchemaBuilder<unknown[]> {
  * const schema = v.object({ name: v.string() });
  * ```
  */
-class ObjectBuilder extends SchemaBuilder<Record<string, unknown>> {
+class ObjectBuilder<
+  T extends Record<string, unknown> = Record<string, unknown>,
+> extends SchemaBuilder<T> {
   /**
    * Control validation of properties not declared in the object shape.
    *
@@ -1122,7 +1165,7 @@ function isOptional(schema: unknown): boolean {
  * const schema = v.object({ name: v.string(), age: v.integer().optional() });
  * ```
  */
-function object(shape: Record<string, unknown>): ObjectBuilder {
+function object<S extends Record<string, unknown>>(shape: S): ObjectBuilder<InferShape<S>> {
   const properties: Record<string, JsonSchema> = {};
   const required: string[] = [];
   for (const key of Object.keys(shape)) {
@@ -1134,7 +1177,7 @@ function object(shape: Record<string, unknown>): ObjectBuilder {
     properties,
   };
   if (required.length > 0) schema.required = required;
-  return new ObjectBuilder(schema);
+  return new ObjectBuilder<InferShape<S>>(schema);
 }
 /**
  * Fluent builder namespace.
@@ -1311,7 +1354,8 @@ export const v = {
    *
    * Shape values may be builders or raw JSON Schema objects. Properties are
    * required by default; call `.optional()` on a builder to omit that property
-   * from the generated `required` list.
+   * from the generated `required` list. The builder's value type is inferred
+   * from the shape (see `InferShape`), so `parse()` returns a typed object.
    *
    * ```ts no_run
    * import { v } from 'fino:validate';
@@ -1340,6 +1384,62 @@ export const v = {
     return new SchemaBuilder({ anyOf: items.map(schemaOf) });
   },
 };
+/**
+ * Schema accepted as either a `fino:validate` builder or plain JSON Schema.
+ *
+ * APIs that take a schema from callers (task input, tool parameters,
+ * structured model output) accept both forms and collapse them with
+ * `normalizeSchema()`. The type parameter carries a builder's inferred value
+ * type through to callers that validate results; a raw JSON Schema object
+ * carries no inferred type.
+ *
+ * ```ts no_run
+ * import { v, type SchemaLike } from 'fino:validate';
+ *
+ * const input: SchemaLike<{ name: string }> = v.object({ name: v.string() });
+ * const raw: SchemaLike = { type: 'object' };
+ * ```
+ */
+export type SchemaLike<T = unknown> = SchemaBuilder<T> | CompiledValidator<T> | JsonSchema;
+/**
+ * Normalize a schema builder, compiled validator, or plain object into JSON
+ * Schema.
+ *
+ * This is the one schema-input normalizer: `compile()`, `parse()`,
+ * `fino:config`, `fino:net/http` route metadata, `fino:task`, and
+ * `fino:data/schema` all accept what it accepts. Detection is structural so
+ * builders created by another Realm's copy of this module still normalize: any
+ * object with a `schema` property is treated as a builder or validator and its
+ * `.schema` is returned; anything else is assumed to already be JSON Schema
+ * and is returned unchanged (no copy is made).
+ *
+ * ```ts no_run
+ * import { normalizeSchema, v } from 'fino:validate';
+ *
+ * normalizeSchema(v.object({ name: v.string() }));
+ * // { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] }
+ *
+ * normalizeSchema({ type: 'object' }); // returned as-is
+ * ```
+ */
+export function normalizeSchema<T = unknown>(schema: SchemaLike<T>): JsonSchema {
+  // A raw JSON Schema may legitimately carry a non-standard "schema" key, so
+  // only unwrap values shaped like a builder.
+  if (isSchemaBuilderLike(schema)) return schema.schema;
+  return schema as JsonSchema;
+}
+
+function isSchemaBuilderLike(value: unknown): value is { schema: JsonSchema } {
+  if (value instanceof SchemaBuilder) return true;
+  if (value === null || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.schema !== null &&
+    typeof candidate.schema === 'object' &&
+    typeof candidate.parse === 'function' &&
+    typeof candidate.safeParse === 'function'
+  );
+}
 /**
  * Compile a builder or raw JSON Schema object into a reusable validator.
  *

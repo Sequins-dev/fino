@@ -41,6 +41,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:bytes` | `benchmarks/bytes.bench.ts` |
 | `fino:bytes/cursor` | `benchmarks/bytes/cursor.bench.ts` |
 | `fino:bytes/checksum` | `benchmarks/bytes/checksum.bench.ts` |
+| `fino:bytes/random-access` | `benchmarks/bytes/random-access.bench.ts` |
 | `fino:process` | `benchmarks/process.bench.ts` |
 | `fino:context` | `benchmarks/context/index.bench.ts` |
 | `fino:ui` | `benchmarks/ui.bench.ts` |
@@ -92,6 +93,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:opentelemetry/sdk` | `benchmarks/opentelemetry/sdk.bench.ts` |
 | `fino:opentelemetry/traces` | `benchmarks/opentelemetry/traces.bench.ts` |
 | `fino:parsing/scanner` | `benchmarks/parsing/scanner.bench.ts` |
+| `fino:ratelimit` | `benchmarks/ratelimit.bench.ts` |
 | `fino:retry` | `benchmarks/retry.bench.ts` |
 | `fino:semver` | `benchmarks/semver.bench.ts` |
 
@@ -132,6 +134,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:text/tokenizer` | `benchmarks/text/tokenizer.bench.ts` |
 | `fino:model/hub` | not yet benchmarked |
 | `fino:data/parquet` | `benchmarks/data/parquet.bench.ts` |
+| `fino:data/schema` | `benchmarks/data/schema.bench.ts` |
 | `fino:ml/metrics` | `benchmarks/ml/metrics.bench.ts` |
 | `fino:format/csv` | `benchmarks/format/csv.bench.ts` |
 | `fino:format/flatbuffers` | `benchmarks/format/flatbuffers.bench.ts` |
@@ -167,6 +170,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:ai/tools` | not yet benchmarked |
 | `fino:ai/threads` | not yet benchmarked |
 | `fino:ai/subagents` | not yet benchmarked |
+| `fino:ai/agent-workflow` | not yet benchmarked |
 | `fino:ai` | not yet benchmarked |
 | `fino:ai/model` | not yet benchmarked |
 | `fino:ai/model/anthropic` | not yet benchmarked |
@@ -179,7 +183,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:ai/acp` | not yet benchmarked |
 | `fino:ai/memory` | not yet benchmarked |
 | `fino:ai/session` | not yet benchmarked |
-| `fino:ai/workflow` | not yet benchmarked |
+| `fino:ai/agent-workflow` | not yet benchmarked |
 | `fino:ai/skill` | not yet benchmarked |
 | `fino:ai/eval` | not yet benchmarked |
 | `fino:jsonrpc` | not yet benchmarked |

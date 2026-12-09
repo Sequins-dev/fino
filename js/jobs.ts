@@ -333,7 +333,13 @@ export interface JobsOptions {
   leaseMs?: number;
   /** Fallback poll interval for work created outside this process. */
   pollIntervalMs?: number;
-  /** How long `stop()` waits for in-flight jobs before letting leases recover them. */
+  /** How long, in milliseconds, `stop()` waits for in-flight jobs before letting leases recover them. */
+  closeTimeoutMs?: number;
+  /**
+   * Deprecated alias of `closeTimeoutMs`; ignored when `closeTimeoutMs` is set.
+   *
+   * @deprecated Use `closeTimeoutMs`.
+   */
   closeTimeout?: number;
 }
 /**
@@ -549,13 +555,14 @@ export class Jobs {
     try {
       control = (await import('fino:jobs/control')) as unknown as ControlModule;
     } catch {}
+    const closeTimeoutMs = opts.closeTimeoutMs ?? opts.closeTimeout;
     let jobs: Jobs;
     if (control !== null) {
       await control.open({
         path: opts.path,
         ...(opts.leaseMs !== undefined ? { leaseMs: opts.leaseMs } : {}),
         ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
-        ...(opts.closeTimeout !== undefined ? { closeTimeout: opts.closeTimeout } : {}),
+        ...(closeTimeoutMs !== undefined ? { closeTimeoutMs } : {}),
       });
       jobs = new Jobs(control, null, control);
     } else {
@@ -566,7 +573,7 @@ export class Jobs {
         path: opts.path,
         ...(opts.leaseMs !== undefined ? { leaseMs: opts.leaseMs } : {}),
         ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
-        ...(opts.closeTimeout !== undefined ? { closeTimeout: opts.closeTimeout } : {}),
+        ...(closeTimeoutMs !== undefined ? { closeTimeoutMs } : {}),
       });
       service.start();
       jobs = new Jobs(service as unknown as JobsBackend, service, null);

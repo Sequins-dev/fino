@@ -68,7 +68,6 @@ import type {
 } from '../process.ts';
 import { readable, removeRead } from 'internal:runtime/loop';
 import {
-  closeScheduledRealm,
   createScheduledRealm,
   forceScheduledRealm,
   registerReactorWake,
@@ -2413,8 +2412,9 @@ export class Realm<F extends RealmFn = RealmFn> {
       } while (status.kind === 'pending');
       port._drain();
       removeRead(scheduled.completionFd);
-      port.close();
-      closeScheduledRealm(scheduled.handle);
+      // Release, not just close: terminate() and Facade replies deliver control
+      // frames past close, and must stop before the native handle is freed.
+      port._release();
       await this.#channelBarrier();
       if (status.kind === 'error') {
         const message = status.error ?? 'scheduled realm failed';

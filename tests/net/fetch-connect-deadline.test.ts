@@ -13,7 +13,7 @@ function delay<T>(ms: number, value: T): Promise<T> {
 }
 
 describe('fetch connect deadline', () => {
-  it('connectTimeout: 0 fails before connecting, even to a literal loopback address', async (t) => {
+  it('connectTimeoutMs: 0 fails before connecting, even to a literal loopback address', async (t) => {
     let requests = 0;
     const server = serveHttp({ port: 0, hostname: '127.0.0.1' }, (() => {
       requests++;
@@ -21,7 +21,7 @@ describe('fetch connect deadline', () => {
     }) as never);
     try {
       const error = await fetch(`http://127.0.0.1:${server.port}/`, {
-        connectTimeout: 0,
+        connectTimeoutMs: 0,
       } as never).then(
         () => null,
         (failure: Error) => failure,
@@ -29,6 +29,14 @@ describe('fetch connect deadline', () => {
       t.equal(error?.name, 'TimeoutError', `rejects with a TimeoutError: ${error}`);
       t.equal(error?.message, 'HTTP connection timeout');
       t.equal(requests, 0, 'no request reaches the server');
+      const legacy = await fetch(`http://127.0.0.1:${server.port}/`, {
+        connectTimeout: 0,
+      } as never).then(
+        () => null,
+        (failure: Error) => failure,
+      );
+      t.equal(legacy?.name, 'TimeoutError', 'the pre-rename internal connectTimeout still applies');
+      t.equal(requests, 0, 'no request reaches the server under the old name either');
     } finally {
       await server.close();
     }
@@ -49,9 +57,13 @@ describe('fetch connect deadline', () => {
 
   it('a value arriving after the deadline goes to onLate; a winner does not', async (t) => {
     const late: string[] = [];
+    // The slow step settles only when the test says so. A timer here raced the
+    // deadline timer: on a loaded runner both were due in the same loop turn,
+    // so the value was already late before the first assertion ran.
+    const slow = Promise.withResolvers<string>();
     await t.rejects(
       () =>
-        _raceConnectDeadline(null, delay(40, 'slow'), performance.now() + 5, (value) =>
+        _raceConnectDeadline(null, slow.promise, performance.now() + 5, (value) =>
           late.push(value),
         ),
       (error: unknown) =>
@@ -59,7 +71,8 @@ describe('fetch connect deadline', () => {
         (error as Error).message === 'HTTP connection timeout',
     );
     t.deepEqual(late, [], 'nothing is late yet');
-    await delay(60, null);
+    slow.resolve('slow');
+    await delay(0, null);
     t.deepEqual(late, ['slow'], 'the late value is handed to onLate');
 
     const won: string[] = [];

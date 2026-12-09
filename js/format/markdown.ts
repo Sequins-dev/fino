@@ -1,5 +1,5 @@
 /**
- * fino:format/markdown - safe Markdown parser and HTML renderer for documentation and templates.
+ * fino:format/markdown - safe Markdown parser, serializer, and HTML renderer.
  *
  * This module implements a practical CommonMark/GFM-oriented Markdown surface
  * in TypeScript. It supports headings, paragraphs, blockquotes, thematic
@@ -7,14 +7,20 @@
  * GFM tables, reference links, autolinks, emphasis, strong text, code spans,
  * strikethrough, links, images, and raw HTML with safe defaults.
  *
- * Parsing and rendering are split: `parseMarkdown()` produces a
+ * Parsing and rendering are split: `parse()` produces a
  * `MarkdownDocument` block tree that can be inspected, transformed, or
- * rendered multiple times with different options, while `renderMarkdown()`
+ * rendered multiple times with different options, while `renderHtml()`
  * accepts either a source string or a parsed document and emits HTML.
- * `renderMarkdownInline()` renders span-level Markdown without wrapping the
+ * `renderInlineHtml()` renders span-level Markdown without wrapping the
  * result in block elements, which suits one-line summaries and table cells.
  * The parser never throws — malformed constructs fall back to escaped literal
- * text rather than errors.
+ * text rather than errors. `stringify()` serializes a (possibly edited) tree
+ * back to normalized Markdown source.
+ *
+ * The names follow the other `fino:format/*` modules: `parse` and `stringify`
+ * convert between source text and the tree, and `render*` functions name their
+ * output format. The earlier `parseMarkdown`, `renderMarkdown`, and
+ * `renderMarkdownInline` names remain as deprecated aliases.
  *
  * Output is safe by default. Raw HTML is escaped unless `allowRawHtml` is
  * enabled, and even then the GFM tagfilter neutralizes dangerous tags such as
@@ -23,15 +29,15 @@
  * label text instead of anchors.
  *
  * ```ts no_run
- * import { parseMarkdown, renderMarkdown } from 'fino:format/markdown';
+ * import { parse, renderHtml } from 'fino:format/markdown';
  *
- * const doc = parseMarkdown(`# Guide
+ * const doc = parse(`# Guide
  *
  * See the [API reference][api] for details.
  *
  * [api]: ./api.md`);
  *
- * const html = renderMarkdown(doc, {
+ * const html = renderHtml(doc, {
  *   headingOffset: 1,
  *   resolveLink: (href) => href.replace(/\.md$/, '.html'),
  * });
@@ -48,18 +54,18 @@ import { Scanner } from '../parsing/scanner.ts';
  * Options controlling Markdown HTML rendering, link safety, and code output.
  *
  * All fields are optional; the defaults render safe HTML with no external
- * hooks. The same options object is accepted by `renderMarkdown()` and
- * `renderMarkdownInline()`.
+ * hooks. The same options object is accepted by `renderHtml()` and
+ * `renderInlineHtml()`.
  *
  * ```ts no_run
- * import { renderMarkdown, type MarkdownOptions } from 'fino:format/markdown';
+ * import { renderHtml, type MarkdownOptions } from 'fino:format/markdown';
  *
  * const options: MarkdownOptions = {
  *   headingOffset: 1,
  *   references: { home: '/index.html' },
  *   renderCode: (code, lang) => `<pre data-lang="${lang}">${code}</pre>`,
  * };
- * const html = renderMarkdown('# Docs\n\nBack to [Home][home].', options);
+ * const html = renderHtml('# Docs\n\nBack to [Home][home].', options);
  * ```
  */
 export interface MarkdownOptions {
@@ -117,15 +123,15 @@ export interface MarkdownOptions {
 /**
  * Block node in a parsed Markdown document.
  *
- * The tree represents the block constructs rendered by `renderMarkdown()`.
+ * The tree represents the block constructs rendered by `renderHtml()`.
  * Inline Markdown remains in string fields (`text`, list item paragraphs,
  * table cells) and is interpreted during rendering, so a node tree can be
  * transformed before inline spans are committed to HTML.
  *
  * ```ts no_run
- * import { parseMarkdown, type MarkdownNode } from 'fino:format/markdown';
+ * import { parse, type MarkdownNode } from 'fino:format/markdown';
  *
- * const headings = parseMarkdown(source).nodes
+ * const headings = parse(source).nodes
  *   .filter((node): node is Extract<MarkdownNode, { kind: 'heading' }> => node.kind === 'heading')
  *   .map((node) => ({ level: node.level, text: node.text }));
  * ```
@@ -143,6 +149,11 @@ export type MarkdownNode =
   | {
       kind: 'list';
       ordered: boolean;
+      /**
+       * Number of the first item of an ordered list, present only when it is
+       * not `1` (for example `3` for a list written `3. a`, `4. b`).
+       */
+      start?: number;
       tight: boolean;
       items: MarkdownListItem[];
     }
@@ -176,9 +187,9 @@ export type MarkdownNode =
  * multi-paragraph items appear as child nodes.
  *
  * ```ts no_run
- * import { parseMarkdown } from 'fino:format/markdown';
+ * import { parse } from 'fino:format/markdown';
  *
- * const [list] = parseMarkdown('- [x] shipped\n- [ ] pending').nodes;
+ * const [list] = parse('- [x] shipped\n- [ ] pending').nodes;
  * if (list?.kind === 'list') {
  *   const done = list.items.filter((item) => item.task === true).length;
  * }
@@ -206,15 +217,15 @@ export type TableAlign = 'left' | 'right' | 'center' | undefined;
 /**
  * Parsed Markdown tree and reference-style link definitions.
  *
- * Produced by `parseMarkdown()` and accepted by `renderMarkdown()`, allowing
+ * Produced by `parse()` and accepted by `renderHtml()`, allowing
  * one parse to be inspected or rendered multiple times with different options.
  *
  * ```ts no_run
- * import { parseMarkdown, renderMarkdown, type MarkdownDocument } from 'fino:format/markdown';
+ * import { parse, renderHtml, type MarkdownDocument } from 'fino:format/markdown';
  *
- * const doc: MarkdownDocument = parseMarkdown('See [Docs][docs].\n\n[docs]: /docs');
+ * const doc: MarkdownDocument = parse('See [Docs][docs].\n\n[docs]: /docs');
  * doc.references.docs;          // '/docs'
- * const html = renderMarkdown(doc);
+ * const html = renderHtml(doc);
  * ```
  */
 export interface MarkdownDocument {
@@ -308,6 +319,7 @@ function listMarker(
       ordered: boolean;
       rest: string;
       markerWidth: number;
+      number?: number;
     }
   | undefined {
   if (line.indent < baseIndent) return undefined;
@@ -319,12 +331,13 @@ function listMarker(
       rest: unordered[2]!,
       markerWidth: unordered[1]!.length + 1,
     };
-  const ordered = /^(\d+[.)])\s+(.+)$/.exec(current);
+  const ordered = /^((\d{1,9})[.)])\s+(.+)$/.exec(current);
   if (ordered)
     return {
       ordered: true,
-      rest: ordered[2]!,
+      rest: ordered[3]!,
       markerWidth: ordered[1]!.length + 1,
+      number: Number(ordered[2]),
     };
   return undefined;
 }
@@ -399,6 +412,9 @@ function splitTableRow(line: string): string[] {
   return cells;
 }
 function parseTableDelimiter(line: string): TableAlign[] | undefined {
+  // Delimiter rows hold only pipes, dashes, colons, and spaces; an escaped
+  // character makes the line ordinary text.
+  if (line.includes('\\')) return undefined;
   const cells = splitTableRow(line);
   const align: TableAlign[] = [];
   for (const cell of cells) {
@@ -434,7 +450,7 @@ function isBlockStart(state: ParseState, baseIndent: number): boolean {
   const text = line.raw.slice(baseIndent);
   return Boolean(
     referenceDefinition(line.raw) ||
-    /^```/.test(text) ||
+    /^`{3,}[^`]*$/.test(text) ||
     heading(text) ||
     thematicBreak(text) ||
     /^> ?/.test(text) ||
@@ -466,14 +482,17 @@ function parseBlocks(state: ParseState, baseIndent = 0, stopOnListMarker = false
       continue;
     }
     const text = line.raw.slice(baseIndent);
-    const fence = /^```(.*)$/.exec(text);
+    const fence = /^(`{3,})([^`]*)$/.exec(text);
     if (fence) {
-      const info = splitFenceInfo(fence[1] ?? '');
+      const info = splitFenceInfo(fence[2] ?? '');
+      // A closing fence is at least as long as the opening one, so code may
+      // contain shorter backtick runs.
+      const closing = new RegExp(`^\`{${fence[1]!.length},}\\s*$`);
       const code: string[] = [];
       state.index++;
       while (
         state.index < state.lines.length &&
-        !/^```\s*$/.test(state.lines[state.index]!.raw.slice(baseIndent))
+        !closing.test(state.lines[state.index]!.raw.slice(baseIndent))
       ) {
         const current = state.lines[state.index]!;
         code.push(current.raw.slice(Math.min(baseIndent, current.raw.length)));
@@ -520,7 +539,7 @@ function parseBlocks(state: ParseState, baseIndent = 0, stopOnListMarker = false
       }
       nodes.push({
         kind: 'blockquote',
-        nodes: parseMarkdown(quoteLines.join('\n')).nodes,
+        nodes: parse(quoteLines.join('\n')).nodes,
       });
       continue;
     }
@@ -619,7 +638,7 @@ function parseList(state: ParseState, baseIndent: number): MarkdownNode | undefi
       state.index++;
     }
     while (itemLines.length > 0 && itemLines[itemLines.length - 1] === '') itemLines.pop();
-    const itemDocument = parseMarkdown(itemLines.join('\n'));
+    const itemDocument = parse(itemLines.join('\n'));
     const item: MarkdownListItem = { nodes: itemDocument.nodes };
     const firstNode = item.nodes[0];
     if (firstNode?.kind === 'paragraph') {
@@ -631,9 +650,11 @@ function parseList(state: ParseState, baseIndent: number): MarkdownNode | undefi
     }
     items.push(item);
   }
+  const start = marker.number;
   return {
     kind: 'list',
     ordered,
+    ...(ordered && start !== undefined && start !== 1 ? { start } : {}),
     tight: !loose,
     items,
   };
@@ -648,9 +669,9 @@ function parseList(state: ParseState, baseIndent: number): MarkdownNode | undefi
  * throws; unrecognized syntax becomes paragraph text.
  *
  * ```ts no_run
- * import { parseMarkdown } from 'fino:format/markdown';
+ * import { parse } from 'fino:format/markdown';
  *
- * const doc = parseMarkdown(`# Changelog
+ * const doc = parse(`# Changelog
  *
  * - added \`renderCode\` hook
  * - fixed [tables][gfm]
@@ -662,7 +683,7 @@ function parseList(state: ParseState, baseIndent: number): MarkdownNode | undefi
  * doc.references.gfm;         // 'https://github.github.com/gfm/'
  * ```
  */
-export function parseMarkdown(markdown: string): MarkdownDocument {
+export function parse(markdown: string): MarkdownDocument {
   const scanner = new Scanner(markdown, {
     encoding: 'utf-8',
     format: 'markdown',
@@ -756,16 +777,16 @@ function readLinkDestination(scanner: Scanner): {
  * summaries, and table cells where a `<p>` wrapper would be wrong.
  *
  * ```ts no_run
- * import { renderMarkdownInline } from 'fino:format/markdown';
+ * import { renderInlineHtml } from 'fino:format/markdown';
  *
- * renderMarkdownInline('Return the `value` as **HTML**.');
+ * renderInlineHtml('Return the `value` as **HTML**.');
  * // 'Return the <code>value</code> as <strong>HTML</strong>.'
  *
- * renderMarkdownInline('See [Docs][docs].', { references: { docs: '/docs' } });
+ * renderInlineHtml('See [Docs][docs].', { references: { docs: '/docs' } });
  * // 'See <a href="/docs">Docs</a>.'
  * ```
  */
-export function renderMarkdownInline(markdown: string, options: MarkdownOptions = {}): string {
+export function renderInlineHtml(markdown: string, options: MarkdownOptions = {}): string {
   const references = Object.assign({}, options.references ?? {});
   const scanner = new Scanner(markdown, {
     encoding: 'utf-8',
@@ -780,7 +801,7 @@ export function renderMarkdownInline(markdown: string, options: MarkdownOptions 
     }
     if (scanner.match('~~')) {
       const text = scanner.eatUntil((value) => value === 126);
-      if (scanner.match('~~')) html += `<del>${renderMarkdownInline(text, options)}</del>`;
+      if (scanner.match('~~')) html += `<del>${renderInlineHtml(text, options)}</del>`;
       else html += '~~' + escapeHtml(text);
       continue;
     }
@@ -792,13 +813,13 @@ export function renderMarkdownInline(markdown: string, options: MarkdownOptions 
     }
     if (scanner.match('**')) {
       const strong = scanner.eatUntil((value) => value === 42);
-      if (scanner.match('**')) html += `<strong>${renderMarkdownInline(strong, options)}</strong>`;
+      if (scanner.match('**')) html += `<strong>${renderInlineHtml(strong, options)}</strong>`;
       else html += '**' + escapeHtml(strong);
       continue;
     }
     if (scanner.match('*')) {
       const emphasis = scanner.eatUntil((value) => value === 42);
-      if (scanner.eatChar('*')) html += `<em>${renderMarkdownInline(emphasis, options)}</em>`;
+      if (scanner.eatChar('*')) html += `<em>${renderInlineHtml(emphasis, options)}</em>`;
       else html += '*' + escapeHtml(emphasis);
       continue;
     }
@@ -822,7 +843,7 @@ export function renderMarkdownInline(markdown: string, options: MarkdownOptions 
         if (scanner.eatChar('(')) {
           const { href, closed } = readLinkDestination(scanner);
           if (closed) {
-            const label = renderMarkdownInline(labelSource, options);
+            const label = renderInlineHtml(labelSource, options);
             html += renderLink(label, href, options);
             continue;
           }
@@ -834,7 +855,7 @@ export function renderMarkdownInline(markdown: string, options: MarkdownOptions 
           if (scanner.eatChar(']')) {
             const href = references[normalizeReference(id || labelSource)];
             if (href) {
-              const label = renderMarkdownInline(labelSource, options);
+              const label = renderInlineHtml(labelSource, options);
               html += renderLink(label, href, options);
             } else {
               html += `[${escapeHtml(labelSource)}][${escapeHtml(id)}]`;
@@ -870,12 +891,12 @@ export function renderMarkdownInline(markdown: string, options: MarkdownOptions 
 }
 function renderNode(node: MarkdownNode, options: MarkdownOptions, inTightList = false): string {
   if (node.kind === 'paragraph') {
-    const body = renderMarkdownInline(node.text, options);
+    const body = renderInlineHtml(node.text, options);
     return inTightList ? body : `<p>${body}</p>`;
   }
   if (node.kind === 'heading') {
     const level = Math.min(6, Math.max(1, node.level + (options.headingOffset ?? 0)));
-    return `<h${level}>${renderMarkdownInline(node.text, options)}</h${level}>\n`;
+    return `<h${level}>${renderInlineHtml(node.text, options)}</h${level}>\n`;
   }
   if (node.kind === 'thematicBreak') return '<hr />\n';
   if (node.kind === 'blockquote') {
@@ -908,7 +929,9 @@ function renderList(
   options: MarkdownOptions,
 ): string {
   const tag = list.ordered ? 'ol' : 'ul';
-  const output = [`<${tag}>`];
+  const start =
+    list.ordered && list.start !== undefined && list.start !== 1 ? ` start="${list.start}"` : '';
+  const output = [`<${tag}${start}>`];
   for (const item of list.items) {
     const body = renderNodes(item.nodes, options, list.tight);
     const task =
@@ -938,7 +961,7 @@ function renderTable(
   const output = ['<table>', '<thead>', '<tr>'];
   for (let index = 0; index < table.header.length; index++) {
     const align = table.align[index] ? ` align="${table.align[index]}"` : '';
-    output.push(`<th${align}>${renderMarkdownInline(table.header[index] ?? '', options)}</th>`);
+    output.push(`<th${align}>${renderInlineHtml(table.header[index] ?? '', options)}</th>`);
   }
   output.push('</tr>', '</thead>');
   if (table.rows.length > 0) {
@@ -947,7 +970,7 @@ function renderTable(
       output.push('<tr>');
       for (let index = 0; index < table.header.length; index++) {
         const align = table.align[index] ? ` align="${table.align[index]}"` : '';
-        output.push(`<td${align}>${renderMarkdownInline(row[index] ?? '', options)}</td>`);
+        output.push(`<td${align}>${renderInlineHtml(row[index] ?? '', options)}</td>`);
       }
       output.push('</tr>');
     }
@@ -959,7 +982,7 @@ function renderTable(
 /**
  * Render a Markdown document or source string to HTML.
  *
- * A string argument is parsed with `parseMarkdown()` first; passing an
+ * A string argument is parsed with `parse()` first; passing an
  * already-parsed `MarkdownDocument` skips that step, which is useful when the
  * same document renders more than once or was transformed after parsing.
  * Reference definitions from the document are merged with
@@ -970,24 +993,215 @@ function renderTable(
  * options opt out.
  *
  * ```ts no_run
- * import { renderMarkdown } from 'fino:format/markdown';
+ * import { renderHtml } from 'fino:format/markdown';
  *
- * renderMarkdown('# Hello\n\nSome *emphasis* and a [link](/docs).');
+ * renderHtml('# Hello\n\nSome *emphasis* and a [link](/docs).');
  * // '<h1>Hello</h1>\n<p>Some <em>emphasis</em> and a <a href="/docs">link</a>.</p>'
  *
- * renderMarkdown('```ts\nconst x = 1;\n```', {
+ * renderHtml('```ts\nconst x = 1;\n```', {
  *   renderCode: (code, lang) => highlight(code, lang),
  * });
  * ```
  */
-export function renderMarkdown(
+export function renderHtml(
   markdown: string | MarkdownDocument,
   options: MarkdownOptions = {},
 ): string {
-  const document = typeof markdown === 'string' ? parseMarkdown(markdown) : markdown;
+  const document = typeof markdown === 'string' ? parse(markdown) : markdown;
   const references = Object.assign({}, document.references, options.references ?? {});
   return renderNodes(document.nodes, {
     ...options,
     references,
   });
+}
+// ---------------------------------------------------------------------------
+// Serialization
+// ---------------------------------------------------------------------------
+/**
+ * Options controlling Markdown serialization.
+ *
+ * ```ts no_run
+ * import { stringify, type MarkdownStringifyOptions } from 'fino:format/markdown';
+ *
+ * const options: MarkdownStringifyOptions = { bullet: '*' };
+ * stringify({ nodes: [{ kind: 'thematicBreak' }], references: {} }, options);
+ * ```
+ */
+export interface MarkdownStringifyOptions {
+  /** Unordered list marker. Defaults to `'-'`. */
+  bullet?: '-' | '*' | '+';
+}
+function stringifyTableCell(cell: string): string {
+  // The parser drops the backslash of every escape in a cell, so escape both
+  // the backslash itself and the cell delimiter.
+  return cell.replace(/[\\|]/g, (char) => `\\${char}`);
+}
+function prefixLines(text: string, first: string, rest: string): string {
+  return text
+    .split('\n')
+    .map((line, index) => (line === '' ? '' : (index === 0 ? first : rest) + line))
+    .join('\n');
+}
+/**
+ * Escape paragraph lines that the parser would otherwise read as the start of
+ * another block (heading, list item, quote, fence, thematic break, HTML
+ * block, reference definition, table delimiter, or setext underline). The
+ * backslash renders as nothing, so the text renders as written.
+ */
+function escapeParagraph(text: string): string {
+  const lines = text.split('\n');
+  return lines
+    .map((line, index) => {
+      const startsBlock =
+        /^#{1,6}(?:\s|$)/.test(line) ||
+        /^[-*+]\s/.test(line) ||
+        /^>/.test(line) ||
+        /^`{3,}/.test(line) ||
+        thematicBreak(line) ||
+        htmlBlockStart(line) ||
+        disallowedRawHtmlTag(line) ||
+        referenceDefinition(line) !== undefined ||
+        (index > 0 &&
+          (setextHeading(line) !== undefined || parseTableDelimiter(line) !== undefined));
+      // Escape every backtick of a fence run so the rest is not a code span.
+      if (/^`{3,}/.test(line)) return line.replace(/^`+/, (run) => run.replace(/`/g, '\\`'));
+      if (startsBlock) return `\\${line}`;
+      // "12. text" / "12) text": escape the delimiter, not the digits.
+      return line.replace(/^(\d{1,9})([.)])(\s)/, '$1\\$2$3');
+    })
+    .join('\n');
+}
+function codeFence(code: string): string {
+  let longest = 0;
+  for (const run of code.match(/`+/g) ?? []) longest = Math.max(longest, run.length);
+  return '`'.repeat(Math.max(3, longest + 1));
+}
+function stringifyNodes(nodes: MarkdownNode[], options: MarkdownStringifyOptions): string {
+  return nodes.map((node) => stringifyNode(node, options)).join('\n\n');
+}
+function stringifyNode(node: MarkdownNode, options: MarkdownStringifyOptions): string {
+  switch (node.kind) {
+    case 'paragraph':
+      return escapeParagraph(node.text);
+    case 'heading':
+      return node.text === '' ? '#'.repeat(node.level) : `${'#'.repeat(node.level)} ${node.text}`;
+    case 'thematicBreak':
+      // Never `---`: straight after a paragraph line (as in a tight list
+      // item) it is a setext underline. `***` would merge with a `*` bullet
+      // into one thematic break (`* ***`), so that bullet gets `___`.
+      return options.bullet === '*' ? '___' : '***';
+    case 'htmlBlock':
+      return node.html;
+    case 'code': {
+      const info = [node.lang, node.meta].filter((part) => part !== '').join(' ');
+      const fence = codeFence(node.code);
+      return `${fence}${info}\n${node.code === '' ? '' : `${node.code}\n`}${fence}`;
+    }
+    case 'blockquote':
+      return stringifyNodes(node.nodes, options)
+        .split('\n')
+        .map((line) => (line === '' ? '>' : `> ${line}`))
+        .join('\n');
+    case 'table': {
+      const row = (cells: string[]) => `| ${cells.map(stringifyTableCell).join(' | ')} |`;
+      const delimiter = node.align.map((align) =>
+        align === 'center'
+          ? ':---:'
+          : align === 'left'
+            ? ':---'
+            : align === 'right'
+              ? '---:'
+              : '---',
+      );
+      return [row(node.header), `| ${delimiter.join(' | ')} |`, ...node.rows.map(row)].join('\n');
+    }
+    case 'list': {
+      const items = node.items.map((item, index) => {
+        const marker = node.ordered
+          ? `${(node.start ?? 1) + index}. `
+          : `${options.bullet ?? '-'} `;
+        const nodes = item.nodes.slice();
+        const first = nodes[0];
+        if (item.task !== undefined && first?.kind === 'paragraph')
+          nodes[0] = { kind: 'paragraph', text: `[${item.task ? 'x' : ' '}] ${first.text}` };
+        const body = nodes
+          .map((child) => stringifyNode(child, options))
+          .join(node.tight ? '\n' : '\n\n');
+        return prefixLines(body, marker, ' '.repeat(marker.length));
+      });
+      return items.join(node.tight ? '\n' : '\n\n');
+    }
+  }
+}
+/**
+ * Serialize a parsed document back to Markdown source.
+ *
+ * The output is normalized rather than a byte-for-byte reproduction: headings
+ * use ATX `#` markers, code uses backtick fences longer than any backtick run
+ * in the code, lists use `options.bullet` (default `-`) or numbering from the
+ * list's `start`, thematic breaks are `***` (`___` with a `*` bullet),
+ * tables are re-padded, and reference definitions are
+ * appended at the end. Inline text is emitted as stored in the tree, except
+ * that a paragraph line which would start another block (`# `, `- `, `1. `,
+ * `>`, `---`, a fence, an HTML block, …) gets a backslash escape so it stays
+ * paragraph text. For documents produced by `parse()`, re-parsing the output
+ * yields an equal tree (`parse(stringify(doc))` deep-equals `doc`).
+ * `document.references` may be omitted.
+ *
+ * Two adjacent lists of the same kind stay ambiguous: they merge into one list
+ * when re-parsed.
+ *
+ * ```ts no_run
+ * import { parse, stringify } from 'fino:format/markdown';
+ *
+ * const doc = parse('Title\n=====\n\n* one\n* two\n');
+ * doc.nodes.push({ kind: 'paragraph', text: 'Added *later*.' });
+ * stringify(doc);
+ * // '# Title\n\n- one\n- two\n\nAdded *later*.\n'
+ * ```
+ */
+export function stringify(
+  document: Pick<MarkdownDocument, 'nodes'> & Partial<Pick<MarkdownDocument, 'references'>>,
+  options: MarkdownStringifyOptions = {},
+): string {
+  const blocks: string[] = [];
+  if (document.nodes.length > 0) blocks.push(stringifyNodes(document.nodes, options));
+  const references = Object.entries(document.references ?? {}).map(
+    ([id, href]) => `[${id}]: ${href}`,
+  );
+  if (references.length > 0) blocks.push(references.join('\n'));
+  return blocks.length === 0 ? '' : `${blocks.join('\n\n')}\n`;
+}
+// ---------------------------------------------------------------------------
+// Deprecated names
+// ---------------------------------------------------------------------------
+/**
+ * Deprecated alias of `parse()`.
+ *
+ * Kept so existing imports keep working; new code should import `parse`, which
+ * matches the other `fino:format/*` modules.
+ *
+ * @deprecated Use `parse()`.
+ */
+export function parseMarkdown(markdown: string): MarkdownDocument {
+  return parse(markdown);
+}
+/**
+ * Deprecated alias of `renderHtml()`.
+ *
+ * @deprecated Use `renderHtml()`.
+ */
+export function renderMarkdown(
+  markdown: string | MarkdownDocument,
+  options: MarkdownOptions = {},
+): string {
+  return renderHtml(markdown, options);
+}
+/**
+ * Deprecated alias of `renderInlineHtml()`.
+ *
+ * @deprecated Use `renderInlineHtml()`.
+ */
+export function renderMarkdownInline(markdown: string, options: MarkdownOptions = {}): string {
+  return renderInlineHtml(markdown, options);
 }

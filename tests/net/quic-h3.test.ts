@@ -3,6 +3,8 @@ import { topic } from 'fino:context/topic';
 import { quicAvailable, QuicEndpoint, QuicStreamEvent } from 'fino:net/quic';
 import type { QuicConnection, QuicStream } from 'fino:net/quic';
 import { fetch as h3Fetch, h3Available, requireH3, serve as h3Serve } from 'internal:net/http/h3';
+// A second module instance of the HTTP primitives, distinct from the builtin.
+import { Response as CopiedResponse } from '../../js/net/http/index.ts';
 import { resolveH3ConnectAddress } from 'internal:net/http/h3/resolve';
 import { serve as httpServe } from 'fino:net/http/server';
 import { App } from 'fino:net/http/app';
@@ -898,6 +900,32 @@ describe('HTTP/3 (h3 ALPN)', { exclusive: true }, () => {
         'h3:/smoke',
         'response body received',
       );
+    } finally {
+      await server.close();
+    }
+  });
+  it('serves a Response from another copy of the HTTP module (brand check)', async (t) => {
+    if (!available) return;
+    const server = await h3Serve(
+      {
+        port: 0,
+        hostname: '127.0.0.1',
+        certificateFile: TEST_CERT,
+        privateKeyFile: TEST_KEY,
+      },
+      () =>
+        new CopiedResponse('from a copy', {
+          status: 201,
+          headers: { 'x-copy': 'yes' },
+        }) as never,
+    );
+    try {
+      const response = await h3Fetch(`https://127.0.0.1:${server.port}/copy`, {
+        quic: { verifyPeer: false },
+      });
+      t.equal(response.status, 201, 'status is preserved, not replaced by an error');
+      t.equal(response.headers.get('x-copy'), 'yes');
+      t.equal(await response.text(), 'from a copy');
     } finally {
       await server.close();
     }

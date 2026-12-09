@@ -50,14 +50,7 @@ import {
   int32,
   nullType,
   bool,
-  int8,
-  int16,
-  int32 as int32t,
-  int64,
-  uint8,
-  uint16,
-  uint32,
-  uint64,
+  intType,
   float16,
   float32,
   float64,
@@ -721,7 +714,7 @@ function decodeBaseType(typeTag: number, table: FbTable | null, children: Field[
     case Type.Int: {
       const bitWidth = table!.i32(0, 0);
       const signed = table!.bool(1, false);
-      return intOf(bitWidth, signed);
+      return intType(bitWidth, signed);
     }
     case Type.Float: {
       const p = table!.i16(0, 0);
@@ -780,23 +773,6 @@ function decodeBaseType(typeTag: number, table: FbTable | null, children: Field[
     default:
       throw new ArrowError(`unsupported Arrow type tag ${typeTag}`);
   }
-}
-function intOf(bitWidth: number, signed: boolean): IntType {
-  if (signed)
-    return bitWidth === 8
-      ? int8()
-      : bitWidth === 16
-        ? int16()
-        : bitWidth === 32
-          ? int32t()
-          : int64();
-  return bitWidth === 8
-    ? uint8()
-    : bitWidth === 16
-      ? uint16()
-      : bitWidth === 32
-        ? uint32()
-        : uint64();
 }
 function decodeField(table: FbTable): Field {
   const name = table.string(0) ?? '';
@@ -933,5 +909,44 @@ export function decodeMessage(bytes: Uint8Array): MessageInfo {
     };
   }
   return info;
+}
+/**
+ * Decode an Arrow IPC file footer (File.fbs `Footer`).
+ *
+ * `bytes` is the footer flatbuffer alone — the span between the last message
+ * and the trailing `int32 length` + `ARROW1` magic. Block offsets are
+ * absolute file positions.
+ *
+ * ```ts no_run
+ * import { decodeFooter } from 'internal:data/arrow/ipc/metadata';
+ *
+ * const footer = decodeFooter(footerBytes);
+ * footer.recordBatches.length; // number of record batches in the file
+ * ```
+ */
+export function decodeFooter(bytes: Uint8Array): Footer {
+  const root = FlatBuffer.from(bytes).rootTable();
+  const schemaTable = root.table(1);
+  if (schemaTable === null) throw new ArrowError('Arrow file footer has no schema');
+  const blocks = (id: number): Block[] => {
+    const vec = root.vector(id);
+    const out: Block[] = [];
+    if (vec === null) return out;
+    for (let i = 0; i < vec.length; i++) {
+      // struct Block { long offset; int metaDataLength; (pad 4) long bodyLength; }
+      const pos = vec.structAt(i, 24);
+      out.push({
+        offset: Number(vec.buffer.i64At(pos)),
+        metaDataLength: vec.buffer.i32At(pos + 8),
+        bodyLength: Number(vec.buffer.i64At(pos + 16)),
+      });
+    }
+    return out;
+  };
+  return {
+    schema: decodeSchema(schemaTable),
+    dictionaries: blocks(2),
+    recordBatches: blocks(3),
+  };
 }
 export { encodeKeyValues };

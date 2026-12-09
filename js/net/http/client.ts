@@ -60,6 +60,10 @@ import {
 } from 'fino:retry';
 import { resolveQuicOptions } from '../../internal/net/quic/core.ts';
 import { connectionSecurityKey } from '../../internal/net/http/pool.ts';
+import {
+  normalizeHttpClientTimeouts,
+  withLegacyTimeoutKeys,
+} from '../../internal/net/http/client-timeouts.ts';
 import { collectBytes } from 'fino:bytes';
 import { Headers, Request, Response, buildWireResponse } from './index.ts';
 import {
@@ -147,15 +151,38 @@ export type HttpClientTransport = 'tcp' | 'tls' | 'quic';
  * ```
  */
 export type HttpHeadersInit = Headers | string[][] | Record<string, string> | null | undefined;
-/** Per-phase request deadlines in milliseconds. */
+/**
+ * Per-phase request deadlines in milliseconds.
+ *
+ * Every deadline is named with an `Ms` suffix, matching `timeoutMs` across
+ * the rest of Fino. The original unsuffixed keys (`connect`, `headers`,
+ * `bodyIdle`, `total`) are still accepted as deprecated aliases; when both
+ * spellings are present the `Ms` key wins. Omitted phases are unbounded.
+ *
+ * ```ts no_run
+ * import { HttpClient } from 'fino:net/http/client';
+ *
+ * const client = new HttpClient({
+ *   timeouts: { connectTimeoutMs: 2_000, headersTimeoutMs: 5_000, timeoutMs: 30_000 },
+ * });
+ * ```
+ */
 export interface HttpClientTimeouts {
   /** Maximum DNS plus new-connection setup time; ignored for reused connections. */
-  connect?: number;
+  connectTimeoutMs?: number;
   /** Maximum time spent waiting for scheduler capacity and final headers. */
-  headers?: number;
+  headersTimeoutMs?: number;
   /** Maximum idle gap between response-body chunks. */
-  bodyIdle?: number;
+  bodyIdleTimeoutMs?: number;
   /** Maximum time from scheduling until the response body is released. */
+  timeoutMs?: number;
+  /** @deprecated Use `connectTimeoutMs`. */
+  connect?: number;
+  /** @deprecated Use `headersTimeoutMs`. */
+  headers?: number;
+  /** @deprecated Use `bodyIdleTimeoutMs`. */
+  bodyIdle?: number;
+  /** @deprecated Use `timeoutMs`. */
   total?: number;
 }
 /**
@@ -1588,7 +1615,10 @@ export class HttpSession {
     const method = init.method !== undefined ? String(init.method).toUpperCase() : 'GET';
     const headers = mergeHeaders(this.#headers, init.headers);
     const scheduledTime = performance.now();
-    const timeouts = { ...this.#client.timeouts, ...init.timeouts };
+    const timeouts = {
+      ...this.#client.timeouts,
+      ...normalizeHttpClientTimeouts(init.timeouts),
+    };
     const retry = { ...this.#client.retry, ...init.retry };
     const attempts = positiveInteger(
       retry.maxAttempts ?? retry.attempts ?? 1,
@@ -1604,22 +1634,22 @@ export class HttpSession {
     if (userSignal?.aborted) throw userSignal.reason;
     const controller = abortScope({
       signal: userSignal,
-      ...(timeouts.total === undefined
+      ...(timeouts.timeoutMs === undefined
         ? {}
         : {
-            timeoutMs: timeouts.total,
-            timeoutReason: timeoutError(`HTTP request total timeout after ${timeouts.total}ms`),
+            timeoutMs: timeouts.timeoutMs,
+            timeoutReason: timeoutError(`HTTP request total timeout after ${timeouts.timeoutMs}ms`),
           }),
     });
     let headersDeadline: ReturnType<typeof abortScope>;
     try {
       headersDeadline = abortScope(
-        timeouts.headers === undefined
+        timeouts.headersTimeoutMs === undefined
           ? {}
           : {
-              timeoutMs: timeouts.headers,
+              timeoutMs: timeouts.headersTimeoutMs,
               timeoutReason: timeoutError(
-                `HTTP response headers timeout after ${timeouts.headers}ms`,
+                `HTTP response headers timeout after ${timeouts.headersTimeoutMs}ms`,
               ),
             },
       );
@@ -1683,7 +1713,7 @@ export class HttpSession {
             init,
             slot,
             controller.signal,
-            timeouts.connect,
+            timeouts.connectTimeoutMs,
           );
           response = h3.response;
           connection = h3.connection;
@@ -1705,7 +1735,7 @@ export class HttpSession {
             poolSlot: `${this.id}:${slot}`,
             decompress: init.decompress ?? this.#client.decompress,
             maxBufferedBodyBytes: this.#client.maxBufferedResponseBytes,
-            connectTimeout: timeouts.connect,
+            connectTimeoutMs: timeouts.connectTimeoutMs,
           } as any);
           const metadata = _getFetchResponseMetadata(response);
           const servedProtocol = protocolFromResponse(response);
@@ -1808,7 +1838,7 @@ export class HttpSession {
         cleanupDeadline();
         this.#release(slot);
       },
-      bodyIdleMs: timeouts.bodyIdle,
+      bodyIdleMs: timeouts.bodyIdleTimeoutMs,
       lifecycleSignal: controller.signal,
     });
   }
@@ -1990,7 +2020,7 @@ export class HttpClient {
   readonly maxPendingRequests: number;
   /** Configured unread response bound for multiplexed streams. */
   readonly maxBufferedResponseBytes: number;
-  /** Default request deadlines. */
+  /** Default request deadlines, normalized to the canonical `...TimeoutMs` keys. */
   readonly timeouts: HttpClientTimeouts;
   /** Default safe retry policy. */
   readonly retry: HttpClientRetryOptions;
@@ -2025,7 +2055,7 @@ export class HttpClient {
       options.maxBufferedResponseBytes ?? 16 * 1024 * 1024,
       'maxBufferedResponseBytes',
     );
-    this.timeouts = options.timeouts ?? {};
+    this.timeouts = withLegacyTimeoutKeys(normalizeHttpClientTimeouts(options.timeouts));
     this.retry = options.retry ?? { attempts: 1 };
     this.decompress = options.decompress !== false;
   }

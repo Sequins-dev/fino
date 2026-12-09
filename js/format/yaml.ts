@@ -54,12 +54,13 @@
  *   - YAML core schema: https://yaml.org/spec/1.2.2/#103-core-schema
  */
 import { decodeBase64, encodeBase64 } from 'fino:bytes';
-import { ParseError } from 'fino:parsing/scanner';
+import { ParseError, parseErrorAt } from 'fino:parsing/scanner';
 import { decodeUtf8 } from 'internal:encoding';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 const MAX_ALIAS_EXPANSION = 1e6;
+const MAX_DEPTH = 1000;
 const MAX_ALIAS_DEPTH = 100;
 const CORE_TAGS = new Set([
   'str',
@@ -79,9 +80,11 @@ const CORE_TAGS = new Set([
  * Error thrown when YAML input is malformed or violates configured limits.
  *
  * The error extends `ParseError` and carries YAML format metadata plus line,
- * column, and offset information where available. Duplicate keys, unsupported
- * tags, undefined aliases, alias expansion limits, and syntax errors are
- * reported through this type.
+ * column, and offset information. Columns count characters; `offset` is a
+ * byte offset into the UTF-8 source, and `render()` prints the offending
+ * source line with a caret. Messages read `yaml: <detail> at line L, column C`.
+ * Duplicate keys, unsupported tags, undefined aliases, nesting and alias
+ * expansion limits, and syntax errors are reported through this type.
  *
  * ```ts no_run
  * import { YamlParseError, parse } from 'fino:format/yaml';
@@ -191,6 +194,19 @@ export interface YamlParseOptions {
    */
   maxAliasExpansion?: number;
   /**
+   * Maximum nesting depth of collections. Defaults to `1000`.
+   *
+   * Deeper input throws `YamlParseError` instead of exhausting the stack, so
+   * untrusted documents such as `[[[[...]]]]` fail with a positioned error.
+   *
+   * ```ts no_run
+   * import { parse } from 'fino:format/yaml';
+   *
+   * parse('a: [[1]]\n', { maxDepth: 8 });
+   * ```
+   */
+  maxDepth?: number;
+  /**
    * Reserved cap on nested alias expansion depth. Defaults to `100`.
    *
    * The current parser resolves an alias against a node that is already fully
@@ -274,7 +290,7 @@ export interface YamlStringifyOptions {
  */
 export function parse(input: string | Uint8Array, options: YamlParseOptions = {}): YamlValue {
   const src = typeof input === 'string' ? input : decodeUtf8(input, true, true);
-  const docs = new YamlParser(src, options).parseAll();
+  const docs = parseDocuments(src, options);
   return docs[0] ?? null;
 }
 /**
@@ -297,8 +313,30 @@ export function parse(input: string | Uint8Array, options: YamlParseOptions = {}
  */
 export function parseAll(input: string | Uint8Array, options: YamlParseOptions = {}): YamlValue[] {
   const src = typeof input === 'string' ? input : decodeUtf8(input, true, true);
-  return new YamlParser(src, options).parseAll();
+  return parseDocuments(src, options);
 }
+// YAML treats CRLF, CR, and LF alike as line breaks and folds them to LF in
+// content, so the grammar only ever looks for `\n`: text containing CR is
+// parsed in a normalized copy. Scanning every input for CR up front would cost
+// as much as failing early on a large document, so CRLF files are recognized
+// by their first line and anything else is parsed as-is, falling back to the
+// normalized copy only when a CR turns out to precede the outcome.
+function parseDocuments(src: string, options: YamlParseOptions): YamlValue[] {
+  const nl = src.indexOf('\n');
+  if (nl > 0 && src.charCodeAt(nl - 1) === 0x0d)
+    return new YamlParser(src, options, true).parseAll();
+  try {
+    const docs = new YamlParser(src, options, false).parseAll();
+    if (!src.includes('\r')) return docs;
+  } catch (error) {
+    // A YamlParseError already proved no CR precedes its position.
+    if (error !== SAW_CR && (error instanceof YamlParseError || !src.includes('\r'))) throw error;
+  }
+  return new YamlParser(src, options, true).parseAll();
+}
+// Thrown inside the parser, and caught by parseDocuments, when an error is
+// raised in un-normalized text after a CR.
+const SAW_CR = Symbol('yaml.cr');
 /**
  * Serialize a YAML-compatible value.
  *
@@ -332,17 +370,29 @@ export function stringify(value: YamlValue, options: YamlStringifyOptions = {}):
 // ---------------------------------------------------------------------------
 // Parser
 // ---------------------------------------------------------------------------
+// The parser runs a hand-written cursor over the string: YAML tokens are short,
+// and inline character tests beat table-driven bulk skipping here. Line and
+// column are not tracked while parsing; `parseErrorAt` derives them, the UTF-8
+// byte offset, and the rendered source line only when an error is raised.
 class YamlParser {
   #src: string;
   #pos: number = 0;
-  #line: number = 1;
+  // The caller's text when line breaks were normalized, for diagnostics.
+  #raw: string | undefined;
+  #depth = 0;
+  #maxDepth: number;
   #opts: YamlParseOptions;
   #anchors: Map<string, YamlValue> = new Map();
   #anchorSize: Map<string, number> = new Map();
   #expandedChars: number = 0;
-  constructor(src: string, opts: YamlParseOptions) {
+  constructor(src: string, opts: YamlParseOptions, normalize: boolean) {
+    if (normalize) {
+      this.#raw = src;
+      src = src.replace(/\r\n?/g, '\n');
+    }
     this.#src = src;
     this.#opts = opts;
+    this.#maxDepth = opts.maxDepth ?? MAX_DEPTH;
   }
   parseAll(): YamlValue[] {
     const docs: YamlValue[] = [];
@@ -358,19 +408,20 @@ class YamlParser {
     return docs;
   }
   #err(msg: string): never {
-    throw new YamlParseError(msg, {
-      detail: msg,
-      format: 'yaml',
-      offset: this.#pos,
-      line: this.#line,
-      column: this.#col(),
-      source: new Uint8Array(0),
-    });
-  }
-  #col(): number {
-    let col = 1;
-    for (let i = this.#pos - 1; i >= 0 && this.#src[i] !== '\n'; i--) col++;
-    return col;
+    const src = this.#src;
+    const raw = this.#raw;
+    if (raw === undefined) {
+      const lineEnd = src.indexOf('\n', this.#pos);
+      if (src.lastIndexOf('\r', lineEnd === -1 ? src.length : lineEnd) !== -1) throw SAW_CR;
+      throw parseErrorAt(src, this.#pos, msg, { format: 'yaml' }, YamlParseError);
+    }
+    // Map the normalized offset back onto the caller's text (only CRLF
+    // changed length).
+    let at = 0;
+    for (let i = 0; i < this.#pos; i++, at++) {
+      if (raw.charCodeAt(at) === 0x0d && raw.charCodeAt(at + 1) === 0x0a) at++;
+    }
+    throw parseErrorAt(raw, at, msg, { format: 'yaml' }, YamlParseError);
   }
   #currentCol(): number {
     let i = this.#pos;
@@ -382,7 +433,6 @@ class YamlParser {
   }
   #eat(): string {
     const ch = this.#src[this.#pos]!;
-    if (ch === '\n') this.#line++;
     this.#pos++;
     return ch;
   }
@@ -400,7 +450,6 @@ class YamlParser {
   #skipLine(): void {
     while (this.#pos < this.#src.length && this.#src[this.#pos] !== '\n') this.#pos++;
     if (this.#pos < this.#src.length) {
-      this.#line++;
       this.#pos++;
     }
   }
@@ -415,12 +464,10 @@ class YamlParser {
         continue;
       }
       if (ch === '\n') {
-        this.#line++;
         this.#pos++;
         continue;
       }
       if (ch === '\r' && this.#src[this.#pos + 1] === '\n') {
-        this.#line++;
         this.#pos += 2;
         continue;
       }
@@ -474,11 +521,17 @@ class YamlParser {
     if (this.#atEnd()) return null;
     return this.#parseValue(0, false);
   }
+  #enterCollection(): void {
+    if (this.#depth > this.#maxDepth) this.#err(`nesting depth exceeds ${this.#maxDepth}`);
+  }
   #parseValue(indent: number, inFlow: boolean): YamlValue {
     this.#skipSpaces();
     if (this.#atEnd()) return null;
     // Alias: complete node, no properties allowed
     if (this.#peek() === '*') return this.#resolveAlias();
+    // Every nested collection recurses through here; each collection parser
+    // checks the count, so it bounds the stack for block and flow nesting.
+    this.#depth++;
     // Properties: &anchor and/or !!tag (either order, zero or one of each)
     const { anchor, tag } = this.#parseProperties();
     // After properties, skip past any trailing comment or newline to reach value
@@ -511,10 +564,12 @@ class YamlParser {
       value = this.#parseBlockScalar(valueIndent, 'literal');
     } else if (ch === '>') {
       value = this.#parseBlockScalar(valueIndent, 'folded');
-    } else if (ch === "'") {
-      value = this.#parseSingleQuoted();
-    } else if (ch === '"') {
-      value = this.#parseDoubleQuoted();
+    } else if (
+      (ch === "'" || ch === '"') &&
+      // A quoted scalar followed by `: ` is the first key of a block mapping.
+      (inFlow || this.#findBlockMappingColon(valueIndent) === -1)
+    ) {
+      value = ch === "'" ? this.#parseSingleQuoted() : this.#parseDoubleQuoted();
     } else {
       const colonPos = !inFlow ? this.#findBlockMappingColon(valueIndent) : -1;
       if (colonPos !== -1) {
@@ -525,6 +580,7 @@ class YamlParser {
     }
     if (tag !== undefined) value = this.#applyTag(tag, value);
     if (anchor !== undefined) this.#bindAnchor(anchor, value);
+    this.#depth--;
     return value;
   }
   // Parses zero or one &anchor and zero or one !!tag in either order.
@@ -748,7 +804,11 @@ class YamlParser {
       if (c === '\n' || c === '\r') return -1;
       if (c === ':' && (this.#src[i + 1] === ' ' || this.#src[i + 1] === '\n' || !this.#src[i + 1]))
         return i;
-      if (c === '"' || c === "'") {
+      // ` #` starts a comment, whose text may contain `: `.
+      if (c === '#' && (this.#src[i - 1] === ' ' || this.#src[i - 1] === '\t')) return -1;
+      // Only a quote that opens the node starts a quoted scalar; one inside
+      // plain text (`don't: x`) is literal.
+      if ((c === '"' || c === "'") && i === this.#pos) {
         const q = c;
         i++;
         while (i < this.#src.length && this.#src[i] !== q) {
@@ -763,6 +823,7 @@ class YamlParser {
     return -1;
   }
   #parseBlockMap(indent: number): YamlMapping | Map<unknown, YamlValue> {
+    this.#enterCollection();
     let map: YamlMapping | Map<unknown, YamlValue> = {};
     const seenKeys = new Map<string, true>();
     while (!this.#atEnd()) {
@@ -836,11 +897,15 @@ class YamlParser {
           break;
         }
         const nextIndent = this.#lineIndent();
-        if (nextIndent <= colIndent) {
+        if (nextIndent === colIndent && this.#atSequenceEntry()) {
+          // A block sequence may sit at its parent key's indentation.
+          value = this.#parseBlockSeq(colIndent);
+        } else if (nextIndent <= colIndent) {
           if (!isMerge) map = this.#insertMappingEntry(map, key, null);
           continue;
+        } else {
+          value = this.#parseValue(nextIndent, false);
         }
-        value = this.#parseValue(nextIndent, false);
       } else {
         value = this.#parseValue(colIndent, false);
         this.#skipSpaces();
@@ -853,6 +918,11 @@ class YamlParser {
       }
     }
     return map;
+  }
+  // Whether the cursor (at the first content of a line) starts a `- ` entry.
+  #atSequenceEntry(): boolean {
+    const next = this.#peek(1);
+    return this.#peek() === '-' && (next === ' ' || next === '\n' || next === '');
   }
   #parseKey(): string {
     const ch = this.#peek();
@@ -874,6 +944,7 @@ class YamlParser {
     return this.#src.slice(start, this.#pos).trim();
   }
   #parseBlockSeq(indent: number): YamlValue[] {
+    this.#enterCollection();
     const arr: YamlValue[] = [];
     while (!this.#atEnd()) {
       this.#skipWsAndComments();
@@ -890,8 +961,9 @@ class YamlParser {
       this.#skipSpaces();
       if (this.#src[this.#pos] === '\n' || this.#src[this.#pos] === '\r' || this.#atEnd()) {
         this.#skipWsAndComments();
-        const nextIndent = this.#lineIndent();
-        value = this.#atEnd() ? null : this.#parseValue(nextIndent, false);
+        const nextIndent = this.#atEnd() ? -1 : this.#lineIndent();
+        // An entry with nothing nested deeper (`-` then a sibling) is null.
+        value = nextIndent <= colIndent ? null : this.#parseValue(nextIndent, false);
       } else {
         const inlineIndent = this.#currentCol();
         value = this.#parseValue(inlineIndent, false);
@@ -903,6 +975,7 @@ class YamlParser {
     return arr;
   }
   #parseFlowSeq(): YamlValue[] {
+    this.#enterCollection();
     this.#pos++;
     const arr: YamlValue[] = [];
     this.#skipWsAndComments();
@@ -927,6 +1000,7 @@ class YamlParser {
     this.#err('unterminated flow sequence');
   }
   #parseFlowMap(): YamlMapping | Map<unknown, YamlValue> {
+    this.#enterCollection();
     this.#pos++;
     let map: YamlMapping | Map<unknown, YamlValue> = {};
     const seenKeys = new Map<string, true>();
@@ -1012,7 +1086,6 @@ class YamlParser {
       } else this.#pos++;
     }
     if (!this.#atEnd()) {
-      this.#line++;
       this.#pos++;
     }
     const lines: string[] = [];
@@ -1028,7 +1101,6 @@ class YamlParser {
       if (this.#src[this.#pos] === '\n' || this.#src[this.#pos] === '\r' || this.#atEnd()) {
         lines.push('');
         if (!this.#atEnd()) {
-          this.#line++;
           this.#pos++;
         }
         trailingEmpty++;
@@ -1046,7 +1118,6 @@ class YamlParser {
         this.#pos++;
       }
       if (!this.#atEnd()) {
-        this.#line++;
         this.#pos++;
       }
       lines.push(line);
@@ -1090,7 +1161,6 @@ class YamlParser {
         }
         return s;
       }
-      if (ch === '\n') this.#line++;
       s += ch;
       this.#pos++;
     }
@@ -1147,14 +1217,12 @@ class YamlParser {
             break;
           }
           case '\n':
-            this.#line++;
             break;
           default:
             s += esc;
         }
         continue;
       }
-      if (ch === '\n') this.#line++;
       s += ch;
       this.#pos++;
     }

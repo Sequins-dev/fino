@@ -353,3 +353,45 @@ describe('fino:validate', () => {
     );
   });
 });
+describe('fino:validate schema normalization and inference', () => {
+  it('normalizeSchema() unwraps builders and passes raw JSON Schema through', async (t) => {
+    const { normalizeSchema } = await import('fino:validate');
+    const builder = v.object({ name: v.string() });
+    t.equal(normalizeSchema(builder), builder.schema, 'builder normalizes to its schema object');
+    const raw = { type: 'object' };
+    t.equal(normalizeSchema(raw), raw, 'raw JSON Schema is returned unchanged');
+    // Builders from another Realm's module copy fail `instanceof`, so detection is structural.
+    const foreign = { schema: { type: 'string' }, parse() {}, safeParse() {} };
+    t.equal(normalizeSchema(foreign as never), foreign.schema, 'structural builder detection');
+    // A plain JSON Schema may carry a non-standard "schema" keyword of its own.
+    const keyword = { type: 'object', schema: { type: 'string' } };
+    t.equal(normalizeSchema(keyword), keyword, 'schema keyword alone is not a builder');
+  });
+
+  it('compile() and parse() accept a compiled validator instead of treating it as an empty schema', async (t) => {
+    const { compile, parse, safeParse } = await import('fino:validate');
+    const compiled = compile(v.object({ port: v.integer() }));
+    t.throws(() => parse(compiled, { port: 'x' }), /port: expected integer/);
+    t.equal(safeParse(compiled, { port: 1 }).success, true);
+    t.equal(compile(compiled).schema, compiled.schema, 'recompiling reuses the same JSON Schema');
+  });
+
+  it('v.object() infers required and optional property types', (t) => {
+    const schema = v.object({
+      name: v.string(),
+      age: v.integer().optional(),
+      raw: { type: 'boolean' },
+    });
+    const value = schema.parse({ name: 'Ada', raw: true });
+    // Compile-time contract: `name` is a string, `age` optional, raw schemas unknown.
+    const name: string = value.name;
+    const age: number | undefined = value.age;
+    const raw: unknown = value.raw;
+    // @ts-expect-error `name` is required in the inferred type.
+    const missing: typeof value = { raw: true };
+    void missing;
+    t.equal(name, 'Ada');
+    t.equal(age, undefined);
+    t.equal(raw, true);
+  });
+});

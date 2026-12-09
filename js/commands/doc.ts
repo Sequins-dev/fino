@@ -41,9 +41,9 @@ import { DiskFileSystem } from '../file/fs.ts';
 import { Task, type TaskContext } from '../task.ts';
 import { cwd } from '../process.ts';
 import {
-  parseMarkdown,
-  renderMarkdown,
-  renderMarkdownInline,
+  parse as parseMarkdown,
+  renderHtml,
+  renderInlineHtml,
   type MarkdownNode,
   type MarkdownOptions,
 } from '../format/markdown.ts';
@@ -1957,28 +1957,27 @@ function renderDocHtml(doc: DocBlock, ctx: HtmlRenderContext, headingOffset: num
     return renderDocBlock(doc)
       .map((line) => {
         if (line.startsWith('@'))
-          return `<p class="tag">${renderMarkdownInline(line, markdownOptions)}</p>`;
+          return `<p class="tag">${renderInlineHtml(line, markdownOptions)}</p>`;
         if (line.trim() === '') return '';
-        return renderMarkdown(line, markdownOptions);
+        return renderHtml(line, markdownOptions);
       })
       .filter(Boolean)
       .join('\n');
   }
   return blocks
     .map((block) => {
-      if (block.kind === 'paragraph' && block.text)
-        return renderMarkdown(block.text, markdownOptions);
+      if (block.kind === 'paragraph' && block.text) return renderHtml(block.text, markdownOptions);
       if (block.kind === 'code') return renderCodeHtml(block.lang ?? '', block.code ?? '');
       if (block.kind === 'param') {
         const name = block.name ? ` <code>${escapeHtml(block.name)}</code>` : '';
-        return `<p class="tag">Parameter${name}: ${renderMarkdownInline(block.description ?? '', markdownOptions)}</p>`;
+        return `<p class="tag">Parameter${name}: ${renderInlineHtml(block.description ?? '', markdownOptions)}</p>`;
       }
       if (block.kind === 'returns')
-        return `<p class="tag">Returns: ${renderMarkdownInline(block.description ?? '', markdownOptions)}</p>`;
+        return `<p class="tag">Returns: ${renderInlineHtml(block.description ?? '', markdownOptions)}</p>`;
       if (block.kind === 'throws')
-        return `<p class="tag">Throws: ${renderMarkdownInline(block.description ?? '', markdownOptions)}</p>`;
+        return `<p class="tag">Throws: ${renderInlineHtml(block.description ?? '', markdownOptions)}</p>`;
       if (block.description)
-        return `<p class="tag">${renderMarkdownInline(block.description, markdownOptions)}</p>`;
+        return `<p class="tag">${renderInlineHtml(block.description, markdownOptions)}</p>`;
       return '';
     })
     .filter(Boolean)
@@ -2101,7 +2100,7 @@ function toHtmlModule(api: ApiDoc, moduleDoc: ModuleDoc): HtmlModule {
     href,
     exportCount: moduleDoc.exports.length,
     summary,
-    summaryHtml: renderMarkdownInline(summary, { resolveLink: buildLinkResolver(api, moduleDoc) }),
+    summaryHtml: renderInlineHtml(summary, { resolveLink: buildLinkResolver(api, moduleDoc) }),
     docHtml: renderDocHtml(moduleDoc.doc, ctx, 1),
     symbolIndexHtml,
     hasSymbolIndex: symbolIndexHtml.length > 0,
@@ -2117,7 +2116,7 @@ function toHtmlGuide(api: ApiDoc, guide: GuideDoc): HtmlGuide {
     renderCode: (code, lang) => renderCodeHtml(lang, code),
   };
   const headings = collectGuideHeadings(markdown, markdownOptions);
-  const html = addGuideHeadingAnchors(renderMarkdown(markdown, markdownOptions), headings);
+  const html = addGuideHeadingAnchors(renderHtml(markdown, markdownOptions), headings);
   const pageIndexHtml = renderGuideHeadingIndexHtml(headings);
   return {
     id: slug(guide.id),
@@ -2147,7 +2146,7 @@ function collectGuideHeadings(markdown: string, options: MarkdownOptions): Guide
         headings.push({
           id: count === 0 ? base : `${base}-${count + 1}`,
           level,
-          titleHtml: renderMarkdownInline(node.text, options),
+          titleHtml: renderInlineHtml(node.text, options),
         });
       } else if (node.kind === 'blockquote') {
         visit(node.nodes);
@@ -2202,7 +2201,7 @@ async function renderReadmeHtml(api: ApiDoc): Promise<string> {
   if (!(await exists(readmePath)))
     return '<h1>API Documentation</h1>\n<p class="muted">No README.md found.</p>';
   const assets = new Map<string, SourceAssetRef>();
-  const html = renderMarkdown(await readTextFile(readmePath), {
+  const html = renderHtml(await readTextFile(readmePath), {
     headingOffset: 0,
     resolveLink: buildSourceLinkResolver(api, 'README.md', 'index.html', undefined, { assets }),
     renderCode: (code, lang) => renderCodeHtml(lang, code),

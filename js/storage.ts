@@ -11,6 +11,7 @@
  * provider methods.
  */
 import { concatBytes, copyBytes, encodeHex } from 'fino:bytes';
+import { httpSource, type RandomAccessSource } from 'fino:bytes/random-access';
 import { hmac, digest } from './internal/openssl.ts';
 import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
 import { FileSystem, type ByteWriter, type FileHandle } from 'internal:file/provider';
@@ -411,6 +412,40 @@ export class S3Client {
     const end = range.end === undefined ? '' : String(range.end);
     return await this.#request('GET', key, undefined, undefined, {
       range: `bytes=${String(range.start)}-${end}`,
+    });
+  }
+  /**
+   * Open an object as a `RandomAccessSource` for lazy positional reads.
+   *
+   * The source is `httpSource()` over SigV4-signed requests: `size()` issues
+   * one `HEAD`; each `read()` is a signed ranged `GET` for just that span (a
+   * server that ignores `Range` is downloaded once and sliced locally), and
+   * each request carries the caller's abort signal. The object's `ETag` is
+   * pinned on the `HEAD` and sent as `If-Match`, so a replaced object
+   * rejects with `SourceChangedError` instead of mixing versions. Pass the
+   * source to lazy readers such as `ParquetFile.open()` so only the footer and
+   * the needed chunks are downloaded. No request is made until the first call.
+   *
+   * ```ts no_run
+   * import { S3Client } from 'fino:storage';
+   * import { ParquetFile } from 'fino:data/parquet';
+   *
+   * const s3 = new S3Client({ region: 'us-east-1', bucket: 'lake', credentials });
+   * await using file = await ParquetFile.open(await s3.openSource('events/2026-12.parquet'));
+   * const fares = await file.read({ columns: ['fare'] });
+   * ```
+   */
+  async openSource(key: string): Promise<RandomAccessSource> {
+    return httpSource(this.#url(key), {
+      fetch: async (input, init) => {
+        const request = await signS3Request(new Request(input, init), {
+          region: this.#region,
+          credentials: this.#credentials,
+          now: this.#clock(),
+          payloadHash: 'UNSIGNED-PAYLOAD',
+        });
+        return await this.#fetch(request);
+      },
     });
   }
   /** Upload or replace an object. */

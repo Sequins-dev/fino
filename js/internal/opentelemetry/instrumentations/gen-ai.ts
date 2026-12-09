@@ -80,6 +80,7 @@ function usageAttributes(usage: GenAiUsage | undefined, includeProviderCache: bo
   return definedAttributes({
     'gen_ai.usage.input_tokens': usage.inputTokens,
     'gen_ai.usage.output_tokens': usage.outputTokens,
+    'gen_ai.usage.reasoning.output_tokens': usage.reasoningTokens,
     ...(includeProviderCache
       ? {
           'gen_ai.usage.cache_read.input_tokens': usage.cacheReadInputTokens,

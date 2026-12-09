@@ -93,7 +93,7 @@ function _isH2Preface(bytes: Uint8Array): boolean {
  *
  * `'http/1.1'` covers both plain TCP and TLS connections that did not negotiate
  * a newer protocol, `'h2'` is HTTP/2 (via the plaintext preface or ALPN), and
- * `'h3'` is HTTP/3 over QUIC. The value is surfaced on `HttpSession.protocol`
+ * `'h3'` is HTTP/3 over QUIC. The value is surfaced on `HttpServerConnection.protocol`
  * and on each `IncomingHttp`, so a handler can branch on it without inspecting
  * the transport directly.
  */
@@ -204,7 +204,7 @@ export interface ServeServer {
  * Underlying transport carrying a connection.
  *
  * `'tcp'` is plaintext TCP, `'tls'` is a TLS-terminated TCP connection, and
- * `'quic'` is the UDP/QUIC transport used by HTTP/3. `HttpSession.secure` is
+ * `'quic'` is the UDP/QUIC transport used by HTTP/3. `HttpServerConnection.secure` is
  * `true` for everything except `'tcp'`.
  */
 export type HttpTransport = 'tcp' | 'tls' | 'quic';
@@ -220,7 +220,7 @@ export type HttpHandlerResult = Response | WebSocketConnection | WebTransport;
  * Request/response handler for `serveHttp()`.
  *
  * Called once per request with the parsed `Request` and the connection's
- * `HttpSession`. It returns (or resolves to) a `HttpHandlerResult`. An unhandled
+ * `HttpServerConnection`. It returns (or resolves to) a `HttpHandlerResult`. An unhandled
  * rejection is turned into a bare `500` by the driver, so catch application
  * errors and return an explicit `Response` for them.
  *
@@ -235,15 +235,19 @@ export type HttpHandlerResult = Response | WebSocketConnection | WebTransport;
  */
 export type HttpRequestHandler = (
   request: Request,
-  session: HttpSession,
+  session: HttpServerConnection,
 ) => HttpHandlerResult | Promise<HttpHandlerResult>;
 /**
  * Per-connection metadata shared by every request on that connection.
  *
- * A session is created when a connection is dispatched and is passed to the
- * handler alongside each request. For accepted requests the same session object
- * is reachable through `AcceptedHttpRequest.session`, so all requests
- * multiplexed over one HTTP/2 or HTTP/3 connection observe an identical session.
+ * One object is created when a connection is dispatched and is passed to the
+ * handler (as its `session` argument) alongside each request. For accepted
+ * requests the same object is reachable through `AcceptedHttpRequest.session`,
+ * so all requests multiplexed over one HTTP/2 or HTTP/3 connection observe an
+ * identical value. In `fino:net/http/app` it is `ctx.connection`.
+ *
+ * This type was previously named `HttpSession`; that name is kept as a
+ * deprecated alias here and otherwise refers to the client session class.
  *
  * ```ts no_run
  * import { serveHttp } from 'fino:net/http/server';
@@ -254,7 +258,7 @@ export type HttpRequestHandler = (
  * });
  * ```
  */
-export interface HttpSession {
+export interface HttpServerConnection {
   /** Process-unique identifier for this connection, e.g. `http-session-7`. */
   readonly id: string;
   /** Negotiated wire protocol for the connection. */
@@ -273,7 +277,19 @@ export interface HttpSession {
   readonly closed: Promise<void>;
 }
 /**
- * TLS peer information exposed on `HttpSession.tls`.
+ * Deprecated name for `HttpServerConnection`.
+ *
+ * The server-side per-connection metadata type was originally called
+ * `HttpSession`, which collided with the unrelated client `HttpSession`
+ * class in `fino:net/http/client` (and made the `fino:net/http` barrel
+ * ambiguous). This alias keeps existing `fino:net/http/server` imports
+ * compiling; `fino:net/http` exports `HttpSession` as the client class.
+ *
+ * @deprecated Use `HttpServerConnection`.
+ */
+export type HttpSession = HttpServerConnection;
+/**
+ * TLS peer information exposed on `HttpServerConnection.tls`.
  *
  * This is an alias for the `TlsPeerInfo` produced by `fino:net/tls`, re-exported
  * here so consumers of the server API can name the type without importing the
@@ -296,7 +312,7 @@ export interface IncomingBase<TKind extends string> {
   /** Negotiated wire protocol for the connection. */
   readonly protocol: HttpProtocol;
   /** Metadata for the connection this request arrived on. */
-  readonly session: HttpSession;
+  readonly session: HttpServerConnection;
   /** TLS peer metadata for secure transports, or `null` for plain TCP. */
   readonly tls: TlsPeerInfo | null;
   /**
@@ -355,7 +371,7 @@ export interface AcceptedHttpRequest {
   /** Negotiated wire protocol for the connection. */
   readonly protocol: HttpProtocol;
   /** The connection's session; identical to the one handed to the handler. */
-  readonly session: HttpSession;
+  readonly session: HttpServerConnection;
   /**
    * Send the reply for this request. Must be called exactly once; throws if
    * called again.
@@ -428,7 +444,7 @@ export type IncomingHttp =
  * Accept-based handler passed to `serve()`.
  *
  * Invoked once per incoming connection attempt with the `IncomingHttp` and its
- * `HttpSession`. The handler must resolve the incoming exactly once — accept and
+ * `HttpServerConnection`. The handler must resolve the incoming exactly once — accept and
  * respond, or reject — before it returns; failing to decide, or accepting a
  * request without responding, is turned into a `500` by the driver.
  *
@@ -447,7 +463,7 @@ export type IncomingHttp =
  */
 export type ServerAcceptHandler = (
   incoming: IncomingHttp,
-  session: HttpSession,
+  session: HttpServerConnection,
 ) => void | Promise<void>;
 let _sessionSeq = 0;
 function _makeSession(
@@ -458,7 +474,7 @@ function _makeSession(
     remoteAddress?: unknown;
     tls?: TlsPeerInfo | null;
   },
-): HttpSession {
+): HttpServerConnection {
   return {
     id: `http-session-${++_sessionSeq}`,
     protocol,
@@ -919,7 +935,7 @@ export function serve(options: ServeOptions, handler: ServerAcceptHandler): Serv
  *
  * This is the convenience wrapper over `serve()`: instead of the accept-based
  * protocol, your handler receives the parsed `Request` and the connection's
- * `HttpSession` and returns a `HttpHandlerResult`. Ordinary requests are
+ * `HttpServerConnection` and returns a `HttpHandlerResult`. Ordinary requests are
  * accepted and responded to automatically; anything that arrives as a WebSocket
  * or WebTransport upgrade attempt is rejected with a default response, since
  * those flows require the accept-based `serve()` API. All listener, TLS, HTTP/2,

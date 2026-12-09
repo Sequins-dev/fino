@@ -68,7 +68,7 @@ import {
   _closeHttp3WebTransportFromPeer,
   _fromHttp3WebTransport,
 } from '../../../../net/http/webtransport.ts';
-import { buildWireRequest } from '../../../../net/http/index.ts';
+import { buildWireRequest, isResponse } from '../../../../net/http/index.ts';
 import { quicIncomingStreamHook } from '../../quic/endpoint.ts';
 import { publishNetworkTopic } from '../../quic/core.ts';
 import { traceServerRequest } from '../server-telemetry.ts';
@@ -743,9 +743,9 @@ export class H3ServerDriver {
           req,
           '3',
           async () => handler(req, context),
-          (value) => (value instanceof Response ? value.status : undefined),
+          (value) => (isResponse(value) ? value.status : undefined),
         );
-        if (!(result instanceof Response)) throw new TypeError('handler did not return a Response');
+        if (!isResponse(result)) throw new TypeError('handler did not return a Response');
         response = result;
       } catch {
         response = new Response('Internal Server Error', { status: 500 });

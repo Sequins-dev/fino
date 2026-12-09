@@ -281,6 +281,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:bytes", "bytes"),
     source_builtin!("fino:bytes/cursor", "bytes/cursor"),
     source_builtin!("fino:bytes/checksum", "bytes/checksum"),
+    source_builtin!("fino:bytes/random-access", "bytes/random-access"),
     source_builtin!("internal:serial-executor", "internal/serial-executor"),
     source_builtin!("internal:reorder-buffer", "internal/reorder-buffer"),
     source_builtin!("internal:map-concurrent", "internal/map-concurrent"),
@@ -630,6 +631,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:net/http/server", "net/http/server"),
     source_builtin!("internal:net/http/stream", "internal/net/http/stream"),
     source_builtin!(
+        "internal:net/http/conditional",
+        "internal/net/http/conditional"
+    ),
+    source_builtin!("internal:net/http/mime", "internal/net/http/mime"),
+    source_builtin!(
         "internal:net/http/server-telemetry",
         "internal/net/http/server-telemetry"
     ),
@@ -669,6 +675,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:net/http/h3/client", "internal/net/http/h3/client"),
     source_builtin!("internal:net/http/h3", "net/http/h3"),
     source_builtin!("internal:net/http/pool", "internal/net/http/pool"),
+    source_builtin!(
+        "internal:net/http/client-timeouts",
+        "internal/net/http/client-timeouts"
+    ),
     source_builtin!("fino:net/http/eventstream", "net/http/eventstream"),
     source_builtin!("fino:net/http/eventsource", "globals/eventsource"),
     source_builtin!("fino:net/http/websocket", "net/http/websocket"),
@@ -834,6 +844,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:opentelemetry/sdk", "opentelemetry/sdk"),
     source_builtin!("fino:parsing/scanner", "parsing/scanner"),
     source_builtin!("fino:retry", "retry"),
+    source_builtin!("fino:ratelimit", "ratelimit"),
     source_builtin!("fino:semver", "semver"),
     source_builtin!("fino:uuid", "uuid"),
     source_builtin!("fino:tensor", "tensor"),
@@ -932,6 +943,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:data/arrow/cdata", "data/arrow/cdata"),
     source_builtin!("fino:data/dataset", "data/dataset"),
     source_builtin!("fino:data/frame", "data/frame"),
+    source_builtin!("fino:data/schema", "data/schema"),
     source_builtin!("fino:data/parquet", "data/parquet/index"),
     source_builtin!("internal:data/parquet/types", "data/parquet/types"),
     source_builtin!("internal:data/parquet/metadata", "data/parquet/metadata"),
@@ -968,6 +980,8 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:model/hub/cache", "internal/model/hub/cache"),
     source_builtin!("internal:model/hub/lockfile", "internal/model/hub/lockfile"),
     source_builtin!("internal:model/hub/download", "internal/model/hub/download"),
+    source_builtin!("internal:text/stop", "internal/text/stop"),
+    source_builtin!("internal:llm/sampling", "internal/llm/sampling"),
     source_builtin!("fino:text/tokenizer", "text/tokenizer"),
     source_builtin!(
         "internal:text/tokenizer/normalized",
@@ -1082,6 +1096,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:tensor/safetensors", "internal/tensor/safetensors"),
     source_builtin!("internal:tensor/io", "internal/tensor/io"),
+    source_builtin!("internal:tensor/checkpoint", "internal/tensor/checkpoint"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",
@@ -1210,6 +1225,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:ai/tools", "ai/tools"),
     source_builtin!("fino:ai/threads", "ai/threads"),
     source_builtin!("fino:ai/subagents", "ai/subagents"),
+    source_builtin!("fino:ai/agent-workflow", "ai/agent-workflow"),
     source_builtin!("fino:ai/cache", "ai/cache"),
     source_builtin!("fino:ai/agent", "ai/agent"),
     source_builtin!("fino:ai/memory", "ai/memory"),

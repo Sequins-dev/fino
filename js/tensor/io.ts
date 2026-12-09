@@ -91,10 +91,37 @@
  * Reading accepts any valid file, including one whose tensors are not aligned
  * or are in any order; each tensor's bytes are copied rather than viewed.
  *
+ * ## Reading tensor by tensor, and sharded checkpoints
+ *
+ * `openSafetensors(path)` validates a file's header and returns a
+ * {@link SafetensorsFile} that reads any one tensor with positioned reads,
+ * into a new buffer or the caller's (`readTensor`), or into a new tensor
+ * (`loadTensor`). Nothing but the header is read until a tensor is asked
+ * for, so a large model can be placed one tensor at a time, straight into
+ * its destination.
+ *
+ * `openSafetensorsCheckpoint(path)` opens a model's weights as transformers
+ * saves them: one `.safetensors` file, or shards joined by a
+ * `model.safetensors.index.json`. Given a directory, it uses
+ * `model.safetensors` if present and the index otherwise. The index is
+ * checked like a header:
+ *
+ * - each shard must be a plain `.safetensors` file name beside it;
+ * - every shard's header is read and validated at open;
+ * - each shard must hold exactly the tensors the index maps to it, so no
+ *   tensor is missing, unlisted, or in two shards.
+ *
+ * ```ts no_run
+ * import { openSafetensorsCheckpoint } from 'fino:tensor/io';
+ *
+ * await using checkpoint = await openSafetensorsCheckpoint('./my-model');
+ * for (const info of checkpoint.tensors) console.log(info.name, info.dtype, info.shape);
+ * using embed = await checkpoint.loadTensor('model.embed_tokens.weight');
+ * ```
+ *
  * ## Not supported
  *
- * Reading only some tensors of a file, sharded checkpoints, memory mapping,
- * and the safetensors dtypes fino:tensor has no dtype for (`I8`, `I16`,
+ * Memory mapping, and the safetensors dtypes fino:tensor has no dtype for (`I8`, `I16`,
  * `U16`, `U32`, `U64`, and the 8-, 6-, and 4-bit floats) are not supported.
  * Optimizer state is plain data plus tensors: save its tensors here and the
  * rest as JSON.
@@ -113,4 +140,17 @@ export type {
   SaveSafetensorsOptions,
 } from 'internal:tensor/io';
 export { SafetensorsError } from 'internal:tensor/safetensors';
+export {
+  INDEX_FILE,
+  SINGLE_FILE,
+  SafetensorsCheckpoint,
+  SafetensorsFile,
+  openSafetensors,
+  openSafetensorsCheckpoint,
+} from 'internal:tensor/checkpoint';
+export type {
+  LoadTensorOptions,
+  OpenSafetensorsOptions,
+  SafetensorsTensorInfo,
+} from 'internal:tensor/checkpoint';
 export type { SafetensorsErrorCode, SafetensorsLimits } from 'internal:tensor/safetensors';

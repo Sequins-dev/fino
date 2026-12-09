@@ -6,11 +6,9 @@
  * out on disk (BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE, BYTE_ARRAY,
  * FIXED_LEN_BYTE_ARRAY) and an optional annotation says what they mean
  * (string, decimal, timestamp, …). Arrow has a single type per column. This
- * module owns the mapping in both directions: `arrowTypeToParquet`,
- * `arrowFieldToElement`, and `arrowSchemaToParquet` turn Arrow fields into
- * the `SchemaElement` list the writer Thrift-encodes into the footer, while
- * `parquetLeafToArrow` and `parquetSchemaToArrow` turn a decoded footer
- * schema back into Arrow.
+ * module owns the leaf mapping in both directions: `arrowTypeToParquet` gives
+ * the physical type and annotations the writer Thrift-encodes into the footer,
+ * while `parquetLeafToArrow` turns a decoded footer leaf back into Arrow.
  *
  * Each mapping also yields a pair of `ValueConverter`s, bundled with the
  * physical layout and Dremel level bounds into a `ColumnDescriptor`: `decode`
@@ -23,23 +21,22 @@
  * legacy `ConvertedType`; when writing, both are emitted where an equivalent
  * exists so pre-logical-type readers stay compatible.
  *
- * Only flat columns are handled here. Nested group columns (struct, list,
- * map) are handled by `internal:data/parquet/nested`, which reuses
- * `arrowTypeToParquet` and `parquetLeafToArrow` for its leaves.
+ * Schema trees (flat or nested group columns: struct, list, map) are walked by
+ * `internal:data/parquet/nested`, which uses `arrowTypeToParquet` and
+ * `parquetLeafToArrow` for each leaf.
  *
  * ```ts no_run
- * import { arrowSchemaToParquet, parquetSchemaToArrow } from 'internal:data/parquet/schema';
- * import { Schema, Field, int64, utf8 } from 'fino:data/arrow';
+ * import { arrowTypeToParquet, parquetLeafToArrow } from 'internal:data/parquet/schema';
+ * import { timestamp, TimeUnit } from 'fino:data/arrow';
  *
- * const arrow = new Schema([
- *   new Field('id', int64(), false),
- *   new Field('name', utf8(), true),
- * ]);
- * const { elements, columns } = arrowSchemaToParquet(arrow);
- * // elements → footer schema list; columns → descriptors for the writer
- *
- * const back = parquetSchemaToArrow(elements);
- * // back.schema is equivalent to `arrow`
+ * const info = arrowTypeToParquet(timestamp(TimeUnit.MICROSECOND, 'UTC'));
+ * // info.physicalType → INT64, info.logicalType → TIMESTAMP(isAdjustedToUTC)
+ * const { type } = parquetLeafToArrow({
+ *   name: 'ts',
+ *   type: info.physicalType,
+ *   logicalType: info.logicalType,
+ * });
+ * // type is timestamp(µs, 'UTC') again
  * ```
  *
  * Reference: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md
@@ -47,8 +44,7 @@
  * @internal
  */
 import {
-  Field,
-  Schema,
+  type Field,
   TimeUnit,
   type DataType,
   bool,
@@ -60,6 +56,7 @@ import {
   uint16,
   uint32,
   uint64,
+  intType,
   float16,
   float32,
   float64,
@@ -111,16 +108,16 @@ const identity: ValueConverter = (v) => v;
  * where it sits in the schema tree, its physical layout, its Dremel level
  * bounds, and the value converters bridging to Arrow.
  *
- * Descriptors come out of `arrowSchemaToParquet` / `parquetSchemaToArrow` for
- * flat schemas and out of `internal:data/parquet/nested` for nested ones. The
+ * Descriptors come out of `internal:data/parquet/nested` (`collectLeaves`) for
+ * both flat and nested schemas. The
  * column reader hands back raw physical values and levels; applying `decode`
  * and resolving nulls against `maxDefinitionLevel` is the caller's job.
  *
  * ```ts no_run
- * import { parquetSchemaToArrow } from 'internal:data/parquet/schema';
+ * import { collectLeaves, schemaElementsToNodes } from 'internal:data/parquet/nested';
  *
- * const { columns } = parquetSchemaToArrow(footerSchemaElements);
- * const col = columns[0]!;
+ * const { nodes } = schemaElementsToNodes(footerSchemaElements);
+ * const col = collectLeaves(nodes[0]!)[0]!;
  * let vi = 0;
  * const out = page.defLevels.map((def) =>
  *   def === col.maxDefinitionLevel ? col.decode(page.values[vi++]) : null);
@@ -450,112 +447,6 @@ function intConverted(bitWidth: number, signed: boolean): number {
         ? ConvertedType.UINT_32
         : ConvertedType.UINT_64;
 }
-/**
- * Build the Parquet `SchemaElement` and type info for one flat Arrow field.
- *
- * The element carries the physical type and annotations from
- * `arrowTypeToParquet` plus a repetition of OPTIONAL for nullable fields and
- * REQUIRED otherwise. 32-bit decimals also populate the element's legacy
- * top-level `scale`/`precision` fields; wider decimals carry precision and
- * scale only in their annotations. Throws a `ParquetError` (via
- * `arrowTypeToParquet`) if the field's type is nested or has no Parquet
- * equivalent.
- *
- * ```ts no_run
- * import { arrowFieldToElement } from 'internal:data/parquet/schema';
- * import { Field, utf8 } from 'fino:data/arrow';
- *
- * const { element, info } = arrowFieldToElement(new Field('name', utf8(), true));
- * // element → { name: 'name', type: PType.BYTE_ARRAY,
- * //             repetitionType: Repetition.OPTIONAL, logicalType: { kind: 'string' }, ... }
- * ```
- *
- * @internal
- */
-export function arrowFieldToElement(field: Field): {
-  element: SchemaElement;
-  info: ParquetTypeInfo;
-} {
-  const info = arrowTypeToParquet(field.type);
-  return {
-    element: {
-      name: field.name,
-      type: info.physicalType,
-      typeLength: info.typeLength,
-      repetitionType: field.nullable ? Repetition.OPTIONAL : Repetition.REQUIRED,
-      convertedType: info.convertedType,
-      scale: (
-        info as {
-          scale?: number;
-        }
-      ).scale,
-      precision: (
-        info as {
-          precision?: number;
-        }
-      ).precision,
-      logicalType: info.logicalType,
-    },
-    info,
-  };
-}
-/**
- * Build the Parquet `SchemaElement` list and column descriptors for a flat
- * Arrow schema.
- *
- * The returned `elements` start with the root group (named `schema`, carrying
- * `numChildren`) followed by one leaf element per field in field order — the
- * exact list the writer Thrift-encodes into the file footer. Each field also
- * yields a `ColumnDescriptor` with `maxDefinitionLevel` 1 for nullable fields
- * (0 otherwise) and `maxRepetitionLevel` 0.
- *
- * Throws a `ParquetError` if any field is nested or otherwise unmappable;
- * schemas containing struct/list/map fields go through
- * `internal:data/parquet/nested` instead.
- *
- * ```ts no_run
- * import { arrowSchemaToParquet } from 'internal:data/parquet/schema';
- * import { Schema, Field, int64, utf8 } from 'fino:data/arrow';
- *
- * const { elements, columns } = arrowSchemaToParquet(new Schema([
- *   new Field('id', int64(), false),
- *   new Field('name', utf8(), true),
- * ]));
- * // elements: [root, id, name] — ready for the footer
- * // columns[1].path → ['name'], columns[1].maxDefinitionLevel → 1
- * ```
- */
-export function arrowSchemaToParquet(schema: Schema): {
-  elements: SchemaElement[];
-  columns: ColumnDescriptor[];
-} {
-  const elements: SchemaElement[] = [
-    {
-      name: 'schema',
-      numChildren: schema.fields.length,
-    },
-  ];
-  const columns: ColumnDescriptor[] = [];
-  for (const field of schema.fields) {
-    const { element, info } = arrowFieldToElement(field);
-    elements.push(element);
-    columns.push({
-      name: field.name,
-      path: [field.name],
-      physicalType: info.physicalType,
-      typeLength: info.typeLength,
-      maxDefinitionLevel: field.nullable ? 1 : 0,
-      maxRepetitionLevel: 0,
-      arrowField: field,
-      decode: info.decode,
-      encode: info.encode,
-    });
-  }
-  return {
-    elements,
-    columns,
-  };
-}
 // --- Parquet -> Arrow ------------------------------------------------------
 /**
  * Map a Parquet leaf `SchemaElement` to an Arrow type plus value converters.
@@ -633,7 +524,7 @@ export function parquetLeafToArrow(el: SchemaElement): {
         };
       if (logical?.kind === 'integer')
         return {
-          type: intFromWidth(logical.integer!.bitWidth, logical.integer!.isSigned),
+          type: intType(logical.integer!.bitWidth, logical.integer!.isSigned),
           decode: identity,
           encode: identity,
         };
@@ -695,7 +586,7 @@ export function parquetLeafToArrow(el: SchemaElement): {
         };
       if (logical?.kind === 'integer')
         return {
-          type: intFromWidth(logical.integer!.bitWidth, logical.integer!.isSigned),
+          type: intType(logical.integer!.bitWidth, logical.integer!.isSigned),
           decode: identity,
           encode: identity,
         };
@@ -779,23 +670,6 @@ export function parquetLeafToArrow(el: SchemaElement): {
       throw new ParquetError(`Parquet physical type ${el.type} is not supported`);
   }
 }
-function intFromWidth(bitWidth: number, signed: boolean): DataType {
-  if (signed)
-    return bitWidth === 8
-      ? int8()
-      : bitWidth === 16
-        ? int16()
-        : bitWidth === 32
-          ? int32()
-          : int64();
-  return bitWidth === 8
-    ? uint8()
-    : bitWidth === 16
-      ? uint16()
-      : bitWidth === 32
-        ? uint32()
-        : uint64();
-}
 function intFromConverted(converted: number): DataType {
   switch (converted) {
     case ConvertedType.INT_8:
@@ -822,62 +696,5 @@ function timestampFromUnit(unitId: number, isUtc: boolean): DataType {
         ? TimeUnit.NANOSECOND
         : TimeUnit.MICROSECOND;
   return timestamp(unit, isUtc ? 'UTC' : null);
-}
-/**
- * Build the Arrow schema and column descriptors from a Parquet
- * `SchemaElement` list.
- *
- * Expects the footer's flattened schema: the root element first, followed by
- * its `numChildren` leaves. Every leaf whose repetition is not REQUIRED
- * becomes a nullable Arrow field with `maxDefinitionLevel` 1.
- *
- * Handles flat schemas only. Throws a `ParquetError` when the list is empty
- * or truncated, or when it contains a group column — nested schemas must be
- * parsed with `internal:data/parquet/nested` instead.
- *
- * ```ts no_run
- * import { parquetSchemaToArrow } from 'internal:data/parquet/schema';
- *
- * const { schema, columns } = parquetSchemaToArrow(footer.schema);
- * schema.fields.map((f) => `${f.name}: ${f.type.kind}`);
- * // e.g. ['id: int', 'name: utf8']
- * ```
- */
-export function parquetSchemaToArrow(elements: SchemaElement[]): {
-  schema: Schema;
-  columns: ColumnDescriptor[];
-} {
-  if (elements.length === 0) throw new ParquetError('empty Parquet schema');
-  const root = elements[0]!;
-  const numChildren = root.numChildren ?? 0;
-  const fields: Field[] = [];
-  const columns: ColumnDescriptor[] = [];
-  let i = 1;
-  for (let c = 0; c < numChildren; c++) {
-    const el = elements[i];
-    if (el === undefined) throw new ParquetError('truncated Parquet schema');
-    if ((el.numChildren ?? 0) > 0)
-      throw new ParquetError(`nested column '${el.name}' requires the nested reader`);
-    const { type, decode, encode } = parquetLeafToArrow(el);
-    const nullable = el.repetitionType !== Repetition.REQUIRED;
-    const field = new Field(el.name, type, nullable);
-    fields.push(field);
-    columns.push({
-      name: el.name,
-      path: [el.name],
-      physicalType: el.type ?? PType.BYTE_ARRAY,
-      typeLength: el.typeLength,
-      maxDefinitionLevel: nullable ? 1 : 0,
-      maxRepetitionLevel: 0,
-      arrowField: field,
-      decode,
-      encode,
-    });
-    i++;
-  }
-  return {
-    schema: new Schema(fields),
-    columns,
-  };
 }
 void LogicalTypeId;

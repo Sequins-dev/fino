@@ -40,9 +40,11 @@
  * ```
  */
 import { collectBytes } from 'fino:bytes';
+import { readLines } from 'internal:stream/text';
 import { parseStream, type CsvParseOptions } from 'fino:format/csv';
-import { RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
-import { readParquet } from 'fino:data/parquet';
+import { ArrowFile, RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
+import { ParquetFile, readParquet } from 'fino:data/parquet';
+import { isRandomAccessSource, type RandomAccessSource } from 'fino:bytes/random-access';
 import type { Database, SqlValue } from 'fino:database/sqlite';
 import { Realm, type RealmOptions } from 'fino:realm';
 
@@ -1200,6 +1202,9 @@ export function csvDataset(
   );
 }
 
+/** Default `maxLineLength` for `jsonlDataset`: 64 Mi UTF-16 code units. */
+const DEFAULT_JSONL_MAX_LINE_LENGTH = 64 * 1024 * 1024;
+
 /**
  * JSON Lines parsing options.
  */
@@ -1208,36 +1213,53 @@ export interface JsonlDatasetOptions {
   reviver?: (this: unknown, key: string, value: unknown) => unknown;
   /** Ignore blank or whitespace-only lines. Defaults to `true`. */
   skipEmptyLines?: boolean;
+  /**
+   * Maximum length of one line in UTF-16 code units, excluding its terminator.
+   *
+   * Defaults to 64 Mi. A longer line (including a source that never emits a
+   * newline) fails the traversal with `RangeError` instead of buffering
+   * without bound. Pass `Infinity` to disable the limit for trusted input.
+   */
+  maxLineLength?: number;
 }
 
 /**
  * Stream newline-delimited JSON values across arbitrary UTF-8 chunk boundaries.
  *
- * Each non-empty line is parsed independently. A final line does not require a
- * trailing newline.
+ * Lines are framed by the shared `readLines` transform from `fino:stream`:
+ * LF or CRLF terminate a line, a final line does not require a trailing
+ * newline, and the unfinished line is bounded by `maxLineLength`. Each
+ * non-empty line is parsed independently; a malformed line throws
+ * `SyntaxError` naming its 1-based line number, with the `JSON.parse` error as
+ * `cause`. Early return closes the underlying byte source.
+ *
+ * ```ts no_run
+ * import { jsonlDataset } from 'fino:data/dataset';
+ *
+ * for await (const row of jsonlDataset('{"id":1}\n{"id":2}\n')) console.log(row);
+ * ```
  */
 export function jsonlDataset<T = unknown>(
   source: ByteSource,
   options: JsonlDatasetOptions = {},
 ): IterableDataset<T> {
+  const skipEmptyLines = options.skipEmptyLines ?? true;
+  const maxLineLength = options.maxLineLength ?? DEFAULT_JSONL_MAX_LINE_LENGTH;
   return new IterableDataset<T>(async function* (context) {
-    const decoder = new TextDecoder();
-    let pending = '';
-    for await (const chunk of bytes(source, context)) {
-      pending += decoder.decode(chunk, { stream: true });
-      while (true) {
-        const newline = pending.indexOf('\n');
-        if (newline < 0) break;
-        const line = pending.slice(0, newline).replace(/\r$/, '');
-        pending = pending.slice(newline + 1);
-        if ((options.skipEmptyLines ?? true) && line.trim() === '') continue;
-        yield JSON.parse(line, options.reviver) as T;
+    let lineNumber = 0;
+    for await (const line of readLines(bytes(source, context), { maxLineLength })) {
+      lineNumber++;
+      if (skipEmptyLines && line.trim() === '') continue;
+      let value: T;
+      try {
+        value = JSON.parse(line, options.reviver) as T;
+      } catch (error) {
+        throw new SyntaxError(`JSONL line ${lineNumber}: ${(error as Error).message}`, {
+          cause: error,
+        });
       }
+      yield value;
     }
-    pending += decoder.decode();
-    const line = pending.replace(/\r$/, '');
-    if (line !== '' && (!(options.skipEmptyLines ?? true) || line.trim() !== ''))
-      yield JSON.parse(line, options.reviver) as T;
   });
 }
 
@@ -1245,6 +1267,7 @@ export function jsonlDataset<T = unknown>(
  * Arrow values accepted by `arrowDataset`.
  */
 export type ArrowDatasetSource =
+  | RandomAccessSource
   | RecordBatch
   | Table
   | Uint8Array
@@ -1256,11 +1279,20 @@ export type ArrowDatasetSource =
  * Expose Arrow tables, batches, or IPC input as a record-batch stream.
  *
  * Existing `RecordBatch` and `Table` objects are yielded without copying.
- * IPC byte inputs use `RecordBatchReader`; its current streaming helper
- * buffers bytes before decode, matching the underlying reader contract.
+ * A `RandomAccessSource` (`fino:bytes/random-access`) must hold an IPC *file*
+ * and is read lazily with `ArrowFile`: the footer first, then one batch per
+ * step, so early termination skips the remaining batches. The dataset does not
+ * close a source it was given. Other IPC byte inputs use `RecordBatchReader`,
+ * whose streaming helper buffers bytes before decode.
  */
 export function arrowDataset(source: ArrowDatasetSource): IterableDataset<RecordBatch> {
   return new IterableDataset<RecordBatch>(async function* (context) {
+    if (isRandomAccessSource(source)) {
+      const signal = context.signal ? { signal: context.signal } : {};
+      await using file = await ArrowFile.open(source, { closeSource: false, ...signal });
+      yield* file.batches(signal);
+      return;
+    }
     if (source instanceof RecordBatch) {
       yield source;
       return;
@@ -1278,14 +1310,25 @@ export function arrowDataset(source: ArrowDatasetSource): IterableDataset<Record
 }
 
 /**
- * Decode a complete or chunked Parquet file as Arrow record batches.
+ * Decode a Parquet file as Arrow record batches, one per row group.
  *
- * Parquet footer discovery requires the complete file, so chunked sources are
- * bounded by the file size rather than by one row group. Each decoded row
- * group is then yielded as its own `RecordBatch`.
+ * Pass a `RandomAccessSource` (`fino:bytes/random-access`: files, HTTP range
+ * requests, S3 objects) to read lazily with `ParquetFile`: only the footer and
+ * then one row group at a time are fetched, so memory is bounded by a row
+ * group and early termination skips the rest. The dataset does not close a
+ * source it was given. Byte and chunked `ByteSource` inputs must be collected
+ * whole first, because Parquet's footer sits at the end of the file.
  */
-export function parquetDataset(source: ByteSource): IterableDataset<RecordBatch> {
+export function parquetDataset(
+  source: ByteSource | RandomAccessSource,
+): IterableDataset<RecordBatch> {
   return new IterableDataset<RecordBatch>(async function* (context) {
+    if (isRandomAccessSource(source)) {
+      const signal = context.signal ? { signal: context.signal } : {};
+      await using file = await ParquetFile.open(source, { closeSource: false, ...signal });
+      yield* file.batches(signal);
+      return;
+    }
     const table = readParquet(await collectBytes(bytes(source, context)));
     yield* table.batches;
   });

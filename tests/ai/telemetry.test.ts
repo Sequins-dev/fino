@@ -156,6 +156,33 @@ describe('agent telemetry', () => {
     t.equal(firstStep.attributes['gen_ai.usage.output_tokens'], 5, 'gen_ai.usage.output_tokens');
     await sdk.shutdown();
   });
+  it('records reasoning tokens as gen_ai.usage.reasoning.output_tokens', async (t) => {
+    const exporter = new InMemoryExporter();
+    const sdk = new OtelSDK({
+      spanProcessors: [new BatchSpanProcessor(exporter, { scheduledDelayMillis: 0 })],
+      instrumentations: [new TraceTopicInstrumentation(), new GenAiInstrumentation()],
+      resource: new Resource({ 'service.name': 'test' }),
+    }).start();
+    const h = agent({
+      model: scriptModel([
+        [
+          { type: 'reasoning_delta', index: 0, text: 'hmm' },
+          { type: 'text_delta', index: 1, text: 'done' },
+          { type: 'usage', usage: { inputTokens: 8, outputTokens: 6, reasoningTokens: 4 } },
+          { type: 'stop', reason: 'end_turn' },
+        ],
+      ]),
+    });
+    await h.generate({ messages: [{ role: 'user', content: 'go' }] });
+    await sdk.flush();
+    const spans = exporter.getFinishedSpans();
+    const chat = spans.find((s) => s.name === 'chat claude-test');
+    const run = spans.find((s) => s.name === 'invoke_agent');
+    t.equal(chat?.attributes?.['gen_ai.usage.reasoning.output_tokens'], 4, 'chat span');
+    t.equal(run?.attributes?.['gen_ai.usage.reasoning.output_tokens'], 4, 'invoke_agent span');
+    t.equal(chat?.attributes?.['gen_ai.usage.output_tokens'], 6, 'reasoning stays inside output');
+    await sdk.shutdown();
+  });
   it('thrown exception sets error.type to exception class name on execute_tool span', async (t) => {
     const exporter = new InMemoryExporter();
     const sdk = new OtelSDK({

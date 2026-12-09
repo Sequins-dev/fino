@@ -66,8 +66,12 @@ import type {
 } from 'fino:ai/model';
 import {
   assembleResult,
+  addUsage,
+  subUsage,
+  createModelStreamBuffers,
   foldModelStreamEvent,
   initialModelStreamState,
+  type ModelStreamBuffers,
   ModelError,
   normalizeSchema,
 } from 'internal:ai/shared';
@@ -929,12 +933,13 @@ function foldAgentEvent(
   state: AgentRunView,
   modelState: ModelStreamState,
   event: AgentEvent,
-  textByIndex: Map<number, string>,
+  buffers: ModelStreamBuffers,
 ): AgentRunView {
   switch (event.type) {
     case 'model_event': {
-      const nextModel = foldModelStreamEvent(modelState, event.event, textByIndex);
+      const nextModel = foldModelStreamEvent(modelState, event.event, buffers);
       modelState.text = nextModel.text;
+      modelState.reasoning = nextModel.reasoning;
       modelState.usage = nextModel.usage;
       modelState.stopReason = nextModel.stopReason;
       return {
@@ -1002,59 +1007,28 @@ function providerName(model: Model): string {
 function modelId(model: Model): string {
   return model.id ?? model.name;
 }
-function addUsage(a: Usage, b: Usage): Usage {
-  return {
-    inputTokens: a.inputTokens + b.inputTokens,
-    outputTokens: a.outputTokens + b.outputTokens,
-    ...(a.cacheReadInputTokens != null || b.cacheReadInputTokens != null
-      ? { cacheReadInputTokens: (a.cacheReadInputTokens ?? 0) + (b.cacheReadInputTokens ?? 0) }
-      : {}),
-    ...(a.cacheCreationInputTokens != null || b.cacheCreationInputTokens != null
-      ? {
-          cacheCreationInputTokens:
-            (a.cacheCreationInputTokens ?? 0) + (b.cacheCreationInputTokens ?? 0),
-        }
-      : {}),
-    ...(a.localCacheReadInputTokens != null || b.localCacheReadInputTokens != null
-      ? {
-          localCacheReadInputTokens:
-            (a.localCacheReadInputTokens ?? 0) + (b.localCacheReadInputTokens ?? 0),
-        }
-      : {}),
-    ...(a.localCacheReadOutputTokens != null || b.localCacheReadOutputTokens != null
-      ? {
-          localCacheReadOutputTokens:
-            (a.localCacheReadOutputTokens ?? 0) + (b.localCacheReadOutputTokens ?? 0),
-        }
-      : {}),
-  };
-}
-function subUsage(a: Usage, b: Usage): Usage {
-  return {
-    inputTokens: a.inputTokens - b.inputTokens,
-    outputTokens: a.outputTokens - b.outputTokens,
-    ...(a.cacheReadInputTokens != null || b.cacheReadInputTokens != null
-      ? { cacheReadInputTokens: (a.cacheReadInputTokens ?? 0) - (b.cacheReadInputTokens ?? 0) }
-      : {}),
-    ...(a.cacheCreationInputTokens != null || b.cacheCreationInputTokens != null
-      ? {
-          cacheCreationInputTokens:
-            (a.cacheCreationInputTokens ?? 0) - (b.cacheCreationInputTokens ?? 0),
-        }
-      : {}),
-    ...(a.localCacheReadInputTokens != null || b.localCacheReadInputTokens != null
-      ? {
-          localCacheReadInputTokens:
-            (a.localCacheReadInputTokens ?? 0) - (b.localCacheReadInputTokens ?? 0),
-        }
-      : {}),
-    ...(a.localCacheReadOutputTokens != null || b.localCacheReadOutputTokens != null
-      ? {
-          localCacheReadOutputTokens:
-            (a.localCacheReadOutputTokens ?? 0) - (b.localCacheReadOutputTokens ?? 0),
-        }
-      : {}),
-  };
+/**
+ * The assistant message for a turn, in provider content order. When a
+ * guardrail rewrote the text, the rewrite replaces the first text part and
+ * the remaining text parts are dropped.
+ */
+function replayContent(
+  content: NonNullable<GenerateResult['content']>,
+  rawText: string,
+  text: string,
+): ContentPart[] {
+  if (text === rawText) return [...content];
+  const out: ContentPart[] = [];
+  let placed = false;
+  for (const part of content) {
+    if (part.type !== 'text') out.push(part);
+    else if (!placed) {
+      placed = true;
+      if (text) out.push({ type: 'text', text });
+    }
+  }
+  if (!placed && text) out.push({ type: 'text', text });
+  return out;
 }
 function defaultRetryable(err: Error): boolean {
   if (err instanceof ModelError) return err.status === 429 || err.status >= 500;
@@ -1500,13 +1474,11 @@ export class AgentRuntime {
         name: tc.name,
         args: tc.args,
       }));
-      const assistantContent: ContentPart[] = [];
-      if (turn.text)
-        assistantContent.push({
-          type: 'text',
-          text: turn.text,
-        });
-      assistantContent.push(...toolUseParts);
+      // Providers that sign reasoning (Anthropic extended thinking) reject a
+      // replayed turn whose parts moved, so keep the provider's order.
+      const assistantContent: ContentPart[] = turn.content
+        ? replayContent(turn.content, rawTurn.text, turnText)
+        : [...(turn.text ? [{ type: 'text' as const, text: turn.text }] : []), ...toolUseParts];
       const newMessages: ModelMessage[] = [
         ...effectiveMessages,
         {
@@ -2341,9 +2313,9 @@ export class AgentRuntime {
     const w = ch.writer;
     const state = createSignal<AgentRunView>(initialAgentRunView());
     const modelState = initialModelStreamState();
-    const textByIndex = new Map<number, string>();
+    const buffers = createModelStreamBuffers();
     const onEvent = (ev: AgentEvent) => {
-      state.set((current) => foldAgentEvent(current, modelState, ev, textByIndex));
+      state.set((current) => foldAgentEvent(current, modelState, ev, buffers));
       void w.write(ev);
     };
     const result = this.#runWithOutput(

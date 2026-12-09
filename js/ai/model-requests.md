@@ -79,6 +79,59 @@ const result = await assembleResult(model.stream({
 console.log(result.stopReason);
 ```
 
+## Reasoning
+
+Reasoning models stream their deliberation separately from the answer, as
+`reasoning_delta` events. A block of reasoning may close with a
+`reasoning_end` carrying the provider's signature or an encrypted
+(`redactedData`) payload. The folded result keeps the parts in
+`result.reasoning`, and `usage.reasoningTokens` reports how many output
+tokens went to reasoning when the provider breaks that out (OpenAI-compatible
+APIs do; Anthropic bills thinking inside `outputTokens` without a split).
+
+```ts no_run
+import { anthropic } from 'fino:ai/model';
+
+const model = anthropic({ model: 'claude-sonnet-4-6' });
+const stream = model.stream({
+  messages: [{ role: 'user', content: 'Is 2^61 - 1 prime?' }],
+  providerOptions: { anthropic: { thinking: { type: 'enabled', budget_tokens: 4096 } } },
+});
+for await (const event of stream) {
+  if (event.type === 'reasoning_delta') showThinking(event.text);
+  if (event.type === 'text_delta') showAnswer(event.text);
+}
+```
+
+When reasoning is present, `result.content` lists the turn's reasoning, text,
+and tool calls in the order the provider produced them. If you continue a
+tool-calling conversation yourself, send `result.content` back unchanged as
+the assistant message. Anthropic rejects a latest assistant message whose
+signed thinking was dropped or moved relative to its text and tool calls.
+Agents do this for you. They also surface reasoning as `model_event`s whose
+`event.type` is `reasoning_delta`, while `streamText()` yields only the
+answer text.
+
+Reasoning from one provider cannot always be replayed to another. The
+Anthropic adapter drops reasoning parts that have neither a signature nor a
+redacted payload (for example, history produced by an OpenAI-compatible model
+or a fallback), because Anthropic rejects unsigned thinking. OpenAI-compatible
+adapters drop reasoning parts from requests by default. Servers that need
+reasoning sent back can opt in with `replayReasoning`, which names the
+message field to use. DeepSeek's thinking mode is one such server: with
+`tools` present, it rejects a request unless every earlier assistant turn
+includes its `reasoning_content`.
+
+```ts no_run
+import { openai } from 'fino:ai/model';
+
+const deepseek = openai({
+  baseUrl: 'https://api.deepseek.com',
+  model: 'deepseek-flash',
+  replayReasoning: 'reasoning_content',
+});
+```
+
 ## Native Structured Output
 
 Native `responseFormat` is a provider request feature. It asks the adapter to

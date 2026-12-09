@@ -405,4 +405,76 @@ describe('internal cancellation helpers', () => {
     t.equal(await waiting, 'late');
     t.equal(tracked.listeners(), 0, 'the listener is removed when it fires');
   });
+
+  it('SharedOperation shares one run and aborts it only when every waiter leaves', async (t) => {
+    const signals: AbortSignal[] = [];
+    let release!: (value: number) => void;
+    const start = (signal: AbortSignal) => {
+      signals.push(signal);
+      return new Promise<number>((resolve, reject) => {
+        release = resolve;
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+    };
+    const shared = new helpers.SharedOperation<number>();
+    const a = new AbortController();
+    const b = new AbortController();
+    const first = shared.join(a.signal, start);
+    const second = shared.join(b.signal, start);
+    a.abort(new Error('a left'));
+    await t.rejects(() => first, /a left/);
+    t.equal(signals[0]!.aborted, false, 'one waiter leaving does not abort the run');
+    release(7);
+    t.equal(await second, 7);
+    t.equal(await shared.join(undefined, start), 7, 'a success is cached');
+    t.equal(signals.length, 1, 'one run');
+
+    const lonely = new helpers.SharedOperation<number>();
+    const c = new AbortController();
+    const only = lonely.join(c.signal, start);
+    c.abort(new Error('c left'));
+    await t.rejects(() => only, /c left/);
+    t.equal(signals[1]!.aborted, true, 'the last waiter leaving aborts the run');
+    const again = lonely.join(undefined, start);
+    t.equal(signals.length, 3, 'an abandoned run is restarted by the next join');
+    release(9);
+    t.equal(await again, 9);
+
+    const pinned = new helpers.SharedOperation<number>({ cache: false });
+    const d = new AbortController();
+    const unsignalled = pinned.join(undefined, start);
+    const leaving = pinned.join(d.signal, start);
+    d.abort(new Error('d left'));
+    await t.rejects(() => leaving, /d left/);
+    t.equal(signals[3]!.aborted, false, 'a waiter without a signal pins the run');
+    release(1);
+    t.equal(await unsignalled, 1);
+    t.equal(pinned.active, false, 'cache: false forgets the result');
+
+    const failing = new helpers.SharedOperation<number>();
+    await t.rejects(() => failing.join(undefined, () => Promise.reject(new Error('boom'))), /boom/);
+    await t.rejects(
+      () =>
+        failing.join(undefined, () => {
+          throw new Error('sync boom');
+        }),
+      /sync boom/,
+      'a synchronous throw rejects and is forgotten',
+    );
+    t.equal(await failing.join(undefined, async () => 3), 3, 'failures are retried');
+
+    const adopted = new helpers.SharedOperation<number>();
+    const aborts: unknown[] = [];
+    adopted.adopt(new Promise<number>(() => {}), (reason) => aborts.push(reason));
+    const e = new AbortController();
+    const waiting = adopted.join(e.signal, start);
+    e.abort('e left');
+    await t.rejects(() => waiting);
+    t.deepEqual(aborts, ['e left'], 'an adopted run is aborted when its waiters leave');
+    adopted.resolve(5);
+    t.equal(await adopted.join(undefined, start), 5, 'resolve() serves a known value');
+    adopted.abort('closed');
+    t.equal(adopted.active, false, 'abort() forgets the result');
+    await t.rejects(() => adopted.join(AbortSignal.abort('pre'), start));
+  });
 });

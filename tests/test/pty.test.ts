@@ -79,6 +79,15 @@ describe('fino:test/pty', () => {
           new RegExp(`child ${pty.pid}: exited with code 13; output bytes: [1-9]`),
           'timeout distinguishes an exited child from a running child with no output',
         );
+        const started = performance.now();
+        await t.rejects(
+          () => pty.waitFor(() => false, { timeoutMs: 1 }),
+          /exited with code 13/,
+          'waitFor accepts the canonical timeoutMs option',
+        );
+        // Ignoring timeoutMs would fall back to the 5000ms default.
+        t.ok(performance.now() - started < 2_500, 'the timeoutMs deadline applied');
+        t.equal(await pty.waitExit({ timeoutMs: 1_000 }), 13, 'waitExit accepts timeoutMs');
       },
     );
   });
