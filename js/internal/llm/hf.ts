@@ -436,7 +436,10 @@ export async function openHfCheckpoint(
   const weights = hfWeights(files);
   const path = await files.path(weights.file, options);
   const fetch = { signal: options.signal };
+  // A hub cache path is a content digest with no extension, so the kind
+  // comes from the repository's file name rather than the path.
   return openSafetensorsCheckpoint(path, {
+    kind: weights.kind === 'sharded' ? 'index' : 'file',
     fs: files.fs,
     maxBytes: options.maxBytes,
     maxHeaderBytes: options.maxHeaderBytes,

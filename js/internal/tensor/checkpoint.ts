@@ -80,6 +80,14 @@ export interface OpenSafetensorsOptions extends SafetensorsLimits {
    * repository, resolves (and may fetch) shards here.
    */
   locateShard?: ((shard: string) => string | Promise<string>) | undefined;
+  /**
+   * What `path` is: a single `'file'`, an `'index'` of shards, or
+   * `'auto'` (the default) to decide from the path, a directory being
+   * looked inside and a name ending in `.index.json` being an index. A
+   * caller that stores files under names without their extension, such as
+   * a content-addressed cache, says which it has.
+   */
+  kind?: 'file' | 'index' | 'auto' | undefined;
 }
 
 /** Options for reading one tensor into a tensor object. */
@@ -546,6 +554,8 @@ async function exists(path: string, fs: FileSystem | DiskFileSystem): Promise<bo
  * - a directory, in which `model.safetensors` is used if present and
  *   `model.safetensors.index.json` otherwise, as transformers does.
  *
+ * `options.kind` overrides that choice for a path whose name does not say.
+ *
  * Rejects with a `SafetensorsError` for a checkpoint the reader refuses, and
  * with the file system's error for a missing path. Anything opened is closed
  * before rejecting.
@@ -555,6 +565,9 @@ export async function openSafetensorsCheckpoint(
   options: OpenSafetensorsOptions = {},
 ): Promise<SafetensorsCheckpoint> {
   const fs = options.fs ?? new DiskFileSystem();
+  const kind = options.kind ?? 'auto';
+  if (kind === 'index') return openSharded(path, fs, options);
+  if (kind === 'file') return openSingle(path, fs, options);
   let target = path;
   if (await isDirectory(path, fs)) {
     const single = String(join(path, SINGLE_FILE));
@@ -569,6 +582,14 @@ export async function openSafetensorsCheckpoint(
     }
   }
   if (target.endsWith('.index.json')) return openSharded(target, fs, options);
-  const file = await openFile(target, fs, options, basename(target));
+  return openSingle(target, fs, options);
+}
+
+async function openSingle(
+  path: string,
+  fs: FileSystem | DiskFileSystem,
+  limits: SafetensorsLimits,
+): Promise<SafetensorsCheckpoint> {
+  const file = await openFile(path, fs, limits, basename(path));
   return new SafetensorsCheckpoint(null, file.metadata, [file]);
 }

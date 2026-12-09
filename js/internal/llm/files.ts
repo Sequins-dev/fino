@@ -18,6 +18,7 @@ import { DiskFileSystem, type DirEntry, type FileSystem } from 'fino:file';
 import { join } from 'fino:file/path';
 import type { HubClient, RepoRef, FetchOptions } from 'fino:model/hub';
 import { StrictJsonError, parseStrictJson, type JsonLimits } from 'internal:value/json';
+import { SharedOperation } from 'internal:abort';
 import { ModelFileError } from 'internal:llm/errors';
 
 /** The most files a model may have; far beyond any published repository. */
@@ -134,6 +135,11 @@ export interface HubModelFilesOptions extends Omit<FetchOptions, 'signal'> {
  * The files of a hub repository revision. The revision is resolved to a
  * commit now; nothing is downloaded until a path is asked for, and each file
  * is downloaded at most once by this object.
+ *
+ * Concurrent requests for one file share its download. Each request's signal
+ * (or `options.signal`) ends only that request's wait; the download is
+ * aborted once every request still waiting has aborted. A failed or aborted
+ * download is forgotten, so a later request starts it again.
  */
 export async function hubModelFiles(
   hub: ModelHub,
@@ -144,21 +150,20 @@ export async function hubModelFiles(
     const out: FetchOptions = {};
     if (options.update !== undefined) out.update = options.update;
     if (options.onProgress !== undefined) out.onProgress = options.onProgress;
-    const s = signal ?? options.signal;
-    if (s !== undefined) out.signal = s;
+    if (signal !== undefined) out.signal = signal;
     return out;
   };
-  const commit = await hub.resolveRevision(ref, fetchOptions(undefined));
+  const commit = await hub.resolveRevision(ref, fetchOptions(options.signal));
   const pinned: RepoRef = { repo: ref.repo, revision: commit };
   if (ref.type !== undefined) pinned.type = ref.type;
   const label = `${ref.repo}@${commit}`;
-  const listing = await hub.listFiles(pinned, fetchOptions(undefined));
+  const listing = await hub.listFiles(pinned, fetchOptions(options.signal));
   const names = sortedNames(
     listing.map((info) => info.name),
     label,
   );
   const present = new Set(names);
-  const paths = new Map<string, Promise<string>>();
+  const downloads = new Map<string, SharedOperation<string>>();
   const files: ModelFiles = {
     label,
     names,
@@ -166,14 +171,15 @@ export async function hubModelFiles(
     has: (name) => present.has(name),
     path: (name, call = {}) => {
       if (!present.has(name)) return Promise.reject(missing(files, name));
-      let path = paths.get(name);
-      if (path === undefined) {
-        path = hub.download(pinned, name, fetchOptions(call.signal)).then((file) => file.path);
-        // A failed or aborted download may be retried by a later call.
-        path.catch(() => paths.delete(name));
-        paths.set(name, path);
+      let download = downloads.get(name);
+      if (download === undefined) {
+        download = new SharedOperation<string>();
+        downloads.set(name, download);
       }
-      return path;
+      return download.join(call.signal ?? options.signal, async (signal) => {
+        const file = await hub.download(pinned, name, fetchOptions(signal));
+        return file.path;
+      });
     },
   };
   return files;
