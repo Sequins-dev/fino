@@ -20,6 +20,8 @@ console.log(`listening on port ${server.port}`);
 await server.close();
 ```
 
+Both handlers also receive a second argument: an `HttpServerConnection` describing the connection the request arrived on (protocol, transport, addresses, TLS peer). Every request multiplexed over one HTTP/2 or HTTP/3 connection sees the same object. In `fino:net/http/app` it is available as `ctx.connection`. This type used to be called `HttpSession`; that name still works as a deprecated alias from `fino:net/http/server`, but elsewhere `HttpSession` means the client session class from `fino:net/http/client`.
+
 `serve` is the lower-level path and is necessary when a handler needs to deal with WebSocket upgrades, WebTransport sessions, or cases where it wants to reject certain connections before they are accepted. Its handler receives an `IncomingHttp` value with a `kind` discriminant:
 
 ```ts

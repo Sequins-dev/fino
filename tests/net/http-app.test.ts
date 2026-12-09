@@ -18,6 +18,7 @@ import {
   sessions,
 } from 'fino:net/http/app';
 import { WebSocketConnection, MessageEvent } from 'fino:net/http/websocket';
+import type { HttpServerConnection } from 'fino:net/http/server';
 import { WebTransport } from 'fino:net/http/webtransport';
 import { parseEventStream } from 'fino:net/http/eventstream';
 import { v } from 'fino:validate';
@@ -454,6 +455,40 @@ describe('HTTP app built-ins', () => {
       res.headers.getSetCookie().some((value: string) => value.startsWith('theme=dark')),
       'cookie jar applied even though the Response is not this module instance',
     );
+  });
+  it('exposes connection metadata as ctx.connection even under a session slot', async (t) => {
+    const connection: HttpServerConnection = {
+      id: 'conn-test',
+      protocol: 'http/1.1',
+      transport: 'tcp',
+      secure: false,
+      localAddress: null,
+      remoteAddress: null,
+      tls: null,
+      closed: Promise.resolve(),
+    };
+    const app = new App();
+    const seen: Array<[unknown, unknown]> = [];
+    app.get('/plain').handle((ctx) => {
+      seen.push([ctx.connection, ctx.session]);
+      return new Response('ok') as never;
+    });
+    app
+      .value('session', () => 'app-session')
+      .get('/slotted')
+      .handle((ctx) => {
+        seen.push([ctx.connection, ctx.session]);
+        return new Response('ok') as never;
+      });
+    await app.handle(request('/plain') as never, { connection });
+    await app.handle(request('/slotted') as never, { connection });
+    // The pre-rename option name still populates the connection.
+    await app.handle(request('/plain') as never, { session: connection });
+    t.equal(seen[0]![0], connection, 'ctx.connection carries the connection');
+    t.equal(seen[0]![1], connection, 'deprecated ctx.session mirrors it');
+    t.equal(seen[1]![0], connection, 'a session slot does not hide the connection');
+    t.equal(seen[1]![1], 'app-session', 'the session slot owns ctx.session');
+    t.equal(seen[2]![0], connection, 'legacy handle({ session }) still works');
   });
   it('parses body, mutates cookies, and persists memory sessions', async (t) => {
     const app = new App();

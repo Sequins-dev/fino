@@ -71,7 +71,7 @@ import { serve } from './server.ts';
 import type {
   AcceptedHttpRequest,
   HttpHandlerResult,
-  HttpSession,
+  HttpServerConnection,
   HttpProtocol,
   IncomingHttp,
   IncomingHttpRequest,
@@ -141,8 +141,18 @@ export interface HttpContext {
   method: string;
   /** Protocol carrying the current request. */
   protocol: HttpProtocol;
-  /** Transport session carrying the current request. */
-  session?: HttpSession;
+  /** Metadata for the connection carrying the current request. */
+  connection?: HttpServerConnection;
+  /**
+   * Deprecated alias of `connection`, set to the same object.
+   *
+   * A producer registered under the `session` slot (for example
+   * `app.value('session', sessions(...))`) replaces this field with its own
+   * value, so read connection metadata from `connection` instead.
+   *
+   * @deprecated Use `connection`.
+   */
+  session?: HttpServerConnection;
   /** Accept object that produced this request, when dispatched by `App.listen()`. */
   incoming?: IncomingHttp;
   /** URLPattern path parameters when a route matched.
@@ -1047,7 +1057,9 @@ function appendPath(prefix: string, path: string): string {
 }
 interface HandleInfo {
   protocol?: HttpProtocol;
-  session?: HttpSession;
+  connection?: HttpServerConnection;
+  /** @deprecated Use `connection`. */
+  session?: HttpServerConnection;
   incoming?: IncomingHttp;
 }
 function seedSlots(ctx: HttpContext, slots: string[]): void {
@@ -1068,7 +1080,11 @@ function makeInitialContext(
     method: op.method ?? method,
     protocol: info.protocol ?? 'http/1.1',
   };
-  if (info.session !== undefined) ctx.session = info.session;
+  const connection = info.connection ?? info.session;
+  if (connection !== undefined) {
+    ctx.connection = connection;
+    ctx.session = connection;
+  }
   if (info.incoming !== undefined) ctx.incoming = info.incoming;
   seedSlots(ctx, op.slots);
   ctx.params = params;
@@ -1089,7 +1105,11 @@ function makeFallbackContext(
     method,
     protocol: info.protocol ?? 'http/1.1',
   };
-  if (info.session !== undefined) ctx.session = info.session;
+  const connection = info.connection ?? info.session;
+  if (connection !== undefined) {
+    ctx.connection = connection;
+    ctx.session = connection;
+  }
   if (info.incoming !== undefined) ctx.incoming = info.incoming;
   seedSlots(ctx, slots);
   ctx.params = {};
@@ -1107,6 +1127,7 @@ function makeUpgradeContext(
     route: op.path,
     method: op.kind === 'websocket' ? 'WEBSOCKET' : 'WEBTRANSPORT',
     protocol: incoming.protocol,
+    connection: incoming.session,
     session: incoming.session,
     incoming,
     params,
@@ -1618,7 +1639,7 @@ export class App extends RouterBase<App> {
       const accepted: AcceptedHttpRequest = await incoming.accept();
       const result = await this.handle(accepted.request, {
         protocol: accepted.protocol,
-        session,
+        connection: session,
         incoming,
       });
       await accepted.respond(result);
