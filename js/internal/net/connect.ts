@@ -21,17 +21,22 @@
  *    Family Count of 1).
  * 3. One attempt starts at a time; the next starts after the *Connection
  *    Attempt Delay* (`attemptDelayMs`, default 250 ms) or immediately when the
- *    current attempt fails (§5). The first connected socket wins; sockets from
- *    attempts that finish later are closed, and outstanding DNS queries are
- *    cancelled.
+ *    current attempt fails (§5). The first connected socket wins; attempts
+ *    still in progress are aborted through their `connect` signal (closing
+ *    their descriptors), sockets that connect anyway are closed, and
+ *    outstanding DNS queries are cancelled.
  * 4. With `tls`, the winning socket is upgraded with `TlsSocket.upgrade()`,
  *    verifying the certificate against `tls.servername`/`tls.hostname` or the
  *    dialed host name.
  *
  * `timeoutMs` bounds the whole operation (DNS, TCP, and TLS) and rejects with a
  * `TimeoutError`; `signal` rejects with its reason. Neither leaks a socket or
- * a timer. When every attempt fails the last attempt's error is thrown; when
- * resolution yields no address the `A` lookup's error (or `ENOTFOUND`) is.
+ * a timer: an abort during the TLS handshake closes the socket at once, even
+ * when the peer has stalled mid-handshake. When a single attempt fails its
+ * error is thrown as-is; when several fail, an `AggregateError` lists every
+ * attempt's error (`errors`, in attempt order) with the last one's `code` and
+ * as its `cause`. When resolution yields no address the `A` lookup's error
+ * (or `ENOTFOUND`) is thrown.
  *
  * ## Observability
  *
@@ -39,6 +44,10 @@
  * consume — `dns:lookup`, one `socket:connect` per attempt, and
  * `tls:handshake` — with ids derived from `trace.id` and the caller's
  * `requestId`/`hop` correlation fields. It never calls a tracer directly.
+ * `socket:connect` covers only the TCP connect of one attempt (its payload
+ * says `transport: 'tcp'`); the TLS handshake that follows is the separate
+ * `tls:handshake` operation, so a TLS dial's total connect time is the two
+ * spans together. An aborted losing attempt ends with `socket:connect:error`.
  *
  * ## Effects
  *
@@ -66,6 +75,7 @@ import { runtimeEvent, runtimeTopicName } from 'internal:diagnostics';
 import { topic } from 'fino:context/topic';
 import { lookupAll } from 'fino:net/dns';
 import { Socket, type Address } from 'fino:net/socket';
+import * as loop from 'internal:runtime/loop';
 import { TlsSocket, type TlsConnectOptions } from 'fino:net/tls';
 
 /** RFC 8305 §5 recommended Connection Attempt Delay. */
@@ -117,8 +127,11 @@ export interface DialOptions {
   trace?: DialTrace;
   /** Resolve `hostname` to addresses of one family. Defaults to `fino:net/dns`. */
   resolve?: (hostname: string, family: 4 | 6, signal: AbortSignal) => Promise<string[]>;
-  /** Open a TCP connection. Defaults to `Socket.connect()`. */
-  connect?: (address: Address) => Promise<Socket>;
+  /**
+   * Open a TCP connection, abandoning it when `signal` aborts (the dialer
+   * aborts every losing attempt). Defaults to `Socket.connect()`.
+   */
+  connect?: (address: Address, signal: AbortSignal) => Promise<Socket>;
   /** Schedule a delayed callback and return its cancellation. Defaults to `setTimeout`. */
   schedule?: (callback: () => void, delayMs: number) => () => void;
 }
@@ -138,9 +151,13 @@ async function defaultResolve(
   return (await lookupAll(hostname, { family, signal })).map((result) => result.address);
 }
 
+/** Dotted-quad IPv4 with every octet in 0–255 (no leading zeros). */
+const IPV4_LITERAL =
+  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
 /** Return the family of an IP literal, or `null` for a host name. */
 function literalFamily(hostname: string): 4 | 6 | null {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return 4;
+  if (IPV4_LITERAL.test(hostname)) return 4;
   if (hostname.includes(':')) return 6;
   return null;
 }
@@ -210,7 +227,8 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
     let settled = false;
     let inflight = 0;
     let attempts = 0;
-    let lastError: unknown = null;
+    const attemptErrors: unknown[] = [];
+    const attemptAborts = new Set<AbortController>();
     let lastWasV6 = false;
     let attemptTimerArmed = false;
     let cancelAttemptTimerFn = () => {};
@@ -234,6 +252,11 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
       cancelResolutionTimer();
       stopAbort();
       dnsAbort.abort();
+      // Losing attempts still connecting are abandoned rather than left to
+      // finish and be closed: their descriptors close now.
+      const reason = socket !== undefined ? new Error('dial: another attempt won') : error;
+      for (const attempt of attemptAborts) attempt.abort(reason);
+      attemptAborts.clear();
       if (socket !== undefined) resolveDial(socket);
       else rejectDial(error);
     };
@@ -243,7 +266,7 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
     const dnsDone = () => literal !== null || (v6 !== null && v4 !== null);
     const failIfExhausted = () => {
       if (settled || inflight > 0 || queue.length > 0 || !dnsDone()) return;
-      if (attempts > 0) return finish(lastError);
+      if (attempts > 0) return finish(attemptsFailed());
       const error =
         v4Error ??
         v6Error ??
@@ -258,6 +281,22 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
         error,
       });
       finish(error);
+    };
+
+    const attemptsFailed = (): unknown => {
+      if (attemptErrors.length === 1) return attemptErrors[0];
+      const last = attemptErrors.at(-1) as { code?: unknown } | undefined;
+      const detail = attemptErrors
+        .map((error) => (error instanceof Error ? error.message : String(error)))
+        .join('; ');
+      return Object.assign(
+        new AggregateError(
+          attemptErrors,
+          `dial: all ${attemptErrors.length} attempts to ${ctx.hostname}:${ctx.port} failed: ${detail}`,
+          { cause: last },
+        ),
+        last?.code !== undefined ? { code: last.code } : {},
+      );
     };
 
     const startNext = () => {
@@ -276,15 +315,18 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
         port: ctx.port,
         transport: 'tcp',
       });
+      const attemptAbort = new AbortController();
+      attemptAborts.add(attemptAbort);
       let attemptPromise: Promise<Socket>;
       try {
-        attemptPromise = ctx.connect(toAddress(ip, ctx.port));
+        attemptPromise = ctx.connect(toAddress(ip, ctx.port), attemptAbort.signal);
       } catch (error) {
         attemptPromise = Promise.reject(error);
       }
       attemptPromise.then(
         (socket) => {
           inflight--;
+          attemptAborts.delete(attemptAbort);
           publish('socket', 'connect', 'end', {
             connectId,
             ...ctx.correlation,
@@ -297,7 +339,8 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
         },
         (error) => {
           inflight--;
-          lastError = error;
+          attemptAborts.delete(attemptAbort);
+          if (!settled) attemptErrors.push(error);
           publish('socket', 'connect', 'error', {
             connectId,
             ...ctx.correlation,
@@ -318,15 +361,16 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
       started = true;
       cancelResolutionTimer();
       queue.push(...interleave(v6 ?? [], v4 ?? []));
-      publish('dns', 'lookup', queue.length > 0 ? 'end' : 'error', {
+      // An empty start only happens once both lookups have answered;
+      // failIfExhausted() then publishes the lookup error exactly once.
+      if (queue.length === 0) return failIfExhausted();
+      publish('dns', 'lookup', 'end', {
         lookupId,
         ...ctx.correlation,
         hostname: ctx.hostname,
-        ...(queue.length > 0
-          ? { address: queue[0], family: queue[0]!.includes(':') ? 6 : 4 }
-          : { error: v4Error ?? v6Error }),
+        address: queue[0],
+        family: queue[0]!.includes(':') ? 6 : 4,
       });
-      if (queue.length === 0) return failIfExhausted();
       startNext();
     };
 
@@ -366,8 +410,10 @@ function raceConnect(ctx: RaceContext): Promise<Socket> {
       );
     lookup(6).then((ips) => {
       v6 = ips;
-      if (!started) begin();
-      else addLate(ips);
+      if (started) addLate(ips);
+      // An empty AAAA answer starts nothing: wait for A rather than report a
+      // failed lookup while it is still pending.
+      else if (ips.length > 0 || v4 !== null) begin();
       failIfExhausted();
     });
     lookup(4).then((ips) => {
@@ -427,7 +473,8 @@ export async function dial(options: DialOptions): Promise<Socket | TlsSocket> {
       resolve: options.resolve ?? defaultResolve,
       connect:
         options.connect ??
-        ((address) => Socket.connect(address, noDelay === undefined ? {} : { noDelay })),
+        ((address, signal) =>
+          Socket.connect(address, noDelay === undefined ? { signal } : { noDelay, signal })),
       schedule: options.schedule ?? defaultSchedule,
       baseId,
       correlation,
@@ -448,6 +495,23 @@ export async function dial(options: DialOptions): Promise<Socket | TlsSocket> {
         tlsOptions[key] = value;
     }
     const handshake = TlsSocket.upgrade(socket, tlsOptions as TlsConnectOptions);
+    // 'abandoned' means the descriptor was closed underneath a pending
+    // handshake; it may already belong to someone else, so a handshake that
+    // settles afterwards must never close it again.
+    type HandshakeState = 'pending' | 'secured' | 'failed' | 'abandoned';
+    // Widened so the checks after await are not narrowed to 'pending'.
+    let state = 'pending' as HandshakeState;
+    let securedSocket: TlsSocket | null = null;
+    handshake.then(
+      (secured) => {
+        if (state !== 'pending') return;
+        state = 'secured';
+        securedSocket = secured;
+      },
+      () => {
+        if (state === 'pending') state = 'failed';
+      },
+    );
     try {
       const secured = await withAbort(() => handshake, scope.signal);
       publish('tls', 'handshake', 'end', {
@@ -459,9 +523,20 @@ export async function dial(options: DialOptions): Promise<Socket | TlsSocket> {
       });
       return secured;
     } catch (error) {
-      // A handshake abandoned by the deadline may still finish; close whatever
-      // it produces. A failed handshake leaves the TCP socket caller-owned.
-      handshake.then(closeQuietly, () => closeQuietly(socket));
+      if (state === 'secured') {
+        // Finished just as the dial was aborted: the TLS socket owns the fd.
+        closeQuietly(securedSocket!);
+      } else if (state === 'failed') {
+        // The handshake itself failed; upgrade() leaves the TCP socket ours.
+        closeQuietly(socket);
+      } else {
+        // Aborted mid-handshake. A stalled peer may never answer, so withdraw
+        // the handshake's readiness watches and close the descriptor now.
+        state = 'abandoned';
+        loop.removeRead(socket.fd);
+        loop.removeWrite(socket.fd);
+        closeQuietly(socket);
+      }
       publish('tls', 'handshake', 'error', {
         handshakeId,
         ...correlation,

@@ -282,6 +282,15 @@ export interface ConnectOptions {
    * ```
    */
   noDelay?: boolean;
+  /**
+   * Abandon the connect when this signal aborts: the pending descriptor is
+   * closed and the call rejects with the signal's reason.
+   *
+   * ```ts no_run
+   * await Socket.connect(addr, { signal: AbortSignal.timeout(1000) });
+   * ```
+   */
+  signal?: AbortSignal | undefined;
 }
 /**
  * Options for high-level server socket setup.
@@ -2022,6 +2031,8 @@ export const ECONNREFUSED = isDarwin ? -61 : -111;
  * ```
  */
 export async function connectTcp(addr: Address, opts: ConnectOptions = {}): Promise<number> {
+  const signal = opts.signal;
+  if (signal?.aborted) throw signal.reason;
   const family = addr.family === 'ipv6' ? AF_INET6 : addr.family === 'unix' ? AF_UNIX : AF_INET;
   const fd = socket(family, SOCK_STREAM, 0);
   try {
@@ -2032,7 +2043,8 @@ export async function connectTcp(addr: Address, opts: ConnectOptions = {}): Prom
     // Non-blocking connect returns immediately (EINPROGRESS).
     // Wait for writable, then check SO_ERROR for the actual result.
     connect(fd, addr);
-    await loop.writable(fd);
+    if (signal === undefined) await loop.writable(fd);
+    else await writableOrAbort(fd, signal);
     const errBuf = getsockopt(fd, SOL_SOCKET, SO_ERROR);
     const errno = new DataView(errBuf).getInt32(0, true);
     if (errno !== 0) {
@@ -2043,6 +2055,23 @@ export async function connectTcp(addr: Address, opts: ConnectOptions = {}): Prom
     close(fd);
     throw err;
   }
+}
+/**
+ * Wait for `fd` to become writable, or reject with `signal.reason` after
+ * withdrawing the readiness watch so the caller can close the descriptor.
+ */
+function writableOrAbort(fd: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      loop.removeWrite(fd);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    loop.writable(fd).then(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    });
+  });
 }
 // ---------------------------------------------------------------------------
 // Socket — bidirectional connection that splits into Reader + Writer
@@ -2309,7 +2338,8 @@ export class Socket {
    * Open a non-blocking TCP or Unix-domain client connection.
    *
    * Resolves with a connected `Socket`. Throws on connection errors; temporary
-   * fds are closed before the error is rethrown.
+   * fds are closed before the error is rethrown. `opts.signal` abandons a
+   * pending connect, closing its descriptor.
    *
    * ```ts no_run
    * const socket = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port: 80 }, { noDelay: true });

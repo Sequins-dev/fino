@@ -1661,6 +1661,9 @@ function _abortPromise(signal: AbortSignal): {
 }
 
 let _defaultResolver: Resolver | null = null;
+/** Dotted-quad IPv4 with every octet in 0–255; anything else is a host name. */
+const IPV4_LITERAL =
+  /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 /**
  * Look up every address of one family for a hostname, in answer order.
  *
@@ -1688,7 +1691,7 @@ export async function lookupAll(
   if (normalizedHostname.toLowerCase() === 'localhost') {
     return [{ address: family === 6 ? '::1' : '127.0.0.1', family }];
   }
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)) {
+  if (IPV4_LITERAL.test(hostname)) {
     return family === 4 || opts.family === undefined ? [{ address: hostname, family: 4 }] : [];
   }
   if (hostname.includes(':')) {
@@ -1732,8 +1735,7 @@ export async function lookupAll(
  */
 export async function lookup(hostname: string, opts: LookupOptions = {}): Promise<LookupResult> {
   // IP literals keep their own family even when another one was requested.
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname))
-    return { address: hostname, family: 4 };
+  if (IPV4_LITERAL.test(hostname)) return { address: hostname, family: 4 };
   if (hostname.includes(':')) return { address: hostname, family: 6 };
   return (await lookupAll(hostname, opts))[0]!;
 }

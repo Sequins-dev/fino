@@ -42,6 +42,7 @@ function harness() {
   const dns = { 4: deferred<string[]>(), 6: deferred<string[]>() };
   const dnsSignals: AbortSignal[] = [];
   const attempts: string[] = [];
+  const attemptSignals = new Map<string, AbortSignal>();
   const pending = new Map<string, Deferred<FakeSocket>>();
   const timers: { delayMs: number; fire(): void; cancelled: boolean }[] = [];
   const options: Partial<DialOptions> = {
@@ -49,9 +50,10 @@ function harness() {
       dnsSignals.push(signal);
       return dns[family].promise;
     },
-    connect: (address: Address) => {
+    connect: (address: Address, signal: AbortSignal) => {
       const ip = (address as { ip: string }).ip;
       attempts.push(ip);
+      attemptSignals.set(ip, signal);
       const d = deferred<FakeSocket>();
       pending.set(ip, d);
       return d.promise as unknown as Promise<Socket>;
@@ -85,7 +87,17 @@ function harness() {
   const fail = (ip: string, message = `refused ${ip}`) =>
     pending.get(ip)!.reject(Object.assign(new Error(message), { code: 'ECONNREFUSED' }));
   const liveTimers = () => timers.filter((t) => !t.cancelled);
-  return { dns, dnsSignals, attempts, options, timers, liveTimers, succeed, fail };
+  return {
+    dns,
+    dnsSignals,
+    attempts,
+    attemptSignals,
+    options,
+    timers,
+    liveTimers,
+    succeed,
+    fail,
+  };
 }
 
 describe('dial Happy Eyeballs (RFC 8305)', () => {
@@ -171,7 +183,7 @@ describe('dial Happy Eyeballs (RFC 8305)', () => {
     await dialing;
   });
 
-  it('rejects with the last attempt error when every address fails', async (t) => {
+  it('rejects with an AggregateError of every attempt error when all addresses fail', async (t) => {
     const h = harness();
     const dialing = dial({ hostname: 'example.test', port: 80, ...h.options });
     h.dns[6].resolve(['2001:db8::1']);
@@ -180,11 +192,89 @@ describe('dial Happy Eyeballs (RFC 8305)', () => {
     h.fail('2001:db8::1', 'first');
     await tick();
     h.fail('192.0.2.1', 'last');
-    await t.rejects(
-      () => dialing,
-      (error: unknown) => (error as Error).message === 'last',
+    const error = (await dialing.then(
+      () => null,
+      (e: unknown) => e,
+    )) as AggregateError & { code?: string; cause?: Error };
+    t.ok(error instanceof AggregateError, 'aggregate error');
+    t.deepEqual(
+      error.errors.map((e: Error) => e.message),
+      ['first', 'last'],
+      'every attempt error, in attempt order',
     );
+    t.ok(error.message.includes('example.test:80') && error.message.includes('first; last'));
+    t.equal(error.code, 'ECONNREFUSED', "the last attempt's code");
+    t.equal(error.cause?.message, 'last');
     t.equal(h.liveTimers().length, 0, 'no timer outlives the dial');
+
+    const single = harness();
+    const one = dial({ hostname: '192.0.2.5', port: 80, ...single.options });
+    await tick();
+    single.fail('192.0.2.5', 'only');
+    await t.rejects(
+      () => one,
+      (e: unknown) => !(e instanceof AggregateError) && (e as Error).message === 'only',
+    );
+  });
+
+  it('aborts losing attempts once one connects', async (t) => {
+    const h = harness();
+    const dialing = dial({ hostname: 'example.test', port: 80, ...h.options });
+    h.dns[6].resolve(['2001:db8::1']);
+    h.dns[4].resolve(['192.0.2.1']);
+    await tick();
+    h.liveTimers().at(-1)!.fire();
+    t.deepEqual(h.attempts, ['2001:db8::1', '192.0.2.1']);
+    h.succeed('192.0.2.1');
+    await dialing;
+    t.ok(h.attemptSignals.get('2001:db8::1')!.aborted, 'the slow attempt is abandoned');
+    t.notOk(h.attemptSignals.get('192.0.2.1')!.aborted, 'the winner is left alone');
+  });
+
+  it('waits for A instead of failing when AAAA answers empty first', async (t) => {
+    const errors: unknown[] = [];
+    const ends: unknown[] = [];
+    const handles = [
+      topic(runtimeTopicName('dns', 'lookup', 'error')).subscribe((e) => errors.push(e)),
+      topic(runtimeTopicName('dns', 'lookup', 'end')).subscribe((e) => ends.push(e)),
+    ];
+    try {
+      const h = harness();
+      const dialing = dial({ hostname: 'v4only.test', port: 80, ...h.options });
+      h.dns[6].resolve([]);
+      await tick();
+      t.equal(errors.length, 0, 'no lookup error while A is pending');
+      t.deepEqual(h.attempts, []);
+      h.dns[4].resolve(['192.0.2.1']);
+      await tick();
+      t.deepEqual(h.attempts, ['192.0.2.1']);
+      t.equal(ends.length, 1);
+      h.succeed('192.0.2.1');
+      await dialing;
+      t.equal(errors.length, 0);
+
+      const none = harness();
+      const failing = dial({ hostname: 'none.test', port: 80, ...none.options });
+      none.dns[6].resolve([]);
+      none.dns[4].resolve([]);
+      await t.rejects(() => failing);
+      t.equal(errors.length, 1, 'one lookup error once both answered empty');
+    } finally {
+      for (const handle of handles) handle.dispose();
+    }
+  });
+
+  it('treats dotted quads with out-of-range octets as host names', async (t) => {
+    const h = harness();
+    const dialing = dial({ hostname: '256.1.1.1', port: 80, ...h.options });
+    await tick();
+    t.equal(h.dnsSignals.length, 2, 'resolved like any host name');
+    t.deepEqual(h.attempts, []);
+    h.dns[6].resolve([]);
+    h.dns[4].resolve(['192.0.2.1']);
+    await tick();
+    h.succeed('192.0.2.1');
+    await dialing;
   });
 
   it('rejects with the lookup error when no address resolves', async (t) => {
@@ -244,6 +334,7 @@ describe('dial cancellation and deadlines', () => {
       h.dnsSignals.every((signal) => signal.aborted),
       'pending A lookup was cancelled',
     );
+    t.equal(h.attemptSignals.get('2001:db8::1')!.reason, reason, 'the attempt was aborted');
     const late = h.succeed('2001:db8::1');
     await tick();
     t.ok(late.closed, 'the late socket is closed, not leaked');
@@ -376,7 +467,72 @@ describe('dial telemetry', () => {
   });
 });
 
+/** Settle within `ms` or reject, so a regression fails instead of hanging. */
+function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what} did not settle in ${ms} ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 describe('dial over loopback', () => {
+  it('Socket.connect honours an abort signal', async (t) => {
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    try {
+      const port = (listener.address as { port: number }).port;
+      const reason = new Error('never mind');
+      await t.rejects(
+        () =>
+          Socket.connect(
+            { family: 'ipv4', ip: '127.0.0.1', port },
+            { signal: AbortSignal.abort(reason) },
+          ),
+        (error: unknown) => error === reason,
+      );
+      const socket = await Socket.connect(
+        { family: 'ipv4', ip: '127.0.0.1', port },
+        { signal: new AbortController().signal },
+      );
+      socket.close();
+      (await listener.accept())?.close();
+    } finally {
+      listener.close();
+    }
+  });
+
+  it('closes the socket when the deadline expires during a stalled TLS handshake', async (t) => {
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    try {
+      const port = (listener.address as { port: number }).port;
+      const peerClosed = (async () => {
+        const peer = await listener.accept();
+        if (peer === null) throw new Error('expected a connection');
+        const [reader] = peer.split();
+        // Swallow the ClientHello and never answer; EOF means the dialer closed.
+        for await (const _chunk of reader as AsyncIterable<unknown>) {
+          // discard
+        }
+        peer.close();
+      })();
+      await t.rejects(
+        () =>
+          dial({
+            hostname: '127.0.0.1',
+            port,
+            tls: { rejectUnauthorized: false },
+            timeoutMs: 150,
+          }),
+        (error: unknown) => (error as Error).name === 'TimeoutError',
+      );
+      await within(peerClosed, 3_000, 'peer EOF after the abandoned handshake');
+    } finally {
+      listener.close();
+    }
+  });
+
   it('falls back from ::1 to 127.0.0.1 for localhost with the real resolver', async (t) => {
     const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
     try {
