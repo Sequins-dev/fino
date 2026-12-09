@@ -312,6 +312,11 @@ export interface FetchInit {
   maxBufferedBodyBytes?: number;
   /** HttpClient-only DNS plus transport setup deadline in milliseconds. @internal */
   connectTimeoutMs?: number;
+  /**
+   * Pre-rename spelling of `connectTimeoutMs`, still honoured so branches that
+   * set it keep their deadline. @internal @deprecated
+   */
+  connectTimeout?: number;
 }
 interface TraceRuntime {
   requestId?: string;
@@ -1859,7 +1864,7 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
         computedReferer === null ? undefined : { referer: computedReferer },
         init?.poolSlot,
         init?.maxBufferedBodyBytes,
-        init?.connectTimeoutMs,
+        init?.connectTimeoutMs ?? init?.connectTimeout,
       ));
     } catch (error) {
       topic(otelRuntimeTopic('fetch', 'request', 'error')).publish(

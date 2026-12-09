@@ -29,6 +29,14 @@ describe('fetch connect deadline', () => {
       t.equal(error?.name, 'TimeoutError', `rejects with a TimeoutError: ${error}`);
       t.equal(error?.message, 'HTTP connection timeout');
       t.equal(requests, 0, 'no request reaches the server');
+      const legacy = await fetch(`http://127.0.0.1:${server.port}/`, {
+        connectTimeout: 0,
+      } as never).then(
+        () => null,
+        (failure: Error) => failure,
+      );
+      t.equal(legacy?.name, 'TimeoutError', 'the pre-rename internal connectTimeout still applies');
+      t.equal(requests, 0, 'no request reaches the server under the old name either');
     } finally {
       await server.close();
     }

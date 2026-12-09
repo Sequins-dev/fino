@@ -37,3 +37,37 @@ export function normalizeHttpClientTimeouts(
   if (total !== undefined) out.timeoutMs = total;
   return out;
 }
+
+/**
+ * Make a canonical timeouts object readable through its deprecated keys.
+ *
+ * `HttpClient.timeouts` reports the `...TimeoutMs` keys, but code written
+ * against the old shape still reads `connect`, `headers`, `bodyIdle`, and
+ * `total`. Those are added as non-enumerable getters, so spreading, JSON, and
+ * key iteration see only the canonical shape while old reads keep working.
+ *
+ * ```ts no_run
+ * import {
+ *   normalizeHttpClientTimeouts,
+ *   withLegacyTimeoutKeys,
+ * } from 'internal:net/http/client-timeouts';
+ *
+ * withLegacyTimeoutKeys(normalizeHttpClientTimeouts({ total: 5_000 })).total; // 5000
+ * ```
+ */
+export function withLegacyTimeoutKeys(timeouts: HttpClientTimeouts): HttpClientTimeouts {
+  const aliases = {
+    connect: 'connectTimeoutMs',
+    headers: 'headersTimeoutMs',
+    bodyIdle: 'bodyIdleTimeoutMs',
+    total: 'timeoutMs',
+  } as const;
+  for (const [legacy, canonical] of Object.entries(aliases)) {
+    Object.defineProperty(timeouts, legacy, {
+      get: () => timeouts[canonical],
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return timeouts;
+}

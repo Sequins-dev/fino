@@ -340,6 +340,15 @@ describe('HttpClient over HTTP/1.1', { exclusive: true }, () => {
     t.deepEqual(normalizeHttpClientTimeouts(undefined), {});
     const configured = new HttpClient({ timeouts: { total: 50, connect: 10 } });
     t.deepEqual(configured.timeouts, { connectTimeoutMs: 10, timeoutMs: 50 });
+    const legacy = configured.timeouts as { total?: number; connect?: number; headers?: number };
+    t.equal(legacy.total, 50, 'the pre-rename total key stays readable');
+    t.equal(legacy.connect, 10, 'the pre-rename connect key stays readable');
+    t.equal(legacy.headers, undefined, 'an unset phase stays undefined under its old key');
+    t.deepEqual(
+      Object.keys(configured.timeouts).sort(),
+      ['connectTimeoutMs', 'timeoutMs'],
+      'old keys are not enumerated',
+    );
     await configured.close();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {

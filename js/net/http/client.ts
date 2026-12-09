@@ -60,7 +60,10 @@ import {
 } from 'fino:retry';
 import { resolveQuicOptions } from '../../internal/net/quic/core.ts';
 import { connectionSecurityKey } from '../../internal/net/http/pool.ts';
-import { normalizeHttpClientTimeouts } from '../../internal/net/http/client-timeouts.ts';
+import {
+  normalizeHttpClientTimeouts,
+  withLegacyTimeoutKeys,
+} from '../../internal/net/http/client-timeouts.ts';
 import { collectBytes } from 'fino:bytes';
 import { Headers, Request, Response, buildWireResponse } from './index.ts';
 import {
@@ -2052,7 +2055,7 @@ export class HttpClient {
       options.maxBufferedResponseBytes ?? 16 * 1024 * 1024,
       'maxBufferedResponseBytes',
     );
-    this.timeouts = normalizeHttpClientTimeouts(options.timeouts);
+    this.timeouts = withLegacyTimeoutKeys(normalizeHttpClientTimeouts(options.timeouts));
     this.retry = options.retry ?? { attempts: 1 };
     this.decompress = options.decompress !== false;
   }

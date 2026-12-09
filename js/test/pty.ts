@@ -187,6 +187,19 @@ export interface PtyOptions {
 }
 
 /**
+ * Deadline options for `PtySession.waitFor()` and `PtySession.waitExit()`.
+ *
+ * ```ts no_run
+ * await pty.waitExit({ timeoutMs: 10_000 });
+ * ```
+ */
+export interface PtyWaitOptions {
+  /** Milliseconds before the wait rejects. Defaults to 5000. */
+  timeoutMs?: number;
+  /** @deprecated Use `timeoutMs`; `timeoutMs` wins when both are set. */
+  timeout?: number;
+}
+/**
  * A live pseudo-terminal session returned by {@link openPty}.
  *
  * The handle owns the master fd, the child process, and the screen emulator.
@@ -224,18 +237,20 @@ export interface PtyHandle {
   resize(cols: number, rows: number): void;
   /**
    * Resolve when `predicate(term)` becomes true. Polls the screen (~15ms) and
-   * rejects after `timeout` ms (default 5000). Output the child wrote before
+   * rejects after `timeoutMs` ms (default 5000; `timeout` is a deprecated
+   * alias). Output the child wrote before
    * the deadline still counts when this Realm was too busy to render it in
    * time. The error includes child status, received-byte count, read-pump
    * state, whether child output is still waiting to be read, unread child
    * input where the platform can report it, and the current screen text.
    */
-  waitFor(predicate: (term: Terminal) => boolean, options?: { timeout?: number }): Promise<void>;
+  waitFor(predicate: (term: Terminal) => boolean, options?: PtyWaitOptions): Promise<void>;
   /**
    * Resolve with the child's exit code once it terminates. A signal death
-   * resolves to `128 + signo`. Rejects after `timeout` ms (default 5000).
+   * resolves to `128 + signo`. Rejects after `timeoutMs` ms (default 5000;
+   * `timeout` is a deprecated alias).
    */
-  waitExit(options?: { timeout?: number }): Promise<number>;
+  waitExit(options?: PtyWaitOptions): Promise<number>;
   /**
    * Terminate the session: `SIGTERM`, a ~500ms grace period, then `SIGKILL`
    * if needed; reap the child and close the master fd. Idempotent and safe
@@ -387,11 +402,8 @@ class Pty implements PtyHandle {
     this.#term.resize(cols, rows, this.#anchor);
   }
 
-  async waitFor(
-    predicate: (term: Terminal) => boolean,
-    options?: { timeout?: number },
-  ): Promise<void> {
-    const timeoutMs = options?.timeout ?? 5000;
+  async waitFor(predicate: (term: Terminal) => boolean, options?: PtyWaitOptions): Promise<void> {
+    const timeoutMs = options?.timeoutMs ?? options?.timeout ?? 5000;
     const deadline = Date.now() + timeoutMs;
     // Settle once: a child that never stops writing must not extend the wait.
     let settledLateOutput = false;
@@ -456,8 +468,8 @@ class Pty implements PtyHandle {
     );
   }
 
-  async waitExit(options?: { timeout?: number }): Promise<number> {
-    const timeoutMs = options?.timeout ?? 5000;
+  async waitExit(options?: PtyWaitOptions): Promise<number> {
+    const timeoutMs = options?.timeoutMs ?? options?.timeout ?? 5000;
     const timer = loop.timeout(timeoutMs);
     const result = await Promise.race([
       this.#exit.then((status) => status),
