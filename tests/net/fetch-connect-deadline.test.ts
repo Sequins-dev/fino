@@ -49,9 +49,13 @@ describe('fetch connect deadline', () => {
 
   it('a value arriving after the deadline goes to onLate; a winner does not', async (t) => {
     const late: string[] = [];
+    // The slow step settles only when the test says so. A timer here raced the
+    // deadline timer: on a loaded runner both were due in the same loop turn,
+    // so the value was already late before the first assertion ran.
+    const slow = Promise.withResolvers<string>();
     await t.rejects(
       () =>
-        _raceConnectDeadline(null, delay(40, 'slow'), performance.now() + 5, (value) =>
+        _raceConnectDeadline(null, slow.promise, performance.now() + 5, (value) =>
           late.push(value),
         ),
       (error: unknown) =>
@@ -59,7 +63,8 @@ describe('fetch connect deadline', () => {
         (error as Error).message === 'HTTP connection timeout',
     );
     t.deepEqual(late, [], 'nothing is late yet');
-    await delay(60, null);
+    slow.resolve('slow');
+    await delay(0, null);
     t.deepEqual(late, ['slow'], 'the late value is handed to onLate');
 
     const won: string[] = [];
