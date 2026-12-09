@@ -39,6 +39,9 @@ import type {
   ModelStream,
   ModelStreamState,
   ReasoningPart,
+  TextPart,
+  ToolCall,
+  ToolUsePart,
   Usage,
 } from 'fino:ai/model';
 /**
@@ -408,26 +411,37 @@ export async function assembleResult(events: AsyncIterable<StreamEvent>): Promis
     .sort((a, b) => a[0] - b[0])
     .map(([, t]) => t)
     .join('');
-  const toolCalls = [...toolsByIndex.entries()]
+  const toolEntries = [...toolsByIndex.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([, s]) => {
+    .map(([index, s]): [number, ToolCall] => {
       let args: unknown = {};
       try {
         args = JSON.parse(s.parts.join(''));
       } catch {}
-      return {
-        id: s.id,
-        name: s.name,
-        args,
-      };
+      return [index, { id: s.id, name: s.name, args }];
     });
-  const reasoning = [...reasoningByIndex.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, part]) => part);
+  const toolCalls = toolEntries.map(([, call]) => call);
+  const reasoningEntries = [...reasoningByIndex.entries()].sort((a, b) => a[0] - b[0]);
+  const reasoning = reasoningEntries.map(([, part]) => part);
   return {
     text,
     toolCalls,
-    ...(reasoning.length > 0 ? { reasoning } : {}),
+    ...(reasoning.length > 0
+      ? {
+          reasoning,
+          content: orderContent(
+            reasoningEntries,
+            [...textByIndex.entries()].map(([index, t]): [number, TextPart] => [
+              index,
+              { type: 'text', text: t },
+            ]),
+            toolEntries.map(([index, call]): [number, ToolUsePart] => [
+              index,
+              { type: 'tool_use', ...call },
+            ]),
+          ),
+        }
+      : {}),
     stopReason,
     usage: {
       inputTokens,
@@ -465,6 +479,25 @@ function renderTextByIndex(textByIndex: Map<number, string>): string {
     .sort((a, b) => a[0] - b[0])
     .map(([, text]) => text)
     .join('');
+}
+
+/**
+ * Interleave a turn's parts by provider content index. Providers that share
+ * one index across kinds (OpenAI-compatible streams put reasoning, text, and
+ * the first tool call at index 0) keep reasoning first, then text, then tool
+ * calls, which is the order those parts are generated.
+ */
+function orderContent(
+  reasoning: Array<[number, ReasoningPart]>,
+  text: Array<[number, TextPart]>,
+  tools: Array<[number, ToolUsePart]>,
+): Array<ReasoningPart | TextPart | ToolUsePart> {
+  const ranked: Array<[number, number, ReasoningPart | TextPart | ToolUsePart]> = [];
+  for (const [index, part] of reasoning) ranked.push([index, 0, part]);
+  for (const [index, part] of text) if (part.text) ranked.push([index, 1, part]);
+  for (const [index, part] of tools) ranked.push([index, 2, part]);
+  ranked.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return ranked.map(([, , part]) => part);
 }
 
 /**
@@ -506,6 +539,23 @@ export function addUsage(a: Usage, b: Usage): Usage {
     if (a[key] != null || b[key] != null) sum[key] = (a[key] ?? 0) + (b[key] ?? 0);
   }
   return sum;
+}
+
+/**
+ * Subtract usage record `b` from `a`, keeping an optional counter when
+ * either side reported it (the inverse of `addUsage()`).
+ *
+ * @internal
+ */
+export function subUsage(a: Usage, b: Usage): Usage {
+  const diff: Usage = {
+    inputTokens: a.inputTokens - b.inputTokens,
+    outputTokens: a.outputTokens - b.outputTokens,
+  };
+  for (const key of OPTIONAL_USAGE_KEYS) {
+    if (a[key] != null || b[key] != null) diff[key] = (a[key] ?? 0) - (b[key] ?? 0);
+  }
+  return diff;
 }
 
 const OPTIONAL_USAGE_KEYS = [

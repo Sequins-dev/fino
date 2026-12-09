@@ -35,6 +35,7 @@ import {
 import { tool, type Tool } from 'fino:ai/tool';
 import { memoryStore, type AtomicStore } from 'fino:store';
 import { AcpClient } from 'internal:ai/acp/client';
+import { addUsage } from 'internal:ai/shared';
 import {
   abortError,
   acpStopReason,
@@ -199,36 +200,6 @@ interface ActiveSession {
 
 function emptyUsage(): Usage {
   return { inputTokens: 0, outputTokens: 0 };
-}
-function addUsage(total: Usage, next: Usage): Usage {
-  return {
-    inputTokens: total.inputTokens + next.inputTokens,
-    outputTokens: total.outputTokens + next.outputTokens,
-    ...((total.cacheReadInputTokens ?? 0) + (next.cacheReadInputTokens ?? 0) > 0
-      ? {
-          cacheReadInputTokens:
-            (total.cacheReadInputTokens ?? 0) + (next.cacheReadInputTokens ?? 0),
-        }
-      : {}),
-    ...((total.cacheCreationInputTokens ?? 0) + (next.cacheCreationInputTokens ?? 0) > 0
-      ? {
-          cacheCreationInputTokens:
-            (total.cacheCreationInputTokens ?? 0) + (next.cacheCreationInputTokens ?? 0),
-        }
-      : {}),
-    ...((total.localCacheReadInputTokens ?? 0) + (next.localCacheReadInputTokens ?? 0) > 0
-      ? {
-          localCacheReadInputTokens:
-            (total.localCacheReadInputTokens ?? 0) + (next.localCacheReadInputTokens ?? 0),
-        }
-      : {}),
-    ...((total.localCacheReadOutputTokens ?? 0) + (next.localCacheReadOutputTokens ?? 0) > 0
-      ? {
-          localCacheReadOutputTokens:
-            (total.localCacheReadOutputTokens ?? 0) + (next.localCacheReadOutputTokens ?? 0),
-        }
-      : {}),
-  };
 }
 function toolContent(result: string | ContentPart[]): AcpToolCallContent[] {
   const parts = typeof result === 'string' ? [{ type: 'text' as const, text: result }] : result;

@@ -331,6 +331,39 @@ describe('fino:ai/acp', () => {
     );
   });
 
+  it('accumulates reasoning tokens in the stored session usage', async (t) => {
+    const store = memoryStore();
+    let sessionId = '';
+    const turn = (reasoningTokens: number): StreamEvent[] => [
+      { type: 'text_delta', index: 0, text: 'ok' },
+      { type: 'usage', usage: { inputTokens: 1, outputTokens: 4, reasoningTokens } },
+      { type: 'stop', reason: 'end_turn' },
+    ];
+    await withServer(
+      scriptedModel([turn(3), turn(2)]),
+      async (client) => {
+        await client.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+        const created = (await client.call('session/new', { cwd: cwd(), mcpServers: [] })) as {
+          sessionId: string;
+        };
+        sessionId = created.sessionId;
+        for (const text of ['one', 'two']) {
+          await client.call('session/prompt', {
+            sessionId: created.sessionId,
+            prompt: [{ type: 'text', text }],
+          });
+        }
+      },
+      { server: { store } },
+    );
+    const thread = await loadConversationThread(store, sessionId);
+    t.deepEqual((thread?.metadata as { usage?: unknown } | undefined)?.usage, {
+      inputTokens: 2,
+      outputTokens: 8,
+      reasoningTokens: 5,
+    });
+  });
+
   it('initializes, creates an isolated session, and streams baseline prompt content', async (t) => {
     const requests: GenerateRequest[] = [];
     await withServer(

@@ -275,22 +275,31 @@ function cachedEvents(
 ): StreamEvent[] {
   const result = cachedResult(record, tier, score);
   const out: StreamEvent[] = [];
-  for (const [index, part] of (result.reasoning ?? []).entries()) {
-    if (part.text) out.push({ type: 'reasoning_delta', index, text: part.text });
-    if (part.signature != null || part.redactedData != null) {
-      out.push({
-        type: 'reasoning_end',
-        index,
-        ...(part.signature != null ? { signature: part.signature } : {}),
-        ...(part.redactedData != null ? { redactedData: part.redactedData } : {}),
-      });
+  // Replay parts at distinct indexes in their original order so the
+  // reassembled result keeps reasoning, text, and tool calls interleaved.
+  const parts = result.content ?? [
+    ...(result.reasoning ?? []),
+    ...(result.text ? [{ type: 'text' as const, text: result.text }] : []),
+    ...result.toolCalls.map((call) => ({ type: 'tool_use' as const, ...call })),
+  ];
+  for (const [index, part] of parts.entries()) {
+    if (part.type === 'text') {
+      out.push({ type: 'text_delta', index, text: part.text });
+    } else if (part.type === 'tool_use') {
+      out.push({ type: 'tool_call_start', index, id: part.id, name: part.name });
+      out.push({ type: 'tool_call_delta', index, json: JSON.stringify(part.args) });
+      out.push({ type: 'tool_call_end', index });
+    } else {
+      if (part.text) out.push({ type: 'reasoning_delta', index, text: part.text });
+      if (part.signature != null || part.redactedData != null) {
+        out.push({
+          type: 'reasoning_end',
+          index,
+          ...(part.signature != null ? { signature: part.signature } : {}),
+          ...(part.redactedData != null ? { redactedData: part.redactedData } : {}),
+        });
+      }
     }
-  }
-  if (result.text) out.push({ type: 'text_delta', index: 0, text: result.text });
-  for (const [index, call] of result.toolCalls.entries()) {
-    out.push({ type: 'tool_call_start', index, id: call.id, name: call.name });
-    out.push({ type: 'tool_call_delta', index, json: JSON.stringify(call.args) });
-    out.push({ type: 'tool_call_end', index });
   }
   out.push({ type: 'usage', usage: result.usage });
   out.push({ type: 'stop', reason: result.stopReason });

@@ -49,6 +49,7 @@ import type {
   ModelProvider,
   ModelStream,
   TextPart,
+  ToolUsePart,
   StopReason,
   ReasoningPart,
   ToolCall,
@@ -83,7 +84,20 @@ function mapStopReason(raw: string): StopReason {
       return 'end_turn';
   }
 }
-function convertContentPart(part: { type: string; [k: string]: unknown }): Record<string, unknown> {
+function convertContent(
+  parts: Array<{ type: string; [k: string]: unknown }>,
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const part of parts) {
+    const converted = convertContentPart(part);
+    if (converted !== null) out.push(converted);
+  }
+  return out;
+}
+function convertContentPart(part: {
+  type: string;
+  [k: string]: unknown;
+}): Record<string, unknown> | null {
   if (part.type === 'text') {
     return part.cache
       ? {
@@ -127,11 +141,10 @@ function convertContentPart(part: { type: string; [k: string]: unknown }): Recor
   }
   if (part.type === 'reasoning') {
     if (part.redactedData != null) return { type: 'redacted_thinking', data: part.redactedData };
-    return {
-      type: 'thinking',
-      thinking: part.text,
-      ...(part.signature != null ? { signature: part.signature } : {}),
-    };
+    // Anthropic rejects thinking without its signature, so reasoning from
+    // another provider (or a fallback model) is dropped rather than replayed.
+    if (part.signature == null) return null;
+    return { type: 'thinking', thinking: part.text, signature: part.signature };
   }
   if (part.type === 'document') {
     return {
@@ -161,26 +174,17 @@ function buildAnthropicRequest(
       system =
         typeof msg.content === 'string'
           ? msg.content
-          : (
-              msg.content as Array<{
-                type: string;
-                [k: string]: unknown;
-              }>
-            ).map(convertContentPart);
+          : convertContent(msg.content as Array<{ type: string; [k: string]: unknown }>);
       continue;
     }
-    messages.push({
-      role: msg.role,
-      content:
-        typeof msg.content === 'string'
-          ? msg.content
-          : (
-              msg.content as Array<{
-                type: string;
-                [k: string]: unknown;
-              }>
-            ).map(convertContentPart),
-    });
+    const content =
+      typeof msg.content === 'string'
+        ? msg.content
+        : convertContent(msg.content as Array<{ type: string; [k: string]: unknown }>);
+    // A message left empty after dropping unsigned reasoning is omitted:
+    // Anthropic rejects empty content.
+    if (Array.isArray(content) && content.length === 0 && msg.content.length > 0) continue;
+    messages.push({ role: msg.role, content });
   }
   if (req.system != null && system == null) {
     system =
@@ -401,30 +405,38 @@ function normalizeAnthropicResponse(data: Record<string, unknown>): GenerateResu
   let text = '';
   const toolCalls: ToolCall[] = [];
   const reasoning: ReasoningPart[] = [];
+  const ordered: Array<ReasoningPart | TextPart | ToolUsePart> = [];
   for (const block of content) {
     if (block.type === 'text') {
       text += block.text as string;
+      if (block.text) ordered.push({ type: 'text', text: block.text as string });
     } else if (block.type === 'thinking') {
-      reasoning.push({
+      const part: ReasoningPart = {
         type: 'reasoning',
         text: (block.thinking as string) ?? '',
         ...(typeof block.signature === 'string' ? { signature: block.signature } : {}),
-      });
+      };
+      reasoning.push(part);
+      ordered.push(part);
     } else if (block.type === 'redacted_thinking') {
-      reasoning.push({ type: 'reasoning', text: '', redactedData: block.data as string });
+      const part: ReasoningPart = {
+        type: 'reasoning',
+        text: '',
+        redactedData: block.data as string,
+      };
+      reasoning.push(part);
+      ordered.push(part);
     } else if (block.type === 'tool_use') {
-      toolCalls.push({
-        id: block.id as string,
-        name: block.name as string,
-        args: block.input,
-      });
+      const call = { id: block.id as string, name: block.name as string, args: block.input };
+      toolCalls.push(call);
+      ordered.push({ type: 'tool_use', ...call });
     }
   }
   const usage = (data.usage as Record<string, number>) ?? {};
   return {
     text,
     toolCalls,
-    ...(reasoning.length > 0 ? { reasoning } : {}),
+    ...(reasoning.length > 0 ? { reasoning, content: ordered } : {}),
     stopReason: mapStopReason((data.stop_reason as string) ?? 'end_turn'),
     usage: {
       inputTokens: usage.input_tokens ?? 0,

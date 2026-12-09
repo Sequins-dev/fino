@@ -88,6 +88,7 @@ function buildOpenAIRequest(
   seed: number | undefined,
   providerOptions: Record<string, unknown> | undefined,
   stream: boolean,
+  replayReasoning?: ReasoningReplayField,
 ): Record<string, unknown> {
   const messages: Array<Record<string, unknown>> = [];
   if (req.system != null) {
@@ -116,7 +117,12 @@ function buildOpenAIRequest(
       [k: string]: unknown;
     }>;
     const openaiParts: Array<Record<string, unknown>> = [];
+    let reasoning = '';
     for (const part of parts) {
+      if (part.type === 'reasoning') {
+        reasoning += part.text as string;
+        continue;
+      }
       if (part.type === 'text') {
         openaiParts.push({
           type: 'text',
@@ -153,10 +159,15 @@ function buildOpenAIRequest(
       }
     }
     const toolUseParts = parts.filter((p) => p.type === 'tool_use');
+    const replayed =
+      replayReasoning != null && msg.role === 'assistant' && reasoning
+        ? { [replayReasoning]: reasoning }
+        : null;
     if (toolUseParts.length > 0) {
       messages.push({
         role: 'assistant',
         content: openaiParts.length > 0 ? openaiParts : null,
+        ...replayed,
         tool_calls: toolUseParts.map((p) => ({
           id: p.id,
           type: 'function',
@@ -166,10 +177,11 @@ function buildOpenAIRequest(
           },
         })),
       });
-    } else if (openaiParts.length > 0) {
+    } else if (openaiParts.length > 0 || replayed) {
       messages.push({
         role: msg.role,
-        content: openaiParts,
+        content: openaiParts.length > 0 ? openaiParts : '',
+        ...replayed,
       });
     }
   }
@@ -229,6 +241,7 @@ function buildOpenAIRequest(
   }
   return body;
 }
+type ReasoningReplayField = 'reasoning_content' | 'reasoning';
 interface OpenAIStreamState {
   toolsByIndex: Map<
     number,
@@ -363,7 +376,16 @@ function normalizeOpenAIResponse(data: Record<string, unknown>): GenerateResult 
   return {
     text,
     toolCalls,
-    ...(reasoning ? { reasoning: [{ type: 'reasoning' as const, text: reasoning }] } : {}),
+    ...(reasoning
+      ? {
+          reasoning: [{ type: 'reasoning' as const, text: reasoning }],
+          content: [
+            { type: 'reasoning' as const, text: reasoning },
+            ...(text ? [{ type: 'text' as const, text }] : []),
+            ...toolCalls.map((call) => ({ type: 'tool_use' as const, ...call })),
+          ],
+        }
+      : {}),
     stopReason: mapFinishReason((choice.finish_reason as string) ?? 'stop'),
     usage: {
       inputTokens: (usage.prompt_tokens as number) ?? 0,
@@ -417,6 +439,7 @@ class OpenAIModel implements Model {
   #seed: number | undefined;
   #providerOptions: Record<string, unknown> | undefined;
   #embeddingModel: string;
+  #replayReasoning: ReasoningReplayField | undefined;
   constructor(
     modelName: string,
     apiKey: string,
@@ -430,6 +453,7 @@ class OpenAIModel implements Model {
     providerOptions: Record<string, unknown> | undefined,
     dimensions: number,
     embeddingModel: string,
+    replayReasoning: ReasoningReplayField | undefined,
     pricing?: Pricing,
   ) {
     this.id = modelName;
@@ -446,6 +470,7 @@ class OpenAIModel implements Model {
     this.#seed = seed;
     this.#providerOptions = providerOptions;
     this.#embeddingModel = embeddingModel;
+    this.#replayReasoning = replayReasoning;
   }
   #authHeaders(): Record<string, string> {
     return {
@@ -463,6 +488,7 @@ class OpenAIModel implements Model {
     const topP = this.#topP;
     const seed = this.#seed;
     const providerOptions = this.#providerOptions;
+    const replayReasoning = this.#replayReasoning;
     const authHeaders = this.#authHeaders();
     async function* gen(): AsyncGenerator<StreamEvent> {
       const body = buildOpenAIRequest(
@@ -474,6 +500,7 @@ class OpenAIModel implements Model {
         seed,
         providerOptions,
         true,
+        replayReasoning,
       );
       const res = await client.request(`${baseUrl}/chat/completions`, {
         method: 'POST',
@@ -507,6 +534,7 @@ class OpenAIModel implements Model {
       this.#seed,
       this.#providerOptions,
       false,
+      this.#replayReasoning,
     );
     const res = await this.#client.request(`${this.#baseUrl}/chat/completions`, {
       method: 'POST',
@@ -563,6 +591,7 @@ class OpenAIModelProvider implements ModelProvider {
   #seed: number | undefined;
   #providerOptions: Record<string, unknown> | undefined;
   #dimensions: number;
+  #replayReasoning: ReasoningReplayField | undefined;
   constructor(opts: ProviderOptions = {}) {
     this.#apiKey = resolveApiKey(opts, 'OPENAI_API_KEY');
     this.#client =
@@ -577,6 +606,7 @@ class OpenAIModelProvider implements ModelProvider {
     this.#seed = opts.seed;
     this.#providerOptions = opts.providerOptions;
     this.#dimensions = opts.dimensions ?? 0;
+    this.#replayReasoning = opts.replayReasoning;
   }
   #authHeaders(headers?: Record<string, string>): Record<string, string> {
     return {
@@ -639,6 +669,7 @@ class OpenAIModelProvider implements ModelProvider {
       opts.providerOptions ?? this.#providerOptions,
       opts.dimensions ?? this.#dimensions,
       'text-embedding-3-small',
+      opts.replayReasoning ?? this.#replayReasoning,
       opts.pricing,
     );
   }
@@ -769,6 +800,7 @@ export function openai(opts: ProviderOptions = {}): Model {
     opts.providerOptions,
     opts.dimensions ?? 0,
     'text-embedding-3-small',
+    opts.replayReasoning,
     opts.pricing,
   );
 }

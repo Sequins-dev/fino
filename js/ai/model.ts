@@ -236,20 +236,23 @@ export interface DocumentPart {
  * Model reasoning ("thinking") produced before an answer.
  *
  * Reasoning models stream their deliberation as `reasoning_delta` events and
- * fold it into `GenerateResult.reasoning`. Keep the parts, in order, at the
- * start of the assistant message when continuing a tool-calling conversation:
- * providers such as Anthropic require a turn's signed thinking blocks to be
- * sent back unchanged with its tool calls. `signature` is the provider's
+ * fold it into `GenerateResult.reasoning` and, interleaved with the turn's
+ * text and tool calls, `GenerateResult.content`. Replay `content` as the
+ * assistant message when continuing a tool-calling conversation: providers
+ * such as Anthropic require a turn's signed thinking blocks to be sent back
+ * unchanged and in their original position. `signature` is the provider's
  * opaque integrity token; `redactedData` carries reasoning the provider
  * encrypted instead of showing (then `text` is empty). Adapters without a
- * native reasoning input drop these parts.
+ * native reasoning input drop these parts, and the Anthropic adapter drops
+ * reasoning that carries neither (such as reasoning from another provider),
+ * because Anthropic rejects unsigned thinking.
  *
  * ```ts no_run
  * const result = await model.generate({ messages, tools });
  * messages.push({
  *   role: 'assistant',
- *   content: [
- *     ...(result.reasoning ?? []),
+ *   content: result.content ?? [
+ *     ...(result.text ? [{ type: 'text' as const, text: result.text }] : []),
  *     ...result.toolCalls.map((call) => ({ type: 'tool_use' as const, ...call })),
  *   ],
  * });
@@ -545,10 +548,19 @@ export interface GenerateResult {
   toolCalls: ToolCall[];
   /**
    * Reasoning the model produced, in content-index order, when the provider
-   * streamed any. Replay these parts at the start of the assistant message
-   * that carries this turn's tool calls.
+   * streamed any.
    */
   reasoning?: ReasoningPart[];
+  /**
+   * The assistant turn's reasoning, text, and tool-call parts in the
+   * provider's content-index order. Present whenever `reasoning` is.
+   *
+   * Replay this list, unchanged, as the assistant message that carries the
+   * turn's tool calls: providers that sign reasoning (Anthropic extended
+   * thinking) reject a latest assistant message whose thinking blocks were
+   * moved relative to its text and tool calls.
+   */
+  content?: Array<ReasoningPart | TextPart | ToolUsePart>;
   /** Token usage for the request. */
   usage: Usage;
   /** Why generation stopped. */
@@ -881,6 +893,16 @@ export interface ModelCreateOptions {
   /** Default sampling seed for providers that support reproducible output. */
   seed?: number;
   /**
+   * Message field that carries prior reasoning back to an OpenAI-compatible
+   * server, or omit it to drop reasoning from requests (the default).
+   *
+   * Some servers require it: DeepSeek's thinking mode rejects a request that
+   * has `tools` unless every earlier assistant turn's `reasoning_content` is
+   * sent back. Others, including OpenAI itself, reject the unknown field, so
+   * enable it only for a server that documents it. Ignored by other adapters.
+   */
+  replayReasoning?: 'reasoning_content' | 'reasoning';
+  /**
    * Default raw request-body extras keyed by provider name, merged into every
    * request unless a request supplies its own `providerOptions`.
    */
@@ -1056,6 +1078,16 @@ export interface ProviderOptions {
   topP?: number;
   /** Default sampling seed for providers that support reproducible output. */
   seed?: number;
+  /**
+   * Message field that carries prior reasoning back to an OpenAI-compatible
+   * server, or omit it to drop reasoning from requests (the default).
+   *
+   * Some servers require it: DeepSeek's thinking mode rejects a request that
+   * has `tools` unless every earlier assistant turn's `reasoning_content` is
+   * sent back. Others, including OpenAI itself, reject the unknown field, so
+   * enable it only for a server that documents it. Ignored by other adapters.
+   */
+  replayReasoning?: 'reasoning_content' | 'reasoning';
   /** Default raw request-body extras keyed by provider name. */
   providerOptions?: Record<string, unknown>;
   /** Embedding vector dimensions for providers that support embeddings. */
