@@ -337,6 +337,7 @@ async function postgresDialectConnection(
       return stmt;
     },
     transaction: (fn) => inner.transaction(fn),
+    exclusive: (fn) => inner.exclusive(fn),
     get inTransaction() {
       return inner.inTransaction ?? false;
     },
@@ -458,6 +459,48 @@ describe('database-backed stores', () => {
     t.equal(await store.get('committed'), 2, 'store write committed with the caller');
   });
 
+  it('keeps a caller statement issued during a conflicting commit', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE audit (note TEXT)');
+    const store = await databaseStore(db);
+    await store.set('lock', 1);
+    // The check fails inside the store transaction, which then rolls back.
+    const commit = store.atomic.commit({
+      checks: [{ key: 'lock', ifVersion: 'stale' }],
+      writes: [{ key: 'lock', value: 2 }],
+    });
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    const insert = db.prepare('INSERT INTO audit VALUES (?)').run('caller');
+    t.equal(await commit, null, 'the commit reports a conflict');
+    t.equal((await insert).changes, 1, 'the insert reported success');
+    t.equal(
+      Number((await db.prepare('SELECT count(*) AS n FROM audit').get())!.n),
+      1,
+      'the store rollback did not erase the caller insert',
+    );
+  });
+
+  it("does not fold a store commit into another task's transaction", async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE audit (note TEXT)');
+    const store = await databaseStore(db);
+    let opened!: () => void;
+    const open = new Promise<void>((resolve) => (opened = resolve));
+    const caller = db
+      .transaction(async () => {
+        await db.prepare('INSERT INTO audit VALUES (?)').run('caller');
+        opened();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        throw new Error('caller aborts');
+      })
+      .catch((error: Error) => error.message);
+    await open;
+    await store.set('independent', 1);
+    t.equal(await caller, 'caller aborts');
+    t.equal(await store.get('independent'), 1, 'the store commit survived the caller rollback');
+    t.equal(Number((await db.prepare('SELECT count(*) AS n FROM audit').get())!.n), 0);
+  });
+
   it('retries a whole commit after a PostgreSQL deadlock or serialization failure', async (t) => {
     for (const failCode of ['40P01', '40001']) {
       const { db, sql } = await postgresDialectConnection({ failCommits: 2, failCode });
@@ -548,6 +591,20 @@ describe('database-backed stores', () => {
           /caller aborts/,
         );
         t.equal(await left.get('rolled-back'), null, 'savepoint rolled back with the caller');
+        await db.exec('CREATE TEMP TABLE store_audit (note text)');
+        const conflict = inside.atomic.commit({
+          checks: [{ key: 'shared', ifVersion: 'stale' }],
+          writes: [{ key: 'shared', value: 9 }],
+        });
+        await new Promise<void>((resolve) => queueMicrotask(resolve));
+        const insert = db.prepare('INSERT INTO store_audit VALUES (?)').run('caller');
+        t.equal(await conflict, null);
+        t.equal((await insert).changes, 1);
+        t.equal(
+          Number((await db.prepare('SELECT count(*) AS n FROM store_audit').get())!.n),
+          1,
+          'a conflicting commit rollback kept the concurrent caller insert',
+        );
         await left.namespace('child').delete('nested');
       } finally {
         for (const entry of await left.list()) await left.delete(entry.key);

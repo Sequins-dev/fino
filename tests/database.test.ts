@@ -36,4 +36,106 @@ describe('fino:database facade', () => {
     t.equal(fragment.kind, 'sql');
     t.deepEqual(fragment.values, [1]);
   });
+  it("keeps other tasks' statements out of an open transaction", async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE t (name TEXT)');
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const open = new Promise<void>((resolve) => (started = resolve));
+    const rolledBack = db
+      .transaction(async () => {
+        await db.prepare('INSERT INTO t VALUES (?)').run('inside');
+        started();
+        await paused;
+        throw new Error('abort');
+      })
+      .catch((error: Error) => error.message);
+    await open;
+    const outside = db.prepare('INSERT INTO t VALUES (?)').run('outside');
+    const outsideExec = db.exec("INSERT INTO t VALUES ('exec')");
+    release();
+    t.equal(await rolledBack, 'abort');
+    t.equal((await outside).changes, 1);
+    await outsideExec;
+    const rows = await db.prepare('SELECT name FROM t ORDER BY name').all();
+    t.deepEqual(
+      rows.map((row) => row.name),
+      ['exec', 'outside'],
+      'statements from other tasks waited and survived the rollback',
+    );
+  });
+  it('nests transaction() as a savepoint inside an open transaction', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE t (name TEXT)');
+    await db.transaction(async () => {
+      await db.exec("INSERT INTO t VALUES ('outer')");
+      await t.rejects(
+        () =>
+          db.transaction(async () => {
+            await db.exec("INSERT INTO t VALUES ('inner')");
+            throw new Error('inner fails');
+          }),
+        /inner fails/,
+      );
+      t.equal(db.inTransaction, true, 'the outer transaction stays open');
+      await db.transaction(() => db.exec("INSERT INTO t VALUES ('kept')"));
+    });
+    const rows = await db.prepare('SELECT name FROM t ORDER BY name').all();
+    t.deepEqual(
+      rows.map((row) => row.name),
+      ['kept', 'outer'],
+      'a failed savepoint rolls back alone',
+    );
+    await t.rejects(
+      () =>
+        db.transaction(async () => {
+          await db.transaction(() => db.exec("INSERT INTO t VALUES ('nested')"));
+          throw new Error('outer fails');
+        }),
+      /outer fails/,
+    );
+    t.equal(
+      Number((await db.prepare("SELECT count(*) AS n FROM t WHERE name = 'nested'").get())!.n),
+      0,
+      'a released savepoint still rolls back with its outer transaction',
+    );
+  });
+  it('holds the connection for exclusive() sections and steps iterators between them', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE t (n INTEGER)');
+    for (let n = 1; n <= 3; n++) await db.prepare('INSERT INTO t VALUES (?)').run(n);
+    const order: string[] = [];
+    const rows: number[] = [];
+    let iterate!: () => void;
+    const stepped = new Promise<void>((resolve) => (iterate = resolve));
+    const reader = (async () => {
+      for await (const row of db.prepare('SELECT n FROM t ORDER BY n').iterate()) {
+        rows.push(Number(row.n));
+        if (rows.length === 1) {
+          iterate();
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      }
+    })();
+    await stepped;
+    const section = db.exclusive(async () => {
+      order.push('section start');
+      await db.exec('BEGIN IMMEDIATE');
+      await db.exec('INSERT INTO t VALUES (4)');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await db.exec('ROLLBACK');
+      order.push('section end');
+    });
+    const other = db
+      .prepare('SELECT count(*) AS n FROM t')
+      .get()
+      .then((row) => {
+        order.push(`count ${row!.n}`);
+      });
+    await Promise.all([reader, section, other]);
+    t.deepEqual(order, ['section start', 'section end', 'count 3'], 'outside reads waited');
+    t.equal(rows.length, 3, 'the iterator finished without holding the section');
+    t.ok(!rows.includes(4), "the iterator never saw the section's uncommitted row");
+  });
 });

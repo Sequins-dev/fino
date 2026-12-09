@@ -533,36 +533,6 @@ interface DatabaseStoreShared {
   readonly codec: StoreCodec;
   readonly clock: StoreClock;
   readonly ownsDb: boolean;
-  readonly queue: SerialQueue;
-}
-
-/**
- * Runs store operations on one connection one at a time.
- *
- * A connection is a single session: a read issued while another task's commit
- * is open would run inside that transaction and could observe its placeholder
- * rows. Queues are keyed by connection so every store over one connection
- * shares one.
- */
-class SerialQueue {
-  #tail: Promise<unknown> = Promise.resolve();
-
-  run<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#tail.then(fn, fn);
-    this.#tail = next.catch(() => undefined);
-    return next;
-  }
-}
-
-const connectionQueues = new WeakMap<DatabaseConnection, SerialQueue>();
-
-function queueFor(db: DatabaseConnection): SerialQueue {
-  let queue = connectionQueues.get(db);
-  if (!queue) {
-    queue = new SerialQueue();
-    connectionQueues.set(db, queue);
-  }
-  return queue;
 }
 
 function isBusy(error: unknown): boolean {
@@ -608,14 +578,19 @@ class DatabaseStoreImpl implements DatabaseStore {
         codec: options.codec ?? defaultStoreCodec,
         clock: options.clock ?? defaultClock,
         ownsDb,
-        queue: queueFor(db),
       },
       options.namespace ?? 'default',
     );
   }
 
+  /**
+   * Run a store operation with exclusive use of the connection. A connection
+   * is one session: a statement from another task issued while a commit is
+   * open would run inside that transaction (and be rolled back with a
+   * conflicting commit), and a read could observe placeholder rows.
+   */
   #run<T>(fn: () => Promise<T>): Promise<T> {
-    return this.#shared.queue.run(fn);
+    return this.#shared.db.exclusive(fn);
   }
 
   async #statement<T>(query: string, fn: (stmt: DatabaseStatement) => Promise<T>): Promise<T> {
@@ -711,20 +686,8 @@ class DatabaseStoreImpl implements DatabaseStore {
    */
   async #transaction(fn: () => Promise<void>): Promise<void> {
     const { db, dialect } = this.#shared;
-    if (db.inTransaction === true) {
-      await db.exec('SAVEPOINT fino_store');
-      try {
-        await fn();
-        await db.exec('RELEASE SAVEPOINT fino_store');
-      } catch (error) {
-        try {
-          await db.exec('ROLLBACK TO SAVEPOINT fino_store');
-          await db.exec('RELEASE SAVEPOINT fino_store');
-        } catch {}
-        throw error;
-      }
-      return;
-    }
+    // Within the exclusive section an open transaction is the caller's own.
+    if (db.inTransaction === true) return db.transaction(fn);
     const deadline = Date.now() + STORE_BUSY_TIMEOUT_MS;
     await retry(
       async () => {
@@ -854,10 +817,11 @@ class DatabaseStoreImpl implements DatabaseStore {
  * transaction (`BEGIN IMMEDIATE` on SQLite) and touch rows in key order, so
  * concurrent commits from other connections or processes either serialize or
  * report a conflict; a PostgreSQL deadlock or serialization failure is
- * retried for up to 5 s. Store operations on one connection run one at a time.
- * A commit made while the caller has a transaction open on `db` runs in a
- * savepoint and becomes part of that transaction: it is kept or rolled back
- * with it. The caller keeps ownership of `db`: `close()` leaves it open.
+ * retried for up to 5 s. Each store operation holds the connection's
+ * `exclusive()` section, so statements and transactions from other tasks on
+ * `db` never interleave with a commit. A commit made from inside the caller's
+ * own `db.transaction()` runs in a savepoint and becomes part of that
+ * transaction: it is kept or rolled back with it. The caller keeps ownership of `db`: `close()` leaves it open.
  *
  * Nested namespaces are joined with NUL on SQLite and U+001F on PostgreSQL
  * (whose TEXT cannot hold NUL); names containing either are rejected.
