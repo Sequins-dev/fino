@@ -274,11 +274,11 @@ describe('fino:store', () => {
     }
   });
 
-  it('sqliteStore commits waiting on a lock survive a Realm stall longer than the timeout', async (t) => {
+  it('sqliteStore commits waiting on a lock survive a Realm stall longer than busyTimeoutMs', async (t) => {
     const path = tmpPath();
     const fs = new DiskFileSystem();
-    const left = await sqliteStore({ path });
-    const right = await sqliteStore({ path });
+    const left = await sqliteStore({ path, busyTimeoutMs: 600 });
+    const right = await sqliteStore({ path, busyTimeoutMs: 600 });
     const { Database: SqliteDatabase } = await import('fino:database/sqlite');
     const holder = await SqliteDatabase.open(path);
     try {
@@ -296,10 +296,10 @@ describe('fino:store', () => {
         }),
       ]);
       await new Promise((resolve) => setTimeout(resolve, 30));
-      // An overloaded CI runner froze this Realm for longer than the store's
-      // 5 s busy timeout while both commits waited; the lock holder was frozen
+      // An overloaded CI runner froze this Realm for longer than the stores'
+      // busy timeout while both commits waited; the lock holder was frozen
       // with it, so the waiters must not give up because of the stall.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_500);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_200);
       await new Promise((resolve) => setTimeout(resolve, 50));
       await holder.exec('ROLLBACK');
       const results = await pending;

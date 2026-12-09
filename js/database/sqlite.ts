@@ -185,9 +185,11 @@ export interface DatabaseOptions {
    *
    * The time is counted between polls, and one gap counts at most 100 ms:
    * when this Realm cannot run for longer (an overloaded machine, a long
-   * synchronous task), the connection holding the lock was likely frozen
-   * too, so that stall does not use up the timeout. A connection whose Realm
-   * keeps stalling can therefore wait longer than this in wall-clock time.
+   * synchronous task), a lock holder in the same Realm was frozen too, so
+   * that stall does not use up the timeout. This only helps when the holder
+   * shares the stall; a holder in another Realm or process keeps running.
+   * Either way a wait never lasts more than four times `busyTimeoutMs` in
+   * real time: past that it rejects however the time was counted.
    *
    * Telling a read transaction apart needs `sqlite3_txn_state`, from SQLite
    * 3.34. With an older libsqlite3 nothing inside an explicit transaction
@@ -195,8 +197,10 @@ export interface DatabaseOptions {
    * `BEGIN` that opens a transaction do.
    *
    * A waiting `exec()` script stays this connection's current operation:
-   * `close()`, iterator steps and every other call on the connection queue
-   * behind it, and the wait cannot be cancelled. The limit applies to each
+   * iterator steps and every other call on the connection queue behind it.
+   * `close()` ends the wait instead: the next poll (within about 10 ms)
+   * rejects because the connection is closing, then the connection closes.
+   * Nothing else cancels it. The limit applies to each
    * busy statement, not the script: the wait restarts whenever the script
    * gets past one, so a script that meets several busy statements can hold
    * the connection for a multiple of this time.
@@ -227,6 +231,14 @@ const TRANSACTION_RETRY_DELAY_MS = 10;
  * says nothing about how long the lock is held.
  */
 const BUSY_GAP_CREDIT_MS = 100;
+/**
+ * However the waiting was counted, a busy wait gives up once this many times
+ * `busyTimeoutMs` of real time has passed. Counting gaps only helps when the
+ * lock holder stalls with this Realm; a holder in another Realm or process
+ * keeps running, and a Realm that is slow but never frozen would otherwise
+ * wait without bound.
+ */
+const BUSY_WALL_LIMIT_FACTOR = 4;
 function normalizeBusyTimeout(value: number | undefined): number {
   const timeout = value ?? 0;
   return Number.isFinite(timeout) ? Math.max(0, Math.floor(timeout)) : 0;
@@ -240,9 +252,10 @@ const SQLITE_TXN_READ = 1;
  * Poll `attempt` at a fixed interval while it fails busy, until it has
  * waited `timeoutMs`. Waiting is measured between polls, each gap counting
  * at most `BUSY_GAP_CREDIT_MS`, so a stall of this Realm does not use up the
- * timeout; the final poll may land up to one interval past it. When
- * `progress` reports a new value after a failure, the attempt got further
- * before failing again, and the wait restarts from there.
+ * timeout; the final poll may land up to one interval past it. Regardless of
+ * that count it stops once `BUSY_WALL_LIMIT_FACTOR * timeoutMs` of real time
+ * has passed. When `progress` reports a new value after a failure, the
+ * attempt got further before failing again, and both limits restart there.
  */
 function retryWhileBusy<T>(
   attempt: () => Promise<T>,
@@ -252,6 +265,7 @@ function retryWhileBusy<T>(
 ): Promise<T> {
   let waited = 0;
   let last = Date.now();
+  let ceiling = last + BUSY_WALL_LIMIT_FACTOR * timeoutMs;
   let mark = progress();
   return retry(attempt, {
     name: 'fino:database/sqlite',
@@ -268,8 +282,9 @@ function retryWhileBusy<T>(
       if (reached !== mark) {
         mark = reached;
         waited = 0;
+        ceiling = now + BUSY_WALL_LIMIT_FACTOR * timeoutMs;
       }
-      return waited < timeoutMs;
+      return waited < timeoutMs && now < ceiling;
     },
   });
 }
@@ -301,8 +316,10 @@ export class SqliteError extends Error {
   }
 }
 /**
- * Another connection held a conflicting lock (`SQLITE_BUSY`) for longer than
- * the connection's `busyTimeoutMs`, or at once when that option is `0`.
+ * Another connection held a conflicting lock (`SQLITE_BUSY`) for the whole
+ * wait the connection's `busyTimeoutMs` allows (counted as described there,
+ * and never more than four times that in real time), or at once when that
+ * option is `0`.
  *
  * The failed statement made no change. After a busy `COMMIT` the transaction
  * is still open: commit again later or roll it back.
@@ -1204,8 +1221,8 @@ export class Database {
    * statements run in order as one operation on this connection, in a single
    * native call unless one fails busy; that statement then waits for up to
    * `busyTimeoutMs` on its own, then rejects with `SqliteBusyError`. While it
-   * waits, `close()`, iterator steps and other calls on this connection queue
-   * behind it, and the wait cannot be cancelled. A failed statement stops the
+   * waits, iterator steps and other calls on this connection queue behind it;
+   * `close()` ends the wait at the next poll. A failed statement stops the
    * script, and the statements before it stay applied. Throws on SQL errors
    * or when the database is closed.
    *
