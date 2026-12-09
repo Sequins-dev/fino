@@ -24,7 +24,7 @@
 import type { GgufFile, GgufTensorInfo, GgufValue } from 'fino:format/gguf';
 import type { DeviceBackend } from 'internal:tensor/backend';
 import { rmsNorm } from 'internal:tensor/dispatch';
-import { concat } from 'internal:tensor/movement';
+import { attention, rope } from 'internal:tensor/attention';
 import { quantMatmul, quantRows, quantWeight, type QuantSpec } from 'internal:tensor/quant';
 import { fromValues, realize, type Tensor } from 'internal:tensor/tensor';
 import { sliceUpdate } from 'internal:tensor/update';
@@ -378,14 +378,9 @@ export class LlamaModel {
     };
     const ids = track(fromValues(this.backend, tokens, [n], 'i32'));
     const { cos, sin } = this.#ropeTables(start, n);
-    const cosT = track(fromValues(this.backend, cos, [n, 1, this.config.ropeDims / 2], 'f32'));
-    const sinT = track(fromValues(this.backend, sin, [n, 1, this.config.ropeDims / 2], 'f32'));
-    // Query t sits at position start + t and sees keys 0 ..= start + t.
-    const mask = new Float32Array(n * total);
-    for (let t = 0; t < n; t++)
-      for (let j = start + t + 1; j < total; j++) mask[t * total + j] = -Infinity;
-    const maskT = track(fromValues(this.backend, mask, [n, total], 'f32'));
-    const groups = heads / kvHeads;
+    const cosT = track(fromValues(this.backend, cos, [n, this.config.ropeDims / 2], 'f32'));
+    const sinT = track(fromValues(this.backend, sin, [n, this.config.ropeDims / 2], 'f32'));
+    const mode = this.config.ropeMode;
     const scale = 1 / Math.sqrt(headDim);
 
     let h = quantRows(this.#embedding.weight, ids, this.#embedding.spec);
@@ -394,8 +389,8 @@ export class LlamaModel {
     for (let i = 0; i < layers; i++) {
       const layer = this.#layers[i]!;
       const x = rmsNorm(h, { weight: layer.attnNorm, epsilon });
-      const q = this.#rope(apply(layer.q, x).reshape([n, heads, headDim]), cosT, sinT);
-      const k = this.#rope(apply(layer.k, x).reshape([n, kvHeads, headDim]), cosT, sinT);
+      const q = rope(apply(layer.q, x).reshape([n, heads, headDim]), cosT, sinT, { mode });
+      const k = rope(apply(layer.k, x).reshape([n, kvHeads, headDim]), cosT, sinT, { mode });
       const v = apply(layer.v, x).reshape([n, kvHeads, headDim]);
       const cached = cache.layer(i);
       // [kvHeads, n, headDim] written at [0, start, 0]; the old cache is handed over.
@@ -407,20 +402,13 @@ export class LlamaModel {
       });
       keys.push(key);
       values.push(value);
-      const kAll = key.slice([null, { end: total }]).cast('f32');
-      const vAll = value.slice([null, { end: total }]).cast('f32');
-      // Grouped-query attention: the query heads that share a key head sit together.
-      const qg = q.permute([1, 0, 2]).reshape([kvHeads, groups * n, headDim]);
-      const scores = qg
-        .matmul(kAll.transpose())
-        .mul(scale)
-        .reshape([kvHeads, groups, n, total])
-        .add(maskT);
-      const attended = scores
-        .softmax(-1)
-        .reshape([kvHeads, groups * n, total])
-        .matmul(vAll)
-        .reshape([heads, n, headDim])
+      // Query t sits at position start + t and sees keys 0 ..= start + t.
+      const attended = attention(
+        q.permute([1, 0, 2]),
+        key.slice([null, { end: total }]),
+        value.slice([null, { end: total }]),
+        { scale, offset: start },
+      )
         .permute([1, 0, 2])
         .reshape([n, heads * headDim]);
       h = h.add(apply(layer.o, attended));
@@ -477,36 +465,6 @@ export class LlamaModel {
       }
     }
     return { cos, sin };
-  }
-
-  /** Rotate the first `ropeDims` of each head of `x` `[n, heads, headDim]`. */
-  #rope(x: Tensor, cos: Tensor, sin: Tensor): Tensor {
-    const { ropeDims, headDim, ropeMode } = this.config;
-    const [n, heads] = x.shape as [number, number, number];
-    const half = ropeDims / 2;
-    const rotated = ropeDims === headDim ? x : x.slice([null, null, { end: ropeDims }]);
-    let x0: Tensor;
-    let x1: Tensor;
-    if (ropeMode === 'neox') {
-      x0 = rotated.slice([null, null, { end: half }]);
-      x1 = rotated.slice([null, null, { start: half }]);
-    } else {
-      const pairs = rotated.reshape([n, heads, half, 2]);
-      x0 = pairs.slice([null, null, null, { end: 1 }]).reshape([n, heads, half]);
-      x1 = pairs.slice([null, null, null, { start: 1 }]).reshape([n, heads, half]);
-    }
-    const out0 = x0.mul(cos).sub(x1.mul(sin));
-    const out1 = x0.mul(sin).add(x1.mul(cos));
-    const joined =
-      ropeMode === 'neox'
-        ? concat([out0, out1], -1)
-        : concat(
-            [out0.reshape([n, heads, half, 1]), out1.reshape([n, heads, half, 1])],
-            -1,
-          ).reshape([n, heads, ropeDims]);
-    return ropeDims === headDim
-      ? joined
-      : concat([joined, x.slice([null, null, { start: ropeDims }])], -1);
   }
 }
 

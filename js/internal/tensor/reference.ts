@@ -73,6 +73,10 @@ import {
   type TensorDesc,
 } from 'internal:tensor/backend';
 import { referenceQuantKernels } from 'internal:tensor/quant-reference';
+import {
+  referenceTransformerKernels,
+  type TransformerKernels,
+} from 'internal:tensor/attention-reference';
 
 /** Host memory standing in for a device allocation. */
 /**
@@ -166,6 +170,13 @@ export class ReferenceBackend implements DeviceBackend {
     gather: (desc) => this.#gather(desc, desc.shape, numel(desc.shape)),
     scatter: (desc, values) => this.#scatter(desc, values as unknown as readonly Element[]),
   });
+  /** The oracle rotary-embedding and attention kernels. */
+  readonly referenceTransformer: TransformerKernels = referenceTransformerKernels({
+    gather: (desc) => this.#gather(desc, desc.shape, numel(desc.shape)).map(Number),
+    scatter: (desc, values) => this.#scatter(desc, Array.from(values)),
+  });
+  /** Rotary embeddings and causal attention as single operations; a backend that extends this one may replace them. */
+  readonly transformer: TransformerKernels = this.referenceTransformer;
   /** The quantized kernels in use; a backend that extends this one may replace them. */
   readonly quant: QuantKernels = this.referenceQuant;
 

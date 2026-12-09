@@ -55,9 +55,11 @@ import {
   WASM_QUANT_TYPES,
 } from 'internal:tensor/quant-wasm';
 import { ReferenceBackend, type ReferenceMemory } from 'internal:tensor/reference';
+import type { RopeMode, TransformerKernels } from 'internal:tensor/attention-reference';
 import { numel } from 'internal:tensor/shape';
 import type { DType } from 'internal:tensor/dtype';
 import { WasmArena } from 'internal:wasm/arena';
+import { buildAttentionPasses, type AttentionPasses } from 'internal:tensor/attention-wasm';
 
 /** Options for {@link CpuSimdBackend}. */
 export interface CpuSimdOptions {
@@ -86,7 +88,11 @@ function arenaMemory(arena: WasmArena): ReferenceMemory {
 export class CpuSimdBackend extends ReferenceBackend {
   readonly arena: WasmArena;
   override readonly quant: QuantKernels;
+  override readonly transformer: TransformerKernels;
   readonly #kernels: Readonly<Record<string, QuantKernel>>;
+  readonly #passes: AttentionPasses;
+  #scores = -1;
+  #scoresBytes = 0;
   #scratch = -1;
   #scratchBytes = 0;
 
@@ -99,6 +105,7 @@ export class CpuSimdBackend extends ReferenceBackend {
     this.arena = arena;
     fillF16Table(arena.view(0, F16_TABLE_BYTES));
     this.#kernels = buildQuantKernels(arena.memory, arena.maximumPages, 0);
+    this.#passes = buildAttentionPasses(arena.memory, arena.maximumPages, 0);
     const reference = this.referenceQuant;
     this.quant = Object.freeze({
       types: reference.types,
@@ -124,6 +131,185 @@ export class CpuSimdBackend extends ReferenceBackend {
       },
       dequantize: reference.dequantize,
     });
+    const exact = this.referenceTransformer;
+    this.transformer = Object.freeze({
+      rope: (
+        x: TensorDesc,
+        cos: TensorDesc,
+        sin: TensorDesc,
+        out: TensorDesc,
+        mode: RopeMode,
+        stream: Stream,
+      ) => {
+        if (!this.#rope(x, cos, sin, out, mode)) exact.rope(x, cos, sin, out, mode, stream);
+      },
+      attention: (
+        q: TensorDesc,
+        k: TensorDesc,
+        v: TensorDesc,
+        out: TensorDesc,
+        scale: number,
+        offset: number,
+        stream: Stream,
+      ) => {
+        if (!this.#attention(q, k, v, out, scale, offset))
+          exact.attention(q, k, v, out, scale, offset, stream);
+      },
+    });
+  }
+
+  // f32 (or f16) element `desc` at a strided position, as a reader over the whole memory.
+  #strided(desc: TensorDesc): ((at: number) => number) | null {
+    if (desc.dtype !== 'f32' && desc.dtype !== 'f16') return null;
+    const { f32, u16 } = this.#views();
+    return desc.dtype === 'f32' ? (at) => f32[at]! : (at) => fromF16Bits(u16[at]!);
+  }
+
+  #base(desc: TensorDesc): number {
+    return this.bytesOf(desc).byteOffset / (desc.dtype === 'f16' ? 2 : 4) + desc.offset;
+  }
+
+  #rope(x: TensorDesc, cos: TensorDesc, sin: TensorDesc, out: TensorDesc, mode: RopeMode): boolean {
+    const xAt = this.#address(x, 4);
+    const cAt = this.#address(cos, 4);
+    const sAt = this.#address(sin, 4);
+    const outAt = this.#address(out, 4);
+    if (xAt === null || cAt === null || sAt === null || outAt === null) return false;
+    const { f32 } = this.#views();
+    const [n, heads, dim] = x.shape as [number, number, number];
+    const half = cos.shape[1]!;
+    const [from, to, c0, s0] = [xAt / 4, outAt / 4, cAt / 4, sAt / 4];
+    if (from !== to) f32.copyWithin(to, from, from + n * heads * dim);
+    for (let t = 0; t < n; t++) {
+      for (let h = 0; h < heads; h++) {
+        const base = to + (t * heads + h) * dim;
+        for (let i = 0; i < half; i++) {
+          const a = mode === 'neox' ? base + i : base + 2 * i;
+          const b = mode === 'neox' ? a + half : a + 1;
+          const x0 = f32[a]!;
+          const x1 = f32[b]!;
+          const c = f32[c0 + t * half + i]!;
+          const s = f32[s0 + t * half + i]!;
+          f32[a] = x0 * c - x1 * s;
+          f32[b] = x0 * s + x1 * c;
+        }
+      }
+    }
+    return true;
+  }
+
+  #attention(
+    q: TensorDesc,
+    k: TensorDesc,
+    v: TensorDesc,
+    out: TensorDesc,
+    scale: number,
+    offset: number,
+  ): boolean {
+    const qAt = this.#address(q, 4);
+    const outAt = this.#address(out, 4);
+    const readK = this.#strided(k);
+    const readV = this.#strided(v);
+    if (qAt === null || outAt === null || !readK || !readV) return false;
+    const [heads, n, d] = q.shape as [number, number, number];
+    const [kvHeads, length] = k.shape as [number, number, number];
+    const dv = v.shape[2]!;
+    const [k0, k1, k2] = k.strides as [number, number, number];
+    const [v0, v1, v2] = v.strides as [number, number, number];
+    const kBase = this.#base(k);
+    const vBase = this.#base(v);
+    if (k2 === 1 && v2 === 1 && k.dtype === v.dtype) {
+      this.#attentionWasm(
+        qAt,
+        outAt,
+        k.dtype === 'f16',
+        [heads, n, d, kvHeads, length, dv],
+        [kBase, k0, k1, vBase, v0, v1],
+        scale,
+        offset,
+      );
+      return true;
+    }
+    const { f32 } = this.#views();
+    const groups = heads / kvHeads;
+    const scores = new Float64Array(length);
+    const acc = new Float64Array(dv);
+    for (let h = 0; h < heads; h++) {
+      const kv = Math.floor(h / groups);
+      for (let i = 0; i < n; i++) {
+        const visible = Math.min(length, offset + i + 1);
+        const qi = qAt / 4 + (h * n + i) * d;
+        let peak = -Infinity;
+        for (let j = 0; j < visible; j++) {
+          const kj = kBase + kv * k0 + j * k1;
+          let dot = 0;
+          for (let c = 0; c < d; c++) dot += f32[qi + c]! * readK(kj + c * k2);
+          const score = dot * scale;
+          scores[j] = score;
+          if (score > peak) peak = score;
+        }
+        let total = 0;
+        for (let j = 0; j < visible; j++) total += scores[j] = Math.exp(scores[j]! - peak);
+        acc.fill(0);
+        for (let j = 0; j < visible; j++) {
+          const weight = scores[j]! / total;
+          const vj = vBase + kv * v0 + j * v1;
+          for (let c = 0; c < dv; c++) acc[c] = acc[c]! + weight * readV(vj + c * v2);
+        }
+        const o = outAt / 4 + (h * n + i) * dv;
+        for (let c = 0; c < dv; c++) f32[o + c] = acc[c]!;
+      }
+    }
+    return true;
+  }
+
+  // Scores, then softmax on the host (Wasm has no exp), then the weighted sum of values.
+  #attentionWasm(
+    qAt: number,
+    outAt: number,
+    half: boolean,
+    [heads, n, d, kvHeads, length, dv]: readonly [number, number, number, number, number, number],
+    [kBase, k0, k1, vBase, v0, v1]: readonly [number, number, number, number, number, number],
+    scale: number,
+    offset: number,
+  ): void {
+    const width = half ? 2 : 4;
+    const bytes = heads * n * length * 4;
+    if (bytes > this.#scoresBytes) {
+      if (this.#scores >= 0) this.arena.free(this.#scores);
+      this.#scoresBytes = Math.max(bytes, this.#scoresBytes * 2);
+      this.#scores = this.arena.allocate(this.#scoresBytes);
+    }
+    const at = this.#scores;
+    const passes = this.#passes;
+    const score = half ? passes.scoresF16 : passes.scoresF32;
+    score(
+      qAt,
+      kBase * width,
+      at,
+      heads,
+      n,
+      d,
+      kvHeads,
+      k0 * width,
+      k1 * width,
+      scale,
+      offset,
+      length,
+    );
+    const { f32 } = this.#views();
+    for (let row = 0; row < heads * n; row++) {
+      const visible = Math.min(length, offset + (row % n) + 1);
+      const base = at / 4 + row * length;
+      let peak = -Infinity;
+      for (let j = 0; j < visible; j++) if (f32[base + j]! > peak) peak = f32[base + j]!;
+      let total = 0;
+      for (let j = 0; j < visible; j++) total += f32[base + j] = Math.exp(f32[base + j]! - peak);
+      const inverse = 1 / total;
+      for (let j = 0; j < visible; j++) f32[base + j]! *= inverse;
+    }
+    const mix = half ? passes.mixF16 : passes.mixF32;
+    mix(at, vBase * width, outAt, heads, n, dv, kvHeads, v0 * width, v1 * width, length, offset);
   }
 
   // ---- typed-array fast paths for f32 work, exact where the reference is ----
@@ -138,6 +324,22 @@ export class CpuSimdBackend extends ReferenceBackend {
       this.#u16 = new Uint16Array(buffer);
     }
     return { f32: this.#f32, u16: this.#u16 };
+  }
+
+  // Where element i (row-major over `shape`) of `desc` broadcast to `shape` is, in
+  // units of the dtype: a dense operand of that shape is read linearly.
+  #position(desc: TensorDesc, shape: readonly number[], width: number): (i: number) => number {
+    const at = this.#address(desc, width);
+    if (
+      at !== null &&
+      desc.shape.length === shape.length &&
+      desc.shape.every((s, a) => s === shape[a])
+    ) {
+      const base = at / width;
+      return (i) => base + i;
+    }
+    const offsets = this.#offsets(desc, shape, width);
+    return (i) => offsets[i]!;
   }
 
   // Element offsets (in units of the dtype) of `desc` broadcast to `shape`, in row-major order.
@@ -192,15 +394,15 @@ export class CpuSimdBackend extends ReferenceBackend {
       const x = inputs[0];
       if (typeof x !== 'object') return false;
       if (x.dtype === 'f16' && out.dtype === 'f32') {
-        const from = this.#offsets(x, out.shape, 2);
+        const from = this.#position(x, out.shape, 2);
         const to = outAt / 4;
-        for (let i = 0; i < count; i++) f32[to + i] = fromF16Bits(u16[from[i]!]!);
+        for (let i = 0; i < count; i++) f32[to + i] = fromF16Bits(u16[from(i)]!);
         return true;
       }
       if (x.dtype === 'f32' && out.dtype === 'f16') {
-        const from = this.#offsets(x, out.shape, 4);
+        const from = this.#position(x, out.shape, 4);
         const to = outAt / 2;
-        for (let i = 0; i < count; i++) u16[to + i] = toF16Bits(f32[from[i]!]!);
+        for (let i = 0; i < count; i++) u16[to + i] = toF16Bits(f32[from(i)]!);
         return true;
       }
       return false;
@@ -208,18 +410,18 @@ export class CpuSimdBackend extends ReferenceBackend {
     if (compute !== 'f32' || out.dtype !== 'f32') return false;
     if (!inputs.every((x) => typeof x === 'number' || x.dtype === 'f32')) return false;
     const to = outAt / 4;
-    const read = inputs.map((x) => (typeof x === 'number' ? x : this.#offsets(x, out.shape, 4)));
+    const read = inputs.map((x) => (typeof x === 'number' ? x : this.#position(x, out.shape, 4)));
     if ((UNARY_OPS as readonly string[]).includes(op) && inputs.length === 1) {
       const f = floatUnary(op as UnaryOp);
       const a = read[0]!;
       if (typeof a === 'number') f32.fill(f(a), to, to + count);
-      else for (let i = 0; i < count; i++) f32[to + i] = f(f32[a[i]!]!);
+      else for (let i = 0; i < count; i++) f32[to + i] = f(f32[a(i)]!);
       return true;
     }
     if (!(BINARY_OPS as readonly string[]).includes(op) || inputs.length !== 2) return false;
-    const [a, b] = read as [Int32Array | number, Int32Array | number];
-    const left = (i: number) => (typeof a === 'number' ? a : f32[a[i]!]!);
-    const right = (i: number) => (typeof b === 'number' ? b : f32[b[i]!]!);
+    const [a, b] = read as [((i: number) => number) | number, ((i: number) => number) | number];
+    const left = typeof a === 'number' ? () => a : (i: number) => f32[a(i)]!;
+    const right = typeof b === 'number' ? () => b : (i: number) => f32[b(i)]!;
     switch (op) {
       case 'add':
         for (let i = 0; i < count; i++) f32[to + i] = left(i) + right(i);

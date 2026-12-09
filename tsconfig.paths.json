@@ -1483,6 +1483,15 @@
       "internal:tensor/array": [
         "./js/internal/tensor/array.ts"
       ],
+      "internal:tensor/attention": [
+        "./js/internal/tensor/attention.ts"
+      ],
+      "internal:tensor/attention-reference": [
+        "./js/internal/tensor/attention-reference.ts"
+      ],
+      "internal:tensor/attention-wasm": [
+        "./js/internal/tensor/attention-wasm.ts"
+      ],
       "internal:tensor/autocast": [
         "./js/internal/tensor/autocast.ts"
       ],
