@@ -51,15 +51,13 @@
  * - Server-Sent Events: https://html.spec.whatwg.org/multipage/server-sent-events.html
  * - WebSocket: https://www.rfc-editor.org/rfc/rfc6455
  */
-import { onAbort, abortScope, idleDeadline, timeoutError, withDeadline } from 'internal:abort';
+import { onAbort, abortScope, idleDeadline, timeoutError } from 'internal:abort';
 import {
   parseRetryAfter,
   retry as retryOperation,
   type RetryAttempt,
   type RetryJitter,
 } from 'fino:retry';
-import { resolveQuicOptions } from '../../internal/net/quic/core.ts';
-import { connectionSecurityKey } from '../../internal/net/http/pool.ts';
 import {
   normalizeHttpClientTimeouts,
   withLegacyTimeoutKeys,
@@ -68,6 +66,8 @@ import { collectBytes } from 'fino:bytes';
 import { Headers, Request, Response, buildWireResponse } from './index.ts';
 import {
   fetch as runtimeFetch,
+  _acquireFetchH3Session,
+  _adoptFetchH3ConnectionForTest,
   _closeFetchPoolSlot,
   _getFetchResponseMetadata,
 } from '../../globals/fetch.ts';
@@ -78,10 +78,7 @@ import type { WebSocketConnectOptions } from './websocket.ts';
 import { WebTransport } from './webtransport.ts';
 import type { WebTransportOptions } from './webtransport.ts';
 import type { H3FetchInit } from './h3.ts';
-import { QuicEndpoint } from '../quic/index.ts';
 import type { QuicConnection } from '../quic/index.ts';
-import { H3ClientSession } from '../../internal/net/http/h3/client.ts';
-import { resolveH3ConnectAddress } from '../../internal/net/http/h3/resolve.ts';
 /**
  * Application-level protocol a client or session may speak.
  *
@@ -267,9 +264,6 @@ interface MinimalAbortSignal {
   ): void;
   removeEventListener(type: string, fn: () => void): void;
 }
-function _quicCaFromTls(ca: string | undefined): { file: string } | undefined {
-  return ca === undefined ? undefined : { file: ca };
-}
 /**
  * Configuration for `new HttpClient()`.
  *
@@ -309,6 +303,14 @@ export interface HttpClientOptions {
   retry?: HttpClientRetryOptions;
   /** Whether response content is transparently decoded. Defaults to `true`. */
   decompress?: boolean;
+  /**
+   * Follow `Alt-Svc` (RFC 7838) advertisements from `'auto'` sessions to
+   * HTTP/3. Off by default: `'auto'` speaks HTTP/1.1 or ALPN-negotiated h2
+   * unless this is `true`. Alternatives that fail are skipped with backoff
+   * and the request falls back to TCP. Pinned `['h3']` sessions always use
+   * HTTP/3.
+   */
+  altSvc?: boolean;
   /**
    * Base URL used to resolve relative request, SSE, WebSocket, and
    * WebTransport paths.
@@ -849,12 +851,6 @@ export interface HttpWebTransportOptions extends WebTransportOptions {
    */
   quic?: H3FetchInit['quic'];
 }
-interface H3Transport {
-  endpoint: QuicEndpoint;
-  session: H3ClientSession;
-  connection: HttpConnectionInfo;
-  requests: number;
-}
 let sessionSeq = 0;
 let connectionSeq = 0;
 function nextSessionId(): string {
@@ -874,17 +870,6 @@ function nonNegativeInteger(value: number, name: string): number {
     throw new RangeError(`HttpClient ${name} must be a non-negative integer`);
   }
   return value;
-}
-function raceTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number | undefined,
-  message: string,
-): Promise<T> {
-  if (timeoutMs === undefined) return promise;
-  return withDeadline(() => promise, {
-    timeoutMs: Math.max(0, timeoutMs),
-    timeoutReason: timeoutError(message),
-  });
 }
 function transportFor(url: URL, protocol: HttpClientProtocol): HttpClientTransport {
   if (protocol === 'h3') return 'quic';
@@ -1331,7 +1316,6 @@ export class HttpSession {
   #state: 'connecting' | 'ready' | 'draining' | 'closed' = 'ready';
   #currentConnection: HttpConnectionInfo | null = null;
   #events: HttpSessionEvent[] = [];
-  #h3Transports = new Map<string, H3Transport>();
   #activeBySlot: number[];
   // Whether each slot's live connection was observed to multiplex (h2/h3).
   // Unknown or HTTP/1.1 slots admit one request at a time so a negotiated-down
@@ -1487,136 +1471,13 @@ export class HttpSession {
     }
     return false;
   }
-  async #closeH3Transports(): Promise<void> {
-    const transports = [...this.#h3Transports.values()];
-    this.#h3Transports.clear();
-    await Promise.allSettled(
-      transports.map(async (transport) => {
-        transport.session.close();
-        await transport.endpoint.close();
-      }),
-    );
-  }
-  #h3Options(url: URL, init: Pick<HttpRequestInit, 'tls' | 'quic'> = {}) {
-    const tls = init.tls ?? this.#client.tls;
-    const quic = init.quic ?? {
-      ca: tls?.ca === undefined ? undefined : _quicCaFromTls(tls.ca),
-      verifyPeer: tls?.rejectUnauthorized !== false,
-      certificateFile: tls?.cert,
-      privateKeyFile: tls?.key,
-    };
-    return {
-      ...quic,
-      verifyPeer: quic.verifyPeer ?? false,
-      serverName: quic.serverName ?? url.hostname.replace(/^\[|\]$/g, ''),
-    };
-  }
-  #h3PolicyKey(url: URL, init: Pick<HttpRequestInit, 'tls' | 'quic'> = {}): string {
-    const quic = this.#h3Options(url, init);
-    return connectionSecurityKey({ ...quic, ...resolveQuicOptions(quic) });
-  }
-  async #ensureH3Transport(
-    url: URL,
-    slot: number,
-    init: Pick<HttpRequestInit, 'tls' | 'quic'> = {},
-    connectTimeout?: number,
-  ): Promise<H3Transport> {
-    const quic = this.#h3Options(url, init);
-    const key = `${slot}:${this.#h3PolicyKey(url, init)}`;
-    const transport = this.#h3Transports.get(key);
-    if (transport !== undefined) return transport;
-    const target = await resolveH3ConnectAddress(url);
-    const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
-    try {
-      const conn = await raceTimeout(
-        endpoint.connect({
-          ...quic,
-          address: target.address,
-          alpnProtocols: ['h3'],
-          serverName: quic?.serverName ?? target.serverName,
-        }),
-        connectTimeout,
-        'HTTP/3 connection timeout',
-      );
-      return await this.#attachH3Connection(conn, endpoint, key, url.origin);
-    } catch (error) {
-      await endpoint.close();
-      throw error;
-    }
-  }
-  async #attachH3Connection(
-    conn: QuicConnection,
-    endpoint: QuicEndpoint,
-    slot: string,
-    origin?: string,
-  ): Promise<H3Transport> {
-    const h3 = await H3ClientSession.create(conn, { origin });
-    const connection: HttpConnectionInfo = {
-      id: nextConnectionId(),
-      protocol: 'h3',
-      transport: 'quic',
-      localAddress: conn.localAddress,
-      remoteAddress: conn.remoteAddress,
-      alpnProtocol: 'h3',
-      connectedAt: performance.now(),
-      reused: false,
-      streamId: null,
-    };
-    const transport = {
-      endpoint,
-      session: h3,
-      connection,
-      requests: 0,
-    };
-    this.#h3Transports.set(slot, transport);
-    this.#currentConnection = connection;
-    this.#events.push({
-      type: 'connected',
-      session: this,
-      connection,
-    });
-    return transport;
-  }
+  /** Pool a connected QUIC connection as this session's h3 transport (tests). @internal */
   async _attachH3TransportForTest(conn: QuicConnection): Promise<void> {
-    await this.#closeH3Transports();
-    const endpoint = { close: async () => {} } as QuicEndpoint;
-    await this.#attachH3Connection(conn, endpoint, `0:${this.#h3PolicyKey(new URL(this.origin))}`);
-  }
-  async #h3Request(
-    url: URL,
-    method: string,
-    headers: Headers,
-    init: HttpRequestInit,
-    slot: number,
-    signal: MinimalAbortSignal | null,
-    connectTimeout?: number,
-  ): Promise<{ response: Response; connection: HttpConnectionInfo }> {
-    const transport = await this.#ensureH3Transport(url, slot, init, connectTimeout);
-    const response = await transport.session.request(url.href, {
-      method,
-      headers,
-      body: init.body,
-      trailers: init.trailers as any,
-      signal,
-      maxBufferedBodyBytes: this.#client.maxBufferedResponseBytes,
-    } as H3FetchInit);
-    const streamId = (response as any).__h3StreamId as bigint | undefined;
-    const built = buildWireResponse({
-      version: 'HTTP/3',
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-      body: response.body as any,
-      url: url.href,
-      redirected: false,
-      inTrailers: response.trailers,
+    await _closeFetchPoolSlot(this.origin, `${this.id}:0`);
+    await _adoptFetchH3ConnectionForTest(this.origin, conn, {
+      tls: this.#client.tls,
+      poolSlot: `${this.id}:0`,
     });
-    const connection = {
-      ...transport.connection,
-      reused: transport.requests++ > 0,
-      streamId: streamId ?? null,
-    };
-    return { response: built, connection };
   }
   async _request(input: string | URL, init: HttpRequestInit = {}): Promise<HttpResponse> {
     if (this.#state === 'closed') throw new Error('HTTP session closed');
@@ -1717,56 +1578,45 @@ export class HttpSession {
         slot = await this.#acquire(controller.signal);
         timing.queueEnd = performance.now();
         timing.startTime = timing.queueEnd;
-        if (this.protocol === 'h3') {
-          const h3 = await this.#h3Request(
-            url,
-            method,
-            headers,
-            init,
-            slot,
-            controller.signal,
-            timeouts.connectTimeoutMs,
-          );
-          response = h3.response;
-          connection = h3.connection;
-        } else {
-          response = await runtimeFetch(url.href, {
-            method,
-            headers,
-            body: init.body,
-            // Streaming bodies are always sent half-duplex; Fetch requires the
-            // caller to opt in explicitly, HttpClient does not.
-            duplex: 'half',
-            signal: controller.signal,
-            redirect: init.redirect,
-            integrity: init.integrity,
-            referrer: init.referrer,
-            referrerPolicy: init.referrerPolicy,
-            trailers: init.trailers,
-            tls: init.tls ?? this.#client.tls,
-            // 'auto' offers h2 then http/1.1 through ALPN (cleartext stays h1);
-            // poolSlot keeps it off Alt-Svc h3.
-            protocol: this.#fallback || this.protocol === 'auto' ? 'auto' : this.protocol,
-            poolSlot: `${this.id}:${slot}`,
-            decompress: init.decompress ?? this.#client.decompress,
-            maxBufferedBodyBytes: this.#client.maxBufferedResponseBytes,
-            connectTimeoutMs: timeouts.connectTimeoutMs,
-          } as any);
-          const metadata = _getFetchResponseMetadata(response);
-          const servedProtocol = protocolFromResponse(response);
-          connection = {
-            id: metadata?.connectionId ?? nextConnectionId(),
-            protocol: servedProtocol,
-            transport: transportFor(url, servedProtocol),
-            localAddress: metadata?.localAddress ?? null,
-            remoteAddress: metadata?.remoteAddress ?? null,
-            alpnProtocol:
-              metadata?.alpnProtocol ?? (servedProtocol === 'http/1.1' ? null : servedProtocol),
-            connectedAt: metadata?.connectedAt ?? timing.startTime,
-            reused: metadata?.reused ?? false,
-            streamId: metadata?.streamId ?? null,
-          };
-        }
+        response = await runtimeFetch(url.href, {
+          method,
+          headers,
+          body: init.body,
+          // Streaming bodies are always sent half-duplex; Fetch requires the
+          // caller to opt in explicitly, HttpClient does not.
+          duplex: 'half',
+          signal: controller.signal,
+          redirect: init.redirect,
+          integrity: init.integrity,
+          referrer: init.referrer,
+          referrerPolicy: init.referrerPolicy,
+          trailers: init.trailers,
+          tls: init.tls ?? this.#client.tls,
+          // h3 sessions pin HTTP/3; 'auto' offers h2 then http/1.1 through
+          // ALPN (cleartext stays h1) and follows Alt-Svc only when the
+          // client opted in with `altSvc: true`.
+          protocol: this.#fallback || this.protocol === 'auto' ? 'auto' : this.protocol,
+          poolSlot: `${this.id}:${slot}`,
+          altSvc: this.#client.altSvc,
+          quic: init.quic,
+          decompress: init.decompress ?? this.#client.decompress,
+          maxBufferedBodyBytes: this.#client.maxBufferedResponseBytes,
+          connectTimeoutMs: timeouts.connectTimeoutMs,
+        } as any);
+        const metadata = _getFetchResponseMetadata(response);
+        const servedProtocol = protocolFromResponse(response);
+        connection = {
+          id: metadata?.connectionId ?? nextConnectionId(),
+          protocol: servedProtocol,
+          transport: transportFor(url, servedProtocol),
+          localAddress: metadata?.localAddress ?? null,
+          remoteAddress: metadata?.remoteAddress ?? null,
+          alpnProtocol:
+            metadata?.alpnProtocol ?? (servedProtocol === 'http/1.1' ? null : servedProtocol),
+          connectedAt: metadata?.connectedAt ?? timing.startTime,
+          reused: metadata?.reused ?? false,
+          streamId: metadata?.streamId ?? null,
+        };
         const multiplexed = connection.protocol !== 'http/1.1';
         if (this.#slotMultiplexed[slot] !== multiplexed) {
           this.#slotMultiplexed[slot] = multiplexed;
@@ -1777,15 +1627,6 @@ export class HttpSession {
         const connectionFailed =
           /connection|session closed|GOAWAY|going away|transport/i.test(message) &&
           !/body idle|response headers|total timeout/i.test(message);
-        if (this.protocol === 'h3' && slot !== -1 && connectionFailed) {
-          const key = `${slot}:${this.#h3PolicyKey(url, init)}`;
-          const transport = this.#h3Transports.get(key);
-          if (transport !== undefined) {
-            this.#h3Transports.delete(key);
-            transport.session.close();
-            await transport.endpoint.close().catch(() => {});
-          }
-        }
         if (slot !== -1 && connectionFailed) this.#slotMultiplexed[slot] = false;
         if (slot !== -1) this.#release(slot);
         slot = -1;
@@ -1825,14 +1666,7 @@ export class HttpSession {
     timing.responseHeadersEnd = performance.now();
     const protocol = protocolFromResponse(response);
     this.#currentConnection = connection;
-    if (this.protocol !== 'h3') {
-      const event: HttpSessionEvent = {
-        type: 'connected',
-        session: this,
-        connection,
-      };
-      this.#events.push(event);
-    }
+    this.#events.push({ type: 'connected', session: this, connection });
     return new HttpResponse({
       response,
       request: {
@@ -1922,8 +1756,13 @@ export class HttpSession {
     if (options.protocols !== undefined && options.protocols.length > 0) {
       headers.set('sec-webtransport-protocol', options.protocols.join(', '));
     }
-    const transport = await this.#ensureH3Transport(url, 0, options);
-    const webtransport = await transport.session.webtransport(url.href, {
+    const lease = await _acquireFetchH3Session(url.href, {
+      tls: options.tls ?? this.#client.tls,
+      quic: options.quic as Record<string, unknown> | undefined,
+      poolSlot: `${this.id}:0`,
+      connectTimeout: this.#client.timeouts.connectTimeoutMs,
+    });
+    const webtransport = await lease.session.webtransport(url.href, {
       headers,
       webTransportOptions: options,
     } as H3FetchInit);
@@ -1945,7 +1784,6 @@ export class HttpSession {
       session: this,
       reason: options.reason,
     });
-    await this.#closeH3Transports();
     await Promise.all(
       this.#activeBySlot.map((_, slot) => _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`)),
     );
@@ -1969,7 +1807,6 @@ export class HttpSession {
       waiter.signal?.removeEventListener('abort', waiter.onAbort!);
       waiter.reject(new Error('HTTP session closed'));
     }
-    await this.#closeH3Transports();
     await Promise.all(
       this.#activeBySlot.map((_, slot) => _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`)),
     );
@@ -2041,6 +1878,8 @@ export class HttpClient {
   readonly retry: HttpClientRetryOptions;
   /** Default transparent content decoding policy. */
   readonly decompress: boolean;
+  /** Whether 'auto' sessions follow Alt-Svc to HTTP/3. */
+  readonly altSvc: boolean;
   /**
    * Create a client with the given default policy.
    *
@@ -2073,6 +1912,7 @@ export class HttpClient {
     this.timeouts = withLegacyTimeoutKeys(normalizeHttpClientTimeouts(options.timeouts));
     this.retry = options.retry ?? { attempts: 1 };
     this.decompress = options.decompress !== false;
+    this.altSvc = options.altSvc === true;
   }
   #assertOpen(): void {
     if (this.#closed) throw new Error('HTTP client closed');

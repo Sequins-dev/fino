@@ -1105,11 +1105,17 @@
       "internal:net/dnssec": [
         "./js/internal/net/dnssec.ts"
       ],
+      "internal:net/http/alt-svc": [
+        "./js/internal/net/http/alt-svc.ts"
+      ],
       "internal:net/http/client-timeouts": [
         "./js/internal/net/http/client-timeouts.ts"
       ],
       "internal:net/http/conditional": [
         "./js/internal/net/http/conditional.ts"
+      ],
+      "internal:net/http/connection-pool": [
+        "./js/internal/net/http/connection-pool.ts"
       ],
       "internal:net/http/driver": [
         "./js/net/http/driver.ts"

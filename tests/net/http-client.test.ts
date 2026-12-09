@@ -27,12 +27,14 @@ import {
   _resetFetchH2Pool,
   _resetFetchAltSvc,
   _fetchAltSvcHas,
+  _fetchH3PoolConnectionsForTest,
+  _setFetchH3HandshakeTimeoutForTest,
 } from 'internal:globals/fetch';
+import { Socket } from 'fino:net/socket';
 import type { Event, EventTarget } from 'internal:globals/eventtarget';
 import * as loop from 'internal:runtime/loop';
 import { VirtualTimerQueue } from 'internal:runtime/virtual-timers';
 import { compress } from 'fino:compress';
-import { Socket } from 'fino:net/socket';
 import { TlsSocket, createTlsServerContext } from 'fino:net/tls';
 import { sslCtxFree } from 'internal:openssl';
 const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
@@ -954,6 +956,283 @@ describe('HttpClient protocol sessions', { exclusive: true }, () => {
         release();
         await withTimeout(_resetFetchH2Pool(), 'resetting the h2 pool hung', 5e3);
         await withTimeout(server.close(), 'server close hung', 5e3);
+      }
+    },
+  );
+  it(
+    'altSvc: true lets negotiating sessions follow Alt-Svc to h3',
+    { skip: skipH2 || skipH3 },
+    async (t) => {
+      await _resetFetchH3Pool();
+      await _resetFetchAltSvc();
+      let h3Requests = 0;
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+        },
+        async (incoming) => {
+          const accepted = (await incoming.accept()) as AcceptedHttpRequest;
+          if (incoming.protocol === 'h3') {
+            h3Requests++;
+            await accepted.respond(new Response('h3') as never);
+            return;
+          }
+          await accepted.respond(
+            new HttpResponse('tls', { headers: { 'alt-svc': `h3=":${server.port}"; ma=60` } }),
+          );
+        },
+      );
+      await server.ready;
+      const origin = `https://127.0.0.1:${server.port}`;
+      const client = new HttpClient({
+        baseUrl: origin,
+        tls: { rejectUnauthorized: false },
+        altSvc: true,
+      });
+      try {
+        t.equal(await (await client.request('/one')).text(), 'tls');
+        const second = await client.request('/two');
+        t.equal(second.protocol, 'h3', 'the opted-in client upgrades to the advertised h3');
+        t.equal(await second.text(), 'h3');
+        t.equal(second.connection?.protocol, 'h3');
+        t.equal(h3Requests, 1);
+      } finally {
+        await client.close();
+        await _resetFetchH3Pool();
+        await _resetFetchAltSvc();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'fetch sends string-bodied POSTs over an Alt-Svc h3 upgrade with the h1/h2 headers',
+    { skip: skipH3 },
+    async (t) => {
+      await _resetFetchAltSvc();
+      const seen: Array<Record<string, string | null>> = [];
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+        },
+        async (incoming) => {
+          const accepted = (await incoming.accept()) as AcceptedHttpRequest;
+          if (incoming.protocol === 'h3') {
+            const request = accepted.request;
+            seen.push({
+              method: request.method,
+              contentType: request.headers.get('content-type'),
+              acceptEncoding: request.headers.get('accept-encoding'),
+              referer: request.headers.get('referer'),
+              body: await request.text(),
+            });
+            await accepted.respond(new Response('h3') as never);
+            return;
+          }
+          await accepted.respond(
+            new HttpResponse('tls', { headers: { 'alt-svc': `h3=":${server.port}"; ma=60` } }),
+          );
+        },
+      );
+      await server.ready;
+      const origin = `https://127.0.0.1:${server.port}`;
+      try {
+        const init = { tls: { rejectUnauthorized: false } } as never;
+        t.equal(await (await pooledFetch(`${origin}/learn`, init)).text(), 'tls');
+        const response = await pooledFetch(`${origin}/post`, {
+          ...(init as object),
+          method: 'POST',
+          body: 'hello',
+          referrer: `${origin}/page`,
+        } as never);
+        t.equal(await response.text(), 'h3', 'the POST went over the advertised h3');
+        t.deepEqual(seen, [
+          {
+            method: 'POST',
+            contentType: 'text/plain;charset=UTF-8',
+            acceptEncoding: seen[0]?.acceptEncoding ?? null,
+            referer: `${origin}/page`,
+            body: 'hello',
+          },
+        ]);
+        t.ok(seen[0]?.acceptEncoding?.includes('gzip'), 'default Accept-Encoding is sent');
+      } finally {
+        await _resetFetchAltSvc();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'a quic init verifies the certificate unless tls.rejectUnauthorized is false',
+    { skip: skipH3 },
+    async (t) => {
+      const server = await h3Serve(
+        { hostname: '127.0.0.1', port: 0, certificateFile: CERT_PATH, privateKeyFile: KEY_PATH },
+        () => new Response('ok'),
+      );
+      const strict = new HttpClient({ protocols: ['h3'] });
+      const lax = new HttpClient({ protocols: ['h3'], tls: { rejectUnauthorized: false } });
+      try {
+        const url = `https://127.0.0.1:${server.port}/`;
+        await t.rejects(
+          () => strict.request(url, { quic: { connection: {} } } as never),
+          null,
+          'the self-signed certificate is rejected by default',
+        );
+        const ok = await lax.request(url, { quic: { connection: {} } } as never);
+        t.equal(await ok.text(), 'ok');
+      } finally {
+        await strict.close();
+        await lax.close();
+        await _resetFetchH3Pool();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'Alt-Svc h3 keeps the caller quic connection options and refreshes idle time at body end',
+    { skip: skipH3 },
+    async (t) => {
+      await _resetFetchAltSvc();
+      const server = serve(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+          h3: true,
+        },
+        async (incoming) => {
+          const accepted = (await incoming.accept()) as AcceptedHttpRequest;
+          if (incoming.protocol !== 'h3') {
+            await accepted.respond(
+              new HttpResponse('tls', { headers: { 'alt-svc': `h3=":${server.port}"; ma=60` } }),
+            );
+            return;
+          }
+          if (new URL(accepted.request.url).pathname !== '/slow') {
+            await accepted.respond(new Response('fast') as never);
+            return;
+          }
+          const encoder = new TextEncoder();
+          const body = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode('a'));
+              await new Promise((resolve) => setTimeout(resolve, 1_700));
+              controller.enqueue(encoder.encode('b'));
+              controller.close();
+            },
+          });
+          await accepted.respond(new Response(body as never) as never);
+        },
+      );
+      await server.ready;
+      const origin = `https://127.0.0.1:${server.port}`;
+      const client = new HttpClient({
+        baseUrl: origin,
+        tls: { rejectUnauthorized: false },
+        altSvc: true,
+      });
+      const quic = { connection: { maxIdleTimeoutMs: 2_000 } };
+      try {
+        t.equal(await (await client.request('/learn', { quic } as never)).text(), 'tls');
+        const slow = await client.request('/slow', { quic } as never);
+        t.equal(slow.protocol, 'h3');
+        const [conn] = _fetchH3PoolConnectionsForTest(`https://127.0.0.1:${server.port}`);
+        t.equal(
+          conn?.localTransportParameters?.maxIdleTimeoutMs,
+          2_000,
+          'the Alt-Svc handshake budget did not replace the caller connection options',
+        );
+        t.equal(await slow.text(), 'ab');
+        const next = await client.request('/fast', { quic } as never);
+        t.equal(await next.text(), 'fast');
+        t.equal(next.connection?.reused, true, 'idle time counts from the end of the body');
+      } finally {
+        await client.close();
+        await _resetFetchAltSvc();
+        await server.close();
+      }
+    },
+  );
+  it('a pinned h3 request marks a dead Alt-Svc alternative broken', { skip: skipH3 }, async (t) => {
+    await _resetFetchAltSvc();
+    const unused = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const deadPort = (unused.address as { port: number }).port;
+    unused.close();
+    const server = serve(
+      {
+        port: 0,
+        hostname: '127.0.0.1',
+        tls: { cert: CERT_PATH, key: KEY_PATH, protocols: ['http/1.1'] },
+        h3: true,
+      },
+      async (incoming) => {
+        const accepted = (await incoming.accept()) as AcceptedHttpRequest;
+        await accepted.respond(
+          incoming.protocol === 'h3'
+            ? (new Response('h3') as never)
+            : new HttpResponse('tls', { headers: { 'alt-svc': `h3=":${deadPort}"; ma=60` } }),
+        );
+      },
+    );
+    await server.ready;
+    const origin = `https://127.0.0.1:${server.port}`;
+    const tcp = new HttpClient({ baseUrl: origin, tls: { rejectUnauthorized: false } });
+    const pinned = new HttpClient({
+      baseUrl: origin,
+      protocols: ['h3'],
+      tls: { rejectUnauthorized: false },
+    });
+    _setFetchH3HandshakeTimeoutForTest(300);
+    try {
+      await (await tcp.request('/learn')).text();
+      t.ok(_fetchAltSvcHas(origin), 'the dead alternative is cached');
+      await t.rejects(() => pinned.request('/one'), null, 'pinned requests never fall back to TCP');
+      t.notOk(_fetchAltSvcHas(origin), 'the dead alternative is skipped from now on');
+      const next = await pinned.request('/two');
+      t.equal(await next.text(), 'h3', "the origin's own authority answers instead");
+    } finally {
+      _setFetchH3HandshakeTimeoutForTest(null);
+      await tcp.close();
+      await pinned.close();
+      await _resetFetchAltSvc();
+      await server.close();
+    }
+  });
+  it(
+    'h3 sessions apply redirects and decompression exactly like other transports',
+    { skip: skipH3 },
+    async (t) => {
+      const packed = compress(new TextEncoder().encode('compressed'), { format: 'gzip' });
+      const server = await h3Serve(
+        {
+          hostname: '127.0.0.1',
+          port: 0,
+          certificateFile: CERT_PATH,
+          privateKeyFile: KEY_PATH,
+        },
+        (request: Request) =>
+          new URL(request.url).pathname === '/from'
+            ? new Response(null, { status: 302, headers: { location: '/gz' } })
+            : new Response(packed as never, {
+                headers: { 'content-encoding': 'gzip', 'content-type': 'text/plain' },
+              }),
+      );
+      const client = new HttpClient({ protocols: ['h3'], tls: { rejectUnauthorized: false } });
+      try {
+        const response = await client.request(`https://127.0.0.1:${server.port}/from`);
+        t.equal(response.status, 200, 'the redirect is followed over h3');
+        t.equal(response.protocol, 'h3');
+        t.equal(await response.text(), 'compressed', 'the body is decompressed');
+      } finally {
+        await client.close();
+        await _resetFetchH3Pool();
+        await server.close();
       }
     },
   );
