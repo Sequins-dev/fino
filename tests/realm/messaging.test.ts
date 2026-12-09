@@ -56,7 +56,9 @@ describe('Realm messaging', { exclusive: true }, () => {
       'scheduled',
       'realm.port is backed by the process scheduler',
     );
-    realm.terminate();
+    // Let the child finish, so its line is written inside this test in every
+    // run rather than wherever a half-stopped child happens to get to it.
+    await realm.run();
   });
   it('scheduled child exposes fino:realm/self.port and realmPort', async (t) => {
     const realm = new Realm({
