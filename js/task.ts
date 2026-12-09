@@ -51,9 +51,7 @@ import type {
 import type { PromptSession } from 'fino:tty/prompt';
 import type { ContentPart, ModelMessage, ToolDefinition } from 'fino:ai/model';
 import type { MessageHistory } from 'fino:ai/context';
-import { compile } from 'fino:validate';
-import { normalizeSchema } from 'internal:ai/shared';
-import type { SchemaLike } from 'internal:ai/shared';
+import { compile, normalizeSchema, type SchemaLike } from 'fino:validate';
 /**
  * Output formats a task can produce.
  */
