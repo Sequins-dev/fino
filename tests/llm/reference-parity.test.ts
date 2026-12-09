@@ -196,4 +196,31 @@ describe('internal:llm/llama — logit parity with llama.cpp and transformers', 
       }
     }
   }
+
+  // The tolerances above are wide enough to hide a row-dependent kernel
+  // error, but cpu-simd computes each position's row the same way whether it
+  // arrives in a batched prefill or alone through the KV cache. So decoding
+  // one token at a time must reproduce the prefill's logits bit for bit.
+  for (const family of FAMILIES) {
+    for (const quant of ['f32', 'q8_0'] as const) {
+      it(`${family} ${quant} on cpu-simd decodes exactly as it prefills`, async (t) => {
+        const bytes = await readFixture(`${family}-${quant}.gguf`);
+        using model = await LlamaModel.load(parseGguf(bytes), DEVICES['cpu-simd']);
+        const ids = transformers.ids;
+        let prefill: Float32Array;
+        {
+          using cache = await model.createCache(ids.length);
+          prefill = await model.forward(cache, ids, { allLogits: true });
+        }
+        using cache = await model.createCache(ids.length);
+        for (let p = 0; p < ids.length; p++) {
+          const step = await model.forward(cache, [ids[p]!]);
+          const want = prefill.subarray(p * VOCAB, (p + 1) * VOCAB);
+          let differing = 0;
+          for (let i = 0; i < VOCAB; i++) if (!Object.is(step[i], want[i])) differing++;
+          t.equal(differing, 0, `${family}-${quant}: position ${p} differs from the prefill`);
+        }
+      });
+    }
+  }
 });
