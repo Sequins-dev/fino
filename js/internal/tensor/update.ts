@@ -36,6 +36,12 @@
  * therefore make plans with the same hash, so whatever a backend prepares for
  * one serves every position.
  *
+ * A backend with `copyAt` runs the update as one copy into the window,
+ * reading the offsets on the device. On any other backend the update
+ * computes, on the device, the row of `base` each row of `value` lands in,
+ * then stores the rows with `indexAxis`. Both give the same result and the
+ * same errors.
+ *
  * Each start must satisfy `0 <= start` and `start + value extent <= base
  * extent`; nothing is clamped. Numbers are checked when the update is
  * composed, which throws a `RangeError`. A tensor's values are checked when it
@@ -44,10 +50,10 @@
  * such as reading the result, leaving `base`'s values in place. An empty
  * `value` writes nothing, so its tensor offsets are not checked.
  *
- * The update addresses the rows of `base` — the product of its extents up
- * to the last axis `value` does not span whole — with `i32` positions, so
- * that product times one more than the rank must stay below `2^31`;
- * composing a larger update throws a `RangeError`.
+ * Without `copyAt`, the update addresses the rows of `base` — the product
+ * of its extents up to the last axis `value` does not span whole — with
+ * `i32` positions, so that product times one more than the rank must stay
+ * below `2^31`; composing a larger update there throws a `RangeError`.
  *
  * ```ts no_run
  * let cache = zeros([heads, maxTokens, headDim]);
@@ -94,7 +100,8 @@ export function sliceUpdate(
   const donate = options.donate ?? false;
   checkRegion(base, value);
   const layout = rowLayout(base.shape, value.shape);
-  if ((base.rank + 1) * layout.rows > MAX_INDEX) {
+  const direct = typeof base.backend.copyAt === 'function';
+  if (!direct && (base.rank + 1) * layout.rows > MAX_INDEX) {
     throw new RangeError(
       `sliceUpdate cannot address the ${layout.rows} rows of ${formatShape(base.shape)} with an i32 index`,
     );
@@ -112,12 +119,14 @@ export function sliceUpdate(
   if (donate && !Tensor.owns(base)) {
     throw new TypeError('a borrowed tensor handle cannot be donated');
   }
-  using rows = tidy(() => {
-    const starts =
-      offsets instanceof Tensor ? offsets : fromValues(base.backend, offsets, [base.rank], 'i32');
-    return rowIndex(base, value, layout, starts);
+  using uploaded =
+    offsets instanceof Tensor ? null : fromValues(base.backend, offsets, [base.rank], 'i32');
+  const starts = uploaded ?? (offsets as Tensor);
+  using rows = direct ? null : tidy(() => rowIndex(base, value, layout, starts));
+  const result = compose('sliceUpdate', [base, value, rows ?? starts], {
+    donate,
+    rows: rows !== null,
   });
-  const result = compose('sliceUpdate', [base, value, rows], { donate });
   if (donate) Tensor.surrender(base);
   return result;
 }
@@ -231,27 +240,34 @@ function checkOffsets(
 
 defineOp('sliceUpdate', {
   infer(operands, attrs) {
-    const [base, value, rows] = operands;
+    const [base, value, where] = operands;
     if (
       operands.length !== 3 ||
       typeof base !== 'object' ||
       typeof value !== 'object' ||
-      typeof rows !== 'object'
+      typeof where !== 'object'
     ) {
-      throw new TypeError('sliceUpdate takes a base, a value, and the rows of base it replaces');
-    }
-    checkRegion(base, value);
-    const { count } = rowLayout(base.shape, value.shape);
-    if (rows.dtype !== 'i32' || rows.shape.length !== 1 || rows.shape[0] !== count) {
       throw new TypeError(
-        `sliceUpdate of ${formatShape(value.shape)} into ${formatShape(base.shape)} needs ${count} i32 rows, not ${formatShape(rows.shape)} ${rows.dtype}`,
+        'sliceUpdate takes a base, a value, and its starts or the rows of base it replaces',
       );
     }
-    return { shape: base.shape, dtype: base.dtype, attrs: { donate: attrs.donate === true } };
+    checkRegion(base, value);
+    const byRows = attrs.rows === true;
+    const count = byRows ? rowLayout(base.shape, value.shape).count : base.shape.length;
+    if (where.dtype !== 'i32' || where.shape.length !== 1 || where.shape[0] !== count) {
+      throw new TypeError(
+        `sliceUpdate of ${formatShape(value.shape)} into ${formatShape(base.shape)} needs ${count} i32 ${byRows ? 'rows' : 'starts'}, not ${formatShape(where.shape)} ${where.dtype}`,
+      );
+    }
+    return {
+      shape: base.shape,
+      dtype: base.dtype,
+      attrs: { donate: attrs.donate === true, rows: byRows },
+    };
   },
   consumes: (node) => (node.attrs.donate ? 0 : null),
   run(node, operands, context) {
-    const [base, value, rows] = operands as DeviceArray[];
+    const [base, value, where] = operands as DeviceArray[];
     const { backend } = node;
     const stream = backend.defaultStream;
     let out: DeviceArray;
@@ -268,11 +284,25 @@ defineOp('sliceUpdate', {
       }
     }
     try {
-      if (value!.size > 0) {
+      if (value!.size > 0 && node.attrs.rows) {
         const { rows: total, inner, count } = rowLayout(base!.shape, value!.shape);
         using target = out.view({ shape: [total, inner], strides: [inner, 1], offset: 0 });
         using source = value!.reshape([count, inner]);
-        put(source, rows!, target);
+        reportingRange(() =>
+          backend.indexAxis(
+            'slice',
+            'put',
+            source.describe(),
+            where!.describe(),
+            target.describe(),
+            0,
+            stream,
+          ),
+        );
+      } else if (value!.size > 0) {
+        reportingRange(() =>
+          backend.copyAt!(value!.describe(), where!.describe(), out.describe(), stream),
+        );
       }
     } catch (error) {
       out.dispose();
@@ -282,19 +312,10 @@ defineOp('sliceUpdate', {
   },
 });
 
-/** Store each row of `source` in the row of `target` that `rows` names. */
-function put(source: DeviceArray, rows: DeviceArray, target: DeviceArray): void {
-  const { backend } = target;
+/** Run `write`, reporting a backend's out-of-range error as one about the offsets. */
+function reportingRange(write: () => void): void {
   try {
-    backend.indexAxis(
-      'slice',
-      'put',
-      source.describe(),
-      rows.describe(),
-      target.describe(),
-      0,
-      backend.defaultStream,
-    );
+    write();
   } catch (error) {
     if (!(error instanceof RangeError) || !/out of range/.test(error.message)) throw error;
     throw new RangeError('sliceUpdate offsets are out of range for the base', { cause: error });

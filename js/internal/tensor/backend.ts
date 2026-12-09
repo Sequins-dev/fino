@@ -253,6 +253,24 @@ export interface DeviceBackend {
    */
   copyStrided(x: TensorDesc, out: TensorDesc, stream: Stream): void;
   /**
+   * Copy each element `x` describes into `out` at its own position shifted
+   * by `starts`, an `i32` tensor of shape `[rank]` holding one start per
+   * axis, which the device reads when the copy runs: a dynamic update slice.
+   * `x` has `out`'s rank and dtype and no longer an axis. Elements of `out`
+   * outside that window keep their values, the bits are copied unchanged,
+   * and `x` must not overlap `out`.
+   *
+   * Every start must satisfy `0 <= start <= out extent - x extent`, or
+   * nothing is written and the copy is an error: the reference backend
+   * throws when the work runs; a device reports it at the next
+   * synchronisation point. Its message says the starts are out of range. An
+   * empty `x` writes nothing and its starts are not checked.
+   *
+   * Optional: without it, the engine composes the same write from ordinary
+   * operations and `indexAxis`, so a backend gains only speed by adding it.
+   */
+  copyAt?(x: TensorDesc, starts: TensorDesc, out: TensorDesc, stream: Stream): void;
+  /**
    * Run an elementwise operation into `out`.
    *
    * Each tensor input has `out`'s shape, with stride 0 on the axes it is
