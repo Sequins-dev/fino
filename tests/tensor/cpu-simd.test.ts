@@ -232,6 +232,24 @@ describe('internal:tensor/cpu-simd — typed-array fast paths', () => {
         (b) =>
           fromValues(b, values(12), [3, 4], 'f32').add(fromValues(b, values(4, 2), [4], 'f32')),
       ],
+      [
+        'broadcast of a leading-ones operand',
+        (b) =>
+          fromValues(b, values(24), [2, 3, 4], 'f32').mul(
+            fromValues(b, values(12, 6), [1, 3, 4], 'f32'),
+          ),
+      ],
+      [
+        'broadcast along a middle axis',
+        (b) =>
+          fromValues(b, values(24), [2, 3, 4], 'f32').sub(
+            fromValues(b, values(8, 7), [2, 1, 4], 'f32'),
+          ),
+      ],
+      [
+        'broadcast of a size-one operand',
+        (b) => fromValues(b, values(6), [2, 3], 'f32').add(fromValues(b, [0.5], [1, 1], 'f32')),
+      ],
       ['scalar mul', (b) => fromValues(b, values(6), [6], 'f32').mul(0.1)],
       [
         'strided sub',
@@ -309,6 +327,35 @@ describe('internal:tensor/cpu-simd — device', () => {
     t.throws(
       () => device.free(buffer, device.defaultStream),
       /does not belong to this reference backend, or was freed/,
+    );
+  });
+
+  it('gives bit-identical products on any number of threads', async (t) => {
+    const threaded = new CpuSimdBackend(2, { maximumPages: 1024, threads: 3 });
+    try {
+      for (let round = 0; round < 3; round++) {
+        for (const type of WASM_QUANT_TYPES) {
+          const [rows, n, k] = [2, 61, 256];
+          const bytes = weightBytes(type, n, k, 5 + round);
+          const x = inputs(rows, k);
+          const one = await product(simd, type, bytes, x, rows, n, k);
+          const three = await product(threaded, type, bytes, x, rows, n, k);
+          t.deepEqual(Array.from(three), Array.from(one), `${type} round ${round}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      t.ok(threaded.poolStats!.chunks > 0, 'the products were split across threads');
+      t.equal(simd.poolStats, null, 'a one-thread device has no pool');
+    } finally {
+      threaded.dispose();
+    }
+    t.throws(
+      () => new CpuSimdBackend(3, { threads: 0 }),
+      /threads must be a positive whole number, not 0/,
+    );
+    t.throws(
+      () => new CpuSimdBackend(3, { threads: 2.5 }),
+      /threads must be a positive whole number/,
     );
   });
 

@@ -1048,11 +1048,20 @@
       "internal:llm/files": [
         "./js/internal/llm/files.ts"
       ],
+      "internal:llm/generate": [
+        "./js/internal/llm/generate.ts"
+      ],
       "internal:llm/hf": [
         "./js/internal/llm/hf.ts"
       ],
+      "internal:llm/llama": [
+        "./js/internal/llm/llama.ts"
+      ],
       "internal:llm/sampling": [
         "./js/internal/llm/sampling.ts"
+      ],
+      "internal:llm/vocab": [
+        "./js/internal/llm/vocab.ts"
       ],
       "internal:load": [
         "./js/internal/load.ts"
@@ -1516,6 +1525,15 @@
       "internal:tensor/array": [
         "./js/internal/tensor/array.ts"
       ],
+      "internal:tensor/attention": [
+        "./js/internal/tensor/attention.ts"
+      ],
+      "internal:tensor/attention-reference": [
+        "./js/internal/tensor/attention-reference.ts"
+      ],
+      "internal:tensor/attention-wasm": [
+        "./js/internal/tensor/attention-wasm.ts"
+      ],
       "internal:tensor/autocast": [
         "./js/internal/tensor/autocast.ts"
       ],
@@ -1932,6 +1950,15 @@
       ],
       "internal:wasm/arena": [
         "./js/internal/wasm/arena.ts"
+      ],
+      "internal:wasm/pool": [
+        "./js/internal/wasm/pool.ts"
+      ],
+      "internal:wasm/pool-protocol": [
+        "./js/internal/wasm/pool-protocol.ts"
+      ],
+      "internal:wasm/pool-worker": [
+        "./js/internal/wasm/pool-worker.ts"
       ],
       "internal:wasm/writer": [
         "./js/internal/wasm/writer.ts"
