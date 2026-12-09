@@ -42,12 +42,18 @@
  *
  * ## Versioning
  *
- * Checkpoints carry a format version and a fingerprint of the agent's tool
- * names plus the optional `version` string. Resuming a run whose fingerprint
- * no longer matches — for example after a deploy removed the tool a pending
- * approval names — throws an `AgentWorkflowVersionError` instead of applying
- * a decision to a different agent. Bump `version` when behavior changes
- * without a tool-name change.
+ * Each run first checkpoints its checkpoint format version, and a replay
+ * checks it before reading any other checkpoint, so a runtime that cannot read
+ * a run's checkpoints throws an `AgentWorkflowVersionError`.
+ *
+ * Checkpoints also carry a fingerprint of the agent's tool names plus the
+ * optional `version` string. Before new work runs against a checkpoint —
+ * waiting for or applying a decision, or re-driving the agent — a fingerprint
+ * that no longer matches (for example after a deploy removed the tool a
+ * pending approval names) throws an `AgentWorkflowVersionError` instead of
+ * applying a decision to a different agent. Replaying checkpoints that need
+ * no new work, such as a run that already finished, does not check it. Bump
+ * `version` when behavior changes without a tool-name change.
  *
  * ```ts no_run
  * import { agent } from 'fino:ai/agent';
@@ -98,7 +104,10 @@ import type { AtomicStore, Store } from 'fino:store';
 import { parseDurationMs } from 'internal:duration';
 import { loadWorkflowRun, type WorkflowContext, type WorkflowSignalOptions } from 'fino:workflow';
 
-/** Checkpoint format version; bump when `Advance` or step naming changes. */
+/**
+ * Checkpoint format version; bump when `Advance` or step naming changes. Only
+ * the `#format` step's name must never change, so a replay always reaches it.
+ */
 const FORMAT = 1;
 const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
@@ -377,19 +386,22 @@ async function advance(
 /** Agent ids already driven by each workflow drive, to reject duplicates. */
 const driven = new WeakMap<WorkflowContext, Set<string>>();
 
-function checkAdvance(opts: RunAgentOptions, step: Advance, print: string): Advance {
-  if (step?.format !== FORMAT) {
+function checkFormat(opts: RunAgentOptions, format: unknown): void {
+  if (format !== FORMAT) {
     throw new AgentWorkflowVersionError(
-      `Agent ${opts.id} checkpoint has format ${String(step?.format)}; this runtime reads ${FORMAT}`,
+      `Agent ${opts.id} checkpoint has format ${String(format)}; this runtime reads ${FORMAT}`,
     );
   }
+}
+
+/** Refuse new work against a checkpoint made by a different agent. */
+function checkFingerprint(opts: RunAgentOptions, step: Advance, print: string): void {
   if (step.fingerprint !== print) {
     throw new AgentWorkflowVersionError(
       `Agent ${opts.id} changed since this run was checkpointed ` +
         `(was "${step.fingerprint}", now "${print}"); finish or cancel the run on the old version`,
     );
   }
-  return step;
 }
 
 /**
@@ -419,22 +431,29 @@ export async function runAgent(
   const print = fingerprint(opts);
   const threadId = `${ctx.runId}:${opts.id}`;
   const key = agentStateKey(opts.id);
-  const step = async (name: string, resolving?: Resolution) =>
-    checkAdvance(
-      opts,
-      await ctx.step(`${key}#v${FORMAT}#${name}`, () =>
-        advance(ctx, opts, threadId, print, resolving),
-      ),
-      print,
-    );
+  checkFormat(opts, await ctx.step(`${key}#format`, () => FORMAT));
+  // Step bodies run only when not replayed, so the fingerprint is checked
+  // exactly when new work would build on `from`.
+  const step = async (name: string, from?: Advance, resolving?: Resolution) => {
+    const result = await ctx.step(`${key}#${name}`, () => {
+      if (from) checkFingerprint(opts, from, print);
+      return advance(ctx, opts, threadId, print, resolving);
+    });
+    checkFormat(opts, result?.format);
+    return result;
+  };
   let current = await step('0');
   for (let round = 1; current.status === 'suspended'; round++) {
     const suspendedOn = current.suspendedOn!;
     const kind = kindOf(suspendedOn);
-    const deadline =
-      waitMs === null
-        ? undefined
-        : await ctx.step(`${key}#v${FORMAT}#${round}:deadline`, () => Date.now() + waitMs);
+    const parked = current;
+    // Recorded even when unbounded, so switching `timeout` modes between
+    // deploys never shifts the position of later checkpoints.
+    const recorded = await ctx.step(`${key}#${round}:deadline`, () => {
+      checkFingerprint(opts, parked, print);
+      return waitMs === null ? null : Date.now() + waitMs;
+    });
+    const deadline = recorded ?? undefined;
     const pending: PendingAgentSuspension = {
       ...suspendedOn,
       runId: current.runId,
@@ -451,7 +470,11 @@ export async function runAgent(
           deadline !== undefined ? { timeout: new Date(deadline) } : {},
         );
       } catch (error) {
-        if ((error as Error)?.name !== 'TimeoutError') throw error;
+        const name = (error as Error)?.name;
+        // Parking (fino:workflow's WaitSignal) keeps waiting on this
+        // checkpoint, which is new work for the current agent.
+        if (name === 'WaitSignal') checkFingerprint(opts, parked, print);
+        if (name !== 'TimeoutError') throw error;
         resolving = { token: suspendedOn.token, expired: true };
         break;
       }
@@ -467,7 +490,7 @@ export async function runAgent(
       resolving = { token: suspendedOn.token, decision: decision as AgentDecision };
     }
     ctx.state.clear(key);
-    current = await step(String(round), resolving);
+    current = await step(String(round), parked, resolving);
     if ('expired' in resolving && kind === 'input') {
       throw new AgentDecisionTimeoutError(opts.id, suspendedOn.token);
     }

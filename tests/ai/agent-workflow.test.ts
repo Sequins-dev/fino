@@ -17,7 +17,7 @@ import { defineTool } from 'internal:ai/define-tool';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { memoryStore, type AtomicStore } from 'fino:store';
 import { v } from 'fino:validate';
-import { workflow } from 'fino:workflow';
+import { loadWorkflowRun, saveWorkflowRun, workflow } from 'fino:workflow';
 
 const call = (name: string, args: unknown, id = `${name}-call`): StreamEvent[] => [
   { type: 'tool_call_start', index: 0, id, name },
@@ -345,6 +345,56 @@ describe('runAgent', () => {
     t.deepEqual(executed, []);
   });
 
+  it('refuses an approval sent after its deadline, before any resume', async (t) => {
+    const store = memoryStore();
+    const executed: unknown[] = [];
+    const wf = program(store, [call('deploy', { target: 'prod' })], executed, { timeout: 30 });
+    const first = await wf.start({ goal: 'ship' }, { store });
+    const pending = pendingOf(first);
+    await delay(60);
+    await t.rejects(
+      () =>
+        wf.signal(
+          resolveAgent({
+            store,
+            runId: first.runId,
+            id: 'deployer',
+            token: pending.token,
+            approved: true,
+          }),
+        ),
+      /timed out/,
+    );
+    const done = await wf.resume({ store, runId: first.runId });
+    t.match(String(done.result), /approval timed out/);
+    t.deepEqual(executed, [], 'the late approval did not run the tool');
+    t.equal(done.state.waitingOn, undefined);
+  });
+
+  it('keeps checkpoint positions when timeout switches between bounded and unbounded', async (t) => {
+    for (const [before, after] of [
+      ['1h', 'unbounded'],
+      ['unbounded', '1h'],
+    ] as const) {
+      const store = memoryStore();
+      const executed: unknown[] = [];
+      const turns = [call('deploy', { target: 'prod' }), reply('shipped')];
+      const first = await program(store, turns, executed, { timeout: before }).start(
+        { goal: 'ship' },
+        { store },
+      );
+      const token = pendingOf(first).token;
+      const redeployed = program(store, turns, executed, { timeout: after });
+      await redeployed.signal(
+        resolveAgent({ store, runId: first.runId, id: 'deployer', token, approved: true }),
+      );
+      const done = await redeployed.resume({ store, runId: first.runId });
+      t.equal(done.status, 'done', `${before} -> ${after}`);
+      t.equal(done.result, 'shipped');
+      t.deepEqual(executed, [{ target: 'prod' }]);
+    }
+  });
+
   it('cancels the agent run when an input request times out', async (t) => {
     const store = memoryStore();
     const wf = program(store, [call('ask', {})], [], { timeout: '30ms' });
@@ -398,6 +448,71 @@ describe('runAgent', () => {
       .resume({ store, runId: first.runId })
       .catch((error) => error);
     t.match(String(result?.state?.error?.message ?? result), /changed since/);
+  });
+
+  it('replays a finished agent after its fingerprint changed', async (t) => {
+    const store = memoryStore();
+    const build = (firstVersion: string) => {
+      const ask = defineTool<Record<string, never>>({
+        name: 'ask',
+        description: 'Ask a human for input.',
+        parameters: v.object({}),
+        execute: (_args, ctx) => ctx.suspend({ reason: 'need input' }),
+      });
+      const done = agent({ model: scriptedModel([reply('first done')]) });
+      const asking = agent({
+        model: scriptedModel([call('ask', {}), reply('second done')]),
+        tools: [ask],
+      });
+      return workflow({
+        id: 'pair',
+        async run(ctx) {
+          const a = await runAgent(ctx, {
+            id: 'first',
+            store,
+            agent: done,
+            input: 'go',
+            version: firstVersion,
+          });
+          const b = await runAgent(ctx, { id: 'second', store, agent: asking, input: 'go' });
+          return `${a.text}|${b.text}`;
+        },
+      });
+    };
+    const started = await build('1').start(undefined, { store });
+    t.equal(started.status, 'waiting');
+    const pending = (await pendingAgent({ store, runId: started.runId, id: 'second' }))!;
+    const redeployed = build('2');
+    await redeployed.signal(
+      resolveAgent({ store, runId: started.runId, id: 'second', token: pending.token, value: 'v' }),
+    );
+    const done = await redeployed.resume({ store, runId: started.runId });
+    t.equal(done.status, 'done', 'the finished agent needs no new work, so it is not checked');
+    t.equal(done.result, 'first done|second done');
+  });
+
+  it('checks the checkpoint format before replaying any other checkpoint', async (t) => {
+    const store = memoryStore();
+    const first = await program(store, [call('deploy', { target: 'prod' })], []).start(
+      { goal: 'ship' },
+      { store },
+    );
+    const state = (await loadWorkflowRun(store, first.runId))!;
+    const formatStep = state.steps[0]!;
+    t.equal(formatStep.id, `${agentStateKey('deployer')}#format`);
+    // An older runtime's run: its later checkpoints use other names.
+    await saveWorkflowRun(store, {
+      ...state,
+      steps: [
+        { ...formatStep, result: 0 },
+        ...state.steps.slice(1).map((step) => ({ ...step, id: `legacy:${step.id}` })),
+      ],
+    });
+    const result = await program(store, [], [])
+      .resume({ store, runId: first.runId })
+      .catch((error) => error);
+    t.equal(result?.state?.error?.name ?? result?.name, AgentWorkflowVersionError.name);
+    t.match(String(result?.state?.error?.message ?? result), /format 0/);
   });
 
   it('throws when one workflow run drives the same agent id twice', async (t) => {
