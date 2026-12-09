@@ -104,6 +104,11 @@ const FLOAT_UNARY: Readonly<Record<UnaryOp, (x: number) => number>> = {
   geluTanh: (x) => 0.5 * x * (1 + Math.tanh(Math.sqrt(2 / Math.PI) * (x + 0.044715 * x * x * x))),
 };
 
+/** The float implementation of a unary operation, for a backend's typed-array fast path. */
+export function floatUnary(op: UnaryOp): (x: number) => number {
+  return FLOAT_UNARY[op];
+}
+
 /**
  * Apply a unary operation to `x` in the `compute` dtype. Integer results
  * are exact and may leave the dtype's range; storing wraps them.

@@ -716,7 +716,10 @@ fn restore_numeric_spellings(
     original_spellings: &[String],
 ) -> Result<String, String> {
     let allocator = Allocator::default();
+    // Reparse under the options the formatter parsed the original with, so
+    // source it accepted (a top-level `return`, say) is not rejected here.
     let parsed = Parser::new(&allocator, &formatted, source_type)
+        .with_options(get_parse_options())
         .with_config(RuntimeParserConfig::new(true))
         .parse();
     if parsed.panicked || !parsed.errors.is_empty() {

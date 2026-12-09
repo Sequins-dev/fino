@@ -1088,6 +1088,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/random", "internal/tensor/random"),
     source_builtin!("internal:tensor/update", "internal/tensor/update"),
     source_builtin!("internal:tensor/blas", "internal/tensor/blas"),
+    source_builtin!("internal:tensor/quant-wasm", "internal/tensor/quant-wasm"),
+    source_builtin!("internal:tensor/cpu-simd", "internal/tensor/cpu-simd"),
+    source_builtin!("internal:wasm/writer", "internal/wasm/writer"),
+    source_builtin!("internal:wasm/arena", "internal/wasm/arena"),
     source_builtin!("internal:tensor/conformance", "internal/tensor/conformance"),
     source_builtin!(
         "internal:tensor/nn/parameter",

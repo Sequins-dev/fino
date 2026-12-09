@@ -187,6 +187,35 @@ return 1;
       }
     },
   );
+  it('documents object members named by reserved words', async (t) => {
+    // internal:wasm/writer keys its opcode table by instruction name. A member
+    // named `return` has the bare signature `return`, which doc formats as the
+    // declaration source `return;`; the formatter accepted that top-level
+    // return but its reparse rejected it, aborting the CI docs build.
+    const dir = appDir + '/reserved-keys';
+    await removeTree(fs, dir);
+    await ensureDir(fs, dir);
+    await fs.writeFile(
+      dir + '/opcodes.ts',
+      new TextEncoder().encode(
+        '/** Opcodes by instruction name. */\nexport const OPCODES = { return: 0x0f, nop: 0x01 };\n',
+      ),
+    );
+    const run = await runCli(['doc', './opcodes.ts'], dir);
+    t.equal(run.result.code, 0, `doc exits successfully: ${run.stderr}`);
+    if (run.result.code !== 0) return;
+    // The fixture's readFile returns text, whatever its declared type.
+    const json = JSON.parse(String(await fs.readFile(dir + '/docs/api.json'))) as DocJsonOutput;
+    const opcodes = json.modules[0]!.exports.find((item) => item.name === 'OPCODES')!;
+    t.deepEqual(
+      opcodes.members.map((member) => [member.name, member.signatures]),
+      [
+        ['return', ['return']],
+        ['nop', ['nop']],
+      ],
+      'both members are documented with their formatted signatures',
+    );
+  });
   it('includes private and internal members only with --include-private', async (t) => {
     const docsDir = appDir + '/docs';
     const jsonPath = docsDir + '/api.json';

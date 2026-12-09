@@ -88,6 +88,11 @@ export interface ConformanceCase {
   readonly reduction?: number;
   /** Realizing must fail on both devices, with an error matching this. */
   readonly rejects?: RegExp;
+  /**
+   * An absolute error added to the dtype's tolerance, for an operation a
+   * device may compute from rounded inputs. A case states how it derives it.
+   */
+  readonly atol?: number;
 }
 
 /** How one case turned out. */
@@ -425,15 +430,25 @@ export function conformanceCases(): ConformanceCase[] {
     for (let i = 0; i < 32; i++) q8Rows.push((row * 37 + i * 11) & 0xff);
   }
   add({
-    name: 'quantMatmul, quantRows, and dequantize',
-    covers: ['quantMatmul', 'quantRows', 'dequantize'],
+    name: 'quantRows and dequantize',
+    covers: ['quantRows', 'dequantize'],
     inputs: [
       { shape: [3, 34], dtype: 'u8', values: q8Rows },
-      { shape: [2, 32] },
       { shape: [4], values: { index: 3 } },
     ],
-    run: ([w, x, ids]) => [quantMatmul(x!, w!, q8), quantRows(w!, ids!, q8), dequantize(w!, q8)],
+    run: ([w, ids]) => [quantRows(w!, ids!, q8), dequantize(w!, q8)],
+  });
+  add({
+    name: 'quantMatmul',
+    covers: ['quantMatmul'],
+    inputs: [{ shape: [3, 34], dtype: 'u8', values: q8Rows }, { shape: [2, 32] }],
+    run: ([w, x]) => quantMatmul(x!, w!, q8),
     reduction: 32,
+    // A device may quantize x to Q8_0 as ggml does: each value moves by at
+    // most half a step, max|x| / 254, plus the binary16 rounding of the
+    // block scale, 127 * (max|x| / 127) * 2^-11; with max|x| < 2, against
+    // weights of at most 128 * 0.1875 = 24, over 32 terms.
+    atol: 32 * 24 * 2 * (1 / 254 + 2 ** -11),
   });
 
   add({
@@ -678,14 +693,20 @@ function compare(c: ConformanceCase, want: Outcome, got: Outcome): string | null
   if (!want.ok) return `the oracle failed: ${describe(want)}`;
   if (!got.ok) return `the device failed: ${describe(got)}`;
   for (let r = 0; r < want.results.length; r++) {
-    const problem = compareResult(want.results[r]!, got.results[r]!, c.reduction ?? 1);
+    const problem = compareResult(want.results[r]!, got.results[r]!, c.reduction ?? 1, c.atol ?? 0);
     if (problem !== null) return want.results.length > 1 ? `result ${r}: ${problem}` : problem;
   }
   return null;
 }
 
-function compareResult(want: Produced, got: Produced, reduction: number): string | null {
-  const tolerance = toleranceFor(want.dtype, reduction);
+function compareResult(
+  want: Produced,
+  got: Produced,
+  reduction: number,
+  atol: number,
+): string | null {
+  const base = toleranceFor(want.dtype, reduction);
+  const tolerance = { rtol: base.rtol, atol: base.atol + atol };
   let mismatches = 0;
   let first = -1;
   for (let i = 0; i < want.values.length; i++) {
