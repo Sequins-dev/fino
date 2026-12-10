@@ -213,73 +213,10 @@ function _decodeFromPtr(ptr: ArrayBuffer, len: number): string {
  */
 export class Nghttp2Session {
   // 8-byte ArrayBuffer whose bytes hold the nghttp2_session* address.
-  /**
-   * Private property `#sessionHandle` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #sessionHandle = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#sessionHandle;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #sessionHandle: ArrayBuffer;
-  /**
-   * Private property `#callbacks` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #callbacks = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#callbacks;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #callbacks: Array<{
     close(): void;
   }> = [];
-  /**
-   * Private property `#streamDataSlots` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #streamDataSlots = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#streamDataSlots;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #streamDataSlots = new Map<number, DataSlot>();
   #streamDataWaiters = new Map<
     number,
@@ -299,27 +236,6 @@ export class Nghttp2Session {
    * returns, letting nghttp2 emit the appropriate WINDOW_UPDATE frames.
    */
   #pendingConsumedData: Array<[number, number]> = [];
-  /**
-   * Private property `#closed` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #closed = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#closed;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #closed = false;
   /**
    * Number of native nghttp2 calls currently on the stack. nghttp2 invokes JS
@@ -331,49 +247,7 @@ export class Nghttp2Session {
   /** Set when `close()` ran during a native call and the free was deferred. */
   #freePending = false;
   // Shared nghttp2_data_provider2 struct (16 bytes) - held alive for submit calls.
-  /**
-   * Private property `#dpBuf` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #dpBuf = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#dpBuf;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #dpBuf!: Uint8Array;
-  /**
-   * Private readonly property `#cb` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #cb = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#cb;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   readonly #cb: H2StreamCallbacks;
   /**
    * Internal constructor used after a native session handle is allocated.
@@ -425,57 +299,11 @@ export class Nghttp2Session {
     Nghttp2Session.#requireH2();
     return Nghttp2Session.#create(cb, false);
   }
-  /**
-   * Private static method `#requireH2` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #requireH2() {
-   *     return 'requireH2';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#requireH2();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   static #requireH2(): void {
     if (!h2Available || sym === null) {
       throw new Error('libnghttp2 is not available on this system');
     }
   }
-  /**
-   * Private static method `#create` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #create() {
-   *     return 'create';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#create();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   static #create(cb: H2StreamCallbacks, isServer: boolean): Nghttp2Session {
     // 1. Allocate the nghttp2_session_callbacks struct.
     //    nghttp2_session_callbacks_new(callbacks**) - out-pointer pattern.
@@ -532,29 +360,6 @@ export class Nghttp2Session {
     session.#installDataProvider();
     return session;
   }
-  /**
-   * Private method `#installCallbacks` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #installCallbacks() {
-   *     return 'installCallbacks';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#installCallbacks();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #installCallbacks(cbsHandle: ArrayBuffer): void {
     const cb = this.#cb;
     const pendingConsumedData = this.#pendingConsumedData;
@@ -702,29 +507,6 @@ export class Nghttp2Session {
     sym!.nghttp2_session_callbacks_set_error_callback2(cbsHandle, onError.pointer);
     this.#callbacks.push(onError);
   }
-  /**
-   * Private method `#installDataProvider` used by `Nghttp2Session`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #installDataProvider() {
-   *     return 'installDataProvider';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#installDataProvider();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #installDataProvider(): void {
     // The shared data-provider callback. Looks up per-stream state from
     // #streamDataSlots and returns bytes / DEFERRED / EOF to nghttp2.

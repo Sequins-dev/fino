@@ -23,6 +23,7 @@
  * await mdns.close();
  * ```
  */
+import { ipv4ToInt } from 'internal:net/address';
 import * as sock from './socket.ts';
 import * as loop from '../internal/runtime/loop.ts';
 import {
@@ -527,17 +528,6 @@ function serviceKey(service: MdnsService | undefined): string {
     .sort()
     .join('&');
   return `${service.target}/${service.port}/${service.addresses.slice().sort().join(',')}/${txt}`;
-}
-function ipv4ToInt(ip: string): number | null {
-  const parts = ip.split('.');
-  if (parts.length !== 4) return null;
-  let out = 0;
-  for (const part of parts) {
-    const value = Number(part);
-    if (!Number.isInteger(value) || value < 0 || value > 255) return null;
-    out = ((out << 8) | value) >>> 0;
-  }
-  return out >>> 0;
 }
 function sameIpv4Link(source: string, address: string, mask: string): boolean {
   const src = ipv4ToInt(source);

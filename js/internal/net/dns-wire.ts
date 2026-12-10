@@ -8,11 +8,10 @@
  *
  * @internal
  */
-import * as sock from '../../net/socket.ts';
 import { Scanner } from '../../parsing/scanner.ts';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
+import { formatIPv6, ipv6ToPtrName, isIpv4Literal, isIpv6Literal } from 'internal:net/address';
 import { encodeIdnaLabel } from 'internal:net/punycode';
-import { os } from 'internal:process';
 import type { DnsRecordData, DnsResourceRecord, DnsResponse, DnsServer } from '../../net/dns.ts';
 
 const QTYPE_A = 1;
@@ -63,23 +62,6 @@ export const DEFAULT_SERVERS = [
     port: 53,
   },
 ] satisfies DnsServer[];
-const isDarwin = os === 'darwin';
-
-function isIpv4Literal(value: string): boolean {
-  const parts = value.split('.');
-  return (
-    parts.length === 4 &&
-    parts.every((part) => {
-      if (!/^\d{1,3}$/.test(part)) return false;
-      const octet = Number(part);
-      return octet >= 0 && octet <= 255 && String(octet) === String(Number(part));
-    })
-  );
-}
-
-function isIpv6Literal(value: string): boolean {
-  return value.includes(':') && !value.includes('.') && /^[0-9a-fA-F:]+$/.test(value);
-}
 
 export function _parseResolvConf(text: string): DnsServer[] {
   const servers: DnsServer[] = [];
@@ -463,38 +445,7 @@ export function _parseResponse(msg: Uint8Array): DnsResponse {
   return { id, flags, rcode, truncated, answers, authorities, additionals, edns };
 }
 
-function formatIPv6(bytes16: Uint8Array): string {
-  const SOCKADDR_IN6_SIZE = 28;
-  const buf = new ArrayBuffer(SOCKADDR_IN6_SIZE);
-  const view = new DataView(buf);
-  if (isDarwin) {
-    view.setUint8(0, SOCKADDR_IN6_SIZE);
-    view.setUint8(1, sock.AF_INET6);
-  } else {
-    view.setUint16(0, sock.AF_INET6, true);
-  }
-  new Uint8Array(buf, 8, 16).set(bytes16.subarray(0, 16));
-  const addr = sock.decodeAddr(buf);
-  if ('ip' in addr && typeof addr.ip === 'string') return addr.ip;
-  return '';
-}
-
 export function _reverseIP(ip: string): string {
   if (ip.includes(':')) return ipv6ToPtrName(ip);
   return ip.split('.').reverse().join('.') + '.in-addr.arpa';
-}
-
-function ipv6ToPtrName(ip: string): string {
-  const halves = ip.split('::');
-  let groups: string[];
-  if (halves.length === 2) {
-    const left = halves[0] ? halves[0].split(':') : [];
-    const right = halves[1] ? halves[1].split(':') : [];
-    const fill = 8 - left.length - right.length;
-    groups = [...left, ...Array(fill).fill('0'), ...right];
-  } else {
-    groups = ip.split(':');
-  }
-  const hex = groups.map((g) => g.padStart(4, '0')).join('');
-  return hex.split('').reverse().join('.') + '.ip6.arpa';
 }

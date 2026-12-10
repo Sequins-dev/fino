@@ -985,93 +985,9 @@ function formatRecords(records: DnsResourceRecord[], rrtype: RecordTypeName): Dn
  * ```
  */
 export class Resolver {
-  /**
-   * Private property `#servers` used by `Resolver`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #servers = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#servers;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #servers: DnsServer[] | null;
-  /**
-   * Private property `#serversLoaded` used by `Resolver`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #serversLoaded = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#serversLoaded;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #serversLoaded: Promise<void> | null;
-  /**
-   * Private property `#timeout` used by `Resolver`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #timeout = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#timeout;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #timeout: number;
-  /**
-   * Private property `#retries` used by `Resolver`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #retries = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#retries;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #retries: number;
   #dnssec: boolean;
   #dnssecCache: DnssecCache;
@@ -1323,29 +1239,6 @@ export class Resolver {
   // -------------------------------------------------------------------------
   // Private: nameserver loading
   // -------------------------------------------------------------------------
-  /**
-   * Private method `#ensureServers` used by `Resolver`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #ensureServers() {
-   *     return 'ensureServers';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#ensureServers();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   async #ensureServers() {
     if (this.#servers !== null) return;
     if (!this.#serversLoaded) {
@@ -1353,29 +1246,6 @@ export class Resolver {
     }
     await this.#serversLoaded;
   }
-  /**
-   * Private method `#loadServers` used by `Resolver`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #loadServers() {
-   *     return 'loadServers';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#loadServers();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   async #loadServers() {
     try {
       const fs = new DiskFileSystem();
@@ -1388,23 +1258,6 @@ export class Resolver {
   // -------------------------------------------------------------------------
   // Private: query execution
   // -------------------------------------------------------------------------
-  /**
-   * Send a DNS query and return the parsed response.
-   * Tries each nameserver in order, with up to #retries total rounds.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #sendQuery() {
-   *     return 'sendQuery';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#sendQuery();
-   *   }
-   * }
-   * ```
-   */
   async #sendQuery(
     name: string,
     qtype: number,

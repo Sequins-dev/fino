@@ -49,6 +49,7 @@
  */
 import { ReadableStream, WritableStream } from './webstreams.ts';
 import { createCompressor, createDecompressor } from 'fino:compress';
+import { Channel } from 'internal:stream';
 // ---------------------------------------------------------------------------
 // Format maps
 // ---------------------------------------------------------------------------
@@ -114,72 +115,10 @@ function _makeStreams(
   writable: WritableStream;
 } {
   // ---- Input channel -------------------------------------------------------
-  // A simple buffered async iterable. The WritableStream sink enqueues chunks
-  // here; the compression generator pulls from here.
-  const inputChunks: Uint8Array[] = [];
-  let inputResolve: ((value: IteratorResult<Uint8Array>) => void) | null = null;
-  let inputReject: ((reason?: unknown) => void) | null = null;
-  let inputDone = false;
-  let inputError: unknown = null;
-  const inputIterable: AsyncIterable<Uint8Array> = {
-    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-      return {
-        next(): Promise<IteratorResult<Uint8Array>> {
-          if (inputChunks.length > 0) {
-            return Promise.resolve({
-              value: inputChunks.shift()!,
-              done: false,
-            });
-          }
-          if (inputDone && inputError !== null) return Promise.reject(inputError);
-          if (inputDone)
-            return Promise.resolve({
-              done: true,
-              value: undefined,
-            });
-          return new Promise(function parkInput(resolve, reject) {
-            inputResolve = resolve;
-            inputReject = reject;
-          });
-        },
-      };
-    },
-  };
-  function _enqueue(chunk: Uint8Array): void {
-    if (inputResolve) {
-      const r = inputResolve;
-      inputResolve = null;
-      inputReject = null;
-      r({
-        value: chunk,
-        done: false,
-      });
-    } else {
-      inputChunks.push(chunk);
-    }
-  }
-  function _close() {
-    inputDone = true;
-    if (inputResolve) {
-      const r = inputResolve;
-      inputResolve = null;
-      inputReject = null;
-      r({
-        done: true,
-        value: undefined,
-      });
-    }
-  }
-  function _error(reason: unknown): void {
-    inputDone = true;
-    inputError = reason ?? new Error('stream aborted');
-    if (inputReject) {
-      const r = inputReject;
-      inputResolve = null;
-      inputReject = null;
-      r(inputError);
-    }
-  }
+  // Unbounded Channel<Uint8Array>: the WritableStream sink enqueues chunks
+  // synchronously via trySend(), and the compression generator consumes them
+  // through the channel's async iterator.
+  const input = new Channel<Uint8Array>({ highWaterMark: Infinity });
   // ---- Writable side -------------------------------------------------------
   const writable = new WritableStream(
     {
@@ -197,19 +136,19 @@ function _makeStreams(
         } else {
           bytes = new Uint8Array(chunk as ArrayBuffer);
         }
-        _enqueue(bytes);
+        input.trySend(bytes);
       },
       close() {
-        _close();
+        input.close();
       },
       abort(reason: unknown) {
-        _error(reason);
+        input.close((reason ?? new Error('stream aborted')) as Error);
       },
     },
     undefined,
   );
   // ---- Compression / decompression chain -----------------------------------
-  const outputIterable = factory().transform(inputIterable);
+  const outputIterable = factory().transform(input);
   const readable = ReadableStream.from(outputIterable);
   return {
     readable,

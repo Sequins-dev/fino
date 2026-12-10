@@ -227,12 +227,26 @@ return [] as Uint8Array[];
     const docsDir = appDir + '/docs';
     await removeTree(fs, docsDir);
     await ensureDir(fs, appDir + '/net/http');
+    await ensureDir(fs, appDir + '/internal/net/http');
     await fs.writeFile(
       appDir + '/net/http/app.ts',
       await fs.readFile(REPO_DIR + '/js/net/http/app.ts'),
     );
+    await fs.writeFile(
+      appDir + '/internal/net/http/openapi.ts',
+      await fs.readFile(REPO_DIR + '/js/internal/net/http/openapi.ts'),
+    );
     const run = await runCli(
-      ['doc', 'build', './net/http/app.ts', '--format', 'both', '--title', 'HTTP App API'],
+      [
+        'doc',
+        'build',
+        './net/http/app.ts',
+        './internal/net/http/openapi.ts',
+        '--format',
+        'both',
+        '--title',
+        'HTTP App API',
+      ],
       appDir,
     );
     t.equal(run.result.code, 0, 'http app doc build exits successfully');
@@ -519,11 +533,19 @@ export * from './arrow-type.ts';
   it('documents public stream reader and writer re-exports', async (t) => {
     const docsDir = appDir + '/docs';
     await removeTree(fs, docsDir);
-    await ensureDir(fs, appDir + '/js/internal');
+    await ensureDir(fs, appDir + '/js/internal/stream');
     await fs.writeFile(appDir + '/js/stream.ts', await fs.readFile(REPO_DIR + '/js/stream.ts'));
     await fs.writeFile(
       appDir + '/js/internal/stream.ts',
       await fs.readFile(REPO_DIR + '/js/internal/stream.ts'),
+    );
+    await fs.writeFile(
+      appDir + '/js/internal/stream/core.ts',
+      await fs.readFile(REPO_DIR + '/js/internal/stream/core.ts'),
+    );
+    await fs.writeFile(
+      appDir + '/js/internal/stream/fd.ts',
+      await fs.readFile(REPO_DIR + '/js/internal/stream/fd.ts'),
     );
     const run = await runCli(
       [
@@ -531,6 +553,8 @@ export * from './arrow-type.ts';
         'build',
         './js/stream.ts',
         './js/internal/stream.ts',
+        './js/internal/stream/core.ts',
+        './js/internal/stream/fd.ts',
         '--format',
         'both',
         '--title',
