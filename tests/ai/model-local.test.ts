@@ -550,6 +550,49 @@ describe('local llama.cpp model adapter', () => {
     t.equal(result.text, 'abcENx');
     t.deepEqual(result.usage, { inputTokens: 2, outputTokens: 3 });
   });
+  it('matches stop sequences split across token boundaries and skips double gating when binding handles stops', async (t) => {
+    const binding = pieceBinding(['Hello ', '<|im_', 'end|>', ' trailing'], {
+      promptTokens: 3,
+      stopReason: 'stop_sequence',
+    });
+    const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+    const deltas: string[] = [];
+    for await (const event of model.stream({
+      messages: [{ role: 'user', content: 'go' }],
+      stopSequences: ['<|im_end|>'],
+    })) {
+      if (event.type === 'text_delta') deltas.push(event.text);
+    }
+    t.deepEqual(deltas, ['Hello '], 'split stop sequence is suppressed before emission');
+
+    // A binding that declares handlesStopSequences streams its already-gated pieces directly.
+    const gatedBinding = {
+      handlesStopSequences: true,
+      async open() {
+        return 1;
+      },
+      async generate(_handle: unknown, _prompt: string, options: Record<string, unknown>) {
+        const onPiece = options.onPiece as (piece: string) => void;
+        onPiece('part-E');
+        onPiece('tail');
+        return { text: 'part-Etail', promptTokens: 1, outputTokens: 2, stopReason: 'end_turn' };
+      },
+      close() {},
+    };
+    const gatedModel = await local({ model: '/tmp/model.gguf', bindings: gatedBinding as never });
+    const gatedDeltas: string[] = [];
+    for await (const event of gatedModel.stream({
+      messages: [{ role: 'user', content: 'go' }],
+      stopSequences: ['END'],
+    })) {
+      if (event.type === 'text_delta') gatedDeltas.push(event.text);
+    }
+    t.deepEqual(
+      gatedDeltas,
+      ['part-E', 'tail'],
+      'handlesStopSequences binding emits pieces directly without holding partial suffix twice',
+    );
+  });
   it('passes the request signal to the binding and rejects once aborted', async (t) => {
     const binding = pieceBinding(['a'], { promptTokens: 1, stopReason: 'end_turn' });
     const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });

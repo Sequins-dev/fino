@@ -471,6 +471,31 @@ describe('decodeGeneration', () => {
     t.equal(result.text, 'hello ');
   });
 
+  it('gates onPiece with StopMatcher across split token boundaries and flushes unmatched tails', async (t) => {
+    const matchedPieces: string[] = [];
+    const matched = await decodeGeneration(
+      stepper(['Hel', 'lo ', 'ST', 'OP', ' after'].map(bytes)),
+      {
+        maxTokens: 100,
+        stopSequences: ['STOP'],
+        onPiece: (piece) => void matchedPieces.push(piece),
+      },
+    );
+    t.equal(matched.stopReason, 'stop_sequence');
+    t.equal(matched.text, 'Hello ');
+    t.deepEqual(matchedPieces, ['Hel', 'lo '], 'stop sequence is never emitted to onPiece');
+
+    const heldPieces: string[] = [];
+    const held = await decodeGeneration(stepper(['abcS', 'T'].map(bytes)), {
+      maxTokens: 100,
+      stopSequences: ['STOP'],
+      onPiece: (piece) => void heldPieces.push(piece),
+    });
+    t.equal(held.stopReason, 'end_turn');
+    t.equal(held.text, 'abcST');
+    t.deepEqual(heldPieces, ['abc', 'ST'], 'unmatched partial stop suffix flushes on end_turn');
+  });
+
   it('flushes a code point cut off by maxTokens as a replacement character', async (t) => {
     const all = bytes('a☕');
     const result = await decodeGeneration(stepper(all.map((b) => [b])), {

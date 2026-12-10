@@ -3,7 +3,7 @@
  */
 import { describe, it } from 'fino:test/test';
 import { EventSource } from 'fino:net/http/eventsource';
-import { EventSourceReader, EventSourceWriter } from 'fino:net/http/eventstream';
+import { EventSourceReader, EventSourceWriter, formatSseEvent } from 'fino:net/http/eventstream';
 import { BytesWriter } from 'fino:stream';
 import { serveHttp } from 'fino:net/http/server';
 import * as loop from 'internal:runtime/loop';
@@ -245,6 +245,30 @@ describe('EventSourceReader', () => {
   it('empty data line preserved in multi-line', async (t) => {
     const events = await collect(new EventSourceReader(source('data: a\ndata:\ndata: b\n\n')));
     t.equal(events[0]!.data, 'a\n\nb');
+  });
+});
+describe('formatSseEvent', () => {
+  it('formats single-line and multi-line data with optional fields', async (t) => {
+    t.equal(formatSseEvent({ data: 'hello' }), 'data: hello\n\n');
+    t.equal(
+      formatSseEvent({
+        event: 'update',
+        data: 'line1\nline2\r\nline3\rline4',
+        id: '7',
+        retry: 2500.9,
+      }),
+      'event: update\ndata: line1\ndata: line2\ndata: line3\ndata: line4\nid: 7\nretry: 2500\n\n',
+    );
+    const parsed = await collect(
+      new EventSourceReader(
+        source(formatSseEvent({ event: 'note', data: 'a\nb\nc', id: 'm1', retry: 1500 })),
+      ),
+    );
+    t.equal(parsed.length, 1);
+    t.equal(parsed[0]!.type, 'note');
+    t.equal(parsed[0]!.data, 'a\nb\nc');
+    t.equal(parsed[0]!.id, 'm1');
+    t.equal(parsed[0]!.retry, 1500);
   });
 });
 describe('EventSourceWriter', () => {

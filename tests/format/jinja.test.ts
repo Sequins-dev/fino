@@ -323,6 +323,24 @@ describe('fino:format/jinja — errors and limits', () => {
     t.throws(() => compileJinja('{% raw %}x'), /unclosed raw block/);
   });
 
+  it('reports accurate line and column numbers across distinct multiline templates', (t) => {
+    const checkPos = (source: string, line: number, column: number) => {
+      let caught: unknown;
+      try {
+        compileJinja(source);
+      } catch (err) {
+        caught = err;
+      }
+      t.ok(caught instanceof JinjaError, `throws JinjaError for ${JSON.stringify(source)}`);
+      t.equal((caught as JinjaError).line, line, 'line matches');
+      t.equal((caught as JinjaError).column, column, 'column matches');
+    };
+    checkPos('line1\nline2\n  {{ @ }}', 3, 6);
+    checkPos('first\n{{ "unterminated }}', 2, 1);
+    checkPos('a\nb\nc\n   {% raw %}never ends', 4, 4);
+    checkPos('line1\n  {{ x + $ }}', 2, 10);
+  });
+
   it('reports evaluation errors and raise_exception', (t) => {
     t.throws(
       () => r("{{ raise_exception('Roles must alternate') }}"),

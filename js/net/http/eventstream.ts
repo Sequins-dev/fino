@@ -194,6 +194,46 @@ export class EventSourceReader extends Reader<SseEvent> {
     }
   }
 }
+/**
+ * Format one server-sent event as an SSE wire frame string.
+ *
+ * Emits optional `event:`, one `data:` line per line of `event.data`
+ * (splitting on `\r\n`, `\n`, or `\r`), optional `id:`, and optional
+ * integer-floored `retry:`, terminated by a blank line (`\n\n`). Field values
+ * are not escaped; `event` and `id` should be single-line strings.
+ *
+ * Use this when formatting SSE frames directly for a `ReadableStream`
+ * controller or byte buffer without constructing an `EventSourceWriter`.
+ *
+ * ```ts no_run
+ * import { formatSseEvent } from 'fino:net/http/eventstream';
+ *
+ * const frame = formatSseEvent({
+ *   event: 'update',
+ *   data: 'line 1\nline 2',
+ *   id: '42',
+ * });
+ * // "event: update\ndata: line 1\ndata: line 2\nid: 42\n\n"
+ * ```
+ */
+export function formatSseEvent(event: SseEventOptions): string {
+  let frame = '';
+  if (event.event !== undefined && event.event !== null) {
+    frame += 'event: ' + String(event.event) + '\n';
+  }
+  const lines = String(event.data).split(/\r\n|\r|\n/);
+  for (const line of lines) {
+    frame += 'data: ' + line + '\n';
+  }
+  if (event.id !== undefined && event.id !== null) {
+    frame += 'id: ' + String(event.id) + '\n';
+  }
+  if (event.retry !== undefined && event.retry !== null) {
+    frame += 'retry: ' + Math.floor(Number(event.retry)) + '\n';
+  }
+  frame += '\n';
+  return frame;
+}
 // ---------------------------------------------------------------------------
 // EventSourceWriter — SSE formatter
 // ---------------------------------------------------------------------------
@@ -239,22 +279,7 @@ export class EventSourceWriter extends Writer<SseEventOptions> {
    * ```
    */
   async write(opts: SseEventOptions): Promise<void> {
-    let frame = '';
-    if (opts.event !== undefined && opts.event !== null) {
-      frame += 'event: ' + String(opts.event) + '\n';
-    }
-    const lines = String(opts.data).split('\n');
-    for (const line of lines) {
-      frame += 'data: ' + line + '\n';
-    }
-    if (opts.id !== undefined && opts.id !== null) {
-      frame += 'id: ' + String(opts.id) + '\n';
-    }
-    if (opts.retry !== undefined && opts.retry !== null) {
-      frame += 'retry: ' + Math.floor(Number(opts.retry)) + '\n';
-    }
-    frame += '\n';
-    await this.#writer.write(encodeUtf8(frame));
+    await this.#writer.write(encodeUtf8(formatSseEvent(opts)));
   }
   /**
    * Alias for `write()`. Provided for compatibility and readability in

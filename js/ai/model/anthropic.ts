@@ -44,6 +44,7 @@ import type {
   StreamEvent,
   ProviderOptions,
   Model,
+  ModelCapabilities,
   ModelCreateOptions,
   ModelInfo,
   ModelProvider,
@@ -58,9 +59,9 @@ import type { Pricing } from 'fino:ai/context';
 import type { SseEvent } from 'fino:net/http/eventstream';
 import {
   resolveApiKey,
+  jsonFromResponse,
   streamFromResponse,
   ModelStreamImpl,
-  ModelError,
   ModelListingUnsupportedError,
   ClientLike,
   ANTHROPIC_BASE_URL,
@@ -451,11 +452,8 @@ function normalizeAnthropicResponse(data: Record<string, unknown>): GenerateResu
     providerMetadata: { anthropic: data },
   };
 }
-class AnthropicModel implements Model {
-  readonly id: string;
-  readonly name: string;
-  readonly provider = 'anthropic';
-  readonly capabilities = {
+function anthropicCapabilities(): ModelCapabilities {
+  return {
     streaming: true,
     toolCalling: true,
     toolChoice: {
@@ -482,6 +480,12 @@ class AnthropicModel implements Model {
       stopSequences: true,
     },
   };
+}
+class AnthropicModel implements Model {
+  readonly id: string;
+  readonly name: string;
+  readonly provider = 'anthropic';
+  readonly capabilities: ModelCapabilities = anthropicCapabilities();
   readonly pricing?: Pricing;
   readonly dimensions = 0;
   #client: ClientLike;
@@ -589,14 +593,9 @@ class AnthropicModel implements Model {
       }),
       signal: req.signal ?? null,
     });
-    if (res.status < 200 || res.status >= 300) {
-      const body = await res.text();
-      throw new ModelError(`Anthropic API error ${res.status}: ${body}`, {
-        status: res.status,
-        body,
-      });
-    }
-    return normalizeAnthropicResponse((await res.json()) as Record<string, unknown>);
+    return normalizeAnthropicResponse(
+      await jsonFromResponse<Record<string, unknown>>(res, 'Anthropic'),
+    );
   }
   embed(_texts: string[]): Promise<Float32Array[]> {
     return Promise.reject(
@@ -650,26 +649,20 @@ class AnthropicModelProvider implements ModelProvider {
       headers: this.#authHeaders(),
       signal: opts.signal ?? null,
     })) as ResponseLike;
-    if (res.status < 200 || res.status >= 300) {
+    if (res.status === 404) {
       const body = await res.text();
-      if (res.status === 404) {
-        throw new ModelListingUnsupportedError(
-          `Anthropic provider at ${this.#baseUrl} does not support model listing (${url})`,
-          {
-            provider: this.provider,
-            status: res.status,
-            body,
-          },
-        );
-      }
-      throw new ModelError(`Anthropic API error ${res.status}: ${body}`, {
-        status: res.status,
-        body,
-      });
+      throw new ModelListingUnsupportedError(
+        `Anthropic provider at ${this.#baseUrl} does not support model listing (${url})`,
+        {
+          provider: this.provider,
+          status: res.status,
+          body,
+        },
+      );
     }
-    const data = (await res.json()) as {
+    const data = await jsonFromResponse<{
       data?: Array<Record<string, unknown>>;
-    };
+    }>(res, 'Anthropic');
     return (data.data ?? []).map((entry) => this.#info(entry));
   }
   async createModel(id: string, opts: ModelCreateOptions = {}): Promise<Model> {
@@ -698,32 +691,7 @@ class AnthropicModelProvider implements ModelProvider {
       provider: this.provider,
       ...(typeof entry.display_name === 'string' ? { displayName: entry.display_name } : {}),
       ...(createdAt !== undefined && !Number.isNaN(createdAt) ? { createdAt } : {}),
-      capabilities: {
-        streaming: true,
-        toolCalling: true,
-        toolChoice: {
-          auto: true,
-          any: true,
-          none: true,
-          named: true,
-        },
-        structuredOutput: {
-          jsonSchema: true,
-          strictJsonSchema: true,
-          native: true,
-        },
-        input: {
-          text: true,
-          image: true,
-          document: true,
-        },
-        sampling: {
-          temperature: true,
-          topP: true,
-          seed: false,
-          stopSequences: true,
-        },
-      },
+      capabilities: anthropicCapabilities(),
       metadata: { ...entry },
       create: (opts?: ModelCreateOptions) => this.createModel(id, opts),
     };

@@ -1,6 +1,6 @@
 import { describe, it } from 'fino:test/test';
 import { env } from 'fino:process';
-import { anthropic, openai } from 'fino:ai/model';
+import { anthropic, ModelError, openai } from 'fino:ai/model';
 import type { StreamEvent, GenerateResult } from 'fino:ai/model';
 const enc = new TextEncoder();
 function sseFrame(eventType: string, data: unknown): string {
@@ -17,6 +17,7 @@ function sseBytes(...frames: string[]): AsyncIterable<Uint8Array> {
 interface FakeResponse {
   status: number;
   body: AsyncIterable<Uint8Array> | null;
+  headers?: Record<string, string>;
   text(): Promise<string>;
   json(): Promise<unknown>;
 }
@@ -56,10 +57,15 @@ function jsonResponse(data: unknown): FakeResponse {
     json: () => Promise.resolve(data),
   };
 }
-function errorResponse(status: number, msg: string): FakeResponse {
+function errorResponse(
+  status: number,
+  msg: string,
+  headers?: Record<string, string>,
+): FakeResponse {
   return {
     status,
     body: null,
+    ...(headers ? { headers } : {}),
     text: () => Promise.resolve(msg),
     json: () => Promise.resolve({}),
   };
@@ -335,23 +341,30 @@ describe('anthropic provider', () => {
     );
   });
   it('throws on non-2xx generate response', async (t) => {
-    const client = fakeClient([errorResponse(429, 'rate limited')]);
+    const client = fakeClient([errorResponse(429, 'rate limited', { 'Retry-After': '7' })]);
     const model = anthropic({
       apiKey: 'test',
       client,
     });
-    await t.rejects(
-      () =>
-        model.generate({
-          messages: [
-            {
-              role: 'user',
-              content: 'hi',
-            },
-          ],
-        }),
-      /429/,
-    );
+    let caught: unknown;
+    try {
+      await model.generate({
+        messages: [
+          {
+            role: 'user',
+            content: 'hi',
+          },
+        ],
+      });
+    } catch (err) {
+      caught = err;
+    }
+    t.ok(caught instanceof ModelError, 'throws ModelError');
+    if (caught instanceof ModelError) {
+      t.equal(caught.status, 429);
+      t.equal(caught.retryAfterMs, 7000, 'propagates Retry-After on generate()');
+      t.equal(caught.body, 'rate limited');
+    }
   });
   it('embed() rejects with clear unsupported message', async (t) => {
     const model = anthropic({
@@ -652,23 +665,30 @@ describe('openai provider', () => {
     );
   });
   it('throws on non-2xx generate response', async (t) => {
-    const client = fakeClient([errorResponse(429, 'rate limited')]);
+    const client = fakeClient([errorResponse(429, 'rate limited', { 'Retry-After': '5' })]);
     const model = openai({
       apiKey: 'test',
       client,
     });
-    await t.rejects(
-      () =>
-        model.generate({
-          messages: [
-            {
-              role: 'user',
-              content: 'hi',
-            },
-          ],
-        }),
-      /429/,
-    );
+    let caught: unknown;
+    try {
+      await model.generate({
+        messages: [
+          {
+            role: 'user',
+            content: 'hi',
+          },
+        ],
+      });
+    } catch (err) {
+      caught = err;
+    }
+    t.ok(caught instanceof ModelError, 'throws ModelError');
+    if (caught instanceof ModelError) {
+      t.equal(caught.status, 429);
+      t.equal(caught.retryAfterMs, 5000, 'propagates Retry-After on generate()');
+      t.equal(caught.body, 'rate limited');
+    }
   });
   it('embed() returns Float32Array per input text', async (t) => {
     const embedData = {
@@ -716,13 +736,24 @@ describe('openai provider', () => {
     t.equal(result[0][0], .10000000149011612);
     t.equal(result[1][0], .8999999761581421);
   });
-  it('embed() throws on non-2xx response', async (t) => {
-    const client = fakeClient([errorResponse(500, 'server error')]);
+  it('embed() throws on non-2xx response and propagates Retry-After', async (t) => {
+    const client = fakeClient([errorResponse(429, 'rate limited', { 'retry-after': '3' })]);
     const model = openai({
       apiKey: 'test',
       client,
     });
-    await t.rejects(() => model.embed(['text']), /500/);
+    let caught: unknown;
+    try {
+      await model.embed(['text']);
+    } catch (err) {
+      caught = err;
+    }
+    t.ok(caught instanceof ModelError, 'throws ModelError');
+    if (caught instanceof ModelError) {
+      t.equal(caught.status, 429);
+      t.equal(caught.retryAfterMs, 3000, 'propagates Retry-After on embed()');
+      t.equal(caught.body, 'rate limited');
+    }
   });
   it('sends correct request shape for tools', async (t) => {
     const client = fakeClient([streamResponse(sseBytes(...openaiTextSse))]);

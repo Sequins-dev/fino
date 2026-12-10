@@ -1797,3 +1797,68 @@ describe('fino:ai/mcp — null arguments', () => {
     await serving;
   });
 });
+describe('fino:ai/mcp — multiline SSE framing', () => {
+  it('formats multiline SSE payloads into valid SSE data lines', async (t) => {
+    const server = mcpServer({
+      name: 'multiline-sse',
+      tools: [],
+      listChanged: { tools: true },
+    });
+    const handler = server.httpHandler();
+    const init = await handler(
+      new Request('http://127.0.0.1/mcp', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          Origin: 'http://127.0.0.1',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'test', version: '1' },
+          },
+        }),
+      }),
+    );
+    const sessionId = init.headers.get('mcp-session-id')!;
+    const stream = await handler(
+      new Request('http://127.0.0.1/mcp', {
+        method: 'GET',
+        headers: {
+          accept: 'text/event-stream',
+          Origin: 'http://127.0.0.1',
+          'mcp-session-id': sessionId,
+        },
+      }),
+    );
+    const iter = parseEventStream(stream.body!)[Symbol.asyncIterator]();
+    const origStringify = JSON.stringify;
+    JSON.stringify = ((value: unknown, replacer?: unknown, space?: unknown) =>
+      origStringify(
+        value,
+        replacer as ((this: unknown, key: string, value: unknown) => unknown) | undefined,
+        (space ?? 2) as string | number,
+      )) as typeof JSON.stringify;
+    try {
+      await server.notifyToolsChanged();
+    } finally {
+      JSON.stringify = origStringify;
+    }
+    const received = await iter.next();
+    t.equal(received.done, false, 'received multiline SSE event');
+    t.equal(received.value.type, 'message');
+    t.ok(received.value.data.includes('\n'), 'event payload preserves multiline JSON');
+    t.equal(JSON.parse(received.value.data).method, 'notifications/tools/list_changed');
+    await handler(
+      new Request('http://127.0.0.1/mcp', {
+        method: 'DELETE',
+        headers: { Origin: 'http://127.0.0.1', 'mcp-session-id': sessionId },
+      }),
+    );
+  });
+});

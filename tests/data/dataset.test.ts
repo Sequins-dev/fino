@@ -3,7 +3,10 @@ import { Database } from 'fino:database/sqlite';
 import { RecordBatch, Table, tableToIPC } from 'fino:data/arrow';
 import { readParquet, writeParquet } from 'fino:data/parquet';
 import { DiskFileSystem } from 'fino:file';
+import { join } from 'fino:file/path';
 import { bytesSource, trackReads } from 'fino:bytes/random-access';
+import { HubClient, IntegrityError } from 'fino:model/hub';
+import { env, pid } from 'fino:process';
 import {
   DataLoader,
   Dataset,
@@ -464,23 +467,130 @@ describe('dataset sources', () => {
     t.deepEqual(await collect(remote), [{ id: 1 }, { id: 2 }]);
     t.equal(requests[0]!.headers.get('authorization'), 'Bearer secret');
 
+    const cacheDir = join('/tmp', `fino-dataset-hub-${pid}-${Date.now()}`).toString();
+    const commit = 'a'.repeat(40);
+    const hubBody = new TextEncoder().encode('{"id":3}\n');
     const hub = hubDataset<{ id: number }>('org/corpus', 'train/data.jsonl', {
       format: 'jsonl',
       baseUrl: 'https://hub.example/datasets',
       revision: 'v1',
       token: 'hub-token',
+      cacheDir,
       fetch: async (request) => {
         requests.push(request);
-        return new Response('{"id":3}\n');
+        const url = new URL(request.url);
+        if (url.pathname === '/api/datasets/org/corpus/revision/v1') {
+          return Response.json({
+            sha: commit,
+            siblings: [{ rfilename: 'train/data.jsonl', size: hubBody.byteLength }],
+          });
+        }
+        if (url.pathname === `/datasets/org/corpus/resolve/${commit}/train/data.jsonl`) {
+          return new Response(hubBody, {
+            headers: { 'content-length': String(hubBody.byteLength) },
+          });
+        }
+        return new Response('not found', { status: 404 });
       },
     });
     t.deepEqual(await collect(hub), [{ id: 3 }]);
+    const resolveReq = requests.find((req) => req.url.includes('/resolve/'));
     t.equal(
-      requests[1]!.url,
-      'https://hub.example/datasets/org/corpus/resolve/v1/train/data.jsonl',
+      resolveReq?.url,
+      `https://hub.example/datasets/org/corpus/resolve/${commit}/train/data.jsonl`,
     );
-    t.equal(requests[1]!.headers.get('authorization'), 'Bearer hub-token');
+    t.equal(resolveReq?.headers.get('authorization'), 'Bearer hub-token');
     await db.close();
+  });
+
+  it('hubDataset caches via HubClient, supports offline fallback, sha256 verification, and HF_TOKEN', async (t) => {
+    const cacheDir = join('/tmp', `fino-dataset-hub-cache-${pid}-${Date.now()}`).toString();
+    const commit = 'b'.repeat(40);
+    const bytes = new TextEncoder().encode('{"id":10}\n{"id":20}\n');
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const sha256 = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const seen: Request[] = [];
+
+    const makeFetch = (advertisedSha: string) => async (request: Request) => {
+      seen.push(request);
+      const url = new URL(request.url);
+      if (url.pathname === '/api/datasets/org/cached/revision/main') {
+        return Response.json({
+          sha: commit,
+          siblings: [
+            {
+              rfilename: 'split/train.jsonl',
+              lfs: { sha256: advertisedSha, size: bytes.byteLength },
+            },
+          ],
+        });
+      }
+      if (url.pathname === `/datasets/org/cached/resolve/${commit}/split/train.jsonl`) {
+        return new Response(bytes, { headers: { 'content-length': String(bytes.byteLength) } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const prevToken = env.HF_TOKEN;
+    env.HF_TOKEN = 'env-hf-token';
+    try {
+      const ds = hubDataset<{ id: number }>('org/cached', 'split/train.jsonl', {
+        format: 'jsonl',
+        baseUrl: 'https://hub.example/datasets',
+        cacheDir,
+        fetch: makeFetch(sha256),
+      });
+      t.deepEqual(await collect(ds), [{ id: 10 }, { id: 20 }]);
+      const resolveRequests = () => seen.filter((r) => r.url.includes('/resolve/'));
+      t.equal(resolveRequests().length, 1, 'downloads once on first traversal');
+      t.equal(
+        resolveRequests()[0]!.headers.get('authorization'),
+        'Bearer env-hf-token',
+        'uses HF_TOKEN from environment when token option is omitted',
+      );
+
+      // Second traversal reuses the content-addressed blob without re-downloading.
+      t.deepEqual(await collect(ds), [{ id: 10 }, { id: 20 }]);
+      t.equal(resolveRequests().length, 1, 'cached blob is reused on subsequent traversals');
+
+      // Offline fallback serves the cached dataset with zero network calls.
+      const offline = hubDataset<{ id: number }>('org/cached', 'split/train.jsonl', {
+        format: 'jsonl',
+        baseUrl: 'https://hub.example/datasets',
+        cacheDir,
+        offline: true,
+        fetch: async () => {
+          throw new Error('offline mode must not touch the network');
+        },
+      });
+      t.deepEqual(await collect(offline), [{ id: 10 }, { id: 20 }]);
+
+      // Explicit HubClient composition works directly.
+      const explicitHub = new HubClient({
+        endpoint: 'https://hub.example',
+        cacheDir,
+        lockfile: null,
+        offline: true,
+      });
+      const viaClient = hubDataset<{ id: number }>('org/cached', 'split/train.jsonl', {
+        format: 'jsonl',
+        hub: explicitHub,
+      });
+      t.deepEqual(await collect(viaClient), [{ id: 10 }, { id: 20 }]);
+
+      // Corrupted LFS sha256 fails integrity verification before yielding rows.
+      const badCacheDir = join('/tmp', `fino-dataset-hub-bad-${pid}-${Date.now()}`).toString();
+      const bad = hubDataset<{ id: number }>('org/cached', 'split/train.jsonl', {
+        format: 'jsonl',
+        baseUrl: 'https://hub.example/datasets',
+        cacheDir: badCacheDir,
+        fetch: makeFetch('0'.repeat(64)),
+      });
+      await t.rejects(() => collect(bad), IntegrityError);
+    } finally {
+      if (prevToken === undefined) delete env.HF_TOKEN;
+      else env.HF_TOKEN = prevToken;
+    }
   });
 
   it('cancels an HTTP response body when iteration stops early', async (t) => {

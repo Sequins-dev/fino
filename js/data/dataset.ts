@@ -44,7 +44,18 @@ import { readLines } from 'internal:stream/text';
 import { parseStream, type CsvParseOptions } from 'fino:format/csv';
 import { ArrowFile, RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
 import { ParquetFile, readParquet } from 'fino:data/parquet';
-import { isRandomAccessSource, type RandomAccessSource } from 'fino:bytes/random-access';
+import { DiskFileSystem } from 'fino:file';
+import {
+  isRandomAccessSource,
+  openFileSource,
+  type RandomAccessSource,
+} from 'fino:bytes/random-access';
+import {
+  HUGGING_FACE_ENDPOINT,
+  HubClient,
+  type HubClientOptions,
+  type TransferProgress,
+} from 'fino:model/hub';
 import type { Database, SqlValue } from 'fino:database/sqlite';
 import { Realm, type RealmOptions } from 'fino:realm';
 
@@ -1470,27 +1481,114 @@ export function httpDataset<T = unknown>(
   });
 }
 
+const DATASET_FILE_CHUNK_BYTES = 256 * 1024;
+
+async function* fileChunks(
+  fs: DiskFileSystem,
+  path: string,
+  signal?: AbortSignal,
+): AsyncIterableIterator<Uint8Array> {
+  const handle = await fs.open(path, 'r');
+  try {
+    const total = Number(await handle.size());
+    let offset = 0;
+    while (offset < total) {
+      signal?.throwIfAborted();
+      const chunk = await handle.pread(offset, Math.min(DATASET_FILE_CHUNK_BYTES, total - offset));
+      if (chunk.byteLength === 0) break;
+      yield chunk;
+      offset += chunk.byteLength;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+function hubEndpoint(baseUrl?: string | URL, endpoint?: string | URL): string {
+  if (endpoint !== undefined) return String(endpoint).replace(/\/+$/, '');
+  if (baseUrl === undefined) return HUGGING_FACE_ENDPOINT;
+  const normalized = String(baseUrl).replace(/\/+$/, '');
+  return normalized.endsWith('/datasets') ? normalized.slice(0, -'/datasets'.length) : normalized;
+}
+
+function hubFetchAdapter(
+  options: Pick<HubDatasetOptions, 'fetch' | 'headers' | 'request'>,
+): HubClientOptions['fetch'] {
+  if (!options.fetch && !options.headers && !options.request) return undefined;
+  const doFetch = options.fetch;
+  return (input, init) => {
+    const headers = new Headers(options.request?.headers);
+    if (options.headers) {
+      for (const [name, value] of new Headers(options.headers)) headers.set(name, value);
+    }
+    if (init?.headers) {
+      for (const [name, value] of new Headers(init.headers)) {
+        if (name.toLowerCase() === 'authorization' && headers.has('authorization')) continue;
+        headers.set(name, value);
+      }
+    }
+    const request = new Request(input, {
+      ...options.request,
+      ...init,
+      headers,
+    });
+    return doFetch ? doFetch(request) : fetch(request);
+  };
+}
+
 /**
- * Options for a revision-addressed hub repository.
+ * Options for a revision-addressed hub dataset repository.
  */
 export interface HubDatasetOptions<
   F extends HttpDatasetFormat = HttpDatasetFormat,
 > extends HttpDatasetOptions<F> {
-  /** Hub root. Defaults to the Hugging Face-compatible dataset endpoint. */
+  /**
+   * Hub root. Accepts either a hub origin (`https://huggingface.co`) or a
+   * dataset-prefixed root (`https://huggingface.co/datasets`). Defaults to
+   * `https://huggingface.co`.
+   */
   baseUrl?: string | URL;
-  /** Repository revision. Defaults to `"main"`. */
+  /** Explicit hub origin passed to `HubClient`. Takes precedence over `baseUrl`. */
+  endpoint?: string | URL;
+  /** Repository revision (branch, tag, or commit). Defaults to `"main"`. */
   revision?: string;
-  /** Optional bearer token added unless `authorization` is already set. */
-  token?: string;
+  /**
+   * Optional bearer token added unless `authorization` is already set.
+   *
+   * When omitted, `HubClient` reads `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN`
+   * from the environment; pass `null` to disable environment token lookup.
+   */
+  token?: string | null;
+  /**
+   * Preconfigured `HubClient` used to resolve, cache, and verify the dataset
+   * file. Overrides `baseUrl`, `endpoint`, `token`, `cacheDir`, `lockfile`,
+   * `offline`, and `fetch`.
+   */
+  hub?: HubClient;
+  /** Cache root for downloaded dataset files. Defaults to the shared `fino:model/hub` cache. */
+  cacheDir?: string;
+  /** Lockfile path for pinning commits and digests, or `null` to run unpinned (the default). */
+  lockfile?: string | null;
+  /** Never touch the network; serve only files already present in the cache. */
+  offline?: boolean;
+  /** Re-resolve the revision even when pinned in the lockfile. */
+  update?: boolean;
+  /** Transfer progress callback forwarded to `HubClient.download()`. */
+  onProgress?: (progress: TransferProgress & { path: string }) => void;
 }
 
 /**
- * Read a file from a revision-addressed HTTP dataset repository.
+ * Read a file from a revision-addressed dataset repository through `HubClient`.
  *
- * The URL shape is
- * `{baseUrl}/{repository}/resolve/{revision}/{path}`. Custom `baseUrl` and
- * injectable `fetch` make the adapter usable with self-hosted or
- * Hugging-Face-compatible hubs without adding a second transport path.
+ * Resolves `repository` and `revision` (default `"main"`) as a `type: 'dataset'`
+ * repository via `fino:model/hub`, gaining content-addressed caching, sha256
+ * verification, resumable transfers, offline fallback, and `HF_TOKEN` /
+ * `HUGGING_FACE_HUB_TOKEN` authentication. No network or disk I/O runs until
+ * iteration starts.
+ *
+ * Pass `hub` to reuse an existing `HubClient`, or configure `baseUrl` /
+ * `endpoint`, `cacheDir`, `lockfile`, `offline`, `token`, and an injectable
+ * `fetch` directly.
  */
 export function hubDataset<T = unknown>(
   repository: string,
@@ -1518,19 +1616,66 @@ export function hubDataset<T = unknown>(
   options: HubDatasetOptions,
 ): IterableDataset<T> {
   const {
-    baseUrl = 'https://huggingface.co/datasets',
-    revision: requestedRevision = 'main',
+    baseUrl,
+    endpoint,
+    revision = 'main',
     token,
+    hub: providedHub,
+    cacheDir,
+    lockfile = null,
+    offline,
+    update,
+    onProgress,
     ...httpOptions
   } = options;
-  const base = String(baseUrl).replace(/\/$/, '');
-  const repo = repository.split('/').map(encodeURIComponent).join('/');
-  const file = path.split('/').map(encodeURIComponent).join('/');
-  const revision = encodeURIComponent(requestedRevision);
-  const headers = new Headers(httpOptions.headers);
-  if (token && !headers.has('authorization')) headers.set('authorization', `Bearer ${token}`);
-  return httpDataset<T>(`${base}/${repo}/resolve/${revision}/${file}`, {
-    ...httpOptions,
-    headers,
+  let client = providedHub;
+  const fs = new DiskFileSystem();
+  const getClient = (): HubClient => {
+    if (client !== undefined) return client;
+    const hubOptions: HubClientOptions = {
+      endpoint: hubEndpoint(baseUrl, endpoint),
+      lockfile,
+    };
+    if (token !== undefined) hubOptions.token = token;
+    if (cacheDir !== undefined) hubOptions.cacheDir = cacheDir;
+    if (offline !== undefined) hubOptions.offline = offline;
+    const adaptedFetch = hubFetchAdapter(httpOptions);
+    if (adaptedFetch !== undefined) hubOptions.fetch = adaptedFetch;
+    client = new HubClient(hubOptions);
+    return client;
+  };
+  return new IterableDataset<T>(async function* (context) {
+    context.signal?.throwIfAborted();
+    const file = await getClient().download({ type: 'dataset', repo: repository, revision }, path, {
+      ...(update !== undefined ? { update } : {}),
+      ...(onProgress !== undefined ? { onProgress } : {}),
+      ...(context.signal ? { signal: context.signal } : {}),
+    });
+    if (httpOptions.format === 'json') {
+      const value = JSON.parse(new TextDecoder().decode(await fs.readFile(file.path)));
+      if (Array.isArray(value)) yield* value as T[];
+      else yield value as T;
+      return;
+    }
+    if (httpOptions.format === 'jsonl') {
+      yield* jsonlDataset<T>(fileChunks(fs, file.path, context.signal), httpOptions.jsonl).iterate(
+        context,
+      );
+      return;
+    }
+    if (httpOptions.format === 'csv') {
+      yield* csvDataset(fileChunks(fs, file.path, context.signal), httpOptions.csv).iterate(
+        context,
+      ) as AsyncIterable<T>;
+      return;
+    }
+    if (httpOptions.format === 'arrow') {
+      yield* arrowDataset(fileChunks(fs, file.path, context.signal)).iterate(
+        context,
+      ) as AsyncIterable<T>;
+      return;
+    }
+    await using source = await openFileSource(fs, file.path);
+    yield* parquetDataset(source).iterate(context) as AsyncIterable<T>;
   });
 }

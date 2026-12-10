@@ -81,6 +81,7 @@ export function engineTopP(topP: number = DEFAULT_TOP_P): number {
 /** Bindings that run GGUF models on the tensor engine. */
 export function finoEngineBindings(): LocalLlamaBindings {
   return {
+    handlesStopSequences: true,
     async open(path: string, options: LocalOpenOptions): Promise<Handle> {
       if (options.gpuLayers !== 0) {
         throw new RangeError('the fino engine runs on the CPU for now; gpuLayers must be 0');
