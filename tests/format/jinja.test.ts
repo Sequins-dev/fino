@@ -1,6 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
-import { compileJinja, JinjaError, renderJinja } from 'fino:format/jinja';
+import { compileJinja, JinjaError, renderJinja, type JinjaTemplate } from 'fino:format/jinja';
+import { env, pid } from 'fino:process';
 
 const r = (source: string, context: Record<string, unknown> = {}, options = {}) =>
   renderJinja(source, context, options);
@@ -373,14 +374,120 @@ describe('fino:format/jinja — errors and limits', () => {
   });
 });
 
-// Real templates from model repositories; see fixtures/chat-templates/README.md.
+// Real Apache-2.0 / MIT templates fetched on demand from pinned Hugging Face
+// revisions and cached on disk under FINO_TEST_CACHE_DIR (default
+// /tmp/fino-test-hf-cache).
 const fs = new DiskFileSystem();
-const fixture = async (name: string) =>
-  compileJinja(
-    await fs
-      .readFile(new URL(`./fixtures/chat-templates/${name}.jinja`, import.meta.url).pathname)
-      .then((b) => new TextDecoder().decode(b)),
-  );
+const decoder = new TextDecoder();
+const HF_CACHE_DIR = `${env.FINO_TEST_CACHE_DIR ?? '/tmp/fino-test-hf-cache'}/chat-templates`;
+const FETCH_TIMEOUT_MS = 30_000;
+let tmpSeq = 0;
+
+interface HfTemplateSource {
+  readonly repo: string;
+  readonly revision: string;
+}
+
+const HF_TEMPLATES = {
+  'qwen2.5': {
+    repo: 'Qwen/Qwen2.5-0.5B-Instruct',
+    revision: '7ae557604adf67be50417f59c2c2f167def9a775',
+  },
+  qwen3: {
+    repo: 'Qwen/Qwen3-0.6B',
+    revision: 'c1899de289a04d12100db370d81485cdf75e47ca',
+  },
+  smollm2: {
+    repo: 'HuggingFaceTB/SmolLM2-135M-Instruct',
+    revision: '12fd25f77366fa6b3b4b768ec3050bf629380bac',
+  },
+  tinyllama: {
+    repo: 'TinyLlama/TinyLlama-1.1B-Chat-v1.0',
+    revision: 'fe8a4ea1ffedaf415f4da2f062534de366a451e6',
+  },
+  phi3: {
+    repo: 'microsoft/Phi-3-mini-4k-instruct',
+    revision: 'f39ac1d28e925b323eae81227eaba4464caced4e',
+  },
+  'mistral-v0.3': {
+    repo: 'unsloth/mistral-7b-instruct-v0.3',
+    revision: '60b99dcbc7f853b7cd18472a607e8d045b96f03e',
+  },
+} as const satisfies Record<string, HfTemplateSource>;
+
+type HfTemplateName = keyof typeof HF_TEMPLATES;
+
+async function ensureDir(dir: string): Promise<void> {
+  const parts = dir.split('/').filter(Boolean);
+  let cur = dir.startsWith('/') ? '' : '.';
+  for (const part of parts) {
+    cur = `${cur}/${part}`;
+    try {
+      await fs.mkdir(cur, 0o755);
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'EEXIST') throw error;
+    }
+  }
+}
+
+async function writeAtomic(path: string, bytes: Uint8Array): Promise<void> {
+  await ensureDir(HF_CACHE_DIR);
+  const tmp = `${path}.tmp.${pid}-${tmpSeq++}`;
+  await fs.writeFile(tmp, bytes);
+  try {
+    await fs.rename(tmp, path);
+  } catch (error) {
+    try {
+      await fs.unlink(tmp);
+    } catch {
+      // Ignore cleanup error if another process already replaced the file.
+    }
+    throw error;
+  }
+}
+
+async function fetchTemplateSource(name: HfTemplateName): Promise<string> {
+  const { repo, revision } = HF_TEMPLATES[name];
+  const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '__');
+  const cachePath = `${HF_CACHE_DIR}/${safe(repo)}--${safe(revision)}--tokenizer_config.json`;
+  let raw: string | undefined;
+  try {
+    raw = decoder.decode(await fs.readFile(cachePath));
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error;
+  }
+  if (raw === undefined) {
+    const url = `https://huggingface.co/${repo}/resolve/${revision}/tokenizer_config.json`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`timed out after ${FETCH_TIMEOUT_MS}ms fetching ${url}`));
+    }, FETCH_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status} fetching ${url}`);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      await writeAtomic(cachePath, bytes);
+      raw = decoder.decode(bytes);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const config = JSON.parse(raw) as { chat_template?: unknown };
+  if (typeof config.chat_template !== 'string') {
+    throw new Error(`${repo}@${revision} tokenizer_config.json has no string chat_template`);
+  }
+  return config.chat_template;
+}
+
+const compiledCache = new Map<HfTemplateName, Promise<JinjaTemplate>>();
+const fixture = (name: HfTemplateName): Promise<JinjaTemplate> => {
+  let pending = compiledCache.get(name);
+  if (!pending) {
+    pending = fetchTemplateSource(name).then((source) => compileJinja(source));
+    compiledCache.set(name, pending);
+  }
+  return pending;
+};
 
 const CHAT = [
   { role: 'system', content: 'You are terse.' },
@@ -391,11 +498,11 @@ const CHAT = [
 const SPECIAL = { bos_token: '<s>', eos_token: '</s>', add_generation_prompt: true };
 
 describe('fino:format/jinja — real chat templates', () => {
-  it('renders ChatML templates (Qwen2.5, Qwen3, SmolLM2)', async (t) => {
+  it('renders ChatML templates (Qwen2.5, Qwen3, SmolLM2)', { timeout: 60_000 }, async (t) => {
     const chatml =
       '<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n' +
       '<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n';
-    for (const name of ['qwen2.5', 'qwen3', 'smollm2']) {
+    for (const name of ['qwen2.5', 'qwen3', 'smollm2'] as const) {
       t.equal((await fixture(name)).render({ ...SPECIAL, messages: CHAT }), chatml, name);
     }
     // Defaults when there is no system message.
@@ -423,7 +530,7 @@ describe('fino:format/jinja — real chat templates', () => {
     );
   });
 
-  it('renders Qwen tool declarations and calls', async (t) => {
+  it('renders Qwen tool declarations and calls', { timeout: 60_000 }, async (t) => {
     const tools = [
       {
         type: 'function',
@@ -475,7 +582,7 @@ describe('fino:format/jinja — real chat templates', () => {
     );
   });
 
-  it('renders the Zephyr-style TinyLlama and Phi-3 templates', async (t) => {
+  it('renders the Zephyr-style TinyLlama and Phi-3 templates', { timeout: 60_000 }, async (t) => {
     t.equal(
       (await fixture('tinyllama')).render({ ...SPECIAL, messages: CHAT }),
       '<|system|>\nYou are terse.</s>\n<|user|>\nHi</s>\n<|assistant|>\nHello!</s>\n<|user|>\nBye</s>\n<|assistant|>\n',
@@ -494,7 +601,7 @@ describe('fino:format/jinja — real chat templates', () => {
     );
   });
 
-  it('renders Mistral v0.3, including its role check', async (t) => {
+  it('renders Mistral v0.3, including its role check', { timeout: 60_000 }, async (t) => {
     const mistral = await fixture('mistral-v0.3');
     t.equal(
       mistral.render({ ...SPECIAL, messages: CHAT }),
@@ -864,44 +971,444 @@ describe('fino:format/jinja — allocation and step metering', () => {
   });
 });
 
-// Byte-exact renderings by Hugging Face transformers; see
-// fixtures/chat-templates/README.md.
-interface HfCase {
-  name: string;
-  context: Record<string, unknown>;
-  expected?: string;
-  error?: string;
+// Byte-exact renderings recorded against Hugging Face transformers for pinned
+// Apache-2.0 (Qwen2.5, Mistral v0.3, SmolLM2) and MIT (Phi-3) templates.
+const HF_CONVERSATIONS = {
+  user: [{ role: 'user', content: 'Hello! How are you?' }],
+  system_user: [
+    { role: 'system', content: 'You are a terse assistant.' },
+    { role: 'user', content: 'Name three colors.' },
+  ],
+  multi_turn: [
+    { role: 'user', content: 'What is 2+2?' },
+    { role: 'assistant', content: 'It is 4.' },
+    { role: 'user', content: '  And 3+3?\n' },
+  ],
+  unicode: [{ role: 'user', content: 'Café — 日本語 🙂 tabs\tand\n\nnewlines' }],
+} as const;
+
+type ConversationName = keyof typeof HF_CONVERSATIONS;
+
+interface HfRenderedFamily {
+  readonly template: HfTemplateName;
+  readonly tokens: Record<string, string>;
+  readonly cases: readonly {
+    readonly name: string;
+    readonly conversation: ConversationName;
+    readonly addGenerationPrompt: boolean;
+    readonly expected: string;
+  }[];
 }
-const hfRendered = JSON.parse(
-  new TextDecoder().decode(
-    await fs.readFile(
-      new URL('./fixtures/chat-templates/hf-rendered.json', import.meta.url).pathname,
-    ),
-  ),
-) as { families: Record<string, { repo: string; template: string; cases: HfCase[] }> };
+
+const HF_RENDERED: readonly HfRenderedFamily[] = [
+  {
+    template: 'qwen2.5',
+    tokens: { eos_token: '<|im_end|>', pad_token: '<|endoftext|>' },
+    cases: [
+      {
+        name: 'user',
+        conversation: 'user',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello! How are you?<|im_end|>\n',
+      },
+      {
+        name: 'user_gen',
+        conversation: 'user',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello! How are you?<|im_end|>\n<|im_start|>assistant\n',
+      },
+      {
+        name: 'system_user',
+        conversation: 'system_user',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are a terse assistant.<|im_end|>\n<|im_start|>user\nName three colors.<|im_end|>\n',
+      },
+      {
+        name: 'system_user_gen',
+        conversation: 'system_user',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are a terse assistant.<|im_end|>\n<|im_start|>user\nName three colors.<|im_end|>\n<|im_start|>assistant\n',
+      },
+      {
+        name: 'multi_turn',
+        conversation: 'multi_turn',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nIt is 4.<|im_end|>\n<|im_start|>user\n  And 3+3?\n<|im_end|>\n',
+      },
+      {
+        name: 'multi_turn_gen',
+        conversation: 'multi_turn',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nIt is 4.<|im_end|>\n<|im_start|>user\n  And 3+3?\n<|im_end|>\n<|im_start|>assistant\n',
+      },
+      {
+        name: 'unicode',
+        conversation: 'unicode',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nCafé — 日本語 🙂 tabs\tand\n\nnewlines<|im_end|>\n',
+      },
+      {
+        name: 'unicode_gen',
+        conversation: 'unicode',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nCafé — 日本語 🙂 tabs\tand\n\nnewlines<|im_end|>\n<|im_start|>assistant\n',
+      },
+    ],
+  },
+  {
+    template: 'mistral-v0.3',
+    tokens: {
+      bos_token: '<s>',
+      eos_token: '</s>',
+      unk_token: '<unk>',
+      pad_token: '[control_768]',
+    },
+    cases: [
+      {
+        name: 'user',
+        conversation: 'user',
+        addGenerationPrompt: false,
+        expected: '<s>[INST] Hello! How are you?[/INST]',
+      },
+      {
+        name: 'user_gen',
+        conversation: 'user',
+        addGenerationPrompt: true,
+        expected: '<s>[INST] Hello! How are you?[/INST]',
+      },
+      {
+        name: 'system_user',
+        conversation: 'system_user',
+        addGenerationPrompt: false,
+        expected: '<s>[INST] You are a terse assistant.\n\nName three colors.[/INST]',
+      },
+      {
+        name: 'system_user_gen',
+        conversation: 'system_user',
+        addGenerationPrompt: true,
+        expected: '<s>[INST] You are a terse assistant.\n\nName three colors.[/INST]',
+      },
+      {
+        name: 'multi_turn',
+        conversation: 'multi_turn',
+        addGenerationPrompt: false,
+        expected: '<s>[INST] What is 2+2?[/INST] It is 4.</s>[INST]   And 3+3?\n[/INST]',
+      },
+      {
+        name: 'multi_turn_gen',
+        conversation: 'multi_turn',
+        addGenerationPrompt: true,
+        expected: '<s>[INST] What is 2+2?[/INST] It is 4.</s>[INST]   And 3+3?\n[/INST]',
+      },
+      {
+        name: 'unicode',
+        conversation: 'unicode',
+        addGenerationPrompt: false,
+        expected: '<s>[INST] Café — 日本語 🙂 tabs\tand\n\nnewlines[/INST]',
+      },
+      {
+        name: 'unicode_gen',
+        conversation: 'unicode',
+        addGenerationPrompt: true,
+        expected: '<s>[INST] Café — 日本語 🙂 tabs\tand\n\nnewlines[/INST]',
+      },
+    ],
+  },
+  {
+    template: 'phi3',
+    tokens: {
+      bos_token: '<s>',
+      eos_token: '<|endoftext|>',
+      unk_token: '<unk>',
+      pad_token: '<|endoftext|>',
+    },
+    cases: [
+      {
+        name: 'user',
+        conversation: 'user',
+        addGenerationPrompt: false,
+        expected: '<|user|>\nHello! How are you?<|end|>\n<|endoftext|>',
+      },
+      {
+        name: 'user_gen',
+        conversation: 'user',
+        addGenerationPrompt: true,
+        expected: '<|user|>\nHello! How are you?<|end|>\n<|assistant|>\n',
+      },
+      {
+        name: 'system_user',
+        conversation: 'system_user',
+        addGenerationPrompt: false,
+        expected:
+          '<|system|>\nYou are a terse assistant.<|end|>\n<|user|>\nName three colors.<|end|>\n<|endoftext|>',
+      },
+      {
+        name: 'system_user_gen',
+        conversation: 'system_user',
+        addGenerationPrompt: true,
+        expected:
+          '<|system|>\nYou are a terse assistant.<|end|>\n<|user|>\nName three colors.<|end|>\n<|assistant|>\n',
+      },
+      {
+        name: 'multi_turn',
+        conversation: 'multi_turn',
+        addGenerationPrompt: false,
+        expected:
+          '<|user|>\nWhat is 2+2?<|end|>\n<|assistant|>\nIt is 4.<|end|>\n<|user|>\n  And 3+3?\n<|end|>\n<|endoftext|>',
+      },
+      {
+        name: 'multi_turn_gen',
+        conversation: 'multi_turn',
+        addGenerationPrompt: true,
+        expected:
+          '<|user|>\nWhat is 2+2?<|end|>\n<|assistant|>\nIt is 4.<|end|>\n<|user|>\n  And 3+3?\n<|end|>\n<|assistant|>\n',
+      },
+      {
+        name: 'unicode',
+        conversation: 'unicode',
+        addGenerationPrompt: false,
+        expected: '<|user|>\nCafé — 日本語 🙂 tabs\tand\n\nnewlines<|end|>\n<|endoftext|>',
+      },
+      {
+        name: 'unicode_gen',
+        conversation: 'unicode',
+        addGenerationPrompt: true,
+        expected: '<|user|>\nCafé — 日本語 🙂 tabs\tand\n\nnewlines<|end|>\n<|assistant|>\n',
+      },
+    ],
+  },
+  {
+    template: 'smollm2',
+    tokens: {
+      bos_token: '<|im_start|>',
+      eos_token: '<|im_end|>',
+      unk_token: '<|endoftext|>',
+      pad_token: '<|im_end|>',
+    },
+    cases: [
+      {
+        name: 'user',
+        conversation: 'user',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHello! How are you?<|im_end|>\n',
+      },
+      {
+        name: 'user_gen',
+        conversation: 'user',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHello! How are you?<|im_end|>\n<|im_start|>assistant\n',
+      },
+      {
+        name: 'system_user',
+        conversation: 'system_user',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are a terse assistant.<|im_end|>\n<|im_start|>user\nName three colors.<|im_end|>\n',
+      },
+      {
+        name: 'system_user_gen',
+        conversation: 'system_user',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are a terse assistant.<|im_end|>\n<|im_start|>user\nName three colors.<|im_end|>\n<|im_start|>assistant\n',
+      },
+      {
+        name: 'multi_turn',
+        conversation: 'multi_turn',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nIt is 4.<|im_end|>\n<|im_start|>user\n  And 3+3?\n<|im_end|>\n',
+      },
+      {
+        name: 'multi_turn_gen',
+        conversation: 'multi_turn',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nIt is 4.<|im_end|>\n<|im_start|>user\n  And 3+3?\n<|im_end|>\n<|im_start|>assistant\n',
+      },
+      {
+        name: 'unicode',
+        conversation: 'unicode',
+        addGenerationPrompt: false,
+        expected:
+          '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nCafé — 日本語 🙂 tabs\tand\n\nnewlines<|im_end|>\n',
+      },
+      {
+        name: 'unicode_gen',
+        conversation: 'unicode',
+        addGenerationPrompt: true,
+        expected:
+          '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nCafé — 日本語 🙂 tabs\tand\n\nnewlines<|im_end|>\n<|im_start|>assistant\n',
+      },
+    ],
+  },
+];
 
 describe('fino:format/jinja — Hugging Face renderings', () => {
-  for (const [family, { repo, template, cases }] of Object.entries(hfRendered.families)) {
-    it(`matches apply_chat_template byte for byte: ${family} (${repo})`, (t) => {
-      const compiled = compileJinja(template);
-      const globals = {
-        // The fixtures pass date_string, so no template should read the clock.
-        strftime_now: () => {
-          throw new Error('strftime_now called');
-        },
-      };
-      t.ok(cases.length > 0);
-      for (const c of cases) {
-        if (c.error !== undefined) {
-          t.throws(
-            () => compiled.render(c.context, globals),
-            (error: unknown) => error instanceof JinjaError && error.message === c.error,
-            `${family}/${c.name} raises`,
-          );
-        } else {
-          t.equal(compiled.render(c.context, globals), c.expected, `${family}/${c.name}`);
+  for (const { template, tokens, cases } of HF_RENDERED) {
+    const { repo } = HF_TEMPLATES[template];
+    it(
+      `matches apply_chat_template byte for byte: ${template} (${repo})`,
+      { timeout: 60_000 },
+      async (t) => {
+        const compiled = await fixture(template);
+        const globals = {
+          // The cases pass date_string, so no template should read the clock.
+          strftime_now: () => {
+            throw new Error('strftime_now called');
+          },
+        };
+        t.ok(cases.length > 0);
+        for (const c of cases) {
+          const context = {
+            messages: HF_CONVERSATIONS[c.conversation],
+            add_generation_prompt: c.addGenerationPrompt,
+            date_string: '26 Jul 2024',
+            ...tokens,
+          };
+          t.equal(compiled.render(context, globals), c.expected, `${template}/${c.name}`);
         }
-      }
-    });
+      },
+    );
   }
+
+  it('covers synthetic date/tool-filter and multimodal/strict-role template patterns', (t) => {
+    // Synthetic template exercising strftime_now fallback, reject('equalto') | join,
+    // tojson(indent=4), is mapping/iterable/defined/none, messages[1:] slicing, and .items().
+    const datedTools = compileJinja(
+      `{{- bos_token -}}
+{%- set today = date_string if date_string is defined else strftime_now("%d %b %Y") -%}
+{%- if messages[0]['role'] == 'system' -%}
+  {%- set sys = messages[0]['content'] | trim -%}
+  {%- set rest = messages[1:] -%}
+{%- else -%}
+  {%- set sys = '' -%}
+  {%- set rest = messages -%}
+{%- endif -%}
+[SYS]Date: {{ today }}
+{%- if builtin_tools is defined and builtin_tools is not none -%}
+{%- set active = builtin_tools | reject('equalto', 'disabled') | join(', ') -%}
+{%- if active | length > 0 -%}
+{{ '\n' }}Tools: {{ active }}
+{%- endif -%}
+{%- endif -%}
+{%- if sys | length > 0 -%}
+{{ '\n' }}{{ sys }}
+{%- endif -%}[/SYS]
+{%- for msg in rest -%}
+[{{ msg['role'] | upper }}]
+{%- if msg['tool_calls'] is defined and msg['tool_calls'] is iterable -%}
+{%- for call in msg['tool_calls'] -%}
+{%- if call is mapping -%}{{ call['name'] }}({% for k, v in call['arguments'].items() %}{{ k }}={{ v | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}){%- endif -%}
+{%- endfor -%}
+{%- elif msg['content'] is mapping -%}{{ msg['content'] | tojson(indent=4) }}
+{%- else -%}{{ msg['content'] | trim }}
+{%- endif -%}[/{{ msg['role'] | upper }}]
+{%- endfor -%}
+{%- if add_generation_prompt %}[ASSISTANT]{% endif -%}`,
+    );
+    t.equal(
+      datedTools.render(
+        {
+          bos_token: '<bos>',
+          date_string: '26 Jul 2024',
+          builtin_tools: ['search', 'disabled', 'calc'],
+          messages: [
+            { role: 'system', content: '  Be brief.  ' },
+            { role: 'user', content: '  Hi  ' },
+            {
+              role: 'assistant',
+              tool_calls: [{ name: 'calc', arguments: { a: 1, b: 'two' } }],
+            },
+            { role: 'tool', content: { ok: true } },
+          ],
+          add_generation_prompt: true,
+        },
+        {
+          strftime_now: () => {
+            throw new Error('strftime_now should not be called when date_string is defined');
+          },
+        },
+      ),
+      '<bos>[SYS]Date: 26 Jul 2024\nTools: search, calc\nBe brief.[/SYS][USER]Hi[/USER][ASSISTANT]calc(a=1, b="two")[/ASSISTANT][TOOL]{\n    "ok": true\n}[/TOOL][ASSISTANT]',
+    );
+    t.equal(
+      datedTools.render(
+        {
+          bos_token: '<bos>',
+          messages: [{ role: 'user', content: 'now' }],
+          add_generation_prompt: false,
+        },
+        { strftime_now: ([fmt]: unknown[]) => `NOW(${String(fmt)})` },
+      ),
+      '<bos>[SYS]Date: NOW(%d %b %Y)[/SYS][USER]now[/USER]',
+    );
+
+    // Synthetic template exercising strict system-role refusal, alternation via
+    // loop.index0 % 2, and multimodal content dispatch (is string vs is iterable).
+    const multimodal = compileJinja(
+      `{%- if messages[0]['role'] == 'system' -%}
+  {{- raise_exception('System role not supported') -}}
+{%- endif -%}
+{{- bos_token -}}
+{%- for message in messages -%}
+  {%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) -%}
+    {{- raise_exception('Roles must alternate user/assistant') -}}
+  {%- endif -%}
+  <turn:{{ 'model' if message['role'] == 'assistant' else message['role'] }}>
+  {%- if message['content'] is string -%}
+    {{ message['content'] | trim }}
+  {%- elif message['content'] is iterable -%}
+    {%- for item in message['content'] -%}
+      {%- if item['type'] == 'image' -%}<img/>
+      {%- elif item['type'] == 'text' -%}{{ item['text'] | trim }}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+  </turn>
+{%- endfor -%}
+{%- if add_generation_prompt %}<turn:model>{% endif -%}`,
+    );
+    t.throws(
+      () =>
+        multimodal.render({
+          bos_token: '<bos>',
+          messages: [{ role: 'system', content: 'nope' }],
+        }),
+      (e: unknown) => e instanceof JinjaError && e.message === 'System role not supported',
+    );
+    t.throws(
+      () =>
+        multimodal.render({
+          bos_token: '<bos>',
+          messages: [{ role: 'assistant', content: 'wrong' }],
+        }),
+      (e: unknown) =>
+        e instanceof JinjaError && e.message === 'Roles must alternate user/assistant',
+    );
+    t.equal(
+      multimodal.render({
+        bos_token: '<bos>',
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'image' }, { type: 'text', text: '  Describe this.  ' }],
+          },
+          { role: 'assistant', content: '  A cat.  ' },
+        ],
+        add_generation_prompt: true,
+      }),
+      '<bos><turn:user><img/>Describe this.</turn><turn:model>A cat.</turn><turn:model>',
+    );
+  });
 });
