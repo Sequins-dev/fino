@@ -1054,6 +1054,9 @@
       "internal:llm/decoder": [
         "./js/internal/llm/decoder.ts"
       ],
+      "internal:llm/engine": [
+        "./js/internal/llm/engine.ts"
+      ],
       "internal:llm/errors": [
         "./js/internal/llm/errors.ts"
       ],
