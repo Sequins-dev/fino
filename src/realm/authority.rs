@@ -717,6 +717,7 @@ fn authorize(
     let mut child_rules = Vec::new();
     let mut privileged = 0;
     let mut family_sources = false;
+    let mut allow_bootstrap_source = false;
     let mut authority = EntryAuthority::Creator;
     if !token_arg.is_null_or_undefined() {
         let id = string_arg(scope, token_arg, "entry token")?;
@@ -725,6 +726,7 @@ fn authorize(
             .entry_tokens
             .remove(&id)
             .ok_or("unknown or spent entry token")?;
+        allow_bootstrap_source = matches!(recipe, EntryRecipe::TestRules { .. });
         let (recipe_entry, prefix, recipe_authority, families) = recipe_parts(recipe);
         if recipe_entry != entry {
             return Err("entry token was minted for a different entry".into());
@@ -751,6 +753,7 @@ fn authorize(
             importer: (authority == EntryAuthority::Creator)
                 .then_some(importer)
                 .flatten(),
+            allow_bootstrap_source,
         },
         reusable,
     })

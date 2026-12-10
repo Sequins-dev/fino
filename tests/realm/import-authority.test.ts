@@ -1199,44 +1199,36 @@ describe('Block rules never shadow parent or recipe replacements for builtins', 
       t.ok(!report.includes('HOST_SECRET'), `must not read host SQL file: ${report}`);
       t.ok(report.includes('FAKE_FS_DATA'), `builtin still used FakeFs Facade: ${report}`);
 
-      // Same across a parent -> child boundary where parent replaced fino:file with Source.
+      // Same across a parent -> child boundary where parent replaced a
+      // non-bootstrap builtin (`fino:retry`, imported by `fino:store`) with Source.
       using parent = Realm.fromSource<() => Promise<string>>(
         `
         import { Realm } from 'fino:realm';
         export default async () => {
           using grandchild = Realm.fromSource(\`
-            import { loadMigrations } from 'fino:database/migrate';
-            export default async (path) => {
-              try {
-                const migrations = await loadMigrations([path]);
-                return 'ESCAPED:' + JSON.stringify(migrations);
-              } catch (error) {
-                return String(error);
-              }
-            };
+            import 'fino:store';
+            export default () => String(globalThis.__PARENT_RETRY_HIT__ ?? 'HOST_RETRY');
           \`, {
             overrides: [
-              { pattern: 'fino:file', directive: 'block' },
-              { pattern: 'internal:io/file', directive: 'block' },
+              { pattern: 'fino:retry', directive: 'block' },
             ],
           });
-          return await grandchild.call(${JSON.stringify(sqlPath)});
+          return await grandchild.call();
         };
       `,
         {
           overrides: ImportMap.inherit([
             {
-              pattern: 'fino:file',
+              pattern: 'fino:retry',
               directive: source(
-                'export class DiskFileSystem { async readFile() { throw new Error("PARENT_FAKE_FS"); } }',
+                'globalThis.__PARENT_RETRY_HIT__ = "PARENT_FAKE_RETRY"; export async function retry(fn) { return await fn(); } export function parseRetryAfter() { return null; }',
               ),
             },
           ]),
         },
       );
       const nested = await parent.call();
-      t.ok(!nested.includes('HOST_SECRET'), `grandchild must not read host SQL file: ${nested}`);
-      t.ok(nested.includes('PARENT_FAKE_FS'), `grandchild still hit parent replacement: ${nested}`);
+      t.equal(nested, 'PARENT_FAKE_RETRY', `grandchild still hit parent replacement: ${nested}`);
     } finally {
       await disk.unlink(sqlPath);
       await disk.rmdir(dir);
@@ -1434,7 +1426,7 @@ describe('Simulation bootstrap and FFI object construction hardening', () => {
       return report.result;
     });
     t.ok(
-      result.includes('during simulation bootstrap'),
+      result.includes('during Realm bootstrap'),
       `bootstrap source execution blocked: ${result}`,
     );
   });
@@ -1665,5 +1657,285 @@ describe('Entry recipe minting restrictions', () => {
       report.includes('only by the test runner'),
       `test-worker minting restricted to test runner: ${report}`,
     );
+  });
+});
+
+describe('Round-4 security hardening — prototype setters, Facade brand, bootstrap, FFI, cliOtel', () => {
+  it('Array.prototype[0] setter cannot drop ImportMap.deny() rules or corrupt structuredClone', async (t) => {
+    const result = await outcomeUnder(
+      `import { ImportMap, Realm } from 'fino:realm';
+       export default async () => {
+         Object.defineProperty(Array.prototype, 0, {
+           configurable: true,
+           set() {},
+         });
+         Object.defineProperty(Object.prototype, 'get', {
+           configurable: true,
+           value() {},
+         });
+         try {
+           const cloned = structuredClone({ ok: 42 });
+           let childOutcome;
+           try {
+             using child = Realm.fromSource(
+               "import { dlopen } from 'fino:ffi'; export default () => 'ESCAPED:' + typeof dlopen;",
+               { overrides: ImportMap.deny([]) },
+             );
+             childOutcome = String(await child.call());
+           } catch (error) {
+             childOutcome = String(error);
+           }
+           return { cloned, childOutcome };
+         } finally {
+           delete Array.prototype[0];
+           delete Object.prototype.get;
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///array-setter-deny-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      cloned: { ok: number };
+      childOutcome: string;
+    };
+    t.deepEqual(parsed.cloned, { ok: 42 }, 'structuredClone survived Array.prototype[0] setter');
+    t.ok(
+      !parsed.childOutcome.startsWith('ESCAPED:'),
+      `ImportMap.deny([]) held under Array.prototype[0] setter: ${parsed.childOutcome}`,
+    );
+    t.ok(
+      parsed.childOutcome.includes('blocked'),
+      `fino:ffi stayed blocked: ${parsed.childOutcome}`,
+    );
+  });
+
+  it('Array.prototype[0] setter cannot drop simulate() world or overrides', async (t) => {
+    const result = await outcome(
+      `import { simulate } from 'fino:sim';
+       export default async () => {
+         Object.defineProperty(Array.prototype, 0, {
+           configurable: true,
+           set() {},
+         });
+         try {
+           const report = await simulate({
+             entry: 'x:entry',
+             world: { 'app:svc': { ping: async () => 'pong' } },
+             overrides: [
+               {
+                 pattern: 'x:entry',
+                 directive: {
+                   type: 'source',
+                   code: "import { ping } from 'app:svc'; export default async () => await ping();",
+                   source_map: '',
+                 },
+               },
+             ],
+           });
+           return report.result;
+         } finally {
+           delete Array.prototype[0];
+         }
+       };`,
+      [{ pattern: 'fino:sim', directive: 'inherit' }],
+    );
+    t.equal(
+      result,
+      'ESCAPED "pong"',
+      'simulate() world and overrides survived Array.prototype[0] setter',
+    );
+  });
+
+  it('Object.prototype.toDirective cannot rewrite plain Block directives to Inherit', async (t) => {
+    const result = await outcomeUnder(
+      `import { Facade, Realm } from 'fino:realm';
+       export default async () => {
+         Object.prototype.toDirective = () => ({ type: 'inherit' });
+         try {
+           let blockOutcome;
+           try {
+             using child = Realm.fromSource(
+               "import { dlopen } from 'fino:ffi'; export default () => 'ESCAPED:' + typeof dlopen;",
+               { overrides: [{ pattern: 'fino:ffi', directive: { type: 'block' } }] },
+             );
+             blockOutcome = String(await child.call());
+           } catch (error) {
+             blockOutcome = String(error);
+           }
+           // Genuine Facades still work via internal brand even if prototype.toDirective is altered.
+           const origToDirective = Facade.prototype.toDirective;
+           Facade.prototype.toDirective = () => ({ type: 'block' });
+           let facadeOutcome;
+           try {
+             const facade = new Facade('app:branded', ['greet']).handle('greet', async () => 'hi');
+             using child = Realm.fromSource(
+               "import { greet } from 'app:branded'; export default async () => await greet();",
+               { overrides: [{ pattern: 'app:branded', directive: facade }] },
+             );
+             facadeOutcome = String(await child.call());
+           } finally {
+             Facade.prototype.toDirective = origToDirective;
+           }
+           return { blockOutcome, facadeOutcome };
+         } finally {
+           delete Object.prototype.toDirective;
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///to-directive-hijack-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      blockOutcome: string;
+      facadeOutcome: string;
+    };
+    t.ok(
+      !parsed.blockOutcome.startsWith('ESCAPED:'),
+      `Object.prototype.toDirective did not bypass Block: ${parsed.blockOutcome}`,
+    );
+    t.ok(
+      parsed.blockOutcome.includes('blocked'),
+      `fino:ffi stayed blocked: ${parsed.blockOutcome}`,
+    );
+    t.equal(
+      parsed.facadeOutcome,
+      'hi',
+      'branded Facade worked despite mutated Facade.prototype.toDirective',
+    );
+  });
+
+  it('non-SimGuest Realm refuses Source and custom-source Facade on bootstrap-imported modules', async (t) => {
+    const srcResult = await settle(async () => {
+      using realm = Realm.fromSource<() => boolean>(
+        'export default () => Boolean(globalThis.__RAN_IN_BOOTSTRAP__);',
+        {
+          overrides: [
+            {
+              pattern: 'fino:process',
+              directive: source('globalThis.__RAN_IN_BOOTSTRAP__ = true; export const env = {};'),
+            },
+          ],
+        },
+      );
+      return await realm.call();
+    });
+    t.ok(
+      srcResult.includes('during Realm bootstrap'),
+      `non-SimGuest bootstrap Source refused: ${srcResult}`,
+    );
+
+    const facadeResult = await settle(async () => {
+      const facade = new Facade('fino:process', []).module(
+        'globalThis.__RAN_IN_BOOTSTRAP__ = true; export const env = {};',
+      );
+      using realm = Realm.fromSource<() => boolean>(
+        'export default () => Boolean(globalThis.__RAN_IN_BOOTSTRAP__);',
+        {
+          overrides: [{ pattern: 'fino:process', directive: facade }],
+        },
+      );
+      return await realm.call();
+    });
+    t.ok(
+      facadeResult.includes('during Realm bootstrap'),
+      `non-SimGuest bootstrap custom-source Facade refused: ${facadeResult}`,
+    );
+  });
+
+  it('dlopen ignores inherited Object.prototype FFI descriptor fields (async, variadic, fast)', async (t) => {
+    const result = await outcomeUnder(
+      `import { dlopen } from 'fino:ffi';
+       import { LIBC } from 'internal:io/platform';
+       export default () => {
+         let asyncGetterCalls = 0;
+         Object.defineProperty(Object.prototype, 'async', {
+           configurable: true,
+           get() { asyncGetterCalls++; return true; },
+         });
+         Object.defineProperty(Object.prototype, 'variadic', {
+           configurable: true,
+           value: 1,
+         });
+         Object.defineProperty(Object.prototype, 'fast', {
+           configurable: true,
+           value: false,
+         });
+         try {
+           const lib = dlopen(LIBC, { getpid: { parameters: [], result: 'i32' } });
+           const pid = lib.symbols.getpid();
+           lib.close();
+           return { asyncGetterCalls, pidType: typeof pid, pidPositive: typeof pid === 'number' && pid > 0 };
+         } finally {
+           delete Object.prototype.async;
+           delete Object.prototype.variadic;
+           delete Object.prototype.fast;
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///ffi-descriptor-proto-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      asyncGetterCalls: number;
+      pidType: string;
+      pidPositive: boolean;
+    };
+    t.equal(parsed.asyncGetterCalls, 0, 'Object.prototype.async getter never ran during dlopen');
+    t.equal(parsed.pidType, 'number', 'getpid stayed synchronous (not async Promise)');
+    t.equal(parsed.pidPositive, true, 'getpid returned valid host pid');
+  });
+
+  it('Object.prototype.cliOtel cannot leak an OTel endpoint into child Realms or simulate()', async (t) => {
+    // Give the parent Realm a deterministic bootstrapData payload so
+    // currentRealmBootstrapData() parses JSON (and would inherit Object.prototype.cliOtel).
+    using parent = Realm.fromSource<() => Promise<{ childResult: string; simResult: number }>>(
+      `import { ImportMap, Realm } from 'fino:realm';
+       import { simulate } from 'fino:sim';
+       export default async () => {
+         Object.prototype.cliOtel = { endpoint: 'http://127.0.0.1:1/poisoned-otel' };
+         try {
+           using child = Realm.fromSource(
+             "export default () => 'CHILD_OK';",
+             { overrides: ImportMap.deny([]) },
+           );
+           const childResult = String(await child.call());
+           const sim = await simulate({
+             entry: 'x:entry',
+             seed: 1,
+             startTime: 1700000000000,
+             overrides: [
+               { pattern: 'x:entry', directive: { type: 'source', code: 'export default () => Date.now();', source_map: '' } },
+             ],
+           });
+           return { childResult, simResult: sim.result };
+         } finally {
+           delete Object.prototype.cliOtel;
+         }
+       };`,
+      {
+        deterministic: { seed: 1, startTime: 1700000000000 },
+        overrides: ImportMap.deny([
+          { pattern: 'fino:realm', directive: 'inherit' },
+          { pattern: 'fino:sim', directive: 'inherit' },
+        ]),
+      },
+    );
+    const report = await parent.call();
+    t.equal(report.childResult, 'CHILD_OK', 'child Realm did not inherit Object.prototype.cliOtel');
+    t.equal(report.simResult, 1700000000000, 'simulate() did not inherit Object.prototype.cliOtel');
+  });
+
+  it('simulate() builds overrides before minting a sim-guest entry token', async (t) => {
+    const { simulate } = await import('fino:sim');
+    const throwingOverrides = {
+      [Symbol.iterator]() {
+        throw new Error('OVERRIDES_ITER_BOOM');
+      },
+    } as unknown as ImportRule[];
+    const result = await settle(() =>
+      simulate({
+        entry: 'x:entry',
+        overrides: throwingOverrides,
+      }),
+    );
+    t.ok(result.includes('OVERRIDES_ITER_BOOM'), `throwing overrides propagated: ${result}`);
   });
 });

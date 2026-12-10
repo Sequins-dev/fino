@@ -17,10 +17,12 @@
  */
 
 import {
-  ArrayPrototypeMap,
   ObjectCreate,
   ObjectHasOwn,
   StringCtor,
+  WeakMapPrototypeGet,
+  WeakMapPrototypeSet,
+  defineIndex,
   structuredClone,
 } from 'internal:primordials';
 
@@ -38,6 +40,22 @@ export interface WireRule {
   directive: { type: string; [key: string]: unknown };
 }
 
+const _facadeDirectives = new WeakMap<object, () => { type: string; [k: string]: unknown }>();
+
+/**
+ * Register a genuine `Facade` instance's directive builder so
+ * {@link normaliseDirective} recognizes it by internal brand rather than by
+ * duck-typing an inherited `toDirective` property.
+ *
+ * @internal
+ */
+export function registerFacadeDirective(
+  facade: object,
+  toDirective: () => { type: string; [k: string]: unknown },
+): void {
+  WeakMapPrototypeSet(_facadeDirectives, facade, toDirective);
+}
+
 /**
  * Normalise a user-facing directive (`'inherit'`, `'block'`, a Facade, or a
  * wire object) to the plain value the native rule parser accepts.
@@ -47,10 +65,9 @@ export interface WireRule {
 export function normaliseDirective(d: unknown): { type: string; [k: string]: unknown } {
   if (d === 'inherit' || d === 'block') return { type: d };
   if (typeof d === 'object' && d !== null) {
-    const facade = d as { toDirective?: () => unknown };
-    if (typeof facade.toDirective === 'function')
-      return facade.toDirective() as { type: string; [k: string]: unknown };
     if (ObjectHasOwn(d, 'type')) return d as { type: string; [k: string]: unknown };
+    const getDirective = WeakMapPrototypeGet(_facadeDirectives, d);
+    if (getDirective !== undefined) return getDirective();
   }
   return { type: 'inherit' };
 }
@@ -63,17 +80,18 @@ export function normaliseDirective(d: unknown): { type: string; [k: string]: unk
  * @internal
  */
 export function normaliseRules(rules: readonly EntryRule[]): WireRule[] {
-  return structuredClone(
-    ArrayPrototypeMap(rules, (rule) => {
-      const out = ObjectCreate(null) as WireRule;
-      if (ObjectHasOwn(rule, 'from') && rule.from !== undefined) {
-        out.from = StringCtor(rule.from);
-      }
-      out.pattern = StringCtor(ObjectHasOwn(rule, 'pattern') ? rule.pattern : undefined);
-      out.directive = normaliseDirective(
-        ObjectHasOwn(rule, 'directive') ? rule.directive : undefined,
-      );
-      return out;
-    }),
-  );
+  const normalised: WireRule[] = [];
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i]!;
+    const out = ObjectCreate(null) as WireRule;
+    if (ObjectHasOwn(rule, 'from') && rule.from !== undefined) {
+      out.from = StringCtor(rule.from);
+    }
+    out.pattern = StringCtor(ObjectHasOwn(rule, 'pattern') ? rule.pattern : undefined);
+    out.directive = normaliseDirective(
+      ObjectHasOwn(rule, 'directive') ? rule.directive : undefined,
+    );
+    defineIndex(normalised, i, out);
+  }
+  return structuredClone(normalised);
 }

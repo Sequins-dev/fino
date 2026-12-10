@@ -357,6 +357,11 @@ pub struct EntryPolicy {
     /// Identity of the module that created this Realm, as an import `from`.
     #[serde(default)]
     pub importer: Option<String>,
+    /// Whether this Realm was authorized by a `test-rules` recipe and may
+    /// execute rule-supplied `Source` modules during `internal:bootstrap`
+    /// (used only by internal I/O provider tests).
+    #[serde(default)]
+    pub allow_bootstrap_source: bool,
 }
 
 /// A fixed shape of runtime-authorized Realm, chosen by a builtin with

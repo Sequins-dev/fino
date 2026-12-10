@@ -1681,16 +1681,14 @@ fn string_pairs<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     pairs: &[(&str, &str)],
 ) -> v8::Local<'s, v8::Array> {
-    let out = v8::Array::new(scope, pairs.len() as i32);
-    for (index, (first, second)) in pairs.iter().enumerate() {
-        let pair = v8::Array::new(scope, 2);
-        let first = v8::String::new(scope, first).unwrap();
-        let second = v8::String::new(scope, second).unwrap();
-        pair.set_index(scope, 0, first.into());
-        pair.set_index(scope, 1, second.into());
-        out.set_index(scope, index as u32, pair.into());
+    let mut out_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(pairs.len());
+    for (first, second) in pairs {
+        let first: v8::Local<v8::Value> = v8::String::new(scope, first).unwrap().into();
+        let second: v8::Local<v8::Value> = v8::String::new(scope, second).unwrap().into();
+        let pair = v8::Array::new_with_elements(scope, &[first, second]);
+        out_elems.push(pair.into());
     }
-    out
+    v8::Array::new_with_elements(scope, &out_elems)
 }
 
 /// Grant user modules private builtins, for the test and bench runners only.
@@ -1925,15 +1923,13 @@ pub unsafe extern "C" fn init_import_meta_callback(
         v8::String::new(scope, &base_dir.to_string_lossy()),
         v8::String::new(scope, &root.to_string_lossy()),
     ) {
-        let data_arr = v8::Array::new(scope, 2);
-        data_arr.set_index(scope, 0, base_str.into());
-        data_arr.set_index(scope, 1, root_str.into());
+        let data_arr = v8::Array::new_with_elements(scope, &[base_str.into(), root_str.into()]);
         let resolve_tmpl = v8::FunctionTemplate::builder(meta_resolve)
             .data(data_arr.into())
             .build(scope);
         if let Some(resolve_fn) = resolve_tmpl.get_function(scope) {
             let key = v8::String::new(scope, "resolve").unwrap();
-            meta.set(scope, key.into(), resolve_fn.into());
+            meta.create_data_property(scope, key.into(), resolve_fn.into());
         }
     }
 }
@@ -2077,6 +2073,22 @@ pub fn dynamic_import_callback<'s>(
         let module = load_realm_entry(tc, &spec, &referrer_url);
         settle_dynamic_import(tc, module, resolver);
         return Some(promise);
+    }
+
+    // In REPL mode there is no entry module; clear `bootstrapping` once
+    // `internal:bootstrap` hands off to `internal:repl-handler`.
+    if authority == ImportAuthority::Builtin
+        && matches!(
+            referrer_url.as_str(),
+            "internal/bootstrap.mjs" | "internal:bootstrap"
+        )
+        && spec == "internal:repl-handler"
+    {
+        let state_rc = get_state(scope);
+        let mut st = state_rc.borrow_mut();
+        if st.repl_mode {
+            st.bootstrapping = false;
+        }
     }
 
     // Pre-check for blocked builtins WITHOUT creating a TryCatch.
@@ -2284,7 +2296,15 @@ fn load_realm_entry<'s>(
 
     let state_rc = get_state(scope);
     let (rules, policy) = {
-        let st = state_rc.borrow();
+        let mut st = state_rc.borrow_mut();
+        // `internal:bootstrap` has finished installing globals, deterministic
+        // effects, and sandbox policy. Clear `bootstrapping` here for every
+        // Realm except `SimGuest`, which keeps it armed until
+        // `internal:sim/guest` installs hermetic globals and hands off to
+        // `importAsUser`.
+        if st.entry_policy.authority != crate::state::EntryAuthority::SimGuest {
+            st.bootstrapping = false;
+        }
         (st.import_rules.clone(), st.entry_policy.clone())
     };
     match policy.authority {
@@ -2792,17 +2812,14 @@ fn load_with_directive<'s>(
         }
 
         Some(ImportDirective::Source { code, source_map }) => {
-            let sim_bootstrapping = {
+            let bootstrap_blocked = {
                 let st = state_rc.borrow();
-                st.bootstrapping
-                    && st.entry_policy.authority == crate::state::EntryAuthority::SimGuest
+                st.bootstrapping && !st.entry_policy.allow_bootstrap_source
             };
-            if sim_bootstrapping {
+            if bootstrap_blocked {
                 return throw_none(
                     scope,
-                    &format!(
-                        "Module '{spec}' cannot execute source code during simulation bootstrap"
-                    ),
+                    &format!("Module '{spec}' cannot execute source code during Realm bootstrap"),
                 );
             }
             // Source text is authored by whoever wrote the rule, so its imports
@@ -2828,17 +2845,14 @@ fn load_with_directive<'s>(
         }
 
         Some(ImportDirective::Facade(synthetic_spec)) => {
-            let sim_bootstrapping = synthetic_spec.source.is_some() && {
+            let bootstrap_blocked = synthetic_spec.source.is_some() && {
                 let st = state_rc.borrow();
-                st.bootstrapping
-                    && st.entry_policy.authority == crate::state::EntryAuthority::SimGuest
+                st.bootstrapping && !st.entry_policy.allow_bootstrap_source
             };
-            if sim_bootstrapping {
+            if bootstrap_blocked {
                 return throw_none(
                     scope,
-                    &format!(
-                        "Facade '{spec}' cannot execute custom source during simulation bootstrap"
-                    ),
+                    &format!("Facade '{spec}' cannot execute custom source during Realm bootstrap"),
                 );
             }
             // The generated module names itself by this specifier, so it must

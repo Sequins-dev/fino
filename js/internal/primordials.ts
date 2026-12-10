@@ -83,6 +83,34 @@ export const ObjectDefineProperty = Object.defineProperty;
 /** Original `Object.getOwnPropertyDescriptor`. @internal */
 export const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 
+/**
+ * Define an own enumerable, writable, configurable data property at array
+ * index `index`, bypassing any `Array.prototype[index]` setter and using a
+ * null-prototype descriptor so `Object.prototype.get`/`set` cannot interfere.
+ *
+ * @internal
+ */
+export function defineIndex<T>(array: T[], index: number, value: T): void {
+  const descriptor = ObjectCreate(null) as PropertyDescriptor;
+  descriptor.value = value;
+  descriptor.writable = true;
+  descriptor.enumerable = true;
+  descriptor.configurable = true;
+  ObjectDefineProperty(array, index, descriptor);
+}
+
+/** Uncurried `WeakMap.prototype.get`. @internal */
+export const WeakMapPrototypeGet = uncurryThis(WeakMap.prototype.get) as <K extends WeakKey, V>(
+  map: WeakMap<K, V>,
+  key: K,
+) => V | undefined;
+/** Uncurried `WeakMap.prototype.set`. @internal */
+export const WeakMapPrototypeSet = uncurryThis(WeakMap.prototype.set) as <K extends WeakKey, V>(
+  map: WeakMap<K, V>,
+  key: K,
+  value: V,
+) => WeakMap<K, V>;
+
 /** Original `String` conversion function. @internal */
 export const StringCtor = String;
 /** Uncurried `String.prototype.startsWith`. @internal */

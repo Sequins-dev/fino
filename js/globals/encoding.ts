@@ -725,6 +725,19 @@ function _preflightStructuredClone(
   for (const key of Object.keys(value)) visit((value as any)[key]);
   return { useFallback };
 }
+const _objectCreate = Object.create;
+const _objectDefineProperty = Object.defineProperty;
+const _objectHasOwn = Object.hasOwn;
+
+function _defineDataProp(target: object, key: PropertyKey, value: unknown): void {
+  const desc = _objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  _objectDefineProperty(target, key, desc);
+}
+
 function _clone(
   value: unknown,
   seen: WeakMap<object, unknown>,
@@ -880,8 +893,8 @@ function _clone(
     const clone = new Array(value.length);
     seen.set(value, clone);
     for (let i = 0; i < value.length; i++) {
-      if (Object.prototype.hasOwnProperty.call(value, i)) {
-        clone[i] = _clone(value[i], seen, transferSet, transferMap);
+      if (_objectHasOwn(value, i)) {
+        _defineDataProp(clone, i, _clone(value[i], seen, transferSet, transferMap));
       }
     }
     return clone;
@@ -896,10 +909,10 @@ function _clone(
   // When cloning cross-realm objects, map their proto to the local Object.prototype
   // so the clone is a proper plain object in the current realm.
   const cloneProto = proto === null ? null : Object.prototype;
-  const clone = Object.create(cloneProto);
+  const clone = _objectCreate(cloneProto);
   seen.set(value, clone);
   for (const key of Object.keys(value)) {
-    (clone as any)[key] = _clone((value as any)[key], seen, transferSet, transferMap);
+    _defineDataProp(clone, key, _clone((value as any)[key], seen, transferSet, transferMap));
   }
   return clone;
 }

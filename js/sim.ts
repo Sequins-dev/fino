@@ -43,15 +43,15 @@ import { bindRpcFaults } from 'internal:sim/faults';
 import { CassetteReplay, SimJournal as InternalSimJournal } from 'internal:sim/journal';
 import {
   ArrayIsArray,
-  ArrayPrototypeSlice,
   ObjectCreate,
   ObjectHasOwn,
   ObjectKeys,
   RegExpPrototypeExec,
   StringCtor,
   StringPrototypeStartsWith,
+  defineIndex,
 } from 'internal:primordials';
-import { mintEntryToken } from 'internal:realm-native';
+import { mintEntryToken, releaseEntryToken } from 'internal:realm-native';
 import type { Cassette, CassetteFrame, SimCall, SimCallKind } from 'internal:sim/journal';
 
 export type { Cassette, CassetteFrame, SimCall, SimCallKind };
@@ -385,19 +385,30 @@ function worldRules(world: Record<string, SimProvider>): ImportRule[] {
   for (let i = 0; i < keys.length; i++) {
     const specifier = keys[i]!;
     const provider = world[specifier]!;
-    rules[i] = {
+    defineIndex(rules, i, {
       pattern: specifier,
       directive: provider instanceof Facade ? provider : Facade.from(provider, { specifier }),
-    };
+    });
   }
   return rules;
 }
 
 function concatRules(first: readonly ImportRule[], second: readonly ImportRule[]): ImportRule[] {
   const combined: ImportRule[] = [];
-  for (let i = 0; i < first.length; i++) combined[combined.length] = first[i]!;
-  for (let i = 0; i < second.length; i++) combined[combined.length] = second[i]!;
+  for (let i = 0; i < first.length; i++) defineIndex(combined, combined.length, first[i]!);
+  for (let i = 0; i < second.length; i++) defineIndex(combined, combined.length, second[i]!);
   return combined;
+}
+
+function copyRules(input: readonly ImportRule[] | undefined): ImportRule[] {
+  if (input === undefined) return [];
+  const out: ImportRule[] = [];
+  if (ArrayIsArray(input)) {
+    for (let i = 0; i < input.length; i++) defineIndex(out, i, input[i]!);
+  } else {
+    for (const rule of input) defineIndex(out, out.length, rule);
+  }
+  return out;
 }
 
 /**
@@ -428,12 +439,7 @@ export async function simulate<Result = unknown>(
   const latency =
     rawFaults !== undefined && ObjectHasOwn(rawFaults, 'latency') ? rawFaults.latency : undefined;
   const world = worldRules(rawWorld ?? {});
-  const overrides =
-    rawOverrides === undefined
-      ? []
-      : ArrayIsArray(rawOverrides)
-        ? ArrayPrototypeSlice(rawOverrides)
-        : [...rawOverrides];
+  const overrides = copyRules(rawOverrides);
   // The guest entry, its deny-all baseline, the caller's entry and the
   // fail-closed I/O remaps come from a recipe Rust builds, so nothing in this
   // Realm can alter them. World and override rules follow as the caller's own
@@ -443,18 +449,27 @@ export async function simulate<Result = unknown>(
   // The guest imports the entry with user authority.
   const realmOptions = ObjectCreate(null) as import('fino:realm').RealmOptions;
   realmOptions.entry = 'internal:sim/guest';
-  realmOptions.entryToken = mintEntryToken('sim-guest', entry);
   realmOptions.process = false;
   realmOptions.remote = false;
   realmOptions.watch = false;
   realmOptions.repl = false;
+  realmOptions.otlpEndpoint = false;
   realmOptions.deterministic = {
     seed,
     startTime,
     ...(latency === undefined ? {} : { responseLatency: latency }),
   };
   realmOptions.overrides = concatRules(world, overrides);
-  using realm = new Realm<(entry: string, args: unknown[]) => Result>(realmOptions);
+  const entryToken = mintEntryToken('sim-guest', entry);
+  realmOptions.entryToken = entryToken;
+  using realm = (() => {
+    try {
+      return new Realm<(entry: string, args: unknown[]) => Result>(realmOptions);
+    } catch (error) {
+      releaseEntryToken(entryToken);
+      throw error;
+    }
+  })();
   const journal = new InternalSimJournal();
   const recording = rawCassette?.mode === 'record';
   const stopObservation = recording ? journal.record(realm.port) : journal.observe(realm.port);

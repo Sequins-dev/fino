@@ -61,12 +61,14 @@ import {
   ObjectCreate,
   ObjectHasOwn,
   ObjectKeys,
+  ReflectApply,
   RegExpPrototypeExec,
   StringCtor,
+  defineIndex,
   structuredClone as cloneSnapshot,
 } from 'internal:primordials';
 import { getRealmBootstrapData } from 'internal:realm-bridge';
-import { normaliseRules } from 'internal:realm/entry-authority';
+import { normaliseRules, registerFacadeDirective } from 'internal:realm/entry-authority';
 import type { DeterministicEffectsConfig } from 'internal:runtime/deterministic-effects';
 import { os } from 'internal:process';
 import { MessagePort, type MessageEvent } from '../globals/messaging.ts';
@@ -278,7 +280,7 @@ function toNullProto<T>(value: T): T {
   if (ArrayIsArray(value)) {
     const out: unknown[] = [];
     for (let i = 0; i < value.length; i++) {
-      out[i] = ObjectHasOwn(value, i) ? toNullProto(value[i]) : undefined;
+      defineIndex(out, i, ObjectHasOwn(value, i) ? toNullProto(value[i]) : undefined);
     }
     return out as unknown as T;
   }
@@ -348,7 +350,9 @@ function currentRealmBootstrapData(): RealmBootstrapData | undefined {
   if (raw === undefined) return undefined;
   try {
     const parsed = JSONParse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as RealmBootstrapData) : undefined;
+    return parsed && typeof parsed === 'object'
+      ? (toNullProto(parsed) as RealmBootstrapData)
+      : undefined;
   } catch {
     return undefined;
   }
@@ -465,13 +469,14 @@ export class ImportMap {
    * ```
    */
   static deny(overrides: ImportRule[]): ImportMap {
-    return new ImportMap([
-      {
-        pattern: '*',
-        directive: 'block',
-      },
-      ...overrides,
-    ]);
+    const rules: ImportRule[] = [];
+    defineIndex(rules, 0, { pattern: '*', directive: 'block' });
+    if (ArrayIsArray(overrides)) {
+      for (let i = 0; i < overrides.length; i++) defineIndex(rules, i + 1, overrides[i]!);
+    } else {
+      for (const rule of overrides as Iterable<ImportRule>) defineIndex(rules, rules.length, rule);
+    }
+    return new ImportMap(rules);
   }
   /**
    * Inherit everything from the parent by default; restrict specific specifiers.
@@ -490,13 +495,14 @@ export class ImportMap {
    * ```
    */
   static inherit(overrides: ImportRule[]): ImportMap {
-    return new ImportMap([
-      {
-        pattern: '*',
-        directive: 'inherit',
-      },
-      ...overrides,
-    ]);
+    const rules: ImportRule[] = [];
+    defineIndex(rules, 0, { pattern: '*', directive: 'inherit' });
+    if (ArrayIsArray(overrides)) {
+      for (let i = 0; i < overrides.length; i++) defineIndex(rules, i + 1, overrides[i]!);
+    } else {
+      for (const rule of overrides as Iterable<ImportRule>) defineIndex(rules, rules.length, rule);
+    }
+    return new ImportMap(rules);
   }
   /**
    * Return the ordered rules stored in this map.
@@ -1253,6 +1259,14 @@ export class Facade {
     this.#exports = exports;
     this.#streams = [];
     this.#sinks = [];
+    registerFacadeDirective(
+      this,
+      () =>
+        ReflectApply(_facadeToDirective, this, []) as {
+          type: string;
+          [k: string]: unknown;
+        },
+    );
   }
   /**
    * Define the child-side shape of this facade module.
@@ -1535,6 +1549,7 @@ export class Facade {
     port.start();
   }
 }
+const _facadeToDirective = Facade.prototype.toDirective;
 // ---------------------------------------------------------------------------
 // Realm options
 // ---------------------------------------------------------------------------
@@ -2424,16 +2439,16 @@ export class Realm<F extends RealmFn = RealmFn> {
             : [...overrides];
     const rules: ImportRule[] = [];
     for (let i = 0; i < baseRules.length; i++) {
-      rules[i] = baseRules[i]!;
+      defineIndex(rules, i, baseRules[i]!);
     }
-    rules[rules.length] = {
+    defineIndex(rules, rules.length, {
       pattern: specifier,
       directive: {
         type: 'source',
         code: transpiled.code,
         source_map: sourceMap ?? transpiled.map ?? '',
       },
-    };
+    });
     const realmOpts = ObjectCreate(null) as RealmOptions;
     const keys = ObjectKeys(options);
     for (let i = 0; i < keys.length; i++) {
@@ -2635,13 +2650,13 @@ export class Realm<F extends RealmFn = RealmFn> {
         copy.directive = ObjectHasOwn(rule, 'directive')
           ? rule.directive
           : (undefined as unknown as ImportRule['directive']);
-        rules[i] = copy;
+        defineIndex(rules, i, copy);
       }
       if (repl) {
         const replRule = ObjectCreate(null) as ImportRule;
         replRule.pattern = 'internal:repl-handler';
         replRule.directive = 'inherit';
-        rules[rules.length] = replRule;
+        defineIndex(rules, rules.length, replRule);
       }
       const wireRules = normaliseRules(rules);
       const serializedData = serializeRealmData(opts.data);

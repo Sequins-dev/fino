@@ -886,13 +886,6 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
                 })?;
         }
         {
-            let state_rc = get_state(scope);
-            let mut st = state_rc.borrow_mut();
-            if st.entry_policy.authority != crate::state::EntryAuthority::SimGuest {
-                st.bootstrapping = false;
-            }
-        }
-        {
             v8::tc_scope!(tc, scope);
             module.evaluate(tc).ok_or_else(|| {
                 crate::realm::child::catch_message(tc)
@@ -2460,8 +2453,8 @@ fn take_reactor_events(
         .events
         .drain(..)
         .collect::<Vec<_>>();
-    let result = v8::Array::new(scope, events.len() as i32);
-    for (index, event) in events.into_iter().enumerate() {
+    let mut result_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(events.len());
+    for event in events {
         let value = v8::Object::new(scope);
         let kind = match event.kind {
             PoolEventKind::Activated => "activated",
@@ -2487,8 +2480,9 @@ fn take_reactor_events(
             let error = v8::String::new(scope, &error).unwrap();
             value.create_data_property(scope, key.into(), error.into());
         }
-        result.set_index(scope, index as u32, value.into());
+        result_elems.push(value.into());
     }
+    let result = v8::Array::new_with_elements(scope, &result_elems);
     rv.set(result.into());
 }
 
@@ -2669,8 +2663,8 @@ fn take_readiness_changes(
 ) {
     mailbox().drain_wake();
     let changes = std::mem::take(&mut mailbox().inner.lock().unwrap().changes);
-    let values = v8::Array::new(scope, changes.len() as i32);
-    for (index, change) in changes.into_iter().enumerate() {
+    let mut value_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(changes.len());
+    for change in changes {
         trace_readiness(
             change.trace_id,
             (change.udata / 4294967296.0) as u32,
@@ -2679,8 +2673,7 @@ fn take_readiness_changes(
             change.filter,
             change.udata,
         );
-        let tuple = v8::Array::new(scope, 11);
-        for (field, value) in [
+        let tuple_elems: [v8::Local<v8::Value>; 11] = [
             v8::Number::new(scope, change.ident).into(),
             v8::Integer::new(scope, change.filter).into(),
             v8::Integer::new_from_unsigned(scope, change.flags).into(),
@@ -2698,14 +2691,11 @@ fn take_readiness_changes(
                 .map(|fd| v8::Integer::new(scope, fd).into())
                 .unwrap_or_else(|| v8::null(scope).into()),
             v8::Number::new(scope, change.trace_id as f64).into(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tuple.set_index(scope, field as u32, value);
-        }
-        values.set_index(scope, index as u32, tuple.into());
+        ];
+        let tuple = v8::Array::new_with_elements(scope, &tuple_elems);
+        value_elems.push(tuple.into());
     }
+    let values = v8::Array::new_with_elements(scope, &value_elems);
     rv.set(values.into());
 }
 

@@ -206,13 +206,6 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
                 }));
             }
         }
-        {
-            let state_rc = get_state(scope);
-            let mut st = state_rc.borrow_mut();
-            if st.entry_policy.authority != crate::state::EntryAuthority::SimGuest {
-                st.bootstrapping = false;
-            }
-        }
         if let Some(t) = t {
             eprintln!(
                 "[fino:realm-timing] {label}  instantiate: {:?}",
