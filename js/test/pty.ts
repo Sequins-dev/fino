@@ -37,6 +37,7 @@
  * await pty.close();
  * ```
  */
+import { cstr } from 'internal:ffi/marshal';
 import { lib } from 'internal:io/pty';
 import { timeoutError } from 'internal:abort';
 import { readErrno } from 'internal:io/platform';
@@ -73,13 +74,6 @@ const CATCHABLE_SIGNALS = [1, 2, 3, 13, 14, 15, 28];
 
 function getErrno(): number {
   return readErrno(lib);
-}
-
-function cstr(s: string): Uint8Array {
-  const enc = encodeUtf8(s);
-  const buf = new Uint8Array(enc.length + 1);
-  buf.set(enc);
-  return buf;
 }
 
 function slaveName(master: number): string {

@@ -71,11 +71,14 @@
  * @internal
  */
 import { Pointer } from 'fino:ffi';
+import { decodeUtf8 } from 'internal:encoding';
 import { lib as streamLib } from 'internal:io/stream';
 import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 import { Stat } from 'internal:file/stat';
 import * as loop from 'internal:runtime/loop';
+const LF_DELIMITER = new Uint8Array([10]);
+const SKIP_CHUNK_SIZE = 65536;
 const EAGAIN = os === 'darwin' ? 35 : 11;
 const lib = streamLib;
 // iovec layout on 64-bit: { void *iov_base (8 bytes), size_t iov_len (8 bytes) }
@@ -1373,9 +1376,9 @@ export abstract class BufferedBytesReader extends BytesReader {
     options?: BytesReadOptions,
   ): Promise<ReadResult<number>>;
 
-  async #pullChunk(): Promise<Uint8Array | null> {
+  async #pullChunk(options?: BytesReadOptions): Promise<Uint8Array | null> {
     const buffer = new Uint8Array(65536);
-    const result = await this.doPullInto(buffer);
+    const result = await this.doPullInto(buffer, options);
     if (result.done) return null;
     const n = result.value;
     if (n < 0 || n > buffer.byteLength) throw new RangeError('doPullInto returned invalid length');
@@ -1384,7 +1387,7 @@ export abstract class BufferedBytesReader extends BytesReader {
   /**
    * Wrap an existing byte reader in a buffered reader.
    *
-   * The wrapper pulls from `source.read()` and closes the source when the
+   * The wrapper pulls from `source.readInto()` and closes the source when the
    * buffered reader closes. This is useful for tests and for adding non-
    * consuming `peek()` and `readUntil()` behavior to an unbuffered source.
    *
@@ -1400,10 +1403,82 @@ export abstract class BufferedBytesReader extends BytesReader {
    */
   static over(source: BytesReader): BufferedBytesReader {
     return new (class WrappedBufferedReader extends BufferedBytesReader {
-      protected doPullInto(buffer: Uint8Array): Promise<ReadResult<number>> {
-        return source.readInto(buffer);
+      protected doPullInto(
+        buffer: Uint8Array,
+        options?: BytesReadOptions,
+      ): Promise<ReadResult<number>> {
+        return source.readInto(buffer, options);
       }
     })(() => source.close());
+  }
+  /**
+   * Create a `BufferedBytesReader` over a byte buffer, chunk iterable, async
+   * chunk iterable, or existing `BytesReader`.
+   *
+   * Passing an existing `BufferedBytesReader` returns it unchanged to avoid
+   * double buffering. Passing a plain `BytesReader` wraps it with `over()`.
+   * Iterable sources must yield `Uint8Array` chunks; closing the reader calls
+   * the underlying iterator's `return()` method when present.
+   *
+   * ```js
+   * import { BufferedBytesReader } from 'fino:stream';
+   * const reader = BufferedBytesReader.fromBytes([new Uint8Array([1, 2]), new Uint8Array([3])]);
+   * const all = await reader.readExactly(3);
+   * console.log(all?.byteLength);
+   * ```
+   */
+  static fromBytes(
+    source:
+      | BytesReader
+      | Uint8Array
+      | ArrayBuffer
+      | Iterable<Uint8Array>
+      | AsyncIterable<Uint8Array>,
+  ): BufferedBytesReader {
+    if (source instanceof BufferedBytesReader) return source;
+    if (source instanceof BytesReader) return BufferedBytesReader.over(source);
+    const iterable: Iterable<Uint8Array> | AsyncIterable<Uint8Array> =
+      source instanceof ArrayBuffer
+        ? [new Uint8Array(source)]
+        : source instanceof Uint8Array
+          ? [source]
+          : source;
+    const iterator: Iterator<Uint8Array> | AsyncIterator<Uint8Array> =
+      Symbol.asyncIterator in iterable
+        ? (iterable as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
+        : (iterable as Iterable<Uint8Array>)[Symbol.iterator]();
+    let pending: Uint8Array = new Uint8Array(0);
+    let done = false;
+    return new (class IterableBufferedReader extends BufferedBytesReader {
+      protected async doPullInto(
+        buffer: Uint8Array,
+        options?: BytesReadOptions,
+      ): Promise<ReadResult<number>> {
+        while (pending.byteLength === 0) {
+          if (options?.signal?.aborted) return Promise.reject(options.signal.reason);
+          if (done) return READ_DONE;
+          const next = await iterator.next();
+          if (next.done) {
+            done = true;
+            return READ_DONE;
+          }
+          if (!(next.value instanceof Uint8Array)) {
+            throw new TypeError('BufferedBytesReader.fromBytes source chunks must be Uint8Array');
+          }
+          pending = next.value;
+        }
+        const take = Math.min(pending.byteLength, buffer.byteLength);
+        buffer.set(pending.subarray(0, take));
+        pending = pending.subarray(take);
+        return readResult(take);
+      }
+    })(async () => {
+      pending = new Uint8Array(0);
+      if (!done) {
+        done = true;
+        await iterator.return?.();
+      }
+    });
   }
   /**
    * Serve a bounded read from the internal buffer.
@@ -1526,9 +1601,9 @@ export abstract class BufferedBytesReader extends BytesReader {
       () => new Uint8Array(0),
     );
   }
-  async #peek(n: number): Promise<Uint8Array> {
+  async #peek(n: number, options?: BytesReadOptions): Promise<Uint8Array> {
     while (this.#bufferedBytes < n && !this.#upstreamDone) {
-      const chunk = await this.#pullChunk();
+      const chunk = await this.#pullChunk(options);
       if (chunk === null) {
         this.#upstreamDone = true;
         break;
@@ -1676,7 +1751,7 @@ export abstract class BufferedBytesReader extends BytesReader {
     n = normalizeMaxBytes(n, 'n');
     if (options?.signal?.aborted) return Promise.reject(options.signal.reason);
     if (n === 0) return new Uint8Array(0);
-    const peeked = await this.#peek(n);
+    const peeked = await this.#peek(n, options);
     if (peeked.byteLength < n) return null;
     return this.takeBuffered(n);
   }
@@ -1731,7 +1806,7 @@ export abstract class BufferedBytesReader extends BytesReader {
       if (this.#bufferedBytes > max) throw new Error(`readUntil: max ${max} bytes exceeded`);
       if (this.#upstreamDone) return null;
       // Pull one more chunk and scan again.
-      const chunk = await this.#pullChunk();
+      const chunk = await this.#pullChunk(options);
       if (chunk === null) {
         this.#upstreamDone = true;
         return null;
@@ -1741,6 +1816,116 @@ export abstract class BufferedBytesReader extends BytesReader {
         this.#bufferedBytes += chunk.byteLength;
       }
     }
+  }
+  /**
+   * Read one LF- or CRLF-terminated UTF-8 line from the stream.
+   *
+   * Strips the trailing `\n` (and an immediately preceding `\r` if present).
+   * When EOF arrives with buffered bytes remaining and no trailing newline,
+   * those bytes are decoded and returned as the final line; a subsequent call
+   * at EOF returns `null`. Throws if a line exceeds `max` bytes (default 1 MiB)
+   * without consuming the buffered bytes.
+   *
+   * ```js
+   * import { BufferedBytesReader } from 'fino:stream';
+   * const reader = BufferedBytesReader.fromBytes(new TextEncoder().encode('a\r\nb'));
+   * console.log(await reader.readLine(), await reader.readLine(), await reader.readLine());
+   * ```
+   */
+  readLine(max: number = 1 << 20, options?: BytesReadOptions): Promise<string | null> {
+    return queueReaderOperation(
+      this,
+      () => this.#readLineBuffered(max, options),
+      () => null,
+    );
+  }
+  async #readLineBuffered(max: number, options?: BytesReadOptions): Promise<string | null> {
+    max = normalizeMaxBytes(max, 'max');
+    if (options?.signal?.aborted) return Promise.reject(options.signal.reason);
+    while (true) {
+      const end = this.scanBuffered(LF_DELIMITER);
+      if (end >= 0) {
+        if (end > max) throw new Error(`readLine: max ${max} bytes exceeded`);
+        const raw = this.takeBuffered(end);
+        let textEnd = raw.byteLength - 1;
+        if (textEnd > 0 && raw[textEnd - 1] === 13) textEnd--;
+        return decodeUtf8(raw.subarray(0, textEnd));
+      }
+      if (this.#bufferedBytes > max) throw new Error(`readLine: max ${max} bytes exceeded`);
+      if (this.#upstreamDone) {
+        if (this.#bufferedBytes === 0) return null;
+        return decodeUtf8(this.takeBuffered(this.#bufferedBytes));
+      }
+      const chunk = await this.#pullChunk(options);
+      if (chunk === null) {
+        this.#upstreamDone = true;
+        if (this.#bufferedBytes === 0) return null;
+        return decodeUtf8(this.takeBuffered(this.#bufferedBytes));
+      }
+      if (chunk.byteLength > 0) {
+        this.#chunks.push(chunk);
+        this.#bufferedBytes += chunk.byteLength;
+      }
+    }
+  }
+  /**
+   * Discard up to `n` bytes without allocating an `n`-byte output buffer.
+   *
+   * Consumes buffered bytes first, then pulls upstream in bounded chunks until
+   * `n` bytes have been discarded or EOF is reached. Returns the number of
+   * bytes actually skipped (`< n` only on EOF).
+   *
+   * ```js
+   * import { BufferedBytesReader } from 'fino:stream';
+   * const reader = BufferedBytesReader.fromBytes(new Uint8Array([1, 2, 3, 4]));
+   * console.log(await reader.skip(2), (await reader.readExactly(2))?.[0]);
+   * ```
+   */
+  skip(n: number, options?: BytesReadOptions): Promise<number> {
+    return queueReaderOperation(
+      this,
+      () => this.#skipBuffered(n, options),
+      () => 0,
+    );
+  }
+  async #skipBuffered(n: number, options?: BytesReadOptions): Promise<number> {
+    n = normalizeMaxBytes(n, 'n');
+    if (options?.signal?.aborted) return Promise.reject(options.signal.reason);
+    if (n === 0) return 0;
+    let remaining = n;
+    while (remaining > 0 && this.#chunks.length > 0) {
+      const head = this.#chunks[0]!;
+      if (head.byteLength <= remaining) {
+        remaining -= head.byteLength;
+        this.#bufferedBytes -= head.byteLength;
+        this.#chunks.shift();
+      } else {
+        this.#chunks[0] = head.subarray(remaining);
+        this.#bufferedBytes -= remaining;
+        remaining = 0;
+      }
+    }
+    let scratch: Uint8Array | null = null;
+    while (remaining > 0 && !this.#upstreamDone) {
+      const want = Math.min(remaining, SKIP_CHUNK_SIZE);
+      if (scratch === null || scratch.byteLength < want) {
+        scratch = new Uint8Array(want);
+      }
+      const view = scratch.byteLength === want ? scratch : scratch.subarray(0, want);
+      const result = await this.doPullInto(view, options);
+      if (result.done) {
+        this.#upstreamDone = true;
+        break;
+      }
+      const read = result.value;
+      if (read < 0 || read > view.byteLength) {
+        throw new RangeError('doPullInto returned invalid length');
+      }
+      remaining -= read;
+    }
+    const skipped = n - remaining;
+    if (skipped > 0) this.onConsume(skipped);
+    return skipped;
   }
   // Shared helper: return n bytes from head of chunk list.
   // If consume=true, removes them from the buffer.

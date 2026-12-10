@@ -36,10 +36,10 @@
 import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
 import {
+  AbstractCompressionTransform,
   concat,
   toU8,
   type ByteInput,
-  type CompressionTransform,
   type ZlibCompressionFormat,
 } from './common.ts';
 /**
@@ -439,15 +439,15 @@ export class ZlibRawMessageInflater {
  * whose public `write`/`finish`/`transform`/`close` members are documented
  * here.
  */
-class ZlibCodec implements CompressionTransform {
+class ZlibCodec extends AbstractCompressionTransform {
   #zlib = requireZlib();
   #zs = new ZStream();
   #outBuf = new ArrayBuffer(CHUNK);
   #isDeflate: boolean;
-  #closed = false;
   #finished = false;
   #pendingError: Error | null = null;
   constructor(windowBits: number, level: number, isDeflate: boolean) {
+    super();
     this.#isDeflate = isDeflate;
     const r0 = isDeflate
       ? this.#zlib.symbols.deflateInit2_(
@@ -468,21 +468,9 @@ class ZlibCodec implements CompressionTransform {
         );
     if (r0 !== Z_OK) throw new Error(`zlib init failed (${r0})`);
   }
-  /**
-   * Feed one input chunk and return whatever output zlib produced.
-   *
-   * May return zero chunks while zlib buffers input, or several when output
-   * exceeds the internal 64 KiB buffer. On the inflate side, reaching the end
-   * of the compressed stream marks the codec finished; trailing bytes after
-   * that point surface as a `TypeError` from the next `write` or from
-   * `finish`. Throws if the codec is closed, already finished, or if zlib
-   * reports an error.
-   */
-  write(chunk: ByteInput): Uint8Array[] {
-    this.#assertOpen();
+  protected doWrite(u8: Uint8Array): Uint8Array[] {
     if (this.#pendingError !== null) throw this.#pendingError;
     if (this.#finished) throw new Error('compression stream already finished');
-    const u8 = toU8(chunk);
     this.#zs.setInput(u8);
     const parts: Uint8Array[] = [];
     let r;
@@ -508,85 +496,33 @@ class ZlibCodec implements CompressionTransform {
     } while (this.#zs.availIn > 0 || this.#zs.availOut === 0);
     return parts;
   }
-  /**
-   * Finalize the stream, returning any remaining output.
-   *
-   * For compressors this flushes with `Z_FINISH`, emitting format trailers
-   * (e.g. the gzip CRC). For decompressors it verifies the compressed stream
-   * already reached its end and throws `TypeError` if input was truncated.
-   * Native state is always released, so the codec is closed afterwards either
-   * way; calling `finish` on an already-finished codec returns `[]`.
-   */
-  finish(): Uint8Array[] {
-    this.#assertOpen();
+  protected doFinish(): Uint8Array[] {
     if (this.#pendingError !== null) {
-      const error = this.#pendingError;
-      this.close();
-      throw error;
+      throw this.#pendingError;
     }
     if (this.#finished) return [];
     const parts: Uint8Array[] = [];
-    try {
-      if (this.#isDeflate) {
-        this.#zs.setInput(new Uint8Array(0));
-        let r;
-        do {
-          this.#zs.setOutput(this.#outBuf);
-          r = this.#zlib.symbols.deflate(this.#zs.buffer, Z_FINISH);
-          const produced = CHUNK - this.#zs.availOut;
-          if (produced > 0) parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
-          if (r !== Z_OK && r !== Z_BUF_ERROR && r !== Z_STREAM_END) {
-            throw new Error(`zlib finish error (${r})`);
-          }
-        } while (r !== Z_STREAM_END);
-      } else {
-        throw new TypeError('zlib inflate: unexpected end of compressed data');
-      }
-      this.#finished = true;
-      return parts;
-    } finally {
-      this.close();
+    if (this.#isDeflate) {
+      this.#zs.setInput(new Uint8Array(0));
+      let r;
+      do {
+        this.#zs.setOutput(this.#outBuf);
+        r = this.#zlib.symbols.deflate(this.#zs.buffer, Z_FINISH);
+        const produced = CHUNK - this.#zs.availOut;
+        if (produced > 0) parts.push(new Uint8Array(this.#outBuf, 0, produced).slice());
+        if (r !== Z_OK && r !== Z_BUF_ERROR && r !== Z_STREAM_END) {
+          throw new Error(`zlib finish error (${r})`);
+        }
+      } while (r !== Z_STREAM_END);
+    } else {
+      throw new TypeError('zlib inflate: unexpected end of compressed data');
     }
+    this.#finished = true;
+    return parts;
   }
-  /**
-   * Pipe an async iterable of input chunks through the codec.
-   *
-   * Yields output chunks as they become available and finalizes the stream
-   * when the source ends. The codec is closed in a `finally` block, so native
-   * state is released even when the consumer stops iterating early or the
-   * source throws.
-   *
-   * ```ts no_run
-   * for await (const part of codec.transform(source)) {
-   *   sink.write(part);
-   * }
-   * ```
-   */
-  async *transform(source: AsyncIterable<ByteInput>): AsyncGenerator<Uint8Array> {
-    try {
-      for await (const chunk of source) {
-        for (const part of this.write(chunk)) yield part;
-      }
-      for (const part of this.finish()) yield part;
-    } finally {
-      this.close();
-    }
-  }
-  /**
-   * Release the native zlib stream.
-   *
-   * Idempotent. `finish` and `transform` close the codec themselves; call this
-   * directly only when abandoning a stream early. After closing, `write` and
-   * `finish` throw.
-   */
-  close(): void {
-    if (this.#closed) return;
+  protected override dispose(): void {
     if (this.#isDeflate) this.#zlib.symbols.deflateEnd(this.#zs.buffer);
     else this.#zlib.symbols.inflateEnd(this.#zs.buffer);
-    this.#closed = true;
-  }
-  #assertOpen(): void {
-    if (this.#closed) throw new Error('compression stream is closed');
   }
 }
 /**

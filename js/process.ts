@@ -98,6 +98,7 @@
  * ```
  */
 import { info, lib, pipe2Lib } from 'internal:io/process';
+import { O_CLOEXEC } from 'internal:file/constants';
 import { lib as stdioLib } from 'internal:io/stdio';
 import {
   launchStrictSandboxed,
@@ -608,7 +609,6 @@ const isLinux = os === 'linux';
 // fcntl(2) constants
 const F_SETFD = 2;
 const FD_CLOEXEC = 1;
-const O_CLOEXEC = 0x80000;
 // Default signal for kill (also exported in signal constants below)
 const _SIGTERM = 15;
 const RUSAGE_SELF = 0;

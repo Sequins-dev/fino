@@ -31,6 +31,7 @@
 import { encodeHex } from 'fino:bytes';
 import { dlopen, FfiCallback, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, loadFirst, type LibraryCandidate } from 'internal:ffi/library';
+import { cstr, readCStr } from 'internal:ffi/marshal';
 import { env, os } from 'internal:process';
 import { randomOverride } from 'internal:runtime/random';
 import { encodeUtf8, decodeUtf8 } from './encoding.ts';
@@ -1572,7 +1573,7 @@ function _curveNID(namedCurve: string): number {
     'P-521': 'secp521r1',
   };
   const oidName = oidNames[namedCurve] ?? namedCurve;
-  const nid = lib.symbols.OBJ_txt2nid(encodeUtf8(oidName + '\0'));
+  const nid = lib.symbols.OBJ_txt2nid(cstr(oidName));
   if (nid === 0) throw new Error(`OBJ_txt2nid: ${oidName} not recognised`);
   _curveNidCache.set(namedCurve, nid);
   return nid;
@@ -1753,7 +1754,7 @@ let _ed25519Nid: number | undefined;
 function _ed25519Type(): number {
   if (_ed25519Nid !== undefined) return _ed25519Nid;
   const lib = _requireCrypto();
-  const nid = lib.symbols.OBJ_txt2nid(encodeUtf8('ED25519\0'));
+  const nid = lib.symbols.OBJ_txt2nid(cstr('ED25519'));
   if (nid === 0) throw new Error('OBJ_txt2nid: ED25519 not recognised');
   _ed25519Nid = nid;
   return nid;
@@ -3170,11 +3171,11 @@ export function sslCtxNewServer(): object {
  */
 export function sslCtxUseCertKey(ctx: object, certPath: string, keyPath: string): void {
   const lib = _requireSsl();
-  const certBuf = encodeUtf8(certPath + '\0');
+  const certBuf = cstr(certPath);
   if (lib.symbols.SSL_CTX_use_certificate_chain_file(ctx, certBuf) !== 1) {
     throw new Error(`TLS: failed to load certificate chain "${certPath}": ` + getErrorString());
   }
-  const keyBuf = encodeUtf8(keyPath + '\0');
+  const keyBuf = cstr(keyPath);
   if (lib.symbols.SSL_CTX_use_PrivateKey_file(ctx, keyBuf, 1) !== 1) {
     throw new Error(`TLS: failed to load private key "${keyPath}": ` + getErrorString());
   }
@@ -3208,13 +3209,13 @@ export function sslCtxUseCertKey(ctx: object, certPath: string, keyPath: string)
 export function sslCtxLoadCertKey(certPath: string, keyPath: string): object {
   const lib = _requireSsl();
   const ctx = sslCtxNewServer();
-  const certBuf = encodeUtf8(certPath + '\0');
+  const certBuf = cstr(certPath);
   const rc1 = lib.symbols.SSL_CTX_use_certificate_chain_file(ctx, certBuf);
   if (rc1 !== 1) {
     lib.symbols.SSL_CTX_free(ctx);
     throw new Error(`TLS: failed to load certificate chain "${certPath}": ` + getErrorString());
   }
-  const keyBuf = encodeUtf8(keyPath + '\0');
+  const keyBuf = cstr(keyPath);
   const rc2 = lib.symbols.SSL_CTX_use_PrivateKey_file(ctx, keyBuf, 1);
   if (rc2 !== 1) {
     lib.symbols.SSL_CTX_free(ctx);
@@ -3317,7 +3318,7 @@ export function sslCtxSetAlpnProtos(ctx: object, protocols: string[]): void {
 export function sslCtxSetCipherSuites(ctx: object, cipherSuites: readonly string[]): void {
   if (cipherSuites.length === 0) throw new TypeError('TLS cipher suite list must not be empty');
   const lib = _requireSsl();
-  const buf = encodeUtf8(cipherSuites.join(':') + '\0');
+  const buf = cstr(cipherSuites.join(':'));
   const rc = lib.symbols.SSL_CTX_set_ciphersuites(ctx, buf);
   if (rc !== 1) throw new Error('SSL_CTX_set_ciphersuites failed: ' + getErrorString());
 }
@@ -3341,7 +3342,7 @@ export function sslCtxSetCipherSuites(ctx: object, cipherSuites: readonly string
 export function sslCtxSetGroups(ctx: object, groups: readonly string[]): void {
   if (groups.length === 0) throw new TypeError('TLS group list must not be empty');
   const lib = _requireSsl();
-  const buf = encodeUtf8(groups.join(':') + '\0');
+  const buf = cstr(groups.join(':'));
   const rc = lib.symbols.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0n, buf);
   if (rc !== 1n && rc !== 1)
     throw new Error('SSL_CTX_set1_groups_list failed: ' + getErrorString());
@@ -3671,8 +3672,8 @@ function _tryLoadVerifyLocation(
   caFile: string | null,
   caPath: string | null,
 ): boolean {
-  const fileBuf = caFile !== null ? encodeUtf8(caFile + '\0') : null;
-  const pathBuf = caPath !== null ? encodeUtf8(caPath + '\0') : null;
+  const fileBuf = caFile !== null ? cstr(caFile) : null;
+  const pathBuf = caPath !== null ? cstr(caPath) : null;
   const rc = lib.symbols.SSL_CTX_load_verify_locations(ctx, fileBuf, pathBuf);
   if (rc === 1) return true;
   _clearErrorQueue();
@@ -3753,8 +3754,8 @@ export function sslCtxLoadVerifyLocations(
   caPath: string | null,
 ): void {
   const lib = _requireSsl();
-  const fileBuf = caFile ? encodeUtf8(caFile + '\0') : null;
-  const pathBuf = caPath ? encodeUtf8(caPath + '\0') : null;
+  const fileBuf = caFile ? cstr(caFile) : null;
+  const pathBuf = caPath ? cstr(caPath) : null;
   const rc = lib.symbols.SSL_CTX_load_verify_locations(ctx, fileBuf, pathBuf);
   if (rc !== 1) throw new Error('SSL_CTX_load_verify_locations failed: ' + getErrorString());
 }
@@ -3887,16 +3888,6 @@ export function sslCtxSetPermissiveVerify(ctx: object, mode: number): object {
  */
 export function sslSetVerify(ssl: object, mode: number): void {
   _requireSsl().symbols.SSL_set_verify(ssl, mode, null);
-}
-function readCStr(ptr: ArrayBuffer | null): string {
-  if (ptr === null) return '';
-  const bytes: number[] = [];
-  for (let offset = 0; ; offset++) {
-    const byte = Pointer.readU8(ptr, offset);
-    if (byte === 0) break;
-    bytes.push(byte);
-  }
-  return decodeUtf8(new Uint8Array(bytes));
 }
 /**
  * Install an NSS-format TLS key-log callback on an `SSL_CTX`.
@@ -4335,10 +4326,10 @@ export function sslSetHostname(ssl: object, hostname: string): void {
   const isIpLiteral = /^[\d.]+$/.test(hostname) || hostname.includes(':');
   if (!isIpLiteral) {
     // SSL_set_tlsext_host_name macro: SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME=55, 0, hostname)
-    lib.symbols.SSL_ctrl(ssl, 55, 0, encodeUtf8(hostname + '\0'));
+    lib.symbols.SSL_ctrl(ssl, 55, 0, cstr(hostname));
   }
   // Enable hostname/IP verification (OpenSSL 1.1.0+, LibreSSL 2.9+)
-  lib.symbols.SSL_set1_host(ssl, encodeUtf8(hostname + '\0'));
+  lib.symbols.SSL_set1_host(ssl, cstr(hostname));
 }
 /**
  * Perform a client TLS handshake step.

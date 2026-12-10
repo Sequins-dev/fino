@@ -29,6 +29,7 @@
  * @internal
  */
 import { Pointer } from 'fino:ffi';
+import { cstr, readCStr } from 'internal:ffi/marshal';
 import { lib as fileLib } from 'internal:io/file';
 import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
@@ -205,12 +206,7 @@ export const lib = fileLib;
  *
  * @internal
  */
-export function cstr(s: string): Uint8Array {
-  const enc = encodeUtf8(s);
-  const buf = new Uint8Array(enc.length + 1);
-  buf.set(enc);
-  return buf;
-}
+export { cstr };
 /**
  * Throw an error annotated with the current errno value.
  *
@@ -316,17 +312,7 @@ export function readDirents(dirPtr: object): Array<{ name: string; dtype: number
   }
   return result;
 }
-export function readCStr(ptr: object, offset: number): string {
-  const bytes = [];
-  let i = 0;
-  while (true) {
-    const b = Pointer.readU8(ptr, offset + i);
-    if (b === 0) break;
-    bytes.push(b);
-    i++;
-  }
-  return decodeUtf8(new Uint8Array(bytes));
-}
+export { readCStr };
 /**
  * Coerce a `Path` or string to an absolute filesystem path for FFI and
  * diagnostics.

@@ -104,6 +104,7 @@
  * - WebSocket Compression Extensions: https://www.rfc-editor.org/rfc/rfc7692
  */
 import { SerialExecutor } from 'internal:serial-executor';
+import { patchWebIdlInterface } from 'internal:globals/webidl';
 import { DOMException } from '../../globals/encoding.ts';
 import { encodeBase64 } from 'fino:bytes';
 import { encodeUtf8 } from 'internal:encoding';
@@ -118,7 +119,7 @@ import { URL } from '../../globals/url.ts';
 import { Blob } from '../../globals/blob.ts';
 import { crypto } from '../../globals/crypto.ts';
 import { ZlibRawMessageInflater } from '../../internal/compress/zlib.ts';
-import type { BytesReader, BytesWriter } from '../../internal/stream.ts';
+import { BufferedBytesReader, type BytesReader, type BytesWriter } from '../../internal/stream.ts';
 import type { ConnectionTakeover } from 'internal:net/http/driver';
 // ---------------------------------------------------------------------------
 // Constants
@@ -462,51 +463,8 @@ export interface WebSocketMessage {
   data: string | Uint8Array;
 }
 // ---------------------------------------------------------------------------
-// Internal: buffered byte consumer
-// ---------------------------------------------------------------------------
-/**
- *  Accumulates byte chunks and provides consume(n) for exact-byte reads. */
-class _Buf {
-  #chunks: Uint8Array[] = [];
-  #size: number = 0;
-  push(chunk: Uint8Array): void {
-    this.#chunks.push(chunk);
-    this.#size += chunk.byteLength;
-  }
-  get available(): number {
-    return this.#size;
-  }
-  consume(n: number): Uint8Array {
-    const out = new Uint8Array(n);
-    let pos = 0;
-    while (pos < n) {
-      const head = this.#chunks[0]!;
-      const need = n - pos;
-      if (head.byteLength <= need) {
-        out.set(head, pos);
-        pos += head.byteLength;
-        this.#size -= head.byteLength;
-        this.#chunks.shift();
-      } else {
-        out.set(head.subarray(0, need), pos);
-        this.#chunks[0] = head.subarray(need);
-        this.#size -= need;
-        pos = n;
-      }
-    }
-    return out;
-  }
-}
-/**
- *  Read exactly n bytes from a Reader into a _Buf, then consume them. */
-async function _readExactly(reader: BytesReader, buf: _Buf, n: number): Promise<Uint8Array | null> {
-  while (buf.available < n) {
-    const result = await reader.read();
-    if (result.done) return null;
-    buf.push(result.value);
-  }
-  return buf.consume(n);
-}
+const UPGRADE_HEADER_END = new Uint8Array([13, 10, 13, 10]);
+const MAX_UPGRADE_HEADER_BYTES = 1 << 20;
 // ---------------------------------------------------------------------------
 // Internal: frame helpers
 // ---------------------------------------------------------------------------
@@ -607,76 +565,30 @@ function _perMessageDeflateResponse(header: string | null): string {
   return 'permessage-deflate; server_no_context_takeover; client_no_context_takeover';
 }
 /**
- * Read HTTP response headers from `reader`, putting any bytes after the
- * "\r\n\r\n" terminator into `preamble` for later use by the frame reader.
+ * Read HTTP response headers from `reader` through the `\r\n\r\n` terminator.
  *
- * Returns parsed status code and a lowercase Map of header names → values.
- * This avoids the internal-buffer trap in `parseResponse`: if that function's
- * `_createReader` closure buffers bytes beyond `\r\n\r\n`, those bytes are
- * inaccessible after it returns — which would silently drop WebSocket frames
- * that arrive in the same TCP segment as the 101 response.
+ * Because `BufferedBytesReader.readUntil()` leaves any bytes received past
+ * `\r\n\r\n` in the reader's buffer, WebSocket frames arriving in the same TCP
+ * segment as the 101 response remain available to the frame reader.
  */
-async function _readUpgradeResponse(
-  reader: BytesReader,
-  preamble: _Buf,
-): Promise<{
+async function _readUpgradeResponse(reader: BufferedBytesReader): Promise<{
   status: number;
   headers: Map<string, string>;
 }> {
-  const CR = 13,
-    LF = 10;
-  const parts: Uint8Array[] = [];
-  let totalLen = 0;
-  while (true) {
-    const result = await reader.read();
-    if (result.done) throw new Error('Connection closed during WebSocket handshake');
-    const chunk = result.value;
-    parts.push(chunk);
-    totalLen += chunk.byteLength;
-    // Assemble all received bytes
-    let assembled: Uint8Array;
-    if (parts.length === 1) {
-      assembled = parts[0]!;
-    } else {
-      assembled = new Uint8Array(totalLen);
-      let pos = 0;
-      for (const p of parts) {
-        assembled.set(p, pos);
-        pos += p.byteLength;
-      }
-    }
-    // Search for \r\n\r\n starting from a position that avoids rescanning.
-    const searchFrom = Math.max(0, totalLen - chunk.byteLength - 3);
-    let headerEnd = -1;
-    for (let i = searchFrom; i + 3 < assembled.byteLength; i++) {
-      if (
-        assembled[i] === CR &&
-        assembled[i + 1] === LF &&
-        assembled[i + 2] === CR &&
-        assembled[i + 3] === LF
-      ) {
-        headerEnd = i + 4;
-        break;
-      }
-    }
-    if (headerEnd < 0) continue;
-    // Any bytes after \r\n\r\n belong to the WebSocket framing layer.
-    if (headerEnd < assembled.byteLength) {
-      preamble.push(new Uint8Array(assembled.subarray(headerEnd)));
-    }
-    // Parse status line and headers through the shared scanner-backed HTTP
-    // parser used by the regular HTTP/1 path.
-    const parsed = _parseHeaders(assembled.subarray(0, headerEnd));
-    const { status } = _parseResponseLine(parsed.firstLine);
-    const headers = new Map<string, string>();
-    for (const [name, value] of parsed.headers) {
-      headers.set(name, value);
-    }
-    return {
-      status,
-      headers,
-    };
+  const rawHeaders = await reader.readUntil(UPGRADE_HEADER_END, MAX_UPGRADE_HEADER_BYTES);
+  if (rawHeaders === null) throw new Error('Connection closed during WebSocket handshake');
+  // Parse status line and headers through the shared scanner-backed HTTP
+  // parser used by the regular HTTP/1 path.
+  const parsed = _parseHeaders(rawHeaders);
+  const { status } = _parseResponseLine(parsed.firstLine);
+  const headers = new Map<string, string>();
+  for (const [name, value] of parsed.headers) {
+    headers.set(name, value);
   }
+  return {
+    status,
+    headers,
+  };
 }
 // ---------------------------------------------------------------------------
 // WebSocketConnection options interfaces
@@ -990,7 +902,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    *
    * @internal
    */
-  #rawReader: BytesReader | null = null;
+  #rawReader: BufferedBytesReader | null = null;
   /**
    * Cancellation for connect work that precedes a socket -- currently the DNS
    * lookup. `#teardown()` can close a reader, but before one exists a name
@@ -1113,28 +1025,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    * @internal
    */
   #handshakeBytes: Uint8Array | null = null;
-  /**
-   * Private property `#preamble` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #preamble = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#preamble;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #preamble: _Buf | null = null;
   // ── Close state ────────────────────────────────────────────────────────────
   /**
    * Private property `#closeSent` used by `WebSocketConnection`.
@@ -1909,7 +1799,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
           this.#teardown();
           return;
         }
-        this.#rawReader = reader;
+        this.#rawReader = BufferedBytesReader.fromBytes(reader);
         this.#rawWriter = writer;
         this.#attach();
       } catch (err) {
@@ -1994,12 +1884,11 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       await writer.flush();
       if (this.#readyState === CLOSED) return;
       // Parse HTTP 101 response.
-      // We use _readUpgradeResponse instead of parseResponse() so that any
-      // bytes that arrive in the same TCP segment as the 101 headers (e.g. an
-      // initial PING from the server) are captured in `preamble` rather than
-      // lost inside parseResponse's internal _createReader closure.
-      const preamble = new _Buf();
-      const { status, headers: respHeaders } = await _readUpgradeResponse(reader, preamble);
+      // BufferedBytesReader.readUntil() preserves any bytes arriving in the
+      // same TCP segment as the 101 headers for the frame pump.
+      const bufferedReader = BufferedBytesReader.fromBytes(reader);
+      reader = bufferedReader;
+      const { status, headers: respHeaders } = await _readUpgradeResponse(bufferedReader);
       if (this.#readyState === CLOSED) return;
       if (status !== 101) {
         throw new Error('WebSocket handshake failed: server returned ' + status);
@@ -2029,8 +1918,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
         );
       }
       this.#protocol = serverProto;
-      this.#preamble = preamble;
-      this.#rawReader = reader;
+      this.#rawReader = bufferedReader;
       this.#rawWriter = writer;
       this.#attach();
     } catch (err) {
@@ -2167,11 +2055,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    */
   async #readPump(): Promise<void> {
     const reader = this.#rawReader!;
-    // Reuse any bytes captured between the 101 \r\n\r\n and the first read()
-    // call (client path only). Without this, frames arriving in the same TCP
-    // segment as the 101 headers would be silently dropped.
-    const buf = this.#preamble ?? new _Buf();
-    this.#preamble = null;
     // Fragment reassembly state
     let fragOpcode = -1;
     let fragParts: Uint8Array[] = [];
@@ -2180,7 +2063,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     try {
       while (true) {
         // Read 2-byte frame header
-        const header = await _readExactly(reader, buf, 2);
+        const header = await reader.readExactly(2);
         if (header === null) break;
         const fin = (header[0]! & 128) !== 0;
         const rsv = header[0]! & 112;
@@ -2236,12 +2119,12 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
         if (lenCode <= 125) {
           payloadLen = lenCode;
         } else if (lenCode === 126) {
-          const ext = await _readExactly(reader, buf, 2);
+          const ext = await reader.readExactly(2);
           if (ext === null) break;
           payloadLen = (ext[0]! << 8) | ext[1]!;
         } else {
           // 8-byte length
-          const ext = await _readExactly(reader, buf, 8);
+          const ext = await reader.readExactly(8);
           if (ext === null) break;
           if (ext[0]! & 128) {
             await this.#failProtocol(1009, 'Payload length most-significant bit is set');
@@ -2268,12 +2151,11 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
         // Read mask key
         let maskKey: Uint8Array | null = null;
         if (masked) {
-          maskKey = await _readExactly(reader, buf, 4);
+          maskKey = await reader.readExactly(4);
           if (maskKey === null) break;
         }
         // Read payload
-        const payload =
-          payloadLen > 0 ? await _readExactly(reader, buf, payloadLen) : new Uint8Array(0);
+        const payload = payloadLen > 0 ? await reader.readExactly(payloadLen) : new Uint8Array(0);
         if (payload === null) break;
         // Unmask
         if (maskKey !== null) _maskInPlace(payload, maskKey);
@@ -3050,68 +2932,37 @@ export class WebSocket extends EventTarget {
     this[Symbol.dispose]();
   }
 }
-function _setConstructorLength(ctor: Function, length: number): void {
-  Object.defineProperty(ctor, 'length', {
-    value: length,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-}
-function _setPrototypeToStringTag(proto: object, tag: string): void {
-  Object.defineProperty(proto, Symbol.toStringTag, {
-    value: tag,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-}
-function _makePrototypeMembersEnumerable(proto: object, names: PropertyKey[]): void {
-  for (const name of names) {
-    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-    if (descriptor === undefined) continue;
-    Object.defineProperty(proto, name, {
-      ...descriptor,
-      enumerable: true,
-    });
-  }
-}
-function _setReadonlyConstant(target: object, name: string, value: number): void {
-  Object.defineProperty(target, name, {
-    value,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-}
-_setConstructorLength(CloseEvent, 1);
-_setPrototypeToStringTag(CloseEvent.prototype, 'CloseEvent');
-_makePrototypeMembersEnumerable(CloseEvent.prototype, ['code', 'reason', 'wasClean']);
-_setConstructorLength(ErrorEvent, 1);
-_setPrototypeToStringTag(ErrorEvent.prototype, 'ErrorEvent');
-_makePrototypeMembersEnumerable(ErrorEvent.prototype, ['error']);
-_setConstructorLength(WebSocket, 1);
-_setPrototypeToStringTag(WebSocket.prototype, 'WebSocket');
-_makePrototypeMembersEnumerable(WebSocket.prototype, [
-  'url',
-  'readyState',
-  'bufferedAmount',
-  'extensions',
-  'protocol',
-  'binaryType',
-  'onopen',
-  'onmessage',
-  'onerror',
-  'onclose',
-  'send',
-  'close',
-]);
-for (const [name, value] of [
-  ['CONNECTING', CONNECTING],
-  ['OPEN', OPEN],
-  ['CLOSING', CLOSING],
-  ['CLOSED', CLOSED],
-] as const) {
-  _setReadonlyConstant(WebSocket, name, value);
-  _setReadonlyConstant(WebSocket.prototype, name, value);
-}
+patchWebIdlInterface(CloseEvent, {
+  tag: 'CloseEvent',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['code', 'reason', 'wasClean'],
+});
+patchWebIdlInterface(ErrorEvent, {
+  tag: 'ErrorEvent',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['error'],
+});
+patchWebIdlInterface(WebSocket, {
+  tag: 'WebSocket',
+  constructorLength: 1,
+  enumerablePrototypeMembers: [
+    'url',
+    'readyState',
+    'bufferedAmount',
+    'extensions',
+    'protocol',
+    'binaryType',
+    'onopen',
+    'onmessage',
+    'onerror',
+    'onclose',
+    'send',
+    'close',
+  ],
+  constants: [
+    ['CONNECTING', CONNECTING],
+    ['OPEN', OPEN],
+    ['CLOSING', CLOSING],
+    ['CLOSED', CLOSED],
+  ],
+});

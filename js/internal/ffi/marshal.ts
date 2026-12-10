@@ -1,0 +1,355 @@
+/**
+ * Shared FFI marshaling helpers for C strings, native struct buffers, and
+ * `nghttp2_nv` / `nghttp3_nv` header arrays.
+ *
+ * Keeps null-terminated string encoding/decoding, little-endian 64-bit pointer
+ * and integer field access, `char**` array construction, and packed `nghttp`
+ * name/value arrays in one reusable internal layer so native bindings do not
+ * duplicate low-level buffer manipulation.
+ *
+ * ```ts no_run
+ * import { cstr, readCStr, buildNvArray } from 'internal:ffi/marshal';
+ *
+ * const path = cstr('/tmp/example');
+ * const { buf, nv } = buildNvArray([[':status', '200']]);
+ * console.log(path.byteLength, buf.byteLength, nv);
+ * ```
+ *
+ * @internal
+ */
+import { Pointer, type NativePointer } from 'fino:ffi';
+import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
+
+/** Byte size of one `nghttp2_nv` / `nghttp3_nv` header entry. */
+export const NV_ENTRY_SIZE = 40;
+/** Byte offset of the `name` pointer within an `nghttp` `nv` entry. */
+export const NV_NAME = 0;
+/** Byte offset of the `value` pointer within an `nghttp` `nv` entry. */
+export const NV_VALUE = 8;
+/** Byte offset of the `namelen` field within an `nghttp` `nv` entry. */
+export const NV_NAMELEN = 16;
+/** Byte offset of the `valuelen` field within an `nghttp` `nv` entry. */
+export const NV_VALUELEN = 24;
+/** Byte offset of the one-byte `flags` field within an `nghttp` `nv` entry. */
+export const NV_FLAGS = 32;
+
+const MAX_HEADER_NAME_CACHE_ENTRIES = 512;
+const MAX_CACHED_HEADER_NAME_LENGTH = 64;
+const encodedHeaderNameCache = new Map<string, Uint8Array>();
+
+/** Packed `nghttp2_nv` / `nghttp3_nv` array buffer and entry count. */
+export interface NvArrayResult {
+  /** Single backing buffer containing the struct array followed by header bytes. */
+  buf: Uint8Array;
+  /** Number of `nv` entries packed at the start of `buf`. */
+  nv: number;
+}
+
+/** Null-terminated `char**` pointer table plus retained string buffers. */
+export interface CStringArrayResult {
+  /** Little-endian 64-bit pointer array ending with a `0n` sentinel. */
+  ptrBuf: ArrayBuffer;
+  /** Backing NUL-terminated UTF-8 buffers referenced by `ptrBuf`. */
+  bufs: Uint8Array[];
+}
+
+function dataViewOf(buf: ArrayBuffer | ArrayBufferView): DataView {
+  if (buf instanceof DataView) return buf;
+  if (ArrayBuffer.isView(buf)) return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return new DataView(buf);
+}
+
+function encodeLowerHeaderName(name: string): Uint8Array {
+  const lower = name.toLowerCase();
+  const cached = encodedHeaderNameCache.get(lower);
+  if (cached !== undefined) return cached;
+  const encoded = encodeUtf8(lower);
+  if (
+    lower.length <= MAX_CACHED_HEADER_NAME_LENGTH &&
+    encodedHeaderNameCache.size < MAX_HEADER_NAME_CACHE_ENTRIES
+  ) {
+    encodedHeaderNameCache.set(lower, encoded);
+  }
+  return encoded;
+}
+
+/**
+ * Encode a JavaScript string as a NUL-terminated UTF-8 buffer for C APIs.
+ *
+ * Embedded NUL characters are preserved as `0x00` bytes and may truncate the
+ * string in C consumers. Keep the returned buffer reachable until the native
+ * call completes.
+ *
+ * @internal
+ */
+export function cstr(value: string): Uint8Array {
+  const encoded = encodeUtf8(value);
+  const out = new Uint8Array(encoded.byteLength + 1);
+  out.set(encoded);
+  return out;
+}
+
+/**
+ * Read a NUL-terminated UTF-8 C string from a native pointer.
+ *
+ * Returns `''` when `ptr` is `null` or `maxBytes` is zero or negative. Scans
+ * byte-by-byte from `offset` until the first `0x00` byte (or `maxBytes`, when
+ * provided) so reads never cross past the terminator into unmapped memory.
+ *
+ * @internal
+ */
+export function readCStr(
+  ptr: NativePointer | object | null | undefined,
+  offset = 0,
+  maxBytes?: number,
+): string {
+  if (ptr === null || ptr === undefined) return '';
+  if (maxBytes !== undefined && maxBytes <= 0) return '';
+  const bytes: number[] = [];
+  for (let i = 0; maxBytes === undefined || i < maxBytes; i++) {
+    const b = Pointer.readU8(ptr as NativePointer, offset + i) as number;
+    if (b === 0) break;
+    bytes.push(b);
+  }
+  return decodeUtf8(new Uint8Array(bytes));
+}
+
+/**
+ * Build a NUL-terminated `char**` array from JavaScript strings.
+ *
+ * Callers must keep both `ptrBuf` and `bufs` alive until the native call
+ * returns so GC cannot reclaim the string backing memory.
+ *
+ * @internal
+ */
+export function buildCStringArray(strings: readonly string[]): CStringArrayResult {
+  const bufs = strings.map(cstr);
+  const ptrBuf = new ArrayBuffer((bufs.length + 1) * 8);
+  const view = new DataView(ptrBuf);
+  for (let i = 0; i < bufs.length; i++) {
+    view.setBigUint64(i * 8, Pointer.addr(bufs[i]!) as bigint, true);
+  }
+  return { ptrBuf, bufs };
+}
+
+/**
+ * Write an unsigned 8-bit integer into a struct buffer at `offset`.
+ *
+ * @internal
+ */
+export function writeU8(buf: ArrayBuffer | ArrayBufferView, offset: number, value: number): void {
+  if (ArrayBuffer.isView(buf)) {
+    new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)[offset] = value;
+  } else {
+    new Uint8Array(buf)[offset] = value;
+  }
+}
+
+/**
+ * Write a little-endian unsigned 32-bit integer into a struct buffer.
+ *
+ * @internal
+ */
+export function writeU32(buf: ArrayBuffer | ArrayBufferView, offset: number, value: number): void {
+  dataViewOf(buf).setUint32(offset, value, true);
+}
+
+/**
+ * Write a little-endian unsigned 64-bit integer into a struct buffer.
+ *
+ * @internal
+ */
+export function writeU64(
+  buf: ArrayBuffer | ArrayBufferView,
+  offset: number,
+  value: bigint | number,
+): void {
+  dataViewOf(buf).setBigUint64(offset, BigInt(value), true);
+}
+
+/**
+ * Write a little-endian signed 64-bit integer into a struct buffer.
+ *
+ * @internal
+ */
+export function writeI64(
+  buf: ArrayBuffer | ArrayBufferView,
+  offset: number,
+  value: bigint | number,
+): void {
+  dataViewOf(buf).setBigInt64(offset, BigInt(value), true);
+}
+
+/**
+ * Read a little-endian unsigned 32-bit integer from a struct buffer.
+ *
+ * @internal
+ */
+export function readU32(buf: ArrayBuffer | ArrayBufferView, offset: number): number {
+  return dataViewOf(buf).getUint32(offset, true);
+}
+
+/**
+ * Read a little-endian unsigned 64-bit integer from a struct buffer.
+ *
+ * @internal
+ */
+export function readU64(buf: ArrayBuffer | ArrayBufferView, offset: number): bigint {
+  return dataViewOf(buf).getBigUint64(offset, true);
+}
+
+/**
+ * Read a little-endian signed 64-bit integer from a struct buffer.
+ *
+ * @internal
+ */
+export function readI64(buf: ArrayBuffer | ArrayBufferView, offset: number): bigint {
+  return dataViewOf(buf).getBigInt64(offset, true);
+}
+
+/**
+ * Read the 64-bit native address stored in an 8-byte pointer handle.
+ *
+ * Returns `0n` for `null`.
+ *
+ * @internal
+ */
+export function ptrAddress(ptr: ArrayBuffer | null): bigint {
+  if (ptr === null) return 0n;
+  return new DataView(ptr).getBigUint64(0, true);
+}
+
+/**
+ * Write a boxed 8-byte native pointer handle into a struct buffer at `offset`.
+ *
+ * @internal
+ */
+export function writePtr(
+  buf: ArrayBuffer | ArrayBufferView,
+  offset: number,
+  ptr: ArrayBuffer | null,
+): void {
+  writeU64(buf, offset, ptrAddress(ptr));
+}
+
+/**
+ * Write a boxed 8-byte native pointer handle if `offset + 8` fits within `buf`.
+ *
+ * @internal
+ */
+export function writePtrIfPresent(
+  buf: ArrayBuffer | ArrayBufferView,
+  offset: number,
+  ptr: ArrayBuffer | null,
+): void {
+  if (offset + 8 <= buf.byteLength) writePtr(buf, offset, ptr);
+}
+
+/**
+ * Write a raw 64-bit native address into a struct buffer at `offset`.
+ *
+ * @internal
+ */
+export function writeAddress(
+  buf: ArrayBuffer | ArrayBufferView,
+  offset: number,
+  address: bigint,
+): void {
+  writeU64(buf, offset, address);
+}
+
+/**
+ * Write the backing memory address of a buffer/view (or an explicit `bigint`
+ * address / `null` for `0n`) into a struct buffer at `offset`.
+ *
+ * @internal
+ */
+export function writeBufferPtr(
+  buf: ArrayBuffer | ArrayBufferView,
+  offset: number,
+  target: ArrayBuffer | ArrayBufferView | bigint | null,
+): void {
+  const addr =
+    target === null ? 0n : typeof target === 'bigint' ? target : (Pointer.addr(target) as bigint);
+  writeU64(buf, offset, addr);
+}
+
+/**
+ * Read a 64-bit pointer field from a struct buffer into an 8-byte pointer
+ * handle, returning `null` when the stored address is zero.
+ *
+ * @internal
+ */
+export function ptrField(buf: ArrayBuffer | ArrayBufferView, offset: number): ArrayBuffer | null {
+  const value = readU64(buf, offset);
+  if (value === 0n) return null;
+  const out = new ArrayBuffer(8);
+  writeU64(out, 0, value);
+  return out;
+}
+
+/**
+ * Copy `len` bytes from a native pointer into an owned `Uint8Array`.
+ *
+ * Returns an empty `Uint8Array` when `ptr` is `null` or `len` is zero.
+ *
+ * @internal
+ */
+export function copyFromPtr(ptr: ArrayBuffer | null, len: number): Uint8Array {
+  if (ptr === null || len <= 0) return new Uint8Array(0);
+  return Pointer.copyFrom(ptr, len) as Uint8Array;
+}
+
+/**
+ * Pack HTTP header name/value pairs into a contiguous `nghttp2_nv` /
+ * `nghttp3_nv` array buffer.
+ *
+ * Both libnghttp2 and libnghttp3 share the same 40-byte `nv` struct layout
+ * (`name`, `value`, `namelen`, `valuelen`, `flags`). Header names are
+ * lowercased and UTF-8 encoded (with bounded caching); header bytes are
+ * appended immediately after the struct array in one allocation so the caller
+ * only needs to keep `buf` alive for the native call.
+ *
+ * @internal
+ */
+export function buildNvArray(
+  headers: ReadonlyArray<readonly [string, string]>,
+  flags = 0,
+): NvArrayResult {
+  const count = headers.length;
+  if (count === 0) return { buf: new Uint8Array(0), nv: 0 };
+
+  const names: Uint8Array[] = [];
+  const values: Uint8Array[] = [];
+  let totalData = 0;
+  for (let i = 0; i < count; i++) {
+    const [rawName, rawValue] = headers[i]!;
+    const nb = encodeLowerHeaderName(rawName);
+    const vb = encodeUtf8(rawValue);
+    names.push(nb);
+    values.push(vb);
+    totalData += nb.byteLength + vb.byteLength;
+  }
+
+  const buf = new Uint8Array(count * NV_ENTRY_SIZE + totalData);
+  const dv = new DataView(buf.buffer);
+  const bufAddr = Pointer.addr(buf) as bigint;
+  let dataOffset = count * NV_ENTRY_SIZE;
+  for (let i = 0; i < count; i++) {
+    const nb = names[i]!;
+    const vb = values[i]!;
+    const base = i * NV_ENTRY_SIZE;
+    const nameAddr = bufAddr + BigInt(dataOffset);
+    buf.set(nb, dataOffset);
+    dataOffset += nb.byteLength;
+    const valueAddr = bufAddr + BigInt(dataOffset);
+    buf.set(vb, dataOffset);
+    dataOffset += vb.byteLength;
+    dv.setBigUint64(base + NV_NAME, nameAddr, true);
+    dv.setBigUint64(base + NV_VALUE, valueAddr, true);
+    dv.setBigUint64(base + NV_NAMELEN, BigInt(nb.byteLength), true);
+    dv.setBigUint64(base + NV_VALUELEN, BigInt(vb.byteLength), true);
+    buf[base + NV_FLAGS] = flags;
+  }
+  return { buf, nv: count };
+}

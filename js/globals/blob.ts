@@ -87,8 +87,9 @@
  *
  */
 import { DOMException, TextDecoder, _registerBlobCloneHelper } from './encoding.ts';
-import { encodeBase64 } from 'fino:bytes';
+import { asByteView, concatBytes, copyBytes, encodeBase64 } from 'fino:bytes';
 import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
+import { patchWebIdlInterface, setFunctionLength } from 'internal:globals/webidl';
 import { Event, EventTarget } from './eventtarget.ts';
 import { ReadableStream } from './webstreams.ts';
 // ---------------------------------------------------------------------------
@@ -194,24 +195,13 @@ function _normalizePart(part: BlobPart, endings: EndingType): Uint8Array {
     // Blob or File — grab its internal bytes
     return _blobBytes.get(part)!;
   }
-  if (part instanceof ArrayBuffer) {
-    return new Uint8Array(part);
-  }
-  if (ArrayBuffer.isView(part)) {
-    return new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
+  if (part instanceof ArrayBuffer || ArrayBuffer.isView(part)) {
+    return asByteView(part);
   }
   return encodeUtf8(String(part));
 }
 function _concat(chunks: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (let i = 0; i < chunks.length; i++) total += chunks[i]!.byteLength;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    out.set(chunks[i]!, offset);
-    offset += chunks[i]!.byteLength;
-  }
-  return out;
+  return chunks.length === 1 ? copyBytes(chunks[0]!) : concatBytes(chunks);
 }
 // ---------------------------------------------------------------------------
 // Blob
@@ -639,10 +629,7 @@ Object.defineProperties(FileList.prototype, {
     configurable: true,
   },
 });
-Object.defineProperty(FileList, 'length', {
-  value: 0,
-  configurable: true,
-});
+setFunctionLength(FileList, 0);
 Object.defineProperty(FileList, 'prototype', { writable: false });
 /**
  * Create a FileList for internal web API integrations.
@@ -1130,94 +1117,63 @@ export class FileReaderSync {
     return _readBlobResult(blob, kind, encoding) as Exclude<FileReaderResult, null>;
   }
 }
-function _setConstructorLength(ctor: Function, length: number): void {
-  Object.defineProperty(ctor, 'length', {
-    value: length,
-    configurable: true,
-  });
-}
-function _setPrototypeToStringTag(proto: object, tag: string): void {
-  Object.defineProperty(proto, Symbol.toStringTag, {
-    value: tag,
-    configurable: true,
-  });
-}
-function _makePrototypeMembersEnumerable(proto: object, names: PropertyKey[]): void {
-  for (const name of names) {
-    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-    if (descriptor === undefined) continue;
-    descriptor.enumerable = true;
-    Object.defineProperty(proto, name, descriptor);
-  }
-}
-function _setPrototypeMemberLength(proto: object, name: PropertyKey, length: number): void {
-  const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-  if (descriptor === undefined || typeof descriptor.value !== 'function') return;
-  Object.defineProperty(descriptor.value, 'length', {
-    value: length,
-    configurable: true,
-  });
-}
-function _defineReadonlyConstant(target: object, name: string, value: number): void {
-  Object.defineProperty(target, name, {
-    value,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-}
-_setConstructorLength(Blob, 0);
-_setPrototypeToStringTag(Blob.prototype, 'Blob');
-_makePrototypeMembersEnumerable(Blob.prototype, [
-  'size',
-  'type',
-  'slice',
-  'stream',
-  'text',
-  'arrayBuffer',
-  'textStream',
-  'bytes',
-]);
-_setPrototypeMemberLength(Blob.prototype, 'slice', 0);
-_setConstructorLength(File, 2);
-_setPrototypeToStringTag(File.prototype, 'File');
-_makePrototypeMembersEnumerable(File.prototype, ['name', 'lastModified']);
-_setConstructorLength(FileReader, 0);
-_setPrototypeToStringTag(FileReader.prototype, 'FileReader');
-for (const [name, value] of [
-  ['EMPTY', 0],
-  ['LOADING', 1],
-  ['DONE', 2],
-] as const) {
-  _defineReadonlyConstant(FileReader, name, value);
-  _defineReadonlyConstant(FileReader.prototype, name, value);
-}
-_makePrototypeMembersEnumerable(FileReader.prototype, [
-  'onloadstart',
-  'onprogress',
-  'onload',
-  'onabort',
-  'onerror',
-  'onloadend',
-  'readyState',
-  'result',
-  'error',
-  'readAsArrayBuffer',
-  'readAsBinaryString',
-  'readAsDataURL',
-  'readAsText',
-  'abort',
-]);
-_setPrototypeMemberLength(FileReader.prototype, 'readAsText', 1);
-_setConstructorLength(FileReaderSync, 0);
-_setPrototypeToStringTag(FileReaderSync.prototype, 'FileReaderSync');
-_makePrototypeMembersEnumerable(FileReaderSync.prototype, [
-  'readAsArrayBuffer',
-  'readAsBinaryString',
-  'readAsDataURL',
-  'readAsText',
-]);
-_setPrototypeMemberLength(FileReaderSync.prototype, 'readAsText', 1);
+patchWebIdlInterface(Blob, {
+  tag: 'Blob',
+  constructorLength: 0,
+  enumerablePrototypeMembers: [
+    'size',
+    'type',
+    'slice',
+    'stream',
+    'text',
+    'arrayBuffer',
+    'textStream',
+    'bytes',
+  ],
+  memberLengths: { slice: 0 },
+});
+patchWebIdlInterface(File, {
+  tag: 'File',
+  constructorLength: 2,
+  enumerablePrototypeMembers: ['name', 'lastModified'],
+});
+patchWebIdlInterface(FileReader, {
+  tag: 'FileReader',
+  constructorLength: 0,
+  constants: [
+    ['EMPTY', 0],
+    ['LOADING', 1],
+    ['DONE', 2],
+  ],
+  enumerablePrototypeMembers: [
+    'onloadstart',
+    'onprogress',
+    'onload',
+    'onabort',
+    'onerror',
+    'onloadend',
+    'readyState',
+    'result',
+    'error',
+    'readAsArrayBuffer',
+    'readAsBinaryString',
+    'readAsDataURL',
+    'readAsText',
+    'abort',
+  ],
+  memberLengths: { readAsText: 1 },
+});
+patchWebIdlInterface(FileReaderSync, {
+  tag: 'FileReaderSync',
+  constructorLength: 0,
+  enumerablePrototypeMembers: [
+    'readAsArrayBuffer',
+    'readAsBinaryString',
+    'readAsDataURL',
+    'readAsText',
+  ],
+  memberLengths: { readAsText: 1 },
+});
 // Register the Blob clone helper with encoding.ts so structuredClone can
 // clone Blob/File instances synchronously without a circular import.
 _registerBlobCloneHelper({

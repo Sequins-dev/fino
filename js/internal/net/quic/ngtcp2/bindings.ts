@@ -67,6 +67,7 @@ import {
   libraryCandidates,
   loadFirst,
 } from 'internal:ffi/library';
+import { readCStr } from 'internal:ffi/marshal';
 /**
  * Re-exports of the `fino:ffi` primitives that QUIC callers need alongside these
  * bindings.
@@ -726,15 +727,7 @@ export function requireNgtcp2(): ReturnType<typeof dlopen> {
  * const msg = readCStr(sym!.ngtcp2_strerror(-202) as ArrayBuffer); // "NOBUF"
  * ```
  */
-export function readCStr(ptr: ArrayBuffer): string {
-  const bytes: number[] = [];
-  for (let i = 0; ; i++) {
-    const b = Pointer.readU8(ptr, i);
-    if (b === 0) break;
-    bytes.push(b);
-  }
-  return new TextDecoder().decode(new Uint8Array(bytes));
-}
+export { readCStr };
 function loadedNgtcp2VersionNumber(): number {
   if (_lib === null) return 0;
   try {

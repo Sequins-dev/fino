@@ -122,6 +122,8 @@
  *
  */
 import { v4 as _uuidV4 } from 'fino:uuid';
+import { makeMembersEnumerable } from 'internal:globals/webidl';
+import { domainToAscii } from 'internal:net/punycode';
 import { Blob } from './blob.ts';
 // ---------------------------------------------------------------------------
 // Internal types
@@ -911,73 +913,8 @@ function _isSpecialScheme(scheme: string): boolean {
     scheme === 'file'
   );
 }
-function _adapt(delta: number, numPoints: number, firstTime: boolean): number {
-  delta = firstTime ? Math.floor(delta / 700) : delta >> 1;
-  delta += Math.floor(delta / numPoints);
-  let k = 0;
-  while (delta > 455) {
-    delta = Math.floor(delta / 35);
-    k += 36;
-  }
-  return k + Math.floor((36 * delta) / (delta + 38));
-}
-function _encodeDigit(digit: number): string {
-  return String.fromCharCode(digit + 22 + 75 * (digit < 26 ? 1 : 0));
-}
-function _punycodeLabel(label: string): string {
-  const points = Array.from(label, (ch) => ch.codePointAt(0)!);
-  if (points.every((cp) => cp < 128)) return label.toLowerCase();
-  let output = '';
-  let handled = 0;
-  for (const cp of points) {
-    if (cp < 128) {
-      output += String.fromCharCode(cp).toLowerCase();
-      handled++;
-    }
-  }
-  const basic = handled;
-  if (basic > 0) output += '-';
-  let n = 128;
-  let delta = 0;
-  let bias = 72;
-  while (handled < points.length) {
-    let m = Infinity;
-    for (const cp of points) if (cp >= n && cp < m) m = cp;
-    delta += (m - n) * (handled + 1);
-    n = m;
-    for (const cp of points) {
-      if (cp < n) delta++;
-      if (cp !== n) continue;
-      let q = delta;
-      for (let k = 36; ; k += 36) {
-        const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
-        if (q < t) break;
-        output += _encodeDigit(t + ((q - t) % (36 - t)));
-        q = Math.floor((q - t) / (36 - t));
-      }
-      output += _encodeDigit(q);
-      bias = _adapt(delta, handled + 1, handled === basic);
-      delta = 0;
-      handled++;
-    }
-    delta++;
-    n++;
-  }
-  return 'xn--' + output;
-}
 function _normalizeDomain(host: string): string {
-  // Fast path: a purely ASCII host needs no IDNA/punycode processing, only
-  // lowercasing. This avoids splitting into labels and allocating a code-point
-  // array per label for the common case (e.g. "localhost", "example.com").
-  let ascii = true;
-  for (let i = 0; i < host.length; i++) {
-    if (host.charCodeAt(i) > 127) {
-      ascii = false;
-      break;
-    }
-  }
-  if (ascii) return host.toLowerCase();
-  return host.split('.').map(_punycodeLabel).join('.').toLowerCase();
+  return domainToAscii(host, { lowercaseAscii: true });
 }
 function _parseIPv4Number(part: string): number | null {
   if (part === '') return null;
@@ -1875,10 +1812,4 @@ export class URL {
     }
   }
 }
-for (const name of ['createObjectURL', 'revokeObjectURL'] as const) {
-  const descriptor = Object.getOwnPropertyDescriptor(URL, name);
-  if (descriptor !== undefined) {
-    descriptor.enumerable = true;
-    Object.defineProperty(URL, name, descriptor);
-  }
-}
+makeMembersEnumerable(URL, ['createObjectURL', 'revokeObjectURL']);
