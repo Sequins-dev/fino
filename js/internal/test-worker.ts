@@ -39,7 +39,7 @@ import { env } from '../process.ts';
 import { SerialExecutor } from './serial-executor.ts';
 import { allowInternalForTests } from 'internal:loader-hooks';
 import { port } from 'fino:realm/self';
-import { runShutdownHooks } from 'internal:shutdown';
+import { hasShutdownHooks, runShutdownHooks } from 'internal:shutdown';
 import { _activeHandleCounts, onNextTurn } from 'internal:runtime/loop';
 import { installProcessExitHandler } from 'internal:process/exit';
 import {
@@ -98,6 +98,7 @@ const LIVE_HANDLES = [
   'procs',
   'completions',
   'vnodes',
+  'pendingInstalls',
   'atomicsWaiters',
   'offloads',
 ] as const;
@@ -139,6 +140,9 @@ function heldHandles(baseline: ReturnType<typeof _activeHandleCounts>): string[]
     // Only referenced reads and timers keep a Realm alive; name them plainly.
     if (extra > 0)
       held.push(`${name.replace(/^referenced(.)/, (_, c: string) => c.toLowerCase())}=${extra}`);
+  }
+  if (now.pendingV8Tasks && !baseline.pendingV8Tasks) {
+    held.push('pendingV8Tasks=true');
   }
   return held;
 }
@@ -221,6 +225,8 @@ export interface TestFileFinalOutput {
   output: TestOutputRecord[];
   /** `name=count` live handles still open {@link LEAK_GRACE_MS} after shutdown. */
   leakedHandles?: string[];
+  /** Error from shutdown hooks registered during completion ack or the leak grace. */
+  shutdownError?: string;
 }
 
 /** Parent acknowledgement that permits the worker Realm to exit. @internal */
@@ -519,9 +525,29 @@ export default async function runTestFile(
     await loopTimeout(Math.min(10, Math.max(1, leakDeadline - performance.now())));
     leaked = await settledHeldHandles(baseline);
   }
+  // Work that ran during the completion ack or leak grace may have registered
+  // new shutdown hooks (such as starting a child Realm). Drain them under the
+  // same per-hook deadline before returning when the Realm is about to exit
+  // normally, so bootstrap's unbounded shutdown cannot hang on them.
+  let lateShutdownError: string | undefined;
+  if (leaked.length === 0 && hasShutdownHooks()) {
+    try {
+      await runShutdownHooks({ hookTimeoutMs });
+    } catch (error) {
+      lateShutdownError = errorText(error);
+    }
+    leaked = await settledHeldHandles(baseline);
+  }
   reportLeftoverDiscards();
   const final: TestFileFinalOutput = { kind: 'fino:test:output', output: takeBetween() };
   if (leaked.length > 0) final.leakedHandles = leaked;
+  if (lateShutdownError !== undefined) {
+    final.shutdownError = lateShutdownError;
+    completion.shutdownError =
+      completion.shutdownError === undefined
+        ? lateShutdownError
+        : `${completion.shutdownError}\n${lateShutdownError}`;
+  }
   port.postMessage(final);
   // Later writes -- a leaked timer firing, say -- reach the coordinator's
   // process-boundary capture instead of a buffer nobody will read.

@@ -494,4 +494,159 @@ describe('fino test lifecycle', () => {
       },
     );
   });
+
+  it('bounds late shutdown hooks registered during leak grace in both modes', async (t) => {
+    await withTempProject(
+      {
+        'late-hang.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { registerShutdownHook } from 'internal:shutdown';",
+          "test('registers a hanging shutdown hook after completion', (t) => {",
+          '  setTimeout(() => {',
+          '    registerShutdownHook(() => new Promise(() => {}));',
+          '  }, 30);',
+          '  t.ok(true);',
+          '});',
+          '',
+        ].join('\n'),
+        'late-hook-leak.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { registerShutdownHook } from 'internal:shutdown';",
+          "test('late shutdown hook leaks a timer', (t) => {",
+          '  setTimeout(() => {',
+          '    registerShutdownHook(() => {',
+          '      setInterval(() => {}, 1_000);',
+          '    });',
+          '  }, 30);',
+          '  t.ok(true);',
+          '});',
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const hangRuns = [];
+        for (const mode of MODES) {
+          const started = performance.now();
+          const run = await runCli(['test', ...mode, '--timeout', '300', 'late-hang.test.ts'], {
+            cwd: dir,
+            env: { FINO_TEST_LEAK_GRACE_MS: '200' },
+          });
+          const elapsed = performance.now() - started;
+          hangRuns.push(run);
+          t.equal(run.result.code, 1, `${label(mode)}: hanging late hook fails the run`);
+          t.ok(
+            elapsed < 10_000,
+            `${label(mode)}: fails at hook timeout rather than waiting for stall threshold (${Math.round(elapsed)}ms)`,
+          );
+          t.match(
+            run.stdout,
+            /late-hang\.test\.ts shutdown failed: Error: a shutdown hook did not finish within 300ms/,
+            `${label(mode)}: reports the late shutdown timeout`,
+          );
+        }
+        t.equal(
+          normalise(hangRuns[0]!.stdout),
+          normalise(hangRuns[1]!.stdout),
+          'late shutdown timeout stdout matches in both modes',
+        );
+
+        const leakRuns = [];
+        for (const mode of MODES) {
+          const run = await runCli(['test', ...mode, 'late-hook-leak.test.ts'], {
+            cwd: dir,
+            env: { FINO_TEST_LEAK_GRACE_MS: '200' },
+          });
+          leakRuns.push(run);
+          t.equal(run.result.code, 1, `${label(mode)}: handle leaked by late hook fails the run`);
+          t.match(run.stdout, /^# timers=1$/m, `${label(mode)}: names the leaked timer`);
+          t.match(run.stdout, /^# leaked handles in 1 file\(s\)$/m, `${label(mode)}: summarised`);
+        }
+        t.equal(
+          normalise(leakRuns[0]!.stdout),
+          normalise(leakRuns[1]!.stdout),
+          'late hook leak stdout matches in both modes',
+        );
+      },
+    );
+  });
+
+  it('reports leaked server sockets alongside passing sibling files in both modes', async (t) => {
+    await withTempProject(
+      {
+        'a-server-leak.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "import { serve } from 'fino:net/http';",
+          "test('leaves an http server listening', (t) => {",
+          "  serve(() => new Response('ok'), { port: 0 });",
+          '  t.ok(true);',
+          '});',
+          '',
+        ].join('\n'),
+        'b-clean.test.ts': [
+          "import { test } from 'fino:test/test';",
+          "test('clean sibling runs and passes', (t) => t.ok(true));",
+          '',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const runs = [];
+        for (const mode of MODES) {
+          const run = await runCli(['test', ...mode, 'a-server-leak.test.ts', 'b-clean.test.ts'], {
+            cwd: dir,
+            env: { FINO_TEST_LEAK_GRACE_MS: '200' },
+          });
+          runs.push(run);
+          t.equal(run.result.code, 1, `${label(mode)}: server leak fails the run`);
+          t.ok(
+            run.stdout.includes('ok 1 - leaves an http server listening'),
+            `${label(mode)}: first file reported`,
+          );
+          t.ok(
+            run.stdout.includes('ok 2 - clean sibling runs and passes'),
+            `${label(mode)}: sibling file still ran`,
+          );
+          t.match(run.stdout, /^# reads=1$/m, `${label(mode)}: names the leaked server read`);
+          t.match(
+            run.stdout,
+            /^# a-server-leak\.test\.ts: reads=1$/m,
+            `${label(mode)}: summary names the leaking file`,
+          );
+        }
+        t.equal(normalise(runs[0]!.stdout), normalise(runs[1]!.stdout), 'stdout is identical');
+        t.equal(runs[0]!.stderr, runs[1]!.stderr, 'stderr is identical');
+      },
+    );
+  });
+
+  it('reports leaked handles from files with zero registered tests in every report order', async (t) => {
+    await withTempProject(
+      {
+        'empty-leak.test.ts': 'setInterval(() => {}, 1_000);\n',
+      },
+      async (dir) => {
+        for (const mode of MODES) {
+          for (const order of ['serial', 'completion'] as const) {
+            const run = await runCli(
+              ['test', ...mode, `--report-order=${order}`, 'empty-leak.test.ts'],
+              {
+                cwd: dir,
+                env: { FINO_TEST_LEAK_GRACE_MS: '200' },
+              },
+            );
+            t.equal(
+              run.result.code,
+              1,
+              `${label(mode)} (${order}): zero-test file leak fails the run`,
+            );
+            t.match(run.stdout, /^# timers=1$/m, `${label(mode)} (${order}): names the timer`);
+            t.match(
+              run.stdout,
+              /^# empty-leak\.test\.ts: timers=1$/m,
+              `${label(mode)} (${order}): summarised`,
+            );
+          }
+        }
+      },
+    );
+  });
 });
