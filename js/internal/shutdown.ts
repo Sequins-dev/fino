@@ -17,6 +17,7 @@
  *
  * @internal
  */
+import { onAbort, withDeadline } from 'internal:abort';
 import { timeout as loopTimeout } from 'internal:runtime/loop';
 /**
  * A shutdown callback: a function invoked once during `runShutdownHooks`.
@@ -163,31 +164,49 @@ export async function runShutdownHooks(options: RunShutdownHooksOptions = {}) {
   }
 }
 
+/** Schedule a deadline callback on the runtime loop timer and return an idempotent canceler. */
+function scheduleLoopTimeout(callback: () => void, delayMs: number): () => void {
+  const expiry = loopTimeout(delayMs);
+  let canceled = false;
+  void expiry.then(() => {
+    if (!canceled) callback();
+  });
+  return () => {
+    if (canceled) return;
+    canceled = true;
+    expiry.cancel();
+  };
+}
+
 /** Run one hook, bounded by `timeoutMs` when it is positive. */
 async function runHook(hook: ShutdownHook, timeoutMs: number): Promise<void> {
   if (timeoutMs <= 0) {
     await hook();
     return;
   }
-  const work = Promise.resolve().then(hook);
-  const expiry = loopTimeout(timeoutMs);
-  try {
-    const finished = await Promise.race([work.then(() => true), expiry.then(() => false)]);
-    if (finished) return;
-  } finally {
-    expiry.cancel();
-  }
-  // The hook keeps running; its eventual failure has nowhere to be reported.
-  work.catch(() => {});
   const onTimeout = hookOptions.get(hook)?.onTimeout;
-  try {
-    onTimeout?.();
-  } catch {
-    // Forced cleanup is best effort; the timeout itself is the failure.
-  }
-  throw new Error(
+  const timeoutReason = new Error(
     onTimeout === undefined
       ? `a shutdown hook did not finish within ${timeoutMs}ms`
       : `a shutdown hook did not finish within ${timeoutMs}ms and was forced to stop`,
+  );
+  await withDeadline(
+    (signal) => {
+      if (onTimeout !== undefined) {
+        onAbort(signal, () => {
+          try {
+            onTimeout();
+          } catch {
+            // Forced cleanup is best effort; the timeout itself is the failure.
+          }
+        });
+      }
+      return hook();
+    },
+    {
+      timeoutMs,
+      timeoutReason,
+      schedule: scheduleLoopTimeout,
+    },
   );
 }

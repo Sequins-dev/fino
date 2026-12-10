@@ -21,9 +21,8 @@
  * @internal
  */
 import { dlopen, Pointer } from 'fino:ffi';
-import type { DynamicLibrary } from 'fino:ffi';
 import { timespecParts } from 'internal:runtime/clock';
-import { readErrno } from 'internal:io/platform';
+import { LIBC, errnoFn, readErrno } from 'internal:io/platform';
 import { holdSignal, releaseSignal, suppressSignal } from 'internal:process';
 import {
   EV_ADD_ENABLE_CLEAR,
@@ -42,21 +41,20 @@ import {
   type LoopEvent,
 } from './loop-contract.ts';
 
-type KqueueLib = DynamicLibrary<{
-  kqueue: { parameters: []; result: 'i32' };
-  kevent: { parameters: ['i32', 'usize', 'i32', 'usize', 'i32', 'usize']; result: 'i32' };
-  close: { parameters: ['i32']; result: 'i32' };
-  __error: { parameters: []; result: 'pointer' };
-}>;
-
-let _lib: KqueueLib | null = null;
-function getLib(): KqueueLib {
-  return (_lib ??= dlopen('/usr/lib/libSystem.B.dylib', {
+function openLib() {
+  return dlopen(LIBC, {
     kqueue: { parameters: [], result: 'i32' },
     kevent: { parameters: ['i32', 'usize', 'i32', 'usize', 'i32', 'usize'], result: 'i32' },
     close: { parameters: ['i32'], result: 'i32' },
-    __error: { parameters: [], result: 'pointer' },
-  }));
+    [errnoFn]: { parameters: [], result: 'pointer' },
+  });
+}
+
+type KqueueLib = ReturnType<typeof openLib>;
+
+let _lib: KqueueLib | null = null;
+function getLib(): KqueueLib {
+  return (_lib ??= openLib());
 }
 
 // POSIX errno values

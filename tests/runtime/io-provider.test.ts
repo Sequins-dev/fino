@@ -25,7 +25,8 @@ const ERRNO_READER = 'internal/io/platform.ts';
 // the symbol as an object key and stay allowed.
 const ERRNO_GETTER =
   /['"](?:__error|__errno_location)['"]|\.(?:__error|__errno_location)\b|\bsymbols\s*(?:\?\.)?\[\s*errnoFn\s*\]/;
-// Only the io families declare the getter, so only they name errnoFn.
+// Only the io families and allowed direct-libc runtime modules declare the
+// errno getter, so only they may name errnoFn.
 const ERRNO_SYMBOL = /\berrnoFn\b/;
 const IO_FAMILIES = 'internal/io/';
 // Opening a C library by name, directly or through internal:ffi/library.
@@ -145,7 +146,8 @@ describe('internal:io families', () => {
     for (const file of await sources(fs, JS_ROOT)) {
       if (file === ERRNO_READER) continue;
       const text = decoder.decode(await fs.readFile(`${JS_ROOT}${file}`));
-      const namesSymbol = !file.startsWith(IO_FAMILIES) && ERRNO_SYMBOL.test(text);
+      const namesSymbol =
+        !file.startsWith(IO_FAMILIES) && !(file in DIRECT_LIBC_ALLOWED) && ERRNO_SYMBOL.test(text);
       if (ERRNO_GETTER.test(text) || namesSymbol) unexpected.push(file);
     }
     t.deepEqual(unexpected, [], 'call readErrno(lib) instead of re-deriving the errno getter');

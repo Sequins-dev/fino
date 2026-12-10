@@ -201,8 +201,107 @@ export const NumberCtor = Number;
 export const ErrorCtor = Error;
 /** Original `Uint8Array` constructor. @internal */
 export const Uint8ArrayCtor = Uint8Array;
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+/** Uncurried `TypedArray.prototype.byteLength` getter. @internal */
+export const Uint8ArrayByteLength = uncurryThis(
+  ObjectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength')!.get as (
+    this: Uint8Array,
+  ) => number,
+);
 /** Original `ArrayBuffer` constructor. @internal */
 export const ArrayBufferCtor = ArrayBuffer;
+
+/**
+ * Encode `value` to UTF-8 bytes using only captured intrinsics.
+ *
+ * Lone surrogates are replaced with U+FFFD. When `nullTerminate` is `true`, a
+ * trailing NUL byte is appended for direct FFI `char*` callers.
+ *
+ * @internal
+ */
+export function encodeUtf8Primordial(value: string, nullTerminate = false): Uint8Array {
+  const str = StringCtor(value);
+  const strLen = str.length;
+  let length = 0;
+  for (let i = 0; i < strLen; i++) {
+    const code = StringPrototypeCharCodeAt(str, i);
+    if (code < 128) length += 1;
+    else if (code < 2048) length += 2;
+    else if (code >= 55296 && code <= 56319 && i + 1 < strLen) {
+      const low = StringPrototypeCharCodeAt(str, i + 1);
+      if (low >= 56320 && low <= 57343) {
+        length += 4;
+        i++;
+      } else length += 3;
+    } else length += 3;
+  }
+  const bytes = new Uint8ArrayCtor(nullTerminate ? length + 1 : length);
+  let at = 0;
+  for (let i = 0; i < strLen; i++) {
+    let code = StringPrototypeCharCodeAt(str, i);
+    if (code >= 55296 && code <= 56319 && i + 1 < strLen) {
+      const low = StringPrototypeCharCodeAt(str, i + 1);
+      if (low >= 56320 && low <= 57343) {
+        code = 65536 + ((code - 55296) << 10) + (low - 56320);
+        i++;
+      } else code = 65533;
+    } else if (code >= 55296 && code <= 57343) code = 65533;
+    if (code < 128) bytes[at++] = code;
+    else if (code < 2048) {
+      bytes[at++] = 192 | (code >> 6);
+      bytes[at++] = 128 | (code & 63);
+    } else if (code < 65536) {
+      bytes[at++] = 224 | (code >> 12);
+      bytes[at++] = 128 | ((code >> 6) & 63);
+      bytes[at++] = 128 | (code & 63);
+    } else {
+      bytes[at++] = 240 | (code >> 18);
+      bytes[at++] = 128 | ((code >> 12) & 63);
+      bytes[at++] = 128 | ((code >> 6) & 63);
+      bytes[at++] = 128 | (code & 63);
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Decode the first `length` UTF-8 bytes of `bytes` into a JS string using only
+ * captured intrinsics. Invalid or truncated sequences decode to U+FFFD.
+ *
+ * @internal
+ */
+export function decodeUtf8Primordial(
+  bytes: Uint8Array,
+  length: number = Uint8ArrayByteLength(bytes),
+): string {
+  let out = '';
+  for (let i = 0; i < length; ) {
+    const lead = bytes[i]!;
+    let code = 65533;
+    let width = 1;
+    if (lead < 128) code = lead;
+    else if (lead >= 194 && lead < 224 && i + 1 < length) {
+      code = ((lead & 31) << 6) | (bytes[i + 1]! & 63);
+      width = 2;
+    } else if (lead >= 224 && lead < 240 && i + 2 < length) {
+      code = ((lead & 15) << 12) | ((bytes[i + 1]! & 63) << 6) | (bytes[i + 2]! & 63);
+      width = 3;
+    } else if (lead >= 240 && lead < 245 && i + 3 < length) {
+      code =
+        ((lead & 7) << 18) |
+        ((bytes[i + 1]! & 63) << 12) |
+        ((bytes[i + 2]! & 63) << 6) |
+        (bytes[i + 3]! & 63);
+      width = 4;
+    }
+    if (code >= 65536) {
+      code -= 65536;
+      out += StringFromCharCode(55296 + (code >> 10), 56320 + (code & 1023));
+    } else out += StringFromCharCode(code);
+    i += width;
+  }
+  return out;
+}
 /** Original `decodeURIComponent`. @internal */
 export const decodeURIComponentIntrinsic = decodeURIComponent;
 

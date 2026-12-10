@@ -173,7 +173,7 @@ export interface RealmOptions {
   remote?: boolean;
   /** Automatically reload the child when imported files change on disk. */
   watch?: boolean;
-  /** Run in REPL mode listening for `{ __eval, id, code }` control frames. */
+  /** Run in REPL mode listening for `EnvelopeKind.ReplEval` control frames. */
   repl?: boolean;
   /** JSON-serializable user configuration exposed via `internal:realm-bridge.getRealmData()`. */
   data?: unknown;

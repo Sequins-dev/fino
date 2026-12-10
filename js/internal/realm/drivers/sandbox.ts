@@ -9,19 +9,16 @@ import {
   forceSandboxContext,
   getSandboxPortWakeReadFd,
 } from 'internal:realm-native';
-import { RegExpPrototypeExec } from 'internal:primordials';
-import { os } from 'internal:process';
 import { EnvelopeKind } from 'internal:realm/envelope';
 import {
   createSandboxPort,
   postControlEvenIfClosed,
   type RealmPort,
 } from 'internal:realm/transport-port';
-import type {
-  ProcessSandboxNetworkRule,
-  ProcessSandboxOptions,
-  ProcessSandboxResources,
-} from '../../../process.ts';
+import {
+  validateSandboxRealmOptions,
+  type RealmSandboxOptions,
+} from 'internal:security/sandbox/validate';
 import {
   awaitThreadChild,
   callPayload,
@@ -32,114 +29,7 @@ import {
   type RealmDriverHooks,
 } from './contract.ts';
 
-/**
- * Strict Linux policy installed on a dedicated sandbox Realm thread.
- *
- * Uses cgroup v2 threaded controllers for CPU/cpuset/pids, Landlock for
- * filesystem rules, and seccomp for coarse syscall/network/process policy.
- */
-export type RealmSandboxOptions = Omit<
-  ProcessSandboxOptions,
-  'mode' | 'resources' | 'network' | 'process'
-> & {
-  /** Sandbox Realm policy is always strict and fails closed. */
-  mode: 'strict';
-  /** Thread-compatible cgroup v2 resource controls. */
-  resources?: Omit<ProcessSandboxResources, 'memoryBytes'> & {
-    /** Memory is a cgroup domain controller and cannot govern one thread. */
-    memoryBytes?: never;
-    /** Linux CPU list assigned through cgroup v2 cpuset, for example `0-3,6`. */
-    cpus?: string;
-  };
-  /** Coarse seccomp network policy without destination, port, or protocol filters. */
-  network?: {
-    outbound?: Array<Pick<ProcessSandboxNetworkRule, 'action'>>;
-    inbound?: Array<Pick<ProcessSandboxNetworkRule, 'action'>>;
-  };
-  /** Process creation is always disabled for an in-process sandbox Realm. */
-  process?: {
-    allowFork?: false;
-    allowExec?: false;
-    allowedBinaries?: [];
-  };
-};
-
-/** Validate sandbox Realm options before authorizing or creating the thread. @internal */
-export function validateSandboxRealmOptions(opts: {
-  sandbox?: RealmSandboxOptions;
-  watch?: boolean;
-  repl?: boolean;
-  otlpEndpoint?: string | false;
-}): void {
-  const sandbox = opts.sandbox;
-  if (sandbox === undefined) return;
-  if (sandbox.mode !== 'strict') {
-    throw new Error('fino:realm — sandbox Realms require sandbox.mode: strict');
-  }
-  if (opts.watch) {
-    throw new Error('fino:realm — watch is not supported with sandbox Realms');
-  }
-  if (opts.repl) {
-    throw new Error('fino:realm — repl is not supported with sandbox Realms');
-  }
-  if (typeof opts.otlpEndpoint === 'string') {
-    throw new Error(
-      'fino:realm — otlpEndpoint is not supported with sandbox Realms because telemetry background work is process-global',
-    );
-  }
-  if (sandbox.resources?.memoryBytes !== undefined) {
-    throw new Error(
-      'fino:realm — sandbox.resources.memoryBytes is process-wide and cannot be isolated to a Realm thread',
-    );
-  }
-  if (
-    sandbox.resources?.cpus !== undefined &&
-    (typeof sandbox.resources.cpus !== 'string' ||
-      RegExpPrototypeExec(/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/, sandbox.resources.cpus) === null)
-  ) {
-    throw new Error(
-      'fino:realm — sandbox.resources.cpus must use the Linux CPU list format, for example 0-3,6',
-    );
-  }
-  const processPolicy = sandbox.process as
-    | { allowExec?: boolean; allowFork?: boolean; allowedBinaries?: unknown[] }
-    | undefined;
-  if (processPolicy?.allowExec === true) {
-    throw new Error(
-      'fino:realm — sandbox.process.allowExec must be false because exec replaces the host process',
-    );
-  }
-  if ((processPolicy?.allowedBinaries?.length ?? 0) > 0) {
-    throw new Error(
-      'fino:realm — sandbox.process.allowedBinaries is unavailable because sandbox Realm exec is always denied',
-    );
-  }
-  if (processPolicy?.allowFork === true) {
-    throw new Error(
-      'fino:realm — sandbox.process.allowFork must be false because fork copies the host process',
-    );
-  }
-  for (const [direction, rules] of [
-    ['outbound', sandbox.network?.outbound],
-    ['inbound', sandbox.network?.inbound],
-  ] as const) {
-    for (let index = 0; index < (rules?.length ?? 0); index++) {
-      const rule = rules![index] as ProcessSandboxNetworkRule;
-      if (
-        (rule.destination !== undefined && rule.destination !== '*') ||
-        rule.port !== undefined ||
-        rule.protocol !== undefined
-      ) {
-        throw new Error(
-          `fino:realm — sandbox.network.${direction}[${index}] requires filtered networking; sandbox Realms currently enforce only coarse allow/deny`,
-        );
-      }
-    }
-  }
-  if (os !== 'linux') {
-    throw new Error('fino:realm — sandbox Realms require Linux');
-  }
-}
+export { validateSandboxRealmOptions, type RealmSandboxOptions };
 
 /** Construction input for `SandboxRealmDriver`. @internal */
 export interface SandboxDriverInit {

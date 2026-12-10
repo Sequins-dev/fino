@@ -65,6 +65,12 @@ export const EnvelopeKind = {
    * the payload is a `Uint8Array`.
    */
   Stdio: 16,
+  /** Evaluate source code inside a REPL Realm. Correlation is the request id; payload is the source string. */
+  ReplEval: 17,
+  /** Successful result of a `ReplEval`. Correlation is the request id; payload is the evaluated value. */
+  ReplEvalResult: 18,
+  /** Failed `ReplEval`. Correlation is the request id; payload describes the error (`{ message, stack? }`). */
+  ReplEvalError: 19,
 } as const;
 
 export type EnvelopeKindValue = (typeof EnvelopeKind)[keyof typeof EnvelopeKind];

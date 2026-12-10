@@ -19,7 +19,7 @@ const OTEL_MODULES = ['opentelemetry.ts', 'opentelemetry/', 'internal/openteleme
 /** OTel specifiers a module outside the OTel tree may import, and why. */
 const ALLOWED_IMPORTS: Record<string, readonly string[]> = {
   // CLI `--otel` wiring starts the SDK for the process.
-  'internal/bootstrap.ts': ['internal:opentelemetry/bootstrap', 'fino:opentelemetry'],
+  'internal/bootstrap/child.ts': ['internal:opentelemetry/bootstrap', 'fino:opentelemetry'],
   // OpenTelemetryReporter owns a dedicated SDK for evaluation results.
   'ai/eval.ts': ['fino:opentelemetry/sdk'],
 };

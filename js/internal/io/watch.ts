@@ -7,10 +7,11 @@
  * @internal
  */
 import { dlopen } from 'fino:ffi';
+import { LIBC, errnoFn } from 'internal:io/platform';
 import { os } from 'internal:process';
 
 function bind() {
-  return dlopen('libc.so.6', {
+  return dlopen(LIBC, {
     inotify_init1: {
       parameters: ['i32'],
       result: 'i32',
@@ -31,7 +32,7 @@ function bind() {
       parameters: ['i32'],
       result: 'i32',
     },
-    __errno_location: {
+    [errnoFn]: {
       parameters: [],
       result: 'pointer',
     },

@@ -11,7 +11,7 @@
  * @internal
  */
 import { dlopen } from 'fino:ffi';
-import type { DynamicLibrary } from 'fino:ffi';
+import { LIBC } from 'internal:io/platform';
 import { suppressSignal, unwatchSignal, watchSignal } from 'internal:process';
 import { elapsedMillis } from 'internal:runtime/clock';
 import {
@@ -29,28 +29,20 @@ interface PollWatch {
   userData: number;
 }
 
-type PollLib = DynamicLibrary<{
-  poll: { parameters: ['buffer', 'usize', 'i32']; result: 'i32' };
-  open: { parameters: ['buffer', 'i32', 'i32']; result: 'i32' };
-  read: { parameters: ['i32', 'buffer', 'usize']; result: 'isize' };
-  close: { parameters: ['i32']; result: 'i32' };
-}>;
+function openLib() {
+  return dlopen(LIBC, {
+    poll: { parameters: ['buffer', 'usize', 'i32'], result: 'i32' },
+    open: { parameters: ['buffer', 'i32', 'i32'], result: 'i32' },
+    read: { parameters: ['i32', 'buffer', 'usize'], result: 'isize' },
+    close: { parameters: ['i32'], result: 'i32' },
+  });
+}
+
+type PollLib = ReturnType<typeof openLib>;
 
 let _lib: PollLib | null = null;
 function getLib(): PollLib {
-  if (_lib !== null) return _lib;
-  for (const path of ['libc.so.6', 'libc.so', '/usr/lib/libSystem.B.dylib']) {
-    try {
-      _lib = dlopen(path, {
-        poll: { parameters: ['buffer', 'usize', 'i32'], result: 'i32' },
-        open: { parameters: ['buffer', 'i32', 'i32'], result: 'i32' },
-        read: { parameters: ['i32', 'buffer', 'usize'], result: 'isize' },
-        close: { parameters: ['i32'], result: 'i32' },
-      });
-      return _lib;
-    } catch {}
-  }
-  throw new Error('internal:runtime/poll — could not open the platform C library');
+  return (_lib ??= openLib());
 }
 
 const POLLIN = 1;

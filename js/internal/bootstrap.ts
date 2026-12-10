@@ -25,17 +25,11 @@
  *   event loop backend so background FFI threads can interrupt a sleeping
  *   poll.
  *
- * The module's one export is `driveLoop`, which registers a step/onDone
- * callback pair with the Rust host loop. The root realm's entry
- * (`internal/main.ts`) imports this module and then runs the CLI; child
- * realms evaluate it as their first step and the bootstrap takes over from
- * there: when `getEntryPath()` reports an entry module, it is dynamically
- * imported, port-based call/pool invocation modes are wired up for
- * default-exported functions, watch-mode reloads and shutdown hooks are
- * handled, and `driveLoop` is called with the child's own isDone/onDone
- * callbacks — so user entry modules never call `driveLoop` themselves.
- * Realms created with `repl: true` instead load `internal:repl-handler` and
- * answer `__eval` messages until terminated.
+ * The module exports `driveLoop`, which registers a step/onDone callback pair
+ * with the Rust host loop, and `bufferControlFrames`, which queues early
+ * runtime control frames until an asynchronous handler attaches. Child-entry
+ * execution delegates to `internal:bootstrap/child`, and REPL Realms delegate
+ * to `internal:bootstrap/repl`.
  *
  * ## Example
  *
@@ -78,8 +72,7 @@ import {
   usesProcessReadiness,
   recordRealmState,
 } from 'internal:scheduler-native';
-import { EnvelopeKind } from 'internal:realm/envelope';
-import { runtimeTracingTopic } from 'internal:diagnostics';
+import type { Envelope, EnvelopeKindValue } from 'internal:realm/envelope';
 import { wakeFd } from 'internal:async-runtime';
 import { registerRealmProfiling } from 'internal:process-profiler';
 import { env } from '../process.ts';
@@ -91,23 +84,7 @@ registerRealmProfiling();
 registerWakeSource(wakeFd);
 import './loader.ts';
 import { lookupOriginalPosition } from 'internal:loader-hooks';
-import {
-  getEntryPath,
-  isTerminated,
-  setEntryError,
-  getLoadedFsPaths,
-  requestReload,
-  getWatchMode,
-  getReplMode,
-  getRealmData,
-  getRealmBootstrapData,
-} from 'internal:realm-bridge';
-import { runShutdownHooks } from 'internal:shutdown';
-import {
-  finishRealmCoverage,
-  startRealmCoverage,
-  type CoverageRealmContext,
-} from 'internal:coverage';
+import { getEntryPath, getReplMode, getRealmBootstrapData } from 'internal:realm-bridge';
 import {
   setTimeout,
   clearTimeout,
@@ -177,9 +154,16 @@ import {
 } from '../globals/global.ts';
 import { FileReaderSync } from '../globals/blob.ts';
 import { isTlsAvailable } from './openssl/ssl.ts';
-import { createParentPort, postControl, type RealmPort } from 'internal:realm/transport-port';
+import { createParentPort, type RealmPort } from 'internal:realm/transport-port';
 import { attachParentRpcPort } from 'internal:parent-rpc';
 import { getWakeReadFd } from 'internal:thread-port';
+import {
+  startChildRealm,
+  type ControlFrameQueue,
+  type RuntimeBootstrapData,
+} from './bootstrap/child.ts';
+import { startReplRealm } from './bootstrap/repl.ts';
+
 interface StackFrame {
   getFileName?(): string | null;
   getScriptNameOrSourceURL?(): string | null;
@@ -188,15 +172,18 @@ interface StackFrame {
   getFunctionName?(): string | null;
   getMethodName?(): string | null;
 }
+
 type RuntimeGlobalThis = typeof globalThis & {
   reportError: (err: unknown) => void;
 };
 type RuntimeErrorConstructor = ErrorConstructor & {
   prepareStackTrace?: (err: Error, callSites: StackFrame[]) => string;
 };
+
 const runtimeGlobalThis = globalThis as RuntimeGlobalThis;
 setSchedulerPollingRequired(_schedulerPollingRequired);
 const runtimeError = Error as RuntimeErrorConstructor;
+
 // Wrap Atomics.waitAsync so alive() can track pending async waits and keep
 // the event loop alive until they settle. V8 resolves waitAsync via foreground
 // tasks (drained by drainMicrotasks/pump_message_loop), but
@@ -229,6 +216,7 @@ if (typeof Atomics !== 'undefined' && typeof Atomics.waitAsync === 'function') {
     configurable: true,
   });
 }
+
 const globalEventTarget = new EventTarget();
 function defineGlobal(name: string, value: unknown, enumerable = false): void {
   ObjectDefineProperty(globalThis, name, {
@@ -238,6 +226,7 @@ function defineGlobal(name: string, value: unknown, enumerable = false): void {
     configurable: true,
   });
 }
+
 const _globalBindings: Record<string, unknown> = {
   Event,
   CustomEvent,
@@ -304,11 +293,13 @@ const _globalBindings: Record<string, unknown> = {
   queueMicrotask,
   Performance,
 };
+
 const _globalBindingNames = ObjectKeys(_globalBindings);
 for (let i = 0; i < _globalBindingNames.length; i++) {
   const name = _globalBindingNames[i]!;
   defineGlobal(name, _globalBindings[name], name === 'fetch');
 }
+
 const performanceGlobalDescriptor = ObjectGetOwnPropertyDescriptor(
   {
     get performance() {
@@ -366,6 +357,7 @@ ObjectDefineProperty(globalThis, 'navigator', {
 defineGlobal('reportError', function reportError(err: unknown) {
   runtimeGlobalThis.console?.error('Unhandled error:', err);
 });
+
 function formatCallSite(callSite: StackFrame): string {
   let source = callSite.getFileName?.() ?? callSite.getScriptNameOrSourceURL?.() ?? null;
   let line = callSite.getLineNumber?.() ?? null;
@@ -382,6 +374,7 @@ function formatCallSite(callSite: StackFrame): string {
   const location = source && line && column ? `${source}:${line}:${column}` : '<anonymous>';
   return functionName ? `    at ${functionName} (${location})` : `    at ${location}`;
 }
+
 runtimeError.prepareStackTrace = function prepareStackTrace(
   err: Error,
   callSites: StackFrame[],
@@ -390,6 +383,41 @@ runtimeError.prepareStackTrace = function prepareStackTrace(
   if (!Array.isArray(callSites) || callSites.length === 0) return header;
   return header + '\n' + callSites.map(formatCallSite).join('\n');
 };
+
+/**
+ * Queue incoming control frames of `kind` until `attach(onFrame)` installs the
+ * real handler, then replay buffered frames in arrival order via a microtask
+ * and switch to direct dispatch.
+ *
+ * @internal
+ */
+export function bufferControlFrames(port: RealmPort, kind: EnvelopeKindValue): ControlFrameQueue {
+  const queued: Array<{ envelope: Envelope; value: unknown }> = [];
+  let handler: ((envelope: Envelope, value: unknown) => void) | null = null;
+  port._addControlHandler((envelope, value) => {
+    if (envelope.kind !== kind) return false;
+    if (handler === null) {
+      queued.push({ envelope, value });
+    } else {
+      handler(envelope, value);
+    }
+    return true;
+  });
+  return {
+    get attached(): boolean {
+      return handler !== null;
+    },
+    attach(onFrame) {
+      handler = onFrame;
+      if (queued.length === 0) return;
+      const pending = queued.splice(0);
+      Promise.resolve().then(() => {
+        for (const frame of pending) onFrame(frame.envelope, frame.value);
+      });
+    },
+  };
+}
+
 /**
  * Registers a step/onDone callback pair with the Rust host loop.
  *
@@ -484,30 +512,11 @@ export function driveLoop(
   }
   runLoop(step, onDone);
 }
+
 // ---------------------------------------------------------------------------
-// Child Realm auto-setup
+// Child & REPL Realm handoff
 // ---------------------------------------------------------------------------
-// When this module is evaluated inside a child Realm context, `getEntryPath()`
-// returns the entry module path stored in the child's FinoState. We use it to
-// dynamically import the entry module and wire up the child's driveLoop, so
-// user entry modules don't need to call driveLoop themselves.
-//
-// If the child has a port, and the entry module default-exports a function,
-// the bootstrap automatically wires up call-mode: it listens for a
-// { __call, data } message, invokes the function, and posts the result back.
-// If the entry has no default function export, the child stays alive (for
-// multi-event messaging) until the parent calls terminate().
 const _childEntry = getEntryPath() as string | undefined;
-interface RuntimeBootstrapData {
-  cliOtel?: {
-    endpoint?: string;
-    script?: string;
-    debug?: boolean;
-  };
-  sandbox?: unknown;
-  coverage?: CoverageRealmContext;
-  deterministic?: import('./runtime/deterministic-effects.ts').DeterministicEffectsConfig;
-}
 const _runtimeBootstrapData = (() => {
   const raw = (getRealmBootstrapData as () => string | undefined)();
   if (raw === undefined) return undefined;
@@ -517,6 +526,7 @@ const _runtimeBootstrapData = (() => {
     return undefined;
   }
 })();
+
 // A realm reached over a wake pipe (every reactor-pooled and process realm)
 // talks to its parent through a realm port. A root realm has none.
 const _threadWakeReadFd = getWakeReadFd() as number;
@@ -528,393 +538,33 @@ if (_childPort !== undefined) {
 // Expose the child port as `realmPort` on globalThis so entry modules can
 // add their own message listeners (e.g. for port-transfer fixtures).
 (globalThis as Record<string, unknown>).realmPort = _childPort;
-if (_childEntry) {
-  startRealmCoverage(_runtimeBootstrapData?.coverage);
-  let _childDone = false;
-  let _entryFailed = false;
-  // Set when the parent sends { __terminate: true } via the port.  Used in
-  // watch mode (where _childDone is not checked) so terminate() unblocks
-  // _childIsDone() the same way requestReload() does.
-  let _externalTerminate = false;
-  // Start the port early so control frames — a termination request, or a call
-  // that arrives before the entry module finishes loading — are observed during
-  // module loading. An early call is queued and replayed once its handler is up.
-  let _earlyCall: { args?: unknown[]; trace?: Record<string, string> } | null = null;
-  let _callHandlerInstalled = false;
-  if (_childPort !== undefined) {
-    _childPort.start();
-    _childPort._addControlHandler((envelope, value) => {
-      if (envelope.kind === EnvelopeKind.Terminate) {
-        _childDone = true;
-        _externalTerminate = true;
-        return true;
-      }
-      if (envelope.kind === EnvelopeKind.Call && !_callHandlerInstalled) {
-        _earlyCall = (value ?? {}) as { args?: unknown[]; trace?: Record<string, string> };
-        return true;
-      }
-      return false;
-    });
-  }
-  // CLI OTel providers are context-scoped, so the spawner cannot install them
-  // across the realm boundary - the child must wrap its own entry import.
-  // Runtime bootstrap metadata carries the endpoint without using user data.
-  async function _loadChildEntry(): Promise<{
-    default?: unknown;
-  }> {
-    let sandboxPolicy = _runtimeBootstrapData?.sandbox;
-    let cliOtel = _runtimeBootstrapData?.cliOtel;
-    const deterministic = _runtimeBootstrapData?.deterministic;
-    if (deterministic !== undefined) {
-      const { installDeterministicEffects } =
-        await import('internal:runtime/deterministic-effects');
-      installDeterministicEffects(deterministic);
-    }
-    if (sandboxPolicy !== undefined) {
-      const { installSandboxRealmPolicy } = await import('internal:security/sandbox/realm');
-      installSandboxRealmPolicy(
-        sandboxPolicy as import('./security/sandbox/plan.ts').SandboxPolicy,
-      );
-    }
-    const raw = (getRealmData as () => string | undefined)();
-    if (sandboxPolicy === undefined && cliOtel === undefined && raw !== undefined) {
-      try {
-        cliOtel = (
-          JSONParse(raw) as {
-            cliOtel?: typeof cliOtel;
-          }
-        ).cliOtel;
-      } catch {}
-    }
-    if (cliOtel && typeof cliOtel.endpoint === 'string' && cliOtel.endpoint) {
-      const { createCliOtelRuntime } = await import('internal:opentelemetry/bootstrap');
-      const { runWithTracerProvider, runWithLoggerProvider, runWithMeterProvider } =
-        await import('fino:opentelemetry');
-      const debug =
-        cliOtel.debug === true ||
-        (typeof env.FINO_OTEL_DEBUG === 'string' && env.FINO_OTEL_DEBUG.trim() === '1');
-      const rt = await createCliOtelRuntime(
-        cliOtel.endpoint,
-        cliOtel.script ?? _childEntry!,
-        debug,
-      );
-      return runWithTracerProvider(rt.tracerProvider, () =>
-        runWithLoggerProvider(rt.loggerProvider, () =>
-          runWithMeterProvider(rt.meterProvider, () => import(_childEntry!)),
-        ),
-      );
-    }
-    return import(_childEntry!);
-  }
-  _loadChildEntry().then(
-    function _onChildEntryDone(mod: { default?: unknown }) {
-      // A default-exported Task (branded via Symbol.for('fino.task')) exposes
-      // its worker dispatcher as the Realm.call() target.
-      let _entryCallable: ((...args: unknown[]) => unknown) | undefined;
-      if (typeof mod.default === 'function') {
-        _entryCallable = mod.default as (...args: unknown[]) => unknown;
-      } else if (
-        mod.default !== null &&
-        typeof mod.default === 'object' &&
-        (mod.default as Record<PropertyKey, unknown>)[Symbol.for('fino.task')] === true
-      ) {
-        _entryCallable = (
-          mod.default as {
-            worker(): (...args: unknown[]) => unknown;
-          }
-        ).worker();
-      }
-      if (_childPort !== undefined && _entryCallable !== undefined) {
-        // Call mode: answer a Call frame by invoking the default export once and
-        // replying with its result. _childDone is set after the function
-        // returns; do NOT set it here.
-        const _fn = _entryCallable;
-        // `realm.serve` traces this Realm answering its parent's call; a
-        // parent with telemetry sends its span context as `trace`.
-        const _serveOp = runtimeTracingTopic<{ parent?: Record<string, string> }>('realm', 'serve');
-        const _invoke = (frame: { args?: unknown[]; trace?: Record<string, string> }): void => {
-          const args = frame.args ?? [];
-          const run = () => _fn(...args);
-          new Promise<unknown>((res) =>
-            res(
-              _serveOp.hasSubscribers
-                ? _serveOp.trace(frame.trace ? { parent: frame.trace } : {}, run)
-                : run(),
-            ),
-          ).then(
-            function _callOk(result: unknown) {
-              postControl(_childPort!, EnvelopeKind.CallResult, 0, result);
-              _childDone = true;
-            },
-            function _callErr(err: unknown) {
-              postControl(_childPort!, EnvelopeKind.CallError, 0, {
-                message: String(err),
-                name: err instanceof Error ? err.name : undefined,
-                stack: err instanceof Error ? err.stack : undefined,
-              });
-              _childDone = true;
-            },
-          );
-        };
-        _childPort._addControlHandler((envelope, value) => {
-          if (envelope.kind !== EnvelopeKind.Call) return false;
-          _invoke((value ?? {}) as { args?: unknown[]; trace?: Record<string, string> });
-          return true;
-        });
-        // Stop the early-call queue and replay anything it captured.
-        _callHandlerInstalled = true;
-        if (_earlyCall !== null) {
-          const replay = _earlyCall;
-          _earlyCall = null;
-          Promise.resolve().then(() => _invoke(replay));
-        }
-      } else {
-        // Normal completion: entry module's top-level code (and any TLA) finished.
-        // If an entry module wants to stay alive for multi-event messaging, it
-        // must use a top-level `await` that doesn't resolve until done.
-        _childDone = true;
-      }
-    },
-    function _onChildEntryError(err: unknown) {
-      _entryFailed = true;
-      try {
-        const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
-        (setEntryError as (m: string) => void)(msg);
-      } catch (e) {
-        runtimeGlobalThis.console?.error('[_onChildEntryError] setEntryError threw:', e);
-      }
-      _childDone = true;
-    },
-  );
-  const _watchMode = (getWatchMode as () => boolean)();
-  // References held so _childIsDone() can tear them down on external terminate().
-  let _watcherRef: {
-    close(): void;
-  } | null = null;
-  let _watchPollRef: ReturnType<typeof setInterval> | null = null;
-  let _portClosed = false;
-  // Mirror the root CLI's shutdown semantics (main.ts startShutdown): when the
-  // entry completes, run this realm's shutdown hooks so long-lived services
-  // (e.g. an OTel SDK's periodic readers) stop keeping the loop alive.
-  let _shutdownStarted = false;
-  let _shutdownDone = false;
-  function _startChildShutdown() {
-    if (_shutdownStarted) return;
-    _shutdownStarted = true;
-    void (async function _finishChildRealm() {
-      try {
-        await runShutdownHooks();
-      } catch (err) {
-        // Root-CLI parity: a shutdown-hook failure fails the run, but never
-        // displaces an earlier entry error.
-        if (!_entryFailed) {
-          try {
-            const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
-            (setEntryError as (m: string) => void)(msg);
-          } catch {}
-        }
-      }
-      try {
-        await finishRealmCoverage(
-          _childPort === undefined
-            ? undefined
-            : (shard: unknown) => postControl(_childPort, EnvelopeKind.Coverage, 0, shard),
-        );
-      } catch (err) {
-        if (!_entryFailed) {
-          try {
-            const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
-            (setEntryError as (m: string) => void)(msg);
-          } catch {}
-        }
-      }
-      _shutdownDone = true;
-    })();
-  }
-  driveLoop(
-    function _childIsDone() {
-      // In watch mode the realm stays alive after the entry completes so the
-      // file-watcher loop can keep driving kqueue/inotify events.  Exit is
-      // triggered by: requestReload() (sets state.terminated), or
-      // { __terminate: true } over the port (sets _externalTerminate).
-      const entryDone = _watchMode
-        ? _externalTerminate || (isTerminated() as boolean)
-        : _childDone || (isTerminated() as boolean);
-      if (entryDone && !_shutdownStarted) _startChildShutdown();
-      const done = entryDone && _shutdownDone;
-      if (done) {
-        // Tear down the watcher and poll interval so alive() drains to false
-        // and the child's step loop can exit cleanly.  This handles both the
-        // external-terminate path (parent called terminate()) and the
-        // watcher-initiated reload path (watcher already cleared these itself).
-        if (_watchPollRef !== null) {
-          clearInterval(_watchPollRef);
-          _watchPollRef = null;
-        }
-        if (_watcherRef !== null) {
-          _watcherRef.close();
-          _watcherRef = null;
-        }
-        if (!_portClosed && _childPort !== undefined) {
-          // Close the port to cancel any pending loop.readable() so that
-          // alive() can return false and the loop can exit cleanly.
-          _portClosed = true;
-          _childPort.close();
-        }
-      }
-      return done;
-    },
-    function _childOnDone() {},
-    // A call-mode Realm is a one-shot execution container. Once its call,
-    // shutdown hooks, and coverage have completed, ambient handles cannot own
-    // the container indefinitely; disposing the isolate releases them. Script
-    // Realms retain ordinary event-loop liveness until explicitly terminated;
-    // an explicit terminate() request ends them the same way once shutdown
-    // hooks have run, even while timers or other handles are still pending.
-    () => _callHandlerInstalled || _externalTerminate,
-  );
-  // ---------------------------------------------------------------------------
-  // Watch mode — file-change reload loop
-  // ---------------------------------------------------------------------------
-  // Started as a fire-and-forget task when the child realm has watch_mode=true.
-  // The Watcher import is dynamic so non-watch realms never pay the module cost.
-  // Lives inside if (_childEntry !== undefined) so it shares scope with
-  // _watcherRef / _watchPollRef that _childIsDone() uses for teardown.
-  if (_watchMode) {
-    void (async function _watchLoop() {
-      const { Watcher } = (await import('fino:file/watch')) as {
-        Watcher: new () => {
-          watch(p: string): Promise<void>;
-          close(): void;
-          [Symbol.asyncIterator](): AsyncIterator<{
-            path: string;
-            type: string;
-          }>;
-        };
-      };
-      const watcher = new Watcher();
-      const watched = new Set<string>();
-      function _refreshWatchPaths() {
-        for (const p of (getLoadedFsPaths as () => string[])()) {
-          if (!watched.has(p)) {
-            watched.add(p);
-            // Reload is edge-triggered on any later change, so the watch does
-            // not have to be armed before this returns.
-            void watcher.watch(p);
-          }
-        }
-      }
-      _refreshWatchPaths();
-      const _poll = setInterval(_refreshWatchPaths, 200);
-      // Expose to _childIsDone() for external-terminate cleanup.
-      _watcherRef = watcher;
-      _watchPollRef = _poll;
-      let _pending: ReturnType<typeof setTimeout> | null = null;
-      for await (const ev of watcher) {
-        if (!watched.has(ev.path)) continue;
-        if (_pending !== null) clearTimeout(_pending);
-        _pending = setTimeout(function _doReload() {
-          _pending = null;
-          _watchPollRef = null;
-          clearInterval(_poll);
-          _watcherRef = null;
-          watcher.close();
-          (requestReload as () => void)();
-        }, 50);
-      }
-    })();
-  }
+
+function reportConsoleError(message: string, err: unknown): void {
+  runtimeGlobalThis.console?.error(message, err);
 }
-// ---------------------------------------------------------------------------
-// REPL mode — activated when the child realm was created with `repl: true`.
-// ---------------------------------------------------------------------------
-// The parent drives the REPL by sending { __eval, id, code } messages and
-// receives { __eval_result, id, value } or { __eval_error, id, ... } in reply.
-// The realm stays alive until the parent sends { __terminate: true }.
+
+if (_childEntry) {
+  startChildRealm({
+    entry: _childEntry,
+    port: _childPort,
+    bootstrapData: _runtimeBootstrapData,
+    driveLoop,
+    bufferControlFrames,
+    // Keep the dynamic `import()` inside `internal:bootstrap` so the Rust
+    // loader identifies this module as the referrer for creator-authority checks.
+    importEntry: (specifier) => import(specifier),
+    reportConsoleError,
+  });
+}
+
 if ((getReplMode as () => boolean)()) {
-  let _replDone = false;
-  const _earlyEvals: unknown[] = [];
-  let _replHandlerInstalled = false;
-  if (_childPort !== undefined) {
-    _childPort.start();
-    _childPort._addControlHandler((envelope) => {
-      if (envelope.kind !== EnvelopeKind.Terminate) return false;
-      _replDone = true;
-      return true;
-    });
-    _childPort.addEventListener('message', function _replEarlyHandler(ev) {
-      const msg = (ev as MessageEvent).data;
-      if (!msg || typeof msg !== 'object') return;
-      if (
-        !_replHandlerInstalled &&
-        (
-          msg as {
-            __eval?: boolean;
-          }
-        ).__eval === true
-      ) {
-        // Queue early __eval messages until the handler is ready; replay after install.
-        _earlyEvals.push(msg);
-      }
-    });
-  }
-  // Lazily import the REPL handler so the inspector is only wired up in REPL realms.
-  import('internal:repl-handler').then(
-    function _replHandlerLoaded(mod: Record<string, unknown>) {
-      const handleEval = mod['handleEval'] as (msg: {
-        id: number;
-        code: string;
-        port: MessagePort;
-      }) => void;
-      if (_childPort !== undefined) {
-        _childPort.addEventListener('message', function _replMessageHandler(ev) {
-          const msg = (ev as MessageEvent).data;
-          if (!msg || typeof msg !== 'object') return;
-          if (
-            (
-              msg as {
-                __eval?: boolean;
-              }
-            ).__eval === true
-          ) {
-            (ev as MessageEvent).stopImmediatePropagation?.();
-            handleEval({
-              id: (
-                msg as {
-                  id: number;
-                }
-              ).id,
-              code: (
-                msg as {
-                  code: string;
-                }
-              ).code,
-              port: _childPort as MessagePort,
-            });
-          }
-        });
-        _replHandlerInstalled = true;
-        const _toReplay = _earlyEvals.splice(0);
-        if (_toReplay.length > 0) {
-          Promise.resolve().then(function _replReplay() {
-            for (const m of _toReplay) {
-              _childPort!.dispatchEvent(new MessageEvent('message', { data: m }));
-            }
-          });
-        }
-      }
-    },
-    function _replHandlerError(err: unknown) {
-      runtimeGlobalThis.console?.error('[repl] failed to load handler:', err);
-      _replDone = true;
-    },
-  );
-  driveLoop(
-    function _replIsDone() {
-      const done = _replDone || (isTerminated() as boolean);
-      if (done) _childPort?.close();
-      return done;
-    },
-    function _replOnDone() {},
-  );
+  startReplRealm({
+    port: _childPort,
+    driveLoop,
+    bufferControlFrames,
+    // Keep the dynamic `import('internal:repl-handler')` inside
+    // `internal:bootstrap` so the Rust loader clears `bootstrapping`.
+    importReplHandler: () => import('internal:repl-handler'),
+    reportConsoleError,
+  });
 }
