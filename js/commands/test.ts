@@ -190,6 +190,8 @@ interface PreparedParallelTest {
   finished: Promise<FileFinish | null>;
   /** Settles when the worker has returned or its Realm has exited. */
   settled: Promise<void>;
+  /** Mark the file's Realm lost, fail remaining groups, and stop it now. */
+  abandon(error: string): void;
   /** Stop the file's Realm now. */
   terminate(): void;
 }
@@ -281,6 +283,15 @@ async function prepareParallelFile(
       return;
     }
     if (message?.kind === 'fino:test:output') {
+      if (message.shutdownError !== undefined) {
+        workerCompletion = {
+          ...(workerCompletion ?? { kind: 'fino:test:complete' }),
+          shutdownError:
+            workerCompletion?.shutdownError === undefined
+              ? message.shutdownError
+              : `${workerCompletion.shutdownError}\n${message.shutdownError}`,
+        };
+      }
       resolveFinished({
         output: [...(workerCompletion?.output ?? []), ...message.output],
         ...(message.leakedHandles === undefined ? {} : { leakedHandles: message.leakedHandles }),
@@ -353,6 +364,13 @@ async function prepareParallelFile(
     },
   );
 
+  const abandon = (error: string): void => {
+    startFailure ??= error;
+    canStart = false;
+    failPending(error);
+    realm.terminate({ force: true });
+  };
+
   return {
     file,
     registeredTests,
@@ -360,6 +378,7 @@ async function prepareParallelFile(
     completionReported,
     finished,
     settled: Promise.race([callOutcome, completionOutcome]).then(() => undefined),
+    abandon,
     terminate: () => realm.terminate({ force: true }),
     async execute(
       index: number,
@@ -440,10 +459,7 @@ async function prepareParallelFile(
         const error =
           `${file.display} test Realm did not report progress for group ${index} within ${deadline}ms (last: ${lastProgress})` +
           (pool === null ? '' : `; reactor pool ${JSON.stringify(pool)}`);
-        startFailure ??= error;
-        canStart = false;
-        failPending(error);
-        realm.terminate({ force: true });
+        abandon(error);
         return {
           file,
           result: {
@@ -642,6 +658,8 @@ interface FileTeardown {
   records: TestOutputRecord[];
   /** Live handles the file left open; its Realm has been stopped. */
   leakedHandles?: string[];
+  /** Lifecycle error when teardown missed its deadline and had to be forced. */
+  teardownError?: string;
 }
 
 /** A runner comment inside a file's output, written verbatim. */
@@ -677,6 +695,7 @@ async function fileTeardown(
             `${tapName(test.file.display)} output after its last group was not collected: its Realm did not finish within ${deadlineMs}ms and was stopped`,
           ),
         ],
+        teardownError: `${test.file.display} test Realm did not finish teardown within ${deadlineMs}ms; stopped it`,
       };
     }
     if (finish === null) return { records: [] };
@@ -1019,10 +1038,12 @@ async function runFileRealms(
     // settles; naming it is the difference between "the run hung" and a file
     // to go look at.
     interface InFlightGroup {
+      file: ParallelTestFile;
       label: string;
       stage: string;
       startedAt: number;
       deadline: number;
+      abandon: (error: string) => void;
       force: (result: ParallelTestResult) => void;
     }
     const inFlight = new Map<number, InFlightGroup>();
@@ -1065,8 +1086,10 @@ async function runFileRealms(
         const pool = reactorPoolStats();
         if (pool !== null) write(`# reactor pool: ${JSON.stringify(pool)}`);
         reportReadinessTrace(group.label);
+        const error = `${group.label} did not report within ${groupDeadline}ms (stage ${group.stage})`;
+        group.abandon(error);
         group.force({
-          file: { display: group.label, specifier: group.label },
+          file: group.file,
           result: {
             output: [],
             diagnostics: [],
@@ -1074,7 +1097,7 @@ async function runFileRealms(
             passed: 0,
             failed: 0,
             skipped: 0,
-            error: `${group.label} did not report within ${groupDeadline}ms (stage ${group.stage})`,
+            error,
           },
         });
       }
@@ -1117,11 +1140,15 @@ async function runFileRealms(
     const fileOutputs: FileOutput[] = [];
     const claimFiles: number[] = [];
     let trailingWritten = 0;
-    // A file's teardown output, noting a leak for the summary.
-    const teardown = async (test: PreparedParallelTest): Promise<TestOutputRecord[]> => {
-      const { records, leakedHandles } = await fileTeardown(test, options);
+    // A file's teardown output, noting a leak or forced stop for the summary.
+    const teardown = async (
+      test: PreparedParallelTest,
+      fileIndex: number,
+    ): Promise<TestOutputRecord[]> => {
+      const { records, leakedHandles, teardownError } = await fileTeardown(test, options);
       if (leakedHandles !== undefined)
         leaks.push({ file: test.file.display, handles: leakedHandles });
+      if (teardownError !== undefined) lifecycleByFile[fileIndex]?.push(teardownError);
       return records;
     };
     // Output a file wrote outside any group: after its last group, or before
@@ -1135,9 +1162,10 @@ async function runFileRealms(
     };
     const writeTrailingThrough = async (fileIndex: number): Promise<void> => {
       while (trailingWritten <= fileIndex && trailingWritten < fileOutputs.length) {
-        const { test } = fileOutputs[trailingWritten]!;
+        const index = trailingWritten;
+        const { test } = fileOutputs[index]!;
         trailingWritten++;
-        writeFileOutput(test.file.display, await teardown(test));
+        writeFileOutput(test.file.display, await teardown(test, index));
         progress();
       }
     };
@@ -1186,13 +1214,30 @@ async function runFileRealms(
       const files: Promise<void>[] = [];
       for await (const { claim, result } of channel) {
         reported++;
-        const file = fileOutputs[claimFiles[claim]!]!;
+        const fileIndex = claimFiles[claim]!;
+        const file = fileOutputs[fileIndex]!;
         file.results.push(result);
         if (file.lastClaim !== claim) continue;
         files.push(
-          teardown(file.test).then((trailing) => {
+          teardown(file.test, fileIndex).then((trailing) => {
             written = written.then(() => {
               for (const entry of file.results.splice(0)) writeGroup(entry);
+              writeFileOutput(file.test.file.display, trailing);
+              progress();
+            });
+            return written;
+          }),
+        );
+      }
+      // Files that registered no groups (for example, excluded by --filter)
+      // never enter the channel, so tear them down too so their trailing
+      // output and leaked handles are reported just as in serial order.
+      for (let fileIndex = 0; fileIndex < fileOutputs.length; fileIndex++) {
+        const file = fileOutputs[fileIndex]!;
+        if (file.lastClaim !== -1) continue;
+        files.push(
+          teardown(file.test, fileIndex).then((trailing) => {
+            written = written.then(() => {
               writeFileOutput(file.test.file.display, trailing);
               progress();
             });
@@ -1268,10 +1313,12 @@ async function runFileRealms(
           const { promise: forced, resolve: forceGroup } =
             Promise.withResolvers<ParallelTestResult>();
           const tracked: InFlightGroup = {
+            file: test.file,
             label: groupLabel,
             stage: 'scheduled',
             startedAt: performance.now(),
             deadline: groupDeadline,
+            abandon: (error) => test.abandon(error),
             force: forceGroup,
           };
           inFlight.set(resolver.index, tracked);

@@ -72,6 +72,14 @@ interface RunShutdownHooksOptions {
 const shutdownHooks: ShutdownHook[] = [];
 const hookOptions = new WeakMap<ShutdownHook, ShutdownHookOptions>();
 /**
+ * Whether any shutdown hook is currently registered and waiting to run.
+ *
+ * @internal
+ */
+export function hasShutdownHooks(): boolean {
+  return shutdownHooks.length > 0;
+}
+/**
  * Register a function to run during runtime shutdown.
  *
  * The hook may be synchronous or async and runs once, in reverse-registration
