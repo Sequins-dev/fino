@@ -70,6 +70,7 @@
 import { drainMicrotasks, hasPendingV8Tasks, offload as hostOffload } from 'internal:async-context';
 import type { VirtualTimerQueue } from 'internal:runtime/virtual-timers';
 import * as backend from 'internal:runtime/loop-backend';
+import { KeyedWaiters, type Reject, type Resolve } from 'internal:runtime/keyed-waiters';
 import {
   currentWorkloadOwner,
   recordReadinessTrace,
@@ -188,17 +189,28 @@ let _raw: object | undefined = _processReadiness ? undefined : (backend.create()
 function rawBackend(): object {
   return (_raw ??= backend.create() as object);
 }
-const _reads: Map<number, (avail: number) => void> = new Map();
-// Rejecters for the pending one-shot watches above, so withdrawing a watch
-// settles its waiter instead of stranding it.
-const _readRejects: Map<number, (reason: unknown) => void> = new Map();
-const _writeRejects: Map<number, (reason: unknown) => void> = new Map();
+// Pending one-shot readiness waiters by token. Every waiter on a token shares
+// one backend registration: readiness settles them all, and withdrawing the
+// watch rejects them all.
+const _reads = new KeyedWaiters<number>();
+const _writes = new KeyedWaiters<void>();
+// Tokens re-armed while earlier waiters were still pending. If the first
+// registration had already fired, that re-add installs a second one, and the
+// completion then resolves every waiter while the new registration stays
+// behind with none: on io_uring and on the process controller it holds a
+// reference (or a borrowed dup) to the descriptor, so closing the socket would
+// not release it and the peer would never see EOF. withdrawWatches() must
+// therefore unregister these even with no waiter pending. Only joining an
+// already-pending key marks it, so the single-waiter path pays nothing.
+const _rearmedReads: Set<number> = new Set();
+const _rearmedWrites: Set<number> = new Set();
+// Rejecters for pending proc watches, so withdrawing one settles its waiter
+// instead of stranding it.
 const _procRejects: Map<number, (reason: unknown) => void> = new Map();
 // Read tokens whose pending watches do not count toward `alive()`. Keyed by
 // descriptor rather than by watch, so each re-armed read inherits it; the
 // descriptor owner clears it before closing so a reused number starts fresh.
 const _unreferencedReads: Set<number> = new Set();
-const _writes: Map<number, () => void> = new Map();
 const _timers: Map<number, () => void> = new Map();
 const _unreferencedTimers: Set<number> = new Set();
 const _procs: Map<number, () => void> = new Map();
@@ -353,18 +365,14 @@ function _dispatch(ev: LoopEvent): void {
     return;
   }
   if (ev.filter === EVFILT_READ) {
-    // Check _reads first: a specific resolver takes priority over a generic
+    // Check _reads first: a specific waiter takes priority over a generic
     // wake source even if the fd numbers happen to collide (e.g. due to OS
-    // fd recycling between tests).
-    const resolve = _reads.get(token);
-    traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
-    if (resolve) {
-      _reads.delete(token);
-      _readRejects.delete(token);
-      // EV_ONESHOT: kernel already removed the filter after delivery.
-      // Pass ev.data (bytes available on kqueue; 0 on io_uring) to the resolver.
-      resolve(ev.data ?? 0);
-    } else if (_wakeSources.has(token)) {
+    // fd recycling between tests). EV_ONESHOT: the kernel already removed the
+    // filter after delivery. Every waiter gets ev.data (bytes available on
+    // kqueue; 0 on io_uring).
+    const pending = _reads.resolve(token, ev.data ?? 0);
+    traceEvent(ev, pending ? 'resolved' : 'discarded-resolver-missing');
+    if (!pending && _wakeSources.has(token)) {
       // Pure wake source — fires to interrupt the kqueue sleep so the Rust
       // layer can drain async completions on the next pump_and_checkpoint.
       _wakeSourceCallbacks.get(token)?.();
@@ -374,14 +382,9 @@ function _dispatch(ev: LoopEvent): void {
       return;
     }
   } else if (ev.filter === EVFILT_WRITE) {
-    const resolve = _writes.get(token);
-    traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
-    if (resolve) {
-      _writes.delete(token);
-      _writeRejects.delete(token);
-      // EV_ONESHOT: kernel already removed the filter after delivery.
-      resolve();
-    }
+    // EV_ONESHOT: kernel already removed the filter after delivery.
+    const pending = _writes.resolve(token, undefined);
+    traceEvent(ev, pending ? 'resolved' : 'discarded-resolver-missing');
   } else if (ev.filter === EVFILT_TIMER) {
     const resolve = _timers.get(token);
     traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
@@ -675,6 +678,10 @@ export function _schedulerPollingRequired(): boolean {
  * to prove owned timers were cancelled and the referenced count to prove a
  * subsystem cannot keep the Realm alive.
  *
+ * `reads` and `writes` count watched descriptors (registrations), not
+ * waiters: several concurrent waiters on one descriptor count once, so a leak
+ * check sees a held descriptor rather than how many callers wait on it.
+ *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
  *
@@ -789,6 +796,9 @@ export class ReadinessWithdrawnError extends Error {
     super('readiness watch withdrawn');
   }
 }
+function withdrawnError(): ReadinessWithdrawnError {
+  return new ReadinessWithdrawnError();
+}
 function withdraw(rejects: Map<number, (reason: unknown) => void>, token: number): void {
   const reject = rejects.get(token);
   if (reject === undefined) return;
@@ -812,15 +822,20 @@ export function ignoreWithdrawn(error: unknown): void {
  * Resolve the next time `fd` becomes readable, with the number of bytes
  * estimated to be available.
  *
- * The watch is one-shot: call `readable()` again for each read. Registering a
- * second watch for the same descriptor replaces the earlier resolver, whose
- * promise is then left unsettled forever. That is deliberate — it is what keeps
- * a watch on a closed descriptor from waking once the kernel hands its number
- * to something else — so **one owner per descriptor**: a caller that could have
- * two reads in flight has to serialize them itself, or the earlier one hangs.
- * The thread reactor receives only the descriptor, interest, owner, and promise
- * token. The subsequent read and all buffer ownership remain in this realm.
- * Use `removeRead()` to abandon a pending watch.
+ * The watch is one-shot: call `readable()` again for each read. Any number of
+ * callers may wait on the same descriptor at once — a reader and a TLS writer
+ * that needs the peer's handshake bytes, or two concurrent `accept()`s — and
+ * readiness resolves every one of them, each of which then retries its own
+ * operation (a loser sees `EAGAIN` and waits again). `removeRead()` rejects
+ * them all with a `ReadinessWithdrawnError`; a caller that should withdraw
+ * only its own wait uses `readableOrAbort()` instead.
+ *
+ * Withdraw a descriptor's watches before closing it (`removeRead()`, or
+ * `close()` from `fino:net/socket`, which does so). A watch left behind on a
+ * closed descriptor would otherwise wake when the kernel hands that number to
+ * something else. The thread reactor receives only the descriptor, interest,
+ * owner, and promise token. The subsequent read and all buffer ownership
+ * remain in this realm.
  *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
@@ -831,27 +846,17 @@ export function ignoreWithdrawn(error: unknown): void {
  */
 export function readable(fd: number, forToken?: number): Promise<number> {
   return new Promise(function onReadable(resolve, reject) {
-    const token = forToken ?? taskToken(fd);
-    _reads.set(token, resolve);
-    _readRejects.set(token, reject);
-    if (_processReadiness) {
-      registerProcessReadiness(fd, EVFILT_READ, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
-    } else {
-      _addRead(rawBackend(), fd, token);
-    }
+    armRead(fd, forToken ?? taskToken(fd), resolve, reject);
   });
 }
 /**
  * Resolve the next time `fd` becomes writable.
  *
- * Like `readable()`, the watch is one-shot, a second watch for the same
- * descriptor replaces the first and strands it, and the descriptor therefore
- * belongs to one waiter at a time. Fino's base `Writer` contract serializes
- * operations, so descriptor-backed implementations retain sole ownership while
- * waiting. Scheduler-hosted isolates delegate only this readiness wait; they
- * still retry and perform the write themselves. It is typically used to wait
- * out `EAGAIN`/`EWOULDBLOCK` on a non-blocking socket. Use `removeWrite()` to
- * abandon a pending watch.
+ * Like `readable()`, the watch is one-shot, every concurrent waiter on the
+ * descriptor is resolved together, and `removeWrite()` rejects them all.
+ * Scheduler-hosted isolates delegate only this readiness wait; they still
+ * retry and perform the write themselves. It is typically used to wait out
+ * `EAGAIN`/`EWOULDBLOCK` on a non-blocking socket.
  *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
@@ -861,79 +866,101 @@ export function readable(fd: number, forToken?: number): Promise<number> {
  */
 export function writable(fd: number, forToken?: number): Promise<void> {
   return new Promise(function onWritable(resolve, reject) {
-    const token = forToken ?? taskToken(fd);
-    _writes.set(token, resolve);
-    _writeRejects.set(token, reject);
-    if (_processReadiness) {
-      registerProcessReadiness(fd, EVFILT_WRITE, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
-    } else {
-      _addWrite(rawBackend(), fd, token);
-    }
+    armWrite(fd, forToken ?? taskToken(fd), resolve, reject);
   });
 }
+// Every waiter re-registers: one-shot registration is idempotent per
+// descriptor, and re-arming is what lets a new owner of a recycled descriptor
+// number wake even if a closed predecessor's registration was dropped.
+function armRead(fd: number, token: number, resolve: Resolve<number>, reject: Reject): void {
+  if (!_reads.add(token, resolve, reject)) _rearmedReads.add(token);
+  if (_processReadiness) {
+    registerProcessReadiness(fd, EVFILT_READ, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
+  } else {
+    _addRead(rawBackend(), fd, token);
+  }
+}
+function armWrite(fd: number, token: number, resolve: Resolve<void>, reject: Reject): void {
+  if (!_writes.add(token, resolve, reject)) _rearmedWrites.add(token);
+  if (_processReadiness) {
+    registerProcessReadiness(fd, EVFILT_WRITE, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
+  } else {
+    _addWrite(rawBackend(), fd, token);
+  }
+}
 /**
- * Race a one-shot readiness watch against `signal`.
+ * Race one readiness waiter against `signal`, withdrawing only that waiter.
  *
- * On abort the watch is withdrawn, so the stranded readiness promise can never
- * wake on a descriptor number the kernel has since reused, and the returned
- * promise rejects with `signal.reason`. The caller may then close `fd`.
+ * On abort the waiter is removed, so it can never wake on a descriptor number
+ * the kernel has since reused, and the returned promise rejects with
+ * `signal.reason`. Other waiters on the same descriptor keep their watch; the
+ * backend registration goes only when the last of them does.
  *
  * `cancel()` is for a caller that stops waiting for another reason (a timer
- * won a race): it withdraws the watch and detaches the abort listener, so a
- * later abort of a long-lived signal cannot withdraw a watch the descriptor's
- * next wait registered. A cancelled watch stays unsettled. A watch withdrawn
- * by anyone else (the descriptor's owner closing it) rejects with
- * `ReadinessWithdrawnError`.
+ * won a race): it removes the waiter and detaches the abort listener without
+ * settling the promise, so a later abort of a long-lived signal cannot touch
+ * a wait the descriptor's next operation registered. `withdraw()` removes the
+ * waiter too but rejects with `ReadinessWithdrawnError`, for one half of a
+ * shared descriptor that is closing. A watch withdrawn by anyone else (the
+ * descriptor's owner closing it) rejects with `ReadinessWithdrawnError`.
  */
 function readinessOrAbort<T>(
-  watch: () => Promise<T>,
-  withdraw: () => void,
+  arm: (resolve: Resolve<T>, reject: Reject) => void,
+  disarm: (resolve: Resolve<T>) => void,
   signal: AbortSignal | undefined,
 ): ReadinessWatch<T> {
   if (signal?.aborted === true) {
-    return Object.assign(Promise.reject(signal.reason) as Promise<T>, { cancel() {} });
+    return Object.assign(Promise.reject(signal.reason) as Promise<T>, {
+      cancel() {},
+      withdraw() {},
+    });
   }
   let pending = true;
-  const onAbort = () => {
+  let settle!: Resolve<T>;
+  let fail!: Reject;
+  const promise = new Promise<T>((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  // This function's identity is the waiter's, so stop() removes it alone.
+  const waiter: Resolve<T> = (value) => {
     if (!pending) return;
     pending = false;
-    withdraw();
-    rejectWatch(signal!.reason);
+    signal?.removeEventListener('abort', onAbort);
+    settle(value);
   };
-  let rejectWatch!: (reason: unknown) => void;
-  const promise = new Promise<T>((resolve, reject) => {
-    rejectWatch = reject;
-    watch().then(
-      (value) => {
-        if (!pending) return;
-        pending = false;
-        signal?.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        // Withdrawn by this wait's own abort or cancel: already settled.
-        if (!pending) return;
-        pending = false;
-        signal?.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
+  const stop = (): boolean => {
+    if (!pending) return false;
+    pending = false;
+    signal?.removeEventListener('abort', onAbort);
+    disarm(waiter);
+    return true;
+  };
+  const onAbort = () => {
+    if (stop()) fail(signal!.reason);
+  };
+  arm(waiter, (error: unknown) => {
+    if (!pending) return;
+    pending = false;
+    signal?.removeEventListener('abort', onAbort);
+    fail(error);
   });
   signal?.addEventListener('abort', onAbort, { once: true });
   return Object.assign(promise, {
     cancel() {
-      if (!pending) return;
-      pending = false;
-      signal?.removeEventListener('abort', onAbort);
-      withdraw();
+      stop();
+    },
+    withdraw() {
+      if (stop()) fail(new ReadinessWithdrawnError());
     },
   });
 }
 /**
  * A readiness wait from `readableOrAbort()` or `writableOrAbort()`.
  *
- * `cancel()` withdraws the watch and detaches it from the abort signal
- * without settling the promise; it is a no-op once the wait has settled.
+ * Both methods affect only this wait, never another waiter on the same
+ * descriptor, and are no-ops once it has settled. `cancel()` leaves the
+ * promise unsettled; `withdraw()` rejects it with `ReadinessWithdrawnError`.
  *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
@@ -946,11 +973,13 @@ function readinessOrAbort<T>(
  * ```
  */
 export interface ReadinessWatch<T> extends Promise<T> {
-  /** Withdraw the watch and detach the abort listener if still pending. */
+  /** Remove this waiter and detach the abort listener, leaving it unsettled. */
   cancel(): void;
+  /** Remove this waiter and reject it with `ReadinessWithdrawnError`. */
+  withdraw(): void;
 }
 /**
- * `readable(fd)` that settles on abort: the watch is withdrawn and the
+ * `readable(fd)` that settles on abort: only this waiter is withdrawn and the
  * promise rejects with `signal.reason` instead of staying pending.
  *
  * ```ts no_run
@@ -960,14 +989,17 @@ export interface ReadinessWatch<T> extends Promise<T> {
  * ```
  */
 export function readableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatch<number> {
-  return readinessOrAbort(
-    () => readable(fd),
-    () => removeRead(fd),
+  const token = taskToken(fd);
+  return readinessOrAbort<number>(
+    (resolve, reject) => armRead(fd, token, resolve, reject),
+    (resolve) => {
+      if (_reads.remove(token, resolve)) unregisterRead(fd, token);
+    },
     signal,
   );
 }
 /**
- * `writable(fd)` that settles on abort: the watch is withdrawn and the
+ * `writable(fd)` that settles on abort: only this waiter is withdrawn and the
  * promise rejects with `signal.reason` instead of staying pending.
  *
  * ```ts no_run
@@ -977,9 +1009,12 @@ export function readableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatc
  * ```
  */
 export function writableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatch<void> {
-  return readinessOrAbort(
-    () => writable(fd),
-    () => removeWrite(fd),
+  const token = taskToken(fd);
+  return readinessOrAbort<void>(
+    (resolve, reject) => armWrite(fd, token, resolve, reject),
+    (resolve) => {
+      if (_writes.remove(token, resolve)) unregisterWrite(fd, token);
+    },
     signal,
   );
 }
@@ -1213,10 +1248,10 @@ export function refReads(fd: number): void {
   _unreferencedReads.delete(taskToken(fd));
 }
 /**
- * Abandon a pending `readable()` watch for `fd`.
+ * Abandon every pending `readable()` watch for `fd`.
  *
- * Drops the registered resolver and unregisters the read filter from the
- * backend. The pending promise rejects with a `ReadinessWithdrawnError`, so a
+ * Drops the registered waiters and unregisters the read filter from the
+ * backend. Each pending promise rejects with a `ReadinessWithdrawnError`, so a
  * reader parked on a descriptor that is being closed wakes and can finish
  * (typically by reporting end of stream) instead of hanging; it never
  * resolves, so no caller mistakes the withdrawal for readiness and touches a
@@ -1233,8 +1268,11 @@ export function refReads(fd: number): void {
  */
 export function removeRead(fd: number, forToken?: number): void {
   const token = forToken ?? taskToken(fd);
-  _reads.delete(token);
-  withdraw(_readRejects, token);
+  _reads.reject(token, withdrawnError);
+  unregisterRead(fd, token);
+}
+function unregisterRead(fd: number, token: number): void {
+  _rearmedReads.delete(token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_READ, EV_DELETE, 0, 0, token);
   } else if (
@@ -1248,10 +1286,10 @@ export function removeRead(fd: number, forToken?: number): void {
   }
 }
 /**
- * Abandon a pending `writable()` watch for `fd`.
+ * Abandon every pending `writable()` watch for `fd`.
  *
- * Mirror of `removeRead()` for the write side: drops the resolver, unregisters
- * the write filter, and rejects the pending promise with a
+ * Mirror of `removeRead()` for the write side: drops the waiters, unregisters
+ * the write filter, and rejects each pending promise with a
  * `ReadinessWithdrawnError`. Safe to call when no watch is pending.
  *
  * ```ts no_run
@@ -1262,13 +1300,58 @@ export function removeRead(fd: number, forToken?: number): void {
  */
 export function removeWrite(fd: number, forToken?: number): void {
   const token = forToken ?? taskToken(fd);
-  _writes.delete(token);
-  withdraw(_writeRejects, token);
+  _writes.reject(token, withdrawnError);
+  unregisterWrite(fd, token);
+}
+function unregisterWrite(fd: number, token: number): void {
+  _rearmedWrites.delete(token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_WRITE, EV_DELETE, 0, 0, token);
   } else if (!hasTaskForLocalId(_writes.keys(), fd)) {
     backend.removeWrite(rawBackend(), fd);
   }
+}
+/**
+ * Withdraw this Realm's pending read and write watches on `fd`, if any, as
+ * `removeRead()` and `removeWrite()` do: call it just before closing `fd`.
+ *
+ * It also unregisters a registration a concurrent re-arm may have left behind
+ * after its waiters were resolved, which would otherwise keep the descriptor
+ * open after `close()`. It costs a few lookups when nothing is pending, so a
+ * close path can call it unconditionally. Only this Realm's own watches are touched — pooled Realms
+ * address theirs by owner-tagged token and others use a private backend — so
+ * a sibling that already holds the same descriptor number is unaffected.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * loop.withdrawWatches(fd);
+ * close(fd);
+ * ```
+ */
+export function withdrawWatches(fd: number): void {
+  const token = taskToken(fd);
+  if (_reads.has(token) || _rearmedReads.has(token)) removeRead(fd, token);
+  if (_writes.has(token) || _rearmedWrites.has(token)) removeWrite(fd, token);
+}
+/**
+ * Close `fd` with `close` after withdrawing this Realm's watches on it.
+ *
+ * Waiters on a descriptor are not replaced by later ones, so a watch left on
+ * a closed descriptor would wake for whatever the kernel numbers `fd` next
+ * and touch that descriptor. Descriptor closers route through here so a new
+ * one cannot forget the withdrawal. `close` is the caller's own (its I/O
+ * family's) close, so simulated families keep their effect boundary.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * loop.closeWatched(fd, (n) => lib.symbols.close(n));
+ * ```
+ */
+export function closeWatched<R>(fd: number, close: (fd: number) => R): R {
+  withdrawWatches(fd);
+  return close(fd);
 }
 /**
  * Register a persistent file/directory watch on `fd` (macOS only, via

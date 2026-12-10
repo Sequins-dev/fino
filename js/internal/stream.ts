@@ -1874,7 +1874,8 @@ export class FdReader extends BufferedBytesReader {
    */
   #readBeforeReady: boolean;
   /** Resolve the currently pending readiness wait as EOF during close. */
-  #cancelPendingRead: (() => void) | null = null;
+  /** The readiness wait in flight; reads are serialized, so at most one. */
+  #pending: loop.ReadinessWatch<number> | null = null;
   /**
    * Create a reader for an existing file descriptor.
    *
@@ -1890,19 +1891,18 @@ export class FdReader extends BufferedBytesReader {
    *
    * @param fd POSIX file descriptor to read from.
    * @param onClose Cleanup callback invoked by `close()`.
-   * @param ownsFd Reports whether `fd` still belongs to this reader's owner.
-   *   Once the owner closes the descriptor its number can be reused by another
-   *   socket, so readiness watches are only withdrawn while this is true.
    * @internal
    */
-  constructor(fd: number, onClose: () => void | Promise<void>, ownsFd: () => boolean = () => true) {
+  constructor(fd: number, onClose: () => void | Promise<void>) {
     super(async () => {
-      if (ownsFd()) loop.removeRead(fd);
-      this.#cancelPendingRead?.();
+      // Withdraw only this reader's own wait: it ends the parked read with
+      // end of stream, and leaves any other waiter on the descriptor alone.
+      // Being this waiter's own, it is safe even after the owner closed the
+      // descriptor and the number went to another socket.
+      this.#pending?.withdraw();
       await onClose();
     });
     this.#fd = fd;
-    this.#ownsFd = ownsFd;
     const flags = lib.symbols.fcntl(fd, F_GETFL, 0) as number;
     this.#readBeforeReady = os === 'linux' && flags >= 0 && (flags & O_NONBLOCK) !== 0;
     const statBuf = new ArrayBuffer(256);
@@ -1931,52 +1931,22 @@ export class FdReader extends BufferedBytesReader {
   get fd(): number {
     return this.#fd;
   }
-  #ownsFd: () => boolean;
-  /** Wait for readability while allowing close or abort to settle the watch. */
-  #waitReadable(signal?: AbortSignal | null): Promise<number | null> {
-    return new Promise<number | null>((resolve, reject) => {
-      let settled = false;
-      const cleanup = () => signal?.removeEventListener('abort', onAbort);
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        this.#cancelPendingRead = null;
-        if (this.#ownsFd()) loop.removeRead(this.#fd);
-        cleanup();
-        reject(signal?.reason);
-      };
-      this.#cancelPendingRead = () => {
-        if (settled) return;
-        settled = true;
-        this.#cancelPendingRead = null;
-        cleanup();
-        resolve(null);
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
-      void loop.readable(this.#fd).then(
-        (available) => {
-          if (settled) return;
-          settled = true;
-          this.#cancelPendingRead = null;
-          cleanup();
-          resolve(available);
-        },
-        (error: unknown) => {
-          // This reader's own close or abort withdrew it (already settled), or
-          // the descriptor's owner did: either way the descriptor is gone.
-          if (settled) return;
-          settled = true;
-          this.#cancelPendingRead = null;
-          cleanup();
-          if (error instanceof loop.ReadinessWithdrawnError) resolve(null);
-          else reject(error);
-        },
-      );
-    });
+  /**
+   * Wait for readability: the available byte estimate, or null once this
+   * reader's close or the descriptor's owner withdrew the wait. An abort
+   * withdraws only this wait and rejects with the signal's reason.
+   */
+  async #waitReadable(signal?: AbortSignal | null): Promise<number | null> {
+    const watch = loop.readableOrAbort(this.#fd, signal ?? undefined);
+    this.#pending = watch;
+    try {
+      return await watch;
+    } catch (error) {
+      if (error instanceof loop.ReadinessWithdrawnError) return null;
+      throw error;
+    } finally {
+      if (this.#pending === watch) this.#pending = null;
+    }
   }
   /**
    * Pull one descriptor chunk for the buffered reader.

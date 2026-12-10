@@ -1450,6 +1450,9 @@
       "internal:runtime/io_uring": [
         "./js/internal/runtime/io_uring.ts"
       ],
+      "internal:runtime/keyed-waiters": [
+        "./js/internal/runtime/keyed-waiters.ts"
+      ],
       "internal:runtime/kqueue": [
         "./js/internal/runtime/kqueue.ts"
       ],

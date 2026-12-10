@@ -538,7 +538,7 @@ export class File {
           ops.asyncClose(raw, fd, id);
         });
       } else {
-        lib.symbols.close(this.#fd);
+        closeFileFd(this.#fd);
       }
     }
   }
@@ -580,7 +580,15 @@ export class File {
         this.#activeWriter.flushSync();
       }
     } finally {
-      lib.symbols.close(this.#fd);
+      closeFileFd(this.#fd);
     }
   }
+}
+/** close(2) `fd`, withdrawing this Realm's readiness watches on it first. */
+function closeFileFd(fd: number): void {
+  if (loopModule === null) lib.symbols.close(fd);
+  else loopModule.closeWatched(fd, closeRawFileFd);
+}
+function closeRawFileFd(fd: number): void {
+  lib.symbols.close(fd);
 }
