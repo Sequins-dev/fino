@@ -328,6 +328,9 @@ pub enum EntryAuthority {
     TestWorker,
     /// `simulate()`'s guest, from the runtime's sim-guest recipe.
     SimGuest,
+    /// A runtime worker started from a fixed private entry (such as
+    /// `internal:wasm/pool-worker`) under its creator's rules.
+    Runtime,
 }
 
 impl EntryAuthority {
@@ -361,8 +364,10 @@ pub struct EntryPolicy {
 /// JavaScript-built value carries authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryRecipe {
-    /// `internal:test-worker` with no runtime rules.
+    /// `internal:test-worker` with virtual standard output.
     TestWorker,
+    /// `internal:wasm/pool-worker` with no runtime rules.
+    WasmPoolWorker,
     /// `internal:sim/guest` in a deny-all map admitting the event loop, the
     /// caller's entry (by inheritance), and the fail-closed I/O families.
     SimGuest { entry: String },

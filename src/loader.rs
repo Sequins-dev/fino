@@ -2283,7 +2283,9 @@ fn load_realm_entry<'s>(
         (st.import_rules.clone(), st.entry_policy.clone())
     };
     match policy.authority {
-        crate::state::EntryAuthority::TestWorker | crate::state::EntryAuthority::SimGuest => {
+        crate::state::EntryAuthority::TestWorker
+        | crate::state::EntryAuthority::SimGuest
+        | crate::state::EntryAuthority::Runtime => {
             return load_registered_builtin(scope, entry, Some(from));
         }
         crate::state::EntryAuthority::Host => {

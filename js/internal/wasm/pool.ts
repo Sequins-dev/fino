@@ -17,6 +17,7 @@
  * @internal
  */
 import { Realm } from 'fino:realm';
+import { mintEntryToken } from 'internal:realm-native';
 import {
   ARGS,
   CLAIM,
@@ -201,7 +202,10 @@ export class WasmPool {
       let realm = this.#realms[i];
       if (!realm) {
         try {
-          realm = new Realm<PoolWorker>({ entry: 'internal:wasm/pool-worker' });
+          realm = new Realm<PoolWorker>({
+            entry: 'internal:wasm/pool-worker',
+            entryToken: mintEntryToken('wasm-pool-worker'),
+          });
         } catch {
           // A Realm that may not spawn workers runs everything on the caller.
           this.#realms[i] = null;

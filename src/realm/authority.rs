@@ -524,6 +524,12 @@ fn recipe_parts(recipe: EntryRecipe) -> (String, Vec<ImportRule>, EntryAuthority
             EntryAuthority::TestWorker,
             false,
         ),
+        EntryRecipe::WasmPoolWorker => (
+            "internal:wasm/pool-worker".to_string(),
+            Vec::new(),
+            EntryAuthority::Runtime,
+            false,
+        ),
         EntryRecipe::SimGuest { entry } => {
             let mut rules = vec![
                 rule(ImportPattern::CatchAll, ImportDirective::Block),
@@ -574,6 +580,7 @@ fn mint(
     let kind = string_arg(scope, args.get(0), "recipe kind")?;
     let recipe = match kind.as_str() {
         "test-worker" => EntryRecipe::TestWorker,
+        "wasm-pool-worker" => EntryRecipe::WasmPoolWorker,
         "sim-guest" => EntryRecipe::SimGuest {
             entry: string_arg(scope, args.get(1), "simulation entry")?,
         },
@@ -968,6 +975,10 @@ mod tests {
             |rule| rule.pattern == ImportPattern::Exact(STDIO.to_string())
                 && matches!(rule.directive, ImportDirective::Inherit)
         ));
+        let (pool_entry, pool_rules, pool_authority, _) = recipe_parts(EntryRecipe::WasmPoolWorker);
+        assert_eq!(pool_entry, "internal:wasm/pool-worker");
+        assert!(pool_rules.is_empty());
+        assert_eq!(pool_authority, EntryAuthority::Runtime);
         let (_, worker, _, _) = recipe_parts(EntryRecipe::TestWorker);
         assert!(matches!(
             resolve_directive(&worker, None, STDIO),

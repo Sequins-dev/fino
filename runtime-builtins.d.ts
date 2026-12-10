@@ -1153,13 +1153,15 @@ declare module 'internal:realm-native' {
   /**
    * Select a runtime recipe for one child Realm creation and return its
    * single-use token. Rust builds the recipe's entry and leading rules:
-   * `'test-worker'` starts `internal:test-worker`; `'sim-guest'` starts
+   * `'test-worker'` starts `internal:test-worker` with virtual standard
+   * output; `'wasm-pool-worker'` starts `internal:wasm/pool-worker` under the
+   * creator's rules; `'sim-guest'` starts
    * `internal:sim/guest` for the simulation `entry` behind the fail-closed
    * I/O remaps; `'test-rules'` (test runner only) authorizes `rules` as a
    * leading rule prefix for `entry`.
    */
   export function mintEntryToken(
-    kind: 'test-worker' | 'sim-guest' | 'test-rules',
+    kind: 'test-worker' | 'wasm-pool-worker' | 'sim-guest' | 'test-rules',
     entry?: string,
     rules?: readonly object[],
   ): string;
