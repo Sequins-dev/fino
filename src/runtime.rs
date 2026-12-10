@@ -145,7 +145,8 @@ pub fn run(process_env: ProcessEnv) -> Result<(), String> {
         let main_module = {
             v8::tc_scope!(tc, scope);
             loader::register_embedded_source_map(tc, "internal:main", main_map_url);
-            match loader::compile_source_module(tc, main_src, "internal:main", Some(main_map_url)) {
+            match loader::compile_builtin_module(tc, main_src, "internal:main", Some(main_map_url))
+            {
                 Some(m) => m,
                 None => {
                     let msg = catch_message(tc)
@@ -155,9 +156,8 @@ pub fn run(process_env: ProcessEnv) -> Result<(), String> {
             }
         };
 
-        // Register internal/main.mjs so its specifier is known for import-rule `from` matching.
-        // Using "internal:main" places it in the internal: namespace so the default
-        // rules allow it to import other internal: modules.
+        // Register internal/main.mjs so its specifier is known for import-rule `from`
+        // matching; its builtin import authority comes from compile_builtin_module.
         loader::register_as_builtin(scope, main_module, "internal:main");
 
         // Instantiate.

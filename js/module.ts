@@ -15,9 +15,11 @@
  * child Realm running in its own isolate. Always pair `install()` with a later
  * `uninstall()` so fixtures do not leak into unrelated code.
  *
- * Specifiers must be application-owned bare or path-like strings. Prefixed
- * URI-like schemes such as `fino:`, `internal:`, or `app:` are rejected because
- * they are reserved for builtins and runtime providers.
+ * Specifiers must be application-owned bare names. Prefixed URI-like schemes
+ * such as `fino:`, `internal:`, or `app:` are rejected because they are
+ * reserved for builtins and runtime providers, and path-like names (`/x`,
+ * `./x`, `internal/x`) because they would stand in for files or builtin
+ * sources. `uninstall()` removes only a module installed in the same Realm.
  *
  * ```ts no_run
  * import { SyntheticModule } from 'fino:module';

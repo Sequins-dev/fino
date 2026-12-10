@@ -1,5 +1,6 @@
 /** Gate a native completion while deliberately withholding its controller watch. */
 import * as native from 'internal:scheduler-native';
+import { authorizeRealm } from 'internal:realm-native';
 import { dlopen } from 'fino:ffi';
 import { os } from 'internal:process';
 const libc = dlopen(os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
@@ -9,10 +10,11 @@ const libc = dlopen(os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6'
 });
 const fds = new Int32Array(2);
 libc.symbols.pipe(fds.buffer);
+const childEntry = new URL('./native-wake-child.ts', import.meta.url).href;
 const child = native.createScheduledRealm(
   '',
-  new URL('./native-wake-child.ts', import.meta.url).href,
-  [],
+  childEntry,
+  authorizeRealm(childEntry, []),
   false,
   JSON.stringify(fds[0]),
   undefined,

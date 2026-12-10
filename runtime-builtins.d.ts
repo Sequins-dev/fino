@@ -1150,6 +1150,41 @@ declare module 'internal:realm-native' {
    * Return the process child socket fd.
    */
   export function getProcessSocketFd(context: unknown): number;
+  /**
+   * Select a runtime recipe for one child Realm creation and return its
+   * single-use token. Rust builds the recipe's entry and leading rules:
+   * `'test-worker'` starts `internal:test-worker` with virtual standard
+   * output; `'wasm-pool-worker'` starts `internal:wasm/pool-worker` under the
+   * creator's rules; `'sim-guest'` starts
+   * `internal:sim/guest` for the simulation `entry` behind the fail-closed
+   * I/O remaps; `'test-rules'` (test runner only) authorizes `rules` as a
+   * leading rule prefix for `entry`.
+   */
+  export function mintEntryToken(
+    kind: 'test-worker' | 'wasm-pool-worker' | 'sim-guest' | 'test-rules',
+    entry?: string,
+    rules?: readonly object[],
+  ): string;
+  /** Discard an unspent entry token. */
+  export function releaseEntryToken(token: string): void;
+  /**
+   * Validate a child Realm's entry and import rules for the calling module
+   * and return an opaque grant for the Realm creation natives. Rules are read
+   * by own data properties only. A reusable grant recreates the Realm on
+   * watch reloads.
+   */
+  export function authorizeRealm(
+    entry: string | undefined,
+    rules: readonly object[],
+    entryToken?: string,
+    reusable?: boolean,
+  ): string;
+  /** Discard a grant that will not be used again. */
+  export function releaseRealmGrant(grant: string): void;
+  /**
+   * Dynamically import `specifier` with user authority and no referrer.
+   */
+  export function importAsUser(specifier: string): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -1214,9 +1249,9 @@ declare module 'internal:scheduler-native' {
   export function createScheduledRealm(
     root: string,
     entryPath: string,
-    rules: unknown[] | string,
+    grant: string,
     watch: boolean,
-    realmData: unknown,
+    realmData: string | undefined,
     bootstrapData: unknown,
     repl: boolean,
   ): {

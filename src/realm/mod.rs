@@ -14,6 +14,7 @@
 //! its parent. The modules here cover the transports those realms communicate
 //! over and the process-sandbox execution mode.
 
+pub mod authority;
 pub mod bridge;
 pub mod broadcast;
 pub mod bytes;

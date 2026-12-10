@@ -52,6 +52,7 @@ unsafe impl Send for TransferWorkload {}
 /// and initialize the workload.
 struct PendingWorkloadInner {
     entry: String,
+    entry_policy: crate::state::EntryPolicy,
     process_env: ProcessEnv,
     package_map_json: Option<String>,
     import_rules: Vec<crate::state::ImportRule>,
@@ -784,6 +785,7 @@ fn set_scheduler_polling_required(
 fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, String> {
     let PendingWorkloadInner {
         entry,
+        entry_policy,
         process_env,
         package_map_json,
         import_rules,
@@ -856,6 +858,8 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
             realm_bootstrap_data,
             reload_requested_signal,
         );
+        state.entry_policy = entry_policy;
+        state.bootstrapping = true;
         state.scheduler_workload_owner = owner;
         state.uses_process_readiness = true;
         scope.set_slot(Rc::new(RefCell::new(state)));
@@ -865,12 +869,11 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
         let source = "import 'internal:bootstrap';";
         let module = {
             v8::tc_scope!(tc, scope);
-            loader::compile_source_module(tc, source, "internal:scheduled-realm", None).ok_or_else(
-                || {
+            loader::compile_builtin_module(tc, source, "internal:scheduled-realm", None)
+                .ok_or_else(|| {
                     crate::realm::child::catch_message(tc)
                         .unwrap_or_else(|| "failed to compile scheduled realm".to_string())
-                },
-            )?
+                })?
         };
         loader::register_as_builtin(scope, module, "internal:scheduled-realm");
         {
@@ -1822,11 +1825,9 @@ fn create_workload(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let entry = args
-        .get(0)
-        .to_string(scope)
-        .map(|value| value.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let Some(entry) = crate::realm::native::string_arg(scope, args.get(0)) else {
+        return;
+    };
     if entry.is_empty() {
         v8util::throw_error(scope, "createWorkload: entry path is required");
         return;
@@ -1862,6 +1863,11 @@ fn create_workload(
         owner,
         inner: Some(Box::new(PendingWorkloadInner {
             entry,
+            // The process's main program, named by the host that started it.
+            entry_policy: crate::state::EntryPolicy {
+                authority: crate::state::EntryAuthority::Host,
+                ..Default::default()
+            },
             process_env,
             package_map_json,
             import_rules,
@@ -1889,7 +1895,7 @@ fn create_workload(
         ("wakeFd", v8::Integer::new(scope, wake_fd).into()),
     ] {
         let key = v8::String::new(scope, name).unwrap();
-        result.set(scope, key.into(), value);
+        result.create_data_property(scope, key.into(), value);
     }
     rv.set(result.into());
 }
@@ -1910,10 +1916,10 @@ fn create_scheduled_realm(
     let entry = if entry_value.is_null_or_undefined() {
         String::new()
     } else {
-        entry_value
-            .to_string(scope)
-            .map(|value| value.to_rust_string_lossy(scope))
-            .unwrap_or_default()
+        let Some(entry) = entry_value.to_string(scope) else {
+            return;
+        };
+        entry.to_rust_string_lossy(scope)
     };
     let repl_mode = args.get(6).boolean_value(scope);
     if entry.is_empty() && !repl_mode {
@@ -1921,26 +1927,38 @@ fn create_scheduled_realm(
         return;
     }
     let mut process_env = get_state(scope).borrow().process_env.clone();
-    let root = args
-        .get(0)
-        .to_string(scope)
-        .map(|value| value.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let Some(root) = crate::realm::native::string_arg(scope, args.get(0)) else {
+        return;
+    };
     if !root.is_empty() {
         process_env.root = std::path::PathBuf::from(root);
     }
-    let import_rules = match crate::realm::native::parse_and_merge_rules(scope, args.get(2)) {
-        Ok(rules) => rules,
+    let watch_mode = args.get(3).boolean_value(scope);
+    let realm_data = match crate::realm::authority::read_optional_json_string(scope, args.get(4)) {
+        Ok(value) => value,
         Err(error) => {
-            v8util::throw_error(scope, &format!("createScheduledRealm: {error}"));
+            error.throw(scope, "createScheduledRealm");
             return;
         }
     };
+    let realm_bootstrap_data =
+        match crate::realm::authority::read_optional_json_string(scope, args.get(5)) {
+            Ok(value) => value,
+            Err(error) => {
+                error.throw(scope, "createScheduledRealm");
+                return;
+            }
+        };
+    let (import_rules, entry_policy) =
+        match crate::realm::authority::take_grant(scope, args.get(2), &entry) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                error.throw(scope, "createScheduledRealm");
+                return;
+            }
+        };
     let package_map_json =
         crate::realm::native::resolve_child_package_map(scope, &process_env.root);
-    let watch_mode = args.get(3).boolean_value(scope);
-    let realm_data = optional_string(scope, args.get(4));
-    let realm_bootstrap_data = optional_string(scope, args.get(5));
     let (parent_tx, child_rx) = mpsc::channel();
     let (child_tx, parent_rx) = mpsc::channel();
     let (child_wake_read, child_wake_write) = match create_pipe() {
@@ -2008,6 +2026,7 @@ fn create_scheduled_realm(
         owner,
         inner: Some(Box::new(PendingWorkloadInner {
             entry,
+            entry_policy,
             process_env,
             package_map_json,
             import_rules,
@@ -2056,21 +2075,9 @@ fn create_scheduled_realm(
         ),
     ] {
         let key = v8::String::new(scope, name).unwrap();
-        result.set(scope, key.into(), value);
+        result.create_data_property(scope, key.into(), value);
     }
     rv.set(result.into());
-}
-
-fn optional_string(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<String> {
-    if value.is_null_or_undefined() {
-        None
-    } else if value.is_string() {
-        value
-            .to_string(scope)
-            .map(|value| value.to_rust_string_lossy(scope))
-    } else {
-        v8::json::stringify(scope, value).map(|value| value.to_rust_string_lossy(scope))
-    }
 }
 
 fn copy_uint8_array(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
@@ -2184,11 +2191,11 @@ fn take_scheduled_realm_status(
     };
     let key = v8::String::new(scope, "kind").unwrap();
     let value = v8::String::new(scope, kind).unwrap();
-    result.set(scope, key.into(), value.into());
+    result.create_data_property(scope, key.into(), value.into());
     if let Some(error) = error {
         let key = v8::String::new(scope, "error").unwrap();
         let value = v8::String::new(scope, &error).unwrap();
-        result.set(scope, key.into(), value.into());
+        result.create_data_property(scope, key.into(), value.into());
     }
     rv.set(result.into());
 }
@@ -2343,7 +2350,7 @@ fn reactor_pool_stats(
     ] {
         let key = v8::String::new(scope, name).unwrap();
         let number = v8::Number::new(scope, value);
-        object.set(scope, key.into(), number.into());
+        object.create_data_property(scope, key.into(), number.into());
     }
     // Which parked realms have nothing in the ready queue: the set that cannot
     // be claimed by any worker no matter how long it waits.
@@ -2360,7 +2367,7 @@ fn reactor_pool_stats(
         .count();
     let key = v8::String::new(scope, "parkedWithNothingQueued").unwrap();
     let number = v8::Number::new(scope, unclaimable as f64);
-    object.set(scope, key.into(), number.into());
+    object.create_data_property(scope, key.into(), number.into());
     drop(inner);
     // The mailbox is the link between a readiness event and the realm it wakes.
     // Undrained changes mean the controller stopped servicing it; undelivered
@@ -2394,7 +2401,7 @@ fn reactor_pool_stats(
     ] {
         let key = v8::String::new(scope, name).unwrap();
         let number = v8::Number::new(scope, value);
-        object.set(scope, key.into(), number.into());
+        object.create_data_property(scope, key.into(), number.into());
     }
     rv.set(object.into());
 }
@@ -2446,8 +2453,8 @@ fn take_reactor_events(
         .events
         .drain(..)
         .collect::<Vec<_>>();
-    let result = v8::Array::new(scope, events.len() as i32);
-    for (index, event) in events.into_iter().enumerate() {
+    let mut result_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(events.len());
+    for event in events {
         let value = v8::Object::new(scope);
         let kind = match event.kind {
             PoolEventKind::Activated => "activated",
@@ -2466,15 +2473,16 @@ fn take_reactor_events(
             ),
         ] {
             let key = v8::String::new(scope, name).unwrap();
-            value.set(scope, key.into(), field);
+            value.create_data_property(scope, key.into(), field);
         }
         if let Some(error) = event.error {
             let key = v8::String::new(scope, "error").unwrap();
             let error = v8::String::new(scope, &error).unwrap();
-            value.set(scope, key.into(), error.into());
+            value.create_data_property(scope, key.into(), error.into());
         }
-        result.set_index(scope, index as u32, value.into());
+        result_elems.push(value.into());
     }
+    let result = v8::Array::new_with_elements(scope, &result_elems);
     rv.set(result.into());
 }
 
@@ -2655,8 +2663,8 @@ fn take_readiness_changes(
 ) {
     mailbox().drain_wake();
     let changes = std::mem::take(&mut mailbox().inner.lock().unwrap().changes);
-    let values = v8::Array::new(scope, changes.len() as i32);
-    for (index, change) in changes.into_iter().enumerate() {
+    let mut value_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(changes.len());
+    for change in changes {
         trace_readiness(
             change.trace_id,
             (change.udata / 4294967296.0) as u32,
@@ -2665,8 +2673,7 @@ fn take_readiness_changes(
             change.filter,
             change.udata,
         );
-        let tuple = v8::Array::new(scope, 11);
-        for (field, value) in [
+        let tuple_elems: [v8::Local<v8::Value>; 11] = [
             v8::Number::new(scope, change.ident).into(),
             v8::Integer::new(scope, change.filter).into(),
             v8::Integer::new_from_unsigned(scope, change.flags).into(),
@@ -2684,14 +2691,11 @@ fn take_readiness_changes(
                 .map(|fd| v8::Integer::new(scope, fd).into())
                 .unwrap_or_else(|| v8::null(scope).into()),
             v8::Number::new(scope, change.trace_id as f64).into(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tuple.set_index(scope, field as u32, value);
-        }
-        values.set_index(scope, index as u32, tuple.into());
+        ];
+        let tuple = v8::Array::new_with_elements(scope, &tuple_elems);
+        value_elems.push(tuple.into());
     }
+    let values = v8::Array::new_with_elements(scope, &value_elems);
     rv.set(values.into());
 }
 

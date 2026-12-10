@@ -58,9 +58,10 @@
 import { cwd, env, exit as processExit } from '../process.ts';
 import { Task } from '../task.ts';
 import { DiskFileSystem } from 'fino:file';
-import { ImportMap, Realm } from 'fino:realm';
+import { Realm } from 'fino:realm';
 import { JsonArrayStream } from 'internal:json-array-stream';
 import { allowInternalForTests } from 'internal:loader-hooks';
+import { mintEntryToken } from 'internal:realm-native';
 import { startCoverage } from 'internal:coverage';
 import { formatDurationMs } from 'internal:duration';
 import { ConcurrentTaskChannel } from 'internal:concurrent-task-channel';
@@ -70,7 +71,6 @@ import {
   type ProcessOutputCapture,
 } from 'internal:runtime/output-capture';
 import { writeLine } from 'internal:runtime/libc';
-import { virtualStdioRules } from 'internal:runtime/virtual-stdio';
 import {
   _activeHandleCounts as activeHandleCounts,
   alive as loopAlive,
@@ -210,9 +210,11 @@ async function prepareParallelFile(
 ): Promise<PreparedParallelTest> {
   const realm = new Realm<typeof runTestFile>({
     entry: 'internal:test-worker',
-    // Everything the test Realm writes to stdout or stderr comes back through
-    // the worker, so it can be written in serial order rather than live.
-    overrides: ImportMap.inherit(virtualStdioRules()),
+    // The test-worker recipe also gives the Realm virtual standard output
+    // (`virtualStdioRules()`, built in Rust): everything it writes to stdout
+    // or stderr comes back through the worker, so it can be written in serial
+    // order rather than live.
+    entryToken: mintEntryToken('test-worker'),
   });
   const completion = realm.run();
   const abort = () => realm.terminate({ force: true });

@@ -187,9 +187,15 @@ const counter = new Facade('app:counter', [])
   .handle('add', async (value) => Number(value) + 1);
 ```
 
-The source is trusted parent configuration and is compiled when the child
-imports the facade. Ordinary child imports still receive the module only
-through the matching import-map rule.
+The source is compiled when the child imports the facade, with the child
+Realm's import authority: besides `internal:parent-rpc`, its imports obey the
+child's rules exactly as the child's own code does, whatever specifier the
+facade uses. Ordinary child imports still receive the module only through the
+matching import-map rule.
+
+`Facade.moduleFrom()` instead names a registered builtin as the body. Only
+`internal:guest/*` builtins qualify: they are written to be exposed to a less
+privileged Realm and hold no host authority of their own.
 
 ## Wiring a facade into an import map
 

@@ -2,7 +2,7 @@
  * internal:runtime/virtual-stdio — virtual standard output for one Realm.
  *
  * A coordinator gives a Realm virtual stdout and stderr by creating it with
- * {@link virtualStdioRules}. Those rules replace the `internal:io/stdio` family
+ * {@link virtualStdioRules} (a runtime-only rule; see there). Those rules replace the `internal:io/stdio` family
  * with this module's {@link lib}, so the console global, `fino:log` sinks, and
  * the `fino:process` `stdout()`/`stderr()` writers all write here. While the
  * Realm has installed a sink with {@link setStdioSink}, every write to
@@ -109,7 +109,12 @@ export const lib = Object.freeze({
 
 /**
  * Import rules that give a Realm, and the Realms it creates, this module's
- * virtual `internal:io/stdio` family.
+ * virtual `internal:io/stdio` family: a remap to this builtin, so the
+ * builtins that write descriptors 1 and 2 bind it with builtin authority.
+ *
+ * Remapping a private builtin is a runtime-only rule. The test-worker entry
+ * recipe builds the same rule in Rust, a simulation guest inherits it from a
+ * simulating Realm that has it, and tests pass it with a `test-rules` token.
  *
  * @internal
  */
@@ -117,11 +122,7 @@ export function virtualStdioRules(): ImportRule[] {
   return [
     {
       pattern: 'internal:io/stdio',
-      directive: {
-        type: 'source',
-        code: "export { lib } from 'internal:runtime/virtual-stdio';",
-        source_map: '',
-      },
+      directive: { type: 'remap', target: 'internal:runtime/virtual-stdio' },
     },
   ];
 }

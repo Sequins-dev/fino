@@ -567,18 +567,93 @@ function _dataCloneError(message: string): DOMException {
  * buf.byteLength; // 0
  * ```
  */
+const _fnBind = Function.prototype.bind;
+const _fnCall = Function.prototype.call;
+const _uncurry = _fnBind.bind(_fnCall) as <F extends (this: never, ...args: never[]) => unknown>(
+  fn: F,
+) => F extends (this: infer T, ...args: infer A) => infer R ? (self: T, ...args: A) => R : never;
+const _objectCreate = Object.create;
+const _objectDefineProperty = Object.defineProperty;
+const _objectGetPrototypeOf = Object.getPrototypeOf;
+const _objectHasOwn = Object.hasOwn;
+const _objectKeys = Object.keys;
+const _objectProto = Object.prototype;
+const _arrayIsArray = Array.isArray;
+const _arraySlice = _uncurry(Array.prototype.slice) as <T>(
+  arr: readonly T[],
+  start?: number,
+  end?: number,
+) => T[];
+const _weakMapCtor = WeakMap;
+const _weakMapHas = _uncurry(WeakMap.prototype.has) as <K extends WeakKey>(
+  map: WeakMap<K, unknown>,
+  key: K,
+) => boolean;
+const _weakMapGet = _uncurry(WeakMap.prototype.get) as <K extends WeakKey, V>(
+  map: WeakMap<K, V>,
+  key: K,
+) => V | undefined;
+const _weakMapSet = _uncurry(WeakMap.prototype.set) as <K extends WeakKey, V>(
+  map: WeakMap<K, V>,
+  key: K,
+  value: V,
+) => WeakMap<K, V>;
+const _weakSetCtor = WeakSet;
+const _weakSetHas = _uncurry(WeakSet.prototype.has) as <K extends WeakKey>(
+  set: WeakSet<K>,
+  key: K,
+) => boolean;
+const _weakSetAdd = _uncurry(WeakSet.prototype.add) as <K extends WeakKey>(
+  set: WeakSet<K>,
+  key: K,
+) => WeakSet<K>;
+const _setCtor = Set;
+const _setHas = _uncurry(Set.prototype.has) as <T>(set: Set<T>, value: T) => boolean;
+const _setAdd = _uncurry(Set.prototype.add) as <T>(set: Set<T>, value: T) => Set<T>;
+const _setForEach = _uncurry(Set.prototype.forEach) as <T>(
+  set: Set<T>,
+  fn: (value: T) => void,
+) => void;
+const _mapCtor = Map;
+const _mapSet = _uncurry(Map.prototype.set) as <K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+) => Map<K, V>;
+const _mapForEach = _uncurry(Map.prototype.forEach) as <K, V>(
+  map: Map<K, V>,
+  fn: (value: V, key: K) => void,
+) => void;
+
+function _defineDataProp(target: object, key: PropertyKey, value: unknown): void {
+  const desc = _objectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = true;
+  desc.enumerable = true;
+  desc.configurable = true;
+  _objectDefineProperty(target, key, desc);
+}
+
 export function structuredClone<T>(
   value: T,
   options?: {
     transfer?: ArrayBuffer[];
   },
 ): T {
-  const transferList = _validateStructuredCloneTransferList(options?.transfer);
+  const rawTransfer =
+    options !== undefined && options !== null && _objectHasOwn(options, 'transfer')
+      ? options.transfer
+      : undefined;
+  const transferList = _validateStructuredCloneTransferList(rawTransfer);
   const preflight = _preflightStructuredClone(value, undefined);
   if (preflight.useFallback) {
-    return _structuredCloneWithTransferMap(value, {
-      transfer: transferList,
-    });
+    const fallbackOptions = _objectCreate(null) as {
+      transfer?: ArrayBuffer[];
+      transferMap?: WeakMap<object, unknown>;
+    };
+    fallbackOptions.transfer = transferList;
+    _defineDataProp(fallbackOptions, 'transferMap', undefined);
+    return _structuredCloneWithTransferMap(value, fallbackOptions);
   }
   try {
     const chunks = _serialize(value, transferList);
@@ -586,7 +661,7 @@ export function structuredClone<T>(
     if (!(main instanceof Uint8Array)) {
       throw new Error('structuredClone: serializer returned no payload');
     }
-    return _deserialize(main, chunks.slice(1)) as T;
+    return _deserialize(main, chunks.length > 1 ? _arraySlice(chunks, 1) : []) as T;
   } catch (err) {
     throw _toDataCloneError(err, 'structuredClone: value cannot be cloned.');
   }
@@ -610,34 +685,49 @@ export function _structuredCloneWithTransferMap<T>(
     transferMap?: WeakMap<object, unknown>;
   },
 ): T {
-  const transferList = _validateStructuredCloneTransferList(options?.transfer);
-  const transferSet = transferList.length === 0 ? null : new Set<ArrayBuffer>(transferList);
-  _preflightStructuredClone(value, options?.transferMap);
-  const seen = new WeakMap<object, unknown>();
-  const clone = _clone(value, seen, transferSet, options?.transferMap) as T;
-  if (transferSet) {
-    for (const buf of transferSet) {
-      _detachArrayBuffer(buf);
+  const rawTransfer =
+    options !== undefined && options !== null && _objectHasOwn(options, 'transfer')
+      ? options.transfer
+      : undefined;
+  const transferMap =
+    options !== undefined && options !== null && _objectHasOwn(options, 'transferMap')
+      ? options.transferMap
+      : undefined;
+  const transferList = _validateStructuredCloneTransferList(rawTransfer);
+  let transferSet: Set<ArrayBuffer> | null = null;
+  if (transferList.length > 0) {
+    transferSet = new _setCtor<ArrayBuffer>();
+    for (let i = 0; i < transferList.length; i++) {
+      _setAdd(transferSet, transferList[i]!);
+    }
+  }
+  _preflightStructuredClone(value, transferMap);
+  const seen = new _weakMapCtor<object, unknown>();
+  const clone = _clone(value, seen, transferSet, transferMap) as T;
+  if (transferList.length > 0) {
+    for (let i = 0; i < transferList.length; i++) {
+      _detachArrayBuffer(transferList[i]!);
     }
   }
   return clone;
 }
 function _validateStructuredCloneTransferList(transferList: unknown): ArrayBuffer[] {
   if (transferList === undefined) return [];
-  if (!Array.isArray(transferList)) {
+  if (!_arrayIsArray(transferList)) {
     throw _dataCloneError('structuredClone: transfer must be an ArrayBuffer list.');
   }
-  const seenTransfers = new Set<ArrayBuffer>();
+  const seenTransfers = new _setCtor<ArrayBuffer>();
   const buffers: ArrayBuffer[] = [];
-  for (const item of transferList) {
+  for (let i = 0; i < transferList.length; i++) {
+    const item = transferList[i];
     if (!(item instanceof ArrayBuffer)) {
       throw _dataCloneError('structuredClone: transfer list only supports ArrayBuffer values');
     }
-    if (seenTransfers.has(item)) {
+    if (_setHas(seenTransfers, item)) {
       throw _dataCloneError('structuredClone: duplicate ArrayBuffer in transfer list.');
     }
-    seenTransfers.add(item);
-    buffers.push(item);
+    _setAdd(seenTransfers, item);
+    _defineDataProp(buffers, buffers.length, item);
   }
   return buffers;
 }
@@ -649,7 +739,7 @@ function _toDataCloneError(err: unknown, fallbackMessage: string): DOMException 
 function _preflightStructuredClone(
   value: unknown,
   transferMap: WeakMap<object, unknown> | undefined,
-  seen: WeakSet<object> = new WeakSet(),
+  seen: WeakSet<object> = new _weakSetCtor(),
 ): {
   useFallback: boolean;
 } {
@@ -660,13 +750,13 @@ function _preflightStructuredClone(
     throw _dataCloneError('structuredClone: function values cannot be cloned.');
   if (type !== 'object') return { useFallback: false };
   const object = value as object;
-  if (seen.has(object)) return { useFallback: false };
-  seen.add(object);
-  if (transferMap?.has(object)) return { useFallback: true };
+  if (_weakSetHas(seen, object)) return { useFallback: false };
+  _weakSetAdd(seen, object);
+  if (transferMap !== undefined && _weakMapHas(transferMap, object)) return { useFallback: true };
   if (value instanceof URL) throw _dataCloneError('structuredClone: URL values cannot be cloned.');
   if (value instanceof URLSearchParams)
     throw _dataCloneError('structuredClone: URLSearchParams values cannot be cloned.');
-  if (value instanceof WeakMap || value instanceof WeakSet) {
+  if (value instanceof _weakMapCtor || value instanceof _weakSetCtor) {
     throw _dataCloneError('structuredClone: WeakMap/WeakSet values cannot be cloned.');
   }
   if (_cryptoKeyCloneHelper?.isCryptoKey(object)) return { useFallback: true };
@@ -688,15 +778,15 @@ function _preflightStructuredClone(
   const visit = (item: unknown): void => {
     if (_preflightStructuredClone(item, transferMap, seen).useFallback) useFallback = true;
   };
-  if (value instanceof Map) {
-    for (const [key, item] of value) {
+  if (value instanceof _mapCtor) {
+    _mapForEach(value, (item, key) => {
       visit(key);
       visit(item);
-    }
+    });
     return { useFallback };
   }
-  if (value instanceof Set) {
-    for (const item of value) visit(item);
+  if (value instanceof _setCtor) {
+    _setForEach(value, (item) => visit(item));
     return { useFallback };
   }
   if (value instanceof Error) {
@@ -708,23 +798,26 @@ function _preflightStructuredClone(
       return { useFallback: true };
     }
     if ('cause' in value) visit((value as any).cause);
-    for (const key of Object.keys(value)) visit((value as any)[key]);
+    const errKeys = _objectKeys(value);
+    for (let i = 0; i < errKeys.length; i++) visit((value as any)[errKeys[i]!]);
     return { useFallback };
   }
-  if (Array.isArray(value)) {
+  if (_arrayIsArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      if (Object.prototype.hasOwnProperty.call(value, i)) visit(value[i]);
+      if (_objectHasOwn(value, i)) visit(value[i]);
     }
     return { useFallback };
   }
-  const proto = Object.getPrototypeOf(value);
+  const proto = _objectGetPrototypeOf(value);
   if (proto === null) return { useFallback: true };
-  if (proto !== null && proto !== Object.prototype && Object.getPrototypeOf(proto) !== null) {
+  if (proto !== null && proto !== _objectProto && _objectGetPrototypeOf(proto) !== null) {
     throw _dataCloneError('structuredClone: object with non-plain prototype cannot be cloned.');
   }
-  for (const key of Object.keys(value)) visit((value as any)[key]);
+  const keys = _objectKeys(value);
+  for (let i = 0; i < keys.length; i++) visit((value as any)[keys[i]!]);
   return { useFallback };
 }
+
 function _clone(
   value: unknown,
   seen: WeakMap<object, unknown>,
@@ -742,35 +835,37 @@ function _clone(
   if (typeof value === 'function') {
     throw _dataCloneError('structuredClone: function values cannot be cloned.');
   }
-  if (transferMap?.has(value)) return transferMap.get(value);
+  if (transferMap !== undefined && _weakMapHas(transferMap, value)) {
+    return _weakMapGet(transferMap, value);
+  }
   // Cycle check
-  if (seen.has(value)) return seen.get(value);
+  if (_weakMapHas(seen, value)) return _weakMapGet(seen, value);
   // Date
   if (value instanceof Date) {
     const clone = new Date(value.getTime());
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   // RegExp
   if (value instanceof RegExp) {
     const clone = new RegExp(value.source, value.flags);
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   // Boolean / Number / String wrapper objects
   if (value instanceof Boolean) {
     const clone = new Boolean((value as Boolean).valueOf());
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   if (value instanceof Number) {
     const clone = new Number((value as Number).valueOf());
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   if (value instanceof String) {
     const clone = new String((value as String).valueOf());
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   if (value instanceof URL) {
@@ -782,22 +877,22 @@ function _clone(
   if (value instanceof DOMException) {
     const clone = new DOMException(value.message, value.name);
     if (value.stack) clone.stack = value.stack;
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   if (_cryptoKeyCloneHelper && _cryptoKeyCloneHelper.isCryptoKey(value)) {
     const clone = _cryptoKeyCloneHelper.cloneCryptoKey(value);
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   // ArrayBuffer — copy the bytes; the source will be detached after _clone returns.
   if (value instanceof ArrayBuffer) {
     const clone = value.slice(0);
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
-    seen.set(value, value);
+    _weakMapSet(seen, value, value);
     return value;
   }
   // TypedArrays and DataView
@@ -809,7 +904,7 @@ function _clone(
     } else {
       clone = new (value as any).constructor(bufClone, value.byteOffset, (value as any).length);
     }
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   // Blob / File (synchronous via registered helper)
@@ -822,19 +917,19 @@ function _clone(
           lastModified: h.getLastModified(value),
         })
       : new h.BlobCtor([bytes], { type: (value as any).type });
-    seen.set(value, blobClone);
+    _weakMapSet(seen, value, blobClone);
     return blobClone;
   }
   // AggregateError needs constructor arguments that differ from ordinary Error.
   if (
     value instanceof Error &&
     (value as any).constructor?.name === 'AggregateError' &&
-    Array.isArray((value as any).errors)
+    _arrayIsArray((value as any).errors)
   ) {
     const clone = new AggregateError([], value.message);
     clone.stack = value.stack;
     if (value.name !== clone.name) clone.name = value.name;
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     (clone as any).errors = _clone((value as any).errors, seen, transferSet, transferMap);
     if ('cause' in value)
       (clone as any).cause = _clone((value as any).cause, seen, transferSet, transferMap);
@@ -847,41 +942,42 @@ function _clone(
     if (value.name !== clone.name) clone.name = value.name;
     if ('cause' in value)
       (clone as any).cause = _clone((value as any).cause, seen, transferSet, transferMap);
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     return clone;
   }
   // Map
-  if (value instanceof Map) {
-    const clone = new Map();
-    seen.set(value, clone);
-    for (const [k, v] of value) {
-      clone.set(
+  if (value instanceof _mapCtor) {
+    const clone = new _mapCtor();
+    _weakMapSet(seen, value, clone);
+    _mapForEach(value, (v, k) => {
+      _mapSet(
+        clone,
         _clone(k, seen, transferSet, transferMap),
         _clone(v, seen, transferSet, transferMap),
       );
-    }
+    });
     return clone;
   }
   // Set
-  if (value instanceof Set) {
-    const clone = new Set();
-    seen.set(value, clone);
-    for (const v of value) {
-      clone.add(_clone(v, seen, transferSet, transferMap));
-    }
+  if (value instanceof _setCtor) {
+    const clone = new _setCtor();
+    _weakMapSet(seen, value, clone);
+    _setForEach(value, (v) => {
+      _setAdd(clone, _clone(v, seen, transferSet, transferMap));
+    });
     return clone;
   }
   // WeakMap / WeakSet — not cloneable
-  if (value instanceof WeakMap || value instanceof WeakSet) {
+  if (value instanceof _weakMapCtor || value instanceof _weakSetCtor) {
     throw _dataCloneError('structuredClone: WeakMap/WeakSet values cannot be cloned.');
   }
   // Array
-  if (Array.isArray(value)) {
+  if (_arrayIsArray(value)) {
     const clone = new Array(value.length);
-    seen.set(value, clone);
+    _weakMapSet(seen, value, clone);
     for (let i = 0; i < value.length; i++) {
-      if (Object.prototype.hasOwnProperty.call(value, i)) {
-        clone[i] = _clone(value[i], seen, transferSet, transferMap);
+      if (_objectHasOwn(value, i)) {
+        _defineDataProp(clone, i, _clone(value[i], seen, transferSet, transferMap));
       }
     }
     return clone;
@@ -889,17 +985,19 @@ function _clone(
   // Plain object: prototype must be null, or be itself null-prototyped (i.e.
   // Object.prototype-like — handles cross-realm plain objects where the proto
   // is a different context's Object.prototype, not === the current one).
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== null && proto !== Object.prototype && Object.getPrototypeOf(proto) !== null) {
+  const proto = _objectGetPrototypeOf(value);
+  if (proto !== null && proto !== _objectProto && _objectGetPrototypeOf(proto) !== null) {
     throw _dataCloneError('structuredClone: object with non-plain prototype cannot be cloned.');
   }
   // When cloning cross-realm objects, map their proto to the local Object.prototype
   // so the clone is a proper plain object in the current realm.
-  const cloneProto = proto === null ? null : Object.prototype;
-  const clone = Object.create(cloneProto);
-  seen.set(value, clone);
-  for (const key of Object.keys(value)) {
-    (clone as any)[key] = _clone((value as any)[key], seen, transferSet, transferMap);
+  const cloneProto = proto === null ? null : _objectProto;
+  const clone = _objectCreate(cloneProto);
+  _weakMapSet(seen, value, clone);
+  const keys = _objectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    _defineDataProp(clone, key, _clone((value as any)[key], seen, transferSet, transferMap));
   }
   return clone;
 }

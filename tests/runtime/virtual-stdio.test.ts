@@ -7,6 +7,8 @@
  */
 import { describe, it } from 'fino:test/test';
 import { ImportMap, Realm } from 'fino:realm';
+import { mintEntryToken } from 'internal:realm-native';
+import { normaliseRules } from 'internal:realm/entry-authority';
 import {
   OutputBudget,
   StdioLineSplitter,
@@ -63,21 +65,23 @@ const CHILD = `
 
 describe('internal:io/stdio', () => {
   it('carries console, log sinks, and process writers to a virtual sink in order', async (t) => {
+    // The stdio replacement is a runtime-only rule; the test runner authorizes
+    // it with a test-rules token. The probes are file URLs so they share the
+    // test Realm's grant of private builtins to file modules.
+    const entry = 'file:///virtual-stdio-probe.ts';
+    const rules = ImportMap.inherit([
+      ...virtualStdioRules(),
+      { pattern: entry, directive: { type: 'source', code: PROBE, source_map: '' } },
+      {
+        pattern: 'file:///virtual-stdio-child.ts',
+        directive: { type: 'source', code: CHILD, source_map: '' },
+      },
+    ]).toRules();
     using realm = new Realm({
-      entry: 'internal:stdio-probe',
-      overrides: ImportMap.inherit([
-        ...virtualStdioRules(),
-        {
-          pattern: 'internal:stdio-probe',
-          directive: { type: 'source', code: PROBE, source_map: '' },
-        },
-        {
-          pattern: 'internal:stdio-child',
-          directive: { type: 'source', code: CHILD, source_map: '' },
-        },
-      ]),
+      entry,
+      entryToken: mintEntryToken('test-rules', entry, normaliseRules(rules)),
     });
-    const result = (await realm.call('internal:stdio-child')) as {
+    const result = (await realm.call('file:///virtual-stdio-child.ts')) as {
       writes: [number, string][];
       replaced: boolean;
       child: { replaced: boolean; sink: boolean };

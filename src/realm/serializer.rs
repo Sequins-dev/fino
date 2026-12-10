@@ -237,22 +237,22 @@ fn native_serialize(
     }
 
     // Build return Array: [mainBytes, store0, store1, ...].
-    let total = 1 + transfer_data.len();
-    let result = v8::Array::new(scope, total as i32);
-
-    // Index 0 — main bytes.
-    if let Some(u8a) = super::bytes::vec_to_u8a(scope, &main_bytes) {
-        let zero = v8::Integer::new(scope, 0);
-        result.set(scope, zero.into(), u8a.into());
+    // Construct via `new_with_elements` so `Array.prototype[i]` setters cannot
+    // intercept or drop serialized buffers.
+    let mut elements: Vec<v8::Local<v8::Value>> = Vec::with_capacity(1 + transfer_data.len());
+    elements.push(
+        super::bytes::vec_to_u8a(scope, &main_bytes)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::undefined(scope).into()),
+    );
+    for store_bytes in &transfer_data {
+        elements.push(
+            super::bytes::vec_to_u8a(scope, store_bytes)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::undefined(scope).into()),
+        );
     }
-
-    // Indices 1.. — transfer store bytes.
-    for (i, store_bytes) in transfer_data.iter().enumerate() {
-        if let Some(u8a) = super::bytes::vec_to_u8a(scope, store_bytes) {
-            let idx = v8::Integer::new(scope, (i + 1) as i32);
-            result.set(scope, idx.into(), u8a.into());
-        }
-    }
+    let result = v8::Array::new_with_elements(scope, &elements);
 
     rv.set(result.into());
 }
