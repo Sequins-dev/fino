@@ -271,12 +271,34 @@ function reportInstrumentationError(scope: string, error: unknown): void {
   } catch (_) {}
 }
 
-function errorMessage(error: unknown): string {
+/**
+ * Extract a string message from an error-like value, falling back to `String(error)`.
+ *
+ * @internal
+ */
+export function errorMessage(error: unknown): string {
   return String((error as Error)?.message || error);
 }
 
-function errorName(error: unknown): string {
+/**
+ * Extract an error class/type name from an error-like value, defaulting to `'Error'`.
+ *
+ * @internal
+ */
+export function errorName(error: unknown): string {
   return (error as Error)?.name || 'Error';
+}
+
+/**
+ * Extract `runtime.request_id` and `runtime.request_hop` attributes when present on an event.
+ *
+ * @internal
+ */
+export function requestAttributes(event: { requestId?: string; hop?: number }): Attributes {
+  return {
+    ...(event.requestId ? { 'runtime.request_id': event.requestId } : {}),
+    ...(typeof event.hop === 'number' ? { 'runtime.request_hop': event.hop } : {}),
+  };
 }
 
 function nonEmptyCarrier(carrier: unknown): carrier is CarrierLike {

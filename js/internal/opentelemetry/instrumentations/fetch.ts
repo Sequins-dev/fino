@@ -49,6 +49,7 @@
 import type { Disposable, OtelSdkLike, RuntimeHttpRequestEvent } from '../common.ts';
 import {
   definedAttributes,
+  errorMessage,
   errorTypeAttributes,
   instrumentSpans,
   runtimeTopics,
@@ -125,9 +126,7 @@ export class FetchInstrumentation {
       // A refused redirect fails with the response status still known.
       errorAttributes: (error) => ({
         ...(error.statusCode ? { 'http.response.status_code': error.statusCode } : {}),
-        ...(error.error !== undefined
-          ? { 'error.message': String((error.error as Error)?.message || error.error) }
-          : {}),
+        ...(error.error !== undefined ? { 'error.message': errorMessage(error.error) } : {}),
       }),
       inject: (start) => start.headers || {},
       snapshotInjected: true,

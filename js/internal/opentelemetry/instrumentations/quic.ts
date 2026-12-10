@@ -33,6 +33,7 @@ import type { Disposable, OtelSdkLike } from '../common.ts';
 import {
   definedAttributes,
   disposeAll,
+  errorMessage,
   errorTypeAttributes,
   instrumentEvents,
   instrumentSpans,
@@ -70,9 +71,7 @@ function counted(name: string): boolean {
 }
 
 function errorText(error: unknown): string | undefined {
-  return error === undefined || error === null
-    ? undefined
-    : String((error as Error)?.message ?? error);
+  return error === undefined || error === null ? undefined : errorMessage(error);
 }
 
 /**

@@ -48,11 +48,12 @@
  *
  * @internal
  */
-import { Context } from '../../context/index.ts';
 import { Topic, topic } from '../../context/topic.ts';
+import { canonicalKey, canonicalText } from '../value/canonical.ts';
 import {
   BaseProvider,
   OTEL_SCHEMA_VERSION,
+  createProviderSlot,
   normalizeScope,
   nowUnixNano,
   topicNames,
@@ -64,9 +65,9 @@ import type {
   MetricExemplarContext,
   MetricInstrumentOptions,
   MetricRecord,
+  MetricTemporality,
   MetricView,
   ObservableMetricRegistration,
-  QuantileValueRecord,
   ScopeInfo,
 } from './common.ts';
 import { getActiveSpanContext } from './traces.ts';
@@ -840,184 +841,14 @@ export function gaugeFromSignal(
     instrumentOptions,
   );
 }
-/**
- * Returns a deep copy of a metric record safe to aggregate into without mutating the original.
- *
- * Published records are shared with every topic subscriber, so the SDK never
- * mutates them in place. This clones the record and independently copies its
- * mutable structures — the `attributes` map, and the `explicitBounds`,
- * `bucketCounts`, `quantileValues`, and `exemplars` arrays (including each
- * exemplar's `filteredAttributes`) — while leaving scalars and the shared
- * `resource`/`scope` references as-is. Non-array values in those fields are carried
- * through unchanged.
- *
- * ```ts no_run
- * import { cloneMetric } from 'fino:opentelemetry/metrics';
- *
- * const copy = cloneMetric({ name: 'orders', value: 1, attributes: { store: 'eu' } });
- * copy.attributes!.store = 'us'; // does not affect the source record
- * ```
- */
-export function cloneMetric(metric: MetricRecord): MetricRecord {
-  return {
-    ...metric,
-    attributes: { ...(metric.attributes || {}) },
-    ...(Array.isArray(metric.explicitBounds)
-      ? { explicitBounds: [...metric.explicitBounds] }
-      : metric.explicitBounds !== undefined
-        ? { explicitBounds: metric.explicitBounds }
-        : {}),
-    ...(Array.isArray(metric.bucketCounts)
-      ? { bucketCounts: [...metric.bucketCounts] }
-      : metric.bucketCounts !== undefined
-        ? { bucketCounts: metric.bucketCounts }
-        : {}),
-    ...(Array.isArray(metric.quantileValues)
-      ? { quantileValues: metric.quantileValues.map((value) => ({ ...value })) }
-      : metric.quantileValues !== undefined
-        ? { quantileValues: metric.quantileValues }
-        : {}),
-    ...(Array.isArray(metric.exemplars)
-      ? {
-          exemplars: metric.exemplars.map((exemplar) => ({
-            ...exemplar,
-            ...(exemplar.filteredAttributes
-              ? { filteredAttributes: { ...exemplar.filteredAttributes } }
-              : {}),
-          })),
-        }
-      : metric.exemplars !== undefined
-        ? { exemplars: metric.exemplars }
-        : {}),
-  };
+/** Options for constructing a `MetricAggregator`. @internal */
+export interface MetricAggregatorOptions {
+  /** Metric views applied to reshape, filter, or rename incoming records. */
+  views?: MetricView[];
+  /** Maximum distinct attribute sets retained per instrument; defaults to unbounded. */
+  cardinalityLimit?: number;
 }
-/**
- * Returns a zeroed clone of a metric record — a reset point for a series that stopped reporting.
- *
- * A delta reader must emit a final zero point for any series that reported last
- * cycle but not this one, so downstream consumers see it return to baseline. This
- * clones the record (via `cloneMetric`) and sets every present numeric aggregate —
- * `value`, `count`, `sum`, `min`, `max`, all `bucketCounts`, and each
- * `quantileValues` entry's `value` — to `0`, and clears `exemplars`. Fields that
- * were absent stay absent; identity fields (name, scope, attributes) are preserved.
- *
- * ```ts no_run
- * import { zeroMetric } from 'fino:opentelemetry/metrics';
- *
- * const reset = zeroMetric({ name: 'orders', value: 42, attributes: { store: 'eu' } });
- * // reset.value === 0, same name and attributes
- * ```
- */
-export function zeroMetric(metric: MetricRecord): MetricRecord {
-  const clone = cloneMetric(metric);
-  if (typeof clone.value === 'number') clone.value = 0;
-  if (typeof clone.count === 'number') clone.count = 0;
-  if (typeof clone.sum === 'number') clone.sum = 0;
-  if (typeof clone.min === 'number') clone.min = 0;
-  if (typeof clone.max === 'number') clone.max = 0;
-  if (Array.isArray(clone.bucketCounts)) clone.bucketCounts = clone.bucketCounts.map(() => 0);
-  if (Array.isArray(clone.quantileValues))
-    clone.quantileValues = clone.quantileValues.map((value) => ({
-      ...value,
-      value: 0,
-    }));
-  clone.exemplars = [];
-  return clone;
-}
-function sortAttributeEntries(attributes: Attributes): Array<[string, unknown]> {
-  return Object.entries(attributes || {}).sort((a, b) => {
-    const left = String(a[0]);
-    const right = String(b[0]);
-    if (left < right) return -1;
-    if (left > right) return 1;
-    return 0;
-  });
-}
-/**
- * Produces a stable string key for a set of attributes, independent of insertion order.
- *
- * Attributes are sorted by key before serialization, so two records with the same
- * attributes in a different order yield the same key. Used to group measurements
- * into series within an instrument. A missing or empty bag produces the key for an
- * empty list.
- *
- * ```ts no_run
- * import { attributesKey } from 'fino:opentelemetry/metrics';
- *
- * attributesKey({ b: 2, a: 1 }) === attributesKey({ a: 1, b: 2 }); // true
- * ```
- */
-export function attributesKey(attributes: Attributes): string {
-  return JSON.stringify(sortAttributeEntries(attributes));
-}
-/**
- * Collapses an instrument kind onto the aggregation it shares with a synchronous one.
- *
- * Observable counters and up-down counters aggregate identically to their
- * synchronous equivalents, so this maps `'observablecounter'` to `'counter'` and
- * `'observableupdowncounter'` to `'updowncounter'`. Any other kind is returned
- * unchanged, and a missing kind becomes `'record'`.
- *
- * ```ts no_run
- * import { normalizeMetricKind } from 'fino:opentelemetry/metrics';
- *
- * normalizeMetricKind('observablecounter'); // 'counter'
- * normalizeMetricKind(undefined);           // 'record'
- * ```
- */
-export function normalizeMetricKind(kind: string | undefined): string {
-  if (kind === 'observablecounter') return 'counter';
-  if (kind === 'observableupdowncounter') return 'updowncounter';
-  return kind || 'record';
-}
-/**
- * Produces a stable key identifying the instrument a record belongs to, ignoring attributes.
- *
- * Combines the scope name and version, the metric name, the normalized kind, and
- * the unit. All records from the same instrument share this key regardless of
- * their attribute sets, which is how the SDK discovers every series under an
- * instrument (for example, to zero the ones that dropped out). See
- * `metricSeriesKey` for the per-series key that also folds in attributes.
- *
- * ```ts no_run
- * import { metricInstrumentKey } from 'fino:opentelemetry/metrics';
- *
- * const key = metricInstrumentKey({ name: 'orders', kind: 'counter', unit: '1' });
- * ```
- */
-export function metricInstrumentKey(metric: MetricRecord): string {
-  return JSON.stringify([
-    metric.scope?.name || '',
-    metric.scope?.version || '',
-    metric.name || '',
-    normalizeMetricKind(metric.kind || 'record'),
-    metric.unit || '',
-  ]);
-}
-/**
- * Produces a stable key identifying a single time series — an instrument plus one attribute set.
- *
- * Extends `metricInstrumentKey` with the record's sorted attributes, so two
- * measurements collapse to the same key only when they share both the instrument
- * and every attribute value. This is the key `accumulateMetric` folds into, giving
- * one aggregate per distinct attribute combination.
- *
- * ```ts no_run
- * import { metricSeriesKey } from 'fino:opentelemetry/metrics';
- *
- * const key = metricSeriesKey({ name: 'orders', kind: 'counter', unit: '1', attributes: { store: 'eu' } });
- * ```
- */
-export function metricSeriesKey(metric: MetricRecord): string {
-  return JSON.stringify([
-    metric.scope?.name || '',
-    metric.scope?.version || '',
-    metric.name || '',
-    normalizeMetricKind(metric.kind || 'record'),
-    metric.unit || '',
-    sortAttributeEntries(metric.attributes || {}),
-  ]);
-}
+
 function buildHistogramBuckets(bounds: number[], value: number): number[] {
   const bucketCounts = new Array(bounds.length + 1).fill(0);
   let index = bounds.findIndex((bound) => value <= bound);
@@ -1025,6 +856,7 @@ function buildHistogramBuckets(bounds: number[], value: number): number[] {
   bucketCounts[index] = 1;
   return bucketCounts;
 }
+
 function createExemplar(metric: MetricRecord): ExemplarRecord | null {
   if (!metric?.exemplarContext?.traceId || !metric?.exemplarContext?.spanId) return null;
   const numericValue = Number(metric.value || 0);
@@ -1036,12 +868,13 @@ function createExemplar(metric: MetricRecord): ExemplarRecord | null {
     filteredAttributes: { ...(metric.attributes || {}) },
   };
 }
+
 function initializeAggregate(metric: MetricRecord): MetricRecord {
-  const kind = normalizeMetricKind(metric.kind || 'record');
+  const kind = MetricAggregator.normalizeKind(metric.kind || 'record');
   const exemplar = createExemplar(metric);
   if (kind === 'counter') {
     return {
-      ...cloneMetric(metric),
+      ...MetricAggregator.clone(metric),
       kind: metric.kind || kind,
       aggregationKind: kind,
       value: Number(metric.value || 0),
@@ -1052,7 +885,7 @@ function initializeAggregate(metric: MetricRecord): MetricRecord {
   }
   if (kind === 'updowncounter') {
     return {
-      ...cloneMetric(metric),
+      ...MetricAggregator.clone(metric),
       kind: metric.kind || kind,
       aggregationKind: kind,
       value: Number(metric.value || 0),
@@ -1068,7 +901,7 @@ function initializeAggregate(metric: MetricRecord): MetricRecord {
         ? [...metric.explicitBounds]
         : [...DEFAULT_HISTOGRAM_BOUNDARIES];
     return {
-      ...cloneMetric(metric),
+      ...MetricAggregator.clone(metric),
       kind: metric.kind || kind,
       aggregationKind: kind,
       count: 1,
@@ -1082,35 +915,373 @@ function initializeAggregate(metric: MetricRecord): MetricRecord {
     };
   }
   return {
-    ...cloneMetric(metric),
+    ...MetricAggregator.clone(metric),
     kind: metric.kind || kind,
     aggregationKind: kind,
     exemplars: exemplar ? [exemplar] : [],
   };
 }
+
+/**
+ * Cohesive metric aggregation state and pure transformation primitives.
+ *
+ * Collocates metric cloning, zeroing, canonical series keying, kind
+ * normalization, view application, cardinality enforcement, and dual
+ * cumulative/delta accumulation used by `OtelSDK`, `ManualMetricReader`, and
+ * `PeriodicMetricReader`.
+ *
+ * @internal
+ */
+export class MetricAggregator {
+  #cumulative = new Map<string, MetricRecord>();
+  #delta = new Map<string, MetricRecord>();
+  #seriesByInstrument = new Map<string, Set<string>>();
+  #views: MetricView[];
+  #cardinalityLimit: number;
+
+  /** Creates an aggregator with optional views and per-instrument cardinality cap. */
+  constructor(options: MetricAggregatorOptions = {}) {
+    this.#views = options.views || [];
+    this.#cardinalityLimit = options.cardinalityLimit || Number.POSITIVE_INFINITY;
+  }
+
+  /** Number of distinct cumulative series currently tracked. */
+  get size(): number {
+    return this.#cumulative.size;
+  }
+
+  /** Number of distinct series recorded in the current delta window. */
+  get deltaSize(): number {
+    return this.#delta.size;
+  }
+
+  /**
+   * Apply views, enforce cardinality limits, and accumulate `metric` into both
+   * cumulative and delta stores. Returns `false` if dropped by cardinality limit.
+   */
+  record(metric: MetricRecord): boolean {
+    const prepared = MetricAggregator.applyView(metric, this.#views);
+    const instrumentKey = MetricAggregator.instrumentKey(prepared);
+    const attrKey = MetricAggregator.attributesKey(prepared.attributes || {});
+    let seen = this.#seriesByInstrument.get(instrumentKey);
+    if (!seen) {
+      seen = new Set<string>();
+      this.#seriesByInstrument.set(instrumentKey, seen);
+    }
+    if (!seen.has(attrKey)) {
+      if (seen.size >= this.#cardinalityLimit) return false;
+      seen.add(attrKey);
+    }
+    const key = MetricAggregator.seriesKey(prepared);
+    MetricAggregator.accumulate(this.#cumulative, key, prepared);
+    MetricAggregator.accumulate(this.#delta, key, prepared);
+    return true;
+  }
+
+  /**
+   * Snapshot aggregated records for `temporality` (`'cumulative'` or `'delta'`).
+   *
+   * Each returned record is cloned and stamped with the OTLP
+   * `aggregationTemporality` code (`1` for delta, `2` for cumulative). Pass
+   * `{ resetDelta: true }` to clear the delta store after collecting it.
+   */
+  collect(
+    temporality: MetricTemporality = 'cumulative',
+    options?: { resetDelta?: boolean },
+  ): MetricRecord[] {
+    const source = temporality === 'delta' ? this.#delta : this.#cumulative;
+    const temporalityCode = temporality === 'delta' ? 1 : 2;
+    const batch = [...source.values()].map((metric) => {
+      const copy = MetricAggregator.clone(metric);
+      copy.aggregationTemporality = temporalityCode;
+      return copy;
+    });
+    if (temporality === 'delta' && options?.resetDelta) {
+      this.#delta.clear();
+    }
+    return batch;
+  }
+
+  /** Clear accumulated delta series for the next collection window. */
+  resetDelta(): void {
+    this.#delta.clear();
+  }
+
+  /** Clear all cumulative, delta, and cardinality tracking state. */
+  clear(): void {
+    this.#cumulative.clear();
+    this.#delta.clear();
+    this.#seriesByInstrument.clear();
+  }
+
+  /** Deep-copy a metric record safe to aggregate without mutating the source. */
+  static clone(metric: MetricRecord): MetricRecord {
+    return {
+      ...metric,
+      attributes: { ...(metric.attributes || {}) },
+      ...(Array.isArray(metric.explicitBounds)
+        ? { explicitBounds: [...metric.explicitBounds] }
+        : metric.explicitBounds !== undefined
+          ? { explicitBounds: metric.explicitBounds }
+          : {}),
+      ...(Array.isArray(metric.bucketCounts)
+        ? { bucketCounts: [...metric.bucketCounts] }
+        : metric.bucketCounts !== undefined
+          ? { bucketCounts: metric.bucketCounts }
+          : {}),
+      ...(Array.isArray(metric.quantileValues)
+        ? { quantileValues: metric.quantileValues.map((value) => ({ ...value })) }
+        : metric.quantileValues !== undefined
+          ? { quantileValues: metric.quantileValues }
+          : {}),
+      ...(Array.isArray(metric.exemplars)
+        ? {
+            exemplars: metric.exemplars.map((exemplar) => ({
+              ...exemplar,
+              ...(exemplar.filteredAttributes
+                ? { filteredAttributes: { ...exemplar.filteredAttributes } }
+                : {}),
+            })),
+          }
+        : metric.exemplars !== undefined
+          ? { exemplars: metric.exemplars }
+          : {}),
+    };
+  }
+
+  /** Clone `metric` and zero every numeric aggregate field and exemplar list. */
+  static zero(metric: MetricRecord): MetricRecord {
+    const clone = MetricAggregator.clone(metric);
+    if (typeof clone.value === 'number') clone.value = 0;
+    if (typeof clone.count === 'number') clone.count = 0;
+    if (typeof clone.sum === 'number') clone.sum = 0;
+    if (typeof clone.min === 'number') clone.min = 0;
+    if (typeof clone.max === 'number') clone.max = 0;
+    if (Array.isArray(clone.bucketCounts)) clone.bucketCounts = clone.bucketCounts.map(() => 0);
+    if (Array.isArray(clone.quantileValues)) {
+      clone.quantileValues = clone.quantileValues.map((value) => ({
+        ...value,
+        value: 0,
+      }));
+    }
+    clone.exemplars = [];
+    return clone;
+  }
+
+  /** Canonical order-independent string key for an attribute map via `canonicalKey`. */
+  static attributesKey(attributes: Attributes): string {
+    const target = attributes || {};
+    try {
+      return canonicalKey(target);
+    } catch {
+      try {
+        return canonicalText(target);
+      } catch {
+        return JSON.stringify(Object.entries(target).sort());
+      }
+    }
+  }
+
+  /** Collapse observable instrument kinds onto their synchronous aggregation equivalents. */
+  static normalizeKind(kind: string | undefined): string {
+    if (kind === 'observablecounter') return 'counter';
+    if (kind === 'observableupdowncounter') return 'updowncounter';
+    return kind || 'record';
+  }
+
+  /** Stable string key identifying the instrument a record belongs to (excluding attributes). */
+  static instrumentKey(metric: MetricRecord): string {
+    return JSON.stringify([
+      metric.scope?.name || '',
+      metric.scope?.version || '',
+      metric.name || '',
+      MetricAggregator.normalizeKind(metric.kind || 'record'),
+      metric.unit || '',
+    ]);
+  }
+
+  /** Stable string key identifying a single time series (instrument + canonical attributes). */
+  static seriesKey(metric: MetricRecord): string {
+    return JSON.stringify([
+      metric.scope?.name || '',
+      metric.scope?.version || '',
+      metric.name || '',
+      MetricAggregator.normalizeKind(metric.kind || 'record'),
+      metric.unit || '',
+      MetricAggregator.attributesKey(metric.attributes || {}),
+    ]);
+  }
+
+  /** Fold one measurement into a running aggregate map under `key`. */
+  static accumulate(store: Map<string, MetricRecord>, key: string, metric: MetricRecord): void {
+    const normalized = {
+      ...MetricAggregator.clone(metric),
+      aggregationKind: MetricAggregator.normalizeKind(
+        metric.kind || metric.aggregationKind || 'record',
+      ),
+    };
+    const existing = store.get(key);
+    if (!existing) {
+      store.set(key, initializeAggregate(normalized));
+      return;
+    }
+    const exemplar = createExemplar(normalized);
+    const aggregationKind = existing.aggregationKind || normalized.aggregationKind;
+    if (aggregationKind === 'counter' || aggregationKind === 'updowncounter') {
+      existing.value = Number(existing.value || 0) + Number(normalized.value || 0);
+    } else if (aggregationKind === 'histogram') {
+      const value = Number(normalized.value || 0);
+      existing.count = Number(existing.count || 0) + 1;
+      existing.sum = Number(existing.sum || 0) + value;
+      existing.min = typeof existing.min === 'number' ? Math.min(existing.min, value) : value;
+      existing.max = typeof existing.max === 'number' ? Math.max(existing.max, value) : value;
+      const buckets = buildHistogramBuckets(existing.explicitBounds || [], value);
+      existing.bucketCounts = (existing.bucketCounts || []).map(
+        (count, index) => Number(count || 0) + Number(buckets[index] || 0),
+      );
+    } else {
+      if (normalized.value !== undefined) existing.value = normalized.value;
+      if (normalized.timeUnixNano !== undefined) existing.timeUnixNano = normalized.timeUnixNano;
+    }
+    if (exemplar) existing.exemplars = [exemplar];
+  }
+
+  /** Apply configured `MetricView`s to a cloned copy of `metric`. */
+  static applyView(metric: MetricRecord, views: MetricView[]): MetricRecord {
+    const out = MetricAggregator.clone(metric);
+    for (const view of views) {
+      if (view.instrumentName && view.instrumentName !== out.name) continue;
+      if (view.name) out.name = view.name;
+      if (view.description) out.description = view.description;
+      if (Array.isArray(view.attributeKeys)) {
+        const filtered: Attributes = {};
+        for (const key of view.attributeKeys) {
+          if (Object.prototype.hasOwnProperty.call(out.attributes || {}, key)) {
+            filtered[key] = out.attributes?.[key];
+          }
+        }
+        out.attributes = filtered;
+      }
+      if (view.aggregation?.type === 'histogram') {
+        out.kind = 'histogram';
+        out.explicitBounds = Array.isArray(view.aggregation.boundaries)
+          ? [...view.aggregation.boundaries]
+          : [];
+        if (
+          !Array.isArray(out.bucketCounts) ||
+          out.bucketCounts.length !== out.explicitBounds.length + 1
+        ) {
+          const counts = new Array(out.explicitBounds.length + 1).fill(0);
+          if (typeof out.value === 'number') {
+            let index = out.explicitBounds.findIndex((bound) => out.value! <= bound);
+            if (index === -1) index = counts.length - 1;
+            counts[index] = 1;
+            out.count = 1;
+            out.sum = out.value;
+            out.min = out.value;
+            out.max = out.value;
+          }
+          out.bucketCounts = counts;
+        }
+      } else if (view.aggregation?.type === 'lastValue') {
+        out.kind = 'gauge';
+      } else if (view.aggregation?.type === 'sum') {
+        out.kind = view.aggregation.monotonic === false ? 'updowncounter' : 'counter';
+        out.isMonotonic = view.aggregation.monotonic !== false;
+      }
+    }
+    return out;
+  }
+}
+
+/**
+ * Returns a deep copy of a metric record safe to aggregate into without mutating the original.
+ *
+ * ```ts no_run
+ * import { cloneMetric } from 'fino:opentelemetry/metrics';
+ *
+ * const copy = cloneMetric({ name: 'orders', value: 1, attributes: { store: 'eu' } });
+ * copy.attributes!.store = 'us';
+ * ```
+ */
+export function cloneMetric(metric: MetricRecord): MetricRecord {
+  return MetricAggregator.clone(metric);
+}
+
+/**
+ * Returns a zeroed clone of a metric record — a reset point for a series that stopped reporting.
+ *
+ * ```ts no_run
+ * import { zeroMetric } from 'fino:opentelemetry/metrics';
+ *
+ * const reset = zeroMetric({ name: 'orders', value: 42, attributes: { store: 'eu' } });
+ * ```
+ */
+export function zeroMetric(metric: MetricRecord): MetricRecord {
+  return MetricAggregator.zero(metric);
+}
+
+/**
+ * Produces a stable canonical string key for a set of attributes, independent of insertion order.
+ *
+ * ```ts no_run
+ * import { attributesKey } from 'fino:opentelemetry/metrics';
+ *
+ * attributesKey({ b: 2, a: 1 }) === attributesKey({ a: 1, b: 2 }); // true
+ * ```
+ */
+export function attributesKey(attributes: Attributes): string {
+  return MetricAggregator.attributesKey(attributes);
+}
+
+/**
+ * Collapses an instrument kind onto the aggregation it shares with a synchronous one.
+ *
+ * ```ts no_run
+ * import { normalizeMetricKind } from 'fino:opentelemetry/metrics';
+ *
+ * normalizeMetricKind('observablecounter'); // 'counter'
+ * ```
+ */
+export function normalizeMetricKind(kind: string | undefined): string {
+  return MetricAggregator.normalizeKind(kind);
+}
+
+/**
+ * Produces a stable key identifying the instrument a record belongs to, ignoring attributes.
+ *
+ * ```ts no_run
+ * import { metricInstrumentKey } from 'fino:opentelemetry/metrics';
+ *
+ * const key = metricInstrumentKey({ name: 'orders', kind: 'counter', unit: '1' });
+ * ```
+ */
+export function metricInstrumentKey(metric: MetricRecord): string {
+  return MetricAggregator.instrumentKey(metric);
+}
+
+/**
+ * Produces a stable key identifying a single time series — an instrument plus one attribute set.
+ *
+ * ```ts no_run
+ * import { metricSeriesKey } from 'fino:opentelemetry/metrics';
+ *
+ * const key = metricSeriesKey({ name: 'orders', kind: 'counter', unit: '1', attributes: { store: 'eu' } });
+ * ```
+ */
+export function metricSeriesKey(metric: MetricRecord): string {
+  return MetricAggregator.seriesKey(metric);
+}
+
 /**
  * Folds one measurement into a running aggregate stored under a series key.
- *
- * This is the core reducer of the metrics SDK. On the first record for `key` it
- * seeds a fresh aggregate (from `initializeAggregate`): counters and up-down
- * counters start at their value with cumulative temporality, histograms start with
- * count 1 and the value placed in its bucket, gauges keep the last value. On
- * subsequent records it updates the existing aggregate in place — summing counter
- * values, accumulating histogram count/sum/min/max and bucket counts, or replacing
- * the value and timestamp for last-value kinds. Whenever a record carries an active
- * trace context, the latest exemplar replaces the aggregate's exemplar list.
- * Kind is resolved through `normalizeMetricKind`, so observable variants aggregate
- * like their synchronous counterparts. The input is cloned; the caller's record is
- * never mutated.
  *
  * ```ts no_run
  * import { accumulateMetric, metricSeriesKey, type MetricRecord } from 'fino:opentelemetry/metrics';
  *
  * const store = new Map<string, MetricRecord>();
  * const a = { name: 'orders', kind: 'counter', value: 1, attributes: { store: 'eu' } };
- * const b = { name: 'orders', kind: 'counter', value: 2, attributes: { store: 'eu' } };
  * accumulateMetric(store, metricSeriesKey(a), a);
- * accumulateMetric(store, metricSeriesKey(b), b); // aggregate value is now 3
  * ```
  */
 export function accumulateMetric(
@@ -1118,112 +1289,25 @@ export function accumulateMetric(
   key: string,
   metric: MetricRecord,
 ): void {
-  const normalized = {
-    ...cloneMetric(metric),
-    aggregationKind: normalizeMetricKind(metric.kind || metric.aggregationKind || 'record'),
-  };
-  const existing = store.get(key);
-  if (!existing) {
-    store.set(key, initializeAggregate(normalized));
-    return;
-  }
-  const exemplar = createExemplar(normalized);
-  const aggregationKind = existing.aggregationKind || normalized.aggregationKind;
-  if (aggregationKind === 'counter' || aggregationKind === 'updowncounter') {
-    existing.value = Number(existing.value || 0) + Number(normalized.value || 0);
-  } else if (aggregationKind === 'histogram') {
-    const value = Number(normalized.value || 0);
-    existing.count = Number(existing.count || 0) + 1;
-    existing.sum = Number(existing.sum || 0) + value;
-    existing.min = typeof existing.min === 'number' ? Math.min(existing.min, value) : value;
-    existing.max = typeof existing.max === 'number' ? Math.max(existing.max, value) : value;
-    const buckets = buildHistogramBuckets(existing.explicitBounds || [], value);
-    existing.bucketCounts = (existing.bucketCounts || []).map(
-      (count, index) => Number(count || 0) + Number(buckets[index] || 0),
-    );
-  } else {
-    if (normalized.value !== undefined) existing.value = normalized.value;
-    if (normalized.timeUnixNano !== undefined) existing.timeUnixNano = normalized.timeUnixNano;
-  }
-  if (exemplar) existing.exemplars = [exemplar];
+  MetricAggregator.accumulate(store, key, metric);
 }
+
 /**
  * Rewrites a metric record according to the configured views, returning a new record.
- *
- * Views customize how an instrument is exported. Each view whose `instrumentName`
- * matches (or is unset, matching all) is applied in order to a clone of the input:
- * `name` and `description` are renamed when set; `attributeKeys` drops all
- * attributes except the listed ones; and `aggregation` reshapes the record —
- * `'histogram'` converts it to a histogram, seeding buckets from the current value
- * against the view's `boundaries`; `'lastValue'` turns it into a gauge; and
- * `'sum'` turns it into a counter or, when `monotonic` is `false`, an up-down
- * counter. The original record is not mutated.
  *
  * ```ts no_run
  * import { applyMetricView, type MetricView } from 'fino:opentelemetry/metrics';
  *
- * const views: MetricView[] = [{
- *   instrumentName: 'http.duration',
- *   name: 'http.server.duration',
- *   aggregation: { type: 'histogram', boundaries: [10, 50, 100] },
- *   attributeKeys: ['route'],
- * }];
- * const out = applyMetricView({ name: 'http.duration', value: 42, attributes: { route: '/x', pid: 9 } }, views);
+ * const out = applyMetricView({ name: 'http.duration', value: 42 }, []);
  * ```
  */
 export function applyMetricView(metric: MetricRecord, views: MetricView[]): MetricRecord {
-  let out = cloneMetric(metric);
-  for (const view of views) {
-    if (view.instrumentName && view.instrumentName !== out.name) continue;
-    if (view.name) out.name = view.name;
-    if (view.description) out.description = view.description;
-    if (Array.isArray(view.attributeKeys)) {
-      const filtered: Attributes = {};
-      for (const key of view.attributeKeys) {
-        if (Object.prototype.hasOwnProperty.call(out.attributes || {}, key))
-          filtered[key] = out.attributes?.[key];
-      }
-      out.attributes = filtered;
-    }
-    if (view.aggregation?.type === 'histogram') {
-      out.kind = 'histogram';
-      out.explicitBounds = Array.isArray(view.aggregation.boundaries)
-        ? [...view.aggregation.boundaries]
-        : [];
-      if (
-        !Array.isArray(out.bucketCounts) ||
-        out.bucketCounts.length !== out.explicitBounds.length + 1
-      ) {
-        const counts = new Array(out.explicitBounds.length + 1).fill(0);
-        if (typeof out.value === 'number') {
-          let index = out.explicitBounds.findIndex((bound) => out.value! <= bound);
-          if (index === -1) index = counts.length - 1;
-          counts[index] = 1;
-          out.count = 1;
-          out.sum = out.value;
-          out.min = out.value;
-          out.max = out.value;
-        }
-        out.bucketCounts = counts;
-      }
-    } else if (view.aggregation?.type === 'lastValue') {
-      out.kind = 'gauge';
-    } else if (view.aggregation?.type === 'sum') {
-      out.kind = view.aggregation.monotonic === false ? 'updowncounter' : 'counter';
-      out.isMonotonic = view.aggregation.monotonic !== false;
-    }
-  }
-  return out;
+  return MetricAggregator.applyView(metric, views);
 }
-const meterProviderContext = new Context<MeterProvider | null>('otel:meter-provider');
-let defaultMeterProvider = new MeterProvider();
+
+const meterProviderSlot = createProviderSlot('otel:meter-provider', new MeterProvider());
 /**
  * Returns the meter provider in effect for the current context.
- *
- * Resolves to the provider bound by an enclosing `runWithMeterProvider` call if
- * one is active on the context, otherwise the process-wide default. There is
- * always a provider — a default `MeterProvider` exists from startup — so this
- * never returns null. This is the entry point most instrumentation uses.
  *
  * ```ts no_run
  * import { getMeterProvider } from 'fino:opentelemetry/metrics';
@@ -1232,15 +1316,10 @@ let defaultMeterProvider = new MeterProvider();
  * ```
  */
 export function getMeterProvider(): MeterProvider {
-  return meterProviderContext.get() || defaultMeterProvider;
+  return meterProviderSlot.get();
 }
 /**
  * Replaces the process-wide default meter provider.
- *
- * Installs `provider` as the fallback returned by `getMeterProvider()` whenever no
- * context-scoped provider is active. Call this once during SDK setup. It does not
- * affect a provider currently bound by `runWithMeterProvider`, which takes
- * precedence for the duration of that call.
  *
  * ```ts no_run
  * import { MeterProvider, setMeterProvider } from 'fino:opentelemetry/metrics';
@@ -1249,16 +1328,10 @@ export function getMeterProvider(): MeterProvider {
  * ```
  */
 export function setMeterProvider(provider: MeterProvider): void {
-  defaultMeterProvider = provider;
+  meterProviderSlot.set(provider);
 }
 /**
  * Runs `fn` with `provider` as the active meter provider for the dynamic extent of the call.
- *
- * Binds `provider` on the context so any `getMeterProvider()` reached while `fn`
- * runs (including through awaited async work that stays on the context) sees it,
- * then restores the previous provider on return. Returns whatever `fn` returns.
- * Use it to route a subsystem's metrics through a distinct provider without
- * touching the global default.
  *
  * ```ts no_run
  * import { MeterProvider, runWithMeterProvider, getMeterProvider } from 'fino:opentelemetry/metrics';
@@ -1270,24 +1343,19 @@ export function setMeterProvider(provider: MeterProvider): void {
  * ```
  */
 export function runWithMeterProvider<R>(provider: MeterProvider, fn: () => R): R {
-  return meterProviderContext.runWithValue(provider, fn);
+  return meterProviderSlot.runWith(provider, fn);
 }
 /**
  * Runs `fn` with the context-scoped meter provider explicitly cleared.
- *
- * Binds `null` on the context so `getMeterProvider()` falls back to the
- * process-wide default even inside an enclosing `runWithMeterProvider`. Useful to
- * punch out of a scoped provider for a region of code. Returns whatever `fn`
- * returns.
  *
  * ```ts no_run
  * import { runWithoutMeterProvider, getMeterProvider } from 'fino:opentelemetry/metrics';
  *
  * runWithoutMeterProvider(() => {
- *   getMeterProvider().getMeter('sys').createCounter('ticks').add(1); // uses the default provider
+ *   getMeterProvider().getMeter('sys').createCounter('ticks').add(1);
  * });
  * ```
  */
 export function runWithoutMeterProvider<R>(fn: () => R): R {
-  return meterProviderContext.runWithValue(null, fn);
+  return meterProviderSlot.runWithout(fn);
 }

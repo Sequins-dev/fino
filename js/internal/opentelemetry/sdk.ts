@@ -45,7 +45,14 @@
  * @internal
  */
 import { topic } from '../../context/topic.ts';
-import { Resource, TextMapPropagator, normalizeResource, nowUnixNano } from './common.ts';
+import { BatchQueue } from '../batch-queue.ts';
+import {
+  Resource,
+  TextMapPropagator,
+  W3CTraceContextPropagator,
+  normalizeResource,
+  nowUnixNano,
+} from './common.ts';
 import type {
   Attributes,
   ExportResult,
@@ -80,17 +87,8 @@ import {
   RuntimeEventsInstrumentation,
 } from './instrumentations/index.ts';
 import { applyLogLimits } from './logs.ts';
-import {
-  accumulateMetric,
-  applyMetricView,
-  attributesKey,
-  cloneMetric,
-  metricInstrumentKey,
-  metricSeriesKey,
-  zeroMetric,
-} from './metrics.ts';
+import { MetricAggregator } from './metrics.ts';
 import { AlwaysOnSampler, Sampler, applySpanLimits } from './traces.ts';
-import { W3CTraceContextPropagator } from './common.ts';
 import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 /**
@@ -282,10 +280,18 @@ export class MetricReader {
  * ```
  */
 export class ManualMetricReader extends MetricReader {
+  /** Local aggregator for direct `record()` calls when used standalone. */
+  #aggregator = new MetricAggregator();
   /** The batch currently available to `collect()`; cleared once collected. */
   #batch: MetricRecord[] = [];
   /** The last non-empty batch, used to synthesize zeroed deltas on reset. */
   #lastSeen: MetricRecord[] = [];
+  /**
+   * Records a single metric directly into the reader's `MetricAggregator`.
+   */
+  record(metric: MetricRecord): void {
+    this.#aggregator.record(metric);
+  }
   /**
    * Stores the delivered batch for the next `collect()`.
    *
@@ -295,23 +301,30 @@ export class ManualMetricReader extends MetricReader {
    */
   receive(metrics: MetricRecord[]): void {
     if (metrics.length === 0 && this.temporality === 'delta' && this.#lastSeen.length > 0) {
-      this.#batch = this.#lastSeen.map((metric) => zeroMetric(metric));
+      this.#batch = this.#lastSeen.map((metric) => MetricAggregator.zero(metric));
       return;
     }
-    this.#batch = metrics.map((metric) => cloneMetric(metric));
-    if (metrics.length > 0) this.#lastSeen = metrics.map((metric) => cloneMetric(metric));
+    this.#batch = metrics.map((metric) => MetricAggregator.clone(metric));
+    if (metrics.length > 0) {
+      this.#lastSeen = metrics.map((metric) => MetricAggregator.clone(metric));
+    }
   }
   /**
    * Returns and clears the buffered batch as cloned records.
    *
-   * The buffer is emptied, so a second call before the next `receive()` returns
-   * an empty array. Records are cloned, so mutating them does not affect SDK
-   * state.
+   * When used standalone via `record()`, collects from the internal
+   * `MetricAggregator` if no SDK batch is buffered.
    */
   collect(): MetricRecord[] {
-    const out = this.#batch.map((metric) => cloneMetric(metric));
-    this.#batch = [];
-    return out;
+    if (this.#batch.length > 0) {
+      const out = this.#batch.map((metric) => MetricAggregator.clone(metric));
+      this.#batch = [];
+      return out;
+    }
+    if (this.#aggregator.size > 0) {
+      return this.#aggregator.collect(this.temporality, { resetDelta: true });
+    }
+    return [];
   }
   /**
    * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
@@ -381,20 +394,8 @@ export function metricsSignal(
  * ```
  */
 export class BatchSpanProcessor extends SpanProcessor {
-  /** The exporter batches are handed to. */
-  #exporter: OtelExporter;
-  /** Spans buffered since the last flush. */
-  #queue: SpanRecord[] = [];
-  /** Maximum spans exported per `exportSpans` call. */
-  #maxExportBatchSize: number;
-  /** Queue capacity; spans arriving when full are dropped. */
-  #maxQueueSize: number;
-  /** Delay before an automatic flush; `0` disables the timer. */
-  #scheduledDelayMillis: number;
-  /** Handle for the pending scheduled-flush timer, or null when idle. */
-  #timer: number | null = null;
-  /** Count of spans dropped because the queue was full. */
-  #droppedSpanCount = 0;
+  /** Generic bounded batch queue driving queueing, chunking, and scheduled flush. */
+  #queue: BatchQueue<SpanRecord>;
   /**
    * Constructs a batch processor around an exporter with optional sizing.
    *
@@ -410,14 +411,11 @@ export class BatchSpanProcessor extends SpanProcessor {
     } = {},
   ) {
     super();
-    this.#exporter = exporter;
-    this.#maxQueueSize = options.maxQueueSize || 2048;
-    this.#maxExportBatchSize = options.maxExportBatchSize || 512;
-    this.#scheduledDelayMillis = options.scheduledDelayMillis || 0;
+    this.#queue = new BatchQueue((batch) => exporter.exportSpans(batch), options);
   }
   /** How many spans have been dropped because the queue was full. */
   get droppedSpanCount(): number {
-    return this.#droppedSpanCount;
+    return this.#queue.droppedCount;
   }
   /**
    * Enqueues a finished span, dropping it if the queue is at capacity.
@@ -426,17 +424,7 @@ export class BatchSpanProcessor extends SpanProcessor {
    * pending, this arms the flush timer.
    */
   onEnd(span: SpanRecord): void {
-    if (this.#queue.length >= this.#maxQueueSize) {
-      this.#droppedSpanCount++;
-      return;
-    }
-    this.#queue.push(span);
-    if (this.#scheduledDelayMillis > 0 && this.#timer === null) {
-      this.#timer = setTimeout(() => {
-        this.#timer = null;
-        void this.forceFlush();
-      }, this.#scheduledDelayMillis) as unknown as number;
-    }
+    this.#queue.enqueue(span);
   }
   /**
    * Cancels any pending timer and exports the whole queue in batches.
@@ -445,19 +433,12 @@ export class BatchSpanProcessor extends SpanProcessor {
    * `exportSpans` call in turn, so it resolves only once everything buffered
    * has been handed to the exporter.
    */
-  async forceFlush(): Promise<void> {
-    if (this.#timer !== null) {
-      clearTimeout(this.#timer);
-      this.#timer = null;
-    }
-    while (this.#queue.length > 0) {
-      const batch = this.#queue.splice(0, this.#maxExportBatchSize);
-      await this.#exporter.exportSpans(batch);
-    }
+  forceFlush(): Promise<void> {
+    return this.#queue.forceFlush();
   }
   /** Flushes remaining spans; the exporter itself is not closed here. */
-  async shutdown(): Promise<void> {
-    await this.forceFlush();
+  shutdown(): Promise<void> {
+    return this.#queue.shutdown();
   }
   /**
    * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
@@ -489,22 +470,12 @@ export class BatchSpanProcessor extends SpanProcessor {
  * ```
  */
 export class BatchLogRecordProcessor extends LogRecordProcessor {
-  /** The exporter batches are handed to. */
-  #exporter: OtelExporter;
-  /** Log records buffered since the last flush. */
-  #queue: LogRecord[] = [];
-  /** Queue capacity; records arriving when full are dropped. */
-  #maxQueueSize: number;
-  /** Maximum records exported per `exportLogs` call. */
-  #maxExportBatchSize: number;
-  /** Delay before an automatic flush; `0` disables the timer. */
-  #scheduledDelayMillis: number;
+  /** Generic bounded batch queue driving queueing, chunking, and scheduled flush. */
+  #queue: BatchQueue<LogRecord>;
   /** Cap on attribute entries retained per record. */
   #attributeCountLimit: number;
   /** Cap on attribute string-value length per record. */
   #attributeValueLengthLimit: number;
-  /** Handle for the pending scheduled-flush timer, or null when idle. */
-  #timer: number | null = null;
   /**
    * Constructs a batch log processor around an exporter with optional limits.
    *
@@ -522,10 +493,7 @@ export class BatchLogRecordProcessor extends LogRecordProcessor {
     } = {},
   ) {
     super();
-    this.#exporter = exporter;
-    this.#maxQueueSize = options.maxQueueSize || 2048;
-    this.#maxExportBatchSize = options.maxExportBatchSize || 512;
-    this.#scheduledDelayMillis = options.scheduledDelayMillis || 0;
+    this.#queue = new BatchQueue((batch) => exporter.exportLogs(batch), options);
     this.#attributeCountLimit = options.attributeCountLimit || Number.POSITIVE_INFINITY;
     this.#attributeValueLengthLimit = options.attributeValueLengthLimit || Number.POSITIVE_INFINITY;
   }
@@ -536,36 +504,22 @@ export class BatchLogRecordProcessor extends LogRecordProcessor {
    * and none is pending.
    */
   onEmit(log: LogRecord): void {
-    if (this.#queue.length >= this.#maxQueueSize) return;
-    this.#queue.push(
+    this.#queue.enqueue(
       applyLogLimits(log, {
         attributeCountLimit: this.#attributeCountLimit,
         attributeValueLengthLimit: this.#attributeValueLengthLimit,
       }),
     );
-    if (this.#scheduledDelayMillis > 0 && this.#timer === null) {
-      this.#timer = setTimeout(() => {
-        this.#timer = null;
-        void this.forceFlush();
-      }, this.#scheduledDelayMillis) as unknown as number;
-    }
   }
   /**
    * Cancels any pending timer and exports the whole queue in batches.
    */
-  async forceFlush(): Promise<void> {
-    if (this.#timer !== null) {
-      clearTimeout(this.#timer);
-      this.#timer = null;
-    }
-    while (this.#queue.length > 0) {
-      const batch = this.#queue.splice(0, this.#maxExportBatchSize);
-      await this.#exporter.exportLogs(batch);
-    }
+  forceFlush(): Promise<void> {
+    return this.#queue.forceFlush();
   }
   /** Flushes remaining logs; the exporter itself is not closed here. */
-  async shutdown(): Promise<void> {
-    await this.forceFlush();
+  shutdown(): Promise<void> {
+    return this.#queue.shutdown();
   }
   /**
    * Dispose asynchronously: equivalent to `shutdown()`, so the value works with
@@ -640,6 +594,8 @@ class FanoutExporter implements OtelExporter {
 export class PeriodicMetricReader extends MetricReader {
   /** The exporter each collected batch is sent to. */
   #exporter: OtelExporter;
+  /** Local aggregator for direct `record()` calls when used standalone. */
+  #aggregator = new MetricAggregator();
   /** Metrics buffered by `receive` awaiting the next flush. */
   #queue: MetricRecord[] = [];
   /** Collection/export interval in milliseconds. */
@@ -685,12 +641,19 @@ export class PeriodicMetricReader extends MetricReader {
       void collectAndFlush();
     }, this.#intervalMs) as unknown as number;
   }
+  /** Records a single metric directly into the reader's `MetricAggregator`. */
+  record(metric: MetricRecord): void {
+    this.#aggregator.record(metric);
+  }
   /** Buffers a batch of aggregated metrics for the next flush. */
   receive(metrics: MetricRecord[]): void {
     this.#queue.push(...metrics);
   }
   /** Exports and clears the buffered metrics; a no-op when empty. */
   async forceFlush(): Promise<void> {
+    if (this.#queue.length === 0 && this.#aggregator.size > 0) {
+      this.#queue.push(...this.#aggregator.collect(this.temporality, { resetDelta: true }));
+    }
     if (this.#queue.length === 0) return;
     const batch = this.#queue.splice(0, this.#queue.length);
     await this.#exporter.exportMetrics(batch);
@@ -845,16 +808,10 @@ export class OtelSDK {
   #started = false;
   /** Span ids sampled at start, so their end can skip a second sampler pass. */
   #sampledSpans = new Set<string>();
-  /** Cumulative-temporality metric aggregates, keyed by series. */
-  #metricAggregates = new Map<string, MetricRecord>();
-  /** Delta-temporality metric aggregates, cleared after each delta flush. */
-  #metricDeltaAggregates = new Map<string, MetricRecord>();
+  /** Cumulative and delta metric aggregator enforcing views and cardinality limits. */
+  #metrics: MetricAggregator;
   /** Registered observable (pull) metric callbacks, collected on flush. */
   #observableMetrics = new Set<ObservableMetricRegistration>();
-  /** Metric views applied to shape or rename instruments. */
-  #views: MetricView[];
-  /** Maximum distinct attribute sets retained per instrument. */
-  #metricCardinalityLimit: number;
   /** Span attribute/event/link limits applied before export. */
   #spanLimits: SpanLimits;
   /** Resource merged into every emitted record, or null when unset. */
@@ -896,8 +853,10 @@ export class OtelSDK {
     this.#propagator = options.propagator || new W3CTraceContextPropagator();
     // Omitted means "instrument the runtime"; an explicit list stays exact.
     this.#instrumentations = options.instrumentations ?? defaultInstrumentations();
-    this.#views = options.views || [];
-    this.#metricCardinalityLimit = options.metricCardinalityLimit || Number.POSITIVE_INFINITY;
+    this.#metrics = new MetricAggregator({
+      views: options.views || [],
+      cardinalityLimit: options.metricCardinalityLimit || Number.POSITIVE_INFINITY,
+    });
     this.#spanLimits = options.spanLimits || {};
     this.#resource = options.resource == null ? null : normalizeResource(options.resource);
   }
@@ -972,15 +931,8 @@ export class OtelSDK {
         const sdk = this;
         reader._startPeriodicCollection(async () => {
           // Collect accumulated metrics and deliver to this reader, then export.
-          const source =
-            reader.temporality === 'delta' ? sdk.#metricDeltaAggregates : sdk.#metricAggregates;
-          const batch = [...source.values()].map((metric) => {
-            const copy = cloneMetric(metric);
-            copy.aggregationTemporality = reader.temporality === 'delta' ? 1 : 2;
-            return copy;
-          });
+          const batch = sdk.#metrics.collect(reader.temporality, { resetDelta: true });
           reader.receive(batch);
-          if (reader.temporality === 'delta') sdk.#metricDeltaAggregates.clear();
           await reader.forceFlush();
         });
       }
@@ -1065,19 +1017,7 @@ export class OtelSDK {
    * `otel:metric:record` topic on `start()`.
    */
   recordMetric(metric: MetricRecord): void {
-    const prepared = applyMetricView(this.#withResource(metric), this.#views);
-    const instrumentKey = metricInstrumentKey(prepared);
-    const seenForInstrument = new Set(
-      [...this.#metricAggregates.values()]
-        .filter((item) => metricInstrumentKey(item) === instrumentKey)
-        .map((item) => attributesKey(item.attributes || {})),
-    );
-    const attrKey = attributesKey(prepared.attributes || {});
-    if (!seenForInstrument.has(attrKey) && seenForInstrument.size >= this.#metricCardinalityLimit)
-      return;
-    const key = metricSeriesKey(prepared);
-    accumulateMetric(this.#metricAggregates, key, prepared);
-    accumulateMetric(this.#metricDeltaAggregates, key, prepared);
+    this.#metrics.record(this.#withResource(metric));
   }
   /**
    * Collects observable metrics and drains all processors and readers.
@@ -1129,21 +1069,14 @@ export class OtelSDK {
       }
     }
     for (const reader of this.#metricReaders) {
-      const source =
-        reader.temporality === 'delta' ? this.#metricDeltaAggregates : this.#metricAggregates;
-      const batch = [...source.values()].map((metric) => {
-        const copy = cloneMetric(metric);
-        copy.aggregationTemporality = reader.temporality === 'delta' ? 1 : 2;
-        return copy;
-      });
-      reader.receive(batch);
+      reader.receive(this.#metrics.collect(reader.temporality));
     }
     await Promise.all([
       ...this.#spanProcessors.map((processor) => processor.forceFlush()),
       ...this.#logRecordProcessors.map((processor) => processor.forceFlush()),
       ...this.#metricReaders.map((reader) => reader.forceFlush()),
     ]);
-    this.#metricDeltaAggregates.clear();
+    this.#metrics.resetDelta();
   }
   /**
    * Flushes, then shuts down processors, readers, and instrumentations.
@@ -1174,8 +1107,7 @@ export class OtelSDK {
       } catch {}
     }
     this.#sampledSpans.clear();
-    this.#metricAggregates.clear();
-    this.#metricDeltaAggregates.clear();
+    this.#metrics.clear();
     this.#started = false;
   }
   /**

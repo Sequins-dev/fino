@@ -96,60 +96,25 @@ export { FetchInstrumentation } from './fetch.ts';
 export { TraceTopicInstrumentation } from './trace-topic.ts';
 /**
  * Runtime DNS lookup instrumentation: turns DNS lookup lifecycle topic events
- * into client spans.
- *
- * Tracks active lookups by lookup id from `dns.lookup.start` until the matching
- * end or error event, recording spans only while tracer context is enabled. See
- * `internal:opentelemetry/instrumentations/dns` for the full behavior.
- *
- * ```ts no_run
- * import { DnsInstrumentation } from 'internal:opentelemetry/instrumentations/index';
- *
- * const disposable = new DnsInstrumentation().enable(sdk);
- * disposable.dispose();
- * ```
+ * into client spans. See `internal:opentelemetry/instrumentations/network`.
  *
  * @internal
  */
-export { DnsInstrumentation } from './dns.ts';
+export { DnsInstrumentation } from './network.ts';
 /**
  * Runtime socket connect instrumentation: turns socket connect lifecycle topic
- * events into client spans.
- *
- * Tracks active connections by connect id across `socket.connect.start`,
- * `socket.connect.end`, and `socket.connect.error`, recording spans only while
- * tracer context is enabled. See
- * `internal:opentelemetry/instrumentations/socket` for the full behavior.
- *
- * ```ts no_run
- * import { SocketInstrumentation } from 'internal:opentelemetry/instrumentations/index';
- *
- * const disposable = new SocketInstrumentation().enable(sdk);
- * disposable.dispose();
- * ```
+ * events into client spans. See `internal:opentelemetry/instrumentations/network`.
  *
  * @internal
  */
-export { SocketInstrumentation } from './socket.ts';
+export { SocketInstrumentation } from './network.ts';
 /**
  * Runtime TLS handshake instrumentation: turns TLS handshake lifecycle topic
- * events into client spans.
- *
- * Tracks active handshakes by handshake id across `tls.handshake.start`,
- * `tls.handshake.end`, and `tls.handshake.error`, recording spans only while
- * tracer context is enabled. See `internal:opentelemetry/instrumentations/tls`
- * for the full behavior.
- *
- * ```ts no_run
- * import { TlsInstrumentation } from 'internal:opentelemetry/instrumentations/index';
- *
- * const disposable = new TlsInstrumentation().enable(sdk);
- * disposable.dispose();
- * ```
+ * events into client spans. See `internal:opentelemetry/instrumentations/network`.
  *
  * @internal
  */
-export { TlsInstrumentation } from './tls.ts';
+export { TlsInstrumentation } from './network.ts';
 /**
  * Runtime jobs instrumentation: turns `fino:jobs` job lifecycle topic events
  * into spans.
@@ -215,20 +180,12 @@ export { RealmInstrumentation } from './realm.ts';
  */
 export { WorkflowInstrumentation } from './workflow.ts';
 /**
- * Spans and metrics for `fino:process` children; the span context is passed to the child as `TRACEPARENT`.
- *
- * See `internal:opentelemetry/instrumentations/process` for the full mapping.
- *
- * ```ts no_run
- * import { ProcessInstrumentation } from 'internal:opentelemetry/instrumentations/index';
- *
- * const disposable = new ProcessInstrumentation().enable(sdk);
- * disposable.dispose();
- * ```
+ * Spans and metrics for `fino:process` children; the span context is passed to
+ * the child as `TRACEPARENT`. See `internal:opentelemetry/instrumentations/runtime`.
  *
  * @internal
  */
-export { ProcessInstrumentation } from './process.ts';
+export { ProcessInstrumentation } from './runtime.ts';
 /**
  * Spans and metrics for `fino:cluster` remote spawns and membership; spawn context travels on the SPAWN message.
  *
@@ -246,19 +203,11 @@ export { ProcessInstrumentation } from './process.ts';
 export { ClusterInstrumentation } from './cluster.ts';
 /**
  * Instant spans and a counter for every `fino:retry` attempt.
- *
- * See `internal:opentelemetry/instrumentations/retry` for the full mapping.
- *
- * ```ts no_run
- * import { RetryInstrumentation } from 'internal:opentelemetry/instrumentations/index';
- *
- * const disposable = new RetryInstrumentation().enable(sdk);
- * disposable.dispose();
- * ```
+ * See `internal:opentelemetry/instrumentations/runtime`.
  *
  * @internal
  */
-export { RetryInstrumentation } from './retry.ts';
+export { RetryInstrumentation } from './runtime.ts';
 /**
  * Spans for application-defined tracing topics (`tracingTopic(name)`).
  *
@@ -296,16 +245,8 @@ export type {
 export { QuicInstrumentation } from './quic.ts';
 /**
  * Sandbox audit, UI error, process signal, and subscriber-error telemetry.
- *
- * See `internal:opentelemetry/instrumentations/runtime-events` for the mapping.
- *
- * ```ts no_run
- * import { RuntimeEventsInstrumentation } from 'internal:opentelemetry/instrumentations/index';
- *
- * const disposable = new RuntimeEventsInstrumentation().enable(sdk);
- * disposable.dispose();
- * ```
+ * See `internal:opentelemetry/instrumentations/runtime`.
  *
  * @internal
  */
-export { RuntimeEventsInstrumentation } from './runtime-events.ts';
+export { RuntimeEventsInstrumentation } from './runtime.ts';
