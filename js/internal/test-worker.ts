@@ -51,7 +51,8 @@ import {
 import { Context } from 'fino:context';
 import { timeout as loopTimeout } from 'internal:runtime/loop';
 import { tapName } from './test-ordering.ts';
-import type { RunOptions, TestOutputRecord } from '../test/test.ts';
+import { errorText, type PreparedTestDiagnostic, type TestOutputRecord } from './test/reporter.ts';
+import type { RunOptions, TestCaseResult } from './test/core.ts';
 
 /** How long the worker waits for the coordinator to acknowledge completion. @internal */
 export const COMPLETION_ACK_TIMEOUT_MS = 1_000;
@@ -178,7 +179,7 @@ export interface TestGroupResult {
   /** Buffered TAP, console, and raw output records for one root entry. */
   output: TestOutputRecord[];
   /** Structured failure details held until the aggregate summary. */
-  diagnostics: Array<import('../test/test.ts').PreparedTestEntryResult['diagnostics'][number]>;
+  diagnostics: Array<PreparedTestDiagnostic>;
   tests: number;
   passed: number;
   failed: number;
@@ -186,7 +187,7 @@ export interface TestGroupResult {
   /** The entry's name; absent when the entry could not run. */
   name?: string;
   /** Each test the entry ran; absent when the entry could not run. */
-  cases?: Array<import('../test/test.ts').TestCaseResult>;
+  cases?: Array<TestCaseResult>;
   error?: string;
 }
 
@@ -234,10 +235,6 @@ export interface TestFileCompletionAck {
   kind: 'fino:test:complete-ack';
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? (error.stack ?? error.message) : String(error);
-}
-
 /** Import one file and execute its top-level entries as separately admitted tasks. @internal */
 export default async function runTestFile(
   specifier: string,
@@ -254,7 +251,7 @@ export default async function runTestFile(
   };
   report('loading');
   allowInternalForTests();
-  const testModule = await import('fino:test/test');
+  const testModule = await import('internal:test/core');
   // Handles open before the test module loads belong to the worker itself.
   const baseline = _activeHandleCounts();
   const label = tapName(display);

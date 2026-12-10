@@ -75,7 +75,7 @@ describe('File disposal after failures', () => {
         `
         const { usesProcessReadiness } = await import('internal:scheduler-native');
         if (usesProcessReadiness()) throw new Error('expected an independent event loop');
-        const { _prepareRun, _runPreparedEntry } = await import('fino:test/test');
+        const { _prepareRun, _runPreparedEntry } = await import('internal:test/core');
         await import(${JSON.stringify(import.meta.url)});
         const prepared = _prepareRun();
         for (let index = 0; index < prepared.count; index++) {
