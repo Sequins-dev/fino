@@ -41,7 +41,7 @@ function listedBenchmarkPaths(source: string): string[] {
 }
 describe('benchmark coverage map', () => {
   it('documents every public fino builtin registered in the loader', async (t) => {
-    const loader = await readText('src/loader.rs');
+    const loader = await readText('src/loader/registry.rs');
     const coverage = await readText('benchmarks/COVERAGE.md');
     const rows = coverageRows(coverage);
     const missing = publicBuiltins(loader).filter((spec) => !rows.has(spec));
