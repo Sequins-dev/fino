@@ -29,7 +29,8 @@
 import { encodeHex } from 'fino:bytes';
 import { fnv1a32Text } from 'fino:bytes/checksum';
 import { KeyedSerialExecutor } from 'internal:serial-executor';
-import { EventSourceWriter } from 'fino:net/http/eventstream';
+import { encodeUtf8 } from 'internal:encoding';
+import { formatSseEvent } from 'fino:net/http/eventstream';
 import { topic } from 'fino:context/topic';
 import { CLIENT_HASH, CLIENT_SOURCE } from 'internal:ui/web/client';
 import { parseCookieHeader, sealCookie, serializeCookie, unsealCookie } from 'fino:security/cookie';
@@ -681,21 +682,6 @@ export function view(def: ViewDefinition): ServerView {
   views.set(def.id, serverView);
   return serverView;
 }
-async function writeEvent(
-  writer: WritableStreamDefaultWriter<Uint8Array>,
-  event: {
-    event: string;
-    data: unknown;
-    id?: string;
-  },
-): Promise<void> {
-  const es = new EventSourceWriter({ write: (chunk) => writer.write(chunk) });
-  await es.event({
-    event: event.event,
-    data: JSON.stringify(event.data),
-    id: event.id,
-  });
-}
 function writeSse(
   controller: ReadableStreamDefaultController<Uint8Array>,
   event: {
@@ -704,10 +690,15 @@ function writeSse(
     id?: string;
   },
 ): void {
-  const lines: string[] = [`event: ${event.event}`];
-  for (const line of JSON.stringify(event.data).split('\n')) lines.push(`data: ${line}`);
-  if (event.id !== undefined) lines.push(`id: ${event.id}`);
-  controller.enqueue(new TextEncoder().encode(lines.join('\n') + '\n\n'));
+  controller.enqueue(
+    encodeUtf8(
+      formatSseEvent({
+        event: event.event,
+        data: JSON.stringify(event.data),
+        id: event.id,
+      }),
+    ),
+  );
 }
 function sseResponse(
   events: Array<{
@@ -718,21 +709,9 @@ function sseResponse(
   status = 200,
 ): Response {
   const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const writer = new WritableStream<Uint8Array>({
-        write(chunk) {
-          controller.enqueue(chunk);
-        },
-        close() {
-          controller.close();
-        },
-      }).getWriter();
-      try {
-        for (const event of events) await writeEvent(writer, event);
-        await writer.close();
-      } finally {
-        writer.releaseLock();
-      }
+    start(controller) {
+      for (const event of events) writeSse(controller, event);
+      controller.close();
     },
   });
   return new Response(stream, {

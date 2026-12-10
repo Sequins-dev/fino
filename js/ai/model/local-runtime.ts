@@ -14,6 +14,8 @@
  * @internal
  */
 
+import { StopMatcher } from 'internal:text/stop';
+
 /** Yields the bytes of each generated token, or `null` at end of generation. */
 export interface TokenStepper {
   next(): Promise<Uint8Array | null>;
@@ -38,30 +40,25 @@ export interface DecodedGeneration {
   stopReason: 'end_turn' | 'max_tokens' | 'stop_sequence';
 }
 
-/** Cut `text` at the first occurrence of any non-empty stop sequence. */
-export function trimAtStop(text: string, stopSequences: string[]): string {
-  let end = text.length;
-  for (const stop of stopSequences) {
-    if (stop === '') continue;
-    const at = text.indexOf(stop);
-    if (at >= 0 && at < end) end = at;
-  }
-  return text.slice(0, end);
-}
-
 /**
  * Read tokens from `stepper` until it ends, a stop sequence appears, or
- * `maxTokens` is reached, decoding their bytes as one UTF-8 stream.
+ * `maxTokens` is reached, decoding their bytes as one UTF-8 stream and gating
+ * emitted pieces through `StopMatcher` so stop sequences are never emitted.
  */
 export async function decodeGeneration(
   stepper: TokenStepper,
   options: DecodeGenerationOptions,
 ): Promise<DecodedGeneration> {
   const decoder = new TextDecoder('utf-8');
-  const stops = options.stopSequences.filter((stop) => stop !== '');
+  const matcher = new StopMatcher(options.stopSequences);
   let text = '';
   let outputTokens = 0;
   let stopReason: DecodedGeneration['stopReason'] = 'max_tokens';
+  const emit = (chunk: string) => {
+    if (chunk === '') return;
+    text += chunk;
+    options.onPiece?.(chunk);
+  };
   for (let i = 0; i < options.maxTokens; i++) {
     options.signal?.throwIfAborted();
     const bytes = await stepper.next();
@@ -72,9 +69,9 @@ export async function decodeGeneration(
     outputTokens++;
     const piece = decoder.decode(bytes, { stream: true });
     if (piece === '') continue;
-    text += piece;
-    options.onPiece?.(piece);
-    if (stops.some((stop) => text.includes(stop))) {
+    const matched = matcher.push(piece);
+    emit(matched.text);
+    if (matched.stopped) {
       stopReason = 'stop_sequence';
       break;
     }
@@ -83,11 +80,17 @@ export async function decodeGeneration(
     // Bytes of a code point cut off at the end decode to U+FFFD.
     const tail = decoder.decode();
     if (tail !== '') {
-      text += tail;
-      options.onPiece?.(tail);
+      const matched = matcher.push(tail);
+      emit(matched.text);
+      if (matched.stopped) {
+        stopReason = 'stop_sequence';
+      }
+    }
+    if (stopReason !== 'stop_sequence') {
+      emit(matcher.flush());
     }
   }
-  return { text: trimAtStop(text, stops), outputTokens, stopReason };
+  return { text, outputTokens, stopReason };
 }
 
 /** A dlopen-like function that binds `symbols` or throws when one is missing. */

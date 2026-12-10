@@ -164,9 +164,14 @@ describe('internal:llm/engine — local({ engine: "fino" })', () => {
   });
 
   it('ends at a stop sequence and trims it', async (t) => {
+    t.equal(
+      finoEngineBindings().handlesStopSequences,
+      true,
+      'fino engine declares handlesStopSequences so LocalLlamaModel skips double gating',
+    );
     await withModelFile('stop-sequence', async (path) => {
       const expected = await sessionText(path, 12);
-      // Some byte pair from the middle of the greedy text.
+      // Some byte pair from the middle of the greedy text (split across 2 byte-tokens).
       const at = Math.min(3, expected.length - 2);
       const stop = expected.slice(at, at + 2);
       await using model = await local({

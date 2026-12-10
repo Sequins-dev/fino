@@ -84,6 +84,8 @@ import type { ToolRunContext } from 'fino:ai/tool';
 import type { Task } from 'fino:task';
 import { v } from 'fino:validate';
 import { Channel } from 'internal:stream';
+import { encodeUtf8 } from 'internal:encoding';
+import { formatSseEvent } from 'fino:net/http/eventstream';
 import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
 const MCP_PROTOCOL_VERSION = '2025-06-18';
@@ -1019,7 +1021,7 @@ function listParamsOf(params: unknown): McpListParams {
   return cursor !== undefined ? { cursor } : {};
 }
 function ssePayload(event: SseEvent): Uint8Array {
-  return new TextEncoder().encode(`id: ${event.id}\nevent: message\ndata: ${event.data}\n\n`);
+  return encodeUtf8(formatSseEvent({ id: event.id, event: 'message', data: event.data }));
 }
 // ---------------------------------------------------------------------------
 // MCPServer

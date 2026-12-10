@@ -44,6 +44,7 @@ import type {
   StreamEvent,
   ProviderOptions,
   Model,
+  ModelCapabilities,
   ModelCreateOptions,
   ModelInfo,
   ModelProvider,
@@ -55,9 +56,9 @@ import type { Pricing } from 'fino:ai/context';
 import type { SseEvent } from 'fino:net/http/eventstream';
 import {
   resolveApiKey,
+  jsonFromResponse,
   streamFromResponse,
   ModelStreamImpl,
-  ModelError,
   ModelListingUnsupportedError,
   ClientLike,
   ResponseLike,
@@ -397,11 +398,8 @@ function normalizeOpenAIResponse(data: Record<string, unknown>): GenerateResult 
     providerMetadata: { openai: data },
   };
 }
-class OpenAIModel implements Model {
-  readonly id: string;
-  readonly name: string;
-  readonly provider = 'openai';
-  readonly capabilities = {
+function openaiCapabilities(): ModelCapabilities {
+  return {
     streaming: true,
     toolCalling: true,
     toolChoice: {
@@ -428,6 +426,12 @@ class OpenAIModel implements Model {
       stopSequences: true,
     },
   };
+}
+class OpenAIModel implements Model {
+  readonly id: string;
+  readonly name: string;
+  readonly provider = 'openai';
+  readonly capabilities: ModelCapabilities = openaiCapabilities();
   readonly pricing?: Pricing;
   readonly dimensions: number;
   #client: ClientLike;
@@ -546,14 +550,7 @@ class OpenAIModel implements Model {
       body: JSON.stringify(body),
       signal: req.signal ?? null,
     });
-    if (res.status < 200 || res.status >= 300) {
-      const body = await res.text();
-      throw new ModelError(`OpenAI API error ${res.status}: ${body}`, {
-        status: res.status,
-        body,
-      });
-    }
-    return normalizeOpenAIResponse((await res.json()) as Record<string, unknown>);
+    return normalizeOpenAIResponse(await jsonFromResponse<Record<string, unknown>>(res, 'OpenAI'));
   }
   async embed(texts: string[], options: EmbedOptions = {}): Promise<Float32Array[]> {
     const res = (await this.#client.request(`${this.#baseUrl}/embeddings`, {
@@ -565,19 +562,12 @@ class OpenAIModel implements Model {
         input: texts,
       }),
     })) as ResponseLike;
-    if (res.status < 200 || res.status >= 300) {
-      const body = await res.text();
-      throw new ModelError(`OpenAI API error ${res.status}: ${body}`, {
-        status: res.status,
-        body,
-      });
-    }
-    const data = (await res.json()) as {
+    const data = await jsonFromResponse<{
       data: Array<{
         embedding: number[];
         index: number;
       }>;
-    };
+    }>(res, 'OpenAI');
     return data.data.sort((a, b) => a.index - b.index).map((d) => new Float32Array(d.embedding));
   }
 }
@@ -632,26 +622,20 @@ class OpenAIModelProvider implements ModelProvider {
       },
       signal: opts.signal ?? null,
     })) as ResponseLike;
-    if (res.status < 200 || res.status >= 300) {
+    if (res.status === 404) {
       const body = await res.text();
-      if (res.status === 404) {
-        throw new ModelListingUnsupportedError(
-          `OpenAI-compatible provider at ${this.#baseUrl} does not support model listing (${url})`,
-          {
-            provider: this.provider,
-            status: res.status,
-            body,
-          },
-        );
-      }
-      throw new ModelError(`OpenAI API error ${res.status}: ${body}`, {
-        status: res.status,
-        body,
-      });
+      throw new ModelListingUnsupportedError(
+        `OpenAI-compatible provider at ${this.#baseUrl} does not support model listing (${url})`,
+        {
+          provider: this.provider,
+          status: res.status,
+          body,
+        },
+      );
     }
-    const data = (await res.json()) as {
+    const data = await jsonFromResponse<{
       data?: Array<Record<string, unknown>>;
-    };
+    }>(res, 'OpenAI');
     return (data.data ?? []).map((entry) => this.#info(entry));
   }
   async createModel(id: string, opts: ModelCreateOptions = {}): Promise<Model> {
@@ -682,32 +666,7 @@ class OpenAIModelProvider implements ModelProvider {
       provider: this.provider,
       ...(typeof entry.created === 'number' ? { createdAt: entry.created } : {}),
       ...(typeof entry.owned_by === 'string' ? { ownedBy: entry.owned_by } : {}),
-      capabilities: {
-        streaming: true,
-        toolCalling: true,
-        toolChoice: {
-          auto: true,
-          any: true,
-          none: true,
-          named: true,
-        },
-        structuredOutput: {
-          jsonSchema: true,
-          strictJsonSchema: true,
-          native: true,
-        },
-        input: {
-          text: true,
-          image: true,
-          document: false,
-        },
-        sampling: {
-          temperature: true,
-          topP: true,
-          seed: true,
-          stopSequences: true,
-        },
-      },
+      capabilities: openaiCapabilities(),
       metadata: { ...entry },
       create: (opts?: ModelCreateOptions) => this.createModel(id, opts),
     };

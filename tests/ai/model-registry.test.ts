@@ -1,7 +1,9 @@
 import { describe, it } from 'fino:test/test';
 import {
+  ModelError,
   ModelRegistry,
   anthropicProvider,
+  localProvider,
   modelRegistry,
   openai,
   openaiProvider,
@@ -9,6 +11,7 @@ import {
 interface FakeResponse {
   status: number;
   body: null;
+  headers?: Record<string, string>;
   text(): Promise<string>;
   json(): Promise<unknown>;
 }
@@ -20,10 +23,15 @@ function jsonResponse(data: unknown): FakeResponse {
     json: () => Promise.resolve(data),
   };
 }
-function errorResponse(status: number, body: string): FakeResponse {
+function errorResponse(
+  status: number,
+  body: string,
+  headers?: Record<string, string>,
+): FakeResponse {
   return {
     status,
     body: null,
+    ...(headers ? { headers } : {}),
     text: () => Promise.resolve(body),
     json: () => Promise.resolve({}),
   };
@@ -219,6 +227,91 @@ describe('ModelRegistry', () => {
     );
     t.deepEqual(o.pricing, pricing);
     t.deepEqual(a.pricing, pricing);
+  });
+  it('throws ModelError with retryAfterMs when model listing fails with Retry-After', async (t) => {
+    const openaiProv = openaiProvider({
+      apiKey: 'openai-key',
+      client: fakeClient([errorResponse(429, 'slow down', { 'Retry-After': '12' })]) as never,
+    });
+    let openaiErr: unknown;
+    try {
+      await openaiProv.listModels();
+    } catch (err) {
+      openaiErr = err;
+    }
+    t.ok(openaiErr instanceof ModelError, 'OpenAI listModels throws ModelError');
+    if (openaiErr instanceof ModelError) {
+      t.equal(openaiErr.status, 429);
+      t.equal(openaiErr.retryAfterMs, 12000);
+    }
+
+    const anthropicProv = anthropicProvider({
+      apiKey: 'anthropic-key',
+      client: fakeClient([errorResponse(429, 'rate limited', { 'retry-after': '9' })]) as never,
+    });
+    let anthropicErr: unknown;
+    try {
+      await anthropicProv.listModels();
+    } catch (err) {
+      anthropicErr = err;
+    }
+    t.ok(anthropicErr instanceof ModelError, 'Anthropic listModels throws ModelError');
+    if (anthropicErr instanceof ModelError) {
+      t.equal(anthropicErr.status, 429);
+      t.equal(anthropicErr.retryAfterMs, 9000);
+    }
+  });
+  it('provider ModelInfo.capabilities matches constructed Model.capabilities', async (t) => {
+    const openaiProv = openaiProvider({
+      apiKey: 'openai-key',
+      client: fakeClient([jsonResponse({ data: [{ id: 'gpt-4o' }] })]) as never,
+    });
+    const [openaiInfo] = await openaiProv.listModels();
+    const openaiModel = await openaiInfo!.create();
+    t.deepEqual(
+      openaiInfo!.capabilities,
+      openaiModel.capabilities,
+      'OpenAI ModelInfo and Model capabilities match',
+    );
+    t.equal(openaiInfo!.capabilities?.input?.audio, true, 'OpenAI ModelInfo includes input.audio');
+
+    const anthropicProv = anthropicProvider({
+      apiKey: 'anthropic-key',
+      client: fakeClient([jsonResponse({ data: [{ id: 'claude-opus-4-8' }] })]) as never,
+    });
+    const [anthropicInfo] = await anthropicProv.listModels();
+    const anthropicModel = await anthropicInfo!.create();
+    t.deepEqual(
+      anthropicInfo!.capabilities,
+      anthropicModel.capabilities,
+      'Anthropic ModelInfo and Model capabilities match',
+    );
+    t.equal(
+      anthropicInfo!.capabilities?.input?.audio,
+      false,
+      'Anthropic ModelInfo includes input.audio',
+    );
+
+    const localProv = localProvider({
+      models: [{ id: 'tiny', model: '/tmp/tiny.gguf' }],
+      bindings: {
+        async open() {
+          return 1;
+        },
+        async generate() {
+          return 'ok';
+        },
+        close() {},
+      } as never,
+    });
+    const [localInfo] = await localProv.listModels();
+    const localModel = await localInfo!.create();
+    t.deepEqual(
+      localInfo!.capabilities,
+      localModel.capabilities,
+      'Local ModelInfo and Model capabilities match',
+    );
+    t.equal(localInfo!.capabilities?.input?.audio, false, 'Local ModelInfo includes input.audio');
   });
   it('throws ModelError when model listing fails', async (t) => {
     const provider = openaiProvider({

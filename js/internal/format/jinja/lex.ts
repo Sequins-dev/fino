@@ -95,16 +95,13 @@ const OPERATORS = [
   '|',
 ];
 
-// Line starts of the most recent source, so positions cost a binary search.
-let cachedSource: string | null = null;
-let lineStarts: number[] = [];
+function computeLineStarts(source: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) starts.push(i + 1);
+  return starts;
+}
 
-function positionOf(source: string, index: number): Position {
-  if (cachedSource !== source) {
-    cachedSource = source;
-    lineStarts = [0];
-    for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) lineStarts.push(i + 1);
-  }
+function positionOf(lineStarts: readonly number[], index: number): Position {
   let low = 0;
   let high = lineStarts.length - 1;
   while (low < high) {
@@ -126,7 +123,12 @@ const ESCAPES: Readonly<Record<string, string>> = {
 };
 
 /** Tokenize the expression text of one tag, `source.slice(start, end)`. */
-export function tokenize(source: string, start: number, end: number): Token[] {
+export function tokenize(
+  source: string,
+  start: number,
+  end: number,
+  lineStarts: readonly number[] = computeLineStarts(source),
+): Token[] {
   const tokens: Token[] = [];
   let i = start;
   while (i < end) {
@@ -135,7 +137,7 @@ export function tokenize(source: string, start: number, end: number): Token[] {
       i++;
       continue;
     }
-    const at = positionOf(source, i);
+    const at = positionOf(lineStarts, i);
     if (/[A-Za-z_]/.test(c)) {
       let j = i + 1;
       while (j < end && /[A-Za-z0-9_]/.test(source[j]!)) j++;
@@ -207,6 +209,7 @@ export function segment(source: string, options: LexOptions): Segment[] {
     if (source.endsWith('\r\n')) source = source.slice(0, -2);
     else if (source.endsWith('\n')) source = source.slice(0, -1);
   }
+  const lineStarts = computeLineStarts(source);
   const segments: Segment[] = [];
   let text = '';
   let i = 0;
@@ -235,7 +238,7 @@ export function segment(source: string, options: LexOptions): Segment[] {
     }
     pushText(source.slice(i, open));
     i = open;
-    const at = positionOf(source, open);
+    const at = positionOf(lineStarts, open);
     const block = kind !== '{';
     let innerStart = open + 2;
     const marker = source[innerStart];
@@ -267,9 +270,13 @@ export function segment(source: string, options: LexOptions): Segment[] {
     if (kind === '#') {
       // A comment produces nothing, but its whitespace control still applies.
     } else if (kind === '{') {
-      segments.push({ kind: 'output', tokens: tokenize(source, innerStart, innerEnd), at });
+      segments.push({
+        kind: 'output',
+        tokens: tokenize(source, innerStart, innerEnd, lineStarts),
+        at,
+      });
     } else {
-      const tokens = tokenize(source, innerStart, innerEnd);
+      const tokens = tokenize(source, innerStart, innerEnd, lineStarts);
       if (tokens[0]?.kind === 'name' && tokens[0].value === 'raw' && tokens.length === 1) {
         // Everything up to {% endraw %} is text, untouched.
         const endRaw = /\{%[-+]?\s*endraw\s*[-+]?%\}/g;

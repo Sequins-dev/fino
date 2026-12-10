@@ -89,6 +89,7 @@ import type {
   GenerateRequest,
   GenerateResult,
   Model,
+  ModelCapabilities,
   ModelCreateOptions,
   ModelInfo,
   ModelProvider,
@@ -102,6 +103,7 @@ import { libraryCandidates, loadFirst, openFirst } from 'internal:ffi/library';
 import { encodeUtf8 } from 'internal:encoding';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { SerialExecutor } from 'internal:serial-executor';
+import { StopMatcher } from 'internal:text/stop';
 import type { HubClient } from 'fino:model/hub';
 import {
   decodeGeneration,
@@ -408,6 +410,11 @@ export interface LocalLlamaBindings {
    * Release every native resource held by `handle`.
    */
   close(handle: unknown): void;
+  /**
+   * True when `generate()` already gates `onPiece` through `StopMatcher`, so
+   * `LocalLlamaModel.stream()` can emit pieces directly without double gating.
+   */
+  readonly handlesStopSequences?: boolean;
 }
 /**
  * Options passed to libllama when opening a model.
@@ -785,6 +792,7 @@ export class LocalModelUnsupportedError extends Error {
   }
 }
 class FfiLlamaBindings implements LocalLlamaBindings {
+  readonly handlesStopSequences = true;
   #lib: ReturnType<typeof dlopen>;
   #ggml: ReturnType<typeof dlopen> | null = null;
   #libraryPath: string;
@@ -1155,51 +1163,35 @@ async function resolveModelPath(opts: LocalModelOptions): Promise<string> {
     accept: assertGguf,
   });
 }
-/**
- * Holds back streamed text that could still turn into a stop sequence, so the
- * concatenated deltas always equal the final trimmed text.
- */
-class StopSequenceGate {
-  readonly #stops: string[];
-  #text = '';
-  #sent = 0;
-  #stopped = false;
-  constructor(stops: string[]) {
-    this.#stops = stops.filter((stop) => stop !== '');
-  }
-  /** Accept one piece and return the text that is now safe to emit. */
-  push(piece: string): string {
-    if (this.#stopped) return '';
-    this.#text += piece;
-    let safe = this.#text.length;
-    for (const stop of this.#stops) {
-      const index = this.#text.indexOf(stop);
-      if (index >= 0) {
-        this.#stopped = true;
-        safe = Math.min(safe, index);
-        continue;
-      }
-      // The longest tail of the text that begins this stop sequence.
-      for (let k = Math.min(stop.length - 1, this.#text.length); k > 0; k--) {
-        if (this.#text.endsWith(stop.slice(0, k))) {
-          safe = Math.min(safe, this.#text.length - k);
-          break;
-        }
-      }
-    }
-    return this.#take(safe);
-  }
-  /** Emit whatever of `final` has not been sent yet. */
-  finish(final: string): string {
-    if (!final.startsWith(this.#text.slice(0, this.#sent))) return '';
-    return final.slice(this.#sent);
-  }
-  #take(end: number): string {
-    if (end <= this.#sent) return '';
-    const out = this.#text.slice(this.#sent, end);
-    this.#sent = end;
-    return out;
-  }
+function localCapabilities(): ModelCapabilities {
+  return {
+    streaming: true,
+    toolCalling: false,
+    toolChoice: {
+      auto: false,
+      any: false,
+      none: true,
+      named: false,
+    },
+    structuredOutput: {
+      jsonSchema: false,
+      strictJsonSchema: false,
+      native: false,
+    },
+    input: {
+      text: true,
+      image: false,
+      audio: false,
+      document: false,
+    },
+    sampling: {
+      temperature: true,
+      topP: true,
+      seed: false,
+      stopSequences: true,
+    },
+    local: true,
+  };
 }
 function contentText(content: string | ContentPart[]): string {
   if (typeof content === 'string') return content;
@@ -1274,33 +1266,7 @@ class LocalLlamaModel implements LocalModel {
   readonly id: string;
   readonly name: string;
   readonly provider = 'local';
-  readonly capabilities = {
-    streaming: true,
-    toolCalling: false,
-    toolChoice: {
-      auto: false,
-      any: false,
-      none: true,
-      named: false,
-    },
-    structuredOutput: {
-      jsonSchema: false,
-      strictJsonSchema: false,
-      native: false,
-    },
-    input: {
-      text: true,
-      image: false,
-      document: false,
-    },
-    sampling: {
-      temperature: true,
-      topP: true,
-      seed: false,
-      stopSequences: true,
-    },
-    local: true,
-  };
+  readonly capabilities: ModelCapabilities = localCapabilities();
   readonly pricing: Pricing;
   readonly dimensions = 0;
   #bindings: LocalLlamaBindings;
@@ -1342,7 +1308,10 @@ class LocalLlamaModel implements LocalModel {
     const self = this;
     async function* gen(): AsyncGenerator<StreamEvent> {
       const pieces = new Channel<string>({ highWaterMark: Number.POSITIVE_INFINITY });
-      const gate = new StopSequenceGate(self.#stopSequences(req));
+      const stops = self.#stopSequences(req);
+      const matcher =
+        !self.#bindings.handlesStopSequences && stops.length > 0 ? new StopMatcher(stops) : null;
+      let emitted = '';
       // Abandoning the stream (or close()) stops the native generation too.
       const controller = new AbortController();
       self.#active.add(controller);
@@ -1356,16 +1325,31 @@ class LocalLlamaModel implements LocalModel {
         // Surface a generation failure from `run`, not as an unhandled rejection.
         run.catch(() => {});
         for await (const piece of pieces) {
-          const text = gate.push(piece);
-          if (text) yield { type: 'text_delta', index: 0, text };
+          let text: string;
+          if (matcher) {
+            if (matcher.stopped) continue;
+            text = matcher.push(piece).text;
+          } else {
+            text = piece;
+          }
+          if (text) {
+            emitted += text;
+            yield { type: 'text_delta', index: 0, text };
+          }
         }
         const result = await run;
         const generation: LocalGeneration =
           typeof result === 'string'
             ? { text: result, promptTokens: 0, outputTokens: 0, stopReason: 'end_turn' }
             : result;
-        const rest = gate.finish(generation.text);
-        if (rest) yield { type: 'text_delta', index: 0, text: rest };
+        const flushed = matcher && !matcher.stopped ? matcher.flush() : '';
+        if (flushed && generation.text.startsWith(emitted + flushed)) {
+          emitted += flushed;
+          yield { type: 'text_delta', index: 0, text: flushed };
+        }
+        if (generation.text.startsWith(emitted) && generation.text.length > emitted.length) {
+          yield { type: 'text_delta', index: 0, text: generation.text.slice(emitted.length) };
+        }
         yield {
           type: 'usage',
           usage: {
@@ -1551,33 +1535,7 @@ class LocalModelProvider implements ModelProvider {
       provider: this.provider,
       ...(entry.displayName ? { displayName: entry.displayName } : {}),
       pricing: this.#opts.pricing ?? LOCAL_PRICING,
-      capabilities: {
-        streaming: true,
-        toolCalling: false,
-        toolChoice: {
-          auto: false,
-          any: false,
-          none: true,
-          named: false,
-        },
-        structuredOutput: {
-          jsonSchema: false,
-          strictJsonSchema: false,
-          native: false,
-        },
-        input: {
-          text: true,
-          image: false,
-          document: false,
-        },
-        sampling: {
-          temperature: true,
-          topP: true,
-          seed: false,
-          stopSequences: true,
-        },
-        local: true,
-      },
+      capabilities: localCapabilities(),
       metadata: entry.metadata ?? { source: entry.model },
       create: (opts?: ModelCreateOptions) => this.createModel(entry.id, opts),
     }));

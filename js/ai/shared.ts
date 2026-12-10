@@ -15,9 +15,9 @@
  * Application code should import from `fino:ai/model` or a concrete provider
  * module instead; the pieces that matter publicly (`assembleResult`,
  * `ModelError`, `ModelListingUnsupportedError`) are re-exported there.
- * Provider HTTP failures throw `ModelError`; non-2xx streaming responses
- * include status, body, and parsed retry-after delay when the provider
- * supplied one.
+ * Provider HTTP failures throw `ModelError`; non-2xx responses (streaming and
+ * one-shot) include status, body, and parsed retry-after delay when the
+ * provider supplied one.
  *
  * ```ts no_run
  * import { assembleResult } from 'fino:ai/model';
@@ -276,6 +276,47 @@ export function resolveApiKey(
   throw new Error(`No API key found. Set ${envNames.join(' or ')} or pass apiKey in options.`);
 }
 /**
+ * Throw a `ModelError` for a non-2xx provider HTTP response.
+ *
+ * Reads the response body text (unless `body` was already read by the caller)
+ * and parses any `Retry-After` header into `retryAfterMs`, ensuring streaming
+ * and one-shot endpoints report identical `ModelError` details.
+ *
+ * @internal
+ */
+export async function throwModelHttpError(
+  res: ResponseLike,
+  providerLabel = 'Provider',
+  body?: string,
+): Promise<never> {
+  const text = body ?? (await res.text());
+  const retryAfterMs = parseRetryAfterMs(res.headers);
+  throw new ModelError(`${providerLabel} API error ${res.status}: ${text}`, {
+    status: res.status,
+    retryAfterMs,
+    body: text,
+  });
+}
+/**
+ * Parse a JSON provider response body or throw `ModelError` on a non-2xx status.
+ *
+ * Mirrors `streamFromResponse()` for one-shot provider calls: on a 2xx status
+ * it parses and returns the JSON payload, and on any non-2xx status it reads
+ * the body text, parses `Retry-After` into `retryAfterMs`, and throws
+ * `ModelError`.
+ *
+ * @internal
+ */
+export async function jsonFromResponse<T = unknown>(
+  res: ResponseLike,
+  providerLabel = 'Provider',
+): Promise<T> {
+  if (res.status < 200 || res.status >= 300) {
+    await throwModelHttpError(res, providerLabel);
+  }
+  return (await res.json()) as T;
+}
+/**
  * Convert a successful provider response body into an event-source reader.
  *
  * On a 2xx status the body is handed to the `fino:net/http/eventstream`
@@ -302,13 +343,7 @@ export function resolveApiKey(
  */
 export async function streamFromResponse(res: ResponseLike): Promise<EventSourceReader> {
   if (res.status < 200 || res.status >= 300) {
-    const body = await res.text();
-    const retryAfterMs = parseRetryAfterMs(res.headers);
-    throw new ModelError(`Provider API error ${res.status}: ${body}`, {
-      status: res.status,
-      retryAfterMs,
-      body,
-    });
+    await throwModelHttpError(res);
   }
   if (!res.body) {
     throw new Error(`Provider API returned no response body`);
