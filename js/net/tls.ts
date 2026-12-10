@@ -263,7 +263,7 @@ export function createTlsServerContext(opts: TlsServerContextOptions): {
 async function _doHandshake(
   ssl: object,
   fd: number,
-  handshakeFn: (ssl: object) => number | Promise<number>,
+  handshakeFn: (ssl: object) => number,
   signal?: AbortSignal,
 ): Promise<void> {
   // Ensure fd is non-blocking — required for the non-blocking SSL_connect/SSL_accept loop.
@@ -274,7 +274,7 @@ async function _doHandshake(
   while (true) {
     iter++;
     if (signal?.aborted) throw signal.reason;
-    const ret = await handshakeFn(ssl);
+    const ret = handshakeFn(ssl);
     if (ret === 1) {
       return;
     }
