@@ -63,7 +63,7 @@
  * const [reader, writer] = socket.split();
  * ```
  */
-import * as openssl from '../internal/openssl.ts';
+import * as openssl from '../internal/openssl/ssl.ts';
 import * as loop from '../internal/runtime/loop.ts';
 import { BufferedBytesReader, BufferedBytesWriter, type ReadResult } from '../internal/stream.ts';
 import { Socket, connectTcp, close as closeFd, setNonblocking } from './socket.ts';
@@ -183,7 +183,7 @@ export interface TlsPeerInfo {
 }
 const _serverVerifyModes = new WeakMap<object, number>();
 function _checkTlsAvailable() {
-  if (!openssl.tlsAvailable) {
+  if (!openssl.isTlsAvailable()) {
     throw new Error(
       'tls: OpenSSL (libssl) is not available on this system. ' +
         'Install OpenSSL and ensure libssl is findable via the standard library paths.',
@@ -340,27 +340,6 @@ const TLS_CLOSED_DURING_WRITE = 'TLS socket closed during write';
 export class TlsReader extends BufferedBytesReader {
   /** SSL state lent by the owning socket; read only through `#ssl()`. */
   #session: TlsSessionLease;
-  /**
-   * Private property `#fd` used by `TlsReader`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #fd = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#fd;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #fd: number;
   #needsReadable = false;
   /** This half's readiness wait in flight; reads are serialized, so one. */
@@ -415,26 +394,6 @@ export class TlsReader extends BufferedBytesReader {
       this.#parked = null;
     }
   }
-  /**
-   * Generated-doc-visible method `doPullInto`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * const includePrivateExample = {
-   *   doPullInto() {
-   *     return { done: true, value: undefined };
-   *   },
-   * };
-   * includePrivateExample.doPullInto(new Uint8Array(1));
-   * ```
-   *
-   * @internal
-   */
   protected async doPullInto(buffer: Uint8Array): Promise<ReadResult<number>> {
     while (true) {
       // The owning TlsSocket may free the shared SSL object (a forced close)
@@ -507,27 +466,6 @@ async function settledReady(watch: Promise<unknown>): Promise<boolean> {
 export class TlsWriter extends BufferedBytesWriter {
   /** SSL state lent by the owning socket; read only through `#ssl()`. */
   #session: TlsSessionLease;
-  /**
-   * Private property `#fd` used by `TlsWriter`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #fd = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#fd;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #fd: number;
   /**
    * Wrap SSL state lent by a socket, and its non-blocking fd, as a TLS writer.
@@ -566,26 +504,6 @@ export class TlsWriter extends BufferedBytesWriter {
   get fd(): number {
     return this.#fd;
   }
-  /**
-   * Generated-doc-visible method `doFlush`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * const includePrivateExample = {
-   *   doFlush() {
-   *     return 'doFlush';
-   *   },
-   * };
-   * includePrivateExample.doFlush();
-   * ```
-   *
-   * @internal
-   */
   protected async doFlush(buf: Uint8Array): Promise<void> {
     let off = 0;
     while (off < buf.byteLength) {
@@ -643,71 +561,8 @@ export class TlsWriter extends BufferedBytesWriter {
  * ```
  */
 export class TlsSocket extends Socket {
-  /**
-   * Private property `#ssl` used by `TlsSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #ssl = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#ssl;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #ssl: object;
-  /**
-   * Private property `#sslCtx` used by `TlsSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #sslCtx = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#sslCtx;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #sslCtx: object | null;
-  /**
-   * Private property `#negotiatedProtocol` used by `TlsSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #negotiatedProtocol = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#negotiatedProtocol;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #negotiatedProtocol: string | null;
   #tlsClosed = false;
   /**
@@ -926,26 +781,6 @@ export class TlsSocket extends Socket {
   // ---------------------------------------------------------------------------
   // Private helper: shared client-side TLS setup + handshake
   // ---------------------------------------------------------------------------
-  /**
-   * Internal static method `_handshakeClient` used by `TlsSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * const includePrivateExample = {
-   *   _handshakeClient() {
-   *     return '_handshakeClient';
-   *   },
-   * };
-   * includePrivateExample._handshakeClient();
-   * ```
-   *
-   * @internal
-   */
   static async _handshakeClient(
     fd: number,
     remoteAddr: Address | null,

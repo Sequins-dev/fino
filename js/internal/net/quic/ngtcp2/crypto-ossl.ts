@@ -44,7 +44,7 @@
  */
 import { dlopen, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, loadFirst } from 'internal:ffi/library';
-import { isOpenSslLibraryCompatible } from '../../../openssl.ts';
+import { isOpenSslLibraryCompatible } from '../../../openssl/loader.ts';
 /**
  * Re-export of the `fino:ffi` `Pointer` helper.
  *

@@ -110,10 +110,10 @@ export { URLPattern } from './urlpattern.ts';
  */
 export { default as console } from './console.ts';
 /**
- * Web Crypto backed by OpenSSL, plus the fino-specific `cryptoAvailable` and
- * `tlsAvailable` flags reporting whether the libcrypto/libssl backends loaded.
+ * Web Crypto backed by OpenSSL, plus the fino-specific `cryptoAvailable` flag
+ * reporting whether the libcrypto backend loaded.
  */
-export { CryptoKey, crypto, cryptoAvailable, tlsAvailable } from './crypto.ts';
+export { CryptoKey, crypto, cryptoAvailable } from './crypto.ts';
 /**
  * The `fetch` HTTP client entry point (WHATWG Fetch).
  */

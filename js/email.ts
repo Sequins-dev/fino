@@ -49,7 +49,7 @@
  * - DKIM: https://www.rfc-editor.org/rfc/rfc6376
  */
 import { encodeBase64 } from 'fino:bytes';
-import { hmac, digest } from './internal/openssl.ts';
+import { hmac, digest } from './internal/openssl/crypto.ts';
 import { topic } from 'fino:context/topic';
 import type { Socket } from 'fino:net/socket';
 import type { TlsSocket } from 'fino:net/tls';

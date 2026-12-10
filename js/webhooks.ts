@@ -27,7 +27,7 @@
  * });
  * ```
  */
-import { hmac } from './internal/openssl.ts';
+import { hmac } from './internal/openssl/crypto.ts';
 import {
   base64urlEncode,
   timingSafeEqualString,
