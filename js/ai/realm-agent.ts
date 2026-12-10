@@ -98,19 +98,28 @@ import type { Agent, SteppableAgent, SteppableSession, AgentSession } from 'fino
 import { runContext } from 'fino:ai/runtime';
 import type { AgentEvent, AgentState, StepResult, ToolApprovalRequest } from 'fino:ai/runtime';
 import { deepEqual } from 'internal:value/equal';
-import { SuspendSignal, tool, type Tool, type ToolResult } from 'fino:ai/tool';
+import { SuspendSignal, type Tool } from 'fino:ai/tool';
 import type {
   ContentPart,
-  GenerateRequest,
   Model,
-  ModelCapabilities,
   ModelMessage,
   StopReason,
-  StreamEvent,
   ToolResultPart,
   Usage,
 } from 'fino:ai/model';
-import { ModelStreamImpl } from 'internal:ai/shared';
+import {
+  HostModelStreams,
+  createModelProxy,
+  createToolProxies,
+  describeHostModel,
+  describeHostTool,
+  invokeHostTool,
+  type HostModelDescriptor,
+  type HostToolDescriptor,
+  type HostToolOutcome,
+  type ModelProxyBridge,
+  type ToolProxyBridge,
+} from 'internal:ai/facade-proxies';
 import { Context } from 'fino:context';
 import { Facade, ImportMap, Realm, type ImportRule, type RealmOptions } from 'fino:realm';
 import { mintEntryToken, releaseEntryToken } from 'internal:realm-native';
@@ -120,7 +129,6 @@ import {
   ObjectHasOwn,
   ReflectApply,
   defineIndex,
-  structuredClone as cloneValue,
 } from 'internal:primordials';
 
 const ImportMapPrototypeToRules = ImportMap.prototype.toRules;
@@ -222,33 +230,6 @@ export type ServeAgentFactory<I = unknown> = (
   ctx: ServeAgentContext,
 ) => Agent | Promise<Agent>;
 
-interface HostToolDescriptor {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-  requiresApproval: boolean;
-  risk?: string;
-  sideEffects: boolean;
-}
-
-/** What the child learns about the parent's model. */
-interface HostModelDescriptor {
-  id?: string;
-  name: string;
-  provider?: string;
-  capabilities?: ModelCapabilities;
-}
-
-/** One proxied model stream, buffered in the parent until the child pulls. */
-interface HostStream {
-  token: string;
-  controller: AbortController;
-  events: StreamEvent[];
-  done: boolean;
-  error: Error | undefined;
-  wake: (() => void) | undefined;
-}
-
 interface WireState {
   messages: ModelMessage[];
   stepIndex: number;
@@ -267,8 +248,6 @@ interface WireStep {
   stopReason: StopReason;
   suspend?: { message: string; payload?: unknown };
 }
-
-type HostToolOutcome = { result: ToolResult } | { suspend: { message: string; payload?: unknown } };
 
 type ChildOp =
   | { op: 'open'; sessionId: string; history?: MessageHistorySnapshot }
@@ -590,9 +569,8 @@ export class RealmAgent implements SteppableAgent {
   readonly #stepTimeoutMs: number;
   readonly #cancelGraceMs: number;
   readonly #model: HostModelDescriptor | null;
-  /** Proxied model streams by id; each belongs to one step token. */
-  readonly #streams = new Map<number, HostStream>();
-  #nextStream = 0;
+  /** Proxied host model streams, scoped per step token. */
+  readonly #modelStreams: HostModelStreams | null;
   #realm: Realm<Serve> | null = null;
   /** Operations waiting for the child's next `next()` call. */
   #queue: WorkItem[] = [];
@@ -646,27 +624,12 @@ export class RealmAgent implements SteppableAgent {
           throw new Error(`Duplicate host tool: ${hostTool.name}`);
         }
         this.#hostTools.set(hostTool.name, hostTool);
-        defineIndex(descriptors, descriptors.length, {
-          name: hostTool.name,
-          description: hostTool.description ?? '',
-          parameters: cloneValue(hostTool.parameters),
-          requiresApproval: hostTool.requiresApproval,
-          ...(hostTool.risk !== undefined ? { risk: hostTool.risk } : {}),
-          sideEffects: hostTool.sideEffects,
-        });
+        defineIndex(descriptors, descriptors.length, describeHostTool(hostTool));
       }
     }
     this.#descriptors = descriptors;
-    this.#model = rawModel
-      ? {
-          ...(rawModel.id !== undefined ? { id: rawModel.id } : {}),
-          name: rawModel.name,
-          ...(rawModel.provider !== undefined ? { provider: rawModel.provider } : {}),
-          ...(rawModel.capabilities !== undefined
-            ? { capabilities: cloneValue(rawModel.capabilities) }
-            : {}),
-        }
-      : null;
+    this.#model = rawModel ? describeHostModel(rawModel) : null;
+    this.#modelStreams = rawModel ? new HostModelStreams(rawModel) : null;
   }
 
   /** Whether a child Realm is currently running. */
@@ -804,9 +767,7 @@ export class RealmAgent implements SteppableAgent {
       signal.removeEventListener('abort', onAbort);
       // Nothing the step started may outlive it.
       step.abort(new Error('RealmAgent step finished'));
-      for (const [id, stream] of this.#streams) {
-        if (stream.token === token) this.#closeStream(id);
-      }
+      this.#modelStreams?.closeScope(token);
     }
   }
 
@@ -814,73 +775,17 @@ export class RealmAgent implements SteppableAgent {
     const session = this.#steps.get(token);
     const signal = session?.signal;
     if (!session || !signal) throw new Error('Model called outside an active step');
-    const model = this.#opts.model;
-    if (!model) throw new Error('RealmAgent has no model');
-    const {
-      signal: _signal,
-      providerOptions: _providerOptions,
-      ...rest
-    } = (request ?? {}) as GenerateRequest;
-    const controller = new AbortController();
-    const onAbort = () => controller.abort(signal.reason);
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-    const stream: HostStream = {
-      token,
-      controller,
-      events: [],
-      done: false,
-      error: undefined,
-      wake: undefined,
-    };
-    const id = this.#nextStream++;
-    this.#streams.set(id, stream);
-    const settle = (error?: Error) => {
-      stream.done = true;
-      stream.error ??= error;
-      signal.removeEventListener('abort', onAbort);
-      stream.wake?.();
-    };
-    void (async () => {
-      try {
-        for await (const event of model.stream({ ...rest, signal: controller.signal })) {
-          stream.events.push(event);
-          stream.wake?.();
-        }
-        settle();
-      } catch (error) {
-        settle(error instanceof Error ? error : new Error(String(error)));
-      }
-    })();
-    return id;
+    if (!this.#modelStreams) throw new Error('RealmAgent has no model');
+    return this.#modelStreams.open(token, request, signal);
   }
 
-  async #pullStream(token: string, id: number): Promise<{ events: StreamEvent[]; done: boolean }> {
-    const stream = this.#streams.get(id);
-    if (!stream || stream.token !== token) throw new Error('Unknown model stream');
-    if (stream.wake !== undefined) {
-      throw new Error('RealmAgent child already has a pending modelNext()');
-    }
-    while (stream.events.length === 0 && !stream.done) {
-      await new Promise<void>((resolve) => (stream.wake = resolve));
-      stream.wake = undefined;
-    }
-    const events = stream.events.splice(0);
-    // Completion (or failure) is reported by the pull after the last events.
-    if (events.length > 0) return { events, done: false };
-    this.#streams.delete(id);
-    if (stream.error) throw stream.error;
-    return { events, done: true };
+  #pullStream(token: string, id: number) {
+    if (!this.#modelStreams) throw new Error('Unknown model stream');
+    return this.#modelStreams.next(token, id);
   }
 
-  #closeStream(id: number): void {
-    const stream = this.#streams.get(id);
-    if (!stream) return;
-    this.#streams.delete(id);
-    stream.controller.abort(new Error('RealmAgent model stream closed'));
-    stream.done = true;
-    stream.error ??= abortError('RealmAgent model stream closed');
-    stream.wake?.();
+  #closeStream(token: string, id: number): void {
+    this.#modelStreams?.close(token, id);
   }
 
   /** @internal */
@@ -901,6 +806,7 @@ export class RealmAgent implements SteppableAgent {
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const { reject } of pending) reject(reason);
+    this.#modelStreams?.closeAll();
     realm.terminate({ force: true });
   }
 
@@ -957,7 +863,7 @@ export class RealmAgent implements SteppableAgent {
       })
       .handle('modelClose', async (token, id) => {
         if (stale()) return;
-        if (this.#streams.get(Number(id))?.token === String(token)) this.#closeStream(Number(id));
+        this.#closeStream(String(token), Number(id));
       });
     // Build the rule array with indexed loops and `defineIndex` so tampered
     // `Array.prototype[Symbol.iterator]` or `Array.prototype[0]` setters cannot
@@ -1052,8 +958,8 @@ export class RealmAgent implements SteppableAgent {
         args = approved.args;
       }
       // invoke() is the agent's own tool path: errors become error results
-      // unless the tool opts into throwing, and suspension propagates.
-      const result = await hostTool.invoke(args, {
+      // unless the tool opts into throwing, and suspension marshals as { suspend }.
+      const outcome = await invokeHostTool(hostTool, args, {
         signal,
         toolCallId: toolCallId ?? '',
         step: step?.stepIndex ?? 0,
@@ -1064,18 +970,30 @@ export class RealmAgent implements SteppableAgent {
           throw new SuspendSignal(opts.reason, opts.payload);
         },
       });
-      // The step may record this call's result only as the parent produced it.
-      session.noteHostCall(toolCallId, {
-        name,
-        content: result.content,
-        isError: result.isError === true,
-      });
-      return { result };
+      if ('result' in outcome) {
+        // The step may record this call's result only as the parent produced it.
+        const raw = outcome.result;
+        const normalized =
+          typeof raw === 'string'
+            ? { content: raw, isError: false }
+            : {
+                content:
+                  typeof raw.content === 'string'
+                    ? raw.content
+                    : Array.isArray(raw.content)
+                      ? raw.content
+                      : [raw.content],
+                isError: raw.isError === true,
+              };
+        session.noteHostCall(toolCallId, {
+          name,
+          content: normalized.content,
+          isError: normalized.isError,
+        });
+      }
+      return outcome;
     } catch (error) {
-      if (
-        !(error instanceof SuspendSignal) &&
-        !(error instanceof Error && error.name === 'AbortError')
-      ) {
+      if (!(error instanceof Error && error.name === 'AbortError')) {
         // The child's tool turns a thrown host error into an error result
         // carrying the message, which is then the only result it may record.
         session.noteHostCall(toolCallId, {
@@ -1083,14 +1001,6 @@ export class RealmAgent implements SteppableAgent {
           content: error instanceof Error ? error.message : String(error),
           isError: true,
         });
-      }
-      if (error instanceof SuspendSignal) {
-        return {
-          suspend: {
-            message: error.message,
-            ...(error.payload !== undefined ? { payload: error.payload } : {}),
-          },
-        };
       }
       throw error;
     }
@@ -1327,49 +1237,10 @@ class RealmAgentSession implements SteppableSession {
   }
 }
 
-interface HostModule {
+interface HostModule extends ModelProxyBridge, ToolProxyBridge {
   next(): Promise<WorkItem | null>;
   reply(id: number, outcome: WorkOutcome): Promise<void>;
-  callTool(
-    token: string,
-    name: string,
-    args: unknown,
-    context: { toolCallId: string },
-  ): Promise<HostToolOutcome>;
   emit(token: string, event: AgentEvent): Promise<void>;
-  modelOpen(token: string, request: Omit<GenerateRequest, 'signal'>): Promise<number>;
-  modelNext(token: string, id: number): Promise<{ events: StreamEvent[]; done: boolean }>;
-  modelClose(token: string, id: number): Promise<void>;
-}
-
-/** Child-side proxy that runs every request on the parent's model. */
-function proxyModel(host: HostModule, descriptor: HostModelDescriptor, token: () => string): Model {
-  async function* events(req: GenerateRequest): AsyncGenerator<StreamEvent> {
-    const { signal, ...request } = req;
-    signal?.throwIfAborted();
-    const step = token();
-    const id = await host.modelOpen(step, request);
-    const close = () => void host.modelClose(step, id).catch(() => {});
-    signal?.addEventListener('abort', close, { once: true });
-    try {
-      while (true) {
-        const batch = await host.modelNext(step, id);
-        signal?.throwIfAborted();
-        yield* batch.events;
-        if (batch.done) return;
-      }
-    } finally {
-      signal?.removeEventListener('abort', close);
-      close();
-    }
-  }
-  return {
-    ...descriptor,
-    stream: (req) => new ModelStreamImpl(events(req)),
-    generate(req) {
-      return this.stream(req).result();
-    },
-  };
 }
 
 interface ChildSession {
@@ -1399,28 +1270,9 @@ export function serveAgent<I = unknown>(factory: ServeAgentFactory<I>): Serve {
   ) =>
     (ready ??= (async () => {
       const host = (await import(HOST_SPECIFIER)) as HostModule;
-      const tools = descriptors.map((descriptor) =>
-        tool<unknown>({
-          name: descriptor.name,
-          description: descriptor.description,
-          parameters: descriptor.parameters,
-          requiresApproval: descriptor.requiresApproval,
-          ...(descriptor.risk !== undefined ? { risk: descriptor.risk } : {}),
-          sideEffects: descriptor.sideEffects,
-          execute: async (args, ctx) => {
-            const outcome = await host.callTool(activeStep.get() ?? '', descriptor.name, args, {
-              toolCallId: ctx.toolCallId,
-            });
-            if ('suspend' in outcome) {
-              throw new SuspendSignal(outcome.suspend.message, outcome.suspend.payload);
-            }
-            return outcome.result;
-          },
-        }),
-      );
-      const model = hostModel
-        ? proxyModel(host, hostModel, () => activeStep.get() ?? '')
-        : undefined;
+      const getScope = () => activeStep.get() ?? '';
+      const tools = createToolProxies(host, descriptors, getScope);
+      const model = hostModel ? createModelProxy(host, hostModel, getScope) : undefined;
       const agent = await factory(input as I, { tools, ...(model ? { model } : {}) });
       return { agent, host };
     })());

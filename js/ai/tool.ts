@@ -242,9 +242,10 @@ export interface ToolOptions<Args, R extends ToolResult = ToolResult> {
  * fixed to text, and the executor receives a fully-populated
  * `ToolRunContext`. Everything from `Task` is inherited — agents call
  * `invoke()` to get the `tool_result` contract (validated arguments, errors
- * folded into `isError` results), while `toToolDefinition()`, `run()`, and
- * the CLI surface remain available. This means one `Tool` can be handed to an
- * agent, mounted in an MCP server, or run directly by application code.
+ * folded into `isError` results), while `toDefinition()`, `toToolDefinition()`,
+ * `run()`, and the CLI surface remain available. This means one `Tool` can be
+ * handed to an agent, mounted in an MCP server, or run directly by application
+ * code.
  *
  * Arguments are validated against `parameters` before the executor runs; a
  * validation failure produces an `isError` result whose message summarizes
@@ -290,11 +291,11 @@ export class Tool<Args = unknown, R extends ToolResult = ToolResult> extends Tas
       description: opts.description,
       inputSchema: parameters as SchemaLike<Args>,
       outputMode: 'text',
-      risk: opts.risk,
-      sideEffects: opts.sideEffects,
-      requiresApproval: opts.requiresApproval,
-      timeoutMs: opts.timeoutMs,
-      throwOnError: opts.throwOnError,
+      ...(opts.risk !== undefined ? { risk: opts.risk } : {}),
+      ...(opts.sideEffects !== undefined ? { sideEffects: opts.sideEffects } : {}),
+      ...(opts.requiresApproval !== undefined ? { requiresApproval: opts.requiresApproval } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.throwOnError !== undefined ? { throwOnError: opts.throwOnError } : {}),
       run: (args, ctx) =>
         opts.execute(args, {
           signal: ctx.signal,
@@ -302,13 +303,44 @@ export class Tool<Args = unknown, R extends ToolResult = ToolResult> extends Tas
           step: ctx.step ?? 0,
           runId: ctx.runId ?? 'task',
           messages: ctx.messages ?? [],
-          history: ctx.history,
+          ...(ctx.history !== undefined ? { history: ctx.history } : {}),
           suspend(suspendOpts = {}): never {
             if (ctx.suspend) return ctx.suspend(suspendOpts);
             throw new SuspendSignal(suspendOpts.reason, suspendOpts.payload);
           },
         }),
     });
+  }
+
+  /**
+   * Convert this tool into the provider-neutral model tool definition shape.
+   *
+   * Returns the `name`, `description`, and normalized JSON Schema `parameters`
+   * that `fino:ai/model` providers send to the model. Agents call this
+   * automatically for the tools they are given; use it directly when building
+   * a custom loop or wiring tools into an external protocol.
+   *
+   * ```ts no_run
+   * import { tool } from 'fino:ai/tool';
+   * import { v } from 'fino:validate';
+   *
+   * const search = tool({
+   *   name: 'search',
+   *   description: 'Search the web.',
+   *   parameters: v.object({ query: v.string() }),
+   *   execute: async ({ query }: { query: string }) => `results for ${query}`,
+   * });
+   *
+   * const def = search.toDefinition();
+   * // → { name: 'search', description: 'Search the web.', parameters: { type: 'object', ... } }
+   * ```
+   */
+  toDefinition(): ToolDefinition {
+    return {
+      name: this.name,
+      description: this.description ?? '',
+      parameters: this.parameters,
+    };
   }
 }
 /**
@@ -338,10 +370,9 @@ export function tool<Args = unknown, R extends ToolResult = ToolResult>(
 /**
  * Convert a `Tool` into the provider-neutral model tool definition shape.
  *
- * Returns the `name`, `description`, and normalized JSON Schema `parameters`
- * that `fino:ai/model` providers send to the model. Agents call this
- * automatically for the tools they are given; use it directly when building a
- * custom loop or wiring tools into an external protocol.
+ * Delegates to `t.toDefinition()` (falling back to the plain metadata fields
+ * for duck-typed tool objects). Prefer calling `tool.toDefinition()` directly
+ * on `Tool` instances.
  *
  * ```ts no_run
  * import { tool, toToolDefinition } from 'fino:ai/tool';
@@ -358,10 +389,11 @@ export function tool<Args = unknown, R extends ToolResult = ToolResult>(
  * // → { name: 'search', description: 'Search the web.', parameters: { type: 'object', ... } }
  * ```
  */
-export function toToolDefinition(t: Tool): ToolDefinition {
+export function toToolDefinition(t: Tool<any, any>): ToolDefinition {
+  if (typeof t.toDefinition === 'function') return t.toDefinition();
   return {
     name: t.name,
-    description: t.description,
+    description: t.description ?? '',
     parameters: t.parameters,
   };
 }

@@ -21,6 +21,9 @@ function makeCtx(overrides: Partial<ToolRunContext> = {}): ToolRunContext {
     step: 1,
     runId: 'run_1',
     messages: [],
+    suspend(): never {
+      throw new Error('suspend not configured');
+    },
     ...overrides,
   };
 }
@@ -229,6 +232,20 @@ describe('tool factory', () => {
   });
 });
 describe('toToolDefinition', () => {
+  it('supports Tool.prototype.toDefinition() directly and delegates toToolDefinition()', (t) => {
+    const t1 = tool({
+      name: 'lookup',
+      description: 'Look up a record',
+      parameters: v.object({ id: v.string().describe('Record id') }),
+      execute: async () => 'result',
+    });
+    const direct = t1.toDefinition();
+    const delegated = toToolDefinition(t1);
+    t.equal(direct.name, 'lookup');
+    t.equal(direct.description, 'Look up a record');
+    t.equal(direct.parameters.type, 'object');
+    t.deepEqual(delegated, direct, 'toToolDefinition delegates to tool.toDefinition()');
+  });
   it('returns name, description, and parameters', (t) => {
     const t1 = tool({
       name: 'search',
@@ -259,7 +276,7 @@ describe('toToolDefinition', () => {
       execute: async () => 'ok',
     });
     const def = toToolDefinition(t1);
-    const qProp = (def.parameters.properties as Record<string, Record<string, string>>).query;
+    const qProp = (def.parameters.properties as Record<string, Record<string, string>>).query!;
     t.equal(qProp.description, 'The search query text');
   });
 });

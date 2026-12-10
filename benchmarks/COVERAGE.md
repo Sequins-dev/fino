@@ -31,6 +31,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:module` | `benchmarks/module.bench.ts` |
 | `fino:realm/self` | `benchmarks/realm/self.bench.ts` |
 | `fino:realm/messaging` | `benchmarks/realm/messaging.bench.ts` |
+| `fino:realm/sandbox` | not yet benchmarked |
 | `fino:sim` | not yet benchmarked |
 | `fino:database` | not yet benchmarked |
 | `fino:database/sql` | not yet benchmarked |

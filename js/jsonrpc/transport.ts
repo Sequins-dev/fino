@@ -26,6 +26,10 @@
  * - `stdioTransport()` is `streamTransport()` over a spawned child process.
  * - `httpTransport()` POSTs each message and folds JSON or SSE responses, plus
  *   an optional standalone event stream, into one receive iterable.
+ * - `httpSseServerTransport()` is the server-side counterpart: it handles
+ *   Streamable HTTP `POST` (single and batch), `GET` SSE channels with
+ *   `Last-Event-ID` ring-buffer replay and multi-stream fan-out, `DELETE`
+ *   session teardown, and `Origin` validation for any `JsonRpcService`.
  * - `sseTransport()` is the endpoint-event HTTP+SSE pattern: GET an event
  *   stream, learn a POST endpoint from it, and POST outgoing messages there.
  * - `messageTransport()` carries messages over `MessagePort`, Realm ports, a
@@ -53,11 +57,13 @@
  * const capabilities = await peer.call('initialize', { processId: null });
  * ```
  */
-import { INTERNAL_ERROR, JsonRpcError } from 'fino:jsonrpc';
-import type { Transport } from 'fino:jsonrpc';
+import { INTERNAL_ERROR, INVALID_REQUEST, JsonRpcError, PARSE_ERROR } from 'fino:jsonrpc';
+import type { JsonRpcService, Transport } from 'fino:jsonrpc';
 import { Process } from 'fino:process';
 import { HttpClient } from 'fino:net/http/client';
-import { parseEventStream } from 'fino:net/http/eventstream';
+import { formatSseEvent, parseEventStream } from 'fino:net/http/eventstream';
+import { onAbort } from 'internal:abort';
+import { encodeUtf8 } from 'internal:encoding';
 import { Channel, UnboundedChannel } from 'internal:stream';
 import type { Writer } from 'internal:stream';
 import { readLines } from 'internal:stream/text';
@@ -358,7 +364,13 @@ export function httpTransport(opts: HttpTransportOptions): DisposableTransport {
   // Rendezvous: each write waits for the reader, so a fast server cannot
   // grow client memory without bound; it is paced by the consumer.
   const ch = new Channel<string>();
-  const client = new HttpClient({ baseUrl: opts.url });
+  // When eventStream is enabled, reserve a second HTTP/1.1 connection so the
+  // long-lived GET SSE channel never starves subsequent POST requests.
+  const client = new HttpClient({
+    baseUrl: opts.url,
+    ...(opts.eventStream ? { connections: 2 } : {}),
+  });
+  const streamAbort = new AbortController();
   const extraHeaders = opts.headers ?? {};
   const sessionHeader = opts.sessionHeader?.toLowerCase();
   let sessionId: string | undefined;
@@ -381,6 +393,7 @@ export function httpTransport(opts: HttpTransportOptions): DisposableTransport {
       try {
         const res = await client.request('', {
           method: 'GET',
+          signal: streamAbort.signal,
           headers: {
             accept: 'text/event-stream',
             ...sessionHeaders(),
@@ -434,6 +447,7 @@ export function httpTransport(opts: HttpTransportOptions): DisposableTransport {
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
+      streamAbort.abort();
       endChannel(ch);
       await client.close();
     },
@@ -841,4 +855,545 @@ export function memoryTransportPair(): [DisposableTransport, DisposableTransport
       close: closeBoth,
     });
   return [side(aToB, bToA), side(bToA, aToB)];
+}
+
+// ---------------------------------------------------------------------------
+// httpSseServerTransport — server-side Streamable HTTP + SSE carrier
+// ---------------------------------------------------------------------------
+
+/**
+ * Request metadata attached to `RequestContext.context` when
+ * `httpSseServerTransport()` dispatches to a `JsonRpcService`.
+ *
+ * ```ts no_run
+ * import { JsonRpcService } from 'fino:jsonrpc';
+ * import type { HttpSseSessionContext } from 'fino:jsonrpc/transport';
+ *
+ * const service = new JsonRpcService().method('whoami').handle((_params, ctx) => {
+ *   const { sessionId } = ctx.context as HttpSseSessionContext;
+ *   return { sessionId };
+ * });
+ * ```
+ */
+export interface HttpSseSessionContext {
+  /** Active HTTP session id, absent during the initial session-creating request. */
+  sessionId?: string;
+  /** Underlying HTTP request that carried this JSON-RPC message. */
+  request: Request;
+}
+
+/**
+ * Custom per-message dispatcher accepted by `httpSseServerTransport()`.
+ *
+ * Receives one serialized JSON-RPC request or notification string together
+ * with the request abort signal, optional session abort signal, session id,
+ * and raw `Request`, and returns the serialized JSON-RPC response string or
+ * `null` for notifications.
+ */
+export type HttpSseServerDispatcher = (
+  raw: string,
+  ctx: {
+    signal: AbortSignal;
+    connectionSignal?: AbortSignal;
+    sessionId?: string;
+    request: Request;
+  },
+) => Promise<string | null> | string | null;
+
+/**
+ * Options for `httpSseServerTransport()`.
+ *
+ * Pass either `service` (a `JsonRpcService`) or a custom `dispatch` function.
+ * Protocol adapters such as `MCPServer` configure `sessionHeader` (for example
+ * `'mcp-session-id'`) and `initMethod` (default `'initialize'`) without
+ * embedding protocol semantics in this transport.
+ *
+ * ```ts no_run
+ * import { JsonRpcService } from 'fino:jsonrpc';
+ * import { httpSseServerTransport } from 'fino:jsonrpc/transport';
+ *
+ * const service = new JsonRpcService()
+ *   .method('initialize')
+ *   .handle(() => ({ ok: true }));
+ * const transport = httpSseServerTransport({
+ *   service,
+ *   sessionHeader: 'x-rpc-session-id',
+ *   replayBufferSize: 64,
+ * });
+ * ```
+ */
+export interface HttpSseServerTransportOptions {
+  /**
+   * `JsonRpcService` invoked for each decoded JSON-RPC message. Handlers
+   * receive `{ sessionId, request }` as `ctx.context` and a session-lifetime
+   * `AbortSignal` as `ctx.connectionSignal`.
+   */
+  service?: JsonRpcService;
+  /**
+   * Custom per-message dispatcher used instead of `service`.
+   */
+  dispatch?: HttpSseServerDispatcher;
+  /**
+   * HTTP header name carrying the session id on responses and subsequent
+   * requests. Case-insensitive; defaults to `'x-jsonrpc-session-id'`.
+   */
+  sessionHeader?: string;
+  /**
+   * JSON-RPC method name whose single (non-batched) request creates a new
+   * session. Defaults to `'initialize'`. Batching a request for this method
+   * returns HTTP `400` with a JSON-RPC `INVALID_REQUEST` error.
+   */
+  initMethod?: string;
+  /**
+   * Allowed `Origin` policy for incoming HTTP requests.
+   *
+   * By default, requests without an `Origin` header are allowed and requests
+   * with an `Origin` header must match the request URL's origin. Pass an
+   * allow-list or predicate when mounting behind a trusted cross-origin
+   * gateway. Rejected requests receive HTTP `403`.
+   */
+  allowedOrigins?: string[] | ((origin: string, request: Request) => boolean | Promise<boolean>);
+  /**
+   * Maximum number of server-pushed SSE events retained per session for
+   * `Last-Event-ID` replay on reconnect. Defaults to `32`; pass `0` to
+   * disable replay buffering.
+   */
+  replayBufferSize?: number;
+  /**
+   * SSE `event:` type emitted for server-pushed JSON-RPC messages. Defaults
+   * to `'message'`.
+   */
+  eventName?: string;
+  /**
+   * Session id generator called when a new session is issued. Defaults to
+   * `crypto.randomUUID()`.
+   */
+  generateSessionId?: () => string;
+  /** Called immediately after a new session is created. */
+  onSessionOpen?: (sessionId: string) => void;
+  /** Called when a session is terminated via `DELETE`, `closeSession()`, or `close()`. */
+  onSessionClose?: (sessionId: string) => void;
+}
+
+/**
+ * Server-side Streamable HTTP + SSE JSON-RPC transport returned by
+ * `httpSseServerTransport()`.
+ *
+ * Mount `handle` on `GET`, `POST`, and `DELETE` for a single endpoint path
+ * (for example with `fino:net/http/app` or `listenHttp()`), and push
+ * server-initiated notifications or requests to connected sessions with
+ * `send()` or `broadcast()`. Call `close()` (or hold with `await using`) to
+ * terminate every open session and SSE stream cleanly.
+ *
+ * ```ts no_run
+ * import { JsonRpcService, listenHttp } from 'fino:jsonrpc';
+ * import { httpSseServerTransport } from 'fino:jsonrpc/transport';
+ *
+ * const service = new JsonRpcService()
+ *   .method('initialize')
+ *   .handle(() => ({ ready: true }))
+ *   .method('ping')
+ *   .handle(() => 'pong');
+ *
+ * await using serverTransport = httpSseServerTransport({ service });
+ * await using listener = listenHttp(serverTransport.handle, { port: 0, path: '/rpc' });
+ * await listener.ready;
+ * ```
+ */
+export interface HttpSseServerTransport {
+  /** Handle one `POST`, `GET`, or `DELETE` HTTP request for the endpoint. */
+  handle(request: Request): Promise<Response>;
+  /**
+   * Push one serialized JSON-RPC message to all open SSE streams for
+   * `sessionId` and append it to that session's `Last-Event-ID` replay buffer.
+   *
+   * Returns `true` if the session is active, or `false` if it does not exist
+   * or has already been closed.
+   */
+  send(sessionId: string, message: string): Promise<boolean>;
+  /**
+   * Push one serialized JSON-RPC message to every active session, or to the
+   * subset for which `filter(sessionId)` returns `true`.
+   */
+  broadcast(message: string, filter?: (sessionId: string) => boolean): Promise<void>;
+  /** Snapshot of active session ids in creation order. */
+  sessions(): string[];
+  /** Whether `sessionId` refers to an active session. */
+  hasSession(sessionId: string): boolean;
+  /**
+   * Terminate one session, closing all of its open SSE streams.
+   * Returns `true` if the session existed and was closed.
+   */
+  closeSession(sessionId: string): Promise<boolean>;
+  /** Terminate all active sessions and close every open SSE stream. Idempotent. */
+  close(): Promise<void>;
+  /** Dispose asynchronously; equivalent to `close()`. */
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+interface ServerSseEvent {
+  id: string;
+  data: string;
+}
+
+interface ServerHttpSession {
+  id: string;
+  controller: AbortController;
+  outboxes: Set<Channel<ServerSseEvent>>;
+  replay: ServerSseEvent[];
+  closed: boolean;
+  eventSeq: number;
+}
+
+const DEFAULT_SERVER_SESSION_HEADER = 'x-jsonrpc-session-id';
+const DEFAULT_INIT_METHOD = 'initialize';
+const DEFAULT_REPLAY_BUFFER_SIZE = 32;
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isJsonRpcRequest(value: unknown): boolean {
+  return isJsonRecord(value) && typeof value.method === 'string' && 'id' in value;
+}
+
+function isJsonRpcNotification(value: unknown): boolean {
+  return isJsonRecord(value) && typeof value.method === 'string' && !('id' in value);
+}
+
+function formatJsonRpcError(code: number, message: string, id: unknown = null): string {
+  return JSON.stringify({
+    jsonrpc: '2.0',
+    error: { code, message },
+    id,
+  });
+}
+
+function defaultSessionId(): string {
+  const cryptoLike = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (cryptoLike?.randomUUID) return cryptoLike.randomUUID();
+  return `rpc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function requestOrigin(request: Request): string | null {
+  const visible = request.headers.get('origin');
+  if (visible) return visible;
+  const unsafe = request as Request & {
+    _getUnsafeHeader?: (name: string) => string | null;
+  };
+  return unsafe._getUnsafeHeader?.('origin') ?? null;
+}
+
+function sameOrigin(request: Request, origin: string): boolean {
+  try {
+    return origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Create a server-side Streamable HTTP + SSE JSON-RPC transport.
+ *
+ * This is the server-side counterpart to `httpTransport()`:
+ *
+ * - `POST` accepts a single JSON-RPC message or a JSON array batch. A single
+ *   request matching `initMethod` (default `'initialize'`) issues a new
+ *   session id in the configured `sessionHeader` response header; batching
+ *   that method returns HTTP `400` with JSON-RPC `INVALID_REQUEST`. All other
+ *   `POST` requests must echo an active session id (`400` when missing, `404`
+ *   when unknown or terminated). Notification-only requests and batches return
+ *   `202`; request batches execute in order and return a JSON array response.
+ * - `GET` (with `Accept: text/event-stream` and an active session id) opens a
+ *   server-sent event stream for server-pushed messages, fans out every
+ *   `send()` / `broadcast()` to all open streams on that session, replays
+ *   missed events from the per-session ring buffer when `Last-Event-ID` is
+ *   supplied, and cleans up streams on client disconnect or session teardown.
+ * - `DELETE` terminates the named session, closes its open SSE streams, and
+ *   responds `202`.
+ * - Every request is checked against `allowedOrigins` (same-origin by default
+ *   when an `Origin` header is present; `403` when rejected). Other HTTP
+ *   methods receive `405`.
+ *
+ * Throws `TypeError` when neither `service` nor `dispatch` is provided, and
+ * `RangeError` when `replayBufferSize` is negative or not a safe integer.
+ *
+ * ```ts no_run
+ * import { JsonRpcService, listenHttp } from 'fino:jsonrpc';
+ * import { httpSseServerTransport, httpTransport } from 'fino:jsonrpc/transport';
+ *
+ * const service = new JsonRpcService()
+ *   .method('initialize')
+ *   .handle(() => ({ ok: true }))
+ *   .method('echo')
+ *   .handle((params) => params);
+ *
+ * await using serverTransport = httpSseServerTransport({ service });
+ * await using listener = listenHttp(serverTransport.handle, { port: 0, path: '/rpc' });
+ * await listener.ready;
+ * ```
+ */
+export function httpSseServerTransport(
+  opts: HttpSseServerTransportOptions,
+): HttpSseServerTransport {
+  if (!opts.service && !opts.dispatch) {
+    throw new TypeError('httpSseServerTransport requires either service or dispatch');
+  }
+  const replayBufferSize = opts.replayBufferSize ?? DEFAULT_REPLAY_BUFFER_SIZE;
+  if (!Number.isSafeInteger(replayBufferSize) || replayBufferSize < 0) {
+    throw new RangeError('replayBufferSize must be a non-negative safe integer');
+  }
+  const sessionHeaderDisplay = opts.sessionHeader ?? DEFAULT_SERVER_SESSION_HEADER;
+  const sessionHeader = sessionHeaderDisplay.toLowerCase();
+  const initMethod = opts.initMethod ?? DEFAULT_INIT_METHOD;
+  const eventName = opts.eventName ?? 'message';
+  const generateId = opts.generateSessionId ?? defaultSessionId;
+  const sessions = new Map<string, ServerHttpSession>();
+
+  const isInitRequest = (value: unknown): boolean =>
+    isJsonRecord(value) && value.method === initMethod && 'id' in value;
+
+  const originAllowed = async (request: Request): Promise<boolean> => {
+    const origin = requestOrigin(request);
+    if (!origin) return true;
+    if (Array.isArray(opts.allowedOrigins)) return opts.allowedOrigins.includes(origin);
+    if (typeof opts.allowedOrigins === 'function') return opts.allowedOrigins(origin, request);
+    return sameOrigin(request, origin);
+  };
+
+  const dispatchMessage = async (
+    message: unknown,
+    request: Request,
+    session?: ServerHttpSession,
+  ): Promise<string | null> => {
+    const raw = JSON.stringify(message);
+    if (opts.dispatch) {
+      return await opts.dispatch(raw, {
+        signal: request.signal,
+        ...(session ? { connectionSignal: session.controller.signal, sessionId: session.id } : {}),
+        request,
+      });
+    }
+    const context: HttpSseSessionContext = {
+      ...(session ? { sessionId: session.id } : {}),
+      request,
+    };
+    return await opts.service!.handle(raw, {
+      signal: request.signal,
+      ...(session ? { connectionSignal: session.controller.signal } : {}),
+      context,
+    });
+  };
+
+  const formatSsePayload = (event: ServerSseEvent): Uint8Array =>
+    encodeUtf8(formatSseEvent({ id: event.id, event: eventName, data: event.data }));
+
+  const createSession = (): ServerHttpSession => {
+    const id = generateId();
+    const record: ServerHttpSession = {
+      id,
+      controller: new AbortController(),
+      outboxes: new Set(),
+      replay: [],
+      closed: false,
+      eventSeq: 0,
+    };
+    sessions.set(id, record);
+    opts.onSessionOpen?.(id);
+    return record;
+  };
+
+  const closeSessionRecord = async (session: ServerHttpSession): Promise<void> => {
+    if (session.closed) return;
+    session.closed = true;
+    sessions.delete(session.id);
+    session.controller.abort(new Error('HTTP SSE session closed'));
+    const open = [...session.outboxes];
+    session.outboxes.clear();
+    await Promise.all(open.map((outbox) => outbox.writer.close().catch(() => {})));
+    opts.onSessionClose?.(session.id);
+  };
+
+  const handleGet = async (request: Request): Promise<Response> => {
+    const id = request.headers.get(sessionHeader);
+    if (!id) return new Response(`Missing ${sessionHeaderDisplay}`, { status: 400 });
+    const session = sessions.get(id);
+    if (!session || session.closed) return new Response('Unknown session', { status: 404 });
+    const accept = request.headers.get('accept') ?? '';
+    if (!accept.includes('text/event-stream')) {
+      return new Response('Not acceptable', { status: 406 });
+    }
+    const lastId = request.headers.get('last-event-id');
+    const outbox = new Channel<ServerSseEvent>();
+    session.outboxes.add(outbox);
+    let cleaned = false;
+    let stopAbort = () => {};
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      stopAbort();
+      session.outboxes.delete(outbox);
+      if (!outbox.writer.closed) void outbox.writer.close().catch(() => {});
+    };
+    stopAbort = onAbort(request.signal, cleanup);
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        void (async () => {
+          try {
+            const replay = lastId
+              ? session.replay.slice(session.replay.findIndex((event) => event.id === lastId) + 1)
+              : [];
+            for (const event of replay) {
+              if (cleaned) break;
+              controller.enqueue(formatSsePayload(event));
+            }
+            for await (const event of outbox.reader) {
+              if (cleaned) break;
+              controller.enqueue(formatSsePayload(event));
+            }
+            if (!cleaned) controller.close();
+          } catch (err) {
+            if (!cleaned) controller.error(err);
+          } finally {
+            cleanup();
+          }
+        })();
+      },
+      cancel: () => {
+        cleanup();
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      },
+    });
+  };
+
+  const handlePost = async (request: Request): Promise<Response> => {
+    let message: unknown;
+    try {
+      message = JSON.parse(await request.text());
+    } catch {
+      return new Response(formatJsonRpcError(PARSE_ERROR, 'Parse error'), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (Array.isArray(message) && message.some(isInitRequest)) {
+      return new Response(formatJsonRpcError(INVALID_REQUEST, `${initMethod} cannot be batched`), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const initializing = isInitRequest(message);
+    let session: ServerHttpSession | undefined;
+    if (!initializing) {
+      const id = request.headers.get(sessionHeader);
+      if (!id) return new Response(`Missing ${sessionHeaderDisplay}`, { status: 400 });
+      session = sessions.get(id);
+      if (!session || session.closed) return new Response('Unknown session', { status: 404 });
+    }
+    if (Array.isArray(message)) {
+      if (!message.some(isJsonRpcRequest)) {
+        await Promise.all(
+          message
+            .filter(isJsonRpcNotification)
+            .map((item) => dispatchMessage(item, request, session)),
+        );
+        return new Response(null, { status: 202 });
+      }
+      const responses: string[] = [];
+      for (const item of message) {
+        const response = await dispatchMessage(item, request, session);
+        if (response !== null) responses.push(response);
+      }
+      return new Response(`[${responses.join(',')}]`, {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (!isJsonRpcRequest(message)) {
+      if (isJsonRpcNotification(message)) await dispatchMessage(message, request, session);
+      return new Response(null, { status: 202 });
+    }
+    const response = await dispatchMessage(message, request, session);
+    if (response === null) return new Response(null, { status: 202 });
+    const headers = new Headers({ 'content-type': 'application/json' });
+    if (initializing) {
+      const created = createSession();
+      headers.set(sessionHeader, created.id);
+    }
+    return new Response(response, { headers });
+  };
+
+  const handleDelete = async (request: Request): Promise<Response> => {
+    const id = request.headers.get(sessionHeader);
+    if (!id) return new Response(`Missing ${sessionHeaderDisplay}`, { status: 400 });
+    const session = sessions.get(id);
+    if (!session || session.closed) return new Response('Unknown session', { status: 404 });
+    await closeSessionRecord(session);
+    return new Response(null, { status: 202 });
+  };
+
+  const handle = async (request: Request): Promise<Response> => {
+    if (!(await originAllowed(request))) return new Response('Forbidden', { status: 403 });
+    if (request.method === 'POST') return handlePost(request);
+    if (request.method === 'GET') return handleGet(request);
+    if (request.method === 'DELETE') return handleDelete(request);
+    return new Response('Method not allowed', { status: 405 });
+  };
+
+  const send = async (sessionId: string, message: string): Promise<boolean> => {
+    const session = sessions.get(sessionId);
+    if (!session || session.closed) return false;
+    const event: ServerSseEvent = {
+      id: `${session.id}-${++session.eventSeq}`,
+      data: message,
+    };
+    if (replayBufferSize > 0) {
+      session.replay.push(event);
+      if (session.replay.length > replayBufferSize) session.replay.shift();
+    }
+    // Fan out to every active GET SSE stream attached to this session.
+    const targets = [...session.outboxes];
+    await Promise.all(targets.map((outbox) => outbox.writer.write(event).catch(() => {})));
+    return true;
+  };
+
+  const broadcast = async (
+    message: string,
+    filter?: (sessionId: string) => boolean,
+  ): Promise<void> => {
+    const ids = [...sessions.keys()].filter((id) => !filter || filter(id));
+    await Promise.all(ids.map((id) => send(id, message)));
+  };
+
+  const closeSession = async (sessionId: string): Promise<boolean> => {
+    const session = sessions.get(sessionId);
+    if (!session || session.closed) return false;
+    await closeSessionRecord(session);
+    return true;
+  };
+
+  const close = async (): Promise<void> => {
+    const active = [...sessions.values()];
+    await Promise.all(active.map((session) => closeSessionRecord(session)));
+  };
+
+  return {
+    handle,
+    send,
+    broadcast,
+    sessions: () => [...sessions.keys()],
+    hasSession: (sessionId: string) => {
+      const session = sessions.get(sessionId);
+      return session !== undefined && !session.closed;
+    },
+    closeSession,
+    close,
+    async [Symbol.asyncDispose](): Promise<void> {
+      await close();
+    },
+  };
 }

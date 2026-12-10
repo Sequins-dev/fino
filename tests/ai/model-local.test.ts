@@ -702,4 +702,27 @@ describe('local llama.cpp model adapter', () => {
     }).createModel('metered');
     t.deepEqual(metered.pricing, { inputPer1M: .01, outputPer1M: .02 });
   });
+  it('propagates async binding close failures from asyncDispose and retains handle during in-flight generation', async (t) => {
+    let releaseClose!: () => void;
+    const closeGate = new Promise<void>((resolve) => (releaseClose = resolve));
+    let closeStarted = false;
+    const binding = {
+      async open() {
+        return 'handle-async';
+      },
+      async generate() {
+        return 'ok';
+      },
+      async close() {
+        closeStarted = true;
+        await closeGate;
+        throw new Error('close failed');
+      },
+    };
+    const model = await local({ model: '/tmp/model.gguf', bindings: binding as never });
+    const disposing = model[Symbol.asyncDispose]();
+    t.ok(closeStarted, 'idle close starts immediately');
+    releaseClose();
+    await t.rejects(() => disposing, /close failed/);
+  });
 });
