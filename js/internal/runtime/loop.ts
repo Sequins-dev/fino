@@ -440,6 +440,10 @@ let _turnStartCallbacks: (() => void)[] = [];
  * cannot. Registering does not itself cause a turn; pair it with a pending
  * handle (a `timeout(0)`, for instance) when nothing else will wake the loop.
  *
+ * Callbacks run synchronously; promise reactions they queue run in that turn's
+ * microtask checkpoint, after it has dispatched its events. A callback that
+ * throws is reported with `reportError()` and does not stop the others.
+ *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
  *
@@ -459,7 +463,13 @@ function runTurnStartCallbacks(): void {
   if (_turnStartCallbacks.length === 0) return;
   const callbacks = _turnStartCallbacks;
   _turnStartCallbacks = [];
-  for (const callback of callbacks) callback();
+  for (const callback of callbacks) {
+    try {
+      callback();
+    } catch (error) {
+      (globalThis as { reportError?: (error: unknown) => void }).reportError?.(error);
+    }
+  }
 }
 /**
  * Poll the backend for ready events, dispatch each to its registered resolver,

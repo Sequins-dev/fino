@@ -80,7 +80,7 @@ import {
 } from 'internal:runtime/loop';
 import { configuredReactorThreadCount } from 'internal:scheduler/readiness';
 import type runTestFile from '../internal/test-worker.ts';
-import { COMPLETION_ACK_TIMEOUT_MS, LEAK_GRACE_MS } from 'internal:test-worker';
+import { COMPLETION_ACK_TIMEOUT_MS, leakGraceMs } from 'internal:test-worker';
 import { _runActive as testRunActive } from '../test/test.ts';
 import { reactorPoolStats, readinessTraceSnapshot } from 'internal:scheduler-native';
 import { analyzeReadiness } from 'internal:scheduler/readiness-analysis';
@@ -626,7 +626,7 @@ function watchdogTickMs(options: Parameters<typeof runTestFile>[1]): number {
  */
 function fileTeardownDeadlineMs(options: Parameters<typeof runTestFile>[1]): number {
   const result = workerResultDeadlineMs(options);
-  return result === 0 ? 0 : result + COMPLETION_ACK_TIMEOUT_MS + LEAK_GRACE_MS;
+  return result === 0 ? 0 : result + COMPLETION_ACK_TIMEOUT_MS + leakGraceMs();
 }
 function workerResultDeadlineMs(options: Parameters<typeof runTestFile>[1]): number {
   const perTest = options.timeout;
@@ -684,7 +684,7 @@ async function fileTeardown(
       records: [
         ...finish.output,
         runnerComment(
-          `leaked handles: still alive ${LEAK_GRACE_MS}ms after the last test reported`,
+          `leaked handles: still alive ${leakGraceMs()}ms after the last test reported`,
         ),
         runnerComment(finish.leakedHandles.join(' ')),
         runnerComment('stopped its Realm rather than waiting; find the test that did not clean up'),

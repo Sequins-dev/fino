@@ -62,6 +62,19 @@ export const COMPLETION_ACK_TIMEOUT_MS = 1_000;
  * @internal
  */
 export const LEAK_GRACE_MS = 5_000;
+/**
+ * The leak grace for this run: {@link LEAK_GRACE_MS}, or the internal
+ * `FINO_TEST_LEAK_GRACE_MS` override (a non-negative integer) that the
+ * runner's own tests use to remove timing from their scenarios. The
+ * coordinator and its workers read the same environment, so both agree.
+ *
+ * @internal
+ */
+export function leakGraceMs(): number {
+  const raw = env['FINO_TEST_LEAK_GRACE_MS'];
+  if (raw === undefined || !/^\d+$/.test(raw)) return LEAK_GRACE_MS;
+  return Number(raw);
+}
 /** Shutdown-hook deadline when the run sets no per-test timeout. */
 const DEFAULT_TIMEOUT_MS = 60_000;
 /**
@@ -101,17 +114,20 @@ const LIVE_HANDLES = [
  *
  * @internal
  */
-export async function settledHeldHandles(
+export function settledHeldHandles(
   baseline: ReturnType<typeof _activeHandleCounts>,
 ): Promise<string[]> {
-  let held: string[] | undefined;
-  onNextTurn(() => {
-    held = heldHandles(baseline);
+  // A pending timer guarantees a turn whose start takes the sample, real or
+  // virtual; it is unreferenced so the sample does not count it. The result
+  // comes only from the turn start, never from a continuation, so a virtual
+  // timer resolving within the current step cannot bring the gap back.
+  const wake = loopTimeout(0).unref();
+  return new Promise((resolve) => {
+    onNextTurn(() => {
+      wake.cancel();
+      resolve(heldHandles(baseline));
+    });
   });
-  // A pending timer guarantees the turn whose start takes the sample; it is
-  // unreferenced so the sample does not count it.
-  await loopTimeout(0).unref();
-  return held ?? heldHandles(baseline);
 }
 
 /** Live handles above `baseline`, as `name=count` entries. */
@@ -497,7 +513,7 @@ export default async function runTestFile(
   // Handles the file opened and never closed keep its Realm alive after this
   // returns. Give in-flight cleanup a grace period, then name what is left so
   // the coordinator can report the leak and stop the Realm.
-  const leakDeadline = performance.now() + LEAK_GRACE_MS;
+  const leakDeadline = performance.now() + leakGraceMs();
   let leaked = await settledHeldHandles(baseline);
   while (leaked.length > 0 && performance.now() < leakDeadline) {
     await loopTimeout(Math.min(10, Math.max(1, leakDeadline - performance.now())));

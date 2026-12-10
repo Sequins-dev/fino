@@ -241,7 +241,10 @@ describe('onNextTurn', () => {
     const cell = new Int32Array(new SharedArrayBuffer(4));
     // Armed first, so this continuation resumes before the interval re-arms.
     const first = loop.timeout(5);
-    const id = setInterval(() => {}, 5);
+    // Each tick re-arms, then stalls past the period, so the interval is due
+    // again in every turn: a sample taken after a turn's dispatch would find
+    // it fired and not yet re-armed.
+    const id = setInterval(() => queueMicrotask(() => Atomics.wait(cell, 0, 0, 20)), 5);
     try {
       Atomics.wait(cell, 0, 0, 20);
       await first;
@@ -251,8 +254,6 @@ describe('onNextTurn', () => {
         order.push('turn start');
         atTurnStart = loop._activeHandleCounts().referencedTimers - base;
       });
-      // Stall again so the interval is due in the same turn as this timer.
-      Atomics.wait(cell, 0, 0, 20);
       await loop
         .timeout(0)
         .unref()
@@ -261,6 +262,25 @@ describe('onNextTurn', () => {
       t.equal(atTurnStart, 1, 'the re-armed interval is counted');
     } finally {
       clearInterval(id);
+    }
+  });
+  it('reports a throwing callback and still runs the rest', async (t) => {
+    const reported: unknown[] = [];
+    const global = globalThis as { reportError?: ((error: unknown) => void) | undefined };
+    const original = global.reportError;
+    global.reportError = (error) => reported.push(error);
+    try {
+      const ran: string[] = [];
+      loop.onNextTurn(() => {
+        throw new Error('callback failed');
+      });
+      loop.onNextTurn(() => ran.push('second'));
+      await loop.timeout(0);
+      t.deepEqual(ran, ['second'], 'the next callback still runs');
+      t.equal(reported.length, 1);
+      t.match(String(reported[0]), /callback failed/);
+    } finally {
+      global.reportError = original;
     }
   });
 });

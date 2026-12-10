@@ -176,8 +176,11 @@ describe('fino test lifecycle', () => {
   });
 
   it('admits the next serial file while a finished one waits out its leak grace', async (t) => {
-    // a's leaked interval looks for b's marker; it can only see it if b ran
-    // while a was still inside its leak grace, before its Realm was stopped.
+    // a keeps an interval alive until it sees b's marker, then clears it.
+    // That can only happen if b was admitted while a was still inside its
+    // leak grace. The grace is raised to 60 s so the outcome does not depend
+    // on how fast b starts: a runner that held b back until a's Realm exited
+    // would see a leak after 60 s instead.
     await withTempProject(
       {
         'a.test.ts': [
@@ -185,8 +188,9 @@ describe('fino test lifecycle', () => {
           "import { DiskFileSystem } from 'fino:file';",
           'const fs = new DiskFileSystem();',
           "const path = (name: string) => new URL('./' + name, import.meta.url).pathname;",
-          'setInterval(async () => {',
+          'const id = setInterval(async () => {',
           "  if (await fs.lstat(path('b-ran')).then(() => true, () => false)) {",
+          '    clearInterval(id);',
           "    await fs.writeFile(path('overlapped'), new Uint8Array([1]));",
           '  }',
           '}, 10);',
@@ -204,8 +208,12 @@ describe('fino test lifecycle', () => {
         ].join('\n'),
       },
       async (dir, fs) => {
-        const { result } = await runCli(['test', 'a.test.ts', 'b.test.ts'], { cwd: dir });
-        t.equal(result.code, 1, 'the leak still fails the run');
+        const { result, stdout } = await runCli(['test', 'a.test.ts', 'b.test.ts'], {
+          cwd: dir,
+          env: { FINO_TEST_LEAK_GRACE_MS: '60000' },
+        });
+        t.equal(result.code, 0, stdout);
+        t.notOk(stdout.includes('leaked handles'), 'a cleaned up inside its grace');
         t.ok(
           await fs.lstat(`${dir}/overlapped`).then(
             () => true,
