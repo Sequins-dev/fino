@@ -142,7 +142,7 @@ class PairWriteContext extends WriteContext {
  * input violates the grammar throws a `ThriftError` carrying the byte offset.
  *
  * ```ts no_run
- * import { JSONProtocol, TType, TMessageType } from 'internal:format/thrift';
+ * import { JSONProtocol, TType, TMessageType } from 'fino:format/thrift';
  *
  * const w = new JSONProtocol();
  * w.writeMessageBegin('ping', TMessageType.CALL, 7);
@@ -159,8 +159,6 @@ class PairWriteContext extends WriteContext {
  * r.readStructEnd();
  * r.readMessageEnd();
  * ```
- *
- * @internal
  */
 export class JSONProtocol implements Protocol {
   #parts: string[] = [];

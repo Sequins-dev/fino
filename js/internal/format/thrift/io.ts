@@ -37,13 +37,11 @@ export { ByteWriter } from 'fino:bytes/cursor';
  * malformed input.
  *
  * ```ts no_run
- * import { ByteReader } from 'internal:format/thrift';
+ * import { ByteReader } from 'fino:format/thrift';
  *
  * const r = new ByteReader(new Uint8Array([0x00, 0x2a]));
  * r.readInt16(); // 42
  * ```
- *
- * @internal
  */
 export class ByteReader extends CursorReader {
   /** Raise a `ThriftError` for a failure at `offset`. */

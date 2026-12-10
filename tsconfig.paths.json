@@ -241,8 +241,17 @@
       "fino:format/mdx": [
         "./js/format/mdx.ts"
       ],
+      "fino:format/ndjson": [
+        "./js/format/ndjson.ts"
+      ],
       "fino:format/protobuf": [
         "./js/format/protobuf.ts"
+      ],
+      "fino:format/safetensors": [
+        "./js/format/safetensors.ts"
+      ],
+      "fino:format/thrift": [
+        "./js/format/thrift.ts"
       ],
       "fino:format/toml": [
         "./js/format/toml.ts"
@@ -273,6 +282,9 @@
       ],
       "fino:ml/metrics": [
         "./js/ml/metrics/index.ts"
+      ],
+      "fino:ml/sampling": [
+        "./js/ml/sampling.ts"
       ],
       "fino:ml/vector": [
         "./js/ml/vector.ts"
@@ -478,6 +490,9 @@
       "fino:test/test": [
         "./js/test/test.ts"
       ],
+      "fino:text/stop": [
+        "./js/text/stop.ts"
+      ],
       "fino:text/tokenizer": [
         "./js/text/tokenizer.ts"
       ],
@@ -597,6 +612,9 @@
       ],
       "internal:bootstrap": [
         "./js/internal/bootstrap.ts"
+      ],
+      "internal:bytes/float": [
+        "./js/internal/bytes/float.ts"
       ],
       "internal:cluster/client": [
         "./js/internal/cluster/client.ts"
@@ -876,6 +894,9 @@
       ],
       "internal:format/thrift/protocol": [
         "./js/internal/format/thrift/protocol.ts"
+      ],
+      "internal:format/thrift/struct": [
+        "./js/internal/format/thrift/struct.ts"
       ],
       "internal:format/thrift/types": [
         "./js/internal/format/thrift/types.ts"
@@ -1158,6 +1179,9 @@
       ],
       "internal:map-concurrent": [
         "./js/internal/map-concurrent.ts"
+      ],
+      "internal:math/compensated": [
+        "./js/internal/math/compensated.ts"
       ],
       "internal:metal": [
         "./js/internal/metal/memory.ts"

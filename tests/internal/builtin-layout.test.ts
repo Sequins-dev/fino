@@ -1,6 +1,9 @@
 import { describe, it } from 'fino:test/test';
 import 'fino:format/markdown';
 import 'fino:format/csv';
+import 'fino:format/ndjson';
+import 'fino:format/safetensors';
+import 'fino:format/thrift';
 import 'fino:format/toml';
 import 'fino:format/xml';
 import 'fino:format/yaml';
@@ -55,6 +58,8 @@ import 'fino:ai/cache';
 import 'fino:data/dataset';
 import 'fino:data/frame';
 import 'fino:text/tokenizer';
+import 'fino:text/stop';
+import 'fino:ml/sampling';
 import 'fino:model/hub';
 import { DiskFileSystem } from 'fino:file';
 const decodeUtf8 = (value: Uint8Array) => new TextDecoder().decode(value);

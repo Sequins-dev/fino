@@ -75,7 +75,7 @@ const TYPE_MASK = 255;
  * buffer, throws.
  *
  * ```ts no_run
- * import { BinaryProtocol, TType, TMessageType } from 'internal:format/thrift';
+ * import { BinaryProtocol, TType, TMessageType } from 'fino:format/thrift';
  *
  * const w = new BinaryProtocol();
  * w.writeMessageBegin('ping', TMessageType.CALL, 7);
@@ -87,8 +87,6 @@ const TYPE_MASK = 255;
  * const r = new BinaryProtocol(w.bytes());
  * const header = r.readMessageBegin(); // { name: 'ping', type: CALL, seqid: 7 }
  * ```
- *
- * @internal
  */
 export class BinaryProtocol extends ProtocolBase implements Protocol {
   #source: Uint8Array | undefined;

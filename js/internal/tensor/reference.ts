@@ -9,6 +9,7 @@
  *
  * @internal
  */
+import { CompensatedSum } from 'internal:math/compensated';
 import { encode } from 'internal:tensor/codec';
 import {
   DTYPES,
@@ -856,28 +857,6 @@ function writer(
     case 'u8':
     case 'bool':
       return (at, value) => void (memory[at] = Number(value));
-  }
-}
-
-/**
- * A float sum in `f64` with Neumaier's compensation, which keeps the error of
- * a long sum near one rounding however the magnitudes are ordered.
- */
-class CompensatedSum {
-  #sum = 0;
-  #compensation = 0;
-
-  add(value: number): void {
-    const total = this.#sum + value;
-    if (Math.abs(this.#sum) >= Math.abs(value)) this.#compensation += this.#sum - total + value;
-    else this.#compensation += value - total + this.#sum;
-    this.#sum = total;
-  }
-
-  get value(): number {
-    // Once the sum is infinite or NaN it stays so, and its compensation is a
-    // meaningless inf - inf; the sum alone is the answer.
-    return Number.isFinite(this.#sum) ? this.#sum + this.#compensation : this.#sum;
   }
 }
 

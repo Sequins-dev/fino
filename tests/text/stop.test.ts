@@ -1,7 +1,11 @@
 import { describe, it } from 'fino:test/test';
-import { StopMatcher } from 'internal:text/stop';
+import { StopMatcher } from 'fino:text/stop';
+import { StopMatcher as InternalStopMatcher } from 'internal:text/stop';
 
-describe('internal:text/stop', () => {
+describe('fino:text/stop', () => {
+  it('shares StopMatcher identity with internal:text/stop', (t) => {
+    t.equal(StopMatcher, InternalStopMatcher);
+  });
   it('passes text straight through without stop sequences', (t) => {
     const m = new StopMatcher();
     t.deepEqual(m.push('hello'), { text: 'hello', stopped: false });

@@ -147,32 +147,7 @@ export function ratio(numerator: number, denominator: number): number {
   return denominator === 0 ? 0 : numerator / denominator;
 }
 
-/**
- * Neumaier compensated summation.
- *
- * Streaming metrics accumulate over arbitrarily many batches, where naive
- * addition drifts once the running total dwarfs individual terms.
- */
-export class CompensatedSum {
-  #sum = 0;
-  #compensation = 0;
-
-  add(value: number): void {
-    const next = this.#sum + value;
-    this.#compensation +=
-      Math.abs(this.#sum) >= Math.abs(value) ? this.#sum - next + value : value - next + this.#sum;
-    this.#sum = next;
-  }
-
-  get value(): number {
-    return this.#sum + this.#compensation;
-  }
-
-  reset(): void {
-    this.#sum = 0;
-    this.#compensation = 0;
-  }
-}
+export { CompensatedSum } from 'internal:math/compensated';
 
 /**
  * Ranks values best-first, breaking ties by original position so that equal
