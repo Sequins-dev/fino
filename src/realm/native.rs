@@ -118,8 +118,8 @@ fn eval_steps<'a>(
 
 /// `internal:realm-authority` — child-Realm authorization without process or
 /// sandbox Realm creation bindings. Untrusted Realms remap
-/// `internal:realm-native` to `internal:guest/denied/realm-native`, which
-/// re-exports these five functions so scheduled child Realms still work while
+/// `internal:realm-native` to `internal:denied/realm-native`, which
+/// re-exports these functions so scheduled child Realms still work while
 /// process and sandbox Realms stay closed.
 pub fn create_authority_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Module> {
     let export_names: Vec<v8::Local<v8::String>> = [

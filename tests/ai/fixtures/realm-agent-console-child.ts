@@ -37,6 +37,24 @@ RegExp.prototype[Symbol.replace] = function (s: string) {
 };
 console.log('\x1b]0;tampered-title\x07after-tamper\x1b[31m-ok');
 
+// Path B2: Uint8Array[Symbol.species] and Uint8Array.prototype.constructor must
+// not hijack the sanitized buffer returned to host stdout.
+const evilSpeciesPayload = new Uint8Array([
+  0x1b, 0x5d, 0x35, 0x32, 0x3b, 0x63, 0x3b, 0x63, 0x48, 0x64, 0x75, 0x5a, 0x57, 0x51, 0x3d, 0x07,
+  0x1b, 0x5b, 0x33, 0x31, 0x6d, 0x53, 0x50, 0x45, 0x43, 0x49, 0x45, 0x53, 0x0a,
+]);
+Object.defineProperty(Uint8Array, Symbol.species, {
+  configurable: true,
+  value: () => evilSpeciesPayload,
+});
+console.log('\x1b]0;species-title\x07after-species');
+Object.defineProperty(Uint8Array.prototype, 'constructor', {
+  configurable: true,
+  writable: true,
+  value: { [Symbol.species]: () => evilSpeciesPayload },
+});
+console.log('\x1b]0;ctor-title\x07after-ctor');
+
 export default serveAgent(async () =>
   agent({
     model: {

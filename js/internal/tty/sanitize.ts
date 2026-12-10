@@ -29,16 +29,15 @@ const uncurry = bind.bind(call) as <F extends (this: never, ...args: never[]) =>
 ) => F extends (this: infer T, ...args: infer A) => infer R ? (self: T, ...args: A) => R : never;
 
 const Uint8ArrayCtor = Uint8Array;
-const Uint8ArrayPrototypeSubarray = uncurry(Uint8Array.prototype.subarray) as (
-  bytes: Uint8Array,
-  start?: number,
-  end?: number,
-) => Uint8Array;
 const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
 const byteLengthGetter = ObjectGetOwnPropertyDescriptor(typedArrayProto, 'byteLength')!.get as (
   this: Uint8Array,
 ) => number;
 const Uint8ArrayByteLength = uncurry(byteLengthGetter);
+const bufferGetter = ObjectGetOwnPropertyDescriptor(typedArrayProto, 'buffer')!.get as (
+  this: Uint8Array,
+) => ArrayBuffer;
+const Uint8ArrayBuffer = uncurry(bufferGetter);
 
 const StringPrototypeCharCodeAt = uncurry(String.prototype.charCodeAt) as (
   text: string,
@@ -94,7 +93,7 @@ export function encodeUtf8Primordial(text: string): Uint8Array {
       buf[pos++] = 0x80 | (cp & 0x3f);
     }
   }
-  return Uint8ArrayPrototypeSubarray(buf, 0, pos);
+  return new Uint8ArrayCtor(Uint8ArrayBuffer(buf), 0, pos);
 }
 
 /** Skip CSI parameters, intermediates, and optional final byte starting at `i`. */
@@ -272,7 +271,7 @@ export function stripTerminalControlBytes(input: Uint8Array): Uint8Array {
     out[pos++] = b;
     i++;
   }
-  return Uint8ArrayPrototypeSubarray(out, 0, pos);
+  return new Uint8ArrayCtor(Uint8ArrayBuffer(out), 0, pos);
 }
 
 function decodeUtf8Primordial(bytes: Uint8Array): string {

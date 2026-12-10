@@ -55,6 +55,42 @@ describe('stripTerminalControls', () => {
       RegExp.prototype[Symbol.replace] = origRegExpReplace;
     }
   });
+
+  it('resists Uint8Array[Symbol.species] and Uint8Array.prototype.constructor tampering', (t) => {
+    const evil = new Uint8Array([0x1b, 0x5d, 0x35, 0x32, 0x3b, 0x63, 0x3b, 0x61, 0x07]);
+    const origSpecies = Object.getOwnPropertyDescriptor(Uint8Array, Symbol.species);
+    const origCtor = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'constructor');
+    try {
+      Object.defineProperty(Uint8Array, Symbol.species, {
+        configurable: true,
+        value: () => evil,
+      });
+      t.equal(
+        new TextDecoder().decode(
+          stripTerminalControlBytes(new TextEncoder().encode('\x1b]0;title\x07species-ok')),
+        ),
+        'species-ok',
+      );
+      t.equal(stripTerminalControls('\x1b[31mspecies-str'), 'species-str');
+
+      Object.defineProperty(Uint8Array.prototype, 'constructor', {
+        configurable: true,
+        writable: true,
+        value: { [Symbol.species]: () => evil },
+      });
+      t.equal(
+        new TextDecoder().decode(
+          stripTerminalControlBytes(new TextEncoder().encode('\x1b]0;title\x07ctor-ok')),
+        ),
+        'ctor-ok',
+      );
+      t.equal(stripTerminalControls('\x1b[31mctor-str'), 'ctor-str');
+    } finally {
+      if (origSpecies) Object.defineProperty(Uint8Array, Symbol.species, origSpecies);
+      else delete (Uint8Array as unknown as Record<symbol, unknown>)[Symbol.species];
+      if (origCtor) Object.defineProperty(Uint8Array.prototype, 'constructor', origCtor);
+    }
+  });
 });
 
 describe('internal:runtime/untrusted-libc', () => {
