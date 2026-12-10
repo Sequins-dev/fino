@@ -811,6 +811,9 @@
       "internal:ffi/library": [
         "./js/internal/ffi/library.ts"
       ],
+      "internal:ffi/marshal": [
+        "./js/internal/ffi/marshal.ts"
+      ],
       "internal:file/bindings": [
         "./js/internal/file/bindings.ts"
       ],
@@ -930,6 +933,9 @@
       ],
       "internal:globals/urlpattern": [
         "./js/globals/urlpattern.ts"
+      ],
+      "internal:globals/webidl": [
+        "./js/internal/globals/webidl.ts"
       ],
       "internal:globals/websocket": [
         "./js/globals/websocket.ts"
@@ -1305,6 +1311,9 @@
       ],
       "internal:net/provider": [
         "./js/internal/net/provider.ts"
+      ],
+      "internal:net/punycode": [
+        "./js/internal/net/punycode.ts"
       ],
       "internal:net/quic/connection": [
         "./js/internal/net/quic/connection.ts"

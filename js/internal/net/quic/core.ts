@@ -59,6 +59,21 @@
  */
 import { Event, EventTarget } from '../../../globals/eventtarget.ts';
 import { decodeBase64, decodeHex, encodeHex } from 'fino:bytes';
+import {
+  copyFromPtr,
+  ptrAddress,
+  ptrField,
+  readI64,
+  readU32,
+  readU64,
+  writeAddress,
+  writeI64,
+  writePtr,
+  writePtrIfPresent,
+  writeU32,
+  writeU64,
+  writeU8,
+} from 'internal:ffi/marshal';
 import { encodeUtf8 } from '../../encoding.ts';
 import {
   BytesReader,
@@ -3140,55 +3155,21 @@ export class QuicAddressValidationCache {
     this.#entries.clear();
   }
 }
-export function writeU64(buf: ArrayBuffer | Uint8Array, off: number, value: bigint | number): void {
-  const dv = new DataView(
-    buf instanceof Uint8Array ? buf.buffer : buf,
-    buf instanceof Uint8Array ? buf.byteOffset : 0,
-  );
-  dv.setBigUint64(off, BigInt(value), true);
-}
-export function writeI64(buf: ArrayBuffer | Uint8Array, off: number, value: bigint | number): void {
-  const dv = new DataView(
-    buf instanceof Uint8Array ? buf.buffer : buf,
-    buf instanceof Uint8Array ? buf.byteOffset : 0,
-  );
-  dv.setBigInt64(off, BigInt(value), true);
-}
-export function writeU32(buf: ArrayBuffer | Uint8Array, off: number, value: number): void {
-  const dv = new DataView(
-    buf instanceof Uint8Array ? buf.buffer : buf,
-    buf instanceof Uint8Array ? buf.byteOffset : 0,
-  );
-  dv.setUint32(off, value, true);
-}
-export function writeU8(buf: ArrayBuffer | Uint8Array, off: number, value: number): void {
-  new Uint8Array(
-    buf instanceof Uint8Array ? buf.buffer : buf,
-    buf instanceof Uint8Array ? buf.byteOffset : 0,
-  )[off] = value;
-}
-export function readU64(buf: ArrayBuffer, off: number): bigint {
-  return new DataView(buf).getBigUint64(off, true);
-}
-export function readI64(buf: ArrayBuffer, off: number): bigint {
-  return new DataView(buf).getBigInt64(off, true);
-}
-export function readU32(buf: ArrayBuffer, off: number): number {
-  return new DataView(buf).getUint32(off, true);
-}
-export function ptrAddress(ptr: ArrayBuffer | null): bigint {
-  if (ptr === null) return 0n;
-  return new DataView(ptr).getBigUint64(0, true);
-}
-export function writePtr(buf: ArrayBuffer, off: number, ptr: ArrayBuffer | null): void {
-  writeU64(buf, off, ptrAddress(ptr));
-}
-export function writePtrIfPresent(buf: ArrayBuffer, off: number, ptr: ArrayBuffer | null): void {
-  if (off + 8 <= buf.byteLength) writePtr(buf, off, ptr);
-}
-export function writeAddress(buf: ArrayBuffer, off: number, address: bigint): void {
-  writeU64(buf, off, address);
-}
+export {
+  copyFromPtr,
+  ptrAddress,
+  ptrField,
+  readI64,
+  readU32,
+  readU64,
+  writeAddress,
+  writeI64,
+  writePtr,
+  writePtrIfPresent,
+  writeU32,
+  writeU64,
+  writeU8,
+};
 export const _compatibleVersionLists = new Map<string, Uint8Array>();
 export function compatibleVersionList(versions: readonly QuicVersion[]): Uint8Array {
   const key = versions.slice().sort().join(',');
@@ -3206,17 +3187,6 @@ export function compatibleVersionList(versions: readonly QuicVersion[]): Uint8Ar
   for (let i = 0; i < wireVersions.length; i++) view.setUint32(i * 4, wireVersions[i]!, true);
   _compatibleVersionLists.set(key, out);
   return out;
-}
-export function ptrField(buf: ArrayBuffer, off: number): ArrayBuffer | null {
-  const value = readU64(buf, off);
-  if (value === 0n) return null;
-  const out = new ArrayBuffer(8);
-  writeU64(out, 0, value);
-  return out;
-}
-export function copyFromPtr(ptr: ArrayBuffer | null, len: number): Uint8Array {
-  if (ptr === null || len === 0) return new Uint8Array();
-  return Pointer.copyFrom(ptr, len) as Uint8Array;
 }
 export function cidKey(cid: Uint8Array | string): string {
   if (typeof cid === 'string') return cid;

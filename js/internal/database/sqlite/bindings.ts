@@ -23,6 +23,7 @@
  */
 import { dlopen, Pointer } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
+import { cstr, readCStr } from 'internal:ffi/marshal';
 export { Pointer };
 const _SYMBOLS = {
   sqlite3_open_v2: {
@@ -904,36 +905,7 @@ export const SQLITE_FCNTL_FILESTAT = 45;
  *
  * @internal
  */
-export function cstr(s: string): Uint8Array {
-  const enc = new TextEncoder().encode(s);
-  const buf = new Uint8Array(enc.length + 1);
-  buf.set(enc);
-  return buf;
-}
-/**
- * Read a null-terminated C string from a fino pointer.
- *
- * The pointer is dereferenced with `Pointer.readU8` until a null byte is found.
- * Passing an invalid pointer is undefined at the FFI layer.
- *
- * ```typescript no_run
- * import { readCStr } from 'internal:database/sqlite/bindings';
- * const message = readCStr(ptr);
- * ```
- *
- * @internal
- */
-export function readCStr(ptr: ArrayBuffer): string {
-  const bytes: number[] = [];
-  let i = 0;
-  while (true) {
-    const b = Pointer.readU8(ptr, i);
-    if (b === 0) break;
-    bytes.push(b);
-    i++;
-  }
-  return new TextDecoder().decode(new Uint8Array(bytes));
-}
+export { cstr, readCStr };
 /**
  * Read the sqlite3 error message for a db handle.
  * `dbPtr` is the 8-byte fino pointer returned by open.

@@ -26,6 +26,7 @@
  *
  * Console Standard: https://console.spec.whatwg.org/
  */
+import { setMemberLength, setPrototypeToStringTag } from 'internal:globals/webidl';
 import { writeLine } from 'internal:runtime/libc';
 // ---------------------------------------------------------------------------
 // Value formatting
@@ -543,12 +544,7 @@ const console: Console = {
   },
 };
 Object.setPrototypeOf(console, Object.create(Object.prototype));
-Object.defineProperty(console, Symbol.toStringTag, {
-  value: 'console',
-  writable: false,
-  enumerable: false,
-  configurable: true,
-});
+setPrototypeToStringTag(console, 'console');
 for (const method of [
   'assert',
   'table',
@@ -559,12 +555,7 @@ for (const method of [
   'timeLog',
   'timeEnd',
 ] as const) {
-  Object.defineProperty(console[method], 'length', {
-    value: 0,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
+  setMemberLength(console, method, 0);
 }
 export default console;
 export { console };

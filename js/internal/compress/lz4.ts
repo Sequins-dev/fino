@@ -42,7 +42,7 @@
  */
 import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
-import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
+import { AbstractCompressionTransform, concat, type ByteInput } from './common.ts';
 /**
  * Options accepted by the LZ4 backend.
  *
@@ -246,10 +246,9 @@ export function lz4Decompress(data: ByteInput): Uint8Array {
  *
  * @internal
  */
-export class Lz4Compressor implements CompressionTransform {
+export class Lz4Compressor extends AbstractCompressionTransform {
   #lib = requireLz4();
   #cctx: Pointer;
-  #closed = false;
   #begun = false;
   /**
    * Create a compressor and allocate its native compression context.
@@ -259,6 +258,7 @@ export class Lz4Compressor implements CompressionTransform {
    * is unavailable or the context cannot be allocated.
    */
   constructor(_opts?: Lz4CompressionOptions) {
+    super();
     const ctxBuf = new ArrayBuffer(8);
     check(
       this.#lib,
@@ -267,9 +267,6 @@ export class Lz4Compressor implements CompressionTransform {
     );
     // The 8-byte buffer now holds the cctx pointer; reuse it as the pointer arg.
     this.#cctx = ctxBuf;
-  }
-  #assertOpen(): void {
-    if (this.#closed) throw new Error('compression stream is closed');
   }
   #begin(): Uint8Array[] {
     if (this.#begun) return [];
@@ -284,21 +281,8 @@ export class Lz4Compressor implements CompressionTransform {
     );
     return n > 0 ? [header.subarray(0, n).slice()] : [];
   }
-  /**
-   * Compress one chunk, returning zero or more output chunks.
-   *
-   * The first call also emits the frame header. An empty chunk is legal and
-   * produces at most the header. Because the native compressor accumulates
-   * data into full blocks, a call may return only the header — or nothing —
-   * until enough input has been buffered; `finish` flushes whatever remains.
-   *
-   * Throws if the stream is already closed or the native compressor reports
-   * an error.
-   */
-  write(chunk: ByteInput): Uint8Array[] {
-    this.#assertOpen();
+  protected doWrite(u8: Uint8Array): Uint8Array[] {
     const parts = this.#begin();
-    const u8 = toU8(chunk);
     if (u8.byteLength === 0) return parts;
     const bound = Number(this.#lib.symbols.LZ4F_compressBound(u8.byteLength, null));
     const out = new Uint8Array(bound);
@@ -314,76 +298,24 @@ export class Lz4Compressor implements CompressionTransform {
     if (n > 0) parts.push(out.subarray(0, n).slice());
     return parts;
   }
-  /**
-   * Finalize the frame and close the compressor.
-   *
-   * Flushes any buffered input plus the frame end mark, emitting the header
-   * first if nothing was ever written — so finishing an untouched compressor
-   * yields a well-formed empty frame. The native context is released even
-   * when the native call fails, and subsequent `write`/`finish` calls throw.
-   */
-  finish(): Uint8Array[] {
-    this.#assertOpen();
+  protected doFinish(): Uint8Array[] {
     const parts = this.#begin();
-    try {
-      const bound = Number(this.#lib.symbols.LZ4F_compressBound(0, null)) + 8;
-      const out = new Uint8Array(bound);
-      const n = Number(
-        check(
-          this.#lib,
-          BigInt(this.#lib.symbols.LZ4F_compressEnd(this.#cctx, out, bound, null)),
-          'LZ4F_compressEnd',
-        ),
-      );
-      if (n > 0) parts.push(out.subarray(0, n).slice());
-      return parts;
-    } finally {
-      this.close();
-    }
+    const bound = Number(this.#lib.symbols.LZ4F_compressBound(0, null)) + 8;
+    const out = new Uint8Array(bound);
+    const n = Number(
+      check(
+        this.#lib,
+        BigInt(this.#lib.symbols.LZ4F_compressEnd(this.#cctx, out, bound, null)),
+        'LZ4F_compressEnd',
+      ),
+    );
+    if (n > 0) parts.push(out.subarray(0, n).slice());
+    return parts;
   }
-  /**
-   * Compress an async stream of chunks into an async stream of frame bytes.
-   *
-   * Feeds each chunk of `source` through `write`, then yields the `finish`
-   * output. The compressor is closed in a `finally` block, so an error or an
-   * early-terminating consumer still frees the native context.
-   *
-   * ```ts no_run
-   * for await (const part of compressor.transform(chunks)) {
-   *   sink.write(part);
-   * }
-   * ```
-   */
-  async *transform(source: AsyncIterable<ByteInput>): AsyncGenerator<Uint8Array> {
-    try {
-      for await (const chunk of source) {
-        for (const part of this.write(chunk)) yield part;
-      }
-      for (const part of this.finish()) yield part;
-    } finally {
-      this.close();
-    }
-  }
-  /**
-   * Release the native compression context.
-   *
-   * Idempotent. `finish` and `transform` call this automatically; call it
-   * directly only when abandoning a stream mid-frame, in which case the
-   * output produced so far is not a complete frame.
-   */
-  close(): void {
-    if (this.#closed) return;
-    this.#closed = true;
+  protected override dispose(): void {
     try {
       this.#lib.symbols.LZ4F_freeCompressionContext(this.#cctx);
     } catch (_) {}
-  }
-  /**
-   * Disposes the compressor for `using` declarations by delegating to
-   * `close`.
-   */
-  [Symbol.dispose](): void {
-    this.close();
   }
 }
 /**
@@ -412,10 +344,9 @@ export class Lz4Compressor implements CompressionTransform {
  *
  * @internal
  */
-export class Lz4Decompressor implements CompressionTransform {
+export class Lz4Decompressor extends AbstractCompressionTransform {
   #lib = requireLz4();
   #dctx: Pointer;
-  #closed = false;
   #srcSizeBuf = new ArrayBuffer(8);
   #dstSizeBuf = new ArrayBuffer(8);
   #srcSizeDv = new DataView(this.#srcSizeBuf);
@@ -427,6 +358,7 @@ export class Lz4Decompressor implements CompressionTransform {
    * Throws if `liblz4` is unavailable or the context cannot be allocated.
    */
   constructor() {
+    super();
     const ctxBuf = new ArrayBuffer(8);
     check(
       this.#lib,
@@ -435,24 +367,7 @@ export class Lz4Decompressor implements CompressionTransform {
     );
     this.#dctx = ctxBuf;
   }
-  #assertOpen(): void {
-    if (this.#closed) throw new Error('compression stream is closed');
-  }
-  /**
-   * Decode one chunk of frame bytes, returning zero or more output chunks.
-   *
-   * A single call can span block, frame-header, and frame boundaries, so
-   * callers never need to align input with the frame structure. Returns an
-   * empty array when the bytes only advance internal state (for example a
-   * partial frame header). Output chunks are freshly copied and at most 64
-   * KiB each.
-   *
-   * Throws if the stream is closed or the data is not valid LZ4 Frame
-   * content.
-   */
-  write(chunk: ByteInput): Uint8Array[] {
-    this.#assertOpen();
-    const u8 = toU8(chunk);
+  protected doWrite(u8: Uint8Array): Uint8Array[] {
     const parts: Uint8Array[] = [];
     let offset = 0;
     // LZ4F_decompress consumes a prefix of the input each call; loop until the
@@ -484,60 +399,12 @@ export class Lz4Decompressor implements CompressionTransform {
     }
     return parts;
   }
-  /**
-   * Close the decompressor.
-   *
-   * Always returns an empty array — all decoded bytes come from `write`.
-   * Releases the native context without validating that the final frame
-   * terminated cleanly; callers that must detect truncation need to track
-   * expected sizes themselves. Subsequent `write`/`finish` calls throw.
-   */
-  finish(): Uint8Array[] {
-    this.#assertOpen();
-    this.close();
+  protected doFinish(): Uint8Array[] {
     return [];
   }
-  /**
-   * Decode an async stream of frame bytes into an async stream of output.
-   *
-   * Feeds each chunk of `source` through `write`, then finishes. The
-   * decompressor is closed in a `finally` block, so an error or an
-   * early-terminating consumer still frees the native context.
-   *
-   * ```ts no_run
-   * for await (const part of decoder.transform(frameChunks)) {
-   *   sink.write(part);
-   * }
-   * ```
-   */
-  async *transform(source: AsyncIterable<ByteInput>): AsyncGenerator<Uint8Array> {
-    try {
-      for await (const chunk of source) {
-        for (const part of this.write(chunk)) yield part;
-      }
-      for (const part of this.finish()) yield part;
-    } finally {
-      this.close();
-    }
-  }
-  /**
-   * Release the native decompression context.
-   *
-   * Idempotent. `finish` and `transform` call this automatically; call it
-   * directly only when abandoning a stream before the input is exhausted.
-   */
-  close(): void {
-    if (this.#closed) return;
-    this.#closed = true;
+  protected override dispose(): void {
     try {
       this.#lib.symbols.LZ4F_freeDecompressionContext(this.#dctx);
     } catch (_) {}
-  }
-  /**
-   * Disposes the decompressor for `using` declarations by delegating to
-   * `close`.
-   */
-  [Symbol.dispose](): void {
-    this.close();
   }
 }

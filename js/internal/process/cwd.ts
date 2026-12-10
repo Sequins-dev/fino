@@ -8,15 +8,9 @@
  *
  * @internal
  */
+import { cstr } from 'internal:ffi/marshal';
 import { lib } from 'internal:io/cwd';
-import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
-
-function cstr(value: string): ArrayBuffer {
-  const bytes = encodeUtf8(value);
-  const buffer = new Uint8Array(bytes.byteLength + 1);
-  buffer.set(bytes);
-  return buffer.buffer;
-}
+import { decodeUtf8 } from 'internal:encoding';
 
 function decodeBuffer(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);

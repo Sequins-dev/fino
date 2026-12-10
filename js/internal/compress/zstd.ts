@@ -40,7 +40,7 @@
  */
 import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
-import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
+import { AbstractCompressionTransform, concat, toU8, type ByteInput } from './common.ts';
 /**
  * Options accepted by the Zstandard compression entry points.
  *
@@ -249,8 +249,7 @@ export function zstdDecompress(data: ByteInput): Uint8Array {
  *
  * @internal
  */
-abstract class ZstdCodec implements CompressionTransform {
-  #closed = false;
+abstract class ZstdCodec extends AbstractCompressionTransform {
   protected chunkSize: number;
   protected outBuf: ArrayBuffer;
   protected outAddr: bigint;
@@ -259,6 +258,7 @@ abstract class ZstdCodec implements CompressionTransform {
   protected inDv = new DataView(this.inStruct);
   protected outDv = new DataView(this.outStruct);
   constructor(chunkSize: number) {
+    super();
     this.chunkSize = chunkSize;
     this.outBuf = new ArrayBuffer(chunkSize);
     this.outAddr = Pointer.addr(this.outBuf);
@@ -282,67 +282,6 @@ abstract class ZstdCodec implements CompressionTransform {
   protected takeOut(parts: Uint8Array[]): void {
     const produced = Number(this.outDv.getBigUint64(16, true));
     if (produced > 0) parts.push(new Uint8Array(this.outBuf, 0, produced).slice());
-  }
-  protected assertOpen(): void {
-    if (this.#closed) throw new Error('compression stream is closed');
-  }
-  /**
-   * Feed one chunk of input and return any output chunks produced.
-   */
-  abstract write(chunk: ByteInput): Uint8Array[];
-  /**
-   * Finalize the stream, returning any trailing output, and close the codec.
-   */
-  abstract finish(): Uint8Array[];
-  /**
-   * Pipe an async source of chunks through the codec.
-   *
-   * Yields every chunk produced by `write` for each input, then the chunks
-   * from `finish`. The codec is closed in a `finally` block, so native state
-   * is released even when the consumer breaks out early or the source throws
-   * — either way the codec is single-use.
-   *
-   * ```ts no_run
-   * import { ZstdCompressor } from 'internal:compress/zstd';
-   *
-   * async function* chunks() {
-   *   yield new TextEncoder().encode('hello ');
-   *   yield new TextEncoder().encode('world');
-   * }
-   * for await (const part of new ZstdCompressor().transform(chunks())) {
-   *   console.log(part.byteLength);
-   * }
-   * ```
-   */
-  async *transform(source: AsyncIterable<ByteInput>): AsyncGenerator<Uint8Array> {
-    try {
-      for await (const chunk of source) {
-        for (const part of this.write(chunk)) yield part;
-      }
-      for (const part of this.finish()) yield part;
-    } finally {
-      this.close();
-    }
-  }
-  /**
-   * Release the native Zstandard context.
-   *
-   * Idempotent: the first call frees the context and marks the codec closed;
-   * later calls return immediately. `finish` and `transform` close
-   * automatically, so an explicit `close` is only needed when abandoning a
-   * stream midway.
-   */
-  close(): void {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.dispose();
-  }
-  protected abstract dispose(): void;
-  /**
-   * Alias for `close` so codecs work with `using` declarations.
-   */
-  [Symbol.dispose](): void {
-    this.close();
   }
 }
 /**
@@ -403,9 +342,7 @@ export class ZstdCompressor extends ZstdCodec {
    * later `write` or in `finish`. Throws if the codec is closed or the
    * library reports an error.
    */
-  write(chunk: ByteInput): Uint8Array[] {
-    this.assertOpen();
-    const u8 = toU8(chunk);
+  protected doWrite(u8: Uint8Array): Uint8Array[] {
     this.setIn(u8);
     const parts: Uint8Array[] = [];
     while (this.inPos < this.inSize) {
@@ -426,44 +363,31 @@ export class ZstdCompressor extends ZstdCodec {
     }
     return parts;
   }
-  /**
-   * Flush buffered data, terminate the frame, and close the codec.
-   *
-   * Repeats `ZSTD_e_end` flushes until zstd reports the epilogue complete,
-   * so the returned chunks always end a well-formed frame. The codec is
-   * closed on the way out — including when an error is thrown — so a
-   * compressor cannot be reused after `finish`. Throws if already closed.
-   */
-  finish(): Uint8Array[] {
-    this.assertOpen();
+  protected doFinish(): Uint8Array[] {
     this.setIn(new Uint8Array(0));
     const parts: Uint8Array[] = [];
-    try {
-      let remaining;
-      do {
-        this.resetOut();
-        remaining = Number(
-          checkZstd(
-            this.#lib,
-            BigInt(
-              this.#lib.symbols.ZSTD_compressStream2(
-                this.#cctx,
-                this.outStruct,
-                this.inStruct,
-                ZSTD_E_END,
-              ),
+    let remaining;
+    do {
+      this.resetOut();
+      remaining = Number(
+        checkZstd(
+          this.#lib,
+          BigInt(
+            this.#lib.symbols.ZSTD_compressStream2(
+              this.#cctx,
+              this.outStruct,
+              this.inStruct,
+              ZSTD_E_END,
             ),
-            'ZSTD_compressStream2',
           ),
-        );
-        this.takeOut(parts);
-      } while (remaining !== 0);
-      return parts;
-    } finally {
-      this.close();
-    }
+          'ZSTD_compressStream2',
+        ),
+      );
+      this.takeOut(parts);
+    } while (remaining !== 0);
+    return parts;
   }
-  protected dispose(): void {
+  protected override dispose(): void {
     try {
       this.#lib.symbols.ZSTD_freeCCtx(this.#cctx);
     } catch (_) {}
@@ -519,9 +443,7 @@ export class ZstdDecompressor extends ZstdCodec {
    * chunks when the data expands well past the scratch buffer size. Throws
    * if the codec is closed or the input is not valid Zstandard data.
    */
-  write(chunk: ByteInput): Uint8Array[] {
-    this.assertOpen();
-    const u8 = toU8(chunk);
+  protected doWrite(u8: Uint8Array): Uint8Array[] {
     this.setIn(u8);
     const parts: Uint8Array[] = [];
     while (this.inPos < this.inSize) {
@@ -535,20 +457,10 @@ export class ZstdDecompressor extends ZstdCodec {
     }
     return parts;
   }
-  /**
-   * Close the codec and return an empty array.
-   *
-   * Decompression produces all output during `write`, so there is nothing to
-   * flush. No end-of-frame validation happens here: input truncated
-   * mid-frame is not reported as an error. Throws if the codec was already
-   * closed.
-   */
-  finish(): Uint8Array[] {
-    this.assertOpen();
-    this.close();
+  protected doFinish(): Uint8Array[] {
     return [];
   }
-  protected dispose(): void {
+  protected override dispose(): void {
     try {
       this.#lib.symbols.ZSTD_freeDCtx(this.#dctx);
     } catch (_) {}
