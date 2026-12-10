@@ -9,7 +9,7 @@ const nativeAdapter = (await import(
 async function withNativeFixture(
   sourcePath: string,
   mock: string,
-  visit: (module: any) => void,
+  visit: (module: any, ffi: any) => void,
   patch: (source: string) => string = (source) => source,
 ): Promise<void> {
   const fs = new DiskFileSystem();
@@ -22,7 +22,8 @@ async function withNativeFixture(
       .replace("from '../../../openssl.ts'", "from 'internal:openssl'");
     await fs.writeFile(`${dir}/ffi.ts`, new TextEncoder().encode(mock));
     await fs.writeFile(`${dir}/native.ts`, new TextEncoder().encode(source));
-    visit(await import(`${dir}/native.ts`));
+    const ffi = await import(`${dir}/ffi.ts`);
+    visit(await import(`${dir}/native.ts`), ffi);
   } finally {
     await fs.unlink(`${dir}/native.ts`).catch(() => {});
     await fs.unlink(`${dir}/ffi.ts`).catch(() => {});
@@ -46,6 +47,67 @@ const _cryptoPaths = ['crypto-a'];
 const _sslPaths = ['ssl-a', 'ssl-b'];
 `,
   );
+const fixtureProcess =
+  (mockOs: string, mockEnv: Record<string, string | undefined> = {}) =>
+  (source: string) =>
+    fixturePaths(source).replace(
+      "import { env, os } from 'internal:process';",
+      `const os = ${JSON.stringify(mockOs)};\nconst env: Record<string, string | undefined> = ${JSON.stringify(mockEnv)};`,
+    );
+const caVerifyMock =
+  mockHeader +
+  `
+const dec = new TextDecoder();
+function decodeCString(buf) {
+  if (buf === null || buf === undefined) return null;
+  const view = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const end = view.indexOf(0);
+  return dec.decode(end >= 0 ? view.subarray(0, end) : view);
+}
+export const events = [];
+export const state = {
+  defaultVerifyRc: 1,
+  workingFiles: new Set(),
+  workingDirs: new Set(),
+  errorQueue: [],
+};
+export function dlopen(path) {
+  const value = path === 'ssl-b' ? 2n : 1n;
+  return {
+    symbols: {
+      SSL_CTX_set_default_verify_paths: () => {
+        events.push('SSL_CTX_set_default_verify_paths');
+        if (state.defaultVerifyRc !== 1) state.errorQueue.push(1n);
+        return state.defaultVerifyRc;
+      },
+      SSL_CTX_load_verify_locations: (_ctx, fileBuf, dirBuf) => {
+        const file = decodeCString(fileBuf);
+        const dir = decodeCString(dirBuf);
+        events.push(\`load:\${file ?? 'null'}:\${dir ?? 'null'}\`);
+        if (file !== null && state.workingFiles.has(file)) return 1;
+        if (dir !== null && state.workingDirs.has(dir)) return 1;
+        state.errorQueue.push(2n);
+        return 0;
+      },
+      ERR_clear_error: () => {
+        events.push('ERR_clear_error');
+        state.errorQueue.length = 0;
+      },
+      ERR_get_error: () => {
+        events.push('ERR_get_error');
+        return state.errorQueue.length > 0 ? state.errorQueue.shift() : 0n;
+      },
+      ERR_error_string_n: (code, buf) => {
+        const msg = \`mock-err-\${code}\`;
+        const out = new Uint8Array(buf);
+        for (let i = 0; i < msg.length; i++) out[i] = msg.charCodeAt(i);
+        out[msg.length] = 0;
+      },
+    },
+    pointers: { SSL_new: address(value), SSL_CTX_new: address(value), EVP_PKEY_free: address(value) },
+  };
+}
+`;
 
 describe('internal OpenSSL loader', () => {
   it('rejects an adapter from a different OpenSSL instance before exposing native calls', async (t) => {
@@ -196,5 +258,263 @@ export function dlopen(path) {
       }
       t.notOk(candidates.includes(`lib${library}.dylib`), `omits bare lib${library}`);
     }
+  });
+
+  it('probes Linux CA bundle files in order, clears failed-probe errors, caches, and re-probes on failure', async (t) => {
+    await withNativeFixture(
+      'js/internal/openssl.ts',
+      caVerifyMock,
+      (module, ffi) => {
+        const ctx = {};
+        ffi.state.workingFiles.add('/etc/ssl/ca-bundle.pem');
+
+        module.sslCtxSetDefaultVerifyPaths(ctx);
+        t.deepEqual(ffi.events, [
+          'SSL_CTX_set_default_verify_paths',
+          'load:/etc/ssl/certs/ca-certificates.crt:null',
+          'ERR_clear_error',
+          'load:/etc/pki/tls/certs/ca-bundle.crt:null',
+          'ERR_clear_error',
+          'load:/etc/ssl/ca-bundle.pem:null',
+        ]);
+        t.equal(ffi.state.errorQueue.length, 0, 'failed probes leave the error queue empty');
+
+        // Second call uses the cached working bundle directly in a single load call.
+        ffi.events.length = 0;
+        module.sslCtxSetDefaultVerifyPaths(ctx);
+        t.deepEqual(ffi.events, [
+          'SSL_CTX_set_default_verify_paths',
+          'load:/etc/ssl/ca-bundle.pem:null',
+        ]);
+
+        // If the cached file later stops loading, clear the cache and re-probe.
+        ffi.events.length = 0;
+        ffi.state.workingFiles.clear();
+        ffi.state.workingFiles.add('/etc/ssl/cert.pem');
+        module.sslCtxSetDefaultVerifyPaths(ctx);
+        t.deepEqual(ffi.events, [
+          'SSL_CTX_set_default_verify_paths',
+          'load:/etc/ssl/ca-bundle.pem:null',
+          'ERR_clear_error',
+          'load:/etc/ssl/certs/ca-certificates.crt:null',
+          'ERR_clear_error',
+          'load:/etc/pki/tls/certs/ca-bundle.crt:null',
+          'ERR_clear_error',
+          'load:/etc/pki/tls/cacert.pem:null',
+          'ERR_clear_error',
+          'load:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:null',
+          'ERR_clear_error',
+          'load:/etc/ssl/cert.pem:null',
+        ]);
+        t.equal(ffi.state.errorQueue.length, 0, 're-probe clears errors after failed attempts');
+
+        // Subsequent call uses the newly cached file.
+        ffi.events.length = 0;
+        module.sslCtxSetDefaultVerifyPaths(ctx);
+        t.deepEqual(ffi.events, [
+          'SSL_CTX_set_default_verify_paths',
+          'load:/etc/ssl/cert.pem:null',
+        ]);
+      },
+      fixtureProcess('linux', {}),
+    );
+  });
+
+  it('skips Linux CA fallback probing when SSL_CERT_FILE or SSL_CERT_DIR is non-empty', async (t) => {
+    for (const envCase of [
+      { SSL_CERT_FILE: '/custom/ca.pem' },
+      { SSL_CERT_DIR: '/custom/certs' },
+      { SSL_CERT_FILE: '/custom/ca.pem', SSL_CERT_DIR: '/custom/certs' },
+    ]) {
+      await withNativeFixture(
+        'js/internal/openssl.ts',
+        caVerifyMock,
+        (module, ffi) => {
+          module.sslCtxSetDefaultVerifyPaths({});
+          t.deepEqual(
+            ffi.events,
+            ['SSL_CTX_set_default_verify_paths'],
+            `env ${JSON.stringify(envCase)} skips fallback probing`,
+          );
+        },
+        fixtureProcess('linux', envCase),
+      );
+    }
+
+    // Empty strings are treated as unset and still probe.
+    await withNativeFixture(
+      'js/internal/openssl.ts',
+      caVerifyMock,
+      (module, ffi) => {
+        ffi.state.workingFiles.add('/etc/ssl/certs/ca-certificates.crt');
+        module.sslCtxSetDefaultVerifyPaths({});
+        t.deepEqual(ffi.events, [
+          'SSL_CTX_set_default_verify_paths',
+          'load:/etc/ssl/certs/ca-certificates.crt:null',
+        ]);
+      },
+      fixtureProcess('linux', { SSL_CERT_FILE: '', SSL_CERT_DIR: '' }),
+    );
+  });
+
+  it('falls back to Linux CA directories when no bundle file loads', async (t) => {
+    await withNativeFixture(
+      'js/internal/openssl.ts',
+      caVerifyMock,
+      (module, ffi) => {
+        ffi.state.workingDirs.add('/etc/pki/tls/certs');
+        module.sslCtxSetDefaultVerifyPaths({});
+        t.deepEqual(ffi.events, [
+          'SSL_CTX_set_default_verify_paths',
+          'load:/etc/ssl/certs/ca-certificates.crt:null',
+          'ERR_clear_error',
+          'load:/etc/pki/tls/certs/ca-bundle.crt:null',
+          'ERR_clear_error',
+          'load:/etc/ssl/ca-bundle.pem:null',
+          'ERR_clear_error',
+          'load:/etc/pki/tls/cacert.pem:null',
+          'ERR_clear_error',
+          'load:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:null',
+          'ERR_clear_error',
+          'load:/etc/ssl/cert.pem:null',
+          'ERR_clear_error',
+          'load:/etc/certs/ca-certificates.crt:null',
+          'ERR_clear_error',
+          'load:null:/etc/ssl/certs',
+          'ERR_clear_error',
+          'load:null:/etc/pki/tls/certs',
+          'load:null:/etc/ca-certificates',
+          'ERR_clear_error',
+        ]);
+        t.equal(ffi.state.errorQueue.length, 0, 'failed directory probes clear the error queue');
+      },
+      fixtureProcess('linux', {}),
+    );
+  });
+
+  it('does not probe Linux CA paths on darwin and throws if default verify paths fail', async (t) => {
+    await withNativeFixture(
+      'js/internal/openssl.ts',
+      caVerifyMock,
+      (module, ffi) => {
+        module.sslCtxSetDefaultVerifyPaths({});
+        t.deepEqual(ffi.events, ['SSL_CTX_set_default_verify_paths']);
+
+        ffi.events.length = 0;
+        ffi.state.defaultVerifyRc = 0;
+        t.throws(
+          () => module.sslCtxSetDefaultVerifyPaths({}),
+          /SSL_CTX_set_default_verify_paths failed: mock-err-1/,
+        );
+        t.equal(ffi.state.errorQueue.length, 0, 'failure drains the OpenSSL error queue');
+      },
+      fixtureProcess('darwin', {}),
+    );
+  });
+
+  it('clears the OpenSSL error queue before SSL I/O calls and drains trailing errors in getErrorString', async (t) => {
+    await withNativeFixture(
+      'js/internal/openssl.ts',
+      mockHeader +
+        `
+export const events = [];
+export const errorQueue = [];
+export function dlopen() {
+  return {
+    symbols: {
+      ERR_clear_error: () => {
+        events.push('ERR_clear_error');
+        errorQueue.length = 0;
+      },
+      ERR_get_error: () => {
+        events.push('ERR_get_error');
+        return errorQueue.length > 0 ? errorQueue.shift() : 0n;
+      },
+      ERR_error_string_n: (code, buf) => {
+        const msg = \`err-\${code}\`;
+        const out = new Uint8Array(buf);
+        for (let i = 0; i < msg.length; i++) out[i] = msg.charCodeAt(i);
+        out[msg.length] = 0;
+      },
+      SSL_connect: () => {
+        events.push('SSL_connect');
+        return 1;
+      },
+      SSL_accept: () => {
+        events.push('SSL_accept');
+        return 1;
+      },
+      SSL_read: () => {
+        events.push('SSL_read');
+        return 4;
+      },
+      SSL_read_ex: (_ssl, _buf, _len, out) => {
+        events.push('SSL_read_ex');
+        new DataView(out).setBigUint64(0, 3n, true);
+        return 1;
+      },
+      SSL_write: () => {
+        events.push('SSL_write');
+        return 4;
+      },
+      SSL_write_ex2: (_ssl, _buf, _len, _flags, out) => {
+        events.push('SSL_write_ex2');
+        new DataView(out).setBigUint64(0, 4n, true);
+        return 1;
+      },
+      SSL_shutdown: () => {
+        events.push('SSL_shutdown');
+        return 1;
+      },
+      SSL_shutdown_ex: () => {
+        events.push('SSL_shutdown_ex');
+        return 1;
+      },
+    },
+    pointers: { SSL_new: address(1n), SSL_CTX_new: address(1n), EVP_PKEY_free: address(1n) },
+  };
+}
+`,
+      (module, ffi) => {
+        const ssl = {};
+        const buf = new ArrayBuffer(8);
+        t.equal(module.sslConnect(ssl), 1);
+        const acceptResult = module.sslAccept(ssl);
+        t.equal(typeof acceptResult, 'number', 'sslAccept returns a synchronous number');
+        t.equal(acceptResult, 1);
+        t.equal(module.sslRead(ssl, buf, 8), 4);
+        t.equal(module.sslReadEx(ssl, buf), 3);
+        t.equal(module.sslWrite(ssl, buf, 8), 4);
+        t.equal(module.sslWriteEx2(ssl, buf, true), 4);
+        t.equal(module.sslShutdown(ssl), 1);
+        t.equal(module.sslShutdownQuicRapid(ssl), 1);
+        t.deepEqual(ffi.events, [
+          'ERR_clear_error',
+          'SSL_connect',
+          'ERR_clear_error',
+          'SSL_accept',
+          'ERR_clear_error',
+          'SSL_read',
+          'ERR_clear_error',
+          'SSL_read_ex',
+          'ERR_clear_error',
+          'SSL_write',
+          'ERR_clear_error',
+          'SSL_write_ex2',
+          'ERR_clear_error',
+          'SSL_shutdown',
+          'ERR_clear_error',
+          'SSL_shutdown_ex',
+        ]);
+
+        // Stacked errors: getErrorString returns the primary error and drains the rest.
+        ffi.events.length = 0;
+        ffi.errorQueue.push(101n, 102n, 103n);
+        t.equal(module.getErrorString(), 'err-101');
+        t.equal(ffi.errorQueue.length, 0, 'getErrorString drains secondary queued errors');
+        t.equal(module.getErrorString(), 'no error');
+      },
+      fixturePaths,
+    );
   });
 });
