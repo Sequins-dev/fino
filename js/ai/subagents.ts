@@ -83,7 +83,8 @@
  * ```
  */
 import type { SteppableAgent } from 'fino:ai/agent';
-import { RealmAgent } from 'fino:ai/realm-agent';
+import { RealmAgent, type RealmAgentOptions } from 'fino:ai/realm-agent';
+import { ObjectCreate, ObjectHasOwn, defineIndex } from 'internal:primordials';
 import type { ImportMap, ImportRule } from 'fino:realm';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import type { Model, ModelMessage, Usage } from 'fino:ai/model';
@@ -519,20 +520,30 @@ export class SubagentPool {
         completeTool,
       });
     }
-    const agent = new RealmAgent({
-      entry: realm.entry,
-      input: {
-        id: child.record.id,
-        spec: structuredClone(child.record.spec),
-      } satisfies SubagentRealmInput,
-      tools: [completeTool],
-      ...(realm.overrides ? { overrides: realm.overrides } : {}),
-      ...(realm.process ? { process: true } : {}),
-      ...(realm.hostIo ? { hostIo: true } : {}),
-      ...(realm.stepTimeoutMs !== undefined ? { stepTimeoutMs: realm.stepTimeoutMs } : {}),
-      ...(realm.cancelGraceMs !== undefined ? { cancelGraceMs: realm.cancelGraceMs } : {}),
-      ...(realm.model ? { model: realm.model } : {}),
-    });
+    const agentOpts = ObjectCreate(null) as RealmAgentOptions;
+    agentOpts.entry = ObjectHasOwn(realm, 'entry') ? realm.entry : '';
+    agentOpts.input = {
+      id: child.record.id,
+      spec: structuredClone(child.record.spec),
+    } satisfies SubagentRealmInput;
+    const tools: Tool[] = [];
+    defineIndex(tools, 0, completeTool);
+    agentOpts.tools = tools;
+    if (ObjectHasOwn(realm, 'overrides') && realm.overrides !== undefined) {
+      agentOpts.overrides = realm.overrides;
+    }
+    agentOpts.process = ObjectHasOwn(realm, 'process') && realm.process === true;
+    agentOpts.hostIo = ObjectHasOwn(realm, 'hostIo') && realm.hostIo === true;
+    if (ObjectHasOwn(realm, 'stepTimeoutMs') && realm.stepTimeoutMs !== undefined) {
+      agentOpts.stepTimeoutMs = realm.stepTimeoutMs;
+    }
+    if (ObjectHasOwn(realm, 'cancelGraceMs') && realm.cancelGraceMs !== undefined) {
+      agentOpts.cancelGraceMs = realm.cancelGraceMs;
+    }
+    if (ObjectHasOwn(realm, 'model') && realm.model !== undefined) {
+      agentOpts.model = realm.model;
+    }
+    const agent = new RealmAgent(agentOpts);
     onRealm(agent);
     return agent;
   }

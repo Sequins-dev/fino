@@ -8,6 +8,9 @@
  * `internal:tty/sanitize`), and raw writes reach no other descriptor. The
  * process id reads as 1, matching the denied process family.
  *
+ * Sanitization operates directly on bytes with captured primordials, so
+ * prototype or global tampering inside the untrusted Realm cannot bypass it.
+ *
  * ```ts no_run
  * import { writeLine } from 'internal:runtime/untrusted-libc';
  *
@@ -16,9 +19,15 @@
  *
  * @internal
  */
-import * as host from 'internal:runtime/host-libc';
-import { stripTerminalControls } from 'internal:tty/sanitize';
-import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
+import { writeBytes as writeHostBytes } from 'internal:runtime/host-libc';
+import {
+  byteLengthOf,
+  encodeUtf8Primordial,
+  stripTerminalControlBytes,
+} from 'internal:tty/sanitize';
+import { StringCtor } from 'internal:primordials';
+
+const ErrorCtor = Error;
 
 /**
  * Write `bytes` to stdout (1) or stderr (2) without terminal control
@@ -28,10 +37,16 @@ import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
  */
 export function writeBytes(fd: number, bytes: Uint8Array): number {
   if (fd !== 1 && fd !== 2) {
-    throw new Error(`internal:runtime/untrusted-libc — write to descriptor ${fd} is unavailable`);
+    throw new ErrorCtor(
+      `internal:runtime/untrusted-libc — write to descriptor ${fd} is unavailable`,
+    );
   }
-  host.writeBytes(fd, encodeUtf8(stripTerminalControls(decodeUtf8(bytes))));
-  return bytes.length;
+  const inputLen = byteLengthOf(bytes);
+  const sanitized = stripTerminalControlBytes(bytes);
+  if (byteLengthOf(sanitized) > 0) {
+    writeHostBytes(fd, sanitized);
+  }
+  return inputLen;
 }
 
 /**
@@ -41,7 +56,7 @@ export function writeBytes(fd: number, bytes: Uint8Array): number {
  * @internal
  */
 export function writeLine(fd: number, str: string): void {
-  writeBytes(fd, encodeUtf8(str + '\n'));
+  writeBytes(fd, encodeUtf8Primordial(StringCtor(str) + '\n'));
 }
 
 /**
@@ -51,7 +66,7 @@ export function writeLine(fd: number, str: string): void {
  * @internal
  */
 export function printfRaw(str: string): void {
-  writeBytes(1, encodeUtf8(str));
+  writeBytes(1, encodeUtf8Primordial(StringCtor(str)));
 }
 
 /**
@@ -70,7 +85,7 @@ export function getpid(): number {
  * @internal
  */
 export function freeNative(_pointer: ArrayBuffer): never {
-  throw new Error('internal:runtime/untrusted-libc — freeNative is unavailable');
+  throw new ErrorCtor('internal:runtime/untrusted-libc — freeNative is unavailable');
 }
 
 export { close, onlineProcessors } from 'internal:runtime/host-libc';

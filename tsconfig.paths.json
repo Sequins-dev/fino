@@ -778,6 +778,12 @@
       "internal:database/sqlite/vfs": [
         "./js/internal/database/sqlite/vfs.ts"
       ],
+      "internal:denied/broadcast": [
+        "./js/internal/denied/broadcast.ts"
+      ],
+      "internal:denied/realm-native": [
+        "./js/internal/denied/realm-native.ts"
+      ],
       "internal:diagnostics": [
         "./js/internal/diagnostics.ts"
       ],
@@ -942,12 +948,6 @@
       ],
       "internal:gpu/vulkan": [
         "./js/internal/gpu/vulkan.ts"
-      ],
-      "internal:guest/denied/broadcast": [
-        "./js/internal/guest/denied/broadcast.ts"
-      ],
-      "internal:guest/denied/realm-native": [
-        "./js/internal/guest/denied/realm-native.ts"
       ],
       "internal:guest/io/cwd": [
         "./js/internal/guest/io/cwd.ts"

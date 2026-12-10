@@ -177,7 +177,7 @@ import {
   BroadcastChannel,
 } from '../globals/global.ts';
 import { FileReaderSync } from '../globals/blob.ts';
-import { createParentPort, type RealmPort } from 'internal:realm/transport-port';
+import { createParentPort, postControl, type RealmPort } from 'internal:realm/transport-port';
 import { getWakeReadFd } from 'internal:thread-port';
 interface StackFrame {
   getFileName?(): string | null;
@@ -625,11 +625,11 @@ if (_childEntry) {
             ),
           ).then(
             function _callOk(result: unknown) {
-              _childPort!._postControl(EnvelopeKind.CallResult, 0, result);
+              postControl(_childPort!, EnvelopeKind.CallResult, 0, result);
               _childDone = true;
             },
             function _callErr(err: unknown) {
-              _childPort!._postControl(EnvelopeKind.CallError, 0, {
+              postControl(_childPort!, EnvelopeKind.CallError, 0, {
                 message: String(err),
                 name: err instanceof Error ? err.name : undefined,
                 stack: err instanceof Error ? err.stack : undefined,
@@ -700,7 +700,7 @@ if (_childEntry) {
         await finishRealmCoverage(
           _childPort === undefined
             ? undefined
-            : (shard: unknown) => _childPort._postControl(EnvelopeKind.Coverage, 0, shard),
+            : (shard: unknown) => postControl(_childPort, EnvelopeKind.Coverage, 0, shard),
         );
       } catch (err) {
         if (!_entryFailed) {

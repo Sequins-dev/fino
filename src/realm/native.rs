@@ -34,6 +34,7 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "mintEntryToken",
         "releaseEntryToken",
         "authorizeRealm",
+        "getGrantStdioPolicy",
         "releaseRealmGrant",
         "importAsUser",
     ]
@@ -101,6 +102,12 @@ fn eval_steps<'a>(
     crate::set_fn!(
         scope,
         module,
+        "getGrantStdioPolicy",
+        authority::get_grant_stdio_policy
+    );
+    crate::set_fn!(
+        scope,
+        module,
         "releaseRealmGrant",
         authority::release_realm_grant
     );
@@ -119,6 +126,7 @@ pub fn create_authority_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Loca
         "mintEntryToken",
         "releaseEntryToken",
         "authorizeRealm",
+        "getGrantStdioPolicy",
         "releaseRealmGrant",
         "importAsUser",
     ]
@@ -144,6 +152,12 @@ fn eval_authority_steps<'a>(
         authority::release_entry_token
     );
     crate::set_fn!(scope, module, "authorizeRealm", authority::authorize_realm);
+    crate::set_fn!(
+        scope,
+        module,
+        "getGrantStdioPolicy",
+        authority::get_grant_stdio_policy
+    );
     crate::set_fn!(
         scope,
         module,

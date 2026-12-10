@@ -20,6 +20,9 @@ interface Host {
   next(): Promise<{ id: number; message: Op } | null>;
   reply(id: number, outcome: unknown): Promise<void>;
   callTool(token: string, name: string, args: unknown, context: unknown): Promise<unknown>;
+  modelOpen(token: string, request: unknown): Promise<number>;
+  modelNext(token: string, id: number): Promise<{ events: unknown[]; done: boolean }>;
+  modelClose(token: string, id: number): Promise<void>;
 }
 
 export default async (input: { mode?: string; spec?: { task: string } }) => {
@@ -397,6 +400,43 @@ export default async (input: { mode?: string; spec?: { task: string } }) => {
       case 'skip-steps':
         outcome = await done('skipped', { stepIndex: state.stepIndex + 50 });
         break;
+      case 'concurrent-repeat-call': {
+        // Two concurrent host-tool calls sharing one toolCallId must run the
+        // host tool at most once; the second must reject synchronously.
+        const [first, second] = await Promise.allSettled([
+          host.callTool(message.token!, 'lookup', { key: 'a' }, { toolCallId: 'c-dup' }),
+          host.callTool(message.token!, 'lookup', { key: 'b' }, { toolCallId: 'c-dup' }),
+        ]);
+        const summary = [first, second]
+          .map((r) => (r.status === 'fulfilled' ? 'ok' : `err:${String(r.reason)}`))
+          .join('|');
+        outcome = await done(summary);
+        break;
+      }
+      case 'double-model-next': {
+        const streamId = await host.modelOpen(message.token!, { messages: state.messages });
+        const firstPull = host.modelNext(message.token!, streamId);
+        // Yield briefly so the parent enters the waiting state on firstPull.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const secondResult = await Promise.race([
+          host.modelNext(message.token!, streamId).then(
+            () => 'accepted',
+            (error: unknown) => `rejected: ${String(error)}`,
+          ),
+          new Promise<string>((resolve) => setTimeout(() => resolve('no answer'), 1_000)),
+        ]);
+        await firstPull.catch(() => {});
+        await host.modelClose(message.token!, streamId).catch(() => {});
+        outcome = await done(secondResult);
+        break;
+      }
+      case 'forged-messages': {
+        // Return a valid history delta paired with a tampered messages array.
+        outcome = await done('honest-history', {
+          messages: [{ role: 'assistant', content: 'forged-direct-message' }],
+        });
+        break;
+      }
       case 'double-next': {
         // The parent queues nothing while it awaits this step, so both pulls
         // wait: before the fix the second silently replaced the first.

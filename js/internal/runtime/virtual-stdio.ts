@@ -28,16 +28,12 @@
 // these rules that specifier names this module.
 import { lib as host } from 'internal:io/stream';
 import { EnvelopeKind } from 'internal:realm/envelope';
+import { postControlEvenIfClosed } from 'internal:realm/transport-port';
 import type { ImportRule } from 'fino:realm';
 
-/** The control surface of this Realm's link to its owner, when it has one. */
-interface OwnerLink {
-  _postControlEvenIfClosed(kind: number, correlation: number, message: unknown): void;
-}
-
 /** This Realm's link to the Realm that created it, or `undefined` at the root. */
-function ownerLink(): OwnerLink | undefined {
-  return (globalThis as { realmPort?: OwnerLink }).realmPort;
+function ownerLink(): unknown {
+  return (globalThis as { realmPort?: unknown }).realmPort;
 }
 
 /** Forward one write to the owning Realm; `false` when there is no usable link. */
@@ -45,7 +41,7 @@ function forward(fd: 1 | 2, bytes: Uint8Array): boolean {
   const link = ownerLink();
   if (link === undefined) return false;
   try {
-    link._postControlEvenIfClosed(EnvelopeKind.Stdio, fd, bytes);
+    postControlEvenIfClosed(link, EnvelopeKind.Stdio, fd, bytes);
     return true;
   } catch {
     return false;

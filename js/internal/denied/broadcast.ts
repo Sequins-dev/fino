@@ -1,5 +1,5 @@
 /**
- * internal:guest/denied/broadcast — fail-closed `internal:broadcast` for
+ * internal:denied/broadcast — fail-closed `internal:broadcast` for
  * untrusted Realms.
  *
  * The `denied-host` recipe remaps `internal:broadcast` to this module so

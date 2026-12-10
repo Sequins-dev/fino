@@ -177,13 +177,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:guest/io/process", "internal/guest/io/process"),
     source_builtin!("internal:guest/io/spawn", "internal/guest/io/spawn"),
     source_builtin!("internal:guest/io/security", "internal/guest/io/security"),
+    source_builtin!("internal:denied/broadcast", "internal/denied/broadcast"),
     source_builtin!(
-        "internal:guest/denied/broadcast",
-        "internal/guest/denied/broadcast"
-    ),
-    source_builtin!(
-        "internal:guest/denied/realm-native",
-        "internal/guest/denied/realm-native"
+        "internal:denied/realm-native",
+        "internal/denied/realm-native"
     ),
     source_builtin!("internal:guest/sim/file", "internal/guest/sim/file"),
     source_builtin!("fino:sim", "sim"),

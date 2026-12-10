@@ -1182,6 +1182,11 @@ declare module 'internal:realm-native' {
     reusable?: boolean,
   ): string;
   /** Discard a grant that will not be used again. */
+  /**
+   * Return the stdio forwarding policy for an unspent grant: 0 (ignore),
+   * 1 (forward verbatim), or 2 (sanitize control sequences before forwarding).
+   */
+  export function getGrantStdioPolicy(grant: string): 0 | 1 | 2;
   export function releaseRealmGrant(grant: string): void;
   /**
    * Dynamically import `specifier` with user authority and no referrer.
@@ -1208,6 +1213,7 @@ declare module 'internal:realm-authority' {
     entryToken?: string,
     reusable?: boolean,
   ): string;
+  export function getGrantStdioPolicy(grant: string): 0 | 1 | 2;
   export function releaseRealmGrant(grant: string): void;
   export function importAsUser(specifier: string): Promise<Record<string, unknown>>;
 }

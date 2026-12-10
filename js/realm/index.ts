@@ -51,6 +51,7 @@ import {
   getProcessSocketFd,
   killProcessContext,
   authorizeRealm,
+  getGrantStdioPolicy,
   releaseEntryToken,
   releaseRealmGrant,
 } from 'internal:realm-native';
@@ -77,9 +78,13 @@ import { MessagePort, type MessageEvent } from '../globals/messaging.ts';
 import {
   createSandboxPort,
   createScheduledPort,
+  hasControlChannel,
+  postControl,
+  postControlEvenIfClosed,
   RealmPort,
   type RealmLink,
 } from 'internal:realm/transport-port';
+import { byteLengthOf, stripTerminalControlBytes } from 'internal:tty/sanitize';
 import {
   cwd,
   type ProcessSandboxNetworkRule,
@@ -886,10 +891,9 @@ function _getOrCreateRpcRegistry(
     _addControlHandler?(
       handler: (envelope: { kind: number; correlation: number }, value: unknown) => boolean,
     ): () => void;
-    _postControl?(kind: number, correlation: number, message: unknown): void;
   };
   const reply = (kind: number, correlation: number, message: unknown): void => {
-    control._postControl?.(kind, correlation, message);
+    if (hasControlChannel(port)) postControl(port, kind as Envelope['kind'], correlation, message);
   };
   const fail = (correlation: number, error: unknown): void => {
     reply(EnvelopeKind.RpcResponse, correlation, { error: String(error) });
@@ -1045,16 +1049,14 @@ function _registerHandle(
   };
 }
 function _sendResult(
-  port: {
-    _postControl?(kind: number, correlation: number, message: unknown): void;
-  },
+  port: object,
   reg: Map<string, _RpcEntry>,
   reqId: number,
   result: unknown,
 ): void {
   const payload =
     result instanceof FacadeHandle ? { result: _registerHandle(reg, result) } : { result };
-  port._postControl?.(EnvelopeKind.RpcResponse, reqId, payload);
+  if (hasControlChannel(port)) postControl(port, EnvelopeKind.RpcResponse, reqId, payload);
 }
 /**
  * Public facade exposed to a child realm as a synthetic module.
@@ -2343,6 +2345,7 @@ export class Realm<F extends RealmFn = RealmFn> {
   #channelWork = new SerialExecutor();
   /** First failure among `#channelWork` writes, reported at the completion barrier. @internal */
   #channelFailure: { error: unknown } | null = null;
+  #stdioPolicy: 0 | 1 | 2 = 0;
   /**
    * Wait for every channel write accepted so far, then report the first failure.
    *
@@ -2365,10 +2368,20 @@ export class Realm<F extends RealmFn = RealmFn> {
     port: RealmPort | ProcessPort,
     coverage: CoverageRealmContext | undefined,
   ): void {
+    const stdioPolicy = this.#stdioPolicy;
     port._addControlHandler((envelope: Envelope, value: unknown) => {
       if (envelope.kind !== EnvelopeKind.Stdio) return false;
-      if (value instanceof Uint8Array && value.byteLength > 0) {
-        stdio.symbols.write(envelope.correlation === 2 ? 2 : 1, value, value.byteLength);
+      // Only children whose import rules actually route stdio through
+      // `internal:runtime/virtual-stdio` may forward stdout/stderr frames, and
+      // untrusted (`denied-host`) children have every frame sanitized in the
+      // parent before it reaches host or buffered stdio.
+      if (stdioPolicy === 0) return true;
+      if (value instanceof Uint8Array) {
+        const bytes = stdioPolicy === 2 ? stripTerminalControlBytes(value) : value;
+        const len = byteLengthOf(bytes);
+        if (len > 0) {
+          stdio.symbols.write(envelope.correlation === 2 ? 2 : 1, bytes, len);
+        }
       }
       return true;
     });
@@ -2680,6 +2693,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       if (!opts.remote) {
         grant = authorizeRealm(opts.entry, wireRules, entryToken, watch);
         this.#grant = grant;
+        this.#stdioPolicy = getGrantStdioPolicy(grant);
       }
       if (opts.remote) {
         const cluster = getCluster();
@@ -2997,7 +3011,7 @@ export class Realm<F extends RealmFn = RealmFn> {
           return true;
         });
         port.start();
-        port._postControl(EnvelopeKind.Call, 0, _callPayload(args, message));
+        postControl(port, EnvelopeKind.Call, 0, _callPayload(args, message));
         void this.#scheduledCompletion!.then(
           () => {
             if (settled) return;
@@ -3056,7 +3070,7 @@ export class Realm<F extends RealmFn = RealmFn> {
             });
             clusterPort.addEventListener('message', handler as any);
             clusterPort.start();
-            clusterPort._postControl(EnvelopeKind.Call, 0, _callPayload(args, message));
+            postControl(clusterPort, EnvelopeKind.Call, 0, _callPayload(args, message));
           }),
       );
     } else {
@@ -3078,7 +3092,7 @@ export class Realm<F extends RealmFn = RealmFn> {
           return true;
         });
         port.start();
-        port._postControl(EnvelopeKind.Call, 0, _callPayload(args, message));
+        postControl(port, EnvelopeKind.Call, 0, _callPayload(args, message));
       });
     }
     return base.finally(() => {
@@ -3135,7 +3149,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       // Forcing interrupts execution so the thread is released.
       if (options.force === true) forceScheduledRealm(this.#handle);
     } else if (this.#kind === 'remote') {
-      (this.port as ClusterPort)._postControl(EnvelopeKind.Terminate, 0, null);
+      postControl(this.port as ClusterPort, EnvelopeKind.Terminate, 0, null);
       this.port.close();
     } else if (this.#kind === 'sandbox' && options.force === true) {
       forceSandboxContext(this.#handle);
@@ -3163,7 +3177,7 @@ export class Realm<F extends RealmFn = RealmFn> {
    */
   #postTerminate(port: RealmPort): void {
     if (this.#exited) return;
-    port._postControlEvenIfClosed(EnvelopeKind.Terminate, 0, null);
+    postControlEvenIfClosed(port, EnvelopeKind.Terminate, 0, null);
   }
   /**
    * Explicit resource management hook.

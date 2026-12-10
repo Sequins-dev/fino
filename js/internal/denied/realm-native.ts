@@ -1,5 +1,5 @@
 /**
- * internal:guest/denied/realm-native — fail-closed process and sandbox Realm
+ * internal:denied/realm-native — fail-closed process and sandbox Realm
  * bindings for untrusted Realms.
  *
  * The `denied-host` recipe remaps `internal:realm-native` to this module.
@@ -13,6 +13,7 @@ import { deniedPrimitive } from 'internal:io/denied';
 
 export {
   authorizeRealm,
+  getGrantStdioPolicy,
   importAsUser,
   mintEntryToken,
   releaseEntryToken,

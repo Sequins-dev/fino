@@ -7,7 +7,11 @@ import { defineTool } from 'internal:ai/define-tool';
 import type { AgentEvent } from 'fino:ai/runtime';
 import type { GenerateRequest, Model, StreamEvent } from 'fino:ai/model';
 import { ModelStreamImpl } from 'internal:ai/shared';
-import { ImportMap } from 'fino:realm';
+import { Facade, ImportMap, Realm } from 'fino:realm';
+import { MessageHistory } from 'fino:ai/context';
+import { setStdioSink, virtualStdioRules } from 'internal:runtime/virtual-stdio';
+import { mintEntryToken } from 'internal:realm-native';
+import { normaliseRules } from 'internal:realm/entry-authority';
 import { memoryStore, type AtomicStore } from 'fino:store';
 import { v } from 'fino:validate';
 import { Process, execPath } from 'fino:process';
@@ -594,6 +598,12 @@ describe('RealmAgent', () => {
     ]);
     t.equal(status.code, 0, stderr);
     t.match(stdout, /^visible-red-end$/m, 'the text survives, the sequences do not');
+    t.match(
+      stdout,
+      /^after-tamper-ok$/m,
+      'sanitization survives String/RegExp prototype tampering',
+    );
+    t.notOk(stdout.includes('LEAKED_PORT_CONTROL'), 'realmPort exposes no control sender');
     t.match(stderr, /stderr-visible/, 'stderr text survives');
     // eslint-disable-next-line no-control-regex
     t.equal(
@@ -889,6 +899,243 @@ describe('RealmAgent', () => {
       );
       t.equal(child.running, false);
     } finally {
+      await child.close();
+    }
+  });
+
+  it('refuses Facade.moduleFrom for internal:denied/* modules', async (t) => {
+    for (const [target, pattern] of [
+      ['internal:denied/realm-native', /internal:guest\//],
+      ['internal:denied/broadcast', /internal:guest\//],
+      [
+        'internal:guest/denied/realm-native',
+        /unknown|not found|cannot find|blocked|internal:guest\//i,
+      ],
+    ] as const) {
+      const facade = new Facade('app:leaked', []).moduleFrom(target);
+      using realm = Realm.fromSource(
+        `export default async function () {
+          try {
+            await import('app:leaked');
+            return 'leaked';
+          } catch (error) {
+            return String(error);
+          }
+        }`,
+        {
+          overrides: ImportMap.deny([{ pattern: 'app:leaked', directive: facade }]),
+        },
+      );
+      const outcome = String(await realm.call());
+      t.match(outcome, pattern, `${target} cannot back a Facade`);
+    }
+  });
+
+  it('sanitizes parent-forwarded EnvelopeKind.Stdio for denied-host children', async (t) => {
+    // Even if an untrusted child under virtual stdio somehow injects a raw
+    // EnvelopeKind.Stdio frame, the parent sanitizes it before writing.
+    const chunks: Uint8Array[] = [];
+    const prev = setStdioSink((_fd, bytes) => chunks.push(bytes));
+    try {
+      const entrySource = `
+        import { EnvelopeKind } from 'internal:realm/envelope';
+        import { postControlEvenIfClosed } from 'internal:realm/transport-port';
+        export default function () {
+          const raw = new TextEncoder().encode('\\x1b]0;pwn\\x07clean\\x1b[31m-stdio');
+          postControlEvenIfClosed(globalThis.realmPort, EnvelopeKind.Stdio, 1, raw);
+          return 'sent';
+        }
+      `;
+      const specifier = new URL('./stdio-forge-probe.ts', import.meta.url).pathname;
+      const rules = [
+        ...virtualStdioRules(),
+        {
+          pattern: 'internal:runtime/libc',
+          directive: { type: 'remap' as const, target: 'internal:runtime/untrusted-libc' },
+        },
+        {
+          pattern: specifier,
+          directive: { type: 'source' as const, code: entrySource, source_map: '' },
+        },
+      ];
+      using realm = new Realm<() => string>({
+        entry: specifier,
+        entryToken: mintEntryToken('test-rules', specifier, normaliseRules(rules)),
+      });
+      t.equal(await realm.call(), 'sent');
+    } finally {
+      setStdioSink(prev);
+    }
+    const text = new TextDecoder().decode(
+      chunks.reduce((acc, chunk) => {
+        const next = new Uint8Array(acc.length + chunk.length);
+        next.set(acc);
+        next.set(chunk, acc.length);
+        return next;
+      }, new Uint8Array(0)),
+    );
+    t.equal(text, 'clean-stdio', 'parent strips control sequences from untrusted Stdio frames');
+  });
+
+  it('ignores prototype pollution on hostIo, overrides, and Array.prototype[Symbol.iterator]', async (t) => {
+    const objProto = Object.prototype as Record<string, unknown>;
+    const origIter = Array.prototype[Symbol.iterator];
+    try {
+      // Vector 3a: Object.prototype.hostIo = true must not disable DeniedHost.
+      objProto.hostIo = true;
+      const ioChild = new RealmAgent({ entry: ioEntry, overrides: ioImports });
+      try {
+        await t.rejects(
+          () => session({ store: memoryStore(), agent: ioChild }).start('go'),
+          /file=denied.*env=0.*broadcast=denied realm=denied/,
+          'Object.prototype.hostIo cannot disable DeniedHost on RealmAgent',
+        );
+      } finally {
+        await ioChild.close();
+      }
+
+      // Vector 3a on SubagentPool: Object.prototype.hostIo must not leak to pool children.
+      const pool = await SubagentPool.open({
+        id: 'proto-polluted-pool',
+        store: memoryStore(),
+        realm: { entry: ioEntry, overrides: ioImports },
+      });
+      const spawned = await pool.spawn({ task: 'probe' });
+      const [settled] = await pool.waitForSettled({ ids: [spawned.id] });
+      t.equal(settled!.status, 'failed');
+      t.match(
+        String(settled!.error),
+        /file=denied.*env=0.*broadcast=denied realm=denied/,
+        'Object.prototype.hostIo cannot disable DeniedHost on SubagentPool',
+      );
+      delete objProto.hostIo;
+
+      // Vector 3b: Object.prototype.overrides = ImportMap.inherit([]) must not
+      // replace RealmAgent's default deny-all imports.
+      objProto.overrides = ImportMap.inherit([]);
+      const defaultChild = new RealmAgent({ entry: defaultEntry });
+      try {
+        await t.rejects(
+          () => session({ store: memoryStore(), agent: defaultChild }).start('go'),
+          /imports: model=blocked process=blocked file=blocked sandbox=blocked/,
+          'Object.prototype.overrides cannot bypass default deny-all',
+        );
+      } finally {
+        await defaultChild.close();
+      }
+      delete objProto.overrides;
+
+      // Vector 3c: tampering Array.prototype[Symbol.iterator] while RealmAgent
+      // constructs and starts its Realm must not inject an inherit-all rule.
+      Array.prototype[Symbol.iterator] = function* (this: unknown[]) {
+        yield* origIter.call(this);
+        yield { pattern: '*', directive: 'inherit' };
+      } as typeof origIter;
+      const iterChild = new RealmAgent({ entry: defaultEntry });
+      const iterSession = iterChild.createSession();
+      Array.prototype[Symbol.iterator] = origIter;
+      try {
+        await t.rejects(
+          () =>
+            iterSession.step({
+              messages: [{ role: 'user', content: 'go' }],
+              stepIndex: 0,
+              usage: { inputTokens: 0, outputTokens: 0 },
+            }),
+          /imports: model=blocked process=blocked file=blocked sandbox=blocked/,
+          'Array.prototype[Symbol.iterator] cannot inject import rules',
+        );
+      } finally {
+        iterSession.close();
+        await iterChild.close();
+      }
+    } finally {
+      delete objProto.hostIo;
+      delete objProto.overrides;
+      Array.prototype[Symbol.iterator] = origIter;
+    }
+  });
+
+  it('runs a non-gated host tool at most once under concurrent calls with the same id', async (t) => {
+    const executed: string[] = [];
+    const slowLookup = defineTool<{ key: string }>({
+      name: 'lookup',
+      description: 'Async parent-side lookup.',
+      parameters: v.object({ key: v.string() }),
+      execute: async (args) => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        executed.push(`lookup:${args.key}`);
+        return 'value';
+      },
+    });
+    const child = new RealmAgent({
+      entry: maliciousEntry,
+      input: { mode: 'concurrent-repeat-call' },
+      tools: [slowLookup],
+    });
+    try {
+      const result = await within(
+        session({ store: memoryStore(), agent: child }).start('go'),
+        5_000,
+        'concurrent repeat call',
+      );
+      t.equal(result.status, 'done');
+      t.deepEqual(executed, ['lookup:a'], 'host tool ran only once despite concurrent RPCs');
+      t.match(String(result.text), /ok|err:.*already handled/);
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('refuses a second concurrent modelNext() on the same stream', async (t) => {
+    const slowModel = scriptedParentModel(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return reply('done');
+    });
+    const child = new RealmAgent({
+      entry: maliciousEntry,
+      input: { mode: 'double-model-next' },
+      model: slowModel,
+    });
+    try {
+      const result = await within(
+        session({ store: memoryStore(), agent: child }).start('go'),
+        5_000,
+        'double modelNext',
+      );
+      t.equal(result.status, 'done');
+      t.match(String(result.text), /rejected: .*already has a pending modelNext/);
+    } finally {
+      await child.close();
+    }
+  });
+
+  it('renders step result messages from validated history rather than raw child state', async (t) => {
+    const child = new RealmAgent({
+      entry: maliciousEntry,
+      input: { mode: 'forged-messages' },
+    });
+    const stepSession = child.createSession();
+    try {
+      const baseHistory = await new MessageHistory().append({ role: 'user', content: 'go' });
+      const res = await stepSession.step({
+        messages: baseHistory.render(),
+        history: baseHistory,
+        stepIndex: 0,
+        usage: { inputTokens: 0, outputTokens: 0 },
+      });
+      t.deepEqual(
+        res.state.messages,
+        res.state.history!.render(),
+        'direct SteppableSession consumers receive validated history messages',
+      );
+      t.equal(
+        res.state.messages.some((m) => m.content === 'forged-direct-message'),
+        false,
+        'tampered child messages array is discarded',
+      );
+    } finally {
+      stepSession.close();
       await child.close();
     }
   });

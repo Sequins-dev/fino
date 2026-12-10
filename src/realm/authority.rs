@@ -20,7 +20,8 @@ use std::borrow::Cow;
 
 use crate::state::{
     EntryAuthority, EntryGrant, EntryPolicy, EntryRecipe, ImportDirective, ImportPattern,
-    ImportRule, creator_view, get_state, resolve_directive, unattributed_rules,
+    ImportRule, creator_view, get_state, resolve_directive, resolve_directive_ignoring_blocks,
+    unattributed_rules,
 };
 
 /// A failure while authorizing: either a JavaScript exception is already
@@ -634,13 +635,13 @@ fn recipe_parts(recipe: EntryRecipe) -> (String, Vec<ImportRule>, EntryAuthority
             rules.push(rule(
                 ImportPattern::Exact("internal:broadcast".to_string()),
                 ImportDirective::Remap {
-                    target: "internal:guest/denied/broadcast".to_string(),
+                    target: "internal:denied/broadcast".to_string(),
                 },
             ));
             rules.push(rule(
                 ImportPattern::Exact("internal:realm-native".to_string()),
                 ImportDirective::Remap {
-                    target: "internal:guest/denied/realm-native".to_string(),
+                    target: "internal:denied/realm-native".to_string(),
                 },
             ));
             rules.push(rule(
@@ -848,6 +849,49 @@ pub(crate) fn take_grant(
             .ok_or("unknown or spent Realm grant")?
     };
     Ok((grant.rules, grant.policy))
+}
+
+const UNTRUSTED_LIBC: &str = "internal:runtime/untrusted-libc";
+
+/// Stdio forwarding policy for a child Realm's merged rule list:
+/// `0` — ignore forwarded `EnvelopeKind.Stdio` frames (virtual stdio inactive);
+/// `1` — forward `EnvelopeKind.Stdio` verbatim (trusted virtual-stdio child);
+/// `2` — strip terminal control sequences before forwarding (untrusted child
+///       with virtual stdio active).
+pub(crate) fn stdio_policy_for_rules(rules: &[ImportRule]) -> i32 {
+    let has_virtual_stdio = matches!(
+        resolve_directive_ignoring_blocks(rules, None, STDIO),
+        Some(ImportDirective::Remap { target }) if target == VIRTUAL_STDIO
+    );
+    if !has_virtual_stdio {
+        return 0;
+    }
+    let untrusted = matches!(
+        resolve_directive_ignoring_blocks(rules, None, "internal:runtime/libc"),
+        Some(ImportDirective::Remap { target }) if target == UNTRUSTED_LIBC
+    );
+    if untrusted { 2 } else { 1 }
+}
+
+/// `getGrantStdioPolicy(grant)` — return `0`, `1`, or `2` for an unspent grant.
+pub(crate) fn get_grant_stdio_policy(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let grant = args.get(0);
+    if !grant.is_string() {
+        rv.set(v8::Integer::new(scope, 0).into());
+        return;
+    }
+    let id = grant.to_rust_string_lossy(scope);
+    let policy = get_state(scope)
+        .borrow()
+        .entry_grants
+        .get(&id)
+        .map(|entry| stdio_policy_for_rules(&entry.rules))
+        .unwrap_or(0);
+    rv.set(v8::Integer::new(scope, policy).into());
 }
 
 /// `releaseRealmGrant(grant)` — discard a grant that will not be used again.
@@ -1324,15 +1368,36 @@ mod tests {
         ));
         assert!(matches!(
             resolve_directive(&merged, None, "internal:broadcast"),
-            Some(ImportDirective::Remap { target }) if target == "internal:guest/denied/broadcast"
+            Some(ImportDirective::Remap { target }) if target == "internal:denied/broadcast"
         ));
         assert!(matches!(
             resolve_directive(&merged, None, "internal:realm-native"),
-            Some(ImportDirective::Remap { target }) if target == "internal:guest/denied/realm-native"
+            Some(ImportDirective::Remap { target }) if target == "internal:denied/realm-native"
         ));
         assert!(matches!(
             resolve_directive(&merged, None, "internal:runtime/libc"),
             Some(ImportDirective::Remap { target }) if target == "internal:runtime/untrusted-libc"
         ));
+        // Without virtual stdio, forwarded Stdio frames are ignored (0).
+        assert_eq!(stdio_policy_for_rules(&merged), 0);
+        // With virtual stdio alone, trusted children forward verbatim (1).
+        let (_, worker_rules, _, _) = recipe_parts(EntryRecipe::TestWorker);
+        assert_eq!(stdio_policy_for_rules(&worker_rules), 1);
+        // With both virtual stdio and DeniedHost, parent sanitizes Stdio (2).
+        let (_, denied_prefix, _, _) = recipe_parts(EntryRecipe::DeniedHost {
+            entry: "/app/agent.ts".to_string(),
+        });
+        let mut denied_with_blocks = denied_prefix.clone();
+        denied_with_blocks.push(block("*"));
+        denied_with_blocks.push(block("internal:io/stdio"));
+        denied_with_blocks.push(block("internal:runtime/libc"));
+        let combined = merge_child_rules(
+            &worker_rules,
+            denied_with_blocks,
+            denied_prefix.len(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(stdio_policy_for_rules(&combined), 2);
     }
 }

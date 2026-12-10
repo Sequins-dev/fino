@@ -16,14 +16,42 @@
  *
  * The `denied-host` recipe also remaps the native primitives that reach past a
  * Realm without an io family — the process-wide `BroadcastChannel` registry
- * (`internal:guest/denied/broadcast`) and the bindings that spawn process and
- * sandbox Realms (`internal:guest/denied/realm-native`) — and routes `console`
+ * (`internal:denied/broadcast`) and the bindings that spawn process and
+ * sandbox Realms (`internal:denied/realm-native`) — and routes `console`
  * output through `internal:runtime/untrusted-libc`, which strips terminal
  * control sequences.
  *
  * @internal
  */
 import { os, arch } from 'internal:process';
+import {
+  ObjectCreate,
+  ObjectFreeze,
+  ObjectHasOwn,
+  ObjectKeys,
+  StringPrototypeSlice,
+  StringPrototypeStartsWith,
+} from 'internal:primordials';
+
+const { bind, call } = Function.prototype;
+const uncurry = bind.bind(call) as <F extends (this: never, ...args: never[]) => unknown>(
+  fn: F,
+) => F extends (this: infer T, ...args: infer A) => infer R ? (self: T, ...args: A) => R : never;
+
+const ErrorCtor = Error;
+const MapCtor = Map;
+const MapPrototypeGet = uncurry(Map.prototype.get) as <K, V>(
+  map: Map<K, V>,
+  key: K,
+) => V | undefined;
+const MapPrototypeSet = uncurry(Map.prototype.set) as <K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+) => Map<K, V>;
+const ProxyCtor = Proxy;
+const ReflectGet = Reflect.get;
+const Uint8ArrayCtor = Uint8Array;
 
 /**
  * Native modules outside the io families that reach past a Realm, mapped to
@@ -33,15 +61,15 @@ import { os, arch } from 'internal:process';
  *
  * @internal
  */
-export const DENIED_REALM_PRIMITIVES: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  'internal:broadcast': Object.freeze([
+export const DENIED_REALM_PRIMITIVES: Readonly<Record<string, readonly string[]>> = ObjectFreeze({
+  'internal:broadcast': ObjectFreeze([
     'subscribe',
     'publish',
     'receive',
     'unsubscribe',
     'wakeSubscriber',
   ]),
-  'internal:realm-native': Object.freeze([
+  'internal:realm-native': ObjectFreeze([
     'createSandboxContext',
     'stepSandboxContext',
     'forceSandboxContext',
@@ -101,7 +129,7 @@ export interface DeniedIoExports {
 }
 
 /** The replacement exports for one boundary, keyed by `owner` and `place`. */
-const families = new Map<string, DeniedIoExports>();
+const families = new MapCtor<string, DeniedIoExports>();
 
 /**
  * The fail-closed exports for a boundary. Denied operations throw
@@ -111,26 +139,38 @@ const families = new Map<string, DeniedIoExports>();
  */
 export function deniedIo(owner: string, place: string): DeniedIoExports {
   const key = `${owner}\0${place}`;
-  const cached = families.get(key);
+  const cached = MapPrototypeGet(families, key);
   if (cached) return cached;
   const unavailable = (operation: string): never => {
-    throw new Error(`${owner} — ${operation} is unavailable in ${place}`);
+    throw new ErrorCtor(`${owner} — ${operation} is unavailable in ${place}`);
   };
   // A library whose every symbol throws, except the fixed observations given.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const denied = (family: string, fixed: Symbols = {}): any =>
-    Object.freeze({
-      symbols: new Proxy(fixed, {
-        get(target, name) {
-          if (typeof name === 'symbol' || Object.hasOwn(target, name)) {
-            return Reflect.get(target, name);
-          }
-          return () => unavailable(`${family}.${name}`);
-        },
-      }),
-      close() {},
-    });
-  const exports: DeniedIoExports = Object.freeze({
+  const denied = (family: string, fixed?: Symbols): any => {
+    const target = ObjectCreate(null) as Symbols;
+    if (fixed !== undefined) {
+      const keys = ObjectKeys(fixed);
+      for (let i = 0; i < keys.length; i++) {
+        const name = keys[i]!;
+        target[name] = fixed[name]!;
+      }
+    }
+    const handler = ObjectCreate(null) as ProxyHandler<Symbols>;
+    handler.get = (obj, name) => {
+      if (typeof name === 'symbol' || ObjectHasOwn(obj, name)) {
+        return ReflectGet(obj, name);
+      }
+      return () => unavailable(`${family}.${name}`);
+    };
+    const symbols = new ProxyCtor(target, handler);
+    const lib = ObjectCreate(null) as { symbols: Symbols; close(): void };
+    lib.symbols = symbols;
+    lib.close = () => {};
+    return ObjectFreeze(lib);
+  };
+  const emptyArgs = ObjectFreeze([]) as readonly string[] as string[];
+  const emptyEnv = ObjectFreeze(ObjectCreate(null) as Record<string, string>);
+  const exports: DeniedIoExports = ObjectFreeze({
     fileLib: denied('file'),
     watchLib: denied('watch'),
     streamLib: denied('stream'),
@@ -142,15 +182,17 @@ export function deniedIo(owner: string, place: string): DeniedIoExports {
     ptyLib: denied('pty'),
     cwdLib: denied('cwd', {
       getcwd(buffer: ArrayBuffer) {
-        new Uint8Array(buffer).set([47, 0]);
+        const view = new Uint8ArrayCtor(buffer);
+        view[0] = 47;
+        view[1] = 0;
         return buffer;
       },
     }),
-    processInfo: Object.freeze({
+    processInfo: ObjectFreeze({
       os,
       arch,
-      args: Object.freeze([]) as readonly string[] as string[],
-      env: Object.freeze({}) as Record<string, string>,
+      args: emptyArgs,
+      env: emptyEnv,
       execPath: '',
     }),
     processLib: denied('process', { getpid: () => 1, getppid: () => 0 }),
@@ -162,7 +204,7 @@ export function deniedIo(owner: string, place: string): DeniedIoExports {
     securityLib: denied('security'),
     securityErrnoLib: null,
   });
-  families.set(key, exports);
+  MapPrototypeSet(families, key, exports);
   return exports;
 }
 
@@ -177,15 +219,18 @@ export function deniedPrimitive(
   place: string,
   specifier: string,
 ): Record<string, () => never> {
-  const label = specifier.replace(/^internal:/, '');
-  return Object.freeze(
-    Object.fromEntries(
-      (DENIED_REALM_PRIMITIVES[specifier] ?? []).map((name) => [
-        name,
-        (): never => {
-          throw new Error(`${owner} — ${label}.${name} is unavailable in ${place}`);
-        },
-      ]),
-    ),
-  );
+  const label = StringPrototypeStartsWith(specifier, 'internal:')
+    ? StringPrototypeSlice(specifier, 'internal:'.length)
+    : specifier;
+  const out = ObjectCreate(null) as Record<string, () => never>;
+  const names = ObjectHasOwn(DENIED_REALM_PRIMITIVES, specifier)
+    ? DENIED_REALM_PRIMITIVES[specifier]!
+    : [];
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i]!;
+    out[name] = (): never => {
+      throw new ErrorCtor(`${owner} — ${label}.${name} is unavailable in ${place}`);
+    };
+  }
+  return ObjectFreeze(out);
 }

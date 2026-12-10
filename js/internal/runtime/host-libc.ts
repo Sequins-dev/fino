@@ -81,6 +81,7 @@ import { dlopen } from 'fino:ffi';
 import type { DynamicLibrary } from 'fino:ffi';
 import { os } from 'internal:process';
 import { lib as stdio } from 'internal:io/stdio';
+import { byteLengthOf } from 'internal:tty/sanitize';
 import { encodeUtf8 } from '../encoding.ts';
 // ---------------------------------------------------------------------------
 // Platform library path
@@ -189,8 +190,9 @@ export function onlineProcessors(): number {
  * ```
  */
 export function writeBytes(fd: number, bytes: Uint8Array): number {
-  if (fd === 1 || fd === 2) return Number(stdio.symbols.write(fd, bytes, bytes.length));
-  return Number(_lib.symbols.write(fd, bytes, bytes.length));
+  const len = byteLengthOf(bytes);
+  if (fd === 1 || fd === 2) return Number(stdio.symbols.write(fd, bytes, len));
+  return Number(_lib.symbols.write(fd, bytes, len));
 }
 /**
  * Encode a string to UTF-8, append a newline, and write it to a descriptor.

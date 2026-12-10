@@ -112,8 +112,18 @@ import type {
 } from 'fino:ai/model';
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { Context } from 'fino:context';
-import { Facade, ImportMap, Realm, type ImportRule } from 'fino:realm';
+import { Facade, ImportMap, Realm, type ImportRule, type RealmOptions } from 'fino:realm';
 import { mintEntryToken, releaseEntryToken } from 'internal:realm-native';
+import {
+  ArrayIsArray,
+  ObjectCreate,
+  ObjectHasOwn,
+  ReflectApply,
+  defineIndex,
+  structuredClone as cloneValue,
+} from 'internal:primordials';
+
+const ImportMapPrototypeToRules = ImportMap.prototype.toRules;
 
 const HOST_SPECIFIER = 'fino:ai/realm-agent/host';
 const DEFAULT_STEP_TIMEOUT_MS = 10 * 60_000;
@@ -598,43 +608,62 @@ export class RealmAgent implements SteppableAgent {
 
   /** Validate options. The Realm starts lazily with the first session. */
   constructor(opts: RealmAgentOptions) {
-    if (typeof opts.entry !== 'string' || opts.entry.length === 0) {
+    if (opts === null || typeof opts !== 'object') {
+      throw new TypeError('RealmAgent options must be an object');
+    }
+    // Snapshot every own option into a null-prototype object so prototype
+    // pollution (e.g. `Object.prototype.hostIo = true` or
+    // `Object.prototype.overrides = ImportMap.inherit([])`) cannot alter
+    // isolation or defaults.
+    const snap = ObjectCreate(null) as RealmAgentOptions;
+    const entry = ObjectHasOwn(opts, 'entry') ? opts.entry : undefined;
+    if (typeof entry !== 'string' || entry.length === 0) {
       throw new TypeError('RealmAgent entry must be a non-empty module path');
     }
-    this.#opts = { ...opts };
-    this.#stepTimeoutMs = durationOption(
-      'stepTimeoutMs',
-      opts.stepTimeoutMs,
-      DEFAULT_STEP_TIMEOUT_MS,
-    );
-    this.#cancelGraceMs = durationOption(
-      'cancelGraceMs',
-      opts.cancelGraceMs,
-      DEFAULT_CANCEL_GRACE_MS,
-    );
-    this.#hostTools = new Map();
-    for (const hostTool of opts.tools ?? []) {
-      if (this.#hostTools.has(hostTool.name)) {
-        throw new Error(`Duplicate host tool: ${hostTool.name}`);
-      }
-      this.#hostTools.set(hostTool.name, hostTool);
+    snap.entry = entry;
+    if (ObjectHasOwn(opts, 'input')) snap.input = opts.input;
+    if (ObjectHasOwn(opts, 'overrides') && opts.overrides !== undefined) {
+      snap.overrides = opts.overrides;
     }
-    this.#descriptors = [...this.#hostTools.values()].map((hostTool) => ({
-      name: hostTool.name,
-      description: hostTool.description ?? '',
-      parameters: structuredClone(hostTool.parameters),
-      requiresApproval: hostTool.requiresApproval,
-      ...(hostTool.risk !== undefined ? { risk: hostTool.risk } : {}),
-      sideEffects: hostTool.sideEffects,
-    }));
-    const model = opts.model;
-    this.#model = model
+    snap.hostIo = ObjectHasOwn(opts, 'hostIo') && opts.hostIo === true;
+    snap.process = ObjectHasOwn(opts, 'process') && opts.process === true;
+    const rawStepTimeout = ObjectHasOwn(opts, 'stepTimeoutMs') ? opts.stepTimeoutMs : undefined;
+    const rawCancelGrace = ObjectHasOwn(opts, 'cancelGraceMs') ? opts.cancelGraceMs : undefined;
+    const rawTools = ObjectHasOwn(opts, 'tools') ? opts.tools : undefined;
+    const rawModel = ObjectHasOwn(opts, 'model') ? opts.model : undefined;
+    if (rawStepTimeout !== undefined) snap.stepTimeoutMs = rawStepTimeout;
+    if (rawCancelGrace !== undefined) snap.cancelGraceMs = rawCancelGrace;
+    if (rawModel !== undefined) snap.model = rawModel;
+    this.#opts = snap;
+    this.#stepTimeoutMs = durationOption('stepTimeoutMs', rawStepTimeout, DEFAULT_STEP_TIMEOUT_MS);
+    this.#cancelGraceMs = durationOption('cancelGraceMs', rawCancelGrace, DEFAULT_CANCEL_GRACE_MS);
+    this.#hostTools = new Map();
+    const descriptors: HostToolDescriptor[] = [];
+    if (rawTools !== undefined && ArrayIsArray(rawTools)) {
+      for (let i = 0; i < rawTools.length; i++) {
+        const hostTool = rawTools[i]!;
+        if (this.#hostTools.has(hostTool.name)) {
+          throw new Error(`Duplicate host tool: ${hostTool.name}`);
+        }
+        this.#hostTools.set(hostTool.name, hostTool);
+        defineIndex(descriptors, descriptors.length, {
+          name: hostTool.name,
+          description: hostTool.description ?? '',
+          parameters: cloneValue(hostTool.parameters),
+          requiresApproval: hostTool.requiresApproval,
+          ...(hostTool.risk !== undefined ? { risk: hostTool.risk } : {}),
+          sideEffects: hostTool.sideEffects,
+        });
+      }
+    }
+    this.#descriptors = descriptors;
+    this.#model = rawModel
       ? {
-          ...(model.id !== undefined ? { id: model.id } : {}),
-          name: model.name,
-          ...(model.provider !== undefined ? { provider: model.provider } : {}),
-          ...(model.capabilities !== undefined
-            ? { capabilities: structuredClone(model.capabilities) }
+          ...(rawModel.id !== undefined ? { id: rawModel.id } : {}),
+          name: rawModel.name,
+          ...(rawModel.provider !== undefined ? { provider: rawModel.provider } : {}),
+          ...(rawModel.capabilities !== undefined
+            ? { capabilities: cloneValue(rawModel.capabilities) }
             : {}),
         }
       : null;
@@ -829,6 +858,9 @@ export class RealmAgent implements SteppableAgent {
   async #pullStream(token: string, id: number): Promise<{ events: StreamEvent[]; done: boolean }> {
     const stream = this.#streams.get(id);
     if (!stream || stream.token !== token) throw new Error('Unknown model stream');
+    if (stream.wake !== undefined) {
+      throw new Error('RealmAgent child already has a pending modelNext()');
+    }
     while (stream.events.length === 0 && !stream.done) {
       await new Promise<void>((resolve) => (stream.wake = resolve));
       stream.wake = undefined;
@@ -927,23 +959,53 @@ export class RealmAgent implements SteppableAgent {
         if (stale()) return;
         if (this.#streams.get(Number(id))?.token === String(token)) this.#closeStream(Number(id));
       });
-    const base = this.#opts.overrides ?? ImportMap.deny([...REALM_AGENT_IMPORTS]);
-    const rules = Array.isArray(base) ? base : base.toRules();
-    const overrides = new ImportMap([...rules, { pattern: HOST_SPECIFIER, directive: host }]);
+    // Build the rule array with indexed loops and `defineIndex` so tampered
+    // `Array.prototype[Symbol.iterator]` or `Array.prototype[0]` setters cannot
+    // inject or drop import rules.
+    const rules: ImportRule[] = [];
+    const base = this.#opts.overrides;
+    if (base === undefined) {
+      const denyAll = ObjectCreate(null) as ImportRule;
+      denyAll.pattern = '*';
+      denyAll.directive = 'block';
+      defineIndex(rules, rules.length, denyAll);
+      for (let i = 0; i < REALM_AGENT_IMPORTS.length; i++) {
+        defineIndex(rules, rules.length, REALM_AGENT_IMPORTS[i]!);
+      }
+    } else if (ArrayIsArray(base)) {
+      for (let i = 0; i < base.length; i++) {
+        if (ObjectHasOwn(base, i)) defineIndex(rules, rules.length, base[i]!);
+      }
+    } else {
+      const mapRules = ReflectApply(ImportMapPrototypeToRules, base, []);
+      for (let i = 0; i < mapRules.length; i++) {
+        if (ObjectHasOwn(mapRules, i)) defineIndex(rules, rules.length, mapRules[i]!);
+      }
+    }
+    const hostRule = ObjectCreate(null) as ImportRule;
+    hostRule.pattern = HOST_SPECIFIER;
+    hostRule.directive = host;
+    defineIndex(rules, rules.length, hostRule);
+    // Build a null-prototype RealmOptions object before minting the entry
+    // token so prototype pollution cannot supply Realm mode flags.
+    const realmOptions = ObjectCreate(null) as RealmOptions;
+    realmOptions.entry = this.#opts.entry;
+    realmOptions.overrides = rules;
+    realmOptions.process = this.#opts.process === true;
+    realmOptions.remote = false;
+    realmOptions.watch = false;
+    realmOptions.repl = false;
+    realmOptions.otlpEndpoint = false;
     // When hostIo is not opted in, select the runtime's `denied-host` recipe so
     // Rust installs the fail-closed host I/O, broadcast, process/sandbox Realm,
     // and untrusted-libc remaps ahead of caller overrides and keeps them even
     // across `ImportMap.inherit(...)`.
     const entryToken =
       this.#opts.hostIo === true ? undefined : mintEntryToken('denied-host', this.#opts.entry);
+    if (entryToken !== undefined) realmOptions.entryToken = entryToken;
     const realm = (() => {
       try {
-        return new Realm<Serve>({
-          entry: this.#opts.entry,
-          overrides,
-          ...(entryToken === undefined ? {} : { entryToken }),
-          ...(this.#opts.process ? { process: true } : {}),
-        });
+        return new Realm<Serve>(realmOptions);
       } catch (error) {
         if (entryToken !== undefined) releaseEntryToken(entryToken);
         throw error;
@@ -1056,6 +1118,8 @@ class RealmAgentSession implements SteppableSession {
   #approved: ToolApprovalRequest | undefined;
   /** Parent-recorded identity of the step in flight. */
   #step: ActiveStep | undefined;
+  /** Call ids already claimed during the step in flight (guards concurrent RPCs). */
+  #claimedCalls = new Set<string>();
   /** What the parent produced for each host-tool call during the step in flight. */
   #hostCalls = new Map<string, HostCallOutcome>();
   #closed = false;
@@ -1089,11 +1153,13 @@ class RealmAgentSession implements SteppableSession {
     this.#onEvent?.(event);
   }
 
-  /** Refuse a second host-tool call under a call id already handled in this step. */
+  /** Refuse a second host-tool call under a call id already claimed or handled in this step. */
   claimHostCall(toolCallId: string | undefined): void {
-    if (toolCallId !== undefined && this.#hostCalls.has(toolCallId)) {
+    if (toolCallId === undefined) return;
+    if (this.#claimedCalls.has(toolCallId) || this.#hostCalls.has(toolCallId)) {
       throw new Error(`Host tool call ${toolCallId} was already handled`);
     }
+    this.#claimedCalls.add(toolCallId);
   }
 
   /** Record what the parent produced for a host-tool call, the only result the step may record. */
@@ -1179,6 +1245,7 @@ class RealmAgentSession implements SteppableSession {
     const stepScope = new AbortController();
     this.#active = stepScope.signal;
     this.#approved = approved;
+    this.#claimedCalls = new Set();
     this.#hostCalls = new Map();
     this.#onEvent = state.onEvent;
     const history = state.history;
@@ -1225,7 +1292,7 @@ class RealmAgentSession implements SteppableSession {
         : history;
       this.childRevision = nextHistory?.revisionId;
       const next: AgentState = {
-        messages: result.state.messages,
+        messages: nextHistory ? nextHistory.render() : result.state.messages,
         stepIndex: result.state.stepIndex,
         usage: result.state.usage,
         ...(result.state.cost !== undefined ? { cost: result.state.cost } : {}),
@@ -1253,6 +1320,7 @@ class RealmAgentSession implements SteppableSession {
       this.#step = undefined;
       this.#active = undefined;
       this.#approved = undefined;
+      this.#claimedCalls = new Set();
       this.#hostCalls = new Map();
       this.#onEvent = undefined;
     }

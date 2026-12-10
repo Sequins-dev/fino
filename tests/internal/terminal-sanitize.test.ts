@@ -3,7 +3,7 @@
  * text, and internal:runtime/untrusted-libc applies it to console output.
  */
 import { describe, it } from 'fino:test/test';
-import { stripTerminalControls } from 'internal:tty/sanitize';
+import { stripTerminalControlBytes, stripTerminalControls } from 'internal:tty/sanitize';
 import { freeNative, getpid, writeBytes } from 'internal:runtime/untrusted-libc';
 
 describe('stripTerminalControls', () => {
@@ -31,6 +31,29 @@ describe('stripTerminalControls', () => {
     t.equal(stripTerminalControls('a\rb\bc\x00d\x7fe\x85f'), 'abcdef');
     t.equal(stripTerminalControls('tab\there\nnext line'), 'tab\there\nnext line');
     t.equal(stripTerminalControls('café — 日本 🎉'), 'café — 日本 🎉');
+  });
+
+  it('strips raw 8-bit C1 bytes and resists String/RegExp prototype tampering', (t) => {
+    // Raw 0x9b (8-bit CSI) followed by "2J" around ASCII "ab".
+    const raw = new Uint8Array([0x61, 0x9b, 0x32, 0x4a, 0x62]);
+    t.deepEqual([...stripTerminalControlBytes(raw)], [0x61, 0x62]);
+
+    const origReplace = String.prototype.replace;
+    const origRegExpReplace = RegExp.prototype[Symbol.replace];
+    try {
+      String.prototype.replace = function () {
+        return String(this);
+      };
+      RegExp.prototype[Symbol.replace] = function (s: string) {
+        return String(s);
+      };
+      t.equal(stripTerminalControls('\x1b]0;title\x07safe\x1b[31m!'), 'safe!');
+      const utf8 = new TextEncoder().encode('\x1b]52;c;YQ==\x07café\x9b2J🎉');
+      t.equal(new TextDecoder().decode(stripTerminalControlBytes(utf8)), 'café🎉');
+    } finally {
+      String.prototype.replace = origReplace;
+      RegExp.prototype[Symbol.replace] = origRegExpReplace;
+    }
   });
 });
 
