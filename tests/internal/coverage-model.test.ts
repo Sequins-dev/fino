@@ -1,5 +1,9 @@
 import { describe, it } from 'fino:test/test';
+import { DiskFileSystem } from 'fino:file';
+import { env } from 'fino:process';
 import {
+  CoverageReport,
+  CoverageRun,
   aggregateCoverageShards,
   coverageMetric,
   decodeSourceMapMappings,
@@ -180,5 +184,37 @@ describe('coverage model', () => {
       artifact.warnings.some((warning) => warning.startsWith('realm-b:')),
       'Realm warnings retain their origin',
     );
+  });
+
+  it('runs end-to-end shard lifecycle via CoverageRun and queries via CoverageReport', async (t) => {
+    const fs = new DiskFileSystem();
+    const dir = `${env.TMPDIR ?? '/tmp'}/fino-cov-run-${crypto.randomUUID()}`;
+    const outPath = `${dir}/nested/coverage.json`;
+    try {
+      const run = await CoverageRun.prepare(outPath);
+      const placeholderRealm = shard('realm-a', 0).realm;
+      run.writePlaceholderSync({ ...placeholderRealm, status: 'missing' });
+      const initial = await run.readShards();
+      t.equal(initial.length, 1);
+      t.equal(initial[0]!.realm.status, 'missing');
+
+      await run.writeShard(shard('realm-a', 3));
+      const summary = await run.finish('1.0.0');
+      t.equal(summary.complete, true);
+      t.equal(summary.realmCount, 1);
+      t.equal(summary.incompleteRealmCount, 0);
+
+      const report = await CoverageReport.read(outPath);
+      t.ok(report.summaryText().includes('coverage complete'));
+      t.equal(report.findFile('value.ts').path, 'src/value.ts');
+      t.equal(report.selectFiles(undefined).length, 1);
+      t.equal(report.selectFiles('src/value.ts').length, 1);
+      const lcov = report.lcov();
+      t.ok(lcov.includes('SF:'));
+      t.ok(lcov.includes('DA:1,3'));
+      t.ok(lcov.includes('end_of_record'));
+    } finally {
+      await fs.removeTree(dir);
+    }
   });
 });

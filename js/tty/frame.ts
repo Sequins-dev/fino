@@ -73,11 +73,204 @@ export interface Segment {
   readonly style: Style;
 }
 
-/** One terminal row: styled segments, ragged (no trailing padding). */
-export interface Row {
+/**
+ * One terminal row: styled segments, ragged (no trailing padding).
+ *
+ * Plain `{ segments, width }` literals satisfy `Row` structurally, while
+ * static helpers on `Row` (`Row.text`, `Row.join`, `Row.clip`, `Row.toAnsi`,
+ * `Row.parseAnsi`, `Row.plainText`) mirror the standalone functions.
+ */
+export class Row {
+  /** Ordered printable segments in this row. */
   readonly segments: readonly Segment[];
   /** Sum of segment widths. */
   readonly width: number;
+
+  /** Construct a row from its segments and precomputed cell width. */
+  constructor(segments: readonly Segment[], width: number) {
+    this.segments = segments;
+    this.width = width;
+  }
+
+  /** An empty row. */
+  static readonly empty: Row = Object.freeze({ segments: Object.freeze([]), width: 0 });
+
+  /** Build a single-segment row from plain text. */
+  static text(text: string, style: Style = EMPTY_STYLE): Row {
+    if (text.length === 0) return Row.empty;
+    const segment: Segment = { text, width: stringWidth(text), style: internStyle(style) };
+    return { segments: [segment], width: segment.width };
+  }
+
+  /** Concatenate rows into one, merging adjacent segments with identical style. */
+  static join(...rows: Row[]): Row {
+    const segments: Segment[] = [];
+    let width = 0;
+    for (const row of rows) {
+      for (const segment of row.segments) {
+        const last = segments[segments.length - 1];
+        if (last && last.style === segment.style) {
+          segments[segments.length - 1] = {
+            text: last.text + segment.text,
+            width: last.width + segment.width,
+            style: last.style,
+          };
+        } else {
+          segments.push(segment);
+        }
+        width += segment.width;
+      }
+    }
+    return { segments, width };
+  }
+
+  /** Cut a row down to at most `width` cells without splitting wide clusters. */
+  static clip(row: Row, width: number): Row {
+    if (row.width <= width) return row;
+    const segments: Segment[] = [];
+    let used = 0;
+    for (const segment of row.segments) {
+      if (used >= width) break;
+      if (used + segment.width <= width) {
+        segments.push(segment);
+        used += segment.width;
+        continue;
+      }
+      let text = '';
+      let taken = 0;
+      for (const cluster of graphemes(segment.text)) {
+        const w = clusterWidth(cluster);
+        if (used + taken + w > width) break;
+        text += cluster;
+        taken += w;
+      }
+      if (text.length > 0) {
+        segments.push({ text, width: taken, style: segment.style });
+        used += taken;
+      }
+      break;
+    }
+    return { segments, width: used };
+  }
+
+  /** Encode one row as ANSI bytes, starting from and returning to default style. */
+  static toAnsi(row: Row, options: EncodeRowOptions = {}): string {
+    const clipped = options.clip !== undefined ? Row.clip(row, options.clip) : row;
+    let out = '';
+    let current = EMPTY_STYLE;
+    for (const segment of clipped.segments) {
+      if (segment.text.length === 0) continue;
+      out += styleToSgr(current, segment.style);
+      current = segment.style;
+      out += segment.text;
+    }
+    if (options.pad !== undefined && clipped.width < options.pad) {
+      const padStyle = options.padStyle ? internStyle(options.padStyle) : EMPTY_STYLE;
+      out += styleToSgr(current, padStyle);
+      current = padStyle;
+      out += ' '.repeat(options.pad - clipped.width);
+    }
+    out += styleToSgr(current, EMPTY_STYLE);
+    return out;
+  }
+
+  /** Parse text that may contain SGR escape sequences into styled rows. */
+  static parseAnsi(text: string, base: Style = EMPTY_STYLE): Row[] {
+    const rows: Row[] = [];
+    let segments: Segment[] = [];
+    let rowWidth = 0;
+    let pending = '';
+    let pendingWidth = 0;
+    let style = internStyle(base);
+
+    function flushSegment(): void {
+      if (pending.length === 0) return;
+      segments.push({ text: pending, width: pendingWidth, style });
+      rowWidth += pendingWidth;
+      pending = '';
+      pendingWidth = 0;
+    }
+
+    function flushRow(): void {
+      flushSegment();
+      rows.push({ segments, width: rowWidth });
+      segments = [];
+      rowWidth = 0;
+    }
+
+    function setStyle(next: Style): void {
+      if (next === style) return;
+      flushSegment();
+      style = next;
+    }
+
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (ch === '\x1b') {
+        const next = text[i + 1];
+        if (next === '[') {
+          let j = i + 2;
+          while (j < text.length && !/[a-zA-Z@`~]/.test(text[j]!)) j++;
+          const final = text[j];
+          if (final === 'm') {
+            const body = text.slice(i + 2, j);
+            const params = body.length === 0 ? [0] : body.split(/[;:]/).map((p) => Number(p) || 0);
+            setStyle(applySgr(style, params));
+          }
+          i = j + 1;
+          continue;
+        }
+        if (next === ']') {
+          let j = i + 2;
+          while (j < text.length && text[j] !== '\x07') {
+            if (text[j] === '\x1b' && text[j + 1] === '\\') {
+              j++;
+              break;
+            }
+            j++;
+          }
+          i = j + 1;
+          continue;
+        }
+        i += next === undefined ? 1 : 2;
+        continue;
+      }
+      if (ch === '\n') {
+        flushRow();
+        i++;
+        continue;
+      }
+      if (ch === '\r') {
+        i++;
+        continue;
+      }
+      if (ch === '\t') {
+        const column = rowWidth + pendingWidth;
+        const spaces = TAB_STOP - (column % TAB_STOP);
+        pending += ' '.repeat(spaces);
+        pendingWidth += spaces;
+        i++;
+        continue;
+      }
+      const cp = text.codePointAt(i)!;
+      const char = String.fromCodePoint(cp);
+      if (cp >= 0x20 && cp !== 0x7f) {
+        pending += char;
+        pendingWidth += charWidth(cp);
+      }
+      i += char.length;
+    }
+    flushRow();
+    return rows;
+  }
+
+  /** Text content of a row with styling discarded. */
+  static plainText(row: Row): string {
+    let out = '';
+    for (const segment of row.segments) out += segment.text;
+    return out;
+  }
 }
 
 /** An axis-aligned cell rectangle. */
@@ -104,45 +297,106 @@ export interface HitRect extends Rect {
   readonly depth: number;
 }
 
-/** A complete laid-out surface. `rows` has exactly `height` entries. */
-export interface Frame {
+/**
+ * A complete laid-out surface. `rows` has exactly `height` entries.
+ *
+ * Plain `{ width, height, rows, cursor, hits }` records satisfy `Frame`
+ * structurally, and static helpers (`Frame.toAnsi`, `Frame.toScreen`,
+ * `Frame.hitTest`, `Frame.hitPath`) mirror the standalone functions.
+ */
+export class Frame {
+  /** Surface width in terminal cells. */
   readonly width: number;
+  /** Surface height in terminal rows. */
   readonly height: number;
+  /** Laid-out rows, one per vertical cell. */
   readonly rows: readonly Row[];
+  /** Optional terminal cursor placement after painting. */
   readonly cursor: CursorPlacement | null;
+  /** Resolved hit-test regions in paint order. */
   readonly hits: readonly HitRect[];
+
+  /** Construct a frame from its dimensions, rows, cursor, and hit regions. */
+  constructor(init: {
+    width: number;
+    height: number;
+    rows: readonly Row[];
+    cursor: CursorPlacement | null;
+    hits: readonly HitRect[];
+  }) {
+    this.width = init.width;
+    this.height = init.height;
+    this.rows = init.rows;
+    this.cursor = init.cursor;
+    this.hits = init.hits;
+  }
+
+  /** Encode a whole frame, `\n`-joined, each row padded to the frame width. */
+  static toAnsi(frame: Frame, options: { pad?: boolean } = {}): string {
+    const pad = options.pad !== false;
+    return frame.rows
+      .map((row) =>
+        Row.toAnsi(row, pad ? { clip: frame.width, pad: frame.width } : { clip: frame.width }),
+      )
+      .join('\n');
+  }
+
+  /** Encode an absolute-addressed repaint of `frame`, diffed against `previous`. */
+  static toScreen(
+    frame: Frame,
+    previous: Frame | null,
+    origin: { row: number; column: number } = { row: 1, column: 1 },
+  ): string {
+    let out = '';
+    const before =
+      previous && previous.width === frame.width
+        ? previous.rows.map((row) => Row.toAnsi(row, { clip: previous.width }))
+        : null;
+    for (let i = 0; i < frame.rows.length; i++) {
+      const encoded = Row.toAnsi(frame.rows[i]!, { clip: frame.width });
+      if (before && before[i] === encoded) continue;
+      // Erase before writing: if a row fills the terminal, a trailing erase can
+      // consume the final cell while the cursor has a pending wrap.
+      out += `\x1b[${origin.row + i};${origin.column}H\x1b[K${encoded}`;
+    }
+    if (previous) {
+      for (let i = frame.rows.length; i < previous.rows.length; i++) {
+        out += `\x1b[${origin.row + i};${origin.column}H\x1b[K`;
+      }
+    }
+    return out;
+  }
+
+  /** The id of the topmost hit region containing `(x, y)`, if any. */
+  static hitTest(frame: Frame, x: number, y: number): string | undefined {
+    const path = Frame.hitPath(frame, x, y);
+    return path[path.length - 1];
+  }
+
+  /** All hit region ids containing `(x, y)`, outermost first. */
+  static hitPath(frame: Frame, x: number, y: number): string[] {
+    const containing: HitRect[] = [];
+    for (const hit of frame.hits) {
+      if (x >= hit.x && x < hit.x + hit.width && y >= hit.y && y < hit.y + hit.height) {
+        containing.push(hit);
+      }
+    }
+    containing.sort((a, b) => a.depth - b.depth);
+    return containing.map((hit) => hit.id);
+  }
 }
 
 /** An empty row. */
-export const EMPTY_ROW: Row = Object.freeze({ segments: Object.freeze([]), width: 0 });
+export const EMPTY_ROW: Row = Row.empty;
 
 /** Build a single-segment row from plain text. */
 export function textRow(text: string, style: Style = EMPTY_STYLE): Row {
-  if (text.length === 0) return EMPTY_ROW;
-  const segment: Segment = { text, width: stringWidth(text), style: internStyle(style) };
-  return { segments: [segment], width: segment.width };
+  return Row.text(text, style);
 }
 
 /** Concatenate rows into one. */
 export function joinRows(...rows: Row[]): Row {
-  const segments: Segment[] = [];
-  let width = 0;
-  for (const row of rows) {
-    for (const segment of row.segments) {
-      const last = segments[segments.length - 1];
-      if (last && last.style === segment.style) {
-        segments[segments.length - 1] = {
-          text: last.text + segment.text,
-          width: last.width + segment.width,
-          style: last.style,
-        };
-      } else {
-        segments.push(segment);
-      }
-      width += segment.width;
-    }
-  }
-  return { segments, width };
+  return Row.join(...rows);
 }
 
 /**
@@ -151,31 +405,7 @@ export function joinRows(...rows: Row[]): Row {
  * the grid.
  */
 export function clipRow(row: Row, width: number): Row {
-  if (row.width <= width) return row;
-  const segments: Segment[] = [];
-  let used = 0;
-  for (const segment of row.segments) {
-    if (used >= width) break;
-    if (used + segment.width <= width) {
-      segments.push(segment);
-      used += segment.width;
-      continue;
-    }
-    let text = '';
-    let taken = 0;
-    for (const cluster of graphemes(segment.text)) {
-      const w = clusterWidth(cluster);
-      if (used + taken + w > width) break;
-      text += cluster;
-      taken += w;
-    }
-    if (text.length > 0) {
-      segments.push({ text, width: taken, style: segment.style });
-      used += taken;
-    }
-    break;
-  }
-  return { segments, width: used };
+  return Row.clip(row, width);
 }
 
 /** Options for encoding one row as ANSI bytes. */
@@ -194,33 +424,12 @@ export interface EncodeRowOptions {
  * encode to equal strings — callers use the encoded form as a diff key.
  */
 export function rowToAnsi(row: Row, options: EncodeRowOptions = {}): string {
-  const clipped = options.clip !== undefined ? clipRow(row, options.clip) : row;
-  let out = '';
-  let current = EMPTY_STYLE;
-  for (const segment of clipped.segments) {
-    if (segment.text.length === 0) continue;
-    out += styleToSgr(current, segment.style);
-    current = segment.style;
-    out += segment.text;
-  }
-  if (options.pad !== undefined && clipped.width < options.pad) {
-    const padStyle = options.padStyle ? internStyle(options.padStyle) : EMPTY_STYLE;
-    out += styleToSgr(current, padStyle);
-    current = padStyle;
-    out += ' '.repeat(options.pad - clipped.width);
-  }
-  out += styleToSgr(current, EMPTY_STYLE);
-  return out;
+  return Row.toAnsi(row, options);
 }
 
 /** Encode a whole frame, `\n`-joined, each row padded to the frame width. */
 export function frameToAnsi(frame: Frame, options: { pad?: boolean } = {}): string {
-  const pad = options.pad !== false;
-  return frame.rows
-    .map((row) =>
-      rowToAnsi(row, pad ? { clip: frame.width, pad: frame.width } : { clip: frame.width }),
-    )
-    .join('\n');
+  return Frame.toAnsi(frame, options);
 }
 
 /**
@@ -233,42 +442,17 @@ export function frameToScreen(
   previous: Frame | null,
   origin: { row: number; column: number } = { row: 1, column: 1 },
 ): string {
-  let out = '';
-  const before =
-    previous && previous.width === frame.width
-      ? previous.rows.map((row) => rowToAnsi(row, { clip: previous.width }))
-      : null;
-  for (let i = 0; i < frame.rows.length; i++) {
-    const encoded = rowToAnsi(frame.rows[i]!, { clip: frame.width });
-    if (before && before[i] === encoded) continue;
-    // Erase before writing: if a row fills the terminal, a trailing erase can
-    // consume the final cell while the cursor has a pending wrap.
-    out += `\x1b[${origin.row + i};${origin.column}H\x1b[K${encoded}`;
-  }
-  if (previous) {
-    for (let i = frame.rows.length; i < previous.rows.length; i++) {
-      out += `\x1b[${origin.row + i};${origin.column}H\x1b[K`;
-    }
-  }
-  return out;
+  return Frame.toScreen(frame, previous, origin);
 }
 
 /** The id of the topmost hit region containing the cell, if any. */
 export function hitTest(frame: Frame, x: number, y: number): string | undefined {
-  const path = hitPath(frame, x, y);
-  return path[path.length - 1];
+  return Frame.hitTest(frame, x, y);
 }
 
 /** All hit region ids containing the cell, outermost first. */
 export function hitPath(frame: Frame, x: number, y: number): string[] {
-  const containing: HitRect[] = [];
-  for (const hit of frame.hits) {
-    if (x >= hit.x && x < hit.x + hit.width && y >= hit.y && y < hit.y + hit.height) {
-      containing.push(hit);
-    }
-  }
-  containing.sort((a, b) => a.depth - b.depth);
-  return containing.map((hit) => hit.id);
+  return Frame.hitPath(frame, x, y);
 }
 
 const TAB_STOP = 8;
@@ -281,105 +465,17 @@ const TAB_STOP = 8;
  * through this.
  */
 export function parseAnsi(text: string, base: Style = EMPTY_STYLE): Row[] {
-  const rows: Row[] = [];
-  let segments: Segment[] = [];
-  let rowWidth = 0;
-  let pending = '';
-  let pendingWidth = 0;
-  let style = internStyle(base);
-
-  function flushSegment(): void {
-    if (pending.length === 0) return;
-    segments.push({ text: pending, width: pendingWidth, style });
-    rowWidth += pendingWidth;
-    pending = '';
-    pendingWidth = 0;
-  }
-
-  function flushRow(): void {
-    flushSegment();
-    rows.push({ segments, width: rowWidth });
-    segments = [];
-    rowWidth = 0;
-  }
-
-  function setStyle(next: Style): void {
-    if (next === style) return;
-    flushSegment();
-    style = next;
-  }
-
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (ch === '\x1b') {
-      const next = text[i + 1];
-      if (next === '[') {
-        let j = i + 2;
-        while (j < text.length && !/[a-zA-Z@`~]/.test(text[j]!)) j++;
-        const final = text[j];
-        if (final === 'm') {
-          const body = text.slice(i + 2, j);
-          const params = body.length === 0 ? [0] : body.split(/[;:]/).map((p) => Number(p) || 0);
-          setStyle(applySgr(style, params));
-        }
-        i = j + 1;
-        continue;
-      }
-      if (next === ']') {
-        let j = i + 2;
-        while (j < text.length && text[j] !== '\x07') {
-          if (text[j] === '\x1b' && text[j + 1] === '\\') {
-            j++;
-            break;
-          }
-          j++;
-        }
-        i = j + 1;
-        continue;
-      }
-      i += next === undefined ? 1 : 2;
-      continue;
-    }
-    if (ch === '\n') {
-      flushRow();
-      i++;
-      continue;
-    }
-    if (ch === '\r') {
-      i++;
-      continue;
-    }
-    if (ch === '\t') {
-      const column = rowWidth + pendingWidth;
-      const spaces = TAB_STOP - (column % TAB_STOP);
-      pending += ' '.repeat(spaces);
-      pendingWidth += spaces;
-      i++;
-      continue;
-    }
-    const cp = text.codePointAt(i)!;
-    const char = String.fromCodePoint(cp);
-    if (cp >= 0x20 && cp !== 0x7f) {
-      pending += char;
-      pendingWidth += charWidth(cp);
-    }
-    i += char.length;
-  }
-  flushRow();
-  return rows;
+  return Row.parseAnsi(text, base);
 }
 
 /** The cell width of text after stripping escape sequences. */
 export function visibleWidth(text: string): number {
   let total = 0;
-  for (const row of parseAnsi(text)) total += row.width;
+  for (const row of Row.parseAnsi(text)) total += row.width;
   return total;
 }
 
 /** Text content of a row with styling discarded. */
 export function rowText(row: Row): string {
-  let out = '';
-  for (const segment of row.segments) out += segment.text;
-  return out;
+  return Row.plainText(row);
 }

@@ -101,101 +101,128 @@ function viewHistoryKey(snapshot: ViewSnapshot): string {
   return `${viewHistoryPrefix(snapshot.viewId)}${snapshot.version}`;
 }
 
-function stateStore(store: AtomicStore): AtomicStore {
-  return store.namespace('fino:ui/web/state:v1');
+/**
+ * Bound handle for storing, loading, inspecting history, deleting, and
+ * sweeping `ViewSnapshot` records in one `AtomicStore` namespace.
+ *
+ * ```ts no_run
+ * import { memoryStore } from 'fino:store';
+ * import { ViewStateStore } from 'fino:ui/web/state';
+ *
+ * const views = new ViewStateStore(memoryStore());
+ * const head = await views.load('todos-1');
+ * ```
+ */
+export class ViewStateStore {
+  readonly #values: AtomicStore;
+
+  /** Bind to an `AtomicStore`, scoping all view records to `fino:ui/web/state:v1`. */
+  constructor(store: AtomicStore) {
+    this.#values = store.namespace('fino:ui/web/state:v1');
+  }
+
+  /** Load a detached view head, or `null` when it is absent. */
+  async load(viewId: string): Promise<ViewSnapshot | null> {
+    const snapshot = await this.#values.get<ViewSnapshot>(viewHeadKey(viewId));
+    return snapshot ? structuredClone(snapshot) : null;
+  }
+
+  /** Atomically replace a view head and append the same snapshot to history. */
+  async save(snapshot: ViewSnapshot, options: { expectVersion?: number } = {}): Promise<void> {
+    const next = validate(snapshot);
+    const key = viewHeadKey(next.viewId);
+    await updateStoreValue<ViewSnapshot>(this.#values, key, (current, ctx) => {
+      if (options.expectVersion !== undefined && current?.version !== options.expectVersion) {
+        throw new ViewVersionConflictError(
+          next.viewId,
+          options.expectVersion,
+          current?.version ?? null,
+        );
+      }
+      ctx.write({ key: viewHistoryKey(next), value: next });
+      return next;
+    });
+  }
+
+  /** Return retained snapshots newest first, optionally limited. */
+  async history(viewId: string, options: { limit?: number } = {}): Promise<ViewSnapshot[]> {
+    const snapshots = (await this.#values.list<ViewSnapshot>({ prefix: viewHistoryPrefix(viewId) }))
+      .map((entry) => structuredClone(entry.value))
+      .sort((a, b) => b.version - a.version || b.updatedAt - a.updatedAt);
+    return options.limit === undefined ? snapshots : snapshots.slice(0, options.limit);
+  }
+
+  async #deleteVersion(viewId: string, version: string): Promise<boolean> {
+    const key = viewHeadKey(viewId);
+    const history = await this.#values.list({ prefix: viewHistoryPrefix(viewId) });
+    return (
+      (await this.#values.atomic.commit({
+        checks: [{ key, ifVersion: version }],
+        deletes: [key, ...history.map((entry) => entry.key)],
+      })) !== null
+    );
+  }
+
+  /** Delete a view head and all retained history. */
+  async delete(viewId: string): Promise<void> {
+    const key = viewHeadKey(viewId);
+    await updateStoreValue(this.#values, key, async (current, ctx) => {
+      const history = await this.#values.list({ prefix: viewHistoryPrefix(viewId) });
+      if (current === null) {
+        if (history.length > 0) {
+          await this.#values.atomic.commit({ deletes: history.map((entry) => entry.key) });
+        }
+        return ctx.skip();
+      }
+      for (const entry of history) ctx.delete(entry.key);
+      return ctx.remove();
+    });
+  }
+
+  /** Delete expired view heads and return the number removed. */
+  async sweep(now: number = Date.now()): Promise<number> {
+    const heads = await this.#values.list<ViewSnapshot>({ prefix: VIEW_HEAD_PREFIX });
+    let deleted = 0;
+    for (const head of heads) {
+      if (head.value.expiresAt > now) continue;
+      const current = await this.#values.atomic.getEntry<ViewSnapshot>(head.key);
+      if (current && current.value.expiresAt <= now) {
+        if (await this.#deleteVersion(current.value.viewId, current.version)) deleted++;
+      }
+    }
+    return deleted;
+  }
 }
 
 /** Load a detached view head, or `null` when it is absent. */
-export async function loadViewState(
-  store: AtomicStore,
-  viewId: string,
-): Promise<ViewSnapshot | null> {
-  const snapshot = await stateStore(store).get<ViewSnapshot>(viewHeadKey(viewId));
-  return snapshot ? structuredClone(snapshot) : null;
+export function loadViewState(store: AtomicStore, viewId: string): Promise<ViewSnapshot | null> {
+  return new ViewStateStore(store).load(viewId);
 }
 
 /** Atomically replace a view head and append the same snapshot to history. */
-export async function saveViewState(
+export function saveViewState(
   store: AtomicStore,
   snapshot: ViewSnapshot,
   options: { expectVersion?: number } = {},
 ): Promise<void> {
-  const values = stateStore(store);
-  const next = validate(snapshot);
-  const key = viewHeadKey(next.viewId);
-  await updateStoreValue<ViewSnapshot>(values, key, (current, ctx) => {
-    if (options.expectVersion !== undefined && current?.version !== options.expectVersion) {
-      throw new ViewVersionConflictError(
-        next.viewId,
-        options.expectVersion,
-        current?.version ?? null,
-      );
-    }
-    ctx.write({ key: viewHistoryKey(next), value: next });
-    return next;
-  });
+  return new ViewStateStore(store).save(snapshot, options);
 }
 
 /** Return retained snapshots newest first, optionally limited. */
-export async function viewStateHistory(
+export function viewStateHistory(
   store: AtomicStore,
   viewId: string,
   options: { limit?: number } = {},
 ): Promise<ViewSnapshot[]> {
-  const snapshots = (
-    await stateStore(store).list<ViewSnapshot>({ prefix: viewHistoryPrefix(viewId) })
-  )
-    .map((entry) => structuredClone(entry.value))
-    .sort((a, b) => b.version - a.version || b.updatedAt - a.updatedAt);
-  return options.limit === undefined ? snapshots : snapshots.slice(0, options.limit);
-}
-
-async function deleteVersion(
-  store: AtomicStore,
-  viewId: string,
-  version: string,
-): Promise<boolean> {
-  const key = viewHeadKey(viewId);
-  const history = await store.list({ prefix: viewHistoryPrefix(viewId) });
-  return (
-    (await store.atomic.commit({
-      checks: [{ key, ifVersion: version }],
-      deletes: [key, ...history.map((entry) => entry.key)],
-    })) !== null
-  );
+  return new ViewStateStore(store).history(viewId, options);
 }
 
 /** Delete a view head and all retained history. */
-export async function deleteViewState(store: AtomicStore, viewId: string): Promise<void> {
-  const values = stateStore(store);
-  const key = viewHeadKey(viewId);
-  await updateStoreValue(values, key, async (current, ctx) => {
-    const history = await values.list({ prefix: viewHistoryPrefix(viewId) });
-    if (current === null) {
-      if (history.length > 0) {
-        await values.atomic.commit({ deletes: history.map((entry) => entry.key) });
-      }
-      return ctx.skip();
-    }
-    for (const entry of history) ctx.delete(entry.key);
-    return ctx.remove();
-  });
+export function deleteViewState(store: AtomicStore, viewId: string): Promise<void> {
+  return new ViewStateStore(store).delete(viewId);
 }
 
 /** Delete expired view heads and return the number removed. */
-export async function sweepViewState(
-  store: AtomicStore,
-  now: number = Date.now(),
-): Promise<number> {
-  const values = stateStore(store);
-  const heads = await values.list<ViewSnapshot>({ prefix: VIEW_HEAD_PREFIX });
-  let deleted = 0;
-  for (const head of heads) {
-    if (head.value.expiresAt > now) continue;
-    const current = await values.atomic.getEntry<ViewSnapshot>(head.key);
-    if (current && current.value.expiresAt <= now) {
-      if (await deleteVersion(values, current.value.viewId, current.version)) deleted++;
-    }
-  }
-  return deleted;
+export function sweepViewState(store: AtomicStore, now: number = Date.now()): Promise<number> {
+  return new ViewStateStore(store).sweep(now);
 }

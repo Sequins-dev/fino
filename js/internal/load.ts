@@ -14,6 +14,7 @@
  * @internal
  */
 import { abortScope, onAbort } from 'internal:abort';
+import { createArrivalSleeper, runArrivalPhase, runClosedLoopPhase } from 'internal:load/pacing';
 import { HttpClient } from '../net/http/client.ts';
 import { normalizeHttpClientTimeouts } from './net/http/client-timeouts.ts';
 import type { HttpResponse } from '../net/http/client.ts';
@@ -38,6 +39,17 @@ import type {
   LoadScenarioOptions,
   LoadScenarioResult,
 } from '../load.ts';
+
+export { createArrivalSleeper, runArrivalPhase, runClosedLoopPhase } from 'internal:load/pacing';
+export type { ArrivalPhaseOptions, ArrivalSleeper, PhaseOptions } from 'internal:load/pacing';
+export {
+  bytes,
+  decimal,
+  distribution,
+  formatLoadResultText,
+  formatLoadScenarioResultText,
+  latencyLine,
+} from 'internal:load/format';
 
 const DEFAULT_DURATION_MS = 10_000;
 const DEFAULT_CONNECTIONS = 10;
@@ -97,24 +109,6 @@ interface MutableCounters {
   bodyFailed: number;
   headersOnly: number;
   responseBytes: number;
-}
-
-interface PhaseOptions {
-  concurrency: number;
-  requestLimit: number | null;
-  deadline: number | null;
-  signal: AbortSignal;
-  operationSignal?: AbortSignal;
-  now(): number;
-}
-
-interface ArrivalPhaseOptions extends PhaseOptions {
-  maxQueued: number;
-  rateAt(scheduledAt: number, sequence: number): number;
-  sleep(delayMs: number, signal: AbortSignal): Promise<void>;
-  offer(): void;
-  drop(): void;
-  finish?(): void;
 }
 
 interface PhaseSignal {
@@ -524,190 +518,6 @@ function phaseSignal(parent: AbortSignal | null, durationMs: number | null): Pha
  */
 function loadRetryPolicy(maxAttempts: number) {
   return { maxAttempts, baseDelayMs: 0, statuses: [] };
-}
-
-/**
- * Run fixed workers until a shared request count or monotonic deadline is met.
- *
- * The synchronous claim before each await makes request-count distribution
- * deterministic in one JS realm. Exported only for fake-clock scheduler tests.
- * @internal
- */
-export async function runClosedLoopPhase(
-  options: PhaseOptions,
-  operation: (
-    signal: AbortSignal,
-    scheduledAt: number,
-    sequence: number,
-    workerId: number,
-  ) => Promise<void>,
-): Promise<number> {
-  let claimed = 0;
-  const worker = async (workerId: number) => {
-    while (!options.signal.aborted) {
-      if (options.deadline !== null && options.now() >= options.deadline) return;
-      if (options.requestLimit !== null && claimed >= options.requestLimit) return;
-      const sequence = claimed++;
-      await operation(options.operationSignal ?? options.signal, options.now(), sequence, workerId);
-    }
-  };
-  const workers: Promise<void>[] = [];
-  for (let workerId = 0; workerId < options.concurrency; workerId++) {
-    workers.push(worker(workerId));
-  }
-  await Promise.all(workers);
-  return claimed;
-}
-
-interface ArrivalSleeper {
-  sleep(delayMs: number, signal: AbortSignal): Promise<void>;
-  close(): void;
-}
-
-function createArrivalSleeper(): ArrivalSleeper {
-  interface Waiter {
-    deadline: number;
-    signal: AbortSignal;
-    resolve(): void;
-    abort(): void;
-  }
-  const waiters = new Set<Waiter>();
-  const settle = (waiter: Waiter) => {
-    if (!waiters.delete(waiter)) return;
-    waiter.signal.removeEventListener('abort', waiter.abort);
-    waiter.resolve();
-  };
-  const interval = setInterval(() => {
-    const now = performance.now();
-    for (const waiter of waiters) {
-      if (waiter.signal.aborted || now >= waiter.deadline) settle(waiter);
-    }
-  }, 1);
-  return {
-    sleep(delayMs, signal) {
-      if (delayMs <= 0 || signal.aborted) return Promise.resolve();
-      return new Promise((resolve) => {
-        const waiter: Waiter = {
-          deadline: performance.now() + delayMs,
-          signal,
-          resolve,
-          abort() {
-            settle(waiter);
-          },
-        };
-        waiters.add(waiter);
-        signal.addEventListener('abort', waiter.abort, { once: true });
-      });
-    },
-    close() {
-      clearInterval(interval);
-      for (const waiter of [...waiters]) settle(waiter);
-    },
-  };
-}
-
-/**
- * Schedule bounded open-loop arrivals at intended monotonic timestamps.
- *
- * Workers consume a bounded FIFO. `operation` receives the original arrival
- * time even after queueing so callers include scheduler delay in latency.
- * Exported only for deterministic scheduler tests.
- * @internal
- */
-export async function runArrivalPhase(
-  options: ArrivalPhaseOptions,
-  operation: (
-    signal: AbortSignal,
-    scheduledAt: number,
-    sequence: number,
-    workerId: number,
-  ) => Promise<void>,
-): Promise<number> {
-  interface Arrival {
-    scheduledAt: number;
-    sequence: number;
-  }
-  const queue: Array<Arrival | undefined> = new Array(options.maxQueued);
-  let queueHead = 0;
-  let queueLength = 0;
-  const waiting: Array<(arrival: Arrival | null) => void> = [];
-  let done = false;
-  const take = (): Promise<Arrival | null> => {
-    if (queueLength > 0) {
-      const arrival = queue[queueHead]!;
-      queue[queueHead] = undefined;
-      queueHead = (queueHead + 1) % options.maxQueued;
-      queueLength--;
-      return Promise.resolve(arrival);
-    }
-    if (done) return Promise.resolve(null);
-    return new Promise((resolve) => waiting.push(resolve));
-  };
-  const offer = (arrival: Arrival): boolean => {
-    const resolve = waiting.shift();
-    if (resolve !== undefined) {
-      resolve(arrival);
-      return true;
-    }
-    if (queueLength >= options.maxQueued) return false;
-    queue[(queueHead + queueLength) % options.maxQueued] = arrival;
-    queueLength++;
-    return true;
-  };
-  const workers: Promise<void>[] = [];
-  for (let workerId = 0; workerId < options.concurrency; workerId++) {
-    workers.push(
-      (async () => {
-        for (;;) {
-          const arrival = await take();
-          if (arrival === null) return;
-          await operation(
-            options.operationSignal ?? options.signal,
-            arrival.scheduledAt,
-            arrival.sequence,
-            workerId,
-          );
-        }
-      })(),
-    );
-  }
-  let offered = 0;
-  let scheduledAt = options.now();
-  try {
-    while (!options.signal.aborted) {
-      if (options.requestLimit !== null && offered >= options.requestLimit) break;
-      if (options.deadline !== null && scheduledAt >= options.deadline) break;
-      await options.sleep(Math.max(0, scheduledAt - options.now()), options.signal);
-      if (options.signal.aborted) break;
-      if (options.deadline !== null && options.now() >= options.deadline) break;
-      const sequence = offered++;
-      options.offer();
-      if (!offer({ scheduledAt, sequence })) options.drop();
-      scheduledAt += 1000 / options.rateAt(scheduledAt, sequence);
-    }
-    if (
-      options.requestLimit === null &&
-      options.deadline !== null &&
-      !options.signal.aborted &&
-      options.now() < options.deadline
-    ) {
-      await options.sleep(options.deadline - options.now(), options.signal);
-    }
-    options.finish?.();
-  } finally {
-    if (options.signal.aborted) {
-      while (queueLength > 0) {
-        queue[queueHead] = undefined;
-        queueHead = (queueHead + 1) % options.maxQueued;
-        queueLength--;
-        options.drop();
-      }
-    }
-    done = true;
-    for (const resolve of waiting.splice(0)) resolve(null);
-    await Promise.all(workers);
-  }
-  return offered;
 }
 
 function statusMatches(status: number, expected: ReadonlySet<number> | null): boolean {
@@ -1275,86 +1085,4 @@ export async function runLoadScenarioEngine(
     metrics: scenarioMetricResults(recorder.metrics),
     logs: { accepted: recorder.logsAccepted, dropped: recorder.logsDropped },
   };
-}
-
-function decimal(value: number, digits = 2): string {
-  return Number.isFinite(value) ? value.toFixed(digits) : '0.00';
-}
-
-function bytes(value: number): string {
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  let scaled = value;
-  let unit = 0;
-  while (scaled >= 1024 && unit < units.length - 1) {
-    scaled /= 1024;
-    unit++;
-  }
-  return `${decimal(scaled)} ${units[unit]}`;
-}
-
-function latencyLine(name: string, histogram: LoadHistogramSnapshot): string {
-  if (histogram.count === 0) return `${name.padEnd(10)} no observations`;
-  return [
-    `${name.padEnd(10)} min ${decimal(histogram.min!)} ms  avg ${decimal(histogram.mean!)} ms  stdev ${decimal(histogram.stddev!)} ms  max ${decimal(histogram.max!)} ms`,
-    `${''.padEnd(10)} p50 ${decimal(histogram.p50!)} ms  p75 ${decimal(histogram.p75!)} ms  p90 ${decimal(histogram.p90!)} ms  p95 ${decimal(histogram.p95!)} ms  p99 ${decimal(histogram.p99!)} ms  p99.9 ${decimal(histogram.p999!)} ms`,
-  ].join('\n');
-}
-
-function distribution(name: string, values: Readonly<Record<string, number>>): string {
-  const entries = Object.entries(values);
-  return `${name}: ${entries.length === 0 ? 'none' : entries.map(([key, value]) => `${key}=${value}`).join(' ')}`;
-}
-
-/** Render the public result as stable plain text. @internal */
-export function formatLoadResultText(result: LoadResult): string {
-  const lines: string[] = [];
-  if (result.title !== null) lines.push(result.title);
-  lines.push(`fino load ${result.config.method} ${result.config.url}`);
-  lines.push(
-    `${result.config.protocol}, ${result.config.connections} connections x ${result.config.streams} streams = ${result.config.concurrency} concurrency, ${result.config.rate === null ? 'closed-loop' : 'open-loop'}, response=${result.config.responsePolicy}`,
-  );
-  lines.push(
-    `${decimal(result.durationMs / 1000)} s measured, ${decimal(result.requestsPerSecond)} completed req/s, ${bytes(result.bytesPerSecond)}/s`,
-  );
-  lines.push(
-    `Requests: offered=${result.counters.offered} started=${result.counters.started} completed=${result.counters.completed} successful=${result.counters.successful}`,
-  );
-  lines.push(
-    `Failures: status=${result.counters.statusFailed} body=${result.counters.bodyFailed} timeout=${result.counters.timedOut} cancelled=${result.counters.cancelled} transport=${result.counters.transportFailed} dropped=${result.counters.schedulerDropped}`,
-  );
-  lines.push(
-    `Responses: bytes=${bytes(result.counters.responseBytes)} headers-only=${result.counters.headersOnly}`,
-  );
-  lines.push(
-    `Connections: unique=${result.connections.unique} reused-responses=${result.connections.reusedResponses} reconnects=${result.connections.reconnects} max-active=${result.connections.maxActiveOperations}`,
-  );
-  lines.push(distribution('Status', result.statusCodes));
-  lines.push(distribution('Protocols', result.protocols));
-  lines.push(distribution('Errors', result.errors));
-  if (result.bailout !== null) lines.push(`Bailout: ${result.bailout}`);
-  lines.push('Latency:');
-  lines.push(latencyLine('queue', result.latency.queue));
-  lines.push(latencyLine('ttfb', result.latency.ttfb));
-  lines.push(latencyLine('download', result.latency.download));
-  lines.push(latencyLine('total', result.latency.total));
-  if (result.latency.connect.count > 0) lines.push(latencyLine('connect', result.latency.connect));
-  if (result.latency.tls.count > 0) lines.push(latencyLine('tls', result.latency.tls));
-  return lines.join('\n') + '\n';
-}
-
-/** Render a scripted scenario result as stable plain text. @internal */
-export function formatLoadScenarioResultText(result: LoadScenarioResult): string {
-  const seconds = result.durationMs / 1000;
-  const lines = [
-    `fino load scenario (${result.protocol})`,
-    `${decimal(seconds)} s measured, ${decimal(seconds === 0 ? 0 : result.completed / seconds)} completed sessions/s`,
-    `Sessions: offered=${result.offered} started=${result.started} completed=${result.completed} failed=${result.failed} dropped=${result.dropped} max-active=${result.maxActive}`,
-    `Traffic: sent=${bytes(result.bytes.sent)} received=${bytes(result.bytes.received)} messages-sent=${result.messages.sent} messages-received=${result.messages.received}`,
-    distribution('Errors', result.errors),
-    `Logs: accepted=${result.logs.accepted} dropped=${result.logs.dropped}`,
-  ];
-  for (const [name, metric] of Object.entries(result.metrics)) {
-    lines.push(latencyLine(name, metric));
-  }
-  return lines.join('\n') + '\n';
 }

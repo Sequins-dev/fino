@@ -30,6 +30,7 @@
 import { collectBytes } from 'fino:bytes';
 import { Task, type TaskContext } from '../task.ts';
 import { DiskFileSystem } from '../file/fs.ts';
+import { basename } from '../file/path.ts';
 import { cwd, env, Process } from '../process.ts';
 const fs = new DiskFileSystem();
 const textEncoder = new TextEncoder();
@@ -39,17 +40,6 @@ function definedEnv(source: Record<string, string | undefined>): Record<string, 
     if (value !== undefined) out[key] = value;
   }
   return out;
-}
-function dirname(path: string): string {
-  const idx = path.lastIndexOf('/');
-  if (idx < 0) return '.';
-  if (idx === 0) return '/';
-  return path.slice(0, idx);
-}
-function basename(path: string): string {
-  const normalized = path.endsWith('/') && path.length > 1 ? path.slice(0, -1) : path;
-  const idx = normalized.lastIndexOf('/');
-  return idx < 0 ? normalized : normalized.slice(idx + 1);
 }
 async function exists(path: string): Promise<boolean> {
   try {

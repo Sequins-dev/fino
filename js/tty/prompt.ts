@@ -264,71 +264,8 @@ export class PromptSession {
     return this.#interactive;
   }
   #interactive: boolean;
-  /**
-   * Private property `#readLine` used by `PromptSession`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #readLine = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#readLine;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #readLine: (prompt: string) => Promise<string | null>;
-  /**
-   * Private property `#write` used by `PromptSession`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #write = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#write;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #write: (text: string) => Promise<void>;
-  /**
-   * Private property `#writeError` used by `PromptSession`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #writeError = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#writeError;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #writeError: (text: string) => Promise<void>;
   /**
    * Create a prompt session.

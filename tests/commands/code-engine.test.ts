@@ -11,6 +11,7 @@ import { PRICING } from 'fino:ai/context';
 import { fakeOpenAI, textChunks } from './code-test-helpers.ts';
 import {
   CodeEngine,
+  CodeSessionStore,
   MAX_SETTLEMENT_RUNS,
   createCodeModel,
   createCodeModelCatalog,
@@ -904,5 +905,31 @@ describe('fino code session management', () => {
     await t.rejects(() => renameCodeSession(store, 'other-thread', 'x'), /not a fino code session/);
     await t.rejects(() => archiveCodeSession(store, 'code-a:sa_1', true), /not a fino code/);
     await t.rejects(() => deleteCodeSession(store, 'ticket-42'), /not a fino code session/);
+  });
+
+  it('supports CodeSessionStore class methods directly', async (t) => {
+    const store = memoryStore();
+    const sessions = new CodeSessionStore(store);
+    const { model } = routedModel({ parent: sequence(reply('hello')) });
+    await withEngine({ model, store }, async (engine) => {
+      await engine.runTurn('store class test');
+      const id = engine.threadId;
+      t.deepEqual(
+        (await sessions.list()).map((s) => s.thread.threadId),
+        [id],
+      );
+      t.ok((await sessions.loadHistory(id)).length >= 2);
+      t.deepEqual(await sessions.listSubagentThreads(id), []);
+      await sessions.rename(id, 'Renamed via class');
+      t.equal((await loadThreadSummary(store, id))?.info.title, 'Renamed via class');
+      await sessions.archive(id, true);
+      t.deepEqual(await sessions.list(), []);
+      t.deepEqual(
+        (await sessions.list({ archived: true })).map((s) => s.thread.threadId),
+        [id],
+      );
+      t.equal(await sessions.delete(id), true);
+      t.equal(await sessions.delete(id), false);
+    });
   });
 });
