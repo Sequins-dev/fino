@@ -109,6 +109,52 @@ fn eval_steps<'a>(
     Some(v8::undefined(scope).into())
 }
 
+/// `internal:realm-authority` — child-Realm authorization without process or
+/// sandbox Realm creation bindings. Untrusted Realms remap
+/// `internal:realm-native` to `internal:guest/denied/realm-native`, which
+/// re-exports these five functions so scheduled child Realms still work while
+/// process and sandbox Realms stay closed.
+pub fn create_authority_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Module> {
+    let export_names: Vec<v8::Local<v8::String>> = [
+        "mintEntryToken",
+        "releaseEntryToken",
+        "authorizeRealm",
+        "releaseRealmGrant",
+        "importAsUser",
+    ]
+    .iter()
+    .map(|n| v8::String::new(scope, n).unwrap())
+    .collect();
+
+    let module_name = v8::String::new(scope, "internal:realm-authority").unwrap();
+    v8::Module::create_synthetic_module(scope, module_name, &export_names, eval_authority_steps)
+}
+
+fn eval_authority_steps<'a>(
+    context: v8::Local<'a, v8::Context>,
+    module: v8::Local<'a, v8::Module>,
+) -> Option<v8::Local<'a, v8::Value>> {
+    v8::callback_scope!(unsafe let scope, context);
+
+    crate::set_fn!(scope, module, "mintEntryToken", authority::mint_entry_token);
+    crate::set_fn!(
+        scope,
+        module,
+        "releaseEntryToken",
+        authority::release_entry_token
+    );
+    crate::set_fn!(scope, module, "authorizeRealm", authority::authorize_realm);
+    crate::set_fn!(
+        scope,
+        module,
+        "releaseRealmGrant",
+        authority::release_realm_grant
+    );
+    crate::set_fn!(scope, module, "importAsUser", authority::import_as_user);
+
+    Some(v8::undefined(scope).into())
+}
+
 /// Resolve the package map JSON for a child realm.
 ///
 /// If the child's root differs from the parent's, re-read `.fino/package-map.json`

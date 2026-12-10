@@ -621,6 +621,36 @@ fn recipe_parts(recipe: EntryRecipe) -> (String, Vec<ImportRule>, EntryAuthority
                 true,
             )
         }
+        EntryRecipe::DeniedHost { entry } => {
+            let mut rules = Vec::new();
+            for family in sim_families() {
+                rules.push(rule(
+                    ImportPattern::Exact(format!("internal:io/{family}")),
+                    ImportDirective::Remap {
+                        target: format!("internal:guest/io/{family}"),
+                    },
+                ));
+            }
+            rules.push(rule(
+                ImportPattern::Exact("internal:broadcast".to_string()),
+                ImportDirective::Remap {
+                    target: "internal:guest/denied/broadcast".to_string(),
+                },
+            ));
+            rules.push(rule(
+                ImportPattern::Exact("internal:realm-native".to_string()),
+                ImportDirective::Remap {
+                    target: "internal:guest/denied/realm-native".to_string(),
+                },
+            ));
+            rules.push(rule(
+                ImportPattern::Exact("internal:runtime/libc".to_string()),
+                ImportDirective::Remap {
+                    target: "internal:runtime/untrusted-libc".to_string(),
+                },
+            ));
+            (entry, rules, EntryAuthority::Creator, false)
+        }
         EntryRecipe::TestRules { entry, rules } => (entry, rules, EntryAuthority::Creator, false),
     }
 }
@@ -649,6 +679,9 @@ fn mint(
         "wasm-pool-worker" => EntryRecipe::WasmPoolWorker,
         "sim-guest" => EntryRecipe::SimGuest {
             entry: string_arg(scope, args.get(1), "simulation entry")?,
+        },
+        "denied-host" => EntryRecipe::DeniedHost {
+            entry: string_arg(scope, args.get(1), "entry")?,
         },
         "test-rules" => {
             let authority = get_state(scope).borrow().entry_policy.authority;
@@ -1269,5 +1302,37 @@ mod tests {
             Some(ImportDirective::Inherit)
         ));
         assert!(resolve_directive(&unknown, Some("app:b"), "fino:fs").is_none());
+    }
+
+    #[test]
+    fn denied_host_recipe_keeps_creator_authority_and_survives_inherit() {
+        let (entry, prefix, authority, family_sources) = recipe_parts(EntryRecipe::DeniedHost {
+            entry: "/app/agent.ts".to_string(),
+        });
+        assert_eq!(entry, "/app/agent.ts");
+        assert_eq!(authority, EntryAuthority::Creator);
+        assert!(!family_sources);
+        let privileged = prefix.len();
+        let mut child_rules = prefix;
+        child_rules.push(block("*"));
+        child_rules.push(inherit("internal:io/file"));
+        child_rules.push(inherit("*"));
+        let merged = merge_child_rules(&[], child_rules, privileged, false).unwrap();
+        assert!(matches!(
+            resolve_directive(&merged, None, "internal:io/file"),
+            Some(ImportDirective::Remap { target }) if target == "internal:guest/io/file"
+        ));
+        assert!(matches!(
+            resolve_directive(&merged, None, "internal:broadcast"),
+            Some(ImportDirective::Remap { target }) if target == "internal:guest/denied/broadcast"
+        ));
+        assert!(matches!(
+            resolve_directive(&merged, None, "internal:realm-native"),
+            Some(ImportDirective::Remap { target }) if target == "internal:guest/denied/realm-native"
+        ));
+        assert!(matches!(
+            resolve_directive(&merged, None, "internal:runtime/libc"),
+            Some(ImportDirective::Remap { target }) if target == "internal:runtime/untrusted-libc"
+        ));
     }
 }

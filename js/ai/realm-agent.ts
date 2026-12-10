@@ -113,7 +113,7 @@ import type {
 import { ModelStreamImpl } from 'internal:ai/shared';
 import { Context } from 'fino:context';
 import { Facade, ImportMap, Realm, type ImportRule } from 'fino:realm';
-import { deniedHostRules } from 'internal:io/denied';
+import { mintEntryToken, releaseEntryToken } from 'internal:realm-native';
 
 const HOST_SPECIFIER = 'fino:ai/realm-agent/host';
 const DEFAULT_STEP_TIMEOUT_MS = 10 * 60_000;
@@ -929,18 +929,26 @@ export class RealmAgent implements SteppableAgent {
       });
     const base = this.#opts.overrides ?? ImportMap.deny([...REALM_AGENT_IMPORTS]);
     const rules = Array.isArray(base) ? base : base.toRules();
-    const realm = new Realm<Serve>({
-      entry: this.#opts.entry,
-      overrides: new ImportMap([
-        ...rules,
-        // Last, so no caller rule can hand an inherited builtin host I/O.
-        ...(this.#opts.hostIo === true
-          ? []
-          : deniedHostRules('fino:ai/realm-agent', 'a RealmAgent child')),
-        { pattern: HOST_SPECIFIER, directive: host },
-      ]),
-      ...(this.#opts.process ? { process: true } : {}),
-    });
+    const overrides = new ImportMap([...rules, { pattern: HOST_SPECIFIER, directive: host }]);
+    // When hostIo is not opted in, select the runtime's `denied-host` recipe so
+    // Rust installs the fail-closed host I/O, broadcast, process/sandbox Realm,
+    // and untrusted-libc remaps ahead of caller overrides and keeps them even
+    // across `ImportMap.inherit(...)`.
+    const entryToken =
+      this.#opts.hostIo === true ? undefined : mintEntryToken('denied-host', this.#opts.entry);
+    const realm = (() => {
+      try {
+        return new Realm<Serve>({
+          entry: this.#opts.entry,
+          overrides,
+          ...(entryToken === undefined ? {} : { entryToken }),
+          ...(this.#opts.process ? { process: true } : {}),
+        });
+      } catch (error) {
+        if (entryToken !== undefined) releaseEntryToken(entryToken);
+        throw error;
+      }
+    })();
     const exited = (error: unknown) => {
       if (this.#realm !== realm) return;
       this.#stopRealm(

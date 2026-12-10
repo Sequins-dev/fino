@@ -943,6 +943,12 @@
       "internal:gpu/vulkan": [
         "./js/internal/gpu/vulkan.ts"
       ],
+      "internal:guest/denied/broadcast": [
+        "./js/internal/guest/denied/broadcast.ts"
+      ],
+      "internal:guest/denied/realm-native": [
+        "./js/internal/guest/denied/realm-native.ts"
+      ],
       "internal:guest/io/cwd": [
         "./js/internal/guest/io/cwd.ts"
       ],
@@ -1456,6 +1462,9 @@
       "internal:runtime/deterministic-effects": [
         "./js/internal/runtime/deterministic-effects.ts"
       ],
+      "internal:runtime/host-libc": [
+        "./js/internal/runtime/host-libc.ts"
+      ],
       "internal:runtime/io_uring": [
         "./js/internal/runtime/io_uring.ts"
       ],
@@ -1485,6 +1494,9 @@
       ],
       "internal:runtime/random": [
         "./js/internal/runtime/random.ts"
+      ],
+      "internal:runtime/untrusted-libc": [
+        "./js/internal/runtime/untrusted-libc.ts"
       ],
       "internal:runtime/virtual-stdio": [
         "./js/internal/runtime/virtual-stdio.ts"
@@ -1557,6 +1569,9 @@
       ],
       "internal:sim/guest": [
         "./js/internal/sim/guest.ts"
+      ],
+      "internal:sim/io": [
+        "./js/internal/sim/io.ts"
       ],
       "internal:sim/journal": [
         "./js/internal/sim/journal.ts"
@@ -1797,6 +1812,9 @@
       ],
       "internal:tty/lower": [
         "./js/internal/tty/lower.ts"
+      ],
+      "internal:tty/sanitize": [
+        "./js/internal/tty/sanitize.ts"
       ],
       "internal:tty/vt": [
         "./js/internal/tty/vt.ts"

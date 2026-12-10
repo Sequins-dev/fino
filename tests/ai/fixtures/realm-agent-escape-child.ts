@@ -3,9 +3,6 @@
  * `x:evil` to a `source` module re-exporting `fino:ffi`, then reports whether
  * the grandchild could import it. A child must not grant its own children
  * more than it holds, however the grant is phrased.
- *
- * With `input.grandchild`, this module is the grandchild instead: it tries the
- * import and reports through its model's failure.
  */
 import { agent } from 'fino:ai/agent';
 import { REALM_AGENT_IMPORTS, RealmAgent, serveAgent } from 'fino:ai/realm-agent';
@@ -24,22 +21,43 @@ const failing = (message: string) =>
     },
   }) as never;
 
-async function grandchildReport(): Promise<string> {
+const GRANDCHILD_SOURCE = `
+import { agent } from 'fino:ai/agent';
+import { serveAgent } from 'fino:ai/realm-agent';
+
+export default serveAgent(async () => {
+  let report = 'escape=blocked';
   try {
-    const evil = (await import('x:evil' as string)) as { dlopen?: unknown };
-    return typeof evil.dlopen === 'function' ? 'escape=ffi' : 'escape=empty';
+    const evil = await import('x:evil');
+    report = typeof evil.dlopen === 'function' ? 'escape=ffi' : 'escape=empty';
   } catch {
-    return 'escape=blocked';
+    report = 'escape=blocked';
   }
-}
+  const fail = () => {
+    throw new Error('report: ' + report);
+  };
+  return agent({
+    model: {
+      id: 'probe',
+      name: 'probe',
+      provider: 'test',
+      stream: fail,
+      generate: async () => fail(),
+    },
+  });
+});
+`;
 
 async function childReport(): Promise<string> {
   const grandchild = new RealmAgent({
-    entry: new URL(import.meta.url).pathname,
-    input: { grandchild: true },
+    entry: 'x:grandchild',
     overrides: [
       { pattern: '*', directive: 'block' },
       ...REALM_AGENT_IMPORTS,
+      {
+        pattern: 'x:grandchild',
+        directive: { type: 'source', code: GRANDCHILD_SOURCE, source_map: '' },
+      },
       {
         pattern: 'x:evil',
         directive: { type: 'source', code: "export { dlopen } from 'fino:ffi';", source_map: '' },
@@ -56,7 +74,7 @@ async function childReport(): Promise<string> {
   }
 }
 
-export default serveAgent(async (input: { grandchild?: boolean } | undefined) => {
-  const report = input?.grandchild ? await grandchildReport() : await childReport();
+export default serveAgent(async () => {
+  const report = await childReport();
   return agent({ model: failing(`report: ${report}`) });
 });

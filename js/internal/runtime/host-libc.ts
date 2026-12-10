@@ -80,6 +80,7 @@
 import { dlopen } from 'fino:ffi';
 import type { DynamicLibrary } from 'fino:ffi';
 import { os } from 'internal:process';
+import { lib as stdio } from 'internal:io/stdio';
 import { encodeUtf8 } from '../encoding.ts';
 // ---------------------------------------------------------------------------
 // Platform library path
@@ -164,6 +165,8 @@ export function onlineProcessors(): number {
  *
  * Pass 1 for stdout and 2 for stderr, or any other open descriptor. The bytes
  * are written verbatim — no encoding, framing, or trailing newline is added.
+ * Descriptors 1 and 2 go through the `internal:io/stdio` family, so a Realm
+ * whose standard output is virtual receives them there instead of the host.
  *
  * The kernel's return value is passed straight through as a `number`. A
  * negative result means the syscall failed (the value corresponds to a
@@ -186,6 +189,7 @@ export function onlineProcessors(): number {
  * ```
  */
 export function writeBytes(fd: number, bytes: Uint8Array): number {
+  if (fd === 1 || fd === 2) return Number(stdio.symbols.write(fd, bytes, bytes.length));
   return Number(_lib.symbols.write(fd, bytes, bytes.length));
 }
 /**

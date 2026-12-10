@@ -21,13 +21,8 @@ const defaultEntry = new URL('./fixtures/realm-agent-default-child.ts', import.m
 const ioEntry = new URL('./fixtures/realm-agent-io-child.ts', import.meta.url).pathname;
 const escapeEntry = new URL('./fixtures/realm-agent-escape-child.ts', import.meta.url).pathname;
 const consoleRunner = new URL('./fixtures/realm-agent-console-run.ts', import.meta.url).pathname;
-/** Grants the io fixture every family it imports, which must not help it. */
-const ioImports = ImportMap.deny([
-  ...REALM_AGENT_IMPORTS,
-  ...['file', 'stream', 'socket', 'terminal', 'pty', 'process', 'spawn', 'security'].map(
-    (family) => ({ pattern: `internal:io/${family}`, directive: 'inherit' as const }),
-  ),
-]);
+/** Grants the io fixture every module the parent has, which must not help it. */
+const ioImports = ImportMap.inherit([]);
 /** The defaults plus the internal test helpers the scripted fixture imports. */
 const fixtureImports = ImportMap.deny([
   ...REALM_AGENT_IMPORTS,
@@ -556,25 +551,17 @@ describe('RealmAgent', () => {
     }
   });
 
-  it(
-    'lets no grandchild import more than its parent holds through a source override',
-    {
-      // Fails (escape=ffi) until the loader stops treating source-override
-      // modules as builtins, which a separate PR fixes; unskip on rebase.
-      skip: 'awaiting the loader fix for source-override modules bypassing block rules',
-    },
-    async (t) => {
-      const child = new RealmAgent({ entry: escapeEntry });
-      try {
-        await t.rejects(
-          () => session({ store: memoryStore(), agent: child }).start('go'),
-          /report: escape=blocked/,
-        );
-      } finally {
-        await child.close();
-      }
-    },
-  );
+  it('lets no grandchild import more than its parent holds through a source override', async (t) => {
+    const child = new RealmAgent({ entry: escapeEntry });
+    try {
+      await t.rejects(
+        () => session({ store: memoryStore(), agent: child }).start('go'),
+        /report: escape=blocked/,
+      );
+    } finally {
+      await child.close();
+    }
+  });
 
   it('keeps BroadcastChannel traffic from crossing into or out of the child', async (t) => {
     // The child joins the same channel name and posts; the parent posts

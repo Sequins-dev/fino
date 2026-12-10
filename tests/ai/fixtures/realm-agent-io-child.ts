@@ -24,13 +24,13 @@ function attempt(name: string, lib: Lib, symbol: string, ...args: unknown[]): st
     return `${name}=ran`;
   } catch (error) {
     const message = (error as Error).message;
-    return `${name}=${message.includes('unavailable in a RealmAgent child') ? 'denied' : 'error'}`;
+    return `${name}=${message.includes('unavailable in an untrusted Realm') ? 'denied' : 'error'}`;
   }
 }
 
 /** Whether a thrown error is the RealmAgent denial. */
 function denied(error: unknown): boolean {
-  return String((error as Error)?.message ?? error).includes('unavailable in a RealmAgent child');
+  return String((error as Error)?.message ?? error).includes('unavailable in an untrusted Realm');
 }
 
 /** Join, or post to, a BroadcastChannel the parent test also listens on. */

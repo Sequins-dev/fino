@@ -100,6 +100,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         BuiltinKind::Synthetic(realm::create_realm_native_module),
     ),
     (
+        "internal:realm-authority",
+        BuiltinKind::Synthetic(realm::create_realm_authority_module),
+    ),
+    (
         "internal:synthetic-install",
         BuiltinKind::Synthetic(realm::synthetic::create_install_module),
     ),
@@ -173,6 +177,14 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:guest/io/process", "internal/guest/io/process"),
     source_builtin!("internal:guest/io/spawn", "internal/guest/io/spawn"),
     source_builtin!("internal:guest/io/security", "internal/guest/io/security"),
+    source_builtin!(
+        "internal:guest/denied/broadcast",
+        "internal/guest/denied/broadcast"
+    ),
+    source_builtin!(
+        "internal:guest/denied/realm-native",
+        "internal/guest/denied/realm-native"
+    ),
     source_builtin!("internal:guest/sim/file", "internal/guest/sim/file"),
     source_builtin!("fino:sim", "sim"),
     source_builtin!("internal:globals/messaging", "globals/messaging"),
@@ -357,7 +369,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     // runtime
     source_builtin!("internal:runtime/host-libc", "internal/runtime/host-libc"),
     source_builtin!("internal:runtime/libc", "internal/runtime/libc"),
-    source_builtin!("internal:runtime/untrusted-libc", "internal/runtime/untrusted-libc"),
+    source_builtin!(
+        "internal:runtime/untrusted-libc",
+        "internal/runtime/untrusted-libc"
+    ),
     source_builtin!(
         "internal:runtime/output-capture",
         "internal/runtime/output-capture"

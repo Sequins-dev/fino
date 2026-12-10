@@ -3,22 +3,19 @@
  *
  * Every builtin that reaches host files, sockets, terminals, processes, or OS
  * policy binds its native symbols through one `internal:io/<family>` module.
- * `simulate()` replaces each family with the exports below, so inheriting a
- * high-level module such as `fino:file` grants its pure logic but no host
- * effect. Each operation throws when called rather than when imported, so
- * modules still load and fail only at the effect. Each family's replacement is
- * the embedded builtin `internal:guest/io/<family>`, which re-exports the
- * matching library below; a remap to a registered builtin keeps the
- * replacement's import authority independent of any Realm-authored source.
+ * The `sim-guest` and `denied-host` recipes replace each family with the
+ * embedded builtin `internal:guest/io/<family>`, which re-exports the matching
+ * library below; a remap to a registered builtin keeps the replacement's
+ * import authority independent of any Realm-authored source.
  *
  * Observations a module needs to start receive fixed values instead of host
  * state: no arguments or environment, pid 1, working directory `/`, and no
- * terminal. A harness that admits a virtual device replaces the family with
- * its own module through an ordinary import-map override.
+ * terminal.
  *
  * @internal
  */
-import { os, arch } from 'internal:process';
+import { getEntryPath } from 'internal:realm-bridge';
+import { deniedIo } from 'internal:io/denied';
 
 /** I/O families `simulate()` remaps to `internal:guest/io/<family>`. @internal */
 export const SIMULATED_IO_FAMILIES: readonly string[] = Object.freeze([
@@ -34,57 +31,29 @@ export const SIMULATED_IO_FAMILIES: readonly string[] = Object.freeze([
   'security',
 ]);
 
-function unavailable(operation: string): never {
-  throw new Error(`fino:sim — ${operation} is unavailable in a simulation`);
-}
+const isSimulation = getEntryPath() === 'internal:sim/guest';
+const denied = deniedIo(
+  isSimulation ? 'fino:sim' : 'fino:realm',
+  isSimulation ? 'a simulation' : 'an untrusted Realm',
+);
 
-/**
- * A library whose every symbol throws, except the fixed observations given.
- *
- * @internal
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function denied(family: string, fixed: Record<string, (...args: any[]) => unknown> = {}): any {
-  const symbols = new Proxy(fixed, {
-    get(target, name) {
-      if (typeof name === 'symbol' || Object.hasOwn(target, name)) {
-        return Reflect.get(target, name);
-      }
-      return () => unavailable(`${family}.${name}`);
-    },
-  });
-  return Object.freeze({ symbols, close() {} });
-}
-
-export const fileLib = denied('file');
-export const watchLib = denied('watch');
-export const streamLib = denied('stream');
-export const socketLib = denied('socket');
-export function networkInterfaces(): never {
-  return unavailable('networkInterfaces');
-}
-export const terminalLib = denied('terminal', { isatty: () => 0 });
-// Without termios, terminal sizes use their defaults and raw mode is refused.
-export const terminalModeLib = null;
-export const ptyLib = denied('pty');
-export const cwdLib = denied('cwd', {
-  getcwd(buffer: ArrayBuffer) {
-    new Uint8Array(buffer).set([47, 0]);
-    return buffer;
-  },
-});
-export const processInfo = Object.freeze({
-  os,
-  arch,
-  args: Object.freeze([]) as readonly string[] as string[],
-  env: Object.freeze({}) as Record<string, string>,
-  execPath: '',
-});
-export const processLib = denied('process', { getpid: () => 1, getppid: () => 0 });
-export const pipe2Lib = null;
-export const spawnLib = denied('spawn');
-export const spawnChdirLib = null;
-export const spawnInheritLib = null;
-export const spawnCloseFromLib = null;
-export const securityLib = denied('security');
-export const securityErrnoLib = null;
+export const {
+  fileLib,
+  watchLib,
+  streamLib,
+  socketLib,
+  networkInterfaces,
+  terminalLib,
+  terminalModeLib,
+  ptyLib,
+  cwdLib,
+  processInfo,
+  processLib,
+  pipe2Lib,
+  spawnLib,
+  spawnChdirLib,
+  spawnInheritLib,
+  spawnCloseFromLib,
+  securityLib,
+  securityErrnoLib,
+} = denied;
