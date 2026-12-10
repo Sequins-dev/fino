@@ -13,9 +13,34 @@
  * `hang`, which after the first case exhausts the heap or spins forever, so
  * the test can prove the harness catches both.
  */
+import { DiskFileSystem } from 'fino:file';
 import { compileJinja, JinjaError } from 'fino:format/jinja';
-import { argv, processStats } from 'fino:process';
+import { argv, os, processStats } from 'fino:process';
 import { generateCases } from './jinja-fuzz.ts';
+
+const fs = new DiskFileSystem();
+const decoder = new TextDecoder();
+
+/**
+ * Peak resident set size for this worker process.
+ *
+ * On Linux, `getrusage(RUSAGE_SELF).ru_maxrss` (behind `processStats().rssBytes`)
+ * inherits the parent's peak RSS across `fork`/`vfork` + `execve`, so a worker
+ * spawned by `fino test --parallel` would report the test runner's peak RSS.
+ * `/proc/self/status`'s `VmHWM` resets on `execve` and tracks only this worker.
+ */
+async function workerPeakRssBytes(): Promise<number> {
+  if (os === 'linux') {
+    try {
+      const text = decoder.decode(await fs.readFile('/proc/self/status'));
+      const match = /^VmHWM:\s*(\d+)\s*kB$/m.exec(text);
+      if (match) return Number(match[1]) * 1024;
+    } catch {
+      // Fall back to getrusage below if procfs is unavailable.
+    }
+  }
+  return processStats().rssBytes;
+}
 
 const [seed, count, selftest = ''] = argv.slice(
   argv.findIndex((arg) => arg.endsWith('jinja-fuzz-worker.ts')) + 1,
@@ -26,7 +51,8 @@ const cases = generateCases(Number(seed), Number(count));
 // when wrapped in a JinjaError.
 const ESCAPED = /Invalid (string|array|typed array) length|out of memory|allocation failed/i;
 
-cases.forEach((source, i) => {
+for (let i = 0; i < cases.length; i++) {
+  const source = cases[i]!;
   if (i === 1 && selftest === 'oom') {
     const hoard: unknown[] = [];
     while (hoard.length >= 0) hoard.push(new Array(1 << 20).fill(i));
@@ -46,9 +72,9 @@ cases.forEach((source, i) => {
       i,
       outcome,
       ms: Date.now() - started,
-      rssBytes: processStats().rssBytes,
+      rssBytes: await workerPeakRssBytes(),
       message,
     }),
   );
-});
-console.log(JSON.stringify({ done: true, rssBytes: processStats().rssBytes }));
+}
+console.log(JSON.stringify({ done: true, rssBytes: await workerPeakRssBytes() }));
