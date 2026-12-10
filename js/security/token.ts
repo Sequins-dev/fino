@@ -22,15 +22,8 @@
  * const payload = verifyToken(token, tokenSecret, { purpose: 'email-verify' });
  * ```
  */
-import { hmac } from '../internal/openssl.ts';
-import {
-  base64urlEncode,
-  base64urlJson,
-  parseBase64urlJson,
-  timingSafeEqualString,
-  toBytes,
-  type BufferLike,
-} from '../internal/security/encoding.ts';
+import type { BufferLike } from '../internal/security/encoding.ts';
+import { signHmacJsonEnvelope, verifyHmacJsonEnvelope } from 'internal:security/hmac-envelope';
 /**
  * Options for issuing an HMAC-signed opaque JSON token.
  *
@@ -159,9 +152,7 @@ export function issueToken(
     ...(options.purpose !== undefined ? { purpose: options.purpose } : {}),
     ...(options.expiresIn !== undefined ? { exp: now + options.expiresIn } : {}),
   };
-  const encoded = base64urlJson(body);
-  const sig = base64urlEncode(hmac('sha-256', toBytes(secret), toBytes(encoded)));
-  return `${encoded}.${sig}`;
+  return signHmacJsonEnvelope(body, secret);
 }
 /**
  * Verify a signed opaque JSON token and return its JSON payload.
@@ -190,18 +181,11 @@ export function verifyToken(
   )
     return null;
   if (options.purpose !== undefined && typeof options.purpose !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const expected = base64urlEncode(hmac('sha-256', toBytes(secret), toBytes(parts[0]!)));
-  if (!timingSafeEqualString(parts[1]!, expected)) return null;
-  try {
-    const payload = parseBase64urlJson(parts[0]!);
-    const now = options.now ?? Math.floor(Date.now() / 1e3);
-    const tolerance = options.clockTolerance ?? 0;
-    if (typeof payload.exp === 'number' && now > payload.exp + tolerance) return null;
-    if (options.purpose !== undefined && payload.purpose !== options.purpose) return null;
-    return payload;
-  } catch {
-    return null;
-  }
+  const payload = verifyHmacJsonEnvelope(token, secret);
+  if (payload === null) return null;
+  const now = options.now ?? Math.floor(Date.now() / 1e3);
+  const tolerance = options.clockTolerance ?? 0;
+  if (typeof payload.exp === 'number' && now > payload.exp + tolerance) return null;
+  if (options.purpose !== undefined && payload.purpose !== options.purpose) return null;
+  return payload;
 }

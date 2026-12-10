@@ -48,8 +48,8 @@ import type { JobsService } from './internal/jobs/service.ts';
 import type { JobsWireCall, JobsWireResult } from './internal/jobs/runner.ts';
 import { storeFromFacade, type StoreFacadeModule } from './internal/store/facade.ts';
 import type { RealmOptions } from './realm/index.ts';
-import { lazy } from 'fino:signals';
 import type { ReadonlySignal } from 'fino:signals';
+import { reactiveQuery } from 'internal:signals/reactive-query';
 import { subscribeMatching } from 'fino:context/topic';
 import { NonRetryableError } from 'fino:retry';
 import { timeoutError } from 'internal:abort';
@@ -656,28 +656,14 @@ export class Jobs {
    * runs while hot so missed external writes eventually converge.
    */
   job(id: string): ReadonlySignal<JobRecord | null> {
-    return lazy<JobRecord | null>(null, (set) => {
-      let active = true;
-      const refresh = () => {
-        // Signals have no error channel; a failed read (closed store) keeps
-        // the last value and the next refresh tries again.
-        this.get(id).then(
-          (job) => {
-            if (active) set(job);
-          },
-          () => {},
-        );
-      };
-      refresh();
-      const handle = subscribeMatching<Record<string, unknown>>(isJobsRuntimeTopic, (event) => {
-        if (event.jobId === id) refresh();
-      });
-      const timer = setInterval(refresh, 5000);
-      return () => {
-        active = false;
-        clearInterval(timer);
-        handle.dispose();
-      };
+    return reactiveQuery<JobRecord | null>({
+      initial: null,
+      read: () => this.get(id),
+      subscribe: (refresh) =>
+        subscribeMatching<Record<string, unknown>>(isJobsRuntimeTopic, (event) => {
+          if (event.jobId === id) refresh();
+        }),
+      reconcileMs: 5000,
     });
   }
   /**
@@ -687,23 +673,14 @@ export class Jobs {
    * job events, and reconciles every five seconds while hot.
    */
   stats(queue?: string): ReadonlySignal<QueueStats> {
-    return lazy<QueueStats>(emptyQueueStats(), (set) => {
-      let active = true;
-      const refresh = () => {
-        void this.#backend.stats(queue).then((stats) => {
-          if (active) set(stats);
-        });
-      };
-      refresh();
-      const handle = subscribeMatching<Record<string, unknown>>(isJobsRuntimeTopic, (event) => {
-        if (queue === undefined || event.queue === queue) refresh();
-      });
-      const timer = setInterval(refresh, 5000);
-      return () => {
-        active = false;
-        clearInterval(timer);
-        handle.dispose();
-      };
+    return reactiveQuery<QueueStats>({
+      initial: emptyQueueStats(),
+      read: () => this.#backend.stats(queue),
+      subscribe: (refresh) =>
+        subscribeMatching<Record<string, unknown>>(isJobsRuntimeTopic, (event) => {
+          if (queue === undefined || event.queue === queue) refresh();
+        }),
+      reconcileMs: 5000,
     });
   }
   /**

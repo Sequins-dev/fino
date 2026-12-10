@@ -751,6 +751,9 @@
       "internal:concurrency/held": [
         "./js/internal/concurrency/held.ts"
       ],
+      "internal:concurrency/pool": [
+        "./js/internal/concurrency/pool.ts"
+      ],
       "internal:concurrent-task-channel": [
         "./js/internal/concurrent-task-channel.ts"
       ],
@@ -823,11 +826,17 @@
       "internal:data/parquet/writer": [
         "./js/data/parquet/writer.ts"
       ],
+      "internal:database/dialect": [
+        "./js/internal/database/dialect.ts"
+      ],
       "internal:database/fragment": [
         "./js/internal/database/fragment.ts"
       ],
       "internal:database/lexer": [
         "./js/internal/database/lexer.ts"
+      ],
+      "internal:database/postgres/codec": [
+        "./js/internal/database/postgres/codec.ts"
       ],
       "internal:database/postgres/protocol": [
         "./js/internal/database/postgres/protocol.ts"
@@ -835,8 +844,17 @@
       "internal:database/postgres/scram": [
         "./js/internal/database/postgres/scram.ts"
       ],
+      "internal:database/postgres/statement": [
+        "./js/internal/database/postgres/statement.ts"
+      ],
       "internal:database/sqlite/bindings": [
         "./js/internal/database/sqlite/bindings.ts"
+      ],
+      "internal:database/sqlite/statement": [
+        "./js/internal/database/sqlite/statement.ts"
+      ],
+      "internal:database/sqlite/vec": [
+        "./js/internal/database/sqlite/vec.ts"
       ],
       "internal:database/sqlite/vfs": [
         "./js/internal/database/sqlite/vfs.ts"
@@ -1699,6 +1717,15 @@
       "internal:security/encoding": [
         "./js/internal/security/encoding.ts"
       ],
+      "internal:security/hmac-envelope": [
+        "./js/internal/security/hmac-envelope.ts"
+      ],
+      "internal:security/jwt/jwe": [
+        "./js/internal/security/jwt/jwe.ts"
+      ],
+      "internal:security/jwt/jws": [
+        "./js/internal/security/jwt/jws.ts"
+      ],
       "internal:security/sandbox/cgroup": [
         "./js/internal/security/sandbox/cgroup.ts"
       ],
@@ -1735,6 +1762,12 @@
       "internal:security/sandbox/spawn": [
         "./js/internal/security/sandbox/spawn.ts"
       ],
+      "internal:security/secrets": [
+        "./js/internal/security/secrets.ts"
+      ],
+      "internal:security/sigv4": [
+        "./js/internal/security/sigv4.ts"
+      ],
       "internal:security/sri": [
         "./js/internal/security/sri.ts"
       ],
@@ -1746,6 +1779,9 @@
       ],
       "internal:shutdown": [
         "./js/internal/shutdown.ts"
+      ],
+      "internal:signals/reactive-query": [
+        "./js/internal/signals/reactive-query.ts"
       ],
       "internal:sim/faults": [
         "./js/internal/sim/faults.ts"
@@ -1786,8 +1822,17 @@
       "internal:statistics": [
         "./js/internal/statistics.ts"
       ],
+      "internal:store/codec": [
+        "./js/internal/store/codec.ts"
+      ],
+      "internal:store/database": [
+        "./js/internal/store/database.ts"
+      ],
       "internal:store/facade": [
         "./js/internal/store/facade.ts"
+      ],
+      "internal:store/memory": [
+        "./js/internal/store/memory.ts"
       ],
       "internal:stream": [
         "./js/internal/stream.ts"
@@ -2236,6 +2281,12 @@
       "internal:user-cache": [
         "./js/internal/user-cache.ts"
       ],
+      "internal:validate/builder": [
+        "./js/internal/validate/builder.ts"
+      ],
+      "internal:validate/compiler": [
+        "./js/internal/validate/compiler.ts"
+      ],
       "internal:value/canonical": [
         "./js/internal/value/canonical.ts"
       ],
@@ -2277,6 +2328,12 @@
       ],
       "internal:wasm/writer": [
         "./js/internal/wasm/writer.ts"
+      ],
+      "internal:workflow/runner": [
+        "./js/internal/workflow/runner.ts"
+      ],
+      "internal:workflow/runtime": [
+        "./js/internal/workflow/runtime.ts"
       ]
     }
   }

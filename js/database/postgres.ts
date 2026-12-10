@@ -42,6 +42,8 @@
  * https://www.postgresql.org/docs/current/protocol.html
  */
 import { SerialExecutor } from 'internal:serial-executor';
+import { ResourcePool } from 'internal:concurrency/pool';
+import { quoteIdentifier } from 'internal:database/dialect';
 import { Socket } from 'fino:net/socket';
 import { TlsSocket } from 'fino:net/tls';
 import type { Address } from 'fino:net/socket';
@@ -49,7 +51,6 @@ import { lookup } from 'fino:net/dns';
 import { createSignal, type ReadonlySignal } from 'fino:signals';
 import {
   decodeBackendMessage,
-  decodeByteaText,
   encodeBind,
   encodeCancelRequest,
   encodeCopyData,
@@ -70,10 +71,27 @@ import {
   type RowField,
 } from 'internal:database/postgres/protocol';
 import { ScramSha256Client, md5Password } from 'internal:database/postgres/scram';
-import { quoteIdentifier, type DbRow, type DbValue, type QueryResult } from 'fino:database';
+import {
+  bindFormats,
+  decodeValue,
+  paramValue,
+  parseCommandChanges,
+  quoteLiteral,
+  readFrame,
+  toAsyncChunks,
+} from 'internal:database/postgres/codec';
+import { PostgresStatement } from 'internal:database/postgres/statement';
+import type { DbRow, DbValue } from 'fino:database';
 import type { BufferedBytesReader, BufferedBytesWriter } from 'internal:stream';
-const enc = new TextEncoder();
+
 const dec = new TextDecoder();
+
+export {
+  PostgresStatement,
+  type PostgresColumn,
+  type PostgresQueryResult,
+} from 'internal:database/postgres/statement';
+
 /**
  * TLS negotiation policy for a Postgres connection, mirroring libpq's
  * `sslmode` values.
@@ -86,6 +104,7 @@ const dec = new TextDecoder();
  *   certificate. This client treats the two verify modes identically.
  */
 export type PostgresTlsMode = 'disable' | 'prefer' | 'require' | 'verify-ca' | 'verify-full';
+
 /**
  * Connection settings for `PostgresDatabase.open` and `PostgresPool`.
  *
@@ -135,6 +154,7 @@ export interface PostgresOptions {
    */
   applicationName?: string;
 }
+
 /**
  * A `NOTIFY` message received from the server.
  *
@@ -159,29 +179,7 @@ export interface PostgresNotification {
   /** Payload string; empty when the notifier omitted one. */
   payload: string;
 }
-/**
- * Result of a Postgres statement execution.
- *
- * Extends the generic `QueryResult` from `fino:database`: `changes` is
- * parsed from the trailing row count of the command tag (`0` when the tag
- * carries none), and `lastInsertRowid` is never populated — use a
- * `RETURNING` clause to read generated keys.
- *
- * ```ts no_run
- * import { PostgresDatabase } from 'fino:database/postgres';
- *
- * await using db = await PostgresDatabase.open('postgres://ada@localhost/app');
- * const result = await db.prepare('INSERT INTO users (name) VALUES ($1)').run('Ada');
- * console.log(result.changes, result.command); // 1 'INSERT 0 1'
- * ```
- */
-export interface PostgresQueryResult extends QueryResult {
-  /**
-   * Command tag reported by the server, such as `'INSERT 0 1'` or
-   * `'SELECT 3'`; absent when the statement completed without one.
-   */
-  command?: string;
-}
+
 /**
  * A server-reported error (`ErrorResponse`), carrying the SQLSTATE `code`
  * and the other diagnostic fields so callers can branch on error class, for
@@ -212,6 +210,7 @@ export class PostgresError extends Error {
   readonly hint: string | undefined;
   /** Every raw field from the `ErrorResponse`, keyed by its one-letter code. */
   readonly fields: Readonly<Record<string, string>>;
+
   /**
    * Create an error from `ErrorResponse` fields.
    *
@@ -232,6 +231,7 @@ export class PostgresError extends Error {
     this.hint = fields.H;
   }
 }
+
 interface ConnectionTarget {
   user: string;
   password?: string;
@@ -241,6 +241,7 @@ interface ConnectionTarget {
   tls: PostgresTlsMode;
   applicationName?: string;
 }
+
 function parseTarget(
   input: string | URL | PostgresOptions,
   options: PostgresOptions = {},
@@ -269,6 +270,7 @@ function parseTarget(
     applicationName: url.searchParams.get('application_name') ?? options.applicationName,
   };
 }
+
 function socketAddress(target: ConnectionTarget): Address {
   if (target.host.startsWith('/'))
     return { family: 'unix', path: `${target.host}/.s.PGSQL.${target.port}` };
@@ -276,6 +278,7 @@ function socketAddress(target: ConnectionTarget): Address {
     ? { family: 'ipv6', ip: target.host, port: target.port }
     : { family: 'ipv4', ip: target.host, port: target.port };
 }
+
 async function resolveSocketAddress(target: ConnectionTarget): Promise<Address> {
   if (target.host.startsWith('/')) return socketAddress(target);
   const resolved = await lookup(target.host, { family: target.host.includes(':') ? 6 : 4 });
@@ -283,218 +286,15 @@ async function resolveSocketAddress(target: ConnectionTarget): Promise<Address> 
     ? { family: 'ipv6', ip: resolved.address, port: target.port }
     : { family: 'ipv4', ip: resolved.address, port: target.port };
 }
-// Thrown when the server closes the socket before finishing a message
-// exchange (after a FATAL error, an admin shutdown, or a network drop).
-function connectionClosed(): Error {
-  return new Error('postgres: the server closed the connection');
-}
-async function readFrame(reader: BufferedBytesReader): Promise<Uint8Array> {
-  const first = await reader.readExactly(5);
-  if (!first) throw connectionClosed();
-  const length = new DataView(first.buffer, first.byteOffset + 1, 4).getInt32(0, false);
-  const rest = length > 4 ? await reader.readExactly(length - 4) : new Uint8Array();
-  if (!rest) throw connectionClosed();
-  const out = new Uint8Array(1 + length);
-  out.set(first);
-  out.set(rest, 5);
-  return out;
-}
-// Format code per parameter: binary (1) for byte arrays so bytea receives
-// the raw bytes, text (0) for everything else.
-function paramFormat(value: DbValue): number {
-  return value instanceof Uint8Array ? 1 : 0;
-}
-function bindFormats(params: DbValue[]): number[] {
-  return params.some((value) => value instanceof Uint8Array) ? params.map(paramFormat) : [];
-}
-function paramValue(value: DbValue): string | Uint8Array | null {
-  if (value === null || value === undefined) return null;
-  if (value instanceof Uint8Array) return value;
-  if (value instanceof Date) return value.toISOString();
-  return String(value);
-}
-function decodeValue(field: RowField, value: Uint8Array | null): DbValue {
-  if (value === null) return null;
-  if (field.typeOid === 17) return decodeByteaText(value);
-  const text = dec.decode(value);
-  switch (field.typeOid) {
-    case 16:
-      return text === 't';
-    case 20:
-      return BigInt(text);
-    case 21:
-    case 23:
-      return Number(text);
-    case 700:
-    case 701:
-      return Number(text);
-    default:
-      return text;
-  }
-}
-function quoteLiteral(value: string): string {
-  if (value.includes('\0')) throw new Error('postgres: invalid string literal');
-  return `'${value.replaceAll("'", "''")}'`;
-}
-async function* toAsyncChunks(
-  source: Iterable<Uint8Array | string> | AsyncIterable<Uint8Array | string>,
-): AsyncGenerator<Uint8Array> {
-  for await (const chunk of source as AsyncIterable<Uint8Array | string>) {
-    yield typeof chunk === 'string' ? enc.encode(chunk) : chunk;
-  }
-}
-/**
- * One result column of a prepared statement, as reported by
- * `PostgresStatement.columns()`.
- */
-export interface PostgresColumn {
-  /** Column name, or the alias assigned in the query. */
-  name: string;
-  /** Always `null`: the wire protocol identifies types by OID. */
-  declaredType: null;
-  /** OID of the column's type in `pg_type`, e.g. `23` for `int4`. */
-  typeOid: number;
-  /** Type modifier such as a `varchar` length or `numeric` precision; `-1` when none. */
-  typeModifier: number;
-}
-/**
- * A prepared statement bound to a `PostgresDatabase` connection.
- *
- * Created by `PostgresDatabase.prepare()`. Each execution round-trips the
- * extended query protocol (Parse/Bind/Execute/Sync) using the unnamed
- * server-side statement, so the SQL is re-parsed by the server on every
- * call. Positional parameters use Postgres `$1`, `$2`, ... placeholders and
- * are sent in text format — `Date` values as ISO 8601 strings,
- * `null`/`undefined` as SQL `NULL`, and everything else via `String()` —
- * except `Uint8Array` values, which are `bytea` values sent as raw bytes in
- * binary format. Bind non-`bytea` types (`jsonb`, `uuid`, numbers, ...) as
- * strings or numbers, never as `Uint8Array`.
- *
- * ```ts no_run
- * import { PostgresDatabase } from 'fino:database/postgres';
- *
- * await using db = await PostgresDatabase.open('postgres://ada@localhost/app');
- * const insert = db.prepare('INSERT INTO users (name) VALUES ($1)');
- * await insert.run('Ada');
- *
- * const byName = db.prepare('SELECT * FROM users WHERE name = $1');
- * const user = await byName.get('Ada');
- * ```
- */
-export class PostgresStatement {
-  readonly #db: PostgresDatabase;
-  readonly #sql: string;
-  readonly #name: string;
-  #finalized = false;
-  /**
-   * Binds SQL text to a connection under an optional server-side statement
-   * name. Application code should use `PostgresDatabase.prepare()` rather
-   * than constructing statements directly.
-   */
-  constructor(db: PostgresDatabase, sql: string, name = '') {
-    this.#db = db;
-    this.#sql = sql;
-    this.#name = name;
-  }
-  /**
-   * Executes the statement and resolves with the affected-row count and
-   * command tag, discarding any returned rows.
-   */
-  run(...params: DbValue[]): Promise<PostgresQueryResult> {
-    return this.#db
-      ._execute(this.#sql, params, this.#name)
-      .then((result) => ({ changes: result.changes, command: result.command }));
-  }
-  /**
-   * Executes the statement and resolves with the first returned row, or
-   * `undefined` when the query produces none.
-   */
-  get(...params: DbValue[]): Promise<DbRow | undefined> {
-    return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows[0]);
-  }
-  /**
-   * Describes the result columns without executing the statement.
-   *
-   * Each column carries the type OID from the server's `RowDescription`;
-   * `declaredType` is always `null` because the wire protocol reports types
-   * by OID, not by name. Costs one round trip.
-   */
-  async columns(): Promise<PostgresColumn[]> {
-    const fields = await this.#db._describe(this.#sql, this.#name);
-    return fields.map((field) => ({
-      name: field.name,
-      declaredType: null,
-      typeOid: field.typeOid,
-      typeModifier: field.typeModifier,
-    }));
-  }
-  /** Executes the statement and resolves with every returned row. */
-  all(...params: DbValue[]): Promise<DbRow[]> {
-    return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows);
-  }
-  /**
-   * Executes the statement and resolves with every returned row as an array
-   * of values in column order, so columns that share a name each keep their
-   * value.
-   */
-  values(...params: DbValue[]): Promise<DbValue[][]> {
-    return this.#db
-      ._execute(this.#sql, params, this.#name, true)
-      .then((result) => result.rows as unknown as DbValue[][]);
-  }
-  /**
-   * Executes the statement and yields each returned row as an array of values
-   * in column order. Like `iterate()`, rows are fetched in one exchange.
-   */
-  async *iterateValues(...params: DbValue[]): AsyncGenerator<DbValue[]> {
-    for (const row of await this.values(...params)) yield row;
-  }
-  /**
-   * Executes the statement and yields each returned row.
-   *
-   * Rows are fetched eagerly in a single exchange and then yielded from
-   * memory — this is an iteration convenience, not a streaming cursor.
-   */
-  async *iterate(...params: DbValue[]): AsyncGenerator<DbRow> {
-    for (const row of await this.all(...params)) yield row;
-  }
-  /**
-   * Marks the statement finalized.
-   *
-   * The unnamed server-side statement holds no per-statement resources, so
-   * this only flips the `finalized` flag for API parity with other
-   * `fino:database` drivers; it does not prevent further execution.
-   */
-  finalize(): void {
-    this.#finalized = true;
-  }
-  /**
-   * Alias for `finalize()`, enabling `using stmt = db.prepare(...)` for
-   * automatic cleanup at scope exit.
-   */
-  [Symbol.dispose](): void {
-    this.finalize();
-  }
-  /**
-   * Dispose asynchronously: equivalent to `finalize()`, for `await using`.
-   * Repeated disposal is harmless.
-   */
-  async [Symbol.asyncDispose](): Promise<void> {
-    this[Symbol.dispose]();
-  }
-  /** Whether `finalize()` has been called on this statement. */
-  get finalized(): boolean {
-    return this.#finalized;
-  }
-}
+
 /**
  * A single PostgreSQL connection.
  *
  * Open one with the static `open()` factory; the constructor alone produces
  * an unconnected instance. `open()` performs TLS negotiation and
  * authentication, after which every command is serialized on an internal
- * queue — concurrent calls on the same connection are safe but execute one
- * at a time. The class implements the `DatabaseConnection` contract from
+ * queue — concurrent calls on the same connection are safe but execute one at
+ * a time. The class implements the `DatabaseConnection` contract from
  * `fino:database`, so the same instance is what `Database.open('postgres://...')`
  * returns.
  *
@@ -534,6 +334,9 @@ export class PostgresDatabase {
   #backendProcessId = 0;
   #secretKey = new Uint8Array();
   #notifications = createSignal<PostgresNotification | null>(null);
+  /** The single close, shared by repeated and concurrent close() calls. */
+  #closing: Promise<void> | null = null;
+
   /**
    * Connects, authenticates, and resolves with a ready connection.
    *
@@ -567,6 +370,7 @@ export class PostgresDatabase {
     await db.#connect(parseTarget(target, options));
     return db;
   }
+
   /**
    * Whether the server reports an open transaction block on this connection
    * (including a failed one awaiting `ROLLBACK`), from the status byte of the
@@ -583,6 +387,7 @@ export class PostgresDatabase {
   get inTransaction(): boolean {
     return this.#transactionStatus !== 'I';
   }
+
   /**
    * Signal holding the most recent `NOTIFY` received on this connection, or
    * `null` before the first one.
@@ -595,6 +400,7 @@ export class PostgresDatabase {
   get notifications(): ReadonlySignal<PostgresNotification | null> {
     return this.#notifications;
   }
+
   async #connect(target: ConnectionTarget): Promise<void> {
     this.#target = target;
     let socket: Socket | TlsSocket = await Socket.connect(await resolveSocketAddress(target));
@@ -629,6 +435,7 @@ export class PostgresDatabase {
     await this.#writer.flush();
     await this.#authenticate();
   }
+
   async #authenticate(): Promise<void> {
     while (true) {
       const message = decodeBackendMessage(await readFrame(this.#reader));
@@ -646,6 +453,7 @@ export class PostgresDatabase {
       }
     }
   }
+
   async #handleAuth(message: Extract<BackendMessage, { type: 'Authentication' }>): Promise<void> {
     const code = message.code;
     if (code === 0) return;
@@ -686,6 +494,7 @@ export class PostgresDatabase {
     }
     throw new Error(`postgres: unsupported authentication code ${code}`);
   }
+
   /**
    * The error that ended this session, or `undefined` while it is usable.
    *
@@ -697,6 +506,7 @@ export class PostgresDatabase {
   get lost(): Error | undefined {
     return this.#lost;
   }
+
   /**
    * Chains `fn` onto the connection's command queue so protocol exchanges
    * never interleave on the socket. Backs every query method; part of the
@@ -709,6 +519,7 @@ export class PostgresDatabase {
       return fn();
     });
   }
+
   /**
    * Creates a prepared statement for later execution.
    *
@@ -724,6 +535,7 @@ export class PostgresDatabase {
     if (this.#closed) throw new Error('PostgresDatabase is closed');
     return new PostgresStatement(this, query);
   }
+
   /**
    * Runs SQL through the simple query protocol, discarding any result rows.
    *
@@ -738,6 +550,7 @@ export class PostgresDatabase {
   async exec(query: string): Promise<void> {
     await this._simple(query);
   }
+
   /**
    * Runs `query` on the simple query protocol and waits for the connection
    * to become ready again, surfacing server errors. Backs `exec()`; part of
@@ -754,6 +567,7 @@ export class PostgresDatabase {
       return tag;
     });
   }
+
   /**
    * Parses `query` and describes its result columns without executing it
    * (Parse/Describe statement/Sync). Backs `PostgresStatement.columns()`.
@@ -778,6 +592,7 @@ export class PostgresDatabase {
       return fields;
     });
   }
+
   /**
    * Runs one extended-protocol exchange (Parse/Bind/Describe/Execute/Sync)
    * and collects the decoded rows, affected-row count, and command tag.
@@ -819,21 +634,10 @@ export class PostgresDatabase {
           rows.push(row);
         } else if (message.type === 'CommandComplete') command = message.tag;
       });
-      return { rows, changes: command ? Number(command.match(/(\d+)$/)?.[1] ?? 0) : 0, command };
+      return { rows, changes: parseCommandChanges(command), command };
     });
   }
-  /**
-   * Read backend messages until `ReadyForQuery`, passing each non-error
-   * message to `onMessage`. A server error is held until the connection is
-   * ready again and then thrown: the server keeps sending messages after an
-   * `ErrorResponse` (at least `ReadyForQuery`), and stopping early would hand
-   * them to the next query on this connection.
-   *
-   * A FATAL or PANIC error ends the session: the server closes the socket
-   * without `ReadyForQuery`, so it is thrown at once. If the socket closes
-   * while an error is held, that server error is thrown rather than the
-   * end-of-stream. Either way the connection is marked lost.
-   */
+
   async #untilReady(
     onMessage: (message: BackendMessage) => void,
     fallback = 'postgres query failed',
@@ -852,12 +656,7 @@ export class PostgresDatabase {
       throw failure;
     }
   }
-  /**
-   * Reads and decodes the next backend message after a session is
-   * established. End-of-stream and FATAL/PANIC errors end the session: the
-   * connection is marked lost and the error (`held`, when a server error
-   * is already pending) is thrown.
-   */
+
   async #readMessage(held?: Error, fallback = 'postgres query failed'): Promise<BackendMessage> {
     let frame: Uint8Array;
     try {
@@ -877,6 +676,7 @@ export class PostgresDatabase {
     }
     return message;
   }
+
   #handleAsync(message: BackendMessage): void {
     if (message.type === 'ReadyForQuery') {
       this.#transactionStatus = message.status;
@@ -887,6 +687,7 @@ export class PostgresDatabase {
       // Notices are intentionally non-fatal; callers can use server logs for now.
     }
   }
+
   /**
    * Runs `fn` inside a transaction.
    *
@@ -927,6 +728,7 @@ export class PostgresDatabase {
       throw err;
     }
   }
+
   /**
    * Subscribes to a notification channel and returns an async iterable of
    * matching notifications.
@@ -972,6 +774,7 @@ export class PostgresDatabase {
       },
     };
   }
+
   /**
    * Sends a `NOTIFY` on `channel` with an optional payload.
    *
@@ -986,6 +789,7 @@ export class PostgresDatabase {
   async notify(channel: string, payload = ''): Promise<void> {
     await this.exec(`NOTIFY ${quoteIdentifier(channel)}, ${quoteLiteral(payload)}`);
   }
+
   /**
    * Streams data into the server with `COPY ... FROM STDIN`.
    *
@@ -1042,9 +846,10 @@ export class PostgresDatabase {
       await this.#untilReady((message) => {
         if (message.type === 'CommandComplete') command = message.tag;
       }, 'postgres copy failed');
-      return { changes: command ? Number(command.match(/(\d+)$/)?.[1] ?? 0) : 0, command };
+      return { changes: parseCommandChanges(command), command };
     });
   }
+
   /**
    * Runs `COPY ... TO STDOUT` and resolves with the raw data chunks.
    *
@@ -1068,6 +873,7 @@ export class PostgresDatabase {
       return chunks;
     });
   }
+
   /**
    * Asks the server to cancel this connection's in-flight query.
    *
@@ -1084,6 +890,7 @@ export class PostgresDatabase {
     await writer.flush();
     sock.close();
   }
+
   /**
    * Terminates the connection.
    *
@@ -1096,8 +903,7 @@ export class PostgresDatabase {
     this.#closing ??= this.#close();
     return this.#closing;
   }
-  /** The single close, shared by repeated and concurrent close() calls. */
-  #closing: Promise<void> | null = null;
+
   async #close(): Promise<void> {
     this.#closed = true;
     try {
@@ -1106,6 +912,7 @@ export class PostgresDatabase {
     } catch {}
     this.#socket?.close();
   }
+
   /**
    * Closes the connection, enabling
    * `await using db = await PostgresDatabase.open(...)`.
@@ -1114,14 +921,14 @@ export class PostgresDatabase {
     return this.close();
   }
 }
+
 /**
  * A lazy pool of `PostgresDatabase` connections.
  *
  * Connections are opened on demand up to `max` (default 10) and kept for
  * reuse after `release()`. When every connection is checked out, `connect()`
- * queues until one is released. Idle connections are not health-checked or
- * expired, so a connection that died while parked is handed out as-is and
- * fails on first use.
+ * queues until one is released. Lost connections (`db.lost`) are evicted on
+ * checkout and release.
  *
  * ```ts no_run
  * import { PostgresPool } from 'fino:database/postgres';
@@ -1132,13 +939,8 @@ export class PostgresDatabase {
  * ```
  */
 export class PostgresPool {
-  readonly #target: string | URL | PostgresOptions;
-  readonly #options: PostgresOptions;
-  readonly #idle: PostgresDatabase[] = [];
-  readonly #waiters: Array<{ resolve(db: PostgresDatabase): void; reject(err: Error): void }> = [];
-  readonly #max: number;
-  #total = 0;
-  #closed = false;
+  readonly #pool: ResourcePool<PostgresDatabase>;
+
   /**
    * Creates a pool for `target`, which accepts the same URL and option
    * forms as `PostgresDatabase.open`. No connection is opened until first
@@ -1148,10 +950,15 @@ export class PostgresPool {
     target: string | URL | PostgresOptions,
     options: PostgresOptions & { max?: number } = {},
   ) {
-    this.#target = target;
-    this.#options = options;
-    this.#max = options.max ?? 10;
+    this.#pool = new ResourcePool<PostgresDatabase>({
+      max: options.max ?? 10,
+      create: () => PostgresDatabase.open(target as any, options),
+      destroy: (db) => db.close(),
+      isHealthy: (db) => !db.lost,
+      closedMessage: 'postgres pool is closed',
+    });
   }
+
   /**
    * Checks a connection out of the pool.
    *
@@ -1160,24 +967,10 @@ export class PostgresPool {
    * Every successful `connect()` must be paired with `release()` — prefer
    * `run()` for automatic pairing. Throws if the pool is closed.
    */
-  async connect(): Promise<PostgresDatabase> {
-    if (this.#closed) throw new Error('postgres pool is closed');
-    const idle = this.#idle.pop();
-    if (idle) return idle;
-    if (this.#total >= this.#max)
-      return new Promise((resolve, reject) => this.#waiters.push({ resolve, reject }));
-    return this.#open();
+  connect(): Promise<PostgresDatabase> {
+    return this.#pool.acquire();
   }
-  /** Opens a new connection counted against `max`. */
-  async #open(): Promise<PostgresDatabase> {
-    this.#total++;
-    try {
-      return await PostgresDatabase.open(this.#target as any, this.#options);
-    } catch (err) {
-      this.#total--;
-      throw err;
-    }
-  }
+
   /**
    * Returns a connection to the pool.
    *
@@ -1187,24 +980,9 @@ export class PostgresPool {
    * closed and frees its slot; a waiting caller gets a newly opened one.
    */
   release(db: PostgresDatabase): void {
-    if (this.#closed) {
-      db.close();
-      return;
-    }
-    if (db.lost) {
-      this.#total--;
-      void db.close();
-      const waiter = this.#waiters.shift();
-      if (waiter) this.#open().then(waiter.resolve, waiter.reject);
-      return;
-    }
-    const waiter = this.#waiters.shift();
-    if (waiter) {
-      waiter.resolve(db);
-      return;
-    }
-    this.#idle.push(db);
+    this.#pool.release(db);
   }
+
   /**
    * Acquires a connection, invokes `fn` with it, and releases it when `fn`
    * settles — the safe default for pooled queries.
@@ -1213,14 +991,10 @@ export class PostgresPool {
    * const row = await pool.run((db) => db.prepare('SELECT now() AS ts').get());
    * ```
    */
-  async run<T>(fn: (db: PostgresDatabase) => Promise<T>): Promise<T> {
-    const db = await this.connect();
-    try {
-      return await fn(db);
-    } finally {
-      this.release(db);
-    }
+  run<T>(fn: (db: PostgresDatabase) => Promise<T>): Promise<T> {
+    return this.#pool.use(fn);
   }
+
   /**
    * Closes the pool: closes every idle connection and rejects queued
    * `connect()` calls. Checked-out connections are not interrupted; they
@@ -1228,18 +1002,9 @@ export class PostgresPool {
    * close.
    */
   close(): Promise<void> {
-    this.#closing ??= this.#close();
-    return this.#closing;
+    return this.#pool.close();
   }
-  /** The single close, shared by repeated and concurrent close() calls. */
-  #closing: Promise<void> | null = null;
-  async #close(): Promise<void> {
-    this.#closed = true;
-    await Promise.all(this.#idle.splice(0).map((db) => db.close()));
-    for (const waiter of this.#waiters.splice(0))
-      waiter.reject(new Error('postgres pool is closed'));
-    this.#total = 0;
-  }
+
   /**
    * Dispose asynchronously: equivalent to `close()`, so the value works with
    * `await using`. Repeated disposal is harmless.

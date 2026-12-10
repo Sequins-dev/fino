@@ -25,6 +25,7 @@
  * @internal
  */
 import { Database, type DatabaseConnection, type DbValue } from 'fino:database';
+import { getDatabaseDialect } from 'internal:database/dialect';
 import { v7 as uuidv7 } from 'fino:uuid';
 import { backoffDelayMs as sharedBackoffDelayMs } from 'fino:retry';
 import { databaseStore, type DatabaseStore } from 'fino:store';
@@ -245,7 +246,8 @@ export class JobsStore {
     },
   ): Promise<JobsStore> {
     const db = await Database.open(path, { fs: opts?.fs as never });
-    if (db.driver === 'sqlite') {
+    const dialect = getDatabaseDialect(db.driver);
+    if (dialect.driver === 'sqlite') {
       // No WAL: multi-connection WAL needs VFS shared memory (xShm*), which the
       // JS VFS does not provide.
       await db.exec('PRAGMA journal_mode=TRUNCATE');
@@ -259,22 +261,22 @@ export class JobsStore {
         input           TEXT,
         status          TEXT NOT NULL,
         priority        INTEGER NOT NULL DEFAULT 0,
-        run_at          BIGINT NOT NULL,
+        run_at          ${dialect.bigint} NOT NULL,
         attempts        INTEGER NOT NULL DEFAULT 0,
         max_attempts    INTEGER NOT NULL DEFAULT 3,
         backoff         TEXT,
-        timeout_ms      BIGINT,
+        timeout_ms      ${dialect.bigint},
         dedupe_key      TEXT,
         claimed_by      TEXT,
-        claimed_until   BIGINT,
+        claimed_until   ${dialect.bigint},
         workflow_run_id TEXT,
         waiting_on      TEXT,
         schedule_id     TEXT,
         result          TEXT,
         error           TEXT,
-        created_at      BIGINT NOT NULL,
-        updated_at      BIGINT NOT NULL,
-        finished_at     BIGINT
+        created_at      ${dialect.bigint} NOT NULL,
+        updated_at      ${dialect.bigint} NOT NULL,
+        finished_at     ${dialect.bigint}
       );
       CREATE INDEX IF NOT EXISTS idx_jobs_ready ON jobs(status, run_at, priority);
       CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(status, claimed_until);
@@ -293,11 +295,11 @@ export class JobsStore {
         overlap     TEXT NOT NULL DEFAULT 'skip',
         catchup     TEXT NOT NULL DEFAULT 'skip',
         retry       TEXT,
-        next_run_at BIGINT NOT NULL,
-        last_run_at BIGINT,
+        next_run_at ${dialect.bigint} NOT NULL,
+        last_run_at ${dialect.bigint},
         last_job_id TEXT,
-        created_at  BIGINT NOT NULL,
-        updated_at  BIGINT NOT NULL
+        created_at  ${dialect.bigint} NOT NULL,
+        updated_at  ${dialect.bigint} NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
       CREATE TABLE IF NOT EXISTS job_trace_context (

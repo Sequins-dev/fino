@@ -46,6 +46,7 @@ import * as sqlite from 'fino:database/sqlite';
 import { PostgresDatabase } from 'fino:database/postgres';
 import { sqlRegions } from 'internal:database/lexer';
 import { Fragment, FragmentBuilder } from 'internal:database/fragment';
+import { quoteIdentifier } from 'internal:database/dialect';
 import { ExclusiveSection } from 'internal:serial-executor';
 import { Context } from 'fino:context';
 
@@ -405,13 +406,7 @@ function makeFragment(strings: TemplateStringsArray, substitutions: unknown[]): 
  * quoteIdentifier('my "channel"');  // '"my ""channel"""'
  * ```
  */
-export function quoteIdentifier(name: string, options?: { strict?: boolean }): string {
-  if (typeof name !== 'string' || name.length === 0 || name.includes('\0'))
-    throw new TypeError(`Invalid SQL identifier: ${name}`);
-  if (options?.strict && !/^[A-Za-z_][A-Za-z0-9_ ]*$/.test(name))
-    throw new TypeError(`Invalid SQL identifier: ${name}`);
-  return `"${name.replaceAll('"', '""')}"`;
-}
+export { quoteIdentifier } from 'internal:database/dialect';
 /**
  * Shape of the `sql` template tag: callable as a tag, with helpers for the
  * positions placeholders cannot express.

@@ -57,6 +57,7 @@ import {
   type DatabaseStatement,
   type SqlInput,
 } from 'fino:database';
+import { getDatabaseDialect } from 'internal:database/dialect';
 import { Fragment } from 'internal:database/fragment';
 import { hasMultipleStatements } from 'internal:database/lexer';
 import { DiskFileSystem } from 'fino:file';
@@ -420,12 +421,13 @@ async function withStatement<T>(
 }
 
 async function ensureHistory(db: DatabaseConnection, tableName: string): Promise<void> {
+  const dialect = getDatabaseDialect(db.driver);
   await db.exec(`CREATE TABLE IF NOT EXISTS ${tableName} (
     id TEXT NOT NULL,
     name TEXT NOT NULL,
     checksum TEXT NOT NULL,
     direction TEXT NOT NULL,
-    applied_at BIGINT NOT NULL,
+    applied_at ${dialect.bigint} NOT NULL,
     duration_ms INTEGER NOT NULL
   )`);
 }
@@ -740,7 +742,7 @@ async function runStatement(db: DatabaseConnection, statement: SqlInput): Promis
   }
   if (!Fragment.is(statement))
     throw new MigrationError('Migration statements must be SQL strings or sql fragments');
-  const dialect = db.driver === 'postgres' ? 'postgres' : 'sqlite';
+  const dialect = getDatabaseDialect(db.driver).driver;
   const text = statement.text(dialect);
   if (statement.values.length === 0) {
     if (text.trim()) await db.exec(text);

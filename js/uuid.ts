@@ -72,49 +72,7 @@ let _v7CounterRand = 0;
  * ```
  */
 export class UUID {
-  /**
-   * Private property `#bytes` used by `UUID`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #bytes = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#bytes;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #bytes: Uint8Array;
-  /**
-   * Private property `#str` used by `UUID`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #str = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#str;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #str: string | null = null;
   /**
    * Create a UUID from exactly 16 bytes.
