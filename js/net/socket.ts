@@ -1960,14 +1960,18 @@ export function shutdown(fd: number, how: number = SHUT_RDWR): void {
 /**
  * Close a socket.
  *
- * Errors from `close(2)` are ignored. After calling this, the fd must not be
- * reused by user code.
+ * Any of this Realm's readiness watches still pending on `fd` are withdrawn
+ * first: their waiters reject with `ReadinessWithdrawnError` instead of
+ * waking later on whatever the kernel next numbers `fd`. Errors from
+ * `close(2)` are ignored. After calling this, the fd must not be reused by
+ * user code.
  *
  * ```ts no_run
  * close(fd);
  * ```
  */
 export function close(fd: number): void {
+  loop.withdrawWatches(fd);
   lib.symbols.close(fd);
 }
 // ---------------------------------------------------------------------------

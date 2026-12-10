@@ -363,6 +363,8 @@ export class TlsReader extends BufferedBytesReader {
    */
   #fd: number;
   #needsReadable = false;
+  /** This half's readiness wait in flight; reads are serialized, so one. */
+  #parked: loop.ReadinessWatch<unknown> | null = null;
   /**
    * Wrap SSL state lent by a socket, and its non-blocking fd, as a TLS reader.
    *
@@ -398,11 +400,20 @@ export class TlsReader extends BufferedBytesReader {
     return this.closed ? null : this.#session.ssl;
   }
   override async close(): Promise<void> {
-    if (this.#ssl() !== null) {
-      loop.removeRead(this.#fd);
-      loop.removeWrite(this.#fd);
-    }
+    // Withdraw only this half's own wait. The paired writer may be parked on
+    // the same descriptor (WANT_READ during a renegotiation or key update) and
+    // must keep its watch; the owning socket withdraws everything on close.
+    this.#parked?.withdraw();
     await super.close();
+  }
+  /** Park on `watch` as this half's wait; false once it was withdrawn. */
+  async #park(watch: loop.ReadinessWatch<unknown>): Promise<boolean> {
+    this.#parked = watch;
+    try {
+      return await settledReady(watch);
+    } finally {
+      this.#parked = null;
+    }
   }
   /**
    * Generated-doc-visible method `doPullInto`.
@@ -431,7 +442,8 @@ export class TlsReader extends BufferedBytesReader {
       let ssl = this.#ssl();
       if (ssl === null) return { done: true, value: undefined };
       if (this.#needsReadable && openssl.sslPending(ssl) <= 0) {
-        if (!(await settledReady(loop.readable(this.#fd)))) return { done: true, value: undefined };
+        if (!(await this.#park(loop.readableOrAbort(this.#fd))))
+          return { done: true, value: undefined };
         ssl = this.#ssl();
         if (ssl === null) return { done: true, value: undefined };
       }
@@ -449,7 +461,8 @@ export class TlsReader extends BufferedBytesReader {
         continue;
       }
       if (err === openssl.SSL_ERROR_WANT_WRITE) {
-        if (!(await settledReady(loop.writable(this.#fd)))) return { done: true, value: undefined };
+        if (!(await this.#park(loop.writableOrAbort(this.#fd))))
+          return { done: true, value: undefined };
         continue;
       }
       // Fatal protocol or syscall error — throw so callers can distinguish
@@ -604,6 +617,7 @@ export class TlsWriter extends BufferedBytesWriter {
         continue;
       }
       if (err === openssl.SSL_ERROR_WANT_READ) {
+        // The reader may be parked on the same descriptor; both waits wake.
         const ready = await settledReady(loop.readable(this.#fd));
         if (!ready || this.closed) throw new Error(TLS_CLOSED_DURING_WRITE);
         continue;
