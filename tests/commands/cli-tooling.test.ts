@@ -228,8 +228,12 @@ describe('CLI commands: tooling', () => {
 describe('CLI commands: tooling JSON results', () => {
   it('fmt --check --json reports ok false with the files that would reformat', async (t) => {
     await withTempProject({ 'src/app.ts': 'const value = "hello";\n' }, async (dir) => {
-      const { stdout, result } = await runCli(['fmt', '--check', '--json'], { cwd: dir });
+      const { stdout, stderr, result } = await runCli(['fmt', '--check', '--json'], { cwd: dir });
       t.equal(result.code, 1, 'a failing JSON run still exits nonzero');
+      t.notOk(
+        stderr.includes('src/app.ts would reformat'),
+        'JSON mode does not leak human-formatted file lines to stderr',
+      );
       const report = JSON.parse(stdout);
       t.equal(report.command, 'fmt');
       t.equal(report.ok, false, 'the JSON result reports failure');
@@ -243,8 +247,12 @@ describe('CLI commands: tooling JSON results', () => {
   it('fmt --json reports parse diagnostics with ok false', async (t) => {
     await withTempProject({ 'src/bad.ts': 'const = ;\n' }, async (dir, fs) => {
       const before = await fs.readFile(dir + '/src/bad.ts');
-      const { stdout, result } = await runCli(['fmt', '--json'], { cwd: dir });
+      const { stdout, stderr, result } = await runCli(['fmt', '--json'], { cwd: dir });
       t.equal(result.code, 1, 'parse errors exit nonzero');
+      t.notOk(
+        stderr.includes('src/bad.ts'),
+        'JSON mode does not leak human-formatted parse diagnostics to stderr',
+      );
       const report = JSON.parse(stdout);
       t.equal(report.ok, false);
       t.ok(report.diagnostics.length > 0, 'parse diagnostics are reported');
@@ -257,8 +265,9 @@ describe('CLI commands: tooling JSON results', () => {
   });
   it('fmt --json reports ok true with empty diagnostics on success', async (t) => {
     await withTempProject({ 'src/app.ts': "const value = 'hello';\n" }, async (dir) => {
-      const { stdout, result } = await runCli(['fmt', '--check', '--json'], { cwd: dir });
+      const { stdout, stderr, result } = await runCli(['fmt', '--check', '--json'], { cwd: dir });
       t.equal(result.code, 0);
+      t.equal(stderr, '', 'successful JSON run writes nothing to stderr');
       const report = JSON.parse(stdout);
       t.equal(report.ok, true);
       t.deepEqual(report.diagnostics, []);
@@ -267,8 +276,12 @@ describe('CLI commands: tooling JSON results', () => {
   });
   it('lint --json reports ok false with diagnostics', async (t) => {
     await withTempProject({ 'src/app.ts': 'debugger;\n' }, async (dir) => {
-      const { stdout, result } = await runCli(['lint', '--json'], { cwd: dir });
+      const { stdout, stderr, result } = await runCli(['lint', '--json'], { cwd: dir });
       t.equal(result.code, 1, 'lint diagnostics exit nonzero in JSON mode');
+      t.notOk(
+        stderr.includes('no-debugger'),
+        'JSON mode does not leak human-formatted lint diagnostics to stderr',
+      );
       const report = JSON.parse(stdout);
       t.equal(report.command, 'lint');
       t.equal(report.ok, false);

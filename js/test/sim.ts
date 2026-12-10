@@ -66,14 +66,6 @@ async function readCassette(fs: DiskFileSystem, path: string): Promise<Cassette 
   return JSON.parse(new TextDecoder().decode(bytes)) as Cassette;
 }
 
-async function ensureDirectory(fs: DiskFileSystem, path: string): Promise<void> {
-  try {
-    await fs.mkdir(path);
-  } catch (error) {
-    if (errorCode(error) !== 'EEXIST') throw error;
-  }
-}
-
 /**
  * Run a deterministic simulation using the cassette owned by `context.name`.
  *
@@ -99,7 +91,7 @@ export async function simulated<Result = unknown>(
   });
 
   if (report.cassette !== undefined) {
-    await ensureDirectory(fs, directory);
+    await fs.mkdirRecursive(directory);
     const json = JSON.stringify(report.cassette, null, 2) + '\n';
     await fs.writeFile(path, new TextEncoder().encode(json));
   }

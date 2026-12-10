@@ -219,49 +219,7 @@ export type ScannerSnapshot = ScannerMark;
  * ```
  */
 export class ParseError extends Error {
-  /**
-   * Private property `#source` used by `ParseError`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #source = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#source;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #source: Uint8Array;
-  /**
-   * Private property `#detail` used by `ParseError`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #detail = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#detail;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #detail: string;
   /**
    * Private property `#origin` used by `ParseError`.
@@ -462,203 +420,14 @@ export class ParseError extends Error {
  * ```
  */
 export class Scanner {
-  /**
-   * Private property `#buf` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #buf = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#buf;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #buf: Uint8Array;
-  /**
-   * Private property `#view` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #view = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#view;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #view: DataView;
-  /**
-   * Private property `#offset` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #offset = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#offset;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #offset: number = 0;
-  /**
-   * Private property `#encoding` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #encoding = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#encoding;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #encoding: Encoding | null;
-  /**
-   * Private property `#line` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #line = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#line;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #line: number = 1;
-  /**
-   * Private property `#col` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #col = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#col;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #col: number = 1;
-  /**
-   * Private property `#lineColValid` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #lineColValid = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#lineColValid;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #lineColValid: boolean = true;
-  /**
-   * Private property `#format` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #format = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#format;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #format: string;
-  /**
-   * Private property `#filename` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #filename = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#filename;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #filename: string | undefined;
   /**
    * Private property `#originOffset` used by `Scanner`.
@@ -1779,55 +1548,9 @@ export class Scanner {
     });
   }
   // PRIVATE
-  /**
-   * Private method `#requireText` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #requireText() {
-   *     return 'requireText';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#requireText();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #requireText(op: string): void {
     if (this.#encoding === null) throw new Error(`Scanner.${op}: text ops require encoding`);
   }
-  /**
-   * Private method `#readNum` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #readNum() {
-   *     return 'readNum';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#readNum();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #readNum(
     byteLen: number,
     float: boolean,
@@ -1849,29 +1572,6 @@ export class Scanner {
     if (byteLen === 2) return signed ? v.getInt16(o, le) : v.getUint16(o, le);
     return signed ? v.getInt32(o, le) : v.getUint32(o, le);
   }
-  /**
-   * Private method `#readField` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #readField() {
-   *     return 'readField';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#readField();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #readField(name: string, byteLen: number, fn: () => number | bigint): number | bigint {
     if (this.#offset + byteLen > this.#buf.length) {
       throw this.error(
@@ -1880,29 +1580,6 @@ export class Scanner {
     }
     return fn();
   }
-  /**
-   * Private method `#peekCpAt` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #peekCpAt() {
-   *     return 'peekCpAt';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#peekCpAt();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #peekCpAt(offset: number): [number, number] {
     if (offset >= this.#buf.length) return [-1, 0];
     const enc = this.#encoding;
@@ -1937,29 +1614,6 @@ export class Scanner {
       ];
     return [65533, 1];
   }
-  /**
-   * Private method `#advanceText` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #advanceText() {
-   *     return 'advanceText';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#advanceText();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #advanceText(cp: number, bw: number): void {
     this.#offset += bw;
     if (cp === 10) {
@@ -1969,29 +1623,6 @@ export class Scanner {
       this.#col++;
     }
   }
-  /**
-   * Private method `#matchAndAdvance` used by `Scanner`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #matchAndAdvance() {
-   *     return 'matchAndAdvance';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#matchAndAdvance();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #matchAndAdvance(s: string): boolean {
     const encoded = _encodeForMatch(s, this.#encoding!);
     if (this.#offset + encoded.length > this.#buf.length) return false;

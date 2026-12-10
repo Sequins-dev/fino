@@ -32,7 +32,7 @@
  */
 import { lint as lintSource } from '../../format/typescript.ts';
 import { discoverSourceFiles, readSourceFile, writeSourceFile } from './files.ts';
-import { formatDiagnostics, ToolFailure, type ToolDiagnostic } from './report.ts';
+import { ToolFailure, type ToolDiagnostic } from './report.ts';
 /**
  * Inputs that control a single `runLint` invocation.
  *
@@ -77,12 +77,10 @@ export interface RunLintOptions {
  *
  * Throws if discovery fails (for example an unreadable path or a malformed
  * glob), with the underlying message prefixed by `fino lint:`. It also throws
- * when any diagnostics remain after the pass: the grouped, file-by-file report
- * is first written to stderr via the reporting helper, then an error carrying
- * the count (`fino lint: 4 diagnostics`, or in fix mode `fino lint: fixed 1
- * file, 4 remaining`) is raised so the process exits nonzero. Callers should
- * treat a thrown error as the failure signal and let the already-printed report
- * stand as the human-facing output.
+ * a `ToolFailure` carrying all structured `diagnostics` when any remain after
+ * the pass (with the summary message `fino lint: 4 diagnostics`, or in fix mode
+ * `fino lint: fixed 1 file, 4 remaining`), without writing directly to stderr
+ * so callers can choose human or JSON rendering.
  *
  * ```ts no_run
  * import { runLint } from 'internal:tooling/lint';
@@ -126,7 +124,6 @@ export async function runLint(options: RunLintOptions): Promise<string> {
       });
   }
   if (diagnostics.length > 0) {
-    console.error(formatDiagnostics(diagnostics));
     const suffix = options.fix
       ? `fixed ${fixed} file${fixed === 1 ? '' : 's'}, ${diagnostics.length} remaining`
       : `${diagnostics.length} diagnostic${diagnostics.length === 1 ? '' : 's'}`;
