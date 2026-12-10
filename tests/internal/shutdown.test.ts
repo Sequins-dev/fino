@@ -151,3 +151,86 @@ describe('B2 regression: hooks registered during shutdown are also executed', ()
     t.ok(order.indexOf('A') < order.indexOf('C'), 'A before C');
   });
 });
+describe('runShutdownHooks — bounded hookTimeoutMs via withDeadline', () => {
+  it('completes hooks that finish before hookTimeoutMs without calling onTimeout', async (t) => {
+    let forced = false;
+    let finished = false;
+    registerShutdownHook(
+      async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        finished = true;
+      },
+      {
+        onTimeout() {
+          forced = true;
+        },
+      },
+    );
+    await runShutdownHooks({ hookTimeoutMs: 500 });
+    t.equal(finished, true, 'hook completed');
+    t.equal(forced, false, 'onTimeout was not invoked');
+  });
+
+  it('rejects hooks that miss hookTimeoutMs and continues draining remaining hooks', async (t) => {
+    const ran: string[] = [];
+    let releaseStalled!: () => void;
+    registerShutdownHook(() => {
+      ran.push('after-stalled');
+    });
+    registerShutdownHook(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseStalled = resolve;
+        }),
+    );
+    await t.rejects(
+      () => runShutdownHooks({ hookTimeoutMs: 25 }),
+      /did not finish within 25ms$/,
+      'timed-out hook reports bounded deadline error',
+    );
+    releaseStalled();
+    t.deepEqual(ran, ['after-stalled'], 'remaining hooks still drained after timeout');
+  });
+
+  it('invokes onTimeout once when a hook exceeds hookTimeoutMs and tolerates onTimeout throws', async (t) => {
+    let forceCalls = 0;
+    let rejectLate!: (err: Error) => void;
+    registerShutdownHook(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectLate = reject;
+        }),
+      {
+        onTimeout() {
+          forceCalls++;
+          throw new Error('force-stop failed');
+        },
+      },
+    );
+    await t.rejects(
+      () => runShutdownHooks({ hookTimeoutMs: 25 }),
+      /did not finish within 25ms and was forced to stop/,
+      'timeout error mentions forced stop even when onTimeout throws',
+    );
+    t.equal(forceCalls, 1, 'onTimeout called exactly once');
+    // Late rejection after deadline must not surface as an unhandled rejection.
+    rejectLate(new Error('late failure'));
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  });
+
+  it('propagates hook failure without invoking onTimeout', async (t) => {
+    let forced = false;
+    registerShutdownHook(
+      async () => {
+        throw new Error('hook boom');
+      },
+      {
+        onTimeout() {
+          forced = true;
+        },
+      },
+    );
+    await t.rejects(() => runShutdownHooks({ hookTimeoutMs: 500 }), /hook boom/);
+    t.equal(forced, false, 'onTimeout not called on normal rejection');
+  });
+});

@@ -24,6 +24,20 @@ interface EditContext {
   key: string;
 }
 
+function previousBoundary(value: string, index: number): number {
+  if (index <= 0) return 0;
+  const low = value.charCodeAt(index - 1);
+  const high = index >= 2 ? value.charCodeAt(index - 2) : 0;
+  const pair = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
+  return index - (pair ? 2 : 1);
+}
+
+function nextBoundary(value: string, index: number): number {
+  if (index >= value.length) return value.length;
+  const code = value.codePointAt(index) ?? 0;
+  return index + (code > 0xffff ? 2 : 1);
+}
+
 function isWordChar(char: string): boolean {
   return /[A-Za-z0-9_]/.test(char);
 }
@@ -106,23 +120,19 @@ function horizontalEdit(context: EditContext): TextEditState | null {
   const { alt, caret, key, selection, value } = context;
   if (key === 'left') {
     if (!context.shift && !alt && selection !== null) return moved(context, selection.start);
-    return moved(context, alt ? wordLeft(value, caret) : Math.max(0, caret - 1));
+    return moved(context, alt ? wordLeft(value, caret) : previousBoundary(value, caret));
   }
   if (key === 'right') {
     if (!context.shift && !alt && selection !== null) return moved(context, selection.end);
-    return moved(context, alt ? wordRight(value, caret) : Math.min(value.length, caret + 1));
+    return moved(context, alt ? wordRight(value, caret) : nextBoundary(value, caret));
   }
   if (key === 'backspace') {
     if (selection !== null) return removed(context, selection.start, selection.end);
-    return removed(context, alt ? wordLeft(value, caret) : Math.max(0, caret - 1), caret);
+    return removed(context, alt ? wordLeft(value, caret) : previousBoundary(value, caret), caret);
   }
   if (key === 'delete') {
     if (selection !== null) return removed(context, selection.start, selection.end);
-    return removed(
-      context,
-      caret,
-      alt ? wordRight(value, caret) : Math.min(value.length, caret + 1),
-    );
+    return removed(context, caret, alt ? wordRight(value, caret) : nextBoundary(value, caret));
   }
   return null;
 }

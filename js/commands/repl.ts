@@ -43,13 +43,14 @@
  */
 import { Task } from '../task.ts';
 import { EnvelopeKind } from 'internal:realm/envelope';
-import { postControl } from 'internal:realm/transport-port';
+import { postControl, type RealmPort } from 'internal:realm/transport-port';
 import { Realm } from '../realm/index.ts';
 import { stdout } from '../process.ts';
 import { stdinIsTTY, stdoutIsTTY } from '../tty.ts';
 import { enterRawMode } from '../internal/tty/bindings.ts';
 import { createTuiInput } from 'internal:tty/input';
 import { stringWidth } from '../internal/tty/width.ts';
+import { applyTextEdit } from 'internal:ui/components/text-edit';
 import { TextEncoder as _TextEncoder } from '../globals/encoding.ts';
 const enc = new _TextEncoder();
 async function print(text: string): Promise<void> {
@@ -77,20 +78,6 @@ function formatResult(value: unknown): string {
   } catch {
     return String(value);
   }
-}
-/** Index of the code point before `index`, keeping surrogate pairs whole. */
-function previousBoundary(line: string, index: number): number {
-  if (index <= 0) return 0;
-  const low = line.charCodeAt(index - 1);
-  const high = index >= 2 ? line.charCodeAt(index - 2) : 0;
-  const pair = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
-  return index - (pair ? 2 : 1);
-}
-/** Index of the code point after `index`, keeping surrogate pairs whole. */
-function nextBoundary(line: string, index: number): number {
-  if (index >= line.length) return line.length;
-  const code = line.codePointAt(index) ?? 0;
-  return index + (code > 0xffff ? 2 : 1);
 }
 // Simple bracket/quote balance heuristic for multi-line continuation.
 // Returns true if the input looks complete (safe to send), false if more input expected.
@@ -170,7 +157,7 @@ function isComplete(buf: string): boolean {
  */
 async function runReplCommand(): Promise<void> {
   const realm = new Realm({ repl: true });
-  const port = realm.port as MessagePort;
+  const port = realm.port as unknown as RealmPort;
   port.start();
   // Register the realm for stepping — required so the embedded child is
   // driven by the parent loop. The run() Promise resolves when the realm exits.
@@ -183,18 +170,23 @@ async function runReplCommand(): Promise<void> {
       reject: (e: Error) => void;
     }
   >();
-  port.addEventListener('message', function onReplMessage(ev: Event) {
-    const msg = (ev as MessageEvent<Record<string, unknown>>).data;
-    if (!msg || typeof msg !== 'object') return;
-    const id = msg['id'] as number;
-    const entry = pending.get(id);
-    if (!entry) return;
-    pending.delete(id);
-    if (msg['__eval_result'] === true) {
-      entry.resolve(msg['value']);
-    } else if (msg['__eval_error'] === true) {
-      entry.reject(new Error((msg['message'] as string | undefined) ?? 'eval error'));
+  port._addControlHandler((envelope, value) => {
+    if (
+      envelope.kind !== EnvelopeKind.ReplEvalResult &&
+      envelope.kind !== EnvelopeKind.ReplEvalError
+    ) {
+      return false;
     }
+    const entry = pending.get(envelope.correlation);
+    if (!entry) return true;
+    pending.delete(envelope.correlation);
+    if (envelope.kind === EnvelopeKind.ReplEvalResult) {
+      entry.resolve(value);
+    } else {
+      const err = value as { message?: string } | null | undefined;
+      entry.reject(new Error(err?.message ?? 'eval error'));
+    }
+    return true;
   });
   async function evalCode(code: string): Promise<unknown> {
     const id = nextId++;
@@ -203,11 +195,7 @@ async function runReplCommand(): Promise<void> {
         resolve,
         reject,
       });
-      port.postMessage({
-        __eval: true,
-        id,
-        code,
-      });
+      postControl(port, EnvelopeKind.ReplEval, id, code);
     });
   }
   const interactive = stdinIsTTY && stdoutIsTTY;
@@ -253,26 +241,6 @@ async function runReplCommand(): Promise<void> {
       if (event.ctrl && event.key === 'c') return null;
       if (event.ctrl && event.key === 'd' && line.length === 0) return null;
       if (event.ctrl || event.alt) continue;
-      if (event.key === 'left') {
-        cursor = previousBoundary(line, cursor);
-        await redrawInput(promptText, line, cursor);
-        continue;
-      }
-      if (event.key === 'right') {
-        cursor = nextBoundary(line, cursor);
-        await redrawInput(promptText, line, cursor);
-        continue;
-      }
-      if (event.key === 'home') {
-        cursor = 0;
-        await redrawInput(promptText, line, cursor);
-        continue;
-      }
-      if (event.key === 'end') {
-        cursor = line.length;
-        await redrawInput(promptText, line, cursor);
-        continue;
-      }
       if (event.key === 'up') {
         if (history.length > 0) {
           if (historyIndex === null) {
@@ -301,26 +269,14 @@ async function runReplCommand(): Promise<void> {
         }
         continue;
       }
-      if (event.key === 'backspace') {
-        if (cursor > 0) {
-          const start = previousBoundary(line, cursor);
-          line = line.slice(0, start) + line.slice(cursor);
-          cursor = start;
-          await redrawInput(promptText, line, cursor);
-        }
-        continue;
-      }
-      if (event.key === 'delete') {
-        if (cursor < line.length) {
-          line = line.slice(0, cursor) + line.slice(nextBoundary(line, cursor));
-          await redrawInput(promptText, line, cursor);
-        }
-        continue;
-      }
       const inserted = event.text ?? (event.key === 'tab' && !event.shift ? '\t' : undefined);
-      if (inserted !== undefined) {
-        line = line.slice(0, cursor) + inserted + line.slice(cursor);
-        cursor += inserted.length;
+      const next = applyTextEdit(
+        { value: line, caret: cursor },
+        { type: 'key', key: event.key, text: inserted },
+      );
+      if (next !== null) {
+        line = next.value;
+        cursor = next.caret;
         await redrawInput(promptText, line, cursor);
       }
     }

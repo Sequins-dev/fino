@@ -34,14 +34,13 @@
  *
  * ## Platform detection
  *
- * The C library path differs by OS, so `openLibc` tries a fixed list of
- * candidates and keeps the first that `dlopen` accepts:
+ * The C library path comes from `internal:io/platform` (`LIBC`):
  *   - macOS:         `/usr/lib/libSystem.B.dylib`
  *   - Linux (glibc): `libc.so.6`
- *   - Linux (musl):  `libc.so`
  *
- * If every candidate fails the module throws while loading — Fino cannot run
- * without a C library, so this surfaces immediately rather than on first use.
+ * If opening the platform C library fails the module throws while loading —
+ * Fino cannot run without a C library, so this surfaces immediately rather
+ * than on first use.
  *
  *
  * ## Blocking behavior
@@ -62,58 +61,30 @@
  * @internal
  */
 import { dlopen } from 'fino:ffi';
-import type { DynamicLibrary } from 'fino:ffi';
 import { os } from 'internal:process';
+import { LIBC } from 'internal:io/platform';
 import { lib as stdio } from 'internal:io/stdio';
 import { byteLengthOf } from 'internal:tty/sanitize';
 import { encodeUtf8 } from '../encoding.ts';
-// ---------------------------------------------------------------------------
-// Platform library path
-// ---------------------------------------------------------------------------
-function openLibc(): DynamicLibrary<{
+
+const _lib = dlopen(LIBC, {
   write: {
-    parameters: ['i32', 'buffer', 'usize'];
-    result: 'isize';
-  };
+    parameters: ['i32', 'buffer', 'usize'],
+    result: 'isize',
+  },
   getpid: {
-    parameters: [];
-    result: 'i32';
-  };
+    parameters: [],
+    result: 'i32',
+  },
   sysconf: {
-    parameters: ['i32'];
-    result: 'isize';
-  };
+    parameters: ['i32'],
+    result: 'isize',
+  },
   free: {
-    parameters: ['pointer'];
-    result: 'void';
-  };
-}> {
-  const candidates = ['/usr/lib/libSystem.B.dylib', 'libc.so.6', 'libc.so'];
-  for (const path of candidates) {
-    try {
-      return dlopen(path, {
-        write: {
-          parameters: ['i32', 'buffer', 'usize'],
-          result: 'isize',
-        },
-        getpid: {
-          parameters: [],
-          result: 'i32',
-        },
-        sysconf: {
-          parameters: ['i32'],
-          result: 'isize',
-        },
-        free: {
-          parameters: ['pointer'],
-          result: 'void',
-        },
-      });
-    } catch (_) {}
-  }
-  throw new Error('fino:libc — could not open the platform C library');
-}
-const _lib = openLibc();
+    parameters: ['pointer'],
+    result: 'void',
+  },
+});
 // `_SC_NPROCESSORS_ONLN` is not a standardised value: Darwin and glibc assign
 // it different numbers, so it has to be selected per platform.
 const _SC_NPROCESSORS_ONLN = os === 'darwin' ? 58 : 84;

@@ -1,5 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { Realm } from 'fino:realm';
+import { EnvelopeKind } from 'internal:realm/envelope';
+import { postControl, type RealmPort } from 'internal:realm/transport-port';
 import { Process, env, execPath } from 'fino:process';
 import { openPty, type PtyHandle } from 'fino:test/pty';
 const encodeUtf8 = (value: string): Uint8Array => new TextEncoder().encode(value);
@@ -40,35 +42,41 @@ async function runRepl(input: string | Uint8Array): Promise<{
     result,
   };
 }
-function sendEval(port: MessagePort, id: number, code: string): void {
-  port.postMessage({
-    __eval: true,
-    id,
-    code,
-  });
+interface EvalOutcome {
+  ok: boolean;
+  value?: unknown;
+  message?: string;
 }
-function awaitResponse(port: MessagePort, id: number): Promise<Record<string, unknown>> {
+function sendEval(port: RealmPort, id: number, code: string): void {
+  postControl(port, EnvelopeKind.ReplEval, id, code);
+}
+function awaitResponse(port: RealmPort, id: number): Promise<EvalOutcome> {
   return new Promise((resolve) => {
-    port.addEventListener('message', function handler(ev: Event) {
-      const msg = (ev as MessageEvent<Record<string, unknown>>).data;
-      if (msg && (msg['id'] as number) === id) {
-        port.removeEventListener('message', handler);
-        resolve(msg);
+    const detach = port._addControlHandler((envelope, value) => {
+      if (envelope.correlation !== id) return false;
+      if (envelope.kind === EnvelopeKind.ReplEvalResult) {
+        detach();
+        resolve({ ok: true, value });
+        return true;
       }
+      if (envelope.kind === EnvelopeKind.ReplEvalError) {
+        detach();
+        const err = value as { message?: string } | null | undefined;
+        resolve({ ok: false, message: err?.message });
+        return true;
+      }
+      return false;
     });
   });
 }
-async function evalIn(
-  port: MessagePort,
-  id: number,
-  code: string,
-): Promise<Record<string, unknown>> {
+async function evalIn(port: RealmPort, id: number, code: string): Promise<EvalOutcome> {
+  const pending = awaitResponse(port, id);
   sendEval(port, id, code);
-  return awaitResponse(port, id);
+  return pending;
 }
-async function withRepl(fn: (port: MessagePort) => Promise<void>): Promise<void> {
+async function withRepl(fn: (port: RealmPort) => Promise<void>): Promise<void> {
   const realm = new Realm({ repl: true });
-  const port = realm.port as MessagePort;
+  const port = realm.port as unknown as RealmPort;
   port.start();
   const runPromise = realm.run();
   try {
@@ -86,47 +94,90 @@ describe('REPL realm', () => {
   it('evaluates a simple expression', async (t) => {
     await withRepl(async (port) => {
       const res = await evalIn(port, 1, '1 + 2');
-      t.equal(res['__eval_result'], true, 'result flag set');
-      t.equal(res['value'], 3, 'got correct value');
+      t.equal(res.ok, true, 'result envelope received');
+      t.equal(res.value, 3, 'got correct value');
     });
   });
   it('persists state across multiple evals', async (t) => {
     await withRepl(async (port) => {
       const r1 = await evalIn(port, 1, 'let x = 42');
-      t.equal(r1['__eval_result'], true, 'let declaration succeeds');
+      t.equal(r1.ok, true, 'let declaration succeeds');
       const r2 = await evalIn(port, 2, 'x + 1');
-      t.equal(r2['__eval_result'], true, 'variable visible');
-      t.equal(r2['value'], 43, 'correct value');
+      t.equal(r2.ok, true, 'variable visible');
+      t.equal(r2.value, 43, 'correct value');
     });
   });
   it('allows re-declaration of let in REPL mode', async (t) => {
     await withRepl(async (port) => {
       await evalIn(port, 1, 'let y = 10');
       const r2 = await evalIn(port, 2, 'let y = 20');
-      t.equal(r2['__eval_result'], true, 'redeclare succeeds');
+      t.equal(r2.ok, true, 'redeclare succeeds');
       const r3 = await evalIn(port, 3, 'y');
-      t.equal(r3['value'], 20, 'updated value');
+      t.equal(r3.value, 20, 'updated value');
     });
   });
   it('returns error envelope for SyntaxError', async (t) => {
     await withRepl(async (port) => {
       const res = await evalIn(port, 1, '1 +');
-      t.equal(res['__eval_error'], true, 'error flag set');
-      t.ok(typeof res['message'] === 'string', 'message present');
+      t.equal(res.ok, false, 'error envelope received');
+      t.ok(typeof res.message === 'string', 'message present');
     });
   });
   it('returns error envelope for ReferenceError', async (t) => {
     await withRepl(async (port) => {
       const res = await evalIn(port, 1, 'undeclaredVariableXyz');
-      t.equal(res['__eval_error'], true, 'error flag set');
-      t.ok(typeof res['message'] === 'string', 'message present');
+      t.equal(res.ok, false, 'error envelope received');
+      t.ok(typeof res.message === 'string', 'message present');
     });
   });
   it('handles top-level await', async (t) => {
     await withRepl(async (port) => {
       const res = await evalIn(port, 1, 'await Promise.resolve(99)');
-      t.equal(res['__eval_result'], true, 'result flag set');
-      t.equal(res['value'], 99, 'awaited value correct');
+      t.equal(res.ok, true, 'result envelope received');
+      t.equal(res.value, 99, 'awaited value correct');
+    });
+  });
+  it('ignores spoofed __eval user postMessage payloads (EnvelopeKind isolation)', async (t) => {
+    await withRepl(async (port) => {
+      let spoofedControlFrame = false;
+      const detach = port._addControlHandler((envelope) => {
+        if (
+          envelope.correlation === 777 &&
+          (envelope.kind === EnvelopeKind.ReplEvalResult ||
+            envelope.kind === EnvelopeKind.ReplEvalError)
+        ) {
+          spoofedControlFrame = true;
+        }
+        return false;
+      });
+      try {
+        // Send a plain user message with the legacy __eval property.
+        port.postMessage({
+          __eval: true,
+          id: 777,
+          code: 'globalThis.__spoofedEval = true; 123',
+        });
+        // Follow with a real control-frame eval; because channel frames are FIFO,
+        // if the spoofed message had triggered eval it would have run before this.
+        const check = await evalIn(port, 2, 'typeof globalThis.__spoofedEval');
+        t.equal(check.ok, true, 'legitimate control-frame eval succeeds');
+        t.equal(check.value, 'undefined', 'spoofed postMessage did not evaluate code');
+        t.equal(spoofedControlFrame, false, 'spoofed postMessage produced no eval response');
+      } finally {
+        detach();
+      }
+    });
+  });
+  it('buffers early ReplEval control frames sent before handler installation', async (t) => {
+    await withRepl(async (port) => {
+      const first = awaitResponse(port, 10);
+      const second = awaitResponse(port, 11);
+      sendEval(port, 10, 'const early = 7');
+      sendEval(port, 11, 'early * 6');
+      const [r1, r2] = await Promise.all([first, second]);
+      t.equal(r1.ok, true, 'first early eval succeeds');
+      t.equal(r2.ok, true, 'second early eval succeeds');
+      t.equal(r2.value, 42, 'early evals execute in FIFO order');
     });
   });
   it('rejects repl with process, remote, or watch options', async (t) => {

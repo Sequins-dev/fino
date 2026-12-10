@@ -77,6 +77,8 @@ import {
   StringPrototypeStartsWith,
   Uint8ArrayCtor,
   decodeURIComponentIntrinsic,
+  decodeUtf8Primordial,
+  encodeUtf8Primordial,
 } from 'internal:primordials';
 const IS_DARWIN = os === 'darwin';
 // Offset of st_mode in struct stat, and whether it is 16 bits wide.
@@ -144,78 +146,6 @@ const packageOwners = packageMap
       .sort((a, b) => b.prefix.length - a.prefix.length)
   : [];
 
-function encodeUtf8(value: string, terminate: boolean): Uint8Array {
-  let length = 0;
-  for (let i = 0; i < value.length; i++) {
-    const code = StringPrototypeCharCodeAt(value, i);
-    if (code < 128) length += 1;
-    else if (code < 2048) length += 2;
-    else if (code >= 55296 && code <= 56319 && i + 1 < value.length) {
-      const low = StringPrototypeCharCodeAt(value, i + 1);
-      if (low >= 56320 && low <= 57343) {
-        length += 4;
-        i++;
-      } else length += 3;
-    } else length += 3;
-  }
-  const bytes = new Uint8ArrayCtor(terminate ? length + 1 : length);
-  let at = 0;
-  for (let i = 0; i < value.length; i++) {
-    let code = StringPrototypeCharCodeAt(value, i);
-    if (code >= 55296 && code <= 56319 && i + 1 < value.length) {
-      const low = StringPrototypeCharCodeAt(value, i + 1);
-      if (low >= 56320 && low <= 57343) {
-        code = 65536 + ((code - 55296) << 10) + (low - 56320);
-        i++;
-      } else code = 65533;
-    } else if (code >= 55296 && code <= 57343) code = 65533;
-    if (code < 128) bytes[at++] = code;
-    else if (code < 2048) {
-      bytes[at++] = 192 | (code >> 6);
-      bytes[at++] = 128 | (code & 63);
-    } else if (code < 65536) {
-      bytes[at++] = 224 | (code >> 12);
-      bytes[at++] = 128 | ((code >> 6) & 63);
-      bytes[at++] = 128 | (code & 63);
-    } else {
-      bytes[at++] = 240 | (code >> 18);
-      bytes[at++] = 128 | ((code >> 12) & 63);
-      bytes[at++] = 128 | ((code >> 6) & 63);
-      bytes[at++] = 128 | (code & 63);
-    }
-  }
-  return bytes;
-}
-function decodeUtf8(bytes: Uint8Array, length: number): string {
-  let out = '';
-  for (let i = 0; i < length; ) {
-    const lead = bytes[i]!;
-    let code = 65533;
-    let width = 1;
-    if (lead < 128) code = lead;
-    else if (lead >= 194 && lead < 224 && i + 1 < length) {
-      code = ((lead & 31) << 6) | (bytes[i + 1]! & 63);
-      width = 2;
-    } else if (lead >= 224 && lead < 240 && i + 2 < length) {
-      code = ((lead & 15) << 12) | ((bytes[i + 1]! & 63) << 6) | (bytes[i + 2]! & 63);
-      width = 3;
-    } else if (lead >= 240 && lead < 245 && i + 3 < length) {
-      code =
-        ((lead & 7) << 18) |
-        ((bytes[i + 1]! & 63) << 12) |
-        ((bytes[i + 2]! & 63) << 6) |
-        (bytes[i + 3]! & 63);
-      width = 4;
-    }
-    if (code >= 65536) {
-      code -= 65536;
-      out += StringFromCharCode(55296 + (code >> 10), 56320 + (code & 1023));
-    } else out += StringFromCharCode(code);
-    i += width;
-  }
-  return out;
-}
-
 const KIND_MISSING = 0;
 const KIND_FILE = 1;
 const KIND_DIR = 2;
@@ -232,7 +162,7 @@ const pathBytes = new Uint8ArrayCtor(pathBuffer);
  * missing. Only a regular file is `KIND_FILE`.
  */
 function lstatKind(path: string): number {
-  if (lib.symbols.lstat(encodeUtf8(path, true), statBuffer) !== 0) return KIND_MISSING;
+  if (lib.symbols.lstat(encodeUtf8Primordial(path, true), statBuffer) !== 0) return KIND_MISSING;
   const at = STAT_MODE_OFFSET;
   const mode = IS_DARWIN
     ? statBytes[at]! | (statBytes[at + 1]! << 8)
@@ -247,16 +177,18 @@ function lastDevice(): number {
   return statBytes[0]! + statBytes[1]! * 256 + statBytes[2]! * 65536 + statBytes[3]! * 16777216;
 }
 function readlink(path: string): string | null {
-  const length = NumberCtor(lib.symbols.readlink(encodeUtf8(path, true), pathBuffer, 4096));
+  const length = NumberCtor(
+    lib.symbols.readlink(encodeUtf8Primordial(path, true), pathBuffer, 4096),
+  );
   if (length < 0 || length >= 4096) return null;
-  return decodeUtf8(pathBytes, length);
+  return decodeUtf8Primordial(pathBytes, length);
 }
 /** Letter-case canonical form of an existing, symlink-free path. */
 function canonicalCase(path: string): string {
-  if (lib.symbols.realpath(encodeUtf8(path, true), pathBuffer) === null) return path;
+  if (lib.symbols.realpath(encodeUtf8Primordial(path, true), pathBuffer) === null) return path;
   let length = 0;
   while (length < 4096 && pathBytes[length] !== 0) length++;
-  return decodeUtf8(pathBytes, length);
+  return decodeUtf8Primordial(pathBytes, length);
 }
 /**
  * Whether names under `dir` compare case-insensitively.
@@ -267,7 +199,8 @@ function canonicalCase(path: string): string {
  */
 function foldsCase(dir: string): boolean {
   return (
-    IS_DARWIN && NumberCtor(lib.symbols.pathconf(encodeUtf8(dir, true), PC_CASE_SENSITIVE)) !== 1
+    IS_DARWIN &&
+    NumberCtor(lib.symbols.pathconf(encodeUtf8Primordial(dir, true), PC_CASE_SENSITIVE)) !== 1
   );
 }
 
@@ -396,7 +329,7 @@ function missing(
 }
 
 function fileUrlFromPath(path: string): string {
-  const bytes = encodeUtf8(path, false);
+  const bytes = encodeUtf8Primordial(path, false);
   let encoded = 'file://';
   for (let i = 0; i < bytes.length; i++) {
     const byte = bytes[i]!;

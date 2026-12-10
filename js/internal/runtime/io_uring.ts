@@ -10,9 +10,8 @@
  * @internal
  */
 import { dlopen, Pointer } from 'fino:ffi';
-import type { DynamicLibrary } from 'fino:ffi';
 import { timespecParts } from 'internal:runtime/clock';
-import { readErrno } from 'internal:io/platform';
+import { LIBC, errnoFn, readErrno } from 'internal:io/platform';
 import { suppressSignal, unwatchSignal, watchSignal } from 'internal:process';
 import {
   EVFILT_COMPLETION,
@@ -43,31 +42,25 @@ interface CqeEvent extends LoopEvent {
   res: number;
 }
 
-type IoUringLib = DynamicLibrary<{
-  syscall: {
-    parameters: ['i64', 'i64', 'i64', 'i64', 'i64', 'i64', 'i64'];
-    result: 'i64';
-  };
-  __errno_location: { parameters: []; result: 'pointer' };
-  mmap: { parameters: ['pointer', 'usize', 'i32', 'i32', 'i32', 'i64']; result: 'pointer' };
-  munmap: { parameters: ['pointer', 'usize']; result: 'i32' };
-  close: { parameters: ['i32']; result: 'i32' };
-  read: { parameters: ['i32', 'buffer', 'usize']; result: 'isize' };
-}>;
-
-let _lib: IoUringLib | null = null;
-function getLib(): IoUringLib {
-  return (_lib ??= dlopen('libc.so.6', {
+function openLib() {
+  return dlopen(LIBC, {
     syscall: {
       parameters: ['i64', 'i64', 'i64', 'i64', 'i64', 'i64', 'i64'],
       result: 'i64',
     },
-    __errno_location: { parameters: [], result: 'pointer' },
+    [errnoFn]: { parameters: [], result: 'pointer' },
     mmap: { parameters: ['pointer', 'usize', 'i32', 'i32', 'i32', 'i64'], result: 'pointer' },
     munmap: { parameters: ['pointer', 'usize'], result: 'i32' },
     close: { parameters: ['i32'], result: 'i32' },
     read: { parameters: ['i32', 'buffer', 'usize'], result: 'isize' },
-  }));
+  });
+}
+
+type IoUringLib = ReturnType<typeof openLib>;
+
+let _lib: IoUringLib | null = null;
+function getLib(): IoUringLib {
+  return (_lib ??= openLib());
 }
 
 const USER_DATA_SHIFT = 48n;

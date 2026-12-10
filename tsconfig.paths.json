@@ -634,6 +634,12 @@
       "internal:bootstrap": [
         "./js/internal/bootstrap.ts"
       ],
+      "internal:bootstrap/child": [
+        "./js/internal/bootstrap/child.ts"
+      ],
+      "internal:bootstrap/repl": [
+        "./js/internal/bootstrap/repl.ts"
+      ],
       "internal:bytes/float": [
         "./js/internal/bytes/float.ts"
       ],
@@ -1510,11 +1516,20 @@
       "internal:primordials": [
         "./js/internal/primordials.ts"
       ],
+      "internal:process/argv-format": [
+        "./js/internal/process/argv-format.ts"
+      ],
+      "internal:process/child": [
+        "./js/internal/process/child.ts"
+      ],
       "internal:process/cwd": [
         "./js/internal/process/cwd.ts"
       ],
       "internal:process/exit": [
         "./js/internal/process/exit.ts"
+      ],
+      "internal:process/signals": [
+        "./js/internal/process/signals.ts"
       ],
       "internal:process/spawn": [
         "./js/internal/process/spawn.ts"
@@ -1668,6 +1683,9 @@
       ],
       "internal:security/sandbox/spawn": [
         "./js/internal/security/sandbox/spawn.ts"
+      ],
+      "internal:security/sandbox/validate": [
+        "./js/internal/security/sandbox/validate.ts"
       ],
       "internal:security/sri": [
         "./js/internal/security/sri.ts"

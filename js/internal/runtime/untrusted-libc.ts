@@ -20,12 +20,8 @@
  * @internal
  */
 import { writeBytes as writeHostBytes } from 'internal:runtime/host-libc';
-import {
-  byteLengthOf,
-  encodeUtf8Primordial,
-  stripTerminalControlBytes,
-} from 'internal:tty/sanitize';
-import { StringCtor } from 'internal:primordials';
+import { byteLengthOf, stripTerminalControlBytes } from 'internal:tty/sanitize';
+import { encodeUtf8Primordial, StringCtor } from 'internal:primordials';
 
 const ErrorCtor = Error;
 
