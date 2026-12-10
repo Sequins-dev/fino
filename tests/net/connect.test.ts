@@ -899,6 +899,58 @@ describe('dial over loopback', () => {
     }
   });
 
+  it('falls back immediately to IPv4 when the IPv6 candidate fails synchronously in connect()', async (t) => {
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const handlesBefore = loop._activeHandleCounts();
+    let socket: Socket | null = null;
+    let peer: Socket | null = null;
+    try {
+      const port = (listener.address as { port: number }).port;
+      const accepted = listener.accept();
+      // attemptDelayMs exceeds timeoutMs, so dial() only succeeds if the
+      // synchronous IPv6 connect() error rejects immediately and triggers
+      // immediate fallback to 127.0.0.1.
+      const dialed = await dial({
+        hostname: 'sync-v6-fail.test',
+        port,
+        resolve: async (_host, family) => (family === 6 ? ['fe80::1'] : ['127.0.0.1']),
+        attemptDelayMs: 5_000,
+        timeoutMs: 2_000,
+      });
+      socket = dialed as Socket;
+      t.equal(
+        (socket.remoteAddress as { ip?: string } | null)?.ip,
+        '127.0.0.1',
+        'Happy Eyeballs fell back to IPv4 after synchronous IPv6 connect() failure',
+      );
+      peer = await within(accepted, 2_000, 'IPv4 listener accept');
+      t.ok(peer !== null, 'IPv4 listener accepted the fallback connection');
+      const [clientReader, clientWriter] = socket.split();
+      const [serverReader, serverWriter] = peer!.split();
+      await clientWriter.write(new TextEncoder().encode('ping'));
+      await clientWriter.flush();
+      const got = await serverReader.readAtMost(16);
+      t.equal(new TextDecoder().decode(got.value!), 'ping', 'fallback socket transmits data');
+      await serverWriter.write(new TextEncoder().encode('pong'));
+      await serverWriter.flush();
+      const reply = await clientReader.readAtMost(16);
+      t.equal(new TextDecoder().decode(reply.value!), 'pong', 'fallback socket receives data');
+      clientReader.close();
+      clientWriter.close();
+      serverReader.close();
+      serverWriter.close();
+      socket = null;
+      peer = null;
+    } finally {
+      socket?.close();
+      peer?.close();
+      listener.close();
+    }
+    const handlesAfter = loop._activeHandleCounts();
+    t.equal(handlesAfter.writes, handlesBefore.writes, 'no write watch leaked');
+    t.equal(handlesAfter.reads, handlesBefore.reads, 'no read watch leaked');
+  });
+
   it('lookupAll answers localhost for both families without DNS I/O', async (t) => {
     t.deepEqual(await lookupAll('localhost', { family: 6 }), [{ address: '::1', family: 6 }]);
     t.deepEqual(await lookupAll('localhost', { family: 4 }), [{ address: '127.0.0.1', family: 4 }]);
