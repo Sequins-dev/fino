@@ -54,7 +54,9 @@
  *
  * @internal
  */
+import { asByteView } from 'fino:bytes';
 import { buildWireResponse, Headers, Request, Response } from 'internal:net/http/wire';
+import { multiplexedRequestHeaders, responseHasBody } from './semantics.ts';
 import { Nghttp2Session } from './h2/session.ts';
 import * as loop from 'internal:runtime/loop';
 import type { CancelablePromise } from 'internal:runtime/loop';
@@ -149,14 +151,6 @@ interface StreamDeferred {
  *
  * @internal
  */
-/** Connection-specific fields HTTP/2 and HTTP/3 forbid (RFC 9113 §8.2.2, RFC 9114 §4.2). */
-const CONNECTION_SPECIFIC = new Set([
-  'host',
-  'connection',
-  'keep-alive',
-  'transfer-encoding',
-  'upgrade',
-]);
 /**
  * A request's regular header fields for HTTP/2 or HTTP/3 `HEADERS`, without
  * pseudo-headers and without connection-specific fields (`Host` becomes
@@ -166,11 +160,7 @@ const CONNECTION_SPECIFIC = new Set([
  * @internal
  */
 export function multiplexedHeaderFields(req: Request): Array<[string, string]> {
-  const fields: Array<[string, string]> = [];
-  for (const [name, value] of req.headers.entries()) {
-    if (!CONNECTION_SPECIFIC.has(name) && !name.startsWith(':')) fields.push([name, value]);
-  }
-  return fields;
+  return multiplexedRequestHeaders(req.headers.entries());
 }
 
 export class H2PoolEntry {
@@ -470,8 +460,7 @@ export class H2PoolEntry {
         while (!stream.done) {
           const result = await iterator.next();
           if (result.done) break;
-          const bytes =
-            result.value instanceof Uint8Array ? result.value : new Uint8Array(result.value);
+          const bytes = asByteView(result.value);
           if (bytes.byteLength === 0) continue;
           for (let offset = 0; offset < bytes.byteLength && !stream.done; offset += 64 * 1024) {
             this.#session.setStreamData(
@@ -803,8 +792,7 @@ export class H2PoolEntry {
       );
       return;
     }
-    const method = s.method.toUpperCase();
-    const hasBody = method !== 'HEAD' && s.status !== 204 && s.status !== 205 && s.status !== 304;
+    const hasBody = responseHasBody(s.status, s.method);
     try {
       const response = buildWireResponse({
         version: 'HTTP/2',

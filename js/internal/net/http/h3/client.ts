@@ -55,7 +55,9 @@
  *
  * @internal
  */
+import { asByteView, concatBytes } from 'fino:bytes';
 import { withAbort } from 'internal:abort';
+import { isSafeMethod, responseHasBody } from '../semantics.ts';
 import { DEFAULT_MAX_FIELD_SECTION_SIZE, Nghttp3Session, h3FieldSize } from './session.ts';
 import type { H3BodySource, H3SessionCallbacks, H3SessionOptions } from './session.ts';
 import { h3Available, NGHTTP3_ERR_CONN_CLOSING, NGHTTP3_H3_REQUEST_CANCELLED } from './bindings.ts';
@@ -79,8 +81,6 @@ import {
   webTransportSessionBody,
 } from './webtransport.ts';
 import { MAX_H3_ORIGINS, normalizeH3Origin } from './origin.ts';
-
-const EARLY_DATA_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE']);
 
 async function waitForHandshake(conn: QuicConnection, signal?: AbortSignal | null): Promise<void> {
   if (conn.handshakeComplete) return;
@@ -227,9 +227,9 @@ interface PendingRequest {
  */
 function bodySourceFromInit(url: string | URL, init?: H3RequestInit): H3BodySource | undefined {
   if (init?.body == null) return undefined;
-  if (init.body instanceof Uint8Array) return init.body.byteLength > 0 ? init.body : undefined;
-  if (init.body instanceof ArrayBuffer) {
-    return init.body.byteLength > 0 ? new Uint8Array(init.body) : undefined;
+  if (init.body instanceof Uint8Array || init.body instanceof ArrayBuffer) {
+    const view = asByteView(init.body);
+    return view.byteLength > 0 ? view : undefined;
   }
   // Open-ended bodies, such as a WebTransport CONNECT stream, stream as given.
   if (
@@ -732,7 +732,7 @@ export class H3ClientSession {
     }
     const parsed = typeof url === 'string' ? new URL(url) : url;
     const method = init?.method ?? 'GET';
-    if (!EARLY_DATA_SAFE_METHODS.has(method.toUpperCase())) {
+    if (!isSafeMethod(method)) {
       try {
         await waitForHandshake(this.#conn, init?.signal);
       } catch (error) {
@@ -1082,10 +1082,7 @@ export class H3ClientSession {
       this.#advertisedOrigins.delete(pending.origin);
       this.#withdrawnOrigins.add(pending.origin);
     }
-    const body =
-      pending.method === 'HEAD' || statusNum === 204 || statusNum === 205 || statusNum === 304
-        ? null
-        : (pending.body as any);
+    const body = responseHasBody(statusNum, pending.method) ? (pending.body as any) : null;
     const response = new Response(body, {
       status: statusNum,
       headers,
@@ -1185,24 +1182,6 @@ export class H3ClientSession {
   [Symbol.dispose](): void {
     this.close();
   }
-}
-/**
- * Concatenates byte chunks into a single contiguous `Uint8Array`.
- *
- * Returns the sole chunk unchanged when there is only one, avoiding a copy.
- *
- * @internal
- */
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-  if (parts.length === 1) return parts[0]!;
-  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
 }
 /**
  * Reads from an incoming stream until its WebTransport routing prefix is known.

@@ -72,9 +72,12 @@
  *
  */
 import { Blob, File } from './blob.ts';
-import { encodeUtf8 } from 'internal:encoding';
-import { randBytes } from '../internal/openssl.ts';
-import { encodeBase64Url } from 'fino:bytes';
+import {
+  createMultipartBoundary,
+  formatContentDisposition,
+  serializeMultipart,
+  type MultipartSerializePart,
+} from '../internal/mime/multipart.ts';
 // ---------------------------------------------------------------------------
 // Multipart/form-data serialization
 // ---------------------------------------------------------------------------
@@ -87,13 +90,11 @@ import { encodeBase64Url } from 'fino:bytes';
  * @internal
  */
 export function _createMultipartBoundary(): string {
-  const bytes = new ArrayBuffer(18);
-  randBytes(bytes, 18);
-  return '----fino-formdata-' + encodeBase64Url(new Uint8Array(bytes));
-}
-// Escape content-disposition parameter values so names cannot inject headers.
-function _escapeParameter(s: string): string {
-  return encodeURIComponent(s.replace(/\r\n|\r|\n/g, '\r\n'));
+  return createMultipartBoundary({
+    prefix: '----fino-formdata-',
+    byteLength: 18,
+    encoding: 'base64url',
+  });
 }
 /**
  * Serialize a FormData instance to multipart/form-data wire format.
@@ -129,47 +130,33 @@ export async function _serializeFormData(
   contentType: string;
   body: Uint8Array;
 }> {
-  if (!boundary) boundary = _createMultipartBoundary();
-  const parts: Uint8Array[] = [];
-  let hasEntries = false;
+  const parts: MultipartSerializePart[] = [];
   for (const [name, value] of fd) {
-    hasEntries = true;
-    parts.push(encodeUtf8(`--${boundary}\r\n`));
     if (typeof value === 'string') {
-      parts.push(
-        encodeUtf8(`Content-Disposition: form-data; name="${_escapeParameter(name)}"\r\n\r\n`),
-      );
-      parts.push(encodeUtf8(value));
+      parts.push({
+        headers: [['Content-Disposition', formatContentDisposition('form-data', { name })]],
+        body: value,
+      });
     } else {
       const type = value.type || 'application/octet-stream';
-      parts.push(
-        encodeUtf8(
-          `Content-Disposition: form-data; name="${_escapeParameter(name)}"; filename="${_escapeParameter(value.name)}"\r\nContent-Type: ${type}\r\n\r\n`,
-        ),
-      );
-      parts.push(new Uint8Array(await value.arrayBuffer()));
+      parts.push({
+        headers: [
+          [
+            'Content-Disposition',
+            formatContentDisposition('form-data', { name, filename: value.name }),
+          ],
+          ['Content-Type', type],
+        ],
+        body: new Uint8Array(await value.arrayBuffer()),
+      });
     }
-    parts.push(encodeUtf8('\r\n'));
   }
-  if (!hasEntries) {
-    return {
-      contentType: `multipart/form-data; boundary=${boundary}`,
-      body: new Uint8Array(0),
-    };
-  }
-  parts.push(encodeUtf8(`--${boundary}--\r\n`));
-  // Concatenate all parts
-  let totalLen = 0;
-  for (let i = 0; i < parts.length; i++) totalLen += parts[i]!.byteLength;
-  const body = new Uint8Array(totalLen);
-  let offset = 0;
-  for (let i = 0; i < parts.length; i++) {
-    body.set(parts[i]!, offset);
-    offset += parts[i]!.byteLength;
-  }
+  const serialized = serializeMultipart(parts, boundary || _createMultipartBoundary(), {
+    emptyAsZeroBytes: true,
+  });
   return {
-    contentType: `multipart/form-data; boundary=${boundary}`,
-    body,
+    contentType: `multipart/form-data; boundary=${serialized.boundary}`,
+    body: serialized.body,
   };
 }
 /**

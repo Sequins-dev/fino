@@ -48,8 +48,8 @@
  * - SMTP AUTH: https://www.rfc-editor.org/rfc/rfc4954
  * - DKIM: https://www.rfc-editor.org/rfc/rfc6376
  */
-import { encodeBase64, encodeHex } from 'fino:bytes';
-import { hmac, digest, randBytes } from './internal/openssl.ts';
+import { encodeBase64 } from 'fino:bytes';
+import { hmac, digest } from './internal/openssl.ts';
 import { topic } from 'fino:context/topic';
 import type { Socket } from 'fino:net/socket';
 import type { TlsSocket } from 'fino:net/tls';
@@ -69,6 +69,11 @@ import {
   normalizeLineBreaks,
   parseMailbox,
 } from 'internal:mime/encoding';
+import {
+  createMultipartBoundary,
+  isValidMultipartBoundary,
+  serializeMultipartText,
+} from 'internal:mime/multipart';
 import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
 
 /**
@@ -227,8 +232,6 @@ const MAX_REPLY_LINE = 4096;
 const MAX_REPLY_LINES = 256;
 /** RFC 5322 msg-id: `<left@right>`, printable ASCII without whitespace or angle brackets. */
 const MESSAGE_ID = /^<[\x21-\x3b\x3d\x3f-\x7e]+@[\x21-\x3b\x3d\x3f-\x7e]+>$/;
-/** RFC 2046 bchars, leaving room for the `-alt` suffix within the 70-character limit. */
-const BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=?]{1,66}$/;
 const TOKEN = '[A-Za-z0-9!#$&^_.+\\-]+';
 /** `type/subtype` with optional token or quoted-string parameters (no CR, LF, or embedded quotes). */
 const CONTENT_TYPE = new RegExp(
@@ -236,9 +239,7 @@ const CONTENT_TYPE = new RegExp(
 );
 
 function createMimeBoundary(): string {
-  const bytes = new ArrayBuffer(16);
-  randBytes(bytes, 16);
-  return `fino-${encodeHex(new Uint8Array(bytes))}`;
+  return createMultipartBoundary({ prefix: 'fino-', byteLength: 16, encoding: 'hex' });
 }
 
 /** A text body part: as-is when 7-bit safe, otherwise quoted-printable. */
@@ -292,7 +293,7 @@ export function renderMessage(message: EmailMessage): string {
   if (message.messageId !== undefined && !MESSAGE_ID.test(message.messageId)) {
     throw new Error('Invalid email Message-ID');
   }
-  if (message.boundary !== undefined && !BOUNDARY.test(message.boundary)) {
+  if (message.boundary !== undefined && !isValidMultipartBoundary(message.boundary, 66)) {
     throw new Error('Invalid MIME boundary');
   }
   const boundary = message.boundary ?? createMimeBoundary();
@@ -307,7 +308,10 @@ export function renderMessage(message: EmailMessage): string {
   const attachments = message.attachments ?? [];
   let body: string;
   if (message.html !== undefined && message.text !== undefined) {
-    body = `--${boundary}-alt\r\n${textPart('plain', message.text)}--${boundary}-alt\r\n${textPart('html', message.html)}--${boundary}-alt--\r\n`;
+    body = serializeMultipartText(
+      [textPart('plain', message.text), textPart('html', message.html)],
+      `${boundary}-alt`,
+    );
     if (attachments.length === 0) {
       headers.push(`Content-Type: multipart/alternative; boundary="${boundary}-alt"`);
       return finish(headers.join('\r\n') + `\r\n\r\n${body}`);
@@ -320,7 +324,9 @@ export function renderMessage(message: EmailMessage): string {
   if (attachments.length > 0) {
     headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
     const parts = [
-      `--${boundary}\r\n${message.html !== undefined && message.text !== undefined ? `Content-Type: multipart/alternative; boundary="${boundary}-alt"\r\n\r\n${body}` : body}`,
+      message.html !== undefined && message.text !== undefined
+        ? `Content-Type: multipart/alternative; boundary="${boundary}-alt"\r\n\r\n${body}`
+        : body,
     ];
     for (const attachment of attachments) {
       assertHeader(attachment.filename);
@@ -335,11 +341,10 @@ export function renderMessage(message: EmailMessage): string {
           : encodeBase64(attachment.content),
       );
       parts.push(
-        `--${boundary}\r\nContent-Type: ${contentType}\r\nContent-Disposition: attachment;${dispositionFilename(attachment.filename)}\r\nContent-Transfer-Encoding: base64\r\n\r\n${content}\r\n`,
+        `Content-Type: ${contentType}\r\nContent-Disposition: attachment;${dispositionFilename(attachment.filename)}\r\nContent-Transfer-Encoding: base64\r\n\r\n${content}\r\n`,
       );
     }
-    parts.push(`--${boundary}--\r\n`);
-    return finish(headers.join('\r\n') + '\r\n\r\n' + parts.join(''));
+    return finish(headers.join('\r\n') + '\r\n\r\n' + serializeMultipartText(parts, boundary));
   }
   return finish(headers.join('\r\n') + '\r\n' + body);
 }

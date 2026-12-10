@@ -67,12 +67,13 @@ import {
 import { collectBytes } from 'fino:bytes';
 import { Headers, Request, Response, buildWireResponse } from './index.ts';
 import {
-  fetch as runtimeFetch,
-  _acquireFetchH3Session,
-  _adoptFetchH3ConnectionForTest,
-  _closeFetchPoolSlot,
-  _getFetchResponseMetadata,
-} from '../../globals/fetch.ts';
+  HttpTransport,
+  defaultHttpTransport,
+  computeReferrerHeader,
+  getTransportResponseMetadata,
+  type HttpQuicOptions,
+} from '../../internal/net/http/transport.ts';
+import { isIdempotentMethod } from '../../internal/net/http/semantics.ts';
 import { EventSource } from '../../globals/eventsource.ts';
 import type { EventSourceInit } from '../../globals/eventsource.ts';
 import { WebSocketConnection } from './websocket.ts';
@@ -362,8 +363,8 @@ export interface HttpClientOptions {
    */
   protocols?: readonly HttpClientProtocol[];
   /**
-   * TLS options forwarded to the underlying fetch, EventSource, and QUIC
-   * transports.
+   * TLS options forwarded to the underlying transport, EventSource, and QUIC
+   * connections.
    */
   tls?: {
     /**
@@ -383,6 +384,13 @@ export interface HttpClientOptions {
      */
     key?: string;
   };
+  /**
+   * Custom `HttpTransport` instance for isolated connection pooling and
+   * Alt-Svc state. Defaults to the Realm's shared `defaultHttpTransport`.
+   *
+   * @internal
+   */
+  transport?: HttpTransport;
 }
 /**
  * Per-request overrides for `HttpClient.request()` and the underlying send.
@@ -905,15 +913,7 @@ function protocolFromResponse(response: Response): HttpClientProtocol {
   return 'http/1.1';
 }
 function isIdempotent(method: string): boolean {
-  const upper = method.toUpperCase();
-  return (
-    upper === 'GET' ||
-    upper === 'HEAD' ||
-    upper === 'OPTIONS' ||
-    upper === 'TRACE' ||
-    upper === 'PUT' ||
-    upper === 'DELETE'
-  );
+  return isIdempotentMethod(method);
 }
 function isReplayable(body: unknown): boolean {
   if (body == null) return true;
@@ -1614,8 +1614,8 @@ export class HttpSession {
   }
   /** Pool a connected QUIC connection as this session's h3 transport (tests). @internal */
   async _attachH3TransportForTest(conn: QuicConnection): Promise<void> {
-    await _closeFetchPoolSlot(this.origin, `${this.id}:0`);
-    await _adoptFetchH3ConnectionForTest(this.origin, conn, {
+    await this.#client._transport.closePoolSlot(this.origin, `${this.id}:0`);
+    await this.#client._transport.adoptH3ConnectionForTest(this.origin, conn, {
       tls: this.#client.tls,
       poolSlot: `${this.id}:0`,
     });
@@ -1719,32 +1719,35 @@ export class HttpSession {
         slot = await this.#acquire(controller.signal);
         timing.queueEnd = performance.now();
         timing.startTime = timing.queueEnd;
-        response = await runtimeFetch(url.href, {
+        const computedReferer = computeReferrerHeader(init.referrer, init.referrerPolicy, url.href);
+        const sendHeaders = new Headers(headers)._setGuard('request');
+        if ((method === 'GET' || method === 'HEAD') && init.body != null) {
+          throw new TypeError('HttpClient: GET and HEAD requests cannot have a body');
+        }
+        response = await this.#client._transport.send({
+          url: url.href,
           method,
-          headers,
-          body: init.body,
-          // Streaming bodies are always sent half-duplex; Fetch requires the
-          // caller to opt in explicitly, HttpClient does not.
-          duplex: 'half',
+          headers: sendHeaders,
+          body: init.body ?? null,
           signal: controller.signal,
           redirect: init.redirect,
           integrity: init.integrity,
-          referrer: init.referrer,
-          referrerPolicy: init.referrerPolicy,
           trailers: init.trailers,
           tls: init.tls ?? this.#client.tls,
           // h3 sessions pin HTTP/3; 'auto' offers h2 then http/1.1 through
           // ALPN (cleartext stays h1) and follows Alt-Svc only when the
           // client opted in with `altSvc: true`.
           protocol: this.#fallback || this.protocol === 'auto' ? 'auto' : this.protocol,
+          trustedHeaders: computedReferer === null ? undefined : { referer: computedReferer },
           poolSlot: `${this.id}:${slot}`,
           altSvc: this.#client.altSvc,
-          quic: init.quic,
+          quic: init.quic as HttpQuicOptions | undefined,
           decompress: init.decompress ?? this.#client.decompress,
           maxBufferedBodyBytes: this.#client.maxBufferedResponseBytes,
           connectTimeoutMs: timeouts.connectTimeoutMs,
-        } as any);
-        const metadata = _getFetchResponseMetadata(response);
+          context: 'HttpClient',
+        });
+        const metadata = getTransportResponseMetadata(response);
         const servedProtocol = protocolFromResponse(response);
         connection = {
           id: metadata?.connectionId ?? nextConnectionId(),
@@ -1832,7 +1835,7 @@ export class HttpSession {
       unreadBodyMs: timeouts.unreadBodyTimeoutMs,
       maxBufferedBytes: this.#client.maxBufferedResponseBytes,
       lifecycleSignal: controller.signal,
-      transportFailure: _getFetchResponseMetadata(response)?.bodyClosed ?? null,
+      transportFailure: getTransportResponseMetadata(response)?.bodyClosed ?? null,
     });
   }
   /**
@@ -1901,11 +1904,11 @@ export class HttpSession {
     if (options.protocols !== undefined && options.protocols.length > 0) {
       headers.set('sec-webtransport-protocol', options.protocols.join(', '));
     }
-    const lease = await _acquireFetchH3Session(url.href, {
+    const lease = await this.#client._transport.acquireH3Session(url.href, {
       tls: options.tls ?? this.#client.tls,
-      quic: options.quic as Record<string, unknown> | undefined,
+      quic: options.quic as HttpQuicOptions | undefined,
       poolSlot: `${this.id}:0`,
-      connectTimeout: this.#client.timeouts.connectTimeoutMs,
+      connectTimeoutMs: this.#client.timeouts.connectTimeoutMs,
     });
     const webtransport = await lease.session.webtransport(url.href, {
       headers,
@@ -1933,7 +1936,9 @@ export class HttpSession {
     // finishes and becomes the replacement connection.
     await Promise.all(
       this.#activeBySlot.map((_, slot) =>
-        _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`, { connecting: false }),
+        this.#client._transport.closePoolSlot(this.origin, `${this.id}:${slot}`, {
+          connecting: false,
+        }),
       ),
     );
     // Replacement connections renegotiate, so admit one request per slot until
@@ -1957,7 +1962,9 @@ export class HttpSession {
       waiter.reject(new Error('HTTP session closed'));
     }
     await Promise.all(
-      this.#activeBySlot.map((_, slot) => _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`)),
+      this.#activeBySlot.map((_, slot) =>
+        this.#client._transport.closePoolSlot(this.origin, `${this.id}:${slot}`),
+      ),
     );
     this.#events.push({
       type: 'closed',
@@ -2008,6 +2015,7 @@ export class HttpClient {
   readonly #headers: Headers;
   readonly #protocols: readonly HttpSessionProtocol[];
   readonly #sessions = new Map<string, HttpSession>();
+  readonly #transport: HttpTransport;
   #closed = false;
   /**
    * TLS options inherited by requests, SSE helpers, and HTTP/3 sessions.
@@ -2062,6 +2070,15 @@ export class HttpClient {
     this.retry = options.retry ?? { attempts: 1 };
     this.decompress = options.decompress !== false;
     this.altSvc = options.altSvc === true;
+    this.#transport = options.transport ?? defaultHttpTransport;
+  }
+  /**
+   * Underlying `HttpTransport` owned or shared by this client.
+   *
+   * @internal
+   */
+  get _transport(): HttpTransport {
+    return this.#transport;
   }
   #assertOpen(): void {
     if (this.#closed) throw new Error('HTTP client closed');
