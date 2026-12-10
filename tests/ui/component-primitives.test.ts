@@ -122,4 +122,37 @@ describe('fino:ui/components primitive foundation', () => {
     toHtml(tree, { actions: nextActions });
     t.equal(nextActions.size, 2, 'reusing a tree registers actions for each independent walk');
   });
+
+  it('lowers primitive tag calls through lowerTree while preserving SVG text and native inputs', (t) => {
+    const direct = toHtml(
+      Box({
+        key: 'root-box',
+        direction: 'row',
+        children: [
+          Text({ key: 't', color: 'cyan', children: 'hello' }),
+          h('svg', { viewBox: '0 0 10 10' }, h('text', { x: 2, y: 4 }, 'svg-label')),
+          h('input', { type: 'hidden', name: 'token', value: 'abc' }),
+          h('div', { onClick: () => {} }, 'plain'),
+        ],
+      }),
+    );
+    t.equal(direct.type, 'div', 'Box() lowered through registered tag lowering');
+    t.equal(direct.key, 'root-box', 'key preserved through lowerTree');
+    const html = renderToHtml(direct);
+    t.ok(html.includes('<span style="white-space:pre;color:var(--tui-cyan)">hello</span>'));
+    t.ok(html.includes('<svg viewBox="0 0 10 10"><text x="2" y="4">svg-label</text></svg>'));
+    t.ok(html.includes('<input type="hidden" name="token" value="abc">'));
+    t.equal(html.includes('onClick'), false, 'handler props stripped before serialization');
+
+    // Direct lowerTree(node, 'html') also lowers registered primitive tags.
+    const lowered = lowerTree(h('box', { direction: 'row' }, h('rule', null)), 'html');
+    t.equal(lowered.type, 'div');
+    t.equal((lowered.children[0] as VNode).type, 'hr');
+
+    // Infinite component lowering still fails via lowerTree's depth guard.
+    function Cycle(): VNode {
+      return h(Cycle, null);
+    }
+    t.throws(() => toHtml(h(Cycle, null)), /did not reach a primitive/);
+  });
 });

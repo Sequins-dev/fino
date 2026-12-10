@@ -28,8 +28,8 @@
 import { cwd } from '../process.ts';
 import { pathToFileUrl } from '../file/path.ts';
 import { Task } from '../task.ts';
-import { DiskFileSystem } from '../file/fs.ts';
 import { allowInternalForTests } from 'internal:loader-hooks';
+import { discoverSourceFiles } from 'internal:tooling/files';
 /**
  * Convert a CLI path argument into a specifier the module loader accepts.
  *
@@ -55,23 +55,17 @@ function normalizeModuleSpecifier(path: string): string {
  * a deterministic run order.
  */
 async function expandArg(arg: string): Promise<string[]> {
-  const isGlob = arg.includes('*') || arg.includes('?') || arg.includes('{');
-  const isDir = arg.endsWith('/') || !/\.[^/]+$/.test(arg);
-  if (!isGlob && !isDir) {
-    return [arg];
-  }
-  const fs = new DiskFileSystem();
-  const pattern = isGlob ? arg : arg.replace(/\/$/, '') + '/**/*.bench.ts';
-  const base = cwd();
-  const results: string[] = [];
-  for await (const entry of fs.glob(pattern, {
-    cwd: base,
-    onlyFiles: true,
-  })) {
-    results.push(entry.path.toString());
-  }
-  results.sort();
-  return results;
+  return discoverSourceFiles([arg], {
+    match: (path) => path.endsWith('.bench.ts'),
+    ignores: [],
+    ignoreHidden: false,
+    walkCwdWhenEmpty: false,
+    throwOnEmptyGlob: false,
+    missingInput: 'passthrough-file',
+    filterExplicitFiles: false,
+    filterGlobs: false,
+    preserveExplicitPaths: true,
+  });
 }
 /**
  * The `bench` subcommand used by the root Fino CLI.

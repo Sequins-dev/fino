@@ -17,6 +17,7 @@ import type { Color, Style } from 'fino:tty/style';
 import { parseAnsi, stringWidth, graphemes, clusterWidth } from 'fino:tty/frame';
 import type { CursorPlacement, Frame, HitRect, Rect, Row, Segment } from 'fino:tty/frame';
 import type { Align, BorderStyle, Justify, WrapMode } from 'fino:ui/components';
+import { TerminalNode } from 'internal:tty/host';
 
 /** Anything the engine can lay out: a VNode or a retained terminal node. */
 export interface LayoutNode {
@@ -488,29 +489,6 @@ function renderMeasured(
   );
 }
 
-const measureCache = new WeakMap<object, Map<string, Measured>>();
-interface NodePaint {
-  rect: Rect;
-  order: number;
-}
-
-const nodePaints = new WeakMap<object, NodePaint>();
-
-/** Frame-relative rect a node was last painted at, for event dispatch. */
-export function nodeRect(node: object): Rect | undefined {
-  return nodePaints.get(node)?.rect;
-}
-
-/** Paint order a node last received; larger values are visually above smaller ones. */
-export function nodePaintOrder(node: object): number | undefined {
-  return nodePaints.get(node)?.order;
-}
-
-/** Drop cached measurements for a retained node (called by the host on change). */
-export function invalidateMeasure(node: object): void {
-  measureCache.delete(node);
-}
-
 interface BoxSpec {
   direction: 'row' | 'column';
   wrap: boolean;
@@ -570,16 +548,15 @@ export function measure(node: LayoutNode | string, constraints: Constraints): Me
   if (typeof node === 'string') {
     return { width: stringWidth(node), height: 1 };
   }
-  const cacheKey = `${constraints.width}x${constraints.height ?? ''}`;
-  let cached = measureCache.get(node);
-  if (cached?.has(cacheKey)) return cached.get(cacheKey)!;
-  const result = measureUncached(node, constraints);
-  if (!cached) {
-    cached = new Map();
-    measureCache.set(node, cached);
+  if (node instanceof TerminalNode) {
+    const cacheKey = `${constraints.width}x${constraints.height ?? ''}`;
+    const cached = node.getCachedMeasure(cacheKey);
+    if (cached !== undefined) return cached;
+    const result = measureUncached(node, constraints);
+    node.setCachedMeasure(cacheKey, result);
+    return result;
   }
-  cached.set(cacheKey, result);
-  return result;
+  return measureUncached(node, constraints);
 }
 
 function measureUncached(node: LayoutNode, constraints: Constraints): Measured {
@@ -957,7 +934,7 @@ function paintNode(
   const own = mergeStyle(inherited, styleFromProps(props));
   ctx.depth++;
   const depth = ctx.depth;
-  nodePaints.set(node, { rect, order: depth });
+  if (node instanceof TerminalNode) node.setPaint(rect, depth);
   const id = str(props, 'id');
   if (id) canvas.markHit(id, rect, depth);
 

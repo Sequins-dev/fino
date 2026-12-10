@@ -1,10 +1,12 @@
 /**
  * fino:ui/components/html — HTML target for the host-neutral component catalog.
  *
- * `toHtml()` resolves components and primitives into ordinary HTML VNodes.
- * `componentCss()` returns only the styles registered beside component
- * families for hosts that already own a page shell. `htmlPage()` combines
- * those styles with the catalog's base palette and document shell.
+ * `toHtml()` delegates component and tag lowering to `lowerTree(node, 'html')`
+ * from `fino:ui`, then strips any non-serializable handler props and normalizes
+ * bare non-SVG primitive tags into ordinary HTML VNodes. `componentCss()`
+ * returns only the styles registered beside component families for hosts that
+ * already own a page shell. `htmlPage()` combines those styles with the
+ * catalog's base palette and document shell.
  *
  * ```ts no_run
  * import { Box, Text } from 'fino:ui/components';
@@ -15,7 +17,7 @@
  * console.log(htmlPage(body));
  * ```
  */
-import { defineRenderTarget, h, renderTargetLowering } from 'fino:ui';
+import { defineRenderTarget, h, lowerTree, mapRenderTargetLowering } from 'fino:ui';
 import type { NormalizedChild, Props, VNode } from 'fino:ui';
 import { rawHtml, renderToHtml } from 'fino:ui/html';
 import type { Color } from 'fino:tty/style';
@@ -50,8 +52,20 @@ import 'internal:ui/components/charts.html';
 
 export type { ActionCollector, ToHtmlOptions } from 'internal:ui/components/html-runtime';
 
-function boxNode(node: VNode, children: NormalizedChild[]): VNode {
-  const props = node.props;
+const TUI_INPUT_ONLY_PROPS = [
+  'color',
+  'background',
+  'bold',
+  'dim',
+  'italic',
+  'underline',
+  'inverse',
+  'strike',
+  'caret',
+  'focused',
+] as const;
+
+function boxNode(type: 'box' | 'clickable', props: Props, children: NormalizedChild[]): VNode {
   const css: Record<string, string> = {
     display: 'flex',
     flexDirection: props.direction === 'row' ? 'row' : 'column',
@@ -83,7 +97,7 @@ function boxNode(node: VNode, children: NormalizedChild[]): VNode {
   styleCss(resolveStyle(props), css);
   const attrs: Props = { style: css };
   if (typeof props.id === 'string') attrs.id = props.id;
-  if (node.type === 'clickable') {
+  if (type === 'clickable') {
     attrs.type = 'button';
     if (props.disabled === true) attrs.disabled = true;
     css.font = 'inherit';
@@ -95,8 +109,7 @@ function boxNode(node: VNode, children: NormalizedChild[]): VNode {
   return h('div', attrs, ...children);
 }
 
-function textNode(node: VNode, children: NormalizedChild[]): VNode {
-  const props = node.props;
+function textNode(props: Props, children: NormalizedChild[]): VNode {
   const css: Record<string, string> = {};
   if (props.wrap === true || props.wrap === 'word') css.whiteSpace = 'pre-wrap';
   else if (props.wrap === 'char') {
@@ -118,8 +131,7 @@ function textNode(node: VNode, children: NormalizedChild[]): VNode {
   return h('span', attrs, ...children);
 }
 
-function layerNode(node: VNode, children: NormalizedChild[]): VNode {
-  const props = node.props;
+function layerNode(props: Props, children: NormalizedChild[]): VNode {
   const css: Record<string, string> = { position: 'absolute', zIndex: '10' };
   const anchor = props.anchor as { x: number; y: number } | undefined;
   if (anchor) {
@@ -173,99 +185,105 @@ function scrollNode(props: Props, children: NormalizedChild[]): VNode {
   return h('div', { style: css }, ...children);
 }
 
-function transformChildren(children: readonly NormalizedChild[]): NormalizedChild[] {
-  return children.map((child) => (typeof child === 'string' ? child : transformNode(child)));
+function tagLowering(
+  render: (props: Props, children: NormalizedChild[]) => VNode,
+): (all: Props & { children?: NormalizedChild[] }) => VNode {
+  return (all) => {
+    const { children = [], ...props } = all;
+    return render(props, children);
+  };
 }
 
-let walked = new WeakSet<VNode>();
-const MAX_LOWERING_DEPTH = 100;
-
-function transformNode(node: VNode): VNode {
-  if (walked.has(node)) return node;
-  const out = transformUnwalked(node, 0);
-  walked.add(out);
-  return out;
+function hasTuiInputProp(props: Props): boolean {
+  for (const name of TUI_INPUT_ONLY_PROPS) {
+    if (props[name] !== undefined) return true;
+  }
+  return false;
 }
 
-function transformUnwalked(node: VNode, depth: number): VNode {
-  if (depth > MAX_LOWERING_DEPTH) {
-    throw new Error(`HTML lowering for '${String(node.type)}' did not reach markup`);
-  }
-  if (typeof node.type !== 'string') {
-    return substitute(node, renderTargetLowering(node.type, 'html') ?? node.type, depth);
-  }
-  const lowering = renderTargetLowering(node.type, 'html');
-  if (lowering) return substitute(node, lowering, depth);
-  const children = transformChildren(node.children);
-  switch (node.type) {
-    case 'fragment':
-      return { ...node, children };
-    case 'box':
-    case 'clickable':
-      return boxNode(node, children);
-    case 'text':
-      return textNode(node, children);
-    case 'spacer':
-      return spacerNode(node.props);
-    case 'rule':
-      return ruleNode();
-    case 'input':
-      return inputNode(node.props);
-    case 'scrollview':
-      return scrollNode(node.props, children);
-    case 'layer':
-      return layerNode(node, children);
-    default: {
-      const props: Props = {};
-      for (const [name, value] of Object.entries(node.props)) {
-        if (typeof value !== 'function') props[name] = value;
-      }
-      return { type: node.type, props, children, key: node.key };
+function stripFunctionProps(props: Props): Props | null {
+  let hasFunction = false;
+  for (const value of Object.values(props)) {
+    if (typeof value === 'function') {
+      hasFunction = true;
+      break;
     }
   }
+  if (!hasFunction) return null;
+  const cleaned: Props = {};
+  for (const [name, value] of Object.entries(props)) {
+    if (typeof value !== 'function') cleaned[name] = value;
+  }
+  return cleaned;
 }
 
-function resolveNested(node: VNode, depth: number): VNode {
-  if (walked.has(node)) return node;
-  if (typeof node.type !== 'string' || renderTargetLowering(node.type, 'html')) {
-    return transformUnwalked(node, depth + 1);
-  }
-  let changed = false;
+/**
+ * Finalize a `lowerTree(node, 'html')` result for serialization:
+ * - preserves SVG `<text>` elements while converting non-SVG primitive `'text'`
+ *   (from direct `Text({...})` or `h('text', ...)` calls) to styled `<span>`;
+ * - converts bare `'input'` nodes carrying TUI-only props while leaving native
+ *   HTML `<input>` elements untouched;
+ * - strips any remaining function-valued props so HTML serialization never throws.
+ */
+function finalizeHtml(node: VNode, inSvg: boolean): VNode {
+  const childInSvg = inSvg || node.type === 'svg';
+  let childrenChanged = false;
   const children = node.children.map((child) => {
     if (typeof child === 'string') return child;
-    const next = resolveNested(child, depth);
-    if (next !== child) changed = true;
+    const next = finalizeHtml(child, childInSvg);
+    if (next !== child) childrenChanged = true;
     return next;
   });
-  const out = changed ? { ...node, children } : node;
-  walked.add(out);
-  return out;
+
+  if (!inSvg && node.type === 'text') {
+    const lowered = textNode(node.props, children);
+    return node.key === null ? lowered : { ...lowered, key: node.key };
+  }
+  if (!inSvg && node.type === 'input' && hasTuiInputProp(node.props)) {
+    const lowered = inputNode(node.props);
+    return node.key === null ? lowered : { ...lowered, key: node.key };
+  }
+
+  const cleanedProps = stripFunctionProps(node.props);
+  if (cleanedProps === null && !childrenChanged) return node;
+  return {
+    type: node.type,
+    props: cleanedProps ?? node.props,
+    children: childrenChanged ? children : node.children,
+    key: node.key,
+  };
 }
 
-function substitute(node: VNode, impl: (props: Props) => VNode, depth: number): VNode {
-  const composed = impl({ ...node.props, children: node.children });
-  const keyed = node.key === null ? composed : { ...composed, key: node.key };
-  const resolved = resolveNested(keyed, depth);
-  walked.add(resolved);
-  return resolved;
-}
-
-mapComponentLowering(Box, 'html', (props, children) =>
-  boxNode({ type: 'box', props, children, key: null }, children),
-);
-mapComponentLowering(Clickable, 'html', (props, children) =>
-  boxNode({ type: 'clickable', props, children, key: null }, children),
-);
-mapComponentLowering(Text, 'html', (props, children) =>
-  textNode({ type: 'text', props, children, key: null }, children),
-);
-mapComponentLowering(Layer, 'html', (props, children) =>
-  layerNode({ type: 'layer', props, children, key: null }, children),
-);
+mapComponentLowering(Box, 'html', (props, children) => boxNode('box', props, children));
+mapComponentLowering(Clickable, 'html', (props, children) => boxNode('clickable', props, children));
+mapComponentLowering(Text, 'html', (props, children) => textNode(props, children));
+mapComponentLowering(Layer, 'html', (props, children) => layerNode(props, children));
 mapComponentLowering(Spacer, 'html', (props) => spacerNode(props));
 mapComponentLowering(Rule, 'html', ruleNode);
 mapComponentLowering(Input, 'html', inputNode);
 mapComponentLowering(Scroll, 'html', scrollNode);
+
+// Register host-neutral primitive element names that do not collide with native
+// HTML or SVG tags so `lowerTree(node, 'html')` handles direct calls like
+// `Box({ children: ... })` and `h('box', ...)` in one shared lowering pass.
+mapRenderTargetLowering(
+  'box',
+  'html',
+  tagLowering((props, children) => boxNode('box', props, children)),
+);
+mapRenderTargetLowering(
+  'clickable',
+  'html',
+  tagLowering((props, children) => boxNode('clickable', props, children)),
+);
+mapRenderTargetLowering('layer', 'html', tagLowering(layerNode));
+mapRenderTargetLowering(
+  'spacer',
+  'html',
+  tagLowering((props) => spacerNode(props)),
+);
+mapRenderTargetLowering('rule', 'html', ruleNode);
+mapRenderTargetLowering('scrollview', 'html', tagLowering(scrollNode));
 
 defineRenderTarget('html');
 
@@ -280,17 +298,7 @@ export function toHtml(node: VNode, options: ToHtmlOptions = {}): VNode {
           next: 0,
         }
       : null;
-  return withActions(state, () => {
-    // Walk markers belong to one traversal. Reusing a VNode with a different
-    // action collector must lower and register it again.
-    const previous = walked;
-    walked = new WeakSet<VNode>();
-    try {
-      return transformNode(node);
-    } finally {
-      walked = previous;
-    }
-  });
+  return withActions(state, () => finalizeHtml(lowerTree(node, 'html'), false));
 }
 
 /** Base palette and primitive styles included in every generated page. */

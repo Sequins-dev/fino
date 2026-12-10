@@ -9,7 +9,7 @@
  * Run with: cargo run -- bench benchmarks/tty/inline.bench.ts
  */
 import { bench } from 'fino:bench';
-import { composeInline, type InlineState } from 'fino:tty/inline';
+import { composeInline, type InlineState } from 'internal:tty/inline-layout';
 
 const base: InlineState = {
   width: 100,

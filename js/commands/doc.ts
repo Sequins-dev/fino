@@ -65,6 +65,7 @@ import { Scanner } from '../parsing/scanner.ts';
 import * as sqlite from '../database/sqlite.ts';
 import { timeout } from 'internal:runtime/loop';
 import { mapConcurrent } from 'internal:map-concurrent';
+import { discoverSourceFiles, hasGlobSyntax } from 'internal:tooling/files';
 import { ensureBuiltinDocs } from '../internal/docs/builtin.ts';
 import { defaultDocsCacheRoot, type DocsBuild } from '../internal/docs/cache.ts';
 import {
@@ -83,22 +84,6 @@ const DOCS_JS_NAME = 'docs.js';
 const DOCS_LOCK_DIR_NAME = '.docs.lock';
 const DEFAULT_DOCS_THEME = 'fino:commands/doc/theme';
 const SIGNATURE_WRAP_COLUMN = 100;
-const DOC_DISCOVERY_IGNORES = new Set([
-  '.git',
-  '.hg',
-  '.svn',
-  '.cache',
-  '.parcel-cache',
-  '.turbo',
-  '.next',
-  'coverage',
-  'dist',
-  'build',
-  'docs',
-  'node_modules',
-  'target',
-  'vendor',
-]);
 async function readTextFile(path: string): Promise<string> {
   return textDecoder.decode(await fs.readFile(path));
 }
@@ -503,11 +488,6 @@ function normalizePath(path: string): string {
   if (path.startsWith('./') || path.startsWith('../')) return joinPath(cwd(), path);
   return path;
 }
-async function normalizeDirectoryGlobEntry(path: string, base: string): Promise<string> {
-  if (path.startsWith('/')) return path;
-  if (await exists(path)) return joinPath(cwd(), path);
-  return joinPath(base, path);
-}
 function normalizeModuleSpecifier(path: string): string {
   if (path.startsWith('file://')) return path;
   if (path.startsWith('/')) return pathToFileUrl(path);
@@ -515,29 +495,18 @@ function normalizeModuleSpecifier(path: string): string {
   if (path.includes(':')) return path;
   return pathToFileUrl(`${cwd()}/./${path}`);
 }
-async function expandInput(arg: string): Promise<string[]> {
-  const isGlob = arg.includes('*') || arg.includes('?') || arg.includes('{');
-  const absolute = normalizePath(arg);
-  const dir = !isGlob && (await isDirectory(absolute));
-  if (!isGlob && !dir) return [arg];
-  const patterns = dir ? ['**/*.ts', '**/*.js', '**/*.mjs'] : [arg];
-  const files: string[] = [];
-  for (const pattern of patterns) {
-    for await (const entry of fs.glob(pattern, {
-      cwd: dir ? absolute : cwd(),
-      onlyFiles: true,
-    })) {
-      const path = entry.path.toString();
-      files.push(dir ? await normalizeDirectoryGlobEntry(path, absolute) : path);
-    }
-  }
-  return [...new Set(files)].sort();
-}
 async function expandInputs(rawFiles: unknown): Promise<string[]> {
   const files = Array.isArray(rawFiles) ? rawFiles.map(String) : [];
-  const out: string[] = [];
-  for (const file of files) out.push(...(await expandInput(file)));
-  return [...new Set(out)].sort();
+  if (files.length === 0) return [];
+  return discoverSourceFiles(files, {
+    extensions: ['ts', 'js', 'mjs'],
+    walkCwdWhenEmpty: false,
+    throwOnEmptyGlob: false,
+    missingInput: 'passthrough',
+    filterExplicitFiles: false,
+    filterGlobs: false,
+    preserveExplicitPaths: true,
+  });
 }
 interface DocInputs {
   sourceFiles: string[];
@@ -549,41 +518,18 @@ interface ExpandedDocFile {
   outputPath?: string;
 }
 async function expandDocInput(arg: string): Promise<string[]> {
-  const isGlob = arg.includes('*') || arg.includes('?') || arg.includes('{');
-  const absolute = normalizePath(arg);
-  const dir = !isGlob && (await isDirectory(absolute));
-  if (dir) {
-    const files: string[] = [];
-    await walkDocInputFiles(absolute, files);
-    return [...new Set(files)].sort();
-  }
-  if (!isGlob && !dir) return [arg];
-  const files: string[] = [];
-  for await (const entry of fs.glob(arg, {
-    cwd: cwd(),
-    onlyFiles: true,
-  })) {
-    const path = entry.path.toString();
-    files.push(path);
-  }
-  return [...new Set(files)].sort();
-}
-async function walkDocInputFiles(root: string, out: string[]): Promise<void> {
-  const dir = await fs.dir(root);
-  for await (const entry of dir) {
-    const path = entry.path.toString();
-    if (entry.isDirectory()) {
-      if (!isIgnoredDocDirectory(entry.name)) await walkDocInputFiles(path, out);
-    } else if (entry.isFile() && (isSourcePath(path) || isMarkdownPath(path))) {
-      out.push(path);
-    }
-  }
-}
-function isIgnoredDocDirectory(name: string): boolean {
-  return DOC_DISCOVERY_IGNORES.has(name) || (name.startsWith('.') && name !== '.');
+  return discoverSourceFiles([arg], {
+    match: (path) => isSourcePath(path) || isMarkdownPath(path),
+    walkCwdWhenEmpty: false,
+    throwOnEmptyGlob: false,
+    missingInput: 'passthrough',
+    filterExplicitFiles: false,
+    filterGlobs: false,
+    preserveExplicitPaths: true,
+  });
 }
 async function expandDocInputFiles(arg: string): Promise<ExpandedDocFile[]> {
-  const isGlob = arg.includes('*') || arg.includes('?') || arg.includes('{');
+  const isGlob = hasGlobSyntax(arg);
   const absolute = normalizePath(arg);
   const dir = !isGlob && (await isDirectory(absolute));
   const files = await expandDocInput(arg);
@@ -603,8 +549,7 @@ async function docDiscoveryRoots(rawFiles: unknown): Promise<string[]> {
   const files = Array.isArray(rawFiles) ? rawFiles.map(String) : [];
   const roots: string[] = [];
   for (const file of files) {
-    const isGlob = file.includes('*') || file.includes('?') || file.includes('{');
-    if (isGlob) {
+    if (hasGlobSyntax(file)) {
       roots.push(file);
       continue;
     }

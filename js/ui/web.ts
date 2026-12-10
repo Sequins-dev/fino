@@ -29,11 +29,17 @@
 import { encodeHex } from 'fino:bytes';
 import { fnv1a32Text } from 'fino:bytes/checksum';
 import { KeyedSerialExecutor } from 'internal:serial-executor';
-import { encodeUtf8 } from 'internal:encoding';
-import { formatSseEvent } from 'fino:net/http/eventstream';
 import { topic } from 'fino:context/topic';
 import { CLIENT_HASH, CLIENT_SOURCE } from 'internal:ui/web/client';
-import { parseCookieHeader, sealCookie, serializeCookie, unsealCookie } from 'fino:security/cookie';
+import {
+  appendTrustedHeader,
+  createCsrfToken,
+  serializeCsrfCookie,
+  verifyCsrfToken,
+  verifyRequestOrigin,
+} from 'internal:ui/web/security';
+import { createLiveSseResponse, createSseResponse, requestAcceptsSse } from 'internal:ui/web/sse';
+import { sealCookie, unsealCookie } from 'fino:security/cookie';
 import { escapeHtml } from 'fino:template';
 import {
   batch,
@@ -347,60 +353,16 @@ function hydrate(state: StateRecord, values: Record<string, unknown>): void {
     state[key]?.set(value);
   }
 }
-function csrfPayload(viewId: string, nonce: string, secret: string): string {
-  return sealCookie(
-    JSON.stringify({
-      viewId,
-      nonce,
-    }),
+function verifyCsrf(ctx: HttpContext, form: FormData, secret: string): boolean {
+  return verifyCsrfToken(
+    ctx.request,
+    {
+      token: String(form.get('_csrf') ?? ''),
+      viewId: String(form.get('_view') ?? ''),
+      nonce: String(form.get('_nonce') ?? ''),
+    },
     secret,
   );
-}
-/**
- * Read a header that public `Request` guards may hide.
- *
- * Wire requests expose every header directly. Requests constructed in JS hide
- * forbidden names such as `cookie` and `origin` behind the same guard a browser
- * applies, so fall back to the original constructor headers.
- */
-function requestHeader(ctx: HttpContext, name: string): string | null {
-  return (
-    ctx.request.headers.get(name) ??
-    (
-      ctx.request as Request & {
-        _getUnsafeHeader?: (name: string) => string | null;
-      }
-    )._getUnsafeHeader?.(name) ??
-    null
-  );
-}
-function verifyCsrf(ctx: HttpContext, form: FormData, secret: string): boolean {
-  const token = String(form.get('_csrf') ?? '');
-  const cookies = parseCookieHeader(requestHeader(ctx, 'cookie') ?? '');
-  if (token === '' || cookies.fi_csrf !== token) return false;
-  const payload = unsealCookie(token, secret);
-  if (payload === null) return false;
-  try {
-    const parsed = JSON.parse(payload) as {
-      viewId?: unknown;
-      nonce?: unknown;
-    };
-    return parsed.viewId === form.get('_view') && parsed.nonce === form.get('_nonce');
-  } catch {
-    return false;
-  }
-}
-function verifyRequestOrigin(ctx: HttpContext): boolean {
-  const site = requestHeader(ctx, 'sec-fetch-site');
-  if (site !== null && site !== 'same-origin' && site !== 'same-site' && site !== 'none')
-    return false;
-  const origin = requestHeader(ctx, 'origin');
-  if (origin === null) return true;
-  try {
-    return new URL(origin).origin === new URL(ctx.request.url).origin;
-  } catch {
-    return false;
-  }
 }
 async function withViewLock<T>(viewId: string, fn: () => Promise<T>): Promise<T> {
   return locks.run(viewId, fn);
@@ -549,7 +511,7 @@ class ServerView {
     if (seed !== undefined) hydrate(state, seed);
     const viewId = randomId('view');
     const nonce = randomId('render');
-    const csrf = csrfPayload(viewId, nonce, currentRender.options.secret);
+    const csrf = createCsrfToken(viewId, nonce, currentRender.options.secret);
     const secret = currentRender.options.secret;
     const actions = this.actions(ctx, viewId, 0, nonce);
     const actionCtx: ActionContext = {
@@ -591,13 +553,7 @@ class ServerView {
         tree,
       });
     }
-    currentRender.csrfCookies.push(
-      serializeCookie('fi_csrf', csrf, {
-        path: '/',
-        httpOnly: true,
-        sameSite: 'Lax',
-      }),
-    );
+    currentRender.csrfCookies.push(serializeCsrfCookie(csrf));
     return rendered;
   }
   /**
@@ -682,45 +638,8 @@ export function view(def: ViewDefinition): ServerView {
   views.set(def.id, serverView);
   return serverView;
 }
-function writeSse(
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  event: {
-    event: string;
-    data: unknown;
-    id?: string;
-  },
-): void {
-  controller.enqueue(
-    encodeUtf8(
-      formatSseEvent({
-        event: event.event,
-        data: JSON.stringify(event.data),
-        id: event.id,
-      }),
-    ),
-  );
-}
-function sseResponse(
-  events: Array<{
-    event: string;
-    data: unknown;
-    id?: string;
-  }>,
-  status = 200,
-): Response {
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const event of events) writeSse(controller, event);
-      controller.close();
-    },
-  });
-  return new Response(stream, {
-    status,
-    headers: { 'content-type': 'text/event-stream' },
-  });
-}
 function portableError(status: number, code: string, recoverable: boolean): Response {
-  return sseResponse(
+  return createSseResponse(
     [
       {
         event: 'ui',
@@ -738,8 +657,8 @@ async function handleAction(ctx: HttpContext, options: WebUIOptions): Promise<Re
   const isJson = (ctx.request.headers.get('content-type') ?? '')
     .toLowerCase()
     .startsWith('application/json');
-  const streaming = isJson || wantsSse(ctx);
-  if (!verifyRequestOrigin(ctx))
+  const streaming = isJson || requestAcceptsSse(ctx.request);
+  if (!verifyRequestOrigin(ctx.request))
     return streaming
       ? portableError(403, 'forbidden', false)
       : new Response('Forbidden', { status: 403 });
@@ -829,7 +748,7 @@ async function handleAction(ctx: HttpContext, options: WebUIOptions): Promise<Re
     const rid = `${requestVersion}:${nonce}`;
     if (snapshot.applied.some((entry) => entry.rid === rid && entry.action === name)) {
       return streaming
-        ? sseResponse([
+        ? createSseResponse([
             {
               event: 'ui',
               data: { version: 1, kind: 'close' },
@@ -875,7 +794,7 @@ async function handleAction(ctx: HttpContext, options: WebUIOptions): Promise<Re
       const data = serverView.persisted(state);
       const nextVersion = currentSnapshot.version + 1;
       const nextNonce = randomId('render');
-      const csrf = csrfPayload(viewId, nextNonce, options.secret);
+      const csrf = createCsrfToken(viewId, nextNonce, options.secret);
       const nextSnapshot: ViewSnapshot = {
         ...currentSnapshot,
         version: nextVersion,
@@ -922,7 +841,7 @@ async function handleAction(ctx: HttpContext, options: WebUIOptions): Promise<Re
       );
       const rendered = await commit(true);
       if (!streaming) return redirectBack(ctx);
-      return sseResponse([
+      return createSseResponse([
         {
           event: 'ui',
           data: {
@@ -969,7 +888,7 @@ async function renderLiveEvent(
   hydrate(state, snapshot.data);
   await serverView.def.derive?.({ state, http: ctx, snapshot });
   const nonce = randomId('render');
-  const csrf = csrfPayload(snapshot.viewId, nonce, options.secret);
+  const csrf = createCsrfToken(snapshot.viewId, nonce, options.secret);
   const rendered = serverView.renderSnapshot(
     ctx,
     snapshot,
@@ -996,63 +915,53 @@ function liveResponse(
   pagePath: string,
   initial?: PortableRenderEvent[],
 ): Response {
-  const sendSnapshot = async (
-    controller: ReadableStreamDefaultController<Uint8Array>,
-    viewId: string,
-  ) => {
-    const snapshot = await loadViewState(options.store, viewId);
-    if (
-      snapshot === null ||
-      (snapshot.sessionId !== undefined && snapshot.sessionId !== sessionId(ctx))
-    ) {
-      writeSse(controller, {
-        event: 'ui',
-        data: {
-          version: 1,
-          kind: 'navigate',
-          url: pagePath,
-          replace: true,
-        },
-      });
-      return;
-    }
-    const render = await renderLiveEvent(ctx, options, snapshot, pagePath);
-    if (render !== null)
-      writeSse(controller, {
-        event: 'ui',
-        data: render,
-        id: String(render.revision),
-      });
-  };
-  let handles: Array<{
-    dispose(): void;
-  }> = [];
-  const dispose = () => {
-    for (const handle of handles) handle.dispose();
-    handles = [];
-  };
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      handles = viewIds.map((viewId) =>
-        topic(`fino:ui/view:${viewId}`).subscribe(() => {
-          void sendSnapshot(controller, viewId).catch(() => {});
-        }),
-      );
-      if (initial === undefined) {
-        for (const viewId of viewIds) await sendSnapshot(controller, viewId);
-      } else {
-        for (const render of initial) {
-          writeSse(controller, {
-            event: 'ui',
-            data: render,
-            id: String(render.revision),
-          });
-        }
+  return createLiveSseResponse(async (send) => {
+    const sendSnapshot = async (viewId: string) => {
+      const snapshot = await loadViewState(options.store, viewId);
+      if (
+        snapshot === null ||
+        (snapshot.sessionId !== undefined && snapshot.sessionId !== sessionId(ctx))
+      ) {
+        send({
+          event: 'ui',
+          data: {
+            version: 1,
+            kind: 'navigate',
+            url: pagePath,
+            replace: true,
+          },
+        });
+        return;
       }
-    },
-    cancel: dispose,
+      const render = await renderLiveEvent(ctx, options, snapshot, pagePath);
+      if (render !== null) {
+        send({
+          event: 'ui',
+          data: render,
+          id: String(render.revision),
+        });
+      }
+    };
+    const handles = viewIds.map((viewId) =>
+      topic(`fino:ui/view:${viewId}`).subscribe(() => {
+        void sendSnapshot(viewId).catch(() => {});
+      }),
+    );
+    if (initial === undefined) {
+      for (const viewId of viewIds) await sendSnapshot(viewId);
+    } else {
+      for (const render of initial) {
+        send({
+          event: 'ui',
+          data: render,
+          id: String(render.revision),
+        });
+      }
+    }
+    return () => {
+      for (const handle of handles) handle.dispose();
+    };
   });
-  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
 }
 function handleLive(ctx: HttpContext, options: WebUIOptions): Response {
   const liveUrl = new URL(ctx.request.url);
@@ -1073,9 +982,6 @@ function handleLive(ctx: HttpContext, options: WebUIOptions): Response {
  */
 export function clientScriptPath(): string {
   return `/_fino/client.${CLIENT_HASH}.js`;
-}
-function wantsSse(ctx: HttpContext): boolean {
-  return (ctx.request.headers.get('accept') ?? '').includes('text/event-stream');
 }
 function redirectBack(ctx: HttpContext): Response {
   const url = pageUrl(ctx);
@@ -1142,7 +1048,7 @@ export function page(render: (ctx: HttpContext) => VNode): Handler {
     const env: RenderEnv = {
       ctx,
       options,
-      streaming: wantsSse(ctx),
+      streaming: requestAcceptsSse(ctx.request),
       mounts: [],
       csrfCookies: [],
       pending: [],
@@ -1170,12 +1076,7 @@ export function page(render: (ctx: HttpContext) => VNode): Handler {
         : new Response('<!doctype html>' + renderToHtml(rendered), {
             headers: { 'content-type': 'text/html; charset=utf-8' },
           });
-      for (const cookie of env.csrfCookies)
-        (
-          res.headers as Headers & {
-            _appendTrusted(name: string, value: string): void;
-          }
-        )._appendTrusted('set-cookie', cookie);
+      for (const cookie of env.csrfCookies) appendTrustedHeader(res.headers, 'set-cookie', cookie);
       return res;
     } finally {
       currentRender = null;
