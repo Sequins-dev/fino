@@ -192,6 +192,7 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
         }
 
         loader::register_as_builtin(scope, bootstrap_module, "internal:bootstrap");
+        get_state(scope).borrow_mut().bootstrapping = true;
 
         let t = timing_enabled().then(Instant::now);
         {
@@ -203,6 +204,13 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
                 return Err(catch_message(tc).unwrap_or_else(|| {
                     "Failed to instantiate internal/bootstrap.mjs".to_string()
                 }));
+            }
+        }
+        {
+            let state_rc = get_state(scope);
+            let mut st = state_rc.borrow_mut();
+            if st.entry_policy.authority != crate::state::EntryAuthority::SimGuest {
+                st.bootstrapping = false;
             }
         }
         if let Some(t) = t {

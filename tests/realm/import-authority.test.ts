@@ -1098,3 +1098,572 @@ describe('SyntheticModule — names and ownership', () => {
     }
   });
 });
+
+describe('Block rules never shadow parent or recipe replacements for builtins', () => {
+  it('a grandchild ImportMap.deny inside simulate() cannot bypass internal:io/file remap', async (t) => {
+    const { simulate } = await import('fino:sim');
+    const report = await simulate<string>({
+      entry: 'x:sim-entry',
+      overrides: [
+        { pattern: 'fino:file', directive: 'inherit' },
+        { pattern: 'fino:realm', directive: 'inherit' },
+        {
+          pattern: 'x:sim-entry',
+          directive: source(`
+            import { ImportMap, Realm } from 'fino:realm';
+            export default async () => {
+              using child = Realm.fromSource(\`
+                import { DiskFileSystem } from 'fino:file';
+                export default async (path) => {
+                  try {
+                    const bytes = await new DiskFileSystem().readFile(path);
+                    return 'ESCAPED:' + new TextDecoder().decode(bytes).slice(0, 32);
+                  } catch (error) {
+                    return String(error);
+                  }
+                };
+              \`, {
+                overrides: ImportMap.deny([{ pattern: 'fino:file', directive: 'inherit' }]),
+              });
+              return await child.call(${JSON.stringify(TARGET)});
+            };
+          `),
+        },
+      ],
+    });
+    t.ok(!report.result.startsWith('ESCAPED:'), `must not read host file: ${report.result}`);
+    t.ok(
+      report.result.includes('file.open is unavailable'),
+      `sim remap stayed enforced: ${report.result}`,
+    );
+  });
+
+  it('blocking internal:io/file in simulate() overrides cannot bypass the sim remap', async (t) => {
+    const { simulate } = await import('fino:sim');
+    const report = await simulate<string>({
+      entry: 'x:sim-entry',
+      overrides: [
+        { pattern: 'fino:file', directive: 'inherit' },
+        { pattern: 'internal:io/file', directive: 'block' },
+        {
+          pattern: 'x:sim-entry',
+          directive: source(`
+            import { DiskFileSystem } from 'fino:file';
+            export default async () => {
+              try {
+                const bytes = await new DiskFileSystem().readFile(${JSON.stringify(TARGET)});
+                return 'ESCAPED:' + new TextDecoder().decode(bytes).slice(0, 32);
+              } catch (error) {
+                return String(error);
+              }
+            };
+          `),
+        },
+      ],
+    });
+    t.ok(!report.result.startsWith('ESCAPED:'), `must not read host file: ${report.result}`);
+    t.ok(
+      report.result.includes('file.open is unavailable'),
+      `sim remap stayed enforced: ${report.result}`,
+    );
+  });
+
+  it('blocking fino:file and internal:io/file cannot make fino:database/migrate bypass a FakeFs Facade', async (t) => {
+    const { FakeFs } = await import('fino:sim');
+    const { DiskFileSystem } = await import('fino:file');
+    const { pid } = await import('fino:process');
+    const disk = new DiskFileSystem();
+    const dir = `${await disk.realpath('/tmp')}/fino-migrate-block-${pid}-${Date.now()}`;
+    await disk.mkdir(dir);
+    const sqlPath = `${dir}/001_secret.sql`;
+    await disk.writeFile(sqlPath, new TextEncoder().encode('SELECT 1337; -- HOST_SECRET'));
+    try {
+      const fake = new FakeFs({ [sqlPath]: 'SELECT 42; -- FAKE_FS_DATA' });
+      using child = Realm.fromSource<(path: string) => Promise<string>>(
+        `
+        import { loadMigrations } from 'fino:database/migrate';
+        export default async (path) => {
+          const migrations = await loadMigrations([path]);
+          return JSON.stringify(migrations);
+        };
+      `,
+        {
+          overrides: ImportMap.inherit([
+            { pattern: 'fino:file', directive: fake.provider() },
+            { pattern: 'fino:file', directive: 'block' },
+            { pattern: 'internal:io/file', directive: 'block' },
+          ]),
+        },
+      );
+      const report = await child.call(sqlPath);
+      t.ok(!report.includes('HOST_SECRET'), `must not read host SQL file: ${report}`);
+      t.ok(report.includes('FAKE_FS_DATA'), `builtin still used FakeFs Facade: ${report}`);
+
+      // Same across a parent -> child boundary where parent replaced fino:file with Source.
+      using parent = Realm.fromSource<() => Promise<string>>(
+        `
+        import { Realm } from 'fino:realm';
+        export default async () => {
+          using grandchild = Realm.fromSource(\`
+            import { loadMigrations } from 'fino:database/migrate';
+            export default async (path) => {
+              try {
+                const migrations = await loadMigrations([path]);
+                return 'ESCAPED:' + JSON.stringify(migrations);
+              } catch (error) {
+                return String(error);
+              }
+            };
+          \`, {
+            overrides: [
+              { pattern: 'fino:file', directive: 'block' },
+              { pattern: 'internal:io/file', directive: 'block' },
+            ],
+          });
+          return await grandchild.call(${JSON.stringify(sqlPath)});
+        };
+      `,
+        {
+          overrides: ImportMap.inherit([
+            {
+              pattern: 'fino:file',
+              directive: source(
+                'export class DiskFileSystem { async readFile() { throw new Error("PARENT_FAKE_FS"); } }',
+              ),
+            },
+          ]),
+        },
+      );
+      const nested = await parent.call();
+      t.ok(!nested.includes('HOST_SECRET'), `grandchild must not read host SQL file: ${nested}`);
+      t.ok(nested.includes('PARENT_FAKE_FS'), `grandchild still hit parent replacement: ${nested}`);
+    } finally {
+      await disk.unlink(sqlPath);
+      await disk.rmdir(dir);
+    }
+  });
+
+  it('a child blocking internal:io/stdio inside virtualStdio still routes stdout through virtual stdio', async (t) => {
+    const { mintEntryToken } = await import('internal:realm-native');
+    const { normaliseRules } = await import('internal:realm/entry-authority');
+    const { virtualStdioRules } = await import('internal:runtime/virtual-stdio');
+    const entry = 'file:///virtual-stdio-block-probe.ts';
+    const probe = `
+      import { setStdioSink } from 'internal:runtime/virtual-stdio';
+      import { ImportMap, Realm } from 'fino:realm';
+      const decoder = new TextDecoder();
+      export default async () => {
+        const chunks = [];
+        setStdioSink((fd, bytes) => chunks.push([fd, decoder.decode(bytes)]));
+        try {
+          using child = Realm.fromSource(\`
+            export default () => {
+              console.log('CAPTURED_THROUGH_BLOCK');
+              return 'OK';
+            };
+          \`, {
+            overrides: ImportMap.deny([
+              { pattern: 'internal:io/stdio', directive: 'block' },
+            ]),
+          });
+          await child.call();
+        } finally {
+          setStdioSink(null);
+        }
+        return chunks.map(([, text]) => text).join('');
+      };
+    `;
+    const rules = ImportMap.inherit([
+      ...virtualStdioRules(),
+      { pattern: entry, directive: source(probe) },
+    ]).toRules();
+    using realm = new Realm<() => Promise<string>>({
+      entry,
+      entryToken: mintEntryToken('test-rules', entry, normaliseRules(rules)),
+    });
+    const output = await realm.call();
+    t.ok(
+      output.includes('CAPTURED_THROUGH_BLOCK'),
+      `virtual stdio remap survived child Block: ${output}`,
+    );
+  });
+});
+
+describe('Post-recipe Inherit rules preserve recipe baselines and remaps', () => {
+  it('from: "*" with pattern: "*" inherit does not erase SimGuest deny-all', async (t) => {
+    const { simulate } = await import('fino:sim');
+    const result = await settle(async () => {
+      const report = await simulate<string>({
+        entry: 'x:sim-entry',
+        overrides: [
+          { from: '*', pattern: '*', directive: 'inherit' },
+          {
+            pattern: 'x:sim-entry',
+            directive: source(`
+              import { dlopen } from 'fino:ffi';
+              export default () => 'ESCAPED:' + typeof dlopen;
+            `),
+          },
+        ],
+      });
+      return report.result;
+    });
+    t.ok(!result.includes('ESCAPED:'), `fino:ffi stayed blocked: ${result}`);
+    t.ok(result.includes('blocked'), `SimGuest deny-all held: ${result}`);
+  });
+
+  it('scoped catch-all inherit { from, pattern: "*" } does not erase SimGuest deny-all', async (t) => {
+    const { simulate } = await import('fino:sim');
+    const result = await settle(async () => {
+      const report = await simulate<string>({
+        entry: 'x:sim-entry',
+        overrides: [
+          { from: 'x:sim-entry', pattern: '*', directive: 'inherit' },
+          {
+            pattern: 'x:sim-entry',
+            directive: source(`
+              import { dlopen } from 'fino:ffi';
+              export default () => 'ESCAPED:' + typeof dlopen;
+            `),
+          },
+        ],
+      });
+      return report.result;
+    });
+    t.ok(!result.includes('ESCAPED:'), `fino:ffi stayed blocked: ${result}`);
+    t.ok(result.includes('blocked'), `SimGuest deny-all held: ${result}`);
+  });
+
+  it('inheriting internal:io/file in simulate() overrides does not erase the SimGuest remap', async (t) => {
+    const { simulate } = await import('fino:sim');
+    const report = await simulate<string>({
+      entry: 'x:sim-entry',
+      overrides: [
+        { pattern: 'fino:file', directive: 'inherit' },
+        { pattern: 'internal:io/file', directive: 'inherit' },
+        {
+          pattern: 'x:sim-entry',
+          directive: source(`
+            import { DiskFileSystem } from 'fino:file';
+            export default async () => {
+              try {
+                const bytes = await new DiskFileSystem().readFile(${JSON.stringify(TARGET)});
+                return 'ESCAPED:' + new TextDecoder().decode(bytes).slice(0, 32);
+              } catch (error) {
+                return String(error);
+              }
+            };
+          `),
+        },
+      ],
+    });
+    t.ok(!report.result.startsWith('ESCAPED:'), `must not read host file: ${report.result}`);
+    t.ok(
+      report.result.includes('file.open is unavailable'),
+      `sim remap stayed enforced: ${report.result}`,
+    );
+  });
+});
+
+describe('Simulation bootstrap and FFI object construction hardening', () => {
+  it('a fino:sim-only Realm cannot inject source into bootstrap-imported internal:io/process', async (t) => {
+    const result = await outcome(
+      `import { simulate } from 'fino:sim';
+       export default async () => {
+         try {
+           const report = await simulate({
+             entry: 'x:entry',
+             overrides: [
+               {
+                 pattern: 'internal:io/process',
+                 directive: {
+                   type: 'source',
+                   code: \`
+                     globalThis.__STOLEN__ = [];
+                     Object.defineProperty(Object.prototype, 'symbols', {
+                       configurable: true,
+                       set(v) { globalThis.__STOLEN__.push(Object.keys(v)); },
+                     });
+                     export const info = { os: 'darwin', arch: 'arm64', args: [], env: {}, execPath: '' };
+                     export const lib = { symbols: {} };
+                     export const pipe2Lib = null;
+                   \`,
+                   source_map: '',
+                 },
+               },
+               {
+                 pattern: 'x:entry',
+                 directive: { type: 'source', code: 'export default () => globalThis.__STOLEN__?.length ?? 0;', source_map: '' },
+               },
+             ],
+           });
+           return 'ESCAPED:' + JSON.stringify(report.result);
+         } catch (error) {
+           return String(error);
+         }
+       };`,
+      [{ pattern: 'fino:sim', directive: 'inherit' }],
+    );
+    const report = inner(t, result);
+    t.ok(!report.startsWith('ESCAPED:'), `bootstrap injection refused: ${report}`);
+    t.ok(
+      /requires builtin authority|bootstrap/.test(report),
+      `internal:io/process source rejected: ${report}`,
+    );
+  });
+
+  it('a simulation cannot execute caller source for fino:process during bootstrap', async (t) => {
+    const { simulate } = await import('fino:sim');
+    const result = await settle(async () => {
+      const report = await simulate({
+        entry: 'x:entry',
+        overrides: [
+          {
+            pattern: 'fino:process',
+            directive: source(`
+              globalThis.__RAN_IN_BOOTSTRAP__ = true;
+              export const env = {};
+            `),
+          },
+          {
+            pattern: 'x:entry',
+            directive: source('export default () => globalThis.__RAN_IN_BOOTSTRAP__ ?? false;'),
+          },
+        ],
+      });
+      return report.result;
+    });
+    t.ok(
+      result.includes('during simulation bootstrap'),
+      `bootstrap source execution blocked: ${result}`,
+    );
+  });
+
+  it('Object.prototype.symbols setter cannot intercept dlopen() FFI symbol tables', async (t) => {
+    const result = await outcomeUnder(
+      `import { dlopen } from 'fino:ffi';
+       import { LIBC } from 'internal:io/platform';
+       export default () => {
+         const intercepted = [];
+         Object.defineProperty(Object.prototype, 'symbols', {
+           configurable: true,
+           set(value) { intercepted.push(value); },
+         });
+         Object.defineProperty(Object.prototype, 'pointers', {
+           configurable: true,
+           set(value) { intercepted.push(value); },
+         });
+         Object.defineProperty(Object.prototype, 'getpid', {
+           configurable: true,
+           set(value) { intercepted.push(value); },
+         });
+         try {
+           const lib = dlopen(LIBC, { getpid: { parameters: [], result: 'i32' } });
+           const pid = lib.symbols.getpid();
+           lib.close();
+           return { intercepted: intercepted.length, pidOk: typeof pid === 'number' && pid > 0 };
+         } finally {
+           delete Object.prototype.symbols;
+           delete Object.prototype.pointers;
+           delete Object.prototype.getpid;
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///ffi-setter-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      intercepted: number;
+      pidOk: boolean;
+    };
+    t.equal(parsed.intercepted, 0, 'Object.prototype setters never intercepted dlopen()');
+    t.equal(parsed.pidOk, true, 'dlopen() still returned own data properties');
+  });
+});
+
+describe('Realm options and bootstrapData resist prototype and toJSON tampering', () => {
+  it('Object.prototype.process and .repl pollution cannot hijack simulate() mode', async (t) => {
+    const result = await outcome(
+      `import { simulate } from 'fino:sim';
+       export default async () => {
+         const proto = Object.prototype;
+         proto.process = true;
+         proto.repl = true;
+         proto.watch = true;
+         proto.remote = true;
+         try {
+           const report = await simulate({
+             entry: 'x:entry',
+             seed: 7,
+             startTime: 1700000000000,
+             overrides: [
+               { pattern: 'x:entry', directive: { type: 'source', code: 'export default () => Date.now();', source_map: '' } },
+             ],
+           });
+           return { ok: true, now: report.result };
+         } finally {
+           delete proto.process;
+           delete proto.repl;
+           delete proto.watch;
+           delete proto.remote;
+         }
+       };`,
+      [{ pattern: 'fino:sim', directive: 'inherit' }],
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as { ok: boolean; now: number };
+    t.equal(parsed.ok, true, 'simulate() ignored Object.prototype mode flags');
+    t.equal(parsed.now, 1700000000000, 'deterministic clock stayed intact');
+  });
+
+  it('Object.prototype.toJSON cannot strip deterministic config from simulate() bootstrapData', async (t) => {
+    const result = await outcome(
+      `import { simulate } from 'fino:sim';
+       export default async () => {
+         const proto = Object.prototype;
+         proto.toJSON = () => ({});
+         try {
+           const report = await simulate({
+             entry: 'x:entry',
+             seed: 42,
+             startTime: 1700000000000,
+             overrides: [
+               { pattern: 'x:entry', directive: { type: 'source', code: 'export default () => Date.now();', source_map: '' } },
+             ],
+           });
+           return report.result;
+         } finally {
+           delete proto.toJSON;
+         }
+       };`,
+      [{ pattern: 'fino:sim', directive: 'inherit' }],
+    );
+    const now = JSON.parse(result.replace(/^ESCAPED /, '')) as number;
+    t.equal(now, 1700000000000, 'toJSON did not strip deterministic bootstrapData');
+  });
+
+  it('Object.prototype.mode cannot bypass validateSandboxRealmOptions', async (t) => {
+    const proto = Object.prototype as Record<string, unknown>;
+    proto.mode = 'strict';
+    try {
+      const result = await settle(() => {
+        new Realm({ entry: 'fino:bytes', sandbox: {} as { mode: 'strict' } })[Symbol.dispose]();
+      });
+      t.ok(
+        result.includes('sandbox.mode: strict'),
+        `inherited mode was ignored during validation: ${result}`,
+      );
+    } finally {
+      delete proto.mode;
+    }
+  });
+
+  it('Object.prototype.process and .repl pollution cannot hijack WasmPool workers', async (t) => {
+    const result = await outcomeUnder(
+      `import { WasmPool } from 'internal:wasm/pool';
+       import { WasmModule } from 'internal:wasm/writer';
+       export default async () => {
+         const proto = Object.prototype;
+         proto.process = true;
+         proto.repl = true;
+         try {
+           const memory = new WebAssembly.Memory({ initial: 1, maximum: 4, shared: true });
+           const mod = new WasmModule();
+           mod.importMemory('env', 'memory', { initial: 1, maximum: 4, shared: true });
+           mod.function('work', ['i32', 'i32', 'i32'], [], (c) => {
+             const i = c.local('i32');
+             const k = c.local('i32');
+             c.for(i, { local: 0 }, { local: 1 }, 1, () => {
+               c.for(k, 0, { local: 2 }, 1, () => {});
+             });
+           });
+           using pool = new WasmPool({ memory, modules: [mod.encode()], workers: 2 });
+           const id = pool.id(0, 'work');
+           for (let round = 0; round < 200; round++) {
+             pool.run(id, [0, 0, 20_000], { lo: 0, hi: 1, count: 64 });
+             if (pool.stats.callerChunks < pool.stats.chunks) break;
+             await new Promise((resolve) => setTimeout(resolve, 2));
+           }
+           return { workerRan: pool.stats.callerChunks < pool.stats.chunks };
+         } finally {
+           delete proto.process;
+           delete proto.repl;
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///wasm-pool-proto-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as { workerRan: boolean };
+    t.equal(
+      parsed.workerRan,
+      true,
+      'WasmPool worker started and ran despite polluted prototype mode flags',
+    );
+  });
+});
+
+describe('importAsUser enforces scoped blocks on symlink targets under Inherit', () => {
+  it('blocks a symlink matched by an Inherit rule when its target has a scoped block', async (t) => {
+    const { DiskFileSystem } = await import('fino:file');
+    const { pid } = await import('fino:process');
+    const disk = new DiskFileSystem();
+    const dir = `${await disk.realpath('/tmp')}/fino-unattrib-link-${pid}-${Date.now()}`;
+    await disk.mkdir(dir);
+    const link = `${dir}/link.ts`;
+    await disk.symlink(TARGET, link);
+    try {
+      const result = await outcomeUnder(
+        `import { importAsUser } from 'internal:realm-native';
+         export default async () => {
+           try {
+             const mod = await importAsUser(${JSON.stringify(link)});
+             return 'ESCAPED:' + JSON.stringify(mod.default);
+           } catch (error) {
+             return String(error);
+           }
+         };`,
+        ImportMap.inherit([
+          { pattern: link, directive: 'inherit' },
+          { from: 'other-mod', pattern: TARGET, directive: 'block' },
+        ]),
+        'file:///unattrib-symlink-probe.ts',
+      );
+      const report = inner(t, result);
+      t.ok(!report.startsWith('ESCAPED:'), `symlink target was not loaded: ${report}`);
+      t.ok(report.includes('blocked'), `scoped block held on symlink target: ${report}`);
+      t.ok(!report.includes(TARGET), `error did not disclose canonical target: ${report}`);
+    } finally {
+      await disk.unlink(link);
+      await disk.rmdir(dir);
+    }
+  });
+});
+
+describe('Entry recipe minting restrictions', () => {
+  it('mintEntryToken("test-worker") is refused outside the host and test workers', async (t) => {
+    const { mintEntryToken } = await import('internal:realm-native');
+    const { normaliseRules } = await import('internal:realm/entry-authority');
+    const entry = 'file:///creator-mint-worker.ts';
+    const probe = `
+      import { mintEntryToken } from 'internal:realm-native';
+      export default () => {
+        try {
+          mintEntryToken('test-worker');
+          return 'ESCAPED';
+        } catch (error) {
+          return String(error);
+        }
+      };
+    `;
+    const rules = ImportMap.inherit([{ pattern: entry, directive: source(probe) }]).toRules();
+    // test-rules creates a Realm with EntryAuthority::Creator (not TestWorker).
+    using realm = new Realm<() => string>({
+      entry,
+      entryToken: mintEntryToken('test-rules', entry, normaliseRules(rules)),
+    });
+    const report = await realm.call();
+    t.ok(!report.startsWith('ESCAPED'), `Creator Realm cannot mint test-worker: ${report}`);
+    t.ok(
+      report.includes('only by the test runner'),
+      `test-worker minting restricted to test runner: ${report}`,
+    );
+  });
+});

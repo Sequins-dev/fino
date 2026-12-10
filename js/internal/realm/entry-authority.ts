@@ -16,7 +16,13 @@
  * @internal
  */
 
-import { ArrayPrototypeMap, StringCtor, structuredClone } from 'internal:primordials';
+import {
+  ArrayPrototypeMap,
+  ObjectCreate,
+  ObjectHasOwn,
+  StringCtor,
+  structuredClone,
+} from 'internal:primordials';
 
 /** An import rule as accepted by `fino:realm`, before wire normalisation. @internal */
 export interface EntryRule {
@@ -44,7 +50,7 @@ export function normaliseDirective(d: unknown): { type: string; [k: string]: unk
     const facade = d as { toDirective?: () => unknown };
     if (typeof facade.toDirective === 'function')
       return facade.toDirective() as { type: string; [k: string]: unknown };
-    if ('type' in d) return d as { type: string; [k: string]: unknown };
+    if (ObjectHasOwn(d, 'type')) return d as { type: string; [k: string]: unknown };
   }
   return { type: 'inherit' };
 }
@@ -59,12 +65,15 @@ export function normaliseDirective(d: unknown): { type: string; [k: string]: unk
 export function normaliseRules(rules: readonly EntryRule[]): WireRule[] {
   return structuredClone(
     ArrayPrototypeMap(rules, (rule) => {
-      const from = rule.from;
-      return {
-        ...(from !== undefined ? { from: StringCtor(from) } : {}),
-        pattern: StringCtor(rule.pattern),
-        directive: normaliseDirective(rule.directive),
-      };
+      const out = ObjectCreate(null) as WireRule;
+      if (ObjectHasOwn(rule, 'from') && rule.from !== undefined) {
+        out.from = StringCtor(rule.from);
+      }
+      out.pattern = StringCtor(ObjectHasOwn(rule, 'pattern') ? rule.pattern : undefined);
+      out.directive = normaliseDirective(
+        ObjectHasOwn(rule, 'directive') ? rule.directive : undefined,
+      );
+      return out;
     }),
   );
 }

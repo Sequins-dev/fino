@@ -413,6 +413,33 @@ pub fn resolve_directive<'a>(
     last
 }
 
+/// Evaluate the import rule list while ignoring `Block` directives.
+///
+/// Used when an importer's [`ImportAuthority`] bypasses `Block` rules: a
+/// downstream `Block` (such as a child's `ImportMap.deny` or an explicit block
+/// on `internal:io/file` or `fino:file`) must not shadow an earlier `Remap`,
+/// `Facade`, `Source`, or `Installed` replacement and let a builtin fall
+/// through to the real host module.
+pub fn resolve_directive_ignoring_blocks<'a>(
+    rules: &'a [ImportRule],
+    from: Option<&str>,
+    spec: &str,
+) -> Option<&'a ImportDirective> {
+    rules
+        .iter()
+        .rev()
+        .find(|rule| {
+            let from_ok = rule
+                .from
+                .as_ref()
+                .is_none_or(|p| p.matches(from.unwrap_or("")));
+            from_ok
+                && rule.pattern.matches(spec)
+                && !matches!(rule.directive, ImportDirective::Block)
+        })
+        .map(|rule| &rule.directive)
+}
+
 /// Default import rules installed in the root Realm.
 ///
 /// `internal:*` is blocked from every importer. Embedded builtins pass that
@@ -588,6 +615,12 @@ pub struct FinoState {
     /// Runtime-owned bootstrap metadata, separate from `RealmOptions.data`.
     pub realm_bootstrap_data: Option<String>,
 
+    /// `true` while a Realm is still executing `internal:bootstrap` (and, for
+    /// `SimGuest`, before `internal:sim/guest` hands off to user code via
+    /// `importAsUser`). Prevents untrusted `Source` or custom-source `Facade`
+    /// modules from executing mid-bootstrap.
+    pub bootstrapping: bool,
+
     /// Whether this isolate is the dedicated thread owned by a Linux sandbox
     /// Realm. Async FFI must reject work from this context because its global
     /// blocking pool is outside the thread-local sandbox.
@@ -686,6 +719,7 @@ impl FinoState {
             repl_mode: false,
             realm_data: None,
             realm_bootstrap_data: None,
+            bootstrapping: false,
             sandboxed_thread: false,
             sandbox_cgroup_path: None,
             reload_requested_signal: None,
@@ -758,6 +792,7 @@ impl FinoState {
             repl_mode,
             realm_data,
             realm_bootstrap_data,
+            bootstrapping: false,
             sandboxed_thread: false,
             sandbox_cgroup_path: None,
             reload_requested_signal,
@@ -1116,5 +1151,33 @@ mod tests {
         let rules = default_import_rules();
         // fino:* specifiers are not explicitly covered → fall through to BUILTINS
         assert!(resolve_directive(&rules, Some("/app/main.ts"), "fino:file").is_none());
+    }
+
+    #[test]
+    fn ignoring_blocks_preserves_prior_remap_and_facade() {
+        let mut rules = default_import_rules();
+        rules.push(ImportRule {
+            from: None,
+            pattern: ImportPattern::Exact("internal:io/file".to_string()),
+            directive: ImportDirective::Remap {
+                target: "internal:guest/io/file".to_string(),
+            },
+        });
+        rules.push(ImportRule {
+            from: None,
+            pattern: ImportPattern::CatchAll,
+            directive: ImportDirective::Block,
+        });
+        assert!(matches!(
+            resolve_directive(&rules, Some("fino:file"), "internal:io/file"),
+            Some(ImportDirective::Block)
+        ));
+        assert!(matches!(
+            resolve_directive_ignoring_blocks(&rules, Some("fino:file"), "internal:io/file"),
+            Some(ImportDirective::Remap { target }) if target == "internal:guest/io/file"
+        ));
+        assert!(
+            resolve_directive_ignoring_blocks(&rules, Some("fino:file"), "fino:bytes").is_none()
+        );
     }
 }

@@ -56,7 +56,12 @@
  * @internal
  */
 // First, so every builtin shares intrinsics captured before user code runs.
-import 'internal:primordials';
+import {
+  JSONParse,
+  ObjectDefineProperty,
+  ObjectGetOwnPropertyDescriptor,
+  ObjectKeys,
+} from 'internal:primordials';
 import {
   tick,
   alive,
@@ -198,7 +203,7 @@ const runtimeError = Error as RuntimeErrorConstructor;
 // shim the loop could exit before the notify fires.
 if (typeof Atomics !== 'undefined' && typeof Atomics.waitAsync === 'function') {
   const _origWaitAsync = Atomics.waitAsync.bind(Atomics);
-  Object.defineProperty(Atomics, 'waitAsync', {
+  ObjectDefineProperty(Atomics, 'waitAsync', {
     value: function waitAsync(
       typedArray: Parameters<typeof Atomics.waitAsync>[0],
       index: number,
@@ -225,14 +230,14 @@ if (typeof Atomics !== 'undefined' && typeof Atomics.waitAsync === 'function') {
 }
 const globalEventTarget = new EventTarget();
 function defineGlobal(name: string, value: unknown, enumerable = false): void {
-  Object.defineProperty(globalThis, name, {
+  ObjectDefineProperty(globalThis, name, {
     value,
     writable: true,
     enumerable,
     configurable: true,
   });
 }
-for (const [name, value] of Object.entries({
+const _globalBindings: Record<string, unknown> = {
   Event,
   CustomEvent,
   EventTarget,
@@ -298,10 +303,13 @@ for (const [name, value] of Object.entries({
   clearImmediate,
   queueMicrotask,
   Performance,
-})) {
-  defineGlobal(name, value, name === 'fetch');
+};
+const _globalBindingNames = ObjectKeys(_globalBindings);
+for (let i = 0; i < _globalBindingNames.length; i++) {
+  const name = _globalBindingNames[i]!;
+  defineGlobal(name, _globalBindings[name], name === 'fetch');
 }
-const performanceGlobalDescriptor = Object.getOwnPropertyDescriptor(
+const performanceGlobalDescriptor = ObjectGetOwnPropertyDescriptor(
   {
     get performance() {
       if (this !== globalThis && this !== undefined) throw new TypeError('Illegal invocation');
@@ -309,7 +317,7 @@ const performanceGlobalDescriptor = Object.getOwnPropertyDescriptor(
     },
     set performance(value: unknown) {
       if (this !== globalThis && this !== undefined) throw new TypeError('Illegal invocation');
-      Object.defineProperty(globalThis, 'performance', {
+      ObjectDefineProperty(globalThis, 'performance', {
         value,
         writable: true,
         enumerable: true,
@@ -319,23 +327,23 @@ const performanceGlobalDescriptor = Object.getOwnPropertyDescriptor(
   },
   'performance',
 )!;
-Object.defineProperty(globalThis, 'performance', {
+ObjectDefineProperty(globalThis, 'performance', {
   ...performanceGlobalDescriptor,
   enumerable: true,
   configurable: true,
 });
-Object.defineProperty(globalThis, Symbol.for('fino.internal.FileReaderSync'), {
+ObjectDefineProperty(globalThis, Symbol.for('fino.internal.FileReaderSync'), {
   value: FileReaderSync,
   writable: false,
   enumerable: false,
   configurable: false,
 });
-Object.defineProperty(globalThis, 'self', {
+ObjectDefineProperty(globalThis, 'self', {
   value: globalThis,
   writable: true,
   configurable: true,
 });
-Object.defineProperty(globalThis, 'navigator', {
+ObjectDefineProperty(globalThis, 'navigator', {
   value: { userAgent: 'Fino/0.1' },
   writable: true,
   configurable: true,
@@ -489,7 +497,7 @@ const _runtimeBootstrapData = (() => {
   const raw = (getRealmBootstrapData as () => string | undefined)();
   if (raw === undefined) return undefined;
   try {
-    return JSON.parse(raw) as RuntimeBootstrapData;
+    return JSONParse(raw) as RuntimeBootstrapData;
   } catch {
     return undefined;
   }
@@ -554,7 +562,7 @@ if (_childEntry) {
     if (sandboxPolicy === undefined && cliOtel === undefined && raw !== undefined) {
       try {
         cliOtel = (
-          JSON.parse(raw) as {
+          JSONParse(raw) as {
             cliOtel?: typeof cliOtel;
           }
         ).cliOtel;

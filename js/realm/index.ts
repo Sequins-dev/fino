@@ -54,7 +54,17 @@ import {
   releaseEntryToken,
   releaseRealmGrant,
 } from 'internal:realm-native';
-import { StringCtor, structuredClone as cloneSnapshot } from 'internal:primordials';
+import {
+  ArrayIsArray,
+  JSONParse,
+  JSONStringify,
+  ObjectCreate,
+  ObjectHasOwn,
+  ObjectKeys,
+  RegExpPrototypeExec,
+  StringCtor,
+  structuredClone as cloneSnapshot,
+} from 'internal:primordials';
 import { getRealmBootstrapData } from 'internal:realm-bridge';
 import { normaliseRules } from 'internal:realm/entry-authority';
 import type { DeterministicEffectsConfig } from 'internal:runtime/deterministic-effects';
@@ -259,10 +269,31 @@ export interface ImportRule {
   directive: ImportDirectiveSer | Facade;
 }
 /** Serialise a rule array to the JSON string used by process realm bridges. */
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && value === value && value !== Infinity && value !== -Infinity;
+}
+/** Copy a plain value tree into null-prototype objects so prototype pollution cannot supply fields. */
+function toNullProto<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (ArrayIsArray(value)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      out[i] = ObjectHasOwn(value, i) ? toNullProto(value[i]) : undefined;
+    }
+    return out as unknown as T;
+  }
+  const out = ObjectCreate(null) as Record<string, unknown>;
+  const keys = ObjectKeys(value as object);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    out[key] = toNullProto((value as Record<string, unknown>)[key]);
+  }
+  return out as T;
+}
 /** Serialise `RealmOptions.data` to the JSON string the Rust bridge stores. */
 function serializeRealmData(data: unknown): string | undefined {
   if (data === undefined) return undefined;
-  const json = JSON.stringify(data);
+  const json = JSONStringify(data);
   if (json === undefined) {
     throw new Error('fino:realm — data must be JSON-serializable');
   }
@@ -280,20 +311,23 @@ interface RealmBootstrapData {
 function deterministicEffectsConfig(
   options: DeterministicRealmOptions,
 ): DeterministicEffectsConfig {
-  if (
-    (typeof options.seed !== 'number' || !Number.isFinite(options.seed)) &&
-    typeof options.seed !== 'string'
-  ) {
+  const seed = ObjectHasOwn(options, 'seed') ? options.seed : undefined;
+  const startTime = ObjectHasOwn(options, 'startTime') ? options.startTime : undefined;
+  const responseLatency = ObjectHasOwn(options, 'responseLatency')
+    ? options.responseLatency
+    : undefined;
+  if (!isFiniteNumber(seed) && typeof seed !== 'string') {
     throw new TypeError('fino:realm — deterministic.seed must be a finite number or string');
   }
-  if (options.startTime !== undefined && !Number.isFinite(options.startTime)) {
+  if (startTime !== undefined && !isFiniteNumber(startTime)) {
     throw new TypeError('fino:realm — deterministic.startTime must be a finite number');
   }
-  const responseLatency = options.responseLatency;
   if (
     responseLatency !== undefined &&
-    (responseLatency.length !== 2 ||
-      !responseLatency.every(Number.isFinite) ||
+    (!ArrayIsArray(responseLatency) ||
+      responseLatency.length !== 2 ||
+      !isFiniteNumber(responseLatency[0]) ||
+      !isFiniteNumber(responseLatency[1]) ||
       responseLatency[0] < 0 ||
       responseLatency[1] < responseLatency[0])
   ) {
@@ -301,19 +335,19 @@ function deterministicEffectsConfig(
       'fino:realm — deterministic.responseLatency must be a finite [minimum, maximum] range',
     );
   }
-  return {
-    seed: options.seed,
-    startTime: options.startTime ?? 1_700_000_000_000,
-    ...(responseLatency === undefined
-      ? {}
-      : { responseLatency: [responseLatency[0], responseLatency[1]] as [number, number] }),
-  };
+  const config = ObjectCreate(null) as DeterministicEffectsConfig;
+  config.seed = seed;
+  config.startTime = startTime ?? 1_700_000_000_000;
+  if (responseLatency !== undefined) {
+    config.responseLatency = [responseLatency[0], responseLatency[1]];
+  }
+  return config;
 }
 function currentRealmBootstrapData(): RealmBootstrapData | undefined {
   const raw = (getRealmBootstrapData as () => string | undefined)();
   if (raw === undefined) return undefined;
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSONParse(raw);
     return parsed && typeof parsed === 'object' ? (parsed as RealmBootstrapData) : undefined;
   } catch {
     return undefined;
@@ -326,18 +360,18 @@ function realmKind(opts: RealmOptions): 'remote' | 'sandbox' | 'process' | 'sche
   return 'scheduled';
 }
 function realmBootstrapData(opts: RealmOptions): RealmBootstrapData | undefined {
-  const data: RealmBootstrapData = {};
+  const data = ObjectCreate(null) as RealmBootstrapData;
   const kind = realmKind(opts);
   if (opts.sandbox !== undefined) data.sandbox = opts.sandbox;
   if (kind !== 'remote') {
     const coverage = createChildCoverageContext(kind, opts.entry ?? null);
-    if (coverage !== undefined) data.coverage = coverage;
+    if (coverage !== undefined) data.coverage = toNullProto(coverage);
   }
   if (opts.deterministic !== undefined) {
     data.deterministic = deterministicEffectsConfig(opts.deterministic);
   }
   const endpointOption = opts.otlpEndpoint;
-  if (endpointOption === false) return Object.keys(data).length === 0 ? undefined : data;
+  if (endpointOption === false) return ObjectKeys(data).length === 0 ? undefined : data;
   if (opts.sandbox !== undefined && endpointOption === undefined) return data;
   let endpoint = '';
   if (typeof endpointOption === 'string') {
@@ -348,8 +382,12 @@ function realmBootstrapData(opts: RealmOptions): RealmBootstrapData | undefined 
     const inherited = currentRealmBootstrapData()?.cliOtel?.endpoint;
     endpoint = typeof inherited === 'string' ? inherited.trim() : '';
   }
-  if (endpoint) data.cliOtel = { endpoint };
-  return Object.keys(data).length === 0 ? undefined : data;
+  if (endpoint) {
+    const cliOtel = ObjectCreate(null) as { endpoint: string };
+    cliOtel.endpoint = endpoint;
+    data.cliOtel = cliOtel;
+  }
+  return ObjectKeys(data).length === 0 ? undefined : data;
 }
 // ---------------------------------------------------------------------------
 // ImportMap - helper for building the child-specific rule list
@@ -1995,7 +2033,7 @@ function validateSandboxRealmOptions(opts: RealmOptions): void {
   if (
     sandbox.resources?.cpus !== undefined &&
     (typeof sandbox.resources.cpus !== 'string' ||
-      !/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/.test(sandbox.resources.cpus))
+      RegExpPrototypeExec(/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/, sandbox.resources.cpus) === null)
   ) {
     throw new Error(
       'fino:realm — sandbox.resources.cpus must use the Linux CPU list format, for example 0-3,6',
@@ -2353,14 +2391,14 @@ export class Realm<F extends RealmFn = RealmFn> {
     source: string,
     options: RealmSourceOptions = {},
   ): Realm<F> {
-    // Read each option once; the Realm constructor then copies plain data.
-    const {
-      watch,
-      specifier: requested,
-      sourceMap,
-      overrides,
-      ...realmOptions
-    } = options as RealmSourceOptions & { watch?: boolean };
+    // Read each own option once into a null-prototype object so prototype
+    // pollution cannot supply mode or loader flags.
+    const watch = ObjectHasOwn(options, 'watch')
+      ? (options as RealmSourceOptions & { watch?: boolean }).watch
+      : undefined;
+    const requested = ObjectHasOwn(options, 'specifier') ? options.specifier : undefined;
+    const sourceMap = ObjectHasOwn(options, 'sourceMap') ? options.sourceMap : undefined;
+    const overrides = ObjectHasOwn(options, 'overrides') ? options.overrides : undefined;
     if (watch !== undefined) {
       throw new Error('fino:realm — watch is not supported for source entrypoints');
     }
@@ -2376,20 +2414,40 @@ export class Realm<F extends RealmFn = RealmFn> {
           'Unable to transpile Realm source',
       );
     }
-    const rules = overrides instanceof ImportMap ? overrides.toRules() : [...(overrides ?? [])];
-    rules.push({
+    const baseRules =
+      overrides instanceof ImportMap
+        ? overrides.toRules()
+        : overrides === undefined
+          ? []
+          : ArrayIsArray(overrides)
+            ? overrides
+            : [...overrides];
+    const rules: ImportRule[] = [];
+    for (let i = 0; i < baseRules.length; i++) {
+      rules[i] = baseRules[i]!;
+    }
+    rules[rules.length] = {
       pattern: specifier,
       directive: {
         type: 'source',
         code: transpiled.code,
         source_map: sourceMap ?? transpiled.map ?? '',
       },
-    });
-    return new Realm<F>({
-      ...realmOptions,
-      entry: specifier,
-      overrides: rules,
-    });
+    };
+    const realmOpts = ObjectCreate(null) as RealmOptions;
+    const keys = ObjectKeys(options);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      if (key === 'watch' || key === 'specifier' || key === 'sourceMap' || key === 'overrides') {
+        continue;
+      }
+      (realmOpts as unknown as Record<string, unknown>)[key] = (
+        options as unknown as Record<string, unknown>
+      )[key];
+    }
+    realmOpts.entry = specifier;
+    realmOpts.overrides = rules;
+    return new Realm<F>(realmOpts);
   }
 
   /** Create one movable isolate and await its scalar completion signal. @internal */
@@ -2502,25 +2560,39 @@ export class Realm<F extends RealmFn = RealmFn> {
    * @param opts Realm construction and loader options.
    */
   constructor(options: RealmOptions) {
-    // Read every caller-supplied option exactly once. The token never joins
-    // the options copy, so nothing reachable from user code (getters, patched
-    // prototypes or globals) observes it; Rust spends it in authorizeRealm.
-    const { entryToken, ...copied } = options;
+    // Read every caller-supplied own option once into a null-prototype object
+    // so `Object.prototype` pollution cannot supply mode flags (`process`,
+    // `repl`, `remote`, `watch`, `sandbox`, ...) and `entryToken` never joins
+    // the options copy. Rust spends the token in authorizeRealm.
+    if (options === null || typeof options !== 'object') {
+      throw new TypeError('fino:realm — options must be an object');
+    }
+    const entryToken = ObjectHasOwn(options, 'entryToken') ? options.entryToken : undefined;
     if (entryToken !== undefined && typeof entryToken !== 'string') {
       throw new TypeError('fino:realm — entryToken must be a string');
     }
     let grant: string | undefined;
     try {
-      const opts: RealmOptions = copied;
+      const opts = ObjectCreate(null) as RealmOptions;
+      const optionKeys = ObjectKeys(options);
+      for (let i = 0; i < optionKeys.length; i++) {
+        const key = optionKeys[i]!;
+        if (key === 'entryToken') continue;
+        (opts as unknown as Record<string, unknown>)[key] = (
+          options as unknown as Record<string, unknown>
+        )[key];
+      }
       if (opts.entry !== undefined) opts.entry = StringCtor(opts.entry);
       if (opts.root !== undefined) opts.root = StringCtor(opts.root);
-      // Snapshot nested option objects so validation and use see one value.
-      if (opts.sandbox !== undefined) opts.sandbox = cloneSnapshot(opts.sandbox);
-      if (opts.deterministic !== undefined) opts.deterministic = cloneSnapshot(opts.deterministic);
+      // Snapshot nested option objects into null-prototype trees so validation
+      // and hook-free Rust serialization see the exact same own data.
+      if (opts.sandbox !== undefined) opts.sandbox = toNullProto(cloneSnapshot(opts.sandbox));
+      if (opts.deterministic !== undefined) {
+        opts.deterministic = toNullProto(cloneSnapshot(opts.deterministic));
+      }
       const overrides = opts.overrides;
-      const isolatedModes = [opts.sandbox !== undefined, opts.process, opts.remote].filter(
-        Boolean,
-      ).length;
+      const isolatedModes =
+        (opts.sandbox !== undefined ? 1 : 0) + (opts.process ? 1 : 0) + (opts.remote ? 1 : 0);
       if (isolatedModes > 1) {
         throw new Error(
           'fino:realm — sandbox, process, and remote execution are mutually exclusive',
@@ -2544,18 +2616,32 @@ export class Realm<F extends RealmFn = RealmFn> {
       if (entryToken !== undefined && (opts.watch || opts.remote)) {
         throw new Error('fino:realm — entryToken is single-use and cannot watch or run remotely');
       }
-      const rules: ImportRule[] = (
-        overrides instanceof ImportMap ? overrides.toRules() : [...(overrides ?? [])]
-      ).map((rule) => ({
-        ...(rule.from !== undefined ? { from: rule.from } : {}),
-        pattern: rule.pattern,
-        directive: rule.directive,
-      }));
+      const rawRules: ImportRule[] =
+        overrides instanceof ImportMap
+          ? overrides.toRules()
+          : overrides === undefined
+            ? []
+            : ArrayIsArray(overrides)
+              ? overrides
+              : [...overrides];
+      const rules: ImportRule[] = [];
+      for (let i = 0; i < rawRules.length; i++) {
+        const rule = rawRules[i]!;
+        const copy = ObjectCreate(null) as ImportRule;
+        if (ObjectHasOwn(rule, 'from') && rule.from !== undefined) copy.from = rule.from;
+        copy.pattern = ObjectHasOwn(rule, 'pattern')
+          ? rule.pattern
+          : (undefined as unknown as string);
+        copy.directive = ObjectHasOwn(rule, 'directive')
+          ? rule.directive
+          : (undefined as unknown as ImportRule['directive']);
+        rules[i] = copy;
+      }
       if (repl) {
-        rules.push({
-          pattern: 'internal:repl-handler',
-          directive: 'inherit',
-        });
+        const replRule = ObjectCreate(null) as ImportRule;
+        replRule.pattern = 'internal:repl-handler';
+        replRule.directive = 'inherit';
+        rules[rules.length] = replRule;
       }
       const wireRules = normaliseRules(rules);
       const serializedData = serializeRealmData(opts.data);
@@ -2606,7 +2692,7 @@ export class Realm<F extends RealmFn = RealmFn> {
           opts.entry,
           grant,
           serializedData,
-          bootstrapData === undefined ? undefined : JSON.stringify(bootstrapData),
+          bootstrapData,
         ) as number;
         this.#handle = handle;
         const wakeReadFd = getSandboxPortWakeReadFd(handle) as number;
@@ -2620,7 +2706,7 @@ export class Realm<F extends RealmFn = RealmFn> {
           grant,
           watch,
           serializedData,
-          bootstrapData === undefined ? undefined : JSON.stringify(bootstrapData),
+          bootstrapData,
         ) as number;
         this.#handle = handle;
         const wakeReadFd = getProcessSocketFd(handle) as number;
@@ -2722,7 +2808,7 @@ export class Realm<F extends RealmFn = RealmFn> {
       this.#grant,
       true,
       this.#serializedData,
-      bootstrapData === undefined ? undefined : JSON.stringify(bootstrapData),
+      bootstrapData,
     ) as number;
     this.#activeChildPort = new ProcessPort(getProcessSocketFd(handle) as number, handle);
     this.#configureChildChannels(this.#activeChildPort, bootstrapData?.coverage);

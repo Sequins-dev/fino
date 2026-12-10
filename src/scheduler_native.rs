@@ -859,6 +859,7 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
             reload_requested_signal,
         );
         state.entry_policy = entry_policy;
+        state.bootstrapping = true;
         state.scheduler_workload_owner = owner;
         state.uses_process_readiness = true;
         scope.set_slot(Rc::new(RefCell::new(state)));
@@ -883,6 +884,13 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
                     crate::realm::child::catch_message(tc)
                         .unwrap_or_else(|| "failed to instantiate scheduled realm".to_string())
                 })?;
+        }
+        {
+            let state_rc = get_state(scope);
+            let mut st = state_rc.borrow_mut();
+            if st.entry_policy.authority != crate::state::EntryAuthority::SimGuest {
+                st.bootstrapping = false;
+            }
         }
         {
             v8::tc_scope!(tc, scope);
@@ -1894,7 +1902,7 @@ fn create_workload(
         ("wakeFd", v8::Integer::new(scope, wake_fd).into()),
     ] {
         let key = v8::String::new(scope, name).unwrap();
-        result.set(scope, key.into(), value);
+        result.create_data_property(scope, key.into(), value);
     }
     rv.set(result.into());
 }
@@ -1933,12 +1941,21 @@ fn create_scheduled_realm(
         process_env.root = std::path::PathBuf::from(root);
     }
     let watch_mode = args.get(3).boolean_value(scope);
-    let Ok(realm_data) = optional_string(scope, args.get(4)) else {
-        return;
+    let realm_data = match crate::realm::authority::read_optional_json_string(scope, args.get(4)) {
+        Ok(value) => value,
+        Err(error) => {
+            error.throw(scope, "createScheduledRealm");
+            return;
+        }
     };
-    let Ok(realm_bootstrap_data) = optional_string(scope, args.get(5)) else {
-        return;
-    };
+    let realm_bootstrap_data =
+        match crate::realm::authority::read_optional_json_string(scope, args.get(5)) {
+            Ok(value) => value,
+            Err(error) => {
+                error.throw(scope, "createScheduledRealm");
+                return;
+            }
+        };
     let (import_rules, entry_policy) =
         match crate::realm::authority::take_grant(scope, args.get(2), &entry) {
             Ok(authorized) => authorized,
@@ -2065,26 +2082,9 @@ fn create_scheduled_realm(
         ),
     ] {
         let key = v8::String::new(scope, name).unwrap();
-        result.set(scope, key.into(), value);
+        result.create_data_property(scope, key.into(), value);
     }
     rv.set(result.into());
-}
-
-/// An optional serialized-data argument. `Err` means a conversion threw and
-/// the exception is pending.
-fn optional_string(
-    scope: &mut v8::PinScope,
-    value: v8::Local<v8::Value>,
-) -> Result<Option<String>, ()> {
-    if value.is_null_or_undefined() {
-        Ok(None)
-    } else if value.is_string() {
-        Ok(Some(value.to_rust_string_lossy(scope)))
-    } else {
-        v8::json::stringify(scope, value)
-            .map(|value| Some(value.to_rust_string_lossy(scope)))
-            .ok_or(())
-    }
 }
 
 fn copy_uint8_array(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
@@ -2198,11 +2198,11 @@ fn take_scheduled_realm_status(
     };
     let key = v8::String::new(scope, "kind").unwrap();
     let value = v8::String::new(scope, kind).unwrap();
-    result.set(scope, key.into(), value.into());
+    result.create_data_property(scope, key.into(), value.into());
     if let Some(error) = error {
         let key = v8::String::new(scope, "error").unwrap();
         let value = v8::String::new(scope, &error).unwrap();
-        result.set(scope, key.into(), value.into());
+        result.create_data_property(scope, key.into(), value.into());
     }
     rv.set(result.into());
 }
@@ -2357,7 +2357,7 @@ fn reactor_pool_stats(
     ] {
         let key = v8::String::new(scope, name).unwrap();
         let number = v8::Number::new(scope, value);
-        object.set(scope, key.into(), number.into());
+        object.create_data_property(scope, key.into(), number.into());
     }
     // Which parked realms have nothing in the ready queue: the set that cannot
     // be claimed by any worker no matter how long it waits.
@@ -2374,7 +2374,7 @@ fn reactor_pool_stats(
         .count();
     let key = v8::String::new(scope, "parkedWithNothingQueued").unwrap();
     let number = v8::Number::new(scope, unclaimable as f64);
-    object.set(scope, key.into(), number.into());
+    object.create_data_property(scope, key.into(), number.into());
     drop(inner);
     // The mailbox is the link between a readiness event and the realm it wakes.
     // Undrained changes mean the controller stopped servicing it; undelivered
@@ -2408,7 +2408,7 @@ fn reactor_pool_stats(
     ] {
         let key = v8::String::new(scope, name).unwrap();
         let number = v8::Number::new(scope, value);
-        object.set(scope, key.into(), number.into());
+        object.create_data_property(scope, key.into(), number.into());
     }
     rv.set(object.into());
 }
@@ -2480,12 +2480,12 @@ fn take_reactor_events(
             ),
         ] {
             let key = v8::String::new(scope, name).unwrap();
-            value.set(scope, key.into(), field);
+            value.create_data_property(scope, key.into(), field);
         }
         if let Some(error) = event.error {
             let key = v8::String::new(scope, "error").unwrap();
             let error = v8::String::new(scope, &error).unwrap();
-            value.set(scope, key.into(), error.into());
+            value.create_data_property(scope, key.into(), error.into());
         }
         result.set_index(scope, index as u32, value.into());
     }

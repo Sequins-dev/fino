@@ -182,8 +182,12 @@ fn create_sandbox_context(
         let Ok(realm_data) = optional_string_arg(scope, args.get(3)) else {
             return;
         };
-        let Ok(realm_bootstrap_data) = optional_string_arg(scope, args.get(4)) else {
-            return;
+        let realm_bootstrap_data = match authority::read_optional_json_string(scope, args.get(4)) {
+            Ok(value) => value,
+            Err(error) => {
+                error.throw(scope, "createSandboxContext");
+                return;
+            }
         };
         let (import_rules, entry_policy) =
             match authority::take_grant(scope, args.get(2), &entry_path) {
@@ -387,8 +391,12 @@ fn create_process_context(
     let Ok(realm_data) = optional_string_arg(scope, args.get(4)) else {
         return;
     };
-    let Ok(realm_bootstrap_data) = optional_string_arg(scope, args.get(5)) else {
-        return;
+    let realm_bootstrap_data = match authority::read_optional_json_string(scope, args.get(5)) {
+        Ok(value) => value,
+        Err(error) => {
+            error.throw(scope, "createProcessContext");
+            return;
+        }
     };
 
     let (import_rules, entry_policy) = match authority::take_grant(scope, args.get(2), &entry_path)

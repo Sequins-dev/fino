@@ -188,8 +188,8 @@ fn dlopen_callback(
 
         let name_key = v8::String::new(scope, &key_str).unwrap();
         let ptr_val = pointer::into_js(scope, code_ptr.as_ptr() as *mut std::ffi::c_void);
-        pointers_obj.set(scope, name_key.into(), ptr_val);
-        symbols_obj.set(scope, name_key.into(), sym_fn.into());
+        pointers_obj.create_data_property(scope, name_key.into(), ptr_val);
+        symbols_obj.create_data_property(scope, name_key.into(), sym_fn.into());
     }
 
     let close_data = Box::new(CloseData {
@@ -206,9 +206,9 @@ fn dlopen_callback(
     let sym_key = v8::String::new(scope, "symbols").unwrap();
     let pointers_key = v8::String::new(scope, "pointers").unwrap();
     let close_key = v8::String::new(scope, "close").unwrap();
-    result_obj.set(scope, sym_key.into(), symbols_obj.into());
-    result_obj.set(scope, pointers_key.into(), pointers_obj.into());
-    result_obj.set(scope, close_key.into(), close_fn.into());
+    result_obj.create_data_property(scope, sym_key.into(), symbols_obj.into());
+    result_obj.create_data_property(scope, pointers_key.into(), pointers_obj.into());
+    result_obj.create_data_property(scope, close_key.into(), close_fn.into());
 
     rv.set(result_obj.into());
 }
@@ -565,14 +565,14 @@ fn ffi_callback_constructor(
     let result_obj = v8::Object::new(scope);
     let ptr_key = v8::String::new(scope, "pointer").unwrap();
     let close_key = v8::String::new(scope, "close").unwrap();
-    result_obj.set(scope, ptr_key.into(), ptr_val);
-    result_obj.set(scope, close_key.into(), close_fn.into());
+    result_obj.create_data_property(scope, ptr_key.into(), ptr_val);
+    result_obj.create_data_property(scope, close_key.into(), close_fn.into());
     let block_key = v8::String::new(scope, "block").unwrap();
-    result_obj.set(scope, block_key.into(), block_fn.into());
+    result_obj.create_data_property(scope, block_key.into(), block_fn.into());
     let lease_key = v8::String::new(scope, "lease").unwrap();
-    result_obj.set(scope, lease_key.into(), lease_fn.into());
+    result_obj.create_data_property(scope, lease_key.into(), lease_fn.into());
     if let Some(dispose_key) = symbol_property(scope, "dispose") {
-        result_obj.set(scope, dispose_key, close_fn.into());
+        result_obj.create_data_property(scope, dispose_key, close_fn.into());
     }
 
     rv.set(result_obj.into());
@@ -581,7 +581,7 @@ fn ffi_callback_constructor(
 fn symbol_property<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,
-) -> Option<v8::Local<'s, v8::Value>> {
+) -> Option<v8::Local<'s, v8::Name>> {
     let context = scope.get_current_context();
     let global = context.global(scope);
     let symbol_key = v8::String::new(scope, "Symbol")?;
@@ -589,11 +589,9 @@ fn symbol_property<'s>(
         v8::Local::<v8::Object>::try_from(global.get(scope, symbol_key.into())?).ok()?;
     let name_key = v8::String::new(scope, name)?;
     let symbol = symbol_obj.get(scope, name_key.into())?;
-    if symbol.is_symbol() {
-        Some(symbol)
-    } else {
-        None
-    }
+    v8::Local::<v8::Symbol>::try_from(symbol)
+        .ok()
+        .map(Into::into)
 }
 
 fn ffi_callback_close(
@@ -671,11 +669,11 @@ fn ffi_callback_lease(
     let object = v8::Object::new(scope);
     let ptr = pointer::into_js(scope, handle._code_ptr);
     let key = v8::String::new(scope, "pointer").unwrap();
-    object.set(scope, key.into(), ptr);
+    object.create_data_property(scope, key.into(), ptr);
     let key = v8::String::new(scope, "close").unwrap();
-    object.set(scope, key.into(), close.into());
+    object.create_data_property(scope, key.into(), close.into());
     if let Some(key) = symbol_property(scope, "dispose") {
-        object.set(scope, key, close.into());
+        object.create_data_property(scope, key, close.into());
     }
     rv.set(object.into());
 }
@@ -746,11 +744,11 @@ fn ffi_resource_constructor(
     let result = v8::Object::new(scope);
     let key = v8::String::new(scope, "pointer").unwrap();
     let pointer = pointer::into_js(scope, pointer);
-    result.set(scope, key.into(), pointer);
+    result.create_data_property(scope, key.into(), pointer);
     let key = v8::String::new(scope, "close").unwrap();
-    result.set(scope, key.into(), close.into());
+    result.create_data_property(scope, key.into(), close.into());
     if let Some(key) = symbol_property(scope, "dispose") {
-        result.set(scope, key, close.into());
+        result.create_data_property(scope, key, close.into());
     }
     rv.set(result.into());
 }
@@ -843,11 +841,11 @@ fn ffi_callback_block(
         let result = v8::Object::new(scope);
         let key = v8::String::new(scope, "pointer").unwrap();
         let pointer = pointer::into_js(scope, block);
-        result.set(scope, key.into(), pointer);
+        result.create_data_property(scope, key.into(), pointer);
         let key = v8::String::new(scope, "close").unwrap();
-        result.set(scope, key.into(), close.into());
+        result.create_data_property(scope, key.into(), close.into());
         if let Some(key) = symbol_property(scope, "dispose") {
-            result.set(scope, key, close.into());
+            result.create_data_property(scope, key, close.into());
         }
         rv.set(result.into());
     }
@@ -940,7 +938,7 @@ fn struct_type_callback(
 
     let obj = v8::Object::new(scope);
     let marker = struct_type_marker(scope);
-    obj.set(scope, marker.into(), ext.into());
+    obj.create_data_property(scope, marker.into(), ext.into());
 
     set_number_prop(scope, obj, "size", layout.size as f64);
     set_number_prop(scope, obj, "align", layout.align as f64);
@@ -955,7 +953,7 @@ fn struct_type_callback(
 fn set_number_prop(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>, name: &str, value: f64) {
     let key = v8::String::new(scope, name).unwrap();
     let value = v8::Number::new(scope, value);
-    obj.set(scope, key.into(), value.into());
+    obj.create_data_property(scope, key.into(), value.into());
 }
 
 fn set_fields_prop(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>, layout: &StructLayout) {
@@ -964,13 +962,13 @@ fn set_fields_prop(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>, layout:
         let f = v8::Object::new(scope);
         let name_key = v8::String::new(scope, "name").unwrap();
         let name = v8::String::new(scope, &field.name).unwrap();
-        f.set(scope, name_key.into(), name.into());
+        f.create_data_property(scope, name_key.into(), name.into());
         set_number_prop(scope, f, "offset", field.offset as f64);
         set_number_prop(scope, f, "size", field.size as f64);
         arr.set_index(scope, i as u32, f.into());
     }
     let key = v8::String::new(scope, "fields").unwrap();
-    obj.set(scope, key.into(), arr.into());
+    obj.create_data_property(scope, key.into(), arr.into());
 }
 
 fn set_struct_method(
@@ -982,7 +980,7 @@ fn set_struct_method(
     let tmpl = v8::FunctionTemplate::new(scope, cb);
     let func = tmpl.get_function(scope).expect("struct method");
     let key = v8::String::new(scope, name).unwrap();
-    obj.set(scope, key.into(), func.into());
+    obj.create_data_property(scope, key.into(), func.into());
 }
 
 fn parse_struct_fields(

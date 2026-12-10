@@ -137,6 +137,9 @@ fn read_value(
         let field = descriptor
             .get(scope, value_key.into())
             .ok_or(ChildRulesError::Thrown)?;
+        if !value.is_array() && field.is_undefined() {
+            continue;
+        }
         let text = key.to_rust_string_lossy(scope);
         fields.insert(text, read_value(scope, field, depth + 1, budget)?);
     }
@@ -180,6 +183,26 @@ pub(crate) fn read_rules(
         return Ok(Vec::new());
     }
     serde_json::from_value(json).map_err(|e| format!("invalid import rules: {e}").into())
+}
+
+/// Read an optional JSON payload (`undefined`/`null` → `Ok(None)`) without
+/// running JavaScript hooks (`toJSON`, getters, Proxies, or prototype lookup).
+/// Strings are accepted verbatim; plain objects/arrays are serialized from own
+/// data properties only.
+pub(crate) fn read_optional_json_string(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Result<Option<String>, ChildRulesError> {
+    if value.is_null_or_undefined() {
+        return Ok(None);
+    }
+    if value.is_string() {
+        return Ok(Some(value.to_rust_string_lossy(scope)));
+    }
+    let json = read_value(scope, value, 0, &mut MAX_VALUES.clone())?;
+    let serialized =
+        serde_json::to_string(&json).map_err(|e| format!("invalid bootstrap data JSON: {e}"))?;
+    Ok(Some(serialized))
 }
 
 /// A string argument, refusing every other type rather than coercing it.
@@ -414,21 +437,33 @@ fn sim_families() -> Vec<&'static str> {
     crate::loader::guest_io_families()
 }
 
-/// A harness replacing one simulated I/O family with module source. The
-/// source runs with user authority, so this is the only private-name rule a
-/// sim-guest recipe admits from its caller.
+/// Simulated I/O families that are never imported during `internal:bootstrap`
+/// and therefore may be replaced by caller-supplied `Source` modules in a
+/// simulation without running untrusted code before bootstrap and
+/// `internal:sim/guest` finish installing hermetic globals.
+const NON_BOOTSTRAP_SIM_FAMILIES: &[&str] = &["terminal", "pty", "watch"];
+
+/// A harness replacing one non-bootstrap simulated I/O family with module
+/// source. The source runs with user authority after `internal:bootstrap` and
+/// `internal:sim/guest` have locked down globals. Bootstrap-imported families
+/// (`process`, `cwd`, `stream`, `spawn`, `security`, `socket`, `file`) are
+/// never admitted as inline `Source`.
 fn is_sim_family_source(rule: &ImportRule) -> bool {
     rule.from.is_none()
         && matches!(rule.directive, ImportDirective::Source { .. })
         && matches!(&rule.pattern, ImportPattern::Exact(spec)
-            if spec.strip_prefix("internal:io/").is_some_and(|f| sim_families().contains(&f)))
+        if spec.strip_prefix("internal:io/").is_some_and(|f| {
+            NON_BOOTSTRAP_SIM_FAMILIES.contains(&f) && sim_families().contains(&f)
+        }))
 }
 
 /// Merge child rules after the parent's so last-match-wins lets the child
 /// override any pattern it names. The first `privileged` rules come from a
 /// runtime recipe and skip validation; every later rule must narrow the parent
-/// and may not touch private builtins (except a sim family source when
-/// `family_sources`). A later inherit-all drops only the caller's own rules.
+/// and may not touch private builtins (except a non-bootstrap sim family
+/// source when `family_sources`). A later inherit-all drops only the caller's
+/// own rules, and post-recipe `Inherit` rules preserve every recipe replacement
+/// and restriction.
 pub(crate) fn merge_child_rules(
     parent: &[ImportRule],
     child_rules: Vec<ImportRule>,
@@ -438,11 +473,29 @@ pub(crate) fn merge_child_rules(
     let view = unattributed_rules(parent);
     let mut merged = parent.to_vec();
     let mut privileged_end = merged.len();
+    // Baseline for post-recipe non-catch-all `Inherit` rules: `parent` plus
+    // every privileged rule except an unscoped catch-all `Block("*")` (the
+    // `SimGuest` deny-all default, which callers punch explicit `inherit`
+    // holes into while keeping `parent`'s rules and every recipe remap/block).
+    let mut inherit_baseline: Vec<ImportRule> = Vec::new();
     for (index, rule) in child_rules.into_iter().enumerate() {
         if index == privileged {
             privileged_end = merged.len();
+            inherit_baseline = parent.to_vec();
+            for r in &merged[parent.len()..privileged_end] {
+                let is_default_deny = r.from.is_none()
+                    && matches!(r.pattern, ImportPattern::CatchAll)
+                    && matches!(r.directive, ImportDirective::Block);
+                if !is_default_deny {
+                    inherit_baseline.push(r.clone());
+                }
+            }
         }
-        let inherit_all = rule.from.is_none() && matches!(rule.pattern, ImportPattern::CatchAll);
+        let unscoped = rule
+            .from
+            .as_ref()
+            .is_none_or(|p| matches!(p, ImportPattern::CatchAll));
+        let inherit_all = unscoped && matches!(rule.pattern, ImportPattern::CatchAll);
         if matches!(rule.directive, ImportDirective::Inherit) {
             if inherit_all {
                 if index < privileged {
@@ -450,8 +503,15 @@ pub(crate) fn merge_child_rules(
                 } else {
                     merged.truncate(privileged_end);
                 }
-            } else {
+            } else if index < privileged {
                 append_inherited(&mut merged, parent, &rule);
+            } else if matches!(rule.pattern, ImportPattern::CatchAll) {
+                // Scoped catch-all inherit (e.g. `{ from: 'x', pattern: '*', directive: 'inherit' }`)
+                // clips against the full privileged baseline, including any recipe deny-all.
+                let baseline = merged[..privileged_end].to_vec();
+                append_inherited(&mut merged, &baseline, &rule);
+            } else {
+                append_inherited(&mut merged, &inherit_baseline, &rule);
             }
             continue;
         }
@@ -579,7 +639,13 @@ fn mint(
 ) -> Result<String, ChildRulesError> {
     let kind = string_arg(scope, args.get(0), "recipe kind")?;
     let recipe = match kind.as_str() {
-        "test-worker" => EntryRecipe::TestWorker,
+        "test-worker" => {
+            let authority = get_state(scope).borrow().entry_policy.authority;
+            if !matches!(authority, EntryAuthority::TestWorker | EntryAuthority::Host) {
+                return Err("test-worker tokens may be minted only by the test runner".into());
+            }
+            EntryRecipe::TestWorker
+        }
         "wasm-pool-worker" => EntryRecipe::WasmPoolWorker,
         "sim-guest" => EntryRecipe::SimGuest {
             entry: string_arg(scope, args.get(1), "simulation entry")?,
@@ -943,19 +1009,84 @@ mod tests {
             resolve_directive(&merged, None, "fino:fs"),
             Some(ImportDirective::Block)
         ));
+        // `from: '*'` is CatchAll and must behave identically to omitted `from`.
+        let mut scoped_all = inherit("*");
+        scoped_all.from = Some(ImportPattern::CatchAll);
+        let merged = merge_child_rules(&parent, vec![block("*"), scoped_all], 1, false).unwrap();
+        assert!(matches!(
+            resolve_directive(&merged, None, "fino:ffi"),
+            Some(ImportDirective::Block)
+        ));
+        // Scoped `{ from: 'x:evil', pattern: '*', directive: 'inherit' }` must
+        // also not punch a wildcard hole through the recipe deny-all.
+        let mut narrowed_all = inherit("*");
+        narrowed_all.from = Some(ImportPattern::parse("x:evil"));
+        let merged = merge_child_rules(&parent, vec![block("*"), narrowed_all], 1, false).unwrap();
+        assert!(matches!(
+            resolve_directive(&merged, Some("x:evil"), "fino:ffi"),
+            Some(ImportDirective::Block)
+        ));
+    }
+
+    #[test]
+    fn post_recipe_inherit_preserves_recipe_remaps_and_allows_explicit_public_inherits() {
+        let parent = vec![block("internal:*")];
+        let (_, sim_prefix, _, _) = recipe_parts(EntryRecipe::SimGuest {
+            entry: "/app/main.ts".to_string(),
+        });
+        let privileged = sim_prefix.len();
+        let mut rules = sim_prefix;
+        rules.push(inherit("fino:file"));
+        rules.push(inherit("internal:io/file"));
+        let merged = merge_child_rules(&parent, rules, privileged, true).unwrap();
+        // Caller-requested public module is inherited from parent.
+        assert!(matches!(
+            resolve_directive(&merged, None, "fino:file"),
+            Some(ImportDirective::Inherit)
+        ));
+        // SimGuest's internal:io/file remap survives caller's Inherit("internal:io/file").
+        assert!(matches!(
+            resolve_directive(&merged, Some("fino:file"), "internal:io/file"),
+            Some(ImportDirective::Remap { target }) if target == "internal:guest/io/file"
+        ));
+        // TestWorker's virtual-stdio remap survives caller's Inherit("internal:io/stdio").
+        let (_, worker_prefix, _, _) = recipe_parts(EntryRecipe::TestWorker);
+        let worker_priv = worker_prefix.len();
+        let mut worker_rules = worker_prefix;
+        worker_rules.push(inherit(STDIO));
+        let merged = merge_child_rules(&parent, worker_rules, worker_priv, false).unwrap();
+        assert!(matches!(
+            resolve_directive(&merged, Some("fino:process"), STDIO),
+            Some(ImportDirective::Remap { target }) if target == VIRTUAL_STDIO
+        ));
     }
 
     #[test]
     fn only_sim_family_sources_are_admitted_from_the_sim_caller() {
         let parent = vec![block("internal:*")];
-        let family = format!("internal:io/{}", sim_families()[0]);
-        assert!(merge_child_rules(&parent, vec![source(&family)], 0, true).is_ok());
-        assert!(merge_child_rules(&parent, vec![source(&family)], 0, false).is_err());
+        let allowed = "internal:io/terminal";
+        assert!(merge_child_rules(&parent, vec![source(allowed)], 0, true).is_ok());
+        assert!(merge_child_rules(&parent, vec![source(allowed)], 0, false).is_err());
+        // Bootstrap-imported families must never be admitted as inline source.
+        for bootstrap_family in [
+            "internal:io/process",
+            "internal:io/cwd",
+            "internal:io/stream",
+            "internal:io/spawn",
+            "internal:io/security",
+            "internal:io/socket",
+            "internal:io/file",
+        ] {
+            assert!(
+                merge_child_rules(&parent, vec![source(bootstrap_family)], 0, true).is_err(),
+                "{bootstrap_family} must be refused"
+            );
+        }
         assert!(merge_child_rules(&parent, vec![source("internal:io/nope")], 0, true).is_err());
         assert!(
             merge_child_rules(
                 &parent,
-                vec![remap(&family, "internal:test-worker")],
+                vec![remap(allowed, "internal:test-worker")],
                 0,
                 true
             )

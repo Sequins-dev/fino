@@ -2444,10 +2444,21 @@ fn load_unattributed_user<'s>(
 ) -> Option<v8::Local<'s, v8::Module>> {
     use crate::state::resolve_directive;
     const MAX_REMAP_DEPTH: usize = 64;
+    // SimGuest keeps `bootstrapping = true` until `internal:sim/guest` hands
+    // off to the caller's entry here, so no user-authored Source can run
+    // during bootstrap or before hermetic globals are installed.
+    {
+        let state_rc = get_state(scope);
+        let mut st = state_rc.borrow_mut();
+        if st.entry_policy.authority == crate::state::EntryAuthority::SimGuest {
+            st.bootstrapping = false;
+        }
+    }
     let view = crate::state::unattributed_rules(&get_state(scope).borrow().import_rules);
     let mut name = spec.to_string();
+    let mut visited = std::collections::HashSet::new();
     for depth in 0.. {
-        match resolve_directive(&view, None, &name) {
+        match resolve_directive(&view, None, &name).cloned() {
             Some(ImportDirective::Block) => {
                 return throw_none(
                     scope,
@@ -2455,7 +2466,13 @@ fn load_unattributed_user<'s>(
                 );
             }
             Some(ImportDirective::Remap { target }) if depth < MAX_REMAP_DEPTH => {
-                name = target.clone();
+                if !visited.insert(name) {
+                    return throw_none(
+                        scope,
+                        &format!("Import of '{spec}' has a circular Remap rule"),
+                    );
+                }
+                name = target;
             }
             Some(ImportDirective::Remap { .. }) => {
                 return throw_none(
@@ -2463,9 +2480,33 @@ fn load_unattributed_user<'s>(
                     &format!("Import of '{spec}' exceeds the maximum remap depth"),
                 );
             }
-            Some(_) => break,
-            None if name.starts_with("fino:") || name.starts_with("internal:") => break,
-            None => {
+            Some(
+                directive @ (ImportDirective::Source { .. }
+                | ImportDirective::Facade(..)
+                | ImportDirective::Installed { .. }),
+            ) => {
+                return load_with_directive(
+                    scope,
+                    &name,
+                    None,
+                    ImportAuthority::User,
+                    Some(directive),
+                    &mut visited,
+                );
+            }
+            None | Some(ImportDirective::Inherit)
+                if name.starts_with("fino:") || name.starts_with("internal:") =>
+            {
+                return load_with_directive(
+                    scope,
+                    &name,
+                    None,
+                    ImportAuthority::User,
+                    None,
+                    &mut visited,
+                );
+            }
+            None | Some(ImportDirective::Inherit) => {
                 let path = resolve_fs_path(scope, &name, None)?;
                 let Some(path) = checked_fs_path(&view, None, path) else {
                     return throw_none(
@@ -2477,7 +2518,7 @@ fn load_unattributed_user<'s>(
             }
         }
     }
-    load_specifier(scope, spec, "", None, ImportAuthority::User)
+    unreachable!()
 }
 
 /// Canonicalize `path` and return it unless `rules` block it under either
@@ -2665,7 +2706,7 @@ fn get_or_load_builtin_inner<'s>(
     authority: ImportAuthority,
     visited: &mut std::collections::HashSet<String>,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    use crate::state::resolve_directive;
+    use crate::state::{resolve_directive, resolve_directive_ignoring_blocks};
 
     let state_rc = get_state(scope);
 
@@ -2675,14 +2716,15 @@ fn get_or_load_builtin_inner<'s>(
     //    `internal:`. Child realms inherit those rules automatically.
     //    Bypass Block rules only by the importing module's recorded authority:
     //    embedded builtins must reach other builtins regardless of Realm
-    //    restrictions, but a module's name never confers that authority.
+    //    restrictions, but a module's name never confers that authority, and a
+    //    downstream Block never shadows an earlier Remap/Facade/Source
+    //    replacement into falling through to the real host builtin.
     let directive = {
         let st = state_rc.borrow();
-        let d = resolve_directive(&st.import_rules, from, spec).cloned();
-        if matches!(d, Some(ImportDirective::Block)) && authority.bypasses_block(spec) {
-            None
+        if authority.bypasses_block(spec) {
+            resolve_directive_ignoring_blocks(&st.import_rules, from, spec).cloned()
         } else {
-            d
+            resolve_directive(&st.import_rules, from, spec).cloned()
         }
     };
     load_with_directive(scope, spec, from, authority, directive, visited)
@@ -2749,6 +2791,19 @@ fn load_with_directive<'s>(
         }
 
         Some(ImportDirective::Source { code, source_map }) => {
+            let sim_bootstrapping = {
+                let st = state_rc.borrow();
+                st.bootstrapping
+                    && st.entry_policy.authority == crate::state::EntryAuthority::SimGuest
+            };
+            if sim_bootstrapping {
+                return throw_none(
+                    scope,
+                    &format!(
+                        "Module '{spec}' cannot execute source code during simulation bootstrap"
+                    ),
+                );
+            }
             // Source text is authored by whoever wrote the rule, so its imports
             // obey this Realm's rules whatever specifier it is given.
             let source_map_url = register_source_map_from_json(scope, spec, &source_map);
@@ -2772,6 +2827,19 @@ fn load_with_directive<'s>(
         }
 
         Some(ImportDirective::Facade(synthetic_spec)) => {
+            let sim_bootstrapping = synthetic_spec.source.is_some() && {
+                let st = state_rc.borrow();
+                st.bootstrapping
+                    && st.entry_policy.authority == crate::state::EntryAuthority::SimGuest
+            };
+            if sim_bootstrapping {
+                return throw_none(
+                    scope,
+                    &format!(
+                        "Facade '{spec}' cannot execute custom source during simulation bootstrap"
+                    ),
+                );
+            }
             // The generated module names itself by this specifier, so it must
             // not pose as a private builtin to `from`-scoped rules.
             if synthetic_spec.specifier.starts_with("internal:") {
