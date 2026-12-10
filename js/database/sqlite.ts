@@ -213,6 +213,14 @@ export interface DatabaseOptions {
    * ```
    */
   busyTimeoutMs?: number;
+  /**
+   * Clock (in milliseconds) used to measure busy-wait gaps and the real-time
+   * ceiling. Defaults to `Date.now`. Lets tests drive stall and ceiling edges
+   * without tying them to the wall clock.
+   *
+   * @internal
+   */
+  busyClock?: () => number;
 }
 
 type TransactionMode = 'deferred' | 'immediate' | 'exclusive';
@@ -250,22 +258,26 @@ function isBusy(error: unknown): boolean {
 const SQLITE_TXN_READ = 1;
 /**
  * Poll `attempt` at a fixed interval while it fails busy, until it has
- * waited `timeoutMs`. Waiting is measured between polls, each gap counting
- * at most `BUSY_GAP_CREDIT_MS`, so a stall of this Realm does not use up the
- * timeout; the final poll may land up to one interval past it. Regardless of
- * that count it stops once `BUSY_WALL_LIMIT_FACTOR * timeoutMs` of real time
- * has passed. When `progress` reports a new value after a failure, the
- * attempt got further before failing again, and both limits restart there.
+ * waited `timeoutMs`. Waiting is measured between busy failures, starting
+ * from the first one observed (so time spent queued on the connection or
+ * waiting to start the first attempt does not consume the timeout). Each gap
+ * counts at most `BUSY_GAP_CREDIT_MS`, so a stall of this Realm does not
+ * use up the timeout; the final poll may land up to one interval past it.
+ * Regardless of that count it stops once `BUSY_WALL_LIMIT_FACTOR * timeoutMs`
+ * of real time has passed since the first busy failure. When `progress`
+ * reports a new value after a failure, the attempt got further before
+ * failing again, and both limits restart there.
  */
 function retryWhileBusy<T>(
   attempt: () => Promise<T>,
   timeoutMs: number,
   allowed: () => boolean = () => true,
   progress: () => unknown = () => undefined,
+  now: () => number = Date.now,
 ): Promise<T> {
   let waited = 0;
-  let last = Date.now();
-  let ceiling = last + BUSY_WALL_LIMIT_FACTOR * timeoutMs;
+  let last: number | undefined;
+  let ceiling = Infinity;
   let mark = progress();
   return retry(attempt, {
     name: 'fino:database/sqlite',
@@ -275,16 +287,18 @@ function retryWhileBusy<T>(
     jitter: 'none',
     retryOn: (error) => {
       if (!isBusy(error) || !allowed()) return false;
-      const now = Date.now();
-      waited += Math.min(Math.max(0, now - last), BUSY_GAP_CREDIT_MS);
-      last = now;
+      const current = now();
       const reached = progress();
-      if (reached !== mark) {
+      if (last === undefined || reached !== mark) {
         mark = reached;
         waited = 0;
-        ceiling = now + BUSY_WALL_LIMIT_FACTOR * timeoutMs;
+        last = current;
+        ceiling = current + BUSY_WALL_LIMIT_FACTOR * timeoutMs;
+        return timeoutMs > 0;
       }
-      return waited < timeoutMs && now < ceiling;
+      waited += Math.min(Math.max(0, current - last), BUSY_GAP_CREDIT_MS);
+      last = current;
+      return waited < timeoutMs && current < ceiling;
     },
   });
 }
@@ -1121,13 +1135,16 @@ export class Database {
    * @internal
    */
   readonly #busyTimeoutMs: number;
+  readonly #busyClock: () => number;
   private constructor(
     ptr: ArrayBuffer,
     vfs: FinoVFS | null,
     safeIntegers: boolean,
     busyTimeoutMs = 0,
+    busyClock: () => number = Date.now,
   ) {
     this.#busyTimeoutMs = busyTimeoutMs;
+    this.#busyClock = busyClock;
     this.#ptr = ptr;
     this.#vfs = vfs;
     this.#safeIntegers = safeIntegers;
@@ -1209,6 +1226,7 @@ export class Database {
       vfs,
       opts.safeIntegers ?? true,
       normalizeBusyTimeout(opts.busyTimeoutMs),
+      opts.busyClock ?? Date.now,
     );
   }
   /**
@@ -1263,6 +1281,7 @@ export class Database {
         busyTimeoutMs,
         () => this.#mayWaitWhileBusy(),
         () => cursor.offset,
+        this.#busyClock,
       );
     });
   }
@@ -1399,7 +1418,13 @@ export class Database {
    */
   _whileBusy<T>(attempt: () => Promise<T>): Promise<T> {
     if (this.#busyTimeoutMs <= 0) return attempt();
-    return retryWhileBusy(attempt, this.#busyTimeoutMs, () => this.#mayWaitWhileBusy());
+    return retryWhileBusy(
+      attempt,
+      this.#busyTimeoutMs,
+      () => this.#mayWaitWhileBusy(),
+      undefined,
+      this.#busyClock,
+    );
   }
   #autocommit(): boolean {
     if (!this.#ptr) return false;
