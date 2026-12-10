@@ -343,8 +343,15 @@ describe('fino:database/postgres client', () => {
       async (url) => {
         await using db = await PostgresDatabase.open(url);
         t.equal(db.parameters.get('server_version'), '18.0');
-        const row = await db.prepare('SELECT $1::int AS value').get(42);
-        t.equal(row!.value, 7);
+        let stmtRef: ReturnType<PostgresDatabase['prepare']>;
+        {
+          using stmt = db.prepare('SELECT $1::int AS value');
+          stmtRef = stmt;
+          const row = await stmt.get(42);
+          t.equal(row!.value, 7);
+          t.equal(stmt.finalized, false);
+        }
+        t.equal(stmtRef.finalized, true, 'using disposal marks PostgresStatement finalized');
       },
       { value: '7' },
     );

@@ -48,11 +48,13 @@ import {
   sql,
   sqlite,
   type DatabaseConnection,
+  type DatabaseStatement,
   type SqlInput,
 } from 'fino:database';
 import { Fragment } from 'internal:database/fragment';
 import { hasMultipleStatements } from 'internal:database/lexer';
 import { DiskFileSystem } from 'fino:file';
+import { basename } from 'fino:file/path';
 import { cwd } from 'fino:process';
 import type { FileSystem } from 'internal:file/provider';
 import { digest } from 'internal:openssl';
@@ -398,24 +400,37 @@ async function checksumFor(
   return encodeHex(digest('sha-256', enc.encode(sqlText)));
 }
 
+async function withStatement<T>(
+  db: DatabaseConnection,
+  query: SqlInput,
+  fn: (stmt: DatabaseStatement) => Promise<T>,
+): Promise<T> {
+  const stmt = db.prepare(query);
+  try {
+    return await fn(stmt);
+  } finally {
+    stmt.finalize();
+  }
+}
+
 async function ensureHistory(db: DatabaseConnection, tableName: string): Promise<void> {
   await db.exec(`CREATE TABLE IF NOT EXISTS ${tableName} (
     id TEXT NOT NULL,
     name TEXT NOT NULL,
     checksum TEXT NOT NULL,
     direction TEXT NOT NULL,
-    applied_at INTEGER NOT NULL,
+    applied_at BIGINT NOT NULL,
     duration_ms INTEGER NOT NULL
   )`);
 }
 
 async function readHistory(db: DatabaseConnection, tableName: string): Promise<MigrationRecord[]> {
   try {
-    const rows = await db
-      .prepare(
-        `SELECT id, name, checksum, direction, applied_at, duration_ms FROM ${tableName} ORDER BY applied_at ASC`,
-      )
-      .all();
+    const rows = await withStatement(
+      db,
+      `SELECT id, name, checksum, direction, applied_at, duration_ms FROM ${tableName} ORDER BY applied_at ASC`,
+      (stmt) => stmt.all(),
+    );
     return rows.map((row: Record<string, unknown>) => ({
       id: String(row.id),
       name: String(row.name),
@@ -542,8 +557,11 @@ async function runStatement(db: DatabaseConnection, statement: SqlInput): Promis
     throw new MigrationError(
       'A migration fragment with bound values must contain exactly one statement; split it into an array of fragments',
     );
-  if (isEngineConnection(db)) await db.prepare(text).run(...statement.values);
-  else await db.prepare(statement).run();
+  if (isEngineConnection(db)) {
+    await withStatement(db, text, (stmt) => stmt.run(...statement.values));
+  } else {
+    await withStatement(db, statement, (stmt) => stmt.run());
+  }
 }
 
 async function record(
@@ -556,18 +574,19 @@ async function record(
 ): Promise<MigrationRecord> {
   const appliedAt = Date.now();
   const durationMs = Math.max(0, appliedAt - started);
-  await db
-    .prepare(
-      `INSERT INTO ${tableName}(id, name, checksum, direction, applied_at, duration_ms) VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      migration.id,
-      migration.name ?? migrationName(migration.id),
-      checksum,
-      direction,
-      appliedAt,
-      durationMs,
-    );
+  await withStatement(
+    db,
+    `INSERT INTO ${tableName}(id, name, checksum, direction, applied_at, duration_ms) VALUES (?, ?, ?, ?, ?, ?)`,
+    (stmt) =>
+      stmt.run(
+        migration.id,
+        migration.name ?? migrationName(migration.id),
+        checksum,
+        direction,
+        appliedAt,
+        durationMs,
+      ),
+  );
   return {
     id: migration.id,
     name: migration.name ?? migrationName(migration.id),
@@ -684,10 +703,6 @@ function migrationFromSql(id: string, text: string, source: string): Migration {
     up: () => up(),
     ...(functions.down ? { down: () => functions.down() } : {}),
   });
-}
-
-function basename(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1);
 }
 
 /** File URL for a migration path; relative paths are anchored at the working directory. */

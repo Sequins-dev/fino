@@ -70,7 +70,7 @@ import {
   type RowField,
 } from 'internal:database/postgres/protocol';
 import { ScramSha256Client, md5Password } from 'internal:database/postgres/scram';
-import type { DbRow, DbValue, QueryResult } from 'fino:database';
+import { quoteIdentifier, type DbRow, type DbValue, type QueryResult } from 'fino:database';
 import type { BufferedBytesReader, BufferedBytesWriter } from 'internal:stream';
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -332,10 +332,6 @@ function decodeValue(field: RowField, value: Uint8Array | null): DbValue {
       return text;
   }
 }
-function quoteIdentifier(value: string): string {
-  if (value.length === 0 || value.includes('\0')) throw new Error('postgres: invalid identifier');
-  return `"${value.replaceAll('"', '""')}"`;
-}
 function quoteLiteral(value: string): string {
   if (value.includes('\0')) throw new Error('postgres: invalid string literal');
   return `'${value.replaceAll("'", "''")}'`;
@@ -471,6 +467,20 @@ export class PostgresStatement {
    */
   finalize(): void {
     this.#finalized = true;
+  }
+  /**
+   * Alias for `finalize()`, enabling `using stmt = db.prepare(...)` for
+   * automatic cleanup at scope exit.
+   */
+  [Symbol.dispose](): void {
+    this.finalize();
+  }
+  /**
+   * Dispose asynchronously: equivalent to `finalize()`, for `await using`.
+   * Repeated disposal is harmless.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
   }
   /** Whether `finalize()` has been called on this statement. */
   get finalized(): boolean {

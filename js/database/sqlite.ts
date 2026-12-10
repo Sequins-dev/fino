@@ -251,8 +251,26 @@ function normalizeBusyTimeout(value: number | undefined): number {
   const timeout = value ?? 0;
   return Number.isFinite(timeout) ? Math.max(0, Math.floor(timeout)) : 0;
 }
-function isBusy(error: unknown): boolean {
-  return error instanceof SqliteBusyError;
+/**
+ * Return `true` when `error` represents a SQLite `SQLITE_BUSY` failure —
+ * either a `SqliteBusyError` instance or an error carrying `SQLITE_BUSY`
+ * (or one of its extended result codes) in `error.code`.
+ *
+ * ```ts no_run
+ * import { Database, isSqliteBusyError } from 'fino:database/sqlite';
+ *
+ * await using db = await Database.open('/data/app.db');
+ * try {
+ *   await db.exec('BEGIN IMMEDIATE');
+ * } catch (error) {
+ *   if (isSqliteBusyError(error)) console.log('database is locked');
+ * }
+ * ```
+ */
+export function isSqliteBusyError(error: unknown): boolean {
+  if (error instanceof SqliteBusyError) return true;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'number' && Number.isInteger(code) && (code & 0xff) === SQLITE_BUSY;
 }
 /** `sqlite3_txn_state`: a transaction that has read but not written. */
 const SQLITE_TXN_READ = 1;
@@ -286,7 +304,7 @@ function retryWhileBusy<T>(
     factor: 1,
     jitter: 'none',
     retryOn: (error) => {
-      if (!isBusy(error) || !allowed()) return false;
+      if (!isSqliteBusyError(error) || !allowed()) return false;
       const current = now();
       const reached = progress();
       if (last === undefined || reached !== mark) {

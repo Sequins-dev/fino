@@ -497,6 +497,18 @@ async function postgresDialectConnection(
       };
       return stmt;
     },
+    run: async (query, ...params) => {
+      using stmt = db.prepare(query);
+      return await stmt.run(...params);
+    },
+    get: async (query, ...params) => {
+      using stmt = db.prepare(query);
+      return await stmt.get(...params);
+    },
+    all: async (query, ...params) => {
+      using stmt = db.prepare(query);
+      return await stmt.all(...params);
+    },
     transaction: (fn) => inner.transaction(fn),
     exclusive: (fn) => inner.exclusive(fn),
     get inTransaction() {
@@ -769,6 +781,9 @@ describe('database-backed stores', () => {
         return inner.exec(text);
       },
       prepare: (query) => inner.prepare(query),
+      run: (query, ...params) => inner.run(query, ...params),
+      get: (query, ...params) => inner.get(query, ...params),
+      all: (query, ...params) => inner.all(query, ...params),
       transaction: (fn) => inner.transaction(fn),
       exclusive: (fn) => inner.exclusive(fn),
       get inTransaction() {
