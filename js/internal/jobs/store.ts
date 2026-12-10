@@ -1,11 +1,12 @@
 /**
  * internal/jobs/store — database persistence for fino:jobs.
  *
- * Owns the `jobs`, `schedules`, and `workflow_runs` tables. Claims are
- * atomic (`UPDATE ... RETURNING` over an ordered subquery), leases recover
- * work from dead workers, and a partial unique index enforces at most one
- * *active* job per `(queue, dedupe_key)` — terminal jobs never block a
- * re-push.
+ * Owns the `jobs` and `schedules` tables, and shares the connection with a
+ * `databaseStore(db)` instance (`fino_store_entries`) for durable workflow
+ * checkpoints. Claims are atomic (`UPDATE ... RETURNING` over an ordered
+ * subquery), leases recover work from dead workers, and a partial unique index
+ * enforces at most one *active* job per `(queue, dedupe_key)` — terminal jobs
+ * never block a re-push.
  *
  * ## One connection by design
  *
@@ -26,226 +27,16 @@
 import { Database, type DatabaseConnection, type DbValue } from 'fino:database';
 import { v7 as uuidv7 } from 'fino:uuid';
 import { backoffDelayMs as sharedBackoffDelayMs } from 'fino:retry';
-import type { WorkflowState } from 'fino:workflow';
-import type { Store } from 'fino:store';
-import { SerialExecutor } from 'internal:serial-executor';
+import { databaseStore, type DatabaseStore } from 'fino:store';
+import type {
+  JobRecord,
+  JobRetryPolicy,
+  JobStatus,
+  QueueStats,
+  ScheduleRecord,
+} from '../../jobs.ts';
 
-/**
- * The lifecycle state of a job, stored verbatim in the `status` column.
- *
- * A job is *active* while its status is one of `pending`, `claimed`,
- * `running`, or `waiting` — these are the states the dedupe unique index and
- * the `ACTIVE_STATUSES` filter treat as occupying a `(queue, dedupeKey)`
- * slot. The remaining states are terminal (`done`, `dead`, `cancelled`) and
- * never block a re-push.
- *
- * The normal forward path is `pending` → `claimed` → `running` → `done`. A
- * worker that fails with a retryable error and attempts remaining requeues
- * back to `pending` with its `error` column set to the last failure; a
- * non-retryable failure, or one that exhausts its attempts, lands in `dead`.
- * Durable jobs that yield to a timer or signal move to `waiting` and are
- * woken back to `pending`. `cancelled` marks a job stopped by an operator.
- */
-export type JobStatus =
-  | 'pending'
-  | 'claimed'
-  | 'running'
-  | 'waiting'
-  | 'done'
-  | 'dead'
-  | 'cancelled';
-/**
- * The exponential-backoff schedule applied between attempts of a failing job.
- *
- * Serialized to JSON in the `backoff` column and consumed by
- * `backoffDelayMs`. `baseMs` is the delay after the first failure, each
- * further attempt multiplies by `factor`, and the result is clamped to
- * `maxMs`. When `jitter` is set the delay is drawn uniformly from `[0, cap)`
- * ("full jitter") so a burst of simultaneous failures does not retry in
- * lockstep.
- * `maxAttempts` records the ceiling the policy was created with, though the
- * store enforces the per-job `maxAttempts` column at claim time.
- *
- * ```ts no_run
- * import type { JobRetryPolicy } from 'internal:jobs/store';
- *
- * const policy: JobRetryPolicy = {
- *   maxAttempts: 5,
- *   baseMs: 1_000,
- *   factor: 2,
- *   maxMs: 60_000,
- *   jitter: true
- * };
- * ```
- */
-export interface JobRetryPolicy {
-  /** Hard ceiling on delivery attempts this policy was built for. */
-  maxAttempts: number;
-  /** Delay in milliseconds applied after the first failed attempt. */
-  baseMs: number;
-  /** Multiplier applied to the delay for each subsequent attempt. */
-  factor: number;
-  /** Upper bound in milliseconds the computed delay is clamped to. */
-  maxMs: number;
-  /** Whether to draw the delay uniformly from `[0, cap)` instead of using the cap. */
-  jitter: boolean;
-}
-/**
- * A fully materialized job row, with JSON columns parsed and epoch-millisecond
- * integers narrowed back to `number`.
- *
- * This is the shape every read method (`getJob`, `listJobs`, `claimReady`,
- * the `mark*` recovery methods) returns. Columns that are `NULL` in SQLite
- * surface as `null`; `input`, `result`, `waitingOn`, and `error` are the
- * decoded JSON payloads of their text columns.
- *
- * ```ts no_run
- * import { JobsStore } from 'internal:jobs/store';
- *
- * const store = await JobsStore.open('/tmp/jobs.db');
- * const job = await store.getJob(someId);
- * if (job !== null && job.status === 'done') {
- *   console.log(job.task, 'finished with', job.result);
- * }
- * await store.close();
- * ```
- */
-export interface JobRecord {
-  /** UUIDv7 primary key assigned at insert time. */
-  id: string;
-  /** Queue name the job belongs to; defaults to `'default'`. */
-  queue: string;
-  /** Task identifier a worker dispatches on. */
-  task: string;
-  /** Decoded JSON payload passed to the task. */
-  input: unknown;
-  /** Current lifecycle state. */
-  status: JobStatus;
-  /** Higher values are claimed first. */
-  priority: number;
-  /** Epoch-millisecond time the job first becomes eligible to run. */
-  runAt: number;
-  /** Number of delivery attempts consumed so far. */
-  attempts: number;
-  /** Maximum attempts before the job is dead-lettered. */
-  maxAttempts: number;
-  /** Retry policy in effect, or `null` to use built-in defaults. */
-  backoff: JobRetryPolicy | null;
-  /** Per-attempt execution timeout in milliseconds, or `null` for none. */
-  timeoutMs: number | null;
-  /** Key enforcing at most one active job per `(queue, dedupeKey)`. */
-  dedupeKey: string | null;
-  /** Worker id currently holding the lease, or `null` when unclaimed. */
-  claimedBy: string | null;
-  /** Epoch-millisecond lease expiry; a passed value is swept and recovered. */
-  claimedUntil: number | null;
-  /** Workflow run this durable job checkpoints against, if any. */
-  workflowRunId: string | null;
-  /** Decoded description of what a `waiting` job is parked on. */
-  waitingOn: unknown;
-  /** Schedule that emitted this job, or `null` for ad-hoc pushes. */
-  scheduleId: string | null;
-  /** Decoded JSON result of a successfully completed job. */
-  result: unknown;
-  /** Last failure captured on the job, or `null` when it never failed. */
-  error: {
-    message: string;
-    stack?: string;
-  } | null;
-  /** Epoch-millisecond insertion time. */
-  createdAt: number;
-  /** Epoch-millisecond time of the most recent mutation. */
-  updatedAt: number;
-  /** Epoch-millisecond time the job reached a terminal state, else `null`. */
-  finishedAt: number | null;
-}
-/**
- * A snapshot of job counts by status, used to drive live jobs dashboards.
- *
- * Returned by `queueStats`. Each field is a running total for the queried
- * queue (or all queues). Note that `claimed` jobs are folded into `running`,
- * so there is no separate `claimed` field. `oldestPendingAt` is the
- * epoch-millisecond `runAt` of the oldest still-pending job, giving a cheap
- * backlog-age signal, and is `null` when nothing is pending.
- *
- * ```ts no_run
- * import { JobsStore } from 'internal:jobs/store';
- *
- * const store = await JobsStore.open('/tmp/jobs.db');
- * const stats = await store.queueStats('emails');
- * const backlogMs = stats.oldestPendingAt === null
- *   ? 0
- *   : Date.now() - stats.oldestPendingAt;
- * console.log(`${stats.pending} pending, oldest ${backlogMs}ms`);
- * await store.close();
- * ```
- */
-export interface QueueStats {
-  /** Jobs awaiting a claim. */
-  pending: number;
-  /** Jobs claimed or actively executing. */
-  running: number;
-  /** Durable jobs parked on a timer or signal. */
-  waiting: number;
-  /** Jobs that completed successfully. */
-  done: number;
-  /** Jobs dead-lettered after exhausting attempts. */
-  dead: number;
-  /** Jobs cancelled by an operator. */
-  cancelled: number;
-  /** Epoch-millisecond `runAt` of the oldest pending job, or `null`. */
-  oldestPendingAt: number | null;
-}
-/**
- * A fully materialized schedule row that emits jobs on a recurring spec.
- *
- * Returned by `getSchedule`, `listSchedules`, and `dueSchedules`. The `spec`
- * is an opaque schedule expression (interpreted by the cron layer, not this
- * store). `overlap` decides whether a firing is skipped when the previous run
- * is still active; `catchup` decides whether a schedule that fell behind
- * fires once to catch up or skips the missed windows. `nextRunAt` is the
- * single source of truth the scheduler polls against.
- *
- * ```ts no_run
- * import { JobsStore } from 'internal:jobs/store';
- *
- * const store = await JobsStore.open('/tmp/jobs.db');
- * for (const s of await store.dueSchedules()) {
- *   console.log(s.id, 'due; last fired job', s.lastJobId);
- * }
- * await store.close();
- * ```
- */
-export interface ScheduleRecord {
-  /** Caller-chosen schedule name and primary key. */
-  id: string;
-  /** Task the emitted jobs dispatch on. */
-  task: string;
-  /** Decoded JSON payload handed to each emitted job. */
-  input: unknown;
-  /** Queue emitted jobs are pushed to. */
-  queue: string;
-  /** Opaque recurrence expression evaluated by the cron layer. */
-  spec: string;
-  /** Whether the schedule currently emits jobs. */
-  enabled: boolean;
-  /** `'skip'` a firing while a prior run is active, or `'allow'` overlap. */
-  overlap: 'skip' | 'allow';
-  /** `'one'` catch-up firing for missed windows, or `'skip'` them. */
-  catchup: 'skip' | 'one';
-  /** Retry policy applied to emitted jobs, or `null` for defaults. */
-  retry: JobRetryPolicy | null;
-  /** Epoch-millisecond time the schedule next fires. */
-  nextRunAt: number;
-  /** Epoch-millisecond time of the last firing, or `null` if never fired. */
-  lastRunAt: number | null;
-  /** Id of the job produced by the last firing, or `null`. */
-  lastJobId: string | null;
-  /** Epoch-millisecond creation time. */
-  createdAt: number;
-  /** Epoch-millisecond time of the most recent mutation. */
-  updatedAt: number;
-}
+export type { JobRecord, JobRetryPolicy, JobStatus, QueueStats, ScheduleRecord };
 /**
  * The caller-supplied fields for inserting a new job via `insertJob`.
  *
@@ -382,11 +173,12 @@ export function isTerminalJobStatus(status: JobStatus): boolean {
  * checkpoints behind a single database connection.
  *
  * Open one with `JobsStore.open(path)`, which creates and migrates the schema
- * on first use. All methods return promises and are internally serialized onto
- * a per-store queue (`#op`), because the underlying sqlite bindings cannot
- * interleave statement execution across await points on one connection.
- * Callers therefore never need their own locking, but should treat a single
- * store as the throughput unit for one jobs service.
+ * on first use. All methods return promises and serialize through the
+ * connection's `exclusive()` section (`#op`), sharing the same exclusion gate
+ * with `workflowStore()` (`databaseStore(db)`), so statement execution never
+ * interleaves across await points on the shared connection. Callers therefore
+ * never need their own locking, but should treat a single store as the
+ * throughput unit for one jobs service.
  *
  * The core primitives are `insertJob` (push, with dedupe), `claimReady`
  * (atomic lease acquisition ordered by priority then age), the `mark*`
@@ -421,25 +213,19 @@ export function isTerminalJobStatus(status: JobStatus): boolean {
  */
 export class JobsStore {
   #db: DatabaseConnection;
-  /**
-   * Private property `#serial` — the internal operation queue. The sqlite
-   * bindings cannot interleave statement execution across await points on one
-   * connection (it segfaults), so every store operation runs strictly after
-   * the previous one. Operations never nest, so the gate cannot self-deadlock.
-   *
-   * @internal
-   */
-  #serial = new SerialExecutor();
-  private constructor(db: DatabaseConnection) {
+  #workflowStore: DatabaseStore;
+  private constructor(db: DatabaseConnection, workflowStore: DatabaseStore) {
     this.#db = db;
+    this.#workflowStore = workflowStore;
   }
   /**
-   * Private method `#op` — serialize an operation onto the store queue.
+   * Private method `#op` — run an operation with exclusive use of the shared
+   * database connection, matching `databaseStore(db)`.
    *
    * @internal
    */
   #op<T>(fn: () => Promise<T>): Promise<T> {
-    return this.#serial.run(fn);
+    return this.#db.exclusive(fn);
   }
   /**
    * Open (and create/migrate) a jobs store at `path`.
@@ -514,103 +300,22 @@ export class JobsStore {
         updated_at  BIGINT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
-      CREATE TABLE IF NOT EXISTS workflow_runs (
-        run_id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL,
-        status TEXT NOT NULL,
-        state TEXT NOT NULL,
-        updated_at BIGINT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id);
-      CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
       CREATE TABLE IF NOT EXISTS job_trace_context (
         job_id  TEXT PRIMARY KEY,
         carrier TEXT NOT NULL
       );`);
-    return new JobsStore(db);
+    const workflowStore = await databaseStore(db);
+    return new JobsStore(db, workflowStore);
   }
   /**
-   * A generic `Store` view over this store's `workflow_runs` table, sharing
-   * the single database connection (schema-compatible with the workflow
-   * database store). Durable jobs checkpoint through this.
+   * A `DatabaseStore` sharing this store's single database connection (backed
+   * by `databaseStore(db)` in `fino_store_entries`). Durable jobs checkpoint
+   * through this view, inheriting atomic commits and connection serialization.
    *
    * @internal
    */
-  workflowStore(): Store {
-    const db = this.#db;
-    const create = (prefix: string): Store => ({
-      set: (key: string, value: unknown): Promise<void> =>
-        this.#op(async () => {
-          const state = value as WorkflowState;
-          const next = {
-            ...state,
-            updatedAt: Date.now(),
-          };
-          const stmt =
-            db.prepare(`INSERT INTO workflow_runs(run_id, workflow_id, status, state, updated_at)
-           VALUES(:run_id, :workflow_id, :status, :state, :updated_at)
-           ON CONFLICT(run_id) DO UPDATE SET
-             workflow_id = excluded.workflow_id,
-             status = excluded.status,
-             state = excluded.state,
-             updated_at = excluded.updated_at`);
-          try {
-            await stmt.run({
-              run_id: `${prefix}${key}`,
-              workflow_id: next.workflowId,
-              status: next.status,
-              state: JSON.stringify(next),
-              updated_at: next.updatedAt,
-            });
-          } finally {
-            stmt.finalize();
-          }
-        }),
-      get: <T = unknown>(key: string): Promise<T | null> =>
-        this.#op(async () => {
-          const stmt = db.prepare('SELECT state FROM workflow_runs WHERE run_id = ?');
-          try {
-            const row = await stmt.get(`${prefix}${key}`);
-            return row ? (JSON.parse(row.state as string) as T) : null;
-          } finally {
-            stmt.finalize();
-          }
-        }),
-      list: <T = unknown>(
-        options: { prefix?: string } = {},
-      ): Promise<Array<{ key: string; value: T }>> =>
-        this.#op(async () => {
-          const selected = `${prefix}${options.prefix ?? ''}`;
-          const stmt = db.prepare(
-            `SELECT run_id, state FROM workflow_runs
-             WHERE substr(run_id, 1, length(?)) = ? ORDER BY run_id ASC`,
-          );
-          try {
-            const rows = await stmt.all(selected, selected);
-            return rows.map((row) => ({
-              key: (row.run_id as string).slice(prefix.length),
-              value: JSON.parse(row.state as string) as T,
-            }));
-          } finally {
-            stmt.finalize();
-          }
-        }),
-      delete: (key: string): Promise<boolean> =>
-        this.#op(async () => {
-          const stmt = db.prepare('DELETE FROM workflow_runs WHERE run_id = ?');
-          try {
-            const result = await stmt.run(`${prefix}${key}`);
-            return Number(result.changes) > 0;
-          } finally {
-            stmt.finalize();
-          }
-        }),
-      namespace: (name: string): Store => {
-        if (name.length === 0) throw new TypeError('Store namespace must not be empty');
-        return create(`${prefix}${encodeURIComponent(name)}/`);
-      },
-    });
-    return create('');
+  workflowStore(): DatabaseStore {
+    return this.#workflowStore;
   }
   /**
    * Insert a job. When `dedupeKey` collides with an active job in the same

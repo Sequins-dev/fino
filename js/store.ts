@@ -48,7 +48,7 @@ import {
   type DatabaseStatement,
 } from 'fino:database';
 import { isSqliteBusyError } from 'fino:database/sqlite';
-import { retry } from 'fino:retry';
+import { backoffDelayMs, retry, sleep, type BackoffOptions } from 'fino:retry';
 import type { FileSystem } from 'internal:file/provider';
 import { v4 as uuidv4 } from 'fino:uuid';
 
@@ -245,6 +245,126 @@ export interface DatabaseStore extends AtomicExpiringStore {
 
 /** SQLite store handle that owns its database connection. */
 export type SqliteStore = DatabaseStore;
+
+const STORE_SKIP = Symbol('fino.store.skip');
+const STORE_REMOVE = Symbol('fino.store.remove');
+
+/**
+ * Sentinel returned by `StoreUpdateContext.skip()` or
+ * `StoreUpdateContext.remove()` to abort or delete instead of writing a new
+ * value during `updateStoreValue()`.
+ */
+export type StoreUpdateControl = typeof STORE_SKIP | typeof STORE_REMOVE;
+
+/**
+ * Per-attempt control surface passed as the second argument to the
+ * `updateStoreValue()` callback.
+ *
+ * Return `ctx.skip()` to leave the store unchanged without committing, or
+ * `ctx.remove()` to delete `key` atomically against the version just read.
+ * Call `ctx.ttl(ms)` to set a per-attempt provider TTL, and `ctx.write()` /
+ * `ctx.delete()` to bundle companion mutations into the same atomic commit.
+ *
+ * ```ts no_run
+ * import { memoryStore, updateStoreValue } from 'fino:store';
+ *
+ * const store = memoryStore();
+ * await updateStoreValue<number>(store, 'quota', (current, ctx) => {
+ *   if ((current ?? 0) >= 10) return ctx.skip();
+ *   ctx.ttl(60_000);
+ *   return (current ?? 0) + 1;
+ * });
+ * ```
+ */
+export interface StoreUpdateContext {
+  /** Opaque version token of the read entry, or `null` when absent or non-atomic. */
+  readonly version: string | null;
+  /** One-based attempt number (`1` for the first try). */
+  readonly attempt: number;
+  /** Set or override the provider-managed lifetime (in ms) for this attempt's write. */
+  ttl(ms: number): void;
+  /** Include an additional write in the same atomic commit. */
+  write(entry: StoreWrite): void;
+  /** Include an additional key deletion in the same atomic commit. */
+  delete(key: string): void;
+  /** Delete the target key atomically instead of writing a value. */
+  remove(): StoreUpdateControl;
+  /** Finish without committing any mutation to the store. */
+  skip(): StoreUpdateControl;
+}
+
+/**
+ * Options for `updateStoreValue()`.
+ *
+ * - `ttlMs` — default provider-managed lifetime in milliseconds for the
+ *   written key; requires `store.expiration`. Can be overridden per attempt
+ *   via `ctx.ttl()`.
+ * - `maxAttempts` — maximum optimistic-commit attempts before throwing
+ *   `StoreConflictError`. Defaults to `Infinity`.
+ * - `backoff` — optional `fino:retry` backoff schedule waited between
+ *   conflicting attempts. When omitted, conflicts retry immediately.
+ * - `signal` — optional `AbortSignal` checked before each attempt and during
+ *   backoff waits.
+ * - `allowNonAtomic` — when `true` and `store` does not expose `atomic`, fall
+ *   back to a single plain read and write (or delete). Multi-key
+ *   `ctx.write()`/`ctx.delete()` remain disallowed on non-atomic stores.
+ *   Defaults to `false`.
+ */
+export interface UpdateStoreValueOptions {
+  /** Default provider-managed lifetime in milliseconds for the written key. */
+  ttlMs?: number | undefined;
+  /** Maximum commit attempts before throwing `StoreConflictError`. Default `Infinity`. */
+  maxAttempts?: number | undefined;
+  /** Optional exponential backoff between conflicting attempts. */
+  backoff?: BackoffOptions | undefined;
+  /** Abort between attempts or during backoff waits. */
+  signal?: AbortSignal | null | undefined;
+  /** Fall back to plain read/write when `store.atomic` is absent. Default `false`. */
+  allowNonAtomic?: boolean | undefined;
+}
+
+/** Options for `setIfAbsent()`. */
+export interface SetIfAbsentOptions {
+  /**
+   * Provider-managed lifetime in milliseconds.
+   *
+   * Valid only when the store exposes `expiration`.
+   */
+  ttlMs?: number | undefined;
+}
+
+/**
+ * Error thrown by `updateStoreValue()` when optimistic commits keep
+ * conflicting past `maxAttempts`.
+ *
+ * `key` names the contested record and `attempts` is the number of attempts
+ * made before giving up.
+ *
+ * ```ts no_run
+ * import { StoreConflictError, memoryStore, updateStoreValue } from 'fino:store';
+ *
+ * try {
+ *   await updateStoreValue<number>(memoryStore(), 'counter', (n) => (n ?? 0) + 1, {
+ *     maxAttempts: 3,
+ *   });
+ * } catch (error) {
+ *   if (error instanceof StoreConflictError) console.error(error.key, error.attempts);
+ * }
+ * ```
+ */
+export class StoreConflictError extends Error {
+  /** Key whose optimistic commit kept conflicting. */
+  readonly key: string;
+  /** Number of attempts made before giving up. */
+  readonly attempts: number;
+  /** Create a conflict error for `key` after `attempts` tries. */
+  constructor(key: string, attempts: number) {
+    super(`Store update conflict for "${key}" after ${attempts} attempts`);
+    this.name = 'StoreConflictError';
+    this.key = key;
+    this.attempts = attempts;
+  }
+}
 
 type MemoryRecord = {
   value: unknown;
@@ -928,5 +1048,197 @@ export async function sqliteStore(options: SqliteStoreOptions): Promise<SqliteSt
   } catch (error) {
     await db.close();
     throw error;
+  }
+}
+
+/**
+ * Atomically store `value` under `key` only when `key` is currently absent
+ * (or expired).
+ *
+ * Requires `store.atomic`; throws `TypeError` when the store does not expose
+ * `atomic`, or when `options.ttlMs` is given without `store.expiration`.
+ * Returns `true` when the value was inserted and `false` when another value
+ * already occupied `key`.
+ *
+ * ```ts no_run
+ * import { memoryStore, setIfAbsent } from 'fino:store';
+ *
+ * const store = memoryStore();
+ * const claimed = await setIfAbsent(store, 'webhook:evt_1', true, { ttlMs: 300_000 });
+ * console.log(claimed); // true on first delivery, false on replay
+ * ```
+ */
+export async function setIfAbsent<T = unknown>(
+  store: Store,
+  key: string,
+  value: T,
+  options: SetIfAbsentOptions = {},
+): Promise<boolean> {
+  if (!store.atomic) {
+    throw new TypeError('setIfAbsent requires a store with the atomic capability');
+  }
+  if (options.ttlMs !== undefined && !store.expiration) {
+    throw new TypeError('setIfAbsent ttlMs requires a store with the expiration capability');
+  }
+  const write: StoreWrite<T> =
+    options.ttlMs === undefined ? { key, value } : { key, value, ttlMs: options.ttlMs };
+  const result = await store.atomic.commit({
+    checks: [{ key, ifVersion: null }],
+    writes: [write],
+  });
+  return result !== null;
+}
+
+/**
+ * Perform an optimistic read-modify-write on `key`, retrying automatically
+ * when concurrent writers change the key's version.
+ *
+ * On each attempt, `updater` receives the current value (or `null` when
+ * absent) and a `StoreUpdateContext`. Returning a value commits it checked
+ * against the version just read and resolves to that written value. Returning
+ * `ctx.skip()` finishes immediately without committing and resolves to
+ * `undefined`. Returning `ctx.remove()` deletes `key` checked against the
+ * version just read and resolves to `undefined`. Any exception thrown by
+ * `updater` propagates immediately without retrying.
+ *
+ * Requires `store.atomic` unless `options.allowNonAtomic` is `true`, in which
+ * case a non-atomic store runs a single plain read and write (or delete).
+ * Throws `StoreConflictError` if commits keep conflicting past
+ * `options.maxAttempts` (default `Infinity`), and `RangeError` if
+ * `maxAttempts` is not a positive integer or `Infinity`.
+ *
+ * ```ts no_run
+ * import { memoryStore, updateStoreValue } from 'fino:store';
+ *
+ * const store = memoryStore();
+ * const total = await updateStoreValue<number>(store, 'hits', (n) => (n ?? 0) + 1);
+ * console.log(total); // 1
+ * ```
+ */
+export async function updateStoreValue<T>(
+  store: Store,
+  key: string,
+  updater: (current: T | null, ctx: StoreUpdateContext) => T | Promise<T>,
+  options?: UpdateStoreValueOptions,
+): Promise<T>;
+export async function updateStoreValue<T>(
+  store: Store,
+  key: string,
+  updater: (
+    current: T | null,
+    ctx: StoreUpdateContext,
+  ) => T | StoreUpdateControl | Promise<T | StoreUpdateControl>,
+  options?: UpdateStoreValueOptions,
+): Promise<T | undefined>;
+export async function updateStoreValue<T>(
+  store: Store,
+  key: string,
+  updater: (
+    current: T | null,
+    ctx: StoreUpdateContext,
+  ) => T | StoreUpdateControl | Promise<T | StoreUpdateControl>,
+  options: UpdateStoreValueOptions = {},
+): Promise<T | undefined> {
+  const maxAttempts = options.maxAttempts ?? Infinity;
+  if (maxAttempts !== Infinity && (!Number.isInteger(maxAttempts) || maxAttempts < 1)) {
+    throw new RangeError('maxAttempts must be a positive integer or Infinity');
+  }
+  if (options.backoff !== undefined) {
+    backoffDelayMs(1, { ...options.backoff, jitter: 'none' });
+  }
+  const signal = options.signal ?? undefined;
+  if (!store.atomic) {
+    if (options.allowNonAtomic !== true) {
+      throw new TypeError('updateStoreValue requires a store with the atomic capability');
+    }
+    signal?.throwIfAborted();
+    const current = await store.get<T>(key);
+    let ttlMs = options.ttlMs;
+    let hasExtra = false;
+    const ctx: StoreUpdateContext = {
+      version: null,
+      attempt: 1,
+      ttl(ms: number) {
+        ttlMs = ms;
+      },
+      write() {
+        hasExtra = true;
+      },
+      delete() {
+        hasExtra = true;
+      },
+      remove: () => STORE_REMOVE,
+      skip: () => STORE_SKIP,
+    };
+    const outcome = await updater(current, ctx);
+    if (outcome === STORE_SKIP) return undefined;
+    if (hasExtra) {
+      throw new TypeError(
+        'Multi-key writes and deletes require a store with the atomic capability',
+      );
+    }
+    if (outcome === STORE_REMOVE) {
+      await store.delete(key);
+      return undefined;
+    }
+    if (ttlMs !== undefined) {
+      if (!store.expiration) {
+        throw new TypeError('Store TTL requires a store with the expiration capability');
+      }
+      await store.expiration.set(key, outcome, ttlMs);
+    } else {
+      await store.set(key, outcome);
+    }
+    return outcome;
+  }
+
+  for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted();
+    const entry = await store.atomic.getEntry<T>(key);
+    let ttlMs = options.ttlMs;
+    const extraWrites: StoreWrite[] = [];
+    const extraDeletes: string[] = [];
+    const ctx: StoreUpdateContext = {
+      version: entry?.version ?? null,
+      attempt,
+      ttl(ms: number) {
+        ttlMs = ms;
+      },
+      write(item: StoreWrite) {
+        extraWrites.push(item);
+      },
+      delete(extraKey: string) {
+        extraDeletes.push(extraKey);
+      },
+      remove: () => STORE_REMOVE,
+      skip: () => STORE_SKIP,
+    };
+    const outcome = await updater(entry?.value ?? null, ctx);
+    if (outcome === STORE_SKIP) return undefined;
+    const mutation: StoreCommit = {
+      checks: [{ key, ifVersion: entry?.version ?? null }],
+    };
+    if (outcome === STORE_REMOVE) {
+      if (extraWrites.length > 0) mutation.writes = extraWrites;
+      mutation.deletes = [key, ...extraDeletes];
+    } else {
+      if (ttlMs !== undefined && !store.expiration) {
+        throw new TypeError('Store TTL requires a store with the expiration capability');
+      }
+      const primaryWrite: StoreWrite<T> =
+        ttlMs === undefined ? { key, value: outcome } : { key, value: outcome, ttlMs };
+      mutation.writes = [...extraWrites, primaryWrite];
+      if (extraDeletes.length > 0) mutation.deletes = extraDeletes;
+    }
+    const committed = await store.atomic.commit(mutation);
+    if (committed !== null) {
+      return outcome === STORE_REMOVE ? undefined : outcome;
+    }
+    if (attempt >= maxAttempts) {
+      throw new StoreConflictError(key, attempt);
+    }
+    if (options.backoff !== undefined) {
+      await sleep(backoffDelayMs(attempt, options.backoff), { signal });
+    }
   }
 }

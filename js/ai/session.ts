@@ -54,7 +54,7 @@
  * }
  * ```
  */
-import type { AtomicStore } from 'fino:store';
+import { updateStoreValue, type AtomicStore } from 'fino:store';
 import { SuspendSignal, runContext } from 'fino:ai/runtime';
 import { createSignal } from 'fino:signals';
 import type { AgentEvent, AgentState, StepResult, ToolApprovalRequest } from 'fino:ai/runtime';
@@ -608,17 +608,12 @@ export async function deleteConversationThread(
   store: AtomicStore,
   threadId: string,
 ): Promise<boolean> {
-  const values = sessionValues(store);
-  const key = threadKey(threadId);
-  for (;;) {
-    const current = await values.atomic.getEntry(key);
-    if (!current) return false;
-    const removed = await values.atomic.commit({
-      checks: [{ key, ifVersion: current.version }],
-      deletes: [key],
-    });
-    if (removed) return true;
-  }
+  let deleted = false;
+  await updateStoreValue(sessionValues(store), threadKey(threadId), (current, ctx) => {
+    deleted = current !== null;
+    return deleted ? ctx.remove() : ctx.skip();
+  });
+  return deleted;
 }
 
 /** Reconstruct an immutable conversation history from one graph revision. */
@@ -694,9 +689,12 @@ export async function commitAgentSession(
   const thread = structuredClone(args.thread);
   validateCommit({ run, thread, history: args.history });
   const key = threadKey(thread.threadId);
-  for (;;) {
-    const current = await values.atomic.getEntry<ThreadState>(key);
-    const actualHistoryRevision = current?.value.historyRevisionId ?? null;
+  const extraWrites = [
+    ...historyWrites(args.history, args.baseRevisionId),
+    { key: runKey(run.runId), value: run },
+  ];
+  await updateStoreValue<ThreadState>(values, key, (current, ctx) => {
+    const actualHistoryRevision = current?.historyRevisionId ?? null;
     if (actualHistoryRevision !== args.expectedThreadRevisionId) {
       throw new SessionConflictError(
         thread.threadId,
@@ -705,19 +703,12 @@ export async function commitAgentSession(
       );
     }
     const nextThread =
-      thread.metadata === undefined && current?.value.metadata !== undefined
-        ? { ...thread, metadata: structuredClone(current.value).metadata }
+      thread.metadata === undefined && current?.metadata !== undefined
+        ? { ...thread, metadata: structuredClone(current).metadata }
         : thread;
-    const result = await values.atomic.commit({
-      checks: [{ key, ifVersion: current?.version ?? null }],
-      writes: [
-        ...historyWrites(args.history, args.baseRevisionId),
-        { key: runKey(run.runId), value: run },
-        { key, value: threadValue(nextThread) },
-      ],
-    });
-    if (result) return;
-  }
+    for (const write of extraWrites) ctx.write(write);
+    return threadValue(nextThread);
+  });
 }
 const MAX_DRIVE_STEPS = 100;
 /**

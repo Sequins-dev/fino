@@ -24,7 +24,7 @@
  * const head = await loadViewState(store, 'todos-1');
  * ```
  */
-import type { AtomicStore } from 'fino:store';
+import { updateStoreValue, type AtomicStore } from 'fino:store';
 
 /** Durable state for one mounted view instance. */
 export interface ViewSnapshot {
@@ -123,24 +123,17 @@ export async function saveViewState(
   const values = stateStore(store);
   const next = validate(snapshot);
   const key = viewHeadKey(next.viewId);
-  for (;;) {
-    const current = await values.atomic.getEntry<ViewSnapshot>(key);
-    if (options.expectVersion !== undefined && current?.value.version !== options.expectVersion) {
+  await updateStoreValue<ViewSnapshot>(values, key, (current, ctx) => {
+    if (options.expectVersion !== undefined && current?.version !== options.expectVersion) {
       throw new ViewVersionConflictError(
         next.viewId,
         options.expectVersion,
-        current?.value.version ?? null,
+        current?.version ?? null,
       );
     }
-    const committed = await values.atomic.commit({
-      checks: [{ key, ifVersion: current?.version ?? null }],
-      writes: [
-        { key, value: next },
-        { key: viewHistoryKey(next), value: next },
-      ],
-    });
-    if (committed) return;
-  }
+    ctx.write({ key: viewHistoryKey(next), value: next });
+    return next;
+  });
 }
 
 /** Return retained snapshots newest first, optionally limited. */
@@ -176,16 +169,17 @@ async function deleteVersion(
 export async function deleteViewState(store: AtomicStore, viewId: string): Promise<void> {
   const values = stateStore(store);
   const key = viewHeadKey(viewId);
-  for (;;) {
-    const current = await values.atomic.getEntry(key);
-    if (!current) {
-      const history = await values.list({ prefix: viewHistoryPrefix(viewId) });
-      if (history.length > 0)
+  await updateStoreValue(values, key, async (current, ctx) => {
+    const history = await values.list({ prefix: viewHistoryPrefix(viewId) });
+    if (current === null) {
+      if (history.length > 0) {
         await values.atomic.commit({ deletes: history.map((entry) => entry.key) });
-      return;
+      }
+      return ctx.skip();
     }
-    if (await deleteVersion(values, viewId, current.version)) return;
-  }
+    for (const entry of history) ctx.delete(entry.key);
+    return ctx.remove();
+  });
 }
 
 /** Delete expired view heads and return the number removed. */

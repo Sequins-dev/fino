@@ -82,7 +82,6 @@
   "js/internal/file/bindings.ts": 2,
   "js/internal/jobs/control.ts": 2,
   "js/internal/jobs/runner.ts": 2,
-  "js/internal/jobs/service.ts": 1,
   "js/internal/jobs/store.ts": 2,
   "js/internal/kernel/ir/builder.ts": 1,
   "js/internal/kernel/ir/lower/msl.ts": 1,

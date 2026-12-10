@@ -1221,7 +1221,7 @@ describe('Block rules never shadow parent or recipe replacements for builtins', 
             {
               pattern: 'fino:retry',
               directive: source(
-                'globalThis.__PARENT_RETRY_HIT__ = "PARENT_FAKE_RETRY"; export async function retry(fn) { return await fn(); } export function parseRetryAfter() { return null; }',
+                'globalThis.__PARENT_RETRY_HIT__ = "PARENT_FAKE_RETRY"; export async function retry(fn) { return await fn(); } export function parseRetryAfter() { return null; } export function backoffDelayMs() { return 0; } export async function sleep() {}',
               ),
             },
           ]),

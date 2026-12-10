@@ -8,6 +8,7 @@ import { describe, it } from 'fino:test/test';
 import { JobsStore, backoffDelayMs } from 'internal:jobs/store';
 import { sqliteAvailable } from 'fino:database/sqlite';
 import { env, exit } from 'fino:process';
+import { sqliteStore, updateStoreValue } from 'fino:store';
 import {
   deleteWorkflowRun,
   listWorkflowRuns,
@@ -352,5 +353,57 @@ describe('JobsStore', () => {
     await using second = await JobsStore.open(path);
     const jobs = await second.listJobs({});
     t.equal(jobs.length, 1, 'existing rows survive a reopen');
+  });
+  it('workflowStore uses databaseStore with atomic/expiration, serializes with JobsStore via db.exclusive, and shares schema with sqliteStore', async (t) => {
+    const path = tempPath();
+    const store = await JobsStore.open(path);
+    try {
+      const wf = store.workflowStore();
+      t.ok(wf.atomic !== undefined, 'workflowStore exposes atomic capability');
+      t.ok(wf.expiration !== undefined, 'workflowStore exposes expiration capability');
+
+      // Calling close() on workflowStore must not close the JobsStore connection.
+      await wf.close();
+
+      // Interleave concurrent JobsStore mutations/transactions with databaseStore atomic commits.
+      const now = Date.now();
+      await Promise.all([
+        ...Array.from({ length: 8 }, (_, i) =>
+          store.insertJob({ queue: 'default', task: `job-${i}`, input: i, runAt: now - 1 }),
+        ),
+        ...Array.from({ length: 8 }, (_, i) =>
+          updateStoreValue<number>(wf.namespace('counters'), 'shared', (n) => (n ?? 0) + 1).then(
+            () =>
+              saveWorkflowRun(wf, {
+                runId: `wf-concurrent-${i}`,
+                workflowId: 'demo',
+                status: 'done',
+                cursor: 0,
+                steps: [],
+                state: { i },
+                signals: [],
+                createdAt: now,
+                updatedAt: now + i,
+              }),
+          ),
+        ),
+        store.sweepLeases(now),
+        store.listJobs({}),
+      ]);
+
+      t.equal(await wf.namespace('counters').get<number>('shared'), 8);
+      t.equal((await listWorkflowRuns(wf)).length, 8);
+      t.equal((await store.listJobs({})).length, 8);
+    } finally {
+      await store.close();
+    }
+
+    // Reopening the same SQLite file via sqliteStore reads the same workflow runs.
+    await using direct = await sqliteStore({ path });
+    t.equal(
+      (await listWorkflowRuns(direct)).length,
+      8,
+      'workflowStore writes are schema-compatible with sqliteStore',
+    );
   });
 });

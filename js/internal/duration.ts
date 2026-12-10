@@ -20,6 +20,8 @@
  * In the other direction, `parseDurationMs` reads the compact `<n><unit>`
  * duration strings (`250ms`, `5m`, `1d`) accepted by jobs, workflows, and CLI
  * flags, so every user-facing duration option shares one grammar.
+ * `resolveDeadlineMs` builds on `parseDurationMs` to turn a relative number,
+ * duration string, or absolute `Date` into an epoch-millisecond deadline.
  *
  * ```ts no_run
  * import { formatDurationNs, formatDurationMs } from 'internal:duration';
@@ -137,4 +139,54 @@ export function parseDurationMs(text: string): number | undefined {
   const match = DURATION_RE.exec(text.trim());
   if (match === null) return undefined;
   return Number(match[1]) * DURATION_UNIT_MS[match[2]!]!;
+}
+
+/**
+ * Resolve a relative duration or absolute `Date` into an epoch-millisecond
+ * deadline.
+ *
+ * - A `Date` resolves to `input.getTime()` (throwing `RangeError` for an
+ *   invalid `Date`).
+ * - A finite `number` is treated as a relative offset in milliseconds from
+ *   `now` (`now + input`).
+ * - A `string` is parsed with `parseDurationMs()` and added to `now`.
+ *
+ * `now` defaults to `Date.now()` (which follows virtual time inside a
+ * simulated Realm) and must be finite. Throws `RangeError` for non-finite
+ * numbers, invalid `Date` instances, or malformed duration strings, and
+ * `TypeError` for any other input type.
+ *
+ * ```ts no_run
+ * import { resolveDeadlineMs } from 'internal:duration';
+ *
+ * resolveDeadlineMs(500, 1_000);                // 1500
+ * resolveDeadlineMs('5s', 1_000);               // 6000
+ * resolveDeadlineMs(new Date(9_000), 1_000);    // 9000
+ * ```
+ */
+export function resolveDeadlineMs(input: number | string | Date, now: number = Date.now()): number {
+  if (!Number.isFinite(now)) {
+    throw new RangeError(`Deadline reference clock must be finite, got ${String(now)}`);
+  }
+  if (input instanceof Date) {
+    const ms = input.getTime();
+    if (Number.isNaN(ms)) throw new RangeError('Invalid deadline Date');
+    return ms;
+  }
+  if (typeof input === 'number') {
+    if (!Number.isFinite(input)) {
+      throw new RangeError(`Deadline duration must be a finite number, got ${String(input)}`);
+    }
+    return now + input;
+  }
+  if (typeof input === 'string') {
+    const ms = parseDurationMs(input);
+    if (ms === undefined) {
+      throw new RangeError(
+        `Invalid duration "${input}": expected a finite number, Date, or <n><ms|s|m|h|d>`,
+      );
+    }
+    return now + ms;
+  }
+  throw new TypeError('Deadline must be a finite number, Date, or <n><ms|s|m|h|d>');
 }

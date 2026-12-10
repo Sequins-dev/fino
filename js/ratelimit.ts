@@ -78,8 +78,14 @@
  * ```
  */
 import { topic } from 'fino:context/topic';
-import { sleep } from 'fino:retry';
-import { memoryStore, type AtomicExpiringStore } from 'fino:store';
+import { retry } from 'fino:retry';
+import {
+  StoreConflictError,
+  memoryStore,
+  updateStoreValue,
+  type AtomicExpiringStore,
+} from 'fino:store';
+import { KeyedSerialExecutor } from 'internal:serial-executor';
 
 /** Admission algorithm used by a `RateLimiter`. */
 export type RateLimitAlgorithm = 'fixed-window' | 'sliding-window' | 'token-bucket';
@@ -270,8 +276,8 @@ export class RateLimiter {
   #algorithm: RateLimitAlgorithm;
   #clock: () => number;
   #maxContentionRetries: number;
-  /** Tail of the admission chain per key, so one limiter never races itself. */
-  #queues = new Map<string, Promise<unknown>>();
+  /** Per-key FIFO gate so one limiter never races itself on the same key. */
+  #queues = new KeyedSerialExecutor<string>();
 
   /**
    * Create a limiter. Throws `RangeError` for a non-positive or non-integer
@@ -331,56 +337,55 @@ export class RateLimiter {
     if (!Number.isInteger(cost) || cost <= 0 || cost > this.#limit) {
       throw new RangeError(`cost must be an integer between 1 and ${this.#limit}`);
     }
-    const previous = this.#queues.get(key) ?? Promise.resolve();
-    const run = previous.then(
-      () => this.#take(key, cost),
-      () => this.#take(key, cost),
-    );
-    const tail = run.catch(() => {});
-    this.#queues.set(key, tail);
-    void tail.then(() => {
-      if (this.#queues.get(key) === tail) this.#queues.delete(key);
-    });
-    return run;
+    return this.#queues.run(key, () => this.#take(key, cost));
   }
 
   async #take(key: string, cost: number): Promise<RateLimitDecision> {
-    for (let attempt = 0; attempt < this.#maxContentionRetries; attempt++) {
-      if (attempt > 0) {
-        const ceiling = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt);
-        await sleep(Math.random() * ceiling);
-      }
-      const now = this.#clock();
-      const entry = await this.#store.atomic.getEntry<unknown>(key);
-      const state = isState(entry?.value) ? entry.value : null;
-      const result = this.#evaluate(state, now, cost);
-      const decision: RateLimitDecision = {
-        allowed: result.allowed,
+    let decision!: RateLimitDecision;
+    try {
+      await updateStoreValue<LimiterState>(
+        this.#store,
         key,
-        limit: this.#limit,
-        remaining: result.remaining,
-        retryAfterMs: result.retryAfterMs,
-        resetAt: result.resetAt,
-        now,
-      };
-      if (!result.allowed) {
-        if (rateLimitTopic.hasSubscribers) {
-          rateLimitTopic.publish({
-            ...decision,
-            namespace: this.#namespace,
-            algorithm: this.#algorithm,
-            cost,
-          });
-        }
-        return decision;
-      }
-      const saved = await this.#store.atomic.commit({
-        checks: [{ key, ifVersion: entry === null ? null : entry.version }],
-        writes: [{ key, value: result.next, ttlMs: Math.max(1, Math.ceil(result.ttlMs)) }],
-      });
-      if (saved !== null) return decision;
+        (raw, ctx) => {
+          const now = this.#clock();
+          const state = isState(raw) ? raw : null;
+          const result = this.#evaluate(state, now, cost);
+          decision = {
+            allowed: result.allowed,
+            key,
+            limit: this.#limit,
+            remaining: result.remaining,
+            retryAfterMs: result.retryAfterMs,
+            resetAt: result.resetAt,
+            now,
+          };
+          if (!result.allowed) return ctx.skip();
+          ctx.ttl(Math.max(1, Math.ceil(result.ttlMs)));
+          return result.next;
+        },
+        {
+          maxAttempts: this.#maxContentionRetries,
+          backoff: {
+            baseDelayMs: BACKOFF_BASE_MS * 2,
+            factor: 2,
+            maxDelayMs: BACKOFF_CAP_MS,
+            jitter: 'full',
+          },
+        },
+      );
+    } catch (error) {
+      if (error instanceof StoreConflictError) throw new RateLimitContentionError(key);
+      throw error;
     }
-    throw new RateLimitContentionError(key);
+    if (!decision.allowed && rateLimitTopic.hasSubscribers) {
+      rateLimitTopic.publish({
+        ...decision,
+        namespace: this.#namespace,
+        algorithm: this.#algorithm,
+        cost,
+      });
+    }
+    return decision;
   }
 
   /**
@@ -404,20 +409,35 @@ export class RateLimiter {
    */
   async wait(key: string, options: RateLimitWaitOptions = {}): Promise<RateLimitDecision> {
     const signal = options.signal ?? undefined;
-    for (;;) {
-      signal?.throwIfAborted();
-      let decision: RateLimitDecision;
-      try {
-        decision = await this.take(key, options);
-      } catch (error) {
-        if (!(error instanceof RateLimitContentionError)) throw error;
-        await sleep(Math.random() * BACKOFF_CAP_MS, { signal });
-        continue;
-      }
-      if (decision.allowed) return decision;
-      const delay = Math.max(1, decision.retryAfterMs);
-      await sleep(delay + Math.random() * Math.min(delay * 0.1, BACKOFF_CAP_MS), { signal });
-    }
+    return retry(
+      async () => {
+        let decision: RateLimitDecision;
+        try {
+          decision = await this.take(key, options);
+        } catch (error) {
+          if (error instanceof RateLimitContentionError) signal?.throwIfAborted();
+          throw error;
+        }
+        if (decision.allowed) return decision;
+        signal?.throwIfAborted();
+        const delay = Math.max(1, decision.retryAfterMs);
+        const jitter = Math.random() * Math.min(delay * 0.1, BACKOFF_CAP_MS);
+        throw Object.assign(new RateLimitError(decision, decision.now), {
+          retryAfterMs: delay + jitter,
+        });
+      },
+      {
+        name: 'fino:ratelimit',
+        maxAttempts: Infinity,
+        baseDelayMs: BACKOFF_CAP_MS,
+        factor: 1,
+        maxDelayMs: BACKOFF_CAP_MS,
+        jitter: 'full',
+        signal,
+        retryOn: (error) =>
+          error instanceof RateLimitError || error instanceof RateLimitContentionError,
+      },
+    );
   }
 
   /** Forget `key`'s state so it starts again at full capacity. */

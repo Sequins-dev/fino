@@ -89,7 +89,7 @@ import type { ImportMap, ImportRule } from 'fino:realm';
 import type { AgentEvent, ToolApprovalRequest } from 'fino:ai/runtime';
 import type { Model, ModelMessage, Usage } from 'fino:ai/model';
 import type { Tool } from 'fino:ai/tool';
-import type { AtomicStore } from 'fino:store';
+import { setIfAbsent, updateStoreValue, type AtomicStore } from 'fino:store';
 import type { ReadonlySignal } from 'fino:signals';
 import {
   Session,
@@ -407,23 +407,18 @@ export class SubagentPool {
   }
 
   async #updateRecord(id: string, change: (record: SubagentRecord) => void): Promise<void> {
-    const values = this.#records();
-    const key = this.#key(id);
-    for (;;) {
-      const current = await values.atomic.getEntry<SubagentRecord>(key);
-      if (!current) throw new Error(`Subagent ${id} record missing`);
-      const next = structuredClone(current.value);
-      change(next);
-      const saved = await values.atomic.commit({
-        checks: [{ key, ifVersion: current.version }],
-        writes: [{ key, value: next }],
-      });
-      if (saved) {
-        const child = this.#children.get(id);
-        if (child) child.record = next;
-        return;
-      }
-    }
+    const next = await updateStoreValue<SubagentRecord>(
+      this.#records(),
+      this.#key(id),
+      (current) => {
+        if (!current) throw new Error(`Subagent ${id} record missing`);
+        const copy = structuredClone(current);
+        change(copy);
+        return copy;
+      },
+    );
+    const child = this.#children.get(id);
+    if (child) child.record = next;
   }
 
   #completeTool(id: string): Tool {
@@ -573,11 +568,7 @@ export class SubagentPool {
       spec: { ...structuredClone(spec), name },
       threadId: `${this.#opts.id}:${id}`,
     };
-    const key = this.#key(id);
-    const saved = await this.#records().atomic.commit({
-      checks: [{ key, ifVersion: null }],
-      writes: [{ key, value: record }],
-    });
+    const saved = await setIfAbsent(this.#records(), this.#key(id), record);
     if (!saved) throw new Error(`Subagent ${id} already exists in pool ${this.#opts.id}`);
     const child: Child = { record, run: null, live: false };
     this.#children.set(id, child);

@@ -25,7 +25,12 @@
  * });
  * ```
  */
-import type { AtomicExpiringStore, VersionedStoreEntry } from 'fino:store';
+import {
+  StoreConflictError,
+  setIfAbsent,
+  updateStoreValue,
+  type AtomicExpiringStore,
+} from 'fino:store';
 import {
   CookieJar,
   sealCookie,
@@ -279,9 +284,8 @@ export function sessions<T = Record<string, unknown>>(options: SessionOptions<T>
       if (options.rolling === true) session.expiresAt = finishNow + options.ttlMs;
       if (regenerated) await store.delete(originalId);
       const shouldSave = session.isNew || dirty || options.rolling === true;
-      let saved: VersionedStoreEntry<SessionRecord<T>> | null = snapshot;
+      let saved = snapshot !== null;
       if (shouldSave) {
-        const expected = session.isNew ? null : snapshot!.version;
         const record: SessionRecord<T> = {
           id: session.id,
           data: session.data,
@@ -291,29 +295,37 @@ export function sessions<T = Record<string, unknown>>(options: SessionOptions<T>
         };
         assertRecord(record);
         const ttlMs = record.expiresAt - finishNow;
-        const committed =
-          ttlMs <= 0
-            ? null
-            : await store.atomic.commit({
-                checks: [{ key: record.id, ifVersion: expected }],
-                writes: [{ key: record.id, value: structuredClone(record), ttlMs }],
-              });
-        saved = (committed?.writes[0] as VersionedStoreEntry<SessionRecord<T>> | undefined) ?? null;
-        if (saved === null && !dirty && !session.isNew && options.rolling === true) {
-          const latest = await store.atomic.getEntry<SessionRecord<T>>(session.id);
-          if (latest !== null) {
-            const value = structuredClone(latest.value);
-            value.expiresAt = finishNow + options.ttlMs;
-            assertRecord(value);
-            const refreshed = await store.atomic.commit({
-              checks: [{ key: session.id, ifVersion: latest.version }],
-              writes: [{ key: session.id, value, ttlMs: options.ttlMs }],
-            });
-            saved =
-              (refreshed?.writes[0] as VersionedStoreEntry<SessionRecord<T>> | undefined) ?? null;
+        if (ttlMs <= 0) {
+          saved = false;
+        } else if (session.isNew) {
+          saved = await setIfAbsent(store, record.id, structuredClone(record), { ttlMs });
+        } else {
+          const committed = await store.atomic.commit({
+            checks: [{ key: record.id, ifVersion: snapshot!.version }],
+            writes: [{ key: record.id, value: structuredClone(record), ttlMs }],
+          });
+          saved = committed !== null;
+        }
+        if (!saved && !dirty && !session.isNew && options.rolling === true) {
+          try {
+            const refreshed = await updateStoreValue<SessionRecord<T>>(
+              store,
+              session.id,
+              (latest, ctx) => {
+                if (latest === null) return ctx.skip();
+                const value = structuredClone(latest);
+                value.expiresAt = finishNow + options.ttlMs;
+                assertRecord(value);
+                return value;
+              },
+              { ttlMs: options.ttlMs, maxAttempts: 1 },
+            );
+            saved = refreshed !== undefined;
+          } catch (error) {
+            if (!(error instanceof StoreConflictError)) throw error;
           }
         }
-        if (saved === null) {
+        if (!saved) {
           if (!dirty && !session.isNew) {
             jar.delete(cookie, deleteCookieOptions(options as SessionOptions<unknown>));
             return;
