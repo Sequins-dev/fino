@@ -54,8 +54,8 @@
  * output clean. Failing tests print a final `# Failure details` section with
  * their captured stdout, stderr, and thrown errors. The CLI exposes this as
  * `fino test --show-output=failures|always|never`: `failures` is the default,
- * `always` streams output live for debugging, and `never` suppresses captured
- * output even when tests fail.
+ * `always` writes it with each group as the group is reported, and `never`
+ * suppresses captured output even when tests fail.
  *
  * The release contract is intentionally smaller than Node's `node:test` API:
  * TAP output, name filters, skip reasons, per-test metadata, duration
@@ -83,7 +83,10 @@ import console, { _pushConsoleCapture, type ConsoleCaptureRecord } from '../glob
 import { Assert, AssertionError, type AssertCallbacks } from './assert.ts';
 import { formatDurationMs } from 'internal:duration';
 import { scheduleSync as _scheduleSync } from 'internal:async-context';
+import { snapshotAll as _snapshotAll } from '../context/index.ts';
+import { tapName as _tapName } from '../internal/test-ordering.ts';
 import { timeout as _loopTimeout } from 'internal:runtime/loop';
+import { writeLine as _writeLine } from 'internal:runtime/libc';
 import { env as _traceEnv } from '../process.ts';
 import { readinessTraceSnapshot as _traceSnapshot } from 'internal:scheduler-native';
 const _traceTimeouts = _traceEnv['FINO_TRACE_READINESS'] === '1';
@@ -130,10 +133,28 @@ interface LeafRunResult {
 }
 interface RunContext {
   onProgress?: (name: string, timeout: number) => void;
+  /** Collects each test's outcome, in run order, for a structured reporter. */
+  cases?: TestCaseResult[];
+  /** A coordinator's budget and attribution for captured console output. */
+  output?: PreparedOutputPolicy;
   showOutput: ShowOutputMode;
   durations: boolean;
   /** Default per-test deadline in ms; `0` waits indefinitely. */
   timeout: number;
+}
+/**
+ * Outcome of one test (`it()` or `test()`) within a prepared top-level entry.
+ *
+ * @internal
+ */
+export interface TestCaseResult {
+  /** `describe` path and test name, outermost first. */
+  readonly path: string[];
+  readonly status: RunStatus;
+  /** Present for a skipped test; `''` when no reason was given. */
+  readonly skipReason?: string;
+  /** Values from `TestContext#meta()` and `--durations`. */
+  readonly metadata?: TestMetadata;
 }
 /**
  * Primitive value accepted by `TestContext#meta()`.
@@ -196,6 +217,25 @@ export interface PreparedTestRun {
   readonly count: number;
   /** Whether each root entry must run without another admitted test group. */
   readonly exclusive: readonly boolean[];
+  /** Each root entry's registered name. */
+  readonly names: readonly string[];
+}
+
+/**
+ * How a coordinator governs the console output a prepared entry captures.
+ *
+ * @internal
+ */
+export interface PreparedOutputPolicy {
+  /** Whether one captured console line fits the entry's output budget. */
+  admit(text: string): boolean;
+  /**
+   * Whether the current write belongs to work started by an earlier entry --
+   * a timer it left behind, say -- rather than the entry now running. Such
+   * output is not captured as the running entry's; it is written to the
+   * Realm's standard output, where the coordinator attributes it.
+   */
+  foreign(): boolean;
 }
 
 /** Structured result from one top-level entry in a prepared run. @internal */
@@ -210,6 +250,10 @@ export interface PreparedTestEntryResult {
   readonly failed: number;
   /** One when the entry was skipped, otherwise zero. */
   readonly skipped: number;
+  /** The entry's registered name. */
+  readonly name: string;
+  /** Every test the entry ran, in run order. */
+  readonly cases: TestCaseResult[];
 }
 
 /** Structured-clone-safe failure detail from one prepared top-level entry. @internal */
@@ -695,6 +739,19 @@ function _formatMetadata(metadata: TestMetadata): string {
   );
   return parts.length === 0 ? '' : ' # ' + parts.join(', ');
 }
+function _caseResult(
+  path: string[],
+  status: RunStatus,
+  metadata: TestMetadata,
+  skipReason?: string,
+): TestCaseResult {
+  return {
+    path,
+    status,
+    ...(skipReason === undefined ? {} : { skipReason }),
+    ...(Object.keys(metadata).length === 0 ? {} : { metadata: { ...metadata } }),
+  };
+}
 function _resultLine(
   status: 'ok' | 'not ok',
   num: number,
@@ -702,7 +759,7 @@ function _resultLine(
   directive: string = '',
   metadata: TestMetadata = {},
 ): string {
-  return status + ' ' + num + ' - ' + name + directive + _formatMetadata(metadata);
+  return status + ' ' + num + ' - ' + _tapName(name) + directive + _formatMetadata(metadata);
 }
 function _formatErrorLines(err: unknown): string[] {
   const lines: string[] = [];
@@ -758,6 +815,23 @@ function _printFailureDetails(diagnostics: FailureDiagnostic[], showOutput: Show
     if (i < diagnostics.length - 1) _commentLine();
   }
 }
+/**
+ * Keep one console record for the running entry, unless a coordinator's policy
+ * says it belongs to earlier work (then it is written out for attribution) or
+ * is over budget (then it is dropped).
+ */
+function _captureRecord(
+  ctx: RunContext,
+  output: ConsoleCaptureRecord[],
+  record: ConsoleCaptureRecord,
+): void {
+  if (ctx.output?.foreign() === true) {
+    _writeLine(record.fd, record.text);
+    return;
+  }
+  if (ctx.output !== undefined && !ctx.output.admit(record.text)) return;
+  output.push(record);
+}
 async function _captureConsole<T>(
   ctx: RunContext,
   output: ConsoleCaptureRecord[],
@@ -766,7 +840,7 @@ async function _captureConsole<T>(
   if (ctx.showOutput === 'always') {
     return await fn();
   }
-  const release = _pushConsoleCapture((record) => output.push(record));
+  const release = _pushConsoleCapture((record) => _captureRecord(ctx, output, record));
   try {
     return await fn();
   } finally {
@@ -822,6 +896,20 @@ async function _withTimeout<T>(timeoutMs: number, name: string, work: Promise<T>
     ]);
   } finally {
     deadline.cancel();
+  }
+}
+/**
+ * Run a lifecycle hook under the run's per-test deadline. A hook that never
+ * settles fails with {@link TestTimeoutError} instead of hanging the file, and
+ * is tracked like a timed-out body so the next hook or test waits for it once.
+ */
+async function _runHook(ctx: RunContext, name: string, fn: HookFn): Promise<void> {
+  const work: Promise<unknown> = Promise.resolve().then(fn);
+  try {
+    await _withTimeout(ctx.timeout, name, work);
+  } catch (e) {
+    if (e instanceof TestTimeoutError) _trackTimedOutBody(name, ctx.timeout, work);
+    throw e;
   }
 }
 /** A test body that lost its deadline race and may still be running. */
@@ -904,8 +992,10 @@ async function _runLeaf(
   const startMs = _nowMs();
   const skipReason = inheritedSkip ?? entry.skip;
   if (skipReason !== null) {
-    const suffix = skipReason !== '' ? ' # SKIP ' + skipReason : ' # SKIP';
-    _log(depth, _resultLine('ok', num, entry.name, suffix, _durationMeta(ctx, startMs)));
+    const suffix = skipReason !== '' ? ' # SKIP ' + _tapName(skipReason) : ' # SKIP';
+    const skipMetadata = _durationMeta(ctx, startMs);
+    _log(depth, _resultLine('ok', num, entry.name, suffix, skipMetadata));
+    ctx.cases?.push(_caseResult([...path, entry.name], 'skip', skipMetadata, skipReason));
     return {
       status: 'skip',
       diagnostic: null,
@@ -932,7 +1022,7 @@ async function _runLeaf(
       if (hooks?.beforeEach) {
         try {
           ctx.onProgress?.('beforeEach: ' + entry.name, ctx.timeout);
-          await hooks.beforeEach();
+          await _runHook(ctx, 'beforeEach: ' + fullName, hooks.beforeEach);
         } catch (e) {
           beforeError = e;
         }
@@ -946,7 +1036,13 @@ async function _runLeaf(
           if (hooks?.beforeEach) ctx.onProgress?.(entry.name, entry.timeout ?? ctx.timeout);
           const timeoutMs = entry.timeout ?? ctx.timeout;
           // scheduleSync returns the body's promise; its declaration says void.
-          const work: Promise<unknown> = Promise.resolve(_scheduleSync(() => entry.fn(t)));
+          // scheduleSync starts from an empty async context; the body runs in
+          // the caller's, so timers and promises it leaves behind stay
+          // attributable to the group that ran it.
+          const frame = _snapshotAll();
+          const work: Promise<unknown> = Promise.resolve(
+            _scheduleSync(() => frame.runWithValue(() => entry.fn(t))),
+          );
           try {
             await _withTimeout(timeoutMs, entry.name, work);
           } catch (e) {
@@ -962,7 +1058,7 @@ async function _runLeaf(
         try {
           await _settleTimedOutBody(ctx);
           ctx.onProgress?.('afterEach: ' + entry.name, ctx.timeout);
-          await hooks.afterEach();
+          await _runHook(ctx, 'afterEach: ' + fullName, hooks.afterEach);
         } catch (e) {
           failures.push(e);
         }
@@ -978,6 +1074,7 @@ async function _runLeaf(
       ..._durationMeta(ctx, startMs),
     };
     _log(depth, _resultLine('ok', num, entry.name, '', lineMetadata));
+    ctx.cases?.push(_caseResult([...path, entry.name], 'pass', lineMetadata));
     return {
       status: 'pass',
       diagnostic: null,
@@ -988,6 +1085,7 @@ async function _runLeaf(
       ..._durationMeta(ctx, startMs),
     };
     _log(depth, _resultLine('not ok', num, entry.name, '', lineMetadata));
+    ctx.cases?.push(_caseResult([...path, entry.name], 'fail', lineMetadata));
     return {
       status: 'fail',
       diagnostic: {
@@ -1038,7 +1136,9 @@ async function _runEntries(
     try {
       await _settleTimedOutBody(ctx);
       ctx.onProgress?.('before: ' + path.join(' > '), ctx.timeout);
-      await _captureConsole(ctx, output, () => hooks.before!());
+      await _captureConsole(ctx, output, () =>
+        _runHook(ctx, 'before: ' + path.join(' > '), hooks.before!),
+      );
       if (output.length > 0) {
         beforeDiagnostic = {
           title: 'before hook: ' + path.join(' > '),
@@ -1051,10 +1151,9 @@ async function _runEntries(
       for (let i = 0; i < entries.length; i++) {
         const failedEntry = entries[i];
         if (failedEntry === undefined) continue;
-        _log(
-          depth,
-          _resultLine('not ok', i + 1, failedEntry.name, '', _durationMeta(ctx, runStartMs)),
-        );
+        const failedMetadata = _durationMeta(ctx, runStartMs);
+        _log(depth, _resultLine('not ok', i + 1, failedEntry.name, '', failedMetadata));
+        ctx.cases?.push(_caseResult([...path, failedEntry.name], 'fail', failedMetadata));
         failed++;
       }
       diagnostics.push({
@@ -1082,7 +1181,7 @@ async function _runEntries(
         } else {
           // Group node — recurse.
           const groupStartMs = _nowMs();
-          _log(depth, '# Subtest: ' + entry.name);
+          _log(depth, '# Subtest: ' + _tapName(entry.name));
           const childSkip = groupSkip ?? entry.skip ?? null;
           const childPath = entry.kind === 'describe' ? [...path, entry.name] : path;
           const {
@@ -1103,7 +1202,7 @@ async function _runEntries(
           if (gf === 0 && gp === 0 && gs > 0) {
             // All children skipped — mark the group as skipped too.
             const suffix =
-              childSkip !== null && childSkip !== '' ? ' # SKIP ' + childSkip : ' # SKIP';
+              childSkip !== null && childSkip !== '' ? ' # SKIP ' + _tapName(childSkip) : ' # SKIP';
             _log(depth, _resultLine('ok', num, entry.name, suffix, groupMetadata));
             skipped++;
           } else if (gf === 0) {
@@ -1123,7 +1222,9 @@ async function _runEntries(
         try {
           await _settleTimedOutBody(ctx);
           ctx.onProgress?.('after: ' + path.join(' > '), ctx.timeout);
-          await _captureConsole(ctx, output, () => hooks.after!());
+          await _captureConsole(ctx, output, () =>
+            _runHook(ctx, 'after: ' + path.join(' > '), hooks.after!),
+          );
           if (output.length > 0) {
             afterDiagnostic = {
               title: 'after hook: ' + path.join(' > '),
@@ -1205,6 +1306,7 @@ export function _prepareRun(options: RunOptions = {}): PreparedTestRun {
   const prepared: PreparedTestRun = {
     count: entries.length,
     exclusive: entries.map(isExclusive),
+    names: entries.map((entry) => entry.name),
   };
   _preparedRuns.set(prepared, {
     entries,
@@ -1213,6 +1315,39 @@ export function _prepareRun(options: RunOptions = {}): PreparedTestRun {
   return prepared;
 }
 
+let _activeRuns = 0;
+/**
+ * One line of a prepared entry's output. `raw` marks bytes written to the
+ * Realm's standard output or error outside console capture -- direct writer
+ * output, or console output while no capture was installed -- which a
+ * coordinator shows as written rather than as TAP.
+ *
+ * @internal
+ */
+export interface TestOutputRecord extends ConsoleCaptureRecord {
+  raw?: true;
+  /** A TAP line the runner itself wrote, as opposed to a test's own output. */
+  tap?: true;
+  /**
+   * Name of the earlier entry whose leftover work -- a timer, say -- wrote this
+   * line after that entry had finished and been reported.
+   */
+  origin?: string;
+}
+/** Output of the prepared entry now running in this Realm, if any. */
+let _entryOutput: TestOutputRecord[] | null = null;
+/**
+ * Append uncaptured output to the prepared entry now running, in program order
+ * with its TAP and console records. Returns `false` when no entry is running,
+ * so the caller keeps the record itself.
+ *
+ * @internal
+ */
+export function _appendEntryOutput(record: TestOutputRecord): boolean {
+  if (_entryOutput === null) return false;
+  _entryOutput.push(record);
+  return true;
+}
 /**
  * Execute one top-level entry from a prepared registration snapshot.
  *
@@ -1225,12 +1360,12 @@ export function _prepareRun(options: RunOptions = {}): PreparedTestRun {
  *
  * @internal
  */
-let _activeRuns = 0;
 export async function _runPreparedEntry(
   prepared: PreparedTestRun,
   index: number,
   options: RunOptions = {},
   onProgress?: (name: string, timeout: number) => void,
+  outputPolicy?: PreparedOutputPolicy,
 ): Promise<PreparedTestEntryResult> {
   _activeRuns += 1;
   try {
@@ -1244,26 +1379,33 @@ export async function _runPreparedEntry(
     state.consumed[index] = true;
     if (state.consumed.every(Boolean)) _preparedRuns.delete(prepared);
     const entry = state.entries[index]!;
-    const output: ConsoleCaptureRecord[] = [];
+    const output: TestOutputRecord[] = [];
     const showOutput = options.showOutput ?? 'failures';
-    const release = _pushConsoleCapture((record) => output.push(record));
+    const runContext: RunContext = {
+      showOutput,
+      durations: options.durations === true,
+      timeout: _runTimeout(options),
+      onProgress,
+      cases: [],
+      ...(outputPolicy === undefined ? {} : { output: outputPolicy }),
+    };
+    const release = _pushConsoleCapture((record) => _captureRecord(runContext, output, record));
+    const previousEntryOutput = _entryOutput;
+    const previousEmit = _emit;
+    _entryOutput = output;
+    // TAP lines bypass console capture so a reporter can tell them from a
+    // test's console output, which shares the record stream.
+    _emit = (text) => void output.push({ fd: 1, text, tap: true });
+    const cases = runContext.cases!;
     let result: RunResult;
     try {
-      result = await _runEntries(
-        {
-          showOutput,
-          durations: options.durations === true,
-          timeout: _runTimeout(options),
-          onProgress,
-        },
-        [entry],
-        0,
-        null,
-      );
+      result = await _runEntries(runContext, [entry], 0, null);
     } finally {
+      _entryOutput = previousEntryOutput;
+      _emit = previousEmit;
       release();
     }
-    const plan = output.findIndex((record) => record.fd === 1 && record.text === '1..1');
+    const plan = output.findIndex((record) => record.tap === true && record.text === '1..1');
     if (plan >= 0) output.splice(plan, 1);
     return {
       output,
@@ -1275,6 +1417,8 @@ export async function _runPreparedEntry(
       passed: result.passed,
       failed: result.failed,
       skipped: result.skipped,
+      name: entry.name,
+      cases,
     };
   } finally {
     _activeRuns -= 1;

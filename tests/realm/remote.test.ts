@@ -26,6 +26,13 @@ const clusterTls = {
   key: `${cwd()}/tests/net/fixtures/test.key`,
 };
 const WORKER_READY_TIMEOUT_MS = 5_000;
+/**
+ * Bound on one remote operation. A remote Realm normally settles in well under
+ * a second, but its cluster round trips occasionally stall for several seconds
+ * on loaded Linux runners (seen up to ~5 s, on main too). The bound only stops
+ * a real hang; it is not a performance assertion.
+ */
+const REMOTE_OP_TIMEOUT_MS = 30_000;
 function fixture(name: string): string {
   return `file://${root}/${name}`;
 }
@@ -38,7 +45,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   return Promise.race([
     promise,
     timer.then(() => {
-      throw new Error(`${label} timed out after ${ms}ms`);
+      throw new Error(
+        `${label} timed out after ${ms}ms (the remote worker or its cluster transport never answered)`,
+      );
     }),
   ]).finally(() => timer.cancel());
 }
@@ -127,7 +136,11 @@ describe('Realm remote mode', { exclusive: true }, () => {
         entry: fixture('echo-fn.ts'),
         remote: true,
       });
-      const result = await withTimeout(realm.call('remote-ok'), 3e3, 'remote call');
+      const result = await withTimeout(
+        realm.call('remote-ok'),
+        REMOTE_OP_TIMEOUT_MS,
+        'remote call',
+      );
       t.equal(result, 'remote-ok', 'remote call result propagated');
     });
   });
@@ -138,7 +151,7 @@ describe('Realm remote mode', { exclusive: true }, () => {
         remote: true,
       });
       await t.rejects(
-        () => withTimeout(realm.call('boom'), 3e3, 'remote call error'),
+        () => withTimeout(realm.call('boom'), REMOTE_OP_TIMEOUT_MS, 'remote call error'),
         /deliberate error/,
       );
     });
@@ -150,7 +163,7 @@ describe('Realm remote mode', { exclusive: true }, () => {
         remote: true,
       });
       await t.rejects(
-        () => withTimeout(realm.run(), 3e3, 'remote bootstrap error'),
+        () => withTimeout(realm.run(), REMOTE_OP_TIMEOUT_MS, 'remote bootstrap error'),
         /deliberate top-level error/,
       );
     });
@@ -164,9 +177,9 @@ describe('Realm remote mode', { exclusive: true }, () => {
       }).start();
       try {
         const ok = new Realm({ entry: fixture('hello.ts'), remote: true });
-        await withTimeout(ok.run(), 3e3, 'remote run');
+        await withTimeout(ok.run(), REMOTE_OP_TIMEOUT_MS, 'remote run');
         const bad = new Realm({ entry: fixture('throw-at-toplevel.ts'), remote: true });
-        await withTimeout(bad.run(), 3e3, 'remote failing run').catch(() => {});
+        await withTimeout(bad.run(), REMOTE_OP_TIMEOUT_MS, 'remote failing run').catch(() => {});
         await sdk.flush();
         const lifetimes = exporter
           .getFinishedSpans()
@@ -188,7 +201,7 @@ describe('Realm remote mode', { exclusive: true }, () => {
         entry: fixture('long-running.ts'),
         remote: true,
       });
-      const running = withTimeout(realm.run(), 3e3, 'remote terminate');
+      const running = withTimeout(realm.run(), REMOTE_OP_TIMEOUT_MS, 'remote terminate');
       await loop.timeout(20);
       realm.terminate();
       await running;
@@ -211,7 +224,7 @@ describe('Realm remote mode', { exclusive: true }, () => {
           },
         ]),
       });
-      const result = await withTimeout(realm.call(), 3e3, 'remote facade call');
+      const result = await withTimeout(realm.call(), REMOTE_OP_TIMEOUT_MS, 'remote facade call');
       t.equal(result, 'hello world', 'remote facade scalar result propagated');
     });
   });
@@ -231,7 +244,11 @@ describe('Realm remote mode', { exclusive: true }, () => {
           },
         ]),
       });
-      const result = (await withTimeout(realm.call(), 3e3, 'remote facade stream')) as unknown[];
+      const result = (await withTimeout(
+        realm.call(),
+        REMOTE_OP_TIMEOUT_MS,
+        'remote facade stream',
+      )) as unknown[];
       t.deepEqual(
         result,
         ['remote-alpha', 'remote-beta'],
@@ -262,7 +279,11 @@ describe('Realm remote mode', { exclusive: true }, () => {
           },
         ]),
       });
-      const result = (await withTimeout(realm.call(), 10_000, 'remote facade sink')) as {
+      const result = (await withTimeout(
+        realm.call(),
+        REMOTE_OP_TIMEOUT_MS,
+        'remote facade sink',
+      )) as {
         chunks: number;
         joined: string;
       };
@@ -277,7 +298,7 @@ describe('Realm remote mode', { exclusive: true }, () => {
         remote: true,
         overrides: ImportMap.inherit([{ pattern: 'fino:ffi', directive: 'block' }]),
       });
-      await withTimeout(blocked.run(), 3e3, 'remote blocked import');
+      await withTimeout(blocked.run(), REMOTE_OP_TIMEOUT_MS, 'remote blocked import');
       const allowed = new Realm({
         entry: fixture('import-allowed.ts'),
         remote: true,
@@ -288,7 +309,7 @@ describe('Realm remote mode', { exclusive: true }, () => {
           },
         ]),
       });
-      await withTimeout(allowed.run(), 3e3, 'remote import parity');
+      await withTimeout(allowed.run(), REMOTE_OP_TIMEOUT_MS, 'remote import parity');
       t.ok(true, 'remote realm accepted import rules');
     });
   });

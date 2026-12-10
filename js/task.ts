@@ -201,6 +201,15 @@ export interface TaskCliSpec {
   positionals?: TaskCliPositional[];
   /** Whether unknown options should be preserved instead of rejected. */
   allowUnknown?: boolean;
+  /**
+   * Report an argv parse failure for this task before it propagates, in the
+   * requested output mode -- for example to keep JSON output well formed. The
+   * error is rethrown after the handler settles.
+   */
+  onParseError?: (
+    error: unknown,
+    ctx: { outputMode: TaskRequestedOutputMode },
+  ) => void | Promise<void>;
   /** Whether option parsing stops after the first positional argument. */
   stopOptionsAfterPositionals?: boolean;
   /**
@@ -609,6 +618,15 @@ export class Task<Input = unknown, Output = unknown> {
       name: this.cli?.name ?? this.name,
       description: this.description,
       allowUnknown: this.cli?.allowUnknown,
+      onParseError:
+        this.cli?.onParseError === undefined
+          ? undefined
+          : async (error: unknown) => {
+              await this.cli!.onParseError!(error, {
+                outputMode: options.outputMode ?? normalizeRequestedOutputMode(this.outputMode),
+              });
+              throw error;
+            },
       stopOptionsAfterPositionals: this.cli?.stopOptionsAfterPositionals,
       allowHelp: this.cli?.allowHelp,
       options: commandOptions,

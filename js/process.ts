@@ -98,6 +98,7 @@
  * ```
  */
 import { info, lib, pipe2Lib } from 'internal:io/process';
+import { lib as stdioLib } from 'internal:io/stdio';
 import {
   launchStrictSandboxed,
   type StrictSandboxSetup,
@@ -827,7 +828,9 @@ export function stdin(): FdReader {
 }
 /**
  * Returns a Writer for the current process's stdout (fd 1).
- * Sets the fd to non-blocking mode on first call.
+ * Sets the fd to non-blocking mode on first call. Bytes go through the
+ * `internal:io/stdio` family, so a Realm with virtual standard output (such as
+ * a `fino test --parallel` test Realm) receives them there.
  *
  * The same `FdWriter` instance is returned on subsequent calls. Use
  * `flushSync()` before abrupt exits when output ordering matters.
@@ -840,14 +843,15 @@ export function stdin(): FdReader {
  */
 export function stdout(): FdWriter {
   if (_stdout === null) {
-    setFdNonblocking(1);
-    _stdout = new FdWriter(1, _noop);
+    setFdNonblocking(1, stdioLib);
+    _stdout = new FdWriter(1, _noop, stdioLib);
   }
   return _stdout;
 }
 /**
  * Returns a Writer for the current process's stderr (fd 2).
- * Sets the fd to non-blocking mode on first call.
+ * Sets the fd to non-blocking mode on first call. Like `stdout()`, it writes
+ * through the `internal:io/stdio` family.
  *
  * The same `FdWriter` instance is returned on subsequent calls. The call can
  * throw if changing fd 2 to non-blocking mode fails.
@@ -860,8 +864,8 @@ export function stdout(): FdWriter {
  */
 export function stderr(): FdWriter {
   if (_stderr === null) {
-    setFdNonblocking(2);
-    _stderr = new FdWriter(2, _noop);
+    setFdNonblocking(2, stdioLib);
+    _stderr = new FdWriter(2, _noop, stdioLib);
   }
   return _stderr;
 }

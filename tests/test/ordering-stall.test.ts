@@ -1,17 +1,13 @@
 /**
- * Time-driven progress reporting for ordered parallel test output.
+ * Stall handling for ordered parallel test output.
  *
- * `internal:test-ordering` names the group holding back finished results and
- * bails out of a run that stops progressing. Both take an injectable clock, so
- * these tests drive their schedules with fake time instead of real sleeps.
+ * `internal:test-ordering` bails out of a run that stops progressing and names
+ * what finished but was never reported. The watchdog takes an injectable
+ * clock, so these tests drive its schedule with fake time instead of sleeps.
  */
 import { describe, it } from 'fino:test/test';
 import {
-  BLOCKED_REPORT_BACKOFF_MAX_MS,
   blockedBailLines,
-  blockedReportIntervalMs,
-  describeHeld,
-  startBlockedOutputReporter,
   startStallWatchdog,
   type BlockedOutput,
   type TestClock,
@@ -62,92 +58,7 @@ const HELD: BlockedOutput = {
   ],
 };
 
-function reporter(clock: FakeClock, state: { blocked: BlockedOutput | null; reported: number }) {
-  const lines: string[] = [];
-  const stop = startBlockedOutputReporter({
-    write: (line) => void lines.push(line),
-    blocked: () => state.blocked,
-    reportedCount: () => state.reported,
-    intervalMs: 1_000,
-    formatDuration: (ms) => `${ms}ms`,
-    clock,
-  });
-  return { lines, stop };
-}
-
-describe('ordered test output progress', () => {
-  it('clamps the first report to a quarter of the deadline within 1s..10s', (t) => {
-    t.equal(blockedReportIntervalMs(0), 10_000, 'no deadline uses the maximum');
-    t.equal(blockedReportIntervalMs(-5), 10_000, 'a nonsensical deadline uses the maximum');
-    t.equal(
-      blockedReportIntervalMs(100),
-      1_000,
-      'a tiny deadline cannot report more than once a second',
-    );
-    t.equal(blockedReportIntervalMs(8_000), 2_000, 'a quarter of the deadline');
-    t.equal(blockedReportIntervalMs(60_000), 10_000, 'the default deadline is capped');
-  });
-
-  it('lists failing held groups by name and only counts passing ones', (t) => {
-    t.equal(
-      describeHeld(HELD.held),
-      '3 finished group(s) (2 passing, 1 failing); failing: c.test.ts > c fails',
-    );
-    t.equal(describeHeld([HELD.held[0]!]), '1 finished group(s) (1 passing, 0 failing)');
-  });
-
-  it('stays quiet until finished results are actually held', (t) => {
-    const clock = new FakeClock();
-    const state = { blocked: null as BlockedOutput | null, reported: 0 };
-    const { lines, stop } = reporter(clock, state);
-    clock.advance(5_000);
-    t.deepEqual(lines, [], 'a blocked head with nothing behind it looks like a serial run');
-    state.blocked = HELD;
-    clock.advance(1_000);
-    t.equal(lines.length, 1, 'reports once results are held and the head has waited');
-    t.equal(
-      lines[0],
-      '# waiting 6000ms for a.test.ts group 0 [slow test] before reporting 3 finished group(s) (2 passing, 1 failing); failing: c.test.ts > c fails',
-    );
-    stop();
-  });
-
-  it('backs off while one group keeps blocking and resets for a new one', (t) => {
-    const clock = new FakeClock();
-    const state = { blocked: HELD as BlockedOutput | null, reported: 0 };
-    const { lines, stop } = reporter(clock, state);
-    const times = (): number[] => lines.map((line) => Number(/waiting (\d+)ms/.exec(line)![1]));
-    clock.advance(16_000);
-    t.deepEqual(times(), [1_000, 3_000, 7_000, 15_000], 'the gap doubles after each report');
-    clock.advance(400_000);
-    const gaps = times()
-      .slice(1)
-      .map((at, index) => at - times()[index]!);
-    t.deepEqual(
-      gaps.slice(-3),
-      [BLOCKED_REPORT_BACKOFF_MAX_MS, BLOCKED_REPORT_BACKOFF_MAX_MS, BLOCKED_REPORT_BACKOFF_MAX_MS],
-      `and settles at the cap rather than firing continuously: ${gaps.join(', ')}`,
-    );
-    lines.length = 0;
-    state.reported = 1;
-    clock.advance(1_000);
-    t.deepEqual(lines, [], 'a new head is not reported the instant it takes over');
-    clock.advance(1_000);
-    t.deepEqual(times(), [1_000], 'the schedule restarts from the base interval');
-    stop();
-  });
-
-  it('stops reporting and leaves no timer armed', (t) => {
-    const clock = new FakeClock();
-    const state = { blocked: HELD as BlockedOutput | null, reported: 0 };
-    const { lines, stop } = reporter(clock, state);
-    stop();
-    stop();
-    clock.advance(60_000);
-    t.deepEqual(lines, []);
-    t.equal(clock.pending, 0);
-  });
-
+describe('ordered test output stall watchdog', () => {
   it('bails out after the threshold with what is pending, running, and held', async (t) => {
     const clock = new FakeClock();
     const lines: string[] = [];

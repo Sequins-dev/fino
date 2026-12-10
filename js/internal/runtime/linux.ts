@@ -324,10 +324,25 @@ export function addSignal(loop: SelectedLoop, signo: number, userData: number = 
   else pollBackend.addSignal(loop.raw as any, signo);
 }
 /**
+ * Suppress `signo`'s default disposition process-wide without watching it,
+ * until a watch exists. Lets a Realm whose watch the main Realm arms
+ * asynchronously close the gap in which the signal would end the process.
+ *
+ * ```ts no_run
+ * import * as linux from 'internal:runtime/linux';
+ * linux.suppressSignalDefault(15);
+ * ```
+ *
+ * @internal
+ */
+export function suppressSignalDefault(signo: number): void {
+  ioUring.suppressSignalDefault(signo);
+}
+/**
  * Stop delivering `signo` through the loop and release its backing resources.
  *
- * After this call the signal reverts to its default disposition for the
- * process. Removing a signal that was never registered is a no-op.
+ * Once no other watch claims the signal, it gets back the disposition it had
+ * before Fino claimed it (`SIG_IGN` for `SIGPIPE`, say). Removing a signal that was never registered is a no-op.
  *
  * ```ts no_run
  * import * as linux from 'internal:runtime/linux';

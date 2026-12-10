@@ -67,9 +67,19 @@ export function pprofThreadLabels(bytes: Uint8Array): string[] {
   }
   return labels;
 }
-async function readAll(reader: AsyncIterable<Uint8Array>): Promise<string> {
+async function readAll(
+  reader: AsyncIterable<Uint8Array>,
+  onText?: (text: string) => void | Promise<void>,
+): Promise<string> {
   const chunks: Uint8Array[] = [];
-  for await (const chunk of reader) chunks.push(chunk);
+  const decoder = onText === undefined ? undefined : new TextDecoder();
+  let text = '';
+  for await (const chunk of reader) {
+    chunks.push(chunk);
+    if (decoder === undefined) continue;
+    text += decoder.decode(chunk, { stream: true });
+    await onText!(text);
+  }
   return decodeUtf8(
     chunks.reduce((acc: Uint8Array, c: Uint8Array) => {
       const merged = new Uint8Array(acc.byteLength + c.byteLength);
@@ -84,6 +94,12 @@ export async function runCli(
   options: {
     env?: Record<string, string | undefined>;
     cwd?: string;
+    /**
+     * Called with all stdout so far after each chunk arrives, so a test can
+     * react to the child's progress (release a barrier, send a signal) at a
+     * point the child has demonstrably reached instead of after a sleep.
+     */
+    onStdout?: (text: string) => void | Promise<void>;
   } = {},
 ): Promise<{
   stdout: string;
@@ -104,7 +120,7 @@ export async function runCli(
   });
   proc.stdin.close();
   const [stdout, stderr, result] = await Promise.all([
-    readAll(proc.stdout),
+    readAll(proc.stdout, options.onStdout),
     readAll(proc.stderr),
     proc.wait(),
   ]);

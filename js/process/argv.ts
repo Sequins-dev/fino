@@ -197,6 +197,26 @@ export interface CommandConfig {
    */
   run?: (ctx: CommandContext) => unknown;
   /**
+   * Handler invoked when argv parsing fails while this command is the deepest
+   * one reached, for example on an unknown option or a missing positional.
+   *
+   * Its return value becomes `parse()`'s result, so it usually reports the
+   * error in the command's own output format and then rethrows it. Without a
+   * handler the error propagates unchanged.
+   *
+   * ```ts no_run
+   * import type { CommandConfig } from 'fino:process/argv';
+   *
+   * const config: CommandConfig = {
+   *   onParseError(error) {
+   *     console.log(JSON.stringify({ ok: false, error: String(error) }));
+   *     throw error;
+   *   },
+   * };
+   * ```
+   */
+  onParseError?: (error: unknown) => unknown;
+  /**
    * Option definitions for this command.
    *
    * Options are scoped to the command where they are declared. Parent and child
@@ -651,6 +671,8 @@ interface PositionalDefinition {
 interface ParseState {
   argv: string[];
   index: number;
+  /** The deepest command parsing has entered, whose handler reports a failure. */
+  command?: Command;
 }
 interface ParsedNode {
   command: Command;
@@ -951,6 +973,8 @@ export class Command {
    * @internal
    */
   #runHandler: ((ctx: CommandContext) => unknown) | undefined = undefined;
+  /** Reports a parse failure for this command; see `CommandConfig.onParseError`. */
+  #parseErrorHandler: ((error: unknown) => unknown) | undefined = undefined;
   /**
    * Private property `#parent` used by `Command`.
    *
@@ -1127,6 +1151,7 @@ export class Command {
     this.#stopOptionsAfterPositionals = config.stopOptionsAfterPositionals ?? false;
     this.#allowHelp = config.allowHelp ?? true;
     this.#runHandler = config.run;
+    this.#parseErrorHandler = config.onParseError;
     for (const option of config.options ?? []) this.#registerOption(option);
     for (const positional of config.positionals ?? []) this.#registerPositional(positional);
     for (const child of config.commands ?? [])
@@ -1202,7 +1227,16 @@ export class Command {
       argv,
       index: 0,
     };
-    const parsedChain = this.#parseInto(state, []);
+    let parsedChain: ParsedNode[];
+    try {
+      parsedChain = this.#parseInto(state, []);
+    } catch (error) {
+      // The deepest command reached owns the error.
+      const owner = state.command ?? this;
+      const handler = owner.#parseErrorHandler;
+      if (handler === undefined) throw error;
+      return handler(error);
+    }
     const invocationChain = buildInvocationChain(parsedChain);
     const finalInvocation = invocationChain[invocationChain.length - 1];
     const finalParsed = parsedChain[parsedChain.length - 1];
@@ -1482,6 +1516,7 @@ export class Command {
    * @internal
    */
   #parseInto(state: ParseState, path: string[]): ParsedNode[] {
+    state.command = this;
     const parsed: ParsedNode = {
       command: this,
       args: {},

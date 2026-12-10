@@ -6,7 +6,10 @@
  */
 import { describe, it } from 'fino:test/test';
 import { serveHttp } from 'fino:net/http/server';
-import { TlsSocket } from 'fino:net/tls';
+import { TlsReader, TlsSocket, TlsWriter } from 'fino:net/tls';
+import * as sock from 'fino:net/socket';
+import * as openssl from 'internal:openssl';
+import { Response as HttpResponse } from '../../js/net/http/index.ts';
 import { Socket } from 'fino:net/socket';
 import { h2Available } from '../../js/net/http/h2.ts';
 import { env, execPath, Process } from 'fino:process';
@@ -121,6 +124,47 @@ describe('TlsSocket', () => {
       }
     },
   );
+  for (const closer of ['reader', 'socket'] as const) {
+    it(`a parked split read settles promptly when the ${closer} closes`, { skip }, async (t) => {
+      const server = serveHttp(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: {
+            cert: CERT_PATH,
+            key: KEY_PATH,
+          },
+        },
+        () => new Response('unused') as never,
+      );
+      try {
+        const tls = await TlsSocket.connect(
+          { family: 'ipv4', ip: '127.0.0.1', port: server.port },
+          { hostname: 'localhost', rejectUnauthorized: false },
+        );
+        const [reader, writer] = tls.split();
+        // No request is sent, so the server never writes and the read parks
+        // on the descriptor's readiness.
+        const pending = reader.read();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (closer === 'reader') await reader.close();
+        else tls.close();
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        const result = await Promise.race([
+          pending,
+          new Promise<'hung'>((resolve) => {
+            bound = setTimeout(() => resolve('hung'), 1_000);
+          }),
+        ]).finally(() => clearTimeout(bound));
+        t.notEqual(result, 'hung', 'the parked read wakes instead of hanging');
+        t.equal((result as { done: boolean }).done, true, 'and ends the stream');
+        await writer.close().catch(() => {});
+        await reader.close();
+      } finally {
+        await server.close();
+      }
+    });
+  }
   it('close() works without split and is idempotent', { skip }, async (t) => {
     const server = serveHttp(
       {
@@ -167,7 +211,7 @@ describe('TlsSocket', () => {
             key: KEY_PATH,
           },
         },
-        () => new Response('unused'),
+        () => new Response('unused') as never,
       );
       try {
         const tls = await TlsSocket.connect(
@@ -506,5 +550,99 @@ describe('TlsSocket', () => {
     const [stdout, stderr] = await output;
     t.equal(stdout.trim(), 'hello done=true write=TLS socket closed during write', stderr);
     t.equal(status?.code, 0, `the fixture exited cleanly (${JSON.stringify(status)})`);
+  });
+});
+describe('TLS halves sharing one descriptor', () => {
+  /**
+   * A client SSL whose handshake has not run yet, split into halves over a raw
+   * TCP connection to a local TLS server. The first SSL_read or SSL_write then
+   * drives the handshake, so both halves park on readability (WANT_READ) of
+   * the same descriptor until the server's flight arrives.
+   */
+  async function unhandshakenHalves() {
+    const server = serveHttp(
+      { port: 0, hostname: '127.0.0.1', tls: { cert: CERT_PATH, key: KEY_PATH } },
+      () => new HttpResponse('ok', { headers: { connection: 'close' } }),
+    );
+    const fd = sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0);
+    sock.setNonblocking(fd);
+    sock.connect(fd, { family: 'ipv4', ip: '127.0.0.1', port: server.port });
+    await loop.writable(fd);
+    const ctx = openssl.sslCtxNewClient();
+    const ssl = openssl.sslNew(ctx);
+    openssl.sslSetVerify(ssl, 0);
+    openssl.sslSetFd(ssl, fd);
+    openssl.sslSetConnectState(ssl);
+    const lease: { ssl: object | null; fd: number } = { ssl, fd };
+    const reader = new TlsReader(lease, () => {});
+    const writer = new TlsWriter(lease, () => {});
+    return {
+      reader,
+      writer,
+      async dispose() {
+        lease.ssl = null;
+        await reader.close().catch(() => {});
+        openssl.sslFree(ssl);
+        sock.close(fd);
+        openssl.sslCtxFree(ctx);
+        await server.close();
+      },
+    };
+  }
+  /** Settle `work`, or report 'hung' after `ms`. */
+  async function within<T>(work: Promise<T>, ms = 5_000): Promise<T | 'hung'> {
+    const deadline = loop.timeout(ms);
+    try {
+      return await Promise.race([work, deadline.then(() => 'hung' as const)]);
+    } finally {
+      deadline.cancel();
+    }
+  }
+  const REQUEST = encodeUtf8('GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n');
+
+  it('a parked read and a write that hits WANT_READ both complete', { skip }, async (t) => {
+    const halves = await unhandshakenHalves();
+    try {
+      // The read parks first; the write then needs the same handshake bytes.
+      const response = readAll(halves.reader);
+      const sent = (async () => {
+        await halves.writer.write(REQUEST);
+        await halves.writer.flush();
+        return 'sent';
+      })();
+      t.equal(await within(sent), 'sent', 'the write completed the handshake and its request');
+      const text = await within(response);
+      t.ok(
+        typeof text === 'string' && text.startsWith('HTTP/1.1 200'),
+        'the parked read was not stranded and received the response',
+      );
+    } finally {
+      await halves.dispose();
+    }
+  });
+
+  it('closing only the reader leaves a writer parked on WANT_READ working', { skip }, async (t) => {
+    const halves = await unhandshakenHalves();
+    try {
+      const read = halves.reader.read();
+      const sent = (async () => {
+        await halves.writer.write(REQUEST);
+        await halves.writer.flush();
+        return 'sent';
+      })();
+      // Let both halves reach their wait; the server cannot answer before a
+      // loop turn, so neither has woken yet.
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      await halves.reader.close();
+      const readResult = await within(read);
+      t.equal(
+        readResult !== 'hung' && readResult.done,
+        true,
+        'the closed reader ends its own parked read',
+      );
+      t.equal(await within(sent), 'sent', "the writer's wait survived the reader's close");
+    } finally {
+      await halves.dispose();
+    }
   });
 });

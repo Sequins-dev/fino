@@ -1960,14 +1960,20 @@ export function shutdown(fd: number, how: number = SHUT_RDWR): void {
 /**
  * Close a socket.
  *
- * Errors from `close(2)` are ignored. After calling this, the fd must not be
- * reused by user code.
+ * Any of this Realm's readiness watches still pending on `fd` are withdrawn
+ * first: their waiters reject with `ReadinessWithdrawnError` instead of
+ * waking later on whatever the kernel next numbers `fd`. Errors from
+ * `close(2)` are ignored. After calling this, the fd must not be reused by
+ * user code.
  *
  * ```ts no_run
  * close(fd);
  * ```
  */
 export function close(fd: number): void {
+  loop.closeWatched(fd, closeSocketFd);
+}
+function closeSocketFd(fd: number): void {
   lib.symbols.close(fd);
 }
 // ---------------------------------------------------------------------------
@@ -2283,8 +2289,7 @@ export class Socket {
       shutdown(fd, SHUT_WR);
       onBothClosed();
     };
-    const ownsFd = () => !self.#closed;
-    return [new FdReader(fd, onReadClose, ownsFd), new FdWriter(fd, onWriteClose)];
+    return [new FdReader(fd, onReadClose), new FdWriter(fd, onWriteClose)];
   }
   /**
    * Immediately close the socket (both directions). Pending readiness watches
@@ -2379,7 +2384,13 @@ export class Socket {
     async function acceptOne() {
       while (true) {
         if (serverClosed) return null;
-        await loop.readable(serverFd);
+        try {
+          await loop.readable(serverFd);
+        } catch (error) {
+          // close() withdraws a pending accept's watch.
+          if (serverClosed && error instanceof loop.ReadinessWithdrawnError) return null;
+          throw error;
+        }
         if (serverClosed) return null;
         const result = accept(serverFd);
         if (result !== null) {

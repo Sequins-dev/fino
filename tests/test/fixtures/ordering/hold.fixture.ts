@@ -1,5 +1,6 @@
-// A first file that holds ordered output long enough for the runner to report
-// what it is waiting on. Run by tests/test/ordering.test.ts with --timeout 4000.
+// A first file that holds ordered output for seconds, long enough that the
+// runner would once have reported what it was waiting on. Run by
+// tests/test/ordering.test.ts with --timeout 4000.
 import { describe, it } from 'fino:test/test';
 
 describe('hold outer', () => {

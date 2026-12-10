@@ -739,7 +739,14 @@ export class Watcher {
     while (!this.#closed) {
       // Race between becoming readable and the watcher being closed.
       const winner = await Promise.race([
-        loopMod.readable(this.#inotifyFd).then(() => null),
+        loopMod.readable(this.#inotifyFd).then(
+          () => null,
+          // close() withdraws the watch.
+          (error: unknown) => {
+            loopMod.ignoreWithdrawn(error);
+            return closedTag;
+          },
+        ),
         closedSignal,
       ]);
       if (winner === closedTag || this.#closed) break;

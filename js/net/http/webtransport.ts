@@ -783,6 +783,8 @@ export class WebTransport {
   async #connect(options: WebTransportOptions): Promise<void> {
     try {
       const { HttpClient } = await import('./client.ts');
+      // Closed while the client module loaded: there is nothing to connect.
+      if (this.#state === 'closed' || this.#state === 'failed') return;
       const parsed = new URL(this.#url);
       const client = new HttpClient({
         baseUrl: parsed.origin,

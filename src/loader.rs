@@ -218,6 +218,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:test-worker", "internal/test-worker"),
     source_builtin!("internal:test-ordering", "internal/test-ordering"),
+    source_builtin!("internal:json-array-stream", "internal/json-array-stream"),
+    source_builtin!(
+        "internal:runtime/virtual-stdio",
+        "internal/runtime/virtual-stdio"
+    ),
     source_builtin!("internal:tooling/files", "internal/tooling/files"),
     source_builtin!("internal:tooling/format", "internal/tooling/format"),
     source_builtin!("internal:tooling/lint", "internal/tooling/lint"),
@@ -349,6 +354,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:runtime/deterministic-effects",
         "internal/runtime/deterministic-effects"
     ),
+    source_builtin!(
+        "internal:runtime/keyed-waiters",
+        "internal/runtime/keyed-waiters"
+    ),
     source_builtin!("internal:runtime/random", "internal/runtime/random"),
     source_builtin!("internal:runtime/philox", "internal/runtime/philox"),
     source_builtin!(
@@ -370,6 +379,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:io/file", "internal/io/file"),
     source_builtin!("internal:io/watch", "internal/io/watch"),
     source_builtin!("internal:io/stream", "internal/io/stream"),
+    source_builtin!("internal:io/stdio", "internal/io/stdio"),
     source_builtin!("internal:io/socket", "internal/io/socket"),
     source_builtin!("internal:io/terminal", "internal/io/terminal"),
     source_builtin!("internal:io/cwd", "internal/io/cwd"),
