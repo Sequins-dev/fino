@@ -265,6 +265,110 @@ describe('TlsSocket', () => {
       await server.close();
     }
   });
+  it(
+    'concurrent TLS verification failures report clean SSL errors without poisoning valid handshakes',
+    { skip },
+    async (t) => {
+      const server = serveHttp(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: {
+            cert: CERT_PATH,
+            key: KEY_PATH,
+          },
+        },
+        () => new HttpResponse('concurrent-ok'),
+      );
+      const opened: TlsSocket[] = [];
+      try {
+        const addr = {
+          family: 'ipv4' as const,
+          ip: '127.0.0.1',
+          port: server.port,
+        };
+        const failingCount = 12;
+        const validCount = 6;
+        const tasks: Array<
+          Promise<
+            | { kind: 'fail' | 'valid'; status: 'ok'; socket: TlsSocket }
+            | { kind: 'fail' | 'valid'; status: 'err'; error: unknown }
+          >
+        > = [];
+        for (let i = 0; i < failingCount; i++) {
+          tasks.push(
+            TlsSocket.connect(addr, { hostname: 'localhost', rejectUnauthorized: true }).then(
+              (socket) => ({ kind: 'fail' as const, status: 'ok' as const, socket }),
+              (error) => ({ kind: 'fail' as const, status: 'err' as const, error }),
+            ),
+          );
+          if (i < validCount) {
+            tasks.push(
+              TlsSocket.connect(addr, {
+                hostname: 'localhost',
+                rejectUnauthorized: true,
+                ca: CERT_PATH,
+              }).then(
+                (socket) => ({ kind: 'valid' as const, status: 'ok' as const, socket }),
+                (error) => ({ kind: 'valid' as const, status: 'err' as const, error }),
+              ),
+            );
+          }
+        }
+        const results = await Promise.all(tasks);
+        let verifiedFailures = 0;
+        let verifiedSuccesses = 0;
+        for (const result of results) {
+          if (result.status === 'ok') {
+            opened.push(result.socket);
+          }
+          if (result.kind === 'fail') {
+            t.equal(result.status, 'err', 'untrusted handshake rejects');
+            const message =
+              result.status === 'err' && result.error instanceof Error
+                ? result.error.message
+                : String(result.status === 'err' ? result.error : 'unexpectedly succeeded');
+            t.match(
+              message,
+              /TLS handshake failed \(error=1\):.*certificate verify failed/i,
+              `untrusted handshake reports SSL_ERROR_SSL verify failure, got: ${message}`,
+            );
+            t.notOk(
+              /error=5|no error/i.test(message),
+              `untrusted handshake never reports stale ERR queue error=5/no error: ${message}`,
+            );
+            verifiedFailures++;
+          } else {
+            t.equal(
+              result.status,
+              'ok',
+              `concurrent trusted handshake succeeds${result.status === 'err' ? `: ${String(result.error)}` : ''}`,
+            );
+            verifiedSuccesses++;
+          }
+        }
+        t.equal(verifiedFailures, failingCount, 'all untrusted handshakes failed cleanly');
+        t.equal(verifiedSuccesses, validCount, 'all concurrent trusted handshakes succeeded');
+        t.equal(
+          openssl.getErrorString(),
+          'no error',
+          'OpenSSL thread-local error queue is drained after concurrent handshakes',
+        );
+
+        // A follow-up valid handshake after the failing burst still succeeds cleanly.
+        const followup = await TlsSocket.connect(addr, {
+          hostname: 'localhost',
+          rejectUnauthorized: true,
+          ca: CERT_PATH,
+        });
+        opened.push(followup);
+        t.ok(!followup.closed, 'subsequent trusted handshake succeeds after failing burst');
+      } finally {
+        for (const socket of opened) socket.close();
+        await server.close();
+      }
+    },
+  );
   it('rejectUnauthorized:false accepts the local self-signed certificate', { skip }, async (t) => {
     const server = serveHttp(
       {
