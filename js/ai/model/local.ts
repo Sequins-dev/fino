@@ -53,9 +53,9 @@
  * prompt that extends the previous one runs only its new tokens. Both
  * engines default to a 4096-token context; the fino engine clamps that
  * default to a model's shorter sliding window (Phi-3-mini's 2047) and
- * refuses an explicit `contextSize` beyond it. It is opt-in while it is
- * slower than llama.cpp; `design/local-inference.md` records how the two
- * compare.
+ * refuses an explicit `contextSize` beyond it. Because it currently runs on
+ * the CPU only (`gpuLayers: 0`) and is slower than `llama.cpp`, `'fino'`
+ * remains opt-in while `'llama.cpp'` is the default.
  *
  * ```ts no_run
  * import { local } from 'fino:ai/model/local';
@@ -558,9 +558,9 @@ export interface LocalModelOptions extends ModelCreateOptions {
    * What runs the model. `'llama.cpp'` (the default) loads system
    * `libllama`; `'fino'` runs llama, mistral, qwen2, qwen3, gemma, and
    * phi3 GGUF models on Fino's tensor engine, on the CPU, with no native
-   * library. Both give the same `LocalModel` API, sampling defaults, and stop
-   * handling; see
-   * `design/local-inference.md` for how they compare.
+   * library. Both expose the same `LocalModel` API, sampling defaults, and
+   * stop handling; `'fino'` is CPU-only (`gpuLayers: 0`) and currently slower
+   * than `'llama.cpp'`, while avoiding any native library dependency.
    */
   engine?: LocalEngine;
   /**
