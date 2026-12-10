@@ -12,6 +12,16 @@
 
 type RecordValue = Record<string | symbol, unknown>;
 
+/** Options controlling primitive comparison in `deepEqual()`. @internal */
+export interface DeepEqualOptions {
+  /**
+   * Primitive equality predicate. Defaults to `Object.is` (distinguishes `-0`
+   * from `+0` and treats `NaN` as equal to `NaN`). Pass `(a, b) => a === b`
+   * for JSON Schema equality where `-0` equals `0` and `NaN` is never equal.
+   */
+  samePrimitive?: (left: unknown, right: unknown) => boolean;
+}
+
 function record(value: unknown): value is RecordValue {
   return typeof value === 'object' && value !== null;
 }
@@ -56,6 +66,7 @@ function equalMaps(
   left: Map<unknown, unknown>,
   right: Map<unknown, unknown>,
   seen: WeakMap<object, WeakSet<object>>,
+  samePrimitive: (a: unknown, b: unknown) => boolean,
 ): boolean {
   if (left.size !== right.size) return false;
   const matched = new Set<unknown>();
@@ -63,7 +74,10 @@ function equalMaps(
     let found = false;
     for (const [rightKey, rightValue] of right) {
       if (matched.has(rightKey)) continue;
-      if (deepEqual(leftKey, rightKey, seen) && deepEqual(leftValue, rightValue, seen)) {
+      if (
+        compareValues(leftKey, rightKey, seen, samePrimitive) &&
+        compareValues(leftValue, rightValue, seen, samePrimitive)
+      ) {
         matched.add(rightKey);
         found = true;
         break;
@@ -78,6 +92,7 @@ function equalSets(
   left: Set<unknown>,
   right: Set<unknown>,
   seen: WeakMap<object, WeakSet<object>>,
+  samePrimitive: (a: unknown, b: unknown) => boolean,
 ): boolean {
   if (left.size !== right.size) return false;
   const matched = new Set<unknown>();
@@ -85,7 +100,7 @@ function equalSets(
     let found = false;
     for (const rightValue of right) {
       if (matched.has(rightValue)) continue;
-      if (deepEqual(leftValue, rightValue, seen)) {
+      if (compareValues(leftValue, rightValue, seen, samePrimitive)) {
         matched.add(rightValue);
         found = true;
         break;
@@ -96,16 +111,17 @@ function equalSets(
   return true;
 }
 
-/** Compare two values by cloneable structure rather than object identity. @internal */
-export function deepEqual(
+function compareValues(
   left: unknown,
   right: unknown,
-  seen: WeakMap<object, WeakSet<object>> = new WeakMap(),
+  seen: WeakMap<object, WeakSet<object>>,
+  samePrimitive: (a: unknown, b: unknown) => boolean,
 ): boolean {
-  if (Object.is(left, right)) return true;
-  if (left === null || right === null || typeof left !== typeof right) return false;
-  if (!record(left) || !record(right)) return false;
+  if (!record(left) || !record(right)) return samePrimitive(left, right);
+  if (left === right) return true;
   if (compared(seen, left, right)) return true;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left) && Array.isArray(right) && left.length !== right.length) return false;
   if (left instanceof Date || right instanceof Date) {
     return (
       left instanceof Date && right instanceof Date && Object.is(left.getTime(), right.getTime())
@@ -120,10 +136,14 @@ export function deepEqual(
     );
   }
   if (left instanceof Map || right instanceof Map) {
-    return left instanceof Map && right instanceof Map && equalMaps(left, right, seen);
+    return (
+      left instanceof Map && right instanceof Map && equalMaps(left, right, seen, samePrimitive)
+    );
   }
   if (left instanceof Set || right instanceof Set) {
-    return left instanceof Set && right instanceof Set && equalSets(left, right, seen);
+    return (
+      left instanceof Set && right instanceof Set && equalSets(left, right, seen, samePrimitive)
+    );
   }
   if (
     left instanceof ArrayBuffer ||
@@ -152,7 +172,12 @@ export function deepEqual(
   if (leftKeys.length !== rightKeys.length) return false;
   for (const key of leftKeys) {
     if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
-    if (!deepEqual(left[key], right[key], seen)) return false;
+    if (!compareValues(left[key], right[key], seen, samePrimitive)) return false;
   }
   return true;
+}
+
+/** Compare two values by cloneable structure rather than object identity. @internal */
+export function deepEqual(left: unknown, right: unknown, options?: DeepEqualOptions): boolean {
+  return compareValues(left, right, new WeakMap(), options?.samePrimitive ?? Object.is);
 }

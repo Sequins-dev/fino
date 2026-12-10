@@ -872,19 +872,11 @@ export class ConfigError extends Error {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
-function clone(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(clone);
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value as Record<string, unknown>))
-    out[key] = clone((value as Record<string, unknown>)[key]);
-  return out;
-}
 function deepMerge(base: unknown, next: unknown): unknown {
-  if (!isRecord(base) || !isRecord(next)) return clone(next);
+  if (!isRecord(base) || !isRecord(next)) return structuredClone(next);
   const out: Record<string, unknown> = { ...base };
   for (const key of Object.keys(next)) {
-    out[key] = key in out ? deepMerge(out[key], next[key]) : clone(next[key]);
+    out[key] = key in out ? deepMerge(out[key], next[key]) : structuredClone(next[key]);
   }
   return out;
 }
@@ -1121,7 +1113,7 @@ async function loadSource(
 }> {
   if (source.type === 'defaults' || source.type === 'override') {
     return {
-      value: clone(source.value) as ConfigValue,
+      value: structuredClone(source.value) as ConfigValue,
       report: {
         type: source.type,
         keys: sourceKeys(source.value),

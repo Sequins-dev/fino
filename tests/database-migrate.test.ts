@@ -4,6 +4,7 @@ import { DiskFileSystem } from 'fino:file';
 import {
   MigrationError,
   MigrationParseError,
+  Migrator,
   defineMigration,
   getAppliedMigrations,
   loadMigrations,
@@ -845,5 +846,104 @@ DROP TABLE users;
     const active = await getAppliedMigrations(db);
     t.equal(active.length, 1);
     t.equal(active[0]!.appliedAt, applied[0]!.appliedAt, 'BIGINT applied_at round-trips');
+  });
+
+  it('Migrator validates tableName at construction and runs applied/plan/up/down lifecycle', async (t) => {
+    await using db = await GenericDatabase.open(':memory:');
+
+    for (const bad of ['', '123_bad', 'bad; DROP TABLE users', 'has space']) {
+      t.throws(
+        () => new Migrator(db, [], { tableName: bad }),
+        (err) => err instanceof MigrationError && /Invalid migration table name/.test(String(err)),
+        `rejects invalid tableName '${bad}' at construction`,
+      );
+    }
+
+    const migrations = [
+      defineMigration({
+        id: '002_create_posts',
+        up: 'CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL)',
+        down: 'DROP TABLE posts',
+      }),
+      defineMigration({
+        id: '001_create_users',
+        up: 'CREATE TABLE users (id TEXT PRIMARY KEY)',
+        down: 'DROP TABLE users',
+      }),
+    ];
+
+    const migrator = new Migrator(db, migrations, { tableName: 'custom_history' });
+    t.equal(migrator.tableName, 'custom_history', 'exposes validated tableName');
+    t.equal(migrator.transaction, true, 'transaction defaults to true');
+
+    // Mutating caller array after construction does not affect the migrator.
+    migrations.push(defineMigration({ id: '003_ignored', up: 'CREATE TABLE ignored (id INT)' }));
+
+    t.deepEqual(await migrator.applied(), [], 'applied() is empty before history table exists');
+    const initialPlan = await migrator.plan();
+    t.equal(initialPlan.applied.length, 0, 'plan() sees no applied migrations initially');
+    t.deepEqual(
+      initialPlan.pending.map((m) => m.id),
+      ['001_create_users', '002_create_posts'],
+      'plan() sorts pending migrations by id and ignores later caller array mutations',
+    );
+
+    const applied = await migrator.up();
+    t.deepEqual(
+      applied.map((r) => r.id),
+      ['001_create_users', '002_create_posts'],
+      'up() applies all pending migrations in order',
+    );
+    t.equal((await migrator.applied()).length, 2, 'applied() reflects applied records');
+    t.deepEqual((await migrator.plan()).pending, [], 'plan() shows no pending after up()');
+    t.deepEqual(await migrator.up(), [], 'second up() is idempotent');
+
+    // History is stored in the custom table, not the default table.
+    const customRows = await db.prepare('SELECT id, direction FROM custom_history').all();
+    t.equal(customRows.length, 2, 'history written to custom table');
+    t.deepEqual(await getAppliedMigrations(db), [], 'default history table remains unused');
+    t.equal(
+      (await getAppliedMigrations(db, { tableName: 'custom_history' })).length,
+      2,
+      'getAppliedMigrations delegates cleanly with matching tableName',
+    );
+
+    const downOne = await migrator.down();
+    t.deepEqual(
+      downOne.map((r) => r.id),
+      ['002_create_posts'],
+      'down() defaults to 1 step newest-first',
+    );
+    t.deepEqual(
+      (await migrator.applied()).map((r) => r.id),
+      ['001_create_users'],
+      'one migration remains active',
+    );
+    await t.rejects(() => db.prepare('SELECT * FROM posts').all(), /no such table|prepare/i);
+
+    const downRest = await migrator.down(5);
+    t.deepEqual(
+      downRest.map((r) => r.id),
+      ['001_create_users'],
+      'down(steps) reverts remaining active migrations',
+    );
+    t.deepEqual(await migrator.applied(), [], 'all migrations reverted');
+    await t.rejects(() => db.prepare('SELECT * FROM users').all(), /no such table|prepare/i);
+
+    // Non-transactional migrator mode.
+    const noTx = new Migrator(
+      db,
+      [
+        defineMigration({
+          id: '001_notx',
+          up: 'CREATE TABLE notx (id INT)',
+          down: 'DROP TABLE notx',
+        }),
+      ],
+      { tableName: 'custom_history', transaction: false },
+    );
+    t.equal(noTx.transaction, false, 'transaction: false recorded');
+    t.equal((await noTx.up()).length, 1, 'up() runs without transaction wrapper');
+    t.equal((await noTx.down()).length, 1, 'down() runs without transaction wrapper');
   });
 });

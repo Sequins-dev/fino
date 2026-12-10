@@ -480,4 +480,29 @@ describe('fino:config', () => {
       'unknown source type rejects with ConfigError',
     );
   });
+  it('isolates caller defaults and override objects via structuredClone', async (t) => {
+    const defaults = {
+      nested: { tags: ['a'], enabled: true },
+      optional: undefined,
+    };
+    const override = {
+      nested: { tags: ['b'] },
+    };
+    const loaded = await loadConfig<{ nested: { tags: string[]; enabled: boolean } }>({
+      schema: v.object({
+        nested: v.object({
+          tags: v.array(v.string()),
+          enabled: v.boolean(),
+        }),
+      }),
+      sources: [
+        { type: 'defaults', value: defaults },
+        { type: 'override', value: override },
+      ],
+    });
+    loaded.value.nested.tags.push('mutated');
+    loaded.value.nested.enabled = false;
+    t.deepEqual(defaults.nested, { tags: ['a'], enabled: true }, 'defaults object not mutated');
+    t.deepEqual(override.nested, { tags: ['b'] }, 'override object not mutated');
+  });
 });
