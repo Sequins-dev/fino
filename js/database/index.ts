@@ -146,6 +146,8 @@ export interface QueryResult {
  * positional values or a single record of named parameters (see `DbParams`).
  * When the statement was prepared from a `SqlFragment`, the fragment's
  * interpolated values are bound first and call-time parameters follow them.
+ * Statements implement `Symbol.dispose`, so `using stmt = db.prepare(...)`
+ * finalizes them automatically at scope exit.
  *
  * ```ts no_run
  * import { Database } from 'fino:database';
@@ -203,6 +205,11 @@ export interface DatabaseStatement {
    */
   finalize(): void;
   /**
+   * Alias for `finalize()`, enabling `using stmt = db.prepare(...)` for
+   * automatic cleanup at scope exit.
+   */
+  [Symbol.dispose](): void;
+  /**
    * Describe the result columns without executing the statement.
    *
    * SQLite reads them from the compiled statement; PostgreSQL costs one
@@ -214,10 +221,11 @@ export interface DatabaseStatement {
  * Engine-agnostic connection contract returned by `Database.open()`.
  *
  * Both the SQLite and Postgres engines are wrapped in this shape: `exec()`
- * for fire-and-forget statements, `prepare()` for reusable parameterized
- * statements, `transaction()` for atomic groups, and `close()` (aliased as
- * `Symbol.asyncDispose`) for teardown. Anything beyond this portable core
- * lives on the concrete engine classes.
+ * for fire-and-forget statements, `run()`/`get()`/`all()` for one-shot
+ * parameterized queries that finalize automatically, `prepare()` for reusable
+ * parameterized statements, `transaction()` for atomic groups, and `close()`
+ * (aliased as `Symbol.asyncDispose`) for teardown. Anything beyond this
+ * portable core lives on the concrete engine classes.
  *
  * ```ts no_run
  * import { Database, sql } from 'fino:database';
@@ -258,6 +266,31 @@ export interface DatabaseConnection {
    * values pre-bound ahead of any call-time parameters.
    */
   prepare(query: SqlInput): DatabaseStatement;
+  /**
+   * Prepare `query`, execute it once with `params` for its side effects, and
+   * finalize the statement before settling (even on failure).
+   *
+   * One-shot shorthand for `prepare(query)` followed by `run(...params)` and
+   * `finalize()`. Use `prepare()` directly when executing the same query
+   * repeatedly.
+   */
+  run(query: SqlInput, ...params: DbParams[]): Promise<QueryResult>;
+  /**
+   * Prepare `query`, execute it once with `params`, finalize the statement,
+   * and resolve with the first result row or `undefined` when none match.
+   *
+   * One-shot shorthand for `prepare(query)` followed by `get(...params)` and
+   * `finalize()`.
+   */
+  get(query: SqlInput, ...params: DbParams[]): Promise<DbRow | undefined>;
+  /**
+   * Prepare `query`, execute it once with `params`, finalize the statement,
+   * and resolve with every result row.
+   *
+   * One-shot shorthand for `prepare(query)` followed by `all(...params)` and
+   * `finalize()`.
+   */
+  all(query: SqlInput, ...params: DbParams[]): Promise<DbRow[]>;
   /**
    * Run `fn` inside a transaction: BEGIN first, COMMIT when it resolves, and
    * ROLLBACK when it throws (the original error is rethrown).
@@ -356,10 +389,28 @@ function makeFragment(strings: TemplateStringsArray, substitutions: unknown[]): 
   }
   return builder.build();
 }
-function quoteIdentifier(name: string): string {
-  if (!/^[A-Za-z_][A-Za-z0-9_ ]*$/.test(name))
+/**
+ * Quote `name` as a double-quoted SQL identifier, doubling any embedded `"`
+ * characters.
+ *
+ * Throws `TypeError` when `name` is empty or contains a NUL byte. When
+ * `options.strict` is `true` (used by `sql.identifier()`), also requires
+ * `name` to start with a letter or underscore and contain only letters,
+ * digits, underscores, and spaces.
+ *
+ * ```ts no_run
+ * import { quoteIdentifier } from 'fino:database';
+ *
+ * quoteIdentifier('users');         // '"users"'
+ * quoteIdentifier('my "channel"');  // '"my ""channel"""'
+ * ```
+ */
+export function quoteIdentifier(name: string, options?: { strict?: boolean }): string {
+  if (typeof name !== 'string' || name.length === 0 || name.includes('\0'))
     throw new TypeError(`Invalid SQL identifier: ${name}`);
-  return `"${name.replace(/"/g, '""')}"`;
+  if (options?.strict && !/^[A-Za-z_][A-Za-z0-9_ ]*$/.test(name))
+    throw new TypeError(`Invalid SQL identifier: ${name}`);
+  return `"${name.replaceAll('"', '""')}"`;
 }
 /**
  * Shape of the `sql` template tag: callable as a tag, with helpers for the
@@ -432,7 +483,7 @@ export const sql: SqlTag = Object.assign(sqlTag, {
     return new FragmentBuilder().text(String(text)).build();
   },
   identifier(name: string): SqlFragment {
-    return new FragmentBuilder().text(quoteIdentifier(name)).build();
+    return new FragmentBuilder().text(quoteIdentifier(name, { strict: true })).build();
   },
   join(values: unknown[], separator: SqlFragment | string = ', '): SqlFragment {
     if (typeof separator !== 'string' && !Fragment.is(separator))
@@ -519,10 +570,10 @@ function postgresPlaceholderPlan(query: string): {
 }
 // Steps an engine iterator one row at a time through the connection's
 // section, so a long iteration never holds it between rows.
-async function* iterateIn(
+async function* iterateIn<T>(
   section: ExclusiveSection,
-  rows: AsyncGenerator<DbRow>,
-): AsyncGenerator<DbRow> {
+  rows: AsyncGenerator<T>,
+): AsyncGenerator<T> {
   let done = false;
   try {
     while (true) {
@@ -559,16 +610,25 @@ class GenericStatement implements DatabaseStatement {
     return iterateIn(this.#section, this.#inner.iterate(...params) as AsyncGenerator<DbRow>);
   }
   values(...params: DbParams[]): Promise<DbValue[][]> {
-    return this.#inner.values(...params) as Promise<DbValue[][]>;
+    return this.#section.run(() => this.#inner.values(...params) as Promise<DbValue[][]>);
   }
   iterateValues(...params: DbParams[]): AsyncGenerator<DbValue[]> {
-    return this.#inner.iterateValues(...params) as AsyncGenerator<DbValue[]>;
+    return iterateIn(
+      this.#section,
+      this.#inner.iterateValues(...params) as AsyncGenerator<DbValue[]>,
+    );
   }
   finalize(): void {
     this.#inner.finalize();
   }
+  [Symbol.dispose](): void {
+    this.finalize();
+  }
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
   columns(): Promise<DbColumn[]> {
-    return this.#inner.columns() as Promise<DbColumn[]>;
+    return this.#section.run(() => this.#inner.columns() as Promise<DbColumn[]>);
   }
   get driver(): DatabaseDriver {
     return this.#driver;
@@ -589,7 +649,19 @@ class GenericDatabase implements DatabaseConnection {
     const rendered = renderInput(query, this.driver);
     if (rendered.values.length === 0)
       return this.#section.run(() => this.inner.exec(rendered.text));
-    await this.prepare(query).run();
+    await this.run(query);
+  }
+  async run(query: SqlInput, ...params: DbParams[]): Promise<QueryResult> {
+    using stmt = this.prepare(query);
+    return await stmt.run(...params);
+  }
+  async get(query: SqlInput, ...params: DbParams[]): Promise<DbRow | undefined> {
+    using stmt = this.prepare(query);
+    return await stmt.get(...params);
+  }
+  async all(query: SqlInput, ...params: DbParams[]): Promise<DbRow[]> {
+    using stmt = this.prepare(query);
+    return await stmt.all(...params);
   }
   prepare(query: SqlInput): DatabaseStatement {
     const rendered = renderInput(query, this.driver);

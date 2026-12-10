@@ -47,6 +47,7 @@ import {
   type DatabaseDriver,
   type DatabaseStatement,
 } from 'fino:database';
+import { isSqliteBusyError } from 'fino:database/sqlite';
 import { retry } from 'fino:retry';
 import type { FileSystem } from 'internal:file/provider';
 import { v4 as uuidv4 } from 'fino:uuid';
@@ -545,7 +546,6 @@ const STORE_DIALECTS: Record<DatabaseDriver, StoreDialect> = {
 };
 
 const STORE_TRANSACTION_RETRY_MS = 10;
-const SQLITE_BUSY = 5;
 
 /** State shared by a root database store and every namespace view of it. */
 interface DatabaseStoreShared {
@@ -556,12 +556,6 @@ interface DatabaseStoreShared {
   readonly ownsDb: boolean;
   readonly busyTimeoutMs: number;
   readonly busyClock: () => number;
-}
-
-/** SQLITE_BUSY, including its extended codes (the low byte is the primary). */
-function isBusy(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === 'number' && (code & 0xff) === SQLITE_BUSY;
 }
 
 class DatabaseStoreImpl implements DatabaseStore {
@@ -747,7 +741,8 @@ class DatabaseStoreImpl implements DatabaseStore {
         baseDelayMs: STORE_TRANSACTION_RETRY_MS,
         factor: 1,
         jitter: 'none',
-        retryOn: (error) => (isBusy(error) || dialect.retryable(error)) && busyClock() < deadline,
+        retryOn: (error) =>
+          (isSqliteBusyError(error) || dialect.retryable(error)) && busyClock() < deadline,
       },
     );
   }

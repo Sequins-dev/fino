@@ -5,6 +5,7 @@ import {
   MigrationError,
   MigrationParseError,
   defineMigration,
+  getAppliedMigrations,
   loadMigrations,
   migrate,
   rollback,
@@ -15,7 +16,15 @@ import {
   parseSqlModule,
   toSqlModuleSource,
 } from 'fino:database/sql';
-import { Database as GenericDatabase, sql, type SqlFragment } from 'fino:database';
+import {
+  Database as GenericDatabase,
+  sql,
+  type DatabaseConnection,
+  type DatabaseStatement,
+  type DbRow,
+  type SqlFragment,
+  type SqlInput,
+} from 'fino:database';
 import { ImportMap, Realm } from 'fino:realm';
 import { digest } from 'internal:openssl';
 
@@ -685,5 +694,156 @@ DROP TABLE users;
       () => rollback(db, migrations),
       (err) => err instanceof MigrationError && /down/i.test(String(err)),
     );
+  });
+
+  it('finalizes every prepared statement across getAppliedMigrations(), migrate(), and rollback()', async (t) => {
+    await using inner = await GenericDatabase.open(':memory:');
+    const liveStatements = new Set<DatabaseStatement>();
+    let totalPrepared = 0;
+    const track = (stmt: DatabaseStatement): DatabaseStatement => {
+      totalPrepared++;
+      liveStatements.add(stmt);
+      return {
+        run: (...params) => stmt.run(...params),
+        get: (...params) => stmt.get(...params),
+        all: (...params) => stmt.all(...params),
+        iterate: (...params) => stmt.iterate(...params),
+        values: (...params) => stmt.values(...params),
+        iterateValues: (...params) => stmt.iterateValues(...params),
+        columns: () => stmt.columns(),
+        finalize() {
+          liveStatements.delete(stmt);
+          stmt.finalize();
+        },
+        [Symbol.dispose]() {
+          this.finalize();
+        },
+      };
+    };
+    const wrapped: DatabaseConnection = {
+      driver: inner.driver,
+      exec: (query: SqlInput) => inner.exec(query),
+      prepare: (query: SqlInput) => track(inner.prepare(query)),
+      run: async (query, ...params) => {
+        using stmt = wrapped.prepare(query);
+        return await stmt.run(...params);
+      },
+      get: async (query, ...params) => {
+        using stmt = wrapped.prepare(query);
+        return await stmt.get(...params);
+      },
+      all: async (query, ...params) => {
+        using stmt = wrapped.prepare(query);
+        return await stmt.all(...params);
+      },
+      transaction: (fn) => inner.transaction(fn),
+      exclusive: (fn) => inner.exclusive(fn),
+      get inTransaction() {
+        return inner.inTransaction ?? false;
+      },
+      close: () => inner.close(),
+      [Symbol.asyncDispose]: () => inner.close(),
+    };
+
+    t.deepEqual(await getAppliedMigrations(wrapped), []);
+    t.equal(
+      liveStatements.size,
+      0,
+      'getAppliedMigrations finalized statement even on missing table',
+    );
+
+    const migrations = [
+      defineMigration({
+        id: '001_items',
+        up: 'CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)',
+        down: 'DROP TABLE items',
+      }),
+      defineMigration({
+        id: '002_seed',
+        up: ({ sql }) => sql`INSERT INTO items (id, label) VALUES (${1}, ${'alpha'})`,
+        down: ({ sql }) => sql`DELETE FROM items WHERE id = ${1}`,
+      }),
+    ];
+    await migrate(wrapped, migrations);
+    t.equal(liveStatements.size, 0, 'migrate finalized all statements including fragments');
+    t.equal((await getAppliedMigrations(wrapped)).length, 2);
+    t.equal(
+      liveStatements.size,
+      0,
+      'getAppliedMigrations finalized statement on populated history',
+    );
+
+    await t.rejects(
+      () =>
+        migrate(wrapped, [
+          ...migrations,
+          defineMigration({
+            id: '003_fail',
+            up: ({ sql }) => sql`INSERT INTO missing_table VALUES (${1})`,
+          }),
+        ]),
+      /no such table/i,
+    );
+    t.equal(liveStatements.size, 0, 'failed migration fragment statement was finalized');
+
+    await rollback(wrapped, migrations, { steps: 2 });
+    t.equal(liveStatements.size, 0, 'rollback finalized all statements');
+    t.ok(totalPrepared > 0, 'tracked statements were exercised');
+  });
+
+  it('creates applied_at as BIGINT so millisecond Date.now() fits in PostgreSQL', async (t) => {
+    const ddl: string[] = [];
+    const historyRows: DbRow[] = [];
+    const statement: DatabaseStatement = {
+      run: async (...params) => {
+        historyRows.push({
+          id: params[0] as string,
+          name: params[1] as string,
+          checksum: params[2] as string,
+          direction: params[3] as string,
+          // PostgreSQL decodes BIGINT (int8) columns as BigInt.
+          applied_at: BigInt(params[4] as number),
+          duration_ms: params[5] as number,
+        });
+        return { changes: 1 };
+      },
+      get: async () => undefined,
+      all: async () => historyRows,
+      iterate: async function* () {},
+      values: async () => [],
+      iterateValues: async function* () {},
+      columns: async () => [],
+      finalize() {},
+      [Symbol.dispose]() {},
+    };
+    const db: DatabaseConnection = {
+      driver: 'postgres',
+      exec: async (query) => {
+        ddl.push(String(query));
+      },
+      prepare: () => statement,
+      run: async (_query, ...params) => statement.run(...params),
+      get: async (_query, ...params) => statement.get(...params),
+      all: async (_query, ...params) => statement.all(...params),
+      transaction: (fn) => fn(),
+      exclusive: (fn) => fn(),
+      close: async () => {},
+      [Symbol.asyncDispose]: async () => {},
+    };
+
+    const applied = await migrate(db, [
+      defineMigration({ id: '001_init', up: 'CREATE TABLE t (id INT)', checksum: 'abc' }),
+    ]);
+    t.ok(
+      ddl.some((sqlText) => /applied_at\s+BIGINT\s+NOT\s+NULL/i.test(sqlText)),
+      `expected applied_at BIGINT NOT NULL in DDL: ${ddl.join('\n')}`,
+    );
+    t.ok(
+      applied[0]!.appliedAt > 2 ** 31 - 1,
+      'Date.now() exceeds 32-bit signed INTEGER max and requires BIGINT',
+    );
+    const active = await getAppliedMigrations(db);
+    t.equal(active.length, 1);
+    t.equal(active[0]!.appliedAt, applied[0]!.appliedAt, 'BIGINT applied_at round-trips');
   });
 });

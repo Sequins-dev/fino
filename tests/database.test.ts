@@ -1,5 +1,11 @@
 import { describe, it } from 'fino:test/test';
-import { Database, sql, type SqlFragment } from 'fino:database';
+import {
+  Database,
+  quoteIdentifier,
+  sql,
+  type DatabaseStatement,
+  type SqlFragment,
+} from 'fino:database';
 import { sqliteAvailable } from 'fino:database/sqlite';
 import { env } from 'fino:process';
 import type { DatabaseConnection } from 'fino:database';
@@ -74,6 +80,12 @@ describe('fino:database facade', () => {
   });
   it('rejects unsafe SQL identifiers', (t) => {
     t.throws(() => sql.identifier('users; DROP TABLE users'), /identifier/i);
+    t.equal(quoteIdentifier('users'), '"users"');
+    t.equal(quoteIdentifier('with "quotes"'), '"with ""quotes"""');
+    t.throws(() => quoteIdentifier(''), TypeError);
+    t.throws(() => quoteIdentifier('a\0b'), TypeError);
+    t.equal(quoteIdentifier('user id', { strict: true }), '"user id"');
+    t.throws(() => quoteIdentifier('with "quotes"', { strict: true }), TypeError);
   });
   it('recognizes SqlFragment values without relying on classes', (t) => {
     const fragment: SqlFragment = sql`SELECT ${1}`;
@@ -186,6 +198,117 @@ describe('fino:database facade', () => {
     t.deepEqual(order, ['section start', 'section end', 'count 3'], 'outside reads waited');
     t.equal(rows.length, 3, 'the iterator finished without holding the section');
     t.ok(!rows.includes(4), "the iterator never saw the section's uncommitted row");
+  });
+  it('serializes values(), iterateValues(), and columns() with an active transaction', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE t (name TEXT)');
+    await db.run('INSERT INTO t VALUES (?)', 'committed');
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const open = new Promise<void>((resolve) => (started = resolve));
+    const events: string[] = [];
+    const rolledBack = db
+      .transaction(async () => {
+        await db.run('INSERT INTO t VALUES (?)', 'uncommitted');
+        events.push('tx-open');
+        started();
+        await paused;
+        events.push('tx-abort');
+        throw new Error('abort');
+      })
+      .catch((error: Error) => error.message);
+    await open;
+    const valuesStmt = db.prepare('SELECT name FROM t ORDER BY name');
+    const iterStmt = db.prepare('SELECT name FROM t ORDER BY name');
+    const colsStmt = db.prepare('SELECT name FROM t');
+    try {
+      const valuesCall = valuesStmt.values().then((rows) => {
+        events.push('values');
+        return rows;
+      });
+      const iterCall = (async () => {
+        const out: unknown[][] = [];
+        for await (const row of iterStmt.iterateValues()) {
+          if (out.length === 0) events.push('iterateValues');
+          out.push(row);
+        }
+        return out;
+      })();
+      const colsCall = colsStmt.columns().then((cols) => {
+        events.push('columns');
+        return cols;
+      });
+      await delay(15);
+      t.deepEqual(
+        events,
+        ['tx-open'],
+        'values(), iterateValues(), and columns() wait while transaction is active',
+      );
+      release();
+      t.equal(await rolledBack, 'abort');
+      const [valuesRows, iterRows, cols] = await Promise.all([valuesCall, iterCall, colsCall]);
+      t.deepEqual(valuesRows, [['committed']], 'values() never observed uncommitted row');
+      t.deepEqual(iterRows, [['committed']], 'iterateValues() never observed uncommitted row');
+      t.equal(cols[0]!.name, 'name', 'columns() resolved after transaction settled');
+      t.ok(
+        events.indexOf('tx-abort') < events.indexOf('values') &&
+          events.indexOf('tx-abort') < events.indexOf('iterateValues') &&
+          events.indexOf('tx-abort') < events.indexOf('columns'),
+        'all three completed after the transaction rolled back',
+      );
+    } finally {
+      valuesStmt.finalize();
+      iterStmt.finalize();
+      colsStmt.finalize();
+    }
+  });
+  it('finalizes prepared statements automatically with using disposal', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE t (id INTEGER, name TEXT)');
+    await db.run('INSERT INTO t VALUES (?, ?)', 1, 'Ada');
+    let plainRef: DatabaseStatement | undefined;
+    {
+      using stmt = db.prepare('SELECT name FROM t WHERE id = ?');
+      plainRef = stmt;
+      t.equal((await stmt.get(1))!.name, 'Ada');
+    }
+    await t.rejects(
+      () => plainRef!.get(1),
+      /finalized/i,
+      'plain statement finalized on scope exit',
+    );
+
+    let fragmentRef: DatabaseStatement | undefined;
+    await t.rejects(async () => {
+      using stmt = db.prepare(sql`SELECT name FROM t WHERE id = ${1}`);
+      fragmentRef = stmt;
+      t.equal((await stmt.get())!.name, 'Ada');
+      throw new Error('boom');
+    }, /boom/);
+    await t.rejects(
+      () => fragmentRef!.get(),
+      /finalized/i,
+      'fragment statement finalized even when scope throws',
+    );
+  });
+  it('provides one-shot run(), get(), all(), and fragment exec() without leaking statements', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)');
+    const inserted = await db.run('INSERT INTO t (name) VALUES (?)', 'Ada');
+    t.equal(inserted.changes, 1);
+    await db.exec(sql`INSERT INTO t (name) VALUES (${'Grace'})`);
+    t.equal((await db.get('SELECT name FROM t WHERE name = :name', { name: 'Ada' }))!.name, 'Ada');
+    t.equal(await db.get('SELECT name FROM t WHERE name = ?', 'Missing'), undefined);
+    const rows = await db.all(sql`SELECT name FROM t ORDER BY name`);
+    t.deepEqual(
+      rows.map((row) => row.name),
+      ['Ada', 'Grace'],
+    );
+    await t.rejects(() => db.run('INSERT INTO missing_table VALUES (?)', 1), /no such table/i);
+    await t.rejects(() => db.get('SELECT * FROM missing_table'), /no such table/i);
+    await t.rejects(() => db.all('SELECT * FROM missing_table'), /no such table/i);
+    await t.rejects(() => db.exec(sql`INSERT INTO missing_table VALUES (${1})`), /no such table/i);
   });
 });
 

@@ -1,5 +1,13 @@
 import { describe, it } from 'fino:test/test';
-import { Database, sqliteAvailable, vec, vecDecode } from 'fino:database/sqlite';
+import {
+  Database,
+  SqliteBusyError,
+  SqliteError,
+  isSqliteBusyError,
+  sqliteAvailable,
+  vec,
+  vecDecode,
+} from 'fino:database/sqlite';
 import { DiskFileSystem } from 'fino:file';
 import { env } from 'fino:process';
 import { topic } from 'fino:context/topic';
@@ -583,5 +591,18 @@ describe('fino:database/sqlite — vector helpers', () => {
     t.equal(decoded.length, 3, 'correct length');
     t.ok(Math.abs(decoded[0]! - 1.5) < 1e-6, 'first element');
     t.ok(Math.abs(decoded[1]! - -2.5) < 1e-6, 'second element');
+  });
+  it('isSqliteBusyError() identifies SqliteBusyError and extended SQLITE_BUSY codes', (t) => {
+    t.equal(isSqliteBusyError(new SqliteBusyError('locked', 5)), true);
+    t.equal(isSqliteBusyError(new SqliteBusyError('locked', 261)), true);
+    t.equal(isSqliteBusyError(Object.assign(new Error('locked'), { code: 5 })), true);
+    t.equal(isSqliteBusyError(Object.assign(new Error('locked'), { code: 261 })), true);
+    t.equal(isSqliteBusyError(Object.assign(new Error('locked'), { code: 517 })), true);
+    t.equal(isSqliteBusyError(new SqliteError('err', 1)), false);
+    t.equal(isSqliteBusyError(Object.assign(new Error('pg'), { code: '40P01' })), false);
+    t.equal(isSqliteBusyError(Object.assign(new Error('float'), { code: 5.5 })), false);
+    t.equal(isSqliteBusyError(new Error('plain')), false);
+    t.equal(isSqliteBusyError(null), false);
+    t.equal(isSqliteBusyError(undefined), false);
   });
 });
