@@ -643,6 +643,15 @@
       "internal:ai/telemetry-topics": [
         "./js/ai/telemetry-topics.ts"
       ],
+      "internal:archive/extract": [
+        "./js/internal/archive/extract.ts"
+      ],
+      "internal:archive/tar": [
+        "./js/internal/archive/tar.ts"
+      ],
+      "internal:archive/zip": [
+        "./js/internal/archive/zip.ts"
+      ],
       "internal:batch-queue": [
         "./js/internal/batch-queue.ts"
       ],
@@ -1372,6 +1381,9 @@
       "internal:net/http/h1": [
         "./js/net/http/h1.ts"
       ],
+      "internal:net/http/h1-wire": [
+        "./js/internal/net/http/h1-wire.ts"
+      ],
       "internal:net/http/h2": [
         "./js/net/http/h2.ts"
       ],
@@ -1408,8 +1420,17 @@
       "internal:net/http/h3/webtransport": [
         "./js/internal/net/http/h3/webtransport.ts"
       ],
+      "internal:net/http/headers": [
+        "./js/internal/net/http/headers.ts"
+      ],
+      "internal:net/http/message": [
+        "./js/internal/net/http/message.ts"
+      ],
       "internal:net/http/mime": [
         "./js/internal/net/http/mime.ts"
+      ],
+      "internal:net/http/openapi": [
+        "./js/internal/net/http/openapi.ts"
       ],
       "internal:net/http/pool": [
         "./js/internal/net/http/pool.ts"
@@ -1426,6 +1447,9 @@
       "internal:net/http/session": [
         "./js/net/http/session.ts"
       ],
+      "internal:net/http/static-files": [
+        "./js/internal/net/http/static-files.ts"
+      ],
       "internal:net/http/stream": [
         "./js/internal/net/http/stream.ts"
       ],
@@ -1437,6 +1461,9 @@
       ],
       "internal:net/http/wire": [
         "./js/net/http/index.ts"
+      ],
+      "internal:net/http/ws-codec": [
+        "./js/internal/net/http/ws-codec.ts"
       ],
       "internal:net/provider": [
         "./js/internal/net/provider.ts"
@@ -1482,6 +1509,9 @@
       ],
       "internal:net/quic/types": [
         "./js/internal/net/quic/types.ts"
+      ],
+      "internal:net/raw-socket": [
+        "./js/internal/net/raw-socket.ts"
       ],
       "internal:net/simulated-provider": [
         "./js/internal/net/simulated-provider.ts"
@@ -1848,6 +1878,12 @@
       ],
       "internal:stream": [
         "./js/internal/stream.ts"
+      ],
+      "internal:stream/core": [
+        "./js/internal/stream/core.ts"
+      ],
+      "internal:stream/fd": [
+        "./js/internal/stream/fd.ts"
       ],
       "internal:stream/text": [
         "./js/internal/stream/text.ts"

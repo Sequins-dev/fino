@@ -52,6 +52,7 @@
  * - W3C Subresource Integrity: https://www.w3.org/TR/SRI/
  */
 import { decodeBase64 } from 'fino:bytes';
+import { bytesIterable } from 'internal:stream';
 import type { QuicConnection } from 'fino:net/quic';
 import { Request, Response, Headers, buildWireResponse } from 'internal:net/http/wire';
 import {
@@ -263,21 +264,6 @@ function _normalizeFetchMethod(method: string): string {
   return /^(delete|get|head|options|post|put)$/i.test(method) ? method.toUpperCase() : method;
 }
 
-function _singleChunkBody(bytes: Uint8Array): AsyncIterable<Uint8Array> {
-  return {
-    [Symbol.asyncIterator]() {
-      let sent = false;
-      return {
-        next() {
-          if (sent) return Promise.resolve({ done: true, value: undefined });
-          sent = true;
-          return Promise.resolve({ done: false, value: bytes });
-        },
-      };
-    },
-  };
-}
-
 function _parseBlobRange(range: string, size: number): { start: number; end: number } {
   const match = /^bytes[ \t]*=[ \t]*(?:(\d+)[ \t]*-[ \t]*(\d*)|-[ \t]*(\d+))[ \t]*$/.exec(range);
   if (match === null) throw new TypeError('fetch: invalid blob URL Range header');
@@ -332,7 +318,7 @@ function _fetchBlobURL(
       status: 206,
       statusText: '',
       headers: responseHeaders,
-      body: _singleChunkBody(body),
+      body: bytesIterable(body),
       url,
       type: 'basic',
       redirected: false,
@@ -343,7 +329,7 @@ function _fetchBlobURL(
     status: 200,
     statusText: '',
     headers: responseHeaders,
-    body: _singleChunkBody(bytes),
+    body: bytesIterable(bytes),
     url,
     type: 'basic',
     redirected: false,
@@ -399,7 +385,7 @@ function _fetchDataURL(url: string, method: string): Response {
     status: 200,
     statusText: 'OK',
     headers: new Headers({ 'content-type': mime }),
-    body: _singleChunkBody(body),
+    body: bytesIterable(body),
     url,
     type: 'basic',
     redirected: false,

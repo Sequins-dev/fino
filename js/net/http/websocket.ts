@@ -104,12 +104,9 @@
  * - WebSocket Compression Extensions: https://www.rfc-editor.org/rfc/rfc7692
  */
 import { SerialExecutor } from 'internal:serial-executor';
-import { patchWebIdlInterface } from 'internal:globals/webidl';
 import { DOMException } from '../../globals/encoding.ts';
-import { encodeBase64 } from 'fino:bytes';
 import { encodeUtf8 } from 'internal:encoding';
-import { digest } from '../../internal/openssl.ts';
-import { Headers, _headerTokenList, _parseHeaders, _parseResponseLine } from './index.ts';
+import { Headers, _headerTokenList } from './index.ts';
 import { Socket } from '../socket.ts';
 import { dial } from 'internal:net/connect';
 import * as loop from '../../internal/runtime/loop.ts';
@@ -117,71 +114,36 @@ import { EventTarget, Event } from '../../globals/eventtarget.ts';
 import { MessageEvent } from '../../globals/messaging.ts';
 import { URL } from '../../globals/url.ts';
 import { Blob } from '../../globals/blob.ts';
-import { crypto } from '../../globals/crypto.ts';
 import { ZlibRawMessageInflater } from '../../internal/compress/zlib.ts';
 import { BufferedBytesReader, type BytesReader, type BytesWriter } from '../../internal/stream.ts';
 import type { ConnectionTakeover } from 'internal:net/http/driver';
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-const CONNECTING = 0;
-const OPEN = 1;
-const CLOSING = 2;
-const CLOSED = 3;
-const OP_CONTINUATION = 0;
-const OP_TEXT = 1;
-const OP_BINARY = 2;
-const OP_CLOSE = 8;
-const OP_PING = 9;
-const OP_PONG = 10;
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const DEFAULT_MAX_PAYLOAD = 16 * 1024 * 1024;
-const CLOSE_TIMEOUT_MS = 5e3;
-function _validReceivedCloseCode(code: number): boolean {
-  if (code < 1e3 || code > 4999) return false;
-  if (code === 1004 || code === 1005 || code === 1006 || code === 1015) return false;
-  if (code >= 1016 && code <= 2999) return false;
-  return true;
-}
-function _validApplicationCloseCode(code: number): boolean {
-  return code === 1e3 || (code >= 3e3 && code <= 4999);
-}
-function _webSocketBaseUrl(): string | undefined {
-  const location = (
-    globalThis as {
-      location?: unknown;
-    }
-  ).location;
-  if (location === undefined || location === null) return undefined;
-  return String(location);
-}
-function _webSocketSyntaxError(message: string): DOMException {
-  return new DOMException(message, 'SyntaxError');
-}
-function _parseWebSocketUrl(input: string | URL): URL {
-  const raw = String(input);
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*[\u0000-\u0020]/.test(raw)) {
-    throw _webSocketSyntaxError('The WebSocket URL is invalid');
-  }
-  if (raw.includes('#')) {
-    throw _webSocketSyntaxError('The URL contains a fragment identifier');
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(raw, _webSocketBaseUrl());
-  } catch {
-    throw _webSocketSyntaxError('The WebSocket URL is invalid');
-  }
-  if (parsed.protocol === 'http:') parsed = new URL(parsed.href.replace(/^http:/, 'ws:'));
-  else if (parsed.protocol === 'https:') parsed = new URL(parsed.href.replace(/^https:/, 'wss:'));
-  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-    throw _webSocketSyntaxError("The URL's scheme must be either 'ws' or 'wss'");
-  }
-  return parsed;
-}
-// ---------------------------------------------------------------------------
-// Event classes (CloseEvent, ErrorEvent — MessageEvent imported from shared module)
-// ---------------------------------------------------------------------------
+import {
+  CLOSE_TIMEOUT_MS,
+  DEFAULT_MAX_PAYLOAD,
+  OP_BINARY,
+  OP_CLOSE,
+  OP_CONTINUATION,
+  OP_PING,
+  OP_PONG,
+  OP_TEXT,
+  WS_CLOSED as CLOSED,
+  WS_CLOSING as CLOSING,
+  WS_CONNECTING as CONNECTING,
+  WS_OPEN as OPEN,
+  acceptHash,
+  encodeFrame,
+  handshakeKey,
+  hasPerMessageDeflateOffer,
+  maskInPlace,
+  parseWebSocketUrl,
+  perMessageDeflateResponse,
+  readUpgradeResponse,
+  validApplicationCloseCode,
+  validReceivedCloseCode,
+  webSocketSyntaxError,
+} from '../../internal/net/http/ws-codec.ts';
+import { CloseEvent, ErrorEvent } from '../../globals/websocket.ts';
+
 /**
  * Web-compatible message event used for WebSocket `message` events.
  *
@@ -193,194 +155,7 @@ function _parseWebSocketUrl(input: string | URL): URL {
  * ```
  */
 export { MessageEvent };
-interface CloseEventInit {
-  code?: number;
-  reason?: string;
-  wasClean?: boolean;
-}
-/**
- * WebSocket close event carrying close code, reason, and cleanliness.
- *
- * Instances are dispatched for both protocol close handshakes and local
- * teardown. Code `1006` may be used internally to report abnormal closure.
- *
- * ```ts no_run
- * ws.onclose = (event) => console.log(event.code, event.reason, event.wasClean);
- * ```
- */
-export class CloseEvent extends Event {
-  /**
-   * Private property `#code` used by `CloseEvent`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #code = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#code;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #code: number;
-  /**
-   * Private property `#reason` used by `CloseEvent`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #reason = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#reason;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #reason: string;
-  /**
-   * Private property `#wasClean` used by `CloseEvent`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #wasClean = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#wasClean;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #wasClean: boolean;
-  /**
-   * Create a close event.
-   *
-   * Missing fields default to code `0`, empty reason, and `wasClean: false`.
-   *
-   * ```ts no_run
-   * const event = new CloseEvent('close', { code: 1000, reason: 'done', wasClean: true });
-   * ```
-   */
-  constructor(type: string, init?: CloseEventInit) {
-    super(type);
-    this.#code = init?.code ?? 0;
-    this.#reason = init?.reason ?? '';
-    this.#wasClean = init?.wasClean ?? false;
-  }
-  /** Close status code.
-   *
-   * ```ts no_run
-   * console.log(event.code);
-   * ```
-   */
-  get code() {
-    return this.#code;
-  }
-  /** UTF-8 close reason string.
-   *
-   * ```ts no_run
-   * console.log(event.reason);
-   * ```
-   */
-  get reason() {
-    return this.#reason;
-  }
-  /** Whether the close handshake completed cleanly.
-   *
-   * ```ts no_run
-   * console.log(event.wasClean);
-   * ```
-   */
-  get wasClean() {
-    return this.#wasClean;
-  }
-}
-/**
- * WebSocket error event carrying the underlying error value when available.
- *
- * The `error` value may be any thrown value, or `null` when no concrete error
- * was captured.
- *
- * ```ts no_run
- * ws.onerror = (event) => console.log(event.error);
- * ```
- */
-export class ErrorEvent extends Event {
-  /**
-   * Private property `#error` used by `ErrorEvent`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #error = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#error;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #error: unknown;
-  /**
-   * Create an error event.
-   *
-   * ```ts no_run
-   * const event = new ErrorEvent('error', { error: new Error('failed') });
-   * ```
-   */
-  constructor(
-    type: string,
-    init?: {
-      error?: unknown;
-    },
-  ) {
-    super(type);
-    this.#error = init?.error ?? null;
-  }
-  /** Underlying error value, or `null`.
-   *
-   * ```ts no_run
-   * console.log(event.error);
-   * ```
-   */
-  get error() {
-    return this.#error;
-  }
-}
-interface WebSocketErrorInit {
-  closeCode?: number | null;
-  reason?: string;
-}
+export { CloseEvent, ErrorEvent, WebSocket } from '../../globals/websocket.ts';
 /**
  * Error object used by the tentative WebSocket stream API.
  *
@@ -393,6 +168,10 @@ interface WebSocketErrorInit {
  * console.log(error.name, error.closeCode, error.reason);
  * ```
  */
+interface WebSocketErrorInit {
+  closeCode?: number | null;
+  reason?: string;
+}
 export class WebSocketError extends DOMException {
   #closeCode: number | null;
   #reason: string;
@@ -414,11 +193,11 @@ export class WebSocketError extends DOMException {
           ? null
           : 1e3
         : Number(init.closeCode);
-    if (closeCode !== null && !_validApplicationCloseCode(closeCode)) {
+    if (closeCode !== null && !validApplicationCloseCode(closeCode)) {
       throw new DOMException('Invalid WebSocket close code: ' + closeCode, 'InvalidAccessError');
     }
     if (encodeUtf8(reason).byteLength > 123) {
-      throw _webSocketSyntaxError('WebSocket close reason exceeds 123 UTF-8 bytes');
+      throw webSocketSyntaxError('WebSocket close reason exceeds 123 UTF-8 bytes');
     }
     super(String(message), 'WebSocketError');
     this.#closeCode = closeCode;
@@ -462,134 +241,7 @@ export interface WebSocketMessage {
    */
   data: string | Uint8Array;
 }
-// ---------------------------------------------------------------------------
-const UPGRADE_HEADER_END = new Uint8Array([13, 10, 13, 10]);
-const MAX_UPGRADE_HEADER_BYTES = 1 << 20;
-// ---------------------------------------------------------------------------
-// Internal: frame helpers
-// ---------------------------------------------------------------------------
-/**
- *  XOR-mask data in-place using a 4-byte masking key. */
-function _maskInPlace(data: Uint8Array, key: Uint8Array): void {
-  for (let i = 0; i < data.length; i++) {
-    data[i]! ^= key[i & 3]!;
-  }
-}
-/**
- * Encode a single WebSocket frame from an opcode and raw payload bytes.
- *
- * `mask` selects the wire form: true for client→server frames (masked with a
- * fresh random 4-byte key), false for server→client frames. `fin` defaults to
- * true for single-frame messages; pass false for fragment continuation. `rsv`
- * carries extension bits (e.g. RSV1 for permessage-deflate).
- */
-function _encodeFrame(
-  opcode: number,
-  payload: Uint8Array,
-  mask: boolean,
-  fin: boolean = true,
-  rsv: number = 0,
-): Uint8Array {
-  const len = payload.byteLength;
-  let headerLen = 2;
-  if (len > 65535) headerLen += 8;
-  else if (len > 125) headerLen += 2;
-  if (mask) headerLen += 4;
-  const frame = new Uint8Array(headerLen + len);
-  frame[0] = (fin ? 128 : 0) | (rsv & 112) | (opcode & 15);
-  let pos = 2;
-  if (len <= 125) {
-    frame[1] = (mask ? 128 : 0) | len;
-    pos = 2;
-  } else if (len <= 65535) {
-    frame[1] = (mask ? 128 : 0) | 126;
-    frame[2] = (len >>> 8) & 255;
-    frame[3] = len & 255;
-    pos = 4;
-  } else {
-    frame[1] = (mask ? 128 : 0) | 127;
-    // 64-bit big-endian length (JS numbers are safe up to 2^53)
-    const hi = Math.floor(len / 4294967296);
-    const lo = len >>> 0;
-    frame[2] = (hi >>> 24) & 255;
-    frame[3] = (hi >>> 16) & 255;
-    frame[4] = (hi >>> 8) & 255;
-    frame[5] = hi & 255;
-    frame[6] = (lo >>> 24) & 255;
-    frame[7] = (lo >>> 16) & 255;
-    frame[8] = (lo >>> 8) & 255;
-    frame[9] = lo & 255;
-    pos = 10;
-  }
-  if (mask) {
-    const maskKey = new Uint8Array(4);
-    crypto.getRandomValues(maskKey);
-    frame[pos] = maskKey[0]!;
-    frame[pos + 1] = maskKey[1]!;
-    frame[pos + 2] = maskKey[2]!;
-    frame[pos + 3] = maskKey[3]!;
-    pos += 4;
-    frame.set(payload, pos);
-    for (let i = 0; i < len; i++) frame[pos + i]! ^= maskKey[i & 3]!;
-  } else {
-    frame.set(payload, pos);
-  }
-  return frame;
-}
-// ---------------------------------------------------------------------------
-// Internal: handshake helpers
-// ---------------------------------------------------------------------------
-/**
- *  Generate a random 16-byte base64-encoded WebSocket handshake key. */
-function _handshakeKey(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return encodeBase64(bytes);
-}
-/**
- *  Compute the Sec-WebSocket-Accept header value for a given Sec-WebSocket-Key. */
-function _acceptHash(key: string): string {
-  const combined = encodeUtf8(key + WS_GUID);
-  return encodeBase64(digest('sha-1', combined));
-}
-function _hasPerMessageDeflateOffer(header: string | null): boolean {
-  if (!header) return false;
-  for (const offer of header.split(',')) {
-    const name = offer.split(';', 1)[0]!.trim().toLowerCase();
-    if (name === 'permessage-deflate') return true;
-  }
-  return false;
-}
-function _perMessageDeflateResponse(header: string | null): string {
-  if (!_hasPerMessageDeflateOffer(header)) return '';
-  return 'permessage-deflate; server_no_context_takeover; client_no_context_takeover';
-}
-/**
- * Read HTTP response headers from `reader` through the `\r\n\r\n` terminator.
- *
- * Because `BufferedBytesReader.readUntil()` leaves any bytes received past
- * `\r\n\r\n` in the reader's buffer, WebSocket frames arriving in the same TCP
- * segment as the 101 response remain available to the frame reader.
- */
-async function _readUpgradeResponse(reader: BufferedBytesReader): Promise<{
-  status: number;
-  headers: Map<string, string>;
-}> {
-  const rawHeaders = await reader.readUntil(UPGRADE_HEADER_END, MAX_UPGRADE_HEADER_BYTES);
-  if (rawHeaders === null) throw new Error('Connection closed during WebSocket handshake');
-  // Parse status line and headers through the shared scanner-backed HTTP
-  // parser used by the regular HTTP/1 path.
-  const parsed = _parseHeaders(rawHeaders);
-  const { status } = _parseResponseLine(parsed.firstLine);
-  const headers = new Map<string, string>();
-  for (const [name, value] of parsed.headers) {
-    headers.set(name, value);
-  }
-  return {
-    status,
-    headers,
-  };
-}
+
 // ---------------------------------------------------------------------------
 // WebSocketConnection options interfaces
 // ---------------------------------------------------------------------------
@@ -724,184 +376,16 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    */
   readonly compatibleProtocols: ReadonlySet<string> = new Set(['http/1.1']);
   // ── State ──────────────────────────────────────────────────────────────────
-  /**
-   * Private property `#role` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #role = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#role;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #role: 'client' | 'server' = 'client';
-  /**
-   * Private property `#readyState` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #readyState = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#readyState;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #readyState: number = CONNECTING;
-  /**
-   * Private property `#url` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #url = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#url;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #url: string = '';
-  /**
-   * Private property `#protocol` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #protocol = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#protocol;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #protocol: string = '';
-  /**
-   * Private property `#extensions` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #extensions = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#extensions;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #extensions: string = '';
   #perMessageDeflate: boolean = false;
   #perMessageInflater: ZlibRawMessageInflater | null = null;
-  /**
-   * Private property `#maxPayloadSize` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #maxPayloadSize = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#maxPayloadSize;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #maxPayloadSize: number = DEFAULT_MAX_PAYLOAD;
-  /**
-   * Private property `#ownsSocket` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #ownsSocket = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#ownsSocket;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #ownsSocket: boolean = false;
   // ── I/O ────────────────────────────────────────────────────────────────────
-  /**
-   * Private property `#rawReader` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #rawReader = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#rawReader;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #rawReader: BufferedBytesReader | null = null;
   /**
    * Cancellation for connect work that precedes a socket -- currently the DNS
@@ -912,344 +396,29 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    * @internal
    */
   readonly #connectAbort: AbortController = new AbortController();
-  /**
-   * Private property `#rawWriter` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #rawWriter = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#rawWriter;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #rawWriter: BytesWriter | null = null;
-  /**
-   * Private property `#socket` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #socket = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#socket;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #socket: Socket | null = null;
   // Serialised write queue: each enqueued fn runs after the previous one.
-  /**
-   * Private property `#writeQueue` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #writeQueue = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#writeQueue;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #writeQueue = new SerialExecutor();
   // Bytes currently buffered in the write queue (best-effort bufferedAmount).
-  /**
-   * Private property `#bufferedBytes` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #bufferedBytes = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#bufferedBytes;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #bufferedBytes: number = 0;
   // ── Handshake ──────────────────────────────────────────────────────────────
-  /**
-   * Private property `#handshakeBytes` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #handshakeBytes = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#handshakeBytes;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #handshakeBytes: Uint8Array | null = null;
   // ── Close state ────────────────────────────────────────────────────────────
-  /**
-   * Private property `#closeSent` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #closeSent = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#closeSent;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #closeSent: boolean = false;
-  /**
-   * Private property `#closeReceived` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #closeReceived = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#closeReceived;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #closeReceived: {
     code: number;
     reason: string;
   } | null = null;
-  /**
-   * Private property `#closeResolve` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #closeResolve = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#closeResolve;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #closeResolve: (() => void) | null = null;
-  /**
-   * Private property `#closePromise` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #closePromise = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#closePromise;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #closePromise: Promise<void> = Promise.resolve();
   // ── Async iterator ─────────────────────────────────────────────────────────
-  /**
-   * Private property `#msgQueue` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #msgQueue = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#msgQueue;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #msgQueue: WebSocketMessage[] = [];
-  /**
-   * Private property `#msgWaiters` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #msgWaiters = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#msgWaiters;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #msgWaiters: Array<(r: IteratorResult<WebSocketMessage>) => void> = [];
   // ── IDL attribute callbacks ─────────────────────────────────────────────────
-  /**
-   * Private property `#onopen` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onopen = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onopen;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #onopen: ((e: Event) => void) | null = null;
-  /**
-   * Private property `#onmessage` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onmessage = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onmessage;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #onmessage: ((e: MessageEvent) => void) | null = null;
-  /**
-   * Private property `#onerror` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onerror = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onerror;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #onerror: ((e: ErrorEvent) => void) | null = null;
-  /**
-   * Private property `#onclose` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onclose = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onclose;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #onclose: ((e: CloseEvent) => void) | null = null;
   // ---------------------------------------------------------------------------
   // Constructor (private — use static factories)
@@ -1674,8 +843,8 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       negotiated = opts.protocol;
     }
     // Compute accept hash
-    const acceptHash = _acceptHash(clientKey);
-    const negotiatedExtensions = _perMessageDeflateResponse(
+    const acceptValue = acceptHash(clientKey);
+    const negotiatedExtensions = perMessageDeflateResponse(
       req.headers.get('sec-websocket-extensions'),
     );
     // Build 101 response bytes
@@ -1684,7 +853,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       'Upgrade: websocket\r\n' +
       'Connection: Upgrade\r\n' +
       'Sec-WebSocket-Accept: ' +
-      acceptHash +
+      acceptValue +
       '\r\n';
     if (negotiated) resp += 'Sec-WebSocket-Protocol: ' + negotiated + '\r\n';
     if (negotiatedExtensions) resp += 'Sec-WebSocket-Extensions: ' + negotiatedExtensions + '\r\n';
@@ -1812,29 +981,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   // ---------------------------------------------------------------------------
   // Private: connection setup
   // ---------------------------------------------------------------------------
-  /**
-   * Private method `#doConnect` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #doConnect() {
-   *     return 'doConnect';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#doConnect();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   async #doConnect(
     parsed: InstanceType<typeof URL>,
     isWss: boolean,
@@ -1862,7 +1008,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       this.#socket = sock;
       [reader, writer] = sock.split();
       // Build upgrade request
-      const key = _handshakeKey();
+      const key = handshakeKey();
       const hostHeader = parsed.port ? `${hostname}:${parsed.port}` : hostname;
       let reqStr = `GET ${path} HTTP/1.1\r\n`;
       reqStr += `Host: ${hostHeader}\r\n`;
@@ -1888,7 +1034,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       // same TCP segment as the 101 headers for the frame pump.
       const bufferedReader = BufferedBytesReader.fromBytes(reader);
       reader = bufferedReader;
-      const { status, headers: respHeaders } = await _readUpgradeResponse(bufferedReader);
+      const { status, headers: respHeaders } = await readUpgradeResponse(bufferedReader);
       if (this.#readyState === CLOSED) return;
       if (status !== 101) {
         throw new Error('WebSocket handshake failed: server returned ' + status);
@@ -1897,12 +1043,12 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       if (upgradeHdr !== 'websocket') {
         throw new Error('WebSocket handshake failed: missing or invalid Upgrade header');
       }
-      const connHdr = respHeaders.get('connection');
+      const connHdr = respHeaders.get('connection') ?? null;
       if (!_headerTokenList(connHdr).some((t: string) => t.toLowerCase() === 'upgrade')) {
         throw new Error('WebSocket handshake failed: missing Connection: Upgrade');
       }
       const acceptHdr = respHeaders.get('sec-websocket-accept') ?? '';
-      if (acceptHdr !== _acceptHash(key)) {
+      if (acceptHdr !== acceptHash(key)) {
         throw new Error('WebSocket handshake failed: invalid Sec-WebSocket-Accept');
       }
       const serverProto = (respHeaders.get('sec-websocket-protocol') ?? '').trim();
@@ -1936,29 +1082,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       this.#teardown();
     }
   }
-  /**
-   * Transition to OPEN, dispatch 'open', and start the frame read pump.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #attach() {
-   *     return 'attach';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#attach();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #attach(): void {
     this.#readyState = OPEN;
     queueMicrotask(() => {
@@ -1970,24 +1093,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   // ---------------------------------------------------------------------------
   // Private: write queue
   // ---------------------------------------------------------------------------
-  /**
-   * Enqueue a write operation. Ensures frame atomicity across concurrent
-   * send() calls. Errors in individual frames propagate to the caller but
-   * do not break the queue for subsequent frames.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #enqueue() {
-   *     return 'enqueue';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#enqueue();
-   *   }
-   * }
-   * ```
-   */
   #enqueue(fn: () => Promise<void>, bytes: number = 0): Promise<void> {
     this.#bufferedBytes += bytes;
     return this.#writeQueue.run(async () => {
@@ -1998,61 +1103,15 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       }
     });
   }
-  /**
-   * Write a single WebSocket frame to the underlying writer.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #writeFrame() {
-   *     return 'writeFrame';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#writeFrame();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   async #writeFrame(opcode: number, payload: Uint8Array, mask?: boolean): Promise<void> {
     const shouldMask = mask !== undefined ? mask : this.#role === 'client';
-    const frame = _encodeFrame(opcode, payload, shouldMask);
+    const frame = encodeFrame(opcode, payload, shouldMask);
     await this.#rawWriter!.write(frame);
     await this.#rawWriter!.flush();
   }
   // ---------------------------------------------------------------------------
   // Private: read pump
   // ---------------------------------------------------------------------------
-  /**
-   * Private method `#readPump` used by `WebSocketConnection`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #readPump() {
-   *     return 'readPump';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#readPump();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   async #readPump(): Promise<void> {
     const reader = this.#rawReader!;
     // Fragment reassembly state
@@ -2158,7 +1217,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
         const payload = payloadLen > 0 ? await reader.readExactly(payloadLen) : new Uint8Array(0);
         if (payload === null) break;
         // Unmask
-        if (maskKey !== null) _maskInPlace(payload, maskKey);
+        if (maskKey !== null) maskInPlace(payload, maskKey);
         // ── Dispatch by opcode ──────────────────────────────────────────────
         if (opcode === OP_PING) {
           this.dispatchEvent(new Event('ping'));
@@ -2179,7 +1238,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
           }
           if (payload.byteLength >= 2) {
             code = (payload[0]! << 8) | payload[1]!;
-            if (!_validReceivedCloseCode(code)) {
+            if (!validReceivedCloseCode(code)) {
               await this.#failProtocol(1002, 'Invalid WebSocket close code: ' + code);
               break;
             }
@@ -2286,29 +1345,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   // ---------------------------------------------------------------------------
   // Private: close / error helpers
   // ---------------------------------------------------------------------------
-  /**
-   * Send a close frame and set the closeSent flag (used for protocol violations).
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #failProtocol() {
-   *     return 'failProtocol';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#failProtocol();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   async #failProtocol(code: number, reason: string): Promise<void> {
     if (this.#closeSent || this.#readyState === CLOSED) return;
     this.#closeSent = true;
@@ -2322,29 +1358,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       await this.#writeFrame(OP_CLOSE, payload, this.#role === 'client');
     } catch (_) {}
   }
-  /**
-   * Deliver a decoded message to event listeners and async iterators.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #deliverMessage() {
-   *     return 'deliverMessage';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#deliverMessage();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #deliverMessage(msg: WebSocketMessage): void {
     const e = new MessageEvent('message', { data: msg.data });
     this.dispatchEvent(e);
@@ -2357,29 +1370,6 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       this.#msgQueue.push(msg);
     }
   }
-  /**
-   * Drain all pending async iterator waiters with done=true.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #closeIterators() {
-   *     return 'closeIterators';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#closeIterators();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #closeIterators(): void {
     for (const resolve of this.#msgWaiters) {
       resolve({
@@ -2389,56 +1379,10 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     }
     this.#msgWaiters = [];
   }
-  /**
-   * Dispatch an error event.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #fireError() {
-   *     return 'fireError';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#fireError();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #fireError(err?: unknown): void {
     const e = new ErrorEvent('error', { error: err });
     this.dispatchEvent(e);
   }
-  /**
-   * Final cleanup: transition to CLOSED, fire 'close', resolve the done promise.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #teardown() {
-   *     return 'teardown';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#teardown();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #teardown(): void {
     const alreadyClosed = this.#readyState === CLOSED;
     this.#readyState = CLOSED;
@@ -2478,491 +1422,3 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     }
   }
 }
-// ---------------------------------------------------------------------------
-// WebSocket — WHATWG spec-compliant facade
-// ---------------------------------------------------------------------------
-/**
- * WHATWG-compatible WebSocket facade.
- *
- * For server-side or lower-level control, use `WebSocketConnection` directly.
- * This facade intentionally does not buffer `send()` calls before `OPEN`.
- * Client connections do not offer extensions by default, and use the HTTP/1.1
- * Upgrade path provided by `WebSocketConnection`; HTTP/2 and HTTP/3 WebSocket
- * transports are deferred.
- *
- * ```ts no_run
- * const ws = new WebSocket('wss://example.com/ws', ['chat.v1']);
- * ws.onopen = () => ws.send('hello');
- * ```
- *
- * WebSocket API standard: https://websockets.spec.whatwg.org/
- */
-export class WebSocket extends EventTarget {
-  /** Ready state before the handshake completes.
-   *
-   * ```ts no_run
-   * if (ws.readyState === WebSocket.CONNECTING) console.log('connecting');
-   * ```
-   */
-  static readonly CONNECTING = CONNECTING;
-  /** Ready state while messages can be sent.
-   *
-   * ```ts no_run
-   * if (ws.readyState === WebSocket.OPEN) ws.send('hello');
-   * ```
-   */
-  static readonly OPEN = OPEN;
-  /** Ready state after close has started.
-   *
-   * ```ts no_run
-   * if (ws.readyState === WebSocket.CLOSING) console.log('closing');
-   * ```
-   */
-  static readonly CLOSING = CLOSING;
-  /** Ready state after the connection is closed.
-   *
-   * ```ts no_run
-   * if (ws.readyState === WebSocket.CLOSED) console.log('closed');
-   * ```
-   */
-  static readonly CLOSED = CLOSED;
-  /**
-   * Private property `#conn` used by `WebSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #conn = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#conn;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #conn: WebSocketConnection;
-  /**
-   * Private property `#binaryType` used by `WebSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #binaryType = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#binaryType;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #binaryType: 'blob' | 'arraybuffer' = 'blob';
-  /**
-   * Private property `#onopen` used by `WebSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onopen = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onopen;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #onopen: ((e: Event) => void) | null = null;
-  /**
-   * Private property `#onmessage` used by `WebSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onmessage = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onmessage;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #onmessage: ((e: MessageEvent) => void) | null = null;
-  /**
-   * Private property `#onerror` used by `WebSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onerror = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onerror;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #onerror: ((e: ErrorEvent) => void) | null = null;
-  /**
-   * Private property `#onclose` used by `WebSocket`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onclose = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onclose;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
-  #onclose: ((e: CloseEvent) => void) | null = null;
-  /**
-   * Create a WebSocket and immediately start connecting.
-   *
-   * `http:` and `https:` inputs are converted to `ws:` and `wss:`. Relative URLs
-   * resolve against `globalThis.location`. URL parse failures, unsupported
-   * schemes, fragments, and duplicate requested protocols throw synchronously.
-   *
-   * ```ts no_run
-   * const ws = new WebSocket('wss://example.com/chat', 'chat.v1');
-   * ```
-   */
-  constructor(url: string | URL, protocols?: string | string[]) {
-    super();
-    const parsed = _parseWebSocketUrl(url);
-    this.#conn = WebSocketConnection.connect(parsed, protocols !== undefined ? { protocols } : {});
-    // Forward events from the underlying connection
-    const self = this;
-    this.#conn.addEventListener('open', function wsOpen(e: Event) {
-      const fwd = new Event('open');
-      self.dispatchEvent(fwd);
-    });
-    this.#conn.addEventListener('message', function wsMessage(e: Event) {
-      const me = e as MessageEvent;
-      let data = me.data;
-      // Apply binaryType conversion for binary (Uint8Array) data.
-      // Default binaryType is 'blob'; 'arraybuffer' delivers a plain ArrayBuffer.
-      if (data instanceof Uint8Array) {
-        if (self.#binaryType === 'blob') {
-          data = new Blob([data]);
-        } else {
-          // 'arraybuffer': copy into an independent ArrayBuffer
-          data = data.slice().buffer as ArrayBuffer;
-        }
-      }
-      const fwd = new MessageEvent('message', { data });
-      self.dispatchEvent(fwd);
-    });
-    this.#conn.addEventListener('error', function wsError(e: Event) {
-      const fwd = new ErrorEvent('error', { error: (e as ErrorEvent).error });
-      self.dispatchEvent(fwd);
-    });
-    this.#conn.addEventListener('close', function wsClose(e: Event) {
-      const ce = e as CloseEvent;
-      const fwd = new CloseEvent('close', {
-        code: ce.code,
-        reason: ce.reason,
-        wasClean: ce.wasClean,
-      });
-      self.dispatchEvent(fwd);
-    });
-  }
-  // ── Getters ──────────────────────────────────────────────────────────────────
-  /** WebSocket URL string.
-   *
-   * ```ts no_run
-   * console.log(ws.url);
-   * ```
-   */
-  get url(): string {
-    return this.#conn.url;
-  }
-  /** Current ready state.
-   *
-   * ```ts no_run
-   * console.log(ws.readyState);
-   * ```
-   */
-  get readyState(): number {
-    return this.#conn.readyState;
-  }
-  /** Best-effort bytes queued for sending.
-   *
-   * ```ts no_run
-   * console.log(ws.bufferedAmount);
-   * ```
-   */
-  get bufferedAmount(): number {
-    return this.#conn.bufferedAmount;
-  }
-  /** Negotiated extensions, currently an empty string.
-   *
-   * ```ts no_run
-   * console.log(ws.extensions);
-   * ```
-   */
-  get extensions(): string {
-    return this.#conn.extensions;
-  }
-  /** Negotiated subprotocol, or an empty string.
-   *
-   * ```ts no_run
-   * console.log(ws.protocol);
-   * ```
-   */
-  get protocol(): string {
-    return this.#conn.protocol;
-  }
-  /** Binary message conversion mode.
-   *
-   * Defaults to `blob`. Set to `arraybuffer` to receive binary messages as
-   * ArrayBuffer values.
-   *
-   * ```ts no_run
-   * ws.binaryType = 'arraybuffer';
-   * ```
-   */
-  get binaryType(): 'blob' | 'arraybuffer' {
-    return this.#binaryType;
-  }
-  /** Set binary message conversion mode.
-   *
-   * Throws `TypeError` for values other than `blob` or `arraybuffer`.
-   *
-   * ```ts no_run
-   * ws.binaryType = 'blob';
-   * ```
-   */
-  set binaryType(v: 'blob' | 'arraybuffer') {
-    if (v !== 'blob' && v !== 'arraybuffer') {
-      throw new TypeError('binaryType must be "blob" or "arraybuffer"');
-    }
-    this.#binaryType = v;
-  }
-  /** Callback for `open` events.
-   *
-   * ```ts no_run
-   * ws.onopen = () => ws.send('hello');
-   * ```
-   */
-  get onopen() {
-    return this.#onopen;
-  }
-  /** Callback for `message` events.
-   *
-   * ```ts no_run
-   * ws.onmessage = (event) => console.log(event.data);
-   * ```
-   */
-  get onmessage() {
-    return this.#onmessage;
-  }
-  /** Callback for `error` events.
-   *
-   * ```ts no_run
-   * ws.onerror = (event) => console.log(event.error);
-   * ```
-   */
-  get onerror() {
-    return this.#onerror;
-  }
-  /** Callback for `close` events.
-   *
-   * ```ts no_run
-   * ws.onclose = (event) => console.log(event.code);
-   * ```
-   */
-  get onclose() {
-    return this.#onclose;
-  }
-  /** Set the `open` callback, or `null` to clear it.
-   *
-   * ```ts no_run
-   * ws.onopen = null;
-   * ```
-   */
-  set onopen(fn: ((e: Event) => void) | null) {
-    if (this.#onopen !== null) this.removeEventListener('open', this.#onopen as any);
-    this.#onopen = typeof fn === 'function' ? fn : null;
-    if (this.#onopen !== null) this.addEventListener('open', this.#onopen as any);
-  }
-  /** Set the `message` callback, or `null` to clear it.
-   *
-   * ```ts no_run
-   * ws.onmessage = null;
-   * ```
-   */
-  set onmessage(fn: ((e: MessageEvent) => void) | null) {
-    if (this.#onmessage !== null) this.removeEventListener('message', this.#onmessage as any);
-    this.#onmessage = typeof fn === 'function' ? fn : null;
-    if (this.#onmessage !== null) this.addEventListener('message', this.#onmessage as any);
-  }
-  /** Set the `error` callback, or `null` to clear it.
-   *
-   * ```ts no_run
-   * ws.onerror = null;
-   * ```
-   */
-  set onerror(fn: ((e: ErrorEvent) => void) | null) {
-    if (this.#onerror !== null) this.removeEventListener('error', this.#onerror as any);
-    this.#onerror = typeof fn === 'function' ? fn : null;
-    if (this.#onerror !== null) this.addEventListener('error', this.#onerror as any);
-  }
-  /** Set the `close` callback, or `null` to clear it.
-   *
-   * ```ts no_run
-   * ws.onclose = null;
-   * ```
-   */
-  set onclose(fn: ((e: CloseEvent) => void) | null) {
-    if (this.#onclose !== null) this.removeEventListener('close', this.#onclose as any);
-    this.#onclose = typeof fn === 'function' ? fn : null;
-    if (this.#onclose !== null) this.addEventListener('close', this.#onclose as any);
-  }
-  // ── send / close (WHATWG spec: synchronous, fire-and-forget) ─────────────────
-  /**
-   * Queue data to be sent. Throws InvalidStateError if CONNECTING;
-   * silently drops if CLOSING or CLOSED.
-   *
-   * Errors after queuing are surfaced through `error` events, matching the
-   * fire-and-forget WHATWG API shape.
-   *
-   * ```ts no_run
-   * ws.send('hello');
-   * ws.send(new Uint8Array([1, 2, 3]));
-   * ```
-   */
-  send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
-    if (arguments.length < 1) throw new TypeError('WebSocket.send requires 1 argument');
-    if (this.#conn.readyState === CONNECTING) {
-      throw Object.assign(new Error('WebSocket is not yet open: buffering not supported'), {
-        name: 'InvalidStateError',
-      });
-    }
-    if (this.#conn.readyState !== OPEN) return;
-    // Fire and forget — errors are surfaced as 'error' events
-    this.#conn.send(data).catch(() => {});
-  }
-  /**
-   * Initiate the close handshake.
-   *
-   * `code` defaults to 1000 and must be 1000 or 3000-4999. `reason` must encode
-   * to at most 123 UTF-8 bytes. Invalid values throw synchronously.
-   *
-   * ```ts no_run
-   * ws.close(1000, 'done');
-   * ```
-   */
-  close(code: number = 1e3, reason: string = ''): void {
-    const state = this.#conn.readyState;
-    if (state === CLOSING || state === CLOSED) return;
-    // Validate synchronously (spec requires throw before state change)
-    if (!_validApplicationCloseCode(code)) {
-      throw new DOMException('Invalid WebSocket close code: ' + code, 'InvalidAccessError');
-    }
-    const reasonBytes = encodeUtf8(reason);
-    if (reasonBytes.byteLength > 123) {
-      throw _webSocketSyntaxError('WebSocket close reason exceeds 123 UTF-8 bytes');
-    }
-    // Fire and forget — close event will fire through the forwarded listener
-    this.#conn.close(code, reason).catch(() => {});
-  }
-  /**
-   * Start the close handshake when leaving a `using` scope.
-   *
-   * Equivalent to `close()` with the default code 1000 and no reason; the
-   * handshake completes in the background after the scope exits.
-   *
-   * ```ts no_run
-   * using ws = new WebSocket('wss://example.com/ws');
-   * ```
-   */
-  [Symbol.dispose](): void {
-    this.close();
-  }
-  /**
-   * Dispose asynchronously: equivalent to `close()` (through
-   * `[Symbol.dispose]()`), so the value also works with `await using`.
-   * Repeated disposal is harmless.
-   * Like `close()`, it starts the close handshake and does not wait for it.
-   */
-  async [Symbol.asyncDispose](): Promise<void> {
-    this[Symbol.dispose]();
-  }
-}
-patchWebIdlInterface(CloseEvent, {
-  tag: 'CloseEvent',
-  constructorLength: 1,
-  enumerablePrototypeMembers: ['code', 'reason', 'wasClean'],
-});
-patchWebIdlInterface(ErrorEvent, {
-  tag: 'ErrorEvent',
-  constructorLength: 1,
-  enumerablePrototypeMembers: ['error'],
-});
-patchWebIdlInterface(WebSocket, {
-  tag: 'WebSocket',
-  constructorLength: 1,
-  enumerablePrototypeMembers: [
-    'url',
-    'readyState',
-    'bufferedAmount',
-    'extensions',
-    'protocol',
-    'binaryType',
-    'onopen',
-    'onmessage',
-    'onerror',
-    'onclose',
-    'send',
-    'close',
-  ],
-  constants: [
-    ['CONNECTING', CONNECTING],
-    ['OPEN', OPEN],
-    ['CLOSING', CLOSING],
-    ['CLOSED', CLOSED],
-  ],
-});
