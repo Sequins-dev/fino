@@ -691,7 +691,9 @@ export class QuicListener {
         if (this.#closed) break;
         await transport.waitReadable();
       } catch (error) {
-        if (!this.#closed) {
+        // Closing the transport withdraws its pending wait; that is not a
+        // listener error.
+        if (!this.#closed && !transport.closed) {
           this.endpoint.dispatchEvent(
             new QuicErrorEvent('error', {
               error: error instanceof Error ? error : new Error(String(error)),
