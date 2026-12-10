@@ -126,13 +126,19 @@
  *
  * @internal
  */
-import { collectBytes } from 'fino:bytes';
+import { asByteView, collectBytes, concatBytes, copyBytes } from 'fino:bytes';
+import { isBodylessStatus, responseHasBody } from '../../internal/net/http/semantics.ts';
 import { TextDecoder } from '../../globals/encoding.ts';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
 import { AbortController, AbortSignal } from '../../globals/abort.ts';
 import { ReadableStream, isReadableStreamDisturbed } from '../../globals/webstreams.ts';
 import { Blob } from '../../globals/blob.ts';
 import { FormData, _createMultipartBoundary, _serializeFormData } from '../../globals/formdata.ts';
+import {
+  parseContentDisposition,
+  parseHeaderParameter,
+  parseMultipart,
+} from '../../internal/mime/multipart.ts';
 import { URLSearchParams, _resolveObjectURL } from '../../globals/url.ts';
 import { Scanner } from '../../parsing/scanner.ts';
 // ---------------------------------------------------------------------------
@@ -209,9 +215,7 @@ type BodyFraming =
 const CR = 13;
 const LF = 10;
 const SPACE = 32;
-// Constant byte sequences used in framing — allocated once, never modified.
-const CRLF_BYTES = new Uint8Array([CR, LF]);
-const DOUBLE_CRLF_BYTES = new Uint8Array([CR, LF, CR, LF]);
+// Constant byte sequence used in chunked framing — allocated once, never modified.
 const LAST_CHUNK_BYTES = new Uint8Array([48, CR, LF, CR, LF]);
 // Maximum header section size (prevents malicious clients from sending
 // unbounded headers).  64 KiB should be plenty.
@@ -241,21 +245,7 @@ function _contentTypeEssence(headers: Headers): string {
   return (headers.get('content-type') ?? '').split(';', 1)[0]!.trim().toLowerCase();
 }
 function _contentTypeParameter(headers: Headers, name: string): string | null {
-  const parts = (headers.get('content-type') ?? '').split(';');
-  name = name.toLowerCase();
-  for (let i = 1; i < parts.length; i++) {
-    const part = parts[i]!;
-    const eq = part.indexOf('=');
-    if (eq < 0) continue;
-    const key = part.slice(0, eq).trim().toLowerCase();
-    if (key !== name) continue;
-    let value = part.slice(eq + 1).trim();
-    if (value.length >= 2 && value[0] === '"' && value[value.length - 1] === '"') {
-      value = value.slice(1, -1);
-    }
-    return value;
-  }
-  return null;
+  return parseHeaderParameter(headers.get('content-type') ?? '', name);
 }
 function _formDataFromUrlEncoded(body: string): FormData {
   const params = new URLSearchParams(body);
@@ -263,114 +253,17 @@ function _formDataFromUrlEncoded(body: string): FormData {
   for (const [name, value] of params) form.append(name, value);
   return form;
 }
-function _multipartHeaderParameter(value: string, name: string): string | null {
-  name = name.toLowerCase();
-  for (const raw of value.split(';').slice(1)) {
-    const eq = raw.indexOf('=');
-    if (eq < 0) continue;
-    const key = raw.slice(0, eq).trim().toLowerCase();
-    if (key !== name) continue;
-    let parameter = raw.slice(eq + 1).trim();
-    if (parameter.length >= 2 && parameter[0] === '"' && parameter[parameter.length - 1] === '"') {
-      parameter = parameter.slice(1, -1);
-    }
-    try {
-      return decodeURIComponent(parameter);
-    } catch (_) {
-      return parameter;
-    }
-  }
-  return null;
-}
-function _startsWithBytes(bytes: Uint8Array, needle: Uint8Array, offset: number): boolean {
-  if (offset < 0 || offset + needle.byteLength > bytes.byteLength) return false;
-  for (let i = 0; i < needle.byteLength; i++) {
-    if (bytes[offset + i] !== needle[i]) return false;
-  }
-  return true;
-}
-function _indexOfBytes(bytes: Uint8Array, needle: Uint8Array, from = 0): number {
-  if (needle.byteLength === 0) return from <= bytes.byteLength ? from : -1;
-  for (let i = Math.max(0, from); i + needle.byteLength <= bytes.byteLength; i++) {
-    if (_startsWithBytes(bytes, needle, i)) return i;
-  }
-  return -1;
-}
-function _lastIndexOfBytes(bytes: Uint8Array, needle: Uint8Array): number {
-  if (needle.byteLength === 0) return bytes.byteLength;
-  for (let i = bytes.byteLength - needle.byteLength; i >= 0; i--) {
-    if (_startsWithBytes(bytes, needle, i)) return i;
-  }
-  return -1;
-}
-function _parseMultipartPart(form: FormData, partBytes: Uint8Array): void {
-  if (partBytes.byteLength === 0) return;
-  const headerEnd = _indexOfBytes(partBytes, DOUBLE_CRLF_BYTES);
-  if (headerEnd < 0) return;
-  const headerText = decodeUtf8(partBytes.subarray(0, headerEnd), false, false);
-  const valueBytes = partBytes.subarray(headerEnd + 4);
-  const partHeaders = new Map<string, string>();
-  for (const line of headerText.split('\r\n')) {
-    const colon = line.indexOf(':');
-    if (colon < 0) continue;
-    partHeaders.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
-  }
-  const disposition = partHeaders.get('content-disposition') ?? '';
-  if (!/^form-data(?:\s*;|$)/i.test(disposition)) return;
-  const name = _multipartHeaderParameter(disposition, 'name');
-  if (name === null) return;
-  const filename = _multipartHeaderParameter(disposition, 'filename');
-  if (filename === null) {
-    form.append(name, decodeUtf8(valueBytes, false, false));
-  } else {
-    const type = partHeaders.get('content-type') ?? 'text/plain';
-    form.append(name, new Blob([valueBytes], { type }), filename);
-  }
-}
 function _formDataFromMultipart(bytes: Uint8Array, boundary: string, allowEmpty = false): FormData {
-  if (boundary === '') throw new TypeError('formData(): multipart boundary is empty');
-  if (bytes.byteLength === 0) {
-    if (allowEmpty) return new FormData();
-    throw new TypeError('formData(): empty multipart body');
-  }
-  const delimiterBytes = encodeUtf8('--' + boundary);
-  const boundaryMarkerBytes = encodeUtf8('\r\n--' + boundary);
-  const closingBytes = encodeUtf8('--' + boundary + '--');
-  const closingIndex = _lastIndexOfBytes(bytes, closingBytes);
-  if (closingIndex < 0) throw new TypeError('formData(): multipart closing boundary not found');
-  const trailingStart = closingIndex + closingBytes.byteLength;
-  if (trailingStart !== bytes.byteLength && !_startsWithBytes(bytes, CRLF_BYTES, trailingStart)) {
-    throw new TypeError('formData(): malformed multipart closing boundary');
-  }
-  if (trailingStart + CRLF_BYTES.byteLength < bytes.byteLength) {
-    throw new TypeError('formData(): malformed multipart closing boundary');
-  }
-  if (
-    closingIndex > 0 &&
-    !_startsWithBytes(bytes, CRLF_BYTES, closingIndex - CRLF_BYTES.byteLength)
-  ) {
-    throw new TypeError('formData(): malformed multipart closing boundary');
-  }
+  const parts = parseMultipart(bytes, boundary, { allowEmpty });
   const form = new FormData();
-  if (closingIndex === 0) return form;
-  if (
-    !_startsWithBytes(bytes, delimiterBytes, 0) ||
-    !_startsWithBytes(bytes, CRLF_BYTES, delimiterBytes.byteLength)
-  ) {
-    throw new TypeError('formData(): multipart boundary not found');
-  }
-  let cursor = delimiterBytes.byteLength + CRLF_BYTES.byteLength;
-  while (cursor < closingIndex) {
-    const nextMarker = _indexOfBytes(bytes, boundaryMarkerBytes, cursor);
-    if (nextMarker < 0) throw new TypeError('formData(): multipart boundary not found');
-    _parseMultipartPart(form, bytes.subarray(cursor, nextMarker));
-    const nextDelimiterStart = nextMarker + CRLF_BYTES.byteLength;
-    cursor = nextDelimiterStart + delimiterBytes.byteLength;
-    if (cursor < closingIndex) {
-      if (!_startsWithBytes(bytes, CRLF_BYTES, cursor)) {
-        throw new TypeError('formData(): malformed multipart boundary');
-      }
-      cursor += CRLF_BYTES.byteLength;
+  for (const part of parts) {
+    const disposition = parseContentDisposition(part.headers.get('content-disposition') ?? '');
+    if (disposition.type !== 'form-data' || disposition.name === null) continue;
+    if (disposition.filename === null) {
+      form.append(disposition.name, decodeUtf8(part.body, false, false));
+    } else {
+      const type = part.headers.get('content-type') ?? 'text/plain';
+      form.append(disposition.name, new Blob([part.body], { type }), disposition.filename);
     }
   }
   return form;
@@ -495,7 +388,7 @@ function _validateResponseStatusText(statusText: string): void {
   }
 }
 function _isNullBodyStatus(status: number): boolean {
-  return status === 204 || status === 205 || status === 304;
+  return isBodylessStatus(status);
 }
 // ---------------------------------------------------------------------------
 // Arena: per-connection bump allocator
@@ -642,7 +535,7 @@ function _createReader(source: AsyncByteSource) {
       return false;
     }
     const v = result.value;
-    buf = v instanceof Uint8Array ? v : new Uint8Array(v);
+    buf = asByteView(v);
     offset = 0;
     return true;
   }
@@ -1038,10 +931,8 @@ function _textStreamFromByteStream(source: ReadableStream): ReadableStream<strin
  */
 function _toBytes(body: Exclude<BodyInit, null>): Uint8Array {
   if (body instanceof URLSearchParams) return encodeUtf8(String(body));
-  if (body instanceof ArrayBuffer) return new Uint8Array(body);
-  if (ArrayBuffer.isView(body)) {
-    return new Uint8Array(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
-  }
+  if (body instanceof ArrayBuffer) return asByteView(body);
+  if (ArrayBuffer.isView(body)) return copyBytes(body);
   return encodeUtf8(String(body));
 }
 function _isBufferSourceBody(body: unknown): boolean {
@@ -1724,10 +1615,9 @@ export function _parseResponseLine(firstLine: string): {
  *   { type: 'none' }                     — no body expected
  */
 function _bodyFraming(headers: Headers, isRequest: boolean, statusCode: number): BodyFraming {
-  // Responses to HEAD, 1xx, 204, 304 have no body.
-  if (!isRequest) {
-    if (statusCode >= 100 && statusCode < 200) return { type: 'none' };
-    if (statusCode === 204 || statusCode === 304) return { type: 'none' };
+  // Responses to HEAD, 1xx, 204, 205, 304 have no body.
+  if (!isRequest && isBodylessStatus(statusCode)) {
+    return { type: 'none' };
   }
   const te = headers.get('transfer-encoding');
   if (te) {
@@ -3544,7 +3434,7 @@ export class Response {
     if (!headers.has('content-type')) headers.set('content-type', 'application/json');
     const status = init && init.status != null ? init.status : 200;
     const statusText = init && init.statusText != null ? init.statusText : '';
-    if (status === 204 || status === 205 || status === 304) {
+    if (isBodylessStatus(status)) {
       throw new TypeError('Response.json: status must allow a body');
     }
     return new Response(body, {
@@ -3810,10 +3700,11 @@ export async function parseResponse(
   const raw = await reader.readUntilDoubleCRLF();
   const { firstLine, headers } = _parseHeaders(raw);
   const { version, status, statusText } = _parseResponseLine(firstLine);
-  // RFC 7230 §3.3: HEAD responses MUST NOT include a body even when
-  // Content-Length or Transfer-Encoding is present.
-  const isHead = method?.toUpperCase() === 'HEAD';
-  const framing = isHead ? { type: 'none' as const } : _bodyFraming(headers, false, status);
+  // RFC 9112 §6.3: HEAD responses and bodyless statuses MUST NOT include a body
+  // even when Content-Length or Transfer-Encoding is present.
+  const framing = !responseHasBody(status, method)
+    ? { type: 'none' as const }
+    : _bodyFraming(headers, false, status);
   let body;
   let inTrailers: Promise<Headers> | null = null;
   if (framing.type === 'fixed') {
@@ -3850,9 +3741,10 @@ export async function parseResponse(
  * ```
  */
 function _concat(parts: Uint8Array[], totalLen: number, arena?: Arena): Uint8Array {
+  if (!arena) return concatBytes(parts);
   const first = parts[0];
   if (parts.length === 1 && first) return first;
-  const result = arena ? arena.alloc(totalLen) : new Uint8Array(totalLen);
+  const result = arena.alloc(totalLen);
   let pos = 0;
   for (const p of parts) {
     result.set(p, pos);

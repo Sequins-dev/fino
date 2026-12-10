@@ -66,7 +66,14 @@
  *
  * @internal
  */
+import { concatBytes } from 'fino:bytes';
 import { Channel, type BufferedBytesReader, type BytesWriter } from '../../../stream.ts';
+import {
+  isForbiddenMultiplexedHeader,
+  multiplexedResponseHeaders,
+  responseHasBody,
+  stripHopByHopHeaders,
+} from '../semantics.ts';
 import type { ServerDriver, ServerHandler, ServerDriverOptions } from 'internal:net/http/driver';
 import { isConnectionTakeover } from 'internal:net/http/driver';
 import { traceServerRequest } from '../server-telemetry.ts';
@@ -244,14 +251,6 @@ function _isValidHeaderValue(value: string): boolean {
   }
   return true;
 }
-// Connection-specific header fields forbidden in HTTP/2 (RFC 7540 Section 8.1.2.2).
-const _FORBIDDEN_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'transfer-encoding',
-  'upgrade',
-]);
 const NGHTTP2_FRAME_SIZE_ERROR = 6;
 const NGHTTP2_FLOW_CONTROL_ERROR = 3;
 const _DEFAULT_MAX_FRAME_SIZE = 16 * 1024;
@@ -285,18 +284,7 @@ interface H2RawValidationResult {
   actions: H2RawAction[];
 }
 function _concatBytes(parts: Uint8Array[]): Uint8Array | null {
-  if (parts.length === 0) return null;
-  if (parts.length === 1) return parts[0]!;
-  const total = parts.reduce(function sumByteLength(n, p) {
-    return n + p.byteLength;
-  }, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.byteLength;
-  }
-  return out;
+  return parts.length === 0 ? null : concatBytes(parts);
 }
 function _readFrameLength(bytes: Uint8Array, off: number): number {
   return (bytes[off]! << 16) | (bytes[off + 1]! << 8) | bytes[off + 2]!;
@@ -967,15 +955,15 @@ function _makeCtx(
     }
     // Build and submit the response. If the stream was RST_STREAMed while the
     // handler was running, submitResponse will throw - catch and discard.
-    const responseHeaders: Array<[string, string]> = [[':status', String(res.status)]];
-    for (const [k, v] of res.headers.entries()) {
-      if (k === 'transfer-encoding' || k === 'connection' || k === 'keep-alive') continue;
-      responseHeaders.push([k, v]);
-    }
+    const responseHeaders: Array<[string, string]> = [
+      [':status', String(res.status)],
+      ...multiplexedResponseHeaders(res.headers.entries()),
+    ];
     try {
       const hasTrailers = res._hasOutTrailers();
-      const bodyBytes = stream.method === 'HEAD' ? null : res._extractBytes();
-      const responseBody = stream.method === 'HEAD' ? null : res.body;
+      const allowBody = responseHasBody(res.status, stream.method);
+      const bodyBytes = allowBody ? res._extractBytes() : null;
+      const responseBody = allowBody ? res.body : null;
       const hasStreamingBody = bodyBytes === null && responseBody !== null;
       const hasBody = bodyBytes !== null || hasStreamingBody || hasTrailers;
       session.submitResponse(streamId, responseHeaders, hasBody);
@@ -1010,8 +998,7 @@ function _makeCtx(
         } else {
           trailersOut = new Headers();
         }
-        const trailerList: Array<[string, string]> = [];
-        for (const [k, v] of trailersOut.entries()) trailerList.push([k, v]);
+        const trailerList = multiplexedResponseHeaders(trailersOut.entries());
         if (trailerList.length > 0) {
           session.submitTrailer(streamId, trailerList);
           session.setStreamData(streamId, null);
@@ -1130,13 +1117,8 @@ function _makeCtx(
           s.headerError = NGHTTP2_PROTOCOL_ERROR;
           return;
         }
-        // Connection-specific headers are forbidden (RFC 7540 Section 8.1.2.2).
-        if (_FORBIDDEN_HEADERS.has(name)) {
-          s.headerError = NGHTTP2_PROTOCOL_ERROR;
-          return;
-        }
-        // TE header must only carry "trailers" (RFC 7540 Section 8.1.2.2).
-        if (name === 'te' && value !== 'trailers') {
+        // Connection-specific headers and non-"trailers" TE are forbidden (RFC 9113 §8.2.2).
+        if (isForbiddenMultiplexedHeader(name, value, { isRequest: true })) {
           s.headerError = NGHTTP2_PROTOCOL_ERROR;
           return;
         }
@@ -1544,6 +1526,7 @@ async function _recvLoop(
 // ---------------------------------------------------------------------------
 // Build the synthetic stream 1 for h2c upgrade
 // ---------------------------------------------------------------------------
+const _H2C_UPGRADE_EXTRA_STRIP = new Set(['http2-settings']);
 function _buildStream1(req: Request): H2ServerStream {
   let path = '/';
   let authority = req.headers.get('host') ?? 'localhost';
@@ -1555,10 +1538,12 @@ function _buildStream1(req: Request): H2ServerStream {
     path = req.url;
   }
   const headers = new Headers();
-  for (const [k, v] of req.headers.entries()) {
-    const lk = k.toLowerCase();
-    if (lk === 'connection' || lk === 'upgrade' || lk === 'http2-settings' || lk === 'host')
-      continue;
+  for (const [k, v] of stripHopByHopHeaders(req.headers.entries(), {
+    stripHost: true,
+    stripPseudoHeaders: true,
+    allowTeTrailers: true,
+    extra: _H2C_UPGRADE_EXTRA_STRIP,
+  })) {
     headers.append(k, v);
   }
   const body = new HttpBodyQueue();

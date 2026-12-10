@@ -56,7 +56,13 @@
  *
  * @internal
  */
+import { concatBytes } from 'fino:bytes';
 import { DEFAULT_MAX_FIELD_SECTION_SIZE, Nghttp3Session, h3FieldSize } from './session.ts';
+import {
+  isForbiddenMultiplexedHeader,
+  multiplexedResponseHeaders,
+  responseHasBody,
+} from '../semantics.ts';
 import type { H3SessionCallbacks, H3SessionOptions } from './session.ts';
 import { HttpBodyQueue } from '../stream.ts';
 import {
@@ -180,20 +186,6 @@ export interface H3ServerDriverOptions extends Omit<H3SessionOptions, 'webTransp
    */
   signal?: AbortSignal;
 }
-const _FORBIDDEN_RESP = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'transfer-encoding',
-  'upgrade',
-]);
-const _FORBIDDEN_REQ = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'transfer-encoding',
-  'upgrade',
-]);
 const _PSEUDO_AUTHORITY = 1 << 0;
 const _PSEUDO_METHOD = 1 << 1;
 const _PSEUDO_PATH = 1 << 2;
@@ -464,7 +456,7 @@ export class H3ServerDriver {
             st.badRequest = true;
             return;
           }
-          if (_FORBIDDEN_REQ.has(lc)) {
+          if (isForbiddenMultiplexedHeader(lc, value, { isRequest: true })) {
             st.cancelled = true;
             st.badRequest = true;
             return;
@@ -790,13 +782,10 @@ export class H3ServerDriver {
           if (!Number.isInteger(status) || status < 100 || status >= 200 || status === 101) {
             throw new RangeError('HTTP/3 informational status must be 100..199 except 101');
           }
-          const fields: Array<[string, string]> = [[':status', String(status)]];
-          new Headers(headers).forEach((value, name) => {
-            const lower = name.toLowerCase();
-            if (!_FORBIDDEN_RESP.has(lower) && !lower.startsWith(':')) {
-              fields.push([lower, value]);
-            }
-          });
+          const fields: Array<[string, string]> = [
+            [':status', String(status)],
+            ...multiplexedResponseHeaders(new Headers(headers)),
+          ];
           await new Promise<void>((resolve, reject) => {
             queueMicrotask(() => {
               try {
@@ -838,11 +827,10 @@ export class H3ServerDriver {
         streamId: st.streamId,
         status: response.status,
       }));
-      const respHeaders: Array<[string, string]> = [[':status', String(response.status)]];
-      response.headers.forEach((value, name) => {
-        const lc = name.toLowerCase();
-        if (!_FORBIDDEN_RESP.has(lc)) respHeaders.push([lc, value]);
-      });
+      const respHeaders: Array<[string, string]> = [
+        [':status', String(response.status)],
+        ...multiplexedResponseHeaders(response.headers),
+      ];
       if (st.cancelled) return;
       let respTrailers: Array<[string, string]> | undefined;
       if ((response as any)._hasOutTrailers?.()) {
@@ -859,15 +847,11 @@ export class H3ServerDriver {
         } else {
           trailersOut = new Headers();
         }
-        const trailerList: Array<[string, string]> = [];
-        for (const [k, v] of trailersOut.entries()) {
-          const lc = k.toLowerCase();
-          if (!_FORBIDDEN_RESP.has(lc)) trailerList.push([lc, v]);
-        }
+        const trailerList = multiplexedResponseHeaders(trailersOut.entries());
         if (trailerList.length > 0) respTrailers = trailerList;
       }
       let respBody: any;
-      if (st.method !== 'HEAD') {
+      if (responseHasBody(response.status, st.method)) {
         const bytes = (response as any)._extractBytes?.() ?? null;
         // A streamed body stops (cancelling its source) when the request is
         // abandoned, instead of being pulled after the client has gone.
@@ -1040,17 +1024,6 @@ export class H3ServerDriver {
       this.#connection = null;
     }
   }
-}
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-  if (parts.length === 1) return parts[0]!;
-  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
 }
 async function readWebTransportPrefix(reader: QuicStream['reader']): Promise<{
   buffer: Uint8Array | null;

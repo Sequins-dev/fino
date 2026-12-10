@@ -1225,6 +1225,9 @@
       "internal:mime/encoding": [
         "./js/internal/mime/encoding.ts"
       ],
+      "internal:mime/multipart": [
+        "./js/internal/mime/multipart.ts"
+      ],
       "internal:ml/metrics/calibration": [
         "./js/ml/metrics/calibration.ts"
       ],
@@ -1342,6 +1345,9 @@
       "internal:net/http/security": [
         "./js/net/http/security.ts"
       ],
+      "internal:net/http/semantics": [
+        "./js/internal/net/http/semantics.ts"
+      ],
       "internal:net/http/server-telemetry": [
         "./js/internal/net/http/server-telemetry.ts"
       ],
@@ -1350,6 +1356,9 @@
       ],
       "internal:net/http/stream": [
         "./js/internal/net/http/stream.ts"
+      ],
+      "internal:net/http/transport": [
+        "./js/internal/net/http/transport.ts"
       ],
       "internal:net/http/wire": [
         "./js/net/http/index.ts"
@@ -1614,6 +1623,9 @@
       ],
       "internal:security/sandbox/spawn": [
         "./js/internal/security/sandbox/spawn.ts"
+      ],
+      "internal:security/sri": [
+        "./js/internal/security/sri.ts"
       ],
       "internal:serial-executor": [
         "./js/internal/serial-executor.ts"

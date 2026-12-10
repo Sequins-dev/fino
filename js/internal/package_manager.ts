@@ -39,102 +39,27 @@
  *
  * @internal
  */
-import { encodeBase64, encodeHex } from 'fino:bytes';
+import { encodeHex } from 'fino:bytes';
 import { DiskFileSystem } from 'fino:file';
 import { extractArchive } from 'fino:archive';
 import { cwd, env } from 'fino:process';
 import { compare, maxSatisfying } from 'fino:semver';
 import { Scanner } from 'fino:parsing/scanner';
 import * as openssl from './openssl.ts';
+import { verifySri } from './security/sri.ts';
 const fs = new DiskFileSystem();
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 const DEFAULT_REGISTRY = env.FINO_NPM_REGISTRY ?? 'https://registry.npmjs.org';
 const PROBE_EXTENSIONS = ['.mjs', '.js', '.json', '.ts', '.ts'];
-const SRI_ALGORITHMS: Record<string, string> = {
-  sha256: 'sha-256',
-  sha384: 'sha-384',
-  sha512: 'sha-512',
-};
-const SRI_STRENGTH: Record<string, number> = {
-  sha256: 1,
-  sha384: 2,
-  sha512: 3,
-};
-type SriToken = {
-  token: string;
-  hashAlias: string;
-  expectedB64: string;
-};
-function isSriAlgorithmCode(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-function isBase64Code(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 43 ||
-    code === 47 ||
-    code === 61
-  );
-}
-function parseSriToken(token: string): SriToken {
-  const sc = new Scanner(token, {
-    encoding: 'ascii',
-    format: 'sri',
-  });
-  const tokenStart = sc.mark();
-  const hashAlias = sc.eatWhile(isSriAlgorithmCode).toLowerCase();
-  if (hashAlias === '' || !sc.eatChar('-')) throw new Error('malformed integrity token');
-  const expectedB64 = sc.eatWhile(isBase64Code);
-  if (expectedB64 === '') throw new Error('malformed integrity token');
-  if (!sc.done) throw new Error('malformed integrity token');
-  return {
-    token: sc.text(tokenStart),
-    hashAlias,
-    expectedB64,
-  };
-}
-function parseSriTokens(integrity: string): {
-  tokens: SriToken[];
-  malformed: boolean;
-} {
-  const tokens: SriToken[] = [];
-  let malformed = false;
-  for (const token of integrity.trim().split(/\s+/)) {
-    if (token === '') continue;
-    try {
-      tokens.push(parseSriToken(token));
-    } catch (_) {
-      malformed = true;
-    }
-  }
-  return {
-    tokens,
-    malformed,
-  };
-}
-function strongestSupportedSri(tokens: SriToken[]): SriToken | null {
-  let strongest: SriToken | null = null;
-  for (const token of tokens) {
-    if (!SRI_ALGORITHMS[token.hashAlias]) continue;
-    if (!strongest || SRI_STRENGTH[token.hashAlias]! > SRI_STRENGTH[strongest.hashAlias]!) {
-      strongest = token;
-    }
-  }
-  return strongest;
-}
-function base64Digest(alg: string, bytes: Uint8Array): string {
-  return encodeBase64(openssl.digest(alg, bytes));
-}
 /**
  * Verify downloaded tarball bytes against a package's npm integrity metadata.
  *
  * `integrity` holds one or more SRI tokens from the registry's `dist.integrity`
  * field, such as `sha512-base64…`; when several supported tokens are present
  * the strongest algorithm (`sha512` over `sha384` over `sha256`) is the one
- * actually checked. `shasum` is the registry's legacy `dist.shasum` SHA-1 hex
+ * actually checked (matching any token at that strongest algorithm per W3C
+ * SRI §3.3.3). `shasum` is the registry's legacy `dist.shasum` SHA-1 hex
  * value, used only as a fallback. `packageId` (for example `left-pad@1.3.0`) is
  * interpolated into error messages so failures name the offending package.
  *
@@ -168,24 +93,21 @@ export function verifyTarballIntegrity(
 ): void {
   if (!openssl.cryptoAvailable) return;
   if (integrity) {
-    const { tokens, malformed } = parseSriTokens(integrity);
-    const selected = strongestSupportedSri(tokens);
-    if (selected) {
-      const { token, hashAlias, expectedB64 } = selected;
-      const alg = SRI_ALGORITHMS[hashAlias];
-      const actualB64 = base64Digest(alg, bytes);
-      if (actualB64 !== expectedB64) {
-        throw new Error(`Integrity check failed for ${packageId}: expected ${token.slice(0, 20)}…`);
-      }
-      return;
-    }
-    const unsupported = tokens.find((token) => !SRI_ALGORITHMS[token.hashAlias]);
-    if (unsupported && !shasum) {
+    const result = verifySri(bytes, integrity);
+    if (result.outcome === 'match') return;
+    if (result.outcome === 'mismatch') {
+      const expected = result.strongest[0]!.token;
       throw new Error(
-        `Integrity check failed for ${packageId}: unsupported integrity algorithm "${unsupported.hashAlias}"`,
+        `Integrity check failed for ${packageId}: expected ${expected.slice(0, 20)}…`,
       );
     }
-    if (malformed && !shasum) {
+    const unsupported = result.parsed.unsupported[0];
+    if (unsupported && !shasum) {
+      throw new Error(
+        `Integrity check failed for ${packageId}: unsupported integrity algorithm "${unsupported.algorithm}"`,
+      );
+    }
+    if (result.parsed.malformed && !shasum) {
       throw new Error(
         `Integrity check failed for ${packageId}: unrecognised integrity string "${integrity.slice(0, 30)}"`,
       );
