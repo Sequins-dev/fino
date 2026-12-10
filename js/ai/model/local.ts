@@ -44,6 +44,29 @@
  * generation between tokens. Concurrent `generate()` and `stream()` calls on
  * one model are serialized because they share a single llama.cpp context.
  *
+ * ## Engines
+ *
+ * `engine: 'fino'` runs llama, mistral, qwen2, qwen3, gemma, and phi3 GGUF
+ * models on Fino's own tensor engine instead, on the CPU (`cpu-simd`, Wasm
+ * SIMD kernels over the GGUF blocks, split across `threads` worker Realms),
+ * with no native library. It keeps the KV cache between requests, so a
+ * prompt that extends the previous one runs only its new tokens. Both
+ * engines default to a 4096-token context; the fino engine clamps that
+ * default to a model's shorter sliding window (Phi-3-mini's 2047) and
+ * refuses an explicit `contextSize` beyond it. It is opt-in while it is
+ * slower than llama.cpp; `design/local-inference.md` records how the two
+ * compare.
+ *
+ * ```ts no_run
+ * import { local } from 'fino:ai/model/local';
+ *
+ * const model = await local({
+ *   model: './models/qwen2.5-0.5b-instruct-q8_0.gguf',
+ *   engine: 'fino',
+ *   threads: 4,
+ * });
+ * ```
+ *
  * ```ts no_run
  * import { hasLlamaCpp, local } from 'fino:ai/model/local';
  *
@@ -87,6 +110,7 @@ import {
 } from 'internal:ai/model/local-runtime';
 import { modelSourceId, resolveModelFile, type ModelFileSource } from 'internal:model/source';
 import { Channel } from 'fino:stream';
+const DEFAULT_CONTEXT_SIZE = 4096;
 const DEFAULT_MAX_TOKENS = 512;
 /** How long close() waits for an aborted generation to return, by default. */
 const CLOSE_TIMEOUT_MS = 30_000;
@@ -401,9 +425,11 @@ export interface LocalLlamaBindings {
  */
 export interface LocalOpenOptions {
   /**
-   * Token window of the llama.cpp context.
+   * Token window of the context. `undefined` leaves it to the engine: the
+   * llama.cpp binding uses 4096 tokens, and the `'fino'` engine 4096 or a
+   * shorter sliding window.
    */
-  contextSize: number;
+  contextSize?: number;
   /**
    * CPU worker thread count; `0` lets libllama choose.
    */
@@ -481,7 +507,19 @@ export interface LocalGeneration {
   stopReason: 'end_turn' | 'max_tokens' | 'stop_sequence';
 }
 /**
- * Options for creating a local llama.cpp-backed model.
+ * The engines {@link local} can run a model on.
+ *
+ * ```ts no_run
+ * import { local, type LocalEngine } from 'fino:ai/model/local';
+ *
+ * const engine: LocalEngine = 'fino';
+ * const model = await local({ model: '/models/qwen2.5-0.5b-instruct-q8_0.gguf', engine });
+ * ```
+ */
+export type LocalEngine = 'llama.cpp' | 'fino';
+const LOCAL_ENGINES: readonly LocalEngine[] = ['llama.cpp', 'fino'];
+/**
+ * Options for creating a local model.
  *
  * Inherited `ModelCreateOptions` fields act as generation defaults: requests
  * that omit `maxTokens` or `temperature` fall back to the values given here,
@@ -517,9 +555,19 @@ export interface LocalModelOptions extends ModelCreateOptions {
    */
   model: LocalModelSource;
   /**
+   * What runs the model. `'llama.cpp'` (the default) loads system
+   * `libllama`; `'fino'` runs llama, mistral, qwen2, qwen3, gemma, and
+   * phi3 GGUF models on Fino's tensor engine, on the CPU, with no native
+   * library. Both give the same `LocalModel` API, sampling defaults, and stop
+   * handling; see
+   * `design/local-inference.md` for how they compare.
+   */
+  engine?: LocalEngine;
+  /**
    * Explicit path to a system `libllama`.
    *
-   * When omitted, the module-level default libllama discovery is used.
+   * When omitted, the module-level default libllama discovery is used. Only
+   * the `'llama.cpp'` engine uses it.
    */
   libraryPath?: string;
   /**
@@ -543,11 +591,16 @@ export interface LocalModelOptions extends ModelCreateOptions {
    */
   hfToken?: string;
   /**
-   * llama.cpp context size. Defaults to 4096 tokens.
+   * Context size in tokens. Defaults to 4096 on the `'llama.cpp'` engine.
+   * The `'fino'` engine also defaults to 4096 but clamps that default to a
+   * shorter sliding window, so Phi-3-mini opens with 2047; it refuses an
+   * explicit size beyond the window.
    */
   contextSize?: number;
   /**
-   * CPU worker thread count. Defaults to 0, which lets libllama choose.
+   * CPU worker thread count. Defaults to 0, which lets the engine choose:
+   * libllama's own default, or up to four threads from the reactor pool for
+   * the `'fino'` engine.
    */
   threads?: number;
   /**
@@ -555,7 +608,8 @@ export interface LocalModelOptions extends ModelCreateOptions {
    */
   batchSize?: number;
   /**
-   * Number of layers to place on GPU. Defaults to 0.
+   * Number of layers to place on GPU. Defaults to 0, the only value the
+   * `'fino'` engine accepts for now.
    */
   gpuLayers?: number;
   /**
@@ -748,7 +802,7 @@ class FfiLlamaBindings implements LocalLlamaBindings {
     const modelParams = this.#lib.symbols.llama_model_default_params() as ArrayBuffer;
     LlamaModelParams.set(modelParams, 'n_gpu_layers', options.gpuLayers);
     const contextParams = this.#lib.symbols.llama_context_default_params() as ArrayBuffer;
-    LlamaContextParams.set(contextParams, 'n_ctx', options.contextSize);
+    LlamaContextParams.set(contextParams, 'n_ctx', options.contextSize ?? DEFAULT_CONTEXT_SIZE);
     LlamaContextParams.set(contextParams, 'n_batch', options.batchSize);
     LlamaContextParams.set(contextParams, 'n_threads', options.threads);
     LlamaContextParams.set(contextParams, 'n_threads_batch', options.threads);
@@ -1252,7 +1306,7 @@ class LocalLlamaModel implements LocalModel {
   #bindings: LocalLlamaBindings;
   #handle: unknown;
   #defaults: Required<
-    Pick<LocalModelOptions, 'maxTokens' | 'contextSize' | 'threads' | 'batchSize' | 'gpuLayers'>
+    Pick<LocalModelOptions, 'maxTokens' | 'threads' | 'batchSize' | 'gpuLayers'>
   > & {
     temperature?: number;
     topP?: number;
@@ -1275,7 +1329,6 @@ class LocalLlamaModel implements LocalModel {
     this.#handle = handle;
     this.#defaults = {
       maxTokens: opts.maxTokens ?? DEFAULT_MAX_TOKENS,
-      contextSize: opts.contextSize ?? 4096,
       threads: opts.threads ?? 0,
       batchSize: opts.batchSize ?? 512,
       gpuLayers: opts.gpuLayers ?? 0,
@@ -1429,9 +1482,10 @@ class LocalLlamaModel implements LocalModel {
  * llama.cpp context. The returned `LocalModel` owns that context: close it with
  * `model.close()` or hold it with `await using` when your application is done.
  *
- * Throws `LocalModelLibraryError` when libllama cannot be loaded, and a plain
- * `Error` when the source is not a `.gguf` file, a Hugging Face download
- * fails, or the model itself fails to open.
+ * Throws `LocalModelLibraryError` when the `'llama.cpp'` engine cannot load
+ * libllama, a `TypeError` for an unknown `engine` or a `libraryPath` given to
+ * the `'fino'` engine, and a plain `Error` when the source is not a `.gguf`
+ * file, a Hugging Face download fails, or the model itself fails to open.
  *
  * ```ts no_run
  * import { local } from 'fino:ai/model/local';
@@ -1457,10 +1511,24 @@ export async function local(opts: LocalModelOptions): Promise<LocalModel> {
   if (closeTimeout !== undefined && !(Number.isFinite(closeTimeout) && closeTimeout >= 0)) {
     throw new RangeError('local: closeTimeout must be a finite, non-negative number of ms');
   }
-  const bindings = requireBindings(opts);
+  const engine = opts.engine ?? 'llama.cpp';
+  if (!LOCAL_ENGINES.includes(engine)) {
+    throw new TypeError(`local(): engine must be 'llama.cpp' or 'fino'; got ${String(engine)}`);
+  }
+  if (engine === 'fino' && opts.libraryPath !== undefined && opts.bindings === undefined) {
+    throw new TypeError("local(): libraryPath applies to the 'llama.cpp' engine, not 'fino'");
+  }
+  // Loaded on demand, so applications on llama.cpp never evaluate the engine.
+  const bindings =
+    opts.bindings ??
+    (engine === 'fino'
+      ? (await import('internal:llm/engine')).finoEngineBindings()
+      : requireBindings(opts));
   const path = await resolveModelPath(opts);
+  // The fino engine picks its own default so it can clamp it to a sliding window.
+  const contextSize = opts.contextSize ?? (engine === 'fino' ? undefined : DEFAULT_CONTEXT_SIZE);
   const handle = await bindings.open(path, {
-    contextSize: opts.contextSize ?? 4096,
+    ...(contextSize === undefined ? {} : { contextSize }),
     threads: opts.threads ?? 0,
     batchSize: opts.batchSize ?? 512,
     gpuLayers: opts.gpuLayers ?? 0,

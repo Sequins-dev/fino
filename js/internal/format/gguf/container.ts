@@ -558,6 +558,9 @@ function writeScalar(writer: ByteWriter, type: GgufScalarType, value: unknown, w
       return writer.writeInt32(int(-0x80000000, 0x7fffffff), true);
     case 'f32':
       if (typeof value !== 'number') fail();
+      // A finite value beyond the f32 range would round to an infinity and
+      // read back as a different number; NaN and infinities stay as written.
+      if (Number.isFinite(value) && !Number.isFinite(Math.fround(value as number))) fail();
       return writer.writeFloat32(value as number, true);
     case 'f64':
       if (typeof value !== 'number') fail();
