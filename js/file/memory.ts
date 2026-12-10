@@ -26,6 +26,7 @@
  * them something else — a counter, for instance, so that two runs of the same
  * sequence of operations produce identical metadata.
  */
+import { concatBytes } from 'fino:bytes';
 import {
   DT_DIR,
   DT_LNK,
@@ -41,7 +42,7 @@ import {
 import { DirEntry, Entry, FileEntry } from '../internal/file/entry.ts';
 import { FileSystem, type ByteWriter, type FileHandle } from '../internal/file/provider.ts';
 import { Stat } from '../internal/file/stat.ts';
-import { Path } from './path.ts';
+import { Path, basename, dirname, join as joinPath, resolve as resolvePath } from './path.ts';
 export { F_OK, R_OK, W_OK, X_OK };
 /**
  * Settings for a `MemoryFileSystem`.
@@ -98,33 +99,12 @@ function fail(syscall: string, path: string, code: string): never {
   throw err;
 }
 /** Collapse `.`, `..`, and repeated separators onto one absolute spelling. */
-function normalize(path: string): string {
-  const parts: string[] = [];
-  for (const part of path.split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') parts.pop();
-    else parts.push(part);
-  }
-  return `/${parts.join('/')}`;
-}
-function parentOf(path: string): string {
-  const cut = path.lastIndexOf('/');
-  return cut <= 0 ? '/' : path.slice(0, cut);
-}
-function nameOf(path: string): string {
-  return path === '/' ? '/' : path.slice(path.lastIndexOf('/') + 1);
-}
-function joinChild(dir: string, name: string): string {
-  return dir === '/' ? `/${name}` : `${dir}/${name}`;
+function canonicalize(path: string): string {
+  const resolved = resolvePath('/', path).toString();
+  return resolved.length > 1 && resolved.endsWith('/') ? resolved.slice(0, -1) : resolved;
 }
 function toBytes(data: Uint8Array | string): Uint8Array {
   return typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
-}
-function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
 }
 /** How many links a path walk will follow before declaring a cycle. */
 const SYMLINK_DEPTH = 40;
@@ -164,8 +144,8 @@ export class MemoryFileSystem extends FileSystem {
     this.#dirMode = settings.dirMode ?? 0o755;
     this.#nodes.set('/', this.#node('dir'));
     for (const [path, contents] of Object.entries(settings.files ?? {})) {
-      const p = normalize(path);
-      this.#ensureDirs(parentOf(p));
+      const p = canonicalize(path);
+      this.#ensureDirs(dirname(p).toString());
       this.#nodes.set(p, { ...this.#node('file'), data: toBytes(contents) });
     }
   }
@@ -187,7 +167,7 @@ export class MemoryFileSystem extends FileSystem {
   }
   #ensureDirs(path: string): void {
     if (this.#nodes.has(path)) return;
-    if (path !== '/') this.#ensureDirs(parentOf(path));
+    if (path !== '/') this.#ensureDirs(dirname(path).toString());
     this.#nodes.set(path, this.#node('dir'));
   }
   #touch(path: string): void {
@@ -205,15 +185,15 @@ export class MemoryFileSystem extends FileSystem {
    */
   #resolve(syscall: string, path: string, follow: boolean, depth = 0): string {
     if (depth > SYMLINK_DEPTH) fail(syscall, path, 'ELOOP');
-    const target = normalize(path);
+    const target = canonicalize(path);
     if (target === '/') return '/';
-    const parent = this.#resolve(syscall, parentOf(target), true, depth + 1);
-    const resolved = joinChild(parent, nameOf(target));
+    const parent = this.#resolve(syscall, dirname(target).toString(), true, depth + 1);
+    const resolved = joinPath(parent, basename(target)).toString();
     const node = this.#nodes.get(resolved);
     if (node?.kind !== 'link' || !follow) return resolved;
     const linked = node.target.startsWith('/')
       ? node.target
-      : joinChild(parentOf(resolved), node.target);
+      : joinPath(dirname(resolved), node.target).toString();
     return this.#resolve(syscall, linked, true, depth + 1);
   }
   #lookup(syscall: string, path: string, follow: boolean): [string, Node] {
@@ -318,7 +298,8 @@ export class MemoryFileSystem extends FileSystem {
     if (existing !== undefined && mode.includes('x')) fail('open', requested, 'EEXIST');
     if (existing === undefined) {
       if (base === 'r' || base === 'r+') fail('open', requested, 'ENOENT');
-      if (this.#nodes.get(parentOf(resolved))?.kind !== 'dir') fail('open', requested, 'ENOENT');
+      if (this.#nodes.get(dirname(resolved).toString())?.kind !== 'dir')
+        fail('open', requested, 'ENOENT');
       this.#nodes.set(resolved, this.#node('file'));
     } else if (base === 'w' || base === 'w+') {
       existing.data = new Uint8Array();
@@ -378,8 +359,8 @@ export class MemoryFileSystem extends FileSystem {
     if (node.kind !== 'dir') fail('readdir', String(path), 'ENOTDIR');
     const base = Path.from(resolved);
     return this.#childNames(resolved).map((name) => {
-      const child = this.#nodes.get(joinChild(resolved, name))!;
       const childPath = base.join(name);
+      const child = this.#nodes.get(childPath.toString())!;
       if (child.kind === 'dir') return new DirEntry(name, childPath, this, DT_DIR);
       if (child.kind === 'link') return new Entry(name, childPath, this, DT_LNK);
       return new FileEntry(name, childPath, this, DT_REG);
@@ -398,7 +379,8 @@ export class MemoryFileSystem extends FileSystem {
   async mkdir(path: Path | string, mode: number = 0o755): Promise<void> {
     const resolved = this.#resolve('mkdir', String(path), false);
     if (this.#nodes.has(resolved)) fail('mkdir', String(path), 'EEXIST');
-    if (this.#nodes.get(parentOf(resolved))?.kind !== 'dir') fail('mkdir', String(path), 'ENOENT');
+    if (this.#nodes.get(dirname(resolved).toString())?.kind !== 'dir')
+      fail('mkdir', String(path), 'ENOENT');
     this.#nodes.set(resolved, { ...this.#node('dir'), mode });
   }
   /**
@@ -454,7 +436,8 @@ export class MemoryFileSystem extends FileSystem {
     const [from, node] = this.#lookup('rename', String(oldPath), false);
     const to = this.#resolve('rename', String(newPath), false);
     if (from === to) return;
-    if (this.#nodes.get(parentOf(to))?.kind !== 'dir') fail('rename', String(newPath), 'ENOENT');
+    if (this.#nodes.get(dirname(to).toString())?.kind !== 'dir')
+      fail('rename', String(newPath), 'ENOENT');
     if (node.kind === 'dir' && to.startsWith(`${from}/`)) {
       fail('rename', String(newPath), 'EINVAL');
     }
@@ -498,7 +481,7 @@ export class MemoryFileSystem extends FileSystem {
   async symlink(target: Path | string, linkpath: Path | string): Promise<void> {
     const resolved = this.#resolve('symlink', String(linkpath), false);
     if (this.#nodes.has(resolved)) fail('symlink', String(linkpath), 'EEXIST');
-    if (this.#nodes.get(parentOf(resolved))?.kind !== 'dir') {
+    if (this.#nodes.get(dirname(resolved).toString())?.kind !== 'dir') {
       fail('symlink', String(linkpath), 'ENOENT');
     }
     this.#nodes.set(resolved, { ...this.#node('link'), target: String(target) });
@@ -627,7 +610,7 @@ export class MemoryFileSystem extends FileSystem {
     const [, node] = this.#lookup('copyfile', String(src), true);
     if (node.kind !== 'file') fail('copyfile', String(src), 'EISDIR');
     const resolved = this.#resolve('copyfile', String(dest), true);
-    if (this.#nodes.get(parentOf(resolved))?.kind !== 'dir') {
+    if (this.#nodes.get(dirname(resolved).toString())?.kind !== 'dir') {
       fail('copyfile', String(dest), 'ENOENT');
     }
     this.#nodes.set(resolved, { ...this.#node('file'), data: node.data.slice(), mode: node.mode });
@@ -742,7 +725,7 @@ class MemoryFile implements FileHandle {
     return {
       write: (data: Uint8Array | string) => {
         this.#assertWritable();
-        this.#fs._setBytes(this.#key, concat(this.#fs._bytes(this.#key), toBytes(data)));
+        this.#fs._setBytes(this.#key, concatBytes([this.#fs._bytes(this.#key), toBytes(data)]));
       },
       flush: async () => {},
       close: async () => {},

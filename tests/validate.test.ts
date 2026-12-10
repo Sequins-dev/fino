@@ -394,4 +394,84 @@ describe('fino:validate schema normalization and inference', () => {
     t.equal(age, undefined);
     t.equal(raw, true);
   });
+
+  it('preserves JSON Schema equality semantics for const and enum edge cases', (t) => {
+    // -0 equals 0 both directly and nested inside objects/arrays.
+    t.equal(safeParse({ const: 0 }, -0).success, true, 'const: -0 equals 0');
+    t.equal(
+      safeParse({ const: { n: 0, list: [0] } }, { n: -0, list: [-0] }).success,
+      true,
+      'nested -0 equals 0',
+    );
+    t.equal(safeParse({ enum: [0, 'x'] }, -0).success, true, 'enum: -0 matches 0');
+
+    // NaN never equals NaN.
+    t.equal(
+      safeParse({ const: Number.NaN }, Number.NaN).success,
+      false,
+      'const: NaN does not equal NaN',
+    );
+    t.equal(
+      safeParse({ enum: [Number.NaN] }, Number.NaN).success,
+      false,
+      'enum: NaN does not match NaN',
+    );
+
+    // Arrays never equal plain objects with matching numeric keys.
+    t.equal(safeParse({ const: [] }, {}).success, false, 'const: [] does not equal {}');
+    t.equal(safeParse({ const: {} }, []).success, false, 'const: {} does not equal []');
+    t.equal(
+      safeParse({ const: [1] }, { 0: 1 }).success,
+      false,
+      'const: [1] does not equal { 0: 1 }',
+    );
+    t.equal(
+      safeParse({ enum: [[1]] }, { 0: 1 }).success,
+      false,
+      'enum: [1] does not match { 0: 1 }',
+    );
+
+    // Present undefined keys differ from absent keys.
+    t.equal(
+      safeParse({ const: {} }, { a: undefined }).success,
+      false,
+      'const: { a: undefined } does not equal {}',
+    );
+    t.equal(
+      safeParse({ const: { a: undefined } }, {}).success,
+      false,
+      'const: {} does not equal { a: undefined }',
+    );
+    t.equal(
+      safeParse({ const: { a: undefined } }, { a: undefined }).success,
+      true,
+      'const: { a: undefined } equals { a: undefined }',
+    );
+  });
+
+  it('clones primitive, undefined, null, array, and nested object defaults cleanly', (t) => {
+    const defaultObj = { nested: { flag: true }, items: [1, 2] };
+    const schema = v.object({
+      undef: v.any().default(undefined),
+      nil: v.any().default(null),
+      num: v.number().default(42),
+      str: v.string().default('hi'),
+      cfg: v.any().default(defaultObj),
+      list: v.any().default([{ k: 1 }]),
+    });
+    const first = parse<Record<string, any>>(schema, {});
+    const second = parse<Record<string, any>>(schema, {});
+    t.equal(first.undef, undefined, 'undefined default preserved');
+    t.equal(first.nil, null, 'null default preserved');
+    t.equal(first.num, 42, 'number default preserved');
+    t.equal(first.str, 'hi', 'string default preserved');
+    t.notEqual(first.cfg, defaultObj, 'object default is cloned');
+    first.cfg.nested.flag = false;
+    first.cfg.items.push(3);
+    first.list[0].k = 999;
+    t.equal(second.cfg.nested.flag, true, 'mutating nested object default does not leak');
+    t.deepEqual(second.cfg.items, [1, 2], 'mutating nested array default does not leak');
+    t.equal(second.list[0].k, 1, 'mutating array-of-objects default does not leak');
+    t.equal(defaultObj.nested.flag, true, 'original schema default object untouched');
+  });
 });

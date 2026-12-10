@@ -42,6 +42,7 @@
  * JSON.stringify(schema); // valid JSON Schema
  * ```
  */
+import { deepEqual } from 'internal:value/equal';
 /**
  * JSON-Schema-shaped object accepted by validators and builders.
  *
@@ -333,37 +334,10 @@ function schemaOf(schema: unknown): JsonSchema {
     throw new Error('Expected JSON Schema object');
   return normalizeSchema(schema as SchemaLike);
 }
-function cloneDefault(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(cloneDefault);
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value as Record<string, unknown>)) {
-    out[key] = cloneDefault((value as Record<string, unknown>)[key]);
-  }
-  return out;
-}
-function jsonEqual(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a === null || b === null) return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!jsonEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  if (isRecord(a) || isRecord(b)) {
-    if (!isRecord(a) || !isRecord(b)) return false;
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    if (aKeys.length !== bKeys.length) return false;
-    for (const key of aKeys) {
-      if (!Object.prototype.hasOwnProperty.call(b, key) || !jsonEqual(a[key], b[key])) return false;
-    }
-    return true;
-  }
-  return false;
-}
+const jsonEqualOptions = {
+  // JSON Schema treats -0 and 0 as equal and NaN as unequal to itself.
+  samePrimitive: (left: unknown, right: unknown): boolean => left === right,
+};
 function issue(path: string, keyword: string, message: string, value: unknown): ValidationIssue {
   return {
     path,
@@ -451,7 +425,7 @@ function compileSchema(schema: JsonSchema): ValidatorFn {
     let value = input;
     const issues: ValidationIssue[] = [];
     if (value === undefined && Object.prototype.hasOwnProperty.call(schema, 'default')) {
-      value = cloneDefault(schema.default);
+      value = structuredClone(schema.default);
     }
     if (anyOf !== null) {
       const branchIssues: ValidationIssue[] = [];
@@ -470,14 +444,20 @@ function compileSchema(schema: JsonSchema): ValidatorFn {
         issues: issues.concat(branchIssues.slice(0, 3)),
       };
     }
-    if (Object.prototype.hasOwnProperty.call(schema, 'const') && !jsonEqual(value, schema.const)) {
+    if (
+      Object.prototype.hasOwnProperty.call(schema, 'const') &&
+      !deepEqual(value, schema.const, jsonEqualOptions)
+    ) {
       issues.push(issue(path, 'const', `must equal ${JSON.stringify(schema.const)}`, value));
       return {
         value,
         issues,
       };
     }
-    if (Array.isArray(schema.enum) && !schema.enum.some((item) => jsonEqual(item, value))) {
+    if (
+      Array.isArray(schema.enum) &&
+      !schema.enum.some((item) => deepEqual(item, value, jsonEqualOptions))
+    ) {
       issues.push(
         issue(
           path,

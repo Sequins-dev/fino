@@ -32,14 +32,20 @@
  * Pass `transaction: false` for statements that cannot run inside a
  * transaction (for example `CREATE INDEX CONCURRENTLY` on Postgres).
  *
+ * Construct a `Migrator` once when running multiple operations (`applied()`,
+ * `plan()`, `up()`, `down()`) against the same connection, migration set, and
+ * options, or use the top-level convenience wrappers (`getAppliedMigrations()`,
+ * `planMigrations()`, `migrate()`, `rollback()`).
+ *
  * ```ts no_run
  * import { Database } from 'fino:database';
- * import { loadMigrations, migrate, rollback } from 'fino:database/migrate';
+ * import { Migrator, loadMigrations } from 'fino:database/migrate';
  *
  * await using db = await Database.open('./app.db');
  * const migrations = await loadMigrations('./migrations/*.sql');
- * await migrate(db, migrations);   // apply everything not yet applied
- * await rollback(db, migrations);  // undo the most recent migration
+ * const migrator = new Migrator(db, migrations);
+ * await migrator.up();     // apply everything not yet applied
+ * await migrator.down();   // undo the most recent migration
  * ```
  */
 import { encodeHex } from 'fino:bytes';
@@ -464,11 +470,215 @@ function sortedUnique(migrations: Migration[]): Migration[] {
 }
 
 /**
+ * Stateful migration runner bound to a connection, migration list, and options.
+ *
+ * Validates `options.tableName` once at construction (throwing `MigrationError`
+ * immediately for invalid identifiers) and reuses the configured connection,
+ * migration set, history table, and transaction policy across `applied()`,
+ * `plan()`, `up()`, and `down()`. The top-level `getAppliedMigrations()`,
+ * `planMigrations()`, `migrate()`, and `rollback()` functions are thin
+ * wrappers over this class.
+ *
+ * ```ts no_run
+ * import { Database } from 'fino:database';
+ * import { Migrator, defineMigration } from 'fino:database/migrate';
+ *
+ * await using db = await Database.open(':memory:');
+ * const migrator = new Migrator(db, [
+ *   defineMigration({
+ *     id: '001_create_users',
+ *     up: 'CREATE TABLE users (id TEXT PRIMARY KEY)',
+ *     down: 'DROP TABLE users',
+ *   }),
+ * ]);
+ * const plan = await migrator.plan();
+ * if (plan.pending.length > 0) await migrator.up();
+ * ```
+ */
+export class Migrator {
+  /** Connection used for history queries and migration statements. @internal */
+  #db: DatabaseConnection;
+  /** Defensive copy of the migration definitions managed by this runner. @internal */
+  #migrations: Migration[];
+  /** Validated SQL identifier of the append-only history table. @internal */
+  #tableName: string;
+  /** Whether each migration runs inside `db.transaction()`. @internal */
+  #transaction: boolean;
+
+  /**
+   * Create a migrator bound to `db`, `migrations`, and `options`.
+   *
+   * `options.tableName` defaults to `'fino_migrations'` and is validated
+   * immediately; invalid SQL identifiers throw `MigrationError`.
+   * `options.transaction` defaults to `true`.
+   *
+   * ```ts no_run
+   * import { Migrator } from 'fino:database/migrate';
+   *
+   * const migrator = new Migrator(db, migrations, { tableName: 'schema_history' });
+   * ```
+   */
+  constructor(db: DatabaseConnection, migrations: Migration[] = [], options: MigrateOptions = {}) {
+    this.#db = db;
+    this.#migrations = [...migrations];
+    this.#tableName = validateTableName(options.tableName ?? 'fino_migrations');
+    this.#transaction = options.transaction !== false;
+  }
+
+  /**
+   * Validated history table name used by this migrator.
+   *
+   * ```ts no_run
+   * const migrator = new Migrator(db, migrations);
+   * migrator.tableName; // 'fino_migrations'
+   * ```
+   */
+  get tableName(): string {
+    return this.#tableName;
+  }
+
+  /**
+   * Whether each migration executes inside `db.transaction()`.
+   *
+   * ```ts no_run
+   * const migrator = new Migrator(db, migrations, { transaction: false });
+   * migrator.transaction; // false
+   * ```
+   */
+  get transaction(): boolean {
+    return this.#transaction;
+  }
+
+  /**
+   * Read currently active migrations from the history table.
+   *
+   * Replays the append-only history log so rolled-back migrations are excluded.
+   * A missing history table returns an empty array.
+   *
+   * ```ts no_run
+   * const active = await migrator.applied();
+   * ```
+   */
+  async applied(): Promise<MigrationRecord[]> {
+    return activeRecords(await readHistory(this.#db, this.#tableName));
+  }
+
+  /**
+   * Compare configured migrations against database history without executing
+   * any SQL.
+   *
+   * De-duplicates and sorts migrations by `id`, throwing `MigrationError` on
+   * duplicate ids or checksum drift in any already-applied migration.
+   *
+   * ```ts no_run
+   * const { applied, pending } = await migrator.plan();
+   * ```
+   */
+  async plan(): Promise<MigrationPlan> {
+    const applied = await this.applied();
+    const appliedById = new Map(applied.map((record) => [record.id, record]));
+    const pending: Migration[] = [];
+    for (const migration of sortedUnique(this.#migrations)) {
+      const active = appliedById.get(migration.id);
+      if (!active) {
+        pending.push(migration);
+        continue;
+      }
+      const nextChecksum = await checksumFor(migration.up, migration, this.#db);
+      if (active.checksum !== nextChecksum)
+        throw new MigrationError(`Migration checksum changed for ${migration.id}`);
+    }
+    return { applied, pending };
+  }
+
+  /**
+   * Apply all pending `up` migrations in lexicographic `id` order.
+   *
+   * Creates the history table if needed, verifies checksums via `plan()` before
+   * running anything, and wraps each migration in `db.transaction()` unless
+   * `transaction: false` was configured. Returns records for migrations applied
+   * during this call.
+   *
+   * ```ts no_run
+   * const applied = await migrator.up();
+   * ```
+   */
+  async up(): Promise<MigrationRecord[]> {
+    await ensureHistory(this.#db, this.#tableName);
+    const plan = await this.plan();
+    const applied: MigrationRecord[] = [];
+    for (const migration of plan.pending) {
+      const started = Date.now();
+      const checksum = await checksumFor(migration.up, migration, this.#db);
+      const task = async () => {
+        await runStatements(
+          this.#db,
+          await resolveBody(migration.up, { db: this.#db, migration, sql }),
+        );
+        applied.push(await record(this.#db, this.#tableName, migration, checksum, 'up', started));
+      };
+      if (!this.#transaction) await task();
+      else await this.#db.transaction(task);
+    }
+    return applied;
+  }
+
+  /**
+   * Roll back up to `steps` active migrations, newest first (descending `id`).
+   *
+   * `steps` defaults to `1`. Every reverted migration must exist in the
+   * migrator's migration list and define a `down` body, otherwise a
+   * `MigrationError` is thrown. Returns records for the reverted migrations.
+   *
+   * ```ts no_run
+   * await migrator.down();   // revert the latest migration
+   * await migrator.down(2);  // revert the next two
+   * ```
+   */
+  async down(steps = 1): Promise<MigrationRecord[]> {
+    await ensureHistory(this.#db, this.#tableName);
+    const active = (await this.applied()).sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    const byId = new Map(
+      sortedUnique(this.#migrations).map((migration) => [migration.id, migration]),
+    );
+    const rolledBack: MigrationRecord[] = [];
+    for (const activeRecord of active.slice(0, steps)) {
+      const migration = byId.get(activeRecord.id);
+      if (!migration)
+        throw new MigrationError(`No migration definition found for rollback: ${activeRecord.id}`);
+      if (!migration.down)
+        throw new MigrationError(`Migration ${activeRecord.id} does not define down SQL`);
+      const started = Date.now();
+      const task = async () => {
+        await runStatements(
+          this.#db,
+          await resolveBody(migration.down!, { db: this.#db, migration, sql }),
+        );
+        rolledBack.push(
+          await record(
+            this.#db,
+            this.#tableName,
+            migration,
+            activeRecord.checksum,
+            'down',
+            started,
+          ),
+        );
+      };
+      if (!this.#transaction) await task();
+      else await this.#db.transaction(task);
+    }
+    return rolledBack;
+  }
+}
+
+/**
  * Read currently applied migrations from the history table.
  *
- * Replays the append-only history log, so migrations that were later rolled
- * back do not appear. A missing history table is treated as an empty migration
- * history, making this safe to call against a fresh database.
+ * Delegates to `new Migrator(db, [], options).applied()`. Replays the
+ * append-only history log, so migrations that were later rolled back do not
+ * appear. A missing history table is treated as an empty migration history,
+ * making this safe to call against a fresh database.
  *
  * ```ts no_run
  * import { getAppliedMigrations } from 'fino:database/migrate';
@@ -481,18 +691,17 @@ export async function getAppliedMigrations(
   db: DatabaseConnection,
   options: MigrateOptions = {},
 ): Promise<MigrationRecord[]> {
-  return activeRecords(
-    await readHistory(db, validateTableName(options.tableName ?? 'fino_migrations')),
-  );
+  return new Migrator(db, [], options).applied();
 }
 
 /**
  * Compare migrations with database history and return applied and pending sets.
  *
- * Migrations are de-duplicated and sorted by `id` before comparison; duplicate
- * ids throw a `MigrationError`. For each migration that is already active, the
- * current checksum of its `up` body is compared against the recorded one, and
- * a mismatch throws a `MigrationError` naming the drifted migration.
+ * Delegates to `new Migrator(db, migrations, options).plan()`. Migrations are
+ * de-duplicated and sorted by `id` before comparison; duplicate ids throw a
+ * `MigrationError`. For each migration that is already active, the current
+ * checksum of its `up` body is compared against the recorded one, and a
+ * mismatch throws a `MigrationError` naming the drifted migration.
  *
  * This is a dry run: nothing is executed and no history is written, so it
  * suits a `migrate --dry-run` style status command.
@@ -509,21 +718,7 @@ export async function planMigrations(
   migrations: Migration[],
   options: MigrateOptions = {},
 ): Promise<MigrationPlan> {
-  const tableName = validateTableName(options.tableName ?? 'fino_migrations');
-  const applied = activeRecords(await readHistory(db, tableName));
-  const appliedById = new Map(applied.map((record) => [record.id, record]));
-  const pending: Migration[] = [];
-  for (const migration of sortedUnique(migrations)) {
-    const active = appliedById.get(migration.id);
-    if (!active) {
-      pending.push(migration);
-      continue;
-    }
-    const nextChecksum = await checksumFor(migration.up, migration, db);
-    if (active.checksum !== nextChecksum)
-      throw new MigrationError(`Migration checksum changed for ${migration.id}`);
-  }
-  return { applied, pending };
+  return new Migrator(db, migrations, options).plan();
 }
 
 async function runStatements(db: DatabaseConnection, statements: SqlInput[]): Promise<void> {
@@ -624,26 +819,13 @@ export async function migrate(
   migrations: Migration[],
   options: MigrateOptions = {},
 ): Promise<MigrationRecord[]> {
-  const tableName = validateTableName(options.tableName ?? 'fino_migrations');
-  await ensureHistory(db, tableName);
-  const plan = await planMigrations(db, migrations, { ...options, tableName });
-  const applied: MigrationRecord[] = [];
-  for (const migration of plan.pending) {
-    const started = Date.now();
-    const checksum = await checksumFor(migration.up, migration, db);
-    const task = async () => {
-      await runStatements(db, await resolveBody(migration.up, { db, migration, sql }));
-      applied.push(await record(db, tableName, migration, checksum, 'up', started));
-    };
-    if (options.transaction === false) await task();
-    else await db.transaction(task);
-  }
-  return applied;
+  return new Migrator(db, migrations, options).up();
 }
 
 /**
  * Roll back applied migrations by executing their `down` bodies.
  *
+ * Delegates to `new Migrator(db, migrations, options).down(options.steps)`.
  * Active migrations are reverted newest first (descending `id`); `steps`
  * controls how many and defaults to `1`. Every reverted migration must be
  * present in `migrations` and define `down`, otherwise a `MigrationError` is
@@ -664,31 +846,7 @@ export async function rollback(
   migrations: Migration[],
   options: RollbackOptions = {},
 ): Promise<MigrationRecord[]> {
-  const tableName = validateTableName(options.tableName ?? 'fino_migrations');
-  await ensureHistory(db, tableName);
-  const active = activeRecords(await readHistory(db, tableName)).sort((a, b) =>
-    a.id < b.id ? 1 : a.id > b.id ? -1 : 0,
-  );
-  const byId = new Map(sortedUnique(migrations).map((migration) => [migration.id, migration]));
-  const steps = options.steps ?? 1;
-  const rolledBack: MigrationRecord[] = [];
-  for (const activeRecord of active.slice(0, steps)) {
-    const migration = byId.get(activeRecord.id);
-    if (!migration)
-      throw new MigrationError(`No migration definition found for rollback: ${activeRecord.id}`);
-    if (!migration.down)
-      throw new MigrationError(`Migration ${activeRecord.id} does not define down SQL`);
-    const started = Date.now();
-    const task = async () => {
-      await runStatements(db, await resolveBody(migration.down!, { db, migration, sql }));
-      rolledBack.push(
-        await record(db, tableName, migration, activeRecord.checksum, 'down', started),
-      );
-    };
-    if (options.transaction === false) await task();
-    else await db.transaction(task);
-  }
-  return rolledBack;
+  return new Migrator(db, migrations, options).down(options.steps);
 }
 
 function migrationFromSql(id: string, text: string, source: string): Migration {

@@ -116,4 +116,37 @@ describe('fino:file/memory', () => {
     file.closeSync!();
     t.equal(fs.statSync('/db.sqlite').size, 7, 'statSync');
   });
+  it('normalizes trailing slashes, root bounds, relative symlinks, and multi-chunk writes', async (t) => {
+    const fs = new MemoryFileSystem({
+      'relative/seed.txt': 'rel',
+      '/dir/sub/file.txt': 'val',
+    });
+    t.equal(decode(await fs.readFile('/relative/seed.txt')), 'rel', 'relative seeded path rooted');
+    t.ok((await fs.stat('/dir/sub/')).isDirectory(), 'trailing slash accepted on stat');
+    t.ok((await fs.stat('///')).isDirectory(), 'repeated root slashes resolve to /');
+    t.equal(await fs.realpath('/../../../dir/sub/file.txt'), '/dir/sub/file.txt', '.. clamps at /');
+
+    await fs.mkdir('/dir/other');
+    await fs.symlink('sub/file.txt', '/dir/link.txt');
+    t.equal(decode(await fs.readFile('/dir/link.txt')), 'val', 'relative symlink resolves');
+    await fs.symlink('../sub/file.txt', '/dir/other/link.txt');
+    t.equal(
+      decode(await fs.readFile('/dir/other/link.txt')),
+      'val',
+      'parent-relative symlink resolves',
+    );
+
+    const handle = await fs.open('/chunks.txt', 'w');
+    const writer = handle.writer();
+    writer.write('one-');
+    writer.write(encode('two-'));
+    writer.write('three');
+    await writer.close();
+    await handle.close();
+    t.equal(
+      decode(await fs.readFile('/chunks.txt')),
+      'one-two-three',
+      'writer concatenates multiple chunks via concatBytes',
+    );
+  });
 });

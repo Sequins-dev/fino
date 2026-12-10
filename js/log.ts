@@ -690,6 +690,13 @@ function formatText(record: LogRecord): string {
   if (record.error?.stack) parts.push(record.error.stack);
   return parts.join(' ');
 }
+/** Default line writer routing warning and error levels to stderr, others to stdout. */
+function defaultWrite(line: string, record: LogRecord): void {
+  writeLine(
+    record.level === 'warn' || record.level === 'error' || record.level === 'fatal' ? 2 : 1,
+    line,
+  );
+}
 /**
  * Subscribe a JSON-lines sink.
  *
@@ -706,14 +713,7 @@ function formatText(record: LogRecord): string {
  * ```
  */
 export function createJsonSink(options: WriteSinkOptions = {}) {
-  const write =
-    options.write ??
-    ((line: string, record: LogRecord) => {
-      writeLine(
-        record.level === 'warn' || record.level === 'error' || record.level === 'fatal' ? 2 : 1,
-        line,
-      );
-    });
+  const write = options.write ?? defaultWrite;
   return subscribeLogs((record) => write(JSON.stringify(record), record), options);
 }
 /**
@@ -731,14 +731,7 @@ export function createJsonSink(options: WriteSinkOptions = {}) {
  * ```
  */
 export function createConsoleSink(options: WriteSinkOptions = {}) {
-  const write =
-    options.write ??
-    ((line: string, record: LogRecord) => {
-      writeLine(
-        record.level === 'warn' || record.level === 'error' || record.level === 'fatal' ? 2 : 1,
-        line,
-      );
-    });
+  const write = options.write ?? defaultWrite;
   return subscribeLogs((record) => write(formatText(record), record), options);
 }
 /**

@@ -9,8 +9,9 @@
  *   - ScopedFileSystem — granted read/write roots over a base provider (fino:file/scoped)
  *   - S3FileSystem — remote object storage via fetch() (future)
  *
- * The `readFile` and `writeFile` convenience methods are implemented here on
- * the abstract base class so all providers inherit them for free.
+ * The `readFile`, `writeFile`, `mkdirRecursive`, and `removeTree` convenience
+ * methods are implemented here on the abstract base class so all providers
+ * inherit them for free.
  *
  * ## Example
  *
@@ -30,7 +31,7 @@
  * @internal
  */
 import type { Stat } from './stat.ts';
-import type { Path } from '../../file/path.ts';
+import { dirname, type Path } from '../../file/path.ts';
 /**
  * A byte-oriented writer with flush and close.
  *
@@ -293,10 +294,10 @@ export interface FileHandle {
  * Defines the contract every provider must satisfy: the abstract methods are
  * the core POSIX-like primitives (`stat`, `open`, `mkdir`, `rename`, and so on)
  * that each backend implements against its own storage. The concrete
- * convenience methods `readFile` and `writeFile` are implemented here in terms
- * of `open` and the returned handle's reader/writer, so every provider inherits
- * them for free; a provider may override them when it can do the whole-file
- * transfer more efficiently.
+ * convenience methods `readFile`, `writeFile`, `mkdirRecursive`, and
+ * `removeTree` are implemented here in terms of those primitives, so every
+ * provider inherits them for free; a provider may override them when it can
+ * execute them more efficiently.
  *
  * The optional `*Sync` methods mirror the async primitives for native callback
  * integrations (such as the SQLite VFS) and can be omitted by providers that do
@@ -522,5 +523,82 @@ export abstract class FileSystem {
     } finally {
       await f.close();
     }
+  }
+  /**
+   * Create a directory and any missing parent directories (`mkdir -p`).
+   *
+   * Existing directories (including symlinks that resolve to a directory) are
+   * left alone, and concurrent creators racing on the same path are tolerated.
+   * Throws when an existing path is not a directory or when a provider-level
+   * error such as permission or scope denial (`EACCES`) prevents creation.
+   *
+   * ```typescript no_run
+   * await fs.mkdirRecursive('/tmp/app/cache/v1');
+   * ```
+   */
+  async mkdirRecursive(path: Path | string, mode?: number): Promise<void> {
+    const raw = String(path);
+    const text = raw.replace(/\/+$/, '') || (raw.startsWith('/') ? '/' : '');
+    if (text === '' || text === '/' || text === '.') return;
+    try {
+      await this.mkdir(text, mode);
+      return;
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === 'EEXIST') {
+        try {
+          if ((await this.stat(text)).isDirectory()) return;
+        } catch {
+          // Non-directory or inaccessible path: rethrow EEXIST below.
+        }
+        throw error;
+      }
+      if (code !== 'ENOENT') throw error;
+    }
+    const parent = dirname(text).toString();
+    if (parent === text) return;
+    await this.mkdirRecursive(parent, mode);
+    try {
+      await this.mkdir(text, mode);
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === 'EEXIST') {
+        try {
+          if ((await this.stat(text)).isDirectory()) return;
+        } catch {
+          // Rethrow EEXIST below.
+        }
+      }
+      throw error;
+    }
+  }
+  /**
+   * Remove a file, symbolic link, or directory tree recursively (`rm -rf`).
+   *
+   * Symbolic links are unlinked directly without descending into their
+   * targets. A missing path (`ENOENT`) is a no-op; other errors (such as
+   * permission or scope denials) propagate.
+   *
+   * ```typescript no_run
+   * await fs.removeTree('/tmp/app/staging');
+   * ```
+   */
+  async removeTree(path: Path | string): Promise<void> {
+    let stat: Stat;
+    try {
+      stat = await this.lstat(path);
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === 'ENOENT') return;
+      throw error;
+    }
+    if (!stat.isDirectory()) {
+      await this.unlink(path);
+      return;
+    }
+    const dir = (await this.dir(path)) as { entries(): Promise<Array<{ path: Path | string }>> };
+    for (const child of await dir.entries()) {
+      await this.removeTree(child.path);
+    }
+    await this.rmdir(path);
   }
 }

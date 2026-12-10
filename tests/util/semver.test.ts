@@ -1,6 +1,15 @@
 import { describe, it } from 'fino:test/test';
 import * as semver from 'fino:semver';
-import { compare, maxSatisfying, parse, satisfies, valid, validRange } from 'fino:semver';
+import {
+  SemVer,
+  SemVerRange,
+  compare,
+  maxSatisfying,
+  parse,
+  satisfies,
+  valid,
+  validRange,
+} from 'fino:semver';
 describe('fino:semver parse', () => {
   it('parses core, prerelease, and build metadata', (t) => {
     const version = parse('1.2.3-alpha.1+build.5');
@@ -218,6 +227,106 @@ describe('fino:semver release contract', () => {
       (satisfies as any)('1.2.3-alpha.1', '^1.2.3', { includePrerelease: true }),
       false,
       'third-argument includePrerelease option is not part of this API',
+    );
+  });
+});
+describe('fino:semver SemVer class', () => {
+  it('constructs SemVer instances via parse() and from() with readonly fields and string coercion', (t) => {
+    const v = SemVer.parse('  1.2.3-beta.1+build.5  ');
+    t.ok(v instanceof SemVer, 'SemVer.parse returns SemVer instance');
+    t.ok(parse('1.2.3') instanceof SemVer, 'top-level parse delegates to SemVer.parse');
+    t.equal(v.major, 1, 'major');
+    t.equal(v.minor, 2, 'minor');
+    t.equal(v.patch, 3, 'patch');
+    t.deepEqual(v.prerelease, ['beta', 1], 'prerelease');
+    t.deepEqual(v.build, ['build', '5'], 'build');
+    t.equal(v.version, '1.2.3-beta.1+build.5', 'normalized version');
+    t.equal(v.raw, '  1.2.3-beta.1+build.5  ', 'raw input preserved');
+    t.equal(v.format(), '1.2.3-beta.1+build.5', 'format returns normalized string');
+    t.equal(v.toString(), '1.2.3-beta.1+build.5', 'toString returns normalized string');
+    t.equal(v.toJSON(), '1.2.3-beta.1+build.5', 'toJSON returns normalized string');
+    t.equal(`${v}`, '1.2.3-beta.1+build.5', 'template interpolation uses normalized string');
+    t.equal(SemVer.from(v), v, 'SemVer.from returns existing instance without copying');
+    t.equal(SemVer.from('2.0.0').version, '2.0.0', 'SemVer.from parses strings');
+    t.equal(SemVer.valid(' 1.2.3 '), '1.2.3', 'SemVer.valid normalizes valid version');
+    t.equal(SemVer.valid('not-semver'), null, 'SemVer.valid returns null for invalid version');
+    t.throws(() => SemVer.parse('1.2'), /Invalid semver version/, 'SemVer.parse rejects invalid');
+  });
+
+  it('supports compare(), equals(), satisfies(), increment(), and clone()', (t) => {
+    const v1 = SemVer.parse('1.2.3-alpha.1+b1');
+    const v2 = SemVer.parse('1.2.3-alpha.1+b2');
+    const v3 = SemVer.parse('1.2.3');
+    t.equal(v1.compare(v2), 0, 'compare ignores build metadata');
+    t.equal(v1.equals(v2), true, 'equals ignores build metadata');
+    t.equal(v1.equals('1.2.3-alpha.1+other'), true, 'equals accepts strings');
+    t.ok(v1.compare(v3) < 0, 'prerelease compares below release');
+    t.ok(v3.compare('1.2.0') > 0, 'compare accepts string');
+    t.equal(SemVer.compare(v1, v3) < 0, true, 'static compare accepts SemVer instances');
+    t.equal(compare(v1, v3) < 0, true, 'top-level compare accepts SemVer instances');
+
+    const range = SemVerRange.parse('^1.2.0');
+    t.equal(v3.satisfies(range), true, 'satisfies accepts SemVerRange');
+    t.equal(v3.satisfies('^1.2.0'), true, 'satisfies accepts range string');
+    t.equal(v1.satisfies(range), false, 'prerelease excluded by stable range');
+    t.equal(satisfies(v3, range), true, 'top-level satisfies accepts class instances');
+
+    t.equal(v1.increment('major').toString(), '2.0.0', 'increment major clears prerelease/build');
+    t.equal(v1.increment('minor').toString(), '1.3.0', 'increment minor clears prerelease/build');
+    t.equal(v1.increment('patch').toString(), '1.2.4', 'increment patch clears prerelease/build');
+    t.equal(v1.toString(), '1.2.3-alpha.1+b1', 'increment does not mutate original');
+    t.throws(() => v1.increment('bogus' as any), TypeError, 'invalid increment part throws');
+
+    const copy = v1.clone();
+    t.notEqual(copy, v1, 'clone returns distinct instance');
+    t.equal(copy.version, v1.version, 'clone preserves version');
+    t.equal(copy.raw, v1.raw, 'clone preserves raw');
+    copy.prerelease.push('mutated');
+    copy.build.push('mutated');
+    t.deepEqual(v1.prerelease, ['alpha', 1], 'clone detaches prerelease array');
+    t.deepEqual(v1.build, ['b1'], 'clone detaches build array');
+  });
+});
+describe('fino:semver SemVerRange class', () => {
+  it('parses once and evaluates test() and maxSatisfying() across strings and SemVer instances', (t) => {
+    const range = SemVerRange.parse('  ^1.2.0 || ^2.1.0  ');
+    t.ok(range instanceof SemVerRange, 'SemVerRange.parse returns SemVerRange instance');
+    t.equal(range.raw, '^1.2.0 || ^2.1.0', 'raw is trimmed');
+    t.equal(range.toString(), '^1.2.0 || ^2.1.0', 'toString');
+    t.equal(range.toJSON(), '^1.2.0 || ^2.1.0', 'toJSON');
+    t.equal(`${range}`, '^1.2.0 || ^2.1.0', 'template interpolation');
+    t.equal(SemVerRange.from(range), range, 'SemVerRange.from returns existing instance');
+    t.equal(SemVerRange.parse('').toString(), '*', 'empty range normalizes to wildcard');
+    t.equal(SemVerRange.parse(null).toString(), '*', 'null range normalizes to wildcard');
+    t.equal(SemVerRange.valid(' ^1.0.0 '), '^1.0.0', 'SemVerRange.valid returns trimmed');
+    t.equal(SemVerRange.valid('|| ^1.0.0'), null, 'SemVerRange.valid returns null on invalid');
+
+    t.equal(range.test('1.4.0'), true, 'test accepts string matching first branch');
+    t.equal(range.test(SemVer.parse('2.3.0')), true, 'test accepts SemVer matching second branch');
+    t.equal(range.test('2.0.5'), false, 'test rejects non-matching version');
+    t.throws(() => range.test('bad'), /Invalid semver version/, 'test rejects invalid version');
+
+    const stringBest = range.maxSatisfying(['1.2.0', '  2.4.0+meta  ', '2.0.0', '3.0.0']);
+    t.equal(stringBest, '  2.4.0+meta  ', 'maxSatisfying preserves original string entry');
+
+    const parsedCandidates = [SemVer.parse('1.2.0'), SemVer.parse('1.9.0'), SemVer.parse('3.0.0')];
+    const bestInstance = range.maxSatisfying(parsedCandidates);
+    t.equal(bestInstance, parsedCandidates[1], 'maxSatisfying preserves SemVer instance');
+    t.equal(range.maxSatisfying([]), null, 'empty candidate list returns null');
+    t.throws(
+      () => range.maxSatisfying(['1.2.0', 'not-a-version']),
+      /Invalid semver version/,
+      'invalid candidate throws',
+    );
+    t.throws(
+      () => SemVerRange.parse('^1.0.0 ||'),
+      /Invalid semver range/,
+      'malformed range rejected',
+    );
+    t.throws(
+      () => maxSatisfying([], '^1.0.0 ||'),
+      /Invalid semver range/,
+      'maxSatisfying validates range even when candidates are empty',
     );
   });
 });
