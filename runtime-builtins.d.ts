@@ -1179,11 +1179,13 @@ declare module 'internal:realm-native' {
    * output; `'wasm-pool-worker'` starts `internal:wasm/pool-worker` under the
    * creator's rules; `'sim-guest'` starts
    * `internal:sim/guest` for the simulation `entry` behind the fail-closed
-   * I/O remaps; `'test-rules'` (test runner only) authorizes `rules` as a
+   * I/O remaps; `'denied-host'` starts the caller-authorized `entry` behind
+   * fail-closed host I/O, broadcast, process/sandbox Realm, and untrusted-libc
+   * remaps; `'test-rules'` (test runner only) authorizes `rules` as a
    * leading rule prefix for `entry`.
    */
   export function mintEntryToken(
-    kind: 'test-worker' | 'wasm-pool-worker' | 'sim-guest' | 'test-rules',
+    kind: 'test-worker' | 'wasm-pool-worker' | 'sim-guest' | 'denied-host' | 'test-rules',
     entry?: string,
     rules?: readonly object[],
   ): string;
@@ -1202,10 +1204,39 @@ declare module 'internal:realm-native' {
     reusable?: boolean,
   ): string;
   /** Discard a grant that will not be used again. */
+  /**
+   * Return the stdio forwarding policy for an unspent grant: 0 (ignore),
+   * 1 (forward verbatim), or 2 (sanitize control sequences before forwarding).
+   */
+  export function getGrantStdioPolicy(grant: string): 0 | 1 | 2;
   export function releaseRealmGrant(grant: string): void;
   /**
    * Dynamically import `specifier` with user authority and no referrer.
    */
+  export function importAsUser(specifier: string): Promise<Record<string, unknown>>;
+}
+
+/**
+ * internal:realm-authority — Rust-backed child Realm authorization without
+ * process or sandbox Realm creation bindings.
+ *
+ * @internal
+ */
+declare module 'internal:realm-authority' {
+  export function mintEntryToken(
+    kind: 'test-worker' | 'wasm-pool-worker' | 'sim-guest' | 'denied-host' | 'test-rules',
+    entry?: string,
+    rules?: readonly object[],
+  ): string;
+  export function releaseEntryToken(token: string): void;
+  export function authorizeRealm(
+    entry: string | undefined,
+    rules: readonly object[],
+    entryToken?: string,
+    reusable?: boolean,
+  ): string;
+  export function getGrantStdioPolicy(grant: string): 0 | 1 | 2;
+  export function releaseRealmGrant(grant: string): void;
   export function importAsUser(specifier: string): Promise<Record<string, unknown>>;
 }
 

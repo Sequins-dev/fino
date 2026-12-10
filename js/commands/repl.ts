@@ -43,6 +43,7 @@
  */
 import { Task } from '../task.ts';
 import { EnvelopeKind } from 'internal:realm/envelope';
+import { postControl } from 'internal:realm/transport-port';
 import { Realm } from '../realm/index.ts';
 import { stdin, stdout } from '../process.ts';
 import { stdinIsTTY, stdoutIsTTY } from '../tty.ts';
@@ -454,11 +455,7 @@ async function runReplCommand(): Promise<void> {
   } finally {
     restoreRaw?.();
   }
-  (port as unknown as { _postControl(k: number, c: number, m: unknown): void })._postControl(
-    EnvelopeKind.Terminate,
-    0,
-    null,
-  );
+  postControl(port, EnvelopeKind.Terminate, 0, null);
   port.close();
   await runPromise;
 }

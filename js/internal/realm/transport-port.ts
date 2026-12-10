@@ -31,6 +31,106 @@ import { env } from 'internal:process';
 import { createTransitChannel } from 'internal:transit-port';
 import { ignoreWithdrawn, readable, refReads, removeRead, unrefReads } from 'internal:runtime/loop';
 import { resolveRpc, rejectRpc, pushChunk, endStream, errStream } from 'internal:parent-rpc';
+import {
+  WeakMapCtor,
+  WeakMapPrototypeGet,
+  WeakMapPrototypeHas,
+  WeakMapPrototypeSet,
+} from 'internal:primordials';
+
+type RawSendFn = (
+  header: Uint8Array,
+  data: Uint8Array,
+  stores: Uint8Array[],
+  ports: [number, number][],
+) => void;
+
+interface ControlChannel {
+  post(
+    kind: Envelope['kind'],
+    correlation: number,
+    message: unknown,
+    transfer?: Transferable[],
+    deliverWhenClosed?: boolean,
+  ): void;
+  postSerialized(
+    kind: Envelope['kind'],
+    correlation: number,
+    sourceParts: readonly Uint8Array[],
+  ): void;
+}
+
+// Keep runtime control-frame sending off the public port object so untrusted
+// code inside a child Realm (which can access `globalThis.realmPort`) cannot
+// forge control envelopes such as `Stdio`, `Coverage`, or `Terminate`.
+const controlChannels = new WeakMapCtor<object, ControlChannel>();
+
+/** Whether `port` has a private runtime control channel registered. @internal */
+export function hasControlChannel(port: unknown): port is BaseTransportPort {
+  return typeof port === 'object' && port !== null && WeakMapPrototypeHas(controlChannels, port);
+}
+
+/**
+ * Send runtime control traffic — a call, a result, a termination request, or
+ * an RPC frame — over `port`'s private control channel.
+ *
+ * @internal
+ */
+export function postControl(
+  port: unknown,
+  kind: Envelope['kind'],
+  correlation: number,
+  message: unknown,
+  transfer?: Transferable[],
+): void {
+  if (typeof port !== 'object' || port === null) return;
+  const channel = WeakMapPrototypeGet(controlChannels, port);
+  if (channel === undefined) {
+    throw new TypeError('postControl: target is not a controllable Realm transport port');
+  }
+  channel.post(kind, correlation, message, transfer, false);
+}
+
+/**
+ * Send a control frame even when application code has closed `port`.
+ *
+ * @internal
+ */
+export function postControlEvenIfClosed(
+  port: unknown,
+  kind: Envelope['kind'],
+  correlation: number,
+  message: unknown,
+): void {
+  if (typeof port !== 'object' || port === null) return;
+  const channel = WeakMapPrototypeGet(controlChannels, port);
+  if (channel === undefined) {
+    throw new TypeError(
+      'postControlEvenIfClosed: target is not a controllable Realm transport port',
+    );
+  }
+  channel.post(kind, correlation, message, undefined, true);
+}
+
+/**
+ * Send an already-serialized control payload over `port`'s private control
+ * channel.
+ *
+ * @internal
+ */
+export function postSerializedControl(
+  port: unknown,
+  kind: Envelope['kind'],
+  correlation: number,
+  sourceParts: readonly Uint8Array[],
+): void {
+  if (typeof port !== 'object' || port === null) return;
+  const channel = WeakMapPrototypeGet(controlChannels, port);
+  if (channel === undefined) {
+    throw new TypeError('postSerializedControl: target is not a controllable Realm transport port');
+  }
+  channel.postSerialized(kind, correlation, sourceParts);
+}
 
 // Retain control metadata only: payloads can contain secrets or application data.
 const traceControl = env['FINO_TRACE_READINESS'] === '1';
@@ -91,6 +191,20 @@ export abstract class BaseTransportPort extends EventTarget {
   #observers = new Set<TransportObserver>();
   #sequence = 0;
   #diagnosticPort = traceControl ? ++nextDiagnosticPort : 0;
+  #send: RawSendFn;
+
+  constructor(send: RawSendFn) {
+    super();
+    this.#send = send;
+    WeakMapPrototypeSet(controlChannels, this, {
+      post: (kind, correlation, message, transfer, deliverWhenClosed) => {
+        this.#postEnvelope({ kind, correlation }, message, transfer, deliverWhenClosed);
+      },
+      postSerialized: (kind, correlation, sourceParts) => {
+        this.#postSerializedControl(kind, correlation, sourceParts);
+      },
+    });
+  }
 
   #trace(stage: string, envelope?: Envelope): void {
     if (!traceControl) return;
@@ -308,17 +422,6 @@ export abstract class BaseTransportPort extends EventTarget {
    */
   protected _onClose(): void {}
   /**
-   * Hand an encoded message to the concrete transport.
-   *
-   * @internal
-   */
-  protected abstract _send(
-    header: Uint8Array,
-    data: Uint8Array,
-    stores: Uint8Array[],
-    ports: [number, number][],
-  ): void;
-  /**
    * Whether this transport can move a live `MessagePort` to the far side.
    *
    * A transit channel is a pair of descriptors in one process, so only
@@ -339,7 +442,7 @@ export abstract class BaseTransportPort extends EventTarget {
    *
    * @internal
    */
-  protected _postEnvelope(
+  #postEnvelope(
     envelope: Envelope,
     message: unknown,
     transferOrOpts?: Transferable[] | StructuredSerializeOptions,
@@ -385,7 +488,7 @@ export abstract class BaseTransportPort extends EventTarget {
       transferABs.length > 0 ? transferABs : undefined,
     );
     const [data, ...stores] = parts;
-    this._send(encodeEnvelope(envelope), data!, stores, portInfos);
+    this.#send(encodeEnvelope(envelope), data!, stores, portInfos);
     this.#trace('sent', envelope);
     if (this.#observers.size > 0) {
       this.#observe({
@@ -398,46 +501,7 @@ export abstract class BaseTransportPort extends EventTarget {
       });
     }
   }
-  /**
-   * Send runtime control traffic — a call, a result, a termination request, or
-   * an RPC frame — rather than application data.
-   *
-   * The kind travels in the header, never in the payload, so a realm cannot
-   * fabricate one by posting a plain object with the right property on it.
-   *
-   * @internal
-   */
-  _postControl(
-    kind: Envelope['kind'],
-    correlation: number,
-    message: unknown,
-    transfer?: Transferable[],
-  ): void {
-    this._postEnvelope({ kind, correlation }, message, transfer);
-  }
-  /**
-   * Send a control frame even when application code has closed this port.
-   *
-   * Closing `realm.port` stops application messaging, but the owning Realm
-   * still needs to deliver a termination request over the same link: dropping
-   * it would leave the child running and its `run()` pending forever. Only
-   * links that stay usable after `close()` (reactor-pooled, sandbox, and
-   * process links) may use this.
-   *
-   * @internal
-   */
-  _postControlEvenIfClosed(kind: Envelope['kind'], correlation: number, message: unknown): void {
-    this._postEnvelope({ kind, correlation }, message, undefined, true);
-  }
-  /**
-   * Send an already serialized control payload.
-   *
-   * This preserves recorded structured-clone bytes and transferred backing
-   * stores instead of decoding and serializing them a second time.
-   *
-   * @internal
-   */
-  _postSerializedControl(
+  #postSerializedControl(
     kind: Envelope['kind'],
     correlation: number,
     sourceParts: readonly Uint8Array[],
@@ -451,7 +515,7 @@ export abstract class BaseTransportPort extends EventTarget {
     const parts = sourceParts.map((part) => part.slice());
     const [data, ...stores] = parts;
     if (data === undefined) throw new TypeError('Serialized control payload requires data');
-    this._send(encodeEnvelope(envelope), data, stores, []);
+    this.#send(encodeEnvelope(envelope), data, stores, []);
     this.#trace('sent', envelope);
     if (this.#observers.size > 0) {
       this.#observe({
@@ -468,7 +532,7 @@ export abstract class BaseTransportPort extends EventTarget {
    * Send an application message.
    */
   postMessage(message: any, transferOrOpts?: Transferable[] | StructuredSerializeOptions): void {
-    this._postEnvelope(messageEnvelope(), message, transferOrOpts);
+    this.#postEnvelope(messageEnvelope(), message, transferOrOpts);
   }
   /**
    * Decode one incoming message and route it by envelope kind.
@@ -670,23 +734,13 @@ export class RealmPort extends BaseTransportPort {
   #onmessageerror: ((ev: Event) => void) | null = null;
 
   constructor(link: RealmLink) {
-    super();
+    super((header, data, stores, ports) => link.send(header, data, stores, ports));
     this.#link = link;
   }
 
   /** Which transport carries this port's messages. */
   get transport(): RealmLink['transport'] {
     return this.#link.transport;
-  }
-
-  /** @internal */
-  protected override _send(
-    header: Uint8Array,
-    data: Uint8Array,
-    stores: Uint8Array[],
-    ports: [number, number][],
-  ): void {
-    this.#link.send(header, data, stores, ports);
   }
 
   /** @internal */

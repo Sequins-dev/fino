@@ -9,6 +9,7 @@
  * @internal
  */
 import { EnvelopeKind, type EnvelopeKindValue } from 'internal:realm/envelope';
+import { hasControlChannel, postControl } from 'internal:realm/transport-port';
 import type { RandomSource } from 'internal:runtime/random';
 
 interface FaultTransportPort {
@@ -19,7 +20,6 @@ interface FaultTransportPort {
     ) => boolean,
     options?: { first?: boolean },
   ): () => void;
-  _postControl(kind: EnvelopeKindValue, correlation: number, value: unknown): void;
 }
 
 /** Settings for deterministic Realm RPC failures. @internal */
@@ -37,7 +37,7 @@ function isFaultPort(value: unknown): value is FaultTransportPort {
     typeof value === 'object' &&
     value !== null &&
     typeof (value as { _addControlHandler?: unknown })._addControlHandler === 'function' &&
-    typeof (value as { _postControl?: unknown })._postControl === 'function'
+    hasControlChannel(value)
   );
 }
 
@@ -80,7 +80,8 @@ export function bindRpcFaults(
 
       const message =
         options.message ?? `fino:sim — injected fault in ${request.specifier}.${request.method}`;
-      port._postControl(
+      postControl(
+        port,
         envelope.kind === EnvelopeKind.RpcStreamRequest
           ? EnvelopeKind.RpcError
           : EnvelopeKind.RpcResponse,

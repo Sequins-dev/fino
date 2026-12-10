@@ -14,7 +14,7 @@ const DIRECT_LIBC_ALLOWED: Record<string, string> = {
   'internal/runtime/io_uring.ts': 'readiness backend',
   'internal/runtime/kqueue.ts': 'readiness backend',
   'internal/runtime/poll.ts': 'readiness backend',
-  'internal/runtime/libc.ts': 'diagnostic output and processor count',
+  'internal/runtime/host-libc.ts': 'diagnostic output and processor count',
   'internal/runtime/output-capture.ts': 'fino test CLI output capture',
 };
 
