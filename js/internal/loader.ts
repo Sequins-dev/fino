@@ -258,10 +258,16 @@ function canonicalCase(path: string): string {
   while (length < 4096 && pathBytes[length] !== 0) length++;
   return decodeUtf8(pathBytes, length);
 }
-/** Whether names under the existing directory `dir` compare case-insensitively. */
+/**
+ * Whether names under `dir` compare case-insensitively.
+ *
+ * On macOS, fails safe (`true`) when `pathconf(_PC_CASE_SENSITIVE)` returns
+ * `-1` (e.g. `EACCES`, `EPERM`, `EINVAL`, `ENOTSUP`, `ENOENT`): only an
+ * explicit `1` disables case folding.
+ */
 function foldsCase(dir: string): boolean {
   return (
-    IS_DARWIN && NumberCtor(lib.symbols.pathconf(encodeUtf8(dir, true), PC_CASE_SENSITIVE)) === 0
+    IS_DARWIN && NumberCtor(lib.symbols.pathconf(encodeUtf8(dir, true), PC_CASE_SENSITIVE)) !== 1
   );
 }
 
@@ -377,7 +383,7 @@ function missing(
 ): Walk | null {
   const base = resolved === '' ? '' : canonicalCase(resolved);
   const path = normalizePath(base + tail);
-  let at = base.length + 1;
+  let at = StringPrototypeStartsWith(path, base + '/') ? base.length + 1 : 1;
   while (at < path.length) {
     let end = StringPrototypeIndexOf(path, '/', at);
     if (end < 0) end = path.length;
@@ -434,12 +440,36 @@ function walkBlocked(from: string | null, target: Walk): boolean {
   return blocked(from, target.path, target.folded);
 }
 /**
+ * Whether the normalized pre-symlink path `path` or any of its directory
+ * prefixes is blocked under `folded` case matching. Checking this before
+ * `walk()` ensures a block naming a symlinked directory (such as `/tmp/*` on
+ * macOS or an aliased tree) cannot be stripped when symlinks are dereferenced.
+ */
+function lexicalBlocked(
+  from: string | null,
+  path: string,
+  folded: boolean,
+  directory: boolean,
+): boolean {
+  let at = 1;
+  while (at < path.length) {
+    let end = StringPrototypeIndexOf(path, '/', at);
+    if (end < 0) end = path.length;
+    const prefix = StringPrototypeSlice(path, 0, end);
+    const isFinal = end === path.length;
+    if ((isFinal && !directory ? blocked : dirBlocked)(from, prefix, folded)) return true;
+    at = end + 1;
+  }
+  return blocked(from, path, folded) || (directory && dirBlocked(from, path, folded));
+}
+/**
  * Resolve the normalized path `lexical` to a module file under `from`'s rules.
  *
- * The lexical path is checked before any probe. Then each candidate (the path
- * itself, then each extension) is walked in order, checking every name it
- * passes: a blocked candidate refuses the import whether or not it exists, and
- * the first existing regular file wins. A
+ * Each lexical candidate (`lexical`, then `lexical + ext`) and every one of
+ * its directory prefixes is checked before any probe or symlink dereference,
+ * with case folding on case-insensitive volumes. Each candidate is then walked
+ * in order, checking every name it passes: a blocked candidate refuses the
+ * import whether or not it exists, and the first existing regular file wins. A
  * refusal therefore never depends on whether a blocked file exists. `exact`
  * disables extension probing; `directory` marks a specifier with a trailing
  * slash, which names a directory and so never a module.
@@ -450,9 +480,16 @@ function resolvePath(
   exact: boolean,
   directory: boolean,
 ): Outcome {
-  if (blocked(from, lexical, false)) return OUTCOME_BLOCKED;
+  const rootFolded = foldsCase('/');
+  if (lexicalBlocked(from, lexical, rootFolded, directory)) return OUTCOME_BLOCKED;
   const base = walk(lexical, from);
-  if (base === null || walkBlocked(from, base)) return OUTCOME_BLOCKED;
+  if (
+    base === null ||
+    walkBlocked(from, base) ||
+    (base.folded && !rootFolded && lexicalBlocked(from, lexical, true, directory))
+  ) {
+    return OUTCOME_BLOCKED;
+  }
   if (directory) return OUTCOME_MISSING;
   if (base.kind === KIND_FILE) return base.path;
   if (exact) return OUTCOME_MISSING;
@@ -460,9 +497,17 @@ function resolvePath(
   while (start < EXTENSIONS.length) {
     let end = StringPrototypeIndexOf(EXTENSIONS, ' ', start);
     if (end < 0) end = EXTENSIONS.length;
-    const probed = walk(lexical + StringPrototypeSlice(EXTENSIONS, start, end), from);
+    const candidate = lexical + StringPrototypeSlice(EXTENSIONS, start, end);
     start = end + 1;
-    if (probed === null || walkBlocked(from, probed)) return OUTCOME_BLOCKED;
+    if (lexicalBlocked(from, candidate, rootFolded, false)) return OUTCOME_BLOCKED;
+    const probed = walk(candidate, from);
+    if (
+      probed === null ||
+      walkBlocked(from, probed) ||
+      (probed.folded && !rootFolded && lexicalBlocked(from, candidate, true, false))
+    ) {
+      return OUTCOME_BLOCKED;
+    }
     if (probed.kind === KIND_FILE) return probed.path;
   }
   return OUTCOME_MISSING;

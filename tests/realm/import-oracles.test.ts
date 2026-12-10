@@ -8,6 +8,8 @@ import { Realm, ImportMap } from 'fino:realm';
 import { DiskFileSystem } from 'fino:file';
 import { os } from 'fino:process';
 import { importDirective } from 'internal:loader-hooks';
+import { mintEntryToken } from 'internal:realm-native';
+import { normaliseRules } from 'internal:realm/entry-authority';
 
 const encoder = new TextEncoder();
 
@@ -28,6 +30,7 @@ async function hostTree(fs: DiskFileSystem): Promise<{ root: string; cleanup(): 
     '',
     '/allowed',
     '/allowed/dirmod.ts',
+    '/allowed/very-long-subdir-name',
     '/secret',
     '/secret/presentdir',
     '/.fino',
@@ -42,8 +45,15 @@ async function hostTree(fs: DiskFileSystem): Promise<{ root: string; cleanup(): 
   await fs.symlink(`${root}/secret/present.ts`, `${root}/allowed/sym`);
   await fs.symlink(`${root}/secret/absent.ts`, `${root}/allowed/dsym`);
   await fs.symlink(`${root}/secret`, `${root}/link`);
+  await fs.symlink(`${root}/secret`, `${root}/alias`);
+  await fs.symlink(`${root}/allowed`, `${root}/shadow-dir-link`);
+  await fs.symlink(`${root}/shadow-dir-link`, `${root}/link-to-shadow`);
   await fs.symlink('../allowed/ok.ts', `${root}/secret/escape-link`);
   await fs.symlink('ok.ts/../ok.ts', `${root}/allowed/notdir`);
+  await fs.symlink(
+    'missing/../../../secret/absent.ts',
+    `${root}/allowed/very-long-subdir-name/dangling-up`,
+  );
   await write(
     `${root}/.fino/package-map.json`,
     JSON.stringify({
@@ -63,8 +73,12 @@ async function hostTree(fs: DiskFileSystem): Promise<{ root: string; cleanup(): 
         '/allowed/sym',
         '/allowed/dsym',
         '/allowed/notdir',
+        '/allowed/very-long-subdir-name/dangling-up',
         '/secret/escape-link',
         '/link',
+        '/alias',
+        '/shadow-dir-link',
+        '/link-to-shadow',
       ])
         await fs.unlink(root + link);
       for (const file of [
@@ -78,6 +92,7 @@ async function hostTree(fs: DiskFileSystem): Promise<{ root: string; cleanup(): 
       for (const dir of [
         '/allowed/noread',
         '/allowed/dirmod.ts',
+        '/allowed/very-long-subdir-name',
         '/allowed',
         '/secret/presentdir',
         '/secret',
@@ -243,6 +258,151 @@ describe('Import resolution existence oracles', () => {
       const specs = [`${root}/SECRET/escape-link`, `${root}/SECRET/absent-link`];
       const result = await probe(root, specs, blockSecret(root));
       for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('refuses extensionless imports matching an exact block under a symlinked directory', async (t) => {
+    await withTree(async (root) => {
+      const specs = [`${root}/alias/present`, `${root}/alias/absent`];
+      const overrides = ImportMap.inherit([
+        { pattern: `${root}/alias/present.ts`, directive: 'block' },
+        { pattern: `${root}/alias/absent.ts`, directive: 'block' },
+      ]);
+      const result = await probe(root, specs, overrides);
+      for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+      // Also verify child Realm entries (scheduled & process) cannot bypass via extension probing.
+      const modes = os === 'linux' ? ['scheduled', 'process', 'sandbox'] : ['scheduled', 'process'];
+      for (const mode of modes) {
+        using spawner = Realm.fromSource<
+          (entries: string[], mode: string, denyChild?: boolean) => Promise<string[]>
+        >(SPAWN_PROBE, { root, specifier: `${root}/spawner.ts`, overrides });
+        const entryResults = await spawner.call(specs, mode);
+        t.equal(
+          entryResults[1]!.replace(specs[1]!, specs[0]!),
+          entryResults[0],
+          `${mode}: present and absent extensionless symlink entries match`,
+        );
+        for (let i = 0; i < specs.length; i++) {
+          t.ok(entryResults[i]!.includes(entryRefusal(specs[i]!)), `${mode}: ${entryResults[i]}`);
+        }
+      }
+    });
+  });
+
+  it('enforces case-folded blocks naming a symlinked directory (including /tmp on macOS)', async (t) => {
+    await withTree(async (root) => {
+      const fs = new DiskFileSystem();
+      let insensitive = false;
+      try {
+        await fs.lstat(`${root}/SECRET/PRESENT.TS`);
+        insensitive = true;
+      } catch {
+        // case-sensitive volume
+      }
+      if (!insensitive) {
+        t.ok(true, 'case-sensitive volume: uppercase spellings are distinct');
+        return;
+      }
+      const targets: Array<{ blockPattern: string; specs: string[] }> = [
+        {
+          blockPattern: `${root}/alias/*`,
+          specs: [`${root}/ALIAS/present.ts`, `${root}/ALIAS/absent.ts`],
+        },
+      ];
+      if (root.startsWith('/private/tmp/')) {
+        const tmpRoot = root.slice('/private'.length);
+        targets.push({
+          blockPattern: `${tmpRoot}/secret/*`,
+          specs: [`${tmpRoot}/SECRET/present.ts`, `${tmpRoot}/SECRET/absent.ts`],
+        });
+      }
+      for (const { blockPattern, specs } of targets) {
+        const overrides = ImportMap.inherit([{ pattern: blockPattern, directive: 'block' }]);
+        const result = await probe(root, specs, overrides);
+        for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+        for (const mode of ['scheduled', 'process']) {
+          using spawner = Realm.fromSource<
+            (entries: string[], mode: string, denyChild?: boolean) => Promise<string[]>
+          >(SPAWN_PROBE, { root, specifier: `${root}/spawner.ts`, overrides });
+          const entryResults = await spawner.call(specs, mode);
+          t.equal(
+            entryResults[1]!.replace(specs[1]!, specs[0]!),
+            entryResults[0],
+            `${mode} ${blockPattern}: present and absent entries match`,
+          );
+          for (let i = 0; i < specs.length; i++) {
+            t.ok(
+              entryResults[i]!.includes(entryRefusal(specs[i]!)),
+              `${mode} ${blockPattern}: ${entryResults[i]}`,
+            );
+          }
+        }
+      }
+    });
+  });
+
+  it('keeps a directory subtree blocked when an intermediate allow rule is re-blocked', async (t) => {
+    await withTree(async (root) => {
+      const overrides = ImportMap.inherit([
+        { pattern: `${root}/shadow-dir-link/*`, directive: 'block' },
+        { pattern: `${root}/shadow-dir-link/sub/*`, directive: 'inherit' },
+        { pattern: `${root}/shadow-dir-link/sub/*`, directive: 'block' },
+      ]);
+      const specs = [`${root}/link-to-shadow/ok.ts`, `${root}/link-to-shadow/absent.ts`];
+      const result = await probe(root, specs, overrides);
+      for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('fails safe to case-insensitive matching on macOS when pathconf returns -1', async (t) => {
+    if (os !== 'darwin') {
+      t.ok(true, 'macOS-only pathconf(_PC_CASE_SENSITIVE) behavior');
+      return;
+    }
+    await withTree(async (root) => {
+      const replacement = `${root}/fake-io-loader.ts`;
+      const specifier = `${root}/pathconf-probe.ts`;
+      const fakeIoLoader = `
+        import { dlopen } from 'fino:ffi';
+        const real = dlopen('/usr/lib/libSystem.B.dylib', {
+          lstat: { parameters: ['buffer', 'buffer'], result: 'i32' },
+          readlink: { parameters: ['buffer', 'buffer', 'usize'], result: 'isize' },
+          realpath: { parameters: ['buffer', 'buffer'], result: 'pointer' },
+        });
+        export const lib = {
+          symbols: {
+            lstat: real.symbols.lstat,
+            readlink: real.symbols.readlink,
+            realpath: real.symbols.realpath,
+            pathconf() { return -1n; },
+          },
+        };
+      `;
+      const overrides = ImportMap.inherit([
+        { pattern: 'internal:io/loader', directive: { type: 'remap', target: replacement } },
+        { pattern: replacement, directive: { type: 'source', code: fakeIoLoader, source_map: '' } },
+        { pattern: `${root}/secret/present.ts`, directive: 'block' },
+        { pattern: `${root}/secret/absent.ts`, directive: 'block' },
+      ]);
+      using realm = Realm.fromSource<(specs: string[]) => Promise<Record<string, string>>>(
+        RESOLUTION_PROBE,
+        {
+          root,
+          specifier,
+          entryToken: mintEntryToken('test-rules', specifier, normaliseRules(overrides.toRules())),
+        },
+      );
+      const specs = [`${root}/secret/PRESENT.TS`, `${root}/secret/ABSENT.TS`];
+      const result = await realm.call(specs);
+      for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('checks all prefixes after .. in a dangling symlink target', async (t) => {
+    await withTree(async (root) => {
+      const spec = `${root}/allowed/very-long-subdir-name/dangling-up`;
+      const result = await probe(root, [spec], blockSecret(root));
+      assertOutcome(t, result, spec, refusal(spec));
     });
   });
 
