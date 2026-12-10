@@ -49,7 +49,8 @@
  * - CommonMark: https://spec.commonmark.org/0.31.2/
  * - GitHub Flavored Markdown: https://github.github.com/gfm/
  */
-import { Scanner } from '../parsing/scanner.ts';
+import { Scanner } from 'fino:parsing/scanner';
+import { escapeHtml } from 'fino:template';
 /**
  * Options controlling Markdown HTML rendering, link safety, and code output.
  *
@@ -250,14 +251,6 @@ interface ParseState {
   lines: Line[];
   index: number;
   references: Record<string, string>;
-}
-function escapeHtml(value: unknown): string {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 function escapeAttribute(value: unknown): string {
   return escapeHtml(value);

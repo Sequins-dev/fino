@@ -52,23 +52,19 @@
  *
  * ```ts no_run
  * import { sqliteStore } from 'fino:store';
- * import {
- *   listThreadSummaries,
- *   markThreadSeen,
- *   summarizeAttention,
- *   updateThreadInfo,
- * } from 'fino:ai/threads';
+ * import { ThreadRegistry, summarizeAttention } from 'fino:ai/threads';
  *
  * const store = await sqliteStore({ path: '.fino/sessions.db' });
- * await updateThreadInfo(store, 'ticket-42', { title: 'Flaky loader test' });
+ * const registry = new ThreadRegistry(store);
+ * await registry.updateInfo('ticket-42', { title: 'Flaky loader test' });
  *
- * const threads = await listThreadSummaries(store);
+ * const threads = await registry.listSummaries();
  * for (const { thread, info, attention } of threads) {
  *   console.log(info.title ?? thread.threadId, attention);
  * }
  * const badge = summarizeAttention(threads, { exclude: 'ticket-42' });
  * if (badge.input) console.log('another thread is waiting for you');
- * await markThreadSeen(store, 'ticket-42');
+ * await registry.markSeen('ticket-42');
  * ```
  */
 import { updateStoreValue, type AtomicStore } from 'fino:store';
@@ -267,6 +263,131 @@ export function summarizeAttention(
 }
 
 /**
+ * Store-bound registry for thread metadata, seen markers, and attention
+ * summaries.
+ *
+ * Binds an `AtomicStore` once so callers can query and update thread records
+ * without threading the store through every call. All top-level store-bound
+ * helpers (`loadThreadInfo`, `updateThreadInfo`, `markThreadSeen`,
+ * `deleteThreadInfo`, `loadThreadSummary`, `listThreadSummaries`) delegate to
+ * this class.
+ *
+ * ```ts no_run
+ * import { memoryStore } from 'fino:store';
+ * import { ThreadRegistry } from 'fino:ai/threads';
+ *
+ * const registry = new ThreadRegistry(memoryStore());
+ * const summaries = await registry.listSummaries();
+ * ```
+ */
+export class ThreadRegistry {
+  readonly #store: AtomicStore;
+  readonly #info: AtomicStore;
+
+  /** Create a registry reading and writing thread metadata in `store`. */
+  constructor(store: AtomicStore) {
+    this.#store = store;
+    this.#info = infoValues(store);
+  }
+
+  /**
+   * Load a thread's metadata, or the defaults (`archived: false`, no title,
+   * not seen) when none has been written. Does not check that the thread exists.
+   */
+  async loadInfo(threadId: string): Promise<ThreadInfo> {
+    const stored = await this.#info.get<ThreadInfo>(infoKey(threadId));
+    return stored ? structuredClone(stored) : defaultInfo(threadId);
+  }
+
+  /**
+   * Apply `change` to a thread's metadata and return the stored result.
+   *
+   * Uses a checked read-modify-write that retries on conflict. Throws a
+   * `TypeError` for an invalid change and an `Error` when the thread does not
+   * exist.
+   */
+  async updateInfo(threadId: string, change: ThreadInfoChange): Promise<ThreadInfo> {
+    validateChange(change);
+    if (!(await loadConversationThread(this.#store, threadId))) {
+      throw new Error(`Thread ${threadId} not found`);
+    }
+    const next = await updateStoreValue<ThreadInfo>(this.#info, infoKey(threadId), (current) =>
+      applyChange(current ?? defaultInfo(threadId), change),
+    );
+    return structuredClone(next);
+  }
+
+  /**
+   * Acknowledge a thread's head so a finished or failed run stops asking for
+   * attention. `marker` defaults to the head stored now; pass
+   * `threadMarker(thread)` for the head that was actually displayed.
+   */
+  async markSeen(threadId: string, marker?: ThreadMarker): Promise<ThreadInfo> {
+    let seen = marker;
+    if (seen === undefined) {
+      const thread = await loadConversationThread(this.#store, threadId);
+      if (!thread) throw new Error(`Thread ${threadId} not found`);
+      seen = threadMarker(thread);
+    }
+    return this.updateInfo(threadId, { seen });
+  }
+
+  /**
+   * Remove a thread's metadata record, returning whether one existed.
+   */
+  async deleteInfo(threadId: string): Promise<boolean> {
+    return this.#info.delete(infoKey(threadId));
+  }
+
+  async #summarize(thread: ThreadState): Promise<ThreadSummary> {
+    const [run, info] = await Promise.all([
+      thread.runId !== undefined ? loadAgentRun(this.#store, thread.runId) : null,
+      this.loadInfo(thread.threadId),
+    ]);
+    return { thread, run, info, attention: threadAttention(thread, run, info) };
+  }
+
+  /**
+   * Load one thread with its metadata, latest run, and attention, or `null`
+   * when the thread does not exist.
+   */
+  async loadSummary(threadId: string): Promise<ThreadSummary | null> {
+    const thread = await loadConversationThread(this.#store, threadId);
+    return thread ? this.#summarize(thread) : null;
+  }
+
+  /**
+   * List threads newest first (by `ThreadState.updatedAt`, then id).
+   *
+   * `archived` selects active (`false`, default), archived (`true`), or `'all'`.
+   */
+  async listSummaries(opts: { archived?: boolean | 'all' } = {}): Promise<ThreadSummary[]> {
+    const archived = opts.archived ?? false;
+    const threads = await listConversationThreads(this.#store);
+    const summaries = await Promise.all(threads.map((thread) => this.#summarize(thread)));
+    return archived === 'all'
+      ? summaries
+      : summaries.filter((summary) => summary.info.archived === archived);
+  }
+
+  /**
+   * Fold attention flags across stored threads, optionally filtering by
+   * `archived` and excluding one `threadId`.
+   */
+  async summarizeAttention(
+    opts: { archived?: boolean | 'all'; exclude?: string } = {},
+  ): Promise<AttentionSummary> {
+    const summaries = await this.listSummaries(
+      opts.archived !== undefined ? { archived: opts.archived } : {},
+    );
+    return summarizeAttention(
+      summaries,
+      opts.exclude !== undefined ? { exclude: opts.exclude } : {},
+    );
+  }
+}
+
+/**
  * Load a thread's metadata, or the defaults (`archived: false`, no title, not
  * seen) when none has been written. Does not check that the thread exists.
  *
@@ -275,9 +396,8 @@ export function summarizeAttention(
  * console.log(info.title ?? 'Untitled', info.archived);
  * ```
  */
-export async function loadThreadInfo(store: AtomicStore, threadId: string): Promise<ThreadInfo> {
-  const stored = await infoValues(store).get<ThreadInfo>(infoKey(threadId));
-  return stored ? structuredClone(stored) : defaultInfo(threadId);
+export function loadThreadInfo(store: AtomicStore, threadId: string): Promise<ThreadInfo> {
+  return new ThreadRegistry(store).loadInfo(threadId);
 }
 
 /**
@@ -293,19 +413,12 @@ export async function loadThreadInfo(store: AtomicStore, threadId: string): Prom
  * await updateThreadInfo(store, 'ticket-42', { title: null }); // clear the title
  * ```
  */
-export async function updateThreadInfo(
+export function updateThreadInfo(
   store: AtomicStore,
   threadId: string,
   change: ThreadInfoChange,
 ): Promise<ThreadInfo> {
-  validateChange(change);
-  if (!(await loadConversationThread(store, threadId))) {
-    throw new Error(`Thread ${threadId} not found`);
-  }
-  const next = await updateStoreValue<ThreadInfo>(infoValues(store), infoKey(threadId), (current) =>
-    applyChange(current ?? defaultInfo(threadId), change),
-  );
-  return structuredClone(next);
+  return new ThreadRegistry(store).updateInfo(threadId, change);
 }
 
 /**
@@ -317,18 +430,12 @@ export async function updateThreadInfo(
  * await markThreadSeen(store, 'ticket-42');
  * ```
  */
-export async function markThreadSeen(
+export function markThreadSeen(
   store: AtomicStore,
   threadId: string,
   marker?: ThreadMarker,
 ): Promise<ThreadInfo> {
-  let seen = marker;
-  if (seen === undefined) {
-    const thread = await loadConversationThread(store, threadId);
-    if (!thread) throw new Error(`Thread ${threadId} not found`);
-    seen = threadMarker(thread);
-  }
-  return updateThreadInfo(store, threadId, { seen });
+  return new ThreadRegistry(store).markSeen(threadId, marker);
 }
 
 /**
@@ -340,16 +447,8 @@ export async function markThreadSeen(
  * await deleteThreadInfo(store, 'ticket-42');
  * ```
  */
-export async function deleteThreadInfo(store: AtomicStore, threadId: string): Promise<boolean> {
-  return infoValues(store).delete(infoKey(threadId));
-}
-
-async function summarize(store: AtomicStore, thread: ThreadState): Promise<ThreadSummary> {
-  const [run, info] = await Promise.all([
-    thread.runId !== undefined ? loadAgentRun(store, thread.runId) : null,
-    loadThreadInfo(store, thread.threadId),
-  ]);
-  return { thread, run, info, attention: threadAttention(thread, run, info) };
+export function deleteThreadInfo(store: AtomicStore, threadId: string): Promise<boolean> {
+  return new ThreadRegistry(store).deleteInfo(threadId);
 }
 
 /**
@@ -361,12 +460,11 @@ async function summarize(store: AtomicStore, thread: ThreadState): Promise<Threa
  * if (summary?.attention === 'input') console.log(summary.run!.suspendedOn!.reason);
  * ```
  */
-export async function loadThreadSummary(
+export function loadThreadSummary(
   store: AtomicStore,
   threadId: string,
 ): Promise<ThreadSummary | null> {
-  const thread = await loadConversationThread(store, threadId);
-  return thread ? summarize(store, thread) : null;
+  return new ThreadRegistry(store).loadSummary(threadId);
 }
 
 /**
@@ -381,14 +479,9 @@ export async function loadThreadSummary(
  * const history = await listThreadSummaries(store, { archived: true });
  * ```
  */
-export async function listThreadSummaries(
+export function listThreadSummaries(
   store: AtomicStore,
   opts: { archived?: boolean | 'all' } = {},
 ): Promise<ThreadSummary[]> {
-  const archived = opts.archived ?? false;
-  const threads = await listConversationThreads(store);
-  const summaries = await Promise.all(threads.map((thread) => summarize(store, thread)));
-  return archived === 'all'
-    ? summaries
-    : summaries.filter((summary) => summary.info.archived === archived);
+  return new ThreadRegistry(store).listSummaries(opts);
 }

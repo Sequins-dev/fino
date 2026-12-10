@@ -125,6 +125,121 @@ export interface Node {
   /** The descriptor handed to the column reader/writer, with the full dotted path and max levels — leaf nodes only. */
   descriptor?: ColumnDescriptor;
 }
+
+/**
+ * Schema tree node class collocating leaf collection, Parquet `SchemaElement`
+ * emission, Dremel shredding, and tree reassembly.
+ *
+ * `buildNodes()` and `schemaElementsToNodes()` construct instances of this
+ * class; the standalone functions (`collectLeaves`, `nodesToSchemaElements`,
+ * `shredColumn`, `assembleTree`) remain available as thin delegates.
+ *
+ * @internal
+ */
+export class ParquetSchemaNode implements Node {
+  name: string;
+  kind: 'leaf' | 'struct' | 'list' | 'map';
+  nullable: boolean;
+  field: Field;
+  defLevel: number;
+  repLevel: number;
+  children: ParquetSchemaNode[];
+  physicalType?: number;
+  typeLength?: number;
+  decode?: ValueConverter;
+  encode?: ValueConverter;
+  descriptor?: ColumnDescriptor;
+
+  constructor(init: Node) {
+    this.name = init.name;
+    this.kind = init.kind;
+    this.nullable = init.nullable;
+    this.field = init.field;
+    this.defLevel = init.defLevel;
+    this.repLevel = init.repLevel;
+    this.children = init.children.map((child) =>
+      child instanceof ParquetSchemaNode ? child : new ParquetSchemaNode(child),
+    );
+    if (init.physicalType !== undefined) this.physicalType = init.physicalType;
+    if (init.typeLength !== undefined) this.typeLength = init.typeLength;
+    if (init.decode !== undefined) this.decode = init.decode;
+    if (init.encode !== undefined) this.encode = init.encode;
+    if (init.descriptor !== undefined) this.descriptor = init.descriptor;
+  }
+
+  /** Build schema tree nodes for an Arrow schema, one per top-level field. */
+  static fromArrowSchema(schema: Schema): ParquetSchemaNode[] {
+    return buildNodes(schema);
+  }
+
+  /** Parse a footer's `SchemaElement` list into nodes and an Arrow schema. */
+  static fromSchemaElements(elements: SchemaElement[]): {
+    schema: Schema;
+    nodes: ParquetSchemaNode[];
+  } {
+    return schemaElementsToNodes(elements);
+  }
+
+  /** Flatten top-level nodes into the footer `SchemaElement` list (including root). */
+  static toSchemaElements(nodes: Node[]): SchemaElement[] {
+    return nodesToSchemaElements(nodes);
+  }
+
+  /** Collect all leaf descriptors under this node, depth-first in schema order. */
+  collectLeaves(out: ColumnDescriptor[] = []): ColumnDescriptor[] {
+    if (this.kind === 'leaf') out.push(this.descriptor!);
+    else for (const child of this.children) child.collectLeaves(out);
+    return out;
+  }
+
+  /** Emit Parquet `SchemaElement` entries for this node and its descendants. */
+  toSchemaElements(out: SchemaElement[] = []): SchemaElement[] {
+    emitElement(this, out);
+    return out;
+  }
+
+  /** Shred an Arrow column vector for this node into per-leaf streams. */
+  shredColumn(vec: Vector, numRows: number): LeafStream[] {
+    const leaves = this.collectLeaves();
+    const streams = new Map<ColumnDescriptor, LeafStream>();
+    for (const d of leaves) {
+      streams.set(d, {
+        descriptor: d,
+        values: [],
+        defLevels: [],
+        repLevels: [],
+      });
+    }
+    for (let row = 0; row < numRows; row++) {
+      shredValue(this, vec.get(row), 0, 0, streams);
+    }
+    return leaves.map((d) => streams.get(d)!);
+  }
+
+  /** Reassemble an Arrow vector from this node's per-leaf streams. */
+  assembleTree(streams: LeafStream[], numRows: number): Vector {
+    const cursors = new Map<ColumnDescriptor, LeafCursor>();
+    const leaves = this.collectLeaves();
+    for (let i = 0; i < leaves.length; i++) {
+      const s = streams[i]!;
+      cursors.set(leaves[i]!, {
+        descriptor: leaves[i]!,
+        values: s.values,
+        defLevels: s.defLevels,
+        repLevels: s.repLevels,
+        vi: 0,
+        li: 0,
+      });
+    }
+    const jsValues: unknown[] = [];
+    for (let row = 0; row < numRows; row++) jsValues.push(assembleValue(this, cursors, 0));
+    return buildNested(this, jsValues);
+  }
+}
+
+function asSchemaNode(node: Node): ParquetSchemaNode {
+  return node instanceof ParquetSchemaNode ? node : new ParquetSchemaNode(node);
+}
 /**
  * Whether an Arrow type needs nested (group) handling.
  *
@@ -152,62 +267,68 @@ export function isNested(type: DataType): boolean {
   );
 }
 // --- build node tree from Arrow --------------------------------------------
-function buildNode(field: Field, parentDef: number, parentRep: number, path: string[]): Node {
+function buildNode(
+  field: Field,
+  parentDef: number,
+  parentRep: number,
+  path: string[],
+): ParquetSchemaNode {
   const type = field.type;
   const nullable = field.nullable;
   if (type.kind === 'struct') {
     const defLevel = parentDef + (nullable ? 1 : 0);
-    const node: Node = {
+    return new ParquetSchemaNode({
       name: field.name,
       kind: 'struct',
       nullable,
       field,
       defLevel,
       repLevel: parentRep,
-      children: [],
-    };
-    node.children = type.children.map((f) =>
-      buildNode(f, defLevel, parentRep, [...path, field.name]),
-    );
-    return node;
+      children: type.children.map((f) => buildNode(f, defLevel, parentRep, [...path, field.name])),
+    });
   }
   if (type.kind === 'list' || type.kind === 'largelist' || type.kind === 'fixedsizelist') {
     const groupDef = parentDef + (nullable ? 1 : 0);
     const repLevel = parentRep + 1;
-    const node: Node = {
+    return new ParquetSchemaNode({
       name: field.name,
       kind: 'list',
       nullable,
       field,
       defLevel: groupDef,
       repLevel,
-      children: [],
-    };
-    node.children = [buildNode(type.child, groupDef + 1, repLevel, [...path, field.name, 'list'])];
-    return node;
+      children: [buildNode(type.child, groupDef + 1, repLevel, [...path, field.name, 'list'])],
+    });
   }
   if (type.kind === 'map') {
     const groupDef = parentDef + (nullable ? 1 : 0);
     const repLevel = parentRep + 1;
-    const node: Node = {
+    // The entries (key_value) group is repeated+required; its struct is required.
+    return new ParquetSchemaNode({
       name: field.name,
       kind: 'map',
       nullable,
       field,
       defLevel: groupDef,
       repLevel,
-      children: [],
-    };
-    // The entries (key_value) group is repeated+required; its struct is required.
-    node.children = [
-      buildNode(type.child, groupDef + 1, repLevel, [...path, field.name, 'key_value']),
-    ];
-    return node;
+      children: [buildNode(type.child, groupDef + 1, repLevel, [...path, field.name, 'key_value'])],
+    });
   }
   // leaf
   const info = arrowTypeToParquet(type);
   const defLevel = parentDef + (nullable ? 1 : 0);
-  const node: Node = {
+  const descriptor: ColumnDescriptor = {
+    name: field.name,
+    path: [...path, field.name],
+    physicalType: info.physicalType,
+    ...(info.typeLength !== undefined ? { typeLength: info.typeLength } : {}),
+    maxDefinitionLevel: defLevel,
+    maxRepetitionLevel: parentRep,
+    arrowField: field,
+    decode: info.decode,
+    encode: info.encode,
+  };
+  return new ParquetSchemaNode({
     name: field.name,
     kind: 'leaf',
     nullable,
@@ -216,22 +337,11 @@ function buildNode(field: Field, parentDef: number, parentRep: number, path: str
     repLevel: parentRep,
     children: [],
     physicalType: info.physicalType,
-    typeLength: info.typeLength,
+    ...(info.typeLength !== undefined ? { typeLength: info.typeLength } : {}),
     decode: info.decode,
     encode: info.encode,
-  };
-  node.descriptor = {
-    name: field.name,
-    path: [...path, field.name],
-    physicalType: info.physicalType,
-    typeLength: info.typeLength,
-    maxDefinitionLevel: defLevel,
-    maxRepetitionLevel: parentRep,
-    arrowField: field,
-    decode: info.decode,
-    encode: info.encode,
-  };
-  return node;
+    descriptor,
+  });
 }
 /**
  * Build the schema-tree nodes for an Arrow schema, one per top-level field.
@@ -261,7 +371,7 @@ function buildNode(field: Field, parentDef: number, parentRep: number, path: str
  *
  * @internal
  */
-export function buildNodes(schema: Schema): Node[] {
+export function buildNodes(schema: Schema): ParquetSchemaNode[] {
   return schema.fields.map((f) => buildNode(f, 0, 0, []));
 }
 /**
@@ -283,9 +393,7 @@ export function buildNodes(schema: Schema): Node[] {
  * @internal
  */
 export function collectLeaves(node: Node, out: ColumnDescriptor[] = []): ColumnDescriptor[] {
-  if (node.kind === 'leaf') out.push(node.descriptor!);
-  else for (const child of node.children) collectLeaves(child, out);
-  return out;
+  return asSchemaNode(node).collectLeaves(out);
 }
 // --- schema element (de)serialization --------------------------------------
 /**
@@ -441,11 +549,11 @@ interface Cursor {
  */
 export function schemaElementsToNodes(elements: SchemaElement[]): {
   schema: Schema;
-  nodes: Node[];
+  nodes: ParquetSchemaNode[];
 } {
   const root = elements[0]!;
   const cursor: Cursor = { i: 1 };
-  const nodes: Node[] = [];
+  const nodes: ParquetSchemaNode[] = [];
   for (let c = 0; c < (root.numChildren ?? 0); c++)
     nodes.push(parseNode(elements, cursor, 0, 0, []));
   return {
@@ -459,7 +567,7 @@ function parseNode(
   parentDef: number,
   parentRep: number,
   path: string[],
-): Node {
+): ParquetSchemaNode {
   const el = elements[cursor.i++];
   if (el === undefined) throw new ParquetError('truncated Parquet schema');
   const nullable = el.repetitionType !== Repetition.REQUIRED;
@@ -473,14 +581,14 @@ function parseNode(
       name: el.name,
       path: [...path, el.name],
       physicalType: el.type ?? PType.BYTE_ARRAY,
-      typeLength: el.typeLength,
+      ...(el.typeLength !== undefined ? { typeLength: el.typeLength } : {}),
       maxDefinitionLevel: defLevel,
       maxRepetitionLevel: parentRep,
       arrowField: field,
       decode,
       encode,
     };
-    return {
+    return new ParquetSchemaNode({
       name: el.name,
       kind: 'leaf',
       nullable,
@@ -488,12 +596,12 @@ function parseNode(
       defLevel,
       repLevel: parentRep,
       children: [],
-      physicalType: el.type,
-      typeLength: el.typeLength,
+      ...(el.type !== undefined ? { physicalType: el.type } : {}),
+      ...(el.typeLength !== undefined ? { typeLength: el.typeLength } : {}),
       decode,
       encode,
       descriptor,
-    };
+    });
   }
   const isList = el.convertedType === ConvertedType.LIST || el.logicalType?.kind === 'list';
   const isMap =
@@ -508,7 +616,7 @@ function parseNode(
     void repeated;
     const element = parseNode(elements, cursor, groupDef + 1, repLevel, [...path, el.name, 'list']);
     const field = new Field(el.name, listType(element.field), nullable);
-    return {
+    return new ParquetSchemaNode({
       name: el.name,
       kind: 'list',
       nullable,
@@ -516,14 +624,14 @@ function parseNode(
       defLevel: groupDef,
       repLevel,
       children: [element],
-    };
+    });
   }
   if (isMap) {
     const groupDef = parentDef + (nullable ? 1 : 0);
     const repLevel = parentRep + 1;
     const keyValue = elements[cursor.i++]!;
     const kvChildren = keyValue.numChildren ?? 2;
-    const entryChildren: Node[] = [];
+    const entryChildren: ParquetSchemaNode[] = [];
     for (let k = 0; k < kvChildren; k++)
       entryChildren.push(
         parseNode(elements, cursor, groupDef + 1, repLevel, [...path, el.name, 'key_value']),
@@ -533,7 +641,7 @@ function parseNode(
       structType(entryChildren.map((n) => n.field)),
       false,
     );
-    const entriesNode: Node = {
+    const entriesNode = new ParquetSchemaNode({
       name: 'entries',
       kind: 'struct',
       nullable: false,
@@ -541,9 +649,9 @@ function parseNode(
       defLevel: groupDef + 1,
       repLevel,
       children: entryChildren,
-    };
+    });
     const field = new Field(el.name, mapType(entriesStruct), nullable);
-    return {
+    return new ParquetSchemaNode({
       name: el.name,
       kind: 'map',
       nullable,
@@ -551,15 +659,15 @@ function parseNode(
       defLevel: groupDef,
       repLevel,
       children: [entriesNode],
-    };
+    });
   }
   // plain struct group
   const defLevel = parentDef + (nullable ? 1 : 0);
-  const children: Node[] = [];
+  const children: ParquetSchemaNode[] = [];
   for (let k = 0; k < numChildren; k++)
     children.push(parseNode(elements, cursor, defLevel, parentRep, [...path, el.name]));
   const field = new Field(el.name, structType(children.map((n) => n.field)), nullable);
-  return {
+  return new ParquetSchemaNode({
     name: el.name,
     kind: 'struct',
     nullable,
@@ -567,7 +675,7 @@ function parseNode(
     defLevel,
     repLevel: parentRep,
     children,
-  };
+  });
 }
 // --- shredding (Arrow value tree -> leaf streams) --------------------------
 /**
@@ -636,19 +744,7 @@ export interface LeafStream {
  * @internal
  */
 export function shredColumn(node: Node, vec: Vector, numRows: number): LeafStream[] {
-  const leaves = collectLeaves(node);
-  const streams = new Map<ColumnDescriptor, LeafStream>();
-  for (const d of leaves)
-    streams.set(d, {
-      descriptor: d,
-      values: [],
-      defLevels: [],
-      repLevels: [],
-    });
-  for (let row = 0; row < numRows; row++) {
-    shredValue(node, vec.get(row), 0, 0, streams);
-  }
-  return leaves.map((d) => streams.get(d)!);
+  return asSchemaNode(node).shredColumn(vec, numRows);
 }
 function emitAbsent(
   node: Node,
@@ -780,22 +876,7 @@ interface LeafCursor {
  * @internal
  */
 export function assembleTree(node: Node, streams: LeafStream[], numRows: number): Vector {
-  const cursors = new Map<ColumnDescriptor, LeafCursor>();
-  const leaves = collectLeaves(node);
-  for (let i = 0; i < leaves.length; i++) {
-    const s = streams[i]!;
-    cursors.set(leaves[i]!, {
-      descriptor: leaves[i]!,
-      values: s.values,
-      defLevels: s.defLevels,
-      repLevels: s.repLevels,
-      vi: 0,
-      li: 0,
-    });
-  }
-  const jsValues: unknown[] = [];
-  for (let row = 0; row < numRows; row++) jsValues.push(assembleValue(node, cursors, 0));
-  return buildNested(node, jsValues);
+  return asSchemaNode(node).assembleTree(streams, numRows);
 }
 // Assemble one value at `node` consuming from the representative leaf cursor;
 // `repFloor` is the repetition level that starts a new item at this node.

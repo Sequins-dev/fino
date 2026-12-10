@@ -9,6 +9,7 @@ import {
   type ThreadState,
 } from 'fino:ai/session';
 import {
+  ThreadRegistry,
   deleteThreadInfo,
   listThreadSummaries,
   loadThreadInfo,
@@ -361,5 +362,44 @@ describe('fino:ai/threads metadata records', () => {
     t.deepEqual(await ids('all'), ['new', 'old'], 'orphaned info is ignored');
     t.equal(await deleteThreadInfo(store, 'mid'), true);
     t.equal(await deleteThreadInfo(store, 'mid'), false);
+  });
+
+  it('collocates store-bound thread operations on ThreadRegistry', async (t) => {
+    const store = await seeded('alpha', 'beta');
+    const registry = new ThreadRegistry(store);
+    const updated = await registry.updateInfo('alpha', { title: 'Alpha thread' });
+    t.equal(updated.title, 'Alpha thread');
+    t.equal((await registry.loadInfo('alpha')).title, 'Alpha thread');
+
+    const beforeSeen = await registry.loadSummary('alpha');
+    t.equal(beforeSeen?.attention, 'unread');
+    t.deepEqual(await registry.summarizeAttention({ exclude: 'beta' }), {
+      running: false,
+      input: false,
+      error: false,
+      unread: true,
+    });
+
+    await registry.markSeen('alpha');
+    const afterSeen = await registry.loadSummary('alpha');
+    t.equal(afterSeen?.attention, 'idle');
+    t.deepEqual(await registry.summarizeAttention({ exclude: 'beta' }), {
+      running: false,
+      input: false,
+      error: false,
+      unread: false,
+    });
+
+    await registry.updateInfo('beta', { archived: true });
+    t.deepEqual(
+      (await registry.listSummaries()).map((s) => s.thread.threadId),
+      ['alpha'],
+    );
+    t.deepEqual(
+      (await registry.listSummaries({ archived: true })).map((s) => s.thread.threadId),
+      ['beta'],
+    );
+    t.equal(await registry.deleteInfo('beta'), true);
+    t.equal(await registry.deleteInfo('beta'), false);
   });
 });

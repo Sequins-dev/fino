@@ -1,6 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { compileJinja, JinjaError, renderJinja, type JinjaTemplate } from 'fino:format/jinja';
+import { ParseError } from 'fino:parsing/scanner';
 import { HttpClient } from 'fino:net/http';
 import { env, pid } from 'fino:process';
 
@@ -332,6 +333,12 @@ describe('fino:format/jinja — errors and limits', () => {
         caught = err;
       }
       t.ok(caught instanceof JinjaError, `throws JinjaError for ${JSON.stringify(source)}`);
+      t.ok(
+        caught instanceof ParseError,
+        `JinjaError extends ParseError for ${JSON.stringify(source)}`,
+      );
+      t.equal((caught as JinjaError).name, 'JinjaError');
+      t.equal((caught as JinjaError).format, 'jinja');
       t.equal((caught as JinjaError).line, line, 'line matches');
       t.equal((caught as JinjaError).column, column, 'column matches');
     };

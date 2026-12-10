@@ -1,12 +1,13 @@
 /**
  * Running a submission over shared memory: consecutive dispatches go to the
- * device as one batch, host operations wait for the batch before them, a
- * failed batch stops the submission, and `serial` keeps tasks in order
- * through failures. A scripted device decides when each batch completes.
+ * device as one batch, host operations wait for the batch before them, and a
+ * failed batch stops the submission. A scripted device decides when each batch
+ * completes.
  */
 import { describe, it } from 'fino:test/test';
 import type { NativeCommand } from 'internal:gpu/driver';
-import { executeUnified, serial } from 'internal:gpu/unified';
+import { executeUnified } from 'internal:gpu/unified';
+import { SerialExecutor } from 'internal:serial-executor';
 
 type Command = NativeCommand<Uint8Array, string>;
 
@@ -98,16 +99,16 @@ describe('gpu unified memory', () => {
 
 describe('gpu serial', () => {
   it('runs each task after the one before has settled, even if it failed', async (t) => {
-    const run = serial();
+    const executor = new SerialExecutor();
     const order: string[] = [];
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    const first = run(async () => {
+    const first = executor.run(async () => {
       await gate;
       order.push('first');
       throw new Error('first failed');
     });
-    const second = run(async () => {
+    const second = executor.run(async () => {
       order.push('second');
       return 2;
     });

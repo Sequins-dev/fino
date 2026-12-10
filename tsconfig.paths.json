@@ -622,6 +622,21 @@
       "internal:ai/runtime": [
         "./js/ai/runtime-internal.ts"
       ],
+      "internal:ai/runtime/events": [
+        "./js/internal/ai/runtime/events.ts"
+      ],
+      "internal:ai/runtime/loop": [
+        "./js/internal/ai/runtime/loop.ts"
+      ],
+      "internal:ai/runtime/retry": [
+        "./js/internal/ai/runtime/retry.ts"
+      ],
+      "internal:ai/runtime/step": [
+        "./js/internal/ai/runtime/step.ts"
+      ],
+      "internal:ai/runtime/types": [
+        "./js/internal/ai/runtime/types.ts"
+      ],
       "internal:ai/shared": [
         "./js/ai/shared.ts"
       ],
@@ -841,14 +856,29 @@
       "internal:diagnostics": [
         "./js/internal/diagnostics.ts"
       ],
+      "internal:docs": [
+        "./js/internal/docs/index.ts"
+      ],
       "internal:docs/builtin": [
         "./js/internal/docs/builtin.ts"
       ],
       "internal:docs/cache": [
         "./js/internal/docs/cache.ts"
       ],
+      "internal:docs/doctest": [
+        "./js/internal/docs/doctest.ts"
+      ],
+      "internal:docs/extract": [
+        "./js/internal/docs/extract.ts"
+      ],
+      "internal:docs/highlight": [
+        "./js/internal/docs/highlight.ts"
+      ],
       "internal:docs/packages": [
         "./js/internal/docs/packages.ts"
+      ],
+      "internal:docs/render": [
+        "./js/internal/docs/render.ts"
       ],
       "internal:duration": [
         "./js/internal/duration.ts"
@@ -904,6 +934,9 @@
       "internal:format/gguf/quants": [
         "./js/internal/format/gguf/quants.ts"
       ],
+      "internal:format/jinja/builtins": [
+        "./js/internal/format/jinja/builtins.ts"
+      ],
       "internal:format/jinja/evaluate": [
         "./js/internal/format/jinja/evaluate.ts"
       ],
@@ -912,6 +945,9 @@
       ],
       "internal:format/jinja/parse": [
         "./js/internal/format/jinja/parse.ts"
+      ],
+      "internal:format/jinja/values": [
+        "./js/internal/format/jinja/values.ts"
       ],
       "internal:format/thrift": [
         "./js/internal/format/thrift/index.ts"
@@ -1014,6 +1050,9 @@
       ],
       "internal:gpu/held": [
         "./js/internal/gpu/held.ts"
+      ],
+      "internal:gpu/lowering": [
+        "./js/internal/gpu/lowering.ts"
       ],
       "internal:gpu/metal": [
         "./js/internal/gpu/metal.ts"
@@ -1264,6 +1303,9 @@
       "internal:ml/metrics/streaming": [
         "./js/ml/metrics/streaming.ts"
       ],
+      "internal:model/files": [
+        "./js/internal/model/files.ts"
+      ],
       "internal:model/hub/cache": [
         "./js/internal/model/hub/cache.ts"
       ],
@@ -1369,6 +1411,9 @@
       "internal:net/http/stream": [
         "./js/internal/net/http/stream.ts"
       ],
+      "internal:net/http/transpile-files": [
+        "./js/internal/net/http/transpile-files.ts"
+      ],
       "internal:net/http/transport": [
         "./js/internal/net/http/transport.ts"
       ],
@@ -1390,8 +1435,14 @@
       "internal:net/quic/endpoint": [
         "./js/internal/net/quic/endpoint.ts"
       ],
+      "internal:net/quic/events": [
+        "./js/internal/net/quic/events.ts"
+      ],
       "internal:net/quic/listener": [
         "./js/internal/net/quic/listener.ts"
+      ],
+      "internal:net/quic/native-structs": [
+        "./js/internal/net/quic/native-structs.ts"
       ],
       "internal:net/quic/ngtcp2/bindings": [
         "./js/internal/net/quic/ngtcp2/bindings.ts"
@@ -1405,8 +1456,14 @@
       "internal:net/quic/ngtcp2/crypto-ossl": [
         "./js/internal/net/quic/ngtcp2/crypto-ossl.ts"
       ],
+      "internal:net/quic/options": [
+        "./js/internal/net/quic/options.ts"
+      ],
       "internal:net/quic/stream": [
         "./js/internal/net/quic/stream.ts"
+      ],
+      "internal:net/quic/types": [
+        "./js/internal/net/quic/types.ts"
       ],
       "internal:net/simulated-provider": [
         "./js/internal/net/simulated-provider.ts"
@@ -1419,6 +1476,15 @@
       ],
       "internal:openssl": [
         "./js/internal/openssl.ts"
+      ],
+      "internal:openssl/crypto": [
+        "./js/internal/openssl/crypto.ts"
+      ],
+      "internal:openssl/loader": [
+        "./js/internal/openssl/loader.ts"
+      ],
+      "internal:openssl/ssl": [
+        "./js/internal/openssl/ssl.ts"
       ],
       "internal:opentelemetry/bootstrap": [
         "./js/internal/opentelemetry/bootstrap.ts"
@@ -1717,6 +1783,9 @@
       "internal:spirv": [
         "./js/internal/spirv/index.ts"
       ],
+      "internal:spirv/binary": [
+        "./js/internal/spirv/binary.ts"
+      ],
       "internal:spirv/disasm": [
         "./js/internal/spirv/disasm.ts"
       ],
@@ -1890,6 +1959,18 @@
       ],
       "internal:test-worker": [
         "./js/internal/test-worker.ts"
+      ],
+      "internal:test/bench-registry": [
+        "./js/internal/test/bench-registry.ts"
+      ],
+      "internal:test/core": [
+        "./js/internal/test/core.ts"
+      ],
+      "internal:test/reporter": [
+        "./js/internal/test/reporter.ts"
+      ],
+      "internal:test/runner": [
+        "./js/internal/test/runner.ts"
       ],
       "internal:text/stop": [
         "./js/internal/text/stop.ts"
@@ -2187,6 +2268,15 @@
       ],
       "internal:vulkan/loader": [
         "./js/internal/vulkan/loader.ts"
+      ],
+      "internal:vulkan/probe": [
+        "./js/internal/vulkan/probe.ts"
+      ],
+      "internal:vulkan/queue": [
+        "./js/internal/vulkan/queue.ts"
+      ],
+      "internal:vulkan/resources": [
+        "./js/internal/vulkan/resources.ts"
       ],
       "internal:vulkan/structs": [
         "./js/internal/vulkan/structs.ts"

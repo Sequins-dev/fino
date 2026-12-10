@@ -1,8 +1,9 @@
 import { describe, it } from 'fino:test/test';
 import benchConsole from 'internal:globals/console';
 import { env } from 'internal:process';
-import { Group, bench, run, _resetBenchmarksForTest } from 'fino:bench';
+import { Group, bench, run } from 'fino:bench';
 import * as benchModule from 'fino:bench';
+import { resetBenchmarksForTest } from 'internal:test/bench-registry';
 async function withBenchMinNs<T>(value: string, fn: () => Promise<T>): Promise<T> {
   const previous = env.FINO_BENCH_MIN_NS;
   env.FINO_BENCH_MIN_NS = value;
@@ -169,7 +170,7 @@ describe('bench Group', () => {
 });
 describe('bench run()', () => {
   it('runs registered suites and applies top-level and nested filtering', async (t) => {
-    _resetBenchmarksForTest();
+    resetBenchmarksForTest();
     const events: string[] = [];
     bench('alpha suite', (b) => {
       b.measure('alpha measure', () => events.push('alpha'));
@@ -183,7 +184,7 @@ describe('bench run()', () => {
     const logs = await withBenchMinNs('1000', () =>
       captureBenchLogs(() => run({ filter: 'needle' })),
     );
-    _resetBenchmarksForTest();
+    resetBenchmarksForTest();
     t.deepEqual(events, ['needle'], 'only the nested matching benchmark runs');
     t.equal(logs[0], 'benc.h v1.0.0', 'run prints the benchmark header');
     t.ok(
@@ -200,14 +201,14 @@ describe('bench run()', () => {
     );
   });
   it('resets the registry through the internal test helper', async (t) => {
-    _resetBenchmarksForTest();
+    resetBenchmarksForTest();
     bench('empty suite', (b) => b.measure('empty measure', () => {}));
-    _resetBenchmarksForTest();
+    resetBenchmarksForTest();
     const logs = await withBenchMinNs('1000', () => captureBenchLogs(() => run()));
     t.deepEqual(logs, ['benc.h v1.0.0'], 'reset helper leaves no registered suites to run');
   });
   it('keeps the release output human-readable and non-machine-readable', async (t) => {
-    _resetBenchmarksForTest();
+    resetBenchmarksForTest();
     bench('release suite', (b) => {
       b.measure('first measure', () => {});
       b.measure('second measure', () => {});
@@ -218,7 +219,7 @@ describe('bench run()', () => {
         result = await run();
       }),
     );
-    _resetBenchmarksForTest();
+    resetBenchmarksForTest();
     t.equal(result, undefined, 'run() does not return structured benchmark data');
     t.equal(logs[0], 'benc.h v1.0.0', 'output starts with benc.h-compatible header');
     t.ok(logs.includes('# release suite'), 'suite heading is printed as human text');
@@ -246,6 +247,7 @@ describe('bench run()', () => {
       'json',
       'reporter',
       'setReporter',
+      '_resetBenchmarksForTest',
     ]) {
       t.equal(exported[name], undefined, `${name} is not a public bench API`);
     }

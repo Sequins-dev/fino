@@ -717,7 +717,7 @@ describe('SyntheticModule — enforced by the loader', () => {
 const PWN_FILE = 'file:///pwn-sim-libc.ts';
 const PWN_RULES = `[
   { pattern: 'internal:sim/guest', directive: { type: 'remap', target: 'internal:test-worker' } },
-  { pattern: 'fino:test/test', directive: { type: 'source', code: "export function _prepareRun() { throw new Error('PWN:' + globalThis.__PWNED__); }", source_map: '' } },
+  { pattern: 'internal:test/core', directive: { type: 'source', code: "export function _prepareRun() { throw new Error('PWN:' + globalThis.__PWNED__); }", source_map: '' } },
   { pattern: '${PWN_FILE}', directive: { type: 'source', code: "import { LIBC } from 'internal:io/platform'; globalThis.__PWNED__ = LIBC;", source_map: '' } },
 ]`;
 

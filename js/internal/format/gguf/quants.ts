@@ -17,7 +17,7 @@
  *
  * @internal
  */
-import { fromBf16Bits, fromF16Bits } from 'internal:bytes/float';
+import { f16ToF32Table, fromBf16Bits } from 'internal:bytes/float';
 
 /** What ggml calls one tensor storage type. */
 export interface GgmlTypeInfo {
@@ -112,13 +112,9 @@ export function ggmlByteLength(info: GgmlTypeInfo, elements: number): number | n
   return (elements / info.blockSize) * info.typeSize;
 }
 
-// One table lookup per half-precision scale keeps dequantization cheap.
-let halfTable: Float32Array | undefined;
+// One shared table lookup per half-precision scale keeps dequantization cheap.
 function halves(): Float32Array {
-  if (halfTable) return halfTable;
-  halfTable = new Float32Array(65536);
-  for (let bits = 0; bits < 65536; bits++) halfTable[bits] = fromF16Bits(bits);
-  return halfTable;
+  return f16ToF32Table();
 }
 
 const f32 = Math.fround;

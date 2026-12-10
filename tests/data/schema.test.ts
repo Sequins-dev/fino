@@ -538,4 +538,19 @@ describe('SQL column types', () => {
     for (const type of types)
       assertType(t, fromSqlType(toSqlType(type, 'postgres'), 'postgres'), type, describeType(type));
   });
+
+  it('supports Schema.toJsonSchema() and Schema.fromJsonSchema()', (t) => {
+    const schema = new Schema([
+      new Field('id', arrow.int32(), false),
+      new Field('name', arrow.utf8(), true),
+    ]);
+    const json = schema.toJsonSchema();
+    t.deepEqual(json, toJsonSchema(schema));
+    const roundTripped = Schema.fromJsonSchema(json);
+    t.equal(roundTripped.fields.length, 2);
+    t.equal(roundTripped.field('id')?.nullable, false);
+    assertType(t, roundTripped.field('id')!.type, arrow.int32(), 'id');
+    t.equal(roundTripped.field('name')?.nullable, true);
+    assertType(t, roundTripped.field('name')!.type, arrow.utf8(), 'name');
+  });
 });

@@ -16,7 +16,7 @@ describe('File reads during truncation', () => {
         `
         const { usesProcessReadiness } = await import('internal:scheduler-native');
         if (usesProcessReadiness()) throw new Error('expected an independent loop');
-        const { _prepareRun, _runPreparedEntry } = await import('fino:test/test');
+        const { _prepareRun, _runPreparedEntry } = await import('internal:test/core');
         await import(${JSON.stringify(import.meta.url)});
         const prepared = _prepareRun();
         for (let i = 0; i < prepared.count; i++) {
