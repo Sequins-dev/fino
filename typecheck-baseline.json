@@ -55,7 +55,7 @@
   "js/database/migrate.ts": 2,
   "js/database/postgres.ts": 8,
   "js/database/sqlite.ts": 46,
-  "js/file/fs.ts": 8,
+  "js/file/fs.ts": 2,
   "js/format/protobuf.ts": 1,
   "js/format/typescript.ts": 6,
   "js/format/yaml.ts": 1,

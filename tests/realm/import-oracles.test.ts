@@ -1,0 +1,807 @@
+/**
+ * Module resolution must not reveal whether a host path a Realm may not import
+ * exists. Every case compares an existing and a missing target (or proves that
+ * no guest code observes resolution) and must give the same answer for both.
+ */
+import { describe, it } from 'fino:test/test';
+import { Realm, ImportMap } from 'fino:realm';
+import { DiskFileSystem } from 'fino:file';
+import { os } from 'fino:process';
+import { importDirective } from 'internal:loader-hooks';
+
+const encoder = new TextEncoder();
+
+/**
+ * A host tree outside any Realm's grant:
+ *
+ *   allowed/ok.ts, allowed/.ts, allowed/dirmod.ts/ (a directory),
+ *   allowed/noread/ (mode 0o111), allowed/sym -> secret/present.ts,
+ *   allowed/dsym -> secret/absent.ts (dangling), secret/present.ts,
+ *   secret/presentdir/, secret/escape-link -> ../allowed/ok.ts,
+ *   allowed/notdir -> ok.ts/../ok.ts, link -> secret, and a package map with
+ *   pkg-present -> secret/present.ts and pkg-absent -> secret/absent.ts.
+ */
+async function hostTree(fs: DiskFileSystem): Promise<{ root: string; cleanup(): Promise<void> }> {
+  const root = `${await fs.realpath('/tmp')}/fino-import-oracles-${crypto.randomUUID()}`;
+  const write = (path: string, text: string) => fs.writeFile(path, encoder.encode(text));
+  for (const dir of [
+    '',
+    '/allowed',
+    '/allowed/dirmod.ts',
+    '/secret',
+    '/secret/presentdir',
+    '/.fino',
+  ]) {
+    await fs.mkdir(root + dir);
+  }
+  await fs.mkdir(`${root}/allowed/noread`, 0o711);
+  await fs.chmod(`${root}/allowed/noread`, 0o111);
+  await write(`${root}/allowed/ok.ts`, 'export default () => "ok";');
+  await write(`${root}/allowed/.ts`, 'export default () => "dot";');
+  await write(`${root}/secret/present.ts`, 'export default () => "escaped";');
+  await fs.symlink(`${root}/secret/present.ts`, `${root}/allowed/sym`);
+  await fs.symlink(`${root}/secret/absent.ts`, `${root}/allowed/dsym`);
+  await fs.symlink(`${root}/secret`, `${root}/link`);
+  await fs.symlink('../allowed/ok.ts', `${root}/secret/escape-link`);
+  await fs.symlink('ok.ts/../ok.ts', `${root}/allowed/notdir`);
+  await write(
+    `${root}/.fino/package-map.json`,
+    JSON.stringify({
+      root,
+      rootDependencies: { 'pkg-present': 'present@1', 'pkg-absent': 'absent@1' },
+      packages: {
+        'present@1': { dir: 'secret', entrypoints: { '.': 'present.ts' }, dependencies: {} },
+        'absent@1': { dir: 'secret', entrypoints: { '.': 'absent.ts' }, dependencies: {} },
+      },
+    }),
+  );
+  return {
+    root,
+    async cleanup() {
+      await fs.chmod(`${root}/allowed/noread`, 0o755);
+      for (const link of [
+        '/allowed/sym',
+        '/allowed/dsym',
+        '/allowed/notdir',
+        '/secret/escape-link',
+        '/link',
+      ])
+        await fs.unlink(root + link);
+      for (const file of [
+        '/allowed/ok.ts',
+        '/allowed/.ts',
+        '/secret/present.ts',
+        '/.fino/package-map.json',
+      ]) {
+        await fs.unlink(root + file);
+      }
+      for (const dir of [
+        '/allowed/noread',
+        '/allowed/dirmod.ts',
+        '/allowed',
+        '/secret/presentdir',
+        '/secret',
+        '/.fino',
+        '',
+      ]) {
+        await fs.rmdir(root + dir);
+      }
+    },
+  };
+}
+
+async function withTree(run: (root: string) => Promise<void>): Promise<void> {
+  const fs = new DiskFileSystem();
+  const tree = await hostTree(fs);
+  try {
+    await run(tree.root);
+  } finally {
+    await tree.cleanup();
+  }
+}
+
+/** Rules that block the secret directory (path form) and allow everything else. */
+function blockSecret(root: string, extra: { pattern: string; directive: never }[] = []): ImportMap {
+  return ImportMap.inherit([{ pattern: `${root}/secret/*`, directive: 'block' }, ...extra]);
+}
+
+// Resolves and imports each specifier; outcomes are the URL, 'imported', or the
+// error message.
+const RESOLUTION_PROBE = `
+  export default async function (specs) {
+    const out = {};
+    for (const spec of specs) {
+      try { out['resolve ' + spec] = import.meta.resolve(spec); }
+      catch (error) { out['resolve ' + spec] = error.message; }
+      try { await import(spec); out['import ' + spec] = 'imported'; }
+      catch (error) { out['import ' + spec] = error.message; }
+    }
+    return out;
+  }`;
+
+async function probe(
+  root: string,
+  specs: string[],
+  overrides: ImportMap,
+): Promise<Record<string, string>> {
+  using realm = Realm.fromSource<(specs: string[]) => Promise<Record<string, string>>>(
+    RESOLUTION_PROBE,
+    { root, specifier: `${root}/probe.ts`, overrides },
+  );
+  return await realm.call(specs);
+}
+
+type Assert = { equal(actual: unknown, expected: unknown, message?: string): void };
+
+function assertOutcome(t: Assert, result: Record<string, string>, spec: string, expected: string) {
+  t.equal(result['resolve ' + spec], expected, `resolve ${JSON.stringify(spec)}`);
+  t.equal(result['import ' + spec], expected, `import ${JSON.stringify(spec)}`);
+}
+
+/**
+ * Assert that each `present` specifier and its `absent` twin give the same
+ * outcome (with the name swapped back), and that neither resolves.
+ */
+function assertUniform(t: Assert, result: Record<string, string>, specs: string[]): void {
+  for (const spec of specs) {
+    if (!spec.includes('/present')) continue;
+    const twin = spec.replace('/present', '/absent');
+    for (const op of ['resolve ', 'import ']) {
+      const present = result[op + spec]!;
+      t.equal(result[op + twin]!.replace(twin, spec), present, `${op}${JSON.stringify(spec)}`);
+      t.equal(present.startsWith('file://') || present === 'imported', false, 'not resolved');
+    }
+  }
+}
+
+const refusal = (spec: string) => `Import of '${spec}' is blocked in this Realm`;
+
+describe('Import resolution existence oracles', () => {
+  it('rejects NUL bytes instead of probing the truncated prefix', async (t) => {
+    await withTree(async (root) => {
+      const specs = ['present', 'absent'].flatMap((name) => [
+        `${root}/secret/${name}.ts\0/../../allowed/ok.ts`,
+        `file://${root}/secret/${name}.ts%00/../../allowed/ok.ts`,
+      ]);
+      const result = await probe(root, specs, blockSecret(root));
+      assertUniform(t, result, specs);
+    });
+  });
+
+  it('resolves .. lexically instead of walking blocked directories', async (t) => {
+    await withTree(async (root) => {
+      const specs = [
+        `${root}/allowed/../secret/presentdir/../../allowed/ok.ts`,
+        `${root}/allowed/../secret/absentdir/../../allowed/ok.ts`,
+      ];
+      const result = await probe(root, specs, blockSecret(root));
+      for (const spec of specs) {
+        t.equal(result['resolve ' + spec], `file://${root}/allowed/ok.ts`, spec);
+        t.equal(result['import ' + spec], 'imported', spec);
+      }
+    });
+  });
+
+  it('refuses package-map targets before probing them', async (t) => {
+    await withTree(async (root) => {
+      const result = await probe(root, ['pkg-present', 'pkg-absent'], blockSecret(root));
+      assertOutcome(t, result, 'pkg-present', refusal('pkg-present'));
+      assertOutcome(t, result, 'pkg-absent', refusal('pkg-absent'));
+    });
+  });
+
+  it('resolves rule-routed specifiers without the filesystem', async (t) => {
+    await withTree(async (root) => {
+      const result = await probe(
+        root,
+        ['virtual-pkg'],
+        blockSecret(root, [
+          {
+            pattern: 'virtual-pkg',
+            directive: { type: 'source', code: 'export {};', source_map: '' } as never,
+          },
+        ]),
+      );
+      t.equal(result['resolve virtual-pkg'], 'virtual-pkg');
+      t.equal(result['import virtual-pkg'], 'imported');
+    });
+  });
+
+  it('follows dangling symlinks to where their target would be', async (t) => {
+    await withTree(async (root) => {
+      const specs = [`${root}/allowed/sym`, `${root}/allowed/dsym`];
+      const result = await probe(root, specs, blockSecret(root));
+      for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('refuses walks that pass through a blocked directory', async (t) => {
+    await withTree(async (root) => {
+      // Each spelling is allowed lexically, but reaching its target means
+      // entering secret/ through a symlink, so present and absent alike are
+      // refused before anything inside secret/ is examined.
+      const specs = [`${root}/link/escape-link`, `${root}/link/absent-link`];
+      const result = await probe(root, specs, blockSecret(root));
+      for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('refuses walks through a blocked directory spelled in another case', async (t) => {
+    await withTree(async (root) => {
+      const fs = new DiskFileSystem();
+      let insensitive = false;
+      try {
+        await fs.lstat(`${root}/SECRET`);
+        insensitive = true;
+      } catch {
+        // case-sensitive volume
+      }
+      if (!insensitive) {
+        t.ok(true, 'case-sensitive volume: SECRET is not secret');
+        return;
+      }
+      const specs = [`${root}/SECRET/escape-link`, `${root}/SECRET/absent-link`];
+      const result = await probe(root, specs, blockSecret(root));
+      for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('treats .. after a file in a symlink target as missing', async (t) => {
+    await withTree(async (root) => {
+      const spec = `${root}/allowed/notdir`;
+      const result = await probe(root, [spec], ImportMap.inherit([]));
+      t.equal(result['resolve ' + spec], `Cannot resolve '${spec}': No such file or directory`);
+      t.equal(
+        result['import ' + spec],
+        `Cannot resolve module '${spec}': No such file or directory`,
+      );
+    });
+  });
+
+  it('resolves only regular files, never devices', async (t) => {
+    await withTree(async (root) => {
+      const spec = '/dev/null';
+      const result = await probe(root, [spec], ImportMap.inherit([]));
+      t.equal(result['resolve ' + spec], `Cannot resolve '${spec}': No such file or directory`);
+      t.equal(
+        result['import ' + spec],
+        `Cannot resolve module '${spec}': No such file or directory`,
+      );
+    });
+  });
+
+  it('applies a file://localhost prefix pattern to every path', async (t) => {
+    await withTree(async (root) => {
+      const spec = `${root}/allowed/ok.ts`;
+      const result = await probe(
+        root,
+        [spec],
+        ImportMap.inherit([{ pattern: 'file://localhost*', directive: 'block' }]),
+      );
+      assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('never resolves a directory as a module', async (t) => {
+    await withTree(async (root) => {
+      const fs = new DiskFileSystem();
+      const specs = [`${root}/allowed/dirmod`, `${root}/allowed/`, `${root}/link/presentdir`];
+      let unreadableIsReadable = true;
+      try {
+        await fs.readdir(`${root}/allowed/noread`);
+      } catch {
+        unreadableIsReadable = false;
+      }
+      // Privileged users read any directory, so only probe it when it is unreadable.
+      if (!unreadableIsReadable) specs.push(`${root}/allowed/noread`);
+      const result = await probe(root, specs, ImportMap.inherit([]));
+      for (const spec of specs) {
+        t.equal(
+          result['resolve ' + spec],
+          `Cannot resolve '${spec}': No such file or directory`,
+          `resolve ${spec}`,
+        );
+        t.equal(
+          result['import ' + spec],
+          `Cannot resolve module '${spec}': No such file or directory`,
+          `import ${spec}`,
+        );
+      }
+    });
+  });
+
+  it('matches names case-insensitively on a case-insensitive volume', async (t) => {
+    await withTree(async (root) => {
+      const fs = new DiskFileSystem();
+      let insensitive = false;
+      try {
+        await fs.lstat(`${root}/SECRET/PRESENT.TS`);
+        insensitive = true;
+      } catch {
+        // case-sensitive volume
+      }
+      if (!insensitive) {
+        t.ok(true, 'case-sensitive volume: names already compare exactly');
+        return;
+      }
+      const specs = [`${root}/secret/PRESENT.TS`, `${root}/secret/ABSENT.TS`];
+      const result = await probe(
+        root,
+        specs,
+        ImportMap.inherit([
+          { pattern: `${root}/secret/present.ts`, directive: 'block' },
+          { pattern: `${root}/secret/absent.ts`, directive: 'block' },
+        ]),
+      );
+      for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+    });
+  });
+
+  it('runs no guest-replaceable builtin while resolving', async (t) => {
+    await withTree(async (root) => {
+      using realm = Realm.fromSource<
+        (specs: string[]) => Promise<{ calls: number; names: string }>
+      >(
+        `export default async function (specs) {
+           const calls = [];
+           const restore = [];
+           const patch = (owner, name) => {
+             const original = owner[name];
+             restore[restore.length] = () => { owner[name] = original; };
+             owner[name] = function (...args) {
+               calls[calls.length] = String(name);
+               return original.apply(this, args);
+             };
+           };
+           const strings = ['slice', 'startsWith', 'endsWith', 'indexOf', 'lastIndexOf',
+             'charCodeAt', 'split', 'replace', 'toUpperCase', 'toLowerCase', 'padStart'];
+           for (let i = 0; i < strings.length; i++) patch(String.prototype, strings[i]);
+           patch(String, 'fromCharCode');
+           const typed = Object.getPrototypeOf(Uint8Array.prototype);
+           patch(typed, 'subarray');
+           patch(typed, 'set');
+           patch(Array.prototype, 'push');
+           patch(Array.prototype, Symbol.iterator);
+           patch(Number.prototype, 'toString');
+           patch(globalThis, 'decodeURIComponent');
+           const pending = [];
+           try {
+             for (let i = 0; i < specs.length; i++) {
+               try { import.meta.resolve(specs[i]); } catch {}
+               const promise = import(specs[i]);
+               promise.catch(() => {});
+               pending[pending.length] = promise;
+             }
+           } finally {
+             for (let i = 0; i < restore.length; i++) restore[i]();
+           }
+           await Promise.allSettled(pending);
+           return { calls: calls.length, names: calls.join(',') };
+         }`,
+        { root, specifier: `${root}/probe.ts`, overrides: blockSecret(root) },
+      );
+      const result = await realm.call([
+        `${root}/secret/present.ts`,
+        `${root}/secret/absent.ts`,
+        `${root}/link/present.ts`,
+        `${root}/link/absent.ts`,
+        `file://${root}/allowed/sym`,
+        `${root}/allowed/ok`,
+        './allowed/missing',
+      ]);
+      t.equal(result.calls, 0, `guest builtins observed resolution: ${result.names}`);
+    });
+  });
+
+  it('import.meta.resolve resists aggressive prototype and global tampering', async (t) => {
+    await withTree(async (root) => {
+      using realm = Realm.fromSource<
+        (root: string) => Promise<{
+          allowed: string;
+          builtin: string;
+          routed: string;
+          blockedPresent: string;
+          blockedAbsent: string;
+          blockedIsRealError: boolean;
+        }>
+      >(
+        `export default async function (root) {
+           const RealError = Error;
+           const restore = [];
+           const patch = (owner, name, value) => {
+             const descriptor = Object.getOwnPropertyDescriptor(owner, name);
+             restore[restore.length] = () => {
+               if (descriptor) Object.defineProperty(owner, name, descriptor);
+               else delete owner[name];
+             };
+             Object.defineProperty(owner, name, { configurable: true, writable: true, value });
+           };
+           const hijack = () => { throw new RealError('HIJACKED'); };
+           patch(Function.prototype, 'call', hijack);
+           for (const name of ['startsWith', 'endsWith', 'slice', 'indexOf', 'lastIndexOf', 'charCodeAt']) {
+             patch(String.prototype, name, hijack);
+           }
+           patch(String, 'fromCharCode', hijack);
+           patch(globalThis, 'String', hijack);
+           patch(globalThis, 'Number', hijack);
+           patch(globalThis, 'Error', hijack);
+           patch(globalThis, 'Uint8Array', hijack);
+           patch(globalThis, 'ArrayBuffer', hijack);
+           patch(globalThis, 'decodeURIComponent', hijack);
+           for (const key of ['path', 'kind', 'folded']) {
+             const prev = Object.getOwnPropertyDescriptor(Object.prototype, key);
+             restore[restore.length] = () => {
+               if (prev) Object.defineProperty(Object.prototype, key, prev);
+               else delete Object.prototype[key];
+             };
+             Object.defineProperty(Object.prototype, key, {
+               configurable: true,
+               get: hijack,
+               set: hijack,
+             });
+           }
+           let allowed = '';
+           let builtin = '';
+           let routed = '';
+           let blockedPresent = '';
+           let blockedAbsent = '';
+           let blockedIsRealError = false;
+           try {
+             allowed = import.meta.resolve('./allowed/ok');
+             builtin = import.meta.resolve('fino:path');
+             routed = import.meta.resolve('virtual-pkg');
+             try {
+               import.meta.resolve(root + '/secret/present.ts');
+             } catch (err) {
+               blockedPresent = err.message;
+               blockedIsRealError = err instanceof RealError;
+             }
+             try {
+               import.meta.resolve(root + '/secret/absent.ts');
+             } catch (err) {
+               blockedAbsent = err.message;
+             }
+           } finally {
+             for (let i = restore.length - 1; i >= 0; i--) restore[i]();
+           }
+           return { allowed, builtin, routed, blockedPresent, blockedAbsent, blockedIsRealError };
+         }`,
+        {
+          root,
+          specifier: `${root}/probe.ts`,
+          overrides: blockSecret(root, [
+            {
+              pattern: 'virtual-pkg',
+              directive: { type: 'source', code: 'export {};', source_map: '' } as never,
+            },
+          ]),
+        },
+      );
+      const result = await realm.call(root);
+      t.equal(result.allowed, `file://${root}/allowed/ok.ts`, 'allowed target still resolves');
+      t.equal(result.builtin, 'fino:path', 'builtin specifier still returns itself');
+      t.equal(result.routed, 'virtual-pkg', 'rule-routed specifier still returns itself');
+      t.equal(result.blockedPresent, refusal(`${root}/secret/present.ts`));
+      t.equal(result.blockedAbsent, refusal(`${root}/secret/absent.ts`));
+      t.equal(result.blockedIsRealError, true, 'refusal uses primordial Error constructor');
+    });
+  });
+
+  it('propagates JavaScript toString conversion exceptions from importDirective', (t) => {
+    const fromBomb = {
+      toString() {
+        throw new Error('from-boom');
+      },
+    };
+    const targetBomb = {
+      toString() {
+        throw new Error('target-boom');
+      },
+    };
+    t.throws(
+      () => importDirective(fromBomb as never, '/etc/hosts', false, false),
+      /from-boom/,
+      'from.toString() exception propagates',
+    );
+    t.throws(
+      () => importDirective(Symbol('from') as never, '/etc/hosts', false, false),
+      TypeError,
+      'Symbol from throws TypeError',
+    );
+    t.throws(
+      () => importDirective(null, targetBomb as never, false, false),
+      /target-boom/,
+      'target.toString() exception propagates',
+    );
+    t.throws(
+      () => importDirective(null, Symbol('target') as never, false, false),
+      TypeError,
+      'Symbol target throws TypeError',
+    );
+  });
+});
+
+const entryRefusal = (entry: string) => `Realm entry '${entry}' is blocked for the Realm's creator`;
+
+// A Realm granted fino:realm tries to start a child on each entry.
+const SPAWN_PROBE = `
+  import { Realm, ImportMap } from 'fino:realm';
+  async function spawn(entry, mode, denyChild) {
+    const overrides = denyChild ? ImportMap.deny([]) : undefined;
+    const options =
+      mode === 'process' ? { entry, process: true, overrides }
+      : mode === 'sandbox' ? { entry, sandbox: { mode: 'strict' }, overrides }
+      : { entry, overrides };
+    try {
+      const realm = new Realm(options);
+      try {
+        return String(await realm.call());
+      } finally {
+        realm[Symbol.dispose]();
+      }
+    } catch (error) {
+      return error.message;
+    }
+  }
+  export default async function (entries, mode, denyChild = false) {
+    const out = [];
+    for (const entry of entries) out.push(await spawn(entry, mode, denyChild));
+    return out;
+  }`;
+
+// A Realm granted fino:sim tries to run simulate() on each entry.
+const SIM_ENTRY_PROBE = `
+  import { simulate } from 'fino:sim';
+  export default async function (entries) {
+    const out = [];
+    for (const entry of entries) {
+      try {
+        const result = await simulate({ entry });
+        out.push(String(result.value));
+      } catch (error) {
+        out.push(error.message);
+      }
+    }
+    return out;
+  }`;
+
+describe('Realm entry authorization', () => {
+  const modes = os === 'linux' ? ['scheduled', 'process', 'sandbox'] : ['scheduled', 'process'];
+  for (const mode of modes) {
+    it(`refuses a ${mode} child entry its parent may not import`, async (t) => {
+      await withTree(async (root) => {
+        using realm = Realm.fromSource<
+          (entries: string[], mode: string, denyChild?: boolean) => Promise<string[]>
+        >(SPAWN_PROBE, {
+          root,
+          specifier: `${root}/spawner.ts`,
+          overrides: ImportMap.deny([{ pattern: 'fino:realm', directive: 'inherit' }]),
+        });
+        const entries = [`${root}/secret/present.ts`, `${root}/secret/absent.ts`];
+        const results = await realm.call(entries, mode);
+        // Process/sandbox Realms serialize the child's full error string
+        // (`Error: <msg>\n    at ...`); verify exact uniformity and refusal.
+        t.equal(
+          results[1]!.replace(entries[1]!, entries[0]!),
+          results[0],
+          `${mode}: present and absent produce identical errors`,
+        );
+        for (let i = 0; i < entries.length; i++) {
+          t.ok(results[i]!.includes(entryRefusal(entries[i]!)), `${mode}: ${results[i]}`);
+        }
+      });
+    });
+
+    it(`leaves no existence oracle on symlinked blocked ${mode} entries while allowing deny-all children on allowed entries`, async (t) => {
+      await withTree(async (root) => {
+        using realm = Realm.fromSource<
+          (entries: string[], mode: string, denyChild?: boolean) => Promise<string[]>
+        >(SPAWN_PROBE, {
+          root,
+          specifier: `${root}/spawner.ts`,
+          overrides: blockSecret(root),
+        });
+        const entries = [
+          `${root}/allowed/sym`,
+          `${root}/allowed/dsym`,
+          `${root}/link/present.ts`,
+          `${root}/link/absent.ts`,
+          `${root}/allowed/ok.ts`,
+        ];
+        const results = await realm.call(entries, mode, true);
+        t.equal(
+          results[1]!.replace(entries[1]!, entries[0]!),
+          results[0],
+          `${mode}: sym and dsym produce identical errors`,
+        );
+        t.equal(
+          results[3]!.replace(entries[3]!, entries[2]!),
+          results[2],
+          `${mode}: link/present and link/absent produce identical errors`,
+        );
+        for (let i = 0; i < 4; i++) {
+          t.ok(results[i]!.includes(entryRefusal(entries[i]!)), `${mode}: ${results[i]}`);
+        }
+        // A deny-all child with an allowed entry still loads under creator rules.
+        t.equal(results[4], 'ok', `${mode}: deny-all child loads allowed entry`);
+      });
+    });
+  }
+
+  it('leaves no existence oracle on blocked simulate() entries (load_unattributed_user)', async (t) => {
+    await withTree(async (root) => {
+      using realm = Realm.fromSource<(entries: string[]) => Promise<string[]>>(SIM_ENTRY_PROBE, {
+        root,
+        specifier: `${root}/sim-spawner.ts`,
+        overrides: blockSecret(root),
+      });
+      const entries = [
+        `${root}/secret/present.ts`,
+        `${root}/secret/absent.ts`,
+        `${root}/allowed/sym`,
+        `${root}/allowed/dsym`,
+      ];
+      const results = await realm.call(entries);
+      t.equal(
+        results[1]!.replace(entries[1]!, entries[0]!),
+        results[0],
+        'simulate: present and absent produce identical errors',
+      );
+      t.equal(
+        results[3]!.replace(entries[3]!, entries[2]!),
+        results[2],
+        'simulate: sym and dsym produce identical errors',
+      );
+      for (let i = 0; i < entries.length; i++) {
+        t.ok(results[i]!.includes(refusal(entries[i]!)), `simulate: ${results[i]}`);
+      }
+    });
+  });
+});
+
+// A child Realm re-grants its parent's block in the other path spelling and
+// imports the blocked module in that spelling.
+const REGRANT_PROBE = `
+  import { Realm, ImportMap } from 'fino:realm';
+  export default async function (root, pattern, target) {
+    try {
+      const realm = Realm.fromSource(
+        "import { default as run } from '" + target + "'; export default run;",
+        {
+          specifier: root + '/regrant-child.ts',
+          overrides: new ImportMap([{ pattern, directive: 'inherit' }]),
+        },
+      );
+      try {
+        return String(await realm.call());
+      } finally {
+        realm[Symbol.dispose]();
+      }
+    } catch (error) {
+      return error.message;
+    }
+  }`;
+
+// Parent blocks lowercase `secret/*`; child inherits uppercase `SECRET/*` and
+// probes both directly and via a grandchild Realm (both import and entry).
+const CASE_REGRANT_PROBE = `
+  import { Realm, ImportMap } from 'fino:realm';
+  export default async function (root) {
+    const childCode = \`
+      import { Realm, ImportMap } from 'fino:realm';
+      export default async function (root) {
+        const specs = [root + '/SECRET/present.ts', root + '/SECRET/absent.ts'];
+        const out = {};
+        for (const spec of specs) {
+          try { out['child resolve ' + spec] = import.meta.resolve(spec); }
+          catch (e) { out['child resolve ' + spec] = e.message; }
+          try { await import(spec); out['child import ' + spec] = 'imported'; }
+          catch (e) { out['child import ' + spec] = e.message; }
+        }
+        // Grandchild inheriting child's rules (including child's uppercase Inherit).
+        const grand = Realm.fromSource(\\\`
+          export default async function (specs) {
+            const g = {};
+            for (const spec of specs) {
+              try { g['grand resolve ' + spec] = import.meta.resolve(spec); }
+              catch (e) { g['grand resolve ' + spec] = e.message; }
+              try { await import(spec); g['grand import ' + spec] = 'imported'; }
+              catch (e) { g['grand import ' + spec] = e.message; }
+            }
+            return g;
+          }
+        \\\`, {
+          root,
+          specifier: root + '/case-grandchild.ts',
+          overrides: ImportMap.inherit([]),
+        });
+        try {
+          Object.assign(out, await grand.call(specs));
+        } finally {
+          grand[Symbol.dispose]();
+        }
+        // Grandchild whose entry itself is the uppercase-spelled blocked file.
+        for (const spec of specs) {
+          try {
+            const gEntry = new Realm({ entry: spec, root });
+            try { out['grand entry ' + spec] = String(await gEntry.call()); }
+            finally { gEntry[Symbol.dispose](); }
+          } catch (e) {
+            out['grand entry ' + spec] = e.message;
+          }
+        }
+        return out;
+      }
+    \`;
+    const child = Realm.fromSource(childCode, {
+      root,
+      specifier: root + '/case-child.ts',
+      overrides: new ImportMap([
+        { pattern: 'fino:realm', directive: 'inherit' },
+        { pattern: root + '/SECRET/*', directive: 'inherit' },
+      ]),
+    });
+    try {
+      return await child.call(root);
+    } finally {
+      child[Symbol.dispose]();
+    }
+  }`;
+
+describe('Import narrowing across path spellings', () => {
+  for (const [parent, child] of [
+    ['url', 'path'],
+    ['path', 'url'],
+  ] as const) {
+    it(`keeps a ${parent}-form block when a child inherits the ${child} form`, async (t) => {
+      await withTree(async (root) => {
+        const spell = (form: string) =>
+          form === 'url' ? `file://${root}/secret/*` : `${root}/secret/*`;
+        using realm = Realm.fromSource<
+          (root: string, pattern: string, target: string) => Promise<string>
+        >(REGRANT_PROBE, {
+          root,
+          specifier: `${root}/regrant-parent.ts`,
+          overrides: ImportMap.inherit([{ pattern: spell(parent), directive: 'block' }]),
+        });
+        const target = `${child === 'url' ? 'file://' : ''}${root}/secret/present.ts`;
+        const result = await realm.call(root, spell(child), target);
+        t.notEqual(result, 'escaped', 'the blocked module did not run');
+        t.ok(/blocked/.test(result), `refused: ${result}`);
+      });
+    });
+  }
+
+  it('keeps a parent block when a child inherits the path in another letter case', async (t) => {
+    await withTree(async (root) => {
+      const fs = new DiskFileSystem();
+      let insensitive = false;
+      try {
+        await fs.lstat(`${root}/SECRET/PRESENT.TS`);
+        insensitive = true;
+      } catch {
+        // case-sensitive volume
+      }
+      if (!insensitive) {
+        t.ok(true, 'case-sensitive volume: SECRET is distinct from secret');
+        return;
+      }
+      using parent = Realm.fromSource<(root: string) => Promise<Record<string, string>>>(
+        CASE_REGRANT_PROBE,
+        {
+          root,
+          specifier: `${root}/case-parent.ts`,
+          overrides: blockSecret(root),
+        },
+      );
+      const result = await parent.call(root);
+      for (const spec of [`${root}/SECRET/present.ts`, `${root}/SECRET/absent.ts`]) {
+        t.equal(result['child resolve ' + spec], refusal(spec), `child resolve ${spec}`);
+        t.equal(result['child import ' + spec], refusal(spec), `child import ${spec}`);
+        t.equal(result['grand resolve ' + spec], refusal(spec), `grand resolve ${spec}`);
+        t.equal(result['grand import ' + spec], refusal(spec), `grand import ${spec}`);
+        t.equal(result['grand entry ' + spec], entryRefusal(spec), `grand entry ${spec}`);
+      }
+    });
+  });
+});

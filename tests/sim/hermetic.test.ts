@@ -1,12 +1,14 @@
 /** Hermetic boundaries of the public simulation harness. */
 import { describe, it } from 'fino:test/test';
-import { simulate } from 'fino:sim';
+import { DiskFileSystem } from 'fino:file';
+import { FakeFs, simulate } from 'fino:sim';
 
 const AMBIENT_ESCAPE_PROBE = new URL('./fixtures/ambient-escape-probe.ts', import.meta.url)
   .pathname;
 const UNDECLARED_IMPORT_PROBE = new URL('./fixtures/undeclared-import-probe.ts', import.meta.url)
   .pathname;
 const NATIVE_IO_PROBE = new URL('./fixtures/native-io-probe.ts', import.meta.url).pathname;
+const HOST_ORACLE_PROBE = new URL('./fixtures/host-oracle-probe.ts', import.meta.url).pathname;
 const INHERITED_HOST_MODULES = [
   'fino:file',
   'fino:net/socket',
@@ -74,5 +76,33 @@ describe('simulation hermeticity', { exclusive: true }, () => {
   it('blocks undeclared host modules by default', async (t) => {
     const report = await simulate({ entry: UNDECLARED_IMPORT_PROBE });
     t.deepEqual(report.result, [], 'filesystem, process, and nested Realm imports stay blocked');
+  });
+});
+
+describe('simulation filesystem view', { exclusive: true }, () => {
+  it('lists and resolves only through the virtual filesystem', async (t) => {
+    const disk = new DiskFileSystem();
+    const hostDir = `${await disk.realpath('/tmp')}/fino-sim-oracle-${crypto.randomUUID()}`;
+    await disk.mkdir(hostDir);
+    await disk.writeFile(`${hostDir}/present.ts`, new TextEncoder().encode('export {};'));
+    try {
+      const fs = new FakeFs({ '/etc/virtual.conf': 'virtual' });
+      const report = await simulate<Record<string, unknown>>({
+        entry: HOST_ORACLE_PROBE,
+        args: [hostDir],
+        world: fs.world(),
+      });
+      const result = report.result;
+      t.deepEqual(result.virtual, ['virtual.conf'], 'DirEntry lists the virtual /etc');
+      t.match(String(result.detached), /has no filesystem that can list it/);
+      const blocked = (name: string) => `Import of '${hostDir}/${name}' is blocked in this Realm`;
+      t.equal(result.resolveExisting, blocked('present.ts'), 'existing host file is refused');
+      t.equal(result.resolveMissing, blocked('absent.ts'), 'missing host file reads the same');
+      t.equal(result.importExisting, blocked('present.ts'));
+      t.equal(result.importMissing, blocked('absent.ts'));
+    } finally {
+      await disk.unlink(`${hostDir}/present.ts`);
+      await disk.rmdir(hostDir);
+    }
   });
 });

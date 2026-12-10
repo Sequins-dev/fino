@@ -260,7 +260,7 @@ fn append_inherited(merged: &mut Vec<ImportRule>, parent: &[ImportRule], child: 
 
 /// Specifiers whose modules builtins import. Defining or redirecting one would
 /// hand builtin code a module authored by the rule's writer.
-fn names_builtin_or_file(spec: &str) -> bool {
+pub(crate) fn names_builtin_or_file(spec: &str) -> bool {
     spec.starts_with("fino:")
         || spec.starts_with("internal:")
         || spec.starts_with("internal/")
@@ -597,7 +597,10 @@ fn recipe_parts(recipe: EntryRecipe) -> (String, Vec<ImportRule>, EntryAuthority
                     ImportPattern::Exact("internal:runtime/loop".to_string()),
                     ImportDirective::Inherit,
                 ),
-                rule(ImportPattern::Exact(entry), ImportDirective::Inherit),
+                rule(
+                    ImportPattern::Exact(crate::state::fs_form(&entry, false).into_owned()),
+                    ImportDirective::Inherit,
+                ),
                 // Virtual standard output only if the simulating Realm has it;
                 // otherwise this clips to the parent's block, which builtins
                 // pass, and the guest writes the host descriptors.
@@ -741,8 +744,19 @@ fn authorize(
     }
     child_rules.extend(read_rules(scope, args.get(1))?);
     let importer = creator_identity(scope);
-    let parent_rules = get_state(scope).borrow().import_rules.clone();
+    let (parent_rules, parent_layers) = {
+        let state_rc = get_state(scope);
+        let st = state_rc.borrow();
+        (
+            st.import_rules.clone(),
+            st.entry_policy.effective_layers(st.import_rules.len()),
+        )
+    };
     let base = creator_view(&parent_rules, importer.as_deref());
+    let mut inherited_layers = parent_layers;
+    if !base.is_empty() && inherited_layers.last().copied() != Some(base.len()) {
+        inherited_layers.push(base.len());
+    }
     let rules = merge_child_rules(&base, child_rules, privileged, family_sources)?;
     Ok(EntryGrant {
         entry,
@@ -750,6 +764,7 @@ fn authorize(
         policy: EntryPolicy {
             authority,
             inherited_rules: base.len(),
+            inherited_layers,
             importer: (authority == EntryAuthority::Creator)
                 .then_some(importer)
                 .flatten(),
@@ -1269,5 +1284,81 @@ mod tests {
             Some(ImportDirective::Inherit)
         ));
         assert!(resolve_directive(&unknown, Some("app:b"), "fino:fs").is_none());
+    }
+
+    #[test]
+    fn file_url_patterns_are_stored_in_path_form() {
+        assert_eq!(
+            ImportPattern::parse("file:///x/my%20dir/*"),
+            ImportPattern::Prefix("/x/my dir/".to_string())
+        );
+        assert_eq!(
+            ImportPattern::parse("file://localhost/x/a.ts"),
+            ImportPattern::Exact("/x/a.ts".to_string())
+        );
+        assert_eq!(
+            ImportPattern::parse("file://*"),
+            ImportPattern::Prefix("/".to_string())
+        );
+        assert!(ImportPattern::parse("/x/*").matches("file:///x/a.ts"));
+        assert!(ImportPattern::parse("file:///x/*").matches("/x/a.ts"));
+        assert!(!ImportPattern::parse("file:///x/*").matches("fino:x"));
+    }
+
+    #[test]
+    fn file_url_prefixes_inside_the_root_spelling_cover_every_path() {
+        for pattern in [
+            "file://localhost*",
+            "file://localhost/*",
+            "file:///*",
+            "file:*",
+        ] {
+            let pattern = ImportPattern::parse(pattern);
+            assert!(pattern.matches("/x/a.ts"), "{pattern:?}");
+            assert!(pattern.matches("file://localhost/x/a.ts"), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn inherit_in_either_path_spelling_keeps_the_parent_block() {
+        for (parent_pattern, child_pattern) in [
+            ("file:///x/secret/*", "/x/secret/*"),
+            ("/x/secret/*", "file:///x/secret/*"),
+        ] {
+            let parent = vec![block(parent_pattern)];
+            let merged = merge_child_rules(&parent, vec![inherit(child_pattern)], 0, false)
+                .expect("inherit merges cleanly");
+            for target in ["/x/secret/a.ts", "file:///x/secret/a.ts"] {
+                assert!(
+                    matches!(
+                        resolve_directive(&merged, None, target),
+                        Some(ImportDirective::Block)
+                    ),
+                    "{child_pattern} under {parent_pattern} re-granted {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn case_insensitive_matching_folds_both_sides() {
+        let pattern = ImportPattern::parse("/x/Secret/*");
+        assert!(pattern.matches_ignoring_case("/X/SECRET/a.ts"));
+        assert!(!pattern.matches("/X/SECRET/a.ts"));
+    }
+
+    #[test]
+    fn none_importer_never_matches_empty_from_pattern() {
+        let empty_from = ImportRule {
+            from: Some(ImportPattern::Exact(String::new())),
+            pattern: ImportPattern::parse("fino:ffi"),
+            directive: ImportDirective::Inherit,
+        };
+        assert!(!empty_from.matches_importer(None));
+        assert!(empty_from.matches_importer(Some("")));
+        assert!(
+            resolve_directive(&[block("fino:ffi"), empty_from], None, "fino:ffi")
+                .is_some_and(|d| matches!(d, ImportDirective::Block))
+        );
     }
 }
