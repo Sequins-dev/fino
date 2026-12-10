@@ -31,16 +31,16 @@
  * const value = verifyCookie(signed, sessionSecret);
  * ```
  */
-import { cipherDecrypt, cipherEncrypt, hmac } from '../internal/openssl.ts';
+import { cipherDecrypt, cipherEncrypt } from '../internal/openssl.ts';
 import {
   base64urlDecode,
   base64urlEncode,
   normalizeSecretKey,
-  timingSafeEqualString,
   toBytes,
   utf8,
   type BufferLike as SecurityBufferLike,
 } from '../internal/security/encoding.ts';
+import { signHmacTextEnvelope, verifyHmacTextEnvelope } from 'internal:security/hmac-envelope';
 import { randomBytes } from './random.ts';
 
 /**
@@ -362,9 +362,7 @@ export class CookieJar {
  * ```
  */
 export function signCookie(value: string, secret: BufferLike): string {
-  const payload = base64urlEncode(value);
-  const sig = base64urlEncode(hmac('sha-256', toBytes(secret), toBytes(payload)));
-  return `${payload}.${sig}`;
+  return signHmacTextEnvelope(value, secret);
 }
 /**
  * Verify a signed cookie value and return the original UTF-8 value.
@@ -381,17 +379,7 @@ export function signCookie(value: string, secret: BufferLike): string {
  * ```
  */
 export function verifyCookie(signed: string, secret: BufferLike): string | null {
-  const dot = signed.lastIndexOf('.');
-  if (dot === -1) return null;
-  const payload = signed.slice(0, dot);
-  const sig = signed.slice(dot + 1);
-  const expected = base64urlEncode(hmac('sha-256', toBytes(secret), toBytes(payload)));
-  if (!timingSafeEqualString(sig, expected)) return null;
-  try {
-    return utf8(base64urlDecode(payload));
-  } catch {
-    return null;
-  }
+  return verifyHmacTextEnvelope(signed, secret);
 }
 /**
  * Encrypt and authenticate a cookie value using AES-256-GCM and a random IV.
