@@ -1801,15 +1801,18 @@ fn subtree_blocked_with_layers(
 
 /// A string extending `prefix` by one character that none of `texts` uses at
 /// that position, so it matches every prefix rule matching `prefix` and no
-/// longer rule in `texts`.
-fn fresh_extension(prefix: &str, texts: &[String]) -> String {
+/// longer rule in `texts`. When `ignore_case` is true, also avoids any
+/// character whose lowercased form is already in `used`.
+fn fresh_extension(prefix: &str, texts: &[String], ignore_case: bool) -> String {
     let used: Vec<char> = texts
         .iter()
         .filter_map(|text| text.strip_prefix(prefix)?.chars().next())
         .collect();
     let next = (1u32..)
         .filter_map(char::from_u32)
-        .find(|c| !used.contains(c))
+        .find(|c| {
+            !used.contains(c) && (!ignore_case || !c.to_lowercase().any(|lc| used.contains(&lc)))
+        })
         .unwrap_or('\u{10FFFF}');
     format!("{prefix}{next}")
 }
@@ -1894,7 +1897,7 @@ fn subtree_blocked(rules: &[ImportRule], from: Option<&str>, dir: &str, ignore_c
             if norm.len() > dir.len() {
                 points.push(norm.clone());
             }
-            points.push(fresh_extension(&norm, &tail_texts));
+            points.push(fresh_extension(&norm, &tail_texts, ignore_case));
         } else {
             points.push(norm);
         }
@@ -2933,9 +2936,16 @@ fn path_folds_case(path: &Path) -> bool {
         let Ok(c_path) = std::ffi::CString::new(probe.as_os_str().as_bytes()) else {
             return true;
         };
+        // Per POSIX/macOS pathconf(2), an indeterminate -1 does not modify
+        // errno, so clear thread-local errno before each call to avoid
+        // re-reading a stale ENOENT from an earlier iteration or canonicalize.
+        unsafe {
+            *libc::__error() = 0;
+        }
         let res = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
         let errno = if res < 0 {
-            std::io::Error::last_os_error().raw_os_error()
+            let err = unsafe { *libc::__error() };
+            (err != 0).then_some(err)
         } else {
             None
         };
@@ -4147,6 +4157,7 @@ mod tests {
     fn pathconf_result_fails_safe_on_errors() {
         assert_eq!(pathconf_result_folds_case(1, None), Some(false));
         assert_eq!(pathconf_result_folds_case(0, None), Some(true));
+        assert_eq!(pathconf_result_folds_case(-1, None), Some(true));
         for err in [libc::EACCES, libc::EPERM, libc::EINVAL, libc::ENOTSUP] {
             assert_eq!(
                 pathconf_result_folds_case(-1, Some(err)),

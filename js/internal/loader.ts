@@ -357,6 +357,7 @@ function walk(start: string, importer: string | null): Walk | null {
         }
         kind = KIND_DIR;
         rest = '/' + target + rest;
+        if (expandedTargetBlocked(resolved, rest, importer, folded)) return null;
         continue;
       }
       kind = KIND_MISSING;
@@ -438,6 +439,52 @@ function isLast(rest: string): boolean {
 }
 function walkBlocked(from: string | null, target: Walk): boolean {
   return blocked(from, target.path, target.folded);
+}
+/**
+ * Check an expanded symlink target (`resolved` + `rest`) against `importer`'s
+ * rules before `walk()` follows any symlinked directories inside `target`.
+ *
+ * Leading `..` segments are collapsed lexically against the already-walked,
+ * symlink-free `resolved` prefix (matching kernel resolution). Any `..` after
+ * a normal segment stops the expansion and checks the `..`-free prefix as a
+ * directory so symlinks before `..` are never collapsed out of order.
+ */
+function expandedTargetBlocked(
+  resolved: string,
+  rest: string,
+  importer: string | null,
+  folded: boolean,
+): boolean {
+  let base = resolved;
+  let anchor = resolved;
+  let sawNormal = false;
+  let stoppedAtParent = false;
+  let pos = 0;
+  while (pos < rest.length) {
+    while (pos < rest.length && StringPrototypeCharCodeAt(rest, pos) === 47) pos++;
+    if (pos >= rest.length) break;
+    let end = StringPrototypeIndexOf(rest, '/', pos);
+    if (end < 0) end = rest.length;
+    const segment = StringPrototypeSlice(rest, pos, end);
+    pos = end;
+    if (segment === '.') continue;
+    if (segment === '..') {
+      if (sawNormal) {
+        stoppedAtParent = true;
+        break;
+      }
+      const slash = StringPrototypeLastIndexOf(base, '/');
+      base = slash <= 0 ? '' : StringPrototypeSlice(base, 0, slash);
+      anchor = base;
+      continue;
+    }
+    sawNormal = true;
+    base = base + '/' + segment;
+  }
+  const expanded = base === '' ? '/' : base;
+  const checkFolded = anchor === resolved ? folded : foldsCase(anchor === '' ? '/' : anchor);
+  const directory = stoppedAtParent || StringPrototypeEndsWith(rest, '/');
+  return lexicalBlocked(importer, expanded, checkFolded, directory);
 }
 /**
  * Whether the normalized pre-symlink path `path` or any of its directory

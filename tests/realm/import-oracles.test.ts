@@ -354,6 +354,96 @@ describe('Import resolution existence oracles', () => {
     });
   });
 
+  it('checks expanded symlink targets against lexical blocks naming symlinked directories', async (t) => {
+    await withTree(async (root) => {
+      const fs = new DiskFileSystem();
+      await fs.mkdir(`${root}/real`);
+      await fs.mkdir(`${root}/real/secret`);
+      await fs.writeFile(
+        `${root}/real/secret/present.ts`,
+        encoder.encode('export default () => "escaped";'),
+      );
+      await fs.symlink(`${root}/real`, `${root}/outer`);
+      await fs.symlink('../outer/secret/present.ts', `${root}/allowed/indirect-outer-present`);
+      await fs.symlink('../outer/secret/absent.ts', `${root}/allowed/indirect-outer-absent`);
+      await fs.symlink('../alias/present.ts', `${root}/allowed/indirect-alias-present`);
+      await fs.symlink('../alias/absent.ts', `${root}/allowed/indirect-alias-absent`);
+      const tmpRoot = root.startsWith('/private/tmp/') ? root.slice('/private'.length) : null;
+      if (tmpRoot !== null) {
+        await fs.symlink(`${tmpRoot}/secret/present.ts`, `${root}/allowed/indirect-tmp-present`);
+        await fs.symlink(`${tmpRoot}/secret/absent.ts`, `${root}/allowed/indirect-tmp-absent`);
+      }
+      try {
+        const cases: Array<{ name: string; overrides: ImportMap; specs: [string, string] }> = [
+          {
+            name: 'relative indirect -> ../outer/secret/*',
+            overrides: ImportMap.inherit([
+              { pattern: `${root}/outer/secret/*`, directive: 'block' },
+            ]),
+            specs: [
+              `${root}/allowed/indirect-outer-present`,
+              `${root}/allowed/indirect-outer-absent`,
+            ],
+          },
+          {
+            name: 'relative indirect -> ../alias/present.ts',
+            overrides: ImportMap.inherit([
+              { pattern: `${root}/alias/present.ts`, directive: 'block' },
+              { pattern: `${root}/alias/absent.ts`, directive: 'block' },
+            ]),
+            specs: [
+              `${root}/allowed/indirect-alias-present`,
+              `${root}/allowed/indirect-alias-absent`,
+            ],
+          },
+        ];
+        if (tmpRoot !== null) {
+          cases.push({
+            name: 'absolute indirect -> /tmp/<dir>/secret/*',
+            overrides: ImportMap.inherit([{ pattern: `${tmpRoot}/secret/*`, directive: 'block' }]),
+            specs: [`${root}/allowed/indirect-tmp-present`, `${root}/allowed/indirect-tmp-absent`],
+          });
+        }
+        const modes =
+          os === 'linux' ? ['scheduled', 'process', 'sandbox'] : ['scheduled', 'process'];
+        for (const { name, overrides, specs } of cases) {
+          const result = await probe(root, specs, overrides);
+          for (const spec of specs) assertOutcome(t, result, spec, refusal(spec));
+          for (const mode of modes) {
+            using spawner = Realm.fromSource<
+              (entries: string[], mode: string, denyChild?: boolean) => Promise<string[]>
+            >(SPAWN_PROBE, { root, specifier: `${root}/spawner.ts`, overrides });
+            const entryResults = await spawner.call(specs, mode);
+            t.equal(
+              entryResults[1]!.replace(specs[1], specs[0]),
+              entryResults[0],
+              `${name} (${mode}): present and absent entries match`,
+            );
+            for (let i = 0; i < specs.length; i++) {
+              t.ok(
+                entryResults[i]!.includes(entryRefusal(specs[i]!)),
+                `${name} (${mode}): ${entryResults[i]}`,
+              );
+            }
+          }
+        }
+      } finally {
+        if (tmpRoot !== null) {
+          await fs.unlink(`${root}/allowed/indirect-tmp-present`);
+          await fs.unlink(`${root}/allowed/indirect-tmp-absent`);
+        }
+        await fs.unlink(`${root}/allowed/indirect-alias-present`);
+        await fs.unlink(`${root}/allowed/indirect-alias-absent`);
+        await fs.unlink(`${root}/allowed/indirect-outer-present`);
+        await fs.unlink(`${root}/allowed/indirect-outer-absent`);
+        await fs.unlink(`${root}/outer`);
+        await fs.unlink(`${root}/real/secret/present.ts`);
+        await fs.rmdir(`${root}/real/secret`);
+        await fs.rmdir(`${root}/real`);
+      }
+    });
+  });
+
   it('fails safe to case-insensitive matching on macOS when pathconf returns -1', async (t) => {
     if (os !== 'darwin') {
       t.ok(true, 'macOS-only pathconf(_PC_CASE_SENSITIVE) behavior');
