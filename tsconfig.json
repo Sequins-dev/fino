@@ -1,6 +1,6 @@
 {
   // Visit https://aka.ms/tsconfig to read more about this file
-  // Builtin specifier paths are generated from src/loader.rs:
+  // Builtin specifier paths are generated from build.rs rules and js/:
   //   fino run scripts/sync-tsconfig-paths.ts
   "extends": "./tsconfig.paths.json",
   "compilerOptions": {

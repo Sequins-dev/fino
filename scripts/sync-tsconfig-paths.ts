@@ -1,11 +1,13 @@
-// Regenerate tsconfig.paths.json from the builtin registrations in src/loader.rs.
+// Regenerate tsconfig.paths.json from build.rs rules and the js/ source tree.
 // Usage: fino run scripts/sync-tsconfig-paths.ts [--check]
 import { DiskFileSystem } from 'fino:file';
 import { argv, exit } from 'fino:process';
 import {
   buildTsconfigPaths,
+  collectJsSourcePaths,
+  deriveBuiltinRegistrations,
   formatTsconfigPaths,
-  parseBuiltinRegistrations,
+  parseBuiltinRules,
   resolveBuiltinSources,
 } from './tsconfig-paths.ts';
 
@@ -23,7 +25,9 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-const registrations = parseBuiltinRegistrations(decoder.decode(await fs.readFile('src/loader.rs')));
+const rules = parseBuiltinRules(decoder.decode(await fs.readFile('build.rs')));
+const sourcePaths = await collectJsSourcePaths((dir) => fs.readdir(dir));
+const registrations = deriveBuiltinRegistrations(sourcePaths, rules);
 const resolve = await resolveBuiltinSources(registrations, exists);
 const next = formatTsconfigPaths(buildTsconfigPaths(registrations, resolve));
 const current = (await exists(target)) ? decoder.decode(await fs.readFile(target)) : '';

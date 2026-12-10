@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
 };
@@ -15,7 +16,6 @@ fn main() {
     let version = env::var("FINO_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
     println!("cargo:rustc-env=FINO_VERSION={version}");
 
-    println!("cargo:rerun-if-changed=js/");
     println!("cargo:rerun-if-changed=src/profiler/binding.cc");
     println!("cargo:rerun-if-changed=src/v8_isolate_group/binding.cc");
     println!("cargo:rerun-if-changed=scripts/v8-compiler-wrapper.sh");
@@ -50,24 +50,212 @@ fn main() {
         .file("src/v8_isolate_group/binding.cc")
         .compile("fino_profiler_binding");
 
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let out_dir = env::var("OUT_DIR").unwrap();
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    let js_src = Path::new(&manifest_dir).join("js");
-    let js_out = Path::new(&out_dir).join("js");
+    let js_src = manifest_dir.join("js");
+    let js_out = out_dir.join("js");
 
-    process_dir(&js_src, &js_src, &js_out);
-    write_builtin_assets(Path::new(&manifest_dir), Path::new(&out_dir), &version);
+    let (js_dirs, js_files) = collect_js_tree(&js_src);
+    for dir in &js_dirs {
+        let rel = dir
+            .strip_prefix(&manifest_dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        println!("cargo:rerun-if-changed={rel}");
+    }
+
+    process_files(&js_src, &js_files, &js_out);
+    write_builtin_sources(&js_src, &out_dir, &js_files);
+    write_builtin_assets(&manifest_dir, &out_dir, &version, &js_files);
+}
+
+/// Source files under `js/` (extension stripped) that are compiled or
+/// registered outside the generated `SOURCE_BUILTINS` table.
+const EXCLUDED_BUILTIN_PATHS: &[&str] = &[
+    // Compiled inline by `src/runtime.rs` as `"internal:main"`.
+    "internal/main",
+];
+
+/// Directory prefixes outside `js/internal/` whose modules register as
+/// `internal:<path>` unless matched by an explicit override or a public
+/// `index` barrel.
+const INTERNAL_BUILTIN_DIRS: &[&str] = &[
+    "ai/acp/",
+    "data/arrow/",
+    "data/parquet/",
+    "globals/",
+    "ml/metrics/",
+    "ui/components/",
+];
+
+/// Explicit primary specifier overrides: `(js_relative_path_without_ext, specifier)`.
+const BUILTIN_SPECIFIER_OVERRIDES: &[(&str, &str)] = &[
+    ("ai/define-tool", "internal:ai/define-tool"),
+    ("ai/model/local-runtime", "internal:ai/model/local-runtime"),
+    ("ai/runtime-internal", "internal:ai/runtime"),
+    ("ai/shared", "internal:ai/shared"),
+    ("ai/telemetry-topics", "internal:ai/telemetry-topics"),
+    ("data/arrow/cdata", "fino:data/arrow/cdata"),
+    ("file/fs", "fino:file"),
+    ("globals/eventsource", "fino:net/http/eventsource"),
+    ("internal/kernel/ir/lower/msl", "internal:kernel/msl"),
+    ("internal/kernel/ir/lower/spirv", "internal:kernel/spirv"),
+    ("internal/metal/memory", "internal:metal"),
+    (
+        "internal/opentelemetry/instrumentations/index",
+        "internal:opentelemetry/instrumentations/index",
+    ),
+    ("internal/repl/handler", "internal:repl-handler"),
+    ("internal/runtime/parent-rpc", "internal:parent-rpc"),
+    (
+        "internal/runtime/synthetic-direct",
+        "internal:synthetic-direct",
+    ),
+    ("internal/vulkan/device", "internal:vulkan"),
+    ("net/http/driver", "internal:net/http/driver"),
+    ("net/http/h1", "internal:net/http/h1"),
+    ("net/http/h2", "internal:net/http/h2"),
+    ("net/http/h3", "internal:net/http/h3"),
+    ("net/http/index", "internal:net/http/wire"),
+    ("net/http/security", "internal:net/http/security"),
+    ("net/http/session", "internal:net/http/session"),
+    ("ui/components/html", "fino:ui/components/html"),
+    ("ui/components/theme", "fino:ui/components/theme"),
+];
+
+/// Additional alias specifiers pointing at the same `js/` source module:
+/// `(alias_specifier, js_relative_path_without_ext)`.
+const BUILTIN_SPECIFIER_ALIASES: &[(&str, &str)] = &[
+    ("fino:bench", "test/bench"),
+    ("internal:ai/model/anthropic", "ai/model/anthropic"),
+    ("internal:ai/model/local", "ai/model/local"),
+    ("internal:ai/model/openai", "ai/model/openai"),
+    ("internal:commands/bench", "commands/bench"),
+    ("internal:commands/coverage", "commands/coverage"),
+    ("internal:commands/doc", "commands/doc"),
+    ("internal:commands/fmt", "commands/fmt"),
+    ("internal:commands/init", "commands/init"),
+    ("internal:commands/install", "commands/install"),
+    ("internal:commands/lint", "commands/lint"),
+    ("internal:commands/load", "commands/load"),
+    ("internal:commands/repl", "commands/repl"),
+    ("internal:commands/root", "commands/root"),
+    ("internal:commands/run", "commands/run"),
+    ("internal:commands/task", "commands/task"),
+    ("internal:commands/test", "commands/test"),
+];
+
+fn derive_builtin_specifier(rel_path: &str) -> String {
+    if let Some((_, specifier)) = BUILTIN_SPECIFIER_OVERRIDES
+        .iter()
+        .find(|(path, _)| *path == rel_path)
+    {
+        return (*specifier).to_string();
+    }
+    if let Some(rest) = rel_path.strip_prefix("internal/") {
+        let stripped = rest.strip_suffix("/index").unwrap_or(rest);
+        return format!("internal:{stripped}");
+    }
+    if let Some(dir) = rel_path.strip_suffix("/index") {
+        return format!("fino:{dir}");
+    }
+    if INTERNAL_BUILTIN_DIRS
+        .iter()
+        .any(|prefix| rel_path.starts_with(prefix))
+    {
+        return format!("internal:{rel_path}");
+    }
+    format!("fino:{rel_path}")
+}
+
+fn is_declaration_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".d.ts") || name.ends_with(".d.mts"))
+}
+
+/// Generate `OUT_DIR/builtin_sources.rs` containing the sorted `source_builtin!`
+/// table derived from the TypeScript source files under `js/`.
+fn write_builtin_sources(js_src: &Path, out_dir: &Path, js_files: &[PathBuf]) {
+    let mut source_paths = BTreeSet::new();
+    for path in js_files {
+        if is_declaration_file(path) {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !matches!(ext, "ts" | "mts" | "tsx") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(js_src)
+            .unwrap()
+            .with_extension("")
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            source_paths.insert(rel.clone()),
+            "duplicate builtin source stem under js/: {rel}"
+        );
+    }
+
+    for excluded in EXCLUDED_BUILTIN_PATHS {
+        assert!(
+            source_paths.contains(*excluded),
+            "EXCLUDED_BUILTIN_PATHS entry does not exist under js/: {excluded}"
+        );
+    }
+    for (rel_path, _) in BUILTIN_SPECIFIER_OVERRIDES {
+        assert!(
+            source_paths.contains(*rel_path),
+            "BUILTIN_SPECIFIER_OVERRIDES entry does not exist under js/: {rel_path}"
+        );
+    }
+
+    let mut registrations: BTreeMap<String, String> = BTreeMap::new();
+    for rel_path in &source_paths {
+        if EXCLUDED_BUILTIN_PATHS.contains(&rel_path.as_str()) {
+            continue;
+        }
+        let specifier = derive_builtin_specifier(rel_path);
+        if let Some(prev) = registrations.insert(specifier.clone(), rel_path.clone()) {
+            panic!("duplicate builtin specifier {specifier:?} for {prev:?} and {rel_path:?}");
+        }
+    }
+
+    for (specifier, rel_path) in BUILTIN_SPECIFIER_ALIASES {
+        assert!(
+            source_paths.contains(*rel_path),
+            "BUILTIN_SPECIFIER_ALIASES entry does not exist under js/: {rel_path}"
+        );
+        if let Some(prev) = registrations.insert((*specifier).to_string(), (*rel_path).to_string())
+        {
+            panic!("duplicate builtin alias {specifier:?} for {prev:?} and {rel_path:?}");
+        }
+    }
+
+    let mut generated =
+        String::from("// Generated by build.rs from js/. Do not edit by hand.\n&[\n");
+    for (specifier, rel_path) in &registrations {
+        generated.push_str(&format!(
+            "    source_builtin!({specifier:?}, {rel_path:?}),\n"
+        ));
+    }
+    generated.push_str("]\n");
+
+    let out_path = out_dir.join("builtin_sources.rs");
+    fs::write(&out_path, generated)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
 }
 
 /// Embed the documentation inputs that are not modules — the Markdown guides
 /// under `js/` and `runtime-builtins.d.ts` — and a digest of every embedded
 /// source, so caches derived from them are keyed by content rather than by the
 /// version string, which does not change between development builds.
-fn write_builtin_assets(manifest_dir: &Path, out_dir: &Path, version: &str) {
+fn write_builtin_assets(manifest_dir: &Path, out_dir: &Path, version: &str, js_files: &[PathBuf]) {
     println!("cargo:rerun-if-changed=runtime-builtins.d.ts");
-    let mut files = Vec::new();
-    collect_files(&manifest_dir.join("js"), &mut files);
+    let mut files = js_files.to_vec();
     files.push(manifest_dir.join("runtime-builtins.d.ts"));
     files.sort();
 
@@ -110,15 +298,25 @@ fn write_builtin_assets(manifest_dir: &Path, out_dir: &Path, version: &str) {
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_js_tree(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    collect_tree_recursive(root, &mut dirs, &mut files);
+    dirs.sort();
+    files.sort();
+    (dirs, files)
+}
+
+fn collect_tree_recursive(dir: &Path, dirs: &mut Vec<PathBuf>, files: &mut Vec<PathBuf>) {
     for entry in
         fs::read_dir(dir).unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
     {
         let path = entry.expect("failed to read dir entry").path();
         if path.is_dir() {
-            collect_files(&path, out);
+            dirs.push(path.clone());
+            collect_tree_recursive(&path, dirs, files);
         } else {
-            out.push(path);
+            files.push(path);
         }
     }
 }
@@ -211,21 +409,17 @@ fn link_linux_protocol_dependencies() {
     println!("cargo:rustc-link-arg=-Wl,--allow-multiple-definition");
 }
 
-/// Recursively process a directory: strip TypeScript files and copy .mjs files as-is.
-fn process_dir(src_root: &Path, src_dir: &Path, out_root: &Path) {
-    for entry in fs::read_dir(src_dir).expect("failed to read js/ directory") {
-        let entry = entry.expect("failed to read dir entry");
-        let path = entry.path();
-
-        if path.is_dir() {
-            process_dir(src_root, &path, out_root);
-        } else {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            match ext {
-                "ts" | "mts" | "tsx" => process_ts(src_root, &path, out_root),
-                "mjs" => copy_mjs(src_root, &path, out_root),
-                _ => {}
-            }
+/// Process collected files under `js/`: strip TypeScript files and copy `.mjs` files as-is.
+fn process_files(src_root: &Path, files: &[PathBuf], out_root: &Path) {
+    for path in files {
+        if is_declaration_file(path) {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        match ext {
+            "ts" | "mts" | "tsx" => process_ts(src_root, path, out_root),
+            "mjs" => copy_mjs(src_root, path, out_root),
+            _ => {}
         }
     }
 }
