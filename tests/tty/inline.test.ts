@@ -262,4 +262,41 @@ describe('fino:tty/inline in a real terminal', () => {
       await pty.close();
     }
   });
+
+  it('animates Spinner and releases the spinner clock on stop', async (t) => {
+    const dir = `/tmp/fino-inline-spinner-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    const script = `${dir}/spinner.ts`;
+    await fs.mkdir(dir);
+    await fs.writeFile(
+      script,
+      encoder.encode(`
+import { h } from 'fino:ui';
+import { HStack, Spinner, Text } from 'fino:ui/components';
+import { renderInline } from 'fino:tty/inline';
+
+const app = renderInline(
+  () => h(HStack, null, h(Text, null, 'spin:'), h(Spinner, { frames: ['A', 'B', 'C'] })),
+  {
+    onEvent(event) {
+      if (event.type === 'key' && event.key === 'q') void app.stop();
+    },
+  },
+);
+`),
+    );
+    const pty = await spawnPainted(script, 6);
+    try {
+      await pty.waitFor((term) =>
+        term.text().some((l) => l.includes('spin:B') || l.includes('spin:C')),
+      );
+      t.ok(true, 'Spinner advances frames while renderInline() holds the spinner clock');
+      await pty.sendKey('q');
+      const code = await pty.waitExit();
+      t.equal(code, 0, 'releasing the spinner clock lets the process exit cleanly');
+    } finally {
+      await pty.close();
+      await fs.unlink(script).catch(() => {});
+      await fs.rmdir(dir).catch(() => {});
+    }
+  });
 });

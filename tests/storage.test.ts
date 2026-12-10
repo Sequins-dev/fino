@@ -62,6 +62,11 @@ const listing = (body: string): string =>
   `<?xml version="1.0" encoding="UTF-8"?>\n<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${body}</ListBucketResult>`;
 
 describe('fino:storage', () => {
+  it('does not expose internal base64urlEncode helper', async (t) => {
+    const mod = await import('fino:storage');
+    t.equal('base64urlEncode' in mod, false, 'base64urlEncode is not a public export');
+  });
+
   it('snapshots accepted writes before the object upload is flushed', async (t) => {
     let uploaded: Uint8Array = new Uint8Array();
     const fs = new S3FileSystem(

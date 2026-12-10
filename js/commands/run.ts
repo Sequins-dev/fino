@@ -27,36 +27,9 @@
  */
 import { Task } from '../task.ts';
 import { cwd, env } from '../process.ts';
+import { pathToFileUrl } from '../file/path.ts';
 import { Realm } from '../realm/index.ts';
 import { runApp } from '../internal/orchestrator/index.ts';
-/**
- * Percent-encode an absolute filesystem path into a `file://` URL.
- *
- * Encodes the path's UTF-8 bytes, leaving `/` and URL-safe unreserved
- * characters intact so the loader receives a valid URL even for paths with
- * spaces or non-ASCII segments.
- */
-function fileUrlFromPath(path: string): string {
-  const bytes = new TextEncoder().encode(path);
-  let encoded = '';
-  for (const byte of bytes) {
-    if (
-      byte === 47 ||
-      (byte >= 48 && byte <= 57) ||
-      (byte >= 65 && byte <= 90) ||
-      (byte >= 97 && byte <= 122) ||
-      byte === 45 ||
-      byte === 46 ||
-      byte === 95 ||
-      byte === 126
-    ) {
-      encoded += String.fromCharCode(byte);
-    } else {
-      encoded += '%' + byte.toString(16).toUpperCase().padStart(2, '0');
-    }
-  }
-  return 'file://' + encoded;
-}
 /**
  * Resolve the script positional to a module specifier the loader accepts.
  *
@@ -67,11 +40,11 @@ function fileUrlFromPath(path: string): string {
  */
 function normalizeScriptSpecifier(script: string): string {
   if (script.startsWith('file://')) return script;
-  if (script.startsWith('/')) return fileUrlFromPath(script);
+  if (script.startsWith('/')) return pathToFileUrl(script);
   if (script.startsWith('./') || script.startsWith('../'))
-    return fileUrlFromPath(`${cwd()}/${script}`);
+    return pathToFileUrl(`${cwd()}/${script}`);
   if (script.includes(':')) return script;
-  return fileUrlFromPath(`${cwd()}/./${script}`);
+  return pathToFileUrl(`${cwd()}/./${script}`);
 }
 /**
  * Parsed CLI input consumed by the run task.

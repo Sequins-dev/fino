@@ -64,7 +64,6 @@ import { lib, cstr, isDarwin, O_RDONLY } from '../internal/file/bindings.ts';
 import { DiskFileSystem } from './fs.ts';
 import * as loopMod from '../internal/runtime/loop.ts';
 import {
-  isDarwin as _watchIsDarwin,
   inotifyInit,
   inotifyAddWatch,
   inotifyRmWatch,

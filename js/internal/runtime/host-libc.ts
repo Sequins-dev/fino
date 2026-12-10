@@ -5,17 +5,17 @@
  * exposes the small set of primitives that the rest of the Fino standard
  * library builds on. It is intentionally minimal: only functions needed by
  * multiple other modules, and awkward to reopen in each of them, live here.
- * The bound signatures are exactly `write(2)`, `printf(3)`, and `getpid(2)` —
- * nothing more.
+ * The bound signatures are `write(2)`, `getpid(2)`, `sysconf(3)`, and
+ * `free(3)` — nothing more.
  *
  * Builtins import it as `internal:runtime/libc`, which re-exports this
  * module. Keeping the implementation under its own name lets an untrusted
  * Realm replace `internal:runtime/libc` with `internal:runtime/untrusted-libc`,
  * which wraps this module rather than reaching the host another way.
  *
- * The exports fall into three groups: raw output (`writeBytes`, `writeLine`,
- * `printfRaw`), process identity (`getpid`), and a no-op lifecycle hook
- * (`close`).
+ * The exports fall into three groups: raw output (`writeBytes`, `writeLine`),
+ * process/host queries (`getpid`, `onlineProcessors`), and native memory
+ * release (`freeNative`).
  *
  *
  * ## Why this exists as a separate module
@@ -42,22 +42,6 @@
  *
  * If every candidate fails the module throws while loading — Fino cannot run
  * without a C library, so this surfaces immediately rather than on first use.
- *
- *
- * ## printf vs write
- *
- * Both `printfRaw` and `writeLine` ultimately reach stdout, but via different
- * C functions. `writeLine` and `writeBytes` use `write(2)`, the raw POSIX
- * syscall wrapper — they write exactly the bytes given, with no formatting and
- * no C stdio buffering. This is what the console global uses, because it
- * formats strings in JS first and wants the bytes out immediately and in
- * order.
- *
- * `printfRaw` uses `printf(3)` and is provided for cases where C-level stdio
- * buffering is acceptable. Because the signature is declared as
- * `(const char *) → int` with no variadic arguments, the string is treated as
- * a format string: it must not contain unescaped `%` characters, so only ever
- * pass pre-formatted text and never untrusted user input.
  *
  *
  * ## Blocking behavior
@@ -91,10 +75,6 @@ function openLibc(): DynamicLibrary<{
     parameters: ['i32', 'buffer', 'usize'];
     result: 'isize';
   };
-  printf: {
-    parameters: ['buffer'];
-    result: 'i32';
-  };
   getpid: {
     parameters: [];
     result: 'i32';
@@ -115,10 +95,6 @@ function openLibc(): DynamicLibrary<{
         write: {
           parameters: ['i32', 'buffer', 'usize'],
           result: 'isize',
-        },
-        printf: {
-          parameters: ['buffer'],
-          result: 'i32',
         },
         getpid: {
           parameters: [],
@@ -218,32 +194,6 @@ export function writeLine(fd: number, str: string): void {
   writeBytes(fd, encodeUtf8(str + '\n'));
 }
 /**
- * Write a pre-formatted string to stdout via `printf(3)`.
- *
- * The string is UTF-8 encoded, null-terminated, and passed as the sole
- * argument to `printf`, which treats it as a format string. Since no variadic
- * arguments are supplied, any unescaped `%` in the input is undefined behavior
- * at the C level — never pass untrusted text. Callers must pre-format their
- * string (and pre-escape any literal `%` as `%%`) before calling.
- *
- * Unlike `writeLine`, this goes through C stdio and is subject to `printf`'s
- * buffering, so output may not appear until the buffer flushes. Prefer
- * `writeLine` for ordinary output; `printfRaw` exists for the rare case where
- * routing through `printf` specifically is desired.
- *
- * ```ts no_run
- * import { printfRaw } from 'internal:runtime/libc';
- *
- * printfRaw('ready\n');
- * printfRaw('progress: 50%%\n'); // literal percent must be doubled
- * ```
- */
-export function printfRaw(str: string): void {
-  // Null-terminate so C reads the whole string.
-  const bytes = encodeUtf8(str + '\0');
-  _lib.symbols.printf(bytes);
-}
-/**
  * Return the current process ID via `getpid(2)`.
  *
  * The result is the OS process identifier of the running Fino process as a
@@ -275,20 +225,4 @@ export function getpid(): number {
  */
 export function freeNative(pointer: ArrayBuffer): void {
   _lib.symbols.free(pointer);
-}
-/**
- * Close the native library handle abstraction.
- *
- * Currently a no-op because `dlopen` handles stay process-global for the
- * runtime lifetime. It exists so callers can use a uniform cleanup shape.
- *
- * ```typescript no_run
- * import * as libc from 'internal:runtime/libc';
- * libc.close();
- * ```
- *
- * @internal
- */
-export function close() {
-  // dlopen() handles stay process-global for the runtime lifetime.
 }

@@ -21,11 +21,11 @@
  *   rebuilds the `pollfd` array on every `wait()`. One-shot read/write watches
  *   are removed as they fire (matching `loop.ts`, which drops resolvers after
  *   dispatch); persistent reads survive.
- * - **Identifier is the fd.** Watches are keyed by the `userData` value the loop
- *   passes, which for readiness is the file descriptor itself — that value is
- *   both the map key and the fd handed to `poll(2)`. The separate `fd` argument
- *   on the `add*` helpers is accepted only for signature parity with the other
- *   backends and is ignored.
+ * - **Watch fd vs. token.** Readiness watches store both the real `fd` passed
+ *   to `poll(2)` and the opaque `userData` token from the loop. When an event
+ *   fires, `ident` carries `fd` and `udata` carries `userData` (matching
+ *   `kqueue.ts` and `io_uring.ts`), so owner-encoded tokens stay distinct from
+ *   kernel descriptors.
  * - **Async file I/O is synchronous.** There is no kernel async I/O here, so
  *   `asyncOpen`/`asyncRead`/`asyncClose` run the blocking syscall immediately
  *   and queue the result as an `EVFILT_COMPLETION` event, preserving the
@@ -58,33 +58,46 @@
  * @internal
  */
 import { dlopen } from 'fino:ffi';
+import type { DynamicLibrary } from 'fino:ffi';
 import { unwatchSignal, watchSignal } from 'internal:process';
+import { elapsedMillis } from 'internal:runtime/clock';
+/**
+ * One readiness watch entry pairing the kernel descriptor with its caller token.
+ *
+ * @internal
+ */
+interface PollWatch {
+  fd: number;
+  userData: number;
+}
 /**
  * Mutable state for one poll-backed loop handle.
  *
  * This is the backend's private bookkeeping — the loop treats it as an opaque
- * handle. It holds the sets of watched identifiers (`reads`/`writes` are
- * one-shot, `persistentReads` survive firing), pending timer deadlines keyed by
+ * handle. It holds maps of watched descriptors (`reads`/`writes` are one-shot,
+ * `persistentReads` survive firing), pending monotonic timer deadlines keyed by
  * id, the queue of synchronous file-op completions awaiting delivery, and the
- * bidirectional maps that tie each watched signal number to its watch pipe.
+ * maps that tie each watched signal number to its watch pipe and token.
  *
  * @internal
  */
 interface PollLoop {
-  reads: Set<number>;
-  writes: Set<number>;
-  persistentReads: Set<number>;
+  reads: Map<number, PollWatch>;
+  writes: Map<number, PollWatch>;
+  persistentReads: Map<number, PollWatch>;
   timers: Map<number, number>;
   completions: PollEvent[];
   signalFds: Map<number, number>;
   signalFdToSig: Map<number, number>;
+  signalFdToToken: Map<number, number>;
 }
 /**
  * A single normalised backend event returned by `wait()` / `poll()`.
  *
  * Its shape matches the kqueue and io_uring backends so the loop consumes one
- * uniform event regardless of platform. `ident` identifies the source (fd for
- * readiness, timer id, signal number, or the `userData` of a completion),
+ * uniform event regardless of platform. `ident` identifies the kernel source
+ * (fd for readiness, timer id, signal number, or the `userData` of a
+ * completion), `udata` preserves the caller's opaque watch token when set,
  * `filter` is one of the `EVFILT_*` constants, and `res` carries the readiness
  * mask or the syscall return value for completions.
  *
@@ -92,29 +105,55 @@ interface PollLoop {
  */
 interface PollEvent {
   ident: number;
+  udata?: number;
   filter: number;
   flags: number;
   data?: number;
   res?: number;
 }
-const lib = dlopen('libc.so.6', {
+function openPollLib(): DynamicLibrary<{
   poll: {
-    parameters: ['buffer', 'usize', 'i32'],
-    result: 'i32',
-  },
+    parameters: ['buffer', 'usize', 'i32'];
+    result: 'i32';
+  };
   open: {
-    parameters: ['buffer', 'i32', 'i32'],
-    result: 'i32',
-  },
+    parameters: ['buffer', 'i32', 'i32'];
+    result: 'i32';
+  };
   read: {
-    parameters: ['i32', 'buffer', 'usize'],
-    result: 'isize',
-  },
+    parameters: ['i32', 'buffer', 'usize'];
+    result: 'isize';
+  };
   close: {
-    parameters: ['i32'],
-    result: 'i32',
-  },
-});
+    parameters: ['i32'];
+    result: 'i32';
+  };
+}> {
+  for (const path of ['libc.so.6', 'libc.so', '/usr/lib/libSystem.B.dylib']) {
+    try {
+      return dlopen(path, {
+        poll: {
+          parameters: ['buffer', 'usize', 'i32'],
+          result: 'i32',
+        },
+        open: {
+          parameters: ['buffer', 'i32', 'i32'],
+          result: 'i32',
+        },
+        read: {
+          parameters: ['i32', 'buffer', 'usize'],
+          result: 'isize',
+        },
+        close: {
+          parameters: ['i32'],
+          result: 'i32',
+        },
+      });
+    } catch {}
+  }
+  throw new Error('internal:runtime/poll — could not open the platform C library');
+}
+const lib = openPollLib();
 const POLLIN = 1;
 const POLLOUT = 4;
 const POLLERR = 8;
@@ -210,24 +249,24 @@ export const EVFILT_COMPLETION = -10;
  */
 export function create(): PollLoop {
   return {
-    reads: new Set(),
-    writes: new Set(),
-    persistentReads: new Set(),
+    reads: new Map(),
+    writes: new Map(),
+    persistentReads: new Map(),
     timers: new Map(),
     completions: [],
     signalFds: new Map(),
     signalFdToSig: new Map(),
+    signalFdToToken: new Map(),
   };
 }
 /**
- * Register a one-shot watch for read readiness.
+ * Register a one-shot watch for read readiness on `fd`.
  *
- * The watch is keyed by `userData`, which for readiness is the file descriptor
- * itself — that value becomes both the tracking key and the fd polled for
- * `POLLIN`. The separate `fd` argument exists only for signature parity with
- * the io_uring/kqueue backends and is ignored. "One-shot" means the watch is
- * removed the moment it fires an `EVFILT_READ` event, so re-arm it after each
- * readable notification; use `addPersistentRead` for a watch that survives.
+ * Polls `fd` for `POLLIN` and echoes `userData` (defaulting to `fd`) in the
+ * emitted event's `udata` field while preserving `ident: fd`. "One-shot" means
+ * the watch is removed the moment it fires an `EVFILT_READ` event, so re-arm
+ * it after each readable notification; use `addPersistentRead` for a watch
+ * that survives.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -241,18 +280,17 @@ export function create(): PollLoop {
  *
  * @internal
  */
-export function addRead(loop: PollLoop, fd: number, userData: number): void {
-  void fd;
-  loop.reads.add(userData);
+export function addRead(loop: PollLoop, fd: number, userData: number = fd): void {
+  loop.reads.set(fd, { fd, userData });
 }
 /**
- * Register a read-readiness watch that persists across firings.
+ * Register a read-readiness watch on `fd` that persists across firings.
  *
- * Identical to `addRead` in keying (by `userData`, which is the fd), but the
- * watch is not consumed when it fires — it keeps producing `EVFILT_READ`
- * events on every `wait()` where the fd is readable until explicitly removed
- * with `removeRead`. Used for long-lived readers such as the loop's own wake
- * pipe and signal watch pipes.
+ * Polls `fd` for `POLLIN` and echoes `userData` (defaulting to `fd`) in
+ * `udata`, but the watch is not consumed when it fires — it keeps producing
+ * `EVFILT_READ` events on every `wait()` where the fd is readable until
+ * explicitly removed with `removeRead`. Used for long-lived readers such as
+ * the loop's own wake pipe and signal watch pipes.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -263,17 +301,16 @@ export function addRead(loop: PollLoop, fd: number, userData: number): void {
  *
  * @internal
  */
-export function addPersistentRead(loop: PollLoop, fd: number, userData: number): void {
-  void fd;
-  loop.persistentReads.add(userData);
+export function addPersistentRead(loop: PollLoop, fd: number, userData: number = fd): void {
+  loop.persistentReads.set(fd, { fd, userData });
 }
 /**
- * Register a one-shot watch for write readiness.
+ * Register a one-shot watch for write readiness on `fd`.
  *
- * Mirrors `addRead` for the `POLLOUT` side: keyed by `userData` (the fd), the
- * watch fires a single `EVFILT_WRITE` event when the fd becomes writable and is
- * then removed. Re-arm it when a socket write returns `EAGAIN` and you need to
- * wait for drain.
+ * Mirrors `addRead` for the `POLLOUT` side: polls `fd`, fires a single
+ * `EVFILT_WRITE` event with `ident: fd` and `udata: userData` when the fd
+ * becomes writable, and is then removed. Re-arm it when a socket write returns
+ * `EAGAIN` and you need to wait for drain.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -284,9 +321,8 @@ export function addPersistentRead(loop: PollLoop, fd: number, userData: number):
  *
  * @internal
  */
-export function addWrite(loop: PollLoop, fd: number, userData: number): void {
-  void fd;
-  loop.writes.add(userData);
+export function addWrite(loop: PollLoop, fd: number, userData: number = fd): void {
+  loop.writes.set(fd, { fd, userData });
 }
 /**
  * Cancel any read watch on `fd`, whether one-shot or persistent.
@@ -332,12 +368,13 @@ export function removeWrite(loop: PollLoop, fd: number): void {
 /**
  * Arm a one-shot timer that fires `ms` milliseconds from now.
  *
- * The deadline is stored as an absolute wall-clock time (`Date.now() + ms`);
- * negative delays are clamped to zero so they fire on the next `wait()`. When
- * the deadline passes, `wait()`/`poll()` emit a single `EVFILT_TIMER` event
- * whose `ident` is `id` and drop the timer. Registering an existing `id` again
- * overwrites its deadline. Pending timers also shorten the `poll(2)` blocking
- * timeout so the loop wakes exactly when the earliest one is due.
+ * The deadline is stored on the monotonic runtime clock (`elapsedMillis() + ms`)
+ * so wall-clock jumps cannot stall or prematurely fire timers; negative delays
+ * are clamped to zero so they fire on the next `wait()`. When the deadline
+ * passes, `wait()`/`poll()` emit a single `EVFILT_TIMER` event whose `ident`
+ * is `id` and drop the timer. Registering an existing `id` again overwrites
+ * its deadline. Pending timers also shorten the `poll(2)` blocking timeout so
+ * the loop wakes when the earliest one is due.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -352,7 +389,7 @@ export function removeWrite(loop: PollLoop, fd: number): void {
  * @internal
  */
 export function addTimer(loop: PollLoop, id: number, ms: number): void {
-  loop.timers.set(id, Date.now() + Math.max(0, ms));
+  loop.timers.set(id, elapsedMillis() + Math.max(0, ms));
 }
 /**
  * Cancel a pending timer before it fires.
@@ -398,12 +435,13 @@ export function removeTimer(loop: PollLoop, id: number): void {
  *
  * @internal
  */
-export function addSignal(loop: PollLoop, signo: number): void {
+export function addSignal(loop: PollLoop, signo: number, userData: number = signo): void {
   if (loop.signalFds.has(signo)) return;
   const fd = watchSignal(signo);
   loop.signalFds.set(signo, fd);
   loop.signalFdToSig.set(fd, signo);
-  loop.persistentReads.add(fd);
+  loop.signalFdToToken.set(fd, userData);
+  loop.persistentReads.set(fd, { fd, userData });
 }
 /**
  * Stop watching signal `signo` and close its watch.
@@ -428,6 +466,7 @@ export function removeSignal(loop: PollLoop, signo: number): void {
   if (fd === undefined) return;
   loop.signalFds.delete(signo);
   loop.signalFdToSig.delete(fd);
+  loop.signalFdToToken.delete(fd);
   loop.persistentReads.delete(fd);
   unwatchSignal(fd);
 }
@@ -446,21 +485,27 @@ function drainDueTimers(loop: PollLoop, now: number, events: PollEvent[]): void 
 }
 function nextTimerDelay(loop: PollLoop, timeoutMs: number | null): number {
   let delay = timeoutMs ?? -1;
-  const now = Date.now();
+  const now = elapsedMillis();
   for (const deadline of loop.timers.values()) {
-    const timerDelay = Math.max(0, deadline - now);
+    const timerDelay = Math.max(0, Math.ceil(deadline - now));
     delay = delay < 0 ? timerDelay : Math.min(delay, timerDelay);
   }
-  return delay;
+  return delay < 0 ? -1 : Math.ceil(delay);
 }
 function buildPollList(loop: PollLoop): Array<{
   fd: number;
   events: number;
 }> {
   const watched = new Map<number, number>();
-  for (const fd of loop.reads) watched.set(fd, (watched.get(fd) ?? 0) | POLLIN);
-  for (const fd of loop.persistentReads) watched.set(fd, (watched.get(fd) ?? 0) | POLLIN);
-  for (const fd of loop.writes) watched.set(fd, (watched.get(fd) ?? 0) | POLLOUT);
+  for (const watch of loop.reads.values()) {
+    watched.set(watch.fd, (watched.get(watch.fd) ?? 0) | POLLIN);
+  }
+  for (const watch of loop.persistentReads.values()) {
+    watched.set(watch.fd, (watched.get(watch.fd) ?? 0) | POLLIN);
+  }
+  for (const watch of loop.writes.values()) {
+    watched.set(watch.fd, (watched.get(watch.fd) ?? 0) | POLLOUT);
+  }
   return Array.from(watched, ([fd, events]) => ({
     fd,
     events,
@@ -513,7 +558,7 @@ function readPollEvent(
  */
 export function wait(loop: PollLoop, timeoutMs: number | null = null): PollEvent[] {
   const events = loop.completions.splice(0);
-  drainDueTimers(loop, Date.now(), events);
+  drainDueTimers(loop, elapsedMillis(), events);
   if (events.length > 0 || timeoutMs === 0) return events;
   const entries = buildPollList(loop);
   const pollTimeout = nextTimerDelay(loop, timeoutMs);
@@ -527,7 +572,7 @@ export function wait(loop: PollLoop, timeoutMs: number | null = null): PollEvent
   }
   const rc = Number(lib.symbols.poll(buf, entries.length, pollTimeout));
   if (rc < 0) return events;
-  drainDueTimers(loop, Date.now(), events);
+  drainDueTimers(loop, elapsedMillis(), events);
   if (rc === 0) return events;
   for (let i = 0; i < entries.length; i++) {
     const { fd, revents } = readPollEvent(view, i);
@@ -539,6 +584,7 @@ export function wait(loop: PollLoop, timeoutMs: number | null = null): PollEvent
       lib.symbols.read(fd, drained, SIGNAL_DRAIN_SIZE);
       events.push({
         ident: signo,
+        udata: loop.signalFdToToken.get(fd) ?? signo,
         filter: EVFILT_SIGNAL,
         flags: 0,
         res: readiness,
@@ -546,20 +592,38 @@ export function wait(loop: PollLoop, timeoutMs: number | null = null): PollEvent
       continue;
     }
     if (readiness & POLLIN) {
-      if (loop.reads.delete(fd) || loop.persistentReads.has(fd)) {
+      const oneShot = loop.reads.get(fd);
+      if (oneShot !== undefined) {
+        loop.reads.delete(fd);
         events.push({
-          ident: fd,
+          ident: oneShot.fd,
+          udata: oneShot.userData,
           filter: EVFILT_READ,
           flags: 0,
           data: 0,
           res: readiness,
         });
+      } else {
+        const persistent = loop.persistentReads.get(fd);
+        if (persistent !== undefined) {
+          events.push({
+            ident: persistent.fd,
+            udata: persistent.userData,
+            filter: EVFILT_READ,
+            flags: 0,
+            data: 0,
+            res: readiness,
+          });
+        }
       }
     }
     if (readiness & POLLOUT) {
-      if (loop.writes.delete(fd)) {
+      const writeWatch = loop.writes.get(fd);
+      if (writeWatch !== undefined) {
+        loop.writes.delete(fd);
         events.push({
-          ident: fd,
+          ident: writeWatch.fd,
+          udata: writeWatch.userData,
           filter: EVFILT_WRITE,
           flags: 0,
           res: readiness,
@@ -727,4 +791,5 @@ export function destroy(loop: PollLoop): void {
   loop.completions.length = 0;
   loop.signalFds.clear();
   loop.signalFdToSig.clear();
+  loop.signalFdToToken.clear();
 }

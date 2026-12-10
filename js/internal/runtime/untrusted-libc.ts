@@ -60,16 +60,6 @@ export function writeLine(fd: number, str: string): void {
 }
 
 /**
- * Write `str` to stdout verbatim apart from control sequences; it is never
- * treated as a format string.
- *
- * @internal
- */
-export function printfRaw(str: string): void {
-  writeBytes(1, encodeUtf8Primordial(StringCtor(str)));
-}
-
-/**
  * The fixed process id an untrusted Realm observes.
  *
  * @internal
@@ -88,4 +78,4 @@ export function freeNative(_pointer: ArrayBuffer): never {
   throw new ErrorCtor('internal:runtime/untrusted-libc — freeNative is unavailable');
 }
 
-export { close, onlineProcessors } from 'internal:runtime/host-libc';
+export { onlineProcessors } from 'internal:runtime/host-libc';

@@ -16,11 +16,9 @@
  * @internal
  */
 export {
-  close,
   freeNative,
   getpid,
   onlineProcessors,
-  printfRaw,
   writeBytes,
   writeLine,
 } from 'internal:runtime/host-libc';

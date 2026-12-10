@@ -50,31 +50,10 @@ import { Task } from '../task.ts';
 import type { TaskOutputWriter } from '../task.ts';
 import { cwd, stdout } from '../process.ts';
 import { DiskFileSystem } from '../file/fs.ts';
-import { resolve } from '../file/path.ts';
+import { pathToFileUrl, resolve } from '../file/path.ts';
 const TASK_EXTENSIONS = new Set(['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs']);
 const TASK_BRAND = Symbol.for('fino.task');
 const TEXT_ENCODER = new TextEncoder();
-function fileUrlFromPath(path: string): string {
-  const bytes = new TextEncoder().encode(path);
-  let encoded = '';
-  for (const byte of bytes) {
-    if (
-      byte === 47 ||
-      (byte >= 48 && byte <= 57) ||
-      (byte >= 65 && byte <= 90) ||
-      (byte >= 97 && byte <= 122) ||
-      byte === 45 ||
-      byte === 46 ||
-      byte === 95 ||
-      byte === 126
-    ) {
-      encoded += String.fromCharCode(byte);
-    } else {
-      encoded += '%' + byte.toString(16).toUpperCase().padStart(2, '0');
-    }
-  }
-  return 'file://' + encoded;
-}
 function hasTaskExtension(name: string): boolean {
   if (name.startsWith('.') || name.endsWith('.d.ts')) return false;
   const dot = name.lastIndexOf('.');
@@ -119,7 +98,7 @@ async function discoverTaskFiles(dirPath: string): Promise<string[]> {
   return files;
 }
 async function importTaskFile(path: string): Promise<Task> {
-  const mod = (await import(fileUrlFromPath(path))) as {
+  const mod = (await import(pathToFileUrl(path))) as {
     default?: unknown;
   };
   if (!isTask(mod.default)) throw new Error(`fino task: ${path} must default-export a Task`);

@@ -2,6 +2,8 @@
  * Tests for fino:path — Path class and module-level helpers.
  */
 import { describe, it } from 'fino:test/test';
+import { DiskFileSystem } from 'fino:file';
+import { Process, execPath } from 'fino:process';
 import {
   Path,
   join,
@@ -12,6 +14,8 @@ import {
   extname,
   isAbsolute,
   relative,
+  pathToFileUrl,
+  fileUrlToPath,
   sep,
 } from 'fino:file/path';
 describe('Constructor / coercion', () => {
@@ -235,5 +239,80 @@ describe('Chaining', () => {
     const p = new Path('/project/src').join('index.ts');
     t.equal(p.extname(), '.ts');
     t.equal(p.basename('.ts'), 'index');
+  });
+});
+describe('pathToFileUrl / fileUrlToPath', () => {
+  it('encodes spaces, #, ?, %, and non-ASCII UTF-8 bytes', (t) => {
+    t.equal(pathToFileUrl('/tmp/plain.ts'), 'file:///tmp/plain.ts');
+    t.equal(pathToFileUrl('/'), 'file:///');
+    t.equal(pathToFileUrl(new Path('/tmp/dir/')), 'file:///tmp/dir/');
+    t.equal(
+      pathToFileUrl('/tmp/my file #1?q=100%&v=café.ts'),
+      'file:///tmp/my%20file%20%231%3Fq%3D100%25%26v%3Dcaf%C3%A9.ts',
+    );
+  });
+
+  it('round-trips special characters and Unicode paths', (t) => {
+    const cases = [
+      '/',
+      '/tmp/simple/file.ts',
+      '/tmp/dir with spaces/file #2?x=1&y=2.test.ts',
+      '/tmp/percent %20 and %2F literal/a%2Fb.ts',
+      '/tmp/café/日本語/🚀 test.ts',
+    ];
+    for (const p of cases) {
+      const url = pathToFileUrl(p);
+      t.equal(fileUrlToPath(url), p, `round-trip ${p}`);
+      t.equal(fileUrlToPath(new URL(url)), p, `round-trip URL object ${p}`);
+    }
+  });
+
+  it('accepts localhost file URLs', (t) => {
+    t.equal(fileUrlToPath('file://localhost/tmp/my%20file.ts'), '/tmp/my file.ts');
+  });
+
+  it('rejects relative paths and invalid file URLs', (t) => {
+    t.throws(() => pathToFileUrl('relative/file.ts'), TypeError);
+    t.throws(() => pathToFileUrl(''), TypeError);
+    t.throws(() => fileUrlToPath('not a url'), TypeError);
+    t.throws(() => fileUrlToPath('https://example.com/file.ts'), TypeError);
+    t.throws(() => fileUrlToPath('file://remote.example/tmp/file.ts'), TypeError);
+    t.throws(() => fileUrlToPath('file:///tmp/a%2Fb.ts'), TypeError);
+    t.throws(() => fileUrlToPath('file:///tmp/a%2fb.ts'), TypeError);
+    t.throws(() => fileUrlToPath('file:///tmp/%E0%A4%A'), URIError);
+  });
+
+  it('fino test executes a test file whose path contains spaces and #', async (t) => {
+    const fs = new DiskFileSystem();
+    const dir = `/tmp/fino path #1-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    const file = `${dir}/space #case.test.ts`;
+    await fs.mkdir(dir);
+    try {
+      await fs.writeFile(
+        file,
+        new TextEncoder().encode(
+          "import { describe, it } from 'fino:test/test';\n" +
+            "describe('encoded path', () => { it('runs', (t) => { t.equal(1 + 1, 2); }); });\n",
+        ),
+      );
+      const proc = new Process(execPath, ['test', file]);
+      proc.stdin.close();
+      const readText = async (stream: AsyncIterable<Uint8Array>): Promise<string> => {
+        const decoder = new TextDecoder();
+        let text = '';
+        for await (const chunk of stream) text += decoder.decode(chunk, { stream: true });
+        return text + decoder.decode();
+      };
+      const [stdout, stderr, status] = await Promise.all([
+        readText(proc.stdout),
+        readText(proc.stderr),
+        proc.wait(),
+      ]);
+      t.equal(status.code, 0, `fino test failed: ${stdout}\n${stderr}`);
+      t.ok(stdout.includes('# pass  1'), 'test passed via percent-encoded file URL');
+    } finally {
+      await fs.unlink(file).catch(() => {});
+      await fs.rmdir(dir).catch(() => {});
+    }
   });
 });

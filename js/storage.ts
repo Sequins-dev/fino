@@ -13,7 +13,7 @@
 import { concatBytes, copyBytes, encodeHex } from 'fino:bytes';
 import { httpSource, type RandomAccessSource } from 'fino:bytes/random-access';
 import { hmac, digest } from './internal/openssl.ts';
-import { base64urlEncode, toBytes } from './internal/security/encoding.ts';
+import { toBytes } from './internal/security/encoding.ts';
 import { FileSystem, type ByteWriter, type FileHandle } from 'internal:file/provider';
 import { Stat } from 'internal:file/stat';
 import type { Path } from './file/path.ts';
@@ -682,5 +682,3 @@ export class S3FileSystem extends FileSystem {
     return '/' + this.#key(path);
   }
 }
-
-export { base64urlEncode };

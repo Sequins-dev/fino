@@ -479,10 +479,6 @@ function signAlgorithm(alg: JwtAlgorithm): AlgorithmIdentifier | RsaPssParams | 
     };
   return { name: alg.startsWith('RS') ? 'RSASSA-PKCS1-v1_5' : 'HMAC' };
 }
-function importUsages(alg: string, op: 'sign' | 'verify'): KeyUsage[] {
-  if (alg.startsWith('HS')) return [op];
-  return [op];
-}
 function ecBytes(alg: string): number {
   if (alg === 'ES384') return 48;
   if (alg === 'ES512') return 66;
@@ -516,28 +512,6 @@ function derToJose(signature: Uint8Array, alg: string): Uint8Array {
   const out = new Uint8Array(size * 2);
   out.set(padInteger(r, size), 0);
   out.set(padInteger(s, size), size);
-  return out;
-}
-function integerDer(bytes: Uint8Array): Uint8Array {
-  const trimmed = trimInteger(bytes);
-  const needsZero = (trimmed[0]! & 128) !== 0;
-  const out = new Uint8Array(2 + trimmed.length + (needsZero ? 1 : 0));
-  out[0] = 2;
-  out[1] = trimmed.length + (needsZero ? 1 : 0);
-  out.set(trimmed, needsZero ? 3 : 2);
-  return out;
-}
-function joseToDer(signature: Uint8Array, alg: string): Uint8Array {
-  const size = ecBytes(alg);
-  if (signature.length !== size * 2) return signature;
-  const r = integerDer(signature.subarray(0, size));
-  const s = integerDer(signature.subarray(size));
-  const len = r.length + s.length;
-  const out = new Uint8Array(2 + len);
-  out[0] = 48;
-  out[1] = len;
-  out.set(r, 2);
-  out.set(s, 2 + r.length);
   return out;
 }
 function optionList(value: string | string[] | undefined): string[] | null {
@@ -629,7 +603,7 @@ export async function jwtSign(
       ...key,
       alg,
     },
-    importUsages(alg, 'sign'),
+    ['sign'],
   );
   let signature = new Uint8Array(
     (await crypto.subtle.sign(signAlgorithm(alg), cryptoKey, toBytes(signingInput))) as ArrayBuffer,
@@ -676,7 +650,7 @@ export async function jwtVerify(
       ...key,
       alg,
     },
-    importUsages(alg, 'verify'),
+    ['verify'],
   );
   const signature = base64urlDecode(parts[2]!);
   const ok = await crypto.subtle.verify(
@@ -706,9 +680,6 @@ async function importAesKey(bytes: Uint8Array, usages: KeyUsage[]): Promise<Cryp
 }
 function cekLength(enc: JweEncryption): number {
   return enc === 'A128GCM' ? 16 : 32;
-}
-function rsaOaepHash(alg: JweAlgorithm): string {
-  return alg === 'RSA-OAEP' ? 'SHA-1' : 'SHA-256';
 }
 /**
  * Encrypt a compact JWE with a JSON payload using AES-GCM content encryption.
