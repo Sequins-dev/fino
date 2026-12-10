@@ -35,6 +35,8 @@
  *
  * @internal
  */
+import { F16_TABLE_BYTES, f16ToF32Table } from 'internal:bytes/float';
+import { ggmlTypeByName } from 'internal:format/gguf/quants';
 import { WasmModule, type WasmCode } from 'internal:wasm/writer';
 
 /** Weight types with a Wasm kernel. */
@@ -67,16 +69,16 @@ export const ACTIVATION_SPAN: Readonly<Record<ActivationFormat, number>> = Objec
   Q8_K: 256,
 });
 
-/** Bytes and values per block, by type. */
+/** Bytes and values per block, by type (derived from `internal:format/gguf/quants`). */
 export const BLOCKS: Readonly<Record<string, { readonly values: number; readonly bytes: number }>> =
-  Object.freeze({
-    F32: { values: 1, bytes: 4 },
-    F16: { values: 1, bytes: 2 },
-    Q4_0: { values: 32, bytes: 18 },
-    Q8_0: { values: 32, bytes: 34 },
-    Q4_K: { values: 256, bytes: 144 },
-    Q6_K: { values: 256, bytes: 210 },
-  });
+  Object.freeze(
+    Object.fromEntries(
+      WASM_QUANT_TYPES.map((name) => {
+        const info = ggmlTypeByName(name)!;
+        return [name, Object.freeze({ values: info.blockSize, bytes: info.typeSize })];
+      }),
+    ),
+  );
 
 /**
  * A kernel: `out[r * n + j] = x[r] · W[j]` for `r < rows`, `j0 <= j < j1`.
@@ -100,20 +102,12 @@ export type QuantKernel = (
 ) => void;
 
 /** Bytes the binary16-to-binary32 table takes. */
-export const F16_TABLE_BYTES = 65536 * 4;
+export { F16_TABLE_BYTES };
 
 /** Fill `table` (at least {@link F16_TABLE_BYTES} long) with every binary16 value as binary32. */
 export function fillF16Table(table: Uint8Array): void {
-  const out = new Float32Array(table.buffer, table.byteOffset, 65536);
-  const bits = new Uint32Array(out.buffer, out.byteOffset, 65536);
-  for (let h = 0; h < 65536; h++) {
-    const sign = (h & 0x8000) << 16;
-    const exponent = (h >> 10) & 0x1f;
-    const mantissa = h & 0x3ff;
-    if (exponent === 0x1f) bits[h] = (sign | 0x7f800000 | (mantissa << 13)) >>> 0;
-    else if (exponent === 0) out[h] = (sign ? -1 : 1) * mantissa * 2 ** -24;
-    else bits[h] = (sign | ((exponent + 112) << 23) | (mantissa << 13)) >>> 0;
-  }
+  const lut = f16ToF32Table();
+  table.set(new Uint8Array(lut.buffer, lut.byteOffset, F16_TABLE_BYTES));
 }
 
 /**

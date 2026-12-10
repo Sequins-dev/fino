@@ -33,6 +33,7 @@
  *
  * @internal
  */
+import { isRecord } from 'internal:ai/shared';
 import { ModelFileError, UnsupportedModelError } from 'internal:llm/errors';
 import type { HfMetadata } from 'internal:llm/hf';
 import {
@@ -75,10 +76,6 @@ export interface HfTensorInfo {
 export type HfSpecInput = Pick<HfMetadata, 'config' | 'bosTokenId' | 'eosTokenIds' | 'padTokenId'>;
 
 type Json = Readonly<Record<string, unknown>>;
-
-function isRecord(value: unknown): value is Json {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 class Reader {
   readonly label: string;

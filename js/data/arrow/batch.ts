@@ -33,6 +33,7 @@
 import { ArrowError } from './errors.ts';
 import { Schema, Field } from './schema.ts';
 import { Vector, vectorFromArray } from './vector.ts';
+import { exportRecordBatch, importRecordBatch } from './cdata.ts';
 import type { DataType } from './type.ts';
 /**
  * A batch of equal-length columns described by a `Schema`.
@@ -158,6 +159,32 @@ export class RecordBatch {
     const out = new Array<Record<string, unknown>>(this.numRows);
     for (let i = 0; i < this.numRows; i++) out[i] = this.row(i);
     return out;
+  }
+  /**
+   * Export this record batch to Arrow C Data Interface
+   * `ArrowSchema`/`ArrowArray` structs with zero copies.
+   *
+   * Delegates to `exportRecordBatch()` from `fino:data/arrow/cdata`.
+   */
+  toCData(): { schema: ArrayBuffer; array: ArrayBuffer } {
+    return exportRecordBatch(this);
+  }
+  /**
+   * Import a record batch from Arrow C Data Interface
+   * `ArrowSchema`/`ArrowArray` pointers.
+   *
+   * Delegates to `importRecordBatch()` from `fino:data/arrow/cdata`. Release
+   * the returned handle via `release()` or a `using` declaration.
+   */
+  static fromCData(
+    schemaPtr: ArrayBuffer,
+    arrayPtr: ArrayBuffer,
+  ): {
+    value: RecordBatch;
+    release(): void;
+    [Symbol.dispose](): void;
+  } {
+    return importRecordBatch(schemaPtr, arrayPtr);
   }
   /**
    * A zero-copy row sub-range: the returned batch shares column buffers with

@@ -7,13 +7,13 @@
  */
 import { describe, it } from 'fino:test/test';
 import {
+  Linear,
   embedTokens,
   feedForward,
   linear,
   normalize,
   ropeTables,
   selfAttention,
-  type Linear,
 } from 'internal:llm/blocks';
 import { fromF16Bits, toF16Bits } from 'internal:tensor/dtype';
 import { quantWeight } from 'internal:tensor/quant';
@@ -71,12 +71,12 @@ function makeLinear(
   const spec = { type, k };
   const b = bias ? values(rows, 0.1) : null;
   return {
-    layer: {
-      weight: quantWeight(cpu, bytes, rows, spec),
+    layer: new Linear(
+      quantWeight(cpu, bytes, rows, spec),
       spec,
       rows,
-      bias: b ? fromValues(cpu, b, [rows], 'f32') : null,
-    },
+      b ? fromValues(cpu, b, [rows], 'f32') : null,
+    ),
     w,
     b: b ? Float64Array.from(b) : null,
   };
@@ -134,6 +134,26 @@ describe('internal:llm/blocks', () => {
         t.ok(maxError(got, matvec(w, b, x, 8, 16)) < 1e-5, `${type} bias=${bias}`);
       }
     }
+  });
+
+  it('Linear class exposes project, embed, and dispose', async (t) => {
+    const x = values(16);
+    const { layer: raw, w, b } = makeLinear(8, 16, 'F32', true);
+    const layer = new Linear(raw.weight, raw.spec, raw.rows, raw.bias);
+    t.ok(layer instanceof Linear);
+    const projected = await data(layer.project(fromValues(cpu, x, [1, 16], 'f32')));
+    t.ok(maxError(projected, matvec(w, b, x, 8, 16)) < 1e-5);
+
+    const ids = fromValues(cpu, [2, 0], [2], 'i32');
+    const embedded = await data(layer.embed(ids, 2));
+    const wantEmbed = [2, 0].flatMap((id) =>
+      Array.from(w.subarray(id * 16, id * 16 + 16), (v) => 2 * v),
+    );
+    t.ok(maxError(embedded, wantEmbed) < 1e-5);
+
+    layer[Symbol.dispose]();
+    t.equal(layer.weight.disposed, true);
+    t.equal(layer.bias!.disposed, true);
   });
 
   it('embeds tokens, scaled', async (t) => {

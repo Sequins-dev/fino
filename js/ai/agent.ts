@@ -55,6 +55,7 @@
  * conversation.close();
  * ```
  */
+import { abortError } from 'internal:ai/shared';
 import {
   AgentRuntime,
   assertBudgetPriced,
@@ -233,11 +234,6 @@ export class AgentSessionClosedError extends Error {
     super('AgentSession is closed');
     this.name = 'AgentSessionClosedError';
   }
-}
-function abortError(message: string): Error {
-  const error = new Error(message);
-  error.name = 'AbortError';
-  return error;
 }
 /**
  * Mutable execution state for one conversation.

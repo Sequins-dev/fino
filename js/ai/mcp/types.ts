@@ -9,6 +9,7 @@
 import type { Transport } from 'fino:jsonrpc';
 import type { Task } from 'fino:task';
 import { v } from 'fino:validate';
+import { isRecord } from 'internal:ai/shared';
 
 /**
  * MCP protocol version negotiated by `MCPClient` and `MCPServer`.
@@ -744,9 +745,7 @@ export interface MCPRouteMethod {
 }
 
 /** @internal */
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+export { isRecord };
 
 // Param schemas for MCP methods. Objects keep unknown members (such as
 // `_meta`) so spec extensions pass through; absent list params default to {}.

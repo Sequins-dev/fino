@@ -9,6 +9,7 @@
 import { describe, it } from 'fino:test/test';
 import {
   MAX_RANK,
+  TensorLayout,
   broadcastAll,
   broadcastReduceAxes,
   broadcastShapes,
@@ -406,5 +407,57 @@ describe('tensor index arithmetic', () => {
     t.deepEqual(unravel(23, shape), [1, 2, 3]);
     t.deepEqual(unravel(0, []), []);
     t.equal(ravel([1, 2], [-2, 1], 6), 6, 'a negative stride counts back from the offset');
+  });
+});
+
+describe('TensorLayout', () => {
+  it('encapsulates shape, strides, offset and layout transforms', (t) => {
+    const base = TensorLayout.contiguous([2, 3, 4], 5);
+    t.equal(base.rank, 3);
+    t.equal(base.numel, 24);
+    t.equal(base.isContiguous, true);
+    t.equal(base.format(), '[2, 3, 4]');
+    t.deepEqual(base.strides, [12, 4, 1]);
+    t.equal(base.ravel([1, 2, 3]), 5 + 23);
+    t.deepEqual(base.unravel(23), [1, 2, 3]);
+    t.deepEqual(base.offsetExtent(), { min: 5, max: 28 });
+    t.deepEqual(base.lineView([1]), { outer: 2, extent: 3, inner: 4 });
+
+    const perm = base.permute([2, 0, 1]);
+    t.deepEqual(perm.shape, [4, 2, 3]);
+    t.deepEqual(perm.strides, [1, 12, 4]);
+    t.equal(perm.offset, 5);
+    t.equal(perm.isContiguous, false);
+    t.throws(() => perm.reshape([24]), /non-contiguous/);
+
+    const trans = base.transpose(0, 2);
+    t.deepEqual(trans.shape, [4, 3, 2]);
+    t.deepEqual(trans.strides, [1, 4, 12]);
+
+    const reshaped = base.reshape([6, -1]);
+    t.deepEqual(reshaped.shape, [6, 4]);
+    t.deepEqual(reshaped.strides, [4, 1]);
+    t.equal(reshaped.offset, 5);
+
+    const sliced = base.slice([{ start: 1 }, { start: 0, end: 3, step: 2 }, { step: -1 }]);
+    t.deepEqual(sliced.shape, [1, 2, 4]);
+    t.deepEqual(sliced.strides, [12, 8, -1]);
+    t.equal(sliced.offset, 5 + 12 + 3);
+    t.deepEqual(sliced.offsetExtent(), { min: 5 + 12, max: 5 + 12 + 8 + 3 });
+
+    const visited: [number, number][] = [];
+    TensorLayout.contiguous([2, 2], 10).forEachOffset((i, at) => visited.push([i, at]));
+    t.deepEqual(visited, [
+      [0, 10],
+      [1, 11],
+      [2, 12],
+      [3, 13],
+    ]);
+
+    const expanded = TensorLayout.contiguous([1, 3]).expand([4, 3]);
+    t.deepEqual(expanded.shape, [4, 3]);
+    t.deepEqual(expanded.strides, [0, 1]);
+    t.deepEqual(TensorLayout.contiguous([3]).broadcastTo([2, 3]).strides, [0, 1]);
+    t.equal(TensorLayout.contiguous([2, 0]).offsetExtent(), null);
   });
 });

@@ -10,17 +10,26 @@
  * @internal
  */
 
+import { ParseError } from 'fino:parsing/scanner';
+
+const EMPTY_SOURCE = new Uint8Array(0);
+
 /** A template the parser or evaluator refuses, with where it happened. */
-export class JinjaError extends Error {
+export class JinjaError extends ParseError {
   /** 1-based line of the offending tag or expression, or 0 when unknown. */
-  readonly line: number;
+  declare readonly line: number;
   /** 1-based column, or 0 when unknown. */
-  readonly column: number;
+  declare readonly column: number;
   constructor(message: string, line = 0, column = 0) {
-    super(line > 0 ? `${message} (line ${line}, column ${column})` : message);
+    super(line > 0 ? `${message} (line ${line}, column ${column})` : message, {
+      detail: message,
+      format: 'jinja',
+      offset: 0,
+      line,
+      column,
+      source: EMPTY_SOURCE,
+    });
     this.name = 'JinjaError';
-    this.line = line;
-    this.column = column;
   }
 }
 

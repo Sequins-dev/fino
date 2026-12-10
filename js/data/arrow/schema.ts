@@ -31,6 +31,8 @@
  *
  * @internal
  */
+import type { JsonSchema, SchemaLike } from 'fino:validate';
+import { fromJsonSchema, toJsonSchema } from 'fino:data/schema';
 import type { DataType } from './type.ts';
 /**
  * A named, nullable column type with optional key/value metadata.
@@ -154,5 +156,22 @@ export class Schema {
    */
   field(name: string): Field | undefined {
     return this.fields.find((f) => f.name === name);
+  }
+  /**
+   * Convert this Arrow schema to a JSON Schema object.
+   *
+   * Delegates to `toJsonSchema()` from `fino:data/schema`.
+   */
+  toJsonSchema(): JsonSchema {
+    return toJsonSchema(this);
+  }
+  /**
+   * Convert an object JSON Schema or `fino:validate` builder into an Arrow
+   * `Schema`.
+   *
+   * Delegates to `fromJsonSchema()` from `fino:data/schema`.
+   */
+  static fromJsonSchema(schema: SchemaLike): Schema {
+    return fromJsonSchema(schema);
   }
 }

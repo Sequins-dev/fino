@@ -244,6 +244,28 @@ export interface ClientLike {
 // Schema normalization lives in fino:validate so non-AI modules (fino:task)
 // can share it without importing the AI stack.
 export { normalizeSchema, type SchemaLike } from 'fino:validate';
+
+/**
+ * Type guard checking whether `value` is a non-null, non-array object record.
+ *
+ * @internal
+ */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Normalize an abort reason into an `Error` (with `name === 'AbortError'` when
+ * creating a new error instance).
+ *
+ * @internal
+ */
+export function abortError(reason: unknown = 'Aborted'): Error {
+  if (reason instanceof Error) return reason;
+  const error = new Error(reason === undefined ? 'Aborted' : String(reason));
+  error.name = 'AbortError';
+  return error;
+}
 /**
  * Resolve an API key from explicit options or environment variables.
  *

@@ -39,7 +39,7 @@
 import { Pointer, FfiCallback, structType } from 'fino:ffi';
 import { readCStr } from 'internal:ffi/marshal';
 import { ArrowError } from './errors.ts';
-import { Field } from './schema.ts';
+import { Field, Schema } from './schema.ts';
 import { RecordBatch } from './batch.ts';
 import { Vector, makeVector, type VectorData } from './vector.ts';
 import {
@@ -647,6 +647,44 @@ export function importVector(
     value: vector,
     release,
     [Symbol.dispose]: release,
+  };
+}
+
+/**
+ * Import an Arrow record batch from `ArrowSchema`/`ArrowArray` pointers.
+ *
+ * Expects a struct-typed top-level array (the layout produced by
+ * `exportRecordBatch`). Throws `ArrowError` if the imported schema is not a
+ * struct, releasing the underlying import before throwing.
+ *
+ * ```ts no_run
+ * import { RecordBatch } from 'fino:data/arrow';
+ * import { exportRecordBatch, importRecordBatch } from 'fino:data/arrow/cdata';
+ *
+ * const batch = RecordBatch.from({ id: [1, 2], name: ['a', 'b'] });
+ * const { schema, array } = exportRecordBatch(batch);
+ * using imported = importRecordBatch(schema, array);
+ * imported.value.toArray(); // [{ id: 1, name: 'a' }, { id: 2, name: 'b' }]
+ * ```
+ */
+export function importRecordBatch(
+  schemaPtr: ArrayBuffer,
+  arrayPtr: ArrayBuffer,
+): {
+  value: RecordBatch;
+  release(): void;
+  [Symbol.dispose](): void;
+} {
+  const imported = importVector(schemaPtr, arrayPtr);
+  if (imported.value.type.kind !== 'struct') {
+    imported.release();
+    throw new ArrowError(`expected struct array for RecordBatch, got ${imported.value.type.kind}`);
+  }
+  const batch = new RecordBatch(new Schema(imported.value.type.children), imported.value.children);
+  return {
+    value: batch,
+    release: imported.release,
+    [Symbol.dispose]: imported.release,
   };
 }
 function importSchema(schemaPtr: ArrayBuffer): Field {

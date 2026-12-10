@@ -10,7 +10,9 @@ import {
   Decoration,
   ExecutionMode,
   ExecutionModel,
+  MAGIC,
   Op,
+  SpirvBinary,
   SpirvModule,
   StorageClass,
   reflectCompute,
@@ -232,5 +234,28 @@ describe('SPIR-V compute reflection', () => {
     t.throws(() => reflectCompute(Uint32Array.of(1, 2, 3, 4, 5), 'main'), /magic/);
     const truncated = Uint32Array.of(0x07230203, 0x10300, 0, 10, 0, (5 << 16) | Op.Capability, 1);
     t.throws(() => reflectCompute(truncated, 'main'), /past end/);
+  });
+
+  it('SpirvBinary parses header once and supports instructions, reflect, disasm, and countOp', (t) => {
+    const words = module({
+      entry: 'kernel_main',
+      localSize: [8, 2, 1],
+      decorate(m) {
+        const u32 = m.typeInt(32, false);
+        pushBlock(m, [[u32, 0]]);
+      },
+    });
+    const bin = new SpirvBinary(words);
+    t.equal(bin.magic, MAGIC);
+    t.ok(bin.bound > 0);
+    const insts = [...bin.instructions()];
+    t.deepEqual(insts, bin.disassemble());
+    t.ok(bin.countOp(Op.Return) >= 1);
+    t.match(bin.formatDisassembly(), /EntryPoint.*"kernel_main"/);
+    const reflected = bin.reflectCompute('kernel_main');
+    t.deepEqual(reflected.workgroup, [8, 2, 1]);
+    t.equal(reflected.pushConstantBytes, 4);
+    t.throws(() => new SpirvBinary(Uint32Array.of(1, 2, 3, 4)), /header/);
+    t.throws(() => new SpirvBinary(Uint32Array.of(1, 2, 3, 4, 5)), /magic/);
   });
 });

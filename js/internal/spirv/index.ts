@@ -64,6 +64,7 @@ export {
 export { WordWriter, literalString, decodeLiteralString, f32Bits, f64Bits } from './writer.ts';
 export { SpirvModule, FnBuilder } from './module.ts';
 export type { Id, SpirvModuleOptions } from './module.ts';
+export { SpirvBinary } from './binary.ts';
 export { disassemble, formatDisassembly, countOp } from './disasm.ts';
 export type { DisasmInstruction } from './disasm.ts';
 export { reflectCompute } from './reflect.ts';
