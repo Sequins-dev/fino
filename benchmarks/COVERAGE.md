@@ -143,6 +143,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:format/flatbuffers` | `benchmarks/format/flatbuffers.bench.ts` |
 | `fino:format/protobuf` | `benchmarks/format/protobuf.bench.ts` |
 | `fino:format/gguf` | `benchmarks/format/gguf.bench.ts` |
+| `fino:format/jinja` | `benchmarks/format/jinja.bench.ts` |
 | `fino:format/typescript` | `benchmarks/format/typescript.bench.ts` |
 | `fino:format/toml` | `benchmarks/format/toml.bench.ts` |
 | `fino:format/xml` | `benchmarks/format/xml.bench.ts` |
