@@ -835,14 +835,29 @@
       "internal:diagnostics": [
         "./js/internal/diagnostics.ts"
       ],
+      "internal:docs": [
+        "./js/internal/docs/index.ts"
+      ],
       "internal:docs/builtin": [
         "./js/internal/docs/builtin.ts"
       ],
       "internal:docs/cache": [
         "./js/internal/docs/cache.ts"
       ],
+      "internal:docs/doctest": [
+        "./js/internal/docs/doctest.ts"
+      ],
+      "internal:docs/extract": [
+        "./js/internal/docs/extract.ts"
+      ],
+      "internal:docs/highlight": [
+        "./js/internal/docs/highlight.ts"
+      ],
       "internal:docs/packages": [
         "./js/internal/docs/packages.ts"
+      ],
+      "internal:docs/render": [
+        "./js/internal/docs/render.ts"
       ],
       "internal:duration": [
         "./js/internal/duration.ts"
@@ -1360,6 +1375,9 @@
       "internal:net/http/stream": [
         "./js/internal/net/http/stream.ts"
       ],
+      "internal:net/http/transpile-files": [
+        "./js/internal/net/http/transpile-files.ts"
+      ],
       "internal:net/http/transport": [
         "./js/internal/net/http/transport.ts"
       ],
@@ -1836,6 +1854,18 @@
       ],
       "internal:test-worker": [
         "./js/internal/test-worker.ts"
+      ],
+      "internal:test/bench-registry": [
+        "./js/internal/test/bench-registry.ts"
+      ],
+      "internal:test/core": [
+        "./js/internal/test/core.ts"
+      ],
+      "internal:test/reporter": [
+        "./js/internal/test/reporter.ts"
+      ],
+      "internal:test/runner": [
+        "./js/internal/test/runner.ts"
       ],
       "internal:text/stop": [
         "./js/internal/text/stop.ts"

@@ -272,45 +272,8 @@ async function _withScopedFetch<T>(scope: MockFetchScope, fn: () => T | Promise<
  * ```
  */
 export class MockFetchExpectation {
-  /**
-   * Private property `#expectation` used by `MockFetchExpectation`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #expectation = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#expectation;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #expectation: FetchExpectation;
-  /**
-   * Generated-doc-visible constructor `constructor`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * // Construct MockFetchExpectation through the documented constructor path.
-   * const ctorName = 'MockFetchExpectation';
-   * console.log(ctorName);
-   * ```
-   *
-   * @internal
-   */
+  /** @internal */
   constructor(expectation: FetchExpectation) {
     this.#expectation = expectation;
   }
@@ -486,71 +449,8 @@ export class MockFetchExpectation {
  * ```
  */
 export class MockFetchScope {
-  /**
-   * Private property `#baseUrl` used by `MockFetchScope`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #baseUrl = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#baseUrl;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #baseUrl: string | null;
-  /**
-   * Private property `#expectations` used by `MockFetchScope`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #expectations = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#expectations;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #expectations: FetchExpectation[] = [];
-  /**
-   * Private property `#calls` used by `MockFetchScope`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #calls = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#calls;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #calls: MockFetchCall[] = [];
   /**
    * Create a mock scope with an optional base URL for relative expectations.
@@ -585,29 +485,6 @@ export class MockFetchScope {
   get calls(): readonly MockFetchCall[] {
     return this.#calls;
   }
-  /**
-   * Private method `#expect` used by `MockFetchScope`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #expect() {
-   *     return 'expect';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#expect();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #expect(method: string, input: string | URL): MockFetchExpectation {
     const expectation: FetchExpectation = {
       headers: [],
@@ -691,24 +568,6 @@ export class MockFetchScope {
   }
   /**
    * Internal dispatch hook used by the shared context-routed fetch wrapper.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   _dispatch() {
-   *     return 'dispatch';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this._dispatch();
-   *   }
-   * }
-   * ```
    *
    * @internal
    */

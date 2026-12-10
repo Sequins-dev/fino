@@ -58,9 +58,8 @@ import {
 } from 'internal:format/typescript';
 // internal:loader imports this module during bootstrap to register the
 // TypeScript transpile hook, before globals and the fs/http stacks exist.
-// Keep module scope free of runtime imports; transpileFiles() loads its
-// dependencies lazily and imports only types eagerly.
-import type { LayerMiddleware } from 'fino:net/http/app';
+// Keep module scope free of runtime imports; transpileFiles() lives in
+// internal:net/http/transpile-files and loads its fs/path dependencies lazily.
 /**
  * Options controlling source grammar detection and parser output.
  *
@@ -1028,121 +1027,7 @@ export function lint(source: string, options: LintOptions = {}): LintResult {
   return lintNative(String(source), options) as LintResult;
 }
 
-interface ServeCacheEntry {
-  mtimeMs: number;
-  size: number;
-  code: string;
-}
-/**
- * Options for `transpileFiles()`.
- *
- * ```ts no_run
- * import { transpileFiles, type TranspileFilesOptions } from 'fino:format/typescript';
- *
- * const options: TranspileFilesOptions = { prefix: '/client/' };
- * ```
- */
-export interface TranspileFilesOptions {
-  /** URL path prefix to serve from. Defaults to `/`. */
-  prefix?: string;
-}
-function requestPath(req: Request): string {
-  const trusted = (
-    req as Request & {
-      _trustedPath?: () => string | null;
-    }
-  )._trustedPath?.();
-  const path = trusted ?? new URL(req.url).pathname;
-  const query = path.indexOf('?');
-  return query < 0 ? path : path.slice(0, query);
-}
-function isTypeScriptPath(path: string): boolean {
-  return path.endsWith('.ts') || path.endsWith('.tsx');
-}
-/**
- * Serve TypeScript files under `root` as browser-loadable JavaScript modules.
- *
- * This middleware serves `.ts` and `.tsx` files as JavaScript ES modules using
- * the same OXC-backed `transpile()` as the rest of this module. It is intended
- * for small browser-side modules in Fino apps that do not need a bundler: it
- * only strips TypeScript syntax, and does not bundle imports, rewrite package
- * specifiers, minify, or hide source code.
- *
- * Requests outside `prefix`, non-TypeScript paths, and files missing from
- * `root` fall through to the next middleware. Path traversal attempts return
- * `403`, and source that fails to transpile returns `500` with the diagnostic
- * messages as the body. Transpiled output is cached per file and invalidated
- * when the file's mtime or size changes, so edits are picked up on the next
- * request without restarting the server.
- *
- * ```ts no_run
- * import { App } from 'fino:net/http/app';
- * import { transpileFiles } from 'fino:format/typescript';
- *
- * const app = new App();
- * app.layer(transpileFiles('./client', { prefix: '/client/' }));
- * ```
- */
-export function transpileFiles(root: string, opts: TranspileFilesOptions = {}): LayerMiddleware {
-  const prefix = opts.prefix ?? '/';
-  const cache = new Map<string, ServeCacheEntry>();
-  const deps = async () => {
-    const [{ DiskFileSystem }, { join, normalize }] = await Promise.all([
-      import('fino:file'),
-      import('fino:file/path'),
-    ]);
-    return {
-      fs: new DiskFileSystem(),
-      join,
-      normalize,
-    };
-  };
-  let loaded: ReturnType<typeof deps> | undefined;
-  return async (ctx, next) => {
-    const pathname = requestPath(ctx.request);
-    if (!pathname.startsWith(prefix)) return next();
-    const rawRelative = pathname.slice(prefix.length).replace(/^\/+/, '');
-    if (!isTypeScriptPath(rawRelative)) return next();
-    const { fs, join, normalize } = await (loaded ??= deps());
-    const decoded = decodeURIComponent(rawRelative);
-    const normalized = normalize(decoded).toString();
-    if (normalized.startsWith('..') || normalized.includes('/../'))
-      return new Response('Forbidden', { status: 403 });
-    const file = join(root, normalized).toString();
-    let stat;
-    try {
-      stat = await fs.stat(file);
-      if (!stat.isFile()) return next();
-    } catch {
-      return next();
-    }
-    const cached = cache.get(file);
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      return new Response(cached.code, {
-        headers: { 'content-type': 'text/javascript; charset=utf-8' },
-      });
-    }
-    const handle = await fs.open(file);
-    try {
-      const source = await handle.text();
-      const result = transpile(source, {
-        filename: file,
-        sourceType: file.endsWith('.tsx') ? 'tsx' : 'ts',
-      });
-      if (!result.ok)
-        return new Response(result.errors.map((error) => error.message).join('\n'), {
-          status: 500,
-        });
-      cache.set(file, {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        code: result.code,
-      });
-      return new Response(result.code, {
-        headers: { 'content-type': 'text/javascript; charset=utf-8' },
-      });
-    } finally {
-      handle.close();
-    }
-  };
-}
+export {
+  transpileFiles,
+  type TranspileFilesOptions,
+} from '../internal/net/http/transpile-files.ts';
