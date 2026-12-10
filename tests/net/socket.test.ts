@@ -5,6 +5,7 @@ import { describe, it } from 'fino:test/test';
 import { dlopen } from 'fino:ffi';
 import { DiskFileSystem } from 'fino:file';
 import * as sock from 'fino:net/socket';
+import { simulate } from 'fino:sim';
 import { os } from 'internal:process';
 import * as loop from 'internal:runtime/loop';
 const F_GETFD = 1;
@@ -48,9 +49,10 @@ describe('Constants', () => {
       'networkInterfaceIndices helper is exported',
     );
   });
-  it('enumerates network interface indexes', (t) => {
+  it('enumerates network interface indexes, flags, addresses, and netmasks', (t) => {
     const interfaces = sock.networkInterfaces();
     t.equal(Array.isArray(interfaces), true, 'networkInterfaces returns an array');
+    t.ok(interfaces.length > 0, 'at least one network interface is returned');
     t.equal(
       interfaces.every(
         (iface) =>
@@ -60,22 +62,44 @@ describe('Constants', () => {
       'interfaces include positive indexes and names',
     );
     t.equal(
-      interfaces.every((iface) => iface.addresses === undefined || Array.isArray(iface.addresses)),
-      true,
-      'interfaces allow optional address arrays',
-    );
-    t.equal(
-      interfaces.every((iface) => iface.up === undefined || typeof iface.up === 'boolean'),
-      true,
-      'interfaces allow optional boolean up flags',
-    );
-    t.equal(
       interfaces.every(
-        (iface) => iface.multicast === undefined || typeof iface.multicast === 'boolean',
+        (iface) =>
+          typeof iface.flags === 'number' &&
+          typeof iface.up === 'boolean' &&
+          typeof iface.loopback === 'boolean' &&
+          typeof iface.multicast === 'boolean' &&
+          Array.isArray(iface.addresses) &&
+          Array.isArray(iface.netmasks),
       ),
       true,
-      'interfaces allow optional boolean multicast flags',
+      'interfaces include flags, boolean state properties, addresses, and netmasks',
     );
+    const loopback = interfaces.find((iface) => iface.loopback === true);
+    t.ok(loopback !== undefined, 'loopback interface is detected');
+    if (loopback !== undefined) {
+      t.equal(loopback.up, true, 'loopback interface is up');
+      t.ok(
+        loopback.addresses!.some(
+          (addr) =>
+            (addr.family === 'ipv4' && addr.ip === '127.0.0.1') ||
+            (addr.family === 'ipv6' && addr.ip === '::1'),
+        ),
+        'loopback interface exposes 127.0.0.1 or ::1',
+      );
+      t.equal(
+        loopback.netmasks!.length,
+        loopback.addresses!.length,
+        'loopback netmasks align with addresses',
+      );
+      t.ok(
+        loopback.netmasks!.some(
+          (mask) =>
+            (mask.family === 'ipv4' && mask.ip === '255.0.0.0') ||
+            (mask.family === 'ipv6' && mask.ip.startsWith('ffff:')),
+        ),
+        'loopback netmask decodes cleanly',
+      );
+    }
     const indices = sock.networkInterfaceIndices();
     t.deepEqual(
       indices,
@@ -89,6 +113,17 @@ describe('Constants', () => {
         'interfaceIndex resolves an enumerated name',
       );
     }
+  });
+  it('propagates denied-Realm socket errors instead of swallowing them', async (t) => {
+    const report = await simulate<string>({
+      entry: new URL('./fixtures/denied-interfaces-probe.ts', import.meta.url).pathname,
+      overrides: [{ pattern: 'fino:net/socket', directive: 'inherit' }],
+    });
+    t.match(
+      report.result,
+      /socket\.getifaddrs is unavailable/,
+      `denied-Realm error propagated directly from getifaddrs: ${report.result}`,
+    );
   });
 });
 describe('Address encoding / decoding', () => {

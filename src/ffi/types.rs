@@ -84,41 +84,6 @@ impl NativeType {
         }
     }
 
-    pub fn size(&self) -> usize {
-        match self {
-            Self::Void => 0,
-            Self::Bool | Self::U8 | Self::I8 => 1,
-            Self::U16 | Self::I16 => 2,
-            Self::U32 | Self::I32 | Self::F32 => 4,
-            Self::U64 | Self::I64 | Self::F64 => 8,
-            Self::USize
-            | Self::ISize
-            | Self::USizeBig
-            | Self::ISizeBig
-            | Self::Pointer
-            | Self::IgnoredPointer
-            | Self::Buffer => std::mem::size_of::<usize>(),
-            Self::Struct(layout) => layout.size,
-        }
-    }
-
-    pub fn align(&self) -> usize {
-        match self {
-            Self::Void | Self::Bool | Self::U8 | Self::I8 => 1,
-            Self::U16 | Self::I16 => 2,
-            Self::U32 | Self::I32 | Self::F32 => 4,
-            Self::U64 | Self::I64 | Self::F64 => 8,
-            Self::USize
-            | Self::ISize
-            | Self::USizeBig
-            | Self::ISizeBig
-            | Self::Pointer
-            | Self::IgnoredPointer
-            | Self::Buffer => std::mem::align_of::<usize>(),
-            Self::Struct(layout) => layout.align,
-        }
-    }
-
     /// Whether this type is valid as a function parameter (not void).
     pub fn is_param_type(&self) -> bool {
         !matches!(self, Self::Void)
@@ -153,14 +118,9 @@ impl NativeType {
 pub struct StructLayout {
     pub fields: Vec<StructField>,
     pub size: usize,
-    pub align: usize,
 }
 
 impl StructLayout {
-    pub fn field(&self, name: &str) -> Option<&StructField> {
-        self.fields.iter().find(|field| field.name == name)
-    }
-
     pub fn to_ffi_type(&self) -> FfiType {
         let mut cursor = 0usize;
         let mut ffi_fields = Vec::new();
@@ -190,11 +150,9 @@ impl StructLayout {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructField {
-    pub name: String,
     pub ty: NativeType,
     pub offset: usize,
     pub size: usize,
-    pub align: usize,
     pub kind: StructFieldKind,
 }
 
@@ -202,14 +160,6 @@ pub struct StructField {
 pub enum StructFieldKind {
     Value,
     Padding,
-}
-
-pub fn align_to(offset: usize, align: usize) -> usize {
-    if align <= 1 {
-        offset
-    } else {
-        (offset + align - 1) & !(align - 1)
-    }
 }
 
 /// Stack-allocated union that can hold any native FFI value.

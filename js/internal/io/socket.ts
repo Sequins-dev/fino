@@ -10,8 +10,6 @@ import { dlopen, type NativeSymbolMap } from 'fino:ffi';
 import { os } from 'internal:process';
 import { LIBC, errnoFn } from 'internal:io/platform';
 
-export { networkInterfaces } from 'internal:net-native';
-
 const isDarwin = os === 'darwin';
 const isLinux = os === 'linux';
 const _defs: NativeSymbolMap = {
@@ -107,6 +105,14 @@ const _defs: NativeSymbolMap = {
   if_nametoindex: {
     parameters: ['buffer'],
     result: 'u32',
+  },
+  getifaddrs: {
+    parameters: ['buffer'],
+    result: 'i32',
+  },
+  freeifaddrs: {
+    parameters: ['pointer'],
+    result: 'void',
   },
   [errnoFn]: {
     parameters: [],

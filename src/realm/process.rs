@@ -44,6 +44,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::thread::ThreadMessage;
+#[cfg(not(target_os = "macos"))]
+use crate::fdutil::set_cloexec;
+use crate::fdutil::{close_fds, create_cloexec_pipe, create_cloexec_socketpair, set_nonblocking};
 use crate::state::ImportRule;
 
 /// Magic prefix that marks an entry-error sentinel IPC message sent by the
@@ -57,79 +60,6 @@ const ENTRY_ERROR_PREFIX: &[u8] = b"\x00FINO_ENTRY_ERROR\x00";
 /// Safe as a static because each child process runs exactly one realm.
 pub static CHILD_RELOAD_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn set_cloexec(fd: RawFd, enabled: bool) -> std::io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let next = if enabled {
-        flags | libc::FD_CLOEXEC
-    } else {
-        flags & !libc::FD_CLOEXEC
-    };
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, next) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn close_fds(fds: &[RawFd]) {
-    for &fd in fds {
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
-    }
-}
-
-fn create_cloexec_socketpair() -> std::io::Result<[RawFd; 2]> {
-    let mut fds = [-1; 2];
-    #[cfg(target_os = "linux")]
-    let socket_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let socket_type = libc::SOCK_STREAM;
-    if unsafe { libc::socketpair(libc::AF_UNIX, socket_type, 0, fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    #[cfg(not(target_os = "linux"))]
-    for &fd in &fds {
-        if let Err(error) = set_cloexec(fd, true) {
-            close_fds(&fds);
-            return Err(error);
-        }
-    }
-    Ok(fds)
-}
-
-fn create_cloexec_pipe() -> std::io::Result<[RawFd; 2]> {
-    let mut fds = [-1; 2];
-    #[cfg(target_os = "linux")]
-    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    #[cfg(not(target_os = "linux"))]
-    let result = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    #[cfg(not(target_os = "linux"))]
-    for &fd in &fds {
-        if let Err(error) = set_cloexec(fd, true) {
-            close_fds(&fds);
-            return Err(error);
-        }
-    }
-    Ok(fds)
-}
 
 #[cfg(not(target_os = "macos"))]
 fn mark_open_fds_cloexec(max_fd: RawFd) -> std::io::Result<()> {

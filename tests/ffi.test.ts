@@ -301,6 +301,10 @@ describe('StructType', () => {
       ['y', 'i32'],
     ]);
     t.throws(() => Point.set(new ArrayBuffer(4), 'y', 1), /too small/i);
+    t.throws(() => Point.get(new ArrayBuffer(4), 'y'), /too small/i);
+    t.throws(() => Point.offsetOf('missing'), /unknown field/i);
+    t.throws(() => Point.get(Point.alloc(), 'missing'), /unknown field/i);
+    t.throws(() => Point.set(Point.alloc(), 'missing', 1), /unknown field/i);
     t.throws(
       () =>
         structType([
@@ -311,6 +315,105 @@ describe('StructType', () => {
         ]),
       /requires size/i,
     );
+    t.throws(() => structType([['bad', 'void']]), /void/i);
+    t.throws(() => structType([['a', 'i32'], { name: 'b', type: 'i32', offset: 2 }]), /overlaps/i);
+    t.throws(() => structType([['a', 'i64']], { size: 4 }), /smaller/i);
+    t.throws(() => Point.get({} as never, 'x'), /ArrayBuffer/i);
+    t.throws(() => Point.set({} as never, 'x', 1), /ArrayBuffer/i);
+  });
+  it('supports all scalar types, pointers, BigInt 64-bit fields, views, and explicit layout options', (t) => {
+    const Mixed = structType(
+      [
+        ['b', 'bool'],
+        ['u8', 'u8'],
+        ['i8', 'i8'],
+        ['u16', 'u16'],
+        ['i16', 'i16'],
+        ['u32', 'u32'],
+        ['i32', 'i32'],
+        ['u64', 'u64'],
+        ['i64', 'i64'],
+        ['usize', 'usize'],
+        ['isize', 'isize'],
+        ['f32', 'f32'],
+        ['f64', 'f64'],
+        ['ptr', 'pointer'],
+        { name: 'explicit', type: 'u32', offset: 88 },
+      ],
+      { size: 96, align: 16 },
+    );
+    t.equal(Mixed.size, 96, 'respects explicit size override');
+    t.equal(Mixed.align, 16, 'respects explicit align override');
+    t.equal(Mixed.offsetOf('u16'), 4, 'u16 aligned to 2');
+    t.equal(Mixed.offsetOf('u32'), 8, 'u32 aligned to 4');
+    t.equal(Mixed.offsetOf('u64'), 16, 'u64 aligned to 8');
+    t.equal(Mixed.offsetOf('explicit'), 88, 'respects explicit field offset');
+    t.equal(
+      Object.keys(Mixed).includes('__finoFfiStructLayout'),
+      false,
+      'internal descriptor is non-enumerable',
+    );
+
+    const backing = new ArrayBuffer(128);
+    const slice = new Uint8Array(backing, 16, Mixed.size);
+    const target = new ArrayBuffer(16);
+    const targetPtr = Pointer.of(target) as ArrayBuffer;
+
+    Mixed.set(slice, 'b', true);
+    Mixed.set(slice, 'u8', 250);
+    Mixed.set(slice, 'i8', -12);
+    Mixed.set(slice, 'u16', 60000);
+    Mixed.set(slice, 'i16', -1234);
+    Mixed.set(slice, 'u32', 0xdeadbeef);
+    Mixed.set(slice, 'i32', -987654);
+    Mixed.set(slice, 'u64', 0xfedcba9876543210n);
+    Mixed.set(slice, 'i64', -0x123456789abcdef0n);
+    Mixed.set(slice, 'usize', 42n);
+    Mixed.set(slice, 'isize', -99n);
+    Mixed.set(slice, 'f32', 1.25);
+    Mixed.set(slice, 'f64', -3.5);
+    Mixed.set(slice, 'ptr', targetPtr);
+    Mixed.set(slice, 'explicit', 0x12345678);
+
+    t.equal(Mixed.get(slice, 'b'), true);
+    t.equal(Mixed.get(slice, 'u8'), 250);
+    t.equal(Mixed.get(slice, 'i8'), -12);
+    t.equal(Mixed.get(slice, 'u16'), 60000);
+    t.equal(Mixed.get(slice, 'i16'), -1234);
+    t.equal(Mixed.get(slice, 'u32'), 0xdeadbeef);
+    t.equal(Mixed.get(slice, 'i32'), -987654);
+    t.equal(Mixed.get(slice, 'u64'), 0xfedcba9876543210n);
+    t.equal(Mixed.get(slice, 'i64'), -0x123456789abcdef0n);
+    t.equal(Mixed.get(slice, 'usize'), 42n);
+    t.equal(Mixed.get(slice, 'isize'), -99n);
+    t.equal(Mixed.get(slice, 'f32'), 1.25);
+    t.equal(Mixed.get(slice, 'f64'), -3.5);
+    const readPtr = Mixed.get(slice, 'ptr') as ArrayBuffer;
+    t.ok(readPtr instanceof ArrayBuffer, 'non-null pointer read back as ArrayBuffer');
+    t.equal(
+      new DataView(readPtr).getBigUint64(0, true),
+      Pointer.addr(target),
+      'pointer address round-trips through struct field',
+    );
+    Mixed.set(slice, 'ptr', null);
+    t.equal(Mixed.get(slice, 'ptr'), null, 'null pointer round-trips as null');
+    t.equal(Mixed.get(slice, 'explicit'), 0x12345678);
+  });
+  it('passes 16-byte ldiv_t struct returns by value', (t) => {
+    const LDiv = structType([
+      ['quot', 'i64'],
+      ['rem', 'i64'],
+    ]);
+    const lib = dlopen(os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
+      ldiv: {
+        parameters: ['i64', 'i64'],
+        result: LDiv,
+      },
+    });
+    const result = lib.symbols.ldiv(1_000_000_000_007n, 1000n) as ArrayBuffer;
+    t.equal(result.byteLength, LDiv.size);
+    t.equal(LDiv.get(result, 'quot'), 1_000_000_000n);
+    t.equal(LDiv.get(result, 'rem'), 7n);
   });
   it('keeps buffer parameters as pointers, not by-value structs', (t) => {
     const lib = dlopen(os === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {

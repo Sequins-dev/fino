@@ -205,6 +205,9 @@
       "fino:email": [
         "./js/email.ts"
       ],
+      "fino:ffi": [
+        "./js/ffi.ts"
+      ],
       "fino:file": [
         "./js/file/fs.ts"
       ],

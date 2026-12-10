@@ -42,7 +42,6 @@ export const {
   watchLib,
   streamLib,
   socketLib,
-  networkInterfaces,
   terminalLib,
   terminalModeLib,
   ptyLib,

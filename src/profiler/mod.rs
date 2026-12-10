@@ -5,6 +5,7 @@
 //!   - `stopProfiling(title?)` — stop sampling, return pprof bytes as Uint8Array
 
 mod pprof;
+mod protobuf;
 
 use std::{
     collections::HashMap,
