@@ -32,48 +32,52 @@ describe('internal:runtime/poll', () => {
     const readToken = 4_294_967_296 + readFd;
     const writeToken = 8_589_934_592 + writeFd;
     try {
+      t.equal(loop.kind, 'poll');
+      t.equal(loop.pollFd(), -1);
+      t.equal(loop.flush(), 0);
+
       // Write one byte so readFd is immediately readable.
       const payload = new Uint8Array([42]);
       t.equal(Number(libc.symbols.write(writeFd, payload.buffer, 1)), 1);
 
       // One-shot read with userData !== fd.
-      poll.addRead(loop, readFd, readToken);
-      const readEvents = poll.wait(loop, 100);
+      loop.addRead(readFd, readToken);
+      const readEvents = loop.wait(100);
       t.equal(readEvents.length, 1, 'one-shot read fires once');
       t.equal(readEvents[0]?.filter, poll.EVFILT_READ);
       t.equal(readEvents[0]?.ident, readFd, 'ident is the kernel fd');
       t.equal(readEvents[0]?.udata, readToken, 'udata preserves owner-encoded userData');
 
       // One-shot watch was consumed; another wait sees nothing.
-      t.deepEqual(poll.wait(loop, 5), [], 'one-shot read does not re-fire');
+      t.deepEqual(loop.wait(5), [], 'one-shot read does not re-fire');
 
       // Persistent read survives firing and is cancelled by fd via removeRead().
-      poll.addPersistentRead(loop, readFd, readToken);
-      const firstPersistent = poll.wait(loop, 100);
+      loop.addPersistentRead(readFd, readToken);
+      const firstPersistent = loop.wait(100);
       t.equal(firstPersistent.length, 1);
       t.equal(firstPersistent[0]?.ident, readFd);
       t.equal(firstPersistent[0]?.udata, readToken);
-      const secondPersistent = poll.wait(loop, 100);
+      const secondPersistent = loop.wait(100);
       t.equal(secondPersistent.length, 1, 'persistent read survives firing');
       t.equal(secondPersistent[0]?.udata, readToken);
-      poll.removeRead(loop, readFd);
-      t.deepEqual(poll.wait(loop, 5), [], 'removeRead cancels persistent watch by fd');
+      loop.removeRead(readFd);
+      t.deepEqual(loop.wait(5), [], 'removeRead cancels persistent watch by fd');
 
       // One-shot write with userData !== fd, plus removeWrite cancellation.
-      poll.addWrite(loop, writeFd, writeToken);
-      const writeEvents = poll.wait(loop, 100);
+      loop.addWrite(writeFd, writeToken);
+      const writeEvents = loop.wait(100);
       t.equal(writeEvents.length, 1, 'write watch fires on writable pipe');
       t.equal(writeEvents[0]?.filter, poll.EVFILT_WRITE);
       t.equal(writeEvents[0]?.ident, writeFd, 'write ident is the kernel fd');
       t.equal(writeEvents[0]?.udata, writeToken, 'write udata preserves userData');
 
-      poll.addWrite(loop, writeFd, writeToken);
-      poll.removeWrite(loop, writeFd);
-      t.deepEqual(poll.wait(loop, 5), [], 'removeWrite cancels write watch by fd');
+      loop.addWrite(writeFd, writeToken);
+      loop.removeWrite(writeFd);
+      t.deepEqual(loop.wait(5), [], 'removeWrite cancels write watch by fd');
     } finally {
       libc.symbols.close(readFd);
       libc.symbols.close(writeFd);
-      poll.destroy(loop);
+      loop.destroy();
     }
   });
 
@@ -86,27 +90,27 @@ describe('internal:runtime/poll', () => {
       wallMillis: () => wallMs,
     });
     try {
-      poll.addTimer(loop, 77, 50);
+      loop.addTimer(77, 50);
 
       // Wall clock jumps backwards by one hour, monotonic advances 49ms -> not due yet.
       wallMs -= 3_600_000;
       monoNanos += 49_000_000;
-      t.deepEqual(poll.poll(loop), [], 'timer does not fire before monotonic deadline');
+      t.deepEqual(loop.poll(), [], 'timer does not fire before monotonic deadline');
 
       // Wall clock jumps backwards again, monotonic crosses 50ms -> fires immediately.
       wallMs -= 3_600_000;
       monoNanos += 1_000_000;
-      const fired = poll.poll(loop);
+      const fired = loop.poll();
       t.equal(fired.length, 1, 'timer fires on monotonic expiry regardless of wall clock');
       t.equal(fired[0]?.filter, poll.EVFILT_TIMER);
       t.equal(fired[0]?.ident, 77);
 
       // One-shot timer does not fire again.
       monoNanos += 100_000_000;
-      t.deepEqual(poll.poll(loop), [], 'expired timer is removed after firing');
+      t.deepEqual(loop.poll(), [], 'expired timer is removed after firing');
     } finally {
       setClockOverride(null);
-      poll.destroy(loop);
+      loop.destroy();
     }
   });
 });

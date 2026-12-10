@@ -276,102 +276,30 @@ declare module 'internal:docgen' {
 }
 
 /**
- * internal:runtime/loop-backend — platform event-loop backend.
+ * internal:runtime/loop-backend — platform event-loop backend factory.
  *
  * @internal
  */
 declare module 'internal:runtime/loop-backend' {
-  /**
-   * Read readiness filter constant.
-   */
+  import type { LoopBackend } from 'internal:runtime/loop-contract';
+  /** Read readiness filter constant. */
   export const EVFILT_READ: number;
-  /**
-   * Write readiness filter constant.
-   */
+  /** Write readiness filter constant. */
   export const EVFILT_WRITE: number;
-  /**
-   * Timer readiness filter constant.
-   */
+  /** Timer readiness filter constant. */
   export const EVFILT_TIMER: number;
-  /**
-   * Process readiness filter constant, or `null` when unsupported.
-   */
-  export const EVFILT_PROC: number | null;
-  /**
-   * Completion readiness filter constant, or `null` when unsupported.
-   */
-  export const EVFILT_COMPLETION: number | null;
-  /**
-   * Vnode readiness filter constant, or `null` when unsupported.
-   */
-  export const EVFILT_VNODE: number | null;
-  /**
-   * Signal readiness filter constant, or `null` when unsupported.
-   */
-  export const EVFILT_SIGNAL: number | null;
-  /**
-   * Create a native loop backend handle.
-   */
-  export function create(): object;
-  /**
-   * Destroy a native loop backend handle.
-   */
-  export function destroy(raw: object): void;
-  /**
-   * Watch an fd for read readiness.
-   */
-  export function addRead(raw: object, fd: number): void;
-  /**
-   * Watch an fd for write readiness.
-   */
-  export function addWrite(raw: object, fd: number): void;
-  /**
-   * Stop watching an fd for read readiness.
-   */
-  export function removeRead(raw: object, fd: number): void;
-  /**
-   * Stop watching an fd for write readiness.
-   */
-  export function removeWrite(raw: object, fd: number): void;
-  /**
-   * Add a one-shot timer.
-   */
-  export function addTimer(raw: object, id: number, ms: number): void;
-  /**
-   * Remove a pending timer.
-   */
-  export function removeTimer(raw: object, id: number): void;
-  /**
-   * Watch a child process when supported by the backend.
-   */
-  export const addProc: ((raw: object, pid: number) => void) | undefined;
-  /**
-   * Stop watching a child process when supported by the backend.
-   */
-  export const removeProc: ((raw: object, pid: number) => void) | undefined;
-  /**
-   * Watch a signal when supported by the backend.
-   */
-  export const addSignal: ((raw: object, signal: number) => void) | undefined;
-  /**
-   * Stop watching a signal when supported by the backend.
-   */
-  export const removeSignal: ((raw: object, signal: number) => void) | undefined;
-  /**
-   * Watch vnode changes when supported by the backend.
-   */
-  export const addVnode: ((raw: object, fd: number, flags: number) => void) | undefined;
-  /**
-   * Stop watching vnode changes when supported by the backend.
-   */
-  export const removeVnode: ((raw: object, fd: number) => void) | undefined;
-  /**
-   * Wait for native loop events.
-   */
-  export function wait(
-    raw: object,
-    timeout: number,
-  ): Array<{ ident: number; filter: number; flags: number; fflags?: number; res?: number }>;
+  /** Process readiness filter constant, or `undefined` when unsupported. */
+  export const EVFILT_PROC: number | undefined;
+  /** Completion readiness filter constant, or `undefined` when unsupported. */
+  export const EVFILT_COMPLETION: number | undefined;
+  /** Vnode readiness filter constant, or `undefined` when unsupported. */
+  export const EVFILT_VNODE: number | undefined;
+  /** Signal readiness filter constant, or `undefined` when unsupported. */
+  export const EVFILT_SIGNAL: number | undefined;
+  /** Create a platform `LoopBackend` instance. */
+  export function create(): LoopBackend;
+  /** Suppress a signal's default disposition process-wide before arming a watch. */
+  export const suppressSignalDefault: ((signo: number) => void) | undefined;
 }
 
 /**
@@ -607,11 +535,39 @@ declare module 'internal:realm-native' {
   /**
    * Create a process child realm context.
    */
-  export function createProcessContext(config: unknown): unknown;
+  export function createProcessContext(...args: unknown[]): unknown;
   /**
    * Step a process child realm context.
    */
   export function stepProcessContext(context: unknown): unknown;
+  /**
+   * Return the completion pipe fd for a process child realm.
+   */
+  export function getProcessCompletionFd(context: unknown): number;
+  /**
+   * Force-kill a process child realm with `SIGKILL`.
+   */
+  export function killProcessContext(context: unknown): void;
+  /**
+   * Create a dedicated-thread Linux sandbox child realm context.
+   */
+  export function createSandboxContext(...args: unknown[]): unknown;
+  /**
+   * Step a sandbox child realm context.
+   */
+  export function stepSandboxContext(context: unknown): unknown;
+  /**
+   * Force-terminate V8 execution on a sandbox child realm.
+   */
+  export function forceSandboxContext(context: unknown): void;
+  /**
+   * Return the port wake fd for a sandbox child realm.
+   */
+  export function getSandboxPortWakeReadFd(context: unknown): number;
+  /**
+   * Return the completion pipe fd for a sandbox child realm.
+   */
+  export function getSandboxCompletionFd(context: unknown): number;
   /**
    * Send bytes to a process child port.
    */

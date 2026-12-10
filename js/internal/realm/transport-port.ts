@@ -30,7 +30,6 @@ import {
 import { env } from 'internal:process';
 import { createTransitChannel } from 'internal:transit-port';
 import { ignoreWithdrawn, readable, refReads, removeRead, unrefReads } from 'internal:runtime/loop';
-import { resolveRpc, rejectRpc, pushChunk, endStream, errStream } from 'internal:parent-rpc';
 import {
   WeakMapCtor,
   WeakMapPrototypeGet,
@@ -584,33 +583,6 @@ export abstract class BaseTransportPort extends EventTarget {
       _markEventTrusted(event);
       this.dispatchEvent(event);
       return;
-    }
-    switch (envelope.kind) {
-      case EnvelopeKind.RpcResponse: {
-        const response = value as { result?: unknown; error?: string };
-        if (response?.error !== undefined) {
-          const matched = rejectRpc(envelope.correlation, response.error);
-          this.#trace(matched ? 'rpc-rejected' : 'rpc-stream-error', envelope);
-          if (!matched) {
-            errStream(envelope.correlation, response.error);
-          }
-        } else {
-          const matched = resolveRpc(envelope.correlation, response?.result);
-          this.#trace(matched ? 'rpc-resolved' : 'rpc-unmatched', envelope);
-        }
-        return;
-      }
-      case EnvelopeKind.RpcChunk:
-        pushChunk(envelope.correlation, value);
-        return;
-      case EnvelopeKind.RpcEnd:
-        endStream(envelope.correlation);
-        return;
-      case EnvelopeKind.RpcError:
-        errStream(envelope.correlation, String((value as { error?: unknown })?.error ?? value));
-        return;
-      default:
-        break;
     }
     if (envelope.kind !== EnvelopeKind.Message) {
       for (const handler of this.#controlHandlers) {
