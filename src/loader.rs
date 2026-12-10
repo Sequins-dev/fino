@@ -411,6 +411,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:io/clock", "internal/io/clock"),
     source_builtin!("internal:io/pty", "internal/io/pty"),
     source_builtin!("internal:io/file", "internal/io/file"),
+    source_builtin!("internal:io/loader", "internal/io/loader"),
     source_builtin!("internal:io/watch", "internal/io/watch"),
     source_builtin!("internal:io/stream", "internal/io/stream"),
     source_builtin!("internal:io/stdio", "internal/io/stdio"),
@@ -1502,6 +1503,7 @@ pub fn loader_hooks_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s
         "registerInitMeta",
         "registerTranspile",
         "getPackageMap",
+        "importDirective",
         "getSourceMap",
         "lookupOriginalPosition",
         "allowInternalForTests",
@@ -1527,6 +1529,7 @@ fn loader_hooks_eval<'a>(
     crate::set_fn!(scope, module, "registerInitMeta", register_init_meta);
     crate::set_fn!(scope, module, "registerTranspile", register_transpile);
     crate::set_fn!(scope, module, "getPackageMap", get_package_map);
+    crate::set_fn!(scope, module, "importDirective", import_directive);
     crate::set_fn!(scope, module, "getSourceMap", get_source_map);
     crate::set_fn!(scope, module, "builtinSources", builtin_sources);
     crate::set_fn!(scope, module, "builtinSourceMap", builtin_source_map);
@@ -1582,6 +1585,346 @@ fn register_transpile(
         let global = v8::Global::new(scope, func);
         get_state(scope).borrow_mut().transpile_fn = Some(global);
     }
+}
+
+/// Report which import rule governs a module target, as a lowercase kind.
+///
+/// `importDirective(from, target, ignoreCase, subtree)` returns `"block"`,
+/// `"inherit"`, `"remap"`, `"source"`, `"facade"`, `"installed"`, or `null`
+/// when no rule matches (or `"block"`/`"open"` when `subtree` is true).
+/// `internal:loader` queries it before probing the filesystem so a target the
+/// Realm may not import is refused without touching the disk. `ignoreCase`
+/// matches names on a case-insensitive volume. Every ancestor Realm's rule
+/// prefix is evaluated as an outer conjunction (`parent allows AND child
+/// allows`), so a child's `Inherit` rule cannot shadow a parent `Block` under
+/// case-insensitive matching. It reports policy and grants nothing.
+fn import_directive(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let from_val = args.get(0);
+    let from = if from_val.is_null_or_undefined() {
+        None
+    } else {
+        let Some(s) = from_val.to_string(scope) else {
+            return;
+        };
+        Some(s.to_rust_string_lossy(scope))
+    };
+    let Some(target) = args
+        .get(1)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+    else {
+        return;
+    };
+    let ignore_case = args.get(2).boolean_value(scope);
+    let subtree = args.get(3).boolean_value(scope);
+    let (kind, is_block) = {
+        let state = get_state(scope);
+        let mut st = state.borrow_mut();
+        let (kind, is_block) = if let Some(ref mut active) = st.resolve_rules_override {
+            if subtree {
+                let blocked = subtree_blocked_with_layers(
+                    &active.rules,
+                    &active.layers,
+                    from.as_deref(),
+                    &target,
+                    ignore_case,
+                );
+                if blocked {
+                    active.hit_block = true;
+                }
+                (Some(if blocked { "block" } else { "open" }), blocked)
+            } else {
+                let kind = effective_directive(
+                    &active.rules,
+                    &active.layers,
+                    from.as_deref(),
+                    &[&target],
+                    ignore_case,
+                )
+                .map(|directive| match directive {
+                    ImportDirective::Block => "block",
+                    ImportDirective::Inherit => "inherit",
+                    ImportDirective::Remap { .. } => "remap",
+                    ImportDirective::Source { .. } => "source",
+                    ImportDirective::Facade(..) => "facade",
+                    ImportDirective::Installed { .. } => "installed",
+                });
+                let blocked = kind == Some("block");
+                if blocked {
+                    active.hit_block = true;
+                }
+                (kind, blocked)
+            }
+        } else {
+            let layers = st.entry_policy.effective_layers(st.import_rules.len());
+            if subtree {
+                let blocked = subtree_blocked_with_layers(
+                    &st.import_rules,
+                    &layers,
+                    from.as_deref(),
+                    &target,
+                    ignore_case,
+                );
+                (Some(if blocked { "block" } else { "open" }), blocked)
+            } else {
+                let kind = effective_directive(
+                    &st.import_rules,
+                    &layers,
+                    from.as_deref(),
+                    &[&target],
+                    ignore_case,
+                )
+                .map(|directive| match directive {
+                    ImportDirective::Block => "block",
+                    ImportDirective::Inherit => "inherit",
+                    ImportDirective::Remap { .. } => "remap",
+                    ImportDirective::Source { .. } => "source",
+                    ImportDirective::Facade(..) => "facade",
+                    ImportDirective::Installed { .. } => "installed",
+                });
+                (kind, kind == Some("block"))
+            }
+        };
+        (kind, is_block)
+    };
+    let _ = is_block;
+    match kind.and_then(|kind| v8::String::new(scope, kind)) {
+        Some(kind) => rv.set(kind.into()),
+        None => rv.set(v8::null(scope).into()),
+    }
+}
+
+/// The directive of the last rule matching any of `targets` for `from`.
+///
+/// The targets name one module (for example its path and file URL), so they
+/// are evaluated together: an allow for one spelling survives a deny-all
+/// baseline, and a later deny of any spelling covers its aliases.
+fn last_directive<'a>(
+    rules: &'a [ImportRule],
+    from: Option<&str>,
+    targets: &[&str],
+    ignore_case: bool,
+) -> Option<&'a ImportDirective> {
+    rules
+        .iter()
+        .rev()
+        .find(|rule| {
+            rule.matches_importer(from)
+                && targets.iter().any(|target| {
+                    if ignore_case {
+                        rule.pattern.matches_ignoring_case(target)
+                    } else {
+                        rule.pattern.matches(target)
+                    }
+                })
+        })
+        .map(|rule| &rule.directive)
+}
+
+/// Whether `rules` block any of `targets` for `from`, ignoring catch-all
+/// `Block("*")` rules. Mirrors `narrowing_check`'s exemption for child-defined
+/// private `Source`/`Facade` names outside the builtin and file namespaces.
+fn blocked_ignoring_catchall(
+    rules: &[ImportRule],
+    from: Option<&str>,
+    targets: &[&str],
+    ignore_case: bool,
+) -> bool {
+    rules
+        .iter()
+        .rev()
+        .find(|rule| {
+            !(matches!(rule.pattern, crate::state::ImportPattern::CatchAll)
+                && matches!(rule.directive, ImportDirective::Block))
+                && rule.matches_importer(from)
+                && targets.iter().any(|target| {
+                    if ignore_case {
+                        rule.pattern.matches_ignoring_case(target)
+                    } else {
+                        rule.pattern.matches(target)
+                    }
+                })
+        })
+        .is_some_and(|rule| matches!(rule.directive, ImportDirective::Block))
+}
+
+/// Evaluate `rules` together with every ancestor layer in `layers` as an outer
+/// conjunction (`parent allows AND child allows`).
+///
+/// If any ancestor layer blocks the target, the effective directive is
+/// `Block` — preventing a child's `Inherit` rule (for example in another
+/// letter case on a case-insensitive volume) from shadowing a parent `Block`.
+/// The sole exception mirrors `narrowing_check`: a child's own `Source`,
+/// `Facade`, or `Installed` rule for a private bare name outside builtin and
+/// file namespaces is not blocked by an ancestor's catch-all `Block("*")`.
+fn effective_directive<'a>(
+    rules: &'a [ImportRule],
+    layers: &[usize],
+    from: Option<&str>,
+    targets: &[&str],
+    ignore_case: bool,
+) -> Option<&'a ImportDirective> {
+    let full = last_directive(rules, from, targets, ignore_case);
+    if matches!(full, Some(ImportDirective::Block)) {
+        return full;
+    }
+    let private_override = matches!(
+        full,
+        Some(
+            ImportDirective::Source { .. }
+                | ImportDirective::Facade(..)
+                | ImportDirective::Installed { .. }
+        )
+    ) && targets
+        .iter()
+        .all(|target| !crate::realm::authority::names_builtin_or_file(target));
+    for &split in layers {
+        let split = split.min(rules.len());
+        let slice = &rules[..split];
+        if matches!(
+            last_directive(slice, from, targets, ignore_case),
+            Some(ImportDirective::Block)
+        ) {
+            if private_override && !blocked_ignoring_catchall(slice, from, targets, ignore_case) {
+                continue;
+            }
+            return Some(&ImportDirective::Block);
+        }
+    }
+    full
+}
+
+/// Whether every path under the directory `dir` (spelled with a trailing `/`)
+/// is blocked in `rules` or in any ancestor layer in `layers`.
+fn subtree_blocked_with_layers(
+    rules: &[ImportRule],
+    layers: &[usize],
+    from: Option<&str>,
+    dir: &str,
+    ignore_case: bool,
+) -> bool {
+    if subtree_blocked(rules, from, dir, ignore_case) {
+        return true;
+    }
+    layers.iter().any(|&split| {
+        let split = split.min(rules.len());
+        subtree_blocked(&rules[..split], from, dir, ignore_case)
+    })
+}
+
+/// A string extending `prefix` by one character that none of `texts` uses at
+/// that position, so it matches every prefix rule matching `prefix` and no
+/// longer rule in `texts`. When `ignore_case` is true, also avoids any
+/// character whose lowercased form is already in `used`.
+fn fresh_extension(prefix: &str, texts: &[String], ignore_case: bool) -> String {
+    let used: Vec<char> = texts
+        .iter()
+        .filter_map(|text| text.strip_prefix(prefix)?.chars().next())
+        .collect();
+    let next = (1u32..)
+        .filter_map(char::from_u32)
+        .find(|c| {
+            !used.contains(c) && (!ignore_case || !c.to_lowercase().any(|lc| used.contains(&lc)))
+        })
+        .unwrap_or('\u{10FFFF}');
+    format!("{prefix}{next}")
+}
+
+/// Whether every path strictly beneath the directory `dir` (spelled with a
+/// trailing `/`) is blocked: a `Block` rule covers all of `dir` and every
+/// equivalence class of paths beneath `dir` named by later non-`Block` rules
+/// is still blocked by the full rule list. A walk may only pass through such a
+/// directory's name when this is false.
+fn subtree_blocked(rules: &[ImportRule], from: Option<&str>, dir: &str, ignore_case: bool) -> bool {
+    let applies = |rule: &ImportRule| rule.matches_importer(from);
+    let covers_subtree = |rule: &ImportRule| {
+        if matches!(rule.pattern, crate::state::ImportPattern::Exact(_)) {
+            return false;
+        }
+        if ignore_case {
+            rule.pattern.matches_ignoring_case(dir)
+        } else {
+            rule.pattern.matches(dir)
+        }
+    };
+    let Some(decider) = rules
+        .iter()
+        .rposition(|rule| applies(rule) && covers_subtree(rule))
+    else {
+        return false;
+    };
+    if !matches!(rules[decider].directive, ImportDirective::Block) {
+        return false;
+    }
+    let dir = crate::state::fs_form(dir, false);
+    let dir = if ignore_case {
+        dir.to_lowercase()
+    } else {
+        dir.into_owned()
+    };
+
+    // Collect every applicable rule after `decider` whose pattern spells a
+    // path beneath `dir`. Partitioning those patterns into finite probe points
+    // (one per exact/prefix pattern plus a fresh extension of each prefix)
+    // detects shadowed intermediate allows that a later Block re-closes.
+    let mut tail_texts: Vec<String> = Vec::new();
+    let mut has_allow = false;
+    let mut candidate_patterns: Vec<(bool, String)> = Vec::new();
+    for rule in &rules[decider + 1..] {
+        if !applies(rule) {
+            continue;
+        }
+        let (is_prefix, spelled) = match &rule.pattern {
+            crate::state::ImportPattern::Exact(value) => {
+                (false, crate::state::fs_form(value, false))
+            }
+            crate::state::ImportPattern::Prefix(value) => {
+                (true, crate::state::fs_form(value, true))
+            }
+            crate::state::ImportPattern::CatchAll => continue,
+        };
+        let norm = if ignore_case {
+            spelled.to_lowercase()
+        } else {
+            spelled.into_owned()
+        };
+        if !norm.starts_with(&dir) {
+            continue;
+        }
+        if !is_prefix && norm.len() == dir.len() {
+            // An exact rule on `dir` itself does not open any path beneath it.
+            continue;
+        }
+        if !matches!(rule.directive, ImportDirective::Block) {
+            has_allow = true;
+        }
+        tail_texts.push(norm.clone());
+        candidate_patterns.push((is_prefix, norm));
+    }
+    if !has_allow {
+        return true;
+    }
+    let mut points: Vec<String> = Vec::with_capacity(candidate_patterns.len() * 2);
+    for (is_prefix, norm) in candidate_patterns {
+        if is_prefix {
+            if norm.len() > dir.len() {
+                points.push(norm.clone());
+            }
+            points.push(fresh_extension(&norm, &tail_texts, ignore_case));
+        } else {
+            points.push(norm);
+        }
+    }
+    !points.iter().any(|point| {
+        !matches!(
+            last_directive(rules, from, &[point.as_str()], ignore_case),
+            Some(ImportDirective::Block)
+        )
+    })
 }
 
 fn get_package_map(
@@ -1836,7 +2179,22 @@ pub fn resolve_module_callback<'s>(
     // routes this spec through the builtin resolver.
     let has_directive = {
         let st = state_rc.borrow();
-        let d = crate::state::resolve_directive(&st.import_rules, from_spec.as_deref(), &spec);
+        let d = if authority.bypasses_block(&spec) {
+            crate::state::resolve_directive_ignoring_blocks(
+                &st.import_rules,
+                from_spec.as_deref(),
+                &spec,
+            )
+        } else {
+            let layers = st.entry_policy.effective_layers(st.import_rules.len());
+            effective_directive(
+                &st.import_rules,
+                &layers,
+                from_spec.as_deref(),
+                &[&spec],
+                false,
+            )
+        };
         matches!(
             d,
             Some(ImportDirective::Block)
@@ -1933,99 +2291,9 @@ pub unsafe extern "C" fn init_import_meta_callback(
         }
     }
 
-    // import.meta.resolve(specifier) — stores base_dir and root in data array.
-    let base_dir = path.parent().unwrap_or(&path).to_path_buf();
-    let root = state_rc.borrow().process_env.root.clone();
-    if let (Some(base_str), Some(root_str)) = (
-        v8::String::new(scope, &base_dir.to_string_lossy()),
-        v8::String::new(scope, &root.to_string_lossy()),
-    ) {
-        let data_arr = v8::Array::new_with_elements(scope, &[base_str.into(), root_str.into()]);
-        let resolve_tmpl = v8::FunctionTemplate::builder(meta_resolve)
-            .data(data_arr.into())
-            .build(scope);
-        if let Some(resolve_fn) = resolve_tmpl.get_function(scope) {
-            let key = v8::String::new(scope, "resolve").unwrap();
-            meta.create_data_property(scope, key.into(), resolve_fn.into());
-        }
-    }
-}
-
-fn meta_resolve(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue,
-) {
-    let data = args.data();
-    let Ok(arr) = v8::Local::<v8::Array>::try_from(data) else {
-        return;
-    };
-    let base_dir = arr
-        .get_index(scope, 0)
-        .and_then(|v| v.to_string(scope))
-        .map(|s| PathBuf::from(s.to_rust_string_lossy(scope)))
-        .unwrap_or_default();
-    let root = arr
-        .get_index(scope, 1)
-        .and_then(|v| v.to_string(scope))
-        .map(|s| PathBuf::from(s.to_rust_string_lossy(scope)))
-        .unwrap_or_default();
-
-    let spec_val: v8::Local<v8::Value> = args.get(0);
-    let spec = spec_val
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-
-    if spec.starts_with("fino:") || spec.starts_with("internal:") {
-        if let Some(s) = v8::String::new(scope, &spec) {
-            rv.set(s.into());
-        }
-        return;
-    }
-
-    let raw = if spec.starts_with("./") || spec.starts_with("../") {
-        base_dir.join(&spec)
-    } else if spec.starts_with("file://") {
-        match file_url_to_path(&spec) {
-            Ok(path) => path,
-            Err(e) => {
-                let msg = format!("Cannot resolve '{spec}': {e}");
-                if let Some(msg_str) = v8::String::new(scope, &msg) {
-                    let exc = v8::Exception::error(scope, msg_str);
-                    scope.throw_exception(exc);
-                }
-                return;
-            }
-        }
-    } else if spec.starts_with('/') {
-        PathBuf::from(&spec)
-    } else {
-        root.join(&spec)
-    };
-
-    match raw.canonicalize() {
-        Ok(canonical) if canonical.is_file() => {
-            let url = file_url_from_path(&canonical);
-            if let Some(s) = v8::String::new(scope, &url) {
-                rv.set(s.into());
-            }
-        }
-        Ok(_) => {
-            let msg = format!("Cannot resolve '{spec}': not a loadable file");
-            if let Some(msg_str) = v8::String::new(scope, &msg) {
-                let exc = v8::Exception::error(scope, msg_str);
-                scope.throw_exception(exc);
-            }
-        }
-        Err(e) => {
-            let msg = format!("Cannot resolve '{spec}': {e}");
-            if let Some(msg_str) = v8::String::new(scope, &msg) {
-                let exc = v8::Exception::error(scope, msg_str);
-                scope.throw_exception(exc);
-            }
-        }
-    }
+    // No `import.meta.resolve` here: only the rule-checking resolver in
+    // `internal:loader` may resolve, so a module evaluated without it fails
+    // closed instead of probing the host filesystem unchecked.
 }
 
 // ---------------------------------------------------------------------------
@@ -2337,18 +2605,29 @@ fn load_realm_entry<'s>(
     }
     let importer = policy.importer.as_deref();
     let split = policy.inherited_rules.min(rules.len());
+    let ancestor_layers: Vec<usize> = policy
+        .effective_layers(rules.len())
+        .into_iter()
+        .filter(|&n| n < split)
+        .collect();
     // A creator with no module identity (eval, `new Function`) must not slip
     // between importer-scoped rules: every scoped block binds it, and no
     // scoped allow does.
-    let (parent, child) = if importer.is_none() {
+    let (parent, parent_layers, child) = if importer.is_none() {
+        let (parent, parent_layers) =
+            crate::state::unattributed_rules_with_layers(&rules[..split], &ancestor_layers);
         (
-            crate::state::unattributed_rules(&rules[..split]),
+            parent,
+            parent_layers,
             crate::state::unattributed_rules(&rules[split..]),
         )
     } else {
-        (rules[..split].to_vec(), rules[split..].to_vec())
+        (
+            rules[..split].to_vec(),
+            ancestor_layers,
+            rules[split..].to_vec(),
+        )
     };
-    let parent = &parent[..];
     let mut spec = entry.to_string();
     for _ in 0..MAX_REMAP_DEPTH {
         // Names the child's own rules define are authored by the creator.
@@ -2374,7 +2653,7 @@ fn load_realm_entry<'s>(
             _ => {}
         }
         // Everything else is the creator's own import.
-        match resolve_directive(parent, importer, &spec).cloned() {
+        match effective_directive(&parent, &parent_layers, importer, &[&spec], false).cloned() {
             Some(ImportDirective::Block) => {
                 return throw_none(
                     scope,
@@ -2412,8 +2691,50 @@ fn load_realm_entry<'s>(
         if spec.starts_with("fino:") {
             return load_registered_builtin(scope, &spec, Some(from));
         }
-        let path = resolve_fs_path(scope, &spec, None)?;
-        let Some(path) = checked_fs_path(parent, importer, path) else {
+        // Resolve against the creator's rule view (not the child's possibly
+        // deny-all rules) so a deny-all child can load an allowed entry while
+        // blocked entries still fail before probing the host filesystem.
+        let resolved = {
+            v8::tc_scope!(tc, scope);
+            let (path, hit_block) = resolve_fs_path_with_rules(
+                tc,
+                &spec,
+                None,
+                importer,
+                Some((parent.clone(), parent_layers.clone())),
+            );
+            if let Some(path) = path {
+                Ok(path)
+            } else if hit_block {
+                Err(true)
+            } else {
+                tc.rethrow();
+                Err(false)
+            }
+        };
+        let path = match resolved {
+            Ok(path) => path,
+            Err(true) => {
+                return throw_none(
+                    scope,
+                    &format!("Realm entry '{entry}' is blocked for the Realm's creator"),
+                );
+            }
+            Err(false) => return None,
+        };
+        let lexical_candidates = {
+            let st = state_rc.borrow();
+            lexical_fs_candidates(
+                &spec,
+                None,
+                &st.process_env.root,
+                st.package_map_json.is_some(),
+                &path,
+            )
+        };
+        let Some(path) =
+            checked_fs_path(&parent, &parent_layers, importer, path, &lexical_candidates)
+        else {
             return throw_none(
                 scope,
                 &format!("Realm entry '{entry}' is blocked for the Realm's creator"),
@@ -2443,8 +2764,14 @@ fn load_specifier<'s>(
     let has_directive = {
         let state_rc = get_state(scope);
         let st = state_rc.borrow();
+        let d = if authority.bypasses_block(spec) {
+            crate::state::resolve_directive_ignoring_blocks(&st.import_rules, Some(from), spec)
+        } else {
+            let layers = st.entry_policy.effective_layers(st.import_rules.len());
+            effective_directive(&st.import_rules, &layers, Some(from), &[spec], false)
+        };
         matches!(
-            crate::state::resolve_directive(&st.import_rules, Some(from), spec),
+            d,
             Some(
                 ImportDirective::Block
                     | ImportDirective::Remap { .. }
@@ -2480,23 +2807,23 @@ fn load_unattributed_user<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    use crate::state::resolve_directive;
     const MAX_REMAP_DEPTH: usize = 64;
     // SimGuest keeps `bootstrapping = true` until `internal:sim/guest` hands
     // off to the caller's entry here, so no user-authored Source can run
     // during bootstrap or before hermetic globals are installed.
-    {
+    let (view, view_layers) = {
         let state_rc = get_state(scope);
         let mut st = state_rc.borrow_mut();
         if st.entry_policy.authority == crate::state::EntryAuthority::SimGuest {
             st.bootstrapping = false;
         }
-    }
-    let view = crate::state::unattributed_rules(&get_state(scope).borrow().import_rules);
+        let layers = st.entry_policy.effective_layers(st.import_rules.len());
+        crate::state::unattributed_rules_with_layers(&st.import_rules, &layers)
+    };
     let mut name = spec.to_string();
     let mut visited = std::collections::HashSet::new();
     for depth in 0.. {
-        match resolve_directive(&view, None, &name).cloned() {
+        match effective_directive(&view, &view_layers, None, &[&name], false).cloned() {
             Some(ImportDirective::Block) => {
                 return throw_none(
                     scope,
@@ -2545,8 +2872,48 @@ fn load_unattributed_user<'s>(
                 );
             }
             None | Some(ImportDirective::Inherit) => {
-                let path = resolve_fs_path(scope, &name, None)?;
-                let Some(path) = checked_fs_path(&view, None, path) else {
+                let resolved = {
+                    v8::tc_scope!(tc, scope);
+                    let (path, hit_block) = resolve_fs_path_with_rules(
+                        tc,
+                        &name,
+                        None,
+                        None,
+                        Some((view.clone(), view_layers.clone())),
+                    );
+                    if let Some(path) = path {
+                        Ok(path)
+                    } else if hit_block {
+                        Err(true)
+                    } else {
+                        tc.rethrow();
+                        Err(false)
+                    }
+                };
+                let path = match resolved {
+                    Ok(path) => path,
+                    Err(true) => {
+                        return throw_none(
+                            scope,
+                            &format!("Import of '{spec}' is blocked in this Realm"),
+                        );
+                    }
+                    Err(false) => return None,
+                };
+                let lexical_candidates = {
+                    let state_rc = get_state(scope);
+                    let st = state_rc.borrow();
+                    lexical_fs_candidates(
+                        &name,
+                        None,
+                        &st.process_env.root,
+                        st.package_map_json.is_some(),
+                        &path,
+                    )
+                };
+                let Some(path) =
+                    checked_fs_path(&view, &view_layers, None, path, &lexical_candidates)
+                else {
                     return throw_none(
                         scope,
                         &format!("Import of '{spec}' is blocked in this Realm"),
@@ -2559,58 +2926,216 @@ fn load_unattributed_user<'s>(
     unreachable!()
 }
 
-/// Canonicalize `path` and return it unless `rules` block it under either
-/// name, so a resolver cannot alias a blocked file through a non-canonical
-/// spelling or a symlink.
+/// Interpret one `pathconf(_PC_CASE_SENSITIVE)` return value and errno:
+/// - `>= 0`: `Some(res != 1)` so only an explicit `1` disables case folding;
+/// - `< 0` with `ENOENT` or `ENOTDIR`: `None` (caller should walk up to parent);
+/// - `< 0` with any other error (`EACCES`, `EPERM`, `EINVAL`, `ENOTSUP`, ...):
+///   `Some(true)` (fail safe: treat as case-insensitive rather than adopting a
+///   parent mount's case sensitivity).
+#[cfg(any(target_os = "macos", test))]
+fn pathconf_result_folds_case(res: libc::c_long, errno: Option<i32>) -> Option<bool> {
+    if res >= 0 {
+        return Some(res != 1);
+    }
+    if matches!(errno, Some(libc::ENOENT | libc::ENOTDIR)) {
+        return None;
+    }
+    Some(true)
+}
+
+/// Whether the volume holding `path` (or its nearest existing ancestor)
+/// compares names case-insensitively.
+#[cfg(target_os = "macos")]
+fn path_folds_case(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = path;
+    loop {
+        let Ok(c_path) = std::ffi::CString::new(probe.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // Per POSIX/macOS pathconf(2), an indeterminate -1 does not modify
+        // errno, so clear thread-local errno before each call to avoid
+        // re-reading a stale ENOENT from an earlier iteration or canonicalize.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        let res = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        let errno = if res < 0 {
+            let err = unsafe { *libc::__error() };
+            (err != 0).then_some(err)
+        } else {
+            None
+        };
+        if let Some(folds) = pathconf_result_folds_case(res, errno) {
+            return folds;
+        }
+        match probe.parent() {
+            Some(parent) if parent != probe => probe = parent,
+            _ => return true,
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn path_folds_case(_path: &Path) -> bool {
+    false
+}
+
+/// Collapse `.`, `..`, and repeated `/` in an absolute path without touching
+/// the filesystem.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(segment) => out.push(segment),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+/// Normalized pre-symlink lexical candidate paths for `spec`, plus a variant
+/// carrying `resolved`'s extension if `spec` omitted it. Checking these in
+/// `checked_fs_path` ensures a block naming a symlinked directory (such as
+/// `/tmp/*` on macOS or an aliased tree) holds even if the JS resolver is
+/// tampered with.
+fn lexical_fs_candidates(
+    spec: &str,
+    referrer_dir: Option<&Path>,
+    root: &Path,
+    has_package_map: bool,
+    resolved: &Path,
+) -> Vec<PathBuf> {
+    let raw = if spec.starts_with("./") || spec.starts_with("../") {
+        referrer_dir.unwrap_or(root).join(spec)
+    } else if spec.starts_with("file://") {
+        match file_url_to_path(spec) {
+            Ok(p) => p,
+            Err(_) => return Vec::new(),
+        }
+    } else if spec.starts_with('/') {
+        PathBuf::from(spec)
+    } else if !has_package_map {
+        root.join(spec)
+    } else {
+        return Vec::new();
+    };
+    let lexical = normalize_lexical_path(&raw);
+    let mut candidates = vec![lexical.clone()];
+    if let Some(ext) = resolved.extension().and_then(|e| e.to_str()) {
+        let suffix = format!(".{}", ext.to_lowercase());
+        if !lexical.to_string_lossy().to_lowercase().ends_with(&suffix) {
+            let mut with_ext = lexical.into_os_string();
+            with_ext.push(".");
+            with_ext.push(ext);
+            candidates.push(PathBuf::from(with_ext));
+        }
+    }
+    candidates
+}
+
+/// Canonicalize `path` and return it unless `rules` (or any ancestor layer in
+/// `layers`) block it under `path`, `canonical`, or any pre-symlink lexical
+/// candidate in `lexical_candidates`, so a resolver cannot alias a blocked
+/// file through a non-canonical spelling, a symlink, extension probing, or
+/// case folding.
 fn checked_fs_path(
     rules: &[crate::state::ImportRule],
+    layers: &[usize],
     from: Option<&str>,
     path: PathBuf,
+    lexical_candidates: &[PathBuf],
 ) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    if fs_path_blocked(rules, from, &path) || fs_path_blocked(rules, from, &canonical) {
+    let ignore_case = path_folds_case(&canonical)
+        || path_folds_case(&path)
+        || lexical_candidates.iter().any(|c| path_folds_case(c));
+    if fs_path_blocked(rules, layers, from, &path, ignore_case)
+        || fs_path_blocked(rules, layers, from, &canonical, ignore_case)
+        || lexical_candidates
+            .iter()
+            .any(|candidate| fs_path_blocked(rules, layers, from, candidate, ignore_case))
+    {
         return None;
     }
     Some(canonical)
 }
 
-/// Whether the last of `rules` naming `path` (or its file URL) for `from`
-/// blocks it.
-fn fs_path_blocked(rules: &[crate::state::ImportRule], from: Option<&str>, path: &Path) -> bool {
+/// Whether `rules` (or any ancestor layer in `layers`) block `path` (or its
+/// file URL) for `from`.
+fn fs_path_blocked(
+    rules: &[crate::state::ImportRule],
+    layers: &[usize],
+    from: Option<&str>,
+    path: &Path,
+    ignore_case: bool,
+) -> bool {
     let url = file_url_from_path(path);
     let path_string = path.to_string_lossy();
-    rules
-        .iter()
-        .rev()
-        .find(|rule| {
-            rule.from
-                .as_ref()
-                .is_none_or(|pattern| pattern.matches(from.unwrap_or("")))
-                && (rule.pattern.matches(&path_string) || rule.pattern.matches(&url))
-        })
-        .is_some_and(|rule| matches!(rule.directive, ImportDirective::Block))
+    matches!(
+        effective_directive(rules, layers, from, &[&path_string, &url], ignore_case),
+        Some(ImportDirective::Block)
+    )
 }
 
 /// Resolve a filesystem specifier to an absolute, canonical `PathBuf`.
 ///
-/// Delegates to the JS `resolve_fn` callback if one has been registered by
-/// `internal:loader`, otherwise falls back to the Rust `resolve_path` helper.
+/// Delegates to the JS `resolve_fn` callback registered by `internal:loader`.
+/// Without it, resolution fails closed: there is no unchecked fallback.
 /// The resolver runs in the importing Realm and may be tampered with, so its
-/// answer is canonicalized and checked here under both spellings.
+/// answer is canonicalized and checked here under both spellings, pre-symlink
+/// lexical candidates, and all ancestor rule layers.
 fn resolve_fs_specifier(
     scope: &mut v8::PinScope,
     spec: &str,
     referrer_dir: Option<&Path>,
     from: Option<&str>,
 ) -> Option<PathBuf> {
-    let path = resolve_fs_path(scope, spec, referrer_dir)?;
+    let unattributed = if from.is_none() {
+        let state_rc = get_state(scope);
+        let st = state_rc.borrow();
+        let layers = st.entry_policy.effective_layers(st.import_rules.len());
+        Some(crate::state::unattributed_rules_with_layers(
+            &st.import_rules,
+            &layers,
+        ))
+    } else {
+        None
+    };
+    let (path, _) =
+        resolve_fs_path_with_rules(scope, spec, referrer_dir, from, unattributed.clone());
+    let path = path?;
+    let lexical_candidates = {
+        let state_rc = get_state(scope);
+        let st = state_rc.borrow();
+        lexical_fs_candidates(
+            spec,
+            referrer_dir,
+            &st.process_env.root,
+            st.package_map_json.is_some(),
+            &path,
+        )
+    };
     // A path and its file URL name the same target. Evaluate them together so
     // an explicit path allow survives a deny-all baseline, while later target
     // denies still cover relative, package and symlink aliases.
-    let checked = {
+    let checked = if let Some((ref view, ref view_layers)) = unattributed {
+        checked_fs_path(view, view_layers, None, path, &lexical_candidates)
+    } else {
         let state_rc = get_state(scope);
         let st = state_rc.borrow();
-        checked_fs_path(&st.import_rules, from, path)
+        let layers = st.entry_policy.effective_layers(st.import_rules.len());
+        checked_fs_path(&st.import_rules, &layers, from, path, &lexical_candidates)
     };
     match checked {
         Some(path) => Some(path),
@@ -2623,12 +3148,41 @@ fn resolve_fs_specifier(
     }
 }
 
-/// Resolve a filesystem specifier to a path, without consulting import rules.
-fn resolve_fs_path(
+/// RAII guard restoring `FinoState::resolve_rules_override` when a scoped
+/// resolution call finishes or throws.
+struct ResolveRulesGuard {
+    state: std::rc::Rc<std::cell::RefCell<crate::state::FinoState>>,
+    prev: Option<crate::state::ResolveRulesOverride>,
+}
+
+impl ResolveRulesGuard {
+    fn hit_block(&self) -> bool {
+        self.state
+            .borrow()
+            .resolve_rules_override
+            .as_ref()
+            .is_some_and(|active| active.hit_block)
+    }
+}
+
+impl Drop for ResolveRulesGuard {
+    fn drop(&mut self) {
+        self.state.borrow_mut().resolve_rules_override = self.prev.take();
+    }
+}
+
+/// Resolve a filesystem specifier through the JS `resolve_fn` hook registered
+/// by `internal:loader`. Fails closed when no resolver hook is installed.
+/// When `rules_override` is `Some`, `importDirective` evaluates that rule view
+/// for the duration of the call, and the returned bool reports whether
+/// `importDirective` observed a `Block` directive during the call.
+fn resolve_fs_path_with_rules(
     scope: &mut v8::PinScope,
     spec: &str,
     referrer_dir: Option<&Path>,
-) -> Option<PathBuf> {
+    from: Option<&str>,
+    rules_override: Option<(Vec<ImportRule>, Vec<usize>)>,
+) -> (Option<PathBuf>, bool) {
     let state_rc = get_state(scope);
     let (resolve_fn, root) = {
         let st = state_rc.borrow();
@@ -2637,29 +3191,50 @@ fn resolve_fs_path(
         (resolve_fn, root)
     };
 
-    if let Some(func) = resolve_fn {
-        let root_str = v8::String::new(scope, &root.to_string_lossy())?;
-        let spec_val: v8::Local<v8::Value> = v8::String::new(scope, spec)?.into();
-        let this = v8::undefined(scope).into();
-        let dir_val: v8::Local<v8::Value> = referrer_dir
-            .and_then(|d| v8::String::new(scope, &d.to_string_lossy()))
-            .map(|s| s.into())
-            .unwrap_or_else(|| v8::null(scope).into());
-        func.call(scope, this, &[spec_val, dir_val, root_str.into()])
-            .and_then(|r| r.to_string(scope))
-            .map(|s| PathBuf::from(s.to_rust_string_lossy(scope)))
-    } else {
-        match resolve_path(spec, referrer_dir, &root) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                if let Some(msg) = v8::String::new(scope, &e) {
-                    let exc = v8::Exception::error(scope, msg);
-                    scope.throw_exception(exc);
-                }
-                None
-            }
+    let Some(func) = resolve_fn else {
+        throw_none::<()>(
+            scope,
+            &format!("Cannot resolve '{spec}': the module resolver is not installed"),
+        );
+        return (None, false);
+    };
+
+    let guard = rules_override.map(|(rules, layers)| {
+        let prev = state_rc.borrow_mut().resolve_rules_override.replace(
+            crate::state::ResolveRulesOverride {
+                rules,
+                layers,
+                hit_block: false,
+            },
+        );
+        ResolveRulesGuard {
+            state: state_rc.clone(),
+            prev,
         }
-    }
+    });
+
+    let Some(root_str) = v8::String::new(scope, &root.to_string_lossy()) else {
+        return (None, false);
+    };
+    let Some(spec_str) = v8::String::new(scope, spec) else {
+        return (None, false);
+    };
+    let spec_val: v8::Local<v8::Value> = spec_str.into();
+    let this = v8::undefined(scope).into();
+    let dir_val: v8::Local<v8::Value> = referrer_dir
+        .and_then(|d| v8::String::new(scope, &d.to_string_lossy()))
+        .map(|s| s.into())
+        .unwrap_or_else(|| v8::null(scope).into());
+    let from_val: v8::Local<v8::Value> = from
+        .and_then(|f| v8::String::new(scope, f))
+        .map(|s| s.into())
+        .unwrap_or_else(|| v8::null(scope).into());
+    let result = func
+        .call(scope, this, &[spec_val, dir_val, root_str.into(), from_val])
+        .and_then(|r| r.to_string(scope))
+        .map(|s| PathBuf::from(s.to_rust_string_lossy(scope)));
+    let hit_block = guard.as_ref().is_some_and(ResolveRulesGuard::hit_block);
+    (result, hit_block)
 }
 
 /// Instantiate, evaluate, and settle a dynamic-import promise resolver.
@@ -2744,7 +3319,7 @@ fn get_or_load_builtin_inner<'s>(
     authority: ImportAuthority,
     visited: &mut std::collections::HashSet<String>,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    use crate::state::{resolve_directive, resolve_directive_ignoring_blocks};
+    use crate::state::resolve_directive_ignoring_blocks;
 
     let state_rc = get_state(scope);
 
@@ -2762,7 +3337,8 @@ fn get_or_load_builtin_inner<'s>(
         if authority.bypasses_block(spec) {
             resolve_directive_ignoring_blocks(&st.import_rules, from, spec).cloned()
         } else {
-            resolve_directive(&st.import_rules, from, spec).cloned()
+            let layers = st.entry_policy.effective_layers(st.import_rules.len());
+            effective_directive(&st.import_rules, &layers, from, &[spec], false).cloned()
         }
     };
     load_with_directive(scope, spec, from, authority, directive, visited)
@@ -3285,43 +3861,6 @@ fn instantiate_and_evaluate<'s>(
 // Path helpers
 // ---------------------------------------------------------------------------
 
-fn resolve_path(
-    specifier: &str,
-    referrer_dir: Option<&Path>,
-    root: &Path,
-) -> Result<PathBuf, String> {
-    let base = referrer_dir.unwrap_or(root);
-    let raw = if specifier.starts_with("./") || specifier.starts_with("../") {
-        base.join(specifier)
-    } else if specifier.starts_with("file://") {
-        file_url_to_path(specifier).map_err(|e| format!("Cannot resolve '{specifier}': {e}"))?
-    } else if specifier.starts_with('/') {
-        PathBuf::from(specifier)
-    } else {
-        root.join(specifier)
-    };
-    if let Ok(p) = raw.canonicalize()
-        && p.is_file()
-    {
-        return Ok(p);
-    }
-    // Extension probing: prefer typed sources, then JSX, JS, and data modules.
-    for ext in [
-        ".ts", ".tsx", ".mts", ".mdx", ".jsx", ".mjs", ".js", ".json",
-    ] {
-        let mut probed = raw.as_os_str().to_owned();
-        probed.push(ext);
-        if let Ok(p) = PathBuf::from(probed).canonicalize()
-            && p.is_file()
-        {
-            return Ok(p);
-        }
-    }
-    Err(format!(
-        "Cannot resolve '{specifier}': No such file or directory"
-    ))
-}
-
 fn file_url_to_path(specifier: &str) -> Result<PathBuf, String> {
     let rest = specifier
         .strip_prefix("file://")
@@ -3484,4 +4023,210 @@ fn transpile_typescript(
 
 fn throw_loader_error(scope: &mut v8::PinScope, message: &str) {
     crate::v8util::throw_error(scope, message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        checked_fs_path, effective_directive, lexical_fs_candidates, pathconf_result_folds_case,
+        subtree_blocked, subtree_blocked_with_layers,
+    };
+    use crate::state::{ImportDirective, ImportPattern, ImportRule};
+    use std::path::{Path, PathBuf};
+
+    fn rule(pattern: &str, directive: ImportDirective) -> ImportRule {
+        ImportRule {
+            from: None,
+            pattern: ImportPattern::parse(pattern),
+            directive,
+        }
+    }
+
+    #[test]
+    fn a_directory_is_blocked_only_when_nothing_beneath_it_is_allowed() {
+        let rules = vec![
+            rule("*", ImportDirective::Block),
+            rule("/x/pub/a.ts", ImportDirective::Inherit),
+            rule("/x/secret/*", ImportDirective::Block),
+            rule("file:///x/secret/open/*", ImportDirective::Inherit),
+        ];
+        assert!(!subtree_blocked(&rules, None, "/x/", false));
+        assert!(!subtree_blocked(&rules, None, "/x/pub/", false));
+        assert!(subtree_blocked(&rules, None, "/y/", false));
+        assert!(!subtree_blocked(&rules, None, "/x/secret/", false));
+        assert!(subtree_blocked(&rules, None, "/x/secret/shut/", false));
+        assert!(!subtree_blocked(&rules, None, "/x/secret/open/", false));
+        assert!(!subtree_blocked(&[], None, "/x/", false));
+    }
+
+    #[test]
+    fn a_later_allow_in_another_case_opens_a_folded_directory() {
+        let rules = vec![
+            rule("/x/secret/*", ImportDirective::Block),
+            rule("/x/SECRET/open/*", ImportDirective::Inherit),
+        ];
+        assert!(subtree_blocked(&rules, None, "/x/secret/", false));
+        assert!(!subtree_blocked(&rules, None, "/x/Secret/", true));
+        assert!(subtree_blocked(&rules, None, "/x/Secret/shut/", true));
+    }
+
+    #[test]
+    fn ancestor_block_cannot_be_shadowed_by_child_inherit_in_another_case() {
+        // Parent (layer 1) blocks `/x/secret/*`; child (layer 2) adds
+        // `Inherit("/x/SECRET/*")`; grandchild inherits both.
+        let rules = vec![
+            rule("/x/secret/*", ImportDirective::Block),
+            rule("/x/SECRET/*", ImportDirective::Inherit),
+        ];
+        let layers = [1, 2];
+        assert!(matches!(
+            effective_directive(&rules, &layers, None, &["/x/SECRET/a.ts"], true),
+            Some(ImportDirective::Block)
+        ));
+        assert!(subtree_blocked_with_layers(
+            &rules,
+            &layers,
+            None,
+            "/x/SECRET/",
+            true
+        ));
+    }
+
+    #[test]
+    fn private_source_under_deny_all_ancestor_stays_routed() {
+        let rules = vec![
+            rule("*", ImportDirective::Block),
+            rule(
+                "virtual-pkg",
+                ImportDirective::Source {
+                    code: "export {};".to_string(),
+                    source_map: String::new(),
+                },
+            ),
+        ];
+        assert!(matches!(
+            effective_directive(&rules, &[1], None, &["virtual-pkg"], false),
+            Some(ImportDirective::Source { .. })
+        ));
+        // An explicit ancestor block on the same name still wins.
+        let explicit = vec![
+            rule("virtual-pkg", ImportDirective::Block),
+            rule(
+                "virtual-pkg",
+                ImportDirective::Source {
+                    code: "export {};".to_string(),
+                    source_map: String::new(),
+                },
+            ),
+        ];
+        assert!(matches!(
+            effective_directive(&explicit, &[1], None, &["virtual-pkg"], false),
+            Some(ImportDirective::Block)
+        ));
+    }
+
+    #[test]
+    fn shadowed_intermediate_allow_keeps_subtree_blocked() {
+        let shadowed = vec![
+            rule("/x/shadow/*", ImportDirective::Block),
+            rule("/x/shadow/sub/*", ImportDirective::Inherit),
+            rule("/x/shadow/sub/*", ImportDirective::Block),
+        ];
+        assert!(subtree_blocked(&shadowed, None, "/x/shadow/", false));
+        assert!(subtree_blocked(&shadowed, None, "/x/shadow/", true));
+
+        let shadowed_folded = vec![
+            rule("/x/shadow/*", ImportDirective::Block),
+            rule("/x/shadow/sub/*", ImportDirective::Inherit),
+            rule("/x/SHADOW/SUB/*", ImportDirective::Block),
+        ];
+        assert!(!subtree_blocked(
+            &shadowed_folded,
+            None,
+            "/x/shadow/",
+            false
+        ));
+        assert!(subtree_blocked(&shadowed_folded, None, "/x/shadow/", true));
+
+        // Partial re-block leaves sibling paths under sub/ open.
+        let partial = vec![
+            rule("/x/shadow/*", ImportDirective::Block),
+            rule("/x/shadow/sub/*", ImportDirective::Inherit),
+            rule("/x/shadow/sub/secret.ts", ImportDirective::Block),
+        ];
+        assert!(!subtree_blocked(&partial, None, "/x/shadow/", false));
+
+        // Re-allow deeper inside a re-blocked prefix re-opens the directory.
+        let reopened = vec![
+            rule("/x/shadow/*", ImportDirective::Block),
+            rule("/x/shadow/sub/*", ImportDirective::Inherit),
+            rule("/x/shadow/sub/*", ImportDirective::Block),
+            rule("/x/shadow/sub/open.ts", ImportDirective::Inherit),
+        ];
+        assert!(!subtree_blocked(&reopened, None, "/x/shadow/", false));
+
+        // An exact block on the directory path itself does not block its subtree.
+        let exact_dir = vec![rule("/x/shadow/", ImportDirective::Block)];
+        assert!(!subtree_blocked(&exact_dir, None, "/x/shadow/", false));
+    }
+
+    #[test]
+    fn pathconf_result_fails_safe_on_errors() {
+        assert_eq!(pathconf_result_folds_case(1, None), Some(false));
+        assert_eq!(pathconf_result_folds_case(0, None), Some(true));
+        assert_eq!(pathconf_result_folds_case(-1, None), Some(true));
+        for err in [libc::EACCES, libc::EPERM, libc::EINVAL, libc::ENOTSUP] {
+            assert_eq!(
+                pathconf_result_folds_case(-1, Some(err)),
+                Some(true),
+                "errno {err} must fail safe to case-insensitive"
+            );
+        }
+        assert_eq!(pathconf_result_folds_case(-1, Some(libc::ENOENT)), None);
+        assert_eq!(pathconf_result_folds_case(-1, Some(libc::ENOTDIR)), None);
+    }
+
+    #[test]
+    fn lexical_candidates_preserve_symlink_prefix_and_matched_extension() {
+        let candidates = lexical_fs_candidates(
+            "/root/alias/secret/present",
+            None,
+            Path::new("/root"),
+            false,
+            Path::new("/root/real/secret/present.ts"),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/root/alias/secret/present"),
+                PathBuf::from("/root/alias/secret/present.ts"),
+            ]
+        );
+        // Extension already present is not duplicated, and `..` is collapsed.
+        let with_ext = lexical_fs_candidates(
+            "/tmp/dir/a/../SECRET/present.ts",
+            None,
+            Path::new("/tmp/dir"),
+            false,
+            Path::new("/private/tmp/dir/secret/present.ts"),
+        );
+        assert_eq!(with_ext, vec![PathBuf::from("/tmp/dir/SECRET/present.ts")]);
+
+        // Defense-in-depth: checked_fs_path refuses a canonical path when the
+        // pre-symlink lexical candidate (with matched extension) is blocked.
+        let rules = vec![rule(
+            "/root/alias/secret/present.ts",
+            ImportDirective::Block,
+        )];
+        assert!(
+            checked_fs_path(
+                &rules,
+                &[],
+                None,
+                PathBuf::from("/root/real/secret/present.ts"),
+                &candidates,
+            )
+            .is_none()
+        );
+    }
 }

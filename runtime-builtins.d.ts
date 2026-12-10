@@ -733,8 +733,30 @@ declare module 'internal:loader-hooks' {
    * Register the JavaScript resolver used by the Rust loader.
    */
   export function registerResolve(
-    fn: (specifier: string, referrerDir: string | null, root: string) => string,
+    fn: (
+      specifier: string,
+      referrerDir: string | null,
+      root: string,
+      from: string | null,
+    ) => string,
   ): void;
+  /**
+   * The kind of the effective import rule matching `target` when imported from
+   * `from` (`'block'`, `'inherit'`, `'remap'`, `'source'`, `'facade'`, or
+   * `'installed'`), or `null` when none matches. File URLs and paths are one
+   * target. `ignoreCase` matches names on a case-insensitive volume. Every
+   * ancestor Realm's inherited rule layer must also allow.
+   *
+   * With `subtree`, `target` is a directory spelled with a trailing `/`,
+   * and the result is `'block'` when every path beneath it is blocked, else
+   * `'open'`.
+   */
+  export function importDirective(
+    from: string | null,
+    target: string,
+    ignoreCase: boolean,
+    subtree: boolean,
+  ): 'block' | 'open' | 'inherit' | 'remap' | 'source' | 'facade' | 'installed' | null;
   /**
    * Register the import.meta initializer used by the Rust loader.
    */

@@ -385,10 +385,9 @@ export abstract class FileSystem {
   /**
    * List a directory's immediate children as `Entry` objects.
    *
-   * Optional, and the seam that makes non-disk providers listable: `DirEntry`
-   * iteration calls this when a provider offers it, and otherwise falls back to
-   * reading the local directory through libc. Any provider not backed by the
-   * local filesystem must implement it.
+   * Optional, and the only way a provider's directories become listable:
+   * `DirEntry` listing and iteration call it, and reject for a provider that
+   * omits it rather than reading the host disk.
    *
    * ```typescript no_run
    * const children = await fs.readdir?.('/tmp');

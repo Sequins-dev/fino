@@ -155,3 +155,129 @@ describe('Import authorization before module reuse', () => {
     t.ok(true);
   });
 });
+
+// Probes resolve and import of each specifier from a source entry; every
+// outcome is the resolved URL, 'imported', or the error message.
+const RESOLUTION_PROBE = `
+  export default async function (specs) {
+    const out = {};
+    for (const spec of specs) {
+      try { out['resolve ' + spec] = import.meta.resolve(spec); }
+      catch (error) { out['resolve ' + spec] = error.message; }
+      try { await import(spec); out['import ' + spec] = 'imported'; }
+      catch (error) { out['import ' + spec] = error.message; }
+    }
+    return out;
+  }`;
+
+async function probeResolution(
+  specs: string[],
+  overrides?: ImportMap,
+): Promise<Record<string, string>> {
+  using realm = Realm.fromSource<(specs: string[]) => Promise<Record<string, string>>>(
+    RESOLUTION_PROBE,
+    { specifier: 'file:///virtual-probe.ts', ...(overrides ? { overrides } : {}) },
+  );
+  return await realm.call(specs);
+}
+
+/** A temp tree with `secret/present.ts` and a symlink alias `link` -> `secret`. */
+async function aliasTree(fs: DiskFileSystem): Promise<{ root: string; cleanup(): Promise<void> }> {
+  const root = `${await fs.realpath('/tmp')}/fino-import-oracle-${crypto.randomUUID()}`;
+  await fs.mkdir(root);
+  await fs.mkdir(`${root}/secret`);
+  await fs.writeFile(`${root}/secret/present.ts`, new TextEncoder().encode('export {};'));
+  await fs.symlink(`${root}/secret`, `${root}/link`);
+  return {
+    root,
+    async cleanup() {
+      await fs.unlink(`${root}/link`);
+      await fs.unlink(`${root}/secret/present.ts`);
+      await fs.rmdir(`${root}/secret`);
+      await fs.rmdir(root);
+    },
+  };
+}
+
+/** Assert every probe outcome is the refusal naming that specifier. */
+function assertRefused(
+  t: { equal(actual: unknown, expected: unknown, message?: string): void },
+  result: Record<string, string>,
+  specs: string[],
+): void {
+  for (const spec of specs) {
+    const refusal = `Import of '${spec}' is blocked in this Realm`;
+    t.equal(result['resolve ' + spec], refusal, `resolve ${spec}`);
+    t.equal(result['import ' + spec], refusal, `import ${spec}`);
+  }
+}
+
+describe('Import resolution does not disclose blocked host paths', () => {
+  it('refuses existing and missing paths alike in a deny-all Realm', async (t) => {
+    const fs = new DiskFileSystem();
+    const tree = await aliasTree(fs);
+    try {
+      const specs = [
+        `${tree.root}/secret/present.ts`,
+        `${tree.root}/secret/absent.ts`,
+        `file://${tree.root}/secret/present.ts`,
+        `file://${tree.root}/secret/absent.ts`,
+      ];
+      assertRefused(t, await probeResolution(specs, ImportMap.deny([])), specs);
+    } finally {
+      await tree.cleanup();
+    }
+  });
+
+  it('refuses a missing file under a blocked directory reached through a symlink', async (t) => {
+    const fs = new DiskFileSystem();
+    const tree = await aliasTree(fs);
+    try {
+      const specs = [`${tree.root}/link/present.ts`, `${tree.root}/link/absent.ts`];
+      const overrides = ImportMap.inherit([
+        { pattern: `file://${tree.root}/secret/*`, directive: 'block' },
+      ]);
+      assertRefused(t, await probeResolution(specs, overrides), specs);
+    } finally {
+      await tree.cleanup();
+    }
+  });
+
+  it('checks the lexical target before following a file URL alias', async (t) => {
+    const fs = new DiskFileSystem();
+    const tree = await aliasTree(fs);
+    try {
+      const specs = [`file://${tree.root}/link/present.ts`, `file://${tree.root}/link/absent.ts`];
+      const overrides = ImportMap.inherit([{ pattern: `${tree.root}/link/*`, directive: 'block' }]);
+      assertRefused(t, await probeResolution(specs, overrides), specs);
+    } finally {
+      await tree.cleanup();
+    }
+  });
+
+  it('keeps ordinary resolution unchanged without a blocking rule', async (t) => {
+    const fs = new DiskFileSystem();
+    const tree = await aliasTree(fs);
+    try {
+      const present = `file://${tree.root}/secret/present.ts`;
+      const result = await probeResolution([
+        `${tree.root}/link/present.ts`,
+        `${tree.root}/link/present`,
+        `${tree.root}/link/absent.ts`,
+      ]);
+      t.equal(result[`resolve ${tree.root}/link/present.ts`], present, 'symlinks canonicalize');
+      t.equal(result[`resolve ${tree.root}/link/present`], present, 'extensions are probed');
+      t.equal(result[`import ${tree.root}/link/present.ts`], 'imported');
+      t.equal(
+        result[`resolve ${tree.root}/link/absent.ts`],
+        `Cannot resolve '${tree.root}/link/absent.ts': No such file or directory`,
+      );
+      t.equal(
+        result[`import ${tree.root}/link/absent.ts`],
+        `Cannot resolve module '${tree.root}/link/absent.ts': No such file or directory`,
+      );
+    } finally {
+      await tree.cleanup();
+    }
+  });
+});
