@@ -18,7 +18,7 @@ import { pid } from 'fino:process';
 import { byteAlphabet } from 'fino:text/tokenizer';
 import { engineThreads, engineTopK, engineTopP, finoEngineBindings } from 'internal:llm/engine';
 import { Session } from 'internal:llm/generate';
-import { LlamaModel } from 'internal:llm/llama';
+import { DecoderModel as LlamaModel } from 'internal:llm/decoder';
 import { ggufVocab } from 'internal:llm/vocab';
 import { CpuSimdBackend } from 'internal:tensor/cpu-simd';
 import { buildModel, type Shape } from './fixtures/tiny-model.ts';

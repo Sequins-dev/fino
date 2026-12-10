@@ -25,7 +25,7 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { parseGguf } from 'fino:format/gguf';
-import { LlamaModel } from 'internal:llm/llama';
+import { DecoderModel as LlamaModel } from 'internal:llm/decoder';
 import type { DeviceBackend } from 'internal:tensor/backend';
 import { CpuSimdBackend } from 'internal:tensor/cpu-simd';
 import { ReferenceBackend } from 'internal:tensor/reference';

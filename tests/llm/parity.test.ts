@@ -16,7 +16,7 @@ import { describe, it } from 'fino:test/test';
 import { openGguf } from 'fino:format/gguf';
 import { env, Process } from 'fino:process';
 import { Session } from 'internal:llm/generate';
-import { LlamaModel } from 'internal:llm/llama';
+import { DecoderModel as LlamaModel } from 'internal:llm/decoder';
 import { ggufVocab } from 'internal:llm/vocab';
 import { CpuSimdBackend } from 'internal:tensor/cpu-simd';
 

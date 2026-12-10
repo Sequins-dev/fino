@@ -40,29 +40,15 @@ fn ffi_eval<'a>(
 ) -> Option<v8::Local<'a, v8::Value>> {
     v8::callback_scope!(unsafe let scope, context);
 
-    let dlopen_tmpl = v8::FunctionTemplate::new(scope, dlopen_callback);
-    let dlopen_fn = dlopen_tmpl.get_function(scope)?;
-    let dlopen_key = v8::String::new(scope, "dlopen")?;
-    module.set_synthetic_module_export(scope, dlopen_key, dlopen_fn.into())?;
-
-    let ffi_fn_tmpl = v8::FunctionTemplate::new(scope, ffi_function_callback);
-    let ffi_fn_fn = ffi_fn_tmpl.get_function(scope)?;
-    let ffi_fn_key = v8::String::new(scope, "ffiFunction")?;
-    module.set_synthetic_module_export(scope, ffi_fn_key, ffi_fn_fn.into())?;
+    crate::set_fn!(scope, module, "dlopen", dlopen_callback);
+    crate::set_fn!(scope, module, "ffiFunction", ffi_function_callback);
 
     let ptr_ns = pointer::namespace(scope);
     let ptr_key = v8::String::new(scope, "Pointer")?;
     module.set_synthetic_module_export(scope, ptr_key, ptr_ns.into())?;
 
-    let cb_tmpl = v8::FunctionTemplate::new(scope, ffi_callback_constructor);
-    let cb_fn = cb_tmpl.get_function(scope)?;
-    let cb_key = v8::String::new(scope, "FfiCallback")?;
-    module.set_synthetic_module_export(scope, cb_key, cb_fn.into())?;
-
-    let resource_fn =
-        v8::FunctionTemplate::new(scope, ffi_resource_constructor).get_function(scope)?;
-    let resource_key = v8::String::new(scope, "FfiResource")?;
-    module.set_synthetic_module_export(scope, resource_key, resource_fn.into())?;
+    crate::set_fn!(scope, module, "FfiCallback", ffi_callback_constructor);
+    crate::set_fn!(scope, module, "FfiResource", ffi_resource_constructor);
 
     Some(v8::undefined(scope).into())
 }

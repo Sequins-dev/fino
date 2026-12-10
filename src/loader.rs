@@ -72,7 +72,7 @@ macro_rules! source_builtin {
     };
 }
 
-static BUILTINS: &[BuiltinEntry] = &[
+static EXPLICIT_BUILTINS: &[BuiltinEntry] = &[
     // Synthetic Rust modules
     (
         "internal:broadcast",
@@ -142,262 +142,11 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:scheduler-native",
         BuiltinKind::Synthetic(crate::scheduler_native::create_module),
     ),
-    source_builtin!(
-        "internal:scheduler/readiness-analysis",
-        "internal/scheduler/readiness-analysis"
+    (
+        "fino:profiler",
+        BuiltinKind::Synthetic(profiler::create_module),
     ),
-    source_builtin!("internal:loader", "internal/loader"),
-    source_builtin!("internal:primordials", "internal/primordials"),
-    source_builtin!("internal:bootstrap", "internal/bootstrap"),
-    source_builtin!("fino:ffi", "ffi"),
-    source_builtin!("fino:realm", "realm/index"),
-    source_builtin!("fino:module", "module"),
-    source_builtin!("fino:realm/self", "realm/self"),
-    source_builtin!("fino:realm/messaging", "realm/messaging"),
-    source_builtin!("internal:realm/envelope", "internal/realm/envelope"),
-    source_builtin!(
-        "internal:realm/entry-authority",
-        "internal/realm/entry-authority"
-    ),
-    source_builtin!(
-        "internal:realm/transport-port",
-        "internal/realm/transport-port"
-    ),
-    source_builtin!("internal:sim/journal", "internal/sim/journal"),
-    source_builtin!("internal:sim/faults", "internal/sim/faults"),
-    source_builtin!("internal:sim/guest", "internal/sim/guest"),
-    source_builtin!("internal:sim/io", "internal/sim/io"),
-    source_builtin!("internal:guest/io/file", "internal/guest/io/file"),
-    source_builtin!("internal:guest/io/watch", "internal/guest/io/watch"),
-    source_builtin!("internal:guest/io/stream", "internal/guest/io/stream"),
-    source_builtin!("internal:guest/io/socket", "internal/guest/io/socket"),
-    source_builtin!("internal:guest/io/terminal", "internal/guest/io/terminal"),
-    source_builtin!("internal:guest/io/pty", "internal/guest/io/pty"),
-    source_builtin!("internal:guest/io/cwd", "internal/guest/io/cwd"),
-    source_builtin!("internal:guest/io/process", "internal/guest/io/process"),
-    source_builtin!("internal:guest/io/spawn", "internal/guest/io/spawn"),
-    source_builtin!("internal:guest/io/security", "internal/guest/io/security"),
-    source_builtin!("internal:denied/broadcast", "internal/denied/broadcast"),
-    source_builtin!(
-        "internal:denied/realm-native",
-        "internal/denied/realm-native"
-    ),
-    source_builtin!("internal:guest/sim/file", "internal/guest/sim/file"),
-    source_builtin!("fino:sim", "sim"),
-    source_builtin!("internal:globals/messaging", "globals/messaging"),
-    // public CLI command tasks, with internal aliases for runtime compatibility
-    source_builtin!("fino:commands/root", "commands/root"),
-    source_builtin!("fino:commands/test", "commands/test"),
-    source_builtin!("fino:commands/coverage", "commands/coverage"),
-    source_builtin!("fino:commands/bench", "commands/bench"),
-    source_builtin!("fino:commands/load", "commands/load"),
-    source_builtin!("fino:commands/run", "commands/run"),
-    source_builtin!("fino:commands/install", "commands/install"),
-    source_builtin!("fino:commands/init", "commands/init"),
-    source_builtin!("fino:commands/doc", "commands/doc"),
-    source_builtin!("fino:commands/doc/theme", "commands/doc/theme"),
-    source_builtin!("fino:commands/fmt", "commands/fmt"),
-    source_builtin!("fino:commands/lint", "commands/lint"),
-    source_builtin!("fino:commands/task", "commands/task"),
-    source_builtin!("fino:commands/repl", "commands/repl"),
-    source_builtin!("fino:commands/preview", "commands/preview"),
-    source_builtin!("fino:commands/slides", "commands/slides"),
-    source_builtin!("fino:commands/mcp", "commands/mcp"),
-    source_builtin!("fino:commands/code", "commands/code"),
-    source_builtin!(
-        "internal:commands/code/engine",
-        "internal/commands/code/engine"
-    ),
-    source_builtin!(
-        "internal:commands/code/fino-tools",
-        "internal/commands/code/fino-tools"
-    ),
-    source_builtin!(
-        "internal:commands/code/prompt",
-        "internal/commands/code/prompt"
-    ),
-    source_builtin!(
-        "internal:commands/code/picker",
-        "internal/commands/code/picker"
-    ),
-    source_builtin!("internal:commands/code/tui", "internal/commands/code/tui"),
-    source_builtin!(
-        "internal:commands/code/transcript",
-        "internal/commands/code/transcript"
-    ),
-    source_builtin!("internal:commands/root", "commands/root"),
-    source_builtin!("internal:commands/test", "commands/test"),
-    source_builtin!("internal:commands/coverage", "commands/coverage"),
-    source_builtin!("internal:commands/bench", "commands/bench"),
-    source_builtin!("internal:commands/load", "commands/load"),
-    source_builtin!("internal:commands/run", "commands/run"),
-    source_builtin!("internal:commands/install", "commands/install"),
-    source_builtin!("internal:commands/init", "commands/init"),
-    source_builtin!("internal:commands/doc", "commands/doc"),
-    source_builtin!("internal:commands/fmt", "commands/fmt"),
-    source_builtin!("internal:commands/lint", "commands/lint"),
-    source_builtin!("internal:commands/task", "commands/task"),
-    source_builtin!(
-        "internal:concurrent-task-channel",
-        "internal/concurrent-task-channel"
-    ),
-    source_builtin!(
-        "internal:fixtures/tsx-builtin",
-        "internal/fixtures/tsx-builtin"
-    ),
-    source_builtin!("internal:test-worker", "internal/test-worker"),
-    source_builtin!("internal:test-ordering", "internal/test-ordering"),
-    source_builtin!("internal:json-array-stream", "internal/json-array-stream"),
-    source_builtin!(
-        "internal:runtime/virtual-stdio",
-        "internal/runtime/virtual-stdio"
-    ),
-    source_builtin!("internal:tooling/files", "internal/tooling/files"),
-    source_builtin!("internal:tooling/format", "internal/tooling/format"),
-    source_builtin!("internal:tooling/lint", "internal/tooling/lint"),
-    source_builtin!("internal:tooling/report", "internal/tooling/report"),
-    source_builtin!("internal:abort", "internal/abort"),
-    source_builtin!("internal:duration", "internal/duration"),
-    source_builtin!("internal:process/cwd", "internal/process/cwd"),
-    source_builtin!("internal:process/exit", "internal/process/exit"),
-    source_builtin!("internal:process/spawn", "internal/process/spawn"),
-    source_builtin!("internal:statistics", "internal/statistics"),
-    source_builtin!("internal:value/equal", "internal/value/equal"),
-    source_builtin!("internal:value/canonical", "internal/value/canonical"),
-    source_builtin!("internal:value/json", "internal/value/json"),
-    source_builtin!("internal:store/facade", "internal/store/facade"),
-    source_builtin!("internal:load", "internal/load"),
-    source_builtin!("internal:shutdown", "internal/shutdown"),
-    source_builtin!("internal:encoding", "internal/encoding"),
-    source_builtin!("internal:package_manager", "internal/package_manager"),
-    source_builtin!("internal:repl-handler", "internal/repl/handler"),
-    source_builtin!("internal:commands/repl", "commands/repl"),
-    source_builtin!("internal:coverage", "internal/coverage"),
-    source_builtin!("internal:coverage/model", "internal/coverage/model"),
-    // internal: globals (web spec globals)
-    source_builtin!("internal:globals/encoding", "globals/encoding"),
-    source_builtin!("internal:globals/console", "globals/console"),
-    source_builtin!("internal:globals/eventtarget", "globals/eventtarget"),
-    source_builtin!("internal:globals/abort", "globals/abort"),
-    source_builtin!("internal:globals/blob", "globals/blob"),
-    source_builtin!("internal:globals/url", "globals/url"),
-    source_builtin!("internal:globals/urlpattern", "globals/urlpattern"),
-    source_builtin!("internal:globals/webstreams", "globals/webstreams"),
-    source_builtin!("internal:globals/formdata", "globals/formdata"),
-    source_builtin!("internal:globals/crypto", "globals/crypto"),
-    source_builtin!("internal:globals/time", "globals/time"),
-    source_builtin!("internal:globals/fetch", "globals/fetch"),
-    source_builtin!("internal:globals/websocket", "globals/websocket"),
-    source_builtin!("internal:globals/webtransport", "globals/webtransport"),
-    source_builtin!(
-        "internal:globals/compression-streams",
-        "globals/compression-streams"
-    ),
-    source_builtin!(
-        "internal:globals/broadcast-channel",
-        "globals/broadcast-channel"
-    ),
-    source_builtin!("internal:globals/global", "globals/global"),
-    source_builtin!("internal:ui/web/client", "internal/ui/web/client"),
-    // internal: native library search
-    source_builtin!("internal:ffi/library", "internal/ffi/library"),
-    // internal: compression
-    source_builtin!("internal:compress/common", "internal/compress/common"),
-    source_builtin!("internal:compress/zlib", "internal/compress/zlib"),
-    source_builtin!("internal:compress/brotli", "internal/compress/brotli"),
-    source_builtin!("internal:compress/zstd", "internal/compress/zstd"),
-    source_builtin!("internal:compress/lz4", "internal/compress/lz4"),
-    source_builtin!("internal:compress/snappy", "internal/compress/snappy"),
-    // internal: stream and openssl
-    source_builtin!("internal:stream", "internal/stream"),
-    source_builtin!("internal:stream/text", "internal/stream/text"),
-    source_builtin!("fino:stream", "stream"),
-    source_builtin!("fino:bytes", "bytes"),
-    source_builtin!("fino:bytes/cursor", "bytes/cursor"),
-    source_builtin!("fino:bytes/checksum", "bytes/checksum"),
-    source_builtin!("fino:bytes/random-access", "bytes/random-access"),
-    source_builtin!("internal:serial-executor", "internal/serial-executor"),
-    source_builtin!("internal:reorder-buffer", "internal/reorder-buffer"),
-    source_builtin!("internal:map-concurrent", "internal/map-concurrent"),
-    source_builtin!("internal:shared-flight", "internal/shared-flight"),
-    source_builtin!("internal:openssl", "internal/openssl"),
-    // sqlite
-    source_builtin!(
-        "internal:database/sqlite/bindings",
-        "internal/database/sqlite/bindings"
-    ),
-    source_builtin!(
-        "internal:database/sqlite/vfs",
-        "internal/database/sqlite/vfs"
-    ),
-    source_builtin!("internal:database/lexer", "internal/database/lexer"),
-    source_builtin!("internal:database/fragment", "internal/database/fragment"),
-    source_builtin!(
-        "internal:database/postgres/protocol",
-        "internal/database/postgres/protocol"
-    ),
-    source_builtin!(
-        "internal:database/postgres/scram",
-        "internal/database/postgres/scram"
-    ),
-    source_builtin!("fino:database", "database/index"),
-    source_builtin!("fino:database/sql", "database/sql"),
-    source_builtin!("fino:database/migrate", "database/migrate"),
-    source_builtin!("fino:database/postgres", "database/postgres"),
-    source_builtin!("fino:database/sqlite", "database/sqlite"),
-    // internal: file sub-modules
-    source_builtin!("internal:file/provider", "internal/file/provider"),
-    source_builtin!("internal:file/constants", "internal/file/constants"),
-    source_builtin!("internal:file/bindings", "internal/file/bindings"),
-    source_builtin!("internal:file/stat", "internal/file/stat"),
-    source_builtin!("internal:file/handle", "internal/file/handle"),
-    source_builtin!("internal:file/entry", "internal/file/entry"),
-    source_builtin!("internal:file/glob", "internal/file/glob"),
-    source_builtin!("internal:file/confined", "internal/file/confined"),
-    source_builtin!("internal:file/tree", "internal/file/tree"),
-    source_builtin!("internal:user-cache", "internal/user-cache"),
-    source_builtin!("internal:docs/cache", "internal/docs/cache"),
-    source_builtin!("internal:docs/builtin", "internal/docs/builtin"),
-    source_builtin!("internal:docs/packages", "internal/docs/packages"),
-    source_builtin!(
-        "internal:file/watch-bindings",
-        "internal/file/watch-bindings"
-    ),
-    // runtime
-    source_builtin!("internal:runtime/host-libc", "internal/runtime/host-libc"),
-    source_builtin!("internal:runtime/libc", "internal/runtime/libc"),
-    source_builtin!(
-        "internal:runtime/untrusted-libc",
-        "internal/runtime/untrusted-libc"
-    ),
-    source_builtin!(
-        "internal:runtime/output-capture",
-        "internal/runtime/output-capture"
-    ),
-    source_builtin!("internal:parent-rpc", "internal/runtime/parent-rpc"),
-    source_builtin!(
-        "internal:synthetic-direct",
-        "internal/runtime/synthetic-direct"
-    ),
-    source_builtin!("internal:runtime/kqueue", "internal/runtime/kqueue"),
-    source_builtin!("internal:runtime/io_uring", "internal/runtime/io_uring"),
-    source_builtin!("internal:runtime/poll", "internal/runtime/poll"),
-    source_builtin!("internal:runtime/linux", "internal/runtime/linux"),
-    source_builtin!("internal:runtime/clock", "internal/runtime/clock"),
-    source_builtin!(
-        "internal:runtime/deterministic-effects",
-        "internal/runtime/deterministic-effects"
-    ),
-    source_builtin!(
-        "internal:runtime/keyed-waiters",
-        "internal/runtime/keyed-waiters"
-    ),
-    source_builtin!("internal:runtime/random", "internal/runtime/random"),
-    source_builtin!("internal:runtime/philox", "internal/runtime/philox"),
-    source_builtin!(
-        "internal:runtime/virtual-timers",
-        "internal/runtime/virtual-timers"
-    ),
+    // Platform-selected event-loop backend (kqueue on macOS, linux on Linux)
     (
         "internal:runtime/loop-backend",
         BuiltinKind::Source {
@@ -406,959 +155,24 @@ static BUILTINS: &[BuiltinEntry] = &[
             path: "internal/runtime/loop-backend",
         },
     ),
-    source_builtin!("internal:runtime/loop", "internal/runtime/loop"),
-    source_builtin!("internal:io/platform", "internal/io/platform"),
-    source_builtin!("internal:io/clock", "internal/io/clock"),
-    source_builtin!("internal:io/pty", "internal/io/pty"),
-    source_builtin!("internal:io/file", "internal/io/file"),
-    source_builtin!("internal:io/loader", "internal/io/loader"),
-    source_builtin!("internal:io/watch", "internal/io/watch"),
-    source_builtin!("internal:io/stream", "internal/io/stream"),
-    source_builtin!("internal:io/stdio", "internal/io/stdio"),
-    source_builtin!("internal:io/socket", "internal/io/socket"),
-    source_builtin!("internal:io/terminal", "internal/io/terminal"),
-    source_builtin!("internal:io/denied", "internal/io/denied"),
-    source_builtin!("internal:io/cwd", "internal/io/cwd"),
-    source_builtin!("internal:io/process", "internal/io/process"),
-    source_builtin!("internal:io/spawn", "internal/io/spawn"),
-    source_builtin!("internal:io/security", "internal/io/security"),
-    source_builtin!("fino:process", "process"),
-    source_builtin!("fino:context", "context/index"),
-    source_builtin!("fino:signals", "signals"),
-    source_builtin!("fino:ui", "ui"),
-    source_builtin!("fino:ui/components", "ui/components"),
-    source_builtin!("fino:ui/components/html", "ui/components/html"),
-    source_builtin!("fino:ui/components/theme", "ui/components/theme"),
-    source_builtin!("fino:ui/preview", "ui/preview"),
-    source_builtin!("fino:ui/html", "ui/html"),
-    source_builtin!("fino:ui/portable", "ui/portable"),
-    source_builtin!("fino:ui/realm", "ui/realm"),
-    source_builtin!("fino:ui/web", "ui/web"),
-    source_builtin!("fino:ui/web/flow", "ui/web/flow"),
-    source_builtin!("fino:ui/web/state", "ui/web/state"),
-    source_builtin!("fino:ui/jsx-runtime", "ui/jsx-runtime"),
-    source_builtin!("fino:ui/slides", "ui/slides"),
-    source_builtin!("fino:tty", "tty"),
-    source_builtin!("internal:tty/bindings", "internal/tty/bindings"),
-    source_builtin!("internal:tty/sanitize", "internal/tty/sanitize"),
-    source_builtin!("fino:tty/style", "tty/style"),
-    source_builtin!("fino:tty/frame", "tty/frame"),
-    source_builtin!("internal:tty/width", "internal/tty/width"),
-    source_builtin!("internal:tty/layout", "internal/tty/layout"),
-    source_builtin!("internal:tty/host", "internal/tty/host"),
-    source_builtin!("internal:tty/events", "internal/tty/events"),
-    source_builtin!("internal:tty/lower", "internal/tty/lower"),
-    source_builtin!("internal:tty/vt", "internal/tty/vt"),
-    source_builtin!("fino:tty/tui", "tty/tui"),
-    source_builtin!("fino:tty/inline", "tty/inline"),
-    source_builtin!(
-        "internal:ui/components/html-runtime",
-        "ui/components/html-runtime"
-    ),
-    source_builtin!("internal:ui/components/target", "ui/components/target"),
-    source_builtin!("internal:ui/preview", "internal/ui/preview"),
-    source_builtin!("internal:ui/preview-tui", "internal/ui/preview-tui"),
-    source_builtin!("internal:ui/preview-html", "internal/ui/preview-html"),
-    source_builtin!("internal:ui/components/layout", "ui/components/layout"),
-    source_builtin!(
-        "internal:ui/components/layout.html",
-        "ui/components/layout.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/layout.tui",
-        "ui/components/layout.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/layout.preview",
-        "ui/components/layout.preview"
-    ),
-    source_builtin!(
-        "internal:ui/components/typography",
-        "ui/components/typography"
-    ),
-    source_builtin!(
-        "internal:ui/components/typography.html",
-        "ui/components/typography.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/typography.tui",
-        "ui/components/typography.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/typography.preview",
-        "ui/components/typography.preview"
-    ),
-    source_builtin!("internal:ui/components/icons", "ui/components/icons"),
-    source_builtin!(
-        "internal:ui/components/icons.html",
-        "ui/components/icons.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/icons.tui",
-        "ui/components/icons.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/icons.preview",
-        "ui/components/icons.preview"
-    ),
-    source_builtin!("internal:ui/components/forms", "ui/components/forms"),
-    source_builtin!(
-        "internal:ui/components/forms.html",
-        "ui/components/forms.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/forms.tui",
-        "ui/components/forms.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/forms.preview",
-        "ui/components/forms.preview"
-    ),
-    source_builtin!(
-        "internal:ui/components/text-edit",
-        "ui/components/text-edit"
-    ),
-    source_builtin!(
-        "internal:ui/components/interaction",
-        "ui/components/interaction"
-    ),
-    source_builtin!(
-        "internal:ui/components/disclosure",
-        "ui/components/disclosure"
-    ),
-    source_builtin!(
-        "internal:ui/components/disclosure.html",
-        "ui/components/disclosure.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/disclosure.tui",
-        "ui/components/disclosure.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/disclosure.preview",
-        "ui/components/disclosure.preview"
-    ),
-    source_builtin!("internal:ui/components/menu", "ui/components/menu"),
-    source_builtin!(
-        "internal:ui/components/menu.html",
-        "ui/components/menu.html"
-    ),
-    source_builtin!("internal:ui/components/menu.tui", "ui/components/menu.tui"),
-    source_builtin!(
-        "internal:ui/components/menu.preview",
-        "ui/components/menu.preview"
-    ),
-    source_builtin!(
-        "internal:ui/components/navigation",
-        "ui/components/navigation"
-    ),
-    source_builtin!(
-        "internal:ui/components/navigation.html",
-        "ui/components/navigation.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/navigation.tui",
-        "ui/components/navigation.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/navigation.preview",
-        "ui/components/navigation.preview"
-    ),
-    source_builtin!("internal:ui/components/overlay", "ui/components/overlay"),
-    source_builtin!(
-        "internal:ui/components/overlay.html",
-        "ui/components/overlay.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/overlay.tui",
-        "ui/components/overlay.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/overlay.preview",
-        "ui/components/overlay.preview"
-    ),
-    source_builtin!("internal:ui/components/feedback", "ui/components/feedback"),
-    source_builtin!(
-        "internal:ui/components/feedback.html",
-        "ui/components/feedback.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/feedback.tui",
-        "ui/components/feedback.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/feedback.preview",
-        "ui/components/feedback.preview"
-    ),
-    source_builtin!("internal:ui/components/display", "ui/components/display"),
-    source_builtin!(
-        "internal:ui/components/display.html",
-        "ui/components/display.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/display.tui",
-        "ui/components/display.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/display.preview",
-        "ui/components/display.preview"
-    ),
-    source_builtin!("internal:ui/components/data", "ui/components/data"),
-    source_builtin!(
-        "internal:ui/components/data.html",
-        "ui/components/data.html"
-    ),
-    source_builtin!("internal:ui/components/data.tui", "ui/components/data.tui"),
-    source_builtin!(
-        "internal:ui/components/data.preview",
-        "ui/components/data.preview"
-    ),
-    source_builtin!("internal:ui/components/virtual", "ui/components/virtual"),
-    source_builtin!(
-        "internal:ui/components/virtual.html",
-        "ui/components/virtual.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/virtual.tui",
-        "ui/components/virtual.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/virtual.preview",
-        "ui/components/virtual.preview"
-    ),
-    source_builtin!(
-        "internal:ui/components/color.tui",
-        "ui/components/color.tui"
-    ),
-    source_builtin!("internal:ui/components/pickers", "ui/components/pickers"),
-    source_builtin!(
-        "internal:ui/components/pickers.html",
-        "ui/components/pickers.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/pickers.tui",
-        "ui/components/pickers.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/pickers.preview",
-        "ui/components/pickers.preview"
-    ),
-    source_builtin!("internal:ui/components/charts", "ui/components/charts"),
-    source_builtin!(
-        "internal:ui/components/charts.html",
-        "ui/components/charts.html"
-    ),
-    source_builtin!(
-        "internal:ui/components/charts.tui",
-        "ui/components/charts.tui"
-    ),
-    source_builtin!(
-        "internal:ui/components/charts.preview",
-        "ui/components/charts.preview"
-    ),
-    // net
-    source_builtin!("internal:net/provider", "internal/net/provider"),
-    source_builtin!(
-        "internal:net/simulated-provider",
-        "internal/net/simulated-provider"
-    ),
-    source_builtin!("internal:net/address", "internal/net/address"),
-    source_builtin!("internal:net/dns-provider", "internal/net/dns-provider"),
-    source_builtin!("internal:net/dns-wire", "internal/net/dns-wire"),
-    source_builtin!("internal:net/dnssec", "internal/net/dnssec"),
-    source_builtin!("fino:net/socket", "net/socket"),
-    source_builtin!("fino:net/tls", "net/tls"),
-    source_builtin!("fino:net/dns", "net/dns"),
-    source_builtin!("fino:net/mdns", "net/mdns"),
-    source_builtin!("fino:net/http", "net/http"),
-    source_builtin!("internal:net/http/wire", "net/http/index"),
-    source_builtin!("fino:net/http/app", "net/http/app"),
-    source_builtin!("internal:net/http/security", "net/http/security"),
-    source_builtin!("internal:net/http/session", "net/http/session"),
-    source_builtin!("internal:net/http/driver", "net/http/driver"),
-    source_builtin!("internal:net/http/h1", "net/http/h1"),
-    source_builtin!("fino:net/http/client", "net/http/client"),
-    source_builtin!("fino:net/http/server", "net/http/server"),
-    source_builtin!("internal:net/http/stream", "internal/net/http/stream"),
-    source_builtin!(
-        "internal:net/http/conditional",
-        "internal/net/http/conditional"
-    ),
-    source_builtin!("internal:net/http/mime", "internal/net/http/mime"),
-    source_builtin!("internal:net/http/drain", "internal/net/http/drain"),
-    source_builtin!(
-        "internal:net/http/server-telemetry",
-        "internal/net/http/server-telemetry"
-    ),
-    source_builtin!(
-        "internal:net/http/h2/bindings",
-        "internal/net/http/h2/bindings"
-    ),
-    source_builtin!(
-        "internal:net/http/h2/session",
-        "internal/net/http/h2/session"
-    ),
-    source_builtin!("internal:net/http/h2/server", "internal/net/http/h2/server"),
-    source_builtin!("internal:net/http/h2/client", "internal/net/http/h2/client"),
-    source_builtin!("internal:net/http/h2", "net/http/h2"),
-    source_builtin!(
-        "internal:net/http/h3/bindings",
-        "internal/net/http/h3/bindings"
-    ),
-    source_builtin!(
-        "internal:net/http/h3/session",
-        "internal/net/http/h3/session"
-    ),
-    source_builtin!(
-        "internal:net/http/h3/body-queue",
-        "internal/net/http/h3/body-queue"
-    ),
-    source_builtin!("internal:net/http/h3/origin", "internal/net/http/h3/origin"),
-    source_builtin!(
-        "internal:net/http/h3/resolve",
-        "internal/net/http/h3/resolve"
-    ),
-    source_builtin!(
-        "internal:net/http/h3/webtransport",
-        "internal/net/http/h3/webtransport"
-    ),
-    source_builtin!("internal:net/http/h3/server", "internal/net/http/h3/server"),
-    source_builtin!("internal:net/http/h3/client", "internal/net/http/h3/client"),
-    source_builtin!("internal:net/http/h3", "net/http/h3"),
-    source_builtin!("internal:net/connect", "internal/net/connect"),
-    source_builtin!("internal:net/http/alt-svc", "internal/net/http/alt-svc"),
-    source_builtin!(
-        "internal:net/http/connection-pool",
-        "internal/net/http/connection-pool"
-    ),
-    source_builtin!("internal:net/http/pool", "internal/net/http/pool"),
-    source_builtin!(
-        "internal:net/http/client-timeouts",
-        "internal/net/http/client-timeouts"
-    ),
-    source_builtin!("fino:net/http/eventstream", "net/http/eventstream"),
-    source_builtin!("fino:net/http/eventsource", "globals/eventsource"),
-    source_builtin!("fino:net/http/websocket", "net/http/websocket"),
-    source_builtin!("fino:net/http/webtransport", "net/http/webtransport"),
-    source_builtin!(
-        "internal:net/quic/ngtcp2/bindings",
-        "internal/net/quic/ngtcp2/bindings"
-    ),
-    source_builtin!(
-        "internal:net/quic/ngtcp2/crypto-ossl",
-        "internal/net/quic/ngtcp2/crypto-ossl"
-    ),
-    source_builtin!(
-        "internal:net/quic/ngtcp2/crypto-gnutls",
-        "internal/net/quic/ngtcp2/crypto-gnutls"
-    ),
-    source_builtin!(
-        "internal:net/quic/ngtcp2/crypto",
-        "internal/net/quic/ngtcp2/crypto"
-    ),
-    source_builtin!("internal:net/quic/core", "internal/net/quic/core"),
-    source_builtin!("internal:net/quic/endpoint", "internal/net/quic/endpoint"),
-    source_builtin!(
-        "internal:net/quic/connection",
-        "internal/net/quic/connection"
-    ),
-    source_builtin!("internal:net/quic/listener", "internal/net/quic/listener"),
-    source_builtin!("internal:net/quic/stream", "internal/net/quic/stream"),
-    source_builtin!("fino:net/quic/availability", "net/quic/availability"),
-    source_builtin!("fino:net/quic/connection", "net/quic/connection"),
-    source_builtin!("fino:net/quic/endpoint", "net/quic/endpoint"),
-    source_builtin!("fino:net/quic/events", "net/quic/events"),
-    source_builtin!("fino:net/quic/listener", "net/quic/listener"),
-    source_builtin!("fino:net/quic/stream", "net/quic/stream"),
-    source_builtin!("fino:net/quic/types", "net/quic/types"),
-    source_builtin!("fino:net/quic", "net/quic/index"),
-    // file
-    source_builtin!("fino:file", "file/fs"),
-    source_builtin!("fino:file/path", "file/path"),
-    source_builtin!("fino:file/watch", "file/watch"),
-    source_builtin!("fino:file/memory", "file/memory"),
-    source_builtin!("fino:file/scoped", "file/scoped"),
-    source_builtin!("fino:archive", "archive"),
-    // cluster
-    source_builtin!("internal:cluster/protocol", "internal/cluster/protocol"),
-    source_builtin!("internal:cluster/transport", "internal/cluster/transport"),
-    source_builtin!(
-        "internal:cluster/webtransport-framing",
-        "internal/cluster/webtransport-framing"
-    ),
-    source_builtin!(
-        "internal:cluster/webtransport-transport",
-        "internal/cluster/webtransport-transport"
-    ),
-    source_builtin!("internal:cluster/registry", "internal/cluster/registry"),
-    source_builtin!("internal:cluster/seed", "internal/cluster/seed"),
-    source_builtin!("internal:cluster/client", "internal/cluster/client"),
-    source_builtin!("fino:cluster", "cluster"),
-    source_builtin!("internal:diagnostics", "internal/diagnostics"),
-    source_builtin!("internal:runtime-log", "internal/runtime-log"),
-    source_builtin!("internal:opentelemetry/core", "internal/opentelemetry/core"),
-    source_builtin!(
-        "internal:opentelemetry/common",
-        "internal/opentelemetry/common"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/traces",
-        "internal/opentelemetry/traces"
-    ),
-    source_builtin!("internal:opentelemetry/logs", "internal/opentelemetry/logs"),
-    source_builtin!(
-        "internal:opentelemetry/metrics",
-        "internal/opentelemetry/metrics"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/exporters",
-        "internal/opentelemetry/exporters"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/bootstrap",
-        "internal/opentelemetry/bootstrap"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/index",
-        "internal/opentelemetry/instrumentations/index"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/http-server",
-        "internal/opentelemetry/instrumentations/http-server"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/fetch",
-        "internal/opentelemetry/instrumentations/fetch"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/trace-topic",
-        "internal/opentelemetry/instrumentations/trace-topic"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/_runtime-client",
-        "internal/opentelemetry/instrumentations/_runtime-client"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/dns",
-        "internal/opentelemetry/instrumentations/dns"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/socket",
-        "internal/opentelemetry/instrumentations/socket"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/tls",
-        "internal/opentelemetry/instrumentations/tls"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/jobs",
-        "internal/opentelemetry/instrumentations/jobs"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/_topic-spans",
-        "internal/opentelemetry/instrumentations/_topic-spans"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/gen-ai",
-        "internal/opentelemetry/instrumentations/gen-ai"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/realm",
-        "internal/opentelemetry/instrumentations/realm"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/workflow",
-        "internal/opentelemetry/instrumentations/workflow"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/process",
-        "internal/opentelemetry/instrumentations/process"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/cluster",
-        "internal/opentelemetry/instrumentations/cluster"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/retry",
-        "internal/opentelemetry/instrumentations/retry"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/application-topic",
-        "internal/opentelemetry/instrumentations/application-topic"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/quic",
-        "internal/opentelemetry/instrumentations/quic"
-    ),
-    source_builtin!(
-        "internal:opentelemetry/instrumentations/runtime-events",
-        "internal/opentelemetry/instrumentations/runtime-events"
-    ),
-    source_builtin!("internal:opentelemetry/sdk", "internal/opentelemetry/sdk"),
-    source_builtin!("fino:opentelemetry", "opentelemetry"),
-    source_builtin!("fino:opentelemetry/traces", "opentelemetry/traces"),
-    source_builtin!("fino:opentelemetry/metrics", "opentelemetry/metrics"),
-    source_builtin!("fino:opentelemetry/logs", "opentelemetry/logs"),
-    source_builtin!("fino:opentelemetry/sdk", "opentelemetry/sdk"),
-    source_builtin!("fino:parsing/scanner", "parsing/scanner"),
-    source_builtin!("fino:retry", "retry"),
-    source_builtin!("fino:ratelimit", "ratelimit"),
-    source_builtin!("fino:semver", "semver"),
-    source_builtin!("fino:uuid", "uuid"),
-    source_builtin!("fino:tensor", "tensor"),
-    source_builtin!("fino:tensor/nn", "tensor/nn"),
-    source_builtin!("fino:tensor/optim", "tensor/optim"),
-    source_builtin!("fino:tensor/io", "tensor/io"),
-    source_builtin!("fino:tensor/graph", "tensor/graph"),
-    source_builtin!("fino:tensor/backend", "tensor/backend"),
-    source_builtin!("fino:tensor/conformance", "tensor/conformance"),
-    source_builtin!("fino:format/markdown", "format/markdown"),
-    source_builtin!("fino:format/mdx", "format/mdx"),
-    source_builtin!("fino:template", "template"),
-    source_builtin!("fino:log", "log"),
-    source_builtin!("fino:validate", "validate"),
-    source_builtin!("fino:config", "config"),
-    source_builtin!("fino:webhooks", "webhooks"),
-    source_builtin!("fino:store", "store"),
-    source_builtin!("fino:cache", "cache"),
-    source_builtin!("fino:storage", "storage"),
-    source_builtin!("fino:email", "email"),
-    source_builtin!("internal:security/encoding", "internal/security/encoding"),
-    source_builtin!("internal:mime/encoding", "internal/mime/encoding"),
-    // Child-process sandbox: self-sandboxing launcher and its supporting modules.
-    source_builtin!(
-        "internal:security/sandbox/ffi",
-        "internal/security/sandbox/ffi"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/frame",
-        "internal/security/sandbox/frame"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/cgroup",
-        "internal/security/sandbox/cgroup"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/plan",
-        "internal/security/sandbox/plan"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/seccomp",
-        "internal/security/sandbox/seccomp"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/landlock",
-        "internal/security/sandbox/landlock"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/rlimit",
-        "internal/security/sandbox/rlimit"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/seatbelt",
-        "internal/security/sandbox/seatbelt"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/report",
-        "internal/security/sandbox/report"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/launcher",
-        "internal/security/sandbox/launcher"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/spawn",
-        "internal/security/sandbox/spawn"
-    ),
-    source_builtin!(
-        "internal:security/sandbox/realm",
-        "internal/security/sandbox/realm"
-    ),
-    source_builtin!("fino:security", "security/index"),
-    source_builtin!("fino:security/random", "security/random"),
-    source_builtin!("fino:security/headers", "security/headers"),
-    source_builtin!("fino:security/cors", "security/cors"),
-    source_builtin!("fino:security/cookie", "security/cookie"),
-    source_builtin!("fino:security/token", "security/token"),
-    source_builtin!("fino:security/password", "security/password"),
-    source_builtin!("fino:security/jwk", "security/jwk"),
-    source_builtin!("fino:security/jwt", "security/jwt"),
-    source_builtin!("fino:security/oauth", "security/oauth"),
-    // format
-    source_builtin!("fino:data", "data"),
-    source_builtin!("fino:data/arrow", "data/arrow/index"),
-    source_builtin!("internal:data/arrow/errors", "data/arrow/errors"),
-    source_builtin!("internal:data/arrow/type", "data/arrow/type"),
-    source_builtin!("internal:data/arrow/schema", "data/arrow/schema"),
-    source_builtin!("internal:data/arrow/vector", "data/arrow/vector"),
-    source_builtin!("internal:data/arrow/batch", "data/arrow/batch"),
-    source_builtin!("internal:data/arrow/table", "data/arrow/table"),
-    source_builtin!(
-        "internal:data/arrow/ipc/metadata",
-        "data/arrow/ipc/metadata"
-    ),
-    source_builtin!("internal:data/arrow/ipc/writer", "data/arrow/ipc/writer"),
-    source_builtin!("internal:data/arrow/ipc/reader", "data/arrow/ipc/reader"),
-    source_builtin!("fino:data/arrow/cdata", "data/arrow/cdata"),
-    source_builtin!("fino:data/dataset", "data/dataset"),
-    source_builtin!("fino:data/frame", "data/frame"),
-    source_builtin!("fino:data/schema", "data/schema"),
-    source_builtin!("fino:data/sql", "data/sql"),
-    source_builtin!("fino:data/parquet", "data/parquet/index"),
-    source_builtin!("internal:data/parquet/types", "data/parquet/types"),
-    source_builtin!("internal:data/parquet/metadata", "data/parquet/metadata"),
-    source_builtin!("internal:data/parquet/schema", "data/parquet/schema"),
-    source_builtin!("internal:data/parquet/nested", "data/parquet/nested"),
-    source_builtin!("internal:data/parquet/convert", "data/parquet/convert"),
-    source_builtin!("internal:data/parquet/levels", "data/parquet/levels"),
-    source_builtin!("internal:data/parquet/encoding", "data/parquet/encoding"),
-    source_builtin!("internal:data/parquet/delta", "data/parquet/delta"),
-    source_builtin!(
-        "internal:data/parquet/compression",
-        "data/parquet/compression"
-    ),
-    source_builtin!(
-        "internal:data/parquet/column-reader",
-        "data/parquet/column-reader"
-    ),
-    source_builtin!("internal:data/parquet/reader", "data/parquet/reader"),
-    source_builtin!("internal:data/parquet/writer", "data/parquet/writer"),
-    // ml
-    source_builtin!("fino:ml/metrics", "ml/metrics/index"),
-    source_builtin!("fino:ml/vector", "ml/vector"),
-    source_builtin!("internal:ml/metrics/shared", "ml/metrics/shared"),
-    source_builtin!("internal:ml/metrics/confusion", "ml/metrics/confusion"),
-    source_builtin!(
-        "internal:ml/metrics/classification",
-        "ml/metrics/classification"
-    ),
-    source_builtin!("internal:ml/metrics/regression", "ml/metrics/regression"),
-    source_builtin!("internal:ml/metrics/ranking", "ml/metrics/ranking"),
-    source_builtin!("internal:ml/metrics/calibration", "ml/metrics/calibration"),
-    source_builtin!("internal:ml/metrics/similarity", "ml/metrics/similarity"),
-    source_builtin!("internal:ml/metrics/streaming", "ml/metrics/streaming"),
-    source_builtin!("fino:model/hub", "model/hub"),
-    source_builtin!("internal:model/hub/cache", "internal/model/hub/cache"),
-    source_builtin!("internal:model/hub/lockfile", "internal/model/hub/lockfile"),
-    source_builtin!("internal:model/hub/download", "internal/model/hub/download"),
-    source_builtin!("internal:text/stop", "internal/text/stop"),
-    source_builtin!("internal:llm/sampling", "internal/llm/sampling"),
-    source_builtin!("internal:model/source", "internal/model/source"),
-    source_builtin!("fino:text/tokenizer", "text/tokenizer"),
-    source_builtin!(
-        "internal:text/tokenizer/normalized",
-        "internal/text/tokenizer/normalized"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/types",
-        "internal/text/tokenizer/types"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/bytes",
-        "internal/text/tokenizer/bytes"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/normalizers",
-        "internal/text/tokenizer/normalizers"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/pre-tokenizers",
-        "internal/text/tokenizer/pre-tokenizers"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/models",
-        "internal/text/tokenizer/models"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/post-processors",
-        "internal/text/tokenizer/post-processors"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/decoders",
-        "internal/text/tokenizer/decoders"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/added-tokens",
-        "internal/text/tokenizer/added-tokens"
-    ),
-    source_builtin!(
-        "internal:text/tokenizer/tiktoken",
-        "internal/text/tokenizer/tiktoken"
-    ),
-    source_builtin!("fino:format/csv", "format/csv"),
-    source_builtin!("fino:format/flatbuffers", "format/flatbuffers"),
-    source_builtin!("fino:format/protobuf", "format/protobuf"),
-    source_builtin!("internal:metal/compiler", "internal/metal/compiler"),
-    source_builtin!("internal:metal/native", "internal/metal/native"),
-    source_builtin!("internal:metal", "internal/metal/memory"),
-    source_builtin!("internal:objc", "internal/objc/index"),
-    source_builtin!("internal:objc/completion", "internal/objc/completion"),
-    source_builtin!("internal:metal/submit", "internal/metal/submit"),
-    source_builtin!("internal:vulkan", "internal/vulkan/device"),
-    source_builtin!("internal:vulkan/loader", "internal/vulkan/loader"),
-    source_builtin!("internal:vulkan/structs", "internal/vulkan/structs"),
-    source_builtin!("internal:kernel/msl", "internal/kernel/ir/lower/msl"),
-    source_builtin!("internal:kernel/spirv", "internal/kernel/ir/lower/spirv"),
-    source_builtin!("internal:kernel/ir", "internal/kernel/ir/index"),
-    source_builtin!("internal:kernel/ir/types", "internal/kernel/ir/types"),
-    source_builtin!("internal:kernel/ir/builder", "internal/kernel/ir/builder"),
-    source_builtin!("internal:kernel/ir/typing", "internal/kernel/ir/typing"),
-    source_builtin!("internal:kernel/ir/validate", "internal/kernel/ir/validate"),
-    source_builtin!("internal:kernel/key", "internal/kernel/key"),
-    source_builtin!("internal:kernel/layout", "internal/kernel/layout"),
-    source_builtin!("internal:tensor/dtype", "internal/tensor/dtype"),
-    source_builtin!("internal:tensor/shape", "internal/tensor/shape"),
-    source_builtin!("internal:tensor/backend", "internal/tensor/backend"),
-    source_builtin!("internal:tensor/registry", "internal/tensor/registry"),
-    source_builtin!("internal:tensor/pool", "internal/tensor/pool"),
-    source_builtin!("internal:tensor/scope", "internal/tensor/scope"),
-    source_builtin!("internal:tensor/codec", "internal/tensor/codec"),
-    source_builtin!("internal:tensor/reference", "internal/tensor/reference"),
-    source_builtin!("internal:tensor/array", "internal/tensor/array"),
-    source_builtin!("internal:tensor/fusion", "internal/tensor/fusion"),
-    source_builtin!("internal:tensor/graph", "internal/tensor/graph"),
-    source_builtin!("internal:tensor/tensor", "internal/tensor/tensor"),
-    source_builtin!("internal:tensor/ops", "internal/tensor/ops"),
-    source_builtin!("internal:tensor/scalar", "internal/tensor/scalar"),
-    source_builtin!("internal:tensor/dispatch", "internal/tensor/dispatch"),
-    source_builtin!("internal:tensor/movement", "internal/tensor/movement"),
-    source_builtin!("internal:tensor/linalg", "internal/tensor/linalg"),
-    source_builtin!("internal:tensor/quant", "internal/tensor/quant"),
-    source_builtin!(
-        "internal:tensor/quant-reference",
-        "internal/tensor/quant-reference"
-    ),
-    source_builtin!("internal:tensor/create", "internal/tensor/create"),
-    source_builtin!("internal:tensor/autograd", "internal/tensor/autograd"),
-    source_builtin!("internal:tensor/autocast", "internal/tensor/autocast"),
-    source_builtin!("internal:tensor/grads", "internal/tensor/grads"),
-    source_builtin!("internal:tensor/gradcheck", "internal/tensor/gradcheck"),
-    source_builtin!("internal:tensor/random", "internal/tensor/random"),
-    source_builtin!("internal:tensor/update", "internal/tensor/update"),
-    source_builtin!("internal:tensor/blas", "internal/tensor/blas"),
-    source_builtin!("internal:tensor/quant-wasm", "internal/tensor/quant-wasm"),
-    source_builtin!("internal:tensor/cpu-simd", "internal/tensor/cpu-simd"),
-    source_builtin!("internal:tensor/attention", "internal/tensor/attention"),
-    source_builtin!(
-        "internal:tensor/attention-reference",
-        "internal/tensor/attention-reference"
-    ),
-    source_builtin!(
-        "internal:tensor/attention-wasm",
-        "internal/tensor/attention-wasm"
-    ),
-    source_builtin!("internal:wasm/writer", "internal/wasm/writer"),
-    source_builtin!("internal:wasm/arena", "internal/wasm/arena"),
-    source_builtin!("internal:wasm/pool-protocol", "internal/wasm/pool-protocol"),
-    source_builtin!("internal:wasm/pool", "internal/wasm/pool"),
-    source_builtin!("internal:wasm/pool-worker", "internal/wasm/pool-worker"),
-    source_builtin!("internal:tensor/conformance", "internal/tensor/conformance"),
-    source_builtin!(
-        "internal:tensor/nn/parameter",
-        "internal/tensor/nn/parameter"
-    ),
-    source_builtin!("internal:tensor/nn/module", "internal/tensor/nn/module"),
-    source_builtin!("internal:tensor/nn/init", "internal/tensor/nn/init"),
-    source_builtin!(
-        "internal:tensor/nn/functional",
-        "internal/tensor/nn/functional"
-    ),
-    source_builtin!("internal:tensor/nn/layers", "internal/tensor/nn/layers"),
-    source_builtin!(
-        "internal:tensor/optim/optimizer",
-        "internal/tensor/optim/optimizer"
-    ),
-    source_builtin!("internal:tensor/optim/rules", "internal/tensor/optim/rules"),
-    source_builtin!("internal:tensor/optim/clip", "internal/tensor/optim/clip"),
-    source_builtin!(
-        "internal:tensor/optim/scaler",
-        "internal/tensor/optim/scaler"
-    ),
-    source_builtin!(
-        "internal:tensor/optim/schedule",
-        "internal/tensor/optim/schedule"
-    ),
-    source_builtin!("internal:tensor/safetensors", "internal/tensor/safetensors"),
-    source_builtin!("internal:tensor/io", "internal/tensor/io"),
-    source_builtin!("internal:tensor/checkpoint", "internal/tensor/checkpoint"),
-    source_builtin!("internal:llm/errors", "internal/llm/errors"),
-    source_builtin!("internal:llm/files", "internal/llm/files"),
-    source_builtin!("internal:llm/hf", "internal/llm/hf"),
-    source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
-    source_builtin!(
-        "internal:kernel/templates",
-        "internal/kernel/templates/index"
-    ),
-    source_builtin!(
-        "internal:kernel/templates/template",
-        "internal/kernel/templates/template"
-    ),
-    source_builtin!(
-        "internal:kernel/templates/elementwise",
-        "internal/kernel/templates/elementwise"
-    ),
-    source_builtin!(
-        "internal:kernel/templates/structural",
-        "internal/kernel/templates/structural"
-    ),
-    source_builtin!(
-        "internal:kernel/templates/lines",
-        "internal/kernel/templates/lines"
-    ),
-    source_builtin!(
-        "internal:kernel/templates/reduce",
-        "internal/kernel/templates/reduce"
-    ),
-    source_builtin!(
-        "internal:kernel/templates/gemm",
-        "internal/kernel/templates/gemm"
-    ),
-    source_builtin!("internal:gpu/held", "internal/gpu/held"),
-    source_builtin!("internal:gpu/driver", "internal/gpu/driver"),
-    source_builtin!("internal:gpu/fake", "internal/gpu/fake"),
-    source_builtin!("internal:gpu/cache", "internal/gpu/cache"),
-    source_builtin!("internal:gpu/unified", "internal/gpu/unified"),
-    source_builtin!("internal:gpu/metal", "internal/gpu/metal"),
-    source_builtin!("internal:gpu/vulkan", "internal/gpu/vulkan"),
-    source_builtin!("internal:gpu/backend", "internal/gpu/backend"),
-    source_builtin!("internal:spirv", "internal/spirv/index"),
-    source_builtin!("internal:spirv/writer", "internal/spirv/writer"),
-    source_builtin!("internal:spirv/opcodes", "internal/spirv/opcodes"),
-    source_builtin!("internal:spirv/module", "internal/spirv/module"),
-    source_builtin!("internal:spirv/disasm", "internal/spirv/disasm"),
-    source_builtin!("internal:spirv/reflect", "internal/spirv/reflect"),
-    source_builtin!("internal:format/thrift", "internal/format/thrift/index"),
-    source_builtin!(
-        "internal:format/thrift/types",
-        "internal/format/thrift/types"
-    ),
-    source_builtin!("internal:format/thrift/io", "internal/format/thrift/io"),
-    source_builtin!(
-        "internal:format/thrift/protocol",
-        "internal/format/thrift/protocol"
-    ),
-    source_builtin!(
-        "internal:format/thrift/binary",
-        "internal/format/thrift/binary"
-    ),
-    source_builtin!(
-        "internal:format/thrift/compact",
-        "internal/format/thrift/compact"
-    ),
-    source_builtin!("internal:format/thrift/json", "internal/format/thrift/json"),
-    source_builtin!(
-        "internal:format/thrift/value",
-        "internal/format/thrift/value"
-    ),
-    source_builtin!("fino:format/gguf", "format/gguf"),
-    source_builtin!(
-        "internal:format/gguf/container",
-        "internal/format/gguf/container"
-    ),
-    source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
-    source_builtin!("fino:format/jinja", "format/jinja"),
-    source_builtin!("internal:format/jinja/lex", "internal/format/jinja/lex"),
-    source_builtin!("internal:format/jinja/parse", "internal/format/jinja/parse"),
-    source_builtin!(
-        "internal:format/jinja/evaluate",
-        "internal/format/jinja/evaluate"
-    ),
-    source_builtin!("internal:llm/vocab", "internal/llm/vocab"),
-    source_builtin!("internal:llm/spec", "internal/llm/spec"),
-    source_builtin!("internal:llm/registry", "internal/llm/registry"),
-    source_builtin!("internal:llm/gguf-spec", "internal/llm/gguf-spec"),
-    source_builtin!("internal:llm/hf-spec", "internal/llm/hf-spec"),
-    source_builtin!("internal:llm/blocks", "internal/llm/blocks"),
-    source_builtin!("internal:llm/decoder", "internal/llm/decoder"),
-    source_builtin!("internal:llm/llama", "internal/llm/llama"),
-    source_builtin!("internal:llm/generate", "internal/llm/generate"),
-    source_builtin!("internal:llm/engine", "internal/llm/engine"),
-    source_builtin!("fino:format/typescript", "format/typescript"),
-    source_builtin!("fino:format/toml", "format/toml"),
-    source_builtin!("fino:format/xml", "format/xml"),
-    source_builtin!("internal:format/xml", "internal/format/xml"),
-    source_builtin!("fino:format/yaml", "format/yaml"),
-    // test
-    source_builtin!("fino:test/assert", "test/assert"),
-    source_builtin!("fino:test/test", "test/test"),
-    source_builtin!("fino:test/bench", "test/bench"),
-    source_builtin!("fino:test/pty", "test/pty"),
-    source_builtin!("fino:bench", "test/bench"),
-    source_builtin!("fino:test/mock", "test/mock"),
-    source_builtin!("fino:test/sim", "test/sim"),
-    // util
-    source_builtin!("fino:compress", "compress"),
-    source_builtin!("fino:process/argv", "process/argv"),
-    source_builtin!("fino:tty/prompt", "tty/prompt"),
-    source_builtin!("fino:context/topic", "context/topic"),
-    source_builtin!("fino:jsonrpc", "jsonrpc"),
-    source_builtin!("fino:jsonrpc/transport", "jsonrpc/transport"),
-    source_builtin!("fino:workflow", "workflow"),
-    source_builtin!("fino:task", "task"),
-    source_builtin!("fino:task/durable", "task/durable"),
-    source_builtin!("fino:load", "load"),
-    // orchestrator + jobs
-    source_builtin!("internal:orchestrator", "internal/orchestrator/index"),
-    source_builtin!(
-        "internal:scheduler/bootstrap",
-        "internal/scheduler/bootstrap"
-    ),
-    source_builtin!("internal:scheduler/reactor", "internal/scheduler/reactor"),
-    source_builtin!(
-        "internal:scheduler/readiness",
-        "internal/scheduler/readiness"
-    ),
-    source_builtin!("internal:jobs/cron", "internal/jobs/cron"),
-    source_builtin!("internal:jobs/store", "internal/jobs/store"),
-    source_builtin!("internal:jobs/runner", "internal/jobs/runner"),
-    source_builtin!("internal:jobs/service", "internal/jobs/service"),
-    source_builtin!("internal:jobs/control", "internal/jobs/control"),
-    source_builtin!("fino:jobs", "jobs"),
-    // ai
-    source_builtin!("fino:ai", "ai"),
-    source_builtin!("fino:ai/model", "ai/model"),
-    source_builtin!("fino:ai/model/anthropic", "ai/model/anthropic"),
-    source_builtin!("fino:ai/model/local", "ai/model/local"),
-    source_builtin!("fino:ai/model/openai", "ai/model/openai"),
-    source_builtin!("fino:ai/context", "ai/context"),
-    source_builtin!("fino:ai/tool", "ai/tool"),
-    source_builtin!("fino:ai/runtime", "ai/runtime"),
-    source_builtin!("fino:ai/budget", "ai/budget"),
-    source_builtin!("fino:ai/gateway", "ai/gateway"),
-    source_builtin!("fino:ai/sandbox", "ai/sandbox"),
-    source_builtin!("fino:ai/tools", "ai/tools"),
-    source_builtin!("fino:ai/threads", "ai/threads"),
-    source_builtin!("fino:ai/subagents", "ai/subagents"),
-    source_builtin!("fino:ai/agent-workflow", "ai/agent-workflow"),
-    source_builtin!("fino:ai/realm-agent", "ai/realm-agent"),
-    source_builtin!("fino:ai/cache", "ai/cache"),
-    source_builtin!("fino:ai/agent", "ai/agent"),
-    source_builtin!("fino:ai/memory", "ai/memory"),
-    source_builtin!("fino:ai/session", "ai/session"),
-    source_builtin!("fino:ai/skill", "ai/skill"),
-    source_builtin!("fino:ai/eval", "ai/eval"),
-    source_builtin!("fino:ai/mcp", "ai/mcp"),
-    source_builtin!("fino:ai/acp", "ai/acp"),
-    source_builtin!("internal:ai/acp/client", "ai/acp/client"),
-    source_builtin!("internal:ai/acp/codec", "ai/acp/codec"),
-    source_builtin!("internal:ai/acp/schema", "ai/acp/schema"),
-    source_builtin!("internal:ai/acp/server", "ai/acp/server"),
-    source_builtin!("internal:ai/acp/storage", "ai/acp/storage"),
-    source_builtin!("internal:ai/acp/transport", "ai/acp/transport"),
-    source_builtin!("internal:ai/shared", "ai/shared"),
-    source_builtin!("internal:ai/model/local-runtime", "ai/model/local-runtime"),
-    source_builtin!("internal:ai/telemetry-topics", "ai/telemetry-topics"),
-    source_builtin!("internal:ai/define-tool", "ai/define-tool"),
-    source_builtin!("internal:ai/runtime", "ai/runtime-internal"),
-    source_builtin!("internal:ai/model/anthropic", "ai/model/anthropic"),
-    source_builtin!("internal:ai/model/local", "ai/model/local"),
-    source_builtin!("internal:ai/model/openai", "ai/model/openai"),
-    // profiler
-    (
-        "fino:profiler",
-        BuiltinKind::Synthetic(profiler::create_module),
-    ),
 ];
+
+/// Source builtins derived from `js/` by `build.rs`, sorted by specifier.
+static SOURCE_BUILTINS: &[BuiltinEntry] = include!(concat!(env!("OUT_DIR"), "/builtin_sources.rs"));
+
+fn all_builtins() -> impl Iterator<Item = &'static BuiltinEntry> {
+    EXPLICIT_BUILTINS.iter().chain(SOURCE_BUILTINS.iter())
+}
+
+fn find_builtin(spec: &str) -> Option<&'static BuiltinEntry> {
+    if let Some(entry) = EXPLICIT_BUILTINS.iter().find(|(s, _)| *s == spec) {
+        return Some(entry);
+    }
+    SOURCE_BUILTINS
+        .binary_search_by_key(&spec, |(s, _)| *s)
+        .ok()
+        .map(|idx| &SOURCE_BUILTINS[idx])
+}
 
 /// Specifier → virtual source path lookup, derived from the BUILTINS table.
 ///
@@ -1373,7 +187,7 @@ fn builtin_source_path(spec: &str) -> Option<&'static str> {
         // Entries registered outside the BUILTINS slice (e.g. internal/main.mjs
         // compiled inline in runtime.rs and re-registered as "internal:main").
         m.insert("internal:main", "internal/main");
-        for (specifier, kind) in BUILTINS {
+        for (specifier, kind) in all_builtins() {
             if let BuiltinKind::Source { path, .. } = kind {
                 m.insert(specifier, path);
             }
@@ -1416,7 +230,7 @@ fn resolve_builtin_relative(referrer_spec: &str, specifier: &str) -> Option<&'st
     base.pop();
     let resolved = normalize_builtin_path(&base.join(strip_builtin_extension(specifier)));
 
-    BUILTINS.iter().find_map(|(candidate, _)| {
+    all_builtins().find_map(|(candidate, _)| {
         if builtin_source_path(candidate) == Some(resolved.as_str()) {
             Some(*candidate)
         } else {
@@ -1993,8 +807,7 @@ fn builtin_sources(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let sources: Vec<(&str, &str)> = BUILTINS
-        .iter()
+    let sources: Vec<(&str, &str)> = all_builtins()
         .filter_map(|(specifier, kind)| match kind {
             BuiltinKind::Source { path, .. } => Some((*specifier, *path)),
             BuiltinKind::Synthetic(_) => None,
@@ -2010,13 +823,10 @@ fn builtin_source_map(
     mut rv: v8::ReturnValue,
 ) {
     let specifier = args.get(0).to_rust_string_lossy(scope);
-    let json = BUILTINS
-        .iter()
-        .find_map(|(candidate, kind)| match kind {
-            BuiltinKind::Source { source_map_url, .. } if *candidate == specifier => {
-                Some(*source_map_url)
-            }
-            _ => None,
+    let json = find_builtin(&specifier)
+        .and_then(|(_, kind)| match kind {
+            BuiltinKind::Source { source_map_url, .. } => Some(*source_map_url),
+            BuiltinKind::Synthetic(_) => None,
         })
         .and_then(crate::state::source_map_json_from_data_url);
     match json.and_then(|json| v8::String::new(scope, &json)) {
@@ -2554,8 +1364,7 @@ pub(crate) fn module_identity(st: &crate::state::FinoState, script_id: i32) -> O
 
 /// The I/O families with a registered fail-closed `internal:guest/io/*` builtin.
 pub(crate) fn guest_io_families() -> Vec<&'static str> {
-    BUILTINS
-        .iter()
+    all_builtins()
         .filter_map(|(spec, _)| spec.strip_prefix("internal:guest/io/"))
         .collect()
 }
@@ -3483,10 +2292,7 @@ fn load_with_directive<'s>(
                     scope.throw_exception(exc);
                     return None;
                 }
-                match BUILTINS
-                    .iter()
-                    .find(|(candidate, _)| *candidate == module_specifier.as_str())
-                {
+                match find_builtin(module_specifier.as_str()) {
                     Some((
                         _,
                         BuiltinKind::Source {
@@ -3603,7 +2409,7 @@ fn load_registered_builtin<'s>(
     // throw: returning None with no pending exception makes every downstream
     // rejection carry `undefined`, which names nothing and reads as success to
     // callers that test the error value.
-    let Some(entry) = BUILTINS.iter().find(|(s, _)| *s == spec) else {
+    let Some(entry) = find_builtin(spec) else {
         let from = from
             .map(|f| format!(" imported from '{f}'"))
             .unwrap_or_default();
@@ -4035,7 +2841,8 @@ fn throw_loader_error(scope: &mut v8::PinScope, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        checked_fs_path, effective_directive, lexical_fs_candidates, pathconf_result_folds_case,
+        BuiltinKind, EXPLICIT_BUILTINS, SOURCE_BUILTINS, builtin_source_path, checked_fs_path,
+        effective_directive, find_builtin, lexical_fs_candidates, pathconf_result_folds_case,
         subtree_blocked, subtree_blocked_with_layers,
     };
     use crate::state::{ImportDirective, ImportPattern, ImportRule};
@@ -4235,5 +3042,90 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn generated_source_builtins_preserve_invariants() {
+        assert!(
+            SOURCE_BUILTINS.len() > 600,
+            "expected hundreds of generated source builtins, found {}",
+            SOURCE_BUILTINS.len()
+        );
+
+        // SOURCE_BUILTINS must be strictly sorted by specifier so binary search
+        // and deterministic builds stay valid.
+        for pair in SOURCE_BUILTINS.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "SOURCE_BUILTINS out of order or duplicate: {:?} >= {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+
+        // No overlap between explicit and generated builtin tables.
+        for (explicit_spec, _) in EXPLICIT_BUILTINS {
+            assert!(
+                SOURCE_BUILTINS
+                    .binary_search_by_key(explicit_spec, |(s, _)| *s)
+                    .is_err(),
+                "explicit builtin {explicit_spec:?} duplicated in SOURCE_BUILTINS"
+            );
+            assert!(find_builtin(explicit_spec).is_some());
+        }
+
+        // Every generated entry uses a valid scheme, keeps js/internal/* private,
+        // excludes internal:main (compiled inline), and is found via find_builtin.
+        for (spec, kind) in SOURCE_BUILTINS {
+            assert!(
+                spec.starts_with("fino:") || spec.starts_with("internal:"),
+                "unexpected builtin scheme: {spec:?}"
+            );
+            assert_ne!(*spec, "internal:main");
+            assert!(find_builtin(spec).is_some());
+            match kind {
+                BuiltinKind::Source { path, .. } => {
+                    if path.starts_with("internal/") {
+                        assert!(
+                            spec.starts_with("internal:"),
+                            "js/{path} leaked into public fino:* surface as {spec:?}"
+                        );
+                    }
+                }
+                BuiltinKind::Synthetic(_) => {
+                    panic!("SOURCE_BUILTINS must only contain source builtins: {spec:?}");
+                }
+            }
+        }
+
+        // Spot-check key public/internal boundaries, index barrels, and aliases.
+        assert_eq!(builtin_source_path("fino:file"), Some("file/fs"));
+        assert_eq!(builtin_source_path("fino:realm"), Some("realm/index"));
+        assert_eq!(builtin_source_path("fino:net/http"), Some("net/http"));
+        assert_eq!(
+            builtin_source_path("fino:net/http/eventsource"),
+            Some("globals/eventsource")
+        );
+        assert_eq!(
+            builtin_source_path("internal:net/http/wire"),
+            Some("net/http/index")
+        );
+        assert_eq!(
+            builtin_source_path("internal:net/http/h2"),
+            Some("net/http/h2")
+        );
+        assert_eq!(
+            builtin_source_path("fino:data/arrow/cdata"),
+            Some("data/arrow/cdata")
+        );
+        assert_eq!(builtin_source_path("fino:bench"), Some("test/bench"));
+        assert_eq!(builtin_source_path("fino:test/bench"), Some("test/bench"));
+        assert_eq!(
+            builtin_source_path("internal:runtime/loop-backend"),
+            Some("internal/runtime/loop-backend")
+        );
+        assert!(find_builtin("fino:profiler").is_some());
+        assert!(find_builtin("fino:net/http/h2").is_none());
+        assert!(find_builtin("fino:net/http/driver").is_none());
     }
 }

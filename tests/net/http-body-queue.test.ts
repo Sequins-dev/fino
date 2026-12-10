@@ -1,6 +1,5 @@
 import { describe, it } from 'fino:test/test';
 import { HttpBodyQueue, HttpStreamError } from 'internal:net/http/stream';
-import { H3BodyQueue } from 'internal:net/http/h3/body-queue';
 
 const bytes = (n: number) => new Uint8Array(n);
 
@@ -11,10 +10,6 @@ async function collect(body: AsyncIterable<Uint8Array>): Promise<number[]> {
 }
 
 describe('HttpBodyQueue', () => {
-  it('is the queue HTTP/3 bodies use', (t) => {
-    t.equal(H3BodyQueue, HttpBodyQueue);
-  });
-
   it('buffers chunks, counts bytes, and resolves closed at EOF', async (t) => {
     const body = new HttpBodyQueue();
     t.ok(body.push(bytes(3)));

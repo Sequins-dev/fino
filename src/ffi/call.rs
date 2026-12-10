@@ -12,6 +12,8 @@ use libffi::middle::{Arg, Ret, arg};
 use libffi::middle::{Cif, CodePtr};
 use smallvec::SmallVec;
 
+use crate::v8util;
+
 /// Everything a background thread needs to execute one async FFI call.
 /// Declared as a named struct (not a tuple) to prevent the compiler from
 /// decomposing it and exposing the non-Send inner types to the `Send` check.
@@ -82,16 +84,14 @@ pub fn ffi_call<'s>(
     scratch: &mut CallScratch,
 ) -> Option<v8::Local<'s, v8::Value>> {
     if js_args.len() != symbol.param_types.len() {
-        let msg = v8::String::new(
+        v8util::throw_type_error(
             scope,
             &format!(
                 "Expected {} argument(s), got {}",
                 symbol.param_types.len(),
                 js_args.len()
             ),
-        )?;
-        let exc = v8::Exception::type_error(scope, msg);
-        scope.throw_exception(exc);
+        );
         return None;
     }
 
@@ -208,9 +208,7 @@ fn js_to_native<'s>(
             }
         }
         NativeType::Void => {
-            let msg = v8::String::new(scope, "'void' cannot be used as a parameter type")?;
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
+            v8util::throw_type_error(scope, "'void' cannot be used as a parameter type");
             return None;
         }
     })
@@ -339,16 +337,14 @@ pub fn ffi_call_async<'s>(
     js_args: &[v8::Local<'s, v8::Value>],
 ) -> Option<v8::Local<'s, v8::Promise>> {
     if js_args.len() != symbol.param_types.len() {
-        let msg = v8::String::new(
+        v8util::throw_type_error(
             scope,
             &format!(
                 "Expected {} argument(s), got {}",
                 symbol.param_types.len(),
                 js_args.len()
             ),
-        )?;
-        let exc = v8::Exception::type_error(scope, msg);
-        scope.throw_exception(exc);
+        );
         return None;
     }
 
@@ -377,9 +373,7 @@ pub fn ffi_call_async<'s>(
     let (completions, wake_write) = match crate::async_rt::completion_handle() {
         Some(h) => h,
         None => {
-            let msg = v8::String::new(scope, "async FFI: runtime not initialised")?;
-            let exc = v8::Exception::error(scope, msg);
-            scope.throw_exception(exc);
+            v8util::throw_error(scope, "async FFI: runtime not initialised");
             return None;
         }
     };
@@ -600,12 +594,10 @@ fn js_buffer_ptr<'s>(
             let offset = ta.byte_offset();
             (ta.buffer(scope)?, offset)
         } else {
-            let msg = v8::String::new(
+            v8util::throw_type_error(
                 scope,
                 "Expected an ArrayBuffer or TypedArray for 'buffer' argument",
-            )?;
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
+            );
             return None;
         };
 
@@ -640,21 +632,17 @@ fn js_struct_bytes<'s>(
         } else if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(val) {
             (abv.data() as *const u8, abv.byte_length())
         } else {
-            let msg = v8::String::new(
+            v8util::throw_type_error(
                 scope,
                 "Expected an ArrayBuffer or TypedArray for struct argument",
-            )?;
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
+            );
             return None;
         };
     if available < size {
-        let msg = v8::String::new(
+        v8util::throw_type_error(
             scope,
             "Struct argument buffer is smaller than the declared struct size",
-        )?;
-        let exc = v8::Exception::type_error(scope, msg);
-        scope.throw_exception(exc);
+        );
         return None;
     }
     let mut out = vec![0u8; size];
@@ -776,12 +764,10 @@ unsafe fn dispatch_and_convert<'s>(
             ab.into()
         }
         NativeType::Buffer => {
-            let msg = v8::String::new(
+            v8util::throw_type_error(
                 scope,
                 "'buffer' cannot be used as a return type; use 'pointer' instead",
-            )?;
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
+            );
             return None;
         }
     })

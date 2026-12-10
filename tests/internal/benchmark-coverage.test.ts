@@ -1,14 +1,20 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
+import { builtinSources } from 'internal:loader-hooks';
 const fs = new DiskFileSystem();
 const textDecoder = new TextDecoder();
 async function readText(path: string): Promise<string> {
   return textDecoder.decode(await fs.readFile(path));
 }
-function publicBuiltins(source: string): string[] {
+function publicBuiltins(loaderSource: string): string[] {
   const specs = new Set<string>();
+  for (const [spec] of builtinSources()) {
+    if (spec.startsWith('fino:')) specs.add(spec);
+  }
+  const explicitBlock =
+    /static\s+EXPLICIT_BUILTINS:[^=]+=\s*&\[([\s\S]*?)\];/.exec(loaderSource)?.[1] ?? '';
   const re = /"(?<spec>fino:[^"]+)"/g;
-  for (const match of source.matchAll(re)) {
+  for (const match of explicitBlock.matchAll(re)) {
     const spec = match.groups?.spec;
     if (spec) specs.add(spec);
   }

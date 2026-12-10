@@ -19,7 +19,7 @@ import type {
 } from 'fino:ai/model/local';
 import { openGguf, type GgufFile } from 'fino:format/gguf';
 import { Session, type FinishReason } from 'internal:llm/generate';
-import { LlamaModel } from 'internal:llm/llama';
+import { DecoderModel } from 'internal:llm/decoder';
 import { ggufVocab } from 'internal:llm/vocab';
 import { reactorPoolStats } from 'internal:scheduler-native';
 import { CpuSimdBackend } from 'internal:tensor/cpu-simd';
@@ -34,7 +34,7 @@ const AUTO_THREADS = 4;
 interface Handle {
   readonly file: GgufFile;
   readonly backend: CpuSimdBackend;
-  readonly model: LlamaModel;
+  readonly model: DecoderModel;
   readonly session: Session;
 }
 
@@ -88,11 +88,11 @@ export function finoEngineBindings(): LocalLlamaBindings {
       }
       const file = await openGguf(path);
       let backend: CpuSimdBackend | null = null;
-      let model: LlamaModel | null = null;
+      let model: DecoderModel | null = null;
       try {
         const vocab = ggufVocab(file.metadata);
         backend = new CpuSimdBackend(0, { threads: engineThreads(options.threads) });
-        model = await LlamaModel.load(file, backend);
+        model = await DecoderModel.load(file, backend);
         // Without a requested size the session picks its default, clamped to a
         // sliding window shorter than it (Phi-3-mini's 2047).
         const { contextSize } = options;

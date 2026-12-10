@@ -4,8 +4,8 @@
  * This module exposes the runtime's nghttp2-backed HTTP/2 availability so that
  * internal wiring and tests can branch on whether the platform supports the
  * protocol. It carries no request/response logic itself; the actual H2 server
- * and client drivers live in `internal:net/http/h2/server` and
- * `internal:net/http/h2/client` and are selected automatically.
+ * and pooled client drivers live in `internal:net/http/h2/server` and
+ * `internal:net/http/pool` and are selected automatically.
  *
  * HTTP/2 is chosen by the server for prior-knowledge h2c, h2c upgrades, and TLS
  * ALPN `h2`, and by `fetch()` when a pooled HTTPS connection negotiates `h2`.
@@ -22,9 +22,9 @@
  * Current limits worth knowing: HTTP/2 server push is not exposed and
  * PUSH_PROMISE h2spec cases are outside this baseline; h2spec section 6.9 is
  * covered by deterministic local flow-control tests because h2spec v2.6 does
- * not emit reliable JUnit for that section. H2 server, one-shot client, and
- * pooled client responses all stream bodies through the shared bounded HTTP
- * stream queue; pooled request uploads are still materialized before sending.
+ * not emit reliable JUnit for that section. H2 server and pooled client
+ * responses both stream bodies through the shared bounded HTTP stream queue;
+ * pooled request uploads are still materialized before sending.
  *
  * ```ts no_run
  * import { h2Available, h2Version } from 'internal:net/http/h2';

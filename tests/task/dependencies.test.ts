@@ -8,6 +8,7 @@
  */
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
+import { builtinSources } from 'internal:loader-hooks';
 
 const fs = new DiskFileSystem();
 const repo = new URL('../../', import.meta.url).pathname;
@@ -26,10 +27,11 @@ function stripComments(source: string): string {
 
 describe('fino:task dependencies', () => {
   it('reaches no AI module through value imports', async (t) => {
-    const loader = await text('src/loader.rs');
     const paths = new Map<string, string>();
-    for (const match of loader.matchAll(/source_builtin!\("([^"]+)",\s*"([^"]+)"\)/g))
-      paths.set(match[1]!, `js/${match[2]}.ts`);
+    for (const [specifier, relPath] of builtinSources()) {
+      if (specifier === 'internal:runtime/loop-backend') continue;
+      paths.set(specifier, `js/${relPath}.ts`);
+    }
     const seen = new Set<string>();
     const pending = ['fino:task'];
     const reachedAi: string[] = [];

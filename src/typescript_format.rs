@@ -20,6 +20,8 @@ use oxc_transformer::{JsxOptions, TransformOptions, Transformer, TypeScriptOptio
 use serde::Serialize;
 use v8;
 
+use crate::v8util;
+
 pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Module> {
     let export_names: Vec<v8::Local<v8::String>> = ["parse", "transpile", "format", "lint"]
         .iter()
@@ -34,22 +36,10 @@ fn eval_steps<'a>(
     module: v8::Local<'a, v8::Module>,
 ) -> Option<v8::Local<'a, v8::Value>> {
     v8::callback_scope!(unsafe let scope, context);
-    let tmpl = v8::FunctionTemplate::new(scope, parse_callback);
-    let func = tmpl.get_function(scope)?;
-    let key = v8::String::new(scope, "parse")?;
-    module.set_synthetic_module_export(scope, key, func.into())?;
-    let tmpl = v8::FunctionTemplate::new(scope, transpile_callback);
-    let func = tmpl.get_function(scope)?;
-    let key = v8::String::new(scope, "transpile")?;
-    module.set_synthetic_module_export(scope, key, func.into())?;
-    let tmpl = v8::FunctionTemplate::new(scope, format_callback);
-    let func = tmpl.get_function(scope)?;
-    let key = v8::String::new(scope, "format")?;
-    module.set_synthetic_module_export(scope, key, func.into())?;
-    let tmpl = v8::FunctionTemplate::new(scope, lint_callback);
-    let func = tmpl.get_function(scope)?;
-    let key = v8::String::new(scope, "lint")?;
-    module.set_synthetic_module_export(scope, key, func.into())?;
+    crate::set_fn!(scope, module, "parse", parse_callback);
+    crate::set_fn!(scope, module, "transpile", transpile_callback);
+    crate::set_fn!(scope, module, "format", format_callback);
+    crate::set_fn!(scope, module, "lint", lint_callback);
     Some(v8::undefined(scope).into())
 }
 
@@ -148,8 +138,6 @@ fn set_json_result(
     }
 }
 
-use crate::v8util;
-
 #[derive(Default)]
 struct ParseOptions {
     filename: Option<String>,
@@ -171,10 +159,10 @@ fn parse_options(
         return options;
     };
 
-    if let Some(filename) = get_string_property(scope, object, "filename") {
+    if let Some(filename) = v8util::get_object_string(scope, object, "filename") {
         options.filename = Some(filename);
     }
-    if let Some(source_type) = get_string_property(scope, object, "sourceType") {
+    if let Some(source_type) = v8util::get_object_string(scope, object, "sourceType") {
         options.source_type = Some(source_type);
     }
     if let Some(tokens) = get_bool_property(scope, object, "tokens") {
@@ -184,21 +172,6 @@ fn parse_options(
         options.fix = fix;
     }
     options
-}
-
-fn get_string_property(
-    scope: &mut v8::PinScope,
-    object: v8::Local<v8::Object>,
-    name: &str,
-) -> Option<String> {
-    let key = v8::String::new(scope, name)?;
-    let value = object.get(scope, key.into())?;
-    if value.is_null_or_undefined() {
-        return None;
-    }
-    value
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
 }
 
 fn get_bool_property(
