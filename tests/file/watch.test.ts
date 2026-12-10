@@ -368,4 +368,35 @@ describe('Watcher', () => {
     t.equal(peakVnodes, 0, 'a closed watcher arms no further vnode watches');
     t.equal(peakInstalls, 0, 'and leaves no unacknowledged installs behind');
   });
+  it('drains events queued before close() and closes cleanly on for-await break', async (t) => {
+    const path = TEST_DIR + '/drain-and-break.txt';
+    await writeText(fs, path, 'v0');
+    const watcher = new Watcher();
+    await watcher.watch(path);
+    await writeText(fs, path, 'v1');
+    // Give the backend a moment to deliver the event into the Channel before closing.
+    await delay(50);
+    watcher.close();
+    const drained: WatchEvent[] = [];
+    for await (const event of watcher) drained.push(event);
+    t.ok(drained.length >= 1, 'events queued before close() are drained before EOF');
+    t.ok(
+      drained.every((e) => e.path === path),
+      'drained events identify the watched path',
+    );
+
+    const breaking = new Watcher();
+    await breaking.watch(path);
+    await writeText(fs, path, 'v2');
+    let seen = 0;
+    for await (const event of breaking) {
+      if (event.path === path) {
+        seen++;
+        break;
+      }
+    }
+    t.equal(seen, 1, 'observed event before breaking out of for-await');
+    t.throws(() => breaking.watch(path), /closed/, 'breaking out of for-await closes the watcher');
+    await fs.unlink(path);
+  });
 });

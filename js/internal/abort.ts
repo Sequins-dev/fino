@@ -325,6 +325,8 @@ interface SharedFlight<T> {
 export interface SharedOperationOptions {
   /** Keep a successful result for later joins instead of running again. Default true. */
   cache?: boolean;
+  /** Invoked when an active operation settles without caching, is abandoned, or is aborted. */
+  onIdle?: () => void;
 }
 
 /**
@@ -339,11 +341,13 @@ export interface SharedOperationOptions {
  */
 export class SharedOperation<T> {
   readonly #cache: boolean;
+  readonly #onIdle: (() => void) | null;
   #flight: SharedFlight<T> | null = null;
   #value: Promise<T> | null = null;
 
   constructor(options: SharedOperationOptions = {}) {
     this.#cache = options.cache ?? true;
+    this.#onIdle = options.onIdle ?? null;
   }
 
   /** Whether an operation is in flight or a cached result is available. */
@@ -390,9 +394,11 @@ export class SharedOperation<T> {
 
   /** Abort the operation in flight, if any, and forget any cached result. */
   abort(reason: unknown): void {
+    const wasActive = this.active;
     const flight = this.#flight;
     this.#flight = null;
     this.#value = null;
+    if (wasActive) this.#onIdle?.();
     flight?.abort(reason);
   }
 
@@ -404,9 +410,12 @@ export class SharedOperation<T> {
         if (this.#flight !== flight) return;
         this.#flight = null;
         if (this.#cache) this.#value = Promise.resolve(value);
+        else this.#onIdle?.();
       },
       () => {
-        if (this.#flight === flight) this.#flight = null;
+        if (this.#flight !== flight) return;
+        this.#flight = null;
+        this.#onIdle?.();
       },
     );
     return flight;
@@ -418,12 +427,34 @@ export class SharedOperation<T> {
       flight.pinned = true;
       return flight.promise;
     }
-    return withAbort(() => flight.promise, signal).catch((error: unknown) => {
-      if (signal.aborted && --flight.waiters === 0 && !flight.pinned && this.#flight === flight) {
-        this.#flight = null;
-        flight.abort(signal.reason);
-      }
-      throw error;
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const dispose = onAbort(signal, (reason) => {
+        if (settled) return;
+        settled = true;
+        flight.waiters--;
+        if (flight.waiters === 0 && !flight.pinned && this.#flight === flight) {
+          this.#flight = null;
+          this.#onIdle?.();
+          flight.abort(reason);
+        }
+        reject(reason);
+      });
+      if (settled) return;
+      flight.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          dispose();
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          dispose();
+          reject(error);
+        },
+      );
     });
   }
 }

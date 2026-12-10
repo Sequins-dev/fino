@@ -63,6 +63,7 @@
 import { lib, cstr, isDarwin, O_RDONLY } from '../internal/file/bindings.ts';
 import { DiskFileSystem } from './fs.ts';
 import * as loopMod from '../internal/runtime/loop.ts';
+import { Channel } from 'internal:stream';
 import {
   inotifyInit,
   inotifyAddWatch,
@@ -236,22 +237,14 @@ export class Watcher {
    * @internal
    */
   #closed = false;
-  // Pending events waiting to be consumed by the async iterator.
   /**
-   * Events emitted while no iterator `next()` call was pending, buffered until
-   * consumed.
+   * Unbounded channel buffering normalized watch events between native
+   * callbacks and the async iterator. Closed when `close()` runs so queued
+   * events drain before iteration ends and parked receivers resolve done.
    *
    * @internal
    */
-  #queue: WatchEvent[] = [];
-  // Resolve functions for iterator .next() calls waiting for an event.
-  /**
-   * Resolve callbacks for iterator `next()` calls parked while the event queue
-   * was empty. Resolved with `{ done: true }` on close.
-   *
-   * @internal
-   */
-  #waiters: Array<(result: IteratorResult<WatchEvent>) => void> = [];
+  #events = new Channel<WatchEvent>({ highWaterMark: Infinity });
   // macOS: fd → path string for each watched path.
   /**
    * macOS: open fd → watched path for each kqueue vnode registration. Closed
@@ -394,14 +387,8 @@ export class Watcher {
       inotifyClose(this.#inotifyFd);
     }
     this.#paths.clear();
-    // Resolve all pending waiters with done.
-    for (const resolve of this.#waiters) {
-      resolve({
-        value: undefined as any,
-        done: true,
-      });
-    }
-    this.#waiters.length = 0;
+    // Stop accepting events, let queued events drain, and finish parked waiters.
+    this.#events.close();
   }
   /**
    * Close the watcher when it leaves a `using` scope.
@@ -453,21 +440,7 @@ export class Watcher {
     const watcher = this;
     return {
       next(): Promise<IteratorResult<WatchEvent>> {
-        if (watcher.#closed && watcher.#queue.length === 0) {
-          return Promise.resolve({
-            value: undefined as any,
-            done: true,
-          });
-        }
-        if (watcher.#queue.length > 0) {
-          return Promise.resolve({
-            value: watcher.#queue.shift()!,
-            done: false,
-          });
-        }
-        return new Promise(function parkWatchNext(resolve) {
-          watcher.#waiters.push(resolve);
-        });
+        return watcher.#events.receive();
       },
       return(): Promise<IteratorResult<WatchEvent>> {
         watcher.close();
@@ -483,20 +456,13 @@ export class Watcher {
   // ---------------------------------------------------------------------------
   /**
    * Deliver an event to the oldest parked iterator waiter, or buffer it in the
-   * queue. Events emitted after `close()` are dropped.
+   * channel. Events emitted after `close()` are dropped.
    *
    * @internal
    */
   #emit(event: WatchEvent): void {
     if (this.#closed) return;
-    if (this.#waiters.length > 0) {
-      this.#waiters.shift()!({
-        value: event,
-        done: false,
-      });
-    } else {
-      this.#queue.push(event);
-    }
+    this.#events.trySend(event);
   }
   // ---------------------------------------------------------------------------
   // macOS implementation (kqueue EVFILT_VNODE)

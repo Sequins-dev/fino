@@ -36,13 +36,7 @@
  * @internal
  */
 import { UnsupportedModelError, ModelFileError } from 'internal:llm/errors';
-import {
-  readJson,
-  readJsonObject,
-  readText,
-  type ModelFileOptions,
-  type ModelFiles,
-} from 'internal:llm/files';
+import type { ModelFileOptions, ModelFiles } from 'internal:llm/files';
 import {
   INDEX_FILE,
   SINGLE_FILE,
@@ -144,7 +138,7 @@ async function optionalJson(
   name: string,
   options: ModelFileOptions,
 ): Promise<Json | null> {
-  return files.has(name) ? readJsonObject(files, name, options) : null;
+  return files.has(name) ? files.readJsonObject(name, options) : null;
 }
 
 /** Decide where the weights are, refusing formats that are not loaded. */
@@ -317,12 +311,12 @@ async function chatTemplates(
   let source: unknown;
   let file: string;
   if (files.has('chat_template.jinja')) {
-    templates.set('default', await readText(files, 'chat_template.jinja', options));
+    templates.set('default', await files.readText('chat_template.jinja', options));
     return templates;
   }
   if (files.has('chat_template.json')) {
     file = 'chat_template.json';
-    source = (await readJsonObject(files, file, options)).chat_template;
+    source = (await files.readJsonObject(file, options)).chat_template;
     if (source === undefined) throw structure(files, file, 'has no chat_template');
   } else {
     file = 'tokenizer_config.json';
@@ -363,7 +357,7 @@ const MODULE_PREFIX = 'sentence_transformers.models.';
 /** Sentence-transformers pooling from `modules.json`, or `null` without one. */
 async function pooling(files: ModelFiles, options: ModelFileOptions): Promise<HfPooling | null> {
   if (!files.has('modules.json')) return null;
-  const modules = await readJson(files, 'modules.json', options);
+  const modules = await files.readJson('modules.json', options);
   if (!Array.isArray(modules)) throw structure(files, 'modules.json', 'is not a list');
   let poolingPath: string | null = null;
   let normalize = false;
@@ -397,7 +391,7 @@ async function pooling(files: ModelFiles, options: ModelFileOptions): Promise<Hf
     );
   }
   const configName = poolingPath === '' ? 'config.json' : `${poolingPath}/config.json`;
-  const config = await readJsonObject(files, configName, options);
+  const config = await files.readJsonObject(configName, options);
   for (const key of UNSUPPORTED_POOLING) {
     if (config[key] === true) {
       throw new UnsupportedModelError(
@@ -438,7 +432,7 @@ export async function readHfMetadata(
       `${files.label} has no config.json, so it is not a transformers model`,
     );
   }
-  const config = await readJsonObject(files, 'config.json', options);
+  const config = await files.readJsonObject('config.json', options);
   const native = options.isNative?.(config) ?? false;
   const remoteCode: string[] = [];
   const notNative = 'its architecture is not implemented natively';

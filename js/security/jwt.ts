@@ -38,18 +38,13 @@ import {
   base64urlDecode,
   base64urlEncode,
   base64urlJson,
+  hashForAlg,
   parseBase64urlJson,
   toBytes,
   utf8,
 } from '../internal/security/encoding.ts';
 import { randomBytes } from './random.ts';
-import {
-  exportPublicJwk,
-  importJwk,
-  selectJwk,
-  type JsonWebKeyLike,
-  type JsonWebKeySet,
-} from './jwk.ts';
+import { Jwk, Jwks, type JsonWebKeyLike, type JsonWebKeySet, type JwkSelector } from './jwk.ts';
 /**
  * Supported compact JWS algorithms.
  *
@@ -415,56 +410,31 @@ export interface JwtResult {
    */
   payload: Record<string, unknown>;
 }
-function hashForJwtAlg(alg: string): string {
-  if (alg.endsWith('384')) return 'SHA-384';
-  if (alg.endsWith('512')) return 'SHA-512';
-  return 'SHA-256';
-}
 function rejectUnsupportedCrit(header: Record<string, unknown>): void {
   if (header.crit === undefined) return;
   if (Array.isArray(header.crit) && header.crit.length === 0) return;
   throw new Error('Unsupported JOSE crit header');
 }
-function keyMatchesPurpose(
-  key: JsonWebKeyLike,
-  purpose?: {
-    use?: string;
-    key_ops?: string[];
-  },
-): boolean {
-  if (purpose?.use !== undefined && key.use !== undefined && key.use !== purpose.use) return false;
-  if (purpose?.key_ops && Array.isArray(key.key_ops)) {
-    for (const op of purpose.key_ops) {
-      if ((key.key_ops as unknown[]).includes(op)) continue;
-      if (op === 'verify' && key.kty !== 'oct' && (key.key_ops as unknown[]).includes('sign'))
-        continue;
-      return false;
-    }
-  }
-  return true;
-}
 function keyFor(
   input: JwtKeyInput,
   header: Record<string, unknown>,
   alg: string,
-  purpose?: {
-    use?: string;
-    key_ops?: string[];
-  },
-): JsonWebKeyLike {
-  if (Array.isArray(input) || 'keys' in input) {
-    const keys = Array.isArray(input) ? input : input.keys;
-    const selected = keys.find((key) => {
-      const candidate = selectJwk([key], {
-        kid: typeof header.kid === 'string' ? header.kid : undefined,
-        alg,
-      });
-      return candidate !== undefined && keyMatchesPurpose(candidate, purpose);
+  purpose?: Pick<JwkSelector, 'use' | 'key_ops'>,
+): Jwk {
+  if (
+    Array.isArray(input) ||
+    input instanceof Jwks ||
+    Array.isArray((input as JsonWebKeySet).keys)
+  ) {
+    const selected = Jwks.from(input as JsonWebKeySet | JsonWebKeyLike[]).select({
+      ...(typeof header.kid === 'string' ? { kid: header.kid } : {}),
+      alg,
+      ...purpose,
     });
     if (!selected) throw new Error('No matching JWK found');
     return selected;
   }
-  return input as JsonWebKeyLike;
+  return Jwk.from(input as JsonWebKeyLike);
 }
 function signAlgorithm(alg: JwtAlgorithm): AlgorithmIdentifier | RsaPssParams | EcdsaParams {
   if (alg.startsWith('PS'))
@@ -475,7 +445,7 @@ function signAlgorithm(alg: JwtAlgorithm): AlgorithmIdentifier | RsaPssParams | 
   if (alg.startsWith('ES'))
     return {
       name: 'ECDSA',
-      hash: hashForJwtAlg(alg),
+      hash: hashForAlg(alg),
     };
   return { name: alg.startsWith('RS') ? 'RSASSA-PKCS1-v1_5' : 'HMAC' };
 }
@@ -598,13 +568,10 @@ export async function jwtSign(
     ...options.header,
   };
   const signingInput = `${base64urlJson(header)}.${base64urlJson(body)}`;
-  const cryptoKey = await importJwk(
-    {
-      ...key,
-      alg,
-    },
-    ['sign'],
-  );
+  const cryptoKey = await Jwk.from({
+    ...key,
+    alg,
+  }).toCryptoKey(['sign']);
   let signature = new Uint8Array(
     (await crypto.subtle.sign(signAlgorithm(alg), cryptoKey, toBytes(signingInput))) as ArrayBuffer,
   );
@@ -644,14 +611,11 @@ export async function jwtVerify(
     use: 'sig',
     key_ops: ['verify'],
   });
-  const key = selectedKey.kty === 'oct' ? selectedKey : await exportPublicJwk(selectedKey);
-  const cryptoKey = await importJwk(
-    {
-      ...key,
-      alg,
-    },
-    ['verify'],
-  );
+  const key = selectedKey.kty === 'oct' ? selectedKey : selectedKey.toPublic();
+  const cryptoKey = await Jwk.from({
+    ...key,
+    alg,
+  }).toCryptoKey(['verify']);
   const signature = base64urlDecode(parts[2]!);
   const ok = await crypto.subtle.verify(
     signAlgorithm(alg as JwtAlgorithm),
@@ -717,13 +681,10 @@ export async function jwtEncrypt(
     cek = base64urlDecode(key.k);
   } else {
     cek = randomBytes(cekLength(options.encryption));
-    const publicKey = await importJwk(
-      {
-        ...(await exportPublicJwk(key)),
-        alg: options.algorithm,
-      },
-      ['encrypt'],
-    );
+    const publicKey = await Jwk.from({
+      ...Jwk.from(key).toPublic(),
+      alg: options.algorithm,
+    }).toCryptoKey(['encrypt']);
     encryptedKey = new Uint8Array(
       (await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, publicKey, cek)) as ArrayBuffer,
     );
@@ -788,13 +749,10 @@ export async function jwtDecrypt(token: string, keys: JwtKeyInput): Promise<JwtR
         throw new Error('dir JWE requires an oct JWK');
       cek = base64urlDecode(key.k);
     } else {
-      const privateKey = await importJwk(
-        {
-          ...key,
-          alg,
-        },
-        ['decrypt'],
-      );
+      const privateKey = await Jwk.from({
+        ...key,
+        alg,
+      }).toCryptoKey(['decrypt']);
       cek = new Uint8Array(
         (await crypto.subtle.decrypt(
           { name: 'RSA-OAEP' },

@@ -7,7 +7,7 @@ import {
   remoteJwks,
   verifyBearerJwt,
 } from 'fino:security/oauth';
-import { generateJwk } from 'fino:security/jwk';
+import { Jwks, generateJwk } from 'fino:security/jwk';
 import { jwtSign } from 'fino:security/jwt';
 
 describe('fino:security/oauth', () => {
@@ -223,5 +223,48 @@ describe('remoteJwks()', () => {
       (error: unknown) => (error as Error).name === 'TimeoutError',
     );
     t.ok(calls[0]!.signal!.aborted, 'the in-flight request was aborted');
+  });
+
+  it('returns Jwks instances and supports per-caller abort signals without starting failure cooldown', async (t) => {
+    let clock = 0;
+    let release!: (res: Response) => void;
+    const { calls, fetchImpl } = source([
+      () =>
+        new Promise<Response>((resolve, reject) => {
+          release = resolve;
+          const signal = calls[0]!.signal!;
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      () =>
+        new Promise<Response>((resolve, reject) => {
+          release = resolve;
+          const signal = calls[1]!.signal!;
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+    ]);
+    const jwks = remoteJwks('https://id.example/jwks', {
+      fetch: fetchImpl,
+      cooldownMs: 50,
+      now: () => clock,
+    });
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = jwks.keys({ signal: c1.signal });
+    const p2 = jwks.keys({ signal: c2.signal });
+    c1.abort(new Error('caller 1 cancelled'));
+    await t.rejects(() => p1, /caller 1 cancelled/);
+    t.equal(calls[0]!.signal!.aborted, false, 'remaining waiter keeps fetch alive');
+    c2.abort(new Error('caller 2 cancelled'));
+    await t.rejects(() => p2, /caller 2 cancelled/);
+    t.equal(calls[0]!.signal!.aborted, true, 'all waiters aborting cancels underlying fetch');
+
+    // Immediate retry succeeds without hitting failure cooldown.
+    const c3 = new AbortController();
+    const p3 = jwks.keys({ signal: c3.signal });
+    release(Response.json(set('fresh')));
+    const loaded = await p3;
+    t.ok(loaded instanceof Jwks, 'remoteJwks resolves a Jwks instance');
+    t.equal(loaded.select({ kid: 'fresh' })?.kid, 'fresh', 'Jwks.select works on loaded set');
+    t.equal(calls.length, 2);
   });
 });

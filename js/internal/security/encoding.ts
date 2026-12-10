@@ -221,3 +221,22 @@ export function timingSafeEqual(left: BufferLike, right: BufferLike): boolean {
 export function timingSafeEqualString(left: string, right: string): boolean {
   return timingSafeEqual(left, right);
 }
+/**
+ * Map a JOSE algorithm identifier to its WebCrypto SHA digest name.
+ *
+ * Algorithms ending in `384` map to `SHA-384`, `512` to `SHA-512`, and all
+ * other or omitted algorithms default to `SHA-256`.
+ *
+ * ```typescript no_run
+ * import { hashForAlg } from 'internal:security/encoding';
+ * hashForAlg('ES384'); // 'SHA-384'
+ * ```
+ *
+ * @internal
+ */
+export function hashForAlg(alg: string | undefined): string {
+  const suffix = (alg ?? 'HS256').slice(-3);
+  if (suffix === '384') return 'SHA-384';
+  if (suffix === '512') return 'SHA-512';
+  return 'SHA-256';
+}

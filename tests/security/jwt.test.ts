@@ -1,5 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import {
+  Jwk,
+  Jwks,
   exportPublicJwk,
   generateJwk,
   importJwk,
@@ -165,6 +167,62 @@ describe('fino:security JWK helpers', () => {
         }),
       /missing/i,
     );
+  });
+  it('exposes Jwk and Jwks classes structurally compatible with plain records', async (t) => {
+    const secret = Jwk.fromSecret('top-secret', 'HS256', 'k-secret');
+    t.ok(secret instanceof Jwk, 'Jwk.fromSecret returns a Jwk instance');
+    t.equal(Jwk.from(secret), secret, 'Jwk.from returns existing Jwk unchanged');
+    t.equal(secret.kty, 'oct');
+    t.equal(secret.alg, 'HS256');
+    t.equal(secret.kid, 'k-secret');
+    t.ok(secret.matches({ kid: 'k-secret', alg: 'HS256', kty: 'oct' }));
+    t.equal(secret.matches({ kid: 'other' }), false);
+    t.equal(secret.matches({ kty: 'RSA' }), false);
+
+    const stripped = secret.toPublic();
+    t.ok(stripped instanceof Jwk, 'toPublic returns a Jwk instance');
+    t.equal(stripped.k, undefined, 'toPublic removes symmetric k material');
+    t.ok(typeof secret.k === 'string', 'toPublic does not mutate the original Jwk');
+
+    const json = secret.toJSON();
+    t.equal(json instanceof Jwk, false, 'toJSON returns a plain record');
+    t.equal(json.kid, 'k-secret');
+    t.equal(JSON.parse(JSON.stringify(secret)).kid, 'k-secret', 'JSON.stringify uses toJSON');
+
+    t.throws(() => Jwk.from(null as any), TypeError);
+    t.throws(() => Jwk.from([] as any), TypeError);
+    t.throws(() => Jwk.from({ kty: 'OKP' }).thumbprint(), /Unsupported JWK kty/);
+
+    // Asymmetric keys with key_ops:['sign'] match verify; symmetric oct keys do not.
+    const rsaSignOnly = Jwk.from({ kty: 'RSA', kid: 'rsa-1', alg: 'RS256', key_ops: ['sign'] });
+    const octSignOnly = Jwk.from({ kty: 'oct', kid: 'oct-1', alg: 'HS256', key_ops: ['sign'] });
+    t.equal(rsaSignOnly.matches({ key_ops: ['verify'] }), true);
+    t.equal(octSignOnly.matches({ key_ops: ['verify'] }), false);
+
+    const jwks = Jwks.from({ keys: [octSignOnly, secret] });
+    t.ok(jwks instanceof Jwks);
+    t.equal(Jwks.from(jwks), jwks, 'Jwks.from returns existing Jwks unchanged');
+    t.equal(jwks.keys.length, 2);
+    t.ok(jwks.keys[0] instanceof Jwk);
+    t.equal(jwks.select({ kid: 'k-secret', alg: 'HS256' })?.kid, 'k-secret');
+    t.equal(jwks.select({ kid: 'missing' }), undefined);
+    t.deepEqual(jwks.toJSON().keys.length, 2);
+    t.throws(() => Jwks.from({ nope: true } as any), TypeError);
+
+    if (!cryptoAvailable) return;
+    const rsa = await Jwk.generate({ kty: 'RSA', alg: 'RS256', kid: 'class-rsa' });
+    t.ok(rsa instanceof Jwk);
+    const rsaPub = rsa.toPublic();
+    t.equal(rsaPub.d, undefined, 'RSA public Jwk omits private d');
+    t.equal(rsaPub.thumbprint(), rsa.thumbprint(), 'public and private Jwk share thumbprint');
+    const cryptoKey = await rsaPub.toCryptoKey(['verify']);
+    t.equal(cryptoKey.type, 'public');
+    const token = await jwtSign({ sub: 'jwks-class' }, rsa, {
+      algorithm: 'RS256',
+      header: { kid: 'class-rsa' },
+    });
+    const verified = await jwtVerify(token, Jwks.from([rsaPub]));
+    t.equal(verified.payload.sub, 'jwks-class');
   });
 });
 describe('fino:security JWT/JWE helpers', () => {

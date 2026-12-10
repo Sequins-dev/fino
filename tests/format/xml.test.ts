@@ -3,6 +3,9 @@ import {
   parse,
   stringify,
   parseStream,
+  xmlChild,
+  xmlChildren,
+  xmlText,
   type XmlDocument,
   type XmlElement,
   type XmlEvent,
@@ -903,6 +906,47 @@ describe('fino:format/xml — parseStream errors', () => {
     t.deepEqual(
       seen.map((e) => e.type),
       ['startElement', 'startElement', 'text', 'endElement'],
+    );
+  });
+});
+describe('fino:format/xml — tree query helpers', () => {
+  it('finds direct children and extracts text/CDATA content via xmlChild, xmlChildren, and xmlText', (t) => {
+    const doc = parse(
+      '<root><!-- comment -->leading' +
+        '<item id="1"><name>first</name><nested><item id="deep"/></nested></item>' +
+        '<item id="2"><name>a<![CDATA[&b]]>c</name><empty/></item>' +
+        '<mixed>pre<span>ignored</span>post</mixed>' +
+        '</root>',
+    );
+    const first = xmlChild(doc.root, 'item');
+    t.equal(first?.attributes.id, '1', 'xmlChild returns the first direct matching element');
+    t.equal(xmlChild(doc.root, 'missing'), undefined, 'xmlChild returns undefined when absent');
+    t.equal(
+      xmlChild(doc.root, 'name'),
+      undefined,
+      'xmlChild does not descend into nested elements',
+    );
+
+    const items = xmlChildren(doc.root, 'item');
+    t.deepEqual(
+      items.map((el) => el.attributes.id),
+      ['1', '2'],
+      'xmlChildren returns only direct matching elements in document order',
+    );
+    t.deepEqual(
+      xmlChildren(doc.root, 'missing'),
+      [],
+      'xmlChildren returns empty array when absent',
+    );
+
+    t.equal(xmlText(items[0]!, 'name'), 'first', 'xmlText extracts plain text');
+    t.equal(xmlText(items[1]!, 'name'), 'a&bc', 'xmlText concatenates adjacent text and CDATA');
+    t.equal(xmlText(items[1]!, 'empty'), '', 'xmlText returns empty string for an empty child');
+    t.equal(xmlText(items[1]!, 'missing'), undefined, 'xmlText returns undefined when absent');
+    t.equal(
+      xmlText(doc.root, 'mixed'),
+      'prepost',
+      'xmlText skips nested elements inside the matched child',
     );
   });
 });
