@@ -44,6 +44,8 @@ import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
 import { Tensor, realize, tidy } from 'internal:tensor/tensor';
 import { dequantize, quantMatmul, quantRows } from 'internal:tensor/quant';
+import { sliceUpdate } from 'internal:tensor/update';
+import { attention, rope } from 'internal:tensor/attention';
 
 /**
  * How an input's values are drawn: `'signed'` floats in [-2, 2),
@@ -87,6 +89,11 @@ export interface ConformanceCase {
   readonly reduction?: number;
   /** Realizing must fail on both devices, with an error matching this. */
   readonly rejects?: RegExp;
+  /**
+   * An absolute error added to the dtype's tolerance, for an operation a
+   * device may compute from rounded inputs. A case states how it derives it.
+   */
+  readonly atol?: number;
 }
 
 /** How one case turned out. */
@@ -424,15 +431,82 @@ export function conformanceCases(): ConformanceCase[] {
     for (let i = 0; i < 32; i++) q8Rows.push((row * 37 + i * 11) & 0xff);
   }
   add({
-    name: 'quantMatmul, quantRows, and dequantize',
-    covers: ['quantMatmul', 'quantRows', 'dequantize'],
+    name: 'quantRows and dequantize',
+    covers: ['quantRows', 'dequantize'],
     inputs: [
       { shape: [3, 34], dtype: 'u8', values: q8Rows },
-      { shape: [2, 32] },
       { shape: [4], values: { index: 3 } },
     ],
-    run: ([w, x, ids]) => [quantMatmul(x!, w!, q8), quantRows(w!, ids!, q8), dequantize(w!, q8)],
+    run: ([w, ids]) => [quantRows(w!, ids!, q8), dequantize(w!, q8)],
+  });
+  add({
+    name: 'quantMatmul',
+    covers: ['quantMatmul'],
+    inputs: [{ shape: [3, 34], dtype: 'u8', values: q8Rows }, { shape: [2, 32] }],
+    run: ([w, x]) => quantMatmul(x!, w!, q8),
     reduction: 32,
+    // A device may quantize x to Q8_0 as ggml does: each value moves by at
+    // most half a step, max|x| / 254, plus the binary16 rounding of the
+    // block scale, 127 * (max|x| / 127) * 2^-11; with max|x| < 2, against
+    // weights of at most 128 * 0.1875 = 24, over 32 terms.
+    atol: 32 * 24 * 2 * (1 / 254 + 2 ** -11),
+  });
+  add({
+    name: 'rope',
+    covers: ['rope'],
+    // Three positions of two heads of six, rotating the leading four values.
+    inputs: [{ shape: [3, 2, 6] }, { shape: [3, 2] }, { shape: [3, 2] }],
+    run: ([x, cos, sin]) => [
+      rope(x!, cos!, sin!, { mode: 'normal' }),
+      rope(x!, cos!, sin!, { mode: 'neox' }),
+    ],
+    reduction: 2,
+  });
+  add({
+    name: 'attention',
+    covers: ['attention'],
+    // Four query heads share two key heads; two queries at positions 3 and 4
+    // of a cache of six, read through a view of its first five.
+    inputs: [{ shape: [4, 2, 5] }, { shape: [2, 6, 5] }, { shape: [2, 6, 3] }],
+    run: ([q, k, v]) => [
+      attention(q!, k!.slice([null, { end: 5 }]), v!.slice([null, { end: 5 }]), {
+        scale: 0.5,
+        offset: 3,
+      }),
+      attention(q!, k!, v!, { scale: 1, offset: 0 }),
+    ],
+    reduction: 6,
+  });
+
+  add({
+    name: 'sliceUpdate',
+    covers: ['sliceUpdate'],
+    inputs: [
+      { shape: [4, 6] },
+      { shape: [2, 3] },
+      { shape: [4, 1] },
+      { shape: [2], dtype: 'i32', values: [2, 3] },
+      { shape: [3, 2, 4] },
+      { shape: [2, 1, 3] },
+      { shape: [3], dtype: 'i32', values: [1, 1, 1] },
+    ],
+    run: ([base, block, column, at, cube, piece, corner]) => [
+      sliceUpdate(base!, block!, [1, 2]),
+      sliceUpdate(base!.transpose(), block!.transpose(), [3, 1]),
+      // The donated base is an intermediate used once, so it is written in place.
+      sliceUpdate(base!.mul(2), column!, [0, 5], { donate: true }),
+      // A donated broadcast reads one position for many elements, so it is copied.
+      sliceUpdate(column!.mul(3).expand([4, 6]), block!, [1, 2], { donate: true }),
+      sliceUpdate(base!, block!, at!),
+      sliceUpdate(cube!.add(1), piece!, corner!, { donate: true }),
+    ],
+  });
+  add({
+    name: 'sliceUpdate offsets that do not fit fail the realization',
+    covers: ['sliceUpdate'],
+    inputs: [{ shape: [4, 6] }, { shape: [2, 3] }, { shape: [2], dtype: 'i32', values: [3, 0] }],
+    run: ([base, block, at]) => sliceUpdate(base!, block!, at!),
+    rejects: /out of range/,
   });
 
   // -- indexing
@@ -646,14 +720,20 @@ function compare(c: ConformanceCase, want: Outcome, got: Outcome): string | null
   if (!want.ok) return `the oracle failed: ${describe(want)}`;
   if (!got.ok) return `the device failed: ${describe(got)}`;
   for (let r = 0; r < want.results.length; r++) {
-    const problem = compareResult(want.results[r]!, got.results[r]!, c.reduction ?? 1);
+    const problem = compareResult(want.results[r]!, got.results[r]!, c.reduction ?? 1, c.atol ?? 0);
     if (problem !== null) return want.results.length > 1 ? `result ${r}: ${problem}` : problem;
   }
   return null;
 }
 
-function compareResult(want: Produced, got: Produced, reduction: number): string | null {
-  const tolerance = toleranceFor(want.dtype, reduction);
+function compareResult(
+  want: Produced,
+  got: Produced,
+  reduction: number,
+  atol: number,
+): string | null {
+  const base = toleranceFor(want.dtype, reduction);
+  const tolerance = { rtol: base.rtol, atol: base.atol + atol };
   let mismatches = 0;
   let first = -1;
   for (let i = 0; i < want.values.length; i++) {

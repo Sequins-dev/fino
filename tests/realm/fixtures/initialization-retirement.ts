@@ -1,5 +1,6 @@
 /** Force queued children before a single reactor can begin their initialization. */
 import * as native from 'internal:scheduler-native';
+import { authorizeRealm } from 'internal:realm-native';
 import { readable, removeRead } from 'internal:runtime/loop';
 import { Realm } from 'fino:realm';
 
@@ -9,7 +10,7 @@ for (let round = 0; round < 8; round++) {
   const child = native.createScheduledRealm(
     '',
     'internal:test-worker',
-    [],
+    authorizeRealm('internal:test-worker', []),
     false,
     undefined,
     undefined,

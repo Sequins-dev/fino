@@ -45,6 +45,7 @@ interface LoopModule {
     res: number;
   }>;
   readable(fd: number): Promise<number>;
+  closeWatched<R>(fd: number, close: (fd: number) => R): R;
 }
 interface AsyncOpsModule {
   asyncOpen(raw: object, pathBuf: ArrayBuffer, flags: number, mode: number, id: number): void;

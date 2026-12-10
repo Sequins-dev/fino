@@ -207,6 +207,14 @@ export interface SqliteStoreOptions extends DatabaseStoreOptions {
   path: string;
   /** Optional filesystem provider for the SQLite VFS. */
   fs?: FileSystem;
+  /**
+   * How long an operation waits for another connection's lock (the
+   * connection's `busyTimeoutMs`). Defaults to 5000. Lets tests use a short
+   * timeout.
+   *
+   * @internal
+   */
+  busyTimeoutMs?: number;
 }
 
 /** Options for opening a PostgreSQL store. */
@@ -537,8 +545,10 @@ interface DatabaseStoreShared {
   readonly ownsDb: boolean;
 }
 
+/** SQLITE_BUSY, including its extended codes (the low byte is the primary). */
 function isBusy(error: unknown): boolean {
-  return (error as { code?: unknown } | null)?.code === SQLITE_BUSY;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'number' && (code & 0xff) === SQLITE_BUSY;
 }
 
 class DatabaseStoreImpl implements DatabaseStore {
@@ -685,8 +695,12 @@ class DatabaseStoreImpl implements DatabaseStore {
    * Run `fn` atomically. Inside a transaction the caller already opened on
    * this connection, `fn` runs in a savepoint so it commits or rolls back with
    * the caller's transaction instead of ending it early. Otherwise it runs in
-   * its own write transaction, retrying a busy SQLite lock and a PostgreSQL
-   * deadlock or serialization failure for up to 5 s.
+   * its own write transaction. A busy SQLite lock is waited out by the
+   * connection itself, statement by statement, under its `busyTimeoutMs`
+   * rules. This loop re-runs the whole transaction after a PostgreSQL
+   * deadlock or serialization failure, and, as a backstop, after a busy error
+   * the connection did not wait out, while less than 5 s of real time have
+   * passed since the first attempt.
    */
   async #transaction(fn: () => Promise<void>): Promise<void> {
     const { db, dialect } = this.#shared;
@@ -888,7 +902,7 @@ export async function sqliteStore(options: SqliteStoreOptions): Promise<SqliteSt
   // Reads wait for another connection's lock too, not only transactions.
   const db = await Database.open(options.path, {
     ...(options.fs ? { fs: options.fs } : {}),
-    busyTimeoutMs: STORE_BUSY_TIMEOUT_MS,
+    busyTimeoutMs: options.busyTimeoutMs ?? STORE_BUSY_TIMEOUT_MS,
   });
   try {
     return await DatabaseStoreImpl.open(db, options, true);

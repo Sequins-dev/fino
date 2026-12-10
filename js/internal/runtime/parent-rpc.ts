@@ -47,7 +47,8 @@
  * @internal
  */
 import { nativeSend } from 'internal:thread-port';
-import { encodeEnvelope, EnvelopeKind } from 'internal:realm/envelope';
+import { encodeEnvelope, EnvelopeKind, type Envelope } from 'internal:realm/envelope';
+import { hasControlChannel, postControl } from 'internal:realm/transport-port';
 import { serialize } from 'internal:serializer';
 import { UnboundedChannel } from 'internal:stream';
 import { runtimeTracingTopic } from 'internal:diagnostics';
@@ -182,13 +183,9 @@ export function outstandingCalls(): number {
  */
 function _sendControl(kind: number, reqId: number, payload: unknown): void {
   // Prefer the realm port, which encodes the envelope for us.
-  const port = (globalThis as Record<string, unknown>).realmPort as
-    | {
-        _postControl(kind: number, correlation: number, message: unknown): void;
-      }
-    | undefined;
-  if (port?._postControl) {
-    port._postControl(kind, reqId, payload);
+  const port = (globalThis as Record<string, unknown>).realmPort;
+  if (hasControlChannel(port)) {
+    postControl(port, kind as Envelope['kind'], reqId, payload);
     return;
   }
   // Fallback: direct native send for realms whose port is not installed yet.

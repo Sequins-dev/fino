@@ -8,9 +8,14 @@ use v8;
 
 use crate::{
     async_context, async_runtime_module, ffi, inspector_module, platform, profiler, realm,
-    state::ImportDirective, state::ImportPattern, state::ImportRule, state::get_state,
-    typescript_format,
+    state::ImportAuthority, state::ImportDirective, state::ImportPattern, state::ImportRule,
+    state::get_state, typescript_format,
 };
+
+/// Builtins built to be exposed to a less privileged Realm. Only these may back
+/// a Facade body or be the target of a child Realm's Remap past a parent block:
+/// they confer no host authority beyond what the importing Realm already has.
+pub const GUEST_BUILTIN_PREFIX: &str = "internal:guest/";
 
 // ---------------------------------------------------------------------------
 // Built-in module registry
@@ -95,6 +100,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         BuiltinKind::Synthetic(realm::create_realm_native_module),
     ),
     (
+        "internal:realm-authority",
+        BuiltinKind::Synthetic(realm::create_realm_authority_module),
+    ),
+    (
         "internal:synthetic-install",
         BuiltinKind::Synthetic(realm::synthetic::create_install_module),
     ),
@@ -139,12 +148,17 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/scheduler/readiness-analysis"
     ),
     source_builtin!("internal:loader", "internal/loader"),
+    source_builtin!("internal:primordials", "internal/primordials"),
     source_builtin!("internal:bootstrap", "internal/bootstrap"),
     source_builtin!("fino:realm", "realm/index"),
     source_builtin!("fino:module", "module"),
     source_builtin!("fino:realm/self", "realm/self"),
     source_builtin!("fino:realm/messaging", "realm/messaging"),
     source_builtin!("internal:realm/envelope", "internal/realm/envelope"),
+    source_builtin!(
+        "internal:realm/entry-authority",
+        "internal/realm/entry-authority"
+    ),
     source_builtin!(
         "internal:realm/transport-port",
         "internal/realm/transport-port"
@@ -153,7 +167,22 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:sim/faults", "internal/sim/faults"),
     source_builtin!("internal:sim/guest", "internal/sim/guest"),
     source_builtin!("internal:sim/io", "internal/sim/io"),
-    source_builtin!("internal:sim/file", "internal/sim/file"),
+    source_builtin!("internal:guest/io/file", "internal/guest/io/file"),
+    source_builtin!("internal:guest/io/watch", "internal/guest/io/watch"),
+    source_builtin!("internal:guest/io/stream", "internal/guest/io/stream"),
+    source_builtin!("internal:guest/io/socket", "internal/guest/io/socket"),
+    source_builtin!("internal:guest/io/terminal", "internal/guest/io/terminal"),
+    source_builtin!("internal:guest/io/pty", "internal/guest/io/pty"),
+    source_builtin!("internal:guest/io/cwd", "internal/guest/io/cwd"),
+    source_builtin!("internal:guest/io/process", "internal/guest/io/process"),
+    source_builtin!("internal:guest/io/spawn", "internal/guest/io/spawn"),
+    source_builtin!("internal:guest/io/security", "internal/guest/io/security"),
+    source_builtin!("internal:denied/broadcast", "internal/denied/broadcast"),
+    source_builtin!(
+        "internal:denied/realm-native",
+        "internal/denied/realm-native"
+    ),
+    source_builtin!("internal:guest/sim/file", "internal/guest/sim/file"),
     source_builtin!("fino:sim", "sim"),
     source_builtin!("internal:globals/messaging", "globals/messaging"),
     // public CLI command tasks, with internal aliases for runtime compatibility
@@ -218,6 +247,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:test-worker", "internal/test-worker"),
     source_builtin!("internal:test-ordering", "internal/test-ordering"),
+    source_builtin!("internal:json-array-stream", "internal/json-array-stream"),
+    source_builtin!(
+        "internal:runtime/virtual-stdio",
+        "internal/runtime/virtual-stdio"
+    ),
     source_builtin!("internal:tooling/files", "internal/tooling/files"),
     source_builtin!("internal:tooling/format", "internal/tooling/format"),
     source_builtin!("internal:tooling/lint", "internal/tooling/lint"),
@@ -330,7 +364,12 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/file/watch-bindings"
     ),
     // runtime
+    source_builtin!("internal:runtime/host-libc", "internal/runtime/host-libc"),
     source_builtin!("internal:runtime/libc", "internal/runtime/libc"),
+    source_builtin!(
+        "internal:runtime/untrusted-libc",
+        "internal/runtime/untrusted-libc"
+    ),
     source_builtin!(
         "internal:runtime/output-capture",
         "internal/runtime/output-capture"
@@ -348,6 +387,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!(
         "internal:runtime/deterministic-effects",
         "internal/runtime/deterministic-effects"
+    ),
+    source_builtin!(
+        "internal:runtime/keyed-waiters",
+        "internal/runtime/keyed-waiters"
     ),
     source_builtin!("internal:runtime/random", "internal/runtime/random"),
     source_builtin!("internal:runtime/philox", "internal/runtime/philox"),
@@ -370,8 +413,10 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:io/file", "internal/io/file"),
     source_builtin!("internal:io/watch", "internal/io/watch"),
     source_builtin!("internal:io/stream", "internal/io/stream"),
+    source_builtin!("internal:io/stdio", "internal/io/stdio"),
     source_builtin!("internal:io/socket", "internal/io/socket"),
     source_builtin!("internal:io/terminal", "internal/io/terminal"),
+    source_builtin!("internal:io/denied", "internal/io/denied"),
     source_builtin!("internal:io/cwd", "internal/io/cwd"),
     source_builtin!("internal:io/process", "internal/io/process"),
     source_builtin!("internal:io/spawn", "internal/io/spawn"),
@@ -394,6 +439,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:ui/slides", "ui/slides"),
     source_builtin!("fino:tty", "tty"),
     source_builtin!("internal:tty/bindings", "internal/tty/bindings"),
+    source_builtin!("internal:tty/sanitize", "internal/tty/sanitize"),
     source_builtin!("fino:tty/style", "tty/style"),
     source_builtin!("fino:tty/frame", "tty/frame"),
     source_builtin!("internal:tty/width", "internal/tty/width"),
@@ -638,6 +684,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/net/http/conditional"
     ),
     source_builtin!("internal:net/http/mime", "internal/net/http/mime"),
+    source_builtin!("internal:net/http/drain", "internal/net/http/drain"),
     source_builtin!(
         "internal:net/http/server-telemetry",
         "internal/net/http/server-telemetry"
@@ -1086,7 +1133,24 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/grads", "internal/tensor/grads"),
     source_builtin!("internal:tensor/gradcheck", "internal/tensor/gradcheck"),
     source_builtin!("internal:tensor/random", "internal/tensor/random"),
+    source_builtin!("internal:tensor/update", "internal/tensor/update"),
     source_builtin!("internal:tensor/blas", "internal/tensor/blas"),
+    source_builtin!("internal:tensor/quant-wasm", "internal/tensor/quant-wasm"),
+    source_builtin!("internal:tensor/cpu-simd", "internal/tensor/cpu-simd"),
+    source_builtin!("internal:tensor/attention", "internal/tensor/attention"),
+    source_builtin!(
+        "internal:tensor/attention-reference",
+        "internal/tensor/attention-reference"
+    ),
+    source_builtin!(
+        "internal:tensor/attention-wasm",
+        "internal/tensor/attention-wasm"
+    ),
+    source_builtin!("internal:wasm/writer", "internal/wasm/writer"),
+    source_builtin!("internal:wasm/arena", "internal/wasm/arena"),
+    source_builtin!("internal:wasm/pool-protocol", "internal/wasm/pool-protocol"),
+    source_builtin!("internal:wasm/pool", "internal/wasm/pool"),
+    source_builtin!("internal:wasm/pool-worker", "internal/wasm/pool-worker"),
     source_builtin!("internal:tensor/conformance", "internal/tensor/conformance"),
     source_builtin!(
         "internal:tensor/nn/parameter",
@@ -1116,6 +1180,9 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/safetensors", "internal/tensor/safetensors"),
     source_builtin!("internal:tensor/io", "internal/tensor/io"),
     source_builtin!("internal:tensor/checkpoint", "internal/tensor/checkpoint"),
+    source_builtin!("internal:llm/errors", "internal/llm/errors"),
+    source_builtin!("internal:llm/files", "internal/llm/files"),
+    source_builtin!("internal:llm/hf", "internal/llm/hf"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",
@@ -1195,6 +1262,16 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:format/jinja/evaluate",
         "internal/format/jinja/evaluate"
     ),
+    source_builtin!("internal:llm/vocab", "internal/llm/vocab"),
+    source_builtin!("internal:llm/spec", "internal/llm/spec"),
+    source_builtin!("internal:llm/registry", "internal/llm/registry"),
+    source_builtin!("internal:llm/gguf-spec", "internal/llm/gguf-spec"),
+    source_builtin!("internal:llm/hf-spec", "internal/llm/hf-spec"),
+    source_builtin!("internal:llm/blocks", "internal/llm/blocks"),
+    source_builtin!("internal:llm/decoder", "internal/llm/decoder"),
+    source_builtin!("internal:llm/llama", "internal/llm/llama"),
+    source_builtin!("internal:llm/generate", "internal/llm/generate"),
+    source_builtin!("internal:llm/engine", "internal/llm/engine"),
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),
@@ -1252,6 +1329,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:ai/threads", "ai/threads"),
     source_builtin!("fino:ai/subagents", "ai/subagents"),
     source_builtin!("fino:ai/agent-workflow", "ai/agent-workflow"),
+    source_builtin!("fino:ai/realm-agent", "ai/realm-agent"),
     source_builtin!("fino:ai/cache", "ai/cache"),
     source_builtin!("fino:ai/agent", "ai/agent"),
     source_builtin!("fino:ai/memory", "ai/memory"),
@@ -1399,7 +1477,7 @@ fn load_builtin_source_override<'s>(
     let base = root.join(path);
     let mjs_path = base.with_extension("mjs");
     if let Ok(source) = std::fs::read_to_string(&mjs_path) {
-        return compile_source_module(scope, &source, spec, None);
+        return compile_builtin_module(scope, &source, spec, None);
     }
 
     let mts_path = base.with_extension("mts");
@@ -1415,7 +1493,7 @@ fn load_builtin_source_override<'s>(
         }
     };
     let source_map_url = register_source_map_from_json(scope, spec, &stripped.map);
-    compile_source_module(scope, &stripped.code, spec, source_map_url.as_deref())
+    compile_builtin_module(scope, &stripped.code, spec, source_map_url.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,24 +1705,37 @@ fn string_pairs<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     pairs: &[(&str, &str)],
 ) -> v8::Local<'s, v8::Array> {
-    let out = v8::Array::new(scope, pairs.len() as i32);
-    for (index, (first, second)) in pairs.iter().enumerate() {
-        let pair = v8::Array::new(scope, 2);
-        let first = v8::String::new(scope, first).unwrap();
-        let second = v8::String::new(scope, second).unwrap();
-        pair.set_index(scope, 0, first.into());
-        pair.set_index(scope, 1, second.into());
-        out.set_index(scope, index as u32, pair.into());
+    let mut out_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(pairs.len());
+    for (first, second) in pairs {
+        let first: v8::Local<v8::Value> = v8::String::new(scope, first).unwrap().into();
+        let second: v8::Local<v8::Value> = v8::String::new(scope, second).unwrap().into();
+        let pair = v8::Array::new_with_elements(scope, &[first, second]);
+        out_elems.push(pair.into());
     }
-    out
+    v8::Array::new_with_elements(scope, &out_elems)
 }
 
+/// Grant user modules private builtins, for the test and bench runners only.
+/// Refused unless this is the root Realm or a test worker started by the
+/// test-worker recipe, so no other Realm can widen its own rules.
 fn allow_internal_for_tests(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    get_state(scope).borrow_mut().import_rules.push(ImportRule {
+    let state_rc = get_state(scope);
+    let authority = state_rc.borrow().entry_policy.authority;
+    if !matches!(
+        authority,
+        crate::state::EntryAuthority::Host | crate::state::EntryAuthority::TestWorker
+    ) {
+        crate::v8util::throw_error(
+            scope,
+            "allowInternalForTests: only the root Realm or a test worker may grant private builtins",
+        );
+        return;
+    }
+    state_rc.borrow_mut().import_rules.push(ImportRule {
         from: Some(ImportPattern::Prefix("file://".to_string())),
         pattern: ImportPattern::Prefix("internal:".to_string()),
         directive: ImportDirective::Inherit,
@@ -1716,6 +1807,7 @@ pub fn resolve_module_callback<'s>(
     let builtin_referrer: Option<String> = referrer
         .script_id()
         .and_then(|id| state_rc.borrow().builtin_specifiers.get(&id).cloned());
+    let authority = module_authority(scope, referrer);
     let spec = if let Some(ref referrer_spec) = builtin_referrer {
         if let Some(builtin_spec) = resolve_builtin_relative(referrer_spec, &raw_spec) {
             builtin_spec.to_string()
@@ -1744,7 +1836,7 @@ pub fn resolve_module_callback<'s>(
     });
 
     if spec.starts_with("fino:") || spec.starts_with("internal:") {
-        return get_or_load_builtin(scope, &spec, from_spec.as_deref());
+        return get_or_load_builtin(scope, &spec, from_spec.as_deref(), authority);
     }
 
     // For non-builtin specifiers, check if an import directive (e.g. Remap)
@@ -1762,7 +1854,7 @@ pub fn resolve_module_callback<'s>(
         )
     };
     if has_directive {
-        return get_or_load_builtin(scope, &spec, from_spec.as_deref());
+        return get_or_load_builtin(scope, &spec, from_spec.as_deref(), authority);
     }
 
     let referrer_dir = referrer
@@ -1855,15 +1947,13 @@ pub unsafe extern "C" fn init_import_meta_callback(
         v8::String::new(scope, &base_dir.to_string_lossy()),
         v8::String::new(scope, &root.to_string_lossy()),
     ) {
-        let data_arr = v8::Array::new(scope, 2);
-        data_arr.set_index(scope, 0, base_str.into());
-        data_arr.set_index(scope, 1, root_str.into());
+        let data_arr = v8::Array::new_with_elements(scope, &[base_str.into(), root_str.into()]);
         let resolve_tmpl = v8::FunctionTemplate::builder(meta_resolve)
             .data(data_arr.into())
             .build(scope);
         if let Some(resolve_fn) = resolve_tmpl.get_function(scope) {
             let key = v8::String::new(scope, "resolve").unwrap();
-            meta.set(scope, key.into(), resolve_fn.into());
+            meta.create_data_property(scope, key.into(), resolve_fn.into());
         }
     }
 }
@@ -1960,6 +2050,7 @@ pub fn dynamic_import_callback<'s>(
     let promise = resolver.get_promise(scope);
     let raw_spec = specifier.to_rust_string_lossy(scope);
     let referrer_url = referrer_from_hdo(scope, host_defined_options, resource_name);
+    let authority = authority_from_hdo(scope, host_defined_options);
     // Source entrypoints may carry an absolute path rather than a file URL.
     // Use the same importer identity as static module resolution.
     let referrer_url = source_specifier_path(&referrer_url)
@@ -1999,6 +2090,31 @@ pub fn dynamic_import_callback<'s>(
         None
     };
 
+    // The bootstrap importing its Realm's entry uses the creator's authority,
+    // never its own, and never the child's rules alone.
+    if is_realm_entry_import(scope, &referrer_url, &spec, authority) {
+        v8::tc_scope!(tc, scope);
+        let module = load_realm_entry(tc, &spec, &referrer_url);
+        settle_dynamic_import(tc, module, resolver);
+        return Some(promise);
+    }
+
+    // In REPL mode there is no entry module; clear `bootstrapping` once
+    // `internal:bootstrap` hands off to `internal:repl-handler`.
+    if authority == ImportAuthority::Builtin
+        && matches!(
+            referrer_url.as_str(),
+            "internal/bootstrap.mjs" | "internal:bootstrap"
+        )
+        && spec == "internal:repl-handler"
+    {
+        let state_rc = get_state(scope);
+        let mut st = state_rc.borrow_mut();
+        if st.repl_mode {
+            st.bootstrapping = false;
+        }
+    }
+
     // Pre-check for blocked builtins WITHOUT creating a TryCatch.
     // Using scope.throw_exception() inside a TryCatch and then calling
     // tc.reset() can leave the isolate in an unexpected state when called
@@ -2009,13 +2125,9 @@ pub fn dynamic_import_callback<'s>(
         let state_rc = crate::state::get_state(scope);
         let is_blocked = {
             let st = state_rc.borrow();
-            let is_builtin_ref = referrer_url.starts_with("fino:")
-                || referrer_url.starts_with("internal:")
-                || st
-                    .builtin_specifiers
-                    .values()
-                    .any(|v| v.as_str() == referrer_url.as_str());
-            if is_builtin_ref && spec.starts_with("internal:") {
+            // Builtin dynamic imports of public modules stay subject to the
+            // Realm's rules because their specifiers are often caller-supplied.
+            if spec.starts_with("internal:") && authority.bypasses_block(&spec) {
                 false
             } else {
                 let dir =
@@ -2035,33 +2147,7 @@ pub fn dynamic_import_callback<'s>(
 
     v8::tc_scope!(tc, scope);
 
-    let module: Option<v8::Local<v8::Module>> = if spec.starts_with("fino:")
-        || spec.starts_with("internal:")
-    {
-        get_or_load_builtin(tc, &spec, Some(&referrer_url))
-    } else {
-        // For non-builtin specifiers, check if there's an import directive
-        // (e.g. Remap) that routes this spec through the builtin resolver.
-        let has_directive = {
-            let state_rc = crate::state::get_state(tc);
-            let st = state_rc.borrow();
-            let d = crate::state::resolve_directive(&st.import_rules, Some(&referrer_url), &spec);
-            matches!(
-                d,
-                Some(ImportDirective::Block)
-                    | Some(ImportDirective::Remap { .. })
-                    | Some(ImportDirective::Source { .. })
-                    | Some(ImportDirective::Facade(..))
-                    | Some(ImportDirective::Installed { .. })
-            )
-        };
-        if has_directive {
-            get_or_load_builtin(tc, &spec, Some(&referrer_url))
-        } else {
-            resolve_fs_specifier(tc, &spec, referrer_dir.as_deref(), Some(&referrer_url))
-                .and_then(|p| get_or_load_fs_module(tc, &p))
-        }
-    };
+    let module = load_specifier(tc, &spec, &referrer_url, referrer_dir.as_deref(), authority);
 
     settle_dynamic_import(tc, module, resolver);
     Some(promise)
@@ -2149,24 +2235,406 @@ fn referrer_from_hdo(
     }
 }
 
-// Realm construction authorizes the entrypoint separately from its imports.
-// Only runtime bootstrap code can exercise this exception.
-fn is_realm_entry_import(scope: &mut v8::PinScope, from: Option<&str>, spec: &str) -> bool {
-    if !matches!(from, Some("internal/bootstrap.mjs" | "internal:bootstrap")) {
-        return false;
+/// Read the import authority `compile_module_with_authority` stored in a
+/// module's host-defined options. Anything else carries no authority.
+///
+/// # Safety
+/// As for [`referrer_from_hdo`]: V8 always passes a `PrimitiveArray` here,
+/// and the length check guards the `get()` call. The slot is set only by
+/// `compile_module_record`; scripts compiled elsewhere have shorter arrays.
+fn authority_from_hdo(scope: &mut v8::PinScope, hdo: v8::Local<v8::Data>) -> ImportAuthority {
+    let arr = unsafe { v8::Local::<v8::PrimitiveArray>::cast_unchecked(hdo) };
+    if arr.length() < 2 {
+        return ImportAuthority::User;
     }
-    get_state(scope).borrow().entry_path.as_deref() == Some(spec)
+    let value = arr.get(scope, 1);
+    if !value.is_int32() {
+        return ImportAuthority::User;
+    }
+    ImportAuthority::from_code(value.integer_value(scope).unwrap_or(0))
 }
 
-/// Resolve a filesystem specifier to an absolute `PathBuf`.
+/// Import authority recorded for a compiled module; unrecorded modules are user code.
+fn module_authority(scope: &mut v8::PinScope, module: v8::Local<v8::Module>) -> ImportAuthority {
+    module
+        .script_id()
+        .and_then(|id| get_state(scope).borrow().module_authority.get(&id).copied())
+        .unwrap_or(ImportAuthority::User)
+}
+
+/// Whether this is the child bootstrap importing its Realm's entry module.
+fn is_realm_entry_import(
+    scope: &mut v8::PinScope,
+    from: &str,
+    spec: &str,
+    authority: ImportAuthority,
+) -> bool {
+    authority == ImportAuthority::Builtin
+        && matches!(from, "internal/bootstrap.mjs" | "internal:bootstrap")
+        && get_state(scope).borrow().entry_path.as_deref() == Some(spec)
+}
+
+/// Identity a module presents as an importer: its builtin or rule-defined
+/// specifier, or the file URL it was loaded from.
+pub(crate) fn module_identity(st: &crate::state::FinoState, script_id: i32) -> Option<String> {
+    st.builtin_specifiers.get(&script_id).cloned().or_else(|| {
+        st.module_paths
+            .get(&script_id)
+            .map(|p| file_url_from_path(p))
+    })
+}
+
+/// The I/O families with a registered fail-closed `internal:guest/io/*` builtin.
+pub(crate) fn guest_io_families() -> Vec<&'static str> {
+    BUILTINS
+        .iter()
+        .filter_map(|(spec, _)| spec.strip_prefix("internal:guest/io/"))
+        .collect()
+}
+
+/// Throw `message` as an Error and return `None`.
+fn throw_none<'s, T>(scope: &mut v8::PinScope<'s, '_>, message: &str) -> Option<T> {
+    if let Some(message) = v8::String::new(scope, message) {
+        let exception = v8::Exception::error(scope, message);
+        scope.throw_exception(exception);
+    }
+    None
+}
+
+/// Load a Realm's entry module with its creator's authority.
+///
+/// A recipe-authorized runtime entry is loaded straight from the builtin
+/// registry, so no rule can redirect it; the host's own Realms load theirs as
+/// the bootstrap's import. Otherwise the entry is resolved the way its creator would resolve it: the
+/// child's rules may define or redirect the name, but anything they leave to
+/// the creator's Realm — a builtin, a file, or a parent rule — must be one the
+/// creator's rules (`import_rules[..inherited_rules]`) admit, evaluated for
+/// the creating module. Private builtins are never an unprivileged entry.
+fn load_realm_entry<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    entry: &str,
+    from: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    use crate::state::resolve_directive;
+    const MAX_REMAP_DEPTH: usize = 64;
+
+    let state_rc = get_state(scope);
+    let (rules, policy) = {
+        let mut st = state_rc.borrow_mut();
+        // `internal:bootstrap` has finished installing globals, deterministic
+        // effects, and sandbox policy. Clear `bootstrapping` here for every
+        // Realm except `SimGuest`, which keeps it armed until
+        // `internal:sim/guest` installs hermetic globals and hands off to
+        // `importAsUser`.
+        if st.entry_policy.authority != crate::state::EntryAuthority::SimGuest {
+            st.bootstrapping = false;
+        }
+        (st.import_rules.clone(), st.entry_policy.clone())
+    };
+    match policy.authority {
+        crate::state::EntryAuthority::TestWorker
+        | crate::state::EntryAuthority::SimGuest
+        | crate::state::EntryAuthority::Runtime => {
+            return load_registered_builtin(scope, entry, Some(from));
+        }
+        crate::state::EntryAuthority::Host => {
+            return load_specifier(scope, entry, from, None, ImportAuthority::Builtin);
+        }
+        crate::state::EntryAuthority::Creator => {}
+    }
+    let importer = policy.importer.as_deref();
+    let split = policy.inherited_rules.min(rules.len());
+    // A creator with no module identity (eval, `new Function`) must not slip
+    // between importer-scoped rules: every scoped block binds it, and no
+    // scoped allow does.
+    let (parent, child) = if importer.is_none() {
+        (
+            crate::state::unattributed_rules(&rules[..split]),
+            crate::state::unattributed_rules(&rules[split..]),
+        )
+    } else {
+        (rules[..split].to_vec(), rules[split..].to_vec())
+    };
+    let parent = &parent[..];
+    let mut spec = entry.to_string();
+    for _ in 0..MAX_REMAP_DEPTH {
+        // Names the child's own rules define are authored by the creator.
+        match resolve_directive(&child, importer, &spec).cloned() {
+            Some(ImportDirective::Remap { target }) => {
+                spec = target;
+                continue;
+            }
+            Some(
+                directive @ (ImportDirective::Source { .. }
+                | ImportDirective::Facade(..)
+                | ImportDirective::Installed { .. }),
+            ) => {
+                return load_with_directive(
+                    scope,
+                    &spec,
+                    importer,
+                    ImportAuthority::User,
+                    Some(directive),
+                    &mut std::collections::HashSet::new(),
+                );
+            }
+            _ => {}
+        }
+        // Everything else is the creator's own import.
+        match resolve_directive(parent, importer, &spec).cloned() {
+            Some(ImportDirective::Block) => {
+                return throw_none(
+                    scope,
+                    &format!("Realm entry '{entry}' is blocked for the Realm's creator"),
+                );
+            }
+            Some(ImportDirective::Remap { target }) => {
+                spec = target;
+                continue;
+            }
+            Some(
+                directive @ (ImportDirective::Source { .. }
+                | ImportDirective::Facade(..)
+                | ImportDirective::Installed { .. }),
+            ) => {
+                return load_with_directive(
+                    scope,
+                    &spec,
+                    importer,
+                    ImportAuthority::User,
+                    Some(directive),
+                    &mut std::collections::HashSet::new(),
+                );
+            }
+            _ => {}
+        }
+        if spec.starts_with("internal:") {
+            return throw_none(
+                scope,
+                &format!(
+                    "Realm entry '{entry}' resolves to private builtin '{spec}'; only runtime builtins may start from it"
+                ),
+            );
+        }
+        if spec.starts_with("fino:") {
+            return load_registered_builtin(scope, &spec, Some(from));
+        }
+        let path = resolve_fs_path(scope, &spec, None)?;
+        let Some(path) = checked_fs_path(parent, importer, path) else {
+            return throw_none(
+                scope,
+                &format!("Realm entry '{entry}' is blocked for the Realm's creator"),
+            );
+        };
+        return get_or_load_fs_module(scope, &path);
+    }
+    throw_none(
+        scope,
+        &format!("Realm entry '{entry}' exceeds the maximum remap depth ({MAX_REMAP_DEPTH})"),
+    )
+}
+
+/// Load `spec` as an import from `from` with `authority`, the common path for
+/// dynamic imports.
+fn load_specifier<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec: &str,
+    from: &str,
+    referrer_dir: Option<&Path>,
+    authority: ImportAuthority,
+) -> Option<v8::Local<'s, v8::Module>> {
+    if spec.starts_with("fino:") || spec.starts_with("internal:") {
+        return get_or_load_builtin(scope, spec, Some(from), authority);
+    }
+    // A non-builtin specifier may still be routed by an import directive.
+    let has_directive = {
+        let state_rc = get_state(scope);
+        let st = state_rc.borrow();
+        matches!(
+            crate::state::resolve_directive(&st.import_rules, Some(from), spec),
+            Some(
+                ImportDirective::Block
+                    | ImportDirective::Remap { .. }
+                    | ImportDirective::Source { .. }
+                    | ImportDirective::Facade(..)
+                    | ImportDirective::Installed { .. }
+            )
+        )
+    };
+    if has_directive {
+        return get_or_load_builtin(scope, spec, Some(from), authority);
+    }
+    let path = resolve_fs_specifier(scope, spec, referrer_dir, Some(from))?;
+    get_or_load_fs_module(scope, &path)
+}
+
+/// Import a caller-named `spec` with user authority and no referrer, settling
+/// a new promise. With no importer to attribute it to, every importer-scoped
+/// block in this Realm binds the import, along every remap it follows.
+pub(crate) fn import_unattributed_user<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec: &str,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise = resolver.get_promise(scope);
+    v8::tc_scope!(tc, scope);
+    let module = load_unattributed_user(tc, spec);
+    settle_dynamic_import(tc, module, resolver);
+    Some(promise)
+}
+
+fn load_unattributed_user<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    use crate::state::resolve_directive;
+    const MAX_REMAP_DEPTH: usize = 64;
+    // SimGuest keeps `bootstrapping = true` until `internal:sim/guest` hands
+    // off to the caller's entry here, so no user-authored Source can run
+    // during bootstrap or before hermetic globals are installed.
+    {
+        let state_rc = get_state(scope);
+        let mut st = state_rc.borrow_mut();
+        if st.entry_policy.authority == crate::state::EntryAuthority::SimGuest {
+            st.bootstrapping = false;
+        }
+    }
+    let view = crate::state::unattributed_rules(&get_state(scope).borrow().import_rules);
+    let mut name = spec.to_string();
+    let mut visited = std::collections::HashSet::new();
+    for depth in 0.. {
+        match resolve_directive(&view, None, &name).cloned() {
+            Some(ImportDirective::Block) => {
+                return throw_none(
+                    scope,
+                    &format!("Import of '{spec}' is blocked in this Realm"),
+                );
+            }
+            Some(ImportDirective::Remap { target }) if depth < MAX_REMAP_DEPTH => {
+                if !visited.insert(name) {
+                    return throw_none(
+                        scope,
+                        &format!("Import of '{spec}' has a circular Remap rule"),
+                    );
+                }
+                name = target;
+            }
+            Some(ImportDirective::Remap { .. }) => {
+                return throw_none(
+                    scope,
+                    &format!("Import of '{spec}' exceeds the maximum remap depth"),
+                );
+            }
+            Some(
+                directive @ (ImportDirective::Source { .. }
+                | ImportDirective::Facade(..)
+                | ImportDirective::Installed { .. }),
+            ) => {
+                return load_with_directive(
+                    scope,
+                    &name,
+                    None,
+                    ImportAuthority::User,
+                    Some(directive),
+                    &mut visited,
+                );
+            }
+            None | Some(ImportDirective::Inherit)
+                if name.starts_with("fino:") || name.starts_with("internal:") =>
+            {
+                return load_with_directive(
+                    scope,
+                    &name,
+                    None,
+                    ImportAuthority::User,
+                    None,
+                    &mut visited,
+                );
+            }
+            None | Some(ImportDirective::Inherit) => {
+                let path = resolve_fs_path(scope, &name, None)?;
+                let Some(path) = checked_fs_path(&view, None, path) else {
+                    return throw_none(
+                        scope,
+                        &format!("Import of '{spec}' is blocked in this Realm"),
+                    );
+                };
+                return get_or_load_fs_module(scope, &path);
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Canonicalize `path` and return it unless `rules` block it under either
+/// name, so a resolver cannot alias a blocked file through a non-canonical
+/// spelling or a symlink.
+fn checked_fs_path(
+    rules: &[crate::state::ImportRule],
+    from: Option<&str>,
+    path: PathBuf,
+) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if fs_path_blocked(rules, from, &path) || fs_path_blocked(rules, from, &canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Whether the last of `rules` naming `path` (or its file URL) for `from`
+/// blocks it.
+fn fs_path_blocked(rules: &[crate::state::ImportRule], from: Option<&str>, path: &Path) -> bool {
+    let url = file_url_from_path(path);
+    let path_string = path.to_string_lossy();
+    rules
+        .iter()
+        .rev()
+        .find(|rule| {
+            rule.from
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(from.unwrap_or("")))
+                && (rule.pattern.matches(&path_string) || rule.pattern.matches(&url))
+        })
+        .is_some_and(|rule| matches!(rule.directive, ImportDirective::Block))
+}
+
+/// Resolve a filesystem specifier to an absolute, canonical `PathBuf`.
 ///
 /// Delegates to the JS `resolve_fn` callback if one has been registered by
 /// `internal:loader`, otherwise falls back to the Rust `resolve_path` helper.
+/// The resolver runs in the importing Realm and may be tampered with, so its
+/// answer is canonicalized and checked here under both spellings.
 fn resolve_fs_specifier(
     scope: &mut v8::PinScope,
     spec: &str,
     referrer_dir: Option<&Path>,
     from: Option<&str>,
+) -> Option<PathBuf> {
+    let path = resolve_fs_path(scope, spec, referrer_dir)?;
+    // A path and its file URL name the same target. Evaluate them together so
+    // an explicit path allow survives a deny-all baseline, while later target
+    // denies still cover relative, package and symlink aliases.
+    let checked = {
+        let state_rc = get_state(scope);
+        let st = state_rc.borrow();
+        checked_fs_path(&st.import_rules, from, path)
+    };
+    match checked {
+        Some(path) => Some(path),
+        // Name the specifier as written: the resolved or canonical path could
+        // disclose where a blocked file lives.
+        None => throw_none(
+            scope,
+            &format!("Import of '{spec}' is blocked in this Realm"),
+        ),
+    }
+}
+
+/// Resolve a filesystem specifier to a path, without consulting import rules.
+fn resolve_fs_path(
+    scope: &mut v8::PinScope,
+    spec: &str,
+    referrer_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let state_rc = get_state(scope);
     let (resolve_fn, root) = {
@@ -2176,7 +2644,7 @@ fn resolve_fs_specifier(
         (resolve_fn, root)
     };
 
-    let path = if let Some(func) = resolve_fn {
+    if let Some(func) = resolve_fn {
         let root_str = v8::String::new(scope, &root.to_string_lossy())?;
         let spec_val: v8::Local<v8::Value> = v8::String::new(scope, spec)?.into();
         let this = v8::undefined(scope).into();
@@ -2198,38 +2666,7 @@ fn resolve_fs_specifier(
                 None
             }
         }
-    }?;
-    if is_realm_entry_import(scope, from, spec) {
-        return Some(path);
     }
-    // A canonical path and its file URL name the same target. Evaluate them
-    // together so an explicit path allow survives a deny-all baseline, while
-    // later target denies still cover relative, package and symlink aliases.
-    let url = file_url_from_path(&path);
-    let path_string = path.to_string_lossy();
-    let blocked = {
-        let st = state_rc.borrow();
-        st.import_rules
-            .iter()
-            .rev()
-            .find(|rule| {
-                rule.from
-                    .as_ref()
-                    .is_none_or(|pattern| pattern.matches(from.unwrap_or("")))
-                    && (rule.pattern.matches(&path_string) || rule.pattern.matches(&url))
-            })
-            .is_some_and(|rule| matches!(rule.directive, ImportDirective::Block))
-    };
-    if blocked {
-        let msg = v8::String::new(
-            scope,
-            &format!("Import of '{url}' is blocked in this Realm"),
-        )?;
-        let exc = v8::Exception::error(scope, msg);
-        scope.throw_exception(exc);
-        return None;
-    }
-    Some(path)
 }
 
 /// Instantiate, evaluate, and settle a dynamic-import promise resolver.
@@ -2296,17 +2733,25 @@ fn get_or_load_builtin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
     from: Option<&str>,
+    authority: ImportAuthority,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    get_or_load_builtin_inner(scope, spec, from, &mut std::collections::HashSet::new())
+    get_or_load_builtin_inner(
+        scope,
+        spec,
+        from,
+        authority,
+        &mut std::collections::HashSet::new(),
+    )
 }
 
 fn get_or_load_builtin_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     spec: &str,
     from: Option<&str>,
+    authority: ImportAuthority,
     visited: &mut std::collections::HashSet<String>,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    use crate::state::resolve_directive;
+    use crate::state::{resolve_directive, resolve_directive_ignoring_blocks};
 
     let state_rc = get_state(scope);
 
@@ -2314,28 +2759,32 @@ fn get_or_load_builtin_inner<'s>(
     //    The default rules in the root realm block `internal:*` from all
     //    importers except those whose specifier starts with `fino:` or
     //    `internal:`. Child realms inherit those rules automatically.
-    //    Bypass Block rules when the referrer is a builtin (internal:* / fino:*)
-    //    because builtins must always be able to import other builtins regardless
-    //    of user-specified realm restrictions.
-    let entry_import = is_realm_entry_import(scope, from, spec);
+    //    Bypass Block rules only by the importing module's recorded authority:
+    //    embedded builtins must reach other builtins regardless of Realm
+    //    restrictions, but a module's name never confers that authority, and a
+    //    downstream Block never shadows an earlier Remap/Facade/Source
+    //    replacement into falling through to the real host builtin.
     let directive = {
         let st = state_rc.borrow();
-        let d = resolve_directive(&st.import_rules, from, spec).cloned();
-        if matches!(d, Some(ImportDirective::Block)) {
-            let is_builtin_from = from.map_or(false, |f| {
-                f.starts_with("fino:")
-                    || f.starts_with("internal:")
-                    || st.builtin_specifiers.values().any(|v| v == f)
-            });
-            if is_builtin_from || entry_import {
-                None
-            } else {
-                d
-            }
+        if authority.bypasses_block(spec) {
+            resolve_directive_ignoring_blocks(&st.import_rules, from, spec).cloned()
         } else {
-            d
+            resolve_directive(&st.import_rules, from, spec).cloned()
         }
     };
+    load_with_directive(scope, spec, from, authority, directive, visited)
+}
+
+/// Load `spec` as `directive` (already resolved for `from`) directs.
+fn load_with_directive<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec: &str,
+    from: Option<&str>,
+    authority: ImportAuthority,
+    directive: Option<ImportDirective>,
+    visited: &mut std::collections::HashSet<String>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let state_rc = get_state(scope);
 
     // Cached modules retain identity, never the previous importer's authority.
     if !matches!(
@@ -2383,10 +2832,22 @@ fn get_or_load_builtin_inner<'s>(
                 scope.throw_exception(exc);
                 return None;
             }
-            return get_or_load_builtin_inner(scope, &target, from, visited);
+            return get_or_load_builtin_inner(scope, &target, from, authority, visited);
         }
 
         Some(ImportDirective::Source { code, source_map }) => {
+            let bootstrap_blocked = {
+                let st = state_rc.borrow();
+                st.bootstrapping && !st.entry_policy.allow_bootstrap_source
+            };
+            if bootstrap_blocked {
+                return throw_none(
+                    scope,
+                    &format!("Module '{spec}' cannot execute source code during Realm bootstrap"),
+                );
+            }
+            // Source text is authored by whoever wrote the rule, so its imports
+            // obey this Realm's rules whatever specifier it is given.
             let source_map_url = register_source_map_from_json(scope, spec, &source_map);
             let m = compile_source_module(scope, &code, spec, source_map_url.as_deref())?;
             if let Some(id) = m.script_id() {
@@ -2408,7 +2869,44 @@ fn get_or_load_builtin_inner<'s>(
         }
 
         Some(ImportDirective::Facade(synthetic_spec)) => {
-            let (code, source_map_url) = if let Some(module_specifier) = &synthetic_spec.module {
+            let bootstrap_blocked = synthetic_spec.source.is_some() && {
+                let st = state_rc.borrow();
+                st.bootstrapping && !st.entry_policy.allow_bootstrap_source
+            };
+            if bootstrap_blocked {
+                return throw_none(
+                    scope,
+                    &format!("Facade '{spec}' cannot execute custom source during Realm bootstrap"),
+                );
+            }
+            // The generated module names itself by this specifier, so it must
+            // not pose as a private builtin to `from`-scoped rules.
+            if synthetic_spec.specifier.starts_with("internal:") {
+                return throw_none(
+                    scope,
+                    &format!(
+                        "Facade specifier '{}' names a private builtin",
+                        synthetic_spec.specifier
+                    ),
+                );
+            }
+            let (code, source_map_url, module_authority) = if let Some(module_specifier) =
+                &synthetic_spec.module
+            {
+                // A registered body is compiled with builtin authority under an
+                // arbitrary name, so only modules built to be exposed to a less
+                // privileged Realm may serve as one.
+                if !module_specifier.starts_with(GUEST_BUILTIN_PREFIX) {
+                    let msg = v8::String::new(
+                        scope,
+                        &format!(
+                            "Facade module '{module_specifier}' must be a {GUEST_BUILTIN_PREFIX}* builtin"
+                        ),
+                    )?;
+                    let exc = v8::Exception::error(scope, msg);
+                    scope.throw_exception(exc);
+                    return None;
+                }
                 match BUILTINS
                     .iter()
                     .find(|(candidate, _)| *candidate == module_specifier.as_str())
@@ -2420,7 +2918,11 @@ fn get_or_load_builtin_inner<'s>(
                             source_map_url,
                             ..
                         },
-                    )) => ((*code).to_string(), Some(*source_map_url)),
+                    )) => (
+                        (*code).to_string(),
+                        Some(*source_map_url),
+                        ImportAuthority::Builtin,
+                    ),
                     Some(_) => {
                         let msg = v8::String::new(
                             scope,
@@ -2444,27 +2946,35 @@ fn get_or_load_builtin_inner<'s>(
                 (
                     crate::realm::synthetic::create_module_source(&synthetic_spec),
                     None,
+                    crate::realm::synthetic::stub_authority(&synthetic_spec),
                 )
             };
             if let Some(source_map_url) = source_map_url {
                 register_embedded_source_map(scope, &synthetic_spec.specifier, source_map_url);
             }
             // Compile with the facade specifier so import-rule `from`-clause
-            // matching works. Facade specifiers (e.g. "fino:file") fall under
-            // fino:* in the default rules, granting access to internal:* without
-            // explicit builtin_specifiers registration.
-            let m = compile_source_module(scope, &code, &synthetic_spec.specifier, source_map_url)?;
+            // matching and `import.meta.url` identify the facade. Generated and
+            // custom bodies may reach only the Facade RPC runtime.
+            let m = compile_module_with_authority(
+                scope,
+                &code,
+                &synthetic_spec.specifier,
+                source_map_url,
+                module_authority,
+            )?;
             if let Some(id) = m.script_id() {
                 state_rc
                     .borrow_mut()
                     .builtin_specifiers
                     .insert(id, synthetic_spec.specifier.clone());
             }
+            // Cache under the name this rule matched: keying by the Facade's
+            // own specifier would let it shadow an unrelated builtin.
             let global = v8::Global::new(scope, m);
             state_rc
                 .borrow_mut()
                 .builtin_cache
-                .insert(synthetic_spec.specifier.clone(), global);
+                .insert(spec.to_string(), global);
             return Some(m);
         }
 
@@ -2495,6 +3005,23 @@ fn get_or_load_builtin_inner<'s>(
         let path = resolve_fs_specifier(scope, spec, directory.as_deref(), from)?;
         return get_or_load_fs_module(scope, &path);
     }
+    load_registered_builtin(scope, spec, from)
+}
+
+/// Load a builtin from the static registry, ignoring import rules.
+fn load_registered_builtin<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec: &str,
+    from: Option<&str>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let state_rc = get_state(scope);
+    let cached = {
+        let st = state_rc.borrow();
+        st.builtin_cache.get(spec).map(|m| v8::Local::new(scope, m))
+    };
+    if let Some(m) = cached {
+        return Some(m);
+    }
 
     // 3. Fall back to the static BUILTINS registry. An unresolved specifier must
     // throw: returning None with no pending exception makes every downstream
@@ -2521,7 +3048,7 @@ fn get_or_load_builtin_inner<'s>(
                 m
             } else {
                 register_embedded_source_map(scope, spec, source_map_url);
-                compile_source_module(scope, code, spec, Some(source_map_url))?
+                compile_builtin_module(scope, code, spec, Some(source_map_url))?
             };
             if let Some(id) = m.script_id() {
                 state_rc
@@ -2603,18 +3130,84 @@ fn load_fs_module_uncached<'s>(
 /// Stores `resource_name` in V8's host-defined options (`PrimitiveArray[0]`)
 /// so the dynamic-import callback can reliably identify the referrer
 /// regardless of how the code was invoked (module, eval, etc.).
+/// Compile author-supplied module source with `User` import authority.
 pub fn compile_source_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source_text: &str,
     resource_name: &str,
     source_map_url: Option<&str>,
 ) -> Option<v8::Local<'s, v8::Module>> {
+    compile_module_with_authority(
+        scope,
+        source_text,
+        resource_name,
+        source_map_url,
+        ImportAuthority::User,
+    )
+}
+
+/// Compile embedded runtime source with `Builtin` import authority.
+pub fn compile_builtin_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+    resource_name: &str,
+    source_map_url: Option<&str>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    compile_module_with_authority(
+        scope,
+        source_text,
+        resource_name,
+        source_map_url,
+        ImportAuthority::Builtin,
+    )
+}
+
+/// Compile a module and bind `authority` to its record.
+///
+/// Static imports read the authority by script id; dynamic imports read the
+/// copy stored in the host-defined options, which page code cannot forge.
+pub fn compile_module_with_authority<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+    resource_name: &str,
+    source_map_url: Option<&str>,
+    authority: ImportAuthority,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let module =
+        compile_module_record(scope, source_text, resource_name, source_map_url, authority)?;
+    // Script ids may repeat for recompiled text; never let a stale grant
+    // outlive the module it described. A bare isolate has no grants to keep.
+    let state_rc = scope
+        .get_slot::<std::rc::Rc<std::cell::RefCell<crate::state::FinoState>>>()
+        .cloned();
+    if let Some(id) = module.script_id()
+        && let Some(state_rc) = state_rc
+    {
+        let mut st = state_rc.borrow_mut();
+        if authority == ImportAuthority::User {
+            st.module_authority.remove(&id);
+        } else {
+            st.module_authority.insert(id, authority);
+        }
+    }
+    Some(module)
+}
+
+fn compile_module_record<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+    resource_name: &str,
+    source_map_url: Option<&str>,
+    authority: ImportAuthority,
+) -> Option<v8::Local<'s, v8::Module>> {
     let name = v8::String::new(scope, resource_name)?;
     let source_map_url = source_map_url
         .and_then(|url| v8::String::new(scope, url))
         .map(|value| value.into());
-    let hdo = v8::PrimitiveArray::new(scope, 1);
+    let hdo = v8::PrimitiveArray::new(scope, 2);
     hdo.set(scope, 0, name.into());
+    let authority_code = v8::Integer::new(scope, authority.code());
+    hdo.set(scope, 1, authority_code.into());
     let origin = v8::ScriptOrigin::new(
         scope,
         name.into(),
@@ -2668,6 +3261,8 @@ pub fn register_embedded_source_map(
 
 /// Register a module's script_id as a builtin so `internal:*` imports are
 /// allowed from it.
+/// Register a runtime module compiled with [`compile_builtin_module`] under its
+/// builtin specifier for relative imports, `from` matching and `import.meta.url`.
 pub fn register_as_builtin(scope: &mut v8::PinScope, module: v8::Local<v8::Module>, spec: &str) {
     if let Some(id) = module.script_id() {
         get_state(scope)

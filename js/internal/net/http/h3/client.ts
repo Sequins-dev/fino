@@ -671,7 +671,10 @@ export class H3ClientSession {
             }
             session.receiveStreamData(sid, result.value);
           }
-        } catch {}
+        } catch {
+        } finally {
+          session.streamInputClosed(sid);
+        }
       })();
     };
     // Bind the 3 mandatory local unidirectional streams.
@@ -840,6 +843,8 @@ export class H3ClientSession {
           pending.abortCleanup?.();
           this.#pending.delete(sid);
         }
+      } finally {
+        this.#session.streamInputClosed(sid);
       }
     })();
     const body = bodySourceFromInit(url, init);

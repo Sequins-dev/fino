@@ -1,6 +1,8 @@
 /** The internal:io family boundary between builtins and host I/O. */
 import { describe, it } from 'fino:test/test';
 import { Realm, ImportMap } from 'fino:realm';
+import { mintEntryToken } from 'internal:realm-native';
+import { normaliseRules } from 'internal:realm/entry-authority';
 import { DiskFileSystem } from 'fino:file';
 
 const decoder = new TextDecoder();
@@ -13,7 +15,7 @@ const DIRECT_LIBC_ALLOWED: Record<string, string> = {
   'internal/runtime/io_uring.ts': 'readiness backend',
   'internal/runtime/kqueue.ts': 'readiness backend',
   'internal/runtime/poll.ts': 'readiness backend',
-  'internal/runtime/libc.ts': 'diagnostic output and processor count',
+  'internal/runtime/host-libc.ts': 'diagnostic output and processor count',
   'internal/runtime/output-capture.ts': 'fino test CLI output capture',
 };
 
@@ -86,18 +88,25 @@ describe('internal:io families', () => {
         }
       }
     `;
-    using realm = new Realm({
-      entry: 'internal:io-probe',
-      overrides: ImportMap.inherit([
-        {
-          pattern: 'internal:io/stream',
-          directive: { type: 'source', code: stream, source_map: '' },
-        },
-        {
-          pattern: 'internal:io-probe',
-          directive: { type: 'source', code: entry, source_map: '' },
-        },
-      ]),
+    // Realm-authored source carries its author's import authority, never a
+    // builtin's, so the replacement and probe take file identities that this
+    // test runner lets reach internal:* modules.
+    // Replacing a private builtin takes a builtin's entry token.
+    const replacement = new URL('./io-stream-replacement.ts', import.meta.url).pathname;
+    const specifier = new URL('./io-probe.ts', import.meta.url).pathname;
+    const overrides = ImportMap.inherit([
+      {
+        pattern: 'internal:io/stream',
+        directive: { type: 'remap', target: replacement },
+      },
+      {
+        pattern: replacement,
+        directive: { type: 'source', code: stream, source_map: '' },
+      },
+    ]);
+    using realm = Realm.fromSource(entry, {
+      specifier,
+      entryToken: mintEntryToken('test-rules', specifier, normaliseRules(overrides.toRules())),
     });
     const result = (await realm.call(new URL(import.meta.url).pathname)) as {
       fd: number;
@@ -172,18 +181,16 @@ describe('internal:io families', () => {
         return [first, second];
       }
     `;
-    using realm = new Realm({
-      entry: 'internal:clock-probe',
-      overrides: ImportMap.inherit([
-        {
-          pattern: 'internal:io/clock',
-          directive: { type: 'source', code: clock, source_map: '' },
-        },
-        {
-          pattern: 'internal:clock-probe',
-          directive: { type: 'source', code: entry, source_map: '' },
-        },
-      ]),
+    const specifier = 'io-clock-probe';
+    const overrides = ImportMap.inherit([
+      {
+        pattern: 'internal:io/clock',
+        directive: { type: 'source', code: clock, source_map: '' },
+      },
+    ]);
+    using realm = Realm.fromSource(entry, {
+      specifier,
+      entryToken: mintEntryToken('test-rules', specifier, normaliseRules(overrides.toRules())),
     });
     const [first, second] = (await realm.call()) as [number, number];
     t.equal(second - first, 5, 'performance.now() reads the replacement clock');

@@ -310,9 +310,9 @@ fn native_receive(
     let handle = args.get(0).integer_value(scope).unwrap_or(-1) as u32;
 
     let messages = receive(handle);
-    let arr = v8::Array::new(scope, messages.len() as i32);
 
-    for (i, msg) in messages.into_iter().enumerate() {
+    let mut elements: Vec<v8::Local<v8::Value>> = Vec::with_capacity(messages.len());
+    for msg in messages {
         let len = msg.len();
         let bs = v8::ArrayBuffer::new_backing_store(scope, len);
         if !msg.is_empty()
@@ -324,11 +324,11 @@ fn native_receive(
         }
         let ab = v8::ArrayBuffer::with_backing_store(scope, &bs.make_shared());
         if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len) {
-            let idx = v8::Integer::new(scope, i as i32);
-            arr.set(scope, idx.into(), u8a.into());
+            elements.push(u8a.into());
         }
     }
 
+    let arr = v8::Array::new_with_elements(scope, &elements);
     rv.set(arr.into());
 }
 

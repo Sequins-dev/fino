@@ -111,6 +111,7 @@
 import { dlopen, Pointer } from 'fino:ffi';
 import { timespecParts } from 'internal:runtime/clock';
 import { readErrno } from 'internal:io/platform';
+import { holdSignal, releaseSignal, suppressSignal } from 'internal:process';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -126,6 +127,8 @@ interface Kevent {
 /** Opaque kqueue loop handle returned by create(). */
 interface KqueueLoop {
   fd: number;
+  /** Signals this loop holds through `internal:process` `holdSignal`. */
+  signals: Set<number>;
 }
 const lib = dlopen('/usr/lib/libSystem.B.dylib', {
   kqueue: {
@@ -139,10 +142,6 @@ const lib = dlopen('/usr/lib/libSystem.B.dylib', {
   close: {
     parameters: ['i32'],
     result: 'i32',
-  },
-  signal: {
-    parameters: ['i32', 'usize'],
-    result: 'usize',
   },
   __error: {
     parameters: [],
@@ -517,7 +516,7 @@ function registerChanges(kqFd: number, changeBuf: ArrayBuffer, nChanges: number)
 export function create(): KqueueLoop {
   const fd = lib.symbols.kqueue();
   if (fd < 0) throw new Error(`kqueue() failed: ${fd}`);
-  return { fd };
+  return { fd, signals: new Set() };
 }
 /**
  * The thread reactor's kqueue fd. It becomes readable when registered work is
@@ -773,17 +772,32 @@ export function removeVnode(loop: KqueueLoop, fd: number): void {
   // Ignore errors — the fd may already be closed or the filter removed.
   lib.symbols.kevent(loop.fd, _changePtr, 1, 0n, 0, _zeroTsPtr);
 }
-// SIG_IGN sentinel: override default signal disposition so the process is not
-// killed and kqueue EVFILT_SIGNAL can deliver the event.
-const SIG_IGN = 1;
-const SIG_DFL = 0;
+/**
+ * Suppress `signo`'s current disposition without registering a watch.
+ *
+ * The disposition is process-wide and needs no event loop, so a realm that
+ * delegates readiness can call this itself. That matters because the kqueue
+ * filter is armed asynchronously by the main realm: without suppressing the
+ * action first, a signal delivered in the meantime would terminate the
+ * process instead of being discarded until the watch exists. The disposition
+ * the signal had before returns when its last watch or hold leaves.
+ *
+ * ```typescript no_run
+ * import * as kqueue from 'internal:runtime/kqueue';
+ * kqueue.suppressSignalDefault(15);
+ * ```
+ */
+export function suppressSignalDefault(signo: number): void {
+  suppressSignal(signo);
+}
 /**
  * Watch `signo` for delivery to this process (macOS only, via EVFILT_SIGNAL).
  * Fires repeatedly via EV_CLEAR each time the signal is received.
  *
- * Also overrides the signal's disposition to SIG_IGN so the default action
- * (e.g. process termination for SIGTERM/SIGINT) does not take effect.
- * The kqueue filter still fires even with SIG_IGN set.
+ * Also claims the signal process-wide (`internal:process` `holdSignal`) so
+ * its current action (e.g. termination for SIGTERM/SIGINT) does not run. The
+ * kqueue filter records the delivery either way. Watching an already watched
+ * signal on this loop only updates the filter.
  *
  * `signo` is returned as `ident` in events.
  *
@@ -792,31 +806,18 @@ const SIG_DFL = 0;
  * kqueue.addSignal(loop, 15);
  * ```
  */
-/**
- * Suppress `signo`'s default disposition without registering a watch.
- *
- * The disposition is process-wide and needs no event loop, so a realm that
- * delegates readiness can call this itself. That matters because the kqueue
- * filter is armed asynchronously by the main realm: without suppressing the
- * default action first, a signal delivered in the meantime would terminate the
- * process instead of being ignored until the watch exists.
- *
- * ```typescript no_run
- * import * as kqueue from 'internal:runtime/kqueue';
- * kqueue.suppressSignalDefault(15);
- * ```
- */
-export function suppressSignalDefault(signo: number): void {
-  lib.symbols.signal(signo, SIG_IGN);
-}
 export function addSignal(loop: KqueueLoop, signo: number, userData: number = signo): void {
-  // Suppress default disposition so the process is not killed.
-  suppressSignalDefault(signo);
+  if (!loop.signals.has(signo)) {
+    holdSignal(signo);
+    loop.signals.add(signo);
+  }
   writeKevent(_changeView, 0, signo, EVFILT_SIGNAL, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, userData);
   registerChanges(loop.fd, _changeBuf, 1);
 }
 /**
- * Remove signal watch for `signo` and restore default disposition.
+ * Remove the signal watch for `signo`. When no other loop or watch claims
+ * the signal, it gets back the disposition it had before Fino claimed it --
+ * `SIG_IGN` for `SIGPIPE`, for example, not `SIG_DFL`.
  *
  * ```typescript no_run
  * import * as kqueue from 'internal:runtime/kqueue';
@@ -824,10 +825,10 @@ export function addSignal(loop: KqueueLoop, signo: number, userData: number = si
  * ```
  */
 export function removeSignal(loop: KqueueLoop, signo: number): void {
-  lib.symbols.signal(signo, SIG_DFL);
   writeKevent(_changeView, 0, signo, EVFILT_SIGNAL, EV_DELETE, 0, 0, 0);
   // Ignore errors — if the filter was never registered this is a no-op.
   lib.symbols.kevent(loop.fd, _changePtr, 1, 0n, 0, _zeroTsPtr);
+  if (loop.signals.delete(signo)) releaseSignal(signo);
 }
 /**
  * Close the kqueue file descriptor and release resources.
@@ -840,6 +841,8 @@ export function removeSignal(loop: KqueueLoop, signo: number): void {
  * ```
  */
 export function destroy(loop: KqueueLoop): void {
+  for (const signo of loop.signals) releaseSignal(signo);
+  loop.signals.clear();
   lib.symbols.close(loop.fd);
 }
 export {

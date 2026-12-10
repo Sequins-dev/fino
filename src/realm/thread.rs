@@ -68,6 +68,7 @@ pub(crate) fn consume_wake(read: RawFd) {
 pub struct SpawnConfig {
     pub process_env: ProcessEnv,
     pub entry_path: String,
+    pub entry_policy: crate::state::EntryPolicy,
     pub import_rules: Vec<ImportRule>,
     pub package_map_json: Option<String>,
     pub realm_data: Option<String>,
@@ -158,6 +159,7 @@ pub fn spawn_sandbox_realm(config: SpawnConfig) -> Result<ThreadRealmHandle, Str
                     package_map_json: config.package_map_json,
                     import_rules: config.import_rules,
                     entry_path: config.entry_path,
+                    entry_policy: config.entry_policy,
                     channel_rx: child_rx,
                     channel_tx: child_tx,
                     wake_read_fd: child_wake_read,

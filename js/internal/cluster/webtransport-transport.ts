@@ -82,7 +82,7 @@ export const DEFAULT_CLUSTER_PATH = '/__fino_cluster';
 const CLUSTER_PROTOCOL = 'fino-cluster-v1';
 type ServerHandle = {
   ready: Promise<void>;
-  close(): Promise<void>;
+  close(): Promise<unknown>;
 };
 type Handler = (from: string, msg: ClusterMessage) => void;
 type LoadInfo = {

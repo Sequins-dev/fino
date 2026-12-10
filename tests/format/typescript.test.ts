@@ -281,6 +281,13 @@ const result = extraordinarilyLongCollectionName.filter((extraordinarilyLongReco
     t.equal(script.ok, true, 'formatter accepts script source mode');
     t.equal(script.code, "const value = 'ok';\n", 'formatter formats script bodies');
   });
+  it('formats a top-level return it parsed rather than throwing on the reparse', (t) => {
+    for (const sourceType of ['ts', 'dts', 'js', 'script'] as const) {
+      const result = format('return;', { sourceType });
+      t.equal(result.ok, true, `${sourceType} formats`);
+      t.equal(result.code, 'return;\n', `${sourceType} keeps the statement`);
+    }
+  });
   it('returns format diagnostics for invalid TypeScript', (t) => {
     const result = format('export function broken( {', { filename: 'broken.ts' });
     t.equal(result.ok, false, 'invalid source is marked unsuccessful');

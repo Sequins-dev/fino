@@ -46,6 +46,9 @@
       "fino:ai/model/openai": [
         "./js/ai/model/openai.ts"
       ],
+      "fino:ai/realm-agent": [
+        "./js/ai/realm-agent.ts"
+      ],
       "fino:ai/runtime": [
         "./js/ai/runtime.ts"
       ],
@@ -778,6 +781,12 @@
       "internal:database/sqlite/vfs": [
         "./js/internal/database/sqlite/vfs.ts"
       ],
+      "internal:denied/broadcast": [
+        "./js/internal/denied/broadcast.ts"
+      ],
+      "internal:denied/realm-native": [
+        "./js/internal/denied/realm-native.ts"
+      ],
       "internal:diagnostics": [
         "./js/internal/diagnostics.ts"
       ],
@@ -952,11 +961,47 @@
       "internal:gpu/vulkan": [
         "./js/internal/gpu/vulkan.ts"
       ],
+      "internal:guest/io/cwd": [
+        "./js/internal/guest/io/cwd.ts"
+      ],
+      "internal:guest/io/file": [
+        "./js/internal/guest/io/file.ts"
+      ],
+      "internal:guest/io/process": [
+        "./js/internal/guest/io/process.ts"
+      ],
+      "internal:guest/io/pty": [
+        "./js/internal/guest/io/pty.ts"
+      ],
+      "internal:guest/io/security": [
+        "./js/internal/guest/io/security.ts"
+      ],
+      "internal:guest/io/socket": [
+        "./js/internal/guest/io/socket.ts"
+      ],
+      "internal:guest/io/spawn": [
+        "./js/internal/guest/io/spawn.ts"
+      ],
+      "internal:guest/io/stream": [
+        "./js/internal/guest/io/stream.ts"
+      ],
+      "internal:guest/io/terminal": [
+        "./js/internal/guest/io/terminal.ts"
+      ],
+      "internal:guest/io/watch": [
+        "./js/internal/guest/io/watch.ts"
+      ],
+      "internal:guest/sim/file": [
+        "./js/internal/guest/sim/file.ts"
+      ],
       "internal:io/clock": [
         "./js/internal/io/clock.ts"
       ],
       "internal:io/cwd": [
         "./js/internal/io/cwd.ts"
+      ],
+      "internal:io/denied": [
+        "./js/internal/io/denied.ts"
       ],
       "internal:io/file": [
         "./js/internal/io/file.ts"
@@ -978,6 +1023,9 @@
       ],
       "internal:io/spawn": [
         "./js/internal/io/spawn.ts"
+      ],
+      "internal:io/stdio": [
+        "./js/internal/io/stdio.ts"
       ],
       "internal:io/stream": [
         "./js/internal/io/stream.ts"
@@ -1002,6 +1050,9 @@
       ],
       "internal:jobs/store": [
         "./js/internal/jobs/store.ts"
+      ],
+      "internal:json-array-stream": [
+        "./js/internal/json-array-stream.ts"
       ],
       "internal:kernel/interpret": [
         "./js/internal/kernel/interpret.ts"
@@ -1054,8 +1105,47 @@
       "internal:kernel/templates/template": [
         "./js/internal/kernel/templates/template.ts"
       ],
+      "internal:llm/blocks": [
+        "./js/internal/llm/blocks.ts"
+      ],
+      "internal:llm/decoder": [
+        "./js/internal/llm/decoder.ts"
+      ],
+      "internal:llm/engine": [
+        "./js/internal/llm/engine.ts"
+      ],
+      "internal:llm/errors": [
+        "./js/internal/llm/errors.ts"
+      ],
+      "internal:llm/files": [
+        "./js/internal/llm/files.ts"
+      ],
+      "internal:llm/generate": [
+        "./js/internal/llm/generate.ts"
+      ],
+      "internal:llm/gguf-spec": [
+        "./js/internal/llm/gguf-spec.ts"
+      ],
+      "internal:llm/hf": [
+        "./js/internal/llm/hf.ts"
+      ],
+      "internal:llm/hf-spec": [
+        "./js/internal/llm/hf-spec.ts"
+      ],
+      "internal:llm/llama": [
+        "./js/internal/llm/llama.ts"
+      ],
+      "internal:llm/registry": [
+        "./js/internal/llm/registry.ts"
+      ],
       "internal:llm/sampling": [
         "./js/internal/llm/sampling.ts"
+      ],
+      "internal:llm/spec": [
+        "./js/internal/llm/spec.ts"
+      ],
+      "internal:llm/vocab": [
+        "./js/internal/llm/vocab.ts"
       ],
       "internal:load": [
         "./js/internal/load.ts"
@@ -1143,6 +1233,9 @@
       ],
       "internal:net/http/connection-pool": [
         "./js/internal/net/http/connection-pool.ts"
+      ],
+      "internal:net/http/drain": [
+        "./js/internal/net/http/drain.ts"
       ],
       "internal:net/http/driver": [
         "./js/net/http/driver.ts"
@@ -1345,6 +1438,9 @@
       "internal:parent-rpc": [
         "./js/internal/runtime/parent-rpc.ts"
       ],
+      "internal:primordials": [
+        "./js/internal/primordials.ts"
+      ],
       "internal:process/cwd": [
         "./js/internal/process/cwd.ts"
       ],
@@ -1353,6 +1449,9 @@
       ],
       "internal:process/spawn": [
         "./js/internal/process/spawn.ts"
+      ],
+      "internal:realm/entry-authority": [
+        "./js/internal/realm/entry-authority.ts"
       ],
       "internal:realm/envelope": [
         "./js/internal/realm/envelope.ts"
@@ -1375,8 +1474,14 @@
       "internal:runtime/deterministic-effects": [
         "./js/internal/runtime/deterministic-effects.ts"
       ],
+      "internal:runtime/host-libc": [
+        "./js/internal/runtime/host-libc.ts"
+      ],
       "internal:runtime/io_uring": [
         "./js/internal/runtime/io_uring.ts"
+      ],
+      "internal:runtime/keyed-waiters": [
+        "./js/internal/runtime/keyed-waiters.ts"
       ],
       "internal:runtime/kqueue": [
         "./js/internal/runtime/kqueue.ts"
@@ -1401,6 +1506,12 @@
       ],
       "internal:runtime/random": [
         "./js/internal/runtime/random.ts"
+      ],
+      "internal:runtime/untrusted-libc": [
+        "./js/internal/runtime/untrusted-libc.ts"
+      ],
+      "internal:runtime/virtual-stdio": [
+        "./js/internal/runtime/virtual-stdio.ts"
       ],
       "internal:runtime/virtual-timers": [
         "./js/internal/runtime/virtual-timers.ts"
@@ -1468,9 +1579,6 @@
       "internal:sim/faults": [
         "./js/internal/sim/faults.ts"
       ],
-      "internal:sim/file": [
-        "./js/internal/sim/file.ts"
-      ],
       "internal:sim/guest": [
         "./js/internal/sim/guest.ts"
       ],
@@ -1516,6 +1624,15 @@
       "internal:tensor/array": [
         "./js/internal/tensor/array.ts"
       ],
+      "internal:tensor/attention": [
+        "./js/internal/tensor/attention.ts"
+      ],
+      "internal:tensor/attention-reference": [
+        "./js/internal/tensor/attention-reference.ts"
+      ],
+      "internal:tensor/attention-wasm": [
+        "./js/internal/tensor/attention-wasm.ts"
+      ],
       "internal:tensor/autocast": [
         "./js/internal/tensor/autocast.ts"
       ],
@@ -1536,6 +1653,9 @@
       ],
       "internal:tensor/conformance": [
         "./js/internal/tensor/conformance.ts"
+      ],
+      "internal:tensor/cpu-simd": [
+        "./js/internal/tensor/cpu-simd.ts"
       ],
       "internal:tensor/create": [
         "./js/internal/tensor/create.ts"
@@ -1609,6 +1729,9 @@
       "internal:tensor/quant-reference": [
         "./js/internal/tensor/quant-reference.ts"
       ],
+      "internal:tensor/quant-wasm": [
+        "./js/internal/tensor/quant-wasm.ts"
+      ],
       "internal:tensor/random": [
         "./js/internal/tensor/random.ts"
       ],
@@ -1632,6 +1755,9 @@
       ],
       "internal:tensor/tensor": [
         "./js/internal/tensor/tensor.ts"
+      ],
+      "internal:tensor/update": [
+        "./js/internal/tensor/update.ts"
       ],
       "internal:test-ordering": [
         "./js/internal/test-ordering.ts"
@@ -1698,6 +1824,9 @@
       ],
       "internal:tty/lower": [
         "./js/internal/tty/lower.ts"
+      ],
+      "internal:tty/sanitize": [
+        "./js/internal/tty/sanitize.ts"
       ],
       "internal:tty/vt": [
         "./js/internal/tty/vt.ts"
@@ -1920,6 +2049,21 @@
       ],
       "internal:vulkan/structs": [
         "./js/internal/vulkan/structs.ts"
+      ],
+      "internal:wasm/arena": [
+        "./js/internal/wasm/arena.ts"
+      ],
+      "internal:wasm/pool": [
+        "./js/internal/wasm/pool.ts"
+      ],
+      "internal:wasm/pool-protocol": [
+        "./js/internal/wasm/pool-protocol.ts"
+      ],
+      "internal:wasm/pool-worker": [
+        "./js/internal/wasm/pool-worker.ts"
+      ],
+      "internal:wasm/writer": [
+        "./js/internal/wasm/writer.ts"
       ]
     }
   }

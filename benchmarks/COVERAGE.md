@@ -175,6 +175,7 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:ai/threads` | not yet benchmarked |
 | `fino:ai/subagents` | not yet benchmarked |
 | `fino:ai/agent-workflow` | not yet benchmarked |
+| `fino:ai/realm-agent` | not yet benchmarked |
 | `fino:ai` | not yet benchmarked |
 | `fino:ai/model` | not yet benchmarked |
 | `fino:ai/model/anthropic` | not yet benchmarked |

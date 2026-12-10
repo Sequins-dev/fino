@@ -158,6 +158,38 @@ describe('fino:format/gguf — dequantize', () => {
     t.throws(() => dequantizeInto('Q8_0', block, 32, out, 9), RangeError);
   });
 
+  it('refuses a negative, fractional, or non-numeric offset or element count', (t) => {
+    const out = new Float32Array(40).fill(9);
+    const block = new Uint8Array(34);
+    new DataView(block.buffer).setUint16(0, 0x3c00, true);
+    block[2] = 1;
+    // A negative offset once passed the room check and dropped the writes
+    // below index 0 while writing the rest to the wrong slots.
+    for (const offset of [-8, -1, 1.5, NaN, Infinity]) {
+      t.throws(
+        () => dequantizeInto('Q8_0', block, 32, out, offset),
+        /outOffset must be a non-negative integer/,
+        String(offset),
+      );
+    }
+    t.throws(() => dequantizeInto('Q8_0', block, 32, out, -8), RangeError);
+    t.throws(() => dequantizeInto('F32', new Uint8Array(8), 2, out, -1), RangeError);
+    for (const elements of [-32, 32.5, NaN]) {
+      t.throws(
+        () => dequantizeInto('Q8_0', block, elements, out),
+        /elements must be a non-negative integer/,
+        String(elements),
+      );
+    }
+    t.ok(
+      out.every((v) => v === 9),
+      'nothing was written',
+    );
+    dequantizeInto('Q8_0', block, 0, out, 40);
+    dequantizeInto('Q8_0', block, 32, out, 8);
+    t.equal(out[8], 1);
+  });
+
   it('refuses partial blocks, short input, and undecodable or unknown types', (t) => {
     t.throws(() => dequantize('Q4_0', new Uint8Array(18), 16), /whole number of Q4_0 blocks/);
     t.throws(() => dequantize('Q4_K', new Uint8Array(143), 256), /needs 144 bytes/);
@@ -351,7 +383,7 @@ describe('fino:format/gguf — write and parse', () => {
     );
     t.throws(
       () => writeGguf({}, [{ name: 'w', dims: [16], type: 'Q8_0', data: new Uint8Array(17) }]),
-      /not whole blocks/,
+      /not a whole number of Q8_0 blocks/,
     );
     t.throws(
       () => writeGguf({}, [{ name: 'w', dims: [1], type: 'Q9', data: new Uint8Array(1) }]),
@@ -359,6 +391,370 @@ describe('fino:format/gguf — write and parse', () => {
     );
   });
 });
+
+describe("fino:format/gguf — the writer applies the reader's rules", () => {
+  const tensor = (name: string, dims: number[], type = 'F32', bytes?: number) => ({
+    name,
+    dims,
+    type,
+    data: new Uint8Array(
+      bytes ??
+        ggmlByteLength(
+          ggmlTypeByName(type)!,
+          dims.reduce((a, b) => a * b, 1),
+        ) ??
+        0,
+    ),
+  });
+
+  it('refuses rows that are not whole blocks even when the total is', (t) => {
+    // 16 x 2 Q4_0 values are one 32-value block in total, but each row is half a block.
+    t.throws(
+      () => writeGguf({}, [tensor('w', [16, 2], 'Q4_0', 18)]),
+      /tensor 'w' has a row of 16 elements, not a whole number of Q4_0 blocks of 32/,
+    );
+    t.throws(() => writeGguf({}, [tensor('w', [16, 2], 'Q4_0', 18)]), TypeError);
+    t.equal(parseGguf(writeGguf({}, [tensor('w', [32, 2], 'Q4_0')])).tensors[0]!.byteLength, 36);
+  });
+
+  it('refuses a general.alignment that is not a u32 power of two', (t) => {
+    const message = /general\.alignment must be a u32 power of two/;
+    t.throws(() => writeGguf({ 'general.alignment': { type: 'u8', value: 64 } }), message);
+    t.throws(() => writeGguf({ 'general.alignment': { type: 'u64', value: 64n } }), message);
+    t.throws(() => writeGguf({ 'general.alignment': { type: 'u32', value: 0 } }), message);
+    t.throws(() => writeGguf({ 'general.alignment': { type: 'u32', value: 48 } }), message);
+    t.throws(
+      () => writeGguf({ 'general.alignment': { type: 'array', itemType: 'u32', value: [64] } }),
+      message,
+    );
+    t.throws(() => writeGguf({ 'general.alignment': { type: 'u32', value: 2 ** 32 } }), TypeError);
+    t.equal(
+      parseGguf(writeGguf({ 'general.alignment': { type: 'u32', value: 1 } }, [tensor('w', [3])]))
+        .alignment,
+      1,
+    );
+  });
+
+  it('refuses empty, duplicate, and ill-formed keys and unknown value types', (t) => {
+    t.throws(() => writeGguf({ '': { type: 'u8', value: 1 } }), /empty metadata key/);
+    t.throws(
+      () =>
+        writeGguf([
+          ['k', { type: 'u8', value: 1 }],
+          ['k', { type: 'u8', value: 2 }],
+        ]),
+      /duplicate metadata key 'k'/,
+    );
+    t.throws(() => writeGguf({ ['a\uD800']: { type: 'u8', value: 1 } }), /lone UTF-16 surrogate/);
+    t.throws(
+      () => writeGguf({ k: { type: 'string', value: 'x\uDC00' } }),
+      /k contains a lone UTF-16 surrogate/,
+    );
+    t.throws(
+      () => writeGguf({ k: { type: 'array', itemType: 'string', value: ['ok', '\uD800'] } }),
+      /k\[1\] contains a lone UTF-16 surrogate/,
+    );
+    t.throws(
+      () => writeGguf({ k: { type: 'u128', value: 1 } as unknown as GgufEntryInput }),
+      /metadata 'k' has unknown value type u128/,
+    );
+    t.throws(
+      () =>
+        writeGguf({
+          k: { type: 'array', itemType: 'u128', value: [1] } as unknown as GgufEntryInput,
+        }),
+      /metadata 'k' element has unknown value type u128/,
+    );
+  });
+
+  it('refuses 64-bit values that would wrap', (t) => {
+    t.throws(() => writeGguf({ k: { type: 'u64', value: -1n } }), /not a valid u64/);
+    t.throws(() => writeGguf({ k: { type: 'u64', value: 2n ** 64n } }), /not a valid u64/);
+    t.throws(() => writeGguf({ k: { type: 'i64', value: 2n ** 63n } }), /not a valid i64/);
+    t.throws(
+      () => writeGguf({ k: { type: 'array', itemType: 'i64', value: [-(2n ** 63n) - 1n] } }),
+      /not a valid i64/,
+    );
+    const file = parseGguf(
+      writeGguf({
+        a: { type: 'u64', value: 2n ** 64n - 1n },
+        b: { type: 'i64', value: -(2n ** 63n) },
+      }),
+    );
+    t.equal(file.metadata.get('a'), 2n ** 64n - 1n);
+    t.equal(file.metadata.get('b'), -(2n ** 63n));
+  });
+
+  it('refuses finite f32 values that would round to an infinity', (t) => {
+    t.throws(() => writeGguf({ k: { type: 'f32', value: 1e40 } }), /k: 1e\+40 is not a valid f32/);
+    t.throws(() => writeGguf({ k: { type: 'f32', value: -1e39 } }), /not a valid f32/);
+    t.throws(
+      () => writeGguf({ k: { type: 'array', itemType: 'f32', value: [1, 3.5e38] } }),
+      /not a valid f32/,
+    );
+    // The largest f32, a value that rounds down to it, the non-finite values,
+    // and f64's wider range all read back as written.
+    const max = 3.4028234663852886e38;
+    const file = parseGguf(
+      writeGguf({
+        a: { type: 'f32', value: max },
+        b: { type: 'f32', value: 3.40282350e38 },
+        c: { type: 'array', itemType: 'f32', value: [Infinity, -Infinity, NaN] },
+        d: { type: 'f64', value: 1e300 },
+      }),
+    );
+    t.equal(file.metadata.get('a'), max);
+    t.equal(file.metadata.get('b'), max);
+    const c = file.metadata.get('c') as ArrayLike<number>;
+    t.deepEqual([c[0], c[1], Number.isNaN(c[2])], [Infinity, -Infinity, true]);
+    t.equal(file.metadata.get('d'), 1e300);
+  });
+
+  it('refuses long, duplicate, and ill-formed tensor names', (t) => {
+    t.throws(() => writeGguf({}, [tensor('x'.repeat(64), [1])]), /longer than 63 bytes/);
+    // 32 two-byte characters are 64 UTF-8 bytes.
+    t.throws(() => writeGguf({}, [tensor('é'.repeat(32), [1])]), /longer than 63 bytes/);
+    t.equal(parseGguf(writeGguf({}, [tensor('x'.repeat(63), [1])])).tensors[0]!.name.length, 63);
+    t.throws(() => writeGguf({}, [tensor('w', [1]), tensor('w', [1])]), /duplicate tensor 'w'/);
+    t.throws(() => writeGguf({}, [tensor('w\uD800', [1])]), /lone UTF-16 surrogate/);
+  });
+
+  it('refuses dimension counts and dimensions the reader refuses', (t) => {
+    t.throws(() => writeGguf({}, [tensor('w', [], 'F32', 4)]), /0 dimensions; GGUF allows 1 to 4/);
+    t.throws(() => writeGguf({}, [tensor('w', [1, 1, 1, 1, 1])]), /5 dimensions/);
+    for (const dim of [-1, 1.5, NaN, 2 ** 53]) {
+      t.throws(
+        () => writeGguf({}, [tensor('w', [dim], 'F32', 4)]),
+        /tensor 'w' has dimension .*; dimensions are non-negative safe integers/,
+        String(dim),
+      );
+    }
+    t.throws(
+      () => writeGguf({}, [tensor('w', [2 ** 26, 2 ** 26, 2 ** 26], 'F32', 0)]),
+      /tensor 'w' has too many elements/,
+    );
+    // The reader accepts an empty dimension, so the writer does too.
+    t.deepEqual(parseGguf(writeGguf({}, [tensor('w', [4, 0])])).tensors[0]!.dims, [4, 0]);
+  });
+
+  it('round-trips what it writes and refuses what the reader refuses, with its message', (t) => {
+    // Random specs, some with a defect the reader checks, are written twice:
+    // by writeGguf, and by an unchecked encoder that lays out the same bytes.
+    // The writer must succeed exactly when the reader accepts the unchecked
+    // bytes; on success its file must read back as specified, and on failure
+    // both must report the same problem.
+    const random = mulberry32(0x6775_6675);
+    let accepted = 0;
+    let refused = 0;
+    for (let i = 0; i < 400; i++) {
+      const spec = randomSpec(random);
+      let written: Uint8Array | undefined;
+      let writerError: Error | undefined;
+      try {
+        written = writeGguf(spec.entries, spec.tensors);
+      } catch (error) {
+        writerError = error as Error;
+      }
+      let readerError: Error | undefined;
+      try {
+        parseGguf(encodeUnchecked(spec));
+      } catch (error) {
+        readerError = error as Error;
+      }
+      const label = `spec ${i}: ${JSON.stringify(describeSpec(spec))}`;
+      if (readerError) {
+        refused++;
+        t.ok(readerError instanceof GgufError, label);
+        t.ok(writerError instanceof TypeError, label);
+        t.equal(writerError?.message, readerError.message.replace(/ \(at byte \d+\)$/, ''), label);
+        continue;
+      }
+      accepted++;
+      t.equal(writerError, undefined, label);
+      if (!written) continue;
+      t.deepEqual(written, encodeUnchecked(spec), `${label}: same bytes`);
+      const file = parseGguf(written);
+      t.deepEqual(
+        file.entries.map((e) => [e.key, e.type, e.itemType, plain(e.value)]),
+        spec.entries.map(([key, e]) => [
+          key,
+          e.type,
+          e.type === 'array' ? e.itemType : undefined,
+          plain(expectedValue(e)),
+        ]),
+        label,
+      );
+      t.deepEqual(
+        file.tensors.map((x) => [x.name, x.dims, x.type.name, x.byteLength]),
+        spec.tensors.map((x) => [x.name, x.dims, x.type, x.data.byteLength]),
+        label,
+      );
+    }
+    t.ok(accepted > 100, `${accepted} accepted`);
+    t.ok(refused > 100, `${refused} refused`);
+  });
+});
+
+type Spec = {
+  entries: [string, GgufEntryInput][];
+  tensors: { name: string; dims: number[]; type: string; data: Uint8Array }[];
+};
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let x = Math.imul(a ^ (a >>> 15), 1 | a);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
+
+function randomSpec(random: () => number): Spec {
+  const int = (n: number) => Math.floor(random() * n);
+  const pick = <T>(values: readonly T[]): T => values[int(values.length)]!;
+  const chance = (p: number) => random() < p;
+  const entries: Spec['entries'] = [];
+  const entryCount = int(4);
+  for (let i = 0; i < entryCount; i++) {
+    let key = `k.${i}`;
+    if (chance(0.05)) key = '';
+    else if (entries.length > 0 && chance(0.05)) key = entries[int(entries.length)]![0];
+    entries.push([key, randomEntry(int, pick)]);
+  }
+  if (chance(0.3)) {
+    const type = pick(['u8', 'u32', 'u32', 'u32', 'u64'] as const);
+    const value = pick([0, 1, 3, 16, 48, 64]);
+    const entry: GgufEntryInput = type === 'u64' ? { type, value: BigInt(value) } : { type, value };
+    entries.splice(int(entries.length + 1), 0, ['general.alignment', entry]);
+  }
+  const tensors: Spec['tensors'] = [];
+  const tensorCount = int(4);
+  for (let i = 0; i < tensorCount; i++) {
+    const type = pick(['F32', 'F16', 'Q4_0', 'Q8_0', 'Q4_K']);
+    const block = ggmlTypeByName(type)!.blockSize;
+    let name = `t.${i}`;
+    if (chance(0.05)) name = 'x'.repeat(pick([63, 64]));
+    else if (chance(0.03)) name = 'é'.repeat(32);
+    else if (tensors.length > 0 && chance(0.05)) name = tensors[int(tensors.length)]!.name;
+    const rank = chance(0.05) ? pick([0, 5]) : 1 + int(4);
+    const dims: number[] = [];
+    for (let d = 0; d < rank; d++) dims.push(d === 0 ? block * (1 + int(3)) : int(4));
+    if (rank > 0 && block > 1 && chance(0.1)) dims[0] = block / 2;
+    if (chance(0.03)) dims.splice(0, dims.length, 2 ** 26, 2 ** 26, 2 ** 26);
+    const elements = dims.reduce((a, b) => a * b, 1);
+    const length = Number.isSafeInteger(elements)
+      ? (ggmlByteLength(ggmlTypeByName(type)!, elements) ?? 0)
+      : 0;
+    const data = new Uint8Array(length);
+    for (let b = 0; b < length; b++) data[b] = int(256);
+    tensors.push({ name, dims, type, data });
+  }
+  return { entries, tensors };
+}
+
+function randomEntry(int: (n: number) => number, pick: <T>(v: readonly T[]) => T): GgufEntryInput {
+  switch (int(8)) {
+    case 0:
+      return { type: 'u8', value: int(256) };
+    case 1:
+      return { type: 'u32', value: int(2 ** 32) };
+    case 2:
+      return { type: 'i64', value: BigInt(int(2 ** 32)) * BigInt(int(2 ** 31)) - 2n ** 62n };
+    case 3:
+      return { type: 'f32', value: int(1000) / 7 };
+    case 4:
+      return { type: 'bool', value: int(2) === 1 };
+    case 5:
+      return { type: 'string', value: pick(['', 'llama', 'é▁<s>', '🦙']) };
+    case 6:
+      return { type: 'array', itemType: 'i32', value: [int(100) - 50, int(100)] };
+    default:
+      return { type: 'array', itemType: 'string', value: ['a', pick(['', 'b', '▁c'])] };
+  }
+}
+
+const VALUE_TYPE_IDS: Record<string, number> = {
+  u8: 0,
+  u32: 4,
+  i32: 5,
+  f32: 6,
+  bool: 7,
+  string: 8,
+  array: 9,
+  u64: 10,
+  i64: 11,
+};
+
+// Writes a spec with no checks at all, laying out tensors as the reader expects.
+function encodeUnchecked(spec: Spec): Uint8Array {
+  const raw = new Raw(3, spec.tensors.length, spec.entries.length);
+  const scalar = (type: string, value: unknown) => {
+    switch (type) {
+      case 'u8':
+      case 'bool':
+        return raw.u8(Number(value));
+      case 'u32':
+        return raw.u32(value as number);
+      case 'i32':
+        return raw.w.writeInt32(value as number, true);
+      case 'f32':
+        return raw.w.writeFloat32(value as number, true);
+      case 'u64':
+        return raw.u64(value as bigint);
+      case 'i64':
+        return raw.w.writeBigInt64(value as bigint, true);
+      case 'string':
+        return raw.str(value as string);
+    }
+    throw new Error(`no encoding for ${type}`);
+  };
+  let alignment = 32;
+  for (const [key, entry] of spec.entries) {
+    raw.str(key).u32(VALUE_TYPE_IDS[entry.type]!);
+    if (entry.type === 'array') {
+      const values = entry.value as ArrayLike<unknown>;
+      raw.u32(VALUE_TYPE_IDS[entry.itemType]!).u64(values.length);
+      for (let i = 0; i < values.length; i++) scalar(entry.itemType, values[i]);
+    } else {
+      scalar(entry.type, entry.value);
+      const value = entry.value as number;
+      if (key === 'general.alignment' && entry.type === 'u32' && value > 0) alignment = value;
+    }
+  }
+  const align = (n: number) => Math.ceil(n / alignment) * alignment;
+  let offset = 0;
+  for (const tensor of spec.tensors) {
+    raw.tensor(tensor.name, tensor.dims, ggmlTypeByName(tensor.type)!.id, offset);
+    offset = align(offset + tensor.data.byteLength);
+  }
+  const pad = () => {
+    while (raw.w.length % alignment !== 0) raw.u8(0);
+  };
+  pad();
+  for (const tensor of spec.tensors) {
+    raw.w.writeBytes(tensor.data);
+    pad();
+  }
+  return raw.bytes();
+}
+
+function expectedValue(entry: GgufEntryInput): unknown {
+  if (entry.type === 'f32') return Math.fround(entry.value as number);
+  if (entry.type === 'u64' && typeof entry.value === 'number') return BigInt(entry.value);
+  return entry.value;
+}
+
+function plain(value: unknown): unknown {
+  return ArrayBuffer.isView(value) ? Array.from(value as unknown as ArrayLike<unknown>) : value;
+}
+
+function describeSpec(spec: Spec): unknown {
+  return {
+    entries: spec.entries.map(([key, e]) => [key.slice(0, 8), e.type]),
+    tensors: spec.tensors.map((x) => [x.name.slice(0, 8), x.name.length, x.dims, x.type]),
+  };
+}
 
 // A raw header builder for files the writer would never produce.
 class Raw {

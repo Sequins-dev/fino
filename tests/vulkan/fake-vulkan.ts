@@ -191,7 +191,8 @@ interface Waiter {
   ready(): boolean;
   resolve(result: number): void;
   objects: bigint[];
-  timer: ReturnType<typeof setTimeout>;
+  /** Absent for a stalled wait, which returns only through `releaseStalledWaits()`. */
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 function handle(id: bigint): ArrayBuffer {
@@ -264,6 +265,12 @@ export class FakeVulkan {
   hold = false;
   /** Hold compiles until `finishCompiles()`. */
   holdCompiles = false;
+  /**
+   * Stall native waits begun while set: they neither time out nor see
+   * completions until `releaseStalledWaits()`, as when the waiting thread is
+   * never scheduled.
+   */
+  stallWaits = false;
   /** Every module the stand-in compiled, as it read the words. */
   readonly modules: Uint32Array[] = [];
   /** JS stand-ins for compiled entry points, by name. */
@@ -383,8 +390,12 @@ export class FakeVulkan {
     for (const compile of [...this.#compiles].slice(0, count)) compile.finish();
   }
 
-  /** Finish up to `count` held submissions, in order. */
-  complete(count = Infinity): void {
+  /**
+   * Finish up to `count` held submissions, in order. With `wake: false`, the
+   * native waits on them return only when their timeouts expire, as when the
+   * GPU finishes while the waiting thread has not yet been scheduled.
+   */
+  complete(count = Infinity, { wake = true }: { wake?: boolean } = {}): void {
     for (let i = 0; i < count && this.#batches.length > 0 && !this.lost; i++) {
       const batch = this.#batches.shift()!;
       for (const op of this.#commandBuffers.get(batch.commandBuffer)?.ops ?? []) {
@@ -411,7 +422,14 @@ export class FakeVulkan {
       const semaphore = this.#semaphores.get(batch.semaphore);
       if (semaphore) semaphore.value = batch.value;
     }
-    this.#wake();
+    if (wake) this.#wake();
+  }
+
+  /** Return every stalled native wait, each as if its timeout expired. */
+  releaseStalledWaits(): void {
+    for (const waiter of [...this.#waiters]) {
+      if (waiter.timer === undefined) this.#settle(waiter, this.lost ? DEVICE_LOST : TIMEOUT);
+    }
   }
 
   /**
@@ -485,7 +503,7 @@ export class FakeVulkan {
 
   #wake() {
     for (const waiter of [...this.#waiters]) {
-      if (waiter.ready()) this.#settle(waiter, SUCCESS);
+      if (waiter.timer !== undefined && waiter.ready()) this.#settle(waiter, SUCCESS);
     }
   }
 
@@ -499,15 +517,13 @@ export class FakeVulkan {
     if (this.lost) return Promise.resolve(DEVICE_LOST);
     if (ready()) return Promise.resolve(SUCCESS);
     return new Promise((resolve) => {
-      const waiter: Waiter = {
-        ready,
-        resolve,
-        objects,
-        timer: setTimeout(
+      const waiter: Waiter = { ready, resolve, objects };
+      if (!this.stallWaits) {
+        waiter.timer = setTimeout(
           () => this.#settle(waiter, this.lost ? DEVICE_LOST : TIMEOUT),
           Number(timeout / 1_000_000n),
-        ),
-      };
+        );
+      }
       this.#waiters.add(waiter);
     });
   }

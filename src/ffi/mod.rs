@@ -188,8 +188,8 @@ fn dlopen_callback(
 
         let name_key = v8::String::new(scope, &key_str).unwrap();
         let ptr_val = pointer::into_js(scope, code_ptr.as_ptr() as *mut std::ffi::c_void);
-        pointers_obj.set(scope, name_key.into(), ptr_val);
-        symbols_obj.set(scope, name_key.into(), sym_fn.into());
+        pointers_obj.create_data_property(scope, name_key.into(), ptr_val);
+        symbols_obj.create_data_property(scope, name_key.into(), sym_fn.into());
     }
 
     let close_data = Box::new(CloseData {
@@ -206,9 +206,9 @@ fn dlopen_callback(
     let sym_key = v8::String::new(scope, "symbols").unwrap();
     let pointers_key = v8::String::new(scope, "pointers").unwrap();
     let close_key = v8::String::new(scope, "close").unwrap();
-    result_obj.set(scope, sym_key.into(), symbols_obj.into());
-    result_obj.set(scope, pointers_key.into(), pointers_obj.into());
-    result_obj.set(scope, close_key.into(), close_fn.into());
+    result_obj.create_data_property(scope, sym_key.into(), symbols_obj.into());
+    result_obj.create_data_property(scope, pointers_key.into(), pointers_obj.into());
+    result_obj.create_data_property(scope, close_key.into(), close_fn.into());
 
     rv.set(result_obj.into());
 }
@@ -216,6 +216,34 @@ fn dlopen_callback(
 // ---------------------------------------------------------------------------
 // Shared symbol construction
 // ---------------------------------------------------------------------------
+
+/// Read an own property from `obj`, ignoring inherited prototype properties so
+/// `Object.prototype` getters or fields cannot alter FFI descriptors.
+fn get_own_prop<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: v8::Local<v8::Object>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let key = v8::String::new(scope, name)?;
+    if obj.has_own_property(scope, key.into()) != Some(true) {
+        return None;
+    }
+    obj.get(scope, key.into())
+}
+
+/// Read an own element at `index` from `arr`, ignoring inherited
+/// `Array.prototype[index]` properties on sparse arrays.
+fn get_own_index<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    arr: v8::Local<v8::Array>,
+    index: u32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let key = v8::String::new(scope, &index.to_string())?;
+    if arr.has_own_property(scope, key.into()) != Some(true) {
+        return None;
+    }
+    arr.get_index(scope, index)
+}
 
 /// Parse one symbol definition (`{ parameters, result, async?, fast?, variadic? }`)
 /// and build the callable JS function bound to `code_ptr`.
@@ -233,10 +261,8 @@ fn build_symbol_function<'s>(
     lib_rc: Rc<RefCell<Option<DynLib>>>,
     describe: &str,
 ) -> Option<v8::Local<'s, v8::Function>> {
-    let params_key = v8::String::new(scope, "parameters").unwrap();
-    let params_val = def_obj
-        .get(scope, params_key.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let params_val =
+        get_own_prop(scope, def_obj, "parameters").unwrap_or_else(|| v8::undefined(scope).into());
     let param_types = match parse_type_array(scope, params_val) {
         Ok(t) => t,
         Err(e) => {
@@ -245,10 +271,8 @@ fn build_symbol_function<'s>(
         }
     };
 
-    let result_key = v8::String::new(scope, "result").unwrap();
-    let result_val = def_obj
-        .get(scope, result_key.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let result_val =
+        get_own_prop(scope, def_obj, "result").unwrap_or_else(|| v8::undefined(scope).into());
     let result_type = match parse_native_type(scope, result_val) {
         Ok(t) => t,
         Err(e) => {
@@ -257,43 +281,31 @@ fn build_symbol_function<'s>(
         }
     };
 
-    // Parse optional `async: true` flag.
-    let nonblocking = {
-        let async_key = v8::String::new(scope, "async").unwrap();
-        def_obj
-            .get(scope, async_key.into())
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-    };
+    // Parse optional `async: true` flag (own property only).
+    let nonblocking = get_own_prop(scope, def_obj, "async")
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(false);
 
-    // Parse optional `fast: false` flag. Some native functions synchronously
-    // invoke FFI callbacks back into JS and must use the normal HandleScope
-    // path instead of V8 Fast API.
-    let fast_enabled = {
-        let fast_key = v8::String::new(scope, "fast").unwrap();
-        def_obj
-            .get(scope, fast_key.into())
-            .map(|v| !v.is_boolean() || v.boolean_value(scope))
-            .unwrap_or(true)
-    };
+    // Parse optional `fast: false` flag (own property only). Some native
+    // functions synchronously invoke FFI callbacks back into JS and must use
+    // the normal HandleScope path instead of V8 Fast API.
+    let fast_enabled = get_own_prop(scope, def_obj, "fast")
+        .map(|v| !v.is_boolean() || v.boolean_value(scope))
+        .unwrap_or(true);
 
-    // Parse optional `variadic: N` — number of fixed named parameters for
-    // variadic C functions (e.g. fcntl has 2 fixed params: fd, cmd).
+    // Parse optional `variadic: N` (own property only) — number of fixed named
+    // parameters for variadic C functions (e.g. fcntl has 2 fixed params: fd, cmd).
     // Using the correct variadic CIF (ffi_prep_cif_var) is required on
     // ARM64 macOS to pass the trailing arguments with the right ABI.
-    let variadic: Option<usize> = {
-        let var_key = v8::String::new(scope, "variadic").unwrap();
-        def_obj
-            .get(scope, var_key.into())
-            .and_then(|v| {
-                if v.is_number() {
-                    v.integer_value(scope)
-                } else {
-                    None
-                }
-            })
-            .map(|n| n as usize)
-    };
+    let variadic: Option<usize> = get_own_prop(scope, def_obj, "variadic")
+        .and_then(|v| {
+            if v.is_number() {
+                v.integer_value(scope)
+            } else {
+                None
+            }
+        })
+        .map(|n| n as usize);
 
     let mut sym = match FfiSymbol::new(
         code_ptr,
@@ -475,10 +487,8 @@ fn ffi_callback_constructor(
         }
     };
 
-    let params_key = v8::String::new(scope, "parameters").unwrap();
-    let params_val = def_obj
-        .get(scope, params_key.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let params_val =
+        get_own_prop(scope, def_obj, "parameters").unwrap_or_else(|| v8::undefined(scope).into());
     let param_types = match parse_type_array(scope, params_val) {
         Ok(t) => t,
         Err(e) => {
@@ -487,10 +497,8 @@ fn ffi_callback_constructor(
         }
     };
 
-    let result_key = v8::String::new(scope, "result").unwrap();
-    let result_val = def_obj
-        .get(scope, result_key.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let result_val =
+        get_own_prop(scope, def_obj, "result").unwrap_or_else(|| v8::undefined(scope).into());
     let result_type = match parse_native_type(scope, result_val) {
         Ok(t) => t,
         Err(e) => {
@@ -565,14 +573,14 @@ fn ffi_callback_constructor(
     let result_obj = v8::Object::new(scope);
     let ptr_key = v8::String::new(scope, "pointer").unwrap();
     let close_key = v8::String::new(scope, "close").unwrap();
-    result_obj.set(scope, ptr_key.into(), ptr_val);
-    result_obj.set(scope, close_key.into(), close_fn.into());
+    result_obj.create_data_property(scope, ptr_key.into(), ptr_val);
+    result_obj.create_data_property(scope, close_key.into(), close_fn.into());
     let block_key = v8::String::new(scope, "block").unwrap();
-    result_obj.set(scope, block_key.into(), block_fn.into());
+    result_obj.create_data_property(scope, block_key.into(), block_fn.into());
     let lease_key = v8::String::new(scope, "lease").unwrap();
-    result_obj.set(scope, lease_key.into(), lease_fn.into());
+    result_obj.create_data_property(scope, lease_key.into(), lease_fn.into());
     if let Some(dispose_key) = symbol_property(scope, "dispose") {
-        result_obj.set(scope, dispose_key, close_fn.into());
+        result_obj.create_data_property(scope, dispose_key, close_fn.into());
     }
 
     rv.set(result_obj.into());
@@ -581,7 +589,7 @@ fn ffi_callback_constructor(
 fn symbol_property<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,
-) -> Option<v8::Local<'s, v8::Value>> {
+) -> Option<v8::Local<'s, v8::Name>> {
     let context = scope.get_current_context();
     let global = context.global(scope);
     let symbol_key = v8::String::new(scope, "Symbol")?;
@@ -589,11 +597,9 @@ fn symbol_property<'s>(
         v8::Local::<v8::Object>::try_from(global.get(scope, symbol_key.into())?).ok()?;
     let name_key = v8::String::new(scope, name)?;
     let symbol = symbol_obj.get(scope, name_key.into())?;
-    if symbol.is_symbol() {
-        Some(symbol)
-    } else {
-        None
-    }
+    v8::Local::<v8::Symbol>::try_from(symbol)
+        .ok()
+        .map(Into::into)
 }
 
 fn ffi_callback_close(
@@ -671,11 +677,11 @@ fn ffi_callback_lease(
     let object = v8::Object::new(scope);
     let ptr = pointer::into_js(scope, handle._code_ptr);
     let key = v8::String::new(scope, "pointer").unwrap();
-    object.set(scope, key.into(), ptr);
+    object.create_data_property(scope, key.into(), ptr);
     let key = v8::String::new(scope, "close").unwrap();
-    object.set(scope, key.into(), close.into());
+    object.create_data_property(scope, key.into(), close.into());
     if let Some(key) = symbol_property(scope, "dispose") {
-        object.set(scope, key, close.into());
+        object.create_data_property(scope, key, close.into());
     }
     rv.set(object.into());
 }
@@ -746,11 +752,11 @@ fn ffi_resource_constructor(
     let result = v8::Object::new(scope);
     let key = v8::String::new(scope, "pointer").unwrap();
     let pointer = pointer::into_js(scope, pointer);
-    result.set(scope, key.into(), pointer);
+    result.create_data_property(scope, key.into(), pointer);
     let key = v8::String::new(scope, "close").unwrap();
-    result.set(scope, key.into(), close.into());
+    result.create_data_property(scope, key.into(), close.into());
     if let Some(key) = symbol_property(scope, "dispose") {
-        result.set(scope, key, close.into());
+        result.create_data_property(scope, key, close.into());
     }
     rv.set(result.into());
 }
@@ -786,24 +792,19 @@ fn ffi_callback_block(
                 return;
             };
             for i in 0..array.length() {
-                let Some(value) = array.get_index(scope, i) else {
-                    return;
-                };
+                let value =
+                    get_own_index(scope, array, i).unwrap_or_else(|| v8::undefined(scope).into());
                 let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
                     v8util::throw_type_error(scope, "block resource must be an object");
                     return;
                 };
-                let key = v8::String::new(scope, "pointer").unwrap();
-                let Some(value) = object.get(scope, key.into()) else {
-                    return;
-                };
+                let value = get_own_prop(scope, object, "pointer")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
                 let Some(pointer) = pointer::from_js(scope, value) else {
                     return;
                 };
-                let key = v8::String::new(scope, "release").unwrap();
-                let Some(value) = object.get(scope, key.into()) else {
-                    return;
-                };
+                let value = get_own_prop(scope, object, "release")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
                 let Some(release) = pointer::from_js(scope, value) else {
                     return;
                 };
@@ -843,11 +844,11 @@ fn ffi_callback_block(
         let result = v8::Object::new(scope);
         let key = v8::String::new(scope, "pointer").unwrap();
         let pointer = pointer::into_js(scope, block);
-        result.set(scope, key.into(), pointer);
+        result.create_data_property(scope, key.into(), pointer);
         let key = v8::String::new(scope, "close").unwrap();
-        result.set(scope, key.into(), close.into());
+        result.create_data_property(scope, key.into(), close.into());
         if let Some(key) = symbol_property(scope, "dispose") {
-            result.set(scope, key, close.into());
+            result.create_data_property(scope, key, close.into());
         }
         rv.set(result.into());
     }
@@ -873,9 +874,7 @@ fn parse_type_array(
     let arr = v8::Local::<v8::Array>::try_from(val).map_err(|_| "expected an array".to_string())?;
     let mut types = Vec::with_capacity(arr.length() as usize);
     for i in 0..arr.length() {
-        let elem = arr
-            .get_index(scope, i)
-            .ok_or_else(|| format!("index {i} is missing"))?;
+        let elem = get_own_index(scope, arr, i).ok_or_else(|| format!("index {i} is missing"))?;
         types.push(parse_native_type(scope, elem)?);
     }
     Ok(types)
@@ -913,6 +912,9 @@ fn struct_layout_from_value(
 ) -> Option<std::sync::Arc<StructLayout>> {
     let obj = v8::Local::<v8::Object>::try_from(val).ok()?;
     let marker = struct_type_marker(scope);
+    if obj.has_own_property(scope, marker.into()) != Some(true) {
+        return None;
+    }
     let ext_val = obj.get(scope, marker.into())?;
     let ext = v8::Local::<v8::External>::try_from(ext_val).ok()?;
     let data = unsafe { &*(ext.value() as *const StructTypeData) };
@@ -940,7 +942,7 @@ fn struct_type_callback(
 
     let obj = v8::Object::new(scope);
     let marker = struct_type_marker(scope);
-    obj.set(scope, marker.into(), ext.into());
+    obj.create_data_property(scope, marker.into(), ext.into());
 
     set_number_prop(scope, obj, "size", layout.size as f64);
     set_number_prop(scope, obj, "align", layout.align as f64);
@@ -955,22 +957,23 @@ fn struct_type_callback(
 fn set_number_prop(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>, name: &str, value: f64) {
     let key = v8::String::new(scope, name).unwrap();
     let value = v8::Number::new(scope, value);
-    obj.set(scope, key.into(), value.into());
+    obj.create_data_property(scope, key.into(), value.into());
 }
 
 fn set_fields_prop(scope: &mut v8::PinScope, obj: v8::Local<v8::Object>, layout: &StructLayout) {
-    let arr = v8::Array::new(scope, layout.fields.len() as i32);
-    for (i, field) in layout.fields.iter().enumerate() {
+    let mut elements: Vec<v8::Local<v8::Value>> = Vec::with_capacity(layout.fields.len());
+    for field in &layout.fields {
         let f = v8::Object::new(scope);
         let name_key = v8::String::new(scope, "name").unwrap();
         let name = v8::String::new(scope, &field.name).unwrap();
-        f.set(scope, name_key.into(), name.into());
+        f.create_data_property(scope, name_key.into(), name.into());
         set_number_prop(scope, f, "offset", field.offset as f64);
         set_number_prop(scope, f, "size", field.size as f64);
-        arr.set_index(scope, i as u32, f.into());
+        elements.push(f.into());
     }
+    let arr = v8::Array::new_with_elements(scope, &elements);
     let key = v8::String::new(scope, "fields").unwrap();
-    obj.set(scope, key.into(), arr.into());
+    obj.create_data_property(scope, key.into(), arr.into());
 }
 
 fn set_struct_method(
@@ -982,7 +985,7 @@ fn set_struct_method(
     let tmpl = v8::FunctionTemplate::new(scope, cb);
     let func = tmpl.get_function(scope).expect("struct method");
     let key = v8::String::new(scope, name).unwrap();
-    obj.set(scope, key.into(), func.into());
+    obj.create_data_property(scope, key.into(), func.into());
 }
 
 fn parse_struct_fields(
@@ -996,9 +999,7 @@ fn parse_struct_fields(
     let mut offset = 0usize;
     let mut max_align = 1usize;
     for i in 0..arr.length() {
-        let val = arr
-            .get_index(scope, i)
-            .ok_or_else(|| format!("field {i} is missing"))?;
+        let val = get_own_index(scope, arr, i).ok_or_else(|| format!("field {i} is missing"))?;
         let field =
             parse_struct_field(scope, val, &mut offset).map_err(|e| format!("field {i}: {e}"))?;
         max_align = max_align.max(field.align);
@@ -1046,13 +1047,11 @@ fn parse_struct_field<'s>(
             if tuple.length() != 2 {
                 return Err("tuple fields must be [name, type]".to_string());
             }
-            let name = tuple
-                .get_index(scope, 0)
+            let name = get_own_index(scope, tuple, 0)
                 .and_then(|v| v.to_string(scope))
                 .map(|s| s.to_rust_string_lossy(scope))
                 .ok_or_else(|| "tuple name must be a string".to_string())?;
-            let ty = tuple
-                .get_index(scope, 1)
+            let ty = get_own_index(scope, tuple, 1)
                 .ok_or_else(|| "tuple type is missing".to_string())?;
             (name, ty, None, None)
         } else {
@@ -1108,9 +1107,7 @@ fn get_required_prop<'s>(
     obj: v8::Local<'s, v8::Object>,
     name: &str,
 ) -> Result<v8::Local<'s, v8::Value>, String> {
-    let key = v8::String::new(scope, name).unwrap();
-    obj.get(scope, key.into())
-        .ok_or_else(|| format!("missing property {name}"))
+    get_own_prop(scope, obj, name).ok_or_else(|| format!("missing property {name}"))
 }
 
 fn get_string_prop(
@@ -1118,8 +1115,7 @@ fn get_string_prop(
     obj: v8::Local<v8::Object>,
     name: &str,
 ) -> Result<Option<String>, String> {
-    let key = v8::String::new(scope, name).unwrap();
-    let val = match obj.get(scope, key.into()) {
+    let val = match get_own_prop(scope, obj, name) {
         Some(v) if !v.is_undefined() && !v.is_null() => v,
         _ => return Ok(None),
     };
@@ -1133,8 +1129,7 @@ fn get_usize_prop(
     obj: v8::Local<v8::Object>,
     name: &str,
 ) -> Result<Option<usize>, String> {
-    let key = v8::String::new(scope, name).unwrap();
-    let val = match obj.get(scope, key.into()) {
+    let val = match get_own_prop(scope, obj, name) {
         Some(v) if !v.is_undefined() && !v.is_null() => v,
         _ => return Ok(None),
     };
@@ -1152,6 +1147,9 @@ fn struct_data_from_this<'a, 's>(
     this: v8::Local<'s, v8::Object>,
 ) -> Option<&'a StructTypeData> {
     let marker = struct_type_marker(scope);
+    if this.has_own_property(scope, marker.into()) != Some(true) {
+        return None;
+    }
     let ext_val = this.get(scope, marker.into())?;
     let ext = v8::Local::<v8::External>::try_from(ext_val).ok()?;
     Some(unsafe { &*(ext.value() as *const StructTypeData) })

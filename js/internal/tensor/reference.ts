@@ -73,15 +73,37 @@ import {
   type TensorDesc,
 } from 'internal:tensor/backend';
 import { referenceQuantKernels } from 'internal:tensor/quant-reference';
+import {
+  referenceTransformerKernels,
+  type TransformerKernels,
+} from 'internal:tensor/attention-reference';
 
 /** Host memory standing in for a device allocation. */
+/**
+ * Where a reference device keeps its buffers. The default gives each buffer
+ * its own `ArrayBuffer`; a backend that extends the reference device can
+ * place them in memory its native or Wasm code reads in place. Each view must
+ * be zero filled and start at a multiple of 16 bytes.
+ */
+export interface ReferenceMemory {
+  allocate(bytes: number): Uint8Array<ArrayBuffer>;
+  release(memory: Uint8Array<ArrayBuffer>): void;
+}
+
+const HEAP_MEMORY: ReferenceMemory = Object.freeze({
+  allocate: (bytes: number) => new Uint8Array(bytes),
+  release: () => {},
+});
+
 class ReferenceBuffer implements DeviceBuffer {
   readonly byteLength: number;
+  readonly #source: ReferenceMemory;
   #memory: Uint8Array<ArrayBuffer> | null;
 
-  constructor(bytes: number) {
+  constructor(bytes: number, source: ReferenceMemory) {
     this.byteLength = bytes;
-    this.#memory = new Uint8Array(bytes);
+    this.#source = source;
+    this.#memory = source.allocate(bytes);
   }
 
   get memory(): Uint8Array<ArrayBuffer> {
@@ -91,6 +113,7 @@ class ReferenceBuffer implements DeviceBuffer {
 
   release(): void {
     if (this.#memory === null) throw new Error('a reference buffer was freed twice');
+    this.#source.release(this.#memory);
     this.#memory = null;
   }
 }
@@ -105,11 +128,11 @@ function rawElements(memory: Uint8Array<ArrayBuffer>, dtype: DType): RawView {
     case 1:
       return memory;
     case 2:
-      return new Uint16Array(memory.buffer, 0, length);
+      return new Uint16Array(memory.buffer, memory.byteOffset, length);
     case 4:
-      return new Uint32Array(memory.buffer, 0, length);
+      return new Uint32Array(memory.buffer, memory.byteOffset, length);
     default:
-      return new BigUint64Array(memory.buffer, 0, length);
+      return new BigUint64Array(memory.buffer, memory.byteOffset, length);
   }
 }
 
@@ -141,25 +164,36 @@ export class ReferenceBackend implements DeviceBackend {
   #streams = 1;
   #events = 0;
   #buffers = new Set<ReferenceBuffer>();
+  readonly #memory: ReferenceMemory;
   /** ggml block-quantized kernels: the oracle every accelerated one is checked against. */
-  readonly quant: QuantKernels = referenceQuantKernels({
+  readonly referenceQuant: QuantKernels = referenceQuantKernels({
     gather: (desc) => this.#gather(desc, desc.shape, numel(desc.shape)),
     scatter: (desc, values) => this.#scatter(desc, values as unknown as readonly Element[]),
   });
+  /** The oracle rotary-embedding and attention kernels. */
+  readonly referenceTransformer: TransformerKernels = referenceTransformerKernels({
+    gather: (desc) => this.#gather(desc, desc.shape, numel(desc.shape)).map(Number),
+    scatter: (desc, values) => this.#scatter(desc, Array.from(values)),
+  });
+  /** Rotary embeddings and causal attention as single operations; a backend that extends this one may replace them. */
+  readonly transformer: TransformerKernels = this.referenceTransformer;
+  /** The quantized kernels in use; a backend that extends this one may replace them. */
+  readonly quant: QuantKernels = this.referenceQuant;
 
   /**
    * A reference device numbered `index`. `type` names it differently for a
    * backend that extends this one, replacing some operations with a native
-   * fast path and inheriting the rest.
+   * fast path and inheriting the rest; `memory` places its buffers.
    */
-  constructor(index = 0, type = 'cpu') {
+  constructor(index = 0, type = 'cpu', memory: ReferenceMemory = HEAP_MEMORY) {
     this.device = makeDevice(type, index);
+    this.#memory = memory;
   }
 
   alloc(bytes: number, _stream: Stream): DeviceBuffer {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
       throw new RangeError(`invalid allocation size ${bytes}`);
-    const buffer = new ReferenceBuffer(bytes);
+    const buffer = new ReferenceBuffer(bytes, this.#memory);
     this.#buffers.add(buffer);
     return buffer;
   }
@@ -245,6 +279,29 @@ export class ReferenceBackend implements DeviceBackend {
     forEachOffset(out.shape, out.strides, out.offset, (i, at) => {
       to[at] = values[i]! as never;
     });
+  }
+
+  copyAt(x: TensorDesc, starts: TensorDesc, out: TensorDesc, stream: Stream): void {
+    const rank = out.shape.length;
+    if (x.dtype !== out.dtype) throw new TypeError(`cannot copy ${x.dtype} into ${out.dtype}`);
+    if (starts.dtype !== 'i32') throw new TypeError(`copyAt starts are i32, not ${starts.dtype}`);
+    if (x.shape.length !== rank || x.shape.some((size, axis) => size > out.shape[axis]!)) {
+      throw new RangeError(`cannot copy ${formatShape(x.shape)} into ${formatShape(out.shape)}`);
+    }
+    const at = this.#gather(starts, [rank], rank).map(Number);
+    if (numel(x.shape) === 0) return;
+    // The window is a view of out at the starts, so the copy itself is copyStrided's.
+    let offset = out.offset;
+    for (let axis = 0; axis < rank; axis++) {
+      const start = at[axis]!;
+      if (start < 0 || start > out.shape[axis]! - x.shape[axis]!) {
+        throw new RangeError(
+          `copyAt starts [${at.join(', ')}] are out of range for ${formatShape(x.shape)} in ${formatShape(out.shape)}`,
+        );
+      }
+      offset += start * out.strides[axis]!;
+    }
+    this.copyStrided(x, { ...out, shape: x.shape, offset }, stream);
   }
 
   elementwise(
@@ -389,8 +446,10 @@ export class ReferenceBackend implements DeviceBackend {
     if (per !== 'slice' && per !== 'element') {
       throw new TypeError(`index per must be 'slice' or 'element', not '${String(per)}'`);
     }
-    if (mode !== 'take' && mode !== 'accumulate') {
-      throw new TypeError(`index mode must be 'take' or 'accumulate', not '${String(mode)}'`);
+    if (mode !== 'take' && mode !== 'accumulate' && mode !== 'put') {
+      throw new TypeError(
+        `index mode must be 'take', 'accumulate', or 'put', not '${String(mode)}'`,
+      );
     }
     if (src.dtype !== out.dtype) throw new TypeError(`cannot index ${src.dtype} into ${out.dtype}`);
     if (index.dtype !== 'i32') throw new TypeError(`an index must be i32, not ${index.dtype}`);
@@ -434,6 +493,25 @@ export class ReferenceBackend implements DeviceBackend {
       return (outer * axisSize + chosen) * inner + (p % inner);
     };
 
+    if (mode === 'put') {
+      // Every index was checked above, so a bad one writes nothing. Only the
+      // indexed elements are touched, and their bits are copied unchanged.
+      const from = this.#view(src);
+      const to = this.#view(out);
+      const { strides, offset } = out;
+      const rowMajor = contiguousStrides(out.shape);
+      forEachOffset(src.shape, src.strides, src.offset, (p, at) => {
+        let flat = target(p);
+        let into = offset;
+        for (let k = 0; k < rowMajor.length; k++) {
+          const coord = Math.floor(flat / rowMajor[k]!);
+          flat -= coord * rowMajor[k]!;
+          into += coord * strides[k]!;
+        }
+        to[into] = from[at]! as never;
+      });
+      return;
+    }
     if (mode === 'take') {
       const values = this.#gather(src, src.shape, numel(src.shape));
       const results = new Array<Element>(count);
@@ -643,10 +721,21 @@ export class ReferenceBackend implements DeviceBackend {
       throw new TypeError(`floatElements takes f32 or f64, not ${desc.dtype}`);
     }
     this.#view(desc);
-    const { buffer } = this.#own(desc.buffer).memory;
+    const memory = this.#own(desc.buffer).memory;
+    const { buffer, byteOffset, byteLength } = memory;
     return desc.dtype === 'f32'
-      ? new Float32Array(buffer, 0, Math.floor(buffer.byteLength / 4))
-      : new Float64Array(buffer, 0, Math.floor(buffer.byteLength / 8));
+      ? new Float32Array(buffer, byteOffset, Math.floor(byteLength / 4))
+      : new Float64Array(buffer, byteOffset, Math.floor(byteLength / 8));
+  }
+
+  /**
+   * The bytes of a buffer this device allocated, after checking `desc` stays
+   * inside it. For a backend that extends this one to hand storage to native
+   * or Wasm code.
+   */
+  bytesOf(desc: TensorDesc): Uint8Array<ArrayBuffer> {
+    this.#view(desc);
+    return this.#own(desc.buffer).memory;
   }
 
   /** The raw elements `desc` addresses, after checking it stays inside its buffer. */
@@ -707,25 +796,25 @@ function reader(memory: Uint8Array<ArrayBuffer>, dtype: DType): (at: number) => 
   const length = (width: number) => Math.floor(memory.byteLength / width);
   switch (dtype) {
     case 'f64': {
-      const view = new Float64Array(buffer, 0, length(8));
+      const view = new Float64Array(buffer, memory.byteOffset, length(8));
       return (at) => view[at]!;
     }
     case 'f32': {
-      const view = new Float32Array(buffer, 0, length(4));
+      const view = new Float32Array(buffer, memory.byteOffset, length(4));
       return (at) => view[at]!;
     }
     case 'f16':
     case 'bf16': {
-      const view = new Uint16Array(buffer, 0, length(2));
+      const view = new Uint16Array(buffer, memory.byteOffset, length(2));
       const decode = dtype === 'f16' ? fromF16Bits : fromBf16Bits;
       return (at) => decode(view[at]!);
     }
     case 'i64': {
-      const view = new BigInt64Array(buffer, 0, length(8));
+      const view = new BigInt64Array(buffer, memory.byteOffset, length(8));
       return (at) => view[at]!;
     }
     case 'i32': {
-      const view = new Int32Array(buffer, 0, length(4));
+      const view = new Int32Array(buffer, memory.byteOffset, length(4));
       return (at) => view[at]!;
     }
     case 'u8':
@@ -743,25 +832,25 @@ function writer(
   const length = (width: number) => Math.floor(memory.byteLength / width);
   switch (dtype) {
     case 'f64': {
-      const view = new Float64Array(buffer, 0, length(8));
+      const view = new Float64Array(buffer, memory.byteOffset, length(8));
       return (at, value) => void (view[at] = Number(value));
     }
     case 'f32': {
-      const view = new Float32Array(buffer, 0, length(4));
+      const view = new Float32Array(buffer, memory.byteOffset, length(4));
       return (at, value) => void (view[at] = Number(value));
     }
     case 'f16':
     case 'bf16': {
-      const view = new Uint16Array(buffer, 0, length(2));
+      const view = new Uint16Array(buffer, memory.byteOffset, length(2));
       const encode = dtype === 'f16' ? toF16Bits : toBf16Bits;
       return (at, value) => void (view[at] = encode(Number(value)));
     }
     case 'i64': {
-      const view = new BigInt64Array(buffer, 0, length(8));
+      const view = new BigInt64Array(buffer, memory.byteOffset, length(8));
       return (at, value) => void (view[at] = BigInt(value));
     }
     case 'i32': {
-      const view = new Int32Array(buffer, 0, length(4));
+      const view = new Int32Array(buffer, memory.byteOffset, length(4));
       return (at, value) => void (view[at] = Number(value));
     }
     case 'u8':

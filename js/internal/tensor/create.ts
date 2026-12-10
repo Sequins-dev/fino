@@ -26,6 +26,7 @@ import type { Device, DeviceBackend } from 'internal:tensor/backend';
 import { fromBytes as uploadBytes } from 'internal:tensor/array';
 import { defineOp } from 'internal:tensor/graph';
 import { blasProvider } from 'internal:tensor/blas';
+import { cpuSimdProvider } from 'internal:tensor/cpu-simd';
 import { referenceProvider } from 'internal:tensor/reference';
 import { defaultRegistry, type DeviceSpec } from 'internal:tensor/registry';
 import {
@@ -39,6 +40,7 @@ import {
 if (!defaultRegistry.types().includes('cpu')) defaultRegistry.register(referenceProvider());
 // Opt-in: it ranks below the CPU, so registering it changes nothing for 'auto'.
 if (!defaultRegistry.types().includes('blas')) defaultRegistry.register(blasProvider());
+if (!defaultRegistry.types().includes('cpu-simd')) defaultRegistry.register(cpuSimdProvider());
 
 /** Where and as what a created tensor is made. */
 export interface CreateOptions {

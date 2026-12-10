@@ -34,14 +34,24 @@
  * console.log(report.result, report.journal.entries);
  * ```
  */
-import { Facade, ImportMap, Realm, type ImportRule } from 'fino:realm';
+import { Facade, Realm, type ImportRule } from 'fino:realm';
 import { MemoryFileSystem } from 'fino:file/memory';
 import { resolve } from 'fino:file/path';
 import { cwd } from 'fino:process';
 import { createSeededRandom } from 'internal:runtime/random';
 import { bindRpcFaults } from 'internal:sim/faults';
-import { SIMULATED_IO_FAMILIES } from 'internal:sim/io';
 import { CassetteReplay, SimJournal as InternalSimJournal } from 'internal:sim/journal';
+import {
+  ArrayIsArray,
+  ObjectCreate,
+  ObjectHasOwn,
+  ObjectKeys,
+  RegExpPrototypeExec,
+  StringCtor,
+  StringPrototypeStartsWith,
+  defineIndex,
+} from 'internal:primordials';
+import { mintEntryToken, releaseEntryToken } from 'internal:realm-native';
 import type { Cassette, CassetteFrame, SimCall, SimCallKind } from 'internal:sim/journal';
 
 export type { Cassette, CassetteFrame, SimCall, SimCallKind };
@@ -243,7 +253,7 @@ export class FakeFs implements SimMock {
       .handle('unlink', (path) => fs.unlink(String(path)))
       .handle('rename', (from, to) => fs.rename(String(from), String(to)))
       .handle('realpath', (path) => fs.realpath(String(path)))
-      .moduleFrom('internal:sim/file');
+      .moduleFrom('internal:guest/sim/file');
   }
 }
 
@@ -276,7 +286,13 @@ async function readFileStat(
 
 /** Options for one deterministic simulation run. */
 export interface SimulateOptions {
-  /** Entry module whose default export the harness calls. */
+  /**
+   * Entry module whose default export the harness calls.
+   *
+   * Checked with the caller's authority like `RealmOptions.entry`: private
+   * `internal:*` modules and modules the caller's import rules block are
+   * refused: the guest imports the entry with user authority.
+   */
   entry: string;
   /** Arguments passed to the entry module's default export. */
   args?: unknown[];
@@ -286,7 +302,13 @@ export interface SimulateOptions {
   startTime?: number;
   /** Parent-owned modules available to the guest, keyed by import specifier. */
   world?: Record<string, SimProvider>;
-  /** Additional rules appended after world entries. Last match wins. */
+  /**
+   * Additional rules appended after world entries. Last match wins. They are
+   * validated like any child Realm's rules; the only private-builtin rule
+   * admitted is an exact `source` replacement of one non-bootstrap simulated
+   * I/O family (`internal:io/terminal`, `internal:io/pty`, or
+   * `internal:io/watch`), which runs with the guest's user authority.
+   */
   overrides?: ImportRule[];
   /** Record Realm RPC traffic or replay it from an in-memory cassette. */
   cassette?: SimCassetteOptions;
@@ -351,28 +373,42 @@ function copyBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 }
 
 function resolveEntry(entry: string): string {
-  if (entry.startsWith('/') || SCHEME_RE.test(entry)) return entry;
+  if (StringPrototypeStartsWith(entry, '/') || RegExpPrototypeExec(SCHEME_RE, entry) !== null) {
+    return entry;
+  }
   return resolve(cwd(), entry).toString();
 }
 
-// Builtins bypass the deny baseline, so an inherited high-level module would
-// otherwise bind host I/O directly. Replace every I/O family it could reach.
-function simulatedIoRules(): ImportRule[] {
-  return Object.entries(SIMULATED_IO_FAMILIES).map(([pattern, names]) => ({
-    pattern,
-    directive: {
-      type: 'source',
-      code: `export { ${names} } from 'internal:sim/io';`,
-      source_map: '',
-    },
-  }));
+function worldRules(world: Record<string, SimProvider>): ImportRule[] {
+  const keys = ObjectKeys(world);
+  const rules: ImportRule[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const specifier = keys[i]!;
+    const provider = world[specifier]!;
+    defineIndex(rules, i, {
+      pattern: specifier,
+      directive: provider instanceof Facade ? provider : Facade.from(provider, { specifier }),
+    });
+  }
+  return rules;
 }
 
-function worldRules(world: Record<string, SimProvider>): ImportRule[] {
-  return Object.entries(world).map(([specifier, provider]) => ({
-    pattern: specifier,
-    directive: provider instanceof Facade ? provider : Facade.from(provider, { specifier }),
-  }));
+function concatRules(first: readonly ImportRule[], second: readonly ImportRule[]): ImportRule[] {
+  const combined: ImportRule[] = [];
+  for (let i = 0; i < first.length; i++) defineIndex(combined, combined.length, first[i]!);
+  for (let i = 0; i < second.length; i++) defineIndex(combined, combined.length, second[i]!);
+  return combined;
+}
+
+function copyRules(input: readonly ImportRule[] | undefined): ImportRule[] {
+  if (input === undefined) return [];
+  const out: ImportRule[] = [];
+  if (ArrayIsArray(input)) {
+    for (let i = 0; i < input.length; i++) defineIndex(out, i, input[i]!);
+  } else {
+    for (const rule of input) defineIndex(out, out.length, rule);
+  }
+  return out;
 }
 
 /**
@@ -390,42 +426,65 @@ function worldRules(world: Record<string, SimProvider>): ImportRule[] {
 export async function simulate<Result = unknown>(
   options: SimulateOptions,
 ): Promise<SimReport<Result>> {
-  const seed = options.seed ?? 0;
-  const startTime = options.startTime ?? DEFAULT_START_TIME;
-  const entry = resolveEntry(options.entry);
-  using realm = new Realm<(entry: string, args: unknown[]) => Result>({
-    entry: 'internal:sim/guest',
-    deterministic: {
-      seed,
-      startTime,
-      ...(options.faults?.latency === undefined ? {} : { responseLatency: options.faults.latency }),
-    },
-    overrides: ImportMap.deny([
-      { pattern: 'internal:runtime/loop', directive: 'inherit' },
-      { pattern: entry, directive: 'inherit' },
-      ...simulatedIoRules(),
-      ...worldRules(options.world ?? {}),
-      ...(options.overrides ?? []),
-    ]),
-  });
+  const seed = (ObjectHasOwn(options, 'seed') ? options.seed : undefined) ?? 0;
+  const startTime =
+    (ObjectHasOwn(options, 'startTime') ? options.startTime : undefined) ?? DEFAULT_START_TIME;
+  const rawEntry = ObjectHasOwn(options, 'entry') ? options.entry : undefined;
+  const entry = resolveEntry(StringCtor(rawEntry));
+  const rawWorld = ObjectHasOwn(options, 'world') ? options.world : undefined;
+  const rawOverrides = ObjectHasOwn(options, 'overrides') ? options.overrides : undefined;
+  const rawFaults = ObjectHasOwn(options, 'faults') ? options.faults : undefined;
+  const rawCassette = ObjectHasOwn(options, 'cassette') ? options.cassette : undefined;
+  const rawArgs = ObjectHasOwn(options, 'args') ? options.args : undefined;
+  const latency =
+    rawFaults !== undefined && ObjectHasOwn(rawFaults, 'latency') ? rawFaults.latency : undefined;
+  const world = worldRules(rawWorld ?? {});
+  const overrides = copyRules(rawOverrides);
+  // The guest entry, its deny-all baseline, the caller's entry and the
+  // fail-closed I/O remaps come from a recipe Rust builds, so nothing in this
+  // Realm can alter them. World and override rules follow as the caller's own
+  // rules and are validated like any child rule; the recipe admits only exact
+  // `source` replacements of a non-bootstrap simulated I/O family among them,
+  // which run with user authority after bootstrap and hermetic globals finish.
+  // The guest imports the entry with user authority.
+  const realmOptions = ObjectCreate(null) as import('fino:realm').RealmOptions;
+  realmOptions.entry = 'internal:sim/guest';
+  realmOptions.process = false;
+  realmOptions.remote = false;
+  realmOptions.watch = false;
+  realmOptions.repl = false;
+  realmOptions.otlpEndpoint = false;
+  realmOptions.deterministic = {
+    seed,
+    startTime,
+    ...(latency === undefined ? {} : { responseLatency: latency }),
+  };
+  realmOptions.overrides = concatRules(world, overrides);
+  const entryToken = mintEntryToken('sim-guest', entry);
+  realmOptions.entryToken = entryToken;
+  using realm = (() => {
+    try {
+      return new Realm<(entry: string, args: unknown[]) => Result>(realmOptions);
+    } catch (error) {
+      releaseEntryToken(entryToken);
+      throw error;
+    }
+  })();
   const journal = new InternalSimJournal();
-  const recording = options.cassette?.mode === 'record';
+  const recording = rawCassette?.mode === 'record';
   const stopObservation = recording ? journal.record(realm.port) : journal.observe(realm.port);
-  const replay =
-    options.cassette?.mode === 'replay' ? new CassetteReplay(options.cassette.data) : undefined;
+  const replay = rawCassette?.mode === 'replay' ? new CassetteReplay(rawCassette.data) : undefined;
   const stopFaults =
-    options.faults === undefined
+    rawFaults === undefined
       ? undefined
-      : bindRpcFaults(realm.port, createSeededRandom(`${String(seed)}:rpc-faults`), {
-          errorRate: options.faults.errorRate ?? 0,
-          ...(options.faults.only === undefined
-            ? {}
-            : { specifiers: new Set(options.faults.only) }),
-          ...(options.faults.message === undefined ? {} : { message: options.faults.message }),
+      : bindRpcFaults(realm.port, createSeededRandom(`${StringCtor(seed)}:rpc-faults`), {
+          errorRate: rawFaults.errorRate ?? 0,
+          ...(rawFaults.only === undefined ? {} : { specifiers: new Set(rawFaults.only) }),
+          ...(rawFaults.message === undefined ? {} : { message: rawFaults.message }),
         });
   const stopReplay = replay?.bind(realm.port);
   try {
-    const result = await realm.call(entry, options.args ?? []);
+    const result = await realm.call(entry, rawArgs ?? []);
     replay?.assertComplete();
     return {
       result,

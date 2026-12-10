@@ -25,7 +25,7 @@ import {
   BATCH,
   TinyLanguageModel,
   batch,
-  liveBuffers,
+  unreturnedBuffers,
   loss,
   GPU_BAR,
   halfFor,
@@ -67,7 +67,7 @@ describe('a miniature transformer on Vulkan', () => {
     'trains to convergence, and its weights compute the same logits on the CPU',
     { timeout: 240_000 },
     async (t) => {
-      const baseline = await liveBuffers('gpuvulkan');
+      const baseline = await unreturnedBuffers('gpuvulkan');
       const model = await trainsToConvergence(t, 'gpuvulkan', GPU_BAR);
       try {
         using onCpu = new TinyLanguageModel(new Generator(999), 'cpu');
@@ -96,16 +96,16 @@ describe('a miniature transformer on Vulkan', () => {
       } finally {
         model.dispose();
       }
-      t.equal(await liveBuffers('gpuvulkan'), baseline, 'every buffer came back');
+      t.equal(await unreturnedBuffers('gpuvulkan'), baseline, 'every buffer came back');
     },
   );
 
   it('trains to convergence with mixed precision', { timeout: 240_000 }, async (t) => {
     const half = halfFor('gpuvulkan');
     if (half === null) return t.ok(true, 'this Vulkan device holds no half precision; skipped');
-    const baseline = await liveBuffers('gpuvulkan');
+    const baseline = await unreturnedBuffers('gpuvulkan');
     const model = await trainsToConvergence(t, 'gpuvulkan', GPU_BAR, { autocast: half });
     model.dispose();
-    t.equal(await liveBuffers('gpuvulkan'), baseline, 'every buffer came back');
+    t.equal(await unreturnedBuffers('gpuvulkan'), baseline, 'every buffer came back');
   });
 });

@@ -867,6 +867,16 @@ Each has its own adjoint:
 Both accumulate where an index repeats, which is why a device needs an atomic
 add for them rather than a store.
 
+A third mode, `put`, stores instead of adding: each source slice or element
+replaces the indexed one, and the rest of the output keeps its value. It needs
+no atomic, since which source lands where an index repeats is unspecified.
+`sliceUpdate` writes only the new region, at offsets that are a runtime
+`i32` tensor, so appending to a key/value cache copies nothing else and every
+position runs the same plan. A backend with the optional `copyAt` does it as
+one copy into the window, reading the offsets on the device; on any other,
+`sliceUpdate` composes `put` with a row index computed on the device from the
+offsets, about eight operations more per update.
+
 ## Landing plan
 
 Each slice is one PR with focused tests, building on what has already merged.

@@ -2444,7 +2444,9 @@ export class QuicConnection extends EventTarget {
       },
       (error) => {
         this.#blockedSendRetryScheduled = false;
-        if (!this.#closed) this.#fail(error instanceof Error ? error : new Error(String(error)));
+        // A closed transport withdrew the wait; its path is gone, not failed.
+        if (!this.#closed && !transport.closed)
+          this.#fail(error instanceof Error ? error : new Error(String(error)));
       },
     );
   }
@@ -2732,7 +2734,9 @@ export class QuicConnection extends EventTarget {
         if (this.#closed || !this.#clientTransports.has(transport.id)) break;
         await transport.waitReadable();
       } catch (error) {
-        if (!this.#closed) this.#fail(error instanceof Error ? error : new Error(String(error)));
+        // Retiring a path closes its transport, which withdraws this wait.
+        if (!this.#closed && !transport.closed && this.#clientTransports.has(transport.id))
+          this.#fail(error instanceof Error ? error : new Error(String(error)));
       }
     }
   }
@@ -3300,12 +3304,15 @@ export class QuicConnection extends EventTarget {
     this.#deferredConnectionReceiveCredit = 0;
     this.#extendConnectionReceiveCreditNow(bytes);
   }
-  [quicConnectionInternals.onStreamClose](streamId: number): void {
+  [quicConnectionInternals.onStreamClose](
+    streamId: number,
+    appErrorCode: number | null = null,
+  ): void {
     this.#peerStreamActivity.delete(streamId);
     this.#ackOutstandingStreamData(streamId);
     this.#releaseStreamData(streamId);
     this.#extendMaxStreamsOnRemoteClose(streamId);
-    this.#streams.get(streamId)?.[quicStreamInternals.closeFromConnection]();
+    this.#streams.get(streamId)?.[quicStreamInternals.closeFromConnection](undefined, appErrorCode);
   }
   [quicConnectionInternals.onStreamReset](streamId: number, code: number): void {
     this.#peerStreamActivity.delete(streamId);

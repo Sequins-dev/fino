@@ -1601,7 +1601,9 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    *
    * `code` defaults to 1000 and must be 1000 or 3000-4999. `reason` must encode
    * to at most 123 UTF-8 bytes. Resolves when the peer close arrives or the
-   * close timeout tears down the socket.
+   * close timeout tears down the socket. Closing while still CONNECTING fails
+   * the connection at once: the lookup, connect, or upgrade in flight is
+   * abandoned and `close` fires with code 1006.
    *
    * ```ts no_run
    * await conn.close(1000, 'done');
@@ -1619,6 +1621,31 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
       const err = new Error('WebSocket close reason too long (max 123 UTF-8 bytes)');
       err.name = 'SyntaxError';
       throw err;
+    }
+    await this.#closeHandshake(code, reasonBytes);
+  }
+  /**
+   * Start the closing handshake with 1001 Going Away, the code a server sends
+   * when it shuts down (RFC 6455 §7.4.1). Applications cannot send 1001
+   * through `close()`; `serve()` uses this on shutdown. Resolves like
+   * `close()`.
+   *
+   * @internal
+   *
+   * ```ts no_run
+   * await conn._closeGoingAway('Server shutting down');
+   * ```
+   */
+  async _closeGoingAway(reason: string = ''): Promise<void> {
+    if (this.#readyState === CLOSING || this.#readyState === CLOSED) return;
+    await this.#closeHandshake(1001, encodeUtf8(reason).subarray(0, 123));
+  }
+  async #closeHandshake(code: number, reasonBytes: Uint8Array): Promise<void> {
+    // Nothing to hand-shake yet: fail the connection so the lookup, connect,
+    // or upgrade in flight is abandoned rather than left running to its end.
+    if (this.#readyState === CONNECTING) {
+      this.#teardown();
+      return;
     }
     this.#readyState = CLOSING;
     this.#closeSent = true;
@@ -1867,10 +1894,21 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     const done = this.#closePromise;
     void (async () => {
       try {
+        // The application can close the connection before serve() hands the
+        // socket over. A 101 would then open a WebSocket nobody serves, so
+        // finish closing instead and let serve() close the socket.
+        if (this.#readyState !== CONNECTING) {
+          this.#teardown();
+          return;
+        }
         // Write the pre-computed 101 response
         await writer.write(this.#handshakeBytes!);
         await writer.flush();
         this.#handshakeBytes = null;
+        if (this.#readyState !== CONNECTING) {
+          this.#teardown();
+          return;
+        }
         this.#rawReader = reader;
         this.#rawWriter = writer;
         this.#attach();
@@ -2523,6 +2561,13 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     const alreadyClosed = this.#readyState === CLOSED;
     this.#readyState = CLOSED;
     this.#connectAbort.abort();
+    // Still in the upgrade: the socket has no reader for the close below to
+    // release, so close it directly or the handshake read waits on the server.
+    if (this.#rawReader === null && this.#socket !== null) {
+      try {
+        this.#socket.close();
+      } catch (_) {}
+    }
     this.#closeIterators();
     if (!alreadyClosed) {
       const code = this.#closeReceived?.code ?? 1006;
