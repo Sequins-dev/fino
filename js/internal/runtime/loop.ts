@@ -434,6 +434,51 @@ function _dispatch(ev: LoopEvent): void {
 export function flush(): void {
   if (!_processReadiness) backend.flush?.(rawBackend());
 }
+/** Callbacks for the start of the next turn; see {@link onNextTurn}. */
+let _turnStartCallbacks: (() => void)[] = [];
+/**
+ * Run `callback` synchronously at the start of the next `tick()`, before it
+ * dispatches any event.
+ *
+ * That is the loop's quiescent point: every reaction from the previous turn
+ * has run, and nothing new has fired. Inside a turn a timer that just fired
+ * has already left the handle counts while the reaction that re-arms it (a
+ * `setInterval`, say) may still be queued, so a handle count taken from a
+ * promise continuation can miss a handle that is alive. A count taken here
+ * cannot. Registering does not itself cause a turn; pair it with a pending
+ * handle (a `timeout(0)`, for instance) when nothing else will wake the loop.
+ *
+ * Callbacks run synchronously; promise reactions they queue run in that turn's
+ * microtask checkpoint, after it has dispatched its events. A callback that
+ * throws is reported with `reportError()` and does not stop the others.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * let timers = 0;
+ * loop.onNextTurn(() => {
+ *   timers = loop._activeHandleCounts().referencedTimers;
+ * });
+ * await loop.timeout(0);
+ * ```
+ *
+ * @internal
+ */
+export function onNextTurn(callback: () => void): void {
+  _turnStartCallbacks.push(callback);
+}
+function runTurnStartCallbacks(): void {
+  if (_turnStartCallbacks.length === 0) return;
+  const callbacks = _turnStartCallbacks;
+  _turnStartCallbacks = [];
+  for (const callback of callbacks) {
+    try {
+      callback();
+    } catch (error) {
+      (globalThis as { reportError?: (error: unknown) => void }).reportError?.(error);
+    }
+  }
+}
 /**
  * Poll the backend for ready events, dispatch each to its registered resolver,
  * and return the number of events processed.
@@ -453,6 +498,7 @@ export function flush(): void {
  * ```
  */
 export function tick(timeoutMs: number | null): number {
+  runTurnStartCallbacks();
   // Routed completions arrive as one flat Float64Array — `COMPLETION_SLOTS`
   // scalars per event — rather than a structured clone per event.
   const batch = takeSharedLoopEvents(_workloadOwner);
@@ -1338,10 +1384,11 @@ export function signal(signo: number, callback: () => void, forToken?: number): 
 }
 /**
  * Remove a signal watch previously registered with `signal()` and restore the
- * signal's default OS disposition.
+ * signal's previous OS disposition.
  *
- * After this returns, the signal once again triggers its normal OS action (for
- * example terminating the process on `SIGTERM`). A no-op when no watch is
+ * Once no other watch claims the signal, it once again takes the action it had
+ * before Fino watched it: terminating the process on `SIGTERM`, say, or
+ * nothing for `SIGPIPE`, which Fino ignores. A no-op when no watch is
  * registered for `signo`, so it is safe to call unconditionally.
  *
  * ```ts no_run

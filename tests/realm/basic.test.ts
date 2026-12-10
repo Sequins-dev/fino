@@ -5,6 +5,7 @@ import { describe, it } from 'fino:test/test';
 import { Realm, ImportMap } from 'fino:realm';
 import { loopFd } from 'internal:runtime/loop';
 import { sleep } from 'fino:retry';
+import { serveHttp } from 'fino:net/http/server';
 import type realmDataFn from './fixtures/realm-data-fn.ts';
 import type loopFdFn from './fixtures/loop-fd-fn.ts';
 describe('Realm lifecycle', () => {
@@ -58,13 +59,23 @@ describe('Realm lifecycle', () => {
     t.ok(true, 'disposed realm resolved');
   });
   it('keeps RealmOptions.data separate from OTLP endpoint metadata', async (t) => {
+    // A local collector that accepts every export: an unreachable one makes the
+    // child's exporter print a retry line per attempt, as many as timing allows.
+    await using collector = serveHttp(
+      { port: 0 },
+      (() => new Response(null, { status: 200 })) as never,
+    );
     const realm = new Realm<typeof realmDataFn>({
       entry: new URL('./fixtures/realm-data-fn.ts', import.meta.url).pathname,
       data: { role: 'worker' },
-      otlpEndpoint: 'http://collector.example:4318/base',
+      otlpEndpoint: `http://127.0.0.1:${collector.port}/base`,
     });
     const raw = await realm.call();
     t.equal(raw, JSON.stringify({ role: 'worker' }), 'child sees only caller-provided data');
+    // Stop the child and wait for it, so its exporter's final flush finishes
+    // inside this test.
+    realm.terminate();
+    await realm.run();
   });
   it('rejects empty Realm OTLP endpoints', (t) => {
     t.throws(

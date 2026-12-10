@@ -41,6 +41,8 @@ import { cwd } from 'fino:process';
 import { createSeededRandom } from 'internal:runtime/random';
 import { bindRpcFaults } from 'internal:sim/faults';
 import { SIMULATED_IO_FAMILIES } from 'internal:sim/io';
+import { lib as stdioLib } from 'internal:io/stdio';
+import { lib as virtualStdioLib, virtualStdioRules } from 'internal:runtime/virtual-stdio';
 import { CassetteReplay, SimJournal as InternalSimJournal } from 'internal:sim/journal';
 import type { Cassette, CassetteFrame, SimCall, SimCallKind } from 'internal:sim/journal';
 
@@ -368,6 +370,13 @@ function simulatedIoRules(): ImportRule[] {
   }));
 }
 
+// The deny baseline would hand the guest the host's standard output. When the
+// simulating Realm has virtual standard output (a test Realm does), the guest
+// inherits it instead, so its writes reach the simulating Realm in order.
+function inheritedStdioRules(): ImportRule[] {
+  return stdioLib === virtualStdioLib ? virtualStdioRules() : [];
+}
+
 function worldRules(world: Record<string, SimProvider>): ImportRule[] {
   return Object.entries(world).map(([specifier, provider]) => ({
     pattern: specifier,
@@ -404,6 +413,7 @@ export async function simulate<Result = unknown>(
       { pattern: 'internal:runtime/loop', directive: 'inherit' },
       { pattern: entry, directive: 'inherit' },
       ...simulatedIoRules(),
+      ...inheritedStdioRules(),
       ...worldRules(options.world ?? {}),
       ...(options.overrides ?? []),
     ]),

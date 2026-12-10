@@ -157,7 +157,8 @@ describe('CLI commands: coverage', () => {
         );
         t.equal(result.code, 0, 'multi-Realm coverage run exits successfully');
         t.equal(stderr, '', 'multi-Realm coverage does not write stderr');
-        t.ok(stdout.includes('#   realms     3 complete, 0 incomplete'), 'TAP groups Realm totals');
+        // The runner's Realm, the file's test Realm, and the two it creates.
+        t.ok(stdout.includes('#   realms     4 complete, 0 incomplete'), 'TAP groups Realm totals');
         const artifact = JSON.parse(
           (await fs.readFile(dir + '/coverage/realms.json')) as unknown as string,
         ) as {
@@ -165,11 +166,15 @@ describe('CLI commands: coverage', () => {
           files: Array<{ path: string; lines: Array<{ coveredIn: string[] }> }>;
         };
         const root = artifact.realms.find((realm) => realm.kind === 'test');
-        const scheduled = artifact.realms.find((realm) => realm.kind === 'scheduled');
+        const testFile = artifact.realms.find((realm) => realm.parentId === root?.id);
+        const scheduled = artifact.realms.find(
+          (realm) => realm.kind === 'scheduled' && realm.parentId === testFile?.id,
+        );
         const process = artifact.realms.find((realm) => realm.kind === 'process');
-        t.ok(root !== undefined, 'artifact includes the test Realm');
-        t.equal(scheduled?.parentId, root?.id, 'scheduled Realm records its parent');
-        t.equal(process?.parentId, root?.id, 'process Realm records its parent');
+        t.ok(root !== undefined, 'artifact includes the runner Realm');
+        t.equal(testFile?.kind, 'scheduled', 'the file runs in a scheduled test Realm');
+        t.equal(scheduled?.parentId, testFile?.id, 'scheduled Realm records its parent');
+        t.equal(process?.parentId, testFile?.id, 'process Realm records its parent');
         t.ok(
           artifact.realms.every((realm) => realm.status === 'complete'),
           'every participating Realm submitted a complete snapshot',
@@ -221,7 +226,7 @@ describe('CLI commands: coverage', () => {
           { cwd: dir },
         );
         t.equal(result.code, 0, 'the caught child failure does not fail the test run');
-        t.ok(stdout.includes('#   realms     1 complete, 1 incomplete'));
+        t.ok(stdout.includes('#   realms     2 complete, 1 incomplete'));
         const artifact = JSON.parse(
           (await fs.readFile(dir + '/coverage/crash.json')) as unknown as string,
         ) as {

@@ -29,7 +29,7 @@ import {
 } from 'internal:scheduler-native';
 import { env } from 'internal:process';
 import { createTransitChannel } from 'internal:transit-port';
-import { ignoreWithdrawn, readable, removeRead } from 'internal:runtime/loop';
+import { ignoreWithdrawn, readable, refReads, removeRead, unrefReads } from 'internal:runtime/loop';
 import { resolveRpc, rejectRpc, pushChunk, endStream, errStream } from 'internal:parent-rpc';
 
 // Retain control metadata only: payloads can contain secrets or application data.
@@ -113,6 +113,16 @@ export abstract class BaseTransportPort extends EventTarget {
    */
   protected _started = false;
   /**
+   * True once the owner asked for runtime control frames before start(). Such
+   * a port reads its transport early: control frames go to their handlers,
+   * and application messages wait in {@link #early} until start().
+   *
+   * @internal
+   */
+  protected _controlBeforeStart = false;
+  /** Application frames that arrived before start(), in arrival order. */
+  #early: Parameters<BaseTransportPort['_dispatchMessage']>[] = [];
+  /**
    * True after close(); subclass postMessage implementations check this to
    * silently ignore sends, and drain loops use it as their exit condition.
    *
@@ -153,7 +163,34 @@ export abstract class BaseTransportPort extends EventTarget {
     this._started = true;
     this.#trace('started');
     this._onStart();
+    if (this.#early.length === 0) return;
+    // Deliver what arrived early before anything read later, but after the
+    // caller that started the port has finished attaching listeners.
+    const early = this.#early.splice(0);
+    queueMicrotask(() => {
+      for (const frame of early) this._dispatchMessage(...frame);
+    });
   }
+  /**
+   * Route runtime control frames to their handlers before start().
+   *
+   * A Realm's owner uses this for traffic that must not depend on whether the
+   * application ever starts the port, such as a child's forwarded standard
+   * output. Application messages still wait for start(), as before.
+   *
+   * @internal
+   */
+  _acceptControlBeforeStart(): void {
+    if (this._controlBeforeStart || this._closed) return;
+    this._controlBeforeStart = true;
+    this._onControlBeforeStart();
+  }
+  /**
+   * Subclass hook invoked when control frames are first accepted before start().
+   *
+   * @internal
+   */
+  protected _onControlBeforeStart(): void {}
   /**
    * Close this port and stop delivery.
    *
@@ -164,6 +201,7 @@ export abstract class BaseTransportPort extends EventTarget {
     this.#trace('closed');
     this._closed = true;
     this._started = false;
+    this.#early.length = 0;
     this._onClose();
     // Tell listeners once that the channel is gone. The owning Realm closes its
     // port when the child exits or is terminated, so this is how users of the
@@ -447,11 +485,17 @@ export abstract class BaseTransportPort extends EventTarget {
     ports: MessagePort[] = [],
     header?: Uint8Array,
   ): void {
-    if (!this._started) {
-      this.#trace('receive-unstarted');
-      return;
-    }
     const envelope = decodeEnvelope(header);
+    if (!this._started) {
+      if (this._closed || !this._controlBeforeStart) {
+        this.#trace('receive-unstarted');
+        return;
+      }
+      if (envelope.kind === EnvelopeKind.Message) {
+        this.#early.push([buf, stores, ports, header]);
+        return;
+      }
+    }
     this.#trace('received', envelope);
     if (this.#observers.size > 0) {
       const parts = stores === undefined ? [buf] : [buf, ...stores];
@@ -650,14 +694,32 @@ export class RealmPort extends BaseTransportPort {
     return this.#link.supportsPortTransfer;
   }
 
+  /** Whether {@link #watchLoop} is running. */
+  #watching = false;
+
   /** @internal */
   protected override _onStart(): void {
-    if (this.#link.wakeFd >= 0) void this.#watchLoop();
+    if (this.#link.wakeFd < 0) return;
+    // A started port holds its Realm open, as it always has.
+    if (this.#watching) refReads(this.#link.wakeFd);
+    else void this.#watchLoop();
+  }
+
+  /** @internal */
+  protected override _onControlBeforeStart(): void {
+    if (this.#link.wakeFd < 0 || this.#watching) return;
+    // Reading early for control frames alone must not keep the Realm alive.
+    unrefReads(this.#link.wakeFd);
+    void this.#watchLoop();
   }
 
   /** @internal */
   protected override _onClose(): void {
-    if (this.#link.wakeFd >= 0) removeRead(this.#link.wakeFd);
+    if (this.#link.wakeFd >= 0) {
+      // Clear an early reader's unref so a reused descriptor number starts clean.
+      refReads(this.#link.wakeFd);
+      removeRead(this.#link.wakeFd);
+    }
     this.#link.close?.();
   }
 
@@ -685,11 +747,16 @@ export class RealmPort extends BaseTransportPort {
    * @internal
    */
   async #watchLoop(): Promise<void> {
-    while (!this._closed) {
-      // _onClose() withdraws the watch; the check below then ends the loop.
-      await readable(this.#link.wakeFd).catch(ignoreWithdrawn);
-      if (this._closed) break;
-      this._drain();
+    this.#watching = true;
+    try {
+      while (!this._closed) {
+        // _onClose() withdraws the watch; the check below then ends the loop.
+        await readable(this.#link.wakeFd).catch(ignoreWithdrawn);
+        if (this._closed) break;
+        this._drain();
+      }
+    } finally {
+      this.#watching = false;
     }
   }
 

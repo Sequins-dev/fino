@@ -1894,6 +1894,7 @@ export class HttpSession {
     path: string | URL,
     options: HttpWebTransportOptions = {},
   ): Promise<WebTransport> {
+    if (this.#state === 'closed') throw new Error('HTTP session closed');
     if (this.protocol !== 'h3') throw unsupportedWebTransport(this.protocol);
     const url = resolveWebTransportUrl(this.#baseUrl, path);
     const headers = mergeHeaders(this.#headers, options.headers);
@@ -1928,8 +1929,12 @@ export class HttpSession {
       session: this,
       reason: options.reason,
     });
+    // Only close() ends connects in flight; one the reconnect did not start
+    // finishes and becomes the replacement connection.
     await Promise.all(
-      this.#activeBySlot.map((_, slot) => _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`)),
+      this.#activeBySlot.map((_, slot) =>
+        _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`, { connecting: false }),
+      ),
     );
     // Replacement connections renegotiate, so admit one request per slot until
     // the new connection proves it multiplexes.

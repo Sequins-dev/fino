@@ -237,6 +237,55 @@ describe('Basic operations', () => {
     t.equal(loop.alive(), baselineAlive, 'cleanup restores the baseline liveness state');
   });
 });
+describe('onNextTurn', () => {
+  it('runs at the next turn start, after earlier reactions and before new events', async (t) => {
+    const base = loop._activeHandleCounts().referencedTimers;
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    // Armed first, so this continuation resumes before the interval re-arms.
+    const first = loop.timeout(5);
+    // Each tick re-arms, then stalls past the period, so the interval is due
+    // again in every turn: a sample taken after a turn's dispatch would find
+    // it fired and not yet re-armed.
+    const id = setInterval(() => queueMicrotask(() => Atomics.wait(cell, 0, 0, 20)), 5);
+    try {
+      Atomics.wait(cell, 0, 0, 20);
+      await first;
+      const order: string[] = [];
+      let atTurnStart = -1;
+      loop.onNextTurn(() => {
+        order.push('turn start');
+        atTurnStart = loop._activeHandleCounts().referencedTimers - base;
+      });
+      await loop
+        .timeout(0)
+        .unref()
+        .then(() => order.push('timer'));
+      t.deepEqual(order, ['turn start', 'timer'], 'the callback runs before the turn dispatches');
+      t.equal(atTurnStart, 1, 'the re-armed interval is counted');
+    } finally {
+      clearInterval(id);
+    }
+  });
+  it('reports a throwing callback and still runs the rest', async (t) => {
+    const reported: unknown[] = [];
+    const global = globalThis as { reportError?: ((error: unknown) => void) | undefined };
+    const original = global.reportError;
+    global.reportError = (error) => reported.push(error);
+    try {
+      const ran: string[] = [];
+      loop.onNextTurn(() => {
+        throw new Error('callback failed');
+      });
+      loop.onNextTurn(() => ran.push('second'));
+      await loop.timeout(0);
+      t.deepEqual(ran, ['second'], 'the next callback still runs');
+      t.equal(reported.length, 1);
+      t.match(String(reported[0]), /callback failed/);
+    } finally {
+      global.reportError = original;
+    }
+  });
+});
 describe('I/O watchers', () => {
   it('readable() resolves when fd has data', (t) => {
     const { fd: server, port } = listenOnEphemeralPort();
@@ -376,6 +425,7 @@ describe('I/O watchers', () => {
     }
   });
   it('closing a watched fd cannot wake a recycled fd', (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
     const { fd: stale } = listenOnEphemeralPort();
     let staleResolved = false;
     loop.readable(stale).then(() => {
@@ -385,7 +435,12 @@ describe('I/O watchers', () => {
     const { fd: server, port } = listenOnEphemeralPort();
     try {
       if (server !== stale) {
+        // Another Realm in this process took the number first. The stranded
+        // watch is still this Realm's to release; removal goes by this
+        // Realm's own token or backend, so it cannot touch the new owner.
+        loop.removeRead(stale);
         t.ok(true, 'platform did not immediately recycle the watched fd');
+        t.equal(loop._activeHandleCounts().reads, readsBefore, 'stranded watch released');
         return;
       }
       let currentResolved = false;
@@ -412,6 +467,21 @@ describe('I/O watchers', () => {
     }
     wait(Promise.resolve());
     t.equal(staleResolved, false, 'closed fd watch stayed unsettled');
+    t.equal(loop._activeHandleCounts().reads, readsBefore, 'no read watch left behind');
+  });
+  it('closing a watched fd strands its watch until removeRead releases it', (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
+    const { fd: stale } = listenOnEphemeralPort();
+    let staleResolved = false;
+    loop.readable(stale).then(() => {
+      staleResolved = true;
+    });
+    sock.close(stale);
+    t.equal(loop._activeHandleCounts().reads, readsBefore + 1, 'close alone keeps the watch live');
+    loop.removeRead(stale);
+    t.equal(loop._activeHandleCounts().reads, readsBefore, 'removeRead after close releases it');
+    wait(Promise.resolve());
+    t.equal(staleResolved, false, 'released watch stayed unsettled');
   });
   it('readable() replacement resolves only the newest pending watch', (t) => {
     const { server, client, peer } = connectedPair();

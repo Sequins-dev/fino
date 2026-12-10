@@ -17,6 +17,7 @@
  *
  * @internal
  */
+import { timeout as loopTimeout } from 'internal:runtime/loop';
 /**
  * A shutdown callback: a function invoked once during `runShutdownHooks`.
  *
@@ -42,7 +43,34 @@ type ShutdownHook = () => void | Promise<void>;
 interface ShutdownError extends Error {
   errors?: unknown[];
 }
+/**
+ * Options for one registered hook.
+ *
+ * @internal
+ */
+interface ShutdownHookOptions {
+  /**
+   * Force the hook's work to end when it misses the run's per-hook deadline,
+   * such as by terminating the Realm it was waiting for. Called at most once.
+   */
+  onTimeout?: () => void;
+}
+/**
+ * Options for {@link runShutdownHooks}.
+ *
+ * @internal
+ */
+interface RunShutdownHooksOptions {
+  /**
+   * How long each hook may take before it is reported as failed, its
+   * `onTimeout` is called, and shutdown moves on. Omitted or `0` waits
+   * indefinitely, which is the default for an ordinary program: a parent that
+   * exits while a child Realm is still working waits for that work.
+   */
+  hookTimeoutMs?: number;
+}
 const shutdownHooks: ShutdownHook[] = [];
+const hookOptions = new WeakMap<ShutdownHook, ShutdownHookOptions>();
 /**
  * Register a function to run during runtime shutdown.
  *
@@ -66,15 +94,19 @@ const shutdownHooks: ShutdownHook[] = [];
  *
  * @internal
  */
-export function registerShutdownHook(fn: ShutdownHook) {
+export function registerShutdownHook(fn: ShutdownHook, options: ShutdownHookOptions = {}) {
   if (typeof fn !== 'function') throw new TypeError('Shutdown hook must be a function');
-  shutdownHooks.push(fn);
+  // A wrapper keeps per-registration options distinct when one function is
+  // registered twice.
+  const hook: ShutdownHook = () => fn();
+  hookOptions.set(hook, options);
+  shutdownHooks.push(hook);
   let active = true;
   return {
     dispose() {
       if (!active) return;
       active = false;
-      const index = shutdownHooks.indexOf(fn);
+      const index = shutdownHooks.indexOf(hook);
       if (index !== -1) shutdownHooks.splice(index, 1);
     },
   };
@@ -95,7 +127,8 @@ export function registerShutdownHook(fn: ShutdownHook) {
  *
  * @internal
  */
-export async function runShutdownHooks() {
+export async function runShutdownHooks(options: RunShutdownHooksOptions = {}) {
+  const hookTimeoutMs = options.hookTimeoutMs ?? 0;
   const errors: unknown[] = [];
   // Run in reverse-registration order. Loop until the array is empty so that
   // hooks registered *during* shutdown (e.g. by an async hook's cleanup) are
@@ -105,7 +138,7 @@ export async function runShutdownHooks() {
     const batch = shutdownHooks.splice(0, shutdownHooks.length);
     for (let i = batch.length - 1; i >= 0; i--) {
       try {
-        await batch[i]!();
+        await runHook(batch[i]!, hookTimeoutMs);
       } catch (error) {
         errors.push(error);
       }
@@ -120,4 +153,33 @@ export async function runShutdownHooks() {
     aggregate.errors = errors;
     throw aggregate;
   }
+}
+
+/** Run one hook, bounded by `timeoutMs` when it is positive. */
+async function runHook(hook: ShutdownHook, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) {
+    await hook();
+    return;
+  }
+  const work = Promise.resolve().then(hook);
+  const expiry = loopTimeout(timeoutMs);
+  try {
+    const finished = await Promise.race([work.then(() => true), expiry.then(() => false)]);
+    if (finished) return;
+  } finally {
+    expiry.cancel();
+  }
+  // The hook keeps running; its eventual failure has nowhere to be reported.
+  work.catch(() => {});
+  const onTimeout = hookOptions.get(hook)?.onTimeout;
+  try {
+    onTimeout?.();
+  } catch {
+    // Forced cleanup is best effort; the timeout itself is the failure.
+  }
+  throw new Error(
+    onTimeout === undefined
+      ? `a shutdown hook did not finish within ${timeoutMs}ms`
+      : `a shutdown hook did not finish within ${timeoutMs}ms and was forced to stop`,
+  );
 }

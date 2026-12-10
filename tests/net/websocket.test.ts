@@ -1285,6 +1285,54 @@ describe('WebSocketConnection.close() validation', () => {
       await server.close();
     }
   });
+  it('fails the connection at once when closed while resolving its host', async () => {
+    const client = WebSocketConnection.connect('ws://example.invalid/ws');
+    let opened = false;
+    client.addEventListener('open', () => (opened = true));
+    const closed = waitForEvent<CloseEvent>(client, 'close');
+    await client.close();
+    equal(client.readyState, WebSocketConnection.CLOSED, 'CLOSED as soon as close() returns');
+    const event = await closed;
+    equal(event.code, 1006, 'abnormal closure');
+    equal(event.wasClean, false, 'not a clean close');
+    // The lookup is aborted, so its resolver socket and retry timer are gone
+    // and the file's leak check finds nothing; give it a turn to notice.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    equal(opened, false, 'never opens');
+  });
+  it('closes the socket of an upgrade the server never answers', async () => {
+    const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    let client: WebSocketConnection | undefined;
+    const serverSide = (async () => {
+      const serverSock = await listener.accept();
+      if (serverSock === null) throw new Error('expected client connection');
+      const [reader] = serverSock.split();
+      const raw = new RawByteReader(reader);
+      await raw.readUntilHeaders();
+      // Never answer the upgrade; the client gives up instead.
+      equal(client!.readyState, WebSocketConnection.CONNECTING, 'still upgrading');
+      const closed = waitForEvent<CloseEvent>(client!, 'close');
+      await client!.close();
+      equal((await closed).code, 1006, 'abnormal closure');
+      let eof = false;
+      try {
+        await raw.readExactly(1);
+      } catch (error) {
+        eof = (error as Error).message === 'unexpected EOF';
+      }
+      ok(eof, 'the server sees the client socket close');
+      serverSock.close();
+    })();
+    try {
+      client = WebSocketConnection.connect(
+        `ws://127.0.0.1:${(listener.address as { port: number }).port}/ws`,
+      );
+      await serverSide;
+    } finally {
+      listener.close();
+      await serverSide.catch(() => {});
+    }
+  });
 });
 // ---------------------------------------------------------------------------
 // Section 7: Large message (> 65535 bytes — 3-tier length encoding)

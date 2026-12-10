@@ -2773,12 +2773,25 @@ export abstract class BufferedBytesWriter extends BytesWriter {
 // instead of scatter-gather writev(2). 64 KiB covers all normal HTTP responses.
 const COALESCE_LIMIT = 65536;
 /**
+ * Descriptor byte transfer used by {@link FdWriter}: `write(2)` and, optionally,
+ * `writev(2)` semantics. Without `writev`, large vectored writes are coalesced.
+ *
+ * @internal
+ */
+export interface FdWriterIo {
+  readonly symbols: {
+    write(fd: number, buffer: Uint8Array, length: number): number | bigint;
+    writev?(fd: number, iov: ArrayBuffer, count: number): number | bigint;
+  };
+}
+/**
  * Buffered writer backed by a POSIX file descriptor.
  *
  * `FdWriter` borrows the descriptor; the `onClose` callback owns descriptor
  * cleanup. Normal flushing uses libc `write(2)` and waits for runtime
  * writability on EAGAIN. `writev()` coalesces small batches and uses
- * scatter/gather `writev(2)` for large batches.
+ * scatter/gather `writev(2)` for large batches. `io` supplies the byte
+ * transfer; it defaults to the `internal:io/stream` family.
  *
  * ```js
  * import { FdWriter } from 'fino:stream';
@@ -2880,6 +2893,9 @@ export class FdWriter extends BufferedBytesWriter {
    * @internal
    */
   #cursors = new Int32Array(MAX_IOV);
+  // Descriptor byte transfer: the stream family, or the stdio family for the
+  // standard output writers so a virtual stdout receives their bytes.
+  #io: FdWriterIo;
   /**
    * Create a writer for an existing file descriptor.
    *
@@ -2895,11 +2911,13 @@ export class FdWriter extends BufferedBytesWriter {
    *
    * @param fd POSIX file descriptor to write to.
    * @param onClose Cleanup callback invoked by `close()`.
+   * @param io Byte transfer for `fd`; defaults to the `internal:io/stream` family.
    * @internal
    */
-  constructor(fd: number, onClose: () => void | Promise<void>) {
+  constructor(fd: number, onClose: () => void | Promise<void>, io: FdWriterIo = lib) {
     super(onClose);
     this.#fd = fd;
+    this.#io = io;
   }
   /**
    * Raw borrowed file descriptor.
@@ -2940,7 +2958,7 @@ export class FdWriter extends BufferedBytesWriter {
     let off = 0;
     while (off < pending.byteLength) {
       const slice = off === 0 ? pending : pending.subarray(off);
-      const n = lib.symbols.write(this.#fd, slice, slice.byteLength) as number;
+      const n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
       if (n > 0) {
         off += n;
         continue;
@@ -2969,7 +2987,7 @@ export class FdWriter extends BufferedBytesWriter {
     let off = 0;
     while (off < buf.byteLength) {
       const slice = off === 0 ? buf : buf.subarray(off);
-      const n = lib.symbols.write(this.#fd, slice, slice.byteLength) as number;
+      const n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
       if (n > 0) {
         off += n;
         continue;
@@ -3009,7 +3027,8 @@ export class FdWriter extends BufferedBytesWriter {
       return Promise.reject(new Error(`writev: too many vectors (max ${MAX_IOV})`));
     let totalLen = 0;
     for (let i = 0; i < count; i++) totalLen += vecs[i]!.byteLength;
-    if (totalLen <= COALESCE_LIMIT) {
+    const gather = this.#io.symbols.writev;
+    if (totalLen <= COALESCE_LIMIT || gather === undefined) {
       // Fast path: accumulate synchronously into the coalesce buffer — no Promises
       // until the buffer is full and a flush is needed (rare for typical responses),
       // or until another caller already holds the writer.
@@ -3038,7 +3057,7 @@ export class FdWriter extends BufferedBytesWriter {
           iovcnt++;
         }
         if (iovcnt === 0) break;
-        const n = lib.symbols.writev(this.#fd, this.#iovBuf, iovcnt) as number;
+        const n = Number(gather(this.#fd, this.#iovBuf, iovcnt));
         if (n < 0) {
           if (getErrno() === EAGAIN) {
             await loop.writable(this.#fd);
