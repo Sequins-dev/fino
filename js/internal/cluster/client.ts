@@ -63,7 +63,7 @@ import {
 } from './protocol.ts';
 import { serialize, deserialize } from 'internal:serializer';
 import { authorizeRealm, releaseRealmGrant } from 'internal:realm-native';
-import { ReorderBuffer } from '../reorder-buffer.ts';
+import { FencedReorderMap } from '../fenced-reorder-map.ts';
 import {
   decodeEnvelope,
   encodeEnvelope,
@@ -178,23 +178,177 @@ function heartbeatIntervalMs(): number {
   return Number.isFinite(configured) && configured > 0 ? configured : HEARTBEAT_MS;
 }
 // ---------------------------------------------------------------------------
-// Local relay - bridges a scheduled Realm port to cluster PORT_MSG
+// Local relay — bridges a scheduled Realm port to cluster PORT_MSG
 // ---------------------------------------------------------------------------
-interface RealmRelay {
-  childPortId: string;
-  parentPortId: string;
-  realmHandle: number;
-  wakeReadFd: number;
-  completionFd: number;
-  closed: boolean;
-  finalized: boolean;
-  cancel?: () => void;
-  pendingSends: Promise<void>[];
-  lastPortSeq: number;
-  lastCallError?: string;
-}
 type PortMessage = Extract<ClusterMessage, { t: 'PORT_MSG' }>;
 type RealmExitMessage = Extract<ClusterMessage, { t: 'REALM_EXIT' }>;
+
+interface RealmRelayCallbacks {
+  sendPortMsg(msg: PortMessage): Promise<void> | void;
+  sendRealmExit(msg: RealmExitMessage): void;
+  onFinalize(childPortId: string, parentPortId: string): void;
+}
+
+/**
+ * Worker-side relay bridging one locally scheduled child Realm to cluster
+ * `PORT_MSG` and `REALM_EXIT` traffic.
+ *
+ * Owns the child handle's readiness loop, outbound sequence numbering, inbound
+ * delivery, cooperative termination, and idempotent teardown.
+ *
+ * @internal
+ */
+export class RealmRelay {
+  readonly childPortId: string;
+  readonly parentPortId: string;
+  readonly #realmHandle: number;
+  readonly #wakeReadFd: number;
+  readonly #completionFd: number;
+  readonly #callbacks: RealmRelayCallbacks;
+  #closed = false;
+  #finalized = false;
+  readonly #pendingSends: Promise<void>[] = [];
+  #lastPortSeq = 0;
+  #lastCallError: string | undefined;
+
+  constructor(
+    childPortId: string,
+    parentPortId: string,
+    scheduled: { handle: number; portWakeFd: number; completionFd: number },
+    callbacks: RealmRelayCallbacks,
+  ) {
+    this.childPortId = childPortId;
+    this.parentPortId = parentPortId;
+    this.#realmHandle = scheduled.handle;
+    this.#wakeReadFd = scheduled.portWakeFd;
+    this.#completionFd = scheduled.completionFd;
+    this.#callbacks = callbacks;
+  }
+
+  /** Whether this relay has closed and stopped accepting messages. */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  /** Forward one inbound cluster `PORT_MSG` payload into the child Realm. */
+  deliverInbound(payload: Uint8Array[]): void {
+    if (this.#closed) return;
+    try {
+      const [header, mainBuf, ...stores] = payload;
+      if (mainBuf) {
+        scheduledRealmSend(this.#realmHandle, header ?? new Uint8Array(), mainBuf, stores, []);
+      }
+    } catch (err: unknown) {
+      clusterLog.error(`fino:cluster PORT_MSG decode error (relay): ${err}`, { error: err });
+    }
+  }
+
+  /** Send a cooperative `Terminate` control envelope into the child Realm. */
+  terminate(): void {
+    if (this.#closed) return;
+    const bytes = (serialize as (v: unknown) => Uint8Array[])(null)[0]!;
+    scheduledRealmSend(
+      this.#realmHandle,
+      encodeEnvelope({ kind: EnvelopeKind.Terminate, correlation: 0 }),
+      bytes,
+      [],
+      [],
+    );
+  }
+
+  /** Tear down this relay immediately without emitting `REALM_EXIT`. */
+  cancel(): void {
+    this.#finalize(false);
+  }
+
+  /** Drive the child Realm's outbound port and completion descriptor until exit. */
+  async start(): Promise<void> {
+    let stepError: string | undefined;
+    try {
+      while (!this.#closed) {
+        const source = await Promise.race([
+          readable(this.#wakeReadFd).then(() => 'message' as const),
+          readable(this.#completionFd).then(() => 'complete' as const),
+        ]);
+        if (this.#closed) break;
+        if (source === 'complete') break;
+        this.#drainOutbound();
+      }
+    } catch (err: unknown) {
+      // cancel() withdrawing the relay's watches is not a Realm failure.
+      if (!(this.#closed && err instanceof ReadinessWithdrawnError)) stepError = String(err);
+    } finally {
+      this.#finalize(true, stepError);
+    }
+  }
+
+  #drainOutbound(): void {
+    const messages = scheduledRealmRecv(this.#realmHandle);
+    for (const [byteArr, , header] of messages) {
+      try {
+        const parts = byteArr as Uint8Array[];
+        const mainBuf = parts[0];
+        if (!mainBuf) continue;
+        const envelope = decodeEnvelope(header);
+        if (envelope.kind === EnvelopeKind.Terminate) {
+          this.#finalize(true);
+          return;
+        }
+        if (envelope.kind === EnvelopeKind.CallError) {
+          try {
+            const failure = (deserialize as (b: Uint8Array) => unknown)(mainBuf) as {
+              message?: unknown;
+            };
+            this.#lastCallError = String(failure?.message ?? 'Realm call failed');
+          } catch {}
+        }
+        const seq = ++this.#lastPortSeq;
+        const sent = this.#callbacks.sendPortMsg({
+          t: 'PORT_MSG',
+          fromPort: this.childPortId,
+          toPort: this.parentPortId,
+          payload: [header ?? encodeEnvelope(messageEnvelope()), ...parts],
+          seq,
+        });
+        if (sent instanceof Promise) this.#pendingSends.push(sent);
+      } catch (err: unknown) {
+        clusterLog.error(`fino:cluster relay drain error: ${err}`, { error: err });
+      }
+    }
+  }
+
+  #finalize(notify: boolean, stepError?: string): void {
+    if (this.#finalized) return;
+    this.#finalized = true;
+    this.#drainOutbound();
+    this.#closed = true;
+    removeRead(this.#wakeReadFd);
+    removeRead(this.#completionFd);
+    this.#callbacks.onFinalize(this.childPortId, this.parentPortId);
+    const status = takeScheduledRealmStatus(this.#realmHandle);
+    if (status.kind === 'error') stepError = status.error ?? 'remote Realm failed';
+    closeScheduledRealm(this.#realmHandle);
+    const exitError = stepError ?? this.#lastCallError;
+    const msg: RealmExitMessage =
+      exitError !== undefined
+        ? {
+            t: 'REALM_EXIT',
+            realmId: this.childPortId,
+            lastPortSeq: this.#lastPortSeq,
+            error: exitError,
+          }
+        : {
+            t: 'REALM_EXIT',
+            realmId: this.childPortId,
+            lastPortSeq: this.#lastPortSeq,
+          };
+    const pending = this.#pendingSends.splice(0);
+    if (!notify) return;
+    Promise.allSettled(pending)
+      .then(() => this.#callbacks.sendRealmExit(msg))
+      .catch(() => this.#callbacks.sendRealmExit(msg));
+  }
+}
 // ---------------------------------------------------------------------------
 // ClusterClient
 // ---------------------------------------------------------------------------
@@ -273,10 +427,8 @@ export class ClusterClient {
    * handler arrives.
    */
   #exitedRealms = new Map<string, string | undefined>();
-  /** Inbound frames buffered until each source port's next sequence arrives. */
-  #inboundPortSequences = new Map<string, ReorderBuffer<PortMessage>>();
-  /** Exit frames waiting for every preceding port message to be delivered. */
-  #pendingRealmExits = new Map<string, RealmExitMessage>();
+  /** Inbound PORT_MSG ordering and REALM_EXIT fencing per source port. */
+  #portOrder = new FencedReorderMap<string, PortMessage, RealmExitMessage>(1);
   /** Next sequence number for each local source port. */
   #outboundPortSequences = new Map<string, number>();
   /**
@@ -517,8 +669,8 @@ export class ClusterClient {
       this.#heartbeatTimer = null;
     }
     for (const relay of this.#relays.values()) {
-      if (!relay.closed) this.#sendToRealm(relay.realmHandle, EnvelopeKind.Terminate, null);
-      relay.cancel?.();
+      relay.terminate();
+      relay.cancel();
     }
     this.#relays.clear();
     // Reject all pending realm-exit waiters so Realm.run() / Realm.call() settle.
@@ -529,8 +681,7 @@ export class ClusterClient {
       } catch {}
     }
     this.#exitHandlers.clear();
-    this.#inboundPortSequences.clear();
-    this.#pendingRealmExits.clear();
+    this.#portOrder.clear();
     this.#outboundPortSequences.clear();
     for (const pending of this.#pendingSpawns.values()) {
       pending.reject(err);
@@ -584,12 +735,7 @@ export class ClusterClient {
             handler(error);
           } catch {}
         }
-        for (const portId of [...this.#inboundPortSequences.keys()]) {
-          if (nodeIdFromId(portId) === msg.nodeId) this.#inboundPortSequences.delete(portId);
-        }
-        for (const realmId of [...this.#pendingRealmExits.keys()]) {
-          if (nodeIdFromId(realmId) === msg.nodeId) this.#pendingRealmExits.delete(realmId);
-        }
+        this.#portOrder.deleteWhere((id) => nodeIdFromId(id) === msg.nodeId);
         break;
       }
       case 'SPAWN_ACK': {
@@ -634,7 +780,7 @@ export class ClusterClient {
       case 'TERMINATE': {
         const relay = this.#relays.get(msg.realmId);
         if (relay && !relay.closed) {
-          this.#sendToRealm(relay.realmHandle, EnvelopeKind.Terminate, null);
+          relay.terminate();
           break;
         }
         const handler = this.#exitHandlers.get(msg.realmId);
@@ -647,44 +793,23 @@ export class ClusterClient {
             `fino:cluster — peer ${nodeIdFromId(msg.realmId)} disconnected`,
           );
         }
-        this.#pendingRealmExits.delete(msg.realmId);
-        this.#inboundPortSequences.delete(msg.realmId);
+        this.#portOrder.delete(msg.realmId);
         break;
       }
       case 'REALM_EXIT': {
-        if (this.#deliveredPortSequence(msg.realmId) < msg.lastPortSeq) {
-          this.#pendingRealmExits.set(msg.realmId, msg);
-        } else {
-          this.#deliverRealmExit(msg);
-        }
+        const readyExit = this.#portOrder.fence(msg.realmId, msg.lastPortSeq, msg);
+        if (readyExit !== undefined) this.#deliverRealmExit(readyExit);
         break;
       }
       case 'PORT_MSG': {
-        for (const ready of this.#takeOrderedPortMessages(msg)) {
-          this.#deliverPortMessage(ready);
-        }
-        const pendingExit = this.#pendingRealmExits.get(msg.fromPort);
-        if (pendingExit && this.#deliveredPortSequence(msg.fromPort) >= pendingExit.lastPortSeq) {
-          this.#pendingRealmExits.delete(msg.fromPort);
-          this.#deliverRealmExit(pendingExit);
-        }
+        const { ready, fence } = this.#portOrder.accept(msg.fromPort, msg.seq, msg);
+        for (const item of ready) this.#deliverPortMessage(item);
+        if (fence !== undefined) this.#deliverRealmExit(fence);
         break;
       }
       default:
         break;
     }
-  }
-  /** Buffer out-of-order streams and return the newly contiguous frames. */
-  #takeOrderedPortMessages(msg: PortMessage): PortMessage[] {
-    let buffer = this.#inboundPortSequences.get(msg.fromPort);
-    if (!buffer) {
-      buffer = new ReorderBuffer<PortMessage>(1);
-      this.#inboundPortSequences.set(msg.fromPort, buffer);
-    }
-    return buffer.accept(msg.seq, msg);
-  }
-  #deliveredPortSequence(fromPort: string): number {
-    return this.#inboundPortSequences.get(fromPort)?.released ?? 0;
   }
   /** Deliver one ordered port frame to its local parent port or child relay. */
   #deliverPortMessage(msg: PortMessage): void {
@@ -709,15 +834,7 @@ export class ClusterClient {
       return;
     }
     const relay = this.#relays.get(msg.toPort);
-    if (!relay || relay.closed) return;
-    try {
-      const [header, mainBuf, ...stores] = msg.payload;
-      if (mainBuf) {
-        scheduledRealmSend(relay.realmHandle, header ?? new Uint8Array(), mainBuf, stores, []);
-      }
-    } catch (err: unknown) {
-      clusterLog.error(`fino:cluster PORT_MSG decode error (relay): ${err}`, { error: err });
-    }
+    relay?.deliverInbound(msg.payload);
   }
   /** Notify or buffer the parent-side waiter after its final message arrived. */
   #deliverRealmExit(msg: RealmExitMessage): void {
@@ -735,8 +852,7 @@ export class ClusterClient {
     } else {
       this.#exitedRealms.set(msg.realmId, msg.error);
     }
-    this.#pendingRealmExits.delete(msg.realmId);
-    this.#inboundPortSequences.delete(msg.realmId);
+    this.#portOrder.delete(msg.realmId);
   }
   /**
    * Create a reactor-pooled child Realm for an inbound SPAWN.
@@ -775,17 +891,14 @@ export class ClusterClient {
       throw error;
     }
     registerReactorWake(scheduled.owner, scheduled.wakeFd);
-    const relay: RealmRelay = {
-      childPortId,
-      parentPortId: msg.parentPortId,
-      realmHandle: scheduled.handle,
-      wakeReadFd: scheduled.portWakeFd,
-      completionFd: scheduled.completionFd,
-      closed: false,
-      finalized: false,
-      pendingSends: [],
-      lastPortSeq: 0,
-    };
+    const relay = new RealmRelay(childPortId, msg.parentPortId, scheduled, {
+      sendPortMsg: (portMsg) => this.#transport.send('__seed__', portMsg),
+      sendRealmExit: (exitMsg) => this.#transport.send('__seed__', exitMsg),
+      onFinalize: (cId, pId) => {
+        this.#relays.delete(cId);
+        this.#portOrder.delete(pId);
+      },
+    });
     this.#relays.set(childPortId, relay);
     // Send SPAWN_ACK so the parent's ClusterPort gets the childPortId
     this.#transport.send('__seed__', {
@@ -795,145 +908,7 @@ export class ClusterClient {
       ok: true,
     });
     // Forward scheduled-port messages to the parent via PORT_MSG.
-    this.#runRelayLoop(relay);
-  }
-  /**
-   * Drive a child realm's relay until the realm finishes.
-   *
-   * The process reactor drives the child isolate. This relay waits only for
-   * outbound port traffic and the scalar completion signal, then sends
-   * REALM_EXIT after any in-flight PORT_MSG sends settle.
-   *
-   * @internal
-   */
-  async #runRelayLoop(relay: RealmRelay): Promise<void> {
-    const { wakeReadFd, completionFd, realmHandle } = relay;
-    let stepError: string | undefined;
-    const finalize = (notify = true) => {
-      if (relay.finalized) return;
-      relay.finalized = true;
-      this.#drainInbound(relay, () => {});
-      relay.closed = true;
-      relay.cancel = undefined;
-      removeRead(wakeReadFd);
-      removeRead(completionFd);
-      this.#relays.delete(relay.childPortId);
-      this.#inboundPortSequences.delete(relay.parentPortId);
-      const status = takeScheduledRealmStatus(realmHandle);
-      if (status.kind === 'error') stepError = status.error ?? 'remote Realm failed';
-      closeScheduledRealm(realmHandle);
-      const msg: ClusterMessage =
-        stepError !== undefined
-          ? {
-              t: 'REALM_EXIT',
-              realmId: relay.childPortId,
-              lastPortSeq: relay.lastPortSeq,
-              error: stepError,
-            }
-          : relay.lastCallError !== undefined
-            ? {
-                t: 'REALM_EXIT',
-                realmId: relay.childPortId,
-                lastPortSeq: relay.lastPortSeq,
-                error: relay.lastCallError,
-              }
-            : {
-                t: 'REALM_EXIT',
-                realmId: relay.childPortId,
-                lastPortSeq: relay.lastPortSeq,
-              };
-      const pending = relay.pendingSends.splice(0);
-      if (!notify) return;
-      Promise.allSettled(pending)
-        .then(() => {
-          this.#transport.send('__seed__', msg);
-        })
-        .catch(() => {
-          this.#transport.send('__seed__', msg);
-        });
-    };
-    relay.cancel = () => finalize(false);
-    try {
-      while (!relay.closed) {
-        const source = await Promise.race([
-          readable(wakeReadFd).then(() => 'message' as const),
-          readable(completionFd).then(() => 'complete' as const),
-        ]);
-        if (relay.closed) break;
-        if (source === 'complete') break;
-        this.#drainInbound(relay, finalize);
-      }
-    } catch (err: unknown) {
-      // cancel() withdrawing the relay's watches is not a Realm failure.
-      if (!(relay.closed && err instanceof ReadinessWithdrawnError)) stepError = String(err);
-    } finally {
-      finalize();
-    }
-  }
-  /**
-   * Drain messages the child realm has written to its thread port and forward
-   * them to the parent as PORT_MSG frames.
-   *
-   * Raw serialized bytes are forwarded unmodified so ArrayBuffer transfer
-   * stores survive the hop. Each message is peeked (deserialized without
-   * stores) to detect the `__terminate` sentinel, which triggers `finalize`
-   * instead of forwarding, and to record `__call_error` messages for the
-   * eventual REALM_EXIT. Per-message errors are logged and skipped so one bad
-   * frame cannot stall the relay.
-   *
-   * @internal
-   */
-  #drainInbound(relay: RealmRelay, finalize: () => void): void {
-    const messages = scheduledRealmRecv(relay.realmHandle);
-    for (const [byteArr, , header] of messages) {
-      try {
-        const parts = byteArr as Uint8Array[];
-        const mainBuf = parts[0];
-        if (!mainBuf) continue;
-        // The envelope is readable on its own, so classifying a frame no longer
-        // costs a deserialize of the payload it describes.
-        const envelope = decodeEnvelope(header);
-        if (envelope.kind === EnvelopeKind.Terminate) {
-          finalize();
-          return;
-        }
-        if (envelope.kind === EnvelopeKind.CallError) {
-          try {
-            const failure = (deserialize as (b: Uint8Array) => unknown)(mainBuf) as {
-              message?: unknown;
-            };
-            relay.lastCallError = String(failure?.message ?? 'Realm call failed');
-          } catch {}
-        }
-        // Forward the raw serialized bytes (preserving stores for ArrayBuffer
-        // transfers) behind the envelope header, so the receiving node can
-        // classify the frame without decoding the payload either.
-        const seq = ++relay.lastPortSeq;
-        const sent = this.#transport.send('__seed__', {
-          t: 'PORT_MSG',
-          fromPort: relay.childPortId,
-          toPort: relay.parentPortId,
-          payload: [header ?? encodeEnvelope(messageEnvelope()), ...parts],
-          seq,
-        });
-        if (sent instanceof Promise) relay.pendingSends.push(sent);
-      } catch (err: unknown) {
-        clusterLog.error(`fino:cluster relay drain error: ${err}`, { error: err });
-      }
-    }
-  }
-  /**
-   * Serialize a value and push it into a child Realm's scheduled port. Used for
-   * control messages like `__terminate` and for delivering
-   * inbound PORT_MSG payloads after transferred buffers have been
-   * reconstructed; the value is re-serialized as a single part with no
-   * separate transfer stores.
-   *
-   * @internal
-   */
-  #sendToRealm(handle: number, kind: number, value: unknown): void {
-    const bytes = (serialize as (v: unknown) => Uint8Array[])(value)[0]!;
-    scheduledRealmSend(handle, encodeEnvelope({ kind: kind as 0, correlation: 0 }), bytes, [], []);
+    void relay.start();
   }
 }
 // ---------------------------------------------------------------------------

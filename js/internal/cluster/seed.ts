@@ -39,7 +39,7 @@ import type { ClusterSeedTransport } from './transport.ts';
 import { type ClusterMessage } from './protocol.ts';
 import { RealmRegistry } from './registry.ts';
 import { env } from 'internal:process';
-import { ReorderBuffer } from '../reorder-buffer.ts';
+import { FencedReorderMap } from '../fenced-reorder-map.ts';
 type PortMessage = Extract<ClusterMessage, { t: 'PORT_MSG' }>;
 type RealmExitMessage = Extract<ClusterMessage, { t: 'REALM_EXIT' }>;
 /** Default milliseconds between heartbeat timeout sweeps. */
@@ -177,10 +177,8 @@ export class SeedServer {
    * @internal
    */
   #portNodes = new Map<string, string>();
-  /** Per-source ordering for PORT_MSG frames received on independent streams. */
-  #portSequences = new Map<string, ReorderBuffer<PortMessage>>();
-  /** Realm exits held until their declared final port message is routed. */
-  #pendingRealmExits = new Map<string, RealmExitMessage>();
+  /** Per-source ordering for PORT_MSG frames and REALM_EXIT fencing. */
+  #portOrder = new FencedReorderMap<string, PortMessage, RealmExitMessage>(1);
   /**
    * Interval handle for the periodic heartbeat sweep.
    *
@@ -248,8 +246,7 @@ export class SeedServer {
       clearInterval(this.#heartbeatTimer);
       this.#heartbeatTimer = null;
     }
-    this.#portSequences.clear();
-    this.#pendingRealmExits.clear();
+    this.#portOrder.clear();
     await this.#transport.close();
   }
   /**
@@ -369,40 +366,22 @@ export class SeedServer {
         break;
       }
       case 'REALM_EXIT': {
-        if (this.#routedPortSequence(msg.realmId) < msg.lastPortSeq) {
-          this.#pendingRealmExits.set(msg.realmId, msg);
-        } else {
-          this.#handleRealmExit(msg);
-        }
+        const readyExit = this.#portOrder.fence(msg.realmId, msg.lastPortSeq, msg);
+        if (readyExit !== undefined) this.#handleRealmExit(readyExit);
         break;
       }
       case 'PORT_MSG': {
-        for (const ready of this.#takeOrderedPortMessages(msg)) {
-          const targetNodeId = this.#portNodes.get(ready.toPort);
-          if (targetNodeId) this.#transport.send(targetNodeId, ready);
+        const { ready, fence } = this.#portOrder.accept(msg.fromPort, msg.seq, msg);
+        for (const item of ready) {
+          const targetNodeId = this.#portNodes.get(item.toPort);
+          if (targetNodeId) this.#transport.send(targetNodeId, item);
         }
-        const pendingExit = this.#pendingRealmExits.get(msg.fromPort);
-        if (pendingExit && this.#routedPortSequence(msg.fromPort) >= pendingExit.lastPortSeq) {
-          this.#pendingRealmExits.delete(msg.fromPort);
-          this.#handleRealmExit(pendingExit);
-        }
+        if (fence !== undefined) this.#handleRealmExit(fence);
         break;
       }
       default:
         break;
     }
-  }
-  /** Buffer frames until the next sequence for a source port is available. */
-  #takeOrderedPortMessages(msg: PortMessage): PortMessage[] {
-    let buffer = this.#portSequences.get(msg.fromPort);
-    if (!buffer) {
-      buffer = new ReorderBuffer<PortMessage>(1);
-      this.#portSequences.set(msg.fromPort, buffer);
-    }
-    return buffer.accept(msg.seq, msg);
-  }
-  #routedPortSequence(fromPort: string): number {
-    return this.#portSequences.get(fromPort)?.released ?? 0;
   }
   /** Forward an ordered exit and remove the exited realm subtree. */
   #handleRealmExit(msg: RealmExitMessage): void {
@@ -416,8 +395,7 @@ export class SeedServer {
     for (const p of removed) {
       const hostNodeId = this.#portNodes.get(p);
       this.#portNodes.delete(p);
-      this.#portSequences.delete(p);
-      this.#pendingRealmExits.delete(p);
+      this.#portOrder.delete(p);
       if (hostNodeId && p !== portId) {
         this.#transport.send(hostNodeId, {
           t: 'TERMINATE',
@@ -461,8 +439,7 @@ export class SeedServer {
     const affected = this.#registry.nodeDown(nodeId);
     for (const { portId, parentPortId } of affected) {
       this.#portNodes.delete(portId);
-      this.#portSequences.delete(portId);
-      this.#pendingRealmExits.delete(portId);
+      this.#portOrder.delete(portId);
       // Notify the HOST OF THE PARENT PORT that its child is gone.
       // The dead node itself cannot receive messages.
       if (parentPortId) {

@@ -178,6 +178,7 @@ import {
 } from '../globals/global.ts';
 import { FileReaderSync } from '../globals/blob.ts';
 import { createParentPort, postControl, type RealmPort } from 'internal:realm/transport-port';
+import { attachParentRpcPort } from 'internal:parent-rpc';
 import { getWakeReadFd } from 'internal:thread-port';
 interface StackFrame {
   getFileName?(): string | null;
@@ -507,6 +508,9 @@ const _runtimeBootstrapData = (() => {
 const _threadWakeReadFd = getWakeReadFd() as number;
 const _childPort: RealmPort | undefined =
   _threadWakeReadFd >= 0 ? createParentPort(_threadWakeReadFd) : undefined;
+if (_childPort !== undefined) {
+  attachParentRpcPort(_childPort);
+}
 // Expose the child port as `realmPort` on globalThis so entry modules can
 // add their own message listeners (e.g. for port-transfer fixtures).
 (globalThis as Record<string, unknown>).realmPort = _childPort;

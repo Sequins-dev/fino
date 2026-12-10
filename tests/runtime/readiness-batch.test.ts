@@ -7,39 +7,39 @@ describe('Readiness registration batches', () => {
   it('installs timers after cancelling an absent watch in a full batch', (t) => {
     const raw = backend.create();
     try {
-      backend.removeTimer(raw, 999999);
-      for (let id = 1; id <= 64; id++) backend.addTimer(raw, id, 1);
+      raw.removeTimer?.(999999);
+      for (let id = 1; id <= 64; id++) raw.addTimer(id, 1);
       const received = new Set<number>();
       const deadline = Date.now() + 1000;
       while (received.size < 64 && Date.now() < deadline) {
-        for (const event of backend.wait(raw, 10)) {
+        for (const event of raw.wait(10)) {
           if (event.filter === backend.EVFILT_TIMER) received.add(event.ident);
         }
       }
       t.equal(received.size, 64, 'every timer after the absent cancellation fires');
     } finally {
-      backend.destroy(raw);
+      raw.destroy();
     }
   });
   it('preserves ready one-shot events across a registration-only flush', async (t) => {
     const raw = backend.create();
     try {
-      backend.addTimer(raw, 1, 1);
-      backend.flush(raw);
+      raw.addTimer(1, 1);
+      raw.flush?.();
       await new Promise((resolve) => setTimeout(resolve, 20));
-      backend.removeTimer(raw, 999999);
-      backend.addTimer(raw, 2, 1);
-      backend.flush(raw);
+      raw.removeTimer?.(999999);
+      raw.addTimer(2, 1);
+      raw.flush?.();
       const received = new Set<number>();
       const deadline = Date.now() + 1000;
       while (received.size < 2 && Date.now() < deadline) {
-        for (const event of backend.wait(raw, 10)) {
+        for (const event of raw.wait(10)) {
           if (event.filter === backend.EVFILT_TIMER) received.add(event.ident);
         }
       }
       t.deepEqual([...received].sort(), [1, 2], 'both the ready and newly armed timer fire');
     } finally {
-      backend.destroy(raw);
+      raw.destroy();
     }
   });
   if (os === 'darwin') {
@@ -92,18 +92,18 @@ describe('Readiness registration batches', () => {
         t.equal(libc.symbols.pipe(descriptors.buffer), 0);
         const [read, write] = descriptors;
         try {
-          backend.addRead(raw, read, 123);
-          backend.removeRead(raw, read);
+          raw.addRead(read, 123);
+          raw.removeRead(read);
           // Model close/reuse before the controller submits its queued changes.
           // Watching a duplicate of this kqueue itself deterministically fails
           // with EINVAL if the cancelled ADD still reaches the kernel.
-          t.equal(libc.symbols.dup2((raw as { fd: number }).fd, read), read);
-          if (flushFirst) backend.flush(raw);
-          t.deepEqual(backend.wait(raw, 0), []);
+          t.equal(libc.symbols.dup2(raw.pollFd!(), read), read);
+          if (flushFirst) raw.flush?.();
+          t.deepEqual(raw.wait(0), []);
         } finally {
           libc.symbols.close(read);
           libc.symbols.close(write);
-          backend.destroy(raw);
+          raw.destroy();
         }
       }
     });
@@ -118,17 +118,17 @@ describe('Readiness registration batches', () => {
       t.equal(libc.symbols.pipe(descriptors.buffer), 0);
       const [read, write] = descriptors;
       try {
-        backend.addRead(raw, read, 123);
-        backend.removeRead(raw, read);
-        backend.addRead(raw, read, 456);
+        raw.addRead(read, 123);
+        raw.removeRead(read);
+        raw.addRead(read, 456);
         libc.symbols.write(write, new Uint8Array([1]).buffer, 1);
-        const events = backend.wait(raw, 1000);
+        const events = raw.wait(1000);
         t.equal(events.length, 1);
         t.equal(events[0]?.udata, 456);
       } finally {
         libc.symbols.close(read);
         libc.symbols.close(write);
-        backend.destroy(raw);
+        raw.destroy();
       }
     });
   }
@@ -148,23 +148,23 @@ describe('Readiness registration batches', () => {
       const raw = uring.create(8);
       let open = true;
       try {
-        uring.addRead(raw, watched, 123);
-        uring.flush(raw);
-        uring.removeRead(raw, watched);
-        uring.flush(raw);
+        raw.addRead(watched, 123);
+        raw.flush();
+        raw.removeRead(watched);
+        raw.flush();
         libc.symbols.close(watched);
         open = false;
         const buffer = new ArrayBuffer(1);
         let result = -1;
         const deadline = performance.now() + 1000;
         while (performance.now() < deadline) {
-          uring.poll(raw);
+          raw.poll();
           result = Number(libc.symbols.read(peer, buffer, 1));
           if (result === 0) break;
         }
         t.equal(result, 0, 'peer observes EOF after cancelling the quiet poll');
       } finally {
-        uring.destroy(raw);
+        raw.destroy();
         if (open) libc.symbols.close(watched);
         libc.symbols.close(peer);
       }
@@ -178,13 +178,13 @@ describe('Readiness registration batches', () => {
       try {
         for (let round = 0; round < 256; round++) {
           const base = round * 9 + 1;
-          uring.addTimer(ring, base + 8, 10_000);
-          uring.removeTimer(ring, base + 8);
-          for (let offset = 0; offset < 8; offset++) uring.addTimer(ring, base + offset, 1);
-          uring.flush(ring);
+          ring.addTimer(base + 8, 10_000);
+          ring.removeTimer(base + 8);
+          for (let offset = 0; offset < 8; offset++) ring.addTimer(base + offset, 1);
+          ring.flush();
           const deadline = Date.now() + 2_000;
           while (seen.size < (round + 1) * 8 && Date.now() < deadline) {
-            for (const event of uring.poll(ring)) {
+            for (const event of ring.poll()) {
               if (
                 event.filter !== uring.EVFILT_TIMER ||
                 event.ident < base ||
@@ -202,7 +202,7 @@ describe('Readiness registration batches', () => {
         t.equal(duplicate, false);
         t.equal(unexpected, false);
       } finally {
-        uring.destroy(ring);
+        ring.destroy();
       }
     });
   }

@@ -850,6 +850,9 @@
       "internal:encoding": [
         "./js/internal/encoding.ts"
       ],
+      "internal:fenced-reorder-map": [
+        "./js/internal/fenced-reorder-map.ts"
+      ],
       "internal:ffi/library": [
         "./js/internal/ffi/library.ts"
       ],
@@ -1516,11 +1519,35 @@
       "internal:process/spawn": [
         "./js/internal/process/spawn.ts"
       ],
+      "internal:realm/drivers/contract": [
+        "./js/internal/realm/drivers/contract.ts"
+      ],
+      "internal:realm/drivers/process": [
+        "./js/internal/realm/drivers/process.ts"
+      ],
+      "internal:realm/drivers/remote": [
+        "./js/internal/realm/drivers/remote.ts"
+      ],
+      "internal:realm/drivers/sandbox": [
+        "./js/internal/realm/drivers/sandbox.ts"
+      ],
+      "internal:realm/drivers/scheduled": [
+        "./js/internal/realm/drivers/scheduled.ts"
+      ],
       "internal:realm/entry-authority": [
         "./js/internal/realm/entry-authority.ts"
       ],
       "internal:realm/envelope": [
         "./js/internal/realm/envelope.ts"
+      ],
+      "internal:realm/facade": [
+        "./js/internal/realm/facade.ts"
+      ],
+      "internal:realm/import-map": [
+        "./js/internal/realm/import-map.ts"
+      ],
+      "internal:realm/rpc": [
+        "./js/internal/realm/rpc.ts"
       ],
       "internal:realm/transport-port": [
         "./js/internal/realm/transport-port.ts"
@@ -1561,6 +1588,9 @@
       "internal:runtime/loop": [
         "./js/internal/runtime/loop.ts"
       ],
+      "internal:runtime/loop-contract": [
+        "./js/internal/runtime/loop-contract.ts"
+      ],
       "internal:runtime/output-capture": [
         "./js/internal/runtime/output-capture.ts"
       ],
@@ -1573,6 +1603,9 @@
       "internal:runtime/random": [
         "./js/internal/runtime/random.ts"
       ],
+      "internal:runtime/readiness-routing": [
+        "./js/internal/runtime/readiness-routing.ts"
+      ],
       "internal:runtime/untrusted-libc": [
         "./js/internal/runtime/untrusted-libc.ts"
       ],
@@ -1581,6 +1614,9 @@
       ],
       "internal:runtime/virtual-timers": [
         "./js/internal/runtime/virtual-timers.ts"
+      ],
+      "internal:runtime/watch-abort": [
+        "./js/internal/runtime/watch-abort.ts"
       ],
       "internal:scheduler/bootstrap": [
         "./js/internal/scheduler/bootstrap.ts"
