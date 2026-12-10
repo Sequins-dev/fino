@@ -151,23 +151,92 @@ pub enum ImportPattern {
 }
 
 impl ImportPattern {
+    /// Parse a pattern, storing local `file://` URLs in path form.
+    ///
+    /// A filesystem module is named by both its path and its file URL, so the
+    /// two spellings must be one pattern: otherwise narrowing, which compares
+    /// patterns, could let a child re-grant `/x/*` under a parent block of
+    /// `file:///x/*` (or the reverse).
     pub fn parse(s: &str) -> Self {
         if s == "*" {
             Self::CatchAll
         } else if let Some(prefix) = s.strip_suffix('*') {
-            Self::Prefix(prefix.to_string())
+            Self::Prefix(fs_form(prefix, true).into_owned())
         } else {
-            Self::Exact(s.to_string())
+            Self::Exact(fs_form(s, false).into_owned())
         }
     }
 
+    /// Whether `target` matches. File URL targets compare in path form.
     pub fn matches(&self, target: &str) -> bool {
+        let target = fs_form(target, false);
         match self {
-            Self::Exact(s) => s == target,
-            Self::Prefix(p) => target.starts_with(p.as_str()),
+            Self::Exact(s) => fs_form(s, false) == target,
+            Self::Prefix(p) => target.starts_with(fs_form(p, true).as_ref()),
             Self::CatchAll => true,
         }
     }
+
+    /// Like `matches`, ignoring case: names on a case-insensitive volume.
+    pub fn matches_ignoring_case(&self, target: &str) -> bool {
+        let target = fs_form(target, false).to_lowercase();
+        match self {
+            Self::Exact(s) => fs_form(s, false).to_lowercase() == target,
+            Self::Prefix(p) => target.starts_with(&fs_form(p, true).to_lowercase()),
+            Self::CatchAll => true,
+        }
+    }
+}
+
+/// The path a local `file://` URL names, or `value` unchanged.
+///
+/// With `prefix`, `value` is a pattern prefix: `file:`, `file:/` and `file://`
+/// mean every file URL, which is every absolute path. Undecodable or non-local
+/// URLs are left as written.
+pub fn fs_form(value: &str, prefix: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    // A prefix that stops inside the root spelling (`file://` or
+    // `file://localhost/`) covers every path.
+    if prefix
+        && value.starts_with("file:")
+        && ("file:///".starts_with(value) || "file://localhost/".starts_with(value))
+    {
+        return Cow::Borrowed("/");
+    }
+    let Some(rest) = value.strip_prefix("file://") else {
+        return Cow::Borrowed(value);
+    };
+    let path = if rest.starts_with('/') {
+        rest
+    } else if rest.starts_with("localhost/") {
+        &rest["localhost".len()..]
+    } else {
+        return Cow::Borrowed(value);
+    };
+    match percent_decode(path) {
+        Some(decoded) => Cow::Owned(decoded),
+        None => Cow::Borrowed(value),
+    }
+}
+
+fn percent_decode(path: &str) -> Option<String> {
+    if !path.contains('%') {
+        return Some(path.to_string());
+    }
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = path.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 impl<'de> Deserialize<'de> for ImportPattern {
@@ -315,6 +384,20 @@ pub struct ImportRule {
     pub directive: ImportDirective,
 }
 
+impl ImportRule {
+    /// Whether this rule's `from` restriction applies to `from`.
+    ///
+    /// An absent `from` or catch-all `*` applies to every importer. Any
+    /// specific `from` pattern requires a known importer (`Some`), so
+    /// `None` never matches `from: ""`.
+    pub fn matches_importer(&self, from: Option<&str>) -> bool {
+        match &self.from {
+            None | Some(ImportPattern::CatchAll) => true,
+            Some(pattern) => from.is_some_and(|f| pattern.matches(f)),
+        }
+    }
+}
+
 /// Who authorized a Realm's entry.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EntryAuthority {
@@ -354,6 +437,13 @@ pub struct EntryPolicy {
     /// Number of leading `import_rules` inherited from the creating Realm.
     #[serde(default)]
     pub inherited_rules: usize,
+    /// Leading rule-slice lengths inherited from each ancestor Realm, in
+    /// ascending order (ending with `inherited_rules` when non-zero).
+    /// Evaluating each ancestor layer as an outer conjunction (`parent allows
+    /// AND child allows`) prevents a child's `Inherit` rule from shadowing a
+    /// parent `Block` under case-insensitive matching.
+    #[serde(default)]
+    pub inherited_layers: Vec<usize>,
     /// Identity of the module that created this Realm, as an import `from`.
     #[serde(default)]
     pub importer: Option<String>,
@@ -362,6 +452,27 @@ pub struct EntryPolicy {
     /// (used only by internal I/O provider tests).
     #[serde(default)]
     pub allow_bootstrap_source: bool,
+}
+
+impl EntryPolicy {
+    /// Effective ancestor rule boundaries (ascending, clamped to `rules_len`).
+    pub fn effective_layers(&self, rules_len: usize) -> Vec<usize> {
+        let mut layers: Vec<usize> = self
+            .inherited_layers
+            .iter()
+            .copied()
+            .filter(|&n| n > 0 && n <= rules_len)
+            .collect();
+        if self.inherited_rules > 0
+            && self.inherited_rules <= rules_len
+            && layers.last().copied() != Some(self.inherited_rules)
+        {
+            layers.push(self.inherited_rules);
+        }
+        layers.sort_unstable();
+        layers.dedup();
+        layers
+    }
 }
 
 /// A fixed shape of runtime-authorized Realm, chosen by a builtin with
@@ -410,11 +521,7 @@ pub fn resolve_directive<'a>(
 ) -> Option<&'a ImportDirective> {
     let mut last: Option<&ImportDirective> = None;
     for rule in rules {
-        let from_ok = rule
-            .from
-            .as_ref()
-            .map_or(true, |p| p.matches(from.unwrap_or("")));
-        if from_ok && rule.pattern.matches(spec) {
+        if rule.matches_importer(from) && rule.pattern.matches(spec) {
             last = Some(&rule.directive);
         }
     }
@@ -437,11 +544,7 @@ pub fn resolve_directive_ignoring_blocks<'a>(
         .iter()
         .rev()
         .find(|rule| {
-            let from_ok = rule
-                .from
-                .as_ref()
-                .is_none_or(|p| p.matches(from.unwrap_or("")));
-            from_ok
+            rule.matches_importer(from)
                 && rule.pattern.matches(spec)
                 && !matches!(rule.directive, ImportDirective::Block)
         })
@@ -460,6 +563,16 @@ pub fn default_import_rules() -> Vec<ImportRule> {
         pattern: ImportPattern::Prefix("internal:".to_string()),
         directive: ImportDirective::Block,
     }]
+}
+
+/// Temporary rule view active while `resolve_fs_path_with_rules` invokes the JS
+/// `resolve_fn` hook on behalf of `load_realm_entry` or
+/// `load_unattributed_user`, so `importDirective` evaluates the exact same
+/// rules and ancestor layers that Rust's `checked_fs_path` enforces.
+pub struct ResolveRulesOverride {
+    pub rules: Vec<ImportRule>,
+    pub layers: Vec<usize>,
+    pub hit_block: bool,
 }
 
 /// All per-run state, stored in the V8 context slot so every Rust callback can
@@ -515,6 +628,8 @@ pub struct FinoState {
     pub resolve_fn: Option<v8::Global<v8::Function>>,
     pub init_meta_fn: Option<v8::Global<v8::Function>>,
     pub transpile_fn: Option<v8::Global<v8::Function>>,
+    /// Temporary rule view active while `resolve_fs_path_with_rules` runs.
+    pub resolve_rules_override: Option<ResolveRulesOverride>,
 
     // ---------------------------------------------------------------------------
     // V8 event loop callbacks (set by runLoop() from internal/main.ts via internal:async-context)
@@ -702,6 +817,7 @@ impl FinoState {
             resolve_fn: None,
             init_meta_fn: None,
             transpile_fn: None,
+            resolve_rules_override: None,
             loop_step_fn: None,
             on_done_fn: None,
             scheduler_workload_owner: 0,
@@ -778,6 +894,7 @@ impl FinoState {
             resolve_fn: None,
             init_meta_fn: None,
             transpile_fn: None,
+            resolve_rules_override: None,
             loop_step_fn: None,
             on_done_fn: None,
             scheduler_workload_owner: 0,
@@ -863,17 +980,44 @@ pub fn creator_view(rules: &[ImportRule], importer: Option<&str>) -> Vec<ImportR
 /// `Block` rules apply to it unconditionally, and other scoped rules (which
 /// could only grant) do not apply at all.
 pub fn unattributed_rules(rules: &[ImportRule]) -> Vec<ImportRule> {
-    rules
-        .iter()
-        .filter_map(|rule| match (&rule.from, &rule.directive) {
-            (None, _) => Some(rule.clone()),
-            (Some(_), ImportDirective::Block) => Some(ImportRule {
+    unattributed_rules_with_layers(rules, &[]).0
+}
+
+/// Like [`unattributed_rules`], also remapping ancestor layer boundary
+/// indices to the filtered rule list.
+pub fn unattributed_rules_with_layers(
+    rules: &[ImportRule],
+    layers: &[usize],
+) -> (Vec<ImportRule>, Vec<usize>) {
+    let mut out = Vec::with_capacity(rules.len());
+    let mut mapped_layers = Vec::with_capacity(layers.len());
+    let mut layer_idx = 0;
+    for (index, rule) in rules.iter().enumerate() {
+        while layer_idx < layers.len() && layers[layer_idx] == index {
+            if !out.is_empty() && mapped_layers.last().copied() != Some(out.len()) {
+                mapped_layers.push(out.len());
+            }
+            layer_idx += 1;
+        }
+        match (&rule.from, &rule.directive) {
+            (None, _) => out.push(rule.clone()),
+            (Some(_), ImportDirective::Block) => out.push(ImportRule {
                 from: None,
                 ..rule.clone()
             }),
-            (Some(_), _) => None,
-        })
-        .collect()
+            (Some(_), _) => {}
+        }
+    }
+    while layer_idx < layers.len() {
+        if layers[layer_idx] >= rules.len()
+            && !out.is_empty()
+            && mapped_layers.last().copied() != Some(out.len())
+        {
+            mapped_layers.push(out.len());
+        }
+        layer_idx += 1;
+    }
+    (out, mapped_layers)
 }
 
 #[cfg(test)]

@@ -60,8 +60,8 @@
  * kqueue reference: https://man.freebsd.org/cgi/man.cgi?kqueue
  * inotify reference: https://man7.org/linux/man-pages/man7/inotify.7.html
  */
-import { lib, cstr, isDarwin, O_RDONLY, DT_DIR } from '../internal/file/bindings.ts';
-import { DirEntry } from '../internal/file/entry.ts';
+import { lib, cstr, isDarwin, O_RDONLY } from '../internal/file/bindings.ts';
+import { DiskFileSystem } from './fs.ts';
 import * as loopMod from '../internal/runtime/loop.ts';
 import {
   isDarwin as _watchIsDarwin,
@@ -101,6 +101,9 @@ const ALL_NOTES =
 // macOS open(2) flag — allows watching without blocking unmounts.
 // Does not give read access but works for kqueue event registration.
 const O_EVTONLY = 32768;
+// Recursive watches list the same host disk they watch, through the io/file
+// family that simulations replace.
+const hostDisk = new DiskFileSystem();
 // ---------------------------------------------------------------------------
 // Event types
 // ---------------------------------------------------------------------------
@@ -583,12 +586,9 @@ export class Watcher {
    * @internal
    */
   #scanDirDarwin(dirPath: string): void {
-    // Use DirEntry.entries() for directory listing.
-    // Pass null as fs — entries() doesn't use it for the opendir/readdir syscalls.
     const watcher = this;
-    const dirEntry = new DirEntry('', dirPath, null, DT_DIR);
-    dirEntry
-      .entries()
+    hostDisk
+      .readdir(dirPath)
       .then(function darwinDirEntries(entries: any[]) {
         if (watcher.#closed) return;
         for (const entry of entries) {
@@ -702,9 +702,8 @@ export class Watcher {
    */
   #scanDirLinux(dirPath: string): void {
     const watcher = this;
-    const dirEntry = new DirEntry('', dirPath, null, DT_DIR);
-    dirEntry
-      .entries()
+    hostDisk
+      .readdir(dirPath)
       .then(function linuxDirEntries(entries: any[]) {
         for (const entry of entries) {
           if (entry.isDirectory()) {

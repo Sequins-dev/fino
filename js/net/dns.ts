@@ -1539,6 +1539,9 @@ export class Resolver {
         port: server.port,
       });
       if (rc !== 0) {
+        // POSIX EINTR (-4 on Darwin and Linux) continues asynchronously like EINPROGRESS;
+        // any other negative errno is a synchronous connect failure (SO_ERROR stays 0).
+        if (rc !== sock.EINPROGRESS && rc !== -4) return null;
         const ready = await this.#waitForFd(fd, 'write');
         if (!ready) return null;
         const errBuf = sock.getsockopt(fd, sock.SOL_SOCKET, sock.SO_ERROR);

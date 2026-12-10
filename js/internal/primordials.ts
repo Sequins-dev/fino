@@ -157,11 +157,36 @@ export function clonePlainData<T>(value: T, seen: WeakMap<object, unknown> = new
 
 /** Original `String` conversion function. @internal */
 export const StringCtor = String;
+/** Original `String.fromCharCode`. @internal */
+export const StringFromCharCode = String.fromCharCode;
+/** Uncurried `String.prototype.charCodeAt`. @internal */
+export const StringPrototypeCharCodeAt = uncurryThis(String.prototype.charCodeAt) as (
+  text: string,
+  index: number,
+) => number;
+/** Uncurried `String.prototype.indexOf`. @internal */
+export const StringPrototypeIndexOf = uncurryThis(String.prototype.indexOf) as (
+  text: string,
+  search: string,
+  from?: number,
+) => number;
+/** Uncurried `String.prototype.lastIndexOf`. @internal */
+export const StringPrototypeLastIndexOf = uncurryThis(String.prototype.lastIndexOf) as (
+  text: string,
+  search: string,
+  from?: number,
+) => number;
 /** Uncurried `String.prototype.startsWith`. @internal */
 export const StringPrototypeStartsWith = uncurryThis(String.prototype.startsWith) as (
   text: string,
   search: string,
   position?: number,
+) => boolean;
+/** Uncurried `String.prototype.endsWith`. @internal */
+export const StringPrototypeEndsWith = uncurryThis(String.prototype.endsWith) as (
+  text: string,
+  search: string,
+  endPosition?: number,
 ) => boolean;
 /** Uncurried `String.prototype.slice`. @internal */
 export const StringPrototypeSlice = uncurryThis(String.prototype.slice) as (
@@ -169,6 +194,17 @@ export const StringPrototypeSlice = uncurryThis(String.prototype.slice) as (
   start?: number,
   end?: number,
 ) => string;
+
+/** Original `Number` conversion function. @internal */
+export const NumberCtor = Number;
+/** Original `Error` constructor. @internal */
+export const ErrorCtor = Error;
+/** Original `Uint8Array` constructor. @internal */
+export const Uint8ArrayCtor = Uint8Array;
+/** Original `ArrayBuffer` constructor. @internal */
+export const ArrayBufferCtor = ArrayBuffer;
+/** Original `decodeURIComponent`. @internal */
+export const decodeURIComponentIntrinsic = decodeURIComponent;
 
 /** Uncurried `RegExp.prototype.exec`. @internal */
 export const RegExpPrototypeExec = uncurryThis(RegExp.prototype.exec) as (
