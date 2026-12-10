@@ -595,6 +595,9 @@
       "internal:ai/telemetry-topics": [
         "./js/ai/telemetry-topics.ts"
       ],
+      "internal:batch-queue": [
+        "./js/internal/batch-queue.ts"
+      ],
       "internal:bootstrap": [
         "./js/internal/bootstrap.ts"
       ],
@@ -1351,6 +1354,9 @@
       "internal:opentelemetry/common": [
         "./js/internal/opentelemetry/common.ts"
       ],
+      "internal:opentelemetry/context": [
+        "./js/internal/opentelemetry/context.ts"
+      ],
       "internal:opentelemetry/core": [
         "./js/internal/opentelemetry/core.ts"
       ],
@@ -1365,9 +1371,6 @@
       ],
       "internal:opentelemetry/instrumentations/cluster": [
         "./js/internal/opentelemetry/instrumentations/cluster.ts"
-      ],
-      "internal:opentelemetry/instrumentations/dns": [
-        "./js/internal/opentelemetry/instrumentations/dns.ts"
       ],
       "internal:opentelemetry/instrumentations/fetch": [
         "./js/internal/opentelemetry/instrumentations/fetch.ts"
@@ -1384,8 +1387,8 @@
       "internal:opentelemetry/instrumentations/jobs": [
         "./js/internal/opentelemetry/instrumentations/jobs.ts"
       ],
-      "internal:opentelemetry/instrumentations/process": [
-        "./js/internal/opentelemetry/instrumentations/process.ts"
+      "internal:opentelemetry/instrumentations/network": [
+        "./js/internal/opentelemetry/instrumentations/network.ts"
       ],
       "internal:opentelemetry/instrumentations/quic": [
         "./js/internal/opentelemetry/instrumentations/quic.ts"
@@ -1393,17 +1396,8 @@
       "internal:opentelemetry/instrumentations/realm": [
         "./js/internal/opentelemetry/instrumentations/realm.ts"
       ],
-      "internal:opentelemetry/instrumentations/retry": [
-        "./js/internal/opentelemetry/instrumentations/retry.ts"
-      ],
-      "internal:opentelemetry/instrumentations/runtime-events": [
-        "./js/internal/opentelemetry/instrumentations/runtime-events.ts"
-      ],
-      "internal:opentelemetry/instrumentations/socket": [
-        "./js/internal/opentelemetry/instrumentations/socket.ts"
-      ],
-      "internal:opentelemetry/instrumentations/tls": [
-        "./js/internal/opentelemetry/instrumentations/tls.ts"
+      "internal:opentelemetry/instrumentations/runtime": [
+        "./js/internal/opentelemetry/instrumentations/runtime.ts"
       ],
       "internal:opentelemetry/instrumentations/trace-topic": [
         "./js/internal/opentelemetry/instrumentations/trace-topic.ts"
@@ -1417,11 +1411,26 @@
       "internal:opentelemetry/metrics": [
         "./js/internal/opentelemetry/metrics.ts"
       ],
+      "internal:opentelemetry/otlp-http": [
+        "./js/internal/opentelemetry/otlp-http.ts"
+      ],
+      "internal:opentelemetry/otlp-json": [
+        "./js/internal/opentelemetry/otlp-json.ts"
+      ],
+      "internal:opentelemetry/propagation": [
+        "./js/internal/opentelemetry/propagation.ts"
+      ],
+      "internal:opentelemetry/resource": [
+        "./js/internal/opentelemetry/resource.ts"
+      ],
       "internal:opentelemetry/sdk": [
         "./js/internal/opentelemetry/sdk.ts"
       ],
       "internal:opentelemetry/traces": [
         "./js/internal/opentelemetry/traces.ts"
+      ],
+      "internal:opentelemetry/types": [
+        "./js/internal/opentelemetry/types.ts"
       ],
       "internal:orchestrator": [
         "./js/internal/orchestrator/index.ts"

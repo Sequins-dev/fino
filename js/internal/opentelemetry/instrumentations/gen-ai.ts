@@ -52,6 +52,8 @@ import { runtimeTopicName } from '../../diagnostics.ts';
 import {
   definedAttributes,
   disposeAll,
+  errorMessage,
+  errorName,
   errorTypeAttributes,
   instrumentEvents,
   instrumentSpans,
@@ -72,7 +74,7 @@ const TOKEN_USAGE = {
 type Failable = { error?: unknown };
 
 function errorType(event: Failable): Attributes {
-  return { 'error.type': (event.error as Error)?.name ?? 'Error' };
+  return { 'error.type': errorName(event.error) };
 }
 
 function usageAttributes(usage: GenAiUsage | undefined, includeProviderCache: boolean): Attributes {
@@ -290,7 +292,7 @@ export class GenAiInstrumentation {
         errorAttributes: errorType,
         errorStatus: (event) => ({
           code: 'ERROR',
-          message: String((event.error as Error)?.message ?? event.error),
+          message: errorMessage(event.error),
         }),
         recordException: true,
         metrics: {

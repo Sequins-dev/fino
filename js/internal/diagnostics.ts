@@ -211,15 +211,53 @@ export function getActiveTraceContext(): ActiveTraceContext | null {
   return activeTraceContextGetter();
 }
 
-/** W3C caps tracestate at 32 list members; fino also caps its serialized length. */
-const MAX_TRACESTATE_LENGTH = 512;
-const MAX_TRACESTATE_MEMBERS = 32;
+/**
+ * Upper bound on an accepted `tracestate` header length after normalization.
+ *
+ * W3C caps `tracestate` at 32 list members; Fino also caps its serialized
+ * length so untrusted carriers cannot grow propagated context without bound.
+ *
+ * @internal
+ */
+export const MAX_TRACESTATE_LENGTH = 512;
+/**
+ * Maximum number of `tracestate` list members retained (W3C Trace Context cap).
+ *
+ * @internal
+ */
+export const MAX_TRACESTATE_MEMBERS = 32;
+/**
+ * Upper bound on an accepted future-version `traceparent` length so parsing
+ * stays bounded.
+ *
+ * @internal
+ */
+export const MAX_TRACEPARENT_LENGTH = 512;
 const TRACEPARENT = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
-/** Upper bound on an accepted future-version traceparent, so parsing stays bounded. */
-const MAX_TRACEPARENT_LENGTH = 512;
 const TRACESTATE_KEY =
   /^(?:[a-z][a-z0-9_\-*/]{0,255}|[a-z0-9][a-z0-9_\-*/]{0,240}@[a-z][a-z0-9_\-*/]{0,13})$/;
 const TRACESTATE_VALUE = /^[\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e]$/;
+
+/**
+ * Validated fields parsed from a W3C `traceparent` header.
+ *
+ * `version`, `traceId`, and `spanId` are lowercase hexadecimal strings (2, 32,
+ * and 16 characters respectively); `traceFlags` is the decoded 8-bit flags
+ * value (bit 0 is the W3C sampled flag).
+ *
+ * @see https://www.w3.org/TR/trace-context/
+ * @internal
+ */
+export interface ParsedTraceparent {
+  /** Two-digit lowercase hex version (never `'ff'`). */
+  version: string;
+  /** 32-character lowercase hex trace id (never all zeros). */
+  traceId: string;
+  /** 16-character lowercase hex parent span id (never all zeros). */
+  spanId: string;
+  /** Decoded 8-bit W3C trace flags value (`0`–`255`). */
+  traceFlags: number;
+}
 
 function carrierValue(carrier: Record<string, unknown>, name: string): unknown {
   if (Object.hasOwn(carrier, name)) return carrier[name];
@@ -228,32 +266,65 @@ function carrierValue(carrier: Record<string, unknown>, name: string): unknown {
 }
 
 /**
- * A valid W3C `traceparent`, or `undefined`. Input must already be lowercase
- * hex. Version `00` must be exactly 55 characters. A higher version may append
- * `-`-separated fields; its first four fields are parsed as version `00` and
- * the result is re-encoded as version `00`, the version fino propagates.
+ * Parse and validate a W3C `traceparent` header value, returning `null` when
+ * malformed.
+ *
+ * Rejects inputs longer than `MAX_TRACEPARENT_LENGTH`, uppercase hex, version
+ * `'ff'`, all-zero trace or span IDs, version `'00'` headers with trailing
+ * data, and higher-version headers whose extra fields are not separated by
+ * `'-'` at index 55. Leading and trailing whitespace is trimmed after the
+ * length cap check.
+ *
+ * @see https://www.w3.org/TR/trace-context/#traceparent-header
+ * @internal
  */
-function validTraceparent(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length < 55 || value.length > MAX_TRACEPARENT_LENGTH) {
-    return undefined;
+export function parseTraceparent(value: unknown): ParsedTraceparent | null {
+  if (typeof value !== 'string' || value.length > MAX_TRACEPARENT_LENGTH) {
+    return null;
   }
-  const version = value.slice(0, 2);
-  if (version === '00' ? value.length !== 55 : value.length > 55 && value[55] !== '-') {
-    return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length < 55) return null;
+  const version = trimmed.slice(0, 2);
+  if (version === '00' ? trimmed.length !== 55 : trimmed.length > 55 && trimmed[55] !== '-') {
+    return null;
   }
-  const match = TRACEPARENT.exec(value.slice(0, 55));
-  if (match === null) return undefined;
+  const match = TRACEPARENT.exec(trimmed.slice(0, 55));
+  if (match === null) return null;
   const [, , traceId, spanId, flags] = match;
-  if (version === 'ff' || /^0+$/.test(traceId!) || /^0+$/.test(spanId!)) return undefined;
-  return version === '00' ? value : `00-${traceId}-${spanId}-${flags}`;
+  if (version === 'ff' || /^0+$/.test(traceId!) || /^0+$/.test(spanId!)) return null;
+  return {
+    version,
+    traceId: traceId!,
+    spanId: spanId!,
+    traceFlags: parseInt(flags!, 16) & 255,
+  };
 }
 
 /**
- * A `tracestate` obeying W3C list rules, or `undefined` when any member is
- * malformed or a key repeats. A list over fino's member or length cap keeps
- * its leading members and drops trailing ones, as W3C allows when truncating.
+ * Format trace identity fields as a version-`00` W3C `traceparent` header.
+ *
+ * `traceFlags` is masked to one byte and encoded as two lowercase hex digits.
+ *
+ * @see https://www.w3.org/TR/trace-context/#traceparent-header
+ * @internal
  */
-function validTracestate(value: unknown): string | undefined {
+export function formatTraceparent(traceId: string, spanId: string, traceFlags = 0): string {
+  const flags = Number(traceFlags || 0) & 255;
+  return `00-${traceId}-${spanId}-${flags.toString(16).padStart(2, '0')}`;
+}
+
+/**
+ * Validate and normalize a W3C `tracestate` header value, returning
+ * `undefined` when empty, malformed, or containing duplicate vendor keys.
+ *
+ * Input over 64 KiB is rejected before splitting. Lists exceeding
+ * `MAX_TRACESTATE_MEMBERS` (32) or `MAX_TRACESTATE_LENGTH` (512) keep their
+ * leading members and drop trailing ones, as W3C allows when truncating.
+ *
+ * @see https://www.w3.org/TR/trace-context/#tracestate-header
+ * @internal
+ */
+export function parseTracestate(value: unknown): string | undefined {
   // Bound the work done on hostile input before splitting it.
   if (typeof value !== 'string' || value.length === 0 || value.length > 64 * 1024) {
     return undefined;
@@ -304,9 +375,10 @@ function validTracestate(value: unknown): string | undefined {
 export function sanitizeTraceCarrier(carrier: unknown): Record<string, string> | undefined {
   if (carrier === null || typeof carrier !== 'object' || Array.isArray(carrier)) return undefined;
   const record = carrier as Record<string, unknown>;
-  const traceparent = validTraceparent(carrierValue(record, 'traceparent'));
-  if (traceparent === undefined) return undefined;
-  const tracestate = validTracestate(carrierValue(record, 'tracestate'));
+  const parsed = parseTraceparent(carrierValue(record, 'traceparent'));
+  if (parsed === null) return undefined;
+  const traceparent = formatTraceparent(parsed.traceId, parsed.spanId, parsed.traceFlags);
+  const tracestate = parseTracestate(carrierValue(record, 'tracestate'));
   return tracestate === undefined ? { traceparent } : { traceparent, tracestate };
 }
 

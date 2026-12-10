@@ -40,11 +40,11 @@
  *
  * @internal
  */
-import { Context } from '../../context/index.ts';
 import { Topic, topic } from '../../context/topic.ts';
 import {
   BaseProvider,
   OTEL_SCHEMA_VERSION,
+  createProviderSlot,
   limitAttributeEntries,
   normalizeScope,
   nowUnixNano,
@@ -733,8 +733,7 @@ export function applyLogLimits(
     ...(dropped > 0 ? { droppedAttributesCount: (log.droppedAttributesCount || 0) + dropped } : {}),
   };
 }
-const loggerProviderContext = new Context<LoggerProvider | null>('otel:logger-provider');
-let defaultLoggerProvider = new LoggerProvider();
+const loggerProviderSlot = createProviderSlot('otel:logger-provider', new LoggerProvider());
 /**
  * Returns the active `LoggerProvider` for the current async context.
  *
@@ -750,7 +749,7 @@ let defaultLoggerProvider = new LoggerProvider();
  * ```
  */
 export function getLoggerProvider(): LoggerProvider {
-  return loggerProviderContext.get() || defaultLoggerProvider;
+  return loggerProviderSlot.get();
 }
 /**
  * Replaces the process-wide default `LoggerProvider`.
@@ -768,7 +767,7 @@ export function getLoggerProvider(): LoggerProvider {
  * ```
  */
 export function setLoggerProvider(provider: LoggerProvider): void {
-  defaultLoggerProvider = provider;
+  loggerProviderSlot.set(provider);
 }
 /**
  * Runs a function with a scoped `LoggerProvider` visible to `getLoggerProvider`.
@@ -788,7 +787,7 @@ export function setLoggerProvider(provider: LoggerProvider): void {
  * ```
  */
 export function runWithLoggerProvider<R>(provider: LoggerProvider, fn: () => R): R {
-  return loggerProviderContext.runWithValue(provider, fn);
+  return loggerProviderSlot.runWith(provider, fn);
 }
 /**
  * Runs a function with any scoped logger provider suppressed.
@@ -806,7 +805,7 @@ export function runWithLoggerProvider<R>(provider: LoggerProvider, fn: () => R):
  * ```
  */
 export function runWithoutLoggerProvider<R>(fn: () => R): R {
-  return loggerProviderContext.runWithValue(null, fn);
+  return loggerProviderSlot.runWithout(fn);
 }
 // fino:log's createOtelSink reaches the log pipeline through this neutral hook.
 setLogRecordEmitter((scope, record) =>

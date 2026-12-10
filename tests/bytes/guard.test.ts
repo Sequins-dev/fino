@@ -44,7 +44,7 @@ const RULES: readonly Rule[] = [
     allow: [
       // Single values rendered in a larger format, not byte arrays.
       'js/ui/components/pickers.ts',
-      'js/internal/opentelemetry/common.ts',
+      'js/internal/diagnostics.ts',
       // Spaced hexdump layout.
       'js/parsing/scanner.ts',
     ],

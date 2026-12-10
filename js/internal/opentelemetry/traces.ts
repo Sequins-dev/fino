@@ -42,6 +42,7 @@ import {
   Baggage,
   BaseProvider,
   OTEL_SCHEMA_VERSION,
+  createProviderSlot,
   currentActiveTelemetryContext,
   getActiveBaggage,
   limitAttributeEntries,
@@ -804,9 +805,8 @@ export function isScopedTraceTopic(
   const [segment] = segments;
   return segment !== undefined && !segment.includes('@');
 }
-const tracerProviderContext = new Context<TracerProvider | null>('otel:tracer-provider');
+const tracerProviderSlot = createProviderSlot('otel:tracer-provider', new TracerProvider());
 const activeSpanContext = new Context<Span>('otel:active-span');
-let defaultTracerProvider = new TracerProvider();
 /**
  * Returns the effective tracer provider — the context-scoped one if set, otherwise the default.
  *
@@ -822,7 +822,7 @@ let defaultTracerProvider = new TracerProvider();
  * ```
  */
 export function getTracerProvider(): TracerProvider {
-  return tracerProviderContext.get() || defaultTracerProvider;
+  return tracerProviderSlot.get();
 }
 /**
  * Replaces the process-wide default tracer provider.
@@ -841,7 +841,7 @@ export function getTracerProvider(): TracerProvider {
  * ```
  */
 export function setTracerProvider(provider: TracerProvider): void {
-  defaultTracerProvider = provider;
+  tracerProviderSlot.set(provider);
 }
 /**
  * Runs `fn` with `provider` installed as the active tracer provider for the dynamic scope.
@@ -859,7 +859,7 @@ export function setTracerProvider(provider: TracerProvider): void {
  * ```
  */
 export function runWithTracerProvider<R>(provider: TracerProvider, fn: () => R): R {
-  return tracerProviderContext.runWithValue(provider, fn);
+  return tracerProviderSlot.runWith(provider, fn);
 }
 /**
  * Runs `fn` with tracing suppressed, so `getTracerProvider` yields the default and context is disabled.
@@ -877,15 +877,13 @@ export function runWithTracerProvider<R>(provider: TracerProvider, fn: () => R):
  * ```
  */
 export function runWithoutTracerProvider<R>(fn: () => R): R {
-  return tracerProviderContext.runWithValue(null, fn);
+  return tracerProviderSlot.runWithout(fn);
 }
 /**
  * Reports whether a tracer provider is currently installed in the context (not suppressed).
  *
  * Returns `false` inside a `runWithoutTracerProvider` scope (where the context
- * value is `null`) and `true` when a provider has been set via
- * `runWithTracerProvider`. Note it returns `false` when no context override
- * exists at all, even though `getTracerProvider` would still yield the default.
+ * value is `null`) and `true` when not suppressed.
  *
  * ```typescript no_run
  * import { runWithTracerProvider, TracerProvider, isTracerProviderContextEnabled } from 'internal:opentelemetry/traces';
@@ -896,7 +894,7 @@ export function runWithoutTracerProvider<R>(fn: () => R): R {
  * ```
  */
 export function isTracerProviderContextEnabled(): boolean {
-  return tracerProviderContext.get() !== null;
+  return tracerProviderSlot.isEnabled();
 }
 /**
  * Returns the `Span` currently marked active via `runWithActiveSpan`, or `undefined`.
