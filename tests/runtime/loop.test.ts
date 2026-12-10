@@ -357,6 +357,7 @@ describe('I/O watchers', () => {
     sock.close(server);
   });
   it('closing a watched fd cannot wake a recycled fd', (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
     const { fd: stale } = listenOnEphemeralPort();
     let staleResolved = false;
     loop.readable(stale).then(() => {
@@ -366,7 +367,12 @@ describe('I/O watchers', () => {
     const { fd: server, port } = listenOnEphemeralPort();
     try {
       if (server !== stale) {
+        // Another Realm in this process took the number first. The stranded
+        // watch is still this Realm's to release; removal goes by this
+        // Realm's own token or backend, so it cannot touch the new owner.
+        loop.removeRead(stale);
         t.ok(true, 'platform did not immediately recycle the watched fd');
+        t.equal(loop._activeHandleCounts().reads, readsBefore, 'stranded watch released');
         return;
       }
       let currentResolved = false;
@@ -393,6 +399,21 @@ describe('I/O watchers', () => {
     }
     wait(Promise.resolve());
     t.equal(staleResolved, false, 'closed fd watch stayed unsettled');
+    t.equal(loop._activeHandleCounts().reads, readsBefore, 'no read watch left behind');
+  });
+  it('closing a watched fd strands its watch until removeRead releases it', (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
+    const { fd: stale } = listenOnEphemeralPort();
+    let staleResolved = false;
+    loop.readable(stale).then(() => {
+      staleResolved = true;
+    });
+    sock.close(stale);
+    t.equal(loop._activeHandleCounts().reads, readsBefore + 1, 'close alone keeps the watch live');
+    loop.removeRead(stale);
+    t.equal(loop._activeHandleCounts().reads, readsBefore, 'removeRead after close releases it');
+    wait(Promise.resolve());
+    t.equal(staleResolved, false, 'released watch stayed unsettled');
   });
   it('readable() replacement resolves only the newest pending watch', (t) => {
     const { server, client, peer } = connectedPair();
