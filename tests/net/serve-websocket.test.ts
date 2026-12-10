@@ -13,6 +13,7 @@ import type { Event, EventTarget } from 'internal:globals/eventtarget';
 // Helper: wait for a named event on an EventTarget
 // ---------------------------------------------------------------------------
 import * as loop from 'internal:runtime/loop';
+import { Response as HttpResponse } from '../../js/net/http/index.ts';
 function waitForEvent<T extends Event>(
   target: EventTarget,
   name: string,
@@ -89,6 +90,34 @@ describe('serve() WebSocket upgrade', () => {
       const closeEvt = await waitForEvent<CloseEvent>(client as unknown as EventTarget, 'close');
       t.ok(closeEvt.wasClean, 'close was clean (code 1000)');
       t.equal(closeEvt.code, 1e3, 'close code is 1000');
+    } finally {
+      await server.close();
+    }
+  });
+  it('a connection closed before the handover never sends its 101', async (t) => {
+    let serverOpened = false;
+    const server = serve({ port: 0 }, async (incoming) => {
+      if (incoming.kind === 'websocket') {
+        const ws = await incoming.accept();
+        ws.addEventListener('open', () => {
+          serverOpened = true;
+        });
+        // Changed its mind before serve() wrote the handshake.
+        void ws.close(1e3, 'never mind');
+        return;
+      }
+      await incoming.reject(new HttpResponse('not ws', { status: 400 }));
+    });
+    try {
+      const client = WebSocketConnection.connect(`ws://127.0.0.1:${server.port}/`);
+      let clientOpened = false;
+      client.addEventListener('open', () => {
+        clientOpened = true;
+      });
+      const closeEvt = await waitForEvent<CloseEvent>(client as unknown as EventTarget, 'close');
+      t.equal(clientOpened, false, 'the client never saw a 101');
+      t.equal(serverOpened, false, 'the server connection never opened');
+      t.equal(closeEvt.wasClean, false, 'the client reports the failed handshake');
     } finally {
       await server.close();
     }
