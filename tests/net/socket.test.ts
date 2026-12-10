@@ -3,6 +3,7 @@
  */
 import { describe, it } from 'fino:test/test';
 import { dlopen } from 'fino:ffi';
+import { DiskFileSystem } from 'fino:file';
 import * as sock from 'fino:net/socket';
 import { os } from 'internal:process';
 import * as loop from 'internal:runtime/loop';
@@ -525,5 +526,70 @@ describe('TCP / UDP loopback', () => {
       /getsockopt\(\) failed/,
       'getsockopt reports syscall failure',
     );
+  });
+});
+describe('connectTcp / Socket.connect synchronous outcomes', () => {
+  it('rejects immediately on synchronous Unix socket ENOENT without leaking watches', async (t) => {
+    const before = loop._activeHandleCounts();
+    await t.rejects(
+      async () => {
+        const socket = await sock.Socket.connect(
+          { family: 'unix', path: '/nonexistent-fino-connect-test/missing.sock' },
+          { signal: AbortSignal.timeout(500) },
+        );
+        socket.close();
+      },
+      /^connect\(\) failed: errno=2$/,
+      'missing Unix socket fails immediately with ENOENT instead of waiting or returning unconnected',
+    );
+    const after = loop._activeHandleCounts();
+    t.equal(after.writes, before.writes, 'no write watch leaked on synchronous connect failure');
+    t.equal(after.reads, before.reads, 'no read watch leaked on synchronous connect failure');
+  });
+  it('rejects immediately on synchronous IPv6 connect failure without leaking watches', async (t) => {
+    const before = loop._activeHandleCounts();
+    await t.rejects(
+      async () => {
+        const socket = await sock.Socket.connect(
+          { family: 'ipv6', ip: 'fe80::1', port: 80 },
+          { signal: AbortSignal.timeout(500) },
+        );
+        socket.close();
+      },
+      /^connect\(\) failed: errno=\d+$/,
+      'unscoped link-local IPv6 fails immediately with errno instead of waiting or returning unconnected',
+    );
+    const after = loop._activeHandleCounts();
+    t.equal(after.writes, before.writes, 'no write watch leaked on synchronous IPv6 failure');
+    t.equal(after.reads, before.reads, 'no read watch leaked on synchronous IPv6 failure');
+  });
+  it('connectTcp returns a working fd when connect completes synchronously', async (t) => {
+    const sockPath = `/tmp/fino_connect_sync_${Date.now()}_${Math.floor(Math.random() * 1e6)}.sock`;
+    const server = sock.Socket.listen({ family: 'unix', path: sockPath });
+    let clientFd: number | null = null;
+    let peer: sock.Socket | null = null;
+    try {
+      const acceptPromise = server.accept();
+      clientFd = await sock.connectTcp({ family: 'unix', path: sockPath });
+      peer = await acceptPromise;
+      t.ok(peer !== null, 'server accepted synchronous Unix connection');
+      if (peer === null) throw new Error('expected peer');
+      const sent = sock.send(clientFd, encodeUtf8('sync-ok'), 0);
+      t.equal(sent, 7, 'send succeeded on synchronously connected fd');
+      const [reader] = peer.split();
+      const chunk = await reader.readAtMost(32);
+      t.ok(chunk !== null && chunk.value !== undefined, 'peer received bytes');
+      t.equal(decodeUtf8(chunk!.value!), 'sync-ok', 'payload matches');
+      reader.close();
+    } finally {
+      if (clientFd !== null) sock.close(clientFd);
+      peer?.close();
+      server.close();
+      try {
+        await new DiskFileSystem().unlink(sockPath);
+      } catch {
+        // Ignore cleanup errors if the socket file was already removed.
+      }
+    }
   });
 });

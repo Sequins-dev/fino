@@ -38,9 +38,13 @@
  *
  * `Socket.connect()` uses non-blocking sockets for async connection setup:
  *   1. Create a socket, set O_NONBLOCK.
- *   2. Call `connect()` — returns immediately with EINPROGRESS.
- *   3. `await loop.writable(lp, fd)` — suspend until the kernel signals
- *      that the connection attempt completed (success or failure).
+ *   2. Call `connect()`:
+ *      - `0` means the connection completed synchronously.
+ *      - `EINPROGRESS` (or POSIX `EINTR`) means completion is asynchronous.
+ *      - Any other negative errno is an immediate failure (e.g. `ENETUNREACH`,
+ *        `ENOENT`, `EADDRNOTAVAIL`) and closes the fd right away.
+ *   3. For asynchronous connects, `await loop.writableOrAbort(fd, signal)` —
+ *      suspend until the kernel signals completion (success or failure).
  *   4. `getsockopt(fd, SOL_SOCKET, SO_ERROR)` — check the actual result.
  *      Zero means success; nonzero is an errno value.
  *
@@ -2021,6 +2025,9 @@ export const EADDRINUSE = isDarwin ? -48 : -98;
  * ```
  */
 export const ECONNREFUSED = isDarwin ? -61 : -111;
+// POSIX EINTR is 4 on both Darwin and Linux; per POSIX connect(2), an
+// interrupted connect continues asynchronously like EINPROGRESS.
+const EINTR = -4;
 // ---------------------------------------------------------------------------
 // connectTcp — shared TCP connection setup
 // ---------------------------------------------------------------------------
@@ -2046,9 +2053,15 @@ export async function connectTcp(addr: Address, opts: ConnectOptions = {}): Prom
     if (opts.noDelay && family !== AF_UNIX) {
       setsockopt(fd, IPPROTO_TCP_LEVEL, TCP_NODELAY, true);
     }
-    // Non-blocking connect returns immediately (EINPROGRESS).
+    const rc = connect(fd, addr);
+    if (rc === 0) {
+      return fd;
+    }
+    if (rc !== EINPROGRESS && rc !== EINTR) {
+      throw new Error('connect() failed: errno=' + -rc);
+    }
+    // Non-blocking connect is in progress (EINPROGRESS or POSIX EINTR).
     // Wait for writable, then check SO_ERROR for the actual result.
-    connect(fd, addr);
     await loop.writableOrAbort(fd, signal);
     const errBuf = getsockopt(fd, SOL_SOCKET, SO_ERROR);
     const errno = new DataView(errBuf).getInt32(0, true);
