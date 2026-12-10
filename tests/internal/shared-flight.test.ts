@@ -1,5 +1,6 @@
 import { describe, it } from 'fino:test/test';
-import { SharedFlights } from 'internal:shared-flight';
+import { SharedOperation as AbortSharedOperation } from 'internal:abort';
+import { SharedFlights, SharedOperation } from 'internal:shared-flight';
 
 /** An operation that settles only when told to, recording the signal it got. */
 function controllable<V>() {
@@ -125,5 +126,35 @@ describe('SharedFlights', () => {
     t.equal(two.calls[0]!.aborted, false);
     two.settle().resolve('b');
     t.equal(await b, 'b');
+  });
+
+  it('re-exports SharedOperation from internal:abort and supports cached flights and generic keys', async (t) => {
+    t.equal(SharedOperation, AbortSharedOperation, 'single SharedOperation implementation');
+
+    const cached = new SharedFlights<string, number>({ cache: true });
+    const op = controllable<string>();
+    const first = cached.run(42, op.start);
+    const second = cached.run(42, op.start);
+    t.equal(op.calls.length, 1);
+    op.settle().resolve('answer');
+    t.deepEqual(await Promise.all([first, second]), ['answer', 'answer']);
+    t.equal(cached.size, 1, 'cached value stays tracked');
+    t.equal(await cached.run(42, op.start), 'answer', 'cached value served without re-running');
+    t.equal(op.calls.length, 1);
+    await t.rejects(
+      () => cached.run(42, op.start, AbortSignal.abort(new Error('pre-aborted'))),
+      /pre-aborted/,
+      'already-aborted caller rejects even when a cached value exists',
+    );
+
+    const failOp = controllable<string>();
+    const failRun = cached.run(99, failOp.start);
+    failOp.settle().reject(new Error('transient'));
+    await t.rejects(() => failRun, /transient/);
+    t.equal(cached.size, 1, 'failed key is evicted while cached key remains');
+    const retryRun = cached.run(99, failOp.start);
+    failOp.settle().resolve('recovered');
+    t.equal(await retryRun, 'recovered');
+    t.equal(cached.size, 2);
   });
 });

@@ -34,8 +34,9 @@ import {
 } from './cookie.ts';
 import { randomBase64Url } from './random.ts';
 import { jwtVerify, type JwtKeyInput, type JwtResult, type JwtVerifyOptions } from './jwt.ts';
-import type { JsonWebKeySet } from './jwk.ts';
+import { Jwks, type JsonWebKeySet } from './jwk.ts';
 import { timeoutError, withDeadline } from '../internal/abort.ts';
+import { SharedFlights } from '../internal/shared-flight.ts';
 import { sha256Base64url } from '../internal/security/encoding.ts';
 
 /**
@@ -453,20 +454,23 @@ export interface RemoteJwks {
   /** The key-set URL. */
   readonly url: string;
   /**
-   * Resolve the current key set. A fresh cached set is returned without I/O;
-   * `refresh: true` refetches unless the last fetch is within the cooldown.
-   * When a refetch fails and a set was fetched before, the stale set is
-   * returned rather than failing every request during a provider outage.
+   * Resolve the current key set as a `Jwks` instance. A fresh cached set is
+   * returned without I/O; `refresh: true` refetches unless the last fetch is
+   * within the cooldown. Pass `signal` to cancel this caller's wait without
+   * aborting other concurrent waiters. When a refetch fails and a set was
+   * fetched before, the stale set is returned rather than failing every
+   * request during a provider outage.
    */
-  keys(options?: { refresh?: boolean }): Promise<JsonWebKeySet>;
+  keys(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<Jwks>;
 }
 
 /**
  * Load signing keys from a provider's `jwks_uri`, with caching and rotation.
  *
- * Concurrent loads share one request. Pass the result to `bearerAuth()`,
- * which refreshes it once (subject to `cooldownMs`) when a token names a key
- * the cached set does not contain, so key rotation needs no restart.
+ * Concurrent loads share one request via `SharedFlights`. Pass the result to
+ * `bearerAuth()`, which refreshes it once (subject to `cooldownMs`) when a
+ * token names a key the cached set does not contain, so key rotation needs no
+ * restart.
  *
  * ```ts no_run
  * import { bearerAuth, remoteJwks } from 'fino:security/oauth';
@@ -482,46 +486,51 @@ export function remoteJwks(url: string | URL, options: RemoteJwksOptions = {}): 
   const cooldownMs = options.cooldownMs ?? 30_000;
   const timeoutMs = options.timeoutMs ?? 5_000;
   const now = options.now ?? Date.now;
-  let cached: { set: JsonWebKeySet; fetchedAt: number } | null = null;
+  let cached: { set: Jwks; fetchedAt: number } | null = null;
   let lastAttempt = Number.NEGATIVE_INFINITY;
   // When the last fetch failed; a stale set is served without refetching
   // until the cooldown passes, so an outage does not stall every request.
   let failedAt = Number.NEGATIVE_INFINITY;
-  let inflight: Promise<JsonWebKeySet> | null = null;
-  const load = (): Promise<JsonWebKeySet> => {
-    inflight ??= (async () => {
-      lastAttempt = now();
-      try {
-        const set = await withDeadline(
-          async (signal) => {
-            const res = await fetchImpl(href, {
-              signal,
-              headers: { accept: 'application/jwk-set+json, application/json' },
-            });
-            if (!res.ok) throw new Error(`JWKS fetch failed with HTTP ${res.status}`);
-            const body = (await res.json()) as { keys?: unknown };
-            if (body === null || typeof body !== 'object' || !Array.isArray(body.keys)) {
-              throw new Error('JWKS response has no keys array');
-            }
-            return body as JsonWebKeySet;
-          },
-          { timeoutMs, timeoutReason: timeoutError(`JWKS request to ${href} timed out`) },
-        );
-        cached = { set, fetchedAt: now() };
-        failedAt = Number.NEGATIVE_INFINITY;
-        return set;
-      } catch (error) {
-        failedAt = now();
-        throw error;
-      } finally {
-        inflight = null;
-      }
-    })();
-    return inflight;
-  };
+  const flights = new SharedFlights<Jwks>();
+  const load = (callerSignal?: AbortSignal): Promise<Jwks> =>
+    flights.run(
+      href,
+      async (flightSignal) => {
+        lastAttempt = now();
+        try {
+          const set = await withDeadline(
+            async (signal) => {
+              const res = await fetchImpl(href, {
+                signal,
+                headers: { accept: 'application/jwk-set+json, application/json' },
+              });
+              if (!res.ok) throw new Error(`JWKS fetch failed with HTTP ${res.status}`);
+              const body = (await res.json()) as { keys?: unknown };
+              if (body === null || typeof body !== 'object' || !Array.isArray(body.keys)) {
+                throw new Error('JWKS response has no keys array');
+              }
+              return Jwks.from(body as JsonWebKeySet);
+            },
+            {
+              signal: flightSignal,
+              timeoutMs,
+              timeoutReason: timeoutError(`JWKS request to ${href} timed out`),
+            },
+          );
+          cached = { set, fetchedAt: now() };
+          failedAt = Number.NEGATIVE_INFINITY;
+          return set;
+        } catch (error) {
+          if (!flightSignal.aborted) failedAt = now();
+          throw error;
+        }
+      },
+      callerSignal,
+    );
   return {
     url: href,
     async keys(request = {}) {
+      if (request.signal?.aborted) throw request.signal.reason;
       const at = now();
       if (cached !== null) {
         if (!request.refresh && at - cached.fetchedAt < cacheMaxAgeMs) return cached.set;
@@ -529,8 +538,9 @@ export function remoteJwks(url: string | URL, options: RemoteJwksOptions = {}): 
         if (at - failedAt < cooldownMs) return cached.set;
       }
       try {
-        return await load();
+        return await load(request.signal);
       } catch (error) {
+        if (request.signal?.aborted) throw error;
         if (cached !== null) return cached.set;
         throw error;
       }

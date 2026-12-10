@@ -401,4 +401,64 @@ describe('fino:storage', () => {
     t.equal((await client.createMultipartUpload('k')).uploadId, 'up&1');
     await t.rejects(() => client.listObjectsV2());
   });
+
+  it('produces deterministic SigV4 signatures with session tokens and matching file/fs Stat metadata', async (t) => {
+    const sessionCreds = { ...credentials, sessionToken: 'sess-token-123' };
+    const now = new Date('2013-05-24T00:00:00Z');
+    const signedA = await signS3Request(
+      new Request('https://examplebucket.s3.amazonaws.com/test.txt?b=2&a=1'),
+      { region: 'us-east-1', credentials: sessionCreds, now, payloadHash: 'UNSIGNED-PAYLOAD' },
+    );
+    const signedB = await signS3Request(
+      new Request('https://examplebucket.s3.amazonaws.com/test.txt?a=1&b=2'),
+      { region: 'us-east-1', credentials: sessionCreds, now, payloadHash: 'UNSIGNED-PAYLOAD' },
+    );
+    t.equal(signedA.headers.get('x-amz-security-token'), 'sess-token-123');
+    t.equal(
+      signedA.headers.get('authorization'),
+      signedB.headers.get('authorization'),
+      'query order is canonicalized identically in signS3Request',
+    );
+    t.match(
+      signedA.headers.get('authorization') ?? '',
+      /SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/,
+    );
+
+    const urlA = await presignS3Url(
+      'GET',
+      'https://examplebucket.s3.amazonaws.com/test.txt?b=2&a=1',
+      { region: 'us-east-1', credentials: sessionCreds, now, expiresIn: 300 },
+    );
+    const urlB = await presignS3Url(
+      'GET',
+      'https://examplebucket.s3.amazonaws.com/test.txt?a=1&b=2',
+      { region: 'us-east-1', credentials: sessionCreds, now, expiresIn: 300 },
+    );
+    t.equal(urlA.searchParams.get('X-Amz-Security-Token'), 'sess-token-123');
+    t.equal(urlA.searchParams.get('X-Amz-SignedHeaders'), 'host');
+    t.equal(
+      urlA.searchParams.get('X-Amz-Signature'),
+      urlB.searchParams.get('X-Amz-Signature'),
+      'query order is canonicalized identically in presignS3Url',
+    );
+    t.match(urlA.searchParams.get('X-Amz-Signature') ?? '', /^[0-9a-f]{64}$/);
+
+    const { fs } = rangeServer(new TextEncoder().encode('hello world'));
+    const fsStat = await fs.stat('/file.txt');
+    const handle = await fs.open('/file.txt', 'r');
+    try {
+      const fileStat = await handle.stat();
+      t.equal(fsStat.isFile(), true);
+      t.equal(fileStat.isFile(), true);
+      t.equal(fsStat.size, 11);
+      t.equal(fileStat.size, 11);
+      t.equal(fsStat.mode, fileStat.mode);
+      t.equal(fsStat.blksize, fileStat.blksize);
+      t.equal(fsStat.blocks, fileStat.blocks);
+      t.equal(fsStat.nlink, fileStat.nlink);
+      t.equal(await handle.size(), 11n);
+    } finally {
+      await handle.close();
+    }
+  });
 });

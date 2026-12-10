@@ -16,7 +16,14 @@ import { tensor } from 'fino:tensor';
 import { encodeSafetensors } from 'fino:tensor/io';
 import type { FetchOptions, HubFile, HubFileInfo, RepoRef } from 'fino:model/hub';
 import { ModelFileError, UnsupportedModelError } from 'internal:llm/errors';
-import { hubModelFiles, localModelFiles, type ModelHub } from 'internal:llm/files';
+import {
+  hubModelFiles,
+  localModelFiles,
+  readJson,
+  readJsonObject,
+  readText,
+  type ModelHub,
+} from 'internal:llm/files';
 import { hfWeights, openHfCheckpoint, readHfMetadata } from 'internal:llm/hf';
 
 const encode = (value: unknown) =>
@@ -302,6 +309,24 @@ describe('model files', () => {
     t.ok(!hub.signals[0]!.aborted, 'a waiter without a signal keeps the download alive');
     hub.release('config.json');
     t.equal(await pinned, hub.blobs.get('config.json'));
+  });
+
+  it('exposes readText, readJson, and readJsonObject on ModelFiles and free wrappers', async (t) => {
+    const files = await local({
+      'note.txt': 'hello world',
+      'list.json': [1, 2, 3],
+      'config.json': { model_type: 'llama' },
+    });
+    t.equal(await files.readText('note.txt'), 'hello world');
+    t.equal(await readText(files, 'note.txt'), 'hello world');
+    t.deepEqual(await files.readJson('list.json'), [1, 2, 3]);
+    t.deepEqual(await readJson(files, 'list.json'), [1, 2, 3]);
+    t.deepEqual(await files.readJsonObject('config.json'), { model_type: 'llama' });
+    t.deepEqual(await readJsonObject(files, 'config.json'), { model_type: 'llama' });
+    const limitErr = await fileError(() => files.readText('note.txt', { maxBytes: 4 }));
+    t.equal(limitErr.code, 'limit');
+    const structErr = await fileError(() => files.readJsonObject('list.json'));
+    t.equal(structErr.code, 'structure');
   });
 });
 

@@ -951,3 +951,69 @@ function _escapeText(s: string): string {
 function _escapeAttr(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
 }
+// ---------------------------------------------------------------------------
+// Tree query helpers
+// ---------------------------------------------------------------------------
+/**
+ * Return the first direct child element of `parent` with the given `name`.
+ *
+ * Only direct element children are inspected (descendants, text, comments, and
+ * processing instructions are skipped). Matching compares against each child's
+ * `name` property, which is the local name when parsed with namespace
+ * resolution enabled. Returns `undefined` when no matching child exists.
+ *
+ * ```ts no_run
+ * import { parse, xmlChild } from 'fino:format/xml';
+ *
+ * const doc = parse('<root><item id="1" /><item id="2" /></root>');
+ * const first = xmlChild(doc.root, 'item'); // id === '1'
+ * ```
+ */
+export function xmlChild(parent: XmlElement, name: string): XmlElement | undefined {
+  for (const node of parent.children)
+    if (node.type === 'element' && node.name === name) return node;
+  return undefined;
+}
+/**
+ * Return all direct child elements of `parent` with the given `name`, in
+ * document order.
+ *
+ * Non-element nodes and nested descendants are ignored. Returns an empty array
+ * when no direct child element matches `name`.
+ *
+ * ```ts no_run
+ * import { parse, xmlChildren } from 'fino:format/xml';
+ *
+ * const doc = parse('<list><entry>a</entry><entry>b</entry></list>');
+ * const entries = xmlChildren(doc.root, 'entry'); // length === 2
+ * ```
+ */
+export function xmlChildren(parent: XmlElement, name: string): XmlElement[] {
+  return parent.children.filter(
+    (node): node is XmlElement => node.type === 'element' && node.name === name,
+  );
+}
+/**
+ * Extract the concatenated direct text and CDATA content of the first direct
+ * child element of `parent` named `name`.
+ *
+ * Returns `undefined` when `parent` has no direct child element with `name`.
+ * Returns `""` when the matching child element exists but has no direct text
+ * or CDATA nodes. Nested child elements within the matched child are skipped.
+ *
+ * ```ts no_run
+ * import { parse, xmlText } from 'fino:format/xml';
+ *
+ * const doc = parse('<item><key><![CDATA[a&b]]></key><size>42</size></item>');
+ * xmlText(doc.root, 'key'); // 'a&b'
+ * xmlText(doc.root, 'missing'); // undefined
+ * ```
+ */
+export function xmlText(parent: XmlElement, name: string): string | undefined {
+  const el = xmlChild(parent, name);
+  if (el === undefined) return undefined;
+  let out = '';
+  for (const node of el.children)
+    if (node.type === 'text' || node.type === 'cdata') out += node.data;
+  return out;
+}

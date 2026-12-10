@@ -17,7 +17,7 @@ import { toBytes } from './internal/security/encoding.ts';
 import { FileSystem, type ByteWriter, type FileHandle } from 'internal:file/provider';
 import { Stat } from 'internal:file/stat';
 import type { Path } from './file/path.ts';
-import { parse as parseXml, type XmlElement } from './format/xml.ts';
+import { parse as parseXml, xmlChildren, xmlText } from './format/xml.ts';
 
 export interface S3Credentials {
   /** Access key id used in the SigV4 credential scope. */
@@ -154,27 +154,6 @@ export interface S3ListObjectsResult {
   nextContinuationToken?: string;
 }
 
-function xmlChild(parent: XmlElement, name: string): XmlElement | undefined {
-  for (const node of parent.children)
-    if (node.type === 'element' && node.name === name) return node;
-  return undefined;
-}
-
-function xmlChildren(parent: XmlElement, name: string): XmlElement[] {
-  return parent.children.filter(
-    (node): node is XmlElement => node.type === 'element' && node.name === name,
-  );
-}
-
-function xmlText(parent: XmlElement, name: string): string | undefined {
-  const el = xmlChild(parent, name);
-  if (el === undefined) return undefined;
-  let out = '';
-  for (const node of el.children)
-    if (node.type === 'text' || node.type === 'cdata') out += node.data;
-  return out;
-}
-
 function amzDate(date: Date): string {
   return date.toISOString().replace(/[:-]|\.\d{3}/g, '');
 }
@@ -204,6 +183,68 @@ function signingKey(secret: string, date: string, region: string, service: strin
   return hmac('sha-256', kService, toBytes('aws4_request'));
 }
 
+interface SigV4Context {
+  date: string;
+  stamp: string;
+  scope: string;
+  region: string;
+  service: string;
+  credentials: S3Credentials;
+}
+
+function sigV4Context(options: {
+  region: string;
+  service?: string;
+  credentials: S3Credentials;
+  now?: Date;
+}): SigV4Context {
+  const now = options.now ?? new Date();
+  const service = options.service ?? 's3';
+  const date = shortDate(now);
+  const stamp = amzDate(now);
+  return {
+    date,
+    stamp,
+    scope: `${date}/${options.region}/${service}/aws4_request`,
+    region: options.region,
+    service,
+    credentials: options.credentials,
+  };
+}
+
+function sigV4Signature(
+  ctx: SigV4Context,
+  request: {
+    method: string;
+    url: URL;
+    canonicalHeaders: string;
+    signedHeaders: string;
+    payloadHash: string;
+  },
+): string {
+  const canonical = [
+    request.method.toUpperCase(),
+    encodePath(request.url.pathname || '/'),
+    canonicalQuery(request.url.searchParams),
+    request.canonicalHeaders,
+    request.signedHeaders,
+    request.payloadHash,
+  ].join('\n');
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    ctx.stamp,
+    ctx.scope,
+    encodeHex(digest('sha-256', toBytes(canonical))),
+  ].join('\n');
+  return encodeHex(
+    hmac(
+      'sha-256',
+      signingKey(ctx.credentials.secretAccessKey, ctx.date, ctx.region, ctx.service),
+      toBytes(stringToSign),
+    ),
+  );
+}
+
 /**
  * Sign an S3-compatible HTTP request with AWS Signature Version 4.
  *
@@ -212,16 +253,13 @@ function signingKey(secret: string, date: string, region: string, service: strin
  * then returned for convenience.
  */
 export async function signS3Request(input: Request, options: S3SignOptions): Promise<Request> {
-  const now = options.now ?? new Date();
-  const service = options.service ?? 's3';
-  const date = shortDate(now);
-  const stamp = amzDate(now);
+  const ctx = sigV4Context(options);
   const url = new URL(input.url);
   const headers = new Headers(input.headers);
   headers.set('host', url.host);
-  headers.set('x-amz-date', stamp);
-  if (options.credentials.sessionToken !== undefined)
-    headers.set('x-amz-security-token', options.credentials.sessionToken);
+  headers.set('x-amz-date', ctx.stamp);
+  if (ctx.credentials.sessionToken !== undefined)
+    headers.set('x-amz-security-token', ctx.credentials.sessionToken);
   const payloadHash = options.payloadHash ?? 'UNSIGNED-PAYLOAD';
   headers.set('x-amz-content-sha256', payloadHash);
   const sorted = [...headers.entries()]
@@ -229,31 +267,16 @@ export async function signS3Request(input: Request, options: S3SignOptions): Pro
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const signedHeaders = sorted.map(([k]) => k).join(';');
   const canonicalHeaders = sorted.map(([k, v]) => `${k}:${v}\n`).join('');
-  const canonical = [
-    input.method.toUpperCase(),
-    encodePath(url.pathname || '/'),
-    canonicalQuery(url.searchParams),
+  const signature = sigV4Signature(ctx, {
+    method: input.method,
+    url,
     canonicalHeaders,
     signedHeaders,
     payloadHash,
-  ].join('\n');
-  const scope = `${date}/${options.region}/${service}/aws4_request`;
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
-    stamp,
-    scope,
-    encodeHex(digest('sha-256', toBytes(canonical))),
-  ].join('\n');
-  const signature = encodeHex(
-    hmac(
-      'sha-256',
-      signingKey(options.credentials.secretAccessKey, date, options.region, service),
-      toBytes(stringToSign),
-    ),
-  );
+  });
   headers.set(
     'authorization',
-    `AWS4-HMAC-SHA256 Credential=${options.credentials.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+    `AWS4-HMAC-SHA256 Credential=${ctx.credentials.accessKeyId}/${ctx.scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
   );
   for (const [name, value] of headers) input.headers.set(name, value);
   return input;
@@ -270,40 +293,22 @@ export async function presignS3Url(
   urlInput: string | URL,
   options: S3PresignOptions,
 ): Promise<URL> {
-  const now = options.now ?? new Date();
-  const service = options.service ?? 's3';
-  const date = shortDate(now);
-  const stamp = amzDate(now);
-  const scope = `${date}/${options.region}/${service}/aws4_request`;
+  const ctx = sigV4Context(options);
   const url = new URL(urlInput);
   url.searchParams.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256');
-  url.searchParams.set('X-Amz-Credential', `${options.credentials.accessKeyId}/${scope}`);
-  url.searchParams.set('X-Amz-Date', stamp);
+  url.searchParams.set('X-Amz-Credential', `${ctx.credentials.accessKeyId}/${ctx.scope}`);
+  url.searchParams.set('X-Amz-Date', ctx.stamp);
   url.searchParams.set('X-Amz-Expires', String(options.expiresIn ?? 900));
   url.searchParams.set('X-Amz-SignedHeaders', 'host');
-  if (options.credentials.sessionToken !== undefined)
-    url.searchParams.set('X-Amz-Security-Token', options.credentials.sessionToken);
-  const canonical = [
-    method.toUpperCase(),
-    encodePath(url.pathname || '/'),
-    canonicalQuery(url.searchParams),
-    `host:${url.host}\n`,
-    'host',
-    'UNSIGNED-PAYLOAD',
-  ].join('\n');
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
-    stamp,
-    scope,
-    encodeHex(digest('sha-256', toBytes(canonical))),
-  ].join('\n');
-  const signature = encodeHex(
-    hmac(
-      'sha-256',
-      signingKey(options.credentials.secretAccessKey, date, options.region, service),
-      toBytes(stringToSign),
-    ),
-  );
+  if (ctx.credentials.sessionToken !== undefined)
+    url.searchParams.set('X-Amz-Security-Token', ctx.credentials.sessionToken);
+  const signature = sigV4Signature(ctx, {
+    method,
+    url,
+    canonicalHeaders: `host:${url.host}\n`,
+    signedHeaders: 'host',
+    payloadHash: 'UNSIGNED-PAYLOAD',
+  });
   url.searchParams.set('X-Amz-Signature', signature);
   return url;
 }
@@ -521,6 +526,10 @@ export class S3Client {
   }
 }
 
+function objectStat(size: number, now = Date.now()): Stat {
+  return new Stat(0, 0, 0o100644, 1, 0, 0, 0, size, 4096, 1, now, now, now, now);
+}
+
 class S3File implements FileHandle {
   readonly path: Path;
   closed = false;
@@ -536,22 +545,7 @@ class S3File implements FileHandle {
   }
   async stat(): Promise<Stat> {
     const head = await this.#client.headObject(this.#key);
-    return new Stat(
-      0,
-      0,
-      0o100644,
-      1,
-      0,
-      0,
-      0,
-      head.size,
-      4096,
-      1,
-      Date.now(),
-      Date.now(),
-      Date.now(),
-      Date.now(),
-    );
+    return objectStat(head.size);
   }
   async *reader(): AsyncIterable<Uint8Array> {
     yield await this.bytes();
@@ -635,22 +629,7 @@ export class S3FileSystem extends FileSystem {
   }
   async stat(path: Path | string): Promise<Stat> {
     const head = await this.client.headObject(this.#key(path));
-    return new Stat(
-      0,
-      0,
-      0o100644,
-      1,
-      0,
-      0,
-      0,
-      head.size,
-      4096,
-      1,
-      Date.now(),
-      Date.now(),
-      Date.now(),
-      Date.now(),
-    );
+    return objectStat(head.size);
   }
   async lstat(path: Path | string): Promise<Stat> {
     return await this.stat(path);

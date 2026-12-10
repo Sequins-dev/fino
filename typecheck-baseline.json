@@ -160,7 +160,7 @@
   "js/process.ts": 7,
   "js/realm/index.ts": 19,
   "js/security/cookie.ts": 1,
-  "js/security/jwt.ts": 14,
+  "js/security/jwt.ts": 11,
   "js/security/oauth.ts": 4,
   "js/storage.ts": 3,
   "js/store.ts": 1,

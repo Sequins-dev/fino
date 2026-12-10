@@ -18,7 +18,7 @@ import { DiskFileSystem, type DirEntry, type FileSystem } from 'fino:file';
 import { join } from 'fino:file/path';
 import type { HubClient, RepoRef, FetchOptions } from 'fino:model/hub';
 import { StrictJsonError, parseStrictJson, type JsonLimits } from 'internal:value/json';
-import { SharedOperation } from 'internal:abort';
+import { SharedFlights } from 'internal:shared-flight';
 import { ModelFileError } from 'internal:llm/errors';
 
 /** The most files a model may have; far beyond any published repository. */
@@ -54,6 +54,15 @@ export interface ModelFiles {
   has(name: string): boolean;
   /** A local path holding `name`'s bytes, fetching them first if needed. */
   path(name: string, options?: ModelFileOptions): Promise<string>;
+  /** Read `name` as UTF-8 text, refusing files over `maxBytes`. */
+  readText(name: string, options?: ModelFileOptions & { maxBytes?: number }): Promise<string>;
+  /** Read `name` as JSON, refusing duplicate members and documents past the size limits. */
+  readJson(name: string, options?: ModelFileOptions): Promise<unknown>;
+  /** Read `name` as a JSON object, as {@link ModelFiles.readJson} does. */
+  readJsonObject(
+    name: string,
+    options?: ModelFileOptions,
+  ): Promise<Readonly<Record<string, unknown>>>;
 }
 
 function sortedNames(names: Iterable<string>, label: string): readonly string[] {
@@ -64,8 +73,74 @@ function sortedNames(names: Iterable<string>, label: string): readonly string[] 
   return Object.freeze(sorted);
 }
 
-function missing(files: ModelFiles, name: string): ModelFileError {
-  return new ModelFileError('missing', name, `${files.label} has no ${name}`);
+function missing(label: string, name: string): ModelFileError {
+  return new ModelFileError('missing', name, `${label} has no ${name}`);
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function createModelFiles(
+  label: string,
+  names: readonly string[],
+  fs: FileSystem | DiskFileSystem,
+  resolvePath: (name: string, options?: ModelFileOptions) => Promise<string>,
+): ModelFiles {
+  const present = new Set(names);
+  const files: ModelFiles = {
+    label,
+    names,
+    fs,
+    has: (name) => present.has(name),
+    path: (name, options) => {
+      if (!present.has(name)) return Promise.reject(missing(label, name));
+      return resolvePath(name, options);
+    },
+    async readText(name, options = {}) {
+      const maxBytes = options.maxBytes ?? MAX_JSON_BYTES;
+      const filePath = await files.path(name, options);
+      const handle = await fs.open(filePath, 'r');
+      try {
+        const size = (await handle.stat()).size;
+        if (size > maxBytes) {
+          throw new ModelFileError(
+            'limit',
+            name,
+            `${label}: ${name} is ${size} bytes, more than the ${maxBytes} allowed`,
+          );
+        }
+        const bytes = await handle.pread(0, size);
+        try {
+          return utf8.decode(bytes);
+        } catch (cause) {
+          throw new ModelFileError('syntax', name, `${label}: ${name} is not valid UTF-8`, {
+            cause,
+          });
+        }
+      } finally {
+        await handle.close();
+      }
+    },
+    async readJson(name, options = {}) {
+      const text = await files.readText(name, options);
+      try {
+        return parseStrictJson(text, JSON_LIMITS);
+      } catch (cause) {
+        const { reason, message } = cause as StrictJsonError;
+        const code = reason === 'syntax' || reason === 'duplicate' ? 'syntax' : 'limit';
+        throw new ModelFileError(code, name, `${label}: ${name} is not valid JSON: ${message}`, {
+          cause,
+        });
+      }
+    },
+    async readJsonObject(name, options = {}) {
+      const parsed = await files.readJson(name, options);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new ModelFileError('structure', name, `${label}: ${name} is not a JSON object`);
+      }
+      return parsed as Record<string, unknown>;
+    },
+  };
+  return files;
 }
 
 /** Options for {@link localModelFiles}. */
@@ -107,18 +182,7 @@ export async function localModelFiles(
   const listed: string[] = [];
   await listLocal(fs, dir, '', LIST_DEPTH, listed);
   const names = sortedNames(listed, dir);
-  const present = new Set(names);
-  const files: ModelFiles = {
-    label: dir,
-    names,
-    fs,
-    has: (name) => present.has(name),
-    path: async (name) => {
-      if (!present.has(name)) throw missing(files, name);
-      return String(join(dir, name));
-    },
-  };
-  return files;
+  return createModelFiles(dir, names, fs, async (name) => String(join(dir, name)));
 }
 
 /** The part of a `HubClient` that {@link hubModelFiles} uses. */
@@ -162,89 +226,42 @@ export async function hubModelFiles(
     listing.map((info) => info.name),
     label,
   );
-  const present = new Set(names);
-  const downloads = new Map<string, SharedOperation<string>>();
-  const files: ModelFiles = {
-    label,
-    names,
-    fs: options.fs ?? new DiskFileSystem(),
-    has: (name) => present.has(name),
-    path: (name, call = {}) => {
-      if (!present.has(name)) return Promise.reject(missing(files, name));
-      let download = downloads.get(name);
-      if (download === undefined) {
-        download = new SharedOperation<string>();
-        downloads.set(name, download);
-      }
-      return download.join(call.signal ?? options.signal, async (signal) => {
+  const downloads = new SharedFlights<string>({ cache: true });
+  return createModelFiles(label, names, options.fs ?? new DiskFileSystem(), (name, call = {}) =>
+    downloads.run(
+      name,
+      async (signal) => {
         const file = await hub.download(pinned, name, fetchOptions(signal));
         return file.path;
-      });
-    },
-  };
-  return files;
+      },
+      call.signal ?? options.signal,
+    ),
+  );
 }
 
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
 /** Read `name` as UTF-8 text, refusing files over `maxBytes`. */
-export async function readText(
+export function readText(
   files: ModelFiles,
   name: string,
   options: ModelFileOptions & { maxBytes?: number } = {},
 ): Promise<string> {
-  const maxBytes = options.maxBytes ?? MAX_JSON_BYTES;
-  const path = await files.path(name, options);
-  const handle = await files.fs.open(path, 'r');
-  try {
-    const size = (await handle.stat()).size;
-    if (size > maxBytes) {
-      throw new ModelFileError(
-        'limit',
-        name,
-        `${files.label}: ${name} is ${size} bytes, more than the ${maxBytes} allowed`,
-      );
-    }
-    const bytes = await handle.pread(0, size);
-    try {
-      return utf8.decode(bytes);
-    } catch (cause) {
-      throw new ModelFileError('syntax', name, `${files.label}: ${name} is not valid UTF-8`, {
-        cause,
-      });
-    }
-  } finally {
-    await handle.close();
-  }
+  return files.readText(name, options);
 }
 
 /** Read `name` as JSON, refusing duplicate members and documents past the size limits. */
-export async function readJson(
+export function readJson(
   files: ModelFiles,
   name: string,
   options: ModelFileOptions = {},
 ): Promise<unknown> {
-  const text = await readText(files, name, options);
-  try {
-    return parseStrictJson(text, JSON_LIMITS);
-  } catch (cause) {
-    const { reason, message } = cause as StrictJsonError;
-    const code = reason === 'syntax' || reason === 'duplicate' ? 'syntax' : 'limit';
-    throw new ModelFileError(code, name, `${files.label}: ${name} is not valid JSON: ${message}`, {
-      cause,
-    });
-  }
+  return files.readJson(name, options);
 }
 
 /** Read `name` as a JSON object, as {@link readJson} does. */
-export async function readJsonObject(
+export function readJsonObject(
   files: ModelFiles,
   name: string,
   options: ModelFileOptions = {},
 ): Promise<Readonly<Record<string, unknown>>> {
-  const parsed = await readJson(files, name, options);
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new ModelFileError('structure', name, `${files.label}: ${name} is not a JSON object`);
-  }
-  return parsed as Record<string, unknown>;
+  return files.readJsonObject(name, options);
 }
