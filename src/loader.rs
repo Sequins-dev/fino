@@ -100,6 +100,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         BuiltinKind::Synthetic(realm::create_realm_native_module),
     ),
     (
+        "internal:realm-authority",
+        BuiltinKind::Synthetic(realm::create_realm_authority_module),
+    ),
+    (
         "internal:synthetic-install",
         BuiltinKind::Synthetic(realm::synthetic::create_install_module),
     ),
@@ -173,6 +177,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:guest/io/process", "internal/guest/io/process"),
     source_builtin!("internal:guest/io/spawn", "internal/guest/io/spawn"),
     source_builtin!("internal:guest/io/security", "internal/guest/io/security"),
+    source_builtin!("internal:denied/broadcast", "internal/denied/broadcast"),
+    source_builtin!(
+        "internal:denied/realm-native",
+        "internal/denied/realm-native"
+    ),
     source_builtin!("internal:guest/sim/file", "internal/guest/sim/file"),
     source_builtin!("fino:sim", "sim"),
     source_builtin!("internal:globals/messaging", "globals/messaging"),
@@ -355,7 +364,12 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/file/watch-bindings"
     ),
     // runtime
+    source_builtin!("internal:runtime/host-libc", "internal/runtime/host-libc"),
     source_builtin!("internal:runtime/libc", "internal/runtime/libc"),
+    source_builtin!(
+        "internal:runtime/untrusted-libc",
+        "internal/runtime/untrusted-libc"
+    ),
     source_builtin!(
         "internal:runtime/output-capture",
         "internal/runtime/output-capture"
@@ -402,6 +416,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:io/stdio", "internal/io/stdio"),
     source_builtin!("internal:io/socket", "internal/io/socket"),
     source_builtin!("internal:io/terminal", "internal/io/terminal"),
+    source_builtin!("internal:io/denied", "internal/io/denied"),
     source_builtin!("internal:io/cwd", "internal/io/cwd"),
     source_builtin!("internal:io/process", "internal/io/process"),
     source_builtin!("internal:io/spawn", "internal/io/spawn"),
@@ -424,6 +439,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:ui/slides", "ui/slides"),
     source_builtin!("fino:tty", "tty"),
     source_builtin!("internal:tty/bindings", "internal/tty/bindings"),
+    source_builtin!("internal:tty/sanitize", "internal/tty/sanitize"),
     source_builtin!("fino:tty/style", "tty/style"),
     source_builtin!("fino:tty/frame", "tty/frame"),
     source_builtin!("internal:tty/width", "internal/tty/width"),
@@ -1306,6 +1322,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("fino:ai/threads", "ai/threads"),
     source_builtin!("fino:ai/subagents", "ai/subagents"),
     source_builtin!("fino:ai/agent-workflow", "ai/agent-workflow"),
+    source_builtin!("fino:ai/realm-agent", "ai/realm-agent"),
     source_builtin!("fino:ai/cache", "ai/cache"),
     source_builtin!("fino:ai/agent", "ai/agent"),
     source_builtin!("fino:ai/memory", "ai/memory"),

@@ -2,7 +2,7 @@
  * internal:io/socket — direct socket operations and host interface enumeration.
  *
  * Calls borrow the caller's buffers and run on its current reactor.
- * Simulations replace this module; see `internal:sim/io`.
+ * Simulations replace this module; see `internal:io/denied`.
  *
  * @internal
  */

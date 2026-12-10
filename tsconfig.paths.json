@@ -46,6 +46,9 @@
       "fino:ai/model/openai": [
         "./js/ai/model/openai.ts"
       ],
+      "fino:ai/realm-agent": [
+        "./js/ai/realm-agent.ts"
+      ],
       "fino:ai/runtime": [
         "./js/ai/runtime.ts"
       ],
@@ -775,6 +778,12 @@
       "internal:database/sqlite/vfs": [
         "./js/internal/database/sqlite/vfs.ts"
       ],
+      "internal:denied/broadcast": [
+        "./js/internal/denied/broadcast.ts"
+      ],
+      "internal:denied/realm-native": [
+        "./js/internal/denied/realm-native.ts"
+      ],
       "internal:diagnostics": [
         "./js/internal/diagnostics.ts"
       ],
@@ -978,6 +987,9 @@
       ],
       "internal:io/cwd": [
         "./js/internal/io/cwd.ts"
+      ],
+      "internal:io/denied": [
+        "./js/internal/io/denied.ts"
       ],
       "internal:io/file": [
         "./js/internal/io/file.ts"
@@ -1450,6 +1462,9 @@
       "internal:runtime/deterministic-effects": [
         "./js/internal/runtime/deterministic-effects.ts"
       ],
+      "internal:runtime/host-libc": [
+        "./js/internal/runtime/host-libc.ts"
+      ],
       "internal:runtime/io_uring": [
         "./js/internal/runtime/io_uring.ts"
       ],
@@ -1479,6 +1494,9 @@
       ],
       "internal:runtime/random": [
         "./js/internal/runtime/random.ts"
+      ],
+      "internal:runtime/untrusted-libc": [
+        "./js/internal/runtime/untrusted-libc.ts"
       ],
       "internal:runtime/virtual-stdio": [
         "./js/internal/runtime/virtual-stdio.ts"
@@ -1794,6 +1812,9 @@
       ],
       "internal:tty/lower": [
         "./js/internal/tty/lower.ts"
+      ],
+      "internal:tty/sanitize": [
+        "./js/internal/tty/sanitize.ts"
       ],
       "internal:tty/vt": [
         "./js/internal/tty/vt.ts"

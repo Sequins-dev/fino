@@ -3,7 +3,7 @@
  *
  * `modeLib` is `null` when the C library cannot bind the termios symbols;
  * callers then use default sizes and refuse raw mode. Simulations replace
- * this module; see `internal:sim/io`.
+ * this module; see `internal:io/denied`.
  *
  * @internal
  */

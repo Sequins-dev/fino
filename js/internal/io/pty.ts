@@ -1,7 +1,7 @@
 /**
  * internal:io/pty — pseudo-terminal allocation for the terminal test driver.
  *
- * Simulations replace this module; see `internal:sim/io`.
+ * Simulations replace this module; see `internal:io/denied`.
  *
  * @internal
  */

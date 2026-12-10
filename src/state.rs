@@ -376,6 +376,9 @@ pub enum EntryRecipe {
     /// `internal:sim/guest` in a deny-all map admitting the event loop, the
     /// caller's entry (by inheritance), and the fail-closed I/O families.
     SimGuest { entry: String },
+    /// Any caller-authorized `entry` behind fail-closed host I/O, broadcast,
+    /// process/sandbox Realm, and untrusted-libc remaps.
+    DeniedHost { entry: String },
     /// Any entry and leading rules, mintable only inside the test worker,
     /// whose test files already hold builtin authority.
     TestRules {

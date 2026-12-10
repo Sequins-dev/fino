@@ -158,7 +158,7 @@
   "js/net/socket.ts": 43,
   "js/parsing/scanner.ts": 2,
   "js/process.ts": 7,
-  "js/realm/index.ts": 21,
+  "js/realm/index.ts": 19,
   "js/security/cookie.ts": 1,
   "js/security/jwt.ts": 14,
   "js/security/oauth.ts": 4,

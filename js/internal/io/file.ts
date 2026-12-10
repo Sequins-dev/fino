@@ -3,7 +3,7 @@
  *
  * Production binds libc on the calling reactor. Simulations replace this
  * module so inherited filesystem modules cannot reach the host. See
- * `internal:sim/io`.
+ * `internal:io/denied`.
  *
  * @internal
  */

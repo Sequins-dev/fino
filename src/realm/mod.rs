@@ -29,4 +29,5 @@ pub mod transit;
 
 // Public re-exports used by loader.rs (BUILTINS registry).
 pub use bridge::create_module as create_realm_bridge_module;
+pub use native::create_authority_module as create_realm_authority_module;
 pub use native::create_module as create_realm_native_module;
