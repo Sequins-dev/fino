@@ -78,7 +78,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:broadcast",
         BuiltinKind::Synthetic(realm::broadcast::create_module),
     ),
-    ("fino:ffi", BuiltinKind::Synthetic(ffi::create_module)),
+    (
+        "internal:ffi-native",
+        BuiltinKind::Synthetic(ffi::create_module),
+    ),
     (
         "internal:serializer",
         BuiltinKind::Synthetic(realm::serializer::create_module),
@@ -106,10 +109,6 @@ static BUILTINS: &[BuiltinEntry] = &[
     (
         "internal:synthetic-install",
         BuiltinKind::Synthetic(realm::synthetic::create_install_module),
-    ),
-    (
-        "internal:net-native",
-        BuiltinKind::Synthetic(crate::net_native::create_module),
     ),
     (
         "internal:process",
@@ -150,6 +149,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:loader", "internal/loader"),
     source_builtin!("internal:primordials", "internal/primordials"),
     source_builtin!("internal:bootstrap", "internal/bootstrap"),
+    source_builtin!("fino:ffi", "ffi"),
     source_builtin!("fino:realm", "realm/index"),
     source_builtin!("fino:module", "module"),
     source_builtin!("fino:realm/self", "realm/self"),

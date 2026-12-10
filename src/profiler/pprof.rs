@@ -8,8 +8,8 @@
 //!
 //! All pprof field numbers are < 16, so every tag fits in a single byte.
 
-use crate::protobuf::{
-    encode_length_delimited, encode_packed_i64, encode_packed_u64, encode_sint64_field,
+use super::protobuf::{
+    encode_i64_field, encode_length_delimited, encode_packed_i64, encode_packed_u64,
     encode_string_field, encode_varint_field,
 };
 use std::collections::HashMap;
@@ -68,7 +68,7 @@ pub struct Line {
 impl Line {
     fn encode(&self, buf: &mut Vec<u8>) {
         encode_varint_field(buf, 1, self.function_id);
-        encode_sint64_field(buf, 2, self.line);
+        encode_i64_field(buf, 2, self.line);
     }
 }
 
@@ -102,7 +102,7 @@ impl Function {
         encode_varint_field(buf, 2, self.name);
         encode_varint_field(buf, 3, self.system_name);
         encode_varint_field(buf, 4, self.filename);
-        encode_sint64_field(buf, 5, self.start_line);
+        encode_i64_field(buf, 5, self.start_line);
     }
 }
 
@@ -208,10 +208,10 @@ impl ProfileEncoder {
         }
 
         // field 9: time_nanos
-        encode_sint64_field(&mut buf, 9, self.time_nanos);
+        encode_i64_field(&mut buf, 9, self.time_nanos);
 
         // field 10: duration_nanos
-        encode_sint64_field(&mut buf, 10, self.duration_nanos);
+        encode_i64_field(&mut buf, 10, self.duration_nanos);
 
         // field 11: period_type (ValueType)
         {
@@ -221,7 +221,7 @@ impl ProfileEncoder {
         }
 
         // field 12: period
-        encode_sint64_field(&mut buf, 12, self.period);
+        encode_i64_field(&mut buf, 12, self.period);
 
         buf
     }

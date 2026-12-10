@@ -130,7 +130,7 @@
  * ```
  */
 import { Pointer } from 'fino:ffi';
-import { lib as socketLib, networkInterfaces as nativeNetworkInterfaces } from 'internal:io/socket';
+import { lib as socketLib } from 'internal:io/socket';
 import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
@@ -656,6 +656,20 @@ const INET6_ADDRSTRLEN = 46;
 const IF_NAMEINDEX_SIZE = 16;
 const IF_NAMEINDEX_INDEX = 0;
 const IF_NAMEINDEX_NAME = 8;
+// 64-bit struct ifaddrs layout (macOS arm64/x86_64 and Linux x86_64/arm64):
+//   0: struct ifaddrs *ifa_next
+//   8: char *ifa_name
+//  16: unsigned int ifa_flags (+ 4 bytes alignment padding)
+//  24: struct sockaddr *ifa_addr
+//  32: struct sockaddr *ifa_netmask
+const IFADDRS_NEXT = 0;
+const IFADDRS_NAME = 8;
+const IFADDRS_FLAGS = 16;
+const IFADDRS_ADDR = 24;
+const IFADDRS_NETMASK = 32;
+const IFF_UP = 0x1;
+const IFF_LOOPBACK = 0x8;
+const IFF_MULTICAST = isDarwin ? 0x8000 : 0x1000;
 // ---------------------------------------------------------------------------
 // Address struct helpers
 // ---------------------------------------------------------------------------
@@ -828,6 +842,41 @@ function nativeCString(ptr: ArrayBuffer | null, maxBytes = 64): string {
   const bytes = Pointer.copyFrom(ptr, maxBytes) as Uint8Array;
   const end = bytes.indexOf(0);
   return decodeUtf8(end >= 0 ? bytes.subarray(0, end) : bytes);
+}
+function decodeSockaddrPtr(ptr: ArrayBuffer | null): IPv4Address | IPv6Address | null {
+  if (ptr === null) return null;
+  let family: number;
+  let copyLen: number;
+  if (isDarwin) {
+    const saLen = Pointer.readU8(ptr, 0) as number;
+    if (saLen < 2) return null;
+    family = Pointer.readU8(ptr, 1) as number;
+    if (family !== AF_INET && family !== AF_INET6) return null;
+    const fullSize = family === AF_INET ? SOCKADDR_IN_SIZE : SOCKADDR_IN6_SIZE;
+    // BSD/macOS getifaddrs() netmasks may use compact sa_len values whose
+    // omitted trailing octets are implicitly zero.
+    copyLen = Math.min(saLen, fullSize);
+  } else {
+    family = Pointer.readU16(ptr, 0) as number;
+    if (family !== AF_INET && family !== AF_INET6) return null;
+    copyLen = family === AF_INET ? SOCKADDR_IN_SIZE : SOCKADDR_IN6_SIZE;
+  }
+  const fullSize = family === AF_INET ? SOCKADDR_IN_SIZE : SOCKADDR_IN6_SIZE;
+  const buf = new ArrayBuffer(fullSize);
+  Pointer.copyFromInto(new Uint8Array(buf, 0, copyLen), ptr, copyLen);
+  if (isDarwin) {
+    const view = new DataView(buf);
+    view.setUint8(0, fullSize);
+    view.setUint8(1, family);
+  }
+  const decoded = decodeAddr(buf);
+  if (decoded.family === 'ipv4' && 'ip' in decoded) {
+    return { family: 'ipv4', ip: decoded.ip, port: 0 };
+  }
+  if (decoded.family === 'ipv6' && 'ip' in decoded) {
+    return { family: 'ipv6', ip: decoded.ip, port: 0, scopeId: decoded.scopeId ?? 0 };
+  }
+  return null;
 }
 function readInterfacesFromNameIndex(): NetworkInterface[] {
   const ptr = lib.symbols.if_nameindex() as ArrayBuffer | null;
@@ -1057,20 +1106,80 @@ export function setMulticastOptions(
 /**
  * Return kernel network interfaces that have an interface index.
  *
- * This wraps `if_nameindex(3)` and is intentionally small: it returns the
- * metadata needed for scoped IPv6 multicast sends and joins. Use
- * `interfaceIndex()` when resolving a known interface name.
+ * Uses `getifaddrs(3)` via `internal:io/socket` to collect interface flags,
+ * IPv4/IPv6 addresses, and netmasks, falling back to `if_nameindex(3)` only if
+ * `getifaddrs` is unavailable or returns an OS error. Denied-Realm errors from
+ * `internal:io/socket` are never swallowed. Use `interfaceIndex()` when
+ * resolving a known interface name.
  *
  * ```ts no_run
  * for (const iface of networkInterfaces()) console.log(iface.index, iface.name);
  * ```
  */
 export function networkInterfaces(): NetworkInterface[] {
+  const getifaddrs = lib.symbols.getifaddrs;
+  const freeifaddrs = lib.symbols.freeifaddrs;
+  const ifNameToIndex = lib.symbols.if_nametoindex;
+  if (typeof getifaddrs !== 'function' || typeof freeifaddrs !== 'function') {
+    return readInterfacesFromNameIndex();
+  }
+  const headBuf = new ArrayBuffer(8);
+  const rc = getifaddrs(headBuf) as number;
+  if (rc !== 0) {
+    return readInterfacesFromNameIndex();
+  }
+  const head = Pointer.readPointer(Pointer.of(headBuf) as ArrayBuffer, 0) as ArrayBuffer | null;
+  if (head === null) return [];
   try {
-    const interfaces = nativeNetworkInterfaces() as NetworkInterface[];
-    if (Array.isArray(interfaces)) return interfaces;
-  } catch {}
-  return readInterfacesFromNameIndex();
+    const byName = new Map<string, NetworkInterface>();
+    let current: ArrayBuffer | null = head;
+    while (current !== null) {
+      const namePtr = Pointer.readPointer(current, IFADDRS_NAME) as ArrayBuffer | null;
+      if (namePtr !== null) {
+        const name = nativeCString(namePtr);
+        const flags = Pointer.readU32(current, IFADDRS_FLAGS) as number;
+        let entry = byName.get(name);
+        if (entry === undefined) {
+          const index = ifNameToIndex!(encodeUtf8(name + '\0')) as number;
+          entry = {
+            index,
+            name,
+            flags,
+            up: (flags & IFF_UP) !== 0,
+            loopback: (flags & IFF_LOOPBACK) !== 0,
+            multicast: (flags & IFF_MULTICAST) !== 0,
+            addresses: [],
+            netmasks: [],
+          };
+          byName.set(name, entry);
+        } else {
+          entry.flags = flags;
+          entry.up = (flags & IFF_UP) !== 0;
+          entry.loopback = (flags & IFF_LOOPBACK) !== 0;
+          entry.multicast = (flags & IFF_MULTICAST) !== 0;
+        }
+        const addr = decodeSockaddrPtr(
+          Pointer.readPointer(current, IFADDRS_ADDR) as ArrayBuffer | null,
+        );
+        if (addr !== null) {
+          entry.addresses!.push(addr);
+          const mask = decodeSockaddrPtr(
+            Pointer.readPointer(current, IFADDRS_NETMASK) as ArrayBuffer | null,
+          );
+          if (mask !== null) entry.netmasks!.push(mask);
+        }
+      }
+      current = Pointer.readPointer(current, IFADDRS_NEXT) as ArrayBuffer | null;
+    }
+    const out: NetworkInterface[] = [];
+    for (const iface of byName.values()) {
+      if (iface.index > 0) out.push(iface);
+    }
+    out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return out;
+  } finally {
+    freeifaddrs(head);
+  }
 }
 /**
  * Return the kernel interface index for an interface name.

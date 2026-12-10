@@ -100,7 +100,6 @@ export interface DeniedIoExports {
   readonly streamLib: any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly socketLib: any;
-  readonly networkInterfaces: () => never;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly terminalLib: any;
   readonly terminalModeLib: null;
@@ -175,7 +174,6 @@ export function deniedIo(owner: string, place: string): DeniedIoExports {
     watchLib: denied('watch'),
     streamLib: denied('stream'),
     socketLib: denied('socket'),
-    networkInterfaces: () => unavailable('networkInterfaces'),
     terminalLib: denied('terminal', { isatty: () => 0 }),
     // Without termios, terminal sizes use their defaults and raw mode is refused.
     terminalModeLib: null,

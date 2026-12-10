@@ -48,7 +48,7 @@ describe('simulation hermeticity', { exclusive: true }, () => {
     t.equal(report.result.socket, 'fino:sim — socket.socket is unavailable in a simulation');
     t.equal(
       report.result.interfaces,
-      'fino:sim — socket.if_nameindex is unavailable in a simulation',
+      'fino:sim — socket.getifaddrs is unavailable in a simulation',
     );
     t.equal(report.result.process, 'fino:sim — process.pipe is unavailable in a simulation');
     t.equal(report.result.pty, 'fino:sim — pty.posix_openpt is unavailable in a simulation');

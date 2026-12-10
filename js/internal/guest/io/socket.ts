@@ -6,4 +6,4 @@
  *
  * @internal
  */
-export { socketLib as lib, networkInterfaces } from 'internal:sim/io';
+export { socketLib as lib } from 'internal:sim/io';

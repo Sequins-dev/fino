@@ -67,12 +67,12 @@ describe('internal:loader-hooks builtin inventory', () => {
       'fino:uuid is listed at its source path',
     );
     t.notOk(
-      sources.some(([specifier]) => specifier === 'fino:ffi'),
+      sources.some(([specifier]) => specifier === 'fino:profiler'),
       'synthetic Rust modules are not source builtins',
     );
     const map = JSON.parse(builtinSourceMap('fino:uuid')!) as { sourcesContent: string[] };
     t.equal(map.sourcesContent[0], await read(`${REPO}/js/uuid.ts`));
-    t.equal(builtinSourceMap('fino:ffi'), null);
+    t.equal(builtinSourceMap('fino:profiler'), null);
     t.equal(builtinSourceMap('fino:no-such-module'), null);
   });
 
