@@ -19,7 +19,7 @@ import { os } from 'internal:process';
 import { LIBC } from 'internal:io/platform';
 import { FdReader } from '../stream.ts';
 import { writeLine } from './libc.ts';
-import { timeout as loopTimeout } from 'internal:runtime/loop';
+import { closeWatched, timeout as loopTimeout } from 'internal:runtime/loop';
 
 /**
  * How long `finish()` waits for end-of-file once the descriptors are restored.
@@ -76,7 +76,10 @@ export interface ProcessOutputCapture {
 }
 
 function closeFd(fd: number): void {
-  if (fd >= 0) lib.symbols.close(fd);
+  if (fd >= 0) closeWatched(fd, closeCaptureFd);
+}
+function closeCaptureFd(fd: number): void {
+  lib.symbols.close(fd);
 }
 
 function setNonblocking(fd: number): void {

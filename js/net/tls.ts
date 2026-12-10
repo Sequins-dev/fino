@@ -609,9 +609,9 @@ export class TlsWriter extends BufferedBytesWriter {
           await Promise.race([settledReady(ready), t]);
         } finally {
           t.cancel();
-          // After a forced close the fd number may already belong to another
-          // socket; withdrawing "its" watch would strand that socket's write.
-          if (this.#session.ssl !== null) ready.cancel();
+          // Removes only this wait, so it is safe even after a forced close
+          // handed the descriptor number to another socket.
+          ready.cancel();
         }
         if (this.closed) throw new Error(TLS_CLOSED_DURING_WRITE);
         continue;

@@ -9,7 +9,9 @@
  * allocates an overflow array.
  *
  * The table holds no policy: callers decide what a key means, when to settle
- * it, and what to do once a key has no waiters left.
+ * it, and what to do once a key has no waiters left. A key is forgotten before
+ * its waiters run, so a waiter may add to the same key again; one that throws
+ * is reported through `globalThis.reportError` and the rest still settle.
  *
  * @internal
  */
@@ -70,9 +72,9 @@ export class KeyedWaiters<T> {
     const first = this.#resolves.get(key);
     if (first === undefined) return false;
     const extra = this.#take(key);
-    first(value);
+    settle(first, value);
     if (extra !== undefined) {
-      for (let i = 0; i < extra.length; i += 2) (extra[i] as Resolve<T>)(value);
+      for (let i = 0; i < extra.length; i += 2) settle(extra[i] as Resolve<T>, value);
     }
     return true;
   }
@@ -85,9 +87,9 @@ export class KeyedWaiters<T> {
     const first = this.#rejects.get(key);
     if (first === undefined) return false;
     const extra = this.#take(key);
-    first(reason());
+    settle(first, reason());
     if (extra !== undefined) {
-      for (let i = 1; i < extra.length; i += 2) (extra[i] as Reject)(reason());
+      for (let i = 1; i < extra.length; i += 2) settle(extra[i] as Reject, reason());
     }
     return true;
   }
@@ -131,5 +133,14 @@ export class KeyedWaiters<T> {
     const extra = this.#overflow.get(key);
     if (extra !== undefined) this.#overflow.delete(key);
     return extra;
+  }
+}
+
+/** Run one waiter, reporting a throw instead of stranding the waiters after it. */
+function settle<V>(waiter: (value: V) => void, value: V): void {
+  try {
+    waiter(value);
+  } catch (error) {
+    (globalThis as { reportError?: (error: unknown) => void }).reportError?.(error);
   }
 }

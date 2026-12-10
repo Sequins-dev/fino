@@ -194,6 +194,16 @@ function rawBackend(): object {
 // watch rejects them all.
 const _reads = new KeyedWaiters<number>();
 const _writes = new KeyedWaiters<void>();
+// Tokens re-armed while earlier waiters were still pending. If the first
+// registration had already fired, that re-add installs a second one, and the
+// completion then resolves every waiter while the new registration stays
+// behind with none: on io_uring and on the process controller it holds a
+// reference (or a borrowed dup) to the descriptor, so closing the socket would
+// not release it and the peer would never see EOF. withdrawWatches() must
+// therefore unregister these even with no waiter pending. Only joining an
+// already-pending key marks it, so the single-waiter path pays nothing.
+const _rearmedReads: Set<number> = new Set();
+const _rearmedWrites: Set<number> = new Set();
 // Rejecters for pending proc watches, so withdrawing one settles its waiter
 // instead of stranding it.
 const _procRejects: Map<number, (reason: unknown) => void> = new Map();
@@ -668,6 +678,10 @@ export function _schedulerPollingRequired(): boolean {
  * to prove owned timers were cancelled and the referenced count to prove a
  * subsystem cannot keep the Realm alive.
  *
+ * `reads` and `writes` count watched descriptors (registrations), not
+ * waiters: several concurrent waiters on one descriptor count once, so a leak
+ * check sees a held descriptor rather than how many callers wait on it.
+ *
  * ```ts no_run
  * import * as loop from 'internal:runtime/loop';
  *
@@ -859,7 +873,7 @@ export function writable(fd: number, forToken?: number): Promise<void> {
 // descriptor, and re-arming is what lets a new owner of a recycled descriptor
 // number wake even if a closed predecessor's registration was dropped.
 function armRead(fd: number, token: number, resolve: Resolve<number>, reject: Reject): void {
-  _reads.add(token, resolve, reject);
+  if (!_reads.add(token, resolve, reject)) _rearmedReads.add(token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_READ, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
   } else {
@@ -867,7 +881,7 @@ function armRead(fd: number, token: number, resolve: Resolve<number>, reject: Re
   }
 }
 function armWrite(fd: number, token: number, resolve: Resolve<void>, reject: Reject): void {
-  _writes.add(token, resolve, reject);
+  if (!_writes.add(token, resolve, reject)) _rearmedWrites.add(token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_WRITE, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
   } else {
@@ -1258,6 +1272,7 @@ export function removeRead(fd: number, forToken?: number): void {
   unregisterRead(fd, token);
 }
 function unregisterRead(fd: number, token: number): void {
+  _rearmedReads.delete(token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_READ, EV_DELETE, 0, 0, token);
   } else if (
@@ -1289,6 +1304,7 @@ export function removeWrite(fd: number, forToken?: number): void {
   unregisterWrite(fd, token);
 }
 function unregisterWrite(fd: number, token: number): void {
+  _rearmedWrites.delete(token);
   if (_processReadiness) {
     registerProcessReadiness(fd, EVFILT_WRITE, EV_DELETE, 0, 0, token);
   } else if (!hasTaskForLocalId(_writes.keys(), fd)) {
@@ -1299,8 +1315,10 @@ function unregisterWrite(fd: number, token: number): void {
  * Withdraw this Realm's pending read and write watches on `fd`, if any, as
  * `removeRead()` and `removeWrite()` do: call it just before closing `fd`.
  *
- * It costs two lookups when nothing is pending, so a close path can call it
- * unconditionally. Only this Realm's own watches are touched — pooled Realms
+ * It also unregisters a registration a concurrent re-arm may have left behind
+ * after its waiters were resolved, which would otherwise keep the descriptor
+ * open after `close()`. It costs a few lookups when nothing is pending, so a
+ * close path can call it unconditionally. Only this Realm's own watches are touched — pooled Realms
  * address theirs by owner-tagged token and others use a private backend — so
  * a sibling that already holds the same descriptor number is unaffected.
  *
@@ -1313,8 +1331,27 @@ function unregisterWrite(fd: number, token: number): void {
  */
 export function withdrawWatches(fd: number): void {
   const token = taskToken(fd);
-  if (_reads.has(token)) removeRead(fd, token);
-  if (_writes.has(token)) removeWrite(fd, token);
+  if (_reads.has(token) || _rearmedReads.has(token)) removeRead(fd, token);
+  if (_writes.has(token) || _rearmedWrites.has(token)) removeWrite(fd, token);
+}
+/**
+ * Close `fd` with `close` after withdrawing this Realm's watches on it.
+ *
+ * Waiters on a descriptor are not replaced by later ones, so a watch left on
+ * a closed descriptor would wake for whatever the kernel numbers `fd` next
+ * and touch that descriptor. Descriptor closers route through here so a new
+ * one cannot forget the withdrawal. `close` is the caller's own (its I/O
+ * family's) close, so simulated families keep their effect boundary.
+ *
+ * ```ts no_run
+ * import * as loop from 'internal:runtime/loop';
+ *
+ * loop.closeWatched(fd, (n) => lib.symbols.close(n));
+ * ```
+ */
+export function closeWatched<R>(fd: number, close: (fd: number) => R): R {
+  withdrawWatches(fd);
+  return close(fd);
 }
 /**
  * Register a persistent file/directory watch on `fd` (macOS only, via

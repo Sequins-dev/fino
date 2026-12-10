@@ -1971,7 +1971,9 @@ export function shutdown(fd: number, how: number = SHUT_RDWR): void {
  * ```
  */
 export function close(fd: number): void {
-  loop.withdrawWatches(fd);
+  loop.closeWatched(fd, closeSocketFd);
+}
+function closeSocketFd(fd: number): void {
   lib.symbols.close(fd);
 }
 // ---------------------------------------------------------------------------
@@ -2287,8 +2289,7 @@ export class Socket {
       shutdown(fd, SHUT_WR);
       onBothClosed();
     };
-    const ownsFd = () => !self.#closed;
-    return [new FdReader(fd, onReadClose, ownsFd), new FdWriter(fd, onWriteClose)];
+    return [new FdReader(fd, onReadClose), new FdWriter(fd, onWriteClose)];
   }
   /**
    * Immediately close the socket (both directions). Pending readiness watches

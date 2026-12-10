@@ -103,4 +103,35 @@ describe('KeyedWaiters', () => {
     t.deepEqual(log, ['b:rejected:gone'], 'the promoted waiter carries its own rejecter');
     t.equal(table.size, 0, 'nothing is left pending');
   });
+  it('reports a throwing waiter and still settles the rest', (t) => {
+    const table = new KeyedWaiters<number>();
+    const log: string[] = [];
+    const reported: unknown[] = [];
+    const scope = globalThis as { reportError?: ((error: unknown) => void) | undefined };
+    const original = scope.reportError;
+    scope.reportError = (error) => reported.push(error);
+    try {
+      const boom = new Error('boom');
+      for (const key of [1, 2]) {
+        table.add(
+          key,
+          () => {
+            throw boom;
+          },
+          () => {
+            throw boom;
+          },
+        );
+        const after = waiter(log, `after${key}`);
+        table.add(key, after.resolve, after.reject);
+      }
+      table.resolve(1, 9);
+      table.reject(2, () => 'gone');
+      t.deepEqual(log, ['after1:resolved:9', 'after2:rejected:gone'], 'later waiters settled');
+      t.deepEqual(reported, [boom, boom], 'each throw was reported');
+      t.equal(table.size, 0, 'both keys were forgotten');
+    } finally {
+      scope.reportError = original;
+    }
+  });
 });

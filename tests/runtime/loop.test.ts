@@ -7,6 +7,7 @@ import * as backend from 'internal:runtime/loop-backend';
 import * as fileBindings from 'internal:file/bindings';
 import { timespecParts } from 'internal:runtime/clock';
 import * as sock from 'fino:net/socket';
+import { closeFd as closeSpawnFd } from 'internal:process/spawn';
 import { FdReader } from 'fino:stream';
 import { pid } from 'fino:process';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
@@ -403,6 +404,41 @@ describe('I/O watchers', () => {
       closeAll(client, server, peer);
     }
   });
+  it('an FdReader abort or close withdraws only its own wait', async (t) => {
+    const { server, client, peer } = connectedPair();
+    const reader = new FdReader(peer, () => {});
+    let other: unknown = 'pending';
+    loop.readable(peer).then(
+      (available) => {
+        other = available;
+      },
+      (error: unknown) => {
+        other = error;
+      },
+    );
+    try {
+      const controller = new AbortController();
+      const aborted = reader.read({ signal: controller.signal });
+      await loop.timeout(5);
+      controller.abort(new Error('stop'));
+      await t.rejects(
+        () => aborted,
+        (error) => (error as Error).message === 'stop',
+        'abort rejects the read with the signal reason',
+      );
+      const parked = reader.read();
+      await loop.timeout(5);
+      await reader.close();
+      t.equal((await parked).done, true, 'close ends the parked read with end of stream');
+      t.equal(other, 'pending', 'another waiter on the descriptor keeps its watch');
+      sock.send(client, encodeUtf8('x'), 0);
+      await loop.readable(peer);
+      await Promise.resolve();
+      t.equal(typeof other, 'number', 'and still wakes on readiness');
+    } finally {
+      closeAll(client, server, peer);
+    }
+  });
   it(
     'removeProc settles a pending proc() waiter with ReadinessWithdrawnError',
     { skip: !fileBindings.isDarwin && 'proc() is macOS-only' },
@@ -482,6 +518,26 @@ describe('I/O watchers', () => {
     }
     wait(Promise.resolve());
     t.ok(staleOutcome instanceof loop.ReadinessWithdrawnError, 'the stale watch never resolved');
+  });
+  it('descriptor closers withdraw pending watches through closeWatched', async (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
+    for (const [name, close] of [
+      [
+        'closeWatched',
+        (fd: number) => loop.closeWatched(fd, (n) => fileBindings.lib.symbols.close(n)),
+      ],
+      ['spawn closeFd', closeSpawnFd],
+    ] as const) {
+      const { fd } = listenOnEphemeralPort();
+      const pending = loop.readable(fd);
+      close(fd);
+      await t.rejects(
+        () => pending,
+        (error) => error instanceof loop.ReadinessWithdrawnError,
+        `${name} withdrew the waiter before closing`,
+      );
+      t.equal(loop._activeHandleCounts().reads, readsBefore, `${name} left no read registered`);
+    }
   });
   it('concurrent readable() waiters on one fd all resolve', (t) => {
     const { server, client, peer } = connectedPair();
