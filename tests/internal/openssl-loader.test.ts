@@ -195,28 +195,6 @@ export function dlopen(path, definitions) {
     );
   });
 
-  it('does not borrow QUIC symbols from another TLS library candidate', async (t) => {
-    await withNativeFixture(
-      'js/internal/openssl.ts',
-      mockHeader +
-        `
-export function dlopen(path, definitions) {
-  if (path === 'ssl-a' && 'OSSL_QUIC_client_thread_method' in definitions) throw Error('no QUIC');
-  return {
-    symbols: { OSSL_QUIC_client_thread_method: () => address(1n), SSL_CTX_new: () => address(2n) },
-    pointers: { SSL_new: address(path === 'ssl-b' ? 3n : 1n), SSL_CTX_new: address(path === 'ssl-b' ? 3n : 1n), EVP_PKEY_free: address(2n) },
-  };
-}
-`,
-      (module) => {
-        t.equal(module.cryptoAvailable, true);
-        t.equal(module.tlsAvailable, true);
-        t.throws(() => module.sslCtxNewQuicClient(), /OpenSSL QUIC SSL not available/);
-      },
-      fixturePaths,
-    );
-  });
-
   it('keeps crypto-only installations available when TLS cannot load', async (t) => {
     await withNativeFixture(
       'js/internal/openssl.ts',
@@ -448,26 +426,12 @@ export function dlopen() {
         events.push('SSL_read');
         return 4;
       },
-      SSL_read_ex: (_ssl, _buf, _len, out) => {
-        events.push('SSL_read_ex');
-        new DataView(out).setBigUint64(0, 3n, true);
-        return 1;
-      },
       SSL_write: () => {
         events.push('SSL_write');
         return 4;
       },
-      SSL_write_ex2: (_ssl, _buf, _len, _flags, out) => {
-        events.push('SSL_write_ex2');
-        new DataView(out).setBigUint64(0, 4n, true);
-        return 1;
-      },
       SSL_shutdown: () => {
         events.push('SSL_shutdown');
-        return 1;
-      },
-      SSL_shutdown_ex: () => {
-        events.push('SSL_shutdown_ex');
         return 1;
       },
     },
@@ -483,11 +447,8 @@ export function dlopen() {
         t.equal(typeof acceptResult, 'number', 'sslAccept returns a synchronous number');
         t.equal(acceptResult, 1);
         t.equal(module.sslRead(ssl, buf, 8), 4);
-        t.equal(module.sslReadEx(ssl, buf), 3);
         t.equal(module.sslWrite(ssl, buf, 8), 4);
-        t.equal(module.sslWriteEx2(ssl, buf, true), 4);
         t.equal(module.sslShutdown(ssl), 1);
-        t.equal(module.sslShutdownQuicRapid(ssl), 1);
         t.deepEqual(ffi.events, [
           'ERR_clear_error',
           'SSL_connect',
@@ -496,15 +457,9 @@ export function dlopen() {
           'ERR_clear_error',
           'SSL_read',
           'ERR_clear_error',
-          'SSL_read_ex',
-          'ERR_clear_error',
           'SSL_write',
           'ERR_clear_error',
-          'SSL_write_ex2',
-          'ERR_clear_error',
           'SSL_shutdown',
-          'ERR_clear_error',
-          'SSL_shutdown_ex',
         ]);
 
         // Stacked errors: getErrorString returns the primary error and drains the rest.

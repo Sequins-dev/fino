@@ -4,8 +4,8 @@
  * Tries to dlopen OpenSSL at module load time. Linux first resolves the
  * statically linked copy from the Fino executable, while other candidates use
  * platform library paths. TLS and crypto symbols resolve through one libssl
- * dependency graph; optional QUIC symbols must use that same instance. Sets
- * `cryptoAvailable` and `tlsAvailable` flags on success/failure. Callers (fino:crypto, fino:tls) check these flags and throw
+ * dependency graph. Sets `cryptoAvailable` and `tlsAvailable` flags on
+ * success/failure. Callers (fino:crypto, fino:tls) check these flags and throw
  * descriptive errors if unavailable.
  *
  * This is an internal module — only fino:* built-ins may import it.
@@ -592,16 +592,8 @@ const _sslSymbols = {
     parameters: ['pointer', 'buffer', 'i32'],
     result: 'i32',
   },
-  SSL_read_ex: {
-    parameters: ['pointer', 'buffer', 'usize', 'buffer'],
-    result: 'i32',
-  },
   SSL_shutdown: {
     parameters: ['pointer'],
-    result: 'i32',
-  },
-  SSL_shutdown_ex: {
-    parameters: ['pointer', 'u64', 'pointer', 'usize'],
     result: 'i32',
   },
   SSL_get_error: {
@@ -789,81 +781,12 @@ const _sslSymbols = {
     result: 'i32',
   },
 } satisfies NativeSymbolMap;
-const _sslQuicSymbols = {
-  ..._sslSymbols,
-  OSSL_QUIC_client_thread_method: {
-    parameters: [],
-    result: 'pointer',
-  },
-  OSSL_QUIC_server_method: {
-    parameters: [],
-    result: 'pointer',
-  },
-  SSL_write_ex2: {
-    parameters: ['pointer', 'buffer', 'usize', 'u64', 'buffer'],
-    result: 'i32',
-  },
-  SSL_handle_events: {
-    parameters: ['pointer'],
-    result: 'i32',
-    async: true,
-  },
-  SSL_set_blocking_mode: {
-    parameters: ['pointer', 'i32'],
-    result: 'i32',
-  },
-  SSL_new_listener: {
-    parameters: ['pointer', 'u64'],
-    result: 'pointer',
-  },
-  SSL_listen: {
-    parameters: ['pointer'],
-    result: 'i32',
-  },
-  SSL_accept_connection: {
-    parameters: ['pointer', 'u64'],
-    result: 'pointer',
-  },
-  SSL_get_accept_connection_queue_len: {
-    parameters: ['pointer'],
-    result: 'usize',
-  },
-  SSL_set_default_stream_mode: {
-    parameters: ['pointer', 'u32'],
-    result: 'i32',
-  },
-  SSL_set_incoming_stream_policy: {
-    parameters: ['pointer', 'i32', 'u64'],
-    result: 'i32',
-  },
-  SSL_new_stream: {
-    parameters: ['pointer', 'u64'],
-    result: 'pointer',
-  },
-  SSL_accept_stream: {
-    parameters: ['pointer', 'u64'],
-    result: 'pointer',
-  },
-  SSL_get_accept_stream_queue_len: {
-    parameters: ['pointer'],
-    result: 'usize',
-  },
-  SSL_get_stream_id: {
-    parameters: ['pointer'],
-    result: 'u64',
-  },
-  SSL_stream_conclude: {
-    parameters: ['pointer', 'u64'],
-    result: 'i32',
-  },
-} satisfies NativeSymbolMap;
 const SSL_CTRL_SET_GROUPS_LIST = 92;
 // ---------------------------------------------------------------------------
 // Library loading
 // ---------------------------------------------------------------------------
 type CryptoLibrary = DynamicLibrary<typeof _cryptoSymbols>;
 type SslLibrary = DynamicLibrary<typeof _sslSymbols>;
-type SslQuicLibrary = DynamicLibrary<typeof _sslQuicSymbols>;
 function _tryOpen<TSymbols extends NativeSymbolMap>(
   paths: LibraryCandidate[],
   symbols: TSymbols,
@@ -876,26 +799,20 @@ function _samePointer(left: ArrayBuffer, right: ArrayBuffer): boolean {
 function _loadLibraries(): {
   crypto: CryptoLibrary | null;
   ssl: SslLibrary | null;
-  quic: SslQuicLibrary | null;
 } {
   const tls = loadFirst(_sslPaths, (path) => {
     // Resolve crypto through libssl's dependency graph, keeping opaque keys,
     // certificates, contexts, and sessions in the same OpenSSL instance.
     const library = dlopen(path, { ..._cryptoSymbols, ..._sslSymbols });
-    const quic = _tryOpen([path], _sslQuicSymbols);
     return {
       crypto: library,
       ssl: library,
-      quic:
-        quic !== null && _samePointer(quic.pointers.SSL_CTX_new, library.pointers.SSL_CTX_new)
-          ? quic
-          : null,
     };
   });
   if (tls !== null) return tls.value;
-  return { crypto: _tryOpen(_cryptoPaths, _cryptoSymbols), ssl: null, quic: null };
+  return { crypto: _tryOpen(_cryptoPaths, _cryptoSymbols), ssl: null };
 }
-const { crypto: _libcrypto, ssl: _libssl, quic: _libsslQuic } = _loadLibraries();
+const { crypto: _libcrypto, ssl: _libssl } = _loadLibraries();
 
 /**
  * Check whether a native extension uses this Realm's OpenSSL instance.
@@ -968,10 +885,6 @@ function _requireCrypto(): CryptoLibrary {
 function _requireSsl(): SslLibrary {
   if (_libssl === null) throw new Error('OpenSSL SSL not available');
   return _libssl;
-}
-function _requireSslQuic(): SslQuicLibrary {
-  if (_libsslQuic === null) throw new Error('OpenSSL QUIC SSL not available');
-  return _libsslQuic;
 }
 function _clearErrorQueue(): void {
   _libcrypto?.symbols.ERR_clear_error?.();
@@ -3237,64 +3150,6 @@ export function sslCtxNewServer(): object {
   return ctx;
 }
 /**
- * Create a client QUIC context using OpenSSL's thread-assisted QUIC method.
- *
- * The context is owning and must be freed with `sslCtxFree()`. OpenSSL requires
- * ALPN for QUIC; callers should configure protocols before connecting. Requires
- * the QUIC-capable libssl (OpenSSL 3.5+); throws `OpenSSL QUIC SSL not available`
- * otherwise.
- *
- * ```ts no_run
- * import { sslCtxNewQuicClient, sslCtxSetAlpnProtos, sslCtxFree } from 'internal:openssl';
- * const ctx = sslCtxNewQuicClient();
- * sslCtxSetAlpnProtos(ctx, ['h3']);
- * // ... open a QUIC connection with this context ...
- * sslCtxFree(ctx);
- * ```
- *
- * @internal
- */
-export function sslCtxNewQuicClient(): object {
-  const lib = _requireSslQuic();
-  const method = lib.symbols.OSSL_QUIC_client_thread_method();
-  const ctx = lib.symbols.SSL_CTX_new(method);
-  if (ctx === null)
-    throw new Error('SSL_CTX_new(OSSL_QUIC_client_thread_method) failed: ' + getErrorString());
-  return ctx;
-}
-/**
- * Create a server QUIC context using OpenSSL's QUIC listener method.
- *
- * The context is owning and must be freed with `sslCtxFree()`. Load a
- * certificate/key pair and install a server ALPN callback before listening.
- * Requires the QUIC-capable libssl (OpenSSL 3.5+); throws
- * `OpenSSL QUIC SSL not available` otherwise.
- *
- * ```ts no_run
- * import {
- *   sslCtxNewQuicServer, sslCtxUseCertKey, sslCtxSetAlpnServerProtos,
- *   sslNewListener, sslListen, sslCtxFree,
- * } from 'internal:openssl';
- * const ctx = sslCtxNewQuicServer();
- * sslCtxUseCertKey(ctx, '/etc/tls/cert.pem', '/etc/tls/key.pem');
- * const alpnCb = sslCtxSetAlpnServerProtos(ctx, ['h3']);
- * const listener = sslNewListener(ctx);
- * sslListen(listener);
- * // ... accept connections ...
- * sslCtxFree(ctx);
- * ```
- *
- * @internal
- */
-export function sslCtxNewQuicServer(): object {
-  const lib = _requireSslQuic();
-  const method = lib.symbols.OSSL_QUIC_server_method();
-  const ctx = lib.symbols.SSL_CTX_new(method);
-  if (ctx === null)
-    throw new Error('SSL_CTX_new(OSSL_QUIC_server_method) failed: ' + getErrorString());
-  return ctx;
-}
-/**
  * Load a PEM certificate chain and private key into an existing SSL context.
  *
  * Both paths must reference PEM files. The certificate chain, the private key,
@@ -3451,8 +3306,8 @@ export function sslCtxSetAlpnProtos(ctx: object, protocols: string[]): void {
  * `TypeError` on an empty list and an `Error` if OpenSSL rejects a name.
  *
  * ```ts no_run
- * import { sslCtxNewQuicClient, sslCtxSetCipherSuites, sslCtxFree } from 'internal:openssl';
- * const ctx = sslCtxNewQuicClient();
+ * import { sslCtxNewClient, sslCtxSetCipherSuites, sslCtxFree } from 'internal:openssl';
+ * const ctx = sslCtxNewClient();
  * sslCtxSetCipherSuites(ctx, ['TLS_AES_128_GCM_SHA256', 'TLS_CHACHA20_POLY1305_SHA256']);
  * sslCtxFree(ctx);
  * ```
@@ -4389,239 +4244,6 @@ export function sslSetAppData(ssl: object, data: ArrayBuffer | null = null): voi
   }
 }
 /**
- * Default-stream mode passed to `SSL_set_default_stream_mode` to disable the
- * implicit default QUIC stream. Applied by `sslUseQuicMultiStreamMode()`.
- *
- * @internal
- */
-export const SSL_DEFAULT_STREAM_MODE_NONE = 0;
-/**
- * Incoming-stream policy value that makes a QUIC connection accept peer-initiated
- * streams. Applied by `sslUseQuicMultiStreamMode()`.
- *
- * @internal
- */
-export const SSL_INCOMING_STREAM_POLICY_ACCEPT = 1;
-/**
- * Flag for `SSL_accept_connection` requesting a non-blocking accept that returns
- * `null` instead of waiting. Used by `sslAcceptConnectionNoBlock()`.
- *
- * @internal
- */
-export const SSL_ACCEPT_CONNECTION_NO_BLOCK = 1;
-/**
- * `SSL_new_stream` flag selecting a unidirectional (send-only) QUIC stream.
- * Combined with the no-block flag by `sslNewQuicStream()`.
- *
- * @internal
- */
-export const SSL_STREAM_FLAG_UNI = 1;
-/**
- * `SSL_new_stream` flag requesting non-blocking stream creation. Always set by
- * `sslNewQuicStream()`.
- *
- * @internal
- */
-export const SSL_STREAM_FLAG_NO_BLOCK = 2;
-/**
- * Flag for `SSL_accept_stream` requesting a non-blocking accept that returns
- * `null` when no stream is queued. Used by `sslAcceptStreamNoBlock()`.
- *
- * @internal
- */
-export const SSL_ACCEPT_STREAM_NO_BLOCK = 1;
-/**
- * `SSL_accept_stream` selector bit for unidirectional streams.
- *
- * @internal
- */
-export const SSL_ACCEPT_STREAM_UNI = 2;
-/**
- * `SSL_accept_stream` selector bit for bidirectional streams.
- *
- * @internal
- */
-export const SSL_ACCEPT_STREAM_BIDI = 4;
-/**
- * `SSL_write_ex2` flag that concludes (sends FIN on) the stream after the write.
- * Set by `sslWriteEx2()` when its `conclude` argument is `true`.
- *
- * @internal
- */
-export const SSL_WRITE_FLAG_CONCLUDE = 1;
-/**
- * `SSL_shutdown_ex` flag for a rapid QUIC connection close with no draining.
- * Used by `sslShutdownQuicRapid()`.
- *
- * @internal
- */
-export const SSL_SHUTDOWN_FLAG_RAPID = 1;
-/**
- * Create an owning OpenSSL QUIC listener from a QUIC server context.
- *
- * The listener is the top of the QUIC server object tree: it accepts connections,
- * which in turn yield streams. Free it with `sslFree()`. Requires the QUIC-capable
- * libssl; throws `OpenSSL QUIC SSL not available`, and throws on allocation
- * failure.
- *
- * ```ts no_run
- * import { sslCtxNewQuicServer, sslNewListener, sslListen, sslFree, sslCtxFree } from 'internal:openssl';
- * const ctx = sslCtxNewQuicServer();
- * const listener = sslNewListener(ctx);
- * sslListen(listener);
- * sslFree(listener);
- * sslCtxFree(ctx);
- * ```
- *
- * @internal
- */
-export function sslNewListener(ctx: object): object {
-  const ssl = _requireSslQuic().symbols.SSL_new_listener(ctx, 0);
-  if (ssl === null) throw new Error('SSL_new_listener failed: ' + getErrorString());
-  return ssl;
-}
-/**
- * Begin listening for QUIC connections on a listener object.
- *
- * Transitions a listener created by `sslNewListener()` into the accepting state;
- * call it once before polling with `sslAcceptConnectionNoBlock()`. Throws if
- * libssl QUIC is unavailable or OpenSSL fails to start listening.
- *
- * ```ts no_run
- * import { sslNewListener, sslListen } from 'internal:openssl';
- * function startListening(ctx: object): object {
- *   const listener = sslNewListener(ctx);
- *   sslListen(listener);
- *   return listener;
- * }
- * ```
- *
- * @internal
- */
-export function sslListen(listener: object): void {
-  if (_requireSslQuic().symbols.SSL_listen(listener) !== 1) {
-    throw new Error('SSL_listen failed: ' + getErrorString());
-  }
-}
-/**
- * Accept one queued QUIC connection from a listener without blocking.
- *
- * Returns an owning connection `SSL*` when one is ready, or `null` when the
- * accept queue is empty. Drive it from the event loop, freeing each accepted
- * connection with `sslFree()` when done. Because it never blocks, pair it with
- * `sslGetAcceptConnectionQueueLen()` to drain all pending connections per wakeup.
- *
- * ```ts no_run
- * import { sslAcceptConnectionNoBlock, sslGetAcceptConnectionQueueLen } from 'internal:openssl';
- * function drainConnections(listener: object): object[] {
- *   const conns: object[] = [];
- *   while (sslGetAcceptConnectionQueueLen(listener) > 0) {
- *     const conn = sslAcceptConnectionNoBlock(listener);
- *     if (conn === null) break;
- *     conns.push(conn);
- *   }
- *   return conns;
- * }
- * ```
- *
- * @internal
- */
-export function sslAcceptConnectionNoBlock(listener: object): object | null {
-  return _requireSslQuic().symbols.SSL_accept_connection(
-    listener,
-    SSL_ACCEPT_CONNECTION_NO_BLOCK,
-  ) as object | null;
-}
-/**
- * Return the number of QUIC connections queued and ready to be accepted.
- *
- * A positive value means `sslAcceptConnectionNoBlock()` will return a connection
- * rather than `null`. Use it to bound an accept-drain loop.
- *
- * ```ts no_run
- * import { sslGetAcceptConnectionQueueLen } from 'internal:openssl';
- * function hasPending(listener: object): boolean {
- *   return sslGetAcceptConnectionQueueLen(listener) > 0;
- * }
- * ```
- *
- * @internal
- */
-export function sslGetAcceptConnectionQueueLen(listener: object): number {
-  return Number(_requireSslQuic().symbols.SSL_get_accept_connection_queue_len(listener));
-}
-/**
- * Open a locally-initiated QUIC stream on a connection.
- *
- * Creates an owning, non-blocking stream `SSL*`; pass `unidirectional` to open a
- * send-only stream instead of the default bidirectional one. Free it with
- * `sslFree()`. Throws if libssl QUIC is unavailable or OpenSSL cannot create the
- * stream.
- *
- * ```ts no_run
- * import { sslNewQuicStream, sslWriteEx2, sslFree } from 'internal:openssl';
- * function sendOnce(conn: object, bytes: Uint8Array) {
- *   const stream = sslNewQuicStream(conn); // bidirectional
- *   sslWriteEx2(stream, bytes, true);      // write and conclude
- *   sslFree(stream);
- * }
- * ```
- *
- * @internal
- */
-export function sslNewQuicStream(conn: object, unidirectional = false): object {
-  const flags = (unidirectional ? SSL_STREAM_FLAG_UNI : 0) | SSL_STREAM_FLAG_NO_BLOCK;
-  const stream = _requireSslQuic().symbols.SSL_new_stream(conn, flags);
-  if (stream === null) throw new Error('SSL_new_stream failed: ' + getErrorString());
-  return stream;
-}
-/**
- * Accept one remote-initiated QUIC stream without blocking.
- *
- * Returns an owning stream `SSL*` opened by the peer, or `null` when none is
- * queued. Requires the connection to be in multi-stream mode (see
- * `sslUseQuicMultiStreamMode()`). Free each accepted stream with `sslFree()`.
- *
- * ```ts no_run
- * import { sslAcceptStreamNoBlock, sslGetStreamId, sslFree } from 'internal:openssl';
- * function acceptStream(conn: object): number | null {
- *   const stream = sslAcceptStreamNoBlock(conn);
- *   if (stream === null) return null;
- *   const id = sslGetStreamId(stream);
- *   sslFree(stream);
- *   return id;
- * }
- * ```
- *
- * @internal
- */
-export function sslAcceptStreamNoBlock(conn: object): object | null {
-  return _requireSslQuic().symbols.SSL_accept_stream(conn, SSL_ACCEPT_STREAM_NO_BLOCK) as
-    | object
-    | null;
-}
-/**
- * Return the QUIC transport stream ID for a stream `SSL*`.
- *
- * The ID is the wire-level identifier; its low bits encode initiator and
- * directionality per RFC 9000. Useful for logging and correlating streams.
- *
- * ```ts no_run
- * import { sslNewQuicStream, sslGetStreamId, sslFree } from 'internal:openssl';
- * function streamId(conn: object): number {
- *   const stream = sslNewQuicStream(conn);
- *   const id = sslGetStreamId(stream);
- *   sslFree(stream);
- *   return id;
- * }
- * ```
- *
- * @internal
- */
-export function sslGetStreamId(stream: object): number {
-  return Number(_requireSslQuic().symbols.SSL_get_stream_id(stream));
-}
-/**
  * Free an owning SSL connection object.
  *
  * The pointer must have been returned by `sslNew()` and must not be used after
@@ -4667,77 +4289,6 @@ export function sslFree(ssl: object): void {
 export function sslSetFd(ssl: object, fd: number): void {
   const rc = _requireSsl().symbols.SSL_set_fd(ssl, fd);
   if (rc !== 1) throw new Error('SSL_set_fd failed');
-}
-/**
- * Configure OpenSSL application-level blocking mode.
- *
- * QUIC network sockets remain nonblocking; this controls whether OpenSSL API
- * calls wait internally. Fino uses nonblocking mode and the JS event loop, so
- * callers set `blocking` to `false` and drive readiness with `sslHandleEvents()`.
- * Throws if libssl QUIC is unavailable or OpenSSL rejects the change.
- *
- * ```ts no_run
- * import { sslSetBlockingMode } from 'internal:openssl';
- * function goNonBlocking(quicSsl: object) {
- *   sslSetBlockingMode(quicSsl, false);
- * }
- * ```
- *
- * @internal
- */
-export function sslSetBlockingMode(ssl: object, blocking: boolean): void {
-  if (_requireSslQuic().symbols.SSL_set_blocking_mode(ssl, blocking ? 1 : 0) !== 1) {
-    throw new Error('SSL_set_blocking_mode failed: ' + getErrorString());
-  }
-}
-/**
- * Switch a QUIC connection to explicit multi-stream operation.
- *
- * Disables OpenSSL's implicit default stream and sets the incoming-stream policy
- * to accept, so every stream — local and remote — is managed explicitly through
- * `sslNewQuicStream()` and `sslAcceptStreamNoBlock()`. Call it once, after the
- * connection is established and before creating or accepting streams. Throws if
- * libssl QUIC is unavailable or either OpenSSL call fails.
- *
- * ```ts no_run
- * import { sslUseQuicMultiStreamMode, sslAcceptStreamNoBlock } from 'internal:openssl';
- * function enableMultiStream(conn: object) {
- *   sslUseQuicMultiStreamMode(conn);
- *   // now sslAcceptStreamNoBlock(conn) returns peer-initiated streams
- * }
- * ```
- *
- * @internal
- */
-export function sslUseQuicMultiStreamMode(ssl: object): void {
-  const lib = _requireSslQuic();
-  if (lib.symbols.SSL_set_default_stream_mode(ssl, SSL_DEFAULT_STREAM_MODE_NONE) !== 1) {
-    throw new Error('SSL_set_default_stream_mode failed: ' + getErrorString());
-  }
-  if (lib.symbols.SSL_set_incoming_stream_policy(ssl, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0) !== 1) {
-    throw new Error('SSL_set_incoming_stream_policy failed: ' + getErrorString());
-  }
-}
-/**
- * Drive OpenSSL QUIC event processing for a listener, connection, or stream.
- *
- * Advances QUIC timers and I/O: it flushes pending packets, processes received
- * datagrams, and services acks and loss detection. Because the underlying symbol
- * is declared `async: true`, the call is offloaded to the blocking pool and
- * returns a `Promise`; await it on each loop wakeup to keep a QUIC endpoint live.
- * Throws if libssl QUIC is unavailable.
- *
- * ```ts no_run
- * import { sslHandleEvents } from 'internal:openssl';
- * async function pump(quicSsl: object) {
- *   await sslHandleEvents(quicSsl);
- * }
- * ```
- *
- * @internal
- */
-export function sslHandleEvents(ssl: object): Promise<number> {
-  return _requireSslQuic().symbols.SSL_handle_events(ssl) as Promise<number>;
 }
 /**
  * Report whether the TLS handshake on an `SSL*` has completed.
@@ -4906,8 +4457,7 @@ export function sslCtxSetAlpnServerProtos(ctx: object, protocols: string[]): obj
  *
  * This returns the raw `SSL_read()` result: positive byte count on success, `0`
  * for graceful close, or a negative value that should be interpreted with
- * `sslGetError()`. The buffer must be at least `len` bytes. For QUIC streams and
- * 64-bit lengths prefer the classified `sslReadEx()`.
+ * `sslGetError()`. The buffer must be at least `len` bytes.
  *
  * ```ts no_run
  * import { sslRead, sslGetError, SSL_ERROR_WANT_READ } from 'internal:openssl';
@@ -4926,39 +4476,6 @@ export function sslRead(ssl: object, buf: ArrayBuffer | ArrayBufferView, len: nu
   const lib = _requireSsl();
   _clearErrorQueue();
   return lib.symbols.SSL_read(ssl, buf, len);
-}
-/**
- * Read decrypted bytes with OpenSSL's `size_t`-based `SSL_read_ex` API.
- *
- * Unlike `sslRead()`, this classifies the outcome instead of returning a raw
- * code: a positive count is the bytes read, `0` signals a graceful stream/EOF
- * close (`SSL_ERROR_ZERO_RETURN`), and `null` means the operation would block
- * (`WANT_READ`/`WANT_WRITE`) and should be retried after the event loop reports
- * readiness. Any other error throws. Used for QUIC streams where 64-bit lengths
- * matter. Reads at most `buf.byteLength` bytes.
- *
- * ```ts no_run
- * import { sslReadEx } from 'internal:openssl';
- * function readChunk(stream: object): Uint8Array | null {
- *   const buf = new ArrayBuffer(4096);
- *   const n = sslReadEx(stream, buf);
- *   if (n === null || n === 0) return null; // would block, or closed
- *   return new Uint8Array(buf, 0, n);
- * }
- * ```
- *
- * @internal
- */
-export function sslReadEx(ssl: object, buf: ArrayBuffer): number | null {
-  const lib = _requireSsl();
-  const out = new ArrayBuffer(8);
-  _clearErrorQueue();
-  const rc = lib.symbols.SSL_read_ex(ssl, buf, buf.byteLength, out);
-  if (rc === 1) return Number(new DataView(out).getBigUint64(0, true));
-  const err = sslGetError(ssl, rc);
-  if (err === SSL_ERROR_ZERO_RETURN) return 0;
-  if (err === SSL_ERROR_WANT_READ || err === SSL_ERROR_WANT_WRITE) return null;
-  throw new Error('SSL_read_ex failed: ' + getErrorString());
 }
 /**
  * Write `len` bytes from `buf` over TLS.
@@ -4984,88 +4501,6 @@ export function sslWrite(ssl: object, buf: Uint8Array | ArrayBuffer, len: number
   const lib = _requireSsl();
   _clearErrorQueue();
   return lib.symbols.SSL_write(ssl, buf, len);
-}
-/**
- * Write bytes to a QUIC stream with an optional concluding FIN.
- *
- * Uses OpenSSL's `SSL_write_ex2`. Returns the number of bytes accepted, or `null`
- * when the write would block (`WANT_READ`/`WANT_WRITE`) and should be retried
- * after the loop reports writability. When `conclude` is `true` the stream's send
- * side is closed after this write (equivalent to a follow-up `sslStreamConclude()`),
- * signalling the peer that no more data will follow. Any other error throws.
- *
- * ```ts no_run
- * import { sslWriteEx2 } from 'internal:openssl';
- * function sendFinal(stream: object, payload: Uint8Array): boolean {
- *   const n = sslWriteEx2(stream, payload, true);
- *   return n === payload.byteLength; // null means retry later
- * }
- * ```
- *
- * @internal
- */
-export function sslWriteEx2(
-  ssl: object,
-  buf: Uint8Array | ArrayBuffer,
-  conclude = false,
-): number | null {
-  const lib = _requireSslQuic();
-  const out = new ArrayBuffer(8);
-  _clearErrorQueue();
-  const rc = lib.symbols.SSL_write_ex2(
-    ssl,
-    buf,
-    buf.byteLength,
-    conclude ? SSL_WRITE_FLAG_CONCLUDE : 0,
-    out,
-  );
-  if (rc === 1) return Number(new DataView(out).getBigUint64(0, true));
-  const err = sslGetError(ssl, rc);
-  if (err === SSL_ERROR_WANT_READ || err === SSL_ERROR_WANT_WRITE) return null;
-  throw new Error('SSL_write_ex2 failed: ' + getErrorString());
-}
-/**
- * Close the sending side of a QUIC stream (send FIN) without writing data.
- *
- * Signals normal end-of-stream so the peer sees EOF; the receive side stays open
- * for a bidirectional stream. Prefer the `conclude` flag of `sslWriteEx2()` when
- * concluding alongside a final write. Throws if libssl QUIC is unavailable or
- * OpenSSL rejects the call.
- *
- * ```ts no_run
- * import { sslStreamConclude } from 'internal:openssl';
- * function finish(stream: object) {
- *   sslStreamConclude(stream);
- * }
- * ```
- *
- * @internal
- */
-export function sslStreamConclude(ssl: object): void {
-  if (_requireSslQuic().symbols.SSL_stream_conclude(ssl, 0) !== 1) {
-    throw new Error('SSL_stream_conclude failed: ' + getErrorString());
-  }
-}
-/**
- * Immediately close a QUIC connection without a draining handshake.
- *
- * Uses the `SSL_SHUTDOWN_FLAG_RAPID` flag so `SSL_shutdown_ex` tears the
- * connection down at once rather than waiting for the peer's acknowledgement —
- * appropriate on error paths or forced teardown. Returns the raw OpenSSL result.
- *
- * ```ts no_run
- * import { sslShutdownQuicRapid } from 'internal:openssl';
- * function forceClose(conn: object) {
- *   sslShutdownQuicRapid(conn);
- * }
- * ```
- *
- * @internal
- */
-export function sslShutdownQuicRapid(ssl: object): number {
-  const lib = _requireSsl();
-  _clearErrorQueue();
-  return lib.symbols.SSL_shutdown_ex(ssl, SSL_SHUTDOWN_FLAG_RAPID, null, 0);
 }
 /**
  * Initiate or continue the TLS shutdown sequence.
