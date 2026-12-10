@@ -3,6 +3,9 @@ import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { cache } from 'fino:cache';
 import { Database, type DatabaseConnection } from 'fino:database';
+import { SqliteBusyError } from 'fino:database/sqlite';
+import { topic } from 'fino:context/topic';
+import type { RetryEvent } from 'fino:retry';
 import { env } from 'fino:process';
 import {
   databaseStore,
@@ -25,6 +28,26 @@ function fakeClock(now = 1_000) {
     clock: { now: () => now },
     advance(ms: number) {
       now += ms;
+    },
+  };
+}
+
+function createWaiter() {
+  const waiters = new Set<() => void>();
+  return {
+    notify() {
+      for (const wake of [...waiters]) wake();
+    },
+    waitFor(predicate: () => boolean): Promise<void> {
+      if (predicate()) return Promise.resolve();
+      return new Promise((resolve) => {
+        const check = () => {
+          if (!predicate()) return;
+          waiters.delete(check);
+          resolve();
+        };
+        waiters.add(check);
+      });
     },
   };
 }
@@ -277,16 +300,44 @@ describe('fino:store', () => {
   it('sqliteStore commits waiting on a lock survive a Realm stall longer than busyTimeoutMs', async (t) => {
     const path = tmpPath();
     const fs = new DiskFileSystem();
-    // Counted wait ~0.2 s against a 1 s timeout; real time ~1.6 s against
-    // the 4 s ceiling: both limits keep wide margins.
-    const left = await sqliteStore({ path, busyTimeoutMs: 1_000 });
-    const right = await sqliteStore({ path, busyTimeoutMs: 1_000 });
+    // Drive the busy clock explicitly so loaded CI runners cannot push wall
+    // time past the 4x real-time ceiling, while still verifying that a stall
+    // longer than busyTimeoutMs (and the store's own transaction backstop)
+    // does not cause either contending commit to give up.
+    let now = 0;
+    let leftClockReads = 0;
+    let rightClockReads = 0;
+    const left = await sqliteStore({
+      path,
+      busyTimeoutMs: 1_000,
+      busyClock: () => {
+        leftClockReads++;
+        return now;
+      },
+    });
+    const right = await sqliteStore({
+      path,
+      busyTimeoutMs: 1_000,
+      busyClock: () => {
+        rightClockReads++;
+        return now;
+      },
+    });
     const { Database: SqliteDatabase } = await import('fino:database/sqlite');
     const holder = await SqliteDatabase.open(path);
+    const waiter = createWaiter();
+    let firstAttempts = 0;
+    const subscription = topic<RetryEvent>('fino:retry').subscribe((event) => {
+      if (event.name === 'fino:database/sqlite') {
+        if (event.attempt === 1) firstAttempts++;
+        waiter.notify();
+      }
+    });
     try {
       await left.set('shared', 0);
       const initial = await left.atomic.getEntry('shared');
       await holder.exec('BEGIN IMMEDIATE');
+      let settled = false;
       const pending = Promise.all([
         left.atomic.commit({
           checks: [{ key: 'shared', ifVersion: initial!.version }],
@@ -297,19 +348,73 @@ describe('fino:store', () => {
           writes: [{ key: 'shared', value: 2 }],
         }),
       ]);
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      // An overloaded CI runner froze this Realm for longer than the stores'
-      // busy timeout while both commits waited; the lock holder was frozen
-      // with it, so the waiters must not give up because of the stall.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_500);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      void pending.then(
+        () => {
+          settled = true;
+          waiter.notify();
+        },
+        () => {
+          settled = true;
+          waiter.notify();
+        },
+      );
+      // Wait until both contenders have observed SQLITE_BUSY and scheduled a retry.
+      await waiter.waitFor(() => settled || firstAttempts >= 2);
+      t.notOk(settled, 'both commits wait on the held write lock');
+      // Simulate a Realm stall longer than busyTimeoutMs while both commits
+      // wait; the lock holder was frozen with it, so the waiters must not give
+      // up because of the stall.
+      const leftBefore = leftClockReads;
+      const rightBefore = rightClockReads;
+      now += 1_500;
+      await waiter.waitFor(
+        () => settled || (leftClockReads > leftBefore && rightClockReads > rightBefore),
+      );
+      t.notOk(settled, 'neither commit gave up after the stall');
       await holder.exec('ROLLBACK');
       const results = await pending;
       t.equal(results.filter(Boolean).length, 1, 'exactly one contender commits');
     } finally {
+      subscription.dispose();
+      if (holder.inTransaction) await holder.exec('ROLLBACK');
       await holder.close();
       await left.close();
       await right.close();
+      try {
+        await fs.unlink(path);
+      } catch {}
+    }
+  });
+
+  it('sqliteStore honors busyTimeoutMs when a lock is never released', async (t) => {
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    let now = 0;
+    const store = await sqliteStore({
+      path,
+      busyTimeoutMs: 200,
+      busyClock: () => now,
+    });
+    const { Database: SqliteDatabase } = await import('fino:database/sqlite');
+    const holder = await SqliteDatabase.open(path);
+    let storeRetries = 0;
+    const subscription = topic<RetryEvent>('fino:retry').subscribe((event) => {
+      if (event.name === 'fino:database/sqlite') now += 50;
+      if (event.name === 'fino:store') storeRetries++;
+    });
+    try {
+      await holder.exec('BEGIN IMMEDIATE');
+      await t.rejects(
+        () => store.atomic.commit({ writes: [{ key: 'locked', value: 1 }] }),
+        SqliteBusyError,
+      );
+      t.equal(now, 200, 'gave up once busyTimeoutMs was exhausted');
+      t.equal(storeRetries, 0, 'store backstop did not extend past busyTimeoutMs');
+    } finally {
+      subscription.dispose();
+      if (holder.inTransaction) await holder.exec('ROLLBACK');
+      await holder.close();
+      await store.close();
       try {
         await fs.unlink(path);
       } catch {}

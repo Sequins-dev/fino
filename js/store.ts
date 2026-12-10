@@ -215,6 +215,13 @@ export interface SqliteStoreOptions extends DatabaseStoreOptions {
    * @internal
    */
   busyTimeoutMs?: number;
+  /**
+   * Clock (in milliseconds) used for SQLite busy-wait accounting. Defaults to
+   * `Date.now`. Separate from `clock`, which controls entry TTL expiry.
+   *
+   * @internal
+   */
+  busyClock?: () => number;
 }
 
 /** Options for opening a PostgreSQL store. */
@@ -246,6 +253,10 @@ type MemoryRecord = {
 
 class StoreCommitConflict extends Error {}
 const STORE_BUSY_TIMEOUT_MS = 5000;
+function normalizeBusyTimeout(value: number | undefined): number {
+  if (value === undefined) return STORE_BUSY_TIMEOUT_MS;
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
 /** Expired rows a database store deletes per committed write. */
 const STORE_SWEEP_PER_WRITE = 8;
 
@@ -543,6 +554,8 @@ interface DatabaseStoreShared {
   readonly codec: StoreCodec;
   readonly clock: StoreClock;
   readonly ownsDb: boolean;
+  readonly busyTimeoutMs: number;
+  readonly busyClock: () => number;
 }
 
 /** SQLITE_BUSY, including its extended codes (the low byte is the primary). */
@@ -573,7 +586,13 @@ class DatabaseStoreImpl implements DatabaseStore {
     };
   }
 
-  static async open(db: DatabaseConnection, options: DatabaseStoreOptions, ownsDb: boolean) {
+  static async open(
+    db: DatabaseConnection,
+    options: DatabaseStoreOptions,
+    ownsDb: boolean,
+    busyTimeoutMs = STORE_BUSY_TIMEOUT_MS,
+    busyClock: () => number = Date.now,
+  ) {
     const dialect = STORE_DIALECTS[db.driver];
     await db.exec(`CREATE TABLE IF NOT EXISTS fino_store_entries (
       namespace TEXT NOT NULL,
@@ -592,6 +611,8 @@ class DatabaseStoreImpl implements DatabaseStore {
         codec: options.codec ?? defaultStoreCodec,
         clock: options.clock ?? defaultClock,
         ownsDb,
+        busyTimeoutMs,
+        busyClock,
       },
       options.namespace ?? 'default',
     );
@@ -699,14 +720,14 @@ class DatabaseStoreImpl implements DatabaseStore {
    * connection itself, statement by statement, under its `busyTimeoutMs`
    * rules. This loop re-runs the whole transaction after a PostgreSQL
    * deadlock or serialization failure, and, as a backstop, after a busy error
-   * the connection did not wait out, while less than 5 s of real time have
-   * passed since the first attempt.
+   * the connection did not wait out, while less than `busyTimeoutMs` (5 s by
+   * default) of real time have passed since the first attempt.
    */
   async #transaction(fn: () => Promise<void>): Promise<void> {
-    const { db, dialect } = this.#shared;
+    const { db, dialect, busyTimeoutMs, busyClock } = this.#shared;
     // Within the exclusive section an open transaction is the caller's own.
     if (db.inTransaction === true) return db.transaction(fn);
-    const deadline = Date.now() + STORE_BUSY_TIMEOUT_MS;
+    const deadline = busyClock() + busyTimeoutMs;
     await retry(
       async () => {
         await db.exec(dialect.begin);
@@ -726,7 +747,7 @@ class DatabaseStoreImpl implements DatabaseStore {
         baseDelayMs: STORE_TRANSACTION_RETRY_MS,
         factor: 1,
         jitter: 'none',
-        retryOn: (error) => (isBusy(error) || dialect.retryable(error)) && Date.now() < deadline,
+        retryOn: (error) => (isBusy(error) || dialect.retryable(error)) && busyClock() < deadline,
       },
     );
   }
@@ -899,13 +920,16 @@ export async function postgresStore(options: PostgresStoreOptions): Promise<Data
 
 /** Open a SQLite store with provider-owned binary serialization and TTL. */
 export async function sqliteStore(options: SqliteStoreOptions): Promise<SqliteStore> {
+  const busyTimeoutMs = normalizeBusyTimeout(options.busyTimeoutMs);
+  const busyClock = options.busyClock ?? Date.now;
   // Reads wait for another connection's lock too, not only transactions.
   const db = await Database.open(options.path, {
     ...(options.fs ? { fs: options.fs } : {}),
-    busyTimeoutMs: options.busyTimeoutMs ?? STORE_BUSY_TIMEOUT_MS,
+    busyTimeoutMs,
+    busyClock,
   });
   try {
-    return await DatabaseStoreImpl.open(db, options, true);
+    return await DatabaseStoreImpl.open(db, options, true, busyTimeoutMs, busyClock);
   } catch (error) {
     await db.close();
     throw error;

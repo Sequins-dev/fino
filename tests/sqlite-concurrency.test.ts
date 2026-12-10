@@ -50,6 +50,26 @@ function track<T>(promise: Promise<T>): { promise: Promise<T>; settled: () => bo
 /** Let several 10 ms busy-retry polls run. */
 const pause = (ms = 60) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+function createWaiter() {
+  const waiters = new Set<() => void>();
+  return {
+    notify() {
+      for (const wake of [...waiters]) wake();
+    },
+    waitFor(predicate: () => boolean): Promise<void> {
+      if (predicate()) return Promise.resolve();
+      return new Promise((resolve) => {
+        const check = () => {
+          if (!predicate()) return;
+          waiters.delete(check);
+          resolve();
+        };
+        waiters.add(check);
+      });
+    },
+  };
+}
+
 function tempPath(): string {
   return `/tmp/fino-sqlite-conc-${Math.floor(Math.random() * 1e9)}.db`;
 }
@@ -463,56 +483,125 @@ describe('sqlite concurrency', () => {
     const path = tempPath();
     await using holder = await Database.open(path);
     await holder.exec('CREATE TABLE t (v INTEGER)');
-    // Margins on both sides: the counted wait (~0.25 s) stays well under
-    // busyTimeoutMs (1 s), and the real time (~1.6 s) well under the 4 s
-    // ceiling, so scheduling noise cannot trip either limit. Counting real
-    // time instead, as before this rule, would fail after 1 s.
-    await using db = await Database.open(path, { busyTimeoutMs: 1_000 });
+    // Drive the busy clock explicitly so CI scheduling stalls cannot push the
+    // real-time ceiling past 4 * busyTimeoutMs while the test runs.
+    let now = 0;
+    await using db = await Database.open(path, {
+      busyTimeoutMs: 1_000,
+      busyClock: () => now,
+    });
+    const waiter = createWaiter();
+    let retries = 0;
+    const subscription = topic<RetryEvent>('fino:retry').subscribe((event) => {
+      if (event.name === 'fino:database/sqlite') {
+        retries++;
+        waiter.notify();
+      }
+    });
     await holder.exec('BEGIN IMMEDIATE');
-    const begin = track(db.exec('BEGIN IMMEDIATE'));
-    await pause(30);
-    // Freeze the whole Realm for longer than the timeout, as an overloaded
-    // runner can: the connection holding the lock cannot run either, so the
-    // stall says nothing about how long the lock is held.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_500);
-    // Let the waiter poll again after the stall and find the lock still held.
-    await pause(100);
-    t.notOk(begin.settled(), 'the stall did not use up busyTimeoutMs');
-    await holder.exec('ROLLBACK');
-    await begin.promise;
-    t.ok(db.inTransaction, 'BEGIN IMMEDIATE succeeded once the lock was released');
-    await db.exec('ROLLBACK');
+    try {
+      const begin = track(db.exec('BEGIN IMMEDIATE'));
+      void begin.promise.then(
+        () => waiter.notify(),
+        () => waiter.notify(),
+      );
+      await waiter.waitFor(() => begin.settled() || retries >= 1);
+      t.notOk(begin.settled(), 'waiter entered busy retries');
+      // Advance the busy clock past busyTimeoutMs in one stall gap (still well
+      // under the 4 s real-time ceiling): counting real time directly would
+      // reject at the next poll, while capped gap counting credits 100 ms.
+      const beforeStall = retries;
+      now += 1_500;
+      await waiter.waitFor(() => begin.settled() || retries > beforeStall);
+      t.notOk(begin.settled(), 'the stall did not use up busyTimeoutMs');
+      await holder.exec('ROLLBACK');
+      await begin.promise;
+      t.ok(db.inTransaction, 'BEGIN IMMEDIATE succeeded once the lock was released');
+      await db.exec('ROLLBACK');
+    } finally {
+      subscription.dispose();
+      if (holder.inTransaction) await holder.exec('ROLLBACK');
+    }
   });
 
   it('gives up after four times busyTimeoutMs of real time however the wait was counted', async (t) => {
     const path = tempPath();
     await using holder = await Database.open(path);
     await holder.exec('CREATE TABLE t (v INTEGER)');
-    await using db = await Database.open(path, { busyTimeoutMs: 300 });
-    // Block this Realm for 1 s after every busy poll: each gap counts only
-    // 100 ms, so the counted wait alone would give up only after three
-    // retries. The 1.2 s ceiling stops it after at most two, and extra
-    // scheduling delay can only make that fewer. The lock stays held.
+    let now = 0;
+    await using db = await Database.open(path, {
+      busyTimeoutMs: 300,
+      busyClock: () => now,
+    });
+    // Jump the busy clock by 1 s after every busy poll: each gap counts only
+    // 100 ms, so the counted wait alone would give up only after three retries.
+    // The 1.2 s ceiling stops it after two retries. The lock stays held.
     let retries = 0;
     const subscription = topic<RetryEvent>('fino:retry').subscribe((event) => {
       if (event.name === 'fino:database/sqlite') {
         retries++;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+        now += 1_000;
       }
     });
     await holder.exec('BEGIN IMMEDIATE');
     try {
-      const started = Date.now();
       await t.rejects(() => db.exec('BEGIN IMMEDIATE'), SqliteBusyError);
-      const elapsed = Date.now() - started;
-      t.ok(elapsed >= 1_200, `did not give up before the 1.2 s ceiling (${elapsed} ms)`);
-      t.ok(
-        retries <= 2,
+      t.ok(now >= 1_200, `did not give up before the 1.2 s ceiling (${now} ms)`);
+      t.equal(
+        retries,
+        2,
         `gave up at the ceiling, before the counted wait ran out (${retries} retries)`,
       );
     } finally {
       subscription.dispose();
       await holder.exec('ROLLBACK');
+    }
+  });
+
+  it('does not charge pre-attempt queueing time against busyTimeoutMs', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER)');
+    let now = 0;
+    await using db = await Database.open(path, {
+      busyTimeoutMs: 200,
+      busyClock: () => now,
+    });
+    const waiter = createWaiter();
+    let retries = 0;
+    const subscription = topic<RetryEvent>('fino:retry').subscribe((event) => {
+      if (event.name === 'fino:database/sqlite') {
+        retries++;
+        waiter.notify();
+      }
+    });
+    await holder.exec('BEGIN IMMEDIATE');
+    let releaseQueue!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    try {
+      const queued = db._serialize(() => gate);
+      const write = track(db.prepare('INSERT INTO t VALUES (1)').run());
+      void write.promise.then(
+        () => waiter.notify(),
+        () => waiter.notify(),
+      );
+      // Time spent waiting behind an earlier operation on this connection
+      // (even past the 4x real-time ceiling) must not consume busyTimeoutMs
+      // before the first attempt actually observes SQLITE_BUSY.
+      now += 1_000;
+      releaseQueue();
+      await queued;
+      await waiter.waitFor(() => write.settled() || retries >= 1);
+      t.notOk(write.settled(), 'pre-attempt queueing did not exhaust busyTimeoutMs');
+      await holder.exec('ROLLBACK');
+      await write.promise;
+      t.equal(Number((await holder.prepare('SELECT count(*) AS n FROM t').get())!.n), 1);
+    } finally {
+      releaseQueue();
+      subscription.dispose();
+      if (holder.inTransaction) await holder.exec('ROLLBACK');
     }
   });
 
