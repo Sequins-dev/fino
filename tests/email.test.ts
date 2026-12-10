@@ -128,4 +128,21 @@ describe('fino:email', () => {
     t.ok(header.includes('bh='), 'body hash is present');
     t.ok(header.includes('b='), 'signature is present');
   });
+
+  it('generates unique cryptographic hex MIME boundaries', (t) => {
+    const boundaries = new Set<string>();
+    for (let i = 0; i < 8; i++) {
+      const rendered = renderMessage({
+        from: 'Ada <ada@example.test>',
+        to: 'ops@example.test',
+        subject: 'Multipart',
+        text: 'plain',
+        html: '<p>html</p>',
+      });
+      const match = /boundary="(fino-[0-9a-f]{32})-alt"/.exec(rendered);
+      t.ok(match !== null, 'generated boundary uses 32 lowercase hex chars');
+      if (match) boundaries.add(match[1]!);
+    }
+    t.equal(boundaries.size, 8, 'generated MIME boundaries are unique');
+  });
 });

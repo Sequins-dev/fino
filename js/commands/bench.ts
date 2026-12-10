@@ -26,6 +26,7 @@
  *
  */
 import { cwd } from '../process.ts';
+import { pathToFileUrl } from '../file/path.ts';
 import { Task } from '../task.ts';
 import { DiskFileSystem } from '../file/fs.ts';
 import { allowInternalForTests } from 'internal:loader-hooks';
@@ -39,10 +40,10 @@ import { allowInternalForTests } from 'internal:loader-hooks';
  */
 function normalizeModuleSpecifier(path: string): string {
   if (path.startsWith('file://')) return path;
-  if (path.startsWith('/')) return `file://${path}`;
-  if (path.startsWith('./') || path.startsWith('../')) return `file://${cwd()}/${path}`;
+  if (path.startsWith('/')) return pathToFileUrl(path);
+  if (path.startsWith('./') || path.startsWith('../')) return pathToFileUrl(`${cwd()}/${path}`);
   if (path.includes(':')) return path;
-  return `file://${cwd()}/./${path}`;
+  return pathToFileUrl(`${cwd()}/./${path}`);
 }
 /**
  * Expand a single CLI argument into benchmark files to import.

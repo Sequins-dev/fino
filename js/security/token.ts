@@ -24,7 +24,6 @@
  */
 import { hmac } from '../internal/openssl.ts';
 import {
-  base64urlDecode,
   base64urlEncode,
   base64urlJson,
   parseBase64urlJson,
@@ -203,9 +202,6 @@ export function verifyToken(
     if (options.purpose !== undefined && payload.purpose !== options.purpose) return null;
     return payload;
   } catch {
-    try {
-      base64urlDecode(parts[0]!);
-    } catch {}
     return null;
   }
 }

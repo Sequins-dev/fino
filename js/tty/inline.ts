@@ -52,6 +52,7 @@ import {
 } from '../internal/tty/bindings.ts';
 import { clipRow, rowToAnsi } from 'fino:tty/frame';
 import type { Frame, Row } from 'fino:tty/frame';
+import { holdSpinnerClock } from 'internal:tty/lower';
 import {
   createTuiInput,
   layout,
@@ -391,6 +392,7 @@ export function renderInline(
   }
 
   const sink: Sink<Frame> = { commit: (tree) => paint(tree) };
+  const releaseSpinnerClock = holdSpinnerClock();
 
   void writeStdout(disableAutoWrap());
 
@@ -400,6 +402,7 @@ export function renderInline(
     stopResize?.();
     stopResize = null;
     input?.close();
+    releaseSpinnerClock();
     // Clear the footer and leave the cursor on the row after the transcript, so
     // the shell prompt lands where the app's output ended.
     let out = resetScrollRegion() + hideCursor();

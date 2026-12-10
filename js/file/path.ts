@@ -76,15 +76,19 @@
  *
  * resolve('/home', 'user', 'docs')  // Path('/home/user/docs')
  * relative('/a/b', '/a/b/c/d')      // Path('c/d')
+ * pathToFileUrl('/tmp/my file.ts')  // 'file:///tmp/my%20file.ts'
+ * fileUrlToPath('file:///tmp/my%20file.ts') // '/tmp/my file.ts'
  * ```
  */
 import { os } from 'internal:process';
+import { encodeUtf8 } from 'internal:encoding';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 const SEP = os === 'windows' ? '\\' : '/';
 const SEP_RE = os === 'windows' ? /[\\/]+/ : /\/+/;
 const IS_ABS_RE = os === 'windows' ? /^(?:[a-zA-Z]:[\\/]|[\\/])/ : /^\//;
+const HEX = '0123456789ABCDEF';
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -588,6 +592,79 @@ export function isAbsolute(p: string | Path): boolean {
  */
 export function relative(from: string | Path, to: string | Path): Path {
   return Path.from(to).relative(from);
+}
+/**
+ * Convert an absolute filesystem path to a `file://` URL string.
+ *
+ * Encodes the path's UTF-8 bytes so spaces, `#`, `?`, `%`, and non-ASCII
+ * segments remain valid URL path characters instead of being parsed as query,
+ * fragment, or invalid escape sequences. Path separators (`/`) and RFC 3986
+ * unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) are left
+ * unencoded.
+ *
+ * Throws a `TypeError` when `path` is not absolute. Call `resolve()` first
+ * when converting a relative path.
+ *
+ * ```ts no_run
+ * import { pathToFileUrl } from 'fino:file/path';
+ *
+ * pathToFileUrl('/tmp/my file#1.ts'); // 'file:///tmp/my%20file%231.ts'
+ * ```
+ */
+export function pathToFileUrl(path: string | Path): string {
+  const raw = String(path);
+  if (!IS_ABS_RE.test(raw)) {
+    throw new TypeError(`pathToFileUrl requires an absolute path: ${raw}`);
+  }
+  const bytes = encodeUtf8(raw);
+  let encoded = 'file://';
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i]!;
+    if (
+      byte === 47 ||
+      (byte >= 48 && byte <= 57) ||
+      (byte >= 65 && byte <= 90) ||
+      (byte >= 97 && byte <= 122) ||
+      byte === 45 ||
+      byte === 46 ||
+      byte === 95 ||
+      byte === 126
+    ) {
+      encoded += String.fromCharCode(byte);
+    } else {
+      encoded += '%' + HEX[byte >> 4] + HEX[byte & 15];
+    }
+  }
+  return encoded;
+}
+/**
+ * Convert a local `file://` URL string or `URL` instance to a filesystem path.
+ *
+ * Percent-encoded UTF-8 sequences in the URL pathname are decoded back into
+ * the filesystem path string. Only empty or `localhost` hosts are accepted.
+ *
+ * Throws a `TypeError` for malformed URLs, non-`file:` schemes, remote hosts,
+ * or paths containing encoded path separators (`%2F`), and a `URIError` for
+ * malformed UTF-8 percent-encodings.
+ *
+ * ```ts no_run
+ * import { fileUrlToPath } from 'fino:file/path';
+ *
+ * fileUrlToPath('file:///tmp/my%20file%231.ts'); // '/tmp/my file#1.ts'
+ * ```
+ */
+export function fileUrlToPath(url: string | URL): string {
+  const parsed = url instanceof URL ? url : new URL(url);
+  if (parsed.protocol !== 'file:') {
+    throw new TypeError(`fileUrlToPath requires a file: URL, got ${parsed.protocol}`);
+  }
+  if (parsed.hostname !== '' && parsed.hostname !== 'localhost') {
+    throw new TypeError(`fileUrlToPath does not support remote host: ${parsed.hostname}`);
+  }
+  if (/%2f/i.test(parsed.pathname)) {
+    throw new TypeError('fileUrlToPath path must not contain encoded path separators');
+  }
+  return decodeURIComponent(parsed.pathname);
 }
 /**
  * Platform path separator used by this module.

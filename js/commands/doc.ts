@@ -38,6 +38,7 @@
  *
  */
 import { DiskFileSystem } from '../file/fs.ts';
+import { pathToFileUrl } from '../file/path.ts';
 import { Task, type TaskContext } from '../task.ts';
 import { cwd } from '../process.ts';
 import {
@@ -52,7 +53,7 @@ import { h, renderStatic, type VNode } from 'fino:ui';
 import { htmlSink, renderToHtml } from 'fino:ui/html';
 import { renderRealmAll } from 'fino:ui/realm';
 import type { PortableValue } from 'fino:ui/portable';
-import { GuideBody, ModuleBody, type DocsNavNode } from './doc/theme.ts';
+import { GuideBody, ModuleBody, relativeHref, type DocsNavNode } from './doc/theme.ts';
 import {
   format as formatTypeScript,
   parse as parseTypeScript,
@@ -509,17 +510,17 @@ async function normalizeDirectoryGlobEntry(path: string, base: string): Promise<
 }
 function normalizeModuleSpecifier(path: string): string {
   if (path.startsWith('file://')) return path;
-  if (path.startsWith('/')) return `file://${path}`;
-  if (path.startsWith('./') || path.startsWith('../')) return `file://${cwd()}/${path}`;
+  if (path.startsWith('/')) return pathToFileUrl(path);
+  if (path.startsWith('./') || path.startsWith('../')) return pathToFileUrl(`${cwd()}/${path}`);
   if (path.includes(':')) return path;
-  return `file://${cwd()}/./${path}`;
+  return pathToFileUrl(`${cwd()}/./${path}`);
 }
 async function expandInput(arg: string): Promise<string[]> {
   const isGlob = arg.includes('*') || arg.includes('?') || arg.includes('{');
   const absolute = normalizePath(arg);
   const dir = !isGlob && (await isDirectory(absolute));
   if (!isGlob && !dir) return [arg];
-  const patterns = dir ? ['**/*.ts', '**/*.ts', '**/*.js', '**/*.mjs'] : [arg];
+  const patterns = dir ? ['**/*.ts', '**/*.js', '**/*.mjs'] : [arg];
   const files: string[] = [];
   for (const pattern of patterns) {
     for await (const entry of fs.glob(pattern, {
@@ -2905,17 +2906,6 @@ function compareGuideWeight(a: SidebarNode, b: SidebarNode): number {
   if (left === undefined) return 1;
   if (right === undefined) return -1;
   return left - right;
-}
-function relativeHref(fromHref: string, toHref: string): string {
-  if (/^[a-z][a-z0-9+.-]*:/i.test(toHref) || toHref.startsWith('#')) return toHref;
-  const fromParts = fromHref.split('/').filter(Boolean);
-  const toParts = toHref.split('/').filter(Boolean);
-  fromParts.pop();
-  while (fromParts.length > 0 && toParts.length > 0 && fromParts[0] === toParts[0]) {
-    fromParts.shift();
-    toParts.shift();
-  }
-  return [...fromParts.map(() => '..'), ...toParts].join('/') || basename(toHref);
 }
 async function readApi(path: string): Promise<ApiDoc> {
   return JSON.parse(await readTextFile(path)) as ApiDoc;

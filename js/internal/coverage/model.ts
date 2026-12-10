@@ -16,7 +16,16 @@
  */
 import { fnv1a64 } from 'fino:bytes/checksum';
 import { DiskFileSystem } from 'fino:file';
-import { dirname, extname, isAbsolute, join, normalize, relative, resolve } from 'fino:file/path';
+import {
+  dirname,
+  extname,
+  fileUrlToPath,
+  isAbsolute,
+  join,
+  normalize,
+  relative,
+  resolve,
+} from 'fino:file/path';
 import { cwd, pid } from '../../process.ts';
 import { setTimeout } from '../../globals/time.ts';
 import { TextDecoder, TextEncoder } from '../../globals/encoding.ts';
@@ -309,23 +318,16 @@ export function coverageMetric(covered: number, total: number): CoverageMetric {
   };
 }
 
-function fileUrlToPath(url: string): string | null {
+function tryFileUrlToPath(url: string): string | null {
   try {
-    const parsed = new URL(url);
-    if (
-      parsed.protocol !== 'file:' ||
-      (parsed.hostname !== '' && parsed.hostname !== 'localhost')
-    ) {
-      return null;
-    }
-    return decodeURIComponent(parsed.pathname);
+    return fileUrlToPath(url);
   } catch {
     return null;
   }
 }
 
 function resolveSourcePath(generatedPath: string, source: string): string | null {
-  if (source.startsWith('file://')) return fileUrlToPath(source);
+  if (source.startsWith('file://')) return tryFileUrlToPath(source);
   if (isAbsolute(source)) return String(normalize(source));
   return String(resolve(dirname(generatedPath), source));
 }
@@ -641,7 +643,7 @@ export async function normalizeCoverageSnapshot(
   const warnings: string[] = [];
   const projectRoot = await canonicalPath(context.run.root);
   for (const script of snapshot.result ?? []) {
-    const rawPath = fileUrlToPath(script.url);
+    const rawPath = tryFileUrlToPath(script.url);
     if (rawPath === null) continue;
     const generatedPath = await canonicalPath(rawPath);
     if (excludedProjectPath(projectRoot, generatedPath)) continue;
@@ -746,7 +748,7 @@ function totalsFor(files: CoverageFile[], realmId?: string): CoverageTotals {
 async function normalizeRealmEntry(root: string, entry: string | null): Promise<string | null> {
   if (entry === null || entry.startsWith('internal:') || entry.startsWith('fino:')) return entry;
   const projectRoot = await canonicalPath(root);
-  const path = entry.startsWith('file://') ? fileUrlToPath(entry) : String(resolve(root, entry));
+  const path = entry.startsWith('file://') ? tryFileUrlToPath(entry) : String(resolve(root, entry));
   if (path === null) return entry;
   return displayPath(projectRoot, await canonicalPath(path));
 }

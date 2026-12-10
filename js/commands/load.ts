@@ -27,6 +27,7 @@
  * ```
  */
 import { DiskFileSystem } from '../file/fs.ts';
+import { pathToFileUrl } from '../file/path.ts';
 import { cwd } from '../process.ts';
 import { parseDurationMs } from 'internal:duration';
 import { formatLoadResult, formatLoadScenarioResult, runLoad, runLoadScenario } from '../load.ts';
@@ -134,27 +135,8 @@ function protocolOption(value: unknown): LoadProtocol {
   throw new TypeError('fino load: --protocol must be h1, h2, or h3');
 }
 
-function fileUrlFromPath(path: string): string {
-  const bytes = new TextEncoder().encode(path);
-  let encoded = '';
-  for (const byte of bytes) {
-    encoded +=
-      byte === 47 ||
-      (byte >= 48 && byte <= 57) ||
-      (byte >= 65 && byte <= 90) ||
-      (byte >= 97 && byte <= 122) ||
-      byte === 45 ||
-      byte === 46 ||
-      byte === 95 ||
-      byte === 126
-        ? String.fromCharCode(byte)
-        : '%' + byte.toString(16).toUpperCase().padStart(2, '0');
-  }
-  return 'file://' + encoded;
-}
-
 async function importScenario(path: string): Promise<LoadScenario> {
-  const mod = (await import(fileUrlFromPath(path))) as { default?: unknown };
+  const mod = (await import(pathToFileUrl(path))) as { default?: unknown };
   const scenario = mod.default as Partial<LoadScenario> | undefined;
   if (
     typeof scenario !== 'object' ||

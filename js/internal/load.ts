@@ -1113,26 +1113,6 @@ function scenarioMetricResults(
   );
 }
 
-function scenarioRateAt(
-  rate: LoadRate,
-  durationMs: number | null,
-  sessions: number | null,
-  start: number,
-  scheduledAt: number,
-  sequence: number,
-): number {
-  if (typeof rate === 'number') return rate;
-  const progress =
-    sessions !== null
-      ? sessions <= 1
-        ? 1
-        : Math.min(1, sequence / (sessions - 1))
-      : durationMs === null
-        ? 0
-        : Math.min(1, Math.max(0, (scheduledAt - start) / durationMs));
-  return rate.start + (rate.end - rate.start) * progress;
-}
-
 /** Execute a bounded public `LoadScenario`. @internal */
 export async function runLoadScenarioEngine(
   scenario: LoadScenario,
@@ -1254,7 +1234,7 @@ export async function runLoadScenarioEngine(
             now: () => performance.now(),
             sleep: sleeper.sleep,
             rateAt: (scheduledAt, sequence) =>
-              scenarioRateAt(
+              rateAt(
                 options.rate!,
                 options.durationMs,
                 options.sessions,

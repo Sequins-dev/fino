@@ -48,8 +48,8 @@
  * - SMTP AUTH: https://www.rfc-editor.org/rfc/rfc4954
  * - DKIM: https://www.rfc-editor.org/rfc/rfc6376
  */
-import { encodeBase64 } from 'fino:bytes';
-import { hmac, digest } from './internal/openssl.ts';
+import { encodeBase64, encodeHex } from 'fino:bytes';
+import { hmac, digest, randBytes } from './internal/openssl.ts';
 import { topic } from 'fino:context/topic';
 import type { Socket } from 'fino:net/socket';
 import type { TlsSocket } from 'fino:net/tls';
@@ -235,6 +235,12 @@ const CONTENT_TYPE = new RegExp(
   `^${TOKEN}/${TOKEN}(?:[ \\t]*;[ \\t]*${TOKEN}=(?:${TOKEN}|"[^"\\\\\\r\\n]*"))*$`,
 );
 
+function createMimeBoundary(): string {
+  const bytes = new ArrayBuffer(16);
+  randBytes(bytes, 16);
+  return `fino-${encodeHex(new Uint8Array(bytes))}`;
+}
+
 /** A text body part: as-is when 7-bit safe, otherwise quoted-printable. */
 function textPart(subtype: 'plain' | 'html', content: string): string {
   const [encoding, body] = is7bitSafe(content)
@@ -289,7 +295,7 @@ export function renderMessage(message: EmailMessage): string {
   if (message.boundary !== undefined && !BOUNDARY.test(message.boundary)) {
     throw new Error('Invalid MIME boundary');
   }
-  const boundary = message.boundary ?? `fino-${Math.random().toString(36).slice(2)}`;
+  const boundary = message.boundary ?? createMimeBoundary();
   const headers = [
     `From: ${formatMailbox(message.from)}`,
     `To: ${list(message.to).map(formatMailbox).join(',\r\n ')}`,
