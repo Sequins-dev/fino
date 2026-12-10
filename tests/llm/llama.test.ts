@@ -13,7 +13,7 @@ import { fromF16Bits, toF16Bits } from 'internal:tensor/dtype';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { UnsupportedModelError } from 'internal:llm/errors';
 import { ggufModelSpec } from 'internal:llm/gguf-spec';
-import { LlamaModel } from 'internal:llm/llama';
+import { DecoderModel as LlamaModel } from 'internal:llm/decoder';
 import type { ModelSpec } from 'internal:llm/spec';
 import { buildModel, type Fixture, type Shape } from './fixtures/tiny-model.ts';
 

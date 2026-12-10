@@ -5,8 +5,9 @@
  */
 import { describe, it } from 'fino:test/test';
 import { h2Available, h2Version } from '../../js/net/http/h2.ts';
-import { H2ClientDriver } from '../../js/internal/net/http/h2/client.ts';
+import { createPoolEntry } from '../../js/internal/net/http/pool.ts';
 import { Nghttp2Session } from '../../js/internal/net/http/h2/session.ts';
+import { Request as WireRequest } from 'internal:net/http/wire';
 import { serveHttp } from 'fino:net/http/server';
 // A second module instance of the HTTP primitives (relative import), distinct
 // from the builtin the server itself uses.
@@ -644,41 +645,50 @@ describe('H2 server — request bodies', () => {
   });
 });
 // ---------------------------------------------------------------------------
-// Step 12 — H2ClientDriver
+// Step 12 — H2 pooled client entry
 // ---------------------------------------------------------------------------
-const _h2Client = new H2ClientDriver();
-async function h2ClientFetch(
-  port: number,
-  path: string,
-  method = 'GET',
-  body?: string,
-): Promise<Response> {
+async function openH2ClientEntry(port: number) {
   const sock = await Socket.connect({
     family: 'ipv4',
     ip: '127.0.0.1',
     port,
   });
   const [reader, writer] = sock.split();
-  const url = `http://127.0.0.1:${port}${path}`;
-  const reqBody = body !== undefined ? _enc.encode(body) : null;
-  const req = new (globalThis as any).Request(url, {
-    method,
-    body: reqBody?.buffer ?? null,
-  });
-  return _h2Client.send(req, reader as any, writer, { signal: null });
+  return createPoolEntry(reader as any, writer);
 }
-describe('H2ClientDriver', () => {
+async function h2ClientFetch(
+  port: number,
+  path: string,
+  method = 'GET',
+  body?: string,
+  headers?: Record<string, string>,
+): Promise<{ res: Response; entry: ReturnType<typeof createPoolEntry> }> {
+  const entry = await openH2ClientEntry(port);
+  const url = `http://127.0.0.1:${port}${path}`;
+  const req = new WireRequest(url, {
+    method,
+    ...(body !== undefined ? { body: _enc.encode(body) } : {}),
+    ...(headers !== undefined ? { headers } : {}),
+  });
+  const res = await entry.send(req);
+  return { res: res as unknown as Response, entry };
+}
+describe('H2 client over pool entry', () => {
   it('h2spec 6.9.1 drains a response body larger than the default flow-control window', async (t) => {
     if (!h2Available) return;
     const body = 'x'.repeat(128 * 1024);
     const server = serveHttp({ port: 0 }, async (_req) => new Response(body));
     const port = server.port;
-    const res = await h2ClientFetch(port, '/');
-    const text = await res.text();
-    await server.close();
-    t.equal(res.status, 200, 'status is 200');
-    t.equal(text.length, body.length, 'entire response body drained');
-    t.equal(text, body, 'response body bytes are intact');
+    const { res, entry } = await h2ClientFetch(port, '/');
+    try {
+      const text = await res.text();
+      t.equal(res.status, 200, 'status is 200');
+      t.equal(text.length, body.length, 'entire response body drained');
+      t.equal(text, body, 'response body bytes are intact');
+    } finally {
+      entry.close();
+      await server.close();
+    }
   });
   it('accepts a Response from another copy of the HTTP module (brand check)', async (t) => {
     if (!h2Available) return;
@@ -690,12 +700,13 @@ describe('H2ClientDriver', () => {
       t.notOk(response instanceof Response, 'fixture really is a foreign Response class');
       return response;
     });
+    const { res, entry } = await h2ClientFetch(server.port, '/');
     try {
-      const res = await h2ClientFetch(server.port, '/');
       t.equal(res.status, 201, 'status is preserved, not replaced by 500');
       t.equal(res.headers.get('x-copy'), 'yes');
       t.equal(await res.text(), 'from a copy');
     } finally {
+      entry.close();
       await server.close();
     }
   });
@@ -714,14 +725,9 @@ describe('H2ClientDriver', () => {
       return new Response(body(), { headers: { 'content-type': 'text/plain' } });
     });
     const port = server.port;
-    const sock = await Socket.connect({
-      family: 'ipv4',
-      ip: '127.0.0.1',
-      port,
-    });
-    const [reader, writer] = sock.split();
-    const req = new (globalThis as any).Request(`http://127.0.0.1:${port}/`);
-    const responsePromise = _h2Client.send(req, reader as any, writer, { signal: null });
+    const entry = await openH2ClientEntry(port);
+    const req = new WireRequest(`http://127.0.0.1:${port}/`);
+    const responsePromise = entry.send(req) as unknown as Promise<Response>;
     let res: Response | null = null;
     let text = '';
     try {
@@ -733,6 +739,7 @@ describe('H2ClientDriver', () => {
     try {
       if (res !== null) text = await res.text();
     } finally {
+      entry.close();
       await server.close();
     }
     t.equal(text, 'first-second', 'body remains readable after early response resolution');
@@ -741,11 +748,15 @@ describe('H2ClientDriver', () => {
     if (!h2Available) return;
     const server = serveHttp({ port: 0 }, async (_req) => new Response('hello from h2 client'));
     const port = server.port;
-    const res = await h2ClientFetch(port, '/');
-    const text = await res.text();
-    await server.close();
-    t.equal(res.status, 200, 'status is 200');
-    t.equal(text, 'hello from h2 client', 'body received correctly');
+    const { res, entry } = await h2ClientFetch(port, '/');
+    try {
+      const text = await res.text();
+      t.equal(res.status, 200, 'status is 200');
+      t.equal(text, 'hello from h2 client', 'body received correctly');
+    } finally {
+      entry.close();
+      await server.close();
+    }
   });
   it('records an http.server span for each HTTP/2 request', async (t) => {
     if (!h2Available) return;
@@ -760,11 +771,12 @@ describe('H2ClientDriver', () => {
       return new Response('traced', { status: 202 });
     };
     const server = serveHttp({ port: 0 }, handler as unknown as Parameters<typeof serveHttp>[1]);
+    const { res, entry } = await h2ClientFetch(server.port, '/orders');
     try {
-      const res = await h2ClientFetch(server.port, '/orders');
       await res.text();
       t.equal(res.status, 202);
     } finally {
+      entry.close();
       await server.close();
     }
     await sdk.flush();
@@ -782,11 +794,15 @@ describe('H2ClientDriver', () => {
       return new Response(`echo:${body}`, { status: 201 });
     });
     const port = server.port;
-    const res = await h2ClientFetch(port, '/', 'POST', 'client-body');
-    const text = await res.text();
-    await server.close();
-    t.equal(res.status, 201, 'status is 201');
-    t.equal(text, 'echo:client-body', 'body echoed correctly');
+    const { res, entry } = await h2ClientFetch(port, '/', 'POST', 'client-body');
+    try {
+      const text = await res.text();
+      t.equal(res.status, 201, 'status is 201');
+      t.equal(text, 'echo:client-body', 'body echoed correctly');
+    } finally {
+      entry.close();
+      await server.close();
+    }
   });
   it('client sends request headers and server receives them', async (t) => {
     if (!h2Available) return;
@@ -796,19 +812,15 @@ describe('H2ClientDriver', () => {
       return new Response('ok');
     });
     const port = server.port;
-    const sock = await Socket.connect({
-      family: 'ipv4',
-      ip: '127.0.0.1',
-      port,
+    const { res, entry } = await h2ClientFetch(port, '/', 'GET', undefined, {
+      'x-custom': 'test-value',
     });
-    const [reader, writer] = sock.split();
-    const url = `http://127.0.0.1:${port}/`;
-    const req = new (globalThis as any).Request(url, {
-      method: 'GET',
-      headers: { 'x-custom': 'test-value' },
-    });
-    await _h2Client.send(req, reader as any, writer, { signal: null });
-    await server.close();
+    try {
+      await res.text();
+    } finally {
+      entry.close();
+      await server.close();
+    }
     t.equal(capturedHeader, 'test-value', 'custom header received by server');
   });
 });
@@ -826,23 +838,19 @@ describe('H2 server — ConnectionTakeover rejection', () => {
       } as any;
     });
     const port = server.port;
-    const sock = await Socket.connect({
-      family: 'ipv4',
-      ip: '127.0.0.1',
-      port,
-    });
-    const [reader, writer] = sock.split();
-    const url = `http://127.0.0.1:${port}/`;
-    const req = new (globalThis as any).Request(url, { method: 'GET' });
+    const entry = await openH2ClientEntry(port);
+    const req = new WireRequest(`http://127.0.0.1:${port}/`, { method: 'GET' });
     let threw = false;
     let errMsg = '';
     try {
-      await _h2Client.send(req, reader as any, writer, { signal: null });
+      await entry.send(req);
     } catch (e) {
       threw = true;
       errMsg = String(e);
+    } finally {
+      entry.close();
+      await server.close();
     }
-    await server.close();
     t.ok(threw, 'send() rejects when server RST_STREAMs');
     // NGHTTP2_INTERNAL_ERROR = 2; onStreamClose fires with that code.
     t.ok(errMsg.includes('error 2'), `error indicates RST_STREAM INTERNAL_ERROR: ${errMsg}`);

@@ -1138,9 +1138,6 @@
       "internal:llm/hf-spec": [
         "./js/internal/llm/hf-spec.ts"
       ],
-      "internal:llm/llama": [
-        "./js/internal/llm/llama.ts"
-      ],
       "internal:llm/registry": [
         "./js/internal/llm/registry.ts"
       ],
@@ -1255,9 +1252,6 @@
       "internal:net/http/h2/bindings": [
         "./js/internal/net/http/h2/bindings.ts"
       ],
-      "internal:net/http/h2/client": [
-        "./js/internal/net/http/h2/client.ts"
-      ],
       "internal:net/http/h2/server": [
         "./js/internal/net/http/h2/server.ts"
       ],
@@ -1269,9 +1263,6 @@
       ],
       "internal:net/http/h3/bindings": [
         "./js/internal/net/http/h3/bindings.ts"
-      ],
-      "internal:net/http/h3/body-queue": [
-        "./js/internal/net/http/h3/body-queue.ts"
       ],
       "internal:net/http/h3/client": [
         "./js/internal/net/http/h3/client.ts"
@@ -1365,9 +1356,6 @@
       ],
       "internal:opentelemetry/exporters": [
         "./js/internal/opentelemetry/exporters.ts"
-      ],
-      "internal:opentelemetry/instrumentations/_runtime-client": [
-        "./js/internal/opentelemetry/instrumentations/_runtime-client.ts"
       ],
       "internal:opentelemetry/instrumentations/_topic-spans": [
         "./js/internal/opentelemetry/instrumentations/_topic-spans.ts"

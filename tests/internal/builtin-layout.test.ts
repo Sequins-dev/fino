@@ -178,7 +178,6 @@ describe('builtin module layout', () => {
       'js/internal/encoding.ts',
       'js/internal/net/dnssec.ts',
       'js/internal/net/http/h3/bindings.ts',
-      'js/internal/net/http/h3/body-queue.ts',
       'js/internal/net/http/h3/client.ts',
       'js/internal/net/http/h3/resolve.ts',
       'js/internal/net/http/h3/server.ts',

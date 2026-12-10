@@ -58,9 +58,8 @@
 import { withAbort } from 'internal:abort';
 import { DEFAULT_MAX_FIELD_SECTION_SIZE, Nghttp3Session, h3FieldSize } from './session.ts';
 import type { H3BodySource, H3SessionCallbacks, H3SessionOptions } from './session.ts';
-import { H3BodyQueue } from './body-queue.ts';
 import { h3Available, NGHTTP3_ERR_CONN_CLOSING, NGHTTP3_H3_REQUEST_CANCELLED } from './bindings.ts';
-import { HttpStreamError } from '../stream.ts';
+import { HttpBodyQueue, HttpStreamError } from '../stream.ts';
 import { QuicStreamEvent } from 'fino:net/quic';
 import type { QuicConnection, QuicStream } from 'fino:net/quic';
 import {
@@ -202,7 +201,7 @@ interface PendingRequest {
   abortCleanup: (() => void) | null;
   status: string;
   responseHeaders: Array<[string, string]>;
-  body: H3BodyQueue;
+  body: HttpBodyQueue;
   trailerHeaders: Array<[string, string]>;
   inTrailers: boolean;
   fieldSectionSize: number;
@@ -425,7 +424,7 @@ export class H3ClientSession {
             abortCleanup: null,
             status: '',
             responseHeaders: [],
-            body: new H3BodyQueue(),
+            body: new HttpBodyQueue(),
             trailerHeaders: [],
             inTrailers: false,
             fieldSectionSize: 0,
@@ -862,7 +861,7 @@ export class H3ClientSession {
         abortCleanup: null,
         status: '',
         responseHeaders: [],
-        body: new H3BodyQueue({
+        body: new HttpBodyQueue({
           maxBufferedBytes: init?.maxBufferedBodyBytes,
           onCancel: (reason) => this.#cancelRequest(sid, reason),
         }),

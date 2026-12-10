@@ -19,7 +19,7 @@
  * names must be lowercase; connection-specific fields (`connection`,
  * `keep-alive`, `transfer-encoding`, `upgrade`, `proxy-connection`) are
  * rejected. A malformed control block yields a `400` without ever reaching the
- * handler. Bodies stream through an `H3BodyQueue` so the handler can consume the
+ * handler. Bodies stream through an `HttpBodyQueue` so the handler can consume the
  * request body incrementally while later frames are still arriving.
  *
  * Beyond plain request/response, the driver understands the `CONNECT` +
@@ -58,7 +58,7 @@
  */
 import { DEFAULT_MAX_FIELD_SECTION_SIZE, Nghttp3Session, h3FieldSize } from './session.ts';
 import type { H3SessionCallbacks, H3SessionOptions } from './session.ts';
-import { H3BodyQueue } from './body-queue.ts';
+import { HttpBodyQueue } from '../stream.ts';
 import {
   abortableBody,
   beginRequest,
@@ -209,7 +209,7 @@ interface H3ServerStream {
   headers: Array<[string, string]>;
   trailerHeaders: Array<[string, string]>;
   inTrailers: boolean;
-  body: H3BodyQueue;
+  body: HttpBodyQueue;
   bodyDone: boolean;
   cancelled: boolean;
   badRequest: boolean;
@@ -253,7 +253,7 @@ function makeStream(streamId: bigint): H3ServerStream {
     headers: [],
     trailerHeaders: [],
     inTrailers: false,
-    body: new H3BodyQueue(),
+    body: new HttpBodyQueue(),
     bodyDone: false,
     cancelled: false,
     badRequest: false,
