@@ -34,7 +34,7 @@
  */
 import { format as formatSource } from '../../format/typescript.ts';
 import { discoverSourceFiles, readSourceFile, writeSourceFile } from './files.ts';
-import { displayPath, formatDiagnostics, ToolFailure, type ToolDiagnostic } from './report.ts';
+import { ToolFailure, type ToolDiagnostic } from './report.ts';
 /**
  * Inputs that control a single `runFormat` invocation.
  *
@@ -79,13 +79,13 @@ export interface RunFormatOptions {
  * `fino fmt: formatted 2 files`, `fino fmt: no changes`, or, in check mode,
  * `fino fmt: 3 files checked`.
  *
- * Throws in three cases, always after printing a human-readable report to
- * stderr first, so `internal/main.ts` exits nonzero via the existing CLI error
- * path: when discovery itself fails, when any input file fails to parse (a
- * diagnostics report is printed and parse errors do not abort the loop early),
- * or — in check mode only — when at least one file would reformat. The thrown
- * `Error` message carries only the aggregate count; the per-file detail lives
- * in the stderr report.
+ * Throws in three cases without writing to stderr directly — callers decide how
+ * to present structured failures (for example human-formatted stderr vs JSON):
+ * when discovery itself fails, when any input file fails to parse (parse errors
+ * are collected in `ToolFailure.diagnostics` without aborting the loop early),
+ * or — in check mode only — when at least one file would reformat (listed in
+ * `ToolFailure.files`). The thrown `ToolFailure` message carries the aggregate
+ * count.
  *
  * ```ts no_run
  * import { runFormat } from 'internal:tooling/format';
@@ -130,14 +130,12 @@ export async function runFormat(options: RunFormatOptions): Promise<string> {
     }
   }
   if (diagnostics.length > 0) {
-    console.error(formatDiagnostics(diagnostics));
     throw new ToolFailure(
       `fino fmt: ${diagnostics.length} error${diagnostics.length === 1 ? '' : 's'}`,
       diagnostics,
     );
   }
   if (options.check && changed.length > 0) {
-    console.error(changed.map((file) => `${displayPath(file)} would reformat`).join('\n'));
     throw new ToolFailure(
       `fino fmt: ${changed.length} file${changed.length === 1 ? '' : 's'} would reformat`,
       [],

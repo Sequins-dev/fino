@@ -27,7 +27,12 @@
  */
 import { Task } from '../task.ts';
 import { runFormat } from '../internal/tooling/format.ts';
-import { toolFailureFields } from '../internal/tooling/report.ts';
+import {
+  displayPath,
+  formatDiagnostics,
+  ToolFailure,
+  toolFailureFields,
+} from '../internal/tooling/report.ts';
 /**
  * The `fmt` command task, mounted as a subcommand by the root Fino CLI.
  *
@@ -93,6 +98,14 @@ const command = new Task({
           diagnostics: failure.diagnostics,
           changed: failure.files,
         });
+      } else if (error instanceof ToolFailure) {
+        if (error.diagnostics.length > 0) {
+          console.error(formatDiagnostics(error.diagnostics));
+        } else if (error.files.length > 0) {
+          console.error(
+            error.files.map((file) => `${displayPath(file)} would reformat`).join('\n'),
+          );
+        }
       }
       throw error;
     }

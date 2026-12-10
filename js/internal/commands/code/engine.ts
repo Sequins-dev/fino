@@ -365,18 +365,97 @@ export function isCodeThread(threadId: string): boolean {
 }
 
 /**
+ * Bound handle for listing, reading, renaming, archiving, and deleting
+ * `fino code` sessions stored in one `AtomicStore`.
+ *
+ * ```ts no_run
+ * const sessions = new CodeSessionStore(store);
+ * const active = await sessions.list({ archived: false });
+ * ```
+ */
+export class CodeSessionStore {
+  readonly #store: AtomicStore;
+
+  /** Bind to an `AtomicStore` holding `fino code` threads and metadata. */
+  constructor(store: AtomicStore) {
+    this.#store = store;
+  }
+
+  /** List `fino code` threads newest first, excluding sub-agent threads. */
+  async list(opts: { archived?: boolean } = {}): Promise<ThreadSummary[]> {
+    const summaries = await listThreadSummaries(this.#store, { archived: opts.archived ?? false });
+    return summaries.filter((summary) => isCodeThread(summary.thread.threadId));
+  }
+
+  /**
+   * The stored conversation of `threadId` as the model sees it; empty when the
+   * thread is unknown or has no history yet.
+   */
+  async loadHistory(threadId: string): Promise<ModelMessage[]> {
+    const thread = await loadConversationThread(this.#store, threadId);
+    if (thread?.historyRevisionId === undefined) return [];
+    const history = await loadConversationHistory(this.#store, thread.historyRevisionId);
+    return history?.render() ?? [];
+  }
+
+  /**
+   * The sub-agent threads of a `fino code` session, oldest first. A sub-agent's
+   * thread id is its session's id, a colon, and its pool id.
+   */
+  async listSubagentThreads(threadId: string): Promise<string[]> {
+    const prefix = `${threadId}:`;
+    return (await listConversationThreads(this.#store))
+      .filter((thread) => thread.threadId.startsWith(prefix))
+      .sort((a, b) => a.createdAt - b.createdAt || a.threadId.localeCompare(b.threadId))
+      .map((thread) => thread.threadId);
+  }
+
+  /** Set a session's title; an empty title clears it. */
+  async rename(threadId: string, title: string): Promise<void> {
+    requireCodeThread(threadId);
+    const trimmed = title.trim();
+    await updateThreadInfo(this.#store, threadId, { title: trimmed === '' ? null : trimmed });
+  }
+
+  /** Archive a session, or restore it with `archived` false. */
+  async archive(threadId: string, archived: boolean): Promise<void> {
+    requireCodeThread(threadId);
+    await updateThreadInfo(this.#store, threadId, { archived });
+  }
+
+  /**
+   * Delete a session from every list: its thread, its metadata, its sub-agent
+   * records, and each sub-agent's thread and metadata. Returns whether the
+   * session existed.
+   */
+  async delete(threadId: string): Promise<boolean> {
+    requireCodeThread(threadId);
+    const children = new Set([
+      ...(await deleteSubagentRecords(this.#store, threadId)),
+      ...(await this.listSubagentThreads(threadId)),
+    ]);
+    for (const child of children) {
+      await deleteConversationThread(this.#store, child);
+      await deleteThreadInfo(this.#store, child);
+    }
+    const existed = await deleteConversationThread(this.#store, threadId);
+    await deleteThreadInfo(this.#store, threadId);
+    return existed;
+  }
+}
+
+/**
  * List `fino code` threads newest first, excluding sub-agent threads.
  *
  * ```ts no_run
  * const sessions = await listCodeSessions(store, { archived: false });
  * ```
  */
-export async function listCodeSessions(
+export function listCodeSessions(
   store: AtomicStore,
   opts: { archived?: boolean } = {},
 ): Promise<ThreadSummary[]> {
-  const summaries = await listThreadSummaries(store, { archived: opts.archived ?? false });
-  return summaries.filter((summary) => isCodeThread(summary.thread.threadId));
+  return new CodeSessionStore(store).list(opts);
 }
 
 /**
@@ -387,14 +466,8 @@ export async function listCodeSessions(
  * const messages = await loadCodeHistory(store, 'code-abc');
  * ```
  */
-export async function loadCodeHistory(
-  store: AtomicStore,
-  threadId: string,
-): Promise<ModelMessage[]> {
-  const thread = await loadConversationThread(store, threadId);
-  if (thread?.historyRevisionId === undefined) return [];
-  const history = await loadConversationHistory(store, thread.historyRevisionId);
-  return history?.render() ?? [];
+export function loadCodeHistory(store: AtomicStore, threadId: string): Promise<ModelMessage[]> {
+  return new CodeSessionStore(store).loadHistory(threadId);
 }
 
 /**
@@ -405,12 +478,8 @@ export async function loadCodeHistory(
  * const children = await listSubagentThreads(store, 'code-abc'); // ['code-abc:sa_1']
  * ```
  */
-export async function listSubagentThreads(store: AtomicStore, threadId: string): Promise<string[]> {
-  const prefix = `${threadId}:`;
-  return (await listConversationThreads(store))
-    .filter((thread) => thread.threadId.startsWith(prefix))
-    .sort((a, b) => a.createdAt - b.createdAt || a.threadId.localeCompare(b.threadId))
-    .map((thread) => thread.threadId);
+export function listSubagentThreads(store: AtomicStore, threadId: string): Promise<string[]> {
+  return new CodeSessionStore(store).listSubagentThreads(threadId);
 }
 
 function requireCodeThread(threadId: string): void {
@@ -426,14 +495,12 @@ function requireCodeThread(threadId: string): void {
  * await renameCodeSession(store, 'code-abc', 'Loader rewrite');
  * ```
  */
-export async function renameCodeSession(
+export function renameCodeSession(
   store: AtomicStore,
   threadId: string,
   title: string,
 ): Promise<void> {
-  requireCodeThread(threadId);
-  const trimmed = title.trim();
-  await updateThreadInfo(store, threadId, { title: trimmed === '' ? null : trimmed });
+  return new CodeSessionStore(store).rename(threadId, title);
 }
 
 /**
@@ -444,13 +511,12 @@ export async function renameCodeSession(
  * await archiveCodeSession(store, 'code-abc', true);
  * ```
  */
-export async function archiveCodeSession(
+export function archiveCodeSession(
   store: AtomicStore,
   threadId: string,
   archived: boolean,
 ): Promise<void> {
-  requireCodeThread(threadId);
-  await updateThreadInfo(store, threadId, { archived });
+  return new CodeSessionStore(store).archive(threadId, archived);
 }
 
 /**
@@ -466,19 +532,8 @@ export async function archiveCodeSession(
  * await deleteCodeSession(store, 'code-abc');
  * ```
  */
-export async function deleteCodeSession(store: AtomicStore, threadId: string): Promise<boolean> {
-  requireCodeThread(threadId);
-  const children = new Set([
-    ...(await deleteSubagentRecords(store, threadId)),
-    ...(await listSubagentThreads(store, threadId)),
-  ]);
-  for (const child of children) {
-    await deleteConversationThread(store, child);
-    await deleteThreadInfo(store, child);
-  }
-  const existed = await deleteConversationThread(store, threadId);
-  await deleteThreadInfo(store, threadId);
-  return existed;
+export function deleteCodeSession(store: AtomicStore, threadId: string): Promise<boolean> {
+  return new CodeSessionStore(store).delete(threadId);
 }
 
 function newThreadId(): string {

@@ -1,6 +1,8 @@
 import { describe, it } from 'fino:test/test';
 import { memoryStore, sqliteStore } from 'fino:store';
 import {
+  ViewStateStore,
+  ViewVersionConflictError,
   loadViewState,
   saveViewState,
   sweepViewState,
@@ -71,5 +73,31 @@ describe('fino:ui/web/state', () => {
   it('rejects non-JSON snapshot data by key', async (t) => {
     const store = memoryStore();
     await t.rejects(() => saveViewState(store, snapshot({ data: { bad: undefined } })), /bad/);
+  });
+
+  it('supports ViewStateStore methods for load, save, history, delete, and sweep', async (t) => {
+    const views = new ViewStateStore(memoryStore());
+    const now = Date.now();
+    await views.save(snapshot({ viewId: 'v-class', version: 0, expiresAt: now + 60_000 }));
+    await views.save(
+      snapshot({ viewId: 'v-class', version: 1, data: { count: 1 }, expiresAt: now + 60_000 }),
+      { expectVersion: 0 },
+    );
+    await t.rejects(
+      () => views.save(snapshot({ viewId: 'v-class', version: 2 }), { expectVersion: 0 }),
+      ViewVersionConflictError,
+    );
+    t.equal((await views.load('v-class'))?.version, 1);
+    t.deepEqual(
+      (await views.history('v-class', { limit: 1 })).map((s) => s.version),
+      [1],
+    );
+    await views.delete('v-class');
+    t.equal(await views.load('v-class'), null);
+    t.deepEqual(await views.history('v-class'), []);
+
+    await views.save(snapshot({ viewId: 'v-exp', version: 0, expiresAt: now - 10 }));
+    t.equal(await views.sweep(now), 1);
+    t.equal(await views.load('v-exp'), null);
   });
 });

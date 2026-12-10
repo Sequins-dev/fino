@@ -67,15 +67,6 @@ interface CodeInput {
 const NON_INTERACTIVE_REJECTION =
   'not approved: fino code is running without a terminal; rerun with --auto to allow it';
 
-async function ensureDirectory(fs: DiskFileSystem, path: string): Promise<void> {
-  try {
-    await fs.mkdir(path);
-  } catch (error) {
-    const stat = await fs.stat(path).catch(() => null);
-    if (!stat?.isDirectory()) throw error;
-  }
-}
-
 function storePath(root: string): string {
   return join(root, '.fino', 'code', 'sessions.db').toString();
 }
@@ -83,8 +74,7 @@ function storePath(root: string): string {
 /** Open, creating if needed, the project's store at `<root>/.fino/code/sessions.db`. */
 async function openStore(root: string): Promise<SqliteStore> {
   const fs = new DiskFileSystem();
-  await ensureDirectory(fs, join(root, '.fino').toString());
-  await ensureDirectory(fs, join(root, '.fino', 'code').toString());
+  await fs.mkdirRecursive(join(root, '.fino', 'code'));
   return sqliteStore({ path: storePath(root) });
 }
 

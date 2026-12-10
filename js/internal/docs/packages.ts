@@ -17,27 +17,17 @@
  */
 import { DiskFileSystem } from '../../file/fs.ts';
 import { makeTree } from '../file/tree.ts';
+import { isPackageName, isSafePackageDir, readPackageMap } from 'internal:package-map';
 import { ensureDocsBuild, type DocsBuild } from './cache.ts';
 
+export { isPackageName } from 'internal:package-map';
+
 const fs = new DiskFileSystem();
-const decoder = new TextDecoder();
 const DECLARATION = /\.d\.[cm]?ts$/;
 const SOURCE = /\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/;
 const MINIFIED = /\.min\.[cm]?js$/;
 const README = /^readme\.md$/i;
 const SKIPPED_DIRECTORY = /^(?:node_modules|\..*)$/;
-// An optional scope and a name, neither starting with `.` (a path segment) or
-// `-` (an option, when a name is passed on a command line).
-const PACKAGE_NAME = /^(?:@[a-z0-9_~][a-z0-9._~-]*\/)?[a-z0-9_~][a-z0-9._~-]*$/i;
-
-/**
- * Whether `name` is a package name `installedPackages()` accepts: an optional
- * `@scope/` and a name of letters, digits and `._~-`, neither part starting
- * with `.` or `-`.
- */
-export function isPackageName(name: string): boolean {
-  return PACKAGE_NAME.test(name);
-}
 
 /** One package recorded in `.fino/package-map.json`. */
 export interface InstalledPackage {
@@ -52,38 +42,17 @@ export interface InstalledPackage {
   direct: boolean;
 }
 
-interface PackageMapRecord {
-  name?: unknown;
-  version?: unknown;
-  dir?: unknown;
-}
-
-interface PackageMap {
-  rootDependencies?: Record<string, unknown>;
-  packages?: Record<string, PackageMapRecord>;
-}
-
-/**
- * List the packages installed for the project at `root`, direct dependencies
- * first and each group by id. A project without a package map has none.
- */
 export async function installedPackages(root: string): Promise<InstalledPackage[]> {
   const base = root.replace(/\/+$/, '');
-  let map: PackageMap;
-  try {
-    map = JSON.parse(decoder.decode(await fs.readFile(`${base}/.fino/package-map.json`)));
-  } catch {
-    return [];
-  }
-  const direct = new Set(Object.values(map.rootDependencies ?? {}).map(String));
+  const map = await readPackageMap(base, fs);
+  if (map === null) return [];
+  const direct = new Set(Object.values(map.rootDependencies));
   const out: InstalledPackage[] = [];
-  for (const record of Object.values(map.packages ?? {})) {
+  for (const record of Object.values(map.packages)) {
     const { name, version, dir } = record;
-    if (typeof name !== 'string' || typeof version !== 'string' || typeof dir !== 'string')
-      continue;
     // The map is written by `fino install`; refuse entries that would leave the
     // project, or whose name would leave the staging directory it is copied to.
-    if (dir.startsWith('/') || dir.split('/').includes('..')) continue;
+    if (!isSafePackageDir(dir)) continue;
     if (!isPackageName(name)) continue;
     const id = `${name}@${version}`;
     out.push({ name, version, id, dir: `${base}/${dir}`, direct: direct.has(id) });

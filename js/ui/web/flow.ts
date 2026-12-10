@@ -33,6 +33,7 @@
  * );
  * ```
  */
+import { Context } from 'fino:context';
 import { h, Signal, type VNode } from 'fino:ui';
 import { page, view, ViewActionError } from 'fino:ui/web';
 import type { Handler, HttpContext } from 'fino:net/http/app';
@@ -120,9 +121,9 @@ function withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
 }
 
 // The view render function is synchronous and receives no HttpContext, so the
-// active request is tracked here for the duration of one render, the same way
-// web.ts tracks its current render environment.
-let currentHttp: HttpContext | null = null;
+// active request is bound per async execution frame via `fino:context` so
+// concurrent requests cannot clobber one another across awaits.
+const currentHttp = new Context<HttpContext>('fino:ui/web/flow:http');
 
 const flowViews = new Map<string, ReturnType<typeof view>>();
 
@@ -208,7 +209,7 @@ export function flowPage<In, Out>(workflow: Workflow<In, Out>, opts: FlowPageOpt
         },
         render({ state, actions }) {
           const run = state.run.get() as WorkflowState | null;
-          const ctx = currentHttp;
+          const ctx = currentHttp.get() ?? null;
           if (run === null || ctx === null)
             return h('p', { 'data-fi-flow': 'missing' }, 'Workflow run not found');
           return opts.render(ctx, run, actions.advance);
@@ -238,9 +239,8 @@ export function flowPage<In, Out>(workflow: Workflow<In, Out>, opts: FlowPageOpt
       return new Response('Workflow run not found', { status: 404 });
     if (!ownedBy(state, sessionOf(ctx))) return new Response('Forbidden', { status: 403 });
     const wait = awaitedSignal(state);
-    currentHttp = ctx;
-    try {
-      return await page((inner) => {
+    return await currentHttp.runWithValue(ctx, () =>
+      page((inner) => {
         const tree = flowView.mount(inner, {
           runId,
           awaitedStep: wait?.step ?? null,
@@ -248,10 +248,8 @@ export function flowPage<In, Out>(workflow: Workflow<In, Out>, opts: FlowPageOpt
           run: state,
         });
         return tree;
-      })(ctx);
-    } finally {
-      currentHttp = null;
-    }
+      })(ctx),
+    );
   };
 }
 

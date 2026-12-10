@@ -217,35 +217,9 @@ const emptyTotals = (): CoverageTotals => ({
 const compareText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 let runSequence = 0;
 
-async function ensureDirectory(path: string): Promise<void> {
-  if (path === '.' || path === '/') return;
-  try {
-    const stat = await fs.stat(path);
-    if (!stat.isDirectory()) throw new Error(`${path} is not a directory`);
-    return;
-  } catch {
-    const parent = String(dirname(path));
-    if (parent !== path) await ensureDirectory(parent);
-    try {
-      await fs.mkdir(path);
-    } catch {
-      const stat = await fs.stat(path);
-      if (!stat.isDirectory()) throw new Error(`${path} is not a directory`);
-    }
-  }
-}
-
 /** Prepare the filesystem paths and identity for a native run registration. @internal */
 export async function prepareCoverageRun(path: string): Promise<CoverageRunConfig> {
-  if (path.length === 0) throw new Error('--coverage path must not be empty');
-  const root = String(resolve(cwd()));
-  const outputPath = String(resolve(root, path));
-  const outputDirectory = String(dirname(outputPath));
-  await ensureDirectory(outputDirectory);
-  const runId = `${pid}-${Date.now()}-${runSequence++}`;
-  const shardDir = String(join(outputDirectory, `.fino-coverage-${runId}`));
-  await fs.mkdir(shardDir);
-  return { outputPath, shardDir, root, runId, ownerPid: pid };
+  return (await CoverageRun.prepare(path)).config;
 }
 
 /** Split generated source into end-exclusive UTF-16 line ranges. @internal */
@@ -542,67 +516,10 @@ export async function normalizeCoverageSnapshot(
   };
 }
 
-function shardPath(config: CoverageRunConfig, realmId: string): string {
-  return String(join(config.shardDir, `${realmId}.json`));
-}
-
 async function atomicWrite(path: string, value: string, suffix: string): Promise<void> {
   const temporary = `${path}.tmp-${suffix}`;
   await fs.writeFile(temporary, encoder.encode(value));
   await fs.rename(temporary, path);
-}
-
-/** Publish a missing-Realm marker synchronously before native Realm creation. @internal */
-export function writeCoveragePlaceholderSync(
-  config: CoverageRunConfig,
-  realm: CoverageRealm,
-): void {
-  const bytes = encoder.encode(
-    JSON.stringify({
-      realm,
-      files: [],
-      warnings: ['Realm did not submit a final coverage snapshot'],
-    }),
-  );
-  const file = fs.openSync(shardPath(config, realm.id), 'w');
-  try {
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      offset += file.pwriteSync(offset, bytes.subarray(offset));
-    }
-  } finally {
-    file.closeSync();
-  }
-}
-
-/** Atomically replace a Realm's crash placeholder with its final shard. @internal */
-export async function writeCoverageShard(
-  config: CoverageRunConfig,
-  shard: RealmShard,
-): Promise<void> {
-  await atomicWrite(shardPath(config, shard.realm.id), JSON.stringify(shard), shard.realm.id);
-}
-
-async function readShards(config: CoverageRunConfig): Promise<RealmShard[]> {
-  const directory = await fs.dir(config.shardDir);
-  const shards: RealmShard[] = [];
-  for (const entry of await directory.entries()) {
-    if (!entry.name.endsWith('.json')) continue;
-    shards.push(JSON.parse(decoder.decode(await fs.readFile(entry.path))) as RealmShard);
-  }
-  return shards.sort((a, b) => compareText(a.realm.id, b.realm.id));
-}
-
-/** Wait briefly for registered child Realms, leaving crashed ones missing. @internal */
-export async function waitForCoverageShards(config: CoverageRunConfig): Promise<RealmShard[]> {
-  const deadline = Date.now() + 1_000;
-  while (true) {
-    const shards = await readShards(config);
-    if (!shards.some((shard) => shard.realm.status === 'missing') || Date.now() >= deadline) {
-      return shards;
-    }
-    await new Promise<void>((done) => setTimeout(done, 10));
-  }
 }
 
 function totalsFor(files: CoverageFile[], realmId?: string): CoverageTotals {
@@ -626,164 +543,382 @@ async function normalizeRealmEntry(root: string, entry: string | null): Promise<
   return displayPath(projectRoot, await canonicalPath(path));
 }
 
+/**
+ * Stateful handle over a single `CoverageRunConfig`, owning shard file I/O,
+ * waiting, aggregation, cleanup, and final artifact publication.
+ *
+ * @internal
+ */
+export class CoverageRun {
+  readonly config: CoverageRunConfig;
+
+  constructor(config: CoverageRunConfig) {
+    this.config = config;
+  }
+
+  /** Prepare the filesystem paths and identity for a native coverage run. */
+  static async prepare(path: string): Promise<CoverageRun> {
+    if (path.length === 0) throw new Error('--coverage path must not be empty');
+    const root = String(resolve(cwd()));
+    const outputPath = String(resolve(root, path));
+    const outputDirectory = String(dirname(outputPath));
+    await fs.mkdirRecursive(outputDirectory);
+    const runId = `${pid}-${Date.now()}-${runSequence++}`;
+    const shardDir = String(join(outputDirectory, `.fino-coverage-${runId}`));
+    await fs.mkdir(shardDir);
+    return new CoverageRun({ outputPath, shardDir, root, runId, ownerPid: pid });
+  }
+
+  /** Return the shard file path for `realmId`. */
+  shardPath(realmId: string): string {
+    return String(join(this.config.shardDir, `${realmId}.json`));
+  }
+
+  /** Publish a missing-Realm marker synchronously before native Realm creation. */
+  writePlaceholderSync(realm: CoverageRealm): void {
+    const bytes = encoder.encode(
+      JSON.stringify({
+        realm,
+        files: [],
+        warnings: ['Realm did not submit a final coverage snapshot'],
+      }),
+    );
+    const file = fs.openSync(this.shardPath(realm.id), 'w');
+    try {
+      let offset = 0;
+      while (offset < bytes.byteLength) {
+        offset += file.pwriteSync(offset, bytes.subarray(offset));
+      }
+    } finally {
+      file.closeSync();
+    }
+  }
+
+  /** Atomically replace a Realm's crash placeholder with its final shard. */
+  async writeShard(shard: RealmShard): Promise<void> {
+    await atomicWrite(this.shardPath(shard.realm.id), JSON.stringify(shard), shard.realm.id);
+  }
+
+  /** Read and sort all JSON shard files currently present in the shard directory. */
+  async readShards(): Promise<RealmShard[]> {
+    const directory = await fs.dir(this.config.shardDir);
+    const shards: RealmShard[] = [];
+    for (const entry of await directory.entries()) {
+      if (!entry.name.endsWith('.json')) continue;
+      shards.push(JSON.parse(decoder.decode(await fs.readFile(entry.path))) as RealmShard);
+    }
+    return shards.sort((a, b) => compareText(a.realm.id, b.realm.id));
+  }
+
+  /** Wait briefly for registered child Realms, leaving crashed ones missing. */
+  async waitForShards(): Promise<RealmShard[]> {
+    const deadline = Date.now() + 1_000;
+    while (true) {
+      const shards = await this.readShards();
+      if (!shards.some((shard) => shard.realm.status === 'missing') || Date.now() >= deadline) {
+        return shards;
+      }
+      await new Promise<void>((done) => setTimeout(done, 10));
+    }
+  }
+
+  /** Aggregate all Realm shards into the stable, versioned coverage artifact. */
+  async aggregate(toolVersion: string, shards: RealmShard[]): Promise<CoverageArtifact> {
+    const aggregate = new Map<string, AggregatedFile>();
+    const warnings: string[] = [];
+    for (const shard of shards) {
+      warnings.push(...shard.warnings.map((warning) => `${shard.realm.id}: ${warning}`));
+      for (const file of shard.files) {
+        let target = aggregate.get(file.path);
+        if (target === undefined) {
+          target = {
+            sourceHash: file.sourceHash,
+            realmIds: new Set(),
+            lines: new Map(),
+            functions: new Map(),
+            branches: new Map(),
+          };
+          aggregate.set(file.path, target);
+        } else if (target.sourceHash !== file.sourceHash) {
+          warnings.push(
+            `${file.path} was loaded with conflicting source hashes ${target.sourceHash} and ${file.sourceHash}`,
+          );
+        }
+        target.realmIds.add(shard.realm.id);
+        for (const line of file.lines) {
+          let point = target.lines.get(line.line);
+          if (point === undefined) {
+            point = { hits: 0, coveredIn: new Set() };
+            target.lines.set(line.line, point);
+          }
+          point.hits += line.hits;
+          if (line.hits > 0) point.coveredIn.add(shard.realm.id);
+        }
+        for (const fn of file.functions) {
+          const key = JSON.stringify([
+            fn.name,
+            fn.range.startLine,
+            fn.range.startColumn,
+            fn.range.endLine,
+            fn.range.endColumn,
+          ]);
+          let point = target.functions.get(key);
+          if (point === undefined) {
+            point = { name: fn.name, range: fn.range, hits: 0, coveredIn: new Set() };
+            target.functions.set(key, point);
+          }
+          point.hits += fn.hits;
+          if (fn.hits > 0) point.coveredIn.add(shard.realm.id);
+        }
+        for (const branch of file.branches) {
+          const key = JSON.stringify([
+            branch.range.startLine,
+            branch.range.startColumn,
+            branch.range.endLine,
+            branch.range.endColumn,
+          ]);
+          let point = target.branches.get(key);
+          if (point === undefined) {
+            point = { range: branch.range, hits: 0, coveredIn: new Set() };
+            target.branches.set(key, point);
+          }
+          point.hits += branch.hits;
+          if (branch.hits > 0) point.coveredIn.add(shard.realm.id);
+        }
+      }
+    }
+    const files: CoverageFile[] = [...aggregate.entries()]
+      .sort(([a], [b]) => compareText(a, b))
+      .map(([path, file]) => {
+        const lines = [...file.lines.entries()]
+          .sort(([a], [b]) => a - b)
+          .map(([line, point]) => ({
+            line,
+            hits: point.hits,
+            coveredIn: [...point.coveredIn].sort(compareText),
+          }));
+        const functions = [...file.functions.entries()]
+          .sort(([a], [b]) => compareText(a, b))
+          .map(([, point], index) => ({
+            id: `function-${index}`,
+            name: point.name,
+            range: point.range,
+            hits: point.hits,
+            coveredIn: [...point.coveredIn].sort(compareText),
+          }));
+        const branches = [...file.branches.entries()]
+          .sort(([a], [b]) => compareText(a, b))
+          .map(([, point], index) => ({
+            id: `branch-${index}`,
+            range: point.range,
+            hits: point.hits,
+            coveredIn: [...point.coveredIn].sort(compareText),
+          }));
+        const result: CoverageFile = {
+          path,
+          sourceHash: file.sourceHash,
+          realmIds: [...file.realmIds].sort(compareText),
+          totals: emptyTotals(),
+          lines,
+          functions,
+          branches,
+        };
+        result.totals = totalsFor([result]);
+        return result;
+      });
+    const realms = await Promise.all(
+      shards.map(async (shard) => ({
+        ...shard.realm,
+        entry: await normalizeRealmEntry(this.config.root, shard.realm.entry),
+        totals: totalsFor(files, shard.realm.id),
+      })),
+    );
+    realms.sort((a, b) => compareText(a.id, b.id));
+    const complete =
+      realms.every((realm) => realm.status === 'complete') &&
+      !warnings.some((warning) => warning.includes('conflicting source hashes'));
+    return {
+      schemaVersion: 1,
+      tool: { name: 'fino', version: toolVersion },
+      run: { root: this.config.root, id: this.config.runId, complete },
+      totals: totalsFor(files),
+      realms,
+      files,
+      warnings,
+    };
+  }
+
+  /** Remove the temporary shard directory for a completed run. */
+  async removeShardDirectory(): Promise<void> {
+    await fs.removeTree(this.config.shardDir);
+  }
+
+  /** Aggregate, publish, and summarize the complete run artifact. */
+  async finish(toolVersion: string): Promise<CoverageSummary> {
+    const shards = await this.waitForShards();
+    const artifact = await this.aggregate(toolVersion, shards);
+    await atomicWrite(
+      this.config.outputPath,
+      `${JSON.stringify(artifact, null, 2)}\n`,
+      this.config.runId,
+    );
+    if (artifact.run.complete) {
+      try {
+        await this.removeShardDirectory();
+      } catch {}
+    }
+    const incompleteRealmCount = artifact.realms.filter(
+      (realm) => realm.status !== 'complete',
+    ).length;
+    return {
+      path: displayPath(this.config.root, this.config.outputPath),
+      complete: artifact.run.complete,
+      totals: artifact.totals,
+      realmCount: artifact.realms.length,
+      incompleteRealmCount,
+      warnings: artifact.warnings,
+    };
+  }
+}
+
+/** Publish a missing-Realm marker synchronously before native Realm creation. @internal */
+export function writeCoveragePlaceholderSync(
+  config: CoverageRunConfig,
+  realm: CoverageRealm,
+): void {
+  new CoverageRun(config).writePlaceholderSync(realm);
+}
+
+/** Atomically replace a Realm's crash placeholder with its final shard. @internal */
+export function writeCoverageShard(config: CoverageRunConfig, shard: RealmShard): Promise<void> {
+  return new CoverageRun(config).writeShard(shard);
+}
+
+/** Wait briefly for registered child Realms, leaving crashed ones missing. @internal */
+export function waitForCoverageShards(config: CoverageRunConfig): Promise<RealmShard[]> {
+  return new CoverageRun(config).waitForShards();
+}
+
 /** Aggregate all Realm shards into the stable, versioned coverage artifact. @internal */
-export async function aggregateCoverageShards(
+export function aggregateCoverageShards(
   config: CoverageRunConfig,
   toolVersion: string,
   shards: RealmShard[],
 ): Promise<CoverageArtifact> {
-  const aggregate = new Map<string, AggregatedFile>();
-  const warnings: string[] = [];
-  for (const shard of shards) {
-    warnings.push(...shard.warnings.map((warning) => `${shard.realm.id}: ${warning}`));
-    for (const file of shard.files) {
-      let target = aggregate.get(file.path);
-      if (target === undefined) {
-        target = {
-          sourceHash: file.sourceHash,
-          realmIds: new Set(),
-          lines: new Map(),
-          functions: new Map(),
-          branches: new Map(),
-        };
-        aggregate.set(file.path, target);
-      } else if (target.sourceHash !== file.sourceHash) {
-        warnings.push(
-          `${file.path} was loaded with conflicting source hashes ${target.sourceHash} and ${file.sourceHash}`,
-        );
-      }
-      target.realmIds.add(shard.realm.id);
-      for (const line of file.lines) {
-        let point = target.lines.get(line.line);
-        if (point === undefined) {
-          point = { hits: 0, coveredIn: new Set() };
-          target.lines.set(line.line, point);
-        }
-        point.hits += line.hits;
-        if (line.hits > 0) point.coveredIn.add(shard.realm.id);
-      }
-      for (const fn of file.functions) {
-        const key = JSON.stringify([
-          fn.name,
-          fn.range.startLine,
-          fn.range.startColumn,
-          fn.range.endLine,
-          fn.range.endColumn,
-        ]);
-        let point = target.functions.get(key);
-        if (point === undefined) {
-          point = { name: fn.name, range: fn.range, hits: 0, coveredIn: new Set() };
-          target.functions.set(key, point);
-        }
-        point.hits += fn.hits;
-        if (fn.hits > 0) point.coveredIn.add(shard.realm.id);
-      }
-      for (const branch of file.branches) {
-        const key = JSON.stringify([
-          branch.range.startLine,
-          branch.range.startColumn,
-          branch.range.endLine,
-          branch.range.endColumn,
-        ]);
-        let point = target.branches.get(key);
-        if (point === undefined) {
-          point = { range: branch.range, hits: 0, coveredIn: new Set() };
-          target.branches.set(key, point);
-        }
-        point.hits += branch.hits;
-        if (branch.hits > 0) point.coveredIn.add(shard.realm.id);
-      }
-    }
-  }
-  const files: CoverageFile[] = [...aggregate.entries()]
-    .sort(([a], [b]) => compareText(a, b))
-    .map(([path, file]) => {
-      const lines = [...file.lines.entries()]
-        .sort(([a], [b]) => a - b)
-        .map(([line, point]) => ({
-          line,
-          hits: point.hits,
-          coveredIn: [...point.coveredIn].sort(compareText),
-        }));
-      const functions = [...file.functions.entries()]
-        .sort(([a], [b]) => compareText(a, b))
-        .map(([, point], index) => ({
-          id: `function-${index}`,
-          name: point.name,
-          range: point.range,
-          hits: point.hits,
-          coveredIn: [...point.coveredIn].sort(compareText),
-        }));
-      const branches = [...file.branches.entries()]
-        .sort(([a], [b]) => compareText(a, b))
-        .map(([, point], index) => ({
-          id: `branch-${index}`,
-          range: point.range,
-          hits: point.hits,
-          coveredIn: [...point.coveredIn].sort(compareText),
-        }));
-      const result: CoverageFile = {
-        path,
-        sourceHash: file.sourceHash,
-        realmIds: [...file.realmIds].sort(compareText),
-        totals: emptyTotals(),
-        lines,
-        functions,
-        branches,
-      };
-      result.totals = totalsFor([result]);
-      return result;
-    });
-  const realms = await Promise.all(
-    shards.map(async (shard) => ({
-      ...shard.realm,
-      entry: await normalizeRealmEntry(config.root, shard.realm.entry),
-      totals: totalsFor(files, shard.realm.id),
-    })),
-  );
-  realms.sort((a, b) => compareText(a.id, b.id));
-  const complete =
-    realms.every((realm) => realm.status === 'complete') &&
-    !warnings.some((warning) => warning.includes('conflicting source hashes'));
-  return {
-    schemaVersion: 1,
-    tool: { name: 'fino', version: toolVersion },
-    run: { root: config.root, id: config.runId, complete },
-    totals: totalsFor(files),
-    realms,
-    files,
-    warnings,
-  };
-}
-
-async function removeShardDirectory(config: CoverageRunConfig): Promise<void> {
-  const directory = await fs.dir(config.shardDir);
-  for (const entry of await directory.entries()) await fs.unlink(entry.path);
-  await fs.rmdir(config.shardDir);
+  return new CoverageRun(config).aggregate(toolVersion, shards);
 }
 
 /** Aggregate, publish, and summarize the complete run artifact. @internal */
-export async function finishCoverageArtifact(
+export function finishCoverageArtifact(
   config: CoverageRunConfig,
   toolVersion: string,
 ): Promise<CoverageSummary> {
-  const shards = await waitForCoverageShards(config);
-  const artifact = await aggregateCoverageShards(config, toolVersion, shards);
-  await atomicWrite(config.outputPath, `${JSON.stringify(artifact, null, 2)}\n`, config.runId);
-  if (artifact.run.complete) {
-    try {
-      await removeShardDirectory(config);
-    } catch {}
+  return new CoverageRun(config).finish(toolVersion);
+}
+
+function formatCoverageMetric(name: string, value: CoverageMetric): string {
+  return `${name} ${value.covered}/${value.total} ${value.percent.toFixed(2)}%`;
+}
+
+/**
+ * Query and format helper over one version-1 `CoverageArtifact`.
+ *
+ * Wraps the parsed coverage JSON so callers can render aggregate summaries,
+ * resolve exact or suffix-matched file entries, select one or all files, and
+ * export LCOV trace output without threading the artifact through standalone
+ * helpers.
+ *
+ * @internal
+ */
+export class CoverageReport {
+  /** Underlying parsed coverage artifact. */
+  readonly artifact: CoverageArtifact;
+
+  /** Wrap a validated `CoverageArtifact`. */
+  constructor(artifact: CoverageArtifact) {
+    this.artifact = artifact;
   }
-  const incompleteRealmCount = artifact.realms.filter(
-    (realm) => realm.status !== 'complete',
-  ).length;
-  return {
-    path: displayPath(config.root, config.outputPath),
-    complete: artifact.run.complete,
-    totals: artifact.totals,
-    realmCount: artifact.realms.length,
-    incompleteRealmCount,
-    warnings: artifact.warnings,
-  };
+
+  /** Read and validate a version-1 coverage JSON artifact from `path`. */
+  static async read(path: string): Promise<CoverageReport> {
+    const bytes = await fs.readFile(path);
+    let artifact: CoverageArtifact;
+    try {
+      artifact = JSON.parse(decoder.decode(bytes)) as CoverageArtifact;
+    } catch (error) {
+      throw new Error(`Unable to parse coverage artifact ${path}: ${String(error)}`);
+    }
+    if (artifact.schemaVersion !== 1) {
+      throw new Error(
+        `Unsupported coverage schema ${String(artifact.schemaVersion)} in ${path} (expected 1)`,
+      );
+    }
+    if (!artifact.totals || !Array.isArray(artifact.files) || !Array.isArray(artifact.realms)) {
+      throw new Error(`Invalid coverage artifact ${path}`);
+    }
+    return new CoverageReport(artifact);
+  }
+
+  /** Render the aggregate coverage summary, Realm completeness, and warnings. */
+  summaryText(): string {
+    const { artifact } = this;
+    const incomplete = artifact.realms.filter((realm) => realm.status !== 'complete').length;
+    const lines = [
+      `coverage ${artifact.run.complete ? 'complete' : 'incomplete'}`,
+      formatCoverageMetric('lines', artifact.totals.lines),
+      formatCoverageMetric('functions', artifact.totals.functions),
+      formatCoverageMetric('branches', artifact.totals.branches),
+      `files ${artifact.files.length}`,
+      `realms ${artifact.realms.length - incomplete} complete, ${incomplete} incomplete`,
+    ];
+    for (const warning of artifact.warnings) lines.push(`warning ${warning}`);
+    return lines.join('\n');
+  }
+
+  /** Resolve one file entry by exact path or unambiguous trailing path suffix. */
+  findFile(requested: string): CoverageFile {
+    const { artifact } = this;
+    const exact = artifact.files.find((file) => file.path === requested);
+    if (exact) return exact;
+    const suffix = artifact.files.filter(
+      (file) => file.path.endsWith(`/${requested}`) || file.path === requested,
+    );
+    if (suffix.length === 1) return suffix[0]!;
+    if (suffix.length > 1) {
+      throw new Error(
+        `Coverage file ${requested} is ambiguous: ${suffix.map((f) => f.path).join(', ')}`,
+      );
+    }
+    throw new Error(`Coverage file ${requested} was not found`);
+  }
+
+  /** Return `[findFile(requested)]` when `requested` is a string, or all files otherwise. */
+  selectFiles(requested?: unknown): CoverageFile[] {
+    return typeof requested === 'string' ? [this.findFile(requested)] : this.artifact.files;
+  }
+
+  /** Export aggregate original-source coverage in LCOV trace format. */
+  lcov(): string {
+    const { artifact } = this;
+    const output: string[] = [];
+    for (const file of artifact.files) {
+      output.push(`SF:${artifact.run.root}/${file.path}`);
+      for (const fn of file.functions) output.push(`FN:${fn.range.startLine},${fn.name}`);
+      for (const fn of file.functions) output.push(`FNDA:${fn.hits},${fn.name}`);
+      output.push(`FNF:${file.functions.length}`);
+      output.push(`FNH:${file.functions.filter((fn) => fn.hits > 0).length}`);
+      for (const line of file.lines) output.push(`DA:${line.line},${line.hits}`);
+      output.push(`LF:${file.lines.length}`);
+      output.push(`LH:${file.lines.filter((line) => line.hits > 0).length}`);
+      file.branches.forEach((branch, index) => {
+        output.push(
+          `BRDA:${branch.range.startLine},0,${index},${branch.hits > 0 ? branch.hits : '-'}`,
+        );
+      });
+      output.push(`BRF:${file.branches.length}`);
+      output.push(`BRH:${file.branches.filter((branch) => branch.hits > 0).length}`);
+      output.push('end_of_record');
+    }
+    return output.join('\n') + (output.length > 0 ? '\n' : '');
+  }
 }

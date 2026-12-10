@@ -1,6 +1,8 @@
 import { describe, it } from 'fino:test/test';
 import {
   EMPTY_ROW,
+  Frame,
+  Row,
   clipRow,
   frameToAnsi,
   frameToScreen,
@@ -13,8 +15,7 @@ import {
   textRow,
   visibleWidth,
 } from 'fino:tty/frame';
-import type { Frame, Row } from 'fino:tty/frame';
-import { internStyle } from 'fino:tty/style';
+import { Style, internStyle } from 'fino:tty/style';
 
 const red = internStyle({ fg: 'red' });
 const bold = internStyle({ bold: true });
@@ -170,5 +171,30 @@ describe('fino:tty/frame', () => {
       internStyle({}),
       '22 clears intensity outright — the base is initial state, not a floor',
     );
+  });
+
+  it('exposes static helpers on Style, Row, and Frame matching functional exports', (t) => {
+    const cyanBold = Style.merge(Style.intern({ fg: 'cyan' }), { bold: true });
+    t.equal(Style.equals(cyanBold, internStyle({ fg: 'cyan', bold: true })), true);
+    t.equal(Style.toSgr(Style.empty, cyanBold), '\x1b[1;36m');
+    t.equal(Style.applySgr(Style.empty, [1, 36]), cyanBold);
+
+    const row = Row.join(Row.text('hello ', cyanBold), Row.text('world'));
+    t.equal(Row.plainText(row), 'hello world');
+    t.equal(Row.plainText(Row.clip(row, 5)), 'hello');
+    t.equal(Row.toAnsi(row), rowToAnsi(row));
+    t.equal(Row.plainText(Row.parseAnsi(Row.toAnsi(row))[0]!), 'hello world');
+
+    const frame = new Frame({
+      width: 11,
+      height: 1,
+      rows: [row],
+      cursor: null,
+      hits: [{ id: 'root', x: 0, y: 0, width: 11, height: 1, depth: 1 }],
+    });
+    t.equal(Frame.toAnsi(frame), frameToAnsi(frame));
+    t.equal(Frame.toScreen(frame, null), frameToScreen(frame, null));
+    t.equal(Frame.hitTest(frame, 3, 0), 'root');
+    t.deepEqual(Frame.hitPath(frame, 3, 0), ['root']);
   });
 });

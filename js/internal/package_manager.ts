@@ -41,17 +41,20 @@
  */
 import { encodeHex } from 'fino:bytes';
 import { DiskFileSystem } from 'fino:file';
+import { dirname, join } from 'fino:file/path';
 import { extractArchive } from 'fino:archive';
 import { cwd, env } from 'fino:process';
 import { compare, maxSatisfying } from 'fino:semver';
 import { Scanner } from 'fino:parsing/scanner';
+import { computeEntrypoints } from 'internal:package-exports';
+import { PACKAGE_MAP_VERSION, writePackageMap, type PackageMapEntry } from 'internal:package-map';
 import * as openssl from './openssl.ts';
 import { verifySri } from './security/sri.ts';
-const fs = new DiskFileSystem();
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
-const DEFAULT_REGISTRY = env.FINO_NPM_REGISTRY ?? 'https://registry.npmjs.org';
-const PROBE_EXTENSIONS = ['.mjs', '.js', '.json', '.ts', '.ts'];
+const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
+
 /**
  * Verify downloaded tarball bytes against a package's npm integrity metadata.
  *
@@ -120,6 +123,7 @@ export function verifyTarballIntegrity(
     }
   }
 }
+
 function splitPackageSpec(input: string): {
   name: string;
   range: string | null;
@@ -168,75 +172,15 @@ function splitPackageSpec(input: string): {
     range: scanner.text(rangeStart) || null,
   };
 }
+
 function encodePackageDirName(name: string, version: string): string {
   return `${name.replace(/\//g, '+')}@${version}`;
 }
-function normalizeRelativePath(path: string): string {
-  const parts = [];
-  const scanner = new Scanner(String(path).replace(/\\/g, '/'), {
-    encoding: 'utf-8',
-    format: 'package-path',
-  });
-  while (!scanner.done) {
-    const start = scanner.mark();
-    scanner.eatUntil((code) => code === 47);
-    const part = scanner.text(start);
-    scanner.eatChar('/');
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      parts.pop();
-    } else {
-      parts.push(part);
-    }
-  }
-  return parts.join('/');
-}
-function dirname(path: string): string {
-  const idx = path.lastIndexOf('/');
-  return idx < 0 ? '' : path.slice(0, idx);
-}
-function extname(path: string): string {
-  const idx = path.lastIndexOf('.');
-  if (idx < 0) return '';
-  const slash = path.lastIndexOf('/');
-  return idx < slash ? '' : path.slice(idx);
-}
-async function exists(path: string): Promise<boolean> {
-  try {
-    await fs.lstat(path);
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-async function ensureDir(path: string): Promise<void> {
-  if (!path || path === '/') return;
-  if (await exists(path)) return;
-  const parent = dirname(path);
-  if (parent && parent !== path) await ensureDir(parent);
-  if (!(await exists(path))) await fs.mkdir(path);
-}
-async function removeTree(path: string): Promise<void> {
-  if (!(await exists(path))) return;
-  const entry = await fs.entry(path);
-  if (entry.isDirectory()) {
-    const dir = await fs.dir(path);
-    for (const child of await dir.entries()) await removeTree(child.path.toString());
-    await fs.rmdir(path);
-    return;
-  }
-  await fs.unlink(path);
-}
-async function readJson(path: string): Promise<any> {
-  return JSON.parse(textDecoder.decode(await fs.readFile(path)));
-}
-async function writeJson(path: string, value: unknown): Promise<void> {
-  await ensureDir(dirname(path));
-  await fs.writeFile(path, textEncoder.encode(JSON.stringify(value, null, 2) + '\n'));
-}
+
 function encodeRegistryPackageName(name: string): string {
   return name.replace(/\//g, '%2f');
 }
+
 function chooseVersion(packument: any, range: string | null): string {
   const distTags = packument['dist-tags'] ?? {};
   if (range && distTags[range]) return distTags[range];
@@ -257,275 +201,244 @@ function chooseVersion(packument: any, range: string | null): string {
   if (selected) return selected;
   throw new Error(`No version of '${packument.name}' matches '${range ?? 'latest'}'`);
 }
-async function walkFiles(rootDir: string, relativeDir: string = ''): Promise<string[]> {
-  const currentDir = relativeDir ? `${rootDir}/${relativeDir}` : rootDir;
-  const dir = await fs.dir(currentDir);
-  const out = [];
-  for (const child of await dir.entries()) {
-    const rel = relativeDir ? `${relativeDir}/${child.name}` : child.name;
-    if (child.isDirectory()) {
-      const nested = await walkFiles(rootDir, rel);
-      for (const entry of nested) out.push(entry);
-    } else {
-      out.push(rel);
-    }
-  }
-  return out.sort();
-}
-function addEntrypoint(entrypoints: Record<string, string>, subpath: string, target: string): void {
-  const cleanSubpath = subpath === '.' ? '.' : subpath;
-  const normalizedTarget = normalizeRelativePath(target);
-  if (!normalizedTarget) return;
-  entrypoints[cleanSubpath] = normalizedTarget;
-}
-function addDeepImportEntrypoints(entrypoints: Record<string, string>, files: string[]): void {
-  for (const file of files) {
-    addEntrypoint(entrypoints, './' + file, file);
-    const ext = extname(file);
-    if (PROBE_EXTENSIONS.includes(ext)) {
-      addEntrypoint(entrypoints, './' + file.slice(0, -ext.length), file);
-      const withoutExt = file.slice(0, -ext.length);
-      if (withoutExt.endsWith('/index')) {
-        const dir = withoutExt.slice(0, -'/index'.length);
-        addEntrypoint(entrypoints, dir ? './' + dir : '.', file);
-      }
-    }
-  }
-}
-function resolveExportsTarget(target: any): string | null {
-  if (typeof target === 'string') return target;
-  if (Array.isArray(target)) {
-    for (const item of target) {
-      const resolved = resolveExportsTarget(item);
-      if (resolved) return resolved;
-    }
-    return null;
-  }
-  if (target && typeof target === 'object') {
-    if (target.import) return resolveExportsTarget(target.import);
-    if (target.default) return resolveExportsTarget(target.default);
-  }
-  return null;
-}
-function expandPatternEntrypoints(
-  entrypoints: Record<string, string>,
-  key: string,
-  target: string,
-  files: string[],
-): void {
-  const keyParts = splitExportPattern(key);
-  const targetParts = splitExportPattern(target);
-  if (!keyParts || !targetParts) return;
-  let targetPrefix = normalizeRelativePath(targetParts.prefix);
-  if (targetPrefix && /[\\/]$/.test(targetParts.prefix)) targetPrefix += '/';
-  const targetSuffix = normalizeRelativePath(targetParts.suffix);
-  for (const file of files) {
-    if (!file.startsWith(targetPrefix) || !file.endsWith(targetSuffix)) continue;
-    const matched = file.slice(targetPrefix.length, file.length - targetSuffix.length);
-    addEntrypoint(entrypoints, keyParts.prefix + matched + keyParts.suffix, file);
-  }
-}
-function splitExportPattern(pattern: string): {
-  prefix: string;
-  suffix: string;
-} | null {
-  const scanner = new Scanner(pattern, {
-    encoding: 'utf-8',
-    format: 'package-exports',
-  });
-  const prefixStart = scanner.mark();
-  scanner.eatUntil((code) => code === 42);
-  const prefix = scanner.text(prefixStart);
-  if (!scanner.eatChar('*')) return null;
-  const suffixStart = scanner.mark();
-  scanner.eatUntil((code) => code === 42);
-  const suffix = scanner.text(suffixStart);
-  if (!scanner.done) return null;
-  return {
-    prefix,
-    suffix,
-  };
-}
-async function computeEntrypoints(
-  packageDir: string,
-  pkgJson: any,
-): Promise<Record<string, string>> {
-  const entrypoints: Record<string, string> = {};
-  const files = await walkFiles(packageDir);
-  const exportsField = pkgJson.exports;
-  if (
-    typeof exportsField === 'string' ||
-    Array.isArray(exportsField) ||
-    (exportsField &&
-      typeof exportsField === 'object' &&
-      !Object.keys(exportsField).some((key) => key.startsWith('.')))
-  ) {
-    const target = resolveExportsTarget(exportsField);
-    if (target) addEntrypoint(entrypoints, '.', target);
-  } else if (exportsField && typeof exportsField === 'object') {
-    for (const [key, value] of Object.entries(exportsField)) {
-      const target = resolveExportsTarget(value);
-      if (!target) continue;
-      if (key.includes('*') && target.includes('*')) {
-        expandPatternEntrypoints(entrypoints, key, target, files);
-      } else {
-        addEntrypoint(entrypoints, key, target);
-      }
-    }
-  }
-  if (!entrypoints['.']) {
-    const fallback = pkgJson.module ?? pkgJson.main ?? 'index.js';
-    addEntrypoint(entrypoints, '.', fallback);
-  }
-  if (exportsField == null) addDeepImportEntrypoints(entrypoints, files);
-  return entrypoints;
-}
-interface InstallContext {
-  root: string;
-  registry: string;
-  packageCache: Map<string, any>;
-  packumentCache: Map<string, any>;
-  warnings: string[];
-}
+
 async function fetchJson(url: string): Promise<any> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   return await res.json();
 }
+
 async function fetchBytes(url: string): Promise<Uint8Array> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   return new Uint8Array(await res.arrayBuffer());
 }
-async function fetchPackument(ctx: InstallContext, name: string): Promise<any> {
-  const cached = ctx.packumentCache.get(name);
-  if (cached) return cached;
-  const data = await fetchJson(
-    `${ctx.registry.replace(/\/$/, '')}/${encodeRegistryPackageName(name)}`,
-  );
-  ctx.packumentCache.set(name, data);
-  return data;
-}
-async function resolveAndInstall(
-  ctx: InstallContext,
-  name: string,
-  range: string | null,
-  optional: boolean = false,
-): Promise<string | null> {
-  try {
-    const packument = await fetchPackument(ctx, name);
-    const version = chooseVersion(packument, range);
-    const packageId = `${name}@${version}`;
-    if (ctx.packageCache.has(packageId)) return packageId;
-    const packageDirName = encodePackageDirName(name, version);
-    const packageBaseDir = `${ctx.root}/.fino/packages/${packageDirName}`;
-    const packageDir = `${packageBaseDir}/package`;
-    await ensureDir(`${ctx.root}/.fino/packages`);
-    await ensureDir(`${ctx.root}/.fino/tmp`);
-    const tmpArchivePath = `${ctx.root}/.fino/tmp/${packageDirName}.tgz`;
-    const tmpExtractDir = `${ctx.root}/.fino/tmp/${packageDirName}-extract`;
-    await removeTree(tmpExtractDir);
-    await ensureDir(tmpExtractDir);
-    const versionMeta = packument.versions?.[version];
-    const tarball = versionMeta?.dist?.tarball;
-    if (!tarball) throw new Error(`Package '${packageId}' has no dist.tarball`);
-    const tarballBytes = await fetchBytes(tarball);
-    // Verify tarball integrity before extracting to prevent supply-chain attacks.
-    verifyTarballIntegrity(
-      tarballBytes,
-      versionMeta.dist.integrity as string | undefined,
-      versionMeta.dist.shasum as string | undefined,
-      packageId,
-    );
-    await fs.writeFile(tmpArchivePath, tarballBytes);
-    try {
-      await extractArchive(tmpArchivePath, tmpExtractDir);
-    } catch (err) {
-      // Clean up partial extraction so a retry doesn't see corrupt state.
-      await removeTree(tmpExtractDir).catch(() => {});
-      await fs.unlink(tmpArchivePath).catch(() => {});
-      throw err;
-    }
-    await fs.unlink(tmpArchivePath);
-    if (await exists(packageBaseDir)) await removeTree(packageBaseDir);
-    await fs.rename(tmpExtractDir, packageBaseDir);
-    const pkgJson = await readJson(`${packageDir}/package.json`);
-    const entrypoints = await computeEntrypoints(packageDir, pkgJson);
-    const dependencies: Record<string, string> = {};
-    for (const [depName, depRange] of Object.entries(pkgJson.dependencies ?? {})) {
-      const depId = await resolveAndInstall(ctx, depName, String(depRange));
-      if (depId) dependencies[depName] = depId;
-    }
-    for (const [depName, depRange] of Object.entries(pkgJson.optionalDependencies ?? {})) {
-      const depId = await resolveAndInstall(ctx, depName, String(depRange), true);
-      if (depId) dependencies[depName] = depId;
-    }
-    for (const depName of Object.keys(pkgJson.peerDependencies ?? {})) {
-      ctx.warnings.push(
-        `peer dependency not installed automatically: ${pkgJson.name} -> ${depName}`,
-      );
-    }
-    const record = {
-      name,
-      version,
-      dir: `.fino/packages/${packageDirName}/package`,
-      entrypoints,
-      dependencies,
-    };
-    ctx.packageCache.set(packageId, record);
-    return packageId;
-  } catch (error) {
-    if (optional) {
-      const message = error instanceof Error ? error.message : String(error);
-      ctx.warnings.push(
-        `optional dependency failed: ${name}${range ? '@' + range : ''} (${message})`,
-      );
-      return null;
-    }
-    throw error;
-  }
-}
-async function loadOrCreateRootPackageJson(root: string): Promise<any> {
-  const path = `${root}/package.json`;
-  if (await exists(path)) return await readJson(path);
-  return {
-    name: 'fino-app',
-    type: 'module',
-  };
-}
-async function buildInstallPlan(
-  root: string,
-  packageSpecs: string[],
-): Promise<{
+
+/** Resolved root install plan derived from `package.json` and CLI package specs. */
+export interface InstallPlan {
   pkgJson: any;
   roots: Record<string, string>;
   explicitRequests: Map<string, string | null>;
-}> {
-  const pkgJson = await loadOrCreateRootPackageJson(root);
-  const explicitRequests = new Map<string, string | null>();
-  if (packageSpecs.length > 0) {
-    const dependencies = { ...(pkgJson.dependencies ?? {}) };
-    for (const spec of packageSpecs) {
-      const { name, range } = splitPackageSpec(spec);
-      dependencies[name] = range ?? '*';
-      explicitRequests.set(name, range);
-    }
-    pkgJson.dependencies = dependencies;
-    await writeJson(`${root}/package.json`, pkgJson);
-  } else if (!(await exists(`${root}/package.json`))) {
-    throw new Error('fino install: package.json not found');
-  }
-  const roots = {
-    ...(pkgJson.dependencies ?? {}),
-    ...(pkgJson.devDependencies ?? {}),
-    ...(pkgJson.optionalDependencies ?? {}),
-  };
-  return {
-    pkgJson,
-    roots,
-    explicitRequests,
-  };
 }
+
+/** Options for constructing a `PackageInstaller`. */
+export interface PackageInstallerOptions {
+  root?: string;
+  registry?: string;
+  fs?: DiskFileSystem;
+}
+
+/**
+ * Stateful npm dependency installer bound to one project root and registry.
+ *
+ * Caches fetched packuments and installed package records for the duration of
+ * an install pass and collects non-fatal optional/peer dependency warnings.
+ *
+ * @internal
+ */
+export class PackageInstaller {
+  readonly root: string;
+  readonly registry: string;
+  readonly packageCache = new Map<string, PackageMapEntry>();
+  readonly packumentCache = new Map<string, any>();
+  readonly warnings: string[] = [];
+  readonly #fs: DiskFileSystem;
+
+  constructor(options: PackageInstallerOptions = {}) {
+    this.root = options.root ?? cwd();
+    this.registry = options.registry ?? env.FINO_NPM_REGISTRY ?? DEFAULT_REGISTRY;
+    this.#fs = options.fs ?? new DiskFileSystem();
+  }
+
+  async #exists(path: string): Promise<boolean> {
+    try {
+      await this.#fs.lstat(path);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #readJson(path: string): Promise<any> {
+    return JSON.parse(textDecoder.decode(await this.#fs.readFile(path)));
+  }
+
+  async #writeJson(path: string, value: unknown): Promise<void> {
+    await this.#fs.mkdirRecursive(dirname(path));
+    await this.#fs.writeFile(path, textEncoder.encode(JSON.stringify(value, null, 2) + '\n'));
+  }
+
+  async #loadOrCreateRootPackageJson(): Promise<any> {
+    const path = join(this.root, 'package.json').toString();
+    if (await this.#exists(path)) return await this.#readJson(path);
+    return {
+      name: 'fino-app',
+      type: 'module',
+    };
+  }
+
+  /** Fetch and cache the npm packument document for `name`. */
+  async fetchPackument(name: string): Promise<any> {
+    const cached = this.packumentCache.get(name);
+    if (cached) return cached;
+    const data = await fetchJson(
+      `${this.registry.replace(/\/$/, '')}/${encodeRegistryPackageName(name)}`,
+    );
+    this.packumentCache.set(name, data);
+    return data;
+  }
+
+  /** Merge `packageSpecs` into `package.json` (when provided) and compute root dependencies. */
+  async buildInstallPlan(packageSpecs: string[]): Promise<InstallPlan> {
+    const pkgJson = await this.#loadOrCreateRootPackageJson();
+    const pkgJsonPath = join(this.root, 'package.json').toString();
+    const explicitRequests = new Map<string, string | null>();
+    if (packageSpecs.length > 0) {
+      const dependencies = { ...(pkgJson.dependencies ?? {}) };
+      for (const spec of packageSpecs) {
+        const { name, range } = splitPackageSpec(spec);
+        dependencies[name] = range ?? '*';
+        explicitRequests.set(name, range);
+      }
+      pkgJson.dependencies = dependencies;
+      await this.#writeJson(pkgJsonPath, pkgJson);
+    } else if (!(await this.#exists(pkgJsonPath))) {
+      throw new Error('fino install: package.json not found');
+    }
+    const roots = {
+      ...(pkgJson.dependencies ?? {}),
+      ...(pkgJson.devDependencies ?? {}),
+      ...(pkgJson.optionalDependencies ?? {}),
+    };
+    return {
+      pkgJson,
+      roots,
+      explicitRequests,
+    };
+  }
+
+  /** Resolve, verify, extract, and recursively install one package and its dependencies. */
+  async resolveAndInstall(
+    name: string,
+    range: string | null,
+    optional: boolean = false,
+  ): Promise<string | null> {
+    try {
+      const packument = await this.fetchPackument(name);
+      const version = chooseVersion(packument, range);
+      const packageId = `${name}@${version}`;
+      if (this.packageCache.has(packageId)) return packageId;
+      const packageDirName = encodePackageDirName(name, version);
+      const packagesRoot = join(this.root, '.fino', 'packages').toString();
+      const tmpRoot = join(this.root, '.fino', 'tmp').toString();
+      const packageBaseDir = join(packagesRoot, packageDirName).toString();
+      const packageDir = join(packageBaseDir, 'package').toString();
+      await this.#fs.mkdirRecursive(packagesRoot);
+      await this.#fs.mkdirRecursive(tmpRoot);
+      const tmpArchivePath = join(tmpRoot, `${packageDirName}.tgz`).toString();
+      const tmpExtractDir = join(tmpRoot, `${packageDirName}-extract`).toString();
+      await this.#fs.removeTree(tmpExtractDir);
+      await this.#fs.mkdirRecursive(tmpExtractDir);
+      const versionMeta = packument.versions?.[version];
+      const tarball = versionMeta?.dist?.tarball;
+      if (!tarball) throw new Error(`Package '${packageId}' has no dist.tarball`);
+      const tarballBytes = await fetchBytes(tarball);
+      // Verify tarball integrity before extracting to prevent supply-chain attacks.
+      verifyTarballIntegrity(
+        tarballBytes,
+        versionMeta.dist.integrity as string | undefined,
+        versionMeta.dist.shasum as string | undefined,
+        packageId,
+      );
+      await this.#fs.writeFile(tmpArchivePath, tarballBytes);
+      try {
+        await extractArchive(tmpArchivePath, tmpExtractDir);
+      } catch (err) {
+        // Clean up partial extraction so a retry doesn't see corrupt state.
+        await this.#fs.removeTree(tmpExtractDir).catch(() => {});
+        await this.#fs.unlink(tmpArchivePath).catch(() => {});
+        throw err;
+      }
+      await this.#fs.unlink(tmpArchivePath);
+      if (await this.#exists(packageBaseDir)) await this.#fs.removeTree(packageBaseDir);
+      await this.#fs.rename(tmpExtractDir, packageBaseDir);
+      const pkgJson = await this.#readJson(join(packageDir, 'package.json').toString());
+      const entrypoints = await computeEntrypoints(packageDir, pkgJson, this.#fs);
+      const dependencies: Record<string, string> = {};
+      for (const [depName, depRange] of Object.entries(pkgJson.dependencies ?? {})) {
+        const depId = await this.resolveAndInstall(depName, String(depRange));
+        if (depId) dependencies[depName] = depId;
+      }
+      for (const [depName, depRange] of Object.entries(pkgJson.optionalDependencies ?? {})) {
+        const depId = await this.resolveAndInstall(depName, String(depRange), true);
+        if (depId) dependencies[depName] = depId;
+      }
+      for (const depName of Object.keys(pkgJson.peerDependencies ?? {})) {
+        this.warnings.push(
+          `peer dependency not installed automatically: ${pkgJson.name} -> ${depName}`,
+        );
+      }
+      const record: PackageMapEntry = {
+        name,
+        version,
+        dir: `.fino/packages/${packageDirName}/package`,
+        entrypoints,
+        dependencies,
+      };
+      this.packageCache.set(packageId, record);
+      return packageId;
+    } catch (error) {
+      if (optional) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.warnings.push(
+          `optional dependency failed: ${name}${range ? '@' + range : ''} (${message})`,
+        );
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** Execute a full project install and write `.fino/package-map.json`. */
+  async install(packageSpecs: string[] = []): Promise<void> {
+    const { pkgJson, roots, explicitRequests } = await this.buildInstallPlan(packageSpecs);
+    await this.#fs.mkdirRecursive(join(this.root, '.fino', 'packages'));
+    await this.#fs.mkdirRecursive(join(this.root, '.fino', 'tmp'));
+    const rootDependencies: Record<string, string> = {};
+    for (const [name, rangeValue] of Object.entries(roots)) {
+      const packageId = await this.resolveAndInstall(name, String(rangeValue));
+      if (packageId) rootDependencies[name] = packageId;
+    }
+    if (explicitRequests.size > 0) {
+      const dependencies = { ...(pkgJson.dependencies ?? {}) };
+      for (const [name, requestedRange] of explicitRequests.entries()) {
+        if (requestedRange == null) {
+          const packageId = rootDependencies[name];
+          if (packageId) dependencies[name] = packageId.slice(name.length + 1);
+        } else {
+          dependencies[name] = requestedRange;
+        }
+      }
+      pkgJson.dependencies = dependencies;
+      await this.#writeJson(join(this.root, 'package.json').toString(), pkgJson);
+    }
+    await writePackageMap(
+      this.root,
+      {
+        version: PACKAGE_MAP_VERSION,
+        root: this.root,
+        registry: this.registry,
+        rootDependencies,
+        packages: Object.fromEntries(this.packageCache.entries()),
+      },
+      this.#fs,
+    );
+    if (this.warnings.length > 0) {
+      for (const warning of this.warnings) console.warn(warning);
+    }
+  }
+}
+
 /**
  * Install a project's dependencies and write the Fino package map.
  *
@@ -565,47 +478,6 @@ async function buildInstallPlan(
  * @internal
  */
 export async function installPackages(packageSpecs: string[] = []): Promise<void> {
-  const root = cwd();
-  const ctx: InstallContext = {
-    root,
-    registry: DEFAULT_REGISTRY,
-    packageCache: new Map(),
-    packumentCache: new Map(),
-    warnings: [],
-  };
-  const { pkgJson, roots, explicitRequests } = await buildInstallPlan(root, packageSpecs);
-  await ensureDir(`${root}/.fino`);
-  await ensureDir(`${root}/.fino/packages`);
-  await ensureDir(`${root}/.fino/tmp`);
-  const rootDependencies: Record<string, string> = {};
-  for (const [name, rangeValue] of Object.entries(roots)) {
-    const packageId = await resolveAndInstall(ctx, name, String(rangeValue));
-    if (packageId) rootDependencies[name] = packageId;
-  }
-  if (explicitRequests.size > 0) {
-    const dependencies = { ...(pkgJson.dependencies ?? {}) };
-    for (const [name, requestedRange] of explicitRequests.entries()) {
-      if (requestedRange == null) {
-        const packageId = rootDependencies[name];
-        if (packageId) dependencies[name] = packageId.slice(name.length + 1);
-      } else {
-        dependencies[name] = requestedRange;
-      }
-    }
-    pkgJson.dependencies = dependencies;
-    await writeJson(`${root}/package.json`, pkgJson);
-  }
-  const packageMap = {
-    version: 1,
-    root,
-    registry: ctx.registry,
-    rootDependencies,
-    packages: Object.fromEntries(
-      [...ctx.packageCache.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-    ),
-  };
-  await writeJson(`${root}/.fino/package-map.json`, packageMap);
-  if (ctx.warnings.length > 0) {
-    for (const warning of ctx.warnings) console.warn(warning);
-  }
+  const installer = new PackageInstaller();
+  await installer.install(packageSpecs);
 }

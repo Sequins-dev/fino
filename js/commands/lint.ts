@@ -25,7 +25,7 @@
  */
 import { Task } from '../task.ts';
 import { runLint } from '../internal/tooling/lint.ts';
-import { toolFailureFields } from '../internal/tooling/report.ts';
+import { formatDiagnostics, ToolFailure, toolFailureFields } from '../internal/tooling/report.ts';
 /**
  * The `lint` command task, mounted as a subcommand by the root Fino CLI.
  *
@@ -91,6 +91,8 @@ const command = new Task({
           message: failure.message,
           diagnostics: failure.diagnostics,
         });
+      } else if (error instanceof ToolFailure && error.diagnostics.length > 0) {
+        console.error(formatDiagnostics(error.diagnostics));
       }
       throw error;
     }

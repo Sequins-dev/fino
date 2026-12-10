@@ -1264,6 +1264,12 @@
       "internal:load": [
         "./js/internal/load.ts"
       ],
+      "internal:load/format": [
+        "./js/internal/load/format.ts"
+      ],
+      "internal:load/pacing": [
+        "./js/internal/load/pacing.ts"
+      ],
       "internal:loader": [
         "./js/internal/loader.ts"
       ],
@@ -1584,6 +1590,12 @@
       ],
       "internal:orchestrator": [
         "./js/internal/orchestrator/index.ts"
+      ],
+      "internal:package-exports": [
+        "./js/internal/package-exports.ts"
+      ],
+      "internal:package-map": [
+        "./js/internal/package-map.ts"
       ],
       "internal:package_manager": [
         "./js/internal/package_manager.ts"
@@ -2047,6 +2059,9 @@
       "internal:tty/bindings": [
         "./js/internal/tty/bindings.ts"
       ],
+      "internal:tty/canvas": [
+        "./js/internal/tty/canvas.ts"
+      ],
       "internal:tty/events": [
         "./js/internal/tty/events.ts"
       ],
@@ -2076,6 +2091,9 @@
       ],
       "internal:tty/width": [
         "./js/internal/tty/width.ts"
+      ],
+      "internal:tty/wrap": [
+        "./js/internal/tty/wrap.ts"
       ],
       "internal:ui/components/charts": [
         "./js/ui/components/charts.ts"
