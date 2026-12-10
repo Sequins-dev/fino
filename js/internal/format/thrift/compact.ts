@@ -83,27 +83,24 @@ const _encoder = new TextEncoder();
  * constructed with a buffer.
  *
  * ```ts no_run
- *   import { CompactProtocol } from 'internal:format/thrift/compact';
- *   import { TType } from 'internal:format/thrift/types';
+ * import { CompactProtocol, TType } from 'fino:format/thrift';
  *
- *   // A boolean field folds its value into the header, so writeBool emits it.
- *   const w = new CompactProtocol();
- *   w.writeStructBegin();
- *   w.writeFieldBegin('', TType.BOOL, 1);
- *   w.writeBool(true);
- *   w.writeFieldEnd();
- *   w.writeFieldStop();
- *   w.writeStructEnd();
+ * // A boolean field folds its value into the header, so writeBool emits it.
+ * const w = new CompactProtocol();
+ * w.writeStructBegin();
+ * w.writeFieldBegin('', TType.BOOL, 1);
+ * w.writeBool(true);
+ * w.writeFieldEnd();
+ * w.writeFieldStop();
+ * w.writeStructEnd();
  *
- *   const r = new CompactProtocol(w.bytes());
- *   r.readStructBegin();
- *   const f = r.readFieldBegin(); // f.type === TType.BOOL, f.id === 1
- *   const value = r.readBool();   // true, recovered from the field header
- *   r.readFieldEnd();
- *   r.readStructEnd();
+ * const r = new CompactProtocol(w.bytes());
+ * r.readStructBegin();
+ * const f = r.readFieldBegin(); // f.type === TType.BOOL, f.id === 1
+ * const value = r.readBool();   // true, recovered from the field header
+ * r.readFieldEnd();
+ * r.readStructEnd();
  * ```
- *
- * @internal
  */
 export class CompactProtocol extends ProtocolBase implements Protocol {
   #source: Uint8Array | undefined;

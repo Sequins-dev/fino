@@ -40,7 +40,7 @@
  * ```
  */
 import { collectBytes } from 'fino:bytes';
-import { readLines } from 'internal:stream/text';
+import { NdjsonParseError, parseStream as parseNdjsonStream } from 'fino:format/ndjson';
 import { parseStream, type CsvParseOptions } from 'fino:format/csv';
 import { ArrowFile, RecordBatch, RecordBatchReader, Table } from 'fino:data/arrow';
 import { ParquetFile, readParquet } from 'fino:data/parquet';
@@ -1257,19 +1257,18 @@ export function jsonlDataset<T = unknown>(
   const skipEmptyLines = options.skipEmptyLines ?? true;
   const maxLineLength = options.maxLineLength ?? DEFAULT_JSONL_MAX_LINE_LENGTH;
   return new IterableDataset<T>(async function* (context) {
-    let lineNumber = 0;
-    for await (const line of readLines(bytes(source, context), { maxLineLength })) {
-      lineNumber++;
-      if (skipEmptyLines && line.trim() === '') continue;
-      let value: T;
-      try {
-        value = JSON.parse(line, options.reviver) as T;
-      } catch (error) {
-        throw new SyntaxError(`JSONL line ${lineNumber}: ${(error as Error).message}`, {
-          cause: error,
-        });
+    try {
+      yield* parseNdjsonStream<T>(bytes(source, context), {
+        reviver: options.reviver,
+        skipEmptyLines,
+        maxLineLength,
+      });
+    } catch (error) {
+      if (error instanceof NdjsonParseError) {
+        const cause = error.cause instanceof Error ? error.cause : error;
+        throw new SyntaxError(`JSONL line ${error.line}: ${cause.message}`, { cause });
       }
-      yield value;
+      throw error;
     }
   });
 }

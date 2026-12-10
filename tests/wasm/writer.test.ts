@@ -35,14 +35,22 @@ describe('internal:wasm/writer — modules', () => {
     values.forEach((v, i) => module.function(`i${i}`, [], ['i32'], (c) => c.i32(v)));
     module.function('wrapped', [], ['i32'], (c) => c.i32(0xffffffff));
     module.function('big', [], ['i64'], (c) => c.i64(-(2n ** 63n)));
+    module.function('bigMax', [], ['i64'], (c) => c.i64((1n << 63n) - 1n));
+    module.function('bigWrapped', [], ['i64'], (c) => c.i64((1n << 64n) - 1n));
     module.function('f32', [], ['f32'], (c) => c.f32(1.5));
+    module.function('f32NegZero', [], ['f32'], (c) => c.f32(-0));
     module.function('f64', [], ['f64'], (c) => c.f64(-0.1));
+    module.function('f64Inf', [], ['f64'], (c) => c.f64(-Infinity));
     const e = instantiate(module) as unknown as Record<string, () => number | bigint>;
     values.forEach((v, i) => t.equal(e[`i${i}`]!(), v, `i32.const ${v}`));
     t.equal(e.wrapped!(), -1);
     t.equal(e.big!(), -(2n ** 63n));
+    t.equal(e.bigMax!(), (1n << 63n) - 1n);
+    t.equal(e.bigWrapped!(), -1n);
     t.equal(e.f32!(), 1.5);
+    t.ok(Object.is(e.f32NegZero!(), -0));
     t.equal(e.f64!(), -0.1);
+    t.equal(e.f64Inf!(), -Infinity);
   });
 
   it('loops, branches, and ifs', (t) => {

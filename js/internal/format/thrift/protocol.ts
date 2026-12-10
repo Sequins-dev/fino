@@ -69,7 +69,7 @@ import { ByteReader, ByteWriter } from './io.ts';
  * opens a message.
  *
  * ```ts no_run
- * import { BinaryProtocol, TMessageType } from 'internal:format/thrift';
+ * import { BinaryProtocol, TMessageType } from 'fino:format/thrift';
  *
  * const w = new BinaryProtocol();
  * w.writeMessageBegin('ping', TMessageType.CALL, 7);
@@ -78,8 +78,6 @@ import { ByteReader, ByteWriter } from './io.ts';
  * const r = new BinaryProtocol(w.bytes());
  * const h = r.readMessageBegin(); // { name: 'ping', type: TMessageType.CALL, seqid: 7 }
  * ```
- *
- * @internal
  */
 export interface MessageHeader {
   /** Logical method name being invoked or replied to. */
@@ -100,7 +98,7 @@ export interface MessageHeader {
  * empty) rather than recovered.
  *
  * ```ts no_run
- * import { CompactProtocol, TType } from 'internal:format/thrift';
+ * import { CompactProtocol, TType } from 'fino:format/thrift';
  *
  * const r = new CompactProtocol(bytes);
  * r.readStructBegin();
@@ -112,8 +110,6 @@ export interface MessageHeader {
  * }
  * r.readStructEnd();
  * ```
- *
- * @internal
  */
 export interface FieldHeader {
   /** Field name; informational only and not carried on the wire by binary/compact. */
@@ -132,7 +128,7 @@ export interface FieldHeader {
  * to decode each half.
  *
  * ```ts no_run
- * import { CompactProtocol, TType } from 'internal:format/thrift';
+ * import { CompactProtocol, TType } from 'fino:format/thrift';
  *
  * const r = new CompactProtocol(bytes);
  * const h = r.readMapBegin();
@@ -144,8 +140,6 @@ export interface FieldHeader {
  * }
  * r.readMapEnd();
  * ```
- *
- * @internal
  */
 export interface MapHeader {
   /** Wire `TType` of every key in the map. */
@@ -163,7 +157,7 @@ export interface MapHeader {
  * follow, to be read with the scalar or container method matching that type.
  *
  * ```ts no_run
- * import { BinaryProtocol, TType } from 'internal:format/thrift';
+ * import { BinaryProtocol, TType } from 'fino:format/thrift';
  *
  * const r = new BinaryProtocol(bytes);
  * const h = r.readListBegin();
@@ -171,8 +165,6 @@ export interface MapHeader {
  * for (let i = 0; i < h.size; i++) items.push(r.readI32()); // h.elemType === TType.I32
  * r.readListEnd();
  * ```
- *
- * @internal
  */
 export interface ListHeader {
   /** Wire `TType` shared by every element of the list or set. */
@@ -199,7 +191,7 @@ export interface ListHeader {
  * methods throw when given a value the wire form cannot represent.
  *
  * ```ts no_run
- * import { JSONProtocol, TType, type Protocol } from 'internal:format/thrift';
+ * import { JSONProtocol, TType, type Protocol } from 'fino:format/thrift';
  *
  * function roundTrip(make: () => Protocol, read: (p: Protocol) => Uint8Array) {
  *   const w = make();
@@ -212,8 +204,6 @@ export interface ListHeader {
  *   return read(new JSONProtocol(w.bytes()) as unknown as Protocol);
  * }
  * ```
- *
- * @internal
  */
 export interface Protocol {
   /** Opens an RPC message envelope with its method name, `TMessageType` kind, and sequence id. */
@@ -319,8 +309,7 @@ export interface Protocol {
  * when you just want to serialize.
  *
  * ```ts no_run
- * import { ProtocolBase, type Protocol, TType } from 'internal:format/thrift';
- * import { ByteWriter } from 'internal:format/thrift';
+ * import { ProtocolBase, type Protocol } from 'fino:format/thrift';
  *
  * // Sketch of a subclass; the real protocols implement every Protocol method.
  * class MyProtocol extends ProtocolBase implements Protocol {
@@ -331,8 +320,6 @@ export interface Protocol {
  *   // ...remaining Protocol methods
  * }
  * ```
- *
- * @internal
  */
 export abstract class ProtocolBase {
   /**

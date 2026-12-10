@@ -48,7 +48,6 @@
   "js/data/arrow/vector.ts": 2,
   "js/data/parquet/compression.ts": 1,
   "js/data/parquet/delta.ts": 1,
-  "js/data/parquet/metadata.ts": 1,
   "js/data/parquet/nested.ts": 5,
   "js/data/parquet/schema.ts": 2,
   "js/data/parquet/writer.ts": 1,

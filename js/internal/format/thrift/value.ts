@@ -55,8 +55,7 @@ import { TType } from './types.ts';
  * message is transcoded between the binary, compact, and JSON formats.
  *
  * ```ts no_run
- * import { TType } from 'internal:format/thrift';
- * import type { ThriftValue } from 'internal:format/thrift/value';
+ * import { TType, type ThriftValue } from 'fino:format/thrift';
  *
  * const point: ThriftValue = {
  *   type: TType.STRUCT,
@@ -76,8 +75,6 @@ import { TType } from './types.ts';
  *   ],
  * };
  * ```
- *
- * @internal
  */
 export type ThriftValue =
   | {
@@ -142,8 +139,7 @@ export type ThriftValue =
  * underlying bytes are truncated or malformed.
  *
  * ```ts no_run
- * import { CompactProtocol, TType } from 'internal:format/thrift';
- * import { skip } from 'internal:format/thrift/value';
+ * import { CompactProtocol, TType, skip } from 'fino:format/thrift';
  *
  * // Read a struct but keep only field 1, skipping every other field.
  * const p = new CompactProtocol(bytes);
@@ -158,8 +154,6 @@ export type ThriftValue =
  * }
  * p.readStructEnd();
  * ```
- *
- * @internal
  */
 export function skip(protocol: Protocol, type: number): void {
   switch (type) {
@@ -238,8 +232,7 @@ export function skip(protocol: Protocol, type: number): void {
  * propagates a `ThriftError` on truncated or malformed input.
  *
  * ```ts no_run
- * import { CompactProtocol, TType } from 'internal:format/thrift';
- * import { readValue } from 'internal:format/thrift/value';
+ * import { CompactProtocol, TType, readValue } from 'fino:format/thrift';
  *
  * const p = new CompactProtocol(bytes);
  * const v = readValue(p, TType.LIST);
@@ -249,8 +242,6 @@ export function skip(protocol: Protocol, type: number): void {
  *   }
  * }
  * ```
- *
- * @internal
  */
 export function readValue(protocol: Protocol, type: number): ThriftValue {
   switch (type) {
@@ -344,8 +335,7 @@ export function readValue(protocol: Protocol, type: number): ThriftValue {
  * to `writeValue` on another to transcode it between wire formats.
  *
  * ```ts no_run
- * import { BinaryProtocol, TType } from 'internal:format/thrift';
- * import { writeValue, type ThriftValue } from 'internal:format/thrift/value';
+ * import { BinaryProtocol, TType, writeValue, type ThriftValue } from 'fino:format/thrift';
  *
  * const tags: ThriftValue = {
  *   type: TType.LIST,
@@ -360,8 +350,6 @@ export function readValue(protocol: Protocol, type: number): ThriftValue {
  * writeValue(p, tags);
  * const bytes = p.bytes();
  * ```
- *
- * @internal
  */
 export function writeValue(protocol: Protocol, value: ThriftValue): void {
   switch (value.type) {
@@ -421,15 +409,12 @@ export function writeValue(protocol: Protocol, value: ThriftValue): void {
  * if a field declares a type with no readable value.
  *
  * ```ts no_run
- * import { CompactProtocol, TType } from 'internal:format/thrift';
- * import { readStruct } from 'internal:format/thrift/value';
+ * import { CompactProtocol, TType, readStruct } from 'fino:format/thrift';
  *
  * const fields = readStruct(new CompactProtocol(bytes));
  * const name = fields.get(1);
  * if (name?.type === TType.STRING) console.log(name.value);
  * ```
- *
- * @internal
  */
 export function readStruct(protocol: Protocol): Map<number, ThriftValue> {
   const fields = new Map<number, ThriftValue>();
@@ -454,8 +439,7 @@ export function readStruct(protocol: Protocol): Map<number, ThriftValue> {
  * so order is not significant to correctness.
  *
  * ```ts no_run
- * import { BinaryProtocol, TType } from 'internal:format/thrift';
- * import { writeStruct, type ThriftValue } from 'internal:format/thrift/value';
+ * import { BinaryProtocol, TType, writeStruct, type ThriftValue } from 'fino:format/thrift';
  *
  * const fields = new Map<number, ThriftValue>([
  *   [1, { type: TType.STRING, value: 'ada' }],
@@ -466,8 +450,6 @@ export function readStruct(protocol: Protocol): Map<number, ThriftValue> {
  * writeStruct(p, fields);
  * const bytes = p.bytes();
  * ```
- *
- * @internal
  */
 export function writeStruct(protocol: Protocol, fields: Map<number, ThriftValue>): void {
   protocol.writeStructBegin();

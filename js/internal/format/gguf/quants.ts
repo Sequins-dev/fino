@@ -17,7 +17,7 @@
  *
  * @internal
  */
-import { fromF16Bits } from 'internal:tensor/dtype';
+import { fromBf16Bits, fromF16Bits } from 'internal:bytes/float';
 
 /** What ggml calls one tensor storage type. */
 export interface GgmlTypeInfo {
@@ -500,7 +500,7 @@ function plainInto(
     }
     case 30:
       // bf16 is the high half of a binary32, so widening is exact.
-      for (let i = 0; i < elements; i++) out[o + i] = bf16ToF32(view.getUint16(i * 2, true));
+      for (let i = 0; i < elements; i++) out[o + i] = fromBf16Bits(view.getUint16(i * 2, true));
       return;
     case 24:
       for (let i = 0; i < elements; i++) out[o + i] = view.getInt8(i);
@@ -519,12 +519,6 @@ function plainInto(
       return;
   }
   throw new TypeError(`dequantizing ${info.name} is not supported`);
-}
-
-const bf16Scratch = new DataView(new ArrayBuffer(4));
-function bf16ToF32(bits: number): number {
-  bf16Scratch.setUint32(0, bits << 16, true);
-  return bf16Scratch.getFloat32(0, true);
 }
 
 /** {@link dequantizeInto} into a new `Float32Array` of `elements` values. */

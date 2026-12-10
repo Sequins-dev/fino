@@ -23,6 +23,8 @@
  * @internal
  */
 
+import { ByteWriter } from 'fino:bytes/cursor';
+
 /** A WebAssembly value type. */
 export type ValType = 'i32' | 'i64' | 'f32' | 'f64' | 'v128';
 
@@ -466,82 +468,32 @@ function fail(message: string): never {
   throw new TypeError(`wasm writer: ${message}`);
 }
 
-/** A growable byte sink with the LEB128 and IEEE encodings modules use. */
-class Bytes {
-  #buffer = new Uint8Array(256);
-  #length = 0;
-  readonly #scratch = new DataView(new ArrayBuffer(8));
+const UTF8_ENCODER = new TextEncoder();
+const WASM_HEADER = Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00);
 
-  get length(): number {
-    return this.#length;
-  }
+function writeU32(out: ByteWriter, value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) fail(`${value} is not a u32`);
+  out.writeVarUint(value);
+}
 
-  byte(value: number): this {
-    if (this.#length === this.#buffer.length) {
-      const grown = new Uint8Array(this.#buffer.length * 2);
-      grown.set(this.#buffer);
-      this.#buffer = grown;
-    }
-    this.#buffer[this.#length++] = value;
-    return this;
-  }
+/** Signed LEB128 of an integer that fits `bits` (unsigned spellings wrap as two's complement). */
+function writeSigned(out: ByteWriter, value: bigint, bits: number): void {
+  const min = -(1n << BigInt(bits - 1));
+  const max = (1n << BigInt(bits)) - 1n;
+  if (value < min || value > max) fail(`${value} does not fit ${bits} bits`);
+  out.writeVarInt(BigInt.asIntN(bits, value));
+}
 
-  bytes(values: ArrayLike<number>): this {
-    for (let i = 0; i < values.length; i++) this.byte(values[i]!);
-    return this;
-  }
+function writeName(out: ByteWriter, text: string): void {
+  const encoded = UTF8_ENCODER.encode(text);
+  writeU32(out, encoded.byteLength);
+  out.writeBytes(encoded);
+}
 
-  u32(value: number): this {
-    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) fail(`${value} is not a u32`);
-    let v = value;
-    do {
-      const low = v & 0x7f;
-      v = Math.floor(v / 128);
-      this.byte(v === 0 ? low : low | 0x80);
-    } while (v !== 0);
-    return this;
-  }
-
-  /** Signed LEB128 of an integer that fits `bits`. */
-  signed(value: bigint, bits: number): this {
-    const min = -(1n << BigInt(bits - 1));
-    const max = (1n << BigInt(bits)) - 1n; // unsigned spellings are accepted and wrapped
-    if (value < min || value > max) fail(`${value} does not fit ${bits} bits`);
-    let v = BigInt.asIntN(bits, value);
-    for (;;) {
-      const low = Number(v & 0x7fn);
-      v >>= 7n;
-      const done = (v === 0n && (low & 0x40) === 0) || (v === -1n && (low & 0x40) !== 0);
-      this.byte(done ? low : low | 0x80);
-      if (done) return this;
-    }
-  }
-
-  f32(value: number): this {
-    this.#scratch.setFloat32(0, value, true);
-    for (let i = 0; i < 4; i++) this.byte(this.#scratch.getUint8(i));
-    return this;
-  }
-
-  f64(value: number): this {
-    this.#scratch.setFloat64(0, value, true);
-    for (let i = 0; i < 8; i++) this.byte(this.#scratch.getUint8(i));
-    return this;
-  }
-
-  name(text: string): this {
-    const encoded = new TextEncoder().encode(text);
-    return this.u32(encoded.length).bytes(encoded);
-  }
-
-  /** A length-prefixed copy of `other`. */
-  sized(other: Bytes): this {
-    return this.u32(other.length).bytes(other.view());
-  }
-
-  view(): Uint8Array {
-    return this.#buffer.subarray(0, this.#length);
-  }
+/** Write a length-prefixed copy of `other` into `out`. */
+function writeSized(out: ByteWriter, other: ByteWriter): void {
+  writeU32(out, other.length);
+  out.writeBytes(other.bytes());
 }
 
 /** Options for a memory access: a constant byte offset and an alignment hint. */
@@ -556,7 +508,7 @@ export interface MemArg {
  * returns the emitter, so instructions chain in program order.
  */
 export class WasmCode {
-  readonly #bytes = new Bytes();
+  readonly #bytes = new ByteWriter();
   readonly #locals: ValType[];
   readonly #params: number;
   #depth = 0;
@@ -580,12 +532,13 @@ export class WasmCode {
     if (plain !== undefined) {
       if (name === 'end') this.#close();
       if (name === 'else' && this.#depth === 0) fail('else outside a block');
-      this.#bytes.byte(plain);
+      this.#bytes.writeUint8(plain);
       return this;
     }
     const simd = SIMD[name];
     if (simd === undefined) fail(`unknown instruction '${name}'`);
-    this.#bytes.byte(0xfd).u32(simd);
+    this.#bytes.writeUint8(0xfd);
+    writeU32(this.#bytes, simd);
     return this;
   }
 
@@ -609,29 +562,35 @@ export class WasmCode {
 
   i32(value: number): this {
     if (!Number.isInteger(value)) fail(`i32.const ${value} is not an integer`);
-    this.#bytes.byte(0x41).signed(BigInt(value), 32);
+    this.#bytes.writeUint8(0x41);
+    writeSigned(this.#bytes, BigInt(value), 32);
     return this;
   }
 
   i64(value: bigint | number): this {
-    this.#bytes.byte(0x42).signed(BigInt(value), 64);
+    this.#bytes.writeUint8(0x42);
+    writeSigned(this.#bytes, BigInt(value), 64);
     return this;
   }
 
   f32(value: number): this {
-    this.#bytes.byte(0x43).f32(value);
+    this.#bytes.writeUint8(0x43);
+    this.#bytes.writeFloat32(value, true);
     return this;
   }
 
   f64(value: number): this {
-    this.#bytes.byte(0x44).f64(value);
+    this.#bytes.writeUint8(0x44);
+    this.#bytes.writeFloat64(value, true);
     return this;
   }
 
   /** `v128.const` from 16 bytes. */
   v128(bytes: ArrayLike<number>): this {
     if (bytes.length !== 16) fail('v128.const takes 16 bytes');
-    this.#bytes.byte(0xfd).u32(0x0c).bytes(Uint8Array.from(bytes));
+    this.#bytes.writeUint8(0xfd);
+    writeU32(this.#bytes, 0x0c);
+    this.#bytes.writeBytes(Uint8Array.from(bytes));
     return this;
   }
 
@@ -643,7 +602,9 @@ export class WasmCode {
     ) {
       fail('i8x16.shuffle takes 16 lane indices in 0..31');
     }
-    this.#bytes.byte(0xfd).u32(0x0d).bytes(Uint8Array.from(lanes));
+    this.#bytes.writeUint8(0xfd);
+    writeU32(this.#bytes, 0x0d);
+    this.#bytes.writeBytes(Uint8Array.from(lanes));
     return this;
   }
 
@@ -657,9 +618,13 @@ export class WasmCode {
     if (!Number.isInteger(align) || align < 0 || align > natural) {
       fail(`${name} alignment 2^${align} exceeds its natural 2^${natural}`);
     }
-    if (core) this.#bytes.byte(core[0]);
-    else this.#bytes.byte(0xfd).u32(simd![0]);
-    this.#bytes.u32(align).u32(offset);
+    if (core) this.#bytes.writeUint8(core[0]);
+    else {
+      this.#bytes.writeUint8(0xfd);
+      writeU32(this.#bytes, simd![0]);
+    }
+    writeU32(this.#bytes, align);
+    writeU32(this.#bytes, offset);
     return this;
   }
 
@@ -668,7 +633,9 @@ export class WasmCode {
     const entry = SIMD_LANE[name] ?? fail(`unknown lane instruction '${name}'`);
     if (!Number.isInteger(index) || index < 0 || index >= entry[1])
       fail(`${name} lane ${index} is out of range`);
-    this.#bytes.byte(0xfd).u32(entry[0]).byte(index);
+    this.#bytes.writeUint8(0xfd);
+    writeU32(this.#bytes, entry[0]);
+    this.#bytes.writeUint8(index);
     return this;
   }
 
@@ -698,7 +665,8 @@ export class WasmCode {
   }
 
   call(index: number): this {
-    this.#bytes.byte(0x10).u32(index);
+    this.#bytes.writeUint8(0x10);
+    writeU32(this.#bytes, index);
     return this;
   }
 
@@ -728,9 +696,9 @@ export class WasmCode {
   }
 
   /** @internal The encoded body with its local declarations. */
-  encode(): Bytes {
+  encode(): ByteWriter {
     if (this.#depth !== 0) fail(`a function body has ${this.#depth} unclosed blocks`);
-    const body = new Bytes();
+    const body = new ByteWriter();
     const extra = this.#locals.slice(this.#params);
     const groups: [ValType, number][] = [];
     for (const type of extra) {
@@ -738,23 +706,29 @@ export class WasmCode {
       if (last && last[0] === type) last[1]++;
       else groups.push([type, 1]);
     }
-    body.u32(groups.length);
-    for (const [type, count] of groups) body.u32(count).byte(VALTYPE[type]);
-    body.bytes(this.#bytes.view()).byte(0x0b);
+    writeU32(body, groups.length);
+    for (const [type, count] of groups) {
+      writeU32(body, count);
+      body.writeUint8(VALTYPE[type]);
+    }
+    body.writeBytes(this.#bytes.bytes());
+    body.writeUint8(0x0b);
     return body;
   }
 
   #local(opcode: number, index: number): this {
     if (!Number.isInteger(index) || index < 0 || index >= this.#locals.length)
       fail(`local ${index} is not declared`);
-    this.#bytes.byte(opcode).u32(index);
+    this.#bytes.writeUint8(opcode);
+    writeU32(this.#bytes, index);
     return this;
   }
 
   #open(opcode: number, type: BlockType): this {
-    this.#bytes
-      .byte(opcode)
-      .byte(type === null ? 0x40 : (VALTYPE[type] ?? fail(`unknown block type '${type}'`)));
+    this.#bytes.writeUint8(opcode);
+    this.#bytes.writeUint8(
+      type === null ? 0x40 : (VALTYPE[type] ?? fail(`unknown block type '${type}'`)),
+    );
     this.#depth++;
     return this;
   }
@@ -767,7 +741,8 @@ export class WasmCode {
   #branch(opcode: number, depth: number): this {
     if (!Number.isInteger(depth) || depth < 0 || depth > this.#depth)
       fail(`branch depth ${depth} is out of range`);
-    this.#bytes.byte(opcode).u32(depth);
+    this.#bytes.writeUint8(opcode);
+    writeU32(this.#bytes, depth);
     return this;
   }
 }
@@ -787,8 +762,8 @@ interface FunctionEntry {
 /** A module under construction. */
 export class WasmModule {
   readonly #types: string[] = [];
-  readonly #typeBytes: Bytes[] = [];
-  readonly #imports: Bytes[] = [];
+  readonly #typeBytes: ByteWriter[] = [];
+  readonly #imports: ByteWriter[] = [];
   #importedFunctions = 0;
   #memory: MemoryLimits | null = null;
   #memoryImported = false;
@@ -800,10 +775,12 @@ export class WasmModule {
     const key = `${params.join(',')}->${results.join(',')}`;
     const known = this.#types.indexOf(key);
     if (known >= 0) return known;
-    const bytes = new Bytes().byte(0x60).u32(params.length);
-    for (const p of params) bytes.byte(VALTYPE[p] ?? fail(`unknown value type '${p}'`));
-    bytes.u32(results.length);
-    for (const r of results) bytes.byte(VALTYPE[r] ?? fail(`unknown value type '${r}'`));
+    const bytes = new ByteWriter();
+    bytes.writeUint8(0x60);
+    writeU32(bytes, params.length);
+    for (const p of params) bytes.writeUint8(VALTYPE[p] ?? fail(`unknown value type '${p}'`));
+    writeU32(bytes, results.length);
+    for (const r of results) bytes.writeUint8(VALTYPE[r] ?? fail(`unknown value type '${r}'`));
     this.#types.push(key);
     this.#typeBytes.push(bytes);
     return this.#types.length - 1;
@@ -814,9 +791,12 @@ export class WasmModule {
     if (this.#memory) fail('the module already has a memory');
     this.#memory = limits;
     this.#memoryImported = true;
-    this.#imports.push(
-      new Bytes().name(module).name(name).byte(0x02).bytes(encodeLimits(limits).view()),
-    );
+    const entry = new ByteWriter();
+    writeName(entry, module);
+    writeName(entry, name);
+    entry.writeUint8(0x02);
+    entry.writeBytes(encodeLimits(limits).bytes());
+    this.#imports.push(entry);
     return this;
   }
 
@@ -829,7 +809,12 @@ export class WasmModule {
   ): number {
     if (this.#functions.length) fail('functions must be imported before any is defined');
     const type = this.type(params, results);
-    this.#imports.push(new Bytes().name(module).name(name).byte(0x00).u32(type));
+    const entry = new ByteWriter();
+    writeName(entry, module);
+    writeName(entry, name);
+    entry.writeUint8(0x00);
+    writeU32(entry, type);
+    this.#imports.push(entry);
     return this.#importedFunctions++;
   }
 
@@ -862,31 +847,46 @@ export class WasmModule {
 
   /** The binary module. */
   encode(): Uint8Array {
-    const out = new Bytes().bytes([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-    const section = (id: number, entries: readonly Bytes[]) => {
+    const out = new ByteWriter();
+    out.writeBytes(WASM_HEADER);
+    const section = (id: number, entries: readonly ByteWriter[]) => {
       if (!entries.length) return;
-      const content = new Bytes().u32(entries.length);
-      for (const entry of entries) content.bytes(entry.view());
-      out.byte(id).sized(content);
+      const content = new ByteWriter();
+      writeU32(content, entries.length);
+      for (const entry of entries) content.writeBytes(entry.bytes());
+      out.writeUint8(id);
+      writeSized(out, content);
     };
     section(1, this.#typeBytes);
     section(2, this.#imports);
     section(
       3,
-      this.#functions.map((f) => new Bytes().u32(f.type)),
+      this.#functions.map((f) => {
+        const entry = new ByteWriter();
+        writeU32(entry, f.type);
+        return entry;
+      }),
     );
     if (this.#memory && !this.#memoryImported) section(5, [encodeLimits(this.#memory)]);
     section(
       7,
-      [...this.#exports].map(([name, [kind, index]]) =>
-        new Bytes().name(name).byte(kind).u32(index),
-      ),
+      [...this.#exports].map(([name, [kind, index]]) => {
+        const entry = new ByteWriter();
+        writeName(entry, name);
+        entry.writeUint8(kind);
+        writeU32(entry, index);
+        return entry;
+      }),
     );
     section(
       10,
-      this.#functions.map((f) => new Bytes().sized(f.code.encode())),
+      this.#functions.map((f) => {
+        const entry = new ByteWriter();
+        writeSized(entry, f.code.encode());
+        return entry;
+      }),
     );
-    return out.view().slice();
+    return out.bytes().slice();
   }
 
   #export(name: string, kind: number, index: number): void {
@@ -895,13 +895,15 @@ export class WasmModule {
   }
 }
 
-function encodeLimits(limits: MemoryLimits): Bytes {
+function encodeLimits(limits: MemoryLimits): ByteWriter {
   const { initial, maximum, shared = false } = limits;
   if (shared && maximum === undefined) fail('a shared memory needs a maximum');
   if (maximum !== undefined && maximum < initial)
     fail(`memory maximum ${maximum} is below its initial ${initial}`);
   const flags = (maximum !== undefined ? 1 : 0) | (shared ? 2 : 0);
-  const bytes = new Bytes().byte(flags).u32(initial);
-  if (maximum !== undefined) bytes.u32(maximum);
+  const bytes = new ByteWriter();
+  bytes.writeUint8(flags);
+  writeU32(bytes, initial);
+  if (maximum !== undefined) writeU32(bytes, maximum);
   return bytes;
 }
