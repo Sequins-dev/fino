@@ -431,7 +431,7 @@ export class TlsReader extends BufferedBytesReader {
       let ssl = this.#ssl();
       if (ssl === null) return { done: true, value: undefined };
       if (this.#needsReadable && openssl.sslPending(ssl) <= 0) {
-        await loop.readable(this.#fd);
+        if (!(await settledReady(loop.readable(this.#fd)))) return { done: true, value: undefined };
         ssl = this.#ssl();
         if (ssl === null) return { done: true, value: undefined };
       }
@@ -449,7 +449,7 @@ export class TlsReader extends BufferedBytesReader {
         continue;
       }
       if (err === openssl.SSL_ERROR_WANT_WRITE) {
-        await loop.writable(this.#fd);
+        if (!(await settledReady(loop.writable(this.#fd)))) return { done: true, value: undefined };
         continue;
       }
       // Fatal protocol or syscall error — throw so callers can distinguish
@@ -459,6 +459,19 @@ export class TlsReader extends BufferedBytesReader {
       }
       return { done: true, value: undefined };
     }
+  }
+}
+/**
+ * Await a readiness watch, returning false when closing the socket or this
+ * half withdrew it: the descriptor is gone and must not be retried.
+ */
+async function settledReady(watch: Promise<unknown>): Promise<boolean> {
+  try {
+    await watch;
+    return true;
+  } catch (error) {
+    if (error instanceof loop.ReadinessWithdrawnError) return false;
+    throw error;
   }
 }
 // ---------------------------------------------------------------------------
@@ -580,7 +593,7 @@ export class TlsWriter extends BufferedBytesWriter {
         const t = loop.timeout(100);
         const ready = loop.writableOrAbort(this.#fd);
         try {
-          await Promise.race([ready, t]);
+          await Promise.race([settledReady(ready), t]);
         } finally {
           t.cancel();
           // After a forced close the fd number may already belong to another
@@ -591,8 +604,8 @@ export class TlsWriter extends BufferedBytesWriter {
         continue;
       }
       if (err === openssl.SSL_ERROR_WANT_READ) {
-        await loop.readable(this.#fd);
-        if (this.closed) throw new Error(TLS_CLOSED_DURING_WRITE);
+        const ready = await settledReady(loop.readable(this.#fd));
+        if (!ready || this.closed) throw new Error(TLS_CLOSED_DURING_WRITE);
         continue;
       }
       throw new Error('TLS write failed');

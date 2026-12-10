@@ -29,7 +29,7 @@ import {
 } from 'internal:scheduler-native';
 import { env } from 'internal:process';
 import { createTransitChannel } from 'internal:transit-port';
-import { readable, refReads, removeRead, unrefReads } from 'internal:runtime/loop';
+import { ignoreWithdrawn, readable, refReads, removeRead, unrefReads } from 'internal:runtime/loop';
 import { resolveRpc, rejectRpc, pushChunk, endStream, errStream } from 'internal:parent-rpc';
 
 // Retain control metadata only: payloads can contain secrets or application data.
@@ -750,7 +750,8 @@ export class RealmPort extends BaseTransportPort {
     this.#watching = true;
     try {
       while (!this._closed) {
-        await readable(this.#link.wakeFd);
+        // _onClose() withdraws the watch; the check below then ends the loop.
+        await readable(this.#link.wakeFd).catch(ignoreWithdrawn);
         if (this._closed) break;
         this._drain();
       }

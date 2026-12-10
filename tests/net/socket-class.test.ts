@@ -240,6 +240,15 @@ describe('Server', () => {
     for (const c of clientSocks) c.close();
     server.close();
   });
+  it('a pending accept() resolves null when its listener closes', async (t) => {
+    const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const pending = server.accept();
+    // Let accept() park on the listener's readiness watch first.
+    await loop.timeout(5);
+    server.close();
+    const result = await Promise.race([pending, loop.timeout(1_000).then(() => 'hung' as const)]);
+    t.equal(result, null, 'the parked accept ends with null instead of hanging or throwing');
+  });
 });
 describe('HTTP integration', () => {
   it('serializeResponse + parseResponse roundtrip via Socket', async (t) => {
