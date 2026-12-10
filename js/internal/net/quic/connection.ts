@@ -87,23 +87,8 @@ import {
   sym as ngtcp2Sym,
 } from './ngtcp2/bindings.ts';
 import {
-  clearConnectionRef,
-  configureSessionForConnection,
-  freeContext,
-  freeNativeHandle,
-  freeSession,
-  getAlpnSelected,
-  getHandshakeInfo,
-  getPeerCertificate,
-  exportKeyingMaterial as exportTlsKeyingMaterial,
-  exportSession,
-  newClientSession,
-  newNativeHandle,
-  sendSessionTicket,
-  setConnectionRef,
-  setSessionTicketCallback,
+  emptyHandshakeInfo,
   sym as cryptoSym,
-  type QuicCryptoBackend,
   type QuicTlsContext,
   type QuicTlsSession,
 } from './ngtcp2/crypto.ts';
@@ -299,7 +284,6 @@ export class QuicConnection extends EventTarget {
   #runtime: QuicRuntime;
   #ctx: QuicTlsContext | null;
   #tls: QuicTlsSession | null;
-  #tlsNativeBackend: QuicCryptoBackend | null = null;
   #options: ResolvedQuicOptions;
   #wireVersion = NGTCP2_PROTO_VER_V1;
   #tlsNativeHandle: ArrayBuffer | null = null;
@@ -567,7 +551,7 @@ export class QuicConnection extends EventTarget {
   }
   /** The ALPN protocol negotiated with the peer, or the empty string if none. */
   get alpnProtocol(): string {
-    return getAlpnSelected(this.#tls);
+    return this.#tls?.getAlpnSelected() ?? '';
   }
   /** True once the connection has reached the `'connected'` state. */
   get handshakeComplete(): boolean {
@@ -623,7 +607,8 @@ export class QuicConnection extends EventTarget {
    */
   exportKeyingMaterial(label: string, context: Uint8Array, length: number): ArrayBuffer {
     if (this.#state !== 'connected') throw new Error('QUIC connection is not connected');
-    return exportTlsKeyingMaterial(this.#tls, label, context, length);
+    if (this.#tls === null) throw new Error('QUIC TLS session is not available');
+    return this.#tls.exportKeyingMaterial(label, context, length);
   }
   [quicConnectionInternals.isClosedForInternalUse](): boolean {
     return this.#closed;
@@ -1321,7 +1306,7 @@ export class QuicConnection extends EventTarget {
       this.#sessionKey !== null &&
       this.#options.sessionStore !== undefined
     ) {
-      const ticket = exportSession(this.#tls);
+      const ticket = this.#tls.exportSession();
       if (ticket !== null && ticket.byteLength > 0) {
         await this.#saveSessionTicket(ticket, false);
       }
@@ -1358,19 +1343,17 @@ export class QuicConnection extends EventTarget {
       this.#endpoint[quicEndpointInternals.unregisterStatelessResetToken](token, this);
     }
     this.#statelessResetTokens.clear();
-    if (this.#tlsNativeHandle !== null && this.#tlsNativeBackend !== null) {
-      freeNativeHandle(this.#tlsNativeBackend, this.#tlsNativeHandle);
+    if (this.#tlsNativeHandle !== null && this.#tls !== null) {
+      this.#tls.freeNativeHandle(this.#tlsNativeHandle);
       this.#tlsNativeHandle = null;
-      this.#tlsNativeBackend = null;
     }
     if (this.#tls !== null) {
-      if (this.#tls.backend !== 'gnutls') setSessionTicketCallback(this.#tls, null);
-      clearConnectionRef(this.#tls);
-      freeSession(this.#tls);
+      this.#tls.clearConnectionRef();
+      this.#tls.dispose();
       this.#tls = null;
     }
     if (this.#ctx !== null) {
-      freeContext(this.#ctx);
+      this.#ctx.dispose();
       this.#ctx = null;
     }
     if (this.#role === 'client') {
@@ -1674,19 +1657,18 @@ export class QuicConnection extends EventTarget {
       preferredAddress,
       statelessResetToken,
     );
-    this.#tlsNativeHandle = newNativeHandle(this.#tls!);
-    this.#tlsNativeBackend = this.#tls!.backend;
+    this.#tlsNativeHandle = this.#tls!.newNativeHandle();
     this.#wireVersion = version;
     writePtr(this.#connRef, 0, getConnRefPointer());
     writeAddress(this.#connRef, 8, Pointer.addr(this.#userData) as bigint);
-    setConnectionRef(this.#tls!, this.#connRef);
+    this.#tls!.setConnectionRef(this.#connRef);
     if (client) {
-      setSessionTicketCallback(this.#tls!, (ticket) => {
+      this.#tls!.setSessionTicketCallback((ticket) => {
         const copy = ticket.slice();
         this.#runtime.defer(() => this[quicConnectionInternals.onSessionTicket](copy));
       });
     }
-    configureSessionForConnection(client ? 'client' : 'server', this.#tls!);
+    this.#tls!.configureSessionForConnection(client ? 'client' : 'server');
     const fn = client
       ? ngtcp2Sym!.ngtcp2_conn_client_new_versioned
       : ngtcp2Sym!.ngtcp2_conn_server_new_versioned;
@@ -1839,8 +1821,11 @@ export class QuicConnection extends EventTarget {
     this.#earlyDataReady = false;
     this.#earlyDataQueuedBytes = 0;
     const alpnProtocol = this.alpnProtocol;
-    const handshakeInfo = getHandshakeInfo(this.#tls, this.#serverName);
-    this.#peerCertificate = getPeerCertificate(this.#tls);
+    const handshakeInfo =
+      this.#tls !== null
+        ? this.#tls.getHandshakeInfo(this.#serverName)
+        : emptyHandshakeInfo(this.#serverName);
+    this.#peerCertificate = this.#tls !== null ? this.#tls.getPeerCertificate() : null;
     this.#peerVerification = {
       verified: handshakeInfo.validationErrorCode === 0,
       errorCode: handshakeInfo.validationErrorCode,
@@ -1894,7 +1879,7 @@ export class QuicConnection extends EventTarget {
       this.#sessionTicketScheduled = false;
       if (this.#closed || this.#tls === null) return;
       this.#submitNewToken();
-      sendSessionTicket(this.#tls);
+      this.#tls.sendSessionTicket();
       const rc = cryptoSym!.ngtcp2_crypto_read_write_crypto_data(
         this.#conn,
         NGTCP2_ENCRYPTION_LEVEL_1RTT,
@@ -2356,18 +2341,15 @@ export class QuicConnection extends EventTarget {
       ngtcp2Sym!.ngtcp2_conn_del(this.#conn);
       this.#conn = new ArrayBuffer(8);
     }
-    if (this.#tlsNativeHandle !== null && this.#tlsNativeBackend !== null) {
-      freeNativeHandle(this.#tlsNativeBackend, this.#tlsNativeHandle);
+    if (this.#tlsNativeHandle !== null && this.#tls !== null) {
+      this.#tls.freeNativeHandle(this.#tlsNativeHandle);
       this.#tlsNativeHandle = null;
-      this.#tlsNativeBackend = null;
     }
     if (this.#tls !== null) {
-      if (this.#tls.backend !== 'gnutls') setSessionTicketCallback(this.#tls, null);
-      clearConnectionRef(this.#tls);
-      freeSession(this.#tls);
+      this.#tls.clearConnectionRef();
+      this.#tls.dispose();
     }
-    this.#tls = newClientSession(
-      this.#ctx,
+    this.#tls = this.#ctx.newClientSession(
       this.alpnProtocols.slice(),
       this.#serverName,
       this.#clientVerifyPeer,

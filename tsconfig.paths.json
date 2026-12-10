@@ -1429,8 +1429,14 @@
       "internal:net/quic/endpoint": [
         "./js/internal/net/quic/endpoint.ts"
       ],
+      "internal:net/quic/events": [
+        "./js/internal/net/quic/events.ts"
+      ],
       "internal:net/quic/listener": [
         "./js/internal/net/quic/listener.ts"
+      ],
+      "internal:net/quic/native-structs": [
+        "./js/internal/net/quic/native-structs.ts"
       ],
       "internal:net/quic/ngtcp2/bindings": [
         "./js/internal/net/quic/ngtcp2/bindings.ts"
@@ -1444,8 +1450,14 @@
       "internal:net/quic/ngtcp2/crypto-ossl": [
         "./js/internal/net/quic/ngtcp2/crypto-ossl.ts"
       ],
+      "internal:net/quic/options": [
+        "./js/internal/net/quic/options.ts"
+      ],
       "internal:net/quic/stream": [
         "./js/internal/net/quic/stream.ts"
+      ],
+      "internal:net/quic/types": [
+        "./js/internal/net/quic/types.ts"
       ],
       "internal:net/simulated-provider": [
         "./js/internal/net/simulated-provider.ts"
@@ -1458,6 +1470,15 @@
       ],
       "internal:openssl": [
         "./js/internal/openssl.ts"
+      ],
+      "internal:openssl/crypto": [
+        "./js/internal/openssl/crypto.ts"
+      ],
+      "internal:openssl/loader": [
+        "./js/internal/openssl/loader.ts"
+      ],
+      "internal:openssl/ssl": [
+        "./js/internal/openssl/ssl.ts"
       ],
       "internal:opentelemetry/bootstrap": [
         "./js/internal/opentelemetry/bootstrap.ts"

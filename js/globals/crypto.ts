@@ -57,7 +57,7 @@
  * W3C Web Cryptography API: https://www.w3.org/TR/WebCryptoAPI/
  */
 import { decodeBase64Url, encodeBase64Url } from 'fino:bytes';
-import * as openssl from '../internal/openssl.ts';
+import * as openssl from '../internal/openssl/crypto.ts';
 import { DOMException, QuotaExceededError, _registerCryptoKeyCloneHelper } from './encoding.ts';
 import { v4 as _uuidV4 } from 'fino:uuid';
 // ---------------------------------------------------------------------------
@@ -2670,14 +2670,3 @@ globalThis.crypto = crypto as unknown as typeof globalThis.crypto;
  * ```
  */
 export const cryptoAvailable = openssl.cryptoAvailable;
-/**
- * Whether the OpenSSL libssl TLS backend loaded successfully.
- *
- * This flag is exported from the crypto globals module for code that wants to
- * check TLS support alongside crypto support.
- *
- * ```ts no_run
- * if (!tlsAvailable) console.warn('tls disabled');
- * ```
- */
-export const tlsAvailable = openssl.tlsAvailable;

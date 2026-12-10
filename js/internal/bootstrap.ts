@@ -157,7 +157,6 @@ import {
   CryptoKey,
   crypto,
   cryptoAvailable,
-  tlsAvailable,
   fetch,
   Headers,
   Request,
@@ -177,6 +176,7 @@ import {
   BroadcastChannel,
 } from '../globals/global.ts';
 import { FileReaderSync } from '../globals/blob.ts';
+import { isTlsAvailable } from './openssl/ssl.ts';
 import { createParentPort, postControl, type RealmPort } from 'internal:realm/transport-port';
 import { attachParentRpcPort } from 'internal:parent-rpc';
 import { getWakeReadFd } from 'internal:thread-port';
@@ -279,7 +279,6 @@ const _globalBindings: Record<string, unknown> = {
   CryptoKey,
   crypto,
   cryptoAvailable,
-  tlsAvailable,
   fetch,
   Headers,
   Request,
@@ -328,6 +327,21 @@ const performanceGlobalDescriptor = ObjectGetOwnPropertyDescriptor(
   },
   'performance',
 )!;
+ObjectDefineProperty(globalThis, 'tlsAvailable', {
+  get() {
+    return isTlsAvailable();
+  },
+  set(value: unknown) {
+    ObjectDefineProperty(globalThis, 'tlsAvailable', {
+      value,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  },
+  enumerable: false,
+  configurable: true,
+});
 ObjectDefineProperty(globalThis, 'performance', {
   ...performanceGlobalDescriptor,
   enumerable: true,
