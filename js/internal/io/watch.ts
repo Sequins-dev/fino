@@ -2,7 +2,7 @@
  * internal:io/watch — direct inotify operations for Linux file watching.
  *
  * `lib` is `null` on macOS, where file watching uses kqueue vnode readiness.
- * Simulations replace this module; see `internal:sim/io`.
+ * Simulations replace this module; see `internal:io/denied`.
  *
  * @internal
  */

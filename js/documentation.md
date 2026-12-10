@@ -27,6 +27,8 @@ agents, sessions, and how the layers fit together.
   only when relevant.
 - [Agent Memory](./ai/memory-design.md) — durable cross-session semantic
   memory, scoped recall, labels, feedback, reinforcement, and forgetting.
+- [Isolated Agents](./ai/isolated-agents.md) — running agent and sub-agent
+  loops in Realms with narrowed imports and parent-side host tools.
 
 ## Isolate Code
 

@@ -2690,3 +2690,95 @@ describe('H2 server — cleanup', { exclusive: true }, () => {
     );
   });
 });
+describe('Nghttp2Session — native lifetime', () => {
+  const callbacks = (onFrame: () => void = () => {}) => ({
+    onBeginHeaders() {},
+    onHeader() {},
+    onFrameRecv: onFrame,
+    onDataChunk() {},
+    onStreamClose() {},
+  });
+  function clientPreface(): Uint8Array {
+    const client = (Nghttp2Session as any).createClient(callbacks());
+    try {
+      client.submitSettings([]);
+      client.submitRequest(
+        [
+          [':method', 'GET'],
+          [':path', '/'],
+          [':scheme', 'http'],
+          [':authority', 'example.test'],
+        ],
+        false,
+      );
+      const parts: Uint8Array[] = [];
+      while (client.wantWrite()) {
+        const bytes = client.flush();
+        if (!bytes) break;
+        parts.push(bytes);
+      }
+      const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.byteLength;
+      }
+      return out;
+    } finally {
+      client.close();
+    }
+  }
+
+  it('a close from inside an nghttp2 callback defers the free until recv returns', (t) => {
+    if (!h2Available) return;
+    const preface = clientPreface();
+    let frames = 0;
+    let server: any;
+    server = (Nghttp2Session as any).createServer(
+      callbacks(() => {
+        frames++;
+        // The first frame (SETTINGS) closes the session while nghttp2 is
+        // still parsing the HEADERS that follow in the same buffer.
+        server.close();
+      }),
+    );
+    server.submitSettings([]);
+    const consumed = server.recv(preface);
+    t.equal(consumed, preface.byteLength, 'nghttp2 finished the buffer it was handed');
+    t.ok(frames >= 1, 'the callback ran');
+    t.equal(server.isClosed, true, 'the session reports closed');
+    t.equal(server.recv(preface), 0, 'recv after close is a no-op');
+  });
+
+  it('every operation on a closed session is safe and never reaches nghttp2', (t) => {
+    if (!h2Available) return;
+    const server = (Nghttp2Session as any).createServer(callbacks());
+    server.close();
+    server.close();
+    t.equal(server.wantWrite(), false, 'wantWrite');
+    t.equal(server.wantRead(), false, 'wantRead');
+    t.equal(server.flush(), null, 'flush');
+    server.submitGoaway(0, 0);
+    server.submitRstStream(1, 0x8);
+    server.resumeData(1);
+    t.throws(() => server.submitResponse(1, [[':status', '200']], false), /session closed/);
+    t.throws(() => server.submitTrailer(1, [['x', 'y']]), /session closed/);
+    t.throws(() => server.submitSettings([]), /session closed/);
+    t.throws(() => server.upgradeFromH1(new Uint8Array(0), false), /session closed/);
+    const client = (Nghttp2Session as any).createClient(callbacks());
+    client.close();
+    t.throws(
+      () =>
+        client.submitRequest(
+          [
+            [':method', 'GET'],
+            [':path', '/'],
+            [':scheme', 'http'],
+            [':authority', 'example.test'],
+          ],
+          false,
+        ),
+      /session closed/,
+    );
+  });
+});

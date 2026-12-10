@@ -249,7 +249,9 @@ function normalizeOptions(
  */
 export class PromptSession {
   /**
-   * Whether this session may ask questions on stdin/stdout.
+   * Whether this session may ask questions on stdin/stdout. Fixed at
+   * construction: code holding a session it was handed cannot turn a
+   * non-interactive one into a stdin reader.
    *
    * ```ts no_run
    * import { PromptSession } from 'fino:tty/prompt';
@@ -258,7 +260,10 @@ export class PromptSession {
    * prompt.isInteractive; // false
    * ```
    */
-  isInteractive: boolean;
+  get isInteractive(): boolean {
+    return this.#interactive;
+  }
+  #interactive: boolean;
   /**
    * Private property `#readLine` used by `PromptSession`.
    *
@@ -344,7 +349,7 @@ export class PromptSession {
    * ```
    */
   constructor(options: PromptSessionOptions = {}) {
-    this.isInteractive = options.isInteractive ?? (stdinIsTTY && stdoutIsTTY);
+    this.#interactive = options.isInteractive ?? (stdinIsTTY && stdoutIsTTY);
     this.#readLine = options.readLine ?? readLine;
     this.#write = options.write ?? writeStdout;
     this.#writeError = options.writeError ?? writeStderr;

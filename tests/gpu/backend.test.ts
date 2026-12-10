@@ -11,12 +11,14 @@ import { describe, it } from 'fino:test/test';
 import { GpuBackend, gpuProvider } from 'internal:gpu/backend';
 import { createFakeDriver } from 'internal:gpu/fake';
 import { openMetalDriver } from 'internal:gpu/metal';
+import { MAX_STRIDED_RANK } from 'internal:kernel/templates/structural';
 import type { DeviceBackend, Stream, TensorDesc } from 'internal:tensor/backend';
 import { formatReport, runConformance, type ConformanceReport } from 'internal:tensor/conformance';
 import { backendFor } from 'internal:tensor/create';
 import type { DType } from 'internal:tensor/dtype';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry } from 'internal:tensor/registry';
+import { MAX_RANK } from 'internal:tensor/shape';
 import { unexplainedSkips } from './conformance.ts';
 
 const metal = openMetalDriver();
@@ -259,6 +261,138 @@ describe('GPU backend', () => {
         return out;
       },
       'accumulating into every other element',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        // Rows 2 and 0 of a [3, 2] view striding over every other half float.
+        const x = tensor(b, 'f16', new Uint16Array([0x3c00, 0x4000, 0x4200, 0x4400]), [2, 2]);
+        const out = tensor(b, 'f16', new Uint16Array(12).fill(0x7e00), [3, 2], {
+          strides: [4, 2],
+          offset: 1,
+        });
+        b.indexAxis('slice', 'put', x, tensor(b, 'i32', new Int32Array([2, 0]), [2]), out, 0, s);
+        return out;
+      },
+      'putting rows into a strided view',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        const x = tensor(b, 'bool', new Uint8Array([1, 1, 0]), [3]);
+        const out = tensor(b, 'bool', new Uint8Array([0, 0, 0, 1, 1]), [5]);
+        b.indexAxis(
+          'element',
+          'put',
+          x,
+          tensor(b, 'i32', new Int32Array([4, 0, 3]), [3]),
+          out,
+          0,
+          s,
+        );
+        return out;
+      },
+      'putting bool elements',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        // A transposed [2, 2] window of half floats at [1, 2] of a [3, 4]
+        // view striding over every other element, past an offset.
+        const x = tensor(b, 'f16', new Uint16Array([0x3c00, 0x4000, 0x4200, 0x4400]), [2, 2], {
+          strides: [1, 2],
+        });
+        const out = tensor(b, 'f16', new Uint16Array(26).fill(0x7e00), [3, 4], {
+          strides: [8, 2],
+          offset: 1,
+        });
+        b.copyAt!(x, tensor(b, 'i32', new Int32Array([1, 2]), [2]), out, s);
+        return out;
+      },
+      'copying a window into a strided view',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        const x = tensor(b, 'bool', new Uint8Array([1, 1, 0]), [1, 3]);
+        const out = tensor(b, 'bool', new Uint8Array(10), [2, 5]);
+        b.copyAt!(x, tensor(b, 'i32', new Int32Array([1, 1]), [2]), out, s);
+        return out;
+      },
+      'copying a bool window, neighbouring bytes from different invocations',
+    );
+    await agree(
+      t,
+      gpu,
+      (b, s) => {
+        const out = tensor(b, 'i32', new Int32Array([5]), []);
+        b.copyAt!(
+          tensor(b, 'i32', new Int32Array([-3]), []),
+          tensor(b, 'i32', new Int32Array(0), [0]),
+          out,
+          s,
+        );
+        return out;
+      },
+      'copying a scalar, which has no start',
+    );
+    gpu.dispose();
+  });
+
+  it('states the copyAt rank limit, which every tensor rank fits', (t) => {
+    const gpu = fake();
+    t.equal(gpu.maxCopyAtRank, MAX_STRIDED_RANK);
+    // sliceUpdate composes a higher-rank update from indexAxis instead.
+    t.ok(MAX_RANK <= gpu.maxCopyAtRank, 'no tensor has more axes than copyAt takes');
+    const shape = new Array<number>(gpu.maxCopyAtRank + 1).fill(2);
+    const x = tensor(gpu, 'f32', new Float32Array(2 ** shape.length), shape);
+    const out = tensor(gpu, 'f32', new Float32Array(2 ** shape.length), shape);
+    const starts = tensor(gpu, 'i32', new Int32Array(shape.length), [shape.length]);
+    t.throws(
+      () => gpu.copyAt(x, starts, out, gpu.defaultStream),
+      /views of up to 8 uncollapsible axes, not 9/,
+    );
+    gpu.dispose();
+  });
+
+  it('raises copyAt starts out of range at the next sync, having written nothing', async (t) => {
+    const gpu = fake();
+    const x = tensor(gpu, 'f32', f32(1, 2), [1, 2]);
+    const out = tensor(gpu, 'f32', f32(0, 0, 0, 0, 0, 0), [2, 3]);
+    for (const starts of [
+      [0, 2],
+      [-1, 0],
+      [2, 0],
+    ]) {
+      gpu.copyAt(x, tensor(gpu, 'i32', new Int32Array(starts), [2]), out, gpu.defaultStream);
+      await t.rejects(
+        () => gpu.sync(gpu.defaultStream),
+        /copyAt starts are out of range for \[1, 2\] in \[2, 3\]/,
+        `starts [${starts.join(', ')}]`,
+      );
+    }
+    t.deepEqual([...new Float32Array((await contents(gpu, out)).buffer)], [0, 0, 0, 0, 0, 0]);
+    // An empty window writes nothing and reads no start.
+    const none = tensor(gpu, 'f32', f32(), [0, 2]);
+    gpu.copyAt(none, tensor(gpu, 'i32', new Int32Array([9, 9]), [2]), out, gpu.defaultStream);
+    await gpu.sync(gpu.defaultStream);
+    t.throws(
+      () => gpu.copyAt(x, tensor(gpu, 'f32', f32(0, 0), [2]), out, gpu.defaultStream),
+      /copyAt starts for rank 2 are an i32 tensor of shape \[2\]/,
+    );
+    t.throws(
+      () =>
+        gpu.copyAt(
+          tensor(gpu, 'f32', f32(1, 2, 3, 4), [1, 4]),
+          tensor(gpu, 'i32', new Int32Array(2), [2]),
+          out,
+          gpu.defaultStream,
+        ),
+      /cannot copy \[1, 4\] into \[2, 3\]/,
     );
     gpu.dispose();
   });

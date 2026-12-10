@@ -290,54 +290,43 @@ pub fn build_message_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     messages: Vec<ThreadMessage>,
 ) -> v8::Local<'s, v8::Array> {
-    let outer = v8::Array::new(scope, messages.len() as i32);
-    for (i, msg) in messages.into_iter().enumerate() {
+    let mut outer_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(messages.len());
+    for msg in messages {
         // Build inner[0]: Uint8Array[] with main bytes + store bytes
-        let bytes_arr_len = (1 + msg.transfer_stores.len()) as i32;
-        let bytes_arr = v8::Array::new(scope, bytes_arr_len);
-
-        // Main bytes at [0]
-        let main = super::bytes::vec_to_u8a(scope, &msg.data);
-        let zero = v8::Integer::new(scope, 0);
-        if let Some(u8a) = main {
-            bytes_arr.set(scope, zero.into(), u8a.into());
+        let mut bytes_elems: Vec<v8::Local<v8::Value>> =
+            Vec::with_capacity(1 + msg.transfer_stores.len());
+        bytes_elems.push(
+            super::bytes::vec_to_u8a(scope, &msg.data)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::undefined(scope).into()),
+        );
+        for store in &msg.transfer_stores {
+            bytes_elems.push(
+                super::bytes::vec_to_u8a(scope, store)
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::undefined(scope).into()),
+            );
         }
-
-        // Store bytes at [1..]
-        for (j, store) in msg.transfer_stores.iter().enumerate() {
-            if let Some(u8a) = super::bytes::vec_to_u8a(scope, store) {
-                let idx = v8::Integer::new(scope, (j + 1) as i32);
-                bytes_arr.set(scope, idx.into(), u8a.into());
-            }
-        }
+        let bytes_arr = v8::Array::new_with_elements(scope, &bytes_elems);
 
         // Build inner[1]: [[handle, wakeReadFd], ...] per transferred port
-        let ports_arr = v8::Array::new(scope, msg.transfer_ports.len() as i32);
-        for (j, pi) in msg.transfer_ports.iter().enumerate() {
-            let pair = v8::Array::new(scope, 2);
-            let h = v8::Number::new(scope, pi.handle as f64);
-            let fd = v8::Number::new(scope, pi.wake_read_fd as f64);
-            let zero2 = v8::Integer::new(scope, 0);
-            let one = v8::Integer::new(scope, 1);
-            pair.set(scope, zero2.into(), h.into());
-            pair.set(scope, one.into(), fd.into());
-            let jidx = v8::Integer::new(scope, j as i32);
-            ports_arr.set(scope, jidx.into(), pair.into());
+        let mut ports_elems: Vec<v8::Local<v8::Value>> =
+            Vec::with_capacity(msg.transfer_ports.len());
+        for pi in &msg.transfer_ports {
+            let h: v8::Local<v8::Value> = v8::Number::new(scope, pi.handle as f64).into();
+            let fd: v8::Local<v8::Value> = v8::Number::new(scope, pi.wake_read_fd as f64).into();
+            let pair = v8::Array::new_with_elements(scope, &[h, fd]);
+            ports_elems.push(pair.into());
         }
+        let ports_arr = v8::Array::new_with_elements(scope, &ports_elems);
 
         // Wrap as a 3-element tuple: [bytesArr, portsArr, header]
-        let tuple = v8::Array::new(scope, 3);
-        let zero3 = v8::Integer::new(scope, 0);
-        let one2 = v8::Integer::new(scope, 1);
-        let two = v8::Integer::new(scope, 2);
-        tuple.set(scope, zero3.into(), bytes_arr.into());
-        tuple.set(scope, one2.into(), ports_arr.into());
-        if let Some(header) = super::bytes::vec_to_u8a(scope, &msg.header) {
-            tuple.set(scope, two.into(), header.into());
-        }
-
-        let oidx = v8::Integer::new(scope, i as i32);
-        outer.set(scope, oidx.into(), tuple.into());
+        let header: v8::Local<v8::Value> = super::bytes::vec_to_u8a(scope, &msg.header)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        let tuple =
+            v8::Array::new_with_elements(scope, &[bytes_arr.into(), ports_arr.into(), header]);
+        outer_elems.push(tuple.into());
     }
-    outer
+    v8::Array::new_with_elements(scope, &outer_elems)
 }

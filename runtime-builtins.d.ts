@@ -640,6 +640,32 @@ declare module 'internal:process' {
    * Fino runtime version embedded at build time.
    */
   export const version: string;
+  /**
+   * Watch POSIX signal `signo` process-wide. Returns the read end of a
+   * non-blocking, close-on-exec pipe that receives one byte per delivery,
+   * whichever thread the kernel delivered the signal to.
+   */
+  export function watchSignal(signo: number): number;
+  /**
+   * Close a watch returned by `watchSignal`. When nothing else claims the
+   * signal, it gets back the disposition it had before Fino first claimed it.
+   */
+  export function unwatchSignal(fd: number): void;
+  /**
+   * Discard `signo`'s deliveries, instead of running its current action,
+   * until a watch exists; the last watch or hold to leave restores it.
+   */
+  export function suppressSignal(signo: number): void;
+  /**
+   * Claim `signo` for a backend that receives it by other means (kqueue's
+   * `EVFILT_SIGNAL`), stopping its current action. Holds are counted.
+   */
+  export function holdSignal(signo: number): void;
+  /**
+   * Drop one `holdSignal` claim. When nothing else claims the signal, it
+   * gets back the disposition it had before Fino first claimed it.
+   */
+  export function releaseSignal(signo: number): void;
 }
 
 /**
@@ -1124,6 +1150,72 @@ declare module 'internal:realm-native' {
    * Return the process child socket fd.
    */
   export function getProcessSocketFd(context: unknown): number;
+  /**
+   * Select a runtime recipe for one child Realm creation and return its
+   * single-use token. Rust builds the recipe's entry and leading rules:
+   * `'test-worker'` starts `internal:test-worker` with virtual standard
+   * output; `'wasm-pool-worker'` starts `internal:wasm/pool-worker` under the
+   * creator's rules; `'sim-guest'` starts
+   * `internal:sim/guest` for the simulation `entry` behind the fail-closed
+   * I/O remaps; `'denied-host'` starts the caller-authorized `entry` behind
+   * fail-closed host I/O, broadcast, process/sandbox Realm, and untrusted-libc
+   * remaps; `'test-rules'` (test runner only) authorizes `rules` as a
+   * leading rule prefix for `entry`.
+   */
+  export function mintEntryToken(
+    kind: 'test-worker' | 'wasm-pool-worker' | 'sim-guest' | 'denied-host' | 'test-rules',
+    entry?: string,
+    rules?: readonly object[],
+  ): string;
+  /** Discard an unspent entry token. */
+  export function releaseEntryToken(token: string): void;
+  /**
+   * Validate a child Realm's entry and import rules for the calling module
+   * and return an opaque grant for the Realm creation natives. Rules are read
+   * by own data properties only. A reusable grant recreates the Realm on
+   * watch reloads.
+   */
+  export function authorizeRealm(
+    entry: string | undefined,
+    rules: readonly object[],
+    entryToken?: string,
+    reusable?: boolean,
+  ): string;
+  /** Discard a grant that will not be used again. */
+  /**
+   * Return the stdio forwarding policy for an unspent grant: 0 (ignore),
+   * 1 (forward verbatim), or 2 (sanitize control sequences before forwarding).
+   */
+  export function getGrantStdioPolicy(grant: string): 0 | 1 | 2;
+  export function releaseRealmGrant(grant: string): void;
+  /**
+   * Dynamically import `specifier` with user authority and no referrer.
+   */
+  export function importAsUser(specifier: string): Promise<Record<string, unknown>>;
+}
+
+/**
+ * internal:realm-authority — Rust-backed child Realm authorization without
+ * process or sandbox Realm creation bindings.
+ *
+ * @internal
+ */
+declare module 'internal:realm-authority' {
+  export function mintEntryToken(
+    kind: 'test-worker' | 'wasm-pool-worker' | 'sim-guest' | 'denied-host' | 'test-rules',
+    entry?: string,
+    rules?: readonly object[],
+  ): string;
+  export function releaseEntryToken(token: string): void;
+  export function authorizeRealm(
+    entry: string | undefined,
+    rules: readonly object[],
+    entryToken?: string,
+    reusable?: boolean,
+  ): string;
+  export function getGrantStdioPolicy(grant: string): 0 | 1 | 2;
+  export function releaseRealmGrant(grant: string): void;
+  export function importAsUser(specifier: string): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -1166,4 +1258,152 @@ declare global {
       | { async: false; value: 'ok' | 'not-equal' | 'timed-out' }
       | { async: true; value: Promise<'ok' | 'timed-out'> };
   }
+}
+
+/**
+ * internal:scheduler-native — irreducible V8/thread/mailbox primitives.
+ *
+ * TypeScript owns all scheduling and readiness policy. These functions only
+ * create and transfer isolates, command worker threads, and carry scalar
+ * readiness metadata between realms.
+ *
+ * @internal
+ */
+declare module 'internal:scheduler-native' {
+  export function currentWorkloadOwner(): number;
+  export function usesProcessReadiness(): boolean;
+  export function setSchedulerPollingRequired(callback: () => boolean): void;
+  export function createWorkload(entryPath: string): {
+    owner: number;
+    wakeFd: number;
+  };
+  export function createScheduledRealm(
+    root: string,
+    entryPath: string,
+    grant: string,
+    watch: boolean,
+    realmData: string | undefined,
+    bootstrapData: unknown,
+    repl: boolean,
+  ): {
+    handle: number;
+    owner: number;
+    wakeFd: number;
+    portWakeFd: number;
+    completionFd: number;
+  };
+  export function scheduledRealmSend(
+    handle: number,
+    header: Uint8Array,
+    data: Uint8Array,
+    stores?: Uint8Array[],
+    ports?: [number, number][],
+  ): void;
+  export function scheduledRealmRecv(
+    handle: number,
+  ): Array<[Uint8Array[], [number, number][], Uint8Array?]>;
+  export function takeScheduledRealmStatus(handle: number): {
+    kind: 'pending' | 'done' | 'reload' | 'error';
+    error?: string;
+  };
+  export function closeScheduledRealm(handle: number): void;
+  export function forceScheduledRealm(handle: number): boolean;
+
+  export function startReactorPool(): number;
+  export function createReactorThread(): number;
+  export function closeReactorThread(thread: number): void;
+  /** Signal an active owner, returning false once that owner has retired. */
+  export function signalReactorOwner(owner: number): boolean;
+  /**
+   * Read-only snapshot of the reactor pool's scheduling state, or `null` when the
+   * process reactor is not running.
+   *
+   * `parkedWithNothingQueued` is the diagnostic that matters: those realms cannot
+   * be claimed by any worker no matter how long it waits.
+   */
+  /** Publish the readiness controller's registration count for diagnostics. */
+  export function setReadinessHeartbeat(registrations: number): void;
+  export function reactorPoolStats(): {
+    parked: number;
+    residents: number;
+    ready: number;
+    /** Owners admitted ahead of `ready` because a native thread is blocked on them. */
+    urgent: number;
+    waitingWorkers: number;
+    workers: number;
+    queuedEvents: number;
+    pendingSignals: number;
+    parkedWithNothingQueued: number;
+    controllerRegistrations: number;
+    controllerRouted: number;
+    signalsDropped: number;
+    framesSent: number;
+    framesDrained: number;
+    mailboxChanges: number;
+    readinessBorrowedFds: number;
+    mailboxOwnersWithEvents: number;
+    mailboxEvents: number;
+  } | null;
+  export function takeReactorEvents(): Array<{
+    kind: 'activated' | 'settled' | 'error';
+    worker: number;
+    owner: number;
+    error?: string;
+  }>;
+  export function stopReactorPool(): void;
+
+  export function processReadinessControlFd(): number;
+  export function registerProcessReadiness(
+    ident: number,
+    filter: number,
+    flags: number,
+    fflags: number,
+    data: number,
+    udata: number,
+  ): number;
+  export function registerReactorWake(owner: number, fd: number): void;
+  export type ReadinessChangeTuple = [
+    ident: number,
+    filter: number,
+    flags: number,
+    fflags: number,
+    data: number,
+    udata: number,
+    cancelOwner: number | null,
+    schedulerWake: boolean,
+    schedulerPoll: boolean,
+    borrowedFd: number | null,
+    traceId: number,
+  ];
+  export function takeSharedReadinessChanges(): ReadinessChangeTuple[];
+  /** Release a controller-owned descriptor after removing its kernel watch. */
+  export function releaseSharedReadinessFd(fd: number): void;
+  export function routeProcessReadiness(
+    owner: number,
+    ident: number,
+    filter: number,
+    flags: number,
+    fflags: number,
+    data: number,
+    udata: number,
+    installed: number,
+    notifyPool?: boolean,
+    traceId?: number,
+  ): void;
+  export function takeSharedLoopEvents(owner: number): Float64Array;
+
+  /** Append one scalar readiness transition to the opt-in process ledger. */
+  export function recordReadinessTrace(
+    operation: number,
+    owner: number,
+    stage: string,
+    ident: number,
+    filter: number,
+    token: number,
+  ): void;
+  /** Non-destructive bounded snapshot; FINO_TRACE_READINESS=1 enables collection. */
+  export function readinessTraceSnapshot(owner?: number): string;
+
+  /** Publish the current Realm loop state to the opt-in native diagnostic reader. */
+  export function recordRealmState(name: string, state: string): void;
 }

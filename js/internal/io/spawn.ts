@@ -2,7 +2,7 @@
  * internal:io/spawn — direct child-process creation and supervision.
  *
  * The optional libraries are `null` where the platform lacks the extension.
- * Simulations replace this module; see `internal:sim/io`.
+ * Simulations replace this module; see `internal:io/denied`.
  *
  * @internal
  */

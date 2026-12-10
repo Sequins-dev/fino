@@ -6,6 +6,7 @@
  */
 import { describe, it } from 'fino:test/test';
 import { ConnectionPool } from 'internal:net/http/connection-pool';
+import type { AbortSource } from 'internal:abort';
 import { AltSvcCache, parseAltSvc } from 'internal:net/http/alt-svc';
 
 interface FakeConn {
@@ -180,6 +181,48 @@ describe('ConnectionPool', () => {
     dropped.resolve(make());
     await t.rejects(() => evicted, /closed while connecting/);
     t.notOk(pool.has('slot-1|x'));
+  });
+});
+
+describe('ConnectionPool — cancelling connects in flight', () => {
+  it('aborts the signal a connect received when closeAll or a matching evictWhere runs', async (t) => {
+    const { pool } = fakePool();
+    const signals = new Map<string, AbortSource>();
+    // A connect that ends only when cancelled, like a QUIC handshake whose
+    // endpoint is closed.
+    const connect = (key: string) => (cancelled: AbortSource) => {
+      signals.set(key, cancelled);
+      return new Promise<FakeConn>((_, reject) =>
+        cancelled.addEventListener('abort', () => reject(cancelled.reason), { once: true }),
+      );
+    };
+    const one = pool.acquire('slot-1|x', connect('slot-1|x'));
+    const two = pool.acquire('slot-2|x', connect('slot-2|x'));
+    t.notOk(signals.get('slot-1|x')!.aborted, 'not cancelled before eviction');
+    await pool.evictWhere((key) => key.startsWith('slot-1|'));
+    t.ok(signals.get('slot-1|x')!.aborted, 'the evicted connect is cancelled');
+    t.notOk(signals.get('slot-2|x')!.aborted, 'a non-matching connect is not');
+    await t.rejects(() => one, /closed while connecting/);
+    await pool.closeAll();
+    t.ok(signals.get('slot-2|x')!.aborted, 'closeAll cancels every connect');
+    await t.rejects(() => two, /closed while connecting/);
+  });
+
+  it('leaves connects running and pools them when evictWhere skips connecting', async (t) => {
+    const { pool, make } = fakePool();
+    const gate = deferred<FakeConn>();
+    let signal!: { aborted: boolean };
+    const waiter = pool.acquire('k', (cancelled) => {
+      signal = cancelled;
+      return gate.promise;
+    });
+    await pool.evictWhere(() => true, { connecting: false });
+    t.notOk(signal.aborted, 'the connect is not cancelled');
+    t.ok(pool.connecting('k'), 'and is still in flight');
+    const conn = make();
+    gate.resolve(conn);
+    t.equal((await waiter).conn, conn);
+    t.ok(pool.has('k'), 'its connection is pooled');
   });
 });
 

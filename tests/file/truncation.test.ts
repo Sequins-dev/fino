@@ -5,6 +5,10 @@ import { Realm } from 'fino:realm';
 import { usesProcessReadiness } from 'internal:scheduler-native';
 import { timeout } from 'internal:runtime/loop';
 
+// Realm source carries its author's import authority, so these probes take a
+// file identity that the test runner's internal:* grant for test files covers.
+const PROBE = new URL('./authority-probe.ts', import.meta.url).pathname;
+
 describe('File reads during truncation', () => {
   if (usesProcessReadiness()) {
     it('preserves EOF and error behavior in an independently pumped process Realm', async () => {
@@ -20,7 +24,7 @@ describe('File reads during truncation', () => {
           if (result.failed) throw new Error(JSON.stringify(result.diagnostics));
         }
       `,
-        { process: true },
+        { process: true, specifier: PROBE },
       );
       await realm.run();
     });

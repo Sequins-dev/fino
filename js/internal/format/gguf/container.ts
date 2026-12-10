@@ -29,6 +29,10 @@
  *   ends, as `gguf.c` requires. So tensors appear in file order, aligned, with
  *   no overlap or gap, and the ranges cannot alias.
  *
+ * `writeGguf` applies the same rules through the same helpers, so it never
+ * emits a file `parseGgufHeader` refuses, and a refusal carries the reader's
+ * message.
+ *
  * A header may need more bytes than a caller first read. `parseGgufHeader`
  * then throws {@link GgufShortRead} with the length it needs so far, and the
  * caller reads more and parses again.
@@ -180,6 +184,7 @@ const SCALAR_SIZE: Readonly<Record<Exclude<GgufScalarType, 'string'>, number>> =
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true });
 const UTF8_LOSSY = new TextDecoder('utf-8');
+const UTF8_ENCODER = new TextEncoder();
 
 class HeaderReader extends ByteReader {
   readonly fileSize: number;
@@ -326,6 +331,63 @@ function array(
   return { itemType, value: typedArray(itemType, reader.readBytes(length * size), length) };
 }
 
+// The rules below are shared by the reader and the writer, so the writer
+// cannot emit a file the reader refuses. Each reports through `fail`, which
+// the reader turns into a GgufError at a byte offset and the writer into a
+// TypeError, with the same message.
+type Fail = (message: string) => never;
+
+function checkKey(key: string, seen: Set<string>, fail: Fail): void {
+  if (key.length === 0) fail('empty metadata key');
+  if (seen.has(key)) fail(`duplicate metadata key '${key}'`);
+  seen.add(key);
+}
+
+function checkAlignment(type: GgufValueType, value: unknown, fail: Fail): number {
+  if (type !== 'u32' || typeof value !== 'number' || value === 0 || (value & (value - 1)) !== 0) {
+    fail('general.alignment must be a u32 power of two');
+  }
+  return value as number;
+}
+
+function checkTensorName(name: string, seen: Set<string>, fail: Fail): void {
+  if (UTF8_ENCODER.encode(name).byteLength > GGUF_MAX_NAME_BYTES) {
+    fail(`tensor name '${name}' is longer than ${GGUF_MAX_NAME_BYTES} bytes`);
+  }
+  if (seen.has(name)) fail(`duplicate tensor '${name}'`);
+  seen.add(name);
+}
+
+function checkRank(name: string, rank: number, fail: Fail): void {
+  if (rank < 1 || rank > GGUF_MAX_DIMS) {
+    fail(`tensor '${name}' has ${rank} dimensions; GGUF allows 1 to ${GGUF_MAX_DIMS}`);
+  }
+}
+
+/** Check a tensor's dimensions against its type; return its element and byte counts. */
+function tensorExtent(
+  name: string,
+  dims: readonly number[],
+  type: GgmlTypeInfo,
+  fail: Fail,
+): { elements: number; byteLength: number } {
+  checkRank(name, dims.length, fail);
+  let elements = 1;
+  for (const dim of dims) {
+    if (!Number.isSafeInteger(dim) || dim < 0) {
+      fail(`tensor '${name}' has dimension ${dim}; dimensions are non-negative safe integers`);
+    }
+    elements *= dim;
+    if (!Number.isSafeInteger(elements)) fail(`tensor '${name}' has too many elements`);
+  }
+  if (dims[0]! % type.blockSize !== 0) {
+    fail(
+      `tensor '${name}' has a row of ${dims[0]} elements, not a whole number of ${type.name} blocks of ${type.blockSize}`,
+    );
+  }
+  return { elements, byteLength: ggmlByteLength(type, elements)! };
+}
+
 function alignUp(value: number, alignment: number): number {
   return Math.ceil(value / alignment) * alignment;
 }
@@ -363,10 +425,11 @@ export function parseGgufHeader(
   let alignment = GGUF_DEFAULT_ALIGNMENT;
   for (let i = 0; i < entryCount; i++) {
     const at = reader.position;
+    const fail: Fail = (message) => {
+      throw new GgufError(message, at);
+    };
     const key = reader.string('metadata key', true);
-    if (key.length === 0) throw new GgufError('empty metadata key', at);
-    if (keys.has(key)) throw new GgufError(`duplicate metadata key '${key}'`, at);
-    keys.add(key);
+    checkKey(key, keys, fail);
     const type = valueType(reader, `metadata '${key}'`);
     let entry: GgufEntry;
     if (type === 'array') {
@@ -375,18 +438,7 @@ export function parseGgufHeader(
     } else {
       entry = Object.freeze({ key, type, value: scalar(reader, type, `metadata '${key}'`) });
     }
-    if (key === 'general.alignment') {
-      const value = entry.value;
-      if (
-        entry.type !== 'u32' ||
-        typeof value !== 'number' ||
-        value === 0 ||
-        (value & (value - 1)) !== 0
-      ) {
-        throw new GgufError('general.alignment must be a u32 power of two', at);
-      }
-      alignment = value;
-    }
+    if (key === 'general.alignment') alignment = checkAlignment(entry.type, entry.value, fail);
     entries.push(entry);
   }
 
@@ -396,39 +448,21 @@ export function parseGgufHeader(
   let expected = 0;
   for (let i = 0; i < tensorCount; i++) {
     const at = reader.position;
+    const fail: Fail = (message) => {
+      throw new GgufError(message, at);
+    };
     const name = reader.string('tensor name', true);
-    if (new TextEncoder().encode(name).byteLength > GGUF_MAX_NAME_BYTES) {
-      throw new GgufError(`tensor name '${name}' is longer than ${GGUF_MAX_NAME_BYTES} bytes`, at);
-    }
-    if (names.has(name)) throw new GgufError(`duplicate tensor '${name}'`, at);
-    names.add(name);
+    checkTensorName(name, names, fail);
+    // The rank bounds how many dimensions are read, so check it before reading them.
     const rank = reader.readUint32(true);
-    if (rank < 1 || rank > GGUF_MAX_DIMS) {
-      throw new GgufError(
-        `tensor '${name}' has ${rank} dimensions; GGUF allows 1 to ${GGUF_MAX_DIMS}`,
-        at,
-      );
-    }
+    checkRank(name, rank, fail);
     const dims: number[] = [];
-    let elements = 1;
-    for (let d = 0; d < rank; d++) {
-      const dim = reader.u64(`tensor '${name}' dimension`);
-      dims.push(dim);
-      elements *= dim;
-      if (!Number.isSafeInteger(elements))
-        throw new GgufError(`tensor '${name}' has too many elements`, at);
-    }
+    for (let d = 0; d < rank; d++) dims.push(reader.u64(`tensor '${name}' dimension`));
     const typeAt = reader.position;
     const typeId = reader.readUint32(true);
     const type = ggmlType(typeId);
     if (!type) throw new GgufError(`tensor '${name}' has unknown ggml type ${typeId}`, typeAt);
-    if (dims[0]! % type.blockSize !== 0) {
-      throw new GgufError(
-        `tensor '${name}' has a row of ${dims[0]} elements, not a whole number of ${type.name} blocks of ${type.blockSize}`,
-        at,
-      );
-    }
-    const byteLength = ggmlByteLength(type, elements)!;
+    const { elements, byteLength } = tensorExtent(name, dims, type, fail);
     const offsetAt = reader.position;
     const dataOffset = reader.u64(`tensor '${name}' offset`);
     if (dataOffset !== expected) {
@@ -488,8 +522,15 @@ export interface GgufTensorInput {
   readonly data: Uint8Array;
 }
 
+// TextEncoder replaces a lone surrogate with U+FFFD, so such a string would
+// not read back as written; the writer refuses it instead.
+function wellFormed(value: string, what: string): string {
+  if (!value.isWellFormed()) throw new TypeError(`${what} contains a lone UTF-16 surrogate`);
+  return value;
+}
+
 function writeString(writer: ByteWriter, value: string): void {
-  const bytes = new TextEncoder().encode(value);
+  const bytes = UTF8_ENCODER.encode(value);
   writer.writeBigUint64(BigInt(bytes.byteLength), true);
   writer.writeBytes(bytes);
 }
@@ -517,20 +558,30 @@ function writeScalar(writer: ByteWriter, type: GgufScalarType, value: unknown, w
       return writer.writeInt32(int(-0x80000000, 0x7fffffff), true);
     case 'f32':
       if (typeof value !== 'number') fail();
+      // A finite value beyond the f32 range would round to an infinity and
+      // read back as a different number; NaN and infinities stay as written.
+      if (Number.isFinite(value) && !Number.isFinite(Math.fround(value as number))) fail();
       return writer.writeFloat32(value as number, true);
     case 'f64':
       if (typeof value !== 'number') fail();
       return writer.writeFloat64(value as number, true);
-    case 'u64':
-      return writer.writeBigUint64(BigInt.asUintN(64, toBigInt(value, fail)), true);
-    case 'i64':
-      return writer.writeBigInt64(BigInt.asIntN(64, toBigInt(value, fail)), true);
+    case 'u64': {
+      // Out-of-range values would wrap and read back as a different number.
+      const big = toBigInt(value, fail);
+      if (big !== BigInt.asUintN(64, big)) fail();
+      return writer.writeBigUint64(big, true);
+    }
+    case 'i64': {
+      const big = toBigInt(value, fail);
+      if (big !== BigInt.asIntN(64, big)) fail();
+      return writer.writeBigInt64(big, true);
+    }
     case 'bool':
       if (typeof value !== 'boolean') fail();
       return writer.writeUint8(value ? 1 : 0);
     case 'string':
       if (typeof value !== 'string') fail();
-      return writeString(writer, value as string);
+      return writeString(writer, wellFormed(value as string, what));
   }
 }
 
@@ -540,13 +591,29 @@ function toBigInt(value: unknown, fail: () => never): bigint {
   return fail();
 }
 
+function valueTypeId(type: unknown, what: string): number {
+  const id = SCALAR_TYPES.indexOf(type as GgufValueType);
+  if (id < 0) throw new TypeError(`${what} has unknown value type ${String(type)}`);
+  return id;
+}
+
+const writerFail: Fail = (message) => {
+  throw new TypeError(message);
+};
+
 /**
  * Write a GGUF version 3 file. Entries keep their order, and tensors are
  * laid out in the order given, each aligned and padded with zeros, so the
  * same input always produces the same bytes. `general.alignment`, when
- * present among `entries`, sets the alignment. Throws a `TypeError` for an
- * entry whose value does not fit its type, or a tensor whose bytes do not
- * match its dimensions and type.
+ * present among `entries`, sets the alignment.
+ *
+ * The writer applies the reader's rules, so whatever it returns
+ * {@link parseGgufHeader} accepts. It throws a `TypeError` for an entry
+ * whose value does not fit its type, a key or tensor name the reader would
+ * refuse (empty, duplicated, too long, or not representable as UTF-8), a
+ * `general.alignment` that is not a `u32` power of two, dimensions the
+ * reader would refuse, or tensor bytes that do not match the dimensions and
+ * type. A rule the reader also checks fails with the reader's message.
  */
 export function writeGguf(
   entries: ReadonlyArray<readonly [string, GgufEntryInput]>,
@@ -558,37 +625,50 @@ export function writeGguf(
   writer.writeBigUint64(BigInt(tensors.length), true);
   writer.writeBigUint64(BigInt(entries.length), true);
   let alignment = GGUF_DEFAULT_ALIGNMENT;
+  const keys = new Set<string>();
   for (const [key, entry] of entries) {
+    if (typeof key !== 'string') throw new TypeError(`metadata key ${String(key)} is not a string`);
+    checkKey(wellFormed(key, `metadata key '${key}'`), keys, writerFail);
+    const typeId = valueTypeId(entry.type, `metadata '${key}'`);
     writeString(writer, key);
-    writer.writeUint32(SCALAR_TYPES.indexOf(entry.type), true);
+    writer.writeUint32(typeId, true);
     if (entry.type === 'array') {
       if (entry.itemType === ('array' as string))
         throw new TypeError(`${key}: arrays of arrays are not allowed`);
-      writer.writeUint32(SCALAR_TYPES.indexOf(entry.itemType), true);
+      writer.writeUint32(valueTypeId(entry.itemType, `metadata '${key}' element`), true);
       const values = entry.value as ArrayLike<unknown>;
       writer.writeBigUint64(BigInt(values.length), true);
       for (let i = 0; i < values.length; i++)
         writeScalar(writer, entry.itemType, values[i], `${key}[${i}]`);
     } else {
       writeScalar(writer, entry.type, entry.value, key);
-      if (key === 'general.alignment') alignment = entry.value as number;
     }
+    // After the value is known to fit its type, as the reader sees it.
+    if (key === 'general.alignment')
+      alignment = checkAlignment(entry.type, entry.value, writerFail);
   }
+  const names = new Set<string>();
   let offset = 0;
   for (const tensor of tensors) {
-    const elements = tensor.dims.reduce((a, b) => a * b, 1);
-    const length = ggmlByteLength(tensor.type, elements);
-    if (length === null || length !== tensor.data.byteLength) {
+    const { name, dims, type, data } = tensor;
+    if (typeof name !== 'string')
+      throw new TypeError(`tensor name ${String(name)} is not a string`);
+    checkTensorName(wellFormed(name, `tensor name '${name}'`), names, writerFail);
+    if (ggmlType(type.id) !== type) {
+      throw new TypeError(`tensor '${name}' has unknown ggml type ${String(type.name)}`);
+    }
+    const { byteLength } = tensorExtent(name, dims, type, writerFail);
+    if (byteLength !== data.byteLength) {
       throw new TypeError(
-        `tensor '${tensor.name}': ${tensor.data.byteLength} bytes do not hold [${tensor.dims}] ${tensor.type.name} (${length ?? 'not whole blocks'})`,
+        `tensor '${name}': ${data.byteLength} bytes do not hold [${dims}] ${type.name} (${byteLength} bytes)`,
       );
     }
-    writeString(writer, tensor.name);
-    writer.writeUint32(tensor.dims.length, true);
-    for (const dim of tensor.dims) writer.writeBigUint64(BigInt(dim), true);
-    writer.writeUint32(tensor.type.id, true);
+    writeString(writer, name);
+    writer.writeUint32(dims.length, true);
+    for (const dim of dims) writer.writeBigUint64(BigInt(dim), true);
+    writer.writeUint32(type.id, true);
     writer.writeBigUint64(BigInt(offset), true);
-    offset = alignUp(offset + length, alignment);
+    offset = alignUp(offset + byteLength, alignment);
   }
   const pad = (): void => {
     const target = alignUp(writer.length, alignment);

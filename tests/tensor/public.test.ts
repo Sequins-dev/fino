@@ -16,7 +16,7 @@ const values = async (t: Tensor) => Array.from(await t.data(), Number);
 /** Operations that create a value rather than act on a tensor. */
 const CREATION_OPS = ['upload', 'full', 'arange', 'linspace', 'random'];
 // Engine operations deliberately kept off the public Tensor surface.
-const INTERNAL_OPS = ['quantMatmul', 'quantRows', 'dequantize'];
+const INTERNAL_OPS = ['quantMatmul', 'quantRows', 'dequantize', 'sliceUpdate', 'rope', 'attention'];
 
 type Method = (this: Tensor, ...args: unknown[]) => Tensor;
 const method = (name: string) =>

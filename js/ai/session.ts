@@ -58,7 +58,7 @@ import type { AtomicStore } from 'fino:store';
 import { SuspendSignal, runContext } from 'fino:ai/runtime';
 import { createSignal } from 'fino:signals';
 import type { AgentEvent, AgentState, StepResult, ToolApprovalRequest } from 'fino:ai/runtime';
-import type { Agent } from 'fino:ai/agent';
+import type { SteppableAgent } from 'fino:ai/agent';
 import type { ModelMessage, Usage } from 'fino:ai/model';
 import type { AgentMemoryController, MemorySelection } from 'fino:ai/memory';
 import { MessageHistory } from 'fino:ai/context';
@@ -378,9 +378,10 @@ export interface SessionOptions {
    */
   store: AtomicStore;
   /**
-   * Configured agent whose step loop the session drives.
+   * Configured agent whose step loop the session drives: an in-process
+   * `Agent`, or a `RealmAgent` that runs the loop inside an isolated Realm.
    */
-  agent: Agent;
+  agent: SteppableAgent;
   /**
    * Optional long-term semantic memory. On `start()` matching hits are folded
    * in ahead of the input. Conversation messages are never written to memory;

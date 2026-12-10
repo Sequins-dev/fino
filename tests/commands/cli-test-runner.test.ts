@@ -2,6 +2,7 @@
 import { describe, it } from 'fino:test/test';
 import { Realm } from 'fino:realm';
 import * as loop from 'internal:runtime/loop';
+import { mintEntryToken } from 'internal:realm-native';
 import type runTestFile from '../../js/internal/test-worker.ts';
 import type {
   TestFileCompletion,
@@ -113,7 +114,7 @@ describe('CLI commands: test', () => {
     t.equal(stderr, '', 'test command does not write stderr');
     t.ok(stdout.includes('# pass  1'), 'test subcommand ran the requested suite');
   });
-  it('emits exactly one JSON result in --json mode, including failing runs', async (t) => {
+  it('streams one JSON array in --json mode, including failing runs', async (t) => {
     await withTempProject(
       {
         'tests/pass.test.ts': [
@@ -135,17 +136,35 @@ describe('CLI commands: test', () => {
           });
           t.equal(passed.result.code, 0, `${label}: passing run exits 0`);
           const ok = JSON.parse(passed.stdout);
-          t.equal(ok.ok, true, `${label}: stdout is one JSON object`);
-          t.ok(ok.output.includes('ok 1 - json pass'), `${label}: TAP report is returned`);
-          t.ok(!ok.output.includes('not ok'), `${label}: no failures reported`);
+          t.ok(Array.isArray(ok), `${label}: stdout is one JSON array`);
+          t.deepEqual(
+            ok.map((element: { type: string }) => element.type),
+            ['group', 'summary'],
+            `${label}: one group, then the summary`,
+          );
+          t.equal(ok[0].name, 'json pass', `${label}: the group is named`);
+          t.equal(ok[0].status, 'pass', `${label}: the group passed`);
+          t.deepEqual(
+            ok[0].cases,
+            [{ path: ['json pass', 'passes'], status: 'pass' }],
+            `${label}: each test is reported`,
+          );
+          t.equal(ok[1].ok, true, `${label}: the summary reports ok: true`);
+          t.equal(ok[1].tests, 1, `${label}: the summary counts the group`);
           const failed = await runCli(['test', '--json', ...mode, 'tests/fail.test.ts'], {
             cwd: dir,
           });
           t.equal(failed.result.code, 1, `${label}: failing run still exits nonzero`);
           const notOk = JSON.parse(failed.stdout);
-          t.equal(notOk.ok, false, `${label}: failing run reports ok: false`);
-          t.ok(notOk.output.includes('not ok 1 - json fail'), `${label}: failure is reported`);
-          t.ok(notOk.output.includes('boom'), `${label}: failure details are included`);
+          const [group, summary] = notOk;
+          t.equal(summary.type, 'summary');
+          t.equal(summary.ok, false, `${label}: failing run reports ok: false`);
+          t.equal(summary.failed, 1, `${label}: the summary counts the failure`);
+          t.equal(group.status, 'fail', `${label}: failure is reported`);
+          t.ok(
+            JSON.stringify(group.diagnostics).includes('boom'),
+            `${label}: failure details are included`,
+          );
         }
       },
     );
@@ -288,7 +307,11 @@ describe('CLI commands: test', () => {
         { cwd: dir, env: { FINO_REACTOR_THREADS: '1' } },
       );
       t.equal(result.code, 0, 'parallel files exit successfully on one multiplexing reactor');
-      t.equal(stderr, '', 'passing parallel files do not write stderr');
+      t.equal(
+        stderr,
+        '[error] fino test: --ordered is deprecated; use --report-order=serial\n',
+        'passing parallel files write only the --ordered deprecation warning to stderr',
+      );
       t.equal(
         stdout.split('TAP version 13').length - 1,
         1,
@@ -364,7 +387,7 @@ describe('CLI commands: test', () => {
       );
     });
   });
-  it('suppresses raw and nested Realm output outside the TAP stream', async (t) => {
+  it('keeps raw and nested Realm output out of the TAP points', async (t) => {
     await withTempProject(
       {
         'child.ts': "console.log('nested process Realm noise');\n",
@@ -388,16 +411,22 @@ describe('CLI commands: test', () => {
           cwd: dir,
         });
         t.equal(result.code, 0, 'noisy passing test exits successfully');
-        t.equal(stderr, '', 'raw stderr is suppressed');
         t.ok(stdout.includes('ok 1 - contains noisy output'), 'ordinary TAP result is retained');
-        for (const noise of [
-          'console noise',
-          'raw stdout noise',
-          'raw stderr noise',
-          'nested process Realm noise',
-        ]) {
-          t.ok(!stdout.includes(noise), `${noise} is absent from TAP stdout`);
-        }
+        t.ok(!stdout.includes('console noise'), 'passing console output stays captured');
+        const out = stdout.split('\n');
+        t.ok(
+          out.indexOf('# raw stdout noise') >= 0 &&
+            out.indexOf('# raw stdout noise') < out.indexOf('ok 1 - contains noisy output'),
+          'raw stdout is a TAP comment inside its group',
+        );
+        t.ok(
+          out.indexOf('# nested process Realm noise') >= 0 &&
+            out.indexOf('# nested process Realm noise') <
+              out.indexOf('ok 1 - contains noisy output'),
+          'process Realm stdout is a TAP comment inside the group that created it',
+        );
+        t.ok(stderr.split('\n').includes('raw stderr noise'), 'raw stderr stays on stderr');
+        t.ok(!stdout.includes('raw stderr noise'), 'raw stderr never reaches stdout');
       },
     );
   });
@@ -562,7 +591,7 @@ describe('CLI commands: test', () => {
       t.ok(await fs.lstat(marker), 'child Realm shutdown hook completed before file release');
     });
   });
-  it('does not let ambient handles retain a completed test Realm', async (t) => {
+  it('releases a completed test Realm once ambient handles settle within the leak grace', async (t) => {
     await withTempProject({}, async (dir, fs) => {
       const marker = `${dir}/completion-reported`;
       const ambientTimerMarker = `${dir}/ambient-timer-fired`;
@@ -588,10 +617,12 @@ describe('CLI commands: test', () => {
       );
       t.equal(result.code, 0, 'the delayed test Realm exits successfully');
       t.equal(stderr, '', 'the delayed exit does not report a lifecycle error');
+      // Handles get the leak grace to close; a timer that fires within it is
+      // not a leak, and the Realm is released once it has.
       t.equal(
         (await fs.readFile(ambientTimerMarker)) as unknown as string,
-        'pending',
-        'the ambient timer does not retain the Realm',
+        'fired',
+        'an ambient timer settling within the leak grace runs and is not a leak',
       );
       t.ok(await fs.lstat(marker), 'shutdown hooks finish before the Realm exits');
     });
@@ -606,7 +637,10 @@ describe('CLI commands: test', () => {
         ].join('\n'),
       },
       async (dir) => {
-        const realm = new Realm<typeof runTestFile>({ entry: 'internal:test-worker' });
+        const realm = new Realm<typeof runTestFile>({
+          entry: 'internal:test-worker',
+          entryToken: mintEntryToken('test-worker'),
+        });
         let sawResult = false;
         let callSettled = false;
         let runSettled = false;
@@ -678,7 +712,10 @@ describe('CLI commands: test', () => {
           await realm.terminate({ force: true });
         }
 
-        const unackedRealm = new Realm<typeof runTestFile>({ entry: 'internal:test-worker' });
+        const unackedRealm = new Realm<typeof runTestFile>({
+          entry: 'internal:test-worker',
+          entryToken: mintEntryToken('test-worker'),
+        });
         const onUnackedMessage = (event: Event) => {
           const message = (event as MessageEvent).data as TestFileRegistration | undefined;
           if (message?.kind !== 'fino:test:registered') return;
@@ -780,18 +817,21 @@ describe('CLI commands: test', () => {
         ].join('\n'),
       },
       async (dir) => {
-        const { stdout, result } = await runCli(['test', '--timeout', '250', 'hang.test.ts'], {
-          cwd: dir,
-        });
+        const { stdout, stderr, result } = await runCli(
+          ['test', '--timeout', '250', 'hang.test.ts'],
+          { cwd: dir },
+        );
+        // The whole run, so a failure here shows what the child actually wrote.
+        const run = `\n--- stdout ---\n${stdout}--- stderr ---\n${stderr}`;
         t.equal(result.code, 1, 'a test that exceeds its deadline fails the run');
-        t.ok(stdout.includes('not ok 1 - never settles'), 'the timed-out test is named');
+        t.ok(stdout.includes('not ok 1 - never settles'), `the timed-out test is named${run}`);
         t.ok(
           stdout.includes('exceeded its 250ms timeout'),
-          'the failure reports the deadline it exceeded',
+          `the failure reports the deadline it exceeded${run}`,
         );
         t.ok(
           stdout.includes('# leaked handles: still alive 5000ms after the last test reported'),
-          'the still-pending timer is reported once the grace period ends',
+          `the still-pending timer is reported once the grace period ends${run}`,
         );
       },
     );

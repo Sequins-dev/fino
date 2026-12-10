@@ -2,7 +2,7 @@
  * internal:io/cwd — direct working-directory observation and validation.
  *
  * Simulations replace this module with a fixed virtual root; see
- * `internal:sim/io`.
+ * `internal:io/denied`.
  *
  * @internal
  */

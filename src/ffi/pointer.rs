@@ -86,7 +86,7 @@ pub fn namespace<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Obje
             let tmpl = v8::FunctionTemplate::new(scope, $cb);
             let func = tmpl.get_function(scope).expect("get_function");
             let key = v8::String::new(scope, $name).unwrap();
-            obj.set(scope, key.into(), func.into());
+            obj.create_data_property(scope, key.into(), func.into());
         }};
     }
 

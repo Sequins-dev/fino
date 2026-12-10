@@ -14,6 +14,7 @@
 //! its parent. The modules here cover the transports those realms communicate
 //! over and the process-sandbox execution mode.
 
+pub mod authority;
 pub mod bridge;
 pub mod broadcast;
 pub mod bytes;
@@ -28,4 +29,5 @@ pub mod transit;
 
 // Public re-exports used by loader.rs (BUILTINS registry).
 pub use bridge::create_module as create_realm_bridge_module;
+pub use native::create_authority_module as create_realm_authority_module;
 pub use native::create_module as create_realm_native_module;

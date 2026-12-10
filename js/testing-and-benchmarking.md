@@ -52,11 +52,14 @@ The runner provides TAP-13 output, `--filter` name matching, skip reasons,
 `before`/`after`/`beforeEach`/`afterEach` hooks, per-test deadlines, and
 captured stdout/stderr for failures. It is not a Node `node:test` compatibility
 layer, so `only`, `todo`, assertion-object subtests, and pluggable reporters are
-not included. Serial runs execute groups sequentially; `--parallel` may overlap
+not included. Every matched file runs in its own test Realm. Without
+`--parallel` those Realms run one at a time; `--parallel` may overlap
 top-level groups from different file Realms while preserving their TAP output
-blocks and serial semantics within each file.
+blocks and serial semantics within each file. Both modes write the same stdout
+and stderr bytes; only the summary's `# time` line (and `--durations`
+metadata) depends on timing.
 
-Use `fino test --parallel` to run each matched file in an isolated Realm. A
+Under `fino test --parallel` a
 rolling window retains at most the configured concurrency of file Realms;
 finishing one file admits the next in discovery order. The default admission
 limit is ten top-level groups per reactor thread, and `FINO_TEST_CONCURRENCY`
@@ -66,13 +69,18 @@ coordination while retaining at least two reactors on multi-processor hosts. At
 most one group per file Realm executes at a time. Structured group results are
 buffered and merged into one
 top-level TAP stream in the same order as a serial run. Each group emits as an
-atomic block once every earlier group has been reported; a `# waiting`
-comment on stderr names the group being waited on while finished results are
-held behind it, so stdout matches a serial run. The
-aggregate plan is emitted at the end, after every rolling registration is
-known. Failure details follow the
-final summary, and process-level stdout/stderr is suppressed so raw Realm or
-child process writes cannot interleave with TAP.
+atomic block once every earlier group has been reported, so stdout matches a
+serial run; holding results never delays execution, though a slow file can make
+later output arrive in a burst. `--report-order=completion` instead writes each file as
+one contiguous block as soon as its Realm completes, with root points numbered
+in the order written; it changes no execution, and its output is deliberately
+not byte-identical to a serial run. The aggregate plan is
+emitted at the end, after every rolling registration is known. Failure details
+follow the final summary. Each test Realm has virtual standard output: whatever
+it writes to stdout or stderr is buffered with its group and written, on the
+same descriptor, when that group is reported, so concurrent files never
+interleave. Writes that bypass it, such as a process Realm's, are captured at
+the process boundary and written after the last group as unattributed output.
 
 Every test body runs under a deadline, 60 seconds by default, so a hang is
 reported as one failing test rather than a run that never ends. `--timeout`

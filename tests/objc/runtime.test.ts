@@ -3,6 +3,10 @@ import { describe, it } from 'fino:test/test';
 import { dlopen, structType } from 'fino:ffi';
 import { os, arch } from 'fino:process';
 import { Realm } from 'fino:realm';
+
+// Realm source carries its author's import authority, so these probes take a
+// file identity that the test runner's internal:* grant for test files covers.
+const PROBE = new URL('./authority-probe.ts', import.meta.url).pathname;
 const supported = os === 'darwin' && arch === 'aarch64';
 describe('Objective-C runtime bridge', () => {
   it('imports without opening an unavailable runtime', async (t) => {
@@ -42,7 +46,7 @@ describe('Objective-C runtime bridge', () => {
         return Boolean(foundation);
       }
     `;
-    const realms = Array.from({ length: 4 }, () => Realm.fromSource(source));
+    const realms = Array.from({ length: 4 }, () => Realm.fromSource(source, { specifier: PROBE }));
     try {
       t.deepEqual(await Promise.all(realms.map((realm) => realm.call())), [true, true, true, true]);
     } finally {

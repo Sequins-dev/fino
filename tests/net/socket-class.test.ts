@@ -240,6 +240,63 @@ describe('Server', () => {
     for (const c of clientSocks) c.close();
     server.close();
   });
+  it('a pending accept() resolves null when its listener closes', async (t) => {
+    const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const pending = server.accept();
+    // Let accept() park on the listener's readiness watch first.
+    await loop.timeout(5);
+    server.close();
+    const result = await Promise.race([pending, loop.timeout(1_000).then(() => 'hung' as const)]);
+    t.equal(result, null, 'the parked accept ends with null instead of hanging or throwing');
+  });
+  it('two concurrent accepts both settle when their listener closes', async (t) => {
+    const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const first = server.accept();
+    const second = server.accept();
+    // Let both accepts park on the listener's readiness watch first.
+    await loop.timeout(5);
+    server.close();
+    const deadline = loop.timeout(1_000);
+    const hung = deadline.then(() => 'hung' as const);
+    try {
+      t.deepEqual(
+        await Promise.all([Promise.race([first, hung]), Promise.race([second, hung])]),
+        [null, null],
+        'neither parked accept is stranded by the other',
+      );
+    } finally {
+      deadline.cancel();
+    }
+  });
+  it('two concurrent accepts each take one of two connections', async (t) => {
+    const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const port = (server.address as Extract<typeof server.address, { family: 'ipv4' }>).port;
+    const accepted: Array<Socket | null> = [];
+    const clients: Socket[] = [];
+    try {
+      const first = server.accept();
+      const second = server.accept();
+      await loop.timeout(5);
+      clients.push(await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port }));
+      clients.push(await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port }));
+      const deadline = loop.timeout(1_000);
+      const hung = deadline.then(() => 'hung' as const);
+      try {
+        for (const result of await Promise.all([
+          Promise.race([first, hung]),
+          Promise.race([second, hung]),
+        ])) {
+          if (result instanceof Socket) accepted.push(result);
+        }
+      } finally {
+        deadline.cancel();
+      }
+      t.equal(accepted.length, 2, 'both accepts completed with a connection');
+    } finally {
+      for (const socket of [...accepted, ...clients]) socket?.close();
+      server.close();
+    }
+  });
 });
 describe('HTTP integration', () => {
   it('serializeResponse + parseResponse roundtrip via Socket', async (t) => {

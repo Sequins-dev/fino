@@ -9,8 +9,8 @@ use ::v8;
 
 #[cfg(target_os = "linux")]
 use super::thread;
-use super::{message, process, transit};
-use crate::state::{ImportRule, get_state, resolve_directive};
+use super::{authority, message, process, transit};
+use crate::state::get_state;
 
 pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Module> {
     let export_names: Vec<v8::Local<v8::String>> = [
@@ -30,6 +30,13 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "getProcessSocketFd",
         "getProcessCompletionFd",
         "killProcessContext",
+        // Child Realm authorization
+        "mintEntryToken",
+        "releaseEntryToken",
+        "authorizeRealm",
+        "getGrantStdioPolicy",
+        "releaseRealmGrant",
+        "importAsUser",
     ]
     .iter()
     .map(|n| v8::String::new(scope, n).unwrap())
@@ -84,125 +91,82 @@ fn eval_steps<'a>(
         get_process_completion_fd
     );
     crate::set_fn!(scope, module, "killProcessContext", kill_process_context);
+    crate::set_fn!(scope, module, "mintEntryToken", authority::mint_entry_token);
+    crate::set_fn!(
+        scope,
+        module,
+        "releaseEntryToken",
+        authority::release_entry_token
+    );
+    crate::set_fn!(scope, module, "authorizeRealm", authority::authorize_realm);
+    crate::set_fn!(
+        scope,
+        module,
+        "getGrantStdioPolicy",
+        authority::get_grant_stdio_policy
+    );
+    crate::set_fn!(
+        scope,
+        module,
+        "releaseRealmGrant",
+        authority::release_realm_grant
+    );
+    crate::set_fn!(scope, module, "importAsUser", authority::import_as_user);
 
     Some(v8::undefined(scope).into())
 }
 
-// ---------------------------------------------------------------------------
-// Shared helper: parse and merge import rules from JSON
-// ---------------------------------------------------------------------------
+/// `internal:realm-authority` — child-Realm authorization without process or
+/// sandbox Realm creation bindings. Untrusted Realms remap
+/// `internal:realm-native` to `internal:denied/realm-native`, which
+/// re-exports these functions so scheduled child Realms still work while
+/// process and sandbox Realms stay closed.
+pub fn create_authority_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Module> {
+    let export_names: Vec<v8::Local<v8::String>> = [
+        "mintEntryToken",
+        "releaseEntryToken",
+        "authorizeRealm",
+        "getGrantStdioPolicy",
+        "releaseRealmGrant",
+        "importAsUser",
+    ]
+    .iter()
+    .map(|n| v8::String::new(scope, n).unwrap())
+    .collect();
 
-/// Returns true if `child_pattern` could match `spec`.
-fn child_covers(child_pattern: &crate::state::ImportPattern, spec: &str) -> bool {
-    use crate::state::ImportPattern;
-    match child_pattern {
-        ImportPattern::CatchAll => true,
-        ImportPattern::Prefix(p) => spec.starts_with(p.as_str()),
-        ImportPattern::Exact(e) => e == spec,
-    }
+    let module_name = v8::String::new(scope, "internal:realm-authority").unwrap();
+    v8::Module::create_synthetic_module(scope, module_name, &export_names, eval_authority_steps)
 }
 
-/// Intersection of the import map's exact, prefix and catch-all patterns.
-fn intersect_pattern(
-    a: &crate::state::ImportPattern,
-    b: &crate::state::ImportPattern,
-) -> Option<crate::state::ImportPattern> {
-    use crate::state::ImportPattern::*;
-    match (a, b) {
-        (CatchAll, _) => Some(b.clone()),
-        (_, CatchAll) => Some(a.clone()),
-        (Exact(value), _) if b.matches(value) => Some(a.clone()),
-        (_, Exact(value)) if a.matches(value) => Some(b.clone()),
-        (Prefix(a), Prefix(b)) if a.starts_with(b) => Some(Prefix(a.clone())),
-        (Prefix(a), Prefix(b)) if b.starts_with(a) => Some(Prefix(b.clone())),
-        _ => None,
-    }
-}
+fn eval_authority_steps<'a>(
+    context: v8::Local<'a, v8::Context>,
+    module: v8::Local<'a, v8::Module>,
+) -> Option<v8::Local<'a, v8::Value>> {
+    v8::callback_scope!(unsafe let scope, context);
 
-/// Inherit selects the parent's effective policy, not the host's native module.
-/// Clip the parent rule list to this child rule's scope, preserving ordering and
-/// referrer restrictions. This also prevents inherit-all from erasing providers.
-fn append_inherited(merged: &mut Vec<ImportRule>, parent: &[ImportRule], child: &ImportRule) {
-    use crate::state::ImportPattern;
-    if child.from.is_none() && matches!(child.pattern, ImportPattern::CatchAll) {
-        // This rule supersedes every preceding child rule. Do not duplicate the
-        // full parent map at each generation of an ordinary Realm tree.
-        *merged = parent.to_vec();
-        return;
-    }
-    merged.push(child.clone());
-    for rule in parent {
-        let Some(pattern) = intersect_pattern(&child.pattern, &rule.pattern) else {
-            continue;
-        };
-        let Some(from) = intersect_pattern(
-            child.from.as_ref().unwrap_or(&ImportPattern::CatchAll),
-            rule.from.as_ref().unwrap_or(&ImportPattern::CatchAll),
-        ) else {
-            continue;
-        };
-        merged.push(ImportRule {
-            pattern,
-            from: if matches!(from, ImportPattern::CatchAll) {
-                None
-            } else {
-                Some(from)
-            },
-            directive: rule.directive.clone(),
-        });
-    }
-}
+    crate::set_fn!(scope, module, "mintEntryToken", authority::mint_entry_token);
+    crate::set_fn!(
+        scope,
+        module,
+        "releaseEntryToken",
+        authority::release_entry_token
+    );
+    crate::set_fn!(scope, module, "authorizeRealm", authority::authorize_realm);
+    crate::set_fn!(
+        scope,
+        module,
+        "getGrantStdioPolicy",
+        authority::get_grant_stdio_policy
+    );
+    crate::set_fn!(
+        scope,
+        module,
+        "releaseRealmGrant",
+        authority::release_realm_grant
+    );
+    crate::set_fn!(scope, module, "importAsUser", authority::import_as_user);
 
-/// Capability-narrowing check for a single child rule.
-///
-/// For every parent `Block` rule, derive a representative specifier and test
-/// whether the child's pattern would cover it. If the parent's last-match-wins
-/// resolution is still `Block` for that specifier, the child is attempting to
-/// escalate — return an error.
-///
-/// Covers all three pattern shapes (Exact, Prefix, CatchAll) in the child.
-fn narrowing_check(
-    parent_rules: &[crate::state::ImportRule],
-    child_rule: &crate::state::ImportRule,
-) -> Result<(), String> {
-    use crate::state::ImportDirective;
-
-    // Check 1: pattern-based escalation (child pattern overlaps a blocked specifier).
-    for parent_rule in parent_rules {
-        if !matches!(parent_rule.directive, ImportDirective::Block) {
-            continue;
-        }
-        // Choose a representative specifier for this blocked parent pattern.
-        let repr: &str = match &parent_rule.pattern {
-            crate::state::ImportPattern::Exact(s) => s.as_str(),
-            crate::state::ImportPattern::Prefix(p) => p.as_str(),
-            // CatchAll blocks everything; any literal works as representative.
-            crate::state::ImportPattern::CatchAll => "internal:__cap_check__",
-        };
-        if child_covers(&child_rule.pattern, repr) {
-            // Confirm the parent's effective (last-match-wins) resolution is Block.
-            let parent_dir = resolve_directive(parent_rules, None, repr);
-            if matches!(parent_dir, Some(ImportDirective::Block)) {
-                return Err(format!(
-                    "child import rule ({:?}) escalates past parent block on '{repr}'",
-                    child_rule.pattern
-                ));
-            }
-        }
-    }
-
-    // Check 2: Remap target escalation — the target of a Remap must not itself
-    // resolve to a parent-blocked specifier.
-    if let ImportDirective::Remap { target } = &child_rule.directive {
-        let target_dir = resolve_directive(parent_rules, None, target);
-        if matches!(target_dir, Some(ImportDirective::Block)) {
-            return Err(format!(
-                "child Remap to '{target}' escalates past parent block on that specifier"
-            ));
-        }
-    }
-
-    Ok(())
+    Some(v8::undefined(scope).into())
 }
 
 /// Resolve the package map JSON for a child realm.
@@ -222,78 +186,26 @@ pub(crate) fn resolve_child_package_map(
     }
 }
 
-/// Parse a child rule array (or the legacy JSON string form) and merge it with
-/// the parent's import rules.
-///
-/// The child's rules are appended after the parent's so that last-match-wins
-/// semantics mean the child overrides the parent for any pattern it specifies.
-///
-/// `Inherit` selects the parent's effective policy within the child rule's scope.
-///
-/// At merge time, child rules are validated for capability narrowing: a child
-/// rule that would grant access to a specifier the parent has blocked is rejected.
-pub(crate) fn parse_and_merge_rules(
-    scope: &mut v8::PinScope,
-    rules_arg: v8::Local<v8::Value>,
-) -> Result<Vec<ImportRule>, String> {
-    use crate::state::ImportDirective;
-
-    // Get the parent's rules.
-    let parent_rules = get_state(scope).borrow().import_rules.clone();
-
-    // Rule objects cross the synthetic-module call directly. JSON is only the
-    // local serde conversion into Rust's existing ImportRule representation;
-    // no JSON string is carried between isolates or threads.
-    let json_str = if rules_arg.is_string() {
-        rules_arg
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default()
-    } else {
-        v8::json::stringify(scope, rules_arg)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default()
-    };
-
-    if json_str.is_empty() || json_str == "null" || json_str == "[]" {
-        return Ok(parent_rules);
-    }
-
-    let child_specific: Vec<ImportRule> =
-        serde_json::from_str(&json_str).map_err(|e| format!("invalid import rules JSON: {e}"))?;
-
-    let mut merged = parent_rules.clone();
-    for rule in child_specific {
-        if matches!(rule.directive, ImportDirective::Inherit) {
-            append_inherited(&mut merged, &parent_rules, &rule);
-            continue;
-        }
-        // Capability narrowing: reject non-Block, non-Inherit rules that would
-        // grant access to a specifier the parent has blocked.
-        // Inherit is exempted: it defers to the parent's rule and cannot escalate.
-        if !matches!(
-            rule.directive,
-            ImportDirective::Block | ImportDirective::Inherit
-        ) {
-            narrowing_check(&parent_rules, &rule)?;
-        }
-        merged.push(rule);
-    }
-
-    Ok(merged)
-}
-
 // ---------------------------------------------------------------------------
 // Same-Isolate child realm callbacks
 // ---------------------------------------------------------------------------
 
-/// Read an optional string argument: `undefined`/`null` → `None`.
-fn optional_string_arg(scope: &mut v8::PinScope, arg: v8::Local<v8::Value>) -> Option<String> {
+/// Read an optional string argument: `undefined`/`null` → `Ok(None)`. A
+/// conversion that throws yields `Err` with the exception left pending.
+pub(crate) fn optional_string_arg(
+    scope: &mut v8::PinScope,
+    arg: v8::Local<v8::Value>,
+) -> Result<Option<String>, ()> {
     if arg.is_undefined() || arg.is_null() {
-        None
-    } else {
-        arg.to_string(scope).map(|s| s.to_rust_string_lossy(scope))
+        return Ok(None);
     }
+    let text = arg.to_string(scope).ok_or(())?;
+    Ok(Some(text.to_rust_string_lossy(scope)))
+}
+
+/// Read a required string argument, leaving any conversion exception pending.
+pub(crate) fn string_arg(scope: &mut v8::PinScope, arg: v8::Local<v8::Value>) -> Option<String> {
+    arg.to_string(scope).map(|s| s.to_rust_string_lossy(scope))
 }
 
 // ---------------------------------------------------------------------------
@@ -318,35 +230,38 @@ fn create_sandbox_context(
     #[cfg(target_os = "linux")]
     {
         let mut process_env = get_state(scope).borrow().process_env.clone();
-        let root = args
-            .get(0)
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+        let Some(root) = string_arg(scope, args.get(0)) else {
+            return;
+        };
         if !root.is_empty() {
             process_env.root = std::path::PathBuf::from(root);
         }
-        let entry_path = args
-            .get(1)
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let import_rules = match parse_and_merge_rules(scope, args.get(2)) {
-            Ok(rules) => rules,
+        let Some(entry_path) = string_arg(scope, args.get(1)) else {
+            return;
+        };
+        let Ok(realm_data) = optional_string_arg(scope, args.get(3)) else {
+            return;
+        };
+        let realm_bootstrap_data = match authority::read_optional_json_string(scope, args.get(4)) {
+            Ok(value) => value,
             Err(error) => {
-                let msg =
-                    v8::String::new(scope, &format!("createSandboxContext: {error}")).unwrap();
-                let exception = v8::Exception::error(scope, msg);
-                scope.throw_exception(exception);
+                error.throw(scope, "createSandboxContext");
                 return;
             }
         };
+        let (import_rules, entry_policy) =
+            match authority::take_grant(scope, args.get(2), &entry_path) {
+                Ok(authorized) => authorized,
+                Err(error) => {
+                    error.throw(scope, "createSandboxContext");
+                    return;
+                }
+            };
         let package_map_json = resolve_child_package_map(scope, &process_env.root);
-        let realm_data = optional_string_arg(scope, args.get(3));
-        let realm_bootstrap_data = optional_string_arg(scope, args.get(4));
         let handle = match thread::spawn_sandbox_realm(thread::SpawnConfig {
             process_env,
             entry_path,
+            entry_policy,
             import_rules,
             package_map_json,
             realm_data,
@@ -515,50 +430,50 @@ fn get_sandbox_port_wake_read_fd(
 // Process realm callbacks
 // ---------------------------------------------------------------------------
 
-/// JS: `createProcessContext(root, entryPath, serializedRules) -> number`
+/// JS: `createProcessContext(root, entryPath, grant, watch, data, bootstrap) -> number`
 fn create_process_context(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let root_arg = args.get(0);
-    let entry_arg = args.get(1);
-    let rules_arg = args.get(2);
-
     let mut process_env = get_state(scope).borrow().process_env.clone();
-    let root_s = root_arg
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let Some(root_s) = string_arg(scope, args.get(0)) else {
+        return;
+    };
     if !root_s.is_empty() {
         process_env.root = std::path::PathBuf::from(root_s);
     }
 
-    let entry_path = entry_arg
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let Some(entry_path) = string_arg(scope, args.get(1)) else {
+        return;
+    };
+    let watch_mode = args.get(3).boolean_value(scope);
+    let Ok(realm_data) = optional_string_arg(scope, args.get(4)) else {
+        return;
+    };
+    let realm_bootstrap_data = match authority::read_optional_json_string(scope, args.get(5)) {
+        Ok(value) => value,
+        Err(error) => {
+            error.throw(scope, "createProcessContext");
+            return;
+        }
+    };
 
-    let import_rules = match parse_and_merge_rules(scope, rules_arg) {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = v8::String::new(scope, &format!("createProcessContext: {e}")).unwrap();
-            let exc = v8::Exception::error(scope, msg);
-            scope.throw_exception(exc);
+    let (import_rules, entry_policy) = match authority::take_grant(scope, args.get(2), &entry_path)
+    {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            error.throw(scope, "createProcessContext");
             return;
         }
     };
 
     let package_map_json = resolve_child_package_map(scope, &process_env.root);
 
-    // Optional watch flag (4th arg), realm data JSON (5th arg), and bootstrap metadata (6th arg)
-    let watch_mode = args.get(3).boolean_value(scope);
-    let realm_data = optional_string_arg(scope, args.get(4));
-    let realm_bootstrap_data = optional_string_arg(scope, args.get(5));
-
     let spawn_args = process::SpawnArgs {
         process_env,
         entry_path,
+        entry_policy,
         import_rules,
         package_map_json,
         watch_mode,
@@ -783,123 +698,5 @@ fn kill_process_context(
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::{ImportDirective, ImportPattern, ImportRule};
-
-    fn rule(pattern: &str, directive: ImportDirective) -> ImportRule {
-        ImportRule {
-            from: None,
-            pattern: ImportPattern::parse(pattern),
-            directive,
-        }
-    }
-
-    fn remap_rule(pattern: &str, target: &str) -> ImportRule {
-        rule(
-            pattern,
-            ImportDirective::Remap {
-                target: target.to_string(),
-            },
-        )
-    }
-
-    fn block_rule(pattern: &str) -> ImportRule {
-        rule(pattern, ImportDirective::Block)
-    }
-
-    #[test]
-    fn scoped_inherit_keeps_parent_blocks_and_referrer_policy() {
-        let mut allowed = rule("service:safe", ImportDirective::Inherit);
-        allowed.from = Some(ImportPattern::parse("app:trusted*"));
-        let parent = vec![block_rule("service:*"), allowed];
-        let mut merged = parent.clone();
-        merged.push(block_rule("*"));
-        append_inherited(
-            &mut merged,
-            &parent,
-            &rule("service:*", ImportDirective::Inherit),
-        );
-        assert!(matches!(
-            resolve_directive(&merged, Some("app:trusted/worker"), "service:safe"),
-            Some(ImportDirective::Inherit)
-        ));
-        assert!(matches!(
-            resolve_directive(&merged, Some("app:other"), "service:safe"),
-            Some(ImportDirective::Block)
-        ));
-        assert!(matches!(
-            resolve_directive(&merged, Some("app:trusted/worker"), "service:unsafe"),
-            Some(ImportDirective::Block)
-        ));
-        assert!(matches!(
-            resolve_directive(&merged, None, "outside:scope"),
-            Some(ImportDirective::Block)
-        ));
-        append_inherited(&mut merged, &parent, &rule("*", ImportDirective::Inherit));
-        assert_eq!(
-            merged.len(),
-            parent.len(),
-            "inherit-all does not grow maps across generations"
-        );
-    }
-
-    #[test]
-    fn remap_to_blocked_exact_is_rejected() {
-        let parent = vec![block_rule("internal:realm-native")];
-        let child = remap_rule("fino:my-module", "internal:realm-native");
-        assert!(narrowing_check(&parent, &child).is_err());
-    }
-
-    #[test]
-    fn remap_to_blocked_prefix_target_is_rejected() {
-        let parent = vec![block_rule("internal:*")];
-        let child = remap_rule("fino:alias", "internal:foo");
-        assert!(narrowing_check(&parent, &child).is_err());
-    }
-
-    #[test]
-    fn remap_to_unblocked_target_is_allowed() {
-        let parent = vec![block_rule("internal:realm-native")];
-        let child = remap_rule("fino:alias", "fino:ffi");
-        assert!(narrowing_check(&parent, &child).is_ok());
-    }
-
-    #[test]
-    fn catchall_remap_to_blocked_target_is_rejected() {
-        let parent = vec![block_rule("internal:*")];
-        let child = ImportRule {
-            from: None,
-            pattern: ImportPattern::CatchAll,
-            directive: ImportDirective::Remap {
-                target: "internal:anything".to_string(),
-            },
-        };
-        assert!(narrowing_check(&parent, &child).is_err());
-    }
-
-    #[test]
-    fn catchall_covers_everything() {
-        assert!(child_covers(&ImportPattern::CatchAll, "fino:ffi"));
-        assert!(child_covers(&ImportPattern::CatchAll, "internal:x"));
-    }
-
-    #[test]
-    fn prefix_covers_matching_prefix() {
-        let p = ImportPattern::parse("fino:*");
-        assert!(child_covers(&p, "fino:ffi"));
-        assert!(!child_covers(&p, "internal:x"));
-    }
-
-    #[test]
-    fn exact_covers_only_itself() {
-        let p = ImportPattern::parse("fino:ffi");
-        assert!(child_covers(&p, "fino:ffi"));
-        assert!(!child_covers(&p, "fino:ffi/extra"));
-        assert!(!child_covers(&p, "internal:x"));
     }
 }

@@ -326,7 +326,9 @@ describe('Facade RPC — reactor-pooled realm', () => {
     );
   });
   it('serializes module-backed facades without embedding source', (t) => {
-    const directive = new Facade('app:files', []).moduleFrom('internal:sim/file').toDirective();
+    const directive = new Facade('app:files', [])
+      .moduleFrom('internal:guest/sim/file')
+      .toDirective();
 
     t.deepEqual(
       directive,
@@ -336,7 +338,7 @@ describe('Facade RPC — reactor-pooled realm', () => {
         exports: [],
         streams: [],
         sinks: [],
-        module: 'internal:sim/file',
+        module: 'internal:guest/sim/file',
       },
       'the loader receives only the registered module specifier',
     );

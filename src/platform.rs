@@ -7,8 +7,10 @@ use crate::v8util;
 
 /// Build the `internal:process` synthetic module.
 ///
-/// Exports: `os`, `arch`, `args`, `env`, `execPath`, `version`, and the
-/// allocation-free sandbox launcher finalization primitive.
+/// Exports: `os`, `arch`, `args`, `env`, `execPath`, `version`, the
+/// allocation-free sandbox launcher finalization primitive, and the
+/// process-wide signal watch primitives (`watchSignal`, `unwatchSignal`,
+/// `suppressSignal`, `holdSignal`, `releaseSignal`; see [`crate::signal_watch`]).
 pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Module> {
     let export_names: Vec<v8::Local<v8::String>> = [
         "os",
@@ -18,6 +20,11 @@ pub fn create_module<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::
         "execPath",
         "version",
         "finalizeSandboxExec",
+        "watchSignal",
+        "unwatchSignal",
+        "suppressSignal",
+        "holdSignal",
+        "releaseSignal",
     ]
     .iter()
     .map(|n| v8::String::new(scope, n).unwrap())
@@ -92,6 +99,16 @@ fn eval_steps<'a>(
 
     let finalize = v8::Function::new(scope, finalize_sandbox_exec)?;
     set_export(scope, module, "finalizeSandboxExec", finalize.into())?;
+    let watch = v8::Function::new(scope, watch_signal)?;
+    set_export(scope, module, "watchSignal", watch.into())?;
+    let unwatch = v8::Function::new(scope, unwatch_signal)?;
+    set_export(scope, module, "unwatchSignal", unwatch.into())?;
+    let suppress = v8::Function::new(scope, suppress_signal)?;
+    set_export(scope, module, "suppressSignal", suppress.into())?;
+    let hold = v8::Function::new(scope, hold_signal)?;
+    set_export(scope, module, "holdSignal", hold.into())?;
+    let release = v8::Function::new(scope, release_signal)?;
+    set_export(scope, module, "releaseSignal", release.into())?;
 
     Some(v8::undefined(scope).into())
 }
@@ -241,6 +258,67 @@ fn finalize_sandbox_exec<'a>(
     _rv: v8::ReturnValue,
 ) {
     v8util::throw_type_error(scope, "finalizeSandboxExec is only available on Unix");
+}
+
+/// `watchSignal(signo)`: the read end of a pipe that gets a byte per delivery.
+fn watch_signal<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    args: v8::FunctionCallbackArguments<'a>,
+    mut rv: v8::ReturnValue,
+) {
+    let signo = args.get(0).int32_value(scope).unwrap_or(0);
+    match crate::signal_watch::watch(signo) {
+        Ok(fd) => rv.set_int32(fd),
+        Err(message) => v8util::throw_error(scope, &message),
+    }
+}
+
+/// `unwatchSignal(fd)`: close a watch; the last claim restores the prior action.
+fn unwatch_signal<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    args: v8::FunctionCallbackArguments<'a>,
+    _rv: v8::ReturnValue,
+) {
+    let fd = args.get(0).int32_value(scope).unwrap_or(-1);
+    if let Err(message) = crate::signal_watch::unwatch(fd) {
+        v8util::throw_error(scope, &message);
+    }
+}
+
+/// `suppressSignal(signo)`: discard deliveries until a watcher arrives.
+fn suppress_signal<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    args: v8::FunctionCallbackArguments<'a>,
+    _rv: v8::ReturnValue,
+) {
+    let signo = args.get(0).int32_value(scope).unwrap_or(0);
+    if let Err(message) = crate::signal_watch::suppress(signo) {
+        v8util::throw_error(scope, &message);
+    }
+}
+
+/// `holdSignal(signo)`: claim a signal received by other means (kqueue).
+fn hold_signal<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    args: v8::FunctionCallbackArguments<'a>,
+    _rv: v8::ReturnValue,
+) {
+    let signo = args.get(0).int32_value(scope).unwrap_or(0);
+    if let Err(message) = crate::signal_watch::hold(signo) {
+        v8util::throw_error(scope, &message);
+    }
+}
+
+/// `releaseSignal(signo)`: drop a hold; the last claim restores the prior action.
+fn release_signal<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    args: v8::FunctionCallbackArguments<'a>,
+    _rv: v8::ReturnValue,
+) {
+    let signo = args.get(0).int32_value(scope).unwrap_or(0);
+    if let Err(message) = crate::signal_watch::release(signo) {
+        v8util::throw_error(scope, &message);
+    }
 }
 
 fn set_export<'a>(

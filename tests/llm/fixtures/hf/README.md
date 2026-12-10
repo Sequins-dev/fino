@@ -47,10 +47,3 @@ Google, and Mistral releases, with identical tokenizer files.
 | `vocab/smollm2.vocab.gguf.gz` | 497 KB |
 | `vocab/phi3.vocab.gguf.gz` | 185 KB |
 | `vocab/mistral.vocab.gguf.gz` | 185 KB |
-
-## Licences
-
-These fixtures are derived from third-party tokenizers and stay under their
-models' licences, not Fino's. `NOTICE` lists, per file, the source repository
-and revision, the licence, and the attribution each licence requires; the
-licence texts are in `licenses/`.

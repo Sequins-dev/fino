@@ -30,10 +30,11 @@
  *   `asyncOpen`/`asyncRead`/`asyncClose` run the blocking syscall immediately
  *   and queue the result as an `EVFILT_COMPLETION` event, preserving the
  *   `loop.submit()` contract without a ring.
- * - **Signals** are delivered through `signalfd(2)`: the signal is blocked with
- *   `sigprocmask` and its fd is added as a persistent read; when it becomes
- *   readable the `signalfd_siginfo` struct is drained and an `EVFILT_SIGNAL`
- *   event is emitted.
+ * - **Signals** are delivered through a process-wide watch pipe
+ *   (`internal:process` `watchSignal`), added as a persistent read; when it
+ *   becomes readable its bytes are drained and an `EVFILT_SIGNAL` event is
+ *   emitted. A per-thread mask with `signalfd(2)` cannot be used: Fino runs
+ *   many threads, and the kernel delivers to any that has the signal unblocked.
  *
  * This is an `internal:*` backend module, not something application code loads
  * directly — use `internal:runtime/loop`, which picks the right backend for the
@@ -53,11 +54,11 @@
  * ```
  *
  * poll(2): https://man7.org/linux/man-pages/man2/poll.2.html
- * signalfd(2): https://man7.org/linux/man-pages/man2/signalfd.2.html
  *
  * @internal
  */
-import { dlopen, Pointer } from 'fino:ffi';
+import { dlopen } from 'fino:ffi';
+import { unwatchSignal, watchSignal } from 'internal:process';
 /**
  * Mutable state for one poll-backed loop handle.
  *
@@ -65,7 +66,7 @@ import { dlopen, Pointer } from 'fino:ffi';
  * handle. It holds the sets of watched identifiers (`reads`/`writes` are
  * one-shot, `persistentReads` survive firing), pending timer deadlines keyed by
  * id, the queue of synchronous file-op completions awaiting delivery, and the
- * bidirectional maps that tie each watched signal number to its `signalfd`.
+ * bidirectional maps that tie each watched signal number to its watch pipe.
  *
  * @internal
  */
@@ -113,25 +114,14 @@ const lib = dlopen('libc.so.6', {
     parameters: ['i32'],
     result: 'i32',
   },
-  sigprocmask: {
-    parameters: ['i32', 'buffer', 'pointer'],
-    result: 'i32',
-  },
-  signalfd: {
-    parameters: ['i32', 'buffer', 'i32'],
-    result: 'i32',
-  },
 });
 const POLLIN = 1;
 const POLLOUT = 4;
 const POLLERR = 8;
 const POLLHUP = 16;
 const POLLNVAL = 32;
-const SIG_BLOCK = 0;
-const SFD_NONBLOCK = 2048n;
-const SFD_CLOEXEC = 524288n;
-const GLIBC_SIGSET_SIZE = 128;
-const SIGNALFD_SIGINFO_SIZE = 128;
+// One read drains every delivery since the last from a signal watch pipe.
+const SIGNAL_DRAIN_SIZE = 128;
 /**
  * Filter value marking a read-readiness event, matching kqueue's `EVFILT_READ`.
  *
@@ -174,7 +164,7 @@ export const EVFILT_TIMER = -7;
  * Filter value marking a delivered signal, matching kqueue's `EVFILT_SIGNAL`.
  *
  * The event's `ident` is the signal number; the signal is drained from its
- * `signalfd` before the event is emitted.
+ * watch pipe before the event is emitted.
  *
  * ```ts no_run
  * import { EVFILT_SIGNAL } from 'internal:runtime/poll';
@@ -205,7 +195,7 @@ export const EVFILT_COMPLETION = -10;
  *
  * Unlike the io_uring backend there is no kernel resource to allocate here —
  * the returned object is pure JS bookkeeping, so this never fails. Pair each
- * handle with a matching `destroy()` to close any `signalfd`s it opened.
+ * handle with a matching `destroy()` to close any signal watches it opened.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -262,7 +252,7 @@ export function addRead(loop: PollLoop, fd: number, userData: number): void {
  * watch is not consumed when it fires — it keeps producing `EVFILT_READ`
  * events on every `wait()` where the fd is readable until explicitly removed
  * with `removeRead`. Used for long-lived readers such as the loop's own wake
- * pipe and `signalfd`s.
+ * pipe and signal watch pipes.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -385,17 +375,15 @@ export function removeTimer(loop: PollLoop, id: number): void {
   loop.timers.delete(id);
 }
 /**
- * Start watching for delivery of Unix signal `signo` via `signalfd(2)`.
+ * Start watching for delivery of Unix signal `signo`.
  *
- * Blocks `signo` for the process with `sigprocmask(SIG_BLOCK, …)` so the kernel
- * queues it to a `signalfd` instead of running the default disposition, opens
- * that fd non-blocking and close-on-exec, and adds it as a persistent read.
- * When the signal arrives the fd becomes readable, its `signalfd_siginfo` is
- * drained, and `wait()` emits an `EVFILT_SIGNAL` event with `ident === signo`.
+ * Opens a process-wide watch (`internal:process` `watchSignal`), which replaces
+ * the signal's default disposition, and adds its pipe as a persistent read.
+ * When the signal arrives on any thread the pipe becomes readable, is drained,
+ * and `wait()` emits an `EVFILT_SIGNAL` event with `ident === signo`.
  * Watching a signal already registered on this loop is a no-op.
  *
- * Throws if `sigprocmask` or `signalfd` fail (for example under a seccomp
- * profile that blocks them), with the failing return code in the message.
+ * Throws if the watch cannot be installed (for example an unwatchable signal).
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -412,24 +400,17 @@ export function removeTimer(loop: PollLoop, id: number): void {
  */
 export function addSignal(loop: PollLoop, signo: number): void {
   if (loop.signalFds.has(signo)) return;
-  const sigset = new ArrayBuffer(GLIBC_SIGSET_SIZE);
-  const sigsetView = new DataView(sigset);
-  sigsetView.setBigUint64(0, 1n << BigInt(signo - 1), true);
-  const maskRc = lib.symbols.sigprocmask(SIG_BLOCK, sigset, Pointer.null()) as number;
-  if (maskRc !== 0) throw new Error(`sigprocmask failed: ${maskRc}`);
-  const fd = Number(lib.symbols.signalfd(-1, sigset, Number(SFD_NONBLOCK | SFD_CLOEXEC)));
-  if (fd < 0) throw new Error(`signalfd4 failed: ${fd}`);
+  const fd = watchSignal(signo);
   loop.signalFds.set(signo, fd);
   loop.signalFdToSig.set(fd, signo);
   loop.persistentReads.add(fd);
 }
 /**
- * Stop watching signal `signo` and close its `signalfd`.
+ * Stop watching signal `signo` and close its watch.
  *
  * Drops the fd from the persistent-read set, forgets both signal↔fd mappings,
- * and closes the descriptor. A no-op if `signo` is not currently watched. Note
- * that the process-level signal block installed by `addSignal` is left in place
- * — this only tears down the loop's interest in the fd.
+ * and closes the watch. A no-op if `signo` is not currently watched. The last
+ * watch of a signal in the process restores the disposition it had before.
  *
  * ```ts no_run
  * import * as poll from 'internal:runtime/poll';
@@ -448,7 +429,7 @@ export function removeSignal(loop: PollLoop, signo: number): void {
   loop.signalFds.delete(signo);
   loop.signalFdToSig.delete(fd);
   loop.persistentReads.delete(fd);
-  lib.symbols.close(fd);
+  unwatchSignal(fd);
 }
 function drainDueTimers(loop: PollLoop, now: number, events: PollEvent[]): void {
   for (const [id, deadline] of loop.timers) {
@@ -513,8 +494,8 @@ function readPollEvent(
  *
  * On return it re-drains newly-due timers, then translates each ready `pollfd`:
  * `POLLERR`/`POLLHUP`/`POLLNVAL` are folded into both read and write readiness
- * so error conditions surface as events; `signalfd`s emit `EVFILT_SIGNAL` after
- * draining their siginfo; one-shot readers/writers are removed as they fire.
+ * so error conditions surface as events; signal watch pipes emit
+ * `EVFILT_SIGNAL` after being drained; one-shot readers/writers are removed as they fire.
  * A negative `poll(2)` return (interrupted or failed) is swallowed and yields
  * only whatever timers/completions were already collected — callers just spin
  * again on the next loop tick.
@@ -554,8 +535,8 @@ export function wait(loop: PollLoop, timeoutMs: number | null = null): PollEvent
     const readiness = revents | (revents & (POLLERR | POLLHUP | POLLNVAL) ? POLLIN | POLLOUT : 0);
     const signo = loop.signalFdToSig.get(fd);
     if (signo !== undefined && readiness & POLLIN) {
-      const infoBuf = new ArrayBuffer(SIGNALFD_SIGINFO_SIZE);
-      lib.symbols.read(fd, infoBuf, SIGNALFD_SIGINFO_SIZE);
+      const drained = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
+      lib.symbols.read(fd, drained, SIGNAL_DRAIN_SIZE);
       events.push({
         ident: signo,
         filter: EVFILT_SIGNAL,
@@ -719,7 +700,7 @@ export function asyncClose(loop: PollLoop, fd: number, userData: number): void {
   });
 }
 /**
- * Tear down the loop handle, closing every open `signalfd` and clearing state.
+ * Tear down the loop handle, closing every signal watch and clearing state.
  *
  * Closes all descriptors opened by `addSignal`, then empties every watch set,
  * the timer map, the completion queue, and the signal maps so the handle holds
@@ -732,13 +713,13 @@ export function asyncClose(loop: PollLoop, fd: number, userData: number): void {
  *
  * const loop = poll.create();
  * poll.addSignal(loop, 2);
- * poll.destroy(loop);   // closes the signalfd and clears all state
+ * poll.destroy(loop);   // closes the signal watch and clears all state
  * ```
  *
  * @internal
  */
 export function destroy(loop: PollLoop): void {
-  for (const fd of loop.signalFds.values()) lib.symbols.close(fd);
+  for (const fd of loop.signalFds.values()) unwatchSignal(fd);
   loop.reads.clear();
   loop.writes.clear();
   loop.persistentReads.clear();

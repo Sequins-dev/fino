@@ -58,17 +58,28 @@ function typeInfo(type: string, k: number): { info: GgmlTypeInfo; rowBytes: numb
   return { info, rowBytes };
 }
 
-// The weight decoded row by row into one f32 matrix.
-function decode(access: ReferenceAccess, w: TensorDesc, type: string, k: number): Float32Array {
+// The weight's rows `ids` (every row by default) decoded into one f32 matrix.
+// Each row is gathered on its own: a whole embedding matrix can hold more bytes
+// than a JavaScript array may have elements.
+function decode(
+  access: ReferenceAccess,
+  w: TensorDesc,
+  type: string,
+  k: number,
+  ids?: readonly number[],
+): Float32Array {
   const { info, rowBytes } = typeInfo(type, k);
   const rows = w.shape[0]!;
   if (w.dtype !== 'u8' || w.shape.length !== 2 || w.shape[1] !== rowBytes) {
     throw new TypeError(`a ${type} matrix of ${k} columns is u8 [rows, ${rowBytes}]`);
   }
-  const bytes = Uint8Array.from(access.gather(w) as ArrayLike<number>);
-  const out = new Float32Array(rows * k);
-  for (let r = 0; r < rows; r++) {
-    dequantizeInto(info, bytes.subarray(r * rowBytes, (r + 1) * rowBytes), k, out, r * k);
+  const count = ids?.length ?? rows;
+  const out = new Float32Array(count * k);
+  for (let i = 0; i < count; i++) {
+    const r = ids?.[i] ?? i;
+    const row: TensorDesc = { ...w, shape: [1, rowBytes], offset: w.offset + r * w.strides[0]! };
+    const bytes = Uint8Array.from(access.gather(row) as ArrayLike<number>);
+    dequantizeInto(info, bytes, k, out, i * k);
   }
   return out;
 }
@@ -120,18 +131,14 @@ export function referenceQuantKernels(access: ReferenceAccess): QuantKernels {
       k: number,
       _stream: Stream,
     ) {
-      const weights = decode(access, w, type, k);
       const n = w.shape[0]!;
-      const index = access.gather(ids);
-      const values = new Float32Array(index.length * k);
-      for (let i = 0; i < index.length; i++) {
-        const row = Number(index[i]);
+      const index = Array.from(access.gather(ids), Number);
+      for (const row of index) {
         if (!Number.isInteger(row) || row < 0 || row >= n) {
           throw new RangeError(`quantRows index ${row} is out of range for ${n} rows`);
         }
-        values.set(weights.subarray(row * k, (row + 1) * k), i * k);
       }
-      access.scatter(out, values);
+      access.scatter(out, decode(access, w, type, k, index));
     },
     dequantize(w: TensorDesc, out: TensorDesc, type: string, k: number, _stream: Stream) {
       access.scatter(out, decode(access, w, type, k));

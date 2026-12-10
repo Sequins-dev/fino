@@ -3,6 +3,8 @@ import { decodeEnvelope, EnvelopeKind } from 'internal:realm/envelope';
 import { deserialize, serialize } from 'internal:serializer';
 import { readinessTraceSnapshot, currentWorkloadOwner } from 'internal:scheduler-native';
 import {
+  postControl,
+  postSerializedControl,
   RealmPort,
   type RealmFrame,
   type RealmLink,
@@ -27,10 +29,10 @@ describe('RealmPort observation', () => {
     const owner = currentWorkloadOwner();
     if (!JSON.parse(readinessTraceSnapshot(owner)).enabled) return;
     for (let i = 0; i < 100; i++) {
-      port._postControl(EnvelopeKind.RpcRequest, i, { secret: 'must-not-enter-trace' });
+      postControl(port, EnvelopeKind.RpcRequest, i, { secret: 'must-not-enter-trace' });
     }
     port.close();
-    port._postControl(EnvelopeKind.RpcRequest, 100, null);
+    postControl(port, EnvelopeKind.RpcRequest, 100, null);
     const snapshot = JSON.parse(readinessTraceSnapshot(owner));
     const recorded = snapshot.realms[owner].observations.transport;
     const history = JSON.parse(recorded);
@@ -124,7 +126,7 @@ describe('RealmPort observation', () => {
     receiver.observe({ next: (frame) => received.push(frame) });
     receiver.start();
 
-    sender._postControl(EnvelopeKind.RpcRequest, 19, { method: 'read', args: ['a'] });
+    postControl(sender, EnvelopeKind.RpcRequest, 19, { method: 'read', args: ['a'] });
     receiver._drain();
 
     t.equal(sent[0]!.direction, 'outbound', 'the sender observes an outbound frame');
@@ -199,7 +201,7 @@ describe('RealmPort observation', () => {
     const bytes = new Uint8Array([2, 7, 1, 8]);
     const sourceParts = serialize({ bytes }, [bytes.buffer]);
 
-    port._postSerializedControl(EnvelopeKind.RpcResponse, 42, sourceParts);
+    postSerializedControl(port, EnvelopeKind.RpcResponse, 42, sourceParts);
 
     const [parts, transferredPorts, header] = sent[0]!;
     t.deepEqual(decodeEnvelope(header), {
@@ -242,7 +244,7 @@ describe('RealmPort observation', () => {
     );
     receiver.start();
 
-    sender._postControl(EnvelopeKind.RpcRequest, 1, null);
+    postControl(sender, EnvelopeKind.RpcRequest, 1, null);
     receiver._drain();
 
     t.deepEqual(order, ['interceptor'], 'claimed traffic never reaches the live dispatcher');

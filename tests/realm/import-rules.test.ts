@@ -233,6 +233,7 @@ describe('Capability narrowing', () => {
       t.ok(err instanceof Error, 'throws Error on escalation attempt');
       t.ok(
         (err as Error).message.toLowerCase().includes('escalat') ||
+          (err as Error).message.includes('requires builtin authority') ||
           (err as Error).message.toLowerCase().includes('block'),
         'error message mentions escalation or block',
       );

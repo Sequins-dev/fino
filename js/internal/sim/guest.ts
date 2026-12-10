@@ -9,6 +9,9 @@
  * @internal
  */
 
+import { ObjectDefineProperty, ReflectApply } from 'internal:primordials';
+import { importAsUser } from 'internal:realm-native';
+
 const FETCH_SPECIFIER = 'fino:net/fetch';
 const BLOCKED_GLOBALS = [
   'WebSocket',
@@ -59,7 +62,7 @@ async function simulatedFetch(input: string | Request, init?: RequestInit): Prom
 }
 
 function installFetchAdapter(): void {
-  Object.defineProperty(globalThis, 'fetch', {
+  ObjectDefineProperty(globalThis, 'fetch', {
     value: simulatedFetch,
     writable: true,
     enumerable: true,
@@ -68,8 +71,9 @@ function installFetchAdapter(): void {
 }
 
 function installHermeticGlobals(): void {
-  for (const name of BLOCKED_GLOBALS) {
-    Object.defineProperty(globalThis, name, {
+  for (let i = 0; i < BLOCKED_GLOBALS.length; i++) {
+    const name = BLOCKED_GLOBALS[i]!;
+    ObjectDefineProperty(globalThis, name, {
       value: function unavailableInSimulation(): never {
         throw new Error(`fino:sim — ${name} is unavailable in a simulation`);
       },
@@ -84,9 +88,11 @@ function installHermeticGlobals(): void {
 export default async function runSimulationEntry(entry: string, args: unknown[]): Promise<unknown> {
   installHermeticGlobals();
   installFetchAdapter();
-  const module = await import(entry);
+  // The entry is the caller's module: import it with user authority, not
+  // this builtin's, so the guest's rules decide what it may name.
+  const module = await importAsUser(entry);
   if (typeof module.default !== 'function') {
     throw new TypeError(`fino:sim — entry '${entry}' must default-export a function`);
   }
-  return Reflect.apply(module.default, undefined, args);
+  return ReflectApply(module.default, undefined, args);
 }

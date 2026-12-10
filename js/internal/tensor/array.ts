@@ -149,6 +149,27 @@ export class DeviceArray {
     return this.shape.every((size, axis) => size === 1 || this.#strides[axis] === expected[axis]);
   }
 
+  /** Whether this handle holds the only reference to its storage, so no other handle can see a write. */
+  get exclusive(): boolean {
+    this.#check();
+    return this.#storage.references === 1;
+  }
+
+  /**
+   * Whether the elements fill the whole storage, row-major from its start:
+   * each element has its own position and no position is left over. A
+   * broadcast view, which reads one position for many elements, is not
+   * dense, nor is a slice, a transpose, or a view at an offset.
+   */
+  get dense(): boolean {
+    this.#check();
+    return (
+      this.#offset === 0 &&
+      this.isContiguous &&
+      this.size * dtypeInfo(this.dtype).bytes === this.#storage.byteLength
+    );
+  }
+
   /** The storage, for tests that need to see sharing. */
   get storage(): Storage {
     this.#check();

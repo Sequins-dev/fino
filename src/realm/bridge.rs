@@ -194,13 +194,13 @@ fn get_loaded_fs_paths(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    let arr = v8::Array::new(scope, paths.len() as i32);
-    for (i, p) in paths.iter().enumerate() {
+    let mut elements: Vec<v8::Local<v8::Value>> = Vec::with_capacity(paths.len());
+    for p in &paths {
         if let Some(s) = v8::String::new(scope, p) {
-            let idx = v8::Integer::new(scope, i as i32);
-            arr.set(scope, idx.into(), s.into());
+            elements.push(s.into());
         }
     }
+    let arr = v8::Array::new_with_elements(scope, &elements);
     rv.set(arr.into());
 }
 

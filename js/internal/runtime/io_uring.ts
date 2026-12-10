@@ -127,6 +127,7 @@
 import { dlopen, Pointer } from 'fino:ffi';
 import { timespecParts } from 'internal:runtime/clock';
 import { readErrno } from 'internal:io/platform';
+import { suppressSignal, unwatchSignal, watchSignal } from 'internal:process';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -232,14 +233,6 @@ const lib = dlopen('libc.so.6', {
     parameters: ['i32', 'buffer', 'usize'],
     result: 'isize',
   },
-  sigprocmask: {
-    parameters: ['i32', 'buffer', 'pointer'],
-    result: 'i32',
-  },
-  signalfd: {
-    parameters: ['i32', 'buffer', 'i32'],
-    result: 'i32',
-  },
 });
 // ---------------------------------------------------------------------------
 // Syscall numbers (same on x86_64 and arm64 Linux)
@@ -309,7 +302,7 @@ export const EVFILT_WRITE = -2;
  */
 export const EVFILT_TIMER = -7;
 /**
- * Kqueue-compatible signal filter emitted by signalfd readiness.
+ * Kqueue-compatible signal filter emitted when a signal watch pipe is readable.
  *
  * ```typescript no_run
  * import { EVFILT_SIGNAL } from 'internal:runtime/io_uring';
@@ -332,12 +325,9 @@ export const EVFILT_SIGNAL = -6;
  * @internal
  */
 export const EVFILT_COMPLETION = -10;
-// Signal handling via signalfd(2)
-const SIG_BLOCK = 0;
-const SFD_NONBLOCK = 2048n;
-const SFD_CLOEXEC = 524288n;
-const GLIBC_SIGSET_SIZE = 128;
-const SIGNALFD_SIGINFO_SIZE = 128;
+// Signals arrive as bytes on a process-wide watch pipe (internal:process
+// watchSignal); one read drains every delivery since the last.
+const SIGNAL_DRAIN_SIZE = 128;
 // io_uring_params struct (120 bytes)
 // sq_entries at  0  (u32)
 // cq_entries at  4  (u32)
@@ -652,15 +642,15 @@ function drainCqes(loop: IoUringLoop): CqeEvent[] {
       loop.fileBufs.delete(ident);
       filter = EVFILT_COMPLETION;
     } else if (userData.kind === USER_DATA_SIGNAL && loop.signalFdToSig.has(ident)) {
-      // IORING_OP_POLL_ADD fired on a signalfd — drain and re-arm.
+      // IORING_OP_POLL_ADD fired on a signal watch pipe — drain and re-arm.
       const signo = loop.signalFdToSig.get(ident);
       if (signo === undefined) {
         head++;
         continue;
       }
-      const infoBuf = new ArrayBuffer(SIGNALFD_SIGINFO_SIZE);
-      lib.symbols.read(ident, infoBuf, SIGNALFD_SIGINFO_SIZE);
-      // Re-arm POLL_ADD on the signalfd so the next signal is also caught.
+      const drained = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
+      lib.symbols.read(ident, drained, SIGNAL_DRAIN_SIZE);
+      // Re-arm POLL_ADD on the pipe so the next signal is also caught.
       if (loop.signalFdToSig.has(ident)) {
         submitSqe(
           loop,
@@ -841,27 +831,12 @@ export function removeWrite(loop: IoUringLoop, fd: number): void {
   }
 }
 /**
- * Watch `signo` for delivery to this process (Linux only, via signalfd).
- * Fires repeatedly; each delivery re-arms POLL_ADD on the signalfd.
- *
- * Blocks the signal with sigprocmask so the default action (e.g. termination)
- * does not take effect. The signalfd becomes readable when the signal arrives.
- *
- * `signo` is returned as `ident` in events.
- *
- * ```typescript no_run
- * import * as uring from 'internal:runtime/io_uring';
- * uring.addSignal(loop, 15);
- * ```
- */
-/**
  * Suppress `signo`'s default disposition without registering a watch.
  *
  * Mirrors the kqueue helper so `internal:runtime/loop` can close the window
- * between requesting a signal watch and the main realm arming it. Linux blocks
- * signals with `sigprocmask`, whose effect is per-thread, so this only masks
- * the caller's own thread; the signalfd created by `addSignal` is what actually
- * makes delivery observable.
+ * between requesting a signal watch and the main realm arming it. The
+ * disposition is process-wide: deliveries are discarded, on whichever thread
+ * the kernel picks, until `addSignal` installs a watch.
  *
  * ```typescript no_run
  * import * as uring from 'internal:runtime/io_uring';
@@ -869,32 +844,36 @@ export function removeWrite(loop: IoUringLoop, fd: number): void {
  * ```
  */
 export function suppressSignalDefault(signo: number): void {
-  const sigset = new ArrayBuffer(GLIBC_SIGSET_SIZE);
-  new DataView(sigset).setBigUint64(0, 1n << BigInt(signo - 1), true);
-  lib.symbols.sigprocmask(SIG_BLOCK, sigset, Pointer.null());
+  suppressSignal(signo);
 }
+/**
+ * Watch `signo` for delivery to this process. Fires repeatedly; each delivery
+ * re-arms POLL_ADD on the watch pipe.
+ *
+ * The watch (`internal:process` `watchSignal`) replaces the default action
+ * process-wide, so delivery to any thread is observed. `userData` is returned
+ * as `ident` in events, `signo` when omitted.
+ *
+ * ```typescript no_run
+ * import * as uring from 'internal:runtime/io_uring';
+ * uring.addSignal(loop, 15);
+ * ```
+ */
 export function addSignal(loop: IoUringLoop, signo: number, userData: number = signo): void {
   if (loop.signalFds.has(signo)) return;
-  // Build glibc sigset_t: bit (signo-1) set.
-  const sigset = new ArrayBuffer(GLIBC_SIGSET_SIZE);
-  const sigsetView = new DataView(sigset);
-  sigsetView.setBigUint64(0, 1n << BigInt(signo - 1), true);
-  // Block the signal so it does not kill the process
-  const maskRc = lib.symbols.sigprocmask(SIG_BLOCK, sigset, Pointer.null()) as number;
-  if (maskRc !== 0) throw new Error(`sigprocmask failed: ${maskRc}`);
-  // Create a signalfd for this signal (non-blocking, close-on-exec). Use the
-  // libc wrapper instead of raw syscall numbers; signalfd4 differs across Linux
-  // architectures.
-  const fd = Number(lib.symbols.signalfd(-1, sigset, Number(SFD_NONBLOCK | SFD_CLOEXEC)));
-  if (fd < 0) throw new Error(`signalfd4 failed: ${fd}`);
+  // A per-thread mask plus signalfd cannot claim a process-directed signal:
+  // the kernel delivers it to any thread that has it unblocked. The watch pipe
+  // receives it whichever thread the kernel picks.
+  const fd = watchSignal(signo);
   loop.signalFds.set(signo, fd);
   loop.signalFdToSig.set(fd, signo);
   loop.signalFdToToken.set(fd, userData);
-  // Register POLL_ADD on the signalfd; userData = fd (used as drainCqes lookup key)
+  // Register POLL_ADD on the pipe; userData = fd (used as drainCqes lookup key)
   submitSqe(loop, IORING_OP_POLL_ADD, fd, 0, 0, 0, packUserData(USER_DATA_SIGNAL, fd), POLLIN);
 }
 /**
- * Remove signal watch for `signo` and close the signalfd.
+ * Remove the signal watch for `signo`; the last watch of a signal in the
+ * process restores the disposition it had before.
  *
  * ```typescript no_run
  * import * as uring from 'internal:runtime/io_uring';
@@ -907,7 +886,7 @@ export function removeSignal(loop: IoUringLoop, signo: number): void {
   loop.signalFds.delete(signo);
   loop.signalFdToSig.delete(fd);
   loop.signalFdToToken.delete(fd);
-  lib.symbols.close(fd);
+  unwatchSignal(fd);
 }
 /**
  * Add a one-shot timer. Fires after `ms` milliseconds.
@@ -1158,7 +1137,7 @@ export function asyncClose(loop: IoUringLoop, fd: number, userData: number): voi
   submitSqe(loop, IORING_OP_CLOSE, fd, 0, 0, 0, packUserData(USER_DATA_FILE, userData), 0);
 }
 /**
- * Unmap rings and close the ring fd. Also closes any open signalFds.
+ * Unmap rings and close the ring fd. Also closes any open signal watches.
  *
  * The handle must not be used after destruction.
  *
@@ -1169,7 +1148,7 @@ export function asyncClose(loop: IoUringLoop, fd: number, userData: number): voi
  */
 export function destroy(loop: IoUringLoop): void {
   for (const fd of loop.signalFds.values()) {
-    lib.symbols.close(fd);
+    unwatchSignal(fd);
   }
   // Detach the aliases before unmapping their native storage.
   (loop.sqWords.buffer as ArrayBuffer).transfer(0);

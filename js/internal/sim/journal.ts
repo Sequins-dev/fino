@@ -13,11 +13,14 @@
 import { decodeBase64, encodeBase64 } from 'fino:bytes';
 import { EnvelopeKind, type EnvelopeKindValue } from 'internal:realm/envelope';
 import { deserialize } from 'internal:serializer';
-import type {
-  TransportFrame,
-  TransportFrameDirection,
-  TransportFrameMetadata,
-  TransportObserver,
+import {
+  hasControlChannel,
+  postControl,
+  postSerializedControl,
+  type TransportFrame,
+  type TransportFrameDirection,
+  type TransportFrameMetadata,
+  type TransportObserver,
 } from 'internal:realm/transport-port';
 
 /** How a Facade method crossed the Realm boundary. */
@@ -77,12 +80,6 @@ interface ReplayTransportPort extends ObservableTransportPort {
     ) => boolean,
     options?: { first?: boolean },
   ): () => void;
-  _postControl(kind: EnvelopeKindValue, correlation: number, value: unknown): void;
-  _postSerializedControl(
-    kind: EnvelopeKindValue,
-    correlation: number,
-    parts: readonly Uint8Array[],
-  ): void;
 }
 
 interface PendingCall {
@@ -119,8 +116,7 @@ function isReplayPort(value: unknown): value is ReplayTransportPort {
   return (
     isObservablePort(value) &&
     typeof (value as { _addControlHandler?: unknown })._addControlHandler === 'function' &&
-    typeof (value as { _postControl?: unknown })._postControl === 'function' &&
-    typeof (value as { _postSerializedControl?: unknown })._postSerializedControl === 'function'
+    hasControlChannel(value)
   );
 }
 
@@ -358,7 +354,7 @@ export class CassetteReplay {
         );
         return;
       }
-      port._postSerializedControl(frame.kind, liveCorrelation, frame.parts);
+      postSerializedControl(port, frame.kind, liveCorrelation, frame.parts);
       this.#position++;
     }
   }
@@ -371,7 +367,7 @@ export class CassetteReplay {
       frame.kind === EnvelopeKind.RpcStreamRequest
         ? EnvelopeKind.RpcError
         : EnvelopeKind.RpcResponse;
-    port._postControl(kind, frame.correlation, { error: this.#divergence.message });
+    postControl(port, kind, frame.correlation, { error: this.#divergence.message });
   }
 
   #describe(frame: TransportFrame): string {

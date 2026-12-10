@@ -4741,11 +4741,13 @@ export function sslConnect(ssl: object): number {
 /**
  * Perform a server TLS handshake step.
  *
- * Returns a promise resolving to the raw `SSL_accept()` result, usually `1` on
- * success. The FFI symbol is `async: true` and runs on the blocking pool so a
- * server ALPN callback (see `sslCtxSetAlpnServerProtos()`) can bridge safely
- * rather than firing on the V8 thread. Non-positive results require
- * `sslGetError()` handling by the caller.
+ * Returns the raw `SSL_accept()` result (typed as a promise for existing
+ * callers, which `await` it), usually `1` on success. The call is synchronous
+ * on the calling thread over a non-blocking socket, so SSL_CTX callbacks such
+ * as the server ALPN selector (see `sslCtxSetAlpnServerProtos()`) run inline
+ * during it and must stay alive while any handshake can still call
+ * `SSL_accept`. Non-positive results require `sslGetError()` handling by the
+ * caller.
  *
  * ```ts no_run
  * import { sslAccept, sslGetError, SSL_ERROR_WANT_READ } from 'internal:openssl';
@@ -4770,8 +4772,10 @@ export function sslAccept(ssl: object): Promise<number> {
  * The callback picks the first protocol in `protocols` that the client also
  * offered. If no match is found, no ALPN extension is sent in the ServerHello.
  *
- * Requires SSL_accept to be async:true so the FfiCallback fires via the
- * condvar bridge rather than silently on the V8 thread.
+ * OpenSSL invokes the callback synchronously from inside `SSL_accept` on the
+ * calling thread. Closing the callback while a handshake on this context can
+ * still run leaves the context pointing at freed code, so close it only after
+ * every handshake has settled.
  *
  * ```ts no_run
  * import { sslCtxLoadCertKey, sslCtxSetAlpnServerProtos, sslCtxFree } from 'internal:openssl';

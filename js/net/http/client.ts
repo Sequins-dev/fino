@@ -52,6 +52,8 @@
  * - WebSocket: https://www.rfc-editor.org/rfc/rfc6455
  */
 import { onAbort, abortScope, idleDeadline, timeoutError } from 'internal:abort';
+import { timeout as loopTimeout } from 'internal:runtime/loop';
+import { ReadAhead, type ReadAheadSource } from 'internal:stream';
 import {
   parseRetryAfter,
   retry as retryOperation,
@@ -171,6 +173,22 @@ export interface HttpClientTimeouts {
   headersTimeoutMs?: number;
   /** Maximum idle gap between response-body chunks. */
   bodyIdleTimeoutMs?: number;
+  /**
+   * Maximum time a response body may hold its connection slot before the
+   * application first reads or takes it (default `60_000`; `Infinity`
+   * disables; negative or NaN throws a `RangeError`).
+   *
+   * The client reads each body up to 64 KiB ahead of the application (less if
+   * `maxBufferedResponseBytes` is smaller), so a short body is fully received
+   * and frees its slot without being read; an HTTP/2 or HTTP/3 body frees it
+   * once it fully arrives, whatever its size. A larger or slower body that nobody
+   * claims for this long is cancelled — HTTP/1 closes its connection, HTTP/2
+   * and HTTP/3 reset only the stream — its slot is released, and a later read
+   * rejects with a `TimeoutError`. Once the body is being read, iterated, or
+   * handed to `toFetchResponse()`, this timeout stops; `bodyIdleTimeoutMs` and
+   * `timeoutMs` bound a stalled body from then on.
+   */
+  unreadBodyTimeoutMs?: number;
   /** Maximum time from scheduling until the response body is released. */
   timeoutMs?: number;
   /** @deprecated Use `connectTimeoutMs`. */
@@ -295,7 +313,11 @@ export interface HttpClientOptions {
   maxConcurrentStreams?: number;
   /** Maximum requests waiting for local capacity. Defaults to `1024`. */
   maxPendingRequests?: number;
-  /** Maximum unread response bytes buffered per H2/H3 stream. Defaults to 16 MiB. */
+  /**
+   * Maximum unread response bytes buffered per H2/H3 stream, and an upper bound
+   * on the 64 KiB each response body is read ahead of the application.
+   * Defaults to 16 MiB.
+   */
   maxBufferedResponseBytes?: number;
   /** Default request deadlines. */
   timeouts?: HttpClientTimeouts;
@@ -978,15 +1000,155 @@ async function waitForWebSocketOpen(socket: WebSocketConnection): Promise<WebSoc
     socket.addEventListener('close', onClose, { once: true });
   });
 }
+/** Default `unreadBodyTimeoutMs`: how long an unread body may hold its slot. */
+const DEFAULT_UNREAD_BODY_TIMEOUT_MS = 60_000;
+/**
+ * Read-ahead bound for a response body (capped by `maxBufferedResponseBytes`).
+ *
+ * Small on purpose: it is enough for a short body to finish, and its
+ * connection or stream to be released, without anyone reading it. Past it,
+ * an unread HTTP/1.1 body stops being read from the socket, so TCP
+ * backpressure reaches the server. HTTP/2 and HTTP/3 grant flow-control
+ * credit as data arrives rather than as the application reads it, so their
+ * transport keeps buffering (up to `maxBufferedResponseBytes`) whatever
+ * this window holds; their stream reporting its end or failure releases the
+ * slot instead.
+ */
+const RESPONSE_READ_AHEAD_BYTES = 64 * 1024;
+function byteLengthOf(chunk: Uint8Array): number {
+  return chunk.byteLength;
+}
+/**
+ * Ownership of one response body's connection slot, kept apart from the body
+ * iterator so nothing it schedules (timers, the read-ahead pump, the lifecycle
+ * listener) keeps that iterator reachable. `responseLeases` watches the
+ * iterator, which the `HttpResponse`, a destructured `body`, and a
+ * `toFetchResponse()` Response all hold: once none can read it any more, its
+ * slot is released.
+ */
+interface ResponseBodyLease {
+  /** Set once a body helper, transfer, `close()`, or the end of iteration consumed the body. */
+  consumed: boolean;
+  readonly ahead: ReadAhead<Uint8Array> | null;
+  /** Release the slot once; later calls are no-ops. */
+  end(): void;
+  /** Mark the body claimed and release the slot. */
+  consume(): void;
+  /** Stop the transport body, fail later reads with `reason`, and release the slot. */
+  cancel(reason?: Error): Promise<void>;
+  /**
+   * The application took the body (started reading, or transferred it). The
+   * unread-body timer stops for good: from here the body idle timeout and the
+   * request deadline cover a stalled body, so a slow consumer is not cut off.
+   */
+  claim(): void;
+}
+const responseLeases = new FinalizationRegistry<ResponseBodyLease>((lease) => {
+  void lease.cancel(new Error('HTTP response body was garbage-collected before it was read'));
+});
+function createResponseBodyLease(init: {
+  response: Response;
+  timing: { firstResponseByte?: number };
+  markBodyEnd: () => void;
+  maxBufferedBytes?: number;
+  unreadBodyMs?: number;
+  lifecycleSignal?: MinimalAbortSignal | null;
+  transportFailure?: Promise<unknown> | null;
+}): ResponseBodyLease {
+  const body = init.response.body;
+  const unreadMs = init.unreadBodyMs ?? DEFAULT_UNREAD_BODY_TIMEOUT_MS;
+  const signal = init.lifecycleSignal ?? null;
+  let ended = false;
+  let claimed = false;
+  let unreadTimer: ReturnType<typeof loopTimeout> | null = null;
+  const disarm = () => {
+    unreadTimer?.cancel();
+    unreadTimer = null;
+  };
+  // The body is pulled a small window ahead of the application, so a short
+  // body ending, or the transport failing, is seen even when nobody reads: the
+  // slot is released then. A failed body replays what the window had read,
+  // followed by the transport's error; bytes the transport still queued past
+  // the window are lost with it.
+  const ahead =
+    body === null
+      ? null
+      : new ReadAhead<Uint8Array>(body.getReader() as ReadAheadSource<Uint8Array>, {
+          highWaterMark: Math.min(init.maxBufferedBytes ?? Infinity, RESPONSE_READ_AHEAD_BYTES),
+          size: byteLengthOf,
+          onValue: () => {
+            if (init.timing.firstResponseByte === undefined)
+              init.timing.firstResponseByte = performance.now();
+          },
+          // h2 and h3 report their stream or connection failing without a read.
+          failure: init.transportFailure ?? null,
+        });
+  const onAbort = () => {
+    lease.consumed = true;
+    void lease.cancel(signal!.reason instanceof Error ? signal!.reason : undefined);
+  };
+  // Until the application claims it, an unread body may hold its slot only for
+  // `unreadMs`.
+  const arm = () => {
+    if (ended || claimed || unreadTimer !== null || ahead?.state !== 'pumping') return;
+    if (!Number.isFinite(unreadMs)) return;
+    const timer = loopTimeout(Math.max(0, unreadMs));
+    timer.unref?.();
+    unreadTimer = timer;
+    void timer.then(() => {
+      if (unreadTimer !== timer) return;
+      unreadTimer = null;
+      void lease.cancel(timeoutError(`HTTP response body unread for ${unreadMs}ms`));
+    });
+  };
+  const lease: ResponseBodyLease = {
+    consumed: false,
+    ahead,
+    end() {
+      if (ended) return;
+      ended = true;
+      disarm();
+      signal?.removeEventListener('abort', onAbort);
+      responseLeases.unregister(lease);
+      init.markBodyEnd();
+    },
+    consume() {
+      lease.consumed = true;
+      lease.end();
+    },
+    cancel(reason) {
+      const cancelled = ahead?.cancel(reason);
+      lease.end();
+      return cancelled ?? Promise.resolve();
+    },
+    claim() {
+      claimed = true;
+      disarm();
+    },
+  };
+  if (ahead === null) {
+    lease.end();
+    return lease;
+  }
+  void ahead.settled.then(() => lease.end());
+  // An h2 or h3 stream that fully arrived frees its slot even while the window
+  // is full and the pump has stopped; the rest stays readable in the
+  // transport's body queue.
+  void init.transportFailure?.then(
+    () => lease.end(),
+    () => {},
+  );
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) queueMicrotask(onAbort);
+  arm();
+  return lease;
+}
 async function* responseBody(
-  response: Response,
-  markConsumed: () => void,
-  timing: { firstResponseByte?: number },
+  lease: ResponseBodyLease,
   bodyIdleMs?: number,
 ): AsyncIterable<Uint8Array> {
-  const body = response.body;
-  if (body === null) return;
-  const iterator = (body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+  const ahead = lease.ahead;
+  if (ahead === null) return;
   // One idle deadline serves every chunk wait of this body.
   const idle =
     bodyIdleMs === undefined
@@ -994,21 +1156,17 @@ async function* responseBody(
       : idleDeadline(Math.max(0, bodyIdleMs), {
           timeoutReason: timeoutError(`HTTP response body idle timeout after ${bodyIdleMs}ms`),
         });
+  lease.claim();
   try {
     while (true) {
-      const result = await (idle === null ? iterator.next() : idle.race(iterator.next()));
+      const result = await (idle === null ? ahead.receive() : idle.race(ahead.receive()));
       if (result.done) break;
-      if (timing.firstResponseByte === undefined) timing.firstResponseByte = performance.now();
       yield result.value;
     }
   } finally {
     idle?.dispose();
-    if (typeof iterator.return === 'function') {
-      try {
-        await iterator.return();
-      } catch (_) {}
-    }
-    markConsumed();
+    lease.consume();
+    await ahead.cancel();
   }
 }
 /** Policy used by `HttpResponse.discard()`. */
@@ -1042,8 +1200,7 @@ export type HttpResponseDiscardPolicy = 'consume' | 'cancel';
  */
 export class HttpResponse {
   readonly #response: Response;
-  readonly #markBodyEnd: () => void;
-  #consumed = false;
+  readonly #lease: ResponseBodyLease;
   /**
    * HTTP status code copied from the underlying response.
    */
@@ -1113,21 +1270,13 @@ export class HttpResponse {
     timing: HttpResponseTiming;
     markBodyEnd: () => void;
     bodyIdleMs?: number;
+    unreadBodyMs?: number;
+    maxBufferedBytes?: number;
     lifecycleSignal?: MinimalAbortSignal | null;
+    transportFailure?: Promise<unknown> | null;
   }) {
     this.#response = init.response;
-    let ended = false;
-    const onAbort = () => {
-      void this.close();
-    };
-    this.#markBodyEnd = () => {
-      if (ended) return;
-      ended = true;
-      init.lifecycleSignal?.removeEventListener('abort', onAbort);
-      init.markBodyEnd();
-    };
-    init.lifecycleSignal?.addEventListener('abort', onAbort, { once: true });
-    if (init.lifecycleSignal?.aborted) queueMicrotask(onAbort);
+    this.#lease = createResponseBodyLease(init);
     this.status = init.response.status;
     this.statusText = init.response.statusText;
     this.headers = init.response.headers;
@@ -1139,22 +1288,18 @@ export class HttpResponse {
     this.protocol = init.protocol;
     this.trailers = init.response.trailers;
     this.timing = init.timing;
-    this.body =
-      init.response.body === null
-        ? null
-        : responseBody(init.response, this.#consume.bind(this), init.timing, init.bodyIdleMs);
-    if (this.body === null) this.#markBodyEnd();
-  }
-  #consume(): void {
-    this.#consumed = true;
-    this.#markBodyEnd();
+    this.body = this.#lease.ahead === null ? null : responseBody(this.#lease, init.bodyIdleMs);
+    // Watch the body iterator, not this response: a destructured `body` or a
+    // `toFetchResponse()` Response can outlive it and still read the body.
+    if (this.body !== null) responseLeases.register(this.body, this.#lease, this.#lease);
   }
   #assertUnused(): void {
-    if (this.#consumed || this.#response.bodyUsed) throw new TypeError('Body already consumed');
+    if (this.#lease.consumed) throw new TypeError('Body already consumed');
   }
   async #collectBody(): Promise<Uint8Array> {
     this.#assertUnused();
-    this.#consumed = true;
+    this.#lease.consumed = true;
+    this.#lease.claim();
     if (this.body === null) return new Uint8Array(0);
     return collectBytes(this.body);
   }
@@ -1196,7 +1341,8 @@ export class HttpResponse {
    */
   toFetchResponse(): Response {
     this.#assertUnused();
-    this.#consumed = true;
+    this.#lease.consumed = true;
+    this.#lease.claim();
     return buildWireResponse({
       version: this.#response.version,
       status: this.status,
@@ -1217,16 +1363,10 @@ export class HttpResponse {
    * you do not handle).
    */
   async close(): Promise<void> {
-    if (this.#consumed) return;
-    const body = this.#response.body as unknown as {
-      cancel?: () => Promise<void>;
-    } | null;
-    this.#consume();
-    if (body && typeof body.cancel === 'function') {
-      try {
-        await body.cancel();
-      } catch (_) {}
-    }
+    if (this.#lease.consumed) return;
+    this.#lease.consumed = true;
+    this.#lease.claim();
+    await this.#lease.cancel();
   }
   /**
    * Dispose asynchronously: equivalent to `close()`, so the value works with
@@ -1250,7 +1390,8 @@ export class HttpResponse {
       return 0;
     }
     this.#assertUnused();
-    this.#consumed = true;
+    this.#lease.consumed = true;
+    this.#lease.claim();
     let bytes = 0;
     if (this.body !== null) {
       for await (const chunk of this.body) bytes += chunk.byteLength;
@@ -1688,7 +1829,10 @@ export class HttpSession {
         this.#release(slot);
       },
       bodyIdleMs: timeouts.bodyIdleTimeoutMs,
+      unreadBodyMs: timeouts.unreadBodyTimeoutMs,
+      maxBufferedBytes: this.#client.maxBufferedResponseBytes,
       lifecycleSignal: controller.signal,
+      transportFailure: _getFetchResponseMetadata(response)?.bodyClosed ?? null,
     });
   }
   /**
@@ -1750,6 +1894,7 @@ export class HttpSession {
     path: string | URL,
     options: HttpWebTransportOptions = {},
   ): Promise<WebTransport> {
+    if (this.#state === 'closed') throw new Error('HTTP session closed');
     if (this.protocol !== 'h3') throw unsupportedWebTransport(this.protocol);
     const url = resolveWebTransportUrl(this.#baseUrl, path);
     const headers = mergeHeaders(this.#headers, options.headers);
@@ -1784,8 +1929,12 @@ export class HttpSession {
       session: this,
       reason: options.reason,
     });
+    // Only close() ends connects in flight; one the reconnect did not start
+    // finishes and becomes the replacement connection.
     await Promise.all(
-      this.#activeBySlot.map((_, slot) => _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`)),
+      this.#activeBySlot.map((_, slot) =>
+        _closeFetchPoolSlot(this.origin, `${this.id}:${slot}`, { connecting: false }),
+      ),
     );
     // Replacement connections renegotiate, so admit one request per slot until
     // the new connection proves it multiplexes.

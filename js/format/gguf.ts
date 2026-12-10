@@ -379,9 +379,19 @@ export interface GgufTensorSpec {
  * or `{ type: 'array', itemType: 'string', value: [...] }`), in the order
  * given. `tensors` are laid out in the order given, each aligned to
  * `general.alignment` (32 unless set) and zero padded. The same input always
- * produces the same bytes. Throws a `TypeError` for a value that does not
- * fit its type, an unknown tensor type, or tensor bytes that do not match
- * the dimensions.
+ * produces the same bytes.
+ *
+ * The writer applies the reader's rules, so every file it returns
+ * {@link parseGguf} accepts and reads back as written, except that an `f32`
+ * value is rounded to the nearest `f32`. Throws a `TypeError` for a value
+ * that does not fit its type (including a finite `f32` beyond the `f32`
+ * range, which would round to an infinity), an unknown tensor type, tensor
+ * bytes that do not match the dimensions, or anything the reader would
+ * refuse: an empty or duplicate key, a duplicate tensor name or one longer
+ * than 63 UTF-8 bytes, a string with a lone surrogate, a
+ * `general.alignment` that is not a `u32` power of two, or dimensions
+ * outside 1 to 4 non-negative integers whose first is a whole number of the
+ * type's blocks. Those checks fail with the reader's own message.
  *
  * ```ts no_run
  * import { parseGguf, writeGguf } from 'fino:format/gguf';
@@ -450,7 +460,17 @@ export function dequantize(
 
 /**
  * {@link dequantize} into an existing array, starting at `outOffset`
- * (default 0). Throws a `RangeError` when `out` lacks room for `elements`.
+ * (default 0). Throws a `RangeError` when `outOffset` or `elements` is not
+ * a non-negative integer, or `out` lacks room for `elements` from
+ * `outOffset`.
+ *
+ * ```ts no_run
+ * import { dequantizeInto } from 'fino:format/gguf';
+ *
+ * const out = new Float32Array(8);
+ * dequantizeInto('F32', new Uint8Array(new Float32Array([1, 2]).buffer), 2, out, 6);
+ * console.log(out[6], out[7]); // 1 2
+ * ```
  */
 export function dequantizeInto(
   type: GgmlTypeInfo | string,
