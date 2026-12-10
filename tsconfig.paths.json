@@ -388,6 +388,9 @@
       "fino:realm/messaging": [
         "./js/realm/messaging.ts"
       ],
+      "fino:realm/sandbox": [
+        "./js/realm/sandbox.ts"
+      ],
       "fino:realm/self": [
         "./js/realm/self.ts"
       ],
@@ -589,8 +592,23 @@
       "internal:ai/define-tool": [
         "./js/ai/define-tool.ts"
       ],
+      "internal:ai/facade-proxies": [
+        "./js/internal/ai/facade-proxies.ts"
+      ],
+      "internal:ai/mcp/client": [
+        "./js/ai/mcp/client.ts"
+      ],
+      "internal:ai/mcp/server": [
+        "./js/ai/mcp/server.ts"
+      ],
+      "internal:ai/mcp/types": [
+        "./js/ai/mcp/types.ts"
+      ],
       "internal:ai/model/anthropic": [
         "./js/ai/model/anthropic.ts"
+      ],
+      "internal:ai/model/llama-ffi": [
+        "./js/internal/ai/model/llama-ffi.ts"
       ],
       "internal:ai/model/local": [
         "./js/ai/model/local.ts"
@@ -711,6 +729,9 @@
       ],
       "internal:compress/zstd": [
         "./js/internal/compress/zstd.ts"
+      ],
+      "internal:concurrency/held": [
+        "./js/internal/concurrency/held.ts"
       ],
       "internal:concurrent-task-channel": [
         "./js/internal/concurrent-task-channel.ts"

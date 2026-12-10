@@ -75,7 +75,7 @@
 import { Pointer } from 'fino:ffi';
 import type { NativePointer } from 'fino:ffi';
 import { env } from 'internal:process';
-import { Held } from 'internal:gpu/held';
+import { Held } from 'internal:concurrency/held';
 import { MAGIC, StorageClass, VERSION_1_3, VERSION_1_4, reflectCompute } from 'internal:spirv';
 import { VkResult, VulkanError, check, vulkanLibrary, type VulkanLibrary } from './loader.ts';
 import {

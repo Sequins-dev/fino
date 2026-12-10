@@ -83,6 +83,7 @@ const EXCLUDED_BUILTIN_PATHS: &[&str] = &[
 /// `index` barrel.
 const INTERNAL_BUILTIN_DIRS: &[&str] = &[
     "ai/acp/",
+    "ai/mcp/",
     "data/arrow/",
     "data/parquet/",
     "globals/",
