@@ -1,6 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { compileJinja, JinjaError, renderJinja, type JinjaTemplate } from 'fino:format/jinja';
+import { HttpClient } from 'fino:net/http';
 import { env, pid } from 'fino:process';
 
 const r = (source: string, context: Record<string, unknown> = {}, options = {}) =>
@@ -379,7 +380,7 @@ describe('fino:format/jinja — errors and limits', () => {
 // /tmp/fino-test-hf-cache).
 const fs = new DiskFileSystem();
 const decoder = new TextDecoder();
-const HF_CACHE_DIR = `${env.FINO_TEST_CACHE_DIR ?? '/tmp/fino-test-hf-cache'}/chat-templates`;
+const HF_CACHE_DIR = `${env.FINO_TEST_CACHE_DIR || '/tmp/fino-test-hf-cache'}/chat-templates`;
 const FETCH_TIMEOUT_MS = 30_000;
 let tmpSeq = 0;
 
@@ -432,15 +433,15 @@ async function ensureDir(dir: string): Promise<void> {
 
 async function writeAtomic(path: string, bytes: Uint8Array): Promise<void> {
   await ensureDir(HF_CACHE_DIR);
-  const tmp = `${path}.tmp.${pid}-${tmpSeq++}`;
-  await fs.writeFile(tmp, bytes);
+  const tmp = `${path}.tmp.${pid}-${tmpSeq++}-${Math.random().toString(36).slice(2, 10)}`;
   try {
+    await fs.writeFile(tmp, bytes);
     await fs.rename(tmp, path);
   } catch (error) {
     try {
       await fs.unlink(tmp);
     } catch {
-      // Ignore cleanup error if another process already replaced the file.
+      // Ignore cleanup error if write failed early, rename moved, or another process unlinked.
     }
     throw error;
   }
@@ -463,7 +464,8 @@ async function fetchTemplateSource(name: HfTemplateName): Promise<string> {
       controller.abort(new Error(`timed out after ${FETCH_TIMEOUT_MS}ms fetching ${url}`));
     }, FETCH_TIMEOUT_MS);
     try {
-      const response = await fetch(url, { signal: controller.signal });
+      await using client = new HttpClient();
+      const response = await client.fetch(url, { signal: controller.signal });
       if (!response.ok) throw new Error(`HTTP ${response.status} fetching ${url}`);
       const bytes = new Uint8Array(await response.arrayBuffer());
       await writeAtomic(cachePath, bytes);
