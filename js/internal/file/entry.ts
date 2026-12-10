@@ -8,11 +8,10 @@
  * `DirEntry` exposes directory mutation helpers and async iteration over
  * child entries.
  *
- * Directory listing (`DirEntry.entries` and `for await` iteration) reads the
- * local disk directly through libc `opendir(3)`/`readdir(3)`, decoding the
- * platform-specific `struct dirent` layout in JS. All other provider-backed
- * operations — `stat`, `lstat`, `open`, `child`, `mkdir`, `remove` — delegate
- * to the owning filesystem so virtual providers can intercept them.
+ * Every provider-backed operation — directory listing, `stat`, `lstat`,
+ * `open`, `child`, `mkdir`, `remove` — delegates to the owning filesystem so
+ * virtual providers can intercept them. Entries never touch host libc
+ * themselves.
  *
  * Entries may also be detached from a provider (constructed with a `null`
  * filesystem) for tests or synthetic listings. Detached entries still report
@@ -45,7 +44,7 @@ import { Path } from '../../file/path.ts';
  * `remove`, and friends) forwards to one of these members on the owning
  * filesystem, so a virtual provider can intercept them by implementing this
  * shape. Directory listing goes through the optional `readdir`; a provider that
- * omits it is assumed to be disk-backed and is listed through libc.
+ * omits it cannot be listed through entries.
  *
  * @internal
  */
@@ -302,13 +301,12 @@ export class DirEntry extends Entry {
   /**
    * Read every child of this directory into an array, skipping `.` and `..`.
    *
-   * Unlike the provider-backed methods, this reads the local disk directly
-   * through libc `opendir(3)`/`readdir(3)`, decoding the platform-specific
-   * `struct dirent` layout in JS. Each child is wrapped by concrete type from
-   * its `d_type`: a `FileEntry` for regular files, a `DirEntry` for
-   * directories, and a plain `Entry` for everything else (symlinks, sockets,
-   * devices, or types the listing could not classify). Throws if `opendir`
-   * fails, for example when the path does not exist or is not a directory.
+   * Listing delegates to the owning filesystem's `readdir`, like every other
+   * provider-backed method, so virtual and simulated providers decide what a
+   * directory contains. Each child is wrapped by concrete type: a `FileEntry`
+   * for regular files, a `DirEntry` for directories, and a plain `Entry` for
+   * everything else. Throws when the entry is detached or its filesystem
+   * cannot list directories; an entry never falls back to the host disk.
    *
    * ```typescript no_run
    * for (const child of await dir.entries()) {
@@ -319,19 +317,12 @@ export class DirEntry extends Entry {
    */
   async entries(): Promise<Entry[]> {
     const fs = this.#fs;
-    const path = this.path;
-    const s = path.toString();
-    if (fs?.readdir !== undefined) return fs.readdir(path);
-    const { lib, cstr, throwErrno, readDirents } = await import('./bindings.ts');
-    const dirPtr = lib.symbols.opendir(cstr(s));
-    if (dirPtr === null) throwErrno('opendir', s);
-    let dirents: Array<{ name: string; dtype: number }>;
-    try {
-      dirents = readDirents(dirPtr);
-    } finally {
-      lib.symbols.closedir(dirPtr);
+    if (fs?.readdir === undefined) {
+      throw new Error(
+        `DirEntry.entries: '${this.path.toString()}' has no filesystem that can list it`,
+      );
     }
-    return dirents.map(({ name, dtype }) => entryFor(name, path.join(name), fs, dtype));
+    return fs.readdir(this.path);
   }
   /**
    * Iterate directory entries asynchronously.

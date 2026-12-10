@@ -1006,6 +1006,9 @@
       "internal:io/file": [
         "./js/internal/io/file.ts"
       ],
+      "internal:io/loader": [
+        "./js/internal/io/loader.ts"
+      ],
       "internal:io/platform": [
         "./js/internal/io/platform.ts"
       ],

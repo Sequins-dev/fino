@@ -91,10 +91,11 @@ import {
   modeToFlags,
   encodeUtf8,
   decodeUtf8,
+  readDirents,
 } from 'internal:file/bindings';
 import { Stat } from '../internal/file/stat.ts';
 import { File } from '../internal/file/handle.ts';
-import { Entry, FileEntry, DirEntry } from '../internal/file/entry.ts';
+import { Entry, FileEntry, DirEntry, entryFor } from '../internal/file/entry.ts';
 import { Glob, glob as globWalk, type GlobOptions } from '../internal/file/glob.ts';
 import type { Path } from './path.ts';
 import { FileSystem, HOST_DISK } from '../internal/file/provider.ts';
@@ -372,6 +373,34 @@ export class DiskFileSystem extends FileSystem {
     if (st.isFile()) return new FileEntry(p.basename(), p, this, DT_REG);
     if (st.isSymlink()) return new Entry(p.basename(), p, this, DT_LNK);
     return new Entry(p.basename(), p, this, DT_UNKNOWN);
+  }
+  /**
+   * List the children of a directory, skipping `.` and `..`.
+   *
+   * Reads the directory through `opendir(3)`/`readdir(3)` and wraps each child
+   * by its `d_type`: a `FileEntry` for regular files, a `DirEntry` for
+   * directories, and a plain `Entry` otherwise. Throws when the path is
+   * missing, is not a directory, or cannot be read.
+   *
+   * ```ts no_run
+   * import { DiskFileSystem } from 'fino:file';
+   *
+   * const fs = new DiskFileSystem();
+   * for (const entry of await fs.readdir('/tmp')) console.log(entry.name);
+   * ```
+   */
+  async readdir(path: Path | string): Promise<Entry[]> {
+    const p = _toPath(path);
+    const s = p.toString();
+    const dirPtr = lib.symbols.opendir(cstr(s));
+    if (dirPtr === null) throwErrno('opendir', s);
+    let dirents: Array<{ name: string; dtype: number }>;
+    try {
+      dirents = readDirents(dirPtr);
+    } finally {
+      lib.symbols.closedir(dirPtr);
+    }
+    return dirents.map(({ name, dtype }) => entryFor(name, p.join(name), this, dtype));
   }
   /**
    * Create a directory.
@@ -786,12 +815,8 @@ export class DiskFileSystem extends FileSystem {
    * ```
    */
   glob(pattern: string, options?: GlobOptions): AsyncGenerator<Entry> {
-    // Provide a listDir function that uses DirEntry.entries() — injected here to
-    // keep glob.ts free of top-level imports.
-    const listDir = async (path: string): Promise<Entry[]> => {
-      const dirEntry = new DirEntry('', path, this, DT_DIR);
-      return dirEntry.entries();
-    };
+    // Inject listing so glob.ts stays free of filesystem imports.
+    const listDir = (path: string): Promise<Entry[]> => this.readdir(path);
     return globWalk(listDir, pattern, options) as AsyncGenerator<Entry>;
   }
 }
