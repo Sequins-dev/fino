@@ -234,7 +234,11 @@ export async function watchChildExit(pid: number): Promise<ChildExitStatus> {
   return { code: null, signal: null };
 }
 
+/** Close a child-process or pty descriptor, withdrawing this Realm's watches on it first. */
 export function closeFd(fd: number): void {
+  loop.closeWatched(fd, closeSpawnFd);
+}
+function closeSpawnFd(fd: number): void {
   lib.symbols.close(fd);
 }
 

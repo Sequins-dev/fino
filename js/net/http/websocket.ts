@@ -1894,10 +1894,21 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     const done = this.#closePromise;
     void (async () => {
       try {
+        // The application can close the connection before serve() hands the
+        // socket over. A 101 would then open a WebSocket nobody serves, so
+        // finish closing instead and let serve() close the socket.
+        if (this.#readyState !== CONNECTING) {
+          this.#teardown();
+          return;
+        }
         // Write the pre-computed 101 response
         await writer.write(this.#handshakeBytes!);
         await writer.flush();
         this.#handshakeBytes = null;
+        if (this.#readyState !== CONNECTING) {
+          this.#teardown();
+          return;
+        }
         this.#rawReader = reader;
         this.#rawWriter = writer;
         this.#attach();

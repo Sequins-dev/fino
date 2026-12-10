@@ -354,6 +354,10 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal:runtime/deterministic-effects",
         "internal/runtime/deterministic-effects"
     ),
+    source_builtin!(
+        "internal:runtime/keyed-waiters",
+        "internal/runtime/keyed-waiters"
+    ),
     source_builtin!("internal:runtime/random", "internal/runtime/random"),
     source_builtin!("internal:runtime/philox", "internal/runtime/philox"),
     source_builtin!(
