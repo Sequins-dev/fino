@@ -1657,6 +1657,9 @@
       "internal:sim/journal": [
         "./js/internal/sim/journal.ts"
       ],
+      "internal:sourcemap": [
+        "./js/internal/sourcemap.ts"
+      ],
       "internal:spirv": [
         "./js/internal/spirv/index.ts"
       ],
@@ -1888,6 +1891,12 @@
       "internal:tty/host": [
         "./js/internal/tty/host.ts"
       ],
+      "internal:tty/inline-layout": [
+        "./js/internal/tty/inline-layout.ts"
+      ],
+      "internal:tty/input": [
+        "./js/internal/tty/input.ts"
+      ],
       "internal:tty/layout": [
         "./js/internal/tty/layout.ts"
       ],
@@ -1896,6 +1905,9 @@
       ],
       "internal:tty/sanitize": [
         "./js/internal/tty/sanitize.ts"
+      ],
+      "internal:tty/session": [
+        "./js/internal/tty/session.ts"
       ],
       "internal:tty/vt": [
         "./js/internal/tty/vt.ts"
@@ -2097,6 +2109,12 @@
       ],
       "internal:ui/web/client": [
         "./js/internal/ui/web/client.ts"
+      ],
+      "internal:ui/web/security": [
+        "./js/internal/ui/web/security.ts"
+      ],
+      "internal:ui/web/sse": [
+        "./js/internal/ui/web/sse.ts"
       ],
       "internal:user-cache": [
         "./js/internal/user-cache.ts"

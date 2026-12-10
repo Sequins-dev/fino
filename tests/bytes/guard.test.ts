@@ -36,7 +36,7 @@ const RULES: readonly Rule[] = [
     name: 'hand-written base64 alphabet (use fino:bytes)',
     pattern: /ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/,
     // Source-map VLQ digits share the alphabet but are not a byte codec.
-    allow: ['js/internal/coverage/model.ts'],
+    allow: ['js/internal/sourcemap.ts'],
   },
   {
     name: 'per-byte hex formatting (use encodeHex)',

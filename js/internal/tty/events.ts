@@ -1,9 +1,9 @@
 /**
- * Focus and event routing over the retained terminal node tree.
+ * internal:tty/events — focus and event routing over the retained terminal node tree.
  *
- * Mouse events hit-test to the deepest painted node containing the cell and
- * bubble up the ancestor chain; key events start at the focused node and
- * bubble. A handler returning `true` stops propagation. Focus is held by
+ * Mouse events hit-test to the deepest painted `TerminalNode` containing the
+ * cell and bubble up the ancestor chain; key events start at the focused node
+ * and bubble. A handler returning `true` stops propagation. Focus is held by
  * node identity — it survives reconciliation because the reconciler reuses
  * retained nodes — and is exposed to components through a signal carrying
  * the focused node's `id`, since components can only observe state through
@@ -13,7 +13,6 @@
  */
 import { createSignal } from 'fino:signals';
 import type { Signal } from 'fino:signals';
-import { nodePaintOrder, nodeRect } from 'internal:tty/layout';
 import type { TerminalNode, TerminalRoot } from 'internal:tty/host';
 
 export interface TuiKeyEventLike {
@@ -41,43 +40,6 @@ export interface TuiMouseEventLike {
 }
 
 type Handler<E> = (event: E) => boolean | void;
-
-function isFocusable(node: TerminalNode): boolean {
-  if (node.props.disabled === true) return false;
-  if (node.props.focusable === true) return true;
-  return node.type === 'clickable' && node.props.focusable !== false;
-}
-
-function contains(node: TerminalNode, x: number, y: number): boolean {
-  const rect = nodeRect(node);
-  if (!rect) return false;
-  return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
-}
-
-function walk(node: TerminalNode, visit: (node: TerminalNode) => void): void {
-  visit(node);
-  for (const child of node.children) walk(child, visit);
-}
-
-function parentNode(node: TerminalNode): TerminalNode | null {
-  return node.parent && 'parent' in node.parent ? node.parent : null;
-}
-
-function closest(
-  node: TerminalNode | null,
-  predicate: (candidate: TerminalNode) => boolean,
-): TerminalNode | null {
-  let current = node;
-  while (current) {
-    if (predicate(current)) return current;
-    current = parentNode(current);
-  }
-  return null;
-}
-
-function isActivatable(node: TerminalNode): boolean {
-  return node.props.disabled !== true && typeof node.props.onClick === 'function';
-}
 
 /** Routes input over a retained tree and tracks focus by node identity. */
 export class TuiDispatcher {
@@ -112,8 +74,8 @@ export class TuiDispatcher {
   #focusables(): TerminalNode[] {
     const out: TerminalNode[] = [];
     for (const top of this.#root.children) {
-      walk(top, (node) => {
-        if (isFocusable(node)) out.push(node);
+      top.walk((node) => {
+        if (node.isFocusable) out.push(node);
       });
     }
     return out;
@@ -154,8 +116,8 @@ export class TuiDispatcher {
 
   /** Drop transient state that no longer points at an enabled mounted node. */
   reconcile(): void {
-    if (this.#focused && !isFocusable(this.#focused)) this.#setFocus(null);
-    if (this.#pressed && !isActivatable(this.#pressed)) this.#pressed = null;
+    if (this.#focused && !this.#focused.isFocusable) this.#setFocus(null);
+    if (this.#pressed && !this.#pressed.isActivatable) this.#pressed = null;
   }
 
   /** Deepest painted node containing a cell, following the ancestor chain. */
@@ -163,9 +125,9 @@ export class TuiDispatcher {
     let best: TerminalNode | null = null;
     let bestOrder = -1;
     for (const top of this.#root.children) {
-      walk(top, (node) => {
-        const order = nodePaintOrder(node) ?? -1;
-        if (order > bestOrder && contains(node, x, y)) {
+      top.walk((node) => {
+        const order = node.paintOrder ?? -1;
+        if (order > bestOrder && node.contains(x, y)) {
           best = node;
           bestOrder = order;
         }
@@ -181,13 +143,13 @@ export class TuiDispatcher {
       if (typeof handler === 'function' && current.props.disabled !== true) {
         if (handler(event) === true) return true;
       }
-      current = parentNode(current);
+      current = current.parentNode;
     }
     return false;
   }
 
   #activationTarget(node: TerminalNode | null): TerminalNode | null {
-    return closest(node, isActivatable);
+    return node ? node.closest((candidate) => candidate.isActivatable) : null;
   }
 
   #activate(node: TerminalNode | null): boolean {
@@ -207,10 +169,10 @@ export class TuiDispatcher {
     const target = this.hitNode(event.x, event.y);
     if (event.action === 'press') {
       this.#pressed = this.#activationTarget(target);
-      const focusable = closest(target, isFocusable);
+      const focusable = target ? target.closest((candidate) => candidate.isFocusable) : null;
       if (focusable) this.#setFocus(focusable);
     }
-    const rect = target ? nodeRect(target) : undefined;
+    const rect = target?.rect;
     const local = rect ? { localX: event.x - rect.x, localY: event.y - rect.y } : {};
     const handled = this.#bubble(target, 'onMouse', { ...event, ...local });
     if (handled) {
@@ -230,7 +192,7 @@ export class TuiDispatcher {
   #keyFallback(): TerminalNode | null {
     let last: TerminalNode | null = null;
     for (const top of this.#root.children) {
-      walk(top, (node) => {
+      top.walk((node) => {
         if (node.props.captureKeys === true && typeof node.props.onKey === 'function') last = node;
       });
     }

@@ -58,9 +58,9 @@
 import { cwd, env, exit as processExit } from '../process.ts';
 import { pathToFileUrl } from '../file/path.ts';
 import { Task } from '../task.ts';
-import { DiskFileSystem } from 'fino:file';
 import { Realm } from 'fino:realm';
 import { JsonArrayStream } from 'internal:json-array-stream';
+import { discoverSourceFiles } from 'internal:tooling/files';
 import { allowInternalForTests } from 'internal:loader-hooks';
 import { mintEntryToken } from 'internal:realm-native';
 import { startCoverage } from 'internal:coverage';
@@ -1513,23 +1513,17 @@ function isTestModuleFile(path: string): boolean {
  * the command reports the error after all arguments are expanded.
  */
 async function expandArg(arg: string): Promise<string[]> {
-  const isGlob = arg.includes('*') || arg.includes('?') || arg.includes('{');
-  const isDir = arg.endsWith('/') || !/\.[^/]+$/.test(arg);
-  if (!isGlob && !isDir) {
-    return [arg];
-  }
-  const fs = new DiskFileSystem();
-  const pattern = isGlob ? arg : arg.replace(/\/$/, '') + '/**/*.test.ts';
-  const base = cwd();
-  const results: string[] = [];
-  for await (const entry of fs.glob(pattern, {
-    cwd: base,
-    onlyFiles: true,
-  })) {
-    results.push(entry.path.toString());
-  }
-  results.sort();
-  return results;
+  return discoverSourceFiles([arg], {
+    match: isTestModuleFile,
+    ignores: [],
+    ignoreHidden: false,
+    walkCwdWhenEmpty: false,
+    throwOnEmptyGlob: false,
+    missingInput: 'passthrough-file',
+    filterExplicitFiles: false,
+    filterGlobs: false,
+    preserveExplicitPaths: true,
+  });
 }
 /**
  * The `test` subcommand mounted by the root Fino CLI.

@@ -2,7 +2,7 @@ import { describe, it } from 'fino:test/test';
 import { openPty } from 'fino:test/pty';
 import { execPath } from 'fino:process';
 import { DiskFileSystem } from 'fino:file';
-import { composeInline, footerTop, type InlineState } from 'fino:tty/inline';
+import { composeInline, footerTop, type InlineState } from 'internal:tty/inline-layout';
 
 const fs = new DiskFileSystem();
 const encoder = new TextEncoder();
