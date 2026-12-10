@@ -3,7 +3,9 @@ import { memoryStore, sqliteStore } from 'fino:store';
 import {
   NonRetryableWorkflowError,
   WorkflowRun,
+  WorkflowStore,
   activity,
+  deleteWorkflowRun,
   listWorkflowRuns,
   loadWorkflowRun,
   saveWorkflowRun,
@@ -414,7 +416,7 @@ describe('fino:workflow', () => {
       /cancelled/i,
     );
   });
-  it('persists runs in sqlite workflow storage', async (t) => {
+  it('persists runs in sqlite workflow storage including void workflows', async (t) => {
     const path = tmpPath();
     const fs = new DiskFileSystem();
     try {
@@ -431,11 +433,93 @@ describe('fino:workflow', () => {
       const result = await wf.start(7, { store });
       const loaded = await loadWorkflowRun(store, result.runId);
       t.equal(loaded?.result, 14);
+
+      const voidWf = workflow({
+        id: 'sqlite-void',
+        async run(ctx) {
+          await ctx.step('noop', () => undefined);
+        },
+      });
+      const voidResult = await voidWf.start(undefined, { store });
+      t.equal(voidResult.status, 'done');
+      t.equal((await loadWorkflowRun(store, voidResult.runId))?.status, 'done');
     } finally {
       await store.close();
       try {
         await fs.unlink(path);
       } catch {}
+    }
+  });
+  it('WorkflowStore collocates snapshot operations and interoperates with free functions', async (t) => {
+    const store = memoryStore();
+    const runs = new WorkflowStore(store);
+    const makeState = (
+      runId: string,
+      workflowId: string,
+      status: WorkflowState['status'],
+      updatedAt: number,
+    ): WorkflowState => ({
+      runId,
+      workflowId,
+      status,
+      cursor: 0,
+      steps: [],
+      state: { tag: runId },
+      signals: [],
+      createdAt: updatedAt,
+      updatedAt,
+    });
+
+    const watched = runs.watch('run-1');
+    const seen: Array<string | null> = [];
+    const stop = watched.subscribe((s) => seen.push(s?.status ?? null));
+    try {
+      await runs.save(makeState('run-1', 'wf-a', 'running', 100));
+      await saveWorkflowRun(store, makeState('run-2', 'wf-b', 'waiting', 200));
+      await runs.save(makeState('run-3', 'wf-a', 'done', 200));
+
+      const loaded = await runs.load('run-1');
+      t.equal(loaded?.workflowId, 'wf-a');
+      loaded!.state.tag = 'mutated';
+      t.equal(
+        (await loadWorkflowRun(store, 'run-1'))?.state.tag,
+        'run-1',
+        'WorkflowStore.load() returns detached clones and shares namespace with free functions',
+      );
+
+      t.deepEqual(
+        (await runs.list()).map((s) => s.runId),
+        ['run-2', 'run-3', 'run-1'],
+        'lists newest first, tie-broken by runId',
+      );
+      t.deepEqual(
+        (await runs.list({ workflowId: 'wf-a' })).map((s) => s.runId),
+        ['run-3', 'run-1'],
+      );
+      t.deepEqual(
+        (await listWorkflowRuns(store, { status: 'waiting' })).map((s) => s.runId),
+        ['run-2'],
+      );
+
+      const updated = await runs.update('run-1', (latest) => ({
+        ...latest!,
+        status: 'done',
+        updatedAt: 300,
+      }));
+      t.equal(updated.status, 'done');
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      t.equal(watched.get()?.status, 'done', 'watch() observes update()');
+
+      await runs.delete('run-1');
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      t.equal(await runs.load('run-1'), null);
+      t.equal(watched.get(), null, 'watch() observes delete()');
+      t.ok(seen.includes('running') && seen.includes('done') && seen.includes(null));
+
+      await deleteWorkflowRun(store, 'run-2');
+      t.equal(await runs.load('run-2'), null);
+    } finally {
+      stop();
     }
   });
   it('exposes only the runtime-level workflow specifier', async (t) => {

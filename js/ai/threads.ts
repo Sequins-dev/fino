@@ -71,7 +71,7 @@
  * await markThreadSeen(store, 'ticket-42');
  * ```
  */
-import type { AtomicStore } from 'fino:store';
+import { updateStoreValue, type AtomicStore } from 'fino:store';
 import { loadAgentRun, listConversationThreads, loadConversationThread } from 'fino:ai/session';
 import type { RunState, ThreadState } from 'fino:ai/session';
 
@@ -302,17 +302,10 @@ export async function updateThreadInfo(
   if (!(await loadConversationThread(store, threadId))) {
     throw new Error(`Thread ${threadId} not found`);
   }
-  const values = infoValues(store);
-  const key = infoKey(threadId);
-  for (;;) {
-    const current = await values.atomic.getEntry<ThreadInfo>(key);
-    const next = applyChange(current?.value ?? defaultInfo(threadId), change);
-    const result = await values.atomic.commit({
-      checks: [{ key, ifVersion: current?.version ?? null }],
-      writes: [{ key, value: next }],
-    });
-    if (result) return structuredClone(next);
-  }
+  const next = await updateStoreValue<ThreadInfo>(infoValues(store), infoKey(threadId), (current) =>
+    applyChange(current ?? defaultInfo(threadId), change),
+  );
+  return structuredClone(next);
 }
 
 /**

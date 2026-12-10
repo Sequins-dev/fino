@@ -270,6 +270,65 @@ describe('fino:ratelimit review regressions', () => {
     await t.rejects(() => limiter.take('k'), RateLimitContentionError);
   });
 
+  it('recovers per-key serialization after a transient store error without blocking other keys', async (t) => {
+    const base = memoryStore();
+    let failFirstA = true;
+    const flaky = Object.create(base);
+    flaky.namespace = (name: string) => {
+      const ns = base.namespace(name);
+      return Object.assign(Object.create(ns), {
+        atomic: {
+          getEntry: async (key: string) => {
+            if (key === 'a' && failFirstA) {
+              failFirstA = false;
+              throw new Error('transient-store-error');
+            }
+            return ns.atomic.getEntry(key);
+          },
+          commit: (mutation: any) => ns.atomic.commit(mutation),
+        },
+      });
+    };
+    const limiter = new RateLimiter({ store: flaky, limit: 2, windowMs: 1e9 });
+    const [firstA, secondA, firstB] = await Promise.allSettled([
+      limiter.take('a'),
+      limiter.take('a'),
+      limiter.take('b'),
+    ]);
+    t.equal(firstA.status, 'rejected', 'first call on key a surfaces the store error');
+    t.equal(secondA.status, 'fulfilled', 'subsequent call on key a runs after error');
+    t.equal(firstA.status === 'rejected' && firstB.status === 'fulfilled', true);
+    if (secondA.status === 'fulfilled') t.equal(secondA.value.allowed, true);
+    if (firstB.status === 'fulfilled') t.equal(firstB.value.allowed, true);
+  });
+
+  it('wait() rejects with signal.reason when aborted during a contended take()', async (t) => {
+    const controller = new AbortController();
+    const abortReason = new Error('aborted-mid-take');
+    const base = memoryStore();
+    const store = Object.create(base);
+    store.namespace = (name: string) => {
+      const ns = base.namespace(name);
+      return Object.assign(Object.create(ns), {
+        atomic: {
+          getEntry: (key: string) => ns.atomic.getEntry(key),
+          commit: async () => {
+            controller.abort(abortReason);
+            return null;
+          },
+        },
+      });
+    };
+    const limiter = new RateLimiter({
+      store,
+      limit: 1,
+      windowMs: 1e9,
+      maxContentionRetries: 1,
+    });
+    const caught = await limiter.wait('k', { signal: controller.signal }).catch((e) => e);
+    t.equal(caught, abortReason, 'abort reason wins over RateLimitContentionError');
+  });
+
   it('does not over-admit a token bucket shared across skewed frozen clocks', async (t) => {
     const store = memoryStore();
     const options = { store, limit: 2, windowMs: 1000, algorithm: 'token-bucket' as const };

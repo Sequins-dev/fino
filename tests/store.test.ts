@@ -8,10 +8,13 @@ import { topic } from 'fino:context/topic';
 import type { RetryEvent } from 'fino:retry';
 import { env } from 'fino:process';
 import {
+  StoreConflictError,
   databaseStore,
   memoryStore,
   postgresStore,
+  setIfAbsent,
   sqliteStore,
+  updateStoreValue,
   type AtomicExpiringStore,
   type Store,
   type StoreCodec,
@@ -831,6 +834,230 @@ describe('database-backed stores', () => {
 
   it('postgresStore rejects non-PostgreSQL URLs before connecting', async (t) => {
     await t.rejects(() => postgresStore({ url: 'sqlite://x.db' }), /postgres:\/\//);
+  });
+
+  it('setIfAbsent inserts once, honors TTL, and validates capabilities', async (t) => {
+    const time = fakeClock();
+    const store = memoryStore({ clock: time.clock });
+    t.equal(await setIfAbsent(store, 'lock', 'a', { ttlMs: 50 }), true);
+    t.equal(await setIfAbsent(store, 'lock', 'b', { ttlMs: 50 }), false);
+    t.equal(await store.get('lock'), 'a', 'existing value is preserved');
+    time.advance(51);
+    t.equal(
+      await setIfAbsent(store, 'lock', 'c', { ttlMs: 50 }),
+      true,
+      'expired key can be claimed',
+    );
+    t.equal(await store.get('lock'), 'c');
+
+    const plainStore: Store = {
+      get: (k) => store.get(k),
+      set: (k, v) => store.set(k, v),
+      delete: (k) => store.delete(k),
+      list: (opts) => store.list(opts),
+      namespace: (n) => store.namespace(n),
+    };
+    await t.rejects(() => setIfAbsent(plainStore, 'k', 1), TypeError);
+
+    const atomicNoExpiry: Store = {
+      ...plainStore,
+      atomic: store.atomic,
+    };
+    t.equal(await setIfAbsent(atomicNoExpiry, 'no-ttl', 1), true);
+    await t.rejects(() => setIfAbsent(atomicNoExpiry, 'with-ttl', 1, { ttlMs: 10 }), TypeError);
+
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    const sqlite = await sqliteStore({ path, clock: time.clock });
+    try {
+      t.equal(await setIfAbsent(sqlite, 'once', { ok: true }, { ttlMs: 25 }), true);
+      t.equal(await setIfAbsent(sqlite, 'once', { ok: false }, { ttlMs: 25 }), false);
+      t.deepEqual(await sqlite.get('once'), { ok: true });
+    } finally {
+      await sqlite.close();
+      try {
+        await fs.unlink(path);
+      } catch {}
+    }
+  });
+
+  it('updateStoreValue retries conflicts until all concurrent increments persist', async (t) => {
+    const base = memoryStore();
+    let conflicts = 0;
+    const contested: AtomicExpiringStore = Object.assign(Object.create(base), {
+      atomic: {
+        getEntry: <T>(key: string) => base.atomic.getEntry<T>(key),
+        commit: async (mutation: any) => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          const res = await base.atomic.commit(mutation);
+          if (res === null) conflicts++;
+          return res;
+        },
+      },
+    });
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        updateStoreValue<number>(contested, 'counter', (n) => (n ?? 0) + 1),
+      ),
+    );
+    t.equal(await base.get<number>('counter'), 12, 'every increment survived contention');
+    t.deepEqual(
+      [...results].sort((a, b) => a - b),
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      'each caller observed a distinct sequential total',
+    );
+    t.ok(conflicts > 0, 'real commit conflicts occurred and were retried');
+  });
+
+  it('updateStoreValue supports maxAttempts exhaustion, backoff, abort, skip, delete, and multi-key mutations', async (t) => {
+    const time = fakeClock();
+    const base = memoryStore({ clock: time.clock });
+
+    // Exhausted retries throw StoreConflictError with key and attempt count.
+    let seenAttempts: number[] = [];
+    const alwaysConflict: AtomicExpiringStore = Object.assign(Object.create(base), {
+      atomic: {
+        getEntry: <T>(key: string) => base.atomic.getEntry<T>(key),
+        commit: async () => null,
+      },
+    });
+    const conflictErr = await updateStoreValue<number>(
+      alwaysConflict,
+      'hot',
+      (n, ctx) => {
+        seenAttempts.push(ctx.attempt);
+        return (n ?? 0) + 1;
+      },
+      {
+        maxAttempts: 3,
+        backoff: { baseDelayMs: 1, factor: 2, maxDelayMs: 10, jitter: 'none' },
+      },
+    ).catch((e) => e);
+    t.ok(conflictErr instanceof StoreConflictError);
+    t.equal(conflictErr.key, 'hot');
+    t.equal(conflictErr.attempts, 3);
+    t.deepEqual(seenAttempts, [1, 2, 3]);
+
+    // Invalid maxAttempts / backoff reject eagerly.
+    await t.rejects(() => updateStoreValue(base, 'k', () => 1, { maxAttempts: 0 }), RangeError);
+    await t.rejects(() => updateStoreValue(base, 'k', () => 1, { maxAttempts: 1.5 }), RangeError);
+    await t.rejects(
+      () => updateStoreValue(base, 'k', () => 1, { backoff: { baseDelayMs: -5 } }),
+      RangeError,
+    );
+
+    // Pre-aborted signal rejects with signal.reason before reading.
+    const abortErr = new Error('cancelled-cas');
+    await t.rejects(
+      () => updateStoreValue(base, 'k', () => 1, { signal: AbortSignal.abort(abortErr) }),
+      /cancelled-cas/,
+    );
+
+    // ctx.skip() leaves the store and its version completely untouched.
+    await base.set('guarded', 10);
+    const before = await base.atomic.getEntry<number>('guarded');
+    const skipped = await updateStoreValue<number>(base, 'guarded', (n, ctx) => {
+      if ((n ?? 0) >= 10) return ctx.skip();
+      return (n ?? 0) + 1;
+    });
+    t.equal(skipped, undefined);
+    const afterSkip = await base.atomic.getEntry<number>('guarded');
+    t.equal(afterSkip?.version, before?.version, 'skip did not bump version');
+
+    // ctx.ttl() overrides options.ttlMs and ctx.write() bundles companion keys atomically.
+    const written = await updateStoreValue<number>(
+      base,
+      'head',
+      (n, ctx) => {
+        ctx.ttl(40);
+        ctx.write({ key: 'audit/1', value: 'created' });
+        return (n ?? 0) + 1;
+      },
+      { ttlMs: 1000 },
+    );
+    t.equal(written, 1);
+    t.equal(await base.get('audit/1'), 'created');
+    time.advance(41);
+    t.equal(await base.get('head'), null, 'per-attempt TTL expired primary key');
+
+    // ctx.remove() + ctx.delete() remove primary and companion keys atomically.
+    await base.set('head', 2);
+    const removed = await updateStoreValue<number>(base, 'head', (_n, ctx) => {
+      ctx.delete('audit/1');
+      return ctx.remove();
+    });
+    t.equal(removed, undefined);
+    t.equal(await base.get('head'), null);
+    t.equal(await base.get('audit/1'), null);
+
+    // Updater errors propagate immediately without retrying.
+    let calls = 0;
+    await t.rejects(
+      () =>
+        updateStoreValue<number>(alwaysConflict, 'err', () => {
+          calls++;
+          throw new Error('domain-failure');
+        }),
+      /domain-failure/,
+    );
+    t.equal(calls, 1, 'updater throw is not retried');
+  });
+
+  it('updateStoreValue supports non-atomic fallback only when opted in', async (t) => {
+    const backing = new Map<string, unknown>();
+    const plainStore: Store = {
+      async get<T>(key: string) {
+        return (backing.has(key) ? backing.get(key) : null) as T | null;
+      },
+      async set(key, value) {
+        backing.set(key, value);
+      },
+      async delete(key) {
+        return backing.delete(key);
+      },
+      async list<T>() {
+        return [...backing.entries()].map(([key, value]) => ({ key, value: value as T }));
+      },
+      namespace() {
+        return plainStore;
+      },
+    };
+
+    await t.rejects(() => updateStoreValue(plainStore, 'k', () => 1), TypeError);
+    t.equal(
+      await updateStoreValue<number>(plainStore, 'k', (n) => (n ?? 0) + 5, {
+        allowNonAtomic: true,
+      }),
+      5,
+    );
+    t.equal(
+      await updateStoreValue<number>(plainStore, 'k', (_n, ctx) => ctx.skip(), {
+        allowNonAtomic: true,
+      }),
+      undefined,
+    );
+    t.equal(await plainStore.get('k'), 5, 'skip preserved value on non-atomic store');
+    await t.rejects(
+      () =>
+        updateStoreValue<number>(
+          plainStore,
+          'k',
+          (n, ctx) => {
+            ctx.write({ key: 'other', value: 1 });
+            return (n ?? 0) + 1;
+          },
+          { allowNonAtomic: true },
+        ),
+      TypeError,
+      'multi-key writes are rejected on non-atomic stores',
+    );
+    t.equal(
+      await updateStoreValue<number>(plainStore, 'k', (_n, ctx) => ctx.remove(), {
+        allowNonAtomic: true,
+      }),
+      undefined,
+    );
+    t.equal(await plainStore.get('k'), null, 'remove deleted value on non-atomic store');
   });
 
   const postgresUrl = env.FINO_TEST_POSTGRES_URL;

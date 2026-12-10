@@ -67,10 +67,10 @@
  * ```
  */
 import { abortScope, timeoutError, type AbortScope } from 'internal:abort';
-import { parseDurationMs } from 'internal:duration';
+import { resolveDeadlineMs } from 'internal:duration';
 import { NonRetryableError, isRetryable, retry, type BackoffOptions } from 'fino:retry';
 import { SerialExecutor } from 'internal:serial-executor';
-import type { Store } from 'fino:store';
+import { updateStoreValue, type Store } from 'fino:store';
 import { compile } from 'fino:validate';
 import { topic } from 'fino:context/topic';
 import type { TraceCarriers } from 'fino:context/topic';
@@ -373,69 +373,144 @@ const signalTopic = runtimeTopic<WorkflowEventMessage>('workflow', 'signal', 'de
 function workflowRunTopic(runId: string) {
   return topic<{ runId: string; version: number; deleted?: boolean }>(`fino:workflow:run:${runId}`);
 }
-function workflowStateStore(store: Store): Store {
-  return store.namespace('fino:workflow:v1');
-}
-async function persistWorkflowState(store: Store, state: WorkflowState): Promise<void> {
-  await store.set(state.runId, structuredClone(state));
-  workflowRunTopic(state.runId).publish({ runId: state.runId, version: state.updatedAt });
-}
-// Re-evaluate transformations after conflicts so signals and cancellation survive.
-async function updateWorkflowState(
-  store: Store,
-  runId: string,
-  update: (latest: WorkflowState | null) => WorkflowState,
-): Promise<WorkflowState> {
-  for (;;) {
-    const entry = store.atomic ? await store.atomic.getEntry<WorkflowState>(runId) : null;
-    const latest = store.atomic ? (entry?.value ?? null) : await readWorkflowState(store, runId);
-    const next = update(latest ? structuredClone(latest) : null);
-    if (store.atomic) {
-      const committed = await store.atomic.commit({
-        checks: [{ key: runId, ifVersion: entry?.version ?? null }],
-        writes: [{ key: runId, value: structuredClone(next) }],
-      });
-      if (!committed) continue;
-      workflowRunTopic(runId).publish({ runId, version: next.updatedAt });
-    } else await persistWorkflowState(store, next);
-    return next;
-  }
-}
 function terminal(state: WorkflowState): boolean {
   return state.status === 'cancelled' || state.status === 'done' || state.status === 'error';
 }
-async function readWorkflowState(store: Store, runId: string): Promise<WorkflowState | null> {
-  const state = await store.get<WorkflowState>(runId);
-  return state ? structuredClone(state) : null;
+
+/**
+ * Filter accepted by `WorkflowStore.list()` and `listWorkflowRuns()`.
+ */
+export interface WorkflowRunFilter {
+  /** Return only runs belonging to this workflow definition id. */
+  workflowId?: string;
+  /** Return only runs currently in this lifecycle state. */
+  status?: WorkflowStatus;
+}
+
+/**
+ * Typed snapshot persistence view over a generic `fino:store` `Store` for
+ * workflow runs.
+ *
+ * Wraps `store.namespace('fino:workflow:v1')`, clones values at the boundary
+ * so callers cannot alias in-memory store entries, uses optimistic CAS via
+ * `updateStoreValue()` when the backing store exposes `atomic` (falling back
+ * to a plain read/write otherwise), and notifies local `watch()` subscribers
+ * whenever a run is saved, updated, or deleted.
+ *
+ * ```ts no_run
+ * import { memoryStore } from 'fino:store';
+ * import { WorkflowStore } from 'fino:workflow';
+ *
+ * const runs = new WorkflowStore(memoryStore());
+ * const active = await runs.list({ status: 'waiting' });
+ * const signal = runs.watch('order-42');
+ * console.log(active.length, signal.get());
+ * ```
+ */
+export class WorkflowStore {
+  #store: Store;
+
+  /** Create a workflow run store scoped to `store.namespace('fino:workflow:v1')`. */
+  constructor(store: Store) {
+    this.#store = store.namespace('fino:workflow:v1');
+  }
+
+  /** Load one detached workflow snapshot, or `null` when absent. */
+  async load(runId: string): Promise<WorkflowState | null> {
+    const state = await this.#store.get<WorkflowState>(runId);
+    return state ? structuredClone(state) : null;
+  }
+
+  /** Save one detached workflow snapshot and notify local watchers. */
+  async save(state: WorkflowState): Promise<void> {
+    await this.#store.set(state.runId, structuredClone(state));
+    workflowRunTopic(state.runId).publish({ runId: state.runId, version: state.updatedAt });
+  }
+
+  /**
+   * Read-modify-write one workflow run snapshot and notify local watchers.
+   *
+   * Re-evaluates `updater` on optimistic version conflicts when the backing
+   * store exposes `atomic` so concurrent signals and cancellations survive;
+   * falls back to a single read/write on non-atomic stores.
+   */
+  async update(
+    runId: string,
+    updater: (latest: WorkflowState | null) => WorkflowState,
+  ): Promise<WorkflowState> {
+    const next = await updateStoreValue<WorkflowState>(
+      this.#store,
+      runId,
+      (latest) => structuredClone(updater(latest ? structuredClone(latest) : null)),
+      { allowNonAtomic: true },
+    );
+    workflowRunTopic(runId).publish({ runId, version: next.updatedAt });
+    return structuredClone(next);
+  }
+
+  /** List detached workflow snapshots, newest first. */
+  async list(filter: WorkflowRunFilter = {}): Promise<WorkflowState[]> {
+    return (await this.#store.list<WorkflowState>())
+      .map((entry) => structuredClone(entry.value))
+      .filter((state) => filter.workflowId === undefined || state.workflowId === filter.workflowId)
+      .filter((state) => filter.status === undefined || state.status === filter.status)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.runId.localeCompare(b.runId));
+  }
+
+  /** Delete one workflow snapshot and notify local watchers. */
+  async delete(runId: string): Promise<void> {
+    await this.#store.delete(runId);
+    workflowRunTopic(runId).publish({ runId, version: Date.now(), deleted: true });
+  }
+
+  /**
+   * Watch one workflow run in this store.
+   *
+   * The returned signal starts as `null`, loads the current state
+   * asynchronously, and refreshes whenever this runtime saves, updates, or
+   * deletes the same run id.
+   */
+  watch(runId: string): ReadonlySignal<WorkflowState | null> {
+    return lazy<WorkflowState | null>(null, (set) => {
+      let active = true;
+      const refresh = () => {
+        void this.load(runId).then((next) => {
+          if (active) set(next);
+        });
+      };
+      refresh();
+      const handle = workflowRunTopic(runId).subscribe(refresh);
+      return () => {
+        active = false;
+        handle.dispose();
+      };
+    });
+  }
 }
 
 /** Load one detached workflow snapshot from a generic store. */
-export async function loadWorkflowRun(store: Store, runId: string): Promise<WorkflowState | null> {
-  return readWorkflowState(workflowStateStore(store), runId);
+export function loadWorkflowRun(store: Store, runId: string): Promise<WorkflowState | null> {
+  return new WorkflowStore(store).load(runId);
 }
 
 /** Save one detached workflow snapshot to a generic store. */
 export function saveWorkflowRun(store: Store, state: WorkflowState): Promise<void> {
-  return persistWorkflowState(workflowStateStore(store), state);
+  return new WorkflowStore(store).save(state);
 }
 
 /** List workflow snapshots from a generic store, newest first. */
-export async function listWorkflowRuns(
+export function listWorkflowRuns(
   store: Store,
-  filter: { workflowId?: string; status?: WorkflowStatus } = {},
+  filter: WorkflowRunFilter = {},
 ): Promise<WorkflowState[]> {
-  return (await workflowStateStore(store).list<WorkflowState>())
-    .map((entry) => structuredClone(entry.value))
-    .filter((state) => filter.workflowId === undefined || state.workflowId === filter.workflowId)
-    .filter((state) => filter.status === undefined || state.status === filter.status)
-    .sort((a, b) => b.updatedAt - a.updatedAt || a.runId.localeCompare(b.runId));
+  return new WorkflowStore(store).list(filter);
 }
 
 /** Delete one workflow snapshot and notify local watchers. */
-export async function deleteWorkflowRun(store: Store, runId: string): Promise<void> {
-  await workflowStateStore(store).delete(runId);
-  workflowRunTopic(runId).publish({ runId, version: Date.now(), deleted: true });
+export function deleteWorkflowRun(store: Store, runId: string): Promise<void> {
+  return new WorkflowStore(store).delete(runId);
 }
+
 /**
  * Watch one workflow run in a store.
  *
@@ -443,21 +518,7 @@ export async function deleteWorkflowRun(store: Store, runId: string): Promise<vo
  * and refreshes whenever this runtime saves the same run id.
  */
 export function watchRun(store: Store, runId: string): ReadonlySignal<WorkflowState | null> {
-  const values = workflowStateStore(store);
-  return lazy<WorkflowState | null>(null, (set) => {
-    let active = true;
-    const refresh = () => {
-      void readWorkflowState(values, runId).then((next) => {
-        if (active) set(next);
-      });
-    };
-    refresh();
-    const handle = workflowRunTopic(runId).subscribe(refresh);
-    return () => {
-      active = false;
-      handle.dispose();
-    };
-  });
+  return new WorkflowStore(store).watch(runId);
 }
 /**
  * Error that prevents retries for a failed activity or step.
@@ -860,8 +921,7 @@ export class Workflow<In = unknown, Out = unknown> {
    * Deliver an external signal to a run waiting in `ctx.waitForSignal()`.
    */
   async signal(opts: WorkflowSignalOptions): Promise<void> {
-    const store = workflowStateStore(opts.store);
-    await updateWorkflowState(store, opts.runId, (state) => {
+    await new WorkflowStore(opts.store).update(opts.runId, (state) => {
       if (!state) throw new Error(`Workflow run ${opts.runId} not found`);
       if (state.status !== 'waiting' || state.waitingOn?.type !== 'signal') {
         throw new Error(`Workflow run ${opts.runId} is not waiting for a signal`);
@@ -916,7 +976,7 @@ export function workflow<In = unknown, Out = unknown>(
  */
 export class WorkflowRun<In = unknown, Out = unknown> {
   #workflow: Workflow<In, Out>;
-  #store: Store;
+  #store: WorkflowStore;
   #runId?: string;
   #key?: string;
   #signal?: AbortSignal;
@@ -928,7 +988,7 @@ export class WorkflowRun<In = unknown, Out = unknown> {
    */
   constructor(workflow: Workflow<In, Out>, opts: WorkflowStartOptions | WorkflowResumeOptions) {
     this.#workflow = workflow;
-    this.#store = workflowStateStore(opts.store);
+    this.#store = new WorkflowStore(opts.store);
     this.#runId = 'runId' in opts ? opts.runId : undefined;
     this.#key = 'key' in opts ? opts.key : undefined;
     this.#signal = opts.signal;
@@ -987,14 +1047,14 @@ export class WorkflowRun<In = unknown, Out = unknown> {
    */
   async resume(): Promise<WorkflowResult<Out>> {
     if (!this.#runId) throw new Error('Workflow run id is required');
-    const loaded = await readWorkflowState(this.#store, this.#runId);
+    const loaded = await this.#store.load(this.#runId);
     if (!loaded) throw new Error(`Workflow run ${this.#runId} not found`);
     if (loaded.status === 'cancelled') throw new Error(`Workflow run ${this.#runId} is cancelled`);
     if (loaded.status === 'done') {
       this.#state = loaded;
       return toResult<Out>(loaded);
     }
-    this.#state = await updateWorkflowState(this.#store, loaded.runId, (latest) => {
+    this.#state = await this.#store.update(loaded.runId, (latest) => {
       const current = latest ?? loaded;
       if (current.status === 'cancelled' || current.status === 'done') return current;
       return { ...current, status: 'running' };
@@ -1020,9 +1080,9 @@ export class WorkflowRun<In = unknown, Out = unknown> {
   async cancel(): Promise<void> {
     const runId = this.#state?.runId ?? this.#runId;
     if (!runId) return;
-    const loaded = await readWorkflowState(this.#store, runId);
+    const loaded = await this.#store.load(runId);
     if (!loaded) return;
-    this.#state = await updateWorkflowState(this.#store, runId, (latest) => {
+    this.#state = await this.#store.update(runId, (latest) => {
       const state = latest ?? loaded;
       if (terminal(state)) return state;
       const next = { ...state, status: 'cancelled' as const };
@@ -1058,8 +1118,9 @@ export class WorkflowRun<In = unknown, Out = unknown> {
       state = {
         ...runtime.state,
         status: 'done',
-        result: output,
+        ...(output !== undefined ? { result: output } : {}),
       };
+      if (output === undefined) delete state.result;
       delete state.waitingOn;
       delete state.error;
       this.#state = state;
@@ -1098,7 +1159,7 @@ export class WorkflowRun<In = unknown, Out = unknown> {
     }
   }
   async #save(state: WorkflowState, consumed: WorkflowSignal[] = []): Promise<void> {
-    this.#state = await updateWorkflowState(this.#store, state.runId, (latest) => {
+    this.#state = await this.#store.update(state.runId, (latest) => {
       if (latest && terminal(latest)) return latest;
       const steps = latest?.steps.slice() ?? [];
       state.steps.forEach((step, index) => {
@@ -1124,7 +1185,7 @@ export class WorkflowRun<In = unknown, Out = unknown> {
 class WorkflowRuntime<In, Out> {
   readonly context: WorkflowContext;
   #workflow: Workflow<In, Out>;
-  #store: Store;
+  #store: WorkflowStore;
   #callIndex = 0;
   #bag: Record<string, unknown>;
   #state: WorkflowState;
@@ -1134,7 +1195,7 @@ class WorkflowRuntime<In, Out> {
   #completionQueue = new SerialExecutor();
   constructor(
     workflow: Workflow<In, Out>,
-    store: Store,
+    store: WorkflowStore,
     state: WorkflowState,
     signal: AbortSignal | undefined,
     checkpoint: (state: WorkflowState, consumed?: WorkflowSignal[]) => Promise<WorkflowState>,
@@ -1245,7 +1306,7 @@ class WorkflowRuntime<In, Out> {
     const dueAt =
       existing?.type === 'timer' && existing.stepIndex === index
         ? existing.dueAt
-        : toDueAt(duration);
+        : resolveDeadlineMs(duration);
     if (Date.now() < dueAt) {
       this.#state = {
         ...this.#state,
@@ -1278,7 +1339,7 @@ class WorkflowRuntime<In, Out> {
       existing?.type === 'signal' && existing.stepIndex === index
         ? existing.timeoutAt
         : opts?.timeout !== undefined
-          ? toDueAt(opts.timeout)
+          ? resolveDeadlineMs(opts.timeout)
           : undefined;
     const signalIndex = this.#state.signals.findIndex(
       (signal) =>
@@ -1335,7 +1396,7 @@ class WorkflowRuntime<In, Out> {
     timedOut = false,
   ): Promise<void> {
     await this.#completionQueue.run(async () => {
-      const latest = await readWorkflowState(this.#store, this.#state.runId);
+      const latest = await this.#store.load(this.#state.runId);
       const base = latest && latest.workflowId === this.#workflow.id ? latest : this.#state;
       if (terminal(base)) throw new DOMException('Workflow run is no longer active', 'AbortError');
       this.#signal?.throwIfAborted();
@@ -1409,11 +1470,4 @@ function toResult<Out>(state: WorkflowState): WorkflowResult<Out> {
     waitingOn: state.waitingOn,
     result: state.result as Out,
   };
-}
-function toDueAt(value: number | string | Date): number {
-  if (value instanceof Date) return value.getTime();
-  if (typeof value === 'number') return Date.now() + value;
-  const ms = parseDurationMs(value);
-  if (ms === undefined) throw new Error(`Invalid workflow duration "${value}"`);
-  return Date.now() + ms;
 }

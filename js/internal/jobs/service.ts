@@ -50,13 +50,14 @@ import {
   type ScheduleRecord,
 } from './store.ts';
 import { parseCron, nextOccurrence } from './cron.ts';
-import { parseDurationMs } from 'internal:duration';
+import { resolveDeadlineMs } from 'internal:duration';
 import { timeoutError } from 'internal:abort';
 import { sleep } from 'fino:retry';
 import { collectTasks, dispatchJob, type JobsWireCall, type JobsWireResult } from './runner.ts';
 import { Realm, type ImportRule, type RealmOptions } from '../../realm/index.ts';
 import { createStoreFacade } from '../store/facade.ts';
 import type { Task } from '../../task.ts';
+import type { JobsPushOptions, JobsScheduleOptions } from '../../jobs.ts';
 import {
   loadWorkflowRun,
   saveWorkflowRun,
@@ -180,72 +181,20 @@ export interface JobsServiceOptions {
   closeTimeout?: number;
 }
 /**
- * Options for pushing one job.
- *
- * All fields are optional; an empty options object enqueues onto the
- * `default` queue to run immediately with the default retry policy.
- *
- * ```ts no_run
- * await svc.push('send-email', { to: 'ada@example.com' }, {
- *   queue: 'mail',
- *   delay: '5m',          // run five minutes from now
- *   priority: 10,         // higher runs before lower at the same run time
- *   key: 'welcome:ada',   // dedupe: one active job per (queue, key)
- *   retry: { maxAttempts: 5 },
- *   timeoutMs: 30_000,
- * });
- * ```
+ * Options for pushing one job (internal alias of `JobsPushOptions`).
  *
  * @internal
  */
-export interface PushOptions {
-  /** Target queue name; defaults to `default`. */
-  queue?: string;
-  /** When to run: a delay in ms, a duration string like `"5m"` (`ms|s|m|h|d`), or an absolute `Date`. Defaults to now. */
-  delay?: number | string | Date;
-  /** Claim ordering weight; higher-priority jobs at the same run time are claimed first. Defaults to 0. */
-  priority?: number;
-  /** Dedupe key: at most one active (non-terminal) job may exist per `(queue, key)`; a duplicate push is folded onto the existing job. */
-  key?: string;
-  /** Per-job overrides merged onto the default retry/backoff policy. */
-  retry?: Partial<JobRetryPolicy>;
-  /** Wall-clock budget for one attempt, in milliseconds; passed through to the processor. */
-  timeoutMs?: number;
-}
+export type PushOptions = JobsPushOptions;
 /**
- * Options for creating a named schedule.
- *
- * Exactly one of `cron` or `every` must be provided — `schedule()` throws
- * otherwise. `cron` is a five/six-field cron expression evaluated in UTC;
- * `every` is a duration string (e.g. `"30s"`, `"1h"`) for fixed-interval
- * firing.
- *
- * ```ts no_run
- * // Nightly cleanup at 02:00 UTC, skipping a run if the previous one still runs.
- * await svc.schedule('nightly-cleanup', 'cleanup', { scope: 'temp' }, {
- *   cron: '0 2 * * *',
- *   overlap: 'skip',
- *   catchup: 'skip',
- * });
- * ```
+ * Options for creating a named schedule (extends `JobsScheduleOptions` with
+ * an optional fallback `input`).
  *
  * @internal
  */
-export interface ScheduleOptions {
-  /** Cron expression (UTC) for the firing schedule; mutually exclusive with `every`. */
-  cron?: string;
-  /** Fixed interval as a duration string (e.g. `"30s"`); mutually exclusive with `cron`. */
-  every?: string;
-  /** Queue for jobs this schedule enqueues; defaults to `default`. */
-  queue?: string;
+export interface ScheduleOptions extends JobsScheduleOptions {
   /** Input passed to each fired job. Falls back to the `input` argument of `schedule()` when omitted. */
   input?: unknown;
-  /** `skip` (default) suppresses a firing while the schedule's previous job is still active; `allow` fires regardless. */
-  overlap?: 'skip' | 'allow';
-  /** Missed-firing policy after downtime: `skip` (default) drops overdue runs; `one` fires a single make-up job. */
-  catchup?: 'skip' | 'one';
-  /** Retry/backoff overrides for jobs this schedule enqueues. */
-  retry?: Partial<JobRetryPolicy>;
 }
 
 const MAX_RUN_AT = 8640000000000000;
@@ -256,16 +205,6 @@ const DEFAULT_RETRY: JobRetryPolicy = {
   maxMs: 6e4,
   jitter: true,
 };
-
-function toRunAt(delay: number | string | Date | undefined): number {
-  if (delay === undefined) return Date.now();
-  if (delay instanceof Date) return delay.getTime();
-  if (typeof delay === 'number') return Date.now() + delay;
-  const ms = parseDurationMs(delay);
-  if (ms === undefined)
-    throw new Error(`delay "${delay}" must be a number, Date, or <n><ms|s|m|h|d>`);
-  return Date.now() + ms;
-}
 
 function retryPolicy(partial?: Partial<JobRetryPolicy>): JobRetryPolicy {
   const policy = {
@@ -411,7 +350,7 @@ export class JobsService {
         queue,
         task,
         input,
-        runAt: toRunAt(opts.delay),
+        runAt: opts.delay === undefined ? Date.now() : resolveDeadlineMs(opts.delay),
         priority: opts.priority ?? 0,
         maxAttempts: retry.maxAttempts,
         backoff: retry,
@@ -646,19 +585,21 @@ export class JobsService {
     if (state.waitingOn.name !== name) {
       throw new Error(`job ${id} is waiting for signal "${state.waitingOn.name}", not "${name}"`);
     }
-    const next = {
+    const now = Date.now();
+    const next: WorkflowState = {
       ...state,
       status: 'running',
-      waitingOn: undefined,
+      updatedAt: now,
       signals: [
         ...state.signals,
         {
           name,
-          payload,
-          receivedAt: Date.now(),
+          ...(payload !== undefined ? { payload } : {}),
+          receivedAt: now,
         },
       ],
     };
+    delete next.waitingOn;
     await saveWorkflowRun(this.#workflowStore, next);
     await this.#store.wake(id);
     this.#wake();

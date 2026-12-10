@@ -39,7 +39,8 @@ import { Headers, Request, Response } from './net/http/index.ts';
 import type { HttpContext, Middleware } from './net/http/app.ts';
 import { NonRetryableJobError, type JobRecord, type JobRetryPolicy, type Jobs } from './jobs.ts';
 import { task, type Task } from './task.ts';
-import type { AtomicExpiringStore } from 'fino:store';
+import { concatBytes } from 'fino:bytes';
+import { setIfAbsent, type AtomicExpiringStore } from 'fino:store';
 const encoder = new TextEncoder();
 const DEFAULT_TOLERANCE_SECONDS = 300;
 const DEFAULT_TASK_NAME = 'webhooks.deliver';
@@ -72,17 +73,8 @@ export interface WebhookSignOptions {
    */
   secret: BufferLike;
 }
-function concatenate(...parts: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0));
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
-}
 function signingInput(id: string, timestamp: number, body: BufferLike): Uint8Array {
-  return concatenate(encoder.encode(`${id}.${timestamp}.`), toBytes(body));
+  return concatBytes([encoder.encode(`${id}.${timestamp}.`), toBytes(body)]);
 }
 function signatureFor(options: WebhookSignOptions): string {
   const digest = hmac(
@@ -145,13 +137,9 @@ async function claimReplay(
   id: string,
   ttlMs: number,
 ): Promise<boolean> {
-  const replay = store.namespace('fino:webhooks/replay:v1');
-  return (
-    (await replay.atomic.commit({
-      checks: [{ key: id, ifVersion: null }],
-      writes: [{ key: id, value: true, ttlMs: Math.max(0, ttlMs) }],
-    })) !== null
-  );
+  return setIfAbsent(store.namespace('fino:webhooks/replay:v1'), id, true, {
+    ttlMs: Math.max(0, ttlMs),
+  });
 }
 /**
  * Options controlling inbound webhook verification.
