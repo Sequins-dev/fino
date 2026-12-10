@@ -3,4 +3,5 @@
 /node_modules
 /docs
 third_party/icu
+third_party/wpt
 /tsc.log

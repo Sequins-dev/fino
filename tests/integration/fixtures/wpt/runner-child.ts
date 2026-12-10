@@ -1,6 +1,7 @@
 import { DiskFileSystem } from 'fino:file';
-import { argv, cwd, exit } from 'fino:process';
+import { argv, exit } from 'fino:process';
 import { dirname, join } from 'fino:file/path';
+import { wptCheckoutDir } from './checkout.ts';
 interface HarnessResult {
   name: string;
   status: number;
@@ -15,7 +16,7 @@ interface ChildResult {
   message?: string;
 }
 const fs = new DiskFileSystem();
-const wptRoot = join(cwd(), 'third_party/wpt').toString();
+const wptRoot = wptCheckoutDir();
 const testPath = argv[2] ?? '';
 const subtest = argv[3] === undefined || argv[3] === '' ? null : argv[3];
 const variant = argv[4] ?? '';
@@ -285,7 +286,7 @@ async function assertWptServerReady(): Promise<void> {
     throw new Error(
       [
         'This WPT file requires the upstream WPT server.',
-        'Run `./third_party/wpt/wpt serve --no-h2` and complete WPT host setup first.',
+        `Run \`${wptRoot}/wpt serve --no-h2\` and complete WPT host setup first.`,
         'WPT host setup must map web-platform.test and its subdomains to loopback in /etc/hosts.',
         'See https://web-platform-tests.org/running-tests/from-local-system.html#system-setup',
         `Preflight failure: ${detail}`,
