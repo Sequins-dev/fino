@@ -622,6 +622,21 @@
       "internal:ai/runtime": [
         "./js/ai/runtime-internal.ts"
       ],
+      "internal:ai/runtime/events": [
+        "./js/internal/ai/runtime/events.ts"
+      ],
+      "internal:ai/runtime/loop": [
+        "./js/internal/ai/runtime/loop.ts"
+      ],
+      "internal:ai/runtime/retry": [
+        "./js/internal/ai/runtime/retry.ts"
+      ],
+      "internal:ai/runtime/step": [
+        "./js/internal/ai/runtime/step.ts"
+      ],
+      "internal:ai/runtime/types": [
+        "./js/internal/ai/runtime/types.ts"
+      ],
       "internal:ai/shared": [
         "./js/ai/shared.ts"
       ],
@@ -895,6 +910,9 @@
       "internal:format/gguf/quants": [
         "./js/internal/format/gguf/quants.ts"
       ],
+      "internal:format/jinja/builtins": [
+        "./js/internal/format/jinja/builtins.ts"
+      ],
       "internal:format/jinja/evaluate": [
         "./js/internal/format/jinja/evaluate.ts"
       ],
@@ -903,6 +921,9 @@
       ],
       "internal:format/jinja/parse": [
         "./js/internal/format/jinja/parse.ts"
+      ],
+      "internal:format/jinja/values": [
+        "./js/internal/format/jinja/values.ts"
       ],
       "internal:format/thrift": [
         "./js/internal/format/thrift/index.ts"
@@ -1005,6 +1026,9 @@
       ],
       "internal:gpu/held": [
         "./js/internal/gpu/held.ts"
+      ],
+      "internal:gpu/lowering": [
+        "./js/internal/gpu/lowering.ts"
       ],
       "internal:gpu/metal": [
         "./js/internal/gpu/metal.ts"
@@ -1254,6 +1278,9 @@
       ],
       "internal:ml/metrics/streaming": [
         "./js/ml/metrics/streaming.ts"
+      ],
+      "internal:model/files": [
+        "./js/internal/model/files.ts"
       ],
       "internal:model/hub/cache": [
         "./js/internal/model/hub/cache.ts"
@@ -1659,6 +1686,9 @@
       ],
       "internal:spirv": [
         "./js/internal/spirv/index.ts"
+      ],
+      "internal:spirv/binary": [
+        "./js/internal/spirv/binary.ts"
       ],
       "internal:spirv/disasm": [
         "./js/internal/spirv/disasm.ts"
@@ -2115,6 +2145,15 @@
       ],
       "internal:vulkan/loader": [
         "./js/internal/vulkan/loader.ts"
+      ],
+      "internal:vulkan/probe": [
+        "./js/internal/vulkan/probe.ts"
+      ],
+      "internal:vulkan/queue": [
+        "./js/internal/vulkan/queue.ts"
+      ],
+      "internal:vulkan/resources": [
+        "./js/internal/vulkan/resources.ts"
       ],
       "internal:vulkan/structs": [
         "./js/internal/vulkan/structs.ts"

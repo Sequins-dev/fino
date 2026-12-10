@@ -18,8 +18,9 @@
  */
 import { openDevice, type MetalMemoryApi } from 'internal:metal';
 import { detachArrayBuffer } from 'internal:serializer';
+import { SerialExecutor } from 'internal:serial-executor';
 import { createDriver, type GpuDriver, type GpuNative } from './driver.ts';
-import { executeUnified, serial, type UnifiedDispatch } from './unified.ts';
+import { executeUnified, type UnifiedDispatch } from './unified.ts';
 
 type MetalDevice = NonNullable<ReturnType<typeof openDevice>>;
 type MetalBuffer = ReturnType<MetalDevice['allocate']>;
@@ -36,7 +37,7 @@ interface Allocation {
 /** A Metal queue and the order its submissions run in. */
 interface Queue {
   queue: MetalQueue;
-  run: ReturnType<typeof serial>;
+  executor: SerialExecutor;
 }
 
 /** The native half of a driver on `device`, which it owns from now on. */
@@ -99,13 +100,13 @@ export function metalNative(device: MetalDevice): GpuNative<Allocation, MetalPip
       pipeline.close();
     },
     createQueue() {
-      return { queue: device.createQueue(), run: serial() };
+      return { queue: device.createQueue(), executor: new SerialExecutor() };
     },
     releaseQueue(queue) {
       queue.queue.close();
     },
     execute(queue, commands) {
-      return queue.run(() =>
+      return queue.executor.run(() =>
         executeUnified(commands, {
           bytes: (allocation) => allocation.bytes,
           dispatch: (batch) => dispatch(queue.queue, batch),

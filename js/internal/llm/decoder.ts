@@ -33,6 +33,7 @@ import { quantRowBytes, quantWeight } from 'internal:tensor/quant';
 import { fromValues, realize, type Tensor } from 'internal:tensor/tensor';
 import type { SafetensorsCheckpoint } from 'internal:tensor/checkpoint';
 import {
+  Linear,
   embedTokens,
   feedForward,
   linear,
@@ -41,7 +42,6 @@ import {
   ropeTables,
   selfAttention,
   type AttentionWeights,
-  type Linear,
   type MlpWeights,
 } from 'internal:llm/blocks';
 import { ggufModelSpec } from 'internal:llm/gguf-spec';
@@ -232,7 +232,7 @@ class Loader {
     }
     const weight = quantWeight(this.#backend, bytes, rows, spec);
     this.owned.push(weight);
-    return { weight, spec, rows, bias: await this.optionalVector(`${name}.bias`) };
+    return new Linear(weight, spec, rows, await this.optionalVector(`${name}.bias`));
   }
 
   async load(): Promise<Parts> {

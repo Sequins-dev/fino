@@ -25,16 +25,9 @@
  *
  * This module is re-exported through `internal:spirv`; import from there.
  */
-import {
-  BuiltIn,
-  Decoration,
-  ExecutionMode,
-  ExecutionModel,
-  MAGIC,
-  Op,
-  StorageClass,
-} from './opcodes.ts';
+import { BuiltIn, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass } from './opcodes.ts';
 import { decodeLiteralString } from './writer.ts';
+import { SpirvBinary } from './binary.ts';
 
 /** One descriptor a module declares. */
 export interface SpirvDescriptor {
@@ -148,35 +141,15 @@ function blockOf(types: Map<number, number[]>, type: number | undefined): number
 }
 
 /**
- * The instructions before the first function. Every declaration a pipeline
- * depends on precedes the function bodies, so a large kernel costs only its
- * header to read.
+ * Reflect the compute interface of `entry` from an already-validated
+ * {@link SpirvBinary}.
  */
-function* declarations(words: Uint32Array) {
-  if (words.length < 5) throw new Error('SPIR-V binary is shorter than its header');
-  if (words[0] !== MAGIC) {
-    throw new Error(`SPIR-V magic mismatch: got 0x${(words[0] ?? 0).toString(16)}`);
-  }
-  for (let offset = 5; offset < words.length; ) {
-    const count = words[offset]! >>> 16;
-    const opcode = words[offset]! & 0xffff;
-    if (count === 0) throw new Error(`zero-length instruction at word ${offset}`);
-    if (offset + count > words.length) {
-      throw new Error(`instruction at word ${offset} claims ${count} words past end of module`);
-    }
-    if (opcode === Op.Function) return;
-    yield { opcode, offset, operands: Array.from(words.subarray(offset + 1, offset + count)) };
-    offset += count;
-  }
-}
-
-/**
- * The interface of compute entry point `entry` in `words`. Throws when the
- * words are not a module, the entry point is missing or not `GLCompute`, or
- * a size the interface needs is not static.
- */
-export function reflectCompute(words: Uint32Array, entry: string): SpirvComputeInterface {
-  const instructions = declarations(words);
+export function reflectComputeFromBinary(
+  binary: SpirvBinary,
+  entry: string,
+): SpirvComputeInterface {
+  const words = binary.words;
+  const instructions = binary.instructions({ stopAtFunction: true });
   let entryId = -1;
   let otherModel: number | null = null;
   const localSize = new Map<number, [number, number, number]>();
@@ -308,4 +281,13 @@ export function reflectCompute(words: Uint32Array, entry: string): SpirvComputeI
     descriptors: Object.freeze(descriptors),
     pushConstantBytes,
   });
+}
+
+/**
+ * The interface of compute entry point `entry` in `words`. Throws when the
+ * words are not a module, the entry point is missing or not `GLCompute`, or
+ * a size the interface needs is not static.
+ */
+export function reflectCompute(words: Uint32Array, entry: string): SpirvComputeInterface {
+  return reflectComputeFromBinary(new SpirvBinary(words), entry);
 }

@@ -15,6 +15,7 @@ import {
 } from 'internal:data/parquet/delta';
 import { decodeDictionaryIndices } from 'internal:data/parquet/encoding';
 import { parquetLeafToArrow } from 'internal:data/parquet/schema';
+import { ParquetSchemaNode } from 'internal:data/parquet/nested';
 import { ConvertedType, PType } from 'internal:data/parquet/types';
 import { ThriftError } from 'internal:format/thrift';
 function roundTrip(
@@ -626,5 +627,34 @@ describe('parquet decimal leaves', () => {
     } as any);
     t.deepEqual(narrow.type, arrow.decimal(10, 2, 128));
     t.equal((narrow.encode(123n) as Uint8Array).byteLength, 16);
+  });
+});
+
+describe('ParquetSchemaNode', () => {
+  it('collocates leaf collection, schema element emission, shredding, and assembly', (t) => {
+    const numsField = new Field('nums', arrow.list(new Field('item', arrow.int32(), true)), true);
+    const schema = new arrow.Schema([numsField]);
+    const nodes = ParquetSchemaNode.fromArrowSchema(schema);
+    t.equal(nodes.length, 1);
+    const node = nodes[0]!;
+    t.ok(node instanceof ParquetSchemaNode);
+
+    const leaves = node.collectLeaves();
+    t.equal(leaves.length, 1);
+    t.deepEqual(leaves[0]!.path, ['nums', 'list', 'item']);
+
+    const elements = ParquetSchemaNode.toSchemaElements(nodes);
+    t.equal(elements[0]!.name, 'schema');
+    t.deepEqual(node.toSchemaElements(), elements.slice(1));
+
+    const parsed = ParquetSchemaNode.fromSchemaElements(elements);
+    t.equal(parsed.nodes.length, 1);
+    t.ok(parsed.nodes[0] instanceof ParquetSchemaNode);
+
+    const vec = arrow.vectorFromArray([[1, 2], [], null], numsField.type);
+    const streams = node.shredColumn(vec, 3);
+    t.equal(streams.length, 1);
+    const rebuilt = node.assembleTree(streams, 3);
+    t.deepEqual(rebuilt.toArray(), [[1, 2], [], null]);
   });
 });

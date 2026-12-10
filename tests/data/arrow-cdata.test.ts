@@ -10,6 +10,7 @@ import {
   exportVector,
   importVector,
   exportRecordBatch,
+  importRecordBatch,
 } from 'fino:data/arrow/cdata';
 describe('arrow C Data Interface format codec', () => {
   const cases: Array<[arrow.DataType, string]> = [
@@ -166,5 +167,27 @@ describe('arrow C Data Interface export/import round-trips', () => {
       'batch as struct',
     );
     imported.release();
+  });
+  it('supports Vector.toCData / fromCData and RecordBatch.toCData / fromCData', (t) => {
+    const vec = arrow.vectorFromArray([10, null, 30], arrow.int32());
+    const exportedVec = vec.toCData(new Field('nums', arrow.int32(), true));
+    using importedVec = arrow.Vector.fromCData(exportedVec.schema, exportedVec.array);
+    t.deepEqual(importedVec.value.toArray(), [10, null, 30]);
+
+    const batch = arrow.RecordBatch.from({
+      id: [1, 2],
+      label: ['x', 'y'],
+    });
+    const exportedBatch = batch.toCData();
+    using importedBatch = arrow.RecordBatch.fromCData(exportedBatch.schema, exportedBatch.array);
+    t.equal(importedBatch.value.numRows, 2);
+    t.deepEqual(importedBatch.value.toArray(), [
+      { id: 1, label: 'x' },
+      { id: 2, label: 'y' },
+    ]);
+
+    const directBatch = batch.toCData();
+    using viaFn = importRecordBatch(directBatch.schema, directBatch.array);
+    t.deepEqual(viaFn.value.toArray(), batch.toArray());
   });
 });

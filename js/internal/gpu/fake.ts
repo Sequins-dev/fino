@@ -27,8 +27,9 @@ import {
   type GpuProgram,
   type NativeCommand,
 } from './driver.ts';
+import { SerialExecutor } from 'internal:serial-executor';
 import { decodeKir } from './cache.ts';
-import { executeUnified, serial, type UnifiedDispatch } from './unified.ts';
+import { executeUnified, type UnifiedDispatch } from './unified.ts';
 
 /** The byte new fake buffers are filled with. */
 export const POISON = 0xcd;
@@ -80,7 +81,7 @@ export function createFakeDriver(options: FakeDriverOptions = {}): FakeGpuDriver
     features: { f16: true, subgroups: true, atomicFloat: true, ...options.features },
     limits: { ...DEFAULT_LIMITS, ...options.limits },
   };
-  const queues = new Map<number, ReturnType<typeof serial>>();
+  const queues = new Map<number, SerialExecutor>();
   const memory = {
     bytes: (buffer: Uint8Array) => buffer,
     trace: (command: FakeCommand) => log.push(describe(command)),
@@ -109,7 +110,7 @@ export function createFakeDriver(options: FakeDriverOptions = {}): FakeGpuDriver
     },
     createQueue() {
       const queue = created++;
-      queues.set(queue, serial());
+      queues.set(queue, new SerialExecutor());
       return queue;
     },
     releaseQueue(queue) {
@@ -117,7 +118,7 @@ export function createFakeDriver(options: FakeDriverOptions = {}): FakeGpuDriver
       log.push(`close queue ${queue}`);
     },
     execute(queue, commands) {
-      return queues.get(queue)!(async () => {
+      return queues.get(queue)!.run(async () => {
         await options.onExecute?.(commands);
         return executeUnified(commands, memory);
       });

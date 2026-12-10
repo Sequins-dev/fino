@@ -97,6 +97,7 @@ import type { MessageHistorySnapshot } from 'fino:ai/context';
 import type { Agent, SteppableAgent, SteppableSession, AgentSession } from 'fino:ai/agent';
 import { runContext } from 'fino:ai/runtime';
 import type { AgentEvent, AgentState, StepResult, ToolApprovalRequest } from 'fino:ai/runtime';
+import { abortError } from 'internal:ai/shared';
 import { deepEqual } from 'internal:value/equal';
 import { SuspendSignal, type Tool } from 'fino:ai/tool';
 import type {
@@ -340,13 +341,6 @@ function checkProgress(before: AgentState, after: WireStep['state']): void {
       throw invalidState(`cost ${String(after.cost)} after ${String(before.cost)}`);
     }
   }
-}
-
-function abortError(reason: unknown): Error {
-  if (reason instanceof Error) return reason;
-  const error = new Error(reason === undefined ? 'Aborted' : String(reason));
-  error.name = 'AbortError';
-  return error;
 }
 
 /** The reason the agent loop records when a human declines a tool call. */
