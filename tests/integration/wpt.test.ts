@@ -1,33 +1,25 @@
 /**
  * Real upstream Web Platform Tests integration.
  *
- * The schedule is generated from `third_party/wpt`; test bodies are never
- * copied into this repository. Runnable `.any.js` files execute in isolated
- * Fino child processes after loading upstream `resources/testharness.js`.
+ * The schedule is generated from the pinned upstream WPT commit fetched on
+ * demand into a shared cache checkout (`$XDG_CACHE_HOME/fino/wpt/<sha>` or
+ * `FINO_WPT_DIR`); test bodies are never copied into this repository. Runnable
+ * `.any.js` files execute in isolated Fino child processes after loading
+ * upstream `resources/testharness.js`.
  */
 import { describe, it } from 'fino:test/test';
-import { DiskFileSystem } from 'fino:file';
 import { Process, cwd, env, execPath } from 'fino:process';
 import * as loop from 'internal:runtime/loop';
+import { ensureWptCheckout } from './fixtures/wpt/checkout.ts';
 import { WPT_MANIFEST } from './fixtures/wpt/manifest.generated.ts';
 import { specSuiteSkipReason, specSuitesEnabled } from './spec-gate.ts';
 import type { WptManifestEntry } from './fixtures/wpt/manifest.ts';
-const fs = new DiskFileSystem();
 const decoder = new TextDecoder();
 const setupMessage = [
-  'Real WPT checkout is missing or the generated manifest is stale.',
-  'Run:',
-  '  git submodule update --init third_party/wpt',
+  'Real WPT checkout is unavailable or the generated manifest is empty.',
+  'Run with network access (or set FINO_WPT_DIR) and regenerate the manifest if needed:',
   '  ./target/release/fino tests/integration/fixtures/wpt/generate-manifest.ts',
 ].join('\n');
-async function exists(path: string): Promise<boolean> {
-  try {
-    await fs.lstat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
 async function collect(readable: AsyncIterable<Uint8Array>): Promise<string> {
   let out = '';
   for await (const chunk of readable) out += decoder.decode(chunk);
@@ -42,6 +34,7 @@ function timeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> 
   ]);
 }
 async function runWpt(
+  wptRoot: string,
   entry: WptManifestEntry,
   subtest: string | null,
   variant: string,
@@ -49,7 +42,7 @@ async function runWpt(
   const proc = new Process(
     execPath,
     ['tests/integration/fixtures/wpt/runner-child.ts', entry.path, subtest ?? '', variant],
-    { cwd: cwd() },
+    { cwd: cwd(), env: { ...env, FINO_WPT_DIR: wptRoot } },
   );
   proc.stdin.close();
   const stdout = collect(proc.stdout);
@@ -68,7 +61,16 @@ async function runWpt(
     throw new Error(message);
   }
 }
-const hasCheckout = await exists(`${cwd()}/third_party/wpt/resources/testharness.js`);
+let wptRoot: string | null = null;
+let checkoutError: Error | null = null;
+if (specSuitesEnabled) {
+  try {
+    wptRoot = await ensureWptCheckout();
+  } catch (err) {
+    checkoutError = err instanceof Error ? err : new Error(String(err));
+  }
+}
+const hasCheckout = wptRoot !== null;
 const hasManifest = WPT_MANIFEST.entries.length > 0;
 const categoryFilter = env.FINO_WPT_CATEGORY;
 const pathFilter = env.FINO_WPT_PATH;
@@ -104,9 +106,10 @@ describe('upstream WPT web globals', () => {
     it('preflight', { skip: specSuiteSkipReason }, () => {});
   } else if (!hasCheckout || !hasManifest) {
     it('preflight', () => {
-      throw new Error(setupMessage);
+      throw checkoutError ?? new Error(setupMessage);
     });
   } else {
+    const resolvedWptRoot = wptRoot!;
     const entries = selectedEntries();
     if (entries.length === 0) {
       it('preflight', () => {
@@ -125,14 +128,14 @@ describe('upstream WPT web globals', () => {
         if (fileLevel || entry.subtests.length === 0) {
           for (const variant of variants) {
             it(`file${variantSuffix(variant)}`, async () => {
-              await runWpt(entry, null, variant);
+              await runWpt(resolvedWptRoot, entry, null, variant);
             });
           }
         } else {
           for (const subtest of entry.subtests) {
             for (const variant of variants) {
               it(`${subtest.name}${variantSuffix(variant)}`, async () => {
-                await runWpt(entry, subtest.name, variant);
+                await runWpt(resolvedWptRoot, entry, subtest.name, variant);
               });
             }
           }

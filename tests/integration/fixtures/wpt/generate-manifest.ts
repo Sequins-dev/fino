@@ -2,9 +2,10 @@ import { DiskFileSystem } from 'fino:file';
 import { cwd, exit } from 'fino:process';
 import { dirname, join, relative } from 'fino:file/path';
 import { WPT_CATEGORIES } from './categories.ts';
+import { ensureWptCheckout, WPT_COMMIT } from './checkout.ts';
 import type { WptManifest, WptManifestEntry, WptManifestSubtest } from './manifest.ts';
 const fs = new DiskFileSystem();
-const root = join(cwd(), 'third_party/wpt').toString();
+let root = '';
 const outPath = join(cwd(), 'tests/integration/fixtures/wpt/manifest.generated.ts').toString();
 function classify(path: string): string {
   if (path.endsWith('.any.js')) return '.any.js';
@@ -412,11 +413,7 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 async function main(): Promise<void> {
-  if (!(await exists(join(root, 'resources/testharness.js').toString()))) {
-    throw new Error(
-      'Missing third_party/wpt/resources/testharness.js. Run: git submodule update --init third_party/wpt',
-    );
-  }
+  root = await ensureWptCheckout();
   const entries: WptManifestEntry[] = [];
   for (const category of WPT_CATEGORIES) {
     const categoryRoot = join(root, category.path).toString();
@@ -453,7 +450,7 @@ async function main(): Promise<void> {
   }
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const manifest: WptManifest = {
-    generatedFrom: 'third_party/wpt',
+    generatedFrom: `wpt@${WPT_COMMIT}`,
     categories: WPT_CATEGORIES.map((category) => category.path),
     entries,
   };
