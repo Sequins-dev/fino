@@ -15,6 +15,8 @@
 import { describe, it } from 'fino:test/test';
 import { Database, SqliteBusyError, SqliteError, sqliteAvailable } from 'fino:database/sqlite';
 import { Realm } from 'fino:realm';
+import { topic } from 'fino:context/topic';
+import type { RetryEvent } from 'fino:retry';
 import {
   openOptionalSymbol,
   optionalSqlite,
@@ -455,6 +457,82 @@ describe('sqlite concurrency', () => {
       optionalSqlite.sqlite3_txn_state = txnState;
     }
     t.ok(optionalSqlite.sqlite3_txn_state !== null, 'this libsqlite3 provides sqlite3_txn_state');
+  });
+
+  it('does not count a stall of this Realm against busyTimeoutMs', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER)');
+    // Margins on both sides: the counted wait (~0.25 s) stays well under
+    // busyTimeoutMs (1 s), and the real time (~1.6 s) well under the 4 s
+    // ceiling, so scheduling noise cannot trip either limit. Counting real
+    // time instead, as before this rule, would fail after 1 s.
+    await using db = await Database.open(path, { busyTimeoutMs: 1_000 });
+    await holder.exec('BEGIN IMMEDIATE');
+    const begin = track(db.exec('BEGIN IMMEDIATE'));
+    await pause(30);
+    // Freeze the whole Realm for longer than the timeout, as an overloaded
+    // runner can: the connection holding the lock cannot run either, so the
+    // stall says nothing about how long the lock is held.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_500);
+    // Let the waiter poll again after the stall and find the lock still held.
+    await pause(100);
+    t.notOk(begin.settled(), 'the stall did not use up busyTimeoutMs');
+    await holder.exec('ROLLBACK');
+    await begin.promise;
+    t.ok(db.inTransaction, 'BEGIN IMMEDIATE succeeded once the lock was released');
+    await db.exec('ROLLBACK');
+  });
+
+  it('gives up after four times busyTimeoutMs of real time however the wait was counted', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER)');
+    await using db = await Database.open(path, { busyTimeoutMs: 300 });
+    // Block this Realm for 1 s after every busy poll: each gap counts only
+    // 100 ms, so the counted wait alone would give up only after three
+    // retries. The 1.2 s ceiling stops it after at most two, and extra
+    // scheduling delay can only make that fewer. The lock stays held.
+    let retries = 0;
+    const subscription = topic<RetryEvent>('fino:retry').subscribe((event) => {
+      if (event.name === 'fino:database/sqlite') {
+        retries++;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+      }
+    });
+    await holder.exec('BEGIN IMMEDIATE');
+    try {
+      const started = Date.now();
+      await t.rejects(() => db.exec('BEGIN IMMEDIATE'), SqliteBusyError);
+      const elapsed = Date.now() - started;
+      t.ok(elapsed >= 1_200, `did not give up before the 1.2 s ceiling (${elapsed} ms)`);
+      t.ok(
+        retries <= 2,
+        `gave up at the ceiling, before the counted wait ran out (${retries} retries)`,
+      );
+    } finally {
+      subscription.dispose();
+      await holder.exec('ROLLBACK');
+    }
+  });
+
+  it('close() ends a waiting exec() at its next poll', async (t) => {
+    const path = tempPath();
+    await using holder = await Database.open(path);
+    await holder.exec('CREATE TABLE t (v INTEGER)');
+    const db = await Database.open(path, { busyTimeoutMs: 10_000 });
+    await holder.exec('BEGIN IMMEDIATE');
+    try {
+      const waiting = track(db.exec('BEGIN IMMEDIATE'));
+      await pause(30);
+      const started = Date.now();
+      await db.close();
+      t.ok(Date.now() - started < 2_000, 'close() did not wait out busyTimeoutMs');
+      t.ok(waiting.settled(), 'the waiting exec() settled before close() finished');
+      await t.rejects(() => waiting.promise, null, 'the waiting exec() rejected');
+    } finally {
+      await holder.exec('ROLLBACK');
+    }
   });
 
   it('gives up on a busy read once busyTimeoutMs has passed', async (t) => {

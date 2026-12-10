@@ -274,6 +274,48 @@ describe('fino:store', () => {
     }
   });
 
+  it('sqliteStore commits waiting on a lock survive a Realm stall longer than busyTimeoutMs', async (t) => {
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    // Counted wait ~0.2 s against a 1 s timeout; real time ~1.6 s against
+    // the 4 s ceiling: both limits keep wide margins.
+    const left = await sqliteStore({ path, busyTimeoutMs: 1_000 });
+    const right = await sqliteStore({ path, busyTimeoutMs: 1_000 });
+    const { Database: SqliteDatabase } = await import('fino:database/sqlite');
+    const holder = await SqliteDatabase.open(path);
+    try {
+      await left.set('shared', 0);
+      const initial = await left.atomic.getEntry('shared');
+      await holder.exec('BEGIN IMMEDIATE');
+      const pending = Promise.all([
+        left.atomic.commit({
+          checks: [{ key: 'shared', ifVersion: initial!.version }],
+          writes: [{ key: 'shared', value: 1 }],
+        }),
+        right.atomic.commit({
+          checks: [{ key: 'shared', ifVersion: initial!.version }],
+          writes: [{ key: 'shared', value: 2 }],
+        }),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      // An overloaded CI runner froze this Realm for longer than the stores'
+      // busy timeout while both commits waited; the lock holder was frozen
+      // with it, so the waiters must not give up because of the stall.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_500);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await holder.exec('ROLLBACK');
+      const results = await pending;
+      t.equal(results.filter(Boolean).length, 1, 'exactly one contender commits');
+    } finally {
+      await holder.close();
+      await left.close();
+      await right.close();
+      try {
+        await fs.unlink(path);
+      } catch {}
+    }
+  });
+
   it('reclaims expired records that are never read again', async (t) => {
     const path = tmpPath();
     const fs = new DiskFileSystem();

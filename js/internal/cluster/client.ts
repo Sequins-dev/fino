@@ -137,7 +137,7 @@ import {
   scheduledRealmSend,
   takeScheduledRealmStatus,
 } from 'internal:scheduler-native';
-import { readable, removeRead } from 'internal:runtime/loop';
+import { ReadinessWithdrawnError, readable, removeRead } from 'internal:runtime/loop';
 import { RealmPort, type RealmLink } from 'internal:realm/transport-port';
 import { env } from 'internal:process';
 import { runtimeTopic, runtimeTracingTopic, sanitizeTraceCarrier } from 'internal:diagnostics';
@@ -858,7 +858,8 @@ export class ClusterClient {
         this.#drainInbound(relay, finalize);
       }
     } catch (err: unknown) {
-      stepError = String(err);
+      // cancel() withdrawing the relay's watches is not a Realm failure.
+      if (!(relay.closed && err instanceof ReadinessWithdrawnError)) stepError = String(err);
     } finally {
       finalize();
     }

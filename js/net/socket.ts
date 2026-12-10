@@ -2283,7 +2283,8 @@ export class Socket {
       shutdown(fd, SHUT_WR);
       onBothClosed();
     };
-    return [new FdReader(fd, onReadClose), new FdWriter(fd, onWriteClose)];
+    const ownsFd = () => !self.#closed;
+    return [new FdReader(fd, onReadClose, ownsFd), new FdWriter(fd, onWriteClose)];
   }
   /**
    * Immediately close the socket (both directions). Pending readiness watches
@@ -2378,7 +2379,13 @@ export class Socket {
     async function acceptOne() {
       while (true) {
         if (serverClosed) return null;
-        await loop.readable(serverFd);
+        try {
+          await loop.readable(serverFd);
+        } catch (error) {
+          // close() withdraws a pending accept's watch.
+          if (serverClosed && error instanceof loop.ReadinessWithdrawnError) return null;
+          throw error;
+        }
         if (serverClosed) return null;
         const result = accept(serverFd);
         if (result !== null) {

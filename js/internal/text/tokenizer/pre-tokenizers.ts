@@ -188,10 +188,10 @@ class Metaspace implements PreTokenizer {
     this.#split = split;
   }
   preTokenize(splits: Split[]): Split[] {
-    let first = true;
     return _mapSplits(splits, (value) => {
-      const isFirst = first;
-      first = false;
+      // As in Hugging Face, 'first' means the span that starts the input, so
+      // text after an added token, or after an earlier split, is not prefixed.
+      const isFirst = value.originalRange(0, 0)[0] === 0;
       let source = value.mapCodePoints((cp) => (cp === ' ' ? this.#replacement : cp));
       const prepend =
         this.#prependScheme === 'always' || (this.#prependScheme === 'first' && isFirst);

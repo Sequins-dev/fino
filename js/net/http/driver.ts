@@ -47,6 +47,8 @@
  */
 import type { BytesReader, BytesWriter } from '../../internal/stream.ts';
 import type { Request, Response } from './index.ts';
+import type { DrainGroup } from '../../internal/net/http/drain.ts';
+import type { AbortSignal } from '../../globals/abort.ts';
 // ---------------------------------------------------------------------------
 // Server side
 // ---------------------------------------------------------------------------
@@ -117,6 +119,21 @@ export interface ServerDriverOptions {
    * ```
    */
   idleTimeoutMs?: number;
+  /**
+   * The server's request tracker. Each request gets a scope from it, so its
+   * `request.signal` aborts when the client abandons it, and `close()` can
+   * abort it once the server's grace period ends.
+   *
+   * @internal
+   */
+  drain?: DrainGroup;
+  /**
+   * Aborted when the server force-closes this connection. The driver stops
+   * waiting on the connection's I/O, which the forced close strands.
+   *
+   * @internal
+   */
+  signal?: AbortSignal;
 }
 /**
  * Server protocol driver contract for HTTP/1 and HTTP/2.

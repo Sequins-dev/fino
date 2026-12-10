@@ -205,10 +205,12 @@ describe('CLI commands: run', () => {
     );
   });
   it('reports shutdown hook failure when the script succeeds', async (t) => {
-    // Hook injection is private; use the test bootstrap while retaining the
-    // real CLI shutdown path and its exit/error precedence assertions.
+    // Hook injection is private; `fino bench` imports the fixture into the
+    // CLI's own Realm with internal imports allowed, so the real CLI shutdown
+    // path and its exit/error precedence run. (`fino test` now runs each
+    // file in its own test Realm, whose shutdown it reports itself.)
     const { stdout, stderr, result } = await runCli([
-      'test',
+      'bench',
       './tests/fixtures/shutdown-hook-fails.ts',
     ]);
     t.equal(result.code, 1, 'shutdown-only failure exits nonzero');
@@ -217,15 +219,11 @@ describe('CLI commands: run', () => {
   });
   it('keeps the script failure primary when shutdown also fails', async (t) => {
     const { stdout, stderr, result } = await runCli([
-      'test',
+      'bench',
       './tests/fixtures/script-and-shutdown-fail.ts',
     ]);
     const output = stdout + stderr;
     t.equal(result.code, 1, 'script failure exits nonzero');
-    t.ok(
-      stdout.includes('script-and-shutdown-fail.ts failed to load or run'),
-      'the failing file is reported as a failed test',
-    );
     t.ok(output.includes('primary script failure'), 'the primary script failure is reported');
     t.ok(
       !output.includes('secondary shutdown failure'),

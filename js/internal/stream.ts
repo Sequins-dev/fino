@@ -1890,15 +1890,19 @@ export class FdReader extends BufferedBytesReader {
    *
    * @param fd POSIX file descriptor to read from.
    * @param onClose Cleanup callback invoked by `close()`.
+   * @param ownsFd Reports whether `fd` still belongs to this reader's owner.
+   *   Once the owner closes the descriptor its number can be reused by another
+   *   socket, so readiness watches are only withdrawn while this is true.
    * @internal
    */
-  constructor(fd: number, onClose: () => void | Promise<void>) {
+  constructor(fd: number, onClose: () => void | Promise<void>, ownsFd: () => boolean = () => true) {
     super(async () => {
-      loop.removeRead(fd);
+      if (ownsFd()) loop.removeRead(fd);
       this.#cancelPendingRead?.();
       await onClose();
     });
     this.#fd = fd;
+    this.#ownsFd = ownsFd;
     const flags = lib.symbols.fcntl(fd, F_GETFL, 0) as number;
     this.#readBeforeReady = os === 'linux' && flags >= 0 && (flags & O_NONBLOCK) !== 0;
     const statBuf = new ArrayBuffer(256);
@@ -1927,6 +1931,7 @@ export class FdReader extends BufferedBytesReader {
   get fd(): number {
     return this.#fd;
   }
+  #ownsFd: () => boolean;
   /** Wait for readability while allowing close or abort to settle the watch. */
   #waitReadable(signal?: AbortSignal | null): Promise<number | null> {
     return new Promise<number | null>((resolve, reject) => {
@@ -1936,7 +1941,7 @@ export class FdReader extends BufferedBytesReader {
         if (settled) return;
         settled = true;
         this.#cancelPendingRead = null;
-        loop.removeRead(this.#fd);
+        if (this.#ownsFd()) loop.removeRead(this.#fd);
         cleanup();
         reject(signal?.reason);
       };
@@ -1952,13 +1957,25 @@ export class FdReader extends BufferedBytesReader {
         onAbort();
         return;
       }
-      void loop.readable(this.#fd).then((available) => {
-        if (settled) return;
-        settled = true;
-        this.#cancelPendingRead = null;
-        cleanup();
-        resolve(available);
-      });
+      void loop.readable(this.#fd).then(
+        (available) => {
+          if (settled) return;
+          settled = true;
+          this.#cancelPendingRead = null;
+          cleanup();
+          resolve(available);
+        },
+        (error: unknown) => {
+          // This reader's own close or abort withdrew it (already settled), or
+          // the descriptor's owner did: either way the descriptor is gone.
+          if (settled) return;
+          settled = true;
+          this.#cancelPendingRead = null;
+          cleanup();
+          if (error instanceof loop.ReadinessWithdrawnError) resolve(null);
+          else reject(error);
+        },
+      );
     });
   }
   /**
@@ -2756,12 +2773,25 @@ export abstract class BufferedBytesWriter extends BytesWriter {
 // instead of scatter-gather writev(2). 64 KiB covers all normal HTTP responses.
 const COALESCE_LIMIT = 65536;
 /**
+ * Descriptor byte transfer used by {@link FdWriter}: `write(2)` and, optionally,
+ * `writev(2)` semantics. Without `writev`, large vectored writes are coalesced.
+ *
+ * @internal
+ */
+export interface FdWriterIo {
+  readonly symbols: {
+    write(fd: number, buffer: Uint8Array, length: number): number | bigint;
+    writev?(fd: number, iov: ArrayBuffer, count: number): number | bigint;
+  };
+}
+/**
  * Buffered writer backed by a POSIX file descriptor.
  *
  * `FdWriter` borrows the descriptor; the `onClose` callback owns descriptor
  * cleanup. Normal flushing uses libc `write(2)` and waits for runtime
  * writability on EAGAIN. `writev()` coalesces small batches and uses
- * scatter/gather `writev(2)` for large batches.
+ * scatter/gather `writev(2)` for large batches. `io` supplies the byte
+ * transfer; it defaults to the `internal:io/stream` family.
  *
  * ```js
  * import { FdWriter } from 'fino:stream';
@@ -2863,6 +2893,9 @@ export class FdWriter extends BufferedBytesWriter {
    * @internal
    */
   #cursors = new Int32Array(MAX_IOV);
+  // Descriptor byte transfer: the stream family, or the stdio family for the
+  // standard output writers so a virtual stdout receives their bytes.
+  #io: FdWriterIo;
   /**
    * Create a writer for an existing file descriptor.
    *
@@ -2878,11 +2911,13 @@ export class FdWriter extends BufferedBytesWriter {
    *
    * @param fd POSIX file descriptor to write to.
    * @param onClose Cleanup callback invoked by `close()`.
+   * @param io Byte transfer for `fd`; defaults to the `internal:io/stream` family.
    * @internal
    */
-  constructor(fd: number, onClose: () => void | Promise<void>) {
+  constructor(fd: number, onClose: () => void | Promise<void>, io: FdWriterIo = lib) {
     super(onClose);
     this.#fd = fd;
+    this.#io = io;
   }
   /**
    * Raw borrowed file descriptor.
@@ -2923,7 +2958,7 @@ export class FdWriter extends BufferedBytesWriter {
     let off = 0;
     while (off < pending.byteLength) {
       const slice = off === 0 ? pending : pending.subarray(off);
-      const n = lib.symbols.write(this.#fd, slice, slice.byteLength) as number;
+      const n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
       if (n > 0) {
         off += n;
         continue;
@@ -2952,7 +2987,7 @@ export class FdWriter extends BufferedBytesWriter {
     let off = 0;
     while (off < buf.byteLength) {
       const slice = off === 0 ? buf : buf.subarray(off);
-      const n = lib.symbols.write(this.#fd, slice, slice.byteLength) as number;
+      const n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
       if (n > 0) {
         off += n;
         continue;
@@ -2992,7 +3027,8 @@ export class FdWriter extends BufferedBytesWriter {
       return Promise.reject(new Error(`writev: too many vectors (max ${MAX_IOV})`));
     let totalLen = 0;
     for (let i = 0; i < count; i++) totalLen += vecs[i]!.byteLength;
-    if (totalLen <= COALESCE_LIMIT) {
+    const gather = this.#io.symbols.writev;
+    if (totalLen <= COALESCE_LIMIT || gather === undefined) {
       // Fast path: accumulate synchronously into the coalesce buffer — no Promises
       // until the buffer is full and a flush is needed (rare for typical responses),
       // or until another caller already holds the writer.
@@ -3021,7 +3057,7 @@ export class FdWriter extends BufferedBytesWriter {
           iovcnt++;
         }
         if (iovcnt === 0) break;
-        const n = lib.symbols.writev(this.#fd, this.#iovBuf, iovcnt) as number;
+        const n = Number(gather(this.#fd, this.#iovBuf, iovcnt));
         if (n < 0) {
           if (getErrno() === EAGAIN) {
             await loop.writable(this.#fd);
@@ -3621,5 +3657,122 @@ export class UnboundedChannel<T> extends Channel<T> {
   /** Create an empty unbounded channel, optionally with a custom `size()` for `queuedSize`. */
   constructor(options: Omit<ChannelOptions<T>, 'highWaterMark'> = {}) {
     super({ ...options, highWaterMark: Infinity });
+  }
+}
+/** Pull side of a source drained by `ReadAhead`: a stream reader's `read()`/`cancel()`. */
+export interface ReadAheadSource<T> {
+  read(): Promise<{ done: boolean; value?: T }>;
+  cancel(reason?: unknown): unknown;
+}
+/** Bounds and hooks for `ReadAhead`. */
+export interface ReadAheadOptions<T> {
+  /** Maximum queued size, measured by `size`, before the pump waits for a consumer. */
+  highWaterMark: number;
+  /** Measure one value; defaults to counting values. */
+  size?: (value: T) => number;
+  /** Observe each value as it leaves the source, before it is queued. */
+  onValue?: (value: T) => void;
+  /**
+   * Rejects when the source fails out of band, even while no read is pending.
+   * Lets a full `ReadAhead` report the failure without reading further ahead.
+   */
+  failure?: Promise<unknown> | null;
+}
+/**
+ * Bounded eager pump from a pull source into a `Channel`.
+ *
+ * Reads the source ahead of its consumer until `highWaterMark` worth of values
+ * is queued, so the source's end or failure is observed even when nobody is
+ * reading. Once that much is queued the pump stops reading, keeping the
+ * source's backpressure tied to the consumer; a `failure` promise still
+ * reports the source failing then. `settled` resolves once the source has ended, failed, or been
+ * cancelled; queued values remain readable afterward and a source failure is
+ * delivered to the consumer after them. `cancel()` drops queued values, cancels
+ * the source (resolving a pending read), and makes later receives reject with
+ * `reason` or end cleanly without one.
+ *
+ * ```ts no_run
+ * import { ReadAhead } from 'internal:stream';
+ *
+ * const ahead = new ReadAhead(stream.getReader(), { highWaterMark: 1 << 20, size: (c) => c.byteLength });
+ * void ahead.settled.then(() => console.log('source finished'));
+ * for (let r = await ahead.receive(); !r.done; r = await ahead.receive()) use(r.value);
+ * ```
+ */
+export class ReadAhead<T> {
+  readonly #source: ReadAheadSource<T>;
+  readonly #channel: Channel<T>;
+  readonly #onValue: ((value: T) => void) | null;
+  readonly #settled = Promise.withResolvers<void>();
+  #state: 'pumping' | 'ended' | 'failed' | 'cancelled' = 'pumping';
+  /** Start pumping `source` immediately. */
+  constructor(source: ReadAheadSource<T>, options: ReadAheadOptions<T>) {
+    this.#source = source;
+    this.#channel = new Channel<T>({
+      highWaterMark: options.highWaterMark,
+      ...(options.size === undefined ? {} : { size: options.size }),
+    });
+    this.#onValue = options.onValue ?? null;
+    options.failure?.then(undefined, (error: unknown) => {
+      if (this.#state !== 'pumping') return;
+      this.#finish('failed', error instanceof Error ? error : new Error(String(error)));
+    });
+    void this.#pump();
+  }
+  /** `'pumping'` until the source ends, fails, or is cancelled. */
+  get state(): 'pumping' | 'ended' | 'failed' | 'cancelled' {
+    return this.#state;
+  }
+  /** Resolves once the source has ended, failed, or been cancelled; never rejects. */
+  get settled(): Promise<void> {
+    return this.#settled.promise;
+  }
+  /** Size of the values queued and not yet received. */
+  get queuedSize(): number {
+    return this.#channel.queuedSize;
+  }
+  async #pump(): Promise<void> {
+    try {
+      while (this.#state === 'pumping') {
+        const result = await this.#source.read();
+        if (this.#state !== 'pumping') return;
+        if (result.done) {
+          this.#finish('ended');
+          return;
+        }
+        const value = result.value as T;
+        this.#onValue?.(value);
+        await this.#channel.send(value);
+      }
+    } catch (error) {
+      if (this.#state !== 'pumping') return;
+      this.#finish('failed', error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+  #finish(state: 'ended' | 'failed', error?: Error): void {
+    this.#state = state;
+    this.#channel.close(error);
+    this.#settled.resolve();
+  }
+  /** Receive the next queued value, waiting for the source when none is queued. */
+  receive(): Promise<ReadResult<T>> {
+    return this.#channel.receive();
+  }
+  /**
+   * Stop pumping, drop queued values, and cancel the source. Idempotent.
+   *
+   * The returned promise settles once the source's own cancellation has, and
+   * never rejects; the source is cancelled only while it is still being pumped.
+   */
+  async cancel(reason?: Error): Promise<void> {
+    if (this.#state === 'cancelled') return;
+    const pumping = this.#state === 'pumping';
+    this.#state = 'cancelled';
+    this.#channel.cancel(reason);
+    this.#settled.resolve();
+    if (!pumping) return;
+    try {
+      await this.#source.cancel(reason);
+    } catch (_) {}
   }
 }

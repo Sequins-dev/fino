@@ -503,13 +503,24 @@ fn rule(pattern: ImportPattern, directive: ImportDirective) -> ImportRule {
     }
 }
 
+const STDIO: &str = "internal:io/stdio";
+const VIRTUAL_STDIO: &str = "internal:runtime/virtual-stdio";
+
 /// The entry, leading rules, authority and family-source allowance a recipe
 /// stands for.
 fn recipe_parts(recipe: EntryRecipe) -> (String, Vec<ImportRule>, EntryAuthority, bool) {
     match recipe {
+        // Test Realms get virtual standard output (see
+        // `internal:runtime/virtual-stdio`'s `virtualStdioRules`), which the
+        // Realms they create inherit.
         EntryRecipe::TestWorker => (
             "internal:test-worker".to_string(),
-            Vec::new(),
+            vec![rule(
+                ImportPattern::Exact(STDIO.to_string()),
+                ImportDirective::Remap {
+                    target: VIRTUAL_STDIO.to_string(),
+                },
+            )],
             EntryAuthority::TestWorker,
             false,
         ),
@@ -521,6 +532,13 @@ fn recipe_parts(recipe: EntryRecipe) -> (String, Vec<ImportRule>, EntryAuthority
                     ImportDirective::Inherit,
                 ),
                 rule(ImportPattern::Exact(entry), ImportDirective::Inherit),
+                // Virtual standard output only if the simulating Realm has it;
+                // otherwise this clips to the parent's block, which builtins
+                // pass, and the guest writes the host descriptors.
+                rule(
+                    ImportPattern::Exact(STDIO.to_string()),
+                    ImportDirective::Inherit,
+                ),
             ];
             for family in sim_families() {
                 rules.push(rule(
@@ -946,6 +964,15 @@ mod tests {
         assert_eq!(entry, "internal:sim/guest");
         assert_eq!(authority, EntryAuthority::SimGuest);
         assert!(rules.len() > 3);
+        assert!(rules.iter().any(
+            |rule| rule.pattern == ImportPattern::Exact(STDIO.to_string())
+                && matches!(rule.directive, ImportDirective::Inherit)
+        ));
+        let (_, worker, _, _) = recipe_parts(EntryRecipe::TestWorker);
+        assert!(matches!(
+            resolve_directive(&worker, None, STDIO),
+            Some(ImportDirective::Remap { target }) if target == VIRTUAL_STDIO
+        ));
         assert!(rules.iter().any(|rule| matches!(
             &rule.directive,
             ImportDirective::Remap { target } if target == "internal:guest/io/file"

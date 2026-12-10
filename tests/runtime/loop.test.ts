@@ -7,6 +7,8 @@ import * as backend from 'internal:runtime/loop-backend';
 import * as fileBindings from 'internal:file/bindings';
 import { timespecParts } from 'internal:runtime/clock';
 import * as sock from 'fino:net/socket';
+import { FdReader } from 'fino:stream';
+import { pid } from 'fino:process';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decodeUtf8 = (b: ArrayBuffer | ArrayBufferView): string => new TextDecoder().decode(b);
 const NOTE_WRITE = 2;
@@ -235,6 +237,55 @@ describe('Basic operations', () => {
     t.equal(loop.alive(), baselineAlive, 'cleanup restores the baseline liveness state');
   });
 });
+describe('onNextTurn', () => {
+  it('runs at the next turn start, after earlier reactions and before new events', async (t) => {
+    const base = loop._activeHandleCounts().referencedTimers;
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    // Armed first, so this continuation resumes before the interval re-arms.
+    const first = loop.timeout(5);
+    // Each tick re-arms, then stalls past the period, so the interval is due
+    // again in every turn: a sample taken after a turn's dispatch would find
+    // it fired and not yet re-armed.
+    const id = setInterval(() => queueMicrotask(() => Atomics.wait(cell, 0, 0, 20)), 5);
+    try {
+      Atomics.wait(cell, 0, 0, 20);
+      await first;
+      const order: string[] = [];
+      let atTurnStart = -1;
+      loop.onNextTurn(() => {
+        order.push('turn start');
+        atTurnStart = loop._activeHandleCounts().referencedTimers - base;
+      });
+      await loop
+        .timeout(0)
+        .unref()
+        .then(() => order.push('timer'));
+      t.deepEqual(order, ['turn start', 'timer'], 'the callback runs before the turn dispatches');
+      t.equal(atTurnStart, 1, 'the re-armed interval is counted');
+    } finally {
+      clearInterval(id);
+    }
+  });
+  it('reports a throwing callback and still runs the rest', async (t) => {
+    const reported: unknown[] = [];
+    const global = globalThis as { reportError?: ((error: unknown) => void) | undefined };
+    const original = global.reportError;
+    global.reportError = (error) => reported.push(error);
+    try {
+      const ran: string[] = [];
+      loop.onNextTurn(() => {
+        throw new Error('callback failed');
+      });
+      loop.onNextTurn(() => ran.push('second'));
+      await loop.timeout(0);
+      t.deepEqual(ran, ['second'], 'the next callback still runs');
+      t.equal(reported.length, 1);
+      t.match(String(reported[0]), /callback failed/);
+    } finally {
+      global.reportError = original;
+    }
+  });
+});
 describe('I/O watchers', () => {
   it('readable() resolves when fd has data', (t) => {
     const { fd: server, port } = listenOnEphemeralPort();
@@ -300,14 +351,81 @@ describe('I/O watchers', () => {
     sock.close(client);
     sock.close(server);
   });
-  it('removeRead cancels a pending watch silently', (t) => {
+  it('removeRead settles a pending readable() waiter with ReadinessWithdrawnError', (t) => {
     const { fd: server } = listenOnEphemeralPort();
-    const p = loop.readable(server);
-    loop.removeRead(server);
-    t.ok(p instanceof Promise, 'readable() returned a Promise');
-    sock.close(server);
+    const readsBefore = loop._activeHandleCounts().reads;
+    let outcome: unknown = 'pending';
+    loop.readable(server).then(
+      () => {
+        outcome = 'resolved';
+      },
+      (error: unknown) => {
+        outcome = error;
+      },
+    );
+    try {
+      loop.removeRead(server);
+      loop.removeRead(server);
+      wait(Promise.resolve());
+      t.ok(outcome instanceof loop.ReadinessWithdrawnError, 'the waiter rejects, not hangs');
+      t.equal((outcome as Error).name, 'AbortError');
+      t.equal(loop._activeHandleCounts().reads, readsBefore, 'no read watch is left registered');
+    } finally {
+      sock.close(server);
+    }
+  });
+  it('a pending FdReader read wakes promptly when its descriptor is withdrawn', async (t) => {
+    const { server, client, peer } = connectedPair();
+    const reader = new FdReader(peer, () => {});
+    try {
+      const pending = reader.read();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      loop.removeRead(peer);
+      const result = await Promise.race([
+        pending,
+        new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 1_000)),
+      ]);
+      t.notEqual(result, 'hung', 'the read settles');
+      t.equal((result as { done: boolean }).done, true, 'and reports end of stream');
+    } finally {
+      await reader.close();
+      closeAll(client, server, peer);
+    }
+  });
+  it(
+    'removeProc settles a pending proc() waiter with ReadinessWithdrawnError',
+    { skip: !fileBindings.isDarwin && 'proc() is macOS-only' },
+    async (t) => {
+      const procsBefore = loop._activeHandleCounts().procs;
+      // This process stays alive, so only the withdrawal can settle the watch.
+      const exited = loop.proc(pid);
+      loop.removeProc(pid);
+      const outcome = await Promise.race([
+        exited.then(
+          () => 'resolved',
+          (error: unknown) => error,
+        ),
+        new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 1_000)),
+      ]);
+      t.ok(outcome instanceof loop.ReadinessWithdrawnError, 'the waiter rejects, not hangs');
+      t.equal(loop._activeHandleCounts().procs, procsBefore, 'no proc watch is left registered');
+    },
+  );
+  it('readableOrAbort rejects when another owner withdraws the watch', async (t) => {
+    const { fd: server } = listenOnEphemeralPort();
+    try {
+      const ready = loop.readableOrAbort(server);
+      loop.removeRead(server);
+      await t.rejects(
+        () => ready,
+        (error) => error instanceof loop.ReadinessWithdrawnError,
+      );
+    } finally {
+      sock.close(server);
+    }
   });
   it('closing a watched fd cannot wake a recycled fd', (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
     const { fd: stale } = listenOnEphemeralPort();
     let staleResolved = false;
     loop.readable(stale).then(() => {
@@ -317,7 +435,12 @@ describe('I/O watchers', () => {
     const { fd: server, port } = listenOnEphemeralPort();
     try {
       if (server !== stale) {
+        // Another Realm in this process took the number first. The stranded
+        // watch is still this Realm's to release; removal goes by this
+        // Realm's own token or backend, so it cannot touch the new owner.
+        loop.removeRead(stale);
         t.ok(true, 'platform did not immediately recycle the watched fd');
+        t.equal(loop._activeHandleCounts().reads, readsBefore, 'stranded watch released');
         return;
       }
       let currentResolved = false;
@@ -344,6 +467,21 @@ describe('I/O watchers', () => {
     }
     wait(Promise.resolve());
     t.equal(staleResolved, false, 'closed fd watch stayed unsettled');
+    t.equal(loop._activeHandleCounts().reads, readsBefore, 'no read watch left behind');
+  });
+  it('closing a watched fd strands its watch until removeRead releases it', (t) => {
+    const readsBefore = loop._activeHandleCounts().reads;
+    const { fd: stale } = listenOnEphemeralPort();
+    let staleResolved = false;
+    loop.readable(stale).then(() => {
+      staleResolved = true;
+    });
+    sock.close(stale);
+    t.equal(loop._activeHandleCounts().reads, readsBefore + 1, 'close alone keeps the watch live');
+    loop.removeRead(stale);
+    t.equal(loop._activeHandleCounts().reads, readsBefore, 'removeRead after close releases it');
+    wait(Promise.resolve());
+    t.equal(staleResolved, false, 'released watch stayed unsettled');
   });
   it('readable() replacement resolves only the newest pending watch', (t) => {
     const { server, client, peer } = connectedPair();
@@ -398,7 +536,7 @@ describe('I/O watchers', () => {
       closeAll(client, server);
     }
   });
-  it('removeWrite is idempotent for pending and absent watches', (t) => {
+  it('removeWrite is idempotent for pending and absent watches', async (t) => {
     const { fd: server, port } = listenOnEphemeralPort();
     const client = sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0);
     sock.setNonblocking(client);
@@ -411,7 +549,11 @@ describe('I/O watchers', () => {
       const pending = loop.writable(client);
       loop.removeWrite(client);
       loop.removeWrite(client);
-      t.ok(pending instanceof Promise, 'writable() returned a Promise before cancellation');
+      await t.rejects(
+        () => pending,
+        (error) => error instanceof loop.ReadinessWithdrawnError,
+        'the withdrawn writable() waiter rejects instead of hanging',
+      );
     } finally {
       closeAll(client, server);
     }

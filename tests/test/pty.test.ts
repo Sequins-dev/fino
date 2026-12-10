@@ -79,14 +79,12 @@ describe('fino:test/pty', () => {
           new RegExp(`child ${pty.pid}: exited with code 13; output bytes: [1-9]`),
           'timeout distinguishes an exited child from a running child with no output',
         );
-        const started = performance.now();
+        // Ignoring timeoutMs would report the 5000ms default.
         await t.rejects(
           () => pty.waitFor(() => false, { timeoutMs: 1 }),
-          /exited with code 13/,
+          /waitFor timed out after 1ms; child \d+: exited with code 13/,
           'waitFor accepts the canonical timeoutMs option',
         );
-        // Ignoring timeoutMs would fall back to the 5000ms default.
-        t.ok(performance.now() - started < 2_500, 'the timeoutMs deadline applied');
         t.equal(await pty.waitExit({ timeoutMs: 1_000 }), 13, 'waitExit accepts timeoutMs');
       },
     );
@@ -133,13 +131,31 @@ await new Promise(() => {});
       `import { writeStdout } from 'fino:tty';\nsetInterval(() => void writeStdout('.'), 5);\n`,
       async (pty) => {
         await pty.waitFor((term) => screenIncludes(term, '.'), { timeout: 30_000 });
-        const started = performance.now();
+        // The wait checks its predicate once per round. Count the rounds that
+        // begin after its deadline, rather than the time they take, which a
+        // stalled Realm stretches. One settles output already in flight and
+        // one rejects; a wait that kept settling while output arrived would
+        // keep checking.
+        let deadline = Infinity;
+        let lateChecks = 0;
+        const wait = pty.waitFor(
+          () => {
+            if (Date.now() >= deadline && ++lateChecks > 2) {
+              throw new Error(`waitFor kept checking ${lateChecks} rounds past its deadline`);
+            }
+            return false;
+          },
+          { timeout: 100 },
+        );
+        // Read after the wait has set its own deadline, so this one is no
+        // earlier and every round counted here began past the wait's deadline.
+        deadline = Date.now() + 100;
         await t.rejects(
-          () => pty.waitFor(() => false, { timeout: 100 }),
+          () => wait,
           /waitFor timed out after 100ms; child \d+: running/,
           'continuous output does not hold a failing wait open',
         );
-        t.ok(performance.now() - started < 5000, 'the wait ends near its deadline');
+        t.ok(lateChecks <= 2, `rounds after the deadline: ${lateChecks}`);
       },
     );
   });

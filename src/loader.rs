@@ -238,6 +238,11 @@ static BUILTINS: &[BuiltinEntry] = &[
     ),
     source_builtin!("internal:test-worker", "internal/test-worker"),
     source_builtin!("internal:test-ordering", "internal/test-ordering"),
+    source_builtin!("internal:json-array-stream", "internal/json-array-stream"),
+    source_builtin!(
+        "internal:runtime/virtual-stdio",
+        "internal/runtime/virtual-stdio"
+    ),
     source_builtin!("internal:tooling/files", "internal/tooling/files"),
     source_builtin!("internal:tooling/format", "internal/tooling/format"),
     source_builtin!("internal:tooling/lint", "internal/tooling/lint"),
@@ -390,6 +395,7 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:io/file", "internal/io/file"),
     source_builtin!("internal:io/watch", "internal/io/watch"),
     source_builtin!("internal:io/stream", "internal/io/stream"),
+    source_builtin!("internal:io/stdio", "internal/io/stdio"),
     source_builtin!("internal:io/socket", "internal/io/socket"),
     source_builtin!("internal:io/terminal", "internal/io/terminal"),
     source_builtin!("internal:io/cwd", "internal/io/cwd"),
@@ -658,6 +664,7 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/net/http/conditional"
     ),
     source_builtin!("internal:net/http/mime", "internal/net/http/mime"),
+    source_builtin!("internal:net/http/drain", "internal/net/http/drain"),
     source_builtin!(
         "internal:net/http/server-telemetry",
         "internal/net/http/server-telemetry"
@@ -1110,8 +1117,20 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/blas", "internal/tensor/blas"),
     source_builtin!("internal:tensor/quant-wasm", "internal/tensor/quant-wasm"),
     source_builtin!("internal:tensor/cpu-simd", "internal/tensor/cpu-simd"),
+    source_builtin!("internal:tensor/attention", "internal/tensor/attention"),
+    source_builtin!(
+        "internal:tensor/attention-reference",
+        "internal/tensor/attention-reference"
+    ),
+    source_builtin!(
+        "internal:tensor/attention-wasm",
+        "internal/tensor/attention-wasm"
+    ),
     source_builtin!("internal:wasm/writer", "internal/wasm/writer"),
     source_builtin!("internal:wasm/arena", "internal/wasm/arena"),
+    source_builtin!("internal:wasm/pool-protocol", "internal/wasm/pool-protocol"),
+    source_builtin!("internal:wasm/pool", "internal/wasm/pool"),
+    source_builtin!("internal:wasm/pool-worker", "internal/wasm/pool-worker"),
     source_builtin!("internal:tensor/conformance", "internal/tensor/conformance"),
     source_builtin!(
         "internal:tensor/nn/parameter",
@@ -1141,6 +1160,9 @@ static BUILTINS: &[BuiltinEntry] = &[
     source_builtin!("internal:tensor/safetensors", "internal/tensor/safetensors"),
     source_builtin!("internal:tensor/io", "internal/tensor/io"),
     source_builtin!("internal:tensor/checkpoint", "internal/tensor/checkpoint"),
+    source_builtin!("internal:llm/errors", "internal/llm/errors"),
+    source_builtin!("internal:llm/files", "internal/llm/files"),
+    source_builtin!("internal:llm/hf", "internal/llm/hf"),
     source_builtin!("internal:kernel/interpret", "internal/kernel/interpret"),
     source_builtin!(
         "internal:kernel/templates",
@@ -1213,6 +1235,15 @@ static BUILTINS: &[BuiltinEntry] = &[
         "internal/format/gguf/container"
     ),
     source_builtin!("internal:format/gguf/quants", "internal/format/gguf/quants"),
+    source_builtin!("internal:llm/vocab", "internal/llm/vocab"),
+    source_builtin!("internal:llm/spec", "internal/llm/spec"),
+    source_builtin!("internal:llm/registry", "internal/llm/registry"),
+    source_builtin!("internal:llm/gguf-spec", "internal/llm/gguf-spec"),
+    source_builtin!("internal:llm/hf-spec", "internal/llm/hf-spec"),
+    source_builtin!("internal:llm/blocks", "internal/llm/blocks"),
+    source_builtin!("internal:llm/decoder", "internal/llm/decoder"),
+    source_builtin!("internal:llm/llama", "internal/llm/llama"),
+    source_builtin!("internal:llm/generate", "internal/llm/generate"),
     source_builtin!("fino:format/typescript", "format/typescript"),
     source_builtin!("fino:format/toml", "format/toml"),
     source_builtin!("fino:format/xml", "format/xml"),
@@ -2488,7 +2519,6 @@ fn resolve_fs_specifier(
     from: Option<&str>,
 ) -> Option<PathBuf> {
     let path = resolve_fs_path(scope, spec, referrer_dir)?;
-    let url = file_url_from_path(&path);
     // A path and its file URL name the same target. Evaluate them together so
     // an explicit path allow survives a deny-all baseline, while later target
     // denies still cover relative, package and symlink aliases.
@@ -2499,9 +2529,11 @@ fn resolve_fs_specifier(
     };
     match checked {
         Some(path) => Some(path),
+        // Name the specifier as written: the resolved or canonical path could
+        // disclose where a blocked file lives.
         None => throw_none(
             scope,
-            &format!("Import of '{url}' is blocked in this Realm"),
+            &format!("Import of '{spec}' is blocked in this Realm"),
         ),
     }
 }

@@ -830,6 +830,10 @@ describe('Loader — the JavaScript resolver is not trusted', () => {
     );
     const report = inner(t, result);
     t.ok(report.includes('is blocked in this Realm'), `the file stayed blocked: ${report}`);
+    t.ok(
+      report.includes(`'${TARGET.replace(/\.ts$/, '')}'`) && !report.includes('file://'),
+      `the refusal names the specifier as written, not the resolved file: ${report}`,
+    );
   });
 });
 

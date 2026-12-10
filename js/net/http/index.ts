@@ -749,8 +749,11 @@ function _createReader(source: AsyncByteSource) {
             value: rem,
           };
         }
-        // Pull from upstream.
+        // Pull from upstream. A fixed-length body cut short by EOF is
+        // incomplete (RFC 9112 section 8), never a clean end.
         if (!(await pull())) {
+          if (bytesLeft !== null)
+            throw new Error(`Unexpected end of stream with ${bytesLeft} body bytes left`);
           return {
             done: true,
             value: undefined,
@@ -758,6 +761,8 @@ function _createReader(source: AsyncByteSource) {
         }
         const current = buf;
         if (current === null) {
+          if (bytesLeft !== null)
+            throw new Error(`Unexpected end of stream with ${bytesLeft} body bytes left`);
           return {
             done: true,
             value: undefined,
@@ -2293,6 +2298,16 @@ export class Request {
     // When null, #unsafeHeaders mirrors #headers (server path) — the append
     // above is already visible through the _getUnsafeHeader fallback.
     this.#unsafeHeaders?._appendTrusted(normalizedName, normalizedValue);
+  }
+  /**
+   * Give a server-side request its lifetime signal. Server drivers call this
+   * before the handler runs, so `request.signal` aborts when the client
+   * abandons the request or the server force-closes it.
+   *
+   * @internal
+   */
+  _attachSignal(signal: AbortSignal): void {
+    this.#signal = signal;
   }
   /** @internal Return an original constructor header hidden by public request guards. */
   _getUnsafeHeader(name: string): string | null {

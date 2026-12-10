@@ -272,7 +272,8 @@ export class ProcessReadinessController {
           }
           trace(change, 'wake-owner-signalled');
           arm();
-        });
+          // cancel() withdraws the watch, which rejects it.
+        }, loop.ignoreWithdrawn);
       };
       arm();
       return;
@@ -398,7 +399,8 @@ export class ProcessReadinessController {
         udata: change.udata,
         traceId: change.traceId,
       });
-    });
+      // cancel() withdraws a read, write or process watch, which rejects it.
+    }, loop.ignoreWithdrawn);
   }
   /**
    * Snapshot of installed watches, grouped by owning realm.

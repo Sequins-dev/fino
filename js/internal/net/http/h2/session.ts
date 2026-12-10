@@ -41,6 +41,7 @@ import {
   h2Available,
   NGHTTP2_FRAME_TYPE_HEADERS,
   NGHTTP2_FRAME_TYPE_DATA,
+  NGHTTP2_FRAME_TYPE_GOAWAY,
   NGHTTP2_DATA_FLAG_EOF,
   NGHTTP2_DATA_FLAG_NO_END_STREAM,
   NGHTTP2_ERR_DEFERRED,
@@ -54,6 +55,9 @@ import {
   buildNvArray,
   buildSettingsArray,
 } from './bindings.ts';
+// Offsets into nghttp2_goaway, after its 16-byte nghttp2_frame_hd.
+const GOAWAY_LAST_STREAM_ID = 16;
+const GOAWAY_ERROR_CODE = 20;
 /**
  * Re-export helpers for building nghttp2 name/value and settings arrays.
  *
@@ -126,14 +130,20 @@ export interface H2StreamCallbacks {
    * Called after nghttp2 receives a complete frame.
    *
    * `frameType` and `frameFlags` are the raw nghttp2 numeric values for the
-   * completed frame.
+   * completed frame. For GOAWAY, `goaway` carries the peer's last-stream-id
+   * and error code; streams at or below that id may still complete.
    *
    * ```ts
    * const callbacks = { onBeginHeaders() {}, onHeader() {}, onFrameRecv(streamId, frameType, frameFlags) { void streamId; void frameType; void frameFlags; }, onDataChunk() {}, onStreamClose() {} };
    * callbacks.onFrameRecv(1, 0x01, 0x04);
    * ```
    */
-  onFrameRecv(streamId: number, frameType: number, frameFlags: number): void;
+  onFrameRecv(
+    streamId: number,
+    frameType: number,
+    frameFlags: number,
+    goaway?: { lastStreamId: number; errorCode: number },
+  ): void;
   /**
    * Called for one received DATA chunk.
    *
@@ -311,6 +321,15 @@ export class Nghttp2Session {
    * @internal
    */
   #closed = false;
+  /**
+   * Number of native nghttp2 calls currently on the stack. nghttp2 invokes JS
+   * callbacks from inside `mem_recv2`/`mem_send2`; a callback that closes the
+   * session must not free it (or the trampolines it is executing through)
+   * until the outermost native call returns.
+   */
+  #nativeDepth = 0;
+  /** Set when `close()` ran during a native call and the free was deferred. */
+  #freePending = false;
   // Shared nghttp2_data_provider2 struct (16 bytes) - held alive for submit calls.
   /**
    * Private property `#dpBuf` used by `Nghttp2Session`.
@@ -601,7 +620,16 @@ export class Nghttp2Session {
         _userData: ArrayBuffer,
       ) {
         const { streamId, type, flags } = readFrameHd(frame);
-        cb.onFrameRecv(streamId, type, flags);
+        if (type === NGHTTP2_FRAME_TYPE_GOAWAY) {
+          // nghttp2_goaway: the 16-byte frame header, then int32
+          // last_stream_id and uint32 error_code.
+          cb.onFrameRecv(streamId, type, flags, {
+            lastStreamId: Pointer.readI32(frame, GOAWAY_LAST_STREAM_ID) as number,
+            errorCode: Pointer.readU32(frame, GOAWAY_ERROR_CODE) as number,
+          });
+        } else {
+          cb.onFrameRecv(streamId, type, flags);
+        }
         return 0;
       },
     );
@@ -783,16 +811,21 @@ export class Nghttp2Session {
    */
   recv(bytes: Uint8Array): number {
     if (this.#closed) return 0;
-    const n = sym!.nghttp2_session_mem_recv2(
-      this.#sessionHandle,
-      Pointer.of(bytes),
-      bytes.byteLength,
-    ) as number;
-    while (this.#pendingConsumedData.length > 0) {
-      const [streamId, size] = this.#pendingConsumedData.shift()!;
-      sym!.nghttp2_session_consume(this.#sessionHandle, streamId, size);
+    this.#nativeDepth++;
+    try {
+      const n = sym!.nghttp2_session_mem_recv2(
+        this.#sessionHandle,
+        Pointer.of(bytes),
+        bytes.byteLength,
+      ) as number;
+      while (!this.#closed && this.#pendingConsumedData.length > 0) {
+        const [streamId, size] = this.#pendingConsumedData.shift()!;
+        sym!.nghttp2_session_consume(this.#sessionHandle, streamId, size);
+      }
+      return n;
+    } finally {
+      this.#leaveNative();
     }
-    return n;
   }
   /**
    * Drain pending outgoing bytes from the session.
@@ -811,14 +844,19 @@ export class Nghttp2Session {
   flush(): Uint8Array | null {
     if (this.#closed) return null;
     const outPtrHandle = new ArrayBuffer(8);
-    const nBytes = sym!.nghttp2_session_mem_send2(
-      this.#sessionHandle,
-      Pointer.of(outPtrHandle),
-    ) as number;
-    if (nBytes <= 0) {
-      return null;
+    this.#nativeDepth++;
+    try {
+      const nBytes = sym!.nghttp2_session_mem_send2(
+        this.#sessionHandle,
+        Pointer.of(outPtrHandle),
+      ) as number;
+      // A callback may have closed the session; the output buffer belongs to
+      // it and is released with it, so copy before the deferred free runs.
+      if (nBytes <= 0) return null;
+      return Pointer.copyFrom(outPtrHandle, nBytes) as Uint8Array;
+    } finally {
+      this.#leaveNative();
     }
-    return Pointer.copyFrom(outPtrHandle, nBytes) as Uint8Array;
   }
   /**
    * Return whether nghttp2 wants the caller to write bytes.
@@ -833,6 +871,7 @@ export class Nghttp2Session {
    * ```
    */
   wantWrite(): boolean {
+    if (this.#closed) return false;
     return (sym!.nghttp2_session_want_write(this.#sessionHandle) as number) !== 0;
   }
   /**
@@ -848,6 +887,7 @@ export class Nghttp2Session {
    * ```
    */
   wantRead(): boolean {
+    if (this.#closed) return false;
     return (sym!.nghttp2_session_want_read(this.#sessionHandle) as number) !== 0;
   }
   // ---------------------------------------------------------------------------
@@ -867,6 +907,7 @@ export class Nghttp2Session {
    * ```
    */
   submitSettings(settings: Array<[number, number]>): void {
+    this.#assertOpen('submitSettings');
     const buf = buildSettingsArray(settings);
     const rc = sym!.nghttp2_submit_settings(
       this.#sessionHandle,
@@ -890,6 +931,7 @@ export class Nghttp2Session {
    * ```
    */
   submitResponse(streamId: number, headers: Array<[string, string]>, hasBody: boolean): void {
+    this.#assertOpen('submitResponse');
     const { buf, nv } = buildNvArray(headers);
     const dpPtr = hasBody ? Pointer.of(this.#dpBuf) : null;
     const rc = sym!.nghttp2_submit_response2(
@@ -915,6 +957,7 @@ export class Nghttp2Session {
    * ```
    */
   submitRequest(headers: Array<[string, string]>, hasBody: boolean): number {
+    this.#assertOpen('submitRequest');
     const { buf, nv } = buildNvArray(headers);
     const dpPtr = hasBody ? Pointer.of(this.#dpBuf) : null;
     const streamId = sym!.nghttp2_submit_request2(
@@ -941,6 +984,7 @@ export class Nghttp2Session {
    * ```
    */
   submitTrailer(streamId: number, trailers: Array<[string, string]>): void {
+    this.#assertOpen('submitTrailer');
     const { buf, nv } = buildNvArray(trailers);
     const rc = sym!.nghttp2_submit_trailer(
       this.#sessionHandle,
@@ -963,6 +1007,7 @@ export class Nghttp2Session {
    * ```
    */
   submitGoaway(lastStreamId: number, errorCode: number): void {
+    if (this.#closed) return;
     sym!.nghttp2_submit_goaway(this.#sessionHandle, 0, lastStreamId, errorCode, null, 0);
   }
   /**
@@ -978,6 +1023,7 @@ export class Nghttp2Session {
    * ```
    */
   submitRstStream(streamId: number, errorCode: number): void {
+    if (this.#closed) return;
     sym!.nghttp2_submit_rst_stream(this.#sessionHandle, 0, streamId, errorCode);
   }
   /**
@@ -999,6 +1045,7 @@ export class Nghttp2Session {
    * ```
    */
   upgradeFromH1(settingsPayload: Uint8Array, headRequest: boolean): void {
+    this.#assertOpen('upgradeFromH1');
     const settingsPtr = settingsPayload.byteLength > 0 ? Pointer.of(settingsPayload) : null;
     const rc = sym!.nghttp2_session_upgrade2(
       this.#sessionHandle,
@@ -1022,6 +1069,7 @@ export class Nghttp2Session {
    * ```
    */
   resumeData(streamId: number): void {
+    if (this.#closed) return;
     sym!.nghttp2_session_resume_data(this.#sessionHandle, streamId);
   }
   // ---------------------------------------------------------------------------
@@ -1091,7 +1139,10 @@ export class Nghttp2Session {
    * Free the native nghttp2 session and close all FFI callbacks.
    *
    * The method is idempotent. After close, `recv()` returns `0`, `flush()`
-   * returns `null`, and submit operations must no longer be called.
+   * returns `null`, `wantWrite()`/`wantRead()` return `false`, GOAWAY,
+   * RST_STREAM and resume requests are ignored, and other submit operations
+   * throw. A close requested from inside an nghttp2 callback defers the native
+   * free until the outermost `recv()`/`flush()` returns.
    *
    * ```ts no_run
    * import { Nghttp2Session } from 'internal:net/http/h2/session';
@@ -1102,15 +1153,31 @@ export class Nghttp2Session {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    sym!.nghttp2_session_del(this.#sessionHandle);
-    for (const cb of this.#callbacks) cb.close();
-    this.#callbacks.length = 0;
+    if (this.#nativeDepth > 0) this.#freePending = true;
+    else this.#free();
     for (const waiters of this.#streamDataWaiters.values()) {
       for (const waiter of waiters) waiter.reject(new Error('nghttp2 session closed'));
     }
     this.#streamDataWaiters.clear();
     this.#streamDataSlots.clear();
     this.#pendingConsumedData.length = 0;
+  }
+  /** Leave one native call and run a free deferred by `close()`. */
+  #leaveNative(): void {
+    this.#nativeDepth--;
+    if (this.#nativeDepth === 0 && this.#freePending) {
+      this.#freePending = false;
+      this.#free();
+    }
+  }
+  /** Release the native session and its callbacks; runs exactly once. */
+  #free(): void {
+    sym!.nghttp2_session_del(this.#sessionHandle);
+    for (const cb of this.#callbacks) cb.close();
+    this.#callbacks.length = 0;
+  }
+  #assertOpen(op: string): void {
+    if (this.#closed) throw new Error(`nghttp2 session closed: ${op}`);
   }
   [Symbol.dispose](): void {
     this.close();

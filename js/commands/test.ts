@@ -8,23 +8,41 @@
  * Positional arguments may be direct files, directories, or glob patterns.
  * Directories expand to every `.test.ts` file beneath them, globs are
  * resolved from the current working directory, and direct files are taken
- * as given. Each matched module is dynamically imported — `describe()` and
- * `it()` calls at module top level register tests as a side effect — and
- * then execution is delegated to `run()` from `fino:test/test`, which emits
- * TAP output. With `--parallel`, each file runs in an isolated Realm and
- * returns a structured result whose top-level entries are merged into the
- * ordinary root TAP document. Top-level group execution defaults to ten
- * groups per configured reactor thread. `FINO_TEST_CONCURRENCY` changes that
- * per-reactor multiplier. At most one group executes per file Realm. A
- * completed file admits the next file Realm into the bounded live window.
+ * as given. Each matched file runs in its own test Realm, which imports it --
+ * `describe()` and `it()` calls at module top level register tests as a
+ * side effect -- and returns structured results that are merged into one root
+ * TAP document. Without `--parallel` one file Realm runs at a time. With it,
+ * top-level group execution defaults to ten groups per configured reactor
+ * thread; `FINO_TEST_CONCURRENCY` changes that per-reactor multiplier. At most
+ * one group executes per file Realm, and a completed file admits the next file
+ * Realm into the bounded live window.
  *
- * Parallel output remains TAP 13 and is ordered exactly like serial
- * execution: each top-level group emits atomically in registration order
- * (files in discovery order, groups in declaration order), so test point
- * numbers, nested subtests, and the plan match a serial run. Execution stays
- * concurrent; a group that finishes before an earlier one is buffered until
- * its predecessors have been reported, and a `# waiting` comment on stderr
- * names the group being waited on while later results are held back.
+ * Both modes write the same bytes: each top-level group emits atomically in
+ * registration order (files in discovery order, groups in declaration order),
+ * a file that fails to load is one point at its place in that order, and the
+ * `1..N` plan follows the last point. Only the summary's `# time` (and
+ * `--durations` metadata) depend on timing. Under `--parallel` a group that
+ * finishes before an earlier one is buffered until its predecessors have been
+ * reported. Ordering only decides when buffered output is written: it never
+ * delays admission or execution.
+ *
+ * Each test Realm has virtual standard output (`internal:runtime/virtual-stdio`):
+ * whatever it writes to stdout or stderr is buffered with the group that wrote
+ * it and written, on the same descriptor, when that group is reported. Output
+ * a file writes after its last group is written once that file's Realm has
+ * completed, before any later file's groups. Realms a test creates inherit
+ * its virtual output and forward their writes to it, so they are attributed
+ * too. Only native writes that bypass the standard-output family (an FFI
+ * `write(1, ...)`) are caught at the process boundary and written after the
+ * last group, marked as unattributed.
+ *
+ * Every wait is bounded by a deadline derived from the per-test timeout --
+ * hooks, shutdown hooks and the child Realms they wait for, completion
+ * acknowledgement, the leak grace, file teardown, Realm exit, and output
+ * capture -- and a missed deadline forces cleanup and fails the file rather
+ * than hanging the run. Handles a file leaves open are reported and fail the
+ * run in both modes. Under `--json` the array is closed on every path,
+ * including SIGINT, SIGTERM, and invalid options.
  *
  * Before importing anything the command calls `allowInternalForTests()`,
  * lifting the loader's `internal:*` import restriction so test files can
@@ -41,32 +59,42 @@ import { cwd, env, exit as processExit } from '../process.ts';
 import { Task } from '../task.ts';
 import { DiskFileSystem } from 'fino:file';
 import { Realm } from 'fino:realm';
+import { JsonArrayStream } from 'internal:json-array-stream';
 import { allowInternalForTests } from 'internal:loader-hooks';
 import { mintEntryToken } from 'internal:realm-native';
 import { startCoverage } from 'internal:coverage';
 import { formatDurationMs } from 'internal:duration';
 import { ConcurrentTaskChannel } from 'internal:concurrent-task-channel';
-import { captureProcessOutput } from 'internal:runtime/output-capture';
+import {
+  captureProcessOutput,
+  type CapturedOutputStream,
+  type ProcessOutputCapture,
+} from 'internal:runtime/output-capture';
+import { writeLine } from 'internal:runtime/libc';
 import {
   _activeHandleCounts as activeHandleCounts,
   alive as loopAlive,
+  removeSignal as loopRemoveSignal,
+  signal as loopSignal,
   timeout as loopTimeout,
 } from 'internal:runtime/loop';
 import { configuredReactorThreadCount } from 'internal:scheduler/readiness';
 import type runTestFile from '../internal/test-worker.ts';
+import { COMPLETION_ACK_TIMEOUT_MS, leakGraceMs } from 'internal:test-worker';
 import { _runActive as testRunActive } from '../test/test.ts';
 import { reactorPoolStats, readinessTraceSnapshot } from 'internal:scheduler-native';
 import { analyzeReadiness } from 'internal:scheduler/readiness-analysis';
 import {
-  blockedReportIntervalMs,
-  startBlockedOutputReporter,
   startStallWatchdog,
+  tapComment,
+  tapName,
   type BlockedOutput,
   type HeldGroup,
 } from 'internal:test-ordering';
 import type {
   TestFileCompletion,
   TestFileCompletionAck,
+  TestFileFinalOutput,
   TestFileRegistration,
   TestGroupCompletion,
   TestGroupProgress,
@@ -77,9 +105,15 @@ import type {
 type PreparedTestDiagnostic = TestGroupResult['diagnostics'][number];
 type ParallelShowOutputMode = NonNullable<Parameters<typeof runTestFile>[1]['showOutput']>;
 type ParallelLineWriter = (line?: string) => void;
+type TestOutputRecord = TestGroupResult['output'][number];
+
+/** Where a parallel run writes: the TAP stream, and stderr for fd-2 output. */
+interface ParallelWriters {
+  stdout: ParallelLineWriter;
+  stderr: ParallelLineWriter;
+}
 
 const DEFAULT_PARALLEL_GROUPS_PER_REACTOR = 10;
-const PARALLEL_REALM_EXIT_DIAGNOSTIC_MS = 5_000;
 /**
  * Floor for how long the parallel coordinator tolerates no progress at all.
  *
@@ -146,19 +180,27 @@ interface PreparedParallelTest {
     index: number,
     note?: (stage: string, deadline?: number) => void,
   ): Promise<ParallelTestResult>;
+  /** The Realm's exit, with whatever its worker reported. */
   completion: Promise<ParallelFileCompletion>;
   completionReported: Promise<TestFileCompletion>;
+  /**
+   * Everything the worker wrote after its last group, and any handles it
+   * leaked, once it has finished; `null` when it stopped without reporting.
+   */
+  finished: Promise<FileFinish | null>;
+  /** Settles when the worker has returned or its Realm has exited. */
+  settled: Promise<void>;
+  /** Stop the file's Realm now. */
+  terminate(): void;
+}
+
+interface FileFinish {
+  output: TestOutputRecord[];
+  leakedHandles?: string[];
 }
 
 function errorText(error: unknown): string {
   return error instanceof Error ? (error.stack ?? error.message) : String(error);
-}
-
-function tapName(name: string): string {
-  return name
-    .replace(/\\/g, '\\\\')
-    .replace(/#/g, '\\#')
-    .replace(/[\r\n]/g, ' ');
 }
 
 async function prepareParallelFile(
@@ -168,13 +210,17 @@ async function prepareParallelFile(
 ): Promise<PreparedParallelTest> {
   const realm = new Realm<typeof runTestFile>({
     entry: 'internal:test-worker',
+    // The test-worker recipe also gives the Realm virtual standard output
+    // (`virtualStdioRules()`, built in Rust): everything it writes to stdout
+    // or stderr comes back through the worker, so it can be written in serial
+    // order rather than live.
     entryToken: mintEntryToken('test-worker'),
   });
   const completion = realm.run();
   const abort = () => realm.terminate({ force: true });
   signal.addEventListener('abort', abort, { once: true });
   if (signal.aborted) abort();
-  const call = realm.call(file.specifier, options);
+  const call = realm.call(file.specifier, options, file.display);
   const completionOutcome = completion.then(
     () => undefined,
     (error) => errorText(error),
@@ -190,6 +236,8 @@ async function prepareParallelFile(
   let workerCompletion: TestFileCompletion | undefined;
   const { promise: completionReported, resolve: resolveCompletionReported } =
     Promise.withResolvers<TestFileCompletion>();
+  const { promise: finished, resolve: resolveFinished } =
+    Promise.withResolvers<FileFinish | null>();
   const { promise: registration, resolve: resolveRegistration } =
     Promise.withResolvers<TestFileRegistration['tests']>();
   const finishRegistration = (tests: TestFileRegistration['tests'], startable: boolean) => {
@@ -220,6 +268,7 @@ async function prepareParallelFile(
       | TestGroupCompletion
       | TestGroupProgress
       | TestFileCompletion
+      | TestFileFinalOutput
       | undefined;
     if (message?.kind === 'fino:test:registered') {
       finishRegistration(message.tests, true);
@@ -229,6 +278,13 @@ async function prepareParallelFile(
       workerCompletion = message;
       resolveCompletionReported(message);
       realm.port.postMessage({ kind: 'fino:test:complete-ack' } satisfies TestFileCompletionAck);
+      return;
+    }
+    if (message?.kind === 'fino:test:output') {
+      resolveFinished({
+        output: [...(workerCompletion?.output ?? []), ...message.output],
+        ...(message.leakedHandles === undefined ? {} : { leakedHandles: message.leakedHandles }),
+      });
       return;
     }
     if (message?.kind === 'fino:test:progress') {
@@ -243,6 +299,11 @@ async function prepareParallelFile(
   };
   realm.port.addEventListener('message', onMessage);
   realm.port.start();
+  // A worker that returns or a Realm that exits without the final output
+  // message has nothing more to say; the final message, when sent, precedes
+  // the call result on the same port.
+  void callOutcome.then(() => resolveFinished(null));
+  void completionOutcome.then(() => resolveFinished(null));
   void callOutcome.then((outcome) => {
     if ('error' in outcome) {
       startFailure ??= outcome.error;
@@ -297,6 +358,9 @@ async function prepareParallelFile(
     registeredTests,
     completion: fileCompletion,
     completionReported,
+    finished,
+    settled: Promise.race([callOutcome, completionOutcome]).then(() => undefined),
+    terminate: () => realm.terminate({ force: true }),
     async execute(
       index: number,
       note?: (stage: string, deadline?: number) => void,
@@ -407,28 +471,68 @@ function printSyntheticFailure(
   write(`not ok ${index} - ${tapName(name)} ${label}`);
 }
 
-function isTapLine(line: string): boolean {
-  // Whitespace-only lines are the indented separators after nested subtests;
-  // commenting them out would make parallel TAP differ from serial TAP.
-  return (
-    /^\s*$/.test(line) || /^\s*(?:#|1\.\.|(?:not )?ok \d+)/.test(line) || /^\s*Bail out!/.test(line)
-  );
+/**
+ * Write one buffered output record on its own descriptor. stderr is written as
+ * it was produced. On stdout only the runner's own TAP records (`tap: true`)
+ * are written as TAP, renumbering root points by `offset`; everything a test
+ * wrote -- console output included -- becomes a TAP comment, so output shaped
+ * like `not ok`, a plan, or `Bail out!` cannot corrupt the stream.
+ */
+function writeOutputRecord(
+  record: TestOutputRecord,
+  offset: number,
+  writers: ParallelWriters,
+): void {
+  if (record.fd === 2) {
+    writers.stderr(record.text);
+    return;
+  }
+  if (record.tap !== true) {
+    if (/^\s*$/.test(record.text)) writers.stdout(record.text);
+    else for (const line of tapComment('# ', record.text)) writers.stdout(line);
+    return;
+  }
+  const match = /^(not )?ok (\d+)(\s+-\s.*)$/.exec(record.text);
+  if (match === null) {
+    writers.stdout(record.text);
+    return;
+  }
+  writers.stdout(`${match[1] ?? ''}ok ${offset + Number(match[2])}${match[3]}`);
+}
+
+/**
+ * Write a run of buffered output records. Records a test wrote after its own
+ * group finished -- from a timer or a promise it left behind -- carry that
+ * group's name as `origin`; each run of them is introduced, on its own
+ * descriptor, by a comment naming it, so late output is attributed without
+ * moving it out of order or adding anything to the other descriptor.
+ */
+function writeOutputRecords(
+  records: readonly TestOutputRecord[],
+  offset: number,
+  writers: ParallelWriters,
+): void {
+  const origins: Record<number, string | undefined> = {};
+  for (const record of records) {
+    if (record.origin !== origins[record.fd]) {
+      origins[record.fd] = record.origin;
+      if (record.origin !== undefined) {
+        const write = record.fd === 2 ? writers.stderr : writers.stdout;
+        write(`# output from ${tapName(record.origin)} after it finished:`);
+      }
+    }
+    writeOutputRecord(record, offset, writers);
+  }
 }
 
 function printParallelResult(
   result: ParallelTestResult,
   offset: number,
   diagnostics: PreparedTestDiagnostic[],
-  write: ParallelLineWriter,
+  writers: ParallelWriters,
 ): number {
-  for (const record of result.result.output) {
-    const match = /^(not )?ok (\d+)(\s+-\s.*)$/.exec(record.text);
-    if (match === null) {
-      write(isTapLine(record.text) ? record.text : `# ${record.text}`);
-      continue;
-    }
-    write(`${match[1] ?? ''}ok ${offset + Number(match[2])}${match[3]}`);
-  }
+  const write = writers.stdout;
+  writeOutputRecords(result.result.output, offset, writers);
   let synthetic = 0;
   if (result.result.error !== undefined) {
     synthetic++;
@@ -442,7 +546,7 @@ function printParallelResult(
     // Also emit the reason inline. The end-of-run failure details are the only
     // other place it appears, and a run that bails out never reaches them --
     // which is exactly the run whose reason matters most.
-    for (const line of result.result.error.split('\n')) write(`# ${line}`);
+    for (const line of tapComment('# ', result.result.error)) write(line);
     diagnostics.push({
       title: `${result.file.display} ${label}`,
       errors: [result.result.error.split('\n')],
@@ -462,11 +566,11 @@ function printParallelFailureDetails(
   write('# Failure details');
   for (let index = 0; index < diagnostics.length; index++) {
     const diagnostic = diagnostics[index]!;
-    write(`# ${index + 1}) ${diagnostic.title}`);
+    write(`# ${index + 1}) ${tapName(diagnostic.title)}`);
     if (diagnostic.errors.length > 0) {
       write('# Error:');
       for (const error of diagnostic.errors) {
-        for (const line of error) write(`#   ${line}`);
+        for (const text of error) for (const line of tapComment('#   ', text)) write(line);
       }
     }
     if (showOutput === 'failures') {
@@ -474,11 +578,11 @@ function printParallelFailureDetails(
       const stderr = diagnostic.output.filter((entry) => entry.fd === 2);
       if (stdout.length > 0) {
         write('# Captured stdout:');
-        for (const entry of stdout) write(`#   ${entry.text}`);
+        for (const entry of stdout) for (const line of tapComment('#   ', entry.text)) write(line);
       }
       if (stderr.length > 0) {
         write('# Captured stderr:');
-        for (const entry of stderr) write(`#   ${entry.text}`);
+        for (const entry of stderr) for (const line of tapComment('#   ', entry.text)) write(line);
       }
     }
     if (index < diagnostics.length - 1) write('#');
@@ -487,11 +591,7 @@ function printParallelFailureDetails(
 
 /** A settled group's TAP name: its root point, or the load failure it reports. */
 function parallelGroupName(result: ParallelTestResult): string {
-  for (let index = result.result.output.length - 1; index >= 0; index--) {
-    const match = /^(?:not )?ok \d+ - (.*)$/.exec(result.result.output[index]!.text);
-    if (match !== null) return match[1]!.replace(/\s+# duration=.*$/, '');
-  }
-  return 'failed to load or run';
+  return result.result.name ?? 'failed to load or run';
 }
 
 function parallelResultFailed(result: ParallelTestResult): boolean {
@@ -522,6 +622,14 @@ function watchdogTickMs(options: Parameters<typeof runTestFile>[1]): number {
   const bound = deadline > 0 ? Math.min(threshold, deadline) : threshold;
   return Math.max(1_000, Math.floor(bound / 8));
 }
+/**
+ * How long a file's teardown -- shutdown hooks, completion acknowledgement, and
+ * the leak check -- may take after its last group before its Realm is stopped.
+ */
+function fileTeardownDeadlineMs(options: Parameters<typeof runTestFile>[1]): number {
+  const result = workerResultDeadlineMs(options);
+  return result === 0 ? 0 : result + COMPLETION_ACK_TIMEOUT_MS + leakGraceMs();
+}
 function workerResultDeadlineMs(options: Parameters<typeof runTestFile>[1]): number {
   const perTest = options.timeout;
   if (perTest === 0) return 0;
@@ -529,21 +637,360 @@ function workerResultDeadlineMs(options: Parameters<typeof runTestFile>[1]): num
     typeof perTest === 'number' && Number.isFinite(perTest) && perTest > 0 ? perTest : 60_000;
   return base + 30_000;
 }
-async function runParallelTests(
+/** What a file's Realm wrote after its last group, and how its teardown went. */
+interface FileTeardown {
+  records: TestOutputRecord[];
+  /** Live handles the file left open; its Realm has been stopped. */
+  leakedHandles?: string[];
+}
+
+/** A runner comment inside a file's output, written verbatim. */
+function runnerComment(text: string): TestOutputRecord {
+  return { fd: 1, text: `# ${text}`, tap: true };
+}
+
+/**
+ * Wait for a file's worker to finish: its output after the last group
+ * (including shutdown hooks and anything written while completion was being
+ * acknowledged) and its leak check. A Realm that exits without finishing has
+ * none. The wait is bounded by the worker's own deadlines plus slack; past it
+ * the Realm is stopped and its trailing output reported missing, so one hung
+ * teardown cannot hold back every later file. Leaked handles are reported in
+ * the file's output and its Realm is stopped rather than waited on.
+ */
+async function fileTeardown(
+  test: PreparedParallelTest,
+  options: Parameters<typeof runTestFile>[1],
+): Promise<FileTeardown> {
+  const deadlineMs = fileTeardownDeadlineMs(options);
+  const expiry = deadlineMs > 0 ? loopTimeout(deadlineMs) : undefined;
+  try {
+    const finish = await Promise.race([
+      test.finished,
+      ...(expiry === undefined ? [] : [expiry.then(() => undefined)]),
+    ]);
+    if (finish === undefined) {
+      test.terminate();
+      return {
+        records: [
+          runnerComment(
+            `${tapName(test.file.display)} output after its last group was not collected: its Realm did not finish within ${deadlineMs}ms and was stopped`,
+          ),
+        ],
+      };
+    }
+    if (finish === null) return { records: [] };
+    if (finish.leakedHandles === undefined) return { records: finish.output };
+    test.terminate();
+    return {
+      records: [
+        ...finish.output,
+        runnerComment(
+          `leaked handles: still alive ${leakGraceMs()}ms after the last test reported`,
+        ),
+        runnerComment(finish.leakedHandles.join(' ')),
+        runnerComment('stopped its Realm rather than waiting; find the test that did not clean up'),
+      ],
+      leakedHandles: finish.leakedHandles,
+    };
+  } finally {
+    expiry?.cancel();
+  }
+}
+
+/**
+ * The lines reporting what reached the process's own stdout or stderr during a
+ * run: bytes that bypassed every test Realm's virtual output, such as native
+ * FFI writes to descriptors 1 and 2. Its origin is unknown, so it is written
+ * under a header naming it unattributed, on the descriptor it was written to:
+ * stdout's after the last group, stderr's as one block after the whole report.
+ */
+function unattributedLines(name: 'stdout' | 'stderr', stream: CapturedOutputStream): string[] {
+  if (stream.text === '' && !stream.truncated) return [];
+  const out = [
+    `# ${name} not attributed to a test file (native writes that bypassed virtual output):`,
+  ];
+  const lines = stream.text.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  for (const line of lines) {
+    out.push(name === 'stderr' || /^\s*$/.test(line) ? line : `# ${line}`);
+  }
+  if (stream.truncated) out.push(`# ${name} not attributed to a test file was truncated`);
+  return out;
+}
+
+/**
+ * Version of the `fino test --json` stream's shape, carried by its summary
+ * element. Version 1 was a single result object holding the TAP report as text.
+ */
+const TEST_JSON_SCHEMA_VERSION = 2;
+
+/** The `--json` reporter: its array stream and the command's own summary fields. */
+interface JsonReport {
+  stream: JsonArrayStream;
+  /** Inputs and effective options, copied into the summary element. */
+  fields: Record<string, unknown>;
+}
+
+/** Run-level state the summary element reports. */
+interface JsonRunState {
+  ok: boolean;
+  bailOut: boolean;
+  /** The signal that interrupted the run, if one did. */
+  signal?: string;
+  error?: string;
+  tests: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  loadFailures: { file: string; error: string }[];
+  lifecycleErrors: string[];
+  /** Files that left handles open, and which. */
+  leaks: { file: string; handles: string[] }[];
+  diagnostics: string[];
+  durationMs: number;
+}
+
+/** Signals that end an interrupted `--json` run's array before exiting. */
+const JSON_INTERRUPT_SIGNALS: readonly (readonly [string, number])[] = [
+  ['SIGINT', 2],
+  ['SIGTERM', 15],
+];
+
+/**
+ * The summary element for a command that failed before it could run any test,
+ * such as on an invalid option. Only run-level fields are known.
+ */
+function fatalJsonSummary(
+  error: unknown,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    type: 'summary',
+    schemaVersion: TEST_JSON_SCHEMA_VERSION,
+    command: 'test',
+    ok: false,
+    bailOut: false,
+    error: errorText(error),
+    tests: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    loadFailures: [],
+    lifecycleErrors: [],
+    leaks: [],
+    diagnostics: [],
+    interrupted: false,
+    signal: null,
+    ...extra,
+  };
+}
+
+function jsonSummary(report: JsonReport, state: JsonRunState): Record<string, unknown> {
+  return {
+    type: 'summary',
+    schemaVersion: TEST_JSON_SCHEMA_VERSION,
+    ...report.fields,
+    ...state,
+    interrupted: state.signal !== undefined,
+    signal: state.signal ?? null,
+    error: state.error ?? null,
+  };
+}
+
+/** A buffered output record as the --json reporter writes it. */
+function jsonOutputRecord(record: { fd: number; text: string; origin?: string }): {
+  fd: number;
+  text: string;
+  origin?: string;
+} {
+  return record.origin === undefined
+    ? { fd: record.fd, text: record.text }
+    : { fd: record.fd, text: record.text, origin: record.origin };
+}
+
+/**
+ * Write one top-level group as a `group` element numbered after every point
+ * already reported, and return how many synthetic failures it added (one for
+ * a file that failed to load or run), as `printParallelResult` does for TAP.
+ */
+function writeJsonGroup(
+  stream: JsonArrayStream,
+  entry: ParallelTestResult,
+  offset: number,
+  showOutput: ParallelShowOutputMode,
+): number {
+  const { result } = entry;
+  const failed = parallelResultFailed(entry);
+  const diagnostics = result.diagnostics.map((diagnostic) => ({
+    title: diagnostic.title,
+    errors: diagnostic.errors,
+    output: showOutput === 'never' ? [] : diagnostic.output.map(jsonOutputRecord),
+  }));
+  if (result.error !== undefined) {
+    diagnostics.push({
+      title: `${entry.file.display} failed to load or run`,
+      errors: [result.error.split('\n')],
+      output: [],
+    });
+  }
+  stream.write({
+    type: 'group',
+    number: offset + 1,
+    file: entry.file.display,
+    name: parallelGroupName(entry),
+    status: failed ? 'fail' : result.skipped > 0 && result.passed === 0 ? 'skip' : 'pass',
+    tests: result.tests,
+    passed: result.passed,
+    failed: result.failed,
+    skipped: result.skipped,
+    cases: result.cases ?? [],
+    diagnostics,
+    output: result.output.filter((record) => record.tap !== true).map(jsonOutputRecord),
+    error: result.error ?? null,
+  });
+  return result.error === undefined ? 0 : 1;
+}
+
+/** The --json counterpart of {@link writeUnattributedOutput}. */
+function writeJsonUnattributedOutput(
+  stream: JsonArrayStream,
+  captured: { stdout: CapturedOutputStream; stderr: CapturedOutputStream },
+): void {
+  const output: { fd: number; text: string }[] = [];
+  for (const [fd, { text }] of [
+    [1, captured.stdout],
+    [2, captured.stderr],
+  ] as const) {
+    const lines = text.split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    for (const line of lines) output.push({ fd, text: line });
+  }
+  if (output.length === 0 && !captured.stdout.truncated && !captured.stderr.truncated) return;
+  stream.write({
+    type: 'output',
+    file: null,
+    output,
+    truncated: captured.stdout.truncated || captured.stderr.truncated,
+  });
+}
+
+/**
+ * When a finished file's buffered output is written. `serial` holds it until
+ * every earlier file has been written, so output does not depend on timing;
+ * `completion` writes each file as one block as soon as its Realm completes.
+ */
+export type ReportOrder = 'serial' | 'completion';
+
+/** One settled top-level group and the output position it claimed. */
+interface ClaimedResult {
+  claim: number;
+  result: ParallelTestResult;
+}
+
+/** How {@link runFileRealms} admits work and where it writes. */
+interface FileRealmRunOptions {
+  /** Top-level groups that may execute at once; `1` is a serial run. */
+  concurrency: number;
+  /** When each file's output is written; never affects admission. */
+  reportOrder: ReportOrder;
+  /** Streams JSON elements instead of TAP (the `--json` reporter). */
+  json?: JsonReport;
+  /**
+   * Whether this run owns the process's stdout and stderr. Only then does it
+   * capture them at the process boundary; a run nested inside a test writes
+   * through its Realm's own, possibly virtual, standard output instead.
+   */
+  ownsProcess: boolean;
+  /**
+   * The command's SIGINT/SIGTERM hook under `--json`. While files run, the
+   * run sets `close` so an interruption ends the array with the run's own
+   * counts; the command closes it with a bare summary otherwise.
+   */
+  interrupt?: JsonInterrupt;
+}
+
+/** How an interrupted `--json` command closes its array. */
+interface JsonInterrupt {
+  close?: ((signal: string) => void) | undefined;
+}
+
+/** stdout/stderr access for a run that does not capture the process descriptors. */
+function uncapturedOutput(): ProcessOutputCapture {
+  const empty = { text: '', truncated: false };
+  return {
+    writeStdoutLine: (line = '') => writeLine(1, line),
+    writeStderrLine: (line = '') => writeLine(2, line),
+    finish: () => Promise.resolve({ stdout: empty, stderr: empty }),
+  };
+}
+
+/**
+ * Run every file in its own test Realm and write one TAP stream. Serial and
+ * parallel runs both use this, differing only in `concurrency`, so for the
+ * same files and `reportOrder: 'serial'` they write the same output. Under
+ * `reportOrder: 'completion'` each file is written as one contiguous block
+ * when its Realm completes, with root points numbered in the order written.
+ */
+async function runFileRealms(
   files: ParallelTestFile[],
   options: Parameters<typeof runTestFile>[1],
   signal: AbortSignal,
-  sink?: (line: string) => void,
-  beforeBail?: () => Promise<void>,
+  run: FileRealmRunOptions,
 ): Promise<void> {
+  const { concurrency, json, reportOrder } = run;
+  const showOutput = options.showOutput ?? 'failures';
+  const holdsOutput = reportOrder === 'serial';
   const started = performance.now();
-  const capture = captureProcessOutput();
-  const write = sink ?? capture.writeStdoutLine;
-  // Progress comments go to stderr so stdout stays exactly the serial TAP
-  // stream (and, under --json, exactly one JSON object).
-  const progressWrite = capture.writeStderrLine;
-  // Set once the timers exist; the finally block runs it on every exit path so
-  // nothing is reported after a Bail out! or a thrown failure.
+  const capture = run.ownsProcess ? captureProcessOutput() : uncapturedOutput();
+  // Under --json, stdout carries only the JSON array; the runner's own lines
+  // (stall reports, readiness traces, exit diagnostics) go into its summary.
+  const runnerLines: string[] = [];
+  const write =
+    json === undefined ? capture.writeStdoutLine : (line: string) => void runnerLines.push(line);
+  json?.stream.redirect(capture.writeStdoutLine);
+  const loadFailures: { file: string; error: string }[] = [];
+  const lifecycleErrors: string[] = [];
+  // Per file, in discovery order, so the report does not depend on exit order.
+  const lifecycleByFile: string[][] = [];
+  const leaks: { file: string; handles: string[] }[] = [];
+  const totals = {
+    total: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    diagnostics: [] as PreparedTestDiagnostic[],
+  };
+  // The run-level element that ends the --json array, on every exit path.
+  const summary = (state: { ok: boolean; bailOut: boolean; error?: string; signal?: string }) =>
+    jsonSummary(json!, {
+      ...state,
+      tests: totals.total,
+      passed: totals.passed,
+      failed: totals.failed,
+      skipped: totals.skipped,
+      loadFailures,
+      lifecycleErrors,
+      leaks,
+      diagnostics: runnerLines,
+      durationMs: performance.now() - started,
+    });
+  // While files run, an interrupted --json run ends its array with its own
+  // counts; the command's signal handler then exits with 128 + signal.
+  if (json !== undefined && run.interrupt !== undefined) {
+    run.interrupt.close = (name) => {
+      stopTimers();
+      json.stream.close(summary({ ok: false, bailOut: false, signal: name }));
+      void capture.finish();
+    };
+  }
+  // Test output written to stderr stays on stderr, so stdout carries exactly
+  // the serial TAP stream (and, under --json, exactly one JSON object).
+  const writers: ParallelWriters = { stdout: write, stderr: capture.writeStderrLine };
+  // Native stderr no test Realm owned, written after the report; see finally.
+  let unattributedStderr: string[] = [];
+  // Set once the watchdog exists; the finally block runs it on every exit path
+  // so nothing is reported after a Bail out! or a thrown failure.
   let stopTimers = (): void => {};
   let traceReported = false;
   const reportReadinessTrace = (context: string): void => {
@@ -557,15 +1004,16 @@ async function runParallelTests(
     write(`# readiness trace: ${trace}`);
   };
   try {
-    const concurrency = parallelTestConcurrency(configuredReactorThreadCount());
     // Claim order is serial order: files are claimed in discovery order and
     // each file's groups in registration order. Reporting in that order keeps
-    // stdout line-for-line comparable with a serial run; the only additions,
-    // `# waiting` progress comments, go to stderr.
-    const channel = new ConcurrentTaskChannel<ParallelTestResult>(concurrency, {
-      outputOrder: 'claim',
+    // stdout line-for-line comparable with a serial run. The channel releases a
+    // group's capacity when it settles, not when it is reported, so a held
+    // result never delays admission, and the output order chosen here is the
+    // only difference between the two report orders.
+    const channel = new ConcurrentTaskChannel<ClaimedResult>(concurrency, {
+      outputOrder: holdsOutput ? 'claim' : 'completion',
     });
-    write('TAP version 13');
+    if (json === undefined) write('TAP version 13');
     // Which admitted groups are executing right now, when each was admitted,
     // and how to fail one from outside. A stalled run is one task that never
     // settles; naming it is the difference between "the run hung" and a file
@@ -584,7 +1032,7 @@ async function runParallelTests(
     const buffered = new Map<number, HeldGroup>();
     let reported = 0;
     const blockedOutput = (): BlockedOutput | null => {
-      if (buffered.size === 0 || reported >= claimedLabels.length) return null;
+      if (!holdsOutput || buffered.size === 0 || reported >= claimedLabels.length) return null;
       const head = inFlight.get(reported);
       return {
         head: tapName(head === undefined ? claimedLabels[reported]! : head.label),
@@ -646,7 +1094,7 @@ async function runParallelTests(
         // next must reach the real stdout rather than the capture pipe.
         void capture.finish();
         try {
-          await beforeBail?.();
+          json?.stream.close(summary({ ok: false, bailOut: true }));
         } finally {
           processExit(1);
         }
@@ -654,88 +1102,145 @@ async function runParallelTests(
       tickMs: watchdogTickMs(options),
       thresholdMs: stallThresholdMs(options),
     });
-    const stopWaitReporter = startBlockedOutputReporter({
-      write: progressWrite,
-      blocked: blockedOutput,
-      reportedCount: () => reported,
-      intervalMs: blockedReportIntervalMs(options.timeout ?? 60_000),
-      formatDuration: formatDurationMs,
-    });
     const progress = watchdog.progress;
     const stopStallWatchdog = watchdog.stop;
-    stopTimers = () => {
-      stopWaitReporter();
-      stopStallWatchdog();
+    stopTimers = stopStallWatchdog;
+    // Each file in discovery order, with the claim index of its last group, and
+    // the file each claim belongs to. A file's trailing output is written after
+    // its last group and before any later file's, once its Realm completes.
+    interface FileOutput {
+      test: PreparedParallelTest;
+      lastClaim: number;
+      /** Under completion order, the file's settled groups until it is written. */
+      results: ParallelTestResult[];
+    }
+    const fileOutputs: FileOutput[] = [];
+    const claimFiles: number[] = [];
+    let trailingWritten = 0;
+    // A file's teardown output, noting a leak for the summary.
+    const teardown = async (test: PreparedParallelTest): Promise<TestOutputRecord[]> => {
+      const { records, leakedHandles } = await fileTeardown(test, options);
+      if (leakedHandles !== undefined)
+        leaks.push({ file: test.file.display, handles: leakedHandles });
+      return records;
     };
-    const output = (async () => {
-      let total = 0;
-      let passed = 0;
-      let failed = 0;
-      let skipped = 0;
-      const diagnostics: PreparedTestDiagnostic[] = [];
-      for await (const entry of channel) {
-        const points = parallelResultPointCount(entry);
-        if (points !== 1) {
-          write(
-            `Bail out! ${tapName(entry.file.display)} emitted ${points} points for one admitted test group`,
-          );
-          throw new Error(`${entry.file.display} emitted an invalid top-level test result`);
-        }
-        buffered.delete(reported);
-        reported++;
-        if (parallelResultFailed(entry)) {
-          reportReadinessTrace(entry.file.display);
-        }
-        const synthetic = printParallelResult(entry, total, diagnostics, write);
-        total += entry.result.tests + synthetic;
-        passed += entry.result.passed;
-        failed += entry.result.failed + synthetic;
-        skipped += entry.result.skipped;
+    // Output a file wrote outside any group: after its last group, or before
+    // its first when nothing followed it.
+    const writeFileOutput = (file: string, records: TestOutputRecord[]): void => {
+      if (json === undefined) {
+        writeOutputRecords(records, 0, writers);
+      } else if (records.length > 0) {
+        json.stream.write({ type: 'output', file, output: records.map(jsonOutputRecord) });
       }
-      return { total, passed, failed, skipped, diagnostics };
-    })();
+    };
+    const writeTrailingThrough = async (fileIndex: number): Promise<void> => {
+      while (trailingWritten <= fileIndex && trailingWritten < fileOutputs.length) {
+        const { test } = fileOutputs[trailingWritten]!;
+        trailingWritten++;
+        writeFileOutput(test.file.display, await teardown(test));
+        progress();
+      }
+    };
+    // Write one top-level group, numbering its root point after every point
+    // already written.
+    const writeGroup = (entry: ParallelTestResult): void => {
+      const points = parallelResultPointCount(entry);
+      if (points !== 1) {
+        write(
+          `Bail out! ${tapName(entry.file.display)} emitted ${points} points for one admitted test group`,
+        );
+        throw new Error(`${entry.file.display} emitted an invalid top-level test result`);
+      }
+      if (parallelResultFailed(entry)) {
+        reportReadinessTrace(entry.file.display);
+      }
+      const synthetic =
+        json === undefined
+          ? printParallelResult(entry, totals.total, totals.diagnostics, writers)
+          : writeJsonGroup(json.stream, entry, totals.total, showOutput);
+      if (entry.result.error !== undefined) {
+        loadFailures.push({ file: entry.file.display, error: entry.result.error });
+      }
+      totals.total += entry.result.tests + synthetic;
+      totals.passed += entry.result.passed;
+      totals.failed += entry.result.failed + synthetic;
+      totals.skipped += entry.result.skipped;
+    };
+    const reportInSerialOrder = async (): Promise<void> => {
+      for await (const { claim, result } of channel) {
+        const fileIndex = claimFiles[claim]!;
+        await writeTrailingThrough(fileIndex - 1);
+        buffered.delete(claim);
+        reported++;
+        writeGroup(result);
+        if (fileOutputs[fileIndex]!.lastClaim === claim) await writeTrailingThrough(fileIndex);
+      }
+      await writeTrailingThrough(fileOutputs.length - 1);
+    };
+    const reportInCompletionOrder = async (): Promise<void> => {
+      // A file's groups run one after another, so its results arrive in claim
+      // order and its last claim settles last. The file is written once its
+      // Realm completes and its trailing output is known; `written` keeps each
+      // file's block contiguous when several complete together.
+      let written = Promise.resolve();
+      const files: Promise<void>[] = [];
+      for await (const { claim, result } of channel) {
+        reported++;
+        const file = fileOutputs[claimFiles[claim]!]!;
+        file.results.push(result);
+        if (file.lastClaim !== claim) continue;
+        files.push(
+          teardown(file.test).then((trailing) => {
+            written = written.then(() => {
+              for (const entry of file.results.splice(0)) writeGroup(entry);
+              writeFileOutput(file.test.file.display, trailing);
+              progress();
+            });
+            return written;
+          }),
+        );
+      }
+      await Promise.all(files);
+    };
+    const output = (holdsOutput ? reportInSerialOrder() : reportInCompletionOrder()).then(
+      () => totals,
+    );
 
     const activeFiles = new Set<Promise<void>>();
     const pendingFiles = new Map<string, PreparedParallelTest>();
     const fileCompletions: Promise<void>[] = [];
     const taskCompletions: Promise<void>[] = [];
-    const lifecycleErrors: string[] = [];
     let registeredTests = 0;
     for (const file of files) {
       while (activeFiles.size >= concurrency) await Promise.race(activeFiles);
       const test = await prepareParallelFile(file, options, signal);
       registeredTests += test.registeredTests.length;
-      let fileCompletion!: Promise<void>;
-      fileCompletion = test.completion
-        .then((completion) => {
-          if (completion.shutdownError !== undefined) {
-            lifecycleErrors.push(`${file.display} shutdown failed: ${completion.shutdownError}`);
-          }
-          if (completion.callError !== undefined) {
-            lifecycleErrors.push(`${file.display} worker failed: ${completion.callError}`);
-          }
-          if (completion.realmError !== undefined) {
-            lifecycleErrors.push(`${file.display} Realm shutdown failed: ${completion.realmError}`);
-          }
-        })
-        .finally(() => activeFiles.delete(fileCompletion));
-      activeFiles.add(fileCompletion);
+      const fileIndex = fileOutputs.length;
+      const fileOutput: FileOutput = { test, lastClaim: -1, results: [] };
+      fileOutputs.push(fileOutput);
+      const errors: string[] = [];
+      lifecycleByFile.push(errors);
+      const fileCompletion = test.completion.then((completion) => {
+        if (completion.shutdownError !== undefined) {
+          errors.push(`${file.display} shutdown failed: ${completion.shutdownError}`);
+        }
+        if (completion.callError !== undefined) {
+          errors.push(`${file.display} worker failed: ${completion.callError}`);
+        }
+        if (completion.realmError !== undefined) {
+          errors.push(`${file.display} Realm shutdown failed: ${completion.realmError}`);
+        }
+      });
+      // The next file is admitted once this file has run its shutdown hooks
+      // and reported completion (or its worker has stopped), not when its
+      // Realm finally exits: the leak grace and a slow exit hold no admission
+      // slot, and the end of the run still waits, boundedly, for every Realm.
+      const admitted = Promise.race([test.completionReported.then(() => {}), test.settled]).finally(
+        () => activeFiles.delete(admitted),
+      );
+      activeFiles.add(admitted);
       pendingFiles.set(file.display, test);
       void fileCompletion.finally(() => pendingFiles.delete(file.display));
-      void test.completionReported.then((reported) => {
-        // This timer also keeps the coordinator Realm alive until the worker's
-        // final exit signal is delivered. A pending Promise alone does not keep
-        // the event loop referenced, and the acknowledgement clears the
-        // worker's own fallback timer before Realm.run() necessarily settles.
-        const exitDiagnostic = loopTimeout(PARALLEL_REALM_EXIT_DIAGNOSTIC_MS);
-        void exitDiagnostic.then(() => {
-          if (!pendingFiles.has(file.display)) return;
-          write(
-            `# Waiting for ${tapName(file.display)} test Realm to exit; active handles at worker completion: ${reported.activeHandles ?? 'unavailable'}`,
-          );
-        });
-        void fileCompletion.finally(() => exitDiagnostic.cancel());
-      });
       fileCompletions.push(fileCompletion);
 
       let previous: Promise<void> | undefined;
@@ -745,16 +1250,18 @@ async function runParallelTests(
         const ready = previous;
         previous = settled;
         const resolver = channel.claim();
+        claimFiles[resolver.index] = fileIndex;
+        fileOutput.lastClaim = resolver.index;
         const groupLabel = `${file.display} group ${index}${exclusive ? ' (exclusive)' : ''}`;
         claimedLabels[resolver.index] = groupLabel;
         const settle = (result: ParallelTestResult): void => {
-          if (resolver.index > reported) {
+          if (holdsOutput && resolver.index > reported) {
             buffered.set(resolver.index, {
-              label: `${tapName(file.display)} > ${parallelGroupName(result)}`,
+              label: `${tapName(file.display)} > ${tapName(parallelGroupName(result))}`,
               failed: parallelResultFailed(result),
             });
           }
-          resolver.resolve(result);
+          resolver.resolve({ claim: resolver.index, result });
         };
         const task = (async () => {
           await resolver.schedule({ exclusive, ready });
@@ -806,8 +1313,7 @@ async function runParallelTests(
     }
     channel.close();
     await Promise.all(taskCompletions);
-    const totals = await output;
-    stopWaitReporter();
+    await output;
     // Past this point there is no test progress left to watch, and the wait
     // below has its own deadline. Leaving the watchdog armed would let it race
     // that deadline and report a legitimate slow shutdown as a stall.
@@ -826,8 +1332,12 @@ async function runParallelTests(
         expiry.then(() => false),
       ]);
       if (!finished) {
-        for (const name of pendingFiles.keys()) {
-          lifecycleErrors.push(`${name} test Realm did not exit within ${shutdownDeadline}ms`);
+        for (const [name, test] of pendingFiles) {
+          const index = files.findIndex((file) => file.display === name);
+          lifecycleByFile[index]?.push(
+            `${name} test Realm did not exit within ${shutdownDeadline}ms of its last test; stopped it`,
+          );
+          test.terminate();
         }
       } else {
         expiry.cancel();
@@ -835,8 +1345,41 @@ async function runParallelTests(
     } else {
       await Promise.all(fileCompletions);
     }
-    await capture.finish();
+    lifecycleErrors.push(...lifecycleByFile.flat());
+    // Completion order can tear files down in any order; report leaks in
+    // discovery order either way.
+    const fileOrder = new Map(files.map((file, index) => [file.display, index]));
+    leaks.sort((a, b) => fileOrder.get(a.file)! - fileOrder.get(b.file)!);
+    if (json === undefined) {
+      const captured = await capture.finish();
+      for (const line of unattributedLines('stdout', captured.stdout)) writers.stdout(line);
+      unattributedStderr = unattributedLines('stderr', captured.stderr);
+    } else {
+      writeJsonUnattributedOutput(json.stream, await capture.finish());
+    }
     stopStallWatchdog();
+    if (json !== undefined) {
+      const countChanged = totals.total !== registeredTests;
+      if (countChanged) {
+        write(`Bail out! registered ${registeredTests} test groups but emitted ${totals.total}`);
+      }
+      if (totals.failed > 0 || lifecycleErrors.length > 0) {
+        reportReadinessTrace('parallel test completion');
+      }
+      const lifecycleFailed = lifecycleErrors.length > 0;
+      json.stream.close(
+        summary({
+          ok: !countChanged && !lifecycleFailed && totals.failed === 0 && leaks.length === 0,
+          bailOut: countChanged || lifecycleFailed,
+        }),
+      );
+      if (countChanged)
+        throw new Error('parallel test registration count changed during execution');
+      if (lifecycleFailed) throw new Error('parallel test Realm lifecycle failed');
+      if (totals.failed > 0) throw new Error(`${totals.failed} test(s) failed`);
+      if (leaks.length > 0) throw new Error(`${leaks.length} test file(s) leaked handles`);
+      return;
+    }
     if (totals.total !== registeredTests) {
       write(`Bail out! registered ${registeredTests} test groups but emitted ${totals.total}`);
       throw new Error('parallel test registration count changed during execution');
@@ -857,17 +1400,31 @@ async function runParallelTests(
     if (lifecycleErrors.length > 0) {
       write('# Realm lifecycle errors');
       for (const error of lifecycleErrors) {
-        for (const line of error.split('\n')) write(`# ${line}`);
+        for (const line of tapComment('# ', error)) write(line);
       }
       write('Bail out! parallel test Realm lifecycle failed');
       throw new Error('parallel test Realm lifecycle failed');
     }
+    if (leaks.length > 0) {
+      write(`# leaked handles in ${leaks.length} file(s)`);
+      for (const leak of leaks) write(`# ${tapName(leak.file)}: ${leak.handles.join(' ')}`);
+    }
     if (totals.failed > 0) {
       throw new Error(`${totals.failed} test(s) failed`);
     }
+    if (leaks.length > 0) throw new Error(`${leaks.length} test file(s) leaked handles`);
+  } catch (error) {
+    // A fatal error still ends the --json array with a summary; a summary the
+    // run already wrote makes this a no-op.
+    json?.stream.close(summary({ ok: false, bailOut: false, error: errorText(error) }));
+    throw error;
   } finally {
     stopTimers();
+    if (run.interrupt !== undefined) run.interrupt.close = undefined;
     await capture.finish();
+    // One write, after every report line: a reader merging stdout and stderr
+    // (a CI log, a terminal) then sees the block whole and in one place.
+    if (unattributedStderr.length > 0) writers.stderr(unattributedStderr.join('\n'));
   }
 }
 /**
@@ -941,29 +1498,35 @@ async function expandArg(arg: string): Promise<string[]> {
  * groups whose full path contains the given substring, `--show-output`
  * controls when captured console output is printed (`failures` — the
  * default — `always`, or `never`), and `--durations` appends
- * `duration=<time>` metadata to every TAP result line. `--parallel` runs one
- * isolated Realm per file with up to ten executing top-level groups per reactor
- * thread by default and one active group per Realm. `FINO_TEST_CONCURRENCY`
- * changes the number of groups admitted per reactor. A settled group releases its slot
- * immediately and emits as one atomic TAP block once every earlier registered
- * group has been reported, so the TAP stream is in the same order as a serial
- * run. `--ordered` is accepted for compatibility and changes nothing.
+ * `duration=<time>` metadata to every TAP result line. Every file runs in its
+ * own test Realm; `--parallel` runs those Realms concurrently with up to ten
+ * executing top-level groups per reactor thread by default and one active group
+ * per Realm. `FINO_TEST_CONCURRENCY` changes the number of groups admitted per
+ * reactor. A settled group releases its slot immediately and emits as one
+ * atomic TAP block once every earlier registered group has been reported, so
+ * stdout and stderr are byte-for-byte those of a run without `--parallel`
+ * apart from timings. `--report-order=completion` instead writes each file as
+ * one contiguous block as soon as its Realm completes, numbering root points in
+ * the order written; admission and execution are the same in both orders, and
+ * the output is deliberately not byte-identical to a serial run.
+ * `--ordered` is a deprecated alias for `--report-order=serial`.
  * `--coverage` enables native V8 precise coverage and writes
  * `coverage/coverage.json`; use the unambiguous inline form
  * `--coverage=<path>` for another artifact location.
  *
- * Output is TAP text streamed to stdout by default. When invoked with a `json`
- * writer (for example `fino test --json ...`) the TAP report is collected
- * instead, so stdout carries exactly one JSON object describing the run: the
- * raw inputs, the imported files, the effective options, `ok`, and the
- * complete TAP report as `output`. `ordered` is always `true`: results are
- * reported in serial order in every mode, and `--ordered` is accepted only for
- * compatibility. If a parallel run stalls, the object (with `ok: false` and the
- * `Bail out!` diagnostics in `output`) is still written before the process
- * exits.
+ * Output is TAP text streamed to stdout by default. Under `--json` (a `json`
+ * writer) stdout is instead one JSON array streamed through
+ * `internal:json-array-stream`: a `group` element per top-level group as it
+ * is reported, in `--report-order`; `output` elements for output outside any
+ * group; and a final `summary` element with `ok`, totals, inputs, effective
+ * options, load failures, lifecycle errors, and the runner's own diagnostics.
+ * Every exit path, including a stall bail-out and a fatal error before any test
+ * runs, closes the array with a summary, so stdout always parses as JSON. The
+ * shape is `TEST_JSON_SCHEMA_VERSION`; see the `fino test` guide.
  *
- * Throws if no files are supplied, if expansion matches no files, or if
- * `--show-output` is given an unrecognized value. A failing run also throws,
+ * Throws if no files are supplied, if expansion matches no files, if
+ * `--show-output` or `--report-order` is given an unrecognized value, or if
+ * `--ordered` is combined with `--report-order=completion`. A failing run also throws,
  * so the CLI exits nonzero; in JSON mode the result object is written first,
  * with `ok: false`, so callers still receive the failure details.
  *
@@ -1008,61 +1571,10 @@ const SHUTDOWN_IDLE_CHECK_MS = 10;
  * belong to the caller — reporting them would be wrong and exiting would take
  * the caller down with us.
  */
-/**
- * Import one test module under a deadline.
- *
- * A module whose top level never settles would otherwise hold a serial run
- * open for the life of the job with no test to blame it on. The import cannot
- * be cancelled, so the only useful outcome is to name the file and exit; the
- * message goes to `console.log` because `exit()` flushes stdout while the
- * command writer buffers separately.
- */
-async function importWithin(specifier: string, display: string, deadlineMs: number): Promise<void> {
-  if (deadlineMs <= 0) {
-    await import(specifier);
-    return;
-  }
-  const expiry = loopTimeout(deadlineMs);
-  expiry.unref();
-  let loaded: boolean;
-  try {
-    loaded = await Promise.race([import(specifier).then(() => true), expiry.then(() => false)]);
-  } finally {
-    expiry.cancel();
-  }
-  if (!loaded) {
-    console.log(`Bail out! ${tapName(display)} did not finish loading within ${deadlineMs}ms`);
-    console.log(`# active handles: ${JSON.stringify(activeHandleCounts())}`);
-    processExit(1);
-  }
-}
-
-/**
- * Import every file for a serial run, recording a file that fails to load as a
- * failed root test named exactly as the parallel runner names it.
- *
- * One broken file must neither stop its siblings from running nor vanish from
- * the report, and both modes must produce the same plan and counts. `throw
- * undefined` is legal, so the failure is kept apart from its value.
- */
-async function importSerialFiles(files: readonly string[], deadlineMs: number): Promise<void> {
-  const { test } = await import('fino:test/test');
-  for (const file of files) {
-    let failed = false;
-    let reason: unknown;
-    try {
-      await importWithin(normalizeModuleSpecifier(file), file, deadlineMs);
-    } catch (error) {
-      failed = true;
-      reason = error;
-    }
-    if (!failed) continue;
-    test(`${file} failed to load or run`, () => {
-      throw reason ?? new Error(`${file} failed without an error value`);
-    });
-  }
-}
-async function reportLeakedHandles(ownsProcess: boolean): Promise<boolean> {
+async function reportLeakedHandles(
+  ownsProcess: boolean,
+  log: (line: string) => void,
+): Promise<boolean> {
   if (!ownsProcess || !loopAlive()) return false;
   // The command is driven until it settles, so an unreferenced timer still
   // fires after every other handle has closed. Re-check liveness often: a run
@@ -1083,11 +1595,9 @@ async function reportLeakedHandles(ownsProcess: boolean): Promise<boolean> {
     .map(([name, value]) => `${name}=${String(value)}`);
   // console goes to the same stdout `exit()` flushes synchronously; a task
   // writer buffers separately and would lose the diagnostic on the way out.
-  console.log(`# leaked handles: still alive ${SHUTDOWN_GRACE_MS}ms after the last test reported`);
-  console.log(
-    `# ${held.length > 0 ? held.join(' ') : 'no counted handles; V8 tasks or a wake source'}`,
-  );
-  console.log('# exiting rather than hanging; find the test that did not clean up');
+  log(`# leaked handles: still alive ${SHUTDOWN_GRACE_MS}ms after the last test reported`);
+  log(`# ${held.length > 0 ? held.join(' ') : 'no counted handles; V8 tasks or a wake source'}`);
+  log('# exiting rather than hanging; find the test that did not clean up');
   return true;
 }
 const command = new Task({
@@ -1102,6 +1612,7 @@ const command = new Task({
       durations?: unknown;
       parallel?: unknown;
       ordered?: unknown;
+      'report-order'?: unknown;
       coverage?: unknown;
       timeout?: unknown;
     },
@@ -1111,131 +1622,162 @@ const command = new Task({
     // it — and a nested run must not judge the outer run's handles as its own
     // leak, nor exit the process out from under it. A live loop is not the
     // signal: a bare script already has a wake-pipe read registered.
+    // Under --json, stdout is one JSON array on every path: groups stream into
+    // it as they are reported, and a summary element closes it, including
+    // when the command fails before any test runs.
+    const stream =
+      ctx.writer.mode === 'json' ? new JsonArrayStream((line) => writeLine(1, line)) : undefined;
     const ownsProcess = !testRunActive();
-    const testFiles = Array.isArray(input.files) ? input.files : [];
-    const filter = typeof input.filter === 'string' ? input.filter : undefined;
-    const showOutput = typeof input['show-output'] === 'string' ? input['show-output'] : 'failures';
-    const durations = input.durations === true;
-    const parallel = input.parallel === true;
-    const coveragePath = typeof input.coverage === 'string' ? input.coverage : undefined;
-    const timeout = typeof input.timeout === 'number' ? input.timeout : undefined;
-    if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 0)) {
-      throw new Error(`Invalid --timeout value "${String(input.timeout)}" (expected ms >= 0)`);
+    // An interrupted --json command still ends its array -- from file discovery
+    // and coverage startup to the leak check -- with a summary naming the
+    // signal, and exits with the conventional 128 + signal number status.
+    const interrupt: JsonInterrupt = {};
+    const signals = stream !== undefined && ownsProcess ? JSON_INTERRUPT_SIGNALS : [];
+    for (const [name, signo] of signals) {
+      void loopSignal(signo, () => {
+        if (interrupt.close !== undefined) interrupt.close(name);
+        else
+          stream!.close(
+            fatalJsonSummary(`interrupted by ${name}`, { interrupted: true, signal: name }),
+          );
+        processExit(128 + signo);
+      });
     }
-    if (showOutput !== 'failures' && showOutput !== 'always' && showOutput !== 'never') {
-      throw new Error(
-        `Invalid --show-output value "${showOutput}" (expected failures, always, or never)`,
-      );
-    }
-    if (testFiles.length === 0) {
-      throw new Error('fino test: no test files specified');
-    }
-    if (coveragePath !== undefined) await startCoverage(coveragePath);
-    allowInternalForTests();
-    const expandedFiles: string[] = [];
-    for (const raw of testFiles) {
-      const expanded = await expandArg(String(raw));
-      expandedFiles.push(...expanded);
-    }
-    const importFiles = expandedFiles.some(isTestModuleFile)
-      ? expandedFiles.filter(isTestModuleFile)
-      : expandedFiles;
-    if (importFiles.length === 0) {
-      throw new Error(`fino test: no test files matched ${testFiles.map(String).join(', ')}`);
-    }
-    const runOptions =
-      filter === undefined
-        ? {
-            showOutput,
-            durations,
-            timeout,
-          }
-        : {
-            filter,
-            showOutput,
-            durations,
-            timeout,
-          };
-    let output: unknown;
-    const parallelFiles: ParallelTestFile[] = [];
-    if (parallel) {
+    try {
+      const testFiles = Array.isArray(input.files) ? input.files : [];
+      const filter = typeof input.filter === 'string' ? input.filter : undefined;
+      const showOutput =
+        typeof input['show-output'] === 'string' ? input['show-output'] : 'failures';
+      const durations = input.durations === true;
+      const parallel = input.parallel === true;
+      const requestedOrder = input['report-order'] ?? 'serial';
+      if (requestedOrder !== 'serial' && requestedOrder !== 'completion') {
+        throw new Error(
+          `Invalid --report-order value "${String(requestedOrder)}" (expected serial or completion)`,
+        );
+      }
+      if (input.ordered === true && requestedOrder !== 'serial') {
+        throw new Error('--ordered is a deprecated alias for --report-order=serial');
+      }
+      if (input.ordered === true) {
+        console.error('fino test: --ordered is deprecated; use --report-order=serial');
+      }
+      const coveragePath = typeof input.coverage === 'string' ? input.coverage : undefined;
+      const timeout = typeof input.timeout === 'number' ? input.timeout : undefined;
+      if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 0)) {
+        throw new Error(`Invalid --timeout value "${String(input.timeout)}" (expected ms >= 0)`);
+      }
+      if (showOutput !== 'failures' && showOutput !== 'always' && showOutput !== 'never') {
+        throw new Error(
+          `Invalid --show-output value "${showOutput}" (expected failures, always, or never)`,
+        );
+      }
+      if (testFiles.length === 0) {
+        throw new Error('fino test: no test files specified');
+      }
+      if (coveragePath !== undefined) await startCoverage(coveragePath);
+      allowInternalForTests();
+      const expandedFiles: string[] = [];
+      for (const raw of testFiles) {
+        const expanded = await expandArg(String(raw));
+        expandedFiles.push(...expanded);
+      }
+      const importFiles = expandedFiles.some(isTestModuleFile)
+        ? expandedFiles.filter(isTestModuleFile)
+        : expandedFiles;
+      if (importFiles.length === 0) {
+        throw new Error(`fino test: no test files matched ${testFiles.map(String).join(', ')}`);
+      }
+      const runOptions =
+        filter === undefined
+          ? {
+              showOutput,
+              durations,
+              timeout,
+            }
+          : {
+              filter,
+              showOutput,
+              durations,
+              timeout,
+            };
+      let output: unknown;
+      const testFileList: ParallelTestFile[] = [];
       const seen = new Set<string>();
       for (const file of importFiles) {
         const specifier = normalizeModuleSpecifier(file);
         if (seen.has(specifier)) continue;
         seen.add(specifier);
-        parallelFiles.push({
+        testFileList.push({
           display: file,
           specifier,
         });
       }
-    }
-    // A failing run throws, and the leak check has to happen anyway: a test
-    // that both fails and leaks would otherwise print its failure and then
-    // hang forever on the leaked handle, since nothing after this point runs.
-    // In JSON mode stdout belongs to the single result object, so the TAP
-    // report is collected here and returned as `output` instead of printed.
-    const json = ctx.writer.mode === 'json';
-    const lines: string[] = [];
-    const sink = json ? (line: string) => void lines.push(line) : undefined;
-    const jsonResult = (ok: boolean) => ({
-      command: 'test',
-      ok,
-      files: testFiles.map(String),
-      imported: importFiles,
-      filter,
-      showOutput,
-      durations,
-      timeout,
-      parallel,
-      // Output is always in serial order; `--ordered` is accepted and ignored.
-      ordered: true,
-      coverage: coveragePath,
-      output: lines.join('\n'),
-    });
-    // A stalled parallel run exits from inside the watchdog, past the normal
-    // JSON write below; without this its Bail out! diagnostics would be lost.
-    const beforeBail = json
-      ? async () => {
-          // The result is plain JSON data; the cast only bridges the optional
-          // `undefined` fields that TaskJsonValue does not model.
-          await ctx.writer.writeJson?.(jsonResult(false) as never);
-        }
-      : undefined;
-    let runFailed = false;
-    let runFailure: unknown;
-    try {
-      if (parallel) {
-        output = await runParallelTests(parallelFiles, runOptions, ctx.signal, sink, beforeBail);
-      } else {
-        await importSerialFiles(importFiles, workerResultDeadlineMs(runOptions));
-        const { run } = await import('fino:test/test');
-        output = await run(sink ? { ...runOptions, write: sink } : runOptions);
+      // A failing run throws, and the leak check has to happen anyway: a test
+      // that both fails and leaks would otherwise print its failure and then
+      // hang forever on the leaked handle, since nothing after this point runs.
+      const reportOrder: ReportOrder = requestedOrder;
+      const json: JsonReport | undefined =
+        stream === undefined
+          ? undefined
+          : {
+              stream,
+              fields: {
+                command: 'test',
+                files: testFiles.map(String),
+                imported: importFiles,
+                filter: filter ?? null,
+                showOutput,
+                durations,
+                timeout: timeout ?? null,
+                parallel,
+                reportOrder,
+                coverage: coveragePath ?? null,
+              },
+            };
+      let runFailed = false;
+      let runFailure: unknown;
+      try {
+        // A serial run is a parallel run with room for one group: the same
+        // Realms, output buffering, and reporting points, so both modes write
+        // identical output for the same files.
+        const concurrency = parallel ? parallelTestConcurrency(configuredReactorThreadCount()) : 1;
+        output = await runFileRealms(testFileList, runOptions, ctx.signal, {
+          concurrency,
+          reportOrder,
+          ownsProcess,
+          interrupt,
+          ...(json === undefined ? {} : { json }),
+        });
+      } catch (error) {
+        runFailed = true;
+        runFailure = error;
       }
-    } catch (error) {
-      runFailed = true;
-      runFailure = error;
-    }
-    if (await reportLeakedHandles(ownsProcess)) {
-      // Throwing would not help: whatever leaked still holds the loop open, so
-      // the process would report the failure and then hang anyway. Exiting is
-      // the only way to turn the leak into a result CI can see. Print why the
-      // run failed first, because exiting skips the CLI's own error reporting.
-      if (runFailed) console.log(`# ${errorText(runFailure)}`);
-      processExit(1);
-    }
-    if (json) {
-      const result = jsonResult(!runFailed);
-      // Write the result before failing, so callers see the report and the CLI
-      // still exits nonzero.
-      await ctx.writer.writeJson(result);
+      // Under --json the array is already closed; anything more goes to stderr.
+      const log = json === undefined ? console.log : console.error;
+      if (await reportLeakedHandles(ownsProcess, log)) {
+        // Throwing would not help: whatever leaked still holds the loop open, so
+        // the process would report the failure and then hang anyway. Exiting is
+        // the only way to turn the leak into a result CI can see. Print why the
+        // run failed first, because exiting skips the CLI's own error reporting.
+        if (runFailed) log(`# ${errorText(runFailure)}`);
+        processExit(1);
+      }
       if (runFailed) throw runFailure;
-      return result;
+      return output;
+    } catch (error) {
+      stream?.close(fatalJsonSummary(error));
+      throw error;
+    } finally {
+      for (const [, signo] of signals) loopRemoveSignal(signo);
     }
-    if (runFailed) throw runFailure;
-    return output;
   },
   cli: {
+    // An invalid command line still yields one JSON array under --json.
+    onParseError(error, { outputMode }) {
+      if (outputMode !== 'json') return;
+      new JsonArrayStream((line) => writeLine(1, line)).close(fatalJsonSummary(error));
+    },
     options: [
       {
         flags: '--filter',
@@ -1258,9 +1800,15 @@ const command = new Task({
         description: 'Run test files in isolated concurrent Realms',
       },
       {
+        flags: '--report-order',
+        type: 'string',
+        description:
+          'When finished files are written: serial (default, identical in every mode) or completion',
+      },
+      {
         flags: '--ordered',
         type: 'boolean',
-        description: 'Accepted for compatibility; parallel output is always in serial order',
+        description: 'Deprecated alias for --report-order=serial',
       },
       {
         flags: '--timeout',

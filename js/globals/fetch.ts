@@ -146,7 +146,7 @@ import { DOMException } from './encoding.ts';
 import type { AbortSignal } from './abort.ts';
 import { encodeUtf8 } from 'internal:encoding';
 import { ReadableStream, isReadableStreamDisturbed } from './webstreams.ts';
-import { timeoutError, withAbort, withDeadline } from 'internal:abort';
+import { timeoutError, withAbort, withDeadline, type AbortSource } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../internal/stream.ts';
 // ---------------------------------------------------------------------------
 // Constants
@@ -167,6 +167,12 @@ export interface FetchResponseMetadata {
   localAddress: unknown | null;
   remoteAddress: unknown | null;
   alpnProtocol: string | null;
+  /**
+   * Resolves once the transport has delivered the whole body and rejects when
+   * its stream or connection fails, without anything reading the body. Absent
+   * where the transport only learns that by reading (HTTP/1.1).
+   */
+  bodyClosed?: Promise<void> | null;
 }
 /** Read transport metadata recorded by the fetch implementation. @internal */
 export function _getFetchResponseMetadata(response: Response): FetchResponseMetadata | null {
@@ -879,14 +885,21 @@ async function _connectH3(
   route: H3Route,
   quic: FetchQuicOptions,
   connectTimeout: number | undefined,
+  cancelled: AbortSource,
 ): Promise<H3PoolConnection> {
   const host = route.alt?.host ?? _urlHostname(parsed);
   const port = route.alt?.port ?? (parsed.port ? Number(parsed.port) : 443);
   const handshakeTimeoutMs =
     _h3HandshakeTimeoutMsForTest ?? (route.pinned ? undefined : H3_ALT_SVC_HANDSHAKE_MS);
-  const establish = async (): Promise<H3PoolConnection> => {
+  const establish = async (signal: AbortSource): Promise<H3PoolConnection> => {
     const address = await _resolveQuicAddress(host, port);
+    // Cancelled during the lookup: a connect not yet started has nothing to end.
+    if (signal.aborted) throw signal.reason;
     const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
+    // A cancelled pool slot or an expired deadline closes the endpoint, which
+    // ends the handshake now instead of when it times out.
+    const stop = () => void endpoint.close().catch(() => {});
+    signal.addEventListener('abort', stop, { once: true });
     let conn: QuicConnection | null = null;
     let stage = `connect ${address.ip}:${address.port}`;
     try {
@@ -927,11 +940,13 @@ async function _connectH3(
         await endpoint.close();
       } catch (_) {}
       throw _describeQuicClose(error, conn, stage);
+    } finally {
+      signal.removeEventListener('abort', stop);
     }
   };
-  if (connectTimeout === undefined) return establish();
   return withDeadline(establish, {
-    timeoutMs: Math.max(0, connectTimeout),
+    signal: cancelled,
+    timeoutMs: connectTimeout === undefined ? undefined : Math.max(0, connectTimeout),
     timeoutReason: timeoutError('HTTP/3 connection timeout'),
     onLate: (entry) => void _closeH3Connection(entry),
   });
@@ -949,7 +964,11 @@ function _acquireH3(
 ) {
   const key = _h3Key(parsed, route, quic);
   return _h3Pool
-    .acquire(key, () => _connectH3(key, parsed, route, quic, connectTimeout), signal)
+    .acquire(
+      key,
+      (cancelled) => _connectH3(key, parsed, route, quic, connectTimeout, cancelled),
+      signal,
+    )
     .catch((error: unknown) => {
       if (error !== null && typeof error === 'object' && !signal?.aborted) {
         try {
@@ -1021,6 +1040,9 @@ async function _singleFetchH3(
         localAddress: entry.conn.localAddress,
         remoteAddress: entry.conn.remoteAddress,
         alpnProtocol: 'h3',
+        bodyClosed:
+          ((response as any).__h3Body as { closed?: Promise<void> } | null | undefined)?.closed ??
+          null,
       });
       return built;
     } catch (error) {
@@ -1046,6 +1068,9 @@ function _outgoingRequest(url: string, options: H3RequestOptions): Request {
     method: options.method,
     headers: options.headers,
     body: options.body !== null ? (options.body as any) : undefined,
+    // fetch() already enforced the caller's duplex opt-in; this Request only
+    // derives header fields and never reads the body.
+    duplex: 'half',
   } as any);
   _appendTrustedHeaders(request, options.trustedHeaders);
   // Accept-Encoding is a forbidden request header, so the Request guard drops
@@ -2228,13 +2253,20 @@ export function _closeFetchH2PoolEntryForTest(origin: string): Promise<boolean> 
 export function _resetFetchH2Pool(): Promise<void> {
   return _h2Pool.closeAll();
 }
-/** Close one HttpClient-owned H1/H2/H3 transport slot. @internal */
-export async function _closeFetchPoolSlot(origin: string, slot: string): Promise<void> {
+/**
+ * Close one HttpClient-owned H1/H2/H3 transport slot. Connects in flight are
+ * cancelled unless `options.connecting` is false. @internal
+ */
+export async function _closeFetchPoolSlot(
+  origin: string,
+  slot: string,
+  options: { connecting?: boolean } = {},
+): Promise<void> {
   const prefix = `${_originKey(new URL(origin))}#${slot}#`;
   await Promise.all([
-    _h1Pool.evictWhere((key) => key.startsWith(prefix)),
+    _h1Pool.evictWhere((key) => key.startsWith(prefix), options),
     _h2Pool.evictPrefix(prefix),
-    _h3Pool.evictWhere((key) => key.startsWith(`${slot}|${_originKey(new URL(origin))}|`)),
+    _h3Pool.evictWhere((key) => key.startsWith(`${slot}|${_originKey(new URL(origin))}|`), options),
   ]);
 }
 /** Inspect an HttpClient-owned H1 slot for focused pool tests. @internal */
