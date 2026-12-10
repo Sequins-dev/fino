@@ -31,6 +31,7 @@
 import { encodeHex } from 'fino:bytes';
 import { dlopen, FfiCallback, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, loadFirst, type LibraryCandidate } from 'internal:ffi/library';
+import { env, os } from 'internal:process';
 import { randomOverride } from 'internal:runtime/random';
 import { encodeUtf8, decodeUtf8 } from './encoding.ts';
 /**
@@ -212,6 +213,10 @@ const _cryptoSymbols = {
   EVP_aes_256_cbc: {
     parameters: [],
     result: 'pointer',
+  },
+  ERR_clear_error: {
+    parameters: [],
+    result: 'void',
   },
   ERR_get_error: {
     parameters: [],
@@ -968,16 +973,22 @@ function _requireSslQuic(): SslQuicLibrary {
   if (_libsslQuic === null) throw new Error('OpenSSL QUIC SSL not available');
   return _libsslQuic;
 }
+function _clearErrorQueue(): void {
+  _libcrypto?.symbols.ERR_clear_error?.();
+}
 // ---------------------------------------------------------------------------
 // Error helper
 // ---------------------------------------------------------------------------
 /**
- * Read the most recent OpenSSL error as text.
+ * Read the most recent OpenSSL error as text and drain the error queue.
  *
  * Returns `OpenSSL not available` when libcrypto is missing and `no error` when
- * the OpenSSL error queue is empty. Otherwise it drains one error code from the
- * queue and formats it with `ERR_error_string_n()`. This is a low-level helper;
- * callers should include their own operation context in thrown errors.
+ * the OpenSSL error queue is empty. Otherwise it pops the primary error code
+ * with `ERR_get_error()`, formats it with `ERR_error_string_n()`, and clears
+ * any remaining queued errors with `ERR_clear_error()` so stale errors cannot
+ * leak into later calls or other Realms sharing the reactor thread. This is a
+ * low-level helper; callers should include their own operation context in
+ * thrown errors.
  *
  * ```ts no_run
  * import { getErrorString, randBytes, cryptoAvailable } from 'internal:openssl';
@@ -998,6 +1009,7 @@ export function getErrorString(): string {
   if (code === 0n) return 'no error';
   const buf = new ArrayBuffer(256);
   _libcrypto.symbols.ERR_error_string_n(code, buf, 256);
+  _clearErrorQueue();
   const bytes = new Uint8Array(buf);
   const end = bytes.indexOf(0);
   return String.fromCharCode(...bytes.subarray(0, end >= 0 ? end : bytes.length));
@@ -3777,11 +3789,70 @@ export function sslCtxSetServernameCallback(
   }
   return cb;
 }
+// Static Linux OpenSSL builds compile in a build-time OPENSSLDIR that does not
+// exist at runtime, so SSL_CTX_set_default_verify_paths() leaves the store
+// empty unless SSL_CERT_FILE or SSL_CERT_DIR is configured.
+const LINUX_CA_BUNDLE_FILES = [
+  '/etc/ssl/certs/ca-certificates.crt', // Debian / Ubuntu / Gentoo / Arch
+  '/etc/pki/tls/certs/ca-bundle.crt', // Fedora / RHEL 6+ / CentOS / Rocky / Alma
+  '/etc/ssl/ca-bundle.pem', // openSUSE / SLES
+  '/etc/pki/tls/cacert.pem', // OpenELEC
+  '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem', // CentOS / RHEL 7+
+  '/etc/ssl/cert.pem', // Alpine Linux
+  '/etc/certs/ca-certificates.crt', // older Debian / NixOS
+] as const;
+const LINUX_CA_BUNDLE_DIRS = [
+  '/etc/ssl/certs',
+  '/etc/pki/tls/certs',
+  '/etc/ca-certificates',
+] as const;
+let _cachedLinuxCaFile: string | null = null;
+function _hasNonEmptyEnv(value: string | undefined): boolean {
+  return typeof value === 'string' && value.length > 0;
+}
+function _tryLoadVerifyLocation(
+  lib: SslLibrary,
+  ctx: object,
+  caFile: string | null,
+  caPath: string | null,
+): boolean {
+  const fileBuf = caFile !== null ? encodeUtf8(caFile + '\0') : null;
+  const pathBuf = caPath !== null ? encodeUtf8(caPath + '\0') : null;
+  const rc = lib.symbols.SSL_CTX_load_verify_locations(ctx, fileBuf, pathBuf);
+  if (rc === 1) return true;
+  _clearErrorQueue();
+  return false;
+}
+function _loadLinuxFallbackVerifyPaths(lib: SslLibrary, ctx: object): void {
+  if (_hasNonEmptyEnv(env.SSL_CERT_FILE) || _hasNonEmptyEnv(env.SSL_CERT_DIR)) {
+    return;
+  }
+  let failedCached: string | null = null;
+  if (_cachedLinuxCaFile !== null) {
+    if (_tryLoadVerifyLocation(lib, ctx, _cachedLinuxCaFile, null)) return;
+    failedCached = _cachedLinuxCaFile;
+    _cachedLinuxCaFile = null;
+  }
+  for (const candidate of LINUX_CA_BUNDLE_FILES) {
+    if (candidate === failedCached) continue;
+    if (_tryLoadVerifyLocation(lib, ctx, candidate, null)) {
+      _cachedLinuxCaFile = candidate;
+      return;
+    }
+  }
+  for (const dir of LINUX_CA_BUNDLE_DIRS) {
+    _tryLoadVerifyLocation(lib, ctx, null, dir);
+  }
+}
 /**
  * Configure a TLS context to use OpenSSL's default trust paths.
  *
- * This is normally called for client contexts that verify peers. Unavailable
- * libssl and OpenSSL trust-path setup failures throw.
+ * Calls `SSL_CTX_set_default_verify_paths()` first and throws if OpenSSL
+ * rejects it. On Linux, when neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` is a
+ * non-empty string, probes standard system CA bundle files (caching the first
+ * working bundle path and re-probing if it later fails) and falls back to
+ * standard Linux CA directories if no bundle file loads. Failed probes clear
+ * OpenSSL's thread-local error queue.
  *
  * ```ts no_run
  * import { sslCtxNewClient, sslCtxSetDefaultVerifyPaths, sslCtxFree, tlsAvailable } from 'internal:openssl';
@@ -3795,8 +3866,12 @@ export function sslCtxSetServernameCallback(
  * @internal
  */
 export function sslCtxSetDefaultVerifyPaths(ctx: object): void {
-  const rc = _requireSsl().symbols.SSL_CTX_set_default_verify_paths(ctx);
+  const lib = _requireSsl();
+  const rc = lib.symbols.SSL_CTX_set_default_verify_paths(ctx);
   if (rc !== 1) throw new Error('SSL_CTX_set_default_verify_paths failed: ' + getErrorString());
+  if (os === 'linux') {
+    _loadLinuxFallbackVerifyPaths(lib, ctx);
+  }
 }
 /**
  * Load CA certificates for peer verification from a file and/or directory.
@@ -4736,23 +4811,25 @@ export function sslSetHostname(ssl: object, hostname: string): void {
  * @internal
  */
 export function sslConnect(ssl: object): number {
-  return _requireSsl().symbols.SSL_connect(ssl);
+  const lib = _requireSsl();
+  _clearErrorQueue();
+  return lib.symbols.SSL_connect(ssl);
 }
 /**
  * Perform a server TLS handshake step.
  *
- * Returns the raw `SSL_accept()` result (typed as a promise for existing
- * callers, which `await` it), usually `1` on success. The call is synchronous
- * on the calling thread over a non-blocking socket, so SSL_CTX callbacks such
- * as the server ALPN selector (see `sslCtxSetAlpnServerProtos()`) run inline
- * during it and must stay alive while any handshake can still call
- * `SSL_accept`. Non-positive results require `sslGetError()` handling by the
- * caller.
+ * Clears the thread-local OpenSSL error queue before calling `SSL_accept()` and
+ * returns its raw integer result, usually `1` on success. The call runs
+ * synchronously on the calling thread over a non-blocking socket, so `SSL_CTX`
+ * callbacks such as the server ALPN selector (see `sslCtxSetAlpnServerProtos()`)
+ * run inline during it and must stay alive while any handshake can still call
+ * `SSL_accept`. Non-positive results must be classified immediately with
+ * `sslGetError()` before yielding to the event loop.
  *
  * ```ts no_run
  * import { sslAccept, sslGetError, SSL_ERROR_WANT_READ } from 'internal:openssl';
- * async function handshakeServer(ssl: object): Promise<boolean> {
- *   const rc = await sslAccept(ssl);
+ * function handshakeServer(ssl: object): boolean {
+ *   const rc = sslAccept(ssl);
  *   if (rc === 1) return true;
  *   return sslGetError(ssl, rc) === SSL_ERROR_WANT_READ; // retry later
  * }
@@ -4760,8 +4837,10 @@ export function sslConnect(ssl: object): number {
  *
  * @internal
  */
-export function sslAccept(ssl: object): Promise<number> {
-  return _requireSsl().symbols.SSL_accept(ssl) as Promise<number>;
+export function sslAccept(ssl: object): number {
+  const lib = _requireSsl();
+  _clearErrorQueue();
+  return lib.symbols.SSL_accept(ssl);
 }
 /**
  * Set the ALPN protocol selection callback on a server SSL_CTX.
@@ -4844,7 +4923,9 @@ export function sslCtxSetAlpnServerProtos(ctx: object, protocols: string[]): obj
  * @internal
  */
 export function sslRead(ssl: object, buf: ArrayBuffer | ArrayBufferView, len: number): number {
-  return _requireSsl().symbols.SSL_read(ssl, buf, len);
+  const lib = _requireSsl();
+  _clearErrorQueue();
+  return lib.symbols.SSL_read(ssl, buf, len);
 }
 /**
  * Read decrypted bytes with OpenSSL's `size_t`-based `SSL_read_ex` API.
@@ -4869,8 +4950,10 @@ export function sslRead(ssl: object, buf: ArrayBuffer | ArrayBufferView, len: nu
  * @internal
  */
 export function sslReadEx(ssl: object, buf: ArrayBuffer): number | null {
+  const lib = _requireSsl();
   const out = new ArrayBuffer(8);
-  const rc = _requireSsl().symbols.SSL_read_ex(ssl, buf, buf.byteLength, out);
+  _clearErrorQueue();
+  const rc = lib.symbols.SSL_read_ex(ssl, buf, buf.byteLength, out);
   if (rc === 1) return Number(new DataView(out).getBigUint64(0, true));
   const err = sslGetError(ssl, rc);
   if (err === SSL_ERROR_ZERO_RETURN) return 0;
@@ -4898,7 +4981,9 @@ export function sslReadEx(ssl: object, buf: ArrayBuffer): number | null {
  * @internal
  */
 export function sslWrite(ssl: object, buf: Uint8Array | ArrayBuffer, len: number): number {
-  return _requireSsl().symbols.SSL_write(ssl, buf, len);
+  const lib = _requireSsl();
+  _clearErrorQueue();
+  return lib.symbols.SSL_write(ssl, buf, len);
 }
 /**
  * Write bytes to a QUIC stream with an optional concluding FIN.
@@ -4924,8 +5009,10 @@ export function sslWriteEx2(
   buf: Uint8Array | ArrayBuffer,
   conclude = false,
 ): number | null {
+  const lib = _requireSslQuic();
   const out = new ArrayBuffer(8);
-  const rc = _requireSslQuic().symbols.SSL_write_ex2(
+  _clearErrorQueue();
+  const rc = lib.symbols.SSL_write_ex2(
     ssl,
     buf,
     buf.byteLength,
@@ -4976,7 +5063,9 @@ export function sslStreamConclude(ssl: object): void {
  * @internal
  */
 export function sslShutdownQuicRapid(ssl: object): number {
-  return _requireSsl().symbols.SSL_shutdown_ex(ssl, SSL_SHUTDOWN_FLAG_RAPID, null, 0);
+  const lib = _requireSsl();
+  _clearErrorQueue();
+  return lib.symbols.SSL_shutdown_ex(ssl, SSL_SHUTDOWN_FLAG_RAPID, null, 0);
 }
 /**
  * Initiate or continue the TLS shutdown sequence.
@@ -4998,7 +5087,9 @@ export function sslShutdownQuicRapid(ssl: object): number {
  * @internal
  */
 export function sslShutdown(ssl: object): number {
-  return _requireSsl().symbols.SSL_shutdown(ssl);
+  const lib = _requireSsl();
+  _clearErrorQueue();
+  return lib.symbols.SSL_shutdown(ssl);
 }
 /**
  * Translate a raw SSL operation result to an OpenSSL error code.
