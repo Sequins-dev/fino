@@ -39,7 +39,7 @@
  */
 import { type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
-import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
+import { AbstractCompressionTransform, concat, toU8, type ByteInput } from './common.ts';
 const snappySymbols = {
   snappy_compress: {
     parameters: ['buffer', 'usize', 'buffer', 'buffer'],
@@ -168,9 +168,8 @@ export function snappyDecompress(
  *
  * @internal
  */
-abstract class SnappyCodec implements CompressionTransform {
+abstract class SnappyCodec extends AbstractCompressionTransform {
   #chunks: Uint8Array[] = [];
-  #closed = false;
   #emitEmpty: boolean;
   /**
    * Configures zero-input `finish()` behavior: when `emitEmpty` is true the
@@ -178,63 +177,22 @@ abstract class SnappyCodec implements CompressionTransform {
    * returns no chunks.
    */
   constructor(emitEmpty: boolean) {
+    super();
     this.#emitEmpty = emitEmpty;
   }
-  /**
-   * Buffer one input chunk.
-   *
-   * Always returns an empty array — a block codec cannot emit anything until
-   * the input is complete. Throws if the codec has been closed by `finish()`,
-   * `close()`, or disposal.
-   */
-  write(chunk: ByteInput): Uint8Array[] {
-    if (this.#closed) throw new Error('compression stream is closed');
-    this.#chunks.push(toU8(chunk));
+  protected doWrite(chunk: Uint8Array): Uint8Array[] {
+    this.#chunks.push(chunk);
     return [];
   }
-  /**
-   * Concatenate everything written so far, transform it as one Snappy block,
-   * and close the codec.
-   *
-   * Returns at most one chunk. The codec is closed even if the block transform
-   * throws, so a failed `finish()` cannot be retried. Throws if already
-   * closed.
-   */
-  finish(): Uint8Array[] {
-    if (this.#closed) throw new Error('compression stream is closed');
+  protected doFinish(): Uint8Array[] {
     const input = concat(this.#chunks);
     this.#chunks = [];
-    this.close();
     return input.byteLength === 0 && !this.#emitEmpty ? [] : [this.block(input)];
   }
   /** Compress or decompress the fully-buffered input as a single Snappy block. */
   protected abstract block(input: Uint8Array): Uint8Array;
-  /**
-   * Drain an async source through the codec, yielding the single output block
-   * after the source ends.
-   *
-   * The codec is closed in a `finally` block, so abandoning the generator
-   * early still releases the buffered input.
-   */
-  async *transform(source: AsyncIterable<ByteInput>): AsyncGenerator<Uint8Array> {
-    try {
-      for await (const chunk of source) this.write(chunk);
-      for (const part of this.finish()) yield part;
-    } finally {
-      this.close();
-    }
-  }
-  /**
-   * Mark the codec closed. There is no native state to release; this only
-   * makes further `write`/`finish` calls throw. Safe to call repeatedly.
-   */
-  close(): void {
+  protected override dispose(): void {
     this.#chunks = [];
-    this.#closed = true;
-  }
-  /** Close the codec when leaving a `using` block. */
-  [Symbol.dispose](): void {
-    this.close();
   }
 }
 /**

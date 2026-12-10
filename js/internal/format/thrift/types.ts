@@ -38,7 +38,7 @@ import { ParseError } from 'fino:parsing/scanner';
  * they are on the wire, so this table matches the reference encoding exactly.
  *
  * ```ts no_run
- * import { TType } from 'internal:format/thrift';
+ * import { TType } from 'fino:format/thrift';
  *
  * if (fieldType === TType.STOP) break;       // end of struct fields
  * const isContainer =
@@ -46,8 +46,6 @@ import { ParseError } from 'fino:parsing/scanner';
  *   fieldType === TType.SET ||
  *   fieldType === TType.MAP;
  * ```
- *
- * @internal
  */
 export const TType = {
   STOP: 0,
@@ -74,14 +72,12 @@ export const TType = {
  * exception`. `ONEWAY` calls expect no reply at all.
  *
  * ```ts no_run
- * import { TMessageType } from 'internal:format/thrift';
+ * import { TMessageType } from 'fino:format/thrift';
  *
  * w.writeMessageBegin('ping', TMessageType.CALL, seqid);
  * // ... later, on the response ...
  * if (header.type === TMessageType.EXCEPTION) throw decodeAppException();
  * ```
- *
- * @internal
  */
 export const TMessageType = {
   CALL: 1,
@@ -100,15 +96,13 @@ export const TMessageType = {
  * header nibble is `BOOLEAN_TRUE` or `BOOLEAN_FALSE` and that is the value.
  *
  * ```ts no_run
- * import { CType } from 'internal:format/thrift';
+ * import { CType } from 'fino:format/thrift';
  *
  * // Decode a map header byte: high nibble is the key type, low nibble the value.
  * const keyNibble = mapByte >> 4 & 0xf;
  * const valNibble = mapByte & 0xf;
  * const valuesAreStructs = valNibble === CType.STRUCT;
  * ```
- *
- * @internal
  */
 export const CType = {
   STOP: 0,
@@ -139,14 +133,12 @@ export const CType = {
  * protocol layer rather than malformed input.
  *
  * ```ts no_run
- * import { TType, ttypeToCompact } from 'internal:format/thrift';
+ * import { TType, ttypeToCompact } from 'fino:format/thrift';
  *
  * // Compact list header: element count and element type share a byte.
  * const elemNibble = ttypeToCompact(TType.STRING); // CType.BINARY
  * writer.writeUint8(count << 4 | elemNibble);
  * ```
- *
- * @internal
  */
 export function ttypeToCompact(type: number): number {
   switch (type) {
@@ -186,14 +178,12 @@ export function ttypeToCompact(type: number): number {
  * not a known `CType` — a value the compact reader treats as a corrupt stream.
  *
  * ```ts no_run
- * import { CType, compactToTtype } from 'internal:format/thrift';
+ * import { CType, compactToTtype } from 'fino:format/thrift';
  *
  * // Read a list header byte, recover the logical element type.
  * const elemType = compactToTtype(headerByte); // low nibble only
  * const boolFolded = (headerByte & 0xf) === CType.BOOLEAN_TRUE;
  * ```
- *
- * @internal
  */
 export function compactToTtype(nibble: number): number {
   switch (nibble & 15) {
@@ -239,7 +229,7 @@ export function compactToTtype(nibble: number): number {
  * `'thrift'` across the binary, compact, and JSON protocols.
  *
  * ```ts no_run
- * import { ThriftError } from 'internal:format/thrift';
+ * import { ThriftError } from 'fino:format/thrift';
  *
  * try {
  *   protocol.readStructBegin();
@@ -248,15 +238,9 @@ export function compactToTtype(nibble: number): number {
  *   else throw err;
  * }
  * ```
- *
- * @internal
  */
 export class ThriftError extends ParseError {
-  /**
-   * Error name reported by `ThriftError` instances.
-   *
-   * @internal
-   */
+  /** Error name reported by `ThriftError` instances (`'ThriftError'`). */
   override name = 'ThriftError';
 }
 /**

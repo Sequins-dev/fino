@@ -18,6 +18,7 @@ import {
   dequantizeInto,
   type GgmlTypeInfo,
 } from 'internal:format/gguf/quants';
+import { compensatedDot } from 'internal:math/compensated';
 import type { QuantKernels, Stream, TensorDesc } from 'internal:tensor/backend';
 import { numel } from 'internal:tensor/shape';
 
@@ -84,20 +85,6 @@ function decode(
   return out;
 }
 
-/** Neumaier-compensated `f64` dot product of `a[aAt..aAt+k)` and `b[bAt..bAt+k)`. */
-function dot(a: ArrayLike<number>, aAt: number, b: Float32Array, bAt: number, k: number): number {
-  let sum = 0;
-  let compensation = 0;
-  for (let p = 0; p < k; p++) {
-    const value = a[aAt + p]! * b[bAt + p]!;
-    const total = sum + value;
-    if (Math.abs(sum) >= Math.abs(value)) compensation += sum - total + value;
-    else compensation += value - total + sum;
-    sum = total;
-  }
-  return Number.isFinite(sum) ? sum + compensation : sum;
-}
-
 /** The reference {@link QuantKernels} over a reference backend's memory. */
 export function referenceQuantKernels(access: ReferenceAccess): QuantKernels {
   return Object.freeze({
@@ -119,7 +106,8 @@ export function referenceQuantKernels(access: ReferenceAccess): QuantKernels {
       const input = access.gather(x) as ArrayLike<number>;
       const values = new Float64Array(rows * n);
       for (let i = 0; i < rows; i++) {
-        for (let j = 0; j < n; j++) values[i * n + j] = dot(input, i * k, weights, j * k, k);
+        for (let j = 0; j < n; j++)
+          values[i * n + j] = compensatedDot(input, i * k, weights, j * k, k);
       }
       access.scatter(out, values);
     },

@@ -31,6 +31,7 @@ this public-builtin table and are exercised by their owning command workflows.
 | `fino:module` | `benchmarks/module.bench.ts` |
 | `fino:realm/self` | `benchmarks/realm/self.bench.ts` |
 | `fino:realm/messaging` | `benchmarks/realm/messaging.bench.ts` |
+| `fino:realm/sandbox` | not yet benchmarked |
 | `fino:sim` | not yet benchmarked |
 | `fino:database` | not yet benchmarked |
 | `fino:database/sql` | not yet benchmarked |
@@ -133,17 +134,22 @@ benchmarks, but they are not public builtin coverage targets:
 | `fino:data/dataset` | not yet benchmarked |
 | `fino:data/frame` | not yet benchmarked |
 | `fino:text/tokenizer` | `benchmarks/text/tokenizer.bench.ts` |
+| `fino:text/stop` | not yet benchmarked |
 | `fino:model/hub` | not yet benchmarked |
 | `fino:data/parquet` | `benchmarks/data/parquet.bench.ts` |
 | `fino:data/schema` | `benchmarks/data/schema.bench.ts` |
 | `fino:data/sql` | `benchmarks/data/sql.bench.ts` |
 | `fino:ml/metrics` | `benchmarks/ml/metrics.bench.ts` |
+| `fino:ml/sampling` | not yet benchmarked |
 | `fino:ml/vector` | `benchmarks/ml/vector.bench.ts` |
 | `fino:format/csv` | `benchmarks/format/csv.bench.ts` |
 | `fino:format/flatbuffers` | `benchmarks/format/flatbuffers.bench.ts` |
 | `fino:format/protobuf` | `benchmarks/format/protobuf.bench.ts` |
 | `fino:format/gguf` | `benchmarks/format/gguf.bench.ts` |
 | `fino:format/jinja` | `benchmarks/format/jinja.bench.ts` |
+| `fino:format/ndjson` | not yet benchmarked |
+| `fino:format/safetensors` | not yet benchmarked |
+| `fino:format/thrift` | not yet benchmarked |
 | `fino:format/typescript` | `benchmarks/format/typescript.bench.ts` |
 | `fino:format/toml` | `benchmarks/format/toml.bench.ts` |
 | `fino:format/xml` | `benchmarks/format/xml.bench.ts` |

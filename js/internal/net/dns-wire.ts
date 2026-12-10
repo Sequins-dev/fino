@@ -11,6 +11,7 @@
 import * as sock from '../../net/socket.ts';
 import { Scanner } from '../../parsing/scanner.ts';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
+import { encodeIdnaLabel } from 'internal:net/punycode';
 import { os } from 'internal:process';
 import type { DnsRecordData, DnsResourceRecord, DnsResponse, DnsServer } from '../../net/dns.ts';
 
@@ -105,63 +106,6 @@ export function _randomQueryId(): number {
   return bytes[0]!;
 }
 
-function _adaptPunycodeBias(delta: number, numPoints: number, firstTime: boolean): number {
-  delta = firstTime ? Math.floor(delta / 700) : delta >> 1;
-  delta += Math.floor(delta / numPoints);
-  let k = 0;
-  while (delta > 455) {
-    delta = Math.floor(delta / 35);
-    k += 36;
-  }
-  return k + Math.floor((36 * delta) / (delta + 38));
-}
-
-function _encodePunycodeDigit(digit: number): string {
-  return String.fromCharCode(digit + 22 + 75 * (digit < 26 ? 1 : 0));
-}
-
-function _normalizeDnsLabel(label: string): string {
-  const points = Array.from(label, (ch) => ch.codePointAt(0)!);
-  if (points.every((cp) => cp < 128)) return label;
-  let output = '';
-  let handled = 0;
-  for (const cp of points) {
-    if (cp < 128) {
-      output += String.fromCharCode(cp).toLowerCase();
-      handled++;
-    }
-  }
-  const basic = handled;
-  if (basic > 0) output += '-';
-  let n = 128;
-  let delta = 0;
-  let bias = 72;
-  while (handled < points.length) {
-    let m = Infinity;
-    for (const cp of points) if (cp >= n && cp < m) m = cp;
-    delta += (m - n) * (handled + 1);
-    n = m;
-    for (const cp of points) {
-      if (cp < n) delta++;
-      if (cp !== n) continue;
-      let q = delta;
-      for (let k = 36; ; k += 36) {
-        const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
-        if (q < t) break;
-        output += _encodePunycodeDigit(t + ((q - t) % (36 - t)));
-        q = Math.floor((q - t) / (36 - t));
-      }
-      output += _encodePunycodeDigit(q);
-      bias = _adaptPunycodeBias(delta, handled + 1, handled === basic);
-      delta = 0;
-      handled++;
-    }
-    delta++;
-    n++;
-  }
-  return 'xn--' + output;
-}
-
 export function _encodeName(name: string): Uint8Array {
   if (name.endsWith('.')) name = name.slice(0, -1);
   const labels = name.split('.');
@@ -169,7 +113,7 @@ export function _encodeName(name: string): Uint8Array {
   const parts = [];
   for (const label of labels) {
     if (label.length === 0) continue;
-    const normalizedLabel = _normalizeDnsLabel(label);
+    const normalizedLabel = encodeIdnaLabel(label);
     const bytes = encodeUtf8(normalizedLabel);
     if (bytes.length > 63) throw new Error(`DNS label too long: '${label}'`);
     totalLen += 1 + bytes.length;

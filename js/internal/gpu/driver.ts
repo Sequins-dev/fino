@@ -50,7 +50,7 @@
  *
  * @internal
  */
-import { Held, type Use } from './held.ts';
+import { Held, type Use } from 'internal:concurrency/held';
 
 /** How a driver takes its programs. */
 export type GpuDialect = 'msl' | 'spirv' | 'kir';

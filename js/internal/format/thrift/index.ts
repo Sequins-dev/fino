@@ -50,3 +50,19 @@ export { BinaryProtocol } from './binary.ts';
 export { CompactProtocol } from './compact.ts';
 export { JSONProtocol } from './json.ts';
 export { skip, readValue, writeValue, readStruct, writeStruct, type ThriftValue } from './value.ts';
+export {
+  defineStruct,
+  thriftList,
+  thriftSet,
+  thriftMap,
+  type ProtocolConstructor,
+  type ThriftCodec,
+  type ThriftFieldDescriptor,
+  type ThriftScalarType,
+  type ThriftScalarValue,
+  type ThriftSpecValue,
+  type ThriftStructCodec,
+  type ThriftStructOptions,
+  type ThriftStructSchema,
+  type ThriftTypeSpec,
+} from './struct.ts';

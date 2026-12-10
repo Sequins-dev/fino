@@ -51,10 +51,8 @@
  */
 import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
-import {
-  TextEncoder as _TextEncoder,
-  TextDecoder as _TextDecoder,
-} from '../../../../globals/encoding.ts';
+import { buildNvArray as buildMarshalNvArray, readCStr } from 'internal:ffi/marshal';
+import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
 /**
  * Re-exports of the FFI primitives that H3 callers need together with these
  * bindings.
@@ -385,18 +383,7 @@ export const NGHTTP3_H3_MESSAGE_ERROR = 270n;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-const _enc = new _TextEncoder();
-const _dec = new _TextDecoder();
 let _rcbufScratch = new Uint8Array(256);
-const _encodedHeaderNames = new Map<string, Uint8Array>();
-function encodedHeaderName(name: string): Uint8Array {
-  const lower = name.toLowerCase();
-  const cached = _encodedHeaderNames.get(lower);
-  if (cached !== undefined) return cached;
-  const encoded = _enc.encode(lower);
-  _encodedHeaderNames.set(lower, encoded);
-  return encoded;
-}
 /**
  * Reads a NUL-terminated C string from native memory into a JS string.
  *
@@ -414,20 +401,9 @@ function encodedHeaderName(name: string): Uint8Array {
  * console.log(readCStr(msgPtr)); // "ERR_WOULDBLOCK" style text
  * ```
  */
-export function readCStr(ptr: ArrayBuffer): string {
-  const bytes: number[] = [];
-  let i = 0;
-  while (true) {
-    const b = Pointer.readU8(ptr, i) as number;
-    if (b === 0) break;
-    bytes.push(b);
-    i++;
-  }
-  return _dec.decode(new Uint8Array(bytes));
-}
+export { readCStr };
 /**
- * UTF-8 encodes a string into a fresh `Uint8Array`, sharing this module's
- * `TextEncoder`.
+ * UTF-8 encodes a string into a fresh `Uint8Array`.
  *
  * A thin convenience so H3 helpers can turn a JS string into the raw bytes they
  * need to hand to native calls — request bodies, header values built ad hoc —
@@ -442,9 +418,7 @@ export function readCStr(ptr: ArrayBuffer): string {
  * const addr = Pointer.addr(body); // stable while `body` is retained
  * ```
  */
-export function encodeUtf8(s: string): Uint8Array {
-  return _enc.encode(s);
-}
+export { encodeUtf8 };
 /**
  * Decodes an `nghttp3_rcbuf` reference-counted buffer into a JS string.
  *
@@ -482,7 +456,7 @@ export function readRcbuf(rcbufPtr: ArrayBuffer): string {
   }
   const out = _rcbufScratch.subarray(0, len);
   Pointer.copyFromInto(out, basePtr, len);
-  return _dec.decode(out);
+  return decodeUtf8(out);
 }
 /**
  * Packs a list of header name/value pairs into a native `nghttp3_nv` array for
@@ -519,44 +493,7 @@ export function buildNvArray(headers: Array<[string, string]>): {
   buf: Uint8Array;
   nv: number;
 } {
-  const count = headers.length;
-  // Encode once up front (names are cached; values vary) so we can size the
-  // output buffer, then write name/value bytes straight into it — no per-header
-  // concat blob, and Pointer.addr() called once instead of per header.
-  const names: Uint8Array[] = [];
-  const values: Uint8Array[] = [];
-  let totalData = 0;
-  for (let i = 0; i < count; i++) {
-    const nb = encodedHeaderName(headers[i]![0]);
-    const vb = _enc.encode(headers[i]![1]);
-    names.push(nb);
-    values.push(vb);
-    totalData += nb.length + vb.length;
-  }
-  const buf = new Uint8Array(count * NV_ENTRY_SIZE + totalData);
-  const dv = new DataView(buf.buffer);
-  const bufAddr = Pointer.addr(buf) as bigint;
-  let dataOffset = count * NV_ENTRY_SIZE;
-  for (let i = 0; i < count; i++) {
-    const nb = names[i]!;
-    const vb = values[i]!;
-    const base = i * NV_ENTRY_SIZE;
-    const nameAddr = bufAddr + BigInt(dataOffset);
-    buf.set(nb, dataOffset);
-    dataOffset += nb.length;
-    const valueAddr = bufAddr + BigInt(dataOffset);
-    buf.set(vb, dataOffset);
-    dataOffset += vb.length;
-    dv.setBigUint64(base + NV_NAME, nameAddr, true);
-    dv.setBigUint64(base + NV_VALUE, valueAddr, true);
-    dv.setBigUint64(base + NV_NAMELEN, BigInt(nb.length), true);
-    dv.setBigUint64(base + NV_VALUELEN, BigInt(vb.length), true);
-    buf[base + NV_FLAGS] = NGHTTP3_NV_FLAG_NONE;
-  }
-  return {
-    buf,
-    nv: count,
-  };
+  return buildMarshalNvArray(headers, NGHTTP3_NV_FLAG_NONE);
 }
 // Write an FfiCallback's function pointer into a struct buffer at the given offset.
 /**

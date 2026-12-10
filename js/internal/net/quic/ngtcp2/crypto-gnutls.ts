@@ -54,6 +54,7 @@
 import { encodeHex } from 'fino:bytes';
 import { FfiCallback, Pointer, type dlopen, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst, type LibraryCandidate } from 'internal:ffi/library';
+import { cstr, readCStr } from 'internal:ffi/marshal';
 import { freeNative } from 'internal:runtime/libc';
 /**
  * Re-export of the FFI `Pointer` helper for reading and writing native memory.
@@ -426,23 +427,8 @@ const GNUTLS_CIPHER_PRIORITIES: Record<string, string> = {
 let _initialized = false;
 let _gettimeCallback: FfiCallback | null = null;
 let _truncateTicketTimestamp = false;
-function cstr(value: string): Uint8Array {
-  const bytes = new TextEncoder().encode(value);
-  const out = new Uint8Array(bytes.byteLength + 1);
-  out.set(bytes);
-  return out;
-}
-function readCStr(ptr: ArrayBuffer): string {
-  const bytes: number[] = [];
-  for (let i = 0; ; i++) {
-    const b = Pointer.readU8(ptr, i);
-    if (b === 0) break;
-    bytes.push(b);
-  }
-  return new TextDecoder().decode(new Uint8Array(bytes));
-}
 function readNullableCStr(ptr: ArrayBuffer | null): string {
-  return ptr === null ? '' : readCStr(ptr);
+  return readCStr(ptr);
 }
 function errorString(code: number): string {
   try {

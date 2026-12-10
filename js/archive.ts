@@ -111,7 +111,9 @@
  *   - POSIX pax/tar format: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html
  *   - gzip file format: https://www.rfc-editor.org/rfc/rfc1952
  */
+import { concatBytes, toBytes } from 'fino:bytes';
 import { crc32 } from 'fino:bytes/checksum';
+import { BufferedBytesReader } from 'internal:stream';
 import { DiskFileSystem } from './file/fs.ts';
 import { ConfinedDirectory } from './internal/file/confined.ts';
 import type { FileSystem } from './internal/file/provider.ts';
@@ -487,27 +489,10 @@ interface DosTimestamp {
   dosDate: number;
 }
 function toU8(data: ArchiveInput): Uint8Array {
-  if (typeof data === 'string') return textEncoder.encode(data);
-  if (data instanceof Uint8Array) return data;
-  return new Uint8Array(data);
+  return toBytes(data);
 }
 function decodeUtf8(bytes: Uint8Array): string {
   return textDecoder.decode(bytes);
-}
-function concatBytes(parts: Uint8Array[], total: number | null = null): Uint8Array {
-  if (parts.length === 0) return new Uint8Array(0);
-  if (parts.length === 1) return parts[0]!;
-  if (total === null) {
-    total = 0;
-    for (const part of parts) total += part.byteLength;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
 }
 function normalizedArchivePath(input: string): string {
   const text = String(input).replace(/\\/g, '/');
@@ -2463,70 +2448,30 @@ const EMPTY_BYTES = new Uint8Array(0);
 
 /** Pull-based reader that serves exact byte counts from a chunk iterator. */
 class ChunkStream {
-  #iterator: Iterator<Uint8Array> | AsyncIterator<Uint8Array>;
-  #chunk: Uint8Array = EMPTY_BYTES;
-  #done = false;
+  #reader: BufferedBytesReader;
   constructor(source: ArchiveStreamSource) {
-    if (source instanceof ArrayBuffer) source = new Uint8Array(source);
-    if (source instanceof Uint8Array) source = [source];
-    this.#iterator =
-      Symbol.asyncIterator in source
-        ? (source as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
-        : (source as Iterable<Uint8Array>)[Symbol.iterator]();
-  }
-  /** Ensure buffered bytes are available; false at end of input. */
-  async #fill(): Promise<boolean> {
-    while (this.#chunk.byteLength === 0) {
-      if (this.#done) return false;
-      const result = await this.#iterator.next();
-      if (result.done) {
-        this.#done = true;
-        return false;
-      }
-      if (!(result.value instanceof Uint8Array)) {
-        throw new TypeError('Archive stream chunks must be Uint8Array values');
-      }
-      this.#chunk = result.value;
-    }
-    return true;
+    this.#reader = BufferedBytesReader.fromBytes(source);
   }
   /** Next chunk of at most `max` bytes, or null at end of input. */
   async readSome(max: number): Promise<Uint8Array | null> {
-    if (!(await this.#fill())) return null;
-    const take = Math.min(max, this.#chunk.byteLength);
-    const out = this.#chunk.subarray(0, take);
-    this.#chunk = this.#chunk.subarray(take);
-    return out;
+    if (max <= 0) return EMPTY_BYTES;
+    const result = await this.#reader.read(Math.min(max, 65536));
+    return result.done ? null : result.value;
   }
   /** Exactly `length` bytes; null only when input ended before the first byte. */
   async readExact(length: number, label: string): Promise<Uint8Array | null> {
-    const first = await this.readSome(length);
-    if (first === null) return length === 0 ? EMPTY_BYTES : null;
-    if (first.byteLength === length) return first;
-    const out = new Uint8Array(length);
-    out.set(first);
-    let filled = first.byteLength;
-    while (filled < length) {
-      const next = await this.readSome(length - filled);
-      if (next === null) throw new Error(`Invalid archive stream: truncated ${label}`);
-      out.set(next, filled);
-      filled += next.byteLength;
-    }
-    return out;
+    if (length === 0) return EMPTY_BYTES;
+    const exact = await this.#reader.readExactly(length);
+    if (exact !== null) return exact;
+    if (this.#reader.buffered === 0) return null;
+    throw new Error(`Invalid archive stream: truncated ${label}`);
   }
   async skip(length: number, label: string): Promise<void> {
-    let remaining = length;
-    while (remaining > 0) {
-      const next = await this.readSome(remaining);
-      if (next === null) throw new Error(`Invalid archive stream: truncated ${label}`);
-      remaining -= next.byteLength;
-    }
+    const skipped = await this.#reader.skip(length);
+    if (skipped < length) throw new Error(`Invalid archive stream: truncated ${label}`);
   }
   async close(): Promise<void> {
-    if (!this.#done) {
-      this.#done = true;
-      await this.#iterator.return?.();
-    }
+    await this.#reader.close();
   }
 }
 
@@ -2595,12 +2540,10 @@ function streamEntry(
     body: () => body.open(header.name),
     async bytes() {
       const parts: Uint8Array[] = [];
-      let total = 0;
       for await (const chunk of entry.body()) {
         parts.push(chunk.slice());
-        total += chunk.byteLength;
       }
-      return concatBytes(parts, total);
+      return concatBytes(parts);
     },
     async text() {
       return decodeUtf8(await entry.bytes());
@@ -2874,12 +2817,10 @@ async function* entryChunks(
 
 async function collectChunks(data: StreamWriteEntry['data']): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
-  let total = 0;
   for await (const chunk of entryChunks(data)) {
     parts.push(chunk);
-    total += chunk.byteLength;
   }
-  return concatBytes(parts, total);
+  return concatBytes(parts);
 }
 
 /**

@@ -45,7 +45,7 @@
 import { BitReader, BitWriter, type ByteReader, ByteWriter } from 'fino:bytes/cursor';
 // Decoders build thrift's reader so truncated pages raise ThriftError like
 // the rest of the Parquet metadata path.
-import { ByteReader as ThriftReader } from 'internal:format/thrift';
+import { ByteReader as ThriftReader } from 'fino:format/thrift';
 import { PType } from './types.ts';
 const BLOCK_SIZE = 128;
 const MINIBLOCKS = 4;

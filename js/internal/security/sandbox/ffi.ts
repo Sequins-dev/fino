@@ -29,6 +29,8 @@
  * @internal
  */
 import { Pointer } from 'fino:ffi';
+import { buildCStringArray, cstr } from 'internal:ffi/marshal';
+import { O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY } from 'internal:file/constants';
 import { lib as securityLib, errnoLib } from 'internal:io/security';
 import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
@@ -112,16 +114,7 @@ export const SECCOMP_MODE_FILTER = 2;
  * where the flag has no effect.
  */
 export const O_PATH = isLinux ? 0x200000 : 0;
-/** `open` flag that atomically sets close-on-exec on the new descriptor. */
-export const O_CLOEXEC = isLinux ? 0x80000 : 0x1000000;
-/** `open` flag for read-only access. */
-export const O_RDONLY = 0;
-/** `open` flag for write-only access. */
-export const O_WRONLY = 1;
-/** `open` flag that creates the file if it does not already exist. */
-export const O_CREAT = isLinux ? 0x40 : 0x200;
-/** `open` flag that truncates an existing regular file to zero length. */
-export const O_TRUNC = isLinux ? 0x200 : 0x400;
+export { O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY };
 // setrlimit(2) resource ids differ by platform.
 /** `setrlimit` resource id for the process address-space (virtual memory) limit. */
 export const RLIMIT_AS = isLinux ? 9 : 5;
@@ -153,42 +146,7 @@ export const SYS_UNSHARE = 272n;
  * libc.symbols.chdir(cstr('/tmp'));
  * ```
  */
-export function cstr(s: string): Uint8Array {
-  const enc = new TextEncoder().encode(s);
-  const buf = new Uint8Array(enc.length + 1);
-  buf.set(enc);
-  return buf;
-}
-/**
- * Build a null-terminated `char**` from JS strings, as `execve` expects for its
- * `argv` and `envp` arguments.
- *
- * `ptrBuf` is an array of little-endian 64-bit pointers, one per input string
- * plus a trailing null entry, each pointing at a null-terminated copy of the
- * corresponding string. `bufs` holds those string copies. Both the pointer
- * array and every buffer in `bufs` must stay reachable until the syscall
- * returns, otherwise the GC may free the string memory the kernel is still
- * reading — so bind the whole result to a variable that outlives the call.
- *
- * ```ts no_run
- * import { libc, cstr, buildCStringArray } from 'internal:security/sandbox/ffi';
- *
- * const path = cstr('/bin/echo');
- * const argv = buildCStringArray(['/bin/echo', 'hello']);
- * const envp = buildCStringArray(['PATH=/usr/bin']);
- * // argv and envp must remain in scope across this call.
- * libc.symbols.execve(path, argv.ptrBuf, envp.ptrBuf);
- * ```
- */
-export function buildCStringArray(strings: string[]): { ptrBuf: ArrayBuffer; bufs: Uint8Array[] } {
-  const bufs = strings.map(cstr);
-  const ptrBuf = new ArrayBuffer((bufs.length + 1) * 8);
-  const view = new DataView(ptrBuf);
-  for (let i = 0; i < bufs.length; i++) {
-    view.setBigUint64(i * 8, Pointer.addr(bufs[i]), true);
-  }
-  return { ptrBuf, bufs };
-}
+export { buildCStringArray, cstr };
 /**
  * Set or clear the close-on-exec flag on a descriptor.
  *

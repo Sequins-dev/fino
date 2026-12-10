@@ -223,6 +223,83 @@ export interface CompressionTransform {
   close(): void;
 }
 /**
+ * Shared streaming lifecycle base for `CompressionTransform` backends.
+ *
+ * Manages open/closed state, input normalization via `toU8`, `finish()`
+ * finalization with guaranteed cleanup, `async *transform()` piping, and
+ * `[Symbol.dispose]` / `[Symbol.asyncDispose]`. Subclasses implement only
+ * `doWrite`, `doFinish`, and optionally `dispose` for native handle release.
+ *
+ * @internal
+ */
+export abstract class AbstractCompressionTransform implements CompressionTransform {
+  #closed = false;
+
+  /** Whether this transform has been closed. */
+  protected get closed(): boolean {
+    return this.#closed;
+  }
+
+  /** Throw if this transform has already been closed. */
+  protected assertOpen(): void {
+    if (this.#closed) throw new Error('compression stream is closed');
+  }
+
+  /** Feed one binary chunk and return any produced output chunks. */
+  write(chunk: ByteInput): Uint8Array[] {
+    this.assertOpen();
+    return this.doWrite(toU8(chunk));
+  }
+
+  /** Finalize the stream, emit trailing chunks, and close native state. */
+  finish(): Uint8Array[] {
+    this.assertOpen();
+    try {
+      return this.doFinish();
+    } finally {
+      this.close();
+    }
+  }
+
+  /** Pipe an async iterable of input chunks through `write` and `finish`. */
+  async *transform(source: AsyncIterable<ByteInput>): AsyncGenerator<Uint8Array> {
+    try {
+      for await (const chunk of source) {
+        for (const part of this.write(chunk)) yield part;
+      }
+      for (const part of this.finish()) yield part;
+    } finally {
+      this.close();
+    }
+  }
+
+  /** Release backend state idempotently. */
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.dispose();
+  }
+
+  /** Dispose support for `using` declarations. */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  /** Async dispose support for `await using` declarations. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
+
+  /** Backend-specific chunk processing called after open-state and input checks. */
+  protected abstract doWrite(chunk: Uint8Array): Uint8Array[];
+
+  /** Backend-specific stream finalization; `close()` always runs afterwards. */
+  protected abstract doFinish(): Uint8Array[];
+
+  /** Backend-specific cleanup hook invoked once on the first `close()`. */
+  protected dispose(): void {}
+}
+/**
  * Convert accepted binary input into a `Uint8Array` view.
  *
  * `Uint8Array` inputs are returned unchanged. `ArrayBuffer` inputs share memory
@@ -254,16 +331,11 @@ export function toU8(data: ByteInput): Uint8Array {
  *
  * @internal
  */
-export function concat(parts: Uint8Array[], total?: number): Uint8Array {
-  if (parts.length === 0) return new Uint8Array(0);
-  if (parts.length === 1) return parts[0] ?? new Uint8Array(0);
-  if (total === undefined) return concatBytes(parts);
+export function concat(parts: readonly Uint8Array[], total?: number): Uint8Array {
+  const joined = concatBytes(parts);
+  if (total === undefined || parts.length <= 1 || joined.byteLength === total) return joined;
   const out = new Uint8Array(total);
-  let pos = 0;
-  for (const part of parts) {
-    out.set(part, pos);
-    pos += part.byteLength;
-  }
+  out.set(joined);
   return out;
 }
 /**

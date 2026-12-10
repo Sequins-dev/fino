@@ -130,6 +130,7 @@
  * ```
  */
 import { Pointer } from 'fino:ffi';
+import { cstr, readCStr, writeBufferPtr } from 'internal:ffi/marshal';
 import { lib as socketLib } from 'internal:io/socket';
 import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
@@ -449,9 +450,7 @@ function writePtrValue(
   offset: number,
   value: ArrayBuffer | ArrayBufferView | bigint | null,
 ): void {
-  const addr =
-    value === null ? 0n : typeof value === 'bigint' ? value : (Pointer.addr(value) as bigint);
-  view.setBigUint64(offset, addr, true);
+  writeBufferPtr(view, offset, value);
 }
 function writeSize(view: DataView, offset: number, value: number): void {
   if (isDarwin) view.setUint32(offset, value, true);
@@ -726,7 +725,7 @@ export function encodeAddr(addr: Address): {
     view.setUint16(2, addr.port & 65535, false);
     // parse IP into the 4-byte in_addr field at offset 4
     const addrBuf = new ArrayBuffer(4);
-    const rc = lib.symbols.inet_pton(AF_INET, encodeUtf8(addr.ip + '\0'), addrBuf);
+    const rc = lib.symbols.inet_pton(AF_INET, cstr(addr.ip), addrBuf);
     if (rc !== 1) throw new Error(`invalid IPv4 address: '${addr.ip}'`);
     new Uint8Array(buf, 4, 4).set(new Uint8Array(addrBuf));
     return {
@@ -741,7 +740,7 @@ export function encodeAddr(addr: Address): {
     // flowinfo at offset 4 (4 bytes, zeroed)
     // sin6_addr at offset 8 (16 bytes)
     const addrBuf = new ArrayBuffer(16);
-    const rc = lib.symbols.inet_pton(AF_INET6, encodeUtf8(addr.ip + '\0'), addrBuf);
+    const rc = lib.symbols.inet_pton(AF_INET6, cstr(addr.ip), addrBuf);
     if (rc !== 1) throw new Error(`invalid IPv6 address: '${addr.ip}'`);
     new Uint8Array(buf, 8, 16).set(new Uint8Array(addrBuf));
     view.setUint32(24, addr.scopeId ?? 0, true);
@@ -838,10 +837,7 @@ function isKnownAddress(addr: Address | UnknownAddress): addr is Address {
   return addr.family === 'ipv4' || addr.family === 'ipv6' || addr.family === 'unix';
 }
 function nativeCString(ptr: ArrayBuffer | null, maxBytes = 64): string {
-  if (ptr === null) return '';
-  const bytes = Pointer.copyFrom(ptr, maxBytes) as Uint8Array;
-  const end = bytes.indexOf(0);
-  return decodeUtf8(end >= 0 ? bytes.subarray(0, end) : bytes);
+  return readCStr(ptr, 0, maxBytes);
 }
 function decodeSockaddrPtr(ptr: ArrayBuffer | null): IPv4Address | IPv6Address | null {
   if (ptr === null) return null;
@@ -991,7 +987,7 @@ export function getsockopt(
 }
 function inetPtonBytes(family: number, ip: string, length: number): Uint8Array {
   const buf = new ArrayBuffer(length);
-  const rc = lib.symbols.inet_pton(family, encodeUtf8(ip + '\0'), buf);
+  const rc = lib.symbols.inet_pton(family, cstr(ip), buf);
   if (rc !== 1) throw new Error(`invalid ${family === AF_INET ? 'IPv4' : 'IPv6'} address: '${ip}'`);
   return new Uint8Array(buf);
 }
@@ -1140,7 +1136,7 @@ export function networkInterfaces(): NetworkInterface[] {
         const flags = Pointer.readU32(current, IFADDRS_FLAGS) as number;
         let entry = byName.get(name);
         if (entry === undefined) {
-          const index = ifNameToIndex!(encodeUtf8(name + '\0')) as number;
+          const index = ifNameToIndex!(cstr(name)) as number;
           entry = {
             index,
             name,
@@ -1189,7 +1185,7 @@ export function networkInterfaces(): NetworkInterface[] {
  * ```
  */
 export function interfaceIndex(name: string): number {
-  const index = lib.symbols.if_nametoindex(encodeUtf8(name + '\0')) as number;
+  const index = lib.symbols.if_nametoindex(cstr(name)) as number;
   if (index === 0) throw new Error(`if_nametoindex() failed for '${name}': errno=${getErrno()}`);
   return index;
 }
@@ -2486,7 +2482,7 @@ export class Socket {
       setsockopt(serverFd, SOL_SOCKET, SO_REUSEPORT, true);
     }
     if (addr.family === 'unix') {
-      const pathBuf = encodeUtf8(addr.path + '\0');
+      const pathBuf = cstr(addr.path);
       lib.symbols.unlink(pathBuf);
     }
     bind(serverFd, addr);

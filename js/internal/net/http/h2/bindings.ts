@@ -57,10 +57,8 @@
  */
 import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
-import {
-  TextEncoder as _TextEncoder,
-  TextDecoder as _TextDecoder,
-} from '../../../../globals/encoding.ts';
+import { buildNvArray as buildMarshalNvArray, readCStr } from 'internal:ffi/marshal';
+import { encodeUtf8 } from 'internal:encoding';
 /**
  * Re-export the FFI pointer helper used by HTTP/2 internals.
  *
@@ -978,34 +976,7 @@ export const GOAWAY_ERROR_CODE = 20;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-const _enc = new _TextEncoder();
-const _dec = new _TextDecoder();
-/**
- * Read a null-terminated C string from a Fino pointer buffer.
- *
- * The pointer must reference readable C memory ending in `\0`. The function
- * copies bytes until the terminator and decodes them as UTF-8; invalid pointers
- * can crash or throw through the FFI layer.
- *
- * ```ts no_run
- * import { readCStr } from 'internal:net/http/h2/bindings';
- * const text = readCStr(ptr);
- * text.length;
- * ```
- *
- * @internal
- */
-export function readCStr(ptr: ArrayBuffer): string {
-  const bytes: number[] = [];
-  let i = 0;
-  while (true) {
-    const b = Pointer.readU8(ptr, i);
-    if (b === 0) break;
-    bytes.push(b);
-    i++;
-  }
-  return _dec.decode(new Uint8Array(bytes));
-}
+export { readCStr };
 /**
  * Encode a JavaScript string as UTF-8 bytes.
  *
@@ -1019,9 +990,7 @@ export function readCStr(ptr: ArrayBuffer): string {
  *
  * @internal
  */
-export function encodeUtf8(s: string): Uint8Array {
-  return _enc.encode(s);
-}
+export { encodeUtf8 };
 /**
  * Build an nghttp2_nv array in a single ArrayBuffer.
  * The header name/value data is appended after the nv structs so everything
@@ -1046,40 +1015,7 @@ export function buildNvArray(headers: Array<[string, string]>): {
   buf: Uint8Array;
   nv: number;
 } {
-  const count = headers.length;
-  const encoded = headers.map(function encodeHeader([name, value]) {
-    return {
-      name: _enc.encode(name.toLowerCase()),
-      value: _enc.encode(value),
-    };
-  });
-  // Each nv entry: 40 bytes. Data follows after all entries.
-  const totalData = encoded.reduce(function sumHeaderBytes(s, entry) {
-    return s + entry.name.length + entry.value.length;
-  }, 0);
-  const buf = new Uint8Array(count * NV_ENTRY_SIZE + totalData);
-  let dataOffset = count * NV_ENTRY_SIZE;
-  const dv = new DataView(buf.buffer);
-  for (let i = 0; i < count; i++) {
-    const { name: nb, value: vb } = encoded[i]!;
-    const base = i * NV_ENTRY_SIZE;
-    const nameAddr = (Pointer.addr(buf) as bigint) + BigInt(dataOffset);
-    const valueAddr = nameAddr + BigInt(nb.length);
-    buf.set(nb, dataOffset);
-    buf.set(vb, dataOffset + nb.length);
-    dataOffset += nb.length + vb.length;
-    // Write the nv entry pointers - C addresses of name/value bytes within buf.
-    // Use DataView.setBigUint64 to write into buf's bytes directly (not via pointer deref).
-    dv.setBigUint64(base + NV_NAME, nameAddr, true);
-    dv.setBigUint64(base + NV_VALUE, valueAddr, true);
-    dv.setBigUint64(base + NV_NAMELEN, BigInt(nb.length), true);
-    dv.setBigUint64(base + NV_VALUELEN, BigInt(vb.length), true);
-    buf[base + NV_FLAGS] = NGHTTP2_NV_FLAG_NONE;
-  }
-  return {
-    buf,
-    nv: count,
-  };
+  return buildMarshalNvArray(headers, NGHTTP2_NV_FLAG_NONE);
 }
 /**
  * Allocate and populate a settings array for nghttp2_submit_settings.

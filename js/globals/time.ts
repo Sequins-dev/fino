@@ -57,6 +57,7 @@
 import * as loop from 'internal:runtime/loop';
 import { monotonicNanos } from 'internal:io/clock';
 import { elapsedMillis, installPlatformClock, timeOriginMillis } from 'internal:runtime/clock';
+import { patchWebIdlInterface } from 'internal:globals/webidl';
 import { EventTarget } from './eventtarget.ts';
 const realDateNow = Date.now;
 installPlatformClock({ monotonicNanos, wallMillis: realDateNow });
@@ -154,23 +155,10 @@ export class Performance extends EventTarget {
     return { timeOrigin: this.timeOrigin };
   }
 }
-Object.defineProperty(Performance, 'length', {
-  value: 0,
-  configurable: true,
-});
-for (const method of ['now', 'toJSON'] as const) {
-  Object.defineProperty(Performance.prototype[method], 'length', {
-    value: 0,
-    configurable: true,
-  });
-  Object.defineProperty(Performance.prototype, method, {
-    ...Object.getOwnPropertyDescriptor(Performance.prototype, method)!,
-    enumerable: true,
-  });
-}
-Object.defineProperty(Performance.prototype, 'timeOrigin', {
-  ...Object.getOwnPropertyDescriptor(Performance.prototype, 'timeOrigin')!,
-  enumerable: true,
+patchWebIdlInterface(Performance, {
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['now', 'toJSON', 'timeOrigin'],
+  memberLengths: { now: 0, toJSON: 0 },
 });
 /**
  * The shared Performance instance, installed as `globalThis.performance`.

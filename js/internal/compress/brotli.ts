@@ -40,9 +40,15 @@
  *
  * @internal
  */
-import { Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
+import { Pointer, type DynamicLibrary, type NativePointer, type NativeSymbolMap } from 'fino:ffi';
 import { libraryCandidates, openFirst } from 'internal:ffi/library';
-import { concat, toU8, type ByteInput, type CompressionTransform } from './common.ts';
+import {
+  AbstractCompressionTransform,
+  concat,
+  toU8,
+  type ByteInput,
+  type CompressionTransform,
+} from './common.ts';
 /**
  * Options used by the Brotli backend.
  *
@@ -219,9 +225,8 @@ export function brotliDecompress(data: ByteInput): Uint8Array {
   const decoder = new BrotliDecompressor();
   return collectBrotliTransform(decoder, [data]);
 }
-class BrotliCodec implements CompressionTransform {
-  #state: Pointer | null;
-  #closed = false;
+abstract class BrotliCodec extends AbstractCompressionTransform {
+  #state: NativePointer | null;
   #finished = false;
   #pendingError: Error | null = null;
   #outBuf = new ArrayBuffer(CHUNK);
@@ -234,31 +239,19 @@ class BrotliCodec implements CompressionTransform {
   #dvNI = new DataView(this.#nextInBuf);
   #dvAO = new DataView(this.#availOutBuf);
   #dvNO = new DataView(this.#nextOutBuf);
-  constructor(state: Pointer) {
+  constructor(state: NativePointer) {
+    super();
     this.#state = state;
   }
-  write(_chunk: ByteInput): Uint8Array[] {
-    throw new Error('not implemented');
+  protected get state(): NativePointer {
+    this.assertOpen();
+    if (this.#state === null) throw new Error('compression stream is closed');
+    return this.#state;
   }
-  finish(): Uint8Array[] {
-    throw new Error('not implemented');
-  }
-  async *transform(source: AsyncIterable<ByteInput>): AsyncGenerator<Uint8Array> {
-    try {
-      for await (const chunk of source) {
-        for (const part of this.write(chunk)) yield part;
-      }
-      for (const part of this.finish()) yield part;
-    } finally {
-      this.close();
-    }
-  }
-  close(): void {
-    this.#closed = true;
-  }
-  protected get state(): Pointer {
-    this.#assertOpen();
-    return this.#state!;
+  protected takeStateForDispose(): NativePointer | null {
+    const state = this.#state;
+    this.#state = null;
+    return state;
   }
   protected get finished(): boolean {
     return this.#finished;
@@ -287,12 +280,6 @@ class BrotliCodec implements CompressionTransform {
       dvNO: this.#dvNO,
       outBufAddr: this.#outBufAddr,
     };
-  }
-  protected assertOpen(): void {
-    this.#assertOpen();
-  }
-  #assertOpen(): void {
-    if (this.#closed || this.#state === null) throw new Error('compression stream is closed');
   }
 }
 /**
@@ -360,8 +347,7 @@ export class BrotliCompressor extends BrotliCodec {
    * codec.close();
    * ```
    */
-  write(chunk: ByteInput): Uint8Array[] {
-    this.assertOpen();
+  protected doWrite(u8: Uint8Array): Uint8Array[] {
     if (this.finished) throw new Error('compression stream already finished');
     const {
       outBuf,
@@ -375,7 +361,6 @@ export class BrotliCompressor extends BrotliCodec {
       dvNO,
       outBufAddr,
     } = this.buffers;
-    const u8 = toU8(chunk);
     const inputAddr = u8.byteLength > 0 ? Pointer.addr(u8) : 0n;
     const parts: Uint8Array[] = [];
     dvAI.setBigUint64(0, BigInt(u8.byteLength), true);
@@ -400,20 +385,7 @@ export class BrotliCompressor extends BrotliCodec {
     } while (remaining > 0 || this.#brotli.symbols.BrotliEncoderHasMoreOutput(this.state));
     return parts;
   }
-  /**
-   * Finish the Brotli stream and close native encoder state.
-   *
-   * Returns final output chunks, including any trailer bytes. The compressor is
-   * closed even if native finishing throws.
-   *
-   * ```typescript no_run
-   * import { BrotliCompressor } from 'internal:compress/brotli';
-   * const codec = new BrotliCompressor();
-   * const final = codec.finish();
-   * ```
-   */
-  finish(): Uint8Array[] {
-    this.assertOpen();
+  protected doFinish(): Uint8Array[] {
     const {
       outBuf,
       availInBuf,
@@ -427,48 +399,33 @@ export class BrotliCompressor extends BrotliCodec {
       outBufAddr,
     } = this.buffers;
     const parts: Uint8Array[] = [];
-    try {
-      dvAI.setBigUint64(0, 0n, true);
-      dvNI.setBigUint64(0, 0n, true);
-      while (!this.#brotli.symbols.BrotliEncoderIsFinished(this.state)) {
-        dvAO.setBigUint64(0, BigInt(CHUNK), true);
-        dvNO.setBigUint64(0, outBufAddr, true);
-        const ok = this.#brotli.symbols.BrotliEncoderCompressStream(
-          this.state,
-          BROTLI_OPERATION_FINISH,
-          availInBuf,
-          nextInBuf,
-          availOutBuf,
-          nextOutBuf,
-          null,
-        );
-        if (!ok) throw new Error('BrotliEncoderCompressStream (finish) failed');
-        const produced = CHUNK - Number(dvAO.getBigUint64(0, true));
-        if (produced > 0) parts.push(new Uint8Array(outBuf, 0, produced).slice());
-      }
-      this.finished = true;
-      return parts;
-    } finally {
-      this.close();
+    dvAI.setBigUint64(0, 0n, true);
+    dvNI.setBigUint64(0, 0n, true);
+    while (!this.#brotli.symbols.BrotliEncoderIsFinished(this.state)) {
+      dvAO.setBigUint64(0, BigInt(CHUNK), true);
+      dvNO.setBigUint64(0, outBufAddr, true);
+      const ok = this.#brotli.symbols.BrotliEncoderCompressStream(
+        this.state,
+        BROTLI_OPERATION_FINISH,
+        availInBuf,
+        nextInBuf,
+        availOutBuf,
+        nextOutBuf,
+        null,
+      );
+      if (!ok) throw new Error('BrotliEncoderCompressStream (finish) failed');
+      const produced = CHUNK - Number(dvAO.getBigUint64(0, true));
+      if (produced > 0) parts.push(new Uint8Array(outBuf, 0, produced).slice());
     }
+    this.finished = true;
+    return parts;
   }
-  /**
-   * Destroy native Brotli encoder state.
-   *
-   * Safe to call after `finish`; failures from already-closed native state are
-   * ignored.
-   *
-   * ```typescript no_run
-   * import { BrotliCompressor } from 'internal:compress/brotli';
-   * const codec = new BrotliCompressor();
-   * codec.close();
-   * ```
-   */
-  close(): void {
+  protected override dispose(): void {
+    const state = this.takeStateForDispose();
+    if (state === null) return;
     try {
-      this.#brotli.symbols.BrotliEncoderDestroyInstance(this.state);
+      this.#brotli.symbols.BrotliEncoderDestroyInstance(state);
     } catch (_) {}
-    super.close();
   }
 }
 /**
@@ -526,8 +483,7 @@ export class BrotliDecompressor extends BrotliCodec {
    * codec.close();
    * ```
    */
-  write(chunk: ByteInput): Uint8Array[] {
-    this.assertOpen();
+  protected doWrite(u8: Uint8Array): Uint8Array[] {
     const pendingError = this.takePendingError();
     if (pendingError !== null) throw pendingError;
     if (this.finished) return [];
@@ -543,7 +499,6 @@ export class BrotliDecompressor extends BrotliCodec {
       dvNO,
       outBufAddr,
     } = this.buffers;
-    const u8 = toU8(chunk);
     const inputAddr = u8.byteLength > 0 ? Pointer.addr(u8) : 0n;
     const parts: Uint8Array[] = [];
     dvAI.setBigUint64(0, BigInt(u8.byteLength), true);
@@ -584,51 +539,23 @@ export class BrotliDecompressor extends BrotliCodec {
     } while (remaining > 0 || this.#brotli.symbols.BrotliDecoderHasMoreOutput(this.state));
     return parts;
   }
-  /**
-   * Finish and close the Brotli decoder.
-   *
-   * Returns an empty array after a complete stream. Throws if the compressed
-   * data ended before the Brotli EOF marker.
-   *
-   * ```typescript no_run
-   * import { BrotliDecompressor } from 'internal:compress/brotli';
-   * const codec = new BrotliDecompressor();
-   * const final = codec.finish();
-   * ```
-   */
-  finish(): Uint8Array[] {
-    this.assertOpen();
-    try {
-      const pendingError = this.takePendingError();
-      if (pendingError !== null) throw pendingError;
-      if (!this.finished) {
-        throw new TypeError(
-          'BrotliDecoderDecompressStream failed: unexpected end of compressed data',
-        );
-      }
-      this.finished = true;
-      return [];
-    } finally {
-      this.close();
+  protected doFinish(): Uint8Array[] {
+    const pendingError = this.takePendingError();
+    if (pendingError !== null) throw pendingError;
+    if (!this.finished) {
+      throw new TypeError(
+        'BrotliDecoderDecompressStream failed: unexpected end of compressed data',
+      );
     }
+    this.finished = true;
+    return [];
   }
-  /**
-   * Destroy native Brotli decoder state.
-   *
-   * Safe to call after `finish`; failures from already-closed native state are
-   * ignored.
-   *
-   * ```typescript no_run
-   * import { BrotliDecompressor } from 'internal:compress/brotli';
-   * const codec = new BrotliDecompressor();
-   * codec.close();
-   * ```
-   */
-  close(): void {
+  protected override dispose(): void {
+    const state = this.takeStateForDispose();
+    if (state === null) return;
     try {
-      this.#brotli.symbols.BrotliDecoderDestroyInstance(this.state);
+      this.#brotli.symbols.BrotliDecoderDestroyInstance(state);
     } catch (_) {}
-    super.close();
   }
 }
 /**

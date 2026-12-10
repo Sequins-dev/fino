@@ -10,6 +10,15 @@
  *
  * @internal
  */
+import {
+  fromBf16Bits,
+  fromF16Bits,
+  roundBf16,
+  roundBinary,
+  toBf16Bits,
+  toF16Bits,
+  type BinaryFormat,
+} from 'internal:bytes/float';
 import type { ScalarDType } from 'internal:kernel/ir';
 
 /** A tensor element type. */
@@ -229,92 +238,15 @@ export function meanDType(dtype: DType): DType {
 
 // -- storage rounding ------------------------------------------------------------
 
-const f16Cell = new Float16Array(1);
-const f16Bits = new Uint16Array(f16Cell.buffer);
-const f32Cell = new Float32Array(1);
-const f32Bits = new Uint32Array(f32Cell.buffer);
-const f64Cell = new Float64Array(1);
-const f64Words = new Uint32Array(f64Cell.buffer);
-// The high word of a float64 is the second on little-endian hosts.
-const HIGH = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? 1 : 0;
-
-/** The binary16 bits of `value`, rounded to nearest, ties to even. */
-export function toF16Bits(value: number): number {
-  f16Cell[0] = value;
-  return f16Bits[0]!;
-}
-
-/** The value binary16 bits encode. */
-export function fromF16Bits(bits: number): number {
-  f16Bits[0] = bits;
-  return f16Cell[0]!;
-}
-
-/**
- * The bfloat16 bits of `value`, rounded to nearest, ties to even.
- *
- * The rounding is taken from the exact double rather than through `f32`, as
- * two roundings in a row can land on the far side of a tie. NaN becomes the
- * quiet NaN of its sign.
- */
-export function toBf16Bits(value: number): number {
-  const rounded = roundBf16(value);
-  f32Cell[0] = rounded;
-  const bits = f32Bits[0]! >>> 16;
-  return Number.isNaN(rounded) ? (bits & 0x8000) | 0x7fc0 : bits;
-}
-
-/** The value bfloat16 bits encode. */
-export function fromBf16Bits(bits: number): number {
-  f32Bits[0] = (bits & 0xffff) << 16;
-  return f32Cell[0]!;
-}
-
-/** `value` rounded to the nearest bfloat16, ties to even. */
-export function roundBf16(value: number): number {
-  return roundBinary(value, BF16_FORMAT);
-}
-
-/** A binary floating-point format, for {@link roundBinary}. */
-export interface BinaryFormat {
-  /** Stored mantissa bits, excluding the implicit leading one. */
-  readonly mantissa: number;
-  /** Exponent of the smallest normal value. */
-  readonly minExponent: number;
-  /** Exponent of the largest finite value. */
-  readonly maxExponent: number;
-}
-
-const BF16_FORMAT: BinaryFormat = Object.freeze({
-  mantissa: 7,
-  minExponent: -126,
-  maxExponent: 127,
-});
-
-/**
- * `value` rounded to the nearest value of `format`, ties to even.
- *
- * Subnormals keep the smallest normal exponent's spacing, and a value that
- * rounds past the largest finite one overflows to infinity, as IEEE 754
- * specifies. `format` must be narrower than a double. Signs, including that of
- * zero, are kept.
- */
-export function roundBinary(value: number, format: BinaryFormat): number {
-  if (!Number.isFinite(value) || value === 0) return value;
-  const magnitude = Math.abs(value);
-  f64Cell[0] = magnitude;
-  const exponent = Math.max(((f64Words[HIGH]! >>> 20) & 0x7ff) - 1023, format.minExponent);
-  const quantum = 2 ** (exponent - format.mantissa);
-  // Dividing by a power of two is exact, so the scaled value carries every bit.
-  const scaled = magnitude / quantum;
-  const floor = Math.floor(scaled);
-  const remainder = scaled - floor;
-  const steps = remainder > 0.5 || (remainder === 0.5 && floor % 2 === 1) ? floor + 1 : floor;
-  const rounded = steps * quantum;
-  const largest = (2 - 2 ** -format.mantissa) * 2 ** format.maxExponent;
-  const result = rounded > largest ? Infinity : rounded;
-  return value < 0 ? -result : result;
-}
+export {
+  fromBf16Bits,
+  fromF16Bits,
+  roundBf16,
+  roundBinary,
+  toBf16Bits,
+  toF16Bits,
+  type BinaryFormat,
+};
 
 /**
  * `value` as an element of `dtype` stores it.

@@ -14,10 +14,9 @@
  *
  * @internal
  */
-import { Pointer } from 'fino:ffi';
+import { buildCStringArray, cstr } from 'internal:ffi/marshal';
 import { lib, spawnChdirLib, spawnInheritLib, spawnCloseFromLib } from 'internal:io/spawn';
 import { os } from 'internal:process';
-import { encodeUtf8 } from 'internal:encoding';
 import * as loop from '../runtime/loop.ts';
 
 const isLinux = os === 'linux';
@@ -36,23 +35,6 @@ const POSIX_SPAWN_SETSID = isLinux ? 0x80 : 0x0400;
 
 function check(rc: number, action: string): void {
   if (rc !== 0) throw new Error(`${action} failed: errno ${rc}`);
-}
-
-function cstr(value: string): Uint8Array {
-  const encoded = encodeUtf8(value);
-  const buffer = new Uint8Array(encoded.length + 1);
-  buffer.set(encoded);
-  return buffer;
-}
-
-function buildCStringArray(strings: string[]): { ptrBuf: ArrayBuffer; bufs: Uint8Array[] } {
-  const bufs = strings.map(cstr);
-  const ptrBuf = new ArrayBuffer((bufs.length + 1) * 8);
-  const view = new DataView(ptrBuf);
-  for (let index = 0; index < bufs.length; index++) {
-    view.setBigUint64(index * 8, Pointer.addr(bufs[index]!), true);
-  }
-  return { ptrBuf, bufs };
 }
 
 function addSignal(set: ArrayBuffer, signal: number): void {

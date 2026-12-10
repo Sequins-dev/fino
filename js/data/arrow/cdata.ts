@@ -37,6 +37,7 @@
  * @internal
  */
 import { Pointer, FfiCallback, structType } from 'fino:ffi';
+import { readCStr } from 'internal:ffi/marshal';
 import { ArrowError } from './errors.ts';
 import { Field } from './schema.ts';
 import { RecordBatch } from './batch.ts';
@@ -774,12 +775,5 @@ function bufferByteLength(type: DataType, kind: string, total: number): number {
   return 0;
 }
 function readCString(ptr: ArrayBuffer | null): string {
-  if (ptr === null) return '';
-  const bytes: number[] = [];
-  for (let i = 0; i < 4096; i++) {
-    const b = Pointer.readU8(ptr, i);
-    if (b === 0) break;
-    bytes.push(b);
-  }
-  return _decoder.decode(new Uint8Array(bytes));
+  return readCStr(ptr, 0, 4096);
 }
