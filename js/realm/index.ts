@@ -64,8 +64,10 @@ import {
   ReflectApply,
   RegExpPrototypeExec,
   StringCtor,
+  WeakMapPrototypeGet,
+  WeakMapPrototypeSet,
+  clonePlainData,
   defineIndex,
-  structuredClone as cloneSnapshot,
 } from 'internal:primordials';
 import { getRealmBootstrapData } from 'internal:realm-bridge';
 import { normaliseRules, registerFacadeDirective } from 'internal:realm/entry-authority';
@@ -852,10 +854,10 @@ function _getOrCreateWriteSourceRegistry(
   port: MessagePort | RealmPort | ProcessPort | ClusterPort,
 ): Map<number, UnboundedChannel<unknown>> {
   const key = port as object;
-  let reg = _portWriteSources.get(key);
+  let reg = WeakMapPrototypeGet(_portWriteSources, key);
   if (!reg) {
     reg = new Map();
-    _portWriteSources.set(key, reg);
+    WeakMapPrototypeSet(_portWriteSources, key, reg);
   }
   return reg;
 }
@@ -874,10 +876,10 @@ function _getOrCreateRpcRegistry(
   port: MessagePort | RealmPort | ProcessPort | ClusterPort,
 ): Map<string, _RpcEntry> {
   const key = port as object;
-  let reg = _portRpcRegistries.get(key);
+  let reg = WeakMapPrototypeGet(_portRpcRegistries, key);
   if (reg) return reg;
   reg = new Map<string, _RpcEntry>();
-  _portRpcRegistries.set(key, reg);
+  WeakMapPrototypeSet(_portRpcRegistries, key, reg);
   const registry = reg;
   const wsSources = _getOrCreateWriteSourceRegistry(port);
   const control = port as unknown as {
@@ -2599,11 +2601,12 @@ export class Realm<F extends RealmFn = RealmFn> {
       }
       if (opts.entry !== undefined) opts.entry = StringCtor(opts.entry);
       if (opts.root !== undefined) opts.root = StringCtor(opts.root);
-      // Snapshot nested option objects into null-prototype trees so validation
-      // and hook-free Rust serialization see the exact same own data.
-      if (opts.sandbox !== undefined) opts.sandbox = toNullProto(cloneSnapshot(opts.sandbox));
+      // Snapshot nested option objects into null-prototype trees in a single
+      // pass so validation and hook-free Rust serialization see the exact same
+      // own data (and each getter is read at most once).
+      if (opts.sandbox !== undefined) opts.sandbox = clonePlainData(opts.sandbox);
       if (opts.deterministic !== undefined) {
-        opts.deterministic = toNullProto(cloneSnapshot(opts.deterministic));
+        opts.deterministic = clonePlainData(opts.deterministic);
       }
       const overrides = opts.overrides;
       const isolatedModes =

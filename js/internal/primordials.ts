@@ -99,6 +99,13 @@ export function defineIndex<T>(array: T[], index: number, value: T): void {
   ObjectDefineProperty(array, index, descriptor);
 }
 
+/** Original `WeakMap` constructor. @internal */
+export const WeakMapCtor = WeakMap;
+/** Uncurried `WeakMap.prototype.has`. @internal */
+export const WeakMapPrototypeHas = uncurryThis(WeakMap.prototype.has) as <K extends WeakKey>(
+  map: WeakMap<K, unknown>,
+  key: K,
+) => boolean;
 /** Uncurried `WeakMap.prototype.get`. @internal */
 export const WeakMapPrototypeGet = uncurryThis(WeakMap.prototype.get) as <K extends WeakKey, V>(
   map: WeakMap<K, V>,
@@ -110,6 +117,39 @@ export const WeakMapPrototypeSet = uncurryThis(WeakMap.prototype.set) as <K exte
   key: K,
   value: V,
 ) => WeakMap<K, V>;
+
+/**
+ * Deep-copy a plain JSON-like value tree into null-prototype objects and dense
+ * own-property arrays in a single pass, reading each own enumerable property
+ * once without consulting `Object.prototype`, `Array.prototype[i]` setters,
+ * `WeakMap.prototype`, or `globalThis.structuredClone`.
+ *
+ * @internal
+ */
+export function clonePlainData<T>(value: T, seen: WeakMap<object, unknown> = new WeakMapCtor()): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (WeakMapPrototypeHas(seen, value as object)) {
+    return WeakMapPrototypeGet(seen, value as object) as T;
+  }
+  if (ArrayIsArray(value)) {
+    const out: unknown[] = [];
+    WeakMapPrototypeSet(seen, value, out);
+    for (let i = 0; i < value.length; i++) {
+      if (ObjectHasOwn(value, i)) {
+        defineIndex(out, i, clonePlainData(value[i], seen));
+      }
+    }
+    return out as unknown as T;
+  }
+  const out = ObjectCreate(null) as Record<string, unknown>;
+  WeakMapPrototypeSet(seen, value as object, out);
+  const keys = ObjectKeys(value as object);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    out[key] = clonePlainData((value as Record<string, unknown>)[key], seen);
+  }
+  return out as T;
+}
 
 /** Original `String` conversion function. @internal */
 export const StringCtor = String;

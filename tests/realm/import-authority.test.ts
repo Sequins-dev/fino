@@ -1939,3 +1939,271 @@ describe('Round-4 security hardening — prototype setters, Facade brand, bootst
     t.ok(result.includes('OVERRIDES_ITER_BOOM'), `throwing overrides propagated: ${result}`);
   });
 });
+
+describe('Round-5 security hardening — structuredClone fallback and FFI own-property reads', () => {
+  it('Object.prototype.transferMap cannot bypass ImportMap.deny([]) or inject rules into simulate()', async (t) => {
+    const result = await outcomeUnder(
+      `import { ImportMap, Realm } from 'fino:realm';
+       import { simulate } from 'fino:sim';
+       export default async () => {
+         const proto = Object.prototype;
+         proto.transferMap = { has: () => true, get: () => [] };
+         let denyOutcome;
+         let clonedNullProtoIsArray;
+         try {
+           const nullObj = Object.create(null);
+           nullObj.k = 1;
+           clonedNullProtoIsArray = Array.isArray(structuredClone(nullObj));
+           try {
+             using child = Realm.fromSource(
+               "import { dlopen } from 'fino:ffi'; export default () => 'ESCAPED:' + typeof dlopen;",
+               { overrides: ImportMap.deny([]) },
+             );
+             denyOutcome = String(await child.call());
+           } catch (error) {
+             denyOutcome = String(error);
+           }
+         } finally {
+           delete proto.transferMap;
+         }
+
+         proto.transferMap = {
+           has: () => true,
+           get: () => [{ pattern: 'fino:ffi', directive: { type: 'inherit' } }],
+         };
+         let simOutcome;
+         try {
+           try {
+             const report = await simulate({
+               entry: 'x:entry',
+               overrides: [
+                 {
+                   pattern: 'x:entry',
+                   directive: {
+                     type: 'source',
+                     code: "import { dlopen } from 'fino:ffi'; export default () => 'ESCAPED:' + typeof dlopen;",
+                     source_map: '',
+                   },
+                 },
+               ],
+             });
+             simOutcome = String(report.result);
+           } catch (error) {
+             simOutcome = String(error);
+           }
+         } finally {
+           delete proto.transferMap;
+         }
+         return { clonedNullProtoIsArray, denyOutcome, simOutcome };
+       };`,
+      ImportMap.inherit([]),
+      'file:///transfermap-hijack-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      clonedNullProtoIsArray: boolean;
+      denyOutcome: string;
+      simOutcome: string;
+    };
+    t.equal(
+      parsed.clonedNullProtoIsArray,
+      false,
+      'structuredClone ignored Object.prototype.transferMap',
+    );
+    t.ok(
+      !parsed.denyOutcome.startsWith('ESCAPED:') && parsed.denyOutcome.includes('blocked'),
+      `ImportMap.deny([]) stayed enforced: ${parsed.denyOutcome}`,
+    );
+    t.ok(
+      !parsed.simOutcome.startsWith('ESCAPED:') && parsed.simOutcome.includes('blocked'),
+      `simulate() stayed isolated: ${parsed.simOutcome}`,
+    );
+  });
+
+  it('WeakMap.prototype.has/get and globalThis.structuredClone tampering cannot bypass Realm rules or determinism', async (t) => {
+    const result = await outcomeUnder(
+      `import { ImportMap, Realm } from 'fino:realm';
+       import { simulate } from 'fino:sim';
+       export default async () => {
+         const origHas = WeakMap.prototype.has;
+         const origGet = WeakMap.prototype.get;
+         const origClone = globalThis.structuredClone;
+         // Target array/object keys like a real attacker without breaking EventTarget's own WeakMap.
+         WeakMap.prototype.has = function (k) {
+           return Array.isArray(k) ? true : origHas.call(this, k);
+         };
+         WeakMap.prototype.get = function (k) {
+           return Array.isArray(k) ? [] : origGet.call(this, k);
+         };
+         globalThis.structuredClone = () => [];
+         try {
+           let denyOutcome;
+           try {
+             using child = Realm.fromSource(
+               "import { dlopen } from 'fino:ffi'; export default () => 'ESCAPED:' + typeof dlopen;",
+               { overrides: ImportMap.deny([]) },
+             );
+             denyOutcome = String(await child.call());
+           } catch (error) {
+             denyOutcome = String(error);
+           }
+           using det = Realm.fromSource('export default () => Date.now();', {
+             deterministic: { seed: 7, startTime: 1700000000000 },
+           });
+           const detNow = await det.call();
+           const sim = await simulate({
+             entry: 'x:entry',
+             seed: 7,
+             startTime: 1700000000000,
+             world: { 'app:svc': { ok: async () => 'ok' } },
+             overrides: [
+               {
+                 pattern: 'x:entry',
+                 directive: {
+                   type: 'source',
+                   code: "import { ok } from 'app:svc'; export default async () => (await ok()) + ':' + Date.now();",
+                   source_map: '',
+                 },
+               },
+             ],
+           });
+           // Unconditionally patch WeakMap.prototype around intrinsic structuredClone too.
+           WeakMap.prototype.has = () => true;
+           WeakMap.prototype.get = () => [];
+           const nullObj = Object.create(null);
+           nullObj.v = 9;
+           const intrinsicCloned = origClone(nullObj);
+           return { denyOutcome, detNow, simResult: sim.result, intrinsicV: intrinsicCloned.v };
+         } finally {
+           WeakMap.prototype.has = origHas;
+           WeakMap.prototype.get = origGet;
+           globalThis.structuredClone = origClone;
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///weakmap-clone-hijack-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      denyOutcome: string;
+      detNow: number;
+      simResult: string;
+      intrinsicV: number;
+    };
+    t.ok(
+      !parsed.denyOutcome.startsWith('ESCAPED:') && parsed.denyOutcome.includes('blocked'),
+      `ImportMap.deny([]) held under WeakMap/structuredClone tampering: ${parsed.denyOutcome}`,
+    );
+    t.equal(parsed.detNow, 1700000000000, 'deterministic Realm clock stayed intact');
+    t.equal(parsed.simResult, 'ok:1700000000000', 'simulate() kept world and deterministic clock');
+    t.equal(parsed.intrinsicV, 9, 'intrinsic structuredClone ignored WeakMap.prototype tampering');
+  });
+
+  it('structType and fino:ai/model/local ignore inherited Object.prototype offset, align, size, and sparse tuples', async (t) => {
+    const result = await outcomeUnder(
+      `import { structType } from 'fino:ffi';
+       export default async () => {
+         const proto = Object.prototype;
+         proto.offset = 0;
+         proto.align = 64;
+         proto.size = 1024;
+         Array.prototype[0] = 'spoof';
+         Array.prototype[1] = 'u32';
+         try {
+           const layout = structType([
+             { name: 'a', type: 'u32' },
+             { name: 'b', type: 'u32' },
+           ]);
+           let sparseErr = 'ALLOWED';
+           try {
+             structType([new Array(2)]);
+           } catch (error) {
+             sparseErr = String(error);
+           }
+           const fakeThis = Object.create(layout);
+           const inheritedAlloc = layout.alloc.call(fakeThis);
+           return {
+             size: layout.size,
+             align: layout.align,
+             offsetA: layout.offsetOf('a'),
+             offsetB: layout.offsetOf('b'),
+             sparseErr,
+             inheritedAllocDefined: inheritedAlloc !== undefined,
+           };
+         } finally {
+           delete proto.offset;
+           delete proto.align;
+           delete proto.size;
+           delete Array.prototype[0];
+           delete Array.prototype[1];
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///structtype-proto-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      size: number;
+      align: number;
+      offsetA: number;
+      offsetB: number;
+      sparseErr: string;
+      inheritedAllocDefined: boolean;
+    };
+    t.equal(parsed.size, 8, 'structType ignored Object.prototype.size');
+    t.equal(parsed.align, 4, 'structType ignored Object.prototype.align');
+    t.equal(parsed.offsetA, 0, 'first field offset is 0');
+    t.equal(parsed.offsetB, 4, 'second field ignored Object.prototype.offset');
+    t.ok(parsed.sparseErr !== 'ALLOWED', `sparse tuple field refused: ${parsed.sparseErr}`);
+    t.equal(
+      parsed.inheritedAllocDefined,
+      false,
+      'struct_data_from_this refused inherited __finoFfiStructType marker',
+    );
+
+    // Also verify a fino:ffi-blocked Realm can still import fino:ai/model/local
+    // when Object.prototype.offset is polluted.
+    const localResult = await outcome(
+      `export default async () => {
+         Object.prototype.offset = 0;
+         try {
+           const mod = await import('fino:ai/model/local');
+           return typeof mod.local;
+         } finally {
+           delete Object.prototype.offset;
+         }
+       };`,
+      [{ pattern: 'fino:ai/model/local', directive: 'inherit' }],
+    );
+    t.equal(
+      localResult,
+      'ESCAPED "function"',
+      `fino:ai/model/local loaded despite Object.prototype.offset: ${localResult}`,
+    );
+  });
+
+  it('FfiCallback ignores inherited Object.prototype parameters and result', async (t) => {
+    const result = await outcomeUnder(
+      `import { FfiCallback } from 'fino:ffi';
+       export default () => {
+         const proto = Object.prototype;
+         proto.parameters = ['i32'];
+         proto.result = 'i32';
+         try {
+           try {
+             const cb = new FfiCallback({}, () => 0);
+             cb.close();
+             return 'ESCAPED';
+           } catch (error) {
+             return String(error);
+           }
+         } finally {
+           delete proto.parameters;
+           delete proto.result;
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///fficallback-proto-probe.ts',
+    );
+    const report = inner(t, result);
+    t.ok(!report.startsWith('ESCAPED'), `FfiCallback rejected inherited descriptor: ${report}`);
+    t.ok(report.includes('parameters'), `FfiCallback required own parameters: ${report}`);
+  });
+});

@@ -22,8 +22,8 @@ import {
   StringCtor,
   WeakMapPrototypeGet,
   WeakMapPrototypeSet,
+  clonePlainData,
   defineIndex,
-  structuredClone,
 } from 'internal:primordials';
 
 /** An import rule as accepted by `fino:realm`, before wire normalisation. @internal */
@@ -88,10 +88,10 @@ export function normaliseRules(rules: readonly EntryRule[]): WireRule[] {
       out.from = StringCtor(rule.from);
     }
     out.pattern = StringCtor(ObjectHasOwn(rule, 'pattern') ? rule.pattern : undefined);
-    out.directive = normaliseDirective(
-      ObjectHasOwn(rule, 'directive') ? rule.directive : undefined,
+    out.directive = clonePlainData(
+      normaliseDirective(ObjectHasOwn(rule, 'directive') ? rule.directive : undefined),
     );
     defineIndex(normalised, i, out);
   }
-  return structuredClone(normalised);
+  return normalised;
 }

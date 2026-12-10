@@ -218,7 +218,7 @@ fn dlopen_callback(
 // ---------------------------------------------------------------------------
 
 /// Read an own property from `obj`, ignoring inherited prototype properties so
-/// `Object.prototype` getters or fields cannot alter FFI symbol descriptors.
+/// `Object.prototype` getters or fields cannot alter FFI descriptors.
 fn get_own_prop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<v8::Object>,
@@ -229,6 +229,20 @@ fn get_own_prop<'s>(
         return None;
     }
     obj.get(scope, key.into())
+}
+
+/// Read an own element at `index` from `arr`, ignoring inherited
+/// `Array.prototype[index]` properties on sparse arrays.
+fn get_own_index<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    arr: v8::Local<v8::Array>,
+    index: u32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let key = v8::String::new(scope, &index.to_string())?;
+    if arr.has_own_property(scope, key.into()) != Some(true) {
+        return None;
+    }
+    arr.get_index(scope, index)
 }
 
 /// Parse one symbol definition (`{ parameters, result, async?, fast?, variadic? }`)
@@ -473,10 +487,8 @@ fn ffi_callback_constructor(
         }
     };
 
-    let params_key = v8::String::new(scope, "parameters").unwrap();
-    let params_val = def_obj
-        .get(scope, params_key.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let params_val =
+        get_own_prop(scope, def_obj, "parameters").unwrap_or_else(|| v8::undefined(scope).into());
     let param_types = match parse_type_array(scope, params_val) {
         Ok(t) => t,
         Err(e) => {
@@ -485,10 +497,8 @@ fn ffi_callback_constructor(
         }
     };
 
-    let result_key = v8::String::new(scope, "result").unwrap();
-    let result_val = def_obj
-        .get(scope, result_key.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let result_val =
+        get_own_prop(scope, def_obj, "result").unwrap_or_else(|| v8::undefined(scope).into());
     let result_type = match parse_native_type(scope, result_val) {
         Ok(t) => t,
         Err(e) => {
@@ -782,24 +792,19 @@ fn ffi_callback_block(
                 return;
             };
             for i in 0..array.length() {
-                let Some(value) = array.get_index(scope, i) else {
-                    return;
-                };
+                let value =
+                    get_own_index(scope, array, i).unwrap_or_else(|| v8::undefined(scope).into());
                 let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
                     v8util::throw_type_error(scope, "block resource must be an object");
                     return;
                 };
-                let key = v8::String::new(scope, "pointer").unwrap();
-                let Some(value) = object.get(scope, key.into()) else {
-                    return;
-                };
+                let value = get_own_prop(scope, object, "pointer")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
                 let Some(pointer) = pointer::from_js(scope, value) else {
                     return;
                 };
-                let key = v8::String::new(scope, "release").unwrap();
-                let Some(value) = object.get(scope, key.into()) else {
-                    return;
-                };
+                let value = get_own_prop(scope, object, "release")
+                    .unwrap_or_else(|| v8::undefined(scope).into());
                 let Some(release) = pointer::from_js(scope, value) else {
                     return;
                 };
@@ -869,13 +874,7 @@ fn parse_type_array(
     let arr = v8::Local::<v8::Array>::try_from(val).map_err(|_| "expected an array".to_string())?;
     let mut types = Vec::with_capacity(arr.length() as usize);
     for i in 0..arr.length() {
-        let idx = v8::String::new(scope, &i.to_string()).unwrap();
-        if arr.has_own_property(scope, idx.into()) != Some(true) {
-            return Err(format!("index {i} is missing"));
-        }
-        let elem = arr
-            .get_index(scope, i)
-            .ok_or_else(|| format!("index {i} is missing"))?;
+        let elem = get_own_index(scope, arr, i).ok_or_else(|| format!("index {i} is missing"))?;
         types.push(parse_native_type(scope, elem)?);
     }
     Ok(types)
@@ -1000,9 +999,7 @@ fn parse_struct_fields(
     let mut offset = 0usize;
     let mut max_align = 1usize;
     for i in 0..arr.length() {
-        let val = arr
-            .get_index(scope, i)
-            .ok_or_else(|| format!("field {i} is missing"))?;
+        let val = get_own_index(scope, arr, i).ok_or_else(|| format!("field {i} is missing"))?;
         let field =
             parse_struct_field(scope, val, &mut offset).map_err(|e| format!("field {i}: {e}"))?;
         max_align = max_align.max(field.align);
@@ -1050,13 +1047,11 @@ fn parse_struct_field<'s>(
             if tuple.length() != 2 {
                 return Err("tuple fields must be [name, type]".to_string());
             }
-            let name = tuple
-                .get_index(scope, 0)
+            let name = get_own_index(scope, tuple, 0)
                 .and_then(|v| v.to_string(scope))
                 .map(|s| s.to_rust_string_lossy(scope))
                 .ok_or_else(|| "tuple name must be a string".to_string())?;
-            let ty = tuple
-                .get_index(scope, 1)
+            let ty = get_own_index(scope, tuple, 1)
                 .ok_or_else(|| "tuple type is missing".to_string())?;
             (name, ty, None, None)
         } else {
@@ -1112,9 +1107,7 @@ fn get_required_prop<'s>(
     obj: v8::Local<'s, v8::Object>,
     name: &str,
 ) -> Result<v8::Local<'s, v8::Value>, String> {
-    let key = v8::String::new(scope, name).unwrap();
-    obj.get(scope, key.into())
-        .ok_or_else(|| format!("missing property {name}"))
+    get_own_prop(scope, obj, name).ok_or_else(|| format!("missing property {name}"))
 }
 
 fn get_string_prop(
@@ -1122,8 +1115,7 @@ fn get_string_prop(
     obj: v8::Local<v8::Object>,
     name: &str,
 ) -> Result<Option<String>, String> {
-    let key = v8::String::new(scope, name).unwrap();
-    let val = match obj.get(scope, key.into()) {
+    let val = match get_own_prop(scope, obj, name) {
         Some(v) if !v.is_undefined() && !v.is_null() => v,
         _ => return Ok(None),
     };
@@ -1137,8 +1129,7 @@ fn get_usize_prop(
     obj: v8::Local<v8::Object>,
     name: &str,
 ) -> Result<Option<usize>, String> {
-    let key = v8::String::new(scope, name).unwrap();
-    let val = match obj.get(scope, key.into()) {
+    let val = match get_own_prop(scope, obj, name) {
         Some(v) if !v.is_undefined() && !v.is_null() => v,
         _ => return Ok(None),
     };
@@ -1156,6 +1147,9 @@ fn struct_data_from_this<'a, 's>(
     this: v8::Local<'s, v8::Object>,
 ) -> Option<&'a StructTypeData> {
     let marker = struct_type_marker(scope);
+    if this.has_own_property(scope, marker.into()) != Some(true) {
+        return None;
+    }
     let ext_val = this.get(scope, marker.into())?;
     let ext = v8::Local::<v8::External>::try_from(ext_val).ok()?;
     Some(unsafe { &*(ext.value() as *const StructTypeData) })
