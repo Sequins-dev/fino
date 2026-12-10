@@ -7,6 +7,7 @@ import {
   type GgufEntryInput,
   type GgufValue,
 } from 'fino:format/gguf';
+import { HttpClient } from 'fino:net/http';
 import { env, pid, Process } from 'fino:process';
 import { byteAlphabet, Tokenizer, type TokenizerSpec } from 'fino:text/tokenizer';
 import {
@@ -617,7 +618,7 @@ describe('internal:llm/vocab — metadata validation', () => {
 // Only GGUF headers (1–8 MiB via HTTP Range) and tokenizer.json are fetched
 // and cached on disk under FINO_TEST_CACHE_DIR (default /tmp/fino-test-hf-cache).
 const disk = new DiskFileSystem();
-const HF_CACHE_DIR = `${env.FINO_TEST_CACHE_DIR ?? '/tmp/fino-test-hf-cache'}/gguf-vocab`;
+const HF_CACHE_DIR = `${env.FINO_TEST_CACHE_DIR || '/tmp/fino-test-hf-cache'}/gguf-vocab`;
 const FETCH_TIMEOUT_MS = 30_000;
 let tmpSeq = 0;
 
@@ -636,15 +637,15 @@ async function ensureDir(dir: string): Promise<void> {
 
 async function writeAtomic(path: string, bytes: Uint8Array): Promise<void> {
   await ensureDir(HF_CACHE_DIR);
-  const tmp = `${path}.tmp.${pid}-${tmpSeq++}`;
-  await disk.writeFile(tmp, bytes);
+  const tmp = `${path}.tmp.${pid}-${tmpSeq++}-${Math.random().toString(36).slice(2, 10)}`;
   try {
+    await disk.writeFile(tmp, bytes);
     await disk.rename(tmp, path);
   } catch (error) {
     try {
       await disk.unlink(tmp);
     } catch {
-      // Ignore cleanup error if rename already moved or another process unlinked.
+      // Ignore cleanup error if write failed early, rename moved, or another process unlinked.
     }
     throw error;
   }
@@ -657,19 +658,29 @@ function cacheKey(repo: string, revision: string, file: string, suffix: string):
 
 async function fetchBytesWithTimeout(
   url: string,
-  init: RequestInit = {},
-): Promise<{ status: number; ok: boolean; headers: Headers; finalUrl: string; bytes: Uint8Array }> {
+  headers?: Record<string, string>,
+): Promise<{
+  status: number;
+  ok: boolean;
+  contentRange: string | null;
+  finalUrl: string;
+  bytes: Uint8Array;
+}> {
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort(new Error(`timed out after ${FETCH_TIMEOUT_MS}ms fetching ${url}`));
   }, FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    await using client = new HttpClient();
+    const response = await client.fetch(url, {
+      ...(headers ? { headers } : {}),
+      signal: controller.signal,
+    });
     const bytes = new Uint8Array(await response.arrayBuffer());
     return {
       status: response.status,
       ok: response.ok,
-      headers: response.headers,
+      contentRange: response.headers.get('content-range'),
       finalUrl: response.url || url,
       bytes,
     };
@@ -683,13 +694,11 @@ async function fetchRange(
   start: number,
   end: number,
 ): Promise<{ bytes: Uint8Array; total: number; finalUrl: string }> {
-  const response = await fetchBytesWithTimeout(url, {
-    headers: { Range: `bytes=${start}-${end}` },
-  });
-  if (response.status !== 206 && response.status !== 200) {
+  const response = await fetchBytesWithTimeout(url, { Range: `bytes=${start}-${end}` });
+  if (response.status !== 206 && !(start === 0 && response.status === 200)) {
     throw new Error(`HTTP ${response.status} fetching ${url} (bytes=${start}-${end})`);
   }
-  const range = response.headers.get('content-range');
+  const range = response.contentRange;
   const match = range ? /^bytes \d+-\d+\/(\d+)$/.exec(range) : null;
   const total = match ? Number(match[1]) : response.bytes.byteLength;
   return { bytes: response.bytes, total, finalUrl: response.finalUrl };
