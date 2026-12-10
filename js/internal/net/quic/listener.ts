@@ -6,7 +6,7 @@
 
 import * as loop from '../../runtime/loop.ts';
 import { NGTCP2_MAX_UDP_PAYLOAD_SIZE } from './ngtcp2/bindings.ts';
-import { freeContext, setSNIContexts, type QuicTlsContext } from './ngtcp2/crypto.ts';
+import type { QuicTlsContext } from './ngtcp2/crypto.ts';
 import * as core from './core.ts';
 const {
   quicEndpointInternals,
@@ -105,8 +105,8 @@ export class QuicListener {
     if (this.#closed) return;
     this.#closed = true;
     this.endpoint[quicEndpointInternals.removeListener](this);
-    freeContext(this[quicListenerInternals.ctx]);
-    for (const ctx of this.#sniContexts.values()) freeContext(ctx);
+    this[quicListenerInternals.ctx].dispose();
+    for (const ctx of this.#sniContexts.values()) ctx.dispose();
     this.#sniContexts.clear();
     for (const transport of this.#transports) {
       this.endpoint[quicEndpointInternals.unregisterTransport](transport);
@@ -167,12 +167,12 @@ export class QuicListener {
           ),
         );
       }
-      setSNIContexts(this[quicListenerInternals.ctx], newContexts);
+      this[quicListenerInternals.ctx].setSNIContexts(newContexts);
     } catch (error) {
-      for (const ctx of newContexts.values()) freeContext(ctx);
+      for (const ctx of newContexts.values()) ctx.dispose();
       throw error;
     }
-    for (const ctx of this.#sniContexts.values()) freeContext(ctx);
+    for (const ctx of this.#sniContexts.values()) ctx.dispose();
     this.#sniContexts = newContexts;
   }
   async [quicListenerInternals.start](): Promise<void> {

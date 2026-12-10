@@ -479,3 +479,148 @@ export function offsetExtent(
   }
   return { min, max };
 }
+
+/**
+ * Immutable strided tensor layout value object encapsulating `(shape, strides,
+ * offset)` together with layout algebra operations.
+ *
+ * Every transform (`permute`, `transpose`, `reshape`, `expand`, `slice`,
+ * `broadcastTo`) validates its arguments synchronously and returns a new
+ * `TensorLayout` without mutating the receiver.
+ */
+export class TensorLayout {
+  readonly shape: readonly number[];
+  readonly strides: readonly number[];
+  readonly offset: number;
+
+  constructor(shape: readonly number[], strides?: readonly number[], offset = 0) {
+    const checked = checkShape(shape);
+    const resolvedStrides = strides ? [...strides] : contiguousStrides(checked);
+    if (resolvedStrides.length !== checked.length) {
+      throw new RangeError(
+        `${resolvedStrides.length} strides do not describe ${formatShape(checked)}`,
+      );
+    }
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new RangeError(`layout offset must be a non-negative integer, got ${String(offset)}`);
+    }
+    this.shape = Object.freeze(checked);
+    this.strides = Object.freeze(resolvedStrides);
+    this.offset = offset;
+  }
+
+  /** Build a row-major contiguous layout for `shape` starting at `offset`. */
+  static contiguous(shape: readonly number[], offset = 0): TensorLayout {
+    return new TensorLayout(shape, undefined, offset);
+  }
+
+  /** Number of axes in this layout. */
+  get rank(): number {
+    return this.shape.length;
+  }
+
+  /** Total element count (`1` for rank 0). */
+  get numel(): number {
+    return numel(this.shape);
+  }
+
+  /** Whether elements lie contiguously in row-major order (ignoring size-1 axes). */
+  get isContiguous(): boolean {
+    if (this.numel === 0) return true;
+    const expected = contiguousStrides(this.shape);
+    return this.shape.every((size, axis) => size === 1 || this.strides[axis] === expected[axis]);
+  }
+
+  /** Reorder axes so that result axis `i` is input axis `order[i]`. */
+  permute(order: readonly number[]): TensorLayout {
+    const perm = checkPermutation(order, this.shape.length);
+    return new TensorLayout(
+      perm.map((axis) => this.shape[axis]!),
+      perm.map((axis) => this.strides[axis]!),
+      this.offset,
+    );
+  }
+
+  /** Swap axes `a` and `b`. */
+  transpose(a: number, b: number): TensorLayout {
+    return this.permute(transposeOrder(this.shape.length, a, b));
+  }
+
+  /**
+   * Reshape a contiguous layout to `to` (allowing at most one `-1`). Throws
+   * `RangeError` if this layout is not contiguous or element counts differ.
+   */
+  reshape(to: readonly number[]): TensorLayout {
+    if (!this.isContiguous) {
+      throw new RangeError(
+        `cannot reshape non-contiguous layout ${formatShape(this.shape)} without copying`,
+      );
+    }
+    return TensorLayout.contiguous(resolveReshape(this.shape, to), this.offset);
+  }
+
+  /** Expand size-1 axes and prepend axes to reach `to` (allowing `-1` to keep axis size). */
+  expand(to: readonly number[]): TensorLayout {
+    const nextShape = expandShape(this.shape, to);
+    return new TensorLayout(
+      nextShape,
+      broadcastStrides(this.shape, this.strides, nextShape),
+      this.offset,
+    );
+  }
+
+  /** Broadcast this layout to `target`, setting broadcast axes to stride 0. */
+  broadcastTo(target: readonly number[]): TensorLayout {
+    return new TensorLayout(
+      target,
+      broadcastStrides(this.shape, this.strides, target),
+      this.offset,
+    );
+  }
+
+  /** Apply per-axis slices, adjusting offset, shape, and strides. */
+  slice(specs: readonly (SliceSpec | null | undefined)[]): TensorLayout {
+    const resolved = resolveSlices(this.shape, specs);
+    let nextOffset = this.offset;
+    const nextShape: number[] = [];
+    const nextStrides: number[] = [];
+    for (let axis = 0; axis < resolved.length; axis++) {
+      const s = resolved[axis]!;
+      nextOffset += s.start * this.strides[axis]!;
+      nextShape.push(s.size);
+      nextStrides.push(this.strides[axis]! * s.step);
+    }
+    if (numel(nextShape) === 0) nextOffset = this.offset;
+    return new TensorLayout(nextShape, nextStrides, nextOffset);
+  }
+
+  /** Compute the element offset of `coords` in this layout. */
+  ravel(coords: readonly number[]): number {
+    return ravel(coords, this.strides, this.offset);
+  }
+
+  /** Compute the row-major coordinates of flat `index`. */
+  unravel(index: number): number[] {
+    return unravel(index, this.shape);
+  }
+
+  /** Visit every element in row-major order as `(flatIndex, elementOffset)`. */
+  forEachOffset(visit: (i: number, at: number) => void): void {
+    forEachOffset(this.shape, this.strides, this.offset, visit);
+  }
+
+  /** Lowest and highest element offsets reached, or `null` when empty. */
+  offsetExtent(): { min: number; max: number } | null {
+    return offsetExtent(this.shape, this.strides, this.offset);
+  }
+
+  /** View this layout's shape as lines along a consecutive run of `axes`. */
+  lineView(axes: readonly number[]): LineView {
+    return lineView(this.shape, axes);
+  }
+
+  /** Format the shape as `[d0, d1, ...]`. */
+  format(): string {
+    return formatShape(this.shape);
+  }
+}

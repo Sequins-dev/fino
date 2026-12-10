@@ -34,8 +34,8 @@ import type { Tensor } from 'internal:tensor/tensor';
 import { sliceUpdate } from 'internal:tensor/update';
 import type { AttentionSpec, MlpSpec, NormSpec, RopeSpec } from 'internal:llm/spec';
 
-/** A weight matrix of `rows` rows in its storage type, with an optional bias. */
-export interface Linear {
+/** Structural shape accepted by {@link linear} and {@link embedTokens}. */
+export interface LinearLike {
   /** `u8 [rows, rowBytes]` holding the stored rows. */
   readonly weight: Tensor;
   readonly spec: QuantSpec;
@@ -44,16 +44,57 @@ export interface Linear {
   readonly bias: Tensor | null;
 }
 
+/** A weight matrix of `rows` rows in its storage type, with an optional bias. */
+export class Linear implements LinearLike {
+  /** `u8 [rows, rowBytes]` holding the stored rows. */
+  readonly weight: Tensor;
+  readonly spec: QuantSpec;
+  readonly rows: number;
+  /** `f32 [rows]`, or `null`. */
+  readonly bias: Tensor | null;
+
+  constructor(weight: Tensor, spec: QuantSpec, rows: number, bias: Tensor | null = null) {
+    this.weight = weight;
+    this.spec = spec;
+    this.rows = rows;
+    this.bias = bias;
+  }
+
+  /** `x[..., k] · Wᵀ (+ b)`, giving `[..., rows]` in `f32`. */
+  project(x: Tensor): Tensor {
+    const y = quantMatmul(x, this.weight, this.spec);
+    return this.bias ? y.add(this.bias) : y;
+  }
+
+  /** The embedding rows of `ids` (`i32 [n]`), times `scale` unless it is 1. */
+  embed(ids: Tensor, scale = 1): Tensor {
+    const rows = quantRows(this.weight, ids, this.spec);
+    return scale === 1 ? rows : rows.mul(scale);
+  }
+
+  /** Dispose the weight tensor and optional bias tensor. */
+  dispose(): void {
+    this.weight.dispose();
+    this.bias?.dispose();
+  }
+
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+}
+
 /** `x[..., k] · Wᵀ (+ b)`, giving `[..., rows]` in `f32`. */
-export function linear(layer: Linear, x: Tensor): Tensor {
-  const y = quantMatmul(x, layer.weight, layer.spec);
-  return layer.bias ? y.add(layer.bias) : y;
+export function linear(layer: LinearLike, x: Tensor): Tensor {
+  return layer instanceof Linear
+    ? layer.project(x)
+    : new Linear(layer.weight, layer.spec, layer.rows, layer.bias).project(x);
 }
 
 /** The embedding rows of `ids` (`i32 [n]`), times `scale` unless it is 1. */
-export function embedTokens(table: Linear, ids: Tensor, scale = 1): Tensor {
-  const rows = quantRows(table.weight, ids, table.spec);
-  return scale === 1 ? rows : rows.mul(scale);
+export function embedTokens(table: LinearLike, ids: Tensor, scale = 1): Tensor {
+  return table instanceof Linear
+    ? table.embed(ids, scale)
+    : new Linear(table.weight, table.spec, table.rows, table.bias).embed(ids, scale);
 }
 
 /** A normalization layer's parameters. */
@@ -78,9 +119,9 @@ export function normalize(
 
 /** The feed-forward network's projections; `gate` is `null` for an ungated network. */
 export interface MlpWeights {
-  readonly gate: Linear | null;
-  readonly up: Linear;
-  readonly down: Linear;
+  readonly gate: LinearLike | null;
+  readonly up: LinearLike;
+  readonly down: LinearLike;
 }
 
 function activate(x: Tensor, activation: MlpSpec['activation']): Tensor {
@@ -173,10 +214,10 @@ export function ropeTables(
 
 /** One layer's attention parameters. */
 export interface AttentionWeights {
-  readonly q: Linear;
-  readonly k: Linear;
-  readonly v: Linear;
-  readonly o: Linear;
+  readonly q: LinearLike;
+  readonly k: LinearLike;
+  readonly v: LinearLike;
+  readonly o: LinearLike;
   /** QK-norm scales over each head, or `null`. */
   readonly qNorm: Tensor | null;
   readonly kNorm: Tensor | null;

@@ -8,7 +8,8 @@
  * handing each run of consecutive dispatches to the device as one batch and
  * doing the host operations between batches only after the batch before
  * them has completed, so every command sees the effects of those before it.
- * {@link serial} keeps one queue's submissions in order around those waits.
+ * Callers use `SerialExecutor` from `internal:serial-executor` to keep one
+ * queue's submissions in order around those waits.
  *
  * Both the fake driver and the Metal driver run their submissions through
  * here, so the ordering is the same code wherever it is tested.
@@ -16,7 +17,6 @@
  * @internal
  */
 import type { NativeCommand } from './driver.ts';
-import { SerialExecutor } from '../serial-executor.ts';
 
 /** A dispatch, as {@link UnifiedMemory.dispatch} receives it. */
 export type UnifiedDispatch<B, P> = Extract<NativeCommand<B, P>, { kind: 'dispatch' }>;
@@ -78,13 +78,4 @@ export async function executeUnified<B, P>(
   }
   await flush();
   return reads;
-}
-
-/**
- * A function that runs its tasks one at a time, each after the previous one
- * has settled, whether it fulfilled or rejected.
- */
-export function serial(): <T>(task: () => Promise<T>) => Promise<T> {
-  const executor = new SerialExecutor();
-  return (task) => executor.run(task);
 }

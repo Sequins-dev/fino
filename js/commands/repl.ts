@@ -45,13 +45,13 @@ import { Task } from '../task.ts';
 import { EnvelopeKind } from 'internal:realm/envelope';
 import { postControl } from 'internal:realm/transport-port';
 import { Realm } from '../realm/index.ts';
-import { stdin, stdout } from '../process.ts';
+import { stdout } from '../process.ts';
 import { stdinIsTTY, stdoutIsTTY } from '../tty.ts';
 import { enterRawMode } from '../internal/tty/bindings.ts';
+import { createTuiInput } from 'internal:tty/input';
 import { stringWidth } from '../internal/tty/width.ts';
-import { TextDecoder as _TextDecoder, TextEncoder as _TextEncoder } from '../globals/encoding.ts';
+import { TextEncoder as _TextEncoder } from '../globals/encoding.ts';
 const enc = new _TextEncoder();
-const utf8 = new _TextDecoder();
 async function print(text: string): Promise<void> {
   await stdout().write(enc.encode(text));
   await stdout().flush();
@@ -77,114 +77,6 @@ function formatResult(value: unknown): string {
   } catch {
     return String(value);
   }
-}
-type ReplKey =
-  | { type: 'text'; value: string }
-  | { type: 'enter' }
-  | { type: 'ctrl-c' }
-  | { type: 'ctrl-d' }
-  | { type: 'backspace' }
-  | { type: 'delete' }
-  | { type: 'left' }
-  | { type: 'right' }
-  | { type: 'up' }
-  | { type: 'down' }
-  | { type: 'home' }
-  | { type: 'end' }
-  | { type: 'unknown' };
-/**
- * Byte input with one byte of pushback.
- *
- * Terminal reads can split a UTF-8 sequence or escape sequence anywhere, so
- * keys are decoded by pulling bytes one at a time. Pushback lets the UTF-8
- * decoder return a byte that ended a malformed sequence (for example Enter
- * after a truncated lead byte) so it is still interpreted as its own key.
- *
- * @internal
- */
-class ReplByteSource {
-  #pending: number | null = null;
-  readonly #readByte: () => Promise<number | null>;
-  constructor(readByte: () => Promise<number | null>) {
-    this.#readByte = readByte;
-  }
-  read(): Promise<number | null> {
-    if (this.#pending === null) return this.#readByte();
-    const byte = this.#pending;
-    this.#pending = null;
-    return Promise.resolve(byte);
-  }
-  unread(byte: number): void {
-    this.#pending = byte;
-  }
-}
-/** Total bytes in the UTF-8 sequence a lead byte starts, or 0 if invalid. */
-function utf8SequenceLength(lead: number): number {
-  if (lead >= 0xc2 && lead <= 0xdf) return 2;
-  if (lead >= 0xe0 && lead <= 0xef) return 3;
-  if (lead >= 0xf0 && lead <= 0xf4) return 4;
-  return 0;
-}
-/**
- * Decode one UTF-8 character whose lead byte has already been read.
- *
- * Continuation bytes are awaited across reads. A malformed or truncated
- * sequence yields U+FFFD and pushes back the offending byte, matching
- * TextDecoder's replacement behavior without swallowing a following key.
- */
-async function decodeUtf8Char(lead: number, source: ReplByteSource): Promise<string> {
-  const length = utf8SequenceLength(lead);
-  if (length === 0) return '\uFFFD';
-  const bytes = new Uint8Array(length);
-  bytes[0] = lead;
-  for (let i = 1; i < length; i++) {
-    const next = await source.read();
-    if (next === null) return '\uFFFD';
-    if ((next & 0xc0) !== 0x80) {
-      source.unread(next);
-      return '\uFFFD';
-    }
-    bytes[i] = next;
-  }
-  // TextDecoder rejects overlong forms and surrogate code points.
-  return utf8.decode(bytes);
-}
-function decodeReplKey(first: number, source: ReplByteSource): Promise<ReplKey> | ReplKey {
-  if (first === 10 || first === 13) return { type: 'enter' };
-  if (first === 3) return { type: 'ctrl-c' };
-  if (first === 4) return { type: 'ctrl-d' };
-  if (first === 127 || first === 8) return { type: 'backspace' };
-  if (first < 0x80 && first !== 27) return { type: 'text', value: String.fromCharCode(first) };
-  if (first >= 0x80) {
-    return decodeUtf8Char(first, source).then((value): ReplKey => ({ type: 'text', value }));
-  }
-  const readByte = () => source.read();
-  return (async () => {
-    const second = await readByte();
-    if (second === null) return { type: 'unknown' };
-    if (second !== 91) return { type: 'unknown' };
-    const third = await readByte();
-    switch (third) {
-      case 65:
-        return { type: 'up' };
-      case 66:
-        return { type: 'down' };
-      case 67:
-        return { type: 'right' };
-      case 68:
-        return { type: 'left' };
-      case 70:
-        return { type: 'end' };
-      case 72:
-        return { type: 'home' };
-      case 51: {
-        const fourth = await readByte();
-        return fourth === 126 ? { type: 'delete' } : { type: 'unknown' };
-      }
-      default:
-        return { type: 'unknown' };
-    }
-  })();
 }
 /** Index of the code point before `index`, keeping surrogate pairs whole. */
 function previousBoundary(line: string, index: number): number {
@@ -319,15 +211,18 @@ async function runReplCommand(): Promise<void> {
     });
   }
   const interactive = stdinIsTTY && stdoutIsTTY;
-  let restoreRaw: (() => void) | null = null;
-  if (interactive) {
-    try {
-      restoreRaw = enterRawMode(0);
-    } catch (_) {
-      restoreRaw = null;
-    }
-  }
-  const rawInput = restoreRaw !== null;
+  const input = createTuiInput({
+    mouse: false,
+    raw: interactive,
+    enterRaw: () => {
+      try {
+        return enterRawMode(0);
+      } catch (_) {
+        return null;
+      }
+    },
+  });
+  const rawInput = input.isRaw;
   const history: string[] = [];
   async function terminalPrint(text: string): Promise<void> {
     await print(rawInput ? formatRawTerminalOutput(text) : text);
@@ -341,7 +236,6 @@ async function runReplCommand(): Promise<void> {
     const right = stringWidth(line.slice(cursor));
     await terminalPrint('\r' + promptText + line + '\x1B[K' + (right > 0 ? `\x1B[${right}D` : ''));
   }
-  const input = new ReplByteSource(() => stdin().readByte());
   async function readLine(promptText: string): Promise<string | null> {
     await terminalPrompt(promptText);
     let line = '';
@@ -349,36 +243,37 @@ async function runReplCommand(): Promise<void> {
     let historyIndex: number | null = null;
     let draft = '';
     while (true) {
-      const b = await input.read();
-      if (b === null) return null;
-      const key = await decodeReplKey(b, input);
-      if (key.type === 'enter') {
+      const event = await input.read();
+      if (event === null) return null;
+      if (event.type !== 'key') continue;
+      if (event.key === 'enter') {
         if (rawInput) await terminalPrint('\n');
         break;
       }
-      if (key.type === 'ctrl-c') return null;
-      if (key.type === 'ctrl-d' && line.length === 0) return null;
-      if (key.type === 'left') {
+      if (event.ctrl && event.key === 'c') return null;
+      if (event.ctrl && event.key === 'd' && line.length === 0) return null;
+      if (event.ctrl || event.alt) continue;
+      if (event.key === 'left') {
         cursor = previousBoundary(line, cursor);
         await redrawInput(promptText, line, cursor);
         continue;
       }
-      if (key.type === 'right') {
+      if (event.key === 'right') {
         cursor = nextBoundary(line, cursor);
         await redrawInput(promptText, line, cursor);
         continue;
       }
-      if (key.type === 'home') {
+      if (event.key === 'home') {
         cursor = 0;
         await redrawInput(promptText, line, cursor);
         continue;
       }
-      if (key.type === 'end') {
+      if (event.key === 'end') {
         cursor = line.length;
         await redrawInput(promptText, line, cursor);
         continue;
       }
-      if (key.type === 'up') {
+      if (event.key === 'up') {
         if (history.length > 0) {
           if (historyIndex === null) {
             draft = line;
@@ -392,7 +287,7 @@ async function runReplCommand(): Promise<void> {
         }
         continue;
       }
-      if (key.type === 'down') {
+      if (event.key === 'down') {
         if (historyIndex !== null) {
           if (historyIndex >= history.length - 1) {
             historyIndex = null;
@@ -406,7 +301,7 @@ async function runReplCommand(): Promise<void> {
         }
         continue;
       }
-      if (key.type === 'backspace') {
+      if (event.key === 'backspace') {
         if (cursor > 0) {
           const start = previousBoundary(line, cursor);
           line = line.slice(0, start) + line.slice(cursor);
@@ -415,16 +310,17 @@ async function runReplCommand(): Promise<void> {
         }
         continue;
       }
-      if (key.type === 'delete') {
+      if (event.key === 'delete') {
         if (cursor < line.length) {
           line = line.slice(0, cursor) + line.slice(nextBoundary(line, cursor));
           await redrawInput(promptText, line, cursor);
         }
         continue;
       }
-      if (key.type === 'text') {
-        line = line.slice(0, cursor) + key.value + line.slice(cursor);
-        cursor += key.value.length;
+      const inserted = event.text ?? (event.key === 'tab' && !event.shift ? '\t' : undefined);
+      if (inserted !== undefined) {
+        line = line.slice(0, cursor) + inserted + line.slice(cursor);
+        cursor += inserted.length;
         await redrawInput(promptText, line, cursor);
       }
     }
@@ -453,7 +349,7 @@ async function runReplCommand(): Promise<void> {
       }
     }
   } finally {
-    restoreRaw?.();
+    input.close();
   }
   postControl(port, EnvelopeKind.Terminate, 0, null);
   port.close();

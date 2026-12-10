@@ -10,7 +10,17 @@
  * @internal
  */
 import * as loop from 'internal:runtime/loop';
-import * as backend from 'internal:runtime/loop-backend';
+import {
+  EV_DELETE,
+  EVFILT_PROC,
+  EVFILT_READ,
+  EVFILT_SIGNAL,
+  EVFILT_TIMER,
+  EVFILT_VNODE,
+  EVFILT_WRITE,
+  packTaskToken,
+  unpackTaskOwner,
+} from 'internal:runtime/loop-contract';
 import {
   routeProcessReadiness,
   recordReadinessTrace,
@@ -34,15 +44,6 @@ interface ReadinessChange {
   borrowedFd?: number;
   traceId: number;
 }
-
-const EVFILT_READ = -1;
-const EVFILT_WRITE = -2;
-const EVFILT_TIMER = backend.EVFILT_TIMER;
-const EVFILT_PROC = backend.EVFILT_PROC;
-const EVFILT_VNODE = backend.EVFILT_VNODE;
-const EVFILT_SIGNAL = backend.EVFILT_SIGNAL;
-const EV_DELETE = 2;
-const TOKEN_BASE = 4294967296;
 
 interface Registration {
   owner: number;
@@ -117,9 +118,7 @@ function trace(change: ReadinessChange, stage: string): void {
   if (!change.traceId) return;
   recordReadinessTrace(
     change.traceId,
-    change.schedulerWake || change.schedulerPoll
-      ? change.udata
-      : Math.floor(change.udata / TOKEN_BASE),
+    change.schedulerWake || change.schedulerPoll ? change.udata : unpackTaskOwner(change.udata),
     stage,
     change.ident,
     change.filter,
@@ -178,7 +177,7 @@ export class ProcessReadinessController {
   }
   constructor(readonly controlFd: number) {}
   #key(change: ReadinessChange): string {
-    return `${Math.floor(change.udata / TOKEN_BASE)}:${change.filter}:${change.ident}`;
+    return `${unpackTaskOwner(change.udata)}:${change.filter}:${change.ident}`;
   }
   #apply(change: ReadinessChange): void {
     try {
@@ -246,7 +245,7 @@ export class ProcessReadinessController {
       // without a descriptor borrow.
       const fd = change.borrowedFd ?? change.ident;
       const token =
-        change.borrowedFd === undefined ? owner * TOKEN_BASE + (change.ident >>> 0) : undefined;
+        change.borrowedFd === undefined ? packTaskToken(owner, change.ident) : undefined;
       const arm = (): void => {
         const ready = loop.readable(fd, token);
         const active: Registration = {
@@ -280,7 +279,7 @@ export class ProcessReadinessController {
     }
     const registration = this.#key(change);
     const previous = this.#registrations.get(registration);
-    const owner = Math.floor(change.udata / TOKEN_BASE);
+    const owner = unpackTaskOwner(change.udata);
     if (previous) {
       trace(previous.change, (change.flags & EV_DELETE) !== 0 ? 'cancelled' : 'replaced');
       previous.cancel();

@@ -258,7 +258,7 @@ export class File {
               if (loop === null || ops === null)
                 throw new Error('Async file bindings are unavailable');
               // Linux: io_uring IORING_OP_READ.
-              const result = await loop.submit(function submitAsyncRead(raw: object, id: number) {
+              const result = await loop.submit(function submitAsyncRead(raw, id) {
                 ops.asyncRead(raw, fd, buf, bufSize, id);
               });
               n = result.res;
@@ -534,7 +534,7 @@ export class File {
         const ops = asyncOps;
         if (loop === null || ops === null) throw new Error('Async file bindings are unavailable');
         const fd = this.#fd;
-        await loop.submit(function submitAsyncClose(raw: object, id: number) {
+        await loop.submit(function submitAsyncClose(raw, id) {
           ops.asyncClose(raw, fd, id);
         });
       } else {

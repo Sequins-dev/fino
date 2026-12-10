@@ -132,6 +132,7 @@ import { formatDurationNs } from 'internal:duration';
 import { RunningStatistics } from 'internal:statistics';
 import { env } from 'internal:process';
 import { monotonicNanos } from 'internal:io/clock';
+import { registerBenchmark, registeredBenchmarks } from '../internal/test/bench-registry.ts';
 // ---------------------------------------------------------------------------
 // High-resolution timer (nanoseconds) — mirrors benc.h bench_now()
 // ---------------------------------------------------------------------------
@@ -250,140 +251,14 @@ let _emit: (line: string) => void = _consoleEmit;
  * ```
  */
 export class Group {
-  /**
-   * Private property `#name` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #name = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#name;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #name: string;
-  /**
-   * Private property `#indent` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #indent = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#indent;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #indent: number;
-  /**
-   * Private property `#filter` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #filter = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#filter;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #filter: string | null;
-  /**
-   * Private property `#path` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #path = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#path;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #path: string[];
-  /**
-   * Private property `#measurements` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #measurements = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#measurements;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #measurements: Array<{
     name: string;
     stats: RunningStatistics;
   }> = [];
-  /**
-   * Private property `#pending` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #pending = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#pending;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #pending: PendingSpec[] = [];
   /**
    * Create a benchmark group.
@@ -409,29 +284,6 @@ export class Group {
     this.#filter = filter;
     this.#path = path;
   }
-  /**
-   * Private method `#pad` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #pad() {
-   *     return 'pad';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#pad();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #pad() {
     return ' '.repeat(this.#indent);
   }
@@ -538,25 +390,10 @@ export class Group {
     this.#compare();
   }
   /**
-   * Run a single measurement to completion, collect stats, print the result.
+   * Run a single measurement to completion, collect stats, and print the result.
    *
    * For async benchmarks (fn returns a thenable), each iteration awaits it
    * before recording the elapsed time.
-   *
-   * @param {{ name: string, fn: function, setup?: function, teardown?: function }} spec
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #executeMeasurement() {
-   *     return 'executeMeasurement';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#executeMeasurement();
-   *   }
-   * }
-   * ```
    */
   async #executeMeasurement({ name, fn, setup, teardown }: PendingMeasurement) {
     const pad = this.#pad();
@@ -590,19 +427,6 @@ export class Group {
   /**
    * Print a comparison of all measurements in this group, sorted by ops/sec.
    * Matches benc.h bench_compare().
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #compare() {
-   *     return 'compare';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#compare();
-   *   }
-   * }
-   * ```
    */
   #compare() {
     const m = this.#measurements;
@@ -625,29 +449,6 @@ export class Group {
       }
     }
   }
-  /**
-   * Private method `#matchesSelf` used by `Group`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #matchesSelf() {
-   *     return 'matchesSelf';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#matchesSelf();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #matchesSelf(): boolean {
     if (this.#filter === null) return true;
     return this.#path.join(' ').includes(this.#filter);
@@ -676,37 +477,13 @@ export class Group {
   }
 }
 // ---------------------------------------------------------------------------
-// Internal suite registry
-// ---------------------------------------------------------------------------
-const _benches: Array<{
-  name: string;
-  fn: (g: Group) => void;
-}> = [];
-/**
- * Clear the process-local benchmark registry.
- *
- * This is an internal test helper for unit tests that need to exercise
- * `run()` with isolated benchmark registrations. Application code should not
- * call it; normal benchmark files register once and then run in process order.
- *
- * ```ts no_run
- * import { _resetBenchmarksForTest } from 'fino:test/bench';
- * _resetBenchmarksForTest();
- * ```
- *
- * @internal
- */
-export function _resetBenchmarksForTest(): void {
-  _benches.length = 0;
-}
-// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 /**
  * Register a benchmark suite.
  *
- * @param {string}   name  Suite name — printed as a heading.
- * @param {function} fn    Suite body — receives a Group instance `b`.
+ * `name` is printed as the suite heading, and `fn` receives a `Group` instance
+ * for registering measurements and nested sub-groups.
  *
  * ```ts no_run
  * import { bench } from 'fino:test/bench';
@@ -717,10 +494,7 @@ export function _resetBenchmarksForTest(): void {
  * ```
  */
 export function bench(name: string, fn: (b: Group) => void): void {
-  _benches.push({
-    name,
-    fn,
-  });
+  registerBenchmark(name, fn);
 }
 /**
  * Run all registered benchmark suites and print results.
@@ -747,7 +521,7 @@ export async function run(
   try {
     _emit('benc.h v1.0.0');
     const filter = options.filter ?? null;
-    for (const { name, fn } of _benches) {
+    for (const { name, fn } of registeredBenchmarks<Group>()) {
       const g = new Group(name, 0, filter, [name]);
       fn(g);
       if (!g.shouldRun()) continue;

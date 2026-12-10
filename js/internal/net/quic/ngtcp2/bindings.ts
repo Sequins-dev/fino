@@ -60,7 +60,7 @@
  *
  * @internal
  */
-import { dlopen, FfiCallback, Pointer } from 'fino:ffi';
+import { dlopen, FfiCallback, Pointer, type DynamicLibrary, type NativeSymbolMap } from 'fino:ffi';
 import {
   candidateLabel,
   describeFailure,
@@ -447,7 +447,7 @@ const _SYMBOLS = {
     parameters: ['i64'],
     result: 'i32',
   },
-};
+} satisfies NativeSymbolMap;
 type StatelessResetWriter = (
   dest: Uint8Array,
   destlen: number,
@@ -462,16 +462,16 @@ type ResetStreamAtWriter = (
   appErrorCode: bigint,
   finalSize: bigint,
 ) => number;
-let _lib: ReturnType<typeof dlopen> | null = null;
-let _statelessResetLib: ReturnType<typeof dlopen> | null = null;
+let _lib: DynamicLibrary<typeof _SYMBOLS> | null = null;
+let _statelessResetLib: DynamicLibrary<NativeSymbolMap> | null = null;
 let _statelessResetWriter: StatelessResetWriter | null = null;
-let _resetStreamAtLib: ReturnType<typeof dlopen> | null = null;
+let _resetStreamAtLib: DynamicLibrary<NativeSymbolMap> | null = null;
 let _resetStreamAtWriter: ResetStreamAtWriter | null = null;
 const _loadErrors: string[] = [];
 function statelessResetTokenPointer(token: Uint8Array): ArrayBuffer {
   const view =
     token.byteOffset === 0 && token.byteLength === token.buffer.byteLength ? token : token.slice();
-  return Pointer.of(view.buffer);
+  return Pointer.of(view.buffer as ArrayBuffer)!;
 }
 function tryOpenResetStreamAt(path: string | null): ResetStreamAtWriter | null {
   const signature = {

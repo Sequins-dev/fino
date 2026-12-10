@@ -85,47 +85,51 @@ function closeAll(...fds: number[]): void {
 }
 describe('Backend contract', () => {
   it('exposes the common readiness, timer, and wait surface', (t) => {
-    for (const name of [
-      'create',
-      'addRead',
-      'addWrite',
-      'removeRead',
-      'removeWrite',
-      'addTimer',
-      'removeTimer',
-      'wait',
-      'destroy',
-    ]) {
-      t.equal(typeof (backend as Record<string, unknown>)[name], 'function', `${name} is exported`);
-    }
-    t.equal(typeof backend.EVFILT_READ, 'number', 'read filter is exported');
-    t.equal(typeof backend.EVFILT_WRITE, 'number', 'write filter is exported');
-    t.equal(typeof backend.EVFILT_TIMER, 'number', 'timer filter is exported');
-    if (fileBindings.isDarwin) {
-      t.equal(typeof backend.EVFILT_PROC, 'number', 'macOS backend exports proc events');
-      t.equal(typeof backend.EVFILT_VNODE, 'number', 'macOS backend exports vnode events');
-      t.equal(
-        backend.EVFILT_COMPLETION,
-        undefined,
-        'macOS backend does not expose completion events',
-      );
-    } else {
-      t.equal(backend.EVFILT_PROC, undefined, 'Linux backend does not expose proc events');
-      t.equal(backend.EVFILT_VNODE, undefined, 'Linux backend does not expose vnode events');
-      t.equal(
-        typeof backend.EVFILT_COMPLETION,
-        'number',
-        'Linux backend exposes completion events',
-      );
+    const raw = backend.create();
+    try {
+      for (const name of [
+        'addRead',
+        'addWrite',
+        'removeRead',
+        'removeWrite',
+        'addTimer',
+        'removeTimer',
+        'poll',
+        'wait',
+        'destroy',
+      ] as const) {
+        t.equal(typeof raw[name], 'function', `${name} is implemented on LoopBackend`);
+      }
+      t.equal(typeof backend.EVFILT_READ, 'number', 'read filter is exported');
+      t.equal(typeof backend.EVFILT_WRITE, 'number', 'write filter is exported');
+      t.equal(typeof backend.EVFILT_TIMER, 'number', 'timer filter is exported');
+      if (fileBindings.isDarwin) {
+        t.equal(typeof backend.EVFILT_PROC, 'number', 'macOS backend exports proc events');
+        t.equal(typeof backend.EVFILT_VNODE, 'number', 'macOS backend exports vnode events');
+        t.equal(
+          backend.EVFILT_COMPLETION,
+          undefined,
+          'macOS backend does not expose completion events',
+        );
+      } else {
+        t.equal(backend.EVFILT_PROC, undefined, 'Linux backend does not expose proc events');
+        t.equal(backend.EVFILT_VNODE, undefined, 'Linux backend does not expose vnode events');
+        t.equal(
+          typeof backend.EVFILT_COMPLETION,
+          'number',
+          'Linux backend exposes completion events',
+        );
+      }
+    } finally {
+      raw.destroy();
     }
   });
-  it('creates a platform backend handle with explicit Linux fallback kind', (t) => {
-    const raw = backend.create() as {
-      kind?: unknown;
-    };
+  it('creates a platform backend instance with explicit kind', (t) => {
+    const raw = backend.create();
     try {
       if (fileBindings.isDarwin) {
-        t.equal(typeof raw.fd, 'number', 'macOS backend handle owns a kqueue fd');
+        t.equal(raw.kind, 'kqueue', 'macOS backend reports kqueue kind');
+        t.equal(typeof raw.pollFd?.(), 'number', 'macOS backend owns a kqueue fd');
       } else {
         t.ok(
           raw.kind === 'io_uring' || raw.kind === 'poll',
@@ -133,7 +137,7 @@ describe('Backend contract', () => {
         );
       }
     } finally {
-      backend.destroy(raw as never);
+      raw.destroy();
     }
   });
   it('arms timers and waits for fractional millisecond durations', (t) => {
@@ -141,26 +145,26 @@ describe('Backend contract', () => {
     // the io_uring backend once threw converting them to a 64-bit timespec.
     const raw = backend.create();
     try {
-      backend.addTimer(raw, 7, 2.345678);
+      raw.addTimer(7, 2.345678);
       let fired = false;
       for (let i = 0; i < 100 && !fired; i++) {
-        for (const ev of backend.wait(raw, 20.123456)) {
+        for (const ev of raw.wait(20.123456)) {
           if (ev.filter === backend.EVFILT_TIMER && ev.ident === 7) fired = true;
         }
       }
       t.ok(fired, 'the fractional timer fires through a fractional wait');
     } finally {
-      backend.destroy(raw);
+      raw.destroy();
     }
   });
   it('removes absent readiness watches from a fresh backend', (t) => {
     const raw = backend.create();
     try {
-      backend.removeRead(raw, -1);
-      backend.removeWrite(raw, -1);
+      raw.removeRead(-1);
+      raw.removeWrite(-1);
       t.ok(true, 'read and write cleanup are idempotent before registration');
     } finally {
-      backend.destroy(raw);
+      raw.destroy();
     }
   });
 });

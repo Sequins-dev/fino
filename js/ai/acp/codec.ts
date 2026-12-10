@@ -10,6 +10,7 @@ import { INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError } from 'fino:jsonrpc';
 import { v } from 'fino:validate';
 import type { SchemaBuilder, ValidationIssue } from 'fino:validate';
 import type { ContentPart, ModelMessage, StopReason } from 'fino:ai/model';
+import { abortError, isRecord } from 'internal:ai/shared';
 import type {
   AcpClientCapabilities,
   AcpContentBlock,
@@ -19,9 +20,6 @@ import type {
   AcpToolKind,
 } from 'internal:ai/acp/schema';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 function invalidParams(message: string): never {
   throw new JsonRpcError(message, INVALID_PARAMS);
 }
@@ -370,11 +368,6 @@ function hasSensitiveFormField(schema: Record<string, unknown>): boolean {
 }
 function connectionClosed(): JsonRpcError {
   return new JsonRpcError('ACP connection is closed', INTERNAL_ERROR);
-}
-function abortError(message: string): Error {
-  const error = new Error(message);
-  error.name = 'AbortError';
-  return error;
 }
 
 export {

@@ -141,71 +141,8 @@ function _messageOf(err: unknown): string {
  * ```
  */
 export class AssertionError extends Error {
-  /**
-   * Private property `#actual` used by `AssertionError`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #actual = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#actual;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #actual: unknown;
-  /**
-   * Private property `#expected` used by `AssertionError`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #expected = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#expected;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #expected: unknown;
-  /**
-   * Private property `#operator` used by `AssertionError`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #operator = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#operator;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #operator: string | undefined;
   /**
    * Create an assertion error.
@@ -318,49 +255,7 @@ function _checkErr(err: unknown, check: Exclude<ErrorCheck, null>): boolean {
  * ```
  */
 export class Assert {
-  /**
-   * Private property `#onPass` used by `Assert`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onPass = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onPass;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #onPass: () => void;
-  /**
-   * Private property `#onFail` used by `Assert`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #onFail = undefined;
-   *
-   *   readInternalState() {
-   *     return this.#onFail;
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #onFail: (err: AssertionError) => void;
   /**
    * Create an assertion helper with optional pass/fail callbacks.
@@ -384,55 +279,9 @@ export class Assert {
         throw err;
       };
   }
-  /**
-   * Private method `#pass` used by `Assert`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #pass() {
-   *     return 'pass';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#pass();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #pass() {
     this.#onPass();
   }
-  /**
-   * Private method `#fail` used by `Assert`.
-   *
-   * This implementation detail is included when documentation is built with
-   * `--include-private`. It describes state or helper behavior used by the
-   * owning module rather than a stable application-facing contract. Prefer the
-   * public API around the owning type unless you are maintaining this runtime.
-   *
-   * @example
-   * ```ts no_run
-   * class IncludePrivateExample {
-   *   #fail() {
-   *     return 'fail';
-   *   }
-   *
-   *   useInternalMethod() {
-   *     return this.#fail();
-   *   }
-   * }
-   * ```
-   *
-   * @internal
-   */
   #fail(message: string, actual: unknown, expected: unknown, operator: string): void {
     this.#onFail(
       new AssertionError({

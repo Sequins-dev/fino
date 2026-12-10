@@ -82,6 +82,7 @@ export const DEFAULT_CLUSTER_PATH = '/__fino_cluster';
 const CLUSTER_PROTOCOL = 'fino-cluster-v1';
 type ServerHandle = {
   ready: Promise<void>;
+  port?: number;
   close(): Promise<unknown>;
 };
 type Handler = (from: string, msg: ClusterMessage) => void;
@@ -194,10 +195,6 @@ export interface WebTransportWorkerConnectOptions {
    */
   serverCertificateHashes?: readonly WebTransportHash[];
 }
-interface PeerConnection {
-  wt: WebTransport;
-  sends: ClusterSendQueue;
-}
 /**
  * Per-connection FIFO for outbound cluster writes.
  *
@@ -234,36 +231,16 @@ function normalizeSeedUrl(seed: string | URL): URL {
   if (url.pathname === '/') url.pathname = DEFAULT_CLUSTER_PATH;
   return url;
 }
-function isPortMessage(msg: ClusterMessage): msg is Extract<
-  ClusterMessage,
-  {
-    t: 'PORT_MSG';
-  }
-> {
+function isPortMessage(msg: ClusterMessage): msg is Extract<ClusterMessage, { t: 'PORT_MSG' }> {
   return msg.t === 'PORT_MSG';
 }
-function frameMessage(msg: ClusterMessage): Uint8Array {
-  return encodeClusterStreamFrame(encode(msg));
-}
-function decodeMessage(value: Uint8Array): ClusterMessage {
-  return decode(value);
-}
-async function writeMetadata(writer: StreamWriter, value: ClusterStreamMetadata): Promise<void> {
-  await writer.write(encodeClusterStreamFrame(encodeClusterStreamMetadata(value)));
-}
-async function writeMessage(writer: StreamWriter, msg: ClusterMessage): Promise<void> {
-  await writer.write(frameMessage(msg));
+function isExpectedCloseError(error: unknown): boolean {
+  return /connection is closed|stream is closed|transport is closed/i.test(String(error));
 }
 function releaseWriter(writer: StreamWriter): void {
   try {
     writer.releaseLock();
   } catch {}
-}
-function isExpectedCloseError(error: unknown): boolean {
-  return /connection is closed|stream is closed|transport is closed/i.test(String(error));
-}
-function closeConnection(conn: PeerConnection): void {
-  conn.wt.close();
 }
 async function finishWriter(writer: StreamWriter): Promise<void> {
   try {
@@ -272,82 +249,187 @@ async function finishWriter(writer: StreamWriter): Promise<void> {
     releaseWriter(writer);
   }
 }
-async function readClusterStream(
-  stream: WebTransportBidirectionalStream,
-  onMetadata: (metadata: ClusterStreamMetadata, writer: StreamWriter) => void | Promise<void>,
-  onMessage: (metadata: ClusterStreamMetadata, msg: ClusterMessage) => void,
-  onClose: (metadata: ClusterStreamMetadata | null) => void,
-  existingWriter?: StreamWriter,
-  initialMetadata: ClusterStreamMetadata | null = null,
-): Promise<void> {
-  const ownsWriter = existingWriter === undefined;
-  const writer = existingWriter ?? stream.writable.getWriter();
-  const reader = stream.readable.getReader();
-  const frames = new ClusterStreamFrameReader();
-  let metadata: ClusterStreamMetadata | null = initialMetadata;
-  try {
-    while (true) {
-      const read = await reader.read();
-      if (read.done) break;
-      const chunk = read.value;
-      if (!(chunk instanceof Uint8Array)) continue;
-      for (const value of frames.push(chunk)) {
-        if (metadata === null) {
-          metadata = decodeClusterStreamMetadata(value);
-          await onMetadata(metadata, writer);
-          continue;
-        }
-        onMessage(metadata, decodeMessage(value));
-      }
+
+/**
+ * Framed WebTransport session shared by both seed and worker cluster
+ * transports.
+ *
+ * Owns one `WebTransport` instance and its serialized `ClusterSendQueue`,
+ * handling length-prefixed stream framing, `PORT_MSG` vs control stream
+ * creation, incoming stream loops, and orderly teardown.
+ *
+ * @internal
+ */
+export class ClusterSession {
+  readonly #wt: WebTransport;
+  readonly #sends = new ClusterSendQueue();
+  readonly #role: 'seed' | 'worker';
+  #controlWriter: StreamWriter | null = null;
+
+  constructor(wt: WebTransport, role: 'seed' | 'worker') {
+    this.#wt = wt;
+    this.#role = role;
+  }
+
+  /** Invoke `callback` once the underlying WebTransport session closes. */
+  onClosed(callback: () => void): void {
+    this.#wt.closed.finally(callback).catch(() => {});
+  }
+
+  /**
+   * Send one `ClusterMessage` through this session's serialized write queue.
+   *
+   * `PORT_MSG` rejections propagate to the caller; control-plane write
+   * failures are logged so one bad peer cannot stall the router.
+   */
+  send(msg: ClusterMessage): Promise<void> {
+    if (isPortMessage(msg)) {
+      return this.#sends.send(() => this.#writePortMessage(msg));
     }
-    frames.assertComplete();
-  } finally {
+    return this.#sends
+      .send(() => this.#writeControlMessage(msg))
+      .catch((err: unknown) => {
+        clusterLog.error(`fino:cluster ${this.#role} control write failed: ${err}`, { error: err });
+      });
+  }
+
+  /**
+   * Open an initial bidirectional control stream, send `msg`, start reading
+   * any peer replies on that stream, and finish the outbound half.
+   */
+  async sendInitialControl(
+    msg: ClusterMessage,
+    onMessage: (metadata: ClusterStreamMetadata, msg: ClusterMessage) => void,
+    onError: (err: unknown) => void,
+  ): Promise<void> {
+    const stream = await this.#wt.createBidirectionalStream();
+    const writer = stream.writable.getWriter();
+    this.#controlWriter = writer;
+    const controlMeta: ClusterStreamMetadata = { v: 1, kind: 'control' };
+    await this.#writeMetadata(writer, controlMeta);
+    this.readStream(stream, onMessage, onError, writer, controlMeta);
+    await this.#writeMessage(writer, msg);
+    await finishWriter(writer);
+    this.#controlWriter = null;
+  }
+
+  /** Read every incoming bidirectional stream until the session closes. */
+  async readIncomingStreams(
+    onMessage: (metadata: ClusterStreamMetadata, msg: ClusterMessage) => void,
+    onStreamError: (err: unknown) => void,
+    onLoopError?: () => void,
+  ): Promise<void> {
+    const reader = this.#wt.incomingBidirectionalStreams.getReader();
     try {
-      reader.releaseLock();
-    } catch {}
-    try {
-      if (ownsWriter) await finishWriter(writer);
-    } catch (error) {
-      if (!isExpectedCloseError(error)) throw error;
+      while (true) {
+        const read = await reader.read();
+        if (read.done) break;
+        if (read.value !== undefined) {
+          this.readStream(read.value, onMessage, onStreamError);
+        }
+      }
+    } catch {
+      onLoopError?.();
     } finally {
-      onClose(metadata);
+      try {
+        reader.releaseLock();
+      } catch {}
     }
   }
-}
-async function sendPortMessage(
-  wt: WebTransport,
-  msg: Extract<
-    ClusterMessage,
-    {
-      t: 'PORT_MSG';
+
+  /** Read framed metadata + messages from one bidirectional stream. */
+  readStream(
+    stream: WebTransportBidirectionalStream,
+    onMessage: (metadata: ClusterStreamMetadata, msg: ClusterMessage) => void,
+    onError: (err: unknown) => void,
+    existingWriter?: StreamWriter,
+    initialMetadata: ClusterStreamMetadata | null = null,
+  ): void {
+    void this.#readStreamLoop(stream, onMessage, existingWriter, initialMetadata).catch(onError);
+  }
+
+  /** Close the underlying WebTransport immediately and release any held control writer. */
+  closeTransport(): void {
+    if (this.#controlWriter !== null) {
+      releaseWriter(this.#controlWriter);
+      this.#controlWriter = null;
     }
-  >,
-): Promise<void> {
-  const fromPort = msg.fromPort;
-  const toPort = msg.toPort;
-  const pair = canonicalPortPair(fromPort, toPort);
-  const stream = await wt.createBidirectionalStream();
-  const writer = stream.writable.getWriter();
-  const metadata = {
-    v: 1,
-    kind: 'port',
-    pair,
-    a: fromPort,
-    b: toPort,
-  } satisfies ClusterStreamMetadata;
-  await writeMetadata(writer, metadata);
-  await writeMessage(writer, msg);
-  await finishWriter(writer);
-}
-async function sendControlMessage(wt: WebTransport, msg: ClusterMessage): Promise<void> {
-  const stream = await wt.createBidirectionalStream();
-  const writer = stream.writable.getWriter();
-  await writeMetadata(writer, {
-    v: 1,
-    kind: 'control',
-  } satisfies ClusterStreamMetadata);
-  await writeMessage(writer, msg);
-  await finishWriter(writer);
+    this.#wt.close();
+  }
+
+  /** Drain the outbound send queue after closing the transport. */
+  closeQueue(): Promise<void> {
+    return this.#sends.close();
+  }
+
+  async #writeMetadata(writer: StreamWriter, value: ClusterStreamMetadata): Promise<void> {
+    await writer.write(encodeClusterStreamFrame(encodeClusterStreamMetadata(value)));
+  }
+
+  async #writeMessage(writer: StreamWriter, msg: ClusterMessage): Promise<void> {
+    await writer.write(encodeClusterStreamFrame(encode(msg)));
+  }
+
+  async #writePortMessage(msg: Extract<ClusterMessage, { t: 'PORT_MSG' }>): Promise<void> {
+    const { fromPort, toPort } = msg;
+    const stream = await this.#wt.createBidirectionalStream();
+    const writer = stream.writable.getWriter();
+    await this.#writeMetadata(writer, {
+      v: 1,
+      kind: 'port',
+      pair: canonicalPortPair(fromPort, toPort),
+      a: fromPort,
+      b: toPort,
+    });
+    await this.#writeMessage(writer, msg);
+    await finishWriter(writer);
+  }
+
+  async #writeControlMessage(msg: ClusterMessage): Promise<void> {
+    const stream = await this.#wt.createBidirectionalStream();
+    const writer = stream.writable.getWriter();
+    await this.#writeMetadata(writer, { v: 1, kind: 'control' });
+    await this.#writeMessage(writer, msg);
+    await finishWriter(writer);
+  }
+
+  async #readStreamLoop(
+    stream: WebTransportBidirectionalStream,
+    onMessage: (metadata: ClusterStreamMetadata, msg: ClusterMessage) => void,
+    existingWriter?: StreamWriter,
+    initialMetadata: ClusterStreamMetadata | null = null,
+  ): Promise<void> {
+    const ownsWriter = existingWriter === undefined;
+    const writer = existingWriter ?? stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const frames = new ClusterStreamFrameReader();
+    let metadata: ClusterStreamMetadata | null = initialMetadata;
+    try {
+      while (true) {
+        const read = await reader.read();
+        if (read.done) break;
+        const chunk = read.value;
+        if (!(chunk instanceof Uint8Array)) continue;
+        for (const value of frames.push(chunk)) {
+          if (metadata === null) {
+            metadata = decodeClusterStreamMetadata(value);
+            continue;
+          }
+          onMessage(metadata, decode(value));
+        }
+      }
+      frames.assertComplete();
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
+      try {
+        if (ownsWriter) await finishWriter(writer);
+      } catch (error) {
+        if (!isExpectedCloseError(error)) throw error;
+      }
+    }
+  }
 }
 /**
  * Seed-side cluster transport: the HTTP/3 hub that workers dial into.
@@ -388,7 +470,7 @@ export class WebTransportSeedTransport implements ClusterTransport {
   readonly nodeId: string;
   readonly #options: WebTransportSeedOptions;
   readonly #path: string;
-  #connections = new Map<string, PeerConnection>();
+  #connections = new Map<string, ClusterSession>();
   #handlers: Handler[] = [];
   #server: ServerHandle | null = null;
   #closePromise: Promise<void> | null = null;
@@ -471,16 +553,9 @@ export class WebTransportSeedTransport implements ClusterTransport {
    * ```
    */
   send(to: string, msg: ClusterMessage): Promise<void> {
-    const conn = this.#connections.get(to);
-    if (conn === undefined) return Promise.resolve();
-    if (isPortMessage(msg)) {
-      return conn.sends.send(() => sendPortMessage(conn.wt, msg));
-    }
-    return conn.sends
-      .send(() => sendControlMessage(conn.wt, msg))
-      .catch((err: unknown) => {
-        clusterLog.error(`fino:cluster seed control write failed: ${err}`, { error: err });
-      });
+    const session = this.#connections.get(to);
+    if (session === undefined) return Promise.resolve();
+    return session.send(msg);
   }
   /**
    * Send a message to every connected worker.
@@ -548,14 +623,14 @@ export class WebTransportSeedTransport implements ClusterTransport {
    */
   close(): Promise<void> {
     if (this.#closePromise !== null) return this.#closePromise;
-    const connections = [...this.#connections.values()];
-    for (const conn of connections) closeConnection(conn);
+    const sessions = [...this.#connections.values()];
+    for (const session of sessions) session.closeTransport();
     this.#connections.clear();
     const server = this.#server;
     this.#server = null;
     this.#closePromise = (async () => {
       const results = await Promise.allSettled([
-        ...connections.map((conn) => conn.sends.close()),
+        ...sessions.map((session) => session.closeQueue()),
         ...(server === null ? [] : [server.close()]),
       ]);
       const failure = results.find(
@@ -587,55 +662,35 @@ export class WebTransportSeedTransport implements ClusterTransport {
   }
   async #handleSession(wt: WebTransport): Promise<void> {
     await wt.ready;
+    const session = new ClusterSession(wt, 'seed');
     let peerNodeId: string | null = null;
-    const streams = wt.incomingBidirectionalStreams.getReader();
-    wt.closed
-      .finally(() => {
+    session.onClosed(() => {
+      if (peerNodeId !== null) this.#emitPeerDown(peerNodeId);
+    });
+    await session.readIncomingStreams(
+      (metadata, msg) => {
+        if (metadata.kind === 'control' && msg.t === 'HELLO') {
+          peerNodeId = msg.nodeId;
+          this.#connections.set(peerNodeId, session);
+        }
+        const from = peerNodeId ?? (msg.t === 'HELLO' ? msg.nodeId : '__unknown__');
+        for (const handler of this.#handlers) handler(from, msg);
+      },
+      (err) => {
+        if (!isExpectedCloseError(err)) {
+          clusterLog.error(`fino:cluster seed received malformed WebTransport stream: ${err}`, {
+            error: err,
+          });
+        }
         if (peerNodeId !== null) this.#emitPeerDown(peerNodeId);
-      })
-      .catch(() => {});
-    try {
-      while (true) {
-        const read = await streams.read();
-        if (read.done) break;
-        const stream = read.value;
-        if (stream === undefined) continue;
-        void readClusterStream(
-          stream,
-          () => {},
-          (metadata, msg) => {
-            if (metadata.kind === 'control' && msg.t === 'HELLO') {
-              peerNodeId = msg.nodeId;
-              this.#connections.set(peerNodeId, {
-                wt,
-                sends: new ClusterSendQueue(),
-              });
-            }
-            const from = peerNodeId ?? (msg.t === 'HELLO' ? msg.nodeId : '__unknown__');
-            for (const handler of this.#handlers) handler(from, msg);
-          },
-          (metadata) => {
-            void metadata;
-          },
-        ).catch((err: unknown) => {
-          if (!isExpectedCloseError(err))
-            clusterLog.error(`fino:cluster seed received malformed WebTransport stream: ${err}`, {
-              error: err,
-            });
-          if (peerNodeId !== null) this.#emitPeerDown(peerNodeId);
-        });
-      }
-    } finally {
-      try {
-        streams.releaseLock();
-      } catch {}
-    }
+      },
+    );
   }
   #emitPeerDown(peerNodeId: string): void {
-    const conn = this.#connections.get(peerNodeId);
-    if (conn === undefined) return;
+    const session = this.#connections.get(peerNodeId);
+    if (session === undefined) return;
     this.#connections.delete(peerNodeId);
-    closeConnection(conn);
+    session.closeTransport();
     const synth: ClusterMessage = {
       t: 'PEER_DOWN',
       nodeId: peerNodeId,
@@ -673,14 +728,12 @@ export class WebTransportWorkerTransport implements ClusterTransport {
    * used to tag outbound port messages.
    */
   readonly nodeId: string;
-  #wt: WebTransport | null = null;
-  #control: StreamWriter | null = null;
+  #session: ClusterSession | null = null;
   #handlers: Handler[] = [];
   #pending: Array<{
     from: string;
     msg: ClusterMessage;
   }> = [];
-  #sends = new ClusterSendQueue();
   #client: HttpClient | null = null;
   #closePromise: Promise<void> | null = null;
   #seedNodeId = '__seed__';
@@ -730,27 +783,19 @@ export class WebTransportWorkerTransport implements ClusterTransport {
         quic: options.quic as any,
       });
       await wt.ready;
-      this.#wt = wt;
-      wt.closed.finally(() => this.#emitSeedDown()).catch(() => {});
-      void this.#readIncomingStreams(wt);
-      const control = await wt.createBidirectionalStream();
-      const writer = control.writable.getWriter();
-      this.#control = writer;
-      await writeMetadata(writer, {
-        v: 1,
-        kind: 'control',
-      } satisfies ClusterStreamMetadata);
-      this.#readStream(control, writer, {
-        v: 1,
-        kind: 'control',
-      });
-      await writeMessage(writer, {
-        t: 'HELLO',
-        nodeId: this.nodeId,
-        load,
-      });
-      await finishWriter(writer);
-      this.#control = null;
+      const session = new ClusterSession(wt, 'worker');
+      this.#session = session;
+      session.onClosed(() => this.#emitSeedDown());
+      void session.readIncomingStreams(
+        (metadata, msg) => this.#onInboundMessage(metadata, msg),
+        (err) => this.#onStreamError(err),
+        () => this.#emitSeedDown(),
+      );
+      await session.sendInitialControl(
+        { t: 'HELLO', nodeId: this.nodeId, load },
+        (metadata, msg) => this.#onInboundMessage(metadata, msg),
+        (err) => this.#onStreamError(err),
+      );
     } catch (error) {
       await this.close();
       throw error;
@@ -772,18 +817,9 @@ export class WebTransportWorkerTransport implements ClusterTransport {
    * ```
    */
   send(_to: string, msg: ClusterMessage): Promise<void> {
-    if (isPortMessage(msg)) {
-      const wt = this.#wt;
-      if (wt === null) return Promise.resolve();
-      return this.#sends.send(() => sendPortMessage(wt, msg));
-    }
-    const wt = this.#wt;
-    if (wt === null) return Promise.resolve();
-    return this.#sends
-      .send(() => sendControlMessage(wt, msg))
-      .catch((err: unknown) => {
-        clusterLog.error(`fino:cluster worker control write failed: ${err}`, { error: err });
-      });
+    const session = this.#session;
+    if (session === null) return Promise.resolve();
+    return session.send(msg);
   }
   /**
    * Always throws: broadcasting is a seed-only capability.
@@ -839,15 +875,14 @@ export class WebTransportWorkerTransport implements ClusterTransport {
    */
   close(): Promise<void> {
     if (this.#closePromise !== null) return this.#closePromise;
-    if (this.#control !== null) releaseWriter(this.#control);
-    this.#control = null;
-    this.#wt?.close();
-    this.#wt = null;
+    const session = this.#session;
+    this.#session = null;
+    session?.closeTransport();
     const client = this.#client;
     this.#client = null;
     this.#closePromise = (async () => {
       const results = await Promise.allSettled([
-        this.#sends.close(),
+        ...(session === null ? [] : [session.closeQueue()]),
         ...(client === null ? [] : [client.close()]),
       ]);
       const failure = results.find(
@@ -873,54 +908,24 @@ export class WebTransportWorkerTransport implements ClusterTransport {
   [Symbol.asyncDispose](): Promise<void> {
     return this.close();
   }
-  async #readIncomingStreams(wt: WebTransport): Promise<void> {
-    const reader = wt.incomingBidirectionalStreams.getReader();
-    try {
-      while (true) {
-        const read = await reader.read();
-        if (read.done) break;
-        if (read.value !== undefined) this.#readStream(read.value);
-      }
-    } catch {
-      this.#emitSeedDown();
-    } finally {
-      try {
-        reader.releaseLock();
-      } catch {}
+  #onInboundMessage(metadata: ClusterStreamMetadata, msg: ClusterMessage): void {
+    if (msg.t === 'WELCOME') this.#seedNodeId = msg.nodeId;
+    const from =
+      metadata.kind === 'port' && isPortMessage(msg)
+        ? nodeIdFromId(msg.fromPort)
+        : this.#seedNodeId;
+    if (this.#handlers.length === 0) {
+      this.#pending.push({ from, msg });
+    } else {
+      for (const handler of this.#handlers) handler(from, msg);
     }
   }
-  #readStream(
-    stream: WebTransportBidirectionalStream,
-    writer?: StreamWriter,
-    initialMetadata: ClusterStreamMetadata | null = null,
-  ): void {
-    void readClusterStream(
-      stream,
-      () => {},
-      (metadata, msg) => {
-        if (msg.t === 'WELCOME') this.#seedNodeId = msg.nodeId;
-        const from =
-          metadata.kind === 'port' && isPortMessage(msg)
-            ? nodeIdFromId(msg.fromPort)
-            : this.#seedNodeId;
-        if (this.#handlers.length === 0) {
-          this.#pending.push({
-            from,
-            msg,
-          });
-        } else {
-          for (const handler of this.#handlers) handler(from, msg);
-        }
-      },
-      () => {},
-      writer,
-      initialMetadata,
-    ).catch((err: unknown) => {
-      if (!isExpectedCloseError(err))
-        clusterLog.error(`fino:cluster worker received malformed WebTransport stream: ${err}`, {
-          error: err,
-        });
-    });
+  #onStreamError(err: unknown): void {
+    if (!isExpectedCloseError(err)) {
+      clusterLog.error(`fino:cluster worker received malformed WebTransport stream: ${err}`, {
+        error: err,
+      });
+    }
   }
   #emitSeedDown(): void {
     const synth: ClusterMessage = {

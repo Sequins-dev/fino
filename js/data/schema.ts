@@ -321,7 +321,14 @@ function jsonType(schema: JsonSchema, path: string): DataType {
   throw new TypeError(`JSON Schema at ${path} has no Arrow equivalent`);
 }
 
-const TIME_UNITS = new Set<unknown>(Object.values(TimeUnit));
+function isTimeUnit(value: unknown): value is number {
+  return (
+    value === TimeUnit.SECOND ||
+    value === TimeUnit.MILLISECOND ||
+    value === TimeUnit.MICROSECOND ||
+    value === TimeUnit.NANOSECOND
+  );
+}
 
 function hintedType(hint: unknown, path: string): DataType {
   const invalid = () =>
@@ -337,8 +344,8 @@ function hintedType(hint: unknown, path: string): DataType {
     return value as number;
   };
   const unit = (): number => {
-    if (!TIME_UNITS.has(h.unit)) throw invalid();
-    return h.unit as number;
+    if (!isTimeUnit(h.unit)) throw invalid();
+    return h.unit;
   };
   switch (h.kind) {
     case 'int': {
@@ -664,8 +671,8 @@ function decimalType(precision: number, scale: number): DataType | null {
 }
 
 const POSTGRES_NAMES: Record<string, () => DataType> = {
-  bool: bool,
-  boolean: bool,
+  bool: () => bool(),
+  boolean: () => bool(),
   int2: () => intType(16, true),
   smallint: () => intType(16, true),
   smallserial: () => intType(16, true),
@@ -676,14 +683,14 @@ const POSTGRES_NAMES: Record<string, () => DataType> = {
   int8: () => intType(64, true),
   bigint: () => intType(64, true),
   bigserial: () => intType(64, true),
-  oid: uint32,
-  real: float32,
-  float4: float32,
-  float8: float64,
-  'double precision': float64,
-  float: float64,
-  bytea: binary,
-  date: date32,
+  oid: () => uint32(),
+  real: () => float32(),
+  float4: () => float32(),
+  float8: () => float64(),
+  'double precision': () => float64(),
+  float: () => float64(),
+  bytea: () => binary(),
+  date: () => date32(),
   time: () => time64(TimeUnit.MICROSECOND),
   'time without time zone': () => time64(TimeUnit.MICROSECOND),
   timestamp: () => timestamp(TimeUnit.MICROSECOND, null),

@@ -34,6 +34,7 @@ import { lib as fileLib } from 'internal:io/file';
 import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 import { usesProcessReadiness } from 'internal:scheduler-native';
+import type { LoopBackend } from 'internal:runtime/loop-contract';
 import { encodeUtf8, decodeUtf8 } from '../encoding.ts';
 import { getRealmCwd } from 'internal:process/cwd';
 import { Path } from '../../file/path.ts';
@@ -42,16 +43,16 @@ export * from './constants.ts';
 export { Pointer };
 export { encodeUtf8, decodeUtf8 };
 interface LoopModule {
-  submit(fn: (raw: object, id: number) => void): Promise<{
+  submit(fn: (raw: LoopBackend, id: number) => void): Promise<{
     res: number;
   }>;
   readable(fd: number): Promise<number>;
   closeWatched<R>(fd: number, close: (fd: number) => R): R;
 }
 interface AsyncOpsModule {
-  asyncOpen(raw: object, pathBuf: ArrayBuffer, flags: number, mode: number, id: number): void;
-  asyncRead(raw: object, fd: number, buf: ArrayBuffer, len: number, id: number): void;
-  asyncClose(raw: object, fd: number, id: number): void;
+  asyncOpen(raw: LoopBackend, pathBuf: ArrayBuffer, flags: number, mode: number, id: number): void;
+  asyncRead(raw: LoopBackend, fd: number, buf: ArrayBuffer, len: number, id: number): void;
+  asyncClose(raw: LoopBackend, fd: number, id: number): void;
 }
 interface ErrnoError extends Error {
   code?: string | number;
@@ -173,7 +174,17 @@ export let asyncOps: AsyncOpsModule | null = null;
 loopModule = await import('internal:runtime/loop');
 const processReadiness = usesProcessReadiness();
 if (!isDarwin && !processReadiness) {
-  asyncOps = await import('internal:runtime/loop-backend');
+  asyncOps = {
+    asyncOpen(raw, pathBuf, flags, mode, id) {
+      raw.asyncOpen!(pathBuf, flags, mode, id);
+    },
+    asyncRead(raw, fd, buf, len, id) {
+      raw.asyncRead!(fd, buf, len, id);
+    },
+    asyncClose(raw, fd, id) {
+      raw.asyncClose!(fd, id);
+    },
+  };
 }
 /**
  * Platform libc handle with filesystem-related symbols.

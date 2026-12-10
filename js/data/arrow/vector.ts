@@ -44,6 +44,7 @@
  */
 import { ArrowError } from './errors.ts';
 import { Field } from './schema.ts';
+import { exportVector, importVector } from './cdata.ts';
 import {
   type DataType,
   Precision,
@@ -251,6 +252,32 @@ export abstract class Vector {
       offset: this.offset + begin,
       nullCount: -1,
     });
+  }
+  /**
+   * Export this vector to Arrow C Data Interface `ArrowSchema`/`ArrowArray`
+   * structs with zero copies.
+   *
+   * Delegates to `exportVector()` from `fino:data/arrow/cdata`.
+   */
+  toCData(field?: Field): { schema: ArrayBuffer; array: ArrayBuffer } {
+    return exportVector(this, field);
+  }
+  /**
+   * Import a vector from Arrow C Data Interface `ArrowSchema`/`ArrowArray`
+   * pointers.
+   *
+   * Delegates to `importVector()` from `fino:data/arrow/cdata`. Release the
+   * returned handle via `release()` or a `using` declaration.
+   */
+  static fromCData(
+    schemaPtr: ArrayBuffer,
+    arrayPtr: ArrayBuffer,
+  ): {
+    value: Vector;
+    release(): void;
+    [Symbol.dispose](): void;
+  } {
+    return importVector(schemaPtr, arrayPtr);
   }
   /**
    * Reconstruct the `VectorData` describing this vector's buffers (for slicing).

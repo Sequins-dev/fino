@@ -1,33 +1,73 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { libraryCandidates } from 'internal:ffi/library';
+
 const decodeUtf8 = (value: Uint8Array) => new TextDecoder().decode(value);
+const encoder = new TextEncoder();
 const adapterSpecifier = 'internal:net/quic/ngtcp2/crypto-ossl';
 const nativeAdapter = (await import(
   adapterSpecifier
 )) as typeof import('../../js/internal/net/quic/ngtcp2/crypto-ossl.ts');
+
 async function withNativeFixture(
   sourcePath: string,
   mock: string,
-  visit: (module: any, ffi: any) => void,
+  visit: (module: any, ffi: any) => void | Promise<void>,
   patch: (source: string) => string = (source) => source,
 ): Promise<void> {
   const fs = new DiskFileSystem();
   const dir = `/tmp/fino-openssl-loader-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   await fs.mkdir(dir);
+  const created: string[] = [];
+  const write = async (rel: string, content: string) => {
+    const full = `${dir}/${rel}`;
+    await fs.writeFile(full, encoder.encode(content));
+    created.push(full);
+  };
   try {
-    const source = patch(decodeUtf8(await fs.readFile(sourcePath)))
-      .replace("from 'fino:ffi'", `from '${dir}/ffi.ts'`)
-      .replace("from './encoding.ts'", "from 'internal:encoding'")
-      .replace("from '../../../openssl.ts'", "from 'internal:openssl'");
-    await fs.writeFile(`${dir}/ffi.ts`, new TextEncoder().encode(mock));
-    await fs.writeFile(`${dir}/native.ts`, new TextEncoder().encode(source));
-    const ffi = await import(`${dir}/ffi.ts`);
-    visit(await import(`${dir}/native.ts`), ffi);
+    await write('ffi.ts', mock);
+    if (sourcePath === 'js/internal/openssl.ts' || sourcePath.startsWith('js/internal/openssl/')) {
+      await fs.mkdir(`${dir}/openssl`);
+      const patchOpenSsl = (src: string) =>
+        patch(src)
+          .replace(/from 'fino:ffi'/g, `from '${dir}/ffi.ts'`)
+          .replace(/from '\.\.\/encoding\.ts'/g, "from 'internal:encoding'")
+          .replace(/from '\.\/encoding\.ts'/g, "from 'internal:encoding'");
+      await write(
+        'openssl/loader.ts',
+        patchOpenSsl(decodeUtf8(await fs.readFile('js/internal/openssl/loader.ts'))),
+      );
+      await write(
+        'openssl/crypto.ts',
+        patchOpenSsl(decodeUtf8(await fs.readFile('js/internal/openssl/crypto.ts'))),
+      );
+      await write(
+        'openssl/ssl.ts',
+        patchOpenSsl(decodeUtf8(await fs.readFile('js/internal/openssl/ssl.ts'))),
+      );
+      await write(
+        'openssl.ts',
+        patchOpenSsl(decodeUtf8(await fs.readFile('js/internal/openssl.ts'))),
+      );
+      const ffi = await import(`${dir}/ffi.ts`);
+      const entryRel = sourcePath.slice('js/internal/'.length);
+      await visit(await import(`${dir}/${entryRel}`), ffi);
+    } else {
+      const source = patch(decodeUtf8(await fs.readFile(sourcePath)))
+        .replace(/from 'fino:ffi'/g, `from '${dir}/ffi.ts'`)
+        .replace(/from '\.\/encoding\.ts'/g, "from 'internal:encoding'")
+        .replace(/from '\.\.\/\.\.\/\.\.\/openssl\/loader\.ts'/g, "from 'internal:openssl/loader'")
+        .replace(/from '\.\.\/\.\.\/\.\.\/openssl\.ts'/g, "from 'internal:openssl'");
+      await write('native.ts', source);
+      const ffi = await import(`${dir}/ffi.ts`);
+      await visit(await import(`${dir}/native.ts`), ffi);
+    }
   } finally {
-    await fs.unlink(`${dir}/native.ts`).catch(() => {});
-    await fs.unlink(`${dir}/ffi.ts`).catch(() => {});
-    await fs.rmdir(dir);
+    for (const file of created.reverse()) {
+      await fs.unlink(file).catch(() => {});
+    }
+    await fs.rmdir(`${dir}/openssl`).catch(() => {});
+    await fs.rmdir(dir).catch(() => {});
   }
 }
 
@@ -39,6 +79,7 @@ function address(value) {
   return bytes;
 }
 `;
+
 const fixturePaths = (source: string) =>
   source.replace(
     /const _cryptoPaths:[\s\S]*?;\nconst _sslPaths:[\s\S]*?;\n/,
@@ -47,6 +88,7 @@ const _cryptoPaths = ['crypto-a'];
 const _sslPaths = ['ssl-a', 'ssl-b'];
 `,
   );
+
 const fixtureProcess =
   (mockOs: string, mockEnv: Record<string, string | undefined> = {}) =>
   (source: string) =>
@@ -54,6 +96,7 @@ const fixtureProcess =
       "import { env, os } from 'internal:process';",
       `const os = ${JSON.stringify(mockOs)};\nconst env: Record<string, string | undefined> = ${JSON.stringify(mockEnv)};`,
     );
+
 const caVerifyMock =
   mockHeader +
   `
@@ -134,7 +177,7 @@ export function dlopen() {
       skip: !nativeAdapter.cryptoOsslAvailable,
     },
     async (t) => {
-      const openssl = await import('internal:openssl');
+      const openssl = await import('internal:openssl/loader');
       const pointers = nativeAdapter.requireCryptoOssl().pointers;
       t.equal(openssl.isOpenSslLibraryCompatible(pointers), true);
       t.equal(
@@ -171,6 +214,60 @@ export function dlopen(path, definitions) {
       );
     },
   );
+
+  it('does not dlopen libssl when importing internal:openssl/crypto', async (t) => {
+    await withNativeFixture(
+      'js/internal/openssl/crypto.ts',
+      mockHeader +
+        `
+export const opened = [];
+export function dlopen(path) {
+  opened.push(path);
+  return {
+    symbols: { RAND_bytes: () => 1 },
+    pointers: { EVP_PKEY_free: address(1n) },
+  };
+}
+`,
+      async (cryptoMod, ffi) => {
+        t.equal(cryptoMod.cryptoAvailable, true);
+        t.deepEqual(ffi.opened, ['crypto-a'], 'crypto import opens only libcrypto, never libssl');
+        cryptoMod.randBytes(new ArrayBuffer(8), 8);
+        t.deepEqual(ffi.opened, ['crypto-a'], 'crypto calls never open libssl');
+      },
+      fixturePaths,
+    );
+  });
+
+  it('defers libssl dlopen until the first SSL call inside internal:openssl/ssl', async (t) => {
+    await withNativeFixture(
+      'js/internal/openssl/ssl.ts',
+      mockHeader +
+        `
+export const opened = [];
+export function dlopen(path) {
+  opened.push(path);
+  const value = path === 'ssl-b' ? 2n : 1n;
+  return {
+    symbols: {
+      TLS_client_method: () => address(value),
+      SSL_CTX_new: () => address(value),
+      SSL_CTX_free: () => {},
+    },
+    pointers: { SSL_new: address(value), SSL_CTX_new: address(value), EVP_PKEY_free: address(value) },
+  };
+}
+`,
+      (sslMod, ffi) => {
+        t.equal(sslMod.isSslLoaded(), false, 'module evaluation does not load libssl');
+        t.deepEqual(ffi.opened, [], 'zero dlopen calls at module evaluation time');
+        t.equal(sslMod.isTlsAvailable(), true, 'first SSL availability check loads libssl lazily');
+        t.equal(sslMod.isSslLoaded(), true);
+        t.deepEqual(ffi.opened, ['ssl-a']);
+      },
+      fixturePaths,
+    );
+  });
 
   it('selects TLS and crypto as one complete provider', async (t) => {
     await withNativeFixture(
@@ -225,6 +322,7 @@ export function dlopen(path) {
       }
     }
   });
+
   it('does not use unversioned macOS OpenSSL dylib candidates', (t) => {
     for (const library of ['crypto', 'ssl'] as const) {
       const candidates = libraryCandidates(`lib${library}`, 'darwin', {});
@@ -240,7 +338,7 @@ export function dlopen(path) {
 
   it('probes Linux CA bundle files in order, clears failed-probe errors, caches, and re-probes on failure', async (t) => {
     await withNativeFixture(
-      'js/internal/openssl.ts',
+      'js/internal/openssl/ssl.ts',
       caVerifyMock,
       (module, ffi) => {
         const ctx = {};
@@ -257,7 +355,6 @@ export function dlopen(path) {
         ]);
         t.equal(ffi.state.errorQueue.length, 0, 'failed probes leave the error queue empty');
 
-        // Second call uses the cached working bundle directly in a single load call.
         ffi.events.length = 0;
         module.sslCtxSetDefaultVerifyPaths(ctx);
         t.deepEqual(ffi.events, [
@@ -265,7 +362,6 @@ export function dlopen(path) {
           'load:/etc/ssl/ca-bundle.pem:null',
         ]);
 
-        // If the cached file later stops loading, clear the cache and re-probe.
         ffi.events.length = 0;
         ffi.state.workingFiles.clear();
         ffi.state.workingFiles.add('/etc/ssl/cert.pem');
@@ -286,7 +382,6 @@ export function dlopen(path) {
         ]);
         t.equal(ffi.state.errorQueue.length, 0, 're-probe clears errors after failed attempts');
 
-        // Subsequent call uses the newly cached file.
         ffi.events.length = 0;
         module.sslCtxSetDefaultVerifyPaths(ctx);
         t.deepEqual(ffi.events, [
@@ -305,7 +400,7 @@ export function dlopen(path) {
       { SSL_CERT_FILE: '/custom/ca.pem', SSL_CERT_DIR: '/custom/certs' },
     ]) {
       await withNativeFixture(
-        'js/internal/openssl.ts',
+        'js/internal/openssl/ssl.ts',
         caVerifyMock,
         (module, ffi) => {
           module.sslCtxSetDefaultVerifyPaths({});
@@ -319,9 +414,8 @@ export function dlopen(path) {
       );
     }
 
-    // Empty strings are treated as unset and still probe.
     await withNativeFixture(
-      'js/internal/openssl.ts',
+      'js/internal/openssl/ssl.ts',
       caVerifyMock,
       (module, ffi) => {
         ffi.state.workingFiles.add('/etc/ssl/certs/ca-certificates.crt');
@@ -337,7 +431,7 @@ export function dlopen(path) {
 
   it('falls back to Linux CA directories when no bundle file loads', async (t) => {
     await withNativeFixture(
-      'js/internal/openssl.ts',
+      'js/internal/openssl/ssl.ts',
       caVerifyMock,
       (module, ffi) => {
         ffi.state.workingDirs.add('/etc/pki/tls/certs');
@@ -372,7 +466,7 @@ export function dlopen(path) {
 
   it('does not probe Linux CA paths on darwin and throws if default verify paths fail', async (t) => {
     await withNativeFixture(
-      'js/internal/openssl.ts',
+      'js/internal/openssl/ssl.ts',
       caVerifyMock,
       (module, ffi) => {
         module.sslCtxSetDefaultVerifyPaths({});
@@ -392,7 +486,7 @@ export function dlopen(path) {
 
   it('clears the OpenSSL error queue before SSL I/O calls and drains trailing errors in getErrorString', async (t) => {
     await withNativeFixture(
-      'js/internal/openssl.ts',
+      'js/internal/openssl/ssl.ts',
       mockHeader +
         `
 export const events = [];
@@ -462,7 +556,6 @@ export function dlopen() {
           'SSL_shutdown',
         ]);
 
-        // Stacked errors: getErrorString returns the primary error and drains the rest.
         ffi.events.length = 0;
         ffi.errorQueue.push(101n, 102n, 103n);
         t.equal(module.getErrorString(), 'err-101');

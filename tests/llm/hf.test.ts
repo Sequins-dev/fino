@@ -24,6 +24,10 @@ import {
   readText,
   type ModelHub,
 } from 'internal:llm/files';
+import {
+  hubModelFiles as modelHubFiles,
+  localModelFiles as modelLocalFiles,
+} from 'internal:model/files';
 import { hfWeights, openHfCheckpoint, readHfMetadata } from 'internal:llm/hf';
 
 const encode = (value: unknown) =>
@@ -706,5 +710,17 @@ describe('openHfCheckpoint', () => {
       checkpoint.tensors.map((info) => info.name),
       ['w'],
     );
+  });
+
+  it('exposes ModelFiles directly from internal:model/files and re-exports from internal:llm/files', async (t) => {
+    t.equal(modelLocalFiles, localModelFiles);
+    t.equal(modelHubFiles, hubModelFiles);
+    const fs = new MemoryFileSystem();
+    await fs.mkdir('/repo');
+    await fs.writeFile('/repo/config.json', encode({ model_type: 'llama' }));
+    const files = await modelLocalFiles('/repo', { fs });
+    t.equal(files.has('config.json'), true);
+    t.deepEqual(await files.readJsonObject('config.json'), { model_type: 'llama' });
+    t.equal(await files.readText('config.json'), '{"model_type":"llama"}');
   });
 });

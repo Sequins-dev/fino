@@ -296,7 +296,7 @@ export class DiskFileSystem extends FileSystem {
       if (loop === null || ops === null) throw new Error('Async file bindings are unavailable');
       // Linux: use io_uring IORING_OP_OPENAT for async open.
       const pathBuf = cstr(s);
-      const result = await loop.submit(function submitAsyncOpen(raw: object, id: number) {
+      const result = await loop.submit(function submitAsyncOpen(raw, id) {
         ops.asyncOpen(raw, pathBuf.buffer as ArrayBuffer, flags, 438, id);
       });
       fd = result.res;

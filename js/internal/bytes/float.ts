@@ -126,3 +126,27 @@ export function fromF64Bits(bits: bigint): number {
   f64BigBits[0] = bits;
   return f64Cell[0]!;
 }
+
+/** Byte length of the 65536-entry binary16-to-binary32 lookup table. */
+export const F16_TABLE_BYTES = 65536 * 4;
+
+let f16Table: Float32Array | undefined;
+
+/**
+ * Shared 65536-entry lookup table mapping every 16-bit IEEE binary16 bit
+ * pattern (`0..65535`) to its IEEE binary32 (`f32`) value.
+ */
+export function f16ToF32Table(): Float32Array {
+  if (f16Table) return f16Table;
+  f16Table = new Float32Array(65536);
+  const bits = new Uint32Array(f16Table.buffer);
+  for (let h = 0; h < 65536; h++) {
+    const sign = (h & 0x8000) << 16;
+    const exponent = (h >> 10) & 0x1f;
+    const mantissa = h & 0x3ff;
+    if (exponent === 0x1f) bits[h] = (sign | 0x7f800000 | (mantissa << 13)) >>> 0;
+    else if (exponent === 0) f16Table[h] = (sign ? -1 : 1) * mantissa * 2 ** -24;
+    else bits[h] = (sign | ((exponent + 112) << 23) | (mantissa << 13)) >>> 0;
+  }
+  return f16Table;
+}

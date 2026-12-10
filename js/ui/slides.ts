@@ -55,6 +55,8 @@ import {
 import { Code } from 'fino:ui/components';
 import { componentCss } from 'fino:ui/components/html';
 import { renderToHtml } from 'fino:ui/html';
+import { rejectCrossOrigin } from 'internal:ui/web/security';
+import { writeTopicSseStream, type SseEventWriter } from 'internal:ui/web/sse';
 /** Metadata optionally exported by a slide module. */
 export interface PresentationMeta {
   /** Browser and presenter title. */
@@ -260,27 +262,6 @@ function retreatState(state: PresentationState): void {
     state.slide--;
     state.step = 0;
   }
-}
-function originRejection(request: Request): Response | null {
-  const unsafeRequest = request as unknown as {
-    _getUnsafeHeader?: (name: string) => string | null;
-  };
-  const fetchSite =
-    request.headers.get('sec-fetch-site') ??
-    unsafeRequest._getUnsafeHeader?.('sec-fetch-site') ??
-    null;
-  if (
-    fetchSite !== null &&
-    fetchSite !== 'same-origin' &&
-    fetchSite !== 'same-site' &&
-    fetchSite !== 'none'
-  )
-    return new Response('Forbidden: origin', { status: 403 });
-  const requestOrigin =
-    request.headers.get('origin') ?? unsafeRequest._getUnsafeHeader?.('origin') ?? null;
-  if (requestOrigin !== null && new URL(requestOrigin).origin !== new URL(request.url).origin)
-    return new Response('Forbidden: origin', { status: 403 });
-  return null;
 }
 function pageShell(
   title: string,
@@ -630,37 +611,31 @@ export class Presentation {
       this.#startedAt = Date.now();
     });
   }
-  async #writeStream(events: any, kind: 'viewer' | 'presenter'): Promise<void> {
-    await this.#ready;
-    await events.write({
-      event: 'patch',
-      data: JSON.stringify(this.#current[kind]),
-      id: String(this.#current.revision),
-    });
-    for await (const update of this.#updates) {
-      if (update.closed) break;
-      await events.write({
+  #writeStream(events: SseEventWriter, kind: 'viewer' | 'presenter'): Promise<void> {
+    return writeTopicSseStream(events, {
+      ready: this.#ready,
+      initial: () => this.#current,
+      updates: this.#updates,
+      isClosed: (update) => update.closed === true,
+      format: (update) => ({
         event: 'patch',
-        data: JSON.stringify(update[kind]),
+        data: update[kind],
         id: String(update.revision),
-      });
-    }
+      }),
+    });
   }
-  async #writeViewerSessionStream(events: any, session: ViewerSession): Promise<void> {
-    await this.#ready;
-    await events.write({
-      event: 'patch',
-      data: JSON.stringify(session.current.viewer),
-      id: String(session.current.revision),
-    });
-    for await (const update of session.updates) {
-      if (update.closed) break;
-      await events.write({
+  #writeViewerSessionStream(events: SseEventWriter, session: ViewerSession): Promise<void> {
+    return writeTopicSseStream(events, {
+      ready: this.#ready,
+      initial: () => session.current,
+      updates: session.updates,
+      isClosed: (update) => update.closed === true,
+      format: (update) => ({
         event: 'patch',
-        data: JSON.stringify(update.viewer),
+        data: update.viewer,
         id: String(update.revision),
-      });
-    }
+      }),
+    });
   }
   #viewerPage(session?: ViewerSession): Response {
     const title = this.#manifest.meta.title ?? 'Presentation';
@@ -719,7 +694,7 @@ setInterval(()=>{const shell=root.querySelector('[data-started-at]');const clock
       return this.#viewerPage(independent ? this.#createViewerSession() : undefined);
     });
     router.post('/_command').handle(async (ctx) => {
-      const rejected = originRejection(ctx.request);
+      const rejected = rejectCrossOrigin(ctx.request);
       if (rejected) return rejected;
       const form = await ctx.request.formData();
       const session = this.#viewerSessions.get(String(form.get('session') ?? ''));
@@ -753,7 +728,7 @@ setInterval(()=>{const shell=root.querySelector('[data-started-at]');const clock
       return this.#presenterPage();
     });
     router.post('/_command').handle(async (ctx) => {
-      const rejected = originRejection(ctx.request);
+      const rejected = rejectCrossOrigin(ctx.request);
       if (rejected) return rejected;
       const form = await ctx.request.formData();
       if (String(form.get('nonce') ?? '') !== this.#nonce)

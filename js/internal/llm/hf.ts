@@ -35,6 +35,7 @@
  *
  * @internal
  */
+import { isRecord } from 'internal:ai/shared';
 import { UnsupportedModelError, ModelFileError } from 'internal:llm/errors';
 import type { ModelFileOptions, ModelFiles } from 'internal:llm/files';
 import {
@@ -123,10 +124,6 @@ export interface ReadHfMetadataOptions extends ModelFileOptions {
    * architecture is native and every `auto_map` is refused.
    */
   readonly isNative?: (config: Readonly<Record<string, unknown>>) => boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function structure(files: ModelFiles, file: string, detail: string): ModelFileError {

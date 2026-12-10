@@ -372,10 +372,19 @@ describe('Watcher', () => {
     const path = TEST_DIR + '/drain-and-break.txt';
     await writeText(fs, path, 'v0');
     const watcher = new Watcher();
+    const probe = new Watcher();
     await watcher.watch(path);
+    await probe.watch(path);
+    // Use a peer watcher on the same file across two write cycles so we never
+    // rely on a fixed sleep racing Linux inotify delivery under parallel CI load.
     await writeText(fs, path, 'v1');
-    // Give the backend a moment to deliver the event into the Channel before closing.
-    await delay(50);
+    const first = await waitForEvent(probe, (e) => e.path === path, 5_000);
+    t.ok(first !== undefined, 'peer watcher observed first write');
+    await writeText(fs, path, 'v2');
+    const second = await waitForEvent(probe, (e) => e.path === path, 5_000);
+    t.ok(second !== undefined, 'peer watcher observed second write');
+    probe.close();
+    await delay(100);
     watcher.close();
     const drained: WatchEvent[] = [];
     for await (const event of watcher) drained.push(event);
@@ -387,7 +396,7 @@ describe('Watcher', () => {
 
     const breaking = new Watcher();
     await breaking.watch(path);
-    await writeText(fs, path, 'v2');
+    await writeText(fs, path, 'v3');
     let seen = 0;
     for await (const event of breaking) {
       if (event.path === path) {

@@ -41,6 +41,7 @@
  * ```
  */
 import { decodeBase64 } from 'fino:bytes';
+import { isRecord } from 'internal:ai/shared';
 import { tool } from 'fino:ai/tool';
 import type { Tool } from 'fino:ai/tool';
 import { v } from 'fino:validate';
@@ -347,9 +348,6 @@ type SkillInternal = Skill & {
 interface RemoteSkillMarkdown {
   frontmatter: Record<string, unknown>;
   body: string;
-}
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 function validateRepoIdentifier(repo: string): {
   owner: string;
