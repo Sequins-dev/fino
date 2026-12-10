@@ -1,9 +1,14 @@
 import { describe, it } from 'fino:test/test';
-import { decompress } from 'fino:compress';
-import { DiskFileSystem } from 'fino:file';
-import { openGguf, parseGguf, type GgufValue } from 'fino:format/gguf';
-import { env, Process } from 'fino:process';
-import { byteAlphabet, Tokenizer } from 'fino:text/tokenizer';
+import { DiskFileSystem, type FileSystem } from 'fino:file';
+import {
+  openGguf,
+  parseGguf,
+  writeGguf,
+  type GgufEntryInput,
+  type GgufValue,
+} from 'fino:format/gguf';
+import { env, pid, Process } from 'fino:process';
+import { byteAlphabet, Tokenizer, type TokenizerSpec } from 'fino:text/tokenizer';
 import {
   ggufVocab,
   sentencePieceMerges,
@@ -157,6 +162,125 @@ describe('internal:llm/vocab — byte-level BPE (gpt2)', () => {
     t.deepEqual(encode(withPre('qwen2'), 'abc'), [97, 98, 99]);
     t.equal(ggufVocab(withPre('llama3')).addBos, true, 'llama3 vocabularies add BOS by default');
     t.ok(SUPPORTED_PRE_TOKENIZERS.includes('smollm'));
+  });
+
+  it('round-trips synthetic llama3 and gemma-style vocabularies through writeGguf', (t) => {
+    // Covers pre-tokenizer / SentencePiece edge cases (llama3 3-digit grouping,
+    // contractions, BOS-by-default; gemma add_space_prefix=false with turn tokens
+    // and byte fallback) using synthetic GGUF bytes rather than third-party blobs.
+    const llama3Meta = gpt2Metadata({
+      'tokenizer.ggml.pre': 'llama3',
+      'tokenizer.ggml.bos_token_id': 261,
+      'tokenizer.ggml.eos_token_id': 262,
+    });
+    const llama3Bytes = writeGguf(
+      [
+        ['tokenizer.ggml.model', { type: 'string', value: 'gpt2' }],
+        ['tokenizer.ggml.pre', { type: 'string', value: 'llama3' }],
+        [
+          'tokenizer.ggml.tokens',
+          {
+            type: 'array',
+            itemType: 'string',
+            value: llama3Meta.get('tokenizer.ggml.tokens') as string[],
+          },
+        ],
+        [
+          'tokenizer.ggml.token_type',
+          {
+            type: 'array',
+            itemType: 'i32',
+            value: llama3Meta.get('tokenizer.ggml.token_type') as Int32Array,
+          },
+        ],
+        [
+          'tokenizer.ggml.merges',
+          {
+            type: 'array',
+            itemType: 'string',
+            value: llama3Meta.get('tokenizer.ggml.merges') as string[],
+          },
+        ],
+        ['tokenizer.ggml.bos_token_id', { type: 'u32', value: 261 }],
+        ['tokenizer.ggml.eos_token_id', { type: 'u32', value: 262 }],
+      ],
+      [],
+    );
+    const llama3Vocab = ggufVocab(parseGguf(llama3Bytes).metadata);
+    t.equal(llama3Vocab.addBos, true);
+    t.deepEqual(llama3Vocab.tokenizer.encode('1212').ids, [261, 265, 49, 50]);
+    t.deepEqual(
+      llama3Vocab.tokenizer.encode('hello world', { addSpecialTokens: false }).ids,
+      [259, 260, 111, 114, 108, 100],
+    );
+    t.equal(
+      llama3Vocab.tokenizer.decode(
+        llama3Vocab.tokenizer.encode('<|im_start|>hello world<|im_end|>', {
+          addSpecialTokens: false,
+        }).ids,
+        { skipSpecialTokens: false },
+      ),
+      '<|im_start|>hello world<|im_end|>',
+    );
+
+    // Gemma-style SentencePiece: no leading space prefix, explicit <bos>/<start_of_turn>/<end_of_turn>,
+    // and byte fallback for multi-byte UTF-8.
+    const { metadata: gemmaMeta, ids: gIds } = spmMetadata(undefined, {
+      'tokenizer.ggml.add_space_prefix': false,
+      'tokenizer.ggml.add_bos_token': true,
+    });
+    const turnIds = withTokens(gemmaMeta, [
+      ['<start_of_turn>', control],
+      ['<end_of_turn>', control],
+    ]);
+    const gemmaBytes = writeGguf(
+      [
+        ['tokenizer.ggml.model', { type: 'string', value: 'llama' }],
+        ['tokenizer.ggml.add_space_prefix', { type: 'bool', value: false }],
+        ['tokenizer.ggml.add_bos_token', { type: 'bool', value: true }],
+        [
+          'tokenizer.ggml.tokens',
+          {
+            type: 'array',
+            itemType: 'string',
+            value: gemmaMeta.get('tokenizer.ggml.tokens') as string[],
+          },
+        ],
+        [
+          'tokenizer.ggml.scores',
+          {
+            type: 'array',
+            itemType: 'f32',
+            value: gemmaMeta.get('tokenizer.ggml.scores') as Float32Array,
+          },
+        ],
+        [
+          'tokenizer.ggml.token_type',
+          {
+            type: 'array',
+            itemType: 'i32',
+            value: gemmaMeta.get('tokenizer.ggml.token_type') as Int32Array,
+          },
+        ],
+      ],
+      [],
+    );
+    const gemmaVocab = ggufVocab(parseGguf(gemmaBytes).metadata);
+    const startTurn = turnIds.get('<start_of_turn>')!;
+    const endTurn = turnIds.get('<end_of_turn>')!;
+    const encoded = gemmaVocab.tokenizer.encode('<start_of_turn>abé<end_of_turn>', {
+      addSpecialTokens: false,
+    }).ids;
+    t.deepEqual(encoded, [startTurn, gIds.ab, 3 + 0xc3, 3 + 0xa9, endTurn]);
+    t.deepEqual(
+      gemmaVocab.tokenizer.encode('ab').ids,
+      [1, gIds.ab],
+      'adds BOS without inserting a leading space',
+    );
+    t.equal(
+      gemmaVocab.tokenizer.decode(encoded, { skipSpecialTokens: false }),
+      '<start_of_turn>abé<end_of_turn>',
+    );
   });
 
   it('collects end-of-generation tokens and the end-of-turn token', (t) => {
@@ -489,9 +613,161 @@ describe('internal:llm/vocab — metadata validation', () => {
   });
 });
 
-// Offline parity with Hugging Face tokenizers; see fixtures/hf/README.md.
-const HF_FIXTURES = new URL('./fixtures/hf', import.meta.url).pathname;
-const HF_FAMILIES = ['smollm2', 'phi3', 'gemma2', 'mistral', 'llama3'] as const;
+// On-demand parity with pinned Apache-2.0 / MIT Hugging Face models.
+// Only GGUF headers (1–8 MiB via HTTP Range) and tokenizer.json are fetched
+// and cached on disk under FINO_TEST_CACHE_DIR (default /tmp/fino-test-hf-cache).
+const disk = new DiskFileSystem();
+const HF_CACHE_DIR = `${env.FINO_TEST_CACHE_DIR ?? '/tmp/fino-test-hf-cache'}/gguf-vocab`;
+const FETCH_TIMEOUT_MS = 30_000;
+let tmpSeq = 0;
+
+async function ensureDir(dir: string): Promise<void> {
+  const parts = dir.split('/').filter(Boolean);
+  let cur = dir.startsWith('/') ? '' : '.';
+  for (const part of parts) {
+    cur = `${cur}/${part}`;
+    try {
+      await disk.mkdir(cur, 0o755);
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'EEXIST') throw error;
+    }
+  }
+}
+
+async function writeAtomic(path: string, bytes: Uint8Array): Promise<void> {
+  await ensureDir(HF_CACHE_DIR);
+  const tmp = `${path}.tmp.${pid}-${tmpSeq++}`;
+  await disk.writeFile(tmp, bytes);
+  try {
+    await disk.rename(tmp, path);
+  } catch (error) {
+    try {
+      await disk.unlink(tmp);
+    } catch {
+      // Ignore cleanup error if rename already moved or another process unlinked.
+    }
+    throw error;
+  }
+}
+
+function cacheKey(repo: string, revision: string, file: string, suffix: string): string {
+  const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '__');
+  return `${HF_CACHE_DIR}/${safe(repo)}--${safe(revision)}--${safe(file)}${suffix}`;
+}
+
+async function fetchBytesWithTimeout(
+  url: string,
+  init: RequestInit = {},
+): Promise<{ status: number; ok: boolean; headers: Headers; finalUrl: string; bytes: Uint8Array }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`timed out after ${FETCH_TIMEOUT_MS}ms fetching ${url}`));
+  }, FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return {
+      status: response.status,
+      ok: response.ok,
+      headers: response.headers,
+      finalUrl: response.url || url,
+      bytes,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchRange(
+  url: string,
+  start: number,
+  end: number,
+): Promise<{ bytes: Uint8Array; total: number; finalUrl: string }> {
+  const response = await fetchBytesWithTimeout(url, {
+    headers: { Range: `bytes=${start}-${end}` },
+  });
+  if (response.status !== 206 && response.status !== 200) {
+    throw new Error(`HTTP ${response.status} fetching ${url} (bytes=${start}-${end})`);
+  }
+  const range = response.headers.get('content-range');
+  const match = range ? /^bytes \d+-\d+\/(\d+)$/.exec(range) : null;
+  const total = match ? Number(match[1]) : response.bytes.byteLength;
+  return { bytes: response.bytes, total, finalUrl: response.finalUrl };
+}
+
+/**
+ * Load a pinned GGUF file's metadata from Hugging Face via HTTP Range requests,
+ * caching the extracted vocab-only GGUF on disk so multi-GB weights are never
+ * downloaded and repeated runs stay local.
+ */
+async function loadHfGgufMetadata(spec: {
+  readonly repo: string;
+  readonly revision: string;
+  readonly file: string;
+  readonly initialBytes: number;
+}): Promise<ReadonlyMap<string, GgufValue>> {
+  const path = cacheKey(spec.repo, spec.revision, spec.file, '.vocab.gguf');
+  try {
+    return parseGguf(await disk.readFile(path)).metadata;
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error;
+  }
+  const url = `https://huggingface.co/${spec.repo}/resolve/${spec.revision}/${spec.file}`;
+  const first = await fetchRange(url, 0, spec.initialBytes - 1);
+  let buf = first.bytes;
+  const total = first.total;
+  const resolvedUrl = first.finalUrl;
+  const rangeFs = {
+    async open() {
+      return {
+        async size() {
+          return BigInt(total);
+        },
+        async pread(position: number, length: number) {
+          const end = Math.min(total, position + length);
+          if (end > buf.byteLength) {
+            const wantEnd = Math.min(total, Math.max(end, buf.byteLength * 2));
+            const more = await fetchRange(resolvedUrl, buf.byteLength, wantEnd - 1);
+            const grown = new Uint8Array(buf.byteLength + more.bytes.byteLength);
+            grown.set(buf);
+            grown.set(more.bytes, buf.byteLength);
+            buf = grown;
+          }
+          return buf.subarray(position, end);
+        },
+        async close() {},
+      };
+    },
+  } as unknown as FileSystem;
+
+  await using gguf = await openGguf(spec.file, { fs: rangeFs });
+  const entries: [string, GgufEntryInput][] = gguf.entries
+    .filter((e) => e.key.startsWith('tokenizer.') || e.key.startsWith('general.'))
+    .map((e) => [
+      e.key,
+      (e.type === 'array'
+        ? { type: 'array', itemType: e.itemType!, value: e.value }
+        : { type: e.type, value: e.value }) as GgufEntryInput,
+    ]);
+  const vocabOnly = writeGguf(entries, []);
+  await writeAtomic(path, vocabOnly);
+  return parseGguf(vocabOnly).metadata;
+}
+
+async function loadHfJson<T>(repo: string, revision: string, file: string): Promise<T> {
+  const path = cacheKey(repo, revision, file, '');
+  try {
+    return JSON.parse(decoder.decode(await disk.readFile(path))) as T;
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ENOENT') throw error;
+  }
+  const url = `https://huggingface.co/${repo}/resolve/${revision}/${file}`;
+  const response = await fetchBytesWithTimeout(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status} fetching ${url}`);
+  const { bytes } = response;
+  await writeAtomic(path, bytes);
+  return JSON.parse(decoder.decode(bytes)) as T;
+}
 
 interface HfCase {
   readonly text: string;
@@ -500,59 +776,342 @@ interface HfCase {
   readonly chat?: string;
 }
 
-async function readFixture(name: string): Promise<Uint8Array> {
-  const file = await new DiskFileSystem().open(`${HF_FIXTURES}/${name}`, 'r');
-  try {
-    return await file.bytes();
-  } finally {
-    await file.close();
-  }
+interface HfVocabSpec {
+  readonly family: string;
+  readonly repo: string;
+  readonly revision: string;
+  readonly file: string;
+  readonly initialBytes: number;
+  readonly cases: readonly HfCase[];
 }
 
-const hfIds = JSON.parse(decoder.decode(await readFixture('tokenizer-ids.json'))) as {
-  families: Record<string, { cases: readonly HfCase[] }>;
-};
+// Expected token IDs recorded against Hugging Face transformers for pinned
+// Apache-2.0 (SmolLM2, Mistral v0.3) and MIT (Phi-3) models.
+const HF_VOCAB_SPECS: readonly HfVocabSpec[] = [
+  {
+    family: 'smollm2',
+    repo: 'bartowski/SmolLM2-135M-Instruct-GGUF',
+    revision: '09816acd5d99df7be770d85ea30822623dab342c',
+    file: 'SmolLM2-135M-Instruct-Q4_K_M.gguf',
+    initialBytes: 2 * 1024 * 1024,
+    cases: [
+      { text: 'Hello world', ids: [19556, 905], ids_with_special: [19556, 905] },
+      {
+        text: ' leading space and  double  spaces',
+        ids: [2899, 1898, 284, 216, 5561, 216, 5600],
+        ids_with_special: [2899, 1898, 284, 216, 5561, 216, 5600],
+      },
+      {
+        text: 'Numbers: 1234567 3.14159 -42',
+        ids: [
+          39006, 42, 216, 33, 34, 35, 36, 37, 38, 39, 216, 35, 30, 33, 36, 33, 37, 41, 731, 36, 34,
+        ],
+        ids_with_special: [
+          39006, 42, 216, 33, 34, 35, 36, 37, 38, 39, 216, 35, 30, 33, 36, 33, 37, 41, 731, 36, 34,
+        ],
+      },
+      {
+        text: 'Unicode: café naïve 日本語 😀 Ελληνικά',
+        ids: [
+          3706, 15817, 42, 37366, 15486, 46494, 17097, 241, 115, 40993, 179, 120, 248, 40303, 218,
+          5664, 239, 17162, 17162, 25723, 11517, 12001, 21118, 26112,
+        ],
+        ids_with_special: [
+          3706, 15817, 42, 37366, 15486, 46494, 17097, 241, 115, 40993, 179, 120, 248, 40303, 218,
+          5664, 239, 17162, 17162, 25723, 11517, 12001, 21118, 26112,
+        ],
+      },
+      {
+        text: 'tabs\tand\nnewlines\n\n  indented',
+        ids: [100, 7366, 197, 397, 198, 2241, 5110, 8866, 641, 6574],
+        ids_with_special: [100, 7366, 197, 397, 198, 2241, 5110, 8866, 641, 6574],
+      },
+      {
+        text: "contractions: don't, it's, we'll, I'M",
+        ids: [26169, 438, 42, 1326, 982, 28, 357, 506, 28, 392, 3060, 28, 339, 23, 61],
+        ids_with_special: [26169, 438, 42, 1326, 982, 28, 357, 506, 28, 392, 3060, 28, 339, 23, 61],
+      },
+      {
+        text: 'code: def f(x):\n    return x**2  # square',
+        ids: [4635, 42, 753, 275, 24, 104, 727, 472, 1003, 1792, 828, 34, 216, 907, 5222],
+        ids_with_special: [
+          4635, 42, 753, 275, 24, 104, 727, 472, 1003, 1792, 828, 34, 216, 907, 5222,
+        ],
+      },
+      { text: '', ids: [], ids_with_special: [] },
+      {
+        text: '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHello! How are you?<|im_end|>\n<|im_start|>assistant\n',
+        ids: [
+          1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411,
+          407, 19712, 8182, 2, 198, 1, 4093, 198, 19556, 17, 1073, 359, 346, 47, 2, 198, 1, 520,
+          9531, 198,
+        ],
+        chat: 'user',
+      },
+      {
+        text: '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nIt is 4.<|im_end|>\n<|im_start|>user\n  And 3+3?\n<|im_end|>\n<|im_start|>assistant\n',
+        ids: [
+          1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411,
+          407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 34, 27, 34, 47, 2, 198, 1, 520,
+          9531, 198, 1589, 314, 216, 36, 30, 2, 198, 1, 4093, 3805, 1350, 216, 35, 27, 35, 47, 198,
+          2, 198, 1, 520, 9531, 198,
+        ],
+        chat: 'multi_turn',
+      },
+    ],
+  },
+  {
+    family: 'phi3',
+    repo: 'bartowski/Phi-3.5-mini-instruct-GGUF',
+    revision: '6d70da17e749a471ccb62ade694486011a75cda3',
+    file: 'Phi-3.5-mini-instruct-IQ4_XS.gguf',
+    initialBytes: 1024 * 1024,
+    cases: [
+      { text: 'Hello world', ids: [15043, 3186], ids_with_special: [15043, 3186] },
+      {
+        text: ' leading space and  double  spaces',
+        ids: [29871, 8236, 2913, 322, 29871, 3765, 29871, 8162],
+        ids_with_special: [29871, 8236, 2913, 322, 29871, 3765, 29871, 8162],
+      },
+      {
+        text: 'Numbers: 1234567 3.14159 -42',
+        ids: [
+          11848, 2596, 29901, 29871, 29896, 29906, 29941, 29946, 29945, 29953, 29955, 29871, 29941,
+          29889, 29896, 29946, 29896, 29945, 29929, 448, 29946, 29906,
+        ],
+        ids_with_special: [
+          11848, 2596, 29901, 29871, 29896, 29906, 29941, 29946, 29945, 29953, 29955, 29871, 29941,
+          29889, 29896, 29946, 29896, 29945, 29929, 448, 29946, 29906,
+        ],
+      },
+      {
+        text: 'Unicode: café naïve 日本語 😀 Ελληνικά',
+        ids: [
+          23862, 29901, 274, 28059, 1055, 30085, 345, 29871, 30325, 30346, 30968, 29871, 243, 162,
+          155, 131, 29871, 30311, 30142, 30142, 30183, 30133, 30136, 30173, 30216,
+        ],
+        ids_with_special: [
+          23862, 29901, 274, 28059, 1055, 30085, 345, 29871, 30325, 30346, 30968, 29871, 243, 162,
+          155, 131, 29871, 30311, 30142, 30142, 30183, 30133, 30136, 30173, 30216,
+        ],
+      },
+      {
+        text: 'tabs\tand\nnewlines\n\n  indented',
+        ids: [18859, 12, 392, 13, 1482, 9012, 13, 13, 29871, 1399, 14927],
+        ids_with_special: [18859, 12, 392, 13, 1482, 9012, 13, 13, 29871, 1399, 14927],
+      },
+      {
+        text: "contractions: don't, it's, we'll, I'M",
+        ids: [
+          6761, 1953, 29901, 1016, 29915, 29873, 29892, 372, 29915, 29879, 29892, 591, 29915, 645,
+          29892, 306, 29915, 29924,
+        ],
+        ids_with_special: [
+          6761, 1953, 29901, 1016, 29915, 29873, 29892, 372, 29915, 29879, 29892, 591, 29915, 645,
+          29892, 306, 29915, 29924,
+        ],
+      },
+      {
+        text: 'code: def f(x):\n    return x**2  # square',
+        ids: [
+          775, 29901, 822, 285, 29898, 29916, 1125, 13, 1678, 736, 921, 1068, 29906, 29871, 396,
+          6862,
+        ],
+        ids_with_special: [
+          775, 29901, 822, 285, 29898, 29916, 1125, 13, 1678, 736, 921, 1068, 29906, 29871, 396,
+          6862,
+        ],
+      },
+      { text: '', ids: [], ids_with_special: [] },
+      {
+        text: '<|user|>\nHello! How are you?<|end|>\n<|assistant|>\n',
+        ids: [32010, 15043, 29991, 1128, 526, 366, 29973, 32007, 32001],
+        chat: 'user',
+      },
+      {
+        text: '<|user|>\nWhat is 2+2?<|end|>\n<|assistant|>\nIt is 4.<|end|>\n<|user|>\n  And 3+3?\n<|end|>\n<|assistant|>\n',
+        ids: [
+          32010, 1724, 338, 29871, 29906, 29974, 29906, 29973, 32007, 32001, 739, 338, 29871, 29946,
+          29889, 32007, 32010, 1126, 29871, 29941, 29974, 29941, 29973, 13, 32007, 32001,
+        ],
+        chat: 'multi_turn',
+      },
+    ],
+  },
+  {
+    family: 'mistral',
+    repo: 'second-state/Mistral-7B-Instruct-v0.3-GGUF',
+    revision: '1b61eaebc05628c996532ffb676c6f209824216a',
+    file: 'Mistral-7B-Instruct-v0.3-Q2_K.gguf',
+    initialBytes: 1024 * 1024,
+    cases: [
+      { text: 'Hello world', ids: [23325, 2294], ids_with_special: [1, 23325, 2294] },
+      {
+        text: ' leading space and  double  spaces',
+        ids: [6142, 3532, 1072, 29473, 4347, 29473, 11367],
+        ids_with_special: [1, 6142, 3532, 1072, 29473, 4347, 29473, 11367],
+      },
+      {
+        text: 'Numbers: 1234567 3.14159 -42',
+        ids: [
+          16523, 2659, 29515, 29473, 29508, 29518, 29538, 29549, 29550, 29552, 29555, 29473, 29538,
+          29491, 29508, 29549, 29508, 29550, 29542, 1155, 29549, 29518,
+        ],
+        ids_with_special: [
+          1, 16523, 2659, 29515, 29473, 29508, 29518, 29538, 29549, 29550, 29552, 29555, 29473,
+          29538, 29491, 29508, 29549, 29508, 29550, 29542, 1155, 29549, 29518,
+        ],
+      },
+      {
+        text: 'Unicode: café naïve 日本語 😀 Ελληνικά',
+        ids: [
+          1703, 16303, 29515, 29113, 2647, 29688, 1101, 29473, 29910, 29887, 31089, 29473, 31343,
+          29473, 30331, 29795, 29795, 29817, 29744, 29748, 29813, 29969,
+        ],
+        ids_with_special: [
+          1, 1703, 16303, 29515, 29113, 2647, 29688, 1101, 29473, 29910, 29887, 31089, 29473, 31343,
+          29473, 30331, 29795, 29795, 29817, 29744, 29748, 29813, 29969,
+        ],
+      },
+      {
+        text: 'tabs\tand\nnewlines\n\n  indented',
+        ids: [1029, 5505, 780, 1159, 781, 1863, 8831, 781, 781, 29473, 1944, 13481],
+        ids_with_special: [1, 1029, 5505, 780, 1159, 781, 1863, 8831, 781, 781, 29473, 1944, 13481],
+      },
+      {
+        text: "contractions: don't, it's, we'll, I'M",
+        ids: [
+          12155, 2076, 29515, 1717, 29510, 29475, 29493, 1146, 29510, 29481, 29493, 1246, 29510,
+          1352, 29493, 1083, 29510, 29523,
+        ],
+        ids_with_special: [
+          1, 12155, 2076, 29515, 1717, 29510, 29475, 29493, 1146, 29510, 29481, 29493, 1246, 29510,
+          1352, 29493, 1083, 29510, 29523,
+        ],
+      },
+      {
+        text: 'code: def f(x):\n    return x**2  # square',
+        ids: [
+          3464, 29515, 1569, 1053, 29500, 29512, 2097, 781, 3055, 1372, 2086, 1116, 29518, 29473,
+          1190, 8698,
+        ],
+        ids_with_special: [
+          1, 3464, 29515, 1569, 1053, 29500, 29512, 2097, 781, 3055, 1372, 2086, 1116, 29518, 29473,
+          1190, 8698,
+        ],
+      },
+      { text: '', ids: [], ids_with_special: [1] },
+      {
+        text: '<s>[INST] Hello! How are you?[/INST]',
+        ids: [1, 3, 23325, 29576, 2370, 1228, 1136, 29572, 4],
+        chat: 'user',
+      },
+      {
+        text: '<s>[INST] What is 2+2?[/INST] It is 4.</s>[INST]   And 3+3?\n[/INST]',
+        ids: [
+          1, 3, 2592, 1117, 29473, 29518, 29574, 29518, 29572, 4, 1429, 1117, 29473, 29549, 29491,
+          2, 3, 1027, 1783, 29473, 29538, 29574, 29538, 29572, 781, 4,
+        ],
+        chat: 'multi_turn',
+      },
+    ],
+  },
+];
+
+const QWEN25_PROMPTS = [
+  'Hello world',
+  ' leading space and  double  spaces',
+  'Numbers: 1234567 3.14159 -42',
+  'Unicode: café naïve 日本語 😀 Ελληνικά',
+  'tabs\tand\nnewlines\n\n  indented',
+  "contractions: don't, it's, we'll, I'M",
+  'code: def f(x):\n    return x**2  # square',
+  '',
+  '<|im_start|>system\nYou are Qwen.<|im_end|>\n<|im_start|>user\nHello! How are you?<|im_end|>\n<|im_start|>assistant\n',
+  '<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\nIt is 4.<|im_end|>\n<|im_start|>user\n  And 3+3?\n<|im_end|>\n<|im_start|>assistant\n',
+];
 
 describe('internal:llm/vocab — Hugging Face parity', () => {
-  for (const family of HF_FAMILIES) {
-    it(`encodes ${family} prompts to the Hugging Face ids and decodes them back`, async (t) => {
-      const gguf = parseGguf(
-        decompress(await readFixture(`vocab/${family}.vocab.gguf.gz`), { format: 'gzip' }),
-      );
-      const vocab = ggufVocab(gguf.metadata);
-      const { tokenizer } = vocab;
-      // Byte-level BPE, and SentencePiece without a space prefix, decode to the exact input.
-      const prefixed =
-        vocab.model === 'llama' && gguf.metadata.get('tokenizer.ggml.add_space_prefix') !== false;
-      const lossless = !prefixed;
-      const cases = hfIds.families[family]!.cases;
-      t.ok(
-        cases.some((c) => c.chat),
-        'covers rendered chat prompts',
-      );
-      for (const c of cases) {
-        const label = `${family} ${JSON.stringify(c.text)}`;
-        t.deepEqual(tokenizer.encode(c.text, { addSpecialTokens: false }).ids, c.ids, label);
-        if (c.ids_with_special)
-          t.deepEqual(tokenizer.encode(c.text).ids, c.ids_with_special, label);
-        const text = tokenizer.decode(c.ids, { skipSpecialTokens: false });
-        if (lossless) t.equal(text, c.text, `${label} decodes exactly`);
-        t.deepEqual(
-          tokenizer.encode(text, { addSpecialTokens: false }).ids,
-          c.ids,
-          `${label} survives a decode round trip`,
+  for (const spec of HF_VOCAB_SPECS) {
+    it(
+      `encodes ${spec.family} prompts to the Hugging Face ids and decodes them back`,
+      { timeout: 60_000 },
+      async (t) => {
+        const metadata = await loadHfGgufMetadata(spec);
+        const vocab = ggufVocab(metadata);
+        const { tokenizer } = vocab;
+        // Byte-level BPE, and SentencePiece without a space prefix, decode to the exact input.
+        const prefixed =
+          vocab.model === 'llama' && metadata.get('tokenizer.ggml.add_space_prefix') !== false;
+        const lossless = !prefixed;
+        t.ok(
+          spec.cases.some((c) => c.chat),
+          'covers rendered chat prompts',
         );
-        // Streaming pieces agree with the tokenizer's decode, less the space prefix.
+        for (const c of spec.cases) {
+          const label = `${spec.family} ${JSON.stringify(c.text)}`;
+          t.deepEqual(tokenizer.encode(c.text, { addSpecialTokens: false }).ids, c.ids, label);
+          if (c.ids_with_special)
+            t.deepEqual(tokenizer.encode(c.text).ids, c.ids_with_special, label);
+          const text = tokenizer.decode(c.ids, { skipSpecialTokens: false });
+          if (lossless) t.equal(text, c.text, `${label} decodes exactly`);
+          t.deepEqual(
+            tokenizer.encode(text, { addSpecialTokens: false }).ids,
+            c.ids,
+            `${label} survives a decode round trip`,
+          );
+          // Streaming pieces agree with the tokenizer's decode, less the space prefix.
+          const stream = new TextDecoder();
+          let pieces = '';
+          for (const id of c.ids)
+            pieces += stream.decode(vocab.pieceBytes(id, true), { stream: true });
+          pieces += stream.decode();
+          if (prefixed && pieces.startsWith(' ')) pieces = pieces.slice(1);
+          t.equal(pieces, text, `${label} pieces`);
+        }
+      },
+    );
+  }
+
+  it(
+    'encodes qwen2.5 GGUF prompts to the exact ids of Qwen2.5 tokenizer.json',
+    { timeout: 60_000 },
+    async (t) => {
+      const [metadata, hfSpec] = await Promise.all([
+        loadHfGgufMetadata({
+          repo: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF',
+          revision: '9217f5db79a29953eb74d5343926648285ec7e67',
+          file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
+          initialBytes: 8 * 1024 * 1024,
+        }),
+        loadHfJson<TokenizerSpec>(
+          'Qwen/Qwen2.5-0.5B-Instruct',
+          '7ae557604adf67be50417f59c2c2f167def9a775',
+          'tokenizer.json',
+        ),
+      ]);
+      const vocab = ggufVocab(metadata);
+      const ref = Tokenizer.fromJSON(hfSpec);
+      for (const text of QWEN25_PROMPTS) {
+        const label = `qwen2.5 ${JSON.stringify(text)}`;
+        const expected = ref.encode(text, { addSpecialTokens: false }).ids;
+        const actual = vocab.tokenizer.encode(text, { addSpecialTokens: false }).ids;
+        t.deepEqual(actual, expected, label);
+        t.deepEqual(vocab.tokenizer.encode(text).ids, ref.encode(text).ids, `${label} special`);
+        t.equal(
+          vocab.tokenizer.decode(actual, { skipSpecialTokens: false }),
+          text,
+          `${label} decodes exactly`,
+        );
         const stream = new TextDecoder();
         let pieces = '';
-        for (const id of c.ids)
+        for (const id of actual)
           pieces += stream.decode(vocab.pieceBytes(id, true), { stream: true });
         pieces += stream.decode();
-        if (prefixed && pieces.startsWith(' ')) pieces = pieces.slice(1);
         t.equal(pieces, text, `${label} pieces`);
       }
-    });
-  }
+    },
+  );
 });
 
 // Live parity: set FINO_LOCAL_PARITY_MODEL to a GGUF file and put llama-tokenize
