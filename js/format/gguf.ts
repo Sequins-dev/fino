@@ -382,8 +382,10 @@ export interface GgufTensorSpec {
  * produces the same bytes.
  *
  * The writer applies the reader's rules, so every file it returns
- * {@link parseGguf} accepts and reads back as written. Throws a `TypeError`
- * for a value that does not fit its type, an unknown tensor type, tensor
+ * {@link parseGguf} accepts and reads back as written, except that an `f32`
+ * value is rounded to the nearest `f32`. Throws a `TypeError` for a value
+ * that does not fit its type (including a finite `f32` beyond the `f32`
+ * range, which would round to an infinity), an unknown tensor type, tensor
  * bytes that do not match the dimensions, or anything the reader would
  * refuse: an empty or duplicate key, a duplicate tensor name or one longer
  * than 63 UTF-8 bytes, a string with a lone surrogate, a
