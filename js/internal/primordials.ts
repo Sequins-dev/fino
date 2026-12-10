@@ -118,6 +118,8 @@ export const WeakMapPrototypeSet = uncurryThis(WeakMap.prototype.set) as <K exte
   value: V,
 ) => WeakMap<K, V>;
 
+const TypeErrorCtor = TypeError;
+
 /**
  * Deep-copy a plain JSON-like value tree into null-prototype objects and dense
  * own-property arrays in a single pass, reading each own enumerable property
@@ -134,10 +136,12 @@ export function clonePlainData<T>(value: T, seen: WeakMap<object, unknown> = new
   if (ArrayIsArray(value)) {
     const out: unknown[] = [];
     WeakMapPrototypeSet(seen, value, out);
-    for (let i = 0; i < value.length; i++) {
-      if (ObjectHasOwn(value, i)) {
-        defineIndex(out, i, clonePlainData(value[i], seen));
-      }
+    const length = value.length;
+    if (length > 65_536 && ObjectKeys(value).length < length) {
+      throw new TypeErrorCtor('clonePlainData: sparse array is too large');
+    }
+    for (let i = 0; i < length; i++) {
+      defineIndex(out, i, ObjectHasOwn(value, i) ? clonePlainData(value[i], seen) : undefined);
     }
     return out as unknown as T;
   }

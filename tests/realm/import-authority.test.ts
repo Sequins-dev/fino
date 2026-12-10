@@ -2206,4 +2206,77 @@ describe('Round-5 security hardening — structuredClone fallback and FFI own-pr
     t.ok(!report.startsWith('ESCAPED'), `FfiCallback rejected inherited descriptor: ${report}`);
     t.ok(report.includes('parameters'), `FfiCallback required own parameters: ${report}`);
   });
+
+  it('clonePlainData materializes sparse-array holes and refuses huge sparse arrays', async (t) => {
+    const result = await outcomeUnder(
+      `import { Realm } from 'fino:realm';
+       export default async () => {
+         let getterCalls = 0;
+         Object.defineProperty(Array.prototype, 0, {
+           configurable: true,
+           get() {
+             getterCalls++;
+             return getterCalls <= 3 ? 0 : -999;
+           },
+           set() {},
+         });
+         try {
+           let latencyErr = 'ALLOWED';
+           try {
+             using child = Realm.fromSource('export default () => Date.now();', {
+               deterministic: { seed: 1, responseLatency: [, 10] },
+             });
+             await child.call();
+           } catch (error) {
+             latencyErr = String(error);
+           }
+
+           let sandboxErr = 'ALLOWED';
+           try {
+             using child = Realm.fromSource('export default () => 1;', {
+               sandbox: { mode: 'strict', process: { allowedBinaries: new Array(2) } },
+             });
+             await child.call();
+           } catch (error) {
+             sandboxErr = String(error);
+           }
+
+           let hugeSparseErr = 'ALLOWED';
+           try {
+             using child = Realm.fromSource('export default () => 1;', {
+               deterministic: { seed: 1, responseLatency: new Array(0xffffffff) },
+             });
+             await child.call();
+           } catch (error) {
+             hugeSparseErr = String(error);
+           }
+
+           return { getterCalls, latencyErr, sandboxErr, hugeSparseErr };
+         } finally {
+           delete Array.prototype[0];
+         }
+       };`,
+      ImportMap.inherit([]),
+      'file:///sparse-array-clone-probe.ts',
+    );
+    const parsed = JSON.parse(result.replace(/^ESCAPED /, '')) as {
+      getterCalls: number;
+      latencyErr: string;
+      sandboxErr: string;
+      hugeSparseErr: string;
+    };
+    t.equal(parsed.getterCalls, 0, 'Array.prototype[0] getter was never invoked');
+    t.ok(
+      parsed.latencyErr !== 'ALLOWED',
+      `sparse responseLatency was rejected: ${parsed.latencyErr}`,
+    );
+    t.ok(
+      parsed.sandboxErr !== 'ALLOWED',
+      `sparse allowedBinaries was rejected without length truncation: ${parsed.sandboxErr}`,
+    );
+    t.ok(
+      parsed.hugeSparseErr !== 'ALLOWED',
+      `huge sparse array was rejected immediately: ${parsed.hugeSparseErr}`,
+    );
+  });
 });
