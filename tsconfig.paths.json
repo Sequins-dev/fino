@@ -1708,6 +1708,9 @@
       "internal:runtime/deterministic-effects": [
         "./js/internal/runtime/deterministic-effects.ts"
       ],
+      "internal:runtime/epoll": [
+        "./js/internal/runtime/epoll.ts"
+      ],
       "internal:runtime/host-libc": [
         "./js/internal/runtime/host-libc.ts"
       ],
