@@ -154,7 +154,12 @@ import {
 } from '../globals/global.ts';
 import { FileReaderSync } from '../globals/blob.ts';
 import { isTlsAvailable } from './openssl/ssl.ts';
-import { createParentPort, type RealmPort } from 'internal:realm/transport-port';
+import {
+  addControlHandler,
+  createParentPort,
+  createPublicPortFacade,
+  type RealmPort,
+} from 'internal:realm/transport-port';
 import { attachParentRpcPort } from 'internal:parent-rpc';
 import { getWakeReadFd } from 'internal:thread-port';
 import {
@@ -394,7 +399,7 @@ runtimeError.prepareStackTrace = function prepareStackTrace(
 export function bufferControlFrames(port: RealmPort, kind: EnvelopeKindValue): ControlFrameQueue {
   const queued: Array<{ envelope: Envelope; value: unknown }> = [];
   let handler: ((envelope: Envelope, value: unknown) => void) | null = null;
-  port._addControlHandler((envelope, value) => {
+  addControlHandler(port, (envelope, value) => {
     if (envelope.kind !== kind) return false;
     if (handler === null) {
       queued.push({ envelope, value });
@@ -535,9 +540,11 @@ const _childPort: RealmPort | undefined =
 if (_childPort !== undefined) {
   attachParentRpcPort(_childPort);
 }
-// Expose the child port as `realmPort` on globalThis so entry modules can
-// add their own message listeners (e.g. for port-transfer fixtures).
-(globalThis as Record<string, unknown>).realmPort = _childPort;
+// Expose a restricted public facade as `realmPort` on globalThis so entry
+// modules can exchange application messages without accessing or intercepting
+// the underlying runtime control channel.
+(globalThis as Record<string, unknown>).realmPort =
+  _childPort !== undefined ? createPublicPortFacade(_childPort) : undefined;
 
 function reportConsoleError(message: string, err: unknown): void {
   runtimeGlobalThis.console?.error(message, err);

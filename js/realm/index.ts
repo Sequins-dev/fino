@@ -50,7 +50,7 @@ import {
   defineIndex,
 } from 'internal:primordials';
 import { getRealmBootstrapData } from 'internal:realm-bridge';
-import { normaliseRules } from 'internal:realm/entry-authority';
+import { normaliseRules, type WireRule } from 'internal:realm/entry-authority';
 import type { DeterministicEffectsConfig } from 'internal:runtime/deterministic-effects';
 import { MessagePort } from '../globals/messaging.ts';
 import type { RealmPort } from 'internal:realm/transport-port';
@@ -70,11 +70,14 @@ import {
   type ImportRule,
 } from 'internal:realm/import-map';
 import { Facade, FacadeHandle } from 'internal:realm/facade';
-import type {
-  RealmBootstrapData,
-  RealmDriver,
-  RealmDriverHooks,
-  RealmKind,
+import {
+  assertRulesWithinCeiling,
+  inheritableWireRules,
+  mergeEffectiveWireRules,
+  type RealmBootstrapData,
+  type RealmDriver,
+  type RealmDriverHooks,
+  type RealmKind,
 } from 'internal:realm/drivers/contract';
 import { ScheduledRealmDriver } from 'internal:realm/drivers/scheduled';
 import {
@@ -290,13 +293,20 @@ function realmKind(opts: RealmOptions): RealmKind {
   return 'scheduled';
 }
 
-function realmBootstrapData(opts: RealmOptions): RealmBootstrapData | undefined {
+function realmBootstrapData(
+  opts: RealmOptions,
+  effectiveRules?: readonly WireRule[],
+): RealmBootstrapData | undefined {
   const data = ObjectCreate(null) as RealmBootstrapData;
   const kind = realmKind(opts);
   if (opts.sandbox !== undefined) data.sandbox = opts.sandbox;
   if (kind !== 'remote') {
     const coverage = createChildCoverageContext(kind, opts.entry ?? null);
     if (coverage !== undefined) data.coverage = toNullProto(coverage);
+    if (effectiveRules !== undefined) {
+      const inherited = inheritableWireRules(effectiveRules);
+      if (inherited.length > 0) data.inheritedRules = inherited;
+    }
   }
   if (opts.deterministic !== undefined) {
     data.deterministic = deterministicEffectsConfig(opts.deterministic);
@@ -503,15 +513,23 @@ export class Realm<F extends RealmFn = RealmFn> {
       if (opts.remote && serializedData !== undefined) {
         throw new Error('fino:realm — data is not supported with remote: true');
       }
-      const bootstrapData = realmBootstrapData(opts);
 
-      // Authorize synchronously here while the caller's frames are on the stack.
+      // Authorize synchronously here while the caller's frames are on the stack,
+      // including for remote Realms so capability narrowing is enforced before
+      // any remote spawn request leaves this node.
       let stdioPolicy: 0 | 1 | 2 = 0;
-      if (!opts.remote) {
-        grant = authorizeRealm(opts.entry, wireRules, entryToken, watch);
+      grant = authorizeRealm(opts.entry, wireRules, entryToken, watch);
+      const parentInherited = currentRealmBootstrapData()?.inheritedRules ?? [];
+      const effectiveWireRules = mergeEffectiveWireRules(parentInherited, wireRules);
+      if (opts.remote) {
+        releaseRealmGrant(grant);
+        grant = undefined;
+        assertRulesWithinCeiling(parentInherited, opts.entry, wireRules);
+      } else {
         this.#grant = grant;
         stdioPolicy = getGrantStdioPolicy(grant);
       }
+      const bootstrapData = realmBootstrapData(opts, effectiveWireRules);
 
       const hooks: RealmDriverHooks = {
         shouldForceShutdown: (watching) =>
@@ -531,7 +549,7 @@ export class Realm<F extends RealmFn = RealmFn> {
         this.#driver = new RemoteRealmDriver({
           entry: opts.entry,
           root,
-          wireRules,
+          wireRules: effectiveWireRules,
           bootstrapData,
           hooks,
         });

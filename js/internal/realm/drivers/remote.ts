@@ -4,6 +4,7 @@
  *
  * @internal
  */
+import { ObjectCreate } from 'internal:primordials';
 import { ClusterPort, getCluster } from 'fino:cluster';
 import type { ClusterClient } from 'internal:cluster/client';
 import { EnvelopeKind } from 'internal:realm/envelope';
@@ -52,11 +53,23 @@ export class RemoteRealmDriver implements RealmDriver {
     this.#hooks = init.hooks;
     const portId = `${cluster.nodeId}/p-${_nextPortHandle++}`;
     this.#port = new ClusterPort(portId, cluster);
+    // Only forward the explicit remote bootstrap subset (`cliOtel`); local-only
+    // metadata such as `inheritedRules`, `coverage`, `sandbox`, or
+    // `deterministic` must never cross the cluster boundary.
+    let remoteBootstrapData: { cliOtel?: { endpoint?: string } } | undefined;
+    if (init.bootstrapData?.cliOtel !== undefined) {
+      const cliOtel = ObjectCreate(null) as { endpoint?: string };
+      if (init.bootstrapData.cliOtel.endpoint !== undefined) {
+        cliOtel.endpoint = init.bootstrapData.cliOtel.endpoint;
+      }
+      remoteBootstrapData = ObjectCreate(null) as { cliOtel?: { endpoint?: string } };
+      remoteBootstrapData.cliOtel = cliOtel;
+    }
     const config = {
       entry: init.entry,
       root: init.root,
       rules: init.wireRules as object[],
-      ...(init.bootstrapData === undefined ? {} : { bootstrapData: init.bootstrapData }),
+      ...(remoteBootstrapData === undefined ? {} : { bootstrapData: remoteBootstrapData }),
     };
     this.#spawnPromise = cluster.spawnRemote(portId, config).then((childPortId: string) => {
       this.#port._setChildPortId(childPortId);

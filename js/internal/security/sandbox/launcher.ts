@@ -38,7 +38,7 @@ import { prepareSeccomp } from './seccomp.ts';
 import { installLandlock } from './landlock.ts';
 import { resolveDelegatedRoot, createAndJoinCgroup } from './cgroup.ts';
 import { generateSeatbeltProfile } from './seatbelt.ts';
-import { planSeccomp } from './plan.ts';
+import { networkAllowsNetwork, planSeccomp } from './plan.ts';
 import type { SandboxPolicy } from './plan.ts';
 import type { InstalledMechanism } from './report.ts';
 const isLinux = os === 'linux';
@@ -96,14 +96,22 @@ function fail(fd: number, stage: string, message: string, errnoValue?: number): 
  * allowlist has to permit only `execve` and the target's startup, never the
  * launcher's own bookkeeping syscalls.
  */
-// Record the seccomp categories a plan will enforce, for the report. The plan
-// is installed separately, as the very last step before execve.
-function seccompInstalledRecords(sandbox: SandboxPolicy): InstalledMechanism[] {
+// Record the seccomp categories a plan actually enforces, for the report. The
+// plan is installed separately, as the very last step before execve.
+/** @internal */
+export function seccompInstalledRecords(
+  sandbox: SandboxPolicy,
+  seccompInstalled = true,
+): InstalledMechanism[] {
+  if (!seccompInstalled) return [];
   const records: InstalledMechanism[] = [];
   if (sandbox.syscalls !== undefined) records.push({ category: 'syscalls', mechanism: 'seccomp' });
   if (sandbox.process?.allowFork === false)
     records.push({ category: 'process', mechanism: 'seccomp', detail: 'fork denied' });
-  if (sandbox.network !== undefined)
+  // Linux seccomp only enforces coarse all-or-nothing socket denial; mixed
+  // directional policies (where one direction allows and another denies) install
+  // no network filter and must not be reported as enforced.
+  if (sandbox.network !== undefined && !networkAllowsNetwork(sandbox.network))
     records.push({ category: 'network', mechanism: 'seccomp', detail: 'coarse socket denial' });
   return records;
 }
@@ -224,7 +232,7 @@ export function runLauncher(fd: number): void {
         });
       }
       preparedSeccomp = prepareSeccomp(planSeccomp(sandbox));
-      installed.push(...seccompInstalledRecords(sandbox));
+      installed.push(...seccompInstalledRecords(sandbox, preparedSeccomp !== null));
       execCommand = request.command;
       execArgv = [request.command, ...request.args];
     } else {

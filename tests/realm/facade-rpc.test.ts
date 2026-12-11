@@ -11,6 +11,7 @@
 import { describe, it } from 'fino:test/test';
 import { Realm, Facade, FacadeHandle, ImportMap } from 'fino:realm';
 import { EnvelopeKind } from 'internal:realm/envelope';
+import { observePort } from 'internal:realm/transport-port';
 import type facadeCallFn from './fixtures/facade-call.ts';
 import type facadeUnknownFn from './fixtures/facade-unknown-method.ts';
 import type facadeStreamFn from './fixtures/facade-stream-fn.ts';
@@ -138,15 +139,9 @@ describe('Facade RPC — reactor-pooled realm', () => {
       entry: new URL('./fixtures/facade-request-kinds-fn.ts', import.meta.url).pathname,
     });
     const requestKinds: number[] = [];
-    const observablePort = realm.port as typeof realm.port & {
-      observe(observer: {
-        filter(metadata: { direction: string }): boolean;
-        next(frame: { kind: number }): void;
-      }): () => void;
-    };
-    const detach = observablePort.observe({
-      filter: (metadata: { direction: string }) => metadata.direction === 'inbound',
-      next: (frame: { kind: number }) => {
+    const detach = observePort(realm.port, {
+      filter: (metadata) => metadata.direction === 'inbound',
+      next: (frame) => {
         if (
           frame.kind === EnvelopeKind.RpcRequest ||
           frame.kind === EnvelopeKind.RpcStreamRequest

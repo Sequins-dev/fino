@@ -12,7 +12,9 @@ import {
   stepSandboxContext,
 } from 'internal:realm-native';
 import { EnvelopeKind, type Envelope } from 'internal:realm/envelope';
-import { postControl, type RealmPort } from 'internal:realm/transport-port';
+import { addControlHandler, postControl, type RealmPort } from 'internal:realm/transport-port';
+import type { WireRule } from 'internal:realm/entry-authority';
+import { ObjectCreate, ObjectHasOwn, clonePlainData, defineIndex } from 'internal:primordials';
 import { readable, removeRead } from 'internal:runtime/loop';
 import { lib as stdio } from 'internal:io/stdio';
 import { byteLengthOf, stripTerminalControlBytes } from 'internal:tty/sanitize';
@@ -27,10 +29,12 @@ export type RealmKind = 'scheduled' | 'sandbox' | 'process' | 'remote';
 
 /** Runtime bootstrap metadata passed separately from user `RealmOptions.data`. @internal */
 export interface RealmBootstrapData {
-  cliOtel?: { endpoint?: string };
+  cliOtel?: { endpoint?: string; script?: string; debug?: boolean };
   sandbox?: ProcessSandboxOptions;
   coverage?: CoverageRealmContext;
   deterministic?: DeterministicEffectsConfig;
+  /** Accumulated inheritable import rules for capability narrowing across remote spawns. */
+  inheritedRules?: readonly WireRule[];
 }
 
 /**
@@ -89,7 +93,7 @@ export class ChildChannelRouter {
   /** Attach stdio and optional coverage control handlers to `port`. */
   attach(port: RealmPort): void {
     const stdioPolicy = this.#stdioPolicy;
-    port._addControlHandler((envelope: Envelope, value: unknown) => {
+    addControlHandler(port, (envelope: Envelope, value: unknown) => {
       if (envelope.kind !== EnvelopeKind.Stdio) return false;
       if (stdioPolicy === 0) return true;
       if (value instanceof Uint8Array) {
@@ -103,7 +107,7 @@ export class ChildChannelRouter {
     });
     const coverage = this.#coverage;
     if (coverage === undefined) return;
-    port._addControlHandler((envelope: Envelope, value: unknown) => {
+    addControlHandler(port, (envelope: Envelope, value: unknown) => {
       if (envelope.kind !== EnvelopeKind.Coverage) return false;
       this.#work
         .run(() => acceptRealmCoverage(coverage, value))
@@ -185,7 +189,7 @@ export function callRealmPort<R>(options: CallRealmPortOptions): Promise<R> {
   return new Promise<R>((resolve, reject) => {
     let settled = false;
     let messageHandler: ((ev: unknown) => void) | null = null;
-    const stopControl = port._addControlHandler((envelope, value) => {
+    const stopControl = addControlHandler(port, (envelope, value) => {
       if (envelope.kind !== EnvelopeKind.CallResult && envelope.kind !== EnvelopeKind.CallError) {
         return false;
       }
@@ -289,5 +293,276 @@ export async function awaitThreadChild(
     }
     resolve();
     return;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Capability-narrowing wire rule composition (shared by remote spawn & worker)
+// ---------------------------------------------------------------------------
+type ParsedPattern =
+  | { kind: 'catchAll' }
+  | { kind: 'prefix'; value: string }
+  | { kind: 'exact'; value: string };
+
+function fsForm(value: string, prefix: boolean): string {
+  if (
+    prefix &&
+    value.startsWith('file:') &&
+    ('file:///'.startsWith(value) || 'file://localhost/'.startsWith(value))
+  ) {
+    return '/';
+  }
+  if (value.startsWith('file:///') || value.startsWith('file://localhost/')) {
+    try {
+      return decodeURIComponent(new URL(value).pathname);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function parsePattern(raw: string): ParsedPattern {
+  if (raw === '*') return { kind: 'catchAll' };
+  if (raw.endsWith('*')) return { kind: 'prefix', value: fsForm(raw.slice(0, -1), true) };
+  return { kind: 'exact', value: fsForm(raw, false) };
+}
+
+function formatPattern(pattern: ParsedPattern): string {
+  if (pattern.kind === 'catchAll') return '*';
+  if (pattern.kind === 'prefix') return `${pattern.value}*`;
+  return pattern.value;
+}
+
+function patternMatches(pattern: ParsedPattern, target: string): boolean {
+  const normalized = fsForm(target, false);
+  if (pattern.kind === 'catchAll') return true;
+  if (pattern.kind === 'prefix') return normalized.startsWith(pattern.value);
+  return normalized === pattern.value;
+}
+
+function intersectPattern(a: ParsedPattern, b: ParsedPattern): ParsedPattern | null {
+  if (a.kind === 'catchAll') return b;
+  if (b.kind === 'catchAll') return a;
+  if (a.kind === 'exact') return patternMatches(b, a.value) ? a : null;
+  if (b.kind === 'exact') return patternMatches(a, b.value) ? b : null;
+  if (a.value.startsWith(b.value)) return a;
+  if (b.value.startsWith(a.value)) return b;
+  return null;
+}
+
+function namesBuiltinOrFile(spec: string): boolean {
+  return (
+    spec.startsWith('fino:') ||
+    spec.startsWith('internal:') ||
+    spec.startsWith('internal/') ||
+    spec.startsWith('file:') ||
+    spec.startsWith('/')
+  );
+}
+
+function pushIndex<T>(arr: T[], item: T): void {
+  defineIndex(arr, arr.length, item);
+}
+
+function copyRuleArray(rules: readonly WireRule[]): WireRule[] {
+  const out: WireRule[] = [];
+  for (let i = 0; i < rules.length; i++) {
+    if (!ObjectHasOwn(rules, i)) continue;
+    const rule = rules[i]!;
+    const copy = ObjectCreate(null) as WireRule;
+    if (rule.from !== undefined) copy.from = rule.from;
+    copy.pattern = rule.pattern;
+    copy.directive = clonePlainData(rule.directive);
+    pushIndex(out, copy);
+  }
+  return out;
+}
+
+function unattributedCeiling(rules: readonly WireRule[]): WireRule[] {
+  const out: WireRule[] = [];
+  for (let i = 0; i < rules.length; i++) {
+    if (!ObjectHasOwn(rules, i)) continue;
+    const rule = rules[i]!;
+    const unscoped = rule.from === undefined || rule.from === '*';
+    if (unscoped || rule.directive.type === 'block') {
+      const copy = ObjectCreate(null) as WireRule;
+      copy.pattern = rule.pattern;
+      copy.directive = clonePlainData(rule.directive);
+      pushIndex(out, copy);
+    }
+  }
+  return out;
+}
+
+/** Resolve the last matching directive for `target` in `rules`. @internal */
+export function resolveWireDirective(
+  rules: readonly WireRule[],
+  target: string,
+): WireRule['directive'] | undefined {
+  let matched: WireRule['directive'] | undefined;
+  for (let i = 0; i < rules.length; i++) {
+    if (!ObjectHasOwn(rules, i)) continue;
+    const rule = rules[i]!;
+    if (patternMatches(parsePattern(rule.pattern), target)) {
+      matched = rule.directive;
+    }
+  }
+  return matched;
+}
+
+/**
+ * Filter a rule list down to the inheritable capability rules (`block`,
+ * `inherit`, `remap`) carried across Realm boundaries. Per-Realm synthetic
+ * `source` and `facade` definitions are excluded.
+ *
+ * @internal
+ */
+export function inheritableWireRules(rules: readonly WireRule[]): WireRule[] {
+  const out: WireRule[] = [];
+  for (let i = 0; i < rules.length; i++) {
+    if (!ObjectHasOwn(rules, i)) continue;
+    const rule = rules[i]!;
+    const type = rule.directive.type;
+    if (type !== 'block' && type !== 'inherit' && type !== 'remap') continue;
+    const copy = ObjectCreate(null) as WireRule;
+    if (rule.from !== undefined) copy.from = rule.from;
+    copy.pattern = rule.pattern;
+    copy.directive = clonePlainData(rule.directive);
+    pushIndex(out, copy);
+  }
+  return out;
+}
+
+/**
+ * Merge `parentRules` and `childRules` using Fino's last-match-wins narrowing
+ * semantics, mirroring Rust's `merge_child_rules` + `append_inherited`.
+ *
+ * Unscoped catch-all `inherit` resets only child overrides back to
+ * `parentRules` (never emitting a bare `inherit *` that could drop parent
+ * blocks on a remote worker), and specific `inherit` rules clip matching
+ * parent rules underneath them.
+ *
+ * @internal
+ */
+export function mergeEffectiveWireRules(
+  parentRules: readonly WireRule[],
+  childRules: readonly WireRule[],
+): WireRule[] {
+  const parentCopy = copyRuleArray(parentRules);
+  let merged = copyRuleArray(parentCopy);
+  for (let i = 0; i < childRules.length; i++) {
+    if (!ObjectHasOwn(childRules, i)) continue;
+    const rule = childRules[i]!;
+    const unscoped = rule.from === undefined || rule.from === '*';
+    const inheritAll = unscoped && rule.pattern === '*';
+    if (rule.directive.type === 'inherit') {
+      if (inheritAll) {
+        merged = copyRuleArray(parentCopy);
+        continue;
+      }
+      const childCopy = ObjectCreate(null) as WireRule;
+      if (rule.from !== undefined) childCopy.from = rule.from;
+      childCopy.pattern = rule.pattern;
+      childCopy.directive = clonePlainData(rule.directive);
+      pushIndex(merged, childCopy);
+      const childPattern = parsePattern(rule.pattern);
+      const childFrom = parsePattern(rule.from ?? '*');
+      for (let j = 0; j < parentCopy.length; j++) {
+        const parentRule = parentCopy[j]!;
+        const pat = intersectPattern(childPattern, parsePattern(parentRule.pattern));
+        if (pat === null) continue;
+        const from = intersectPattern(childFrom, parsePattern(parentRule.from ?? '*'));
+        if (from === null) continue;
+        const clipped = ObjectCreate(null) as WireRule;
+        if (from.kind !== 'catchAll') clipped.from = formatPattern(from);
+        clipped.pattern = formatPattern(pat);
+        clipped.directive = clonePlainData(parentRule.directive);
+        pushIndex(merged, clipped);
+      }
+      continue;
+    }
+    const copy = ObjectCreate(null) as WireRule;
+    if (rule.from !== undefined) copy.from = rule.from;
+    copy.pattern = rule.pattern;
+    copy.directive = clonePlainData(rule.directive);
+    pushIndex(merged, copy);
+  }
+  return merged;
+}
+
+/**
+ * Assert that `entry` and `candidateRules` do not escalate past `ceilingRules`
+ * (a parent Realm's inherited blocks or a remote worker's ceiling policy).
+ *
+ * @internal
+ */
+export function assertRulesWithinCeiling(
+  ceilingRules: readonly WireRule[],
+  entry: string,
+  candidateRules: readonly WireRule[],
+): void {
+  if (ceilingRules.length === 0) return;
+  const view = unattributedCeiling(ceilingRules);
+  // Check whether `entry` itself is defined by `candidateRules` as source/facade;
+  // if not, it must not be blocked by `ceilingRules`.
+  const entryCandidate = resolveWireDirective(candidateRules, entry);
+  const entryDefinedByChild =
+    entryCandidate !== undefined &&
+    (entryCandidate.type === 'source' || entryCandidate.type === 'facade');
+  if (!entryDefinedByChild && resolveWireDirective(view, entry)?.type === 'block') {
+    throw new Error(`Realm entry '${entry}' is blocked for the Realm's creator`);
+  }
+  for (let i = 0; i < candidateRules.length; i++) {
+    if (!ObjectHasOwn(candidateRules, i)) continue;
+    const rule = candidateRules[i]!;
+    const type = rule.directive.type;
+    if (type === 'block' || type === 'inherit') continue;
+    const pat = parsePattern(rule.pattern);
+    const definesPrivateName =
+      (type === 'source' || type === 'facade') &&
+      pat.kind === 'exact' &&
+      !namesBuiltinOrFile(pat.value);
+    const effectiveView: WireRule[] = [];
+    for (let j = 0; j < view.length; j++) {
+      const r = view[j]!;
+      if (definesPrivateName && r.pattern === '*' && r.directive.type === 'block') continue;
+      pushIndex(effectiveView, r);
+    }
+    const probes: string[] = [];
+    if (pat.kind === 'exact') {
+      pushIndex(probes, pat.value);
+    } else if (pat.kind === 'prefix') {
+      pushIndex(probes, `${pat.value}__probe__`);
+      for (let j = 0; j < effectiveView.length; j++) {
+        const ep = parsePattern(effectiveView[j]!.pattern);
+        if (ep.kind === 'exact' && patternMatches(pat, ep.value)) pushIndex(probes, ep.value);
+        else if (ep.kind === 'prefix' && ep.value.startsWith(pat.value)) {
+          pushIndex(probes, `${ep.value}__probe__`);
+        }
+      }
+    } else {
+      pushIndex(probes, '__probe__');
+      for (let j = 0; j < effectiveView.length; j++) {
+        const ep = parsePattern(effectiveView[j]!.pattern);
+        if (ep.kind === 'exact') pushIndex(probes, ep.value);
+        else if (ep.kind === 'prefix') pushIndex(probes, `${ep.value}__probe__`);
+      }
+    }
+    for (let j = 0; j < probes.length; j++) {
+      const point = probes[j]!;
+      if (resolveWireDirective(effectiveView, point)?.type === 'block') {
+        throw new Error(
+          `fino:realm — child import rule (${rule.pattern}) escalates past ceiling block on '${point}'`,
+        );
+      }
+    }
+    if (type === 'remap' && typeof rule.directive.target === 'string') {
+      if (resolveWireDirective(view, rule.directive.target)?.type === 'block') {
+        throw new Error(
+          `fino:realm — child Remap to '${rule.directive.target}' escalates past ceiling block on that specifier`,
+        );
+      }
+    }
   }
 }

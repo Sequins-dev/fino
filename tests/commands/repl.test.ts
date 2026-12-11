@@ -1,7 +1,7 @@
 import { describe, it } from 'fino:test/test';
 import { Realm } from 'fino:realm';
 import { EnvelopeKind } from 'internal:realm/envelope';
-import { postControl, type RealmPort } from 'internal:realm/transport-port';
+import { addControlHandler, postControl, type RealmPort } from 'internal:realm/transport-port';
 import { Process, env, execPath } from 'fino:process';
 import { openPty, type PtyHandle } from 'fino:test/pty';
 const encodeUtf8 = (value: string): Uint8Array => new TextEncoder().encode(value);
@@ -52,7 +52,7 @@ function sendEval(port: RealmPort, id: number, code: string): void {
 }
 function awaitResponse(port: RealmPort, id: number): Promise<EvalOutcome> {
   return new Promise((resolve) => {
-    const detach = port._addControlHandler((envelope, value) => {
+    const detach = addControlHandler(port, (envelope, value) => {
       if (envelope.correlation !== id) return false;
       if (envelope.kind === EnvelopeKind.ReplEvalResult) {
         detach();
@@ -140,7 +140,7 @@ describe('REPL realm', () => {
   it('ignores spoofed __eval user postMessage payloads (EnvelopeKind isolation)', async (t) => {
     await withRepl(async (port) => {
       let spoofedControlFrame = false;
-      const detach = port._addControlHandler((envelope) => {
+      const detach = addControlHandler(port, (envelope) => {
         if (
           envelope.correlation === 777 &&
           (envelope.kind === EnvelopeKind.ReplEvalResult ||

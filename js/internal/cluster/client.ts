@@ -63,6 +63,15 @@ import {
 } from './protocol.ts';
 import { serialize, deserialize } from 'internal:serializer';
 import { authorizeRealm, releaseRealmGrant } from 'internal:realm-native';
+import * as realmBridge from 'internal:realm-bridge';
+import { normaliseRules, type EntryRule, type WireRule } from 'internal:realm/entry-authority';
+import {
+  assertRulesWithinCeiling,
+  inheritableWireRules,
+  mergeEffectiveWireRules,
+  type RealmBootstrapData,
+} from 'internal:realm/drivers/contract';
+import { ArrayIsArray, JSONParse, ObjectCreate, ObjectKeys } from 'internal:primordials';
 import { FencedReorderMap } from '../fenced-reorder-map.ts';
 import {
   decodeEnvelope,
@@ -176,6 +185,103 @@ const HEARTBEAT_MS = 2500;
 function heartbeatIntervalMs(): number {
   const configured = Number(env.FINO_CLUSTER_HEARTBEAT_INTERVAL_MS);
   return Number.isFinite(configured) && configured > 0 ? configured : HEARTBEAT_MS;
+}
+
+function workerInheritedRules(): readonly WireRule[] {
+  const getBootstrap = (realmBridge as { getRealmBootstrapData?: () => string | undefined })
+    .getRealmBootstrapData;
+  const raw = getBootstrap?.();
+  if (raw === undefined) return [];
+  try {
+    const parsed = JSONParse(raw) as { inheritedRules?: unknown } | null;
+    if (parsed === null || typeof parsed !== 'object' || !ArrayIsArray(parsed.inheritedRules)) {
+      return [];
+    }
+    return normaliseRules(parsed.inheritedRules as readonly EntryRule[]);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Strictly validate and reconstruct remote `bootstrapData` from an allowlisted
+ * schema (`cliOtel` only) before passing it to `createScheduledRealm()`.
+ *
+ * Untrusted remote peers must never inject local-only privileged fields such as
+ * `sandbox`, `coverage`, `deterministic`, or `inheritedRules`.
+ */
+function sanitizeRemoteBootstrapData(
+  raw: unknown,
+  effectiveRules: readonly WireRule[],
+): RealmBootstrapData | undefined {
+  const out = ObjectCreate(null) as RealmBootstrapData;
+  if (raw !== undefined) {
+    if (raw === null || typeof raw !== 'object' || ArrayIsArray(raw)) {
+      throw new Error('fino:cluster — remote bootstrapData must be an object');
+    }
+    const record = raw as Record<string, unknown>;
+    const keys = ObjectKeys(record);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      if (key !== 'cliOtel') {
+        throw new Error(`fino:cluster — unsupported remote bootstrapData field '${key}'`);
+      }
+    }
+    if (record.cliOtel !== undefined) {
+      const cli = record.cliOtel;
+      if (cli === null || typeof cli !== 'object' || ArrayIsArray(cli)) {
+        throw new Error('fino:cluster — remote bootstrapData.cliOtel must be an object');
+      }
+      const cliRecord = cli as Record<string, unknown>;
+      const cliKeys = ObjectKeys(cliRecord);
+      const cleanCli = ObjectCreate(null) as NonNullable<RealmBootstrapData['cliOtel']>;
+      for (let i = 0; i < cliKeys.length; i++) {
+        const key = cliKeys[i]!;
+        const value = cliRecord[key];
+        if (key === 'endpoint') {
+          if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) {
+            throw new Error(
+              'fino:cluster — remote bootstrapData.cliOtel.endpoint must be a valid HTTP(S) URL',
+            );
+          }
+          let parsed: URL;
+          try {
+            parsed = new URL(value);
+          } catch {
+            throw new Error(
+              'fino:cluster — remote bootstrapData.cliOtel.endpoint must be a valid HTTP(S) URL',
+            );
+          }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error(
+              'fino:cluster — remote bootstrapData.cliOtel.endpoint must use http: or https:',
+            );
+          }
+          cleanCli.endpoint = value;
+        } else if (key === 'script') {
+          if (typeof value !== 'string' || value.includes('\0')) {
+            throw new Error('fino:cluster — remote bootstrapData.cliOtel.script must be a string');
+          }
+          cleanCli.script = value;
+        } else if (key === 'debug') {
+          if (typeof value !== 'boolean') {
+            throw new Error('fino:cluster — remote bootstrapData.cliOtel.debug must be a boolean');
+          }
+          cleanCli.debug = value;
+        } else {
+          throw new Error(`fino:cluster — unsupported remote bootstrapData.cliOtel field '${key}'`);
+        }
+      }
+      if (ObjectKeys(cleanCli).length > 0) {
+        out.cliOtel = cleanCli;
+      }
+    }
+  }
+  const inherited = inheritableWireRules(effectiveRules);
+  if (inherited.length > 0) {
+    out.inheritedRules = inherited;
+  }
+  return ObjectKeys(out).length === 0 ? undefined : out;
 }
 // ---------------------------------------------------------------------------
 // Local relay — bridges a scheduled Realm port to cluster PORT_MSG
@@ -460,6 +566,8 @@ export class ClusterClient {
   #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   /** The single stop, shared by repeated stop() and disposal calls. */
   #stopped: Promise<void> | null = null;
+  /** Optional worker-side import ceiling applied to all inbound remote spawns. */
+  readonly #ceilingRules: readonly WireRule[];
   /**
    * Create a worker-side cluster client.
    *
@@ -473,9 +581,15 @@ export class ClusterClient {
    * const client = new ClusterClient(transport, 'worker-1');
    * ```
    */
-  constructor(transport: ClusterTransport, nodeId: string) {
+  constructor(
+    transport: ClusterTransport,
+    nodeId: string,
+    options?: { ceilingRules?: readonly EntryRule[] },
+  ) {
     this.nodeId = nodeId;
     this.#transport = transport;
+    this.#ceilingRules =
+      options?.ceilingRules !== undefined ? normaliseRules(options.ceilingRules) : [];
   }
   /**
    * Snapshot of peers currently known to this client.
@@ -872,18 +986,39 @@ export class ClusterClient {
     >,
   ): Promise<void> {
     const childPortId = `${this.nodeId}/${this.#localHandle++}`;
-    // The worker authorizes the remote rules against its own Realm; the
-    // spawning node is not trusted to widen them.
-    const grant = authorizeRealm(msg.config.entry, msg.config.rules as readonly object[]);
+    const config = msg.config;
+    if (
+      typeof config?.entry !== 'string' ||
+      config.entry.length === 0 ||
+      config.entry.includes('\0')
+    ) {
+      throw new Error('fino:cluster — invalid remote spawn entry');
+    }
+    const root = config.root ?? '';
+    if (typeof root !== 'string' || root.includes('\0')) {
+      throw new Error('fino:cluster — invalid remote spawn root');
+    }
+    if (!ArrayIsArray(config.rules)) {
+      throw new Error('fino:cluster — invalid remote spawn rules');
+    }
+    const remoteRules = normaliseRules(config.rules as readonly EntryRule[]);
+    const workerCeiling = mergeEffectiveWireRules(workerInheritedRules(), this.#ceilingRules);
+    // Enforce the worker's ceiling policy so untrusted remote requests cannot
+    // widen past worker-side restrictions, then authorize against this worker
+    // Realm's own native rules.
+    assertRulesWithinCeiling(workerCeiling, config.entry, remoteRules);
+    const effectiveRules = mergeEffectiveWireRules(workerCeiling, remoteRules);
+    const bootstrapData = sanitizeRemoteBootstrapData(config.bootstrapData, effectiveRules);
+    const grant = authorizeRealm(config.entry, effectiveRules as readonly object[]);
     let scheduled: ReturnType<typeof createScheduledRealm>;
     try {
       scheduled = createScheduledRealm(
-        msg.config.root ?? '',
-        msg.config.entry,
+        root,
+        config.entry,
         grant,
         false,
         undefined,
-        msg.config.bootstrapData,
+        bootstrapData,
         false,
       );
     } catch (error) {

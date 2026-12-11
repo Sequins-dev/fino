@@ -9,18 +9,8 @@
  * @internal
  */
 import { EnvelopeKind, type EnvelopeKindValue } from 'internal:realm/envelope';
-import { hasControlChannel, postControl } from 'internal:realm/transport-port';
+import { addControlHandler, hasControlChannel, postControl } from 'internal:realm/transport-port';
 import type { RandomSource } from 'internal:runtime/random';
-
-interface FaultTransportPort {
-  _addControlHandler(
-    handler: (
-      envelope: { kind: EnvelopeKindValue; correlation: number },
-      value: unknown,
-    ) => boolean,
-    options?: { first?: boolean },
-  ): () => void;
-}
 
 /** Settings for deterministic Realm RPC failures. @internal */
 export interface RpcFaultOptions {
@@ -32,13 +22,8 @@ export interface RpcFaultOptions {
   message?: string;
 }
 
-function isFaultPort(value: unknown): value is FaultTransportPort {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as { _addControlHandler?: unknown })._addControlHandler === 'function' &&
-    hasControlChannel(value)
-  );
+function isFaultPort(value: unknown): value is object {
+  return hasControlChannel(value);
 }
 
 function isRequestKind(kind: EnvelopeKindValue): boolean {
@@ -68,7 +53,8 @@ export function bindRpcFaults(
   if (!Number.isFinite(options.errorRate) || options.errorRate < 0 || options.errorRate > 1) {
     throw new TypeError('RPC fault errorRate must be between 0 and 1');
   }
-  return port._addControlHandler(
+  return addControlHandler(
+    port,
     (envelope, value) => {
       if (!isRequestKind(envelope.kind)) return false;
       const request = (value ?? {}) as { specifier?: unknown; method?: unknown };

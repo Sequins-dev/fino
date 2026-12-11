@@ -289,13 +289,20 @@ const X86_64_SYSCALLS: Record<string, number> = {
   accept: 43,
   sendto: 44,
   recvfrom: 45,
+  sendmsg: 46,
+  recvmsg: 47,
   socketpair: 53,
   bind: 49,
   listen: 50,
   accept4: 288,
+  recvmmsg: 299,
+  sendmmsg: 307,
   exit_group: 231,
   execve: 59,
   execveat: 322,
+  io_uring_setup: 425,
+  io_uring_enter: 426,
+  io_uring_register: 427,
 };
 const AARCH64_SYSCALLS: Record<string, number> = {
   kill: 129,
@@ -312,22 +319,34 @@ const AARCH64_SYSCALLS: Record<string, number> = {
   connect: 203,
   sendto: 206,
   recvfrom: 207,
+  sendmsg: 211,
+  recvmsg: 212,
   accept4: 242,
+  recvmmsg: 243,
+  sendmmsg: 269,
   exit_group: 94,
   execve: 221,
   execveat: 281,
+  io_uring_setup: 425,
+  io_uring_enter: 426,
+  io_uring_register: 427,
 };
-const SYSCALL_TABLE = arch === 'arm64' || arch === 'aarch64' ? AARCH64_SYSCALLS : X86_64_SYSCALLS;
+function syscallTableFor(targetArch: string): Record<string, number> {
+  return targetArch === 'arm64' || targetArch === 'aarch64' ? AARCH64_SYSCALLS : X86_64_SYSCALLS;
+}
+const SYSCALL_TABLE = syscallTableFor(arch);
 /**
- * Resolve a Linux syscall number for the current architecture, or `undefined`.
+ * Resolve a Linux syscall number for the current (or requested) architecture,
+ * or `undefined`.
  *
  * The module carries a small table of the syscalls the sandbox actually filters
- * (the kill/trace, fork, and network families plus `exit_group`), keyed by the
- * architecture-independent name. The correct table is chosen once at load time
- * from `arch`: aarch64/arm64 numbers differ from x86_64, and some names (for
- * example `fork`/`vfork`) do not exist on aarch64 at all and therefore resolve
- * to `undefined`. Returns `undefined` for any name not in the current table so
- * the seccomp compiler can skip syscalls that have no number on this arch.
+ * (the kill/trace, fork, network, and io_uring families plus `exit_group`),
+ * keyed by the architecture-independent name. The correct table is chosen from
+ * `targetArch` (defaulting to the host `arch`): aarch64/arm64 numbers differ
+ * from x86_64, and some names (for example `fork`/`vfork`) do not exist on
+ * aarch64 at all and therefore resolve to `undefined`. Returns `undefined` for
+ * any name not in the selected table so the seccomp compiler can skip syscalls
+ * that have no number on that arch.
  *
  * ```ts no_run
  *   import { syscallNumber } from 'internal:security/sandbox/plan';
@@ -337,8 +356,9 @@ const SYSCALL_TABLE = arch === 'arm64' || arch === 'aarch64' ? AARCH64_SYSCALLS 
  *   syscallNumber('nonesuch'); // undefined
  * ```
  */
-export function syscallNumber(name: string): number | undefined {
-  return SYSCALL_TABLE[name];
+export function syscallNumber(name: string, targetArch?: string): number | undefined {
+  const table = targetArch === undefined ? SYSCALL_TABLE : syscallTableFor(targetArch);
+  return table[name];
 }
 function forkSyscallNames(): string[] {
   return arch === 'arm64' || arch === 'aarch64'
@@ -356,7 +376,14 @@ function networkSyscallNames(): string[] {
     'accept4',
     'sendto',
     'recvfrom',
+    'sendmsg',
+    'recvmsg',
+    'sendmmsg',
+    'recvmmsg',
   ];
+}
+function ioUringSyscallNames(): string[] {
+  return ['io_uring_setup', 'io_uring_enter', 'io_uring_register'];
 }
 /**
  * True when the network policy leaves at least one directional allow rule.
@@ -422,15 +449,25 @@ function pushUnique(rules: SeccompRule[], syscall: string, action: 'allow' | 'er
 export function planSeccomp(policy: SandboxPolicy): SeccompPlan {
   const syscalls = policy.syscalls;
   const noFork = policy.process?.allowFork === false;
+  const spawnRestricted =
+    noFork ||
+    policy.process?.allowExec === false ||
+    (policy.process?.allowedBinaries?.length ?? 0) > 0;
+  const networkDenied = policy.network !== undefined && !networkAllowsNetwork(policy.network);
   let plan: SeccompPlan;
   if (syscalls?.mode === 'allowlist') {
     let rules: SeccompRule[] = syscalls.names.map((syscall) => ({
       syscall,
       action: 'allow' as const,
     }));
-    if (noFork) {
-      const fork = new Set(forkSyscallNames());
-      rules = rules.filter((rule) => !fork.has(rule.syscall));
+    const blocked = new Set<string>();
+    if (noFork) for (const name of forkSyscallNames()) blocked.add(name);
+    if (networkDenied) for (const name of networkSyscallNames()) blocked.add(name);
+    if (networkDenied || spawnRestricted) {
+      for (const name of ioUringSyscallNames()) blocked.add(name);
+    }
+    if (blocked.size > 0) {
+      rules = rules.filter((rule) => !blocked.has(rule.syscall));
     }
     plan = { defaultAction: 'kill', rules };
   } else if (syscalls?.mode === 'denylist') {
@@ -444,12 +481,14 @@ export function planSeccomp(policy: SandboxPolicy): SeccompPlan {
   if (noFork && plan.defaultAction === 'allow') {
     for (const syscall of forkSyscallNames()) pushUnique(plan.rules, syscall, 'errno');
   }
-  if (
-    !networkAllowsNetwork(policy.network) &&
-    policy.network !== undefined &&
-    plan.defaultAction === 'allow'
-  ) {
+  if (networkDenied && plan.defaultAction === 'allow') {
     for (const syscall of networkSyscallNames()) pushUnique(plan.rules, syscall, 'errno');
+  }
+  // io_uring can submit socket/connect/open operations without invoking the
+  // filtered syscalls directly, so deny io_uring setup/enter/register whenever
+  // network or spawn restrictions are active.
+  if ((networkDenied || spawnRestricted) && plan.defaultAction === 'allow') {
+    for (const syscall of ioUringSyscallNames()) pushUnique(plan.rules, syscall, 'errno');
   }
   return plan;
 }

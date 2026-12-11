@@ -89,11 +89,13 @@ import { abortScope, onAbort, withDeadline, type AbortScope } from 'internal:abo
 import { lookup } from 'fino:net/dns';
 import { _closeFetchPoolSlot } from 'internal:globals/fetch';
 import { isPublicAddress } from 'internal:net/address';
+import { mintEntryToken, releaseEntryToken } from 'internal:realm-native';
 import { topic } from 'fino:context/topic';
 import { FileSystemScopeError, ScopedFileSystem } from 'fino:file/scoped';
 import { Process, SIGKILL } from 'fino:process';
 import type { ProcessSandboxOptions } from 'fino:process';
 import { Facade, ImportMap, Realm } from 'fino:realm';
+import { transpile as transpileTypeScript } from '../format/typescript.ts';
 
 const CAPABILITY_SPECIFIER = 'fino:realm/sandbox/capabilities';
 const LEGACY_CAPABILITY_SPECIFIER = 'fino:ai/sandbox/capabilities';
@@ -380,24 +382,41 @@ async function collectShared(
   return collectBytes(checkedChunks());
 }
 
+function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 /**
  * Child-side `fetch` that serializes a standard `Request` into the parent's
- * `request` capability and rebuilds a standard `Response`. The parent applies
- * the network grant; the child never holds a socket.
+ * `request` capability and rebuilds a standard `Response`. Primordials are
+ * captured before untrusted user code evaluates; the child never holds a socket.
  */
-const MEDIATED_FETCH = `
-import {
+const MEDIATED_FETCH_IMPORTS = `import {
   request as __finoSandboxRequest,
   cancelRequest as __finoSandboxCancel,
-} from '${CAPABILITY_SPECIFIER}';
+} from '${CAPABILITY_SPECIFIER}';`;
+
+const MEDIATED_FETCH = `
+const __finoRequest = Request;
+const __finoResponse = Response;
+const __finoUint8Array = Uint8Array;
+const __finoPromise = Promise;
+const __finoString = String;
 const __finoNullBodyStatus = new Set([101, 103, 204, 205, 304]);
+const __finoNullBodyHas = Set.prototype.has.bind(__finoNullBodyStatus);
 let __finoSandboxRequestSeq = 0;
 const __finoSandboxFetch = async function fetch(input, init) {
-  const request = new Request(input, init);
+  const request = new __finoRequest(input, init);
   const signal = request.signal;
   signal.throwIfAborted();
-  const body = request.body === null ? undefined : new Uint8Array(await request.arrayBuffer());
-  const id = String(++__finoSandboxRequestSeq);
+  const body = request.body === null ? undefined : new __finoUint8Array(await request.arrayBuffer());
+  const id = __finoString(++__finoSandboxRequestSeq);
   const pending = __finoSandboxRequest({
     id,
     url: request.url,
@@ -405,7 +424,7 @@ const __finoSandboxFetch = async function fetch(input, init) {
     headers: [...request.headers],
     body,
   });
-  const result = await new Promise((resolve, reject) => {
+  const result = await new __finoPromise((resolve, reject) => {
     const abort = () => {
       __finoSandboxCancel(id).catch(() => {});
       reject(signal.reason);
@@ -413,34 +432,42 @@ const __finoSandboxFetch = async function fetch(input, init) {
     signal.addEventListener('abort', abort, { once: true });
     pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
-  const response = new Response(__finoNullBodyStatus.has(result.status) ? null : result.body, {
+  const response = new __finoResponse(__finoNullBodyHas(result.status) ? null : result.body, {
     status: result.status,
     statusText: result.statusText,
     headers: result.headers,
   });
-  Object.defineProperty(response, 'url', { value: result.url });
+  __finoDefineProperty(response, 'url', { value: result.url });
   return response;
 };
 `;
 
 /**
- * Remove ambient network globals before user source evaluates. With a network
- * grant, `fetch` is replaced by the Facade-mediated implementation instead.
+ * Build a separate bootstrap entry module that strips and locks ambient network
+ * and BroadcastChannel globals on the real `globalThis` using captured
+ * primordials before dynamically importing the untrusted user module in its own
+ * lexical scope. Separating the modules prevents hoisted `function globalThis()`
+ * or `function Object()` declarations in untrusted source from shadowing the
+ * hardening step.
  */
-function hardenedSource(source: string, mediatedFetch: boolean): string {
-  return `${mediatedFetch ? MEDIATED_FETCH : ''}
+function buildSandboxEntrySource(userSpecifier: string, mediatedFetch: boolean): string {
+  return `${mediatedFetch ? `${MEDIATED_FETCH_IMPORTS}\n` : ''}const __finoRoot = globalThis;
+const __finoDefineProperty = Object.defineProperty;
+${mediatedFetch ? MEDIATED_FETCH : ''}
 for (const name of [
   'fetch', 'EventSource', 'WebSocket', 'WebTransport',
-  'WebTransportDatagramDuplexStream', 'BroadcastChannel'
+  'WebTransportDatagramDuplexStream', 'BroadcastChannel',
 ]) {
-  Object.defineProperty(globalThis, name, {
+  __finoDefineProperty(__finoRoot, name, {
     value: ${mediatedFetch ? "name === 'fetch' ? __finoSandboxFetch : undefined" : 'undefined'},
     writable: false,
     enumerable: false,
     configurable: false,
   });
 }
-${source}`;
+const __finoSandboxUser = await import(${JSON.stringify(userSpecifier)});
+export default __finoSandboxUser.default;
+`;
 }
 
 const CAPABILITY_EXPORTS = [
@@ -680,15 +707,32 @@ export class Sandbox<F extends (...args: any[]) => any = (...args: any[]) => any
           'filesystem.read',
           target,
         )(async () => {
-          const bytes = await files.readFile(canonical);
-          if (bytes.byteLength > this.#resources.maxReadBytes) {
-            deny(
-              'resource.bytes',
-              `Sandbox file read exceeds ${this.#resources.maxReadBytes} bytes`,
-              target,
-            );
+          const limit = this.#resources.maxReadBytes;
+          const file = await files.open(canonical, 'r');
+          try {
+            const info = await file.stat();
+            if (info.isFile() && info.size > limit) {
+              deny('resource.bytes', `Sandbox file read exceeds ${limit} bytes`, target);
+            }
+            const chunks: Uint8Array[] = [];
+            let total = 0;
+            for await (const chunk of file.reader()) {
+              total += chunk.byteLength;
+              if (total > limit) {
+                deny('resource.bytes', `Sandbox file read exceeds ${limit} bytes`, target);
+              }
+              chunks.push(chunk);
+            }
+            const bytes =
+              chunks.length === 0
+                ? new Uint8Array()
+                : chunks.length === 1
+                  ? chunks[0]!
+                  : concatChunks(chunks, total);
+            return decoder.decode(bytes);
+          } finally {
+            await file.close();
           }
-          return decoder.decode(bytes);
         });
       },
       writeText: async (path: unknown, text: unknown) => {
@@ -844,21 +888,56 @@ export class Sandbox<F extends (...args: any[]) => any = (...args: any[]) => any
         .handle('cancelRequest', handlers.cancelRequest)
         .handle('spawn', handlers.spawn);
 
-    this.#createRealm = () =>
-      Realm.fromSource<F>(hardenedSource(source, options.network !== undefined), {
-        process: true,
-        otlpEndpoint: false,
-        overrides: ImportMap.deny([
-          {
-            pattern: CAPABILITY_SPECIFIER,
-            directive: createFacade(CAPABILITY_SPECIFIER),
-          },
-          {
-            pattern: LEGACY_CAPABILITY_SPECIFIER,
-            directive: createFacade(LEGACY_CAPABILITY_SPECIFIER),
-          },
-        ]),
+    this.#createRealm = () => {
+      const id = ++sandboxSeq;
+      const entrySpecifier = `realm:sandbox/${id}/entry.ts`;
+      const userSpecifier = `realm:sandbox/${id}/user.ts`;
+      const transpiled = transpileTypeScript(source, {
+        filename: userSpecifier,
+        sourceType: 'ts',
       });
+      if (!transpiled.ok) {
+        throw new Error(
+          transpiled.errors.map((error) => error.message).join('\n') ||
+            'Unable to transpile Sandbox source',
+        );
+      }
+      const entryCode = buildSandboxEntrySource(userSpecifier, options.network !== undefined);
+      const entryToken = mintEntryToken('denied-host', entrySpecifier);
+      try {
+        return new Realm<F>({
+          entry: entrySpecifier,
+          entryToken,
+          process: true,
+          otlpEndpoint: false,
+          overrides: ImportMap.deny([
+            {
+              pattern: CAPABILITY_SPECIFIER,
+              directive: createFacade(CAPABILITY_SPECIFIER),
+            },
+            {
+              pattern: LEGACY_CAPABILITY_SPECIFIER,
+              directive: createFacade(LEGACY_CAPABILITY_SPECIFIER),
+            },
+            {
+              pattern: entrySpecifier,
+              directive: { type: 'source', code: entryCode, source_map: '' },
+            },
+            {
+              pattern: userSpecifier,
+              directive: {
+                type: 'source',
+                code: transpiled.code,
+                source_map: transpiled.map ?? '',
+              },
+            },
+          ]),
+        });
+      } catch (error) {
+        releaseEntryToken(entryToken);
+        throw error;
+      }
+    };
   }
 
   /**

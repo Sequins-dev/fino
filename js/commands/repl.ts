@@ -43,7 +43,7 @@
  */
 import { Task } from '../task.ts';
 import { EnvelopeKind } from 'internal:realm/envelope';
-import { postControl, type RealmPort } from 'internal:realm/transport-port';
+import { addControlHandler, postControl, type RealmPort } from 'internal:realm/transport-port';
 import { Realm } from '../realm/index.ts';
 import { stdout } from '../process.ts';
 import { stdinIsTTY, stdoutIsTTY } from '../tty.ts';
@@ -170,7 +170,7 @@ async function runReplCommand(): Promise<void> {
       reject: (e: Error) => void;
     }
   >();
-  port._addControlHandler((envelope, value) => {
+  addControlHandler(port, (envelope, value) => {
     if (
       envelope.kind !== EnvelopeKind.ReplEvalResult &&
       envelope.kind !== EnvelopeKind.ReplEvalError
