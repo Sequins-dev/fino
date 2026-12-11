@@ -952,7 +952,7 @@ export class HttpTransport {
   ): Promise<H3PoolConnection> {
     const host = route.alt?.host ?? urlHostname(parsed);
     const port = route.alt?.port ?? (parsed.port ? Number(parsed.port) : 443);
-    if (route.alt !== undefined && BLOCKED_HTTP_PORTS.has(port)) {
+    if (route.alt !== null && BLOCKED_HTTP_PORTS.has(port)) {
       throw new TypeError(`fetch: Alt-Svc port ${port} is blocked`);
     }
     const configuredTimeout = this.#h3HandshakeTimeoutMs ?? globalH3HandshakeTimeoutMsForTest;
