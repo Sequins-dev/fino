@@ -2,10 +2,11 @@
  * internal:runtime/loop-contract — shared event-loop backend interface,
  * filter constants, and owner-tagged task token packing.
  *
- * Every platform event-loop backend (`KqueueBackend`, `IoUringBackend`,
- * `PollBackend`) implements `LoopBackend` and normalizes kernel notifications
- * onto one kqueue-flavored `EVFILT_*` vocabulary so `internal:runtime/loop`
- * and `internal:scheduler/reactor` stay platform-agnostic.
+ * Every platform event-loop backend (`KqueueBackend`, `EpollBackend`,
+ * `IoUringBackend`, `PollBackend`) implements `LoopBackend` and normalizes
+ * kernel notifications onto one kqueue-flavored `EVFILT_*` vocabulary so
+ * `internal:runtime/loop` and `internal:scheduler/reactor` stay
+ * platform-agnostic.
  *
  * Task tokens pack a workload owner identifier into the upper bits and a
  * 32-bit local identifier (descriptor, timer id, pid, or signal number) into
@@ -141,7 +142,7 @@ export function hasTaskForLocalId(tasks: Iterable<number>, localId: number): boo
  *
  * @internal
  */
-export type LoopBackendKind = 'kqueue' | 'io_uring' | 'poll';
+export type LoopBackendKind = 'kqueue' | 'epoll' | 'io_uring' | 'poll';
 
 /**
  * Normalized event produced by a `LoopBackend` or routed from the process
@@ -164,7 +165,7 @@ export interface LoopEvent {
 
 /**
  * Common contract implemented by platform event-loop backends
- * (`KqueueBackend`, `IoUringBackend`, and `PollBackend`).
+ * (`KqueueBackend`, `EpollBackend`, `IoUringBackend`, and `PollBackend`).
  *
  * Required methods cover readiness watches, timers, polling/waiting, and
  * teardown. Optional methods represent platform-specific capabilities (process

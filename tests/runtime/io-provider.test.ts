@@ -11,6 +11,7 @@ const JS_ROOT = new URL('../../js/', import.meta.url).pathname;
 // Builtins that may bind the C library outside internal:io, and why. Anything
 // else reaching host I/O must go through a family so simulations can close it.
 const DIRECT_LIBC_ALLOWED: Record<string, string> = {
+  'internal/runtime/epoll.ts': 'readiness backend',
   'internal/runtime/io_uring.ts': 'readiness backend',
   'internal/runtime/kqueue.ts': 'readiness backend',
   'internal/runtime/poll.ts': 'readiness backend',

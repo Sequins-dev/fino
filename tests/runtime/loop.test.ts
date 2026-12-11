@@ -132,8 +132,8 @@ describe('Backend contract', () => {
         t.equal(typeof raw.pollFd?.(), 'number', 'macOS backend owns a kqueue fd');
       } else {
         t.ok(
-          raw.kind === 'io_uring' || raw.kind === 'poll',
-          'Linux backend selects io_uring or poll',
+          raw.kind === 'epoll' || raw.kind === 'io_uring' || raw.kind === 'poll',
+          'Linux backend selects epoll, io_uring, or poll',
         );
       }
     } finally {

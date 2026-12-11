@@ -112,24 +112,32 @@ describe('PollBackend', () => {
 });
 
 describe('internal:runtime/linux factory', () => {
-  it('returns the io_uring backend when setup succeeds', (t) => {
-    const fakeUring = { kind: 'io_uring' } as unknown as LoopBackend;
+  it('defaults to the epoll backend when setup succeeds', (t) => {
+    const fakeEpoll = { kind: 'epoll' } as unknown as LoopBackend;
+    let uringCalled = false;
     let pollCalled = false;
     const selected = createLinuxBackend({
-      createIoUring: () => fakeUring,
+      backendEnv: '',
+      createEpoll: () => fakeEpoll,
+      createIoUring: () => {
+        uringCalled = true;
+        return { kind: 'io_uring' } as unknown as LoopBackend;
+      },
       createPoll: () => {
         pollCalled = true;
         return new PollBackend();
       },
     });
-    t.equal(selected, fakeUring);
+    t.equal(selected, fakeEpoll);
+    t.equal(uringCalled, false);
     t.equal(pollCalled, false);
   });
 
-  it('falls back to PollBackend when io_uring_setup is rejected', (t) => {
+  it('falls back to PollBackend when epoll_create1 fails', (t) => {
     const selected = createLinuxBackend({
-      createIoUring: () => {
-        throw new Error('io_uring_setup failed: -1');
+      backendEnv: '',
+      createEpoll: () => {
+        throw new Error('epoll_create1 failed: -1 (errno=38)');
       },
       createPoll: () => new PollBackend(),
     });
@@ -140,22 +148,103 @@ describe('internal:runtime/linux factory', () => {
     }
   });
 
-  it('rethrows non-setup io_uring errors without falling back to poll', (t) => {
+  it('rethrows unexpected epoll errors without falling back to poll', (t) => {
     let pollCalled = false;
     t.throws(
       () =>
         createLinuxBackend({
-          createIoUring: () => {
-            throw new Error('io_uring mmap failed');
+          backendEnv: 'epoll',
+          createEpoll: () => {
+            throw new Error('unexpected epoll init fault');
           },
           createPoll: () => {
             pollCalled = true;
             return new PollBackend();
           },
         }),
-      /io_uring mmap failed/,
+      /unexpected epoll init fault/,
     );
     t.equal(pollCalled, false);
+  });
+
+  it('selects io_uring when FINO_LOOP_BACKEND=io_uring and falls back on io_uring_setup failure', (t) => {
+    const fakeUring = { kind: 'io_uring' } as unknown as LoopBackend;
+    let epollCalled = false;
+    let pollCalled = false;
+    const selected = createLinuxBackend({
+      backendEnv: 'io_uring',
+      createEpoll: () => {
+        epollCalled = true;
+        return { kind: 'epoll' } as unknown as LoopBackend;
+      },
+      createIoUring: () => fakeUring,
+      createPoll: () => {
+        pollCalled = true;
+        return new PollBackend();
+      },
+    });
+    t.equal(selected, fakeUring);
+    t.equal(epollCalled, false);
+    t.equal(pollCalled, false);
+
+    const fallback = createLinuxBackend({
+      backendEnv: 'io_uring',
+      createIoUring: () => {
+        throw new Error('io_uring_setup failed: -1');
+      },
+      createPoll: () => new PollBackend(),
+    });
+    try {
+      t.equal(fallback.kind, 'poll');
+    } finally {
+      fallback.destroy();
+    }
+
+    let pollOnOtherErr = false;
+    t.throws(
+      () =>
+        createLinuxBackend({
+          backendEnv: 'io_uring',
+          createIoUring: () => {
+            throw new Error('io_uring mmap failed');
+          },
+          createPoll: () => {
+            pollOnOtherErr = true;
+            return new PollBackend();
+          },
+        }),
+      /io_uring mmap failed/,
+    );
+    t.equal(pollOnOtherErr, false);
+  });
+
+  it('selects PollBackend directly when FINO_LOOP_BACKEND=poll and rejects unknown values', (t) => {
+    let epollCalled = false;
+    let uringCalled = false;
+    const selected = createLinuxBackend({
+      backendEnv: ' POLL ',
+      createEpoll: () => {
+        epollCalled = true;
+        return { kind: 'epoll' } as unknown as LoopBackend;
+      },
+      createIoUring: () => {
+        uringCalled = true;
+        return { kind: 'io_uring' } as unknown as LoopBackend;
+      },
+      createPoll: () => new PollBackend(),
+    });
+    try {
+      t.equal(selected.kind, 'poll');
+      t.equal(epollCalled, false);
+      t.equal(uringCalled, false);
+    } finally {
+      selected.destroy();
+    }
+
+    t.throws(
+      () => createLinuxBackend({ backendEnv: 'invalid-backend' }),
+      /Unknown FINO_LOOP_BACKEND/,
+    );
   });
 });
 
