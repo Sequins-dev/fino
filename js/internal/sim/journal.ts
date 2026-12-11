@@ -14,7 +14,9 @@ import { decodeBase64, encodeBase64 } from 'fino:bytes';
 import { EnvelopeKind, type EnvelopeKindValue } from 'internal:realm/envelope';
 import { deserialize } from 'internal:serializer';
 import {
+  addControlHandler,
   hasControlChannel,
+  observePort,
   postControl,
   postSerializedControl,
   type TransportFrame,
@@ -68,19 +70,11 @@ export interface Cassette {
   frames: CassetteFrame[];
 }
 
-interface ObservableTransportPort {
+interface CustomObservablePort {
   observe(observer: TransportObserver): () => void;
 }
 
-interface ReplayTransportPort extends ObservableTransportPort {
-  _addControlHandler(
-    handler: (
-      envelope: { kind: EnvelopeKindValue; correlation: number },
-      value: unknown,
-    ) => boolean,
-    options?: { first?: boolean },
-  ): () => void;
-}
+type ReplayTransportPort = object;
 
 interface PendingCall {
   seq: number;
@@ -104,7 +98,7 @@ const RPC_KINDS = new Set<EnvelopeKindValue>([
   EnvelopeKind.SinkError,
 ]);
 
-function isObservablePort(value: unknown): value is ObservableTransportPort {
+function isCustomObservablePort(value: unknown): value is CustomObservablePort {
   return (
     typeof value === 'object' &&
     value !== null &&
@@ -112,12 +106,17 @@ function isObservablePort(value: unknown): value is ObservableTransportPort {
   );
 }
 
+function isObservablePort(value: unknown): boolean {
+  return hasControlChannel(value) || isCustomObservablePort(value);
+}
+
+function attachObserver(port: unknown, observer: TransportObserver): () => void {
+  if (hasControlChannel(port)) return observePort(port, observer);
+  return (port as CustomObservablePort).observe(observer);
+}
+
 function isReplayPort(value: unknown): value is ReplayTransportPort {
-  return (
-    isObservablePort(value) &&
-    typeof (value as { _addControlHandler?: unknown })._addControlHandler === 'function' &&
-    hasControlChannel(value)
-  );
+  return hasControlChannel(value);
 }
 
 function isRpcFrame(metadata: TransportFrameMetadata): boolean {
@@ -285,12 +284,13 @@ export class CassetteReplay {
     }
     if (this.#bound) throw new TypeError('CassetteReplay is already bound');
     this.#bound = true;
-    const stopObservation = port.observe({
+    const stopObservation = observePort(port, {
       filter: (metadata) =>
         metadata.direction === 'inbound' && REPLAY_INPUT_KINDS.has(metadata.kind),
       next: (frame) => this.#accept(port, frame),
     });
-    const stopControl = port._addControlHandler(
+    const stopControl = addControlHandler(
+      port,
       (envelope) => REPLAY_INPUT_KINDS.has(envelope.kind),
       { first: true },
     );
@@ -447,7 +447,7 @@ export class SimJournal {
       throw new TypeError('SimJournal requires an observable Realm transport port');
     }
     const pending = new Map<number, PendingCall>();
-    const detach = port.observe({
+    const detach = attachObserver(port, {
       filter: isRpcFrame,
       next: (frame) => {
         if (recordFrames) {

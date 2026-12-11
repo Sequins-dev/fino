@@ -57,16 +57,65 @@ interface ControlChannel {
     correlation: number,
     sourceParts: readonly Uint8Array[],
   ): void;
+  addHandler(
+    handler: (envelope: Envelope, value: unknown) => boolean,
+    options?: { first?: boolean },
+  ): () => void;
+  observe(observer: TransportObserver): () => void;
 }
 
-// Keep runtime control-frame sending off the public port object so untrusted
-// code inside a child Realm (which can access `globalThis.realmPort`) cannot
-// forge control envelopes such as `Stdio`, `Coverage`, or `Terminate`.
+// Keep runtime control-frame sending, handling, and observation off the public
+// port object so untrusted code inside a child Realm (which can access
+// `globalThis.realmPort`) cannot forge, intercept, or observe control envelopes
+// such as `Stdio`, `Coverage`, `Terminate`, `Call`, `ReplEval`, or
+// `RpcResponse`.
 const controlChannels = new WeakMapCtor<object, ControlChannel>();
 
 /** Whether `port` has a private runtime control channel registered. @internal */
 export function hasControlChannel(port: unknown): port is BaseTransportPort {
   return typeof port === 'object' && port !== null && WeakMapPrototypeHas(controlChannels, port);
+}
+
+/**
+ * Register a runtime control-frame handler on `port` through its private
+ * control channel.
+ *
+ * The handler returns `true` once it claims the frame. Keeping handler
+ * registration off the port object prevents untrusted child code from
+ * intercepting or swallowing control frames such as `Terminate` or `Call`.
+ *
+ * @internal
+ */
+export function addControlHandler(
+  port: unknown,
+  handler: (envelope: Envelope, value: unknown) => boolean,
+  options: { first?: boolean } = {},
+): () => void {
+  if (typeof port !== 'object' || port === null) {
+    throw new TypeError('addControlHandler: target is not a controllable Realm transport port');
+  }
+  const channel = WeakMapPrototypeGet(controlChannels, port);
+  if (channel === undefined) {
+    throw new TypeError('addControlHandler: target is not a controllable Realm transport port');
+  }
+  return channel.addHandler(handler, options);
+}
+
+/**
+ * Observe a transport port's ordered frame stream at the serialized boundary
+ * through its private control channel.
+ *
+ * @internal
+ */
+export function observePort(port: unknown, observer: TransportObserver): () => void {
+  if (typeof port !== 'object' || port === null) {
+    throw new TypeError('observePort: target is not an observable Realm transport port');
+  }
+  const channel = WeakMapPrototypeGet(controlChannels, port);
+  if (channel === undefined) {
+    throw new TypeError('observePort: target is not an observable Realm transport port');
+  }
+  return channel.observe(observer);
 }
 
 /**
@@ -202,6 +251,8 @@ export abstract class BaseTransportPort extends EventTarget {
       postSerialized: (kind, correlation, sourceParts) => {
         this.#postSerializedControl(kind, correlation, sourceParts);
       },
+      addHandler: (handler, options) => this.#addControlHandler(handler, options),
+      observe: (observer) => this.#addObserver(observer),
     });
   }
 
@@ -357,15 +408,8 @@ export abstract class BaseTransportPort extends EventTarget {
   async [Symbol.asyncDispose](): Promise<void> {
     this[Symbol.dispose]();
   }
-  /**
-   * Observe this endpoint's ordered frame stream at the serialized boundary.
-   *
-   * Filters receive metadata before serialized data is copied. Each matching
-   * observer owns a separate copy, so observation cannot mutate primary
-   * delivery or another observer's frame. The returned function detaches the
-   * observer.
-   */
-  observe(observer: TransportObserver): () => void {
+  /** Attach one frame-stream observer; exposed only via `observePort()`. */
+  #addObserver(observer: TransportObserver): () => void {
     this.#observers.add(observer);
     return () => this.#observers.delete(observer);
   }
@@ -604,17 +648,8 @@ export abstract class BaseTransportPort extends EventTarget {
     _markEventTrusted(event);
     this.dispatchEvent(event);
   }
-  /**
-   * Register a handler for runtime protocol frames on this port.
-   *
-   * The handler returns true once it has claimed the frame. Control traffic is
-   * routed only to these handlers and never reaches `message` listeners, so
-   * application code cannot observe — or be confused by — the runtime's own
-   * protocol, and cannot forge it either.
-   *
-   * @internal
-   */
-  _addControlHandler(
+  /** Register a runtime protocol handler; exposed only via `addControlHandler()`. */
+  #addControlHandler(
     handler: (envelope: Envelope, value: unknown) => boolean,
     options: { first?: boolean } = {},
   ): () => void {
@@ -883,6 +918,128 @@ export function createSandboxPort(wakeFd: number, handle: number): RealmPort {
  */
 export function createParentPort(wakeFd: number): RealmPort {
   return new RealmPort(parentRealmLink(wakeFd));
+}
+
+/**
+ * Restricted application-facing facade over a child Realm's `RealmPort`.
+ *
+ * Exposes only application messaging (`postMessage`, `start`, `close`,
+ * `onmessage`, `onmessageerror`, `EventTarget`, and `transport`) and never
+ * exposes internal transport hooks (`_dispatchMessage`, `_drain`, `_release`)
+ * or lets child code close or intercept the underlying runtime control channel.
+ *
+ * @internal
+ */
+export class PublicRealmPort extends EventTarget {
+  readonly #port: RealmPort;
+  #closed = false;
+  #onmessage: ((ev: PortEvent) => void) | null = null;
+  #onmessageerror: ((ev: PortEvent) => void) | null = null;
+
+  constructor(port: RealmPort) {
+    super();
+    this.#port = port;
+    const channel = WeakMapPrototypeGet(controlChannels, port);
+    if (channel !== undefined) {
+      WeakMapPrototypeSet(controlChannels, this, channel);
+    }
+    // Re-dispatch application events on this facade so `event.target` and
+    // `event.currentTarget` never expose the underlying `RealmPort`.
+    port.addEventListener('message', (ev) => {
+      if (this.#closed) return;
+      const incoming = ev as MessageEvent;
+      const forwarded = new MessageEvent('message', {
+        data: incoming.data,
+        ports: incoming.ports as MessagePort[],
+      });
+      _markEventTrusted(forwarded);
+      this.dispatchEvent(forwarded);
+    });
+    port.addEventListener('messageerror', (ev) => {
+      if (this.#closed) return;
+      const incoming = ev as MessageEvent;
+      const forwarded = new MessageEvent('messageerror', { data: incoming.data });
+      _markEventTrusted(forwarded);
+      this.dispatchEvent(forwarded);
+    });
+    port.addEventListener('close', () => {
+      if (this.#closed) return;
+      this.#closed = true;
+      this.dispatchEvent(new PortEvent('close'));
+    });
+  }
+
+  /** Which transport carries this port's messages. */
+  get transport(): RealmLink['transport'] {
+    return this.#port.transport;
+  }
+
+  /** Send an application message to the owning Realm. */
+  postMessage(message: any, transferOrOpts?: Transferable[] | StructuredSerializeOptions): void {
+    if (this.#closed) return;
+    this.#port.postMessage(message, transferOrOpts);
+  }
+
+  /** Start delivering queued application messages. */
+  start(): void {
+    if (this.#closed) return;
+    this.#port.start();
+  }
+
+  /**
+   * Close application messaging on this facade without tearing down the
+   * runtime's own control-plane channel (such as `Terminate` delivery).
+   */
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.dispatchEvent(new PortEvent('close'));
+  }
+
+  /** Message handler property; assigning a function registers it and starts the port. */
+  get onmessage(): ((ev: PortEvent) => void) | null {
+    return this.#onmessage;
+  }
+
+  set onmessage(fn: ((ev: PortEvent) => void) | null) {
+    if (this.#onmessage !== null) this.removeEventListener('message', this.#onmessage);
+    this.#onmessage = typeof fn === 'function' ? fn : null;
+    if (this.#onmessage !== null) {
+      this.addEventListener('message', this.#onmessage);
+      this.start();
+    }
+  }
+
+  /** Message error handler property. */
+  get onmessageerror(): ((ev: PortEvent) => void) | null {
+    return this.#onmessageerror;
+  }
+
+  set onmessageerror(fn: ((ev: PortEvent) => void) | null) {
+    if (this.#onmessageerror !== null) {
+      this.removeEventListener('messageerror', this.#onmessageerror);
+    }
+    this.#onmessageerror = typeof fn === 'function' ? fn : null;
+    if (this.#onmessageerror !== null) this.addEventListener('messageerror', this.#onmessageerror);
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this[Symbol.dispose]();
+  }
+}
+
+/**
+ * Create a restricted public facade over `port` suitable for exposing on
+ * `globalThis.realmPort` inside untrusted child Realms.
+ *
+ * @internal
+ */
+export function createPublicPortFacade(port: RealmPort): PublicRealmPort {
+  return new PublicRealmPort(port);
 }
 
 /**

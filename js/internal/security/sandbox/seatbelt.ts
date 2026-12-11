@@ -68,10 +68,11 @@ function quotePath(path: string): string {
  * because Seatbelt matches against the resolved path. Every ancestor directory
  * of those subtrees also gets `file-read-metadata` (stat, not listing or
  * contents), because resolving any path inside a subtree walks its ancestors.
- * When `filesystem` is
- * absent, or lists neither readonly nor writable paths, all reads are allowed —
- * parity with an unconfined strict spawn — and only writes, exec, and network
- * remain governed.
+ * When `filesystem` is absent (`undefined`), all reads are allowed — parity
+ * with an unconfined strict spawn — and only writes, exec, and network remain
+ * governed. When `filesystem` is explicitly provided with empty `readonly` and
+ * `writable` lists, `(allow file-read*)` is omitted so all user filesystem
+ * paths stay denied under `(deny default)`.
  *
  * The `network` argument is coarse and directional: outbound network is allowed
  * only if some outbound rule has `action: 'allow'`, and likewise for inbound.
@@ -120,11 +121,11 @@ export function generateSeatbeltProfile(
       `(allow process-exec ${resolved.map((p) => `(literal ${quotePath(p)})`).join(' ')})`,
     );
   }
-  const readonly = filesystem?.readonly ?? [];
-  const writable = filesystem?.writable ?? [];
-  if (readonly.length === 0 && writable.length === 0) {
+  if (filesystem === undefined) {
     lines.push('(allow file-read*)');
   } else {
+    const readonly = filesystem.readonly ?? [];
+    const writable = filesystem.writable ?? [];
     const readRoots = readonly.map(realpathSync);
     const writeRoots = writable.map(realpathSync);
     for (const root of readRoots) lines.push(`(allow file-read* (subpath ${quotePath(root)}))`);

@@ -3,6 +3,8 @@ import { decodeEnvelope, EnvelopeKind } from 'internal:realm/envelope';
 import { deserialize, serialize } from 'internal:serializer';
 import { readinessTraceSnapshot, currentWorkloadOwner } from 'internal:scheduler-native';
 import {
+  addControlHandler,
+  observePort,
   postControl,
   postSerializedControl,
   RealmPort,
@@ -46,7 +48,7 @@ describe('RealmPort observation', () => {
   it('filters metadata before copying a payload', (t) => {
     const port = channel();
     let filtered = 0;
-    port.observe({
+    observePort(port, {
       filter: (metadata) => {
         filtered++;
         return false;
@@ -62,13 +64,13 @@ describe('RealmPort observation', () => {
   it('gives each observer an independent serialized copy', (t) => {
     const port = channel();
     const observations: TransportFrame[] = [];
-    port.observe({
+    observePort(port, {
       next: (frame) => {
         observations.push(frame);
         for (const part of frame.parts) part.fill(0);
       },
     });
-    port.observe({ next: (frame) => observations.push(frame) });
+    observePort(port, { next: (frame) => observations.push(frame) });
 
     port.postMessage({ value: 1 });
 
@@ -86,20 +88,20 @@ describe('RealmPort observation', () => {
     const port = channel();
     const errors: unknown[] = [];
     const seen: TransportFrame[] = [];
-    port.observe({
+    observePort(port, {
       filter: () => {
         throw new Error('filter failed');
       },
       next: () => t.fail('failed filter must not receive a frame'),
       error: (error) => errors.push(error),
     });
-    port.observe({
+    observePort(port, {
       next: () => {
         throw new Error('callback failed');
       },
       error: (error) => errors.push(error),
     });
-    const detach = port.observe({ next: (frame) => seen.push(frame) });
+    const detach = observePort(port, { next: (frame) => seen.push(frame) });
 
     port.postMessage(null);
     detach();
@@ -122,8 +124,8 @@ describe('RealmPort observation', () => {
     const receiver = new RealmPort(link);
     const sent: TransportFrame[] = [];
     const received: TransportFrame[] = [];
-    sender.observe({ next: (frame) => sent.push(frame) });
-    receiver.observe({ next: (frame) => received.push(frame) });
+    observePort(sender, { next: (frame) => sent.push(frame) });
+    observePort(receiver, { next: (frame) => received.push(frame) });
     receiver.start();
 
     postControl(sender, EnvelopeKind.RpcRequest, 19, { method: 'read', args: ['a'] });
@@ -144,7 +146,7 @@ describe('RealmPort observation', () => {
     const port = channel();
     const observations: TransportFrame[] = [];
     const bytes = new Uint8Array([3, 1, 4]);
-    port.observe({ next: (frame) => observations.push(frame) });
+    observePort(port, { next: (frame) => observations.push(frame) });
 
     port.postMessage({ bytes }, [bytes.buffer]);
 
@@ -171,7 +173,7 @@ describe('RealmPort observation', () => {
     const sender = new RealmPort(link);
     const receiver = new RealmPort(link);
     let delivered: unknown;
-    receiver.observe({
+    observePort(receiver, {
       next: (frame) => {
         for (const part of frame.parts) part.fill(0);
       },
@@ -197,7 +199,7 @@ describe('RealmPort observation', () => {
     };
     const port = new RealmPort(link);
     const observed: TransportFrame[] = [];
-    port.observe({ next: (frame) => observed.push(frame) });
+    observePort(port, { next: (frame) => observed.push(frame) });
     const bytes = new Uint8Array([2, 7, 1, 8]);
     const sourceParts = serialize({ bytes }, [bytes.buffer]);
 
@@ -231,11 +233,12 @@ describe('RealmPort observation', () => {
     const sender = new RealmPort(link);
     const receiver = new RealmPort(link);
     const order: string[] = [];
-    receiver._addControlHandler(() => {
+    addControlHandler(receiver, () => {
       order.push('live');
       return true;
     });
-    receiver._addControlHandler(
+    addControlHandler(
+      receiver,
       () => {
         order.push('interceptor');
         return true;

@@ -53,6 +53,7 @@
  * @internal
  */
 import { Pointer } from 'fino:ffi';
+import { arch } from 'internal:process';
 import { libc, errno, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP } from './ffi.ts';
 import type { SeccompPlan } from './plan.ts';
 import { syscallNumber } from './plan.ts';
@@ -83,12 +84,22 @@ export function seccompAvailable(): boolean {
 // BPF instruction classes / operations (Linux uapi/linux/bpf_common.h).
 const BPF_LD_W_ABS = 0x00 | 0x00 | 0x20;
 const BPF_JMP_JEQ_K = 0x05 | 0x10 | 0x00;
+const BPF_JMP_JGE_K = 0x05 | 0x30 | 0x00;
 const BPF_RET_K = 0x06 | 0x00;
 // seccomp return actions (Linux uapi/linux/seccomp.h).
 const SECCOMP_RET_ALLOW = 0x7fff0000;
 const SECCOMP_RET_ERRNO_EPERM = 0x00050000 | 1;
 const SECCOMP_RET_KILL_PROCESS = 0x80000000;
-interface Instruction {
+// struct seccomp_data field offsets (Linux uapi/linux/seccomp.h).
+const SECCOMP_DATA_NR_OFFSET = 0;
+const SECCOMP_DATA_ARCH_OFFSET = 4;
+// Linux audit architecture identifiers (uapi/linux/audit.h).
+export const AUDIT_ARCH_X86_64 = 0xc000003e;
+export const AUDIT_ARCH_AARCH64 = 0xc00000b7;
+// Linux x86_64 x32 ABI syscall flag (arch/x86/include/uapi/asm/unistd.h).
+export const X32_SYSCALL_BIT = 0x40000000;
+/** One classic BPF instruction in a compiled seccomp filter. @internal */
+export interface SeccompInstruction {
   code: number;
   jt: number;
   jf: number;
@@ -112,21 +123,64 @@ export interface PreparedSeccomp {
   /** Address of `prog`, captured before an address-space rlimit is installed. */
   progAddr: bigint;
 }
-function build(plan: SeccompPlan): Instruction[] {
-  const filters: Instruction[] = [{ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 }];
+function expectedAuditArch(targetArch: string): { auditArch: number; isX86_64: boolean } {
+  if (targetArch === 'x86_64' || targetArch === 'x64') {
+    return { auditArch: AUDIT_ARCH_X86_64, isX86_64: true };
+  }
+  if (targetArch === 'aarch64' || targetArch === 'arm64') {
+    return { auditArch: AUDIT_ARCH_AARCH64, isX86_64: false };
+  }
+  throw new Error(`unsupported architecture for seccomp filter: ${targetArch}`);
+}
+/**
+ * Compile `plan` into classic BPF instructions for `targetArch` (defaults to
+ * the host architecture), or `null` when `plan` is an inert default-allow or
+ * `none` plan.
+ *
+ * Always validates `seccomp_data.arch` (offset 4) before inspecting syscall
+ * numbers so foreign ABIs (such as x86 `int 0x80` on x86_64) cannot bypass
+ * syscall numbers, and on x86_64 additionally rejects any syscall number with
+ * `__X32_SYSCALL_BIT` (`nr >= 0x40000000`).
+ *
+ * @internal
+ */
+export function buildSeccompFilter(
+  plan: SeccompPlan,
+  targetArch: string = arch,
+): SeccompInstruction[] | null {
+  if (plan.defaultAction === 'none') return null;
+  if (plan.defaultAction === 'allow' && !plan.rules.some((rule) => rule.action === 'errno')) {
+    return null;
+  }
+  const { auditArch, isX86_64 } = expectedAuditArch(targetArch);
+  const mismatchAction =
+    plan.defaultAction === 'errno' ? SECCOMP_RET_ERRNO_EPERM : SECCOMP_RET_KILL_PROCESS;
+  const filters: SeccompInstruction[] = [
+    // Verify seccomp_data.arch matches host ABI before checking syscall numbers.
+    { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_ARCH_OFFSET },
+    { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: auditArch },
+    { code: BPF_RET_K, jt: 0, jf: 0, k: mismatchAction },
+    // Load seccomp_data.nr.
+    { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_NR_OFFSET },
+  ];
+  if (isX86_64) {
+    // Reject x32 ABI syscalls (and negative syscall numbers) on x86_64.
+    filters.push({ code: BPF_JMP_JGE_K, jt: 0, jf: 1, k: X32_SYSCALL_BIT });
+    filters.push({ code: BPF_RET_K, jt: 0, jf: 0, k: mismatchAction });
+  }
   if (plan.defaultAction === 'allow') {
     for (const rule of plan.rules) {
       if (rule.action !== 'errno') continue;
-      const nr = syscallNumber(rule.syscall);
+      const nr = syscallNumber(rule.syscall, targetArch);
       if (nr === undefined) throw new Error(`unsupported syscall in seccomp plan: ${rule.syscall}`);
       filters.push({ code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: nr });
       filters.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
     }
     filters.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
-  } else if (plan.defaultAction === 'kill' || plan.defaultAction === 'errno') {
+  } else {
     for (const rule of plan.rules) {
       if (rule.action !== 'allow') continue;
-      const nr = syscallNumber(rule.syscall);
+      const nr = syscallNumber(rule.syscall, targetArch);
       if (nr === undefined) throw new Error(`unsupported syscall in seccomp plan: ${rule.syscall}`);
       filters.push({ code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: nr });
       filters.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
@@ -137,8 +191,6 @@ function build(plan: SeccompPlan): Instruction[] {
       jf: 0,
       k: plan.defaultAction === 'kill' ? SECCOMP_RET_KILL_PROCESS : SECCOMP_RET_ERRNO_EPERM,
     });
-  } else {
-    filters.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
   }
   return filters;
 }
@@ -153,10 +205,8 @@ function build(plan: SeccompPlan): Instruction[] {
  * @internal
  */
 export function prepareSeccomp(plan: SeccompPlan): PreparedSeccomp | null {
-  const filters = build(plan);
-  // A lone load + default-allow return enforces nothing; don't install it.
-  if (filters.length <= 2 && plan.defaultAction !== 'kill' && plan.defaultAction !== 'errno')
-    return null;
+  const filters = buildSeccompFilter(plan);
+  if (filters === null) return null;
   const filterBuf = new ArrayBuffer(filters.length * 8);
   const view = new DataView(filterBuf);
   for (let i = 0; i < filters.length; i++) {

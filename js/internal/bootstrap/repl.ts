@@ -15,7 +15,7 @@
  * @internal
  */
 import { EnvelopeKind, type EnvelopeKindValue } from 'internal:realm/envelope';
-import type { RealmPort } from 'internal:realm/transport-port';
+import { addControlHandler, type RealmPort } from 'internal:realm/transport-port';
 import { isTerminated } from 'internal:realm-bridge';
 import type { ControlFrameQueue } from './child.ts';
 
@@ -40,7 +40,7 @@ export function startReplRealm(options: ReplBootstrapOptions): void {
   let evalQueue: ControlFrameQueue | undefined;
   if (port !== undefined) {
     port.start();
-    port._addControlHandler((envelope) => {
+    addControlHandler(port, (envelope) => {
       if (envelope.kind !== EnvelopeKind.Terminate) return false;
       replDone = true;
       return true;

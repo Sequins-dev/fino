@@ -186,8 +186,9 @@ export interface LandlockResult {
   /** True when a ruleset was created and applied to the process via `restrict_self`. */
   installed: boolean;
   /**
-   * True when at least one readonly or writable path was supplied, so read (and
-   * for writable subtrees, write) access is now confined to those subtrees.
+   * True when a filesystem policy object was supplied (even with empty path
+   * lists), so read and write access is confined strictly to the listed
+   * subtrees (or denied altogether when both lists are empty).
    */
   fsConfined: boolean;
   /**
@@ -277,13 +278,42 @@ function addPathBeneathRule(rulesetFd: number, path: string, access: bigint): vo
     libc.symbols.close(fd);
   }
 }
+/** Pure Landlock confinement plan derived from a sandbox policy. @internal */
+export interface LandlockPlan {
+  fsConfined: boolean;
+  execScoped: boolean;
+  readonly: string[];
+  writable: string[];
+  allowedBinaries: string[];
+}
+/**
+ * Derive Landlock confinement flags and path lists from `filesystem` and
+ * `process` policy. An explicit `filesystem` object with empty lists still
+ * confines filesystem access (installing a ruleset with zero path rules),
+ * whereas `filesystem === undefined` leaves filesystem access unconstrained.
+ *
+ * @internal
+ */
+export function planLandlock(
+  filesystem: FilesystemPolicy | undefined,
+  process: ProcessPolicy | undefined,
+): LandlockPlan {
+  const readonly = filesystem?.readonly ?? [];
+  const writable = filesystem?.writable ?? [];
+  const fsConfined = filesystem !== undefined;
+  const allowedBinaries = process?.allowedBinaries ?? [];
+  const execScoped = process?.allowExec === false || allowedBinaries.length > 0;
+  return { fsConfined, execScoped, readonly, writable, allowedBinaries };
+}
 /**
  * Applies the filesystem and execute policy as a Landlock ruleset on the calling
  * process, returning a {@link LandlockResult} describing what was confined.
  *
  * The `filesystem` argument supplies readonly and writable path subtrees; when
- * omitted or empty, no filesystem access is restricted. The `process` argument
- * drives execute scoping, which engages when `allowExec === false` or
+ * omitted (`undefined`), no filesystem access is restricted. When `filesystem`
+ * is provided with empty lists, an empty filesystem ruleset is still created
+ * and enforced so all filesystem reads and writes are denied. The `process`
+ * argument drives execute scoping, which engages when `allowExec === false` or
  * `allowedBinaries` is non-empty. The `initialBinary` is the target's own path
  * and is always granted execute so the launcher's `execve` of it — performed
  * after `restrict_self` — still succeeds.
@@ -325,11 +355,10 @@ export function installLandlock(
   process: ProcessPolicy | undefined,
   initialBinary: string,
 ): LandlockResult {
-  const readonly = filesystem?.readonly ?? [];
-  const writable = filesystem?.writable ?? [];
-  const fsConfined = readonly.length > 0 || writable.length > 0;
-  const allowedBinaries = process?.allowedBinaries ?? [];
-  const execScoped = process?.allowExec === false || allowedBinaries.length > 0;
+  const { fsConfined, execScoped, readonly, writable, allowedBinaries } = planLandlock(
+    filesystem,
+    process,
+  );
   if (!fsConfined && !execScoped) return NOT_INSTALLED;
   const abi = landlockAbi();
   if (abi === 0) throw new Error('landlock: LSM not available');

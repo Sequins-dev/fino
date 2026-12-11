@@ -6,7 +6,7 @@
 import { describe, it } from 'fino:test/test';
 import { DiskFileSystem } from 'fino:file';
 import { Realm } from 'fino:realm';
-import { BaseTransportPort, postControl } from 'internal:realm/transport-port';
+import { addControlHandler, BaseTransportPort, postControl } from 'internal:realm/transport-port';
 import { EnvelopeKind } from 'internal:realm/envelope';
 import { FacadeHandle, FacadeRpcServer, RpcClient, RpcServer } from 'internal:realm/rpc';
 import { callRealmPort } from 'internal:realm/drivers/contract';
@@ -178,7 +178,7 @@ describe('callRealmPort settled guard & exit-race', () => {
     let lateClaimed = false;
     // Register a trailing spy handler: if callRealmPort detached properly, a
     // late CallResult reaches this spy instead of being swallowed.
-    const removeSpy = parentPort._addControlHandler((env) => {
+    const removeSpy = addControlHandler(parentPort, (env) => {
       if (env.kind === EnvelopeKind.CallResult) {
         lateClaimed = true;
         return true;
@@ -211,7 +211,7 @@ describe('callRealmPort settled guard & exit-race', () => {
     const exit = Promise.withResolvers<void>();
     let resultCount = 0;
 
-    childPort._addControlHandler((env) => {
+    addControlHandler(childPort, (env) => {
       if (env.kind === EnvelopeKind.Call) {
         postControl(childPort, EnvelopeKind.CallResult, 0, 'ok-value');
         return true;

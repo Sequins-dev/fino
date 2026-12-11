@@ -9,11 +9,9 @@
  *
  * @internal
  */
-import { JSONParse } from 'internal:primordials';
 import { EnvelopeKind, type Envelope, type EnvelopeKindValue } from 'internal:realm/envelope';
-import { postControl, type RealmPort } from 'internal:realm/transport-port';
+import { addControlHandler, postControl, type RealmPort } from 'internal:realm/transport-port';
 import { runtimeTracingTopic } from 'internal:diagnostics';
-import * as realmBridge from 'internal:realm-bridge';
 import {
   getLoadedFsPaths,
   getWatchMode,
@@ -74,7 +72,7 @@ export function startChildRealm(options: ChildBootstrapOptions): void {
   let callQueue: ControlFrameQueue | undefined;
   if (port !== undefined) {
     port.start();
-    port._addControlHandler((envelope) => {
+    addControlHandler(port, (envelope) => {
       if (envelope.kind !== EnvelopeKind.Terminate) return false;
       childDone = true;
       externalTerminate = true;
@@ -85,10 +83,11 @@ export function startChildRealm(options: ChildBootstrapOptions): void {
 
   // CLI OTel providers are context-scoped, so the spawner cannot install them
   // across the realm boundary - the child must wrap its own entry import.
-  // Runtime bootstrap metadata carries the endpoint without using user data.
+  // Runtime bootstrap metadata carries the endpoint exclusively over the
+  // privileged bootstrapData channel, never from untrusted RealmOptions.data.
   async function loadChildEntry(): Promise<{ default?: unknown }> {
     const sandboxPolicy = bootstrapData?.sandbox;
-    let cliOtel = bootstrapData?.cliOtel;
+    const cliOtel = bootstrapData?.cliOtel;
     const deterministic = bootstrapData?.deterministic;
     if (deterministic !== undefined) {
       const { installDeterministicEffects } =
@@ -100,13 +99,6 @@ export function startChildRealm(options: ChildBootstrapOptions): void {
       installSandboxRealmPolicy(
         sandboxPolicy as import('../security/sandbox/plan.ts').SandboxPolicy,
       );
-    }
-    const getRealmData = (realmBridge as { getRealmData?: () => string | undefined }).getRealmData;
-    const raw = getRealmData?.();
-    if (sandboxPolicy === undefined && cliOtel === undefined && raw !== undefined) {
-      try {
-        cliOtel = (JSONParse(raw) as { cliOtel?: typeof cliOtel }).cliOtel;
-      } catch {}
     }
     if (cliOtel && typeof cliOtel.endpoint === 'string' && cliOtel.endpoint) {
       const { createCliOtelRuntime } = await import('internal:opentelemetry/bootstrap');

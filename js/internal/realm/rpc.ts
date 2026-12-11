@@ -4,7 +4,7 @@
  *
  * Breaks the former circular dependency between `internal:realm/transport-port`
  * and `internal:parent-rpc`: `RpcClient` binds to any controllable port via
- * `_addControlHandler()` rather than `BaseTransportPort` hardcoding imports of
+ * `addControlHandler()` rather than `BaseTransportPort` hardcoding imports of
  * `internal:parent-rpc`. `RpcServer` and `FacadeRpcServer` encapsulate the
  * parent-side handler registry and write-stream channel table in cohesive
  * per-port instances.
@@ -18,7 +18,7 @@
  */
 import { nativeSend } from 'internal:thread-port';
 import { encodeEnvelope, EnvelopeKind, type Envelope } from 'internal:realm/envelope';
-import { hasControlChannel, postControl } from 'internal:realm/transport-port';
+import { addControlHandler, hasControlChannel, postControl } from 'internal:realm/transport-port';
 import { serialize } from 'internal:serializer';
 import { UnboundedChannel } from 'internal:stream';
 import { runtimeTracingTopic, sanitizeTraceCarrier } from 'internal:diagnostics';
@@ -27,10 +27,6 @@ import { WeakMapCtor, WeakMapPrototypeGet, WeakMapPrototypeSet } from 'internal:
 
 /** Controllable port surface accepted by `RpcClient` and `RpcServer`. @internal */
 export interface ControllablePort {
-  _addControlHandler(
-    handler: (envelope: Envelope, value: unknown) => boolean,
-    options?: { first?: boolean },
-  ): () => void;
   start?(): void;
 }
 
@@ -68,11 +64,7 @@ function isAsyncIterable(v: unknown): v is AsyncIterable<unknown> {
 }
 
 function isControllablePort(port: unknown): port is ControllablePort {
-  return (
-    typeof port === 'object' &&
-    port !== null &&
-    typeof (port as { _addControlHandler?: unknown })._addControlHandler === 'function'
-  );
+  return hasControlChannel(port);
 }
 
 function requestPayload(
@@ -235,7 +227,7 @@ export class WriteSink {
 }
 
 // ---------------------------------------------------------------------------
-// RpcClient — child-side RPC client bound via _addControlHandler
+// RpcClient — child-side RPC client bound via addControlHandler
 // ---------------------------------------------------------------------------
 /**
  * Options for constructing an `RpcClient`.
@@ -254,7 +246,7 @@ export interface RpcClientOptions {
  * write streams (`WriteSink`), opaque `FacadeHandle` proxies, and deterministic
  * response-latency scheduling.
  *
- * Binds to its transport port via `_addControlHandler()` so
+ * Binds to its transport port via `addControlHandler()` so
  * `internal:realm/transport-port` has no dependency on RPC logic.
  *
  * @internal
@@ -270,6 +262,7 @@ export class RpcClient {
   readonly #streamDelays = new Map<number, Promise<void>>();
   readonly #attachedPorts = new WeakSet<object>();
   readonly #explicitPort: ControllablePort | undefined;
+  #primaryPort: ControllablePort | undefined;
   readonly #customSender: RpcControlSender | undefined;
   #responseDelay: (() => Promise<void>) | null = null;
 
@@ -282,7 +275,7 @@ export class RpcClient {
   }
 
   /**
-   * Attach this client's response dispatcher to `port` via `_addControlHandler`.
+   * Attach this client's response dispatcher to `port` via `addControlHandler`.
    *
    * Returns a detach callback. Calling `attach()` repeatedly on the same port
    * while still attached is idempotent.
@@ -290,11 +283,13 @@ export class RpcClient {
   attach(port: ControllablePort): () => void {
     if (this.#attachedPorts.has(port)) return () => {};
     this.#attachedPorts.add(port);
-    const remove = port._addControlHandler((envelope, value) =>
+    this.#primaryPort ??= port;
+    const remove = addControlHandler(port, (envelope, value) =>
       this.handleControl(envelope, value),
     );
     return () => {
       this.#attachedPorts.delete(port);
+      if (this.#primaryPort === port) this.#primaryPort = undefined;
       remove();
     };
   }
@@ -369,9 +364,10 @@ export class RpcClient {
       this.#customSender(kind, reqId, payload);
       return;
     }
-    const port = this.#explicitPort ?? (globalThis as Record<string, unknown>).realmPort;
+    const port =
+      this.#explicitPort ?? this.#primaryPort ?? (globalThis as Record<string, unknown>).realmPort;
     if (hasControlChannel(port)) {
-      if (isControllablePort(port)) this.attach(port);
+      this.attach(port);
       postControl(port, kind, reqId, payload);
       return;
     }
@@ -571,7 +567,7 @@ export class RpcServer {
         if (hasControlChannel(port)) postControl(port, kind, correlation, message);
       });
     if (isControllablePort(port)) {
-      this.#detach = port._addControlHandler((envelope, value) =>
+      this.#detach = addControlHandler(port, (envelope, value) =>
         this.handleControl(envelope, value),
       );
     }
