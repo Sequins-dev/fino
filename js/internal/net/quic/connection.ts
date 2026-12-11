@@ -2734,9 +2734,12 @@ export class QuicConnection extends EventTarget {
             }
             if (n === NGTCP2_ERR_STREAM_NOT_FOUND || n === NGTCP2_ERR_STREAM_SHUT_WR) {
               this.#dropPendingWrites(pending.streamId);
-              this.#streams
-                .get(pending.streamId)
-                ?.[quicStreamInternals.stopSendingFromConnection](0);
+              const stream = this.#streams.get(pending.streamId);
+              if (n === NGTCP2_ERR_STREAM_SHUT_WR) {
+                stream?.[quicStreamInternals.stopSendingFromConnection](0);
+              } else {
+                stream?.[quicStreamInternals.closeFromConnection]();
+              }
               if (coalescing || this.#pendingWrites.length > 0) continue;
               break;
             }
