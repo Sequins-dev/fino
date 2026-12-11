@@ -691,6 +691,9 @@
       "internal:collections/min-heap": [
         "./js/internal/collections/min-heap.ts"
       ],
+      "internal:collections/ring-queue": [
+        "./js/internal/collections/ring-queue.ts"
+      ],
       "internal:commands/bench": [
         "./js/commands/bench.ts"
       ],
@@ -771,6 +774,9 @@
       ],
       "internal:concurrency/pool": [
         "./js/internal/concurrency/pool.ts"
+      ],
+      "internal:concurrency/serial-queue": [
+        "./js/internal/concurrency/serial-queue.ts"
       ],
       "internal:concurrent-task-channel": [
         "./js/internal/concurrent-task-channel.ts"

@@ -513,7 +513,10 @@ export class Socket {
       shutdown(fd, SHUT_WR);
       onBothClosed();
     };
-    return [new FdReader(fd, onReadClose), new FdWriter(fd, onWriteClose)];
+    return [
+      new FdReader(fd, onReadClose, { readBeforeReady: true }),
+      new FdWriter(fd, onWriteClose),
+    ];
   }
 
   /**

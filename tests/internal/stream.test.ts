@@ -1772,3 +1772,93 @@ describe('ReadAhead', () => {
     t.equal(scripted.cancelled, null);
   });
 });
+
+describe('PERF-1 stream fast paths', () => {
+  it('FdReader { readBeforeReady: true } skips fcntl/fstat probes and honors EINTR/abort/close', async (t) => {
+    let fcntlCalls = 0;
+    let fstatCalls = 0;
+    let readCalls = 0;
+    const EINTR = 4;
+    let lastErrno = 0;
+    const io = {
+      symbols: {
+        fcntl() {
+          fcntlCalls++;
+          return 0;
+        },
+        fstat() {
+          fstatCalls++;
+          return 0;
+        },
+        read(_fd: number, buffer: Uint8Array) {
+          readCalls++;
+          if (readCalls === 1) {
+            lastErrno = EINTR;
+            return -1;
+          }
+          if (readCalls === 2) {
+            buffer[0] = 65;
+            buffer[1] = 66;
+            return 2;
+          }
+          return 0;
+        },
+      },
+      errno: () => lastErrno,
+    };
+
+    const reader = new FdReader(10, () => {}, io, { readBeforeReady: true });
+    t.equal(fcntlCalls, 0, 'readBeforeReady option skips fcntl');
+    t.equal(fstatCalls, 0, 'readBeforeReady option skips fstat');
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('pre-aborted'));
+    await t.rejects(() => reader.read({ signal: preAborted.signal }), /pre-aborted/);
+    t.equal(readCalls, 0, 'pre-aborted signal rejects before read(2)');
+
+    const first = await reader.read();
+    t.equal(first.done, false);
+    t.deepEqual([...first.value!], [65, 66], 'EINTR retried transparently');
+    t.equal(readCalls, 2);
+
+    const eof = await reader.read();
+    t.equal(eof.done, true);
+    await reader.close();
+  });
+
+  it('BufferedBytesWriter uncontended small writes coalesce synchronously without extra Promises', async (t) => {
+    const flushed: Uint8Array[] = [];
+    const gate = Promise.withResolvers<void>();
+    let blockNextFlush = false;
+    class TestBufferedWriter extends BufferedBytesWriter {
+      protected async doFlush(buf: Uint8Array): Promise<void> {
+        flushed.push(buf.slice());
+        if (blockNextFlush) {
+          blockNextFlush = false;
+          await gate.promise;
+        }
+      }
+    }
+
+    const writer = new TestBufferedWriter(() => {}, 16);
+    const p1 = writer.write(new Uint8Array([1, 2, 3]));
+    const p2 = writer.write(new Uint8Array([4, 5, 6]));
+    const p3 = writer.writev([new Uint8Array([7]), new Uint8Array([8, 9])]);
+    t.equal(p1, p2, 'uncontended coalesced writes share the pre-resolved Promise');
+    t.equal(p2, p3, 'uncontended coalesced writev shares the pre-resolved Promise');
+    t.equal(flushed.length, 0, 'small writes stayed in coalesce buffer');
+
+    // Trigger a blocking flush, then verify contended writes queue strictly behind it.
+    blockNextFlush = true;
+    const f1 = writer.flush();
+    const wAfter = writer.write(new Uint8Array([10, 11]));
+    t.notEqual(wAfter, p1, 'contended write waits behind in-flight flush');
+    gate.resolve();
+    await Promise.all([f1, wAfter]);
+    await writer.close();
+
+    t.equal(flushed.length, 2);
+    t.deepEqual([...flushed[0]!], [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    t.deepEqual([...flushed[1]!], [10, 11]);
+  });
+});

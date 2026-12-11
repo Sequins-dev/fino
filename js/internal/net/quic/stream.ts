@@ -75,6 +75,7 @@ export class QuicStream extends EventTarget {
   #incomingOffset = 0;
   #incomingFinOffset: number | null = null;
   #readStopped = false;
+  #writeStopped = false;
   #closed = false;
   #readable: ReadableStream<Uint8Array> | null = null;
   #writable: WritableStream<Uint8Array> | null = null;
@@ -437,11 +438,11 @@ export class QuicStream extends EventTarget {
     );
   }
   [quicStreamInternals.stopSendingFromConnection](errorCode: number): void {
+    this.#writeStopped = true;
     this.writer[quicBytesWriterInternals.closeFromStopSending]();
     deferAfterNativeCallback(() =>
       this.dispatchEvent(new QuicStopSendingEvent('stopsending', { errorCode })),
     );
-    this.#maybeClose();
   }
   [quicStreamInternals.stopSendingSentFromConnection](errorCode: number): void {
     deferAfterNativeCallback(() =>
@@ -487,6 +488,7 @@ export class QuicStream extends EventTarget {
     return this.#incomingFinOffset !== null && this.#incomingOffset >= this.#incomingFinOffset;
   }
   #maybeClose(): void {
+    if (this.#writeStopped) return;
     const readClosed = !this.#readableSide || this.reader.closed || this.#readEofConsumed();
     const writeClosed = !this.#writableSide || this.writer.closed;
     if (readClosed && writeClosed) this.#finish();

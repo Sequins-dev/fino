@@ -63,6 +63,7 @@
  * WHATWG Streams specification: https://streams.spec.whatwg.org/
  */
 import { Writer } from '../internal/stream.ts';
+import { RingQueue } from 'internal:collections/ring-queue';
 import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
 import { AbortController } from './abort.ts';
 // ---------------------------------------------------------------------------
@@ -134,11 +135,11 @@ interface ReadableStreamState {
   _iter?: AsyncIterator<any>;
   // source-kind fields
   underlyingSource?: any;
-  queue?: QueueEntry[];
+  queue?: RingQueue<QueueEntry>;
   queueTotalSize?: number;
-  pendingReads?: PendingReadRequest[];
-  pendingByob?: PullIntoDescriptor[];
-  demandCallbacks?: Array<() => void>;
+  pendingReads?: RingQueue<PendingReadRequest>;
+  pendingByob?: RingQueue<PullIntoDescriptor>;
+  demandCallbacks?: RingQueue<() => void>;
   pulling?: boolean;
   pullAgain?: boolean;
   started?: boolean;
@@ -166,7 +167,7 @@ interface WritableStreamState {
   sink?: any;
   // sink-kind fields
   underlyingSink?: any;
-  pendingWrites?: PendingWriteRequest[];
+  pendingWrites?: RingQueue<PendingWriteRequest>;
   writing?: boolean;
   highWaterMark?: number;
   sizeAlgorithm?: ((chunk: any) => number) | null;
@@ -213,6 +214,20 @@ const _byteLengthQueuingStrategySize = {
     return chunk.byteLength;
   },
 }.size;
+class ReadResultBox<T = any> {
+  done: boolean;
+  value: T;
+  constructor(done: boolean, value: T) {
+    this.done = done;
+    this.value = value;
+  }
+}
+Object.defineProperty(ReadResultBox.prototype, 'then', {
+  value: undefined,
+  enumerable: false,
+  configurable: true,
+  writable: true,
+});
 function _streamReadResult(
   done: boolean,
   value: any,
@@ -220,13 +235,7 @@ function _streamReadResult(
   done: boolean;
   value: any;
 } {
-  const result = Object.create(null) as {
-    done: boolean;
-    value: any;
-  };
-  result.done = done;
-  result.value = value;
-  return result;
+  return new ReadResultBox(done, value);
 }
 function _publicReadResult(
   done: boolean,
@@ -235,22 +244,12 @@ function _publicReadResult(
   done: boolean;
   value: any;
 } {
-  const result = {
-    done,
-    value,
-  };
-  Object.defineProperty(result, 'then', {
-    value: undefined,
-    enumerable: false,
-    configurable: true,
-    writable: true,
-  });
-  return result;
+  return new ReadResultBox(done, value);
 }
-function _waitAllVoid(promises: Promise<void>[]): Promise<void> {
-  if (promises.length === 0) return Promise.resolve();
+function _waitAllVoid(promises: Set<Promise<void>>): Promise<void> {
+  if (promises.size === 0) return Promise.resolve();
   return new Promise<void>(function waitForAll(resolve, reject) {
-    let remaining = promises.length;
+    let remaining = promises.size;
     for (const promise of promises) {
       promise.then(function oneDone() {
         remaining--;
@@ -315,7 +314,7 @@ function _byteStreamViewDetached(view: ArrayBufferView): boolean {
 // Channel — promise-based async-iterable queue (used by TransformStream)
 // ---------------------------------------------------------------------------
 function createChannel(): Channel {
-  const queue: any[] = [];
+  const queue = new RingQueue<any>();
   let pending: {
     resolve: (r: { done: boolean; value: any }) => void;
     reject: (e: unknown) => void;
@@ -581,8 +580,9 @@ function _rsMarkErrored(s: ReadableStreamState, e: unknown): void {
   s.state = 'errored';
   s.storedError = e;
   s.closedReject?.(e);
-  if (s.errorWaiters) {
-    while (s.errorWaiters.length > 0) s.errorWaiters.shift()!(e);
+  if (s.errorWaiters && s.errorWaiters.length > 0) {
+    const waiters = s.errorWaiters.splice(0);
+    for (let i = 0; i < waiters.length; i++) waiters[i]!(e);
   }
   if (s.pendingReads) {
     while (s.pendingReads.length > 0) s.pendingReads.shift()!.reject(e);
@@ -595,20 +595,13 @@ function _rsMarkErrored(s: ReadableStreamState, e: unknown): void {
     }
   }
 }
-function _rsErrorPromise(s: ReadableStreamState): Promise<never> {
-  if (s.state === 'errored') return Promise.reject(s.storedError);
-  return new Promise<never>(function waitForReadableError(_, reject) {
-    if (!s.errorWaiters) s.errorWaiters = [];
-    s.errorWaiters.push(reject);
-  });
-}
 function _rsCancel(s: ReadableStreamState, reason: unknown): Promise<void> {
   s.disturbed = true;
   if (s.state === 'closed') return Promise.resolve();
   if (s.state === 'errored') return Promise.reject(s.storedError);
   // Clear any queued data
   if (s.queue) {
-    s.queue.length = 0;
+    s.queue.clear();
     s.queueTotalSize = 0;
   }
   _rsMarkClosed(s);
@@ -772,7 +765,7 @@ function _rsByobFillFromQueue(
   const dest = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   let bytesFilled = 0;
   while (bytesFilled < view.byteLength && s.queue!.length > 0) {
-    const entry = s.queue![0]!;
+    const entry = s.queue!.peek()!;
     const available = entry.value.byteLength;
     const needed = view.byteLength - bytesFilled;
     const toCopy = Math.min(available, needed);
@@ -977,7 +970,7 @@ export class ReadableByteStreamController {
     const s = _rbc.get(this);
     if (!s) throw new TypeError('ReadableByteStreamController receiver expected');
     if (!s.pendingByob || s.pendingByob.length === 0) return null;
-    const desc = s.pendingByob[0]!;
+    const desc = s.pendingByob.peek()!;
     if (!desc.request)
       desc.request = new ReadableStreamBYOBRequest(_byobRequestCtorToken, this, desc);
     return desc.request;
@@ -1020,7 +1013,7 @@ export class ReadableByteStreamController {
     let offset = 0;
     const byobCompletions: Array<() => void> = [];
     while (offset < bytes.length && s.pendingByob!.length > 0) {
-      const desc = s.pendingByob![0]!;
+      const desc = s.pendingByob!.peek()!;
       if (_byteStreamViewDetached(desc.view)) throw new TypeError('BYOB request view is detached');
       const available = bytes.length - offset;
       const needed = desc.view.byteLength - desc.bytesFilled;
@@ -1042,7 +1035,7 @@ export class ReadableByteStreamController {
         });
       }
     }
-    while (byobCompletions.length > 0) byobCompletions.shift()!();
+    for (let i = 0; i < byobCompletions.length; i++) byobCompletions[i]!();
     // Fill pending default (non-BYOB) reads
     if (offset < bytes.length && s.pendingReads!.length > 0) {
       const remaining = bytes.slice(offset);
@@ -1107,7 +1100,7 @@ export class ReadableByteStreamController {
   _byobRespond(bytesWritten: number, view: ArrayBufferView) {
     const s = _rbc.get(this)!;
     if (!s.pendingByob || s.pendingByob.length === 0) return;
-    const desc = s.pendingByob[0]!;
+    const desc = s.pendingByob.peek()!;
     if (_byteStreamViewDetached(desc.view)) throw new TypeError('BYOB request view is detached');
     desc.bytesFilled += bytesWritten;
     desc.request = null;
@@ -1143,7 +1136,7 @@ export class ReadableByteStreamController {
   _byobRespondWithNewView(view: ArrayBufferView) {
     const s = _rbc.get(this)!;
     if (!s.pendingByob || s.pendingByob.length === 0) return;
-    const desc = s.pendingByob[0]!;
+    const desc = s.pendingByob.peek()!;
     const current = desc.view;
     if (_byteStreamViewDetached(current) || _byteStreamViewDetached(view)) {
       throw new TypeError('BYOB request view is detached');
@@ -1318,10 +1311,10 @@ export class ReadableStream {
     if (isByteStream) {
       s = _rsMakeState('source', {
         underlyingSource: src,
-        queue: [],
+        queue: new RingQueue<QueueEntry>(),
         queueTotalSize: 0,
-        pendingReads: [],
-        pendingByob: [],
+        pendingReads: new RingQueue<PendingReadRequest>(),
+        pendingByob: new RingQueue<PullIntoDescriptor>(),
         pulling: false,
         pullAgain: false,
         started: false,
@@ -1340,11 +1333,11 @@ export class ReadableStream {
     } else {
       s = _rsMakeState('source', {
         underlyingSource: src,
-        queue: [],
+        queue: new RingQueue<QueueEntry>(),
         queueTotalSize: 0,
-        pendingReads: [],
-        pendingByob: [],
-        demandCallbacks: [],
+        pendingReads: new RingQueue<PendingReadRequest>(),
+        pendingByob: new RingQueue<PullIntoDescriptor>(),
+        demandCallbacks: new RingQueue<() => void>(),
         pulling: false,
         pullAgain: false,
         started: false,
@@ -1605,68 +1598,59 @@ export class ReadableStream {
         this.reason = reason;
       }
     }
-    const backpressureCleanup: { fn: (() => void) | null } = { fn: null };
+    let bpResolve: (() => void) | null = null;
+    let bpReject: ((reason: unknown) => void) | null = null;
+    const onSourceError = () => {
+      if (bpResolve !== null) {
+        const resolve = bpResolve;
+        bpResolve = null;
+        bpReject = null;
+        resolve();
+      }
+    };
+    const onDestinationError = (reason: unknown) => {
+      if (bpReject !== null) {
+        const reject = bpReject;
+        bpResolve = null;
+        bpReject = null;
+        reject(new PipeDestinationError(reason));
+      }
+    };
+    // Register error watchers once for the full pipeTo() lifetime.
+    (src.errorWaiters ??= []).push(onSourceError);
+    (dst.errorWaiters ??= []).push(onDestinationError);
     const pump = async () => {
       const writePromises = new Set<Promise<void>>();
       let hasWriteError = false;
       let writeErrorReason: unknown;
       const waitPendingWrites = async () => {
         while (writePromises.size > 0) {
-          await _waitAllVoid(Array.from(writePromises));
+          await _waitAllVoid(writePromises);
         }
         if (hasWriteError) throw writeErrorReason;
       };
-      const waitForWritableDemand = async () => {
-        const desiredSize = _wsDesiredSize(dst);
-        if (desiredSize === null) throw new PipeDestinationError(dst.storedError);
-        if (desiredSize <= 0) {
-          if (src.state !== 'errored' && dst.state !== 'errored') {
-            await new Promise<void>(function waitBackpressure(resolve, reject) {
-              let settled = false;
-              const onSourceError = () => {
-                if (settled) return;
-                settled = true;
-                cleanup();
-                resolve();
-              };
-              const onDestinationError = (reason: unknown) => {
-                if (settled) return;
-                settled = true;
-                cleanup();
-                reject(new PipeDestinationError(reason));
-              };
-              const cleanup = () => {
-                if (backpressureCleanup.fn === cleanup) backpressureCleanup.fn = null;
-                if (src.errorWaiters) {
-                  const i = src.errorWaiters.indexOf(onSourceError);
-                  if (i !== -1) src.errorWaiters.splice(i, 1);
-                }
-                if (dst.errorWaiters) {
-                  const i = dst.errorWaiters.indexOf(onDestinationError);
-                  if (i !== -1) dst.errorWaiters.splice(i, 1);
-                }
-              };
-              backpressureCleanup.fn = cleanup;
-              if (!src.errorWaiters) src.errorWaiters = [];
-              src.errorWaiters.push(onSourceError);
-              if (!dst.errorWaiters) dst.errorWaiters = [];
-              dst.errorWaiters.push(onDestinationError);
-              dst.readyPromise.then(
-                function onReady() {
-                  if (settled) return;
-                  settled = true;
-                  cleanup();
+      const waitForWritableDemand = async (desiredSize: number) => {
+        if (desiredSize <= 0 && src.state !== 'errored' && dst.state !== 'errored') {
+          await new Promise<void>(function waitBackpressure(resolve, reject) {
+            bpResolve = resolve;
+            bpReject = reject;
+            dst.readyPromise.then(
+              function onReady() {
+                if (bpResolve === resolve) {
+                  bpResolve = null;
+                  bpReject = null;
                   resolve();
-                },
-                function onReadyRejected(reason) {
-                  if (settled) return;
-                  settled = true;
-                  cleanup();
+                }
+              },
+              function onReadyRejected(reason) {
+                if (bpReject === reject) {
+                  bpResolve = null;
+                  bpReject = null;
                   reject(new PipeDestinationError(reason));
-                },
-              );
-            });
-          }
+                }
+              },
+            );
+          });
         }
         if (dst.state === 'errored') throw new PipeDestinationError(dst.storedError);
         if (src.state === 'errored') {
@@ -1677,21 +1661,27 @@ export class ReadableStream {
         }
       };
       while (true) {
-        await waitForWritableDemand();
+        const desiredSize = _wsDesiredSize(dst);
+        if (desiredSize === null) throw new PipeDestinationError(dst.storedError);
+        if (desiredSize <= 0 || src.state === 'errored' || dst.state === 'errored') {
+          await waitForWritableDemand(desiredSize);
+        }
         const { done, value } = await _rsNextChunk(src);
         if (done) break;
         const writePromise = _wsWriteInternal(dst, value);
         writePromises.add(writePromise);
-        writePromise
-          .catch(function observePipeWriteError(reason) {
+        writePromise.then(
+          function releasePipeWritePromise() {
+            writePromises.delete(writePromise);
+          },
+          function observePipeWriteError(reason) {
             if (!hasWriteError) {
               hasWriteError = true;
               writeErrorReason = reason;
             }
-          })
-          .finally(function releasePipeWritePromise() {
             writePromises.delete(writePromise);
-          });
+          },
+        );
       }
       await waitPendingWrites().catch(function convertPipeWriteError(reason) {
         throw new PipeDestinationError(reason);
@@ -1712,7 +1702,16 @@ export class ReadableStream {
       if (!preventCancel) await _rsCancel(src, e).catch(function swallowCancelErr() {});
       throw e;
     } finally {
-      backpressureCleanup.fn?.();
+      bpResolve = null;
+      bpReject = null;
+      if (src.errorWaiters) {
+        const idx = src.errorWaiters.indexOf(onSourceError);
+        if (idx !== -1) src.errorWaiters.splice(idx, 1);
+      }
+      if (dst.errorWaiters) {
+        const idx = dst.errorWaiters.indexOf(onDestinationError);
+        if (idx !== -1) dst.errorWaiters.splice(idx, 1);
+      }
       src.locked = false;
       dst.locked = false;
       if (abortListener && signal) signal.removeEventListener('abort', abortListener);
@@ -2315,8 +2314,9 @@ function _wsError(s: WritableStreamState, reason: unknown): void {
     while (s.pendingWrites.length > 0) s.pendingWrites.shift()!.reject(reason);
   }
   s.closedReject?.(reason);
-  if (s.errorWaiters) {
-    while (s.errorWaiters.length > 0) s.errorWaiters.shift()!(reason);
+  if (s.errorWaiters && s.errorWaiters.length > 0) {
+    const waiters = s.errorWaiters.splice(0);
+    for (let i = 0; i < waiters.length; i++) waiters[i]!(reason);
   }
   if (s.readyReject) {
     s.readyReject(reason);
@@ -2326,13 +2326,6 @@ function _wsError(s: WritableStreamState, reason: unknown): void {
     s.readyPromise = Promise.reject(reason);
     s.readyPromise.catch(function observeErroredReady() {});
   }
-}
-function _wsErrorPromise(s: WritableStreamState): Promise<never> {
-  if (s.state === 'errored') return Promise.reject(s.storedError);
-  return new Promise<never>(function waitForWritableError(_, reject) {
-    if (!s.errorWaiters) s.errorWaiters = [];
-    s.errorWaiters.push(reject);
-  });
 }
 function _wsAbort(s: WritableStreamState, reason: unknown): Promise<void> {
   if (s.state === 'closed' || s.state === 'errored') return Promise.resolve();
@@ -2608,7 +2601,7 @@ export class WritableStream {
     const { highWaterMark, sizeAlgorithm } = _extractStrategy(queuingStrategy, 1);
     const s = _wsMakeState('sink', {
       underlyingSink: sinkAlgorithms,
-      pendingWrites: [],
+      pendingWrites: new RingQueue<PendingWriteRequest>(),
       writing: false,
       highWaterMark,
       sizeAlgorithm,
@@ -3065,7 +3058,7 @@ export class TransformStream {
     let cancelOverride: unknown;
     let hasCancelOverride = false;
     let readableState: ReadableStreamState | undefined;
-    const backpressureWaiters: Array<() => void> = [];
+    const backpressureWaiters = new RingQueue<() => void>();
     controller._setErrorAlgorithm(function transformControllerErrored(reason) {
       controllerErrored = true;
       controllerErrorReason = reason;

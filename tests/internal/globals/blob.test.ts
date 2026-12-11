@@ -676,4 +676,39 @@ describe('FileReader', () => {
     await bomDone;
     t.equal(bom.result, 'hi', 'UTF-16LE BOM');
   });
+
+  it('Blob.slice uses zero-copy for large slices and copies tiny slices to avoid buffer pinning', async (t) => {
+    const { Blob: InternalBlob, _getBlobBytes } = await import('internal:globals/blob');
+    const data = new Uint8Array(1024);
+    for (let i = 0; i < data.length; i++) data[i] = i & 0xff;
+    const blob = new InternalBlob([data]);
+    const backing = _getBlobBytes(blob).buffer;
+
+    // >= 25% slice shares backing ArrayBuffer (zero-copy).
+    const half = blob.slice(128, 640);
+    t.equal(half.size, 512);
+    t.equal(_getBlobBytes(half).buffer, backing, '>= 25% slice shares backing ArrayBuffer');
+    const halfBytes = await half.bytes();
+    t.equal(halfBytes[0], 128);
+    t.equal(halfBytes[511], 639 & 0xff);
+    // Mutating caller-facing bytes() / arrayBuffer() never mutates the Blob.
+    halfBytes[0] = 0;
+    t.equal((await half.bytes())[0], 128, 'zero-copy slice stays immutable');
+    const halfAb = new Uint8Array(await half.arrayBuffer());
+    t.equal(halfAb.byteLength, 512);
+    t.equal(halfAb[0], 128);
+
+    // < 25% slice copies so it does not pin the 1024-byte ArrayBuffer.
+    const tiny = blob.slice(10, 26);
+    t.equal(tiny.size, 16);
+    t.notEqual(_getBlobBytes(tiny).buffer, backing, '< 25% slice copies out of large buffer');
+    t.equal(_getBlobBytes(tiny).buffer.byteLength, 16, 'tiny slice backing buffer is right-sized');
+    t.equal((await tiny.bytes())[0], 10);
+
+    // Chained slice dropping below 25% of original backing buffer copies instead of pinning.
+    const chained = half.slice(0, 100);
+    t.equal(chained.size, 100);
+    t.notEqual(_getBlobBytes(chained).buffer, backing, 'chained tiny slice breaks backing pin');
+    t.equal(_getBlobBytes(chained).buffer.byteLength, 100);
+  });
 });

@@ -299,8 +299,8 @@ export class ByteReader {
    */
   readCString(fatal = false): string {
     const start = this.#pos;
-    const terminator = this.#bytes.subarray(0, this.#end).indexOf(0, start);
-    if (terminator < 0) this.#fail('unterminated string', start);
+    const terminator = this.#bytes.indexOf(0, start);
+    if (terminator < 0 || terminator >= this.#end) this.#fail('unterminated string', start);
     this.#pos = terminator + 1;
     return decodeUtf8(this.#bytes.subarray(start, terminator), fatal, false);
   }
@@ -671,11 +671,15 @@ export class ByteWriter {
         this.#writeVarUint32(Number(value));
         return;
       }
+      this.reserve(10);
+      const buf = this.#buf;
+      let pos = this.#len;
       while (value >= 0x80n) {
-        this.writeUint8(Number(value & 0x7fn) | 0x80);
+        buf[pos++] = Number(value & 0x7fn) | 0x80;
         value >>= 7n;
       }
-      this.writeUint8(Number(value));
+      buf[pos++] = Number(value);
+      this.#len = pos;
       return;
     }
     if (!Number.isSafeInteger(value) || value < 0) {
@@ -685,11 +689,15 @@ export class ByteWriter {
       this.#writeVarUint32(value);
       return;
     }
+    this.reserve(10);
+    const buf = this.#buf;
+    let pos = this.#len;
     while (value >= 0x80) {
-      this.writeUint8((value % 0x80) | 0x80);
+      buf[pos++] = (value % 0x80) | 0x80;
       value = Math.floor(value / 0x80);
     }
-    this.writeUint8(value);
+    buf[pos++] = value;
+    this.#len = pos;
   }
 
   #writeVarUint32(value: number): void {
@@ -721,26 +729,34 @@ export class ByteWriter {
     if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) {
       writerFail(`varint ${value} is outside the signed 64-bit range`, this.#len);
     }
+    this.reserve(10);
+    const buf = this.#buf;
+    let pos = this.#len;
     for (;;) {
       const byte = Number(value & 0x7fn);
       value >>= 7n;
       if ((value === 0n && (byte & 0x40) === 0) || (value === -1n && (byte & 0x40) !== 0)) {
-        this.writeUint8(byte);
+        buf[pos++] = byte;
+        this.#len = pos;
         return;
       }
-      this.writeUint8(byte | 0x80);
+      buf[pos++] = byte | 0x80;
     }
   }
 
   #writeVarInt32(value: number): void {
+    this.reserve(10);
+    const buf = this.#buf;
+    let pos = this.#len;
     let byte = value & 0x7f;
     value >>= 7;
     while (!((value === 0 && (byte & 0x40) === 0) || (value === -1 && (byte & 0x40) !== 0))) {
-      this.writeUint8(byte | 0x80);
+      buf[pos++] = byte | 0x80;
       byte = value & 0x7f;
       value >>= 7;
     }
-    this.writeUint8(byte);
+    buf[pos++] = byte;
+    this.#len = pos;
   }
 
   /** Zig-zag-encode a signed 32-bit `value` and append it as a varint. */

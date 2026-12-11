@@ -2266,4 +2266,45 @@ describe('WHATWG Streams WebIDL conformance', () => {
     reader.releaseLock();
     t.ok(capturedReq !== null, 'captured BYOB request');
   });
+
+  it('uses monomorphic non-thenable ReadResultBox results and RingQueue-backed bursts', async (t) => {
+    const count = 128;
+    const rs = new ReadableStream<number>({
+      start(controller) {
+        for (let i = 0; i < count; i++) controller.enqueue(i);
+        controller.close();
+      },
+    });
+    const reader = rs.getReader();
+    const objProto = Object.prototype as Record<string, unknown>;
+    const originalThen = objProto.then;
+    let thenInvoked = false;
+    try {
+      objProto.then = function () {
+        thenInvoked = true;
+      };
+      const first = await reader.read();
+      const second = await reader.read();
+      t.equal(thenInvoked, false, 'ReadResultBox is immune to Object.prototype.then');
+      t.deepEqual(Object.keys(first), ['done', 'value'], 'only done and value are enumerable');
+      t.equal(
+        Object.getPrototypeOf(first),
+        Object.getPrototypeOf(second),
+        'read results share a single monomorphic prototype',
+      );
+      t.equal(first.value, 0);
+      t.equal(second.value, 1);
+
+      let expected = 2;
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        t.equal(next.value, expected++);
+      }
+      t.equal(expected, count, 'all burst-enqueued chunks drained in FIFO order');
+    } finally {
+      if (originalThen === undefined) delete objProto.then;
+      else objProto.then = originalThen;
+    }
+  });
 });

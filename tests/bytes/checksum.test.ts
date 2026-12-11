@@ -108,5 +108,32 @@ describe('fino:bytes/checksum FNV-1a', () => {
     t.notEqual(fnv1a32Text('é'), fnv1a32('é'), 'non-ASCII differs from UTF-8');
     t.equal(fnv1a32Text('é'), Math.imul(FNV1A32_OFFSET ^ 0xe9, 0x01000193) >>> 0);
     t.equal(fnv1a64Text('€'), BigInt.asUintN(64, (FNV1A64_OFFSET ^ 0x20acn) * 0x100000001b3n));
+
+    const oracleFnv64Text = (text: string, seed = FNV1A64_OFFSET): bigint => {
+      let hash = BigInt.asUintN(64, seed);
+      for (let i = 0; i < text.length; i++) {
+        hash = BigInt.asUintN(64, (hash ^ BigInt(text.charCodeAt(i))) * 0x100000001b3n);
+      }
+      return hash;
+    };
+    const samples = [
+      '',
+      'hello world',
+      'café € 😀 \uffff \u0000',
+      'a'.repeat(500) + '🚀'.repeat(50),
+    ];
+    for (const text of samples) {
+      t.equal(fnv1a64Text(text), oracleFnv64Text(text), `fnv1a64Text default seed: ${text.length}`);
+      t.equal(
+        fnv1a64Text(text, 0xffffffffffffffffn),
+        oracleFnv64Text(text, 0xffffffffffffffffn),
+        `fnv1a64Text high seed: ${text.length}`,
+      );
+      t.equal(
+        fnv1a64Text(text, -1n),
+        oracleFnv64Text(text, -1n),
+        `fnv1a64Text negative seed: ${text.length}`,
+      );
+    }
   });
 });

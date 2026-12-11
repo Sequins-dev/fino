@@ -423,6 +423,41 @@ describe('fino:bytes/cursor bit packing', () => {
     t.throws(() => bits.writeBig(1n, 1.5), ByteCursorError);
   });
 
+  it('readCString respects window end without scanning past it and varint reserve grows cleanly', (t) => {
+    // NUL exists at index 5, outside window [1, 4).
+    const backing = new Uint8Array([0x00, 0x61, 0x62, 0x63, 0x64, 0x00]);
+    const windowed = new ByteReader(backing, 1, 4);
+    t.throws(() => windowed.readCString(), /unterminated string/);
+    t.equal(windowed.position, 1, 'failed readCString leaves cursor unchanged');
+
+    const okWindow = new ByteReader(backing, 1, 6);
+    t.equal(okWindow.readCString(), 'abcd');
+    t.equal(okWindow.done, true);
+
+    // Start from minimum initial capacity (16) and write multi-byte 32/64-bit varints across growth.
+    const w = new ByteWriter(16);
+    const values: Array<number | bigint> = [
+      -1,
+      -2147483648,
+      2147483647,
+      Number.MAX_SAFE_INTEGER,
+      -Number.MAX_SAFE_INTEGER,
+      0x7fffffffffffffffn,
+      -0x8000000000000000n,
+    ];
+    for (const v of values) w.writeVarInt(v);
+    w.writeVarUint(Number.MAX_SAFE_INTEGER);
+    w.writeVarUint(0xffffffffffffffffn);
+    const r = new ByteReader(w.bytes());
+    for (const v of values) {
+      if (typeof v === 'bigint') t.equal(r.readBigVarInt(), v);
+      else t.equal(r.readVarInt(), v);
+    }
+    t.equal(r.readVarUint(), Number.MAX_SAFE_INTEGER);
+    t.equal(r.readBigVarUint(), 0xffffffffffffffffn);
+    t.equal(r.done, true);
+  });
+
   it('rejects fractional and NaN widths without consuming input', (t) => {
     const bytes = new ByteReader(new Uint8Array([0xff, 0xff]));
     const r = new BitReader(bytes);
