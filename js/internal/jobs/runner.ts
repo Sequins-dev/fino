@@ -42,6 +42,7 @@
  *
  * @internal
  */
+import { timeoutError, withDeadline } from 'internal:abort';
 import { Task } from '../../task.ts';
 import { isRetryable } from 'fino:retry';
 import { DurableTask } from '../../task/durable.ts';
@@ -269,7 +270,13 @@ export async function dispatchJob(
         },
       };
     }
-    const output = await task.run(call.input, { runId: call.jobId });
+    const output =
+      call.timeoutMs !== undefined && Number.isFinite(call.timeoutMs) && call.timeoutMs > 0
+        ? await withDeadline((signal) => task.run(call.input, { runId: call.jobId, signal }), {
+            timeoutMs: call.timeoutMs,
+            timeoutReason: timeoutError(`job "${call.task}" timed out after ${call.timeoutMs}ms`),
+          })
+        : await task.run(call.input, { runId: call.jobId });
     return {
       ok: true,
       output,

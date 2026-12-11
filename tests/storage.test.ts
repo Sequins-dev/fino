@@ -461,4 +461,82 @@ describe('fino:storage', () => {
       await handle.close();
     }
   });
+
+  it('S3File.writer().close() flushes dirty chunks directly and avoids redundant uploads', async (t) => {
+    const uploads: Uint8Array[] = [];
+    const client = new S3Client({
+      endpoint: 'https://s3.example.test',
+      region: 'us-test-1',
+      credentials,
+      fetch: fakeFetch(async (req) => {
+        if (req.method === 'PUT') {
+          uploads.push(await req.bytes());
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    });
+    const fs = new S3FileSystem(client);
+
+    // Write via subarray view and call only close() (no explicit flush()).
+    const file = await fs.open('/written.txt', 'w');
+    const backing = new TextEncoder().encode('PREFIX-world-SUFFIX');
+    const view = backing.subarray(7, 12); // "world"
+    const writer = file.writer();
+    writer.write('hello ');
+    writer.write(view);
+    await writer.close();
+    await writer.close(); // second close is a no-op
+    t.equal(uploads.length, 1, 'close() flushed dirty writer exactly once');
+    t.equal(
+      new TextDecoder().decode(uploads[0]),
+      'hello world',
+      'uploaded exact written bytes without surrounding ArrayBuffer data',
+    );
+    await file.close();
+
+    // Explicit flush() followed by close() uploads only once.
+    const file2 = await fs.open('/flushed.txt', 'w');
+    const writer2 = file2.writer();
+    writer2.write('once');
+    await writer2.flush();
+    await writer2.close();
+    t.equal(uploads.length, 2, 'close() after flush() does not re-upload');
+    t.equal(new TextDecoder().decode(uploads[1]), 'once');
+    await file2.close();
+  });
+
+  it('multipartUpload preserves the original upload error when abortMultipartUpload also fails', async (t) => {
+    let abortAttempted = false;
+    const client = new S3Client({
+      endpoint: 'https://s3.example.test',
+      region: 'us-test-1',
+      credentials,
+      fetch: fakeFetch(async (req) => {
+        const url = new URL(req.url);
+        if (req.method === 'POST' && url.searchParams.has('uploads')) {
+          return new Response(
+            '<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>',
+          );
+        }
+        if (req.method === 'PUT') {
+          return new Response(null, { status: 500 });
+        }
+        if (req.method === 'DELETE' && url.searchParams.has('uploadId')) {
+          abortAttempted = true;
+          return new Response(null, { status: 503 });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    });
+
+    const err = await client.multipartUpload('broken.bin', ['chunk-1']).catch((e: unknown) => e);
+    t.equal(abortAttempted, true, 'attempted to abort failed multipart upload');
+    t.ok(err instanceof S3Error, 'throws S3Error');
+    t.equal(
+      (err as S3Error).status,
+      500,
+      'original uploadPart 500 error is preserved rather than masked by abort 503',
+    );
+  });
 });

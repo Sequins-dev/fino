@@ -593,4 +593,49 @@ describe('fino:jobs local mode', () => {
     }
     t.ok(threw, 'duplicate task name rejected');
   });
+  it('enforces per-job timeoutMs by aborting signal and failing hung jobs promptly', async (t) => {
+    let observedAborted = false;
+    let releaseHung!: () => void;
+    const hungGate = new Promise<void>((resolve) => {
+      releaseHung = resolve;
+    });
+    const slowTask = task({
+      name: 'slow-timeout-task',
+      run: async (_input: unknown, ctx) => {
+        ctx.signal.addEventListener('abort', () => {
+          observedAborted = true;
+        });
+        await hungGate;
+        return 'too-late';
+      },
+    });
+    const fastTask = task({
+      name: 'fast-timeout-task',
+      run: async (input: unknown) => (input as { value: number }).value * 2,
+    });
+    await using jobs = await Jobs.open({
+      path: tempPath(),
+      tasks: [slowTask, fastTask],
+    });
+    try {
+      const started = Date.now();
+      const slow = await jobs.push('slow-timeout-task', null, {
+        timeoutMs: 60,
+        retry: { maxAttempts: 1 },
+      });
+      const finalSlow = await jobs.wait(slow.id, { timeoutMs: 3_000 });
+      const elapsed = Date.now() - started;
+      t.equal(finalSlow.status, 'dead', 'timed-out job with maxAttempts=1 transitions to dead');
+      t.match(finalSlow.error?.message ?? '', /timed out after 60ms/i);
+      t.equal(observedAborted, true, 'task AbortSignal was aborted on timeout');
+      t.ok(elapsed < 1_500, `job failed promptly (${elapsed}ms) instead of hanging`);
+
+      const fast = await jobs.push('fast-timeout-task', { value: 21 }, { timeoutMs: 500 });
+      const finalFast = await jobs.wait(fast.id, { timeoutMs: 3_000 });
+      t.equal(finalFast.status, 'done', 'fast job within timeoutMs succeeds');
+      t.equal(finalFast.result, 42);
+    } finally {
+      releaseHung();
+    }
+  });
 });

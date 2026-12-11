@@ -1,4 +1,6 @@
 import { describe, it } from 'fino:test/test';
+import { MAX_POSTGRES_FRAME_LENGTH, readFrame } from 'internal:database/postgres/codec';
+import type { BufferedBytesReader } from 'internal:stream';
 import {
   decodeBackendMessage,
   decodeByteaText,
@@ -119,5 +121,40 @@ describe('Postgres protocol messages', () => {
         payload: 'pay',
       },
     );
+  });
+  it('validates readFrame length bounds before allocating buffers', async (t) => {
+    const readerFor = (bytes: Uint8Array): BufferedBytesReader => {
+      let offset = 0;
+      return {
+        async readExactly(n: number) {
+          if (offset + n > bytes.byteLength) return null;
+          const slice = bytes.subarray(offset, offset + n);
+          offset += n;
+          return slice;
+        },
+      } as unknown as BufferedBytesReader;
+    };
+
+    for (const badHeader of [
+      new Uint8Array([0x52, 0x00, 0x00, 0x00, 0x00]), // length 0
+      new Uint8Array([0x52, 0x00, 0x00, 0x00, 0x02]), // length 2 (< 4)
+      new Uint8Array([0x52, 0xff, 0xff, 0xff, 0xff]), // length -1
+      new Uint8Array([0x52, 0x7f, 0xff, 0xff, 0xff]), // length > MAX_POSTGRES_FRAME_LENGTH
+    ]) {
+      const err = await readFrame(readerFor(badHeader)).catch((e: unknown) => e);
+      t.ok(err instanceof Error, 'rejects with Error');
+      t.equal(err instanceof RangeError, false, 'does not throw unstructured RangeError');
+      t.match((err as Error).message, /invalid protocol frame length/i);
+    }
+
+    // Just over the upper bound also rejects cleanly.
+    const overBound = new Uint8Array(5);
+    overBound[0] = 0x52;
+    new DataView(overBound.buffer).setInt32(1, MAX_POSTGRES_FRAME_LENGTH + 1, false);
+    await t.rejects(() => readFrame(readerFor(overBound)), /invalid protocol frame length/i);
+
+    // Minimum valid frame length (4 = length field only, 0-byte body) succeeds.
+    const minFrame = new Uint8Array([0x4e, 0x00, 0x00, 0x00, 0x04]);
+    t.deepEqual(await readFrame(readerFor(minFrame)), minFrame);
   });
 });

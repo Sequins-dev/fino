@@ -946,4 +946,83 @@ DROP TABLE users;
     t.equal((await noTx.up()).length, 1, 'up() runs without transaction wrapper');
     t.equal((await noTx.down()).length, 1, 'down() runs without transaction wrapper');
   });
+
+  it('orders same-millisecond up/down history deterministically via monotonic seq and supports legacy tables', async (t) => {
+    await using db = await GenericDatabase.open(':memory:');
+    const migrations = [
+      defineMigration({
+        id: '001_create_items',
+        up: 'CREATE TABLE items (id INTEGER PRIMARY KEY)',
+        down: 'DROP TABLE items',
+      }),
+    ];
+    const originalNow = Date.now;
+    Date.now = () => 1_700_000_000_000;
+    try {
+      const migrator = new Migrator(db, migrations);
+      await migrator.up();
+      t.deepEqual(
+        (await migrator.applied()).map((r) => r.id),
+        ['001_create_items'],
+        'applied after up()',
+      );
+      await migrator.down();
+      t.deepEqual(await migrator.applied(), [], 'pending after same-ms down()');
+      t.deepEqual(
+        (await migrator.plan()).pending.map((m) => m.id),
+        ['001_create_items'],
+        'plan sees migration as pending after same-ms down()',
+      );
+      await migrator.up();
+      t.deepEqual(
+        (await migrator.applied()).map((r) => r.id),
+        ['001_create_items'],
+        're-applied in same millisecond',
+      );
+      await migrator.down();
+      t.deepEqual(await migrator.applied(), [], 'reverted again in same millisecond');
+
+      // Verify seq column increments monotonically.
+      const seqRows = await db
+        .prepare('SELECT seq, direction FROM fino_migrations ORDER BY seq ASC')
+        .all();
+      t.deepEqual(
+        seqRows.map((r) => [Number(r.seq), r.direction]),
+        [
+          [1, 'up'],
+          [2, 'down'],
+          [3, 'up'],
+          [4, 'down'],
+        ],
+        'history rows have monotonically increasing seq',
+      );
+    } finally {
+      Date.now = originalNow;
+    }
+
+    // Backward compatibility: legacy history table without a `seq` column falls back to rowid.
+    await db.exec(`CREATE TABLE legacy_migrations (
+      id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      checksum TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      applied_at BIGINT NOT NULL,
+      duration_ms INTEGER NOT NULL
+    )`);
+    await db
+      .prepare(
+        'INSERT INTO legacy_migrations(id, name, checksum, direction, applied_at, duration_ms) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run('001_legacy', 'legacy', 'abc', 'up', 1_700_000_000_000, 1);
+    await db
+      .prepare(
+        'INSERT INTO legacy_migrations(id, name, checksum, direction, applied_at, duration_ms) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run('001_legacy', 'legacy', 'abc', 'down', 1_700_000_000_000, 1);
+    t.deepEqual(
+      await getAppliedMigrations(db, { tableName: 'legacy_migrations' }),
+      [],
+      'legacy history table without seq falls back to rowid ordering',
+    );
+  });
 });

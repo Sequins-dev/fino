@@ -1060,6 +1060,101 @@ describe('database-backed stores', () => {
     t.equal(await plainStore.get('k'), null, 'remove deleted value on non-atomic store');
   });
 
+  it('reads live and expired keys from a read-only SQLite database without attempting DELETE', async (t) => {
+    const path = tmpPath();
+    const fs = new DiskFileSystem();
+    const time = fakeClock(1_000);
+    try {
+      {
+        await using rw = await Database.open(path);
+        const rwStore = await databaseStore(rw, { clock: time.clock });
+        await rwStore.set('live', 'still-here');
+        await rwStore.expiration!.set('short', 'expires-soon', 100);
+      }
+      // Advance past expiry before reopening read-only.
+      time.advance(500);
+      await using ro = await Database.open(path, { readonly: true });
+      const roStore = await databaseStore(ro, { clock: time.clock });
+      t.equal(await roStore.get('live'), 'still-here', 'get() reads live key on read-only DB');
+      t.equal(await roStore.get('short'), null, 'get() filters expired key without writing');
+      t.equal(
+        (await roStore.atomic.getEntry('live'))?.value,
+        'still-here',
+        'atomic.getEntry() reads live key on read-only DB',
+      );
+      t.equal(
+        await roStore.atomic.getEntry('short'),
+        null,
+        'atomic.getEntry() filters expired key without writing',
+      );
+      t.deepEqual(
+        await roStore.list(),
+        [{ key: 'live', value: 'still-here' }],
+        'list() filters expired rows without writing',
+      );
+      // Confirm the expired row was not deleted during reads.
+      const total = Number(
+        (await ro.prepare('SELECT count(*) AS n FROM fino_store_entries').get())!.n,
+      );
+      t.equal(total, 2, 'reads performed no DELETE against the database');
+    } finally {
+      await fs.unlink(path).catch(() => {});
+    }
+  });
+
+  it('computes expiresAt inside the transaction retry callback after busy backoff', async (t) => {
+    await using rawDb = await Database.open(':memory:');
+    const time = fakeClock(1_000);
+    let busyOnce = true;
+    const proxyDb: DatabaseConnection = {
+      driver: rawDb.driver,
+      get inTransaction(): boolean {
+        return rawDb.inTransaction === true;
+      },
+      prepare: (sql) => rawDb.prepare(sql),
+      run: (sql) => rawDb.run(sql),
+      get: (sql) => rawDb.get(sql),
+      all: (sql) => rawDb.all(sql),
+      exec: async (sql) => {
+        if (busyOnce && sql === 'BEGIN IMMEDIATE') {
+          busyOnce = false;
+          // Simulate clock advancing during busy retry backoff beyond ttlMs.
+          time.advance(500);
+          throw new SqliteBusyError('database is locked', 5);
+        }
+        return rawDb.exec(sql);
+      },
+      transaction: (fn) => rawDb.transaction(fn),
+      exclusive: (fn) => rawDb.exclusive(fn),
+      close: () => rawDb.close(),
+      [Symbol.asyncDispose]: () => rawDb[Symbol.asyncDispose](),
+    };
+    const store = await databaseStore(proxyDb, { clock: time.clock });
+    await store.expiration!.set('retry-ttl', 'fresh', 300);
+    // Clock is now 1500; if expiresAt had been computed before the retry at 1000 + 300 = 1300,
+    // the key would already be expired! Inside the retry callback it is 1500 + 300 = 1800.
+    t.equal(await store.get('retry-ttl'), 'fresh', 'key retains full TTL after retry backoff');
+    time.advance(299);
+    t.equal(await store.get('retry-ttl'), 'fresh', 'key still live just before expiry');
+    time.advance(1);
+    t.equal(await store.get('retry-ttl'), null, 'key expires at retried commit time + ttlMs');
+  });
+
+  it('MemoryStore.list() and DatabaseStore.list() share code-point binary key ordering', async (t) => {
+    await using db = await Database.open(':memory:');
+    const mem = memoryStore();
+    const sqlStore = await databaseStore(db);
+    const keys = ['b', 'B', '_', 'a', 'A'];
+    for (const k of keys) {
+      await mem.set(k, k);
+      await sqlStore.set(k, k);
+    }
+    const memKeys = (await mem.list()).map((e) => e.key);
+    const dbKeys = (await sqlStore.list()).map((e) => e.key);
+    t.deepEqual(memKeys, ['A', 'B', '_', 'a', 'b'], 'MemoryStore uses code-point binary order');
+    t.deepEqual(memKeys, dbKeys, 'MemoryStore and DatabaseStore list() order match identically');
+  });
+
   const postgresUrl = env.FINO_TEST_POSTGRES_URL;
   it(
     'postgresStore honours the store contracts on a live server',

@@ -242,6 +242,15 @@ interface ConnectionTarget {
   applicationName?: string;
 }
 
+function stripIpv6Brackets(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
+function isDnsNoRecord(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 'ENOTFOUND' || code === 'ENODATA';
+}
+
 function parseTarget(
   input: string | URL | PostgresOptions,
   options: PostgresOptions = {},
@@ -252,7 +261,7 @@ function parseTarget(
       user,
       password: input.password,
       database: input.database ?? user,
-      host: input.host ?? '127.0.0.1',
+      host: stripIpv6Brackets(input.host ?? '127.0.0.1'),
       port: input.port ?? 5432,
       tls: input.tls ?? 'prefer',
       applicationName: input.applicationName,
@@ -264,7 +273,9 @@ function parseTarget(
     user,
     password: url.password ? decodeURIComponent(url.password) : options.password,
     database: decodeURIComponent(url.pathname.replace(/^\//, '') || options.database || user),
-    host: (url.searchParams.get('host') ?? url.hostname) || options.host || '127.0.0.1',
+    host: stripIpv6Brackets(
+      (url.searchParams.get('host') ?? url.hostname) || options.host || '127.0.0.1',
+    ),
     port: url.port ? Number(url.port) : (options.port ?? 5432),
     tls: (url.searchParams.get('sslmode') as PostgresTlsMode | null) ?? options.tls ?? 'prefer',
     applicationName: url.searchParams.get('application_name') ?? options.applicationName,
@@ -274,14 +285,22 @@ function parseTarget(
 function socketAddress(target: ConnectionTarget): Address {
   if (target.host.startsWith('/'))
     return { family: 'unix', path: `${target.host}/.s.PGSQL.${target.port}` };
-  return target.host.includes(':')
-    ? { family: 'ipv6', ip: target.host, port: target.port }
-    : { family: 'ipv4', ip: target.host, port: target.port };
+  const host = stripIpv6Brackets(target.host);
+  return host.includes(':')
+    ? { family: 'ipv6', ip: host, port: target.port }
+    : { family: 'ipv4', ip: host, port: target.port };
 }
 
 async function resolveSocketAddress(target: ConnectionTarget): Promise<Address> {
   if (target.host.startsWith('/')) return socketAddress(target);
-  const resolved = await lookup(target.host, { family: target.host.includes(':') ? 6 : 4 });
+  const host = stripIpv6Brackets(target.host);
+  let resolved;
+  try {
+    resolved = await lookup(host);
+  } catch (err) {
+    if (host.includes(':') || !isDnsNoRecord(err)) throw err;
+    resolved = await lookup(host, { family: 6 });
+  }
   return resolved.family === 6
     ? { family: 'ipv6', ip: resolved.address, port: target.port }
     : { family: 'ipv4', ip: resolved.address, port: target.port };
@@ -404,36 +423,46 @@ export class PostgresDatabase {
   async #connect(target: ConnectionTarget): Promise<void> {
     this.#target = target;
     let socket: Socket | TlsSocket = await Socket.connect(await resolveSocketAddress(target));
-    if (target.tls !== 'disable') {
-      const [reader, writer] = socket.split();
-      await writer.write(encodeSSLRequest());
-      await writer.flush();
-      const response = await reader.readExactly(1);
-      if (response[0] === 0x53) {
-        socket = await TlsSocket.upgrade(socket, {
-          hostname: target.host.startsWith('/') ? undefined : target.host,
-          rejectUnauthorized: target.tls === 'verify-ca' || target.tls === 'verify-full',
-        });
-      } else if (
-        target.tls === 'require' ||
-        target.tls === 'verify-ca' ||
-        target.tls === 'verify-full'
-      ) {
-        socket.close();
-        throw new Error('postgres: server refused TLS');
+    try {
+      if (target.tls !== 'disable') {
+        const [reader, writer] = socket.split();
+        await writer.write(encodeSSLRequest());
+        await writer.flush();
+        const response = await reader.readExactly(1);
+        if (response === null) {
+          throw new Error('postgres: connection closed during SSL negotiation');
+        }
+        if (response[0] === 0x53) {
+          const host = stripIpv6Brackets(target.host);
+          socket = await TlsSocket.upgrade(socket, {
+            hostname: host.startsWith('/') ? undefined : host,
+            rejectUnauthorized: target.tls === 'verify-ca' || target.tls === 'verify-full',
+          });
+        } else if (
+          target.tls === 'require' ||
+          target.tls === 'verify-ca' ||
+          target.tls === 'verify-full'
+        ) {
+          throw new Error('postgres: server refused TLS');
+        }
       }
+      this.#socket = socket;
+      [this.#reader, this.#writer] = socket.split();
+      await this.#writer.write(
+        encodeStartupMessage({
+          user: target.user,
+          database: target.database,
+          ...(target.applicationName ? { application_name: target.applicationName } : {}),
+        }),
+      );
+      await this.#writer.flush();
+      await this.#authenticate();
+    } catch (err) {
+      try {
+        await socket.close();
+      } catch {}
+      throw err;
     }
-    this.#socket = socket;
-    [this.#reader, this.#writer] = socket.split();
-    await this.#writer.write(
-      encodeStartupMessage({
-        user: target.user,
-        database: target.database,
-        ...(target.applicationName ? { application_name: target.applicationName } : {}),
-      }),
-    );
-    await this.#writer.flush();
-    await this.#authenticate();
   }
 
   async #authenticate(): Promise<void> {
@@ -885,10 +914,13 @@ export class PostgresDatabase {
    */
   async cancel(): Promise<void> {
     const sock = await Socket.connect(await resolveSocketAddress(this.#target));
-    const [, writer] = sock.split();
-    await writer.write(encodeCancelRequest(this.#backendProcessId, this.#secretKey));
-    await writer.flush();
-    sock.close();
+    try {
+      const [, writer] = sock.split();
+      await writer.write(encodeCancelRequest(this.#backendProcessId, this.#secretKey));
+      await writer.flush();
+    } finally {
+      sock.close();
+    }
   }
 
   /**

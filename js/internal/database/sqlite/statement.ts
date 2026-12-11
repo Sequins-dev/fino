@@ -7,6 +7,7 @@
  * @internal
  */
 import { Pointer } from 'fino:ffi';
+import { decodeUtf8 } from 'internal:encoding';
 import { offload } from 'internal:runtime/loop';
 import {
   requireSqlite,
@@ -97,7 +98,9 @@ export function readColumn(stmtPtr: ArrayBuffer, col: number, safeIntegers: bool
       return s.sqlite3_column_double!(stmtPtr, col) as number;
     case SQLITE3_TEXT: {
       const ptr = s.sqlite3_column_text!(stmtPtr, col) as ArrayBuffer | null;
-      return ptr ? readCStr(ptr) : '';
+      const bytes = s.sqlite3_column_bytes!(stmtPtr, col) as number;
+      if (!ptr || bytes === 0) return '';
+      return decodeUtf8(Pointer.copyFrom(ptr, bytes) as Uint8Array, false, false);
     }
     case SQLITE_BLOB: {
       const ptr = s.sqlite3_column_blob!(stmtPtr, col) as ArrayBuffer | null;
@@ -118,7 +121,7 @@ export function bindParam(stmtPtr: ArrayBuffer, idx: number, val: SqlValue): voi
   } else if (typeof val === 'bigint') {
     s.sqlite3_bind_int64!(stmtPtr, idx, val);
   } else if (typeof val === 'number') {
-    if (Number.isInteger(val)) {
+    if (Number.isSafeInteger(val)) {
       s.sqlite3_bind_int64!(stmtPtr, idx, BigInt(val));
     } else {
       s.sqlite3_bind_double!(stmtPtr, idx, val);

@@ -266,6 +266,34 @@ describe('fino install', () => {
       'package/index.js': 'import value from "#internal"; export default value;\n',
       'package/internal.js': 'export default "internal-import";\n',
     });
+    await createPackageTarball(fs, registryDir + '/cycle-a-1.0.0.tgz', {
+      'package/package.json': JSON.stringify(
+        {
+          name: 'cycle-a',
+          version: '1.0.0',
+          type: 'module',
+          exports: { '.': './index.js' },
+          dependencies: { 'cycle-b': '^1.0.0' },
+        },
+        null,
+        2,
+      ),
+      'package/index.js': 'export const name = "cycle-a";\n',
+    });
+    await createPackageTarball(fs, registryDir + '/cycle-b-1.0.0.tgz', {
+      'package/package.json': JSON.stringify(
+        {
+          name: 'cycle-b',
+          version: '1.0.0',
+          type: 'module',
+          exports: { '.': './index.js' },
+          dependencies: { 'cycle-a': '^1.0.0' },
+        },
+        null,
+        2,
+      ),
+      'package/index.js': 'export const name = "cycle-b";\n',
+    });
     for (let offset = 0; offset < 200; offset++) {
       port = BASE_PORT + offset;
       const packuments: Record<string, unknown> = {
@@ -370,6 +398,28 @@ describe('fino install', () => {
               name: 'corrupt-pkg',
               version: '1.0.0',
               dist: { tarball: `http://127.0.0.1:${port}/tarballs/corrupt-pkg-1.0.0.tgz` },
+            },
+          },
+        },
+        '/cycle-a': {
+          name: 'cycle-a',
+          'dist-tags': { latest: '1.0.0' },
+          versions: {
+            '1.0.0': {
+              name: 'cycle-a',
+              version: '1.0.0',
+              dist: { tarball: `http://127.0.0.1:${port}/tarballs/cycle-a-1.0.0.tgz` },
+            },
+          },
+        },
+        '/cycle-b': {
+          name: 'cycle-b',
+          'dist-tags': { latest: '1.0.0' },
+          versions: {
+            '1.0.0': {
+              name: 'cycle-b',
+              version: '1.0.0',
+              dist: { tarball: `http://127.0.0.1:${port}/tarballs/cycle-b-1.0.0.tgz` },
             },
           },
         },
@@ -479,6 +529,20 @@ describe('fino install', () => {
               return new Response('this is not a tarball', {
                 headers: { 'content-type': 'application/octet-stream' },
               });
+            }
+            if (
+              url.pathname === '/tarballs/cycle-a-1.0.0.tgz' ||
+              url.pathname === '/tarballs/cycle-b-1.0.0.tgz'
+            ) {
+              const name = url.pathname.slice('/tarballs/'.length);
+              const file = await fs.open(`${registryDir}/${name}`, 'r');
+              try {
+                return new Response((await file.bytes()) as BodyInit, {
+                  headers: { 'content-type': 'application/octet-stream' },
+                });
+              } finally {
+                await file.close();
+              }
             }
             return new Response('not found', { status: 404 });
           },
@@ -884,6 +948,49 @@ describe('fino install', () => {
       await exists(fs, appDir + '/.fino/packages/corrupt-pkg@1.0.0'),
       false,
       'final package directory is not left behind',
+    );
+  });
+  it('terminates cleanly on circular dependencies and treats failing root optionalDependencies as warnings', async (t) => {
+    const cycleDir = TEST_DIR + '/cycle-and-optional';
+    await fs.mkdir(cycleDir);
+    await fs.writeFile(
+      cycleDir + '/package.json',
+      new TextEncoder().encode(
+        JSON.stringify(
+          {
+            name: 'cycle-app',
+            type: 'module',
+            dependencies: { 'cycle-a': '^1.0.0' },
+            optionalDependencies: { 'missing-root-optional': '^1.0.0' },
+          },
+          null,
+          2,
+        ),
+      ),
+    );
+    const install = await runCli(['install'], cycleDir, {
+      FINO_NPM_REGISTRY: `http://127.0.0.1:${port}`,
+    });
+    t.equal(install.result.code, 0, 'install succeeds despite cycle and failing root optional dep');
+    t.match(
+      install.stderr + install.stdout,
+      /optional dependency failed: missing-root-optional@\^1\.0\.0/,
+      'failing root optionalDependency emits warning instead of aborting',
+    );
+    const packageMap = JSON.parse(
+      String(await fs.readFile(cycleDir + '/.fino/package-map.json')),
+    ) as PackageMapShape;
+    t.equal(packageMap.rootDependencies['cycle-a'], 'cycle-a@1.0.0');
+    t.equal(packageMap.rootDependencies['missing-root-optional'], undefined);
+    t.equal(
+      packageMap.packages['cycle-a@1.0.0']?.dependencies['cycle-b'],
+      'cycle-b@1.0.0',
+      'cycle-a records cycle-b dependency',
+    );
+    t.equal(
+      packageMap.packages['cycle-b@1.0.0']?.dependencies['cycle-a'],
+      'cycle-a@1.0.0',
+      'cycle-b records cycle-a back-edge without infinite recursion',
     );
   });
 });

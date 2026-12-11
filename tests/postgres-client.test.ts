@@ -716,6 +716,94 @@ describe('fino:database/postgres client', () => {
       await pool.close();
     });
   });
+  it('reports a connection error (not TypeError) on EOF during SSL negotiation and closes socket on connect failure', async (t) => {
+    const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    let clientClosedAfterAuthFailure = false;
+    const served = (async () => {
+      // Connection 1: immediately close on SSLRequest (EOF during SSL negotiation).
+      const sock1 = await server.accept();
+      if (sock1) {
+        const [reader] = sock1.split();
+        await reader.readExactly(8);
+        sock1.close();
+      }
+      // Connection 2: accept startup, return authentication ErrorResponse, and
+      // confirm the client closes its socket rather than leaking it.
+      const sock2 = await server.accept();
+      if (sock2) {
+        const [reader, writer] = sock2.split();
+        await readStartup(reader);
+        await writeBackend(writer, errorResponse('28P01', 'password authentication failed'));
+        const eof = await reader.readExactly(1);
+        clientClosedAfterAuthFailure = eof === null;
+        sock2.close();
+      }
+    })();
+    try {
+      const addr = server.address as { port: number };
+      const sslErr = await PostgresDatabase.open(
+        `postgres://ada@127.0.0.1:${addr.port}/app?sslmode=prefer`,
+      ).catch((err: unknown) => err);
+      t.ok(sslErr instanceof Error, 'SSL negotiation EOF rejects with Error');
+      t.equal(sslErr instanceof TypeError, false, 'does not throw TypeError on null byte');
+      t.match((sslErr as Error).message, /connection closed during SSL negotiation/i);
+
+      const authErr = await PostgresDatabase.open(
+        `postgres://ada@127.0.0.1:${addr.port}/app?sslmode=disable`,
+      ).catch((err: unknown) => err);
+      t.ok(authErr instanceof PostgresError, 'auth failure throws PostgresError');
+      await served;
+      t.equal(clientClosedAfterAuthFailure, true, 'client closed socket after auth failure');
+    } finally {
+      server.close();
+    }
+  });
+  it('connects to bracketed IPv6 URLs', async (t) => {
+    let server: ReturnType<typeof Socket.listen>;
+    try {
+      server = Socket.listen({ family: 'ipv6', ip: '::1', port: 0 });
+    } catch {
+      return;
+    }
+    const served = (async () => {
+      const sock = await server.accept();
+      if (!sock) return;
+      try {
+        const [reader, writer] = sock.split();
+        await readStartup(reader);
+        await writeBackend(
+          writer,
+          backend('R', i32(0) as Uint8Array<ArrayBuffer>),
+          backend('K', concat([i32(42), new Uint8Array([1, 2, 3, 4])]) as Uint8Array<ArrayBuffer>),
+          backend('Z', enc.encode('I') as Uint8Array<ArrayBuffer>),
+        );
+        while (true) {
+          const msg = await readClientMessage(reader);
+          if (msg.tag === 'X') break;
+          if (msg.tag === 'Q') {
+            await writeBackend(
+              writer,
+              backend('C', cstring('SELECT 1') as Uint8Array<ArrayBuffer>),
+              backend('Z', enc.encode('I') as Uint8Array<ArrayBuffer>),
+            );
+          }
+        }
+      } finally {
+        sock.close();
+      }
+    })();
+    try {
+      const addr = server.address as { port: number };
+      await using db = await PostgresDatabase.open(
+        `postgres://ada@[::1]:${addr.port}/app?sslmode=disable`,
+      );
+      await db.exec('SELECT 1');
+      t.equal(db.driver, 'postgres', 'connected over IPv6 URL');
+    } finally {
+      server.close();
+      await served;
+    }
+  });
 });
 
 describe('fino:database/postgres live server', { skip: !env.FINO_TEST_POSTGRES_URL }, () => {

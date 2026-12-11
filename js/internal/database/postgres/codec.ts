@@ -20,6 +20,9 @@ export function connectionClosed(): Error {
   return new Error('postgres: the server closed the connection');
 }
 
+/** Maximum PostgreSQL wire message frame length (256 MiB). */
+export const MAX_POSTGRES_FRAME_LENGTH = 256 * 1024 * 1024;
+
 /**
  * Read one length-prefixed PostgreSQL backend message frame from `reader`.
  */
@@ -27,6 +30,9 @@ export async function readFrame(reader: BufferedBytesReader): Promise<Uint8Array
   const first = await reader.readExactly(5);
   if (!first) throw connectionClosed();
   const length = new DataView(first.buffer, first.byteOffset + 1, 4).getInt32(0, false);
+  if (length < 4 || length > MAX_POSTGRES_FRAME_LENGTH) {
+    throw new Error(`postgres: invalid protocol frame length ${length}`);
+  }
   const rest = length > 4 ? await reader.readExactly(length - 4) : new Uint8Array();
   if (!rest) throw connectionClosed();
   const out = new Uint8Array(1 + length);

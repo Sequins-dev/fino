@@ -408,4 +408,35 @@ describe('Watcher', () => {
     t.throws(() => breaking.watch(path), /closed/, 'breaking out of for-await closes the watcher');
     await fs.unlink(path);
   });
+  it('survives rapid creation and deletion of transient subdirectories in recursive mode', async (t) => {
+    const root = TEST_DIR + '/transient-subdirs';
+    await fs.mkdir(root);
+    const watcher = new Watcher({ recursive: true });
+    try {
+      await watcher.watch(root);
+      // Rapidly create and immediately delete nested subdirectories so dynamic
+      // subdirectory watch registration races with ENOENT.
+      for (let i = 0; i < 15; i++) {
+        const dir = `${root}/ephemeral-${i}`;
+        const nested = `${dir}/child`;
+        await fs.mkdir(dir);
+        await fs.mkdir(nested);
+        await fs.rmdir(nested);
+        await fs.rmdir(dir);
+      }
+      // Watcher must remain alive and deliver subsequent events.
+      const sentinel = `${root}/still-alive.txt`;
+      await writeText(fs, sentinel, 'ok');
+      const observed = await waitForEvent(
+        watcher,
+        (e) => e.path === sentinel || e.path === root,
+        3_000,
+      );
+      t.ok(observed !== undefined, 'watcher still delivers events after transient subdir churn');
+      await fs.unlink(sentinel);
+    } finally {
+      watcher.close();
+      await fs.rmdir(root);
+    }
+  });
 });

@@ -422,7 +422,12 @@ async function withStatement<T>(
 
 async function ensureHistory(db: DatabaseConnection, tableName: string): Promise<void> {
   const dialect = getDatabaseDialect(db.driver);
+  const seqColumn =
+    dialect.driver === 'postgres'
+      ? 'seq BIGSERIAL PRIMARY KEY'
+      : 'seq INTEGER PRIMARY KEY AUTOINCREMENT';
   await db.exec(`CREATE TABLE IF NOT EXISTS ${tableName} (
+    ${seqColumn},
     id TEXT NOT NULL,
     name TEXT NOT NULL,
     checksum TEXT NOT NULL,
@@ -432,25 +437,40 @@ async function ensureHistory(db: DatabaseConnection, tableName: string): Promise
   )`);
 }
 
+function isMissingSeqColumnError(err: unknown): boolean {
+  return /no such column:\s*seq\b|column\s+"?seq"?\s+does not exist/i.test(String(err));
+}
+
 async function readHistory(db: DatabaseConnection, tableName: string): Promise<MigrationRecord[]> {
+  const baseSelect = `SELECT id, name, checksum, direction, applied_at, duration_ms FROM ${tableName}`;
+  let rows: Record<string, unknown>[];
   try {
-    const rows = await withStatement(
-      db,
-      `SELECT id, name, checksum, direction, applied_at, duration_ms FROM ${tableName} ORDER BY applied_at ASC`,
-      (stmt) => stmt.all(),
+    rows = await withStatement(db, `${baseSelect} ORDER BY applied_at ASC, seq ASC`, (stmt) =>
+      stmt.all(),
     );
-    return rows.map((row: Record<string, unknown>) => ({
-      id: String(row.id),
-      name: String(row.name),
-      checksum: String(row.checksum),
-      direction: row.direction === 'down' ? 'down' : 'up',
-      appliedAt: Number(row.applied_at),
-      durationMs: Number(row.duration_ms),
-    }));
   } catch (err) {
-    if (!/no such table|does not exist|undefined_table/i.test(String(err))) throw err;
-    return [];
+    if (isMissingSeqColumnError(err)) {
+      // Legacy history tables created before the monotonic `seq` column fall back
+      // to SQLite's rowid (or applied_at on Postgres) without requiring DDL on reads.
+      const fallbackOrder =
+        getDatabaseDialect(db.driver).driver === 'sqlite'
+          ? 'ORDER BY applied_at ASC, rowid ASC'
+          : 'ORDER BY applied_at ASC';
+      rows = await withStatement(db, `${baseSelect} ${fallbackOrder}`, (stmt) => stmt.all());
+    } else if (/no such table|does not exist|undefined_table/i.test(String(err))) {
+      return [];
+    } else {
+      throw err;
+    }
   }
+  return rows.map((row: Record<string, unknown>) => ({
+    id: String(row.id),
+    name: String(row.name),
+    checksum: String(row.checksum),
+    direction: row.direction === 'down' ? 'down' : 'up',
+    appliedAt: Number(row.applied_at),
+    durationMs: Number(row.duration_ms),
+  }));
 }
 
 function activeRecords(records: MigrationRecord[]): MigrationRecord[] {

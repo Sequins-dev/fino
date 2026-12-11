@@ -158,7 +158,7 @@ export class MemoryStore implements AtomicExpiringStore {
   async list<T = unknown>(options: StoreListOptions = {}): Promise<StoreEntry<T>[]> {
     const prefix = options.prefix ?? '';
     const result: StoreEntry<T>[] = [];
-    for (const key of [...this.#entries().keys()].sort((a, b) => a.localeCompare(b))) {
+    for (const key of [...this.#entries().keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
       if (!key.startsWith(prefix)) continue;
       const record = this.#record(key);
       if (record) result.push({ key, value: record.value as T });
