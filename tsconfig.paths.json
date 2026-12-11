@@ -913,6 +913,15 @@
       "internal:encoding": [
         "./js/internal/encoding.ts"
       ],
+      "internal:encoding/decoders": [
+        "./js/internal/encoding/decoders.ts"
+      ],
+      "internal:encoding/labels": [
+        "./js/internal/encoding/labels.ts"
+      ],
+      "internal:encoding/tables": [
+        "./js/internal/encoding/tables.ts"
+      ],
       "internal:fenced-reorder-map": [
         "./js/internal/fenced-reorder-map.ts"
       ],

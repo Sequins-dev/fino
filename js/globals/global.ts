@@ -89,6 +89,8 @@ export {
   QuotaExceededError,
   TextEncoder,
   TextDecoder,
+  TextEncoderStream,
+  TextDecoderStream,
   atob,
   btoa,
   structuredClone,

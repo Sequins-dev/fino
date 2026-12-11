@@ -3,7 +3,17 @@
  * TextEncoder, TextDecoder, btoa, atob, structuredClone.
  */
 import { describe, it } from 'fino:test/test';
-const { TextEncoder, TextDecoder, atob, btoa, structuredClone } = globalThis;
+import { getEncoding } from 'internal:encoding/labels';
+import { createDecoder } from 'internal:encoding/decoders';
+const {
+  TextEncoder,
+  TextDecoder,
+  TextEncoderStream,
+  TextDecoderStream,
+  atob,
+  btoa,
+  structuredClone,
+} = globalThis;
 function isDataCloneError(err: unknown): boolean {
   return err instanceof Error && err.name === 'DataCloneError';
 }
@@ -309,12 +319,21 @@ describe('atob', () => {
 // ---------------------------------------------------------------------------
 // structuredClone
 // ---------------------------------------------------------------------------
-describe('TextDecoder — invalid label', () => {
-  it('TextDecoder with unsupported legacy labels throws RangeError', (t) => {
-    t.throws(() => new TextDecoder('latin1'), undefined, 'latin1 throws RangeError');
-    t.throws(() => new TextDecoder('windows-1252'), undefined, 'windows-1252 throws RangeError');
-    t.throws(() => new TextDecoder('shift-jis'), undefined, 'shift-jis throws RangeError');
-    t.throws(() => new TextDecoder('iso-8859-1'), undefined, 'iso-8859-1 throws RangeError');
+describe('TextDecoder — label validation and legacy labels', () => {
+  it('TextDecoder accepts WHATWG legacy labels and rejects unknown or replacement labels', (t) => {
+    t.equal(new TextDecoder('latin1').encoding, 'windows-1252');
+    t.equal(new TextDecoder('windows-1252').encoding, 'windows-1252');
+    t.equal(new TextDecoder('shift-jis').encoding, 'shift_jis');
+    t.equal(new TextDecoder('iso-8859-1').encoding, 'windows-1252');
+    t.throws(() => new TextDecoder('not-an-encoding'), RangeError, 'unknown label throws');
+    t.throws(() => new TextDecoder('utf-32'), RangeError, 'utf-32 throws RangeError');
+    t.throws(() => new TextDecoder('replacement'), RangeError, 'replacement throws RangeError');
+    t.throws(
+      () => new TextDecoder('csiso2022kr'),
+      RangeError,
+      'replacement alias throws RangeError',
+    );
+    t.throws(() => new TextDecoder('utf-8\u212a'), RangeError, 'non-ASCII Kelvin sign rejected');
   });
   it('TextDecoder accepts UTF-8 and UTF-16 aliases', (t) => {
     let threw = false;
@@ -677,15 +696,23 @@ describe('structuredClone', () => {
     t.deepEqual(Array.from(new Uint8Array(clone)), [1, 2, 3, 4], 'clone has the data');
     t.equal(buf.byteLength, 0, 'resizable source buffer is detached (byteLength = 0)');
   });
-  it('cloning an instance of a custom class throws DataCloneError', (t) => {
+  it('clones an instance of a custom class as a plain object (HTML §2.7.3)', (t) => {
     class Foo {
       x = 1;
+      nested = { y: 2 };
+      method() {
+        return this.x;
+      }
     }
-    t.throws(
-      () => structuredClone(new Foo()),
-      /DataCloneError|cannot be cloned/,
-      'class instance throws DataCloneError',
-    );
+    const inst = new Foo();
+    Object.defineProperty(inst, 'hidden', { value: 99, enumerable: false });
+    const clone = structuredClone(inst) as unknown as Record<string, unknown>;
+    t.equal(Object.getPrototypeOf(clone), Object.prototype, 'prototype becomes Object.prototype');
+    t.equal(clone.x, 1, 'own enumerable field cloned');
+    t.deepEqual(clone.nested, { y: 2 }, 'nested object cloned');
+    t.ok(clone.nested !== inst.nested, 'nested object is a fresh copy');
+    t.equal('method' in clone, false, 'prototype methods are not copied');
+    t.equal('hidden' in clone, false, 'non-enumerable properties are not copied');
   });
   it('cloning a plain object with null prototype works', (t) => {
     const obj = Object.create(null) as any;
@@ -718,26 +745,46 @@ describe('structuredClone', () => {
       'ReadableStream throws',
     );
   });
-  it('ReadableStream transfer is explicitly unsupported', (t) => {
-    t.throws(
-      () => structuredClone({}, { transfer: [new ReadableStream() as any] }),
-      isDataCloneError,
-      'stream transfer throws DataCloneError',
+  it('ReadableStream transfer locks source and forwards chunks (Streams §4.2.5)', async (t) => {
+    const src = new ReadableStream({
+      start(controller) {
+        controller.enqueue('alpha');
+        controller.enqueue('beta');
+        controller.close();
+      },
+    });
+    const moved = structuredClone(src, { transfer: [src as unknown as Transferable] });
+    t.equal(src.locked, true, 'source stream is locked after transfer');
+    t.equal(
+      Object.getPrototypeOf(moved),
+      ReadableStream.prototype,
+      'transferred is ReadableStream',
     );
+    t.equal(moved.locked, false, 'transferred stream is unlocked');
+    const chunks: unknown[] = [];
+    for await (const chunk of moved) chunks.push(chunk);
+    t.deepEqual(chunks, ['alpha', 'beta'], 'chunks forwarded through transferred stream');
   });
-  it('MessagePort clone and transfer are explicitly unsupported globally', (t) => {
+  it('MessagePort direct clone throws while transfer re-entangles globally', async (t) => {
     const { port1, port2 } = new MessageChannel();
     try {
       t.throws(
         () => structuredClone(port1),
         isDataCloneError,
-        'direct MessagePort value throws DataCloneError',
+        'direct non-transferred MessagePort value throws DataCloneError',
       );
-      t.throws(
-        () => structuredClone({ port: port1 }, { transfer: [port1 as any] }),
-        isDataCloneError,
-        'MessagePort transfer entry throws DataCloneError',
+      const { port: moved } = structuredClone(
+        { port: port1 },
+        { transfer: [port1 as unknown as Transferable] },
       );
+      t.ok(moved instanceof MessagePort, 'transferred port is a MessagePort');
+      t.ok(moved !== port1, 'transferred port is a distinct instance');
+      const received = new Promise<unknown>((resolve) => {
+        port2.onmessage = (ev) => resolve(ev.data);
+      });
+      moved.postMessage('hello-port');
+      t.equal(await received, 'hello-port', 'message reaches entangled partner');
+      moved.close();
     } finally {
       port1.close();
       port2.close();
@@ -785,6 +832,524 @@ describe('TextDecoder — large inputs', () => {
       const text = new TextDecoder().decode(bytes);
       t.equal(text, 'a'.repeat(pad) + '\u{1F600}�b', `pad ${pad}`);
       t.equal(new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes).charCodeAt(0), 0xfeff);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR SPEC-3 regression tests: Encoding Streams, spec fixes, legacy tables,
+// WebIDL descriptors, and structuredClone HTML §§2.7.3–2.7.4
+// ---------------------------------------------------------------------------
+describe('TextEncoder & TextDecoder — WHATWG spec conformance fixes', () => {
+  it('TextEncoder.encodeInto coerces source to USVString via String(input)', (t) => {
+    const enc = new TextEncoder();
+    const dest = new Uint8Array(16);
+    const numRes = enc.encodeInto(12345 as unknown as string, dest);
+    t.equal(numRes.read, 5);
+    t.equal(numRes.written, 5);
+    t.equal(new TextDecoder().decode(dest.subarray(0, 5)), '12345');
+
+    const objRes = enc.encodeInto({ toString: () => 'ok' } as unknown as string, dest);
+    t.equal(objRes.read, 2);
+    t.equal(objRes.written, 2);
+    t.equal(new TextDecoder().decode(dest.subarray(0, 2)), 'ok');
+
+    const boom = new Error('boom');
+    t.throws(
+      () =>
+        enc.encodeInto(
+          {
+            toString() {
+              throw boom;
+            },
+          } as unknown as string,
+          dest,
+        ),
+      (err: unknown) => err === boom,
+      'propagates toString error before checking destination',
+    );
+    t.throws(
+      () => enc.encodeInto(Symbol('x') as unknown as string, dest),
+      TypeError,
+      'Symbol coercion throws TypeError',
+    );
+  });
+
+  it('TextDecoder.decode rejects null with TypeError and accepts SharedArrayBuffer', (t) => {
+    const dec = new TextDecoder();
+    t.throws(
+      () => dec.decode(null as unknown as BufferSource),
+      TypeError,
+      'decode(null) throws TypeError',
+    );
+    t.equal(dec.decode(undefined), '', 'decode(undefined) returns empty string');
+
+    const sab = new SharedArrayBuffer(5);
+    new Uint8Array(sab).set([0x68, 0x65, 0x6c, 0x6c, 0x6f]);
+    t.equal(dec.decode(sab), 'hello', 'decode(SharedArrayBuffer) succeeds');
+    t.equal(
+      dec.decode(new Uint8Array(sab, 1, 3)),
+      'ell',
+      'decode(Uint8Array backed by SharedArrayBuffer) succeeds',
+    );
+    t.equal(
+      dec.decode(new DataView(sab, 2, 2)),
+      'll',
+      'decode(DataView backed by SharedArrayBuffer) succeeds',
+    );
+  });
+
+  it('TextDecoder resets BOM tracking when fatal: true throws during streaming decode', (t) => {
+    const dec = new TextDecoder('utf-8', { fatal: true });
+    // First streaming chunk starts with UTF-8 BOM then hits an invalid byte 0xFF.
+    t.throws(
+      () => dec.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0xff]), { stream: true }),
+      TypeError,
+      'fatal streaming error throws TypeError',
+    );
+    // Subsequent decode must still strip a leading BOM (BOM flag did not leak).
+    t.equal(
+      dec.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])),
+      'A',
+      'BOM is stripped on subsequent decode after fatal streaming throw',
+    );
+  });
+
+  it('TextDecoder handles UTF-8 overlong lead bytes 0xC0/0xC1 and BOM after error per Encoding §8.1.1', (t) => {
+    const dec = new TextDecoder();
+    t.equal(dec.decode(new Uint8Array([0xc0, 0x80])), '\ufffd\ufffd', '0xC0 0x80 -> two U+FFFD');
+    t.equal(
+      dec.decode(new Uint8Array([0xf5, 0x80, 0x80, 0x80])),
+      '\ufffd\ufffd\ufffd\ufffd',
+      '0xF5 lead byte produces four U+FFFD',
+    );
+    t.equal(
+      dec.decode(new Uint8Array([0xff, 0xef, 0xbb, 0xbf, 0x41])),
+      '\ufffd\ufeffA',
+      'BOM after leading invalid byte is preserved',
+    );
+  });
+});
+
+describe('TextEncoderStream & TextDecoderStream', () => {
+  const streamFrom = <T>(items: readonly T[]): ReadableStream<T> =>
+    new ReadableStream<T>({
+      start(controller) {
+        for (const item of items) controller.enqueue(item);
+        controller.close();
+      },
+    });
+
+  it('TextEncoderStream encodes UTF-8 and reassembles split surrogate pairs across chunks', async (t) => {
+    const astral = '\u{1F499}';
+    const high = astral[0]!;
+    const low = astral[1]!;
+
+    const encStream = new TextEncoderStream();
+    t.equal(encStream.encoding, 'utf-8');
+    const readable = streamFrom([high, '', low, '!', high]);
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of readable.pipeThrough(encStream)) {
+      chunks.push(chunk);
+    }
+    const merged = new Uint8Array(chunks.reduce((sum, c) => sum + c.byteLength, 0));
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    t.equal(new TextDecoder().decode(merged), `${astral}!\ufffd`);
+  });
+
+  it('TextEncoderStream errors both sides when chunk stringification throws', async (t) => {
+    const boom = new Error('cannot stringify');
+    const ts = new TextEncoderStream();
+    const writer = ts.writable.getWriter();
+    const reader = ts.readable.getReader();
+    const wp = writer.write({
+      toString() {
+        throw boom;
+      },
+    } as unknown as string);
+    const rp = reader.read();
+    await t.rejects(
+      () => wp,
+      (e: unknown) => e === boom,
+    );
+    await t.rejects(
+      () => rp,
+      (e: unknown) => e === boom,
+    );
+  });
+
+  it('TextDecoderStream decodes UTF-8, UTF-16, and legacy encodings across chunk boundaries', async (t) => {
+    const tds = new TextDecoderStream('utf-8');
+    t.equal(tds.encoding, 'utf-8');
+    t.equal(tds.fatal, false);
+    t.equal(tds.ignoreBOM, false);
+
+    // BOM + 4-byte emoji split across 1-byte chunks
+    const raw = new Uint8Array([0xef, 0xbb, 0xbf, 0xf0, 0x9f, 0x92, 0x99, 0x6f, 0x6b]);
+    const input = streamFrom(Array.from(raw, (b) => new Uint8Array([b])));
+    let out = '';
+    for await (const chunk of input.pipeThrough(tds)) out += chunk;
+    t.equal(out, '\u{1F499}ok');
+
+    // Legacy Shift_JIS stream split mid-character
+    const sjis = new TextDecoderStream('shift_jis');
+    t.equal(sjis.encoding, 'shift_jis');
+    const sjisIn = streamFrom([new Uint8Array([0x90]), new Uint8Array([0x85])]);
+    let sjisOut = '';
+    for await (const chunk of sjisIn.pipeThrough(sjis)) sjisOut += chunk;
+    t.equal(sjisOut, '\u6c34', 'Shift_JIS 水 split across chunks');
+  });
+
+  it('TextDecoderStream rejects bad chunks, invalid labels, replacement labels, and fatal errors', async (t) => {
+    t.throws(() => new TextDecoderStream('invalid-label'), RangeError);
+    t.throws(() => new TextDecoderStream('replacement'), RangeError);
+
+    const badChunkStream = new TextDecoderStream();
+    const writer = badChunkStream.writable.getWriter();
+    const reader = badChunkStream.readable.getReader();
+    const wp = writer.write('not-bytes' as unknown as BufferSource);
+    const rp = reader.read();
+    await t.rejects(() => wp, TypeError);
+    await t.rejects(() => rp, TypeError);
+
+    const fatalStream = new TextDecoderStream('utf-8', { fatal: true });
+    const fw = fatalStream.writable.getWriter();
+    const fr = fatalStream.readable.getReader();
+    const fwp = fw.write(new Uint8Array([0xff]));
+    const frp = fr.read();
+    await t.rejects(() => fwp, TypeError);
+    await t.rejects(() => frp, TypeError);
+  });
+});
+
+describe('WHATWG legacy encodings, replacement, and x-user-defined', () => {
+  it('supports internal replacement decoder and x-user-defined', (t) => {
+    t.equal(getEncoding('csiso2022kr'), 'replacement');
+    const rep = createDecoder('replacement');
+    t.equal(rep.decode(new Uint8Array(0), true, false, false), '', 'empty input -> empty string');
+    t.equal(
+      rep.decode(new Uint8Array([0x41, 0x42]), true, false, false),
+      '\ufffd',
+      'non-empty input emits single U+FFFD',
+    );
+    t.throws(
+      () => rep.decode(new Uint8Array([0x41]), true, true, false),
+      TypeError,
+      'fatal replacement throws TypeError',
+    );
+
+    const xud = new TextDecoder('x-user-defined');
+    t.equal(xud.encoding, 'x-user-defined');
+    t.equal(xud.decode(new Uint8Array([0x41, 0x7f, 0x80, 0xff])), 'A\x7f\uf780\uf7ff');
+  });
+
+  it('decodes all 28 WHATWG single-byte legacy encodings and fatal unmapped bytes', (t) => {
+    const samples: Array<[string, number[], string]> = [
+      ['ibm866', [0x80, 0xf0], '\u0410\u0401'],
+      ['iso-8859-2', [0xa1, 0xbc], '\u0104\u017a'],
+      ['iso-8859-3', [0xa1, 0xa5], '\u0126\ufffd'],
+      ['iso-8859-4', [0xa1, 0xfe], '\u0104\u016b'],
+      ['iso-8859-5', [0xa1, 0xb0], '\u0401\u0410'],
+      ['iso-8859-6', [0xc1, 0xa1], '\u0621\ufffd'],
+      ['iso-8859-7', [0xc1, 0xae], '\u0391\ufffd'],
+      ['iso-8859-8', [0xe0, 0xa1], '\u05d0\ufffd'],
+      ['iso-8859-8-i', [0xe0, 0xa1], '\u05d0\ufffd'],
+      ['iso-8859-10', [0xa1, 0xfe], '\u0104\u00fe'],
+      ['iso-8859-13', [0xc0, 0xff], '\u0104\u2019'],
+      ['iso-8859-14', [0x64, 0xf0, 0x72], 'd\u0175r'],
+      ['iso-8859-15', [0xa4, 0xbd], '\u20ac\u0153'],
+      ['iso-8859-16', [0xa4, 0xf0], '\u20ac\u0111'],
+      ['koi8-r', [0xe1, 0xb3], '\u0410\u0401'],
+      ['koi8-u', [0xa4, 0xb4], '\u0454\u0404'],
+      ['macintosh', [0x80, 0xdb], '\u00c4\u20ac'],
+      ['windows-874', [0x80, 0xa1, 0xdb], '\u20ac\u0e01\ufffd'],
+      ['windows-1250', [0x80, 0x8a], '\u20ac\u0160'],
+      ['windows-1251', [0x80, 0xc0], '\u0402\u0410'],
+      ['windows-1252', [0x80, 0xe9], '\u20ac\u00e9'],
+      ['windows-1253', [0x80, 0xc1, 0xaa], '\u20ac\u0391\ufffd'],
+      ['windows-1254', [0x80, 0xd0], '\u20ac\u011e'],
+      ['windows-1255', [0x80, 0xe0, 0xd9], '\u20ac\u05d0\ufffd'],
+      ['windows-1256', [0x80, 0xc1], '\u20ac\u0621'],
+      ['windows-1257', [0x80, 0xc0, 0xa1], '\u20ac\u0104\ufffd'],
+      ['windows-1258', [0x80, 0xc3], '\u20ac\u0102'],
+      ['x-mac-cyrillic', [0x80, 0xdd], '\u0410\u0401'],
+    ];
+    for (const [name, bytes, expected] of samples) {
+      const dec = new TextDecoder(name);
+      t.equal(dec.encoding, name, `encoding name ${name}`);
+      t.equal(dec.decode(new Uint8Array(bytes)), expected, `decode sample ${name}`);
+    }
+    t.throws(
+      () => new TextDecoder('iso-8859-3', { fatal: true }).decode(new Uint8Array([0xa5])),
+      TypeError,
+      'unmapped single-byte throws in fatal mode',
+    );
+  });
+
+  it('decodes all CJK legacy encodings (GBK, GB18030, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR)', (t) => {
+    // GBK & GB18030 (2-byte + 4-byte range + GB18030-2022 + euro)
+    for (const enc of ['gbk', 'gb18030']) {
+      const d = new TextDecoder(enc);
+      t.equal(d.decode(new Uint8Array([0x80])), '\u20ac', `${enc} euro`);
+      t.equal(d.decode(new Uint8Array([0x81, 0x40])), '\u4e02', `${enc} 2-byte`);
+      t.equal(d.decode(new Uint8Array([0xa6, 0xd9])), '\ufe10', `${enc} GB18030-2022`);
+      t.equal(d.decode(new Uint8Array([0x90, 0x30, 0x81, 0x30])), '\u{10000}', `${enc} 4-byte SIP`);
+      t.equal(
+        d.decode(new Uint8Array([0x81, 0x30]), { stream: true }) +
+          d.decode(new Uint8Array([0x81, 0x30])),
+        '\u0080',
+        `${enc} streaming 4-byte`,
+      );
+    }
+
+    // Big5 (regular + 2-code-point pointers 1133/1135/1164/1166)
+    const big5 = new TextDecoder('big5');
+    t.equal(big5.decode(new Uint8Array([0xa4, 0xa4])), '\u4e2d', 'Big5 中');
+    t.equal(big5.decode(new Uint8Array([0x88, 0x62])), '\u00ca\u0304', 'Big5 ptr 1133');
+    t.equal(big5.decode(new Uint8Array([0x88, 0x64])), '\u00ca\u030c', 'Big5 ptr 1135');
+    t.equal(big5.decode(new Uint8Array([0x88, 0xa3])), '\u00ea\u0304', 'Big5 ptr 1164');
+    t.equal(big5.decode(new Uint8Array([0x88, 0xa5])), '\u00ea\u030c', 'Big5 ptr 1166');
+
+    // EUC-JP (ASCII, half-width katakana, JIS0208, JIS0212)
+    const eucjp = new TextDecoder('euc-jp');
+    t.equal(eucjp.decode(new Uint8Array([0x8e, 0xb1])), '\uff71', 'EUC-JP katakana');
+    t.equal(eucjp.decode(new Uint8Array([0xb0, 0xa1])), '\u4e9c', 'EUC-JP JIS0208');
+    t.equal(eucjp.decode(new Uint8Array([0x8f, 0xb0, 0xa1])), '\u4e02', 'EUC-JP JIS0212');
+
+    // ISO-2022-JP (ASCII, Roman, Katakana, JIS0208, error recovery)
+    const iso2022 = new TextDecoder('iso-2022-jp');
+    t.equal(
+      iso2022.decode(
+        new Uint8Array([
+          0x1b, 0x28, 0x4a, 0x5c, 0x7e, 0x1b, 0x24, 0x42, 0x50, 0x50, 0x1b, 0x28, 0x42, 0x41,
+        ]),
+      ),
+      '\u00a5\u203e\u4f69A',
+      'ISO-2022-JP Roman + JIS0208 + ASCII',
+    );
+    t.equal(
+      iso2022.decode(new Uint8Array([0x1b, 0x24])),
+      '\ufffd$',
+      'ISO-2022-JP truncated escape',
+    );
+
+    // Shift_JIS (0x80, katakana, JIS0208, PUA)
+    const sjis = new TextDecoder('shift_jis');
+    t.equal(sjis.decode(new Uint8Array([0x80, 0xb1, 0x90, 0x85])), '\x80\uff71\u6c34', 'Shift_JIS');
+
+    // EUC-KR
+    const euckr = new TextDecoder('euc-kr');
+    t.equal(euckr.decode(new Uint8Array([0xc7, 0xd1, 0xb1, 0xdb])), '\ud55c\uae00', 'EUC-KR 한글');
+  });
+});
+
+describe('Encoding globals — WebIDL descriptors and brand checks', () => {
+  it('applies patchWebIdlInterface to TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream', (t) => {
+    const specs: Array<{
+      ctor: Function;
+      tag: string;
+      ctorLength: number;
+      members: string[];
+      methodLengths?: Record<string, number>;
+    }> = [
+      {
+        ctor: TextEncoder,
+        tag: 'TextEncoder',
+        ctorLength: 0,
+        members: ['encoding', 'encode', 'encodeInto'],
+        methodLengths: { encode: 0, encodeInto: 2 },
+      },
+      {
+        ctor: TextDecoder,
+        tag: 'TextDecoder',
+        ctorLength: 0,
+        members: ['encoding', 'fatal', 'ignoreBOM', 'decode'],
+        methodLengths: { decode: 0 },
+      },
+      {
+        ctor: TextEncoderStream,
+        tag: 'TextEncoderStream',
+        ctorLength: 0,
+        members: ['encoding', 'readable', 'writable'],
+      },
+      {
+        ctor: TextDecoderStream,
+        tag: 'TextDecoderStream',
+        ctorLength: 0,
+        members: ['encoding', 'fatal', 'ignoreBOM', 'readable', 'writable'],
+      },
+    ];
+    for (const s of specs) {
+      t.equal(s.ctor.length, s.ctorLength, `${s.tag}.length`);
+      const tagDesc = Object.getOwnPropertyDescriptor(s.ctor.prototype, Symbol.toStringTag)!;
+      t.equal(tagDesc.value, s.tag, `${s.tag} [Symbol.toStringTag] data value`);
+      t.equal(tagDesc.get, undefined, `${s.tag} [Symbol.toStringTag] is data property, not getter`);
+      t.equal(tagDesc.writable, false, `${s.tag} [Symbol.toStringTag] non-writable`);
+      t.equal(tagDesc.enumerable, false, `${s.tag} [Symbol.toStringTag] non-enumerable`);
+      t.equal(tagDesc.configurable, true, `${s.tag} [Symbol.toStringTag] configurable`);
+      for (const m of s.members) {
+        const desc = Object.getOwnPropertyDescriptor(s.ctor.prototype, m)!;
+        t.equal(desc.enumerable, true, `${s.tag}.prototype.${m} is enumerable`);
+      }
+      for (const [m, len] of Object.entries(s.methodLengths ?? {})) {
+        t.equal(
+          (s.ctor.prototype as Record<string, Function>)[m]!.length,
+          len,
+          `${s.tag}.${m}.length`,
+        );
+      }
+    }
+    // Brand checks on incompatible receivers
+    t.throws(
+      () => Object.getOwnPropertyDescriptor(TextEncoder.prototype, 'encoding')!.get!.call({}),
+      TypeError,
+    );
+    t.throws(() => TextEncoder.prototype.encode.call({}), TypeError);
+    t.throws(() => TextDecoder.prototype.decode.call({}), TypeError);
+    t.throws(
+      () => Object.getOwnPropertyDescriptor(TextEncoderStream.prototype, 'readable')!.get!.call({}),
+      TypeError,
+    );
+    t.throws(
+      () => Object.getOwnPropertyDescriptor(TextDecoderStream.prototype, 'encoding')!.get!.call({}),
+      TypeError,
+    );
+  });
+});
+
+describe('structuredClone — HTML §§2.7.3–2.7.4 conformance', () => {
+  it('clones BigInt wrapper objects on both native and fallback paths (HTML §2.7.3 step 14)', (t) => {
+    const wrapped = Object(-9007199254740994n);
+    const nativeCopy = structuredClone(wrapped);
+    t.equal(typeof nativeCopy, 'object', 'cloned wrapper is object');
+    t.ok(nativeCopy instanceof BigInt, 'cloned wrapper is instanceof BigInt');
+    t.equal(nativeCopy.valueOf(), -9007199254740994n, 'cloned value matches');
+    t.ok(nativeCopy !== wrapped, 'cloned wrapper is distinct object');
+
+    // Force JS fallback path by pairing with a Blob
+    const fallbackCopy = structuredClone({ big: wrapped, blob: new Blob(['x']) });
+    t.ok(fallbackCopy.big instanceof BigInt, 'fallback BigInt wrapper preserved');
+    t.equal(fallbackCopy.big.valueOf(), -9007199254740994n, 'fallback value matches');
+    t.ok(fallbackCopy.big !== wrapped, 'fallback wrapper is distinct object');
+  });
+
+  it('clones custom-prototype objects cleanly on fallback path too', (t) => {
+    const proto = { inherited: 42 };
+    const obj = Object.create(proto) as { own: string; inherited?: number };
+    obj.own = 'yes';
+    const copy = structuredClone({ obj, blob: new Blob(['b']) });
+    t.equal(Object.getPrototypeOf(copy.obj), Object.prototype);
+    t.equal(copy.obj.own, 'yes');
+    t.equal('inherited' in copy.obj, false);
+  });
+
+  it('does not invoke Error subclass constructors during preflight or cloning', (t) => {
+    let ctorCalls = 0;
+    class SideEffectError extends TypeError {
+      constructor(msg: string) {
+        super(msg);
+        ctorCalls++;
+      }
+    }
+    const err = new SideEffectError('boom');
+    t.equal(ctorCalls, 1, 'constructor called once on creation');
+    const copy = structuredClone(err);
+    t.equal(ctorCalls, 1, 'structuredClone did NOT invoke subclass constructor');
+    t.ok(copy instanceof TypeError, 'clones as built-in TypeError');
+    t.equal(copy.message, 'boom');
+  });
+
+  it('transfers WritableStream and TransformStream and rejects invalid stream transfers', async (t) => {
+    // WritableStream transfer
+    const written: unknown[] = [];
+    const ws = new WritableStream({
+      write(chunk) {
+        written.push(chunk);
+      },
+    });
+    const movedWs = structuredClone(ws, { transfer: [ws as unknown as Transferable] });
+    t.equal(ws.locked, true, 'source WritableStream is locked');
+    t.equal(Object.getPrototypeOf(movedWs), WritableStream.prototype);
+    const writer = movedWs.getWriter();
+    await writer.write('one');
+    await writer.write('two');
+    await writer.close();
+    t.deepEqual(written, ['one', 'two'], 'writes forwarded to original sink');
+
+    // TransformStream transfer
+    const ts = new TransformStream<string, string>({
+      transform(chunk, controller) {
+        controller.enqueue(chunk.toUpperCase());
+      },
+    });
+    const movedTs = structuredClone(ts, { transfer: [ts as unknown as Transferable] });
+    t.equal(ts.readable.locked, true, 'source TransformStream readable locked');
+    t.equal(ts.writable.locked, true, 'source TransformStream writable locked');
+    t.ok(movedTs instanceof TransformStream);
+    const tw = movedTs.writable.getWriter();
+    const tr = movedTs.readable.getReader();
+    const read1 = tr.read();
+    await tw.write('hello');
+    t.deepEqual(await read1, { value: 'HELLO', done: false });
+    await tw.close();
+    t.deepEqual(await tr.read(), { value: undefined, done: true });
+
+    // Reject locked stream & TransformStream + its own readable/writable
+    const lockedWs = new WritableStream();
+    const lockWriter = lockedWs.getWriter();
+    t.throws(
+      () => structuredClone(lockedWs, { transfer: [lockedWs as unknown as Transferable] }),
+      isDataCloneError,
+      'locked WritableStream throws DataCloneError',
+    );
+    lockWriter.releaseLock();
+    const ts2 = new TransformStream();
+    t.throws(
+      () =>
+        structuredClone([ts2, ts2.readable], {
+          transfer: [ts2 as unknown as Transferable, ts2.readable as unknown as Transferable],
+        }),
+      isDataCloneError,
+      'TransformStream + its readable throws DataCloneError',
+    );
+    t.throws(
+      () =>
+        structuredClone([ts2.writable, ts2], {
+          transfer: [ts2.writable as unknown as Transferable, ts2 as unknown as Transferable],
+        }),
+      isDataCloneError,
+      'writable + its TransformStream throws DataCloneError',
+    );
+  });
+
+  it('keeps transferables untouched when cloning fails atomically', (t) => {
+    const ab = new ArrayBuffer(8);
+    const rs = new ReadableStream();
+    const { port1, port2 } = new MessageChannel();
+    try {
+      t.throws(
+        () =>
+          structuredClone(
+            { fn: () => {}, ab, rs, port1 },
+            {
+              transfer: [ab, rs as unknown as Transferable, port1 as unknown as Transferable],
+            },
+          ),
+        isDataCloneError,
+      );
+      t.equal(ab.byteLength, 8, 'ArrayBuffer remains attached after failed clone');
+      t.equal(rs.locked, false, 'ReadableStream remains unlocked after failed clone');
+      // port1 must still be transferable (not neutered)
+      const moved = structuredClone(port1, { transfer: [port1 as unknown as Transferable] });
+      t.ok(moved instanceof MessagePort);
+      moved.close();
+    } finally {
+      port1.close();
+      port2.close();
     }
   });
 });
