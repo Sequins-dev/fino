@@ -456,7 +456,9 @@ const __finoDefineProperty = Object.defineProperty;
 ${mediatedFetch ? MEDIATED_FETCH : ''}
 for (const name of [
   'fetch', 'EventSource', 'WebSocket', 'WebTransport',
-  'WebTransportDatagramDuplexStream', 'BroadcastChannel',
+  'WebTransportBidirectionalStream', 'WebTransportDatagramDuplexStream',
+  'WebTransportError', 'WebTransportReceiveStream', 'WebTransportSendStream',
+  'BroadcastChannel',
 ]) {
   __finoDefineProperty(__finoRoot, name, {
     value: ${mediatedFetch ? "name === 'fetch' ? __finoSandboxFetch : undefined" : 'undefined'},

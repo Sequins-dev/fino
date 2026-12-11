@@ -54,14 +54,17 @@ export * from './http/websocket.ts';
 export { HttpSession } from './http/client.ts';
 export {
   WebTransport,
+  WebTransportBidirectionalStream,
   WebTransportDatagramDuplexStream,
-  type WebTransportBidirectionalStream,
+  WebTransportError,
+  WebTransportReceiveStream,
+  WebTransportSendStream,
   type WebTransportCloseInfo,
+  type WebTransportErrorOptions,
+  type WebTransportErrorSource,
   type WebTransportHash,
   type WebTransportOptions,
-  type WebTransportReceiveStream,
   type WebTransportReceiveStreamStats,
-  type WebTransportSendStream,
   type WebTransportSendStreamStats,
   type WebTransportStats,
 } from '../globals/webtransport.ts';

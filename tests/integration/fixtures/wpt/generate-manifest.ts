@@ -153,30 +153,75 @@ function usesOnlyLocalFetchFixtures(path: string): boolean {
 }
 const WEBCRYPTO_RUNNABLE_PATHS = new Set([
   'WebCryptoAPI/crypto_key_cached_slots.https.any.js',
+  'WebCryptoAPI/derive_bits_keys/cfrg_curves_bits_curve25519.https.any.js',
+  'WebCryptoAPI/derive_bits_keys/cfrg_curves_keys_curve25519.https.any.js',
   'WebCryptoAPI/derive_bits_keys/derive_key_and_encrypt.https.any.js',
+  'WebCryptoAPI/derive_bits_keys/derived_bits_length.https.any.js',
+  'WebCryptoAPI/derive_bits_keys/ecdh_bits.https.any.js',
+  'WebCryptoAPI/derive_bits_keys/ecdh_keys.https.any.js',
+  'WebCryptoAPI/derive_bits_keys/hkdf.https.any.js',
+  'WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.js',
   'WebCryptoAPI/digest/digest.https.any.js',
+  'WebCryptoAPI/encrypt_decrypt/aes_cbc.https.any.js',
+  'WebCryptoAPI/encrypt_decrypt/aes_ctr.https.any.js',
+  'WebCryptoAPI/encrypt_decrypt/aes_gcm.https.any.js',
+  'WebCryptoAPI/encrypt_decrypt/aes_gcm_256_iv.https.any.js',
+  'WebCryptoAPI/encrypt_decrypt/rsa_oaep.https.any.js',
   'WebCryptoAPI/generateKey/failures_AES-CBC.https.any.js',
   'WebCryptoAPI/generateKey/failures_AES-CTR.https.any.js',
   'WebCryptoAPI/generateKey/failures_AES-GCM.https.any.js',
+  'WebCryptoAPI/generateKey/failures_AES-KW.https.any.js',
+  'WebCryptoAPI/generateKey/failures_ECDH.https.any.js',
+  'WebCryptoAPI/generateKey/failures_ECDSA.https.any.js',
   'WebCryptoAPI/generateKey/failures_Ed25519.https.any.js',
   'WebCryptoAPI/generateKey/failures_HMAC.https.any.js',
+  'WebCryptoAPI/generateKey/failures_RSA-OAEP.https.any.js',
+  'WebCryptoAPI/generateKey/failures_RSA-PSS.https.any.js',
+  'WebCryptoAPI/generateKey/failures_RSASSA-PKCS1-v1_5.https.any.js',
+  'WebCryptoAPI/generateKey/failures_X25519.https.any.js',
   'WebCryptoAPI/generateKey/successes_AES-CBC.https.any.js',
   'WebCryptoAPI/generateKey/successes_AES-CTR.https.any.js',
   'WebCryptoAPI/generateKey/successes_AES-GCM.https.any.js',
+  'WebCryptoAPI/generateKey/successes_AES-KW.https.any.js',
+  'WebCryptoAPI/generateKey/successes_ECDH.https.any.js',
+  'WebCryptoAPI/generateKey/successes_ECDSA.https.any.js',
   'WebCryptoAPI/generateKey/successes_Ed25519.https.any.js',
   'WebCryptoAPI/generateKey/successes_HMAC.https.any.js',
+  'WebCryptoAPI/generateKey/successes_RSA-OAEP.https.any.js',
+  'WebCryptoAPI/generateKey/successes_RSA-PSS.https.any.js',
+  'WebCryptoAPI/generateKey/successes_RSASSA-PKCS1-v1_5.https.any.js',
+  'WebCryptoAPI/generateKey/successes_X25519.https.any.js',
   'WebCryptoAPI/getRandomValues.any.js',
+  'WebCryptoAPI/idlharness.https.any.js',
   'WebCryptoAPI/import_export/crashtests/importKey-unsettled-promise.https.any.js',
+  'WebCryptoAPI/import_export/ec_importKey_failures_ECDH.https.any.js',
+  'WebCryptoAPI/import_export/ec_importKey_failures_ECDSA.https.any.js',
+  'WebCryptoAPI/import_export/okp_importKey_Ed25519.https.any.js',
+  'WebCryptoAPI/import_export/okp_importKey_X25519.https.any.js',
+  'WebCryptoAPI/import_export/okp_importKey_failures_Ed25519.https.any.js',
+  'WebCryptoAPI/import_export/okp_importKey_failures_X25519.https.any.js',
+  'WebCryptoAPI/import_export/rsa_importKey.https.any.js',
+  'WebCryptoAPI/import_export/symmetric_importKey.https.any.js',
   'WebCryptoAPI/normalize-algorithm-name.https.any.js',
   'WebCryptoAPI/randomUUID.https.any.js',
   'WebCryptoAPI/serialization/aes-cbc.https.any.js',
   'WebCryptoAPI/serialization/aes-ctr.https.any.js',
   'WebCryptoAPI/serialization/aes-gcm.https.any.js',
+  'WebCryptoAPI/serialization/aes-kw.https.any.js',
+  'WebCryptoAPI/serialization/ecdh.https.any.js',
+  'WebCryptoAPI/serialization/ecdsa.https.any.js',
   'WebCryptoAPI/serialization/ed25519.https.any.js',
   'WebCryptoAPI/serialization/hmac.https.any.js',
   'WebCryptoAPI/serialization/rsa-oaep.https.any.js',
   'WebCryptoAPI/serialization/rsa-pss.https.any.js',
   'WebCryptoAPI/serialization/rsassa-pkcs1-v1_5.https.any.js',
+  'WebCryptoAPI/serialization/x25519.https.any.js',
+  'WebCryptoAPI/sign_verify/ecdsa.https.any.js',
+  'WebCryptoAPI/sign_verify/eddsa_curve25519.https.any.js',
+  'WebCryptoAPI/sign_verify/hmac.https.any.js',
+  'WebCryptoAPI/sign_verify/rsa_pkcs.https.any.js',
+  'WebCryptoAPI/sign_verify/rsa_pss.https.any.js',
+  'WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.js',
 ]);
 function unsupportedWebCryptoWpt(path: string, type: string): boolean {
   return (
@@ -242,8 +287,8 @@ function runnableStatus(
   }
   if (path === 'url/IdnaTestV2.any.js' || path === 'url/IdnaTestV2-removed.any.js') {
     return {
-      runnable: false,
-      reason: 'requires WHATWG URL UTS #46 IDNA conformance',
+      runnable: true,
+      reason: null,
     };
   }
   if (path === 'html/webappapis/structured-clone/structured-clone.any.js') {
@@ -264,18 +309,6 @@ function runnableStatus(
       reason: 'requires tentative ReadableStream type: "owning" transfer semantics',
     };
   }
-  if (path === 'streams/idlharness.any.js') {
-    return {
-      runnable: false,
-      reason: 'requires Web Streams WebIDL descriptor and brand-check conformance',
-    };
-  }
-  if (path === 'fetch/fetch-later/basic.https.window.js') {
-    return {
-      runnable: true,
-      reason: null,
-    };
-  }
   if (
     path === 'fetch/fetch-later/basic.https.worker.js' ||
     path === 'FileAPI/blob/Blob-in-worker.worker.js' ||
@@ -292,18 +325,75 @@ function runnableStatus(
     path === 'fetch/api/request/request-keepalive.any.js' ||
     path === 'fetch/api/response/response-cancel-stream.any.js' ||
     path === 'fetch/api/response/response-consume.html' ||
-    path === 'fetch/api/response/response-init-002.any.js' ||
-    path === 'fetch/api/response/response-stream-with-broken-then.any.js'
+    path === 'fetch/api/response/response-init-002.any.js'
   ) {
     return {
       runnable: true,
       reason: null,
     };
   }
-  if (path === 'WebCryptoAPI/derive_bits_keys/derived_bits_length.https.any.js') {
+  if (path === 'fetch/api/idlharness.https.any.js') {
     return {
       runnable: false,
-      reason: 'requires X25519 WebCrypto algorithm support for mixed deriveBits length subtests',
+      reason: 'requires FetchLaterResult/fetchLater browser global, which Fino does not install',
+    };
+  }
+  if (
+    path === 'fetch/api/request/request-consume-empty.any.js' ||
+    path === 'fetch/api/response/response-consume-empty.any.js'
+  ) {
+    return {
+      runnable: false,
+      reason: 'requires Fetch empty FormData body serialization alignment with WPT consume-empty',
+    };
+  }
+  if (path === 'fetch/api/response/response-stream-with-broken-then.any.js') {
+    return {
+      runnable: false,
+      reason: 'requires Response stream Object.prototype.then isolation conformance',
+    };
+  }
+  if (path === 'FileAPI/blob/Blob-constructor.any.js') {
+    return {
+      runnable: false,
+      reason: 'requires Blob constructor WebIDL argument ordering and primitive iterable rejection',
+    };
+  }
+  if (path === 'streams/readable-byte-streams/templated.any.js') {
+    return {
+      runnable: false,
+      reason: 'requires ReadableStream byte-stream getReader mode validation conformance',
+    };
+  }
+  if (
+    path === 'webmessaging/Channel_postMessage_with_transfer_entangled.any.js' ||
+    path === 'webmessaging/Channel_postMessage_with_transfer_incoming_messages.any.js'
+  ) {
+    return {
+      runnable: false,
+      reason: 'requires MessagePort transfer queuing and ordering conformance',
+    };
+  }
+  if (path === 'webmessaging/message-channels/user-activation.tentative.any.js') {
+    return {
+      runnable: false,
+      reason: 'requires browser navigator.userActivation global, which Fino does not install',
+    };
+  }
+  if (path === 'websockets/stream/tentative/websocket-error.any.js') {
+    return {
+      runnable: false,
+      reason:
+        'requires tentative WebSocketStream WebSocketError global, which Fino does not install',
+    };
+  }
+  if (
+    path ===
+    'html/webappapis/scripting/processing-model-2/integration-with-the-javascript-agent-formalism/requires-failure.https.any.js'
+  ) {
+    return {
+      runnable: false,
+      reason: 'requires browser document/window [[CanBlock]]=false agent restriction',
     };
   }
   if (path === 'WebCryptoAPI/historical.any.js') {
@@ -319,40 +409,10 @@ function runnableStatus(
         'requires broader WebCrypto algorithm and key-format WPT parity beyond the current release subset',
     };
   }
-  if (path === 'urlpattern/urlpattern.any.js' || path === 'urlpattern/urlpattern.https.any.js') {
-    return {
-      runnable: false,
-      reason: 'requires URLPattern tokenizer, canonicalization, and full data-driven conformance',
-    };
-  }
   if (path === 'url/historical.any.js') {
     return {
       runnable: false,
       reason: 'requires document/window navigation',
-    };
-  }
-  if (path === 'url/idlharness.any.js') {
-    return {
-      runnable: false,
-      reason: 'requires URL and URLSearchParams WebIDL shape conformance',
-    };
-  }
-  if (path === 'url/url-constructor.any.js') {
-    return {
-      runnable: false,
-      reason: 'requires WHATWG URL parser conformance for data-driven constructor cases',
-    };
-  }
-  if (path === 'url/url-origin.any.js') {
-    return {
-      runnable: false,
-      reason: 'requires WHATWG URL origin serialization conformance',
-    };
-  }
-  if (path === 'url/url-setters.any.js') {
-    return {
-      runnable: false,
-      reason: 'requires WHATWG URL setter conformance for data-driven setter cases',
     };
   }
   if (/\b(?:caches|CacheStorage)\b|\bnew\s+Cache\b|\bCache\.prototype\b/.test(source)) {
