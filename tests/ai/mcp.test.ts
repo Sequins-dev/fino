@@ -875,6 +875,74 @@ describe('fino:ai/mcp — MCPClient', () => {
     disposePrompts();
     await client.close();
   });
+
+  it('hydrates signals subscribed before connect() and handles optional/closed refreshes cleanly', async (t) => {
+    const [clientTransport, serverTransport] = loopbackPair();
+    const server = mcpServer({
+      tools: () => [
+        tool({
+          name: 'pre_sub',
+          description: 'Pre-subscribed tool',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => 'ok',
+        }),
+      ],
+      resources: () => [{ uri: 'memo://pre' }],
+      prompts: () => [{ name: 'pre_prompt' }],
+      listChanged: { tools: true, resources: true, prompts: true },
+    });
+    void server.serve(serverTransport);
+
+    const client = new MCPClient({ transport: clientTransport });
+    // Subscribe BEFORE connect().
+    const disposeTools = client.tools.subscribe(() => {});
+    const disposeResources = client.resources.subscribe(() => {});
+    const disposeTemplates = client.resourceTemplates.subscribe(() => {});
+    const disposePrompts = client.prompts.subscribe(() => {});
+    t.deepEqual(client.tools.get(), [], 'empty before connect()');
+
+    await client.connect();
+    t.equal(client.tools.get()[0]?.name, 'pre_sub', 'tools populated upon connect()');
+    t.equal(client.resources.get()[0]?.uri, 'memo://pre', 'resources populated upon connect()');
+    t.equal(client.prompts.get()[0]?.name, 'pre_prompt', 'prompts populated upon connect()');
+
+    // Trigger a resources list_changed notification when server lacks templates and then close mid-refresh.
+    await server.notifyResourcesChanged();
+    await client.close();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    disposeTools();
+    disposeResources();
+    disposeTemplates();
+    disposePrompts();
+
+    // Server that omits resources/templates/list (returns MethodNotFound) must not leak unhandled rejections.
+    const [clientTransport2, serverTransport2] = loopbackPair();
+    const minimalService = new JsonRpcService()
+      .method('initialize')
+      .handle(() => ({
+        protocolVersion: '2025-06-18',
+        capabilities: { resources: { listChanged: true } },
+        serverInfo: { name: 'no-templates', version: '1' },
+      }))
+      .method('notifications/initialized')
+      .handle(() => undefined)
+      .method('resources/list')
+      .handle(() => ({ resources: [{ uri: 'memo://only-res' }] }));
+    const peer2 = new JsonRpcPeer(serverTransport2, minimalService);
+    const client2 = new MCPClient({ transport: clientTransport2 });
+    const disposeRes2 = client2.resources.subscribe(() => {});
+    const disposeTpl2 = client2.resourceTemplates.subscribe(() => {});
+    await client2.connect();
+    t.equal(client2.resources.get()[0]?.uri, 'memo://only-res');
+    t.deepEqual(client2.resourceTemplates.get(), []);
+    await peer2.notify('notifications/resources/list_changed');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    disposeRes2();
+    disposeTpl2();
+    await client2.close();
+    await peer2.close();
+  });
   it('routes resource update notifications to the matching custom transport subscription', async (t) => {
     const server = mcpServer({
       resources: [{ uri: 'memo://one' }, { uri: 'memo://two' }],

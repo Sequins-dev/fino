@@ -10,6 +10,7 @@
 import { DiskFileSystem } from '../../file/fs.ts';
 import { resolve } from '../../file/path.ts';
 import { cwd } from '../../process.ts';
+import { removeTree } from '../file/tree.ts';
 import {
   extractApi,
   normalizeModuleSpecifier,
@@ -22,6 +23,7 @@ import {
 import { ApiDocModel, type FlatSymbol } from './render.ts';
 
 const fs = new DiskFileSystem();
+let docTestSerial = 0;
 
 export interface DocTestExample {
   module: ModuleDoc;
@@ -34,6 +36,9 @@ export interface DocTestRunResult {
   files: string[];
   runnable: number;
   ignored: number;
+  passed: number;
+  failed: number;
+  skipped: number;
   message: string;
 }
 
@@ -125,14 +130,48 @@ export async function runDocTests(files: string[]): Promise<DocTestRunResult> {
   if (files.length === 0) throw new Error('fino doc test: no source files specified');
   const api = await extractApi(files, false);
   const examples = extractDocTestExamples(api);
-  const tempDir = `/tmp/fino-doc-test-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  const tempDir = `/tmp/fino-doc-test-${Date.now()}-${docTestSerial++}-${Math.floor(Math.random() * 1e6)}`;
   await fs.mkdirRecursive(tempDir);
-  const testPath = `${tempDir}/doc-examples.test.ts`;
-  const { source, runnable, ignored } = buildDocTestModuleSource(examples);
-  await writeTextFile(testPath, source);
-  await import(normalizeModuleSpecifier(testPath));
-  const { run } = await import('fino:test/test');
-  await run({});
-  const message = `${runnable} passed\n${ignored} ignored`;
-  return { files, runnable, ignored, message };
+  try {
+    const testPath = `${tempDir}/doc-examples.test.ts`;
+    const { source, runnable, ignored } = buildDocTestModuleSource(examples);
+    await writeTextFile(testPath, source);
+    await import(normalizeModuleSpecifier(testPath));
+    const { _prepareRun, _runPreparedEntry } = await import('../test/core.ts');
+    const prepared = _prepareRun({});
+    let passed = 0;
+    let failed = 0;
+    let skipped = 0;
+    for (let i = 0; i < prepared.count; i++) {
+      const entry = await _runPreparedEntry(prepared, i, {});
+      for (const record of entry.output) {
+        if (record.tap) console.log(record.text);
+      }
+      for (const testCase of entry.cases) {
+        if (testCase.status === 'pass') passed += 1;
+        else if (testCase.status === 'fail') failed += 1;
+        else if (testCase.status === 'skip') skipped += 1;
+      }
+      if (entry.diagnostics.length > 0) {
+        for (const diag of entry.diagnostics) {
+          console.log(`# ${diag.title}`);
+          for (const errLines of diag.errors) {
+            for (const line of errLines) console.log(`#   ${line}`);
+          }
+        }
+      }
+    }
+    const lines = [`${passed} passed`];
+    if (failed > 0) lines.push(`${failed} failed`);
+    lines.push(`${skipped} ignored`);
+    const message = lines.join('\n');
+    if (failed > 0) {
+      throw new Error(
+        `fino doc test failed: ${passed} passed, ${failed} failed, ${skipped} ignored`,
+      );
+    }
+    return { files, runnable, ignored, passed, failed, skipped, message };
+  } finally {
+    await removeTree(tempDir);
+  }
 }

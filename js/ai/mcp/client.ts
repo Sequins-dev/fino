@@ -7,7 +7,13 @@
  * instances, and answers server-initiated roots, sampling, and elicitation
  * requests.
  */
-import { INVALID_REQUEST, JsonRpcError, JsonRpcPeer, JsonRpcService } from 'fino:jsonrpc';
+import {
+  INVALID_REQUEST,
+  JsonRpcError,
+  JsonRpcPeer,
+  JsonRpcService,
+  METHOD_NOT_FOUND,
+} from 'fino:jsonrpc';
 import { httpTransport as jsonRpcHttpTransport } from 'fino:jsonrpc/transport';
 import type { DisposableTransport } from 'fino:jsonrpc/transport';
 import { Tool } from 'fino:ai/tool';
@@ -117,28 +123,28 @@ export class MCPClient {
   #promptSetters = new Set<(items: McpPrompt[]) => void>();
   #toolsSignal = lazy<Tool[]>([], (set) => {
     this.#toolSetters.add(set);
-    void this.#refreshTools(set);
+    this.#runBackgroundRefresh(this.#refreshTools(set));
     return () => {
       this.#toolSetters.delete(set);
     };
   });
   #resourcesSignal = lazy<McpResource[]>([], (set) => {
     this.#resourceSetters.add(set);
-    void this.#refreshResources(set);
+    this.#runBackgroundRefresh(this.#refreshResources(set));
     return () => {
       this.#resourceSetters.delete(set);
     };
   });
   #resourceTemplatesSignal = lazy<McpResourceTemplate[]>([], (set) => {
     this.#resourceTemplateSetters.add(set);
-    void this.#refreshResourceTemplates(set);
+    this.#runBackgroundRefresh(this.#refreshResourceTemplates(set));
     return () => {
       this.#resourceTemplateSetters.delete(set);
     };
   });
   #promptsSignal = lazy<McpPrompt[]>([], (set) => {
     this.#promptSetters.add(set);
-    void this.#refreshPrompts(set);
+    this.#runBackgroundRefresh(this.#refreshPrompts(set));
     return () => {
       this.#promptSetters.delete(set);
     };
@@ -175,17 +181,19 @@ export class MCPClient {
       })
       .method('notifications/tools/list_changed')
       .handle(async () => {
-        void this.#refreshTools();
+        this.#runBackgroundRefresh(this.#refreshTools());
         await opts.onToolsChanged?.();
       })
       .method('notifications/resources/list_changed')
       .handle(async () => {
-        void Promise.all([this.#refreshResources(), this.#refreshResourceTemplates()]);
+        this.#runBackgroundRefresh(
+          Promise.all([this.#refreshResources(), this.#refreshResourceTemplates()]).then(() => {}),
+        );
         await opts.onResourcesChanged?.();
       })
       .method('notifications/prompts/list_changed')
       .handle(async () => {
-        void this.#refreshPrompts();
+        this.#runBackgroundRefresh(this.#refreshPrompts());
         await opts.onPromptsChanged?.();
       })
       .method('notifications/resources/updated')
@@ -246,32 +254,62 @@ export class MCPClient {
     return this.#promptsSignal;
   }
 
+  #runBackgroundRefresh(task: Promise<void>): void {
+    void task.catch(() => {
+      // Background signal refreshes are triggered by lazy activation and
+      // server notifications; closed transports or server errors must not
+      // leak as unhandled promise rejections.
+    });
+  }
+
   async #refreshTools(one?: (items: Tool[]) => void): Promise<void> {
     if (!this.#connected) return;
+    if (!one && this.#toolSetters.size === 0) return;
     const items = await this.listTools();
-    if (one) one(items);
-    else for (const set of this.#toolSetters) set(items);
+    if (one) {
+      if (this.#toolSetters.has(one)) one(items);
+    } else {
+      for (const set of this.#toolSetters) set(items);
+    }
   }
 
   async #refreshResources(one?: (items: McpResource[]) => void): Promise<void> {
     if (!this.#connected) return;
+    if (!one && this.#resourceSetters.size === 0) return;
     const items = await this.listResources();
-    if (one) one(items);
-    else for (const set of this.#resourceSetters) set(items);
+    if (one) {
+      if (this.#resourceSetters.has(one)) one(items);
+    } else {
+      for (const set of this.#resourceSetters) set(items);
+    }
   }
 
   async #refreshResourceTemplates(one?: (items: McpResourceTemplate[]) => void): Promise<void> {
     if (!this.#connected) return;
-    const items = await this.listResourceTemplates();
-    if (one) one(items);
-    else for (const set of this.#resourceTemplateSetters) set(items);
+    if (!one && this.#resourceTemplateSetters.size === 0) return;
+    let items: McpResourceTemplate[];
+    try {
+      items = await this.listResourceTemplates();
+    } catch (error) {
+      if (error instanceof JsonRpcError && error.code === METHOD_NOT_FOUND) return;
+      throw error;
+    }
+    if (one) {
+      if (this.#resourceTemplateSetters.has(one)) one(items);
+    } else {
+      for (const set of this.#resourceTemplateSetters) set(items);
+    }
   }
 
   async #refreshPrompts(one?: (items: McpPrompt[]) => void): Promise<void> {
     if (!this.#connected) return;
+    if (!one && this.#promptSetters.size === 0) return;
     const items = await this.listPrompts();
-    if (one) one(items);
-    else for (const set of this.#promptSetters) set(items);
+    if (one) {
+      if (this.#promptSetters.has(one)) one(items);
+    } else {
+      for (const set of this.#promptSetters) set(items);
+    }
   }
 
   /**
@@ -294,6 +332,14 @@ export class MCPClient {
     });
     await this.#peer.notify('notifications/initialized');
     this.#connected = true;
+    const refreshes: Promise<void>[] = [];
+    if (this.#toolSetters.size > 0) refreshes.push(this.#refreshTools().catch(() => {}));
+    if (this.#resourceSetters.size > 0) refreshes.push(this.#refreshResources().catch(() => {}));
+    if (this.#resourceTemplateSetters.size > 0) {
+      refreshes.push(this.#refreshResourceTemplates().catch(() => {}));
+    }
+    if (this.#promptSetters.size > 0) refreshes.push(this.#refreshPrompts().catch(() => {}));
+    if (refreshes.length > 0) await Promise.all(refreshes);
   }
 
   #assertConnected(): void {
@@ -541,6 +587,7 @@ export class MCPClient {
    * can exit. The client cannot be reused after closing.
    */
   async close(): Promise<void> {
+    this.#connected = false;
     await this.#peer.close();
   }
 

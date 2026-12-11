@@ -160,6 +160,75 @@ describe('internal:tty/session lifecycle', () => {
     t.equal(restores, 1, 'terminal restored on mount failure');
   });
 
+  it('rolls back spinner clock, input, and terminal state when onEnter throws', (t) => {
+    let clockReleases = 0;
+    let restores = 0;
+    const input = mockInput([]);
+
+    t.throws(
+      () =>
+        createTerminalSession({
+          element: h(Text, null, 'hello'),
+          trackResize: false,
+          enableInput: true,
+          mouse: false,
+          querySize: () => ({ width: 20, height: 5 }),
+          holdClock: () => () => {
+            clockReleases++;
+          },
+          createInput: () => input,
+          onEnter() {
+            throw new Error('onEnter failed');
+          },
+          onCommit: (tree, ctx) => ctx.retained.sink.commit(tree),
+          onRestore() {
+            restores++;
+          },
+        }),
+      /onEnter failed/,
+    );
+    t.equal(clockReleases, 1, 'spinner clock released when onEnter throws');
+    t.equal(input.closed, 1, 'input closed when onEnter throws');
+    t.equal(restores, 1, 'terminal restored when onEnter throws');
+  });
+
+  it('tears down cleanly and routes errors when onEvent throws in the background input loop', async (t) => {
+    let clockReleases = 0;
+    let restores = 0;
+    const observedErrors: unknown[] = [];
+    const input = mockInput([{ type: 'key', key: 'x', text: 'x' }]);
+
+    const session = createTerminalSession({
+      element: h(Text, null, 'hello'),
+      trackResize: false,
+      enableInput: true,
+      mouse: false,
+      querySize: () => ({ width: 20, height: 5 }),
+      holdClock: () => () => {
+        clockReleases++;
+      },
+      createInput: () => input,
+      onCommit: (tree, ctx) => ctx.retained.sink.commit(tree),
+      onEvent() {
+        throw new Error('onEvent boom');
+      },
+      onError(error) {
+        observedErrors.push(error);
+      },
+      onRestore() {
+        restores++;
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    t.equal(session.stopped, true, 'session stopped after input loop error');
+    t.equal(clockReleases, 1, 'spinner clock released after input loop error');
+    t.equal(input.closed, 1, 'input closed after input loop error');
+    t.equal(restores, 1, 'terminal restored after input loop error');
+    t.equal(observedErrors.length, 1, 'onError received the uncaught input loop error');
+    t.match((observedErrors[0] as Error).message, /onEvent boom/);
+  });
+
   it('does not leak @internal inline layout helpers from fino:tty/inline', (t) => {
     t.equal('footerTop' in inlinePublic, false, 'footerTop is internal-only');
     t.equal('composeInline' in inlinePublic, false, 'composeInline is internal-only');

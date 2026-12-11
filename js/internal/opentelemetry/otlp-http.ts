@@ -132,6 +132,8 @@ export function normalizeOtlpOptions(
   };
 }
 
+const SIGNAL_SUFFIX_RE = /\/v1\/(?:traces|metrics|logs)\/?$/;
+
 /** Resolve the full signal endpoint URL from base endpoint and per-signal overrides. @internal */
 export function signalUrl(
   baseEndpoint: string,
@@ -139,8 +141,16 @@ export function signalUrl(
   path: OtlpSignal,
 ): string {
   if (signalEndpoints[path]) return signalEndpoints[path]!;
-  if (baseEndpoint.endsWith(`/v1/${path}`)) return baseEndpoint;
-  if (baseEndpoint.includes('/v1/')) return baseEndpoint;
+  try {
+    const parsed = new URL(baseEndpoint);
+    if (SIGNAL_SUFFIX_RE.test(parsed.pathname)) return baseEndpoint;
+    if (parsed.search || parsed.hash) {
+      parsed.pathname = parsed.pathname.replace(/\/$/, '') + `/v1/${path}`;
+      return parsed.toString();
+    }
+  } catch {
+    if (SIGNAL_SUFFIX_RE.test(baseEndpoint)) return baseEndpoint;
+  }
   return baseEndpoint.replace(/\/$/, '') + `/v1/${path}`;
 }
 
@@ -220,10 +230,25 @@ export async function postOtlp(
   const url = signalUrl(cfg.baseEndpoint, cfg.signalEndpoints, path);
   const attemptExport = async (): Promise<ExportResult> => {
     if (cfg.isShutdown()) return { code: 'failure' };
-    let signal: AbortSignal | undefined;
-    if (cfg.timeoutMillis > 0 && typeof AbortSignal.timeout === 'function') {
-      signal = AbortSignal.timeout(cfg.timeoutMillis);
+    let timeoutController: AbortController | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    if (cfg.timeoutMillis > 0) {
+      timeoutController = new AbortController();
+      timeoutId = setTimeout(() => {
+        const timeoutErr = new Error('The operation timed out.');
+        timeoutErr.name = 'TimeoutError';
+        timeoutController!.abort(timeoutErr);
+      }, cfg.timeoutMillis);
     }
+    const signals: AbortSignal[] = [];
+    if (cfg.shutdownSignal) signals.push(cfg.shutdownSignal);
+    if (timeoutController) signals.push(timeoutController.signal);
+    const signal =
+      signals.length === 0
+        ? undefined
+        : signals.length === 1
+          ? signals[0]
+          : AbortSignal.any(signals);
     const requestHeaders = {
       'content-type': contentType,
       ...(encoding ? { 'content-encoding': encoding } : {}),
@@ -240,26 +265,30 @@ export async function postOtlp(
         : { bodyBytes: new Uint8Array(requestBody) }),
     });
     let response: Response;
-    try {
-      response = await withoutProviderContexts(() => {
-        const init: RequestInit = {
-          method: 'POST',
-          headers: requestHeaders,
-          body: requestBody as BodyInit,
-          ...(signal ? { signal } : {}),
-        };
-        return globalThis.fetch(url, init);
-      });
-    } catch (error) {
-      const failure = error instanceof Error ? error : new Error(String(error));
-      cfg.onError?.(failure);
-      throw failure;
-    }
     let responseText = '';
     try {
-      responseText = await response.text();
-    } catch {
-      responseText = '';
+      try {
+        response = await withoutProviderContexts(() => {
+          const init: RequestInit = {
+            method: 'POST',
+            headers: requestHeaders,
+            body: requestBody as BodyInit,
+            ...(signal ? { signal } : {}),
+          };
+          return globalThis.fetch(url, init);
+        });
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        cfg.onError?.(failure);
+        throw failure;
+      }
+      try {
+        responseText = await response.text();
+      } catch {
+        responseText = '';
+      }
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
     }
     const responseHeaders = responseHeadersObject(response);
     cfg.onResponse?.({

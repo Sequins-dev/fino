@@ -74,6 +74,7 @@ export class BatchQueue<T> {
   #timer: ReturnType<typeof setTimeout> | null = null;
   #flushing: Promise<void> | null = null;
   #droppedCount = 0;
+  #closed = false;
 
   /**
    * Create a bounded batch queue backed by `exporter`.
@@ -115,6 +116,7 @@ export class BatchQueue<T> {
    * this arms the timer to invoke `forceFlush()` after the configured delay.
    */
   enqueue(item: T): boolean {
+    if (this.#closed) return false;
     if (this.#queue.length >= this.#maxQueueSize) {
       this.#droppedCount++;
       return false;
@@ -175,8 +177,9 @@ export class BatchQueue<T> {
     }
   }
 
-  /** Cancel any pending timer and flush all remaining buffered items. */
+  /** Cancel any pending timer, stop accepting new items, and flush remaining buffered items. */
   async shutdown(): Promise<void> {
+    this.#closed = true;
     this.#clearTimer();
     await this.forceFlush();
   }

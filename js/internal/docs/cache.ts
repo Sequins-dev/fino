@@ -22,7 +22,6 @@ import { userCacheDir } from '../user-cache.ts';
 import { onAbort } from 'internal:abort';
 
 const fs = new DiskFileSystem();
-const decoder = new TextDecoder();
 const KEY = /^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*$/;
 let stagingSerial = 0;
 
@@ -86,7 +85,9 @@ async function complete(build: Omit<DocsBuild, 'built'>): Promise<boolean> {
   }
 }
 
-async function readAll(stream: AsyncIterable<Uint8Array>): Promise<string> {
+/** Drain an async UTF-8 byte stream with its own streaming decoder instance. @internal */
+export async function readAll(stream: AsyncIterable<Uint8Array>): Promise<string> {
+  const decoder = new TextDecoder();
   let text = '';
   for await (const chunk of stream) text += decoder.decode(chunk, { stream: true });
   return text + decoder.decode();

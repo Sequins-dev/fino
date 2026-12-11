@@ -62,7 +62,9 @@ import { ByteReader, ByteWriter } from 'fino:bytes/cursor';
 const _textEncoder = new TextEncoder();
 const _textDecoder = new TextDecoder('utf-8', { fatal: true });
 const _codecMarker = Symbol('fino.protobuf.codec');
+const _decodeIntoMarker = Symbol('fino.protobuf.decodeInto');
 const _maxFieldNumber = 0x1fffffff;
+const _maxRecursionDepth = 100;
 
 type NumberType =
   | 'int32'
@@ -180,6 +182,11 @@ export class ProtobufError extends Error {
 
 type AnyCodec = MessageCodec<Record<string, unknown>> & {
   readonly [_codecMarker]: true;
+  readonly [_decodeIntoMarker]: (
+    bytes: Uint8Array,
+    target: Record<string, unknown> | undefined,
+    depth: number,
+  ) => Record<string, unknown>;
 };
 
 interface RuntimeField {
@@ -236,7 +243,7 @@ class Reader extends ByteReader {
     return length;
   }
 
-  skipField(wireType: number, fieldNumber: number): void {
+  skipField(wireType: number, fieldNumber: number, depth = 0): void {
     if (wireType === 0) {
       this.readBigVarUint();
       return;
@@ -250,6 +257,12 @@ class Reader extends ByteReader {
       return;
     }
     if (wireType === 3) {
+      if (depth >= _maxRecursionDepth) {
+        throw new ProtobufError(
+          `maximum recursion depth (${_maxRecursionDepth}) exceeded`,
+          this.position,
+        );
+      }
       while (!this.done) {
         const tag = this.tag();
         if (tag.wireType === 4) {
@@ -258,7 +271,7 @@ class Reader extends ByteReader {
           }
           return;
         }
-        this.skipField(tag.wireType, tag.number);
+        this.skipField(tag.wireType, tag.number, depth + 1);
       }
       throw new ProtobufError('unterminated group', this.position);
     }
@@ -416,8 +429,10 @@ function _decodeScalar(reader: Reader, type: ScalarType): unknown {
   throw new ProtobufError(`${type} is not a scalar wire value`, reader.position);
 }
 
-function _decodeValue(reader: Reader, type: ScalarType | AnyCodec): unknown {
-  if (_isCodec(type)) return type.decode(reader.readBytes(reader.length()));
+function _decodeValue(reader: Reader, type: ScalarType | AnyCodec, depth = 0): unknown {
+  if (_isCodec(type)) {
+    return type[_decodeIntoMarker](reader.readBytes(reader.length()), undefined, depth + 1);
+  }
   if (type === 'string') {
     const offset = reader.position;
     try {
@@ -525,12 +540,22 @@ function _decodeMessage(
   fields: RuntimeField[],
   byNumber: Map<number, RuntimeField>,
   bytes: Uint8Array,
-) {
-  const value: Record<string, unknown> = {};
-  for (const field of fields) {
-    if (field.repeated) value[field.name] = [];
-    else if (!field.optional && !_isCodec(field.type)) {
-      value[field.name] = _defaultValue(field.type);
+  target?: Record<string, unknown>,
+  depth = 0,
+): Record<string, unknown> {
+  if (depth > _maxRecursionDepth) {
+    throw new ProtobufError(`maximum recursion depth (${_maxRecursionDepth}) exceeded`);
+  }
+  let value: Record<string, unknown>;
+  if (target !== undefined) {
+    value = target;
+  } else {
+    value = {};
+    for (const field of fields) {
+      if (field.repeated) value[field.name] = [];
+      else if (!field.optional && !_isCodec(field.type)) {
+        value[field.name] = _defaultValue(field.type);
+      }
     }
   }
   const reader = new Reader(bytes);
@@ -538,7 +563,7 @@ function _decodeMessage(
     const tag = reader.tag();
     const field = byNumber.get(tag.number);
     if (field === undefined) {
-      reader.skipField(tag.wireType, tag.number);
+      reader.skipField(tag.wireType, tag.number, depth);
       continue;
     }
     const wireType = _wireType(field.type);
@@ -550,17 +575,18 @@ function _decodeMessage(
       continue;
     }
     if (tag.wireType !== wireType) {
-      reader.skipField(tag.wireType, tag.number);
+      reader.skipField(tag.wireType, tag.number, depth);
       continue;
     }
-    const decoded = _decodeValue(reader, field.type);
+    if (!field.repeated && _isCodec(field.type)) {
+      const subBytes = reader.readBytes(reader.length());
+      const existing = value[field.name] as Record<string, unknown> | undefined;
+      value[field.name] = field.type[_decodeIntoMarker](subBytes, existing, depth + 1);
+      continue;
+    }
+    const decoded = _decodeValue(reader, field.type, depth);
     if (field.repeated) {
       (value[field.name] as unknown[]).push(decoded);
-    } else if (_isCodec(field.type) && value[field.name] !== undefined) {
-      value[field.name] = {
-        ...(value[field.name] as Record<string, unknown>),
-        ...(decoded as Record<string, unknown>),
-      };
     } else {
       value[field.name] = decoded;
     }
@@ -592,13 +618,20 @@ export function defineMessage<T extends object>(schema: MessageSchema<T>): Messa
   const compiled = _compileSchema(schema);
   const codec = {
     [_codecMarker]: true as const,
+    [_decodeIntoMarker](
+      bytes: Uint8Array,
+      target: Record<string, unknown> | undefined,
+      depth: number,
+    ): Record<string, unknown> {
+      return _decodeMessage(compiled.fields, compiled.byNumber, bytes, target, depth);
+    },
     schema: Object.freeze({ ...schema }),
     encode(value: T): Uint8Array {
       return _encodeMessage(compiled.fields, value);
     },
     decode(bytes: Uint8Array | ArrayBuffer): T {
       const input = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes;
-      return _decodeMessage(compiled.fields, compiled.byNumber, input) as T;
+      return _decodeMessage(compiled.fields, compiled.byNumber, input, undefined, 0) as T;
     },
   };
   return codec as MessageCodec<T>;

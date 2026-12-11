@@ -159,6 +159,49 @@ describe('fino:format/protobuf compatibility', () => {
     const bytes = new Uint8Array([0x08, 0x01, 0x98, 0x06, 0x07, 0x08, 0x02]);
     t.deepEqual(Test1.decode(bytes), { a: 2 });
   });
+
+  it('merges repeated singular submessage occurrences field-by-field and concatenates repeated fields', (t) => {
+    interface Leaf {
+      p: number;
+      q: number;
+    }
+    const Leaf = defineMessage<Leaf>({
+      p: { number: 1, type: 'int32' },
+      q: { number: 2, type: 'int32' },
+    });
+    interface Sub {
+      a: number;
+      b: number;
+      tags: string[];
+      leaf?: Leaf;
+    }
+    const Sub = defineMessage<Sub>({
+      a: { number: 1, type: 'int32' },
+      b: { number: 2, type: 'int32' },
+      tags: { number: 3, type: 'string', repeated: true },
+      leaf: { number: 4, type: Leaf, optional: true },
+    });
+    interface Wrapper {
+      sub?: Sub;
+    }
+    const Wrapper = defineMessage<Wrapper>({
+      sub: { number: 1, type: Sub, optional: true },
+    });
+
+    const first = Wrapper.encode({
+      sub: { a: 1, b: 0, tags: ['x'], leaf: { p: 10, q: 0 } },
+    });
+    const second = Wrapper.encode({
+      sub: { a: 0, b: 2, tags: ['y'], leaf: { p: 0, q: 20 } },
+    });
+    const combined = new Uint8Array(first.byteLength + second.byteLength);
+    combined.set(first, 0);
+    combined.set(second, first.byteLength);
+
+    t.deepEqual(Wrapper.decode(combined), {
+      sub: { a: 1, b: 2, tags: ['x', 'y'], leaf: { p: 10, q: 20 } },
+    });
+  });
 });
 
 describe('fino:format/protobuf validation', () => {
@@ -185,5 +228,41 @@ describe('fino:format/protobuf validation', () => {
   it('rejects truncated and invalid wire data', (t) => {
     t.throws(() => Sample.decode(new Uint8Array([0x32, 0x05, 0x61])), ProtobufError);
     t.throws(() => Sample.decode(new Uint8Array([0x0f])), ProtobufError);
+  });
+
+  it('enforces recursion depth limit on deeply nested unknown groups and submessages', (t) => {
+    // 150 nested unknown start-group tags (field 2, wireType 3 => 0x13).
+    const deepGroups = new Uint8Array(150).fill(0x13);
+    t.throws(
+      () => Test1.decode(deepGroups),
+      (err) => err instanceof ProtobufError && /recursion depth/i.test(err.message),
+    );
+
+    // Build a 105-deep chain of nested submessage codecs and matching wire bytes.
+    let codec: MessageCodec<Record<string, unknown>> = defineMessage<Record<string, unknown>>({});
+    let nested = new Uint8Array(0);
+    for (let i = 0; i < 105; i++) {
+      const inner = codec;
+      codec = defineMessage<{ child?: Record<string, unknown> }>({
+        child: { number: 1, type: inner, optional: true },
+      }) as unknown as MessageCodec<Record<string, unknown>>;
+      const lenBytes: number[] = [];
+      let n = nested.byteLength;
+      do {
+        let b = n & 0x7f;
+        n >>>= 7;
+        if (n > 0) b |= 0x80;
+        lenBytes.push(b);
+      } while (n > 0);
+      const next = new Uint8Array(1 + lenBytes.length + nested.byteLength);
+      next[0] = 0x0a;
+      next.set(lenBytes, 1);
+      next.set(nested, 1 + lenBytes.length);
+      nested = next;
+    }
+    t.throws(
+      () => codec.decode(nested),
+      (err) => err instanceof ProtobufError && /recursion depth/i.test(err.message),
+    );
   });
 });

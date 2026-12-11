@@ -662,6 +662,68 @@ path: ../escape.md
     t.ok(run.stdout.includes('1 ignored'), 'doc test reports ignored examples');
   });
 
+  it('cleans up temporary doctest directories and reports failures accurately', async (t) => {
+    const mixedPath = appDir + '/mixed-examples.ts';
+    await fs.writeFile(
+      mixedPath,
+      new TextEncoder().encode(`/**
+ * Passing example.
+ *
+ * \`\`\`ts
+ * const ok = 1 + 1;
+ * if (ok !== 2) throw new Error('math broke');
+ * \`\`\`
+ */
+export function passes(): number {
+  return 2;
+}
+
+/**
+ * Failing example.
+ *
+ * \`\`\`ts
+ * throw new Error('intentional doctest failure');
+ * \`\`\`
+ */
+export function fails(): void {}
+
+/**
+ * Ignored example.
+ *
+ * \`\`\`ts ignore
+ * throw new Error('should not run');
+ * \`\`\`
+ */
+export function ignoredExample(): void {}
+`),
+    );
+    const tmpRoot = (await fs.realpath('/tmp')).toString().replace(/\/+$/, '');
+    const listDocTempDirs = async (): Promise<Set<string>> => {
+      const entries = await (await fs.dir(tmpRoot)).entries();
+      const found = new Set<string>();
+      for (const entry of entries) {
+        const name = entry.path.toString().slice(tmpRoot.length + 1);
+        if (name.startsWith('fino-doc-test-')) found.add(name);
+      }
+      return found;
+    };
+    const before = await listDocTempDirs();
+    const run = await runCliProcess(['doc', 'test', './mixed-examples.ts'], appDir);
+    const after = await listDocTempDirs();
+    const leaked = [...after].filter((name) => !before.has(name));
+    t.deepEqual(leaked, [], 'no fino-doc-test-* temporary directory left behind after failure');
+    t.notEqual(run.result.code, 0, 'doc test exits non-zero when an example fails');
+    const combined = `${run.stdout}\n${run.stderr}`;
+    t.ok(combined.includes('1 passed'), 'reports actual passed count');
+    t.ok(combined.includes('1 failed'), 'reports actual failed count');
+    t.ok(combined.includes('1 ignored'), 'reports actual ignored count');
+    t.equal(
+      combined.includes('2 passed'),
+      false,
+      'does not falsely report runnable count as passed',
+    );
+  });
+
   it('renders every page through a user-supplied theme component', async (t) => {
     const themeDir = TEST_DIR + '/theme-app';
     await ensureDir(fs, themeDir);

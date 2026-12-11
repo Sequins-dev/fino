@@ -130,6 +130,8 @@ export interface TerminalSessionOptions<TInput extends SessionInput = TuiInput> 
   onResize?: (next: TerminalSize, ctx: TerminalSessionContext) => void;
   /** Invoked for decoded input events not consumed by any tree handler. */
   onEvent?: (event: TuiEvent) => void | Promise<void>;
+  /** Invoked when the background input loop encounters an uncaught error. */
+  onError?: (error: unknown) => void;
   /** Invoked once during teardown to restore terminal screen/cursor state. */
   onRestore: () => void | Promise<void>;
   /** Injectable terminal size query (defaults to `queryTerminalSize`). */
@@ -227,9 +229,8 @@ export function createTerminalSession<TInput extends SessionInput = TuiInput>(
 
   const sink: Sink<Frame> = { commit };
 
-  options.onEnter?.({ width, height });
-
   try {
+    options.onEnter?.({ width, height });
     if (typeof options.element === 'function') root = createRoot(options.element, sink);
     else commit(options.element);
     if (options.trackResize) {
@@ -259,15 +260,41 @@ export function createTerminalSession<TInput extends SessionInput = TuiInput>(
     blur: () => dispatcher.blur(),
   };
 
+  const stop = (): Promise<void> => {
+    if (stopped) return restoreDone;
+    stopped = true;
+    try {
+      root?.dispose();
+    } finally {
+      root = null;
+    }
+    return restore();
+  };
+
   if (input) {
     void (async () => {
-      while (!stopped) {
-        const event = await input.read();
-        if (event === null) break;
-        // Handlers on the tree see the event first; `onEvent` receives only
-        // what no handler consumed.
-        if (dispatcher.dispatch(event)) continue;
-        await options.onEvent?.(event);
+      try {
+        while (!stopped) {
+          const event = await input.read();
+          if (event === null) break;
+          // Handlers on the tree see the event first; `onEvent` receives only
+          // what no handler consumed.
+          if (dispatcher.dispatch(event)) continue;
+          await options.onEvent?.(event);
+        }
+      } catch (error) {
+        if (!stopped) {
+          try {
+            await stop();
+          } catch {
+            // Never allow teardown errors to escape the background input loop.
+          }
+          try {
+            options.onError?.(error);
+          } catch {
+            // Never allow an error observer to cause an unhandled rejection.
+          }
+        }
       }
     })();
   }
@@ -288,18 +315,9 @@ export function createTerminalSession<TInput extends SessionInput = TuiInput>(
       root = null;
       commit(next);
     },
-    stop(): Promise<void> {
-      if (stopped) return restoreDone;
-      stopped = true;
-      try {
-        root?.dispose();
-      } finally {
-        root = null;
-      }
-      return restore();
-    },
+    stop,
     stopSync(): void {
-      void this.stop();
+      void stop();
     },
   };
 }

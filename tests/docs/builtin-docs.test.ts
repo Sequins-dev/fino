@@ -10,7 +10,11 @@ import {
 } from 'internal:loader-hooks';
 import { makeTree, removeTree } from 'internal:file/tree';
 import { userCacheDir } from 'internal:user-cache';
-import { ensureDocsBuild, pruneDocsBuilds } from 'internal:docs/cache';
+import {
+  ensureDocsBuild,
+  pruneDocsBuilds,
+  readAll as readAllCacheStream,
+} from 'internal:docs/cache';
 import { builtinDocsKey, writeBuiltinDocSources } from 'internal:docs/builtin';
 
 const fs = new DiskFileSystem();
@@ -213,6 +217,30 @@ describe('internal:docs/cache', () => {
     } finally {
       await s.done();
     }
+  });
+
+  it('decodes concurrent streams with split multi-byte UTF-8 independently', async (t) => {
+    const aBytes = encoder.encode('rocket 🚀 launch');
+    const bBytes = encoder.encode('日本語テスト');
+    // Split directly inside multi-byte UTF-8 code points and interleave via microtasks.
+    const streamA = (async function* () {
+      yield aBytes.subarray(0, 9);
+      await Promise.resolve();
+      yield aBytes.subarray(9);
+    })();
+    const streamB = (async function* () {
+      yield bBytes.subarray(0, 2);
+      await Promise.resolve();
+      yield bBytes.subarray(2, 5);
+      await Promise.resolve();
+      yield bBytes.subarray(5);
+    })();
+    const [textA, textB] = await Promise.all([
+      readAllCacheStream(streamA),
+      readAllCacheStream(streamB),
+    ]);
+    t.equal(textA, 'rocket 🚀 launch');
+    t.equal(textB, '日本語テスト');
   });
 });
 

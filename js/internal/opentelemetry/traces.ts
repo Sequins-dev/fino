@@ -320,6 +320,7 @@ export class Span {
     phase: 'attribute' | 'event' | 'link' | 'status' | 'rename',
     payload: Record<string, unknown>,
   ): void {
+    if (this.#ended) return;
     this.#tracer.publishTrace(phase, {
       schemaVersion: OTEL_SCHEMA_VERSION,
       operation: this.#name,
@@ -345,6 +346,7 @@ export class Span {
    * ```
    */
   setAttribute(key: string, value: unknown): this {
+    if (this.#ended) return this;
     this.#publishMutation('attribute', {
       timeUnixNano: nowUnixNano(),
       attributeKey: key,
@@ -366,6 +368,7 @@ export class Span {
    * ```
    */
   setAttributes(attributes: Attributes): this {
+    if (this.#ended) return this;
     for (const [key, value] of Object.entries(attributes || {})) this.setAttribute(key, value);
     return this;
   }
@@ -383,6 +386,7 @@ export class Span {
    * ```
    */
   addEvent(name: string, attributes: Attributes = {}, timeUnixNano: number = nowUnixNano()): this {
+    if (this.#ended) return this;
     this.#publishMutation('event', {
       timeUnixNano,
       event: {
@@ -411,6 +415,7 @@ export class Span {
    * ```
    */
   addLink(linkContext: SpanLinkContext, attributes: Attributes = {}): this {
+    if (this.#ended) return this;
     this.#publishMutation('link', {
       timeUnixNano: nowUnixNano(),
       link: {
@@ -437,6 +442,7 @@ export class Span {
    * ```
    */
   setStatus(status: SpanStatus | null): this {
+    if (this.#ended) return this;
     this.#publishMutation('status', {
       timeUnixNano: nowUnixNano(),
       status: status ? { ...status } : null,
@@ -464,6 +470,7 @@ export class Span {
    * ```
    */
   recordException(error: unknown, attributes: Attributes = {}): this {
+    if (this.#ended) return this;
     const err = error instanceof Error ? error : new Error(String(error));
     this.setStatus({
       code: 'ERROR',
@@ -490,6 +497,7 @@ export class Span {
    * ```
    */
   updateName(name: string): this {
+    if (this.#ended) return this;
     const nextName = requireNonEmptyName('span', name);
     this.#publishMutation('rename', {
       timeUnixNano: nowUnixNano(),
@@ -501,8 +509,7 @@ export class Span {
   /**
    * Returns whether the span is still open (has not been ended).
    *
-   * Once `end()` runs this returns `false`, signalling that further mutations,
-   * while still published, are logically post-completion.
+   * Once `end()` runs this returns `false`, and further mutations are ignored.
    *
    * ```typescript no_run
    * import { getTracerProvider } from 'internal:opentelemetry/traces';
