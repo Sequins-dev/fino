@@ -30,6 +30,8 @@
  * ```
  *
  */
+import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
+
 // ---------------------------------------------------------------------------
 // Internal state WeakMaps
 // ---------------------------------------------------------------------------
@@ -171,7 +173,7 @@ export class Event {
    * Event.NONE; // 0
    * ```
    */
-  static NONE = 0;
+  static readonly NONE = 0;
   /**
    * Event phase constant for DOM capture.
    *
@@ -182,7 +184,7 @@ export class Event {
    * Event.CAPTURING_PHASE; // 1
    * ```
    */
-  static CAPTURING_PHASE = 1;
+  static readonly CAPTURING_PHASE = 1;
   /**
    * Event phase constant used while dispatching to the target.
    *
@@ -190,7 +192,7 @@ export class Event {
    * Event.AT_TARGET; // 2
    * ```
    */
-  static AT_TARGET = 2;
+  static readonly AT_TARGET = 2;
   /**
    * Event phase constant for DOM bubbling.
    *
@@ -200,17 +202,7 @@ export class Event {
    * Event.BUBBLING_PHASE; // 3
    * ```
    */
-  static BUBBLING_PHASE = 3;
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new Event('x')); // "[object Event]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'Event';
-  }
+  static readonly BUBBLING_PHASE = 3;
   /**
    * Create an Event with optional bubbles, cancelable, and composed flags.
    *
@@ -255,7 +247,7 @@ export class Event {
     Object.defineProperty(this, 'isTrusted', {
       get: getEventIsTrusted,
       enumerable: true,
-      configurable: true,
+      configurable: false,
     });
   }
   /**
@@ -487,10 +479,6 @@ const eventPrototype = Event.prototype as Event & {
   BUBBLING_PHASE: number;
   initEvent(type: string, bubbles?: boolean, cancelable?: boolean): void;
 };
-eventPrototype.NONE = 0;
-eventPrototype.CAPTURING_PHASE = 1;
-eventPrototype.AT_TARGET = 2;
-eventPrototype.BUBBLING_PHASE = 3;
 // Legacy methods
 /**
  * Reinitialize an event before it is dispatched.
@@ -564,16 +552,6 @@ export class CustomEvent extends Event {
    */
   #detail: unknown;
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new CustomEvent('x')); // "[object CustomEvent]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'CustomEvent';
-  }
-  /**
    * Create a CustomEvent with optional detail.
    *
    * Event flags are passed through to Event. Missing detail becomes null.
@@ -645,16 +623,6 @@ export class CustomEvent extends Event {
  * ```
  */
 export class EventTarget {
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new EventTarget()); // "[object EventTarget]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'EventTarget';
-  }
   /**
    * Create an EventTarget with an empty listener registry.
    *
@@ -833,3 +801,58 @@ export class EventTarget {
     return !s.defaultPrevented;
   }
 }
+
+patchWebIdlInterface(Event, {
+  tag: 'Event',
+  constructorLength: 1,
+  enumerablePrototypeMembers: [
+    'type',
+    'target',
+    'srcElement',
+    'currentTarget',
+    'composedPath',
+    'eventPhase',
+    'stopPropagation',
+    'cancelBubble',
+    'stopImmediatePropagation',
+    'bubbles',
+    'cancelable',
+    'returnValue',
+    'preventDefault',
+    'defaultPrevented',
+    'composed',
+    'timeStamp',
+    'initEvent',
+  ],
+  memberLengths: {
+    composedPath: 0,
+    stopPropagation: 0,
+    stopImmediatePropagation: 0,
+    preventDefault: 0,
+    initEvent: 1,
+  },
+  constants: [
+    ['NONE', 0],
+    ['CAPTURING_PHASE', 1],
+    ['AT_TARGET', 2],
+    ['BUBBLING_PHASE', 3],
+  ],
+});
+
+patchWebIdlInterface(CustomEvent, {
+  tag: 'CustomEvent',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['detail', 'initCustomEvent'],
+  memberLengths: { initCustomEvent: 1 },
+});
+
+patchWebIdlInterface(EventTarget, {
+  tag: 'EventTarget',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['addEventListener', 'removeEventListener', 'dispatchEvent'],
+  memberLengths: {
+    addEventListener: 2,
+    removeEventListener: 2,
+    dispatchEvent: 1,
+  },
+});

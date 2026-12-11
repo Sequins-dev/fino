@@ -40,9 +40,22 @@ import {
 import { WebSocketConnection } from '../net/http/websocket.ts';
 
 interface CloseEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
   code?: number;
   reason?: string;
   wasClean?: boolean;
+}
+interface ErrorEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  message?: string;
+  filename?: string;
+  lineno?: number;
+  colno?: number;
+  error?: unknown;
 }
 /**
  * WebSocket close event carrying close code, reason, and cleanliness.
@@ -68,10 +81,10 @@ export class CloseEvent extends Event {
    * ```
    */
   constructor(type: string, init?: CloseEventInit) {
-    super(type);
-    this.#code = init?.code ?? 0;
-    this.#reason = init?.reason ?? '';
-    this.#wasClean = init?.wasClean ?? false;
+    super(type, init);
+    this.#code = init?.code !== undefined ? Number(init.code) & 0xffff : 0;
+    this.#reason = init?.reason !== undefined ? String(init.reason) : '';
+    this.#wasClean = Boolean(init?.wasClean);
   }
   /** Close status code.
    *
@@ -102,32 +115,52 @@ export class CloseEvent extends Event {
   }
 }
 /**
- * WebSocket error event carrying the underlying error value when available.
+ * Error event carrying message, script location, and the underlying error value
+ * per HTML §8.1.7.3.1.
  *
  * The `error` value may be any thrown value, or `null` when no concrete error
  * was captured.
  *
  * ```ts no_run
- * ws.onerror = (event) => console.log(event.error);
+ * ws.onerror = (event) => console.log(event.message, event.error);
  * ```
  */
 export class ErrorEvent extends Event {
+  #message: string;
+  #filename: string;
+  #lineno: number;
+  #colno: number;
   #error: unknown;
   /**
    * Create an error event.
    *
    * ```ts no_run
-   * const event = new ErrorEvent('error', { error: new Error('failed') });
+   * const event = new ErrorEvent('error', { message: 'failed', error: new Error('failed') });
    * ```
    */
-  constructor(
-    type: string,
-    init?: {
-      error?: unknown;
-    },
-  ) {
-    super(type);
-    this.#error = init?.error ?? null;
+  constructor(type: string, init?: ErrorEventInit) {
+    super(type, init);
+    this.#message = init?.message !== undefined ? String(init.message) : '';
+    this.#filename = init?.filename !== undefined ? String(init.filename) : '';
+    this.#lineno = init?.lineno !== undefined ? Number(init.lineno) >>> 0 : 0;
+    this.#colno = init?.colno !== undefined ? Number(init.colno) >>> 0 : 0;
+    this.#error = init?.error !== undefined ? init.error : null;
+  }
+  /** Human-readable error message, defaulting to `""`. */
+  get message() {
+    return this.#message;
+  }
+  /** URL of the script in which the error occurred, defaulting to `""`. */
+  get filename() {
+    return this.#filename;
+  }
+  /** 1-based line number of the error, defaulting to `0`. */
+  get lineno() {
+    return this.#lineno;
+  }
+  /** 1-based column number of the error, defaulting to `0`. */
+  get colno() {
+    return this.#colno;
   }
   /** Underlying error value, or `null`.
    *
@@ -208,6 +241,7 @@ export class WebSocket extends EventTarget {
   constructor(url: string | URL, protocols?: string | string[]) {
     super();
     const parsed = parseWebSocketUrl(url);
+    const origin = parsed.origin;
     this.#conn = WebSocketConnection.connect(parsed, protocols !== undefined ? { protocols } : {});
     // Forward events from the underlying connection
     const self = this;
@@ -228,7 +262,7 @@ export class WebSocket extends EventTarget {
           data = data.slice().buffer as ArrayBuffer;
         }
       }
-      const fwd = new MessageEvent('message', { data });
+      const fwd = new MessageEvent('message', { data, origin });
       self.dispatchEvent(fwd);
     });
     this.#conn.addEventListener('error', function wsError(e: Event) {
@@ -305,16 +339,17 @@ export class WebSocket extends EventTarget {
   }
   /** Set binary message conversion mode.
    *
-   * Throws `TypeError` for values other than `blob` or `arraybuffer`.
+   * Per WHATWG WebSockets §9.3 / WebIDL enum semantics, invalid values are
+   * silently ignored without modifying the current value.
    *
    * ```ts no_run
    * ws.binaryType = 'blob';
    * ```
    */
   set binaryType(v: 'blob' | 'arraybuffer') {
-    if (v !== 'blob' && v !== 'arraybuffer') {
-      throw new TypeError('binaryType must be "blob" or "arraybuffer"');
-    }
+    // Brand check: throws TypeError when called on a non-WebSocket receiver.
+    void this.#binaryType;
+    if (v !== 'blob' && v !== 'arraybuffer') return;
     this.#binaryType = v;
   }
   /** Callback for `open` events.
@@ -413,9 +448,10 @@ export class WebSocket extends EventTarget {
   send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
     if (arguments.length < 1) throw new TypeError('WebSocket.send requires 1 argument');
     if (this.#conn.readyState === CONNECTING) {
-      throw Object.assign(new Error('WebSocket is not yet open: buffering not supported'), {
-        name: 'InvalidStateError',
-      });
+      throw new DOMException(
+        'WebSocket is not yet open: buffering not supported',
+        'InvalidStateError',
+      );
     }
     if (this.#conn.readyState !== OPEN) return;
     // Fire and forget — errors are surfaced as 'error' events
@@ -424,26 +460,36 @@ export class WebSocket extends EventTarget {
   /**
    * Initiate the close handshake.
    *
-   * `code` defaults to 1000 and must be 1000 or 3000-4999. `reason` must encode
-   * to at most 123 UTF-8 bytes. Invalid values throw synchronously.
+   * When `code` is omitted (`undefined`), an empty 0-byte close frame is sent
+   * per WHATWG WebSockets §9.3. When provided, `code` must be 1000 or
+   * 3000-4999. `reason` must encode to at most 123 UTF-8 bytes. Validation
+   * throws synchronously even when `readyState` is `CLOSING` or `CLOSED`.
    *
    * ```ts no_run
    * ws.close(1000, 'done');
    * ```
    */
-  close(code: number = 1e3, reason: string = ''): void {
-    const state = this.#conn.readyState;
+  close(code?: number, reason?: string): void {
+    // Brand check: throws TypeError when called on a non-WebSocket receiver.
+    const conn = this.#conn;
+    // Validate synchronously before checking readyState (WHATWG WebSockets §9.3).
+    if (code !== undefined) {
+      code = Number(code);
+      if (!validApplicationCloseCode(code)) {
+        throw new DOMException('Invalid WebSocket close code: ' + code, 'InvalidAccessError');
+      }
+    }
+    if (reason !== undefined) {
+      reason = String(reason);
+      const reasonBytes = encodeUtf8(reason);
+      if (reasonBytes.byteLength > 123) {
+        throw webSocketSyntaxError('WebSocket close reason exceeds 123 UTF-8 bytes');
+      }
+    }
+    const state = conn.readyState;
     if (state === CLOSING || state === CLOSED) return;
-    // Validate synchronously (spec requires throw before state change)
-    if (!validApplicationCloseCode(code)) {
-      throw new DOMException('Invalid WebSocket close code: ' + code, 'InvalidAccessError');
-    }
-    const reasonBytes = encodeUtf8(reason);
-    if (reasonBytes.byteLength > 123) {
-      throw webSocketSyntaxError('WebSocket close reason exceeds 123 UTF-8 bytes');
-    }
     // Fire and forget — close event will fire through the forwarded listener
-    this.#conn.close(code, reason).catch(() => {});
+    conn.close(code, reason).catch(() => {});
   }
   /**
    * Start the close handshake when leaving a `using` scope.
@@ -476,7 +522,7 @@ patchWebIdlInterface(CloseEvent, {
 patchWebIdlInterface(ErrorEvent, {
   tag: 'ErrorEvent',
   constructorLength: 1,
-  enumerablePrototypeMembers: ['error'],
+  enumerablePrototypeMembers: ['message', 'filename', 'lineno', 'colno', 'error'],
 });
 patchWebIdlInterface(WebSocket, {
   tag: 'WebSocket',
@@ -495,6 +541,10 @@ patchWebIdlInterface(WebSocket, {
     'send',
     'close',
   ],
+  memberLengths: {
+    send: 1,
+    close: 0,
+  },
   constants: [
     ['CONNECTING', CONNECTING],
     ['OPEN', OPEN],

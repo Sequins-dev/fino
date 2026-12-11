@@ -324,6 +324,7 @@ function _fetchBlobURL(
       redirected: false,
     });
   }
+  responseHeaders.set('content-length', String(bytes.byteLength));
   return buildWireResponse({
     version: '',
     status: 200,
@@ -363,17 +364,22 @@ function _base64DataBytes(input: string): Uint8Array {
 }
 
 function _fetchDataURL(url: string, method: string): Response {
-  const comma = url.indexOf(',');
+  const hashIdx = url.indexOf('#');
+  const withoutFragment = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const comma = withoutFragment.indexOf(',');
   if (comma < 0) throw new TypeError(`fetch: invalid data URL '${url}'`);
-  const metadata = url.slice(5, comma);
-  const data = url.slice(comma + 1);
-  const parts = metadata.split(';');
-  let mime = parts[0] || 'text/plain;charset=US-ASCII';
+  let mimeType = withoutFragment.slice(5, comma).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+  const data = withoutFragment.slice(comma + 1);
   let base64 = false;
-  for (let i = 1; i < parts.length; i++) {
-    if (parts[i]!.toLowerCase() === 'base64') base64 = true;
-    else mime += ';' + parts[i];
+  const base64Match = /;[\t\n\f\r ]*base64$/i.exec(mimeType);
+  if (base64Match !== null) {
+    base64 = true;
+    mimeType = mimeType.slice(0, base64Match.index);
   }
+  if (mimeType.startsWith(';')) {
+    mimeType = 'text/plain' + mimeType;
+  }
+  const mime = mimeType === '' ? 'text/plain;charset=US-ASCII' : mimeType;
   const body =
     method === 'HEAD'
       ? new Uint8Array(0)
@@ -386,7 +392,7 @@ function _fetchDataURL(url: string, method: string): Response {
     statusText: 'OK',
     headers: new Headers({ 'content-type': mime }),
     body: bytesIterable(body),
-    url,
+    url: withoutFragment,
     type: 'basic',
     redirected: false,
   });
@@ -456,19 +462,29 @@ function _validateDuplex(init: FetchInit): void {
  * }
  * ```
  */
-export async function fetch(input: string | Request, init?: FetchInit): Promise<Response> {
+export async function fetch(input: string | URL | Request, init?: FetchInit): Promise<Response> {
   let baseUrl: string;
   let baseMethod: string;
   let baseHeaders: Headers;
   let baseBody: unknown;
   let baseBlobUrlObject: ReturnType<Request['_getBlobURLObject']> = null;
-  if (input instanceof Request) {
-    baseUrl = input.url;
-    baseMethod = input.method;
-    baseHeaders = new Headers(input.headers);
-    baseBlobUrlObject = input._getBlobURLObject();
-    baseBody = init && init.body !== undefined ? init.body : input.hasBody ? input.body : null;
-    if (init?.body === undefined && input.hasBody) input._markBodyUsed();
+  const inputRequest = input instanceof Request ? input : null;
+  if (inputRequest !== null) {
+    if (init?.body === undefined && inputRequest.hasBody) {
+      if (inputRequest.bodyUsed) {
+        throw new TypeError('fetch: cannot fetch a Request whose body has already been used');
+      }
+      if (inputRequest.body !== null && inputRequest.body.locked) {
+        throw new TypeError('fetch: cannot fetch a Request whose body stream is locked');
+      }
+    }
+    baseUrl = inputRequest.url;
+    baseMethod = inputRequest.method;
+    baseHeaders = new Headers(inputRequest.headers);
+    baseBlobUrlObject = inputRequest._getBlobURLObject();
+    baseBody =
+      init && init.body !== undefined ? init.body : inputRequest.hasBody ? inputRequest.body : null;
+    if (init?.body === undefined && inputRequest.hasBody) inputRequest._markBodyUsed();
   } else {
     baseUrl = _normalizeFetchUrl(String(input));
     baseMethod = 'GET';
@@ -481,8 +497,36 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
     if (init.headers !== undefined) baseHeaders = new Headers(init.headers)._setGuard('request');
     if (init.body !== undefined) baseBody = init.body;
   }
-  const signal = init && init.signal ? init.signal : null;
-  const redirect = init && init.redirect ? init.redirect : 'follow';
+  const signal =
+    init && init.signal !== undefined
+      ? init.signal
+      : inputRequest !== null
+        ? inputRequest.signal
+        : null;
+  const redirect =
+    init && init.redirect !== undefined
+      ? init.redirect
+      : inputRequest !== null
+        ? (inputRequest.redirect as 'follow' | 'error' | 'manual')
+        : 'follow';
+  const integrity =
+    init && init.integrity !== undefined
+      ? init.integrity
+      : inputRequest !== null && inputRequest.integrity !== ''
+        ? inputRequest.integrity
+        : undefined;
+  const referrer =
+    init && init.referrer !== undefined
+      ? init.referrer
+      : inputRequest !== null
+        ? inputRequest.referrer
+        : undefined;
+  const referrerPolicy =
+    init && init.referrerPolicy !== undefined
+      ? init.referrerPolicy
+      : inputRequest !== null
+        ? inputRequest.referrerPolicy
+        : undefined;
   const protocol = init?.protocol ?? 'auto';
   const extras = init as (FetchInit & RuntimeFetchExtras) | undefined;
 
@@ -513,11 +557,7 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
     return _fetchBlobURL(baseUrl, baseMethod, baseHeaders, baseBlobUrlObject);
   }
 
-  const computedReferer = computeReferrerHeader(
-    init?.referrer,
-    init?.referrerPolicy,
-    typeof input === 'string' ? input : input.url,
-  );
+  const computedReferer = computeReferrerHeader(referrer, referrerPolicy || undefined, baseUrl);
 
   return defaultHttpTransport.send({
     url: baseUrl,
@@ -526,7 +566,7 @@ export async function fetch(input: string | Request, init?: FetchInit): Promise<
     body: baseBody,
     signal,
     redirect,
-    integrity: init?.integrity,
+    integrity,
     trailers: init?.trailers,
     tls: init?.tls,
     protocol,

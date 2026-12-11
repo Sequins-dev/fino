@@ -762,3 +762,30 @@ describe('initCustomEvent() is a no-op during dispatch', () => {
     t.equal(ev.detail, 'original', 'detail unchanged by initCustomEvent during dispatch');
   });
 });
+
+describe('Event & MessageEvent WebIDL spec regressions', () => {
+  it('Event.isTrusted is non-configurable ([LegacyUnforgeable])', (t) => {
+    const ev = new Event('test');
+    const desc = Object.getOwnPropertyDescriptor(ev, 'isTrusted')!;
+    t.equal(desc.configurable, false, 'isTrusted is non-configurable');
+    t.equal(desc.enumerable, true, 'isTrusted is enumerable');
+    t.throws(
+      () => Object.defineProperty(ev, 'isTrusted', { value: true }),
+      TypeError,
+      'redefining isTrusted throws TypeError',
+    );
+  });
+
+  it('MessageEvent forwards bubbles, cancelable, and composed to Event', (t) => {
+    const ev = new MessageEvent('message', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      data: 'hello',
+    } as any);
+    t.equal(ev.bubbles, true);
+    t.equal(ev.cancelable, true);
+    t.equal(ev.composed, true);
+    t.equal(ev.data, 'hello');
+  });
+});

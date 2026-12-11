@@ -67,6 +67,7 @@ export interface RequestInit {
   credentials?: string;
   cache?: string;
   redirect?: string;
+  integrity?: string;
   priority?: string;
 }
 /** Options accepted by `new Response(body, init)`. */
@@ -168,30 +169,31 @@ function _normalizeRequestMethod(method: string): string {
   }
   return /^(delete|get|head|options|post|put)$/i.test(method) ? method.toUpperCase() : method;
 }
-function _requestBaseLocation(): string {
+function _requestBaseLocation(): string | undefined {
   const location = (
     globalThis as {
       location?: unknown;
     }
   ).location;
   if (location !== undefined && location !== null) return String(location);
-  return 'http://web-platform.test/';
+  return undefined;
 }
-function _normalizeRequestUrl(input: string): string {
+function _normalizeRequestUrl(input: string, allowCredentials = false): string {
   let url: URL;
   try {
     url = new URL(input);
   } catch (_) {
-    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(input)) {
+    const base = _requestBaseLocation();
+    if (base === undefined || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(input)) {
       throw new TypeError(`Invalid URL: ${input}`);
     }
     try {
-      url = new URL(input, _requestBaseLocation());
+      url = new URL(input, base);
     } catch {
       throw new TypeError(`Invalid URL: ${input}`);
     }
   }
-  if (url.username !== '' || url.password !== '') {
+  if (!allowCredentials && (url.username !== '' || url.password !== '')) {
     throw new TypeError('Request URL cannot include credentials');
   }
   return url.href;
@@ -203,30 +205,53 @@ function _validateRequestEnum(value: unknown, name: string, allowed: readonly st
   }
   return stringValue;
 }
-function _validateRequestReferrer(value: unknown): void {
+function _normalizeRequestReferrer(value: unknown): string {
   const referrer = String(value);
-  if (referrer === '' || referrer === 'about:client') return;
+  if (referrer === '' || referrer === 'about:client') return referrer;
   try {
-    new URL(referrer);
+    return new URL(referrer).href;
   } catch {
+    const base = _requestBaseLocation();
+    if (base !== undefined && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(referrer)) {
+      try {
+        return new URL(referrer, base).href;
+      } catch {}
+    }
     throw new TypeError(`Invalid RequestInit referrer: ${referrer}`);
   }
 }
-function _validateRequestInit(init: RequestInit | any | undefined, method: string): void {
-  if (!init) return;
-  if ('window' in init && init.window !== null) {
+interface NormalizedRequestMetadata {
+  referrer?: string;
+  referrerPolicy?: string;
+  mode?: string;
+  credentials?: string;
+  cache?: string;
+  redirect?: string;
+  integrity?: string;
+}
+function _validateRequestInit(
+  init: RequestInit | any | undefined,
+  method: string,
+  inheritedMode: string,
+): NormalizedRequestMetadata {
+  const out: NormalizedRequestMetadata = {};
+  if (!init) return out;
+  if ('window' in init && init.window !== undefined && init.window !== null) {
     throw new TypeError('RequestInit window must be null');
   }
-  if ('referrer' in init) _validateRequestReferrer(init.referrer);
+  if ('referrer' in init && init.referrer !== undefined) {
+    out.referrer = _normalizeRequestReferrer(init.referrer);
+  }
   const mode =
-    'mode' in init
+    'mode' in init && init.mode !== undefined
       ? _validateRequestEnum(init.mode, 'mode', ['same-origin', 'no-cors', 'cors', 'navigate'])
       : undefined;
   if (mode === 'navigate') {
     throw new TypeError('RequestInit mode cannot be navigate');
   }
-  if ('referrerPolicy' in init) {
-    _validateRequestEnum(init.referrerPolicy, 'referrerPolicy', [
+  if (mode !== undefined) out.mode = mode;
+  if ('referrerPolicy' in init && init.referrerPolicy !== undefined) {
+    out.referrerPolicy = _validateRequestEnum(init.referrerPolicy, 'referrerPolicy', [
       '',
       'no-referrer',
       'no-referrer-when-downgrade',
@@ -238,11 +263,15 @@ function _validateRequestInit(init: RequestInit | any | undefined, method: strin
       'unsafe-url',
     ]);
   }
-  if ('credentials' in init) {
-    _validateRequestEnum(init.credentials, 'credentials', ['omit', 'same-origin', 'include']);
+  if ('credentials' in init && init.credentials !== undefined) {
+    out.credentials = _validateRequestEnum(init.credentials, 'credentials', [
+      'omit',
+      'same-origin',
+      'include',
+    ]);
   }
   const cache =
-    'cache' in init
+    'cache' in init && init.cache !== undefined
       ? _validateRequestEnum(init.cache, 'cache', [
           'default',
           'no-store',
@@ -252,18 +281,24 @@ function _validateRequestInit(init: RequestInit | any | undefined, method: strin
           'only-if-cached',
         ])
       : undefined;
-  if ('redirect' in init) {
-    _validateRequestEnum(init.redirect, 'redirect', ['follow', 'error', 'manual']);
+  if (cache !== undefined) out.cache = cache;
+  if ('redirect' in init && init.redirect !== undefined) {
+    out.redirect = _validateRequestEnum(init.redirect, 'redirect', ['follow', 'error', 'manual']);
   }
-  if ('priority' in init) {
+  if ('integrity' in init && init.integrity !== undefined) {
+    out.integrity = String(init.integrity);
+  }
+  if ('priority' in init && init.priority !== undefined) {
     _validateRequestEnum(init.priority, 'priority', ['high', 'low', 'auto']);
   }
-  if (mode === 'no-cors' && !/^(GET|HEAD|POST)$/i.test(method)) {
+  const effectiveMode = mode ?? inheritedMode;
+  if (effectiveMode === 'no-cors' && !/^(GET|HEAD|POST)$/i.test(method)) {
     throw new TypeError('RequestInit mode no-cors requires a simple method');
   }
-  if (cache === 'only-if-cached' && mode !== 'same-origin') {
+  if (cache === 'only-if-cached' && effectiveMode !== 'same-origin') {
     throw new TypeError('RequestInit cache only-if-cached requires mode same-origin');
   }
+  return out;
 }
 function _validateResponseStatus(status: number): void {
   if (!Number.isInteger(status) || status < 200 || status > 599) {
@@ -515,6 +550,13 @@ export class Request {
    * @internal
    */
   #keepalive: boolean = false;
+  #referrer: string = 'about:client';
+  #referrerPolicy: string = '';
+  #mode: string = 'cors';
+  #credentials: string = 'same-origin';
+  #cache: string = 'default';
+  #redirect: string = 'follow';
+  #integrity: string = '';
   // Lazily created: server-constructed requests never carry an abort source, so
   // the synthetic never-aborted signal is only materialized if `.signal` is read.
   #signal: AbortSignal | null = null;
@@ -528,7 +570,7 @@ export class Request {
    * disturbance.
    *
    * ```ts no_run
-   * const req = new Request('/submit', { method: 'POST', body: 'hello' });
+   * const req = new Request('https://example.com/submit', { method: 'POST', body: 'hello' });
    * ```
    */
   constructor(input: string | Request | symbol, init?: RequestInit | any) {
@@ -546,6 +588,13 @@ export class Request {
       this.#inTrailers = init.inTrailers ?? null;
       this.#blobUrlObject = init.blobUrlObject ?? null;
       this.#keepalive = Boolean(init.keepalive);
+      if (init.referrer !== undefined) this.#referrer = init.referrer;
+      if (init.referrerPolicy !== undefined) this.#referrerPolicy = init.referrerPolicy;
+      if (init.mode !== undefined) this.#mode = init.mode;
+      if (init.credentials !== undefined) this.#credentials = init.credentials;
+      if (init.cache !== undefined) this.#cache = init.cache;
+      if (init.redirect !== undefined) this.#redirect = init.redirect;
+      if (init.integrity !== undefined) this.#integrity = init.integrity;
       this.#signal = init.signal instanceof AbortSignal ? init.signal : null;
       return;
     }
@@ -555,13 +604,31 @@ export class Request {
     this.#blobUrlObject =
       inputRequest !== null ? inputRequest.#blobUrlObject : _resolveObjectURL(this.#url);
     const rawMethod =
-      init && 'method' in init
+      init && 'method' in init && init.method !== undefined
         ? String(init.method)
         : inputRequest !== null
           ? inputRequest.#method
           : 'GET';
     this.#method = _normalizeRequestMethod(rawMethod);
-    _validateRequestInit(init, this.#method);
+    const inheritedMode =
+      inputRequest !== null
+        ? inputRequest.#mode === 'navigate'
+          ? 'same-origin'
+          : inputRequest.#mode
+        : 'cors';
+    const normalized = _validateRequestInit(init, this.#method, inheritedMode);
+    this.#referrer =
+      normalized.referrer ?? (inputRequest !== null ? inputRequest.#referrer : 'about:client');
+    this.#referrerPolicy =
+      normalized.referrerPolicy ?? (inputRequest !== null ? inputRequest.#referrerPolicy : '');
+    this.#mode = normalized.mode ?? inheritedMode;
+    this.#credentials =
+      normalized.credentials ?? (inputRequest !== null ? inputRequest.#credentials : 'same-origin');
+    this.#cache = normalized.cache ?? (inputRequest !== null ? inputRequest.#cache : 'default');
+    this.#redirect =
+      normalized.redirect ?? (inputRequest !== null ? inputRequest.#redirect : 'follow');
+    this.#integrity =
+      normalized.integrity ?? (inputRequest !== null ? inputRequest.#integrity : '');
     const initialHeaders =
       init && init.headers
         ? new Headers(init.headers)
@@ -570,9 +637,7 @@ export class Request {
           : new Headers();
     this.#unsafeHeaders = new Headers(initialHeaders);
     this.#headers = initialHeaders;
-    this.#headers._setGuard(
-      init && 'mode' in init && String(init.mode) === 'no-cors' ? 'request-no-cors' : 'request',
-    );
+    this.#headers._setGuard(this.#mode === 'no-cors' ? 'request-no-cors' : 'request');
     this.#version = '';
     this.#outTrailers = init && init.trailers != null ? init.trailers : null;
     this.#keepalive =
@@ -763,60 +828,56 @@ export class Request {
    * ```
    */
   get referrer() {
-    this.#method;
-    return 'about:client';
+    return this.#referrer;
   }
   /** Referrer policy metadata.
    *
-   * The Request object exposes the default empty policy string. Fetch options
-   * can still influence the outgoing `Referer` header for a request.
+   * Reflects the `referrerPolicy` member passed to the Request constructor,
+   * defaulting to the empty string.
    *
    * ```ts no_run
    * console.log(req.referrerPolicy || 'default policy');
    * ```
    */
   get referrerPolicy() {
-    this.#method;
-    return '';
+    return this.#referrerPolicy;
   }
   /** Fetch mode metadata.
    *
-   * Fino exposes the default `cors` mode for Request objects while treating
-   * browser-only CORS enforcement modes as compatibility metadata.
+   * Reflects the `mode` member passed to the Request constructor, defaulting to
+   * `cors`.
    *
    * ```ts no_run
    * console.log(req.mode);
    * ```
    */
   get mode() {
-    this.#method;
-    return 'cors';
+    return this.#mode;
   }
   /** Credential mode metadata.
    *
-   * Requests expose the Fetch default `same-origin` credential mode. Fino does
-   * not maintain a browser cookie jar for this value.
+   * Reflects the `credentials` member passed to the Request constructor,
+   * defaulting to `same-origin`. Fino does not maintain a browser cookie jar
+   * for this value.
    *
    * ```ts no_run
    * console.log(req.credentials);
    * ```
    */
   get credentials() {
-    this.#method;
-    return 'same-origin';
+    return this.#credentials;
   }
   /** Cache mode metadata.
    *
-   * Fino does not maintain a browser HTTP cache, so Request objects expose the
-   * default `default` cache mode as compatibility metadata.
+   * Reflects the `cache` member passed to the Request constructor, defaulting
+   * to `default`. Fino does not maintain a browser HTTP cache.
    *
    * ```ts no_run
    * console.log(req.cache);
    * ```
    */
   get cache() {
-    this.#method;
-    return 'default';
+    return this.#cache;
   }
   /** Keepalive request metadata.
    *
@@ -833,29 +894,27 @@ export class Request {
   }
   /** Redirect mode metadata.
    *
-   * Requests expose Fetch's default `follow` redirect mode. Redirect behavior
-   * for `fetch()` is still controlled by the fetch options passed to the call.
+   * Reflects the `redirect` member passed to the Request constructor,
+   * defaulting to `follow`.
    *
    * ```ts no_run
    * console.log(req.redirect);
    * ```
    */
   get redirect() {
-    this.#method;
-    return 'follow';
+    return this.#redirect;
   }
   /** Subresource integrity metadata.
    *
-   * Constructed Request objects expose the default empty integrity string.
-   * Fino validates integrity when the value is supplied to `fetch()`.
+   * Reflects the `integrity` member passed to the Request constructor,
+   * defaulting to the empty string.
    *
    * ```ts no_run
    * console.log(req.integrity);
    * ```
    */
   get integrity() {
-    this.#method;
-    return '';
+    return this.#integrity;
   }
   /** Reload navigation flag.
    *
@@ -1062,10 +1121,17 @@ export class Request {
         url: this.#url,
         path: this.#wirePath ?? undefined,
         version: this.#version,
-        headers: new Headers(this.#headers),
+        headers: this.#headers._cloneWithGuard(),
         body: _emptyBody,
         blobUrlObject: this.#blobUrlObject,
         keepalive: this.#keepalive,
+        referrer: this.#referrer,
+        referrerPolicy: this.#referrerPolicy,
+        mode: this.#mode,
+        credentials: this.#credentials,
+        cache: this.#cache,
+        redirect: this.#redirect,
+        integrity: this.#integrity,
         signal: this.#signal,
       });
     }
@@ -1082,10 +1148,17 @@ export class Request {
       url: this.#url,
       path: this.#wirePath ?? undefined,
       version: this.#version,
-      headers: new Headers(this.#headers),
+      headers: this.#headers._cloneWithGuard(),
       body: b,
       blobUrlObject: this.#blobUrlObject,
       keepalive: this.#keepalive,
+      referrer: this.#referrer,
+      referrerPolicy: this.#referrerPolicy,
+      mode: this.#mode,
+      credentials: this.#credentials,
+      cache: this.#cache,
+      redirect: this.#redirect,
+      integrity: this.#integrity,
       signal: this.#signal,
     });
     return cloned;
@@ -1446,7 +1519,7 @@ export class Response {
         version: this.#version,
         status: this.#status,
         statusText: this.#statusText,
-        headers: new Headers(this.#headers),
+        headers: this.#headers._cloneWithGuard(),
         body: _emptyBody,
         url: this.#url,
         redirected: this.#redirected,
@@ -1460,7 +1533,7 @@ export class Response {
         version: this.#version,
         status: this.#status,
         statusText: this.#statusText,
-        headers: new Headers(this.#headers),
+        headers: this.#headers._cloneWithGuard(),
         body: this.#rawBody,
         url: this.#url,
         redirected: this.#redirected,
@@ -1480,7 +1553,7 @@ export class Response {
       version: this.#version,
       status: this.#status,
       statusText: this.#statusText,
-      headers: new Headers(this.#headers),
+      headers: this.#headers._cloneWithGuard(),
       body: b,
       url: this.#url,
       redirected: this.#redirected,
@@ -1529,11 +1602,16 @@ export class Response {
     if (![301, 302, 303, 307, 308].includes(status)) {
       throw new RangeError(`Response.redirect: invalid redirect status ${status}`);
     }
-    const location = _normalizeRequestUrl(String(url));
+    const location = _normalizeRequestUrl(String(url), true);
     const headers = new Headers({ location });
-    return new Response(null, {
+    headers._setGuard('immutable');
+    return new Response(INTERNAL, {
+      version: '',
       status,
+      statusText: '',
       headers,
+      body: _emptyBody,
+      type: 'default',
     });
   }
   /**

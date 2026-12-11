@@ -63,6 +63,7 @@
  * WHATWG Streams specification: https://streams.spec.whatwg.org/
  */
 import { Writer } from '../internal/stream.ts';
+import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
 import { AbortController } from './abort.ts';
 // ---------------------------------------------------------------------------
 // Internal state types
@@ -88,18 +89,22 @@ interface ReadableReaderState {
   closedResolve: (() => void) | undefined;
   closedReject: ((e: unknown) => void) | undefined;
   closedPromise: Promise<void>;
+  released: boolean;
 }
 interface ByobReaderState {
   rsState: ReadableStreamState;
   closedResolve: (() => void) | undefined;
   closedReject: ((e: unknown) => void) | undefined;
   closedPromise: Promise<void>;
+  released: boolean;
 }
 interface WritableWriterState {
   wsState: WritableStreamState;
   closedResolve: (() => void) | undefined;
   closedReject: ((e: unknown) => void) | undefined;
   closedPromise: Promise<void>;
+  released: boolean;
+  releasedReadyPromise: Promise<void> | null;
 }
 interface QueuingStrategyLike {
   highWaterMark?: number;
@@ -197,6 +202,17 @@ const _rbc = new WeakMap<ReadableByteStreamController, ReadableStreamState>();
 const _wc = new WeakMap<WritableStreamDefaultController, WritableStreamState>();
 const _tc = new WeakMap<TransformStreamDefaultController, Channel>();
 const _byobRequestCtorToken = {};
+const _controllerCtorToken = {};
+const _countQueuingStrategySize = {
+  size(): number {
+    return 1;
+  },
+}.size;
+const _byteLengthQueuingStrategySize = {
+  size(chunk: ArrayBufferView): number {
+    return chunk.byteLength;
+  },
+}.size;
 function _streamReadResult(
   done: boolean,
   value: any,
@@ -381,24 +397,7 @@ function createChannel(): Channel {
  * ```
  */
 export class CountQueuingStrategy {
-  /**
-   * Queue size threshold where backpressure begins.
-   *
-   * ```typescript no_run
-   * new CountQueuingStrategy({ highWaterMark: 2 }).highWaterMark; // 2
-   * ```
-   */
-  highWaterMark: number;
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new CountQueuingStrategy({ highWaterMark: 1 }));
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'CountQueuingStrategy';
-  }
+  #highWaterMark: number;
   /**
    * Create a count strategy.
    *
@@ -412,17 +411,29 @@ export class CountQueuingStrategy {
     }
     const highWaterMark = init.highWaterMark;
     if (highWaterMark === undefined) throw new TypeError('highWaterMark is required');
-    this.highWaterMark = Number(highWaterMark);
+    this.#highWaterMark = Number(highWaterMark);
   }
   /**
-   * Return the size contribution for any chunk.
+   * Queue size threshold where backpressure begins.
+   *
+   * ```typescript no_run
+   * new CountQueuingStrategy({ highWaterMark: 2 }).highWaterMark; // 2
+   * ```
+   */
+  get highWaterMark(): number {
+    return this.#highWaterMark;
+  }
+  /**
+   * Return the size function for any chunk.
    *
    * ```typescript no_run
    * new CountQueuingStrategy({ highWaterMark: 1 }).size('x'); // 1
    * ```
    */
-  size(): number {
-    return 1;
+  get size(): () => number {
+    // Brand check: throws TypeError when accessed on prototype or non-instance.
+    void this.#highWaterMark;
+    return _countQueuingStrategySize;
   }
 }
 /**
@@ -434,24 +445,7 @@ export class CountQueuingStrategy {
  * ```
  */
 export class ByteLengthQueuingStrategy {
-  /**
-   * Byte threshold where backpressure begins.
-   *
-   * ```typescript no_run
-   * new ByteLengthQueuingStrategy({ highWaterMark: 16 }).highWaterMark; // 16
-   * ```
-   */
-  highWaterMark: number;
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new ByteLengthQueuingStrategy({ highWaterMark: 1 }));
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'ByteLengthQueuingStrategy';
-  }
+  #highWaterMark: number;
   /**
    * Create a byte-length strategy.
    *
@@ -465,10 +459,20 @@ export class ByteLengthQueuingStrategy {
     }
     const highWaterMark = init.highWaterMark;
     if (highWaterMark === undefined) throw new TypeError('highWaterMark is required');
-    this.highWaterMark = Number(highWaterMark);
+    this.#highWaterMark = Number(highWaterMark);
   }
   /**
-   * Return chunk.byteLength.
+   * Byte threshold where backpressure begins.
+   *
+   * ```typescript no_run
+   * new ByteLengthQueuingStrategy({ highWaterMark: 16 }).highWaterMark; // 16
+   * ```
+   */
+  get highWaterMark(): number {
+    return this.#highWaterMark;
+  }
+  /**
+   * Return the size function reading chunk.byteLength.
    *
    * Passing a value without byteLength returns undefined at runtime through
    * normal property access, so callers should pass ArrayBuffer views.
@@ -477,8 +481,10 @@ export class ByteLengthQueuingStrategy {
    * new ByteLengthQueuingStrategy({ highWaterMark: 1 }).size(new Uint8Array(3)); // 3
    * ```
    */
-  size(chunk: ArrayBufferView): number {
-    return chunk.byteLength;
+  get size(): (chunk: ArrayBufferView) => number {
+    // Brand check: throws TypeError when accessed on prototype or non-instance.
+    void this.#highWaterMark;
+    return _byteLengthQueuingStrategySize;
   }
 }
 function _validateQueueSize(size: unknown): number {
@@ -808,16 +814,6 @@ function _rsByobFillFromQueue(
  */
 export class ReadableStreamDefaultController {
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(controller); // "[object ReadableStreamDefaultController]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'ReadableStreamDefaultController';
-  }
-  /**
    * Internal constructor bound to a ReadableStream state record.
    *
    * User code receives controllers from underlying source callbacks.
@@ -828,7 +824,10 @@ export class ReadableStreamDefaultController {
    *
    * @internal
    */
-  constructor(rsState: ReadableStreamState) {
+  constructor(token: object, rsState: ReadableStreamState) {
+    if (token !== _controllerCtorToken) {
+      throw new TypeError('Illegal constructor');
+    }
     _rc.set(this, rsState);
   }
   /**
@@ -842,7 +841,9 @@ export class ReadableStreamDefaultController {
    * ```
    */
   get desiredSize() {
-    return _rsDesiredSize(_rc.get(this)!);
+    const s = _rc.get(this);
+    if (!s) throw new TypeError('ReadableStreamDefaultController receiver expected');
+    return _rsDesiredSize(s);
   }
   /**
    * Enqueue a chunk into the readable stream.
@@ -854,8 +855,9 @@ export class ReadableStreamDefaultController {
    * const stream = new ReadableStream({ start(controller) { controller.enqueue('x'); } });
    * ```
    */
-  enqueue(chunk: any) {
-    const s = _rc.get(this)!;
+  enqueue(chunk?: any) {
+    const s = _rc.get(this);
+    if (!s) throw new TypeError('ReadableStreamDefaultController receiver expected');
     if (s.closeRequested) throw new TypeError('Cannot enqueue after close()');
     if (s.state !== 'readable') throw new TypeError('Stream is not readable');
     if (s.pendingReads!.length > 0) {
@@ -896,7 +898,8 @@ export class ReadableStreamDefaultController {
    * ```
    */
   close() {
-    const s = _rc.get(this)!;
+    const s = _rc.get(this);
+    if (!s) throw new TypeError('ReadableStreamDefaultController receiver expected');
     if (s.state !== 'readable') return;
     if (s.closeRequested) throw new TypeError('close() already called');
     s.closeRequested = true;
@@ -909,8 +912,10 @@ export class ReadableStreamDefaultController {
    * new ReadableStream({ start(controller) { controller.error(new Error('stop')); } });
    * ```
    */
-  error(reason: unknown) {
-    _rsMarkErrored(_rc.get(this)!, reason);
+  error(reason?: unknown) {
+    const s = _rc.get(this);
+    if (!s) throw new TypeError('ReadableStreamDefaultController receiver expected');
+    _rsMarkErrored(s, reason);
   }
 }
 // ---------------------------------------------------------------------------
@@ -930,16 +935,6 @@ export class ReadableStreamDefaultController {
  */
 export class ReadableByteStreamController {
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(controller); // "[object ReadableByteStreamController]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'ReadableByteStreamController';
-  }
-  /**
    * Internal constructor bound to a byte stream state record.
    *
    * User code receives this controller from byte underlying source callbacks.
@@ -950,7 +945,10 @@ export class ReadableByteStreamController {
    *
    * @internal
    */
-  constructor(rsState: ReadableStreamState) {
+  constructor(token: object, rsState: ReadableStreamState) {
+    if (token !== _controllerCtorToken) {
+      throw new TypeError('Illegal constructor');
+    }
     _rbc.set(this, rsState);
   }
   /**
@@ -961,7 +959,9 @@ export class ReadableByteStreamController {
    * ```
    */
   get desiredSize() {
-    return _rsDesiredSize(_rbc.get(this)!);
+    const s = _rbc.get(this);
+    if (!s) throw new TypeError('ReadableByteStreamController receiver expected');
+    return _rsDesiredSize(s);
   }
   /**
    * Current BYOB request, or null when no BYOB read is pending.
@@ -974,7 +974,8 @@ export class ReadableByteStreamController {
    * ```
    */
   get byobRequest() {
-    const s = _rbc.get(this)!;
+    const s = _rbc.get(this);
+    if (!s) throw new TypeError('ReadableByteStreamController receiver expected');
     if (!s.pendingByob || s.pendingByob.length === 0) return null;
     const desc = s.pendingByob[0]!;
     if (!desc.request)
@@ -992,7 +993,8 @@ export class ReadableByteStreamController {
    * ```
    */
   enqueue(chunk: ArrayBuffer | ArrayBufferView) {
-    const s = _rbc.get(this)!;
+    const s = _rbc.get(this);
+    if (!s) throw new TypeError('ReadableByteStreamController receiver expected');
     if (s.state !== 'readable') throw new TypeError('Stream is not readable');
     if (s.closeRequested) throw new TypeError('Cannot enqueue after close()');
     if (
@@ -1069,7 +1071,8 @@ export class ReadableByteStreamController {
    * ```
    */
   close() {
-    const s = _rbc.get(this)!;
+    const s = _rbc.get(this);
+    if (!s) throw new TypeError('ReadableByteStreamController receiver expected');
     if (s.state !== 'readable') return;
     if (s.closeRequested) throw new TypeError('close() already called');
     s.closeRequested = true;
@@ -1084,8 +1087,10 @@ export class ReadableByteStreamController {
    * new ReadableStream({ type: 'bytes', start(controller) { controller.error('stop'); } });
    * ```
    */
-  error(reason: unknown) {
-    _rsMarkErrored(_rbc.get(this)!, reason);
+  error(reason?: unknown) {
+    const s = _rbc.get(this);
+    if (!s) throw new TypeError('ReadableByteStreamController receiver expected');
+    _rsMarkErrored(s, reason);
   }
   // Called by ReadableStreamBYOBRequest.respond(bytesWritten)
   /**
@@ -1208,16 +1213,6 @@ export class ReadableStreamBYOBRequest {
    */
   #desc: PullIntoDescriptor;
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(request); // "[object ReadableStreamBYOBRequest]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'ReadableStreamBYOBRequest';
-  }
-  /**
    * Internal constructor for a pending BYOB pull descriptor.
    *
    * Direct construction throws. Active requests are created by
@@ -1256,7 +1251,11 @@ export class ReadableStreamBYOBRequest {
    * ```
    */
   respond(bytesWritten: number) {
-    this.#controller._byobRespond(Number(bytesWritten), this.#desc.view);
+    const controller = this.#controller;
+    if (arguments.length < 1) {
+      throw new TypeError('ReadableStreamBYOBRequest.respond requires 1 argument');
+    }
+    controller._byobRespond(Number(bytesWritten), this.#desc.view);
   }
   /**
    * Respond with a replacement ArrayBufferView.
@@ -1268,8 +1267,9 @@ export class ReadableStreamBYOBRequest {
    * ```
    */
   respondWithNewView(view: ArrayBufferView) {
+    const controller = this.#controller;
     if (!ArrayBuffer.isView(view)) throw new TypeError('view must be an ArrayBufferView');
-    this.#controller._byobRespondWithNewView(view);
+    controller._byobRespondWithNewView(view);
   }
 }
 // ---------------------------------------------------------------------------
@@ -1294,16 +1294,6 @@ export class ReadableStreamBYOBRequest {
  * ```
  */
 export class ReadableStream {
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new ReadableStream()); // "[object ReadableStream]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'ReadableStream';
-  }
   /**
    * Create a source-backed ReadableStream.
    *
@@ -1343,7 +1333,7 @@ export class ReadableStream {
           src.autoAllocateChunkSize === undefined ? undefined : Number(src.autoAllocateChunkSize),
         controller: null,
       });
-      controller = new ReadableByteStreamController(s);
+      controller = new ReadableByteStreamController(_controllerCtorToken, s);
       s.controller = controller;
       _rs.set(this, s);
       startResult = src.start ? Promise.resolve(src.start(controller)) : Promise.resolve();
@@ -1364,7 +1354,7 @@ export class ReadableStream {
         isByteStream: false,
         controller: null,
       });
-      controller = new ReadableStreamDefaultController(s);
+      controller = new ReadableStreamDefaultController(_controllerCtorToken, s);
       s.controller = controller;
       _rs.set(this, s);
       startResult = src.start ? Promise.resolve(src.start(controller)) : Promise.resolve();
@@ -1424,8 +1414,9 @@ export class ReadableStream {
    * await stream.cancel('done');
    * ```
    */
-  cancel(reason: unknown) {
-    const s = _rs.get(this)!;
+  cancel(reason?: unknown) {
+    const s = _rs.get(this);
+    if (!s) return Promise.reject(new TypeError('ReadableStream receiver expected'));
     if (s.locked) return Promise.reject(new TypeError('ReadableStream is locked to a reader'));
     return _rsCancel(s, reason);
   }
@@ -1441,7 +1432,8 @@ export class ReadableStream {
    * ```
    */
   getReader(options?: { mode?: 'byob' }) {
-    const s = _rs.get(this)!;
+    const s = _rs.get(this);
+    if (!s) throw new TypeError('ReadableStream receiver expected');
     const mode = options?.mode;
     if (s.locked) throw new TypeError('ReadableStream is already locked to a reader');
     if (mode === 'byob') {
@@ -1469,7 +1461,8 @@ export class ReadableStream {
    * ```
    */
   values(options?: { preventCancel?: boolean }) {
-    const s = _rs.get(this)!;
+    const s = _rs.get(this);
+    if (!s) throw new TypeError('ReadableStream receiver expected');
     if (s.locked) throw new TypeError('ReadableStream is locked');
     s.locked = true;
     const preventCancel = options?.preventCancel === true;
@@ -1803,7 +1796,8 @@ export class ReadableStream {
    * ```
    */
   tee() {
-    const s = _rs.get(this)!;
+    const s = _rs.get(this);
+    if (!s) throw new TypeError('ReadableStream receiver expected');
     if (s.locked) throw new TypeError('ReadableStream is locked');
     s.locked = true;
     if (s.isByteStream) {
@@ -1887,8 +1881,8 @@ export class ReadableStream {
       else cancelReason2 = reason;
       cancelledCount++;
       if (cancelledCount >= 2) {
-        _rsCancel(s, [cancelReason1, cancelReason2]).catch(function swallowTeeCancelErr() {});
-        s.locked = false;
+        _rsCancel(s!, [cancelReason1, cancelReason2]).catch(function swallowTeeCancelErr() {});
+        s!.locked = false;
       }
     }
     // Wrap a channel in an iterable that intercepts return() to notify tee.
@@ -1957,16 +1951,6 @@ const _rsPipeToMethod = ReadableStream.prototype.pipeTo;
  */
 export class ReadableStreamDefaultReader {
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(reader); // "[object ReadableStreamDefaultReader]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'ReadableStreamDefaultReader';
-  }
-  /**
    * Create a default reader and lock the stream.
    *
    * Throws if the argument is not a ReadableStream or is already locked.
@@ -1991,6 +1975,7 @@ export class ReadableStreamDefaultReader {
       closedResolve,
       closedReject,
       closedPromise,
+      released: false,
     });
     s.locked = true;
     s.reader = this;
@@ -2005,7 +1990,7 @@ export class ReadableStreamDefaultReader {
    */
   get closed() {
     const rr = _rr.get(this);
-    if (!rr) throw new TypeError('ReadableStreamDefaultReader receiver expected');
+    if (!rr) return Promise.reject(new TypeError('ReadableStreamDefaultReader receiver expected'));
     return rr.closedPromise;
   }
   /**
@@ -2021,7 +2006,8 @@ export class ReadableStreamDefaultReader {
    */
   read() {
     const rr = _rr.get(this);
-    if (!rr) return Promise.reject(new TypeError('Reader is released'));
+    if (!rr) return Promise.reject(new TypeError('ReadableStreamDefaultReader receiver expected'));
+    if (rr.released) return Promise.reject(new TypeError('Reader is released'));
     const s = rr.rsState;
     if (rr.iter) s.disturbed = true;
     const read = rr.iter ? rr.iter.next() : _rsNextChunk(s);
@@ -2050,9 +2036,10 @@ export class ReadableStreamDefaultReader {
    * await reader.cancel('done');
    * ```
    */
-  cancel(reason: unknown) {
+  cancel(reason?: unknown) {
     const rr = _rr.get(this);
-    if (!rr) return Promise.reject(new TypeError('Reader is released'));
+    if (!rr) return Promise.reject(new TypeError('ReadableStreamDefaultReader receiver expected'));
+    if (rr.released) return Promise.reject(new TypeError('Reader is released'));
     return _rsCancel(rr.rsState, reason).then(function rrCancelled() {
       rr.closedResolve?.();
     });
@@ -2070,9 +2057,13 @@ export class ReadableStreamDefaultReader {
    */
   releaseLock() {
     const rr = _rr.get(this);
-    if (!rr) return;
+    if (!rr) throw new TypeError('ReadableStreamDefaultReader receiver expected');
+    if (rr.released) return;
     const s = rr.rsState;
-    if (s.reader !== this) return;
+    if (s.reader !== this) {
+      rr.released = true;
+      return;
+    }
     const e = new TypeError('Reader was released before the stream closed');
     // Reject any in-flight read requests queued against this reader
     if (s.pendingReads) {
@@ -2080,8 +2071,8 @@ export class ReadableStreamDefaultReader {
     }
     s.locked = false;
     s.reader = null;
+    rr.released = true;
     rr.closedReject?.(e);
-    _rr.delete(this);
   }
 }
 // ---------------------------------------------------------------------------
@@ -2099,16 +2090,6 @@ export class ReadableStreamDefaultReader {
  * ```
  */
 export class ReadableStreamBYOBReader {
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(reader); // "[object ReadableStreamBYOBReader]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'ReadableStreamBYOBReader';
-  }
   /**
    * Create a BYOB reader and lock a byte stream.
    *
@@ -2135,6 +2116,7 @@ export class ReadableStreamBYOBReader {
       closedResolve,
       closedReject,
       closedPromise,
+      released: false,
     });
     s.locked = true;
     s.reader = this;
@@ -2149,7 +2131,7 @@ export class ReadableStreamBYOBReader {
    */
   get closed() {
     const br = _br.get(this);
-    if (!br) throw new TypeError('ReadableStreamBYOBReader receiver expected');
+    if (!br) return Promise.reject(new TypeError('ReadableStreamBYOBReader receiver expected'));
     return br.closedPromise;
   }
   /**
@@ -2169,7 +2151,8 @@ export class ReadableStreamBYOBReader {
     },
   ) {
     const br = _br.get(this);
-    if (!br) return Promise.reject(new TypeError('Reader is released'));
+    if (!br) return Promise.reject(new TypeError('ReadableStreamBYOBReader receiver expected'));
+    if (br.released) return Promise.reject(new TypeError('Reader is released'));
     if (!ArrayBuffer.isView(view))
       return Promise.reject(new TypeError('view must be an ArrayBufferView'));
     if (view.byteLength === 0) return Promise.reject(new TypeError('view byteLength must be > 0'));
@@ -2221,9 +2204,10 @@ export class ReadableStreamBYOBReader {
    * await reader.cancel('done');
    * ```
    */
-  cancel(reason: unknown) {
+  cancel(reason?: unknown) {
     const br = _br.get(this);
-    if (!br) return Promise.reject(new TypeError('Reader is released'));
+    if (!br) return Promise.reject(new TypeError('ReadableStreamBYOBReader receiver expected'));
+    if (br.released) return Promise.reject(new TypeError('Reader is released'));
     return _rsCancel(br.rsState, reason).then(function brCancelled() {
       br.closedResolve?.();
     });
@@ -2239,9 +2223,13 @@ export class ReadableStreamBYOBReader {
    */
   releaseLock() {
     const br = _br.get(this);
-    if (!br) return;
+    if (!br) throw new TypeError('ReadableStreamBYOBReader receiver expected');
+    if (br.released) return;
     const s = br.rsState;
-    if (s.reader !== this) return;
+    if (s.reader !== this) {
+      br.released = true;
+      return;
+    }
     // Reject any pending BYOB reads before releasing the lock.
     const releaseErr = new TypeError('Reader was released before the read completed');
     while (s.pendingByob!.length > 0) {
@@ -2250,6 +2238,7 @@ export class ReadableStreamBYOBReader {
     }
     s.locked = false;
     s.reader = null;
+    br.released = true;
     br.closedReject?.(new TypeError('Reader was released before the stream closed'));
   }
 }
@@ -2499,16 +2488,6 @@ export class WritableStreamDefaultController {
    */
   #abortCtrl: AbortController;
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(controller); // "[object WritableStreamDefaultController]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'WritableStreamDefaultController';
-  }
-  /**
    * Internal constructor bound to a WritableStream state record.
    *
    * ```typescript no_run
@@ -2517,7 +2496,10 @@ export class WritableStreamDefaultController {
    *
    * @internal
    */
-  constructor(wsState: WritableStreamState) {
+  constructor(token: object, wsState: WritableStreamState) {
+    if (token !== _controllerCtorToken) {
+      throw new TypeError('Illegal constructor');
+    }
     this.#abortCtrl = new AbortController();
     _wc.set(this, wsState);
   }
@@ -2552,8 +2534,10 @@ export class WritableStreamDefaultController {
    * new WritableStream({ start(controller) { controller.error('stop'); } });
    * ```
    */
-  error(reason: unknown) {
-    _wsError(_wc.get(this)!, reason);
+  error(reason?: unknown) {
+    const s = _wc.get(this);
+    if (!s) throw new TypeError('WritableStreamDefaultController receiver expected');
+    _wsError(s, reason);
   }
   /**
    * Abort this controller's signal.
@@ -2593,16 +2577,6 @@ export class WritableStreamDefaultController {
  */
 export class WritableStream {
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new WritableStream()); // "[object WritableStream]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'WritableStream';
-  }
-  /**
    * Create a writable stream from an underlying sink or Fino Writer.
    *
    * start(controller), write(chunk, controller), close(), and abort(reason)
@@ -2641,7 +2615,7 @@ export class WritableStream {
       queueTotalSize: 0,
       controller: null,
     });
-    const controller = new WritableStreamDefaultController(s);
+    const controller = new WritableStreamDefaultController(_controllerCtorToken, s);
     s.controller = controller;
     _ws.set(this, s);
     if (highWaterMark <= 0) _wsMakeReadyPending(s);
@@ -2675,7 +2649,8 @@ export class WritableStream {
    * ```
    */
   close() {
-    const s = _ws.get(this)!;
+    const s = _ws.get(this);
+    if (!s) return Promise.reject(new TypeError('WritableStream receiver expected'));
     if (s.locked) return Promise.reject(new TypeError('WritableStream is locked'));
     return _wsCloseInternal(s);
   }
@@ -2689,8 +2664,9 @@ export class WritableStream {
    * await stream.abort('stop');
    * ```
    */
-  abort(reason: unknown) {
-    const s = _ws.get(this)!;
+  abort(reason?: unknown) {
+    const s = _ws.get(this);
+    if (!s) return Promise.reject(new TypeError('WritableStream receiver expected'));
     if (s.locked) return Promise.reject(new TypeError('Cannot abort a locked WritableStream'));
     return _wsAbort(s, reason);
   }
@@ -2705,7 +2681,8 @@ export class WritableStream {
    * ```
    */
   getWriter() {
-    const s = _ws.get(this)!;
+    const s = _ws.get(this);
+    if (!s) throw new TypeError('WritableStream receiver expected');
     if (s.locked) throw new TypeError('WritableStream is already locked to a writer');
     const writer = new WritableStreamDefaultWriter(this);
     s.locked = true;
@@ -2728,16 +2705,6 @@ export class WritableStream {
  * ```
  */
 export class WritableStreamDefaultWriter {
-  /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(writer); // "[object WritableStreamDefaultWriter]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'WritableStreamDefaultWriter';
-  }
   /**
    * Create a writer and lock the stream.
    *
@@ -2762,6 +2729,8 @@ export class WritableStreamDefaultWriter {
       closedResolve,
       closedReject,
       closedPromise,
+      released: false,
+      releasedReadyPromise: null,
     });
     s.locked = true;
     s.writer = this;
@@ -2776,7 +2745,7 @@ export class WritableStreamDefaultWriter {
    */
   get closed() {
     const ww = _ww.get(this);
-    if (!ww) throw new TypeError('WritableStreamDefaultWriter receiver expected');
+    if (!ww) return Promise.reject(new TypeError('WritableStreamDefaultWriter receiver expected'));
     return ww.closedPromise;
   }
   /**
@@ -2791,7 +2760,8 @@ export class WritableStreamDefaultWriter {
    */
   get desiredSize() {
     const ww = _ww.get(this);
-    if (!ww) return null;
+    if (!ww) throw new TypeError('WritableStreamDefaultWriter receiver expected');
+    if (ww.released) throw new TypeError('Writer is released');
     const s = ww.wsState;
     if (s.kind === 'writer') return 1;
     if (s.state === 'errored') return null;
@@ -2807,7 +2777,8 @@ export class WritableStreamDefaultWriter {
    */
   get ready() {
     const ww = _ww.get(this);
-    if (!ww) return Promise.resolve();
+    if (!ww) return Promise.reject(new TypeError('WritableStreamDefaultWriter receiver expected'));
+    if (ww.released) return ww.releasedReadyPromise!;
     return ww.wsState.readyPromise;
   }
   /**
@@ -2820,9 +2791,10 @@ export class WritableStreamDefaultWriter {
    * await writer.write('chunk');
    * ```
    */
-  write(chunk: any) {
+  write(chunk?: any) {
     const ww = _ww.get(this);
-    if (!ww) return Promise.reject(new TypeError('Writer is released'));
+    if (!ww) return Promise.reject(new TypeError('WritableStreamDefaultWriter receiver expected'));
+    if (ww.released) return Promise.reject(new TypeError('Writer is released'));
     return _wsWriteInternal(ww.wsState, chunk, this);
   }
   /**
@@ -2836,7 +2808,8 @@ export class WritableStreamDefaultWriter {
    */
   close() {
     const ww = _ww.get(this);
-    if (!ww) return Promise.reject(new TypeError('Writer is released'));
+    if (!ww) return Promise.reject(new TypeError('WritableStreamDefaultWriter receiver expected'));
+    if (ww.released) return Promise.reject(new TypeError('Writer is released'));
     return _wsCloseInternal(ww.wsState)
       .then(function wwClosed() {
         ww.closedResolve?.();
@@ -2853,9 +2826,10 @@ export class WritableStreamDefaultWriter {
    * await writer.abort('stop');
    * ```
    */
-  abort(reason: unknown) {
+  abort(reason?: unknown) {
     const ww = _ww.get(this);
-    if (!ww) return Promise.reject(new TypeError('Writer is released'));
+    if (!ww) return Promise.reject(new TypeError('WritableStreamDefaultWriter receiver expected'));
+    if (ww.released) return Promise.reject(new TypeError('Writer is released'));
     return _wsAbort(ww.wsState, reason);
   }
   /**
@@ -2870,15 +2844,21 @@ export class WritableStreamDefaultWriter {
    */
   releaseLock() {
     const ww = _ww.get(this);
-    if (!ww) return;
+    if (!ww) throw new TypeError('WritableStreamDefaultWriter receiver expected');
+    if (ww.released) return;
     const s = ww.wsState;
-    if (s.writer !== this) return;
+    if (s.writer !== this) {
+      ww.released = true;
+      return;
+    }
     s.locked = false;
     s.writer = null;
     const releaseErr = new TypeError('Writer was released before the stream closed');
+    ww.released = true;
+    ww.releasedReadyPromise = Promise.reject(releaseErr);
+    ww.releasedReadyPromise.catch(function swallowReleasedReady() {});
     _wsRejectReadyForRelease(s, releaseErr);
     ww.closedReject?.(releaseErr);
-    _ww.delete(this);
   }
 }
 // ---------------------------------------------------------------------------
@@ -2917,16 +2897,6 @@ export class TransformStreamDefaultController {
    */
   #errorAlgorithm: ((reason: unknown) => void) | null = null;
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(controller); // "[object TransformStreamDefaultController]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'TransformStreamDefaultController';
-  }
-  /**
    * Internal constructor bound to the transform output channel.
    *
    * User code receives controllers from transformer callbacks.
@@ -2937,7 +2907,10 @@ export class TransformStreamDefaultController {
    *
    * @internal
    */
-  constructor(channel: Channel) {
+  constructor(token: object, channel: Channel) {
+    if (token !== _controllerCtorToken) {
+      throw new TypeError('Illegal constructor');
+    }
     _tc.set(this, channel);
   }
   /**
@@ -3062,16 +3035,6 @@ export class TransformStream {
    */
   #writable: WritableStream;
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new TransformStream()); // "[object TransformStream]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'TransformStream';
-  }
-  /**
    * Create a transform stream.
    *
    * transformer.start receives the controller, transformer.transform handles
@@ -3090,7 +3053,7 @@ export class TransformStream {
     readableStrategy?: QueuingStrategyLike,
   ) {
     const channel = createChannel();
-    const controller = new TransformStreamDefaultController(channel);
+    const controller = new TransformStreamDefaultController(_controllerCtorToken, channel);
     const transform = transformer?.transform ?? null;
     const flush = transformer?.flush ?? null;
     const cancel = transformer?.cancel ?? null;
@@ -3276,3 +3239,125 @@ export class TransformStream {
     return this.#writable;
   }
 }
+
+// ---------------------------------------------------------------------------
+// WebIDL interface descriptors (WHATWG Streams)
+// ---------------------------------------------------------------------------
+
+patchWebIdlInterface(ReadableStream, {
+  tag: 'ReadableStream',
+  constructorLength: 0,
+  enumerableStaticMembers: ['from'],
+  enumerablePrototypeMembers: [
+    'locked',
+    'cancel',
+    'getReader',
+    'pipeThrough',
+    'pipeTo',
+    'tee',
+    'values',
+  ],
+  memberLengths: {
+    cancel: 0,
+    getReader: 0,
+    pipeThrough: 1,
+    pipeTo: 1,
+    tee: 0,
+    values: 0,
+  },
+});
+Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, {
+  value: ReadableStream.prototype.values,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
+patchWebIdlInterface(ReadableStreamDefaultReader, {
+  tag: 'ReadableStreamDefaultReader',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['closed', 'cancel', 'read', 'releaseLock'],
+  memberLengths: { cancel: 0, read: 0, releaseLock: 0 },
+});
+
+patchWebIdlInterface(ReadableStreamBYOBReader, {
+  tag: 'ReadableStreamBYOBReader',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['closed', 'cancel', 'read', 'releaseLock'],
+  memberLengths: { cancel: 0, read: 1, releaseLock: 0 },
+});
+
+patchWebIdlInterface(ReadableStreamDefaultController, {
+  tag: 'ReadableStreamDefaultController',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['desiredSize', 'close', 'enqueue', 'error'],
+  memberLengths: { close: 0, enqueue: 0, error: 0 },
+});
+
+patchWebIdlInterface(ReadableByteStreamController, {
+  tag: 'ReadableByteStreamController',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['byobRequest', 'desiredSize', 'close', 'enqueue', 'error'],
+  memberLengths: { close: 0, enqueue: 1, error: 0 },
+});
+
+patchWebIdlInterface(ReadableStreamBYOBRequest, {
+  tag: 'ReadableStreamBYOBRequest',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['view', 'respond', 'respondWithNewView'],
+  memberLengths: { respond: 1, respondWithNewView: 1 },
+});
+
+patchWebIdlInterface(WritableStream, {
+  tag: 'WritableStream',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['locked', 'abort', 'close', 'getWriter'],
+  memberLengths: { abort: 0, close: 0, getWriter: 0 },
+});
+
+patchWebIdlInterface(WritableStreamDefaultWriter, {
+  tag: 'WritableStreamDefaultWriter',
+  constructorLength: 1,
+  enumerablePrototypeMembers: [
+    'closed',
+    'desiredSize',
+    'ready',
+    'abort',
+    'close',
+    'releaseLock',
+    'write',
+  ],
+  memberLengths: { abort: 0, close: 0, releaseLock: 0, write: 0 },
+});
+
+patchWebIdlInterface(WritableStreamDefaultController, {
+  tag: 'WritableStreamDefaultController',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['signal', 'error'],
+  memberLengths: { error: 0 },
+});
+
+patchWebIdlInterface(TransformStream, {
+  tag: 'TransformStream',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['readable', 'writable'],
+});
+
+patchWebIdlInterface(TransformStreamDefaultController, {
+  tag: 'TransformStreamDefaultController',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['desiredSize', 'enqueue', 'error', 'terminate'],
+  memberLengths: { enqueue: 0, error: 0, terminate: 0 },
+});
+
+patchWebIdlInterface(ByteLengthQueuingStrategy, {
+  tag: 'ByteLengthQueuingStrategy',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['highWaterMark', 'size'],
+});
+
+patchWebIdlInterface(CountQueuingStrategy, {
+  tag: 'CountQueuingStrategy',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['highWaterMark', 'size'],
+});

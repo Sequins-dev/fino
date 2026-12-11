@@ -222,6 +222,14 @@ export class Headers {
     }
     return this;
   }
+  _cloneWithGuard(): Headers {
+    const copy = new Headers();
+    for (const entry of this.#list) {
+      copy.#list.push([entry[0], entry[1]]);
+    }
+    copy.#guard = this.#guard;
+    return copy;
+  }
   /**
    * Return an array of all Set-Cookie header values without joining.
    * Use this instead of get('set-cookie') to avoid value ambiguity.
@@ -368,7 +376,7 @@ export class Headers {
     if (this.#guard === 'immutable') throw new TypeError('Headers are immutable');
   }
   #isBlockedByGuard(name: string, value: string): boolean {
-    if (this.#guard === 'response') return name === 'set-cookie';
+    if (this.#guard === 'response') return name === 'set-cookie' || name === 'set-cookie2';
     if (this.#guard === 'request') return _isForbiddenRequestHeader(name, value);
     if (this.#guard === 'request-no-cors') {
       return (
@@ -380,7 +388,7 @@ export class Headers {
 }
 /** Normalize and validate an HTTP header name per Fetch. @internal */
 export function _normalizeHeaderName(name: string): string {
-  name = String(name).toLowerCase().trim();
+  name = String(name).toLowerCase();
   if (!name) throw new TypeError('Header name must not be empty');
   if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(name))
     throw new TypeError('Header name contains invalid characters');
