@@ -875,3 +875,77 @@ describe('AbortSignal', () => {
     t.ok(threw, 'run() threw when signal aborted');
   });
 });
+describe('Registration rollback', () => {
+  it('rolls back handle maps when backend registration throws synchronously', async (t) => {
+    const throwingBackend = {
+      kind: 'kqueue' as const,
+      addRead() {
+        throw new Error('addRead boom');
+      },
+      addWrite() {
+        throw new Error('addWrite boom');
+      },
+      removeRead() {},
+      removeWrite() {},
+      addTimer() {
+        throw new Error('addTimer boom');
+      },
+      removeTimer() {},
+      addProc() {
+        throw new Error('addProc boom');
+      },
+      addVnode() {
+        throw new Error('addVnode boom');
+      },
+      poll: () => [],
+      wait: () => [],
+      destroy() {},
+    };
+    const before = loop._activeHandleCounts();
+    loop._setTestBackend(throwingBackend);
+    try {
+      await t.rejects(() => loop.timeout(10), /addTimer boom/, 'timeout rejects on backend throw');
+      t.equal(
+        loop._activeHandleCounts().timers,
+        before.timers,
+        'timeout rolled back _timers entry on throw',
+      );
+
+      if (fileBindings.isDarwin) {
+        await t.rejects(() => loop.proc(pid), /addProc boom/, 'proc rejects on backend throw');
+        t.equal(
+          loop._activeHandleCounts().procs,
+          before.procs,
+          'proc rolled back _procs entry on throw',
+        );
+
+        t.throws(
+          () => loop.vnode(999, NOTE_WRITE, () => {}),
+          /addVnode boom/,
+          'vnode throws on backend throw',
+        );
+        t.equal(
+          loop._activeHandleCounts().vnodes,
+          before.vnodes,
+          'vnode rolled back _vnodes entry on throw',
+        );
+      } else {
+        await t.rejects(
+          () =>
+            loop.submit(() => {
+              throw new Error('submitter boom');
+            }),
+          /submitter boom/,
+          'submit rejects on submitter throw',
+        );
+        t.equal(
+          loop._activeHandleCounts().completions,
+          before.completions,
+          'submit rolled back _completions entry on throw',
+        );
+      }
+    } finally {
+      loop._setTestBackend(null);
+    }
+  });
+});

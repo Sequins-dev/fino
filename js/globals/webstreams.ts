@@ -1612,25 +1612,72 @@ export class ReadableStream {
         this.reason = reason;
       }
     }
+    const backpressureCleanup: { fn: (() => void) | null } = { fn: null };
     const pump = async () => {
-      const writePromises: Promise<void>[] = [];
-      const destinationErrorPromise = () =>
-        _wsErrorPromise(dst).catch(function wrapDestinationError(reason) {
-          throw new PipeDestinationError(reason);
-        });
+      const writePromises = new Set<Promise<void>>();
+      let hasWriteError = false;
+      let writeErrorReason: unknown;
+      const waitPendingWrites = async () => {
+        while (writePromises.size > 0) {
+          await _waitAllVoid(Array.from(writePromises));
+        }
+        if (hasWriteError) throw writeErrorReason;
+      };
       const waitForWritableDemand = async () => {
         const desiredSize = _wsDesiredSize(dst);
         if (desiredSize === null) throw new PipeDestinationError(dst.storedError);
         if (desiredSize <= 0) {
-          await Promise.race([
-            dst.readyPromise,
-            _rsErrorPromise(src).catch(function sourceErroredWhileWaiting() {}),
-            destinationErrorPromise(),
-          ]);
+          if (src.state !== 'errored' && dst.state !== 'errored') {
+            await new Promise<void>(function waitBackpressure(resolve, reject) {
+              let settled = false;
+              const onSourceError = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+              };
+              const onDestinationError = (reason: unknown) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(new PipeDestinationError(reason));
+              };
+              const cleanup = () => {
+                if (backpressureCleanup.fn === cleanup) backpressureCleanup.fn = null;
+                if (src.errorWaiters) {
+                  const i = src.errorWaiters.indexOf(onSourceError);
+                  if (i !== -1) src.errorWaiters.splice(i, 1);
+                }
+                if (dst.errorWaiters) {
+                  const i = dst.errorWaiters.indexOf(onDestinationError);
+                  if (i !== -1) dst.errorWaiters.splice(i, 1);
+                }
+              };
+              backpressureCleanup.fn = cleanup;
+              if (!src.errorWaiters) src.errorWaiters = [];
+              src.errorWaiters.push(onSourceError);
+              if (!dst.errorWaiters) dst.errorWaiters = [];
+              dst.errorWaiters.push(onDestinationError);
+              dst.readyPromise.then(
+                function onReady() {
+                  if (settled) return;
+                  settled = true;
+                  cleanup();
+                  resolve();
+                },
+                function onReadyRejected(reason) {
+                  if (settled) return;
+                  settled = true;
+                  cleanup();
+                  reject(new PipeDestinationError(reason));
+                },
+              );
+            });
+          }
         }
         if (dst.state === 'errored') throw new PipeDestinationError(dst.storedError);
         if (src.state === 'errored') {
-          await _waitAllVoid(writePromises).catch(function convertPipeWriteError(reason) {
+          await waitPendingWrites().catch(function convertPipeWriteError(reason) {
             throw new PipeDestinationError(reason);
           });
           throw src.storedError;
@@ -1641,10 +1688,19 @@ export class ReadableStream {
         const { done, value } = await _rsNextChunk(src);
         if (done) break;
         const writePromise = _wsWriteInternal(dst, value);
-        writePromise.catch(function observePipeWriteError() {});
-        writePromises.push(writePromise);
+        writePromises.add(writePromise);
+        writePromise
+          .catch(function observePipeWriteError(reason) {
+            if (!hasWriteError) {
+              hasWriteError = true;
+              writeErrorReason = reason;
+            }
+          })
+          .finally(function releasePipeWritePromise() {
+            writePromises.delete(writePromise);
+          });
       }
-      await _waitAllVoid(writePromises).catch(function convertPipeWriteError(reason) {
+      await waitPendingWrites().catch(function convertPipeWriteError(reason) {
         throw new PipeDestinationError(reason);
       });
       if (!preventClose) await _wsCloseInternal(dst);
@@ -1663,6 +1719,7 @@ export class ReadableStream {
       if (!preventCancel) await _rsCancel(src, e).catch(function swallowCancelErr() {});
       throw e;
     } finally {
+      backpressureCleanup.fn?.();
       src.locked = false;
       dst.locked = false;
       if (abortListener && signal) signal.removeEventListener('abort', abortListener);

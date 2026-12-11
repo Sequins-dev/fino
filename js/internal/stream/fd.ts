@@ -24,6 +24,7 @@ import {
   type ReadResult,
 } from './core.ts';
 const EAGAIN = os === 'darwin' ? 35 : 11;
+const EINTR = 4;
 const lib = streamLib;
 // iovec layout on 64-bit: { void *iov_base (8 bytes), size_t iov_len (8 bytes) }
 const IOVEC_SIZE = 16;
@@ -53,8 +54,23 @@ function getErrno(): number {
  *
  * @internal
  */
+/**
+ * Descriptor byte transfer used by {@link FdReader}: `read(2)` and optional
+ * `fcntl(2)` / `fstat(2)` probes plus optional `errno()` override for tests.
+ *
+ * @internal
+ */
+export interface FdReaderIo {
+  readonly symbols: {
+    read(fd: number, buffer: Uint8Array, length: number): number | bigint;
+    fcntl?(fd: number, cmd: number, arg: number): number | bigint;
+    fstat?(fd: number, buf: ArrayBuffer): number | bigint;
+  };
+  errno?(): number;
+}
 export class FdReader extends BufferedBytesReader {
   #fd: number;
+  #io: FdReaderIo;
   /**
    * Bytes reported available by the last readiness event.
    *
@@ -93,9 +109,10 @@ export class FdReader extends BufferedBytesReader {
    *
    * @param fd POSIX file descriptor to read from.
    * @param onClose Cleanup callback invoked by `close()`.
+   * @param io Byte transfer for `fd`; defaults to the `internal:io/stream` family.
    * @internal
    */
-  constructor(fd: number, onClose: () => void | Promise<void>) {
+  constructor(fd: number, onClose: () => void | Promise<void>, io: FdReaderIo = lib) {
     super(async () => {
       // Withdraw only this reader's own wait: it ends the parked read with
       // end of stream, and leaves any other waiter on the descriptor alone.
@@ -105,15 +122,21 @@ export class FdReader extends BufferedBytesReader {
       await onClose();
     });
     this.#fd = fd;
-    const flags = lib.symbols.fcntl(fd, F_GETFL, 0) as number;
+    this.#io = io;
+    const flags = io.symbols.fcntl ? Number(io.symbols.fcntl(fd, F_GETFL, 0)) : -1;
     this.#readBeforeReady = os === 'linux' && flags >= 0 && (flags & O_NONBLOCK) !== 0;
-    const statBuf = new ArrayBuffer(256);
-    if (lib.symbols.fstat(fd, statBuf) === 0) {
-      const stat = Stat.parse(statBuf);
-      // A vnode's kqueue read filter need not fire at EOF. File type is stable
-      // for this borrowed descriptor; size and offset are not readiness gates.
-      this.#readBeforeReady ||= stat.isFile() || stat.isDirectory();
+    if (io.symbols.fstat) {
+      const statBuf = new ArrayBuffer(256);
+      if (Number(io.symbols.fstat(fd, statBuf)) === 0) {
+        const stat = Stat.parse(statBuf);
+        // A vnode's kqueue read filter need not fire at EOF. File type is stable
+        // for this borrowed descriptor; size and offset are not readiness gates.
+        this.#readBeforeReady ||= stat.isFile() || stat.isDirectory();
+      }
     }
+  }
+  #getErrno(): number {
+    return this.#io.errno ? this.#io.errno() : getErrno();
   }
   /**
    * Raw borrowed file descriptor.
@@ -170,21 +193,30 @@ export class FdReader extends BufferedBytesReader {
     buffer: Uint8Array,
     options?: BytesReadOptions,
   ): Promise<ReadResult<number>> {
+    options?.signal?.throwIfAborted();
     while (true) {
       if (this.closed) return READ_DONE;
+      options?.signal?.throwIfAborted();
       if (this.#fd < 0) throw new Error('read failed');
       if (!this.#readBeforeReady && this.#avail <= 0) {
         const available = await this.#waitReadable(options?.signal);
         if (available === null) return READ_DONE;
         this.#avail = available;
       }
-      const n = lib.symbols.read(this.#fd, buffer, buffer.byteLength) as number;
+      let n: number;
+      let err = 0;
+      while (true) {
+        n = Number(this.#io.symbols.read(this.#fd, buffer, buffer.byteLength));
+        if (n >= 0) break;
+        err = this.#getErrno();
+        if (err !== EINTR) break;
+      }
       if (n > 0) {
         this.#avail = Math.max(0, this.#avail - n);
         return readResult(n);
       }
       if (n === 0) return READ_DONE;
-      if (getErrno() !== EAGAIN) return READ_DONE;
+      if (err !== EAGAIN) return READ_DONE;
       const available = await this.#waitReadable(options?.signal);
       if (available === null) return READ_DONE;
       this.#avail = available;
@@ -208,6 +240,7 @@ export interface FdWriterIo {
     write(fd: number, buffer: Uint8Array, length: number): number | bigint;
     writev?(fd: number, iov: ArrayBuffer, count: number): number | bigint;
   };
+  errno?(): number;
 }
 /**
  * Buffered writer backed by a POSIX file descriptor.
@@ -237,6 +270,9 @@ export class FdWriter extends BufferedBytesWriter {
   // Descriptor byte transfer: the stream family, or the stdio family for the
   // standard output writers so a virtual stdout receives their bytes.
   #io: FdWriterIo;
+  // The writability wait in flight; writes are serialized, so at most one.
+  #pending: loop.ReadinessWatch<void> | null = null;
+  #aborted = false;
   /**
    * Create a writer for an existing file descriptor.
    *
@@ -256,9 +292,37 @@ export class FdWriter extends BufferedBytesWriter {
    * @internal
    */
   constructor(fd: number, onClose: () => void | Promise<void>, io: FdWriterIo = lib) {
-    super(onClose);
+    super(async () => {
+      this.#pending?.withdraw();
+      await onClose();
+    });
     this.#fd = fd;
     this.#io = io;
+  }
+  #getErrno(): number {
+    return this.#io.errno ? this.#io.errno() : getErrno();
+  }
+  async #waitWritable(): Promise<void> {
+    if (this.#aborted) throw new Error('Writer closed during write');
+    const watch = loop.writableOrAbort(this.#fd);
+    this.#pending = watch;
+    try {
+      await watch;
+    } catch (error) {
+      if (error instanceof loop.ReadinessWithdrawnError) {
+        throw new Error('Writer closed during write');
+      }
+      throw error;
+    } finally {
+      if (this.#pending === watch) this.#pending = null;
+    }
+  }
+  override close(error?: Error): Promise<void> {
+    if (error !== undefined) {
+      this.#aborted = true;
+      this.#pending?.withdraw();
+    }
+    return super.close(error);
   }
   /**
    * Raw borrowed file descriptor.
@@ -299,7 +363,11 @@ export class FdWriter extends BufferedBytesWriter {
     let off = 0;
     while (off < pending.byteLength) {
       const slice = off === 0 ? pending : pending.subarray(off);
-      const n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
+      let n: number;
+      while (true) {
+        n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
+        if (n >= 0 || this.#getErrno() !== EINTR) break;
+      }
       if (n > 0) {
         off += n;
         continue;
@@ -328,13 +396,20 @@ export class FdWriter extends BufferedBytesWriter {
     let off = 0;
     while (off < buf.byteLength) {
       const slice = off === 0 ? buf : buf.subarray(off);
-      const n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
+      let n: number;
+      let err = 0;
+      while (true) {
+        n = Number(this.#io.symbols.write(this.#fd, slice, slice.byteLength));
+        if (n >= 0) break;
+        err = this.#getErrno();
+        if (err !== EINTR) break;
+      }
       if (n > 0) {
         off += n;
         continue;
       }
-      if (n < 0 && getErrno() === EAGAIN) {
-        await loop.writable(this.#fd);
+      if (n < 0 && err === EAGAIN) {
+        await this.#waitWritable();
         continue;
       }
       throw new Error('write failed');
@@ -398,16 +473,23 @@ export class FdWriter extends BufferedBytesWriter {
           iovcnt++;
         }
         if (iovcnt === 0) break;
-        const n = Number(gather(this.#fd, this.#iovBuf, iovcnt));
+        let n: number;
+        let err = 0;
+        while (true) {
+          n = Number(gather(this.#fd, this.#iovBuf, iovcnt));
+          if (n >= 0) break;
+          err = this.#getErrno();
+          if (err !== EINTR) break;
+        }
         if (n < 0) {
-          if (getErrno() === EAGAIN) {
-            await loop.writable(this.#fd);
+          if (err === EAGAIN) {
+            await this.#waitWritable();
             continue;
           }
           throw new Error('writev failed');
         }
         if (n === 0) {
-          await loop.writable(this.#fd);
+          await this.#waitWritable();
           continue;
         }
         let rem = n;

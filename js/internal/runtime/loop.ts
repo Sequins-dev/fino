@@ -101,8 +101,15 @@ const _workloadOwner = currentWorkloadOwner();
 const _router = new ReadinessRouter(_workloadOwner);
 
 let _raw: LoopBackend | undefined = _processReadiness ? undefined : backend.create();
+let _testBackend: LoopBackend | null = null;
 function rawBackend(): LoopBackend {
+  if (_testBackend !== null) return _testBackend;
   return (_raw ??= backend.create());
+}
+
+/** Install a test backend for unit testing; pass `null` to restore. @internal */
+export function _setTestBackend(next: LoopBackend | null): void {
+  _testBackend = next;
 }
 
 // Pending one-shot readiness waiters by token.
@@ -438,10 +445,16 @@ export function timeout(ms: number): CancelablePromise {
   const token = taskToken(id);
   const p = new Promise<void>(function onTimeout(resolve) {
     _timers.set(token, resolve);
-    if (_processReadiness) {
-      _router.register(id, EVFILT_TIMER, EV_ADD_ENABLE_ONESHOT, 0, ms, token);
-    } else {
-      rawBackend().addTimer(token, ms);
+    try {
+      if (_processReadiness && _testBackend === null) {
+        _router.register(id, EVFILT_TIMER, EV_ADD_ENABLE_ONESHOT, 0, ms, token);
+      } else {
+        rawBackend().addTimer(token, ms);
+      }
+    } catch (err) {
+      _timers.delete(token);
+      _unreferencedTimers.delete(token);
+      throw err;
     }
   }) as CancelablePromise;
   p.cancel = function cancelTimeout() {
@@ -475,17 +488,23 @@ export function proc(pid: number, forToken?: number): Promise<void> {
   return new Promise(function onProc(resolve, reject) {
     _procs.set(token, resolve);
     _procRejects.set(token, reject);
-    if (_processReadiness) {
-      _router.register(pid, EVFILT_PROC, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
-      return;
-    }
-    const raw = rawBackend();
-    if (!raw.addProc) throw new Error('proc() is not supported on this platform');
-    const registered = raw.addProc(pid, token);
-    if (registered === false) {
+    try {
+      if (_processReadiness && _testBackend === null) {
+        _router.register(pid, EVFILT_PROC, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
+        return;
+      }
+      const raw = rawBackend();
+      if (!raw.addProc) throw new Error('proc() is not supported on this platform');
+      const registered = raw.addProc(pid, token);
+      if (registered === false) {
+        _procs.delete(token);
+        _procRejects.delete(token);
+        resolve();
+      }
+    } catch (err) {
       _procs.delete(token);
       _procRejects.delete(token);
-      resolve();
+      throw err;
     }
   });
 }
@@ -512,7 +531,7 @@ export function removeProc(pid: number, forToken?: number): void {
 export function submit(submitter: (raw: LoopBackend, id: number) => void): Promise<{
   res: number;
 }> {
-  if (_processReadiness) {
+  if (_processReadiness && _testBackend === null) {
     throw new Error('submit() is unavailable when the process reactor owns readiness');
   }
   if (EVFILT_COMPLETION === null) throw new Error('submit() is not supported on this platform');
@@ -520,7 +539,12 @@ export function submit(submitter: (raw: LoopBackend, id: number) => void): Promi
   const token = taskToken(id);
   return new Promise(function onSubmit(resolve) {
     _completions.set(token, resolve);
-    submitter(rawBackend(), token);
+    try {
+      submitter(rawBackend(), token);
+    } catch (err) {
+      _completions.delete(token);
+      throw err;
+    }
   });
 }
 
@@ -617,15 +641,25 @@ export function vnode(
   if (EVFILT_VNODE === null) throw new Error('vnode() is not supported on this platform');
   const token = forToken ?? taskToken(fd);
   _vnodes.set(token, callback);
-  if (_processReadiness) {
-    const installed = _router.awaitInstall(EVFILT_VNODE, token);
-    _router.register(fd, EVFILT_VNODE, EV_ADD_ENABLE_CLEAR, fflags, 0, token);
-    return installed;
+  try {
+    if (_processReadiness && _testBackend === null) {
+      const installed = _router.awaitInstall(EVFILT_VNODE, token);
+      try {
+        _router.register(fd, EVFILT_VNODE, EV_ADD_ENABLE_CLEAR, fflags, 0, token);
+      } catch (err) {
+        _router.cancelInstall(EVFILT_VNODE, token);
+        throw err;
+      }
+      return installed;
+    }
+    const raw = rawBackend();
+    if (!raw.addVnode) throw new Error('vnode() is not supported on this platform');
+    raw.addVnode(fd, fflags, token);
+    return Promise.resolve();
+  } catch (err) {
+    _vnodes.delete(token);
+    throw err;
   }
-  const raw = rawBackend();
-  if (!raw.addVnode) throw new Error('vnode() is not supported on this platform');
-  raw.addVnode(fd, fflags, token);
-  return Promise.resolve();
 }
 
 /** Remove a persistent vnode watch previously registered with `vnode()`. */

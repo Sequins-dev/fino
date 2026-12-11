@@ -1060,8 +1060,8 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
     if (delim.byteLength === 0) throw new Error('readUntil: empty delimiter');
     max = normalizeMaxBytes(max, 'max');
     const readOptions = normalizeReadOptions(options);
-    // Growable accumulator — starts at 256, doubles up to max.
-    let buf = new Uint8Array(256);
+    // Growable accumulator — starts at min(256, max), doubles up to max.
+    let buf = new Uint8Array(Math.min(256, max));
     let len = 0;
     while (true) {
       const chunk = await this.#fetch(1, readOptions);
@@ -1071,9 +1071,15 @@ export class BytesReader extends Reader<Uint8Array, number | BytesReadOptions | 
         return null;
       }
       const b = chunk[0]!;
+      if (len >= max) {
+        const stashed = new Uint8Array(len + 1);
+        stashed.set(buf.subarray(0, len), 0);
+        stashed[len] = b;
+        this.#stash = stashed;
+        throw new Error(`readUntil: max ${max} bytes exceeded`);
+      }
       if (len >= buf.byteLength) {
-        if (len >= max) throw new Error(`readUntil: max ${max} bytes exceeded`);
-        const grown = new Uint8Array(Math.min(buf.byteLength * 2, max + 1));
+        const grown = new Uint8Array(Math.min(buf.byteLength * 2, max));
         grown.set(buf);
         buf = grown;
       }

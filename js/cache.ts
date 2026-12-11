@@ -113,10 +113,12 @@ class StoreCache implements Cache {
   }
 
   #forget(key: string): void {
+    if (this.#policy.maxEntries === Number.POSITIVE_INFINITY) return;
     this.#policy.recency.delete(this.#recencyKey(key));
   }
 
   async #touch(key: string): Promise<void> {
+    if (this.#policy.maxEntries === Number.POSITIVE_INFINITY) return;
     const id = this.#recencyKey(key);
     this.#policy.recency.delete(id);
     this.#policy.recency.set(id, { store: this.#store, key });

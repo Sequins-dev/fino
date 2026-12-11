@@ -50,7 +50,7 @@ function openLib() {
   });
 }
 
-type KqueueLib = ReturnType<typeof openLib>;
+export type KqueueLib = ReturnType<typeof openLib>;
 
 let _lib: KqueueLib | null = null;
 function getLib(): KqueueLib {
@@ -192,9 +192,9 @@ export class KqueueBackend implements LoopBackend {
   readonly #pendingView = new DataView(this.#pendingBuf);
   readonly #pendingPtr = Pointer.addr(this.#pendingBuf);
   #pendingCount = 0;
+  #destroyed = false;
 
-  constructor() {
-    const lib = getLib();
+  constructor(lib: KqueueLib = getLib()) {
     const fd = lib.symbols.kqueue();
     if (fd < 0) throw new Error(`kqueue() failed: ${fd}`);
     this.#lib = lib;
@@ -289,8 +289,9 @@ export class KqueueBackend implements LoopBackend {
       }
     }
     if (this.#pendingCount >= MAX_PENDING) {
-      this.#registerChanges(this.#pendingView, this.#pendingPtr, this.#pendingCount);
+      const count = this.#pendingCount;
       this.#pendingCount = 0;
+      this.#registerChanges(this.#pendingView, this.#pendingPtr, count);
     }
     writeKevent(this.#pendingView, this.#pendingCount++, ident, filter, flags, fflags, data, udata);
   }
@@ -338,7 +339,10 @@ export class KqueueBackend implements LoopBackend {
   /** Watch `pid` for exit; returns `false` if the process already exited. */
   addProc(pid: number, userData: number = pid): boolean {
     writeKevent(_changeView, 0, pid, EVFILT_PROC, EV_ADD_ENABLE_ONESHOT, NOTE_EXIT, 0, userData);
-    const n = this.#lib.symbols.kevent(this.fd, _changePtr, 1, 0n, 0, _zeroTsPtr);
+    let n: number;
+    do {
+      n = this.#lib.symbols.kevent(this.fd, _changePtr, 1, 0n, 0, _zeroTsPtr);
+    } while (n < 0 && this.#errno() === EINTR);
     return n >= 0;
   }
 
@@ -402,6 +406,8 @@ export class KqueueBackend implements LoopBackend {
 
   /** Release all signal holds and close the kqueue descriptor. */
   destroy(): void {
+    if (this.#destroyed) return;
+    this.#destroyed = true;
     for (const signo of this.#signals) releaseSignal(signo);
     this.#signals.clear();
     this.#pendingCount = 0;

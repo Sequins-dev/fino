@@ -249,4 +249,89 @@ describe('ResourcePool<T>', () => {
     }
     t.deepEqual(disposed, [99]);
   });
+
+  it('decrements size only once when close() runs while create() is in flight', async (t) => {
+    let releaseCreate!: () => void;
+    let releaseDestroyIdle!: () => void;
+    let nextId = 0;
+    const createGate = new Promise<void>((r) => {
+      releaseCreate = r;
+    });
+    const destroyIdleGate = new Promise<void>((r) => {
+      releaseDestroyIdle = r;
+    });
+
+    const pool = new ResourcePool<number>({
+      max: 3,
+      create: async () => {
+        const id = ++nextId;
+        if (id === 3) await createGate;
+        return id;
+      },
+      destroy: async (id) => {
+        if (id === 2) await destroyIdleGate;
+      },
+    });
+
+    const r1 = await pool.acquire();
+    const r2 = await pool.acquire();
+    pool.release(r2); // parked idle so close() awaits destroy(2) before setting #total = 0
+    // Re-acquire r2 so next acquire creates id=3 while r1 is checked out and r2 is idle.
+    const r2Again = await pool.acquire();
+    const r3Promise = pool.acquire(); // starts creating id=3 -> size === 3
+    pool.release(r2Again); // id=2 parked idle
+    t.equal(pool.size, 3);
+
+    // Start close(): #closed = true, awaits destroy(2), #total is still 3 until finally.
+    const closePromise = pool.close();
+    releaseCreate();
+    await t.rejects(() => r3Promise, /resource pool is closed/);
+    // Before #close() finishes, #open() must have decremented #total ONCE (3 -> 2), not twice (3 -> 1).
+    t.equal(pool.size, 2, 'close-during-open decremented #total exactly once');
+
+    releaseDestroyIdle();
+    await closePromise;
+    t.equal(pool.size, 0);
+    pool.release(r1);
+  });
+
+  it('treats throwing isHealthy() as unhealthy on both acquire() and release()', async (t) => {
+    let nextId = 0;
+    const destroyed: number[] = [];
+    let throwOnId: number | null = null;
+    const pool = new ResourcePool<number>({
+      max: 1,
+      create: async () => ++nextId,
+      destroy: (id) => {
+        destroyed.push(id);
+      },
+      isHealthy: (id) => {
+        if (id === throwOnId) throw new Error('health check failed');
+        return true;
+      },
+    });
+
+    // 1. Throw during release() must destroy resource, decrement size, and wake queued waiter.
+    const first = await pool.acquire();
+    const waiter = pool.acquire();
+    throwOnId = first;
+    pool.release(first);
+    const second = await waiter;
+    t.equal(second, 2, 'queued waiter received fresh replacement after isHealthy threw on release');
+    t.deepEqual(destroyed, [1], 'resource destroyed when isHealthy threw on release');
+    t.equal(pool.size, 1);
+
+    // 2. Throw during acquire() on idle resource must destroy it, decrement size, and create replacement.
+    throwOnId = null;
+    pool.release(second);
+    throwOnId = second;
+    const third = await pool.acquire();
+    t.equal(third, 3, 'acquire() allocated replacement after isHealthy threw on idle resource');
+    t.deepEqual(destroyed, [1, 2], 'idle resource destroyed when isHealthy threw on acquire');
+    t.equal(pool.size, 1);
+
+    throwOnId = null;
+    pool.release(third);
+    await pool.close();
+  });
 });

@@ -154,4 +154,52 @@ describe('fino:cache', () => {
     t.equal(await two.text(), 'private 2');
     t.equal(two.headers.get('x-fino-cache'), 'BYPASS');
   });
+
+  it('skips recency tracking when maxEntries is Infinity (no unbounded recency leak)', async (t) => {
+    function plainObjectStore(prefix = ''): Store {
+      const data: Record<string, unknown> = Object.create(null);
+      return {
+        async get<T>(key: string): Promise<T | null> {
+          const full = `${prefix}${key}`;
+          return full in data ? (data[full] as T) : null;
+        },
+        async set<T>(key: string, value: T): Promise<void> {
+          data[`${prefix}${key}`] = value;
+        },
+        async delete(key: string): Promise<boolean> {
+          const full = `${prefix}${key}`;
+          const existed = full in data;
+          delete data[full];
+          return existed;
+        },
+        async list<T>() {
+          return Object.entries(data).map(([key, value]) => ({
+            key: key.slice(prefix.length),
+            value: value as T,
+          }));
+        },
+        namespace(name: string) {
+          return plainObjectStore(`${prefix}${name}:`);
+        },
+      };
+    }
+
+    const time = fakeClock();
+    const unbounded = cache(plainObjectStore(), { clock: time });
+    const originalSet = Map.prototype.set;
+    let mapSetCalls = 0;
+    Map.prototype.set = function (this: Map<unknown, unknown>, k: unknown, v: unknown) {
+      mapSetCalls++;
+      return originalSet.call(this, k, v);
+    };
+    try {
+      for (let i = 0; i < 1_000; i++) {
+        await unbounded.set(`ephemeral-${i}`, i, { ttlMs: 10 });
+      }
+      t.equal(await unbounded.get('ephemeral-999'), 999);
+      t.equal(mapSetCalls, 0, 'unbounded StoreCache does not populate recency Map');
+    } finally {
+      Map.prototype.set = originalSet;
+    }
+  });
 });

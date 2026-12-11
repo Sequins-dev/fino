@@ -97,7 +97,7 @@ export class ResourcePool<T> {
     if (this.#closed) throw new Error(this.#closedMessage);
     while (this.#idle.length > 0) {
       const idle = this.#idle.pop()!;
-      if (!this.#isHealthy || this.#isHealthy(idle)) return idle;
+      if (this.#checkHealthy(idle)) return idle;
       this.#total = Math.max(0, this.#total - 1);
       this.#destroyQuietly(idle);
     }
@@ -122,7 +122,7 @@ export class ResourcePool<T> {
       this.#destroyQuietly(resource);
       return;
     }
-    if (this.#isHealthy && !this.#isHealthy(resource)) {
+    if (!this.#checkHealthy(resource)) {
       this.#total = Math.max(0, this.#total - 1);
       this.#destroyQuietly(resource);
       this.#pumpWaiter();
@@ -163,12 +163,20 @@ export class ResourcePool<T> {
     return this.close();
   }
 
+  #checkHealthy(resource: T): boolean {
+    if (!this.#isHealthy) return true;
+    try {
+      return Boolean(this.#isHealthy(resource));
+    } catch {
+      return false;
+    }
+  }
+
   async #open(): Promise<T> {
     this.#total++;
     try {
       const resource = await this.#create();
       if (this.#closed) {
-        this.#total = Math.max(0, this.#total - 1);
         this.#destroyQuietly(resource);
         throw new Error(this.#closedMessage);
       }

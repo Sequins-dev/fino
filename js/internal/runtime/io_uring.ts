@@ -10,6 +10,7 @@
  * @internal
  */
 import { dlopen, Pointer } from 'fino:ffi';
+import { ptrAddress } from 'internal:ffi/marshal';
 import { timespecParts } from 'internal:runtime/clock';
 import { LIBC, errnoFn, readErrno } from 'internal:io/platform';
 import { suppressSignal, unwatchSignal, watchSignal } from 'internal:process';
@@ -56,7 +57,7 @@ function openLib() {
   });
 }
 
-type IoUringLib = ReturnType<typeof openLib>;
+export type IoUringLib = ReturnType<typeof openLib>;
 
 let _lib: IoUringLib | null = null;
 function getLib(): IoUringLib {
@@ -73,8 +74,10 @@ const USER_DATA_SIGNAL = 5n;
 const USER_DATA_TIMER_CANCEL = 6n;
 const USER_DATA_WAIT_TIMER = 7n;
 const USER_DATA_POLL_CANCEL = 8n;
+const USER_DATA_WAIT_TIMER_CANCEL = 9n;
 const FIRST_POLL_ID = 4294967296;
 const MAX_POLL_ID = Number(USER_DATA_MASK);
+const MAP_FAILED = 0xffffffffffffffffn;
 
 // Syscall numbers (identical on x86_64 and arm64 Linux)
 const SYS_IO_URING_SETUP = 425n;
@@ -117,6 +120,10 @@ const SIGNAL_DRAIN_SIZE = 128;
 
 const EINTR = 4;
 const ECANCELED = 125;
+
+function isMapFailed(ptr: ArrayBuffer | null): boolean {
+  return ptr === null || ptrAddress(ptr) === MAP_FAILED;
+}
 
 function bufPtr(ab: ArrayBuffer): bigint {
   return Pointer.addr(ab);
@@ -167,13 +174,14 @@ export class IoUringBackend implements LoopBackend {
   readonly #currentReadPolls = new Map<number, number>();
   readonly #writePolls = new Map<number, { fd: number; userData: number }>();
   readonly #currentWritePolls = new Map<number, number>();
-  readonly #persistentReads = new Set<number>();
+  readonly #persistentReads = new Map<number, number>();
+  readonly #persistentReadByFd = new Map<number, number>();
   readonly #signalFds = new Map<number, number>();
   readonly #signalFdToSig = new Map<number, number>();
   readonly #signalFdToToken = new Map<number, number>();
+  #destroyed = false;
 
-  constructor(entries: number = 256) {
-    const lib = getLib();
+  constructor(entries: number = 256, lib: IoUringLib = getLib()) {
     this.#lib = lib;
     // Allocate io_uring_params (120 bytes, zero-filled)
     const params = new ArrayBuffer(120);
@@ -198,41 +206,67 @@ export class IoUringBackend implements LoopBackend {
     const sqRingSize = sqOff.array + sqEntries * 4;
     const cqRingSize = cqOff.cqes + cqEntries * 16;
     const sqesSize = sqEntries * 64;
-    const sqRing = lib.symbols.mmap(
-      Pointer.null(),
-      sqRingSize,
-      PROT_READ | PROT_WRITE,
-      MAP_SHARED | MAP_POPULATE,
-      ringFd,
-      IORING_OFF_SQ_RING,
-    );
-    const cqRing = lib.symbols.mmap(
-      Pointer.null(),
-      cqRingSize,
-      PROT_READ | PROT_WRITE,
-      MAP_SHARED | MAP_POPULATE,
-      ringFd,
-      IORING_OFF_CQ_RING,
-    );
-    const sqes = lib.symbols.mmap(
-      Pointer.null(),
-      sqesSize,
-      PROT_READ | PROT_WRITE,
-      MAP_SHARED | MAP_POPULATE,
-      ringFd,
-      IORING_OFF_SQES,
-    );
-    if (sqRing === null || cqRing === null || sqes === null) {
-      throw new Error('io_uring mmap failed');
+    let sqRing: ArrayBuffer | null = null;
+    let cqRing: ArrayBuffer | null = null;
+    let sqes: ArrayBuffer | null = null;
+    let sqWords: Uint32Array | null = null;
+    let cqWords: Uint32Array | null = null;
+    try {
+      sqRing = lib.symbols.mmap(
+        Pointer.null(),
+        sqRingSize,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_POPULATE,
+        ringFd,
+        IORING_OFF_SQ_RING,
+      );
+      if (isMapFailed(sqRing)) {
+        sqRing = null;
+        throw new Error('io_uring mmap failed');
+      }
+      cqRing = lib.symbols.mmap(
+        Pointer.null(),
+        cqRingSize,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_POPULATE,
+        ringFd,
+        IORING_OFF_CQ_RING,
+      );
+      if (isMapFailed(cqRing)) {
+        cqRing = null;
+        throw new Error('io_uring mmap failed');
+      }
+      sqes = lib.symbols.mmap(
+        Pointer.null(),
+        sqesSize,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_POPULATE,
+        ringFd,
+        IORING_OFF_SQES,
+      );
+      if (isMapFailed(sqes)) {
+        sqes = null;
+        throw new Error('io_uring mmap failed');
+      }
+      sqWords = new Uint32Array(Pointer.view(sqRing!, sqRingSize));
+      cqWords = new Uint32Array(Pointer.view(cqRing!, cqRingSize));
+    } catch (err) {
+      if (sqWords !== null) (sqWords.buffer as ArrayBuffer).transfer(0);
+      if (cqWords !== null) (cqWords.buffer as ArrayBuffer).transfer(0);
+      if (sqes !== null) lib.symbols.munmap(sqes, sqesSize);
+      if (cqRing !== null) lib.symbols.munmap(cqRing, cqRingSize);
+      if (sqRing !== null) lib.symbols.munmap(sqRing, sqRingSize);
+      lib.symbols.close(ringFd);
+      throw err;
     }
     this.#ringFd = ringFd;
-    this.#sqRing = sqRing;
+    this.#sqRing = sqRing!;
     this.#sqRingSize = sqRingSize;
-    this.#sqWords = new Uint32Array(Pointer.view(sqRing, sqRingSize));
-    this.#cqRing = cqRing;
+    this.#sqWords = sqWords;
+    this.#cqRing = cqRing!;
     this.#cqRingSize = cqRingSize;
-    this.#cqWords = new Uint32Array(Pointer.view(cqRing, cqRingSize));
-    this.#sqes = sqes;
+    this.#cqWords = cqWords;
+    this.#sqes = sqes!;
     this.#sqesSize = sqesSize;
     this.#sqOff = sqOff;
     this.#cqOff = cqOff;
@@ -351,11 +385,12 @@ export class IoUringBackend implements LoopBackend {
 
   #drainCqes(): CqeEvent[] {
     const events: CqeEvent[] = [];
-    const rearmPersistentReads: number[] = [];
+    const rearmPersistentReads: Array<{ fd: number; userData: number }> = [];
+    const rearmSignals: number[] = [];
     let head = Atomics.load(this.#cqWords, this.#cqOff.head / 4);
     const tail = Atomics.load(this.#cqWords, this.#cqOff.tail / 4);
     const mask = Pointer.readU32(this.#cqRing, this.#cqOff.ring_mask);
-    while (head !== tail) {
+    for (; head !== tail; head = (head + 1) >>> 0) {
       const cqeBase = this.#cqOff.cqes + (head & mask) * 16;
       const userData = unpackUserData(Pointer.readU64(this.#cqRing, cqeBase));
       const res = Pointer.readI32(this.#cqRing, cqeBase + 8);
@@ -363,43 +398,29 @@ export class IoUringBackend implements LoopBackend {
       let ident = userData.ident;
       if (userData.kind === USER_DATA_TIMER) {
         this.#timerBufs.delete(ident);
-        if (this.#canceledTimers.delete(ident)) {
-          head++;
-          continue;
-        }
+        if (this.#canceledTimers.delete(ident)) continue;
         filter = EVFILT_TIMER;
       } else if (userData.kind === USER_DATA_TIMER_CANCEL) {
         if (!this.#timerBufs.has(ident)) this.#canceledTimers.delete(ident);
-        head++;
         continue;
-      } else if (userData.kind === USER_DATA_POLL_CANCEL) {
-        head++;
+      } else if (
+        userData.kind === USER_DATA_POLL_CANCEL ||
+        userData.kind === USER_DATA_WAIT_TIMER_CANCEL
+      ) {
         continue;
       } else if (userData.kind === USER_DATA_WAIT_TIMER) {
         this.#waitTimerBufs.delete(ident);
-        head++;
         continue;
       } else if (userData.kind === USER_DATA_FILE) {
         this.#fileBufs.delete(ident);
         filter = EVFILT_COMPLETION;
       } else if (userData.kind === USER_DATA_SIGNAL && this.#signalFdToSig.has(ident)) {
         const signo = this.#signalFdToSig.get(ident);
-        if (signo === undefined) {
-          head++;
-          continue;
-        }
+        if (signo === undefined) continue;
         const drained = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
         this.#lib.symbols.read(ident, drained, SIGNAL_DRAIN_SIZE);
         if (this.#signalFdToSig.has(ident)) {
-          this.#submitSqe(
-            IORING_OP_POLL_ADD,
-            ident,
-            0,
-            0,
-            0,
-            packUserData(USER_DATA_SIGNAL, ident),
-            POLLIN,
-          );
+          rearmSignals.push(ident);
         }
         filter = EVFILT_SIGNAL;
         ident = this.#signalFdToToken.get(ident) ?? signo;
@@ -407,34 +428,22 @@ export class IoUringBackend implements LoopBackend {
         const poll = this.#readPolls.get(ident);
         if (poll !== undefined) {
           this.#readPolls.delete(ident);
-          if (this.#currentReadPolls.get(poll.fd) !== ident) {
-            head++;
-            continue;
-          }
+          if (this.#currentReadPolls.get(poll.fd) !== ident) continue;
           this.#currentReadPolls.delete(poll.fd);
           ident = poll.userData;
         } else if (this.#persistentReads.has(ident)) {
-          if (res === -ECANCELED) {
-            head++;
-            continue;
-          }
-          rearmPersistentReads.push(ident);
+          if (res === -ECANCELED) continue;
+          const fd = this.#persistentReads.get(ident)!;
+          rearmPersistentReads.push({ fd, userData: ident });
         } else {
-          head++;
           continue;
         }
         filter = EVFILT_READ;
       } else if (userData.kind === USER_DATA_WRITE) {
         const poll = this.#writePolls.get(ident);
-        if (poll === undefined) {
-          head++;
-          continue;
-        }
+        if (poll === undefined) continue;
         this.#writePolls.delete(ident);
-        if (this.#currentWritePolls.get(poll.fd) !== ident) {
-          head++;
-          continue;
-        }
+        if (this.#currentWritePolls.get(poll.fd) !== ident) continue;
         this.#currentWritePolls.delete(poll.fd);
         ident = poll.userData;
         filter = EVFILT_WRITE;
@@ -442,13 +451,31 @@ export class IoUringBackend implements LoopBackend {
         filter = res & POLLIN ? EVFILT_READ : EVFILT_WRITE;
       }
       events.push({ ident, filter, flags: 0, res });
-      head++;
     }
     Atomics.store(this.#cqWords, this.#cqOff.head / 4, head);
-    for (const fd of rearmPersistentReads) {
-      this.#submitSqe(IORING_OP_POLL_ADD, fd, 0, 0, 0, packUserData(USER_DATA_READ, fd), POLLIN);
+    for (const { fd, userData } of rearmPersistentReads) {
+      this.#submitSqe(
+        IORING_OP_POLL_ADD,
+        fd,
+        0,
+        0,
+        0,
+        packUserData(USER_DATA_READ, userData),
+        POLLIN,
+      );
     }
-    if (rearmPersistentReads.length > 0) this.#submitPending();
+    for (const sigFd of rearmSignals) {
+      this.#submitSqe(
+        IORING_OP_POLL_ADD,
+        sigFd,
+        0,
+        0,
+        0,
+        packUserData(USER_DATA_SIGNAL, sigFd),
+        POLLIN,
+      );
+    }
+    if (rearmPersistentReads.length > 0 || rearmSignals.length > 0) this.#submitPending();
     return events;
   }
 
@@ -468,7 +495,13 @@ export class IoUringBackend implements LoopBackend {
 
   /** Submit a persistent read readiness watch that re-arms after each delivery. */
   addPersistentRead(fd: number, userData: number = fd): void {
-    this.#persistentReads.add(userData);
+    const prevUserData = this.#persistentReadByFd.get(fd);
+    if (prevUserData !== undefined && prevUserData !== userData) {
+      this.#persistentReads.delete(prevUserData);
+      this.#cancelPoll(USER_DATA_READ, prevUserData);
+    }
+    this.#persistentReads.set(userData, fd);
+    this.#persistentReadByFd.set(fd, userData);
     this.#submitSqe(
       IORING_OP_POLL_ADD,
       fd,
@@ -506,7 +539,12 @@ export class IoUringBackend implements LoopBackend {
       this.#readPolls.delete(pollId);
       this.#cancelPoll(USER_DATA_READ, pollId);
     }
-    if (this.#persistentReads.delete(fd)) this.#cancelPoll(USER_DATA_READ, fd);
+    const persistentUserData = this.#persistentReadByFd.get(fd);
+    if (persistentUserData !== undefined) {
+      this.#persistentReadByFd.delete(fd);
+      this.#persistentReads.delete(persistentUserData);
+      this.#cancelPoll(USER_DATA_READ, persistentUserData);
+    }
   }
 
   /** Cancel a write watch and release the kernel poll reference. */
@@ -578,11 +616,18 @@ export class IoUringBackend implements LoopBackend {
     return submissions;
   }
 
+  /** Number of currently active `wait()` timeout buffers (for diagnostics/tests). @internal */
+  get _pendingWaitTimers(): number {
+    return this.#waitTimerBufs.size;
+  }
+
   /** Block until at least one completion is ready or `timeoutMs` elapses. */
   wait(timeoutMs: number | null = null): CqeEvent[] {
     if (timeoutMs !== null && timeoutMs <= 0) return this.poll();
+    let waitTimerId: number | null = null;
     if (timeoutMs !== null) {
-      const waitTimerId = this.#nextWaitTimerId++;
+      waitTimerId = this.#nextWaitTimerId++;
+      if (this.#nextWaitTimerId > MAX_POLL_ID) this.#nextWaitTimerId = 1;
       const buf = new ArrayBuffer(16);
       const view = new DataView(buf);
       const [sec, nsec] = timespecParts(timeoutMs);
@@ -602,7 +647,21 @@ export class IoUringBackend implements LoopBackend {
     this.#submitPending();
     const ret = this.#enter(0, 1, IORING_ENTER_GETEVENTS);
     if (ret < 0) throw new Error(`io_uring_enter (wait) failed: ${ret}`);
-    return this.#drainCqes();
+    const events = this.#drainCqes();
+    if (waitTimerId !== null && this.#waitTimerBufs.has(waitTimerId)) {
+      this.#submitSqe(
+        IORING_OP_TIMEOUT_REMOVE,
+        -1,
+        packUserData(USER_DATA_WAIT_TIMER, waitTimerId),
+        0,
+        0,
+        packUserData(USER_DATA_WAIT_TIMER_CANCEL, waitTimerId),
+        0,
+      );
+      this.#submitPending();
+      for (const extra of this.#drainCqes()) events.push(extra);
+    }
+    return events;
   }
 
   /** Submit an async `openat(2)` relative to cwd via `IORING_OP_OPENAT`. */
@@ -641,7 +700,12 @@ export class IoUringBackend implements LoopBackend {
 
   /** Close signal watches, unmap the rings, and close the ring descriptor. */
   destroy(): void {
+    if (this.#destroyed) return;
+    this.#destroyed = true;
     for (const fd of this.#signalFds.values()) unwatchSignal(fd);
+    this.#signalFds.clear();
+    this.#signalFdToSig.clear();
+    this.#signalFdToToken.clear();
     // Detach the aliases before unmapping their native storage.
     (this.#sqWords.buffer as ArrayBuffer).transfer(0);
     (this.#cqWords.buffer as ArrayBuffer).transfer(0);
