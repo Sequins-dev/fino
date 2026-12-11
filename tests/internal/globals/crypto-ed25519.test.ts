@@ -50,23 +50,25 @@ describe('Ed25519 — sign / verify', { skip }, () => {
   });
   it('enforces key type and usages', async (t) => {
     const signOnly = (await crypto.subtle.generateKey('ED25519', true, ['sign'])) as CryptoKeyPair;
-    const verifyOnly = (await crypto.subtle.generateKey('Ed25519', true, [
-      'verify',
-    ])) as CryptoKeyPair;
+    await t.rejects(
+      () => crypto.subtle.generateKey('Ed25519', true, ['verify']),
+      (err) => err instanceof DOMException && err.name === 'SyntaxError',
+      'generateKey rejects Ed25519 key pair with empty private usages',
+    );
     await t.rejects(
       () => crypto.subtle.sign('Ed25519', signOnly.publicKey, MSG),
-      (err) => err instanceof Error,
+      (err) => err instanceof DOMException && err.name === 'InvalidAccessError',
       'public key cannot sign',
     );
     await t.rejects(
       () => crypto.subtle.verify('Ed25519', signOnly.privateKey, new Uint8Array(64), MSG),
-      (err) => err instanceof Error,
+      (err) => err instanceof DOMException && err.name === 'InvalidAccessError',
       'private key cannot verify',
     );
     await t.rejects(
-      () => crypto.subtle.sign('Ed25519', verifyOnly.privateKey, MSG),
-      (err) => err instanceof Error,
-      'private key without sign usage cannot sign',
+      () => crypto.subtle.verify('Ed25519', signOnly.publicKey, new Uint8Array(64), MSG),
+      (err) => err instanceof DOMException && err.name === 'InvalidAccessError',
+      'public key without verify usage cannot verify',
     );
   });
 });

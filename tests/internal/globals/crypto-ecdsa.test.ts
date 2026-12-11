@@ -44,7 +44,7 @@ describe('ECDSA P-256 — exportKey / importKey (spki)', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -57,7 +57,7 @@ describe('ECDSA P-256 — exportKey / importKey (spki)', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -68,7 +68,7 @@ describe('ECDSA P-256 — exportKey / importKey (spki)', { skip }, () => {
       spki,
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['verify'],
@@ -96,7 +96,7 @@ describe('ECDSA P-256 — exportKey / importKey (spki)', { skip }, () => {
         short,
         {
           name: 'ECDSA',
-          hash: 'SHA-256',
+          namedCurve: 'P-256',
         },
         true,
         ['verify'],
@@ -116,7 +116,7 @@ describe('ECDSA P-256 — exportKey / importKey (spki)', { skip }, () => {
         bad,
         {
           name: 'ECDSA',
-          hash: 'SHA-256',
+          namedCurve: 'P-256',
         },
         true,
         ['verify'],
@@ -138,7 +138,7 @@ describe('ECDSA P-256 — exportKey / importKey (spki)', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -153,7 +153,7 @@ describe('ECDSA P-256 — exportKey / importKey (spki)', { skip }, () => {
         spki,
         {
           name: 'ECDSA',
-          hash: 'SHA-256',
+          namedCurve: 'P-256',
         },
         true,
         ['verify'],
@@ -306,7 +306,7 @@ describe('ECDSA P-256 — sign / verify', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -336,7 +336,7 @@ describe('ECDSA P-256 — sign / verify', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -366,7 +366,7 @@ describe('ECDSA P-256 — sign / verify', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -395,7 +395,7 @@ describe('ECDSA P-256 — sign / verify', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -414,7 +414,7 @@ describe('ECDSA P-256 — sign / verify', { skip }, () => {
       spki,
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['verify'],
@@ -434,7 +434,7 @@ describe('ECDSA P-256 — sign / verify', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],
@@ -462,7 +462,7 @@ describe('ECDSA P-256 — sign / verify', { skip }, () => {
     const kp = (await crypto.subtle.generateKey(
       {
         name: 'ECDSA',
-        hash: 'SHA-256',
+        namedCurve: 'P-256',
       },
       true,
       ['sign', 'verify'],

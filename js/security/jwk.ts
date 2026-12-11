@@ -519,6 +519,25 @@ export class Jwk {
   toPublic(): Jwk {
     const out = this.toJSON();
     for (const field of PRIVATE_JWK_FIELDS) delete out[field];
+    if (out.kty !== 'oct' && Array.isArray(out.key_ops)) {
+      const publicOps: string[] = [];
+      for (const op of out.key_ops) {
+        const mapped =
+          op === 'sign'
+            ? 'verify'
+            : op === 'decrypt'
+              ? 'encrypt'
+              : op === 'unwrapKey'
+                ? 'wrapKey'
+                : op === 'deriveKey' || op === 'deriveBits'
+                  ? null
+                  : op;
+        if (mapped !== null && !publicOps.includes(mapped)) {
+          publicOps.push(mapped);
+        }
+      }
+      out.key_ops = publicOps;
+    }
     return new Jwk(out);
   }
   /**

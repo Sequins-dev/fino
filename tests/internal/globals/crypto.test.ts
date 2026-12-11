@@ -1855,14 +1855,19 @@ describe('crypto.getRandomValues — BigInt typed arrays', () => {
     t.ok(result === arr, 'returns same view');
   });
 });
-describe('crypto.subtle — 192-bit AES key rejection', () => {
-  it('importKey rejects 192-bit AES key', async (t) => {
+describe('crypto.subtle — 192-bit AES keys', { skip }, () => {
+  it('importKey and round-trip encrypt/decrypt support 192-bit AES-GCM key', async (t) => {
     const key192 = new Uint8Array(24).fill(1);
-    await t.rejects(
-      async () => crypto.subtle.importKey('raw', key192, 'AES-GCM', true, ['encrypt', 'decrypt']),
-      /128|256|bits|length/i,
-      '192-bit AES key importKey throws with key size error',
-    );
+    const key = await crypto.subtle.importKey('raw', key192, 'AES-GCM', true, [
+      'encrypt',
+      'decrypt',
+    ]);
+    t.equal((key.algorithm as AesKeyAlgorithm).length, 192, '192-bit AES-GCM key length');
+    const iv = new Uint8Array(12).fill(2);
+    const pt = new TextEncoder().encode('aes-192-gcm');
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt);
+    const dt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    t.equal(new TextDecoder().decode(dt), 'aes-192-gcm', '192-bit AES-GCM round-trip');
   });
 });
 describe('WebCrypto release error names', { skip }, () => {
@@ -1883,50 +1888,32 @@ describe('WebCrypto release error names', { skip }, () => {
       rejectsWithName('NotSupportedError'),
       'unsupported key format uses NotSupportedError',
     );
-    const aesCtrKey = await crypto.subtle.generateKey(
+    const aesCtrKey = (await crypto.subtle.generateKey(
       {
         name: 'AES-CTR',
         length: 128,
-      } as any,
+      },
       false,
       ['encrypt'],
-    );
-    t.equal(
-      aesCtrKey.algorithm.name,
-      'AES-CTR',
-      'AES-CTR key generation is supported for metadata compatibility',
-    );
-    await t.rejects(
-      () =>
-        crypto.subtle.encrypt(
-          {
-            name: 'AES-CTR',
-            counter: new Uint8Array(16),
-            length: 64,
-          } as any,
-          aesCtrKey,
-          new Uint8Array(1),
-        ),
-      rejectsWithName('NotSupportedError'),
-      'AES-CTR encryption remains outside the release baseline',
-    );
+    )) as CryptoKey;
+    t.equal(aesCtrKey.algorithm.name, 'AES-CTR', 'AES-CTR key generation is supported');
     await t.rejects(
       () =>
         crypto.subtle.generateKey(
           {
-            name: 'AES-KW',
+            name: 'AES-OCB',
             length: 128,
           } as any,
           false,
-          ['wrapKey'],
+          ['encrypt'],
         ),
       rejectsWithName('NotSupportedError'),
-      'AES-KW remains outside the release baseline',
+      'unsupported AES-OCB algorithm uses NotSupportedError',
     );
   });
   it('uses DataError for malformed key data', async (t) => {
     await t.rejects(
-      () => crypto.subtle.importKey('raw', new Uint8Array(24), 'AES-GCM', true, ['encrypt']),
+      () => crypto.subtle.importKey('raw', new Uint8Array(20), 'AES-GCM', true, ['encrypt']),
       rejectsWithName('DataError'),
       'invalid AES key length uses DataError',
     );
@@ -2075,9 +2062,11 @@ describe('WebCrypto release error names', { skip }, () => {
       'verify',
     ])) as CryptoKeyPair;
     const rawEd25519Public = await crypto.subtle.exportKey('raw', ed25519.publicKey);
-    const publicSignKey = await crypto.subtle.importKey('raw', rawEd25519Public, 'Ed25519', true, [
-      'sign',
-    ]);
+    await t.rejects(
+      () => crypto.subtle.importKey('raw', rawEd25519Public, 'Ed25519', true, ['sign']),
+      rejectsWithName('SyntaxError'),
+      'importing raw Ed25519 public key with sign usage rejects with SyntaxError',
+    );
     const iv = new Uint8Array(12);
     await t.rejects(
       () => crypto.subtle.sign('HMAC', hmacVerifyOnly, data),
@@ -2090,7 +2079,7 @@ describe('WebCrypto release error names', { skip }, () => {
       'verify rejects keys without verify usage as InvalidAccessError',
     );
     await t.rejects(
-      () => crypto.subtle.sign('Ed25519', publicSignKey, data),
+      () => crypto.subtle.sign('Ed25519', ed25519.publicKey, data),
       rejectsWithName('InvalidAccessError'),
       'sign rejects public signing keys as InvalidAccessError',
     );
@@ -2170,8 +2159,7 @@ describe('WebCrypto release error names', { skip }, () => {
           },
           baseKey,
           {
-            name: 'AES-CTR',
-            length: 128,
+            name: 'RSA-OAEP',
           } as any,
           true,
           ['encrypt'],

@@ -416,16 +416,21 @@ describe('RSA-PSS — sign / verify', { skip }, () => {
       true,
       ['sign'],
     )) as CryptoKeyPair;
-    const verifyOnly = (await crypto.subtle.generateKey(
-      {
-        name: 'RSA-PSS',
-        modulusLength: 2048,
-        publicExponent: new Uint8Array([1, 0, 1]),
-        hash: 'SHA-256',
-      },
-      true,
-      ['verify'],
-    )) as CryptoKeyPair;
+    await t.rejects(
+      () =>
+        crypto.subtle.generateKey(
+          {
+            name: 'RSA-PSS',
+            modulusLength: 2048,
+            publicExponent: new Uint8Array([1, 0, 1]),
+            hash: 'SHA-256',
+          },
+          true,
+          ['verify'],
+        ),
+      (err: unknown) => err instanceof DOMException && err.name === 'SyntaxError',
+      'generateKey rejects RSA-PSS key pair with empty private usages',
+    );
     const sig = await crypto.subtle.sign(
       {
         name: 'RSA-PSS',
@@ -441,11 +446,11 @@ describe('RSA-PSS — sign / verify', { skip }, () => {
             name: 'RSA-PSS',
             saltLength: 32,
           },
-          verifyOnly.privateKey,
+          signOnly.publicKey,
           MSG,
         ),
-      /sign/i,
-      'sign rejects private keys without sign usage',
+      /private|sign/i,
+      'sign rejects public key',
     );
     await t.rejects(
       () =>
