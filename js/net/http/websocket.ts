@@ -110,7 +110,12 @@ import { Headers, _headerTokenList } from './index.ts';
 import { Socket } from '../socket.ts';
 import { dial } from 'internal:net/connect';
 import * as loop from '../../internal/runtime/loop.ts';
-import { EventTarget, Event } from '../../globals/eventtarget.ts';
+import {
+  EventTarget,
+  Event,
+  type EventCallback,
+  type AddEventListenerOptions,
+} from '../../globals/eventtarget.ts';
 import { MessageEvent } from '../../globals/messaging.ts';
 import { URL } from '../../globals/url.ts';
 import { Blob } from '../../globals/blob.ts';
@@ -415,6 +420,9 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   // ── Async iterator ─────────────────────────────────────────────────────────
   #msgQueue: WebSocketMessage[] = [];
   #msgWaiters: Array<(r: IteratorResult<WebSocketMessage>) => void> = [];
+  #hasIterator = false;
+  #messageListeners = new Map<EventCallback, Set<boolean>>();
+  #onceMessageListeners = new Map<EventCallback, Set<boolean>>();
   // ── IDL attribute callbacks ─────────────────────────────────────────────────
   #onopen: ((e: Event) => void) | null = null;
   #onmessage: ((e: MessageEvent) => void) | null = null;
@@ -748,7 +756,65 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    * for await (const message of conn) console.log(message.data);
    * ```
    */
+  override addEventListener(
+    type: string,
+    callback: EventCallback | null,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    super.addEventListener(type, callback, options);
+    if (
+      String(type) === 'message' &&
+      callback !== null &&
+      (typeof callback === 'function' || typeof (callback as any)?.handleEvent === 'function')
+    ) {
+      const signal = options != null && typeof options === 'object' ? options.signal : undefined;
+      if (signal != null && signal.aborted) return;
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const once = typeof options === 'object' && options !== null ? Boolean(options.once) : false;
+      const listener = callback;
+      let caps = this.#messageListeners.get(listener);
+      if (caps === undefined) {
+        caps = new Set();
+        this.#messageListeners.set(listener, caps);
+      }
+      if (!caps.has(capture)) {
+        caps.add(capture);
+        if (once) {
+          let onceCaps = this.#onceMessageListeners.get(listener);
+          if (onceCaps === undefined) {
+            onceCaps = new Set();
+            this.#onceMessageListeners.set(listener, onceCaps);
+          }
+          onceCaps.add(capture);
+        }
+      }
+      // Event-driven consumers do not drain `#msgQueue`; discard any buffered
+      // messages if no async iterator has been requested.
+      if (!this.#hasIterator) this.#msgQueue.length = 0;
+    }
+  }
+  override removeEventListener(
+    type: string,
+    callback: EventCallback,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    super.removeEventListener(type, callback, options);
+    if (String(type) === 'message' && callback != null) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const caps = this.#messageListeners.get(callback);
+      if (caps !== undefined) {
+        caps.delete(capture);
+        if (caps.size === 0) this.#messageListeners.delete(callback);
+      }
+      const onceCaps = this.#onceMessageListeners.get(callback);
+      if (onceCaps !== undefined) {
+        onceCaps.delete(capture);
+        if (onceCaps.size === 0) this.#onceMessageListeners.delete(callback);
+      }
+    }
+  }
   [Symbol.asyncIterator](): AsyncIterator<WebSocketMessage> {
+    this.#hasIterator = true;
     const self = this;
     return {
       next(): Promise<IteratorResult<WebSocketMessage>> {
@@ -904,11 +970,17 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
         name: 'SyntaxError',
       });
     }
-    // Normalize protocols
+    // Normalize protocols and validate RFC 6455 token characters (RFC 9110 §5.6.2).
     const rawProtocols = opts.protocols ?? [];
     const protocols = Array.isArray(rawProtocols) ? rawProtocols : [rawProtocols];
     const protoSet = new Set<string>();
+    const tokenRe = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
     for (const p of protocols) {
+      if (typeof p !== 'string' || !tokenRe.test(p)) {
+        throw Object.assign(new Error('Invalid WebSocket subprotocol: ' + p), {
+          name: 'SyntaxError',
+        });
+      }
       if (protoSet.has(p)) {
         throw Object.assign(new Error('Duplicate WebSocket subprotocol: ' + p), {
           name: 'SyntaxError',
@@ -1119,6 +1191,8 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     let fragParts: Uint8Array[] = [];
     let fragSize = 0;
     let fragCompressed = false;
+    let fragTextDecoder: TextDecoder | null = null;
+    let fragTextChunks: string[] = [];
     try {
       while (true) {
         // Read 2-byte frame header
@@ -1173,7 +1247,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
           await this.#failProtocol(1002, 'Frames from server must not be masked');
           break;
         }
-        // Extended payload length
+        // Extended payload length (RFC 6455 §5.2 requires minimal encoding)
         let payloadLen: number;
         if (lenCode <= 125) {
           payloadLen = lenCode;
@@ -1181,6 +1255,10 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
           const ext = await reader.readExactly(2);
           if (ext === null) break;
           payloadLen = (ext[0]! << 8) | ext[1]!;
+          if (payloadLen < 126) {
+            await this.#failProtocol(1002, 'Non-minimal 16-bit payload length encoding');
+            break;
+          }
         } else {
           // 8-byte length
           const ext = await reader.readExactly(8);
@@ -1198,9 +1276,14 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
             ext[5]! * 65536 +
             ext[6]! * 256 +
             ext[7]!;
+          if (payloadLen <= 65535) {
+            await this.#failProtocol(1002, 'Non-minimal 64-bit payload length encoding');
+            break;
+          }
         }
-        // Enforce max payload size
-        if (payloadLen > this.#maxPayloadSize) {
+        // Enforce max payload size both per frame and cumulatively across fragments
+        const nextTotalSize = opcode === OP_CONTINUATION ? fragSize + payloadLen : payloadLen;
+        if (payloadLen > this.#maxPayloadSize || nextTotalSize > this.#maxPayloadSize) {
           await this.#failProtocol(
             1009,
             'Payload exceeds maxPayloadSize (' + this.#maxPayloadSize + ' bytes)',
@@ -1269,8 +1352,17 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
             await this.#failProtocol(1002, 'CONTINUATION frame without a preceding data frame');
             break;
           }
-          fragParts.push(payload);
           fragSize += payload.byteLength;
+          if (fragTextDecoder !== null) {
+            try {
+              fragTextChunks.push(fragTextDecoder.decode(payload, { stream: !fin }));
+            } catch {
+              await this.#failProtocol(1007, 'Invalid UTF-8 in text message');
+              break;
+            }
+          } else {
+            fragParts.push(payload);
+          }
         } else {
           // TEXT or BINARY — must not be in a fragment
           if (fragOpcode !== -1) {
@@ -1279,41 +1371,66 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
           }
           fragOpcode = opcode;
           fragCompressed = rsv1;
-          fragParts.push(payload);
           fragSize += payload.byteLength;
+          if (opcode === OP_TEXT && !rsv1 && !fin) {
+            // RFC 6455 §8.1: fail fast on invalid UTF-8 in uncompressed fragmented text.
+            fragTextDecoder = new TextDecoder('utf-8', { fatal: true });
+            fragTextChunks = [];
+            try {
+              fragTextChunks.push(fragTextDecoder.decode(payload, { stream: true }));
+            } catch {
+              await this.#failProtocol(1007, 'Invalid UTF-8 in text message');
+              break;
+            }
+          } else {
+            fragParts.push(payload);
+          }
         }
         // Assemble on FIN
         if (fin) {
-          let assembled: Uint8Array;
-          if (fragParts.length === 1) {
-            assembled = fragParts[0]!;
-          } else {
-            assembled = new Uint8Array(fragSize);
-            let pos = 0;
-            for (const part of fragParts) {
-              assembled.set(part, pos);
-              pos += part.byteLength;
-            }
-          }
-          // Reset fragment state before delivery (in case deliver throws)
           const msgOpcode = fragOpcode;
           const compressed = fragCompressed;
+          const streamedText = fragTextDecoder !== null ? fragTextChunks.join('') : null;
+          const parts = fragParts;
+          const totalSize = fragSize;
+          // Reset fragment state before delivery (in case deliver throws)
           fragOpcode = -1;
           fragCompressed = false;
           fragParts = [];
           fragSize = 0;
+          fragTextDecoder = null;
+          fragTextChunks = [];
+          if (streamedText !== null) {
+            this.#deliverMessage({
+              type: 'text',
+              data: streamedText,
+            });
+            continue;
+          }
+          let assembled: Uint8Array;
+          if (parts.length === 1) {
+            assembled = parts[0]!;
+          } else {
+            assembled = new Uint8Array(totalSize);
+            let pos = 0;
+            for (const part of parts) {
+              assembled.set(part, pos);
+              pos += part.byteLength;
+            }
+          }
           if (compressed) {
             try {
-              assembled = this.#perMessageInflater!.inflateMessage(assembled);
-            } catch {
-              await this.#failProtocol(1003, 'Invalid permessage-deflate payload');
-              break;
-            }
-            if (assembled.byteLength > this.#maxPayloadSize) {
-              await this.#failProtocol(
-                1009,
-                'Inflated payload exceeds maxPayloadSize (' + this.#maxPayloadSize + ' bytes)',
-              );
+              assembled = this.#perMessageInflater!.inflateMessage(assembled, this.#maxPayloadSize);
+            } catch (err) {
+              if (err instanceof RangeError) {
+                await this.#failProtocol(
+                  1009,
+                  'Inflated payload exceeds maxPayloadSize (' + this.#maxPayloadSize + ' bytes)',
+                );
+              } else {
+                // RFC 7692 §7.2.2: invalid deflated data fails with 1007.
+                await this.#failProtocol(1007, 'Invalid permessage-deflate payload');
+              }
               break;
             }
           }
@@ -1359,14 +1476,25 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     } catch (_) {}
   }
   #deliverMessage(msg: WebSocketMessage): void {
+    const hasMessageListener = this.#messageListeners.size > 0;
     const e = new MessageEvent('message', { data: msg.data });
     this.dispatchEvent(e);
+    if (this.#onceMessageListeners.size > 0) {
+      for (const [cb, onceCaps] of this.#onceMessageListeners) {
+        const caps = this.#messageListeners.get(cb);
+        if (caps !== undefined) {
+          for (const capture of onceCaps) caps.delete(capture);
+          if (caps.size === 0) this.#messageListeners.delete(cb);
+        }
+      }
+      this.#onceMessageListeners.clear();
+    }
     if (this.#msgWaiters.length > 0) {
       this.#msgWaiters.shift()!({
         done: false,
         value: msg,
       });
-    } else {
+    } else if (this.#hasIterator || !hasMessageListener) {
       this.#msgQueue.push(msg);
     }
   }

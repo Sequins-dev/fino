@@ -105,6 +105,83 @@ describe('internal:archive/zip ZipCodec', () => {
     await t.rejects(() => corruptedEntries[0]!.loader!(), /CRC mismatch/);
   });
 
+  it('rejects overlapping local-entry byte ranges and enforces cumulative byte caps', async (t) => {
+    const codec = new ZipCodec();
+    const payload = new TextEncoder().encode('A'.repeat(40));
+    const singleZip = await codec.serialize([
+      {
+        name: 'a.txt',
+        kind: 'file',
+        size: payload.byteLength,
+        compressedSize: 0,
+        mtime: null,
+        mode: DEFAULT_MODE,
+        method: ZIP_METHOD_STORE,
+        data: payload,
+      },
+    ]);
+    // Craft an overlapping-entry ZIP bomb by duplicating the central directory record
+    // pointing to the exact same localOffset (0).
+    const view = new DataView(singleZip.buffer, singleZip.byteOffset, singleZip.byteLength);
+    const eocdOff = singleZip.byteLength - 22;
+    const cdOff = view.getUint32(eocdOff + 16, true);
+    const cdSize = view.getUint32(eocdOff + 12, true);
+    const cdEntry = singleZip.subarray(cdOff, cdOff + cdSize);
+    const dupZip = new Uint8Array(singleZip.byteLength + cdSize);
+    dupZip.set(singleZip.subarray(0, cdOff), 0);
+    dupZip.set(cdEntry, cdOff);
+    dupZip.set(cdEntry, cdOff + cdSize);
+    const newEocdOff = cdOff + cdSize * 2;
+    dupZip.set(singleZip.subarray(eocdOff), newEocdOff);
+    const dupView = new DataView(dupZip.buffer);
+    dupView.setUint16(newEocdOff + 8, 2, true);
+    dupView.setUint16(newEocdOff + 10, 2, true);
+    dupView.setUint32(newEocdOff + 12, cdSize * 2, true);
+    t.throws(
+      () => codec.parse(dupZip),
+      /overlapping entries/i,
+      'overlapping local-entry byte ranges are rejected during parse',
+    );
+
+    // Cumulative extraction cap across distinct entries.
+    const twoFileZip = await codec.serialize([
+      {
+        name: 'one.txt',
+        kind: 'file',
+        size: 40,
+        compressedSize: 0,
+        mtime: null,
+        mode: DEFAULT_MODE,
+        method: ZIP_METHOD_DEFLATE,
+        data: payload,
+      },
+      {
+        name: 'two.txt',
+        kind: 'file',
+        size: 40,
+        compressedSize: 0,
+        mtime: null,
+        mode: DEFAULT_MODE,
+        method: ZIP_METHOD_DEFLATE,
+        data: payload,
+      },
+    ]);
+    const strictTotal = new ZipCodec({ maxTotalDecompressedBytes: 50 });
+    t.throws(
+      () => strictTotal.parse(twoFileZip),
+      /cumulative uncompressed size/i,
+      'explicit maxTotalDecompressedBytes rejects oversized archive at parse time',
+    );
+    const strictPerEntry = new ZipCodec({ maxDecompressedBytes: 64 });
+    const parsed = strictPerEntry.parse(twoFileZip);
+    t.equal((await parsed[0]!.loader!()).byteLength, 40, 'first entry fits budget');
+    await t.rejects(
+      () => parsed[1]!.loader!(),
+      /cumulative limit/i,
+      'second entry exceeding cumulative cap is rejected',
+    );
+  });
+
   it('converts DOS timestamps symmetrically to 2-second granularity', (t) => {
     const src = new Date(2024, 10, 5, 14, 32, 18);
     const { dosDate, dosTime } = dateToDos(src);

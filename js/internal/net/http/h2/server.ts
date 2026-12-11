@@ -334,7 +334,9 @@ function _buildRawGoaway(errorCode: number): Uint8Array {
 function _buildRawRstStream(streamId: number, errorCode: number): Uint8Array {
   return _buildRawFrame(NGHTTP2_FRAME_TYPE_RST_STREAM, 0, streamId, _u32Bytes(errorCode));
 }
-class H2ServerFrameValidator {
+const _MAX_CLOSED_STREAMS = 1024;
+/** @internal Raw HTTP/2 frame validator used by `H2ServerDriver`. */
+export class H2ServerFrameValidator {
   #buffer = new Uint8Array(0);
   #expectPreface: boolean;
   #optionalPreface: boolean;
@@ -343,6 +345,8 @@ class H2ServerFrameValidator {
   #heldHeaderBlock: Uint8Array[] = [];
   #heldHeaderBytes = 0;
   #streams = new Map<number, H2RawStream>();
+  #closedStreams = new Map<number, 'endStream' | 'reset'>();
+  #closedHighWaterMark = 0;
   #halfClosedInCurrentPush = new Set<number>();
   #openStreams = 0;
   #outboundConnectionWindow = _INITIAL_FLOW_CONTROL_WINDOW;
@@ -363,6 +367,46 @@ class H2ServerFrameValidator {
         outboundWindow: _INITIAL_FLOW_CONTROL_WINDOW,
       });
     }
+  }
+  /** Number of active (non-closed) streams currently retained by the validator. */
+  get trackedStreamCount(): number {
+    return this.#streams.size;
+  }
+  /** Number of recently closed stream IDs retained for late-frame validation. */
+  get closedStreamCount(): number {
+    return this.#closedStreams.size;
+  }
+  /** Evict a closed stream from active tracking while keeping bounded closed-state recall. */
+  closeStream(streamId: number, reset = false): void {
+    // Preserve an earlier client RST_STREAM classification so late HEADERS
+    // still receive RST_STREAM(STREAM_CLOSED) per RFC 9113 §5.1.
+    if (this.#closedStreams.get(streamId) === 'reset') {
+      this.#streams.delete(streamId);
+      return;
+    }
+    this.#markClosed(streamId, reset ? 'reset' : 'endStream');
+  }
+  #markClosed(streamId: number, reason: 'endStream' | 'reset'): void {
+    const existing = this.#streams.get(streamId);
+    if (existing?.state === 'open') {
+      this.#openStreams = Math.max(0, this.#openStreams - 1);
+    }
+    this.#streams.delete(streamId);
+    this.#closedStreams.delete(streamId);
+    this.#closedStreams.set(streamId, reason);
+    if (this.#closedStreams.size > _MAX_CLOSED_STREAMS) {
+      const oldest = this.#closedStreams.keys().next().value;
+      if (oldest !== undefined) {
+        this.#closedStreams.delete(oldest);
+        if (oldest > this.#closedHighWaterMark) this.#closedHighWaterMark = oldest;
+      }
+    }
+  }
+  #closedReason(streamId: number): 'endStream' | 'reset' | null {
+    const recent = this.#closedStreams.get(streamId);
+    if (recent !== undefined) return recent;
+    if ((streamId & 1) === 1 && streamId <= this.#closedHighWaterMark) return 'endStream';
+    return null;
   }
   /**
    * Refuse every stream the client opens from now on, for a GOAWAY sent with
@@ -579,11 +623,19 @@ class H2ServerFrameValidator {
         };
     }
     const s = this.#streams.get(streamId);
-    if (!s)
+    if (!s) {
+      if (this.#closedReason(streamId) !== null) {
+        return {
+          kind: 'rst',
+          streamId,
+          errorCode: NGHTTP2_STREAM_CLOSED,
+        };
+      }
       return {
         kind: 'goaway',
         errorCode: NGHTTP2_PROTOCOL_ERROR,
       };
+    }
     if (s.state === 'refused') return 'ignore';
     if (s.state !== 'open')
       return {
@@ -605,6 +657,22 @@ class H2ServerFrameValidator {
       };
     const existing = this.#streams.get(streamId);
     if (existing?.state === 'refused') return null;
+    if (!existing) {
+      const closed = this.#closedReason(streamId);
+      if (closed === 'endStream' && !this.#halfClosedInCurrentPush.has(streamId)) {
+        return {
+          kind: 'goaway',
+          errorCode: NGHTTP2_STREAM_CLOSED,
+        };
+      }
+      if (closed !== null) {
+        return {
+          kind: 'rst',
+          streamId,
+          errorCode: NGHTTP2_STREAM_CLOSED,
+        };
+      }
+    }
     if (existing && existing.state !== 'open') {
       if (existing.state === 'halfClosedRemote' && !this.#halfClosedInCurrentPush.has(streamId)) {
         return {
@@ -635,10 +703,7 @@ class H2ServerFrameValidator {
         return null;
       }
       if (this.#openStreams >= this.maxConcurrent) {
-        this.#streams.set(streamId, {
-          state: 'closed',
-          outboundWindow: _INITIAL_FLOW_CONTROL_WINDOW,
-        });
+        this.#markClosed(streamId, 'reset');
         return {
           kind: 'rst',
           streamId,
@@ -698,16 +763,14 @@ class H2ServerFrameValidator {
         errorCode: NGHTTP2_FRAME_SIZE_ERROR,
       };
     const existing = this.#streams.get(streamId);
-    if (!existing)
+    if (!existing) {
+      if (this.#closedReason(streamId) !== null) return null;
       return {
         kind: 'goaway',
         errorCode: NGHTTP2_PROTOCOL_ERROR,
       };
-    if (existing?.state === 'open') this.#openStreams = Math.max(0, this.#openStreams - 1);
-    this.#streams.set(streamId, {
-      state: 'closed',
-      outboundWindow: existing.outboundWindow,
-    });
+    }
+    this.#markClosed(streamId, 'reset');
     return null;
   }
   #validateSettings(
@@ -829,6 +892,8 @@ interface H2ServerCtx {
   idle: () => boolean;
   /** Called after each dispatched stream finishes. */
   onDispatchDone: (fn: () => void) => void;
+  /** Called whenever nghttp2 closes a stream so frame validation can evict it. */
+  onStreamClosed: (fn: (streamId: number, reset: boolean) => void) => void;
 }
 function _makeCtx(
   writer: BytesWriter,
@@ -843,6 +908,7 @@ function _makeCtx(
     for await (const drain of drains.reader) await drain();
   })();
   let receivedGoaway = false;
+  let afterStreamClose: (streamId: number, reset: boolean) => void = () => {};
   // Set by setSession() before any closure runs.
   let session = null as unknown as Nghttp2Session;
   function drainWrite(): Promise<void> {
@@ -1271,6 +1337,7 @@ function _makeCtx(
             s.triggerDispatch = null;
           }
           streams.delete(streamId);
+          afterStreamClose(streamId, false);
           return;
         }
         // Always mark cancelled so dispatchStream returns early even if it
@@ -1295,6 +1362,7 @@ function _makeCtx(
         }
       }
       streams.delete(streamId);
+      afterStreamClose(streamId, true);
     },
   };
   function drainStreams(): void {
@@ -1354,6 +1422,9 @@ function _makeCtx(
     onDispatchDone: function setAfterDispatch(fn: () => void) {
       afterDispatch = fn;
     },
+    onStreamClosed: function setAfterStreamClose(fn: (streamId: number, reset: boolean) => void) {
+      afterStreamClose = fn;
+    },
   };
 }
 // ---------------------------------------------------------------------------
@@ -1368,6 +1439,8 @@ interface H2RecvControl {
   idle?: (() => boolean) | undefined;
   /** Registers a callback run after each dispatched stream finishes. */
   onDispatchDone?: ((fn: () => void) => void) | undefined;
+  /** Registers a callback run when a stream closes. */
+  onStreamClosed?: ((fn: (streamId: number, reset: boolean) => void) => void) | undefined;
 }
 async function _recvLoop(
   reader: BufferedBytesReader,
@@ -1384,13 +1457,14 @@ async function _recvLoop(
   optionalPreface = false,
   control: H2RecvControl = {},
 ): Promise<void> {
-  const { signal, drain, idle, onDispatchDone } = control;
+  const { signal, drain, idle, onDispatchDone, onStreamClosed } = control;
   const validator = new H2ServerFrameValidator(
     maxConcurrent,
     expectPreface,
     upgradeStream1,
     optionalPreface,
   );
+  onStreamClosed?.((streamId, reset) => validator.closeStream(streamId, reset));
   let sendFinalGoaway = true;
   // Graceful close: once the server starts closing, send GOAWAY with the last
   // stream id at once, refuse newer streams, and stop reading as soon as the
@@ -1485,6 +1559,7 @@ async function _recvLoop(
   } finally {
     stopOnClosing();
     onDispatchDone?.(() => {});
+    onStreamClosed?.(() => {});
     // Unblock streams waiting for bodies that will never arrive (connection
     // dropped before END_STREAM). Must run before Promise.all(inFlight) or
     // the await hangs indefinitely.
@@ -1632,6 +1707,7 @@ export class H2ServerDriver implements ServerDriver {
         drain: opts.drain,
         idle: ctx.idle,
         onDispatchDone: ctx.onDispatchDone,
+        onStreamClosed: ctx.onStreamClosed,
       },
     );
   }
@@ -1692,6 +1768,7 @@ export class H2ServerDriver implements ServerDriver {
         drain: opts.drain,
         idle: ctx.idle,
         onDispatchDone: ctx.onDispatchDone,
+        onStreamClosed: ctx.onStreamClosed,
       },
     );
   }

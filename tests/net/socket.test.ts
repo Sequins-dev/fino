@@ -627,4 +627,25 @@ describe('connectTcp / Socket.connect synchronous outcomes', () => {
       }
     }
   });
+  it('setsockopt preserves numeric option values instead of clamping to 1', (t) => {
+    const fd = sock.socket(sock.AF_INET, sock.SOCK_DGRAM, 0);
+    try {
+      // Request a 256 KiB receive buffer and multicast TTL=255 (RFC 6762 mDNS).
+      sock.setsockopt(fd, sock.SOL_SOCKET, sock.SO_RCVBUF, 262144);
+      const rcvBuf = new DataView(sock.getsockopt(fd, sock.SOL_SOCKET, sock.SO_RCVBUF)).getInt32(
+        0,
+        true,
+      );
+      t.ok(rcvBuf >= 262144, `SO_RCVBUF preserved (>= 262144, got ${rcvBuf})`);
+
+      sock.setMulticastOptions(fd, { family: 'ipv4', ttl: 255 });
+      const ttlBuf = sock.getsockopt(fd, sock.IPPROTO_IP, sock.IP_MULTICAST_TTL);
+      const ttlView = new DataView(ttlBuf);
+      // macOS returns a 1-byte u8 (first byte of 4-byte zeroed buffer); Linux returns i32.
+      const ttl = os === 'darwin' ? ttlView.getUint8(0) : ttlView.getInt32(0, true);
+      t.equal(ttl, 255, 'IP_MULTICAST_TTL preserved as 255 instead of clamped to 1');
+    } finally {
+      sock.close(fd);
+    }
+  });
 });

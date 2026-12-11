@@ -43,7 +43,7 @@ import type { CancelablePromise } from 'internal:runtime/loop';
 import { timeoutError, withAbort, withDeadline, type AbortSource } from 'internal:abort';
 import type { BufferedBytesReader, BytesWriter } from '../../stream.ts';
 import { ReadableStream } from '../../../globals/webstreams.ts';
-import { AltSvcCache, type AltService } from './alt-svc.ts';
+import { AltSvcCache, BLOCKED_HTTP_PORTS, type AltService } from './alt-svc.ts';
 import { ConnectionPool } from './connection-pool.ts';
 import { h2Available } from './h2/bindings.ts';
 import { h3Available } from './h3/bindings.ts';
@@ -85,14 +85,6 @@ const H3_DNS_TIMEOUT_MS = 5_000;
 /** Shared symbol storing transport metadata on a `Response`. */
 export const TRANSPORT_RESPONSE_METADATA = Symbol.for('fino.fetch.response-metadata');
 const H3_CONNECT_FAILED = Symbol('http.transport.h3.connectFailed');
-
-const BLOCKED_HTTP_PORTS = new Set([
-  0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
-  103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
-  512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993,
-  995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6e3, 6566, 6665, 6666, 6667, 6668,
-  6669, 6679, 6697, 10080,
-]);
 
 let globalH3HandshakeTimeoutMsForTest: number | null = null;
 let transportConnectionSeq = 0;
@@ -960,6 +952,9 @@ export class HttpTransport {
   ): Promise<H3PoolConnection> {
     const host = route.alt?.host ?? urlHostname(parsed);
     const port = route.alt?.port ?? (parsed.port ? Number(parsed.port) : 443);
+    if (route.alt !== null && BLOCKED_HTTP_PORTS.has(port)) {
+      throw new TypeError(`fetch: Alt-Svc port ${port} is blocked`);
+    }
     const configuredTimeout = this.#h3HandshakeTimeoutMs ?? globalH3HandshakeTimeoutMsForTest;
     const handshakeTimeoutMs =
       configuredTimeout ?? (route.pinned ? undefined : H3_ALT_SVC_HANDSHAKE_MS);

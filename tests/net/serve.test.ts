@@ -916,4 +916,79 @@ describe('Connection management', { exclusive: true }, () => {
     await reader.close();
     await server.close();
   });
+  it('rejects HTTP/1.1 TE+CL and duplicate chunked requests with 400 and closes', async (t) => {
+    let handlerCalls = 0;
+    const server = serveHttp({ port: 0 }, (async () => {
+      handlerCalls++;
+      return new Response('should-not-run');
+    }) as any);
+    try {
+      const port = server.port;
+      const teCl = await roundtrip(
+        port,
+        `POST /smuggle HTTP/1.1\r\nHost: localhost:${port}\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n`,
+      );
+      t.ok(teCl.startsWith('HTTP/1.1 400'), `TE+CL rejected with 400: ${teCl.split('\r\n')[0]}`);
+      t.ok(teCl.toLowerCase().includes('connection: close'), 'TE+CL closes the connection');
+
+      const dupTe = await roundtrip(
+        port,
+        `POST /dup HTTP/1.1\r\nHost: localhost:${port}\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n`,
+      );
+      t.ok(
+        dupTe.startsWith('HTTP/1.1 400'),
+        `duplicate chunked rejected with 400: ${dupTe.split('\r\n')[0]}`,
+      );
+      t.equal(handlerCalls, 0, 'handler never invoked for smuggling-style requests');
+    } finally {
+      await server.close();
+    }
+  });
+  it('serializes pipelined 100 Continue after earlier responses', async (t) => {
+    const server = serveHttp({ port: 0 }, (async (req: Request) => {
+      const url = new URL(req.url);
+      if (url.pathname === '/slow') {
+        await loop.timeout(30);
+        return new Response('slow-done');
+      }
+      const body = await req.text();
+      return new Response(`uploaded:${body}`);
+    }) as any);
+    const port = server.port;
+    const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port });
+    const [reader, writer] = sock.split();
+    try {
+      await writer.write(
+        encodeUtf8(
+          `GET /slow HTTP/1.1\r\nHost: localhost:${port}\r\n\r\n` +
+            `POST /upload HTTP/1.1\r\nHost: localhost:${port}\r\nExpect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      await writer.flush();
+      // Read until 100 Continue arrives (after /slow finishes).
+      let received = '';
+      const iter = reader[Symbol.asyncIterator]();
+      while (!received.includes('HTTP/1.1 100 Continue\r\n\r\n')) {
+        const next = await iter.next();
+        if (next.done) break;
+        received += decodeUtf8(next.value);
+      }
+      const slowBodyIdx = received.indexOf('slow-done');
+      const continueIdx = received.indexOf('HTTP/1.1 100 Continue\r\n\r\n');
+      t.ok(slowBodyIdx >= 0, 'first response arrived before 100 Continue');
+      t.ok(continueIdx > slowBodyIdx, '100 Continue did not interleave into the earlier response');
+      await writer.write(encodeUtf8('data'));
+      await writer.flush();
+      while (true) {
+        const next = await iter.next();
+        if (next.done) break;
+        received += decodeUtf8(next.value);
+      }
+      t.ok(received.includes('uploaded:data'), 'second response completed after body upload');
+    } finally {
+      await writer.close();
+      await reader.close();
+      await server.close();
+    }
+  });
 });

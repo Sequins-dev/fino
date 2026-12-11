@@ -919,6 +919,175 @@ describe('WebSocket raw frame protocol violations', () => {
       await acceptDone.catch(() => {});
     }
   });
+  it('enforces cumulative maxPayloadSize across continuation frames with 1009', async () => {
+    const first = rawFrame(2, new Uint8Array(600), { fin: false, mask: true });
+    const cont = rawFrame(0, new Uint8Array(600), { fin: true, mask: true });
+    const combined = new Uint8Array(first.byteLength + cont.byteLength);
+    combined.set(first, 0);
+    combined.set(cont, first.byteLength);
+    await expectServerCloseForRawClientFrame(combined, 1009, { maxPayloadSize: 1000 });
+  });
+  it('rejects non-minimal 16-bit and 64-bit payload length encodings with 1002', async () => {
+    // Non-minimal 16-bit length encoding: lenCode=126 with length=10 (< 126).
+    const mask = new Uint8Array([1, 2, 3, 4]);
+    const nonMin16 = new Uint8Array(2 + 2 + 4 + 10);
+    nonMin16[0] = 0x82; // FIN + BINARY
+    nonMin16[1] = 0x80 | 126; // MASK + 126
+    nonMin16[2] = 0;
+    nonMin16[3] = 10;
+    nonMin16.set(mask, 4);
+    await expectServerCloseForRawClientFrame(nonMin16, 1002);
+
+    // Non-minimal 64-bit length encoding: lenCode=127 with length=100 (<= 65535).
+    const nonMin64 = new Uint8Array(2 + 8 + 4 + 100);
+    nonMin64[0] = 0x82;
+    nonMin64[1] = 0x80 | 127;
+    nonMin64[9] = 100;
+    nonMin64.set(mask, 10);
+    await expectServerCloseForRawClientFrame(nonMin64, 1002);
+  });
+  it('fails fast with 1007 on invalid UTF-8 in first text fragment before FIN', async () => {
+    const server = serveWebSocket(() => {});
+    try {
+      const { sock, raw, writer } = await openRawWebSocket(server.port);
+      // Send only the non-final fragment containing invalid UTF-8 byte 0xff.
+      await writer.write(rawFrame(1, new Uint8Array([0xff]), { fin: false, mask: true }));
+      await writer.flush();
+      const close = await raw.readFrame();
+      equal(close.opcode, 8, 'server immediately closed on invalid UTF-8 fragment');
+      equal((close.payload[0]! << 8) | close.payload[1]!, 1007, 'fail-fast close code is 1007');
+      sock.close();
+    } finally {
+      await server.close();
+    }
+  });
+  it('reconstructs valid multi-byte UTF-8 split across text fragments', async () => {
+    let received = '';
+    const server = serveWebSocket((ws) => {
+      ws.addEventListener('message', (e) => {
+        received = String((e as MessageEvent).data);
+        void ws.close();
+      });
+    });
+    try {
+      const { sock, raw, writer } = await openRawWebSocket(server.port);
+      // '€' is 0xE2 0x82 0xAC; split across two frames.
+      await writer.write(rawFrame(1, new Uint8Array([0xe2, 0x82]), { fin: false, mask: true }));
+      await writer.write(rawFrame(0, new Uint8Array([0xac]), { fin: true, mask: true }));
+      await writer.flush();
+      const close = await raw.readFrame();
+      equal(close.opcode, 8);
+      equal(received, '€', 'split multi-byte UTF-8 decoded cleanly');
+      sock.close();
+    } finally {
+      await server.close();
+    }
+  });
+  it('rejects permessage-deflate bombs with 1009 and corrupt deflate payloads with 1007', async () => {
+    const openDeflate = async (port: number) => {
+      const sock = await Socket.connect({ family: 'ipv4', ip: '127.0.0.1', port });
+      const [reader, writer] = sock.split();
+      await writer.write(
+        enc(
+          [
+            'GET /ws HTTP/1.1',
+            `Host: 127.0.0.1:${port}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+            'Sec-WebSocket-Version: 13',
+            'Sec-WebSocket-Extensions: permessage-deflate',
+            '\r\n',
+          ].join('\r\n'),
+        ),
+      );
+      await writer.flush();
+      const raw = new RawByteReader(reader);
+      const response = await raw.readUntilHeaders();
+      ok(response.includes('permessage-deflate'), 'permessage-deflate negotiated');
+      return { sock, raw, writer };
+    };
+
+    const server = serveWebSocket(() => {}, { maxPayloadSize: 1024 });
+    try {
+      // 1. Decompression bomb: 256 KiB of zeros compresses to < 500 bytes.
+      const bomb = zlibDeflateRawMessage(new Uint8Array(256 * 1024));
+      ok(bomb.byteLength < 1024, 'compressed bomb is smaller than maxPayloadSize');
+      const conn1 = await openDeflate(server.port);
+      await conn1.writer.write(rawFrame(2, bomb, { fin: true, mask: true, rsv: 64 }));
+      await conn1.writer.flush();
+      const close1 = await conn1.raw.readFrame();
+      equal(close1.opcode, 8);
+      equal(
+        (close1.payload[0]! << 8) | close1.payload[1]!,
+        1009,
+        'inflate bomb rejected with 1009',
+      );
+      conn1.sock.close();
+
+      // 2. Corrupt deflate payload must close with 1007 (RFC 7692 §7.2.2), not 1003.
+      const conn2 = await openDeflate(server.port);
+      await conn2.writer.write(
+        rawFrame(2, new Uint8Array([0xff, 0xff, 0xff, 0xff]), { fin: true, mask: true, rsv: 64 }),
+      );
+      await conn2.writer.flush();
+      const close2 = await conn2.raw.readFrame();
+      equal(close2.opcode, 8);
+      equal(
+        (close2.payload[0]! << 8) | close2.payload[1]!,
+        1007,
+        'corrupt deflate payload rejected with 1007',
+      );
+      conn2.sock.close();
+    } finally {
+      await server.close();
+    }
+  });
+  it('validates WebSocketConnection.connect() subprotocol tokens', () => {
+    for (const bad of ['', 'a\r\nX-Injected: 1', 'has space', 'bad/sep', 'café']) {
+      let threw = false;
+      try {
+        WebSocketConnection.connect('ws://example.test/ws', { protocols: [bad] });
+      } catch (e: any) {
+        threw = true;
+        equal(e.name, 'SyntaxError', `rejected invalid protocol ${JSON.stringify(bad)}`);
+      }
+      ok(threw, `expected SyntaxError for ${JSON.stringify(bad)}`);
+    }
+  });
+  it('does not retain event-driven messages in the async-iterator queue', async () => {
+    const server = serveWebSocket((ws) => {
+      ws.addEventListener('message', (e) => {
+        void ws.send((e as MessageEvent).data as string);
+      });
+    });
+    try {
+      const client = WebSocketConnection.connect(`ws://127.0.0.1:${server.port}/ws`);
+      await waitForEvent(client, 'open');
+      let seen = 0;
+      let doneBatch!: () => void;
+      const batchReady = new Promise<void>((r) => (doneBatch = r));
+      const listener = () => {
+        seen++;
+        if (seen === 20) doneBatch();
+      };
+      client.addEventListener('message', listener);
+      for (let i = 0; i < 20; i++) await client.send(`ev-${i}`);
+      await batchReady;
+      client.removeEventListener('message', listener);
+
+      // Start iterating AFTER event-driven delivery: none of the 20 prior messages
+      // should have accumulated in #msgQueue.
+      const iter = client[Symbol.asyncIterator]();
+      await client.send('after-iter');
+      const next = await iter.next();
+      equal(next.done, false);
+      equal(next.value.data, 'after-iter', 'event-driven messages were not leaked into #msgQueue');
+      await client.close();
+    } finally {
+      await server.close();
+    }
+  });
 });
 // ---------------------------------------------------------------------------
 // Section 5: WHATWG WebSocket facade

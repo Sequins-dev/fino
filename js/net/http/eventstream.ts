@@ -73,6 +73,7 @@ export interface SseEventOptions {
 // ---------------------------------------------------------------------------
 // EventSourceReader — SSE parser
 // ---------------------------------------------------------------------------
+const READ_DONE: ReadResult<never> = Object.freeze({ done: true, value: undefined });
 /**
  * Parses an SSE byte stream into discrete `SseEvent` objects.
  *
@@ -101,7 +102,11 @@ export class EventSourceReader extends Reader<SseEvent> {
    * ```
    */
   constructor(source: AsyncIterable<Uint8Array | ArrayBuffer>) {
-    super();
+    super(async () => {
+      const gen = this.#gen;
+      this.#gen = null;
+      if (gen !== null) await gen.return(undefined);
+    });
     this.#source = source;
     this.#lastEventId = '';
   }
@@ -135,9 +140,11 @@ export class EventSourceReader extends Reader<SseEvent> {
    * ```
    */
   async read(): Promise<ReadResult<SseEvent>> {
+    if (this.closed) return READ_DONE;
     if (this.#gen === null) this.#gen = this.#parse();
     const result = await this.#gen.next();
-    return result.done ? { done: true, value: undefined } : { done: false, value: result.value };
+    if (this.closed || result.done) return READ_DONE;
+    return { done: false, value: result.value };
   }
   async *#parse(): AsyncGenerator<SseEvent> {
     let eventType = '';

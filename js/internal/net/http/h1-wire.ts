@@ -39,12 +39,43 @@ const LF = 10;
 const SPACE = 32;
 const LAST_CHUNK_BYTES = new Uint8Array([48, CR, LF, CR, LF]);
 const MAX_HEADER_SIZE = 64 * 1024;
+const MAX_CHUNK_LINE_SIZE = 8 * 1024;
+const MAX_TRAILER_COUNT = 100;
+const MAX_TRAILER_SIZE = 64 * 1024;
+const MAX_CHUNK_SLICE = 64 * 1024;
+const KNOWN_TRANSFER_CODINGS = new Set([
+  'chunked',
+  'compress',
+  'deflate',
+  'gzip',
+  'x-compress',
+  'x-gzip',
+]);
+
+/**
+ * Error thrown when an HTTP/1.x wire message violates RFC 9112 syntax or
+ * framing rules (distinct from clean connection EOF).
+ *
+ * @internal
+ */
+export class HttpParseError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number = 400) {
+    super(message);
+    this.name = 'HttpParseError';
+    this.status = status;
+  }
+}
+
 function _makeTrailersDeferred(): {
   resolve: (h: Headers) => void;
   reject: (e: Error) => void;
   promise: Promise<Headers>;
 } {
-  return Promise.withResolvers<Headers>();
+  const deferred = Promise.withResolvers<Headers>();
+  // Prevent unhandled rejections when callers consume the body without awaiting `msg.trailers`.
+  deferred.promise.catch(() => {});
+  return deferred;
 }
 // ---------------------------------------------------------------------------
 // Arena: per-connection bump allocator
@@ -185,16 +216,23 @@ function _createReader(source: AsyncByteSource) {
         totalLen += r.byteLength;
         buf = null;
         offset = 0;
-        if (totalLen > MAX_HEADER_SIZE) {
-          throw new Error('HTTP header section exceeds ' + MAX_HEADER_SIZE + ' bytes');
-        }
         const joined = parts.length === 1 ? r : _concat(parts, totalLen);
-        const headerEnd = _findDoubleCRLF(joined, Math.max(0, prefixLen - 3));
+        const searchEnd = Math.min(joined.byteLength, MAX_HEADER_SIZE);
+        const headerEnd = _findDoubleCRLF(
+          joined.subarray(0, searchEnd),
+          Math.max(0, prefixLen - 3),
+        );
         if (headerEnd >= 0) {
           const consumedFromCurrent = headerEnd - prefixLen;
           buf = r;
           offset = consumedFromCurrent;
           return joined.subarray(0, headerEnd);
+        }
+        if (totalLen > MAX_HEADER_SIZE) {
+          throw new HttpParseError(
+            'HTTP header section exceeds ' + MAX_HEADER_SIZE + ' bytes',
+            431,
+          );
         }
       }
       if (!(await pull())) {
@@ -318,9 +356,10 @@ function _createReader(source: AsyncByteSource) {
     onError?: (e: Error) => void,
   ): AsyncByteIterable {
     let finished = false;
+    let chunkRemaining = 0;
     // Internal byte-level helpers.
     async function ensureData(): Promise<void> {
-      if (buf === null || offset >= buf.byteLength) {
+      while (buf === null || offset >= buf.byteLength) {
         if (!(await pull())) throw new Error('Unexpected end of chunked stream');
       }
     }
@@ -330,8 +369,9 @@ function _createReader(source: AsyncByteSource) {
       if (current === null) throw new Error('Unexpected end of chunked stream');
       return current[offset++] ?? 0;
     }
-    // Read bytes until CRLF and return them as a Uint8Array (excluding CRLF).
-    async function readLine(): Promise<Uint8Array> {
+    // Read bytes until CRLF and return them as a Uint8Array (excluding CRLF),
+    // rejecting lines longer than `maxBytes` without buffering unbounded data.
+    async function readLine(maxBytes: number): Promise<Uint8Array> {
       const parts: Uint8Array[] = [];
       let total = 0;
       while (true) {
@@ -339,11 +379,15 @@ function _createReader(source: AsyncByteSource) {
         const current = buf;
         if (current === null) throw new Error('Unexpected end of chunked stream');
         const start = offset;
-        while (offset < current.byteLength) {
+        const limit = Math.min(current.byteLength, start + (maxBytes - total) + 1);
+        while (offset < limit) {
           if (current[offset] === CR) {
-            // Peek for LF
+            const len = offset - start;
+            if (total + len > maxBytes) {
+              throw new Error(`HTTP chunk line exceeds ${maxBytes} bytes`);
+            }
             parts.push(current.subarray(start, offset));
-            total += offset - start;
+            total += len;
             offset++;
             const lf = await readByte();
             if (lf !== LF) throw new Error('Expected LF after CR in chunk size line');
@@ -351,27 +395,13 @@ function _createReader(source: AsyncByteSource) {
           }
           offset++;
         }
+        const len = offset - start;
+        if (total + len > maxBytes) {
+          throw new Error(`HTTP chunk line exceeds ${maxBytes} bytes`);
+        }
         parts.push(current.subarray(start, offset));
-        total += offset - start;
+        total += len;
       }
-    }
-    // Read exactly `n` bytes.
-    async function readExact(n: number): Promise<Uint8Array> {
-      if (n === 0) return new Uint8Array(0);
-      const parts: Uint8Array[] = [];
-      let remaining = n;
-      while (remaining > 0) {
-        await ensureData();
-        const current = buf;
-        if (current === null) throw new Error('Unexpected end of chunked stream');
-        const avail = current.byteLength - offset;
-        const take = Math.min(avail, remaining);
-        parts.push(current.subarray(offset, offset + take));
-        offset += take;
-        remaining -= take;
-      }
-      const first = parts[0];
-      return parts.length === 1 && first ? first : _concat(parts, n);
     }
     async function doNext(): Promise<IteratorResult<Uint8Array>> {
       if (finished)
@@ -379,36 +409,64 @@ function _createReader(source: AsyncByteSource) {
           done: true,
           value: undefined,
         };
-      // Read the chunk-size line.
-      const sizeLine = await readLine();
-      const chunkSize = _parseChunkSizeLine(sizeLine);
-      if (chunkSize === 0) {
-        // Terminal chunk — parse optional trailer headers, then consume the
-        // final CRLF. Trailers look like headers: "Name: value\r\n" lines
-        // terminated by an empty "\r\n" line. Per RFC 9112 §7.1, the trailer
-        // section must be consumed to keep the keep-alive pipeline in sync.
-        const trailerHeaders = onTrailers ? new Headers() : null;
-        while (true) {
-          const trailerLine = await readLine();
-          if (trailerLine.byteLength === 0) break;
-          if (trailerHeaders !== null) {
-            const { name, value } = _parseHeaderLine(decodeUtf8(trailerLine));
-            trailerHeaders.append(name, value);
+      if (chunkRemaining === 0) {
+        // Read the chunk-size line.
+        const sizeLine = await readLine(MAX_CHUNK_LINE_SIZE);
+        const chunkSize = _parseChunkSizeLine(sizeLine);
+        if (chunkSize === 0) {
+          // Terminal chunk — parse optional trailer headers, then consume the
+          // final CRLF. Trailers look like headers: "Name: value\r\n" lines
+          // terminated by an empty "\r\n" line. Per RFC 9112 §7.1, the trailer
+          // section must be consumed to keep the keep-alive pipeline in sync.
+          const trailerHeaders = onTrailers ? new Headers() : null;
+          let trailerCount = 0;
+          let trailerBytes = 0;
+          while (true) {
+            const remainingTrailerBytes = MAX_TRAILER_SIZE - trailerBytes;
+            if (remainingTrailerBytes < 0) {
+              throw new Error(`HTTP trailer section exceeds ${MAX_TRAILER_SIZE} bytes`);
+            }
+            const trailerLine = await readLine(
+              Math.min(MAX_CHUNK_LINE_SIZE, remainingTrailerBytes),
+            );
+            if (trailerLine.byteLength === 0) break;
+            trailerCount++;
+            if (trailerCount > MAX_TRAILER_COUNT) {
+              throw new Error(`HTTP trailer header count exceeds ${MAX_TRAILER_COUNT}`);
+            }
+            trailerBytes += trailerLine.byteLength + 2;
+            if (trailerBytes > MAX_TRAILER_SIZE) {
+              throw new Error(`HTTP trailer section exceeds ${MAX_TRAILER_SIZE} bytes`);
+            }
+            if (trailerHeaders !== null) {
+              const { name, value } = _parseHeaderLine(decodeUtf8(trailerLine));
+              trailerHeaders.append(name, value);
+            }
           }
+          finished = true;
+          onTrailers?.(trailerHeaders ?? new Headers());
+          return {
+            done: true,
+            value: undefined,
+          };
         }
-        finished = true;
-        onTrailers?.(trailerHeaders ?? new Headers());
-        return {
-          done: true,
-          value: undefined,
-        };
+        chunkRemaining = chunkSize;
       }
-      // Read the chunk data + trailing CRLF.
-      const data = await readExact(chunkSize);
-      const cr = await readByte();
-      const lf = await readByte();
-      if (cr !== CR || lf !== LF) {
-        throw new Error('Expected CRLF after chunk data');
+      // Stream the chunk in bounded slices rather than buffering the entire declared size.
+      await ensureData();
+      const current = buf;
+      if (current === null) throw new Error('Unexpected end of chunked stream');
+      const avail = current.byteLength - offset;
+      const take = Math.min(avail, chunkRemaining, MAX_CHUNK_SLICE);
+      const data = current.subarray(offset, offset + take);
+      offset += take;
+      chunkRemaining -= take;
+      if (chunkRemaining === 0) {
+        const cr = await readByte();
+        const lf = await readByte();
+        if (cr !== CR || lf !== LF) {
+          throw new Error('Expected CRLF after chunk data');
+        }
       }
       return {
         done: false,
@@ -520,18 +578,45 @@ function _bodyFraming(headers: Headers, isRequest: boolean, statusCode: number):
     return { type: 'none' };
   }
   const te = headers.get('transfer-encoding');
-  if (te) {
+  if (te !== null) {
+    if (isRequest && headers.has('content-length')) {
+      // RFC 9112 §6.3: rejecting requests carrying both Transfer-Encoding and
+      // Content-Length prevents CL.TE / TE.CL request smuggling.
+      throw new HttpParseError(
+        'Invalid request: both Transfer-Encoding and Content-Length headers are present',
+        400,
+      );
+    }
     const tokens = _headerTokenList(te).map((t) => t.toLowerCase());
+    if (tokens.length === 0) {
+      throw new HttpParseError(`Invalid Transfer-Encoding: "${te}"`, 400);
+    }
+    let chunkedCount = 0;
+    for (const token of tokens) {
+      if (!KNOWN_TRANSFER_CODINGS.has(token)) {
+        if (isRequest) {
+          throw new HttpParseError(`Invalid Transfer-Encoding for request: "${te}"`, 400);
+        }
+      }
+      if (token === 'chunked') chunkedCount++;
+    }
     const last = tokens[tokens.length - 1] ?? '';
+    if (chunkedCount > 1 || (chunkedCount === 1 && last !== 'chunked')) {
+      throw new HttpParseError(`Invalid Transfer-Encoding: "${te}"`, 400);
+    }
     if (last === 'chunked') {
-      // RFC 9112 §6.3.3: when chunked is present, Content-Length MUST be
-      // removed to prevent request-smuggling via the two-field ambiguity.
+      // RFC 9112 §6.3.3: for responses where chunked is present, remove
+      // Content-Length so framing is unambiguous.
       headers.delete('content-length');
       return { type: 'chunked' };
     }
     if (isRequest) {
-      throw new Error(`Invalid Transfer-Encoding for request: "${te}"`);
+      throw new HttpParseError(`Invalid Transfer-Encoding for request: "${te}"`, 400);
     }
+    // RFC 9112 §6.3.3: response with non-chunked TE overrides Content-Length
+    // and terminates at EOF.
+    headers.delete('content-length');
+    return { type: 'eof' };
   }
   const cl = headers.get('content-length');
   if (cl !== null) {
@@ -716,23 +801,47 @@ function _encodeAscii(str: string, arena: Arena): Uint8Array {
 // ---------------------------------------------------------------------------
 // Serialization helpers
 // ---------------------------------------------------------------------------
-/** Extract the path+query from a URL string (may be absolute or path-only). */
+function _authorityEnd(url: string, hostStart: number): number {
+  let end = url.length;
+  const slashIdx = url.indexOf('/', hostStart);
+  if (slashIdx >= 0 && slashIdx < end) end = slashIdx;
+  const queryIdx = url.indexOf('?', hostStart);
+  if (queryIdx >= 0 && queryIdx < end) end = queryIdx;
+  const hashIdx = url.indexOf('#', hostStart);
+  if (hashIdx >= 0 && hashIdx < end) end = hashIdx;
+  return end;
+}
+/** Extract the path+query from a URL string (may be absolute or path-only), stripping `#fragment`. */
 function _pathFromUrl(url: string): string {
   const schemeEnd = url.indexOf('://');
+  let target: string;
   if (schemeEnd !== -1) {
     const hostStart = schemeEnd + 3;
-    const slashIdx = url.indexOf('/', hostStart);
-    return slashIdx >= 0 ? url.substring(slashIdx) : '/';
+    const authEnd = _authorityEnd(url, hostStart);
+    const hashIdx = url.indexOf('#', authEnd);
+    target = hashIdx >= 0 ? url.substring(authEnd, hashIdx) : url.substring(authEnd);
+  } else {
+    const hashIdx = url.indexOf('#');
+    target = hashIdx >= 0 ? url.substring(0, hashIdx) : url;
   }
-  return url || '/';
+  if (target === '') return '/';
+  if (target.startsWith('?')) return '/' + target;
+  return target;
 }
 /** Extract the host (with optional port) from an absolute URL, or null. */
 function _hostFromUrl(url: string): string | null {
   const schemeEnd = url.indexOf('://');
   if (schemeEnd === -1) return null;
   const hostStart = schemeEnd + 3;
-  const slashIdx = url.indexOf('/', hostStart);
-  return slashIdx >= 0 ? url.substring(hostStart, slashIdx) : url.substring(hostStart);
+  const authEnd = _authorityEnd(url, hostStart);
+  const authority = url.substring(hostStart, authEnd);
+  const atIdx = authority.lastIndexOf('@');
+  return atIdx >= 0 ? authority.substring(atIdx + 1) : authority;
+}
+function _validateWireStatusText(statusText: string): void {
+  if (statusText.includes('\r') || statusText.includes('\n')) {
+    throw new TypeError('HTTP response statusText must not contain CR or LF');
+  }
 }
 /** Serialize HTTP response headers to a string (status-line + headers + CRLF).
  *
@@ -746,6 +855,7 @@ export function _buildResponseHead(res: Response): string {
   const version = res.version || 'HTTP/1.1';
   const status = res.status != null ? res.status : 200;
   const statusText = res.statusText != null ? res.statusText : '';
+  _validateWireStatusText(statusText);
   let head = version + ' ' + status + (statusText ? ' ' + statusText : '') + '\r\n';
   for (const [name, value] of res.headers) {
     head += name + ': ' + value + '\r\n';
@@ -830,6 +940,7 @@ export async function* serializeResponse(res: Response, arena?: Arena): AsyncGen
     const version = res.version || 'HTTP/1.1';
     const status = res.status != null ? res.status : 200;
     const statusText = res.statusText != null ? res.statusText : '';
+    _validateWireStatusText(statusText);
     let head = version + ' ' + status + (statusText ? ' ' + statusText : '') + '\r\n';
     for (const [name, value] of wireHeaders) head += name + ': ' + value + '\r\n';
     headStr = head + '\r\n';
@@ -938,10 +1049,23 @@ export function connectionParser(source: AsyncIterable<Uint8Array>): {
 } {
   const reader = _createReader(source);
   function _requestFromRaw(raw: Uint8Array): Request {
-    const { firstLine, headers } = _parseHeaders(raw);
-    const { method, path, version } = _parseRequestLine(firstLine);
-    const url = _urlFromRequestTarget(path, headers);
-    const framing = _bodyFraming(headers, true, 0);
+    let method: string;
+    let url: string;
+    let version: string;
+    let headers: Headers;
+    let framing: BodyFraming;
+    try {
+      const parsed = _parseHeaders(raw);
+      headers = parsed.headers;
+      const line = _parseRequestLine(parsed.firstLine);
+      method = line.method;
+      version = line.version;
+      url = _urlFromRequestTarget(line.path, headers);
+      framing = _bodyFraming(headers, true, 0);
+    } catch (e) {
+      if (e instanceof HttpParseError) throw e;
+      throw new HttpParseError(e instanceof Error ? e.message : String(e), 400);
+    }
     let body;
     let inTrailers: Promise<Headers> | null = null;
     if (framing.type === 'fixed') {

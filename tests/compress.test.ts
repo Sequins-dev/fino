@@ -14,6 +14,7 @@ import {
   type CompressionFormat,
 } from 'fino:compress';
 import * as compression from 'fino:compress';
+import { ZlibRawMessageInflater, zlibDeflateRawMessage } from '../js/internal/compress/zlib.ts';
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decodeUtf8 = (b: ArrayBuffer | Uint8Array): string => new TextDecoder().decode(b);
 type StreamingValidatedFormat = 'gzip' | 'deflate' | 'deflate-raw' | 'brotli';
@@ -435,6 +436,42 @@ describe('fino:compress release contract', () => {
     );
     t.equal(sourceClosed, 1, 'source iterator is closed exactly once');
     t.throws(() => decompressor.write(new Uint8Array()), /closed/i, 'backend is closed');
+  });
+  it('aborts decompression bombs incrementally inside codec loops for zlib, brotli, and zstd', (t) => {
+    // 2 MiB of zeros compresses to a few kilobytes across all codecs.
+    const zeros = new Uint8Array(2 * 1024 * 1024);
+    const formats: CompressionFormat[] = ['gzip', 'deflate', 'deflate-raw'];
+    if (brotliAvailable) formats.push('brotli');
+    if (zstdAvailable) formats.push('zstd');
+    for (const format of formats) {
+      const bomb = compress(zeros, { format });
+      t.throws(
+        () => decompress(bomb, { format, maxOutputBytes: 1024 }),
+        RangeError,
+        `${format} rejects decompression bomb with RangeError`,
+      );
+      const stream = createDecompressor({ format, maxOutputBytes: 1024 });
+      t.throws(
+        () => stream.write(bomb),
+        /maxOutputBytes/,
+        `${format} streaming Decompressor aborts inside write()`,
+      );
+      stream.close();
+    }
+    const wsBomb = zlibDeflateRawMessage(zeros);
+    const inflater = new ZlibRawMessageInflater();
+    try {
+      t.throws(
+        () => inflater.inflateMessage(wsBomb, 1024),
+        RangeError,
+        'ZlibRawMessageInflater rejects oversized message incrementally',
+      );
+      // After reset in finally, inflater remains usable for valid messages.
+      const valid = zlibDeflateRawMessage(bytes('still works'));
+      t.equal(str(inflater.inflateMessage(valid, 1024)), 'still works');
+    } finally {
+      inflater.close();
+    }
   });
 });
 const LOREM = bytes('the quick brown fox jumps over the lazy dog. '.repeat(200));

@@ -239,15 +239,23 @@ function parseResourceRecord(
       break;
     case QTYPE_CNAME:
     case QTYPE_NS:
-    case QTYPE_PTR:
-      data = _decodeName(msg, rdataStart).name;
+    case QTYPE_PTR: {
+      const decoded = _decodeName(msg, rdataStart);
+      if (decoded.nextOffset > rdataEnd) {
+        throw new Error('DNS: domain name exceeds record data length');
+      }
+      data = decoded.name;
       break;
+    }
     case QTYPE_MX: {
       if (rdlength < 3) throw new Error('DNS: truncated MX record data');
       const rdata = new Scanner(msg.subarray(rdataStart, rdataEnd), { format: 'dns' });
       const priority = rdata.readU16BEField('MX priority');
-      const exchange = _decodeName(msg, rdataStart + 2).name;
-      data = { priority, exchange };
+      const decoded = _decodeName(msg, rdataStart + 2);
+      if (decoded.nextOffset > rdataEnd) {
+        throw new Error('DNS: MX exchange name exceeds record data length');
+      }
+      data = { priority, exchange: decoded.name };
       break;
     }
     case QTYPE_TXT: {
@@ -265,6 +273,7 @@ function parseResourceRecord(
     }
     case QTYPE_SOA: {
       const { name: mname, nextOffset: afterMname } = _decodeName(msg, rdataStart);
+      if (afterMname > rdataEnd) throw new Error('DNS: truncated SOA record data');
       const { name: rname, nextOffset: afterRname } = _decodeName(msg, afterMname);
       if (afterRname + 20 > rdataEnd) throw new Error('DNS: truncated SOA record data');
       const soa = new Scanner(msg.subarray(afterRname, rdataEnd), { format: 'dns' });
@@ -285,8 +294,11 @@ function parseResourceRecord(
       const priority = rdata.readU16BEField('SRV priority');
       const weight = rdata.readU16BEField('SRV weight');
       const port = rdata.readU16BEField('SRV port');
-      const target = _decodeName(msg, rdataStart + 6).name;
-      data = { priority, weight, port, name: target };
+      const decoded = _decodeName(msg, rdataStart + 6);
+      if (decoded.nextOffset > rdataEnd) {
+        throw new Error('DNS: SRV target name exceeds record data length');
+      }
+      data = { priority, weight, port, name: decoded.name };
       break;
     }
     case QTYPE_DS: {

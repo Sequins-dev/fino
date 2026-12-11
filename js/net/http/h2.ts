@@ -15,16 +15,13 @@
  *
  * The two exports form the release baseline signals: `h2Available` reports
  * whether libnghttp2 was found on this system, and `h2Version` gives the loaded
- * library version string (or `null` when unavailable). Conformance is tracked
- * separately via h2spec coverage of runnable RFC 7540/7541 sections, with the
- * checked-in allowlist acting as the current baseline.
+ * library version string (or `null` when unavailable). Conformance is verified
+ * against the full strict `h2spec -S` suite with no skip allowlist.
  *
- * Current limits worth knowing: HTTP/2 server push is not exposed and
- * PUSH_PROMISE h2spec cases are outside this baseline; h2spec section 6.9 is
- * covered by deterministic local flow-control tests because h2spec v2.6 does
- * not emit reliable JUnit for that section. H2 server and pooled client
- * responses both stream bodies through the shared bounded HTTP stream queue;
- * pooled request uploads are still materialized before sending.
+ * Current limits worth knowing: HTTP/2 server push is not exposed (client-sent
+ * `PUSH_PROMISE` frames are rejected with `PROTOCOL_ERROR`, and h2spec v2.6
+ * exposes no `http2/6.6` server-push cases). H2 server and pooled client
+ * responses both stream bodies through the shared bounded HTTP stream queue.
  *
  * ```ts no_run
  * import { h2Available, h2Version } from 'internal:net/http/h2';

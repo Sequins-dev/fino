@@ -751,7 +751,7 @@ export function setsockopt(
   let buf;
   if (typeof value === 'boolean' || typeof value === 'number') {
     buf = new ArrayBuffer(4);
-    new DataView(buf).setInt32(0, value ? 1 : 0, true);
+    new DataView(buf).setInt32(0, typeof value === 'boolean' ? (value ? 1 : 0) : value | 0, true);
   } else {
     buf = value;
   }

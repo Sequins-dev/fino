@@ -441,4 +441,80 @@ describe('fino:jsonrpc/transport — httpSseServerTransport', () => {
     }
     t.deepEqual(await pushedPromise, { hello: 'sse' });
   });
+
+  it('enforces maxBodyBytes, maxSessions eviction, and allowedHosts against DNS rebinding', async (t) => {
+    const { service } = demoService();
+    await using transport = httpSseServerTransport({
+      service,
+      maxBodyBytes: 64,
+      maxSessions: 2,
+      allowedHosts: ['127.0.0.1', 'localhost'],
+    });
+
+    // DNS rebinding attempt: Host and Origin match each other, but Host is not in allowedHosts.
+    const rebindReq = new Request('http://evil.test:8080/rpc', {
+      method: 'POST',
+      headers: { Origin: 'http://evil.test:8080' },
+      body: rpcBody('initialize'),
+    });
+    const rebindRes = await transport.handle(rebindReq);
+    t.equal(rebindRes.status, 403, 'DNS-rebinding Host rejected with 403');
+
+    // Oversized POST body rejected with 413 (both buffered and chunked/streamed).
+    const bigRes = await transport.handle(
+      new Request('http://127.0.0.1:8080/rpc', {
+        method: 'POST',
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: 'x'.repeat(200),
+        }),
+      }),
+    );
+    t.equal(bigRes.status, 413, 'oversized POST body rejected with 413');
+
+    // Streamed body exceeding maxBodyBytes aborts early without buffering full stream.
+    let pulled = 0;
+    const streamBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        if (pulled > 10) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(32).fill(65));
+      },
+    });
+    const bigStreamRes = await transport.handle(
+      new Request('http://127.0.0.1:8080/rpc', {
+        method: 'POST',
+        body: streamBody,
+        duplex: 'half',
+      } as RequestInit),
+    );
+    t.equal(bigStreamRes.status, 413, 'streamed oversized body rejected with 413');
+    t.ok(pulled <= 4, `stream aborted early after crossing maxBodyBytes (pulled=${pulled})`);
+
+    // Session cap evicts the oldest idle session when full.
+    const s1 = (
+      await transport.handle(
+        new Request('http://127.0.0.1:8080/rpc', { method: 'POST', body: rpcBody('initialize') }),
+      )
+    ).headers.get('x-jsonrpc-session-id')!;
+    const s2 = (
+      await transport.handle(
+        new Request('http://127.0.0.1:8080/rpc', { method: 'POST', body: rpcBody('initialize') }),
+      )
+    ).headers.get('x-jsonrpc-session-id')!;
+    const s3 = (
+      await transport.handle(
+        new Request('http://127.0.0.1:8080/rpc', { method: 'POST', body: rpcBody('initialize') }),
+      )
+    ).headers.get('x-jsonrpc-session-id')!;
+    t.equal(transport.sessions().length, 2, 'active sessions capped at maxSessions');
+    t.equal(transport.hasSession(s1), false, 'oldest idle session was evicted');
+    t.equal(transport.hasSession(s2), true);
+    t.equal(transport.hasSession(s3), true);
+  });
 });

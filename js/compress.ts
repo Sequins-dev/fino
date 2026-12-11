@@ -466,19 +466,19 @@ export class Decompressor implements CompressionTransform {
     const opts = validateDecompressOptions(options);
     this.#maxOutputBytes = opts.maxOutputBytes ?? Number.MAX_SAFE_INTEGER;
     this.#expectedOutputBytes = opts.expectedOutputBytes;
+    const limit = opts.expectedOutputBytes ?? opts.maxOutputBytes;
+    const limitName =
+      opts.expectedOutputBytes === undefined ? 'maxOutputBytes' : 'expectedOutputBytes';
     this.#impl =
       opts.format === 'brotli'
-        ? new BrotliDecompressor()
+        ? new BrotliDecompressor(limit, limitName)
         : opts.format === 'zstd'
-          ? new ZstdDecompressor()
+          ? new ZstdDecompressor(limit, limitName)
           : opts.format === 'lz4'
             ? new Lz4Decompressor()
             : opts.format === 'snappy'
-              ? new SnappyDecompressor(
-                  opts.expectedOutputBytes ?? opts.maxOutputBytes,
-                  opts.expectedOutputBytes === undefined ? 'maxOutputBytes' : 'expectedOutputBytes',
-                )
-              : new ZlibDecompressor(assertZlibFormat(opts.format));
+              ? new SnappyDecompressor(limit, limitName)
+              : new ZlibDecompressor(assertZlibFormat(opts.format), limit, limitName);
   }
 
   #accept(parts: Uint8Array[]): Uint8Array[] {

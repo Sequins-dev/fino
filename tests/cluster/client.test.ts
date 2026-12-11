@@ -7,10 +7,13 @@
  * and inspect what the client sent back.
  */
 import { describe, it } from 'fino:test/test';
-import { ClusterClient, ClusterPort } from 'internal:cluster/client';
-import { encodeEnvelope, messageEnvelope } from 'internal:realm/envelope';
+import { ClusterClient, ClusterPort, RealmRelay } from 'internal:cluster/client';
+import { EnvelopeKind, encodeEnvelope, messageEnvelope } from 'internal:realm/envelope';
 import { PayloadFormat } from 'internal:cluster/protocol';
 import { serialize } from 'internal:serializer';
+import { authorizeRealm } from 'internal:realm-native';
+import { createScheduledRealm, registerReactorWake } from 'internal:scheduler-native';
+import * as loop from 'internal:runtime/loop';
 import type { ClusterMessage } from 'internal:cluster/protocol';
 // ---------------------------------------------------------------------------
 // TestClientTransport — in-memory mock from the client's perspective
@@ -407,5 +410,53 @@ describe('ClusterPort payload compatibility', () => {
     // up front means the port sees nothing at all.
     t.deepEqual(events, [], 'an undecodable payload never reaches the port');
     await client.stop();
+  });
+});
+
+describe('RealmRelay resource management', () => {
+  it('reuses a single completion watch across messages without leaking waiters', async (t) => {
+    const entry = new URL('./fixtures/echo-realm.ts', import.meta.url).pathname;
+    const grant = authorizeRealm(entry, []);
+    const scheduled = createScheduledRealm('', entry, grant, true, undefined, undefined, false);
+    registerReactorWake(scheduled.owner, scheduled.wakeFd);
+    let sentCount = 0;
+    let exited = false;
+    let resolveBatch!: () => void;
+    const batchDone = new Promise<void>((resolve) => {
+      resolveBatch = resolve;
+    });
+    const MESSAGE_COUNT = 25;
+    const relay = new RealmRelay('worker-1/child-0', 'worker-1/parent-0', scheduled, {
+      sendPortMsg: () => {
+        sentCount++;
+        if (sentCount === MESSAGE_COUNT) resolveBatch();
+        return Promise.resolve();
+      },
+      sendRealmExit: () => {
+        exited = true;
+      },
+      onFinalize: () => {},
+    });
+    const before = loop._activeHandleCounts();
+    const running = relay.start();
+    for (let i = 1; i <= MESSAGE_COUNT; i++) {
+      const payload = (serialize as (value: unknown) => Uint8Array[])(i);
+      relay.deliverInbound([
+        encodeEnvelope({ kind: EnvelopeKind.Call, correlation: i }),
+        ...payload,
+      ]);
+    }
+    await batchDone;
+    const during = loop._activeHandleCounts();
+    // Before the fix, every wake iteration registered a fresh readable(completionFd)
+    // waiter; with a hoisted completion watch, read handle count stays bounded.
+    t.ok(
+      during.reads - before.reads <= 4,
+      `completion watch did not accumulate per message (delta=${during.reads - before.reads})`,
+    );
+    relay.terminate();
+    await running;
+    t.equal(sentCount, MESSAGE_COUNT, 'all echo replies were relayed');
+    t.equal(exited, true, 'REALM_EXIT emitted on clean shutdown');
   });
 });

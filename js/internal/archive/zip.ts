@@ -82,6 +82,7 @@ export const DEFAULT_MODE = 420;
 export const DEFAULT_DIR_MODE = 493;
 // Max decompressed bytes per entry, and for a whole in-memory tar.gz payload.
 export const MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024;
+export const MAX_TOTAL_DECOMPRESSED_BYTES = 1024 * 1024 * 1024;
 
 function getDateParts(date: Date | number | null | undefined): DosDateParts {
   const value = date instanceof Date ? date : new Date(date ?? Date.now());
@@ -194,15 +195,22 @@ export function zipEntryName(name: string, kind: ArchiveKind): Uint8Array {
  */
 export class ZipCodec {
   readonly #maxDecompressedBytes: number;
+  readonly #maxTotalDecompressedBytes: number | undefined;
 
-  constructor(options: { maxDecompressedBytes?: number } = {}) {
+  constructor(options: { maxDecompressedBytes?: number; maxTotalDecompressedBytes?: number } = {}) {
     this.#maxDecompressedBytes = options.maxDecompressedBytes ?? MAX_DECOMPRESSED_BYTES;
+    this.#maxTotalDecompressedBytes = options.maxTotalDecompressedBytes;
   }
 
   /** Parse a complete ZIP byte buffer into lazy-loaded archive entries. */
   parse(bytes: Uint8Array): LoadedArchiveEntry[] {
     const maxDecompressedBytes = this.#maxDecompressedBytes;
+    const maxTotalExtractBytes = this.#maxTotalDecompressedBytes ?? maxDecompressedBytes;
+    const maxTotalParsedBytes = this.#maxTotalDecompressedBytes ?? MAX_TOTAL_DECOMPRESSED_BYTES;
     const entries: LoadedArchiveEntry[] = [];
+    const localRanges: Array<{ start: number; end: number; name: string }> = [];
+    let totalDeclaredBytes = 0;
+    let totalExtractedBytes = 0;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     function ensureRange(offset: number, length: number, label: string): void {
       if (offset < 0 || length < 0 || offset + length > bytes.byteLength) {
@@ -282,7 +290,16 @@ export class ZipCodec {
       }
       const dataOffset = localOffset + 30 + localNameLength + localExtraLength;
       ensureRange(dataOffset, compressedSize, `local file data for '${name}'`);
-      const compressed = bytes.slice(dataOffset, dataOffset + compressedSize);
+      const localEnd = dataOffset + compressedSize;
+      localRanges.push({ start: localOffset, end: localEnd, name });
+      totalDeclaredBytes += size;
+      if (totalDeclaredBytes > maxTotalParsedBytes) {
+        throw new Error(
+          `Invalid zip archive: cumulative uncompressed size (${totalDeclaredBytes} bytes) ` +
+            `exceeds the ${maxTotalParsedBytes}-byte limit`,
+        );
+      }
+      const compressed = bytes.subarray(dataOffset, localEnd);
       const kind: ArchiveKind =
         name.endsWith('/') || ((externalAttrs >>> 16) & 61440) === 16384 ? 'directory' : 'file';
       entries.push({
@@ -305,13 +322,19 @@ export class ZipCodec {
                   `exceeding the ${maxDecompressedBytes}-byte limit`,
               );
             }
+            if (size > maxTotalExtractBytes - totalExtractedBytes) {
+              throw new Error(
+                `Archive extraction exceeds the ${maxTotalExtractBytes}-byte cumulative limit`,
+              );
+            }
             if (compressedSize !== size) {
               throw new Error(`Invalid zip archive: size mismatch for '${name}'`);
             }
             if (crc32(compressed) !== crc) {
               throw new Error(`Invalid zip archive: CRC mismatch for '${name}'`);
             }
-            return compressed;
+            totalExtractedBytes += size;
+            return compressed.slice();
           }
           if (method === ZIP_METHOD_DEFLATE) {
             if (size > maxDecompressedBytes) {
@@ -320,11 +343,17 @@ export class ZipCodec {
                   `exceeding the ${maxDecompressedBytes}-byte limit`,
               );
             }
+            const remainingBudget = maxTotalExtractBytes - totalExtractedBytes;
+            if (size > remainingBudget) {
+              throw new Error(
+                `Archive extraction exceeds the ${maxTotalExtractBytes}-byte cumulative limit`,
+              );
+            }
             let decompressed: Uint8Array;
             try {
               decompressed = decompress(compressed, {
                 format: 'deflate-raw',
-                maxOutputBytes: maxDecompressedBytes,
+                maxOutputBytes: Math.min(maxDecompressedBytes, remainingBudget),
                 expectedOutputBytes: size,
               });
             } catch (error) {
@@ -334,12 +363,28 @@ export class ZipCodec {
             if (crc32(decompressed) !== crc) {
               throw new Error(`Invalid zip archive: CRC mismatch for '${name}'`);
             }
+            totalExtractedBytes += decompressed.byteLength;
             return decompressed;
           }
           throw new Error(`Unsupported zip compression method ${method}`);
         },
       });
       offset += 46 + nameLength + extraLength + commentLength;
+    }
+    const centralEnd = offset;
+    localRanges.sort((a, b) => a.start - b.start);
+    for (let i = 0; i < localRanges.length; i++) {
+      const current = localRanges[i]!;
+      if (current.start < centralEnd && current.end > centralOffset) {
+        throw new Error(
+          `Invalid zip archive: local entry '${current.name}' overlaps central directory`,
+        );
+      }
+      if (i > 0 && current.start < localRanges[i - 1]!.end) {
+        throw new Error(
+          `Invalid zip archive: overlapping entries '${localRanges[i - 1]!.name}' and '${current.name}'`,
+        );
+      }
     }
     return entries;
   }

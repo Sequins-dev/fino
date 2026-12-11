@@ -80,13 +80,13 @@ export function parseIpv6(input: string): Uint8Array | null {
   const text = stripIpv6Brackets(input).replace(/%.*$/, '');
   const halves = text.split('::');
   if (halves.length > 2) return null;
-  const groups = (half: string): number[] | null => {
+  const groups = (half: string, allowIpv4: boolean): number[] | null => {
     if (half === '') return [];
     const out: number[] = [];
     const pieces = half.split(':');
     for (let i = 0; i < pieces.length; i++) {
       const piece = pieces[i]!;
-      if (i === pieces.length - 1 && piece.includes('.')) {
+      if (allowIpv4 && i === pieces.length - 1 && piece.includes('.')) {
         const v4 = parseIpv4(piece);
         if (v4 === null) return null;
         out.push((v4[0]! << 8) | v4[1]!, (v4[2]! << 8) | v4[3]!);
@@ -98,8 +98,9 @@ export function parseIpv6(input: string): Uint8Array | null {
     }
     return out;
   };
-  const head = groups(halves[0]!);
-  const tail = halves.length === 2 ? groups(halves[1]!) : [];
+  const hasCompression = halves.length === 2;
+  const head = groups(halves[0]!, !hasCompression);
+  const tail = hasCompression ? groups(halves[1]!, true) : [];
   if (head === null || tail === null) return null;
   const missing = 8 - head.length - tail.length;
   if (halves.length === 2 ? missing < 1 : missing !== 0) return null;

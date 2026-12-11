@@ -8,6 +8,7 @@
  * @internal
  */
 import { parseCookieHeader, sealCookie, serializeCookie, unsealCookie } from 'fino:security/cookie';
+import { timingSafeEqualString } from '../../security/encoding.ts';
 
 /** Minimal request shape accepted by web-UI security helpers. */
 export interface SecurityRequestLike {
@@ -36,12 +37,12 @@ export function readRequestHeader(request: SecurityRequestLike, name: string): s
 /**
  * Verify that a mutating browser request originates from the same origin.
  *
- * Rejects cross-site Fetch Metadata (`Sec-Fetch-Site` other than `same-origin`,
- * `same-site`, or `none`) and mismatched or malformed `Origin` headers.
+ * Rejects Fetch Metadata (`Sec-Fetch-Site`) other than `'same-origin'` and
+ * mismatched or malformed `Origin` headers.
  */
 export function verifyRequestOrigin(request: SecurityRequestLike): boolean {
   const site = readRequestHeader(request, 'sec-fetch-site');
-  if (site !== null && site !== 'same-origin' && site !== 'same-site' && site !== 'none') {
+  if (site !== null && site !== 'same-origin') {
     return false;
   }
   const origin = readRequestHeader(request, 'origin');
@@ -51,6 +52,15 @@ export function verifyRequestOrigin(request: SecurityRequestLike): boolean {
   } catch {
     return false;
   }
+}
+
+/** Whether `request` arrived over HTTPS (by URL scheme or `X-Forwarded-Proto`). */
+export function isHttpsRequest(request: SecurityRequestLike): boolean {
+  try {
+    if (new URL(request.url).protocol === 'https:') return true;
+  } catch {}
+  const forwarded = readRequestHeader(request, 'x-forwarded-proto');
+  return forwarded !== null && forwarded.split(',')[0]?.trim().toLowerCase() === 'https';
 }
 
 /** Return a 403 `Response` when `request` fails origin checks, or `null` when allowed. */
@@ -67,11 +77,16 @@ export function createCsrfToken(viewId: string, nonce: string, secret: string): 
 }
 
 /** Serialize an HttpOnly SameSite=Lax CSRF cookie header value. */
-export function serializeCsrfCookie(token: string, cookieName = 'fi_csrf'): string {
+export function serializeCsrfCookie(
+  token: string,
+  cookieName = 'fi_csrf',
+  options?: { secure?: boolean },
+): string {
   return serializeCookie(cookieName, token, {
     path: '/',
     httpOnly: true,
     sameSite: 'Lax',
+    ...(options?.secure ? { secure: true } : {}),
   });
 }
 
@@ -86,7 +101,14 @@ export function verifyCsrfToken(
   cookieName = 'fi_csrf',
 ): boolean {
   const cookies = parseCookieHeader(readRequestHeader(request, 'cookie') ?? '');
-  if (expected.token === '' || cookies[cookieName] !== expected.token) return false;
+  const cookieToken = cookies[cookieName];
+  if (
+    expected.token === '' ||
+    typeof cookieToken !== 'string' ||
+    !timingSafeEqualString(cookieToken, expected.token)
+  ) {
+    return false;
+  }
   const payload = unsealCookie(expected.token, secret);
   if (payload === null) return false;
   try {
@@ -94,7 +116,12 @@ export function verifyCsrfToken(
       viewId?: unknown;
       nonce?: unknown;
     };
-    return parsed.viewId === expected.viewId && parsed.nonce === expected.nonce;
+    return (
+      typeof parsed.viewId === 'string' &&
+      typeof parsed.nonce === 'string' &&
+      timingSafeEqualString(parsed.viewId, expected.viewId) &&
+      timingSafeEqualString(parsed.nonce, expected.nonce)
+    );
   } catch {
     return false;
   }

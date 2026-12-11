@@ -224,6 +224,19 @@ describe('ConnectionPool — cancelling connects in flight', () => {
     t.equal((await waiter).conn, conn);
     t.ok(pool.has('k'), 'its connection is pooled');
   });
+
+  it('closes and does not pool a connect that resolves in the same tick as closeAll', async (t) => {
+    const { pool, make } = fakePool();
+    const gate = deferred<FakeConn>();
+    const waiter = pool.acquire('k', () => gate.promise);
+    const conn = make();
+    // Resolve connect first, then closeAll before the continuation microtask runs.
+    gate.resolve(conn);
+    await pool.closeAll();
+    await t.rejects(() => waiter, /closed while connecting/);
+    t.equal(conn.closed, true, 'resolved connection is closed after closeAll');
+    t.equal(pool.entries().length, 0, 'pool remains empty');
+  });
 });
 
 describe('ConnectionPool — draining and retire', () => {
@@ -385,5 +398,17 @@ describe('Alt-Svc (RFC 7838)', () => {
     t.equal(cache.markBroken(origin, alt), 600);
     now = 1_000;
     t.equal(cache.markBroken(origin, alt), 2_000, 'the next real failure doubles once');
+  });
+
+  it('ignores Alt-Svc alternatives targeting WHATWG blocked ports', (t) => {
+    const parsed = parseAltSvc('h3=":53", h3="127.0.0.1:22", h3=":25", h3=":8443"', origin, 0);
+    t.ok(Array.isArray(parsed), 'returns an array of allowed alternatives');
+    if (Array.isArray(parsed)) {
+      t.equal(parsed.length, 1, 'blocked ports 53, 22, 25 are skipped');
+      t.equal(parsed[0]!.port, 8443, 'safe port 8443 is retained');
+    }
+    const cache = new AltSvcCache({ now: () => 0 });
+    cache.learn(origin, 'h3=":53"');
+    t.equal(cache.lookup(origin), null, 'blocked-port-only Alt-Svc yields no alternative');
   });
 });
