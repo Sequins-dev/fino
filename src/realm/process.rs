@@ -255,6 +255,12 @@ fn abandon_child(pid: libc::pid_t) {
 
 /// Write one length-prefixed `ThreadMessage` to a file descriptor (blocking).
 pub fn write_message(fd: RawFd, msg: &ThreadMessage) -> std::io::Result<()> {
+    if !msg.sab_stores.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SharedArrayBuffer cannot cross process boundaries",
+        ));
+    }
     // Guard against u32 truncation: individual fields and total payload must
     // fit in u32 (4 GiB). Messages this large are pathological but the cast
     // would silently corrupt the framing on the reader side.
@@ -321,6 +327,7 @@ pub fn read_message(fd: RawFd) -> std::io::Result<ThreadMessage> {
         data,
         transfer_stores: stores,
         transfer_ports: Vec::new(),
+        sab_stores: Vec::new(),
     })
 }
 
@@ -550,6 +557,7 @@ pub fn spawn_process_realm(args: SpawnArgs) -> Result<ProcessRealmHandle, String
         data: config_json.into_bytes(),
         transfer_stores: Vec::new(),
         transfer_ports: Vec::new(),
+        sab_stores: Vec::new(),
     };
 
     // Spawn child process.
@@ -780,6 +788,7 @@ pub fn run_process_child(socket_fd: RawFd, config: SpawnConfig) -> Result<(), St
             data,
             transfer_stores: Vec::new(),
             transfer_ports: Vec::new(),
+            sab_stores: Vec::new(),
         };
         let _ = write_message(socket_fd, &sentinel);
     }
@@ -804,6 +813,7 @@ mod tests {
             data: data.to_vec(),
             transfer_stores: Vec::new(),
             transfer_ports: Vec::new(),
+            sab_stores: Vec::new(),
         }
     }
 
@@ -813,6 +823,7 @@ mod tests {
             data: data.to_vec(),
             transfer_stores: stores,
             transfer_ports: Vec::new(),
+            sab_stores: Vec::new(),
         }
     }
 
@@ -985,12 +996,44 @@ mod tests {
             data: b"payload".to_vec(),
             transfer_stores: vec![b"store".to_vec()],
             transfer_ports: Vec::new(),
+            sab_stores: Vec::new(),
         };
         write_message(a, &msg).unwrap();
         let got = read_message(b).unwrap();
         assert_eq!(got.header, vec![1, 4, 9, 16]);
         assert_eq!(got.data, b"payload".to_vec());
         assert_eq!(got.transfer_stores, vec![b"store".to_vec()]);
+        assert!(got.sab_stores.is_empty());
+        unsafe {
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+
+    #[test]
+    fn write_message_rejects_shared_array_buffer_stores() {
+        crate::runtime::init_v8();
+        let mut isolate = v8::Isolate::new(
+            v8::CreateParams::default()
+                .array_buffer_allocator(crate::runtime::shared_allocator().clone()),
+        );
+        let bs = {
+            v8::scope!(let scope, &mut isolate);
+            let ctx = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, ctx);
+            let sab = v8::SharedArrayBuffer::new(scope, 8).unwrap();
+            crate::realm::serializer::SendSyncBs(sab.get_backing_store())
+        };
+        let (a, b) = socketpair_fds();
+        let msg = ThreadMessage {
+            header: Vec::new(),
+            data: b"sab".to_vec(),
+            transfer_stores: Vec::new(),
+            transfer_ports: Vec::new(),
+            sab_stores: vec![bs],
+        };
+        let err = write_message(a, &msg).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         unsafe {
             libc::close(a);
             libc::close(b);

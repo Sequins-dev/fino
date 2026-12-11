@@ -365,6 +365,7 @@ fn sandbox_port_send(
         args.get(2),
         args.get(3),
         args.get(4),
+        args.get(5),
     ) else {
         return;
     };
@@ -566,9 +567,20 @@ fn process_port_send(
         args.get(2),
         args.get(3),
         v8::undefined(scope).into(),
+        v8::undefined(scope).into(),
     ) else {
         return;
     };
+    // Process realms cannot share SharedArrayBuffer backing stores across OS processes.
+    if let Ok(sabs) = v8::Local::<v8::Array>::try_from(args.get(4))
+        && sabs.length() > 0
+    {
+        crate::v8util::throw_type_error(
+            scope,
+            "processPortSend: SharedArrayBuffer cannot be sent across process boundaries",
+        );
+        return;
+    }
     // Process realms do not support port transfer.
     message.transfer_ports = Vec::new();
     let transport = {

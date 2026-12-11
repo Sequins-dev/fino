@@ -40,6 +40,7 @@ use v8::fast_api::{
 use super::SymbolData;
 use super::library::FfiSymbol;
 use super::types::{NativeType, NativeValue};
+use crate::v8util;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastCallKind {
@@ -48,20 +49,59 @@ pub enum FastCallKind {
     Pointer,
 }
 
+/// Owned heap allocations backing a V8 Fast API overload table.
+///
+/// V8 retains raw pointers into `overloads`, `cfi`, and `arg_infos` for the
+/// lifetime of the owning Isolate. Reclaimed via `Drop` only after V8 Isolate
+/// disposal completes.
+pub struct FastCallMetadata {
+    overloads: *mut [CFunction; 1],
+    cfi: *mut CFunctionInfo,
+    arg_infos: *mut [CTypeInfo],
+}
+
+// SAFETY: Exclusively owned and dropped only after the owning V8 Isolate is
+// disposed, so no V8 thread can access these pointers concurrently.
+unsafe impl Send for FastCallMetadata {}
+
+impl FastCallMetadata {
+    /// Return a slice reference valid for the lifetime of the owning Isolate.
+    ///
+    /// # Safety
+    /// The `FastCallMetadata` must not be dropped until after the V8 Isolate
+    /// referencing these overloads has been disposed.
+    pub unsafe fn overloads(&self) -> &'static [CFunction] {
+        unsafe { &*self.overloads }
+    }
+}
+
+impl Drop for FastCallMetadata {
+    fn drop(&mut self) {
+        // SAFETY: Drop in reverse dependency order (`overloads` -> `cfi` ->
+        // `arg_infos`). All three came from `Box::into_raw` in
+        // `build_fast_cfunction`.
+        unsafe {
+            drop(Box::from_raw(self.overloads));
+            drop(Box::from_raw(self.cfi));
+            drop(Box::from_raw(self.arg_infos));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Build a `CFunction` for `sym` if it is fast-eligible.
-///
-/// The returned `CFunction` references leaked `CFunctionInfo` and `CTypeInfo`
-/// data that lives for the process lifetime — same lifetime policy as the
-/// `SymbolData` itself (leaked via `Box::into_raw`).
-pub fn build_fast_cfunction(sym: &FfiSymbol) -> Option<CFunction> {
+/// Build owned Fast API metadata (`CFunction`, `CFunctionInfo`, `[CTypeInfo]`)
+/// for `sym` if it is fast-eligible.
+pub fn build_fast_cfunction(sym: &FfiSymbol) -> Option<FastCallMetadata> {
     let arity = sym.param_types.len();
     if matches!(sym.fast_call_kind, FastCallKind::None) || arity > 16 {
         return None;
     }
+
+    let is_void = sym.result_type == NativeType::Void;
+    let trampoline = select_trampoline(arity, is_void)?;
 
     // Build CTypeInfo slice: [V8Value(recv), ...params..., CallbackOptions]
     let mut arg_infos: Vec<CTypeInfo> = Vec::with_capacity(arity + 2);
@@ -71,19 +111,25 @@ pub fn build_fast_cfunction(sym: &FfiSymbol) -> Option<CFunction> {
     }
     arg_infos.push(Type::CallbackOptions.as_info());
 
-    let arg_infos_slice: &'static [CTypeInfo] = Box::leak(arg_infos.into_boxed_slice());
-
+    let arg_infos_ptr: *mut [CTypeInfo] = Box::into_raw(arg_infos.into_boxed_slice());
     let ret_info = native_to_ctype(&sym.result_type);
-    let cfi: &'static CFunctionInfo = Box::leak(Box::new(CFunctionInfo::new(
+    // SAFETY: `arg_infos_ptr` stays valid until `FastCallMetadata::drop` runs
+    // after V8 Isolate disposal, after `cfi_ptr` is dropped.
+    let cfi_ptr: *mut CFunctionInfo = Box::into_raw(Box::new(CFunctionInfo::new(
         ret_info,
-        arg_infos_slice,
+        unsafe { &*arg_infos_ptr },
         int64_representation(&sym.result_type),
     )));
+    // SAFETY: `cfi_ptr` stays valid until `FastCallMetadata::drop` runs after
+    // V8 Isolate disposal, after `overloads_ptr` is dropped.
+    let overloads_ptr: *mut [CFunction; 1] =
+        Box::into_raw(Box::new([CFunction::new(trampoline, unsafe { &*cfi_ptr })]));
 
-    let is_void = sym.result_type == NativeType::Void;
-    let trampoline = select_trampoline(arity, is_void)?;
-
-    Some(CFunction::new(trampoline, cfi))
+    Some(FastCallMetadata {
+        overloads: overloads_ptr,
+        cfi: cfi_ptr,
+        arg_infos: arg_infos_ptr,
+    })
 }
 
 /// How V8 represents 64-bit integers crossing this fast call.
@@ -211,6 +257,18 @@ unsafe fn get_symbol_data(opts: *mut FastApiCallbackOptions) -> &'static SymbolD
     unsafe { &*(ext.value() as *const SymbolData) }
 }
 
+#[cold]
+unsafe fn throw_fast_type_error(opts: *mut FastApiCallbackOptions, msg: &str) {
+    v8::callback_scope!(unsafe let scope, unsafe { &*opts });
+    v8util::throw_type_error(scope, msg);
+}
+
+#[cold]
+unsafe fn throw_fast_error(opts: *mut FastApiCallbackOptions, msg: &str) {
+    v8::callback_scope!(unsafe let scope, unsafe { &*opts });
+    v8util::throw_error(scope, msg);
+}
+
 /// Extract a C pointer from a raw `u64` that V8 passed as `Type::V8Value`.
 ///
 /// Used for `NativeType::Buffer` params: extracts the address of the
@@ -220,26 +278,26 @@ unsafe fn get_symbol_data(opts: *mut FastApiCallbackOptions) -> &'static SymbolD
 /// # Safety
 /// `raw` must be a valid `v8::Local<v8::Value>` as passed by V8's JIT.
 #[inline(always)]
-unsafe fn v8value_to_ptr(raw: u64) -> *mut c_void {
+unsafe fn v8value_to_ptr(raw: u64) -> Result<*mut c_void, &'static str> {
     // SAFETY: V8 guarantees `raw` is a valid in-heap Local<Value> pointer
     // for the duration of this call.
     let local: v8::Local<v8::Value> = unsafe { std::mem::transmute(raw) };
     if local.is_null_or_undefined() {
-        return std::ptr::null_mut();
+        return Ok(std::ptr::null_mut());
     }
     // Check ArrayBufferView first: the common case is a TypedArray (e.g. Uint8Array),
     // so checking ArrayBuffer first would always fail, wasting an out-of-line V8 call.
     // ArrayBufferView::data() includes byteOffset — no scope required.
     if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(local) {
-        return abv.data();
+        return Ok(abv.data());
     }
     if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(local) {
-        return ab
+        return Ok(ab
             .data()
             .map(|p| p.as_ptr())
-            .unwrap_or(std::ptr::null_mut());
+            .unwrap_or(std::ptr::null_mut()));
     }
-    std::ptr::null_mut()
+    Err("Expected an ArrayBuffer or TypedArray for 'buffer' argument")
 }
 
 /// Read the *contents* of an 8-byte pointer buffer passed as `Type::V8Value`.
@@ -251,26 +309,33 @@ unsafe fn v8value_to_ptr(raw: u64) -> *mut c_void {
 /// # Safety
 /// `raw` must be a valid `v8::Local<v8::Value>` as passed by V8's JIT.
 #[inline(always)]
-unsafe fn v8value_to_ptr_contents(raw: u64) -> *mut c_void {
+unsafe fn v8value_to_ptr_contents(raw: u64) -> Result<*mut c_void, &'static str> {
     let local: v8::Local<v8::Value> = unsafe { std::mem::transmute(raw) };
     if local.is_null_or_undefined() {
-        return std::ptr::null_mut();
+        return Ok(std::ptr::null_mut());
     }
-    // ArrayBuffer: read the first 8 bytes as a u64 address.
+    // ArrayBuffer: verify at least 8 bytes are readable before reading u64.
     if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(local) {
-        if let Some(data) = ab.data() {
-            return unsafe { std::ptr::read_unaligned(data.as_ptr() as *const *mut c_void) };
+        if ab.byte_length() < 8 {
+            return Err("Pointer buffer must be at least 8 bytes");
         }
-        return std::ptr::null_mut();
+        if let Some(data) = ab.data() {
+            return Ok(unsafe { std::ptr::read_unaligned(data.as_ptr() as *const *mut c_void) });
+        }
+        return Err("Pointer buffer must be at least 8 bytes");
     }
-    // ArrayBufferView: data() applies byteOffset, then read 8 bytes.
+    // ArrayBufferView: verify at least 8 bytes are readable before reading u64.
     if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(local) {
+        if abv.byte_length() < 8 {
+            return Err("Pointer buffer must be at least 8 bytes");
+        }
         let p = abv.data();
         if !p.is_null() {
-            return unsafe { std::ptr::read_unaligned(p as *const *mut c_void) };
+            return Ok(unsafe { std::ptr::read_unaligned(p as *const *mut c_void) });
         }
+        return Err("Pointer buffer must be at least 8 bytes");
     }
-    std::ptr::null_mut()
+    Err("Expected a pointer buffer (ArrayBuffer) or null")
 }
 
 /// Dispatch through the symbol's native code pointer without libffi.
@@ -283,12 +348,30 @@ unsafe fn v8value_to_ptr_contents(raw: u64) -> *mut c_void {
 /// symbols never have float params, so the GPR-only calling convention holds.
 ///
 /// # Safety
-/// `sym` must be a valid, live `FfiSymbol` with a correct `code_ptr`.
+/// `sym_data` must be a valid, live `SymbolData` with a correct `code_ptr`.
 #[inline(always)]
-unsafe fn fast_dispatch(sym: &FfiSymbol, args: &[u64]) -> u64 {
+unsafe fn fast_dispatch(
+    sym_data: &SymbolData,
+    args: &[u64],
+    opts: *mut FastApiCallbackOptions,
+) -> u64 {
+    let _lib_guard = match sym_data.lib_owner.acquire() {
+        Ok(guard) => guard,
+        Err(msg) => {
+            unsafe { throw_fast_error(opts, msg) };
+            return 0;
+        }
+    };
+    let sym = &sym_data.symbol;
     let r = match sym.fast_call_kind {
         FastCallKind::Scalar => unsafe { fast_dispatch_scalar(sym, args) },
-        FastCallKind::Pointer => unsafe { fast_dispatch_pointer(sym, args) },
+        FastCallKind::Pointer => match unsafe { fast_dispatch_pointer(sym, args) } {
+            Ok(v) => v,
+            Err(msg) => {
+                unsafe { throw_fast_type_error(opts, msg) };
+                return 0;
+            }
+        },
         FastCallKind::None => 0,
     };
 
@@ -317,20 +400,20 @@ unsafe fn fast_dispatch_scalar(sym: &FfiSymbol, args: &[u64]) -> u64 {
 }
 
 #[inline(always)]
-unsafe fn fast_dispatch_pointer(sym: &FfiSymbol, args: &[u64]) -> u64 {
+unsafe fn fast_dispatch_pointer(sym: &FfiSymbol, args: &[u64]) -> Result<u64, &'static str> {
     let n = args.len();
     let mut raw = [0u64; 16];
     for i in 0..n {
         raw[i] = match sym.param_types[i] {
-            NativeType::Buffer => (unsafe { v8value_to_ptr(args[i]) }) as u64,
+            NativeType::Buffer => (unsafe { v8value_to_ptr(args[i])? }) as u64,
             NativeType::Pointer | NativeType::IgnoredPointer => {
-                (unsafe { v8value_to_ptr_contents(args[i]) }) as u64
+                (unsafe { v8value_to_ptr_contents(args[i])? }) as u64
             }
             _ => args[i],
         };
     }
 
-    unsafe { call_direct(sym.code_ptr.0, &raw[..n]) }
+    Ok(unsafe { call_direct(sym.code_ptr.0, &raw[..n]) })
 }
 
 #[inline(always)]
@@ -592,7 +675,7 @@ macro_rules! trampoline {
             opts: *mut FastApiCallbackOptions,
         ) -> u64 {
             let sym_data = unsafe { get_symbol_data(opts) };
-            unsafe { fast_dispatch(&sym_data.symbol, &[$($param,)*]) }
+            unsafe { fast_dispatch(sym_data, &[$($param,)*], opts) }
         }
     };
 }
@@ -707,7 +790,7 @@ macro_rules! trampoline_void {
             opts: *mut FastApiCallbackOptions,
         ) {
             let sym_data = unsafe { get_symbol_data(opts) };
-            unsafe { fast_dispatch(&sym_data.symbol, &[$($param,)*]); }
+            unsafe { fast_dispatch(sym_data, &[$($param,)*], opts); }
         }
     };
 }
@@ -822,3 +905,25 @@ trampoline_void!(
     a14,
     a15
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libffi::middle::CodePtr;
+
+    #[test]
+    fn fast_call_metadata_builds_and_drops_cleanly() {
+        let sym = FfiSymbol::new(
+            CodePtr::from_ptr(std::ptr::null()),
+            vec![NativeType::I32, NativeType::Pointer],
+            NativeType::USize,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let meta = build_fast_cfunction(&sym).expect("fast-eligible symbol should build metadata");
+        assert_eq!(unsafe { meta.overloads() }.len(), 1);
+        drop(meta);
+    }
+}

@@ -254,7 +254,19 @@ fn copy_from(
     let Some(ptr) = from_js(scope, args.get(0)) else {
         return;
     };
-    let len = args.get(1).integer_value(scope).unwrap_or(0) as usize;
+    if ptr.is_null() {
+        v8util::throw_type_error(scope, "Pointer.copyFrom: pointer must not be null");
+        return;
+    }
+    let Some(raw_len) = args.get(1).integer_value(scope) else {
+        v8util::throw_type_error(scope, "Pointer.copyFrom: length must be an integer");
+        return;
+    };
+    if raw_len < 0 {
+        v8util::throw_type_error(scope, "Pointer.copyFrom: length must be non-negative");
+        return;
+    }
+    let len = raw_len as usize;
     if len == 0 {
         let ab = v8::ArrayBuffer::new(scope, 0);
         if let Some(ta) = v8::Uint8Array::new(scope, ab, 0, 0) {
@@ -265,8 +277,8 @@ fn copy_from(
     let ab = v8::ArrayBuffer::new(scope, len);
     let bs = ab.get_backing_store();
     if let Some(dst) = bs.data() {
-        // SAFETY: ptr is a valid C pointer, dst points to freshly-allocated
-        // ArrayBuffer backing store. No aliasing.
+        // SAFETY: ptr is non-null and len is validated non-negative; dst points
+        // to freshly-allocated ArrayBuffer backing store. No aliasing.
         unsafe {
             std::ptr::copy_nonoverlapping(ptr as *const u8, dst.as_ptr() as *mut u8, len);
         }
@@ -407,8 +419,15 @@ fn ptr_offset(
     let Some(ptr) = from_js(scope, args.get(0)) else {
         return;
     };
-    let bytes = args.get(1).integer_value(scope).unwrap_or(0) as usize;
-    let new_ptr = unsafe { (ptr as *mut u8).add(bytes) as *mut c_void };
+    if ptr.is_null() {
+        v8util::throw_type_error(scope, "Pointer.offset: pointer must not be null");
+        return;
+    }
+    let Some(bytes) = args.get(1).integer_value(scope) else {
+        v8util::throw_type_error(scope, "Pointer.offset: byte offset must be an integer");
+        return;
+    };
+    let new_ptr = (ptr as *mut u8).wrapping_offset(bytes as isize) as *mut c_void;
     rv.set(into_js(scope, new_ptr));
 }
 
@@ -459,12 +478,29 @@ fn ptr_of(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
                 );
                 return;
             };
-        let byte_off = args.get(2).integer_value(scope).unwrap_or(0) as usize;
-        if dest_len < byte_off + 8 {
+        let off_arg = args.get(2);
+        let raw_off = if off_arg.is_undefined() {
+            0i64
+        } else {
+            match off_arg.integer_value(scope) {
+                Some(n) => n,
+                None => {
+                    v8util::throw_type_error(scope, "Pointer.of: byteOffset must be an integer");
+                    return;
+                }
+            }
+        };
+        if raw_off < 0 {
+            v8util::throw_type_error(scope, "Pointer.of: byteOffset must be non-negative");
+            return;
+        }
+        let byte_off = raw_off as usize;
+        if dest_base.is_null() || byte_off.checked_add(8).is_none_or(|end| end > dest_len) {
             v8util::throw_type_error(scope, "Pointer.of: dest too small");
             return;
         }
-        // SAFETY: bounds checked above; dest is pinned for the call duration.
+        // SAFETY: dest_base is non-null and [byte_off, byte_off + 8) is within
+        // dest_len; dest is pinned for the call duration.
         unsafe { std::ptr::write_unaligned(dest_base.add(byte_off) as *mut u64, src_ptr) };
         return; // return undefined
     }
@@ -606,8 +642,27 @@ fn ptr_and_offset(
     args: &v8::FunctionCallbackArguments,
 ) -> Option<(*mut u8, usize)> {
     let ptr = from_js(scope, args.get(0))? as *mut u8;
-    let off = args.get(1).integer_value(scope).unwrap_or(0) as usize;
-    Some((ptr, off))
+    if ptr.is_null() {
+        v8util::throw_type_error(scope, "Pointer: pointer must not be null");
+        return None;
+    }
+    let off_arg = args.get(1);
+    let raw_off = if off_arg.is_undefined() {
+        0i64
+    } else {
+        match off_arg.integer_value(scope) {
+            Some(n) => n,
+            None => {
+                v8util::throw_type_error(scope, "Pointer: offset must be an integer");
+                return None;
+            }
+        }
+    };
+    if raw_off < 0 {
+        v8util::throw_type_error(scope, "Pointer: offset must be non-negative");
+        return None;
+    }
+    Some((ptr, raw_off as usize))
 }
 
 fn val_to_i128(scope: &mut v8::PinScope, val: v8::Local<v8::Value>) -> i128 {

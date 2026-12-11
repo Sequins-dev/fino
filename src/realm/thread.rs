@@ -51,6 +51,7 @@ pub struct ThreadMessage {
     pub data: Vec<u8>,
     pub transfer_stores: Vec<Vec<u8>>,
     pub transfer_ports: Vec<TransferredPortInfo>,
+    pub sab_stores: Vec<super::serializer::SendSyncBs>,
 }
 
 /// Clear a non-blocking wake pipe before draining its associated queue.
@@ -275,6 +276,7 @@ fn native_send(
         args.get(1),
         args.get(2),
         args.get(3),
+        args.get(4),
     ) else {
         return;
     };
@@ -285,6 +287,14 @@ fn native_send(
         let st = state_rc.borrow();
         (st.channel_tx.clone(), st.wake_write_fd)
     };
+
+    if !msg.sab_stores.is_empty() && maybe_wake_write.is_none() {
+        crate::v8util::throw_type_error(
+            scope,
+            "nativeSend: SharedArrayBuffer cannot be sent across process boundaries",
+        );
+        return;
+    }
 
     if let Some(tx) = maybe_tx {
         let _ = tx.send(msg);

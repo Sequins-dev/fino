@@ -526,3 +526,88 @@ fn signals_target_only_the_worker_that_can_act() {
     // A resident is still woken even when it is the only worker left.
     assert_eq!(inner.wake_target(9), Some(worker_b));
 }
+
+#[test]
+fn drive_slice_does_not_hold_state_borrow_across_scheduler_polling_fn() {
+    use super::workload::{Slice, Workload, activate, deactivate, drive_slice, drop_workload};
+    crate::runtime::init_v8();
+    let params = v8::CreateParams::default()
+        .array_buffer_allocator(crate::runtime::shared_allocator().clone());
+    let mut isolate = crate::v8_isolate_group::new_isolate(params);
+    isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+
+    let (context_global, state_rc, module_global) = {
+        v8::scope!(let isolate_scope, &mut isolate);
+        let queue = v8::MicrotaskQueue::new(isolate_scope, v8::MicrotasksPolicy::Explicit);
+        let context = v8::Context::new(
+            isolate_scope,
+            v8::ContextOptions {
+                microtask_queue: Some((&*queue as *const v8::MicrotaskQueue).cast_mut()),
+                ..Default::default()
+            },
+        );
+        let scope = &mut v8::ContextScope::new(isolate_scope, context);
+        let env = crate::state::ProcessEnv {
+            root: std::env::current_dir().unwrap(),
+            args: Vec::new(),
+            env_vars: std::collections::HashMap::new(),
+            exec_path: String::new(),
+        };
+        let mut state = crate::state::FinoState::new_root(env, None, queue, Vec::new());
+
+        fn step_zero(
+            scope: &mut v8::PinScope,
+            _args: v8::FunctionCallbackArguments,
+            mut rv: v8::ReturnValue,
+        ) {
+            rv.set(v8::Number::new(scope, 0.0).into());
+        }
+
+        fn polling_mutates_state(
+            scope: &mut v8::PinScope,
+            _args: v8::FunctionCallbackArguments,
+            mut rv: v8::ReturnValue,
+        ) {
+            // Re-entrantly borrowing FinoState mutably would panic if
+            // drive_slice held workload.state.borrow() across the call.
+            let state_rc = crate::state::get_state(scope);
+            let mut st = state_rc.borrow_mut();
+            st.bootstrapping = false;
+            rv.set(v8::Boolean::new(scope, true).into());
+        }
+
+        let step_fn = v8::Function::new(scope, step_zero).unwrap();
+        let polling_fn = v8::Function::new(scope, polling_mutates_state).unwrap();
+        state.loop_step_fn = Some(v8::Global::new(scope, step_fn));
+        state.scheduler_polling_fn = Some(v8::Global::new(scope, polling_fn));
+        let state_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
+        scope.set_slot(std::rc::Rc::clone(&state_rc));
+        let module =
+            crate::loader::compile_builtin_module(scope, "export {};", "internal:test-l3", None)
+                .unwrap();
+        (
+            v8::Global::new(scope, context),
+            state_rc,
+            v8::Global::new(scope, module),
+        )
+    };
+
+    let shared_isolate = unsafe { isolate.try_into_shared() }.unwrap();
+    let owner = next_owner();
+    let mut workload = Workload {
+        owner,
+        context: context_global,
+        state: state_rc,
+        _module: module_global,
+        isolate: shared_isolate,
+        async_state: Some(crate::async_rt::new_state()),
+        scheduled: None,
+        port_fds: None,
+    };
+    let pool = PoolShared::new();
+    let mut active = activate(&mut workload);
+    let slice = drive_slice(&mut workload, &mut active, &pool).expect("drive_slice must not panic");
+    deactivate(&mut workload, active);
+    assert!(matches!(slice, Slice::Quiescent { polling: true }));
+    drop_workload(workload);
+}

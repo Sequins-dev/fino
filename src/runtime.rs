@@ -81,7 +81,18 @@ pub fn run(process_env: ProcessEnv) -> Result<(), String> {
     params = params.heap_limits(0, 1 << 30);
     params = params.array_buffer_allocator(shared_allocator());
 
-    let isolate = &mut v8::Isolate::new(params);
+    struct AsyncStateShutdownGuard;
+    impl Drop for AsyncStateShutdownGuard {
+        fn drop(&mut self) {
+            crate::async_rt::shutdown();
+        }
+    }
+
+    // Declared before `isolate` so V8 Isolate disposal finishes before
+    // `async_rt::shutdown()` runs native owners and post-dispose cleanups.
+    let _async_shutdown = AsyncStateShutdownGuard;
+    let mut owned_isolate = v8::Isolate::new(params);
+    let isolate = &mut owned_isolate;
 
     // Initialise per-isolate async state (executor + blocking pool wake pipe).
     crate::async_rt::init();

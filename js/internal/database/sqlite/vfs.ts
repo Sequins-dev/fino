@@ -85,7 +85,7 @@
  *
  * @internal
  */
-import { FfiCallback, Pointer } from 'fino:ffi';
+import { FfiCallback, FfiResource, Pointer } from 'fino:ffi';
 import { MemoryFileSystem } from 'fino:file/memory';
 import type { FileSystem, FileHandle } from 'internal:file/provider';
 import {
@@ -322,6 +322,16 @@ export class FinoVFS {
   readonly #callbacks: Array<{
     close(): void;
   }> = [];
+  /**
+   * Native ownership handle that invokes `sqlite3_vfs_unregister` and keeps
+   * `#vfsBuf`, `#nameBuf`, and `#ioMethodsBuf` pinned until unregistration
+   * completes (including on unexpected Realm teardown).
+   *
+   * @internal
+   */
+  #registration: {
+    close(): void;
+  } | null = null;
   // Map from numeric file ID to the open file state.
   /**
    * Open files keyed by the numeric ID stored at byte 8 of each `sqlite3_file`.
@@ -894,11 +904,18 @@ export class FinoVFS {
         parameters: ['pointer', 'pointer', 'i32', 'pointer'],
         result: 'i32',
       },
-      (_pVfs: ArrayBuffer, zName: ArrayBuffer, _nOut: number, zOut: ArrayBuffer) => {
+      (_pVfs: ArrayBuffer, zName: ArrayBuffer, nOut: number, zOut: ArrayBuffer | null) => {
+        if (nOut <= 0 || zOut === null) return SQLITE_CANTOPEN;
         const enc = new TextEncoder().encode(readCStr(zName));
-        const limit = Math.min(enc.length, MX_PATHNAME - 1);
-        for (let i = 0; i < limit; i++) Pointer.writeU8(zOut, i, enc[i]!);
-        Pointer.writeU8(zOut, limit, 0);
+        const maxBytes = Math.min(nOut, MX_PATHNAME) - 1;
+        if (enc.length > maxBytes) {
+          const limit = Math.max(0, maxBytes);
+          for (let i = 0; i < limit; i++) Pointer.writeU8(zOut, i, enc[i]!);
+          Pointer.writeU8(zOut, limit, 0);
+          return SQLITE_CANTOPEN;
+        }
+        for (let i = 0; i < enc.length; i++) Pointer.writeU8(zOut, i, enc[i]!);
+        Pointer.writeU8(zOut, enc.length, 0);
         return SQLITE_OK;
       },
     );
@@ -907,7 +924,8 @@ export class FinoVFS {
         parameters: ['pointer', 'i32', 'pointer'],
         result: 'i32',
       },
-      (_pVfs: ArrayBuffer, nByte: number, zOut: ArrayBuffer) => {
+      (_pVfs: ArrayBuffer, nByte: number, zOut: ArrayBuffer | null) => {
+        if (nByte <= 0 || zOut === null) return 0;
         const bytes = new Uint8Array(nByte);
         crypto.getRandomValues(bytes);
         Pointer.copyTo(zOut, bytes);
@@ -1007,10 +1025,23 @@ export class FinoVFS {
    * ```
    */
   register(makeDflt = false): void {
+    if (this.#callbacks.length === 0) {
+      throw new Error('FinoVFS has already been unregistered');
+    }
     const sq = requireSqlite();
     const ptr = Pointer.of(new Uint8Array(this.#vfsBuf));
     const rc = sq.symbols.sqlite3_vfs_register(ptr, makeDflt ? 1 : 0) as number;
     if (rc !== SQLITE_OK) throw new Error(`sqlite3_vfs_register failed: ${rc}`);
+    // Bind sqlite3_vfs_unregister to Realm teardown and pin the backing buffers
+    // so an exiting or force-terminated Realm unlinks itself from SQLite's
+    // global vfsList before #vfsBuf, #nameBuf, or any FfiCallback is released.
+    if (this.#registration === null) {
+      this.#registration = new FfiResource(ptr, sq.pointers.sqlite3_vfs_unregister, [
+        this.#vfsBuf,
+        this.#nameBuf,
+        this.#ioMethodsBuf,
+      ]);
+    }
     REGISTERED_VFS.add(this);
   }
   /**
@@ -1027,9 +1058,10 @@ export class FinoVFS {
    * ```
    */
   unregister(): void {
-    const sq = requireSqlite();
-    const ptr = Pointer.of(new Uint8Array(this.#vfsBuf));
-    sq.symbols.sqlite3_vfs_unregister(ptr);
+    if (this.#registration !== null) {
+      this.#registration.close();
+      this.#registration = null;
+    }
     for (const cb of this.#callbacks) cb.close();
     this.#callbacks.length = 0;
     REGISTERED_VFS.delete(this);

@@ -674,13 +674,13 @@ mod lifetime_tests {
         let port = Arc::clone(&state.js_call_requests);
         let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&released);
-        state.native_owners.insert(
+        state.native_owners.push((
             1,
             Box::new(move || {
                 assert!(port.lock().unwrap().is_closed());
                 count.fetch_add(1, Ordering::SeqCst);
             }),
-        );
+        ));
         drop(state);
         assert_eq!(released.load(Ordering::SeqCst), 1);
     }

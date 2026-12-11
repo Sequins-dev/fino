@@ -84,6 +84,24 @@ impl NativeType {
         }
     }
 
+    /// Exact C ABI byte size of this type.
+    pub fn byte_size(&self) -> usize {
+        match self {
+            Self::Void => 0,
+            Self::Bool | Self::U8 | Self::I8 => 1,
+            Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+            Self::U64 | Self::I64 | Self::F64 => 8,
+            Self::USize | Self::ISize | Self::USizeBig | Self::ISizeBig => {
+                std::mem::size_of::<usize>()
+            }
+            Self::Pointer | Self::IgnoredPointer | Self::Buffer => {
+                std::mem::size_of::<*mut c_void>()
+            }
+            Self::Struct(layout) => layout.size,
+        }
+    }
+
     /// Whether this type is valid as a function parameter (not void).
     pub fn is_param_type(&self) -> bool {
         !matches!(self, Self::Void)
@@ -120,7 +138,77 @@ pub struct StructLayout {
     pub size: usize,
 }
 
+/// Upper bound on by-value struct descriptor size to prevent OOM when
+/// expanding padding bytes into `ffi_type` elements.
+const MAX_STRUCT_LAYOUT_BYTES: usize = 16 * 1024 * 1024;
+
 impl StructLayout {
+    /// Validate that every field fits within `self.size` without overflow or
+    /// overlap, that value field sizes match their native type sizes, and that
+    /// `self.size` is at least the ABI size computed by libffi.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.size == 0 {
+            return Err("struct descriptor size must be greater than 0".to_string());
+        }
+        if self.size > MAX_STRUCT_LAYOUT_BYTES {
+            return Err(format!(
+                "struct descriptor size ({}) exceeds maximum ({MAX_STRUCT_LAYOUT_BYTES})",
+                self.size
+            ));
+        }
+        let mut prev_end = 0usize;
+        for (i, field) in self.fields.iter().enumerate() {
+            if field.offset < prev_end {
+                return Err(format!(
+                    "struct descriptor field {i} overlaps a previous field"
+                ));
+            }
+            let end = field
+                .offset
+                .checked_add(field.size)
+                .ok_or_else(|| format!("struct descriptor field {i} offset + size overflows"))?;
+            if end > self.size {
+                return Err(format!(
+                    "struct descriptor field {i} exceeds declared size ({})",
+                    self.size
+                ));
+            }
+            if field.kind == StructFieldKind::Value {
+                if matches!(field.ty, NativeType::Void) {
+                    return Err("'void' cannot be used as a struct field".to_string());
+                }
+                let expected_size = field.ty.byte_size();
+                if field.size != expected_size {
+                    return Err(format!(
+                        "struct descriptor field {i} size ({}) does not match type size ({expected_size})",
+                        field.size
+                    ));
+                }
+            }
+            prev_end = end;
+        }
+        let ffi_ty = self.to_ffi_type();
+        let raw_ty = ffi_ty.as_raw_ptr();
+        let status = unsafe {
+            libffi::raw::ffi_get_struct_offsets(
+                libffi::raw::ffi_abi_FFI_DEFAULT_ABI,
+                raw_ty,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != libffi::raw::ffi_status_FFI_OK {
+            return Err("struct descriptor produced an invalid libffi type".to_string());
+        }
+        let ffi_size = unsafe { (*raw_ty).size };
+        if self.size < ffi_size {
+            return Err(format!(
+                "struct descriptor size ({}) is smaller than libffi layout size ({ffi_size})",
+                self.size
+            ));
+        }
+        Ok(())
+    }
+
     pub fn to_ffi_type(&self) -> FfiType {
         let mut cursor = 0usize;
         let mut ffi_fields = Vec::new();
@@ -186,5 +274,130 @@ impl Default for NativeValue {
     fn default() -> Self {
         // SAFETY: zero-initialising a union of numeric types is valid.
         unsafe { std::mem::zeroed() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn struct_layout_validate_accepts_valid_layout() {
+        let layout = StructLayout {
+            size: 16,
+            fields: vec![
+                StructField {
+                    ty: NativeType::U64,
+                    offset: 0,
+                    size: 8,
+                    kind: StructFieldKind::Value,
+                },
+                StructField {
+                    ty: NativeType::U8,
+                    offset: 8,
+                    size: 1,
+                    kind: StructFieldKind::Value,
+                },
+            ],
+        };
+        assert!(layout.validate().is_ok());
+    }
+
+    #[test]
+    fn struct_layout_validate_rejects_zero_size() {
+        let layout = StructLayout {
+            size: 0,
+            fields: vec![],
+        };
+        assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn struct_layout_validate_rejects_field_exceeding_size() {
+        let layout = StructLayout {
+            size: 4,
+            fields: vec![StructField {
+                ty: NativeType::U64,
+                offset: 0,
+                size: 8,
+                kind: StructFieldKind::Value,
+            }],
+        };
+        assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn struct_layout_validate_rejects_mismatched_value_field_size() {
+        let layout = StructLayout {
+            size: 4,
+            fields: vec![StructField {
+                ty: NativeType::U64,
+                offset: 0,
+                size: 4,
+                kind: StructFieldKind::Value,
+            }],
+        };
+        assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn struct_layout_validate_rejects_overlapping_fields() {
+        let layout = StructLayout {
+            size: 8,
+            fields: vec![
+                StructField {
+                    ty: NativeType::U32,
+                    offset: 0,
+                    size: 4,
+                    kind: StructFieldKind::Value,
+                },
+                StructField {
+                    ty: NativeType::U32,
+                    offset: 2,
+                    size: 4,
+                    kind: StructFieldKind::Value,
+                },
+            ],
+        };
+        assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn struct_layout_validate_rejects_size_smaller_than_libffi_alignment_size() {
+        // A struct containing u64 + u8 has 8-byte alignment in C/libffi, so
+        // libffi computes size == 16; claiming size == 9 must be rejected.
+        let layout = StructLayout {
+            size: 9,
+            fields: vec![
+                StructField {
+                    ty: NativeType::U64,
+                    offset: 0,
+                    size: 8,
+                    kind: StructFieldKind::Value,
+                },
+                StructField {
+                    ty: NativeType::U8,
+                    offset: 8,
+                    size: 1,
+                    kind: StructFieldKind::Value,
+                },
+            ],
+        };
+        let err = layout.validate().unwrap_err();
+        assert!(err.contains("libffi"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn struct_layout_validate_rejects_offset_overflow() {
+        let layout = StructLayout {
+            size: 16,
+            fields: vec![StructField {
+                ty: NativeType::U8,
+                offset: usize::MAX,
+                size: 1,
+                kind: StructFieldKind::Value,
+            }],
+        };
+        assert!(layout.validate().is_err());
     }
 }

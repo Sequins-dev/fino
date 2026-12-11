@@ -1,70 +1,113 @@
 //! `internal:serializer` — V8 ValueSerializer / ValueDeserializer bindings.
 //!
-//! Exports two functions used by cross-thread message passing:
+//! Exports three functions used by cross-thread message passing and
+//! `structuredClone`:
 //!
-//! - `serialize(value: any, transferList?: ArrayBuffer[]) → Uint8Array[]`
+//! - `serialize(value: any, transferList?: ArrayBuffer[], sabOut?: SharedArrayBuffer[]) → Uint8Array[]`
 //!   Serializes any structured-cloneable JS value to a byte buffer using V8's
 //!   native wire format (the same format browsers use for postMessage).
 //!   Returns a JS Array where `[0]` is the main bytes and `[1..]` are the raw
 //!   data bytes of each transferred ArrayBuffer (which is then detached).
+//!   When `sabOut` is supplied, any `SharedArrayBuffer` backing stores
+//!   referenced by `value` are captured into `sabOut` at message-local indices
+//!   `0..N`; without `sabOut`, serializing a `SharedArrayBuffer` throws a
+//!   DataCloneError.
 //!
-//! - `deserialize(bytes: Uint8Array, transferStores?: Uint8Array[]) → any`
+//! - `deserialize(bytes: Uint8Array, transferStores?: Uint8Array[], sabStores?: SharedArrayBuffer[]) → any`
 //!   Deserializes a byte buffer produced by `serialize` back to a JS value.
 //!   Must be called in the destination Isolate — the deserialized value is a
 //!   fresh JS object in the current context.  If `transferStores` is provided,
 //!   each entry is reconstructed as a fresh ArrayBuffer and wired into the
-//!   deserialized value at the corresponding transfer slot.
+//!   deserialized value at the corresponding transfer slot.  If `sabStores` is
+//!   provided, `SharedArrayBuffer` IDs are resolved exclusively from that
+//!   per-message slice (never from a process-global registry).
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
+use std::{cell::RefCell, rc::Rc};
 
 use ::v8;
 
 // ---------------------------------------------------------------------------
-// SharedArrayBuffer registry
+// Per-message SharedArrayBuffer backing store handle
 //
-// Allows SABs to cross thread-Isolate boundaries.  Both Isolates must use the
-// same ArrayBufferAllocator (see runtime::shared_allocator()); then the same
-// physical memory is accessible from both.
-//
-// The registry maps:
-//   ptr_to_id: data pointer (usize) → stable ID (u32)
-//   id_to_bs:  ID (u32) → SharedRef<BackingStore>
-//
-// IDs are assigned sequentially.  The same SAB always gets the same ID so
-// that multiple serializations of the same SAB resolve to the same backing
-// store on deserialization.
+// Allows SABs to cross trusted in-process thread-Isolate boundaries without
+// any process-global lookup table. Both Isolates share the same
+// ArrayBufferAllocator (see runtime::shared_allocator()); each message carries
+// its own `Vec<SendSyncBs>` capability list, which drops automatically when
+// the message is consumed or discarded.
 // ---------------------------------------------------------------------------
 
-/// Newtype so `SharedRef<BackingStore>` can live in a global.
+/// `Send + Sync` wrapper around a `SharedArrayBuffer`'s `SharedRef<BackingStore>`.
 ///
-/// Safety: SharedArrayBuffer backing stores are designed for cross-thread
-/// access — that is the entire point of SAB.  The backing store reference
-/// count (shared_ptr) is also thread-safe.
-struct SendSyncBs(v8::SharedRef<v8::BackingStore>);
+/// Safety: `SharedArrayBuffer` backing stores are designed for cross-thread
+/// access and V8 manages their `std::shared_ptr` refcount atomically.
+pub struct SendSyncBs(pub v8::SharedRef<v8::BackingStore>);
 unsafe impl Send for SendSyncBs {}
 unsafe impl Sync for SendSyncBs {}
 
-#[derive(Default)]
-struct SabRegistry {
-    next_id: u32,
-    ptr_to_id: HashMap<usize, u32>,
-    id_to_bs: HashMap<u32, SendSyncBs>,
+impl std::fmt::Debug for SendSyncBs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendSyncBs")
+            .field("byte_length", &self.0.byte_length())
+            .finish()
+    }
 }
 
-static SAB_REGISTRY: OnceLock<Mutex<SabRegistry>> = OnceLock::new();
-
-fn sab_registry() -> &'static Mutex<SabRegistry> {
-    SAB_REGISTRY.get_or_init(|| Mutex::new(SabRegistry::default()))
+/// Extract an optional JS `Array<SharedArrayBuffer>` argument into owned
+/// per-message `SendSyncBs` handles.
+///
+/// Accepts `undefined` / `null` (returns empty `Vec`) or an `Array` whose own
+/// elements are all `SharedArrayBuffer` instances. Throws `TypeError` and
+/// returns `Err(())` for any other value.
+pub(crate) fn extract_sab_stores(
+    scope: &mut v8::PinScope,
+    val: v8::Local<v8::Value>,
+) -> Result<Vec<SendSyncBs>, ()> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Ok(arr) = v8::Local::<v8::Array>::try_from(val) else {
+        crate::v8util::throw_type_error(scope, "sabStores must be an Array of SharedArrayBuffer");
+        return Err(());
+    };
+    let count = arr.length();
+    let mut stores = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let key = v8::String::new(scope, &i.to_string()).unwrap();
+        if arr.has_own_property(scope, key.into()) != Some(true) {
+            crate::v8util::throw_type_error(
+                scope,
+                "sabStores entries must be SharedArrayBuffer instances",
+            );
+            return Err(());
+        }
+        let Some(elem) = arr.get_index(scope, i) else {
+            crate::v8util::throw_type_error(
+                scope,
+                "sabStores entries must be SharedArrayBuffer instances",
+            );
+            return Err(());
+        };
+        let Ok(sab) = v8::Local::<v8::SharedArrayBuffer>::try_from(elem) else {
+            crate::v8util::throw_type_error(
+                scope,
+                "sabStores entries must be SharedArrayBuffer instances",
+            );
+            return Err(());
+        };
+        stores.push(SendSyncBs(sab.get_backing_store()));
+    }
+    Ok(stores)
 }
 
 // ---------------------------------------------------------------------------
 // Delegate implementations
 // ---------------------------------------------------------------------------
 
-struct FinoSerializer;
+struct FinoSerializer {
+    /// Per-message captured SAB backing stores, or `None` when the caller did
+    /// not opt into SAB capture (disallowing SAB serialization on that path).
+    sabs: Option<Rc<RefCell<Vec<SendSyncBs>>>>,
+}
 
 impl v8::ValueSerializerImpl for FinoSerializer {
     fn throw_data_clone_error<'s>(
@@ -78,25 +121,38 @@ impl v8::ValueSerializerImpl for FinoSerializer {
 
     fn get_shared_array_buffer_id<'s>(
         &self,
-        _scope: &mut v8::PinScope<'s, '_>,
+        scope: &mut v8::PinScope<'s, '_>,
         sab: v8::Local<'s, v8::SharedArrayBuffer>,
     ) -> Option<u32> {
+        let Some(sabs_cell) = &self.sabs else {
+            let msg = v8::String::new(
+                scope,
+                "SharedArrayBuffer cannot be serialized on this channel",
+            )
+            .unwrap();
+            self.throw_data_clone_error(scope, msg);
+            return None;
+        };
         let bs = sab.get_backing_store();
-        // Use the raw data pointer as a stable cross-Isolate identity key.
         let ptr = bs.data().map_or(0usize, |p| p.as_ptr() as usize);
-        let mut reg = sab_registry().lock().unwrap();
-        if let Some(&id) = reg.ptr_to_id.get(&ptr) {
-            return Some(id);
+        let mut sabs = sabs_cell.borrow_mut();
+        if ptr != 0
+            && let Some(pos) = sabs.iter().position(|existing| {
+                existing.0.data().map_or(0usize, |p| p.as_ptr() as usize) == ptr
+            })
+        {
+            return u32::try_from(pos).ok();
         }
-        let id = reg.next_id;
-        reg.next_id += 1;
-        reg.ptr_to_id.insert(ptr, id);
-        reg.id_to_bs.insert(id, SendSyncBs(bs));
+        let id = u32::try_from(sabs.len()).ok()?;
+        sabs.push(SendSyncBs(bs));
         Some(id)
     }
 }
 
-struct FinoDeserializer;
+struct FinoDeserializer {
+    /// Per-message SAB backing stores attached by the trusted transport.
+    sab_stores: Vec<SendSyncBs>,
+}
 
 impl v8::ValueDeserializerImpl for FinoDeserializer {
     fn get_shared_array_buffer_from_id<'s>(
@@ -104,8 +160,7 @@ impl v8::ValueDeserializerImpl for FinoDeserializer {
         scope: &mut v8::PinScope<'s, '_>,
         id: u32,
     ) -> Option<v8::Local<'s, v8::SharedArrayBuffer>> {
-        let reg = sab_registry().lock().unwrap();
-        let bs = &reg.id_to_bs.get(&id)?.0;
+        let bs = &self.sab_stores.get(id as usize)?.0;
         Some(v8::SharedArrayBuffer::with_backing_store(scope, bs))
     }
 }
@@ -197,10 +252,26 @@ fn native_serialize(
             Vec::new()
         };
 
+    let sab_out_arg = args.get(2);
+    let sab_out_arr = if sab_out_arg.is_undefined() || sab_out_arg.is_null() {
+        None
+    } else if let Ok(arr) = v8::Local::<v8::Array>::try_from(sab_out_arg) {
+        Some(arr)
+    } else {
+        crate::v8util::throw_type_error(scope, "serialize: third argument must be an Array");
+        return;
+    };
+    let sabs_cell = sab_out_arr.map(|_| Rc::new(RefCell::new(Vec::new())));
+
     // Create serializer.  `new` only borrows `scope` transiently to get the
     // Isolate pointer; the returned `ValueSerializer<'_>` lifetime is tied to
     // the delegate, not to `scope`.
-    let ser = v8::ValueSerializer::new(scope, Box::new(FinoSerializer));
+    let ser = v8::ValueSerializer::new(
+        scope,
+        Box::new(FinoSerializer {
+            sabs: sabs_cell.as_ref().map(Rc::clone),
+        }),
+    );
 
     use v8::ValueSerializerHelper;
     ser.write_header();
@@ -230,6 +301,17 @@ fn native_serialize(
         .collect();
 
     let main_bytes = ser.release();
+
+    // Populate the caller-supplied `sabOut` array with captured SharedArrayBuffers.
+    // Use `create_data_property` so `Array.prototype` setters cannot intercept.
+    if let (Some(sab_out), Some(sabs_cell)) = (sab_out_arr, sabs_cell) {
+        let sabs = sabs_cell.borrow();
+        for (i, bs) in sabs.iter().enumerate() {
+            let sab = v8::SharedArrayBuffer::with_backing_store(scope, &bs.0);
+            let key = v8::String::new(scope, &i.to_string()).unwrap();
+            sab_out.create_data_property(scope, key.into(), sab.into());
+        }
+    }
 
     // Detach each transferred ArrayBuffer (neuter it per transfer semantics).
     for ab in &transfer_abs {
@@ -307,6 +389,10 @@ fn native_deserialize(
             Vec::new()
         };
 
+    let Ok(sab_stores) = extract_sab_stores(scope, args.get(2)) else {
+        return;
+    };
+
     // Access the underlying bytes directly from the backing store.
     let Some(ab) = u8a.buffer(scope) else {
         let msg = v8::String::new(scope, "deserialize: no backing buffer").unwrap();
@@ -329,7 +415,7 @@ fn native_deserialize(
         unsafe { std::slice::from_raw_parts((data_ptr.as_ptr() as *const u8).add(offset), len) };
 
     let context = scope.get_current_context();
-    let deser = v8::ValueDeserializer::new(scope, Box::new(FinoDeserializer), bytes);
+    let deser = v8::ValueDeserializer::new(scope, Box::new(FinoDeserializer { sab_stores }), bytes);
 
     use v8::ValueDeserializerHelper;
 

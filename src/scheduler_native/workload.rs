@@ -343,6 +343,9 @@ fn setup_workload(inner: PendingWorkloadInner, owner: u32) -> Result<Workload, S
             // disposal: retire before closing a pipe that the controller may
             // still be watching. Otherwise EOF repeatedly signals a dead owner.
             retire_owner(owner);
+            // Dispose the isolate before dropping async_state so post-dispose
+            // cleanups (FFI metadata, native owners) run after V8 finishes.
+            drop(isolate);
             // The detached async state's Drop closes the eagerly-created wake
             // pipe. These port descriptors otherwise become owned by Workload.
             drop(async_state);
@@ -504,10 +507,8 @@ pub(super) fn drive_slice(
             return Ok(Slice::Offload);
         }
         if !progress {
-            let polling = workload
-                .state
-                .borrow()
-                .scheduler_polling_fn
+            let polling_fn = workload.state.borrow().scheduler_polling_fn.clone();
+            let polling = polling_fn
                 .as_ref()
                 .and_then(|polling_fn| {
                     v8::Local::new(tc, polling_fn)
@@ -581,6 +582,7 @@ pub(super) fn drop_workload(mut workload: Workload) {
         unsafe { crate::profiler::dispose_profiler(pointer) };
     }
     workload.state.borrow_mut().loop_step_fn = None;
+    workload.state.borrow_mut().scheduler_polling_fn = None;
     workload.state.borrow_mut().on_done_fn = None;
     workload.state.borrow_mut().sync_call_fn = None;
     workload.state.borrow_mut().sync_call_resolver = None;

@@ -166,14 +166,23 @@ pub struct IsolateAsyncState {
     /// JS callbacks registered by this isolate for native invocation.
     callback_table: Vec<Option<v8::Global<v8::Function>>>,
     ffi_contexts: std::collections::HashMap<usize, v8::Global<v8::Context>>,
-    native_owners: std::collections::HashMap<usize, Box<dyn FnOnce() + Send>>,
+    /// Native ownership roots (FfiCallback, FfiResource, leases, blocks),
+    /// released on explicit close or Realm teardown in LIFO order.
+    native_owners: Vec<(usize, Box<dyn FnOnce() + Send>)>,
+    /// Per-isolate metadata cleanups (e.g. FFI SymbolData, CloseData, Fast API
+    /// descriptors) that must run only after V8 Isolate disposal and after all
+    /// `native_owners` destructors have finished.
+    post_dispose_cleanups: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Drop for IsolateAsyncState {
     fn drop(&mut self) {
         self.js_call_requests.lock().unwrap().close();
-        for (_, release) in self.native_owners.drain() {
+        while let Some((_, release)) = self.native_owners.pop() {
             release();
+        }
+        while let Some(cleanup) = self.post_dispose_cleanups.pop() {
+            cleanup();
         }
     }
 }
@@ -225,7 +234,8 @@ pub fn new_state_with_pipe(
         resolver_table: Vec::new(),
         callback_table: Vec::new(),
         ffi_contexts: std::collections::HashMap::new(),
-        native_owners: std::collections::HashMap::new(),
+        native_owners: Vec::new(),
+        post_dispose_cleanups: Vec::new(),
     }
 }
 
@@ -243,28 +253,45 @@ pub(crate) fn with_callback_table<R>(
     })
 }
 
-/// Native ownership roots are released on explicit close or Realm teardown.
+/// Native ownership roots are released on explicit close or Realm teardown
+/// in LIFO order so resources registered after callbacks/buffers tear down
+/// before the callbacks or buffers they reference.
 /// Destructors must not access V8; callback ingress closes before teardown runs them.
 pub(crate) fn register_native_owner(key: usize, release: Box<dyn FnOnce() + Send>) {
     STATE.with(|state| {
-        state
-            .borrow_mut()
-            .as_mut()
-            .expect("async state")
-            .native_owners
-            .insert(key, release);
+        let mut state = state.borrow_mut();
+        let owners = &mut state.as_mut().expect("async state").native_owners;
+        if let Some(pos) = owners.iter().rposition(|(k, _)| *k == key) {
+            let _ = owners.remove(pos);
+        }
+        owners.push((key, release));
     });
 }
 pub(crate) fn release_native_owner(key: usize) {
     let release = STATE.with(|state| {
-        state
-            .borrow_mut()
-            .as_mut()
-            .and_then(|state| state.native_owners.remove(&key))
+        let mut state = state.borrow_mut();
+        let owners = &mut state.as_mut()?.native_owners;
+        let pos = owners.iter().rposition(|(k, _)| *k == key)?;
+        Some(owners.remove(pos).1)
     });
     if let Some(release) = release {
         release();
     }
+}
+
+/// Register a cleanup to run after V8 Isolate disposal and after all
+/// `native_owners` destructors have run.
+pub(crate) fn register_post_dispose_cleanup(cleanup: Box<dyn FnOnce() + Send>) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some(state) = state.as_mut() {
+            state.post_dispose_cleanups.push(cleanup);
+        } else {
+            // Standalone unit tests without async_rt::init() leak safely
+            // rather than panicking or freeing while an isolate may exist.
+            std::mem::forget(cleanup);
+        }
+    });
 }
 
 pub(crate) fn with_ffi_contexts<R>(
@@ -350,6 +377,36 @@ mod wake_lifetime_tests {
         assert!(
             lifetime.upgrade().is_none(),
             "the final borrower releases the pipe"
+        );
+    }
+
+    #[test]
+    fn native_owners_drop_lifo_before_post_dispose_cleanups() {
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let previous = super::swap_state(Some(super::new_state()));
+        {
+            let o = std::sync::Arc::clone(&order);
+            super::register_native_owner(1, Box::new(move || o.lock().unwrap().push("owner-1")));
+            let o = std::sync::Arc::clone(&order);
+            super::register_native_owner(2, Box::new(move || o.lock().unwrap().push("owner-2")));
+            let o = std::sync::Arc::clone(&order);
+            super::register_native_owner(3, Box::new(move || o.lock().unwrap().push("owner-3")));
+            let o = std::sync::Arc::clone(&order);
+            super::register_post_dispose_cleanup(Box::new(move || {
+                o.lock().unwrap().push("post-1")
+            }));
+            let o = std::sync::Arc::clone(&order);
+            super::register_post_dispose_cleanup(Box::new(move || {
+                o.lock().unwrap().push("post-2")
+            }));
+            // Explicitly releasing owner-2 runs it immediately and removes it from Drop.
+            super::release_native_owner(2);
+            assert_eq!(*order.lock().unwrap(), vec!["owner-2"]);
+        }
+        drop(super::swap_state(previous));
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["owner-2", "owner-3", "owner-1", "post-2", "post-1"]
         );
     }
 }

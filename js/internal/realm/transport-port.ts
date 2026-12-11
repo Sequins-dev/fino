@@ -42,6 +42,7 @@ type RawSendFn = (
   data: Uint8Array,
   stores: Uint8Array[],
   ports: [number, number][],
+  sabs?: SharedArrayBuffer[],
 ) => void;
 
 interface ControlChannel {
@@ -433,6 +434,15 @@ export abstract class BaseTransportPort extends EventTarget {
     return true;
   }
   /**
+   * Whether this transport stays within the same OS process and may carry
+   * per-message `SharedArrayBuffer` backing stores.
+   *
+   * @internal
+   */
+  protected _supportsSharedArrayBuffer(): boolean {
+    return this._supportsPortTransfer();
+  }
+  /**
    * Serialize `message` and send it under `envelope`.
    *
    * Every transport shares this: the structured clone, the transfer-list rules,
@@ -482,12 +492,20 @@ export abstract class BaseTransportPort extends EventTarget {
         );
       }
     }
-    const parts = (serialize as (v: unknown, t?: ArrayBuffer[]) => Uint8Array[])(
-      message,
-      transferABs.length > 0 ? transferABs : undefined,
-    );
+    const sabs: SharedArrayBuffer[] | undefined = this._supportsSharedArrayBuffer()
+      ? []
+      : undefined;
+    const parts = (
+      serialize as (v: unknown, t?: ArrayBuffer[], s?: SharedArrayBuffer[]) => Uint8Array[]
+    )(message, transferABs.length > 0 ? transferABs : undefined, sabs);
     const [data, ...stores] = parts;
-    this.#send(encodeEnvelope(envelope), data!, stores, portInfos);
+    this.#send(
+      encodeEnvelope(envelope),
+      data!,
+      stores,
+      portInfos,
+      sabs && sabs.length > 0 ? sabs : undefined,
+    );
     this.#trace('sent', envelope);
     if (this.#observers.size > 0) {
       this.#observe({
@@ -547,6 +565,7 @@ export abstract class BaseTransportPort extends EventTarget {
     stores?: Uint8Array[],
     ports: MessagePort[] = [],
     header?: Uint8Array,
+    sabs?: SharedArrayBuffer[],
   ): void {
     const envelope = decodeEnvelope(header);
     if (!this._started) {
@@ -555,7 +574,7 @@ export abstract class BaseTransportPort extends EventTarget {
         return;
       }
       if (envelope.kind === EnvelopeKind.Message) {
-        this.#early.push([buf, stores, ports, header]);
+        this.#early.push([buf, stores, ports, header, sabs]);
         return;
       }
     }
@@ -573,9 +592,12 @@ export abstract class BaseTransportPort extends EventTarget {
     }
     let value: unknown;
     try {
-      value = (deserialize as (b: Uint8Array, s?: Uint8Array[]) => unknown)(
+      value = (
+        deserialize as (b: Uint8Array, s?: Uint8Array[], sabs?: SharedArrayBuffer[]) => unknown
+      )(
         buf,
         stores && stores.length > 0 ? stores : undefined,
+        sabs && sabs.length > 0 ? sabs : undefined,
       );
     } catch (err) {
       this.#trace('decode-error', envelope);
@@ -654,7 +676,12 @@ export abstract class BaseTransportPort extends EventTarget {
  *
  * @internal
  */
-export type RealmFrame = [bytes: Uint8Array[], ports: [number, number][], header?: Uint8Array];
+export type RealmFrame = [
+  bytes: Uint8Array[],
+  ports: [number, number][],
+  header?: Uint8Array,
+  sabs?: SharedArrayBuffer[],
+];
 
 /**
  * One end of a realm message channel.
@@ -679,7 +706,13 @@ export interface RealmLink {
   readonly wakeFd: number;
   /** Whether a live `MessagePort` can cross this link. */
   readonly supportsPortTransfer: boolean;
-  send(header: Uint8Array, data: Uint8Array, stores: Uint8Array[], ports: [number, number][]): void;
+  send(
+    header: Uint8Array,
+    data: Uint8Array,
+    stores: Uint8Array[],
+    ports: [number, number][],
+    sabs?: SharedArrayBuffer[],
+  ): void;
   /** Take every frame currently queued. */
   drain(): RealmFrame[];
   /** Release transport-owned resources when the port closes. */
@@ -706,7 +739,7 @@ export class RealmPort extends BaseTransportPort {
   #onmessageerror: ((ev: Event) => void) | null = null;
 
   constructor(link: RealmLink) {
-    super((header, data, stores, ports) => link.send(header, data, stores, ports));
+    super((header, data, stores, ports, sabs) => link.send(header, data, stores, ports, sabs));
     this.#link = link;
   }
 
@@ -795,11 +828,17 @@ export class RealmPort extends BaseTransportPort {
    * @internal
    */
   _drain(): void {
-    for (const [byteArr, portArr, header] of this.#link.drain()) {
+    for (const [byteArr, portArr, header, sabArr] of this.#link.drain()) {
       const [buf, ...stores] = byteArr;
       if (!buf) continue;
       const ports = portArr.map(([handle, wakeFd]) => MessagePort._fromTransit(handle, wakeFd));
-      this._dispatchMessage(buf, stores.length > 0 ? stores : undefined, ports, header);
+      this._dispatchMessage(
+        buf,
+        stores.length > 0 ? stores : undefined,
+        ports,
+        header,
+        sabArr && sabArr.length > 0 ? sabArr : undefined,
+      );
     }
   }
 }
@@ -814,10 +853,16 @@ export function parentRealmLink(wakeFd: number): RealmLink {
     transport: 'parent',
     wakeFd,
     supportsPortTransfer: true,
-    send: (header, data, stores, ports) =>
+    send: (header, data, stores, ports, sabs) =>
       (
-        nativeSend as (h: Uint8Array, b: Uint8Array, s: Uint8Array[], p: [number, number][]) => void
-      )(header, data, stores, ports),
+        nativeSend as (
+          h: Uint8Array,
+          b: Uint8Array,
+          s: Uint8Array[],
+          p: [number, number][],
+          sabs?: SharedArrayBuffer[],
+        ) => void
+      )(header, data, stores, ports, sabs),
     drain: () => (nativeRecv as () => RealmFrame[])(),
   };
 }
@@ -832,7 +877,8 @@ export function scheduledRealmLink(handle: number, wakeFd: number): RealmLink {
     transport: 'scheduled',
     wakeFd,
     supportsPortTransfer: true,
-    send: (header, data, stores, ports) => scheduledRealmSend(handle, header, data, stores, ports),
+    send: (header, data, stores, ports, sabs) =>
+      scheduledRealmSend(handle, header, data, stores, ports, sabs),
     drain: () => scheduledRealmRecv(handle) as RealmFrame[],
     release: () => closeScheduledRealm(handle),
   };
@@ -853,7 +899,7 @@ export function sandboxRealmLink(handle: number, wakeFd: number): RealmLink {
     transport: 'sandbox',
     wakeFd,
     supportsPortTransfer: true,
-    send: (header, data, stores, ports) =>
+    send: (header, data, stores, ports, sabs) =>
       (
         sandboxPortSend as (
           handle: number,
@@ -861,8 +907,9 @@ export function sandboxRealmLink(handle: number, wakeFd: number): RealmLink {
           b: Uint8Array,
           s: Uint8Array[],
           p: [number, number][],
+          sabs?: SharedArrayBuffer[],
         ) => void
-      )(handle, header, data, stores, ports),
+      )(handle, header, data, stores, ports, sabs),
     drain: () => (sandboxPortRecv as (handle: number) => RealmFrame[])(handle),
   };
 }

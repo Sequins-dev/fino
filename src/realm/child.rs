@@ -91,8 +91,19 @@ pub fn run_child_isolate(config: ChildConfig) -> Result<(), String> {
     params = params.heap_limits(0, 1 << 30);
     params = params.array_buffer_allocator(crate::runtime::shared_allocator().clone());
 
+    struct AsyncStateShutdownGuard;
+    impl Drop for AsyncStateShutdownGuard {
+        fn drop(&mut self) {
+            crate::async_rt::shutdown();
+        }
+    }
+
     let t = timing_enabled().then(Instant::now);
-    let isolate = &mut crate::v8_isolate_group::new_isolate(params);
+    // Declared before `isolate` so `isolate` drops first (disposing V8), then
+    // `async_rt::shutdown()` runs native owners and post-dispose cleanups.
+    let _async_shutdown = AsyncStateShutdownGuard;
+    let mut owned_isolate = crate::v8_isolate_group::new_isolate(params);
+    let isolate = &mut owned_isolate;
     if let Some(slot) = &config.isolate_handle
         && let Ok(mut slot) = slot.lock()
     {

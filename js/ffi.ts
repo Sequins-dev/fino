@@ -206,6 +206,8 @@ export interface DynamicLibrary<TSymbols extends NativeSymbolMap = NativeSymbolM
   symbols: NativeBindings<TSymbols>;
   /** Raw symbol addresses keyed by their C symbol name. */
   pointers: NativeSymbolPointers<TSymbols>;
+  /** Unload the library handle; further symbol calls throw an `Error`. */
+  close(): void;
 }
 
 /**
@@ -449,7 +451,11 @@ export const Pointer: PointerApi = native.Pointer;
  * ```
  */
 export const FfiResource: {
-  new (pointer: ArrayBuffer, release: ArrayBuffer): FfiOwnedPointer;
+  new (
+    pointer: ArrayBuffer,
+    release: ArrayBuffer,
+    pins?: ArrayBuffer | ArrayBufferView | readonly (ArrayBuffer | ArrayBufferView)[],
+  ): FfiOwnedPointer;
 } = native.FfiResource;
 
 /**

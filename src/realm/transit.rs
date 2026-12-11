@@ -225,11 +225,16 @@ fn native_transit_send(
             Vec::new()
         };
 
+    let Ok(sab_stores) = super::serializer::extract_sab_stores(scope, args.get(3)) else {
+        return;
+    };
+
     let msg = ThreadMessage {
         header: Vec::new(),
         data,
         transfer_stores,
         transfer_ports: Vec::new(),
+        sab_stores,
     };
 
     // Send and wake partner — all under a single lock acquisition.
@@ -320,12 +325,22 @@ pub fn build_message_array<'s>(
         }
         let ports_arr = v8::Array::new_with_elements(scope, &ports_elems);
 
-        // Wrap as a 3-element tuple: [bytesArr, portsArr, header]
+        // Build inner[3]: SharedArrayBuffer[] attached to this message.
+        let mut sabs_elems: Vec<v8::Local<v8::Value>> = Vec::with_capacity(msg.sab_stores.len());
+        for bs in &msg.sab_stores {
+            let sab = v8::SharedArrayBuffer::with_backing_store(scope, &bs.0);
+            sabs_elems.push(sab.into());
+        }
+        let sabs_arr = v8::Array::new_with_elements(scope, &sabs_elems);
+
+        // Wrap as a 4-element tuple: [bytesArr, portsArr, header, sabsArr]
         let header: v8::Local<v8::Value> = super::bytes::vec_to_u8a(scope, &msg.header)
             .map(Into::into)
             .unwrap_or_else(|| v8::undefined(scope).into());
-        let tuple =
-            v8::Array::new_with_elements(scope, &[bytes_arr.into(), ports_arr.into(), header]);
+        let tuple = v8::Array::new_with_elements(
+            scope,
+            &[bytes_arr.into(), ports_arr.into(), header, sabs_arr.into()],
+        );
         outer_elems.push(tuple.into());
     }
     v8::Array::new_with_elements(scope, &outer_elems)

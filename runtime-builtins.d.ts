@@ -18,7 +18,11 @@ declare module 'internal:ffi-native' {
   } from 'fino:ffi';
   export const Pointer: PointerApi;
   export const FfiResource: {
-    new (pointer: ArrayBuffer, release: ArrayBuffer): FfiOwnedPointer;
+    new (
+      pointer: ArrayBuffer,
+      release: ArrayBuffer,
+      pins?: ArrayBuffer | ArrayBufferView | readonly (ArrayBuffer | ArrayBufferView)[],
+    ): FfiOwnedPointer;
   };
   export const FfiCallback: {
     new (
@@ -375,11 +379,19 @@ declare module 'internal:serializer' {
   /**
    * Serialize a value and optional transferred `ArrayBuffer`s.
    */
-  export function serialize(value: unknown, transferList?: ArrayBuffer[]): Uint8Array[];
+  export function serialize(
+    value: unknown,
+    transferList?: ArrayBuffer[],
+    sabOut?: SharedArrayBuffer[],
+  ): Uint8Array[];
   /**
    * Deserialize bytes produced by `serialize`.
    */
-  export function deserialize(data: Uint8Array, transferStore?: Uint8Array[]): unknown;
+  export function deserialize(
+    data: Uint8Array,
+    transferStore?: Uint8Array[],
+    sabStores?: SharedArrayBuffer[],
+  ): unknown;
   /**
    * Detach an `ArrayBuffer`.
    */
@@ -728,10 +740,11 @@ declare module 'internal:scheduler-native' {
     data: Uint8Array,
     stores?: Uint8Array[],
     ports?: [number, number][],
+    sabs?: SharedArrayBuffer[],
   ): void;
   export function scheduledRealmRecv(
     handle: number,
-  ): Array<[Uint8Array[], [number, number][], Uint8Array?]>;
+  ): Array<[Uint8Array[], [number, number][], Uint8Array?, SharedArrayBuffer[]?]>;
   export function takeScheduledRealmStatus(handle: number): {
     kind: 'pending' | 'done' | 'reload' | 'error';
     error?: string;

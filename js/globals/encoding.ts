@@ -656,12 +656,17 @@ export function structuredClone<T>(
     return _structuredCloneWithTransferMap(value, fallbackOptions);
   }
   try {
-    const chunks = _serialize(value, transferList);
+    const sabs: SharedArrayBuffer[] = [];
+    const chunks = _serialize(value, transferList, sabs);
     const main = chunks[0];
     if (!(main instanceof Uint8Array)) {
       throw new Error('structuredClone: serializer returned no payload');
     }
-    return _deserialize(main, chunks.length > 1 ? _arraySlice(chunks, 1) : []) as T;
+    return _deserialize(
+      main,
+      chunks.length > 1 ? _arraySlice(chunks, 1) : [],
+      sabs.length > 0 ? sabs : undefined,
+    ) as T;
   } catch (err) {
     throw _toDataCloneError(err, 'structuredClone: value cannot be cloned.');
   }
