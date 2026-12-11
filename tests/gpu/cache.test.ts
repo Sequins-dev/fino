@@ -106,6 +106,17 @@ describe('kernel cache', () => {
     t.equal(driver.usage().pipelines, 0);
     t.equal(cache.stats.size, 0);
   });
+
+  it('serves compiled pipelines synchronously through getCompiled()', async (t) => {
+    await using driver = createFakeDriver();
+    const cache = new KernelCache(driver);
+    t.equal(cache.getCompiled(neg), undefined, 'miss before compile');
+    const compiled = await cache.pipeline(neg);
+    t.equal(cache.getCompiled(neg), compiled, 'synchronous hit after compile');
+    t.equal(cache.stats.hits, 1, 'getCompiled records cache hit');
+    cache.dispose();
+    t.throws(() => cache.getCompiled(neg), /disposed/);
+  });
 });
 
 describe('kernel cache: lowering', () => {

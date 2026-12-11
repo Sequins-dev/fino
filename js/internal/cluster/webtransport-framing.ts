@@ -171,10 +171,15 @@ export function canonicalPortPair(a: string, b: string): string {
  * await writer.write(frame);
  * ```
  */
+const EMPTY_BYTES = new Uint8Array(0);
+
 export function encodeClusterStreamFrame(payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(4 + payload.byteLength);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  view.setUint32(0, payload.byteLength);
+  const len = payload.byteLength;
+  const out = new Uint8Array(4 + len);
+  out[0] = (len >>> 24) & 0xff;
+  out[1] = (len >>> 16) & 0xff;
+  out[2] = (len >>> 8) & 0xff;
+  out[3] = len & 0xff;
   out.set(payload, 4);
   return out;
 }
@@ -206,8 +211,7 @@ export function decodeClusterStreamFrame(bytes: Uint8Array): {
   bytesRead: number;
 } {
   if (bytes.byteLength < 4) throw new Error('truncated cluster WebTransport frame length');
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const length = view.getUint32(0);
+  const length = ((bytes[0]! << 24) | (bytes[1]! << 16) | (bytes[2]! << 8) | bytes[3]!) >>> 0;
   const end = 4 + length;
   if (bytes.byteLength < end) throw new Error('truncated cluster WebTransport frame payload');
   return {
@@ -238,7 +242,7 @@ export function decodeClusterStreamFrame(bytes: Uint8Array): {
  * ```
  */
 export class ClusterStreamFrameReader {
-  #buffer = new Uint8Array(0);
+  #buffer: Uint8Array = EMPTY_BYTES;
   /**
    * Append a chunk and return every frame it completes, in stream order.
    *
@@ -248,23 +252,36 @@ export class ClusterStreamFrameReader {
    */
   push(chunk: Uint8Array): Uint8Array[] {
     if (chunk.byteLength === 0) return [];
-    const merged = new Uint8Array(this.#buffer.byteLength + chunk.byteLength);
-    merged.set(this.#buffer);
-    merged.set(chunk, this.#buffer.byteLength);
-    this.#buffer = merged;
+    let src: Uint8Array;
+    let fromChunk: boolean;
+    if (this.#buffer.byteLength === 0) {
+      // Zero-copy fast path when no partial bytes are buffered from an earlier chunk.
+      src = chunk;
+      fromChunk = true;
+    } else {
+      const merged = new Uint8Array(this.#buffer.byteLength + chunk.byteLength);
+      merged.set(this.#buffer);
+      merged.set(chunk, this.#buffer.byteLength);
+      src = merged;
+      fromChunk = false;
+    }
+    const len = src.byteLength;
     const frames: Uint8Array[] = [];
-    while (this.#buffer.byteLength >= 4) {
-      const view = new DataView(
-        this.#buffer.buffer,
-        this.#buffer.byteOffset,
-        this.#buffer.byteLength,
-      );
-      const length = view.getUint32(0);
-      const end = 4 + length;
-      if (this.#buffer.byteLength < end) break;
-      const decoded = decodeClusterStreamFrame(this.#buffer.subarray(0, end));
-      frames.push(decoded.value);
-      this.#buffer = this.#buffer.subarray(decoded.bytesRead);
+    let pos = 0;
+    while (len - pos >= 4) {
+      const frameLen =
+        ((src[pos]! << 24) | (src[pos + 1]! << 16) | (src[pos + 2]! << 8) | src[pos + 3]!) >>> 0;
+      const end = pos + 4 + frameLen;
+      if (end > len) break;
+      frames.push(src.subarray(pos + 4, end));
+      pos = end;
+    }
+    if (pos === len) {
+      this.#buffer = EMPTY_BYTES;
+    } else if (pos === 0 && !fromChunk) {
+      this.#buffer = src;
+    } else {
+      this.#buffer = src.slice(pos);
     }
     return frames;
   }

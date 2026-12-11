@@ -91,7 +91,14 @@ import {
 } from 'internal:tensor/backend';
 import { isFloat, type DType } from 'internal:tensor/dtype';
 import { KernelCache, kernelDispatch } from './cache.ts';
-import type { GpuBinding, GpuBuffer, GpuCommand, GpuDriver, GpuQueue } from './driver.ts';
+import type {
+  GpuBinding,
+  GpuBuffer,
+  GpuCommand,
+  GpuDriver,
+  GpuPipeline,
+  GpuQueue,
+} from './driver.ts';
 import {
   BYTES,
   OPERATIONS,
@@ -135,10 +142,34 @@ interface Launch {
   groups: readonly [number, number, number];
 }
 
+const MIN_TEMP_BYTES = 16;
+const MAX_POOLED_TEMP_BYTES = 16 * 1024 * 1024;
+const MAX_POOLED_PER_CLASS = 8;
+
+interface TempLease {
+  readonly buffer: GpuBuffer;
+  readonly sizeClass: number;
+  readonly poolable: boolean;
+}
+
+interface StatusCheck {
+  readonly readIndex: number;
+  readonly check: (words: Uint32Array) => void;
+}
+
+interface PendingBatch {
+  readonly steps: (Launch | GpuCommand)[];
+  readonly kernels: Launch[];
+  readonly temps: TempLease[];
+  readonly statusChecks: StatusCheck[];
+  readonly deferredCloses: GpuBuffer[];
+  readCount: number;
+}
+
 /** What one operation submits: commands and launches in order, then temporaries to release. */
 class Plan {
   readonly steps: (Launch | GpuCommand)[] = [];
-  readonly temps: GpuBuffer[] = [];
+  readonly temps: TempLease[] = [];
   /** Called with each status word read back, to raise an index error. */
   status: ((words: Uint32Array) => void) | null = null;
 }
@@ -159,6 +190,10 @@ interface StreamState {
   readonly executor: SerialExecutor;
   /** The first error since the stream last raised one. */
   error: { reason: unknown } | null;
+  /** Active nested `beginBatch` count. */
+  batchDepth: number;
+  /** Commands accumulated while `batchDepth > 0`. */
+  pending: PendingBatch | null;
 }
 
 interface GpuEvent extends DeviceEvent {
@@ -176,6 +211,7 @@ export class GpuBackend implements DeviceBackend {
   /** `copyAt` indexes the window by its output axes, which never collapse. */
   readonly maxCopyAtRank = MAX_STRIDED_RANK;
   #streams = new Map<number, StreamState>();
+  #tempPool = new Map<number, GpuBuffer[]>();
   #events = 0;
   #disposed = false;
 
@@ -210,6 +246,11 @@ export class GpuBackend implements DeviceBackend {
 
   free(buffer: DeviceBuffer, stream: Stream): void {
     const gpu = this.#own(buffer);
+    const state = this.#state(stream);
+    if (state.pending !== null) {
+      state.pending.deferredCloses.push(gpu);
+      return;
+    }
     // The driver keeps it for submissions already made; this orders the close after the stream's.
     this.#enqueue(stream, () => gpu.close());
   }
@@ -243,6 +284,7 @@ export class GpuBackend implements DeviceBackend {
     const buffer = this.#own(src);
     this.#range(src, offset, dst.byteLength);
     const state = this.#state(stream);
+    this.#flushBatch(state);
     return state.executor
       .run(async () => {
         const [bytes] = await state.queue.submit([
@@ -269,8 +311,22 @@ export class GpuBackend implements DeviceBackend {
       queue: this.driver.createQueue(),
       executor: new SerialExecutor(),
       error: null,
+      batchDepth: 0,
+      pending: null,
     });
     return stream;
+  }
+
+  beginBatch(stream: Stream): void {
+    this.#live();
+    const state = this.#state(stream);
+    state.batchDepth++;
+  }
+
+  endBatch(stream: Stream): void {
+    const state = this.#state(stream);
+    if (state.batchDepth > 0) state.batchDepth--;
+    if (state.batchDepth === 0) this.#flushBatch(state);
   }
 
   createEvent(): DeviceEvent {
@@ -280,6 +336,7 @@ export class GpuBackend implements DeviceBackend {
 
   record(event: DeviceEvent, stream: Stream): void {
     const state = this.#state(stream);
+    this.#flushBatch(state);
     // An empty submission settles after everything before it on the queue.
     (event as GpuEvent).done = state.executor
       .run(() => state.queue.submit([]))
@@ -292,11 +349,14 @@ export class GpuBackend implements DeviceBackend {
   wait(stream: Stream, event: DeviceEvent): void {
     const done = (event as GpuEvent).done;
     if (done === null || done === undefined) return;
+    const state = this.#state(stream);
+    this.#flushBatch(state);
     this.#enqueue(stream, () => done);
   }
 
   sync(stream: Stream): Promise<void> {
     const state = this.#state(stream);
+    this.#flushBatch(state);
     return state.executor
       .run(() => state.queue.submit([]))
       .then(
@@ -368,29 +428,34 @@ export class GpuBackend implements DeviceBackend {
     const state = this.#state(stream);
     const dtype = rawStorage(out.dtype);
     const plan = new Plan();
-    // The kernel takes the output strides, so it stores straight into any view of out.
-    const launch = copyAtParams(x.shape, out.shape, out.strides, out.offset);
-    const status = this.#temp(plan, 4);
-    plan.steps.push({ kind: 'write', buffer: status, data: new Uint8Array(4) });
-    plan.steps.push({
-      kernel: copyAt({ rank, dtype }),
-      buffers: {
-        in: this.#packed(plan, x).binding,
-        at: this.#packed(plan, starts).binding,
-        out: this.#whole(out),
-        status,
-      },
-      params: launch.params,
-      groups: launch.groups,
-    });
-    plan.steps.push({ kind: 'read', buffer: status, byteLength: 4 });
-    plan.status = (words) => {
-      if (words[0]! > 0) {
-        throw new RangeError(
-          `copyAt starts are out of range for [${x.shape.join(', ')}] in [${out.shape.join(', ')}]`,
-        );
-      }
-    };
+    try {
+      // The kernel takes the output strides, so it stores straight into any view of out.
+      const launch = copyAtParams(x.shape, out.shape, out.strides, out.offset);
+      const status = this.#temp(plan, 4);
+      plan.steps.push({ kind: 'write', buffer: status, data: new Uint8Array(4) });
+      plan.steps.push({
+        kernel: copyAt({ rank, dtype }),
+        buffers: {
+          in: this.#packed(plan, x).binding,
+          at: this.#packed(plan, starts).binding,
+          out: this.#whole(out),
+          status,
+        },
+        params: launch.params,
+        groups: launch.groups,
+      });
+      plan.steps.push({ kind: 'read', buffer: status, byteLength: 4 });
+      plan.status = (words) => {
+        if (words[0]! > 0) {
+          throw new RangeError(
+            `copyAt starts are out of range for [${x.shape.join(', ')}] in [${out.shape.join(', ')}]`,
+          );
+        }
+      };
+    } catch (error) {
+      this.#releaseTemps(plan.temps, null);
+      throw error;
+    }
     this.#submitPlan(state, plan);
   }
 
@@ -675,6 +740,18 @@ export class GpuBackend implements DeviceBackend {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    for (const state of this.#streams.values()) {
+      const pending = state.pending;
+      if (pending !== null) {
+        state.pending = null;
+        for (const temp of pending.temps) temp.buffer.close();
+        for (const buf of pending.deferredCloses) buf.close();
+      }
+    }
+    for (const bucket of this.#tempPool.values()) {
+      for (const buf of bucket) buf.close();
+    }
+    this.#tempPool.clear();
     this.cache.dispose();
     this.driver.dispose().catch(() => undefined);
   }
@@ -708,64 +785,130 @@ export class GpuBackend implements DeviceBackend {
     const start = out.offset * BYTES[out.dtype]!;
     const plan = new Plan();
     if (bytes === 0) return;
-    if (packed && (whole || start % this.driver.info.limits.bindingAlignment === 0)) {
-      build(plan, { buffer, offset: start });
-      this.#submitPlan(state, plan);
-      return;
-    }
-    // Compute into a packed temporary, then move it into place: a byte copy
-    // for a packed result off the alignment, a strided store for a view.
-    const temp = this.#temp(plan, bytes);
-    const staged: GpuBinding = { buffer: temp, offset: 0 };
-    const raw = rawStorage(out.dtype);
-    if (accumulate && packed) {
-      plan.steps.push({
-        kind: 'copy',
-        from: buffer,
-        fromOffset: start,
-        to: temp,
-        toOffset: 0,
-        byteLength: bytes,
-      });
-    } else if (accumulate) {
-      this.#stridedInto(plan, out, out.strides, staged, raw);
-    }
-    build(plan, staged);
-    if (packed) {
-      plan.steps.push({
-        kind: 'copy',
-        from: temp,
-        fromOffset: 0,
-        to: buffer,
-        toOffset: start,
-        byteLength: bytes,
-      });
-    } else {
-      const collapsed = collapseAxes(out.shape, [out.strides]);
-      this.#checkRank(collapsed.shape.length);
-      const launch = stridedCopyParams(collapsed.shape, collapsed.strides[0]!, out.offset);
-      plan.steps.push({
-        kernel: stridedCopy({ rank: collapsed.shape.length, from: raw, scatter: true }),
-        buffers: { in: staged, out: { buffer, offset: 0 } },
-        params: launch.params,
-        groups: launch.groups,
-      });
+    try {
+      if (packed && (whole || start % this.driver.info.limits.bindingAlignment === 0)) {
+        build(plan, { buffer, offset: start });
+      } else {
+        // Compute into a packed temporary, then move it into place: a byte copy
+        // for a packed result off the alignment, a strided store for a view.
+        const temp = this.#temp(plan, bytes);
+        const staged: GpuBinding = { buffer: temp, offset: 0 };
+        const raw = rawStorage(out.dtype);
+        if (accumulate && packed) {
+          plan.steps.push({
+            kind: 'copy',
+            from: buffer,
+            fromOffset: start,
+            to: temp,
+            toOffset: 0,
+            byteLength: bytes,
+          });
+        } else if (accumulate) {
+          this.#stridedInto(plan, out, out.strides, staged, raw);
+        }
+        build(plan, staged);
+        if (packed) {
+          plan.steps.push({
+            kind: 'copy',
+            from: temp,
+            fromOffset: 0,
+            to: buffer,
+            toOffset: start,
+            byteLength: bytes,
+          });
+        } else {
+          const collapsed = collapseAxes(out.shape, [out.strides]);
+          this.#checkRank(collapsed.shape.length);
+          const launch = stridedCopyParams(collapsed.shape, collapsed.strides[0]!, out.offset);
+          plan.steps.push({
+            kernel: stridedCopy({ rank: collapsed.shape.length, from: raw, scatter: true }),
+            buffers: { in: staged, out: { buffer, offset: 0 } },
+            params: launch.params,
+            groups: launch.groups,
+          });
+        }
+      }
+    } catch (error) {
+      this.#releaseTemps(plan.temps, null);
+      throw error;
     }
     this.#submitPlan(state, plan);
   }
 
-  /** Enqueue `plan`: compile its kernels, submit it in one go, then release its temporaries. */
+  /** Enqueue `plan`: compile its kernels, submit it (or append to the active batch), then recycle temporaries. */
   #submitPlan(state: StreamState, plan: Plan): void {
-    const kernels = plan.steps.filter((step): step is Launch => 'kernel' in step);
-    // Refuse what the device cannot run now, at the call.
-    for (const { kernel } of kernels) {
-      const reason = this.cache.unsupported(kernel);
-      if (reason !== null) throw new TypeError(reason);
+    const kernels: Launch[] = [];
+    for (let i = 0; i < plan.steps.length; i++) {
+      const step = plan.steps[i]!;
+      if ('kernel' in step) kernels.push(step);
     }
-    this.#enqueue(state.stream, async () => {
-      const pipelines = await Promise.all(kernels.map(({ kernel }) => this.cache.pipeline(kernel)));
+    // Refuse what the device cannot run now, at the call.
+    for (let i = 0; i < kernels.length; i++) {
+      const reason = this.cache.unsupported(kernels[i]!.kernel);
+      if (reason !== null) {
+        this.#releaseTemps(plan.temps, null);
+        throw new TypeError(reason);
+      }
+    }
+    if (state.batchDepth > 0) {
+      const batch = this.#ensureBatch(state);
+      this.#appendPlanToBatch(batch, plan, kernels);
+      return;
+    }
+    const batch = this.#newBatch();
+    this.#appendPlanToBatch(batch, plan, kernels);
+    this.#submitBatch(state, batch);
+  }
+
+  #newBatch(): PendingBatch {
+    return {
+      steps: [],
+      kernels: [],
+      temps: [],
+      statusChecks: [],
+      deferredCloses: [],
+      readCount: 0,
+    };
+  }
+
+  #ensureBatch(state: StreamState): PendingBatch {
+    let batch = state.pending;
+    if (batch === null) {
+      batch = this.#newBatch();
+      state.pending = batch;
+    }
+    return batch;
+  }
+
+  #appendPlanToBatch(batch: PendingBatch, plan: Plan, kernels: readonly Launch[]): void {
+    for (let i = 0; i < plan.steps.length; i++) {
+      const step = plan.steps[i]!;
+      batch.steps.push(step);
+      if (!('kernel' in step) && step.kind === 'read') batch.readCount++;
+    }
+    for (let i = 0; i < kernels.length; i++) batch.kernels.push(kernels[i]!);
+    for (let i = 0; i < plan.temps.length; i++) batch.temps.push(plan.temps[i]!);
+    if (plan.status !== null) {
+      batch.statusChecks.push({ readIndex: batch.readCount - 1, check: plan.status });
+    }
+  }
+
+  #flushBatch(state: StreamState): void {
+    const batch = state.pending;
+    if (batch === null) return;
+    state.pending = null;
+    if (batch.steps.length === 0 && batch.deferredCloses.length === 0) {
+      this.#releaseTemps(batch.temps, null);
+      return;
+    }
+    this.#submitBatch(state, batch);
+  }
+
+  #submitBatch(state: StreamState, batch: PendingBatch): void {
+    const kernels = batch.kernels;
+    const submitCompiled = (pipelines: readonly GpuPipeline[]) => {
       let at = 0;
-      const commands = plan.steps.map((step) =>
+      const commands = batch.steps.map((step) =>
         'kernel' in step
           ? kernelDispatch(step.kernel, pipelines[at++]!, {
               buffers: step.buffers,
@@ -774,17 +917,68 @@ export class GpuBackend implements DeviceBackend {
             })
           : step,
       );
-      const submitted = state.queue.submit(commands);
-      for (const temp of plan.temps) temp.close();
-      const status = plan.status;
+      if (commands.length === 0) {
+        this.#releaseTemps(batch.temps, null);
+        for (const buf of batch.deferredCloses) buf.close();
+        return;
+      }
+      let submitted: Promise<Uint8Array[]>;
+      try {
+        submitted = state.queue.submit(commands);
+      } catch (error) {
+        this.#releaseTemps(batch.temps, null);
+        for (const buf of batch.deferredCloses) buf.close();
+        throw error;
+      }
+      for (const buf of batch.deferredCloses) buf.close();
+      this.#releaseTemps(batch.temps, submitted);
+      const statusChecks = batch.statusChecks;
       this.#watch(
         state,
-        status
+        statusChecks.length > 0
           ? submitted.then((reads) => {
-              const last = reads[reads.length - 1]!;
-              status(new Uint32Array(last.buffer, last.byteOffset, 1));
+              for (let i = 0; i < statusChecks.length; i++) {
+                const entry = statusChecks[i]!;
+                const buf = reads[entry.readIndex]!;
+                entry.check(new Uint32Array(buf.buffer, buf.byteOffset, 1));
+              }
             })
           : submitted,
+      );
+    };
+
+    this.#enqueue(state.stream, () => {
+      if (kernels.length === 0) {
+        submitCompiled([]);
+        return;
+      }
+      const pipelines = new Array<GpuPipeline | undefined>(kernels.length);
+      let missing: number[] | null = null;
+      for (let i = 0; i < kernels.length; i++) {
+        const ready = this.cache.getCompiled(kernels[i]!.kernel);
+        if (ready !== undefined) {
+          pipelines[i] = ready;
+        } else {
+          if (missing === null) missing = [];
+          missing.push(i);
+        }
+      }
+      if (missing === null) {
+        submitCompiled(pipelines as GpuPipeline[]);
+        return;
+      }
+      return Promise.all(missing.map((idx) => this.cache.pipeline(kernels[idx]!.kernel))).then(
+        (compiled) => {
+          for (let i = 0; i < missing!.length; i++) {
+            pipelines[missing![i]!] = compiled[i]!;
+          }
+          submitCompiled(pipelines as GpuPipeline[]);
+        },
+        (error: unknown) => {
+          this.#releaseTemps(batch.temps, null);
+          for (const buf of batch.deferredCloses) buf.close();
+          throw error;
+        },
       );
     });
   }
@@ -800,12 +994,21 @@ export class GpuBackend implements DeviceBackend {
     const state = this.#state(stream);
     this.#watch(
       state,
-      state.executor.run(async () => void (await step())),
+      state.executor.run(() => step()),
     );
   }
 
   #submitOn(stream: Stream, commands: GpuCommand[]): void {
     const state = this.#state(stream);
+    if (state.batchDepth > 0) {
+      const batch = this.#ensureBatch(state);
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i]!;
+        batch.steps.push(cmd);
+        if (cmd.kind === 'read') batch.readCount++;
+      }
+      return;
+    }
     this.#enqueue(stream, () => this.#watch(state, state.queue.submit(commands)));
   }
 
@@ -817,9 +1020,56 @@ export class GpuBackend implements DeviceBackend {
   }
 
   #temp(plan: Plan, bytes: number): GpuBuffer {
-    const buffer = this.driver.createBuffer(Math.max(16, Math.ceil(bytes / 16) * 16));
-    plan.temps.push(buffer);
+    const aligned = Math.max(MIN_TEMP_BYTES, Math.ceil(bytes / 16) * 16);
+    const maxBuf = this.driver.info.limits.maxBufferBytes;
+    let sizeClass = aligned;
+    let poolable = false;
+    if (aligned <= MAX_POOLED_TEMP_BYTES && aligned <= maxBuf) {
+      let pow2 = MIN_TEMP_BYTES;
+      while (pow2 < aligned) pow2 <<= 1;
+      if (pow2 <= maxBuf) {
+        sizeClass = pow2;
+        poolable = true;
+      }
+    }
+    let buffer: GpuBuffer | undefined;
+    if (poolable) {
+      const bucket = this.#tempPool.get(sizeClass);
+      while (bucket && bucket.length > 0) {
+        const candidate = bucket.pop()!;
+        if (!candidate.closed) {
+          buffer = candidate;
+          break;
+        }
+      }
+    }
+    buffer ??= this.driver.createBuffer(sizeClass);
+    plan.temps.push({ buffer, sizeClass, poolable });
     return buffer;
+  }
+
+  #releaseTemps(temps: readonly TempLease[], settled: Promise<unknown> | null): void {
+    if (temps.length === 0) return;
+    const release = () => {
+      for (let i = 0; i < temps.length; i++) {
+        const lease = temps[i]!;
+        if (!this.#disposed && lease.poolable && !lease.buffer.closed) {
+          let bucket = this.#tempPool.get(lease.sizeClass);
+          if (bucket === undefined) {
+            bucket = [lease.buffer];
+            this.#tempPool.set(lease.sizeClass, bucket);
+          } else if (bucket.length < MAX_POOLED_PER_CLASS) {
+            bucket.push(lease.buffer);
+          } else {
+            lease.buffer.close();
+          }
+        } else {
+          lease.buffer.close();
+        }
+      }
+    };
+    if (settled === null) release();
+    else settled.then(release, release);
   }
 
   /** `desc` as a binding at its first element; it must be aligned. */

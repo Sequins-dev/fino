@@ -234,8 +234,15 @@ function normalizeSeedUrl(seed: string | URL): URL {
 function isPortMessage(msg: ClusterMessage): msg is Extract<ClusterMessage, { t: 'PORT_MSG' }> {
   return msg.t === 'PORT_MSG';
 }
+const MAX_PORT_LANES = 256;
+
 function isExpectedCloseError(error: unknown): boolean {
-  return /connection is closed|stream is closed|transport is closed/i.test(String(error));
+  return /connection is closed|stream is closed|transport is closed|session is closed/i.test(
+    String(error),
+  );
+}
+function isSessionCloseError(error: unknown): boolean {
+  return /connection is closed|transport is closed|session is closed/i.test(String(error));
 }
 function releaseWriter(writer: StreamWriter): void {
   try {
@@ -249,26 +256,54 @@ async function finishWriter(writer: StreamWriter): Promise<void> {
     releaseWriter(writer);
   }
 }
+function concatPair(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+interface PersistentLane {
+  readonly key: string;
+  readonly queue: ClusterSendQueue;
+  writer: StreamWriter | null;
+  lastUsed: number;
+}
 
 /**
  * Framed WebTransport session shared by both seed and worker cluster
  * transports.
  *
- * Owns one `WebTransport` instance and its serialized `ClusterSendQueue`,
- * handling length-prefixed stream framing, `PORT_MSG` vs control stream
- * creation, incoming stream loops, and orderly teardown.
+ * Owns one `WebTransport` instance and persistent bidirectional stream lanes
+ * (one control lane plus per-port-pair lanes, each with its own FIFO
+ * `ClusterSendQueue`), handling length-prefixed stream framing, automatic
+ * stream re-open on stream-level write errors, incoming stream loops, and
+ * orderly teardown.
  *
  * @internal
  */
 export class ClusterSession {
   readonly #wt: WebTransport;
-  readonly #sends = new ClusterSendQueue();
   readonly #role: 'seed' | 'worker';
-  #controlWriter: StreamWriter | null = null;
+  readonly #controlLane: PersistentLane;
+  readonly #portLanes = new Map<string, PersistentLane>();
+  #useSeq = 0;
+  #closed = false;
 
   constructor(wt: WebTransport, role: 'seed' | 'worker') {
     this.#wt = wt;
     this.#role = role;
+    this.#controlLane = {
+      key: '__control__',
+      queue: new ClusterSendQueue(),
+      writer: null,
+      lastUsed: 0,
+    };
+    this.#wt.closed
+      .finally(() => {
+        this.#closed = true;
+      })
+      .catch(() => {});
   }
 
   /** Invoke `callback` once the underlying WebTransport session closes. */
@@ -277,40 +312,59 @@ export class ClusterSession {
   }
 
   /**
-   * Send one `ClusterMessage` through this session's serialized write queue.
+   * Send one `ClusterMessage` on its persistent lane's serialized write queue.
    *
-   * `PORT_MSG` rejections propagate to the caller; control-plane write
-   * failures are logged so one bad peer cannot stall the router.
+   * `PORT_MSG` values reuse a persistent stream per canonical port pair and
+   * propagate write rejections to the caller; control-plane messages reuse the
+   * persistent control lane and log write failures so one bad peer cannot stall
+   * the router.
    */
   send(msg: ClusterMessage): Promise<void> {
     if (isPortMessage(msg)) {
-      return this.#sends.send(() => this.#writePortMessage(msg));
+      const pair = canonicalPortPair(msg.fromPort, msg.toPort);
+      const lane = this.#getPortLane(pair);
+      const meta: ClusterStreamMetadata = {
+        v: 1,
+        kind: 'port',
+        pair,
+        a: msg.fromPort,
+        b: msg.toPort,
+      };
+      return lane.queue.send(() => this.#writeOnLane(lane, meta, msg));
     }
-    return this.#sends
-      .send(() => this.#writeControlMessage(msg))
+    return this.#controlLane.queue
+      .send(() => this.#writeOnLane(this.#controlLane, { v: 1, kind: 'control' }, msg))
       .catch((err: unknown) => {
         clusterLog.error(`fino:cluster ${this.#role} control write failed: ${err}`, { error: err });
       });
   }
 
   /**
-   * Open an initial bidirectional control stream, send `msg`, start reading
-   * any peer replies on that stream, and finish the outbound half.
+   * Open the initial persistent bidirectional control stream, send `msg`, and
+   * start reading any peer replies on that stream while keeping the outbound
+   * half open for subsequent control messages.
    */
-  async sendInitialControl(
+  sendInitialControl(
     msg: ClusterMessage,
     onMessage: (metadata: ClusterStreamMetadata, msg: ClusterMessage) => void,
     onError: (err: unknown) => void,
   ): Promise<void> {
-    const stream = await this.#wt.createBidirectionalStream();
-    const writer = stream.writable.getWriter();
-    this.#controlWriter = writer;
-    const controlMeta: ClusterStreamMetadata = { v: 1, kind: 'control' };
-    await this.#writeMetadata(writer, controlMeta);
-    this.readStream(stream, onMessage, onError, writer, controlMeta);
-    await this.#writeMessage(writer, msg);
-    await finishWriter(writer);
-    this.#controlWriter = null;
+    return this.#controlLane.queue.send(async () => {
+      if (this.#closed) throw new Error('cluster WebTransport session is closed');
+      const stream = await this.#wt.createBidirectionalStream();
+      const writer = stream.writable.getWriter();
+      const controlMeta: ClusterStreamMetadata = { v: 1, kind: 'control' };
+      this.#controlLane.writer = writer;
+      this.#controlLane.lastUsed = ++this.#useSeq;
+      try {
+        await this.#writeMetadata(writer, controlMeta);
+        this.readStream(stream, onMessage, onError, writer, controlMeta);
+        await this.#writeMessage(writer, msg);
+      } catch (error) {
+        this.#discardLaneWriter(this.#controlLane);
+        throw error;
+      }
+    });
   }
 
   /** Read every incoming bidirectional stream until the session closes. */
@@ -348,18 +402,74 @@ export class ClusterSession {
     void this.#readStreamLoop(stream, onMessage, existingWriter, initialMetadata).catch(onError);
   }
 
-  /** Close the underlying WebTransport immediately and release any held control writer. */
+  /** Close the underlying WebTransport immediately and release all held lane writers. */
   closeTransport(): void {
-    if (this.#controlWriter !== null) {
-      releaseWriter(this.#controlWriter);
-      this.#controlWriter = null;
-    }
+    this.#closed = true;
+    this.#releaseLaneWriter(this.#controlLane);
+    for (const lane of this.#portLanes.values()) this.#releaseLaneWriter(lane);
     this.#wt.close();
   }
 
-  /** Drain the outbound send queue after closing the transport. */
-  closeQueue(): Promise<void> {
-    return this.#sends.close();
+  /** Drain all outbound lane queues after closing the transport. */
+  async closeQueue(): Promise<void> {
+    const queues = [this.#controlLane.queue];
+    for (const lane of this.#portLanes.values()) queues.push(lane.queue);
+    await Promise.all(queues.map((q) => q.close()));
+  }
+
+  #getPortLane(pair: string): PersistentLane {
+    let lane = this.#portLanes.get(pair);
+    if (lane !== undefined) {
+      lane.lastUsed = ++this.#useSeq;
+      return lane;
+    }
+    if (this.#portLanes.size >= MAX_PORT_LANES) {
+      let oldest: PersistentLane | null = null;
+      for (const candidate of this.#portLanes.values()) {
+        if (oldest === null || candidate.lastUsed < oldest.lastUsed) oldest = candidate;
+      }
+      if (oldest !== null) {
+        this.#portLanes.delete(oldest.key);
+        const evicted = oldest;
+        void evicted.queue.send(async () => {
+          const w = evicted.writer;
+          evicted.writer = null;
+          if (w !== null) {
+            try {
+              await finishWriter(w);
+            } catch {}
+          }
+        });
+        void evicted.queue.close();
+      }
+    }
+    lane = {
+      key: pair,
+      queue: new ClusterSendQueue(),
+      writer: null,
+      lastUsed: ++this.#useSeq,
+    };
+    this.#portLanes.set(pair, lane);
+    return lane;
+  }
+
+  #releaseLaneWriter(lane: PersistentLane): void {
+    const writer = lane.writer;
+    if (writer !== null) {
+      lane.writer = null;
+      releaseWriter(writer);
+    }
+  }
+
+  #discardLaneWriter(lane: PersistentLane): void {
+    const writer = lane.writer;
+    if (writer !== null) {
+      lane.writer = null;
+      try {
+        void writer.abort().catch(() => {});
+      } catch {}
+      releaseWriter(writer);
+    }
   }
 
   async #writeMetadata(writer: StreamWriter, value: ClusterStreamMetadata): Promise<void> {
@@ -370,27 +480,41 @@ export class ClusterSession {
     await writer.write(encodeClusterStreamFrame(encode(msg)));
   }
 
-  async #writePortMessage(msg: Extract<ClusterMessage, { t: 'PORT_MSG' }>): Promise<void> {
-    const { fromPort, toPort } = msg;
+  async #writeOnLane(
+    lane: PersistentLane,
+    metadata: ClusterStreamMetadata,
+    msg: ClusterMessage,
+  ): Promise<void> {
+    lane.lastUsed = ++this.#useSeq;
+    if (this.#closed) throw new Error('cluster WebTransport session is closed');
+    const frame = encodeClusterStreamFrame(encode(msg));
+    if (lane.writer !== null) {
+      try {
+        await lane.writer.write(frame);
+        return;
+      } catch (error) {
+        this.#discardLaneWriter(lane);
+        if (this.#closed || isSessionCloseError(error)) throw error;
+      }
+    }
     const stream = await this.#wt.createBidirectionalStream();
     const writer = stream.writable.getWriter();
-    await this.#writeMetadata(writer, {
-      v: 1,
-      kind: 'port',
-      pair: canonicalPortPair(fromPort, toPort),
-      a: fromPort,
-      b: toPort,
-    });
-    await this.#writeMessage(writer, msg);
-    await finishWriter(writer);
-  }
-
-  async #writeControlMessage(msg: ClusterMessage): Promise<void> {
-    const stream = await this.#wt.createBidirectionalStream();
-    const writer = stream.writable.getWriter();
-    await this.#writeMetadata(writer, { v: 1, kind: 'control' });
-    await this.#writeMessage(writer, msg);
-    await finishWriter(writer);
+    if (this.#closed) {
+      releaseWriter(writer);
+      throw new Error('cluster WebTransport session is closed');
+    }
+    const metaFrame = encodeClusterStreamFrame(encodeClusterStreamMetadata(metadata));
+    const initialBytes = concatPair(metaFrame, frame);
+    try {
+      await writer.write(initialBytes);
+      lane.writer = writer;
+    } catch (error) {
+      try {
+        void writer.abort().catch(() => {});
+      } catch {}
+      releaseWriter(writer);
+      throw error;
+    }
   }
 
   async #readStreamLoop(

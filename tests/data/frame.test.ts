@@ -261,3 +261,54 @@ describe('DataFrame Parquet scans', () => {
     t.match(frame.explain(), /ParquetScan.*columns=\[value\].*rowGroups=\[2\]/s);
   });
 });
+
+describe('DataFrame scalar broadcast and fused filter invariants', () => {
+  it('evaluates scalar broadcasts, constant folding, and three-valued logic consistently', async (t) => {
+    const source = salesFrame();
+    const out = await source
+      .withColumns({
+        doubledPlusTen: lit(10).add(source.col('units').mul(2)),
+        folded: lit(2).add(lit(3)),
+        alwaysFalse: source.col('region').eq('west').and(false),
+        alwaysTrue: source.col('region').eq('west').or(true),
+        nullArith: source.col('units').add(lit<number | null>(null)),
+      })
+      .filter(source.col('units').gt(1).and(source.col('amount').isNotNull()))
+      .select({
+        id: source.col('id'),
+        doubledPlusTen: col<number>('doubledPlusTen'),
+        folded: col<number>('folded'),
+        alwaysFalse: col<boolean | null>('alwaysFalse'),
+        alwaysTrue: col<boolean | null>('alwaysTrue'),
+        nullArith: col<number | null>('nullArith'),
+      })
+      .collect();
+
+    t.deepEqual(out.toArray(), [
+      {
+        id: 2,
+        doubledPlusTen: 14,
+        folded: 5,
+        alwaysFalse: false,
+        alwaysTrue: true,
+        nullArith: null,
+      },
+      {
+        id: 5,
+        doubledPlusTen: 14,
+        folded: 5,
+        alwaysFalse: false,
+        alwaysTrue: true,
+        nullArith: null,
+      },
+    ]);
+  });
+
+  it('still rejects unknown columns even when short-circuited by scalar false/true', async (t) => {
+    const source = salesFrame();
+    await t.rejects(
+      () => source.filter(col<boolean | null>('missing_col').and(false)).collect(),
+      /unknown column "missing_col"/,
+    );
+  });
+});

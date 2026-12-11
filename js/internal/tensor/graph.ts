@@ -370,6 +370,14 @@ export function execute(targets: readonly Node[]): Plan {
     const array = valueOf(operand) as DeviceArray;
     return array.exclusive && array.dense ? IN_PLACE : NOT_IN_PLACE;
   };
+  const batched: DeviceBackend[] = [];
+  for (const node of order) {
+    const backend = node.backend;
+    if (backend.beginBatch && !batched.includes(backend)) {
+      batched.push(backend);
+      backend.beginBatch(backend.defaultStream);
+    }
+  }
   try {
     for (const region of fuse(order, wanted)) {
       const node = region.root;
@@ -391,16 +399,18 @@ export function execute(targets: readonly Node[]): Plan {
         }
       }
     }
+    // Every intermediate was freed after its last consumer, so only targets remain.
+    for (const [node, array] of results) node.settle(array);
+    for (const node of consumed) node.release();
   } catch (error) {
     for (const array of results.values()) array.dispose();
     // A consumed value may already have been written in place, and nothing
     // else may read it, so a failed plan releases it as a successful one does.
     for (const node of consumed) node.release();
     throw error;
+  } finally {
+    for (const backend of batched) backend.endBatch?.(backend.defaultStream);
   }
-  // Every intermediate was freed after its last consumer, so only targets remain.
-  for (const [node, array] of results) node.settle(array);
-  for (const node of consumed) node.release();
   return plan;
 }
 

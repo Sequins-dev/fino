@@ -104,6 +104,8 @@ function scores(c: WasmCode, half: boolean, table: number): void {
   const j = c.local('i32');
   const e = c.local('i32');
   const visible = c.local('i32');
+  const qrow = c.local('i32');
+  const krowPtr = c.local('i32');
   const qp = c.local('i32');
   const kp = c.local('i32');
   const kh = c.local('i32');
@@ -141,20 +143,22 @@ function scores(c: WasmCode, half: boolean, table: number): void {
         .op('i32.shl')
         .op('i32.add')
         .set(sp);
+      c.get(Q)
+        .get(h)
+        .get(N)
+        .op('i32.mul')
+        .get(i)
+        .op('i32.add')
+        .get(D)
+        .op('i32.mul')
+        .i32(2)
+        .op('i32.shl')
+        .op('i32.add')
+        .set(qrow);
+      c.get(kh).set(krowPtr);
       c.for(j, 0, { local: visible }, 1, () => {
-        c.get(Q)
-          .get(h)
-          .get(N)
-          .op('i32.mul')
-          .get(i)
-          .op('i32.add')
-          .get(D)
-          .op('i32.mul')
-          .i32(2)
-          .op('i32.shl')
-          .op('i32.add')
-          .set(qp);
-        c.get(kh).get(j).get(KROW).op('i32.mul').op('i32.add').set(kp);
+        c.get(qrow).set(qp);
+        c.get(krowPtr).set(kp);
         c.v128(new Uint8Array(16)).set(acc);
         c.for(e, 0, { local: main }, 4, () => {
           c.get(qp).mem('v128.load', { align: 0 });
@@ -177,6 +181,7 @@ function scores(c: WasmCode, half: boolean, table: number): void {
         });
         c.get(sp).get(sum).get(SCALE).op('f32.mul').mem('f32.store');
         c.get(sp).i32(4).op('i32.add').set(sp);
+        c.get(krowPtr).get(KROW).op('i32.add').set(krowPtr);
       });
     });
   });
@@ -193,13 +198,19 @@ function mix(c: WasmCode, half: boolean, table: number): void {
   const visible = c.local('i32');
   const vh = c.local('i32');
   const srow = c.local('i32');
+  const sp = c.local('i32');
+  const vrowPtr = c.local('i32');
+  const vp = c.local('i32');
   const op = c.local('i32');
+  const opPtr = c.local('i32');
   const main = c.local('i32');
-  const acc = c.local('v128');
+  const wVec = c.local('v128');
   const t = c.local('v128');
-  const sum = c.local('f32');
+  const zero = c.local('v128');
+  const wScalar = c.local('f32');
   const width = half ? 2 : 4;
   c.get(DV).i32(-4).op('i32.and').set(main);
+  c.v128(new Uint8Array(16)).set(zero);
   c.for(h, 0, { local: HEADS }, 1, () => {
     c.get(V)
       .get(h)
@@ -238,52 +249,49 @@ function mix(c: WasmCode, half: boolean, table: number): void {
         .op('i32.shl')
         .op('i32.add')
         .set(op);
-      // Four output values at a time: sum over positions of weight * v.
+      // Zero the output row once, then stream each V[j, :] row sequentially
+      // with j outer and e inner so the KV cache is scanned once per head.
+      c.get(op).set(opPtr);
       c.for(e, 0, { local: main }, 4, () => {
-        c.v128(new Uint8Array(16)).set(acc);
-        c.for(j, 0, { local: visible }, 1, () => {
-          c.get(srow).get(j).i32(2).op('i32.shl').op('i32.add').mem('f32.load').op('f32x4.splat');
-          const address = c.local('i32');
-          c.get(vh)
-            .get(j)
-            .get(VROW)
-            .op('i32.mul')
-            .op('i32.add')
-            .get(e)
-            .i32(width === 2 ? 1 : 2)
-            .op('i32.shl')
-            .op('i32.add')
-            .set(address);
-          load4(c, address, half, t);
-          c.op('f32x4.mul').get(acc).op('f32x4.add').set(acc);
-        });
-        c.get(op)
-          .get(e)
-          .i32(2)
-          .op('i32.shl')
-          .op('i32.add')
-          .get(acc)
-          .mem('v128.store', { align: 0 });
+        c.get(opPtr).get(zero).mem('v128.store', { align: 0 });
+        c.get(opPtr).i32(16).op('i32.add').set(opPtr);
       });
       c.for(e, { local: main }, { local: DV }, 1, () => {
-        c.f32(0).set(sum);
-        c.for(j, 0, { local: visible }, 1, () => {
-          c.get(sum).get(srow).get(j).i32(2).op('i32.shl').op('i32.add').mem('f32.load');
-          const address = c.local('i32');
-          c.get(vh)
-            .get(j)
-            .get(VROW)
-            .op('i32.mul')
+        c.get(opPtr).f32(0).mem('f32.store', { align: 0 });
+        c.get(opPtr).i32(4).op('i32.add').set(opPtr);
+      });
+      c.get(srow).set(sp);
+      c.get(vh).set(vrowPtr);
+      c.for(j, 0, { local: visible }, 1, () => {
+        c.get(sp).mem('f32.load', { align: 0 }).tee(wScalar).op('f32x4.splat').set(wVec);
+        c.get(vrowPtr).set(vp);
+        c.get(op).set(opPtr);
+        c.for(e, 0, { local: main }, 4, () => {
+          c.get(opPtr);
+          c.get(wVec);
+          load4(c, vp, half, t);
+          c.op('f32x4.mul');
+          c.get(opPtr).mem('v128.load', { align: 0 });
+          c.op('f32x4.add');
+          c.mem('v128.store', { align: 0 });
+          c.get(vp)
+            .i32(4 * width)
             .op('i32.add')
-            .get(e)
-            .i32(width === 2 ? 1 : 2)
-            .op('i32.shl')
-            .op('i32.add')
-            .set(address);
-          load1(c, address, half, table);
-          c.op('f32.mul').op('f32.add').set(sum);
+            .set(vp);
+          c.get(opPtr).i32(16).op('i32.add').set(opPtr);
         });
-        c.get(op).get(e).i32(2).op('i32.shl').op('i32.add').get(sum).mem('f32.store');
+        c.for(e, { local: main }, { local: DV }, 1, () => {
+          c.get(opPtr);
+          c.get(opPtr).mem('f32.load', { align: 0 });
+          c.get(wScalar);
+          load1(c, vp, half, table);
+          c.op('f32.mul').op('f32.add');
+          c.mem('f32.store', { align: 0 });
+          c.get(vp).i32(width).op('i32.add').set(vp);
+          c.get(opPtr).i32(4).op('i32.add').set(opPtr);
+        });
+        c.get(sp).i32(4).op('i32.add').set(sp);
+        c.get(vrowPtr).get(VROW).op('i32.add').set(vrowPtr);
       });
     });
   });

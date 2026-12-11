@@ -131,12 +131,6 @@ export interface VectorEntry<M> {
   metadata: M;
 }
 
-interface Slot<M> {
-  vector: Float32Array;
-  norm: number;
-  metadata: M;
-}
-
 interface StoredEntry {
   v: string;
   m?: unknown;
@@ -202,6 +196,66 @@ function score(
   return normA > 0 && normB > 0 ? dot / (normA * normB) : 0;
 }
 
+function encodeSlice(slab: Float32Array, offset: number, length: number): string {
+  const bytes = new Uint8Array(slab.buffer, slab.byteOffset + offset * 4, length * 4);
+  return encodeBase64(bytes);
+}
+
+function dotUnrolled(
+  query: Float64Array,
+  slab: Float32Array,
+  offset: number,
+  dimensions: number,
+): number {
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  const limit = dimensions & ~3;
+  let i = 0;
+  for (; i < limit; i += 4) {
+    const p = offset + i;
+    s0 += query[i]! * slab[p]!;
+    s1 += query[i + 1]! * slab[p + 1]!;
+    s2 += query[i + 2]! * slab[p + 2]!;
+    s3 += query[i + 3]! * slab[p + 3]!;
+  }
+  let dot = s0 + s1 + (s2 + s3);
+  for (; i < dimensions; i++) dot += query[i]! * slab[offset + i]!;
+  return dot;
+}
+
+function l2Unrolled(
+  query: Float64Array,
+  slab: Float32Array,
+  offset: number,
+  dimensions: number,
+): number {
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  const limit = dimensions & ~3;
+  let i = 0;
+  for (; i < limit; i += 4) {
+    const p = offset + i;
+    const d0 = query[i]! - slab[p]!;
+    const d1 = query[i + 1]! - slab[p + 1]!;
+    const d2 = query[i + 2]! - slab[p + 2]!;
+    const d3 = query[i + 3]! - slab[p + 3]!;
+    s0 += d0 * d0;
+    s1 += d1 * d1;
+    s2 += d2 * d2;
+    s3 += d3 * d3;
+  }
+  let sum = s0 + s1 + (s2 + s3);
+  for (; i < dimensions; i++) {
+    const d = query[i]! - slab[offset + i]!;
+    sum += d * d;
+  }
+  return sum === 0 ? 0 : -Math.sqrt(sum);
+}
+
 /**
  * Exact nearest-neighbour index of id → (vector, metadata).
  *
@@ -212,7 +266,17 @@ function score(
 export class VectorIndex<M = unknown> {
   #dimensions: number;
   #metric: VectorMetric;
-  #slots = new Map<string, Slot<M>>();
+  #slots = new Map<string, number>();
+  #ids: (string | undefined)[] = [];
+  #metas: (M | undefined)[] = [];
+  #norms = new Float64Array(0);
+  #slab = new Float32Array(0);
+  #normSlab: Float32Array | null = null;
+  #capacity = 0;
+  #highWater = 0;
+  #freeSlots: number[] = [];
+  #queryBuf: Float64Array;
+  #queryNormBuf: Float64Array | null;
   #store: Store | null;
   #writes = new SerialExecutor();
 
@@ -229,6 +293,8 @@ export class VectorIndex<M = unknown> {
     if (this.#metric !== 'cosine' && this.#metric !== 'dot' && this.#metric !== 'l2') {
       throw new RangeError(`unknown vector metric: ${String(this.#metric)}`);
     }
+    this.#queryBuf = new Float64Array(this.#dimensions);
+    this.#queryNormBuf = this.#metric === 'cosine' ? new Float64Array(this.#dimensions) : null;
     this.#store = null;
   }
 
@@ -272,15 +338,14 @@ export class VectorIndex<M = unknown> {
 
   /** A structured-clone-safe copy of every entry, for `fromSnapshot()`. */
   snapshot(): VectorIndexSnapshot {
+    const d = this.#dimensions;
     const entries: VectorIndexSnapshot['entries'] = [];
     for (const [id, slot] of this.#slots) {
-      entries.push(
-        slot.metadata === undefined
-          ? [id, encodeVector(slot.vector)]
-          : [id, encodeVector(slot.vector), slot.metadata],
-      );
+      const metadata = this.#metas[slot];
+      const encoded = encodeSlice(this.#slab, slot * d, d);
+      entries.push(metadata === undefined ? [id, encoded] : [id, encoded, metadata]);
     }
-    return { dimensions: this.#dimensions, metric: this.#metric, entries };
+    return { dimensions: d, metric: this.#metric, entries };
   }
 
   /** Vector width. */
@@ -306,7 +371,10 @@ export class VectorIndex<M = unknown> {
   /** Return a copy of `id`'s vector and its metadata, or `null`. */
   get(id: string): VectorEntry<M> | null {
     const slot = this.#slots.get(id);
-    return slot ? { vector: slot.vector.slice(), metadata: slot.metadata } : null;
+    if (slot === undefined) return null;
+    const d = this.#dimensions;
+    const off = slot * d;
+    return { vector: this.#slab.slice(off, off + d), metadata: this.#metas[slot] as M };
   }
 
   /** Stored ids in ascending order. */
@@ -316,7 +384,11 @@ export class VectorIndex<M = unknown> {
 
   /** Every entry's id and metadata, in insertion order, without copying vectors. */
   list(): Array<{ id: string; metadata: M }> {
-    return [...this.#slots].map(([id, slot]) => ({ id, metadata: slot.metadata }));
+    const out: Array<{ id: string; metadata: M }> = [];
+    for (const [id, slot] of this.#slots) {
+      out.push({ id, metadata: this.#metas[slot] as M });
+    }
+    return out;
   }
 
   /**
@@ -328,27 +400,29 @@ export class VectorIndex<M = unknown> {
    * succeeds and is unchanged when it fails.
    */
   add(id: string, vector: ArrayLike<number>, metadata?: M): Promise<void> {
-    let slot: Slot<M>;
+    let copied: Float32Array;
+    let vectorNorm: number;
     try {
       if (typeof id !== 'string' || id === '') {
         throw new TypeError('vector id must be a non-empty string');
       }
-      slot = this.#slot(id, Float32Array.from(vector), metadata as M);
+      copied = Float32Array.from(vector);
+      vectorNorm = this.#validateVector(id, copied);
     } catch (error) {
       return Promise.reject(error);
     }
     const store = this.#store;
     if (store === null) {
-      this.#slots.set(id, slot);
+      this.#put(id, copied, vectorNorm, metadata as M);
       return Promise.resolve();
     }
     const entry: StoredEntry = {
-      v: encodeVector(slot.vector),
+      v: encodeVector(copied),
       ...(metadata !== undefined ? { m: metadata } : {}),
     };
     return this.#writes.run(async () => {
       await store.set(id, entry);
-      this.#slots.set(id, slot);
+      this.#put(id, copied, vectorNorm, metadata as M);
     });
   }
 
@@ -358,11 +432,11 @@ export class VectorIndex<M = unknown> {
    */
   remove(id: string): Promise<boolean> {
     const store = this.#store;
-    if (store === null) return Promise.resolve(this.#slots.delete(id));
+    if (store === null) return Promise.resolve(this.#deleteSlot(id));
     return this.#writes.run(async () => {
       if (!this.#slots.has(id)) return false;
       await store.delete(id);
-      return this.#slots.delete(id);
+      return this.#deleteSlot(id);
     });
   }
 
@@ -370,13 +444,13 @@ export class VectorIndex<M = unknown> {
   clear(): Promise<void> {
     const store = this.#store;
     if (store === null) {
-      this.#slots.clear();
+      this.#resetMemory();
       return Promise.resolve();
     }
     return this.#writes.run(async () => {
       for (const id of [...this.#slots.keys()]) {
         await store.delete(id);
-        this.#slots.delete(id);
+        this.#deleteSlot(id);
       }
     });
   }
@@ -388,43 +462,223 @@ export class VectorIndex<M = unknown> {
    * overflows is skipped.
    */
   search(query: ArrayLike<number>, options: VectorSearchOptions<M> = {}): VectorMatch<M>[] {
-    if (query.length !== this.#dimensions) {
-      throw new RangeError(`query has ${query.length} values; index expects ${this.#dimensions}`);
+    const d = this.#dimensions;
+    if (query.length !== d) {
+      throw new RangeError(`query has ${query.length} values; index expects ${d}`);
     }
-    for (let i = 0; i < query.length; i++) {
-      if (!Number.isFinite(query[i])) throw new RangeError(`query has a non-finite value at ${i}`);
+    const qBuf = this.#queryBuf;
+    let qSumSq = 0;
+    for (let i = 0; i < d; i++) {
+      const v = query[i]!;
+      if (!Number.isFinite(v)) throw new RangeError(`query has a non-finite value at ${i}`);
+      qBuf[i] = v;
+      qSumSq += v * v;
     }
     const limit = options.limit ?? 10;
-    if (limit <= 0) return [];
-    const queryNorm = norm(query);
+    const total = this.#slots.size;
+    if (limit <= 0 || total === 0) return [];
+
+    const cap = limit < total ? limit : total;
     const { filter, minScore } = options;
-    const matches: VectorMatch<M>[] = [];
-    for (const [id, slot] of this.#slots) {
-      if (filter !== undefined && !filter(id, slot.metadata)) continue;
-      const value = score(this.#metric, query, queryNorm, slot.vector, slot.norm);
+    const metric = this.#metric;
+    const queryNorm = Math.sqrt(qSumSq);
+    const usePreNormalized =
+      metric === 'cosine' && queryNorm > 0 && Number.isFinite(queryNorm) && this.#normSlab !== null;
+    const qNormBuf = this.#queryNormBuf;
+    if (usePreNormalized && qNormBuf !== null) {
+      const invNorm = 1 / queryNorm;
+      for (let i = 0; i < d; i++) qNormBuf[i] = qBuf[i]! * invNorm;
+    }
+
+    // Fixed-size min-heap of the top `cap` matches, rooted at the worst among them.
+    // Higher score is better; on equal score, lexicographically smaller id is better.
+    const heapScores = new Float64Array(cap);
+    const heapSlots = new Int32Array(cap);
+    const heapIds = new Array<string>(cap);
+    let heapSize = 0;
+
+    const ids = this.#ids;
+    const metas = this.#metas;
+    const norms = this.#norms;
+    const slab = this.#slab;
+    const normSlab = this.#normSlab;
+    const highWater = this.#highWater;
+
+    for (let slot = 0; slot < highWater; slot++) {
+      const id = ids[slot];
+      if (id === undefined) continue;
+      const meta = metas[slot] as M;
+      if (filter !== undefined && !filter(id, meta)) continue;
+
+      const off = slot * d;
+      let value: number;
+      if (metric === 'cosine') {
+        const slotNorm = norms[slot]!;
+        if (queryNorm === 0 || slotNorm === 0) {
+          value = 0;
+        } else if (usePreNormalized) {
+          const dot = dotUnrolled(qNormBuf!, normSlab!, off, d);
+          value = dot > 1 ? 1 : dot < -1 ? -1 : dot;
+        } else {
+          value = dotUnrolled(qBuf, slab, off, d) / (queryNorm * slotNorm);
+        }
+      } else if (metric === 'dot') {
+        value = dotUnrolled(qBuf, slab, off, d);
+      } else {
+        value = l2Unrolled(qBuf, slab, off, d);
+      }
+
       if (!Number.isFinite(value)) continue;
       if (minScore !== undefined && value < minScore) continue;
-      matches.push({ id, score: value, metadata: slot.metadata });
+
+      if (heapSize < cap) {
+        let at = heapSize++;
+        while (at > 0) {
+          const parent = (at - 1) >> 1;
+          const ps = heapScores[parent]!;
+          const pid = heapIds[parent]!;
+          // Move worse element up toward root: parent is better than candidate.
+          if (ps > value || (ps === value && pid < id)) {
+            heapScores[at] = ps;
+            heapSlots[at] = heapSlots[parent]!;
+            heapIds[at] = pid;
+            at = parent;
+          } else {
+            break;
+          }
+        }
+        heapScores[at] = value;
+        heapSlots[at] = slot;
+        heapIds[at] = id;
+      } else {
+        const rootScore = heapScores[0]!;
+        const rootId = heapIds[0]!;
+        if (value > rootScore || (value === rootScore && id < rootId)) {
+          let at = 0;
+          for (;;) {
+            const left = (at << 1) + 1;
+            if (left >= heapSize) break;
+            const right = left + 1;
+            let worst = left;
+            let ws = heapScores[left]!;
+            let wid = heapIds[left]!;
+            if (right < heapSize) {
+              const rs = heapScores[right]!;
+              const rid = heapIds[right]!;
+              if (rs < ws || (rs === ws && rid > wid)) {
+                worst = right;
+                ws = rs;
+                wid = rid;
+              }
+            }
+            // If the candidate is strictly better than the worst child, push the worst child up.
+            if (value > ws || (value === ws && id < wid)) {
+              heapScores[at] = ws;
+              heapSlots[at] = heapSlots[worst]!;
+              heapIds[at] = wid;
+              at = worst;
+            } else {
+              break;
+            }
+          }
+          heapScores[at] = value;
+          heapSlots[at] = slot;
+          heapIds[at] = id;
+        }
+      }
+    }
+
+    const matches = new Array<VectorMatch<M>>(heapSize);
+    for (let i = 0; i < heapSize; i++) {
+      const slot = heapSlots[i]!;
+      matches[i] = {
+        id: heapIds[i]!,
+        score: heapScores[i]!,
+        metadata: metas[slot] as M,
+      };
     }
     matches.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    if (matches.length > limit) matches.length = limit;
     return matches;
   }
 
   #insert(id: string, vector: Float32Array, metadata: M): void {
-    this.#slots.set(id, this.#slot(id, vector, metadata));
+    const vectorNorm = this.#validateVector(id, vector);
+    this.#put(id, vector, vectorNorm, metadata);
   }
 
-  #slot(id: string, vector: Float32Array, metadata: M): Slot<M> {
+  #validateVector(id: string, vector: Float32Array): number {
     if (vector.length !== this.#dimensions) {
       throw new RangeError(
         `vector ${id} has ${vector.length} values; index expects ${this.#dimensions}`,
       );
     }
+    let sumSq = 0;
     for (let i = 0; i < vector.length; i++) {
-      if (!Number.isFinite(vector[i]!))
+      const v = vector[i]!;
+      if (!Number.isFinite(v)) {
         throw new RangeError(`vector ${id} has a non-finite value at ${i}`);
+      }
+      sumSq += v * v;
     }
-    return { vector, norm: norm(vector), metadata };
+    return Math.sqrt(sumSq);
+  }
+
+  #ensureCapacity(needed: number): void {
+    if (needed <= this.#capacity) return;
+    const nextCap = Math.max(16, this.#capacity * 2, needed);
+    const d = this.#dimensions;
+    const nextSlab = new Float32Array(nextCap * d);
+    nextSlab.set(this.#slab);
+    this.#slab = nextSlab;
+    const nextNorms = new Float64Array(nextCap);
+    nextNorms.set(this.#norms);
+    this.#norms = nextNorms;
+    if (this.#metric === 'cosine') {
+      const nextNormSlab = new Float32Array(nextCap * d);
+      if (this.#normSlab !== null) nextNormSlab.set(this.#normSlab);
+      this.#normSlab = nextNormSlab;
+    }
+    this.#capacity = nextCap;
+  }
+
+  #put(id: string, vector: Float32Array, vectorNorm: number, metadata: M): void {
+    const d = this.#dimensions;
+    let slot = this.#slots.get(id);
+    if (slot === undefined) {
+      slot = this.#freeSlots.length > 0 ? this.#freeSlots.pop()! : this.#highWater++;
+      this.#ensureCapacity(this.#highWater);
+      this.#slots.set(id, slot);
+    }
+    this.#ids[slot] = id;
+    this.#metas[slot] = metadata;
+    this.#norms[slot] = vectorNorm;
+    const off = slot * d;
+    this.#slab.set(vector, off);
+    if (this.#normSlab !== null) {
+      if (vectorNorm > 0 && Number.isFinite(vectorNorm)) {
+        const inv = 1 / vectorNorm;
+        for (let i = 0; i < d; i++) this.#normSlab[off + i] = vector[i]! * inv;
+      } else {
+        this.#normSlab.fill(0, off, off + d);
+      }
+    }
+  }
+
+  #deleteSlot(id: string): boolean {
+    const slot = this.#slots.get(id);
+    if (slot === undefined) return false;
+    this.#slots.delete(id);
+    this.#ids[slot] = undefined;
+    this.#metas[slot] = undefined;
+    this.#freeSlots.push(slot);
+    return true;
+  }
+
+  #resetMemory(): void {
+    this.#slots.clear();
+    this.#ids.length = 0;
+    this.#metas.length = 0;
+    this.#freeSlots.length = 0;
+    this.#highWater = 0;
   }
 }

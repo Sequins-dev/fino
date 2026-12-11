@@ -231,6 +231,16 @@ export interface DeviceBackend {
    * reject with the device error one of them raised.
    */
   sync(stream: Stream): Promise<void>;
+  /**
+   * Optional: accumulate subsequent work on `stream` into one device
+   * submission until the matching {@link endBatch}. Calls nest.
+   */
+  beginBatch?(stream: Stream): void;
+  /**
+   * Optional: close the innermost batch opened by {@link beginBatch} on
+   * `stream`, submitting accumulated work when the nesting count reaches zero.
+   */
+  endBatch?(stream: Stream): void;
 
   /**
    * Whether the device can run `op` on these operands.

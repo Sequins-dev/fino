@@ -215,3 +215,69 @@ describe('arrow type helpers', () => {
     );
   });
 });
+
+describe('arrow vector nullCount LUT, monomorphic views, and map direct reads', () => {
+  it('computes exact nullCount across arbitrary bit/byte slice offsets', (t) => {
+    const source: (number | null)[] = [];
+    for (let i = 0; i < 35; i++) source.push(i % 3 === 0 || i % 7 === 0 ? null : i);
+    const vec = arrow.vectorFromArray(source, arrow.int32());
+    for (let start = 0; start <= 10; start++) {
+      for (let end = start; end <= 35; end++) {
+        const sliced = vec.slice(start, end);
+        let expected = 0;
+        for (let i = start; i < end; i++) if (source[i] === null) expected++;
+        t.equal(sliced.nullCount, expected, `slice(${start}, ${end}) nullCount`);
+      }
+    }
+  });
+
+  it('reads aligned and unaligned PrimitiveVector buffers identically across scalar types', (t) => {
+    const raw = new Uint8Array(1 + 4 * 8);
+    const dv = new DataView(raw.buffer, 1);
+    dv.setInt32(0, -42, true);
+    dv.setInt32(4, 123456, true);
+    const unalignedI32 = arrow.makeVector({
+      type: arrow.int32(),
+      length: 2,
+      values: raw.subarray(1, 9),
+    });
+    t.deepEqual(unalignedI32.toArray(), [-42, 123456]);
+
+    const dv64 = new DataView(raw.buffer, 1);
+    dv64.setFloat64(0, 3.25, true);
+    dv64.setFloat64(8, -0.5, true);
+    const unalignedF64 = arrow.makeVector({
+      type: arrow.float64(),
+      length: 2,
+      values: raw.subarray(1, 17),
+    });
+    t.deepEqual(unalignedF64.toArray(), [3.25, -0.5]);
+
+    const alignedI64 = arrow.vectorFromArray([10n, null, -9007199254740995n], arrow.int64());
+    t.deepEqual(alignedI64.toArray(), [10n, null, -9007199254740995n]);
+  });
+
+  it('reads MapVector entries directly from child vectors including sliced maps', (t) => {
+    const entries = new arrow.Field(
+      'entries',
+      arrow.struct([
+        new arrow.Field('key', arrow.utf8(), false),
+        new arrow.Field('value', arrow.int32(), true),
+      ]),
+      false,
+    );
+    const mapVec = arrow.vectorFromArray(
+      [
+        [
+          ['a', 1],
+          ['b', null],
+        ],
+        [],
+        null,
+        [['c', 3]],
+      ],
+      arrow.map(entries),
+    );
+    t.deepEqual(mapVec.slice(1, 4).toArray(), [[], null, [['c', 3]]]);
+  });
+});

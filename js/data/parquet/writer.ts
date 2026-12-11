@@ -34,11 +34,12 @@
  *
  * @internal
  */
-import { Table, RecordBatch } from 'fino:data/arrow';
+import { Table, RecordBatch, type DataType } from 'fino:data/arrow';
+import { fnv1a32 } from 'fino:bytes/checksum';
 import { PType, Encoding, Compression, PageType, ParquetError } from './types.ts';
 import { encodePlain } from './encoding.ts';
 import { encodeDeltaBinaryPacked, encodeDeltaByteArray, encodeByteStreamSplit } from './delta.ts';
-import { encodeRleHybrid, bitWidthForMax } from './levels.ts';
+import { encodeRleHybrid, encodeRleHybridConstant, bitWidthForMax } from './levels.ts';
 import { compressPage, isCodecSupported } from './compression.ts';
 import {
   writePageHeader,
@@ -151,6 +152,251 @@ interface WriteConfig {
  * await new DiskFileSystem().writeFile('scores.parquet', bytes);
  * ```
  */
+const EMPTY_U8 = new Uint8Array(0);
+
+function flatDirectByteWidth(type: DataType, physicalType: number, typeLength?: number): number {
+  switch (physicalType) {
+    case PType.INT32:
+      if (
+        (type.kind === 'int' && type.bitWidth === 32) ||
+        (type.kind === 'date' && type.unit === 0) ||
+        (type.kind === 'time' && type.bitWidth === 32)
+      ) {
+        return 4;
+      }
+      return 0;
+    case PType.INT64:
+      if (
+        (type.kind === 'int' && type.bitWidth === 64) ||
+        type.kind === 'timestamp' ||
+        (type.kind === 'time' && type.bitWidth === 64)
+      ) {
+        return 8;
+      }
+      return 0;
+    case PType.FLOAT:
+      return type.kind === 'float' && type.precision === 1 ? 4 : 0;
+    case PType.DOUBLE:
+      return type.kind === 'float' && type.precision === 2 ? 8 : 0;
+    case PType.FIXED_LEN_BYTE_ARRAY:
+      return type.kind === 'fixedsizebinary' && type.byteWidth === typeLength ? type.byteWidth : 0;
+    default:
+      return 0;
+  }
+}
+
+function encodeFlatDefLevels(
+  batches: RecordBatch[],
+  columnIndex: number,
+  maxDef: number,
+  totalRows: number,
+  totalNulls: number,
+): Uint8Array {
+  if (maxDef === 0 || totalRows === 0) return EMPTY_U8;
+  if (totalNulls === 0) return encodeRleHybridConstant(maxDef, totalRows, bitWidthForMax(maxDef));
+  const levels = new Uint8Array(totalRows);
+  let pos = 0;
+  for (const batch of batches) {
+    const vec = batch.columns[columnIndex]!;
+    const len = batch.numRows;
+    const raw = vec.toRaw();
+    const validity = raw.validity ?? null;
+    if (validity === null || raw.nullCount === 0) {
+      levels.fill(maxDef, pos, pos + len);
+      pos += len;
+    } else {
+      const base = raw.offset ?? 0;
+      for (let i = 0; i < len; i++) {
+        const bit = base + i;
+        levels[pos++] = (validity[bit >> 3]! & (1 << (bit & 7))) !== 0 ? maxDef : 0;
+      }
+    }
+  }
+  return encodeRleHybrid(levels, bitWidthForMax(maxDef));
+}
+
+function tryWriteFlatLeafChunk(
+  descriptor: ColumnDescriptor,
+  batches: RecordBatch[],
+  columnIndex: number,
+  config: WriteConfig,
+  startOffset: number,
+  push: (bytes: Uint8Array) => void,
+): { columnChunk: ColumnChunk; uncompressedSize: bigint } | null {
+  if (config.useDictionary || config.dataEncoding !== 'plain') return null;
+  if (descriptor.maxRepetitionLevel !== 0) return null;
+  const type = descriptor.arrowField.type;
+  const width = flatDirectByteWidth(type, descriptor.physicalType, descriptor.typeLength);
+  const isVarBytes =
+    descriptor.physicalType === PType.BYTE_ARRAY &&
+    (type.kind === 'utf8' || type.kind === 'binary');
+  if (width === 0 && !isVarBytes) return null;
+
+  let totalRows = 0;
+  let totalNulls = 0;
+  for (const batch of batches) {
+    const vec = batch.columns[columnIndex]!;
+    totalRows += batch.numRows;
+    totalNulls += vec.nullCount;
+  }
+  const nonNull = totalRows - totalNulls;
+  const defRaw = encodeFlatDefLevels(
+    batches,
+    columnIndex,
+    descriptor.maxDefinitionLevel,
+    totalRows,
+    totalNulls,
+  );
+
+  let valueBytes: Uint8Array;
+  if (width > 0) {
+    if (nonNull === 0) {
+      valueBytes = EMPTY_U8;
+    } else if (batches.length === 1 && totalNulls === 0) {
+      const raw = batches[0]!.columns[columnIndex]!.toRaw();
+      const base = raw.offset ?? 0;
+      valueBytes = raw.values!.subarray(base * width, (base + totalRows) * width);
+    } else {
+      valueBytes = new Uint8Array(nonNull * width);
+      let dstPos = 0;
+      for (const batch of batches) {
+        const raw = batch.columns[columnIndex]!.toRaw();
+        const len = batch.numRows;
+        const base = raw.offset ?? 0;
+        const src = raw.values!;
+        const validity = raw.validity ?? null;
+        if (validity === null || raw.nullCount === 0) {
+          const slice = src.subarray(base * width, (base + len) * width);
+          valueBytes.set(slice, dstPos);
+          dstPos += slice.byteLength;
+        } else {
+          for (let i = 0; i < len; i++) {
+            const bit = base + i;
+            if ((validity[bit >> 3]! & (1 << (bit & 7))) !== 0) {
+              const srcOff = bit * width;
+              for (let b = 0; b < width; b++) valueBytes[dstPos++] = src[srcOff + b]!;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Flat utf8 / binary: copy directly from Arrow valueOffsets + values into Parquet PLAIN BYTE_ARRAY.
+    if (nonNull === 0) {
+      valueBytes = EMPTY_U8;
+    } else {
+      let totalByteLen = nonNull * 4;
+      for (const batch of batches) {
+        const len = batch.numRows;
+        if (len === 0) continue;
+        const raw = batch.columns[columnIndex]!.toRaw();
+        const base = raw.offset ?? 0;
+        const offsetsBuf = raw.valueOffsets!;
+        const odv = new DataView(offsetsBuf.buffer, offsetsBuf.byteOffset, offsetsBuf.byteLength);
+        const validity = raw.validity ?? null;
+        if (validity === null || raw.nullCount === 0) {
+          totalByteLen += odv.getInt32((base + len) * 4, true) - odv.getInt32(base * 4, true);
+        } else {
+          for (let i = 0; i < len; i++) {
+            const bit = base + i;
+            if ((validity[bit >> 3]! & (1 << (bit & 7))) !== 0) {
+              totalByteLen += odv.getInt32((bit + 1) * 4, true) - odv.getInt32(bit * 4, true);
+            }
+          }
+        }
+      }
+      valueBytes = new Uint8Array(totalByteLen);
+      const outDv = new DataView(valueBytes.buffer);
+      let dstPos = 0;
+      for (const batch of batches) {
+        const len = batch.numRows;
+        if (len === 0) continue;
+        const raw = batch.columns[columnIndex]!.toRaw();
+        const base = raw.offset ?? 0;
+        const offsetsBuf = raw.valueOffsets!;
+        const odv = new DataView(offsetsBuf.buffer, offsetsBuf.byteOffset, offsetsBuf.byteLength);
+        const src = raw.values ?? EMPTY_U8;
+        const validity = raw.validity ?? null;
+        const hasNulls = validity !== null && (raw.nullCount ?? 0) > 0;
+        let prevEnd = odv.getInt32(base * 4, true);
+        for (let i = 0; i < len; i++) {
+          const bit = base + i;
+          const nextEnd = odv.getInt32((bit + 1) * 4, true);
+          if (!hasNulls || (validity![bit >> 3]! & (1 << (bit & 7))) !== 0) {
+            const cellLen = nextEnd - prevEnd;
+            outDv.setUint32(dstPos, cellLen, true);
+            dstPos += 4;
+            if (cellLen > 0) {
+              valueBytes.set(src.subarray(prevEnd, nextEnd), dstPos);
+              dstPos += cellLen;
+            }
+          }
+          prevEnd = nextEnd;
+        }
+      }
+    }
+  }
+
+  return emitDataPageChunk(
+    descriptor,
+    totalRows,
+    nonNull,
+    totalRows,
+    EMPTY_U8,
+    defRaw,
+    valueBytes,
+    Encoding.PLAIN,
+    [Encoding.RLE, Encoding.PLAIN],
+    undefined,
+    0,
+    0,
+    config,
+    startOffset,
+    startOffset,
+    push,
+  );
+}
+
+function shredFlatVarBytes(
+  descriptor: ColumnDescriptor,
+  batches: RecordBatch[],
+  columnIndex: number,
+): LeafStream {
+  const values: unknown[] = [];
+  const defLevels: number[] = [];
+  const repLevels: number[] = [];
+  const maxDef = descriptor.maxDefinitionLevel;
+  for (const batch of batches) {
+    const len = batch.numRows;
+    if (len === 0) continue;
+    const raw = batch.columns[columnIndex]!.toRaw();
+    const base = raw.offset ?? 0;
+    const offsetsBuf = raw.valueOffsets!;
+    const odv = new DataView(offsetsBuf.buffer, offsetsBuf.byteOffset, offsetsBuf.byteLength);
+    const src = raw.values ?? EMPTY_U8;
+    const validity = raw.validity;
+    const hasNulls = validity !== null && (raw.nullCount ?? 0) > 0;
+    let prevEnd = odv.getInt32(base * 4, true);
+    for (let i = 0; i < len; i++) {
+      const bit = base + i;
+      const nextEnd = odv.getInt32((bit + 1) * 4, true);
+      repLevels.push(0);
+      if (!hasNulls || (validity![bit >> 3]! & (1 << (bit & 7))) !== 0) {
+        defLevels.push(maxDef);
+        values.push(src.subarray(prevEnd, nextEnd));
+      } else {
+        defLevels.push(0);
+      }
+      prevEnd = nextEnd;
+    }
+  }
+  return { descriptor, values, defLevels, repLevels };
+}
+
+function appendAll<T>(target: T[], source: readonly T[]): void {
+  for (let i = 0; i < source.length; i++) target.push(source[i]!);
+}
+
 export function writeParquet(
   source: Table | RecordBatch,
   options?: ParquetWriteOptions,
@@ -167,9 +413,42 @@ export function writeParquet(
   };
   const nodes = buildNodes(table.schema);
   const elements = nodesToSchemaElements(nodes);
-  // Shred each top column (across batches) into per-leaf streams, in leaf order.
-  const leafStreams: LeafStream[] = [];
+  const parts: Uint8Array[] = [];
+  let offset = 0;
+  const push = (bytes: Uint8Array): void => {
+    parts.push(bytes);
+    offset += bytes.byteLength;
+  };
+  push(MAGIC);
+  const columnChunks: ColumnChunk[] = [];
+  let totalUncompressed = 0n;
   nodes.forEach((node, columnIndex) => {
+    if (node.kind === 'leaf' && node.descriptor) {
+      const fast = tryWriteFlatLeafChunk(
+        node.descriptor,
+        table.batches,
+        columnIndex,
+        config,
+        offset,
+        push,
+      );
+      if (fast !== null) {
+        columnChunks.push(fast.columnChunk);
+        totalUncompressed += fast.uncompressedSize;
+        return;
+      }
+      const type = node.descriptor.arrowField.type;
+      if (
+        node.descriptor.physicalType === PType.BYTE_ARRAY &&
+        (type.kind === 'utf8' || type.kind === 'binary')
+      ) {
+        const stream = shredFlatVarBytes(node.descriptor, table.batches, columnIndex);
+        const chunk = writeLeafChunk(stream, config, offset, push);
+        columnChunks.push(chunk.columnChunk);
+        totalUncompressed += chunk.uncompressedSize;
+        return;
+      }
+    }
     const leaves = collectLeaves(node);
     const acc: LeafStream[] = leaves.map((d) => ({
       descriptor: d,
@@ -180,27 +459,17 @@ export function writeParquet(
     for (const batch of table.batches) {
       const partial = shredColumn(node, batch.columns[columnIndex]!, batch.numRows);
       for (let i = 0; i < leaves.length; i++) {
-        acc[i]!.values.push(...partial[i]!.values);
-        acc[i]!.defLevels.push(...partial[i]!.defLevels);
-        acc[i]!.repLevels.push(...partial[i]!.repLevels);
+        appendAll(acc[i]!.values, partial[i]!.values);
+        appendAll(acc[i]!.defLevels, partial[i]!.defLevels);
+        appendAll(acc[i]!.repLevels, partial[i]!.repLevels);
       }
     }
-    leafStreams.push(...acc);
+    for (const stream of acc) {
+      const chunk = writeLeafChunk(stream, config, offset, push);
+      columnChunks.push(chunk.columnChunk);
+      totalUncompressed += chunk.uncompressedSize;
+    }
   });
-  const parts: Uint8Array[] = [];
-  let offset = 0;
-  const push = (bytes: Uint8Array): void => {
-    parts.push(bytes);
-    offset += bytes.byteLength;
-  };
-  push(MAGIC);
-  const columnChunks: ColumnChunk[] = [];
-  let totalUncompressed = 0n;
-  for (const stream of leafStreams) {
-    const chunk = writeLeafChunk(stream, config, offset, push);
-    columnChunks.push(chunk.columnChunk);
-    totalUncompressed += chunk.uncompressedSize;
-  }
   const meta: FileMetaData = {
     version: 2,
     schema: elements,
@@ -228,13 +497,101 @@ export function writeParquet(
   }
   return out;
 }
-function lengthPrefixed(levels: number[], maxLevel: number): Uint8Array {
-  if (maxLevel === 0) return new Uint8Array(0);
-  const body = encodeRleHybrid(levels, bitWidthForMax(maxLevel));
+function prependLength(body: Uint8Array, active: boolean): Uint8Array {
+  if (!active) return EMPTY_U8;
   const out = new Uint8Array(4 + body.byteLength);
   new DataView(out.buffer).setUint32(0, body.byteLength, true);
   out.set(body, 4);
   return out;
+}
+function emitDataPageChunk(
+  descriptor: ColumnDescriptor,
+  numLeafSlots: number,
+  nonNullCount: number,
+  numRecords: number,
+  repRaw: Uint8Array,
+  defRaw: Uint8Array,
+  valueBytes: Uint8Array,
+  valueEncoding: number,
+  encodings: number[],
+  dictionaryPageOffset: bigint | undefined,
+  priorUncompressed: number,
+  priorCompressed: number,
+  config: WriteConfig,
+  dataPageOffset: number,
+  _startOffset: number,
+  push: (bytes: Uint8Array) => void,
+): {
+  columnChunk: ColumnChunk;
+  uncompressedSize: bigint;
+} {
+  const { codec, pageVersion } = config;
+  const maxDef = descriptor.maxDefinitionLevel;
+  const maxRep = descriptor.maxRepetitionLevel;
+  let header: Uint8Array;
+  let pageBody: Uint8Array;
+  let uncompressedPageSize: number;
+  if (pageVersion === 2) {
+    const compressedValues = compressPage(codec, valueBytes);
+    pageBody = concat([repRaw, defRaw, compressedValues]);
+    uncompressedPageSize = repRaw.byteLength + defRaw.byteLength + valueBytes.byteLength;
+    header = writePageHeader({
+      type: PageType.DATA_PAGE_V2,
+      uncompressedPageSize,
+      compressedPageSize: pageBody.byteLength,
+      dataPageHeaderV2: {
+        numValues: numLeafSlots,
+        numNulls: numLeafSlots - nonNullCount,
+        numRows: numRecords,
+        encoding: valueEncoding,
+        definitionLevelsByteLength: defRaw.byteLength,
+        repetitionLevelsByteLength: repRaw.byteLength,
+        isCompressed: codec !== Compression.UNCOMPRESSED,
+      },
+    });
+  } else {
+    const repV1 = prependLength(repRaw, maxRep > 0);
+    const defV1 = prependLength(defRaw, maxDef > 0);
+    const uncompressed =
+      repV1.byteLength === 0 && defV1.byteLength === 0
+        ? valueBytes
+        : concat([repV1, defV1, valueBytes]);
+    pageBody = compressPage(codec, uncompressed);
+    uncompressedPageSize = uncompressed.byteLength;
+    header = writePageHeader({
+      type: PageType.DATA_PAGE,
+      uncompressedPageSize,
+      compressedPageSize: pageBody.byteLength,
+      dataPageHeader: {
+        numValues: numLeafSlots,
+        encoding: valueEncoding,
+        definitionLevelEncoding: Encoding.RLE,
+        repetitionLevelEncoding: Encoding.RLE,
+      },
+    });
+  }
+  push(header);
+  push(pageBody);
+  const uncompressedTotal = priorUncompressed + header.byteLength + uncompressedPageSize;
+  const compressedTotal = priorCompressed + header.byteLength + pageBody.byteLength;
+  const meta: ColumnMetaData = {
+    type: descriptor.physicalType,
+    encodings,
+    pathInSchema: descriptor.path,
+    codec,
+    numValues: BigInt(numLeafSlots),
+    totalUncompressedSize: BigInt(uncompressedTotal),
+    totalCompressedSize: BigInt(compressedTotal),
+    dataPageOffset: BigInt(dataPageOffset),
+    dictionaryPageOffset,
+  };
+  return {
+    columnChunk: {
+      fileOffset: dictionaryPageOffset ?? BigInt(dataPageOffset),
+      metaData: meta,
+    },
+    uncompressedSize: BigInt(uncompressedTotal),
+  };
 }
 function writeLeafChunk(
   stream: LeafStream,
@@ -249,24 +606,23 @@ function writeLeafChunk(
   const maxDef = descriptor.maxDefinitionLevel;
   const maxRep = descriptor.maxRepetitionLevel;
   const numLeafSlots = stream.defLevels.length;
-  const numRecords =
-    maxRep > 0 ? stream.repLevels.reduce((n, r) => n + (r === 0 ? 1 : 0), 0) : numLeafSlots;
+  let numRecords = numLeafSlots;
+  if (maxRep > 0) {
+    numRecords = 0;
+    for (let i = 0; i < stream.repLevels.length; i++) {
+      if (stream.repLevels[i] === 0) numRecords++;
+    }
+  }
   const values = stream.values;
-  const { codec, useDictionary, dataEncoding, pageVersion } = config;
+  const { codec, useDictionary, dataEncoding } = config;
   let offset = startOffset;
   let uncompressedTotal = 0;
   let compressedTotal = 0;
   let dictionaryPageOffset: bigint | undefined;
   const encodings: number[] = [Encoding.RLE, Encoding.PLAIN];
-  // Level bytes shared by both page versions (v1 prefixed, v2 raw).
-  const repRawV2 =
-    maxRep > 0 ? encodeRleHybrid(stream.repLevels, bitWidthForMax(maxRep)) : new Uint8Array(0);
-  const defRawV2 =
-    maxDef > 0 ? encodeRleHybrid(stream.defLevels, bitWidthForMax(maxDef)) : new Uint8Array(0);
-  const levelsV1 = concat([
-    lengthPrefixed(stream.repLevels, maxRep),
-    lengthPrefixed(stream.defLevels, maxDef),
-  ]);
+  // Encode each level stream at most once (used directly by v2, length-prefixed by v1).
+  const repRaw = maxRep > 0 ? encodeRleHybrid(stream.repLevels, bitWidthForMax(maxRep)) : EMPTY_U8;
+  const defRaw = maxDef > 0 ? encodeRleHybrid(stream.defLevels, bitWidthForMax(maxDef)) : EMPTY_U8;
   let valueBytes: Uint8Array;
   let valueEncoding: number;
   if (useDictionary) {
@@ -301,68 +657,24 @@ function writeLeafChunk(
     valueEncoding = encoded.encoding;
     encodings[1] = valueEncoding;
   }
-  // Emit the data page (v1 or v2).
-  const dataPageOffset = offset;
-  let header: Uint8Array;
-  let pageBody: Uint8Array;
-  let uncompressedPageSize: number;
-  if (pageVersion === 2) {
-    const compressedValues = compressPage(codec, valueBytes);
-    pageBody = concat([repRawV2, defRawV2, compressedValues]);
-    uncompressedPageSize = repRawV2.byteLength + defRawV2.byteLength + valueBytes.byteLength;
-    header = writePageHeader({
-      type: PageType.DATA_PAGE_V2,
-      uncompressedPageSize,
-      compressedPageSize: pageBody.byteLength,
-      dataPageHeaderV2: {
-        numValues: numLeafSlots,
-        numNulls: numLeafSlots - values.length,
-        numRows: numRecords,
-        encoding: valueEncoding,
-        definitionLevelsByteLength: defRawV2.byteLength,
-        repetitionLevelsByteLength: repRawV2.byteLength,
-        isCompressed: codec !== Compression.UNCOMPRESSED,
-      },
-    });
-  } else {
-    const uncompressed = concat([levelsV1, valueBytes]);
-    pageBody = compressPage(codec, uncompressed);
-    uncompressedPageSize = uncompressed.byteLength;
-    header = writePageHeader({
-      type: PageType.DATA_PAGE,
-      uncompressedPageSize,
-      compressedPageSize: pageBody.byteLength,
-      dataPageHeader: {
-        numValues: numLeafSlots,
-        encoding: valueEncoding,
-        definitionLevelEncoding: Encoding.RLE,
-        repetitionLevelEncoding: Encoding.RLE,
-      },
-    });
-  }
-  push(header);
-  push(pageBody);
-  offset += header.byteLength + pageBody.byteLength;
-  uncompressedTotal += header.byteLength + uncompressedPageSize;
-  compressedTotal += header.byteLength + pageBody.byteLength;
-  const meta: ColumnMetaData = {
-    type: descriptor.physicalType,
+  return emitDataPageChunk(
+    descriptor,
+    numLeafSlots,
+    values.length,
+    numRecords,
+    repRaw,
+    defRaw,
+    valueBytes,
+    valueEncoding,
     encodings,
-    pathInSchema: descriptor.path,
-    codec,
-    numValues: BigInt(numLeafSlots),
-    totalUncompressedSize: BigInt(uncompressedTotal),
-    totalCompressedSize: BigInt(compressedTotal),
-    dataPageOffset: BigInt(dataPageOffset),
     dictionaryPageOffset,
-  };
-  return {
-    columnChunk: {
-      fileOffset: dictionaryPageOffset ?? BigInt(dataPageOffset),
-      metaData: meta,
-    },
-    uncompressedSize: BigInt(uncompressedTotal),
-  };
+    uncompressedTotal,
+    compressedTotal,
+    config,
+    offset,
+    startOffset,
+    push,
+  );
 }
 const _encoder = new TextEncoder();
 function toU8(value: unknown): Uint8Array {
@@ -414,22 +726,57 @@ function encodeValues(
     encoding: Encoding.PLAIN,
   };
 }
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  const len = a.byteLength;
+  if (len !== b.byteLength) return false;
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 function buildDictionary(values: unknown[]): {
   dictionary: unknown[];
   indices: number[];
 } {
   const dictionary: unknown[] = [];
   const indexByKey = new Map<unknown, number>();
-  const indices: number[] = [];
-  for (const v of values) {
-    const key = v instanceof Uint8Array ? `b:${String.fromCharCode(...v)}` : v;
-    let idx = indexByKey.get(key);
-    if (idx === undefined) {
-      idx = dictionary.length;
-      dictionary.push(v);
-      indexByKey.set(key, idx);
+  const byteBuckets = new Map<number, number[]>();
+  const indices = new Array<number>(values.length);
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (v instanceof Uint8Array) {
+      const h = fnv1a32(v);
+      let bucket = byteBuckets.get(h);
+      let idx = -1;
+      if (bucket !== undefined) {
+        for (let b = 0; b < bucket.length; b++) {
+          const candidate = bucket[b]!;
+          if (bytesEqual(dictionary[candidate] as Uint8Array, v)) {
+            idx = candidate;
+            break;
+          }
+        }
+      }
+      if (idx === -1) {
+        idx = dictionary.length;
+        dictionary.push(v);
+        if (bucket === undefined) {
+          bucket = [idx];
+          byteBuckets.set(h, bucket);
+        } else {
+          bucket.push(idx);
+        }
+      }
+      indices[i] = idx;
+    } else {
+      let idx = indexByKey.get(v);
+      if (idx === undefined) {
+        idx = dictionary.length;
+        dictionary.push(v);
+        indexByKey.set(v, idx);
+      }
+      indices[i] = idx;
     }
-    indices.push(idx);
   }
   return {
     dictionary,
