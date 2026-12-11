@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use libffi::middle::{Cif, CodePtr};
 use libloading::Library;
@@ -52,6 +54,24 @@ impl DynLib {
     }
 }
 
+/// Immutable, read-only libffi call interface wrapper safe to share across
+/// background async-FFI worker threads via `Arc<SharedCif>`.
+pub struct SharedCif(Cif);
+
+// SAFETY: `Cif` is constructed once at `dlopen` / `ffiFunction` time and only
+// read concurrently by `ffi_call` during async FFI dispatch.
+unsafe impl Send for SharedCif {}
+unsafe impl Sync for SharedCif {}
+
+impl Deref for SharedCif {
+    type Target = Cif;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// A resolved FFI symbol: a function pointer paired with its pre-built `Cif`
 /// and the declared JS-level parameter / return types.
 ///
@@ -59,10 +79,14 @@ impl DynLib {
 pub struct FfiSymbol {
     pub diagnostic_label: String,
     pub code_ptr: CodePtr,
-    pub cif: Cif,
+    pub cif: Arc<SharedCif>,
     pub param_types: Vec<NativeType>,
     pub result_type: NativeType,
     pub fast_call_kind: FastCallKind,
+    /// When `true`, the synchronous slow-callback path can invoke `code_ptr`
+    /// directly via GPR registers without going through libffi (includes
+    /// pointer-returning GPR-only signatures like `malloc` or `SSL_new`).
+    pub direct_dispatch: bool,
     /// When `true`, calls are dispatched to the blocking thread pool and
     /// return a JS `Promise`. Buffer params pin their backing stores in
     /// `AsyncFfiWork`; pointer params are raw addresses and callers must ensure
@@ -103,10 +127,16 @@ impl FfiSymbol {
             Cif::new(ffi_params, ffi_result)
         };
 
+        let direct_dispatch = !nonblocking
+            && variadic.is_none()
+            && param_types.len() <= 16
+            && result_type.is_direct_return()
+            && param_types.iter().all(NativeType::is_fast_param);
+
         Ok(Self {
             diagnostic_label: String::new(),
             code_ptr,
-            cif,
+            cif: Arc::new(SharedCif(cif)),
             fast_call_kind: if !fast_enabled || nonblocking || variadic.is_some() {
                 // Async symbols: Promise return can't be a scalar fast-call return.
                 // Variadic symbols: call_direct uses non-variadic extern-C fn types
@@ -115,6 +145,7 @@ impl FfiSymbol {
             } else {
                 fast::classify_fast_call(&param_types, &result_type)
             },
+            direct_dispatch,
             param_types,
             result_type,
             nonblocking,
@@ -214,5 +245,25 @@ mod tests {
             sym.fast_call_kind,
             crate::ffi::fast::FastCallKind::None
         ));
+        assert!(sym.direct_dispatch);
+    }
+
+    #[test]
+    fn pointer_return_uses_direct_dispatch_without_fast_api() {
+        let sym = FfiSymbol::new(
+            CodePtr::from_ptr(std::ptr::null()),
+            vec![NativeType::USize],
+            NativeType::Pointer,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            sym.fast_call_kind,
+            crate::ffi::fast::FastCallKind::None
+        ));
+        assert!(sym.direct_dispatch);
     }
 }

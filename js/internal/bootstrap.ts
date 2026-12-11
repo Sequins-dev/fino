@@ -59,6 +59,7 @@ import {
 import {
   tick,
   alive,
+  hasPendingTurnWork,
   registerWakeSource,
   _advanceVirtualTime,
   _trackAtomicsWaiter,
@@ -523,7 +524,7 @@ export function driveLoop(
     }
     report(done);
     if (done && (finishWhenDone() || !alive())) return -1;
-    return count + delivered + advanced;
+    return count + delivered + advanced + (hasPendingTurnWork() ? 1 : 0);
   }
   runLoop(step, onDone);
 }

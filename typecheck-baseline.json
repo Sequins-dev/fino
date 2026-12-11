@@ -96,7 +96,6 @@
   "js/internal/objc/index.ts": 1,
   "js/internal/orchestrator/index.ts": 1,
   "js/internal/realm/transport-port.ts": 7,
-  "js/internal/runtime/io_uring.ts": 13,
   "js/internal/scheduler/reactor.ts": 1,
   "js/internal/security/sandbox/cgroup.ts": 9,
   "js/internal/security/sandbox/ffi.ts": 12,

@@ -314,7 +314,17 @@ export function clearInterval(id: number): void {
  * ```
  */
 export function setImmediate(fn: (...args: any[]) => void, ...args: any[]): number {
-  return setTimeout(fn, 0, ...args);
+  const id = _nextId++;
+  const state: TimerState = {
+    cancelled: false,
+    cancelCurrent: () => {},
+  };
+  state.cancelCurrent = loop.onNextTurn(function fireImmediate() {
+    _timers.delete(id);
+    if (!state.cancelled) fn(...args);
+  }, true);
+  _timers.set(id, state);
+  return id;
 }
 /**
  * Cancel a pending `setImmediate`. No-op if `id` is unknown or already fired.

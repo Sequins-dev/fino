@@ -371,6 +371,32 @@ declare module 'internal:inspector' {
 }
 
 /**
+ * internal:encoding-native — Rust-backed V8 SIMD UTF-8 primitives.
+ *
+ * @internal
+ */
+declare module 'internal:encoding-native' {
+  /**
+   * Encode a JS string to UTF-8 bytes in one allocation using V8's `write_utf8_v2`.
+   * When `nullTerminate` is true, appends a trailing `0x00` byte.
+   */
+  export function encodeUtf8(str: string, nullTerminate?: boolean): Uint8Array;
+  /**
+   * Decode UTF-8 bytes to a JS string using V8's SIMD `new_from_utf8`.
+   */
+  export function decodeUtf8(
+    bytes: ArrayBuffer | SharedArrayBuffer | ArrayBufferView,
+    fatal?: boolean,
+    skipBom?: boolean,
+  ): string;
+  /**
+   * Encode as many complete UTF-8 sequences from `str` into `dest` as fit,
+   * writing `[read, written]` into `out`.
+   */
+  export function encodeUtf8Into(str: string, dest: Uint8Array, out: Uint32Array): void;
+}
+
+/**
  * internal:serializer — Rust-backed V8 value serialization.
  *
  * @internal

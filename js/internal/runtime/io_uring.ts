@@ -155,14 +155,26 @@ export class IoUringBackend implements LoopBackend {
   readonly #sqRing: object;
   readonly #sqRingSize: number;
   readonly #sqWords: Uint32Array;
+  readonly #sqMask: number;
+  readonly #sqHeadIdx: number;
+  readonly #sqTailIdx: number;
+  readonly #sqArrayIdx: number;
   readonly #cqRing: object;
   readonly #cqRingSize: number;
   readonly #cqWords: Uint32Array;
+  readonly #cqI32: Int32Array;
+  readonly #cqU64: BigUint64Array | null;
+  readonly #cqView: DataView;
+  readonly #cqMask: number;
+  readonly #cqHeadIdx: number;
+  readonly #cqTailIdx: number;
+  readonly #cqesOff: number;
   readonly #sqes: object;
   readonly #sqesSize: number;
-  readonly #sqOff: SqRingOffsets;
-  readonly #cqOff: CqRingOffsets;
+  readonly #sqeU32: Uint32Array;
+  readonly #sqeU64: BigUint64Array;
   readonly #sqEntries: number;
+  readonly #signalDrainBuf = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
   #pendingSubmissions = 0;
   readonly #timerBufs = new Map<number, ArrayBuffer>();
   readonly #waitTimerBufs = new Map<number, ArrayBuffer>();
@@ -211,6 +223,9 @@ export class IoUringBackend implements LoopBackend {
     let sqes: ArrayBuffer | null = null;
     let sqWords: Uint32Array | null = null;
     let cqWords: Uint32Array | null = null;
+    let sqeU32: Uint32Array | null = null;
+    let sqeU64: BigUint64Array | null = null;
+    let cqBuf: ArrayBuffer | null = null;
     try {
       sqRing = lib.symbols.mmap(
         Pointer.null(),
@@ -249,10 +264,15 @@ export class IoUringBackend implements LoopBackend {
         throw new Error('io_uring mmap failed');
       }
       sqWords = new Uint32Array(Pointer.view(sqRing!, sqRingSize));
-      cqWords = new Uint32Array(Pointer.view(cqRing!, cqRingSize));
+      cqBuf = Pointer.view(cqRing!, cqRingSize);
+      cqWords = new Uint32Array(cqBuf);
+      const sqesBuf = Pointer.view(sqes!, sqesSize);
+      sqeU32 = new Uint32Array(sqesBuf);
+      sqeU64 = new BigUint64Array(sqesBuf);
     } catch (err) {
       if (sqWords !== null) (sqWords.buffer as ArrayBuffer).transfer(0);
       if (cqWords !== null) (cqWords.buffer as ArrayBuffer).transfer(0);
+      if (sqeU32 !== null) (sqeU32.buffer as ArrayBuffer).transfer(0);
       if (sqes !== null) lib.symbols.munmap(sqes, sqesSize);
       if (cqRing !== null) lib.symbols.munmap(cqRing, cqRingSize);
       if (sqRing !== null) lib.symbols.munmap(sqRing, sqRingSize);
@@ -263,13 +283,25 @@ export class IoUringBackend implements LoopBackend {
     this.#sqRing = sqRing!;
     this.#sqRingSize = sqRingSize;
     this.#sqWords = sqWords;
+    this.#sqMask = sqWords[sqOff.ring_mask >>> 2]!;
+    this.#sqHeadIdx = sqOff.head >>> 2;
+    this.#sqTailIdx = sqOff.tail >>> 2;
+    this.#sqArrayIdx = sqOff.array >>> 2;
     this.#cqRing = cqRing!;
     this.#cqRingSize = cqRingSize;
     this.#cqWords = cqWords;
+    this.#cqI32 = new Int32Array(cqBuf!);
+    this.#cqU64 =
+      (cqOff.cqes & 7) === 0 && (cqRingSize & 7) === 0 ? new BigUint64Array(cqBuf!) : null;
+    this.#cqView = new DataView(cqBuf!);
+    this.#cqMask = cqWords[cqOff.ring_mask >>> 2]!;
+    this.#cqHeadIdx = cqOff.head >>> 2;
+    this.#cqTailIdx = cqOff.tail >>> 2;
+    this.#cqesOff = cqOff.cqes;
     this.#sqes = sqes!;
     this.#sqesSize = sqesSize;
-    this.#sqOff = sqOff;
-    this.#cqOff = cqOff;
+    this.#sqeU32 = sqeU32!;
+    this.#sqeU64 = sqeU64!;
     this.#sqEntries = sqEntries;
   }
 
@@ -322,35 +354,38 @@ export class IoUringBackend implements LoopBackend {
     userData: bigint,
     pollEvents: number,
   ): void {
-    let tail = Atomics.load(this.#sqWords, this.#sqOff.tail / 4);
-    let head = Atomics.load(this.#sqWords, this.#sqOff.head / 4);
+    let tail = Atomics.load(this.#sqWords, this.#sqTailIdx);
+    let head = Atomics.load(this.#sqWords, this.#sqHeadIdx);
     if ((tail - head) >>> 0 >= this.#sqEntries) {
       this.#submitPending();
-      tail = Atomics.load(this.#sqWords, this.#sqOff.tail / 4);
-      head = Atomics.load(this.#sqWords, this.#sqOff.head / 4);
+      tail = Atomics.load(this.#sqWords, this.#sqTailIdx);
+      head = Atomics.load(this.#sqWords, this.#sqHeadIdx);
       if ((tail - head) >>> 0 >= this.#sqEntries) {
         const ret = this.#enter(0, 1, IORING_ENTER_GETEVENTS);
         if (ret < 0) throw new Error(`io_uring_enter (capacity wait) failed: ${ret}`);
-        tail = Atomics.load(this.#sqWords, this.#sqOff.tail / 4);
+        tail = Atomics.load(this.#sqWords, this.#sqTailIdx);
       }
     }
-    const mask = Pointer.readU32(this.#sqRing, this.#sqOff.ring_mask);
-    const index = tail & mask;
-    const sqeBase = index * 64;
-    for (let i = 0; i < 64; i += 8) {
-      Pointer.writeU64(this.#sqes, sqeBase + i, 0n);
-    }
-    Pointer.writeU8(this.#sqes, sqeBase + 0, opcode);
-    Pointer.writeI32(this.#sqes, sqeBase + 4, fd);
-    Pointer.writeU64(this.#sqes, sqeBase + 8, BigInt(off));
-    Pointer.writeU64(this.#sqes, sqeBase + 16, BigInt(addr));
-    Pointer.writeU32(this.#sqes, sqeBase + 24, len);
-    Pointer.writeU32(this.#sqes, sqeBase + 28, pollEvents);
-    Pointer.writeU64(this.#sqes, sqeBase + 32, userData);
-    const arrayOff = this.#sqOff.array + index * 4;
-    Pointer.writeU32(this.#sqRing, arrayOff, index);
+    const index = tail & this.#sqMask;
+    const u64Base = index << 3;
+    const u32Base = index << 4;
+    const sqeU64 = this.#sqeU64;
+    const sqeU32 = this.#sqeU32;
+    sqeU64[u64Base] = 0n;
+    sqeU64[u64Base + 1] = BigInt(off);
+    sqeU64[u64Base + 2] = BigInt(addr);
+    sqeU64[u64Base + 3] = 0n;
+    sqeU64[u64Base + 4] = userData;
+    sqeU64[u64Base + 5] = 0n;
+    sqeU64[u64Base + 6] = 0n;
+    sqeU64[u64Base + 7] = 0n;
+    sqeU32[u32Base] = opcode & 0xff;
+    sqeU32[u32Base + 1] = fd | 0;
+    sqeU32[u32Base + 6] = len >>> 0;
+    sqeU32[u32Base + 7] = pollEvents >>> 0;
+    this.#sqWords[this.#sqArrayIdx + index] = index;
     // Release the initialized SQE and array slot before publishing the tail.
-    Atomics.store(this.#sqWords, this.#sqOff.tail / 4, (tail + 1) >>> 0);
+    Atomics.store(this.#sqWords, this.#sqTailIdx, (tail + 1) >>> 0);
     this.#pendingSubmissions++;
   }
 
@@ -387,13 +422,19 @@ export class IoUringBackend implements LoopBackend {
     const events: CqeEvent[] = [];
     const rearmPersistentReads: Array<{ fd: number; userData: number }> = [];
     const rearmSignals: number[] = [];
-    let head = Atomics.load(this.#cqWords, this.#cqOff.head / 4);
-    const tail = Atomics.load(this.#cqWords, this.#cqOff.tail / 4);
-    const mask = Pointer.readU32(this.#cqRing, this.#cqOff.ring_mask);
+    let head = Atomics.load(this.#cqWords, this.#cqHeadIdx);
+    const tail = Atomics.load(this.#cqWords, this.#cqTailIdx);
+    const mask = this.#cqMask;
+    const cqesOff = this.#cqesOff;
+    const cqU64 = this.#cqU64;
+    const cqI32 = this.#cqI32;
+    const cqView = this.#cqView;
     for (; head !== tail; head = (head + 1) >>> 0) {
-      const cqeBase = this.#cqOff.cqes + (head & mask) * 16;
-      const userData = unpackUserData(Pointer.readU64(this.#cqRing, cqeBase));
-      const res = Pointer.readI32(this.#cqRing, cqeBase + 8);
+      const cqeBase = cqesOff + ((head & mask) << 4);
+      const rawUserData =
+        cqU64 !== null ? cqU64[cqeBase >>> 3]! : cqView.getBigUint64(cqeBase, true);
+      const userData = unpackUserData(rawUserData);
+      const res = cqI32[(cqeBase >>> 2) + 2]!;
       let filter: number;
       let ident = userData.ident;
       if (userData.kind === USER_DATA_TIMER) {
@@ -417,8 +458,7 @@ export class IoUringBackend implements LoopBackend {
       } else if (userData.kind === USER_DATA_SIGNAL && this.#signalFdToSig.has(ident)) {
         const signo = this.#signalFdToSig.get(ident);
         if (signo === undefined) continue;
-        const drained = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
-        this.#lib.symbols.read(ident, drained, SIGNAL_DRAIN_SIZE);
+        this.#lib.symbols.read(ident, this.#signalDrainBuf, SIGNAL_DRAIN_SIZE);
         if (this.#signalFdToSig.has(ident)) {
           rearmSignals.push(ident);
         }
@@ -452,7 +492,7 @@ export class IoUringBackend implements LoopBackend {
       }
       events.push({ ident, filter, flags: 0, res });
     }
-    Atomics.store(this.#cqWords, this.#cqOff.head / 4, head);
+    Atomics.store(this.#cqWords, this.#cqHeadIdx, head);
     for (const { fd, userData } of rearmPersistentReads) {
       this.#submitSqe(
         IORING_OP_POLL_ADD,
@@ -644,9 +684,14 @@ export class IoUringBackend implements LoopBackend {
         0,
       );
     }
-    this.#submitPending();
-    const ret = this.#enter(0, 1, IORING_ENTER_GETEVENTS);
+    // Submit queued SQEs and wait for at least one CQE in a single enter syscall.
+    const pending = this.#pendingSubmissions;
+    const ret = this.#enter(pending, 1, IORING_ENTER_GETEVENTS);
     if (ret < 0) throw new Error(`io_uring_enter (wait) failed: ${ret}`);
+    if (pending > 0) {
+      this.#pendingSubmissions = Math.max(0, pending - ret);
+      if (this.#pendingSubmissions > 0) this.#submitPending();
+    }
     const events = this.#drainCqes();
     if (waitTimerId !== null && this.#waitTimerBufs.has(waitTimerId)) {
       this.#submitSqe(
@@ -709,6 +754,7 @@ export class IoUringBackend implements LoopBackend {
     // Detach the aliases before unmapping their native storage.
     (this.#sqWords.buffer as ArrayBuffer).transfer(0);
     (this.#cqWords.buffer as ArrayBuffer).transfer(0);
+    (this.#sqeU32.buffer as ArrayBuffer).transfer(0);
     this.#lib.symbols.munmap(this.#sqRing, this.#sqRingSize);
     this.#lib.symbols.munmap(this.#cqRing, this.#cqRingSize);
     this.#lib.symbols.munmap(this.#sqes, this.#sqesSize);

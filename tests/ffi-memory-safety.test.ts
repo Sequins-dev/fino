@@ -128,6 +128,140 @@ describe('C4 — FFI pointer bounds, null checks, fast API, and struct validatio
     }
   });
 
+  it('Pointer Fast API overloads preserve values and exact error semantics after TurboFan warmup', (t) => {
+    const backing = new ArrayBuffer(64);
+    const ptr = Pointer.of(backing)!;
+    const src = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+    const dest = new Uint8Array(8);
+    const zeroPtr = new ArrayBuffer(8); // address 0n
+    const shortPtr = new ArrayBuffer(4);
+
+    // Warm up every fast-API Pointer method past TurboFan's threshold.
+    let acc = 0;
+    let addrSeen = 0n;
+    for (let i = 0; i < 20_000; i++) {
+      Pointer.writeU8(ptr, 0, i & 0xff);
+      Pointer.writeU32(ptr, 4, (i * 3) >>> 0);
+      Pointer.writeI32(ptr, 8, -i);
+      Pointer.writeU64(ptr, 16, BigInt(i) + 0x1_0000_0000n);
+      Pointer.writeF64(ptr, 24, i * 0.5);
+      Pointer.copyTo(ptr, src);
+      Pointer.copyFromInto(dest, ptr, 8);
+      Pointer.copyFromInto(dest, ptr);
+      acc +=
+        Pointer.readU8(ptr) +
+        Pointer.readU8(ptr, 1) +
+        Pointer.readU32(ptr) +
+        Pointer.readU32(ptr, 4) +
+        Pointer.readI32(ptr) +
+        Pointer.readI32(ptr, 8) +
+        Pointer.readF64(ptr) +
+        Pointer.readF64(ptr, 24);
+      addrSeen = Pointer.addr(dest);
+    }
+    t.ok(Number.isFinite(acc), 'warmed Pointer fast calls produced finite values');
+    t.ok(addrSeen > 0n, 'Pointer.addr fast path returns non-zero BigInt address');
+    t.equal(
+      Pointer.addr(src.subarray(2)),
+      Pointer.addr(src) + 2n,
+      'Pointer.addr applies byteOffset',
+    );
+    t.deepEqual([...dest], [10, 20, 30, 40, 50, 60, 70, 80], 'copyTo + copyFromInto round-trip');
+
+    // Verify all error paths after TurboFan optimization.
+    const badPtrs: unknown[] = [null, zeroPtr, shortPtr, 'not-a-ptr'];
+    for (const bad of badPtrs) {
+      t.throws(() => Pointer.readU8(bad as never, 0), TypeError);
+      t.throws(() => Pointer.readU8(bad as never), TypeError);
+      t.throws(() => Pointer.readU32(bad as never, 0), TypeError);
+      t.throws(() => Pointer.readI32(bad as never, 0), TypeError);
+      t.throws(() => Pointer.readF64(bad as never, 0), TypeError);
+      t.throws(() => Pointer.writeU8(bad as never, 0, 1), TypeError);
+      t.throws(() => Pointer.writeU32(bad as never, 0, 1), TypeError);
+      t.throws(() => Pointer.writeI32(bad as never, 0, 1), TypeError);
+      t.throws(() => Pointer.writeU64(bad as never, 0, 1n), TypeError);
+    }
+    t.throws(() => Pointer.readU8(ptr, -1), TypeError);
+    t.throws(() => Pointer.readU32(ptr, -4), TypeError);
+    t.throws(() => Pointer.readI32(ptr, -4), TypeError);
+    t.throws(() => Pointer.readF64(ptr, -8), TypeError);
+    t.throws(() => Pointer.writeU8(ptr, -1, 1), TypeError);
+    t.throws(() => Pointer.writeU32(ptr, -4, 1), TypeError);
+    t.throws(() => Pointer.writeI32(ptr, -4, 1), TypeError);
+    t.throws(() => Pointer.writeU64(ptr, -8, 1n), TypeError);
+
+    t.throws(() => Pointer.copyFromInto(dest, ptr, -1), TypeError, 'negative length rejected');
+    t.throws(() => Pointer.copyFromInto(dest, ptr, 9), TypeError, 'OOB length rejected');
+    t.throws(
+      () => Pointer.copyFromInto(dest, null, 4),
+      TypeError,
+      'null src with len > 0 rejected',
+    );
+    t.throws(() => Pointer.copyFromInto({} as never, ptr, 4), TypeError, 'invalid dest rejected');
+    // Zero-length copyFromInto with null src is a valid no-op.
+    Pointer.copyFromInto(dest, null, 0);
+
+    t.throws(() => Pointer.copyTo(ptr, {} as never), TypeError, 'copyTo invalid src rejected');
+    t.throws(() => Pointer.copyTo(shortPtr, src), TypeError, 'copyTo short ptr rejected');
+    t.throws(() => Pointer.addr({} as never), TypeError, 'addr invalid src rejected');
+  });
+
+  it('cstr and readCStr handle ASCII, UTF-8, >4 KiB strings, offsets, maxBytes, and null/bounds errors', async (t) => {
+    const { readCStr, writeU32, readU32, writeU64, readU64 } = await import('internal:ffi/marshal');
+
+    // Empty and ASCII cstr (single-alloc NUL-terminated).
+    const empty = cstr('');
+    t.deepEqual([...empty], [0]);
+    t.equal(readCStr(Pointer.of(empty)), '');
+
+    const ascii = cstr('hello world');
+    t.equal(ascii.byteLength, 12);
+    t.equal(ascii[11], 0);
+    t.equal(readCStr(Pointer.of(ascii)), 'hello world');
+    t.equal(readCStr(Pointer.of(ascii), 6), 'world');
+    t.equal(readCStr(Pointer.of(ascii), 0, 5), 'hello');
+    t.equal(readCStr(Pointer.of(ascii), 6, 3), 'wor');
+    t.equal(readCStr(Pointer.of(ascii), 0, 0), '');
+    t.equal(readCStr(Pointer.of(ascii), 0, -5), '');
+    t.equal(readCStr(Pointer.of(ascii), 0, Number.NaN), '');
+    t.equal(readCStr(Pointer.of(ascii), 0, Number.POSITIVE_INFINITY), 'hello world');
+
+    // Multi-byte UTF-8 and astral emoji.
+    const utf8Text = 'café 🚀 日本語';
+    const utf8Buf = cstr(utf8Text);
+    t.equal(utf8Buf[utf8Buf.byteLength - 1], 0);
+    t.equal(readCStr(Pointer.of(utf8Buf)), utf8Text);
+
+    // > 4 KiB string exercises Pointer.copyFrom fallback past scratch buffer.
+    const largeText = 'aβ🎉'.repeat(2000);
+    const largeBuf = cstr(largeText);
+    t.ok(largeBuf.byteLength > 4096);
+    t.equal(readCStr(Pointer.of(largeBuf)), largeText);
+    t.equal(readCStr(Pointer.of(largeBuf), 0, 5000).length > 0, true);
+
+    // Null & error paths.
+    t.equal(readCStr(null), '');
+    t.equal(readCStr(undefined), '');
+    t.throws(
+      () => readCStr(new ArrayBuffer(8)),
+      TypeError,
+      'zero-address pointer throws TypeError',
+    );
+    t.throws(() => readCStr(new ArrayBuffer(4)), TypeError, 'short pointer throws TypeError');
+    t.throws(() => readCStr(Pointer.of(ascii), -1), TypeError, 'negative offset throws TypeError');
+
+    // Cached DataView helpers respect subview byteOffset and bounds.
+    const backing = new Uint8Array(32);
+    const sub = backing.subarray(8, 24);
+    writeU32(sub, 0, 0x12345678);
+    writeU64(sub, 8, 0x0102030405060708n);
+    t.equal(readU32(sub, 0), 0x12345678);
+    t.equal(readU64(sub, 8), 0x0102030405060708n);
+    t.equal(readU32(backing, 8), 0x12345678);
+    t.throws(() => readU32(sub, 14), RangeError, 'subview OOB read throws RangeError');
+    t.throws(() => writeU64(sub, 12, 1n), RangeError, 'subview OOB write throws RangeError');
+  });
+
   it('rejects forged __finoFfiStructLayout descriptors with mismatched or undersized layouts', (t) => {
     const forgedCases: Array<{ label: string; layout: unknown }> = [
       {

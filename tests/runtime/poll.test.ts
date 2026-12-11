@@ -181,4 +181,63 @@ describe('internal:runtime/poll', () => {
       backend.destroy();
     }
   });
+
+  it('orders/replaces/cancels heap timers and grows reused poll buffer past initial capacity', (t) => {
+    let monoNanos = 1_000_000_000;
+    let seenBufs = new Set<ArrayBuffer>();
+    let lastNfds = 0;
+    const backend = new poll.PollBackend({
+      poll(fds, nfds) {
+        seenBufs.add(fds);
+        lastNfds = nfds;
+        return 0;
+      },
+      open: () => -1,
+      read: () => 0,
+      close: () => 0,
+      errno: () => 0,
+    });
+    setClockOverride({
+      monotonicNanos: () => monoNanos,
+      wallMillis: () => 1_700_000_000_000,
+    });
+    try {
+      // Schedule timers out of order, replace one, cancel another.
+      backend.addTimer(1, 50);
+      backend.addTimer(2, 10);
+      backend.addTimer(3, 30);
+      backend.addTimer(4, 20);
+      backend.addTimer(1, 5); // replace id=1 with earlier deadline
+      backend.removeTimer(2); // cancel id=2
+
+      monoNanos += 5_000_000;
+      t.deepEqual(
+        backend.poll().map((e) => e.ident),
+        [1],
+        'replaced timer id=1 fires first',
+      );
+      monoNanos += 25_000_000;
+      t.deepEqual(
+        backend.poll().map((e) => e.ident),
+        [4, 3],
+        'remaining timers fire in deadline order, cancelled id=2 skipped',
+      );
+
+      // Register > 16 fds so #pollBuf grows, then verify steady-state buffer reuse.
+      for (let fd = 100; fd < 125; fd++) {
+        backend.addRead(fd, fd);
+        if (fd % 2 === 0) backend.addWrite(fd, fd);
+      }
+      backend.poll();
+      t.equal(lastNfds, 25, 'deduplicates read+write watches on same fd');
+      seenBufs.clear();
+      backend.poll();
+      backend.poll();
+      backend.poll();
+      t.equal(seenBufs.size, 1, 'reuses the same ArrayBuffer across repeated ticks');
+    } finally {
+      setClockOverride(null);
+      backend.destroy();
+    }
+  });
 });

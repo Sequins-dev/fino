@@ -63,7 +63,7 @@ import {
   deserialize as _deserialize,
   detachArrayBuffer as _detachArrayBuffer,
 } from 'internal:serializer';
-import { encodeUtf8 } from 'internal:encoding';
+import { encodeUtf8, encodeUtf8Into } from 'internal:encoding';
 import { type EncodingName, getEncoding } from 'internal:encoding/labels';
 import { type EncodingDecoder, createDecoder } from 'internal:encoding/decoders';
 import { patchWebIdlInterface } from 'internal:globals/webidl';
@@ -342,16 +342,6 @@ export class DOMException extends Error {
     this.#name = String(name);
   }
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```ts no_run
-   * Object.prototype.toString.call(new DOMException()); // "[object DOMException]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'DOMException';
-  }
-  /**
    * Standard error name supplied at construction, such as `'AbortError'` or
    * `'DataCloneError'`.
    */
@@ -455,6 +445,12 @@ for (const [name, value] of Object.entries(_DOM_EXCEPTION_LEGACY_CONSTANTS)) {
     },
   });
 }
+
+patchWebIdlInterface(DOMException, {
+  tag: 'DOMException',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['name', 'code'],
+});
 
 function _dataCloneError(message: string): DOMException {
   return new DOMException(message, 'DataCloneError');
@@ -1049,9 +1045,9 @@ export function structuredClone<T>(
       ? (options as { transfer?: unknown }).transfer
       : undefined;
   const validated = _validateStructuredCloneTransferList(rawTransfer, true);
-  const preflight = _preflightStructuredClone(value, undefined, validated.objectSet);
+  const useFallback = _preflightStructuredClone(value, undefined, validated.objectSet);
 
-  if (preflight.useFallback || validated.objects.length > 0) {
+  if (useFallback || validated.objects.length > 0) {
     let transferMap: WeakMap<object, unknown> | undefined;
     if (validated.objects.length > 0) {
       transferMap = new _weakMapCtor<object, unknown>();
@@ -1153,120 +1149,198 @@ function _preflightStructuredClone(
   value: unknown,
   transferMap: WeakMap<object, unknown> | undefined,
   transferObjectSet: WeakSet<object> | null,
-  seen: WeakSet<object> = new _weakSetCtor(),
-): {
-  useFallback: boolean;
-} {
-  if (value === null) return { useFallback: false };
+): boolean {
+  if (value === null) return false;
   const type = typeof value;
-  if (type === 'symbol') throw _dataCloneError('structuredClone: Symbol values cannot be cloned.');
-  if (type === 'function')
-    throw _dataCloneError('structuredClone: function values cannot be cloned.');
-  if (type !== 'object') return { useFallback: false };
-  const object = value as object;
-  if (_weakSetHas(seen, object)) return { useFallback: false };
-  _weakSetAdd(seen, object);
-  if (transferMap !== undefined && _weakMapHas(transferMap, object)) return { useFallback: true };
-  if (transferObjectSet !== null && _weakSetHas(transferObjectSet, object)) {
-    return { useFallback: true };
+  if (type !== 'object') {
+    if (type === 'symbol') {
+      throw _dataCloneError('structuredClone: Symbol values cannot be cloned.');
+    }
+    if (type === 'function') {
+      throw _dataCloneError('structuredClone: function values cannot be cloned.');
+    }
+    return false;
   }
-  if (value instanceof _weakMapCtor || value instanceof _weakSetCtor) {
+  const seen = new _weakSetCtor<object>();
+  return _preflightVisit(value as object, transferMap, transferObjectSet, seen);
+}
+
+function _preflightChild(
+  value: unknown,
+  transferMap: WeakMap<object, unknown> | undefined,
+  transferObjectSet: WeakSet<object> | null,
+  seen: WeakSet<object>,
+): boolean {
+  if (value === null) return false;
+  const type = typeof value;
+  if (type === 'object') {
+    return _preflightVisit(value as object, transferMap, transferObjectSet, seen);
+  }
+  if (type === 'symbol') {
+    throw _dataCloneError('structuredClone: Symbol values cannot be cloned.');
+  }
+  if (type === 'function') {
+    throw _dataCloneError('structuredClone: function values cannot be cloned.');
+  }
+  return false;
+}
+
+function _preflightVisit(
+  object: object,
+  transferMap: WeakMap<object, unknown> | undefined,
+  transferObjectSet: WeakSet<object> | null,
+  seen: WeakSet<object>,
+): boolean {
+  if (_weakSetHas(seen, object)) return false;
+  _weakSetAdd(seen, object);
+  if (transferMap !== undefined && _weakMapHas(transferMap, object)) return true;
+  if (transferObjectSet !== null && _weakSetHas(transferObjectSet, object)) return true;
+
+  // Fast path for plain objects: skip all prototype-based instanceof checks.
+  const proto = _objectGetPrototypeOf(object);
+  if (proto === _objectProto) {
+    let useFallback = false;
+    const keys = _objectKeys(object);
+    for (let i = 0; i < keys.length; i++) {
+      if (
+        _preflightChild(
+          (object as Record<string, unknown>)[keys[i]!],
+          transferMap,
+          transferObjectSet,
+          seen,
+        )
+      ) {
+        useFallback = true;
+      }
+    }
+    return useFallback;
+  }
+
+  // Fast path for Arrays: skip non-Array instanceof checks.
+  if (_arrayIsArray(object)) {
+    let useFallback = false;
+    for (let i = 0; i < object.length; i++) {
+      if (_objectHasOwn(object, i)) {
+        if (_preflightChild(object[i], transferMap, transferObjectSet, seen)) {
+          useFallback = true;
+        }
+      }
+    }
+    return useFallback;
+  }
+
+  if (object instanceof _weakMapCtor || object instanceof _weakSetCtor) {
     throw _dataCloneError('structuredClone: WeakMap/WeakSet values cannot be cloned.');
   }
-  if (_cryptoKeyCloneHelper?.isCryptoKey(object)) return { useFallback: true };
-  if (_blobCloneHelper?.isBlob(object)) return { useFallback: true };
-  if (value instanceof DOMException) return { useFallback: true };
+  if (_cryptoKeyCloneHelper?.isCryptoKey(object)) return true;
+  if (_blobCloneHelper?.isBlob(object)) return true;
+  if (object instanceof DOMException) return true;
   if (_isNonCloneablePlatformObject(object)) {
     throw _dataCloneError('structuredClone: platform object cannot be cloned.');
   }
   if (
-    value instanceof Date ||
-    value instanceof RegExp ||
-    value instanceof Boolean ||
-    value instanceof Number ||
-    value instanceof String ||
+    object instanceof Date ||
+    object instanceof RegExp ||
+    object instanceof Boolean ||
+    object instanceof Number ||
+    object instanceof String ||
     _isBigIntObject(object)
   ) {
-    return { useFallback: false };
+    return false;
   }
-  if (value instanceof ArrayBuffer) {
-    if (_isArrayBufferDetached(value)) {
+  if (object instanceof ArrayBuffer) {
+    if (_isArrayBufferDetached(object)) {
       throw _dataCloneError('structuredClone: cannot clone a detached ArrayBuffer.');
     }
-    return { useFallback: false };
+    return false;
   }
-  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
-    return { useFallback: false };
+  if (typeof SharedArrayBuffer !== 'undefined' && object instanceof SharedArrayBuffer) {
+    return false;
   }
-  if (ArrayBuffer.isView(value)) {
-    const buf = value.buffer;
+  if (ArrayBuffer.isView(object)) {
+    const buf = object.buffer;
     if (buf instanceof ArrayBuffer && _isArrayBufferDetached(buf)) {
       throw _dataCloneError('structuredClone: cannot clone a view backed by a detached buffer.');
     }
     // Check for out-of-bounds views on resizable ArrayBuffers (HTML §2.7.3).
-    if (value instanceof DataView) {
+    if (object instanceof DataView) {
       try {
-        void value.byteLength;
+        void object.byteLength;
       } catch {
         throw _dataCloneError('structuredClone: cannot clone an out-of-bounds DataView.');
       }
     }
-    return { useFallback: false };
+    return false;
   }
   let useFallback = false;
-  const visit = (item: unknown): void => {
-    if (_preflightStructuredClone(item, transferMap, transferObjectSet, seen).useFallback) {
-      useFallback = true;
-    }
-  };
-  if (value instanceof _mapCtor) {
-    _mapForEach(value, (item, key) => {
-      visit(key);
-      visit(item);
+  if (object instanceof _mapCtor) {
+    _mapForEach(object, (item, key) => {
+      if (_preflightChild(key, transferMap, transferObjectSet, seen)) useFallback = true;
+      if (_preflightChild(item, transferMap, transferObjectSet, seen)) useFallback = true;
     });
-    return { useFallback };
+    return useFallback;
   }
-  if (value instanceof _setCtor) {
-    _setForEach(value, (item) => visit(item));
-    return { useFallback };
+  if (object instanceof _setCtor) {
+    _setForEach(object, (item) => {
+      if (_preflightChild(item, transferMap, transferObjectSet, seen)) useFallback = true;
+    });
+    return useFallback;
   }
-  if (value instanceof Error) {
-    const ctor = (value as { constructor?: unknown }).constructor;
-    if (value instanceof AggregateError) {
-      return { useFallback: true };
+  if (object instanceof Error) {
+    const ctor = (object as { constructor?: unknown }).constructor;
+    if (object instanceof AggregateError) {
+      return true;
     }
     // Check default error name from prototype without invoking constructor.
-    const proto = _objectGetPrototypeOf(value) as { name?: unknown } | null;
-    const defaultName = proto !== null && typeof proto.name === 'string' ? proto.name : 'Error';
+    const errProto = proto as { name?: unknown } | null;
+    const defaultName =
+      errProto !== null && typeof errProto.name === 'string' ? errProto.name : 'Error';
     if (
       typeof ctor !== 'function' ||
       !_setHas(_BUILTIN_ERROR_CTOR_SET, ctor) ||
-      value.name !== defaultName
+      object.name !== defaultName
     ) {
       useFallback = true;
     }
-    if ('cause' in value) visit((value as { cause?: unknown }).cause);
-    const errKeys = _objectKeys(value);
+    if ('cause' in object) {
+      if (
+        _preflightChild((object as { cause?: unknown }).cause, transferMap, transferObjectSet, seen)
+      ) {
+        useFallback = true;
+      }
+    }
+    const errKeys = _objectKeys(object);
     for (let i = 0; i < errKeys.length; i++) {
-      visit((value as unknown as Record<string, unknown>)[errKeys[i]!]);
+      if (
+        _preflightChild(
+          (object as unknown as Record<string, unknown>)[errKeys[i]!],
+          transferMap,
+          transferObjectSet,
+          seen,
+        )
+      ) {
+        useFallback = true;
+      }
     }
-    return { useFallback };
+    return useFallback;
   }
-  if (_arrayIsArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      if (_objectHasOwn(value, i)) visit(value[i]);
-    }
-    return { useFallback };
-  }
-  const proto = _objectGetPrototypeOf(object);
   if (proto === null && object !== _objectProto) useFallback = true;
   // Per HTML §2.7.3 step 24, userland class instances and custom-prototype
   // objects are cloned as plain objects copying own enumerable string keys.
   const keys = _objectKeys(object);
   for (let i = 0; i < keys.length; i++) {
-    visit((object as Record<string, unknown>)[keys[i]!]);
+    if (
+      _preflightChild(
+        (object as Record<string, unknown>)[keys[i]!],
+        transferMap,
+        transferObjectSet,
+        seen,
+      )
+    ) {
+      useFallback = true;
+    }
   }
-  return { useFallback };
+  return useFallback;
 }
 
 function _cloneArrayBuffer(buf: ArrayBuffer): ArrayBuffer {
@@ -1585,53 +1659,29 @@ export class TextEncoder {
       throw new TypeError('TextEncoder.encodeInto: destination must be a Uint8Array');
     }
     const destLen = destination.length;
-    let read = 0;
-    let written = 0;
-    for (let i = 0; i < str.length; i++) {
-      let cp = str.charCodeAt(i);
-      // Surrogate pair — combine, or replace lone surrogate with U+FFFD.
-      if (cp >= 0xd800 && cp <= 0xdbff) {
-        if (i + 1 < str.length) {
-          const lo = str.charCodeAt(i + 1);
-          if (lo >= 0xdc00 && lo <= 0xdfff) {
-            cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-          } else {
-            cp = 0xfffd;
-          }
-        } else {
-          cp = 0xfffd;
-        }
-      } else if (cp >= 0xdc00 && cp <= 0xdfff) {
-        cp = 0xfffd;
-      }
-      let seqLen: number;
-      if (cp < 0x80) seqLen = 1;
-      else if (cp < 0x800) seqLen = 2;
-      else if (cp < 0x10000) seqLen = 3;
-      else seqLen = 4;
-      if (written + seqLen > destLen) break;
-      if (seqLen === 1) {
-        destination[written++] = cp;
-      } else if (seqLen === 2) {
-        destination[written++] = 0xc0 | (cp >> 6);
-        destination[written++] = 0x80 | (cp & 0x3f);
-      } else if (seqLen === 3) {
-        destination[written++] = 0xe0 | (cp >> 12);
-        destination[written++] = 0x80 | ((cp >> 6) & 0x3f);
-        destination[written++] = 0x80 | (cp & 0x3f);
-      } else {
-        destination[written++] = 0xf0 | (cp >> 18);
-        destination[written++] = 0x80 | ((cp >> 12) & 0x3f);
-        destination[written++] = 0x80 | ((cp >> 6) & 0x3f);
-        destination[written++] = 0x80 | (cp & 0x3f);
-        i++;
-        read++;
-      }
-      read++;
+    const strLen = str.length;
+    if (strLen === 0 || destLen === 0) {
+      return { read: 0, written: 0 };
     }
-    return { read, written };
+    // Tight ASCII fast path for short strings avoids the JS→Rust boundary.
+    if (strLen <= 32) {
+      const limit = strLen < destLen ? strLen : destLen;
+      let i = 0;
+      for (; i < limit; i++) {
+        const c = str.charCodeAt(i);
+        if (c >= 0x80) break;
+        destination[i] = c;
+      }
+      if (i === limit) {
+        return { read: limit, written: limit };
+      }
+    }
+    encodeUtf8Into(str, destination, _encodeIntoOut);
+    return { read: _encodeIntoOut[0]!, written: _encodeIntoOut[1]! };
   }
 }
+
+const _encodeIntoOut = new Uint32Array(2);
 
 patchWebIdlInterface(TextEncoder, {
   tag: 'TextEncoder',
@@ -1902,64 +1952,56 @@ export class TextEncoderStream {
       transform(chunk, controller) {
         const str = _toWebIdlString(chunk);
         if (str.length === 0) return;
-        const out = new Uint8Array((str.length + 1) * 3);
-        let pos = 0;
-        let i = 0;
 
-        if (pendingHighSurrogate !== -1) {
-          const first = str.charCodeAt(0);
-          if (first >= 0xdc00 && first <= 0xdfff) {
-            const cp = 0x10000 + ((pendingHighSurrogate - 0xd800) << 10) + (first - 0xdc00);
-            out[pos++] = 0xf0 | (cp >> 18);
-            out[pos++] = 0x80 | ((cp >> 12) & 0x3f);
-            out[pos++] = 0x80 | ((cp >> 6) & 0x3f);
-            out[pos++] = 0x80 | (cp & 0x3f);
-            i = 1;
-          } else {
-            out[pos++] = 0xef;
-            out[pos++] = 0xbf;
-            out[pos++] = 0xbd;
+        // Fast path when no leading surrogate is pending from the prior chunk.
+        if (pendingHighSurrogate === -1) {
+          const last = str.charCodeAt(str.length - 1);
+          if (last < 0xd800 || last > 0xdbff) {
+            controller.enqueue(encodeUtf8(str));
+            return;
           }
-          pendingHighSurrogate = -1;
+          pendingHighSurrogate = last;
+          if (str.length > 1) {
+            controller.enqueue(encodeUtf8(str.slice(0, str.length - 1)));
+          }
+          return;
         }
 
-        for (; i < str.length; i++) {
-          let cp = str.charCodeAt(i);
-          if (cp >= 0xd800 && cp <= 0xdbff) {
-            if (i + 1 === str.length) {
-              pendingHighSurrogate = cp;
-              break;
-            }
-            const lo = str.charCodeAt(i + 1);
-            if (lo >= 0xdc00 && lo <= 0xdfff) {
-              cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-              i++;
-            } else {
-              cp = 0xfffd;
-            }
-          } else if (cp >= 0xdc00 && cp <= 0xdfff) {
-            cp = 0xfffd;
-          }
-          if (cp < 0x80) {
-            out[pos++] = cp;
-          } else if (cp < 0x800) {
-            out[pos++] = 0xc0 | (cp >> 6);
-            out[pos++] = 0x80 | (cp & 0x3f);
-          } else if (cp < 0x10000) {
-            out[pos++] = 0xe0 | (cp >> 12);
-            out[pos++] = 0x80 | ((cp >> 6) & 0x3f);
-            out[pos++] = 0x80 | (cp & 0x3f);
-          } else {
-            out[pos++] = 0xf0 | (cp >> 18);
-            out[pos++] = 0x80 | ((cp >> 12) & 0x3f);
-            out[pos++] = 0x80 | ((cp >> 6) & 0x3f);
-            out[pos++] = 0x80 | (cp & 0x3f);
-          }
+        const first = str.charCodeAt(0);
+        let prefix: Uint8Array;
+        let startIdx: number;
+        if (first >= 0xdc00 && first <= 0xdfff) {
+          const cp = 0x10000 + ((pendingHighSurrogate - 0xd800) << 10) + (first - 0xdc00);
+          prefix = new Uint8Array([
+            0xf0 | (cp >> 18),
+            0x80 | ((cp >> 12) & 0x3f),
+            0x80 | ((cp >> 6) & 0x3f),
+            0x80 | (cp & 0x3f),
+          ]);
+          startIdx = 1;
+        } else {
+          prefix = new Uint8Array([0xef, 0xbf, 0xbd]);
+          startIdx = 0;
         }
+        pendingHighSurrogate = -1;
 
-        if (pos > 0) {
-          controller.enqueue(out.slice(0, pos));
+        let endIdx = str.length;
+        if (endIdx > startIdx) {
+          const last = str.charCodeAt(endIdx - 1);
+          if (last >= 0xd800 && last <= 0xdbff) {
+            pendingHighSurrogate = last;
+            endIdx--;
+          }
         }
+        if (startIdx >= endIdx) {
+          controller.enqueue(prefix);
+          return;
+        }
+        const rest = encodeUtf8(str.slice(startIdx, endIdx));
+        const combined = new Uint8Array(prefix.byteLength + rest.byteLength);
+        combined.set(prefix, 0);
+        combined.set(rest, prefix.byteLength);
+        controller.enqueue(combined);
       },
       flush(controller) {
         if (pendingHighSurrogate !== -1) {

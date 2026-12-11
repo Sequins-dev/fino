@@ -130,6 +130,14 @@ impl NativeType {
                 | Self::Struct(_)
         )
     }
+
+    /// Whether this type can be returned via direct GPR dispatch (bypassing
+    /// libffi from the normal HandleScope callback). Unlike V8 Fast API,
+    /// direct dispatch runs inside a HandleScope and can materialize an
+    /// 8-byte pointer `ArrayBuffer` via `pointer::into_js`.
+    pub fn is_direct_return(&self) -> bool {
+        self.is_fast_return() || matches!(self, Self::Pointer | Self::IgnoredPointer)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

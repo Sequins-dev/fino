@@ -19,10 +19,10 @@ use crate::v8util;
 /// Declared as a named struct (not a tuple) to prevent the compiler from
 /// decomposing it and exposing the non-Send inner types to the `Send` check.
 struct AsyncFfiWork {
-    cif: Cif,
+    cif: Arc<super::library::SharedCif>,
     code_ptr: CodePtr,
     result_type: NativeType,
-    owned_args: Vec<OwnedArg>,
+    owned_args: SmallVec<[OwnedArg; 8]>,
     _store_pins: SmallVec<[v8::SharedRef<v8::BackingStore>; 4]>,
     /// Keeps the `dlopen` library mapped until the background C call returns,
     /// even if JS calls `lib.close()` while this call is in flight.
@@ -50,7 +50,6 @@ impl AsyncFfiWork {
 use super::library::FfiSymbol;
 use super::pointer;
 use super::types::{NativeType, NativeValue};
-use crate::ffi::fast::FastCallKind;
 
 pub struct CallScratch {
     storage: SmallVec<[NativeValue; 8]>,
@@ -117,7 +116,7 @@ pub fn ffi_call<'s>(
         }
     }
 
-    if !matches!(symbol.fast_call_kind, FastCallKind::None) {
+    if symbol.direct_dispatch {
         return unsafe { direct_dispatch_and_convert(scope, symbol, &scratch.storage) };
     }
 
@@ -354,7 +353,7 @@ pub fn ffi_call_async<'s>(
     }
 
     // Marshal args to owned scalars (no scope needed after this point).
-    let mut owned_args = Vec::with_capacity(js_args.len());
+    let mut owned_args: SmallVec<[OwnedArg; 8]> = SmallVec::with_capacity(js_args.len());
     let mut store_pins: SmallVec<[v8::SharedRef<v8::BackingStore>; 4]> = SmallVec::new();
     let mut struct_storage: SmallVec<[Vec<u8>; 4]> = SmallVec::new();
     for (val, ty) in js_args.iter().zip(&symbol.param_types) {
@@ -387,7 +386,7 @@ pub fn ffi_call_async<'s>(
     let resolver_id = crate::async_rt::push_resolver(global_resolver);
 
     let work = AsyncFfiWork {
-        cif: symbol.cif.clone(),
+        cif: Arc::clone(&symbol.cif),
         code_ptr: symbol.code_ptr,
         result_type: symbol.result_type.clone(),
         owned_args,
@@ -433,10 +432,11 @@ fn call_scalar_sync(
     owned_args: &[OwnedArg],
 ) -> Result<crate::async_rt::RawFfiResult, String> {
     // Rebuild NativeValues from owned scalars.
-    let native_vals: Vec<NativeValue> = owned_args.iter().map(|a| a.to_native_value()).collect();
+    let native_vals: SmallVec<[NativeValue; 16]> =
+        owned_args.iter().map(|a| a.to_native_value()).collect();
 
     // Build libffi args.
-    let ffi_args: Vec<Arg<'_>> = native_vals
+    let ffi_args: SmallVec<[Arg<'_>; 16]> = native_vals
         .iter()
         .zip(owned_args.iter())
         .map(|(val, ty)| unsafe {
@@ -633,12 +633,11 @@ fn js_struct_bytes<'s>(
 ) -> Option<Vec<u8>> {
     let (base, available): (*const u8, usize) =
         if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(val) {
-            let bs = ab.get_backing_store();
-            let p = bs
+            let p = ab
                 .data()
                 .map(|d| d.as_ptr() as *const u8)
                 .unwrap_or(std::ptr::null());
-            (p, bs.byte_length())
+            (p, ab.byte_length())
         } else if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(val) {
             (abv.data() as *const u8, abv.byte_length())
         } else {
@@ -769,7 +768,7 @@ unsafe fn dispatch_and_convert<'s>(
                 unsafe { symbol.cif.call_return_into(cp, ffi_args, Ret::void()) };
             }
             let ab = v8::ArrayBuffer::new(scope, layout.size);
-            if let Some(dst) = ab.get_backing_store().data() {
+            if let Some(dst) = ab.data() {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         out.as_ptr(),
@@ -816,13 +815,11 @@ unsafe fn direct_dispatch_and_convert<'s>(
         NativeType::ISize => v8::Number::new(scope, raw as isize as f64).into(),
         NativeType::USizeBig => v8::BigInt::new_from_u64(scope, raw).into(),
         NativeType::ISizeBig => v8::BigInt::new_from_i64(scope, raw as i64).into(),
-        NativeType::Pointer
-        | NativeType::IgnoredPointer
-        | NativeType::Buffer
-        | NativeType::F32
-        | NativeType::F64
-        | NativeType::Struct(_) => {
-            unreachable!("direct dispatch is only used for fast-eligible signatures")
+        NativeType::Pointer | NativeType::IgnoredPointer => {
+            pointer::into_js(scope, raw as *mut c_void)
+        }
+        NativeType::Buffer | NativeType::F32 | NativeType::F64 | NativeType::Struct(_) => {
+            unreachable!("direct dispatch is only used for GPR-only signatures")
         }
     })
 }

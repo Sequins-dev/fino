@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 
 use ::v8;
+use v8::fast_api::{CFunction, CFunctionInfo, FastApiCallbackOptions, Int64Representation, Type};
 
 use crate::v8util;
 
@@ -22,8 +23,7 @@ pub fn into_js<'s>(scope: &mut v8::PinScope<'s, '_>, ptr: *mut c_void) -> v8::Lo
         return v8::null(scope).into();
     }
     let ab = v8::ArrayBuffer::new(scope, 8);
-    let bs = ab.get_backing_store();
-    if let Some(data) = bs.data() {
+    if let Some(data) = ab.data() {
         // SAFETY: data points to 8 bytes we just allocated; no aliasing.
         unsafe {
             std::ptr::write_unaligned(data.as_ptr() as *mut u64, ptr as u64);
@@ -47,9 +47,8 @@ pub fn from_js(scope: &mut v8::PinScope, val: v8::Local<v8::Value>) -> Option<*m
 
     let (base_ptr, available): (*const u8, usize) =
         if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(val) {
-            let bs = ab.get_backing_store();
-            let len = bs.byte_length();
-            let p = bs
+            let len = ab.byte_length();
+            let p = ab
                 .data()
                 .map(|d| d.as_ptr() as *const u8)
                 .unwrap_or(std::ptr::null());
@@ -64,7 +63,7 @@ pub fn from_js(scope: &mut v8::PinScope, val: v8::Local<v8::Value>) -> Option<*m
             return None;
         };
 
-    if available < 8 {
+    if available < 8 || base_ptr.is_null() {
         v8util::throw_type_error(scope, "Pointer buffer must be at least 8 bytes");
         return None;
     }
@@ -90,35 +89,44 @@ pub fn namespace<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Obje
         }};
     }
 
+    macro_rules! set_fast_method {
+        ($name:expr, $cb:expr, $overloads:expr) => {{
+            let tmpl = v8::FunctionTemplate::builder($cb).build_fast(scope, $overloads);
+            let func = tmpl.get_function(scope).expect("get_function");
+            let key = v8::String::new(scope, $name).unwrap();
+            obj.create_data_property(scope, key.into(), func.into());
+        }};
+    }
+
     set_method!("null", ptr_null);
-    set_method!("addr", ptr_addr);
+    set_fast_method!("addr", ptr_addr, &FAST_PTR_ADDR);
     set_method!("offset", ptr_offset);
     set_method!("of", ptr_of);
-    set_method!("readU8", read_u8);
+    set_fast_method!("readU8", read_u8, &FAST_READ_U8);
     set_method!("readI8", read_i8);
     set_method!("readU16", read_u16);
     set_method!("readI16", read_i16);
-    set_method!("readU32", read_u32);
-    set_method!("readI32", read_i32);
+    set_fast_method!("readU32", read_u32, &FAST_READ_U32);
+    set_fast_method!("readI32", read_i32, &FAST_READ_I32);
     set_method!("readU64", read_u64);
     set_method!("readI64", read_i64);
     set_method!("readF32", read_f32);
-    set_method!("readF64", read_f64);
+    set_fast_method!("readF64", read_f64, &FAST_READ_F64);
     set_method!("readPointer", read_pointer);
-    set_method!("writeU8", write_u8);
+    set_fast_method!("writeU8", write_u8, &FAST_WRITE_U8);
     set_method!("writeI8", write_i8);
     set_method!("writeU16", write_u16);
     set_method!("writeI16", write_i16);
-    set_method!("writeU32", write_u32);
-    set_method!("writeI32", write_i32);
-    set_method!("writeU64", write_u64);
+    set_fast_method!("writeU32", write_u32, &FAST_WRITE_U32);
+    set_fast_method!("writeI32", write_i32, &FAST_WRITE_I32);
+    set_fast_method!("writeU64", write_u64, &FAST_WRITE_U64);
     set_method!("writeI64", write_i64);
     set_method!("writeF32", write_f32);
     set_method!("writeF64", write_f64);
     set_method!("writePointer", write_pointer);
     set_method!("copyFrom", copy_from);
-    set_method!("copyFromInto", copy_from_into);
-    set_method!("copyTo", copy_to);
+    set_fast_method!("copyFromInto", copy_from_into, &FAST_COPY_FROM_INTO);
+    set_fast_method!("copyTo", copy_to, &FAST_COPY_TO);
     set_method!("view", ptr_view);
 
     obj
@@ -275,8 +283,7 @@ fn copy_from(
         return;
     }
     let ab = v8::ArrayBuffer::new(scope, len);
-    let bs = ab.get_backing_store();
-    if let Some(dst) = bs.data() {
+    if let Some(dst) = ab.data() {
         // SAFETY: ptr is non-null and len is validated non-negative; dst points
         // to freshly-allocated ArrayBuffer backing store. No aliasing.
         unsafe {
@@ -299,12 +306,11 @@ fn copy_to(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v
         if let Ok(ta) = v8::Local::<v8::TypedArray>::try_from(src_val) {
             (ta.data() as *const u8, ta.byte_length())
         } else if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(src_val) {
-            let bs = ab.get_backing_store();
-            let p = bs
+            let p = ab
                 .data()
                 .map(|d| d.as_ptr() as *const u8)
                 .unwrap_or(std::ptr::null());
-            (p, bs.byte_length())
+            (p, ab.byte_length())
         } else {
             v8util::throw_type_error(
                 scope,
@@ -330,12 +336,11 @@ fn copy_from_into(
         if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(dest_val) {
             (abv.data() as *mut u8, abv.byte_length())
         } else if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(dest_val) {
-            let bs = ab.get_backing_store();
-            let p = bs
+            let p = ab
                 .data()
                 .map(|d| d.as_ptr() as *mut u8)
                 .unwrap_or(std::ptr::null_mut());
-            (p, bs.byte_length())
+            (p, ab.byte_length())
         } else {
             v8util::throw_type_error(
                 scope,
@@ -394,10 +399,7 @@ fn ptr_addr(
 ) {
     let src_val: v8::Local<v8::Value> = args.get(0);
     let src_ptr: u64 = if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(src_val) {
-        ab.get_backing_store()
-            .data()
-            .map(|p| p.as_ptr() as u64)
-            .unwrap_or(0)
+        ab.data().map(|p| p.as_ptr() as u64).unwrap_or(0)
     } else if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(src_val) {
         abv.data() as u64
     } else {
@@ -443,10 +445,7 @@ fn ptr_of(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
     // Extract the backing-store address of source.
     let src_val: v8::Local<v8::Value> = args.get(0);
     let src_ptr: u64 = if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(src_val) {
-        ab.get_backing_store()
-            .data()
-            .map(|p| p.as_ptr() as u64)
-            .unwrap_or(0)
+        ab.data().map(|p| p.as_ptr() as u64).unwrap_or(0)
     } else if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(src_val) {
         // data() applies byteOffset — correct for TypedArray views.
         abv.data() as u64
@@ -463,12 +462,11 @@ fn ptr_of(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
     if !dest_val.is_undefined() {
         let (dest_base, dest_len): (*mut u8, usize) =
             if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(dest_val) {
-                let bs = ab.get_backing_store();
-                let p = bs
+                let p = ab
                     .data()
                     .map(|d| d.as_ptr() as *mut u8)
                     .unwrap_or(std::ptr::null_mut());
-                (p, bs.byte_length())
+                (p, ab.byte_length())
             } else if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(dest_val) {
                 (abv.data() as *mut u8, abv.byte_length())
             } else {
@@ -671,3 +669,591 @@ fn val_to_i128(scope: &mut v8::PinScope, val: v8::Local<v8::Value>) -> i128 {
     }
     val.number_value(scope).unwrap_or(0.0) as i128
 }
+
+// ---------------------------------------------------------------------------
+// V8 Fast API overloads for hot Pointer operations
+// ---------------------------------------------------------------------------
+
+#[cold]
+unsafe fn throw_fast_type_error(opts: *mut FastApiCallbackOptions, msg: &str) {
+    v8::callback_scope!(unsafe let scope, unsafe { &*opts });
+    v8util::throw_type_error(scope, msg);
+}
+
+#[inline(always)]
+unsafe fn fast_from_js(val: v8::Local<v8::Value>) -> Result<*mut c_void, &'static str> {
+    if val.is_null_or_undefined() {
+        return Ok(std::ptr::null_mut());
+    }
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(val) {
+        if ab.byte_length() < 8 {
+            return Err("Pointer buffer must be at least 8 bytes");
+        }
+        if let Some(data) = ab.data() {
+            return Ok(unsafe { std::ptr::read_unaligned(data.as_ptr() as *const *mut c_void) });
+        }
+        return Err("Pointer buffer must be at least 8 bytes");
+    }
+    if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(val) {
+        if abv.byte_length() < 8 {
+            return Err("Pointer buffer must be at least 8 bytes");
+        }
+        let p = abv.data();
+        if !p.is_null() {
+            return Ok(unsafe { std::ptr::read_unaligned(p as *const *mut c_void) });
+        }
+        return Err("Pointer buffer must be at least 8 bytes");
+    }
+    Err("Expected a pointer buffer (ArrayBuffer) or null")
+}
+
+#[inline(always)]
+unsafe fn fast_ptr_and_offset(
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    opts: *mut FastApiCallbackOptions,
+) -> Option<(*mut u8, usize)> {
+    let ptr = match unsafe { fast_from_js(ptr_val) } {
+        Ok(p) => p as *mut u8,
+        Err(msg) => {
+            unsafe { throw_fast_type_error(opts, msg) };
+            return None;
+        }
+    };
+    if ptr.is_null() {
+        unsafe { throw_fast_type_error(opts, "Pointer: pointer must not be null") };
+        return None;
+    }
+    if raw_off < 0 {
+        unsafe { throw_fast_type_error(opts, "Pointer: offset must be non-negative") };
+        return None;
+    }
+    Some((ptr, raw_off as usize))
+}
+
+unsafe extern "C" fn fast_ptr_addr(
+    _recv: v8::Local<v8::Object>,
+    src_val: v8::Local<v8::Value>,
+    opts: *mut FastApiCallbackOptions,
+) -> u64 {
+    if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(src_val) {
+        return abv.data() as u64;
+    }
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(src_val) {
+        return ab.data().map(|p| p.as_ptr() as u64).unwrap_or(0);
+    }
+    unsafe {
+        throw_fast_type_error(
+            opts,
+            "Pointer.addr: expected an ArrayBuffer or ArrayBufferView",
+        );
+    }
+    0
+}
+
+unsafe extern "C" fn fast_read_u8_0(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    opts: *mut FastApiCallbackOptions,
+) -> u32 {
+    let Some((ptr, _)) = (unsafe { fast_ptr_and_offset(ptr_val, 0, opts) }) else {
+        return 0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr) as u32 }
+}
+
+unsafe extern "C" fn fast_read_u8(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    opts: *mut FastApiCallbackOptions,
+) -> u32 {
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return 0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr.add(off)) as u32 }
+}
+
+unsafe extern "C" fn fast_read_u32_0(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    opts: *mut FastApiCallbackOptions,
+) -> u32 {
+    let Some((ptr, _)) = (unsafe { fast_ptr_and_offset(ptr_val, 0, opts) }) else {
+        return 0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr as *const u32) }
+}
+
+unsafe extern "C" fn fast_read_u32(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    opts: *mut FastApiCallbackOptions,
+) -> u32 {
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return 0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr.add(off) as *const u32) }
+}
+
+unsafe extern "C" fn fast_read_i32_0(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    opts: *mut FastApiCallbackOptions,
+) -> i32 {
+    let Some((ptr, _)) = (unsafe { fast_ptr_and_offset(ptr_val, 0, opts) }) else {
+        return 0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr as *const i32) }
+}
+
+unsafe extern "C" fn fast_read_i32(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    opts: *mut FastApiCallbackOptions,
+) -> i32 {
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return 0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr.add(off) as *const i32) }
+}
+
+unsafe extern "C" fn fast_read_f64_0(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    opts: *mut FastApiCallbackOptions,
+) -> f64 {
+    let Some((ptr, _)) = (unsafe { fast_ptr_and_offset(ptr_val, 0, opts) }) else {
+        return 0.0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr as *const f64) }
+}
+
+unsafe extern "C" fn fast_read_f64(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    opts: *mut FastApiCallbackOptions,
+) -> f64 {
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return 0.0;
+    };
+    unsafe { std::ptr::read_unaligned(ptr.add(off) as *const f64) }
+}
+
+unsafe extern "C" fn fast_write_u8(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    val: i32,
+    opts: *mut FastApiCallbackOptions,
+) {
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return;
+    };
+    unsafe { std::ptr::write_unaligned(ptr.add(off), val as u8) };
+}
+
+unsafe extern "C" fn fast_write_u32(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    val: u32,
+    opts: *mut FastApiCallbackOptions,
+) {
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return;
+    };
+    unsafe { std::ptr::write_unaligned(ptr.add(off) as *mut u32, val) };
+}
+
+unsafe extern "C" fn fast_write_i32(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_off: i64,
+    val: i32,
+    opts: *mut FastApiCallbackOptions,
+) {
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return;
+    };
+    unsafe { std::ptr::write_unaligned(ptr.add(off) as *mut i32, val) };
+}
+
+unsafe extern "C" fn fast_write_u64(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    offset: f64,
+    val: u64,
+    opts: *mut FastApiCallbackOptions,
+) {
+    let trunc = offset.trunc();
+    let raw_off = if trunc.is_nan() {
+        0i64
+    } else if trunc < 0.0 {
+        -1i64
+    } else if trunc >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        trunc as i64
+    };
+    let Some((ptr, off)) = (unsafe { fast_ptr_and_offset(ptr_val, raw_off, opts) }) else {
+        return;
+    };
+    unsafe { std::ptr::write_unaligned(ptr.add(off) as *mut u64, val) };
+}
+
+unsafe extern "C" fn fast_copy_to(
+    _recv: v8::Local<v8::Object>,
+    ptr_val: v8::Local<v8::Value>,
+    src_val: v8::Local<v8::Value>,
+    opts: *mut FastApiCallbackOptions,
+) {
+    let ptr = match unsafe { fast_from_js(ptr_val) } {
+        Ok(p) => p,
+        Err(msg) => {
+            unsafe { throw_fast_type_error(opts, msg) };
+            return;
+        }
+    };
+    let (src_ptr, len): (*const u8, usize) =
+        if let Ok(ta) = v8::Local::<v8::TypedArray>::try_from(src_val) {
+            (ta.data() as *const u8, ta.byte_length())
+        } else if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(src_val) {
+            let p = ab
+                .data()
+                .map(|d| d.as_ptr() as *const u8)
+                .unwrap_or(std::ptr::null());
+            (p, ab.byte_length())
+        } else {
+            unsafe {
+                throw_fast_type_error(
+                    opts,
+                    "Pointer.copyTo: expected Uint8Array or ArrayBuffer as second argument",
+                );
+            }
+            return;
+        };
+    if len > 0 && !src_ptr.is_null() && !ptr.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(src_ptr, ptr as *mut u8, len) };
+    }
+}
+
+#[inline(always)]
+unsafe fn fast_copy_from_into_impl(
+    dest_val: v8::Local<v8::Value>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_len: Option<i64>,
+    opts: *mut FastApiCallbackOptions,
+) {
+    let (dest_ptr, dest_len): (*mut u8, usize) = if let Ok(abv) =
+        v8::Local::<v8::ArrayBufferView>::try_from(dest_val)
+    {
+        (abv.data() as *mut u8, abv.byte_length())
+    } else if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(dest_val) {
+        let p = ab
+            .data()
+            .map(|d| d.as_ptr() as *mut u8)
+            .unwrap_or(std::ptr::null_mut());
+        (p, ab.byte_length())
+    } else {
+        unsafe {
+            throw_fast_type_error(
+                opts,
+                "Pointer.copyFromInto: expected ArrayBuffer or ArrayBufferView as first argument",
+            );
+        }
+        return;
+    };
+
+    let src_ptr = match unsafe { fast_from_js(ptr_val) } {
+        Ok(p) => p,
+        Err(msg) => {
+            unsafe { throw_fast_type_error(opts, msg) };
+            return;
+        }
+    };
+
+    let len = match raw_len {
+        None => dest_len,
+        Some(raw) => {
+            if raw < 0 {
+                unsafe {
+                    throw_fast_type_error(
+                        opts,
+                        "Pointer.copyFromInto: length must be non-negative",
+                    );
+                }
+                return;
+            }
+            raw as usize
+        }
+    };
+
+    if len > dest_len {
+        unsafe {
+            throw_fast_type_error(opts, "Pointer.copyFromInto: destination too small");
+        }
+        return;
+    }
+
+    if len > 0 {
+        if dest_ptr.is_null() || src_ptr.is_null() {
+            unsafe {
+                throw_fast_type_error(opts, "Pointer.copyFromInto: null pointer");
+            }
+            return;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(src_ptr as *const u8, dest_ptr, len) };
+    }
+}
+
+unsafe extern "C" fn fast_copy_from_into_2(
+    _recv: v8::Local<v8::Object>,
+    dest_val: v8::Local<v8::Value>,
+    ptr_val: v8::Local<v8::Value>,
+    opts: *mut FastApiCallbackOptions,
+) {
+    unsafe { fast_copy_from_into_impl(dest_val, ptr_val, None, opts) };
+}
+
+unsafe extern "C" fn fast_copy_from_into_3(
+    _recv: v8::Local<v8::Object>,
+    dest_val: v8::Local<v8::Value>,
+    ptr_val: v8::Local<v8::Value>,
+    raw_len: i64,
+    opts: *mut FastApiCallbackOptions,
+) {
+    unsafe { fast_copy_from_into_impl(dest_val, ptr_val, Some(raw_len), opts) };
+}
+
+const FAST_PTR_ADDR: [CFunction; 1] = [CFunction::new(
+    fast_ptr_addr as _,
+    &CFunctionInfo::new(
+        Type::Uint64.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::V8Value.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::BigInt,
+    ),
+)];
+
+const FAST_READ_U8: [CFunction; 2] = [
+    CFunction::new(
+        fast_read_u8_0 as _,
+        &CFunctionInfo::new(
+            Type::Uint32.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+    CFunction::new(
+        fast_read_u8 as _,
+        &CFunctionInfo::new(
+            Type::Uint32.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::Int64.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+];
+
+const FAST_READ_U32: [CFunction; 2] = [
+    CFunction::new(
+        fast_read_u32_0 as _,
+        &CFunctionInfo::new(
+            Type::Uint32.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+    CFunction::new(
+        fast_read_u32 as _,
+        &CFunctionInfo::new(
+            Type::Uint32.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::Int64.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+];
+
+const FAST_READ_I32: [CFunction; 2] = [
+    CFunction::new(
+        fast_read_i32_0 as _,
+        &CFunctionInfo::new(
+            Type::Int32.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+    CFunction::new(
+        fast_read_i32 as _,
+        &CFunctionInfo::new(
+            Type::Int32.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::Int64.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+];
+
+const FAST_READ_F64: [CFunction; 2] = [
+    CFunction::new(
+        fast_read_f64_0 as _,
+        &CFunctionInfo::new(
+            Type::Float64.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+    CFunction::new(
+        fast_read_f64 as _,
+        &CFunctionInfo::new(
+            Type::Float64.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::Int64.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+];
+
+const FAST_WRITE_U8: [CFunction; 1] = [CFunction::new(
+    fast_write_u8 as _,
+    &CFunctionInfo::new(
+        Type::Void.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::V8Value.as_info(),
+            Type::Int64.as_info(),
+            Type::Int32.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::Number,
+    ),
+)];
+
+const FAST_WRITE_U32: [CFunction; 1] = [CFunction::new(
+    fast_write_u32 as _,
+    &CFunctionInfo::new(
+        Type::Void.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::V8Value.as_info(),
+            Type::Int64.as_info(),
+            Type::Uint32.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::Number,
+    ),
+)];
+
+const FAST_WRITE_I32: [CFunction; 1] = [CFunction::new(
+    fast_write_i32 as _,
+    &CFunctionInfo::new(
+        Type::Void.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::V8Value.as_info(),
+            Type::Int64.as_info(),
+            Type::Int32.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::Number,
+    ),
+)];
+
+const FAST_WRITE_U64: [CFunction; 1] = [CFunction::new(
+    fast_write_u64 as _,
+    &CFunctionInfo::new(
+        Type::Void.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::V8Value.as_info(),
+            Type::Float64.as_info(),
+            Type::Uint64.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::BigInt,
+    ),
+)];
+
+const FAST_COPY_TO: [CFunction; 1] = [CFunction::new(
+    fast_copy_to as _,
+    &CFunctionInfo::new(
+        Type::Void.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::V8Value.as_info(),
+            Type::V8Value.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::Number,
+    ),
+)];
+
+const FAST_COPY_FROM_INTO: [CFunction; 2] = [
+    CFunction::new(
+        fast_copy_from_into_2 as _,
+        &CFunctionInfo::new(
+            Type::Void.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+    CFunction::new(
+        fast_copy_from_into_3 as _,
+        &CFunctionInfo::new(
+            Type::Void.as_info(),
+            &[
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::V8Value.as_info(),
+                Type::Int64.as_info(),
+                Type::CallbackOptions.as_info(),
+            ],
+            Int64Representation::Number,
+        ),
+    ),
+];

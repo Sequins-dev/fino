@@ -33,6 +33,8 @@
  * @internal
  */
 import { drainMicrotasks, hasPendingV8Tasks, offload as hostOffload } from 'internal:async-context';
+import { MinHeap, type MinHeapIndexHooks } from 'internal:collections/min-heap';
+import { elapsedMillis } from 'internal:runtime/clock';
 import type { VirtualTimerQueue } from 'internal:runtime/virtual-timers';
 import * as backend from 'internal:runtime/loop-backend';
 import { KeyedWaiters, type Reject, type Resolve } from './keyed-waiters.ts';
@@ -115,13 +117,40 @@ export function _setTestBackend(next: LoopBackend | null): void {
 // Pending one-shot readiness waiters by token.
 const _reads = new KeyedWaiters<number>();
 const _writes = new KeyedWaiters<void>();
+// Per-localId active token counts so unregisterRead/unregisterWrite are O(1).
+const _readLocalCounts = new Map<number, number>();
+const _writeLocalCounts = new Map<number, number>();
+const _wakeLocalCounts = new Map<number, number>();
 // Tokens re-armed while earlier waiters were still pending. See withdrawWatches().
 const _rearmedReads = new Set<number>();
 const _rearmedWrites = new Set<number>();
 const _procRejects = new Map<number, (reason: unknown) => void>();
 const _unreferencedReads = new Set<number>();
+// Backend-backed timers (used only when a custom _testBackend is installed).
 const _timers = new Map<number, () => void>();
 const _unreferencedTimers = new Set<number>();
+// User-space MinHeap timers for production main & scheduled loops.
+interface UserTimer {
+  deadline: number;
+  sequence: number;
+  resolve: () => void;
+  heapIndex: number;
+}
+const USER_TIMER_HOOKS: MinHeapIndexHooks<UserTimer> = {
+  getIndex: (timer) => timer.heapIndex,
+  setIndex: (timer, index) => {
+    timer.heapIndex = index;
+  },
+};
+function compareUserTimers(a: UserTimer, b: UserTimer): number {
+  return a.deadline - b.deadline || a.sequence - b.sequence;
+}
+const _timerHeap = new MinHeap<UserTimer>(compareUserTimers, USER_TIMER_HOOKS);
+let _nextUserTimerSeq = 0;
+let _armedProcessTimerId = 0;
+let _armedProcessTimerToken = 0;
+let _armedProcessTimerDeadline = Infinity;
+
 const _procs = new Map<number, () => void>();
 const _completions = new Map<number, (result: { res: number }) => void>();
 const _vnodes = new Map<number, (event: { fflags: number }) => void>();
@@ -130,6 +159,13 @@ const _signals = new Map<number, () => void>();
 const _wakeSources = new Set<number>();
 const _wakeSourceCallbacks = new Map<number, () => void>();
 
+interface TurnCallback {
+  callback: () => void;
+  keepAlive: boolean;
+  cancelled: boolean;
+  done: boolean;
+}
+
 let _nextTimerId = 1;
 let _nextCompletionId = 1;
 let _atomicsWaiters = 0;
@@ -137,7 +173,65 @@ let _offloads = 0;
 let _offloadTotal = 0;
 let _virtualTimers: VirtualTimerQueue | null = null;
 let _virtualTimeBlocked: (() => boolean) | null = null;
-let _turnStartCallbacks: (() => void)[] = [];
+let _turnStartCallbacks: TurnCallback[] = [];
+let _activeTurnCallbacks = 0;
+let _pendingImmediates = 0;
+
+function incLocalCount(map: Map<number, number>, localId: number): void {
+  map.set(localId, (map.get(localId) ?? 0) + 1);
+}
+
+function decLocalCount(map: Map<number, number>, localId: number): void {
+  const next = (map.get(localId) ?? 0) - 1;
+  if (next <= 0) map.delete(localId);
+  else map.set(localId, next);
+}
+
+function _syncProcessTimer(now: number): void {
+  if (!_processReadiness || _testBackend !== null) return;
+  const earliest = _timerHeap.peek();
+  if (earliest === undefined) {
+    if (_armedProcessTimerId !== 0) {
+      const oldId = _armedProcessTimerId;
+      const oldToken = _armedProcessTimerToken;
+      _armedProcessTimerId = 0;
+      _armedProcessTimerToken = 0;
+      _armedProcessTimerDeadline = Infinity;
+      _router.register(oldId, EVFILT_TIMER, EV_DELETE, 0, 0, oldToken);
+    }
+    return;
+  }
+  if (earliest.deadline <= now) return;
+  if (_armedProcessTimerId !== 0 && earliest.deadline === _armedProcessTimerDeadline) {
+    return;
+  }
+  if (_armedProcessTimerId !== 0) {
+    const oldId = _armedProcessTimerId;
+    const oldToken = _armedProcessTimerToken;
+    _armedProcessTimerId = 0;
+    _armedProcessTimerToken = 0;
+    _armedProcessTimerDeadline = Infinity;
+    _router.register(oldId, EVFILT_TIMER, EV_DELETE, 0, 0, oldToken);
+  }
+  const wakeId = _nextTimerId++;
+  const wakeToken = taskToken(wakeId);
+  const delayMs = Math.max(1, Math.ceil(earliest.deadline - now));
+  _armedProcessTimerId = wakeId;
+  _armedProcessTimerToken = wakeToken;
+  _armedProcessTimerDeadline = earliest.deadline;
+  _router.register(wakeId, EVFILT_TIMER, EV_ADD_ENABLE_ONESHOT, 0, delayMs, wakeToken);
+}
+
+function _drainDueTimers(now: number): number {
+  if (_timerHeap.size === 0 || _timerHeap.peek()!.deadline > now) return 0;
+  let fired = 0;
+  while (_timerHeap.size > 0 && _timerHeap.peek()!.deadline <= now) {
+    const timer = _timerHeap.pop()!;
+    fired++;
+    timer.resolve();
+  }
+  return fired;
+}
 
 function taskToken(localId: number): number {
   return packTaskToken(_workloadOwner, localId);
@@ -153,6 +247,7 @@ function _dispatch(ev: LoopEvent): void {
   if (_router.beforeDispatch(ev, token)) return;
 
   if (ev.filter === EVFILT_READ) {
+    if (_reads.has(token)) decLocalCount(_readLocalCounts, unpackTaskLocalId(token));
     const pending = _reads.resolve(token, ev.data ?? 0);
     _router.traceEvent(ev, pending ? 'resolved' : 'discarded-resolver-missing');
     if (!pending && _wakeSources.has(token)) {
@@ -162,15 +257,23 @@ function _dispatch(ev: LoopEvent): void {
       }
     }
   } else if (ev.filter === EVFILT_WRITE) {
+    if (_writes.has(token)) decLocalCount(_writeLocalCounts, unpackTaskLocalId(token));
     const pending = _writes.resolve(token, undefined);
     _router.traceEvent(ev, pending ? 'resolved' : 'discarded-resolver-missing');
   } else if (ev.filter === EVFILT_TIMER) {
-    const resolve = _timers.get(token);
-    _router.traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
-    if (resolve) {
-      _timers.delete(token);
-      _unreferencedTimers.delete(token);
-      resolve();
+    if (_armedProcessTimerId !== 0 && token === _armedProcessTimerToken) {
+      _armedProcessTimerId = 0;
+      _armedProcessTimerToken = 0;
+      _armedProcessTimerDeadline = Infinity;
+      _router.traceEvent(ev, 'resolved');
+    } else {
+      const resolve = _timers.get(token);
+      _router.traceEvent(ev, resolve ? 'resolved' : 'discarded-resolver-missing');
+      if (resolve) {
+        _timers.delete(token);
+        _unreferencedTimers.delete(token);
+        resolve();
+      }
     }
   } else if (EVFILT_PROC !== null && ev.filter === EVFILT_PROC) {
     const resolve = _procs.get(token);
@@ -212,25 +315,60 @@ export function flush(): void {
 
 /**
  * Run `callback` synchronously at the start of the next `tick()`, before it
- * dispatches any event.
+ * dispatches any event. Returns a cancel function. When `keepAlive` is `true`,
+ * the pending callback keeps `alive()` true until it fires or is cancelled.
  *
  * @internal
  */
-export function onNextTurn(callback: () => void): void {
-  _turnStartCallbacks.push(callback);
+export function onNextTurn(callback: () => void, keepAlive: boolean = false): () => void {
+  const entry: TurnCallback = {
+    callback,
+    keepAlive,
+    cancelled: false,
+    done: false,
+  };
+  _activeTurnCallbacks++;
+  if (keepAlive) _pendingImmediates++;
+  _turnStartCallbacks.push(entry);
+  return function cancelTurnCallback() {
+    if (entry.cancelled || entry.done) return;
+    entry.cancelled = true;
+    _activeTurnCallbacks--;
+    if (entry.keepAlive) _pendingImmediates--;
+  };
 }
 
-function runTurnStartCallbacks(): void {
-  if (_turnStartCallbacks.length === 0) return;
+/**
+ * Report whether user-space turn-start callbacks or already-due timers are
+ * waiting to run on the next turn without blocking on the kernel backend.
+ *
+ * @internal
+ */
+export function hasPendingTurnWork(): boolean {
+  if (_activeTurnCallbacks > 0) return true;
+  if (_timerHeap.size === 0) return false;
+  return _timerHeap.peek()!.deadline <= elapsedMillis();
+}
+
+function runTurnStartCallbacks(): number {
+  if (_turnStartCallbacks.length === 0) return 0;
   const callbacks = _turnStartCallbacks;
   _turnStartCallbacks = [];
-  for (const callback of callbacks) {
+  let ran = 0;
+  for (let i = 0; i < callbacks.length; i++) {
+    const entry = callbacks[i]!;
+    if (entry.cancelled) continue;
+    entry.done = true;
+    _activeTurnCallbacks--;
+    if (entry.keepAlive) _pendingImmediates--;
+    ran++;
     try {
-      callback();
+      entry.callback();
     } catch (error) {
       (globalThis as { reportError?: (error: unknown) => void }).reportError?.(error);
     }
   }
+  return ran;
 }
 
 /**
@@ -238,11 +376,29 @@ function runTurnStartCallbacks(): void {
  * and return the number of events processed.
  */
 export function tick(timeoutMs: number | null): number {
-  runTurnStartCallbacks();
+  const ranTurn = runTurnStartCallbacks();
+  const firedBefore = _timerHeap.size > 0 ? _drainDueTimers(elapsedMillis()) : 0;
   const routed = _router.drainRouted(_dispatch);
-  const events = _processReadiness ? [] : rawBackend().wait(routed > 0 ? 0 : timeoutMs);
+  if (_processReadiness) {
+    const firedAfter = _timerHeap.size > 0 ? _drainDueTimers(elapsedMillis()) : 0;
+    if (_timerHeap.size > 0 || _armedProcessTimerId !== 0) {
+      _syncProcessTimer(elapsedMillis());
+    }
+    return ranTurn + firedBefore + routed + firedAfter;
+  }
+  let waitTimeout: number | null;
+  if (ranTurn > 0 || firedBefore > 0 || routed > 0 || _activeTurnCallbacks > 0) {
+    waitTimeout = 0;
+  } else if (_timerHeap.size > 0) {
+    const nextMs = Math.max(0, Math.ceil(_timerHeap.peek()!.deadline - elapsedMillis()));
+    waitTimeout = timeoutMs === null ? nextMs : Math.min(timeoutMs, nextMs);
+  } else {
+    waitTimeout = timeoutMs;
+  }
+  const events = rawBackend().wait(waitTimeout);
   for (const ev of events) _dispatch(ev);
-  return routed + events.length;
+  const firedAfter = _timerHeap.size > 0 ? _drainDueTimers(elapsedMillis()) : 0;
+  return ranTurn + firedBefore + routed + events.length + firedAfter;
 }
 
 /**
@@ -260,8 +416,10 @@ export function loopFd(): number {
 export function alive(): boolean {
   return (
     (_virtualTimers !== null && _virtualTimers.referencedSize() > 0) ||
+    _pendingImmediates > 0 ||
     _reads.size > _pendingUnreferencedReads() ||
     _writes.size > 0 ||
+    _timerHeap.referencedCount > 0 ||
     _timers.size > _unreferencedTimers.size ||
     _procs.size > 0 ||
     _completions.size > 0 ||
@@ -345,13 +503,17 @@ export function _activeHandleCounts(): {
   offloads: number;
   pendingV8Tasks: boolean;
 } {
+  const heapTotal = _timerHeap.size;
+  const heapRef = _timerHeap.referencedCount;
+  const backendTotal = _timers.size;
+  const backendUnref = _unreferencedTimers.size;
   return {
     reads: _reads.size,
     referencedReads: _reads.size - _pendingUnreferencedReads(),
     writes: _writes.size,
-    timers: _timers.size,
-    referencedTimers: _timers.size - _unreferencedTimers.size,
-    unreferencedTimers: _unreferencedTimers.size,
+    timers: heapTotal + backendTotal,
+    referencedTimers: heapRef + (backendTotal - backendUnref),
+    unreferencedTimers: heapTotal - heapRef + backendUnref,
     procs: _procs.size,
     completions: _completions.size,
     vnodes: _vnodes.size,
@@ -397,7 +559,11 @@ export function writable(fd: number, forToken?: number): Promise<void> {
 }
 
 function armRead(fd: number, token: number, resolve: Resolve<number>, reject: Reject): void {
-  if (!_reads.add(token, resolve, reject)) _rearmedReads.add(token);
+  if (_reads.add(token, resolve, reject)) {
+    incLocalCount(_readLocalCounts, unpackTaskLocalId(token));
+  } else {
+    _rearmedReads.add(token);
+  }
   if (_processReadiness) {
     _router.register(fd, EVFILT_READ, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
   } else {
@@ -406,7 +572,11 @@ function armRead(fd: number, token: number, resolve: Resolve<number>, reject: Re
 }
 
 function armWrite(fd: number, token: number, resolve: Resolve<void>, reject: Reject): void {
-  if (!_writes.add(token, resolve, reject)) _rearmedWrites.add(token);
+  if (_writes.add(token, resolve, reject)) {
+    incLocalCount(_writeLocalCounts, unpackTaskLocalId(token));
+  } else {
+    _rearmedWrites.add(token);
+  }
   if (_processReadiness) {
     _router.register(fd, EVFILT_WRITE, EV_ADD_ENABLE_ONESHOT, 0, 0, token);
   } else {
@@ -420,7 +590,10 @@ export function readableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatc
   return readinessOrAbort<number>(
     (resolve, reject) => armRead(fd, token, resolve, reject),
     (resolve) => {
-      if (_reads.remove(token, resolve)) unregisterRead(fd, token);
+      if (_reads.remove(token, resolve)) {
+        decLocalCount(_readLocalCounts, unpackTaskLocalId(token));
+        unregisterRead(fd, token);
+      }
     },
     signal,
   );
@@ -432,7 +605,10 @@ export function writableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatc
   return readinessOrAbort<void>(
     (resolve, reject) => armWrite(fd, token, resolve, reject),
     (resolve) => {
-      if (_writes.remove(token, resolve)) unregisterWrite(fd, token);
+      if (_writes.remove(token, resolve)) {
+        decLocalCount(_writeLocalCounts, unpackTaskLocalId(token));
+        unregisterWrite(fd, token);
+      }
     },
     signal,
   );
@@ -441,42 +617,67 @@ export function writableOrAbort(fd: number, signal?: AbortSignal): ReadinessWatc
 /** Resolve after at least `ms` milliseconds, returning a `CancelablePromise`. */
 export function timeout(ms: number): CancelablePromise {
   if (_virtualTimers !== null) return _virtualTimers.schedule(ms) as CancelablePromise;
-  const id = _nextTimerId++;
-  const token = taskToken(id);
-  const p = new Promise<void>(function onTimeout(resolve) {
-    _timers.set(token, resolve);
-    try {
-      if (_processReadiness && _testBackend === null) {
-        _router.register(id, EVFILT_TIMER, EV_ADD_ENABLE_ONESHOT, 0, ms, token);
-      } else {
+  if (_testBackend !== null) {
+    const id = _nextTimerId++;
+    const token = taskToken(id);
+    const p = new Promise<void>(function onTimeout(resolve) {
+      _timers.set(token, resolve);
+      try {
         rawBackend().addTimer(token, ms);
+      } catch (err) {
+        _timers.delete(token);
+        _unreferencedTimers.delete(token);
+        throw err;
       }
-    } catch (err) {
+    }) as CancelablePromise;
+    p.cancel = function cancelTimeout() {
+      if (!_timers.has(token)) return;
       _timers.delete(token);
       _unreferencedTimers.delete(token);
-      throw err;
-    }
-  }) as CancelablePromise;
-  p.cancel = function cancelTimeout() {
-    if (!_timers.has(token)) return;
-    _timers.delete(token);
-    _unreferencedTimers.delete(token);
-    if (_processReadiness) {
-      _router.register(id, EVFILT_TIMER, EV_DELETE, 0, 0, token);
-    } else {
       rawBackend().removeTimer?.(token);
+    };
+    p.unref = function unrefTimeout() {
+      if (_timers.has(token)) _unreferencedTimers.add(token);
+      return p;
+    };
+    p.ref = function refTimeout() {
+      _unreferencedTimers.delete(token);
+      return p;
+    };
+    p.hasRef = function hasTimeoutRef() {
+      return _timers.has(token) && !_unreferencedTimers.has(token);
+    };
+    return p;
+  }
+
+  const now = elapsedMillis();
+  const delay = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  let timer!: UserTimer;
+  const p = new Promise<void>(function onTimeout(resolve) {
+    timer = {
+      deadline: now + delay,
+      sequence: _nextUserTimerSeq++,
+      resolve,
+      heapIndex: -1,
+    };
+    _timerHeap.push(timer, true);
+  }) as CancelablePromise;
+  if (_processReadiness) _syncProcessTimer(now);
+  p.cancel = function cancelTimeout() {
+    if (_timerHeap.delete(timer) && _processReadiness) {
+      _syncProcessTimer(elapsedMillis());
     }
   };
   p.unref = function unrefTimeout() {
-    if (_timers.has(token)) _unreferencedTimers.add(token);
+    _timerHeap.setReferenced(timer, false);
     return p;
   };
   p.ref = function refTimeout() {
-    _unreferencedTimers.delete(token);
+    _timerHeap.setReferenced(timer, true);
     return p;
   };
   p.hasRef = function hasTimeoutRef() {
-    return _timers.has(token) && !_unreferencedTimers.has(token);
+    return _timerHeap.isReferenced(timer);
   };
   return p;
 }
@@ -552,7 +753,10 @@ export function submit(submitter: (raw: LoopBackend, id: number) => void): Promi
 export function registerWakeSource(fd: number, onWake?: () => void): void {
   if (_processReadiness) return;
   const token = taskToken(fd);
-  _wakeSources.add(token);
+  if (!_wakeSources.has(token)) {
+    _wakeSources.add(token);
+    incLocalCount(_wakeLocalCounts, unpackTaskLocalId(token));
+  }
   if (onWake) _wakeSourceCallbacks.set(token, onWake);
   else _wakeSourceCallbacks.delete(token);
   rawBackend().addPersistentRead?.(fd, token);
@@ -561,7 +765,9 @@ export function registerWakeSource(fd: number, onWake?: () => void): void {
 /** Stop treating `fd` as a persistent wake source. @internal */
 export function unregisterWakeSource(fd: number): void {
   const token = taskToken(fd);
-  _wakeSources.delete(token);
+  if (_wakeSources.delete(token)) {
+    decLocalCount(_wakeLocalCounts, unpackTaskLocalId(token));
+  }
   _wakeSourceCallbacks.delete(token);
   if (_processReadiness || _raw === undefined) return;
   _raw.removeRead(fd);
@@ -586,6 +792,7 @@ export function refReads(fd: number): void {
 /** Abandon every pending `readable()` watch for `fd`. */
 export function removeRead(fd: number, forToken?: number): void {
   const token = forToken ?? taskToken(fd);
+  if (_reads.has(token)) decLocalCount(_readLocalCounts, unpackTaskLocalId(token));
   _reads.reject(token, withdrawnError);
   unregisterRead(fd, token);
 }
@@ -594,10 +801,7 @@ function unregisterRead(fd: number, token: number): void {
   _rearmedReads.delete(token);
   if (_processReadiness) {
     _router.register(fd, EVFILT_READ, EV_DELETE, 0, 0, token);
-  } else if (
-    !hasTaskForLocalId(_reads.keys(), fd) &&
-    !hasTaskForLocalId(_wakeSources.values(), fd)
-  ) {
+  } else if (!_readLocalCounts.has(fd) && !_wakeLocalCounts.has(fd)) {
     rawBackend().removeRead(fd);
   }
 }
@@ -605,6 +809,7 @@ function unregisterRead(fd: number, token: number): void {
 /** Abandon every pending `writable()` watch for `fd`. */
 export function removeWrite(fd: number, forToken?: number): void {
   const token = forToken ?? taskToken(fd);
+  if (_writes.has(token)) decLocalCount(_writeLocalCounts, unpackTaskLocalId(token));
   _writes.reject(token, withdrawnError);
   unregisterWrite(fd, token);
 }
@@ -613,7 +818,7 @@ function unregisterWrite(fd: number, token: number): void {
   _rearmedWrites.delete(token);
   if (_processReadiness) {
     _router.register(fd, EVFILT_WRITE, EV_DELETE, 0, 0, token);
-  } else if (!hasTaskForLocalId(_writes.keys(), fd)) {
+  } else if (!_writeLocalCounts.has(fd)) {
     rawBackend().removeWrite(fd);
   }
 }

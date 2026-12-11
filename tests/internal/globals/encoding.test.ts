@@ -1353,3 +1353,65 @@ describe('structuredClone — HTML §§2.7.3–2.7.4 conformance', () => {
     }
   });
 });
+
+describe('internal:encoding-native and DOMException WebIDL', () => {
+  it('encodes and decodes ASCII, BMP, astral surrogates, lone surrogates, BOM, and fatal errors', async (t) => {
+    const native = await import('internal:encoding-native');
+
+    // Empty & ASCII + nullTerminate
+    t.deepEqual([...native.encodeUtf8('')], []);
+    t.deepEqual([...native.encodeUtf8('', true)], [0]);
+    t.deepEqual([...native.encodeUtf8('abc', true)], [97, 98, 99, 0]);
+
+    // BMP, astral emoji, and lone surrogates -> U+FFFD
+    const sample = 'Hello café 日本語 🚀';
+    const encoded = native.encodeUtf8(sample);
+    t.equal(native.decodeUtf8(encoded, true, true), sample);
+    t.deepEqual([...native.encodeUtf8('\uD800')], [0xef, 0xbf, 0xbd]);
+    t.deepEqual([...native.encodeUtf8('\uDC00')], [0xef, 0xbf, 0xbd]);
+    t.deepEqual([...native.encodeUtf8('\uD800a')], [0xef, 0xbf, 0xbd, 0x61]);
+
+    // BOM stripping (only first BOM stripped when skipBom=true)
+    const doubleBom = new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x41]);
+    t.equal(native.decodeUtf8(doubleBom, true, true), '\uFEFFA');
+    t.equal(native.decodeUtf8(doubleBom, true, false), '\uFEFF\uFEFFA');
+
+    // Fatal vs replacement mode on invalid UTF-8
+    const invalid = new Uint8Array([0x61, 0xc0, 0xaf, 0x62]);
+    t.throws(() => native.decodeUtf8(invalid, true, true), TypeError);
+    t.equal(native.decodeUtf8(invalid, false, true), 'a\uFFFD\uFFFDb');
+
+    // Accepts SharedArrayBuffer and ArrayBuffer directly
+    const sab = new SharedArrayBuffer(3);
+    new Uint8Array(sab).set([104, 105, 33]);
+    t.equal(native.decodeUtf8(sab, true, true), 'hi!');
+
+    // encodeInto surrogate-pair boundary (3 remaining bytes must not split pair)
+    const out = new Uint32Array(2);
+    const dest3 = new Uint8Array(3);
+    native.encodeUtf8Into('🚀', dest3, out);
+    t.deepEqual([...out], [0, 0], '4-byte astral emoji does not fit in 3-byte buffer');
+    const dest4 = new Uint8Array(4);
+    native.encodeUtf8Into('🚀', dest4, out);
+    t.deepEqual([...out], [2, 4], '4-byte astral emoji consumes 2 UTF-16 units and writes 4 bytes');
+  });
+
+  it('exposes WebIDL interface descriptors on DOMException', (t) => {
+    t.equal(DOMException.length, 0);
+    const tagDesc = Object.getOwnPropertyDescriptor(DOMException.prototype, Symbol.toStringTag);
+    t.deepEqual(tagDesc, {
+      value: 'DOMException',
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    const nameDesc = Object.getOwnPropertyDescriptor(DOMException.prototype, 'name');
+    const codeDesc = Object.getOwnPropertyDescriptor(DOMException.prototype, 'code');
+    t.equal(nameDesc?.enumerable, true, 'DOMException.prototype.name is enumerable');
+    t.equal(codeDesc?.enumerable, true, 'DOMException.prototype.code is enumerable');
+    t.equal(
+      Object.prototype.toString.call(new DOMException('msg', 'AbortError')),
+      '[object DOMException]',
+    );
+  });
+});

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use ::v8;
 use libffi::middle::CodePtr;
+use smallvec::SmallVec;
 
 use library::{DynLib, FfiSymbol};
 use types::{NativeType, StructField, StructFieldKind, StructLayout};
@@ -456,7 +457,10 @@ fn symbol_call_callback<'a>(
         }
     };
     let count = args.length() as usize;
-    let js_args: Vec<v8::Local<v8::Value>> = (0..count).map(|i| args.get(i as i32)).collect();
+    let mut js_args: SmallVec<[v8::Local<v8::Value>; 16]> = SmallVec::with_capacity(count);
+    for i in 0..count {
+        js_args.push(args.get(i as i32));
+    }
 
     if sym_data.symbol.nonblocking {
         if crate::state::get_state(scope).borrow().sandboxed_thread {

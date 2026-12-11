@@ -113,6 +113,39 @@ class OutputWriter {
   }
 }
 
+/**
+ * Return the largest end index `<= len` where `bytes[start..end]` has no
+ * trailing valid incomplete multi-byte UTF-8 sequence that could be completed
+ * by a subsequent streaming chunk.
+ */
+function findCompleteUtf8End(bytes: Uint8Array, start: number): number {
+  const len = bytes.byteLength;
+  if (start >= len) return start;
+  const last = bytes[len - 1]!;
+  if (last < 0x80) return len;
+  if (last >= 0xc2 && last <= 0xf4) return len - 1;
+  if ((last & 0xc0) !== 0x80) return len;
+
+  if (len - 2 < start) return len;
+  const b0 = bytes[len - 2]!;
+  if (b0 >= 0xe0 && b0 <= 0xef) {
+    if ((b0 === 0xe0 && last < 0xa0) || (b0 === 0xed && last > 0x9f)) return len;
+    return len - 2;
+  }
+  if (b0 >= 0xf0 && b0 <= 0xf4) {
+    if ((b0 === 0xf0 && last < 0x90) || (b0 === 0xf4 && last > 0x8f)) return len;
+    return len - 2;
+  }
+  if ((b0 & 0xc0) === 0x80 && len - 3 >= start) {
+    const lead = bytes[len - 3]!;
+    if (lead >= 0xf0 && lead <= 0xf4) {
+      if ((lead === 0xf0 && b0 < 0x90) || (lead === 0xf4 && b0 > 0x8f)) return len;
+      return len - 3;
+    }
+  }
+  return len;
+}
+
 // ---------------------------------------------------------------------------
 // UTF-8 decoder (Encoding §8.1.1)
 // ---------------------------------------------------------------------------
@@ -134,21 +167,57 @@ class Utf8Decoder implements EncodingDecoder {
   }
 
   decode(bytes: Uint8Array, endOfQueue: boolean, fatal: boolean, ignoreBOM: boolean): string {
-    // Fast path for non-streaming / fresh whole-buffer decodes.
-    if (endOfQueue && this.#bytesNeeded === 0 && !this.#bomSeen) {
-      if (bytes.byteLength === 0) return '';
-      try {
-        return decodeUtf8(bytes, fatal, !ignoreBOM);
-      } catch (err) {
-        this.reset();
-        throw err;
+    const len = bytes.byteLength;
+    // Fast path when no partial multi-byte sequence is pending from a prior chunk.
+    if (this.#bytesNeeded === 0) {
+      if (len === 0) {
+        if (endOfQueue) this.reset();
+        return '';
       }
+      if (endOfQueue) {
+        const skipBom = !this.#bomSeen && !ignoreBOM;
+        this.reset();
+        return decodeUtf8(bytes, fatal, skipBom);
+      }
+      const completeEnd = findCompleteUtf8End(bytes, 0);
+      let prefixText = '';
+      if (completeEnd > 0) {
+        const slice = completeEnd === len ? bytes : bytes.subarray(0, completeEnd);
+        prefixText = decodeUtf8(slice, fatal, !this.#bomSeen && !ignoreBOM);
+        this.#bomSeen = true;
+      }
+      if (completeEnd === len) return prefixText;
+      // Feed only the 1..3 trailing incomplete bytes into the state machine.
+      for (let i = completeEnd; i < len; i++) {
+        const b = bytes[i]!;
+        if (this.#bytesNeeded === 0) {
+          if (b >= 0xc2 && b <= 0xdf) {
+            this.#bytesNeeded = 1;
+            this.#codePoint = b & 0x1f;
+          } else if (b >= 0xe0 && b <= 0xef) {
+            if (b === 0xe0) this.#lowerBoundary = 0xa0;
+            else if (b === 0xed) this.#upperBoundary = 0x9f;
+            this.#bytesNeeded = 2;
+            this.#codePoint = b & 0x0f;
+          } else {
+            if (b === 0xf0) this.#lowerBoundary = 0x90;
+            else if (b === 0xf4) this.#upperBoundary = 0x8f;
+            this.#bytesNeeded = 3;
+            this.#codePoint = b & 0x07;
+          }
+        } else {
+          this.#lowerBoundary = 0x80;
+          this.#upperBoundary = 0xbf;
+          this.#codePoint = (this.#codePoint << 6) | (b & 0x3f);
+          this.#bytesSeen++;
+        }
+      }
+      return prefixText;
     }
 
-    const out = new OutputWriter(bytes.byteLength + 2, fatal, !ignoreBOM, this.#bomSeen);
+    const out = new OutputWriter(len + 2, fatal, !ignoreBOM, this.#bomSeen);
     try {
       let i = 0;
-      const len = bytes.byteLength;
       while (i < len) {
         const b = bytes[i++]!;
         if (this.#bytesNeeded === 0) {
