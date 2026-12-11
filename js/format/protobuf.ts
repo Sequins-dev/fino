@@ -62,9 +62,11 @@ import { ByteReader, ByteWriter } from 'fino:bytes/cursor';
 const _textEncoder = new TextEncoder();
 const _textDecoder = new TextDecoder('utf-8', { fatal: true });
 const _codecMarker = Symbol('fino.protobuf.codec');
+const _encodeIntoMarker = Symbol('fino.protobuf.encodeInto');
 const _decodeIntoMarker = Symbol('fino.protobuf.decodeInto');
 const _maxFieldNumber = 0x1fffffff;
 const _maxRecursionDepth = 100;
+const _indexedFieldLimit = 64;
 
 type NumberType =
   | 'int32'
@@ -182,6 +184,7 @@ export class ProtobufError extends Error {
 
 type AnyCodec = MessageCodec<Record<string, unknown>> & {
   readonly [_codecMarker]: true;
+  readonly [_encodeIntoMarker]: (writer: Writer, value: Record<string, unknown>) => void;
   readonly [_decodeIntoMarker]: (
     bytes: Uint8Array,
     target: Record<string, unknown> | undefined,
@@ -196,6 +199,43 @@ interface RuntimeField {
   repeated: boolean;
   packed: boolean;
   optional: boolean;
+  wireType: number;
+  packable: boolean;
+  isMessage: boolean;
+  fixedByteSize: number;
+  tagBytes: Uint8Array;
+  singleTagByte: number;
+  packedTagBytes: Uint8Array | null;
+  packedSingleTagByte: number;
+}
+
+const _scratchWriters: Writer[] = [];
+function _acquireScratchWriter(): Writer {
+  const w = _scratchWriters.pop();
+  if (w !== undefined) {
+    w.reset();
+    return w;
+  }
+  return new Writer();
+}
+function _releaseScratchWriter(w: Writer): void {
+  if (_scratchWriters.length < 16) {
+    w.reset();
+    _scratchWriters.push(w);
+  }
+}
+
+function _encodeTagBytes(fieldNumber: number, wireType: number): Uint8Array {
+  const w = new ByteWriter(8);
+  w.writeVarUint(fieldNumber * 8 + wireType);
+  return w.bytes().slice();
+}
+
+function _fixedByteSize(type: ScalarType | AnyCodec): number {
+  if (type === 'bool') return 1;
+  if (type === 'fixed32' || type === 'sfixed32' || type === 'float') return 4;
+  if (type === 'fixed64' || type === 'sfixed64' || type === 'double') return 8;
+  return 0;
 }
 
 class Writer extends ByteWriter {
@@ -207,9 +247,35 @@ class Writer extends ByteWriter {
     this.writeVarUint(fieldNumber * 8 + wireType);
   }
 
+  writeFieldTag(singleByte: number, tagBytes: Uint8Array): void {
+    if (singleByte >= 0) this.writeUint8(singleByte);
+    else this.writeBytes(tagBytes);
+  }
+
   lengthDelimited(value: Uint8Array): void {
     this.writeVarUint(value.byteLength);
-    this.writeBytes(value);
+    if (value.byteLength > 0) this.writeBytes(value);
+  }
+
+  lengthDelimitedString(value: string): void {
+    const len = value.length;
+    if (len === 0) {
+      this.writeUint8(0);
+      return;
+    }
+    let isAscii = true;
+    for (let i = 0; i < len; i++) {
+      if (value.charCodeAt(i) >= 128) {
+        isAscii = false;
+        break;
+      }
+    }
+    if (isAscii) {
+      this.writeVarUint(len);
+      this.writeUtf8(value);
+      return;
+    }
+    this.lengthDelimited(_textEncoder.encode(value));
   }
 
   finish(): Uint8Array {
@@ -222,18 +288,18 @@ class Reader extends ByteReader {
     return new ProtobufError(message, offset);
   }
 
-  tag(): { number: number; wireType: number } {
+  readTagRaw(): number {
     const offset = this.position;
     const tag = this.readVarUint();
     const wireType = tag & 7;
-    const number = Math.floor(tag / 8);
+    const number = tag <= 0xffffffff ? tag >>> 3 : Math.floor(tag / 8);
     if (number < 1 || number > _maxFieldNumber) {
       throw new ProtobufError(`invalid field number ${number}`, offset);
     }
     if (wireType > 5) {
       throw new ProtobufError(`invalid wire type ${wireType}`, offset);
     }
-    return { number, wireType };
+    return tag;
   }
 
   length(): number {
@@ -264,14 +330,16 @@ class Reader extends ByteReader {
         );
       }
       while (!this.done) {
-        const tag = this.tag();
-        if (tag.wireType === 4) {
-          if (tag.number !== fieldNumber) {
+        const raw = this.readTagRaw();
+        const subWire = raw & 7;
+        const subNum = raw <= 0xffffffff ? raw >>> 3 : Math.floor(raw / 8);
+        if (subWire === 4) {
+          if (subNum !== fieldNumber) {
             throw new ProtobufError('mismatched end-group field number', this.position);
           }
           return;
         }
-        this.skipField(tag.wireType, tag.number, depth + 1);
+        this.skipField(subWire, subNum, depth + 1);
       }
       throw new ProtobufError('unterminated group', this.position);
     }
@@ -361,22 +429,33 @@ function _encodeScalar(writer: Writer, type: ScalarType, value: unknown): void {
   }
 }
 
-function _encodeValue(writer: Writer, type: ScalarType | AnyCodec, value: unknown): void {
-  if (_isCodec(type)) {
+function _encodeValue(
+  writer: Writer,
+  type: ScalarType | AnyCodec,
+  isMessage: boolean,
+  value: unknown,
+): void {
+  if (isMessage) {
     if (typeof value !== 'object' || value === null) {
       throw new ProtobufError('message field requires an object');
     }
-    writer.lengthDelimited(type.encode(value as Record<string, unknown>));
+    const sub = _acquireScratchWriter();
+    try {
+      (type as AnyCodec)[_encodeIntoMarker](sub, value as Record<string, unknown>);
+      writer.lengthDelimited(sub.bytes());
+    } finally {
+      _releaseScratchWriter(sub);
+    }
   } else if (type === 'string') {
     if (typeof value !== 'string') throw new ProtobufError('string field requires a string');
-    writer.lengthDelimited(_textEncoder.encode(value));
+    writer.lengthDelimitedString(value);
   } else if (type === 'bytes') {
     if (!(value instanceof Uint8Array)) {
       throw new ProtobufError('bytes field requires a Uint8Array');
     }
     writer.lengthDelimited(value);
   } else {
-    _encodeScalar(writer, type, value);
+    _encodeScalar(writer, type as ScalarType, value);
   }
 }
 
@@ -409,8 +488,8 @@ function _isDefault(type: ScalarType | AnyCodec, value: unknown): boolean {
 function _decodeScalar(reader: Reader, type: ScalarType): unknown {
   if (type === 'bool') {
     const start = reader.position;
-    if (reader.readVarUint32() !== 0) return true;
-    // Zero low bits: only the full 64-bit value decides.
+    const first = reader.readUint8();
+    if (first < 0x80) return first !== 0;
     reader.seek(start);
     return reader.readBigVarUint() !== 0n;
   }
@@ -429,9 +508,18 @@ function _decodeScalar(reader: Reader, type: ScalarType): unknown {
   throw new ProtobufError(`${type} is not a scalar wire value`, reader.position);
 }
 
-function _decodeValue(reader: Reader, type: ScalarType | AnyCodec, depth = 0): unknown {
-  if (_isCodec(type)) {
-    return type[_decodeIntoMarker](reader.readBytes(reader.length()), undefined, depth + 1);
+function _decodeValue(
+  reader: Reader,
+  type: ScalarType | AnyCodec,
+  isMessage: boolean,
+  depth = 0,
+): unknown {
+  if (isMessage) {
+    return (type as AnyCodec)[_decodeIntoMarker](
+      reader.readBytes(reader.length()),
+      undefined,
+      depth + 1,
+    );
   }
   if (type === 'string') {
     const offset = reader.position;
@@ -442,17 +530,19 @@ function _decodeValue(reader: Reader, type: ScalarType | AnyCodec, depth = 0): u
     }
   }
   if (type === 'bytes') return reader.readBytes(reader.length()).slice();
-  return _decodeScalar(reader, type);
+  return _decodeScalar(reader, type as ScalarType);
 }
 
-function _compileSchema<T extends object>(
-  schema: MessageSchema<T>,
-): {
+interface CompiledSchema {
   fields: RuntimeField[];
   byNumber: Map<number, RuntimeField>;
-} {
+  byIndex: Array<RuntimeField | undefined>;
+}
+
+function _compileSchema<T extends object>(schema: MessageSchema<T>): CompiledSchema {
   const fields: RuntimeField[] = [];
   const byNumber = new Map<number, RuntimeField>();
+  const byIndex: Array<RuntimeField | undefined> = new Array(_indexedFieldLimit + 1);
   for (const [name, raw] of Object.entries(schema)) {
     const descriptor = raw as {
       number: number;
@@ -474,71 +564,106 @@ function _compileSchema<T extends object>(
     if (byNumber.has(descriptor.number)) {
       throw new ProtobufError(`duplicate field number ${descriptor.number}`);
     }
-    if (typeof descriptor.type !== 'string' && !_isCodec(descriptor.type)) {
+    const isMessage = _isCodec(descriptor.type);
+    if (typeof descriptor.type !== 'string' && !isMessage) {
       throw new ProtobufError(`invalid field type for ${name}`);
     }
     const repeated = descriptor.repeated === true;
-    if (descriptor.packed !== undefined && (!repeated || !_isPackable(descriptor.type))) {
+    const packable = !isMessage && descriptor.type !== 'string' && descriptor.type !== 'bytes';
+    if (descriptor.packed !== undefined && (!repeated || !packable)) {
       throw new ProtobufError(`packed is only valid for repeated scalar field ${name}`);
     }
+    const wireType = _wireType(descriptor.type);
+    const packed = repeated && packable && descriptor.packed !== false;
+    const tagBytes = _encodeTagBytes(descriptor.number, wireType);
+    const packedTagBytes = packed ? _encodeTagBytes(descriptor.number, 2) : null;
     const field: RuntimeField = {
       name,
       number: descriptor.number,
       type: descriptor.type,
       repeated,
-      packed: repeated && _isPackable(descriptor.type) && descriptor.packed !== false,
+      packed,
       optional: descriptor.optional === true,
+      wireType,
+      packable,
+      isMessage,
+      fixedByteSize: _fixedByteSize(descriptor.type),
+      tagBytes,
+      singleTagByte: tagBytes.byteLength === 1 ? tagBytes[0]! : -1,
+      packedTagBytes,
+      packedSingleTagByte:
+        packedTagBytes !== null && packedTagBytes.byteLength === 1 ? packedTagBytes[0]! : -1,
     };
     fields.push(field);
     byNumber.set(field.number, field);
+    if (field.number <= _indexedFieldLimit) byIndex[field.number] = field;
   }
   fields.sort((a, b) => a.number - b.number);
-  return { fields, byNumber };
+  return { fields, byNumber, byIndex };
 }
 
-function _encodeMessage(fields: RuntimeField[], value: object): Uint8Array {
+function _encodeFieldsInto(writer: Writer, fields: RuntimeField[], value: object): void {
   if (typeof value !== 'object' || value === null) {
     throw new ProtobufError('message value must be an object');
   }
   const record = value as Record<string, unknown>;
-  const writer = new Writer();
-  for (const field of fields) {
+  for (let fi = 0; fi < fields.length; fi++) {
+    const field = fields[fi]!;
     const current = record[field.name];
     if (field.repeated) {
       if (!Array.isArray(current)) {
         throw new ProtobufError(`repeated field ${field.name} requires an array`);
       }
-      if (current.length === 0) continue;
+      const len = current.length;
+      if (len === 0) continue;
       if (field.packed) {
-        const packed = new Writer();
-        for (const item of current) {
-          _encodeScalar(packed, field.type as ScalarType, item);
+        writer.writeFieldTag(field.packedSingleTagByte, field.packedTagBytes!);
+        if (field.fixedByteSize > 0) {
+          writer.writeVarUint(len * field.fixedByteSize);
+          for (let i = 0; i < len; i++) {
+            _encodeScalar(writer, field.type as ScalarType, current[i]);
+          }
+        } else {
+          const packed = _acquireScratchWriter();
+          try {
+            for (let i = 0; i < len; i++) {
+              _encodeScalar(packed, field.type as ScalarType, current[i]);
+            }
+            writer.lengthDelimited(packed.bytes());
+          } finally {
+            _releaseScratchWriter(packed);
+          }
         }
-        writer.tag(field.number, 2);
-        writer.lengthDelimited(packed.finish());
       } else {
-        const wireType = _wireType(field.type);
-        for (const item of current) {
-          writer.tag(field.number, wireType);
-          _encodeValue(writer, field.type, item);
+        for (let i = 0; i < len; i++) {
+          writer.writeFieldTag(field.singleTagByte, field.tagBytes);
+          _encodeValue(writer, field.type, field.isMessage, current[i]);
         }
       }
       continue;
     }
     if (current === undefined) {
-      if (field.optional || _isCodec(field.type)) continue;
+      if (field.optional || field.isMessage) continue;
       throw new ProtobufError(`field ${field.name} is undefined`);
     }
     if (!field.optional && _isDefault(field.type, current)) continue;
-    writer.tag(field.number, _wireType(field.type));
-    _encodeValue(writer, field.type, current);
+    writer.writeFieldTag(field.singleTagByte, field.tagBytes);
+    _encodeValue(writer, field.type, field.isMessage, current);
   }
-  return writer.finish();
+}
+
+function _encodeMessage(fields: RuntimeField[], value: object): Uint8Array {
+  const writer = _acquireScratchWriter();
+  try {
+    _encodeFieldsInto(writer, fields, value);
+    return writer.finish();
+  } finally {
+    _releaseScratchWriter(writer);
+  }
 }
 
 function _decodeMessage(
-  fields: RuntimeField[],
-  byNumber: Map<number, RuntimeField>,
+  compiled: CompiledSchema,
   bytes: Uint8Array,
   target?: Record<string, unknown>,
   depth = 0,
@@ -546,45 +671,58 @@ function _decodeMessage(
   if (depth > _maxRecursionDepth) {
     throw new ProtobufError(`maximum recursion depth (${_maxRecursionDepth}) exceeded`);
   }
+  const { fields, byNumber, byIndex } = compiled;
   let value: Record<string, unknown>;
   if (target !== undefined) {
     value = target;
   } else {
     value = {};
-    for (const field of fields) {
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i]!;
       if (field.repeated) value[field.name] = [];
-      else if (!field.optional && !_isCodec(field.type)) {
+      else if (!field.optional && !field.isMessage) {
         value[field.name] = _defaultValue(field.type);
       }
     }
   }
   const reader = new Reader(bytes);
   while (!reader.done) {
-    const tag = reader.tag();
-    const field = byNumber.get(tag.number);
+    const rawTag = reader.readTagRaw();
+    const wireType = rawTag & 7;
+    const number = rawTag <= 0xffffffff ? rawTag >>> 3 : Math.floor(rawTag / 8);
+    const field = number <= _indexedFieldLimit ? byIndex[number] : byNumber.get(number);
     if (field === undefined) {
-      reader.skipField(tag.wireType, tag.number, depth);
+      reader.skipField(wireType, number, depth);
       continue;
     }
-    const wireType = _wireType(field.type);
-    if (field.repeated && _isPackable(field.type) && tag.wireType === 2) {
+    if (field.repeated && field.packable && wireType === 2) {
       const length = reader.length();
-      const packed = new Reader(reader.readBytes(length));
+      const end = reader.position + length;
       const list = value[field.name] as unknown[];
-      while (!packed.done) list.push(_decodeScalar(packed, field.type as ScalarType));
+      const scalarType = field.type as ScalarType;
+      while (reader.position < end) {
+        list.push(_decodeScalar(reader, scalarType));
+      }
+      if (reader.position !== end) {
+        throw new ProtobufError('truncated protobuf message', end);
+      }
       continue;
     }
-    if (tag.wireType !== wireType) {
-      reader.skipField(tag.wireType, tag.number, depth);
+    if (wireType !== field.wireType) {
+      reader.skipField(wireType, number, depth);
       continue;
     }
-    if (!field.repeated && _isCodec(field.type)) {
+    if (!field.repeated && field.isMessage) {
       const subBytes = reader.readBytes(reader.length());
       const existing = value[field.name] as Record<string, unknown> | undefined;
-      value[field.name] = field.type[_decodeIntoMarker](subBytes, existing, depth + 1);
+      value[field.name] = (field.type as AnyCodec)[_decodeIntoMarker](
+        subBytes,
+        existing,
+        depth + 1,
+      );
       continue;
     }
-    const decoded = _decodeValue(reader, field.type, depth);
+    const decoded = _decodeValue(reader, field.type, field.isMessage, depth);
     if (field.repeated) {
       (value[field.name] as unknown[]).push(decoded);
     } else {
@@ -618,12 +756,15 @@ export function defineMessage<T extends object>(schema: MessageSchema<T>): Messa
   const compiled = _compileSchema(schema);
   const codec = {
     [_codecMarker]: true as const,
+    [_encodeIntoMarker](writer: Writer, value: Record<string, unknown>): void {
+      _encodeFieldsInto(writer, compiled.fields, value);
+    },
     [_decodeIntoMarker](
       bytes: Uint8Array,
       target: Record<string, unknown> | undefined,
       depth: number,
     ): Record<string, unknown> {
-      return _decodeMessage(compiled.fields, compiled.byNumber, bytes, target, depth);
+      return _decodeMessage(compiled, bytes, target, depth);
     },
     schema: Object.freeze({ ...schema }),
     encode(value: T): Uint8Array {
@@ -631,7 +772,7 @@ export function defineMessage<T extends object>(schema: MessageSchema<T>): Messa
     },
     decode(bytes: Uint8Array | ArrayBuffer): T {
       const input = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes;
-      return _decodeMessage(compiled.fields, compiled.byNumber, input, undefined, 0) as T;
+      return _decodeMessage(compiled, input, undefined, 0) as T;
     },
   };
   return codec as MessageCodec<T>;

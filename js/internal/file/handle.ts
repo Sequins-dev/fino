@@ -25,6 +25,7 @@
  * @internal
  */
 import { collectBytes } from 'fino:bytes';
+import { ffiFunction } from 'fino:ffi';
 import {
   lib,
   isDarwin,
@@ -43,10 +44,29 @@ import { Stat } from './stat.ts';
 import { FdWriter } from '../stream.ts';
 import type { Path } from '../../file/path.ts';
 
+const MAX_SAFE_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
+const preadPtrFn = lib.pointers?.pread
+  ? ffiFunction(lib.pointers.pread, {
+      parameters: ['i32', 'pointer', 'usize', 'i64'],
+      result: 'isize',
+    })
+  : null;
+const pwritePtrFn = lib.pointers?.pwrite
+  ? ffiFunction(lib.pointers.pwrite, {
+      parameters: ['i32', 'pointer', 'usize', 'i64'],
+      result: 'isize',
+    })
+  : null;
+
 // pread and pwrite return isize, so V8's fast call takes their i64 offset as a
 // Number; a BigInt argument would send every call down the slow path.
 function offsetArg(pos: number | bigint): number | bigint {
+  return typeof pos === 'number' && Number.isSafeInteger(pos) ? pos : BigInt(pos);
+}
+
+function fastOffsetArg(pos: number | bigint): number | bigint {
   if (typeof pos === 'number' && Number.isSafeInteger(pos)) return pos;
+  if (typeof pos === 'bigint' && pos >= 0n && pos <= MAX_SAFE_OFFSET) return Number(pos);
   return BigInt(pos);
 }
 /**
@@ -75,6 +95,17 @@ function offsetArg(pos: number | bigint): number | bigint {
  *
  */
 export class File {
+  /**
+   * Returns `true` only for unwrapped `File` instances (not `Proxy` wrappers),
+   * allowing internal callers like `FinoVFS` to bypass wrapper overhead safely
+   * without skipping user/test `Proxy` interceptors on `preadSync`/`pwriteSync`.
+   *
+   * @internal
+   */
+  static _isDirectFile(value: unknown): value is File {
+    return typeof value === 'object' && value !== null && #fd in value;
+  }
+
   /**
    * The underlying POSIX file descriptor this handle owns.
    *
@@ -391,6 +422,23 @@ export class File {
     return new Uint8Array(buf, 0, n);
   }
   /**
+   * Synchronous zero-copy `pread(2)` directly into a native pointer buffer.
+   *
+   * @internal
+   */
+  preadIntoPtr(pos: number | bigint, ptr: ArrayBuffer, len: number): number {
+    if (this.#closed) throw new Error('File is closed');
+    if (len === 0) return 0;
+    if (preadPtrFn !== null) {
+      const n = Number(preadPtrFn(this.#fd, ptr, len, fastOffsetArg(pos)));
+      if (n < 0) throwErrno('pread', this.#path.toString());
+      return n;
+    }
+    const data = this.preadSync(pos, len);
+    if (data.byteLength > 0) Pointer.copyTo(ptr, data);
+    return data.byteLength;
+  }
+  /**
    * Write `data` at absolute offset `pos` without moving the shared file offset.
    *
    * Returns the number of bytes actually written, which may be fewer than
@@ -419,6 +467,22 @@ export class File {
     const n = Number(lib.symbols.pwrite(this.#fd, data, data.byteLength, offsetArg(pos)));
     if (n < 0) throwErrno('pwrite', this.#path.toString());
     return n;
+  }
+  /**
+   * Synchronous zero-copy `pwrite(2)` directly from a native pointer buffer.
+   *
+   * @internal
+   */
+  pwriteFromPtr(pos: number | bigint, ptr: ArrayBuffer, len: number): number {
+    if (this.#closed) throw new Error('File is closed');
+    if (len === 0) return 0;
+    if (pwritePtrFn !== null) {
+      const n = Number(pwritePtrFn(this.#fd, ptr, len, fastOffsetArg(pos)));
+      if (n < 0) throwErrno('pwrite', this.#path.toString());
+      return n;
+    }
+    const data = Pointer.copyFrom(ptr, len) as Uint8Array;
+    return this.pwriteSync(pos, data);
   }
   /**
    * Flush file data and metadata to stable storage with `fsync(2)`.

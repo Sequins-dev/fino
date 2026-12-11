@@ -49,24 +49,27 @@ import { TlsSocket } from 'fino:net/tls';
 import type { Address } from 'fino:net/socket';
 import { lookup } from 'fino:net/dns';
 import { createSignal, type ReadonlySignal } from 'fino:signals';
+import { ByteWriter } from 'fino:bytes/cursor';
 import {
   decodeBackendMessage,
-  encodeBind,
+  decodeBackendParts,
   encodeCancelRequest,
   encodeCopyData,
   encodeCopyDone,
   encodeCopyFail,
-  encodeDescribe,
-  encodeExecute,
-  encodeParse,
   encodePasswordMessage,
   encodeQuery,
   encodeSaslInitialResponse,
   encodeSaslResponse,
   encodeSSLRequest,
   encodeStartupMessage,
-  encodeSync,
   encodeTerminate,
+  writeBind,
+  writeClose,
+  writeDescribe,
+  writeExecute,
+  writeParse,
+  writeSync,
   type BackendMessage,
   type RowField,
 } from 'internal:database/postgres/protocol';
@@ -78,6 +81,7 @@ import {
   parseCommandChanges,
   quoteLiteral,
   readFrame,
+  readFrameParts,
   toAsyncChunks,
 } from 'internal:database/postgres/codec';
 import { PostgresStatement } from 'internal:database/postgres/statement';
@@ -355,6 +359,9 @@ export class PostgresDatabase {
   #notifications = createSignal<PostgresNotification | null>(null);
   /** The single close, shared by repeated and concurrent close() calls. */
   #closing: Promise<void> | null = null;
+  #wire = new ByteWriter(512);
+  #nextStmtId = 0;
+  #pendingCloses: string[] = [];
 
   /**
    * Connects, authenticates, and resolves with a ready connection.
@@ -597,20 +604,46 @@ export class PostgresDatabase {
     });
   }
 
+  /** @internal Allocate a connection-unique name for a reused prepared statement. */
+  _allocateStatementName(): string {
+    return `__fino_s_${++this.#nextStmtId}`;
+  }
+
+  /** @internal Queue a finalized named statement for Close on the next pipeline. */
+  _closeStatement(name: string): void {
+    if (name !== '' && !this.#closed && !this.#lost) {
+      this.#pendingCloses.push(name);
+    }
+  }
+
+  #drainPendingCloses(wire: ByteWriter): void {
+    const pending = this.#pendingCloses;
+    if (pending.length === 0) return;
+    for (let i = 0; i < pending.length; i++) {
+      writeClose(wire, 'statement', pending[i]!);
+    }
+    pending.length = 0;
+  }
+
   /**
    * Parses `query` and describes its result columns without executing it
    * (Parse/Describe statement/Sync). Backs `PostgresStatement.columns()`.
    */
   async _describe(query: string, statement = ''): Promise<RowField[]> {
     return this._serialize(async () => {
-      await this.#writer.write(encodeParse(statement, query));
-      await this.#writer.write(encodeDescribe('statement', statement));
-      await this.#writer.write(encodeSync());
+      const wire = this.#wire;
+      wire.reset();
+      this.#drainPendingCloses(wire);
+      writeParse(wire, statement, query);
+      writeDescribe(wire, 'statement', statement);
+      writeSync(wire);
+      await this.#writer.write(wire.bytes());
       await this.#writer.flush();
       let fields: RowField[] = [];
       let error: Error | undefined;
       while (true) {
-        const message = decodeBackendMessage(await readFrame(this.#reader));
+        const { tag, payload } = await readFrameParts(this.#reader);
+        const message = decodeBackendParts(tag, payload, false);
         this.#handleAsync(message);
         if (message.type === 'RowDescription') fields = message.fields;
         else if (message.type === 'ErrorResponse')
@@ -634,36 +667,50 @@ export class PostgresDatabase {
     params: DbValue[] = [],
     statement = '',
     positional = false,
-  ): Promise<{ rows: DbRow[]; changes: number; command?: string }> {
+    cachedFields?: RowField[] | null,
+  ): Promise<{ rows: DbRow[]; changes: number; command?: string; fields: RowField[] }> {
     return this._serialize(async () => {
-      await this.#writer.write(encodeParse(statement, query));
-      await this.#writer.write(
-        encodeBind('', statement, params.map(paramValue), bindFormats(params)),
-      );
-      await this.#writer.write(encodeDescribe('portal'));
-      await this.#writer.write(encodeExecute());
-      await this.#writer.write(encodeSync());
+      const wire = this.#wire;
+      wire.reset();
+      this.#drainPendingCloses(wire);
+      const isCached = cachedFields !== undefined && statement !== '';
+      if (!isCached) {
+        writeParse(wire, statement, query);
+      }
+      const boundValues = params.length === 0 ? [] : params.map(paramValue);
+      const formats = params.length === 0 ? [] : bindFormats(params);
+      writeBind(wire, '', statement, boundValues, formats);
+      if (!isCached) {
+        writeDescribe(wire, 'portal');
+      }
+      writeExecute(wire);
+      writeSync(wire);
+      await this.#writer.write(wire.bytes());
       await this.#writer.flush();
       const rows: DbRow[] = [];
-      let fields: RowField[] = [];
+      let fields: RowField[] = cachedFields ?? [];
       let command: string | undefined;
       await this.#untilReady((message) => {
         if (message.type === 'RowDescription') fields = message.fields;
         else if (message.type === 'DataRow') {
+          const fieldCount = fields.length;
           if (positional) {
-            const row = fields.map((field, index) =>
-              decodeValue(field, message.values[index] ?? null),
-            );
+            const row = new Array<DbValue>(fieldCount);
+            for (let index = 0; index < fieldCount; index++) {
+              row[index] = decodeValue(fields[index]!, message.values[index] ?? null);
+            }
             rows.push(row as unknown as DbRow);
             return;
           }
           const row: DbRow = {};
-          for (let index = 0; index < fields.length; index++)
-            row[fields[index]!.name] = decodeValue(fields[index]!, message.values[index] ?? null);
+          for (let index = 0; index < fieldCount; index++) {
+            const field = fields[index]!;
+            row[field.name] = decodeValue(field, message.values[index] ?? null);
+          }
           rows.push(row);
         } else if (message.type === 'CommandComplete') command = message.tag;
       });
-      return { rows, changes: parseCommandChanges(command), command };
+      return { rows, changes: parseCommandChanges(command), command, fields };
     });
   }
 
@@ -687,14 +734,14 @@ export class PostgresDatabase {
   }
 
   async #readMessage(held?: Error, fallback = 'postgres query failed'): Promise<BackendMessage> {
-    let frame: Uint8Array;
+    let parts: { tag: number; payload: Uint8Array };
     try {
-      frame = await readFrame(this.#reader);
+      parts = await readFrameParts(this.#reader);
     } catch (error) {
       this.#lost = held ?? (error as Error);
       throw this.#lost;
     }
-    const message = decodeBackendMessage(frame);
+    const message = decodeBackendParts(parts.tag, parts.payload, false);
     this.#handleAsync(message);
     if (message.type === 'ErrorResponse') {
       const severity = message.fields.V ?? message.fields.S;

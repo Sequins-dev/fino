@@ -299,4 +299,27 @@ describe('fino:log', () => {
       'fatal console record is on stderr',
     );
   });
+  it('short-circuits with zero subscribers and wakes immediately on wildcard subscription', (t) => {
+    const logger = createLogger({ name: 'fast.shortcircuit', level: 'info' });
+    // Calling with no subscribers must be a silent no-op and still validate level in log().
+    logger.debug('dropped by threshold');
+    logger.info('dropped by no subscribers', { n: 1 });
+    logger.warn('dropped by no subscribers');
+
+    const records: Array<Record<string, unknown>> = [];
+    const handle = subscribeLogs(
+      (record) => records.push(record as unknown as Record<string, unknown>),
+      { level: 'warn' },
+    );
+    try {
+      logger.info('still filtered by sink level');
+      logger.warn('received after subscribe', { ok: true });
+      logger.error('also received');
+    } finally {
+      handle.dispose();
+    }
+    t.equal(records.length, 2, 'wildcard subscriber receives matching records');
+    t.equal(records[0]!.message, 'received after subscribe');
+    t.equal(records[1]!.level, 'error');
+  });
 });

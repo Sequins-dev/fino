@@ -624,3 +624,60 @@ describe('parseErrorAt', () => {
     t.deepEqual([lead.line, lead.column], [3, 1]);
   });
 });
+
+describe('Scanner — fast paths and lazy line/col tracking', () => {
+  it('skipWhile advances over ASCII and multi-byte UTF-8 and preserves lazy line/col', (t) => {
+    const s = new Scanner('abc  \n😀é123', { encoding: 'utf-8' });
+    t.equal(
+      s.skipWhile((cp) => cp >= 97 && cp <= 122),
+      3,
+      'skipped 3 ASCII bytes',
+    );
+    s.skipSpaceTab();
+    t.equal(s.offset, 5, 'skipped 2 spaces');
+    s.skipWhitespace();
+    t.equal(s.offset, 6, 'skipped LF');
+    t.equal(s.line, 2, 'lazy line computed accurately after skip ops');
+    t.equal(s.column, 1, 'lazy column computed accurately after skip ops');
+    // Multi-byte UTF-8 emoji (4 bytes) + é (2 bytes)
+    t.equal(
+      s.skipWhile((cp) => cp > 127),
+      6,
+      'skipWhile returns byte count across multi-byte UTF-8',
+    );
+    t.equal(s.line, 2);
+    t.equal(s.column, 3, 'column counts code points, not UTF-8 bytes');
+    t.equal(s.eat(3), '123');
+    t.equal(s.done, true);
+  });
+
+  it('skipUntilByte respects max, ASCII UTF-8 line/col tracking, and non-ASCII invalidation', (t) => {
+    const s = new Scanner('line1\nline2:tail', { encoding: 'utf-8' });
+    t.equal(s.skipUntilByte(0x3a), 11, 'skips up to colon');
+    t.equal(s.peekByte(), 0x3a);
+    t.equal(s.line, 2, 'line/col remains valid after ASCII byte skip in utf-8');
+    t.equal(s.column, 6);
+    t.equal(s.skipUntilByte(0x7a, 3), 3, 'respects max byte limit');
+
+    const nonAscii = new Scanner('a\n\u00e9:b', { encoding: 'utf-8' });
+    // Skip up to 0x80+ byte boundary (0xc3 is start of é); invalidates line/col safely
+    nonAscii.skipUntilByte(0x3a);
+    t.equal(nonAscii.line, 2, 'line stays valid when stopping at ASCII delimiter after UTF-8');
+    t.equal(nonAscii.column, 2);
+  });
+
+  it('matches ASCII and non-ASCII literals and restores lazy line/col snapshots', (t) => {
+    const s = new Scanner('αβγ\nhello😀world', { encoding: 'utf-8' });
+    t.equal(s.match('αβ'), true, 'non-ASCII match succeeds');
+    t.equal(s.match('γ\n'), true, 'mixed non-ASCII + newline match succeeds');
+    const snap = s.snapshot();
+    t.equal(s.match('hello'), true, 'ASCII match fast path succeeds');
+    t.equal(s.match('😀'), true, '4-byte UTF-8 match succeeds');
+    t.equal(s.line, 2);
+    t.equal(s.column, 7);
+    s.restore(snap);
+    t.equal(s.line, 2, 'restore resets lazy line');
+    t.equal(s.column, 1, 'restore resets lazy column');
+    t.equal(s.peek(5), 'hello');
+  });
+});

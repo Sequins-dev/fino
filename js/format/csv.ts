@@ -40,9 +40,241 @@
  *   - RFC 4180: https://www.rfc-editor.org/rfc/rfc4180
  *   - W3C CSV on the Web: https://www.w3.org/TR/tabular-data-model/
  */
-import { Scanner, ParseError } from 'fino:parsing/scanner';
+import { decodeUtf8 } from 'internal:encoding';
+import { ParseError, parseErrorAt, Scanner } from 'fino:parsing/scanner';
 function _isPostQuoteBoundary(code: number, delimCode: number): boolean {
   return code === -1 || code === delimCode || code === 10 || code === 13;
+}
+function _csvByteError(bytes: Uint8Array, byteOffset: number, detail: string): ParseError {
+  const sc = new Scanner(bytes, { encoding: 'utf-8', format: 'csv' });
+  while (!sc.done && sc.offset < byteOffset) sc.eat();
+  return sc.error(detail);
+}
+function _parseCsvString(
+  src: string,
+  delim: string,
+  delimCode: number,
+  quote: string,
+  quoteCode: number,
+  commentCode: number,
+  skipEmpty: boolean,
+  trim: boolean,
+): string[][] {
+  const raw: string[][] = [];
+  const len = src.length;
+  let pos = 0;
+  while (pos < len) {
+    if (commentCode !== -1 && src.charCodeAt(pos) === commentCode) {
+      const nl = src.indexOf('\n', pos);
+      pos = nl === -1 ? len : nl + 1;
+      continue;
+    }
+    const row: string[] = [];
+    const rowStart = pos;
+    while (true) {
+      let field: string;
+      if (pos < len && src.charCodeAt(pos) === quoteCode) {
+        pos++;
+        let segStart = pos;
+        let buf = '';
+        let hasChunks = false;
+        while (true) {
+          const qIdx = src.indexOf(quote, pos);
+          if (qIdx === -1) {
+            throw parseErrorAt(src, rowStart, 'unterminated quoted field', { format: 'csv' });
+          }
+          if (qIdx + 1 < len && src.charCodeAt(qIdx + 1) === quoteCode) {
+            buf += src.slice(segStart, qIdx + 1);
+            hasChunks = true;
+            pos = qIdx + 2;
+            segStart = pos;
+            continue;
+          }
+          field = hasChunks ? buf + src.slice(segStart, qIdx) : src.slice(segStart, qIdx);
+          pos = qIdx + 1;
+          const after = pos < len ? src.charCodeAt(pos) : -1;
+          if (!_isPostQuoteBoundary(after, delimCode)) {
+            throw parseErrorAt(src, pos, 'unexpected text after closing quoted field', {
+              format: 'csv',
+            });
+          }
+          break;
+        }
+      } else {
+        const start = pos;
+        while (pos < len) {
+          const c = src.charCodeAt(pos);
+          if (c === delimCode || c === 10 || c === 13) break;
+          pos++;
+        }
+        field = pos === start ? '' : src.slice(start, pos);
+      }
+      if (trim) field = field.trim();
+      row.push(field);
+      if (pos < len && src.charCodeAt(pos) === delimCode) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+    if (pos < len) {
+      const lc = src.charCodeAt(pos);
+      if (lc === 13) {
+        pos++;
+        if (pos < len && src.charCodeAt(pos) === 10) pos++;
+      } else if (lc === 10) {
+        pos++;
+      }
+    }
+    if (skipEmpty && row.length === 1 && row[0] === '') continue;
+    raw.push(row);
+  }
+  return raw;
+}
+function _parseCsvRowBytes(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  delimCode: number,
+  quoteCode: number,
+  commentCode: number,
+  skipEmpty: boolean,
+  trim: boolean,
+): string[] | null {
+  if (commentCode !== -1 && start < end && bytes[start] === commentCode) return null;
+  let pos = start;
+  const row: string[] = [];
+  while (true) {
+    let field: string;
+    if (pos < end && bytes[pos] === quoteCode) {
+      pos++;
+      let segStart = pos;
+      let buf = '';
+      let hasChunks = false;
+      while (true) {
+        const qIdx = bytes.indexOf(quoteCode, pos);
+        if (qIdx === -1 || qIdx >= end) {
+          throw _csvByteError(bytes.subarray(start, end), 0, 'unterminated quoted field');
+        }
+        if (qIdx + 1 < end && bytes[qIdx + 1] === quoteCode) {
+          buf += decodeUtf8(bytes.subarray(segStart, qIdx + 1), false, false);
+          hasChunks = true;
+          pos = qIdx + 2;
+          segStart = pos;
+          continue;
+        }
+        const tail =
+          qIdx === segStart ? '' : decodeUtf8(bytes.subarray(segStart, qIdx), false, false);
+        field = hasChunks ? buf + tail : tail;
+        pos = qIdx + 1;
+        const after = pos < end ? bytes[pos]! : -1;
+        if (!_isPostQuoteBoundary(after, delimCode)) {
+          throw _csvByteError(
+            bytes.subarray(start, end),
+            pos - start,
+            'unexpected text after closing quoted field',
+          );
+        }
+        break;
+      }
+    } else {
+      const fStart = pos;
+      while (pos < end) {
+        const b = bytes[pos]!;
+        if (b === delimCode || b === 10 || b === 13) break;
+        pos++;
+      }
+      field = pos === fStart ? '' : decodeUtf8(bytes.subarray(fStart, pos), false, false);
+    }
+    if (trim) field = field.trim();
+    row.push(field);
+    if (pos < end && bytes[pos] === delimCode) {
+      pos++;
+    } else {
+      break;
+    }
+  }
+  if (skipEmpty && row.length === 1 && row[0] === '') return null;
+  return row;
+}
+function _parseCsvBytes(
+  bytes: Uint8Array,
+  delimCode: number,
+  quoteCode: number,
+  commentCode: number,
+  skipEmpty: boolean,
+  trim: boolean,
+): string[][] {
+  const raw: string[][] = [];
+  const len = bytes.length;
+  let pos = 0;
+  while (pos < len) {
+    if (commentCode !== -1 && bytes[pos] === commentCode) {
+      const nl = bytes.indexOf(10, pos);
+      pos = nl === -1 ? len : nl + 1;
+      continue;
+    }
+    const row: string[] = [];
+    const rowStart = pos;
+    while (true) {
+      let field: string;
+      if (pos < len && bytes[pos] === quoteCode) {
+        pos++;
+        let segStart = pos;
+        let buf = '';
+        let hasChunks = false;
+        while (true) {
+          const qIdx = bytes.indexOf(quoteCode, pos);
+          if (qIdx === -1) {
+            throw _csvByteError(bytes, rowStart, 'unterminated quoted field');
+          }
+          if (qIdx + 1 < len && bytes[qIdx + 1] === quoteCode) {
+            buf += decodeUtf8(bytes.subarray(segStart, qIdx + 1), false, false);
+            hasChunks = true;
+            pos = qIdx + 2;
+            segStart = pos;
+            continue;
+          }
+          const tail =
+            qIdx === segStart ? '' : decodeUtf8(bytes.subarray(segStart, qIdx), false, false);
+          field = hasChunks ? buf + tail : tail;
+          pos = qIdx + 1;
+          const after = pos < len ? bytes[pos]! : -1;
+          if (!_isPostQuoteBoundary(after, delimCode)) {
+            throw _csvByteError(bytes, pos, 'unexpected text after closing quoted field');
+          }
+          break;
+        }
+      } else {
+        const start = pos;
+        while (pos < len) {
+          const b = bytes[pos]!;
+          if (b === delimCode || b === 10 || b === 13) break;
+          pos++;
+        }
+        field = pos === start ? '' : decodeUtf8(bytes.subarray(start, pos), false, false);
+      }
+      if (trim) field = field.trim();
+      row.push(field);
+      if (pos < len && bytes[pos] === delimCode) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+    if (pos < len) {
+      const lc = bytes[pos]!;
+      if (lc === 13) {
+        pos++;
+        if (pos < len && bytes[pos] === 10) pos++;
+      } else if (lc === 10) {
+        pos++;
+      }
+    }
+    if (skipEmpty && row.length === 1 && row[0] === '') continue;
+    raw.push(row);
+  }
+  return raw;
 }
 // ---------------------------------------------------------------------------
 // Types
@@ -380,69 +612,14 @@ export function parse(
   const delimCode = delim.charCodeAt(0);
   const quoteCode = quote.charCodeAt(0);
   const commentCode = comment ? comment.charCodeAt(0) : -1;
-  const sc = new Scanner(input, {
-    encoding: 'utf-8',
-    format: 'csv',
-  });
-  const raw: string[][] = [];
-  while (!sc.done) {
-    // Skip comment lines
-    if (commentCode !== -1 && sc.peekCode() === commentCode) {
-      sc.eatUntil((c) => c === 10);
-      if (!sc.done) sc.eat();
-      continue;
-    }
-    const row: string[] = [];
-    const rowMark = sc.mark();
-    while (true) {
-      let field: string;
-      if (sc.peekCode() === quoteCode) {
-        // Quoted field
-        sc.eat();
-        let buf = '';
-        while (true) {
-          if (sc.done) throw sc.error('unterminated quoted field', rowMark);
-          const c = sc.peekCode();
-          if (c === quoteCode) {
-            sc.eat();
-            if (sc.peekCode() === quoteCode) {
-              buf += sc.eat();
-            } else {
-              if (!_isPostQuoteBoundary(sc.peekCode(), delimCode)) {
-                throw sc.error('unexpected text after closing quoted field');
-              }
-              break;
-            }
-          } else {
-            buf += sc.eat();
-          }
-        }
-        field = buf;
-      } else {
-        // Unquoted field: eat until delimiter, CR, LF, or EOF
-        const start = sc.mark();
-        sc.eatUntil((c) => c === delimCode || c === 10 || c === 13);
-        field = sc.text(start);
-      }
-      if (trim) field = field.trim();
-      row.push(field);
-      // After field: delimiter -> next field; CR/LF/EOF -> end of row
-      if (sc.peekCode() === delimCode) {
-        sc.eat();
-      } else {
-        break;
-      }
-    }
-    // Consume line ending
-    const lc = sc.peekCode();
-    if (lc === 13) {
-      sc.eat();
-      if (sc.peekCode() === 10) sc.eat();
-    } else if (lc === 10) {
-      sc.eat();
-    }
-    if (skipEmpty && row.length === 1 && row[0] === '') continue;
-    raw.push(row);
+  let raw: string[][];
+  if (typeof input === 'string') {
+    raw = _parseCsvString(input, delim, delimCode, quote, quoteCode, commentCode, skipEmpty, trim);
+  } else if (delimCode < 128 && quoteCode < 128 && commentCode < 128) {
+    raw = _parseCsvBytes(input, delimCode, quoteCode, commentCode, skipEmpty, trim);
+  } else {
+    const src = decodeUtf8(input, false, false);
+    raw = _parseCsvString(src, delim, delimCode, quote, quoteCode, commentCode, skipEmpty, trim);
   }
   // Determine headers
   let headers: string[] | null = null;
@@ -553,15 +730,15 @@ export async function* parseStream(
   const commentCode = comment ? comment.charCodeAt(0) : -1;
   let headers: string[] | null = options.columns ?? null;
   let headerConsumed = options.header !== true || options.columns !== undefined;
-  // Find the byte offset one past the end of the next complete row in `bytes`
-  // starting at `start`. A row is complete when a newline is found outside a
-  // quoted field. Returns -1 if no complete row exists yet (need more data).
-  function findRowEnd(bytes: Uint8Array, start: number, final = false): number {
-    if (commentCode !== -1 && start < bytes.length && bytes[start] === commentCode) {
-      for (let i = start + 1; i < bytes.length; i++) {
+  // Find the byte offset one past the end of the next complete row in `bytes[start..end]`.
+  // A row is complete when a newline is found outside a quoted field.
+  // Returns -1 if no complete row exists yet (need more data).
+  function findRowEnd(bytes: Uint8Array, start: number, end: number, final = false): number {
+    if (commentCode !== -1 && start < end && bytes[start] === commentCode) {
+      for (let i = start + 1; i < end; i++) {
         const b = bytes[i]!;
         if (b === 13) {
-          if (i + 1 === bytes.length) return final ? i + 1 : -1;
+          if (i + 1 === end) return final ? i + 1 : -1;
           return bytes[i + 1] === 10 ? i + 2 : i + 1;
         }
         if (b === 10) return i + 1;
@@ -569,11 +746,11 @@ export async function* parseStream(
       return -1;
     }
     let inQuote = false;
-    for (let i = start; i < bytes.length; i++) {
+    for (let i = start; i < end; i++) {
       const b = bytes[i]!;
       if (inQuote) {
         if (b === quoteCode) {
-          if (bytes[i + 1] === quoteCode) {
+          if (i + 1 < end && bytes[i + 1] === quoteCode) {
             i++;
             continue;
           }
@@ -583,7 +760,7 @@ export async function* parseStream(
         if (b === quoteCode) {
           inQuote = true;
         } else if (b === 13) {
-          if (i + 1 === bytes.length) return final ? i + 1 : -1;
+          if (i + 1 === end) return final ? i + 1 : -1;
           return bytes[i + 1] === 10 ? i + 2 : i + 1;
         } else if (b === 10) {
           return i + 1;
@@ -592,67 +769,60 @@ export async function* parseStream(
     }
     return -1;
   }
-  // Parse a single row from a byte slice and return its fields.
-  // Returns null for comment lines or blank lines when skipEmpty is set.
-  function parseRow(bytes: Uint8Array): string[] | null {
-    const sc = new Scanner(bytes, {
-      encoding: 'utf-8',
-      format: 'csv',
-    });
-    if (commentCode !== -1 && sc.peekCode() === commentCode) return null;
-    const row: string[] = [];
-    const rowMark = sc.mark();
-    while (true) {
-      let field: string;
-      if (sc.peekCode() === quoteCode) {
-        sc.eat();
-        let fieldBuf = '';
-        while (true) {
-          if (sc.done) throw sc.error('unterminated quoted field', rowMark);
-          const c = sc.peekCode();
-          if (c === quoteCode) {
-            sc.eat();
-            if (sc.peekCode() === quoteCode) {
-              fieldBuf += sc.eat();
-            } else {
-              if (!_isPostQuoteBoundary(sc.peekCode(), delimCode)) {
-                throw sc.error('unexpected text after closing quoted field');
-              }
-              break;
-            }
-          } else {
-            fieldBuf += sc.eat();
-          }
-        }
-        field = fieldBuf;
-      } else {
-        const start = sc.mark();
-        sc.eatUntil((c) => c === delimCode || c === 10 || c === 13);
-        field = sc.text(start);
-      }
-      if (trim) field = field.trim();
-      row.push(field);
-      if (sc.peekCode() === delimCode) sc.eat();
-      else break;
+  const asciiDialect = delimCode < 128 && quoteCode < 128 && commentCode < 128;
+  function parseRow(bytes: Uint8Array, start: number, end: number): string[] | null {
+    if (asciiDialect) {
+      return _parseCsvRowBytes(
+        bytes,
+        start,
+        end,
+        delimCode,
+        quoteCode,
+        commentCode,
+        skipEmpty,
+        trim,
+      );
     }
-    if (skipEmpty && row.length === 1 && row[0] === '') return null;
-    return row;
+    const rowStr = decodeUtf8(bytes.subarray(start, end), false, false);
+    const rows = _parseCsvString(
+      rowStr,
+      delim,
+      delimCode,
+      quote,
+      quoteCode,
+      commentCode,
+      skipEmpty,
+      trim,
+    );
+    return rows[0] ?? null;
   }
-  let tail = new Uint8Array(0);
+  let buf = new Uint8Array(0);
+  let head = 0;
+  let tail = 0;
   for await (const chunk of src) {
-    // Append chunk to unprocessed tail
-    const merged = new Uint8Array(tail.length + chunk.length);
-    merged.set(tail, 0);
-    merged.set(chunk, tail.length);
-    tail = merged;
-    // Drain all complete rows from tail
-    let offset = 0;
-    while (true) {
-      const rowEnd = findRowEnd(tail, offset);
+    if (chunk.length === 0) continue;
+    const live = tail - head;
+    if (tail + chunk.length > buf.length) {
+      const needed = live + chunk.length;
+      if (needed <= buf.length && head >= live) {
+        buf.copyWithin(0, head, tail);
+      } else {
+        const next = new Uint8Array(Math.max(needed, buf.length * 2, 1024));
+        if (live > 0) next.set(buf.subarray(head, tail), 0);
+        buf = next;
+      }
+      head = 0;
+      tail = live;
+    }
+    buf.set(chunk, tail);
+    tail += chunk.length;
+    // Drain all complete rows from buf[head..tail]
+    while (head < tail) {
+      const rowEnd = findRowEnd(buf, head, tail, false);
       if (rowEnd === -1) break;
-      const rowBytes = tail.subarray(offset, rowEnd);
-      offset = rowEnd;
-      const raw = parseRow(rowBytes);
+      const rowStart = head;
+      head = rowEnd;
+      const raw = parseRow(buf, rowStart, rowEnd);
       if (raw === null) continue;
       if (!headerConsumed) {
         headers = raw;
@@ -661,23 +831,24 @@ export async function* parseStream(
       }
       yield _emitStreamRow(raw, headers, relax, cast);
     }
-    tail = tail.slice(offset);
+    if (head === tail) {
+      head = 0;
+      tail = 0;
+    }
   }
   // Last row (no trailing newline or held-back trailing CR at EOF)
-  if (tail.length > 0) {
-    let offset = 0;
-    while (offset < tail.length) {
-      const rowEnd = findRowEnd(tail, offset, true);
-      const rowBytes = rowEnd === -1 ? tail.subarray(offset) : tail.subarray(offset, rowEnd);
-      offset = rowEnd === -1 ? tail.length : rowEnd;
-      const raw = parseRow(rowBytes);
-      if (raw !== null) {
-        if (!headerConsumed) {
-          headers = raw;
-          headerConsumed = true;
-        } else {
-          yield _emitStreamRow(raw, headers, relax, cast);
-        }
+  while (head < tail) {
+    const rowEnd = findRowEnd(buf, head, tail, true);
+    const rowStart = head;
+    const endPos = rowEnd === -1 ? tail : rowEnd;
+    head = endPos;
+    const raw = parseRow(buf, rowStart, endPos);
+    if (raw !== null) {
+      if (!headerConsumed) {
+        headers = raw;
+        headerConsumed = true;
+      } else {
+        yield _emitStreamRow(raw, headers, relax, cast);
       }
     }
   }

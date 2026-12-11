@@ -1155,6 +1155,50 @@ describe('database-backed stores', () => {
     t.deepEqual(memKeys, dbKeys, 'MemoryStore and DatabaseStore list() order match identically');
   });
 
+  it('DatabaseStore.list() B-tree prefix range handles special LIKE chars and high-codepoint boundaries', async (t) => {
+    await using db = await Database.open(':memory:');
+    const store = await databaseStore(db);
+    const keys = [
+      'a%b/1',
+      'a%b/2',
+      'aXb/3',
+      'a_b/1',
+      'a\\b/1',
+      '\ud7ff/a',
+      '\ue000/b',
+      '\uffff',
+      '\uffff/child',
+      '\ud800\udc00/astral',
+    ];
+    for (const k of keys) await store.set(k, k);
+
+    t.deepEqual(
+      (await store.list({ prefix: 'a%b/' })).map((e) => e.key),
+      ['a%b/1', 'a%b/2'],
+      'literal % in prefix does not act as wildcard',
+    );
+    t.deepEqual(
+      (await store.list({ prefix: 'a_b/' })).map((e) => e.key),
+      ['a_b/1'],
+      'literal _ in prefix does not act as wildcard',
+    );
+    t.deepEqual(
+      (await store.list({ prefix: 'a\\b/' })).map((e) => e.key),
+      ['a\\b/1'],
+      'literal backslash in prefix matches accurately',
+    );
+    t.deepEqual(
+      (await store.list({ prefix: '\ud7ff' })).map((e) => e.key),
+      ['\ud7ff/a'],
+      'prefix ending at U+D7FF does not bleed into U+E000',
+    );
+    t.deepEqual(
+      (await store.list({ prefix: '\uffff' })).map((e) => e.key),
+      ['\uffff', '\uffff/child'],
+      'prefix ending at U+FFFF stops before U+10000 astral codepoints',
+    );
+  });
+
   const postgresUrl = env.FINO_TEST_POSTGRES_URL;
   it(
     'postgresStore honours the store contracts on a live server',

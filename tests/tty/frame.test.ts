@@ -197,4 +197,43 @@ describe('fino:tty/frame', () => {
     t.equal(Frame.hitTest(frame, 3, 0), 'root');
     t.deepEqual(Frame.hitPath(frame, 3, 0), ['root']);
   });
+
+  it('Frame.toScreen skips structurally equal and ANSI-equivalent rows while repainting changed rows', (t) => {
+    const cyan = internStyle({ fg: 'cyan' });
+    const prev = new Frame({
+      width: 10,
+      height: 3,
+      rows: [
+        Row.text('unchanged', cyan),
+        Row.join(Row.text('ab', cyan), Row.text('cd', cyan)),
+        Row.text('old'),
+      ],
+      cursor: null,
+      hits: [],
+    });
+    // Row 0: structurally equal (fresh Row object with identical segment).
+    // Row 1: structurally different segment split, but identical ANSI output.
+    // Row 2: changed text.
+    const next = new Frame({
+      width: 10,
+      height: 3,
+      rows: [
+        Row.text('unchanged', cyan),
+        new Row(
+          [
+            { text: 'a', width: 1, style: cyan },
+            { text: 'bcd', width: 3, style: cyan },
+          ],
+          4,
+        ),
+        Row.text('new'),
+      ],
+      cursor: null,
+      hits: [],
+    });
+    const diff = Frame.toScreen(next, prev);
+    t.ok(!diff.includes('unchanged'), 'structurally equal row 0 is skipped');
+    t.ok(!diff.includes('abcd'), 'ANSI-equivalent row 1 is skipped via fallback comparison');
+    t.ok(diff.includes('new'), 'changed row 2 is repainted');
+  });
 });

@@ -208,20 +208,6 @@ function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
-function issue(path: string, keyword: string, message: string, value: unknown): ValidationIssue {
-  return {
-    path,
-    keyword,
-    message,
-    value,
-  };
-}
-
-function childPath(path: string, key: string | number): string {
-  if (typeof key === 'number') return `${path}[${key}]`;
-  return path ? `${path}.${key}` : key;
-}
-
 function schemaType(schema: JsonSchema): string | string[] | undefined {
   const type = schema.type;
   if (Array.isArray(type) && type.every((item) => typeof item === 'string')) return type;
@@ -247,6 +233,36 @@ function typeMatches(value: unknown, type: string): boolean {
     default:
       return true;
   }
+}
+
+function compileTypeCheck(type: string | string[]): (value: unknown) => boolean {
+  if (!Array.isArray(type)) {
+    switch (type) {
+      case 'string':
+        return (v) => typeof v === 'string';
+      case 'number':
+        return (v) => typeof v === 'number' && Number.isFinite(v);
+      case 'integer':
+        return (v) => Number.isInteger(v);
+      case 'boolean':
+        return (v) => typeof v === 'boolean';
+      case 'null':
+        return (v) => v === null;
+      case 'array':
+        return (v) => Array.isArray(v);
+      case 'object':
+        return isRecord;
+      default:
+        return () => true;
+    }
+  }
+  const list = type;
+  return (v) => {
+    for (let i = 0; i < list.length; i++) {
+      if (typeMatches(v, list[i]!)) return true;
+    }
+    return false;
+  };
 }
 
 /** Count Unicode code points (RFC 8259 / Validation §§6.3.1–6.3.2) without allocating. */
@@ -465,14 +481,125 @@ function formatMatches(value: string, format: string): boolean {
   }
 }
 
-type InternalValidatorFn = (
-  value: unknown,
-  path: string,
-  activeRefs: Map<string, Set<InternalValidatorFn>> | null,
-) => {
-  value: unknown;
-  issues: ValidationIssue[];
+interface ValidationState {
+  basePath: string;
+  pathStack: (string | number)[];
+  pathLen: number;
+  issues: ValidationIssue[] | null;
+  probe: boolean;
+  failed: boolean;
+  activeRefs: Map<string, Set<InternalValidatorFn>> | null;
+}
+
+type InternalValidatorFn = (value: unknown, state: ValidationState) => unknown;
+
+const sharedState: ValidationState = {
+  basePath: '',
+  pathStack: [],
+  pathLen: 0,
+  issues: null,
+  probe: false,
+  failed: false,
+  activeRefs: null,
 };
+let sharedStateInUse = false;
+
+function acquireState(basePath: string): ValidationState {
+  if (!sharedStateInUse) {
+    sharedStateInUse = true;
+    sharedState.basePath = basePath;
+    sharedState.pathLen = 0;
+    sharedState.issues = null;
+    sharedState.probe = false;
+    sharedState.failed = false;
+    sharedState.activeRefs = null;
+    return sharedState;
+  }
+  return {
+    basePath,
+    pathStack: [],
+    pathLen: 0,
+    issues: null,
+    probe: false,
+    failed: false,
+    activeRefs: null,
+  };
+}
+
+function releaseState(state: ValidationState): void {
+  if (state === sharedState) {
+    state.issues = null;
+    state.activeRefs = null;
+    state.pathLen = 0;
+    sharedStateInUse = false;
+  }
+}
+
+function formatStatePath(state: ValidationState): string {
+  let p = state.basePath;
+  const len = state.pathLen;
+  const stack = state.pathStack;
+  for (let i = 0; i < len; i++) {
+    const seg = stack[i]!;
+    if (typeof seg === 'number') p = `${p}[${seg}]`;
+    else p = p ? `${p}.${seg}` : seg;
+  }
+  return p;
+}
+
+function pushIssue(state: ValidationState, keyword: string, message: string, value: unknown): void {
+  if (state.probe) {
+    state.failed = true;
+    return;
+  }
+  const item: ValidationIssue = {
+    path: formatStatePath(state),
+    keyword,
+    message,
+    value,
+  };
+  if (state.issues === null) state.issues = [item];
+  else state.issues.push(item);
+}
+
+function pushChildIssue(
+  state: ValidationState,
+  key: string | number,
+  keyword: string,
+  message: string,
+  value: unknown,
+): void {
+  if (state.probe) {
+    state.failed = true;
+    return;
+  }
+  state.pathStack[state.pathLen++] = key;
+  const p = formatStatePath(state);
+  state.pathLen--;
+  const item: ValidationIssue = {
+    path: p,
+    keyword,
+    message,
+    value,
+  };
+  if (state.issues === null) state.issues = [item];
+  else state.issues.push(item);
+}
+
+function runConditional(fn: InternalValidatorFn, value: unknown, state: ValidationState): unknown {
+  if (state.probe) {
+    const prevFailed = state.failed;
+    state.failed = false;
+    const next = fn(value, state);
+    const subFailed = state.failed;
+    state.failed = prevFailed || subFailed;
+    return subFailed ? value : next;
+  }
+  const before = state.issues === null ? 0 : state.issues.length;
+  const next = fn(value, state);
+  const after = state.issues === null ? 0 : state.issues.length;
+  return after === before ? next : value;
+}
 
 interface CompilationContext {
   root: JsonSchemaNode;
@@ -580,15 +707,18 @@ function resolveLocalRef(ref: string, ctx: CompilationContext): JsonSchemaNode {
   throw new Error(`Unsupported external $ref: ${ref}`);
 }
 
-const trueSchemaValidator: InternalValidatorFn = (input) => ({
-  value: input,
-  issues: [],
-});
+const trueSchemaValidator: InternalValidatorFn = (input) => input;
 
-const falseSchemaValidator: InternalValidatorFn = (input, path) => ({
-  value: input,
-  issues: [issue(path, 'false', 'value is rejected by false schema', input)],
-});
+const falseSchemaValidator: InternalValidatorFn = (input, state) => {
+  pushIssue(state, 'false', 'value is rejected by false schema', input);
+  return input;
+};
+
+interface CompiledProperty {
+  key: string;
+  validate: InternalValidatorFn;
+  hasDefault: boolean;
+}
 
 function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalValidatorFn {
   if (typeof node === 'boolean') {
@@ -599,28 +729,59 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
 
   // Register a lazy indirection before recursing so cyclic $ref graphs terminate.
   let compiled: InternalValidatorFn | null = null;
-  const lazyValidator: InternalValidatorFn = (input, path, activeRefs) =>
-    compiled!(input, path, activeRefs);
+  const lazyValidator: InternalValidatorFn = (input, state) => compiled!(input, state);
   ctx.cache.set(node, lazyValidator);
 
   const schema = node;
   const type = schemaType(schema);
+  const typeCheck = type !== undefined ? compileTypeCheck(type) : null;
+  const typeExpectedMsg =
+    type !== undefined ? `expected ${Array.isArray(type) ? type.join(' or ') : type}` : '';
+
   const hasConst = hasOwn(schema, 'const');
+  const constVal = hasConst ? schema.const : undefined;
+  const constIsPrimitive = hasConst && (constVal === null || typeof constVal !== 'object');
+  const constMsg = hasConst ? `must equal ${JSON.stringify(constVal)}` : '';
+
   const hasDefault = hasOwn(schema, 'default');
+  const defaultVal = hasDefault ? schema.default : undefined;
+  const defaultIsPrimitive = hasDefault && (defaultVal === null || typeof defaultVal !== 'object');
+
   const enumValues = Array.isArray(schema.enum) ? schema.enum : null;
+  let enumPrimitives: Set<unknown> | null = null;
+  let enumObjects: unknown[] | null = null;
+  let enumMsg = '';
+  if (enumValues !== null) {
+    enumMsg = `must be one of ${enumValues.map((item) => JSON.stringify(item)).join(', ')}`;
+    for (let i = 0; i < enumValues.length; i++) {
+      const item = enumValues[i];
+      if (item === null || typeof item !== 'object') {
+        if (Number.isNaN(item)) continue;
+        if (enumPrimitives === null) enumPrimitives = new Set();
+        enumPrimitives.add(Object.is(item, -0) ? 0 : item);
+      } else {
+        if (enumObjects === null) enumObjects = [];
+        enumObjects.push(item);
+      }
+    }
+  }
 
   const properties = isRecord(schema.properties) ? schema.properties : null;
-  const propertyValidators = new Map<
-    string,
-    { validate: InternalValidatorFn; hasDefault: boolean }
-  >();
+  let propertyEntries: CompiledProperty[] | null = null;
+  let propertyNameSet: Set<string> | null = null;
   if (properties !== null) {
-    for (const key of Object.keys(properties)) {
-      const propNode = schemaNodeOf(properties[key]);
-      propertyValidators.set(key, {
-        validate: compileNode(propNode, ctx),
-        hasDefault: isRecord(propNode) && hasOwn(propNode, 'default'),
-      });
+    const propKeys = Object.keys(properties);
+    if (propKeys.length > 0) {
+      propertyEntries = [];
+      for (let i = 0; i < propKeys.length; i++) {
+        const key = propKeys[i]!;
+        const propNode = schemaNodeOf(properties[key]);
+        propertyEntries.push({
+          key,
+          validate: compileNode(propNode, ctx),
+          hasDefault: isRecord(propNode) && hasOwn(propNode, 'default'),
+        });
+      }
     }
   }
 
@@ -644,6 +805,18 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
     schema.additionalProperties !== true
       ? compileNode(schemaNodeOf(schema.additionalProperties), ctx)
       : null;
+
+  const needsKeyScan =
+    patternPropertyValidators.length > 0 ||
+    additionalPropertiesFalse ||
+    additionalPropertyValidator !== null;
+
+  if (needsKeyScan && propertyEntries !== null) {
+    propertyNameSet = new Set();
+    for (let i = 0; i < propertyEntries.length; i++) {
+      propertyNameSet.add(propertyEntries[i]!.key);
+    }
+  }
 
   const propertyNamesValidator = hasOwn(schema, 'propertyNames')
     ? compileNode(schemaNodeOf(schema.propertyNames), ctx)
@@ -674,8 +847,8 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
   const minContains = typeof schema.minContains === 'number' ? schema.minContains : 1;
   const maxContains = typeof schema.maxContains === 'number' ? schema.maxContains : undefined;
 
-  const refValidator =
-    typeof schema.$ref === 'string' ? compileNode(resolveLocalRef(schema.$ref, ctx), ctx) : null;
+  const refStr = typeof schema.$ref === 'string' ? schema.$ref : null;
+  const refValidator = refStr !== null ? compileNode(resolveLocalRef(refStr, ctx), ctx) : null;
 
   const allOf = Array.isArray(schema.allOf)
     ? (schema.allOf as unknown[]).map((item) => compileNode(schemaNodeOf(item), ctx))
@@ -699,8 +872,10 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
       : null;
 
   const refinements =
-    ((schema as Record<symbol, unknown>)[refinementsSymbol] as Refinement[] | undefined) ?? [];
-  const pattern = typeof schema.pattern === 'string' ? new RegExp(schema.pattern) : null;
+    ((schema as Record<symbol, unknown>)[refinementsSymbol] as Refinement[] | undefined) ?? null;
+  const hasRefinements = refinements !== null && refinements.length > 0;
+  const patternStr = typeof schema.pattern === 'string' ? schema.pattern : null;
+  const pattern = patternStr !== null ? new RegExp(patternStr) : null;
   const minLength = typeof schema.minLength === 'number' ? schema.minLength : undefined;
   const maxLength = typeof schema.maxLength === 'number' ? schema.maxLength : undefined;
   const format = typeof schema.format === 'string' ? schema.format : undefined;
@@ -717,197 +892,320 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
   const minProperties = typeof schema.minProperties === 'number' ? schema.minProperties : undefined;
   const maxProperties = typeof schema.maxProperties === 'number' ? schema.maxProperties : undefined;
 
-  const validateValue: InternalValidatorFn = (input, path, activeRefs) => {
+  const hasStringChecks =
+    minLength !== undefined || maxLength !== undefined || pattern !== null || format !== undefined;
+  const hasNumberChecks =
+    minimum !== undefined ||
+    maximum !== undefined ||
+    exclusiveMinimum !== undefined ||
+    exclusiveMaximum !== undefined ||
+    multipleOf !== undefined;
+  const hasArrayChecks =
+    minItems !== undefined ||
+    maxItems !== undefined ||
+    uniqueItems ||
+    prefixSchemas !== null ||
+    itemValidator !== null ||
+    containsValidator !== null;
+  const hasObjectChecks =
+    propertyEntries !== null ||
+    required !== null ||
+    minProperties !== undefined ||
+    maxProperties !== undefined ||
+    needsKeyScan ||
+    dependentRequired !== null ||
+    propertyNamesValidator !== null;
+  const needsPropCount = minProperties !== undefined || maxProperties !== undefined;
+  const needsAnyKeyLoop = needsKeyScan || needsPropCount || propertyNamesValidator !== null;
+
+  const validateValue: InternalValidatorFn = (input, state) => {
     let value = input;
-    const issues: ValidationIssue[] = [];
     if (value === undefined && hasDefault) {
-      value = structuredClone(schema.default);
+      value = defaultIsPrimitive ? defaultVal : structuredClone(defaultVal);
     }
-    if (hasConst && !deepEqual(value, schema.const, jsonEqualOptions)) {
-      issues.push(issue(path, 'const', `must equal ${JSON.stringify(schema.const)}`, value));
+    if (hasConst) {
+      const constOk = constIsPrimitive
+        ? value === constVal
+        : deepEqual(value, constVal, jsonEqualOptions);
+      if (!constOk) {
+        pushIssue(state, 'const', constMsg, value);
+      }
     }
-    if (
-      enumValues !== null &&
-      !enumValues.some((item) => deepEqual(item, value, jsonEqualOptions))
-    ) {
-      issues.push(
-        issue(
-          path,
-          'enum',
-          `must be one of ${enumValues.map((item) => JSON.stringify(item)).join(', ')}`,
-          value,
-        ),
-      );
-    }
-    let typeFailed = false;
-    if (
-      type !== undefined &&
-      !(Array.isArray(type)
-        ? type.some((item) => typeMatches(value, item))
-        : typeMatches(value, type))
-    ) {
-      typeFailed = true;
-      issues.push(
-        issue(path, 'type', `expected ${Array.isArray(type) ? type.join(' or ') : type}`, value),
-      );
+    if (enumValues !== null) {
+      let enumOk = false;
+      if (value === null || typeof value !== 'object') {
+        if (enumPrimitives !== null && !Number.isNaN(value)) {
+          enumOk = enumPrimitives.has(Object.is(value, -0) ? 0 : value);
+        }
+      } else if (enumObjects !== null) {
+        for (let i = 0; i < enumObjects.length; i++) {
+          if (deepEqual(enumObjects[i], value, jsonEqualOptions)) {
+            enumOk = true;
+            break;
+          }
+        }
+      }
+      if (!enumOk) {
+        pushIssue(state, 'enum', enumMsg, value);
+      }
     }
 
-    if (typeof value === 'string') {
+    let typeFailed = false;
+    if (typeCheck !== null && !typeCheck(value)) {
+      typeFailed = true;
+      pushIssue(state, 'type', typeExpectedMsg, value);
+    }
+
+    if (hasStringChecks && typeof value === 'string') {
       if (minLength !== undefined || maxLength !== undefined) {
-        const len = codePointLength(value);
-        if (minLength !== undefined && len < minLength) {
-          issues.push(issue(path, 'minLength', `must be at least ${minLength} characters`, value));
-        }
-        if (maxLength !== undefined && len > maxLength) {
-          issues.push(issue(path, 'maxLength', `must be at most ${maxLength} characters`, value));
+        if (minLength !== undefined && maxLength === undefined && value.length < minLength) {
+          pushIssue(state, 'minLength', `must be at least ${minLength} characters`, value);
+        } else if (
+          maxLength !== undefined &&
+          minLength === undefined &&
+          value.length <= maxLength
+        ) {
+          // UTF-16 code unit count is an upper bound on Unicode code point count.
+        } else {
+          const len = codePointLength(value);
+          if (minLength !== undefined && len < minLength) {
+            pushIssue(state, 'minLength', `must be at least ${minLength} characters`, value);
+          }
+          if (maxLength !== undefined && len > maxLength) {
+            pushIssue(state, 'maxLength', `must be at most ${maxLength} characters`, value);
+          }
         }
       }
       if (pattern !== null && !pattern.test(value)) {
-        issues.push(issue(path, 'pattern', `must match pattern ${schema.pattern}`, value));
+        pushIssue(state, 'pattern', `must match pattern ${patternStr}`, value);
       }
       if (format !== undefined && !formatMatches(value, format)) {
-        issues.push(issue(path, 'format', `must match format ${format}`, value));
+        pushIssue(state, 'format', `must match format ${format}`, value);
       }
     }
 
-    if (typeof value === 'number') {
+    if (hasNumberChecks && typeof value === 'number') {
       if (minimum !== undefined && value < minimum) {
-        issues.push(issue(path, 'minimum', `must be >= ${minimum}`, value));
+        pushIssue(state, 'minimum', `must be >= ${minimum}`, value);
       }
       if (maximum !== undefined && value > maximum) {
-        issues.push(issue(path, 'maximum', `must be <= ${maximum}`, value));
+        pushIssue(state, 'maximum', `must be <= ${maximum}`, value);
       }
       if (exclusiveMinimum !== undefined && value <= exclusiveMinimum) {
-        issues.push(issue(path, 'exclusiveMinimum', `must be > ${exclusiveMinimum}`, value));
+        pushIssue(state, 'exclusiveMinimum', `must be > ${exclusiveMinimum}`, value);
       }
       if (exclusiveMaximum !== undefined && value >= exclusiveMaximum) {
-        issues.push(issue(path, 'exclusiveMaximum', `must be < ${exclusiveMaximum}`, value));
+        pushIssue(state, 'exclusiveMaximum', `must be < ${exclusiveMaximum}`, value);
       }
       if (multipleOf !== undefined && !isMultipleOf(value, multipleOf)) {
-        issues.push(issue(path, 'multipleOf', `must be a multiple of ${multipleOf}`, value));
+        pushIssue(state, 'multipleOf', `must be a multiple of ${multipleOf}`, value);
       }
     }
 
-    if (Array.isArray(value)) {
-      if (minItems !== undefined && value.length < minItems) {
-        issues.push(issue(path, 'minItems', `must contain at least ${minItems} items`, value));
+    if (hasArrayChecks && Array.isArray(value)) {
+      const len = value.length;
+      if (minItems !== undefined && len < minItems) {
+        pushIssue(state, 'minItems', `must contain at least ${minItems} items`, value);
       }
-      if (maxItems !== undefined && value.length > maxItems) {
-        issues.push(issue(path, 'maxItems', `must contain at most ${maxItems} items`, value));
+      if (maxItems !== undefined && len > maxItems) {
+        pushIssue(state, 'maxItems', `must contain at most ${maxItems} items`, value);
       }
       if (uniqueItems && !hasUniqueItems(value)) {
-        issues.push(issue(path, 'uniqueItems', 'array items must be unique', value));
+        pushIssue(state, 'uniqueItems', 'array items must be unique', value);
       }
-      const out = value.slice();
+      let out: unknown[] = value;
+      let copied = false;
       if (prefixSchemas !== null) {
-        const prefixLimit = Math.min(out.length, prefixSchemas.length);
+        const prefixLimit = Math.min(len, prefixSchemas.length);
         for (let i = 0; i < prefixLimit; i++) {
-          const result = prefixSchemas[i]!(out[i], childPath(path, i), activeRefs);
-          out[i] = result.value;
-          issues.push(...result.issues);
+          const orig = out[i];
+          state.pathStack[state.pathLen++] = i;
+          const next = prefixSchemas[i]!(orig, state);
+          state.pathLen--;
+          if (!Object.is(next, orig)) {
+            if (!copied) {
+              out = value.slice();
+              copied = true;
+            }
+            out[i] = next;
+          }
         }
       }
       if (itemValidator !== null) {
         const start = prefixSchemas !== null ? prefixSchemas.length : 0;
-        for (let i = start; i < out.length; i++) {
-          const result = itemValidator(out[i], childPath(path, i), activeRefs);
-          out[i] = result.value;
-          issues.push(...result.issues);
+        for (let i = start; i < len; i++) {
+          const orig = out[i];
+          state.pathStack[state.pathLen++] = i;
+          const next = itemValidator(orig, state);
+          state.pathLen--;
+          if (!Object.is(next, orig)) {
+            if (!copied) {
+              out = value.slice();
+              copied = true;
+            }
+            out[i] = next;
+          }
         }
       }
       if (containsValidator !== null) {
         let matchCount = 0;
-        for (let i = 0; i < out.length; i++) {
-          const result = containsValidator(out[i], childPath(path, i), activeRefs);
-          if (result.issues.length === 0) matchCount++;
+        const prevProbe = state.probe;
+        const prevFailed = state.failed;
+        state.probe = true;
+        for (let i = 0; i < len; i++) {
+          state.failed = false;
+          state.pathStack[state.pathLen++] = i;
+          containsValidator(out[i], state);
+          state.pathLen--;
+          if (!state.failed) matchCount++;
         }
+        state.probe = prevProbe;
+        state.failed = prevFailed;
         if (matchCount < minContains) {
-          issues.push(
-            issue(path, 'contains', `must contain at least ${minContains} matching item(s)`, value),
+          pushIssue(
+            state,
+            'contains',
+            `must contain at least ${minContains} matching item(s)`,
+            value,
           );
         }
         if (maxContains !== undefined && matchCount > maxContains) {
-          issues.push(
-            issue(
-              path,
-              'maxContains',
-              `must contain at most ${maxContains} matching item(s)`,
-              value,
-            ),
+          pushIssue(
+            state,
+            'maxContains',
+            `must contain at most ${maxContains} matching item(s)`,
+            value,
           );
         }
       }
-      value = out;
+      if (copied) value = out;
     }
 
-    if (isRecord(value)) {
-      const out: Record<string, unknown> = { ...value };
-      for (const [key, prop] of propertyValidators) {
-        if (!hasOwn(out, key)) {
-          if (prop.hasDefault) {
-            const result = prop.validate(undefined, childPath(path, key), activeRefs);
-            out[key] = result.value;
-            issues.push(...result.issues);
+    if (hasObjectChecks && isRecord(value)) {
+      let out: Record<string, unknown> = value;
+      let copied = false;
+      if (propertyEntries !== null) {
+        for (let i = 0; i < propertyEntries.length; i++) {
+          const prop = propertyEntries[i]!;
+          const key = prop.key;
+          if (!hasOwn(out, key)) {
+            if (prop.hasDefault) {
+              state.pathStack[state.pathLen++] = key;
+              const next = prop.validate(undefined, state);
+              state.pathLen--;
+              if (!copied) {
+                out = { ...value };
+                copied = true;
+              }
+              out[key] = next;
+            }
+            continue;
           }
-          continue;
+          const orig = out[key];
+          state.pathStack[state.pathLen++] = key;
+          const next = prop.validate(orig, state);
+          state.pathLen--;
+          if (!Object.is(next, orig)) {
+            if (!copied) {
+              out = { ...value };
+              copied = true;
+            }
+            out[key] = next;
+          }
         }
-        const result = prop.validate(out[key], childPath(path, key), activeRefs);
-        out[key] = result.value;
-        issues.push(...result.issues);
       }
 
       // Validation §6.5.3: required applies independently of properties.
       if (required !== null) {
-        for (const key of required) {
+        for (let i = 0; i < required.length; i++) {
+          const key = required[i]!;
           if (!hasOwn(out, key)) {
-            issues.push(issue(childPath(path, key), 'required', 'is required', undefined));
+            pushChildIssue(state, key, 'required', 'is required', undefined);
           }
         }
       }
 
-      const keys = Object.keys(out);
-      if (minProperties !== undefined && keys.length < minProperties) {
-        issues.push(
-          issue(path, 'minProperties', `must have at least ${minProperties} properties`, value),
-        );
-      }
-      if (maxProperties !== undefined && keys.length > maxProperties) {
-        issues.push(
-          issue(path, 'maxProperties', `must have at most ${maxProperties} properties`, value),
-        );
-      }
-
-      if (
-        patternPropertyValidators.length > 0 ||
-        additionalPropertiesFalse ||
-        additionalPropertyValidator !== null
-      ) {
-        for (const key of keys) {
-          let matched = propertyValidators.has(key);
-          for (let i = 0; i < patternPropertyValidators.length; i++) {
-            const [regex, validatePatternProp] = patternPropertyValidators[i]!;
-            if (regex.test(key)) {
-              matched = true;
-              const result = validatePatternProp(out[key], childPath(path, key), activeRefs);
-              out[key] = result.value;
-              issues.push(...result.issues);
+      if (needsAnyKeyLoop) {
+        let propCount = 0;
+        for (const key in out) {
+          if (!hasOwn(out, key)) continue;
+          propCount++;
+          if (needsKeyScan) {
+            let matched = propertyNameSet !== null && propertyNameSet.has(key);
+            for (let i = 0; i < patternPropertyValidators.length; i++) {
+              const [regex, validatePatternProp] = patternPropertyValidators[i]!;
+              if (regex.test(key)) {
+                matched = true;
+                const orig = out[key];
+                state.pathStack[state.pathLen++] = key;
+                const next = validatePatternProp(orig, state);
+                state.pathLen--;
+                if (!Object.is(next, orig)) {
+                  if (!copied) {
+                    out = { ...value };
+                    copied = true;
+                  }
+                  out[key] = next;
+                }
+              }
+            }
+            if (!matched) {
+              if (additionalPropertiesFalse) {
+                pushChildIssue(state, key, 'additionalProperties', 'is not allowed', out[key]);
+              } else if (additionalPropertyValidator !== null) {
+                const orig = out[key];
+                state.pathStack[state.pathLen++] = key;
+                const next = additionalPropertyValidator(orig, state);
+                state.pathLen--;
+                if (!Object.is(next, orig)) {
+                  if (!copied) {
+                    out = { ...value };
+                    copied = true;
+                  }
+                  out[key] = next;
+                }
+              }
             }
           }
-          if (!matched) {
-            if (additionalPropertiesFalse) {
-              issues.push(
-                issue(childPath(path, key), 'additionalProperties', 'is not allowed', out[key]),
-              );
-            } else if (additionalPropertyValidator !== null) {
-              const result = additionalPropertyValidator(
-                out[key],
-                childPath(path, key),
-                activeRefs,
-              );
-              out[key] = result.value;
-              issues.push(...result.issues);
+          if (propertyNamesValidator !== null) {
+            if (state.probe) {
+              const prevFailed = state.failed;
+              state.failed = false;
+              state.pathStack[state.pathLen++] = key;
+              propertyNamesValidator(key, state);
+              state.pathLen--;
+              const subFailed = state.failed;
+              state.failed = prevFailed || subFailed;
+            } else {
+              const prevIssues = state.issues;
+              state.issues = null;
+              state.pathStack[state.pathLen++] = key;
+              propertyNamesValidator(key, state);
+              state.pathLen--;
+              const subIssues = state.issues as ValidationIssue[] | null;
+              state.issues = prevIssues;
+              if (subIssues !== null && subIssues.length > 0) {
+                pushChildIssue(
+                  state,
+                  key,
+                  'propertyNames',
+                  `property name '${key}' is invalid: ${subIssues[0]!.message}`,
+                  key,
+                );
+              }
             }
           }
+        }
+        if (minProperties !== undefined && propCount < minProperties) {
+          pushIssue(
+            state,
+            'minProperties',
+            `must have at least ${minProperties} properties`,
+            value,
+          );
+        }
+        if (maxProperties !== undefined && propCount > maxProperties) {
+          pushIssue(state, 'maxProperties', `must have at most ${maxProperties} properties`, value);
         }
       }
 
@@ -918,57 +1216,43 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
           for (let j = 0; j < deps.length; j++) {
             const dep = deps[j]!;
             if (!hasOwn(out, dep)) {
-              issues.push(
-                issue(
-                  childPath(path, dep),
-                  'dependentRequired',
-                  `is required when '${key}' is present`,
-                  undefined,
-                ),
+              pushChildIssue(
+                state,
+                dep,
+                'dependentRequired',
+                `is required when '${key}' is present`,
+                undefined,
               );
             }
           }
         }
       }
 
-      if (propertyNamesValidator !== null) {
-        for (const key of keys) {
-          const result = propertyNamesValidator(key, childPath(path, key), activeRefs);
-          if (result.issues.length > 0) {
-            issues.push(
-              issue(
-                childPath(path, key),
-                'propertyNames',
-                `property name '${key}' is invalid: ${result.issues[0]!.message}`,
-                key,
-              ),
-            );
-          }
-        }
-      }
-
-      value = out;
+      if (copied) value = out;
     }
 
     // Core §8.2.3.1: $ref evaluates alongside sibling keywords in Draft 2020-12.
     if (refValidator !== null) {
-      const refs = activeRefs ?? new Map<string, Set<InternalValidatorFn>>();
-      let seenAtPath = refs.get(path);
+      const pathKey = formatStatePath(state);
+      let refs = state.activeRefs;
+      if (refs === null) {
+        refs = new Map();
+        state.activeRefs = refs;
+      }
+      let seenAtPath = refs.get(pathKey);
       if (seenAtPath === undefined) {
-        seenAtPath = new Set<InternalValidatorFn>();
-        refs.set(path, seenAtPath);
+        seenAtPath = new Set();
+        refs.set(pathKey, seenAtPath);
       }
       if (seenAtPath.has(refValidator)) {
-        issues.push(issue(path, '$ref', `cyclic $ref detected at '${schema.$ref}'`, value));
+        pushIssue(state, '$ref', `cyclic $ref detected at '${refStr}'`, value);
       } else {
         seenAtPath.add(refValidator);
         try {
-          const result = refValidator(value, path, refs);
-          if (result.issues.length === 0) value = result.value;
-          else issues.push(...result.issues);
+          value = runConditional(refValidator, value, state);
         } finally {
           seenAtPath.delete(refValidator);
-          if (seenAtPath.size === 0) refs.delete(path);
+          if (seenAtPath.size === 0) refs.delete(pathKey);
         }
       }
     }
@@ -976,9 +1260,7 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
     // Core §10.2.1.1: allOf evaluates alongside sibling keywords.
     if (allOf !== null) {
       for (let i = 0; i < allOf.length; i++) {
-        const result = allOf[i]!(value, path, activeRefs);
-        if (result.issues.length === 0) value = result.value;
-        else issues.push(...result.issues);
+        value = runConditional(allOf[i]!, value, state);
       }
     }
 
@@ -986,21 +1268,50 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
     if (anyOf !== null) {
       let matched = false;
       let matchedValue = value;
-      const branchIssues: ValidationIssue[] = [];
-      for (let i = 0; i < anyOf.length; i++) {
-        const result = anyOf[i]!(value, path, activeRefs);
-        if (result.issues.length === 0) {
-          matched = true;
-          matchedValue = result.value;
-          break;
+      if (state.probe) {
+        const prevFailed = state.failed;
+        for (let i = 0; i < anyOf.length; i++) {
+          state.failed = false;
+          const next = anyOf[i]!(value, state);
+          if (!state.failed) {
+            matched = true;
+            matchedValue = next;
+            break;
+          }
         }
-        branchIssues.push(...result.issues);
-      }
-      if (matched) {
-        value = matchedValue;
+        state.failed = prevFailed;
+        if (matched) value = matchedValue;
+        else state.failed = true;
       } else {
-        issues.push(issue(path, 'anyOf', 'must match at least one schema', value));
-        issues.push(...branchIssues.slice(0, 3));
+        const prevIssues = state.issues;
+        let branchIssues: ValidationIssue[] | null = null;
+        for (let i = 0; i < anyOf.length; i++) {
+          state.issues = null;
+          const next = anyOf[i]!(value, state);
+          if (state.issues === null) {
+            matched = true;
+            matchedValue = next;
+            break;
+          }
+          if (branchIssues === null) branchIssues = [];
+          if (branchIssues.length < 3) {
+            const sub = state.issues as ValidationIssue[];
+            for (let j = 0; j < sub.length && branchIssues.length < 3; j++) {
+              branchIssues.push(sub[j]!);
+            }
+          }
+        }
+        state.issues = prevIssues;
+        if (matched) {
+          value = matchedValue;
+        } else {
+          pushIssue(state, 'anyOf', 'must match at least one schema', value);
+          if (branchIssues !== null) {
+            for (let j = 0; j < branchIssues.length; j++) {
+              state.issues!.push(branchIssues[j]!);
+            }
+          }
+        }
       }
     }
 
@@ -1008,61 +1319,84 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
     if (oneOf !== null) {
       let matchCount = 0;
       let matchedValue = value;
+      const prevProbe = state.probe;
+      const prevFailed = state.failed;
+      state.probe = true;
       for (let i = 0; i < oneOf.length; i++) {
-        const result = oneOf[i]!(value, path, activeRefs);
-        if (result.issues.length === 0) {
+        state.failed = false;
+        const next = oneOf[i]!(value, state);
+        if (!state.failed) {
           matchCount++;
-          matchedValue = result.value;
+          matchedValue = next;
         }
       }
+      state.probe = prevProbe;
+      state.failed = prevFailed;
       if (matchCount === 1) {
         value = matchedValue;
       } else {
-        issues.push(
-          issue(path, 'oneOf', `must match exactly one schema (matched ${matchCount})`, value),
-        );
+        pushIssue(state, 'oneOf', `must match exactly one schema (matched ${matchCount})`, value);
       }
     }
 
     // Core §10.2.1.4: not succeeds iff subschema fails.
     if (notValidator !== null) {
-      const result = notValidator(value, path, activeRefs);
-      if (result.issues.length === 0) {
-        issues.push(issue(path, 'not', 'must not match negated schema', value));
+      const prevProbe = state.probe;
+      const prevFailed = state.failed;
+      state.probe = true;
+      state.failed = false;
+      notValidator(value, state);
+      const matched = !state.failed;
+      state.probe = prevProbe;
+      state.failed = prevFailed;
+      if (matched) {
+        pushIssue(state, 'not', 'must not match negated schema', value);
       }
     }
 
     // Core §§10.2.2.1–10.2.2.3: conditional if / then / else.
     if (ifValidator !== null) {
-      const ifResult = ifValidator(value, path, activeRefs);
-      if (ifResult.issues.length === 0) {
+      const prevProbe = state.probe;
+      const prevFailed = state.failed;
+      state.probe = true;
+      state.failed = false;
+      ifValidator(value, state);
+      const ifMatched = !state.failed;
+      state.probe = prevProbe;
+      state.failed = prevFailed;
+      if (ifMatched) {
         if (thenValidator !== null) {
-          const thenResult = thenValidator(value, path, activeRefs);
-          if (thenResult.issues.length === 0) value = thenResult.value;
-          else issues.push(...thenResult.issues);
+          value = runConditional(thenValidator, value, state);
         }
       } else if (elseValidator !== null) {
-        const elseResult = elseValidator(value, path, activeRefs);
-        if (elseResult.issues.length === 0) value = elseResult.value;
-        else issues.push(...elseResult.issues);
+        value = runConditional(elseValidator, value, state);
       }
     }
 
-    if (!typeFailed) {
-      for (const refinement of refinements) {
-        if (!refinement.fn(value)) issues.push(issue(path, 'refine', refinement.message, value));
+    if (!typeFailed && hasRefinements) {
+      for (let i = 0; i < refinements!.length; i++) {
+        const refinement = refinements![i]!;
+        if (!refinement.fn(value)) pushIssue(state, 'refine', refinement.message, value);
       }
     }
 
-    return {
-      value,
-      issues,
-    };
+    return value;
   };
 
   compiled = validateValue;
   ctx.cache.set(node, validateValue);
   return validateValue;
+}
+
+function compileInternal(schema: JsonSchemaNode): InternalValidatorFn {
+  const anchors = new Map<string, JsonSchemaNode>();
+  collectAnchors(schema, anchors, new Set());
+  const ctx: CompilationContext = {
+    root: schema,
+    cache: new Map(),
+    anchors,
+  };
+  return compileNode(schema, ctx);
 }
 
 /**
@@ -1073,15 +1407,19 @@ function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalVal
  * validation then walks only the input value and the compiled closure graph.
  */
 export function compileSchema(schema: JsonSchemaNode): ValidatorFn {
-  const anchors = new Map<string, JsonSchemaNode>();
-  collectAnchors(schema, anchors, new Set());
-  const ctx: CompilationContext = {
-    root: schema,
-    cache: new Map(),
-    anchors,
+  const rootValidator = compileInternal(schema);
+  return (value: unknown, path: string) => {
+    const state = acquireState(path);
+    try {
+      const out = rootValidator(value, state);
+      return {
+        value: out,
+        issues: state.issues ?? [],
+      };
+    } finally {
+      releaseState(state);
+    }
   };
-  const rootValidator = compileNode(schema, ctx);
-  return (value: unknown, path: string) => rootValidator(value, path, null);
 }
 
 /**
@@ -1099,7 +1437,7 @@ export function compileSchema(schema: JsonSchemaNode): ValidatorFn {
  */
 export class CompiledValidator<T = unknown> {
   #schema: JsonSchema;
-  #validate: ValidatorFn;
+  #validate: InternalValidatorFn;
 
   /**
    * Compile `schema` immediately.
@@ -1116,7 +1454,7 @@ export class CompiledValidator<T = unknown> {
    */
   constructor(schema: unknown) {
     this.#schema = schemaOf(schema);
-    this.#validate = compileSchema(this.#schema);
+    this.#validate = compileInternal(this.#schema);
   }
 
   /**
@@ -1136,9 +1474,17 @@ export class CompiledValidator<T = unknown> {
    * issue is found.
    */
   parse(value: unknown): T {
-    const result = this.#validate(value, '');
-    if (result.issues.length > 0) throw new ValidationError(result.issues);
-    return result.value as T;
+    const state = acquireState('');
+    let out: unknown;
+    let issues: ValidationIssue[] | null;
+    try {
+      out = this.#validate(value, state);
+      issues = state.issues;
+    } finally {
+      releaseState(state);
+    }
+    if (issues !== null) throw new ValidationError(issues);
+    return out as T;
   }
 
   /**
@@ -1148,17 +1494,25 @@ export class CompiledValidator<T = unknown> {
    * `ValidationError` plus the issue array for direct inspection.
    */
   safeParse(value: unknown): SafeParseSuccess<T> | SafeParseFailure {
-    const result = this.#validate(value, '');
-    if (result.issues.length === 0)
+    const state = acquireState('');
+    let out: unknown;
+    let issues: ValidationIssue[] | null;
+    try {
+      out = this.#validate(value, state);
+      issues = state.issues;
+    } finally {
+      releaseState(state);
+    }
+    if (issues === null)
       return {
         success: true,
-        value: result.value as T,
+        value: out as T,
       };
-    const error = new ValidationError(result.issues);
+    const error = new ValidationError(issues);
     return {
       success: false,
       error,
-      issues: result.issues,
+      issues,
     };
   }
 }

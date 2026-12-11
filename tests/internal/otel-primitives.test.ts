@@ -9,10 +9,10 @@ import {
   sanitizeTraceCarrier,
 } from 'internal:diagnostics';
 import { createProviderSlot } from 'internal:opentelemetry/context';
-import { MetricAggregator } from 'internal:opentelemetry/metrics';
+import { MeterProvider, MetricAggregator } from 'internal:opentelemetry/metrics';
 import { postOtlp, signalUrl, type OtlpTransportConfig } from 'internal:opentelemetry/exporters';
 import { TracerProvider } from 'internal:opentelemetry/traces';
-import { topic } from 'fino:context/topic';
+import { subscribeMatching, topic } from 'fino:context/topic';
 import {
   DnsInstrumentation,
   SocketInstrumentation,
@@ -448,5 +448,85 @@ describe('OTLP HTTP transport and Span lifecycle reliability', () => {
     } finally {
       for (const unsub of unsubs) unsub();
     }
+  });
+
+  it('Span and Meter short-circuit with zero subscribers and deliver immediately to wildcard subscribers', (t) => {
+    const scope = `otel-fast-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const tracerProvider = new TracerProvider();
+    const tracer = tracerProvider.getTracer(scope);
+    const meterProvider = new MeterProvider();
+    const meter = meterProvider.getMeter(scope);
+    const counter = meter.createCounter('req.count');
+
+    // No subscribers: Span still updates name & recording state, and rejects empty name.
+    const quietSpan = tracer.startSpan('quiet');
+    t.equal(quietSpan.isRecording(), true);
+    quietSpan.setAttribute('k', 'v');
+    quietSpan.updateName('quiet.renamed');
+    t.throws(() => quietSpan.updateName(''), /non-empty/i);
+    quietSpan.end();
+    t.equal(quietSpan.isRecording(), false);
+    counter.add(5, { route: '/health' });
+
+    // Now attach wildcard subscribers via subscribeMatching.
+    const traceEvents: string[] = [];
+    const metricValues: number[] = [];
+    const traceSub = subscribeMatching(
+      (name) => name.startsWith(`otel:trace:${scope}:`),
+      (msg: any, topicName: string) => {
+        const phase = topicName.slice(topicName.lastIndexOf(':') + 1);
+        traceEvents.push(`${phase}:${msg.operation ?? ''}`);
+      },
+    );
+    const metricSub = subscribeMatching(
+      (name) => name.startsWith(`otel:metric:${scope}:`),
+      (msg: any) => {
+        metricValues.push(Number(msg.value));
+      },
+    );
+    try {
+      const liveSpan = tracer.startSpan('live.op');
+      liveSpan.setAttribute('env', 'test');
+      liveSpan.end();
+      counter.add(3, { route: '/api' });
+    } finally {
+      traceSub.dispose();
+      metricSub.dispose();
+    }
+    t.ok(traceEvents.includes('start:live.op'), 'wildcard trace subscriber receives start');
+    t.ok(traceEvents.includes('end:live.op'), 'wildcard trace subscriber receives end');
+    t.deepEqual(metricValues, [3], 'wildcard metric subscriber receives counter increment');
+  });
+
+  it('MetricAggregator handles multi-observation histogram binary-search buckets and non-matching views', (t) => {
+    const agg = new MetricAggregator({
+      views: [{ instrumentName: 'other.metric', name: 'renamed.other' }],
+    });
+    const bounds = [0, 10, 50, 100];
+    const samples = [-5, 0, 1, 10, 25, 50, 100, 250];
+    for (const value of samples) {
+      agg.record({
+        name: 'http.latency',
+        kind: 'histogram',
+        aggregationKind: 'histogram',
+        value,
+        explicitBounds: bounds,
+        attributes: { method: 'GET', status: 200 },
+        timeUnixNano: 100,
+      });
+    }
+    const collected = agg.collect();
+    t.equal(collected.length, 1);
+    const hist = collected[0]!;
+    t.equal(hist.name, 'http.latency', 'non-matching view leaves name intact');
+    t.equal(hist.count, samples.length);
+    t.equal(hist.min, -5);
+    t.equal(hist.max, 250);
+    // <=0: [-5, 0] (2), <=10: [1, 10] (2), <=50: [25, 50] (2), <=100: [100] (1), >100: [250] (1)
+    t.deepEqual(
+      hist.bucketCounts,
+      [2, 2, 2, 1, 1],
+      'binary-search bucket counts match exact boundaries',
+    );
   });
 });

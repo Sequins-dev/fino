@@ -124,6 +124,8 @@ export class Style {
 
   /** Layer `over` on top of `under`, returning an interned style. */
   static merge(under: Style, over: Style): Style {
+    if (over === Style.empty) return Object.isFrozen(under) ? under : Style.intern(under);
+    if (under === Style.empty) return Object.isFrozen(over) ? over : Style.intern(over);
     const merged: { -readonly [K in keyof Style]: Style[K] } = {};
     const fg = over.fg ?? under.fg;
     const bg = over.bg ?? under.bg;
@@ -138,29 +140,51 @@ export class Style {
 
   /** Minimal SGR sequence transitioning from `from` to `to`. */
   static toSgr(from: Style, to: Style): string {
-    if (Style.equals(from, to)) return '';
-    if (!anySet(to)) return '\x1b[0m';
-    const codes: number[] = [];
-    if ((from.bold && !to.bold) || (from.dim && !to.dim)) {
-      codes.push(22);
-      if (to.bold) codes.push(1);
-      if (to.dim) codes.push(2);
-    } else {
-      if (to.bold && !from.bold) codes.push(1);
-      if (to.dim && !from.dim) codes.push(2);
+    if (from === to) return '';
+    const cacheable = Object.isFrozen(from) && Object.isFrozen(to);
+    let inner: WeakMap<Style, string> | undefined;
+    if (cacheable) {
+      inner = sgrCache.get(from);
+      if (inner !== undefined) {
+        const hit = inner.get(to);
+        if (hit !== undefined) return hit;
+      }
     }
-    if (to.italic && !from.italic) codes.push(3);
-    else if (from.italic && !to.italic) codes.push(23);
-    if (to.underline && !from.underline) codes.push(4);
-    else if (from.underline && !to.underline) codes.push(24);
-    if (to.inverse && !from.inverse) codes.push(7);
-    else if (from.inverse && !to.inverse) codes.push(27);
-    if (to.strike && !from.strike) codes.push(9);
-    else if (from.strike && !to.strike) codes.push(29);
-    if (!colorEquals(from.fg, to.fg)) codes.push(...colorCodes(to.fg ?? 'default', false));
-    if (!colorEquals(from.bg, to.bg)) codes.push(...colorCodes(to.bg ?? 'default', true));
-    if (codes.length === 0) return '';
-    return `\x1b[${codes.join(';')}m`;
+    let result: string;
+    if (Style.equals(from, to)) {
+      result = '';
+    } else if (!anySet(to)) {
+      result = '\x1b[0m';
+    } else {
+      const codes: number[] = [];
+      if ((from.bold && !to.bold) || (from.dim && !to.dim)) {
+        codes.push(22);
+        if (to.bold) codes.push(1);
+        if (to.dim) codes.push(2);
+      } else {
+        if (to.bold && !from.bold) codes.push(1);
+        if (to.dim && !from.dim) codes.push(2);
+      }
+      if (to.italic && !from.italic) codes.push(3);
+      else if (from.italic && !to.italic) codes.push(23);
+      if (to.underline && !from.underline) codes.push(4);
+      else if (from.underline && !to.underline) codes.push(24);
+      if (to.inverse && !from.inverse) codes.push(7);
+      else if (from.inverse && !to.inverse) codes.push(27);
+      if (to.strike && !from.strike) codes.push(9);
+      else if (from.strike && !to.strike) codes.push(29);
+      if (!colorEquals(from.fg, to.fg)) codes.push(...colorCodes(to.fg ?? 'default', false));
+      if (!colorEquals(from.bg, to.bg)) codes.push(...colorCodes(to.bg ?? 'default', true));
+      result = codes.length === 0 ? '' : `\x1b[${codes.join(';')}m`;
+    }
+    if (cacheable) {
+      if (inner === undefined) {
+        inner = new WeakMap<Style, string>();
+        sgrCache.set(from, inner);
+      }
+      inner.set(to, result);
+    }
+    return result;
   }
 
   /** Apply one SGR parameter list to `style`, returning the interned result. */
@@ -222,6 +246,7 @@ function styleKey(style: Style): string {
 
 const interned = new Map<string, Style>();
 const INTERN_LIMIT = 4096;
+const sgrCache = new WeakMap<Style, WeakMap<Style, string>>();
 
 /** The default appearance: every field absent. */
 export const EMPTY_STYLE: Style = Style.empty;

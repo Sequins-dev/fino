@@ -223,12 +223,31 @@ function attaches(cp: number): boolean {
 
 /** Split text into approximate terminal grapheme clusters. */
 export function graphemes(text: string): string[] {
+  const len = text.length;
+  if (len === 0) return [];
+  // Fast path: when all UTF-16 code units are < 0x0300, no surrogates,
+  // combining marks, ZWJ, skin-tone modifiers, or regional indicators exist.
+  let simple = true;
+  for (let i = 0; i < len; i++) {
+    if (text.charCodeAt(i) >= 0x0300) {
+      simple = false;
+      break;
+    }
+  }
+  if (simple) {
+    const out = new Array<string>(len);
+    for (let i = 0; i < len; i++) out[i] = text[i]!;
+    return out;
+  }
   const out: string[] = [];
   let cluster = '';
   let joinNext = false;
   let regionalRun = 0;
-  for (const char of text) {
-    const cp = char.codePointAt(0)!;
+  for (let i = 0; i < len; ) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const char = step === 1 ? text[i]! : text.slice(i, i + 2);
+    i += step;
     const regional = cp >= 0x1f1e6 && cp <= 0x1f1ff;
     if (cluster === '') {
       cluster = char;
@@ -253,9 +272,16 @@ const VS16 = 0xfe0f;
 
 /** Cell width of one grapheme cluster. */
 export function clusterWidth(cluster: string): 0 | 1 | 2 {
+  const len = cluster.length;
+  if (len === 1) {
+    const c = cluster.charCodeAt(0);
+    if (c >= 0x20 && c < 0x7f) return 1;
+    return charWidth(c);
+  }
   let width: 0 | 1 | 2 = 0;
-  for (const char of cluster) {
-    const cp = char.codePointAt(0)!;
+  for (let i = 0; i < len; ) {
+    const cp = cluster.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
     if (cp === VS16 || (cp >= 0x1f1e6 && cp <= 0x1f1ff)) return 2;
     const w = charWidth(cp);
     if (w === 2) return 2;
@@ -267,18 +293,22 @@ export function clusterWidth(cluster: string): 0 | 1 | 2 {
 
 /** Total cell width of a string. Faster path when no clusters are involved. */
 export function stringWidth(text: string): number {
-  let simple = true;
+  const len = text.length;
   let total = 0;
-  for (const char of text) {
-    const cp = char.codePointAt(0)!;
-    if (cp >= 0x0300) {
-      simple = false;
-      break;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0x20 && c < 0x7f) {
+      total++;
+    } else if (c < 0x20 || (c >= 0x7f && c < 0xa0)) {
+      // Control character: zero width.
+    } else if (c < 0x0300) {
+      total++;
+    } else {
+      total = 0;
+      const clusters = graphemes(text);
+      for (let j = 0; j < clusters.length; j++) total += clusterWidth(clusters[j]!);
+      return total;
     }
-    total += charWidth(cp);
   }
-  if (simple) return total;
-  total = 0;
-  for (const cluster of graphemes(text)) total += clusterWidth(cluster);
   return total;
 }

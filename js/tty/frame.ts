@@ -27,7 +27,7 @@
  * const bytes = rowToAnsi(row, { pad: 10 });
  * ```
  */
-import { EMPTY_STYLE, applySgr, internStyle, styleToSgr } from 'fino:tty/style';
+import { EMPTY_STYLE, applySgr, internStyle, styleEquals, styleToSgr } from 'fino:tty/style';
 import type { Style } from 'fino:tty/style';
 import {
   charWidth as measureCharWidth,
@@ -348,13 +348,19 @@ export class Frame {
     origin: { row: number; column: number } = { row: 1, column: 1 },
   ): string {
     let out = '';
-    const before =
-      previous && previous.width === frame.width
-        ? previous.rows.map((row) => Row.toAnsi(row, { clip: previous.width }))
-        : null;
+    const prevRows = previous && previous.width === frame.width ? previous.rows : null;
+    const clipOpts = { clip: frame.width };
     for (let i = 0; i < frame.rows.length; i++) {
-      const encoded = Row.toAnsi(frame.rows[i]!, { clip: frame.width });
-      if (before && before[i] === encoded) continue;
+      const row = frame.rows[i]!;
+      const prevRow = prevRows !== null && i < prevRows.length ? prevRows[i] : undefined;
+      if (prevRow !== undefined) {
+        if (rowsStructurallyEqual(prevRow, row)) continue;
+        const encoded = Row.toAnsi(row, clipOpts);
+        if (Row.toAnsi(prevRow, clipOpts) === encoded) continue;
+        out += `\x1b[${origin.row + i};${origin.column}H\x1b[K${encoded}`;
+        continue;
+      }
+      const encoded = Row.toAnsi(row, clipOpts);
       // Erase before writing: if a row fills the terminal, a trailing erase can
       // consume the final cell while the cursor has a pending wrap.
       out += `\x1b[${origin.row + i};${origin.column}H\x1b[K${encoded}`;
@@ -384,6 +390,21 @@ export class Frame {
     containing.sort((a, b) => a.depth - b.depth);
     return containing.map((hit) => hit.id);
   }
+}
+
+function rowsStructurallyEqual(a: Row, b: Row): boolean {
+  if (a === b) return true;
+  if (a.width !== b.width) return false;
+  const aSegs = a.segments;
+  const bSegs = b.segments;
+  if (aSegs.length !== bSegs.length) return false;
+  for (let i = 0; i < aSegs.length; i++) {
+    const sa = aSegs[i]!;
+    const sb = bSegs[i]!;
+    if (sa.text !== sb.text) return false;
+    if (sa.style !== sb.style && !styleEquals(sa.style, sb.style)) return false;
+  }
+  return true;
 }
 
 /** An empty row. */

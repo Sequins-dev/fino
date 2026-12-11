@@ -1,5 +1,5 @@
 import { describe, it } from 'fino:test/test';
-import { h, Fragment } from 'fino:ui';
+import { Fragment, defineRenderTarget, h, lowerTree } from 'fino:ui';
 import { rawHtml, renderToHtml } from 'fino:ui/html';
 
 describe('fino:ui/html', () => {
@@ -40,5 +40,30 @@ describe('fino:ui/html', () => {
       () => renderToHtml(h('button', { onclick: () => {} }, 'Run')),
       /function prop "onclick"/,
     );
+  });
+
+  it('fuses functional component lowering with HTML serialization and preserves lowered VNode references', (t) => {
+    const Badge = (props: { label: string }) =>
+      h('span', { style: { fontWeight: 'bold', backgroundColor: 'navy' } }, props.label);
+
+    const html = renderToHtml(
+      h(
+        'div',
+        { style: { backgroundColor: 'navy' } },
+        h(Badge, { label: 'A' }),
+        h(Badge, { label: '<B>' }),
+      ),
+    );
+    t.equal(
+      html,
+      '<div style="background-color:navy"><span style="font-weight:bold;background-color:navy">A</span><span style="font-weight:bold;background-color:navy">&lt;B&gt;</span></div>',
+    );
+
+    defineRenderTarget('html-cow-test', {
+      primitives: ['ul', 'li'],
+    });
+    const alreadyLowered = h('ul', { id: 'list' }, h('li', null, 'one'), h('li', null, 'two'));
+    const lowered = lowerTree(alreadyLowered, 'html-cow-test');
+    t.equal(lowered, alreadyLowered, 'already-lowered intrinsic VNode reference is preserved');
   });
 });

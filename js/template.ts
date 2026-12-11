@@ -17,7 +17,6 @@
  * const list = render('{{#items}}{{.}} {{/items}}', { items: ['a', 'b'] });
  * ```
  */
-import { Scanner } from 'fino:parsing/scanner';
 type Token =
   | {
       type: 'text';
@@ -84,12 +83,38 @@ interface ContextFrame {
  * ```
  */
 export function escapeHtml(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+  if (value === null || value === undefined) return '';
+  const s = typeof value === 'string' ? value : String(value);
+  const len = s.length;
+  let last = 0;
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    let rep: string;
+    switch (s.charCodeAt(i)) {
+      case 38: // &
+        rep = '&amp;';
+        break;
+      case 60: // <
+        rep = '&lt;';
+        break;
+      case 62: // >
+        rep = '&gt;';
+        break;
+      case 34: // "
+        rep = '&quot;';
+        break;
+      case 39: // '
+        rep = '&#39;';
+        break;
+      default:
+        continue;
+    }
+    if (last !== i) out += s.slice(last, i);
+    out += rep;
+    last = i + 1;
+  }
+  if (last === 0) return s;
+  return last < len ? out + s.slice(last) : out;
 }
 /**
  * Compile a template string into a reusable render function.
@@ -133,10 +158,6 @@ export function render(template: string, data: unknown = {}, options: RenderOpti
   return compile(template, options)(data);
 }
 function parseTemplate(template: string): Token[] {
-  const scanner = new Scanner(template, {
-    encoding: 'utf-8',
-    format: 'template',
-  });
   const root: Token[] = [];
   const stack: Array<{
     name: string;
@@ -146,21 +167,32 @@ function parseTemplate(template: string): Token[] {
     };
   }> = [];
   let tokens = root;
-  while (!scanner.done) {
-    const textStart = scanner.mark();
-    while (!scanner.done && scanner.peek(2) !== '{{') scanner.eat();
-    const text = scanner.text(textStart);
-    if (text !== '')
+  const len = template.length;
+  let pos = 0;
+  while (pos < len) {
+    const open = template.indexOf('{{', pos);
+    if (open === -1) {
+      if (pos < len) {
+        tokens.push({
+          type: 'text',
+          value: pos === 0 ? template : template.slice(pos),
+        });
+      }
+      break;
+    }
+    if (open > pos) {
       tokens.push({
         type: 'text',
-        value: text,
+        value: template.slice(pos, open),
       });
-    if (scanner.done) break;
-    if (scanner.match('{{{')) {
-      const name = validateTemplateName(
-        readUntilSequence(scanner, '}}}', 'template: unclosed triple mustache'),
-        'variable',
-      );
+    }
+    pos = open;
+    if (pos + 2 < len && template.charCodeAt(pos + 2) === 123) {
+      pos += 3;
+      const close = template.indexOf('}}}', pos);
+      if (close === -1) throw new Error('template: unclosed triple mustache');
+      const name = validateTemplateName(template.slice(pos, close), 'variable');
+      pos = close + 3;
       tokens.push({
         type: 'variable',
         name,
@@ -168,14 +200,26 @@ function parseTemplate(template: string): Token[] {
       });
       continue;
     }
-    scanner.expect('{{');
-    let tag = readUntilSequence(scanner, '}}', 'template: unclosed tag').trim();
+    pos += 2;
+    const close = template.indexOf('}}', pos);
+    if (close === -1) throw new Error('template: unclosed tag');
+    let tag = template.slice(pos, close).trim();
+    pos = close + 2;
     if (tag.length === 0) continue;
     if (tag.startsWith('=') && tag.endsWith('=')) {
       throw new Error('template: delimiter changes are not supported');
     }
     const sigil = tag[0]!;
-    if ('#^/!>&'.includes(sigil)) tag = tag.slice(1).trim();
+    if (
+      sigil === '#' ||
+      sigil === '^' ||
+      sigil === '/' ||
+      sigil === '!' ||
+      sigil === '>' ||
+      sigil === '&'
+    ) {
+      tag = tag.slice(1).trim();
+    }
     if (sigil === '!') continue;
     if (sigil === '>') throw new Error('template: partials are not supported yet');
     if (sigil === '#') {
@@ -184,11 +228,10 @@ function parseTemplate(template: string): Token[] {
         type: 'section';
       } = {
         type: 'section',
-        name: tag,
+        name,
         inverted: false,
         children: [],
       };
-      section.name = name;
       tokens.push(section);
       stack.push({
         name,
@@ -227,25 +270,13 @@ function parseTemplate(template: string): Token[] {
     }
     tokens.push({
       type: 'variable',
-      name: validateTemplateName(sigil === '&' ? tag : tag, 'variable'),
+      name: validateTemplateName(tag, 'variable'),
       escaped: sigil !== '&',
     });
   }
   const unclosed = stack.pop();
   if (unclosed !== undefined) throw new Error(`template: unclosed section "${unclosed.name}"`);
   return root;
-}
-function readUntilSequence(scanner: Scanner, close: string, error: string): string {
-  const start = scanner.mark();
-  while (!scanner.done) {
-    if (scanner.peek(close.length) === close) {
-      const out = scanner.text(start);
-      scanner.expect(close);
-      return out;
-    }
-    scanner.eat();
-  }
-  throw new Error(error);
 }
 function validateTemplateName(raw: string, kind: string): string {
   const name = raw.trim();
@@ -254,16 +285,12 @@ function validateTemplateName(raw: string, kind: string): string {
     throw new Error('template: empty variable name');
   }
   if (name === '.') return name;
-  const scanner = new Scanner(name, {
-    encoding: 'utf-8',
-    format: 'template-name',
-  });
-  while (scanner.match('../')) {
-    if (scanner.done) throw new Error(`template: malformed name "${name}"`);
+  let off = 0;
+  while (name.startsWith('../', off)) {
+    off += 3;
+    if (off >= name.length) throw new Error(`template: malformed name "${name}"`);
   }
-  const restStart = scanner.mark();
-  scanner.eatWhile(() => true);
-  const rest = scanner.text(restStart);
+  const rest = off === 0 ? name : name.slice(off);
   if (
     rest === '' ||
     rest.startsWith('.') ||

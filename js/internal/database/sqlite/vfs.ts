@@ -88,6 +88,7 @@
 import { FfiCallback, FfiResource, Pointer } from 'fino:ffi';
 import { MemoryFileSystem } from 'fino:file/memory';
 import type { FileSystem, FileHandle } from 'internal:file/provider';
+import { File } from 'internal:file/handle';
 import {
   SQLITE_OK,
   SQLITE_BUSY,
@@ -172,16 +173,34 @@ type SyncFileSystem = FileSystem & {
 };
 type SyncFileHandle = FileHandle & {
   preadSync?: (pos: number | bigint, len: number) => Uint8Array;
+  preadIntoPtr?: (pos: number | bigint, ptr: ArrayBuffer, len: number) => number;
   pwriteSync?: (pos: number | bigint, data: Uint8Array) => number;
+  pwriteFromPtr?: (pos: number | bigint, ptr: ArrayBuffer, len: number) => number;
   truncateSync?: (len: number | bigint) => void;
   syncSync?: () => void;
   sizeSync?: () => bigint;
   closeSync?: () => void;
   tryLockSync?: (mode: 'shared' | 'exclusive' | 'none') => boolean;
 };
+const ZERO_PAGE = new Uint8Array(4096);
+function zeroFillPtr(pBuf: ArrayBuffer, offset: number, count: number): void {
+  let pos = offset;
+  let remaining = count;
+  while (remaining > 0) {
+    const chunk = remaining > ZERO_PAGE.byteLength ? ZERO_PAGE.byteLength : remaining;
+    const target = pos === 0 ? pBuf : (Pointer.offset(pBuf, pos) as ArrayBuffer);
+    Pointer.copyTo(
+      target,
+      chunk === ZERO_PAGE.byteLength ? ZERO_PAGE : ZERO_PAGE.subarray(0, chunk),
+    );
+    pos += chunk;
+    remaining -= chunk;
+  }
+}
 type VfsFileState = {
   removeOnClose?: () => void;
   handle: FileHandle;
+  directFile: boolean;
   path: string;
   lockLevel: number;
   chunkSize: number;
@@ -442,12 +461,21 @@ export class FinoVFS {
         const state = stateFor(pFile);
         const h = state?.handle as SyncFileHandle | undefined;
         if (!h) return SQLITE_IOERR_READ;
+        if (iAmt <= 0) return SQLITE_OK;
         try {
+          if (state!.directFile && typeof h.preadIntoPtr === 'function') {
+            const readBytes = h.preadIntoPtr(iOfst, pBuf, iAmt);
+            if (readBytes < iAmt) {
+              zeroFillPtr(pBuf, readBytes, iAmt - readBytes);
+              return SQLITE_IOERR_SHORT_READ;
+            }
+            return SQLITE_OK;
+          }
           if (typeof h.preadSync !== 'function') return SQLITE_IOERR_READ;
           const data = h.preadSync(iOfst, iAmt);
           if (data.byteLength > 0) Pointer.copyTo(pBuf, data);
           if (data.byteLength < iAmt) {
-            for (let i = data.byteLength; i < iAmt; i++) Pointer.writeU8(pBuf, i, 0);
+            zeroFillPtr(pBuf, data.byteLength, iAmt - data.byteLength);
             return SQLITE_IOERR_SHORT_READ;
           }
           return SQLITE_OK;
@@ -465,10 +493,16 @@ export class FinoVFS {
         const state = stateFor(pFile);
         const h = state?.handle as SyncFileHandle | undefined;
         if (!h) return SQLITE_IOERR_WRITE;
+        if (iAmt <= 0) return SQLITE_OK;
         try {
-          if (typeof h.pwriteSync !== 'function') return SQLITE_IOERR_WRITE;
-          const data = Pointer.copyFrom(pBuf, iAmt) as Uint8Array;
-          const written = h.pwriteSync(iOfst, data);
+          let written: number;
+          if (state!.directFile && typeof h.pwriteFromPtr === 'function') {
+            written = h.pwriteFromPtr(iOfst, pBuf, iAmt);
+          } else {
+            if (typeof h.pwriteSync !== 'function') return SQLITE_IOERR_WRITE;
+            const data = Pointer.copyFrom(pBuf, iAmt) as Uint8Array;
+            written = h.pwriteSync(iOfst, data);
+          }
           if (written !== iAmt) return SQLITE_IOERR_WRITE;
           if (state) bumpDataVersion(state);
           return SQLITE_OK;
@@ -833,6 +867,7 @@ export class FinoVFS {
           if (!dataVersions.has(path)) dataVersions.set(path, 1);
           handles.set(id, {
             handle,
+            directFile: File._isDirectFile(handle),
             removeOnClose: deleteOnClose
               ? () => {
                   unlinkSync!.call(provider, path);

@@ -22,8 +22,13 @@
  * ```
  */
 import { escapeHtml } from 'fino:template';
-import { defineRenderTarget, lowerTree } from 'fino:ui';
-import type { NormalizedChild, Props, Sink, VNode } from 'fino:ui';
+import {
+  RenderTargetError,
+  componentName,
+  defineRenderTarget,
+  renderTargetLowering,
+} from 'fino:ui';
+import type { Props, Sink, VNode } from 'fino:ui';
 
 const VOID_ELEMENTS = new Set([
   'area',
@@ -81,8 +86,27 @@ export function rawHtml(html: string): VNode {
   };
 }
 
+const MAX_LOWERING_DEPTH = 100;
+const KEBAB_CACHE_LIMIT = 2048;
+const kebabCache = new Map<string, string>();
+
 function kebab(name: string): string {
-  return name.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+  const cached = kebabCache.get(name);
+  if (cached !== undefined) return cached;
+  let out = '';
+  let last = 0;
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    if (c >= 65 && c <= 90) {
+      if (i > last) out += name.slice(last, i);
+      out += '-' + String.fromCharCode(c + 32);
+      last = i + 1;
+    }
+  }
+  const result = last === 0 ? name : last < name.length ? out + name.slice(last) : out;
+  if (kebabCache.size >= KEBAB_CACHE_LIMIT) kebabCache.clear();
+  kebabCache.set(name, result);
+  return result;
 }
 
 function renderStyle(value: unknown): string {
@@ -90,17 +114,23 @@ function renderStyle(value: unknown): string {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new TypeError('style prop must be a string or object');
   }
-  const out: string[] = [];
-  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+  const obj = value as Record<string, unknown>;
+  let out = '';
+  for (const key in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    const raw = obj[key];
     if (raw === null || raw === undefined || raw === false) continue;
-    out.push(`${kebab(key)}:${String(raw)}`);
+    if (out.length > 0) out += ';';
+    out += `${kebab(key)}:${String(raw)}`;
   }
-  return out.join(';');
+  return out;
 }
 
 function renderAttrs(props: Props): string {
   let out = '';
-  for (const [rawName, value] of Object.entries(props)) {
+  for (const rawName in props) {
+    if (!Object.prototype.hasOwnProperty.call(props, rawName)) continue;
+    const value = props[rawName];
     if (value === null || value === undefined || value === false) continue;
     if (typeof value === 'function')
       throw new TypeError(`Cannot serialize function prop "${rawName}" to HTML`);
@@ -116,18 +146,41 @@ function renderAttrs(props: Props): string {
   return out;
 }
 
-function renderChild(child: NormalizedChild): string {
-  if (typeof child === 'string') return escapeHtml(child);
-  return serialize(child);
-}
-
-function serialize(vnode: VNode): string {
-  const type = vnode.type as string;
-  if (type === RAW_HTML_TYPE) return String(vnode.props.html ?? '');
-  if (type === 'fragment') return vnode.children.map(renderChild).join('');
-  const attrs = renderAttrs(vnode.props);
+function renderNode(node: VNode): string {
+  let cur = node;
+  let depth = 0;
+  while (true) {
+    if (depth > MAX_LOWERING_DEPTH) {
+      throw new RenderTargetError(
+        `Lowering '${componentName(cur.type)}' for target 'html' did not reach a primitive ` +
+          `after ${MAX_LOWERING_DEPTH} substitutions — a lowering is probably emitting its own type`,
+      );
+    }
+    const lowering = renderTargetLowering(cur.type, 'html');
+    const impl = lowering ?? (typeof cur.type === 'function' ? cur.type : undefined);
+    if (impl === undefined) break;
+    cur = impl({ ...cur.props, children: cur.children });
+    depth++;
+  }
+  const type = cur.type as string;
+  if (type === RAW_HTML_TYPE) return String(cur.props.html ?? '');
+  const children = cur.children;
+  if (type === 'fragment') {
+    let out = '';
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      out += typeof child === 'string' ? escapeHtml(child) : renderNode(child);
+    }
+    return out;
+  }
+  const attrs = renderAttrs(cur.props);
   if (VOID_ELEMENTS.has(type)) return `<${type}${attrs}>`;
-  return `<${type}${attrs}>${vnode.children.map(renderChild).join('')}</${type}>`;
+  let out = `<${type}${attrs}>`;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]!;
+    out += typeof child === 'string' ? escapeHtml(child) : renderNode(child);
+  }
+  return `${out}</${type}>`;
 }
 
 /**
@@ -149,10 +202,9 @@ function serialize(vnode: VNode): string {
  * ```
  */
 export function renderToHtml(vnode: VNode): string {
-  // Components are stored by `h()`, not invoked, so the tree is lowered for
-  // the web target before serialization. Element names pass through unchanged,
-  // which keeps an already-lowered tree byte-identical.
-  return serialize(lowerTree(vnode, 'html'));
+  // Components are stored by `h()`, not invoked, so lowering and serialization
+  // run in a single fused pass for the 'html' target.
+  return renderNode(vnode);
 }
 
 /**

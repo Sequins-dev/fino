@@ -448,10 +448,8 @@ class YamlParser {
     }
   }
   #skipLine(): void {
-    while (this.#pos < this.#src.length && this.#src[this.#pos] !== '\n') this.#pos++;
-    if (this.#pos < this.#src.length) {
-      this.#pos++;
-    }
+    const nl = this.#src.indexOf('\n', this.#pos);
+    this.#pos = nl === -1 ? this.#src.length : nl + 1;
   }
   #skipComment(): void {
     if (this.#src[this.#pos] === '#') this.#skipLine();
@@ -825,7 +823,8 @@ class YamlParser {
   #parseBlockMap(indent: number): YamlMapping | Map<unknown, YamlValue> {
     this.#enterCollection();
     let map: YamlMapping | Map<unknown, YamlValue> = {};
-    const seenKeys = new Map<string, true>();
+    let seenKeys: Set<string> | null = null;
+    const checkDupes = !this.#opts.allowDuplicateKeys;
     while (!this.#atEnd()) {
       this.#skipWsAndComments();
       if (this.#atEnd()) break;
@@ -882,10 +881,30 @@ class YamlParser {
         if (this.#src[this.#pos] === ' ') this.#pos++;
       }
       // Duplicate key check
-      const keyStr = typeof key === 'string' ? key : JSON.stringify(key);
-      if (!this.#opts.allowDuplicateKeys) {
-        if (seenKeys.has(keyStr)) this.#err(`duplicate key: ${keyStr}`);
-        seenKeys.set(keyStr, true);
+      if (checkDupes) {
+        if (
+          seenKeys === null &&
+          !isMerge &&
+          typeof key === 'string' &&
+          key !== '__proto__' &&
+          !(map instanceof Map)
+        ) {
+          if (Object.hasOwn(map, key)) this.#err(`duplicate key: ${key}`);
+        } else {
+          if (seenKeys === null) {
+            seenKeys = new Set<string>();
+            if (map instanceof Map) {
+              for (const k of map.keys()) {
+                seenKeys.add(typeof k === 'string' ? k : JSON.stringify(k));
+              }
+            } else {
+              for (const k of Object.keys(map)) seenKeys.add(k);
+            }
+          }
+          const keyStr = typeof key === 'string' ? key : JSON.stringify(key);
+          if (seenKeys.has(keyStr)) this.#err(`duplicate key: ${keyStr}`);
+          seenKeys.add(keyStr);
+        }
       }
       // Value
       this.#skipSpaces();
@@ -1003,7 +1022,8 @@ class YamlParser {
     this.#enterCollection();
     this.#pos++;
     let map: YamlMapping | Map<unknown, YamlValue> = {};
-    const seenKeys = new Map<string, true>();
+    let seenKeys: Set<string> | null = null;
+    const checkDupes = !this.#opts.allowDuplicateKeys;
     this.#skipWsAndComments();
     if (this.#src[this.#pos] === '}') {
       this.#pos++;
@@ -1044,10 +1064,30 @@ class YamlParser {
         if (this.#src[this.#pos] === ':') this.#pos++;
         this.#skipSpaces();
       }
-      const keyStr = typeof key === 'string' ? key : JSON.stringify(key);
-      if (!this.#opts.allowDuplicateKeys) {
-        if (seenKeys.has(keyStr)) this.#err(`duplicate key: ${keyStr}`);
-        seenKeys.set(keyStr, true);
+      if (checkDupes) {
+        if (
+          seenKeys === null &&
+          !isMerge &&
+          typeof key === 'string' &&
+          key !== '__proto__' &&
+          !(map instanceof Map)
+        ) {
+          if (Object.hasOwn(map, key)) this.#err(`duplicate key: ${key}`);
+        } else {
+          if (seenKeys === null) {
+            seenKeys = new Set<string>();
+            if (map instanceof Map) {
+              for (const k of map.keys()) {
+                seenKeys.add(typeof k === 'string' ? k : JSON.stringify(k));
+              }
+            } else {
+              for (const k of Object.keys(map)) seenKeys.add(k);
+            }
+          }
+          const keyStr = typeof key === 'string' ? key : JSON.stringify(key);
+          if (seenKeys.has(keyStr)) this.#err(`duplicate key: ${keyStr}`);
+          seenKeys.add(keyStr);
+        }
       }
       const value = this.#parseValue(0, true);
       if (isMerge) {
@@ -1112,14 +1152,14 @@ class YamlParser {
         break;
       }
       const content = spaces - blockIndent;
-      let line = ' '.repeat(content);
-      while (!this.#atEnd() && this.#src[this.#pos] !== '\n' && this.#src[this.#pos] !== '\r') {
-        line += this.#src[this.#pos]!;
-        this.#pos++;
-      }
-      if (!this.#atEnd()) {
-        this.#pos++;
-      }
+      const textStart = this.#pos;
+      const nl = this.#src.indexOf('\n', textStart);
+      const lineEnd = nl === -1 ? this.#src.length : nl;
+      const contentEnd =
+        lineEnd > textStart && this.#src.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+      const slice = this.#src.slice(textStart, contentEnd);
+      const line = content > 0 ? ' '.repeat(content) + slice : slice;
+      this.#pos = nl === -1 ? this.#src.length : nl + 1;
       lines.push(line);
       trailingEmpty = 0;
     }
