@@ -41,31 +41,111 @@
  *
  * @internal
  */
-import { concatBytes, decodeHex } from 'fino:bytes';
-import { ByteReader } from 'fino:bytes/cursor';
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-function utf8(value: string): Uint8Array {
-  return enc.encode(value);
+import { ByteReader, ByteWriter } from 'fino:bytes/cursor';
+const EMPTY_BYTES = new Uint8Array(0);
+const SYNC_FRAME = new Uint8Array([0x53, 0, 0, 0, 4]);
+const FLUSH_FRAME = new Uint8Array([0x48, 0, 0, 0, 4]);
+const TERMINATE_FRAME = new Uint8Array([0x58, 0, 0, 0, 4]);
+const COPY_DONE_FRAME = new Uint8Array([0x63, 0, 0, 0, 4]);
+const SSL_REQUEST_FRAME = new Uint8Array([0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+
+function writeCString(writer: ByteWriter, value: string): void {
+  if (value.length > 0) writer.writeUtf8(value);
+  writer.writeUint8(0);
 }
-function cstring(value: string): Uint8Array {
-  const bytes = utf8(value);
-  const out = new Uint8Array(bytes.length + 1);
-  out.set(bytes);
-  return out;
+
+function beginFrame(writer: ByteWriter, tagByte: number): number {
+  writer.writeUint8(tagByte);
+  const lengthAt = writer.length;
+  writer.writeUint32(0);
+  return lengthAt;
 }
-function i16(value: number): Uint8Array {
-  const out = new Uint8Array(2);
-  new DataView(out.buffer).setInt16(0, value, false);
-  return out;
+
+function endFrame(writer: ByteWriter, lengthAt: number): void {
+  writer.setUint32(lengthAt, writer.length - lengthAt);
 }
-function i32(value: number): Uint8Array {
-  const out = new Uint8Array(4);
-  new DataView(out.buffer).setInt32(0, value, false);
-  return out;
+
+/** Append a Parse frame directly into a reusable `ByteWriter`. */
+export function writeParse(
+  writer: ByteWriter,
+  statement: string,
+  query: string,
+  typeOids: readonly number[] = [],
+): void {
+  const at = beginFrame(writer, 0x50); // 'P'
+  writeCString(writer, statement);
+  writeCString(writer, query);
+  writer.writeInt16(typeOids.length);
+  for (let i = 0; i < typeOids.length; i++) writer.writeInt32(typeOids[i]!);
+  endFrame(writer, at);
 }
-function frontend(tag: string, body: Uint8Array = new Uint8Array()): Uint8Array {
-  return concatBytes([utf8(tag), i32(body.byteLength + 4), body]);
+
+/** Append a Describe frame directly into a reusable `ByteWriter`. */
+export function writeDescribe(writer: ByteWriter, kind: 'statement' | 'portal', name = ''): void {
+  const at = beginFrame(writer, 0x44); // 'D'
+  writer.writeUint8(kind === 'statement' ? 0x53 : 0x50);
+  writeCString(writer, name);
+  endFrame(writer, at);
+}
+
+/** Append a Bind frame directly into a reusable `ByteWriter`. */
+export function writeBind(
+  writer: ByteWriter,
+  portal: string,
+  statement: string,
+  values: ReadonlyArray<string | Uint8Array | null>,
+  paramFormats: readonly number[] = [],
+): void {
+  const at = beginFrame(writer, 0x42); // 'B'
+  writeCString(writer, portal);
+  writeCString(writer, statement);
+  writer.writeInt16(paramFormats.length);
+  for (let i = 0; i < paramFormats.length; i++) writer.writeInt16(paramFormats[i]!);
+  writer.writeInt16(values.length);
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!;
+    if (value === null) {
+      writer.writeInt32(-1);
+    } else if (typeof value === 'string') {
+      const lenAt = writer.length;
+      writer.writeInt32(0);
+      const written = value.length > 0 ? writer.writeUtf8(value) : 0;
+      writer.setUint32(lenAt, written);
+    } else {
+      writer.writeInt32(value.byteLength);
+      if (value.byteLength > 0) writer.writeBytes(value);
+    }
+  }
+  writer.writeInt16(0);
+  endFrame(writer, at);
+}
+
+/** Append an Execute frame directly into a reusable `ByteWriter`. */
+export function writeExecute(writer: ByteWriter, portal = '', maxRows = 0): void {
+  const at = beginFrame(writer, 0x45); // 'E'
+  writeCString(writer, portal);
+  writer.writeInt32(maxRows);
+  endFrame(writer, at);
+}
+
+/** Append a Sync frame directly into a reusable `ByteWriter`. */
+export function writeSync(writer: ByteWriter): void {
+  writer.writeBytes(SYNC_FRAME);
+}
+
+/** Append a Close frame directly into a reusable `ByteWriter`. */
+export function writeClose(writer: ByteWriter, kind: 'statement' | 'portal', name = ''): void {
+  const at = beginFrame(writer, 0x43); // 'C'
+  writer.writeUint8(kind === 'statement' ? 0x53 : 0x50);
+  writeCString(writer, name);
+  endFrame(writer, at);
+}
+
+/** Append a simple Query frame directly into a reusable `ByteWriter`. */
+export function writeQuery(writer: ByteWriter, query: string): void {
+  const at = beginFrame(writer, 0x51); // 'Q'
+  writeCString(writer, query);
+  endFrame(writer, at);
 }
 /**
  * Encodes the StartupMessage that opens every connection.
@@ -90,13 +170,16 @@ function frontend(tag: string, body: Uint8Array = new Uint8Array()): Uint8Array 
  * ```
  */
 export function encodeStartupMessage(params: Record<string, string>): Uint8Array {
-  const entries: Uint8Array[] = [i32(196608)];
+  const writer = new ByteWriter(128);
+  writer.writeUint32(0);
+  writer.writeInt32(196608);
   for (const [name, value] of Object.entries(params)) {
-    entries.push(cstring(name), cstring(value));
+    writeCString(writer, name);
+    writeCString(writer, value);
   }
-  entries.push(new Uint8Array([0]));
-  const body = concatBytes(entries);
-  return concatBytes([i32(body.byteLength + 4), body]);
+  writer.writeUint8(0);
+  writer.setUint32(0, writer.length);
+  return writer.bytes().slice();
 }
 /**
  * Encodes the SSLRequest probe that asks the server to upgrade to TLS.
@@ -117,7 +200,7 @@ export function encodeStartupMessage(params: Record<string, string>): Uint8Array
  * ```
  */
 export function encodeSSLRequest(): Uint8Array {
-  return concatBytes([i32(8), i32(80877103)]);
+  return SSL_REQUEST_FRAME.slice();
 }
 /**
  * Encodes a CancelRequest that aborts a query running on another connection.
@@ -137,7 +220,12 @@ export function encodeSSLRequest(): Uint8Array {
  * ```
  */
 export function encodeCancelRequest(processId: number, secretKey: Uint8Array): Uint8Array {
-  return concatBytes([i32(12 + secretKey.byteLength), i32(80877102), i32(processId), secretKey]);
+  const writer = new ByteWriter(16 + secretKey.byteLength);
+  writer.writeInt32(12 + secretKey.byteLength);
+  writer.writeInt32(80877102);
+  writer.writeInt32(processId);
+  writer.writeBytes(secretKey);
+  return writer.bytes().slice();
 }
 /**
  * Encodes the Terminate message for a graceful disconnect.
@@ -153,7 +241,7 @@ export function encodeCancelRequest(processId: number, secretKey: Uint8Array): U
  * ```
  */
 export function encodeTerminate(): Uint8Array {
-  return frontend('X');
+  return TERMINATE_FRAME.slice();
 }
 /**
  * Encodes the Sync message that closes an extended-query pipeline.
@@ -175,7 +263,7 @@ export function encodeTerminate(): Uint8Array {
  * ```
  */
 export function encodeSync(): Uint8Array {
-  return frontend('S');
+  return SYNC_FRAME.slice();
 }
 /**
  * Encodes the Flush message, which forces the server to deliver pending output.
@@ -195,7 +283,7 @@ export function encodeSync(): Uint8Array {
  * ```
  */
 export function encodeFlush(): Uint8Array {
-  return frontend('H');
+  return FLUSH_FRAME.slice();
 }
 /**
  * Encodes a simple-protocol Query message.
@@ -214,7 +302,9 @@ export function encodeFlush(): Uint8Array {
  * ```
  */
 export function encodeQuery(query: string): Uint8Array {
-  return frontend('Q', cstring(query));
+  const writer = new ByteWriter(query.length + 16);
+  writeQuery(writer, query);
+  return writer.bytes().slice();
 }
 /**
  * Encodes a PasswordMessage answering a cleartext or MD5 authentication request.
@@ -234,7 +324,14 @@ export function encodeQuery(query: string): Uint8Array {
  * ```
  */
 export function encodePasswordMessage(password: string | Uint8Array): Uint8Array {
-  return frontend('p', typeof password === 'string' ? cstring(password) : password);
+  const writer = new ByteWriter(
+    typeof password === 'string' ? password.length + 16 : password.byteLength + 8,
+  );
+  const at = beginFrame(writer, 0x70); // 'p'
+  if (typeof password === 'string') writeCString(writer, password);
+  else writer.writeBytes(password);
+  endFrame(writer, at);
+  return writer.bytes().slice();
 }
 /**
  * Encodes the SASLInitialResponse that starts a SASL authentication exchange.
@@ -256,8 +353,22 @@ export function encodeSaslInitialResponse(
   mechanism: string,
   response: string | Uint8Array,
 ): Uint8Array {
-  const bytes = typeof response === 'string' ? utf8(response) : response;
-  return frontend('p', concatBytes([cstring(mechanism), i32(bytes.byteLength), bytes]));
+  const writer = new ByteWriter(
+    mechanism.length + (typeof response === 'string' ? response.length : response.byteLength) + 16,
+  );
+  const at = beginFrame(writer, 0x70); // 'p'
+  writeCString(writer, mechanism);
+  if (typeof response === 'string') {
+    const lenAt = writer.length;
+    writer.writeInt32(0);
+    const written = response.length > 0 ? writer.writeUtf8(response) : 0;
+    writer.setUint32(lenAt, written);
+  } else {
+    writer.writeInt32(response.byteLength);
+    writer.writeBytes(response);
+  }
+  endFrame(writer, at);
+  return writer.bytes().slice();
 }
 /**
  * Encodes a SASLResponse continuing an in-progress SASL exchange.
@@ -275,7 +386,17 @@ export function encodeSaslInitialResponse(
  * ```
  */
 export function encodeSaslResponse(response: string | Uint8Array): Uint8Array {
-  return frontend('p', typeof response === 'string' ? utf8(response) : response);
+  const writer = new ByteWriter(
+    typeof response === 'string' ? response.length + 16 : response.byteLength + 8,
+  );
+  const at = beginFrame(writer, 0x70); // 'p'
+  if (typeof response === 'string') {
+    if (response.length > 0) writer.writeUtf8(response);
+  } else {
+    writer.writeBytes(response);
+  }
+  endFrame(writer, at);
+  return writer.bytes().slice();
 }
 /**
  * Encodes a Parse message that prepares a statement on the server.
@@ -294,10 +415,9 @@ export function encodeSaslResponse(response: string | Uint8Array): Uint8Array {
  * ```
  */
 export function encodeParse(statement: string, query: string, typeOids: number[] = []): Uint8Array {
-  return frontend(
-    'P',
-    concatBytes([cstring(statement), cstring(query), i16(typeOids.length), ...typeOids.map(i32)]),
-  );
+  const writer = new ByteWriter(statement.length + query.length + typeOids.length * 4 + 16);
+  writeParse(writer, statement, query, typeOids);
+  return writer.bytes().slice();
 }
 /**
  * Encodes a Describe message requesting metadata for a statement or portal.
@@ -316,7 +436,9 @@ export function encodeParse(statement: string, query: string, typeOids: number[]
  * ```
  */
 export function encodeDescribe(kind: 'statement' | 'portal', name = ''): Uint8Array {
-  return frontend('D', concatBytes([utf8(kind === 'statement' ? 'S' : 'P'), cstring(name)]));
+  const writer = new ByteWriter(name.length + 16);
+  writeDescribe(writer, kind, name);
+  return writer.bytes().slice();
 }
 /**
  * Encodes a Bind message that binds parameter values to a prepared statement.
@@ -346,28 +468,18 @@ export function encodeBind(
   values: Array<string | Uint8Array | null>,
   paramFormats: number[] = [],
 ): Uint8Array {
-  const valueChunks: Uint8Array[] = [];
-  for (const value of values) {
-    if (value === null) valueChunks.push(i32(-1));
-    else {
-      const bytes = typeof value === 'string' ? utf8(value) : value;
-      valueChunks.push(i32(bytes.byteLength), bytes);
-    }
-  }
-  return frontend(
-    'B',
-    concatBytes([
-      cstring(portal),
-      cstring(statement),
-      i16(paramFormats.length),
-      ...paramFormats.map(i16),
-      i16(values.length),
-      ...valueChunks,
-      i16(0),
-    ]),
+  const writer = new ByteWriter(
+    portal.length + statement.length + paramFormats.length * 2 + values.length * 16 + 32,
   );
+  writeBind(writer, portal, statement, values, paramFormats);
+  return writer.bytes().slice();
 }
-const HEX_DIGIT = /^[0-9a-fA-F]*$/;
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  if (code >= 65 && code <= 70) return code - 55;
+  return -1;
+}
 
 /**
  * Decodes a `bytea` column value received in text format into raw bytes.
@@ -386,31 +498,43 @@ const HEX_DIGIT = /^[0-9a-fA-F]*$/;
  * ```
  */
 export function decodeByteaText(text: Uint8Array): Uint8Array {
-  if (text[0] === 0x5c && text[1] === 0x78) {
-    const digits = dec.decode(text.subarray(2));
-    if (digits.length % 2 !== 0 || !HEX_DIGIT.test(digits))
-      throw new Error('postgres: malformed bytea hex value');
-    return decodeHex(digits);
+  const len = text.length;
+  if (len >= 2 && text[0] === 0x5c && text[1] === 0x78) {
+    const hexLen = len - 2;
+    if ((hexLen & 1) !== 0) throw new Error('postgres: malformed bytea hex value');
+    const out = new Uint8Array(hexLen >>> 1);
+    for (let i = 2, j = 0; i < len; i += 2, j++) {
+      const hi = hexNibble(text[i]!);
+      const lo = hexNibble(text[i + 1]!);
+      if (hi < 0 || lo < 0) throw new Error('postgres: malformed bytea hex value');
+      out[j] = (hi << 4) | lo;
+    }
+    return out;
   }
-  const out = new Uint8Array(text.length);
+  const out = new Uint8Array(len);
   let length = 0;
-  for (let index = 0; index < text.length; index++) {
+  for (let index = 0; index < len; index++) {
     const byte = text[index]!;
     if (byte !== 0x5c) {
       out[length++] = byte;
       continue;
     }
-    if (text[index + 1] === 0x5c) {
+    if (index + 1 < len && text[index + 1] === 0x5c) {
       out[length++] = 0x5c;
       index++;
       continue;
     }
-    const octal = dec.decode(text.subarray(index + 1, index + 4));
-    if (!/^[0-3][0-7]{2}$/.test(octal)) throw new Error('postgres: malformed bytea escape value');
-    out[length++] = parseInt(octal, 8);
+    if (index + 3 >= len) throw new Error('postgres: malformed bytea escape value');
+    const o0 = text[index + 1]! - 48;
+    const o1 = text[index + 2]! - 48;
+    const o2 = text[index + 3]! - 48;
+    if (o0 < 0 || o0 > 3 || o1 < 0 || o1 > 7 || o2 < 0 || o2 > 7) {
+      throw new Error('postgres: malformed bytea escape value');
+    }
+    out[length++] = (o0 << 6) | (o1 << 3) | o2;
     index += 3;
   }
-  return out.slice(0, length);
+  return length === len ? out : out.subarray(0, length).slice();
 }
 /**
  * Encodes an Execute message that runs a bound portal.
@@ -430,7 +554,9 @@ export function decodeByteaText(text: Uint8Array): Uint8Array {
  * ```
  */
 export function encodeExecute(portal = '', maxRows = 0): Uint8Array {
-  return frontend('E', concatBytes([cstring(portal), i32(maxRows)]));
+  const writer = new ByteWriter(portal.length + 16);
+  writeExecute(writer, portal, maxRows);
+  return writer.bytes().slice();
 }
 /**
  * Encodes a Close message that releases a prepared statement or portal.
@@ -446,7 +572,9 @@ export function encodeExecute(portal = '', maxRows = 0): Uint8Array {
  * ```
  */
 export function encodeClose(kind: 'statement' | 'portal', name = ''): Uint8Array {
-  return frontend('C', concatBytes([utf8(kind === 'statement' ? 'S' : 'P'), cstring(name)]));
+  const writer = new ByteWriter(name.length + 16);
+  writeClose(writer, kind, name);
+  return writer.bytes().slice();
 }
 /**
  * Encodes a CopyData message carrying one chunk of COPY payload.
@@ -466,7 +594,15 @@ export function encodeClose(kind: 'statement' | 'portal', name = ''): Uint8Array
  * ```
  */
 export function encodeCopyData(data: Uint8Array): Uint8Array {
-  return frontend('d', data);
+  const out = new Uint8Array(5 + data.byteLength);
+  out[0] = 0x64; // 'd'
+  const len = data.byteLength + 4;
+  out[1] = (len >>> 24) & 0xff;
+  out[2] = (len >>> 16) & 0xff;
+  out[3] = (len >>> 8) & 0xff;
+  out[4] = len & 0xff;
+  out.set(data, 5);
+  return out;
 }
 /**
  * Encodes the CopyDone message that completes a COPY-in transfer.
@@ -481,7 +617,7 @@ export function encodeCopyData(data: Uint8Array): Uint8Array {
  * ```
  */
 export function encodeCopyDone(): Uint8Array {
-  return frontend('c');
+  return COPY_DONE_FRAME.slice();
 }
 /**
  * Encodes the CopyFail message that aborts a COPY-in transfer.
@@ -496,7 +632,11 @@ export function encodeCopyDone(): Uint8Array {
  * ```
  */
 export function encodeCopyFail(message: string): Uint8Array {
-  return frontend('f', cstring(message));
+  const writer = new ByteWriter(message.length + 16);
+  const at = beginFrame(writer, 0x66); // 'f'
+  writeCString(writer, message);
+  endFrame(writer, at);
+  return writer.bytes().slice();
 }
 class Reader extends ByteReader {
   protected override error(message: string): Error {
@@ -637,63 +777,63 @@ function decodeCopy(
  * }
  * ```
  */
-export function decodeBackendMessage(frame: Uint8Array): BackendMessage {
-  const tag = String.fromCharCode(frame[0]!);
-  const length = new DataView(frame.buffer, frame.byteOffset + 1, 4).getInt32(0, false);
-  const reader = new Reader(frame.subarray(5, 1 + length));
-  switch (tag) {
-    case 'R':
-      return {
-        type: 'Authentication',
-        code: reader.readInt32(),
-        data: reader.readBytes(frame.byteLength - 9).slice(),
-      };
-    case 'K':
-      return {
-        type: 'BackendKeyData',
-        processId: reader.readInt32(),
-        secretKey: reader.readBytes(frame.byteLength - 13).slice(),
-      };
-    case 'S':
-      return { type: 'ParameterStatus', name: reader.readCString(), value: reader.readCString() };
-    case 'Z':
-      return { type: 'ReadyForQuery', status: String.fromCharCode(reader.readUint8()) };
-    case '1':
+/**
+ * Decode a backend message from its tag byte and payload slice.
+ *
+ * When `copyData` is `false`, `DataRow` column slices alias `payload` without
+ * copying; callers must decode or copy them before reusing the underlying buffer.
+ */
+export function decodeBackendParts(
+  tagByte: number,
+  payload: Uint8Array,
+  copyData = true,
+): BackendMessage {
+  switch (tagByte) {
+    case 0x31: // '1'
       return { type: 'ParseComplete' };
-    case '2':
+    case 0x32: // '2'
       return { type: 'BindComplete' };
-    case '3':
+    case 0x33: // '3'
       return { type: 'CloseComplete' };
-    case 'n':
+    case 0x6e: // 'n'
       return { type: 'NoData' };
-    case 's':
+    case 0x73: // 's'
       return { type: 'PortalSuspended' };
-    case 'c':
+    case 0x63: // 'c'
       return { type: 'CopyDone' };
-    case 'C':
-      return { type: 'CommandComplete', tag: reader.readCString() };
-    case 'E':
-      return { type: 'ErrorResponse', fields: decodeFields(reader) };
-    case 'N':
-      return { type: 'NoticeResponse', fields: decodeFields(reader) };
-    case 'A':
-      return {
-        type: 'NotificationResponse',
-        processId: reader.readInt32(),
-        channel: reader.readCString(),
-        payload: reader.readCString(),
-      };
-    case 't': {
-      const count = reader.readInt16();
-      const typeOids: number[] = [];
-      for (let index = 0; index < count; index++) typeOids.push(reader.readInt32());
-      return { type: 'ParameterDescription', typeOids };
+    case 0x5a: {
+      // 'Z'
+      if (payload.byteLength < 1) throw new Error('postgres protocol: truncated ReadyForQuery');
+      return { type: 'ReadyForQuery', status: String.fromCharCode(payload[0]!) };
     }
-    case 'T': {
+    case 0x44: {
+      // 'D' DataRow — tight decode loop without intermediate DataView on small cells
+      const reader = new Reader(payload);
       const count = reader.readInt16();
-      const fields: RowField[] = [];
+      const values = new Array<Uint8Array | null>(count);
       for (let index = 0; index < count; index++) {
-        fields.push({
+        const len = reader.readInt32();
+        if (len < 0) {
+          values[index] = null;
+        } else {
+          const slice = reader.readBytes(len);
+          values[index] = copyData ? slice.slice() : slice;
+        }
+      }
+      return { type: 'DataRow', values };
+    }
+    case 0x43: {
+      // 'C'
+      const reader = new Reader(payload);
+      return { type: 'CommandComplete', tag: reader.readCString() };
+    }
+    case 0x54: {
+      // 'T'
+      const reader = new Reader(payload);
+      const count = reader.readInt16();
+      const fields = new Array<RowField>(count);
+      for (let index = 0; index < count; index++) {
+        fields[index] = {
           name: reader.readCString(),
           tableOid: reader.readInt32(),
           columnAttribute: reader.readInt16(),
@@ -701,28 +841,81 @@ export function decodeBackendMessage(frame: Uint8Array): BackendMessage {
           typeSize: reader.readInt16(),
           typeModifier: reader.readInt32(),
           format: reader.readInt16(),
-        });
+        };
       }
       return { type: 'RowDescription', fields };
     }
-    case 'D': {
-      const count = reader.readInt16();
-      const values: Array<Uint8Array | null> = [];
-      for (let index = 0; index < count; index++) {
-        const len = reader.readInt32();
-        values.push(len < 0 ? null : reader.readBytes(len).slice());
-      }
-      return { type: 'DataRow', values };
+    case 0x52: {
+      // 'R'
+      const reader = new Reader(payload);
+      const code = reader.readInt32();
+      const rem = reader.remaining;
+      const data = rem > 0 ? reader.readBytes(rem) : EMPTY_BYTES;
+      return { type: 'Authentication', code, data: copyData ? data.slice() : data };
     }
-    case 'G':
-      return decodeCopy('CopyInResponse', reader);
-    case 'H':
-      return decodeCopy('CopyOutResponse', reader);
-    case 'W':
-      return decodeCopy('CopyBothResponse', reader);
-    case 'd':
-      return { type: 'CopyData', data: reader.readBytes(frame.byteLength - 5).slice() };
+    case 0x4b: {
+      // 'K'
+      const reader = new Reader(payload);
+      const processId = reader.readInt32();
+      const rem = reader.remaining;
+      const secretKey = rem > 0 ? reader.readBytes(rem) : EMPTY_BYTES;
+      return {
+        type: 'BackendKeyData',
+        processId,
+        secretKey: copyData ? secretKey.slice() : secretKey,
+      };
+    }
+    case 0x53: {
+      // 'S'
+      const reader = new Reader(payload);
+      return { type: 'ParameterStatus', name: reader.readCString(), value: reader.readCString() };
+    }
+    case 0x45: {
+      // 'E'
+      const reader = new Reader(payload);
+      return { type: 'ErrorResponse', fields: decodeFields(reader) };
+    }
+    case 0x4e: {
+      // 'N'
+      const reader = new Reader(payload);
+      return { type: 'NoticeResponse', fields: decodeFields(reader) };
+    }
+    case 0x41: {
+      // 'A'
+      const reader = new Reader(payload);
+      return {
+        type: 'NotificationResponse',
+        processId: reader.readInt32(),
+        channel: reader.readCString(),
+        payload: reader.readCString(),
+      };
+    }
+    case 0x74: {
+      // 't'
+      const reader = new Reader(payload);
+      const count = reader.readInt16();
+      const typeOids = new Array<number>(count);
+      for (let index = 0; index < count; index++) typeOids[index] = reader.readInt32();
+      return { type: 'ParameterDescription', typeOids };
+    }
+    case 0x47: // 'G'
+      return decodeCopy('CopyInResponse', new Reader(payload));
+    case 0x48: // 'H'
+      return decodeCopy('CopyOutResponse', new Reader(payload));
+    case 0x57: // 'W'
+      return decodeCopy('CopyBothResponse', new Reader(payload));
+    case 0x64: // 'd'
+      return { type: 'CopyData', data: copyData ? payload.slice() : payload };
     default:
-      return { type: 'Unknown', tag, body: reader.readBytes(frame.byteLength - 5).slice() };
+      return {
+        type: 'Unknown',
+        tag: String.fromCharCode(tagByte),
+        body: copyData ? payload.slice() : payload,
+      };
   }
+}
+
+export function decodeBackendMessage(frame: Uint8Array): BackendMessage {
+  const length = (frame[1]! << 24) | (frame[2]! << 16) | (frame[3]! << 8) | frame[4]! | 0;
+  return decodeBackendParts(frame[0]!, frame.subarray(5, 1 + length), true);
 }

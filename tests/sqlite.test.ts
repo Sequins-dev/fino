@@ -607,10 +607,10 @@ describe('fino:database/sqlite — vector helpers', () => {
   });
 });
 describe('fino:database/sqlite — text NUL bytes and non-safe integer numbers', () => {
-  it('preserves embedded NUL bytes and leading BOM in TEXT columns', async (t) => {
+  it('preserves embedded NUL bytes, empty strings, and leading BOM in TEXT columns', async (t) => {
     await using db = await Database.open(':memory:');
-    await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)');
-    const cases = ['a\0b', '\0leading', 'trailing\0', 'a\0b\0c', '\uFEFFbom\0mid'];
+    await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    const cases = ['', 'a\0b', '\0leading', 'trailing\0', 'a\0b\0c', '\uFEFFbom\0mid'];
     const insert = db.prepare('INSERT INTO t (val) VALUES (?)');
     for (const value of cases) await insert.run(value);
     insert.finalize();
@@ -618,7 +618,7 @@ describe('fino:database/sqlite — text NUL bytes and non-safe integer numbers',
     t.deepEqual(
       rows.map((r) => r['val']),
       cases,
-      'TEXT round-trips embedded NUL bytes and BOM intact',
+      'TEXT round-trips empty strings, embedded NUL bytes, and BOM intact',
     );
   });
   it('binds non-safe JS integer numbers as REAL instead of overflowing int64', async (t) => {
@@ -644,5 +644,61 @@ describe('fino:database/sqlite — text NUL bytes and non-safe integer numbers',
       'MAX_SAFE_INTEGER still binds as integer',
     );
     t.equal(rows[4]!['kind'], 'integer');
+  });
+
+  it('binds 32-bit int boundaries via bind_int and 64-bit safe ints via bind_int64, and batches iterate() rows', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE nums (id INTEGER PRIMARY KEY, v)');
+    const ins = db.prepare('INSERT INTO nums (v) VALUES (?)');
+    const boundaries = [
+      -2147483649,
+      -2147483648,
+      -1,
+      0,
+      2147483647,
+      2147483648,
+      Number.MIN_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER,
+    ];
+    for (const b of boundaries) await ins.run(b);
+    ins.finalize();
+    const got = await db.prepare('SELECT v FROM nums ORDER BY id').all();
+    t.deepEqual(
+      got.map((r) => r['v']),
+      [
+        -2147483649n,
+        -2147483648n,
+        -1n,
+        0n,
+        2147483647n,
+        2147483648n,
+        BigInt(Number.MIN_SAFE_INTEGER),
+        BigInt(Number.MAX_SAFE_INTEGER),
+      ],
+      '32-bit and 64-bit integer boundaries round-trip accurately',
+    );
+
+    // Batched iterate() across > 2 full batches (80 rows) and early break mid-batch.
+    await db.exec('CREATE TABLE seq (i INTEGER PRIMARY KEY)');
+    const seqIns = db.prepare('INSERT INTO seq (i) VALUES (?)');
+    await db.transaction(async () => {
+      for (let i = 1; i <= 80; i++) await seqIns.run(i);
+    });
+    seqIns.finalize();
+
+    const iterated: bigint[] = [];
+    for await (const row of db.prepare('SELECT i FROM seq ORDER BY i').iterate()) {
+      iterated.push(row['i'] as bigint);
+    }
+    t.equal(iterated.length, 80, 'iterate() yields all 80 rows across multiple batches');
+    t.equal(iterated[0], 1n);
+    t.equal(iterated[79], 80n);
+
+    const partial: bigint[] = [];
+    for await (const row of db.prepare('SELECT i FROM seq ORDER BY i').iterate()) {
+      partial.push(row['i'] as bigint);
+      if (partial.length === 10) break;
+    }
+    t.equal(partial.length, 10, 'early break mid-batch exits cleanly and releases statement');
   });
 });

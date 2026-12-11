@@ -21,8 +21,11 @@ export interface PostgresStatementHost {
     params?: DbValue[],
     statement?: string,
     positional?: boolean,
-  ): Promise<{ rows: DbRow[]; changes: number; command?: string }>;
+    cachedFields?: RowField[] | null,
+  ): Promise<{ rows: DbRow[]; changes: number; command?: string; fields?: RowField[] }>;
   _describe(query: string, statement?: string): Promise<RowField[]>;
+  _allocateStatementName?(): string;
+  _closeStatement?(name: string): void;
 }
 
 /**
@@ -91,7 +94,11 @@ export interface PostgresColumn {
 export class PostgresStatement {
   readonly #db: PostgresStatementHost;
   readonly #sql: string;
-  readonly #name: string;
+  readonly #explicitName: boolean;
+  #name: string;
+  #prepared = false;
+  #execCount = 0;
+  #fields: RowField[] | null = null;
   #finalized = false;
 
   /**
@@ -103,6 +110,52 @@ export class PostgresStatement {
     this.#db = db;
     this.#sql = sql;
     this.#name = name;
+    this.#explicitName = name !== '';
+  }
+
+  async #exec(
+    params: DbValue[],
+    positional: boolean,
+  ): Promise<{ rows: DbRow[]; changes: number; command?: string }> {
+    this.#execCount++;
+    // Keep one-shot `db.prepare(sql).get()` calls unnamed so they leave no
+    // server-side statement behind; promote reused statements on the 2nd call.
+    if (
+      !this.#finalized &&
+      !this.#prepared &&
+      this.#name === '' &&
+      this.#execCount >= 2 &&
+      typeof this.#db._allocateStatementName === 'function'
+    ) {
+      this.#name = this.#db._allocateStatementName();
+    }
+    const useCached = this.#prepared && this.#name !== '';
+    try {
+      const result = await this.#db._execute(
+        this.#sql,
+        params,
+        this.#name,
+        positional,
+        useCached ? this.#fields : undefined,
+      );
+      if (!this.#finalized && this.#name !== '' && !this.#prepared) {
+        this.#prepared = true;
+        this.#fields = result.fields ?? null;
+      } else if (result.fields && result.fields.length > 0) {
+        this.#fields = result.fields;
+      }
+      return result;
+    } catch (err) {
+      if (this.#prepared) {
+        this.#prepared = false;
+        this.#fields = null;
+        if (!this.#explicitName && this.#name !== '') {
+          this.#db._closeStatement?.(this.#name);
+          this.#name = '';
+        }
+      }
+      throw err;
+    }
   }
 
   /**
@@ -110,7 +163,7 @@ export class PostgresStatement {
    * command tag, discarding any returned rows.
    */
   run(...params: DbValue[]): Promise<PostgresQueryResult> {
-    return this.#db._execute(this.#sql, params, this.#name).then((result) => ({
+    return this.#exec(params, false).then((result) => ({
       changes: result.changes,
       ...(result.command !== undefined ? { command: result.command } : {}),
     }));
@@ -121,7 +174,7 @@ export class PostgresStatement {
    * `undefined` when the query produces none.
    */
   get(...params: DbValue[]): Promise<DbRow | undefined> {
-    return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows[0]);
+    return this.#exec(params, false).then((result) => result.rows[0]);
   }
 
   /**
@@ -132,7 +185,10 @@ export class PostgresStatement {
    * by OID, not by name. Costs one round trip.
    */
   async columns(): Promise<PostgresColumn[]> {
-    const fields = await this.#db._describe(this.#sql, this.#name);
+    const fields =
+      this.#prepared && this.#fields !== null
+        ? this.#fields
+        : await this.#db._describe(this.#sql, this.#name);
     return fields.map((field) => ({
       name: field.name,
       declaredType: null,
@@ -143,7 +199,7 @@ export class PostgresStatement {
 
   /** Executes the statement and resolves with every returned row. */
   all(...params: DbValue[]): Promise<DbRow[]> {
-    return this.#db._execute(this.#sql, params, this.#name).then((result) => result.rows);
+    return this.#exec(params, false).then((result) => result.rows);
   }
 
   /**
@@ -152,9 +208,7 @@ export class PostgresStatement {
    * value.
    */
   values(...params: DbValue[]): Promise<DbValue[][]> {
-    return this.#db
-      ._execute(this.#sql, params, this.#name, true)
-      .then((result) => result.rows as unknown as DbValue[][]);
+    return this.#exec(params, true).then((result) => result.rows as unknown as DbValue[][]);
   }
 
   /**
@@ -184,6 +238,12 @@ export class PostgresStatement {
    */
   finalize(): void {
     this.#finalized = true;
+    if (this.#prepared && !this.#explicitName && this.#name !== '') {
+      this.#db._closeStatement?.(this.#name);
+    }
+    this.#prepared = false;
+    this.#fields = null;
+    if (!this.#explicitName) this.#name = '';
   }
 
   /**

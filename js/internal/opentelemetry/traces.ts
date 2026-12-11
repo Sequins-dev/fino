@@ -262,25 +262,35 @@ export class Span {
     const spanName = requireNonEmptyName('span', name);
     this.#tracer = tracer;
     this.#name = spanName;
-    this.#traceId = (options.traceId || parentContext?.traceId || randomHex(32)).toLowerCase();
-    this.#spanId = randomHex(16).toLowerCase();
+    const rawTraceId = options.traceId || parentContext?.traceId;
+    this.#traceId = rawTraceId ? rawTraceId.toLowerCase() : randomHex(32);
+    this.#spanId = randomHex(16);
     this.#parentSpanId =
       options.parentSpanId === undefined ? parentContext?.spanId || null : options.parentSpanId;
     this.#startTimeUnixNano = nowUnixNano();
     this.#ended = false;
     this.#kind = options.kind || 'internal';
-    this.#tracer.publishTrace('start', {
-      schemaVersion: OTEL_SCHEMA_VERSION,
-      operation: this.#name,
-      traceId: this.#traceId,
-      spanId: this.#spanId,
-      parentSpanId: this.#parentSpanId,
-      timeUnixNano: this.#startTimeUnixNano,
-      attributes: { ...(options.attributes || {}) },
-      kind: this.#kind,
-    });
-    if (Array.isArray(options.links)) {
-      for (const link of options.links) this.addLink(link, link.attributes || {});
+    if (tracer._hasSubscribers('start')) {
+      tracer.publishTrace('start', {
+        schemaVersion: OTEL_SCHEMA_VERSION,
+        operation: this.#name,
+        traceId: this.#traceId,
+        spanId: this.#spanId,
+        parentSpanId: this.#parentSpanId,
+        timeUnixNano: this.#startTimeUnixNano,
+        attributes: options.attributes ? { ...options.attributes } : {},
+        kind: this.#kind,
+      });
+    }
+    if (
+      Array.isArray(options.links) &&
+      options.links.length > 0 &&
+      tracer._hasSubscribers('link')
+    ) {
+      for (let i = 0; i < options.links.length; i++) {
+        const link = options.links[i]!;
+        this.addLink(link, link.attributes);
+      }
     }
   }
   /**
@@ -346,7 +356,7 @@ export class Span {
    * ```
    */
   setAttribute(key: string, value: unknown): this {
-    if (this.#ended) return this;
+    if (this.#ended || !this.#tracer._hasSubscribers('attribute')) return this;
     this.#publishMutation('attribute', {
       timeUnixNano: nowUnixNano(),
       attributeKey: key,
@@ -368,8 +378,12 @@ export class Span {
    * ```
    */
   setAttributes(attributes: Attributes): this {
-    if (this.#ended) return this;
-    for (const [key, value] of Object.entries(attributes || {})) this.setAttribute(key, value);
+    if (this.#ended || !attributes || !this.#tracer._hasSubscribers('attribute')) return this;
+    for (const key in attributes) {
+      if (Object.prototype.hasOwnProperty.call(attributes, key)) {
+        this.setAttribute(key, attributes[key]);
+      }
+    }
     return this;
   }
   /**
@@ -385,14 +399,15 @@ export class Span {
    * span.addEvent('cache.miss', { 'cache.key': 'user:42' });
    * ```
    */
-  addEvent(name: string, attributes: Attributes = {}, timeUnixNano: number = nowUnixNano()): this {
-    if (this.#ended) return this;
+  addEvent(name: string, attributes?: Attributes, timeUnixNano?: number): this {
+    if (this.#ended || !this.#tracer._hasSubscribers('event')) return this;
+    const ts = timeUnixNano ?? nowUnixNano();
     this.#publishMutation('event', {
-      timeUnixNano,
+      timeUnixNano: ts,
       event: {
         name,
-        attributes: { ...attributes },
-        timeUnixNano,
+        attributes: attributes ? { ...attributes } : {},
+        timeUnixNano: ts,
       },
     });
     return this;
@@ -414,15 +429,15 @@ export class Span {
    * );
    * ```
    */
-  addLink(linkContext: SpanLinkContext, attributes: Attributes = {}): this {
-    if (this.#ended) return this;
+  addLink(linkContext: SpanLinkContext, attributes?: Attributes): this {
+    if (this.#ended || !this.#tracer._hasSubscribers('link')) return this;
     this.#publishMutation('link', {
       timeUnixNano: nowUnixNano(),
       link: {
         traceId: linkContext.traceId,
         spanId: linkContext.spanId,
         traceState: linkContext.traceState,
-        attributes: { ...attributes },
+        attributes: attributes ? { ...attributes } : {},
         flags: linkContext.flags ?? 1,
       },
     });
@@ -442,7 +457,7 @@ export class Span {
    * ```
    */
   setStatus(status: SpanStatus | null): this {
-    if (this.#ended) return this;
+    if (this.#ended || !this.#tracer._hasSubscribers('status')) return this;
     this.#publishMutation('status', {
       timeUnixNano: nowUnixNano(),
       status: status ? { ...status } : null,
@@ -469,19 +484,27 @@ export class Span {
    * }
    * ```
    */
-  recordException(error: unknown, attributes: Attributes = {}): this {
+  recordException(error: unknown, attributes?: Attributes): this {
     if (this.#ended) return this;
+    const hasStatus = this.#tracer._hasSubscribers('status');
+    const hasEvent = this.#tracer._hasSubscribers('event');
+    if (!hasStatus && !hasEvent) return this;
     const err = error instanceof Error ? error : new Error(String(error));
-    this.setStatus({
-      code: 'ERROR',
-      message: err.message,
-    });
-    return this.addEvent('exception', {
-      'exception.type': err.name,
-      'exception.message': err.message,
-      ...(err.stack ? { 'exception.stacktrace': err.stack } : {}),
-      ...attributes,
-    });
+    if (hasStatus) {
+      this.setStatus({
+        code: 'ERROR',
+        message: err.message,
+      });
+    }
+    if (hasEvent) {
+      this.addEvent('exception', {
+        'exception.type': err.name,
+        'exception.message': err.message,
+        ...(err.stack ? { 'exception.stacktrace': err.stack } : {}),
+        ...(attributes || {}),
+      });
+    }
+    return this;
   }
   /**
    * Renames the span, publishing a `rename` record and updating the local name.
@@ -499,10 +522,12 @@ export class Span {
   updateName(name: string): this {
     if (this.#ended) return this;
     const nextName = requireNonEmptyName('span', name);
-    this.#publishMutation('rename', {
-      timeUnixNano: nowUnixNano(),
-      nextOperation: nextName,
-    });
+    if (this.#tracer._hasSubscribers('rename')) {
+      this.#publishMutation('rename', {
+        timeUnixNano: nowUnixNano(),
+        nextOperation: nextName,
+      });
+    }
     this.#name = nextName;
     return this;
   }
@@ -541,11 +566,18 @@ export class Span {
   end(options: SpanEndOptions = {}): void {
     if (this.#ended) return;
     this.#ended = true;
+    const tracer = this.#tracer;
+    const hasAttrs = Boolean(options.attributes) && tracer._hasSubscribers('attribute');
+    const hasStatus = Boolean(options.status) && tracer._hasSubscribers('status');
+    const hasEnd = tracer._hasSubscribers('end');
+    if (!hasAttrs && !hasStatus && !hasEnd) return;
     const endTimeUnixNano = nowUnixNano();
     // Publish attribute/status mutations using the end time so they don't post-date the span end.
-    if (options.attributes) {
-      for (const [key, value] of Object.entries(options.attributes)) {
-        this.#tracer.publishTrace('attribute', {
+    if (hasAttrs) {
+      const attrs = options.attributes!;
+      for (const key in attrs) {
+        if (!Object.prototype.hasOwnProperty.call(attrs, key)) continue;
+        tracer.publishTrace('attribute', {
           schemaVersion: OTEL_SCHEMA_VERSION,
           operation: this.#name,
           traceId: this.#traceId,
@@ -554,12 +586,12 @@ export class Span {
           kind: this.#kind,
           timeUnixNano: endTimeUnixNano,
           attributeKey: key,
-          attributeValue: value,
+          attributeValue: attrs[key],
         });
       }
     }
-    if (options.status) {
-      this.#tracer.publishTrace('status', {
+    if (hasStatus) {
+      tracer.publishTrace('status', {
         schemaVersion: OTEL_SCHEMA_VERSION,
         operation: this.#name,
         traceId: this.#traceId,
@@ -567,19 +599,21 @@ export class Span {
         parentSpanId: this.#parentSpanId,
         kind: this.#kind,
         timeUnixNano: endTimeUnixNano,
-        status: { ...options.status },
+        status: { ...options.status! },
       });
     }
-    this.#tracer.publishTrace('end', {
-      schemaVersion: OTEL_SCHEMA_VERSION,
-      operation: this.#name,
-      traceId: this.#traceId,
-      spanId: this.#spanId,
-      parentSpanId: this.#parentSpanId,
-      timeUnixNano: endTimeUnixNano,
-      startTimeUnixNano: this.#startTimeUnixNano,
-      kind: this.#kind,
-    });
+    if (hasEnd) {
+      tracer.publishTrace('end', {
+        schemaVersion: OTEL_SCHEMA_VERSION,
+        operation: this.#name,
+        traceId: this.#traceId,
+        spanId: this.#spanId,
+        parentSpanId: this.#parentSpanId,
+        timeUnixNano: endTimeUnixNano,
+        startTimeUnixNano: this.#startTimeUnixNano,
+        kind: this.#kind,
+      });
+    }
   }
 }
 /**
@@ -670,16 +704,38 @@ export class Tracer {
    * });
    * ```
    */
+  /** @internal Returns true if any topic for `kind` currently has subscribers. */
+  _hasSubscribers(
+    kind: 'start' | 'end' | 'event' | 'attribute' | 'link' | 'status' | 'rename',
+  ): boolean {
+    const targets = this.#topics[kind];
+    for (let i = 0; i < targets.length; i++) {
+      if (targets[i]!.hasSubscribers) return true;
+    }
+    return false;
+  }
   publishTrace(
     kind: 'start' | 'end' | 'event' | 'attribute' | 'link' | 'status' | 'rename',
     payload: SpanRecord & Record<string, unknown>,
   ): void {
+    const targets = this.#topics[kind];
+    let hasSub = false;
+    for (let i = 0; i < targets.length; i++) {
+      if (targets[i]!.hasSubscribers) {
+        hasSub = true;
+        break;
+      }
+    }
+    if (!hasSub) return;
     const record = {
       ...payload,
       scope: { ...this.#scope },
       resource: this.#provider.resource,
     };
-    for (const target of this.#topics[kind]) target.publish(record);
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i]!;
+      if (target.hasSubscribers) target.publish(record);
+    }
   }
   /**
    * Starts a new span in this tracer's scope, publishing its `start` record immediately.

@@ -530,31 +530,53 @@ export function parse(
 ): Record<string, TomlValue> {
   return new TomlParser(input, options).parse();
 }
-// Per-table metadata to track explicit definition (for duplicate-table detection)
-const _DEFINED = Symbol('defined');
-const _ARRAY = Symbol('array');
-const _IMPLICIT = Symbol('implicit');
-type TableMeta = {
-  [_DEFINED]?: boolean;
-  [_ARRAY]?: boolean;
-  [_IMPLICIT]?: boolean;
-};
-type TomlTable = Record<string, TomlValue> & TableMeta;
+type TomlTable = Record<string, TomlValue>;
 function createTable(): TomlTable {
   return {};
 }
-function setMeta<T extends object>(target: T, key: symbol, value: boolean): void {
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    configurable: true,
-    enumerable: false,
-  });
+function _isBareKeyChar(c: number): boolean {
+  return (
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 45
+  );
+}
+function _isNotNewline(c: number): boolean {
+  return c !== 10 && c !== 13;
+}
+function _isBasicStringSpan(c: number): boolean {
+  return c !== 34 && c !== 92 && c !== 10 && c !== 13;
+}
+function _isLiteralStringSpan(c: number): boolean {
+  return c !== 39 && c !== 10 && c !== 13;
+}
+function _isMultilineBasicSpan(c: number): boolean {
+  return c !== 34 && c !== 92;
+}
+function _isMultilineLiteralSpan(c: number): boolean {
+  return c !== 39;
+}
+function _isNumberOrDateChar(c: number): boolean {
+  return (
+    (c >= 48 && c <= 57) || // 0-9
+    (c >= 97 && c <= 102) || // a-f
+    (c >= 65 && c <= 70) || // A-F
+    c === 111 || // o
+    c === 120 || // x
+    c === 95 || // _
+    c === 43 || // +
+    c === 45 || // -
+    c === 46 || // .
+    c === 58 || // :
+    c === 84 || // T
+    c === 90 // Z
+  );
 }
 class TomlParser {
   #sc: Scanner;
   #opts: TomlParseOptions;
   #root: TomlTable = createTable();
+  #defined = new WeakSet<object>();
+  #arrays = new WeakSet<object>();
+  #implicit = new WeakSet<object>();
   constructor(src: string | Uint8Array, opts: TomlParseOptions) {
     this.#opts = opts;
     this.#sc = new Scanner(src, {
@@ -566,29 +588,29 @@ class TomlParser {
     let current: TomlTable = this.#root;
     const sc = this.#sc;
     while (!sc.done) {
-      this.#skipWs();
+      sc.skipSpaceTab();
       if (sc.done) break;
-      const ch = sc.peek();
-      if (ch === '#') {
+      const ch = sc.peekCode();
+      if (ch === 35) {
         this.#skipComment();
         continue;
       }
-      if (ch === '[') {
+      if (ch === 91) {
         sc.eat();
         const isArray = sc.eatChar('[');
         const keys = this.#parseKeyPath();
         sc.expect(']');
         if (isArray) sc.expect(']');
-        this.#skipWs();
-        if (!sc.done && sc.peek() !== '#') {
-          if (sc.peek() !== '\n' && sc.peek() !== '\r')
-            throw sc.error('expected newline after table header');
+        sc.skipSpaceTab();
+        if (!sc.done && sc.peekCode() !== 35) {
+          const next = sc.peekCode();
+          if (next !== 10 && next !== 13) throw sc.error('expected newline after table header');
         }
         this.#skipComment();
         current = this.#resolveTable(this.#root, keys, isArray);
         continue;
       }
-      if (ch === '\n' || ch === '\r') {
+      if (ch === 10 || ch === 13) {
         sc.eat();
         continue;
       }
@@ -599,33 +621,26 @@ class TomlParser {
       sc.skipSpaceTab();
       const val = this.#parseValue();
       sc.skipSpaceTab();
-      if (!sc.done && sc.peek() !== '#' && sc.peek() !== '\n' && sc.peek() !== '\r') {
-        throw sc.error('expected newline or comment after value');
+      if (!sc.done) {
+        const next = sc.peekCode();
+        if (next !== 35 && next !== 10 && next !== 13) {
+          throw sc.error('expected newline or comment after value');
+        }
       }
       this.#skipComment();
       this.#setKey(current, keys, val);
     }
-    return stripMeta(this.#root) as Record<string, TomlValue>;
-  }
-  #skipWs() {
-    while (!this.#sc.done) {
-      const c = this.#sc.peek();
-      if (c === ' ' || c === '	') {
-        this.#sc.eat();
-        continue;
-      }
-      break;
-    }
+    return this.#root;
   }
   #skipComment() {
     const sc = this.#sc;
     sc.skipSpaceTab();
-    if (!sc.done && sc.peek() === '#') {
-      while (!sc.done && sc.peek() !== '\n' && sc.peek() !== '\r') sc.eat();
+    if (!sc.done && sc.peekCode() === 35) {
+      sc.skipWhile(_isNotNewline);
     }
     if (!sc.done) {
-      if (sc.peek() === '\r') sc.eat();
-      if (!sc.done && sc.peek() === '\n') sc.eat();
+      if (sc.peekCode() === 13) sc.eat();
+      if (!sc.done && sc.peekCode() === 10) sc.eat();
     }
   }
   #parseKeyPath(): string[] {
@@ -640,18 +655,11 @@ class TomlParser {
   #parseKey(): string {
     const sc = this.#sc;
     sc.skipSpaceTab();
-    const ch = sc.peek();
-    if (ch === '"') return this.#parseBasicString();
-    if (ch === "'") return this.#parseLiteralString();
+    const ch = sc.peekCode();
+    if (ch === 34) return this.#parseBasicString();
+    if (ch === 39) return this.#parseLiteralString();
     // bare key: a-z A-Z 0-9 - _
-    const k = sc.eatWhile(
-      (c) =>
-        (c >= 97 && c <= 122) ||
-        (c >= 65 && c <= 90) ||
-        (c >= 48 && c <= 57) ||
-        c === 95 ||
-        c === 45,
-    );
+    const k = sc.eatWhile(_isBareKeyChar);
     if (k === '') throw sc.error('expected key');
     sc.skipSpaceTab();
     return k;
@@ -713,16 +721,19 @@ class TomlParser {
     sc.expect('"');
     let s = '';
     while (!sc.done) {
-      const ch = sc.peek();
-      if (ch === '"') {
+      const span = sc.eatWhile(_isBasicStringSpan);
+      if (span) s = s === '' ? span : s + span;
+      if (sc.done) break;
+      const ch = sc.peekCode();
+      if (ch === 34) {
         sc.eat();
         return s;
       }
-      if (ch === '\\') {
+      if (ch === 92) {
         s += this.#parseEscape();
         continue;
       }
-      if (ch === '\n' || ch === '\r') throw sc.error('newline not allowed in basic string');
+      if (ch === 10 || ch === 13) throw sc.error('newline not allowed in basic string');
       s += sc.eat();
     }
     throw sc.error('unterminated string');
@@ -730,37 +741,34 @@ class TomlParser {
   #parseLiteralString(): string {
     const sc = this.#sc;
     sc.expect("'");
-    let s = '';
-    while (!sc.done) {
-      const ch = sc.peek();
-      if (ch === "'") {
-        sc.eat();
-        return s;
-      }
-      if (ch === '\n' || ch === '\r') throw sc.error('newline not allowed in literal string');
-      s += sc.eat();
+    const s = sc.eatWhile(_isLiteralStringSpan);
+    if (sc.done) throw sc.error('unterminated literal string');
+    const ch = sc.peekCode();
+    if (ch === 39) {
+      sc.eat();
+      return s;
     }
-    throw sc.error('unterminated literal string');
+    throw sc.error('newline not allowed in literal string');
   }
   #parseMultilineBasicString(): string {
     const sc = this.#sc;
     sc.match('"""');
     // Skip leading newline
-    if (sc.peek() === '\r') sc.eat();
-    if (sc.peek() === '\n') sc.eat();
+    if (sc.peekCode() === 13) sc.eat();
+    if (sc.peekCode() === 10) sc.eat();
     let s = '';
     while (!sc.done) {
+      const span = sc.eatWhile(_isMultilineBasicSpan);
+      if (span) s = s === '' ? span : s + span;
+      if (sc.done) break;
       if (sc.match('"""')) return s;
-      const ch = sc.peek();
-      if (ch === '\\') {
+      const ch = sc.peekCode();
+      if (ch === 92) {
         // Line-ending backslash: skip whitespace
         sc.eat();
-        if (sc.peek() === '\n' || sc.peek() === '\r') {
-          while (
-            !sc.done &&
-            (sc.peek() === '\n' || sc.peek() === '\r' || sc.peek() === ' ' || sc.peek() === '	')
-          )
-            sc.eat();
+        const next = sc.peekCode();
+        if (next === 10 || next === 13) {
+          sc.skipWhitespace();
           continue;
         }
         s += this.#parseEscapeChar(sc.eat());
@@ -773,10 +781,13 @@ class TomlParser {
   #parseMultilineLiteralString(): string {
     const sc = this.#sc;
     sc.match("'''");
-    if (sc.peek() === '\r') sc.eat();
-    if (sc.peek() === '\n') sc.eat();
+    if (sc.peekCode() === 13) sc.eat();
+    if (sc.peekCode() === 10) sc.eat();
     let s = '';
     while (!sc.done) {
+      const span = sc.eatWhile(_isMultilineLiteralSpan);
+      if (span) s = s === '' ? span : s + span;
+      if (sc.done) break;
       if (sc.match("'''")) return s;
       s += sc.eat();
     }
@@ -869,7 +880,7 @@ class TomlParser {
   #parseNumberOrDate(): TomlValue {
     const sc = this.#sc;
     // Collect the token (consume sign, digits, separators, letters)
-    const raw = sc.eatWhile((c) => /[0-9a-fA-Fox_+\-.:TZ]/.test(String.fromCharCode(c)));
+    const raw = sc.eatWhile(_isNumberOrDateChar);
     if (raw === '') throw sc.error('expected value');
     // --- Datetime detection ---
     if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return this.#parseDate(raw);
@@ -967,7 +978,7 @@ class TomlParser {
       const k = keys[i]!;
       if (!(k in t)) {
         const sub: TomlTable = createTable();
-        setMeta(sub, _IMPLICIT, true);
+        this.#implicit.add(sub);
         t[k] = sub;
       }
       const next = t[k];
@@ -982,12 +993,10 @@ class TomlParser {
     const last = keys[keys.length - 1]!;
     if (isArray) {
       if (!(last in t)) {
-        const arr: TomlTable[] & {
-          [_ARRAY]?: boolean;
-        } = [];
-        setMeta(arr, _ARRAY, true);
+        const arr: TomlTable[] = [];
+        this.#arrays.add(arr);
         t[last] = arr as unknown as TomlValue;
-      } else if (!Array.isArray(t[last]) || !(t[last] as unknown as TomlTable)[_ARRAY]) {
+      } else if (!Array.isArray(t[last]) || !this.#arrays.has(t[last])) {
         throw this.#sc.error(`key '${last}' is not an array of tables`);
       }
       const arr = t[last] as TomlTable[];
@@ -998,16 +1007,16 @@ class TomlParser {
     // Standard table
     if (!(last in t)) {
       const sub: TomlTable = createTable();
-      setMeta(sub, _DEFINED, true);
+      this.#defined.add(sub);
       t[last] = sub;
       return sub;
     }
     const existing = t[last] as TomlTable;
-    if (existing[_DEFINED] && !existing[_IMPLICIT]) {
+    if (this.#defined.has(existing) && !this.#implicit.has(existing)) {
       throw this.#sc.error(`duplicate table '${last}'`);
     }
-    setMeta(existing, _IMPLICIT, false);
-    setMeta(existing, _DEFINED, true);
+    this.#implicit.delete(existing);
+    this.#defined.add(existing);
     return existing;
   }
   #setKey(t: TomlTable, keys: string[], val: TomlValue): void {
@@ -1016,7 +1025,7 @@ class TomlParser {
       const k = keys[i]!;
       if (!(k in cur)) {
         const sub: TomlTable = createTable();
-        setMeta(sub, _IMPLICIT, true);
+        this.#implicit.add(sub);
         cur[k] = sub;
       }
       const next = cur[k];
@@ -1133,24 +1142,6 @@ class TomlStringifier {
     }
     return String(v);
   }
-}
-function stripMeta(value: TomlValue): TomlValue {
-  if (Array.isArray(value)) {
-    delete (value as unknown as TableMeta)[_ARRAY];
-    for (let i = 0; i < value.length; i++) value[i] = stripMeta(value[i]!);
-    return value;
-  }
-  if (value && typeof value === 'object' && !_isDateLike(value)) {
-    delete (value as TableMeta)[_DEFINED];
-    delete (value as TableMeta)[_ARRAY];
-    delete (value as TableMeta)[_IMPLICIT];
-    for (const key of Object.keys(value as Record<string, TomlValue>)) {
-      (value as Record<string, TomlValue>)[key] = stripMeta(
-        (value as Record<string, TomlValue>)[key]!,
-      );
-    }
-  }
-  return value;
 }
 function _isDateLike(v: unknown): boolean {
   return (

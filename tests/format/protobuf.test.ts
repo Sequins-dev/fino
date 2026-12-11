@@ -265,4 +265,55 @@ describe('fino:format/protobuf validation', () => {
       (err) => err instanceof ProtobufError && /recursion depth/i.test(err.message),
     );
   });
+
+  it('handles high field numbers (>64), packed fixed-width/varint arrays, multi-byte bools, and truncated packed fields', (t) => {
+    interface HighAndPacked {
+      highStr: string;
+      fixed32s: number[];
+      doubles: number[];
+      sint32s: number[];
+      flag: boolean;
+    }
+    const Codec = defineMessage<HighAndPacked>({
+      highStr: { number: 200, type: 'string' },
+      fixed32s: { number: 2, type: 'fixed32', repeated: true },
+      doubles: { number: 3, type: 'double', repeated: true },
+      sint32s: { number: 4, type: 'sint32', repeated: true },
+      flag: { number: 5, type: 'bool' },
+    });
+    const value: HighAndPacked = {
+      highStr: 'hello-ascii-and-é😀',
+      fixed32s: [0, 1, 0xdeadbeef],
+      doubles: [-1.5, 0, 3.25],
+      sint32s: [0, -1, 1, -1000, 1000],
+      flag: true,
+    };
+    const encoded = Codec.encode(value);
+    t.deepEqual(Codec.decode(encoded), value, 'high field numbers and packed fields round-trip');
+
+    // Multi-byte varint encoding for bool (field 5, wireType 0 => 0x28; varint 0x80 0x01 = 128 => true; 0x80 0x00 = 0 => false)
+    t.equal(
+      Codec.decode(new Uint8Array([0x28, 0x80, 0x01])).flag,
+      true,
+      'non-zero multi-byte varint bool is true',
+    );
+    t.equal(
+      Codec.decode(new Uint8Array([0x28, 0x80, 0x00])).flag,
+      false,
+      'zero multi-byte varint bool is false',
+    );
+
+    // Truncated packed fixed32 field (field 2, wireType 2 => 0x12, length 3 is not a multiple of 4)
+    t.throws(
+      () => Codec.decode(new Uint8Array([0x12, 0x03, 0x01, 0x02, 0x03])),
+      ProtobufError,
+      'rejects truncated packed fixed32 payload',
+    );
+    // Packed field claiming more bytes than remaining buffer
+    t.throws(
+      () => Codec.decode(new Uint8Array([0x22, 0x05, 0x01, 0x02])),
+      ProtobufError,
+      'rejects packed varint exceeding buffer',
+    );
+  });
 });

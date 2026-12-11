@@ -465,14 +465,23 @@ function lowerNode(
         `mapRenderTargetLowering('${type}', '${target}', …), or lower the component that emits it.`,
     );
   }
-  let changed = false;
-  const children = node.children.map((child) => {
-    if (typeof child === 'string') return child;
+  const rawChildren = node.children;
+  let nextChildren: NormalizedChild[] | null = null;
+  for (let i = 0; i < rawChildren.length; i++) {
+    const child = rawChildren[i]!;
+    if (typeof child === 'string') {
+      if (nextChildren !== null) nextChildren.push(child);
+      continue;
+    }
     const lowered = lowerNode(child, target, spec, 0);
-    if (lowered !== child) changed = true;
-    return lowered;
-  });
-  return changed ? { ...node, children } : node;
+    if (lowered !== child) {
+      if (nextChildren === null) nextChildren = rawChildren.slice(0, i);
+      nextChildren.push(lowered);
+    } else if (nextChildren !== null) {
+      nextChildren.push(child);
+    }
+  }
+  return nextChildren !== null ? { ...node, children: nextChildren } : node;
 }
 /**
  * Host adapter consumed by `createRenderer()`.

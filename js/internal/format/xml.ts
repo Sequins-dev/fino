@@ -235,55 +235,62 @@ export class XmlParser {
   #parseStartTag() {
     const sc = this.#sc;
     const useNs = this.#opts.namespaces !== false;
-    const nsFrame: Record<string, string> = {};
-    const name = sc.eatWhile((c) => !_isXmlSpace(c) && c !== 47 && c !== 62);
+    const name = sc.eatWhile(_isXmlNameTokenChar);
     if (!name) throw sc.error('expected element name');
     this.#validateName(name);
     if (useNs) this.#validateQName(name);
     const attrs: Record<string, string> = {};
-    const rawAttrs: Record<string, string> = {};
-    const rawAttrNames = new Set<string>();
+    let nsFrame: Record<string, string> | null = null;
+    let rawAttrs: Record<string, string> | null = null;
+    let rawAttrNames: Set<string> | null = null;
     // Parse attributes
     while (!sc.done) {
       sc.skipWhitespace();
-      const ch = sc.peek();
-      if (ch === '/' || ch === '>') break;
-      const aname = sc.eatWhile((c) => c !== 61 && !_isXmlSpace(c) && c !== 47 && c !== 62);
+      const ch = sc.peekCode();
+      if (ch === 47 || ch === 62) break;
+      const aname = sc.eatWhile(_isXmlAttrNameChar);
       if (!aname) break;
       this.#validateName(aname);
-      if (useNs && aname !== 'xmlns' && !aname.startsWith('xmlns:')) this.#validateQName(aname);
+      const isXmlns = useNs && (aname === 'xmlns' || aname.startsWith('xmlns:'));
+      if (useNs && !isXmlns) this.#validateQName(aname);
+      if (rawAttrNames === null) rawAttrNames = new Set();
       if (rawAttrNames.has(aname)) throw sc.error(`duplicate attribute: ${aname}`);
       rawAttrNames.add(aname);
       sc.skipWhitespace();
       sc.expect('=');
       sc.skipWhitespace();
-      const q = sc.eat();
-      if (q !== '"' && q !== "'") throw sc.error('expected quote for attribute value');
-      let val = '';
-      while (!sc.done && sc.peek() !== q) {
-        val += this.#parseAttrChar(sc, q);
-      }
-      sc.expect(q);
+      const qCode = sc.peekCode();
+      if (qCode !== 34 && qCode !== 39) throw sc.error('expected quote for attribute value');
+      sc.eat();
+      const val = this.#parseAttrValue(qCode);
+      sc.expect(qCode === 34 ? '"' : "'");
+      if (rawAttrs === null) rawAttrs = {};
       rawAttrs[aname] = val;
-      if (useNs && aname === 'xmlns') nsFrame[''] = val;
-      else if (useNs && aname.startsWith('xmlns:')) {
-        const nsPrefix = aname.slice(6);
-        this.#validateNCName(nsPrefix);
-        if (val === '') throw sc.error(`prefix undeclaring is not allowed: ${nsPrefix}`);
-        nsFrame[nsPrefix] = val;
+      if (isXmlns) {
+        if (nsFrame === null) nsFrame = {};
+        if (aname === 'xmlns') {
+          nsFrame[''] = val;
+        } else {
+          const nsPrefix = aname.slice(6);
+          this.#validateNCName(nsPrefix);
+          if (val === '') throw sc.error(`prefix undeclaring is not allowed: ${nsPrefix}`);
+          nsFrame[nsPrefix] = val;
+        }
       }
     }
     const selfClose = sc.eatChar('/');
     sc.expect('>');
-    if (useNs) this.#validateNamespaceDeclarations(nsFrame);
+    if (useNs && nsFrame !== null) this.#validateNamespaceDeclarations(nsFrame);
     // Build namespace map. Every element with content owns exactly one stack
     // frame (the parent's map, shared, when it declares nothing) so the end
     // tag's pop removes only that element's scope, never an ancestor's.
     const parentNs = this.#nsStack[this.#nsStack.length - 1]!;
-    const nsMap = useNs && Object.keys(nsFrame).length > 0 ? { ...parentNs, ...nsFrame } : parentNs;
+    const nsMap = useNs && nsFrame !== null ? { ...parentNs, ...nsFrame } : parentNs;
     if (useNs && !selfClose) this.#nsStack.push(nsMap);
     // Resolve element namespace
-    const [elemPrefix, localName] = _splitName(name);
+    const colonIdx = name.indexOf(':');
+    const elemPrefix = colonIdx === -1 ? null : name.slice(0, colonIdx);
+    const localName = colonIdx === -1 ? name : name.slice(colonIdx + 1);
     const ns = useNs ? (elemPrefix ? (nsMap[elemPrefix] ?? null) : (nsMap[''] ?? null)) : null;
     if (useNs && elemPrefix) {
       if (elemPrefix === 'xmlns')
@@ -291,22 +298,28 @@ export class XmlParser {
       if (ns === null) throw sc.error(`unbound namespace prefix: ${elemPrefix}`);
     }
     // Resolve attribute namespaces and populate attrs
-    const expandedAttrs = new Set<string>();
-    for (const [aname, val] of Object.entries(rawAttrs)) {
-      if (useNs && (aname === 'xmlns' || aname.startsWith('xmlns:'))) continue;
-      if (useNs) {
-        const [attrPrefix, attrLocal] = _splitName(aname);
-        const attrNs = attrPrefix ? (nsMap[attrPrefix] ?? null) : null;
-        if (attrPrefix) {
-          if (attrNs === null) throw sc.error(`unbound namespace prefix: ${attrPrefix}`);
-          if (attrPrefix === 'xmlns')
-            throw sc.error('reserved namespace prefix used as attribute name: xmlns');
+    if (rawAttrs !== null) {
+      let expandedAttrs: Set<string> | null = null;
+      for (const aname in rawAttrs) {
+        const val = rawAttrs[aname]!;
+        if (useNs && (aname === 'xmlns' || aname.startsWith('xmlns:'))) continue;
+        if (useNs) {
+          const aColon = aname.indexOf(':');
+          const attrPrefix = aColon === -1 ? null : aname.slice(0, aColon);
+          const attrLocal = aColon === -1 ? aname : aname.slice(aColon + 1);
+          const attrNs = attrPrefix ? (nsMap[attrPrefix] ?? null) : null;
+          if (attrPrefix) {
+            if (attrNs === null) throw sc.error(`unbound namespace prefix: ${attrPrefix}`);
+            if (attrPrefix === 'xmlns')
+              throw sc.error('reserved namespace prefix used as attribute name: xmlns');
+          }
+          if (expandedAttrs === null) expandedAttrs = new Set();
+          const expandedName = `${attrNs ?? ''}\u0000${attrLocal}`;
+          if (expandedAttrs.has(expandedName)) throw sc.error(`duplicate attribute: ${aname}`);
+          expandedAttrs.add(expandedName);
         }
-        const expandedName = `${attrNs ?? ''}\u0000${attrLocal}`;
-        if (expandedAttrs.has(expandedName)) throw sc.error(`duplicate attribute: ${aname}`);
-        expandedAttrs.add(expandedName);
+        attrs[aname] = val;
       }
-      attrs[aname] = val;
     }
     return {
       rawName: name,
@@ -379,21 +392,47 @@ export class XmlParser {
   #parseCharData(): string {
     const sc = this.#sc;
     let s = '';
-    while (!sc.done && sc.peek() !== '<') {
-      if (sc.peek() === '&') {
+    while (!sc.done) {
+      const span = sc.eatWhile(_isPlainCharData);
+      if (span) s = s === '' ? span : s + span;
+      if (sc.done) break;
+      const c = sc.peekCode();
+      if (c === 60) break; // '<'
+      if (c === 38) {
         s += this.#parseEntityRef();
         continue;
       }
-      if (sc.peek(3) === ']]>') throw sc.error(']]> not allowed in character data');
-      s += this.#eatXmlChar('character data');
+      if (c === 93) {
+        if (sc.peekCode(1) === 93 && sc.peekCode(2) === 62) {
+          throw sc.error(']]> not allowed in character data');
+        }
+        s += sc.eat();
+        continue;
+      }
+      if (!isXmlChar(c)) throw sc.error('invalid XML character in character data');
+      s += sc.eat();
     }
     return s;
   }
-  #parseAttrChar(sc: Scanner, quote: string): string {
-    if (sc.peek() === '&') return this.#parseEntityRef();
-    const ch = this.#eatXmlChar('attribute value');
-    if (ch === '<') throw sc.error('< not allowed in attribute value');
-    return ch;
+  #parseAttrValue(qCode: number): string {
+    const sc = this.#sc;
+    let s = '';
+    const pred = qCode === 34 ? _isPlainDoubleAttr : _isPlainSingleAttr;
+    while (!sc.done) {
+      const span = sc.eatWhile(pred);
+      if (span) s = s === '' ? span : s + span;
+      if (sc.done) break;
+      const c = sc.peekCode();
+      if (c === qCode) break;
+      if (c === 38) {
+        s += this.#parseEntityRef();
+        continue;
+      }
+      if (c === 60) throw sc.error('< not allowed in attribute value');
+      if (!isXmlChar(c)) throw sc.error('invalid XML character in attribute value');
+      s += sc.eat();
+    }
+    return s;
   }
   #parseEntityRef(): string {
     const sc = this.#sc;
@@ -479,6 +518,9 @@ export class XmlParser {
     sc.match('![CDATA[');
     let s = '';
     while (!sc.done) {
+      const span = sc.eatWhile(_isPlainCData);
+      if (span) s = s === '' ? span : s + span;
+      if (sc.done) break;
       if (sc.match(']]>')) return s;
       s += this.#eatXmlChar('CDATA section');
     }
@@ -489,12 +531,15 @@ export class XmlParser {
     sc.match('!--');
     let s = '';
     while (!sc.done) {
+      const span = sc.eatWhile(_isPlainComment);
+      if (span) s = s === '' ? span : s + span;
+      if (sc.done) break;
       if (sc.match('-->'))
         return {
           type: 'comment',
           data: s,
         };
-      if (sc.peek() === '-' && sc.peekCode(1) === 45)
+      if (sc.peekCode() === 45 && sc.peekCode(1) === 45)
         throw sc.error('-- not allowed inside comment');
       s += this.#eatXmlChar('comment');
     }
@@ -611,12 +656,13 @@ export class XmlParser {
     if (!isXmlName(name) || name.includes(':')) throw this.#sc.error(`invalid XML name: ${name}`);
   }
   #validateQName(name: string): void {
-    const parts = name.split(':');
-    if (
-      parts.length > 2 ||
-      parts.some((part) => part.length === 0) ||
-      parts.some((part) => !isXmlName(part) || part.includes(':'))
-    ) {
+    const colon = name.indexOf(':');
+    if (colon === -1) return;
+    if (colon === 0 || colon === name.length - 1 || name.indexOf(':', colon + 1) !== -1) {
+      throw this.#sc.error(`invalid QName: ${name}`);
+    }
+    const localStart = name.codePointAt(colon + 1)!;
+    if (!isXmlNameStartChar(localStart)) {
       throw this.#sc.error(`invalid QName: ${name}`);
     }
   }
@@ -636,22 +682,51 @@ export class XmlParser {
     }
   }
 }
+function _isXmlNameTokenChar(c: number): boolean {
+  return c !== 32 && c !== 9 && c !== 10 && c !== 13 && c !== 47 && c !== 62;
+}
+function _isXmlAttrNameChar(c: number): boolean {
+  return c !== 61 && c !== 32 && c !== 9 && c !== 10 && c !== 13 && c !== 47 && c !== 62;
+}
+function _isPlainCharData(c: number): boolean {
+  return c !== 60 && c !== 38 && c !== 93 && isXmlChar(c);
+}
+function _isPlainDoubleAttr(c: number): boolean {
+  return c !== 34 && c !== 38 && c !== 60 && isXmlChar(c);
+}
+function _isPlainSingleAttr(c: number): boolean {
+  return c !== 39 && c !== 38 && c !== 60 && isXmlChar(c);
+}
+function _isPlainCData(c: number): boolean {
+  return c !== 93 && isXmlChar(c);
+}
+function _isPlainComment(c: number): boolean {
+  return c !== 45 && isXmlChar(c);
+}
 function _splitName(name: string): [string | null, string] {
   const i = name.indexOf(':');
   if (i === -1) return [null, name];
   return [name.slice(0, i), name.slice(i + 1)];
 }
 function isXmlName(name: string): boolean {
-  if (name.length === 0) return false;
-  let first = true;
-  for (const ch of name) {
-    const cp = ch.codePointAt(0)!;
-    if (first) {
+  const len = name.length;
+  if (len === 0) return false;
+  let i = 0;
+  while (i < len) {
+    let cp = name.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < len) {
+      const low = name.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        i++;
+      }
+    }
+    if (i === 0 || (i === 1 && cp >= 0x10000)) {
       if (!isXmlNameStartChar(cp)) return false;
-      first = false;
     } else if (!isXmlNameChar(cp)) {
       return false;
     }
+    i++;
   }
   return true;
 }

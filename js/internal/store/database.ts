@@ -44,7 +44,54 @@ export function normalizeBusyTimeout(value: number | undefined): number {
 
 /** Expired rows a database store deletes per committed write. */
 const STORE_SWEEP_PER_WRITE = 8;
+/** Periodic re-check cadence in writes for externally written TTL rows. */
+const STORE_SWEEP_RECHECK_INTERVAL = 64;
 const STORE_TRANSACTION_RETRY_MS = 10;
+
+function prefixUpperBound(prefix: string): string | null | undefined {
+  const len = prefix.length;
+  let allBmp = true;
+  for (let i = 0; i < len; i++) {
+    const c = prefix.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdfff) {
+      allBmp = false;
+      break;
+    }
+  }
+  if (allBmp) {
+    const i = len - 1;
+    const c = prefix.charCodeAt(i);
+    const next =
+      c === 0xd7ff ? '\ue000' : c === 0xffff ? '\ud800\udc00' : String.fromCharCode(c + 1);
+    return prefix.slice(0, i) + next;
+  }
+  const cps: number[] = [];
+  for (let i = 0; i < len; i++) {
+    const c = prefix.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= len) return undefined;
+      const low = prefix.charCodeAt(i + 1);
+      if (low < 0xdc00 || low > 0xdfff) return undefined;
+      cps.push(0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00));
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return undefined;
+    } else {
+      cps.push(c);
+    }
+  }
+  for (let i = cps.length - 1; i >= 0; i--) {
+    const cp = cps[i]!;
+    if (cp < 0x10ffff) {
+      const nextCp = cp === 0xd7ff ? 0xe000 : cp + 1;
+      let out = '';
+      for (let j = 0; j < i; j++) out += String.fromCodePoint(cps[j]!);
+      out += String.fromCodePoint(nextCp);
+      return out;
+    }
+  }
+  return null;
+}
 
 /** State shared by a root database store and every namespace view of it. */
 interface DatabaseStoreShared {
@@ -60,7 +107,35 @@ interface DatabaseStoreShared {
   readonly ownsDb: boolean;
   readonly busyTimeoutMs: number;
   readonly busyClock: () => number;
+  readonly statements: Map<string, DatabaseStatement>;
+  /** Earliest known `expires_at` per namespace (`-Infinity` = unchecked, `Infinity` = none). */
+  readonly nextExpiryByNs: Map<string, number>;
+  /** Writes since the last expiry re-check per namespace. */
+  readonly writesSinceCheckByNs: Map<string, number>;
 }
+
+const SQL_GET_ENTRY = `SELECT value, version FROM fino_store_entries
+       WHERE namespace = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?)`;
+const SQL_DELETE_EXPIRED_KEY = `DELETE FROM fino_store_entries
+         WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?`;
+const SQL_REMOVE_KEY = `DELETE FROM fino_store_entries WHERE namespace = ? AND key = ?`;
+const SQL_CLAIM_MISSING = `INSERT INTO fino_store_entries(namespace, key, value, version, expires_at)
+         VALUES(?, ?, ?, ?, NULL)
+         ON CONFLICT(namespace, key) DO NOTHING`;
+const SQL_CLAIM_VERSION = `UPDATE fino_store_entries SET version = version
+         WHERE namespace = ? AND key = ? AND version = ?`;
+const SQL_PUT = `INSERT INTO fino_store_entries(namespace, key, value, version, expires_at)
+         VALUES(?, ?, ?, ?, ?)
+         ON CONFLICT(namespace, key) DO UPDATE SET
+           value = excluded.value,
+           version = excluded.version,
+           expires_at = excluded.expires_at`;
+const SQL_SWEEP = `DELETE FROM fino_store_entries WHERE namespace = ? AND key IN (
+           SELECT key FROM fino_store_entries
+           WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?
+           LIMIT ${STORE_SWEEP_PER_WRITE})`;
+const SQL_NEXT_EXPIRY = `SELECT min(expires_at) AS next_exp FROM fino_store_entries
+         WHERE namespace = ? AND expires_at IS NOT NULL`;
 
 /** SQL-backed key/value store with optimistic atomic commits and TTL expiry. */
 export class DatabaseStoreImpl implements DatabaseStore {
@@ -79,8 +154,7 @@ export class DatabaseStoreImpl implements DatabaseStore {
     };
     this.expiration = {
       set: async <T>(key: string, value: T, ttlMs: number) => {
-        const result = await this.#run(() => this.#commit({ writes: [{ key, value, ttlMs }] }));
-        if (!result) throw new Error('unconditional database-store write failed');
+        await this.#run(() => this.#setSingle(key, value, normalizedTtl(ttlMs)));
       },
     };
   }
@@ -125,6 +199,9 @@ export class DatabaseStoreImpl implements DatabaseStore {
         ownsDb,
         busyTimeoutMs,
         busyClock,
+        statements: new Map(),
+        nextExpiryByNs: new Map(),
+        writesSinceCheckByNs: new Map(),
       },
       options.namespace ?? 'default',
     );
@@ -134,29 +211,41 @@ export class DatabaseStoreImpl implements DatabaseStore {
     return this.#shared.db.exclusive(fn);
   }
 
-  async #statement<T>(query: string, fn: (stmt: DatabaseStatement) => Promise<T>): Promise<T> {
-    const stmt = this.#shared.db.prepare(query);
-    try {
-      return await fn(stmt);
-    } finally {
-      stmt.finalize();
+  #stmt(query: string): DatabaseStatement {
+    const cache = this.#shared.statements;
+    let stmt = cache.get(query);
+    if (stmt === undefined) {
+      stmt = this.#shared.db.prepare(query);
+      cache.set(query, stmt);
+    }
+    return stmt;
+  }
+
+  #noteExpiry(expiresAt: number): void {
+    const map = this.#shared.nextExpiryByNs;
+    const prev = map.get(this.#namespace);
+    if (prev === undefined || expiresAt < prev) {
+      map.set(this.#namespace, expiresAt);
     }
   }
 
-  async #deleteExpired(key?: string): Promise<void> {
-    const now = this.#shared.clock.now();
-    if (key === undefined)
-      await this.#statement(
-        `DELETE FROM fino_store_entries
-         WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
-        (stmt) => stmt.run(this.#namespace, now),
-      );
-    else
-      await this.#statement(
-        `DELETE FROM fino_store_entries
-         WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
-        (stmt) => stmt.run(this.#namespace, key, now),
-      );
+  async #maybeSweep(now: number): Promise<void> {
+    const ns = this.#namespace;
+    const expiryMap = this.#shared.nextExpiryByNs;
+    const nextExp = expiryMap.get(ns) ?? Number.NEGATIVE_INFINITY;
+    const writesMap = this.#shared.writesSinceCheckByNs;
+    const writes = (writesMap.get(ns) ?? 0) + 1;
+    if (now < nextExp && writes < STORE_SWEEP_RECHECK_INTERVAL) {
+      writesMap.set(ns, writes);
+      return;
+    }
+    writesMap.set(ns, 0);
+    const res = await this.#stmt(SQL_SWEEP).run(ns, ns, now);
+    if (Number(res.changes) < STORE_SWEEP_PER_WRITE) {
+      const row = await this.#stmt(SQL_NEXT_EXPIRY).get(ns);
+      const next = row?.next_exp;
+      expiryMap.set(ns, typeof next === 'number' ? next : Number.POSITIVE_INFINITY);
+    }
   }
 
   async get<T = unknown>(key: string): Promise<T | null> {
@@ -164,17 +253,32 @@ export class DatabaseStoreImpl implements DatabaseStore {
   }
 
   async set<T = unknown>(key: string, value: T): Promise<void> {
-    const result = await this.#run(() => this.#commit({ writes: [{ key, value }] }));
-    if (!result) throw new Error('unconditional database-store write failed');
+    await this.#run(() => this.#setSingle(key, value, undefined));
+  }
+
+  async #setSingle<T>(key: string, value: T, ttlMs: number | undefined): Promise<void> {
+    const { codec, clock } = this.#shared;
+    const encoded = codec.encode(value);
+    const version = uuidv4().toString();
+    const ns = this.#namespace;
+    await this.#transaction(async () => {
+      const writeNow = clock.now();
+      const expiresAt = ttlMs === undefined ? null : writeNow + ttlMs;
+      await this.#stmt(SQL_PUT).run(ns, key, encoded, version, expiresAt);
+      if (expiresAt !== null) this.#noteExpiry(expiresAt);
+      await this.#maybeSweep(clock.now());
+    });
   }
 
   delete(key: string): Promise<boolean> {
     return this.#run(async () => {
-      await this.#deleteExpired(key);
-      const result = await this.#statement(
-        `DELETE FROM fino_store_entries WHERE namespace = ? AND key = ?`,
-        (stmt) => stmt.run(this.#namespace, key),
-      );
+      const now = this.#shared.clock.now();
+      const ns = this.#namespace;
+      const nextExp = this.#shared.nextExpiryByNs.get(ns) ?? Number.NEGATIVE_INFINITY;
+      if (now >= nextExp) {
+        await this.#stmt(SQL_DELETE_EXPIRED_KEY).run(ns, key, now);
+      }
+      const result = await this.#stmt(SQL_REMOVE_KEY).run(ns, key);
       return Number(result.changes) > 0;
     });
   }
@@ -183,17 +287,51 @@ export class DatabaseStoreImpl implements DatabaseStore {
     return this.#run(async () => {
       const prefix = options.prefix ?? '';
       const now = this.#shared.clock.now();
-      const rows = await this.#statement(
-        `SELECT key, value FROM fino_store_entries
-         WHERE namespace = ? AND substr(key, 1, length(CAST(? AS TEXT))) = CAST(? AS TEXT)
-           AND (expires_at IS NULL OR expires_at > ?)
-         ORDER BY key ${this.#shared.dialect.binaryOrder} ASC`,
-        (stmt) => stmt.all(this.#namespace, prefix, prefix, now),
-      );
-      return rows.map((row) => ({
-        key: row.key as string,
-        value: this.#shared.codec.decode(row.value as Uint8Array) as T,
-      }));
+      const ns = this.#namespace;
+      const binaryOrder = this.#shared.dialect.binaryOrder;
+      let rows;
+      if (prefix.length === 0) {
+        rows = await this.#stmt(
+          `SELECT key, value FROM fino_store_entries
+           WHERE namespace = ? AND (expires_at IS NULL OR expires_at > ?)
+           ORDER BY key ${binaryOrder} ASC`,
+        ).all(ns, now);
+      } else {
+        const upper = prefixUpperBound(prefix);
+        const keyCmp = this.#shared.dialect.driver === 'postgres' ? `key ${binaryOrder}` : 'key';
+        if (typeof upper === 'string') {
+          rows = await this.#stmt(
+            `SELECT key, value FROM fino_store_entries
+             WHERE namespace = ? AND ${keyCmp} >= ? AND ${keyCmp} < ?
+               AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY key ${binaryOrder} ASC`,
+          ).all(ns, prefix, upper, now);
+        } else if (upper === null) {
+          rows = await this.#stmt(
+            `SELECT key, value FROM fino_store_entries
+             WHERE namespace = ? AND ${keyCmp} >= ?
+               AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY key ${binaryOrder} ASC`,
+          ).all(ns, prefix, now);
+        } else {
+          rows = await this.#stmt(
+            `SELECT key, value FROM fino_store_entries
+             WHERE namespace = ? AND substr(key, 1, length(CAST(? AS TEXT))) = CAST(? AS TEXT)
+               AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY key ${binaryOrder} ASC`,
+          ).all(ns, prefix, prefix, now);
+        }
+      }
+      const codec = this.#shared.codec;
+      const entries = new Array<StoreEntry<T>>(rows.length);
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]!;
+        entries[i] = {
+          key: row.key as string,
+          value: codec.decode(row.value as Uint8Array) as T,
+        };
+      }
+      return entries;
     });
   }
 
@@ -206,11 +344,7 @@ export class DatabaseStoreImpl implements DatabaseStore {
 
   async #getEntry<T>(key: string): Promise<VersionedStoreEntry<T> | null> {
     const now = this.#shared.clock.now();
-    const row = await this.#statement(
-      `SELECT value, version FROM fino_store_entries
-       WHERE namespace = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?)`,
-      (stmt) => stmt.get(this.#namespace, key, now),
-    );
+    const row = await this.#stmt(SQL_GET_ENTRY).get(this.#namespace, key, now);
     return row
       ? {
           key,
@@ -252,7 +386,7 @@ export class DatabaseStoreImpl implements DatabaseStore {
 
   async #commit(mutation: StoreCommit): Promise<StoreCommitResult | null> {
     validateMutation(mutation, true);
-    const { db, codec, clock } = this.#shared;
+    const { codec, clock } = this.#shared;
     const writes = (mutation.writes ?? []).map((write) => ({
       ...write,
       encoded: codec.encode(write.value),
@@ -260,80 +394,64 @@ export class DatabaseStoreImpl implements DatabaseStore {
       ttlMs: write.ttlMs === undefined ? undefined : normalizedTtl(write.ttlMs),
     }));
     const applyMutation = async () => {
-      const expired = db.prepare(
-        `DELETE FROM fino_store_entries
-         WHERE namespace = ? AND key = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
-      );
-      const claimMissing = db.prepare(
-        `INSERT INTO fino_store_entries(namespace, key, value, version, expires_at)
-         VALUES(?, ?, ?, ?, NULL)
-         ON CONFLICT(namespace, key) DO NOTHING`,
-      );
-      const claimVersion = db.prepare(
-        `UPDATE fino_store_entries SET version = version
-         WHERE namespace = ? AND key = ? AND version = ?`,
-      );
-      const remove = db.prepare(`DELETE FROM fino_store_entries WHERE namespace = ? AND key = ?`);
-      const put = db.prepare(
-        `INSERT INTO fino_store_entries(namespace, key, value, version, expires_at)
-         VALUES(?, ?, ?, ?, ?)
-         ON CONFLICT(namespace, key) DO UPDATE SET
-           value = excluded.value,
-           version = excluded.version,
-           expires_at = excluded.expires_at`,
-      );
-      // Keyed rather than rowid-based so the statement runs on both engines.
-      const sweep = db.prepare(
-        `DELETE FROM fino_store_entries WHERE namespace = ? AND key IN (
-           SELECT key FROM fino_store_entries
-           WHERE namespace = ? AND expires_at IS NOT NULL AND expires_at <= ?
-           LIMIT ${STORE_SWEEP_PER_WRITE})`,
-      );
-      const claimedMissing = new Set<string>();
-      try {
+      const checks = mutation.checks;
+      const deletes = mutation.deletes;
+      const hasChecks = checks !== undefined && checks.length > 0;
+      const claimedMissing = hasChecks ? new Set<string>() : null;
+      if (hasChecks) {
+        const expired = this.#stmt(SQL_DELETE_EXPIRED_KEY);
+        const claimMissing = this.#stmt(SQL_CLAIM_MISSING);
+        const claimVersion = this.#stmt(SQL_CLAIM_VERSION);
         const placeholder = new Uint8Array([0]);
         // Claim keys in one global order so concurrent commits cannot deadlock.
-        for (const check of [...(mutation.checks ?? [])].sort((a, b) =>
-          a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
-        )) {
+        const sortedChecks =
+          checks.length > 1
+            ? [...checks].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+            : checks;
+        for (const check of sortedChecks) {
           await expired.run(this.#namespace, check.key, clock.now());
           const result =
             check.ifVersion === null
               ? await claimMissing.run(this.#namespace, check.key, placeholder, uuidv4().toString())
               : await claimVersion.run(this.#namespace, check.key, check.ifVersion);
           if (Number(result.changes) !== 1) throw new StoreCommitConflict();
-          if (check.ifVersion === null) claimedMissing.add(check.key);
+          if (check.ifVersion === null) claimedMissing!.add(check.key);
         }
-        // Deletes and writes also run in key order, so two commits touching
-        // the same rows take their row locks in the same sequence.
-        const changes = [
-          ...(mutation.deletes ?? []).map((key) => ({ key, write: undefined })),
-          ...writes.map((write) => ({ key: write.key, write })),
-        ].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-        // Compute TTL expiry inside the transaction so busy-retry backoff does not
-        // consume a key's lifetime before the write actually commits.
-        const writeNow = clock.now();
-        for (const { key, write } of changes) {
-          if (write) {
-            const expiresAt = write.ttlMs === undefined ? null : writeNow + write.ttlMs;
-            await put.run(this.#namespace, key, write.encoded, write.version, expiresAt);
-          } else await remove.run(this.#namespace, key);
-        }
-        const mutated = new Set([...(mutation.deletes ?? []), ...writes.map((write) => write.key)]);
-        for (const key of claimedMissing) {
-          if (!mutated.has(key)) await remove.run(this.#namespace, key);
-        }
-        // Reclaim a few expired rows per write so keys that are never read
-        // again (idle rate-limit keys) do not accumulate.
-        if (writes.length > 0) await sweep.run(this.#namespace, this.#namespace, clock.now());
-      } finally {
-        sweep.finalize();
-        expired.finalize();
-        claimMissing.finalize();
-        claimVersion.finalize();
-        remove.finalize();
-        put.finalize();
       }
+      // Deletes and writes also run in key order, so two commits touching
+      // the same rows take their row locks in the same sequence.
+      const changes = [
+        ...(deletes ?? []).map((key) => ({ key, write: undefined })),
+        ...writes.map((write) => ({ key: write.key, write })),
+      ];
+      if (changes.length > 1) {
+        changes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      }
+      // Compute TTL expiry inside the transaction so busy-retry backoff does not
+      // consume a key's lifetime before the write actually commits.
+      const writeNow = clock.now();
+      const put = writes.length > 0 ? this.#stmt(SQL_PUT) : null;
+      const remove =
+        (deletes !== undefined && deletes.length > 0) || (claimedMissing && claimedMissing.size > 0)
+          ? this.#stmt(SQL_REMOVE_KEY)
+          : null;
+      for (const { key, write } of changes) {
+        if (write) {
+          const expiresAt = write.ttlMs === undefined ? null : writeNow + write.ttlMs;
+          await put!.run(this.#namespace, key, write.encoded, write.version, expiresAt);
+          if (expiresAt !== null) this.#noteExpiry(expiresAt);
+        } else {
+          await remove!.run(this.#namespace, key);
+        }
+      }
+      if (claimedMissing && claimedMissing.size > 0) {
+        const mutated = new Set([...(deletes ?? []), ...writes.map((write) => write.key)]);
+        for (const key of claimedMissing) {
+          if (!mutated.has(key)) await remove!.run(this.#namespace, key);
+        }
+      }
+      // Reclaim expired rows so keys that are never read again do not accumulate.
+      if (writes.length > 0) await this.#maybeSweep(clock.now());
     };
     try {
       await this.#transaction(applyMutation);
@@ -351,6 +469,10 @@ export class DatabaseStoreImpl implements DatabaseStore {
   }
 
   async close(): Promise<void> {
+    for (const stmt of this.#shared.statements.values()) {
+      stmt.finalize();
+    }
+    this.#shared.statements.clear();
     if (this.#shared.ownsDb) await this.#shared.db.close();
   }
 

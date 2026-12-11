@@ -421,12 +421,14 @@ export class ParseError extends Error {
  */
 export class Scanner {
   #buf: Uint8Array;
-  #view: DataView;
+  #view: DataView | null = null;
   #offset: number = 0;
   #encoding: Encoding | null;
   #line: number = 1;
   #col: number = 1;
+  #lineColOffset: number = 0;
   #lineColValid: boolean = true;
+  #lastBw: number = 0;
   #format: string;
   #filename: string | undefined;
   /**
@@ -467,7 +469,6 @@ export class Scanner {
       this.#buf = source;
       this.#encoding = options?.encoding ?? null;
     }
-    this.#view = new DataView(this.#buf.buffer, this.#buf.byteOffset, this.#buf.byteLength);
     this.#format = options?.format ?? 'parse';
     this.#filename = options?.filename;
     const origin = options?.origin;
@@ -560,6 +561,7 @@ export class Scanner {
       throw new Error(
         'Scanner.line: position tracking invalidated by byte op; restore a snapshot to re-synchronize',
       );
+    this.#syncLineCol();
     return this.#line;
   }
   /**
@@ -581,6 +583,7 @@ export class Scanner {
       throw new Error(
         'Scanner.column: position tracking invalidated by byte op; restore a snapshot to re-synchronize',
       );
+    this.#syncLineCol();
     return this.#col;
   }
   // BYTE OPS
@@ -680,11 +683,48 @@ export class Scanner {
    */
   eatUntilByte(c: number, max?: number): Uint8Array {
     const start = this.#offset;
-    const limit =
-      max !== undefined ? Math.min(this.#buf.length, this.#offset + max) : this.#buf.length;
-    while (this.#offset < limit && this.#buf[this.#offset] !== c) this.#offset++;
+    const buf = this.#buf;
+    const limit = max !== undefined ? Math.min(buf.length, start + max) : buf.length;
+    const idx = buf.indexOf(c, start);
+    this.#offset = idx === -1 || idx > limit ? limit : idx;
     if (this.#encoding !== null && this.#offset > start) this.#lineColValid = false;
-    return this.#buf.subarray(start, this.#offset);
+    return buf.subarray(start, this.#offset);
+  }
+  /**
+   * Skip bytes until a delimiter byte or optional maximum length is reached,
+   * without allocating a slice or decoding text.
+   *
+   * The delimiter byte is not consumed. Returns the number of bytes skipped.
+   * In single-byte and UTF-8 text modes, skipping to an ASCII delimiter byte
+   * (`< 0x80`) preserves line/column tracking.
+   *
+   * ```ts no_run
+   * import { Scanner } from 'fino:parsing/scanner';
+   *
+   * const scanner = new Scanner('hello,world', { encoding: 'utf-8' });
+   * scanner.skipUntilByte(0x2c); // 5
+   * ```
+   */
+  skipUntilByte(c: number, max?: number): number {
+    const start = this.#offset;
+    const buf = this.#buf;
+    const limit = max !== undefined ? Math.min(buf.length, start + max) : buf.length;
+    const idx = buf.indexOf(c, start);
+    const nextOff = idx === -1 || idx > limit ? limit : idx;
+    const skipped = nextOff - start;
+    this.#offset = nextOff;
+    const enc = this.#encoding;
+    if (enc !== null && skipped > 0) {
+      if (
+        c >= 128 ||
+        enc === 'utf-16le' ||
+        enc === 'utf-16be' ||
+        (enc === 'utf-8' && nextOff < buf.length && (buf[nextOff]! & 0xc0) === 0x80)
+      ) {
+        this.#lineColValid = false;
+      }
+    }
+    return skipped;
   }
   /**
    * Return a byte slice between two marks or from a mark to the current cursor.
@@ -984,14 +1024,58 @@ export class Scanner {
    * ```
    */
   peek(n: number = 1): string {
-    this.#requireText('peek');
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.peek: text ops require encoding');
+    const buf = this.#buf;
+    const bufLen = buf.length;
     let off = this.#offset;
+    if (off >= bufLen || n <= 0) return '';
+    if (enc !== 'utf-16le' && enc !== 'utf-16be') {
+      if (n === 1) {
+        const b = buf[off]!;
+        if (b < 128) return ASCII_CHARS[b]!;
+        if (enc === 'ascii' || enc === 'latin1') return String.fromCharCode(b);
+      } else {
+        const end = Math.min(off + n, bufLen);
+        let allAscii = true;
+        if (enc === 'utf-8') {
+          for (let j = off; j < end; j++) {
+            if (buf[j]! >= 128) {
+              allAscii = false;
+              break;
+            }
+          }
+        }
+        if (allAscii) {
+          const count = end - off;
+          if (count === 2) {
+            const b0 = buf[off]!;
+            const b1 = buf[off + 1]!;
+            return (
+              (b0 < 128 ? ASCII_CHARS[b0]! : String.fromCharCode(b0)) +
+              (b1 < 128 ? ASCII_CHARS[b1]! : String.fromCharCode(b1))
+            );
+          }
+          if (count === 3) {
+            const b0 = buf[off]!;
+            const b1 = buf[off + 1]!;
+            const b2 = buf[off + 2]!;
+            return (
+              (b0 < 128 ? ASCII_CHARS[b0]! : String.fromCharCode(b0)) +
+              (b1 < 128 ? ASCII_CHARS[b1]! : String.fromCharCode(b1)) +
+              (b2 < 128 ? ASCII_CHARS[b2]! : String.fromCharCode(b2))
+            );
+          }
+          return _decodeBytes(buf.subarray(off, end), 'latin1');
+        }
+      }
+    }
     let result = '';
-    for (let i = 0; i < n && off < this.#buf.length; i++) {
-      const [cp, bw] = this.#peekCpAt(off);
+    for (let i = 0; i < n && off < bufLen; i++) {
+      const cp = this.#decodeCpAt(off);
       if (cp === -1) break;
-      result += String.fromCodePoint(cp);
-      off += bw;
+      result += cp < 128 ? ASCII_CHARS[cp]! : String.fromCodePoint(cp);
+      off += this.#lastBw;
     }
     return result;
   }
@@ -1008,14 +1092,35 @@ export class Scanner {
    * ```
    */
   peekCode(n: number = 0): number {
-    this.#requireText('peekCode');
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.peekCode: text ops require encoding');
+    const buf = this.#buf;
+    const bufLen = buf.length;
     let off = this.#offset;
-    for (let i = 0; i < n; i++) {
-      const [, bw] = this.#peekCpAt(off);
-      if (bw === 0) return -1;
-      off += bw;
+    if (off >= bufLen) return -1;
+    if (enc !== 'utf-16le' && enc !== 'utf-16be') {
+      if (n === 0) {
+        const b = buf[off]!;
+        if (b < 128 || enc === 'ascii' || enc === 'latin1') return b;
+        return this.#decodeCpAt(off);
+      }
+      if (enc === 'ascii' || enc === 'latin1') {
+        const idx = off + n;
+        return idx < bufLen ? buf[idx]! : -1;
+      }
     }
-    return this.#peekCpAt(off)[0];
+    for (let i = 0; i < n; i++) {
+      const b = buf[off]!;
+      if (b < 128 && enc === 'utf-8') {
+        off++;
+      } else {
+        this.#decodeCpAt(off);
+        if (this.#lastBw === 0) return -1;
+        off += this.#lastBw;
+      }
+      if (off >= bufLen) return -1;
+    }
+    return this.#decodeCpAt(off);
   }
   /**
    * Consume up to `n` Unicode code points and return them as a string.
@@ -1030,13 +1135,28 @@ export class Scanner {
    * ```
    */
   eat(n: number = 1): string {
-    this.#requireText('eat');
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.eat: text ops require encoding');
+    const buf = this.#buf;
+    const bufLen = buf.length;
+    if (this.#offset >= bufLen || n <= 0) return '';
+    if (n === 1 && enc !== 'utf-16le' && enc !== 'utf-16be') {
+      const b = buf[this.#offset]!;
+      if (b < 128) {
+        this.#offset++;
+        return ASCII_CHARS[b]!;
+      }
+      if (enc === 'ascii' || enc === 'latin1') {
+        this.#offset++;
+        return String.fromCharCode(b);
+      }
+    }
     let result = '';
-    for (let i = 0; i < n && this.#offset < this.#buf.length; i++) {
-      const [cp, bw] = this.#peekCpAt(this.#offset);
+    for (let i = 0; i < n && this.#offset < bufLen; i++) {
+      const cp = this.#decodeCpAt(this.#offset);
       if (cp === -1) break;
-      result += String.fromCodePoint(cp);
-      this.#advanceText(cp, bw);
+      result += cp < 128 ? ASCII_CHARS[cp]! : String.fromCodePoint(cp);
+      this.#offset += this.#lastBw;
     }
     return result;
   }
@@ -1088,23 +1208,78 @@ export class Scanner {
    * ```
    */
   eatWhile(pred: (code: number) => boolean): string {
-    this.#requireText('eatWhile');
-    const enc = this.#encoding!;
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.eatWhile: text ops require encoding');
+    const buf = this.#buf;
+    const bufLen = buf.length;
     const start = this.#offset;
-    while (this.#offset < this.#buf.length) {
-      const b = this.#buf[this.#offset]!;
-      let cp: number, bw: number;
-      // ASCII fast path for single-byte encodings; avoids codepoint decode overhead
-      if (b < 128 && enc !== 'utf-16le' && enc !== 'utf-16be') {
-        cp = b;
-        bw = 1;
-      } else {
-        [cp, bw] = this.#peekCpAt(this.#offset);
+    let off = start;
+    if (enc !== 'utf-16le' && enc !== 'utf-16be') {
+      const isSingleByte = enc === 'ascii' || enc === 'latin1';
+      while (off < bufLen) {
+        const b = buf[off]!;
+        if (b < 128 || isSingleByte) {
+          if (!pred(b)) break;
+          off++;
+        } else {
+          const cp = this.#decodeCpAt(off);
+          if (cp === -1 || !pred(cp)) break;
+          off += this.#lastBw;
+        }
       }
-      if (cp === -1 || !pred(cp)) break;
-      this.#advanceText(cp, bw);
+    } else {
+      while (off < bufLen) {
+        const cp = this.#decodeCpAt(off);
+        if (cp === -1 || !pred(cp)) break;
+        off += this.#lastBw;
+      }
     }
-    return _decodeBytes(this.#buf.subarray(start, this.#offset), enc);
+    this.#offset = off;
+    return off === start ? '' : _decodeBytes(buf.subarray(start, off), enc);
+  }
+  /**
+   * Skip characters while a predicate returns `true` without allocating or
+   * decoding text.
+   *
+   * The predicate receives Unicode code points. Requires text mode and returns
+   * the number of bytes skipped.
+   *
+   * ```ts no_run
+   * import { Scanner } from 'fino:parsing/scanner';
+   *
+   * const scanner = new Scanner('abc123', { encoding: 'utf-8' });
+   * scanner.skipWhile((code) => code >= 0x61 && code <= 0x7a); // 3
+   * ```
+   */
+  skipWhile(pred: (code: number) => boolean): number {
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.skipWhile: text ops require encoding');
+    const buf = this.#buf;
+    const bufLen = buf.length;
+    const start = this.#offset;
+    let off = start;
+    if (enc !== 'utf-16le' && enc !== 'utf-16be') {
+      const isSingleByte = enc === 'ascii' || enc === 'latin1';
+      while (off < bufLen) {
+        const b = buf[off]!;
+        if (b < 128 || isSingleByte) {
+          if (!pred(b)) break;
+          off++;
+        } else {
+          const cp = this.#decodeCpAt(off);
+          if (cp === -1 || !pred(cp)) break;
+          off += this.#lastBw;
+        }
+      }
+    } else {
+      while (off < bufLen) {
+        const cp = this.#decodeCpAt(off);
+        if (cp === -1 || !pred(cp)) break;
+        off += this.#lastBw;
+      }
+    }
+    this.#offset = off;
+    return off - start;
   }
   /**
    * Consume characters until a predicate returns `true`.
@@ -1120,7 +1295,34 @@ export class Scanner {
    * ```
    */
   eatUntil(pred: (code: number) => boolean): string {
-    return this.eatWhile((code) => !pred(code));
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.eatUntil: text ops require encoding');
+    const buf = this.#buf;
+    const bufLen = buf.length;
+    const start = this.#offset;
+    let off = start;
+    if (enc !== 'utf-16le' && enc !== 'utf-16be') {
+      const isSingleByte = enc === 'ascii' || enc === 'latin1';
+      while (off < bufLen) {
+        const b = buf[off]!;
+        if (b < 128 || isSingleByte) {
+          if (pred(b)) break;
+          off++;
+        } else {
+          const cp = this.#decodeCpAt(off);
+          if (cp === -1 || pred(cp)) break;
+          off += this.#lastBw;
+        }
+      }
+    } else {
+      while (off < bufLen) {
+        const cp = this.#decodeCpAt(off);
+        if (cp === -1 || pred(cp)) break;
+        off += this.#lastBw;
+      }
+    }
+    this.#offset = off;
+    return off === start ? '' : _decodeBytes(buf.subarray(start, off), enc);
   }
   /**
    * Require an exact text string and consume it.
@@ -1136,6 +1338,7 @@ export class Scanner {
    * ```
    */
   expect(s: string, message?: string): void {
+    this.#requireText('expect');
     if (!this.#matchAndAdvance(s))
       throw this.error(message ?? `expected '${s}', got '${this.peek() || 'EOF'}'`);
   }
@@ -1153,8 +1356,21 @@ export class Scanner {
    * ```
    */
   skipSpaceTab(): void {
-    this.#requireText('skipSpaceTab');
-    this.eatWhile((c) => c === 32 || c === 9);
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.skipSpaceTab: text ops require encoding');
+    if (enc === 'utf-16le' || enc === 'utf-16be') {
+      this.skipWhile(_isSpaceTab);
+      return;
+    }
+    const buf = this.#buf;
+    const len = buf.length;
+    let off = this.#offset;
+    while (off < len) {
+      const b = buf[off]!;
+      if (b !== 32 && b !== 9) break;
+      off++;
+    }
+    this.#offset = off;
   }
   /**
    * Skip ASCII spaces, tabs, carriage returns, and line feeds.
@@ -1169,8 +1385,21 @@ export class Scanner {
    * ```
    */
   skipWhitespace(): void {
-    this.#requireText('skipWhitespace');
-    this.eatWhile((c) => c === 32 || c === 9 || c === 10 || c === 13);
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.skipWhitespace: text ops require encoding');
+    if (enc === 'utf-16le' || enc === 'utf-16be') {
+      this.skipWhile(_isAsciiWhitespace);
+      return;
+    }
+    const buf = this.#buf;
+    const len = buf.length;
+    let off = this.#offset;
+    while (off < len) {
+      const b = buf[off]!;
+      if (b !== 32 && b !== 9 && b !== 10 && b !== 13) break;
+      off++;
+    }
+    this.#offset = off;
   }
   /**
    * Decode text between two marks or from a mark to the current cursor.
@@ -1188,10 +1417,9 @@ export class Scanner {
    */
   text(from: ScannerMark, to?: ScannerMark): string {
     this.#requireText('text');
-    return _decodeBytes(
-      this.#buf.subarray(from.offset, to?.offset ?? this.#offset),
-      this.#encoding!,
-    );
+    const end = to?.offset ?? this.#offset;
+    if (end <= from.offset) return '';
+    return _decodeBytes(this.#buf.subarray(from.offset, end), this.#encoding!);
   }
   /**
    * Read one CRLF-terminated text line.
@@ -1207,30 +1435,58 @@ export class Scanner {
    * ```
    */
   readLineCRLF(): string {
-    this.#requireText('readLineCRLF');
+    const enc = this.#encoding;
+    if (enc === null) throw new Error('Scanner.readLineCRLF: text ops require encoding');
+    const buf = this.#buf;
+    const bufLen = buf.length;
     const start = this.#offset;
-    while (this.#offset < this.#buf.length) {
-      const b = this.#buf[this.#offset]!;
-      if (b === 10)
-        throw this.error('expected CRLF line ending, got bare LF', {
-          offset: this.#offset,
-          line: this.#line,
-          column: this.#col,
-        });
-      if (b === 13) {
-        if (this.#offset + 1 >= this.#buf.length || this.#buf[this.#offset + 1] !== 10) {
-          throw this.error('expected CRLF line ending');
+    let off = start;
+    if (enc !== 'utf-16le' && enc !== 'utf-16be') {
+      while (off < bufLen) {
+        const b = buf[off]!;
+        if (b === 10) {
+          this.#offset = off;
+          throw this.error('expected CRLF line ending, got bare LF');
         }
-        const line = _decodeBytes(this.#buf.subarray(start, this.#offset), this.#encoding!);
-        this.#offset += 2;
-        this.#line++;
-        this.#col = 1;
-        return line;
+        if (b === 13) {
+          this.#offset = off;
+          if (off + 1 >= bufLen || buf[off + 1] !== 10) {
+            throw this.error('expected CRLF line ending');
+          }
+          const line = off === start ? '' : _decodeBytes(buf.subarray(start, off), enc);
+          this.#offset = off + 2;
+          return line;
+        }
+        if (b < 128 || enc === 'ascii' || enc === 'latin1') {
+          off++;
+        } else {
+          const cp = this.#decodeCpAt(off);
+          if (cp === -1) break;
+          off += this.#lastBw;
+        }
       }
-      const [cp, bw] = this.#peekCpAt(this.#offset);
-      if (cp === -1) break;
-      this.#advanceText(cp, bw);
+    } else {
+      while (off < bufLen) {
+        const b = buf[off]!;
+        if (b === 10) {
+          this.#offset = off;
+          throw this.error('expected CRLF line ending, got bare LF');
+        }
+        if (b === 13) {
+          this.#offset = off;
+          if (off + 1 >= bufLen || buf[off + 1] !== 10) {
+            throw this.error('expected CRLF line ending');
+          }
+          const line = off === start ? '' : _decodeBytes(buf.subarray(start, off), enc);
+          this.#offset = off + 2;
+          return line;
+        }
+        const cp = this.#decodeCpAt(off);
+        if (cp === -1) break;
+        off += this.#lastBw;
+      }
     }
+    this.#offset = off;
     throw this.error('expected CRLF line ending before end of input');
   }
   /**
@@ -1372,9 +1628,14 @@ export class Scanner {
     const radix = options?.radix ?? 10;
     const name = options?.name ?? 'integer';
     const token = this.readToken(name);
-    const sign = options?.allowSign ? '[+-]?' : '';
-    const digits = radix === 16 ? '[0-9A-Fa-f]+' : '[0-9]+';
-    const re = new RegExp(`^${sign}${digits}$`);
+    const re =
+      radix === 16
+        ? options?.allowSign
+          ? RE_HEX_SIGNED
+          : RE_HEX_UNSIGNED
+        : options?.allowSign
+          ? RE_DEC_SIGNED
+          : RE_DEC_UNSIGNED;
     if (!re.test(token)) throw this.error(`invalid ${name}: '${token}'`);
     const value = parseInt(token, radix);
     if (options?.min !== undefined && value < options.min)
@@ -1443,6 +1704,7 @@ export class Scanner {
    */
   mark(): ScannerMark {
     if (this.#encoding !== null && this.#lineColValid) {
+      this.#syncLineCol();
       return {
         offset: this.#offset,
         line: this.#line,
@@ -1490,6 +1752,7 @@ export class Scanner {
     if (s.line !== undefined && s.column !== undefined) {
       this.#line = s.line;
       this.#col = s.column;
+      this.#lineColOffset = s.offset;
       this.#lineColValid = true;
     } else {
       this.#lineColValid = false;
@@ -1551,6 +1814,83 @@ export class Scanner {
   #requireText(op: string): void {
     if (this.#encoding === null) throw new Error(`Scanner.${op}: text ops require encoding`);
   }
+  #getView(): DataView {
+    let v = this.#view;
+    if (v === null) {
+      v = new DataView(this.#buf.buffer, this.#buf.byteOffset, this.#buf.byteLength);
+      this.#view = v;
+    }
+    return v;
+  }
+  #syncLineCol(): void {
+    const target = this.#offset;
+    let off = this.#lineColOffset;
+    if (off === target) return;
+    const buf = this.#buf;
+    const len = buf.length;
+    const enc = this.#encoding;
+    let line = this.#line;
+    let col = this.#col;
+    if (enc === 'utf-16le' || enc === 'utf-16be') {
+      const le = enc === 'utf-16le';
+      const view = this.#getView();
+      while (off + 1 < target) {
+        const w0 = view.getUint16(off, le);
+        if (w0 >= 55296 && w0 <= 56319 && off + 3 < len) {
+          const w1 = view.getUint16(off + 2, le);
+          if (w1 >= 56320 && w1 <= 57343) {
+            off += 4;
+            col++;
+            continue;
+          }
+        }
+        off += 2;
+        if (w0 === 10) {
+          line++;
+          col = 1;
+        } else {
+          col++;
+        }
+      }
+    } else if (enc === 'ascii' || enc === 'latin1') {
+      while (off < target) {
+        if (buf[off++] === 10) {
+          line++;
+          col = 1;
+        } else {
+          col++;
+        }
+      }
+    } else {
+      while (off < target) {
+        const b = buf[off]!;
+        if (b < 128) {
+          off++;
+          if (b === 10) {
+            line++;
+            col = 1;
+          } else {
+            col++;
+          }
+        } else if ((b & 224) === 192 && off + 1 < len) {
+          off += 2;
+          col++;
+        } else if ((b & 240) === 224 && off + 2 < len) {
+          off += 3;
+          col++;
+        } else if ((b & 248) === 240 && off + 3 < len) {
+          off += 4;
+          col++;
+        } else {
+          off++;
+          col++;
+        }
+      }
+    }
+    this.#line = line;
+    this.#col = col;
+    this.#lineColOffset = off;
+  }
   #readNum(
     byteLen: number,
     float: boolean,
@@ -1565,7 +1905,7 @@ export class Scanner {
     const o = this.#offset;
     this.#offset += byteLen;
     if (this.#encoding !== null) this.#lineColValid = false;
-    const v = this.#view;
+    const v = this.#getView();
     if (float) return byteLen === 4 ? v.getFloat32(o, le) : v.getFloat64(o, le);
     if (big) return signed ? v.getBigInt64(o, le) : v.getBigUint64(o, le);
     if (byteLen === 1) return signed ? v.getInt8(o) : v.getUint8(o);
@@ -1580,66 +1920,118 @@ export class Scanner {
     }
     return fn();
   }
-  #peekCpAt(offset: number): [number, number] {
-    if (offset >= this.#buf.length) return [-1, 0];
+  #decodeCpAt(offset: number): number {
+    const buf = this.#buf;
+    const len = buf.length;
+    if (offset >= len) {
+      this.#lastBw = 0;
+      return -1;
+    }
     const enc = this.#encoding;
     if (enc === 'utf-16le' || enc === 'utf-16be') {
-      if (offset + 1 >= this.#buf.length) return [-1, 0];
-      const le = enc === 'utf-16le';
-      const w0 = this.#view.getUint16(offset, le);
-      if (w0 >= 55296 && w0 <= 56319 && offset + 3 < this.#buf.length) {
-        const w1 = this.#view.getUint16(offset + 2, le);
-        if (w1 >= 56320 && w1 <= 57343) return [65536 + ((w0 - 55296) << 10) + (w1 - 56320), 4];
+      if (offset + 1 >= len) {
+        this.#lastBw = 0;
+        return -1;
       }
-      return [w0, 2];
+      const le = enc === 'utf-16le';
+      const view = this.#getView();
+      const w0 = view.getUint16(offset, le);
+      if (w0 >= 55296 && w0 <= 56319 && offset + 3 < len) {
+        const w1 = view.getUint16(offset + 2, le);
+        if (w1 >= 56320 && w1 <= 57343) {
+          this.#lastBw = 4;
+          return 65536 + ((w0 - 55296) << 10) + (w1 - 56320);
+        }
+      }
+      this.#lastBw = 2;
+      return w0;
     }
-    const b = this.#buf[offset]!;
-    if (enc === 'ascii' || enc === 'latin1') return [b, 1];
+    const b = buf[offset]!;
+    if (b < 128 || enc === 'ascii' || enc === 'latin1') {
+      this.#lastBw = 1;
+      return b;
+    }
     // UTF-8 decode
-    if (b < 128) return [b, 1];
-    if ((b & 224) === 192 && offset + 1 < this.#buf.length)
-      return [((b & 31) << 6) | (this.#buf[offset + 1]! & 63), 2];
-    if ((b & 240) === 224 && offset + 2 < this.#buf.length)
-      return [
-        ((b & 15) << 12) | ((this.#buf[offset + 1]! & 63) << 6) | (this.#buf[offset + 2]! & 63),
-        3,
-      ];
-    if ((b & 248) === 240 && offset + 3 < this.#buf.length)
-      return [
-        ((b & 7) << 18) |
-          ((this.#buf[offset + 1]! & 63) << 12) |
-          ((this.#buf[offset + 2]! & 63) << 6) |
-          (this.#buf[offset + 3]! & 63),
-        4,
-      ];
-    return [65533, 1];
-  }
-  #advanceText(cp: number, bw: number): void {
-    this.#offset += bw;
-    if (cp === 10) {
-      this.#line++;
-      this.#col = 1;
-    } else {
-      this.#col++;
+    if ((b & 224) === 192 && offset + 1 < len) {
+      this.#lastBw = 2;
+      return ((b & 31) << 6) | (buf[offset + 1]! & 63);
     }
+    if ((b & 240) === 224 && offset + 2 < len) {
+      this.#lastBw = 3;
+      return ((b & 15) << 12) | ((buf[offset + 1]! & 63) << 6) | (buf[offset + 2]! & 63);
+    }
+    if ((b & 248) === 240 && offset + 3 < len) {
+      this.#lastBw = 4;
+      return (
+        ((b & 7) << 18) |
+        ((buf[offset + 1]! & 63) << 12) |
+        ((buf[offset + 2]! & 63) << 6) |
+        (buf[offset + 3]! & 63)
+      );
+    }
+    this.#lastBw = 1;
+    return 65533;
   }
   #matchAndAdvance(s: string): boolean {
-    const encoded = _encodeForMatch(s, this.#encoding!);
-    if (this.#offset + encoded.length > this.#buf.length) return false;
+    const len = s.length;
+    if (len === 0) return true;
+    const enc = this.#encoding!;
+    const buf = this.#buf;
+    const off = this.#offset;
+    if (enc !== 'utf-16le' && enc !== 'utf-16be') {
+      if (off + len > buf.length) return false;
+      if (len === 1) {
+        const c = s.charCodeAt(0);
+        if (c < 128) {
+          if (buf[off] !== c) return false;
+          this.#offset = off + 1;
+          return true;
+        }
+        if (enc === 'latin1') {
+          if (buf[off] !== (c & 255)) return false;
+          this.#offset = off + 1;
+          return true;
+        }
+      } else {
+        const isLatin1 = enc === 'latin1';
+        let asciiOk = true;
+        for (let i = 0; i < len; i++) {
+          const c = s.charCodeAt(i);
+          if (c >= 128 && !isLatin1) {
+            asciiOk = false;
+            break;
+          }
+          if (buf[off + i] !== (c & 255)) return false;
+        }
+        if (asciiOk) {
+          this.#offset = off + len;
+          return true;
+        }
+      }
+    }
+    const encoded = _encodeForMatch(s, enc);
+    if (off + encoded.length > buf.length) return false;
     for (let i = 0; i < encoded.length; i++) {
-      if (this.#buf[this.#offset + i] !== encoded[i]) return false;
+      if (buf[off + i] !== encoded[i]) return false;
     }
-    // Advance through the characters (updates line/col)
-    let byteI = 0;
-    while (byteI < encoded.length) {
-      const [cp, bw] = this.#peekCpAt(this.#offset);
-      this.#advanceText(cp, bw);
-      byteI += bw;
-    }
+    this.#offset = off + encoded.length;
     return true;
   }
 }
 // Module-level helpers
+const ASCII_CHARS: readonly string[] = Array.from({ length: 128 }, (_, i) =>
+  String.fromCharCode(i),
+);
+const RE_DEC_UNSIGNED = /^[0-9]+$/;
+const RE_DEC_SIGNED = /^[+-]?[0-9]+$/;
+const RE_HEX_UNSIGNED = /^[0-9A-Fa-f]+$/;
+const RE_HEX_SIGNED = /^[+-]?[0-9A-Fa-f]+$/;
+function _isSpaceTab(code: number): boolean {
+  return code === 32 || code === 9;
+}
+function _isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
 function _encodeForMatch(s: string, encoding: Encoding): Uint8Array {
   if (encoding === 'utf-8' || encoding === 'ascii') return encodeUtf8(s);
   if (encoding === 'latin1') {
@@ -1663,9 +2055,9 @@ function _encodeForMatch(s: string, encoding: Encoding): Uint8Array {
   return buf;
 }
 function _decodeBytes(bytes: Uint8Array, encoding: Encoding): string {
+  if (bytes.length === 0) return '';
   if (encoding === 'utf-8') return decodeUtf8(bytes, false, false);
   if (encoding === 'ascii' || encoding === 'latin1') {
-    if (bytes.length === 0) return '';
     if (bytes.length <= 65536) return String.fromCharCode.apply(null, bytes as unknown as number[]);
     let s = '';
     for (let i = 0; i < bytes.length; i += 65536)

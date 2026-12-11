@@ -157,5 +157,27 @@ describe('fino:tty/frame width helpers', () => {
     t.equal(clusterWidth('é'), 1, 'accented cluster is one cell');
     t.equal(clusterWidth('日'), 2, 'wide cluster is two cells');
     t.equal(clusterWidth('❤️'), 2, 'VS16 forces emoji presentation width');
+    t.equal(stringWidth('Hello, World! 123'), 17, 'printable ASCII fast path');
+    t.equal(stringWidth('\x07\x00abc'), 3, 'ASCII control characters count as 0 width');
+    t.deepEqual(graphemes('abc'), ['a', 'b', 'c'], 'ASCII graphemes fast path');
+    t.equal(clusterWidth('A'), 1, 'ASCII cluster fast path');
+  });
+
+  it('caches SGR transitions for frozen interned styles without poisoning mutable objects', (t) => {
+    const a = internStyle({ fg: 'cyan' });
+    const b = internStyle({ fg: 'yellow', bold: true });
+    t.equal(styleToSgr(a, a), '', 'identical style reference returns empty transition');
+    const first = styleToSgr(a, b);
+    const second = styleToSgr(a, b);
+    t.equal(second, first, 'cached frozen transition matches');
+
+    const mutable: { fg?: 'red' | 'green'; bold?: boolean } = { fg: 'red' };
+    t.equal(styleToSgr(EMPTY_STYLE, mutable), '\x1b[31m');
+    mutable.fg = 'green';
+    t.equal(
+      styleToSgr(EMPTY_STYLE, mutable),
+      '\x1b[32m',
+      'mutated non-frozen style is not stale-cached',
+    );
   });
 });

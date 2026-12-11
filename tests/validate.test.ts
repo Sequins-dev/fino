@@ -567,4 +567,77 @@ describe('fino:validate schema normalization and inference', () => {
     t.equal(second.list[0].k, 1, 'mutating array-of-objects default does not leak');
     t.equal(defaultObj.nested.flag, true, 'original schema default object untouched');
   });
+
+  it('copy-on-write returns input reference unchanged when no defaults apply and copies when defaults apply', (t) => {
+    const noDefaults = compile(
+      v.object({
+        id: v.integer().min(1),
+        tags: v.array(v.string().min(1)),
+        nested: v.object({ flag: v.boolean() }),
+      }),
+    );
+    const input = { id: 7, tags: ['a', 'b'], nested: { flag: true } };
+    const res = noDefaults.safeParse(input);
+    t.equal(res.success, true);
+    if (res.success) {
+      const value = res.value as typeof input;
+      t.equal(value, input, 'top-level object reference preserved when no defaults exist');
+      t.equal(value.tags, input.tags, 'nested array reference preserved');
+      t.equal(value.nested, input.nested, 'nested object reference preserved');
+    }
+
+    const withDefaults = compile(
+      v.object({
+        id: v.integer(),
+        role: v.string().default('user'),
+        nested: v.object({ count: v.integer().default(0) }),
+      }),
+    );
+    const partial = { id: 1, nested: {} };
+    const filled = withDefaults.parse(partial) as Record<string, any>;
+    t.notEqual(filled, partial, 'new object allocated when defaults apply');
+    t.notEqual(
+      filled.nested,
+      partial.nested,
+      'new nested object allocated when nested defaults apply',
+    );
+    t.equal(filled.role, 'user');
+    t.equal(filled.nested.count, 0);
+    t.equal('role' in partial, false, 'input object is never mutated');
+    t.equal('count' in partial.nested, false, 'nested input object is never mutated');
+
+    const alreadyFull = { id: 2, role: 'admin', nested: { count: 5 } };
+    const unchanged = withDefaults.parse(alreadyFull);
+    t.equal(
+      unchanged,
+      alreadyFull,
+      'already-populated input keeps original reference even when schema has defaults',
+    );
+  });
+
+  it('supports mixed primitive + object enums and re-entrant parse() calls', (t) => {
+    const mixedEnum = compile({
+      enum: ['alpha', 42, true, null, { nested: [1, 2] }],
+    });
+    t.equal(mixedEnum.safeParse('alpha').success, true);
+    t.equal(mixedEnum.safeParse(42).success, true);
+    t.equal(mixedEnum.safeParse(true).success, true);
+    t.equal(mixedEnum.safeParse(null).success, true);
+    t.equal(mixedEnum.safeParse({ nested: [1, 2] }).success, true);
+    t.equal(mixedEnum.safeParse({ nested: [1, 3] }).success, false);
+    t.equal(mixedEnum.safeParse('beta').success, false);
+
+    // Re-entrant parse() inside a custom getter exercises the fallback ValidationState path.
+    const inner = compile(v.object({ n: v.integer().min(10) }));
+    const outer = compile(v.object({ x: v.integer().min(1) }));
+    const payload = {
+      get x() {
+        const innerRes = inner.safeParse({ n: 3 });
+        t.equal(innerRes.success, false, 'nested validation failure stays isolated');
+        return 5;
+      },
+    };
+    const outerRes = outer.safeParse(payload);
+    t.equal(outerRes.success, true, 'outer validation succeeds despite re-entrant inner failure');
+  });
 });

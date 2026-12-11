@@ -7,7 +7,7 @@
  * @internal
  */
 import { Pointer } from 'fino:ffi';
-import { decodeUtf8 } from 'internal:encoding';
+import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
 import { offload } from 'internal:runtime/loop';
 import {
   requireSqlite,
@@ -23,6 +23,15 @@ import {
   SQLITE_BLOB,
   SQLITE_NULL,
 } from 'internal:database/sqlite/bindings';
+
+const SCRATCH_SIZE = 4096;
+const _utf8Encoder = new TextEncoder();
+const _bindScratch = new Uint8Array(SCRATCH_SIZE);
+const _bindScratchPtr = Pointer.of(_bindScratch);
+const _readScratch = new Uint8Array(SCRATCH_SIZE);
+const ITERATE_BATCH_SIZE = 32;
+
+type SqliteSymbols = ReturnType<typeof requireSqlite>['symbols'];
 
 // SQLITE_TRANSIENT = (sqlite3_destructor_type)(-1): tells sqlite to copy the value.
 const _TRANSIENT = (() => {
@@ -84,8 +93,13 @@ export interface SqliteColumn {
 }
 
 /** Read a single result column from a stepped `sqlite3_stmt*`. */
-export function readColumn(stmtPtr: ArrayBuffer, col: number, safeIntegers: boolean): SqlValue {
-  const s = requireSqlite().symbols;
+export function readColumn(
+  stmtPtr: ArrayBuffer,
+  col: number,
+  safeIntegers: boolean,
+  symbols?: SqliteSymbols,
+): SqlValue {
+  const s = symbols ?? requireSqlite().symbols;
   const type = s.sqlite3_column_type!(stmtPtr, col) as number;
   switch (type) {
     case SQLITE_NULL:
@@ -100,6 +114,10 @@ export function readColumn(stmtPtr: ArrayBuffer, col: number, safeIntegers: bool
       const ptr = s.sqlite3_column_text!(stmtPtr, col) as ArrayBuffer | null;
       const bytes = s.sqlite3_column_bytes!(stmtPtr, col) as number;
       if (!ptr || bytes === 0) return '';
+      if (bytes <= SCRATCH_SIZE) {
+        Pointer.copyFromInto(_readScratch, ptr, bytes);
+        return decodeUtf8(_readScratch.subarray(0, bytes), false, false);
+      }
       return decodeUtf8(Pointer.copyFrom(ptr, bytes) as Uint8Array, false, false);
     }
     case SQLITE_BLOB: {
@@ -114,22 +132,36 @@ export function readColumn(stmtPtr: ArrayBuffer, col: number, safeIntegers: bool
 }
 
 /** Bind a single JS parameter value to 1-based slot `idx` on `sqlite3_stmt*`. */
-export function bindParam(stmtPtr: ArrayBuffer, idx: number, val: SqlValue): void {
-  const s = requireSqlite().symbols;
+export function bindParam(
+  stmtPtr: ArrayBuffer,
+  idx: number,
+  val: SqlValue,
+  symbols?: SqliteSymbols,
+): void {
+  const s = symbols ?? requireSqlite().symbols;
   if (val === null || val === undefined) {
     s.sqlite3_bind_null!(stmtPtr, idx);
   } else if (typeof val === 'bigint') {
     s.sqlite3_bind_int64!(stmtPtr, idx, val);
   } else if (typeof val === 'number') {
-    if (Number.isSafeInteger(val)) {
+    if ((val | 0) === val) {
+      s.sqlite3_bind_int!(stmtPtr, idx, val);
+    } else if (Number.isSafeInteger(val)) {
       s.sqlite3_bind_int64!(stmtPtr, idx, BigInt(val));
     } else {
       s.sqlite3_bind_double!(stmtPtr, idx, val);
     }
   } else if (typeof val === 'string') {
-    const enc = cstr(val);
-    // enc.length - 1: UTF-8 byte count without the null terminator cstr() appends.
-    s.sqlite3_bind_text!(stmtPtr, idx, Pointer.of(enc), enc.length - 1, _TRANSIENT);
+    if (val.length === 0) {
+      // Pass a non-NULL pointer with length 0 so SQLite binds '' rather than SQL NULL.
+      s.sqlite3_bind_text!(stmtPtr, idx, _bindScratchPtr, 0, _TRANSIENT);
+    } else if (val.length * 3 <= SCRATCH_SIZE) {
+      const { written } = _utf8Encoder.encodeInto(val, _bindScratch);
+      s.sqlite3_bind_text!(stmtPtr, idx, _bindScratchPtr, written, _TRANSIENT);
+    } else {
+      const enc = encodeUtf8(val);
+      s.sqlite3_bind_text!(stmtPtr, idx, Pointer.of(enc), enc.byteLength, _TRANSIENT);
+    }
   } else if (val instanceof Uint8Array) {
     s.sqlite3_bind_blob!(stmtPtr, idx, Pointer.of(val), val.byteLength, _TRANSIENT);
   }
@@ -162,6 +194,11 @@ export class Statement {
   readonly #sql: string;
   readonly #safeIntegers: boolean;
   #ptr: ArrayBuffer | null = null;
+  #symbols: SqliteSymbols | null = null;
+  #paramCount = 0;
+  #namedParams: Array<{ idx: number; name: string }> | null = null;
+  #namedSet: Set<string> | null = null;
+  #hasAnonymousParams = false;
   #finalized = false;
   #colNames: string[] | null = null;
 
@@ -205,16 +242,44 @@ export class Statement {
     const addr = new DataView(ppStmt).getBigUint64(0, true);
     if (addr === 0n) throw new Error('sqlite3_prepare_v2: returned null statement');
     this.#ptr = ppStmt;
+    this.#symbols = s;
+    const paramCount = s.sqlite3_bind_parameter_count!(ppStmt) as number;
+    this.#paramCount = paramCount;
+    if (paramCount > 0) {
+      let namedParams: Array<{ idx: number; name: string }> | null = null;
+      let namedSet: Set<string> | null = null;
+      let hasAnon = false;
+      for (let i = 1; i <= paramCount; i++) {
+        const namPtr = s.sqlite3_bind_parameter_name!(ppStmt, i) as ArrayBuffer | null;
+        if (!namPtr) {
+          hasAnon = true;
+          continue;
+        }
+        const raw = readCStr(namPtr);
+        const c0 = raw.charCodeAt(0);
+        const name = c0 === 58 || c0 === 36 || c0 === 64 ? raw.slice(1) : raw;
+        if (namedParams === null) {
+          namedParams = [];
+          namedSet = new Set();
+        }
+        namedParams.push({ idx: i, name });
+        namedSet!.add(name);
+      }
+      this.#namedParams = namedParams;
+      this.#namedSet = namedSet;
+      this.#hasAnonymousParams = hasAnon;
+    }
     return ppStmt;
   }
 
   #colCount(ptr: ArrayBuffer): number {
-    return requireSqlite().symbols.sqlite3_column_count!(ptr) as number;
+    const s = this.#symbols ?? requireSqlite().symbols;
+    return s.sqlite3_column_count!(ptr) as number;
   }
 
   #getColNames(ptr: ArrayBuffer): string[] {
     if (this.#colNames) return this.#colNames;
-    const s = requireSqlite().symbols;
+    const s = this.#symbols ?? requireSqlite().symbols;
     const n = this.#colCount(ptr);
     this.#colNames = [];
     for (let i = 0; i < n; i++) {
@@ -226,71 +291,70 @@ export class Statement {
 
   #readRow = (ptr: ArrayBuffer): Record<string, SqlValue> => {
     const names = this.#getColNames(ptr);
+    const s = this.#symbols!;
+    const safe = this.#safeIntegers;
     const row: Record<string, SqlValue> = {};
     for (let i = 0; i < names.length; i++) {
-      row[names[i]!] = readColumn(ptr, i, this.#safeIntegers);
+      row[names[i]!] = readColumn(ptr, i, safe, s);
     }
     return row;
   };
 
   #readValues = (ptr: ArrayBuffer): SqlValue[] => {
     const count = this.#getColNames(ptr).length;
+    const s = this.#symbols!;
+    const safe = this.#safeIntegers;
     const row = new Array<SqlValue>(count);
-    for (let i = 0; i < count; i++) row[i] = readColumn(ptr, i, this.#safeIntegers);
+    for (let i = 0; i < count; i++) row[i] = readColumn(ptr, i, safe, s);
     return row;
   };
 
   #bindArgs(ptr: ArrayBuffer, params: SqlValue[]): void {
-    const s = requireSqlite().symbols;
-    const count = s.sqlite3_bind_parameter_count!(ptr) as number;
+    const count = this.#paramCount;
     if (params.length !== count) {
       throw new Error(
         `sqlite parameter binding: expected ${count} positional parameters, got ${params.length}`,
       );
     }
+    const s = this.#symbols!;
     s.sqlite3_reset!(ptr);
-    s.sqlite3_clear_bindings!(ptr);
-    for (let i = 0; i < params.length; i++) {
-      bindParam(ptr, i + 1, params[i]);
+    if (count > 0) {
+      s.sqlite3_clear_bindings!(ptr);
+      for (let i = 0; i < count; i++) {
+        bindParam(ptr, i + 1, params[i], s);
+      }
     }
   }
 
   #bindNamed(ptr: ArrayBuffer, params: Record<string, SqlValue>): void {
-    const s = requireSqlite().symbols;
-    const count = s.sqlite3_bind_parameter_count!(ptr) as number;
-    const expected = new Set<string>();
-    let anonymousCount = 0;
-    for (let i = 1; i <= count; i++) {
-      const namPtr = s.sqlite3_bind_parameter_name!(ptr, i) as ArrayBuffer | null;
-      if (!namPtr) {
-        anonymousCount++;
-        continue;
-      }
-      expected.add(readCStr(namPtr).replace(/^[:$@]/, ''));
-    }
-    if (anonymousCount > 0) {
+    if (this.#hasAnonymousParams) {
       throw new Error(
         'sqlite parameter binding: named parameter object cannot bind anonymous positional parameters',
       );
     }
-    const actual = Object.keys(params);
-    for (const name of expected) {
-      if (!Object.prototype.hasOwnProperty.call(params, name)) {
-        throw new Error(`sqlite parameter binding: missing named parameter '${name}'`);
+    const expected = this.#namedSet;
+    const namedParams = this.#namedParams;
+    if (expected !== null) {
+      for (const name of expected) {
+        if (!Object.prototype.hasOwnProperty.call(params, name)) {
+          throw new Error(`sqlite parameter binding: missing named parameter '${name}'`);
+        }
       }
     }
-    for (const name of actual) {
-      if (!expected.has(name)) {
+    for (const name in params) {
+      if (!Object.prototype.hasOwnProperty.call(params, name)) continue;
+      if (expected === null || !expected.has(name)) {
         throw new Error(`sqlite parameter binding: extra named parameter '${name}'`);
       }
     }
+    const s = this.#symbols!;
     s.sqlite3_reset!(ptr);
-    s.sqlite3_clear_bindings!(ptr);
-    for (let i = 1; i <= count; i++) {
-      const namPtr = s.sqlite3_bind_parameter_name!(ptr, i) as ArrayBuffer | null;
-      if (!namPtr) continue;
-      const name = readCStr(namPtr).replace(/^[:$@]/, '');
-      bindParam(ptr, i, params[name]!);
+    if (namedParams !== null) {
+      s.sqlite3_clear_bindings!(ptr);
+      for (let i = 0; i < namedParams.length; i++) {
+        const entry = namedParams[i]!;
+        bindParam(ptr, entry.idx, params[entry.name]!, s);
+      }
     }
   }
 
@@ -339,7 +403,7 @@ export class Statement {
       offload(() => {
         const ptr = this.#compile();
         this.#resolveParams(ptr, params);
-        const s = requireSqlite().symbols;
+        const s = this.#symbols!;
         const rc = s.sqlite3_step!(ptr) as number;
         s.sqlite3_reset!(ptr);
         if (rc !== SQLITE_DONE && rc !== SQLITE_ROW) {
@@ -378,7 +442,7 @@ export class Statement {
       offload(() => {
         const ptr = this.#compile();
         this.#resolveParams(ptr, params);
-        const s = requireSqlite().symbols;
+        const s = this.#symbols!;
         const rc = s.sqlite3_step!(ptr) as number;
         if (rc === SQLITE_ROW) {
           const row = this.#readRow(ptr);
@@ -469,7 +533,7 @@ export class Statement {
       offload(() => {
         const ptr = this.#compile();
         this.#resolveParams(ptr, params);
-        const s = requireSqlite().symbols;
+        const s = this.#symbols!;
         const rows: R[] = [];
         while (true) {
           const rc = s.sqlite3_step!(ptr) as number;
@@ -534,52 +598,67 @@ export class Statement {
   }
 
   async *#iterate<R>(params: SqlValue[], read: (ptr: ArrayBuffer) => R): AsyncGenerator<R> {
-    // Serialize per step (not the whole iteration) so consumers may run other
+    // Serialize per batch (not the whole iteration) so consumers may run other
     // operations on this connection between rows; multiple active statements
     // are legal as long as native calls never overlap.
-    const s = requireSqlite().symbols;
+    const s = this.#symbols ?? requireSqlite().symbols;
     let ptr: ArrayBuffer | null = null;
-    const nextStep = () =>
-      this.#db._serialize(() =>
-        offload(() => {
-          // finalize() between rows frees the native statement.
-          if (this.#ptr !== ptr) throw new Error('Statement is finalized');
-          const rc = s.sqlite3_step!(ptr!) as number;
-          if (rc === SQLITE_ROW) return { rc, row: read(ptr!) };
-          if (rc === SQLITE_DONE) return { rc };
-          const error = dbErrMsg(this.#db.ptr);
-          // Reset so a busy first step can be retried from the start.
-          s.sqlite3_reset!(ptr!);
-          return { rc, error };
-        }),
-      );
-    const failed = (step: { rc: number; error?: string }) =>
-      this.#db._makeError(`sqlite3: step failed: ${step.error}`, step.rc);
-    // Only the compile and the first step are retried while busy: no row has
-    // reached the caller yet, so starting over is invisible.
-    let step = await this.#db._whileBusy(async () => {
-      ptr = await this.#db._serialize(() =>
+    const failed = (rc: number, error?: string) =>
+      this.#db._makeError(`sqlite3: step failed: ${error}`, rc);
+    // Compile, bind, and step ONLY the first row in one offload so a 1-row
+    // query keeps its statement active (and SHARED lock held) until the caller
+    // requests the next row, and a busy first step can be retried cleanly.
+    const first = await this.#db._whileBusy(async () => {
+      const res = await this.#db._serialize(() =>
         offload(() => {
           const compiled = this.#compile();
           this.#resolveParams(compiled, params);
-          return compiled;
+          ptr = compiled;
+          const rc = s.sqlite3_step!(compiled) as number;
+          if (rc === SQLITE_ROW) return { rc, row: read(compiled) };
+          if (rc === SQLITE_DONE) return { rc };
+          const error = dbErrMsg(this.#db.ptr);
+          s.sqlite3_reset!(compiled);
+          return { rc, error };
         }),
       );
-      const first = await nextStep();
-      if (first.rc !== SQLITE_ROW && first.rc !== SQLITE_DONE) throw failed(first);
-      return first;
+      if (res.rc !== SQLITE_ROW && res.rc !== SQLITE_DONE) throw failed(res.rc, res.error);
+      return res;
     });
+    const nextBatch = () =>
+      this.#db._serialize(() =>
+        offload(() => {
+          // finalize() between batches frees the native statement.
+          if (this.#finalized || this.#ptr !== ptr) throw new Error('Statement is finalized');
+          const rows: R[] = [];
+          for (let i = 0; i < ITERATE_BATCH_SIZE; i++) {
+            const rc = s.sqlite3_step!(ptr!) as number;
+            if (rc === SQLITE_ROW) {
+              rows.push(read(ptr!));
+              continue;
+            }
+            if (rc === SQLITE_DONE) {
+              return { rows, done: true, rc };
+            }
+            const error = dbErrMsg(this.#db.ptr);
+            s.sqlite3_reset!(ptr!);
+            return { rows, done: true, rc, error };
+          }
+          return { rows, done: false, rc: SQLITE_ROW };
+        }),
+      );
     try {
-      while (true) {
-        if (step.rc === SQLITE_ROW) {
-          yield step.row!;
-          step = await nextStep();
-          continue;
+      if (first.rc === SQLITE_ROW) {
+        yield first.row!;
+        while (true) {
+          const batch = await nextBatch();
+          for (let i = 0; i < batch.rows.length; i++) {
+            if (this.#finalized || this.#ptr !== ptr) throw new Error('Statement is finalized');
+            yield batch.rows[i]!;
+          }
+          if (batch.error !== undefined) throw failed(batch.rc, batch.error);
+          if (batch.done) break;
         }
-        if (step.rc === SQLITE_DONE) {
-          break;
-        }
-        throw failed(step);
       }
     } finally {
       await this.#db._serialize(async () => {

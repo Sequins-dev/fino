@@ -1,8 +1,14 @@
 import { describe, it } from 'fino:test/test';
-import { MAX_POSTGRES_FRAME_LENGTH, readFrame } from 'internal:database/postgres/codec';
+import {
+  MAX_POSTGRES_FRAME_LENGTH,
+  decodeValue,
+  readFrame,
+  readFrameParts,
+} from 'internal:database/postgres/codec';
 import type { BufferedBytesReader } from 'internal:stream';
 import {
   decodeBackendMessage,
+  decodeBackendParts,
   decodeByteaText,
   encodeBind,
   encodeCancelRequest,
@@ -156,5 +162,68 @@ describe('Postgres protocol messages', () => {
     // Minimum valid frame length (4 = length field only, 0-byte body) succeeds.
     const minFrame = new Uint8Array([0x4e, 0x00, 0x00, 0x00, 0x04]);
     t.deepEqual(await readFrame(readerFor(minFrame)), minFrame);
+
+    // readFrameParts + decodeBackendParts zero-copy DataRow decoding
+    const dataRowFrame = new Uint8Array([
+      0x44,
+      0,
+      0,
+      0,
+      15, // 'D', length=15
+      0,
+      2, // 2 columns
+      0,
+      0,
+      0,
+      3,
+      0x31,
+      0x32,
+      0x33, // "123"
+      0xff,
+      0xff,
+      0xff,
+      0xff, // NULL
+    ]);
+    dataRowFrame[4] = dataRowFrame.byteLength - 1;
+    const parts = await readFrameParts(readerFor(dataRowFrame));
+    t.ok(parts !== null);
+    const decoded = decodeBackendParts(parts.tag, parts.payload, false);
+    t.equal(decoded.type, 'DataRow');
+    if (decoded.type === 'DataRow') {
+      t.equal(decoded.values.length, 2);
+      t.equal(decoded.values[0]!.buffer, parts.payload.buffer, 'zero-copy subarray shares buffer');
+      t.equal(decoded.values[1], null);
+    }
+  });
+
+  it('decodes bytea hex/escape and fast ASCII int2/int4/int8/bool values accurately', (t) => {
+    const enc = new TextEncoder();
+    t.deepEqual(
+      Array.from(decodeByteaText(enc.encode('\\x00deadBEEFff'))),
+      [0x00, 0xde, 0xad, 0xbe, 0xef, 0xff],
+    );
+    t.deepEqual(
+      Array.from(decodeByteaText(enc.encode('a\\\\b\\000\\377'))),
+      [0x61, 0x5c, 0x62, 0x00, 0xff],
+    );
+    t.throws(() => decodeByteaText(enc.encode('\\x0')), /malformed bytea hex/i);
+    t.throws(() => decodeByteaText(enc.encode('\\xzz')), /malformed bytea hex/i);
+
+    const field = (typeOid: number) => ({
+      name: 'v',
+      tableOid: 0,
+      columnAttribute: 1,
+      typeOid,
+      typeSize: -1,
+      typeModifier: -1,
+      format: 0 as const,
+    });
+    t.equal(decodeValue(field(16), enc.encode('t')), true);
+    t.equal(decodeValue(field(16), enc.encode('f')), false);
+    t.equal(decodeValue(field(21), enc.encode('-32768')), -32768);
+    t.equal(decodeValue(field(23), enc.encode('2147483647')), 2147483647);
+    t.equal(decodeValue(field(23), enc.encode('-2147483648')), -2147483648);
+    t.equal(decodeValue(field(20), enc.encode('9007199254740991')), 9007199254740991n);
+    t.equal(decodeValue(field(20), enc.encode('-9223372036854775808')), -9223372036854775808n);
   });
 });

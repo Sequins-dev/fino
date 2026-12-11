@@ -149,8 +149,10 @@ export class Counter {
   #meter: Meter;
   /** The validated, non-empty instrument name. */
   #name: string;
-  /** Instrument options (unit, description) merged into every record. */
-  #options: MetricInstrumentOptions;
+  /** Instrument unit. */
+  #unit: string;
+  /** Instrument description. */
+  #description: string;
   /**
    * Binds the counter to a meter and validates its name.
    *
@@ -160,7 +162,8 @@ export class Counter {
   constructor(meter: Meter, name: string, options: MetricInstrumentOptions = {}) {
     this.#meter = meter;
     this.#name = requireNonEmptyName('metric instrument', name);
-    this.#options = options;
+    this.#unit = options.unit || '';
+    this.#description = options.description || '';
   }
   /**
    * Adds `value` to the counter for the given attribute set.
@@ -177,12 +180,16 @@ export class Counter {
    * bytes.add(4096, { device: 'nvme0' });
    * ```
    */
-  add(value: number, attributes: Attributes = {}): void {
-    this.#meter.record(this.#name, value, {
-      ...this.#options,
+  add(value: number, attributes?: Attributes): void {
+    this.#meter._recordValidated(
+      this.#name,
+      'counter',
+      value,
+      this.#unit,
+      this.#description,
       attributes,
-      kind: 'counter',
-    });
+      undefined,
+    );
   }
 }
 /**
@@ -207,8 +214,10 @@ export class UpDownCounter {
   #meter: Meter;
   /** The validated, non-empty instrument name. */
   #name: string;
-  /** Instrument options (unit, description) merged into every record. */
-  #options: MetricInstrumentOptions;
+  /** Instrument unit. */
+  #unit: string;
+  /** Instrument description. */
+  #description: string;
   /**
    * Binds the up-down counter to a meter and validates its name.
    *
@@ -217,7 +226,8 @@ export class UpDownCounter {
   constructor(meter: Meter, name: string, options: MetricInstrumentOptions = {}) {
     this.#meter = meter;
     this.#name = requireNonEmptyName('metric instrument', name);
-    this.#options = options;
+    this.#unit = options.unit || '';
+    this.#description = options.description || '';
   }
   /**
    * Adds a signed `value` to the counter for the given attribute set.
@@ -233,12 +243,16 @@ export class UpDownCounter {
    * queued.add(-2, { queue: 'email' });
    * ```
    */
-  add(value: number, attributes: Attributes = {}): void {
-    this.#meter.record(this.#name, value, {
-      ...this.#options,
+  add(value: number, attributes?: Attributes): void {
+    this.#meter._recordValidated(
+      this.#name,
+      'updowncounter',
+      value,
+      this.#unit,
+      this.#description,
       attributes,
-      kind: 'updowncounter',
-    });
+      undefined,
+    );
   }
 }
 /**
@@ -276,8 +290,10 @@ export class HistogramInstrument {
   #meter: Meter;
   /** The validated, non-empty instrument name. */
   #name: string;
-  /** Instrument options (unit, description) merged into every record. */
-  #options: MetricInstrumentOptions;
+  /** Instrument unit. */
+  #unit: string;
+  /** Instrument description. */
+  #description: string;
   /** The explicit bucket boundaries, defaulted to the OTel standard set. */
   #boundaries: number[];
   /**
@@ -298,7 +314,8 @@ export class HistogramInstrument {
   ) {
     this.#meter = meter;
     this.#name = requireNonEmptyName('metric instrument', name);
-    this.#options = options;
+    this.#unit = options.unit || '';
+    this.#description = options.description || '';
     this.#boundaries = Array.isArray(options.advice?.explicitBucketBoundaries)
       ? [...options.advice!.explicitBucketBoundaries!]
       : DEFAULT_HISTOGRAM_BOUNDARIES;
@@ -317,15 +334,16 @@ export class HistogramInstrument {
    * size.record(2048, { route: '/upload' });
    * ```
    */
-  record(value: number, attributes: Attributes = {}): void {
-    this.#meter.record(this.#name, value, {
-      ...this.#options,
+  record(value: number, attributes?: Attributes): void {
+    this.#meter._recordValidated(
+      this.#name,
+      'histogram',
+      value,
+      this.#unit,
+      this.#description,
       attributes,
-      kind: 'histogram',
-      explicitBounds: this.#boundaries,
-    } as MetricInstrumentOptions & {
-      explicitBounds?: number[];
-    });
+      this.#boundaries,
+    );
   }
 }
 /**
@@ -407,8 +425,10 @@ export class Gauge {
   #meter: Meter;
   /** The validated, non-empty instrument name. */
   #name: string;
-  /** Instrument options (unit, description) merged into every record. */
-  #options: MetricInstrumentOptions;
+  /** Instrument unit. */
+  #unit: string;
+  /** Instrument description. */
+  #description: string;
   /**
    * Binds the gauge to a meter and validates its name.
    *
@@ -417,7 +437,8 @@ export class Gauge {
   constructor(meter: Meter, name: string, options: MetricInstrumentOptions = {}) {
     this.#meter = meter;
     this.#name = requireNonEmptyName('metric instrument', name);
-    this.#options = options;
+    this.#unit = options.unit || '';
+    this.#description = options.description || '';
   }
   /**
    * Records the current `value` for the given attribute set.
@@ -432,12 +453,16 @@ export class Gauge {
    * ratio.record(0.92, { tier: 'l1' });
    * ```
    */
-  record(value: number, attributes: Attributes = {}): void {
-    this.#meter.record(this.#name, value, {
-      ...this.#options,
+  record(value: number, attributes?: Attributes): void {
+    this.#meter._recordValidated(
+      this.#name,
+      'gauge',
+      value,
+      this.#unit,
+      this.#description,
       attributes,
-      kind: 'gauge',
-    });
+      undefined,
+    );
   }
 }
 /**
@@ -565,6 +590,57 @@ export class Meter {
    * meter.record('widgets.built', 3, { kind: 'counter', unit: '1', attributes: { line: 'a' } });
    * ```
    */
+  /** @internal Fast path for pre-validated instruments; short-circuits when no topics have subscribers. */
+  _recordValidated(
+    metricName: string,
+    kind: string,
+    value: number,
+    unit: string,
+    description: string,
+    attributes: Attributes | undefined,
+    explicitBounds: number[] | undefined,
+  ): void {
+    const topics = this.#getTopics(metricName, kind);
+    const recordTopic = this.#recordTopic;
+    let active = recordTopic.hasSubscribers;
+    if (!active) {
+      for (let i = 0; i < topics.length; i++) {
+        if (topics[i]!.hasSubscribers) {
+          active = true;
+          break;
+        }
+      }
+      if (!active) return;
+    }
+    const activeContext = getActiveSpanContext();
+    const record: MetricRecord = {
+      schemaVersion: OTEL_SCHEMA_VERSION,
+      name: metricName,
+      value,
+      timeUnixNano: nowUnixNano(),
+      unit,
+      description,
+      kind,
+      attributes: attributes ? { ...attributes } : {},
+      scope: { ...this.#scope },
+      resource: this.#provider.resource,
+    };
+    if (explicitBounds) record.explicitBounds = explicitBounds;
+    if (activeContext) {
+      const exemplarContext: MetricExemplarContext = {};
+      if (activeContext.traceId) exemplarContext.traceId = activeContext.traceId;
+      if (activeContext.spanId) exemplarContext.spanId = activeContext.spanId;
+      if (activeContext.traceFlags !== undefined) {
+        exemplarContext.traceFlags = activeContext.traceFlags;
+      }
+      record.exemplarContext = exemplarContext;
+    }
+    for (let i = 0; i < topics.length; i++) {
+      const t = topics[i]!;
+      if (t.hasSubscribers) t.publish(record);
+    }
+    if (recordTopic.hasSubscribers) recordTopic.publish(record);
+  }
   record(
     name: string,
     value: number,
@@ -573,33 +649,15 @@ export class Meter {
     } = {},
   ): void {
     const metricName = requireNonEmptyName('metric instrument', name);
-    const activeContext = getActiveSpanContext();
-    const exemplarContext: MetricExemplarContext | null = activeContext
-      ? {
-          ...(activeContext.traceId ? { traceId: activeContext.traceId } : {}),
-          ...(activeContext.spanId ? { spanId: activeContext.spanId } : {}),
-          ...(activeContext.traceFlags !== undefined
-            ? { traceFlags: activeContext.traceFlags }
-            : {}),
-        }
-      : null;
-    const kind = options.kind || 'record';
-    const record: MetricRecord = {
-      schemaVersion: OTEL_SCHEMA_VERSION,
-      name: metricName,
+    this._recordValidated(
+      metricName,
+      options.kind || 'record',
       value,
-      timeUnixNano: nowUnixNano(),
-      unit: options.unit || '',
-      description: options.description || '',
-      kind,
-      attributes: { ...(options.attributes || {}) },
-      scope: { ...this.#scope },
-      resource: this.#provider.resource,
-      ...(options.explicitBounds ? { explicitBounds: options.explicitBounds } : {}),
-      ...(exemplarContext ? { exemplarContext } : {}),
-    };
-    for (const t of this.#getTopics(metricName, kind)) t.publish(record);
-    this.#recordTopic.publish(record);
+      options.unit || '',
+      options.description || '',
+      options.attributes,
+      options.explicitBounds,
+    );
   }
   /**
    * Creates a monotonic `Counter` bound to this meter.
@@ -849,11 +907,30 @@ export interface MetricAggregatorOptions {
   cardinalityLimit?: number;
 }
 
+const EMPTY_ATTRIBUTES_KEY = canonicalKey({});
+
+function isEmptyRecord(obj: Attributes | undefined): boolean {
+  if (!obj) return true;
+  for (const _ in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, _)) return false;
+  }
+  return true;
+}
+
+function findHistogramBucket(bounds: readonly number[], value: number): number {
+  let lo = 0;
+  let hi = bounds.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (value <= bounds[mid]!) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
 function buildHistogramBuckets(bounds: number[], value: number): number[] {
-  const bucketCounts = new Array(bounds.length + 1).fill(0);
-  let index = bounds.findIndex((bound) => value <= bound);
-  if (index === -1) index = bucketCounts.length - 1;
-  bucketCounts[index] = 1;
+  const bucketCounts = new Array<number>(bounds.length + 1).fill(0);
+  bucketCounts[findHistogramBucket(bounds, value)] = 1;
   return bucketCounts;
 }
 
@@ -960,9 +1037,28 @@ export class MetricAggregator {
    * cumulative and delta stores. Returns `false` if dropped by cardinality limit.
    */
   record(metric: MetricRecord): boolean {
-    const prepared = MetricAggregator.applyView(metric, this.#views);
-    const instrumentKey = MetricAggregator.instrumentKey(prepared);
-    const attrKey = MetricAggregator.attributesKey(prepared.attributes || {});
+    let prepared = metric;
+    const views = this.#views;
+    if (views.length > 0) {
+      let matchesAny = false;
+      for (let i = 0; i < views.length; i++) {
+        const view = views[i]!;
+        if (!view.instrumentName || view.instrumentName === metric.name) {
+          matchesAny = true;
+          break;
+        }
+      }
+      if (matchesAny) prepared = MetricAggregator.applyView(metric, views);
+    }
+    const scopeName = prepared.scope?.name || '';
+    const scopeVersion = prepared.scope?.version || '';
+    const name = prepared.name || '';
+    const kind = MetricAggregator.normalizeKind(prepared.kind || 'record');
+    const unit = prepared.unit || '';
+    const instrumentKey = `${scopeName}\0${scopeVersion}\0${name}\0${kind}\0${unit}`;
+    const attrKey = isEmptyRecord(prepared.attributes)
+      ? EMPTY_ATTRIBUTES_KEY
+      : MetricAggregator.attributesKey(prepared.attributes!);
     let seen = this.#seriesByInstrument.get(instrumentKey);
     if (!seen) {
       seen = new Set<string>();
@@ -972,7 +1068,7 @@ export class MetricAggregator {
       if (seen.size >= this.#cardinalityLimit) return false;
       seen.add(attrKey);
     }
-    const key = MetricAggregator.seriesKey(prepared);
+    const key = `${instrumentKey}\0${attrKey}`;
     MetricAggregator.accumulate(this.#cumulative, key, prepared);
     MetricAggregator.accumulate(this.#delta, key, prepared);
     return true;
@@ -1070,14 +1166,14 @@ export class MetricAggregator {
 
   /** Canonical order-independent string key for an attribute map via `canonicalKey`. */
   static attributesKey(attributes: Attributes): string {
-    const target = attributes || {};
+    if (isEmptyRecord(attributes)) return EMPTY_ATTRIBUTES_KEY;
     try {
-      return canonicalKey(target);
+      return canonicalKey(attributes);
     } catch {
       try {
-        return canonicalText(target);
+        return canonicalText(attributes);
       } catch {
-        return JSON.stringify(Object.entries(target).sort());
+        return JSON.stringify(Object.entries(attributes).sort());
       }
     }
   }
@@ -1114,35 +1210,35 @@ export class MetricAggregator {
 
   /** Fold one measurement into a running aggregate map under `key`. */
   static accumulate(store: Map<string, MetricRecord>, key: string, metric: MetricRecord): void {
-    const normalized = {
-      ...MetricAggregator.clone(metric),
-      aggregationKind: MetricAggregator.normalizeKind(
-        metric.kind || metric.aggregationKind || 'record',
-      ),
-    };
     const existing = store.get(key);
     if (!existing) {
-      store.set(key, initializeAggregate(normalized));
+      store.set(key, initializeAggregate(metric));
       return;
     }
-    const exemplar = createExemplar(normalized);
-    const aggregationKind = existing.aggregationKind || normalized.aggregationKind;
+    const aggregationKind =
+      existing.aggregationKind ||
+      MetricAggregator.normalizeKind(metric.kind || metric.aggregationKind || 'record');
     if (aggregationKind === 'counter' || aggregationKind === 'updowncounter') {
-      existing.value = Number(existing.value || 0) + Number(normalized.value || 0);
+      existing.value = Number(existing.value || 0) + Number(metric.value || 0);
     } else if (aggregationKind === 'histogram') {
-      const value = Number(normalized.value || 0);
+      const value = Number(metric.value || 0);
       existing.count = Number(existing.count || 0) + 1;
       existing.sum = Number(existing.sum || 0) + value;
       existing.min = typeof existing.min === 'number' ? Math.min(existing.min, value) : value;
       existing.max = typeof existing.max === 'number' ? Math.max(existing.max, value) : value;
-      const buckets = buildHistogramBuckets(existing.explicitBounds || [], value);
-      existing.bucketCounts = (existing.bucketCounts || []).map(
-        (count, index) => Number(count || 0) + Number(buckets[index] || 0),
-      );
+      const bounds = existing.explicitBounds || [];
+      let bucketCounts = existing.bucketCounts;
+      if (!bucketCounts || bucketCounts.length !== bounds.length + 1) {
+        bucketCounts = new Array<number>(bounds.length + 1).fill(0);
+        existing.bucketCounts = bucketCounts;
+      }
+      const idx = findHistogramBucket(bounds, value);
+      bucketCounts[idx] = Number(bucketCounts[idx] || 0) + 1;
     } else {
-      if (normalized.value !== undefined) existing.value = normalized.value;
-      if (normalized.timeUnixNano !== undefined) existing.timeUnixNano = normalized.timeUnixNano;
+      if (metric.value !== undefined) existing.value = metric.value;
+      if (metric.timeUnixNano !== undefined) existing.timeUnixNano = metric.timeUnixNano;
     }
+    const exemplar = createExemplar(metric);
     if (exemplar) existing.exemplars = [exemplar];
   }
 

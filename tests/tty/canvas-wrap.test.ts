@@ -63,6 +63,30 @@ describe('internal:tty/canvas', () => {
     t.deepEqual(frame.hits, [{ id: 'btn', depth: 2, x: 1, y: 0, width: 4, height: 1 }]);
     t.deepEqual(frame.cursor, { row: 0, column: 3, shape: 'bar' });
   });
+
+  it('SoA fill memoizes style merges over heterogeneous cells and draw mixes ASCII fast path with wide glyphs', (t) => {
+    const canvas = new Canvas(8, 2);
+    const red = internStyle({ fg: 'red' });
+    const blue = internStyle({ fg: 'blue' });
+    const bgYellow = internStyle({ bg: 'yellow' });
+
+    canvas.draw(0, 0, [textRow('abcd', red)]);
+    canvas.draw(4, 0, [textRow('日本', blue)]);
+    canvas.fill({ x: 2, y: 0, width: 4, height: 1 }, bgYellow);
+
+    const frame = canvas.toFrame();
+    t.equal(rowText(frame.rows[0]!), 'abcd日本', 'fill preserves underlying ASCII and wide glyphs');
+    t.equal(frame.rows[0]!.segments[0]!.style, red, 'unfilled prefix keeps original style');
+    t.equal(
+      frame.rows[0]!.segments[1]!.style.bg,
+      'yellow',
+      'filled ASCII region merges bg onto red',
+    );
+    t.equal(frame.rows[0]!.segments[1]!.style.fg, 'red', 'filled ASCII region preserves fg');
+    t.equal(frame.rows[0]!.segments[2]!.style.bg, 'yellow', 'filled wide cell merges bg onto blue');
+    t.equal(frame.rows[0]!.segments[2]!.style.fg, 'blue', 'filled wide cell preserves fg');
+    t.equal(frame.rows[0]!.segments[3]!.style, blue, 'unfilled suffix keeps original blue style');
+  });
 });
 
 describe('internal:tty/wrap', () => {

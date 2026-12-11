@@ -99,4 +99,16 @@ describe('fino:template — mustache core', () => {
       'custom delimiters remain out of scope',
     );
   });
+  it('escapeHtml returns clean strings unchanged and escapes all five HTML characters anywhere in the string', (t) => {
+    const clean = 'plain ascii and unicode é😀 12345';
+    t.equal(escapeHtml(clean), clean, 'clean string returned unchanged');
+    t.equal(escapeHtml(''), '', 'empty string returned unchanged');
+    t.equal(
+      escapeHtml(`prefix & < > " ' suffix`),
+      'prefix &amp; &lt; &gt; &quot; &#39; suffix',
+      'escapes all five characters with prefix and suffix preserved',
+    );
+    t.equal(escapeHtml('&'), '&amp;', 'single character at index 0');
+    t.equal(escapeHtml("end'"), 'end&#39;', 'single character at last index');
+  });
 });

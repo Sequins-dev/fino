@@ -35,7 +35,7 @@
  * ```
  */
 import { Context, type ContextScope } from './context/index.ts';
-import { topic } from './context/topic.ts';
+import { Topic, topic } from './context/topic.ts';
 import { writeLine } from 'internal:runtime/libc';
 import { emitLogRecord, getActiveTraceContext } from './internal/diagnostics.ts';
 /**
@@ -287,6 +287,14 @@ const severityNumbers: Record<LogLevel, number> = {
 };
 const logContext = new Context<Fields>('fino:log:context');
 const logTopic = topic<LogRecord>('fino:log');
+const levelTopics: Record<LogLevel, Topic<LogRecord>> = {
+  trace: topic<LogRecord>('fino:log:trace'),
+  debug: topic<LogRecord>('fino:log:debug'),
+  info: topic<LogRecord>('fino:log:info'),
+  warn: topic<LogRecord>('fino:log:warn'),
+  error: topic<LogRecord>('fino:log:error'),
+  fatal: topic<LogRecord>('fino:log:fatal'),
+};
 /**
  * Disposable scope returned by `withLogContext()`.
  *
@@ -443,6 +451,10 @@ export class Logger {
    * @internal
    */
   #level: LogLevel;
+  /** Cached numeric threshold matching `#level`. @internal */
+  #levelNum: number;
+  /** Cached per-logger topic `fino:log:<name>`. @internal */
+  #loggerTopic: Topic<LogRecord>;
   /**
    * Logger-scoped fields shallow-copied from the constructor options and merged
    * over the async log context on every record. Child loggers inherit and extend
@@ -469,6 +481,8 @@ export class Logger {
     if (name.length === 0) throw new Error('Logger name must be a non-empty string');
     this.#name = name;
     this.#level = normalizeLevel(options.level, 'trace');
+    this.#levelNum = levels[this.#level];
+    this.#loggerTopic = topic<LogRecord>(`fino:log:${name}`);
     this.#context = cloneFields(options.context);
   }
   /**
@@ -552,29 +566,39 @@ export class Logger {
    * log.log('warn', 'slow request', { durationMs: 1200 });
    * ```
    */
-  log(level: LogLevel, message: unknown, fields: Fields = {}): void {
-    const normalizedLevel = normalizeLevel(level);
-    if (!shouldEmit(normalizedLevel, this.#level)) return;
+  #emit(level: LogLevel, levelNum: number, message: unknown, fields?: Fields): void {
+    if (levelNum < this.#levelNum) return;
+    const levelTopic = levelTopics[level];
+    const loggerTopic = this.#loggerTopic;
+    const hasGlobal = logTopic.hasSubscribers;
+    const hasLevel = levelTopic.hasSubscribers;
+    const hasLogger = loggerTopic.hasSubscribers;
+    if (!hasGlobal && !hasLevel && !hasLogger) return;
     const activeSpan = getActiveTraceContext();
-    const error = normalizeError(message) ?? normalizeError((fields as Fields).error);
+    const error =
+      normalizeError(message) ?? (fields !== undefined ? normalizeError(fields.error) : undefined);
+    const asyncCtx = logContext.get();
     const record: LogRecord = {
       timestamp: new Date().toISOString(),
-      level: normalizedLevel,
+      level,
       logger: this.#name,
       message: normalizeMessage(message),
-      fields: cloneFields(fields),
-      context: {
-        ...getLogContext(),
-        ...this.#context,
-      },
-      ...(error ? { error } : {}),
-      ...(activeSpan?.traceId ? { traceId: activeSpan.traceId } : {}),
-      ...(activeSpan?.spanId ? { spanId: activeSpan.spanId } : {}),
-      ...(activeSpan?.traceFlags !== undefined ? { traceFlags: activeSpan.traceFlags } : {}),
+      fields: fields !== undefined ? cloneFields(fields) : {},
+      context: asyncCtx ? { ...asyncCtx, ...this.#context } : { ...this.#context },
     };
-    logTopic.publish(record);
-    topic<LogRecord>(`fino:log:${normalizedLevel}`).publish(record);
-    topic<LogRecord>(`fino:log:${this.#name}`).publish(record);
+    if (error) record.error = error;
+    if (activeSpan) {
+      if (activeSpan.traceId) record.traceId = activeSpan.traceId;
+      if (activeSpan.spanId) record.spanId = activeSpan.spanId;
+      if (activeSpan.traceFlags !== undefined) record.traceFlags = activeSpan.traceFlags;
+    }
+    if (hasGlobal) logTopic.publish(record);
+    if (hasLevel) levelTopic.publish(record);
+    if (hasLogger) loggerTopic.publish(record);
+  }
+  log(level: LogLevel, message: unknown, fields?: Fields): void {
+    const normalizedLevel = normalizeLevel(level);
+    this.#emit(normalizedLevel, levels[normalizedLevel], message, fields);
   }
   /**
    * Emit a trace-level record.
@@ -583,8 +607,8 @@ export class Logger {
    * createLogger({ name: 'api' }).trace('cache lookup');
    * ```
    */
-  trace(message: unknown, fields: Fields = {}): void {
-    this.log('trace', message, fields);
+  trace(message: unknown, fields?: Fields): void {
+    this.#emit('trace', 10, message, fields);
   }
   /**
    * Emit a debug-level record.
@@ -593,8 +617,8 @@ export class Logger {
    * createLogger({ name: 'api' }).debug('cache miss', { key: 'user:1' });
    * ```
    */
-  debug(message: unknown, fields: Fields = {}): void {
-    this.log('debug', message, fields);
+  debug(message: unknown, fields?: Fields): void {
+    this.#emit('debug', 20, message, fields);
   }
   /**
    * Emit an info-level record.
@@ -603,8 +627,8 @@ export class Logger {
    * createLogger({ name: 'api' }).info('request started');
    * ```
    */
-  info(message: unknown, fields: Fields = {}): void {
-    this.log('info', message, fields);
+  info(message: unknown, fields?: Fields): void {
+    this.#emit('info', 30, message, fields);
   }
   /**
    * Emit a warn-level record.
@@ -613,8 +637,8 @@ export class Logger {
    * createLogger({ name: 'api' }).warn('rate limit near capacity');
    * ```
    */
-  warn(message: unknown, fields: Fields = {}): void {
-    this.log('warn', message, fields);
+  warn(message: unknown, fields?: Fields): void {
+    this.#emit('warn', 40, message, fields);
   }
   /**
    * Emit an error-level record.
@@ -623,8 +647,8 @@ export class Logger {
    * createLogger({ name: 'api' }).error(new Error('database unavailable'));
    * ```
    */
-  error(message: unknown, fields: Fields = {}): void {
-    this.log('error', message, fields);
+  error(message: unknown, fields?: Fields): void {
+    this.#emit('error', 50, message, fields);
   }
   /**
    * Emit a fatal-level record.
@@ -633,8 +657,8 @@ export class Logger {
    * createLogger({ name: 'api' }).fatal('process cannot continue');
    * ```
    */
-  fatal(message: unknown, fields: Fields = {}): void {
-    this.log('fatal', message, fields);
+  fatal(message: unknown, fields?: Fields): void {
+    this.#emit('fatal', 60, message, fields);
   }
 }
 /**

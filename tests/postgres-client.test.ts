@@ -804,6 +804,99 @@ describe('fino:database/postgres client', () => {
       await served;
     }
   });
+  it('promotes reused PostgresStatement to named prepared statement, skips Parse+Describe, and closes on finalize()', async (t) => {
+    const server = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const rounds: string[][] = [];
+    const closedStatements: string[] = [];
+    const served = (async () => {
+      const sock = await server.accept();
+      if (!sock) return;
+      try {
+        const [reader, writer] = sock.split();
+        await readStartup(reader);
+        await writeBackend(
+          writer,
+          backend('R', i32(0) as Uint8Array<ArrayBuffer>),
+          backend('K', concat([i32(42), new Uint8Array([1, 2, 3, 4])]) as Uint8Array<ArrayBuffer>),
+          backend('Z', enc.encode('I') as Uint8Array<ArrayBuffer>),
+        );
+        while (true) {
+          const tags: string[] = [];
+          let hasParse = false;
+          let hasDescribe = false;
+          let hasBind = false;
+          let closeCount = 0;
+          while (true) {
+            const msg = await readClientMessage(reader);
+            if (msg.tag === 'X') return;
+            tags.push(msg.tag);
+            if (msg.tag === 'P') hasParse = true;
+            if (msg.tag === 'D') hasDescribe = true;
+            if (msg.tag === 'B') hasBind = true;
+            if (msg.tag === 'C') {
+              closeCount++;
+              const [stmtName] = readCString(msg.body, 1);
+              closedStatements.push(stmtName);
+            }
+            if (msg.tag === 'S' || msg.tag === 'Q') break;
+          }
+          rounds.push(tags);
+          if (tags.includes('Q')) {
+            await writeBackend(
+              writer,
+              backend('C', cstring('SELECT 1') as Uint8Array<ArrayBuffer>),
+              backend('Z', enc.encode('I') as Uint8Array<ArrayBuffer>),
+            );
+            continue;
+          }
+          const responses: Uint8Array[] = [];
+          for (let i = 0; i < closeCount; i++) responses.push(backend('3'));
+          if (hasParse) responses.push(backend('1'));
+          if (hasBind) responses.push(backend('2'));
+          if (hasDescribe) responses.push(rowDescription('value', 23));
+          responses.push(
+            dataRow('7'),
+            backend('C', cstring('SELECT 1') as Uint8Array<ArrayBuffer>),
+            backend('Z', enc.encode('I') as Uint8Array<ArrayBuffer>),
+          );
+          await writeBackend(writer, ...(responses as Uint8Array<ArrayBuffer>[]));
+        }
+      } finally {
+        sock.close();
+      }
+    })();
+    try {
+      const addr = server.address as { port: number };
+      await using db = await PostgresDatabase.open(
+        `postgres://ada@127.0.0.1:${addr.port}/app?sslmode=disable`,
+      );
+      const stmt = db.prepare('SELECT $1::int AS value');
+      t.deepEqual(
+        await stmt.get(7),
+        { value: 7 },
+        '1st run uses unnamed Parse+Bind+Describe+Execute',
+      );
+      t.deepEqual(await stmt.get(7), { value: 7 }, '2nd run promotes to named prepared statement');
+      t.deepEqual(
+        await stmt.get(7),
+        { value: 7 },
+        '3rd run reuses named statement without Parse/Describe',
+      );
+      stmt.finalize();
+      // Next extended query piggybacks Close('S', stmtName)
+      t.deepEqual(await db.prepare('SELECT 7 AS value').get(), { value: 7 });
+
+      t.deepEqual(rounds[0], ['P', 'B', 'D', 'E', 'S'], '1st execution: P B D E S');
+      t.deepEqual(rounds[1], ['P', 'B', 'D', 'E', 'S'], '2nd execution promotes: P B D E S');
+      t.deepEqual(rounds[2], ['B', 'E', 'S'], '3rd execution skips Parse+Describe: B E S');
+      t.equal(rounds[3]![0], 'C', 'finalize() piggybacked Close onto next pipeline');
+      t.equal(closedStatements.length, 1, 'exactly one named statement closed');
+      t.match(closedStatements[0]!, /^__fino_s_\d+$/, 'closed statement has generated name');
+    } finally {
+      server.close();
+      await served;
+    }
+  });
 });
 
 describe('fino:database/postgres live server', { skip: !env.FINO_TEST_POSTGRES_URL }, () => {

@@ -110,6 +110,10 @@ const _SYMBOLS = {
     parameters: ['pointer', 'i32'],
     result: 'i32',
   },
+  sqlite3_bind_int: {
+    parameters: ['pointer', 'i32', 'i32'],
+    result: 'i32',
+  },
   sqlite3_bind_int64: {
     parameters: ['pointer', 'i32', 'i64'],
     result: 'i32',

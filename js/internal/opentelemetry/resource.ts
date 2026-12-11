@@ -63,11 +63,30 @@ export function nowUnixNano(): number {
   return (performance.timeOrigin + performance.now()) * 1e6;
 }
 
+const RANDOM_POOL_SIZE = 4096;
+let randomPool: Uint8Array<ArrayBuffer> | null = null;
+let randomPoolOffset = RANDOM_POOL_SIZE;
+
 /**
  * Generates a cryptographically random lowercase hex string of `length` characters.
  */
 export function randomHex(length: number): string {
-  return encodeHex(crypto.getRandomValues(new Uint8Array(Math.ceil(length / 2)))).slice(0, length);
+  if (length <= 0) return '';
+  const byteLen = (length + 1) >> 1;
+  let slice: Uint8Array;
+  if (byteLen <= RANDOM_POOL_SIZE) {
+    if (randomPool === null) randomPool = new Uint8Array(RANDOM_POOL_SIZE);
+    if (randomPoolOffset + byteLen > RANDOM_POOL_SIZE) {
+      crypto.getRandomValues(randomPool);
+      randomPoolOffset = 0;
+    }
+    slice = randomPool.subarray(randomPoolOffset, randomPoolOffset + byteLen);
+    randomPoolOffset += byteLen;
+  } else {
+    slice = crypto.getRandomValues(new Uint8Array(byteLen));
+  }
+  const out = encodeHex(slice);
+  return out.length === length ? out : out.slice(0, length);
 }
 
 /** Percent-encodes a value for safe use as a single colon-delimited topic segment. */
