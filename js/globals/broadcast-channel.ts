@@ -42,8 +42,10 @@
  * HTML BroadcastChannel API:
  * https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
  */
+import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
 import { Event, EventTarget, _markEventTrusted } from './eventtarget.ts';
-import { DOMException } from './encoding.ts';
+import { DOMException, structuredClone } from './encoding.ts';
+import { Blob, File, _getBlobBytes } from './blob.ts';
 import { serialize, deserialize } from 'internal:serializer';
 import { subscribe, publish, receive, unsubscribe, wakeSubscriber } from 'internal:broadcast';
 import { readable, removeRead } from 'internal:runtime/loop';
@@ -65,17 +67,228 @@ function currentOrigin(): string {
   return location?.origin === undefined ? '' : String(location.origin);
 }
 const BROADCAST_ENVELOPE = '__finoBroadcastChannel';
+const BROADCAST_HOST_TAG = '__finoBroadcastHost';
 const REALM_ID = `${Date.now()}-${Math.random()}`;
 const localChannels = new Map<string, Set<BroadcastChannel>>();
 const pendingLocalTasks: Array<{
   target: BroadcastChannel;
-  bytes: Uint8Array;
+  snapshot: unknown;
 }> = [];
 let localFlushScheduled = false;
-function enqueueLocalBroadcast(target: BroadcastChannel, bytes: Uint8Array): void {
+
+function containsCrossRealmHostObject(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (value instanceof Blob || value instanceof DOMException) return true;
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Boolean ||
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(value)
+  ) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (
+        Object.prototype.hasOwnProperty.call(value, i) &&
+        containsCrossRealmHostObject(value[i], seen)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (value instanceof Map) {
+    for (const [k, v] of value) {
+      if (containsCrossRealmHostObject(k, seen) || containsCrossRealmHostObject(v, seen)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (value instanceof Set) {
+    for (const v of value) {
+      if (containsCrossRealmHostObject(v, seen)) return true;
+    }
+    return false;
+  }
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    if (containsCrossRealmHostObject((value as Record<string, unknown>)[keys[i]!], seen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function encodeCrossRealmHostObjects(
+  value: unknown,
+  seen = new WeakMap<object, unknown>(),
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (value instanceof File) {
+    const encoded = {
+      [BROADCAST_HOST_TAG]: 'File',
+      name: value.name,
+      type: value.type,
+      lastModified: value.lastModified,
+      bytes: _getBlobBytes(value),
+    };
+    seen.set(value, encoded);
+    return encoded;
+  }
+  if (value instanceof Blob) {
+    const encoded = {
+      [BROADCAST_HOST_TAG]: 'Blob',
+      type: value.type,
+      bytes: _getBlobBytes(value),
+    };
+    seen.set(value, encoded);
+    return encoded;
+  }
+  if (value instanceof DOMException) {
+    const encoded = {
+      [BROADCAST_HOST_TAG]: 'DOMException',
+      message: value.message,
+      name: value.name,
+      stack: value.stack,
+    };
+    seen.set(value, encoded);
+    return encoded;
+  }
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Boolean ||
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(value) ||
+    value instanceof Error
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    seen.set(value, out);
+    for (let i = 0; i < value.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(value, i)) {
+        out[i] = encodeCrossRealmHostObjects(value[i], seen);
+      }
+    }
+    return out;
+  }
+  if (value instanceof Map) {
+    const out = new Map();
+    seen.set(value, out);
+    for (const [k, v] of value) {
+      out.set(encodeCrossRealmHostObjects(k, seen), encodeCrossRealmHostObjects(v, seen));
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set();
+    seen.set(value, out);
+    for (const v of value) {
+      out.add(encodeCrossRealmHostObjects(v, seen));
+    }
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  const out = Object.create(proto === null ? null : Object.prototype) as Record<string, unknown>;
+  seen.set(value, out);
+  for (const key of Object.keys(value)) {
+    out[key] = encodeCrossRealmHostObjects((value as Record<string, unknown>)[key], seen);
+  }
+  return out;
+}
+
+function decodeCrossRealmHostObjects(
+  value: unknown,
+  seen = new WeakMap<object, unknown>(),
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  const rec = value as Record<string, unknown>;
+  const tag = rec[BROADCAST_HOST_TAG];
+  if (tag === 'File') {
+    const file = new File([rec.bytes as Uint8Array], String(rec.name ?? ''), {
+      type: String(rec.type ?? ''),
+      ...(typeof rec.lastModified === 'number' ? { lastModified: rec.lastModified } : {}),
+    });
+    seen.set(value, file);
+    return file;
+  }
+  if (tag === 'Blob') {
+    const blob = new Blob([rec.bytes as Uint8Array], { type: String(rec.type ?? '') });
+    seen.set(value, blob);
+    return blob;
+  }
+  if (tag === 'DOMException') {
+    const err = new DOMException(String(rec.message ?? ''), String(rec.name ?? 'Error'));
+    if (typeof rec.stack === 'string') err.stack = rec.stack;
+    seen.set(value, err);
+    return err;
+  }
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Boolean ||
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(value) ||
+    value instanceof Error
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    seen.set(value, value);
+    for (let i = 0; i < value.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(value, i)) {
+        value[i] = decodeCrossRealmHostObjects(value[i], seen);
+      }
+    }
+    return value;
+  }
+  if (value instanceof Map) {
+    const entries = Array.from(value.entries());
+    value.clear();
+    seen.set(value, value);
+    for (const [k, v] of entries) {
+      value.set(decodeCrossRealmHostObjects(k, seen), decodeCrossRealmHostObjects(v, seen));
+    }
+    return value;
+  }
+  if (value instanceof Set) {
+    const items = Array.from(value.values());
+    value.clear();
+    seen.set(value, value);
+    for (const v of items) {
+      value.add(decodeCrossRealmHostObjects(v, seen));
+    }
+    return value;
+  }
+  seen.set(value, value);
+  for (const key of Object.keys(rec)) {
+    rec[key] = decodeCrossRealmHostObjects(rec[key], seen);
+  }
+  return value;
+}
+
+function enqueueLocalBroadcast(target: BroadcastChannel, snapshot: unknown): void {
   pendingLocalTasks.push({
     target,
-    bytes,
+    snapshot,
   });
   if (localFlushScheduled) return;
   localFlushScheduled = true;
@@ -85,7 +298,7 @@ function flushLocalBroadcasts(): void {
   localFlushScheduled = false;
   const tasks = pendingLocalTasks.splice(0);
   for (const task of tasks) {
-    task.target._deliverSerialized(task.bytes);
+    task.target._deliverLocal(task.snapshot);
   }
   if (pendingLocalTasks.length > 0) {
     localFlushScheduled = true;
@@ -274,6 +487,20 @@ export class BroadcastChannel extends EventTarget {
       );
     }
     if (this.#closed) throw new DOMException('BroadcastChannel is closed', 'InvalidStateError');
+    // Validate and snapshot synchronously through structuredClone so host
+    // objects (Blob, File, CryptoKey, DOMException) clone cleanly and
+    // uncloneable values throw DataCloneError before any delivery is scheduled.
+    let snapshot: unknown;
+    try {
+      snapshot = structuredClone(message);
+    } catch (err) {
+      throw err instanceof DOMException && err.name === 'DataCloneError'
+        ? err
+        : broadcastDataCloneError(err instanceof Error ? err.message : String(err));
+    }
+    const wireData = containsCrossRealmHostObject(snapshot)
+      ? encodeCrossRealmHostObjects(snapshot)
+      : snapshot;
     // serialize() returns [mainBytes, ...transferStores]; BroadcastChannel
     // does not support transfer, so we only need the main bytes.
     let serResult: Uint8Array[];
@@ -281,7 +508,7 @@ export class BroadcastChannel extends EventTarget {
       serResult = (serialize as (v: unknown) => Uint8Array[])({
         [BROADCAST_ENVELOPE]: true,
         senderRealmId: REALM_ID,
-        data: message,
+        data: wireData,
       });
     } catch (err) {
       throw broadcastDataCloneError(err instanceof Error ? err.message : String(err));
@@ -290,7 +517,7 @@ export class BroadcastChannel extends EventTarget {
     const channels = localChannels.get(this.#name);
     if (channels !== undefined) {
       for (const channel of channels) {
-        if (channel !== this) enqueueLocalBroadcast(channel, bytes);
+        if (channel !== this) enqueueLocalBroadcast(channel, snapshot);
       }
     }
     publish(this.#name, bytes, this.#handle);
@@ -387,20 +614,29 @@ export class BroadcastChannel extends EventTarget {
     unsubscribe(this.#handle);
   }
   /**
-   * Deliver serialized bytes queued by a same-Realm peer's `postMessage()`.
+   * Deliver a structuredClone snapshot queued by a same-Realm peer's
+   * `postMessage()`.
    *
-   * Invoked by the local flush queue on a later event-loop turn. Bytes are
-   * silently dropped if the channel closed while they were queued; envelope
-   * deserialization failures dispatch `messageerror` instead of `message`.
-   * Same-Realm senders are excluded at enqueue time, so no sender-id check is
-   * needed here.
+   * Each receiver gets an independent clone so sibling receivers cannot mutate
+   * each other's payloads, and host objects (Blob, File, CryptoKey,
+   * DOMException) preserve their runtime identity.
    *
    * @internal
    */
-  _deliverSerialized(bytes: Uint8Array): void {
+  _deliverLocal(snapshot: unknown): void {
     if (this.#closed) return;
-    const data = this.#deserializeEnvelope(bytes, true);
-    if (data === undefined) return;
+    let data: unknown;
+    try {
+      data = structuredClone(snapshot);
+    } catch {
+      const ev = new MessageEvent('messageerror', {
+        data: null,
+        origin: currentOrigin(),
+      });
+      _markEventTrusted(ev);
+      this.dispatchEvent(ev);
+      return;
+    }
     const ev = new MessageEvent('message', {
       data,
       origin: currentOrigin(),
@@ -410,16 +646,16 @@ export class BroadcastChannel extends EventTarget {
   }
   #deliverSerializedFromNative(bytes: Uint8Array): void {
     if (this.#closed) return;
-    const data = this.#deserializeEnvelope(bytes, false);
-    if (data === undefined) return;
+    const result = this.#deserializeEnvelope(bytes);
+    if (!result.deliver) return;
     const ev = new MessageEvent('message', {
-      data,
+      data: result.data,
       origin: currentOrigin(),
     });
     _markEventTrusted(ev);
     this.dispatchEvent(ev);
   }
-  #deserializeEnvelope(bytes: Uint8Array, local: boolean): unknown | undefined {
+  #deserializeEnvelope(bytes: Uint8Array): { deliver: boolean; data?: unknown } {
     let value: unknown;
     try {
       value = deserialize(bytes);
@@ -430,15 +666,25 @@ export class BroadcastChannel extends EventTarget {
       });
       _markEventTrusted(ev);
       this.dispatchEvent(ev);
-      return undefined;
+      return { deliver: false };
     }
     if (value !== null && typeof value === 'object') {
       const envelope = value as Record<string, unknown>;
       if (envelope[BROADCAST_ENVELOPE] === true) {
-        if (!local && envelope.senderRealmId === REALM_ID) return undefined;
-        return envelope.data;
+        if (envelope.senderRealmId === REALM_ID) return { deliver: false };
+        return { deliver: true, data: decodeCrossRealmHostObjects(envelope.data) };
       }
     }
-    return value;
+    return { deliver: true, data: decodeCrossRealmHostObjects(value) };
   }
 }
+
+patchWebIdlInterface(BroadcastChannel, {
+  tag: 'BroadcastChannel',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['name', 'postMessage', 'close', 'onmessage', 'onmessageerror'],
+  memberLengths: {
+    postMessage: 1,
+    close: 0,
+  },
+});

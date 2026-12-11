@@ -36,21 +36,20 @@
  *   retry: <ms>\n         ← optional; integer ms reconnection interval
  *   \n                    ← blank line dispatches the event
  *
- * ## EventSource reconnection (WHATWG spec + pragmatic additions)
+ * ## EventSource reconnection (HTML §9.2.2)
  *
- * - Reconnects on: EOF (stream ended normally), network errors, and HTTP
- *   status codes 429, 500, 502, 503, 504 (retriable errors).
+ * - Reconnects on: EOF (stream ended normally) and network errors.
  * - Follows HTTP redirects for 301, 302, 303, 307, and 308 responses via
  *   `HttpTransport`, resolving relative `Location` values against the current
  *   request URL. Redirects are capped at 20 hops and fail closed.
- * - Does NOT reconnect on: wrong Content-Type, other HTTP error statuses, or
- *   redirect loop/invalid redirect failures.
- * - HTTP 204 closes the stream gracefully without reconnecting.
+ * - Fails the connection (`readyState = CLOSED`, dispatches `error`, no
+ *   reconnect) on any non-200 HTTP status (including `204`, `429`, and `5xx`),
+ *   wrong `Content-Type` MIME essence, or redirect loop/invalid redirect
+ *   failures.
  * - Reconnection uses a configurable retry interval (default: 3000ms),
  *   updated dynamically by `retry:` fields in the event stream.
- * - The `Last-Event-ID` header is sent on every reconnect attempt once any
- *   `id:` field has been seen — including an empty `id:` field, which is sent
- *   as an empty header value per the WHATWG spec rather than omitted.
+ * - The `Last-Event-ID` header is sent on reconnect attempts only when the
+ *   last event ID string is non-empty per HTML §9.2.2.
  *
  * ## Credentials, CORS, and TLS
  *
@@ -60,6 +59,7 @@
  * cookie jar, or browser CORS enforcement. `Set-Cookie` response headers are
  * ignored. TLS verification is enabled by default for `https:` URLs.
  */
+import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
 import { Headers } from '../net/http/index.ts';
 import type { SseEvent } from '../net/http/eventstream.ts';
 import { EventSourceReader } from '../net/http/eventstream.ts';
@@ -123,12 +123,18 @@ const CONNECTING = 0;
 const OPEN = 1;
 const CLOSED = 2;
 
-/** HTTP status codes that trigger reconnection rather than permanent failure. */
-const RETRIABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 /** Redirect cap for one connection attempt. */
 const MAX_REDIRECTS = 20;
 /** Default reconnection interval per WHATWG spec (3 seconds). */
 const DEFAULT_RETRY_MS = 3e3;
+
+function isEventStreamContentType(contentType: string): boolean {
+  const semi = contentType.indexOf(';');
+  const essence = (semi >= 0 ? contentType.slice(0, semi) : contentType)
+    .replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '')
+    .toLowerCase();
+  return essence === 'text/event-stream';
+}
 
 function eventSourceBaseUrl(): string | undefined {
   const location = (globalThis as { location?: unknown }).location;
@@ -167,16 +173,15 @@ function resolveEventSourceUrl(url: string): string {
  */
 export class EventSource extends EventTarget {
   /** Ready state value while connecting or reconnecting. */
-  static CONNECTING = CONNECTING;
+  static readonly CONNECTING = CONNECTING;
   /** Ready state value while the stream is open. */
-  static OPEN = OPEN;
+  static readonly OPEN = OPEN;
   /** Ready state value after `close()` or terminal failure. */
-  static CLOSED = CLOSED;
+  static readonly CLOSED = CLOSED;
 
   #url: string;
   #readyState: number;
-  // null = no id: field ever received; '' = empty id: field received.
-  #lastEventId: string | null;
+  #lastEventId: string;
   #retryInterval: number;
   #extraHeaders: Headers;
   #tlsOptions: EventSourceInit['tls'] | undefined;
@@ -198,7 +203,7 @@ export class EventSource extends EventTarget {
     super();
     this.#url = resolveEventSourceUrl(String(url));
     this.#readyState = CONNECTING;
-    this.#lastEventId = null;
+    this.#lastEventId = '';
     this.#retryInterval = DEFAULT_RETRY_MS;
     this.#extraHeaders = init?.headers ? new Headers(init.headers) : new Headers();
     this.#tlsOptions = init?.tls;
@@ -228,7 +233,7 @@ export class EventSource extends EventTarget {
 
   /** The last event ID received from the server (or `""` before any `id:` field). */
   get lastEventId() {
-    return this.#lastEventId ?? '';
+    return this.#lastEventId;
   }
 
   /** Whether the constructor was created with `withCredentials: true`. */
@@ -315,7 +320,7 @@ export class EventSource extends EventTarget {
         const headers = new Headers(this.#extraHeaders);
         headers.set('accept', 'text/event-stream');
         headers.set('cache-control', 'no-store');
-        if (this.#lastEventId !== null) {
+        if (this.#lastEventId !== '') {
           headers.set('last-event-id', this.#lastEventId);
         }
 
@@ -338,24 +343,9 @@ export class EventSource extends EventTarget {
         const ct = response.headers.get('content-type') ?? '';
         const origin = new URL(response.url || this.#url).origin;
 
-        // ---- HTTP 204: graceful server-side close --------------------------
-        if (status === 204) {
-          this.#readyState = CLOSED;
-          return;
-        }
-
-        // ---- Retriable server error (429, 5xx) -----------------------------
-        if (RETRIABLE_STATUSES.has(status)) {
-          await response.body?.cancel(undefined).catch(() => {});
-          response = null;
-          this.#fireError();
-          if (this.#readyState === CLOSED) return;
-          if (!(await this.#waitForRetry())) return;
-          continue;
-        }
-
-        // ---- Fatal: wrong status or content-type ---------------------------
-        if (status !== 200 || !ct.includes('text/event-stream')) {
+        // ---- HTML §9.2.2: any non-200 status (including 204/429/5xx) or
+        // wrong MIME essence fails the connection permanently. ---------------
+        if (status !== 200 || !isEventStreamContentType(ct)) {
           this.#readyState = CLOSED;
           this.#fireError();
           return;
@@ -375,11 +365,17 @@ export class EventSource extends EventTarget {
 
         const esReader = new EventSourceReader(
           response.body as unknown as AsyncIterable<Uint8Array>,
+          {
+            onLastEventId: (id) => {
+              this.#lastEventId = id;
+            },
+            onRetry: (ms) => {
+              this.#retryInterval = ms;
+            },
+          },
         );
         for await (const event of esReader) {
           if (this.#readyState === CLOSED) return;
-          if (event.retry !== null) this.#retryInterval = event.retry;
-          if (event.id !== null) this.#lastEventId = event.id;
           this.#fireMessage(event, origin);
         }
 
@@ -425,7 +421,7 @@ export class EventSource extends EventTarget {
   #fireMessage(event: SseEvent, origin: string) {
     const e = new MessageEvent(event.type, {
       data: event.data,
-      lastEventId: this.#lastEventId ?? '',
+      lastEventId: this.#lastEventId,
       origin,
     });
     this.dispatchEvent(e);
@@ -436,3 +432,23 @@ export class EventSource extends EventTarget {
     this.dispatchEvent(e);
   }
 }
+
+patchWebIdlInterface(EventSource, {
+  tag: 'EventSource',
+  constructorLength: 1,
+  enumerablePrototypeMembers: [
+    'url',
+    'withCredentials',
+    'readyState',
+    'onopen',
+    'onmessage',
+    'onerror',
+    'close',
+  ],
+  memberLengths: { close: 0 },
+  constants: [
+    ['CONNECTING', CONNECTING],
+    ['OPEN', OPEN],
+    ['CLOSED', CLOSED],
+  ],
+});

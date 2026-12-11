@@ -604,7 +604,7 @@ describe('Body consumption', () => {
     t.equal(await clone.text(), 'payload', 'clone body is independently readable');
   });
   it('clone() rejects after request or response body consumption', async (t) => {
-    const req = new Request('/submit', {
+    const req = new Request('https://example.com/submit', {
       method: 'POST',
       body: 'done',
     });
@@ -615,7 +615,7 @@ describe('Body consumption', () => {
     t.throws(() => res.clone(), /disturbed Response/i);
   });
   it('formData() parses application/x-www-form-urlencoded bodies with duplicates', async (t) => {
-    const req = new Request('/submit', {
+    const req = new Request('https://example.com/submit', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' },
       body: 'name=Alice+Smith&tag=one&tag=two&encoded=%E2%9C%93',
@@ -670,7 +670,7 @@ describe('Request constructor', () => {
     t.equal(await req.text(), 'hello');
   });
   it('new Request(url, { body: Uint8Array })', async (t) => {
-    const req = new Request('/', {
+    const req = new Request('https://example.com/', {
       method: 'PUT',
       body: encodeUtf8('abc'),
     });

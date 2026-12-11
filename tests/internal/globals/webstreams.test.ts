@@ -1786,20 +1786,20 @@ describe('Web Streams release/cancel conformance edges', () => {
       /receiver expected/,
       'WritableStream.locked brand-checks receiver',
     );
-    t.throws(
+    await t.rejects(
       () => readerClosed.call({}),
       /receiver expected/,
-      'ReadableStreamDefaultReader.closed brand-checks receiver',
+      'ReadableStreamDefaultReader.closed brand-checks receiver via rejected promise',
     );
-    t.throws(
+    await t.rejects(
       () => byobClosed.call({}),
       /receiver expected/,
-      'ReadableStreamBYOBReader.closed brand-checks receiver',
+      'ReadableStreamBYOBReader.closed brand-checks receiver via rejected promise',
     );
-    t.throws(
+    await t.rejects(
       () => writerClosed.call({}),
       /receiver expected/,
-      'WritableStreamDefaultWriter.closed brand-checks receiver',
+      'WritableStreamDefaultWriter.closed brand-checks receiver via rejected promise',
     );
     await t.rejects(
       () => (ReadableStream.prototype.pipeTo as any).call(new ReadableStream(), {}),
@@ -2091,5 +2091,179 @@ describe('Web Streams release/cancel conformance edges', () => {
     ac.abort(new Error('backpressure abort'));
     releaseWrite();
     await t.rejects(() => pipeP, /backpressure abort/);
+  });
+});
+
+describe('WHATWG Streams WebIDL conformance', () => {
+  it('installs WebIDL data-property toStringTag, enumerable members, and constructor lengths across all 13 classes', (t) => {
+    const specs: Array<[Function, string, number, readonly string[]]> = [
+      [
+        ReadableStream,
+        'ReadableStream',
+        0,
+        ['locked', 'cancel', 'getReader', 'pipeThrough', 'pipeTo', 'tee', 'values'],
+      ],
+      [
+        ReadableStreamDefaultReader,
+        'ReadableStreamDefaultReader',
+        1,
+        ['closed', 'cancel', 'read', 'releaseLock'],
+      ],
+      [
+        ReadableStreamBYOBReader,
+        'ReadableStreamBYOBReader',
+        1,
+        ['closed', 'cancel', 'read', 'releaseLock'],
+      ],
+      [
+        ReadableStreamDefaultController,
+        'ReadableStreamDefaultController',
+        0,
+        ['desiredSize', 'close', 'enqueue', 'error'],
+      ],
+      [
+        ReadableByteStreamController,
+        'ReadableByteStreamController',
+        0,
+        ['byobRequest', 'desiredSize', 'close', 'enqueue', 'error'],
+      ],
+      [
+        ReadableStreamBYOBRequest,
+        'ReadableStreamBYOBRequest',
+        0,
+        ['view', 'respond', 'respondWithNewView'],
+      ],
+      [WritableStream, 'WritableStream', 0, ['locked', 'abort', 'close', 'getWriter']],
+      [
+        WritableStreamDefaultWriter,
+        'WritableStreamDefaultWriter',
+        1,
+        ['closed', 'desiredSize', 'ready', 'abort', 'close', 'releaseLock', 'write'],
+      ],
+      [WritableStreamDefaultController, 'WritableStreamDefaultController', 0, ['signal', 'error']],
+      [TransformStream, 'TransformStream', 0, ['readable', 'writable']],
+      [
+        TransformStreamDefaultController,
+        'TransformStreamDefaultController',
+        0,
+        ['desiredSize', 'enqueue', 'error', 'terminate'],
+      ],
+      [ByteLengthQueuingStrategy, 'ByteLengthQueuingStrategy', 1, ['highWaterMark', 'size']],
+      [CountQueuingStrategy, 'CountQueuingStrategy', 1, ['highWaterMark', 'size']],
+    ];
+
+    for (const [ctor, tag, ctorLen, members] of specs) {
+      t.equal(ctor.length, ctorLen, `${tag}.length`);
+      const tagDesc = Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag)!;
+      t.equal(tagDesc.value, tag, `${tag}[Symbol.toStringTag] data value`);
+      t.equal(tagDesc.get, undefined, `${tag}[Symbol.toStringTag] is not a getter`);
+      t.equal(tagDesc.writable, false, `${tag}[Symbol.toStringTag] non-writable`);
+      t.equal(tagDesc.enumerable, false, `${tag}[Symbol.toStringTag] non-enumerable`);
+      t.equal(tagDesc.configurable, true, `${tag}[Symbol.toStringTag] configurable`);
+      for (const member of members) {
+        const desc = Object.getOwnPropertyDescriptor(ctor.prototype, member);
+        t.ok(desc !== undefined, `${tag}.prototype.${member} exists`);
+        t.equal(desc?.enumerable, true, `${tag}.prototype.${member} is enumerable`);
+      }
+    }
+
+    t.equal(
+      Object.getOwnPropertyDescriptor(ReadableStream, 'from')!.enumerable,
+      true,
+      'ReadableStream.from is enumerable',
+    );
+    t.equal(
+      ReadableStream.prototype[Symbol.asyncIterator],
+      ReadableStream.prototype.values,
+      'ReadableStream @@asyncIterator aliases values',
+    );
+  });
+
+  it('rejects direct construction of internal controller and BYOB request interfaces', (t) => {
+    for (const ctor of [
+      ReadableStreamDefaultController,
+      ReadableByteStreamController,
+      ReadableStreamBYOBRequest,
+      WritableStreamDefaultController,
+      TransformStreamDefaultController,
+    ]) {
+      t.throws(() => new (ctor as any)(), TypeError, `new ${ctor.name}() throws TypeError`);
+    }
+  });
+
+  it('enforces WebIDL brand checks and queuing strategy prototype accessors', async (t) => {
+    const readyGet = Object.getOwnPropertyDescriptor(
+      WritableStreamDefaultWriter.prototype,
+      'ready',
+    )!.get!;
+    await t.rejects(
+      () => readyGet.call({}),
+      TypeError,
+      'WritableStreamDefaultWriter.ready rejects on invalid receiver',
+    );
+    const desiredGet = Object.getOwnPropertyDescriptor(
+      WritableStreamDefaultWriter.prototype,
+      'desiredSize',
+    )!.get!;
+    t.throws(
+      () => desiredGet.call(WritableStreamDefaultWriter.prototype),
+      TypeError,
+      'WritableStreamDefaultWriter.desiredSize throws on prototype',
+    );
+    await t.rejects(
+      () => (ReadableStream.prototype.cancel as any).call({}),
+      TypeError,
+      'ReadableStream.cancel rejects on invalid receiver',
+    );
+    await t.rejects(
+      () => (WritableStream.prototype.abort as any).call({}),
+      TypeError,
+      'WritableStream.abort rejects on invalid receiver',
+    );
+
+    const countStrat = new CountQueuingStrategy({ highWaterMark: 5 });
+    t.equal(
+      Object.prototype.hasOwnProperty.call(countStrat, 'highWaterMark'),
+      false,
+      'CountQueuingStrategy.highWaterMark is inherited from prototype',
+    );
+    t.equal(countStrat.highWaterMark, 5);
+    t.equal(countStrat.size, new CountQueuingStrategy({ highWaterMark: 1 }).size);
+    t.equal(countStrat.size.name, 'size');
+    t.equal(countStrat.size.length, 0);
+    t.throws(() => (CountQueuingStrategy.prototype as any).size, TypeError);
+
+    const byteStrat = new ByteLengthQueuingStrategy({ highWaterMark: 16 });
+    t.equal(
+      Object.prototype.hasOwnProperty.call(byteStrat, 'highWaterMark'),
+      false,
+      'ByteLengthQueuingStrategy.highWaterMark is inherited from prototype',
+    );
+    t.equal(byteStrat.highWaterMark, 16);
+    t.equal(byteStrat.size.length, 1);
+    t.throws(() => (ByteLengthQueuingStrategy.prototype as any).size, TypeError);
+  });
+
+  it('throws TypeError when ReadableStreamBYOBRequest.respond is called with 0 arguments', async (t) => {
+    let capturedReq: ReadableStreamBYOBRequest | null = null;
+    const rs = new ReadableStream({
+      type: 'bytes',
+      pull(controller) {
+        const req = controller.byobRequest;
+        if (req) {
+          capturedReq = req;
+          t.throws(
+            () => (req.respond as any)(),
+            TypeError,
+            'respond() with 0 args throws TypeError',
+          );
+          req.respond(1);
+        }
+      },
+    });
+    const reader = rs.getReader({ mode: 'byob' });
+    await reader.read(new Uint8Array(4));
+    reader.releaseLock();
+    t.ok(capturedReq !== null, 'captured BYOB request');
   });
 });

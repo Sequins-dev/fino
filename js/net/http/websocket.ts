@@ -122,6 +122,7 @@ import { Blob } from '../../globals/blob.ts';
 import { ZlibRawMessageInflater } from '../../internal/compress/zlib.ts';
 import { BufferedBytesReader, type BytesReader, type BytesWriter } from '../../internal/stream.ts';
 import type { ConnectionTakeover } from 'internal:net/http/driver';
+import { BLOCKED_HTTP_PORTS } from '../../internal/net/http/alt-svc.ts';
 import {
   CLOSE_TIMEOUT_MS,
   DEFAULT_MAX_PAYLOAD,
@@ -605,9 +606,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    */
   send(data: string | ArrayBuffer | ArrayBufferView | Blob): Promise<void> {
     if (this.#readyState === CONNECTING) {
-      const err = new Error('WebSocket is not yet open');
-      err.name = 'InvalidStateError';
-      throw err;
+      throw new DOMException('WebSocket is not yet open', 'InvalidStateError');
     }
     if (this.#readyState !== OPEN) return Promise.resolve();
     let payload: Uint8Array;
@@ -676,19 +675,21 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    * await conn.close(1000, 'done');
    * ```
    */
-  async close(code: number = 1e3, reason: string = ''): Promise<void> {
-    if (this.#readyState === CLOSING || this.#readyState === CLOSED) return;
-    if (code !== 1e3 && !(code >= 3e3 && code <= 4999)) {
-      const err = new Error('Invalid WebSocket close code: ' + code);
-      err.name = 'InvalidAccessError';
-      throw err;
+  async close(code?: number, reason?: string): Promise<void> {
+    if (code !== undefined) {
+      code = Number(code);
+      if (!validApplicationCloseCode(code)) {
+        throw new DOMException('Invalid WebSocket close code: ' + code, 'InvalidAccessError');
+      }
     }
-    const reasonBytes = encodeUtf8(reason);
+    const reasonBytes = reason !== undefined ? encodeUtf8(String(reason)) : new Uint8Array(0);
     if (reasonBytes.byteLength > 123) {
-      const err = new Error('WebSocket close reason too long (max 123 UTF-8 bytes)');
-      err.name = 'SyntaxError';
-      throw err;
+      throw new DOMException(
+        'WebSocket close reason too long (max 123 UTF-8 bytes)',
+        'SyntaxError',
+      );
     }
+    if (this.#readyState === CLOSING || this.#readyState === CLOSED) return;
     await this.#closeHandshake(code, reasonBytes);
   }
   /**
@@ -707,7 +708,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     if (this.#readyState === CLOSING || this.#readyState === CLOSED) return;
     await this.#closeHandshake(1001, encodeUtf8(reason).subarray(0, 123));
   }
-  async #closeHandshake(code: number, reasonBytes: Uint8Array): Promise<void> {
+  async #closeHandshake(code: number | undefined, reasonBytes: Uint8Array): Promise<void> {
     // Nothing to hand-shake yet: fail the connection so the lookup, connect,
     // or upgrade in flight is abandoned rather than left running to its end.
     if (this.#readyState === CONNECTING) {
@@ -716,10 +717,16 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     }
     this.#readyState = CLOSING;
     this.#closeSent = true;
-    const payload = new Uint8Array(2 + reasonBytes.byteLength);
-    payload[0] = (code >>> 8) & 255;
-    payload[1] = code & 255;
-    payload.set(reasonBytes, 2);
+    let payload: Uint8Array;
+    if (code === undefined && reasonBytes.byteLength === 0) {
+      payload = new Uint8Array(0);
+    } else {
+      const effectiveCode = code ?? 1000;
+      payload = new Uint8Array(2 + reasonBytes.byteLength);
+      payload[0] = (effectiveCode >>> 8) & 255;
+      payload[1] = effectiveCode & 255;
+      payload.set(reasonBytes, 2);
+    }
     await this.#enqueue(() => this.#writeFrame(OP_CLOSE, payload));
     // Wait for peer CLOSE echo (or timeout)
     const closeTimer = loop.timeout(CLOSE_TIMEOUT_MS);
@@ -958,33 +965,35 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
    * ```
    */
   static connect(url: string | URL, opts: WebSocketConnectOptions = {}): WebSocketConnection {
-    const parsed = new URL(String(url));
+    let parsed: URL;
+    try {
+      parsed = new URL(String(url));
+    } catch {
+      throw new DOMException('The WebSocket URL is invalid', 'SyntaxError');
+    }
     const isWss = parsed.protocol === 'wss:';
     if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-      throw Object.assign(new Error('WebSocket URL must use ws: or wss: scheme'), {
-        name: 'SyntaxError',
-      });
+      throw new DOMException('WebSocket URL must use ws: or wss: scheme', 'SyntaxError');
     }
     if (parsed.hash !== '') {
-      throw Object.assign(new Error('WebSocket URL must not have a fragment identifier'), {
-        name: 'SyntaxError',
-      });
+      throw new DOMException('WebSocket URL must not have a fragment identifier', 'SyntaxError');
+    }
+    if (parsed.port !== '' && BLOCKED_HTTP_PORTS.has(Number(parsed.port))) {
+      throw new DOMException(`WebSocket port ${parsed.port} is blocked`, 'SecurityError');
     }
     // Normalize protocols and validate RFC 6455 token characters (RFC 9110 §5.6.2).
     const rawProtocols = opts.protocols ?? [];
-    const protocols = Array.isArray(rawProtocols) ? rawProtocols : [rawProtocols];
+    const protocols = Array.isArray(rawProtocols)
+      ? rawProtocols.map((item) => String(item))
+      : [String(rawProtocols)];
     const protoSet = new Set<string>();
     const tokenRe = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
     for (const p of protocols) {
-      if (typeof p !== 'string' || !tokenRe.test(p)) {
-        throw Object.assign(new Error('Invalid WebSocket subprotocol: ' + p), {
-          name: 'SyntaxError',
-        });
+      if (!tokenRe.test(p)) {
+        throw new DOMException('Invalid WebSocket subprotocol: ' + p, 'SyntaxError');
       }
       if (protoSet.has(p)) {
-        throw Object.assign(new Error('Duplicate WebSocket subprotocol: ' + p), {
-          name: 'SyntaxError',
-        });
+        throw new DOMException('Duplicate WebSocket subprotocol: ' + p, 'SyntaxError');
       }
       protoSet.add(p);
     }
@@ -1477,7 +1486,11 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   }
   #deliverMessage(msg: WebSocketMessage): void {
     const hasMessageListener = this.#messageListeners.size > 0;
-    const e = new MessageEvent('message', { data: msg.data });
+    let origin = '';
+    try {
+      origin = new URL(this.#url).origin;
+    } catch {}
+    const e = new MessageEvent('message', { data: msg.data, origin });
     this.dispatchEvent(e);
     if (this.#onceMessageListeners.size > 0) {
       for (const [cb, onceCaps] of this.#onceMessageListeners) {

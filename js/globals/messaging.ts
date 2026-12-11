@@ -45,6 +45,7 @@
  * ```
  *
  */
+import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
 import { Event, EventTarget, _markEventTrusted } from './eventtarget.ts';
 import { DOMException, _structuredCloneWithTransferMap } from './encoding.ts';
 import { serialize, deserialize } from 'internal:serializer';
@@ -63,6 +64,12 @@ import { ignoreWithdrawn, readable, removeRead } from 'internal:runtime/loop';
  * ```
  */
 export interface MessageEventInit {
+  /** Whether the event bubbles. */
+  bubbles?: boolean;
+  /** Whether the event is cancelable. */
+  cancelable?: boolean;
+  /** Whether the event crosses shadow DOM boundaries. */
+  composed?: boolean;
   /**
    * Message payload exposed by event.data.
    *
@@ -160,7 +167,7 @@ export class MessageEvent extends Event {
    * ```
    */
   constructor(type: string, init?: MessageEventInit) {
-    super(type);
+    super(type, init);
     this.#data = init?.data ?? null;
     this.#origin = init?.origin ?? '';
     this.#lastEventId = init?.lastEventId ?? '';
@@ -768,24 +775,8 @@ export class MessagePort extends EventTarget {
  * ```
  */
 export class MessageChannel {
-  /**
-   * First endpoint of the channel.
-   *
-   * ```typescript no_run
-   * const channel = new MessageChannel();
-   * channel.port1.start();
-   * ```
-   */
-  readonly port1: MessagePort;
-  /**
-   * Second endpoint of the channel.
-   *
-   * ```typescript no_run
-   * const channel = new MessageChannel();
-   * channel.port2.start();
-   * ```
-   */
-  readonly port2: MessagePort;
+  #port1: MessagePort;
+  #port2: MessagePort;
   /**
    * Create two entangled MessagePort instances.
    *
@@ -794,12 +785,57 @@ export class MessageChannel {
    * ```
    */
   constructor() {
-    this.port1 = new MessagePort();
-    this.port2 = new MessagePort();
-    this.port1._entangle(this.port2);
-    this.port2._entangle(this.port1);
+    this.#port1 = new MessagePort();
+    this.#port2 = new MessagePort();
+    this.#port1._entangle(this.#port2);
+    this.#port2._entangle(this.#port1);
+  }
+  /**
+   * First endpoint of the channel.
+   *
+   * ```typescript no_run
+   * const channel = new MessageChannel();
+   * channel.port1.start();
+   * ```
+   */
+  get port1(): MessagePort {
+    return this.#port1;
+  }
+  /**
+   * Second endpoint of the channel.
+   *
+   * ```typescript no_run
+   * const channel = new MessageChannel();
+   * channel.port2.start();
+   * ```
+   */
+  get port2(): MessagePort {
+    return this.#port2;
   }
 }
+
+patchWebIdlInterface(MessageEvent, {
+  tag: 'MessageEvent',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['data', 'origin', 'lastEventId', 'source', 'ports'],
+});
+
+patchWebIdlInterface(MessagePort, {
+  tag: 'MessagePort',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['postMessage', 'start', 'close', 'onmessage', 'onmessageerror'],
+  memberLengths: {
+    postMessage: 1,
+    start: 0,
+    close: 0,
+  },
+});
+
+patchWebIdlInterface(MessageChannel, {
+  tag: 'MessageChannel',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['port1', 'port2'],
+});
 // ---------------------------------------------------------------------------
 // _flushPorts — called from driveLoop step
 // ---------------------------------------------------------------------------

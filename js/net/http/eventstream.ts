@@ -88,9 +88,16 @@ const READ_DONE: ReadResult<never> = Object.freeze({ done: true, value: undefine
  * console.log(reader.lastEventId);
  * ```
  */
+/** Internal parser callbacks used by `EventSource` to observe HTML §9.2.6 field updates on data-less blocks. @internal */
+export interface EventSourceReaderHooks {
+  onLastEventId?: (id: string) => void;
+  onRetry?: (ms: number) => void;
+}
 export class EventSourceReader extends Reader<SseEvent> {
   #source: AsyncIterable<Uint8Array | ArrayBuffer>;
   #lastEventId: string;
+  #retry: number | null;
+  #hooks: EventSourceReaderHooks | undefined;
   #gen: AsyncGenerator<SseEvent> | null = null;
   /**
    * Create an SSE parser over a byte stream.
@@ -101,7 +108,7 @@ export class EventSourceReader extends Reader<SseEvent> {
    * const reader = new EventSourceReader(response.body);
    * ```
    */
-  constructor(source: AsyncIterable<Uint8Array | ArrayBuffer>) {
+  constructor(source: AsyncIterable<Uint8Array | ArrayBuffer>, hooks?: EventSourceReaderHooks) {
     super(async () => {
       const gen = this.#gen;
       this.#gen = null;
@@ -109,10 +116,13 @@ export class EventSourceReader extends Reader<SseEvent> {
     });
     this.#source = source;
     this.#lastEventId = '';
+    this.#retry = null;
+    this.#hooks = hooks;
   }
   /**
    * The last event ID seen in the stream. Reflects the `id:` field of the
-   * most recently yielded event. Persists across all events in the stream.
+   * most recently dispatched block, including blocks without a `data:` field
+   * per HTML §9.2.6. Persists across all events in the stream.
    *
    * ```ts no_run
    * console.log(reader.lastEventId);
@@ -120,6 +130,17 @@ export class EventSourceReader extends Reader<SseEvent> {
    */
   get lastEventId(): string {
     return this.#lastEventId;
+  }
+  /**
+   * The most recent valid `retry:` interval (in milliseconds) seen in the
+   * stream, or `null` if no valid `retry:` field has been parsed.
+   *
+   * ```ts no_run
+   * console.log(reader.retry);
+   * ```
+   */
+  get retry(): number | null {
+    return this.#retry;
   }
   /**
    * Pull the next parsed event as an explicit iterator result.
@@ -157,8 +178,13 @@ export class EventSourceReader extends Reader<SseEvent> {
       finalLine: 'discard',
     })) {
       if (line === '') {
+        // HTML §9.2.6 step 1: commit last event ID buffer on dispatch even when
+        // the data buffer is empty.
+        if (eventId !== null) {
+          this.#lastEventId = eventId;
+          this.#hooks?.onLastEventId?.(eventId);
+        }
         if (hasData) {
-          if (eventId !== null) this.#lastEventId = eventId;
           yield {
             type: eventType || 'message',
             data: data.join('\n'),
@@ -196,7 +222,12 @@ export class EventSourceReader extends Reader<SseEvent> {
       } else if (field === 'id') {
         if (!value.includes('\0')) eventId = value;
       } else if (field === 'retry') {
-        if (/^\d+$/.test(value)) retry = parseInt(value, 10);
+        // HTML §9.2.6: retry updates reconnection time immediately on field processing.
+        if (/^\d+$/.test(value)) {
+          retry = parseInt(value, 10);
+          this.#retry = retry;
+          this.#hooks?.onRetry?.(retry);
+        }
       }
     }
   }

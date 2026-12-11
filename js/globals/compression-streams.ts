@@ -47,6 +47,7 @@
  *
  * WHATWG Compression Streams specification: https://compression.spec.whatwg.org/
  */
+import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
 import { ReadableStream, WritableStream } from './webstreams.ts';
 import { createCompressor, createDecompressor } from 'fino:compress';
 import { Channel } from 'internal:stream';
@@ -202,17 +203,6 @@ export class CompressionStream {
    */
   #writable: WritableStream;
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```ts no_run
-   * const stream = new CompressionStream('gzip');
-   * Object.prototype.toString.call(stream); // "[object CompressionStream]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'CompressionStream';
-  }
-  /**
    * Create a compression transform for the selected format.
    *
    * The writable side accepts BufferSource chunks and the readable side emits
@@ -312,17 +302,6 @@ export class DecompressionStream {
    */
   #writable: WritableStream;
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```ts no_run
-   * const stream = new DecompressionStream('gzip');
-   * Object.prototype.toString.call(stream); // "[object DecompressionStream]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'DecompressionStream';
-  }
-  /**
    * Create a decompression transform for the selected format.
    *
    * The format must match how the input was actually compressed — the stream
@@ -377,3 +356,15 @@ export class DecompressionStream {
     return this.#writable;
   }
 }
+
+patchWebIdlInterface(CompressionStream, {
+  tag: 'CompressionStream',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['readable', 'writable'],
+});
+
+patchWebIdlInterface(DecompressionStream, {
+  tag: 'DecompressionStream',
+  constructorLength: 1,
+  enumerablePrototypeMembers: ['readable', 'writable'],
+});

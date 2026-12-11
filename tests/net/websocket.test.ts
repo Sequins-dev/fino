@@ -1279,21 +1279,14 @@ describe('WHATWG WebSocket facade', () => {
       await server.close();
     }
   });
-  it('binaryType rejects invalid assignments without changing the current value', async () => {
+  it('binaryType ignores invalid assignments without changing the current value', async () => {
     const server = serveWebSocket(() => {});
     try {
       const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
       equal(ws.binaryType, 'blob');
       ws.binaryType = 'arraybuffer';
       equal(ws.binaryType, 'arraybuffer');
-      let threw = false;
-      try {
-        ws.binaryType = 'bytes' as any;
-      } catch (e: any) {
-        threw = true;
-        ok(e instanceof TypeError);
-      }
-      ok(threw);
+      ws.binaryType = 'bytes' as any;
       equal(ws.binaryType, 'arraybuffer');
       await waitForEvent(ws, 'open');
       ws.close();
@@ -1533,5 +1526,160 @@ describe('Large payload', () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe('WebSocket WHATWG spec regressions', () => {
+  it('close() with 0 args or undefined sends an empty 0-byte close frame (code 1005)', async () => {
+    let serverCloseCode = -1;
+    const server = serveWebSocket((ws) => {
+      ws.addEventListener('close', (e) => {
+        serverCloseCode = (e as CloseEvent).code;
+      });
+    });
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+      await waitForEvent(ws, 'open');
+      ws.close();
+      const closeEvt = await waitForEvent<CloseEvent>(ws, 'close');
+      equal(closeEvt.wasClean, true);
+      equal(closeEvt.code, 1005);
+      equal(serverCloseCode, 1005);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('close() validates code and reason even when CLOSING or CLOSED', async () => {
+    const server = serveWebSocket(() => {});
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+      await waitForEvent(ws, 'open');
+      ws.close(1000);
+      equal(ws.readyState, WebSocket.CLOSING);
+      let threwClosing = false;
+      try {
+        ws.close(1001);
+      } catch (e: any) {
+        threwClosing = true;
+        ok(e instanceof DOMException);
+        equal(e.name, 'InvalidAccessError');
+      }
+      ok(threwClosing);
+      await waitForEvent(ws, 'close');
+      equal(ws.readyState, WebSocket.CLOSED);
+      let threwClosed = false;
+      try {
+        ws.close(1000, 'a'.repeat(124));
+      } catch (e: any) {
+        threwClosed = true;
+        ok(e instanceof DOMException);
+        equal(e.name, 'SyntaxError');
+      }
+      ok(threwClosed);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('send() while CONNECTING throws DOMException InvalidStateError', async () => {
+    const server = serveWebSocket(() => {});
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+      let err: unknown;
+      try {
+        ws.send('early');
+      } catch (e) {
+        err = e;
+      }
+      ok(err instanceof DOMException);
+      equal((err as DOMException).name, 'InvalidStateError');
+      const closed = waitForEvent(ws, 'close');
+      ws.close();
+      await closed;
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('onmessage MessageEvent includes origin', async () => {
+    const server = serveWebSocket((ws) => {
+      ws.addEventListener('open', async () => {
+        await ws.send('hello');
+      });
+    });
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+      const msgEvt = await waitForEvent<MessageEvent>(ws, 'message');
+      equal(msgEvt.data, 'hello');
+      equal(msgEvt.origin, `ws://127.0.0.1:${server.port}`);
+      ws.close();
+      await waitForEvent(ws, 'close');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('throws DOMException SyntaxError on invalid protocol tokens and SecurityError on blocked ports', () => {
+    for (const badProto of ['', 'a b', 'a,b', 'π']) {
+      let err: unknown;
+      try {
+        new WebSocket('ws://example.test/ws', badProto);
+      } catch (e) {
+        err = e;
+      }
+      ok(err instanceof DOMException, `protocol ${JSON.stringify(badProto)} throws DOMException`);
+      equal((err as DOMException).name, 'SyntaxError');
+    }
+    for (const port of [22, 25, 6667]) {
+      let err: unknown;
+      try {
+        new WebSocket(`ws://example.test:${port}/ws`);
+      } catch (e) {
+        err = e;
+      }
+      ok(err instanceof DOMException, `blocked port ${port} throws DOMException`);
+      equal((err as DOMException).name, 'SecurityError');
+    }
+  });
+
+  it('CloseEvent and ErrorEvent forward EventInit flags and ErrorEvent exposes HTML §8.1.7.3.1 attributes', () => {
+    const ce = new CloseEvent('close', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      code: 1000,
+      reason: 'ok',
+      wasClean: true,
+    } as any);
+    equal(ce.bubbles, true);
+    equal(ce.cancelable, true);
+    equal(ce.composed, true);
+
+    const ee = new ErrorEvent('error', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      message: 'boom',
+      filename: 'app.ts',
+      lineno: 42,
+      colno: 7,
+      error: 'cause',
+    } as any);
+    equal(ee.bubbles, true);
+    equal(ee.cancelable, true);
+    equal(ee.composed, true);
+    equal(ee.message, 'boom');
+    equal(ee.filename, 'app.ts');
+    equal(ee.lineno, 42);
+    equal(ee.colno, 7);
+    equal(ee.error, 'cause');
+
+    const defaults = new ErrorEvent('error');
+    equal(defaults.message, '');
+    equal(defaults.filename, '');
+    equal(defaults.lineno, 0);
+    equal(defaults.colno, 0);
+    equal(defaults.error, null);
   });
 });

@@ -301,4 +301,66 @@ describe('BroadcastChannel', { exclusive: true }, () => {
       bc.close();
     }
   });
+  it('broadcasts Blob, File, DOMException, and CryptoKey host objects', async (t) => {
+    const name = uniqueName('broadcast-host-objects');
+    const sender = new BroadcastChannel(name);
+    const receiver = new BroadcastChannel(name);
+    try {
+      const received = new Promise<any>((resolve, reject) => {
+        const tid = setTimeout(() => reject(new Error('timeout waiting for host objects')), 2e3);
+        receiver.onmessage = (ev) => {
+          clearTimeout(tid);
+          resolve(ev.data);
+        };
+      });
+      const blob = new Blob(['blob-data'], { type: 'text/plain' });
+      const file = new File(['file-data'], 'report.txt', {
+        type: 'text/plain',
+        lastModified: 1700000000000,
+      });
+      const domErr = new DOMException('cannot do that', 'InvalidStateError');
+      const hasCrypto = (globalThis as { cryptoAvailable?: boolean }).cryptoAvailable !== false;
+      const key = hasCrypto
+        ? await crypto.subtle.generateKey({ name: 'AES-GCM', length: 128 }, true, [
+            'encrypt',
+            'decrypt',
+          ])
+        : null;
+      sender.postMessage({ blob, file, domErr, key });
+      const payload = await received;
+      t.ok(payload.blob instanceof Blob, 'Blob preserved across BroadcastChannel');
+      t.notEqual(payload.blob, blob, 'Blob is cloned');
+      t.equal(payload.blob.type, 'text/plain');
+      t.equal(await payload.blob.text(), 'blob-data');
+
+      t.ok(payload.file instanceof File, 'File preserved across BroadcastChannel');
+      t.notEqual(payload.file, file, 'File is cloned');
+      t.equal(payload.file.name, 'report.txt');
+      t.equal(payload.file.lastModified, 1700000000000);
+      t.equal(await payload.file.text(), 'file-data');
+
+      t.ok(
+        payload.domErr instanceof DOMException,
+        'DOMException preserved across BroadcastChannel',
+      );
+      t.equal(payload.domErr.name, 'InvalidStateError');
+      t.equal(payload.domErr.message, 'cannot do that');
+
+      if (hasCrypto && key !== null) {
+        t.ok(payload.key instanceof CryptoKey, 'CryptoKey preserved across BroadcastChannel');
+        t.notEqual(payload.key, key, 'CryptoKey is cloned');
+        const iv = new Uint8Array(12);
+        const cipher = await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv },
+          payload.key,
+          new TextEncoder().encode('secret'),
+        );
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+        t.equal(new TextDecoder().decode(plain), 'secret', 'cloned CryptoKey interoperates');
+      }
+    } finally {
+      sender.close();
+      receiver.close();
+    }
+  });
 });

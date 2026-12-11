@@ -315,9 +315,15 @@ describe('Body formData', () => {
       method: 'POST',
       body: new FormData(),
     }).text();
-    t.equal(requestText, '', 'empty FormData request text is empty');
+    t.ok(
+      /^--.+--\r\n$/.test(requestText),
+      'empty FormData request text emits closing multipart boundary',
+    );
     const responseText = await new Response(new FormData()).text();
-    t.equal(responseText, '', 'empty FormData response text is empty');
+    t.ok(
+      /^--.+--\r\n$/.test(responseText),
+      'empty FormData response text emits closing multipart boundary',
+    );
     const request = new Request('about:blank', {
       method: 'POST',
       body: new FormData(),
@@ -1589,7 +1595,7 @@ describe('Request init validation', () => {
       TypeError,
       'only-if-cached requires same-origin mode',
     );
-    new Request('test', {
+    new Request('https://example.com/test', {
       cache: 'only-if-cached',
       mode: 'same-origin',
     } as any);
@@ -1955,5 +1961,182 @@ describe('fetch() — redirect safety', () => {
     } finally {
       await srv.close();
     }
+  });
+});
+
+describe('Fetch / Request / Response / Headers spec regressions', () => {
+  it('stores RequestInit metadata on Request and preserves it across Request(req) and clone()', (t) => {
+    const req = new Request('https://example.com/item', {
+      referrer: 'https://ref.example/page',
+      referrerPolicy: 'origin',
+      mode: 'same-origin',
+      credentials: 'include',
+      cache: 'no-store',
+      redirect: 'manual',
+      integrity: 'sha256-abc',
+    } as any);
+    t.equal(req.referrer, 'https://ref.example/page');
+    t.equal(req.referrerPolicy, 'origin');
+    t.equal(req.mode, 'same-origin');
+    t.equal(req.credentials, 'include');
+    t.equal(req.cache, 'no-store');
+    t.equal(req.redirect, 'manual');
+    t.equal(req.integrity, 'sha256-abc');
+
+    const cloned = req.clone();
+    t.equal(cloned.referrer, 'https://ref.example/page');
+    t.equal(cloned.referrerPolicy, 'origin');
+    t.equal(cloned.mode, 'same-origin');
+    t.equal(cloned.credentials, 'include');
+    t.equal(cloned.cache, 'no-store');
+    t.equal(cloned.redirect, 'manual');
+    t.equal(cloned.integrity, 'sha256-abc');
+
+    const derived = new Request(req);
+    t.equal(derived.referrer, 'https://ref.example/page');
+    t.equal(derived.referrerPolicy, 'origin');
+    t.equal(derived.mode, 'same-origin');
+    t.equal(derived.credentials, 'include');
+    t.equal(derived.cache, 'no-store');
+    t.equal(derived.redirect, 'manual');
+    t.equal(derived.integrity, 'sha256-abc');
+  });
+
+  it('fetch(req) honors req.signal, req.redirect, req.integrity, req.referrer/referrerPolicy, and disturbed bodyUsed', async (t) => {
+    // Already-aborted req.signal
+    const ac = new AbortController();
+    ac.abort(new Error('req-aborted'));
+    const abortedReq = new Request('http://127.0.0.1:1/', { signal: ac.signal } as any);
+    await t.rejects(() => fetch(abortedReq), /req-aborted/, 'fetch honors req.signal');
+
+    // Disturbed req.bodyUsed
+    const usedReq = new Request('http://127.0.0.1:1/', { method: 'POST', body: 'payload' });
+    await usedReq.text();
+    await t.rejects(() => fetch(usedReq), TypeError, 'fetch rejects disturbed Request body');
+
+    // req.redirect = 'error' and req.referrer/referrerPolicy and URL input referrer
+    const srv = serveHttp({ port: 0 }, ((req: Request) => {
+      const path = new URL(req.url).pathname;
+      if (path === '/redir') {
+        return new Response(null, { status: 302, headers: { location: '/dest' } });
+      }
+      return new Response(req.headers.get('referer') ?? '');
+    }) as any);
+    try {
+      const errRedir = new Request(`http://127.0.0.1:${srv.port}/redir`, { redirect: 'error' });
+      await t.rejects(() => fetch(errRedir), TypeError, 'fetch honors req.redirect=error');
+
+      const refReq = new Request(`http://127.0.0.1:${srv.port}/echo`, {
+        referrer: `http://127.0.0.1:${srv.port}/from-page`,
+        referrerPolicy: 'origin',
+      });
+      const refText = await (await fetch(refReq)).text();
+      t.equal(refText, `http://127.0.0.1:${srv.port}/`, 'fetch honors req.referrer/referrerPolicy');
+
+      const urlRes = await fetch(new URL(`http://127.0.0.1:${srv.port}/echo`) as any, {
+        referrer: `http://127.0.0.1:${srv.port}/url-page`,
+        referrerPolicy: 'origin',
+      });
+      t.equal(
+        await urlRes.text(),
+        `http://127.0.0.1:${srv.port}/`,
+        'fetch(URL) passes string URL to computeReferrerHeader',
+      );
+
+      const badIntegrity = new Request(`http://127.0.0.1:${srv.port}/echo`, {
+        integrity: 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      } as any);
+      if ((globalThis as { cryptoAvailable?: boolean }).cryptoAvailable !== false) {
+        await t.rejects(() => fetch(badIntegrity), TypeError, 'fetch honors req.integrity');
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('fixes data: URL fragment stripping, trailing-only ;base64, and ;charset= MIME handling', async (t) => {
+    const withFrag = await fetch('data:text/plain,hello#ignored');
+    t.equal(await withFrag.text(), 'hello', 'data: strips #fragment');
+
+    const nonTrailingBase64 = await fetch('data:text/plain;base64;charset=utf-8,hello');
+    t.equal(
+      await nonTrailingBase64.text(),
+      'hello',
+      ';base64 not in last parameter position is not decoded as base64',
+    );
+
+    const charsetOnly = await fetch('data:;charset=utf-8,hello');
+    t.equal(
+      charsetOnly.headers.get('content-type'),
+      'text/plain;charset=utf-8',
+      'data:;charset=utf-8 does not double charset parameter',
+    );
+    t.equal(await charsetOnly.text(), 'hello');
+  });
+
+  it('includes Content-Length on 200 blob: URL responses', async (t) => {
+    const url = URL.createObjectURL(new Blob(['hello world'], { type: 'text/plain' }));
+    try {
+      const res = await fetch(url);
+      t.equal(res.status, 200);
+      t.equal(res.headers.get('content-length'), '11', '200 blob response includes Content-Length');
+      t.equal(await res.text(), 'hello world');
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  });
+
+  it('does not hardcode web-platform.test as Request base URL when location is absent', (t) => {
+    const oldLocation = (globalThis as any).location;
+    delete (globalThis as any).location;
+    try {
+      t.throws(
+        () => new Request('/relative'),
+        TypeError,
+        'relative Request URL throws TypeError when globalThis.location is absent',
+      );
+      (globalThis as any).location = 'https://app.example/dir/index.html';
+      const resolved = new Request('/relative');
+      t.equal(resolved.url, 'https://app.example/relative', 'resolves against globalThis.location');
+    } finally {
+      if (oldLocation === undefined) delete (globalThis as any).location;
+      else (globalThis as any).location = oldLocation;
+    }
+  });
+
+  it('preserves header guards across clone() and Response.redirect() uses immutable guard + allows credentials', (t) => {
+    const req = new Request('https://example.com/', { headers: { 'x-ok': '1' } });
+    const reqClone = req.clone();
+    reqClone.headers.set('cookie', 'secret=1');
+    t.equal(reqClone.headers.get('cookie'), null, 'Request.clone preserves request guard');
+
+    const res = new Response('ok');
+    const resClone = res.clone();
+    resClone.headers.set('set-cookie', 'a=1');
+    resClone.headers.set('set-cookie2', 'b=2');
+    t.equal(resClone.headers.get('set-cookie'), null, 'Response.clone preserves response guard');
+    t.equal(resClone.headers.get('set-cookie2'), null, 'response guard blocks set-cookie2');
+
+    const redir = Response.redirect('https://user:pass@example.com/next', 302);
+    t.equal(redir.headers.get('location'), 'https://user:pass@example.com/next');
+    t.throws(
+      () => redir.headers.set('x-extra', '1'),
+      TypeError,
+      'Response.redirect headers are immutable',
+    );
+    const redirClone = redir.clone();
+    t.throws(
+      () => redirClone.headers.set('x-extra', '1'),
+      TypeError,
+      'Response.redirect().clone() preserves immutable guard',
+    );
+  });
+
+  it('rejects whitespace in header names and embedded CR/LF in header values', (t) => {
+    const h = new Headers();
+    t.throws(() => h.set(' x-foo', 'v'), TypeError, 'leading space in header name throws');
+    t.throws(() => h.set('x-foo ', 'v'), TypeError, 'trailing space in header name throws');
+    t.throws(() => h.set('x-foo', 'a\nb'), TypeError, 'embedded LF in header value throws');
+    t.throws(() => h.set('x-foo', 'a\rb'), TypeError, 'embedded CR in header value throws');
   });
 });

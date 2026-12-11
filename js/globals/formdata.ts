@@ -71,6 +71,7 @@
  * ```
  *
  */
+import { patchWebIdlInterface } from '../internal/globals/webidl.ts';
 import { Blob, File } from './blob.ts';
 import {
   createMultipartBoundary,
@@ -109,9 +110,8 @@ export function _createMultipartBoundary(): string {
  * fetch integration simple, but callers should avoid unbounded or very large
  * bodies until streaming multipart serialization is added.
  *
- * A FormData with no entries serializes to a zero-length body — no closing
- * boundary line is emitted — while the returned content type still carries
- * the boundary parameter.
+ * A FormData with no entries serializes to the closing boundary line
+ * `--<boundary>--\r\n` per WHATWG HTML / RFC 7578.
  *
  * ```typescript no_run
  * const fd = new FormData();
@@ -135,7 +135,7 @@ export async function _serializeFormData(
     if (typeof value === 'string') {
       parts.push({
         headers: [['Content-Disposition', formatContentDisposition('form-data', { name })]],
-        body: value,
+        body: _normalizeCRLF(value),
       });
     } else {
       const type = value.type || 'application/octet-stream';
@@ -151,9 +151,7 @@ export async function _serializeFormData(
       });
     }
   }
-  const serialized = serializeMultipart(parts, boundary || _createMultipartBoundary(), {
-    emptyAsZeroBytes: true,
-  });
+  const serialized = serializeMultipart(parts, boundary || _createMultipartBoundary());
   return {
     contentType: `multipart/form-data; boundary=${serialized.boundary}`,
     body: serialized.body,
@@ -167,7 +165,7 @@ export async function _serializeFormData(
  * serialization.
  */
 export type FormDataEntryValue = string | File;
-// WHATWG spec: string values in FormData have line endings normalized to CRLF.
+// WHATWG HTML multipart/form-data encoding: normalize line breaks to CRLF during serialization.
 function _normalizeCRLF(s: string): string {
   return s.replace(/\r\n|\r|\n/g, '\r\n');
 }
@@ -176,16 +174,21 @@ function _normalizeEntry(
   value: string | Blob,
   filename?: string,
 ): [string, FormDataEntryValue] {
-  name = _normalizeCRLF(String(name));
+  name = String(name);
   if (value instanceof Blob) {
     if (filename === undefined) {
-      filename = value instanceof File ? value.name : 'blob';
+      if (value instanceof File) {
+        return [name, value];
+      }
+      return [name, new File([value], 'blob', { type: value.type })];
     }
-    return [name, new File([value], String(filename), { type: value.type })];
-  } else {
-    value = _normalizeCRLF(String(value));
+    const options =
+      value instanceof File
+        ? { type: value.type, lastModified: value.lastModified }
+        : { type: value.type };
+    return [name, new File([value], String(filename), options)];
   }
-  return [name, value];
+  return [name, String(value)];
 }
 // ---------------------------------------------------------------------------
 // FormData
@@ -235,22 +238,13 @@ export class FormData {
     }
   }
   /**
-   * String tag used by Object.prototype.toString.
-   *
-   * ```typescript no_run
-   * Object.prototype.toString.call(new FormData()); // "[object FormData]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'FormData';
-  }
-  /**
    * Append a new entry without removing existing entries with the same name.
    *
-   * Names and string values are string-coerced and line endings are normalized
-   * to CRLF. Blob values become File values: the filename argument sets the
-   * name, otherwise a plain Blob defaults to "blob" and an existing File keeps
-   * its own name.
+   * Names and string values are string-coerced and stored verbatim (newlines
+   * are normalized only during multipart serialization per WHATWG XHR §5.1).
+   * Blob values become File values: the filename argument sets the name,
+   * otherwise a plain Blob defaults to "blob" and an existing File is
+   * preserved with its original name and `lastModified`.
    *
    * ```typescript no_run
    * const form = new FormData();
@@ -260,6 +254,7 @@ export class FormData {
    * ```
    */
   append(name: string, value: string | Blob, filename?: string): void {
+    if (arguments.length < 2) throw new TypeError('FormData.append requires at least 2 arguments');
     this.#entries.push(_normalizeEntry(name, value, filename));
   }
   /**
@@ -351,6 +346,7 @@ export class FormData {
    * ```
    */
   set(name: string, value: string | Blob, filename?: string): void {
+    if (arguments.length < 2) throw new TypeError('FormData.set requires at least 2 arguments');
     const entry = _normalizeEntry(name, value, filename);
     const n = entry[0];
     let replaced = false;
@@ -452,3 +448,35 @@ export class FormData {
     return this.entries();
   }
 }
+
+patchWebIdlInterface(FormData, {
+  tag: 'FormData',
+  constructorLength: 0,
+  enumerablePrototypeMembers: [
+    'append',
+    'delete',
+    'get',
+    'getAll',
+    'has',
+    'set',
+    'entries',
+    'keys',
+    'values',
+    'forEach',
+  ],
+  memberLengths: {
+    append: 2,
+    delete: 1,
+    get: 1,
+    getAll: 1,
+    has: 1,
+    set: 2,
+    forEach: 1,
+  },
+});
+Object.defineProperty(FormData.prototype, Symbol.iterator, {
+  value: FormData.prototype.entries,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});

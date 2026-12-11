@@ -73,6 +73,7 @@
  * ```
  *
  */
+import { patchWebIdlInterface, setMemberLength } from '../internal/globals/webidl.ts';
 import { EventTarget, Event, _createTrustedEvent } from './eventtarget.ts';
 import { DOMException } from './encoding.ts';
 // ---------------------------------------------------------------------------
@@ -168,17 +169,6 @@ export class AbortSignal extends EventTarget {
    * @internal
    */
   #onabort: ((event: Event) => void) | null = null;
-  /**
-   * String tag used by Object.prototype.toString for this web-platform object.
-   *
-   * ```typescript no_run
-   * const signal = AbortSignal.abort();
-   * Object.prototype.toString.call(signal); // "[object AbortSignal]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'AbortSignal';
-  }
   /**
    * Internal constructor for AbortSignal instances.
    *
@@ -461,17 +451,6 @@ export class AbortController {
    */
   #signal = _createSignal();
   /**
-   * String tag used by Object.prototype.toString for this controller.
-   *
-   * ```typescript no_run
-   * const controller = new AbortController();
-   * Object.prototype.toString.call(controller); // "[object AbortController]"
-   * ```
-   */
-  get [Symbol.toStringTag]() {
-    return 'AbortController';
-  }
-  /**
    * The AbortSignal controlled by this controller.
    *
    * The same signal object is returned for the lifetime of the controller.
@@ -508,3 +487,21 @@ export class AbortController {
     _signalAbort.get(this.#signal)?.(reason);
   }
 }
+
+patchWebIdlInterface(AbortSignal, {
+  tag: 'AbortSignal',
+  constructorLength: 0,
+  enumerableStaticMembers: ['abort', 'timeout', 'any'],
+  enumerablePrototypeMembers: ['aborted', 'reason', 'onabort', 'throwIfAborted'],
+  memberLengths: { throwIfAborted: 0 },
+});
+setMemberLength(AbortSignal, 'abort', 0);
+setMemberLength(AbortSignal, 'timeout', 1);
+setMemberLength(AbortSignal, 'any', 1);
+
+patchWebIdlInterface(AbortController, {
+  tag: 'AbortController',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['signal', 'abort'],
+  memberLengths: { abort: 0 },
+});

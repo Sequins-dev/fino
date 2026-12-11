@@ -111,5 +111,47 @@ describe('internal:globals/webidl', () => {
     t.equal(Object.getOwnPropertyDescriptor(URL, 'createObjectURL')!.enumerable, true);
     t.equal(Object.getOwnPropertyDescriptor(console, Symbol.toStringTag)!.value, 'console');
     t.equal(console.assert.length, 0);
+
+    const patchedGlobals: Array<[Function, string, number, readonly string[]]> = [
+      [Event, 'Event', 1, ['type', 'bubbles', 'cancelable', 'preventDefault', 'composedPath']],
+      [CustomEvent, 'CustomEvent', 1, ['detail', 'initCustomEvent']],
+      [EventTarget, 'EventTarget', 0, ['addEventListener', 'removeEventListener', 'dispatchEvent']],
+      [AbortController, 'AbortController', 0, ['signal', 'abort']],
+      [AbortSignal, 'AbortSignal', 0, ['aborted', 'reason', 'onabort', 'throwIfAborted']],
+      [CompressionStream, 'CompressionStream', 1, ['readable', 'writable']],
+      [DecompressionStream, 'DecompressionStream', 1, ['readable', 'writable']],
+      [MessageEvent, 'MessageEvent', 1, ['data', 'origin', 'lastEventId', 'source', 'ports']],
+      [MessageChannel, 'MessageChannel', 0, ['port1', 'port2']],
+      [MessagePort, 'MessagePort', 0, ['postMessage', 'start', 'close', 'onmessage']],
+      [BroadcastChannel, 'BroadcastChannel', 1, ['name', 'postMessage', 'close', 'onmessage']],
+      [EventSource, 'EventSource', 1, ['url', 'withCredentials', 'readyState', 'close']],
+      [FormData, 'FormData', 0, ['append', 'delete', 'get', 'getAll', 'has', 'set']],
+      [Headers, 'Headers', 0, ['append', 'delete', 'get', 'getSetCookie', 'has', 'set']],
+      [Request, 'Request', 1, ['method', 'url', 'headers', 'clone', 'text']],
+      [Response, 'Response', 0, ['status', 'ok', 'headers', 'clone', 'text']],
+      [CloseEvent, 'CloseEvent', 1, ['code', 'reason', 'wasClean']],
+      [ErrorEvent, 'ErrorEvent', 1, ['message', 'filename', 'lineno', 'colno', 'error']],
+    ];
+
+    for (const [ctor, tag, ctorLen, members] of patchedGlobals) {
+      t.equal(ctor.length, ctorLen, `${tag}.length`);
+      const tagDesc = Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag)!;
+      t.equal(tagDesc.value, tag, `${tag}[Symbol.toStringTag] data value`);
+      t.equal(tagDesc.get, undefined, `${tag}[Symbol.toStringTag] is data property`);
+      for (const member of members) {
+        t.equal(
+          Object.getOwnPropertyDescriptor(ctor.prototype, member)!.enumerable,
+          true,
+          `${tag}.prototype.${member} is enumerable`,
+        );
+      }
+    }
+
+    t.equal(Object.getOwnPropertyDescriptor(Event, 'AT_TARGET')!.configurable, false);
+    t.equal(Object.getOwnPropertyDescriptor(Event.prototype, 'AT_TARGET')!.configurable, false);
+    t.equal(Object.getOwnPropertyDescriptor(AbortSignal, 'timeout')!.enumerable, true);
+    t.equal(AbortSignal.abort.length, 0);
+    t.equal(AbortSignal.timeout.length, 1);
+    t.equal(AbortSignal.any.length, 1);
   });
 });

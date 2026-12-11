@@ -596,19 +596,21 @@ describe('EventSource integration', () => {
     t.equal(messageCount, 1, 'onmessage fired for default-type event');
     await server.close();
   });
-  it('HTTP 204 closes without reconnecting', async (t) => {
-    let errorFired = false;
+  it('HTTP 204 fails connection (CLOSED + error, no reconnect) per HTML §9.2.2', async (t) => {
+    let errorCount = 0;
+    let requestCount = 0;
     let markRequestHandled!: () => void;
     const requestHandled = new Promise<void>((resolve) => {
       markRequestHandled = resolve;
     });
     const server = serveHttp({ port: 0 }, async (_req) => {
+      requestCount++;
       markRequestHandled();
       return new Response(null, { status: 204 });
     });
     const es = new EventSource(`http://127.0.0.1:${server.port}/events`);
     es.onerror = () => {
-      errorFired = true;
+      errorCount++;
     };
     try {
       await requestHandled;
@@ -616,7 +618,8 @@ describe('EventSource integration', () => {
         await loop.timeout(10);
       }
       t.equal(es.readyState, EventSource.CLOSED, 'CLOSED after 204');
-      t.equal(errorFired, false, 'no error event on graceful 204 close');
+      t.equal(errorCount, 1, 'error event fired once on 204 failure');
+      t.equal(requestCount, 1, 'no reconnect after 204');
     } finally {
       es.close();
       await server.close();
@@ -711,10 +714,10 @@ describe('EventSource integration', () => {
     t.equal(event.lastEventId, '7', 'lastEventId on MessageEvent');
     await server.close();
   });
-  it('empty id: field sends Last-Event-ID with empty value on reconnect', async (t) => {
-    // Regression for the lastEventId null-vs-empty-string fix.
-    // An `id:` line with no value sets lastEventId to '' and must be sent as
-    // `Last-Event-ID: ` (empty) on reconnect — not omitted as if no id was seen.
+  it('empty id: field resets lastEventId and omits Last-Event-ID on reconnect per HTML §9.2.2', async (t) => {
+    // HTML §9.2.2: Last-Event-ID is only sent when the last event ID string is non-empty.
+    // An empty `id:` field resets lastEventId to '', so the subsequent reconnect must omit
+    // the Last-Event-ID header.
     const seenIds: Array<string | null> = [];
     let connectionCount = 0;
     let resolveReconnect!: () => void;
@@ -725,24 +728,20 @@ describe('EventSource integration', () => {
       connectionCount++;
       seenIds.push(req.headers.get('last-event-id'));
       if (connectionCount === 1) {
-        // Send an event with an empty id: field, then close.
+        // Set an ID, then clear it with an empty id: field before closing.
         return sseResponse(
-          sseBody({
-            retry: 50,
-            id: '',
-            data: 'empty-id-event',
-          }),
+          sseBody({ retry: 50, id: '42', data: 'first' }, { id: '', data: 'empty-id-event' }),
         );
       }
       resolveReconnect();
       return new Response(null, { status: 204 });
     });
-    new EventSource(`http://127.0.0.1:${server.port}/events`);
+    const es = new EventSource(`http://127.0.0.1:${server.port}/events`);
     await reconnected;
     await loop.timeout(50);
     t.equal(seenIds[0], null, 'no Last-Event-ID on first connection');
-    // After receiving an empty id:, the reconnect MUST include Last-Event-ID: ''
-    t.equal(seenIds[1], '', 'Last-Event-ID with empty value sent on reconnect');
+    t.equal(seenIds[1], null, 'Last-Event-ID omitted when lastEventId was reset to empty string');
+    es.close();
     await server.close();
   });
   it('follows local redirects with relative Location before opening the stream', async (t) => {
@@ -888,5 +887,139 @@ describe('EventSource integration', () => {
     });
     t.equal(received, 'secure', 'HTTPS SSE message received with trusted fixture CA');
     await server.close();
+  });
+
+  it('parses Content-Type MIME essence case-insensitively and rejects bogus MIME types', async (t) => {
+    const validServer = serveHttp({ port: 0 }, (async () => {
+      return new Response(sseBody({ data: 'ok-mime' }), {
+        status: 200,
+        headers: { 'content-type': 'TEXT/EVENT-STREAM ; charset=utf-8' },
+      });
+    }) as any);
+    let received = '';
+    await new Promise<void>((resolve) => {
+      const es = new EventSource(`http://127.0.0.1:${validServer.port}/events`);
+      es.onmessage = (e) => {
+        received = e.data;
+        es.close();
+        resolve();
+      };
+    });
+    t.equal(received, 'ok-mime', 'uppercase MIME essence with parameters accepted');
+    await validServer.close();
+
+    const trailingSemiServer = serveHttp({ port: 0 }, (async () => {
+      return new Response(sseBody({ data: 'semi-ok' }), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream;' },
+      });
+    }) as any);
+    let semiReceived = '';
+    await new Promise<void>((resolve) => {
+      const es = new EventSource(`http://127.0.0.1:${trailingSemiServer.port}/events`);
+      es.onmessage = (e) => {
+        semiReceived = e.data;
+        es.close();
+        resolve();
+      };
+    });
+    t.equal(semiReceived, 'semi-ok', 'trailing semicolon MIME accepted');
+    await trailingSemiServer.close();
+
+    for (const badMime of [
+      'text/event-stream/bogus',
+      'x-text/event-stream',
+      'text/html; note=text/event-stream',
+    ]) {
+      const badServer = serveHttp({ port: 0 }, (async () => {
+        return new Response(sseBody({ data: 'nope' }), {
+          status: 200,
+          headers: { 'content-type': badMime },
+        });
+      }) as any);
+      await new Promise<void>((resolve) => {
+        const es = new EventSource(`http://127.0.0.1:${badServer.port}/events`);
+        es.onerror = () => {
+          t.equal(es.readyState, EventSource.CLOSED, `bad MIME ${badMime} fails closed`);
+          es.close();
+          resolve();
+        };
+      });
+      await badServer.close();
+    }
+  });
+
+  it('fails connection permanently on 429 and 5xx statuses per HTML §9.2.2', async (t) => {
+    for (const status of [429, 500, 503]) {
+      let requests = 0;
+      let errors = 0;
+      const server = serveHttp({ port: 0 }, (async () => {
+        requests++;
+        return new Response('err', {
+          status,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }) as any);
+      await new Promise<void>((resolve) => {
+        const es = new EventSource(`http://127.0.0.1:${server.port}/events`);
+        es.onerror = () => {
+          errors++;
+          t.equal(es.readyState, EventSource.CLOSED, `status ${status} sets CLOSED`);
+          loop.timeout(60).then(() => {
+            es.close();
+            resolve();
+          });
+        };
+      });
+      t.equal(errors, 1, `status ${status} fires error once`);
+      t.equal(requests, 1, `status ${status} does not reconnect`);
+      await server.close();
+    }
+  });
+
+  it('applies retry: and id: fields from blocks without data: per HTML §9.2.6', async (t) => {
+    const reader = new EventSourceReader(source('retry: 45\nid: blk-1\n\ndata: after\n\n'));
+    const events = await collect(reader);
+    t.equal(events.length, 1);
+    t.equal(reader.lastEventId, 'blk-1', 'reader updates lastEventId on data-less block');
+    t.equal(reader.retry, 45, 'reader updates retry on data-less block');
+
+    const seenIds: Array<string | null> = [];
+    let count = 0;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+    const server = serveHttp({ port: 0 }, (async (req: Request) => {
+      count++;
+      seenIds.push(req.headers.get('last-event-id'));
+      if (count === 1) {
+        return sseResponse('retry: 30\nid: nodata-id\n\n');
+      }
+      resolveDone();
+      return new Response(null, { status: 204 });
+    }) as any);
+    const es = new EventSource(`http://127.0.0.1:${server.port}/events`);
+    await done;
+    es.close();
+    t.equal(seenIds[0], null);
+    t.equal(
+      seenIds[1],
+      'nodata-id',
+      'Last-Event-ID updated from data-less block and reconnected quickly',
+    );
+    await server.close();
+  });
+
+  it('exposes WebIDL prototype constants and descriptors on EventSource', (t) => {
+    t.equal(EventSource.length, 1, 'EventSource.length === 1');
+    t.equal((EventSource.prototype as any).CONNECTING, 0);
+    t.equal((EventSource.prototype as any).OPEN, 1);
+    t.equal((EventSource.prototype as any).CLOSED, 2);
+    t.equal(Object.getOwnPropertyDescriptor(EventSource.prototype, 'CLOSED')!.configurable, false);
+    const tagDesc = Object.getOwnPropertyDescriptor(EventSource.prototype, Symbol.toStringTag)!;
+    t.equal(tagDesc.value, 'EventSource');
+    t.equal(tagDesc.get, undefined);
+    t.equal(Object.getOwnPropertyDescriptor(EventSource.prototype, 'readyState')!.enumerable, true);
   });
 });

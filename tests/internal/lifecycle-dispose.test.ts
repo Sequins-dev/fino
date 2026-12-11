@@ -332,7 +332,7 @@ describe('lifecycle disposal', () => {
     await checkDisposal(t, 'EventSource', source as never, 'close');
     t.equal(source.readyState, EventSource.CLOSED);
 
-    const socket = new WebSocket('ws://127.0.0.1:1/');
+    const socket = new WebSocket('ws://127.0.0.1:65535/');
     socket.onerror = () => {};
     await checkDisposal(t, 'WebSocket', socket as never, 'close');
 

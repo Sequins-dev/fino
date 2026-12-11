@@ -335,25 +335,27 @@ describe('[Symbol.toStringTag]', () => {
   });
 });
 describe('CRLF normalization', () => {
-  it('lone \\n is normalized to \\r\\n', (t) => {
+  it('append() preserves lone \\n and \\r verbatim and normalizes only on serialization', async (t) => {
     const fd = new FormData();
-    fd.append('k', 'line1\nline2');
-    t.equal(fd.get('k'), 'line1\r\nline2', 'lone LF → CRLF');
+    fd.append('lf', 'line1\nline2');
+    fd.append('cr', 'line1\rline2');
+    fd.append('crlf', 'line1\r\nline2');
+    t.equal(fd.get('lf'), 'line1\nline2', 'lone LF preserved in FormData entry');
+    t.equal(fd.get('cr'), 'line1\rline2', 'lone CR preserved in FormData entry');
+    t.equal(fd.get('crlf'), 'line1\r\nline2', 'CRLF preserved in FormData entry');
+    const { body } = await _serializeFormData(fd as any, 'b');
+    const wire = decodeUtf8(body);
+    t.ok(wire.includes('name="lf"\r\n\r\nline1\r\nline2\r\n'), 'LF normalized on serialization');
+    t.ok(wire.includes('name="cr"\r\n\r\nline1\r\nline2\r\n'), 'CR normalized on serialization');
+    t.ok(
+      wire.includes('name="crlf"\r\n\r\nline1\r\nline2\r\n'),
+      'CRLF not doubled on serialization',
+    );
   });
-  it('lone \\r is normalized to \\r\\n', (t) => {
-    const fd = new FormData();
-    fd.append('k', 'line1\rline2');
-    t.equal(fd.get('k'), 'line1\r\nline2', 'lone CR → CRLF');
-  });
-  it('\\r\\n is kept as \\r\\n (not doubled)', (t) => {
-    const fd = new FormData();
-    fd.append('k', 'line1\r\nline2');
-    t.equal(fd.get('k'), 'line1\r\nline2', 'CRLF unchanged');
-  });
-  it('set() also normalizes string values', (t) => {
+  it('set() also preserves string values verbatim without mutating newlines', (t) => {
     const fd = new FormData();
     fd.set('k', 'a\nb');
-    t.equal(fd.get('k'), 'a\r\nb', 'set() also normalizes');
+    t.equal(fd.get('k'), 'a\nb', 'set() preserves raw LF');
   });
   it('Blob values are not CRLF-normalized', (t) => {
     const fd = new FormData();
@@ -364,12 +366,43 @@ describe('CRLF normalization', () => {
     t.ok(v instanceof File, 'is File');
     t.equal(v.size, 11, 'Blob content not normalized');
   });
-  it('entry names are CRLF-normalized too', (t) => {
+  it('entry names preserve newlines verbatim until multipart serialization', async (t) => {
     const fd = new FormData();
     fd.append('key\nname', 'value');
-    // Per spec, the name is CRLF-normalized
-    t.equal(fd.get('key\r\nname'), 'value', 'name with \\n normalized to \\r\\n');
-    t.equal(fd.get('key\nname'), null, 'original non-normalized name not found');
+    t.equal(fd.get('key\nname'), 'value', 'raw name with LF preserved in entry list');
+    t.equal(fd.get('key\r\nname'), null, 'entry name is not mutated to CRLF on append');
+    const { body } = await _serializeFormData(fd as any, 'b');
+    const wire = decodeUtf8(body);
+    t.ok(wire.includes('name="key%0D%0Aname"'), 'name newline normalized during serialization');
+  });
+  it('preserves File.lastModified and File identity when appending without explicit filename', (t) => {
+    const fd = new FormData();
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain', lastModified: 123456 });
+    fd.append('doc', file);
+    const stored = fd.get('doc');
+    t.equal(stored, file, 'File instance preserved when filename is omitted');
+    t.equal((stored as File).lastModified, 123456, 'lastModified preserved');
+
+    fd.set('renamed', file, 'other.txt');
+    const renamed = fd.get('renamed') as File;
+    t.notEqual(renamed, file, 'new File created when filename override is given');
+    t.equal(renamed.name, 'other.txt', 'overridden filename applied');
+    t.equal(renamed.lastModified, 123456, 'lastModified preserved across rename');
+  });
+  it('exposes WebIDL interface descriptors on FormData', (t) => {
+    t.equal(FormData.length, 0, 'FormData.length === 0');
+    const tagDesc = Object.getOwnPropertyDescriptor(FormData.prototype, Symbol.toStringTag)!;
+    t.equal(tagDesc.value, 'FormData');
+    t.equal(tagDesc.get, undefined);
+    t.equal(Object.getOwnPropertyDescriptor(FormData.prototype, 'append')!.enumerable, true);
+    t.equal(FormData.prototype.append.length, 2);
+    t.equal(FormData.prototype.set.length, 2);
+    t.equal(FormData.prototype.forEach.length, 1);
+    t.equal(
+      FormData.prototype[Symbol.iterator],
+      FormData.prototype.entries,
+      'FormData @@iterator aliases entries',
+    );
   });
 });
 describe('FormData — forEach validation', () => {
@@ -466,8 +499,12 @@ describe('multipart serialization', () => {
       'boundary does not expose weak generator details',
     );
   });
-  it('serializes empty FormData to an empty body', async (t) => {
+  it('serializes empty FormData to closing boundary per WHATWG HTML / RFC 7578', async (t) => {
     const { body } = await _serializeFormData(new FormData(), 'fixed-boundary');
-    t.equal(body.byteLength, 0, 'empty FormData body has no multipart boundary bytes');
+    t.equal(
+      decodeUtf8(body),
+      '--fixed-boundary--\r\n',
+      'empty FormData body emits closing boundary line',
+    );
   });
 });
