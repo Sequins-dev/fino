@@ -218,6 +218,7 @@ async function fetchBytes(url: string): Promise<Uint8Array> {
 export interface InstallPlan {
   pkgJson: any;
   roots: Record<string, string>;
+  optionalRoots: Set<string>;
   explicitRequests: Map<string, string | null>;
 }
 
@@ -243,6 +244,7 @@ export class PackageInstaller {
   readonly packumentCache = new Map<string, any>();
   readonly warnings: string[] = [];
   readonly #fs: DiskFileSystem;
+  readonly #inProgress = new Set<string>();
 
   constructor(options: PackageInstallerOptions = {}) {
     this.root = options.root ?? cwd();
@@ -305,14 +307,25 @@ export class PackageInstaller {
     } else if (!(await this.#exists(pkgJsonPath))) {
       throw new Error('fino install: package.json not found');
     }
-    const roots = {
+    const requiredRoots = {
       ...(pkgJson.dependencies ?? {}),
       ...(pkgJson.devDependencies ?? {}),
-      ...(pkgJson.optionalDependencies ?? {}),
     };
+    const optionalDeps = pkgJson.optionalDependencies ?? {};
+    const roots = {
+      ...requiredRoots,
+      ...optionalDeps,
+    };
+    const optionalRoots = new Set<string>();
+    for (const name of Object.keys(optionalDeps)) {
+      if (!Object.prototype.hasOwnProperty.call(requiredRoots, name)) {
+        optionalRoots.add(name);
+      }
+    }
     return {
       pkgJson,
       roots,
+      optionalRoots,
       explicitRequests,
     };
   }
@@ -327,66 +340,71 @@ export class PackageInstaller {
       const packument = await this.fetchPackument(name);
       const version = chooseVersion(packument, range);
       const packageId = `${name}@${version}`;
-      if (this.packageCache.has(packageId)) return packageId;
-      const packageDirName = encodePackageDirName(name, version);
-      const packagesRoot = join(this.root, '.fino', 'packages').toString();
-      const tmpRoot = join(this.root, '.fino', 'tmp').toString();
-      const packageBaseDir = join(packagesRoot, packageDirName).toString();
-      const packageDir = join(packageBaseDir, 'package').toString();
-      await this.#fs.mkdirRecursive(packagesRoot);
-      await this.#fs.mkdirRecursive(tmpRoot);
-      const tmpArchivePath = join(tmpRoot, `${packageDirName}.tgz`).toString();
-      const tmpExtractDir = join(tmpRoot, `${packageDirName}-extract`).toString();
-      await this.#fs.removeTree(tmpExtractDir);
-      await this.#fs.mkdirRecursive(tmpExtractDir);
-      const versionMeta = packument.versions?.[version];
-      const tarball = versionMeta?.dist?.tarball;
-      if (!tarball) throw new Error(`Package '${packageId}' has no dist.tarball`);
-      const tarballBytes = await fetchBytes(tarball);
-      // Verify tarball integrity before extracting to prevent supply-chain attacks.
-      verifyTarballIntegrity(
-        tarballBytes,
-        versionMeta.dist.integrity as string | undefined,
-        versionMeta.dist.shasum as string | undefined,
-        packageId,
-      );
-      await this.#fs.writeFile(tmpArchivePath, tarballBytes);
+      if (this.packageCache.has(packageId) || this.#inProgress.has(packageId)) return packageId;
+      this.#inProgress.add(packageId);
       try {
-        await extractArchive(tmpArchivePath, tmpExtractDir);
-      } catch (err) {
-        // Clean up partial extraction so a retry doesn't see corrupt state.
-        await this.#fs.removeTree(tmpExtractDir).catch(() => {});
-        await this.#fs.unlink(tmpArchivePath).catch(() => {});
-        throw err;
-      }
-      await this.#fs.unlink(tmpArchivePath);
-      if (await this.#exists(packageBaseDir)) await this.#fs.removeTree(packageBaseDir);
-      await this.#fs.rename(tmpExtractDir, packageBaseDir);
-      const pkgJson = await this.#readJson(join(packageDir, 'package.json').toString());
-      const entrypoints = await computeEntrypoints(packageDir, pkgJson, this.#fs);
-      const dependencies: Record<string, string> = {};
-      for (const [depName, depRange] of Object.entries(pkgJson.dependencies ?? {})) {
-        const depId = await this.resolveAndInstall(depName, String(depRange));
-        if (depId) dependencies[depName] = depId;
-      }
-      for (const [depName, depRange] of Object.entries(pkgJson.optionalDependencies ?? {})) {
-        const depId = await this.resolveAndInstall(depName, String(depRange), true);
-        if (depId) dependencies[depName] = depId;
-      }
-      for (const depName of Object.keys(pkgJson.peerDependencies ?? {})) {
-        this.warnings.push(
-          `peer dependency not installed automatically: ${pkgJson.name} -> ${depName}`,
+        const packageDirName = encodePackageDirName(name, version);
+        const packagesRoot = join(this.root, '.fino', 'packages').toString();
+        const tmpRoot = join(this.root, '.fino', 'tmp').toString();
+        const packageBaseDir = join(packagesRoot, packageDirName).toString();
+        const packageDir = join(packageBaseDir, 'package').toString();
+        await this.#fs.mkdirRecursive(packagesRoot);
+        await this.#fs.mkdirRecursive(tmpRoot);
+        const tmpArchivePath = join(tmpRoot, `${packageDirName}.tgz`).toString();
+        const tmpExtractDir = join(tmpRoot, `${packageDirName}-extract`).toString();
+        await this.#fs.removeTree(tmpExtractDir);
+        await this.#fs.mkdirRecursive(tmpExtractDir);
+        const versionMeta = packument.versions?.[version];
+        const tarball = versionMeta?.dist?.tarball;
+        if (!tarball) throw new Error(`Package '${packageId}' has no dist.tarball`);
+        const tarballBytes = await fetchBytes(tarball);
+        // Verify tarball integrity before extracting to prevent supply-chain attacks.
+        verifyTarballIntegrity(
+          tarballBytes,
+          versionMeta.dist.integrity as string | undefined,
+          versionMeta.dist.shasum as string | undefined,
+          packageId,
         );
+        await this.#fs.writeFile(tmpArchivePath, tarballBytes);
+        try {
+          await extractArchive(tmpArchivePath, tmpExtractDir);
+        } catch (err) {
+          // Clean up partial extraction so a retry doesn't see corrupt state.
+          await this.#fs.removeTree(tmpExtractDir).catch(() => {});
+          await this.#fs.unlink(tmpArchivePath).catch(() => {});
+          throw err;
+        }
+        await this.#fs.unlink(tmpArchivePath);
+        if (await this.#exists(packageBaseDir)) await this.#fs.removeTree(packageBaseDir);
+        await this.#fs.rename(tmpExtractDir, packageBaseDir);
+        const pkgJson = await this.#readJson(join(packageDir, 'package.json').toString());
+        const entrypoints = await computeEntrypoints(packageDir, pkgJson, this.#fs);
+        const dependencies: Record<string, string> = {};
+        for (const [depName, depRange] of Object.entries(pkgJson.dependencies ?? {})) {
+          const depId = await this.resolveAndInstall(depName, String(depRange));
+          if (depId) dependencies[depName] = depId;
+        }
+        for (const [depName, depRange] of Object.entries(pkgJson.optionalDependencies ?? {})) {
+          const depId = await this.resolveAndInstall(depName, String(depRange), true);
+          if (depId) dependencies[depName] = depId;
+        }
+        for (const depName of Object.keys(pkgJson.peerDependencies ?? {})) {
+          this.warnings.push(
+            `peer dependency not installed automatically: ${pkgJson.name} -> ${depName}`,
+          );
+        }
+        const record: PackageMapEntry = {
+          name,
+          version,
+          dir: `.fino/packages/${packageDirName}/package`,
+          entrypoints,
+          dependencies,
+        };
+        this.packageCache.set(packageId, record);
+        return packageId;
+      } finally {
+        this.#inProgress.delete(packageId);
       }
-      const record: PackageMapEntry = {
-        name,
-        version,
-        dir: `.fino/packages/${packageDirName}/package`,
-        entrypoints,
-        dependencies,
-      };
-      this.packageCache.set(packageId, record);
-      return packageId;
     } catch (error) {
       if (optional) {
         const message = error instanceof Error ? error.message : String(error);
@@ -401,12 +419,17 @@ export class PackageInstaller {
 
   /** Execute a full project install and write `.fino/package-map.json`. */
   async install(packageSpecs: string[] = []): Promise<void> {
-    const { pkgJson, roots, explicitRequests } = await this.buildInstallPlan(packageSpecs);
+    const { pkgJson, roots, optionalRoots, explicitRequests } =
+      await this.buildInstallPlan(packageSpecs);
     await this.#fs.mkdirRecursive(join(this.root, '.fino', 'packages'));
     await this.#fs.mkdirRecursive(join(this.root, '.fino', 'tmp'));
     const rootDependencies: Record<string, string> = {};
     for (const [name, rangeValue] of Object.entries(roots)) {
-      const packageId = await this.resolveAndInstall(name, String(rangeValue));
+      const packageId = await this.resolveAndInstall(
+        name,
+        String(rangeValue),
+        optionalRoots.has(name),
+      );
       if (packageId) rootDependencies[name] = packageId;
     }
     if (explicitRequests.size > 0) {

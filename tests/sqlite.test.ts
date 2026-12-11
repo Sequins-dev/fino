@@ -606,3 +606,43 @@ describe('fino:database/sqlite — vector helpers', () => {
     t.equal(isSqliteBusyError(undefined), false);
   });
 });
+describe('fino:database/sqlite — text NUL bytes and non-safe integer numbers', () => {
+  it('preserves embedded NUL bytes and leading BOM in TEXT columns', async (t) => {
+    await using db = await Database.open(':memory:');
+    await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)');
+    const cases = ['a\0b', '\0leading', 'trailing\0', 'a\0b\0c', '\uFEFFbom\0mid'];
+    const insert = db.prepare('INSERT INTO t (val) VALUES (?)');
+    for (const value of cases) await insert.run(value);
+    insert.finalize();
+    const rows = await db.prepare('SELECT val FROM t ORDER BY id').all();
+    t.deepEqual(
+      rows.map((r) => r['val']),
+      cases,
+      'TEXT round-trips embedded NUL bytes and BOM intact',
+    );
+  });
+  it('binds non-safe JS integer numbers as REAL instead of overflowing int64', async (t) => {
+    await using db = await Database.open(':memory:');
+    // Use an untyped column (BLOB/NONE affinity) so SQLite preserves the bound storage class.
+    await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, n)');
+    const insert = db.prepare('INSERT INTO t (n) VALUES (?)');
+    const values = [1e20, -1e20, Number.MAX_VALUE, 9007199254740992, Number.MAX_SAFE_INTEGER];
+    for (const v of values) await insert.run(v);
+    insert.finalize();
+    const rows = await db.prepare('SELECT n, typeof(n) AS kind FROM t ORDER BY id').all();
+    t.equal(rows[0]!['n'], 1e20, '1e20 round-trips accurately as double');
+    t.equal(rows[0]!['kind'], 'real');
+    t.equal(rows[1]!['n'], -1e20, '-1e20 round-trips accurately as double');
+    t.equal(rows[1]!['kind'], 'real');
+    t.equal(rows[2]!['n'], Number.MAX_VALUE, 'Number.MAX_VALUE round-trips as double');
+    t.equal(rows[2]!['kind'], 'real');
+    t.equal(rows[3]!['n'], 9007199254740992, '2^53 binds as real');
+    t.equal(rows[3]!['kind'], 'real');
+    t.equal(
+      rows[4]!['n'],
+      BigInt(Number.MAX_SAFE_INTEGER),
+      'MAX_SAFE_INTEGER still binds as integer',
+    );
+    t.equal(rows[4]!['kind'], 'integer');
+  });
+});

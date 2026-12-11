@@ -385,7 +385,9 @@ export class S3Client {
         parts.push(await this.uploadPart(key, upload.uploadId, i + 1, chunks[i]!));
       await this.completeMultipartUpload(key, upload.uploadId, parts);
     } catch (err) {
-      await this.abortMultipartUpload(key, upload.uploadId);
+      try {
+        await this.abortMultipartUpload(key, upload.uploadId);
+      } catch {}
       throw err;
     }
   }
@@ -417,16 +419,22 @@ class S3File implements FileHandle {
   }
   writer(): ByteWriter {
     const chunks: Uint8Array[] = [];
+    let dirty = false;
+    const flush = async () => {
+      const out = concatBytes(chunks);
+      this.#buffer = out;
+      await this.#client.putObject(this.#key, out as BodyInit);
+      dirty = false;
+    };
     return {
       write(data) {
         chunks.push(typeof data === 'string' ? new TextEncoder().encode(data) : copyBytes(data));
+        dirty = true;
       },
-      flush: async () => {
-        const out = concatBytes(chunks);
-        this.#buffer = out;
-        await this.#client.putObject(this.#key, out.buffer as ArrayBuffer);
+      flush,
+      close: async () => {
+        if (dirty) await flush();
       },
-      close: async () => {},
     };
   }
   async bytes(): Promise<Uint8Array> {

@@ -48,7 +48,7 @@
   "js/data/parquet/schema.ts": 2,
   "js/data/parquet/writer.ts": 1,
   "js/database/migrate.ts": 2,
-  "js/database/postgres.ts": 7,
+  "js/database/postgres.ts": 6,
   "js/database/sqlite.ts": 10,
   "js/file/fs.ts": 2,
   "js/format/protobuf.ts": 1,

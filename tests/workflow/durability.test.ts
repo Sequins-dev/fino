@@ -367,3 +367,118 @@ describe('workflow parallel wait deadline', () => {
     }
   });
 });
+
+describe('workflow resume race, non-Error throws, and custom abort reasons', () => {
+  it('does not re-execute a run concurrently cancelled or completed before resume() updates', async (t) => {
+    for (const raceStatus of ['cancelled', 'done'] as const) {
+      const inner = memoryStore();
+      let executions = 0;
+      const wf = workflow({
+        id: `race-${raceStatus}`,
+        async run(ctx) {
+          executions++;
+          await ctx.waitForSignal('go');
+          return 'finished';
+        },
+      });
+      const parked = await wf.start(null, { store: inner });
+      t.equal(executions, 1);
+
+      // Wrap the store so the first load() inside resume() sees 'waiting',
+      // while the subsequent atomic update() sees the run already transitioned.
+      let flipped = false;
+      const racingStore = {
+        get: inner.get.bind(inner),
+        set: inner.set.bind(inner),
+        delete: inner.delete.bind(inner),
+        list: inner.list.bind(inner),
+        namespace(name: string) {
+          const ns = inner.namespace(name);
+          return {
+            get: async <T>(key: string) => {
+              const val = await ns.get<T>(key);
+              if (!flipped && val) {
+                flipped = true;
+                const current = structuredClone(val) as Record<string, unknown>;
+                current.status = raceStatus;
+                if (raceStatus === 'done') current.result = 'already-done';
+                delete current.waitingOn;
+                await ns.set(key, current);
+              }
+              return val;
+            },
+            set: ns.set.bind(ns),
+            delete: ns.delete.bind(ns),
+            list: ns.list.bind(ns),
+            namespace: ns.namespace.bind(ns),
+            atomic: ns.atomic,
+          };
+        },
+        atomic: inner.atomic,
+      };
+
+      if (raceStatus === 'cancelled') {
+        await t.rejects(
+          () => wf.resume({ store: racingStore, runId: parked.runId }),
+          /cancelled/i,
+          'concurrently cancelled run rejects resume instead of re-executing',
+        );
+      } else {
+        const result = await wf.resume({ store: racingStore, runId: parked.runId });
+        t.equal(result.status, 'done');
+        t.equal(result.result, 'already-done');
+      }
+      t.equal(executions, 1, `workflow body was not re-executed when ${raceStatus} raced resume`);
+    }
+  });
+
+  it('transitions status to error when a workflow throws null, undefined, or a primitive', async (t) => {
+    const store = memoryStore();
+    for (const [label, thrown] of [
+      ['null', null],
+      ['undefined', undefined],
+      ['string', 'plain-failure'],
+    ] as const) {
+      const wf = workflow({
+        id: `throw-${label}`,
+        async run() {
+          throw thrown;
+        },
+      });
+      const runId = `run-${label}`;
+      const caught = await wf.start(null, { store, runId }).catch((err: unknown) => ({ err }));
+      t.equal((caught as { err: unknown }).err, thrown, `rethrows original ${label}`);
+      const persisted = await loadWorkflowRun(store, runId);
+      t.equal(
+        persisted?.status,
+        'error',
+        `persisted status is error (not stuck running) for ${label}`,
+      );
+      t.equal(persisted?.error?.message, String(thrown));
+    }
+  });
+
+  it('records status as cancelled when aborted with a custom Error or primitive reason', async (t) => {
+    const store = memoryStore();
+    for (const [label, reason] of [
+      ['custom-error', new Error('custom-timeout')],
+      ['custom-string', 'user-stop'],
+    ] as const) {
+      const controller = new AbortController();
+      const wf = workflow({
+        id: `abort-${label}`,
+        async run(ctx) {
+          controller.abort(reason);
+          throw ctx.signal!.reason;
+        },
+      });
+      const runId = `abort-run-${label}`;
+      const caught = await wf
+        .start(null, { store, runId, signal: controller.signal })
+        .catch((err: unknown) => ({ err }));
+      t.equal((caught as { err: unknown }).err, reason);
+      const persisted = await loadWorkflowRun(store, runId);
+      t.equal(persisted?.status, 'cancelled', `custom abort reason (${label}) records cancelled`);
+    }
+  });
+});

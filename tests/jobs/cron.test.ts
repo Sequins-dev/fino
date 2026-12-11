@@ -18,6 +18,15 @@ describe('cron parsing', () => {
     t.deepEqual(spec.daysOfWeek, [1, 2, 3, 4, 5], 'weekday range expands');
     t.ok(spec.domRestricted && spec.dowRestricted, 'restriction flags set');
   });
+  it('expands <start>/<step> syntax through field maximum', (t) => {
+    const spec = parseCron('5/15 2/6 10/10 3/4 1/2') as CronSpec;
+    t.deepEqual(spec.minutes, [5, 20, 35, 50], '5/15 expands to [5, 20, 35, 50]');
+    t.deepEqual(spec.hours, [2, 8, 14, 20], '2/6 expands through 23');
+    t.deepEqual(spec.daysOfMonth, [10, 20, 30], '10/10 expands through 31');
+    t.deepEqual(spec.months, [3, 7, 11], '3/4 expands through 12');
+    t.deepEqual(spec.daysOfWeek, [0, 1, 3, 5], '1/2 expands through 7 (normalized to 0)');
+    t.throws(() => parseCron('60/15 * * * *'), /out of range/, 'out-of-range start rejected');
+  });
   it('normalizes Sunday 7 to 0 and supports aliases', (t) => {
     t.deepEqual((parseCron('0 0 * * 7') as CronSpec).daysOfWeek, [0], '7 becomes 0');
     t.deepEqual((parseCron('@weekly') as CronSpec).daysOfWeek, [0], '@weekly is Sunday midnight');

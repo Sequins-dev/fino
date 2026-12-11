@@ -208,9 +208,9 @@ function parseField(
           );
         }
         lo = Number(body);
-        hi = lo;
+        hi = slash !== -1 ? range.max : lo;
       }
-      if (lo < range.min || hi > range.max) {
+      if (lo < range.min || lo > range.max || hi > range.max) {
         throw new Error(
           `cron ${range.name} value "${body}" is out of range ${range.min}-${range.max}`,
         );

@@ -343,6 +343,12 @@ export class WorkflowRun<In = unknown, Out = unknown> {
       return { ...current, status: 'running' };
     });
     const resumed = this.#state;
+    if (resumed.status === 'cancelled') {
+      throw new Error(`Workflow run ${this.#runId} is cancelled`);
+    }
+    if (resumed.status !== 'running') {
+      return toResult<Out>(resumed);
+    }
     if (!runOp.hasSubscribers) return this.#drive(resumed);
     const message: WorkflowRunMessage = {
       workflowId: resumed.workflowId,
@@ -412,14 +418,17 @@ export class WorkflowRun<In = unknown, Out = unknown> {
       await this.#save(state);
       return toResult<Out>(this.#state!);
     } catch (err) {
-      const e = err as Error;
-      if (e.name === 'WaitSignal') {
+      const errorName =
+        err !== null && typeof err === 'object' && 'name' in err
+          ? (err as { name?: unknown }).name
+          : undefined;
+      if (errorName === 'WaitSignal') {
         state = runtime.state;
         this.#state = state;
         await this.#save(state);
         return toResult<Out>(state);
       }
-      if (e.name === 'AbortError') {
+      if (scope.signal.aborted || errorName === 'AbortError') {
         state = {
           ...runtime.state,
           status: 'cancelled',

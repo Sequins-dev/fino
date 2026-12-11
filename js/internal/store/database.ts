@@ -93,16 +93,28 @@ export class DatabaseStoreImpl implements DatabaseStore {
     busyClock: () => number = Date.now,
   ): Promise<DatabaseStoreImpl> {
     const dialect = getDatabaseDialect(db.driver);
-    await db.exec(`CREATE TABLE IF NOT EXISTS fino_store_entries (
-      namespace TEXT NOT NULL,
-      key TEXT NOT NULL,
-      value ${dialect.blob} NOT NULL,
-      version TEXT NOT NULL,
-      expires_at ${dialect.real},
-      PRIMARY KEY(namespace, key)
-    )`);
-    await db.exec(`CREATE INDEX IF NOT EXISTS fino_store_entries_expiry
-      ON fino_store_entries(namespace, expires_at) WHERE expires_at IS NOT NULL`);
+    try {
+      await db.exec(`CREATE TABLE IF NOT EXISTS fino_store_entries (
+        namespace TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value ${dialect.blob} NOT NULL,
+        version TEXT NOT NULL,
+        expires_at ${dialect.real},
+        PRIMARY KEY(namespace, key)
+      )`);
+      await db.exec(`CREATE INDEX IF NOT EXISTS fino_store_entries_expiry
+        ON fino_store_entries(namespace, expires_at) WHERE expires_at IS NOT NULL`);
+    } catch (error) {
+      // Allow opening an existing store against a read-only database or replica.
+      const stmt = db.prepare(`SELECT 1 FROM fino_store_entries LIMIT 1`);
+      try {
+        await stmt.get();
+      } catch {
+        throw error;
+      } finally {
+        stmt.finalize();
+      }
+    }
     return new DatabaseStoreImpl(
       {
         db,
@@ -169,13 +181,14 @@ export class DatabaseStoreImpl implements DatabaseStore {
 
   list<T = unknown>(options: StoreListOptions = {}): Promise<StoreEntry<T>[]> {
     return this.#run(async () => {
-      await this.#deleteExpired();
       const prefix = options.prefix ?? '';
+      const now = this.#shared.clock.now();
       const rows = await this.#statement(
         `SELECT key, value FROM fino_store_entries
          WHERE namespace = ? AND substr(key, 1, length(CAST(? AS TEXT))) = CAST(? AS TEXT)
+           AND (expires_at IS NULL OR expires_at > ?)
          ORDER BY key ${this.#shared.dialect.binaryOrder} ASC`,
-        (stmt) => stmt.all(this.#namespace, prefix, prefix),
+        (stmt) => stmt.all(this.#namespace, prefix, prefix, now),
       );
       return rows.map((row) => ({
         key: row.key as string,
@@ -192,10 +205,11 @@ export class DatabaseStoreImpl implements DatabaseStore {
   }
 
   async #getEntry<T>(key: string): Promise<VersionedStoreEntry<T> | null> {
-    await this.#deleteExpired(key);
+    const now = this.#shared.clock.now();
     const row = await this.#statement(
-      `SELECT value, version FROM fino_store_entries WHERE namespace = ? AND key = ?`,
-      (stmt) => stmt.get(this.#namespace, key),
+      `SELECT value, version FROM fino_store_entries
+       WHERE namespace = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?)`,
+      (stmt) => stmt.get(this.#namespace, key, now),
     );
     return row
       ? {
@@ -243,7 +257,7 @@ export class DatabaseStoreImpl implements DatabaseStore {
       ...write,
       encoded: codec.encode(write.value),
       version: uuidv4().toString(),
-      expiresAt: write.ttlMs === undefined ? null : clock.now() + normalizedTtl(write.ttlMs),
+      ttlMs: write.ttlMs === undefined ? undefined : normalizedTtl(write.ttlMs),
     }));
     const applyMutation = async () => {
       const expired = db.prepare(
@@ -296,10 +310,14 @@ export class DatabaseStoreImpl implements DatabaseStore {
           ...(mutation.deletes ?? []).map((key) => ({ key, write: undefined })),
           ...writes.map((write) => ({ key: write.key, write })),
         ].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        // Compute TTL expiry inside the transaction so busy-retry backoff does not
+        // consume a key's lifetime before the write actually commits.
+        const writeNow = clock.now();
         for (const { key, write } of changes) {
-          if (write)
-            await put.run(this.#namespace, key, write.encoded, write.version, write.expiresAt);
-          else await remove.run(this.#namespace, key);
+          if (write) {
+            const expiresAt = write.ttlMs === undefined ? null : writeNow + write.ttlMs;
+            await put.run(this.#namespace, key, write.encoded, write.version, expiresAt);
+          } else await remove.run(this.#namespace, key);
         }
         const mutated = new Set([...(mutation.deletes ?? []), ...writes.map((write) => write.key)]);
         for (const key of claimedMissing) {

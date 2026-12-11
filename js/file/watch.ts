@@ -104,6 +104,18 @@ const O_EVTONLY = 32768;
 // Recursive watches list the same host disk they watch, through the io/file
 // family that simulations replace.
 const hostDisk = new DiskFileSystem();
+
+// Linux errno values for transient subdirectory watch failures:
+// ENOENT = 2, EACCES = 13, ENOTDIR = 20.
+function isTransientSubdirWatchError(err: unknown): boolean {
+  if (err !== null && typeof err === 'object') {
+    const rec = err as { code?: unknown; errno?: unknown };
+    if (rec.code === 'ENOENT' || rec.code === 'ENOTDIR' || rec.code === 'EACCES') return true;
+    if (rec.errno === 2 || rec.errno === 13 || rec.errno === 20) return true;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return /\berrno (?:2|13|20)\b|\b(?:ENOENT|ENOTDIR|EACCES)\b/.test(message);
+}
 // ---------------------------------------------------------------------------
 // Event types
 // ---------------------------------------------------------------------------
@@ -379,12 +391,16 @@ export class Watcher {
       this.#fds.clear();
     } else {
       // Cancel the pending readable (if any)
-      loopMod.removeRead(this.#inotifyFd);
-      for (const [wd] of this.#wds) {
-        inotifyRmWatch(this.#inotifyFd, wd);
+      if (this.#inotifyFd >= 0) {
+        const fd = this.#inotifyFd;
+        this.#inotifyFd = -1;
+        loopMod.removeRead(fd);
+        for (const [wd] of this.#wds) {
+          inotifyRmWatch(fd, wd);
+        }
+        this.#wds.clear();
+        inotifyClose(fd);
       }
-      this.#wds.clear();
-      inotifyClose(this.#inotifyFd);
     }
     this.#paths.clear();
     // Stop accepting events, let queued events drain, and finish parked waiters.
@@ -467,6 +483,13 @@ export class Watcher {
   // ---------------------------------------------------------------------------
   // macOS implementation (kqueue EVFILT_VNODE)
   // ---------------------------------------------------------------------------
+  #cleanupDarwinFd(fd: number, path: string): void {
+    if (!this.#fds.has(fd)) return;
+    loopMod.removeVnode(fd);
+    lib.symbols.close(fd);
+    this.#fds.delete(fd);
+    this.#paths.delete(path);
+  }
   /**
    * macOS: open `path` with `O_EVTONLY` and register a kqueue vnode filter for
    * all NOTE_* flags, then recurse into subdirectories when recursive watching
@@ -486,13 +509,25 @@ export class Watcher {
     this.#fds.set(fd, path);
     this.#paths.add(path);
     const watcher = this;
-    const armed = loopMod.vnode(fd, ALL_NOTES, function onVnodeEvent(ev: { fflags: number }) {
-      watcher.#handleVnode(fd, path, ev.fflags);
+    let armed: Promise<void>;
+    try {
+      armed = loopMod.vnode(fd, ALL_NOTES, function onVnodeEvent(ev: { fflags: number }) {
+        watcher.#handleVnode(fd, path, ev.fflags);
+      });
+    } catch (err) {
+      this.#fds.delete(fd);
+      this.#paths.delete(path);
+      lib.symbols.close(fd);
+      throw err;
+    }
+    const trackedArmed = armed.catch((err) => {
+      this.#cleanupDarwinFd(fd, path);
+      throw err;
     });
     if (this.#recursive) {
       this.#scanDirDarwin(path);
     }
-    return armed;
+    return trackedArmed;
   }
   /**
    * macOS: translate kqueue vnode fflags into normalized events. NOTE_DELETE
@@ -508,10 +543,7 @@ export class Watcher {
         path,
       });
       // The fd is now invalid (deleted file). Clean up.
-      loopMod.removeVnode(fd);
-      lib.symbols.close(fd);
-      this.#fds.delete(fd);
-      this.#paths.delete(path);
+      this.#cleanupDarwinFd(fd, path);
       return;
     }
     if (fflags & NOTE_RENAME) {
@@ -541,6 +573,8 @@ export class Watcher {
         type: 'delete',
         path,
       });
+      // The vnode was revoked (e.g. filesystem unmounted); close and forget the fd.
+      this.#cleanupDarwinFd(fd, path);
     }
   }
   /**
@@ -551,17 +585,23 @@ export class Watcher {
    * @internal
    */
   #scanDirDarwin(dirPath: string): void {
+    if (this.#closed) return;
     const watcher = this;
     hostDisk
       .readdir(dirPath)
       .then(function darwinDirEntries(entries: any[]) {
         if (watcher.#closed) return;
         for (const entry of entries) {
+          if (watcher.#closed) return;
           if (entry.isDirectory()) {
             const childPath = entry.path.toString();
             // Only watch if not already watching
             if (![...watcher.#fds.values()].includes(childPath)) {
-              void watcher.#watchDarwin(childPath);
+              try {
+                void watcher.#watchDarwin(childPath).catch(() => {});
+              } catch {
+                // Subdirectory may have disappeared between readdir and open.
+              }
             }
           }
         }
@@ -590,7 +630,9 @@ export class Watcher {
    * @internal
    */
   #watchLinux(path: string, isDir = true): void {
+    if (this.#closed || this.#inotifyFd < 0) return;
     const wd = inotifyAddWatch(this.#inotifyFd, path, IN_ALL_CHANGES);
+    if (this.#closed) return;
     this.#wds.set(wd, {
       path,
       isDir,
@@ -598,6 +640,15 @@ export class Watcher {
     this.#paths.add(path);
     if (this.#recursive && isDir) {
       this.#scanDirLinux(path);
+    }
+  }
+  #tryWatchSubdirLinux(fullPath: string): void {
+    if (this.#closed) return;
+    try {
+      this.#watchLinux(fullPath, true);
+    } catch (err) {
+      if (this.#closed || isTransientSubdirWatchError(err)) return;
+      throw err;
     }
   }
   /**
@@ -609,6 +660,7 @@ export class Watcher {
    * @internal
    */
   #handleInotify(ev: { wd: number; mask: number; cookie: number; name: string | null }): void {
+    if (this.#closed) return;
     const entry = this.#wds.get(ev.wd);
     if (!entry) return;
     const { path: dirPath } = entry;
@@ -621,7 +673,7 @@ export class Watcher {
       });
       // Auto-add watch for new subdirectories.
       if (this.#recursive && isDir && ev.name) {
-        this.#watchLinux(fullPath, true);
+        this.#tryWatchSubdirLinux(fullPath);
       }
     }
     if (ev.mask & (IN_MODIFY | IN_ATTRIB)) {
@@ -648,7 +700,7 @@ export class Watcher {
         path: fullPath,
       });
       if (this.#recursive && isDir && ev.name) {
-        this.#watchLinux(fullPath, true);
+        this.#tryWatchSubdirLinux(fullPath);
       }
     }
     if (ev.mask & IN_IGNORED) {
@@ -666,11 +718,14 @@ export class Watcher {
    * @internal
    */
   #scanDirLinux(dirPath: string): void {
+    if (this.#closed) return;
     const watcher = this;
     hostDisk
       .readdir(dirPath)
       .then(function linuxDirEntries(entries: any[]) {
+        if (watcher.#closed) return;
         for (const entry of entries) {
+          if (watcher.#closed) return;
           if (entry.isDirectory()) {
             const childPath = entry.path.toString();
             // Check if not already watching
@@ -678,7 +733,7 @@ export class Watcher {
               return v.path === childPath;
             });
             if (!alreadyWatched) {
-              watcher.#watchLinux(childPath, true);
+              watcher.#tryWatchSubdirLinux(childPath);
             }
           }
         }
