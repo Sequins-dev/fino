@@ -49,7 +49,8 @@ function skipBucket(reason: string): SkipBucket {
     reason.includes('ServiceWorker') ||
     reason.includes('DedicatedWorker') ||
     reason.includes('FileReader in document or worker') ||
-    reason.includes('importScripts')
+    reason.includes('importScripts') ||
+    reason.includes('which Fino does not install')
   ) {
     return 'missing runtime global';
   }

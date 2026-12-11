@@ -1,9 +1,13 @@
 import { describe, it } from 'fino:test/test';
-import { WebTransport } from 'fino:net/http/webtransport';
 import {
-  WebTransport as HttpWebTransport,
+  WebTransport,
+  WebTransportBidirectionalStream,
+  WebTransportDatagramDuplexStream,
+  WebTransportError,
+  WebTransportReceiveStream,
+  WebTransportSendStream,
   _fromHttp3WebTransport,
-} from '../../js/net/http/webtransport.ts';
+} from 'fino:net/http/webtransport';
 import { encodeHttpDatagram } from 'internal:net/http/h3/webtransport';
 class FakeH3Connection extends EventTarget {
   sent: Uint8Array[] = [];
@@ -37,7 +41,7 @@ class FakeH3Connection extends EventTarget {
     for (let i = 0; i < out.byteLength; i++) out[i] = i + 1;
     return out.buffer;
   }
-  getStats() {
+  async getStats() {
     return this.stats;
   }
   emitDatagram(data: Uint8Array): void {
@@ -148,7 +152,7 @@ describe('WebTransport over HTTP/3 public API', () => {
       responseHeaders: new Headers({ 'sec-webtransport-http3-draft': 'draft-15' }),
       protocol: 'chat',
     });
-    t.ok(wt instanceof HttpWebTransport);
+    t.ok(wt instanceof WebTransport);
     t.equal(await wt.ready, undefined);
     t.equal(wt.responseHeaders?.get('sec-webtransport-http3-draft'), 'draft-15');
     t.equal(wt.protocol, 'chat');
@@ -304,5 +308,228 @@ describe('WebTransport over HTTP/3 public API', () => {
     });
     await t.rejects(() => failed.ready, /serverCertificateHashes/i);
     await t.rejects(() => failed.closed, /serverCertificateHashes/i);
+  });
+  it('installs WebTransport runtime classes on globalThis with WebIDL descriptors', (t) => {
+    const g = globalThis as Record<string, unknown>;
+    t.equal(g.WebTransport, WebTransport, 'WebTransport is global');
+    t.equal(g.WebTransportError, WebTransportError, 'WebTransportError is global');
+    t.equal(
+      g.WebTransportDatagramDuplexStream,
+      WebTransportDatagramDuplexStream,
+      'WebTransportDatagramDuplexStream is global',
+    );
+    t.equal(g.WebTransportSendStream, WebTransportSendStream, 'WebTransportSendStream is global');
+    t.equal(
+      g.WebTransportReceiveStream,
+      WebTransportReceiveStream,
+      'WebTransportReceiveStream is global',
+    );
+    t.equal(
+      g.WebTransportBidirectionalStream,
+      WebTransportBidirectionalStream,
+      'WebTransportBidirectionalStream is global',
+    );
+
+    // WebIDL inheritance chains
+    t.equal(Object.getPrototypeOf(WebTransportError.prototype), DOMException.prototype);
+    t.equal(Object.getPrototypeOf(WebTransportSendStream.prototype), WritableStream.prototype);
+    t.equal(Object.getPrototypeOf(WebTransportReceiveStream.prototype), ReadableStream.prototype);
+
+    // Constructor lengths & Symbol.toStringTag data descriptors
+    const checks: Array<[Function, string, number, string[]]> = [
+      [
+        WebTransport,
+        'WebTransport',
+        1,
+        [
+          'ready',
+          'closed',
+          'draining',
+          'datagrams',
+          'incomingBidirectionalStreams',
+          'incomingUnidirectionalStreams',
+          'createBidirectionalStream',
+          'createUnidirectionalStream',
+          'close',
+          'getStats',
+          'exportKeyingMaterial',
+          'reliability',
+          'congestionControl',
+          'protocol',
+          'responseHeaders',
+        ],
+      ],
+      [WebTransportError, 'WebTransportError', 0, ['source', 'streamErrorCode']],
+      [
+        WebTransportDatagramDuplexStream,
+        'WebTransportDatagramDuplexStream',
+        0,
+        [
+          'readable',
+          'maxDatagramSize',
+          'incomingMaxAge',
+          'outgoingMaxAge',
+          'incomingMaxBufferedDatagrams',
+          'outgoingMaxBufferedDatagrams',
+          'createWritable',
+        ],
+      ],
+      [
+        WebTransportSendStream,
+        'WebTransportSendStream',
+        0,
+        ['sendGroup', 'sendOrder', 'getStats', 'getWriter'],
+      ],
+      [WebTransportReceiveStream, 'WebTransportReceiveStream', 0, ['getStats']],
+      [
+        WebTransportBidirectionalStream,
+        'WebTransportBidirectionalStream',
+        0,
+        ['readable', 'writable'],
+      ],
+    ];
+    for (const [ctor, tag, length, members] of checks) {
+      t.equal(ctor.length, length, `${tag}.length === ${length}`);
+      const tagDesc = Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag);
+      t.deepEqual(
+        tagDesc,
+        { value: tag, writable: false, enumerable: false, configurable: true },
+        `${tag}.prototype[Symbol.toStringTag] is a WebIDL data property`,
+      );
+      for (const member of members) {
+        const desc = Object.getOwnPropertyDescriptor(ctor.prototype, member);
+        t.ok(desc !== undefined, `${tag}.prototype.${member} exists`);
+        t.equal(desc?.enumerable, true, `${tag}.prototype.${member} is enumerable`);
+      }
+    }
+    t.equal(WebTransport.supportsReliableOnly, false);
+    t.equal(WebTransport.prototype.exportKeyingMaterial.length, 3);
+    t.equal(WebTransport.prototype.close.length, 0);
+
+    // Interfaces without WebIDL constructors throw Illegal constructor
+    for (const ctor of [
+      WebTransportDatagramDuplexStream,
+      WebTransportSendStream,
+      WebTransportReceiveStream,
+      WebTransportBidirectionalStream,
+    ] as Array<new () => unknown>) {
+      t.throws(() => new ctor(), TypeError, `${ctor.name} throws Illegal constructor`);
+    }
+  });
+  it('constructs WebTransportError with WebIDL clamping, enum validation, and brand checks', (t) => {
+    const def = new WebTransportError();
+    t.ok(def instanceof WebTransportError);
+    t.ok(def instanceof DOMException);
+    t.ok(def instanceof Error);
+    t.equal(def.name, 'WebTransportError');
+    t.equal(def.message, '');
+    t.equal(def.code, 0);
+    t.equal(def.source, 'stream');
+    t.equal(def.streamErrorCode, null);
+    t.equal(Object.prototype.toString.call(def), '[object WebTransportError]');
+
+    const sessionErr = new WebTransportError('reset', {
+      source: 'session',
+      streamErrorCode: 42,
+    });
+    t.equal(sessionErr.message, 'reset');
+    t.equal(sessionErr.source, 'session');
+    t.equal(sessionErr.streamErrorCode, 42);
+
+    // WebIDL [Clamp] unsigned long semantics
+    t.equal(new WebTransportError('', { streamErrorCode: -5 }).streamErrorCode, 0);
+    t.equal(
+      new WebTransportError('', { streamErrorCode: 0x1_0000_0000 }).streamErrorCode,
+      0xffffffff,
+    );
+    t.equal(new WebTransportError('', { streamErrorCode: Number.NaN }).streamErrorCode, 0);
+    t.equal(new WebTransportError('', { streamErrorCode: 2.5 }).streamErrorCode, 2);
+    t.equal(new WebTransportError('', { streamErrorCode: 3.5 }).streamErrorCode, 4);
+    t.equal(new WebTransportError('', { streamErrorCode: null }).streamErrorCode, null);
+
+    // Invalid options / enum value throw TypeError
+    t.throws(
+      () => new WebTransportError('bad', { source: 'invalid' as any }),
+      TypeError,
+      'invalid source enum throws TypeError',
+    );
+    t.throws(
+      () => new WebTransportError('bad', 'not-an-object' as any),
+      TypeError,
+      'primitive options throws TypeError',
+    );
+
+    // Brand checks on prototype getters
+    const sourceGetter = Object.getOwnPropertyDescriptor(
+      WebTransportError.prototype,
+      'source',
+    )?.get;
+    const codeGetter = Object.getOwnPropertyDescriptor(
+      WebTransportError.prototype,
+      'streamErrorCode',
+    )?.get;
+    t.throws(() => sourceGetter?.call({}), TypeError, 'source getter brand-checks receiver');
+    t.throws(() => codeGetter?.call({}), TypeError, 'streamErrorCode getter brand-checks receiver');
+  });
+  it('returns real WebTransport stream class instances with stats and brand checks', async (t) => {
+    const connection = new FakeH3Connection();
+    const wt = _fromHttp3WebTransport('https://example.test/wt', {
+      connection,
+      sessionStreamId: 8n,
+    });
+    await wt.ready;
+
+    t.ok(wt.datagrams instanceof WebTransportDatagramDuplexStream);
+    t.equal(wt.datagrams.incomingMaxAge, null);
+    wt.datagrams.incomingMaxAge = 500;
+    t.equal(wt.datagrams.incomingMaxAge, 500);
+    t.equal(Object.prototype.hasOwnProperty.call(wt.datagrams, 'incomingMaxAge'), false);
+
+    const bidi = await wt.createBidirectionalStream();
+    t.ok(
+      bidi instanceof WebTransportBidirectionalStream,
+      'bidi is WebTransportBidirectionalStream',
+    );
+    t.ok(
+      bidi.readable instanceof WebTransportReceiveStream,
+      'bidi.readable is WebTransportReceiveStream',
+    );
+    t.ok(bidi.readable instanceof ReadableStream, 'bidi.readable extends ReadableStream');
+    t.ok(
+      bidi.writable instanceof WebTransportSendStream,
+      'bidi.writable is WebTransportSendStream',
+    );
+    t.ok(bidi.writable instanceof WritableStream, 'bidi.writable extends WritableStream');
+    t.equal(bidi.writable.sendGroup, null);
+    t.equal(bidi.writable.sendOrder, 0);
+    bidi.writable.sendOrder = 5.9;
+    t.equal(bidi.writable.sendOrder, 5);
+    const writer = bidi.writable.getWriter();
+    await writer.write(new Uint8Array([1, 2, 3, 4]));
+    writer.releaseLock();
+    t.deepEqual(await bidi.writable.getStats(), { bytesWritten: 4 });
+    t.deepEqual(await bidi.readable.getStats(), { bytesRead: 0 });
+
+    const uni = await wt.createUnidirectionalStream();
+    t.ok(uni instanceof WebTransportSendStream, 'uni is WebTransportSendStream');
+    t.ok(uni instanceof WritableStream, 'uni extends WritableStream');
+    await uni[Symbol.asyncDispose]();
+    await bidi.readable[Symbol.asyncDispose]();
+
+    // Brand checks on stream prototype accessors/methods
+    const bidiReadableGet = Object.getOwnPropertyDescriptor(
+      WebTransportBidirectionalStream.prototype,
+      'readable',
+    )?.get;
+    t.throws(() => bidiReadableGet?.call({}), TypeError);
+    t.throws(() => WebTransportDatagramDuplexStream.prototype.createWritable.call({}), TypeError);
+    await t.rejects(() => WebTransportSendStream.prototype.getStats.call({}), TypeError);
+    await t.rejects(() => WebTransportReceiveStream.prototype.getStats.call({}), TypeError);
+    const readyGet = Object.getOwnPropertyDescriptor(WebTransport.prototype, 'ready')?.get;
+    const closedGet = Object.getOwnPropertyDescriptor(WebTransport.prototype, 'closed')?.get;
+    const drainingGet = Object.getOwnPropertyDescriptor(WebTransport.prototype, 'draining')?.get;
+    await t.rejects(() => readyGet?.call({}), TypeError);
+    await t.rejects(() => closedGet?.call({}), TypeError);
+    await t.rejects(() => drainingGet?.call({}), TypeError);
   });
 });

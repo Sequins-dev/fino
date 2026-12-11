@@ -14,27 +14,11 @@ describe('WPT generated manifest', () => {
       t.equal(entry?.reason, null, `${path} has no skip reason`);
     }
   });
-  it('separates URLPattern local fixture coverage from tentative API debt', (t) => {
-    for (const [path, reason] of [
-      [
-        'urlpattern/urlpattern.any.js',
-        'requires URLPattern tokenizer, canonicalization, and full data-driven conformance',
-      ],
-      [
-        'urlpattern/urlpattern.https.any.js',
-        'requires URLPattern tokenizer, canonicalization, and full data-driven conformance',
-      ],
-    ] as const) {
-      const entry = entryByPath.get(path);
-      t.ok(entry !== undefined, `${path} exists in manifest`);
-      t.equal(entry?.runnable, false, `${path} is skipped`);
-      t.equal(entry?.reason, reason, `${path} has conformance-debt reason`);
-    }
-    const generate = entryByPath.get('urlpattern/urlpattern-generate.tentative.any.js');
-    t.ok(generate !== undefined, 'URLPattern generate WPT exists in manifest');
-    t.equal(generate?.runnable, true, 'URLPattern generate WPT is runnable');
-    t.equal(generate?.reason, null, 'URLPattern generate WPT has no skip reason');
+  it('marks URLPattern data-driven and tentative WPT suites runnable', (t) => {
     for (const path of [
+      'urlpattern/urlpattern.any.js',
+      'urlpattern/urlpattern.https.any.js',
+      'urlpattern/urlpattern-generate.tentative.any.js',
       'urlpattern/urlpattern-compare.tentative.any.js',
       'urlpattern/urlpattern-compare.tentative.https.any.js',
     ]) {
@@ -44,30 +28,56 @@ describe('WPT generated manifest', () => {
       t.equal(entry?.reason, null, `${path} has no skip reason`);
     }
   });
-  it('separates URL local fixture loading from parser conformance debt', (t) => {
-    for (const [path, reason] of [
-      [
-        'url/url-constructor.any.js',
-        'requires WHATWG URL parser conformance for data-driven constructor cases',
-      ],
-      ['url/url-origin.any.js', 'requires WHATWG URL origin serialization conformance'],
-      [
-        'url/url-setters.any.js',
-        'requires WHATWG URL setter conformance for data-driven setter cases',
-      ],
-    ] as const) {
+  it('marks URL constructor, origin, setter, idlharness, and IDNA suites runnable', (t) => {
+    for (const path of [
+      'url/url-constructor.any.js',
+      'url/url-origin.any.js',
+      'url/url-setters.any.js',
+      'url/idlharness.any.js',
+      'url/IdnaTestV2.any.js',
+      'url/IdnaTestV2-removed.any.js',
+    ]) {
       const entry = entryByPath.get(path);
       t.ok(entry !== undefined, `${path} exists in manifest`);
-      t.equal(entry?.runnable, false, `${path} is skipped`);
-      t.equal(entry?.reason, reason, `${path} has conformance-debt reason`);
+      t.equal(entry?.runnable, true, `${path} is runnable`);
+      t.equal(entry?.reason, null, `${path} has no skip reason`);
     }
   });
-  it('keeps WebCrypto runnable files within the current release subset', (t) => {
+  it('enables core Level 1 and CFRG WebCrypto WPT suites while tracking tentative/remaining debt', (t) => {
     for (const path of [
+      'WebCryptoAPI/crypto_key_cached_slots.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/cfrg_curves_bits_curve25519.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/cfrg_curves_keys_curve25519.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/derive_key_and_encrypt.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/derived_bits_length.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/ecdh_bits.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/ecdh_keys.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/hkdf.https.any.js',
+      'WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.js',
       'WebCryptoAPI/digest/digest.https.any.js',
+      'WebCryptoAPI/encrypt_decrypt/aes_cbc.https.any.js',
+      'WebCryptoAPI/encrypt_decrypt/aes_ctr.https.any.js',
+      'WebCryptoAPI/encrypt_decrypt/aes_gcm.https.any.js',
+      'WebCryptoAPI/encrypt_decrypt/aes_gcm_256_iv.https.any.js',
+      'WebCryptoAPI/encrypt_decrypt/rsa_oaep.https.any.js',
+      'WebCryptoAPI/generateKey/successes_AES-KW.https.any.js',
+      'WebCryptoAPI/generateKey/successes_RSA-OAEP.https.any.js',
+      'WebCryptoAPI/generateKey/successes_X25519.https.any.js',
       'WebCryptoAPI/getRandomValues.any.js',
+      'WebCryptoAPI/idlharness.https.any.js',
+      'WebCryptoAPI/import_export/okp_importKey_X25519.https.any.js',
+      'WebCryptoAPI/import_export/rsa_importKey.https.any.js',
+      'WebCryptoAPI/import_export/symmetric_importKey.https.any.js',
+      'WebCryptoAPI/normalize-algorithm-name.https.any.js',
       'WebCryptoAPI/randomUUID.https.any.js',
       'WebCryptoAPI/serialization/aes-gcm.https.any.js',
+      'WebCryptoAPI/serialization/x25519.https.any.js',
+      'WebCryptoAPI/sign_verify/ecdsa.https.any.js',
+      'WebCryptoAPI/sign_verify/eddsa_curve25519.https.any.js',
+      'WebCryptoAPI/sign_verify/hmac.https.any.js',
+      'WebCryptoAPI/sign_verify/rsa_pkcs.https.any.js',
+      'WebCryptoAPI/sign_verify/rsa_pss.https.any.js',
+      'WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.js',
     ]) {
       const entry = entryByPath.get(path);
       t.ok(entry !== undefined, `${path} exists in manifest`);
@@ -75,11 +85,8 @@ describe('WPT generated manifest', () => {
       t.equal(entry?.reason, null, `${path} has no skip reason`);
     }
     for (const path of [
-      'WebCryptoAPI/derive_bits_keys/hkdf.https.any.js',
-      'WebCryptoAPI/encrypt_decrypt/aes_gcm.https.any.js',
-      'WebCryptoAPI/generateKey/successes_RSA-OAEP.https.any.js',
-      'WebCryptoAPI/idlharness.https.any.js',
-      'WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.js',
+      'WebCryptoAPI/import_export/ec_importKey.https.any.js',
+      'WebCryptoAPI/sign_verify/eddsa_small_order_points.https.any.js',
     ]) {
       const entry = entryByPath.get(path);
       t.ok(entry !== undefined, `${path} exists in manifest`);
@@ -91,23 +98,16 @@ describe('WPT generated manifest', () => {
       );
     }
   });
-  it('separates Web Streams behavioral coverage from WebIDL descriptor debt', (t) => {
-    const idlEntry = entryByPath.get('streams/idlharness.any.js');
-    t.ok(idlEntry !== undefined, 'streams/idlharness.any.js exists in manifest');
-    t.equal(idlEntry?.runnable, false, 'streams/idlharness.any.js is skipped');
-    t.equal(
-      idlEntry?.reason,
-      'requires Web Streams WebIDL descriptor and brand-check conformance',
-      'streams idlharness has conformance-debt reason',
-    );
+  it('enables Web Streams idlharness and behavioral coverage', (t) => {
     for (const path of [
+      'streams/idlharness.any.js',
       'streams/readable-streams/general.any.js',
       'streams/transform-streams/general.any.js',
       'streams/writable-streams/general.any.js',
     ]) {
       const entry = entryByPath.get(path);
       t.ok(entry !== undefined, `${path} exists in manifest`);
-      t.equal(entry?.runnable, true, `${path} remains runnable`);
+      t.equal(entry?.runnable, true, `${path} is runnable`);
       t.equal(entry?.reason, null, `${path} has no skip reason`);
     }
   });
@@ -127,7 +127,7 @@ describe('WPT generated manifest', () => {
 
     const cloneEntry = entryByPath.get('html/webappapis/structured-clone/structured-clone.any.js');
     t.ok(cloneEntry !== undefined, 'structured-clone.any.js exists in manifest');
-    t.equal(cloneEntry?.runnable, false, 'structured-clone.any.js is skipped pending SPEC-2');
+    t.equal(cloneEntry?.runnable, false, 'structured-clone.any.js remains explicitly skipped');
     t.equal(
       cloneEntry?.reason,
       'requires HTML structuredClone conformance for full battery-of-tests cases',
@@ -139,15 +139,15 @@ describe('WPT generated manifest', () => {
     );
     t.ok(navEntry !== undefined, 'navigator.any.js exists under corrected navigator path');
   });
-  it('classifies URL IDNA tests as conformance debt rather than document/window N/A', (t) => {
+  it('does not misclassify URL IDNA tests as document/window N/A', (t) => {
     for (const path of ['url/IdnaTestV2.any.js', 'url/IdnaTestV2-removed.any.js']) {
       const entry = entryByPath.get(path);
       t.ok(entry !== undefined, `${path} exists in manifest`);
-      t.equal(entry?.runnable, false, `${path} is skipped`);
-      t.equal(
+      t.equal(entry?.runnable, true, `${path} is runnable`);
+      t.notEqual(
         entry?.reason,
-        'requires WHATWG URL UTS #46 IDNA conformance',
-        `${path} has IDNA conformance-debt reason`,
+        'requires document/window navigation',
+        `${path} is not misclassified as document/window navigation`,
       );
     }
   });

@@ -34,6 +34,6 @@ The subsystem has several focused surfaces that cover different concerns. Pick b
 | `fino:net/http/eventstream` | `EventSourceReader`, `EventSourceWriter`, `parseEventStream` |
 | `fino:net/http/eventsource` | `EventSource` (also available as a global) |
 | `fino:net/http/websocket` | `WebSocketConnection`, `WebSocket`, `CloseEvent`, `ErrorEvent`, `WebSocketError` |
-| `fino:net/http/webtransport` | `WebTransport`, `WebTransportDatagramDuplexStream` |
+| `fino:net/http/webtransport` | `WebTransport`, `WebTransportError`, `WebTransportDatagramDuplexStream`, `WebTransportSendStream`, `WebTransportReceiveStream`, `WebTransportBidirectionalStream` |
 
 HTTP/1.1, HTTP/2, and HTTP/3 protocol drivers, connection pools, and internal ALPN machinery are implementation details exposed only through `fino:net/http/server` and `fino:net/http/client`. Do not import `internal:` modules directly.

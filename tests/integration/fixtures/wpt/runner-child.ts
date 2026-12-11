@@ -1,7 +1,13 @@
 import { DiskFileSystem } from 'fino:file';
-import { argv, exit } from 'fino:process';
+import { argv, env, exit } from 'fino:process';
 import { dirname, join } from 'fino:file/path';
 import { wptCheckoutDir } from './checkout.ts';
+import {
+  buildWptLocationUrl,
+  isSubTemplatePath,
+  resolveWptServerMode,
+  substituteWptTemplate,
+} from './server.ts';
 interface HarnessResult {
   name: string;
   status: number;
@@ -25,6 +31,8 @@ const testPath = argv[2] ?? '';
 const subtest = argv[3] === undefined || argv[3] === '' ? null : argv[3];
 const variant = argv[4] ?? '';
 const isWorkerTest = testPath.endsWith('.worker.js');
+const serverMode = resolveWptServerMode(env);
+const locationUrl = buildWptLocationUrl(testPath, variant, serverMode);
 const workerImportScriptSources = new Map<
   string,
   {
@@ -32,6 +40,14 @@ const workerImportScriptSources = new Map<
     source: string;
   }
 >();
+function maybeSubstitute(pathOrSpecifier: string, source: string): string {
+  if (!isSubTemplatePath(pathOrSpecifier)) return source;
+  return substituteWptTemplate(source, {
+    config: serverMode.config,
+    locationUrl,
+    query: variant,
+  });
+}
 function print(result: ChildResult): never {
   console.log(JSON.stringify(result));
   exit(result.status === 'ok' ? 0 : 1);
@@ -114,8 +130,7 @@ function installBaseGlobals(): void {
     delete g.FetchLaterResult;
   }
   if (g.location === undefined) {
-    const scheme = /\.https(?:\.|$)/.test(testPath) ? 'https' : 'http';
-    const url = new URL(`${scheme}://web-platform.test/${testPath}${variant}`);
+    const url = locationUrl;
     g.location = {
       href: url.href,
       origin: url.origin,
@@ -145,12 +160,18 @@ function installBaseGlobals(): void {
         headers: { 'content-type': 'text/plain' },
       });
     }
-    const localResourcePath = localWptResourcePathFromFetchInput(input);
-    if (localResourcePath !== null) {
-      return new Response(await fs.readFile(localResourcePath), {
-        status: 200,
-        headers: { 'content-type': 'text/plain' },
-      });
+    if (!serverMode.enabled) {
+      const localResourcePath = localWptResourcePathFromFetchInput(input);
+      if (localResourcePath !== null) {
+        return new Response(await fs.readFile(localResourcePath), {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      return nativeFetch(input as any, init);
+    }
+    if (typeof input === 'string' && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(input)) {
+      return nativeFetch(new URL(input, locationUrl).href, init);
     }
     return nativeFetch(input as any, init);
   };
@@ -189,7 +210,7 @@ async function preloadWorkerImportScripts(basePath: string, source: string): Pro
     const path = scriptPath(basePath, specifier);
     workerImportScriptSources.set(specifier, {
       path,
-      source: await readText(path),
+      source: maybeSubstitute(specifier, await readText(path)),
     });
   }
 }
@@ -201,10 +222,10 @@ async function evalTestWithMetaScripts(basePath: string, source: string): Promis
   let combined = '';
   for (const script of discoverMetaScripts(source)) {
     const path = scriptPath(basePath, script);
-    combined += await readText(path);
+    combined += maybeSubstitute(script, await readText(path));
     combined += `\n//# sourceURL=${path}\n`;
   }
-  combined += await sourceForEval(basePath, source);
+  combined += maybeSubstitute(basePath, await sourceForEval(basePath, source));
   const testAbsolutePath = join(wptRoot, basePath).toString();
   (0, eval)(combined + `\n//# sourceURL=${testAbsolutePath}`);
 }
@@ -238,7 +259,10 @@ function requiresWptServer(basePath: string, source: string): boolean {
   if (
     basePath === 'url/url-constructor.any.js' ||
     basePath === 'url/url-origin.any.js' ||
-    basePath === 'url/url-setters.any.js'
+    basePath === 'url/url-setters.any.js' ||
+    basePath === 'url/IdnaTestV2.any.js' ||
+    basePath === 'url/IdnaTestV2-removed.any.js' ||
+    basePath === 'html/webappapis/atob/base64.any.js'
   )
     return false;
   return (
@@ -282,18 +306,21 @@ function selectResults(results: HarnessResult[], requested: string | null): Harn
   return selected;
 }
 async function assertWptServerReady(): Promise<void> {
+  const probeOrigin =
+    serverMode.origin ??
+    `http://${serverMode.config.host}:${serverMode.config.ports.http?.[0] ?? 8000}`;
   try {
-    const response = await fetch('http://web-platform.test:8000/');
+    const response = await fetch(`${probeOrigin}/`);
     await response.arrayBuffer();
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
       [
         'This WPT file requires the upstream WPT server.',
-        `Run \`${wptRoot}/wpt serve --no-h2\` and complete WPT host setup first.`,
+        `Run \`${wptRoot}/wpt serve --no-h2\` (or set FINO_WPT_ORIGIN / FINO_WPT_SERVER=1) and complete WPT host setup first.`,
         'WPT host setup must map web-platform.test and its subdomains to loopback in /etc/hosts.',
         'See https://web-platform-tests.org/running-tests/from-local-system.html#system-setup',
-        `Preflight failure: ${detail}`,
+        `Preflight failure (${probeOrigin}/): ${detail}`,
       ].join('\n'),
     );
   }

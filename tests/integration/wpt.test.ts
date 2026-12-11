@@ -7,10 +7,16 @@
  * `.any.js` files execute in isolated Fino child processes after loading
  * upstream `resources/testharness.js`.
  */
-import { describe, it } from 'fino:test/test';
+import { after, before, describe, it } from 'fino:test/test';
 import { Process, cwd, env, execPath } from 'fino:process';
 import { ensureWptCheckout } from './fixtures/wpt/checkout.ts';
 import { WPT_MANIFEST } from './fixtures/wpt/manifest.generated.ts';
+import {
+  isServerGatedSkipReason,
+  resolveWptServerMode,
+  startWptServer,
+  type WptServerHandle,
+} from './fixtures/wpt/server.ts';
 import { specSuiteSkipReason, specSuitesEnabled } from './spec-gate.ts';
 import type { WptManifestEntry } from './fixtures/wpt/manifest.ts';
 const decoder = new TextDecoder();
@@ -42,11 +48,20 @@ async function runWpt(
   entry: WptManifestEntry,
   subtest: string | null,
   variant: string,
+  serverOrigin: string | null = null,
 ): Promise<void> {
+  const childEnv: Record<string, string | undefined> = {
+    ...env,
+    FINO_WPT_DIR: wptRoot,
+  };
+  if (serverOrigin !== null) {
+    childEnv.FINO_WPT_ORIGIN = serverOrigin;
+    childEnv.FINO_WPT_SERVER = '1';
+  }
   const proc = new Process(
     execPath,
     ['tests/integration/fixtures/wpt/runner-child.ts', entry.path, subtest ?? '', variant],
-    { cwd: cwd(), env: { ...env, FINO_WPT_DIR: wptRoot } },
+    { cwd: cwd(), env: childEnv as Record<string, string> },
   );
   proc.stdin.close();
   const stdout = collect(proc.stdout);
@@ -79,6 +94,7 @@ const hasManifest = WPT_MANIFEST.entries.length > 0;
 const categoryFilter = env.FINO_WPT_CATEGORY;
 const pathFilter = env.FINO_WPT_PATH;
 const fileLevel = env.FINO_WPT_FILE_LEVEL === '1';
+const serverMode = resolveWptServerMode(env);
 const deferredCategories = new Map<string, string>();
 function selectedEntries(): WptManifestEntry[] {
   let entries = WPT_MANIFEST.entries;
@@ -106,6 +122,18 @@ describe('upstream WPT web globals', () => {
   } else {
     const resolvedWptRoot = wptRoot!;
     const entries = selectedEntries();
+    let activeServer: WptServerHandle | null = null;
+    if (serverMode.enabled) {
+      before(async () => {
+        activeServer = await startWptServer({ wptRoot: resolvedWptRoot, vars: env });
+      });
+      after(async () => {
+        if (activeServer !== null) {
+          await activeServer.stop();
+          activeServer = null;
+        }
+      });
+    }
     if (entries.length === 0) {
       it('preflight', () => {
         throw new Error(
@@ -117,20 +145,29 @@ describe('upstream WPT web globals', () => {
       const variants = entry.variants.length === 0 ? [''] : entry.variants;
       const variantSuffix = (variant: string) => (variant.length === 0 ? '' : ` ${variant}`);
       const deferredReason = deferredCategories.get(entry.category);
+      const unlockedByServer =
+        serverMode.enabled && !entry.runnable && isServerGatedSkipReason(entry.reason);
       const skipReason =
-        deferredReason ?? (entry.runnable ? false : (entry.reason ?? 'not runnable in Fino'));
+        deferredReason ??
+        (entry.runnable || unlockedByServer ? false : (entry.reason ?? 'not runnable in Fino'));
       describe(`${entry.category} ${entry.path}`, { skip: skipReason }, () => {
         if (fileLevel || entry.subtests.length === 0) {
           for (const variant of variants) {
             it(`file${variantSuffix(variant)}`, async () => {
-              await runWpt(resolvedWptRoot, entry, null, variant);
+              await runWpt(resolvedWptRoot, entry, null, variant, activeServer?.origin ?? null);
             });
           }
         } else {
           for (const subtest of entry.subtests) {
             for (const variant of variants) {
               it(`${subtest.name}${variantSuffix(variant)}`, async () => {
-                await runWpt(resolvedWptRoot, entry, subtest.name, variant);
+                await runWpt(
+                  resolvedWptRoot,
+                  entry,
+                  subtest.name,
+                  variant,
+                  activeServer?.origin ?? null,
+                );
               });
             }
           }

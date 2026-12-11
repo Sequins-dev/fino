@@ -3,20 +3,20 @@
  *
  * The WebTransport slice of the globals barrel. It re-exports the public
  * WebTransport surface from `fino:net/http/webtransport` so that runtime
- * bootstrap can install `WebTransport` and `WebTransportDatagramDuplexStream`
- * as constructors on `globalThis`. That installation is what lets browser-style
- * code reference the bare `WebTransport` constructor without an explicit
- * import, matching the W3C object model.
+ * bootstrap can install `WebTransport`, `WebTransportError`,
+ * `WebTransportDatagramDuplexStream`, `WebTransportSendStream`,
+ * `WebTransportReceiveStream`, and `WebTransportBidirectionalStream` as
+ * constructors on `globalThis`. That installation lets browser-style code
+ * reference these constructors and prototypes without an explicit import,
+ * matching the W3C object model.
  *
  * This module contains no logic of its own — every behavior (session setup over
- * HTTP/3, datagrams, streams, certificate pinning, statistics) lives in
- * `fino:net/http/webtransport`. Two of the re-exports are values: the
- * `WebTransport` session class and the `WebTransportDatagramDuplexStream`
- * datagram facade, which the globals registry pulls in and bootstrap
- * registers as globals. The rest are type-only re-exports carrying the standard
- * dictionary and statistics shapes (`WebTransportOptions`,
- * `WebTransportCloseInfo`, `WebTransportHash`, the stream and stats types) for
- * TypeScript consumers.
+ * HTTP/3, datagrams, streams, error types, certificate pinning, statistics)
+ * lives in `fino:net/http/webtransport`. The runtime classes are re-exported
+ * as values for global registration, while the dictionary and statistics shapes
+ * (`WebTransportOptions`, `WebTransportCloseInfo`, `WebTransportHash`,
+ * `WebTransportErrorOptions`, `WebTransportErrorSource`, and stats types) are
+ * re-exported as types for TypeScript consumers.
  *
  * Application code should not import this module by name. Use the installed
  * globals directly, or import from `fino:net/http/webtransport` when you want an
@@ -40,14 +40,17 @@
  */
 export {
   WebTransport,
+  WebTransportBidirectionalStream,
   WebTransportDatagramDuplexStream,
-  type WebTransportBidirectionalStream,
+  WebTransportError,
+  WebTransportReceiveStream,
+  WebTransportSendStream,
   type WebTransportCloseInfo,
+  type WebTransportErrorOptions,
+  type WebTransportErrorSource,
   type WebTransportHash,
   type WebTransportOptions,
-  type WebTransportReceiveStream,
   type WebTransportReceiveStreamStats,
-  type WebTransportSendStream,
   type WebTransportSendStreamStats,
   type WebTransportStats,
 } from '../net/http/webtransport.ts';

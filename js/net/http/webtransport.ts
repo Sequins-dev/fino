@@ -2,12 +2,15 @@
  * fino:net/http/webtransport - WebTransport over HTTP/3.
  *
  * The `WebTransport` class mirrors the W3C WebTransport object model while
- * using Fino's HTTP/3 and QUIC implementation underneath. Both `WebTransport`
- * and `WebTransportDatagramDuplexStream` are also installed as globals during
- * bootstrap, so browser-style code that references the bare `WebTransport`
- * constructor works unchanged. Applications may construct it directly with an
- * HTTPS URL or receive an already-connected instance from
- * `HttpClient.webtransport()`, `HttpSession.webtransport()`, or server-side
+ * using Fino's HTTP/3 and QUIC implementation underneath. `WebTransport`,
+ * `WebTransportError`, `WebTransportDatagramDuplexStream`,
+ * `WebTransportSendStream`, `WebTransportReceiveStream`, and
+ * `WebTransportBidirectionalStream` are all real runtime classes installed as
+ * globals during bootstrap with WebIDL interface descriptors, so browser-style
+ * code referencing these constructors or prototypes works unchanged.
+ * Applications may construct `WebTransport` directly with an HTTPS URL or
+ * receive an already-connected instance from `HttpClient.webtransport()`,
+ * `HttpSession.webtransport()`, or server-side
  * `IncomingWebTransportRequest.accept()`.
  *
  * A directly constructed transport enters its setup flow immediately: it opens
@@ -22,7 +25,8 @@
  * stream; incoming datagrams belonging to other sessions on the same QUIC
  * connection are filtered out. Incoming streams arrive with a WebTransport
  * stream-type prefix, are matched to the session, and are exposed as
- * `ReadableStream`s of standard receive/bidirectional stream wrappers.
+ * `ReadableStream`s of `WebTransportReceiveStream` and
+ * `WebTransportBidirectionalStream` instances.
  *
  * ```ts no_run
  * import { WebTransport } from 'fino:net/http/webtransport';
@@ -46,12 +50,130 @@
  * - HTTP Datagrams: https://www.rfc-editor.org/rfc/rfc9297
  * - QUIC DATAGRAM: https://www.rfc-editor.org/rfc/rfc9221
  */
+import { DOMException } from 'internal:globals/encoding';
+import {
+  ReadableStream as WebReadableStream,
+  WritableStream as WebWritableStream,
+} from 'internal:globals/webstreams';
+import { patchWebIdlInterface } from 'internal:globals/webidl';
 import {
   decodeHttpDatagram,
   decodeWebTransportStreamPrefix,
   encodeHttpDatagram,
   encodeWebTransportStreamPrefix,
 } from '../../internal/net/http/h3/webtransport.ts';
+
+const BaseReadableStream = WebReadableStream as unknown as typeof globalThis.ReadableStream;
+const BaseWritableStream = WebWritableStream as unknown as typeof globalThis.WritableStream;
+const kInternalConstruct = Symbol('WebTransport.internalConstruct');
+
+/** Clamp a numeric value to WebIDL `[Clamp] unsigned long` (`0..4294967295`, ties to even). */
+function clampUnsignedLong(value: unknown): number {
+  const num = Number(value);
+  if (Number.isNaN(num) || num <= 0) return 0;
+  if (num >= 0xffffffff) return 0xffffffff;
+  const floor = Math.floor(num);
+  const diff = num - floor;
+  if (diff < 0.5) return floor;
+  if (diff > 0.5) return floor + 1;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
+
+/** Convert a value to WebIDL `long long` integer semantics. */
+function toWebIdlLongLong(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num === 0) return 0;
+  const truncated = Math.trunc(num);
+  return truncated === 0 ? 0 : truncated;
+}
+
+/**
+ * Origin of a `WebTransportError`: either `'stream'` (default) or `'session'`.
+ */
+export type WebTransportErrorSource = 'stream' | 'session';
+
+/**
+ * Options accepted by `new WebTransportError(message, options)`.
+ *
+ * `source` defaults to `'stream'`, and `streamErrorCode` defaults to `null`.
+ * When `streamErrorCode` is a number, it is clamped to the unsigned 32-bit
+ * integer range (`0..4294967295`) using WebIDL `[Clamp]` semantics.
+ */
+export interface WebTransportErrorOptions {
+  /** Whether the error originated on a stream or on the session. Defaults to `'stream'`. */
+  source?: WebTransportErrorSource;
+  /** Application stream error code, or `null` when none applies. */
+  streamErrorCode?: number | null;
+}
+
+const _wtErrorState = new WeakMap<
+  WebTransportError,
+  { source: WebTransportErrorSource; streamErrorCode: number | null }
+>();
+
+/**
+ * W3C WebTransport error extending `DOMException`.
+ *
+ * Instances always report `name === 'WebTransportError'` and legacy `code === 0`,
+ * alongside the WebTransport-specific `source` (`'stream'` or `'session'`) and
+ * `streamErrorCode` (`number | null`) readonly accessors.
+ *
+ * ```ts no_run
+ * const err = new WebTransportError('stream reset', {
+ *   source: 'stream',
+ *   streamErrorCode: 42,
+ * });
+ * console.log(err.name, err.source, err.streamErrorCode);
+ * ```
+ */
+export class WebTransportError extends DOMException {
+  /**
+   * Create a `WebTransportError` with an optional message and options dictionary.
+   *
+   * Throws a `TypeError` when `options` is neither nullish nor an object, or
+   * when `options.source` is not `'stream'` or `'session'`.
+   */
+  constructor(message = '', options?: WebTransportErrorOptions) {
+    if (options !== undefined && options !== null && typeof options !== 'object') {
+      throw new TypeError(
+        "Failed to construct 'WebTransportError': The provided value is not of type 'WebTransportErrorOptions'.",
+      );
+    }
+    const rawSource = options?.source;
+    const source: WebTransportErrorSource =
+      rawSource === undefined ? 'stream' : (String(rawSource) as WebTransportErrorSource);
+    if (source !== 'stream' && source !== 'session') {
+      throw new TypeError(
+        `Failed to construct 'WebTransportError': The provided value '${source}' is not a valid enum value of type WebTransportErrorSource.`,
+      );
+    }
+    const rawCode = options?.streamErrorCode;
+    const streamErrorCode =
+      rawCode === undefined || rawCode === null ? null : clampUnsignedLong(rawCode);
+    super(message === undefined ? '' : String(message), 'WebTransportError');
+    _wtErrorState.set(this, { source, streamErrorCode });
+  }
+
+  /** Whether the error originated on a `'stream'` or on the `'session'`. */
+  get source(): WebTransportErrorSource {
+    const state = _wtErrorState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return state.source;
+  }
+
+  /** Unsigned 32-bit application stream error code, or `null` when unset. */
+  get streamErrorCode(): number | null {
+    const state = _wtErrorState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return state.streamErrorCode;
+  }
+}
+
+patchWebIdlInterface(WebTransportError, {
+  tag: 'WebTransportError',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['source', 'streamErrorCode'],
+});
 /**
  * Information reported when a WebTransport closes cleanly.
  *
@@ -176,14 +298,19 @@ export interface WebTransportStats {
   /** Bytes received in datagrams for this session. */
   bytesReceived: number;
 }
+const _wtSendStreamState = new WeakMap<
+  WebTransportSendStream,
+  { sendGroup: string | null; sendOrder: number; getBytesWritten: () => number }
+>();
+
 /**
  * Writable side of a WebTransport stream.
  *
- * A `WritableStream<Uint8Array>` extended with the standard `sendGroup` /
- * `sendOrder` properties (currently always `null`, send-order prioritization
- * is not applied) and a `getStats()` method reporting bytes written. Aborting
- * the stream resets the underlying QUIC stream when the backend supports it
- * and throws otherwise.
+ * A `WritableStream<Uint8Array>` subclass exposing the W3C WebTransport
+ * `sendGroup` and `sendOrder` properties (currently advisory; send-order
+ * prioritization is not applied) and a `getStats()` method reporting bytes
+ * written. Instances are created internally by `WebTransport`; calling
+ * `new WebTransportSendStream()` directly throws a `TypeError`.
  *
  * ```ts no_run
  * const send = await wt.createUnidirectionalStream();
@@ -193,16 +320,98 @@ export interface WebTransportStats {
  * console.log(await send.getStats());
  * ```
  */
-export type WebTransportSendStream = WritableStream<Uint8Array> & {
-  sendGroup: string | null;
-  sendOrder: number | null;
-  getStats(): Promise<WebTransportSendStreamStats>;
-};
+export class WebTransportSendStream extends BaseWritableStream<Uint8Array> {
+  /**
+   * Internal constructor; user code cannot instantiate `WebTransportSendStream`
+   * directly and receives a `TypeError: Illegal constructor`.
+   */
+  constructor(
+    token?: symbol,
+    underlyingSink?: UnderlyingSink<Uint8Array>,
+    getBytesWritten?: () => number,
+  ) {
+    if (token !== kInternalConstruct) {
+      throw new TypeError('Illegal constructor');
+    }
+    super(underlyingSink);
+    _wtSendStreamState.set(this, {
+      sendGroup: null,
+      sendOrder: 0,
+      getBytesWritten: getBytesWritten ?? (() => 0),
+    });
+  }
+
+  /** Send group associated with this stream, or `null` when ungrouped. */
+  get sendGroup(): string | null {
+    const state = _wtSendStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return state.sendGroup;
+  }
+
+  set sendGroup(value: string | null) {
+    const state = _wtSendStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    state.sendGroup = value ?? null;
+  }
+
+  /** Relative send priority for this stream; defaults to `0` (advisory). */
+  get sendOrder(): number {
+    const state = _wtSendStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return state.sendOrder;
+  }
+
+  set sendOrder(value: number) {
+    const state = _wtSendStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    state.sendOrder = toWebIdlLongLong(value);
+  }
+
+  /** Snapshot send-stream statistics (`bytesWritten`). */
+  async getStats(): Promise<WebTransportSendStreamStats> {
+    const state = _wtSendStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return { bytesWritten: state.getBytesWritten() };
+  }
+
+  /** Acquire a writer locked to this send stream. */
+  override getWriter(): WritableStreamDefaultWriter<Uint8Array> {
+    if (!_wtSendStreamState.has(this)) throw new TypeError('Illegal invocation');
+    return super.getWriter();
+  }
+
+  /**
+   * Dispose asynchronously by closing the send stream when unlocked. Repeated
+   * disposal or disposal of an already closed/errored stream is a no-op.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    if (!_wtSendStreamState.has(this) || this.locked) return;
+    await this.close().catch(() => {});
+  }
+}
+
+patchWebIdlInterface(WebTransportSendStream, {
+  tag: 'WebTransportSendStream',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['sendGroup', 'sendOrder', 'getStats', 'getWriter'],
+  memberLengths: {
+    getStats: 0,
+    getWriter: 0,
+  },
+});
+
+const _wtReceiveStreamState = new WeakMap<
+  WebTransportReceiveStream,
+  { getBytesRead: () => number }
+>();
+
 /**
  * Readable side of a WebTransport stream.
  *
- * A `ReadableStream<Uint8Array>` extended with a `getStats()` method reporting
- * bytes read. The stream closes when the peer finishes the QUIC stream.
+ * A `ReadableStream<Uint8Array>` subclass exposing a `getStats()` method
+ * reporting bytes read. The stream closes when the peer finishes the QUIC
+ * stream. Instances are created internally by `WebTransport`; calling
+ * `new WebTransportReceiveStream()` directly throws a `TypeError`.
  *
  * ```ts no_run
  * for await (const chunk of receiveStream) {
@@ -210,15 +419,66 @@ export type WebTransportSendStream = WritableStream<Uint8Array> & {
  * }
  * ```
  */
-export type WebTransportReceiveStream = ReadableStream<Uint8Array> & {
-  getStats(): Promise<WebTransportReceiveStreamStats>;
-};
+export class WebTransportReceiveStream extends BaseReadableStream<Uint8Array> {
+  /**
+   * Internal constructor; user code cannot instantiate
+   * `WebTransportReceiveStream` directly and receives a
+   * `TypeError: Illegal constructor`.
+   */
+  constructor(
+    token?: symbol,
+    underlyingSource?: UnderlyingDefaultSource<Uint8Array>,
+    getBytesRead?: () => number,
+  ) {
+    if (token !== kInternalConstruct) {
+      throw new TypeError('Illegal constructor');
+    }
+    super(underlyingSource as unknown as UnderlyingSource<Uint8Array>);
+    _wtReceiveStreamState.set(this, {
+      getBytesRead: getBytesRead ?? (() => 0),
+    });
+  }
+
+  /** Snapshot receive-stream statistics (`bytesRead`). */
+  async getStats(): Promise<WebTransportReceiveStreamStats> {
+    const state = _wtReceiveStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return { bytesRead: state.getBytesRead() };
+  }
+
+  /**
+   * Dispose asynchronously by canceling the receive stream when unlocked.
+   * Repeated disposal or disposal of an already closed/errored stream is a
+   * no-op.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    if (!_wtReceiveStreamState.has(this) || this.locked) return;
+    await this.cancel().catch(() => {});
+  }
+}
+
+patchWebIdlInterface(WebTransportReceiveStream, {
+  tag: 'WebTransportReceiveStream',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['getStats'],
+  memberLengths: {
+    getStats: 0,
+  },
+});
+
+const _wtBidiStreamState = new WeakMap<
+  WebTransportBidirectionalStream,
+  { readable: WebTransportReceiveStream; writable: WebTransportSendStream }
+>();
+
 /**
  * Standard bidirectional stream wrapper.
  *
  * Returned by `createBidirectionalStream()` and enqueued on
- * `incomingBidirectionalStreams`. The readable and writable halves operate
- * independently: closing one direction does not affect the other.
+ * `incomingBidirectionalStreams`. The `readable` and `writable` halves operate
+ * independently: closing one direction does not affect the other. Instances
+ * are created internally by `WebTransport`; calling
+ * `new WebTransportBidirectionalStream()` directly throws a `TypeError`.
  *
  * ```ts no_run
  * const stream = await wt.createBidirectionalStream();
@@ -228,12 +488,43 @@ export type WebTransportReceiveStream = ReadableStream<Uint8Array> & {
  * const { value } = await reader.read();
  * ```
  */
-export interface WebTransportBidirectionalStream {
+export class WebTransportBidirectionalStream {
+  /**
+   * Internal constructor; user code cannot instantiate
+   * `WebTransportBidirectionalStream` directly and receives a
+   * `TypeError: Illegal constructor`.
+   */
+  constructor(
+    token?: symbol,
+    readable?: WebTransportReceiveStream,
+    writable?: WebTransportSendStream,
+  ) {
+    if (token !== kInternalConstruct || readable === undefined || writable === undefined) {
+      throw new TypeError('Illegal constructor');
+    }
+    _wtBidiStreamState.set(this, { readable, writable });
+  }
+
   /** Data flowing from the peer to this endpoint. */
-  readonly readable: WebTransportReceiveStream;
+  get readable(): WebTransportReceiveStream {
+    const state = _wtBidiStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return state.readable;
+  }
+
   /** Data flowing from this endpoint to the peer. */
-  readonly writable: WebTransportSendStream;
+  get writable(): WebTransportSendStream {
+    const state = _wtBidiStreamState.get(this);
+    if (state === undefined) throw new TypeError('Illegal invocation');
+    return state.writable;
+  }
 }
+
+patchWebIdlInterface(WebTransportBidirectionalStream, {
+  tag: 'WebTransportBidirectionalStream',
+  constructorLength: 0,
+  enumerablePrototypeMembers: ['readable', 'writable'],
+});
 type DatagramSink = (data: Uint8Array) => Promise<unknown>;
 const kDatagramPush = Symbol('WebTransportDatagramDuplexStream.push');
 const kDatagramClose = Symbol('WebTransportDatagramDuplexStream.close');
@@ -268,24 +559,23 @@ export class WebTransportDatagramDuplexStream {
   #send: DatagramSink;
   #maxDatagramSize: number;
   #outgoingCount = 0;
-  /** Standard incoming max-age knob in milliseconds. Currently advisory; expiry is not enforced. */
-  incomingMaxAge: number | null = null;
-  /** Standard outgoing max-age knob in milliseconds. Currently advisory; expiry is not enforced. */
-  outgoingMaxAge: number | null = null;
-  /** Standard incoming buffer-depth knob. Currently advisory; the queue is not trimmed. */
-  incomingMaxBufferedDatagrams = 16;
-  /** Standard outgoing buffer-depth knob. Currently advisory; writes are delivered immediately. */
-  outgoingMaxBufferedDatagrams = 16;
+  #incomingMaxAge: number | null = null;
+  #outgoingMaxAge: number | null = null;
+  #incomingMaxBufferedDatagrams = 16;
+  #outgoingMaxBufferedDatagrams = 16;
   /**
    * Create a duplex facade that delivers outgoing datagrams through `send`.
    *
-   * Constructed internally by `WebTransport`; applications normally reach an
-   * instance through `wt.datagrams` rather than constructing one directly.
+   * Constructed internally by `WebTransport`; calling
+   * `new WebTransportDatagramDuplexStream()` directly throws a `TypeError`.
    */
-  constructor(send: DatagramSink, maxDatagramSize = 65535) {
+  constructor(token?: symbol, send?: DatagramSink, maxDatagramSize = 65535) {
+    if (token !== kInternalConstruct || typeof send !== 'function') {
+      throw new TypeError('Illegal constructor');
+    }
     this.#send = send;
     this.#maxDatagramSize = maxDatagramSize;
-    this.#readable = new ReadableStream<Uint8Array>({
+    this.#readable = new BaseReadableStream<Uint8Array>({
       start: (controller) => {
         this.#controller = controller;
       },
@@ -298,6 +588,34 @@ export class WebTransportDatagramDuplexStream {
   /** Largest payload, in bytes, accepted by a single datagram write. */
   get maxDatagramSize(): number {
     return this.#maxDatagramSize;
+  }
+  /** Standard incoming max-age knob in milliseconds. Currently advisory; expiry is not enforced. */
+  get incomingMaxAge(): number | null {
+    return this.#incomingMaxAge;
+  }
+  set incomingMaxAge(value: number | null) {
+    this.#incomingMaxAge = value === null || value === undefined ? null : Number(value);
+  }
+  /** Standard outgoing max-age knob in milliseconds. Currently advisory; expiry is not enforced. */
+  get outgoingMaxAge(): number | null {
+    return this.#outgoingMaxAge;
+  }
+  set outgoingMaxAge(value: number | null) {
+    this.#outgoingMaxAge = value === null || value === undefined ? null : Number(value);
+  }
+  /** Standard incoming buffer-depth knob. Currently advisory; the queue is not trimmed. */
+  get incomingMaxBufferedDatagrams(): number {
+    return this.#incomingMaxBufferedDatagrams;
+  }
+  set incomingMaxBufferedDatagrams(value: number) {
+    this.#incomingMaxBufferedDatagrams = clampUnsignedLong(value);
+  }
+  /** Standard outgoing buffer-depth knob. Currently advisory; writes are delivered immediately. */
+  get outgoingMaxBufferedDatagrams(): number {
+    return this.#outgoingMaxBufferedDatagrams;
+  }
+  set outgoingMaxBufferedDatagrams(value: number) {
+    this.#outgoingMaxBufferedDatagrams = clampUnsignedLong(value);
   }
   /**
    * Create a writable stream that sends each chunk as one datagram.
@@ -317,7 +635,8 @@ export class WebTransportDatagramDuplexStream {
       sendOrder?: number;
     } = {},
   ): WritableStream<Uint8Array> {
-    return new WritableStream<Uint8Array>({
+    if (!(#closed in this)) throw new TypeError('Illegal invocation');
+    return new BaseWritableStream<Uint8Array>({
       write: async (chunk) => {
         if (this.#closed) throw new Error('WebTransport datagrams are closed');
         const bytes = toBytes(chunk);
@@ -359,6 +678,23 @@ export class WebTransportDatagramDuplexStream {
     };
   }
 }
+
+patchWebIdlInterface(WebTransportDatagramDuplexStream, {
+  tag: 'WebTransportDatagramDuplexStream',
+  constructorLength: 0,
+  enumerablePrototypeMembers: [
+    'readable',
+    'maxDatagramSize',
+    'incomingMaxAge',
+    'outgoingMaxAge',
+    'incomingMaxBufferedDatagrams',
+    'outgoingMaxBufferedDatagrams',
+    'createWritable',
+  ],
+  memberLengths: {
+    createWritable: 0,
+  },
+});
 /**
  * Wiring needed to bind a `WebTransport` to an established HTTP/3 CONNECT
  * stream: the event-emitting QUIC connection facade, the CONNECT stream id
@@ -463,6 +799,8 @@ export class WebTransport {
   #reliability: 'pending' | 'reliable-only' | 'supports-unreliable' = 'supports-unreliable';
   #congestionControl: 'default' | 'throughput' | 'low-latency' = 'default';
   #supportsReliableOnly = false;
+  #anticipatedConcurrentIncomingUnidirectionalStreams: number | null = null;
+  #anticipatedConcurrentIncomingBidirectionalStreams: number | null = null;
   #datagramsReceived = 0;
   #bytesReceived = 0;
   /** Wire-level session termination supplied by the HTTP/3 driver. */
@@ -485,18 +823,28 @@ export class WebTransport {
       throw new TypeError(`WebTransport requires https: URLs, got '${parsed.href}'`);
     this.#url = parsed.href;
     this.#congestionControl = options.congestionControl ?? 'default';
-    this.#datagrams = new WebTransportDatagramDuplexStream((data) => this.#sendDatagram(data));
-    this.#incomingBidirectionalStreams = new ReadableStream<WebTransportBidirectionalStream>({
+    this.#anticipatedConcurrentIncomingUnidirectionalStreams =
+      options.anticipatedConcurrentIncomingUnidirectionalStreams ?? null;
+    this.#anticipatedConcurrentIncomingBidirectionalStreams =
+      options.anticipatedConcurrentIncomingBidirectionalStreams ?? null;
+    this.#datagrams = new WebTransportDatagramDuplexStream(kInternalConstruct, (data) =>
+      this.#sendDatagram(data),
+    );
+    this.#incomingBidirectionalStreams = new BaseReadableStream<WebTransportBidirectionalStream>({
       start: (controller) => {
         this.#incomingBidirectionalController = controller;
       },
     });
-    this.#incomingUnidirectionalStreams = new ReadableStream<WebTransportReceiveStream>({
+    this.#incomingUnidirectionalStreams = new BaseReadableStream<WebTransportReceiveStream>({
       start: (controller) => {
         this.#incomingUnidirectionalController = controller;
       },
     });
     if (connect) void this.#connect(options);
+  }
+  /** Standard static flag indicating whether reliable-only fallback transports are supported. */
+  static get supportsReliableOnly(): boolean {
+    return false;
   }
   /**
    * Create a failed transport object for fail-fast unavailable paths.
@@ -551,6 +899,7 @@ export class WebTransport {
    * transport was created via `unavailable()`.
    */
   get ready(): Promise<void> {
+    if (!(#ready in this)) return Promise.reject(new TypeError('Illegal invocation'));
     return this.#ready.promise;
   }
   /**
@@ -568,6 +917,7 @@ export class WebTransport {
    * ```
    */
   get closed(): Promise<WebTransportCloseInfo> {
+    if (!(#closed in this)) return Promise.reject(new TypeError('Illegal invocation'));
     return this.#closed.promise;
   }
   /**
@@ -577,6 +927,7 @@ export class WebTransport {
    * resolves on clean close and rejects on transport failure.
    */
   get draining(): Promise<void> {
+    if (!(#draining in this)) return Promise.reject(new TypeError('Illegal invocation'));
     return this.#draining.promise;
   }
   /** Datagram duplex stream for unreliable, unordered messaging on this session. */
@@ -633,6 +984,22 @@ export class WebTransport {
   /** Standard flag indicating a reliable-only transport; always `false` for HTTP/3 sessions. */
   get supportsReliableOnly(): boolean {
     return this.#supportsReliableOnly;
+  }
+  /** Standard concurrency hint for incoming unidirectional streams (advisory). */
+  get anticipatedConcurrentIncomingUnidirectionalStreams(): number | null {
+    return this.#anticipatedConcurrentIncomingUnidirectionalStreams;
+  }
+  set anticipatedConcurrentIncomingUnidirectionalStreams(value: number | null) {
+    this.#anticipatedConcurrentIncomingUnidirectionalStreams =
+      value === null || value === undefined ? null : Number(value);
+  }
+  /** Standard concurrency hint for incoming bidirectional streams (advisory). */
+  get anticipatedConcurrentIncomingBidirectionalStreams(): number | null {
+    return this.#anticipatedConcurrentIncomingBidirectionalStreams;
+  }
+  set anticipatedConcurrentIncomingBidirectionalStreams(value: number | null) {
+    this.#anticipatedConcurrentIncomingBidirectionalStreams =
+      value === null || value === undefined ? null : Number(value);
   }
   /**
    * Open a bidirectional stream to the peer.
@@ -981,6 +1348,40 @@ export class WebTransport {
     this.#draining.reject(error);
   }
 }
+
+patchWebIdlInterface(WebTransport, {
+  tag: 'WebTransport',
+  constructorLength: 1,
+  enumerablePrototypeMembers: [
+    'url',
+    'ready',
+    'closed',
+    'draining',
+    'datagrams',
+    'incomingBidirectionalStreams',
+    'incomingUnidirectionalStreams',
+    'responseHeaders',
+    'protocol',
+    'reliability',
+    'congestionControl',
+    'supportsReliableOnly',
+    'anticipatedConcurrentIncomingUnidirectionalStreams',
+    'anticipatedConcurrentIncomingBidirectionalStreams',
+    'createBidirectionalStream',
+    'createUnidirectionalStream',
+    'close',
+    'getStats',
+    'exportKeyingMaterial',
+  ],
+  enumerableStaticMembers: ['supportsReliableOnly', 'unavailable'],
+  memberLengths: {
+    createBidirectionalStream: 0,
+    createUnidirectionalStream: 0,
+    close: 0,
+    getStats: 0,
+    exportKeyingMaterial: 3,
+  },
+});
 /**
  * Create a connected `WebTransport` bound to an established HTTP/3 CONNECT
  * stream.
@@ -1050,59 +1451,62 @@ function wrapReceiveStream(
 ): WebTransportReceiveStream {
   let bytesRead = 0;
   let pending = firstChunk !== undefined && firstChunk.byteLength > 0 ? firstChunk : null;
-  const stream = new ReadableStream<Uint8Array>({
-    pull: async (controller) => {
-      if (pending !== null) {
-        const chunk = pending;
-        pending = null;
+  return new WebTransportReceiveStream(
+    kInternalConstruct,
+    {
+      pull: async (controller) => {
+        if (pending !== null) {
+          const chunk = pending;
+          pending = null;
+          bytesRead += chunk.byteLength;
+          controller.enqueue(chunk);
+          return;
+        }
+        const result = await reader.read();
+        if (result.done) {
+          controller.close();
+          return;
+        }
+        const chunk = result.value;
         bytesRead += chunk.byteLength;
         controller.enqueue(chunk);
-        return;
-      }
-      const result = await reader.read();
-      if (result.done) {
-        controller.close();
-        return;
-      }
-      const chunk = result.value;
-      bytesRead += chunk.byteLength;
-      controller.enqueue(chunk);
+      },
     },
-  }) as WebTransportReceiveStream;
-  stream.getStats = async () => ({ bytesRead });
-  return stream;
+    () => bytesRead,
+  );
 }
 function wrapSendStream(writer: {
   write(chunk: Uint8Array): Promise<void>;
   close(): Promise<void>;
 }): WebTransportSendStream {
   let bytesWritten = 0;
-  const stream = new WritableStream<Uint8Array>({
-    write: async (chunk) => {
-      const bytes = toBytes(chunk);
-      bytesWritten += bytes.byteLength;
-      await writer.write(bytes);
+  return new WebTransportSendStream(
+    kInternalConstruct,
+    {
+      write: async (chunk) => {
+        const bytes = toBytes(chunk);
+        bytesWritten += bytes.byteLength;
+        await writer.write(bytes);
+      },
+      close: () => writer.close(),
+      abort: async (reason) => {
+        if (typeof (writer as any).resetAt === 'function') {
+          await (writer as any).resetAt(0, reason);
+          return;
+        }
+        throw new Error('WebTransport stream abort/reset is not supported by this QUIC stream');
+      },
     },
-    close: () => writer.close(),
-    abort: async (reason) => {
-      if (typeof (writer as any).resetAt === 'function') {
-        await (writer as any).resetAt(0, reason);
-        return;
-      }
-      throw new Error('WebTransport stream abort/reset is not supported by this QUIC stream');
-    },
-  }) as WebTransportSendStream;
-  stream.sendGroup = null;
-  stream.sendOrder = null;
-  stream.getStats = async () => ({ bytesWritten });
-  return stream;
+    () => bytesWritten,
+  );
 }
 function wrapBidirectionalStream(
   stream: any,
   firstReadableChunk?: Uint8Array,
 ): WebTransportBidirectionalStream {
-  return {
-    readable: wrapReceiveStream(stream.reader, firstReadableChunk),
-    writable: wrapSendStream(stream.writer),
-  };
+  return new WebTransportBidirectionalStream(
+    kInternalConstruct,
+    wrapReceiveStream(stream.reader, firstReadableChunk),
+    wrapSendStream(stream.writer),
+  );
 }

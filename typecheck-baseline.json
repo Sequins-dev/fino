@@ -301,7 +301,7 @@
   "tests/net/socket.test.ts": 12,
   "tests/net/tls.test.ts": 13,
   "tests/net/websocket.test.ts": 18,
-  "tests/net/webtransport.test.ts": 7,
+  "tests/net/webtransport.test.ts": 1,
   "tests/opentelemetry-http.integration.test.ts": 2,
   "tests/opentelemetry.test.ts": 2,
   "tests/postgres-client.test.ts": 7,

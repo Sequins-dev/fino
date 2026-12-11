@@ -141,7 +141,14 @@ export { WebSocket, CloseEvent, ErrorEvent } from './websocket.ts';
 /**
  * WebTransport client over fino's HTTP/3 and QUIC stack (W3C WebTransport).
  */
-export { WebTransport, WebTransportDatagramDuplexStream } from './webtransport.ts';
+export {
+  WebTransport,
+  WebTransportBidirectionalStream,
+  WebTransportDatagramDuplexStream,
+  WebTransportError,
+  WebTransportReceiveStream,
+  WebTransportSendStream,
+} from './webtransport.ts';
 /**
  * Structured-clone messaging — `MessageEvent`, `MessagePort`,
  * `MessageChannel`, and the bootstrap-only `_flushPorts` delivery hook.
