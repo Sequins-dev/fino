@@ -230,20 +230,25 @@ function composedAttention(q: Tensor, k: Tensor, v: Tensor, scale: number, offse
   const [kvHeads, length] = k.shape as [number, number, number];
   const dv = v.shape[2]!;
   const groups = heads / kvHeads;
-  const mask = new Float32Array(n * length);
-  for (let i = 0; i < n; i++)
-    for (let j = offset + i + 1; j < length; j++) mask[i * length + j] = -Infinity;
-  const maskT = fromValues(q.backend, mask, [n, length], 'f32');
   const kf = k.dtype === 'f32' ? k : k.cast('f32');
   const vf = v.dtype === 'f32' ? v : v.cast('f32');
-  return q
+  let scores = q
     .reshape([kvHeads, groups * n, d])
     .matmul(kf.transpose())
-    .mul(scale)
-    .reshape([kvHeads, groups, n, length])
-    .add(maskT)
-    .softmax(-1)
-    .reshape([kvHeads, groups * n, length])
-    .matmul(vf)
-    .reshape([heads, n, dv]);
+    .mul(scale);
+  // When offset + 1 >= length, every query sees all keys (causal mask is all zeros).
+  if (offset + 1 < length) {
+    const mask = new Float32Array(n * length);
+    for (let i = 0; i < n; i++)
+      for (let j = offset + i + 1; j < length; j++) mask[i * length + j] = -Infinity;
+    const maskT = fromValues(q.backend, mask, [n, length], 'f32');
+    scores =
+      groups === 1
+        ? scores.add(maskT)
+        : scores
+            .reshape([kvHeads, groups, n, length])
+            .add(maskT)
+            .reshape([kvHeads, groups * n, length]);
+  }
+  return scores.softmax(-1).matmul(vf).reshape([heads, n, dv]);
 }

@@ -172,6 +172,7 @@ export class KernelCache {
   readonly driver: GpuDriver;
   #options: KernelCacheOptions;
   #entries = new Map<string, Promise<GpuPipeline>>();
+  #ready = new Map<string, GpuPipeline>();
   #compiled = new Set<GpuPipeline>();
   #hits = 0;
   #compiles = 0;
@@ -195,6 +196,17 @@ export class KernelCache {
   /** Why this cache's device cannot run `kernel`, or `null` if it can. */
   unsupported(kernel: Kernel): string | null {
     return unsupportedReason(kernel.ir, this.driver.info);
+  }
+
+  /**
+   * Return an already-compiled pipeline for `kernel` synchronously, or
+   * `undefined` if it is not yet compiled.
+   */
+  getCompiled(kernel: Kernel): GpuPipeline | undefined {
+    if (this.#disposed) throw new Error('kernel cache is disposed');
+    const ready = this.#ready.get(kernel.key);
+    if (ready !== undefined) this.#hits++;
+    return ready;
   }
 
   /**
@@ -222,7 +234,10 @@ export class KernelCache {
         (pipeline) => {
           // Disposed while compiling: nothing will ask for it again.
           if (this.#disposed) pipeline.close();
-          else this.#compiled.add(pipeline);
+          else {
+            this.#compiled.add(pipeline);
+            this.#ready.set(kernel.key, pipeline);
+          }
           return pipeline;
         },
         (error: unknown) => {
@@ -241,6 +256,7 @@ export class KernelCache {
     this.#disposed = true;
     for (const pipeline of this.#compiled) pipeline.close();
     this.#compiled.clear();
+    this.#ready.clear();
     this.#entries.clear();
   }
 

@@ -103,42 +103,173 @@ function readIntLE(r: ByteReader, byteLength: number): number {
  * // → one bit-packed group for the mixed prefix, one RLE run for the zeros
  * ```
  */
-export function encodeRleHybrid(values: number[], bitWidth: number): Uint8Array {
+export function encodeRleHybrid(values: ArrayLike<number>, bitWidth: number): Uint8Array {
+  const n = values.length;
   const w = new ByteWriter();
   if (bitWidth === 0) {
     // Every value is 0; a single RLE run of the count with no value bytes.
-    if (values.length > 0) w.writeVarUint(values.length << 1);
+    if (n > 0) w.writeVarUint(n << 1);
     return w.bytes();
   }
   const valueBytes = Math.ceil(bitWidth / 8);
   let i = 0;
-  while (i < values.length) {
-    let runLen = 1;
-    while (i + runLen < values.length && values[i + runLen] === values[i]) runLen++;
-    if (runLen >= 8) {
-      w.writeVarUint(runLen << 1);
-      writeIntLE(w, values[i]!, valueBytes);
-      i += runLen;
-    } else {
-      const group: number[] = [];
-      while (i < values.length) {
-        let rl = 1;
-        while (i + rl < values.length && values[i + rl] === values[i]) rl++;
-        if (rl >= 8) break;
-        group.push(values[i]!);
-        i++;
+  let bpStart = 0;
+  let bpEnd = 0;
+  const flushBitPacked = () => {
+    const len = bpEnd - bpStart;
+    if (len === 0) return;
+    const numGroups = (len + 7) >>> 3;
+    w.writeVarUint((numGroups << 1) | 1);
+    packBitsRange(w, values, bpStart, bpEnd, numGroups, bitWidth);
+    bpStart = bpEnd;
+  };
+  while (i < n) {
+    const val = values[i]!;
+    let runEnd = i + 1;
+    while (runEnd < n && values[runEnd] === val) runEnd++;
+    const runLen = runEnd - i;
+    const bpLen = bpEnd - bpStart;
+    if (bpLen === 0) {
+      if (runLen >= 8) {
+        w.writeVarUint(runLen << 1);
+        writeIntLE(w, val, valueBytes);
+        bpStart = runEnd;
+        bpEnd = runEnd;
+      } else {
+        bpStart = i;
+        bpEnd = runEnd;
       }
-      const numGroups = Math.ceil(group.length / 8);
-      while (group.length < numGroups * 8) group.push(0);
-      w.writeVarUint((numGroups << 1) | 1);
-      packBits(w, group, bitWidth);
+    } else {
+      // Mid-stream bit-packed runs must end on an 8-value group boundary; only
+      // the final run at EOF may zero-pad a partial group.
+      const rem = bpLen & 7;
+      const need = rem === 0 ? 0 : 8 - rem;
+      if (runLen - need >= 8) {
+        bpEnd += need;
+        flushBitPacked();
+        w.writeVarUint((runLen - need) << 1);
+        writeIntLE(w, val, valueBytes);
+        bpStart = runEnd;
+        bpEnd = runEnd;
+      } else {
+        bpEnd = runEnd;
+      }
     }
+    i = runEnd;
   }
+  flushBitPacked();
   return w.bytes();
 }
-function packBits(w: ByteWriter, values: number[], bitWidth: number): void {
+
+/**
+ * Encode `count` copies of a single constant value as an RLE/bit-packed hybrid
+ * stream without materializing a per-element array.
+ *
+ * @internal
+ */
+export function encodeRleHybridConstant(
+  value: number,
+  count: number,
+  bitWidth: number,
+): Uint8Array {
+  if (count === 0) return new Uint8Array(0);
+  const w = new ByteWriter();
+  if (bitWidth === 0) {
+    w.writeVarUint(count << 1);
+    return w.bytes();
+  }
+  const valueBytes = Math.ceil(bitWidth / 8);
+  w.writeVarUint(count << 1);
+  writeIntLE(w, value, valueBytes);
+  return w.bytes();
+}
+
+function packBitsRange(
+  w: ByteWriter,
+  values: ArrayLike<number>,
+  start: number,
+  end: number,
+  numGroups: number,
+  bitWidth: number,
+): void {
+  const padded = numGroups * 8;
+  if (bitWidth === 1) {
+    let p = start;
+    const fullEnd = end - 7;
+    while (p < fullEnd) {
+      w.writeUint8(
+        (values[p]! & 1) |
+          ((values[p + 1]! & 1) << 1) |
+          ((values[p + 2]! & 1) << 2) |
+          ((values[p + 3]! & 1) << 3) |
+          ((values[p + 4]! & 1) << 4) |
+          ((values[p + 5]! & 1) << 5) |
+          ((values[p + 6]! & 1) << 6) |
+          ((values[p + 7]! & 1) << 7),
+      );
+      p += 8;
+    }
+    if (p < end) {
+      let byte = 0;
+      for (let b = 0; p < end; b++, p++) byte |= (values[p]! & 1) << b;
+      w.writeUint8(byte);
+    }
+    return;
+  }
+  if (bitWidth === 2) {
+    let p = start;
+    const totalEnd = start + padded;
+    while (p < totalEnd) {
+      const v0 = p < end ? values[p]! & 3 : 0;
+      const v1 = p + 1 < end ? values[p + 1]! & 3 : 0;
+      const v2 = p + 2 < end ? values[p + 2]! & 3 : 0;
+      const v3 = p + 3 < end ? values[p + 3]! & 3 : 0;
+      w.writeUint8(v0 | (v1 << 2) | (v2 << 4) | (v3 << 6));
+      p += 4;
+    }
+    return;
+  }
+  if (bitWidth === 4) {
+    let p = start;
+    const totalEnd = start + padded;
+    while (p < totalEnd) {
+      const v0 = p < end ? values[p]! & 15 : 0;
+      const v1 = p + 1 < end ? values[p + 1]! & 15 : 0;
+      w.writeUint8(v0 | (v1 << 4));
+      p += 2;
+    }
+    return;
+  }
+  if (bitWidth === 8) {
+    let p = start;
+    while (p < end) w.writeUint8(values[p++]! & 255);
+    const pad = start + padded - end;
+    for (let z = 0; z < pad; z++) w.writeUint8(0);
+    return;
+  }
+  if (bitWidth <= 24) {
+    const mask = (1 << bitWidth) - 1;
+    let acc = 0;
+    let bits = 0;
+    const totalEnd = start + padded;
+    for (let p = start; p < totalEnd; p++) {
+      const v = p < end ? values[p]! & mask : 0;
+      acc |= v << bits;
+      bits += bitWidth;
+      while (bits >= 8) {
+        w.writeUint8(acc & 255);
+        acc >>>= 8;
+        bits -= 8;
+      }
+    }
+    if (bits > 0) w.writeUint8(acc & 255);
+    return;
+  }
   const bits = new BitWriter(w);
-  for (const value of values) bits.write(value, bitWidth);
+  const totalEnd = start + padded;
+  for (let p = start; p < totalEnd; p++) {
+    bits.write(p < end ? values[p]! : 0, bitWidth);
+  }
   bits.flush();
 }
 /**
@@ -170,21 +301,23 @@ function packBits(w: ByteWriter, values: number[], bitWidth: number): void {
  * ```
  */
 export function decodeRleHybrid(r: ByteReader, bitWidth: number, count: number): number[] {
-  const out: number[] = [];
+  const out = new Array<number>(count);
   if (bitWidth === 0) {
-    for (let i = 0; i < count; i++) out.push(0);
+    out.fill(0);
     return out;
   }
   const valueBytes = Math.ceil(bitWidth / 8);
-  while (out.length < count) {
+  let pos = 0;
+  while (pos < count) {
     const header = r.readVarUint32();
     if ((header & 1) === 0) {
       const runLen = header >>> 1;
       const value = readIntLE(r, valueBytes);
-      for (let i = 0; i < runLen && out.length < count; i++) out.push(value);
+      const end = pos + runLen < count ? pos + runLen : count;
+      while (pos < end) out[pos++] = value;
     } else {
-      const numValues = (header >>> 1) * 8;
-      unpackBits(r, bitWidth, numValues, out, count);
+      const numGroups = header >>> 1;
+      pos = unpackBits(r, bitWidth, numGroups, out, pos, count);
     }
   }
   return out;
@@ -192,15 +325,86 @@ export function decodeRleHybrid(r: ByteReader, bitWidth: number, count: number):
 function unpackBits(
   r: ByteReader,
   bitWidth: number,
-  numValues: number,
+  numGroups: number,
   out: number[],
+  pos: number,
   count: number,
-): void {
-  const bits = new BitReader(r);
-  for (let g = 0; g < numValues; g++) {
-    const value = bits.read(bitWidth);
-    if (out.length < count) out.push(value);
+): number {
+  if (bitWidth > 24) {
+    const numValues = numGroups * 8;
+    const bits = new BitReader(r);
+    for (let g = 0; g < numValues; g++) {
+      const value = bits.read(bitWidth);
+      if (pos < count) out[pos++] = value;
+    }
+    return pos;
   }
+  const packed = r.readBytes(numGroups * bitWidth);
+  if (bitWidth === 1) {
+    for (let i = 0; i < packed.byteLength && pos < count; i++) {
+      const byte = packed[i]!;
+      const rem = count - pos;
+      if (rem >= 8) {
+        out[pos] = byte & 1;
+        out[pos + 1] = (byte >>> 1) & 1;
+        out[pos + 2] = (byte >>> 2) & 1;
+        out[pos + 3] = (byte >>> 3) & 1;
+        out[pos + 4] = (byte >>> 4) & 1;
+        out[pos + 5] = (byte >>> 5) & 1;
+        out[pos + 6] = (byte >>> 6) & 1;
+        out[pos + 7] = (byte >>> 7) & 1;
+        pos += 8;
+      } else {
+        for (let b = 0; b < rem; b++) out[pos++] = (byte >>> b) & 1;
+      }
+    }
+    return pos;
+  }
+  if (bitWidth === 2) {
+    for (let i = 0; i < packed.byteLength && pos < count; i++) {
+      const byte = packed[i]!;
+      const rem = count - pos;
+      if (rem >= 4) {
+        out[pos] = byte & 3;
+        out[pos + 1] = (byte >>> 2) & 3;
+        out[pos + 2] = (byte >>> 4) & 3;
+        out[pos + 3] = (byte >>> 6) & 3;
+        pos += 4;
+      } else {
+        for (let b = 0; b < rem; b++) out[pos++] = (byte >>> (b * 2)) & 3;
+      }
+    }
+    return pos;
+  }
+  if (bitWidth === 4) {
+    for (let i = 0; i < packed.byteLength && pos < count; i++) {
+      const byte = packed[i]!;
+      out[pos++] = byte & 15;
+      if (pos < count) out[pos++] = (byte >>> 4) & 15;
+    }
+    return pos;
+  }
+  if (bitWidth === 8) {
+    const end = Math.min(packed.byteLength, count - pos);
+    for (let i = 0; i < end; i++) out[pos++] = packed[i]!;
+    return pos;
+  }
+  const mask = (1 << bitWidth) - 1;
+  let acc = 0;
+  let bits = 0;
+  let bi = 0;
+  const numValues = numGroups * 8;
+  const take = Math.min(numValues, count - pos);
+  for (let g = 0; g < take; g++) {
+    while (bits < bitWidth) {
+      acc |= packed[bi++]! << bits;
+      bits += 8;
+    }
+    out[pos++] = acc & mask;
+    acc >>>= bitWidth;
+    bits -= bitWidth;
+  }
+  return pos;
 }
 /**
  * Encode definition levels for a flat column as an RLE-hybrid block prefixed

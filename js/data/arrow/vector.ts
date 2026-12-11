@@ -62,6 +62,35 @@ import {
 } from './type.ts';
 const _decoder = new TextDecoder();
 const _encoder = new TextEncoder();
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const POPCOUNT = new Uint8Array(256);
+for (let i = 1; i < 256; i++) POPCOUNT[i] = POPCOUNT[i >> 1]! + (i & 1);
+
+function countValidBits(bitmap: Uint8Array, offset: number, length: number): number {
+  if (length <= 0) return 0;
+  const end = offset + length;
+  const startByte = offset >> 3;
+  const startBit = offset & 7;
+  const endByte = end >> 3;
+  const endBit = end & 7;
+  if (startByte === endByte) {
+    const mask = ((1 << endBit) - 1) & ~((1 << startBit) - 1);
+    return POPCOUNT[bitmap[startByte]! & mask]!;
+  }
+  let valid = 0;
+  let b = startByte;
+  if (startBit !== 0) {
+    valid += POPCOUNT[bitmap[b]! & (~((1 << startBit) - 1) & 0xff)]!;
+    b++;
+  }
+  while (b < endByte) {
+    valid += POPCOUNT[bitmap[b++]!]!;
+  }
+  if (endBit !== 0) {
+    valid += POPCOUNT[bitmap[endByte]! & ((1 << endBit) - 1)]!;
+  }
+  return valid;
+}
 /**
  * Raw column data used to construct a `Vector` via `makeVector`.
  *
@@ -198,9 +227,7 @@ export abstract class Vector {
       if (this.validity === null) {
         this.#nullCount = 0;
       } else {
-        let n = 0;
-        for (let i = 0; i < this.length; i++) if (!bitGet(this.validity, this.offset + i)) n++;
-        this.#nullCount = n;
+        this.#nullCount = this.length - countValidBits(this.validity, this.offset, this.length);
       }
     }
     return this.#nullCount;
@@ -338,60 +365,194 @@ class BoolVector extends Vector {
     };
   }
 }
+type PrimitiveTypedView =
+  | Int8Array
+  | Uint8Array
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | BigInt64Array
+  | BigUint64Array
+  | Float32Array
+  | Float64Array;
+
+function bindPrimitiveAccess(
+  t: DataType,
+  data: Uint8Array,
+  dv: DataView,
+  width: number,
+): { read: (i: number) => unknown; typed: PrimitiveTypedView | null } {
+  const aligned = IS_LITTLE_ENDIAN && (width <= 1 || data.byteOffset % width === 0);
+  const count = width > 0 ? Math.floor(data.byteLength / width) : 0;
+  switch (t.kind) {
+    case 'int':
+      switch (t.bitWidth) {
+        case 8:
+          if (t.signed) {
+            const view = new Int8Array(data.buffer, data.byteOffset, count);
+            return { read: (i) => view[i], typed: view };
+          }
+          return { read: (i) => data[i], typed: data };
+        case 16:
+          if (aligned) {
+            if (t.signed) {
+              const view = new Int16Array(data.buffer, data.byteOffset, count);
+              return { read: (i) => view[i], typed: view };
+            }
+            const view = new Uint16Array(data.buffer, data.byteOffset, count);
+            return { read: (i) => view[i], typed: view };
+          }
+          return {
+            read: t.signed ? (i) => dv.getInt16(i * 2, true) : (i) => dv.getUint16(i * 2, true),
+            typed: null,
+          };
+        case 32:
+          if (aligned) {
+            if (t.signed) {
+              const view = new Int32Array(data.buffer, data.byteOffset, count);
+              return { read: (i) => view[i], typed: view };
+            }
+            const view = new Uint32Array(data.buffer, data.byteOffset, count);
+            return { read: (i) => view[i], typed: view };
+          }
+          return {
+            read: t.signed ? (i) => dv.getInt32(i * 4, true) : (i) => dv.getUint32(i * 4, true),
+            typed: null,
+          };
+        case 64:
+          if (aligned) {
+            if (t.signed) {
+              const view = new BigInt64Array(data.buffer, data.byteOffset, count);
+              return { read: (i) => view[i], typed: view };
+            }
+            const view = new BigUint64Array(data.buffer, data.byteOffset, count);
+            return { read: (i) => view[i], typed: view };
+          }
+          return {
+            read: t.signed
+              ? (i) => dv.getBigInt64(i * 8, true)
+              : (i) => dv.getBigUint64(i * 8, true),
+            typed: null,
+          };
+      }
+      return { read: () => 0, typed: null };
+    case 'float':
+      if (t.precision === Precision.HALF) {
+        return { read: (i) => dv.getFloat16(i * 2, true), typed: null };
+      }
+      if (t.precision === Precision.SINGLE) {
+        if (aligned) {
+          const view = new Float32Array(data.buffer, data.byteOffset, count);
+          return { read: (i) => view[i], typed: view };
+        }
+        return { read: (i) => dv.getFloat32(i * 4, true), typed: null };
+      }
+      if (aligned) {
+        const view = new Float64Array(data.buffer, data.byteOffset, count);
+        return { read: (i) => view[i], typed: view };
+      }
+      return { read: (i) => dv.getFloat64(i * 8, true), typed: null };
+    case 'date':
+      if (t.unit === DateUnit.DAY) {
+        if (aligned) {
+          const view = new Int32Array(data.buffer, data.byteOffset, count);
+          return { read: (i) => view[i], typed: view };
+        }
+        return { read: (i) => dv.getInt32(i * 4, true), typed: null };
+      }
+      if (aligned) {
+        const view = new BigInt64Array(data.buffer, data.byteOffset, count);
+        return { read: (i) => view[i], typed: view };
+      }
+      return { read: (i) => dv.getBigInt64(i * 8, true), typed: null };
+    case 'time':
+      if (t.bitWidth === 32) {
+        if (aligned) {
+          const view = new Int32Array(data.buffer, data.byteOffset, count);
+          return { read: (i) => view[i], typed: view };
+        }
+        return { read: (i) => dv.getInt32(i * 4, true), typed: null };
+      }
+      if (aligned) {
+        const view = new BigInt64Array(data.buffer, data.byteOffset, count);
+        return { read: (i) => view[i], typed: view };
+      }
+      return { read: (i) => dv.getBigInt64(i * 8, true), typed: null };
+    case 'timestamp':
+    case 'duration':
+      if (aligned) {
+        const view = new BigInt64Array(data.buffer, data.byteOffset, count);
+        return { read: (i) => view[i], typed: view };
+      }
+      return { read: (i) => dv.getBigInt64(i * 8, true), typed: null };
+    case 'interval':
+      if (t.unit === IntervalUnit.YEAR_MONTH) {
+        if (aligned) {
+          const view = new Int32Array(data.buffer, data.byteOffset, count);
+          return { read: (i) => view[i], typed: view };
+        }
+        return { read: (i) => dv.getInt32(i * 4, true), typed: null };
+      }
+      if (t.unit === IntervalUnit.DAY_TIME) {
+        return {
+          read: (i) => {
+            const pos = i * 8;
+            return {
+              days: dv.getInt32(pos, true),
+              milliseconds: dv.getInt32(pos + 4, true),
+            };
+          },
+          typed: null,
+        };
+      }
+      return {
+        read: (i) => {
+          const pos = i * 16;
+          return {
+            months: dv.getInt32(pos, true),
+            days: dv.getInt32(pos + 4, true),
+            nanoseconds: dv.getBigInt64(pos + 8, true),
+          };
+        },
+        typed: null,
+      };
+    default:
+      return { read: () => 0, typed: null };
+  }
+}
+
 class PrimitiveVector extends Vector {
   #data: Uint8Array;
-  #dv: DataView;
-  #width: number;
+  #read: (i: number) => unknown;
+  #typed: PrimitiveTypedView | null;
   constructor(data: VectorData) {
     super(data);
     this.#data = data.values!;
-    this.#dv = new DataView(this.#data.buffer, this.#data.byteOffset, this.#data.byteLength);
-    this.#width = fixedWidthBytes(data.type);
+    const dv = new DataView(this.#data.buffer, this.#data.byteOffset, this.#data.byteLength);
+    const width = fixedWidthBytes(data.type);
+    const bound = bindPrimitiveAccess(data.type, this.#data, dv, width);
+    this.#read = bound.read;
+    this.#typed = bound.typed;
   }
   protected getValue(i: number): unknown {
-    const t = this.type;
-    const pos = i * this.#width;
-    switch (t.kind) {
-      case 'int':
-        switch (t.bitWidth) {
-          case 8:
-            return t.signed ? this.#dv.getInt8(pos) : this.#dv.getUint8(pos);
-          case 16:
-            return t.signed ? this.#dv.getInt16(pos, true) : this.#dv.getUint16(pos, true);
-          case 32:
-            return t.signed ? this.#dv.getInt32(pos, true) : this.#dv.getUint32(pos, true);
-          case 64:
-            return t.signed ? this.#dv.getBigInt64(pos, true) : this.#dv.getBigUint64(pos, true);
-        }
-        return 0;
-      case 'float':
-        if (t.precision === Precision.HALF) return this.#dv.getFloat16(pos, true);
-        if (t.precision === Precision.SINGLE) return this.#dv.getFloat32(pos, true);
-        return this.#dv.getFloat64(pos, true);
-      case 'date':
-        return t.unit === DateUnit.DAY
-          ? this.#dv.getInt32(pos, true)
-          : this.#dv.getBigInt64(pos, true);
-      case 'time':
-        return t.bitWidth === 32 ? this.#dv.getInt32(pos, true) : this.#dv.getBigInt64(pos, true);
-      case 'timestamp':
-      case 'duration':
-        return this.#dv.getBigInt64(pos, true);
-      case 'interval':
-        if (t.unit === IntervalUnit.YEAR_MONTH) return this.#dv.getInt32(pos, true);
-        if (t.unit === IntervalUnit.DAY_TIME)
-          return {
-            days: this.#dv.getInt32(pos, true),
-            milliseconds: this.#dv.getInt32(pos + 4, true),
-          };
-        return {
-          months: this.#dv.getInt32(pos, true),
-          days: this.#dv.getInt32(pos + 4, true),
-          nanoseconds: this.#dv.getBigInt64(pos + 8, true),
-        };
-      default:
-        return 0;
+    return this.#read(i);
+  }
+  override toArray(): unknown[] {
+    const len = this.length;
+    const out = new Array<unknown>(len);
+    const base = this.offset;
+    const read = this.#read;
+    const validity = this.validity;
+    if (validity === null) {
+      for (let i = 0; i < len; i++) out[i] = read(base + i);
+    } else {
+      for (let i = 0; i < len; i++) {
+        const idx = base + i;
+        out[i] = (validity[idx >> 3]! & (1 << (idx & 7))) !== 0 ? read(idx) : null;
+      }
     }
+    return out;
   }
   /**
    * The raw values buffer as bytes, without the logical offset applied.
@@ -399,6 +560,15 @@ class PrimitiveVector extends Vector {
    */
   values(): ArrayBufferView {
     return this.#data;
+  }
+  /**
+   * Aligned typed-array view of the values buffer when available, without the
+   * logical offset applied.
+   *
+   * @internal
+   */
+  typedValues(): PrimitiveTypedView | null {
+    return this.#typed;
   }
   protected override rawData(): VectorData {
     return {
@@ -445,6 +615,7 @@ class FixedSizeBinaryVector extends Vector {
 }
 class VarBinaryVector extends Vector {
   #offsets: DataView;
+  #offsetsI32: Int32Array | null;
   #data: Uint8Array;
   #large: boolean;
   #utf8: boolean;
@@ -452,11 +623,16 @@ class VarBinaryVector extends Vector {
     super(data);
     const o = data.valueOffsets!;
     this.#offsets = new DataView(o.buffer, o.byteOffset, o.byteLength);
-    this.#data = data.values ?? new Uint8Array(0);
     this.#large = data.type.kind === 'largeutf8' || data.type.kind === 'largebinary';
+    this.#offsetsI32 =
+      !this.#large && IS_LITTLE_ENDIAN && o.byteOffset % 4 === 0
+        ? new Int32Array(o.buffer, o.byteOffset, o.byteLength >> 2)
+        : null;
+    this.#data = data.values ?? new Uint8Array(0);
     this.#utf8 = data.type.kind === 'utf8' || data.type.kind === 'largeutf8';
   }
   #offsetAt(i: number): number {
+    if (this.#offsetsI32 !== null) return this.#offsetsI32[i]!;
     return this.#large
       ? Number(this.#offsets.getBigInt64(i * 8, true))
       : this.#offsets.getInt32(i * 4, true);
@@ -603,20 +779,38 @@ class StructVector extends Vector {
 }
 class MapVector extends Vector {
   #offsets: DataView;
+  #offsetsI32: Int32Array | null;
   constructor(data: VectorData) {
     super(data);
     const o = data.valueOffsets!;
     this.#offsets = new DataView(o.buffer, o.byteOffset, o.byteLength);
+    this.#offsetsI32 =
+      IS_LITTLE_ENDIAN && o.byteOffset % 4 === 0
+        ? new Int32Array(o.buffer, o.byteOffset, o.byteLength >> 2)
+        : null;
   }
   protected getValue(i: number): unknown {
     const entries = this.children[0]!;
-    const start = this.#offsets.getInt32(i * 4, true);
-    const end = this.#offsets.getInt32((i + 1) * 4, true);
+    const start =
+      this.#offsetsI32 !== null ? this.#offsetsI32[i]! : this.#offsets.getInt32(i * 4, true);
+    const end =
+      this.#offsetsI32 !== null
+        ? this.#offsetsI32[i + 1]!
+        : this.#offsets.getInt32((i + 1) * 4, true);
     const out = new Array<[unknown, unknown]>(end - start);
-    for (let j = start; j < end; j++) {
-      const entry = entries.get(j) as Record<string, unknown>;
-      const keys = Object.keys(entry);
-      out[j - start] = [entry[keys[0]!], entry[keys[1]!]];
+    if (entries.children.length >= 2) {
+      const keyVec = entries.children[0]!;
+      const valVec = entries.children[1]!;
+      const entriesOffset = entries.logicalOffset;
+      for (let j = start; j < end; j++) {
+        out[j - start] = [keyVec.get(entriesOffset + j), valVec.get(entriesOffset + j)];
+      }
+    } else {
+      for (let j = start; j < end; j++) {
+        const entry = entries.get(j) as Record<string, unknown>;
+        const keys = Object.keys(entry);
+        out[j - start] = [entry[keys[0]!], entry[keys[1]!]];
+      }
     }
     return out;
   }

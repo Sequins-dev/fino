@@ -223,6 +223,43 @@ describe('internal:tensor/attention — attention', () => {
       /4 query heads to be a multiple of 3 key heads/,
     );
   });
+
+  it('matches oracle on long-context decode (offset+1 >= length) and odd dv across all backends', async (t) => {
+    const length = 37;
+    const d = 13;
+    const dv = 11;
+    const scale = 1 / Math.sqrt(d);
+    for (const [heads, kvHeads] of [
+      [2, 2],
+      [4, 2],
+    ] as const) {
+      const q = values(heads * 1 * d, 31);
+      const k = values(kvHeads * length * d, 32);
+      const v = values(kvHeads * length * dv, 33);
+      const expected = attentionOracle(
+        q,
+        k,
+        v,
+        [heads, 1, d, kvHeads, length, dv],
+        scale,
+        length - 1,
+      );
+      for (const [name, make] of DEVICES) {
+        for (const kvType of ['f16', 'f32'] as DType[]) {
+          const device = make();
+          const got = await read(
+            attention(
+              fromValues(device, q, [heads, 1, d], 'f32'),
+              fromValues(device, k, [kvHeads, length, d], kvType),
+              fromValues(device, v, [kvHeads, length, dv], kvType),
+              { scale, offset: length - 1 },
+            ),
+          );
+          assertClose(t, got, expected, `${name} ${kvType} heads=${heads}/${kvHeads}`);
+        }
+      }
+    }
+  });
 });
 
 describe('internal:tensor/attention — rope', () => {

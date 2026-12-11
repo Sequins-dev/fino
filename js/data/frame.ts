@@ -153,24 +153,189 @@ function evaluateBinary(op: BinaryOp, left: unknown, right: unknown): unknown {
       return Number(left) / Number(right);
   }
 }
-function evaluateNode(node: ExprNode, batch: RecordBatch): unknown[] {
+type EvalColumn =
+  | { readonly kind: 'scalar'; readonly value: unknown }
+  | { readonly kind: 'vector'; readonly vector: Vector }
+  | { readonly kind: 'array'; readonly values: unknown[] };
+
+function evalAt(col: EvalColumn, index: number): unknown {
+  if (col.kind === 'scalar') return col.value;
+  if (col.kind === 'vector') return col.vector.get(index);
+  return col.values[index];
+}
+
+function evalUnary(op: UnaryOp, value: unknown): unknown {
+  if (op === 'isNull') return isNullish(value);
+  if (op === 'isNotNull') return !isNullish(value);
+  return isNullish(value) ? null : !value;
+}
+
+function vectorHasNull(vector: Vector): boolean {
+  if (vector.type.kind === 'null') return vector.length > 0;
+  return vector.nullCount > 0;
+}
+
+function evaluateColumn(node: ExprNode, batch: RecordBatch): EvalColumn {
   if (node.kind === 'column') {
     const column = batch.getChild(node.name);
     if (!column) throw new DataFrameError(`unknown column "${node.name}"`);
-    return column.toArray();
+    return { kind: 'vector', vector: column };
   }
-  if (node.kind === 'literal') return Array(batch.numRows).fill(node.value);
+  if (node.kind === 'literal') return { kind: 'scalar', value: node.value };
+  const n = batch.numRows;
   if (node.kind === 'unary') {
-    const values = evaluateNode(node.input, batch);
-    return values.map((value) => {
-      if (node.op === 'isNull') return isNullish(value);
-      if (node.op === 'isNotNull') return !isNullish(value);
-      return isNullish(value) ? null : !value;
-    });
+    const input = evaluateColumn(node.input, batch);
+    if (input.kind === 'scalar') {
+      return { kind: 'scalar', value: evalUnary(node.op, input.value) };
+    }
+    const out = new Array<unknown>(n);
+    if (input.kind === 'vector') {
+      const vec = input.vector;
+      if (node.op === 'isNull') {
+        if (vec.type.kind === 'null') return { kind: 'scalar', value: true };
+        if (vec.validity === null) return { kind: 'scalar', value: false };
+        for (let i = 0; i < n; i++) out[i] = !vec.isValid(i);
+      } else if (node.op === 'isNotNull') {
+        if (vec.type.kind === 'null') return { kind: 'scalar', value: false };
+        if (vec.validity === null) return { kind: 'scalar', value: true };
+        for (let i = 0; i < n; i++) out[i] = vec.isValid(i);
+      } else {
+        for (let i = 0; i < n; i++) {
+          const v = vec.get(i);
+          out[i] = isNullish(v) ? null : !v;
+        }
+      }
+      return { kind: 'array', values: out };
+    }
+    const vals = input.values;
+    if (node.op === 'isNull') {
+      for (let i = 0; i < n; i++) out[i] = isNullish(vals[i]);
+    } else if (node.op === 'isNotNull') {
+      for (let i = 0; i < n; i++) out[i] = !isNullish(vals[i]);
+    } else {
+      for (let i = 0; i < n; i++) {
+        const v = vals[i];
+        out[i] = isNullish(v) ? null : !v;
+      }
+    }
+    return { kind: 'array', values: out };
   }
-  const left = evaluateNode(node.left, batch);
-  const right = evaluateNode(node.right, batch);
-  return left.map((value, index) => evaluateBinary(node.op, value, right[index]));
+
+  const left = evaluateColumn(node.left, batch);
+  const right = evaluateColumn(node.right, batch);
+  const op = node.op;
+  if (left.kind === 'scalar' && right.kind === 'scalar') {
+    return { kind: 'scalar', value: evaluateBinary(op, left.value, right.value) };
+  }
+  if (right.kind === 'scalar') {
+    const rv = right.value;
+    if (op === 'and' && rv === false) return { kind: 'scalar', value: false };
+    if (op === 'or' && rv === true) return { kind: 'scalar', value: true };
+    if (op !== 'and' && op !== 'or' && isNullish(rv)) return { kind: 'scalar', value: null };
+    const out = new Array<unknown>(n);
+    if (left.kind === 'vector') {
+      const vec = left.vector;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, vec.get(i), rv);
+    } else if (left.kind === 'array') {
+      const vals = left.values;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, vals[i], rv);
+    }
+    return { kind: 'array', values: out };
+  }
+  if (left.kind === 'scalar') {
+    const lv = left.value;
+    if (op === 'and' && lv === false) return { kind: 'scalar', value: false };
+    if (op === 'or' && lv === true) return { kind: 'scalar', value: true };
+    if (op !== 'and' && op !== 'or' && isNullish(lv)) return { kind: 'scalar', value: null };
+    const out = new Array<unknown>(n);
+    if (right.kind === 'vector') {
+      const vec = right.vector;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, lv, vec.get(i));
+    } else if (right.kind === 'array') {
+      const vals = right.values;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, lv, vals[i]);
+    }
+    return { kind: 'array', values: out };
+  }
+  const out = new Array<unknown>(n);
+  if (left.kind === 'vector') {
+    const lv = left.vector;
+    if (right.kind === 'vector') {
+      const rv = right.vector;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, lv.get(i), rv.get(i));
+    } else {
+      const rv = right.values;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, lv.get(i), rv[i]);
+    }
+  } else {
+    const lv = left.values;
+    if (right.kind === 'vector') {
+      const rv = right.vector;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, lv[i], rv.get(i));
+    } else {
+      const rv = right.values;
+      for (let i = 0; i < n; i++) out[i] = evaluateBinary(op, lv[i], rv[i]);
+    }
+  }
+  return { kind: 'array', values: out };
+}
+
+function materializeEvalColumn(
+  col: EvalColumn,
+  numRows: number,
+  type: DataType | undefined,
+): { vector: Vector; nullable: boolean } {
+  if (col.kind === 'vector') {
+    return { vector: col.vector, nullable: vectorHasNull(col.vector) };
+  }
+  if (col.kind === 'scalar') {
+    const isNull = isNullish(col.value);
+    if (!type && (numRows === 0 || isNull)) {
+      throw new DataFrameError('cannot infer the type of an empty or all-null expression');
+    }
+    const values = new Array<unknown>(numRows);
+    if (numRows > 0) values.fill(col.value);
+    return { vector: makeVector(values, type), nullable: numRows > 0 && isNull };
+  }
+  const vector = makeVector(col.values, type);
+  return { vector, nullable: vectorHasNull(vector) };
+}
+
+function evalNodeRow(
+  node: ExprNode,
+  batch: RecordBatch,
+  cols: Map<string, Vector>,
+  row: number,
+): unknown {
+  if (node.kind === 'literal') return node.value;
+  if (node.kind === 'column') return cols.get(node.name)!.get(row);
+  if (node.kind === 'unary') {
+    const v = evalNodeRow(node.input, batch, cols, row);
+    return evalUnary(node.op, v);
+  }
+  const op = node.op;
+  const lv = evalNodeRow(node.left, batch, cols, row);
+  if (op === 'and' && lv === false) return false;
+  if (op === 'or' && lv === true) return true;
+  const rv = evalNodeRow(node.right, batch, cols, row);
+  return evaluateBinary(op, lv, rv);
+}
+
+function collectNodeVectors(node: ExprNode, batch: RecordBatch, out: Map<string, Vector>): void {
+  if (node.kind === 'column') {
+    if (!out.has(node.name)) {
+      const column = batch.getChild(node.name);
+      if (!column) throw new DataFrameError(`unknown column "${node.name}"`);
+      out.set(node.name, column);
+    }
+    return;
+  }
+  if (node.kind === 'unary') {
+    collectNodeVectors(node.input, batch, out);
+  } else if (node.kind === 'binary') {
+    collectNodeVectors(node.left, batch, out);
+    collectNodeVectors(node.right, batch, out);
+  }
 }
 function nodeColumns(node: ExprNode, output = new Set<string>()): Set<string> {
   if (node.kind === 'column') output.add(node.name);
@@ -729,9 +894,13 @@ function projectBatch(batch: RecordBatch, selection: Record<string, Expr<unknown
   const fields: Field[] = [];
   const vectors: Vector[] = [];
   for (const [name, expr] of Object.entries(selection)) {
-    const values = evaluateNode(expr.node, batch);
-    const vector = makeVector(values, nodeType(expr.node, batch.schema));
-    fields.push(new Field(name, vector.type, values.some(isNullish)));
+    const evaluated = evaluateColumn(expr.node, batch);
+    const { vector, nullable } = materializeEvalColumn(
+      evaluated,
+      batch.numRows,
+      nodeType(expr.node, batch.schema),
+    );
+    fields.push(new Field(name, vector.type, nullable));
     vectors.push(vector);
   }
   return new RecordBatch(new Schema(fields), vectors);
@@ -763,20 +932,127 @@ function withColumnsBatch(
   return new RecordBatch(new Schema(fields), vectors);
 }
 function filterBatch(batch: RecordBatch, predicate: Expr<boolean | null>): RecordBatch {
-  const mask = evaluateNode(predicate.node, batch);
+  const node = predicate.node;
+  const n = batch.numRows;
+  const cols = new Map<string, Vector>();
+  collectNodeVectors(node, batch, cols);
+  if (n === 0) return batch;
+
+  // Fast fused path for single-column comparisons and null checks.
+  if (node.kind === 'unary' && node.input.kind === 'column') {
+    const vec = cols.get(node.input.name)!;
+    if (node.op === 'isNull') {
+      if (vec.type.kind === 'null') return batch;
+      if (vec.validity === null) return takeRows(batch, []);
+      const indices: number[] = [];
+      for (let i = 0; i < n; i++) if (!vec.isValid(i)) indices.push(i);
+      return takeRows(batch, indices);
+    }
+    if (node.op === 'isNotNull') {
+      if (vec.type.kind === 'null') return takeRows(batch, []);
+      if (vec.validity === null) return batch;
+      const indices: number[] = [];
+      for (let i = 0; i < n; i++) if (vec.isValid(i)) indices.push(i);
+      return takeRows(batch, indices);
+    }
+  }
+
+  if (node.kind === 'binary' && node.left.kind === 'column' && node.right.kind === 'literal') {
+    const op = node.op;
+    const rv = node.right.value;
+    if (op !== 'and' && op !== 'or' && isNullish(rv)) return takeRows(batch, []);
+    const vec = cols.get(node.left.name)!;
+    const indices: number[] = [];
+    if (
+      typeof rv === 'number' &&
+      !Number.isNaN(rv) &&
+      (vec.type.kind === 'float' || (vec.type.kind === 'int' && vec.type.bitWidth <= 32))
+    ) {
+      const noNulls = vec.validity === null;
+      if (op === 'gte') {
+        for (let i = 0; i < n; i++) {
+          if (noNulls || vec.isValid(i)) {
+            const v = vec.get(i) as number;
+            if (v >= rv || v !== v) indices.push(i);
+          }
+        }
+        return takeRows(batch, indices);
+      }
+      if (op === 'gt') {
+        for (let i = 0; i < n; i++) {
+          if (noNulls || vec.isValid(i)) {
+            const v = vec.get(i) as number;
+            if (v > rv || v !== v) indices.push(i);
+          }
+        }
+        return takeRows(batch, indices);
+      }
+      if (op === 'lte') {
+        for (let i = 0; i < n; i++) {
+          if (noNulls || vec.isValid(i)) {
+            const v = vec.get(i) as number;
+            if (v <= rv) indices.push(i);
+          }
+        }
+        return takeRows(batch, indices);
+      }
+      if (op === 'lt') {
+        for (let i = 0; i < n; i++) {
+          if (noNulls || vec.isValid(i)) {
+            const v = vec.get(i) as number;
+            if (v < rv) indices.push(i);
+          }
+        }
+        return takeRows(batch, indices);
+      }
+      if (op === 'eq') {
+        for (let i = 0; i < n; i++) {
+          if (noNulls || vec.isValid(i)) {
+            if (Object.is(vec.get(i), rv)) indices.push(i);
+          }
+        }
+        return takeRows(batch, indices);
+      }
+      if (op === 'ne') {
+        for (let i = 0; i < n; i++) {
+          if (noNulls || vec.isValid(i)) {
+            if (!Object.is(vec.get(i), rv)) indices.push(i);
+          }
+        }
+        return takeRows(batch, indices);
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      if (evaluateBinary(op, vec.get(i), rv) === true) indices.push(i);
+    }
+    return takeRows(batch, indices);
+  }
+
+  // General fused row evaluation: zero intermediate arrays or literal fills.
   const indices: number[] = [];
-  for (let index = 0; index < mask.length; index++) if (mask[index] === true) indices.push(index);
+  for (let i = 0; i < n; i++) {
+    if (evalNodeRow(node, batch, cols, i) === true) indices.push(i);
+  }
   return takeRows(batch, indices);
 }
 function takeRows(batch: RecordBatch, indices: readonly number[]): RecordBatch {
+  if (indices.length === batch.numRows) {
+    let identity = true;
+    for (let i = 0; i < indices.length; i++) {
+      if (indices[i] !== i) {
+        identity = false;
+        break;
+      }
+    }
+    if (identity) return batch;
+  }
   return new RecordBatch(
     batch.schema,
-    batch.columns.map((column) =>
-      vectorFromArray(
-        indices.map((index) => column.get(index)),
-        column.type,
-      ),
-    ),
+    batch.columns.map((column) => {
+      const out = new Array<unknown>(indices.length);
+      for (let i = 0; i < indices.length; i++) out[i] = column.get(indices[i]!);
+      return vectorFromArray(out, column.type);
+    }),
   );
 }
 function concatBatches(schema: Schema, batches: RecordBatch[]): RecordBatch {
@@ -808,24 +1084,58 @@ function rowKey(batch: RecordBatch, keys: string[], index: number): string | nul
 }
 function aggregateValue(
   aggregate: AggregateExpr<unknown>,
-  values: unknown[] | undefined,
+  values: EvalColumn | undefined,
   indices: number[],
 ): unknown {
   if (aggregate.op === 'countRows') return indices.length;
-  const present = indices.map((index) => values![index]).filter((value) => !isNullish(value));
-  if (aggregate.op === 'count') return present.length;
-  if (present.length === 0) return null;
+  const col = values!;
+  if (aggregate.op === 'count') {
+    let count = 0;
+    for (let i = 0; i < indices.length; i++) {
+      if (!isNullish(evalAt(col, indices[i]!))) count++;
+    }
+    return count;
+  }
   if (aggregate.op === 'sum') {
-    let total = present[0] as number;
-    for (let index = 1; index < present.length; index++)
-      total = (total as number) + (present[index] as number);
+    let hasValue = false;
+    let total: unknown = null;
+    for (let i = 0; i < indices.length; i++) {
+      const v = evalAt(col, indices[i]!);
+      if (isNullish(v)) continue;
+      if (!hasValue) {
+        total = v;
+        hasValue = true;
+      } else {
+        total = (total as number) + (v as number);
+      }
+    }
     return total;
   }
-  if (aggregate.op === 'mean')
-    return present.reduce<number>((total, value) => total + Number(value), 0) / present.length;
-  if (aggregate.op === 'min')
-    return present.reduce((best, value) => (compare(value, best) < 0 ? value : best));
-  return present.reduce((best, value) => (compare(value, best) > 0 ? value : best));
+  if (aggregate.op === 'mean') {
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < indices.length; i++) {
+      const v = evalAt(col, indices[i]!);
+      if (isNullish(v)) continue;
+      sum += Number(v);
+      count++;
+    }
+    return count === 0 ? null : sum / count;
+  }
+  const wantMin = aggregate.op === 'min';
+  let hasBest = false;
+  let best: unknown = null;
+  for (let i = 0; i < indices.length; i++) {
+    const v = evalAt(col, indices[i]!);
+    if (isNullish(v)) continue;
+    if (!hasBest) {
+      best = v;
+      hasBest = true;
+    } else if (wantMin ? compare(v, best) < 0 : compare(v, best) > 0) {
+      best = v;
+    }
+  }
+  return best;
 }
 async function aggregatePlan(plan: AggregatePlan): Promise<RecordBatch> {
   const inputSchema = planSchema(plan.input);
@@ -835,16 +1145,18 @@ async function aggregatePlan(plan: AggregatePlan): Promise<RecordBatch> {
   const input = concatBatches(inputSchema, batches);
   const groups = new Map<string, { keys: unknown[]; indices: number[] }>();
   if (plan.keys.length === 0) groups.set('', { keys: [], indices: [] });
+  const keyCols = plan.keys.map((key) => input.getChild(key)!);
   for (let index = 0; index < input.numRows; index++) {
-    const values = plan.keys.map((key) => input.getChild(key)!.get(index));
+    const values = keyCols.map((col) => col.get(index));
     const key = values.map(keyPart).join('|');
     const group = groups.get(key) ?? { keys: values, indices: [] };
     group.indices.push(index);
     groups.set(key, group);
   }
-  const aggregateValues = new Map<string, unknown[]>();
-  for (const [name, aggregate] of Object.entries(plan.selection))
-    aggregateValues.set(name, aggregate.expr ? evaluateNode(aggregate.expr.node, input) : []);
+  const aggregateValues = new Map<string, EvalColumn>();
+  for (const [name, aggregate] of Object.entries(plan.selection)) {
+    if (aggregate.expr) aggregateValues.set(name, evaluateColumn(aggregate.expr.node, input));
+  }
   const fields: Field[] = [];
   const columns: Vector[] = [];
   for (let keyIndex = 0; keyIndex < plan.keys.length; keyIndex++) {
@@ -875,13 +1187,14 @@ async function sortPlan(plan: SortPlan): Promise<RecordBatch> {
   const batches: RecordBatch[] = [];
   for await (const batch of execute(plan.input)) batches.push(batch);
   const input = concatBatches(schema, batches);
-  const values = plan.keys.map((key) => evaluateNode(key.expr.node, input));
+  const values = plan.keys.map((key) => evaluateColumn(key.expr.node, input));
   const indices = Array.from({ length: input.numRows }, (_, index) => index);
   indices.sort((left, right) => {
     for (let keyIndex = 0; keyIndex < plan.keys.length; keyIndex++) {
       const key = plan.keys[keyIndex]!;
-      const a = values[keyIndex]![left];
-      const b = values[keyIndex]![right];
+      const col = values[keyIndex]!;
+      const a = evalAt(col, left);
+      const b = evalAt(col, right);
       if (isNullish(a) || isNullish(b)) {
         if (isNullish(a) && isNullish(b)) continue;
         return isNullish(a) === (key.nulls === 'first') ? -1 : 1;

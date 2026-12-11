@@ -19,6 +19,7 @@ import type { DType } from 'internal:tensor/dtype';
 import { ReferenceBackend } from 'internal:tensor/reference';
 import { defaultRegistry } from 'internal:tensor/registry';
 import { MAX_RANK } from 'internal:tensor/shape';
+import { fromValues, realize } from 'internal:tensor/tensor';
 import { unexplainedSkips } from './conformance.ts';
 
 const metal = openMetalDriver();
@@ -516,5 +517,73 @@ describe('GPU backend', () => {
     t.throws(() => gpu.alloc(4, gpu.defaultStream), /is disposed/);
     t.throws(() => gpu.createStream(), /is disposed/);
     t.equal(driver.log.filter((line) => line === 'close').length <= 1, true);
+  });
+
+  it('batches multi-op realize() graphs into a single submission and recycles temp buffers', async (t) => {
+    let executions = 0;
+    const driver = createFakeDriver({
+      onExecute: () => {
+        executions++;
+      },
+    });
+    const gpu = new GpuBackend(driver);
+    const ref = new ReferenceBackend();
+    const aVals = [1, 2, 3, 4, 5, 6];
+    const bVals = [0.5, -1, 2, 0.25, -0.5, 1.5];
+    const cVals = [0.1, 0.2, 0.3, 0.4];
+
+    const runGraph = async (backend: DeviceBackend) => {
+      const a = fromValues(backend, aVals, [2, 3], 'f32');
+      const b = fromValues(backend, bVals, [3, 2], 'f32');
+      const c = fromValues(backend, cVals, [2, 2], 'f32');
+      const out = a.matmul(b).relu().add(c).softmax(-1);
+      await realize(out);
+      const data = Array.from((await out.data()) as Float32Array);
+      a.dispose();
+      b.dispose();
+      c.dispose();
+      out.dispose();
+      return data;
+    };
+
+    const expected = await runGraph(ref);
+    executions = 0;
+    const actual = await runGraph(gpu);
+    // Warm up compiled kernels, then run a second graph to measure steady-state batched submissions:
+    // 1 batched submission for realize() + 1 readback submission for out.data().
+    executions = 0;
+    const actual2 = await runGraph(gpu);
+    t.equal(executions, 2, 'entire multi-op realize() graph submits in one batch plus readback');
+    for (let i = 0; i < expected.length; i++) {
+      t.ok(Math.abs(actual[i]! - expected[i]!) < 1e-5, `first run element ${i} agrees`);
+      t.ok(Math.abs(actual2[i]! - expected[i]!) < 1e-5, `second run element ${i} agrees`);
+    }
+
+    // Repeated unaligned operations reuse pooled size-classed #temp buffers instead of re-allocating.
+    const src = tensor(gpu, 'u8', new Uint8Array([1, 2, 3]), [3]);
+    const dst = tensor(gpu, 'u8', new Uint8Array(8), [3], { offset: 3 });
+    gpu.elementwise('add', [src, 1], dst, 'u8', gpu.defaultStream);
+    await gpu.sync(gpu.defaultStream);
+    const allocsAfterFirst = driver.log.filter((l) => l.startsWith('alloc ')).length;
+    for (let i = 0; i < 4; i++) {
+      gpu.elementwise('add', [src, 1], dst, 'u8', gpu.defaultStream);
+      await gpu.sync(gpu.defaultStream);
+    }
+    const allocsAfterReuse = driver.log.filter((l) => l.startsWith('alloc ')).length;
+    t.equal(allocsAfterReuse, allocsAfterFirst, 'pooled #temp buffer is reused without new allocs');
+
+    // Out-of-range indexAxis inside an explicit beginBatch/endBatch still surfaces on sync.
+    const idxSrc = tensor(gpu, 'f32', f32(1, 2, 3), [3]);
+    const badIdx = tensor(gpu, 'i32', new Int32Array([0, 9]), [2]);
+    const idxOut = tensor(gpu, 'f32', f32(0, 0), [2]);
+    gpu.beginBatch(gpu.defaultStream);
+    gpu.fill(idxOut, 0, gpu.defaultStream);
+    gpu.indexAxis('element', 'take', idxSrc, badIdx, idxOut, 0, gpu.defaultStream);
+    gpu.endBatch(gpu.defaultStream);
+    await t.rejects(
+      () => gpu.sync(gpu.defaultStream),
+      /1 index value is out of range for an axis of 3/,
+    );
+    gpu.dispose();
   });
 });

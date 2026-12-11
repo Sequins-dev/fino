@@ -174,17 +174,26 @@ const INDEX_LIMIT = 1 << 21;
  * into one exactly representable double (32 + 21 bits), so a comparator-free
  * typed-array sort does the work.
  */
-function sortDescending(logits: Float32Array, indices: Int32Array): void {
+function sortDescending(
+  logits: Float32Array,
+  indices: Int32Array,
+  keys: Float64Array | null,
+): void {
   const n = logits.length;
-  if (n > INDEX_LIMIT) {
-    for (let i = 0; i < n; i++) indices[i] = i;
+  if (n > INDEX_LIMIT || keys === null) {
+    for (let i = 0; i < n; i++) {
+      const v = logits[i]!;
+      if (v !== v) throw new RangeError(`logit ${i} is NaN`);
+      indices[i] = i;
+    }
     indices.sort((a, b) => logits[b]! - logits[a]! || a - b);
     return;
   }
-  const keys = new Float64Array(n);
   for (let i = 0; i < n; i++) {
+    const v = logits[i]!;
+    if (v !== v) throw new RangeError(`logit ${i} is NaN`);
     // Adding zero turns -0 into +0: they compare equal, so they must tie.
-    KEY_FLOAT[0] = logits[i]! + 0;
+    KEY_FLOAT[0] = v + 0;
     const bits = KEY_BITS[0]!;
     // Negative floats order by inverted bits; positive ones above them.
     const ordered = bits & 0x80000000 ? ~bits >>> 0 : (bits | 0x80000000) >>> 0;
@@ -206,10 +215,14 @@ export class Sampler {
   readonly options: ResolvedSampling;
   /** Number of tokens in the vocabulary. */
   readonly vocabSize: number;
-  readonly #history: number[] = [];
+  readonly #history: Int32Array | null;
+  readonly #counts: Map<number, number> | null;
+  #historyHead = 0;
+  #historyLen = 0;
   readonly #scratch: Float32Array;
   readonly #indices: Int32Array;
   readonly #probs: Float32Array;
+  #keys: Float64Array | null = null;
   readonly #k0: number;
   readonly #k1: number;
   readonly #words = new Uint32Array(4);
@@ -225,6 +238,9 @@ export class Sampler {
     }
     this.vocabSize = vocabSize;
     this.options = resolveSampling(options);
+    const window = this.options.penaltyLastN;
+    this.#history = window > 0 ? new Int32Array(window) : null;
+    this.#counts = window > 0 ? new Map<number, number>() : null;
     this.#scratch = new Float32Array(vocabSize);
     this.#indices = new Int32Array(vocabSize);
     this.#probs = new Float32Array(vocabSize);
@@ -246,10 +262,21 @@ export class Sampler {
     if (!Number.isInteger(token) || token < 0 || token >= this.vocabSize) {
       throw new RangeError(`token ${token} is outside the ${this.vocabSize}-token vocabulary`);
     }
-    const window = this.options.penaltyLastN;
-    if (window === 0) return;
-    this.#history.push(token);
-    if (this.#history.length > window) this.#history.shift();
+    const history = this.#history;
+    if (history === null) return;
+    const counts = this.#counts!;
+    const window = history.length;
+    if (this.#historyLen === window) {
+      const evicted = history[this.#historyHead]!;
+      const prev = counts.get(evicted)!;
+      if (prev <= 1) counts.delete(evicted);
+      else counts.set(evicted, prev - 1);
+    } else {
+      this.#historyLen++;
+    }
+    history[this.#historyHead] = token;
+    this.#historyHead = this.#historyHead + 1 === window ? 0 : this.#historyHead + 1;
+    counts.set(token, (counts.get(token) ?? 0) + 1);
   }
 
   /**
@@ -264,7 +291,11 @@ export class Sampler {
     }
     const o = this.options;
     const scratch = this.#scratch;
-    for (let i = 0; i < scratch.length; i++) scratch[i] = logits[i]!;
+    if (logits instanceof Float32Array) {
+      scratch.set(logits);
+    } else {
+      for (let i = 0; i < scratch.length; i++) scratch[i] = logits[i]!;
+    }
     this.#penalize(scratch);
     const counter = this.#draws++;
     if (o.temperature <= 0) return argmax(scratch);
@@ -294,11 +325,9 @@ export class Sampler {
 
   #penalize(logits: Float32Array): void {
     const o = this.options;
-    if (this.#history.length === 0) return;
+    if (this.#historyLen === 0 || this.#counts === null) return;
     if (o.repeatPenalty === 1 && o.presencePenalty === 0 && o.frequencyPenalty === 0) return;
-    const counts = new Map<number, number>();
-    for (const token of this.#history) counts.set(token, (counts.get(token) ?? 0) + 1);
-    for (const [token, n] of counts) {
+    for (const [token, n] of this.#counts) {
       let logit = logits[token]!;
       // Dividing a negative logit would raise its probability, so it is multiplied instead.
       logit = logit <= 0 ? logit * o.repeatPenalty : logit / o.repeatPenalty;
@@ -311,41 +340,65 @@ export class Sampler {
     const n = logits.length;
     const indices = this.#indices;
     const keep = k <= 0 || k >= n ? n : k;
-    for (let i = 0; i < n; i++) {
-      if (logits[i] !== logits[i]) throw new RangeError(`logit ${i} is NaN`);
-    }
-    const better = (a: number, b: number) =>
-      logits[a]! > logits[b]! || (logits[a] === logits[b] && a < b);
     if (keep === n) {
-      sortDescending(logits, indices);
+      if (n <= INDEX_LIMIT && this.#keys === null) this.#keys = new Float64Array(n);
+      sortDescending(logits, indices, this.#keys);
     } else {
       // A min-heap of the best `keep` seen so far, rooted at the worst of them.
       let size = 0;
-      const siftDown = (at: number) => {
-        for (;;) {
-          const l = 2 * at + 1;
-          const r = l + 1;
-          let worst = at;
-          if (l < size && better(indices[worst]!, indices[l]!)) worst = l;
-          if (r < size && better(indices[worst]!, indices[r]!)) worst = r;
-          if (worst === at) return;
-          [indices[at], indices[worst]] = [indices[worst]!, indices[at]!];
-          at = worst;
-        }
-      };
       for (let i = 0; i < n; i++) {
+        const vi = logits[i]!;
+        if (vi !== vi) throw new RangeError(`logit ${i} is NaN`);
         if (size < keep) {
           let at = size++;
           indices[at] = i;
           while (at > 0) {
             const parent = (at - 1) >> 1;
-            if (!better(indices[parent]!, indices[at]!)) break;
-            [indices[at], indices[parent]] = [indices[parent]!, indices[at]!];
-            at = parent;
+            const pIdx = indices[parent]!;
+            const vp = logits[pIdx]!;
+            if (vp > vi || (vp === vi && pIdx < i)) {
+              indices[at] = pIdx;
+              indices[parent] = i;
+              at = parent;
+            } else {
+              break;
+            }
           }
-        } else if (better(i, indices[0]!)) {
-          indices[0] = i;
-          siftDown(0);
+        } else {
+          const root = indices[0]!;
+          const vr = logits[root]!;
+          if (vi > vr || (vi === vr && i < root)) {
+            indices[0] = i;
+            let at = 0;
+            for (;;) {
+              const l = (at << 1) + 1;
+              if (l >= size) break;
+              const r = l + 1;
+              let worst = at;
+              let worstIdx = indices[at]!;
+              let worstVal = logits[worstIdx]!;
+              const lIdx = indices[l]!;
+              const lVal = logits[lIdx]!;
+              if (worstVal > lVal || (worstVal === lVal && worstIdx < lIdx)) {
+                worst = l;
+                worstIdx = lIdx;
+                worstVal = lVal;
+              }
+              if (r < size) {
+                const rIdx = indices[r]!;
+                const rVal = logits[rIdx]!;
+                if (worstVal > rVal || (worstVal === rVal && worstIdx < rIdx)) {
+                  worst = r;
+                  worstIdx = rIdx;
+                }
+              }
+              if (worst === at) break;
+              const tmp = indices[at]!;
+              indices[at] = worstIdx;
+              indices[worst] = tmp;
+              at = worst;
+            }
+          }
         }
       }
       indices.subarray(0, keep).sort((a, b) => logits[b]! - logits[a]! || a - b);

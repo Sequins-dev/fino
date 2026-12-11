@@ -14,6 +14,8 @@ import {
   encodeDeltaLengthByteArray,
 } from 'internal:data/parquet/delta';
 import { decodeDictionaryIndices } from 'internal:data/parquet/encoding';
+import { bitWidthForMax, decodeRleHybrid, encodeRleHybrid } from 'internal:data/parquet/levels';
+import { ByteReader } from 'fino:bytes/cursor';
 import { parquetLeafToArrow } from 'internal:data/parquet/schema';
 import { ParquetSchemaNode } from 'internal:data/parquet/nested';
 import { ConvertedType, PType } from 'internal:data/parquet/types';
@@ -656,5 +658,137 @@ describe('ParquetSchemaNode', () => {
     t.equal(streams.length, 1);
     const rebuilt = node.assembleTree(streams, 3);
     t.deepEqual(rebuilt.toArray(), [[1, 2], [], null]);
+  });
+});
+
+describe('parquet performance fast paths and dictionary regression coverage', () => {
+  it('dictionary-encodes large binary values (>100 KB) without call stack overflow', (t) => {
+    const bigA = new Uint8Array(128 * 1024);
+    for (let i = 0; i < bigA.byteLength; i++) bigA[i] = (i * 31 + 7) & 0xff;
+    const bigB = new Uint8Array(128 * 1024);
+    for (let i = 0; i < bigB.byteLength; i++) bigB[i] = (i * 17 + 3) & 0xff;
+    const batch = new arrow.RecordBatch(
+      new arrow.Schema([new Field('blob', arrow.binary(), true)]),
+      [arrow.vectorFromArray([bigA, bigB, bigA, null, bigB], arrow.binary())],
+    );
+    for (const pageVersion of [1, 2] as const) {
+      const encoded = writeParquet(batch, {
+        compression: 'uncompressed',
+        dictionary: true,
+        pageVersion,
+      });
+      const table = readParquet(encoded);
+      const out = table.getChild('blob')!.toArray();
+      t.equal(out.length, 5, `v${pageVersion} row count`);
+      t.deepEqual(out[0], bigA, `v${pageVersion} row 0 matches bigA`);
+      t.deepEqual(out[1], bigB, `v${pageVersion} row 1 matches bigB`);
+      t.deepEqual(out[2], bigA, `v${pageVersion} row 2 deduplicated bigA`);
+      t.equal(out[3], null, `v${pageVersion} row 3 null`);
+      t.deepEqual(out[4], bigB, `v${pageVersion} row 4 deduplicated bigB`);
+    }
+  });
+
+  it('round-trips sliced multi-batch flat columns across v1/v2 PLAIN and dictionary paths', (t) => {
+    const schema = new arrow.Schema([
+      new Field('i32', arrow.int32(), true),
+      new Field('i64', arrow.int64(), false),
+      new Field('f64', arrow.float64(), true),
+      new Field('text', arrow.utf8(), true),
+      new Field('bin', arrow.binary(), true),
+      new Field('fix', arrow.fixedSizeBinary(4), true),
+    ]);
+    const b1 = new arrow.RecordBatch(schema, [
+      arrow.vectorFromArray([99, 10, null, 30, 40], arrow.int32()).slice(1, 4),
+      arrow.vectorFromArray([99n, 1n, 2n, 3n, 4n], arrow.int64()).slice(1, 4),
+      arrow.vectorFromArray([9.9, 1.5, 2.5, null, 4.5], arrow.float64()).slice(1, 4),
+      arrow.vectorFromArray(['skip', 'héllo 🌍', null, 'world', 'tail'], arrow.utf8()).slice(1, 4),
+      arrow
+        .vectorFromArray(
+          [
+            new Uint8Array([0]),
+            new Uint8Array([1, 2]),
+            null,
+            new Uint8Array([]),
+            new Uint8Array([9]),
+          ],
+          arrow.binary(),
+        )
+        .slice(1, 4),
+      arrow
+        .vectorFromArray(
+          [
+            new Uint8Array([0, 0, 0, 0]),
+            new Uint8Array([1, 2, 3, 4]),
+            null,
+            new Uint8Array([5, 6, 7, 8]),
+            new Uint8Array([9, 9, 9, 9]),
+          ],
+          arrow.fixedSizeBinary(4),
+        )
+        .slice(1, 4),
+    ]);
+    const b2 = new arrow.RecordBatch(schema, [
+      arrow.vectorFromArray([50, 60], arrow.int32()),
+      arrow.vectorFromArray([5n, 6n], arrow.int64()),
+      arrow.vectorFromArray([5.5, 6.5], arrow.float64()),
+      arrow.vectorFromArray(['héllo 🌍', 'end'], arrow.utf8()),
+      arrow.vectorFromArray([new Uint8Array([1, 2]), new Uint8Array([3, 4, 5])], arrow.binary()),
+      arrow.vectorFromArray(
+        [new Uint8Array([1, 2, 3, 4]), new Uint8Array([8, 7, 6, 5])],
+        arrow.fixedSizeBinary(4),
+      ),
+    ]);
+    const table = arrow.Table.from([b1, b2]);
+    for (const opts of [
+      { compression: 'uncompressed' as const, pageVersion: 1 as const },
+      { compression: 'uncompressed' as const, pageVersion: 2 as const },
+      { compression: 'uncompressed' as const, dictionary: true, pageVersion: 1 as const },
+      { compression: 'uncompressed' as const, dictionary: true, pageVersion: 2 as const },
+    ]) {
+      const roundTripped = readParquet(writeParquet(table, opts));
+      t.deepEqual(roundTripped.getChild('i32')!.toArray(), [10, null, 30, 50, 60]);
+      t.deepEqual(roundTripped.getChild('i64')!.toArray(), [1n, 2n, 3n, 5n, 6n]);
+      t.deepEqual(roundTripped.getChild('f64')!.toArray(), [1.5, 2.5, null, 5.5, 6.5]);
+      t.deepEqual(roundTripped.getChild('text')!.toArray(), [
+        'héllo 🌍',
+        null,
+        'world',
+        'héllo 🌍',
+        'end',
+      ]);
+      t.deepEqual(roundTripped.getChild('bin')!.toArray(), [
+        new Uint8Array([1, 2]),
+        null,
+        new Uint8Array([]),
+        new Uint8Array([1, 2]),
+        new Uint8Array([3, 4, 5]),
+      ]);
+      t.deepEqual(roundTripped.getChild('fix')!.toArray(), [
+        new Uint8Array([1, 2, 3, 4]),
+        null,
+        new Uint8Array([5, 6, 7, 8]),
+        new Uint8Array([1, 2, 3, 4]),
+        new Uint8Array([8, 7, 6, 5]),
+      ]);
+    }
+  });
+
+  it('single-pass RLE/bit-packed hybrid round-trips mixed short/long runs across bit widths', (t) => {
+    for (const maxVal of [0, 1, 3, 7, 15, 31, 255, 4095]) {
+      const bw = bitWidthForMax(maxVal);
+      const input: number[] = [];
+      // 7-element run (stays bit-packed), alternating values (unaligned boundary),
+      // 11-element run, 16-element RLE run (splits cleanly on 8-value group boundary), and tail of 3.
+      for (let i = 0; i < 7; i++) input.push(maxVal);
+      for (let i = 0; i < 13; i++) input.push(maxVal === 0 ? 0 : i % (maxVal + 1));
+      for (let i = 0; i < 11; i++) input.push(maxVal > 1 ? 1 : maxVal);
+      for (let i = 0; i < 16; i++) input.push(maxVal > 2 ? 2 : 0);
+      for (let i = 0; i < 3; i++) input.push(maxVal === 0 ? 0 : (i + 2) % (maxVal + 1));
+      const bytes = encodeRleHybrid(input, bw);
+      const reader = new ByteReader(bytes);
+      const decoded = decodeRleHybrid(reader, bw, input.length);
+      t.deepEqual(decoded, input, `bitWidth=${bw} round-trips`);
+      if (bw > 0) t.equal(reader.remaining, 0, `bitWidth=${bw} consumes exact byte count`);
+    }
   });
 });

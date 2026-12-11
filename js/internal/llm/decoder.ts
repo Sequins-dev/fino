@@ -30,7 +30,7 @@
 import { dequantize, type GgufFile } from 'fino:format/gguf';
 import type { DeviceBackend } from 'internal:tensor/backend';
 import { quantRowBytes, quantWeight } from 'internal:tensor/quant';
-import { fromValues, realize, type Tensor } from 'internal:tensor/tensor';
+import { fromValues, full, keep, realize, type Tensor } from 'internal:tensor/tensor';
 import type { SafetensorsCheckpoint } from 'internal:tensor/checkpoint';
 import {
   Linear,
@@ -281,6 +281,13 @@ export class DecoderModel {
   /** The key/value cache's dtype. */
   readonly cacheType: 'f16' | 'f32';
   readonly #parts: Parts;
+  #ropeCos: Tensor | null = null;
+  #ropeSin: Tensor | null = null;
+  #ropeCosHost: Float32Array | null = null;
+  #ropeSinHost: Float32Array | null = null;
+  #ropeCapacity = 0;
+  readonly #atScratch = new Int32Array(3);
+  readonly #singleTokenScratch = new Int32Array(1);
   #disposed = false;
 
   private constructor(
@@ -371,19 +378,53 @@ export class DecoderModel {
     }
     const { layers, attention } = this.spec;
     const { kvHeads, headDim } = attention;
-    const zeros = () => {
-      const t = fromValues(
-        this.backend,
-        new Float32Array(kvHeads * capacity * headDim),
-        [kvHeads, capacity, headDim],
-        'f32',
-      );
-      return this.cacheType === 'f32' ? t : t.cast(this.cacheType);
-    };
-    const keys = Array.from({ length: layers }, zeros);
-    const values = Array.from({ length: layers }, zeros);
+    const shape = [kvHeads, capacity, headDim];
+    const keys = Array.from({ length: layers }, () => full(this.backend, shape, 0, this.cacheType));
+    const values = Array.from({ length: layers }, () =>
+      full(this.backend, shape, 0, this.cacheType),
+    );
     await realize(...keys, ...values);
     return new KvCache(capacity, keys, values);
+  }
+
+  async #ensureRopeTables(total: number, cacheCapacity: number): Promise<void> {
+    const rope = this.spec.rope;
+    if (!rope || total <= this.#ropeCapacity) return;
+    const half = rope.dims / 2;
+    const target = Math.max(
+      total,
+      Math.min(Math.max(cacheCapacity, total), Math.max(256, this.#ropeCapacity * 2)),
+    );
+    const added = ropeTables(
+      rope,
+      this.#parts.ropeFactors,
+      this.#ropeCapacity,
+      target - this.#ropeCapacity,
+    );
+    const nextCosHost = new Float32Array(target * half);
+    const nextSinHost = new Float32Array(target * half);
+    if (this.#ropeCosHost !== null && this.#ropeSinHost !== null) {
+      nextCosHost.set(this.#ropeCosHost);
+      nextSinHost.set(this.#ropeSinHost);
+    }
+    nextCosHost.set(added.cos, this.#ropeCapacity * half);
+    nextSinHost.set(added.sin, this.#ropeCapacity * half);
+    const nextCos = keep(fromValues(this.backend, nextCosHost, [target, half], 'f32'));
+    const nextSin = keep(fromValues(this.backend, nextSinHost, [target, half], 'f32'));
+    try {
+      await realize(nextCos, nextSin);
+    } catch (error) {
+      nextCos.dispose();
+      nextSin.dispose();
+      throw error;
+    }
+    this.#ropeCos?.dispose();
+    this.#ropeSin?.dispose();
+    this.#ropeCos = nextCos;
+    this.#ropeSin = nextSin;
+    this.#ropeCosHost = nextCosHost;
+    this.#ropeSinHost = nextSinHost;
+    this.#ropeCapacity = target;
   }
 
   /**
@@ -411,21 +452,30 @@ export class DecoderModel {
     if (total > cache.capacity)
       throw new RangeError(`${total} positions exceed the cache capacity of ${cache.capacity}`);
 
+    if (spec.rope) await this.#ensureRopeTables(total, cache.capacity);
+
     const made: Tensor[] = [];
     const track = <T extends Tensor>(t: T): T => {
       made.push(t);
       return t;
     };
-    const ids = track(fromValues(this.backend, tokens, [n], 'i32'));
+    let tokenValues: ArrayLike<number> = tokens;
+    if (n === 1) {
+      this.#singleTokenScratch[0] = tokens[0]!;
+      tokenValues = this.#singleTokenScratch;
+    }
+    const ids = track(fromValues(this.backend, tokenValues, [n], 'i32'));
     let cos: Tensor | null = null;
     let sin: Tensor | null = null;
     if (spec.rope) {
-      const tables = ropeTables(spec.rope, parts.ropeFactors, start, n);
-      cos = track(fromValues(this.backend, tables.cos, [n, spec.rope.dims / 2], 'f32'));
-      sin = track(fromValues(this.backend, tables.sin, [n, spec.rope.dims / 2], 'f32'));
+      cos = track(this.#ropeCos!.slice([{ start, end: total }]));
+      sin = track(this.#ropeSin!.slice([{ start, end: total }]));
     }
     // One offsets tensor for every layer's key and value writes.
-    const at = track(fromValues(this.backend, [0, start, 0], [3], 'i32'));
+    this.#atScratch[0] = 0;
+    this.#atScratch[1] = start;
+    this.#atScratch[2] = 0;
+    const at = track(fromValues(this.backend, this.#atScratch, [3], 'i32'));
     const step = {
       cos,
       sin,
@@ -437,14 +487,14 @@ export class DecoderModel {
     } as const;
 
     let h = embedTokens(parts.embed, ids, spec.embedScale);
-    const keys: Tensor[] = [];
-    const values: Tensor[] = [];
+    const keys = new Array<Tensor>(spec.layers);
+    const values = new Array<Tensor>(spec.layers);
     for (let i = 0; i < spec.layers; i++) {
       const layer = parts.layers[i]!;
       const x = normalize(h, { weight: layer.attnNorm }, spec.norm);
       const attended = selfAttention(x, layer.attention, spec.attention, cache.layer(i), step);
-      keys.push(attended.key);
-      values.push(attended.value);
+      keys[i] = attended.key;
+      values[i] = attended.value;
       h = h.add(attended.out);
       const y = normalize(h, { weight: layer.mlpNorm }, spec.norm);
       h = h.add(feedForward(y, layer.mlp, spec.mlp));
@@ -469,6 +519,13 @@ export class DecoderModel {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#ropeCos?.dispose();
+    this.#ropeSin?.dispose();
+    this.#ropeCos = null;
+    this.#ropeSin = null;
+    this.#ropeCosHost = null;
+    this.#ropeSinHost = null;
+    this.#ropeCapacity = 0;
     for (const t of this.#parts.owned) t.dispose();
   }
 

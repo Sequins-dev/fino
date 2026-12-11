@@ -195,4 +195,64 @@ describe('fino:ml/vector VectorIndex', () => {
     const reopened = await VectorIndex.open({ dimensions: 1, store });
     t.deepEqual([...reopened.get('k')!.vector], [3]);
   });
+
+  it('maintains top-k MinHeap ordering, tie-breaking, slot reuse, and unnormalized get() at scale', async (t) => {
+    for (const metric of ['cosine', 'dot', 'l2'] as const) {
+      const index = new VectorIndex<number>({ dimensions: 7, metric });
+      const raw = new Map<string, Float32Array>();
+      // Insert 120 vectors including deliberate ties (identical/scaled vectors with unsorted ids).
+      for (let i = 119; i >= 0; i--) {
+        const id = `vec-${String(i).padStart(3, '0')}`;
+        const bucket = i % 15;
+        const scale = metric === 'cosine' ? (i % 3) + 1 : 1;
+        const v = new Float32Array([
+          scale * Math.cos(bucket * 0.4),
+          scale * Math.sin(bucket * 0.4),
+          scale * ((bucket % 5) - 2),
+          scale * 0.5,
+          scale * -0.25,
+          scale * (bucket % 2),
+          scale * 1.25,
+        ]);
+        await index.add(id, v, i);
+        raw.set(id, v);
+      }
+      // Exercise remove + slot reuse + overwrite while verifying insertion order and exact get().
+      await index.remove('vec-010');
+      await index.remove('vec-050');
+      raw.delete('vec-010');
+      raw.delete('vec-050');
+      const reused = new Float32Array([1, 2, 3, 4, 5, 6, 7]);
+      await index.add('vec-reused', reused, 999);
+      raw.set('vec-reused', reused);
+      t.deepEqual(
+        [...index.get('vec-reused')!.vector],
+        [...reused],
+        `${metric}: get() returns unnormalized vector`,
+      );
+      t.equal(index.list().at(-1)!.id, 'vec-reused', `${metric}: insertion order preserved`);
+
+      const query = new Float32Array([0.8, 0.3, -0.5, 0.5, -0.25, 0.5, 1.0]);
+      const full = index.search(query, { limit: Number.MAX_SAFE_INTEGER });
+      t.equal(full.length, raw.size, `${metric}: huge limit clamps safely to size`);
+
+      // Verify strict descending score, ties broken by ascending id.
+      for (let i = 1; i < full.length; i++) {
+        const prev = full[i - 1]!;
+        const cur = full[i]!;
+        t.ok(
+          prev.score > cur.score || (prev.score === cur.score && prev.id < cur.id),
+          `${metric}: rank ${i - 1} (${prev.id}:${prev.score}) before ${i} (${cur.id}:${cur.score})`,
+        );
+      }
+      for (const k of [1, 3, 10, 25]) {
+        const topK = index.search(query, { limit: k });
+        t.deepEqual(
+          topK.map((m) => m.id),
+          full.slice(0, k).map((m) => m.id),
+          `${metric}: top-${k} matches full sorted order and tie-breaks`,
+        );
+      }
+    }
+  });
 });
