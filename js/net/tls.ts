@@ -400,7 +400,7 @@ export class TlsReader extends BufferedBytesReader {
       // while this read is parked, so look it up again after every wait.
       let ssl = this.#ssl();
       if (ssl === null) return { done: true, value: undefined };
-      if (this.#needsReadable && openssl.sslPending(ssl) <= 0) {
+      if (this.#needsReadable) {
         if (!(await this.#park(loop.readableOrAbort(this.#fd))))
           return { done: true, value: undefined };
         ssl = this.#ssl();
@@ -540,7 +540,7 @@ export class TlsWriter extends BufferedBytesWriter {
         if (!ready || this.closed) throw new Error(TLS_CLOSED_DURING_WRITE);
         continue;
       }
-      throw new Error('TLS write failed');
+      throw new Error('TLS write failed: ' + openssl.getErrorString());
     }
   }
 }
@@ -795,6 +795,39 @@ export class TlsSocket extends Socket {
   // ---------------------------------------------------------------------------
   // Private helper: shared client-side TLS setup + handshake
   // ---------------------------------------------------------------------------
+  static #clientCtxCache = new openssl.SslClientContextCache(32);
+
+  static #clientCtxKey(rejectUnauthorized: boolean, opts: TlsConnectOptions): string {
+    const ca = opts.ca;
+    const cert = opts.cert;
+    const key = opts.key;
+    return `${rejectUnauthorized ? 1 : 0}:${ca === undefined ? -1 : ca.length}:${ca ?? ''}:${cert === undefined ? -1 : cert.length}:${cert ?? ''}:${key === undefined ? -1 : key.length}:${key ?? ''}`;
+  }
+
+  static #getClientContext(rejectUnauthorized: boolean, opts: TlsConnectOptions): object {
+    const cacheKey = TlsSocket.#clientCtxKey(rejectUnauthorized, opts);
+    return TlsSocket.#clientCtxCache.getOrCreate(cacheKey, () => {
+      const ctx = openssl.sslCtxNewClient();
+      try {
+        if (rejectUnauthorized) {
+          openssl.sslCtxSetVerify(ctx, openssl.SSL_VERIFY_PEER);
+          if (opts.ca) {
+            openssl.sslCtxLoadVerifyLocations(ctx, opts.ca, null);
+          } else {
+            openssl.sslCtxSetDefaultVerifyPaths(ctx);
+          }
+        }
+        if (opts.cert !== undefined && opts.key !== undefined) {
+          openssl.sslCtxUseCertKey(ctx, opts.cert, opts.key);
+        }
+        return ctx;
+      } catch (e) {
+        openssl.sslCtxFree(ctx);
+        throw e;
+      }
+    });
+  }
+
   static async _handshakeClient(
     fd: number,
     remoteAddr: Address | null,
@@ -807,24 +840,13 @@ export class TlsSocket extends Socket {
         'TLS verification requires hostname or servername unless rejectUnauthorized is false',
       );
     }
-    const sslCtx = openssl.sslCtxNewClient();
+    const sslCtx = TlsSocket.#getClientContext(rejectUnauthorized, opts);
     let ssl: object | null = null;
     try {
-      if (rejectUnauthorized) {
-        openssl.sslCtxSetVerify(sslCtx, openssl.SSL_VERIFY_PEER);
-        if (opts.ca) {
-          openssl.sslCtxLoadVerifyLocations(sslCtx, opts.ca, null);
-        } else {
-          openssl.sslCtxSetDefaultVerifyPaths(sslCtx);
-        }
-      }
-      if (opts.alpn && opts.alpn.length > 0) {
-        openssl.sslCtxSetAlpnProtos(sslCtx, opts.alpn);
-      }
-      if (opts.cert !== undefined && opts.key !== undefined) {
-        openssl.sslCtxUseCertKey(sslCtx, opts.cert, opts.key);
-      }
       ssl = openssl.sslNew(sslCtx);
+      if (opts.alpn && opts.alpn.length > 0) {
+        openssl.sslSetAlpnProtos(ssl, opts.alpn);
+      }
       openssl.sslSetFd(ssl, fd);
       if (hostname) {
         openssl.sslSetHostname(ssl, hostname);
@@ -832,9 +854,9 @@ export class TlsSocket extends Socket {
       await _doHandshake(ssl, fd, openssl.sslConnect, opts.signal);
     } catch (e) {
       if (ssl !== null) openssl.sslFree(ssl);
-      openssl.sslCtxFree(sslCtx);
       throw e;
     }
-    return new TlsSocket(fd, remoteAddr, ssl, sslCtx, rejectUnauthorized);
+    // sslCtx is owned by the Realm-local client context cache; SSL_new holds a refcount.
+    return new TlsSocket(fd, remoteAddr, ssl, null, rejectUnauthorized);
   }
 }

@@ -52,10 +52,11 @@ import {
   buildWireResponse,
   _buildResponseHead,
   _concat,
+  _headerTokenList,
   Headers,
   Response,
 } from './index.ts';
-import { HttpParseError } from '../../internal/net/http/h1-wire.ts';
+import { HttpParseError, type ResponseHeadOverrides } from '../../internal/net/http/h1-wire.ts';
 import type { Request } from './index.ts';
 import { TextEncoder as _TextEncoder } from '../../globals/encoding.ts';
 import { decodeBase64Url } from 'fino:bytes';
@@ -81,7 +82,6 @@ import { h2Available } from '../../internal/net/http/h2/bindings.ts';
 import { H2ServerDriver } from '../../internal/net/http/h2/server.ts';
 import * as loop from '../../internal/runtime/loop.ts';
 import { topic } from '../../context/topic.ts';
-import { Scanner } from '../../parsing/scanner.ts';
 import {
   runtimeEvent as otelRuntimeEvent,
   runtimeTopicName as otelRuntimeTopic,
@@ -93,12 +93,6 @@ const serveLog = runtimeLogger('fino:serve');
 // Module-level shared state
 // ---------------------------------------------------------------------------
 const _encoder = new _TextEncoder();
-// Single-slot cache for encoded response head bytes.
-// HTTP/1.1 servers often serve the same status+headers repeatedly (e.g. 200 OK with
-// the same Content-Type). Caching avoids re-encoding the ASCII head string on every
-// request via TextEncoder.encodeInto, which shows up at ~3% flat in profiles.
-let _cachedHeadStr = '';
-let _cachedHeadBytes: Uint8Array | null = null;
 // Pre-cache topic instances — avoids encodeSegment() call on every request.
 const _topicRequestStart = topic(otelRuntimeTopic('http.server', 'request', 'start'));
 const _topicRequestEnd = topic(otelRuntimeTopic('http.server', 'request', 'end'));
@@ -121,11 +115,9 @@ function _decodeH2cSettings(req: Request): Uint8Array | null {
 }
 function _isH2cUpgrade(req: Request): boolean {
   if ((req.headers.get('upgrade') ?? '').toLowerCase() !== 'h2c') return false;
-  const scanner = new Scanner(req.headers.get('connection') ?? '', {
-    encoding: 'ascii',
-    format: 'http',
-  });
-  return scanner.readDelimitedList(',').some((token) => token.toLowerCase() === 'http2-settings');
+  return _headerTokenList(req.headers.get('connection')).some(
+    (token) => token.toLowerCase() === 'http2-settings',
+  );
 }
 // 101 Switching Protocols response written before handing off to the h2 driver.
 const _101 = new _TextEncoder().encode(
@@ -213,6 +205,7 @@ async function _drainBody(req: Request): Promise<void> {
 interface PreparedResponse {
   wire: InstanceType<typeof Response>;
   rawBytes: Uint8Array | null;
+  headOverrides?: ResponseHeadOverrides;
 }
 type PendingEntry =
   | {
@@ -252,18 +245,14 @@ async function _prepareResponse(
   if (!alreadyFramed && !hasOutTrailers) {
     const bodyBytes = res._extractBytes();
     if (bodyBytes !== null) {
-      const headers = new Headers(res.headers);
-      if (!noBodyStatus) headers.set('content-length', String(bodyBytes.byteLength));
-      headers.set('connection', connHeader);
       return {
-        wire: buildWireResponse({
-          version,
-          status: res.status,
-          statusText: res.statusText,
-          headers,
-          body: null,
-        }),
+        wire: res,
         rawBytes: noBodyStatus ? EMPTY_BYTES : bodyBytes,
+        headOverrides: {
+          version,
+          contentLength: noBodyStatus ? null : String(bodyBytes.byteLength),
+          connection: connHeader,
+        },
       };
     }
   }
@@ -275,6 +264,20 @@ async function _prepareResponse(
   const hasChunkedTE = (res.headers.get('transfer-encoding') || '')
     .toLowerCase()
     .includes('chunked');
+  if (rawBody === null && !hasChunkedTE && !hasOutTrailers) {
+    const hasTE = res.headers.has('transfer-encoding');
+    const needZeroCL = !alreadyFramed && !noBodyStatus && res.status !== 304 && !head;
+    return {
+      wire: res,
+      rawBytes: EMPTY_BYTES,
+      headOverrides: {
+        version,
+        contentLength: needZeroCL ? '0' : null,
+        omitContentLength: hasTE,
+        connection: connHeader,
+      },
+    };
+  }
   if (rawBody === null || (alreadyFramed && !hasOutTrailers)) {
     const headers = new Headers(res.headers);
     if (headers.has('transfer-encoding')) headers.delete('content-length');
@@ -352,12 +355,16 @@ async function _prepareResponse(
     rawBytes: null,
   };
 }
-function _getHeadBuf(headStr: string): Uint8Array {
-  if (headStr === _cachedHeadStr && _cachedHeadBytes !== null) return _cachedHeadBytes;
-  const buf = new Uint8Array(headStr.length);
-  _encoder.encodeInto(headStr, buf);
-  _cachedHeadStr = headStr;
-  _cachedHeadBytes = buf;
+function _getHeadBuf(headStr: string, arena: Arena): Uint8Array {
+  const len = headStr.length;
+  const buf = arena.alloc(len);
+  for (let i = 0; i < len; i++) {
+    const code = headStr.charCodeAt(i);
+    if (code > 127) {
+      return _encoder.encode(headStr);
+    }
+    buf[i] = code;
+  }
   return buf;
 }
 async function _writeResponse(
@@ -366,12 +373,13 @@ async function _writeResponse(
   arena: Arena,
   vecs: Uint8Array[],
 ): Promise<void> {
-  const { wire, rawBytes } = prepared;
+  const { wire, rawBytes, headOverrides } = prepared;
   if (rawBytes !== null) {
-    const headBuf = _getHeadBuf(_buildResponseHead(wire));
+    const headBuf = _getHeadBuf(_buildResponseHead(wire, headOverrides), arena);
     vecs[0] = headBuf;
     vecs[1] = rawBytes;
     await writer.writev(vecs, rawBytes.byteLength === 0 ? 1 : 2);
+    arena.reset();
   } else {
     for await (const chunk of serializeResponse(wire, arena)) {
       await writer.write(chunk as Uint8Array);
@@ -401,7 +409,7 @@ async function _writeResponseBatch(
       arena.reset();
       continue;
     }
-    const headStr = _buildResponseHead(prepared.wire);
+    const headStr = _buildResponseHead(prepared.wire, prepared.headOverrides);
     const bodyBytes = prepared.rawBytes;
     const responseBytes = headStr.length + bodyBytes.byteLength;
     const neededVecs = bodyBytes.byteLength === 0 ? 1 : 2;
@@ -411,7 +419,7 @@ async function _writeResponseBatch(
     ) {
       await flushVecs();
     }
-    const headBuf = _getHeadBuf(headStr);
+    const headBuf = _getHeadBuf(headStr, arena);
     vecs[vecCount++] = headBuf;
     totalBytes += headBuf.byteLength;
     if (bodyBytes.byteLength > 0) {

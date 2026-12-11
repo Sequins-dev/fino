@@ -407,8 +407,22 @@ describe('Wire protocol', () => {
     t.throws(() => _decodeName(new Uint8Array([192]), 0), /truncated compression pointer/i);
   });
   it('_decodeName — rejects compression pointer loops', (t) => {
-    const msg = new Uint8Array([192, 0]);
-    t.throws(() => _decodeName(msg, 0), /pointer loop/i);
+    const selfLoop = new Uint8Array([192, 0]);
+    t.throws(() => _decodeName(selfLoop, 0), /pointer loop/i);
+
+    // Two-node mutual pointer cycle: offset 0 -> 2, offset 2 -> 0.
+    const twoNodeCycle = new Uint8Array([192, 2, 192, 0]);
+    t.throws(() => _decodeName(twoNodeCycle, 0), /pointer loop/i);
+
+    // Pointer chain exceeding max hop limit (130 chained pointers -> root label at 260).
+    const chain = new Uint8Array(261);
+    for (let i = 0; i < 130; i++) {
+      const target = (i + 1) * 2;
+      chain[i * 2] = 0xc0 | ((target >> 8) & 0x3f);
+      chain[i * 2 + 1] = target & 0xff;
+    }
+    chain[260] = 0;
+    t.throws(() => _decodeName(chain, 0), /pointer loop/i);
   });
   it('_parseResponse — synthetic A record response', (t) => {
     const qname = _encodeName('example.com');

@@ -37,6 +37,10 @@ export const _cryptoSymbols = {
     parameters: ['pointer'],
     result: 'void',
   },
+  EVP_MD_CTX_reset: {
+    parameters: ['pointer'],
+    result: 'i32',
+  },
   EVP_DigestInit_ex: {
     parameters: ['pointer', 'pointer', 'pointer'],
     result: 'i32',
@@ -92,6 +96,10 @@ export const _cryptoSymbols = {
   EVP_CIPHER_CTX_free: {
     parameters: ['pointer'],
     result: 'void',
+  },
+  EVP_CIPHER_CTX_reset: {
+    parameters: ['pointer'],
+    result: 'i32',
   },
   EVP_EncryptInit_ex: {
     parameters: ['pointer', 'pointer', 'pointer', 'buffer', 'buffer'],

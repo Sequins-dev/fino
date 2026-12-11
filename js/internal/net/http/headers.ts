@@ -13,7 +13,7 @@
  *
  * @internal
  */
-import { Scanner } from '../../../parsing/scanner.ts';
+import { decodeUtf8 } from 'internal:encoding';
 import { patchWebIdlInterface } from '../../globals/webidl.ts';
 
 /** Accepted initializer shapes for `new Headers(init)`. */
@@ -23,7 +23,41 @@ export type HeadersIteratorKind = 'entries' | 'keys' | 'values';
 /** Fetch header guard states. */
 export type HeadersGuard = 'none' | 'request' | 'request-no-cors' | 'response' | 'immutable';
 
+const CR = 13;
+const LF = 10;
+const TAB = 9;
 const SPACE = 32;
+const COLON = 58;
+
+// RFC 9110 §5.6.2 token character table: !#$%&'*+-.^_`|~0-9A-Za-z
+const TOKEN_CHAR_TABLE = new Uint8Array(128);
+for (const ch of "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") {
+  TOKEN_CHAR_TABLE[ch.charCodeAt(0)] = 1;
+}
+
+const FORBIDDEN_REQUEST_HEADERS = new Set<string>([
+  'accept-charset',
+  'accept-encoding',
+  'access-control-request-headers',
+  'access-control-request-method',
+  'connection',
+  'content-length',
+  'cookie',
+  'cookie2',
+  'date',
+  'dnt',
+  'expect',
+  'host',
+  'keep-alive',
+  'origin',
+  'referer',
+  'set-cookie',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'via',
+]);
 const _arrayIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
 const _headersIteratorPrototype = Object.create(_arrayIteratorPrototype);
 Object.defineProperty(_headersIteratorPrototype, 'next', {
@@ -123,6 +157,17 @@ export class Headers {
   _appendTrusted(name: string, value: string): void {
     this.#list.push([name, value]);
     this.#sortedCache = null;
+  }
+  /**
+   * Internal: iterate raw stored `[name, value]` entries in insertion order
+   * without sorting or allocating a combined cache.
+   */
+  _forEachRaw(callback: (name: string, value: string) => void): void {
+    const list = this.#list;
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i]!;
+      callback(entry[0], entry[1]);
+    }
   }
   #appendNormalized(name: string, value: string): void {
     this.#list.push([name, value]);
@@ -388,49 +433,46 @@ export class Headers {
 }
 /** Normalize and validate an HTTP header name per Fetch. @internal */
 export function _normalizeHeaderName(name: string): string {
-  name = String(name).toLowerCase();
-  if (!name) throw new TypeError('Header name must not be empty');
-  if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(name))
-    throw new TypeError('Header name contains invalid characters');
-  return name;
+  const s = typeof name === 'string' ? name : String(name);
+  const len = s.length;
+  if (len === 0) throw new TypeError('Header name must not be empty');
+  let hasUpper = false;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 128 || TOKEN_CHAR_TABLE[c] === 0) {
+      throw new TypeError('Header name contains invalid characters');
+    }
+    if (c >= 65 && c <= 90) hasUpper = true;
+  }
+  return hasUpper ? s.toLowerCase() : s;
 }
 /** Normalize and validate an HTTP header value per Fetch. @internal */
 export function _normalizeHeaderValue(value: string): string {
-  value = String(value);
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) > 255) throw new TypeError('Header value contains invalid characters');
+  const s = typeof value === 'string' ? value : String(value);
+  const len = s.length;
+  let start = 0;
+  while (start < len) {
+    const c = s.charCodeAt(start);
+    if (c !== SPACE && c !== TAB && c !== LF && c !== CR) break;
+    start++;
   }
-  value = value.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
-  if (/[\x00\r\n]/.test(value)) throw new TypeError('Header value contains invalid characters');
-  return value;
+  let end = len;
+  while (end > start) {
+    const c = s.charCodeAt(end - 1);
+    if (c !== SPACE && c !== TAB && c !== LF && c !== CR) break;
+    end--;
+  }
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (c > 255 || c === 0 || c === CR || c === LF) {
+      throw new TypeError('Header value contains invalid characters');
+    }
+  }
+  return start === 0 && end === len ? s : s.slice(start, end);
 }
 function _isForbiddenRequestHeaderName(name: string): boolean {
   return (
-    name.startsWith('proxy-') ||
-    name.startsWith('sec-') ||
-    [
-      'accept-charset',
-      'accept-encoding',
-      'access-control-request-headers',
-      'access-control-request-method',
-      'connection',
-      'content-length',
-      'cookie',
-      'cookie2',
-      'date',
-      'dnt',
-      'expect',
-      'host',
-      'keep-alive',
-      'origin',
-      'referer',
-      'set-cookie',
-      'te',
-      'trailer',
-      'transfer-encoding',
-      'upgrade',
-      'via',
-    ].includes(name)
+    name.startsWith('proxy-') || name.startsWith('sec-') || FORBIDDEN_REQUEST_HEADERS.has(name)
   );
 }
 function _isForbiddenRequestHeader(name: string, value: string): boolean {
@@ -478,70 +520,124 @@ function _isNoCorsSafelistedContentType(value: string): boolean {
  * const { firstLine, headers } = _parseHeaders(rawHeaderBytes);
  * ```
  */
+function _isProtocolTokenCode(c: number): boolean {
+  return c > 32 && c < 127 && c !== 44 && c !== 58 && c !== 59;
+}
+
+function _decodeHeaderSlice(bytes: Uint8Array, start: number, end: number): string {
+  if (start >= end) return '';
+  for (let i = start; i < end; i++) {
+    if (bytes[i]! >= 128) {
+      let out = '';
+      for (let j = start; j < end; j++) out += String.fromCharCode(bytes[j]!);
+      return out;
+    }
+  }
+  return decodeUtf8(bytes.subarray(start, end));
+}
+
 export function _parseHeaders(raw: Uint8Array): {
   firstLine: string;
   headers: Headers;
 } {
-  const scanner = new Scanner(raw, {
-    encoding: 'ascii',
-    format: 'http',
-  });
-  const lines = scanner.readHeaderBlock();
-  const firstLine = lines.shift() ?? '';
+  const len = raw.byteLength;
   const headers = new Headers();
-  for (const line of lines) {
-    const firstChar = line.charCodeAt(0);
-    if (firstChar === SPACE || firstChar === 9) {
+  let pos = 0;
+  let firstLine = '';
+  let isFirst = true;
+
+  while (true) {
+    const cr = raw.indexOf(CR, pos);
+    const lf = raw.indexOf(LF, pos);
+    if (lf >= 0 && (cr < 0 || lf < cr)) {
+      throw new Error('expected CRLF line ending, got bare LF');
+    }
+    if (cr < 0) {
+      throw new Error('expected CRLF line ending before end of input');
+    }
+    if (cr + 1 >= len || raw[cr + 1] !== LF) {
+      throw new Error('expected CRLF line ending');
+    }
+    if (cr === pos) {
+      return { firstLine, headers };
+    }
+    if (isFirst) {
+      firstLine = _decodeHeaderSlice(raw, pos, cr);
+      isFirst = false;
+      pos = cr + 2;
+      continue;
+    }
+    const firstByte = raw[pos]!;
+    if (firstByte === SPACE || firstByte === TAB) {
       throw new Error('Malformed header line: obsolete line folding is not supported');
     }
-    const parsed = _parseHeaderLine(line);
-    headers._appendTrusted(parsed.name, parsed.value);
+    const colon = raw.indexOf(COLON, pos);
+    if (colon < 0 || colon >= cr) {
+      throw new Error('Malformed header line: missing colon');
+    }
+    if (colon === pos) {
+      throw new Error('Malformed header line: expected header name');
+    }
+    let hasUpper = false;
+    for (let i = pos; i < colon; i++) {
+      const c = raw[i]!;
+      if (!_isProtocolTokenCode(c)) {
+        throw new Error('Malformed header line: invalid header name');
+      }
+      if (c >= 65 && c <= 90) hasUpper = true;
+    }
+    const rawName = decodeUtf8(raw.subarray(pos, colon));
+    const name = hasUpper ? rawName.toLowerCase() : rawName;
+    let vStart = colon + 1;
+    let vEnd = cr;
+    while (vStart < vEnd && (raw[vStart] === SPACE || raw[vStart] === TAB)) vStart++;
+    while (vEnd > vStart && (raw[vEnd - 1] === SPACE || raw[vEnd - 1] === TAB)) vEnd--;
+    const value = _decodeHeaderSlice(raw, vStart, vEnd);
+    headers._appendTrusted(name, value);
+    pos = cr + 2;
   }
-  return {
-    firstLine,
-    headers,
-  };
 }
 /** Parse a single HTTP header line into normalized name and trimmed value. @internal */
 export function _parseHeaderLine(line: string): {
   name: string;
   value: string;
 } {
-  const scanner = new Scanner(line, {
-    encoding: 'ascii',
-    format: 'http',
-  });
-  const name = scanner.readToken('header name').toLowerCase();
-  if (!scanner.eatChar(':')) throw new Error('Malformed header line: missing colon');
-  scanner.skipSpaceTab();
-  const valueStart = scanner.mark();
-  scanner.eatWhile(() => true);
-  let value = scanner.text(valueStart);
-  value = _trimAscii(value);
+  const colon = line.indexOf(':');
+  if (colon <= 0) {
+    if (colon === 0) throw new Error('expected header name');
+    throw new Error('Malformed header line: missing colon');
+  }
+  let hasUpper = false;
+  for (let i = 0; i < colon; i++) {
+    const c = line.charCodeAt(i);
+    if (!_isProtocolTokenCode(c)) {
+      throw new Error('Malformed header line: missing colon');
+    }
+    if (c >= 65 && c <= 90) hasUpper = true;
+  }
+  const rawName = line.slice(0, colon);
+  const name = hasUpper ? rawName.toLowerCase() : rawName;
+  let vStart = colon + 1;
+  let vEnd = line.length;
+  while (vStart < vEnd) {
+    const c = line.charCodeAt(vStart);
+    if (c !== SPACE && c !== TAB) break;
+    vStart++;
+  }
+  while (vEnd > vStart) {
+    const c = line.charCodeAt(vEnd - 1);
+    if (c !== SPACE && c !== TAB) break;
+    vEnd--;
+  }
   return {
     name,
-    value,
+    value: line.slice(vStart, vEnd),
   };
-}
-function _trimAscii(value: string): string {
-  let start = 0;
-  let end = value.length;
-  while (start < end) {
-    const c = value.charCodeAt(start);
-    if (c !== SPACE && c !== 9) break;
-    start++;
-  }
-  while (end > start) {
-    const c = value.charCodeAt(end - 1);
-    if (c !== SPACE && c !== 9) break;
-    end--;
-  }
-  return value.slice(start, end);
 }
 /** @internal Parse a comma-delimited HTTP header token list.
  *
- * Returns an empty array for `null` or an empty string. Whitespace around tokens
- * is handled by the shared HTTP scanner.
+ * Returns an empty array for `null` or an empty string. ASCII spaces and tabs
+ * around each token are trimmed and empty items are omitted.
  *
  * ```ts no_run
  * const tokens = _headerTokenList(headers.get('connection'));
@@ -549,11 +645,29 @@ function _trimAscii(value: string): string {
  */
 export function _headerTokenList(value: string | null): string[] {
   if (value === null || value === '') return [];
-  const scanner = new Scanner(value, {
-    encoding: 'ascii',
-    format: 'http',
-  });
-  return scanner.readDelimitedList(',');
+  const out: string[] = [];
+  const len = value.length;
+  let pos = 0;
+  while (pos <= len) {
+    const comma = value.indexOf(',', pos);
+    const segEnd = comma < 0 ? len : comma;
+    let s = pos;
+    let e = segEnd;
+    while (s < e) {
+      const c = value.charCodeAt(s);
+      if (c !== SPACE && c !== TAB) break;
+      s++;
+    }
+    while (e > s) {
+      const c = value.charCodeAt(e - 1);
+      if (c !== SPACE && c !== TAB) break;
+      e--;
+    }
+    if (e > s) out.push(value.slice(s, e));
+    if (comma < 0) break;
+    pos = comma + 1;
+  }
+  return out;
 }
 
 patchWebIdlInterface(Headers, {

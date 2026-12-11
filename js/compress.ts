@@ -86,16 +86,23 @@ import {
   type CompressionTransform,
   type DecompressOptions,
 } from './internal/compress/common.ts';
-import { zlibCompress, ZlibCompressor, ZlibDecompressor } from './internal/compress/zlib.ts';
+import {
+  zlibCompress,
+  zlibDecompress,
+  ZlibCompressor,
+  ZlibDecompressor,
+} from './internal/compress/zlib.ts';
 import {
   brotliAvailable as internalBrotliAvailable,
   brotliCompress,
+  brotliDecompress,
   BrotliCompressor,
   BrotliDecompressor,
 } from './internal/compress/brotli.ts';
 import {
   zstdAvailable as internalZstdAvailable,
   zstdCompress,
+  zstdDecompress,
   ZstdCompressor,
   ZstdDecompressor,
 } from './internal/compress/zstd.ts';
@@ -250,12 +257,37 @@ export function compress(data: ByteInput, options: CompressOptions): Uint8Array 
  * ```
  */
 export function decompress(data: ByteInput, options: DecompressOptions): Uint8Array {
-  const decompressor = new Decompressor(options);
-  try {
-    return concat([...decompressor.write(data), ...decompressor.finish()]);
-  } finally {
-    decompressor.close();
+  const opts = validateDecompressOptions(options);
+  const limit =
+    opts.expectedOutputBytes !== undefined
+      ? Math.min(opts.maxOutputBytes ?? Number.MAX_SAFE_INTEGER, opts.expectedOutputBytes)
+      : (opts.maxOutputBytes ?? Number.MAX_SAFE_INTEGER);
+  const limitName: 'maxOutputBytes' | 'expectedOutputBytes' =
+    opts.expectedOutputBytes !== undefined &&
+    (opts.maxOutputBytes === undefined || opts.expectedOutputBytes <= opts.maxOutputBytes)
+      ? 'expectedOutputBytes'
+      : 'maxOutputBytes';
+  let result: Uint8Array;
+  if (opts.format === 'gzip' || opts.format === 'deflate' || opts.format === 'deflate-raw') {
+    result = zlibDecompress(data, opts.format, limit, limitName);
+  } else if (opts.format === 'zstd') {
+    result = zstdDecompress(data, limit, limitName);
+  } else if (opts.format === 'brotli') {
+    result = brotliDecompress(data, limit, limitName);
+  } else {
+    const decompressor = new Decompressor(opts);
+    try {
+      result = concat([...decompressor.write(data), ...decompressor.finish()]);
+    } finally {
+      decompressor.close();
+    }
   }
+  if (opts.expectedOutputBytes !== undefined && result.byteLength !== opts.expectedOutputBytes) {
+    throw new RangeError(
+      `Decompressed output length (${result.byteLength}) does not match expectedOutputBytes (${opts.expectedOutputBytes})`,
+    );
+  }
+  return result;
 }
 /**
  * Stateful compressor for chunked writes or async iterable transforms.

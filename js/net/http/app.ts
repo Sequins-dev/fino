@@ -75,6 +75,7 @@ import { Context } from '../../context/index.ts';
 import { CookieJar } from '../../security/cookie.ts';
 import { compile } from '../../validate.ts';
 import { Headers, Request, Response, isResponse } from './index.ts';
+import { PathMatcher } from '../../internal/net/http/router.ts';
 import {
   attachOperationMeta,
   cloneMeta,
@@ -701,19 +702,25 @@ function fallbackResponse(near: NearMisses): Response {
   }
   return defaultNotFound();
 }
-function chainMatches(chain: ResolvedChain, path: string, method: HttpMethod): boolean {
-  if (chain.hasPath && new URLPattern({ pathname: chain.path }).exec({ pathname: path }) === null)
-    return false;
-  if (chain.method !== undefined && chain.method !== method) return false;
+interface CompiledLayer {
+  chain: ResolvedChain;
+  pattern: URLPattern | null;
+}
+
+function chainMatches(layer: CompiledLayer, path: string, method: HttpMethod): boolean {
+  if (layer.pattern !== null && !layer.pattern.test({ pathname: path })) return false;
+  if (layer.chain.method !== undefined && layer.chain.method !== method) return false;
   return true;
 }
 function fallbackStack(owner: RouterBase<unknown>, path: string, method: HttpMethod): StackItem[] {
+  const layers = owner._compiledLayers;
+  if (layers.length === 0) return [];
   const stack: StackItem[] = [];
   const seen = new Set<StackItem>();
-  for (const node of owner._layers) {
-    const chain = resolveChain(node);
-    if (!chainMatches(chain, path, method)) continue;
-    for (const item of chain.stack) {
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i]!;
+    if (!chainMatches(layer, path, method)) continue;
+    for (const item of layer.chain.stack) {
       if (seen.has(item)) continue;
       seen.add(item);
       stack.push(item);
@@ -866,12 +873,20 @@ function makeUpgradeContext(
   seedSlots(ctx, op.slots);
   return ctx;
 }
-async function runStack(
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+async function runStackAsync(
   ctx: HttpContext,
   stack: StackItem[],
   handler: Handler,
+  startAt: number,
 ): Promise<HttpHandlerResult> {
-  let index = -1;
+  let index = startAt - 1;
   async function dispatch(i: number): Promise<HttpHandlerResult> {
     if (i <= index) throw new Error('next() called multiple times');
     index = i;
@@ -894,22 +909,85 @@ async function runStack(
     if (result === undefined) return downstream ?? defaultNotFound();
     return result;
   }
-  return dispatch(0);
+  return dispatch(startAt);
 }
-async function finalize(ctx: HttpContext, res: HttpHandlerResult): Promise<void> {
-  if (isResponse(res)) {
-    const applySession = ctx.__sessionApply as undefined | ((res: Response) => Promise<void>);
-    await applySession?.(res);
-    if (ctx.cookies instanceof CookieJar) ctx.cookies._apply(res);
-  }
-}
-async function compose(
+async function continueAfterProducer(
   ctx: HttpContext,
   stack: StackItem[],
   handler: Handler,
+  index: number,
+  pending: PromiseLike<unknown>,
 ): Promise<HttpHandlerResult> {
-  const res = await runStack(ctx, stack, handler);
-  await finalize(ctx, res);
+  const item = stack[index] as Extract<StackItem, { type: 'producer' }>;
+  ctx[item.name] = await pending;
+  return runStack(ctx, stack, handler, index + 1);
+}
+async function continueAfterMiddleware(
+  ctx: HttpContext,
+  stack: StackItem[],
+  handler: Handler,
+  index: number,
+  pending: PromiseLike<HttpHandlerResult | void>,
+): Promise<HttpHandlerResult> {
+  const result = await pending;
+  if (result !== undefined) return result;
+  return runStack(ctx, stack, handler, index + 1);
+}
+function runStack(
+  ctx: HttpContext,
+  stack: StackItem[],
+  handler: Handler,
+  startAt = 0,
+): HttpHandlerResult | Promise<HttpHandlerResult> {
+  const len = stack.length;
+  for (let i = startAt; i < len; i++) {
+    const item = stack[i]!;
+    if (item.type === 'producer') {
+      const value = item.fn(ctx);
+      if (isThenable(value)) {
+        return continueAfterProducer(ctx, stack, handler, i, value);
+      }
+      ctx[item.name] = value;
+      continue;
+    }
+    if (item.type === 'middleware') {
+      const result = item.fn(ctx);
+      if (isThenable(result)) {
+        return continueAfterMiddleware(ctx, stack, handler, i, result);
+      }
+      if (result !== undefined) return result;
+      continue;
+    }
+    return runStackAsync(ctx, stack, handler, i);
+  }
+  return handler(ctx);
+}
+function finalize(ctx: HttpContext, res: HttpHandlerResult): void | Promise<void> {
+  if (!isResponse(res)) return;
+  const applySession = ctx.__sessionApply as undefined | ((res: Response) => Promise<void>);
+  if (applySession !== undefined) {
+    return applySession(res).then(() => {
+      if (ctx.cookies instanceof CookieJar) ctx.cookies._apply(res);
+    });
+  }
+  if (ctx.cookies instanceof CookieJar) ctx.cookies._apply(res);
+}
+function compose(
+  ctx: HttpContext,
+  stack: StackItem[],
+  handler: Handler,
+): HttpHandlerResult | Promise<HttpHandlerResult> {
+  const res = runStack(ctx, stack, handler);
+  if (isThenable(res)) {
+    return res.then(async (resolved) => {
+      await finalize(ctx, resolved);
+      return resolved;
+    });
+  }
+  const fin = finalize(ctx, res);
+  if (isThenable(fin)) {
+    return fin.then(() => res);
+  }
   return res;
 }
 function pathFromRequest(req: Request): string {
@@ -1015,6 +1093,12 @@ export abstract class RouterBase<TSelf> extends BuilderBranch<RouterBranch> {
    * @internal
    */
   _layers: BuilderNode[] = [];
+  /**
+   * Precompiled layer chains and URLPatterns for fallback dispatch.
+   *
+   * @internal
+   */
+  _compiledLayers: CompiledLayer[] = [];
   constructor() {
     const root = {
       kind: 'root',
@@ -1130,6 +1214,11 @@ export abstract class RouterBase<TSelf> extends BuilderBranch<RouterBranch> {
   _registerLayer(node: BuilderNode): void {
     this._assertMutable();
     this._layers.push(node);
+    const chain = resolveChain(node);
+    this._compiledLayers.push({
+      chain,
+      pattern: chain.hasPath ? new URLPattern({ pathname: chain.path }) : null,
+    });
   }
   /**
    * Guard invoked before any mutation; mounted routers throw.
@@ -1218,9 +1307,14 @@ export class RouterBranch extends BuilderBranch<RouterBranch> {
  * app.get('/').handle(() => new Response('ok'));
  * ```
  */
+const SSE_METHODS: readonly HttpMethod[] = ['GET', 'POST'];
+
 export class App extends RouterBase<App> {
   #name: string;
   #requestContext = new Context<HttpContext>('fino:http:app');
+  #httpMatchers = new Map<HttpMethod, PathMatcher<Operation>>();
+  #wsMatcher = new PathMatcher<Operation>();
+  #wtMatcher = new PathMatcher<Operation>();
   constructor(
     options: {
       name?: string;
@@ -1228,6 +1322,54 @@ export class App extends RouterBase<App> {
   ) {
     super();
     this.#name = options.name ?? 'Fino API';
+  }
+  /** @internal */
+  override _register(op: Operation): void {
+    super._register(op);
+    const order = this._operations.length - 1;
+    if (op.kind === 'http') {
+      const method = op.method!;
+      let matcher = this.#httpMatchers.get(method);
+      if (matcher === undefined) {
+        matcher = new PathMatcher<Operation>();
+        this.#httpMatchers.set(method, matcher);
+      }
+      matcher.add(op.path, op, order);
+    } else if (op.kind === 'sse') {
+      for (const method of SSE_METHODS) {
+        let matcher = this.#httpMatchers.get(method);
+        if (matcher === undefined) {
+          matcher = new PathMatcher<Operation>();
+          this.#httpMatchers.set(method, matcher);
+        }
+        matcher.add(op.path, op, order);
+      }
+    } else if (op.kind === 'websocket') {
+      this.#wsMatcher.add(op.path, op, order);
+    } else if (op.kind === 'webtransport') {
+      this.#wtMatcher.add(op.path, op, order);
+    }
+  }
+  #findNearMisses(path: string, method: HttpMethod): NearMisses {
+    const allowed = new Set<HttpMethod>();
+    for (const [m, matcher] of this.#httpMatchers) {
+      if (m !== method && matcher.test(path)) {
+        allowed.add(m);
+      }
+    }
+    let upgrade: 'websocket' | 'webtransport' | undefined;
+    if (allowed.size === 0) {
+      const wsHit = this.#wsMatcher.match(path);
+      const wtHit = this.#wtMatcher.match(path);
+      if (wsHit !== null && wtHit !== null) {
+        upgrade = wsHit.order < wtHit.order ? 'websocket' : 'webtransport';
+      } else if (wsHit !== null) {
+        upgrade = 'websocket';
+      } else if (wtHit !== null) {
+        upgrade = 'webtransport';
+      }
+    }
+    return { allowed, upgrade };
   }
   /** Return the active request context from anywhere in the async call chain.
    *
@@ -1252,26 +1394,13 @@ export class App extends RouterBase<App> {
   async handle(req: Request, info: HandleInfo = {}): Promise<HttpHandlerResult> {
     const path = pathFromRequest(req);
     const method = methodName(req.method);
-    const near: NearMisses = { allowed: new Set() };
-    for (const op of this._operations) {
-      const match = op.pattern.exec({ pathname: path });
-      if (match === null) continue;
-      if (op.kind === 'websocket' || op.kind === 'webtransport') {
-        near.upgrade ??= op.kind;
-        continue;
-      }
-      if (op.kind === 'http' && op.method !== method) {
-        near.allowed.add(op.method!);
-        continue;
-      }
-      if (op.kind === 'sse' && method !== 'GET' && method !== 'POST') {
-        near.allowed.add('GET');
-        near.allowed.add('POST');
-        continue;
-      }
-      const ctx = makeInitialContext(this, op, req, { ...match.pathname.groups }, info, method);
+    const hit = this.#httpMatchers.get(method)?.match(path) ?? null;
+    if (hit !== null) {
+      const op = hit.value;
+      const ctx = makeInitialContext(this, op, req, hit.params, info, method);
       return this.#requestContext.runWithValue(ctx, () => compose(ctx, op.stack, op.handler));
     }
+    const near = this.#findNearMisses(path, method);
     const stack = fallbackStack(this, path, method);
     if (stack.length === 0) return fallbackResponse(near);
     const slots = stack.flatMap((item) => (item.type === 'producer' ? [item.name] : []));
@@ -1284,11 +1413,11 @@ export class App extends RouterBase<App> {
     incoming: IncomingWebSocketRequest | IncomingWebTransportRequest,
   ): Promise<void> {
     const path = pathFromRequest(incoming.request);
-    for (const op of this._operations) {
-      if (op.kind !== incoming.kind) continue;
-      const match = op.pattern.exec({ pathname: path });
-      if (match === null) continue;
-      const ctx = makeUpgradeContext(this, op, incoming, { ...match.pathname.groups });
+    const matcher = incoming.kind === 'websocket' ? this.#wsMatcher : this.#wtMatcher;
+    const hit = matcher.match(path);
+    if (hit !== null) {
+      const op = hit.value;
+      const ctx = makeUpgradeContext(this, op, incoming, hit.params);
       await this.#requestContext.runWithValue(ctx, async () => {
         let res: HttpHandlerResult;
         try {

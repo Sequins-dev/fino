@@ -104,7 +104,7 @@
  * - WebSocket Compression Extensions: https://www.rfc-editor.org/rfc/rfc7692
  */
 import { SerialExecutor } from 'internal:serial-executor';
-import { DOMException } from '../../globals/encoding.ts';
+import { DOMException, TextDecoder } from '../../globals/encoding.ts';
 import { encodeUtf8 } from 'internal:encoding';
 import { Headers, _headerTokenList } from './index.ts';
 import { Socket } from '../socket.ts';
@@ -343,6 +343,9 @@ export interface WebSocketConnectOptions {
  * conn.onmessage = (event) => console.log(event.data);
  * ```
  */
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const EMPTY_BYTES = new Uint8Array(0);
+
 export class WebSocketConnection extends EventTarget implements ConnectionTakeover {
   /** Ready state before the handshake completes.
    *
@@ -385,6 +388,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   #role: 'client' | 'server' = 'client';
   #readyState: number = CONNECTING;
   #url: string = '';
+  #origin: string | null = null;
   #protocol: string = '';
   #extensions: string = '';
   #perMessageDeflate: boolean = false;
@@ -1195,6 +1199,47 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   // ---------------------------------------------------------------------------
   async #readPump(): Promise<void> {
     const reader = this.#rawReader!;
+    let buf: Uint8Array = EMPTY_BYTES;
+    let pos = 0;
+    let end = 0;
+    const hdrScratch = new Uint8Array(8);
+    const maskScratch = new Uint8Array(4);
+
+    async function fillChunk(): Promise<boolean> {
+      if (!reader.closed && reader.buffered > 0) {
+        buf = reader.takeBuffered(reader.buffered);
+        pos = 0;
+        end = buf.byteLength;
+        return true;
+      }
+      while (true) {
+        const res = await reader.read();
+        if (res.done || res.value === undefined) return false;
+        if (res.value.byteLength > 0) {
+          buf = res.value;
+          pos = 0;
+          end = buf.byteLength;
+          return true;
+        }
+      }
+    }
+
+    async function readIntoScratch(dst: Uint8Array, n: number): Promise<boolean> {
+      let off = 0;
+      while (off < n) {
+        const avail = end - pos;
+        if (avail > 0) {
+          const take = Math.min(avail, n - off);
+          dst.set(buf.subarray(pos, pos + take), off);
+          pos += take;
+          off += take;
+          if (off === n) return true;
+        }
+        if (!(await fillChunk())) return false;
+      }
+      return true;
+    }
+
     // Fragment reassembly state
     let fragOpcode = -1;
     let fragParts: Uint8Array[] = [];
@@ -1204,14 +1249,23 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
     let fragTextChunks: string[] = [];
     try {
       while (true) {
-        // Read 2-byte frame header
-        const header = await reader.readExactly(2);
-        if (header === null) break;
-        const fin = (header[0]! & 128) !== 0;
-        const rsv = header[0]! & 112;
-        const opcode = header[0]! & 15;
-        const masked = (header[1]! & 128) !== 0;
-        const lenCode = header[1]! & 127;
+        // Read 2-byte frame header (synchronous fast path when buffered)
+        let b0: number;
+        let b1: number;
+        if (end - pos >= 2) {
+          b0 = buf[pos]!;
+          b1 = buf[pos + 1]!;
+          pos += 2;
+        } else {
+          if (!(await readIntoScratch(hdrScratch, 2))) break;
+          b0 = hdrScratch[0]!;
+          b1 = hdrScratch[1]!;
+        }
+        const fin = (b0 & 128) !== 0;
+        const rsv = b0 & 112;
+        const opcode = b0 & 15;
+        const masked = (b1 & 128) !== 0;
+        const lenCode = b1 & 127;
         const rsv1 = (rsv & 64) !== 0;
         const unexpectedRsv = rsv & 48;
         if (unexpectedRsv !== 0) {
@@ -1261,30 +1315,43 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
         if (lenCode <= 125) {
           payloadLen = lenCode;
         } else if (lenCode === 126) {
-          const ext = await reader.readExactly(2);
-          if (ext === null) break;
-          payloadLen = (ext[0]! << 8) | ext[1]!;
+          if (end - pos >= 2) {
+            payloadLen = (buf[pos]! << 8) | buf[pos + 1]!;
+            pos += 2;
+          } else {
+            if (!(await readIntoScratch(hdrScratch, 2))) break;
+            payloadLen = (hdrScratch[0]! << 8) | hdrScratch[1]!;
+          }
           if (payloadLen < 126) {
             await this.#failProtocol(1002, 'Non-minimal 16-bit payload length encoding');
             break;
           }
         } else {
           // 8-byte length
-          const ext = await reader.readExactly(8);
-          if (ext === null) break;
-          if (ext[0]! & 128) {
+          let extBuf: Uint8Array;
+          let extOff: number;
+          if (end - pos >= 8) {
+            extBuf = buf;
+            extOff = pos;
+            pos += 8;
+          } else {
+            if (!(await readIntoScratch(hdrScratch, 8))) break;
+            extBuf = hdrScratch;
+            extOff = 0;
+          }
+          if (extBuf[extOff]! & 128) {
             await this.#failProtocol(1009, 'Payload length most-significant bit is set');
             break;
           }
           payloadLen =
-            ext[0]! * 72057594037927940 +
-            ext[1]! * 281474976710656 +
-            ext[2]! * 1099511627776 +
-            ext[3]! * 4294967296 +
-            ext[4]! * 16777216 +
-            ext[5]! * 65536 +
-            ext[6]! * 256 +
-            ext[7]!;
+            extBuf[extOff]! * 72057594037927940 +
+            extBuf[extOff + 1]! * 281474976710656 +
+            extBuf[extOff + 2]! * 1099511627776 +
+            extBuf[extOff + 3]! * 4294967296 +
+            extBuf[extOff + 4]! * 16777216 +
+            extBuf[extOff + 5]! * 65536 +
+            extBuf[extOff + 6]! * 256 +
+            extBuf[extOff + 7]!;
           if (payloadLen <= 65535) {
             await this.#failProtocol(1002, 'Non-minimal 64-bit payload length encoding');
             break;
@@ -1302,12 +1369,46 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
         // Read mask key
         let maskKey: Uint8Array | null = null;
         if (masked) {
-          maskKey = await reader.readExactly(4);
-          if (maskKey === null) break;
+          if (end - pos >= 4) {
+            maskScratch[0] = buf[pos]!;
+            maskScratch[1] = buf[pos + 1]!;
+            maskScratch[2] = buf[pos + 2]!;
+            maskScratch[3] = buf[pos + 3]!;
+            pos += 4;
+          } else {
+            if (!(await readIntoScratch(maskScratch, 4))) break;
+          }
+          maskKey = maskScratch;
         }
         // Read payload
-        const payload = payloadLen > 0 ? await reader.readExactly(payloadLen) : new Uint8Array(0);
-        if (payload === null) break;
+        let payload: Uint8Array;
+        if (payloadLen === 0) {
+          payload = EMPTY_BYTES;
+        } else if (end - pos >= payloadLen) {
+          payload = buf.slice(pos, pos + payloadLen);
+          pos += payloadLen;
+        } else {
+          payload = new Uint8Array(payloadLen);
+          let off = 0;
+          const avail = end - pos;
+          if (avail > 0) {
+            payload.set(buf.subarray(pos, end), 0);
+            off = avail;
+            pos = 0;
+            end = 0;
+          }
+          while (off < payloadLen) {
+            if (!(await fillChunk())) {
+              off = -1;
+              break;
+            }
+            const take = Math.min(end - pos, payloadLen - off);
+            payload.set(buf.subarray(pos, pos + take), off);
+            pos += take;
+            off += take;
+          }
+          if (off < payloadLen) break;
+        }
         // Unmask
         if (maskKey !== null) maskInPlace(payload, maskKey);
         // ── Dispatch by opcode ──────────────────────────────────────────────
@@ -1336,7 +1437,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
             }
             if (payload.byteLength > 2) {
               try {
-                reason = new TextDecoder('utf-8', { fatal: true }).decode(payload.subarray(2));
+                reason = UTF8_FATAL_DECODER.decode(payload.subarray(2));
               } catch {
                 await this.#failProtocol(1007, 'Invalid UTF-8 in WebSocket close reason');
                 break;
@@ -1446,7 +1547,7 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
           if (msgOpcode === OP_TEXT) {
             let text: string;
             try {
-              text = new TextDecoder('utf-8', { fatal: true }).decode(assembled);
+              text = UTF8_FATAL_DECODER.decode(assembled);
             } catch {
               await this.#failProtocol(1007, 'Invalid UTF-8 in text message');
               break;
@@ -1486,11 +1587,14 @@ export class WebSocketConnection extends EventTarget implements ConnectionTakeov
   }
   #deliverMessage(msg: WebSocketMessage): void {
     const hasMessageListener = this.#messageListeners.size > 0;
-    let origin = '';
-    try {
-      origin = new URL(this.#url).origin;
-    } catch {}
-    const e = new MessageEvent('message', { data: msg.data, origin });
+    if (this.#origin === null) {
+      try {
+        this.#origin = this.#url ? new URL(this.#url).origin : '';
+      } catch {
+        this.#origin = '';
+      }
+    }
+    const e = new MessageEvent('message', { data: msg.data, origin: this.#origin });
     this.dispatchEvent(e);
     if (this.#onceMessageListeners.size > 0) {
       for (const [cb, onceCaps] of this.#onceMessageListeners) {

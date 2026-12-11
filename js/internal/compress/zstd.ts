@@ -78,6 +78,22 @@ const zstdSymbols = {
     parameters: ['buffer', 'usize', 'buffer', 'usize', 'i32'],
     result: 'usize',
   },
+  ZSTD_compressCCtx: {
+    parameters: ['pointer', 'buffer', 'usize', 'buffer', 'usize', 'i32'],
+    result: 'usize',
+  },
+  ZSTD_decompressDCtx: {
+    parameters: ['pointer', 'buffer', 'usize', 'buffer', 'usize'],
+    result: 'usize',
+  },
+  ZSTD_getFrameContentSize: {
+    parameters: ['buffer', 'usize'],
+    result: 'u64',
+  },
+  ZSTD_findFrameCompressedSize: {
+    parameters: ['buffer', 'usize'],
+    result: 'usize',
+  },
   ZSTD_isError: {
     parameters: ['usize'],
     result: 'u32',
@@ -192,19 +208,58 @@ function checkZstd(lib: ZstdLibrary, code: bigint, op: string): bigint {
  *
  * @internal
  */
+const ZSTD_CONTENTSIZE_UNKNOWN = 0xffffffffffffffffn;
+const ZSTD_CONTENTSIZE_ERROR = 0xfffffffffffffffen;
+// Cap single-shot preallocation so a malicious frame header claiming gigabytes
+// on a tiny corrupt input falls back to bounded streaming instead of OOMing.
+const ZSTD_MAX_ONESHOT_ALLOC = 64 * 1024 * 1024;
+
+let _oneShotCCtx: object | null = null;
+let _oneShotDCtx: object | null = null;
+
+function getOneShotCCtx(lib: ZstdLibrary): object {
+  if (_oneShotCCtx === null) {
+    const ctx = lib.symbols.ZSTD_createCCtx();
+    if (!ctx) throw new Error('ZSTD_createCCtx failed');
+    _oneShotCCtx = ctx;
+    return ctx;
+  }
+  return _oneShotCCtx;
+}
+
+function getOneShotDCtx(lib: ZstdLibrary): object {
+  if (_oneShotDCtx === null) {
+    const ctx = lib.symbols.ZSTD_createDCtx();
+    if (!ctx) throw new Error('ZSTD_createDCtx failed');
+    _oneShotDCtx = ctx;
+    return ctx;
+  }
+  return _oneShotDCtx;
+}
+
 export function zstdCompress(data: ByteInput, opts?: ZstdCompressionOptions): Uint8Array {
   const lib = requireZstd();
   const u8 = toU8(data);
   const bound = Number(lib.symbols.ZSTD_compressBound(u8.byteLength));
   const out = new Uint8Array(bound);
-  const written = checkZstd(
-    lib,
-    BigInt(
-      lib.symbols.ZSTD_compress(out, bound, u8, u8.byteLength, opts?.level ?? ZSTD_DEFAULT_LEVEL),
+  const cctx = getOneShotCCtx(lib);
+  const written = Number(
+    checkZstd(
+      lib,
+      BigInt(
+        lib.symbols.ZSTD_compressCCtx(
+          cctx,
+          out,
+          bound,
+          u8,
+          u8.byteLength,
+          opts?.level ?? ZSTD_DEFAULT_LEVEL,
+        ),
+      ),
+      'ZSTD_compressCCtx',
     ),
-    'ZSTD_compress',
   );
-  return out.subarray(0, Number(written)).slice();
+  return written === bound ? out : out.subarray(0, written).slice();
 }
 /**
  * Decompress a complete Zstandard buffer (one or more frames).
@@ -228,12 +283,53 @@ export function zstdCompress(data: ByteInput, opts?: ZstdCompressionOptions): Ui
  *
  * @internal
  */
-export function zstdDecompress(data: ByteInput): Uint8Array {
-  const decoder = new ZstdDecompressor();
-  const parts: Uint8Array[] = [];
-  for (const part of decoder.write(data)) parts.push(part);
-  for (const part of decoder.finish()) parts.push(part);
-  return concat(parts);
+export function zstdDecompress(
+  data: ByteInput,
+  maxOutputBytes: number = Number.MAX_SAFE_INTEGER,
+  limitName: 'maxOutputBytes' | 'expectedOutputBytes' = 'maxOutputBytes',
+): Uint8Array {
+  const lib = requireZstd();
+  const u8 = toU8(data);
+  if (u8.byteLength > 0) {
+    const frameContentSize = BigInt(lib.symbols.ZSTD_getFrameContentSize(u8, u8.byteLength));
+    if (
+      frameContentSize !== ZSTD_CONTENTSIZE_UNKNOWN &&
+      frameContentSize !== ZSTD_CONTENTSIZE_ERROR
+    ) {
+      if (frameContentSize > BigInt(maxOutputBytes)) {
+        throw new RangeError(`Decompressed output exceeds ${limitName} (${maxOutputBytes})`);
+      }
+      const frameCompressedSize = BigInt(
+        lib.symbols.ZSTD_findFrameCompressedSize(u8, u8.byteLength),
+      );
+      if (
+        lib.symbols.ZSTD_isError(frameCompressedSize) === 0 &&
+        Number(frameCompressedSize) === u8.byteLength &&
+        frameContentSize <= BigInt(ZSTD_MAX_ONESHOT_ALLOC)
+      ) {
+        const expected = Number(frameContentSize);
+        const out = new Uint8Array(expected);
+        const dctx = getOneShotDCtx(lib);
+        const written = Number(
+          checkZstd(
+            lib,
+            BigInt(lib.symbols.ZSTD_decompressDCtx(dctx, out, expected, u8, u8.byteLength)),
+            'ZSTD_decompressDCtx',
+          ),
+        );
+        return written === expected ? out : out.subarray(0, written).slice();
+      }
+    }
+  }
+  const decoder = new ZstdDecompressor(maxOutputBytes, limitName);
+  try {
+    const parts: Uint8Array[] = [];
+    for (const part of decoder.write(u8)) parts.push(part);
+    for (const part of decoder.finish()) parts.push(part);
+    return parts.length === 1 ? parts[0]! : concat(parts);
+  } finally {
+    decoder.close();
+  }
 }
 /**
  * Shared streaming machinery for the Zstandard codecs.

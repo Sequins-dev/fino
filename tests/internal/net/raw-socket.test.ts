@@ -7,7 +7,11 @@ import {
   SOCK_STREAM,
   SOL_SOCKET,
   SO_REUSEADDR,
+  createDatagramSendBatch,
+  decodeAddr,
+  encodeAddr,
   type IPv4Address,
+  type IPv6Address,
 } from 'internal:net/raw-socket';
 
 describe('internal:net/raw-socket RawSocket', () => {
@@ -66,5 +70,68 @@ describe('internal:net/raw-socket RawSocket', () => {
     const addr = adopted.getsockname() as IPv4Address;
     t.equal(addr.family, 'ipv4');
     t.ok(addr.port > 0);
+  });
+
+  it('pure-TS encodeAddr/decodeAddr round-trips IPv4 and IPv6 addresses and rejects malformed literals', (t) => {
+    const v4Cases: IPv4Address[] = [
+      { family: 'ipv4', ip: '0.0.0.0', port: 0 },
+      { family: 'ipv4', ip: '127.0.0.1', port: 443 },
+      { family: 'ipv4', ip: '192.168.10.254', port: 65535 },
+    ];
+    for (const addr of v4Cases) {
+      const encoded = encodeAddr(addr);
+      const decoded = decodeAddr(encoded.buf) as IPv4Address;
+      t.deepEqual(decoded, addr);
+    }
+
+    const v6Cases: Array<[IPv6Address, string]> = [
+      [{ family: 'ipv6', ip: '::1', port: 8443 }, '::1'],
+      [{ family: 'ipv6', ip: '::', port: 0 }, '::'],
+      [{ family: 'ipv6', ip: '2001:db8::1', port: 53 }, '2001:db8::1'],
+      [{ family: 'ipv6', ip: 'fe80::1', port: 5353 }, 'fe80::1'],
+    ];
+    for (const [addr, expectedIp] of v6Cases) {
+      const encoded = encodeAddr(addr);
+      const decoded = decodeAddr(encoded.buf) as IPv6Address;
+      t.equal(decoded.family, 'ipv6');
+      t.equal(decoded.ip, expectedIp);
+      t.equal(decoded.port, addr.port);
+    }
+
+    // Strict IPv4 rejection: out-of-range octets, leading zeros, missing octets.
+    t.throws(() => encodeAddr({ family: 'ipv4', ip: '256.0.0.1', port: 80 }));
+    t.throws(() => encodeAddr({ family: 'ipv4', ip: '01.2.3.4', port: 80 }));
+    t.throws(() => encodeAddr({ family: 'ipv4', ip: '1.2.3', port: 80 }));
+    t.throws(() => encodeAddr({ family: 'ipv6', ip: 'not-an-ip', port: 80 }));
+  });
+
+  it('DatagramSendBatch caches destination encodings and sends multiple datagrams across reuses', (t) => {
+    using server = RawSocket.open(AF_INET, SOCK_DGRAM, 0)
+      .setNonblocking()
+      .setsockopt(SOL_SOCKET, SO_REUSEADDR, true)
+      .bind({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+    const bound = server.getsockname() as IPv4Address;
+    using client = RawSocket.open(AF_INET, SOCK_DGRAM, 0).setNonblocking();
+
+    const batch = createDatagramSendBatch(8);
+    t.ok(batch !== null, 'createDatagramSendBatch supported on this platform');
+    if (batch === null) return;
+    const enc = new TextEncoder();
+    const first = batch.send(client.fd, [
+      { data: enc.encode('one'), dest: bound },
+      { data: enc.encode('two'), dest: bound },
+    ]);
+    t.equal(first?.sent, 2);
+
+    const second = batch.send(client.fd, [{ data: enc.encode('three'), dest: bound }]);
+    t.equal(second?.sent, 1);
+
+    const dec = new TextDecoder();
+    const got: string[] = [];
+    for (let attempt = 0; attempt < 50 && got.length < 3; attempt++) {
+      const rec = server.recvfrom(1024);
+      if (typeof rec === 'object') got.push(dec.decode(rec.data));
+    }
+    t.deepEqual(got.sort(), ['one', 'three', 'two']);
   });
 });

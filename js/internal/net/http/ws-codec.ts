@@ -15,11 +15,11 @@
  */
 import { encodeBase64 } from 'fino:bytes';
 import { encodeUtf8 } from 'internal:encoding';
+import { fillPooledRandomBytes } from 'internal:security/random-pool';
 import { digest } from '../../openssl.ts';
 import { _parseHeaders, _parseResponseLine } from '../../../net/http/index.ts';
 import { DOMException } from '../../../globals/encoding.ts';
 import { URL } from '../../../globals/url.ts';
-import { crypto } from '../../../globals/crypto.ts';
 import type { BufferedBytesReader } from '../../stream.ts';
 
 /** Ready state before the handshake completes. */
@@ -102,9 +102,69 @@ export function parseWebSocketUrl(input: string | URL): URL {
   return parsed;
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const _maskScratch = new Uint8Array(4);
+
 /** XOR-mask `data` in-place using a 4-byte RFC 6455 masking key. */
 export function maskInPlace(data: Uint8Array, key: Uint8Array): void {
-  for (let i = 0; i < data.length; i++) {
+  const len = data.byteLength;
+  if (len === 0) return;
+  const k0 = key[0]!;
+  const k1 = key[1]!;
+  const k2 = key[2]!;
+  const k3 = key[3]!;
+  if (len < 16) {
+    for (let i = 0; i < len; i++) {
+      data[i]! ^= key[i & 3]!;
+    }
+    return;
+  }
+  let i = 0;
+  const misalign = (4 - (data.byteOffset & 3)) & 3;
+  while (i < misalign) {
+    data[i]! ^= key[i & 3]!;
+    i++;
+  }
+  let m0: number;
+  let m1: number;
+  let m2: number;
+  let m3: number;
+  switch (i & 3) {
+    case 0:
+      m0 = k0;
+      m1 = k1;
+      m2 = k2;
+      m3 = k3;
+      break;
+    case 1:
+      m0 = k1;
+      m1 = k2;
+      m2 = k3;
+      m3 = k0;
+      break;
+    case 2:
+      m0 = k2;
+      m1 = k3;
+      m2 = k0;
+      m3 = k1;
+      break;
+    default:
+      m0 = k3;
+      m1 = k0;
+      m2 = k1;
+      m3 = k2;
+      break;
+  }
+  const word = IS_LITTLE_ENDIAN
+    ? (m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)) >>> 0
+    : ((m0 << 24) | (m1 << 16) | (m2 << 8) | m3) >>> 0;
+  const u32Count = (len - i) >>> 2;
+  const u32 = new Uint32Array(data.buffer, data.byteOffset + i, u32Count);
+  for (let w = 0; w < u32Count; w++) {
+    u32[w]! ^= word;
+  }
+  i += u32Count << 2;
+  for (; i < len; i++) {
     data[i]! ^= key[i & 3]!;
   }
 }
@@ -162,17 +222,19 @@ export function encodeFrame(
     if (maskKey !== undefined && maskKey.byteLength >= 4) {
       key = maskKey;
     } else {
-      key = new Uint8Array(4);
-      crypto.getRandomValues(key);
+      fillPooledRandomBytes(_maskScratch);
+      key = _maskScratch;
     }
     frame[pos] = key[0]!;
     frame[pos + 1] = key[1]!;
     frame[pos + 2] = key[2]!;
     frame[pos + 3] = key[3]!;
     pos += 4;
-    frame.set(payload, pos);
-    for (let i = 0; i < len; i++) frame[pos + i]! ^= key[i & 3]!;
-  } else {
+    if (len > 0) {
+      frame.set(payload, pos);
+      maskInPlace(frame.subarray(pos), key);
+    }
+  } else if (len > 0) {
     frame.set(payload, pos);
   }
   return frame;
@@ -181,7 +243,7 @@ export function encodeFrame(
 /** Generate a random 16-byte base64-encoded `Sec-WebSocket-Key` value. */
 export function handshakeKey(): string {
   const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
+  fillPooledRandomBytes(bytes);
   return encodeBase64(bytes);
 }
 

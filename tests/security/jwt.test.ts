@@ -840,4 +840,53 @@ describe('fino:security JWT/JWE helpers', () => {
     t.equal(ekErr!.message, 'JWE decryption failed', 'RSA-OAEP error is opaque');
     t.equal(tagErr!.message, ekErr!.message, 'RSA-OAEP and GCM errors are identical');
   });
+
+  it('reuses cached CryptoKeys for repeated Jwk sign/verify while enforcing alg, use, and crit checks every call', async (t) => {
+    if (!cryptoAvailable) {
+      t.ok(true, 'OpenSSL not available; skipping JWT cache test');
+      return;
+    }
+    const sigKey = await generateJwk({
+      kty: 'oct',
+      alg: 'HS256',
+      use: 'sig',
+      kid: 'cache-1',
+      length: 256,
+    });
+    const tokens: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      tokens.push(await jwtSign({ sub: `u-${i}` }, sigKey, { algorithm: 'HS256' }));
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      const verified = await jwtVerify(tokens[i]!, sigKey, { algorithms: ['HS256'] });
+      t.equal(verified.payload.sub, `u-${i}`);
+    }
+
+    // Even after warming the WeakMap cache, verifying a token signed with a different alg must fail against HS256-pinned sigKey.
+    const hs384Token = await jwtSign({ sub: 'bad' }, sigKey, { algorithm: 'HS384' });
+    await t.rejects(() => jwtVerify(hs384Token, sigKey), /algorithm|usage/i);
+
+    // Unsupported crit header must still be rejected before verification.
+    const badHeader = encodeBase64Url(
+      new TextEncoder().encode(JSON.stringify({ alg: 'HS256', crit: ['x-unsupported'] })),
+    );
+    const parts = tokens[0]!.split('.');
+    await t.rejects(
+      () => jwtVerify(`${badHeader}.${parts[1]}.${parts[2]}`, sigKey, { algorithms: ['HS256'] }),
+      /crit/i,
+    );
+
+    // Wrong key use ('enc') must still be rejected.
+    const encKey = await generateJwk({
+      kty: 'oct',
+      alg: 'HS256',
+      use: 'enc',
+      kid: 'cache-enc',
+      length: 256,
+    });
+    await t.rejects(
+      () => jwtVerify(tokens[0]!, encKey, { algorithms: ['HS256'] }),
+      /algorithm|usage/i,
+    );
+  });
 });

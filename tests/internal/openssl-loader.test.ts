@@ -484,13 +484,17 @@ export function dlopen(path) {
     );
   });
 
-  it('clears the OpenSSL error queue before SSL I/O calls and drains trailing errors in getErrorString', async (t) => {
+  it('clears the OpenSSL error queue before handshake/shutdown, lazily on SSL_read/SSL_write, and drains trailing errors in getErrorString', async (t) => {
     await withNativeFixture(
       'js/internal/openssl/ssl.ts',
       mockHeader +
         `
 export const events = [];
 export const errorQueue = [];
+export let readReturn = 4;
+export let writeReturn = 4;
+export function setReadReturn(v) { readReturn = v; }
+export function setWriteReturn(v) { writeReturn = v; }
 export function dlopen() {
   return {
     symbols: {
@@ -518,11 +522,11 @@ export function dlopen() {
       },
       SSL_read: () => {
         events.push('SSL_read');
-        return 4;
+        return readReturn;
       },
       SSL_write: () => {
         events.push('SSL_write');
-        return 4;
+        return writeReturn;
       },
       SSL_shutdown: () => {
         events.push('SSL_shutdown');
@@ -548,13 +552,19 @@ export function dlopen() {
           'SSL_connect',
           'ERR_clear_error',
           'SSL_accept',
-          'ERR_clear_error',
           'SSL_read',
-          'ERR_clear_error',
           'SSL_write',
           'ERR_clear_error',
           'SSL_shutdown',
         ]);
+
+        // Zero returns clear the queue lazily without an eager pre-call FFI transition.
+        ffi.events.length = 0;
+        ffi.setReadReturn(0);
+        ffi.setWriteReturn(0);
+        t.equal(module.sslRead(ssl, buf, 8), 0);
+        t.equal(module.sslWrite(ssl, buf, 8), 0);
+        t.deepEqual(ffi.events, ['SSL_read', 'ERR_clear_error', 'SSL_write', 'ERR_clear_error']);
 
         ffi.events.length = 0;
         ffi.errorQueue.push(101n, 102n, 103n);

@@ -30,7 +30,13 @@ import type { Socket } from 'fino:net/socket';
 import { dial } from 'internal:net/connect';
 import type { TlsSocket } from 'fino:net/tls';
 import { QuicEndpoint, type QuicAddress, type QuicConnection } from 'fino:net/quic';
-import { Request, Response, Headers, buildWireResponse } from 'internal:net/http/wire';
+import {
+  Request,
+  Response,
+  Headers,
+  buildWireRequest,
+  buildWireResponse,
+} from 'internal:net/http/wire';
 import { H1ClientDriver } from 'internal:net/http/h1';
 import { brotliAvailable, createDecompressor } from 'fino:compress';
 import { topic } from 'fino:context/topic';
@@ -160,6 +166,8 @@ export class HttpRedirectError extends TypeError {
 /** Normalized request descriptor executed by `HttpTransport.send()`. */
 export interface HttpTransportRequest {
   url: string;
+  /** Optional already-parsed URL matching `url` to avoid redundant URL parsing. */
+  parsedUrl?: URL | undefined;
   method: string;
   headers: Headers;
   body?: unknown;
@@ -292,9 +300,13 @@ function setTransportResponseMetadata(
   Object.defineProperty(response, TRANSPORT_RESPONSE_METADATA, { value: metadata });
 }
 
+const _topicFetchStart = topic(otelRuntimeTopic('fetch', 'request', 'start'));
+const _topicFetchEnd = topic(otelRuntimeTopic('fetch', 'request', 'end'));
+const _topicFetchError = topic(otelRuntimeTopic('fetch', 'request', 'error'));
+
 /** Parse and validate that `url` uses `http:` or `https:`. */
-export function parseHttpUrl(url: string, context = 'fetch'): URL {
-  const parsed = new URL(url);
+export function parseHttpUrl(url: string | URL, context = 'fetch'): URL {
+  const parsed = url instanceof URL ? url : new URL(url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new TypeError(`${context}: non-HTTP/S URL is not allowed: '${parsed.href}'`);
   }
@@ -302,8 +314,8 @@ export function parseHttpUrl(url: string, context = 'fetch'): URL {
 }
 
 /** Throw `TypeError` if `url` targets a WHATWG blocked port. */
-export function assertAllowedPort(url: string, context = 'fetch'): void {
-  const parsed = new URL(url);
+export function assertAllowedPort(url: string | URL, context = 'fetch'): void {
+  const parsed = url instanceof URL ? url : new URL(url);
   if (parsed.port === '') return;
   const port = Number(parsed.port);
   if (BLOCKED_HTTP_PORTS.has(port)) {
@@ -318,7 +330,7 @@ export function assertAllowedPort(url: string, context = 'fetch'): void {
 export function computeReferrerHeader(
   referrer: string | undefined,
   policy: string | undefined,
-  requestUrl: string,
+  requestUrl: string | URL,
 ): string | null {
   if (referrer === 'no-referrer') return null;
   const effectivePolicy = policy ?? 'strict-origin-when-cross-origin';
@@ -327,7 +339,7 @@ export function computeReferrerHeader(
   if (!effectiveReferrer || effectivePolicy === 'no-referrer') return null;
   try {
     const refUrl = new URL(effectiveReferrer);
-    const reqUrl = new URL(requestUrl);
+    const reqUrl = requestUrl instanceof URL ? requestUrl : new URL(requestUrl);
     const sameOrigin = refUrl.origin === reqUrl.origin;
     const isHttps = reqUrl.protocol === 'https:';
     const refIsHttps = refUrl.protocol === 'https:';
@@ -688,22 +700,91 @@ function trackH3Body(
   };
 }
 
-function outgoingH3Request(url: string, options: H3RequestOptions): Request {
-  const request = new Request(url, {
-    method: options.method,
-    headers: options.headers,
-    body: options.body != null ? (options.body as any) : undefined,
-    duplex: 'half',
-  } as any);
-  if (options.bypassRequestHeaderGuard) preserveGuardedHeaders(request, options.headers);
-  appendTrustedHeaders(request, options.trustedHeaders);
-  if (!request.headers.has('accept-encoding')) {
-    request._appendTrustedHeader(
-      'accept-encoding',
-      brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate',
-    );
+function buildOutgoingRequest(
+  url: string,
+  parsed: URL,
+  method: string,
+  headers: Headers,
+  body: unknown,
+  options: {
+    trailers?: Headers | (() => Headers | Promise<Headers>) | undefined;
+    trustedHeaders?: Record<string, string> | undefined;
+    bypassRequestHeaderGuard?: boolean | undefined;
+  },
+  signal: MinimalAbortSignal | null,
+  extraHeaders?: {
+    host?: string;
+    connection?: string;
+    acceptEncoding?: string;
+  },
+): Request {
+  if (body == null && options.trailers === undefined) {
+    const reqHeaders = new Headers(headers);
+    if (!options.bypassRequestHeaderGuard) reqHeaders._setGuard('request');
+    if (extraHeaders?.host !== undefined && !reqHeaders.has('host')) {
+      reqHeaders._appendTrusted('host', extraHeaders.host);
+    }
+    if (extraHeaders?.acceptEncoding !== undefined && !reqHeaders.has('accept-encoding')) {
+      reqHeaders._appendTrusted('accept-encoding', extraHeaders.acceptEncoding);
+    }
+    if (extraHeaders?.connection !== undefined && !headers.has('connection')) {
+      reqHeaders._appendTrusted('connection', extraHeaders.connection);
+    }
+    if (options.trustedHeaders !== undefined) {
+      for (const [name, value] of Object.entries(options.trustedHeaders)) {
+        if (!reqHeaders.has(name)) reqHeaders._appendTrusted(name.toLowerCase(), value);
+      }
+    }
+    return buildWireRequest({
+      version: '',
+      method,
+      url,
+      path: parsed.pathname,
+      headers: reqHeaders,
+      body: null,
+      signal: (signal ?? undefined) as any,
+    });
   }
-  return request;
+  const reqHeaders = new Headers(headers);
+  const outReq = new Request(url, {
+    method,
+    headers: reqHeaders,
+    body: body != null ? (abortableUpload(body, signal) as any) : undefined,
+    trailers: options.trailers ?? undefined,
+    duplex: 'half',
+    signal,
+  } as any);
+  if (options.bypassRequestHeaderGuard) preserveGuardedHeaders(outReq, headers);
+  if (extraHeaders?.host !== undefined && !outReq.headers.has('host')) {
+    outReq._appendTrustedHeader('host', extraHeaders.host);
+  }
+  if (extraHeaders?.acceptEncoding !== undefined && !outReq.headers.has('accept-encoding')) {
+    outReq._appendTrustedHeader('accept-encoding', extraHeaders.acceptEncoding);
+  }
+  appendTrustedHeaders(outReq, options.trustedHeaders);
+  if (extraHeaders?.connection !== undefined && !headers.has('connection')) {
+    outReq._appendTrustedHeader('connection', extraHeaders.connection);
+  }
+  return outReq;
+}
+
+function outgoingH3Request(url: string, parsed: URL, options: H3RequestOptions): Request {
+  return buildOutgoingRequest(
+    url,
+    parsed,
+    options.method,
+    options.headers,
+    options.body,
+    {
+      trailers: options.trailers,
+      trustedHeaders: options.trustedHeaders,
+      bypassRequestHeaderGuard: options.bypassRequestHeaderGuard,
+    },
+    null,
+    {
+      acceptEncoding: brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate',
+    },
+  );
 }
 
 function buildFinalResponse(
@@ -756,8 +837,9 @@ function buildFinalResponse(
     if (metadata !== null) setTransportResponseMetadata(finalResponse, metadata);
     return finalResponse;
   }
-  const responseHeaders = new Headers(headers);
-  const encoding = (responseHeaders.get('content-encoding') || '').trim().toLowerCase();
+  const rawEncoding = decompress ? headers.get('content-encoding') : null;
+  const encoding = rawEncoding ? rawEncoding.trim().toLowerCase() : '';
+  let responseHeaders = headers;
   let bodyIterable: AsyncIterable<Uint8Array> = rawBody as unknown as AsyncIterable<Uint8Array>;
   if (decompress && encoding && encoding !== 'identity') {
     let decompressor;
@@ -771,6 +853,7 @@ function buildFinalResponse(
       decompressor = createDecompressor({ format: 'brotli' });
     }
     if (decompressor) {
+      responseHeaders = new Headers(headers);
       bodyIterable = decompressor.transform(rawBody as unknown as AsyncIterable<Uint8Array>);
       responseHeaders.delete('content-encoding');
       responseHeaders.delete('content-length');
@@ -916,7 +999,7 @@ export class HttpTransport {
       entry.session.close();
     } catch {}
     try {
-      void entry.conn.close().catch(() => {});
+      await entry.conn.close();
     } catch {}
     try {
       await entry.endpoint.close();
@@ -929,8 +1012,7 @@ export class HttpTransport {
     if (entry.retired && entry.inflight === 0) void this.#closeH3Connection(entry);
   }
 
-  #processAltSvc(url: string, response: Response): void {
-    const parsed = parseHttpUrl(url);
+  #processAltSvc(parsed: URL, response: Response): void {
     if (parsed.protocol !== 'https:') return;
     const header = response.headers.get('alt-svc');
     if (header === null) return;
@@ -1038,8 +1120,12 @@ export class HttpTransport {
       });
   }
 
-  async #singleFetchH3(url: string, route: H3Route, options: H3RequestOptions): Promise<Response> {
-    const parsed = parseHttpUrl(url);
+  async #singleFetchH3(
+    url: string,
+    parsed: URL,
+    route: H3Route,
+    options: H3RequestOptions,
+  ): Promise<Response> {
     const quic = h3QuicOptions(parsed, options.tls, options.quic);
     for (let attempt = 0; ; attempt++) {
       const { conn: entry, created } = await this.#acquireH3(
@@ -1060,7 +1146,7 @@ export class HttpTransport {
       try {
         const h3Headers: Array<[string, string]> = [
           [':authority', parsed.host],
-          ...multiplexedHeaderFields(outgoingH3Request(url, options)),
+          ...multiplexedHeaderFields(outgoingH3Request(url, parsed, options)),
         ];
         const response = await entry.session.request(url, {
           method: options.method,
@@ -1110,6 +1196,7 @@ export class HttpTransport {
 
   async #singleHop(
     url: string,
+    parsed: URL,
     method: string,
     headers: Headers,
     body: unknown,
@@ -1134,7 +1221,6 @@ export class HttpTransport {
     sock: Socket | TlsSocket | null;
     lease: H1Lease | null;
   }> {
-    const parsed = parseHttpUrl(url, options.context);
     const isHttps = parsed.protocol === 'https:';
     const hostname = parsed.hostname;
     const portStr = parsed.port;
@@ -1165,6 +1251,7 @@ export class HttpTransport {
       try {
         const response = await this.#singleFetchH3(
           url,
+          parsed,
           { alt: pinnedAlt, poolSlot: options.poolSlot, pinned: true },
           h3Options,
         );
@@ -1190,6 +1277,7 @@ export class HttpTransport {
       try {
         const response = await this.#singleFetchH3(
           url,
+          parsed,
           { alt, poolSlot: options.poolSlot, pinned: false },
           h3Options,
         );
@@ -1206,16 +1294,7 @@ export class HttpTransport {
     if (options.protocol !== 'http/1.1' && isHttps && h2Available) {
       const poolEntry = this.#h2Pool.get(effectivePoolKey);
       if (poolEntry) {
-        const outReq = new Request(url, {
-          method,
-          headers: new Headers(headers),
-          body: body != null ? (abortableUpload(body, signal) as any) : undefined,
-          trailers: options.trailers ?? undefined,
-          duplex: 'half',
-          signal,
-        } as any);
-        if (options.bypassRequestHeaderGuard) preserveGuardedHeaders(outReq, headers);
-        appendTrustedHeaders(outReq, options.trustedHeaders);
+        const outReq = buildOutgoingRequest(url, parsed, method, headers, body, options, signal);
         const response = await poolEntry.send(outReq);
         return { response, sock: null, lease: null };
       }
@@ -1225,27 +1304,11 @@ export class HttpTransport {
     if (options.poolSlot !== undefined && options.protocol !== 'h2') {
       const lease = this.#acquireH1(effectivePoolKey);
       if (lease !== null) {
-        const reqHeaders = new Headers(headers);
-        if (!reqHeaders.has('host')) {
-          reqHeaders.set('host', isDefaultPort ? hostname : `${hostname}:${portStr}`);
-        }
-        if (!reqHeaders.has('accept-encoding')) {
-          reqHeaders.set(
-            'accept-encoding',
-            brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate',
-          );
-        }
-        const outReq = new Request(url, {
-          method,
-          headers: reqHeaders,
-          body: body != null ? (abortableUpload(body, signal) as any) : undefined,
-          trailers: options.trailers ?? undefined,
-          duplex: 'half',
-          signal,
-        } as any);
-        if (options.bypassRequestHeaderGuard) preserveGuardedHeaders(outReq, headers);
-        appendTrustedHeaders(outReq, options.trustedHeaders);
-        if (!headers.has('connection')) outReq._appendTrustedHeader('connection', 'keep-alive');
+        const outReq = buildOutgoingRequest(url, parsed, method, headers, body, options, signal, {
+          host: isDefaultPort ? hostname : `${hostname}:${portStr}`,
+          acceptEncoding: brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate',
+          connection: 'keep-alive',
+        });
         try {
           const response = await this.#h1Driver.send(
             outReq,
@@ -1331,16 +1394,7 @@ export class HttpTransport {
           liveness: sock,
         });
         this.#h2Pool.add(effectivePoolKey, entry);
-        const outReq = new Request(url, {
-          method,
-          headers: new Headers(headers),
-          body: body != null ? (abortableUpload(body, signal) as any) : undefined,
-          trailers: options.trailers ?? undefined,
-          duplex: 'half',
-          signal,
-        } as any);
-        if (options.bypassRequestHeaderGuard) preserveGuardedHeaders(outReq, headers);
-        appendTrustedHeaders(outReq, options.trustedHeaders);
+        const outReq = buildOutgoingRequest(url, parsed, method, headers, body, options, signal);
         let response: Response;
         try {
           response = await entry.send(outReq);
@@ -1357,29 +1411,11 @@ export class HttpTransport {
       }
 
       // ---- Build request with auto-injected Host ---------------------------
-      const reqHeaders = new Headers(headers);
-      if (!reqHeaders.has('host')) {
-        reqHeaders.set('host', isDefaultPort ? hostname : `${hostname}:${portStr}`);
-      }
-      if (options.poolSlot === undefined && !reqHeaders.has('connection')) {
-        reqHeaders.set('connection', 'close');
-      }
-      if (!reqHeaders.has('accept-encoding')) {
-        reqHeaders.set('accept-encoding', brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate');
-      }
-      const outReq = new Request(url, {
-        method,
-        headers: reqHeaders,
-        body: body != null ? (abortableUpload(body, signal) as any) : undefined,
-        trailers: options.trailers ?? undefined,
-        duplex: 'half',
-        signal,
-      } as any);
-      if (options.bypassRequestHeaderGuard) preserveGuardedHeaders(outReq, headers);
-      appendTrustedHeaders(outReq, options.trustedHeaders);
-      if (options.poolSlot !== undefined && !headers.has('connection')) {
-        outReq._appendTrustedHeader('connection', 'keep-alive');
-      }
+      const outReq = buildOutgoingRequest(url, parsed, method, headers, body, options, signal, {
+        host: isDefaultPort ? hostname : `${hostname}:${portStr}`,
+        acceptEncoding: brotliAvailable ? 'gzip, deflate, br' : 'gzip, deflate',
+        connection: options.poolSlot !== undefined ? 'keep-alive' : 'close',
+      });
 
       // ---- Send + parse via H1 driver --------------------------------------
       const response = await this.#h1Driver.send(outReq, reader, writer, { signal });
@@ -1442,38 +1478,40 @@ export class HttpTransport {
     if (signal?.aborted) throw signal.reason;
 
     let currentUrl = request.url;
+    let currentParsed: URL = request.parsedUrl ?? new URL(currentUrl);
     let currentMethod = request.method;
     let currentHeaders = request.headers;
     let currentBody: unknown = request.body ?? null;
     const currentTrailers = request.trailers;
     let redirected = false;
-    let currentOrigin: string | null = null;
+    let currentOrigin: string | null = currentParsed.origin;
     const requestId = `${context}-${++transportRequestSeq}`;
-    try {
-      currentOrigin = new URL(currentUrl).origin;
-    } catch {}
 
     const altSvcEnabled =
       request.lookup === undefined && (request.altSvc ?? request.poolSlot === undefined);
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      if (enforceAllowedPorts) assertAllowedPort(currentUrl, context);
-      topic(otelRuntimeTopic('fetch', 'request', 'start')).publish(
-        otelRuntimeEvent('fetch', 'request', 'start', {
-          requestId,
-          hop,
-          method: currentMethod,
-          url: currentUrl,
-          headers: currentHeaders,
-          timeUnixNano: Date.now() * 1e6,
-        }),
-      );
+      if (enforceAllowedPorts) assertAllowedPort(currentParsed, context);
+      currentParsed = parseHttpUrl(currentParsed, context);
+      if (_topicFetchStart.hasSubscribers) {
+        _topicFetchStart.publish(
+          otelRuntimeEvent('fetch', 'request', 'start', {
+            requestId,
+            hop,
+            method: currentMethod,
+            url: currentUrl,
+            headers: currentHeaders,
+            timeUnixNano: Date.now() * 1e6,
+          }),
+        );
+      }
       let response: Response;
       let sock: Socket | TlsSocket | null;
       let lease: H1Lease | null;
       try {
         ({ response, sock, lease } = await this.#singleHop(
           currentUrl,
+          currentParsed,
           currentMethod,
           currentHeaders,
           currentBody,
@@ -1495,37 +1533,41 @@ export class HttpTransport {
           },
         ));
       } catch (error) {
-        topic(otelRuntimeTopic('fetch', 'request', 'error')).publish(
-          otelRuntimeEvent('fetch', 'request', 'error', {
-            requestId,
-            hop,
-            method: currentMethod,
-            url: currentUrl,
-            error,
-            timeUnixNano: Date.now() * 1e6,
-          }),
-        );
+        if (_topicFetchError.hasSubscribers) {
+          _topicFetchError.publish(
+            otelRuntimeEvent('fetch', 'request', 'error', {
+              requestId,
+              hop,
+              method: currentMethod,
+              url: currentUrl,
+              error,
+              timeUnixNano: Date.now() * 1e6,
+            }),
+          );
+        }
         throw error;
       }
 
       const status = response.status;
-      this.#processAltSvc(currentUrl, response);
+      this.#processAltSvc(currentParsed, response);
 
       // ---- Redirect handling -----------------------------------------------
       if (isRedirectStatus(status)) {
         if (redirect === 'manual') {
           if (lease !== null) lease.release(false);
           else closeSocket(sock);
-          topic(otelRuntimeTopic('fetch', 'request', 'end')).publish(
-            otelRuntimeEvent('fetch', 'request', 'end', {
-              requestId,
-              hop,
-              method: currentMethod,
-              url: currentUrl,
-              statusCode: 0,
-              timeUnixNano: Date.now() * 1e6,
-            }),
-          );
+          if (_topicFetchEnd.hasSubscribers) {
+            _topicFetchEnd.publish(
+              otelRuntimeEvent('fetch', 'request', 'end', {
+                requestId,
+                hop,
+                method: currentMethod,
+                url: currentUrl,
+                statusCode: 0,
+                timeUnixNano: Date.now() * 1e6,
+              }),
+            );
+          }
           return buildWireResponse({
             version: response.version,
             status: 0,
@@ -1540,17 +1582,19 @@ export class HttpTransport {
           if (lease !== null) lease.release(false);
           else closeSocket(sock);
           const err = new HttpRedirectError(`${context}: redirect response with status ${status}`);
-          topic(otelRuntimeTopic('fetch', 'request', 'error')).publish(
-            otelRuntimeEvent('fetch', 'request', 'error', {
-              requestId,
-              hop,
-              method: currentMethod,
-              url: currentUrl,
-              error: err,
-              statusCode: status,
-              timeUnixNano: Date.now() * 1e6,
-            }),
-          );
+          if (_topicFetchError.hasSubscribers) {
+            _topicFetchError.publish(
+              otelRuntimeEvent('fetch', 'request', 'error', {
+                requestId,
+                hop,
+                method: currentMethod,
+                url: currentUrl,
+                error: err,
+                statusCode: status,
+                timeUnixNano: Date.now() * 1e6,
+              }),
+            );
+          }
           throw err;
         }
         const location = response.headers.get('location');
@@ -1572,22 +1616,19 @@ export class HttpTransport {
         if (hop >= maxRedirects) {
           throw new HttpRedirectError(`${context}: too many redirects`);
         }
-        let resolvedUrl: string;
+        let nextParsed: URL;
         try {
-          resolvedUrl = new URL(location, currentUrl).href;
+          nextParsed = new URL(location, currentUrl);
         } catch {
           throw new HttpRedirectError(`${context}: invalid Location header: '${location}'`);
         }
-        const redirectProtocol = new URL(resolvedUrl).protocol;
-        if (redirectProtocol !== 'http:' && redirectProtocol !== 'https:') {
+        const resolvedUrl = nextParsed.href;
+        if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
           throw new HttpRedirectError(
             `${context}: redirect to non-HTTP/S URL is not allowed: '${resolvedUrl}'`,
           );
         }
-        let newOrigin: string | null = null;
-        try {
-          newOrigin = new URL(resolvedUrl).origin;
-        } catch {}
+        const newOrigin: string | null = nextParsed.origin;
         const nextHeaders = new Headers(currentHeaders);
         if (newOrigin && currentOrigin && newOrigin !== currentOrigin) {
           nextHeaders.delete('authorization');
@@ -1613,6 +1654,7 @@ export class HttpTransport {
           }
         }
         currentUrl = resolvedUrl;
+        currentParsed = nextParsed;
         currentHeaders = nextHeaders;
         currentOrigin = newOrigin;
         redirected = true;

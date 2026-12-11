@@ -55,6 +55,8 @@ import {
   buildNvArray,
   buildSettingsArray,
 } from './bindings.ts';
+import { NvArena } from 'internal:ffi/marshal';
+import { RingQueue } from 'internal:collections/ring-queue';
 // Offsets into nghttp2_goaway, after its 16-byte nghttp2_frame_hd.
 const GOAWAY_LAST_STREAM_ID = 16;
 const GOAWAY_ERROR_CODE = 20;
@@ -235,7 +237,7 @@ export class Nghttp2Session {
    * the byte counts here and drains them after `nghttp2_session_mem_recv2`
    * returns, letting nghttp2 emit the appropriate WINDOW_UPDATE frames.
    */
-  #pendingConsumedData: Array<[number, number]> = [];
+  #pendingConsumedData = new RingQueue<[number, number]>();
   #closed = false;
   /**
    * Number of native nghttp2 calls currently on the stack. nghttp2 invokes JS
@@ -248,6 +250,10 @@ export class Nghttp2Session {
   #freePending = false;
   // Shared nghttp2_data_provider2 struct (16 bytes) - held alive for submit calls.
   #dpBuf!: Uint8Array;
+  #dpPtr: ArrayBuffer | null = null;
+  #nvArena = new NvArena();
+  #flushPtrBuf = new ArrayBuffer(8);
+  #flushPtr = Pointer.of(this.#flushPtrBuf) as ArrayBuffer;
   readonly #cb: H2StreamCallbacks;
   /**
    * Internal constructor used after a native session handle is allocated.
@@ -346,6 +352,7 @@ export class Nghttp2Session {
       }
       sessionCreated = true;
       session.#installDataProvider();
+      session.#dpPtr = Pointer.of(session.#dpBuf) as ArrayBuffer;
       return session;
     } catch (err) {
       session.#closed = true;
@@ -626,17 +633,13 @@ export class Nghttp2Session {
    */
   flush(): Uint8Array | null {
     if (this.#closed) return null;
-    const outPtrHandle = new ArrayBuffer(8);
     this.#nativeDepth++;
     try {
-      const nBytes = sym!.nghttp2_session_mem_send2(
-        this.#sessionHandle,
-        Pointer.of(outPtrHandle),
-      ) as number;
+      const nBytes = sym!.nghttp2_session_mem_send2(this.#sessionHandle, this.#flushPtr) as number;
       // A callback may have closed the session; the output buffer belongs to
       // it and is released with it, so copy before the deferred free runs.
       if (nBytes <= 0) return null;
-      return Pointer.copyFrom(outPtrHandle, nBytes) as Uint8Array;
+      return Pointer.copyFrom(this.#flushPtrBuf, nBytes) as Uint8Array;
     } finally {
       this.#leaveNative();
     }
@@ -715,12 +718,12 @@ export class Nghttp2Session {
    */
   submitResponse(streamId: number, headers: Array<[string, string]>, hasBody: boolean): void {
     this.#assertOpen('submitResponse');
-    const { buf, nv } = buildNvArray(headers);
-    const dpPtr = hasBody ? Pointer.of(this.#dpBuf) : null;
+    const { ptr, nv } = this.#nvArena.pack(headers);
+    const dpPtr = hasBody ? this.#dpPtr : null;
     const rc = sym!.nghttp2_submit_response2(
       this.#sessionHandle,
       streamId,
-      Pointer.of(buf),
+      ptr,
       nv,
       dpPtr,
     ) as number;
@@ -741,12 +744,12 @@ export class Nghttp2Session {
    */
   submitRequest(headers: Array<[string, string]>, hasBody: boolean): number {
     this.#assertOpen('submitRequest');
-    const { buf, nv } = buildNvArray(headers);
-    const dpPtr = hasBody ? Pointer.of(this.#dpBuf) : null;
+    const { ptr, nv } = this.#nvArena.pack(headers);
+    const dpPtr = hasBody ? this.#dpPtr : null;
     const streamId = sym!.nghttp2_submit_request2(
       this.#sessionHandle,
       null,
-      Pointer.of(buf),
+      ptr,
       nv,
       dpPtr,
       null,
@@ -768,13 +771,8 @@ export class Nghttp2Session {
    */
   submitTrailer(streamId: number, trailers: Array<[string, string]>): void {
     this.#assertOpen('submitTrailer');
-    const { buf, nv } = buildNvArray(trailers);
-    const rc = sym!.nghttp2_submit_trailer(
-      this.#sessionHandle,
-      streamId,
-      Pointer.of(buf),
-      nv,
-    ) as number;
+    const { ptr, nv } = this.#nvArena.pack(trailers);
+    const rc = sym!.nghttp2_submit_trailer(this.#sessionHandle, streamId, ptr, nv) as number;
     if (rc !== 0) throw new Error(`nghttp2_submit_trailer failed: ${rc}`);
   }
   /**
@@ -943,7 +941,7 @@ export class Nghttp2Session {
     }
     this.#streamDataWaiters.clear();
     this.#streamDataSlots.clear();
-    this.#pendingConsumedData.length = 0;
+    this.#pendingConsumedData.clear();
   }
   /** Leave one native call and run a free deferred by `close()`. */
   #leaveNative(): void {

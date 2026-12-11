@@ -15,6 +15,7 @@ import { lib as socketLib } from 'internal:io/socket';
 import { readErrno } from 'internal:io/platform';
 import { os } from 'internal:process';
 import { encodeUtf8, decodeUtf8 } from 'internal:encoding';
+import { formatIPv6, parseIpv6 } from './address.ts';
 import * as loop from '../runtime/loop.ts';
 // ---------------------------------------------------------------------------
 // Types
@@ -499,11 +500,48 @@ function readFamily(view: DataView): number {
   return isDarwin ? view.getUint8(1) : view.getUint16(0, true);
 }
 /**
+ * Parse a strict dotted-quad IPv4 literal (no leading zeros, octets 0..255,
+ * matching POSIX `inet_pton(AF_INET)`) directly into `out[offset..offset+3]`.
+ */
+function writeStrictIpv4Bytes(ip: string, out: Uint8Array, offset: number): boolean {
+  const len = ip.length;
+  if (len < 7 || len > 15) return false;
+  let pos = 0;
+  for (let part = 0; part < 4; part++) {
+    if (pos >= len) return false;
+    const c0 = ip.charCodeAt(pos) - 48;
+    if (c0 < 0 || c0 > 9) return false;
+    let val = c0;
+    let digits = 1;
+    pos++;
+    while (pos < len) {
+      const ch = ip.charCodeAt(pos);
+      if (ch === 46) break;
+      const d = ch - 48;
+      if (d < 0 || d > 9) return false;
+      if (digits === 1 && val === 0) return false; // reject leading zeros
+      val = val * 10 + d;
+      digits++;
+      if (digits > 3 || val > 255) return false;
+      pos++;
+    }
+    out[offset + part] = val;
+    if (part < 3) {
+      if (pos >= len || ip.charCodeAt(pos) !== 46) return false;
+      pos++;
+    } else if (pos !== len) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Encode a JS socket address into a native `sockaddr` buffer and byte length.
  *
- * Throws when IP literals fail `inet_pton`, Unix socket paths exceed the native
- * limit, or the address family is unknown. The returned buffer is ready for
- * `bind`, `connect`, or `sendto`.
+ * Uses pure-TS IPv4/IPv6 encoding (matching `inet_pton` syntax rules without
+ * per-call libc FFI). Throws when IP literals are invalid, Unix socket paths
+ * exceed the native limit, or the address family is unknown.
  *
  * ```ts no_run
  * const { buf, len } = encodeAddr({ family: 'ipv4', ip: '127.0.0.1', port: 80 });
@@ -520,10 +558,9 @@ export function encodeAddr(addr: Address): {
     // port is big-endian at offset 2
     view.setUint16(2, addr.port & 65535, false);
     // parse IP into the 4-byte in_addr field at offset 4
-    const addrBuf = new ArrayBuffer(4);
-    const rc = lib.symbols.inet_pton(AF_INET, cstr(addr.ip), addrBuf);
-    if (rc !== 1) throw new Error(`invalid IPv4 address: '${addr.ip}'`);
-    new Uint8Array(buf, 4, 4).set(new Uint8Array(addrBuf));
+    if (!writeStrictIpv4Bytes(addr.ip, new Uint8Array(buf), 4)) {
+      throw new Error(`invalid IPv4 address: '${addr.ip}'`);
+    }
     return {
       buf,
       len: SOCKADDR_IN_SIZE,
@@ -535,10 +572,12 @@ export function encodeAddr(addr: Address): {
     view.setUint16(2, addr.port & 65535, false);
     // flowinfo at offset 4 (4 bytes, zeroed)
     // sin6_addr at offset 8 (16 bytes)
-    const addrBuf = new ArrayBuffer(16);
-    const rc = lib.symbols.inet_pton(AF_INET6, cstr(addr.ip), addrBuf);
-    if (rc !== 1) throw new Error(`invalid IPv6 address: '${addr.ip}'`);
-    new Uint8Array(buf, 8, 16).set(new Uint8Array(addrBuf));
+    if (addr.ip.includes('[') || addr.ip.includes(']') || addr.ip.includes('%')) {
+      throw new Error(`invalid IPv6 address: '${addr.ip}'`);
+    }
+    const parsed = parseIpv6(addr.ip);
+    if (parsed === null) throw new Error(`invalid IPv6 address: '${addr.ip}'`);
+    new Uint8Array(buf, 8, 16).set(parsed);
     view.setUint32(24, addr.scopeId ?? 0, true);
     return {
       buf,
@@ -578,7 +617,8 @@ export function encodeAddr(addr: Address): {
  * Decode a sockaddr ArrayBuffer into a JS address object.
  *
  * Unknown native address families return `{ family: 'unknown(n)' }` instead of
- * throwing. IP addresses are formatted via `inet_ntop`.
+ * throwing. IPv4 and IPv6 addresses are formatted in pure TypeScript without
+ * per-packet `inet_ntop` FFI.
  *
  * ```ts no_run
  * const addr = decodeAddr(sockaddrBuffer);
@@ -590,10 +630,8 @@ export function decodeAddr(buf: ArrayBuffer): Address | UnknownAddress {
   const family = readFamily(view);
   if (family === AF_INET) {
     const port = view.getUint16(2, false);
-    const addrBuf = buf.slice(4, 8);
-    const strBuf = new ArrayBuffer(INET_ADDRSTRLEN);
-    lib.symbols.inet_ntop(AF_INET, addrBuf, strBuf, INET_ADDRSTRLEN);
-    const ip = decodeUtf8(new Uint8Array(strBuf).subarray(0, nullTermIdx(strBuf)));
+    const u8 = new Uint8Array(buf);
+    const ip = `${u8[4]}.${u8[5]}.${u8[6]}.${u8[7]}`;
     return {
       family: 'ipv4',
       ip,
@@ -601,10 +639,7 @@ export function decodeAddr(buf: ArrayBuffer): Address | UnknownAddress {
     };
   } else if (family === AF_INET6) {
     const port = view.getUint16(2, false);
-    const addrBuf = buf.slice(8, 24);
-    const strBuf = new ArrayBuffer(INET6_ADDRSTRLEN);
-    lib.symbols.inet_ntop(AF_INET6, addrBuf, strBuf, INET6_ADDRSTRLEN);
-    const ip = decodeUtf8(new Uint8Array(strBuf).subarray(0, nullTermIdx(strBuf)));
+    const ip = formatIPv6(new Uint8Array(buf, 8, 16));
     return {
       family: 'ipv6',
       ip,
@@ -623,11 +658,6 @@ export function decodeAddr(buf: ArrayBuffer): Address | UnknownAddress {
   } else {
     return { family: `unknown(${family})` };
   }
-}
-function nullTermIdx(buf: ArrayBuffer): number {
-  const bytes = new Uint8Array(buf);
-  const idx = bytes.indexOf(0);
-  return idx >= 0 ? idx : bytes.length;
 }
 /** Type guard narrowing a decoded address to a recognized `Address`. @internal */
 export function isKnownAddress(addr: Address | UnknownAddress): addr is Address {
@@ -1296,6 +1326,224 @@ export interface DatagramRecvBatch {
   recvRawEach(fd: number, callback: RecvmsgBatchRawCallback, flags?: number): number;
 }
 /**
+ * Reusable batch UDP datagram sender.
+ *
+ * Pre-allocates the native `mmsghdr`/`msghdr_x` vector, `iovec` table, control
+ * buffers, and a bounded encoded-`sockaddr` cache so steady-state UDP TX
+ * batches (such as QUIC packet bursts) perform zero per-packet struct or
+ * sockaddr allocations.
+ *
+ * @internal
+ */
+export interface DatagramSendBatch {
+  send(
+    fd: number,
+    packets: SendmsgBatchPacket[],
+    flags?: number,
+  ): { sent: number; errno: number | null } | null;
+}
+
+interface CachedSockaddr {
+  buf: ArrayBuffer;
+  addr: bigint;
+  len: number;
+}
+
+const MAX_SEND_ADDR_CACHE = 32;
+
+class ReusableDatagramSendBatch implements DatagramSendBatch {
+  #capacity: number;
+  #stride: number;
+  #hdrOffset: number;
+  #msgvec!: ArrayBuffer;
+  #msgView!: DataView;
+  #iovBuf!: ArrayBuffer;
+  #iovView!: DataView;
+  #iovBaseAddr!: bigint;
+  #controlBuf!: ArrayBuffer;
+  #controlView!: DataView;
+  #controlBaseAddr!: bigint;
+  #addrCache = new Map<string, CachedSockaddr>();
+  #lastFamily: string = '';
+  #lastIp: string = '';
+  #lastPort: number = -1;
+  #lastScopeId: number = -1;
+  #lastPath: string = '';
+  #lastCached: CachedSockaddr | null = null;
+  readonly #isDarwin: boolean;
+
+  constructor(initialCapacity: number, darwinMode: boolean) {
+    this.#isDarwin = darwinMode;
+    this.#stride = darwinMode ? MSGHDR_X_SIZE : MMSGHDR_SIZE;
+    this.#hdrOffset = darwinMode ? 0 : MMSG_HDR;
+    this.#capacity = 0;
+    this.#grow(Math.max(16, initialCapacity));
+  }
+
+  #grow(minCapacity: number): void {
+    if (minCapacity <= this.#capacity) return;
+    let nextCap = Math.max(16, this.#capacity);
+    while (nextCap < minCapacity) nextCap *= 2;
+    this.#capacity = nextCap;
+    this.#msgvec = new ArrayBuffer(this.#stride * nextCap);
+    this.#msgView = new DataView(this.#msgvec);
+    this.#iovBuf = new ArrayBuffer(IOVEC_SIZE * nextCap);
+    this.#iovView = new DataView(this.#iovBuf);
+    this.#iovBaseAddr = Pointer.addr(this.#iovBuf) as bigint;
+    this.#controlBuf = new ArrayBuffer(CMSG_SPACE * nextCap);
+    this.#controlView = new DataView(this.#controlBuf);
+    this.#controlBaseAddr = Pointer.addr(this.#controlBuf) as bigint;
+    for (let i = 0; i < nextCap; i++) {
+      const base = i * this.#stride + this.#hdrOffset;
+      const iovAddr = this.#iovBaseAddr + BigInt(i * IOVEC_SIZE);
+      this.#msgView.setBigUint64(base + MSG_IOV, iovAddr, true);
+      writeSize(this.#msgView, base + MSG_IOVLEN, 1);
+      this.#msgView.setInt32(base + MSG_FLAGS, 0, true);
+    }
+  }
+
+  #resolveSockaddr(dest: Address): CachedSockaddr {
+    if (dest.family === 'ipv4') {
+      if (
+        this.#lastCached !== null &&
+        this.#lastFamily === 'ipv4' &&
+        this.#lastPort === dest.port &&
+        this.#lastIp === dest.ip
+      ) {
+        return this.#lastCached;
+      }
+      const key = `4:${dest.ip}:${dest.port}`;
+      let entry = this.#addrCache.get(key);
+      if (entry === undefined) {
+        const { buf, len } = encodeAddr(dest);
+        entry = { buf, addr: Pointer.addr(buf) as bigint, len };
+        this.#cacheAddr(key, entry);
+      }
+      this.#lastFamily = 'ipv4';
+      this.#lastIp = dest.ip;
+      this.#lastPort = dest.port;
+      this.#lastCached = entry;
+      return entry;
+    }
+    if (dest.family === 'ipv6') {
+      const scopeId = dest.scopeId ?? 0;
+      if (
+        this.#lastCached !== null &&
+        this.#lastFamily === 'ipv6' &&
+        this.#lastPort === dest.port &&
+        this.#lastScopeId === scopeId &&
+        this.#lastIp === dest.ip
+      ) {
+        return this.#lastCached;
+      }
+      const key = `6:${dest.ip}:${dest.port}:${scopeId}`;
+      let entry = this.#addrCache.get(key);
+      if (entry === undefined) {
+        const { buf, len } = encodeAddr(dest);
+        entry = { buf, addr: Pointer.addr(buf) as bigint, len };
+        this.#cacheAddr(key, entry);
+      }
+      this.#lastFamily = 'ipv6';
+      this.#lastIp = dest.ip;
+      this.#lastPort = dest.port;
+      this.#lastScopeId = scopeId;
+      this.#lastCached = entry;
+      return entry;
+    }
+    if (this.#lastCached !== null && this.#lastFamily === 'unix' && this.#lastPath === dest.path) {
+      return this.#lastCached;
+    }
+    const key = `u:${dest.path}`;
+    let entry = this.#addrCache.get(key);
+    if (entry === undefined) {
+      const { buf, len } = encodeAddr(dest);
+      entry = { buf, addr: Pointer.addr(buf) as bigint, len };
+      this.#cacheAddr(key, entry);
+    }
+    this.#lastFamily = 'unix';
+    this.#lastPath = dest.path;
+    this.#lastCached = entry;
+    return entry;
+  }
+
+  #cacheAddr(key: string, entry: CachedSockaddr): void {
+    if (this.#addrCache.size >= MAX_SEND_ADDR_CACHE) {
+      const oldest = this.#addrCache.keys().next().value;
+      if (oldest !== undefined) this.#addrCache.delete(oldest);
+    }
+    this.#addrCache.set(key, entry);
+  }
+
+  send(
+    fd: number,
+    packets: SendmsgBatchPacket[],
+    flags: number = 0,
+  ): { sent: number; errno: number | null } | null {
+    const count = packets.length;
+    if (count === 0) return { sent: 0, errno: null };
+    const fn = this.#isDarwin ? (lib.symbols as any).sendmsg_x : (lib.symbols as any).sendmmsg;
+    if (typeof fn !== 'function') return null;
+    this.#grow(count);
+    const msg = this.#msgView;
+    const iov = this.#iovView;
+    const control = this.#controlView;
+    const stride = this.#stride;
+    const hdrOffset = this.#hdrOffset;
+    const darwin = this.#isDarwin;
+    for (let i = 0; i < count; i++) {
+      const packet = packets[i]!;
+      const data = packet.data;
+      const byteLen = data.byteLength;
+      const cachedAddr = this.#resolveSockaddr(packet.dest);
+      const iovOff = i * IOVEC_SIZE;
+      iov.setBigUint64(iovOff + IOVEC_BASE, Pointer.addr(data) as bigint, true);
+      iov.setBigUint64(iovOff + IOVEC_LEN, BigInt(byteLen), true);
+      const base = i * stride + hdrOffset;
+      msg.setBigUint64(base + MSG_NAME, cachedAddr.addr, true);
+      msg.setUint32(base + MSG_NAMELEN, cachedAddr.len, true);
+      if (darwin) {
+        msg.setBigUint64(base + MSGHDR_X_DATALEN, BigInt(byteLen), true);
+      }
+      if (packet.ecn !== undefined) {
+        const cOff = i * CMSG_SPACE;
+        const family = packet.dest.family === 'ipv6' ? IPPROTO_IPV6 : IPPROTO_IP;
+        const type = packet.dest.family === 'ipv6' ? IPV6_TCLASS : IP_TOS;
+        writeSize(control, cOff + CMSG_LEN, CMSG_DATA + CMSG_DATA_LEN);
+        control.setInt32(cOff + CMSG_LEVEL, family, true);
+        control.setInt32(cOff + CMSG_TYPE, type, true);
+        control.setInt32(cOff + CMSG_DATA, packet.ecn & 3, true);
+        msg.setBigUint64(base + MSG_CONTROL, this.#controlBaseAddr + BigInt(cOff), true);
+        writeSize(msg, base + MSG_CONTROLLEN, CMSG_SPACE);
+      } else {
+        msg.setBigUint64(base + MSG_CONTROL, 0n, true);
+        writeSize(msg, base + MSG_CONTROLLEN, 0);
+      }
+    }
+    const rc = Number(fn(fd, this.#msgvec, count, flags));
+    if (rc < 0) return { sent: 0, errno: -getErrno() };
+    return { sent: rc, errno: null };
+  }
+}
+
+/**
+ * Create a reusable batch UDP sender for the current platform, or `null` when
+ * the platform has no batch-send primitive.
+ *
+ * @internal
+ */
+export function createDatagramSendBatch(maxPackets: number = 64): DatagramSendBatch | null {
+  if (isDarwin && typeof (lib.symbols as any).sendmsg_x === 'function') {
+    return new ReusableDatagramSendBatch(maxPackets, true);
+  }
+  if (isLinux && typeof (lib.symbols as any).sendmmsg === 'function') {
+    return new ReusableDatagramSendBatch(maxPackets, false);
+  }
+  return null;
+}
+
+let _defaultSendBatch: DatagramSendBatch | null | undefined = undefined;
+
+/**
  * Send a batch of UDP datagrams with the platform batch-send primitive.
  *
  * Linux uses `sendmmsg(2)`. macOS uses Darwin `sendmsg_x`. Returns `null` on
@@ -1311,131 +1559,14 @@ export function sendmmsgBatch(
   sent: number;
   errno: number | null;
 } | null {
-  if (packets.length === 0)
-    return isLinux || isDarwin
-      ? {
-          sent: 0,
-          errno: null,
-        }
-      : null;
-  if (isDarwin) return sendmsgXBatch(fd, packets, flags);
-  if (!isLinux) return null;
-  const fn = (lib.symbols as any).sendmmsg;
-  if (typeof fn !== 'function') return null;
-  const msgvec = new ArrayBuffer(MMSGHDR_SIZE * packets.length);
-  const msg = new DataView(msgvec);
-  const addrs: ArrayBuffer[] = [];
-  const iovs: ArrayBuffer[] = [];
-  const controls: ArrayBuffer[] = [];
-  const datas: Uint8Array[] = [];
-  for (let i = 0; i < packets.length; i++) {
-    const packet = packets[i]!;
-    const data = packet.data instanceof ArrayBuffer ? new Uint8Array(packet.data) : packet.data;
-    const { buf: addrBuf, len: addrLen } = encodeAddr(packet.dest);
-    const iovBuf = new ArrayBuffer(IOVEC_SIZE);
-    const iov = new DataView(iovBuf);
-    const base = i * MMSGHDR_SIZE + MMSG_HDR;
-    addrs.push(addrBuf);
-    iovs.push(iovBuf);
-    datas.push(data);
-    writePtrValue(iov, IOVEC_BASE, data);
-    iov.setBigUint64(IOVEC_LEN, BigInt(data.byteLength), true);
-    writePtrValue(msg, base + MSG_NAME, addrBuf);
-    msg.setUint32(base + MSG_NAMELEN, addrLen, true);
-    writePtrValue(msg, base + MSG_IOV, iovBuf);
-    writeSize(msg, base + MSG_IOVLEN, 1);
-    msg.setInt32(base + MSG_FLAGS, 0, true);
-    if (packet.ecn !== undefined) {
-      const controlBuf = new ArrayBuffer(CMSG_SPACE);
-      const control = new DataView(controlBuf);
-      const cmsgLen = CMSG_DATA + CMSG_DATA_LEN;
-      const family = packet.dest.family === 'ipv6' ? IPPROTO_IPV6 : IPPROTO_IP;
-      const type = packet.dest.family === 'ipv6' ? IPV6_TCLASS : IP_TOS;
-      writeSize(control, CMSG_LEN, cmsgLen);
-      control.setInt32(CMSG_LEVEL, family, true);
-      control.setInt32(CMSG_TYPE, type, true);
-      control.setInt32(CMSG_DATA, packet.ecn & 3, true);
-      controls.push(controlBuf);
-      writePtrValue(msg, base + MSG_CONTROL, controlBuf);
-      writeSize(msg, base + MSG_CONTROLLEN, CMSG_SPACE);
-    } else {
-      writePtrValue(msg, base + MSG_CONTROL, null);
-      writeSize(msg, base + MSG_CONTROLLEN, 0);
-    }
+  if (packets.length === 0) {
+    return isLinux || isDarwin ? { sent: 0, errno: null } : null;
   }
-  const rc = Number(fn(fd, msgvec, packets.length, flags));
-  if (rc < 0)
-    return {
-      sent: 0,
-      errno: -getErrno(),
-    };
-  return {
-    sent: rc,
-    errno: null,
-  };
-}
-function sendmsgXBatch(
-  fd: number,
-  packets: SendmsgBatchPacket[],
-  flags: number,
-): {
-  sent: number;
-  errno: number | null;
-} | null {
-  const fn = (lib.symbols as any).sendmsg_x;
-  if (typeof fn !== 'function') return null;
-  const msgvec = new ArrayBuffer(MSGHDR_X_SIZE * packets.length);
-  const msg = new DataView(msgvec);
-  const addrs: ArrayBuffer[] = [];
-  const iovs: ArrayBuffer[] = [];
-  const controls: ArrayBuffer[] = [];
-  const datas: Uint8Array[] = [];
-  for (let i = 0; i < packets.length; i++) {
-    const packet = packets[i]!;
-    const data = packet.data instanceof ArrayBuffer ? new Uint8Array(packet.data) : packet.data;
-    const { buf: addrBuf, len: addrLen } = encodeAddr(packet.dest);
-    const iovBuf = new ArrayBuffer(IOVEC_SIZE);
-    const iov = new DataView(iovBuf);
-    const base = i * MSGHDR_X_SIZE;
-    addrs.push(addrBuf);
-    iovs.push(iovBuf);
-    datas.push(data);
-    writePtrValue(iov, IOVEC_BASE, data);
-    iov.setBigUint64(IOVEC_LEN, BigInt(data.byteLength), true);
-    writePtrValue(msg, base + MSG_NAME, addrBuf);
-    msg.setUint32(base + MSG_NAMELEN, addrLen, true);
-    writePtrValue(msg, base + MSG_IOV, iovBuf);
-    writeSize(msg, base + MSG_IOVLEN, 1);
-    msg.setInt32(base + MSG_FLAGS, 0, true);
-    msg.setBigUint64(base + MSGHDR_X_DATALEN, BigInt(data.byteLength), true);
-    if (packet.ecn !== undefined) {
-      const controlBuf = new ArrayBuffer(CMSG_SPACE);
-      const control = new DataView(controlBuf);
-      const cmsgLen = CMSG_DATA + CMSG_DATA_LEN;
-      const family = packet.dest.family === 'ipv6' ? IPPROTO_IPV6 : IPPROTO_IP;
-      const type = packet.dest.family === 'ipv6' ? IPV6_TCLASS : IP_TOS;
-      writeSize(control, CMSG_LEN, cmsgLen);
-      control.setInt32(CMSG_LEVEL, family, true);
-      control.setInt32(CMSG_TYPE, type, true);
-      control.setInt32(CMSG_DATA, packet.ecn & 3, true);
-      controls.push(controlBuf);
-      writePtrValue(msg, base + MSG_CONTROL, controlBuf);
-      writeSize(msg, base + MSG_CONTROLLEN, CMSG_SPACE);
-    } else {
-      writePtrValue(msg, base + MSG_CONTROL, null);
-      writeSize(msg, base + MSG_CONTROLLEN, 0);
-    }
+  if (_defaultSendBatch === undefined) {
+    _defaultSendBatch = createDatagramSendBatch(64);
   }
-  const rc = Number(fn(fd, msgvec, packets.length, flags));
-  if (rc < 0)
-    return {
-      sent: 0,
-      errno: -getErrno(),
-    };
-  return {
-    sent: rc,
-    errno: null,
-  };
+  if (_defaultSendBatch === null) return null;
+  return _defaultSendBatch.send(fd, packets, flags);
 }
 /**
  * Receive a datagram (UDP). Returns `{ data, addr }` or null on EAGAIN.
