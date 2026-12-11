@@ -1,9 +1,7 @@
 {
   "benchmarks/database/sqlite.bench.ts": 2,
-  "benchmarks/ffi.bench.ts": 2,
   "benchmarks/internal/globals/webstreams.bench.ts": 3,
-  "benchmarks/net/http/app.bench.ts": 12,
-  "benchmarks/net/http/eventsource.bench.ts": 1,
+  "benchmarks/net/http/app.bench.ts": 6,
   "benchmarks/net/http/index.bench.ts": 1,
   "benchmarks/net/quic-loopback-transfer.bench.ts": 2,
   "benchmarks/net/quic.bench.ts": 1,
