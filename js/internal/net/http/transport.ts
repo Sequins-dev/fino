@@ -746,12 +746,6 @@ function buildOutgoingRequest(
     });
   }
   const reqHeaders = new Headers(headers);
-  if (extraHeaders?.host !== undefined && !reqHeaders.has('host')) {
-    reqHeaders.set('host', extraHeaders.host);
-  }
-  if (extraHeaders?.acceptEncoding !== undefined && !reqHeaders.has('accept-encoding')) {
-    reqHeaders.set('accept-encoding', extraHeaders.acceptEncoding);
-  }
   const outReq = new Request(url, {
     method,
     headers: reqHeaders,
@@ -761,6 +755,12 @@ function buildOutgoingRequest(
     signal,
   } as any);
   if (options.bypassRequestHeaderGuard) preserveGuardedHeaders(outReq, headers);
+  if (extraHeaders?.host !== undefined && !outReq.headers.has('host')) {
+    outReq._appendTrustedHeader('host', extraHeaders.host);
+  }
+  if (extraHeaders?.acceptEncoding !== undefined && !outReq.headers.has('accept-encoding')) {
+    outReq._appendTrustedHeader('accept-encoding', extraHeaders.acceptEncoding);
+  }
   appendTrustedHeaders(outReq, options.trustedHeaders);
   if (extraHeaders?.connection !== undefined && !headers.has('connection')) {
     outReq._appendTrustedHeader('connection', extraHeaders.connection);
@@ -936,7 +936,6 @@ export class HttpTransport {
   readonly #h1Pool: ConnectionPool<H1PoolEntry>;
   readonly #h2Pool = new H2ConnectionPool();
   readonly #h3Pool: ConnectionPool<H3PoolConnection>;
-  readonly #clientQuicEndpoints = new Map<'ipv4' | 'ipv6', QuicEndpoint>();
   readonly #altSvc = new AltSvcCache();
   readonly #closingH3 = new WeakSet<H3PoolConnection>();
   readonly #h3HandshakeTimeoutMs: number | null;
@@ -993,22 +992,6 @@ export class HttpTransport {
     };
   }
 
-  #getClientQuicEndpoint(family: 'ipv4' | 'ipv6'): QuicEndpoint {
-    let endpoint = this.#clientQuicEndpoints.get(family);
-    if (endpoint === undefined) {
-      endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
-      this.#clientQuicEndpoints.set(family, endpoint);
-    }
-    return endpoint;
-  }
-
-  async #closeSharedQuicEndpoints(): Promise<void> {
-    if (this.#clientQuicEndpoints.size === 0) return;
-    const endpoints = [...this.#clientQuicEndpoints.values()];
-    this.#clientQuicEndpoints.clear();
-    await Promise.all(endpoints.map((ep) => ep.close().catch(() => {})));
-  }
-
   async #closeH3Connection(entry: H3PoolConnection): Promise<void> {
     if (this.#closingH3.has(entry)) return;
     this.#closingH3.add(entry);
@@ -1018,16 +1001,9 @@ export class HttpTransport {
     try {
       await entry.conn.close();
     } catch {}
-    // Close non-shared endpoints (e.g. test-injected ones); shared endpoints
-    // are owned by HttpTransport and closed on HttpTransport.close()/resetH3Pool().
-    if (
-      entry.endpoint !== this.#clientQuicEndpoints.get('ipv4') &&
-      entry.endpoint !== this.#clientQuicEndpoints.get('ipv6')
-    ) {
-      try {
-        await entry.endpoint.close();
-      } catch {}
-    }
+    try {
+      await entry.endpoint.close();
+    } catch {}
   }
 
   #h3Settled(entry: H3PoolConnection): void {
@@ -1067,7 +1043,9 @@ export class HttpTransport {
     const establish = async (signal: AbortSource): Promise<H3PoolConnection> => {
       const address = await resolveQuicAddress(host, port);
       if (signal.aborted) throw signal.reason;
-      const endpoint = this.#getClientQuicEndpoint(address.family === 'ipv6' ? 'ipv6' : 'ipv4');
+      const endpoint = new QuicEndpoint({ alpnProtocols: ['h3'] });
+      const stop = () => void endpoint.close().catch(() => {});
+      signal.addEventListener('abort', stop, { once: true });
       let conn: QuicConnection | null = null;
       let stage = `connect ${address.ip}:${address.port}`;
       try {
@@ -1082,13 +1060,8 @@ export class HttpTransport {
           ...quic,
           address,
           alpnProtocols: ['h3'],
-          signal,
           ...(connection !== undefined ? { connection } : {}),
         } as never);
-        if (signal.aborted) {
-          void conn.close().catch(() => {});
-          throw signal.reason;
-        }
         stage = 'create h3 session';
         const session = await H3ClientSession.create(conn, { origin: parsed.origin });
         const now = performance.now();
@@ -1107,12 +1080,12 @@ export class HttpTransport {
         conn.addEventListener('close', () => void this.#h3Pool.evict(key, entry), { once: true });
         return entry;
       } catch (error) {
-        if (conn !== null) {
-          try {
-            await conn.close();
-          } catch {}
-        }
+        try {
+          await endpoint.close();
+        } catch {}
         throw describeQuicClose(error, conn, stage);
+      } finally {
+        signal.removeEventListener('abort', stop);
       }
     };
     return withDeadline(establish, {
@@ -1785,7 +1758,6 @@ export class HttpTransport {
   async close(): Promise<void> {
     this.#altSvc.clear();
     await Promise.all([this.#h1Pool.closeAll(), this.#h2Pool.closeAll(), this.#h3Pool.closeAll()]);
-    await this.#closeSharedQuicEndpoints();
   }
 
   /** Dispose asynchronously, closing all pooled connections. */
@@ -1844,7 +1816,6 @@ export class HttpTransport {
   /** Close and clear all H3 pool entries. */
   async resetH3Pool(): Promise<void> {
     await this.#h3Pool.closeAll();
-    await this.#closeSharedQuicEndpoints();
   }
 
   /** Whether the Alt-Svc cache holds a usable h3 alternative for `origin`. */
