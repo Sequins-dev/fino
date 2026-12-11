@@ -275,7 +275,7 @@ export async function verifyWebhookRequest(
     );
   }
   if (options.replay !== undefined) {
-    const expiresAt = nowMs + tolerance * 1e3;
+    const expiresAt = Math.max(nowMs + tolerance * 1e3, (timestamp + tolerance + 1) * 1e3);
     if (!(await claimReplay(options.replay, id, expiresAt - nowMs))) {
       throw new WebhookVerificationError(
         'replay_detected',

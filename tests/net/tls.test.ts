@@ -6,7 +6,7 @@
  */
 import { describe, it } from 'fino:test/test';
 import { serveHttp } from 'fino:net/http/server';
-import { TlsReader, TlsSocket, TlsWriter } from 'fino:net/tls';
+import { createTlsServerContext, TlsReader, TlsSocket, TlsWriter } from 'fino:net/tls';
 import * as sock from 'fino:net/socket';
 import * as openssl from 'internal:openssl';
 import { Response as HttpResponse } from '../../js/net/http/index.ts';
@@ -27,6 +27,8 @@ const skipAlpn =
   (!tlsAvailable || !h2Available) && 'requires OpenSSL + libnghttp2 ALPN server support';
 const CERT_PATH = new URL('./fixtures/test.crt', import.meta.url).pathname;
 const KEY_PATH = new URL('./fixtures/test.key', import.meta.url).pathname;
+const IP_CERT_PATH = new URL('./fixtures/ip-127.crt', import.meta.url).pathname;
+const IP_KEY_PATH = new URL('./fixtures/ip-127.key', import.meta.url).pathname;
 const encodeUtf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decodeUtf8 = (b: ArrayBuffer | ArrayBufferView): string => new TextDecoder().decode(b);
 async function readAll(reader: AsyncIterable<Uint8Array>): Promise<string> {
@@ -469,6 +471,168 @@ describe('TlsSocket', () => {
       await server.close();
     }
   });
+  it(
+    'mTLS clientAuth request marks clients without certificates as unauthorized',
+    { skip },
+    async (t) => {
+      const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+      const { ctx, callbacks } = createTlsServerContext({
+        cert: CERT_PATH,
+        key: KEY_PATH,
+        ca: CERT_PATH,
+        clientAuth: 'request',
+      });
+      try {
+        // 1. Client connects without a client certificate -> authorized must be false.
+        const serverNoCert = (async () => {
+          const accepted = await listener.accept();
+          if (accepted === null) throw new Error('expected client connection');
+          const serverTls = await TlsSocket.accept(accepted.fd, ctx);
+          try {
+            return serverTls.getPeerInfo();
+          } finally {
+            serverTls.close();
+          }
+        })();
+        const clientNoCert = await TlsSocket.connect(listener.address, {
+          hostname: 'localhost',
+          ca: CERT_PATH,
+        });
+        const noCertPeer = await serverNoCert;
+        clientNoCert.close();
+        t.equal(noCertPeer.peerCertificate, null, 'no client certificate was presented');
+        t.equal(
+          noCertPeer.authorized,
+          false,
+          'missing client certificate is never treated as authorized',
+        );
+
+        // 2. Client connects with a trusted client certificate -> authorized is true.
+        const serverWithCert = (async () => {
+          const accepted = await listener.accept();
+          if (accepted === null) throw new Error('expected client connection');
+          const serverTls = await TlsSocket.accept(accepted.fd, ctx);
+          try {
+            return serverTls.getPeerInfo();
+          } finally {
+            serverTls.close();
+          }
+        })();
+        const clientWithCert = await TlsSocket.connect(listener.address, {
+          hostname: 'localhost',
+          ca: CERT_PATH,
+          cert: CERT_PATH,
+          key: KEY_PATH,
+        });
+        const withCertPeer = await serverWithCert;
+        clientWithCert.close();
+        t.ok(withCertPeer.peerCertificate instanceof Uint8Array, 'client certificate is present');
+        t.equal(withCertPeer.authorized, true, 'valid client certificate is authorized');
+      } finally {
+        listener.close();
+        for (const cb of callbacks) (cb as { close?: () => void }).close?.();
+        openssl.sslCtxFree(ctx);
+      }
+    },
+  );
+  it(
+    'getPeerInfo().authorized is false when peer verification is disabled',
+    { skip },
+    async (t) => {
+      const server = serveHttp(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: CERT_PATH, key: KEY_PATH },
+        },
+        () => new HttpResponse('ok'),
+      );
+      let tls: TlsSocket | null = null;
+      try {
+        tls = await TlsSocket.connect(
+          { family: 'ipv4', ip: '127.0.0.1', port: server.port },
+          { hostname: 'localhost', rejectUnauthorized: false },
+        );
+        const info = tls.getPeerInfo();
+        t.ok(info.peerCertificate instanceof Uint8Array, 'server certificate is visible');
+        t.equal(info.authorized, false, 'authorized is false when rejectUnauthorized is false');
+      } finally {
+        tls?.close();
+        await server.close();
+      }
+    },
+  );
+  it(
+    'TlsSocket.upgrade requires hostname unless rejectUnauthorized is false and rejects control bytes',
+    { skip },
+    async (t) => {
+      const listener = Socket.listen({ family: 'ipv4', ip: '127.0.0.1', port: 0 });
+      const acceptDone = (async () => {
+        const peer = await listener.accept();
+        peer?.close();
+      })();
+      let raw: Socket | null = null;
+      try {
+        raw = await Socket.connect(listener.address);
+        await t.rejects(
+          () => TlsSocket.upgrade(raw!),
+          TypeError,
+          'upgrade without hostname rejects when verification is enabled',
+        );
+        await t.rejects(
+          () => TlsSocket.upgrade(raw!, { hostname: 'localhost\0.evil.test' }),
+          TypeError,
+          'upgrade rejects NUL byte in hostname before handshake',
+        );
+        await t.rejects(
+          () => TlsSocket.upgrade(raw!, { hostname: 'localhost\r\n' }),
+          TypeError,
+          'upgrade rejects CRLF control bytes in hostname before handshake',
+        );
+      } finally {
+        raw?.close();
+        listener.close();
+        await acceptDone.catch(() => {});
+      }
+    },
+  );
+  it(
+    'verifies IP literal certificates via iPAddress SAN and rejects mismatched IPs',
+    { skip },
+    async (t) => {
+      const server = serveHttp(
+        {
+          port: 0,
+          hostname: '127.0.0.1',
+          tls: { cert: IP_CERT_PATH, key: IP_KEY_PATH },
+        },
+        () => new HttpResponse('ip-ok'),
+      );
+      let matched: TlsSocket | null = null;
+      try {
+        matched = await TlsSocket.connect(
+          { family: 'ipv4', ip: '127.0.0.1', port: server.port },
+          { hostname: '127.0.0.1', ca: IP_CERT_PATH },
+        );
+        t.equal(matched.getPeerInfo().authorized, true, 'matching IP SAN certificate verifies');
+        matched.close();
+        matched = null;
+
+        await t.rejects(
+          () =>
+            TlsSocket.connect(
+              { family: 'ipv4', ip: '127.0.0.1', port: server.port },
+              { hostname: '127.0.0.2', ca: IP_CERT_PATH },
+            ),
+          /TLS handshake failed|certificate|verify/i,
+          'mismatched IP literal is rejected',
+        );
+      } finally {
+        matched?.close();
+        await server.close();
+      }
+    },
+  );
   it('rejects partial client certificate options before connecting', { skip }, async (t) => {
     await t.rejects(
       () =>

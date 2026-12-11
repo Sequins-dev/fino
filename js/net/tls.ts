@@ -564,6 +564,7 @@ export class TlsSocket extends Socket {
   #ssl: object;
   #sslCtx: object | null;
   #negotiatedProtocol: string | null;
+  #peerVerificationEnabled: boolean;
   #tlsClosed = false;
   /**
    * The one view of `#ssl` and the descriptor lent to this socket's methods
@@ -582,10 +583,17 @@ export class TlsSocket extends Socket {
    * const tls = new TlsSocket(fd, remoteAddr, ssl, sslCtx);
    * ```
    */
-  constructor(fd: number, remoteAddr: Address | null, ssl: object, sslCtx: object | null) {
+  constructor(
+    fd: number,
+    remoteAddr: Address | null,
+    ssl: object,
+    sslCtx: object | null,
+    peerVerificationEnabled = true,
+  ) {
     super(fd, remoteAddr, null);
     this.#ssl = ssl;
     this.#sslCtx = sslCtx;
+    this.#peerVerificationEnabled = peerVerificationEnabled;
     const lender = this;
     this.#session = Object.freeze({
       get ssl(): object | null {
@@ -644,10 +652,11 @@ export class TlsSocket extends Socket {
    */
   getPeerInfo(): TlsPeerInfo {
     const verify = this.getVerifyResult();
+    const peerCertificate = this.getPeerCertificate();
     return {
-      peerCertificate: this.getPeerCertificate(),
+      peerCertificate,
       verify,
-      authorized: verify.code === 0,
+      authorized: this.#peerVerificationEnabled && peerCertificate !== null && verify.code === 0,
     };
   }
   /**
@@ -743,6 +752,11 @@ export class TlsSocket extends Socket {
     _checkTlsAvailable();
     _validateClientCertPair(opts);
     const hostname = _resolveServername(opts, null);
+    if (opts.rejectUnauthorized !== false && (!hostname || hostname.length === 0)) {
+      throw new TypeError(
+        'TlsSocket.upgrade requires hostname or servername unless rejectUnauthorized is false',
+      );
+    }
     try {
       return await TlsSocket._handshakeClient(socket.fd, null, hostname, opts);
     } catch (e) {
@@ -776,7 +790,7 @@ export class TlsSocket extends Socket {
       throw e;
     }
     // sslCtx is owned by the caller (server); pass null so close() won't free it.
-    return new TlsSocket(fd, null, ssl, null);
+    return new TlsSocket(fd, null, ssl, null, verifyMode !== undefined);
   }
   // ---------------------------------------------------------------------------
   // Private helper: shared client-side TLS setup + handshake
@@ -787,34 +801,40 @@ export class TlsSocket extends Socket {
     hostname: string | null,
     opts: TlsConnectOptions,
   ): Promise<TlsSocket> {
-    const sslCtx = openssl.sslCtxNewClient();
     const rejectUnauthorized = opts.rejectUnauthorized !== false;
-    if (rejectUnauthorized) {
-      openssl.sslCtxSetVerify(sslCtx, openssl.SSL_VERIFY_PEER);
-      if (opts.ca) {
-        openssl.sslCtxLoadVerifyLocations(sslCtx, opts.ca, null);
-      } else {
-        openssl.sslCtxSetDefaultVerifyPaths(sslCtx);
-      }
+    if (rejectUnauthorized && (!hostname || hostname.length === 0)) {
+      throw new TypeError(
+        'TLS verification requires hostname or servername unless rejectUnauthorized is false',
+      );
     }
-    if (opts.alpn && opts.alpn.length > 0) {
-      openssl.sslCtxSetAlpnProtos(sslCtx, opts.alpn);
-    }
-    if (opts.cert !== undefined && opts.key !== undefined) {
-      openssl.sslCtxUseCertKey(sslCtx, opts.cert, opts.key);
-    }
-    const ssl = openssl.sslNew(sslCtx);
-    openssl.sslSetFd(ssl, fd);
-    if (hostname) {
-      openssl.sslSetHostname(ssl, hostname);
-    }
+    const sslCtx = openssl.sslCtxNewClient();
+    let ssl: object | null = null;
     try {
+      if (rejectUnauthorized) {
+        openssl.sslCtxSetVerify(sslCtx, openssl.SSL_VERIFY_PEER);
+        if (opts.ca) {
+          openssl.sslCtxLoadVerifyLocations(sslCtx, opts.ca, null);
+        } else {
+          openssl.sslCtxSetDefaultVerifyPaths(sslCtx);
+        }
+      }
+      if (opts.alpn && opts.alpn.length > 0) {
+        openssl.sslCtxSetAlpnProtos(sslCtx, opts.alpn);
+      }
+      if (opts.cert !== undefined && opts.key !== undefined) {
+        openssl.sslCtxUseCertKey(sslCtx, opts.cert, opts.key);
+      }
+      ssl = openssl.sslNew(sslCtx);
+      openssl.sslSetFd(ssl, fd);
+      if (hostname) {
+        openssl.sslSetHostname(ssl, hostname);
+      }
       await _doHandshake(ssl, fd, openssl.sslConnect, opts.signal);
     } catch (e) {
-      openssl.sslFree(ssl);
+      if (ssl !== null) openssl.sslFree(ssl);
       openssl.sslCtxFree(sslCtx);
       throw e;
     }
-    return new TlsSocket(fd, remoteAddr, ssl, sslCtx);
+    return new TlsSocket(fd, remoteAddr, ssl, sslCtx, rejectUnauthorized);
   }
 }

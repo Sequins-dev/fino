@@ -77,6 +77,46 @@ describe('fino:webhooks inbound verification', () => {
       'stale timestamps are rejected',
     );
   });
+  it('retains replay protection across the entire future-skew acceptance window', async (t) => {
+    let clockMs = 1_800_000_000_000;
+    const replay = memoryStore({ clock: { now: () => clockMs } });
+    const nowSec = Math.floor(clockMs / 1e3);
+    const futureTs = nowSec + 299;
+
+    const first = await verifyWebhookRequest(
+      signedRequest('{"event":"future"}', {
+        id: 'evt_future_skew',
+        timestamp: futureTs,
+      }) as unknown as Parameters<typeof verifyWebhookRequest>[0],
+      {
+        secret,
+        now: () => clockMs,
+        toleranceSeconds: 300,
+        replay,
+      },
+    );
+    t.equal(first.id, 'evt_future_skew', 'future-skew webhook within tolerance is accepted once');
+
+    // Advance clock by 305s (past initial now + 300s, still within futureTs + 300s).
+    clockMs += 305_000;
+    await t.rejects(
+      () =>
+        verifyWebhookRequest(
+          signedRequest('{"event":"future"}', {
+            id: 'evt_future_skew',
+            timestamp: futureTs,
+          }) as unknown as Parameters<typeof verifyWebhookRequest>[0],
+          {
+            secret,
+            now: () => clockMs,
+            toleranceSeconds: 300,
+            replay,
+          },
+        ),
+      (error) => error instanceof WebhookVerificationError && error.code === 'replay_detected',
+      'future-skew webhook cannot be replayed after initial tolerance elapses',
+    );
+  });
   it('rejects tampering and supports signing-key rotation', async (t) => {
     const request = signedRequest('original', { id: 'evt_rotate' });
     const tampered = new Request(request.url, {

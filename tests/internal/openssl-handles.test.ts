@@ -3,7 +3,14 @@
  * in `internal:openssl/crypto` and `internal:openssl/ssl`.
  */
 import { describe, it } from 'fino:test/test';
-import { cryptoAvailable, digest, ecdsaCoordSize, EvpKey } from 'internal:openssl/crypto';
+import {
+  cipherDecrypt,
+  cipherEncrypt,
+  cryptoAvailable,
+  digest,
+  ecdsaCoordSize,
+  EvpKey,
+} from 'internal:openssl/crypto';
 import { isTlsAvailable, SSL_VERIFY_PEER, SslContext, SslHandle } from 'internal:openssl/ssl';
 
 const skipCrypto = !cryptoAvailable && 'OpenSSL libcrypto not available';
@@ -118,6 +125,68 @@ describe('EvpKey owning handle', () => {
       t.equal(pub.rsaPssVerify('sha-256', pssSig, msg), true);
     },
   );
+
+  it(
+    'rejects invalid AES key, IV, and GCM tag lengths before invoking OpenSSL',
+    { skip: skipCrypto },
+    (t) => {
+      const key16 = new Uint8Array(16).fill(1);
+      const key32 = new Uint8Array(32).fill(2);
+      const iv12 = new Uint8Array(12).fill(3);
+      const iv16 = new Uint8Array(16).fill(4);
+      const pt = encoder.encode('secret');
+
+      // Short / mismatched key sizes
+      t.throws(
+        () => cipherEncrypt('aes-256-gcm', key16, iv12, pt),
+        /Invalid key length/,
+        'aes-256-gcm rejects 16-byte key',
+      );
+      t.throws(
+        () => cipherEncrypt('aes-128-gcm', new Uint8Array(8), iv12, pt),
+        /Invalid key length/,
+        'aes-128-gcm rejects 8-byte key',
+      );
+      t.throws(
+        () => cipherEncrypt('aes-256-cbc', new Uint8Array(16), iv16, pt),
+        /Invalid key length/,
+        'aes-256-cbc rejects 16-byte key',
+      );
+      t.throws(
+        () => cipherDecrypt('aes-128-cbc', new Uint8Array(32), iv16, pt),
+        /Invalid key length/,
+        'aes-128-cbc rejects 32-byte key',
+      );
+
+      // Invalid IV sizes
+      t.throws(
+        () => cipherEncrypt('aes-256-gcm', key32, new Uint8Array(0), pt),
+        /Invalid IV length/,
+        'aes-256-gcm rejects empty IV',
+      );
+      t.throws(
+        () => cipherEncrypt('aes-256-cbc', key32, iv12, pt),
+        /Invalid IV length/,
+        'aes-256-cbc rejects 12-byte IV',
+      );
+      t.throws(
+        () => cipherDecrypt('aes-128-cbc', key16, new Uint8Array(0), pt),
+        /Invalid IV length/,
+        'aes-128-cbc rejects empty IV',
+      );
+
+      // Invalid GCM authentication tag sizes
+      const { ciphertext, tag } = cipherEncrypt('aes-256-gcm', key32, iv12, pt);
+      for (const badTagLen of [0, 1, 2, 3, 5, 7, 9, 11, 17]) {
+        t.throws(
+          () => cipherDecrypt('aes-256-gcm', key32, iv12, ciphertext, new Uint8Array(badTagLen)),
+          /Invalid AES-GCM authentication tag length/,
+          `aes-256-gcm rejects ${badTagLen}-byte tag`,
+        );
+      }
+      t.deepEqual(cipherDecrypt('aes-256-gcm', key32, iv12, ciphertext, tag), pt);
+    },
+  );
 });
 
 describe('SslContext and SslHandle owning handles', () => {
@@ -177,4 +246,26 @@ describe('SslContext and SslHandle owning handles', () => {
     ssl.setAcceptState();
     t.equal(ssl.isInitFinished(), false);
   });
+
+  it(
+    'rejects invalid TLS hostnames and validates IP literals on SslHandle',
+    { skip: skipTls },
+    (t) => {
+      using ctx = SslContext.client();
+      using ssl = ctx.newHandle();
+      ssl.setConnectState();
+      ssl.setHostname('127.0.0.1');
+      ssl.setHostname('::1');
+      ssl.setHostname('[::1]');
+      t.throws(() => ssl.setHostname(''), TypeError, 'empty hostname rejected');
+      t.throws(() => ssl.setHostname('localhost\0.evil.test'), TypeError, 'NUL byte rejected');
+      t.throws(() => ssl.setHostname('localhost\r\n'), TypeError, 'CRLF rejected');
+      t.throws(
+        () => ssl.setHostname('999.999.999.999'),
+        /set1_ip_asc/i,
+        'invalid IPv4 literal rejected',
+      );
+      t.throws(() => ssl.setHostname('example.com:443'), /set1_ip_asc/i, 'host:port rejected');
+    },
+  );
 });

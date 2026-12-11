@@ -37,7 +37,11 @@ import { jwtVerify, type JwtKeyInput, type JwtResult, type JwtVerifyOptions } fr
 import { Jwks, type JsonWebKeySet } from './jwk.ts';
 import { timeoutError, withDeadline } from '../internal/abort.ts';
 import { SharedFlights } from '../internal/shared-flight.ts';
-import { sha256Base64url } from '../internal/security/encoding.ts';
+import {
+  parseBase64urlJson,
+  sha256Base64url,
+  timingSafeEqualString,
+} from '../internal/security/encoding.ts';
 
 /**
  * Static client configuration for one OAuth or OpenID Connect provider.
@@ -75,27 +79,78 @@ export interface OAuthDiscoveryOptions {
   fetch?: typeof fetch;
 }
 
+function buildDiscoveryUrl(
+  issuer: string | URL,
+  wellKnown: 'oauth-authorization-server' | 'openid-configuration',
+): URL {
+  const parsed = new URL(typeof issuer === 'string' ? issuer : issuer.href);
+  if (parsed.search || parsed.hash) {
+    throw new Error('OAuth issuer URL must not contain query or fragment components');
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const discoveryPath =
+    wellKnown === 'oauth-authorization-server'
+      ? cleanPath
+        ? `/.well-known/oauth-authorization-server${cleanPath}`
+        : '/.well-known/oauth-authorization-server'
+      : cleanPath
+        ? `${cleanPath}/.well-known/openid-configuration`
+        : '/.well-known/openid-configuration';
+  return new URL(discoveryPath, parsed.origin);
+}
+
+function assertDiscoveryIssuer(issuer: string | URL, metadata: unknown): OAuthMetadata {
+  if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    throw new Error('OAuth discovery metadata must be a JSON object');
+  }
+  const record = metadata as OAuthMetadata;
+  const expected = typeof issuer === 'string' ? issuer : issuer.href;
+  const matched =
+    typeof record.issuer === 'string' &&
+    (typeof issuer === 'string'
+      ? record.issuer === issuer
+      : issuer.pathname === '/'
+        ? record.issuer === issuer.origin || record.issuer === issuer.href
+        : record.issuer === issuer.href);
+  if (!matched) {
+    throw new Error(`OAuth discovery issuer mismatch: expected ${expected}`);
+  }
+  return record;
+}
+
+function isHttpsUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fetch RFC 8414 OAuth authorization-server metadata for an issuer URL.
  *
- * The issuer is resolved against `/.well-known/oauth-authorization-server`.
- * Non-success HTTP responses reject with an error that includes the response
- * status code.
+ * Preserves issuer path segments per RFC 8414 §3 by inserting
+ * `/.well-known/oauth-authorization-server` between the host and any issuer
+ * path, and asserts that `metadata.issuer` matches the requested issuer
+ * (RFC 8414 §3.3). Non-success HTTP responses reject with an error that
+ * includes the response status code.
  */
 export async function discoverOAuthMetadata(
   issuer: string | URL,
   options: OAuthDiscoveryOptions = {},
 ): Promise<OAuthMetadata> {
-  const url = new URL('/.well-known/oauth-authorization-server', issuer);
+  const url = buildDiscoveryUrl(issuer, 'oauth-authorization-server');
   const res = await (options.fetch ?? fetch)(url);
   if (!res.ok) throw new Error(`OAuth metadata discovery failed with HTTP ${res.status}`);
-  return (await res.json()) as OAuthMetadata;
+  return assertDiscoveryIssuer(issuer, await res.json());
 }
 
 /**
  * Fetch OpenID Provider metadata for an issuer URL.
  *
- * The issuer is resolved against `/.well-known/openid-configuration`. The
+ * Preserves issuer path segments per OpenID Connect Discovery 1.0 §4.1 by
+ * appending `/.well-known/openid-configuration` to the issuer path, and
+ * asserts that `metadata.issuer` matches the requested issuer (§4.3). The
  * returned object is intentionally loose because providers commonly include
  * extension metadata alongside the standard OIDC fields.
  */
@@ -103,10 +158,10 @@ export async function discoverOpenIdProvider(
   issuer: string | URL,
   options: OAuthDiscoveryOptions = {},
 ): Promise<OAuthMetadata> {
-  const url = new URL('/.well-known/openid-configuration', issuer);
+  const url = buildDiscoveryUrl(issuer, 'openid-configuration');
   const res = await (options.fetch ?? fetch)(url);
   if (!res.ok) throw new Error(`OIDC discovery failed with HTTP ${res.status}`);
-  return (await res.json()) as OAuthMetadata;
+  return assertDiscoveryIssuer(issuer, await res.json());
 }
 
 /**
@@ -301,7 +356,7 @@ export interface OAuthLoginOptions {
  */
 export function oauthLogin(options: OAuthLoginOptions) {
   const cookie = options.cookie ?? 'fino_oauth';
-  return async function handleOAuthLogin(_req: Request): Promise<Response> {
+  return async function handleOAuthLogin(req: Request): Promise<Response> {
     const pkce = await createPkce({ verifier: options.codeVerifier });
     const state = options.state ?? randomBase64Url(24);
     const nonce = options.nonce ?? randomBase64Url(24);
@@ -325,11 +380,13 @@ export function oauthLogin(options: OAuthLoginOptions) {
       options.secret,
     );
     const res = new Response(null, { status: 302, headers: { location: url.toString() } });
+    const defaultSecure = isHttpsUrl(req.url) || isHttpsUrl(options.provider.redirectUri);
     setCookie(
       res.headers,
       serializeCookie(cookie, sealed, {
         path: '/',
         httpOnly: true,
+        secure: defaultSecure,
         sameSite: 'Lax',
         maxAge,
         ...options.cookieOptions,
@@ -392,7 +449,9 @@ export function oauthCallback(options: OAuthCallbackOptions) {
     const unsealed = raw === undefined ? null : unsealCookie(raw, options.secret);
     if (unsealed === null) return new Response('Missing OAuth transaction', { status: 400 });
     const transaction = JSON.parse(unsealed) as Record<string, unknown>;
-    if (transaction.state !== state) return new Response('Invalid OAuth state', { status: 400 });
+    if (typeof transaction.state !== 'string' || !timingSafeEqualString(transaction.state, state)) {
+      return new Response('Invalid OAuth state', { status: 400 });
+    }
     if (typeof transaction.exp === 'number' && Math.floor(Date.now() / 1000) > transaction.exp)
       return new Response('Expired OAuth transaction', { status: 400 });
     if (typeof transaction.codeVerifier !== 'string')
@@ -403,11 +462,36 @@ export function oauthCallback(options: OAuthCallbackOptions) {
       codeVerifier: transaction.codeVerifier,
       fetch: options.fetch,
     });
+    if (tokens.id_token !== undefined) {
+      if (typeof tokens.id_token !== 'string' || typeof transaction.nonce !== 'string') {
+        return new Response('Invalid OIDC nonce', { status: 400 });
+      }
+      const idTokenParts = tokens.id_token.split('.');
+      if (idTokenParts.length !== 3) {
+        return new Response('Invalid OIDC id_token', { status: 400 });
+      }
+      let idTokenPayload: Record<string, unknown>;
+      try {
+        idTokenPayload = parseBase64urlJson(idTokenParts[1]!);
+      } catch {
+        return new Response('Invalid OIDC id_token', { status: 400 });
+      }
+      if (
+        typeof idTokenPayload.nonce !== 'string' ||
+        !timingSafeEqualString(idTokenPayload.nonce, transaction.nonce)
+      ) {
+        return new Response('Invalid OIDC nonce', { status: 400 });
+      }
+    }
     const res = await (options.onSuccess?.({ tokens, transaction }) ?? Response.json({ tokens }));
+    const defaultSecure = isHttpsUrl(req.url) || isHttpsUrl(options.provider.redirectUri);
     setCookie(
       res.headers,
       serializeCookie(cookie, '', {
         path: '/',
+        httpOnly: true,
+        secure: defaultSecure,
+        sameSite: 'Lax',
         ...options.cookieOptions,
         maxAge: 0,
         expires: new Date(0),
@@ -417,18 +501,35 @@ export function oauthCallback(options: OAuthCallbackOptions) {
   };
 }
 
+/** Options for `verifyIdToken()`. */
+export interface VerifyIdTokenOptions extends JwtVerifyOptions {
+  /** Expected OIDC `nonce` claim bound to the login transaction. */
+  nonce?: string;
+}
+
 /**
  * Verify an OIDC ID token using the existing JWT/JWKS verifier.
  *
- * The helper defaults `typ` to `JWT`/`jwt` and otherwise forwards options to
+ * The helper defaults `typ` to `JWT`/`jwt`, optionally validates the `nonce`
+ * claim using constant-time comparison, and forwards remaining options to
  * `jwtVerify()`, including issuer, audience, algorithm, and clock settings.
  */
 export async function verifyIdToken(
   token: string,
   keys: JwtKeyInput,
-  options: JwtVerifyOptions = {},
+  options: VerifyIdTokenOptions = {},
 ) {
-  return await jwtVerify(token, keys, { typ: ['JWT', 'jwt'], ...options });
+  const { nonce, ...jwtOptions } = options;
+  const result = await jwtVerify(token, keys, { typ: ['JWT', 'jwt'], ...jwtOptions });
+  if (nonce !== undefined) {
+    if (
+      typeof result.payload.nonce !== 'string' ||
+      !timingSafeEqualString(result.payload.nonce, nonce)
+    ) {
+      throw new Error('OIDC nonce mismatch');
+    }
+  }
+  return result;
 }
 
 /** Options for `remoteJwks()`. */

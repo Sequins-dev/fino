@@ -322,6 +322,52 @@ describe('AES-GCM', { skip }, () => {
     }
     t.ok(threw, 'decryption throws on tampered ciphertext');
   });
+  it('rejects invalid AES-GCM tagLength values and empty IV with OperationError', async (t) => {
+    const keyBytes = new Uint8Array(32);
+    crypto.getRandomValues(keyBytes);
+    const key = await crypto.subtle.importKey(
+      'raw',
+      keyBytes,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+    const iv = new Uint8Array(12);
+    const pt = new TextEncoder().encode('hello');
+    const validCt = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt);
+
+    for (const badTagLength of [0, 8, 16, 24, 65, 95, 136, Number.NaN, null as unknown as number]) {
+      await t.rejects(
+        () => crypto.subtle.encrypt({ name: 'AES-GCM', iv, tagLength: badTagLength }, key, pt),
+        rejectsWithDomException('OperationError'),
+        `encrypt rejects invalid tagLength=${String(badTagLength)}`,
+      );
+      await t.rejects(
+        () => crypto.subtle.decrypt({ name: 'AES-GCM', iv, tagLength: badTagLength }, key, validCt),
+        rejectsWithDomException('OperationError'),
+        `decrypt rejects invalid tagLength=${String(badTagLength)}`,
+      );
+    }
+
+    await t.rejects(
+      () => crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(0) }, key, pt),
+      rejectsWithDomException('OperationError'),
+      'encrypt rejects empty IV',
+    );
+    await t.rejects(
+      () => crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(0) }, key, validCt),
+      rejectsWithDomException('OperationError'),
+      'decrypt rejects empty IV',
+    );
+
+    // Spec-valid tag lengths round-trip cleanly.
+    for (const tagLength of [32, 64, 96, 104, 112, 120, 128]) {
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, tagLength }, key, pt);
+      t.equal(ct.byteLength, pt.byteLength + tagLength / 8, `tagLength=${tagLength} size`);
+      const dt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, tagLength }, key, ct);
+      t.equal(new TextDecoder().decode(dt), 'hello', `tagLength=${tagLength} round-trip`);
+    }
+  });
 });
 describe('AES-CBC', { skip }, () => {
   it('256-bit encrypt/decrypt round-trip', async (t) => {

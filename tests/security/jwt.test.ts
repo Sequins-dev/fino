@@ -1,4 +1,5 @@
 import { describe, it } from 'fino:test/test';
+import { encodeBase64Url, decodeBase64Url } from 'fino:bytes';
 import {
   Jwk,
   Jwks,
@@ -643,5 +644,200 @@ describe('fino:security JWT/JWE helpers', () => {
       },
     });
     await t.rejects(() => jwtDecrypt(token, { keys: [key] }), /crit/i);
+  });
+  it('enforces single-JWK alg/use/key_ops, numeric exp/nbf/iat, and rejects empty crit', async (t) => {
+    if (!cryptoAvailable) {
+      t.ok(true, 'OpenSSL not available; skipping JWT hardening test');
+      return;
+    }
+    const rsa = await generateJwk({
+      kty: 'RSA',
+      alg: 'RS256',
+      kid: 'rsa-pin',
+      modulusLength: 2048,
+    });
+    const ps256Token = await jwtSign({ sub: 'attacker' }, rsa, {
+      algorithm: 'PS256',
+      issuedAt: false,
+    });
+    // Single-JWK verify must NOT overwrite rsa.alg ('RS256') with header.alg ('PS256').
+    await t.rejects(
+      () => jwtVerify(ps256Token, rsa),
+      /algorithm|key usage|JWK/i,
+      'RS256-pinned single JWK rejects PS256-signed token',
+    );
+
+    const hmac = await generateJwk({ kty: 'oct', alg: 'HS256', length: 256 });
+    const hmacToken = await jwtSign({ sub: 'u1' }, hmac, { algorithm: 'HS256', issuedAt: false });
+    await t.rejects(
+      () => jwtVerify(hmacToken, { ...hmac, use: 'enc' }),
+      /algorithm|key usage|JWK/i,
+      'single JWK with use:"enc" is rejected for signature verification',
+    );
+    await t.rejects(
+      () => jwtVerify(hmacToken, { ...hmac, key_ops: ['encrypt'] }),
+      /algorithm|key usage|JWK/i,
+      'single JWK with incompatible key_ops is rejected for verification',
+    );
+
+    // Non-numeric exp/nbf/iat claims must be rejected even with requiredClaims.
+    const nullExpToken = await jwtSign({ sub: 'u1', exp: null }, hmac, {
+      algorithm: 'HS256',
+      issuedAt: false,
+    });
+    await t.rejects(
+      () => jwtVerify(nullExpToken, hmac, { requiredClaims: ['exp'] }),
+      /Invalid JWT exp claim/i,
+      'exp: null is rejected with requiredClaims: ["exp"]',
+    );
+    const stringExpToken = await jwtSign({ sub: 'u1', exp: '0' }, hmac, {
+      algorithm: 'HS256',
+      issuedAt: false,
+    });
+    await t.rejects(
+      () => jwtVerify(stringExpToken, hmac),
+      /Invalid JWT exp claim/i,
+      'string exp is rejected',
+    );
+    const stringNbfToken = await jwtSign({ sub: 'u1', nbf: '9999999999' }, hmac, {
+      algorithm: 'HS256',
+      issuedAt: false,
+    });
+    await t.rejects(
+      () => jwtVerify(stringNbfToken, hmac),
+      /Invalid JWT nbf claim/i,
+      'string nbf is rejected',
+    );
+    const nullIatToken = await jwtSign({ sub: 'u1', iat: null }, hmac, {
+      algorithm: 'HS256',
+      issuedAt: false,
+    });
+    await t.rejects(
+      () => jwtVerify(nullIatToken, hmac),
+      /Invalid JWT iat claim/i,
+      'null iat is rejected',
+    );
+
+    // Empty crit: [] must be rejected per RFC 7515 §4.1.11.
+    const emptyCritToken = await jwtSign({ sub: 'u1' }, hmac, {
+      algorithm: 'HS256',
+      issuedAt: false,
+      header: { crit: [] },
+    });
+    await t.rejects(
+      () => jwtVerify(emptyCritToken, hmac),
+      /crit/i,
+      'empty crit: [] header is rejected in jwtVerify',
+    );
+  });
+  it('validates JWE alg/enc/dir/iv/tag and emits opaque errors for RSA-OAEP vs GCM failures', async (t) => {
+    if (!cryptoAvailable) {
+      t.ok(true, 'OpenSSL not available; skipping JWE hardening test');
+      return;
+    }
+    const dirKey = await generateJwk({ kty: 'oct', alg: 'dir', length: 256 });
+    const dirToken = await jwtEncrypt({ sub: 'u1' }, dirKey, {
+      algorithm: 'dir',
+      encryption: 'A256GCM',
+    });
+    const [hdr, , iv, ct, tag] = dirToken.split('.') as [string, string, string, string, string];
+
+    // Empty crit: [] in JWE is rejected.
+    const emptyCritJwe = await jwtEncrypt({ sub: 'u1' }, dirKey, {
+      algorithm: 'dir',
+      encryption: 'A256GCM',
+      header: { crit: [] },
+    });
+    await t.rejects(
+      () => jwtDecrypt(emptyCritJwe, dirKey),
+      /crit/i,
+      'empty crit: [] rejected in JWE',
+    );
+
+    // Unknown enc / alg are rejected.
+    const bogusEncHdr = encodeBase64Url(
+      new TextEncoder().encode(JSON.stringify({ typ: 'JWT', alg: 'dir', enc: 'A192GCM' })),
+    );
+    await t.rejects(
+      () => jwtDecrypt(`${bogusEncHdr}..${iv}.${ct}.${tag}`, dirKey),
+      /Unsupported JWE encryption/,
+      'unknown JWE enc is rejected',
+    );
+    const bogusAlgHdr = encodeBase64Url(
+      new TextEncoder().encode(JSON.stringify({ typ: 'JWT', alg: 'A256KW', enc: 'A256GCM' })),
+    );
+    await t.rejects(
+      () => jwtDecrypt(`${bogusAlgHdr}..${iv}.${ct}.${tag}`, dirKey),
+      /Unsupported JWE algorithm/,
+      'unknown JWE alg is rejected',
+    );
+
+    // dir requires empty encrypted key segment parts[1] === ''.
+    await t.rejects(
+      () => jwtDecrypt(`${hdr}.AAAA.${iv}.${ct}.${tag}`, dirKey),
+      /^JWE decryption failed$/,
+      'dir JWE with non-empty encrypted key is rejected',
+    );
+
+    // Non-12-byte IV and non-16-byte tag (including split-boundary malleability) are rejected.
+    const shortIv = encodeBase64Url(new Uint8Array(8));
+    await t.rejects(
+      () => jwtDecrypt(`${hdr}..${shortIv}.${ct}.${tag}`, dirKey),
+      /^JWE decryption failed$/,
+      'non-12-byte IV is rejected',
+    );
+    const ctBytes = decodeBase64Url(ct, { strict: true });
+    const tagBytes = decodeBase64Url(tag, { strict: true });
+    const shiftedCt = new Uint8Array(ctBytes.byteLength + 1);
+    shiftedCt.set(ctBytes);
+    shiftedCt[ctBytes.byteLength] = tagBytes[0]!;
+    const shiftedTag = tagBytes.subarray(1);
+    await t.rejects(
+      () =>
+        jwtDecrypt(
+          `${hdr}..${iv}.${encodeBase64Url(shiftedCt)}.${encodeBase64Url(shiftedTag)}`,
+          dirKey,
+        ),
+      /^JWE decryption failed$/,
+      'split-boundary non-16-byte tag is rejected',
+    );
+
+    // Corrupted RSA-OAEP encrypted key and corrupted GCM tag must return identical opaque errors.
+    const rsaKey = await generateJwk({
+      kty: 'RSA',
+      alg: 'RSA-OAEP-256',
+      modulusLength: 2048,
+    });
+    const rsaToken = await jwtEncrypt({ sub: 'u2' }, rsaKey, {
+      algorithm: 'RSA-OAEP-256',
+      encryption: 'A256GCM',
+    });
+    const rsaParts = rsaToken.split('.') as [string, string, string, string, string];
+    const badEk = decodeBase64Url(rsaParts[1], { strict: true });
+    badEk[0] = (badEk[0]! ^ 0xff) & 0xff;
+    const badTag = decodeBase64Url(rsaParts[4], { strict: true });
+    badTag[0] = (badTag[0]! ^ 0xff) & 0xff;
+
+    let ekErr: Error | null = null;
+    try {
+      await jwtDecrypt(
+        [rsaParts[0], encodeBase64Url(badEk), rsaParts[2], rsaParts[3], rsaParts[4]].join('.'),
+        rsaKey,
+      );
+    } catch (e) {
+      ekErr = e as Error;
+    }
+    let tagErr: Error | null = null;
+    try {
+      await jwtDecrypt(
+        [rsaParts[0], rsaParts[1], rsaParts[2], rsaParts[3], encodeBase64Url(badTag)].join('.'),
+        rsaKey,
+      );
+    } catch (e) {
+      tagErr = e as Error;
+    }
+    t.ok(ekErr instanceof Error && tagErr instanceof Error, 'both corrupted JWEs fail');
+    t.equal(ekErr!.message, 'JWE decryption failed', 'RSA-OAEP error is opaque');
+    t.equal(tagErr!.message, ekErr!.message, 'RSA-OAEP and GCM errors are identical');
   });
 });

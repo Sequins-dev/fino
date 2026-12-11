@@ -470,6 +470,28 @@ function _decryptCBC(
   }
 }
 
+const _VALID_GCM_TAG_BYTES = new Set([4, 8, 12, 13, 14, 15, 16]);
+
+function _expectedKeyBytes(algorithm: CipherAlgorithm): number {
+  return algorithm.startsWith('aes-128-') ? 16 : 32;
+}
+
+function _validateCipherParams(algorithm: CipherAlgorithm, key: Uint8Array, iv: Uint8Array): void {
+  const expectedKeyBytes = _expectedKeyBytes(algorithm);
+  if (key.byteLength !== expectedKeyBytes) {
+    throw new Error(
+      `Invalid key length for ${algorithm}: expected ${expectedKeyBytes} bytes, got ${key.byteLength}`,
+    );
+  }
+  if (_isGCM(algorithm)) {
+    if (iv.byteLength < 1) {
+      throw new Error(`Invalid IV length for ${algorithm}: IV must not be empty`);
+    }
+  } else if (iv.byteLength !== 16) {
+    throw new Error(`Invalid IV length for ${algorithm}: expected 16 bytes, got ${iv.byteLength}`);
+  }
+}
+
 /**
  * Encrypt bytes with `aes-128-gcm`, `aes-256-gcm`, `aes-128-cbc`, or `aes-256-cbc`.
  *
@@ -483,6 +505,7 @@ export function cipherEncrypt(
   aad?: Uint8Array | null,
 ): CipherResult {
   const normalized = _normalizeCipherAlgorithm(algorithm);
+  _validateCipherParams(normalized, key, iv);
   const cipher = _cipherForAlgorithm(normalized);
   if (_isGCM(normalized)) return _encryptGCM(cipher, key, iv, plaintext, aad ?? null);
   return _encryptCBC(cipher, key, iv, plaintext);
@@ -502,11 +525,18 @@ export function cipherDecrypt(
   aad?: Uint8Array | null,
 ): Uint8Array {
   const normalized = _normalizeCipherAlgorithm(algorithm);
-  const cipher = _cipherForAlgorithm(normalized);
+  _validateCipherParams(normalized, key, iv);
   if (_isGCM(normalized)) {
     if (tag == null) throw new Error('AES-GCM decryption requires an authentication tag');
+    if (!_VALID_GCM_TAG_BYTES.has(tag.byteLength)) {
+      throw new Error(
+        `Invalid AES-GCM authentication tag length: expected 4, 8, or 12..16 bytes, got ${tag.byteLength}`,
+      );
+    }
+    const cipher = _cipherForAlgorithm(normalized);
     return _decryptGCM(cipher, key, iv, ciphertext, tag, aad ?? null);
   }
+  const cipher = _cipherForAlgorithm(normalized);
   return _decryptCBC(cipher, key, iv, ciphertext);
 }
 

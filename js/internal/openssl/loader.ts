@@ -592,6 +592,14 @@ export const _sslSymbols = {
     parameters: ['pointer', 'buffer'],
     result: 'i32',
   },
+  SSL_get0_param: {
+    parameters: ['pointer'],
+    result: 'pointer',
+  },
+  X509_VERIFY_PARAM_set1_ip_asc: {
+    parameters: ['pointer', 'buffer'],
+    result: 'i32',
+  },
   SSL_new_session_ticket: {
     parameters: ['pointer'],
     result: 'i32',

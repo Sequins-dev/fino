@@ -331,12 +331,14 @@ export class OpenSslQuicTlsContext implements QuicTlsContext {
   newClientSession(
     alpnProtocols: string[],
     serverName: string,
-    _verifyPeer: boolean,
+    verifyPeer: boolean,
     earlyDataMax = 0,
   ): OpenSslQuicTlsSession {
     const ssl = this.#ctx.newHandle();
     try {
-      ssl.setHostname(serverName);
+      if (serverName.length > 0 || verifyPeer) {
+        ssl.setHostname(serverName);
+      }
       ssl.setAlpnProtos(alpnProtocols);
       if (earlyDataMax > 0) ssl.setMaxEarlyData(earlyDataMax);
       const rc = osslSym!.ngtcp2_crypto_ossl_configure_client_session(ssl.handle) as number;
