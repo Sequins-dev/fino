@@ -712,23 +712,25 @@ describe('vulkan lifetime (stand-in)', () => {
       const device = open(fake, {
         ...options,
         waitTimeoutMs: timeout,
-        waitSliceMs: timeout,
+        waitSliceMs: 20,
         clock: () => now,
       });
       const busy = device.createQueue();
       const waiting = device.createQueue();
       const first = watch(busy.submit([]));
       const second = watch(busy.submit([]));
-      const last = watch(waiting.submit([]));
-      await until(() => fake.waiting === 2, 8000);
-      await tick(5);
-      // The busy queue retires its first submission, then begins a wait that
-      // never returns: its pump will not run again.
+      await until(() => fake.waiting === 1, 8000);
+      // Stall only the busy queue's next wait before submitting on `waiting` so
+      // a loaded CI host cannot let `waiting`'s timer expire during `stallWaits`
+      // and accidentally stall `waiting` itself.
       fake.stallWaits = true;
       fake.complete(1);
-      await until(() => first.value === 'resolved' && fake.waiting === 2, 8000);
+      await until(() => first.value === 'resolved' && fake.waiting === 1, 8000);
       fake.stallWaits = false;
+      // The GPU finishes `second`, but `busy`'s pump is stuck and cannot retire it.
       fake.complete(1, { wake: false });
+      const last = watch(waiting.submit([]));
+      await until(() => fake.waiting === 2, 8000);
       const waits = fake.waits.length;
       now += timeout + 100;
       await until(() => fake.waits.length > waits || device.failure !== null, 8000);

@@ -3,8 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::{
-    async_context, async_runtime_module, ffi, inspector_module, platform, profiler, realm,
-    state::get_state, typescript_format,
+    async_context, async_runtime_module, encoding, ffi, inspector_module, platform, profiler,
+    realm, state::get_state, typescript_format,
 };
 
 use super::compile::{compile_builtin_module, register_source_map_from_json};
@@ -72,6 +72,10 @@ pub(super) static EXPLICIT_BUILTINS: &[BuiltinEntry] = &[
     (
         "internal:broadcast",
         BuiltinKind::Synthetic(realm::broadcast::create_module),
+    ),
+    (
+        "internal:encoding-native",
+        BuiltinKind::Synthetic(encoding::create_module),
     ),
     (
         "internal:ffi-native",

@@ -301,6 +301,56 @@ describe('onNextTurn', () => {
       global.reportError = original;
     }
   });
+  it('routes setImmediate through turn-start callbacks with cancellation and liveness', async (t) => {
+    const { setImmediate: scheduleImmediate, clearImmediate: cancelImmediate } =
+      globalThis as typeof globalThis & {
+        setImmediate: (fn: (...args: any[]) => void, ...args: any[]) => number;
+        clearImmediate: (id: number) => void;
+      };
+    const order: string[] = [];
+    const cancelledId = scheduleImmediate(() => order.push('cancelled'));
+    cancelImmediate(cancelledId);
+
+    const clearViaTimeout = scheduleImmediate(() => order.push('cleared-by-clearTimeout'));
+    clearTimeout(clearViaTimeout);
+
+    await new Promise<void>((resolve) => {
+      scheduleImmediate(
+        (a: string, b: number) => {
+          order.push(`immediate:${a}:${b}`);
+          resolve();
+        },
+        'ok',
+        7,
+      );
+      queueMicrotask(() => order.push('microtask'));
+    });
+
+    t.deepEqual(
+      order,
+      ['microtask', 'immediate:ok:7'],
+      'setImmediate runs after microtasks, forwards args, and skips cancelled callbacks',
+    );
+  });
+  it('orders and cancels many out-of-order user-space MinHeap timers cleanly', async (t) => {
+    const base = loop._activeHandleCounts().timers;
+    const fired: number[] = [];
+    const cancelled = loop.timeout(5);
+    cancelled.then(() => fired.push(-1));
+    cancelled.cancel();
+
+    const t3 = loop.timeout(25).then(() => fired.push(3));
+    const t1 = loop.timeout(5).then(() => fired.push(1));
+    const t2 = loop.timeout(15).then(() => fired.push(2));
+    const t0 = loop.timeout(0).then(() => fired.push(0));
+    const unrefed = loop.timeout(500).unref();
+
+    t.equal(loop._activeHandleCounts().unreferencedTimers >= 1, true);
+    await Promise.all([t0, t1, t2, t3]);
+    unrefed.cancel();
+    t.deepEqual(fired, [0, 1, 2, 3], 'user-space MinHeap timers fire in deadline order');
+    t.equal(loop._activeHandleCounts().timers, base, 'all timers cleaned up');
+  });
 });
 describe('I/O watchers', () => {
   it('readable() resolves when fd has data', (t) => {

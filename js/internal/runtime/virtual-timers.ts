@@ -7,6 +7,7 @@
  *
  * @internal
  */
+import { MinHeap, type MinHeapIndexHooks } from 'internal:collections/min-heap';
 
 /** A timer promise that can be removed before it fires. @internal */
 export interface CancelableVirtualTimer extends Promise<void> {
@@ -23,15 +24,25 @@ export interface CancelableVirtualTimer extends Promise<void> {
 interface PendingTimer {
   deadline: number;
   sequence: number;
-  referenced: boolean;
   resolve: () => void;
+  heapIndex: number;
+}
+
+const VIRTUAL_TIMER_HOOKS: MinHeapIndexHooks<PendingTimer> = {
+  getIndex: (timer) => timer.heapIndex,
+  setIndex: (timer, index) => {
+    timer.heapIndex = index;
+  },
+};
+
+function compareVirtualTimers(a: PendingTimer, b: PendingTimer): number {
+  return a.deadline - b.deadline || a.sequence - b.sequence;
 }
 
 /** A deterministic clock and pending-timer queue. @internal */
 export class VirtualTimerQueue {
   #now: number;
-  #timers = new Map<number, PendingTimer>();
-  #nextId = 1;
+  #heap = new MinHeap<PendingTimer>(compareVirtualTimers, VIRTUAL_TIMER_HOOKS);
   #nextSequence = 0;
 
   /** Start at the supplied wall-clock millisecond value. */
@@ -46,25 +57,17 @@ export class VirtualTimerQueue {
 
   /** Return the number of timers waiting to fire. */
   size(): number {
-    return this.#timers.size;
+    return this.#heap.size;
   }
 
   /** Return the number of timers that contribute to Realm liveness. */
   referencedSize(): number {
-    let size = 0;
-    for (const timer of this.#timers.values()) {
-      if (timer.referenced) size++;
-    }
-    return size;
+    return this.#heap.referencedCount;
   }
 
   /** Return the earliest deadline, or `null` when the queue is empty. */
   earliest(): number | null {
-    let earliest: number | null = null;
-    for (const timer of this.#timers.values()) {
-      if (earliest === null || timer.deadline < earliest) earliest = timer.deadline;
-    }
-    return earliest;
+    return this.#heap.peek()?.deadline ?? null;
   }
 
   /**
@@ -74,30 +77,29 @@ export class VirtualTimerQueue {
    * and deliberately leaves its promise unsettled, matching runtime timers.
    */
   schedule(delayMillis: number): CancelableVirtualTimer {
-    const id = this.#nextId++;
     const delay = Number.isFinite(delayMillis) && delayMillis > 0 ? delayMillis : 0;
+    let timer!: PendingTimer;
     const promise = new Promise<void>((resolve) => {
-      this.#timers.set(id, {
+      timer = {
         deadline: this.#now + delay,
         sequence: this.#nextSequence++,
-        referenced: true,
         resolve,
-      });
+        heapIndex: -1,
+      };
+      this.#heap.push(timer, true);
     }) as CancelableVirtualTimer;
     promise.cancel = () => {
-      this.#timers.delete(id);
+      this.#heap.delete(timer);
     };
     promise.unref = () => {
-      const timer = this.#timers.get(id);
-      if (timer !== undefined) timer.referenced = false;
+      this.#heap.setReferenced(timer, false);
       return promise;
     };
     promise.ref = () => {
-      const timer = this.#timers.get(id);
-      if (timer !== undefined) timer.referenced = true;
+      this.#heap.setReferenced(timer, true);
       return promise;
     };
-    promise.hasRef = () => this.#timers.get(id)?.referenced === true;
+    promise.hasRef = () => this.#heap.isReferenced(timer);
     return promise;
   }
 
@@ -108,17 +110,17 @@ export class VirtualTimerQueue {
    * number fired, allowing an event loop to count the advance as progress.
    */
   advance(): number {
-    const deadline = this.earliest();
-    if (deadline === null) return 0;
-    this.#now = Math.max(this.#now, deadline);
+    const head = this.#heap.peek();
+    if (head === undefined) return 0;
+    this.#now = Math.max(this.#now, head.deadline);
 
-    const due: Array<{ id: number; timer: PendingTimer }> = [];
-    for (const [id, timer] of this.#timers) {
-      if (timer.deadline <= this.#now) due.push({ id, timer });
+    const due: PendingTimer[] = [];
+    while (this.#heap.size > 0 && this.#heap.peek()!.deadline <= this.#now) {
+      due.push(this.#heap.pop()!);
     }
-    due.sort((left, right) => left.timer.sequence - right.timer.sequence);
-    for (const { id } of due) this.#timers.delete(id);
-    for (const { timer } of due) timer.resolve();
+    for (let i = 0; i < due.length; i++) {
+      due[i]!.resolve();
+    }
     return due.length;
   }
 }

@@ -17,7 +17,7 @@
  *
  * @internal
  */
-import { Pointer, type NativePointer } from 'fino:ffi';
+import { dlopen, Pointer, type NativePointer } from 'fino:ffi';
 import { decodeUtf8, encodeUtf8 } from 'internal:encoding';
 
 /** Byte size of one `nghttp2_nv` / `nghttp3_nv` header entry. */
@@ -53,10 +53,39 @@ export interface CStringArrayResult {
   bufs: Uint8Array[];
 }
 
-function dataViewOf(buf: ArrayBuffer | ArrayBufferView): DataView {
-  if (buf instanceof DataView) return buf;
-  if (ArrayBuffer.isView(buf)) return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  return new DataView(buf);
+const dataViewCache = new WeakMap<ArrayBufferLike, DataView>();
+
+function cachedDataView(ab: ArrayBufferLike): DataView {
+  let view = dataViewCache.get(ab);
+  if (view === undefined) {
+    view = new DataView(ab);
+    dataViewCache.set(ab, view);
+  }
+  return view;
+}
+
+const CSTR_SCRATCH_SIZE = 4096;
+const cstrScratch = new Uint8Array(CSTR_SCRATCH_SIZE);
+let cstrSymbols: {
+  strlen: (ptr: NativePointer) => number;
+  strnlen: (ptr: NativePointer, maxLen: number) => number;
+} | null = null;
+
+function getCStrSymbols(): {
+  strlen: (ptr: NativePointer) => number;
+  strnlen: (ptr: NativePointer, maxLen: number) => number;
+} {
+  if (cstrSymbols === null) {
+    const lib = dlopen(null, {
+      strlen: { parameters: ['pointer'], result: 'usize' },
+      strnlen: { parameters: ['pointer', 'usize'], result: 'usize' },
+    });
+    cstrSymbols = {
+      strlen: lib.symbols.strlen as (ptr: NativePointer) => number,
+      strnlen: lib.symbols.strnlen as (ptr: NativePointer, maxLen: number) => number,
+    };
+  }
+  return cstrSymbols;
 }
 
 function encodeLowerHeaderName(name: string): Uint8Array {
@@ -83,18 +112,16 @@ function encodeLowerHeaderName(name: string): Uint8Array {
  * @internal
  */
 export function cstr(value: string): Uint8Array {
-  const encoded = encodeUtf8(value);
-  const out = new Uint8Array(encoded.byteLength + 1);
-  out.set(encoded);
-  return out;
+  return encodeUtf8(value, true);
 }
 
 /**
  * Read a NUL-terminated UTF-8 C string from a native pointer.
  *
- * Returns `''` when `ptr` is `null` or `maxBytes` is zero or negative. Scans
- * byte-by-byte from `offset` until the first `0x00` byte (or `maxBytes`, when
- * provided) so reads never cross past the terminator into unmapped memory.
+ * Returns `''` when `ptr` is `null` or `maxBytes` is zero or negative. Uses
+ * native `strlen`/`strnlen` and bulk `Pointer.copyFromInto` into a reusable
+ * 4 KiB scratch buffer (falling back to `Pointer.copyFrom` for larger strings)
+ * so reads never cross past the terminator into unmapped memory.
  *
  * @internal
  */
@@ -104,14 +131,50 @@ export function readCStr(
   maxBytes?: number,
 ): string {
   if (ptr === null || ptr === undefined) return '';
-  if (maxBytes !== undefined && maxBytes <= 0) return '';
-  const bytes: number[] = [];
-  for (let i = 0; maxBytes === undefined || i < maxBytes; i++) {
-    const b = Pointer.readU8(ptr as NativePointer, offset + i) as number;
-    if (b === 0) break;
-    bytes.push(b);
+  if (maxBytes !== undefined && !(maxBytes > 0)) return '';
+
+  // Validate pointer buffer and guard against dereferencing a zero address.
+  let addr: bigint;
+  if (ptr instanceof ArrayBuffer) {
+    if (ptr.byteLength < 8) {
+      throw new TypeError('Pointer buffer must be at least 8 bytes');
+    }
+    addr = cachedDataView(ptr).getBigUint64(0, true);
+  } else if (ArrayBuffer.isView(ptr)) {
+    if (ptr.byteLength < 8) {
+      throw new TypeError('Pointer buffer must be at least 8 bytes');
+    }
+    addr = cachedDataView(ptr.buffer).getBigUint64(ptr.byteOffset, true);
+  } else {
+    throw new TypeError('Expected a pointer buffer (ArrayBuffer) or null');
   }
-  return decodeUtf8(new Uint8Array(bytes));
+  if (addr === 0n) {
+    throw new TypeError('Pointer: pointer must not be null');
+  }
+
+  let target: NativePointer = ptr as NativePointer;
+  if (offset !== 0) {
+    const intOff = Math.trunc(offset);
+    if (intOff < 0) {
+      throw new TypeError('Pointer: offset must be non-negative');
+    }
+    if (intOff > 0) {
+      target = Pointer.offset(target, intOff) as ArrayBuffer;
+    }
+  }
+
+  const syms = getCStrSymbols();
+  const len =
+    maxBytes === undefined || !Number.isFinite(maxBytes)
+      ? syms.strlen(target)
+      : syms.strnlen(target, Math.ceil(maxBytes));
+  if (len === 0) return '';
+
+  if (len <= CSTR_SCRATCH_SIZE) {
+    Pointer.copyFromInto(cstrScratch, target, len);
+    return decodeUtf8(cstrScratch.subarray(0, len));
+  }
+  return decodeUtf8(Pointer.copyFrom(target, len) as Uint8Array);
 }
 
 /**
@@ -138,10 +201,14 @@ export function buildCStringArray(strings: readonly string[]): CStringArrayResul
  * @internal
  */
 export function writeU8(buf: ArrayBuffer | ArrayBufferView, offset: number, value: number): void {
-  if (ArrayBuffer.isView(buf)) {
-    new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)[offset] = value;
-  } else {
-    new Uint8Array(buf)[offset] = value;
+  if (buf instanceof Uint8Array) {
+    buf[offset] = value;
+  } else if (ArrayBuffer.isView(buf)) {
+    if (offset >= 0 && offset < buf.byteLength) {
+      cachedDataView(buf.buffer).setUint8(buf.byteOffset + offset, value);
+    }
+  } else if (offset >= 0 && offset < buf.byteLength) {
+    cachedDataView(buf).setUint8(offset, value);
   }
 }
 
@@ -151,7 +218,14 @@ export function writeU8(buf: ArrayBuffer | ArrayBufferView, offset: number, valu
  * @internal
  */
 export function writeU32(buf: ArrayBuffer | ArrayBufferView, offset: number, value: number): void {
-  dataViewOf(buf).setUint32(offset, value, true);
+  if (ArrayBuffer.isView(buf)) {
+    if (offset < 0 || offset + 4 > buf.byteLength) {
+      throw new RangeError('Offset is outside the bounds of the DataView');
+    }
+    cachedDataView(buf.buffer).setUint32(buf.byteOffset + offset, value, true);
+  } else {
+    cachedDataView(buf).setUint32(offset, value, true);
+  }
 }
 
 /**
@@ -164,7 +238,15 @@ export function writeU64(
   offset: number,
   value: bigint | number,
 ): void {
-  dataViewOf(buf).setBigUint64(offset, BigInt(value), true);
+  const big = BigInt(value);
+  if (ArrayBuffer.isView(buf)) {
+    if (offset < 0 || offset + 8 > buf.byteLength) {
+      throw new RangeError('Offset is outside the bounds of the DataView');
+    }
+    cachedDataView(buf.buffer).setBigUint64(buf.byteOffset + offset, big, true);
+  } else {
+    cachedDataView(buf).setBigUint64(offset, big, true);
+  }
 }
 
 /**
@@ -177,7 +259,15 @@ export function writeI64(
   offset: number,
   value: bigint | number,
 ): void {
-  dataViewOf(buf).setBigInt64(offset, BigInt(value), true);
+  const big = BigInt(value);
+  if (ArrayBuffer.isView(buf)) {
+    if (offset < 0 || offset + 8 > buf.byteLength) {
+      throw new RangeError('Offset is outside the bounds of the DataView');
+    }
+    cachedDataView(buf.buffer).setBigInt64(buf.byteOffset + offset, big, true);
+  } else {
+    cachedDataView(buf).setBigInt64(offset, big, true);
+  }
 }
 
 /**
@@ -186,7 +276,13 @@ export function writeI64(
  * @internal
  */
 export function readU32(buf: ArrayBuffer | ArrayBufferView, offset: number): number {
-  return dataViewOf(buf).getUint32(offset, true);
+  if (ArrayBuffer.isView(buf)) {
+    if (offset < 0 || offset + 4 > buf.byteLength) {
+      throw new RangeError('Offset is outside the bounds of the DataView');
+    }
+    return cachedDataView(buf.buffer).getUint32(buf.byteOffset + offset, true);
+  }
+  return cachedDataView(buf).getUint32(offset, true);
 }
 
 /**
@@ -195,7 +291,13 @@ export function readU32(buf: ArrayBuffer | ArrayBufferView, offset: number): num
  * @internal
  */
 export function readU64(buf: ArrayBuffer | ArrayBufferView, offset: number): bigint {
-  return dataViewOf(buf).getBigUint64(offset, true);
+  if (ArrayBuffer.isView(buf)) {
+    if (offset < 0 || offset + 8 > buf.byteLength) {
+      throw new RangeError('Offset is outside the bounds of the DataView');
+    }
+    return cachedDataView(buf.buffer).getBigUint64(buf.byteOffset + offset, true);
+  }
+  return cachedDataView(buf).getBigUint64(offset, true);
 }
 
 /**
@@ -204,7 +306,13 @@ export function readU64(buf: ArrayBuffer | ArrayBufferView, offset: number): big
  * @internal
  */
 export function readI64(buf: ArrayBuffer | ArrayBufferView, offset: number): bigint {
-  return dataViewOf(buf).getBigInt64(offset, true);
+  if (ArrayBuffer.isView(buf)) {
+    if (offset < 0 || offset + 8 > buf.byteLength) {
+      throw new RangeError('Offset is outside the bounds of the DataView');
+    }
+    return cachedDataView(buf.buffer).getBigInt64(buf.byteOffset + offset, true);
+  }
+  return cachedDataView(buf).getBigInt64(offset, true);
 }
 
 /**
@@ -216,7 +324,7 @@ export function readI64(buf: ArrayBuffer | ArrayBufferView, offset: number): big
  */
 export function ptrAddress(ptr: ArrayBuffer | null): bigint {
   if (ptr === null) return 0n;
-  return new DataView(ptr).getBigUint64(0, true);
+  return cachedDataView(ptr).getBigUint64(0, true);
 }
 
 /**

@@ -634,24 +634,6 @@ function getUsizeProp(obj: object, name: string): number | undefined {
   return int;
 }
 
-function resolveBuffer(value: unknown): {
-  buffer: ArrayBufferLike;
-  byteOffset: number;
-  byteLength: number;
-} {
-  if (value instanceof ArrayBufferCtor) {
-    return { buffer: value, byteOffset: 0, byteLength: value.byteLength };
-  }
-  if (ArrayBufferIsView(value)) {
-    return {
-      buffer: value.buffer,
-      byteOffset: value.byteOffset,
-      byteLength: value.byteLength,
-    };
-  }
-  throw new ErrorCtor('expected an ArrayBuffer or TypedArray');
-}
-
 function toInt32(value: unknown): number {
   if (typeof value === 'bigint') return NumberCtor(BigIntAsIntN(32, value));
   if (typeof value === 'symbol') return 0;
@@ -685,16 +667,13 @@ function pointerFromValue(value: unknown): bigint {
     if (value.byteLength < POINTER_SIZE) {
       throw new TypeErrorCtor('Pointer buffer must be at least 8 bytes');
     }
-    return new DataViewCtor(value, 0, POINTER_SIZE).getBigUint64(0, LITTLE_ENDIAN);
+    return cachedDataView(value).getBigUint64(0, LITTLE_ENDIAN);
   }
   if (ArrayBufferIsView(value)) {
     if (value.byteLength < POINTER_SIZE) {
       throw new TypeErrorCtor('Pointer buffer must be at least 8 bytes');
     }
-    return new DataViewCtor(value.buffer, value.byteOffset, POINTER_SIZE).getBigUint64(
-      0,
-      LITTLE_ENDIAN,
-    );
+    return cachedDataView(value.buffer).getBigUint64(value.byteOffset, LITTLE_ENDIAN);
   }
   throw new TypeErrorCtor('Expected a pointer buffer (ArrayBuffer) or null');
 }
@@ -702,8 +681,19 @@ function pointerFromValue(value: unknown): bigint {
 function pointerToValue(address: bigint): ArrayBuffer | null {
   if (address === 0n) return null;
   const ab = new ArrayBufferCtor(POINTER_SIZE);
-  new DataViewCtor(ab).setBigUint64(0, address, LITTLE_ENDIAN);
+  cachedDataView(ab).setBigUint64(0, address, LITTLE_ENDIAN);
   return ab;
+}
+
+const dataViewCache = new WeakMapCtor<ArrayBufferLike, DataView>();
+
+function cachedDataView(buffer: ArrayBufferLike): DataView {
+  let view = WeakMapPrototypeGet(dataViewCache, buffer);
+  if (view === undefined) {
+    view = new DataViewCtor(buffer);
+    WeakMapPrototypeSet(dataViewCache, buffer, view);
+  }
+  return view;
 }
 
 function layoutFromThis(self: unknown): CompiledLayout | undefined {
@@ -734,52 +724,65 @@ function structGet(
 ): unknown {
   const layout = layoutFromThis(this);
   if (layout === undefined) return undefined;
-  const buf = resolveBuffer(buffer);
+  let rawBuffer: ArrayBufferLike;
+  let baseOffset: number;
+  let byteLength: number;
+  if (buffer instanceof ArrayBufferCtor) {
+    rawBuffer = buffer;
+    baseOffset = 0;
+    byteLength = buffer.byteLength;
+  } else if (ArrayBufferIsView(buffer)) {
+    rawBuffer = buffer.buffer;
+    baseOffset = buffer.byteOffset;
+    byteLength = buffer.byteLength;
+  } else {
+    throw new ErrorCtor('expected an ArrayBuffer or TypedArray');
+  }
   if (typeof fieldName === 'symbol') throw new ErrorCtor('get: expected field name');
   const name = StringCtor(fieldName);
   const field = MapPrototypeGet(layout.fieldMap, name);
   if (field === undefined) throw new ErrorCtor(`get: unknown field '${name}'`);
-  if (buf.byteLength < field.offset + field.size) {
+  if (byteLength < field.offset + field.size) {
     throw new ErrorCtor('get: buffer is too small for struct field');
   }
-  const offset = buf.byteOffset + field.offset;
+  const offset = baseOffset + field.offset;
   if (field.nested !== null) {
     const out = new ArrayBufferCtor(field.size);
-    new Uint8ArrayCtor(out).set(new Uint8ArrayCtor(buf.buffer, offset, field.size));
+    new Uint8ArrayCtor(out).set(new Uint8ArrayCtor(rawBuffer, offset, field.size));
     return out;
   }
-  const view = new DataViewCtor(buf.buffer, offset, field.size);
+  const view = cachedDataView(rawBuffer);
   switch (field.type) {
     case 'bool':
-      return view.getUint8(0) !== 0;
+      return view.getUint8(offset) !== 0;
     case 'u8':
-      return view.getUint8(0);
+      return view.getUint8(offset);
     case 'i8':
-      return view.getInt8(0);
+      return view.getInt8(offset);
     case 'u16':
-      return view.getUint16(0, LITTLE_ENDIAN);
+      return view.getUint16(offset, LITTLE_ENDIAN);
     case 'i16':
-      return view.getInt16(0, LITTLE_ENDIAN);
+      return view.getInt16(offset, LITTLE_ENDIAN);
     case 'u32':
-      return view.getUint32(0, LITTLE_ENDIAN);
+      return view.getUint32(offset, LITTLE_ENDIAN);
     case 'i32':
-      return view.getInt32(0, LITTLE_ENDIAN);
+      return view.getInt32(offset, LITTLE_ENDIAN);
     case 'u64':
     case 'usize':
     case 'usizeBig':
-      return view.getBigUint64(0, LITTLE_ENDIAN);
+      return view.getBigUint64(offset, LITTLE_ENDIAN);
     case 'i64':
     case 'isize':
     case 'isizeBig':
-      return view.getBigInt64(0, LITTLE_ENDIAN);
+      return view.getBigInt64(offset, LITTLE_ENDIAN);
     case 'f32':
-      return view.getFloat32(0, LITTLE_ENDIAN);
+      return view.getFloat32(offset, LITTLE_ENDIAN);
     case 'f64':
-      return view.getFloat64(0, LITTLE_ENDIAN);
+      return view.getFloat64(offset, LITTLE_ENDIAN);
     case 'pointer':
     case 'ignoredPointer':
     case 'buffer':
-      return pointerToValue(view.getBigUint64(0, LITTLE_ENDIAN));
+      return pointerToValue(view.getBigUint64(offset, LITTLE_ENDIAN));
     default:
       return undefined;
   }
@@ -793,68 +796,94 @@ function structSet(
 ): void {
   const layout = layoutFromThis(this);
   if (layout === undefined) return;
-  const buf = resolveBuffer(buffer);
+  let rawBuffer: ArrayBufferLike;
+  let baseOffset: number;
+  let byteLength: number;
+  if (buffer instanceof ArrayBufferCtor) {
+    rawBuffer = buffer;
+    baseOffset = 0;
+    byteLength = buffer.byteLength;
+  } else if (ArrayBufferIsView(buffer)) {
+    rawBuffer = buffer.buffer;
+    baseOffset = buffer.byteOffset;
+    byteLength = buffer.byteLength;
+  } else {
+    throw new ErrorCtor('expected an ArrayBuffer or TypedArray');
+  }
   if (typeof fieldName === 'symbol') throw new ErrorCtor('set: expected field name');
   const name = StringCtor(fieldName);
   const field = MapPrototypeGet(layout.fieldMap, name);
   if (field === undefined) throw new ErrorCtor(`set: unknown field '${name}'`);
-  if (buf.byteLength < field.offset + field.size) {
+  if (byteLength < field.offset + field.size) {
     throw new ErrorCtor('set: buffer is too small for struct field');
   }
-  const offset = buf.byteOffset + field.offset;
+  const offset = baseOffset + field.offset;
   if (field.nested !== null) {
-    const src = resolveBuffer(value);
-    if (src.byteLength < field.size) {
+    let srcBuffer: ArrayBufferLike;
+    let srcOffset: number;
+    let srcLength: number;
+    if (value instanceof ArrayBufferCtor) {
+      srcBuffer = value;
+      srcOffset = 0;
+      srcLength = value.byteLength;
+    } else if (ArrayBufferIsView(value)) {
+      srcBuffer = value.buffer;
+      srcOffset = value.byteOffset;
+      srcLength = value.byteLength;
+    } else {
+      throw new ErrorCtor('expected an ArrayBuffer or TypedArray');
+    }
+    if (srcLength < field.size) {
       throw new ErrorCtor('set: nested struct buffer is too small');
     }
-    new Uint8ArrayCtor(buf.buffer, offset, field.size).set(
-      new Uint8ArrayCtor(src.buffer, src.byteOffset, field.size),
+    new Uint8ArrayCtor(rawBuffer, offset, field.size).set(
+      new Uint8ArrayCtor(srcBuffer, srcOffset, field.size),
     );
     return;
   }
-  const view = new DataViewCtor(buf.buffer, offset, field.size);
+  const view = cachedDataView(rawBuffer);
   switch (field.type) {
     case 'bool':
-      view.setUint8(0, value ? 1 : 0);
+      view.setUint8(offset, value ? 1 : 0);
       return;
     case 'u8':
-      view.setUint8(0, toInt32(value));
+      view.setUint8(offset, toInt32(value));
       return;
     case 'i8':
-      view.setInt8(0, toInt32(value));
+      view.setInt8(offset, toInt32(value));
       return;
     case 'u16':
-      view.setUint16(0, toInt32(value), LITTLE_ENDIAN);
+      view.setUint16(offset, toInt32(value), LITTLE_ENDIAN);
       return;
     case 'i16':
-      view.setInt16(0, toInt32(value), LITTLE_ENDIAN);
+      view.setInt16(offset, toInt32(value), LITTLE_ENDIAN);
       return;
     case 'u32':
-      view.setUint32(0, toInt32(value), LITTLE_ENDIAN);
+      view.setUint32(offset, toInt32(value), LITTLE_ENDIAN);
       return;
     case 'i32':
-      view.setInt32(0, toInt32(value), LITTLE_ENDIAN);
+      view.setInt32(offset, toInt32(value), LITTLE_ENDIAN);
       return;
     case 'u64':
     case 'usize':
     case 'usizeBig':
-      view.setBigUint64(0, toBigUint64(value), LITTLE_ENDIAN);
+      view.setBigUint64(offset, toBigUint64(value), LITTLE_ENDIAN);
       return;
     case 'i64':
     case 'isize':
     case 'isizeBig':
-      view.setBigInt64(0, toBigInt64(value), LITTLE_ENDIAN);
+      view.setBigInt64(offset, toBigInt64(value), LITTLE_ENDIAN);
       return;
     case 'f32':
-      view.setFloat32(0, toFloat(value), LITTLE_ENDIAN);
+      view.setFloat32(offset, toFloat(value), LITTLE_ENDIAN);
       return;
     case 'f64':
-      view.setFloat64(0, toFloat(value), LITTLE_ENDIAN);
+      view.setFloat64(offset, toFloat(value), LITTLE_ENDIAN);
       return;
     case 'pointer':
     case 'ignoredPointer':
     case 'buffer':
-      view.setBigUint64(0, pointerFromValue(value), LITTLE_ENDIAN);
+      view.setBigUint64(offset, pointerFromValue(value), LITTLE_ENDIAN);
       return;
   }
 }

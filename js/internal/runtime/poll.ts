@@ -11,6 +11,7 @@
  * @internal
  */
 import { dlopen } from 'fino:ffi';
+import { MinHeap, type MinHeapIndexHooks } from 'internal:collections/min-heap';
 import { errnoFn, LIBC, readErrno } from 'internal:io/platform';
 import { suppressSignal, unwatchSignal, watchSignal } from 'internal:process';
 import { elapsedMillis } from 'internal:runtime/clock';
@@ -27,6 +28,24 @@ import {
 interface PollWatch {
   fd: number;
   userData: number;
+}
+
+interface PollTimer {
+  id: number;
+  deadline: number;
+  sequence: number;
+  heapIndex: number;
+}
+
+const POLL_TIMER_HOOKS: MinHeapIndexHooks<PollTimer> = {
+  getIndex: (timer) => timer.heapIndex,
+  setIndex: (timer, index) => {
+    timer.heapIndex = index;
+  },
+};
+
+function comparePollTimers(a: PollTimer, b: PollTimer): number {
+  return a.deadline - b.deadline || a.sequence - b.sequence;
 }
 
 function openLib() {
@@ -100,11 +119,18 @@ export class PollBackend implements LoopBackend {
   readonly #reads = new Map<number, PollWatch>();
   readonly #writes = new Map<number, PollWatch>();
   readonly #persistentReads = new Map<number, PollWatch>();
-  readonly #timers = new Map<number, number>();
+  readonly #timerHeap = new MinHeap<PollTimer>(comparePollTimers, POLL_TIMER_HOOKS);
+  readonly #timerById = new Map<number, PollTimer>();
+  #nextTimerSeq = 0;
   readonly #completions: LoopEvent[] = [];
   readonly #signalFds = new Map<number, number>();
   readonly #signalFdToSig = new Map<number, number>();
   readonly #signalFdToToken = new Map<number, number>();
+  #pollCap = 16;
+  #pollBuf = new ArrayBuffer(16 * 8);
+  #pollView = new DataView(this.#pollBuf);
+  readonly #pollIndexByFd = new Map<number, number>();
+  readonly #signalDrainBuf = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
 
   constructor(deps: PollBackendDeps = defaultDeps()) {
     this.#deps = deps;
@@ -138,12 +164,30 @@ export class PollBackend implements LoopBackend {
 
   /** Arm a one-shot monotonic timer firing after `ms` milliseconds. */
   addTimer(id: number, ms: number): void {
-    this.#timers.set(id, elapsedMillis() + Math.max(0, ms));
+    const deadline = elapsedMillis() + Math.max(0, ms);
+    const existing = this.#timerById.get(id);
+    if (existing !== undefined) {
+      existing.deadline = deadline;
+      existing.sequence = this.#nextTimerSeq++;
+      this.#timerHeap.update(existing);
+      return;
+    }
+    const timer: PollTimer = {
+      id,
+      deadline,
+      sequence: this.#nextTimerSeq++,
+      heapIndex: -1,
+    };
+    this.#timerById.set(id, timer);
+    this.#timerHeap.push(timer);
   }
 
   /** Cancel a pending timer before it fires. */
   removeTimer(id: number): void {
-    this.#timers.delete(id);
+    const timer = this.#timerById.get(id);
+    if (timer === undefined) return;
+    this.#timerById.delete(id);
+    this.#timerHeap.delete(timer);
   }
 
   /** Watch Unix signal `signo` via the process-wide signal watch pipe. */
@@ -168,36 +212,70 @@ export class PollBackend implements LoopBackend {
   }
 
   #drainDueTimers(now: number, events: LoopEvent[]): void {
-    for (const [id, deadline] of this.#timers) {
-      if (deadline <= now) {
-        this.#timers.delete(id);
-        events.push({ ident: id, filter: EVFILT_TIMER, flags: 0, res: 0 });
-      }
+    while (this.#timerHeap.size > 0 && this.#timerHeap.peek()!.deadline <= now) {
+      const timer = this.#timerHeap.pop()!;
+      this.#timerById.delete(timer.id);
+      events.push({ ident: timer.id, filter: EVFILT_TIMER, flags: 0, res: 0 });
     }
   }
 
   #nextTimerDelay(timeoutMs: number | null): number {
     let delay = timeoutMs === null ? -1 : Math.max(0, timeoutMs);
-    const now = elapsedMillis();
-    for (const deadline of this.#timers.values()) {
-      const timerDelay = Math.max(0, Math.ceil(deadline - now));
+    const earliest = this.#timerHeap.peek();
+    if (earliest !== undefined) {
+      const timerDelay = Math.max(0, Math.ceil(earliest.deadline - elapsedMillis()));
       delay = delay < 0 ? timerDelay : Math.min(delay, timerDelay);
     }
     return delay < 0 ? -1 : Math.min(MAX_POLL_TIMEOUT_MS, Math.max(0, Math.ceil(delay)));
   }
 
-  #buildPollList(): Array<{ fd: number; events: number }> {
-    const watched = new Map<number, number>();
-    for (const watch of this.#reads.values()) {
-      watched.set(watch.fd, (watched.get(watch.fd) ?? 0) | POLLIN);
+  #ensurePollCapacity(needed: number): void {
+    if (needed <= this.#pollCap) return;
+    let nextCap = this.#pollCap;
+    while (nextCap < needed) nextCap <<= 1;
+    this.#pollCap = nextCap;
+    this.#pollBuf = new ArrayBuffer(nextCap * 8);
+    this.#pollView = new DataView(this.#pollBuf);
+  }
+
+  #fillPollBuffer(): number {
+    const indexByFd = this.#pollIndexByFd;
+    indexByFd.clear();
+    const maxEntries = this.#reads.size + this.#persistentReads.size + this.#writes.size;
+    if (maxEntries === 0) return 0;
+    this.#ensurePollCapacity(maxEntries);
+    const view = this.#pollView;
+    let count = 0;
+
+    for (const fd of this.#reads.keys()) {
+      const base = count * 8;
+      view.setInt32(base, fd, true);
+      view.setInt16(base + 4, POLLIN, true);
+      view.setInt16(base + 6, 0, true);
+      indexByFd.set(fd, count++);
     }
-    for (const watch of this.#persistentReads.values()) {
-      watched.set(watch.fd, (watched.get(watch.fd) ?? 0) | POLLIN);
+    for (const fd of this.#persistentReads.keys()) {
+      if (!indexByFd.has(fd)) {
+        const base = count * 8;
+        view.setInt32(base, fd, true);
+        view.setInt16(base + 4, POLLIN, true);
+        view.setInt16(base + 6, 0, true);
+        indexByFd.set(fd, count++);
+      }
     }
-    for (const watch of this.#writes.values()) {
-      watched.set(watch.fd, (watched.get(watch.fd) ?? 0) | POLLOUT);
+    for (const fd of this.#writes.keys()) {
+      const existing = indexByFd.get(fd);
+      if (existing !== undefined) {
+        view.setInt16(existing * 8 + 4, POLLIN | POLLOUT, true);
+      } else {
+        const base = count * 8;
+        view.setInt32(base, fd, true);
+        view.setInt16(base + 4, POLLOUT, true);
+        view.setInt16(base + 6, 0, true);
+        indexByFd.set(fd, count++);
+      }
     }
-    return Array.from(watched, ([fd, events]) => ({ fd, events }));
+    return count;
   }
 
   /** Block until backend events are ready or `timeoutMs` elapses. */
@@ -205,21 +283,15 @@ export class PollBackend implements LoopBackend {
     const events = this.#completions.splice(0);
     this.#drainDueTimers(elapsedMillis(), events);
     if (events.length > 0) return events;
-    const entries = this.#buildPollList();
+    const nfds = this.#fillPollBuffer();
     const pollTimeout = this.#nextTimerDelay(timeoutMs);
-    const buf = new ArrayBuffer(Math.max(1, entries.length) * 8);
-    const view = new DataView(buf);
-    for (let i = 0; i < entries.length; i++) {
-      const base = i * 8;
-      view.setInt32(base, entries[i]!.fd, true);
-      view.setInt16(base + 4, entries[i]!.events, true);
-      view.setInt16(base + 6, 0, true);
-    }
+    const buf = this.#pollBuf;
+    const view = this.#pollView;
     const deadline = pollTimeout > 0 ? elapsedMillis() + pollTimeout : null;
     let currentTimeout = pollTimeout;
     let rc: number;
     while (true) {
-      rc = Number(this.#deps.poll(buf, entries.length, currentTimeout));
+      rc = Number(this.#deps.poll(buf, nfds, currentTimeout));
       if (rc >= 0 || this.#deps.errno() !== EINTR) break;
       if (deadline !== null) {
         currentTimeout = Math.min(
@@ -231,14 +303,13 @@ export class PollBackend implements LoopBackend {
     if (rc < 0) return events;
     this.#drainDueTimers(elapsedMillis(), events);
     if (rc === 0) return events;
-    for (let i = 0; i < entries.length; i++) {
+    for (let i = 0; i < nfds; i++) {
       const { fd, revents } = readPollEvent(view, i);
       if (revents === 0) continue;
       const readiness = revents | (revents & (POLLERR | POLLHUP | POLLNVAL) ? POLLIN | POLLOUT : 0);
       const signo = this.#signalFdToSig.get(fd);
       if (signo !== undefined && readiness & POLLIN) {
-        const drained = new ArrayBuffer(SIGNAL_DRAIN_SIZE);
-        this.#deps.read(fd, drained, SIGNAL_DRAIN_SIZE);
+        this.#deps.read(fd, this.#signalDrainBuf, SIGNAL_DRAIN_SIZE);
         events.push({
           ident: signo,
           udata: this.#signalFdToToken.get(fd) ?? signo,
@@ -329,7 +400,9 @@ export class PollBackend implements LoopBackend {
     this.#reads.clear();
     this.#writes.clear();
     this.#persistentReads.clear();
-    this.#timers.clear();
+    this.#timerHeap.clear();
+    this.#timerById.clear();
+    this.#pollIndexByFd.clear();
     this.#completions.length = 0;
     this.#signalFds.clear();
     this.#signalFdToSig.clear();

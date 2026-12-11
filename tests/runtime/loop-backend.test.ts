@@ -395,6 +395,7 @@ describe('IoUringBackend (mocked ring)', () => {
     let mmapCount = 0;
     const munmaps: number[] = [];
     let closeCount = 0;
+    const enterCalls: Array<{ toSubmit: number; minComplete: number; flags: number }> = [];
     const submittedSqes: Array<{
       opcode: number;
       fd: number;
@@ -455,7 +456,9 @@ describe('IoUringBackend (mocked ring)', () => {
           }
           if (nr === SYS_IO_URING_ENTER) {
             const toSubmit = Number(a2);
+            const minComplete = Number(a3);
             const flags = Number(a4);
+            enterCalls.push({ toSubmit, minComplete, flags });
             const submitted = toSubmit > 0 ? consumeSqes(toSubmit) : 0;
             if ((flags & IORING_ENTER_GETEVENTS) !== 0) {
               opts?.onWaitEnter?.();
@@ -491,6 +494,7 @@ describe('IoUringBackend (mocked ring)', () => {
       cqRingBuf,
       sqesBuf,
       cqView,
+      enterCalls,
       submittedSqes,
       pushCqe,
       get munmaps() {
@@ -602,5 +606,35 @@ describe('IoUringBackend (mocked ring)', () => {
     t.throws(() => new IoUringBackend(8, fail3.lib), /io_uring mmap failed/);
     t.equal(fail3.munmaps.length, 2, 'unmaps sqRing and cqRing when sqes mmap returns MAP_FAILED');
     t.equal(fail3.closeCount, 1);
+  });
+
+  it('combines SQE submission and GETEVENTS wait into one io_uring_enter syscall', (t) => {
+    let onWait: (() => void) | undefined;
+    const mock = makeMockRing({ onWaitEnter: () => onWait?.() });
+    const ring = new IoUringBackend(8, mock.lib);
+    try {
+      ring.addRead(42, 1234);
+      ring.addWrite(43, 5678);
+      const beforeEnters = mock.enterCalls.length;
+      onWait = () => {
+        mock.pushCqe((4n << USER_DATA_SHIFT) | 99n, 7);
+      };
+      const events = ring.wait(null);
+      t.equal(events.length, 1);
+      t.equal(events[0]?.ident, 99);
+      t.equal(events[0]?.res, 7);
+      t.equal(
+        mock.enterCalls.length - beforeEnters,
+        1,
+        'wait(null) submits queued SQEs and waits in a single io_uring_enter call',
+      );
+      t.deepEqual(mock.enterCalls[beforeEnters], {
+        toSubmit: 2,
+        minComplete: 1,
+        flags: IORING_ENTER_GETEVENTS,
+      });
+    } finally {
+      ring.destroy();
+    }
   });
 });

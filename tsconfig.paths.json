@@ -688,6 +688,9 @@
       "internal:cluster/webtransport-transport": [
         "./js/internal/cluster/webtransport-transport.ts"
       ],
+      "internal:collections/min-heap": [
+        "./js/internal/collections/min-heap.ts"
+      ],
       "internal:commands/bench": [
         "./js/commands/bench.ts"
       ],
