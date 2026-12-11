@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use oxc_allocator::Allocator;
@@ -52,6 +53,8 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    publish_v8_src_binding(&manifest_dir, &out_dir);
 
     let js_src = manifest_dir.join("js");
     let js_out = out_dir.join("js");
@@ -571,4 +574,82 @@ fn find_v8_include() -> PathBuf {
     panic!(
         "Could not find {v8_package} include directory in Cargo registry. Set CARGO_HOME if needed."
     );
+}
+
+/// Best-effort publication of `gn_out/src_binding.rs` into the local shared V8
+/// cache after `rusty_v8` builds bindings. Never fails a build if the cache is
+/// unavailable or unwritable.
+fn publish_v8_src_binding(manifest_dir: &Path, out_dir: &Path) {
+    if env::var("FINO_V8_CACHE").as_deref() == Ok("0")
+        || env::var("CI").as_deref() == Ok("true")
+        || env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+    {
+        return;
+    }
+
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    let mut candidates = Vec::new();
+    if let Some(p3) = out_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        candidates.push(p3.join("gn_out/src_binding.rs"));
+        candidates.push(p3.join("build/gn_out/src_binding.rs"));
+        if let Some(p4) = p3.parent() {
+            candidates.push(p4.join("gn_out/src_binding.rs"));
+        }
+    }
+    let profile_target = manifest_dir.join("target").join(&profile);
+    candidates.push(profile_target.join("gn_out/src_binding.rs"));
+    candidates.push(profile_target.join("build/gn_out/src_binding.rs"));
+
+    let Some(src_binding) = candidates
+        .into_iter()
+        .find(|path| fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0))
+    else {
+        return;
+    };
+
+    let cache_script = manifest_dir.join("scripts/v8-cache.sh");
+    if !cache_script.is_file() {
+        return;
+    }
+
+    let mut command = Command::new("sh");
+    command.arg(&cache_script).arg("dir");
+    if profile == "release" {
+        command.arg("--release");
+    } else if profile != "debug" {
+        command.arg("--profile").arg(&profile);
+    }
+
+    let Ok(output) = command.output() else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let cache_dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if cache_dir.is_empty() {
+        return;
+    }
+
+    let cache_dir = PathBuf::from(cache_dir);
+    let cached_archive = cache_dir.join("librusty_v8.a");
+    let cached_binding = cache_dir.join("src_binding.rs");
+    if !fs::metadata(&cached_archive).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return;
+    }
+    if fs::metadata(&cached_binding).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return;
+    }
+
+    let tmp_path = cache_dir.join(format!("src_binding.rs.tmp.{}", std::process::id()));
+    let published = fs::copy(&src_binding, &tmp_path)
+        .and_then(|_| fs::rename(&tmp_path, &cached_binding))
+        .is_ok();
+    if !published {
+        let _ = fs::remove_file(&tmp_path);
+    }
 }

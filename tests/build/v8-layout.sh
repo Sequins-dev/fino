@@ -30,7 +30,7 @@ ninja_layout() {
 printf '%s\n' "$@"
 NINJA
     chmod +x "$ninja"
-    OUT_DIR="$out" CARGO_MANIFEST_DIR="$fixture/crate" \
+    FINO_V8_CACHE=0 OUT_DIR="$out" CARGO_MANIFEST_DIR="$fixture/crate" \
       "$repo_root/scripts/v8-ninja-wrapper.sh" -C "$gn" rusty_v8 > "$fixture/actual"
     printf '%s\n' -C "$gn" rusty_v8 > "$fixture/expected"
     cmp "$fixture/expected" "$fixture/actual"
