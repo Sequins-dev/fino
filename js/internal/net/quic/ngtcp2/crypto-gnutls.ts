@@ -135,10 +135,6 @@ const _GNUTLS_SYMBOLS = {
     parameters: [],
     result: 'i32',
   },
-  _gnutls_global_set_gettime_function: {
-    parameters: ['pointer'],
-    result: 'void',
-  },
   gnutls_certificate_allocate_credentials: {
     parameters: ['pointer'],
     result: 'i32',
@@ -352,8 +348,6 @@ const GNUTLS_CIPHER_PRIORITIES: Record<string, string> = {
 type FfiCallbackHandle = InstanceType<typeof FfiCallback>;
 
 let _initialized = false;
-let _gettimeCallback: FfiCallbackHandle | null = null;
-let _truncateTicketTimestamp = false;
 
 function errorString(code: number): string {
   try {
@@ -557,21 +551,9 @@ export function initCryptoGnutls(): void {
   requireCryptoGnutls();
   if (_initialized) return;
   check(gnutlsSym!.gnutls_global_init() as number, 'gnutls_global_init');
-  _gettimeCallback = new FfiCallback(
-    {
-      parameters: ['pointer'],
-      result: 'void',
-    },
-    (timespec: ArrayBuffer | null) => {
-      if (timespec === null) return;
-      const nowMs = Date.now();
-      const sec = BigInt(Math.floor(nowMs / 1e3));
-      const nsec = _truncateTicketTimestamp ? 0n : BigInt((nowMs % 1e3) * 1e6);
-      Pointer.writeI64(timespec, 0, sec);
-      Pointer.writeI64(timespec, 8, nsec);
-    },
-  );
-  gnutlsSym!._gnutls_global_set_gettime_function(_gettimeCallback.pointer);
+  // Do not install a Realm-scoped FfiCallback via _gnutls_global_set_gettime_function:
+  // that hook is process-global, so freeing the callback when the initializing Realm
+  // exits would leave GnuTLS in other Realms jumping into a freed trampoline.
   _initialized = true;
 }
 
@@ -1044,15 +1026,10 @@ export class GnuTlsQuicSession implements QuicTlsSession {
   }
 
   sendSessionTicket(count = 1): void {
-    _truncateTicketTimestamp = true;
-    try {
-      check(
-        gnutlsSym!.gnutls_session_ticket_send(this.#sessionHandle, count, 0) as number,
-        'gnutls_session_ticket_send',
-      );
-    } finally {
-      _truncateTicketTimestamp = false;
-    }
+    check(
+      gnutlsSym!.gnutls_session_ticket_send(this.#sessionHandle, count, 0) as number,
+      'gnutls_session_ticket_send',
+    );
   }
 
   setSessionTicketCallback(callback: ((ticket: Uint8Array) => void) | null): void {

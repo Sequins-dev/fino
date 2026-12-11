@@ -372,12 +372,24 @@ export class RpcClient {
       return;
     }
     // Fallback: direct native send for realms whose port is not installed yet.
-    const bytes = (serialize as (v: unknown) => Uint8Array[])(payload)[0]!;
-    (nativeSend as (h: Uint8Array, b: Uint8Array, s: Uint8Array[], p: unknown[]) => void)(
+    const sabs: SharedArrayBuffer[] = [];
+    const bytes = (
+      serialize as (v: unknown, t?: ArrayBuffer[], s?: SharedArrayBuffer[]) => Uint8Array[]
+    )(payload, undefined, sabs)[0]!;
+    (
+      nativeSend as (
+        h: Uint8Array,
+        b: Uint8Array,
+        s: Uint8Array[],
+        p: unknown[],
+        sabs?: SharedArrayBuffer[],
+      ) => void
+    )(
       encodeEnvelope({ kind, correlation: reqId }),
       bytes,
       [],
       [],
+      sabs.length > 0 ? sabs : undefined,
     );
   };
 

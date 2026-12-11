@@ -455,17 +455,20 @@ export class MessagePort extends EventTarget {
       const transferABs = rawTransfer
         ? (rawTransfer.filter((t) => t instanceof ArrayBuffer) as ArrayBuffer[])
         : [];
-      const serResult = (serialize as (v: unknown, t?: ArrayBuffer[]) => Uint8Array[])(
-        message,
-        transferABs.length > 0 ? transferABs : undefined,
-      );
-      const data = serResult[0];
+      const sabs: SharedArrayBuffer[] = [];
+      const serResult = (
+        serialize as (v: unknown, t?: ArrayBuffer[], s?: SharedArrayBuffer[]) => Uint8Array[]
+      )(message, transferABs.length > 0 ? transferABs : undefined, sabs);
+      const data = serResult[0]!;
       const stores = serResult.length > 1 ? serResult.slice(1) : ([] as Uint8Array[]);
-      (transitSend as (h: number, b: Uint8Array, s: Uint8Array[]) => void)(
-        this.#transitHandle,
-        data,
-        stores,
-      );
+      (
+        transitSend as (
+          h: number,
+          b: Uint8Array,
+          s: Uint8Array[],
+          sabs?: SharedArrayBuffer[],
+        ) => void
+      )(this.#transitHandle, data, stores, sabs.length > 0 ? sabs : undefined);
       return;
     }
     // --- Intra-Isolate mode ---
@@ -707,15 +710,27 @@ export class MessagePort extends EventTarget {
         // close() withdraws the watch; the check below then ends the loop.
         await readable(fd).catch(ignoreWithdrawn);
         if (self.#closed || self.#transitHandle === null) break;
-        const msgs = (transitRecv as (h: number) => [[Uint8Array[], [number, number][]]])(
-          handle,
-        ) as unknown as [[Uint8Array[], [number, number][]]];
-        for (const [byteArr, portArr] of msgs as any[]) {
+        const msgs = (
+          transitRecv as (
+            h: number,
+          ) => [[Uint8Array[], [number, number][], Uint8Array?, SharedArrayBuffer[]?]]
+        )(handle) as unknown as [
+          [Uint8Array[], [number, number][], Uint8Array?, SharedArrayBuffer[]?],
+        ];
+        for (const [byteArr, portArr, _header, sabArr] of msgs as any[]) {
           try {
             const [buf, ...stores] = byteArr as Uint8Array[];
-            const value = (deserialize as (b: Uint8Array, s?: Uint8Array[]) => unknown)(
-              buf,
+            const sabs = sabArr as SharedArrayBuffer[] | undefined;
+            const value = (
+              deserialize as (
+                b: Uint8Array,
+                s?: Uint8Array[],
+                sabs?: SharedArrayBuffer[],
+              ) => unknown
+            )(
+              buf!,
               stores.length > 0 ? stores : undefined,
+              sabs && sabs.length > 0 ? sabs : undefined,
             );
             const ports = (portArr as [number, number][]).map(([h, wfd]) =>
               MessagePort._fromTransit(h, wfd),

@@ -6,6 +6,7 @@
 //! holding a `SharedRef<BackingStore>` in `_store_pins`.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use ::v8;
 use libffi::middle::{Arg, Ret, arg};
@@ -23,6 +24,9 @@ struct AsyncFfiWork {
     result_type: NativeType,
     owned_args: Vec<OwnedArg>,
     _store_pins: SmallVec<[v8::SharedRef<v8::BackingStore>; 4]>,
+    /// Keeps the `dlopen` library mapped until the background C call returns,
+    /// even if JS calls `lib.close()` while this call is in flight.
+    _lib_guard: Option<Arc<super::library::DynLib>>,
 }
 // SAFETY: Cif / CodePtr are immutable read-only ABI metadata used only on the
 // background thread during the call. BackingStore references are thread-safe
@@ -335,6 +339,7 @@ pub fn ffi_call_async<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     symbol: &FfiSymbol,
     js_args: &[v8::Local<'s, v8::Value>],
+    lib_guard: Option<Arc<super::library::DynLib>>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     if js_args.len() != symbol.param_types.len() {
         v8util::throw_type_error(
@@ -387,6 +392,7 @@ pub fn ffi_call_async<'s>(
         result_type: symbol.result_type.clone(),
         owned_args,
         _store_pins: store_pins,
+        _lib_guard: lib_guard,
     };
 
     // Submit to the shared blocking pool (see src/async_rt/blocking.rs).
@@ -521,12 +527,16 @@ fn call_scalar_sync(
                 return Err("'buffer' cannot be used as an async FFI return type".to_string());
             }
             NativeType::Struct(layout) => {
-                let mut out = vec![0u8; layout.size];
+                // libffi requires the return buffer to be at least
+                // sizeof(ffi_arg) bytes even for smaller aggregates.
+                let alloc_size = layout.size.max(std::mem::size_of::<libffi::raw::ffi_arg>());
+                let mut out = vec![0u8; alloc_size];
                 if layout.size > 0 {
                     cif.call_return_into(code_ptr, &ffi_args, ret_from_mut_ptr(out.as_mut_ptr()));
                 } else {
                     cif.call_return_into(code_ptr, &ffi_args, Ret::void());
                 }
+                out.truncate(layout.size);
                 return Ok(crate::async_rt::RawFfiResult {
                     result_type: result_type.clone(),
                     bytes,
@@ -645,8 +655,12 @@ fn js_struct_bytes<'s>(
         );
         return None;
     }
+    if size > 0 && base.is_null() {
+        v8util::throw_type_error(scope, "Struct argument buffer is detached or null");
+        return None;
+    }
     let mut out = vec![0u8; size];
-    if size > 0 && !base.is_null() {
+    if size > 0 {
         unsafe { std::ptr::copy_nonoverlapping(base, out.as_mut_ptr(), size) };
     }
     Some(out)
@@ -741,7 +755,10 @@ unsafe fn dispatch_and_convert<'s>(
             pointer::into_js(scope, v)
         }
         NativeType::Struct(layout) => {
-            let mut out = vec![0u8; layout.size];
+            // libffi requires the return buffer to be at least
+            // sizeof(ffi_arg) bytes even for smaller aggregates.
+            let alloc_size = layout.size.max(std::mem::size_of::<libffi::raw::ffi_arg>());
+            let mut out = vec![0u8; alloc_size];
             if layout.size > 0 {
                 unsafe {
                     symbol

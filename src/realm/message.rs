@@ -45,6 +45,7 @@ pub fn build_message_from_args(
     data_arg: v8::Local<v8::Value>,
     transfer_stores_arg: v8::Local<v8::Value>,
     transfer_ports_arg: v8::Local<v8::Value>,
+    sab_stores_arg: v8::Local<v8::Value>,
 ) -> Option<ThreadMessage> {
     let header = bytes::u8a_to_vec(scope, header_arg).unwrap_or_default();
     let Ok(u8a) = v8::Local::<v8::Uint8Array>::try_from(data_arg) else {
@@ -57,11 +58,15 @@ pub fn build_message_from_args(
     let data = bytes::u8a_slice_to_vec(scope, u8a)?;
     let transfer_stores = bytes::copy_transfer_stores(scope, transfer_stores_arg);
     let transfer_ports = super::thread::extract_port_infos(scope, transfer_ports_arg);
+    let Ok(sab_stores) = super::serializer::extract_sab_stores(scope, sab_stores_arg) else {
+        return None;
+    };
     Some(ThreadMessage {
         header,
         data,
         transfer_stores,
         transfer_ports,
+        sab_stores,
     })
 }
 

@@ -441,6 +441,9 @@ fn scheduled_realm_send(
         Vec::new()
     };
     let transfer_ports = crate::realm::thread::extract_port_infos(scope, args.get(4));
+    let Ok(sab_stores) = crate::realm::serializer::extract_sab_stores(scope, args.get(5)) else {
+        return;
+    };
     let realms = scheduled_realms().lock().unwrap();
     let Some(realm) = realms.get(&handle) else {
         v8util::throw_error(
@@ -455,6 +458,7 @@ fn scheduled_realm_send(
         data,
         transfer_stores,
         transfer_ports,
+        sab_stores,
     });
     crate::fdutil::wake(realm.child_wake_write);
 }

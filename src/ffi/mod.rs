@@ -9,6 +9,7 @@ pub mod types;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ::v8;
 use libffi::middle::CodePtr;
@@ -107,7 +108,7 @@ fn dlopen_callback(
         }
     };
 
-    let lib_rc: Rc<RefCell<Option<DynLib>>> = Rc::new(RefCell::new(Some(lib)));
+    let lib_rc: Rc<RefCell<Option<Arc<DynLib>>>> = Rc::new(RefCell::new(Some(Arc::new(lib))));
     let symbols_obj = v8::Object::new(scope);
     let pointers_obj = v8::Object::new(scope);
     let n = prop_names.length();
@@ -159,7 +160,7 @@ fn dlopen_callback(
             scope,
             code_ptr,
             def_obj,
-            Rc::clone(&lib_rc),
+            LibOwner::Library(Rc::clone(&lib_rc)),
             &format!("dlopen: '{key_str}'"),
         ) {
             Some(f) => f,
@@ -176,6 +177,12 @@ fn dlopen_callback(
         lib_rc: Rc::clone(&lib_rc),
     });
     let close_ptr = Box::into_raw(close_data);
+    let close_addr = close_ptr as usize;
+    crate::async_rt::register_post_dispose_cleanup(Box::new(move || {
+        // SAFETY: Runs only after V8 Isolate disposal, when no FunctionTemplate
+        // can invoke close_callback again.
+        unsafe { drop(Box::from_raw(close_addr as *mut CloseData)) };
+    }));
     let close_ext = v8::External::new(scope, close_ptr as *mut std::ffi::c_void);
     let close_tmpl = v8::FunctionTemplate::builder(close_callback)
         .data(close_ext.into())
@@ -238,7 +245,7 @@ fn build_symbol_function<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code_ptr: CodePtr,
     def_obj: v8::Local<v8::Object>,
-    lib_rc: Rc<RefCell<Option<DynLib>>>,
+    lib_owner: LibOwner,
     describe: &str,
 ) -> Option<v8::Local<'s, v8::Function>> {
     let params_val =
@@ -306,19 +313,29 @@ fn build_symbol_function<'s>(
     let sym_data = Box::new(SymbolData {
         symbol: sym,
         scratch: RefCell::new(CallScratch::new()),
-        lib_rc,
+        lib_owner,
     });
 
     // Try to build a V8 Fast API overload for this symbol.
-    let fast_cfn = fast::build_fast_cfunction(&sym_data.symbol);
+    let fast_meta = fast::build_fast_cfunction(&sym_data.symbol);
 
     let sym_ptr = Box::into_raw(sym_data);
+    let sym_addr = sym_ptr as usize;
+    crate::async_rt::register_post_dispose_cleanup(Box::new(move || {
+        // SAFETY: Runs only after V8 Isolate disposal, when no FunctionTemplate
+        // or TurboFan code can reference `SymbolData` again.
+        unsafe { drop(Box::from_raw(sym_addr as *mut SymbolData)) };
+    }));
     let ext = v8::External::new(scope, sym_ptr as *mut std::ffi::c_void);
 
-    let sym_tmpl = if let Some(cfn) = fast_cfn {
-        // V8 retains the overload table for the lifetime of the function
-        // template, so rusty_v8 requires static storage here.
-        let overloads = Box::leak(Box::new([cfn]));
+    let sym_tmpl = if let Some(meta) = fast_meta {
+        // SAFETY: `meta` is moved into the isolate's post-dispose cleanup list
+        // immediately below, so its overloads remain valid until after V8
+        // Isolate disposal.
+        let overloads = unsafe { meta.overloads() };
+        crate::async_rt::register_post_dispose_cleanup(Box::new(move || {
+            drop(meta);
+        }));
         v8::FunctionTemplate::builder(symbol_call_callback)
             .data(ext.into())
             .build_fast(scope, overloads)
@@ -378,9 +395,10 @@ fn ffi_function_callback(
     };
 
     let code_ptr = CodePtr::from_ptr(raw);
-    let lib_rc: Rc<RefCell<Option<DynLib>>> = Rc::new(RefCell::new(None));
 
-    if let Some(f) = build_symbol_function(scope, code_ptr, def_obj, lib_rc, "ffiFunction") {
+    if let Some(f) =
+        build_symbol_function(scope, code_ptr, def_obj, LibOwner::Unowned, "ffiFunction")
+    {
         rv.set(f.into());
     }
 }
@@ -389,15 +407,35 @@ fn ffi_function_callback(
 // Per-symbol state
 // ---------------------------------------------------------------------------
 
+pub(super) enum LibOwner {
+    /// `ffiFunction`: caller owns the code pointer's lifetime.
+    Unowned,
+    /// `dlopen`: shared handle cleared by `lib.close()`.
+    Library(Rc<RefCell<Option<Arc<DynLib>>>>),
+}
+
+impl LibOwner {
+    /// Clone the `Arc<DynLib>` to keep the library mapped across a call, or
+    /// fail if a `dlopen`-backed library has already been closed.
+    pub(super) fn acquire(&self) -> Result<Option<Arc<DynLib>>, &'static str> {
+        match self {
+            Self::Unowned => Ok(None),
+            Self::Library(slot) => match slot.borrow().as_ref() {
+                Some(lib) => Ok(Some(Arc::clone(lib))),
+                None => Err("FFI library has been closed"),
+            },
+        }
+    }
+}
+
 pub(super) struct SymbolData {
     pub symbol: FfiSymbol,
     pub scratch: RefCell<CallScratch>,
-    #[allow(dead_code)]
-    pub lib_rc: Rc<RefCell<Option<DynLib>>>,
+    pub lib_owner: LibOwner,
 }
 
 struct CloseData {
-    lib_rc: Rc<RefCell<Option<DynLib>>>,
+    lib_rc: Rc<RefCell<Option<Arc<DynLib>>>>,
 }
 
 fn symbol_call_callback<'a>(
@@ -410,6 +448,13 @@ fn symbol_call_callback<'a>(
         Err(_) => return,
     };
     let sym_data = unsafe { &*(ext.value() as *const SymbolData) };
+    let lib_guard = match sym_data.lib_owner.acquire() {
+        Ok(guard) => guard,
+        Err(msg) => {
+            v8util::throw_error(scope, msg);
+            return;
+        }
+    };
     let count = args.length() as usize;
     let js_args: Vec<v8::Local<v8::Value>> = (0..count).map(|i| args.get(i as i32)).collect();
 
@@ -421,14 +466,23 @@ fn symbol_call_callback<'a>(
             );
             return;
         }
-        // Async path: offload to blocking pool, return a Promise.
-        if let Some(promise) = call::ffi_call_async(scope, &sym_data.symbol, &js_args) {
+        // Async path: offload to blocking pool, pinning `lib_guard` until done.
+        if let Some(promise) = call::ffi_call_async(scope, &sym_data.symbol, &js_args, lib_guard) {
             rv.set(promise.into());
         }
     } else {
-        // Sync path (unchanged).
-        let mut scratch = sym_data.scratch.borrow_mut();
-        if let Some(result) = ffi_call(scope, &sym_data.symbol, &js_args, &mut scratch) {
+        // Sync path: hold `lib_guard` across the C call and fall back to a
+        // stack-local CallScratch if a synchronous FfiCallback re-enters this
+        // same symbol on the current thread.
+        let _lib_guard = lib_guard;
+        let result = match sym_data.scratch.try_borrow_mut() {
+            Ok(mut scratch) => ffi_call(scope, &sym_data.symbol, &js_args, &mut scratch),
+            Err(_) => {
+                let mut fallback = CallScratch::new();
+                ffi_call(scope, &sym_data.symbol, &js_args, &mut fallback)
+            }
+        };
+        if let Some(result) = result {
             rv.set(result);
         }
     }
@@ -444,7 +498,8 @@ fn close_callback(
         Err(_) => return,
     };
     let close_data = unsafe { &*(ext.value() as *const CloseData) };
-    *close_data.lib_rc.borrow_mut() = None;
+    // Release the RefMut borrow before dropping the Arc<DynLib> (dlclose).
+    let _dropped = close_data.lib_rc.borrow_mut().take();
 }
 
 // ---------------------------------------------------------------------------
@@ -695,6 +750,19 @@ fn release_owner_cell(cell: v8::Local<v8::Value>) {
     crate::async_rt::release_native_owner(cell.data().unwrap().as_ptr() as usize);
 }
 
+fn extract_backing_store_pin(
+    scope: &mut v8::PinScope,
+    val: v8::Local<v8::Value>,
+) -> Option<v8::SharedRef<v8::BackingStore>> {
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(val) {
+        return Some(ab.get_backing_store());
+    }
+    if let Ok(abv) = v8::Local::<v8::ArrayBufferView>::try_from(val) {
+        return abv.buffer(scope).map(|ab| ab.get_backing_store());
+    }
+    None
+}
+
 fn ffi_resource_constructor(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -710,6 +778,37 @@ fn ffi_resource_constructor(
         v8util::throw_type_error(scope, "FfiResource pointer and destructor must not be null");
         return;
     }
+    let mut pinned_stores: Vec<v8::SharedRef<v8::BackingStore>> = Vec::new();
+    let pins_arg = args.get(2);
+    if !pins_arg.is_null_or_undefined() {
+        if let Ok(arr) = v8::Local::<v8::Array>::try_from(pins_arg) {
+            for i in 0..arr.length() {
+                let Some(elem) = get_own_index(scope, arr, i) else {
+                    v8util::throw_type_error(
+                        scope,
+                        "FfiResource pins must be ArrayBuffer or ArrayBufferView values",
+                    );
+                    return;
+                };
+                let Some(store) = extract_backing_store_pin(scope, elem) else {
+                    v8util::throw_type_error(
+                        scope,
+                        "FfiResource pins must be ArrayBuffer or ArrayBufferView values",
+                    );
+                    return;
+                };
+                pinned_stores.push(store);
+            }
+        } else if let Some(store) = extract_backing_store_pin(scope, pins_arg) {
+            pinned_stores.push(store);
+        } else {
+            v8util::throw_type_error(
+                scope,
+                "FfiResource pins must be an ArrayBuffer, ArrayBufferView, or array of them",
+            );
+            return;
+        }
+    }
     let pointer_address = pointer as usize;
     let destructor_address = destructor as usize;
     let cell = pointer::into_js(scope, pointer);
@@ -722,6 +821,7 @@ fn ffi_resource_constructor(
             unsafe {
                 release(pointer_address as *mut std::ffi::c_void);
             }
+            drop(pinned_stores);
         }),
     );
     let close = v8::FunctionTemplate::builder(ffi_callback_lease_close)
@@ -946,7 +1046,9 @@ fn struct_layout_from_value(
             kind,
         });
     }
-    Ok(Some(std::sync::Arc::new(StructLayout { fields, size })))
+    let layout = StructLayout { fields, size };
+    layout.validate()?;
+    Ok(Some(Arc::new(layout)))
 }
 
 fn get_usize_prop(
