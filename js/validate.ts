@@ -1,30 +1,41 @@
 /**
- * fino:validate - JSON Schema validation with fluent builders.
+ * fino:validate - JSON Schema Draft 2020-12 validation with fluent builders.
  *
- * JSON Schema specification: https://json-schema.org/specification
+ * Learn more:
+ * - JSON Schema Core (Draft 2020-12): https://json-schema.org/draft/2020-12/json-schema-core
+ * - JSON Schema Validation (Draft 2020-12): https://json-schema.org/draft/2020-12/json-schema-validation
  *
  * This module treats JSON Schema as the canonical schema representation. The
  * builder API is only a convenient way to construct JSON-Schema-shaped objects;
  * builders serialize directly with `toJSON()`, so they can be passed to
  * `JSON.stringify()` or stored on disk without a conversion step.
  *
- * Raw JSON Schema objects are accepted anywhere a builder is accepted. This is
- * intentional: applications can load schemas from disk, receive schemas from
- * tools, or build schemas fluently in code while using the same validator
- * pipeline.
+ * Raw JSON Schema objects and boolean schemas (`true` / `false`) are accepted
+ * anywhere a builder is accepted. This is intentional: applications can load
+ * schemas from disk, receive schemas from tools, or build schemas fluently in
+ * code while using the same validator pipeline.
  *
- * The supported JSON Schema subset is intentionally small and runtime-focused:
- * `type`, `const`, `enum`, `properties`, `required`, `additionalProperties`,
- * `items`, `prefixItems`, `anyOf`, string length/pattern/format constraints,
- * numeric minimum/maximum, and array length constraints. Unknown keywords are
- * preserved on schemas for tooling compatibility but ignored by validation.
- * Supported string formats are `email`, `url`, and `uri`.
+ * Supported JSON Schema Draft 2020-12 keywords:
+ * - Core & composition: boolean schemas (`true` / `false`), `$ref`, `$defs`,
+ *   `definitions`, `$anchor` (local fragment resolution, including recursive
+ *   schemas), `allOf`, `anyOf`, `oneOf`, `not`, `if` / `then` / `else`
+ * - Generic: `type`, `const`, `enum`, `default`
+ * - Strings: `minLength` / `maxLength` (Unicode code points), `pattern`,
+ *   `format` (`email`, `url`, `uri`, `uuid`, `date-time`, `date`, `time`,
+ *   `ipv4`, `ipv6`)
+ * - Numbers: `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+ *   `multipleOf`
+ * - Arrays: `prefixItems`, `items`, `minItems`, `maxItems`, `uniqueItems`,
+ *   `contains`, `minContains`, `maxContains`
+ * - Objects: `properties`, `patternProperties`, `additionalProperties`,
+ *   `required`, `dependentRequired`, `propertyNames`, `minProperties`,
+ *   `maxProperties`
  *
- * This is not a full JSON Schema implementation. `$ref`, `$defs`,
- * `definitions`, `oneOf`, `allOf`, `not`, pattern-property/dependency
- * keywords, unevaluated keywords, and unknown string formats are not resolved
- * or enforced in this release. Validate schemas with a full JSON Schema engine
- * first when unsupported keywords should be treated as application errors.
+ * Out-of-scope Draft 2020-12 features: remote/external `$ref` resolution,
+ * `$dynamicRef` / `$dynamicAnchor`, `unevaluatedProperties`,
+ * `unevaluatedItems`, `dependentSchemas`, `contentEncoding` /
+ * `contentMediaType`, and unknown string formats. Unknown keywords are
+ * preserved on schemas for tooling compatibility and ignored during validation.
  *
  * Validators are compiled into closure graphs. The implementation avoids
  * generated source and `eval`, but still avoids re-walking the schema metadata

@@ -24,6 +24,12 @@ import { deepEqual } from 'internal:value/equal';
 export type JsonSchema = Record<string, unknown>;
 
 /**
+ * Any valid JSON Schema node: either a schema object or a boolean schema
+ * (`true` accepts every value; `false` rejects every value; Core §4.3.2).
+ */
+export type JsonSchemaNode = JsonSchema | boolean;
+
+/**
  * One validation failure at a concrete input path.
  *
  * Issues are collected during traversal and attached to `ValidationError`.
@@ -150,14 +156,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * Detect a builder or compiled validator structurally so instances created in
- * another Realm still normalize to their underlying `schema` object.
+ * another Realm still normalize to their underlying `schema` value.
  */
-export function isSchemaBuilderLike(value: unknown): value is { schema: JsonSchema } {
+export function isSchemaBuilderLike(value: unknown): value is { schema: JsonSchemaNode } {
   if (value === null || typeof value !== 'object') return false;
   const candidate = value as Record<string, unknown>;
   return (
-    candidate.schema !== null &&
-    typeof candidate.schema === 'object' &&
+    (typeof candidate.schema === 'boolean' ||
+      (candidate.schema !== null && typeof candidate.schema === 'object')) &&
     typeof candidate.parse === 'function' &&
     typeof candidate.safeParse === 'function'
   );
@@ -173,21 +179,34 @@ export function isSchemaBuilderLike(value: unknown): value is { schema: JsonSche
  * returned unchanged.
  */
 export function normalizeSchema(schema: unknown): JsonSchema {
-  if (isSchemaBuilderLike(schema)) return schema.schema;
+  if (isSchemaBuilderLike(schema)) return schema.schema as JsonSchema;
   return schema as JsonSchema;
 }
 
-/** Validate that `schema` is a JSON Schema object or builder and return its schema object. */
+/**
+ * Validate that `schema` is a JSON Schema object, boolean schema (Core §4.3.2),
+ * or builder and return its canonical schema node.
+ */
+export function schemaNodeOf(schema: unknown): JsonSchemaNode {
+  if (typeof schema === 'boolean') return schema;
+  if (isSchemaBuilderLike(schema)) return schema.schema;
+  if (isRecord(schema)) return schema;
+  throw new Error('Expected JSON Schema object or boolean');
+}
+
+/** Validate that `schema` is a JSON Schema object, boolean schema, or builder and return it. */
 export function schemaOf(schema: unknown): JsonSchema {
-  if (!isRecord(schema) && !isSchemaBuilderLike(schema))
-    throw new Error('Expected JSON Schema object');
-  return normalizeSchema(schema);
+  return schemaNodeOf(schema) as JsonSchema;
 }
 
 const jsonEqualOptions = {
   // JSON Schema treats -0 and 0 as equal and NaN as unequal to itself.
   samePrimitive: (left: unknown, right: unknown): boolean => left === right,
 };
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 function issue(path: string, keyword: string, message: string, value: unknown): ValidationIssue {
   return {
@@ -230,208 +249,839 @@ function typeMatches(value: unknown, type: string): boolean {
   }
 }
 
-function formatMatches(value: string, format: string): boolean {
-  if (format === 'email') return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
-  if (format === 'url' || format === 'uri') {
-    try {
-      new URL(value);
-      return true;
-    } catch {
-      return false;
+/** Count Unicode code points (RFC 8259 / Validation §§6.3.1–6.3.2) without allocating. */
+function codePointLength(str: string): number {
+  let count = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
+function parseDecimal(n: number): { digits: bigint; exp: number } {
+  const raw = Math.abs(n).toString().toLowerCase();
+  let mantissa = raw;
+  let exp = 0;
+  const eIdx = raw.indexOf('e');
+  if (eIdx !== -1) {
+    mantissa = raw.slice(0, eIdx);
+    exp = Number.parseInt(raw.slice(eIdx + 1), 10);
+  }
+  const dotIdx = mantissa.indexOf('.');
+  if (dotIdx !== -1) {
+    exp -= mantissa.length - dotIdx - 1;
+    mantissa = mantissa.slice(0, dotIdx) + mantissa.slice(dotIdx + 1);
+  }
+  return { digits: BigInt(mantissa), exp };
+}
+
+/** Exact decimal multiple check (Validation §6.2.1), avoiding IEEE-754 division drift. */
+function isMultipleOf(value: number, divisor: number): boolean {
+  if (!Number.isFinite(value) || !Number.isFinite(divisor) || divisor <= 0) return false;
+  if (value === 0) return true;
+  if (Math.abs(value) < divisor) return false;
+  if (Number.isSafeInteger(value) && Number.isSafeInteger(divisor)) {
+    return value % divisor === 0;
+  }
+  const v = parseDecimal(value);
+  const d = parseDecimal(divisor);
+  const shift = v.exp - d.exp;
+  if (shift >= 0) {
+    return (v.digits * 10n ** BigInt(shift)) % d.digits === 0n;
+  }
+  return v.digits % (d.digits * 10n ** BigInt(-shift)) === 0n;
+}
+
+function hasUniqueItems(items: unknown[]): boolean {
+  if (items.length <= 1) return true;
+  const primitives = new Set<unknown>();
+  const objects: unknown[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item === null || typeof item !== 'object') {
+      if (Number.isNaN(item)) continue;
+      const key = Object.is(item, -0) ? 0 : item;
+      if (primitives.has(key)) return false;
+      primitives.add(key);
+    } else {
+      for (let j = 0; j < objects.length; j++) {
+        if (deepEqual(objects[j], item, jsonEqualOptions)) return false;
+      }
+      objects.push(item);
     }
   }
   return true;
 }
 
-/**
- * Compile a JSON Schema node into a validator closure.
- *
- * Each closure captures preprocessed child validators, regexes, enum lists, and
- * refinements for its schema node. Runtime validation then walks only the input
- * value and the compiled closure graph.
- */
-export function compileSchema(schema: JsonSchema): ValidatorFn {
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  switch (month) {
+    case 2:
+      return isLeapYear(year) ? 29 : 28;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    default:
+      return 31;
+  }
+}
+
+function isValidDateParts(year: number, month: number, day: number): boolean {
+  return month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month);
+}
+
+function isValidTimeParts(
+  hour: number,
+  minute: number,
+  second: number,
+  tzSign: string | undefined,
+  tzHour: number,
+  tzMinute: number,
+): boolean {
+  if (hour > 23 || minute > 59 || second > 60) return false;
+  if (tzSign !== undefined && (tzHour > 23 || tzMinute > 59)) return false;
+  if (second === 60) {
+    // RFC 3339 leap second is valid only at 23:59 UTC after applying the offset.
+    let utcMinutes = hour * 60 + minute;
+    if (tzSign === '+') utcMinutes -= tzHour * 60 + tzMinute;
+    else if (tzSign === '-') utcMinutes += tzHour * 60 + tzMinute;
+    utcMinutes = ((utcMinutes % 1440) + 1440) % 1440;
+    if (utcMinutes !== 23 * 60 + 59) return false;
+  }
+  return true;
+}
+
+function isValidDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (match === null) return false;
+  return isValidDateParts(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+function isValidTime(value: string): boolean {
+  const match = /^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/.exec(value);
+  if (match === null) return false;
+  const tzSign = match[5];
+  return isValidTimeParts(
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    tzSign,
+    tzSign !== undefined ? Number(match[6]) : 0,
+    tzSign !== undefined ? Number(match[7]) : 0,
+  );
+}
+
+function isValidDateTime(value: string): boolean {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/.exec(
+      value,
+    );
+  if (match === null) return false;
+  if (!isValidDateParts(Number(match[1]), Number(match[2]), Number(match[3]))) return false;
+  const tzSign = match[8];
+  return isValidTimeParts(
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6]),
+    tzSign,
+    tzSign !== undefined ? Number(match[9]) : 0,
+    tzSign !== undefined ? Number(match[10]) : 0,
+  );
+}
+
+function isValidIpv4(value: string): boolean {
+  if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(value)) return false;
+  const parts = value.split('.');
+  return parts.every((part) => Number(part) <= 255);
+}
+
+function isValidIpv6(value: string): boolean {
+  if (value.length === 0 || value.includes('%') || value.includes(':::')) return false;
+  const halves = value.split('::');
+  if (halves.length > 2) return false;
+  const parseGroups = (side: string, allowIpv4Tail: boolean): number => {
+    if (side === '') return 0;
+    const parts = side.split(':');
+    let count = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (allowIpv4Tail && i === parts.length - 1 && part.includes('.')) {
+        if (!isValidIpv4(part)) return -1;
+        count += 2;
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return -1;
+        count += 1;
+      }
+    }
+    return count;
+  };
+  if (halves.length === 1) return parseGroups(halves[0]!, true) === 8;
+  const left = parseGroups(halves[0]!, false);
+  const right = parseGroups(halves[1]!, true);
+  if (left < 0 || right < 0) return false;
+  // '::' must compress at least one 16-bit group (RFC 4291 §2.2).
+  return left + right < 8;
+}
+
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+function formatMatches(value: string, format: string): boolean {
+  switch (format) {
+    case 'email':
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+    case 'url':
+    case 'uri':
+      try {
+        new URL(value);
+        return true;
+      } catch {
+        return false;
+      }
+    case 'uuid':
+      return UUID_PATTERN.test(value);
+    case 'date-time':
+      return isValidDateTime(value);
+    case 'date':
+      return isValidDate(value);
+    case 'time':
+      return isValidTime(value);
+    case 'ipv4':
+      return isValidIpv4(value);
+    case 'ipv6':
+      return isValidIpv6(value);
+    default:
+      return true;
+  }
+}
+
+type InternalValidatorFn = (
+  value: unknown,
+  path: string,
+  activeRefs: Map<string, Set<InternalValidatorFn>> | null,
+) => {
+  value: unknown;
+  issues: ValidationIssue[];
+};
+
+interface CompilationContext {
+  root: JsonSchemaNode;
+  cache: Map<JsonSchema, InternalValidatorFn>;
+  anchors: Map<string, JsonSchemaNode>;
+}
+
+const SCHEMA_MAP_KEYWORDS = ['$defs', 'definitions', 'properties', 'patternProperties'];
+const SCHEMA_ARRAY_KEYWORDS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'];
+const SCHEMA_SINGLE_KEYWORDS = [
+  'additionalProperties',
+  'propertyNames',
+  'items',
+  'contains',
+  'not',
+  'if',
+  'then',
+  'else',
+];
+
+function collectAnchors(
+  node: unknown,
+  anchors: Map<string, JsonSchemaNode>,
+  visited: Set<object>,
+): void {
+  if (!isRecord(node) || visited.has(node)) return;
+  visited.add(node);
+  if (typeof node.$anchor === 'string' && node.$anchor.length > 0 && !anchors.has(node.$anchor)) {
+    anchors.set(node.$anchor, node);
+  }
+  for (const kw of SCHEMA_MAP_KEYWORDS) {
+    const map = node[kw];
+    if (isRecord(map)) {
+      for (const key of Object.keys(map)) collectAnchors(map[key], anchors, visited);
+    }
+  }
+  for (const kw of SCHEMA_ARRAY_KEYWORDS) {
+    const arr = node[kw];
+    if (Array.isArray(arr)) {
+      for (const item of arr) collectAnchors(item, anchors, visited);
+    }
+  }
+  for (const kw of SCHEMA_SINGLE_KEYWORDS) {
+    if (hasOwn(node, kw)) collectAnchors(node[kw], anchors, visited);
+  }
+}
+
+function decodePointerSegment(segment: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    decoded = segment;
+  }
+  // RFC 6901 §4: replace ~1 before ~0 so ~01 decodes to ~1 rather than /.
+  return decoded.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
+function resolveJsonPointer(root: JsonSchemaNode, pointer: string): JsonSchemaNode {
+  if (pointer === '') return root;
+  if (!pointer.startsWith('/')) {
+    throw new Error(`Invalid JSON Pointer: #${pointer}`);
+  }
+  const segments = pointer.slice(1).split('/');
+  let current: unknown = root;
+  for (const rawSegment of segments) {
+    const segment = decodePointerSegment(rawSegment);
+    if (Array.isArray(current)) {
+      if (!/^(?:0|[1-9]\d*)$/.test(segment)) {
+        throw new Error(`Unresolvable $ref pointer: #${pointer}`);
+      }
+      const idx = Number(segment);
+      if (idx >= current.length) {
+        throw new Error(`Unresolvable $ref pointer: #${pointer}`);
+      }
+      current = current[idx];
+    } else if (isRecord(current)) {
+      if (!hasOwn(current, segment)) {
+        throw new Error(`Unresolvable $ref pointer: #${pointer}`);
+      }
+      current = current[segment];
+    } else {
+      throw new Error(`Unresolvable $ref pointer: #${pointer}`);
+    }
+  }
+  if (typeof current === 'boolean' || isRecord(current)) return current;
+  throw new Error(`$ref target is not a JSON Schema: #${pointer}`);
+}
+
+function resolveLocalRef(ref: string, ctx: CompilationContext): JsonSchemaNode {
+  if (ref === '#') return ctx.root;
+  if (ref.startsWith('#/')) return resolveJsonPointer(ctx.root, ref.slice(1));
+  if (ref.startsWith('#')) {
+    const rawAnchor = ref.slice(1);
+    let anchorName: string;
+    try {
+      anchorName = decodeURIComponent(rawAnchor);
+    } catch {
+      anchorName = rawAnchor;
+    }
+    const target = ctx.anchors.get(anchorName);
+    if (target !== undefined) return target;
+    throw new Error(`Unresolvable $ref: ${ref}`);
+  }
+  throw new Error(`Unsupported external $ref: ${ref}`);
+}
+
+const trueSchemaValidator: InternalValidatorFn = (input) => ({
+  value: input,
+  issues: [],
+});
+
+const falseSchemaValidator: InternalValidatorFn = (input, path) => ({
+  value: input,
+  issues: [issue(path, 'false', 'value is rejected by false schema', input)],
+});
+
+function compileNode(node: JsonSchemaNode, ctx: CompilationContext): InternalValidatorFn {
+  if (typeof node === 'boolean') {
+    return node ? trueSchemaValidator : falseSchemaValidator;
+  }
+  const cached = ctx.cache.get(node);
+  if (cached !== undefined) return cached;
+
+  // Register a lazy indirection before recursing so cyclic $ref graphs terminate.
+  let compiled: InternalValidatorFn | null = null;
+  const lazyValidator: InternalValidatorFn = (input, path, activeRefs) =>
+    compiled!(input, path, activeRefs);
+  ctx.cache.set(node, lazyValidator);
+
+  const schema = node;
   const type = schemaType(schema);
-  const properties = isRecord(schema.properties) ? schema.properties : {};
-  const required = Array.isArray(schema.required)
-    ? new Set(schema.required.map(String))
-    : new Set<string>();
-  const propertyValidators = new Map<string, ValidatorFn>();
-  for (const key of Object.keys(properties))
-    propertyValidators.set(key, compileSchema(schemaOf(properties[key])));
-  const itemValidator = isRecord(schema.items) ? compileSchema(schema.items) : null;
-  const prefixSchemas = Array.isArray(schema.prefixItems)
-    ? schema.prefixItems.map((item) => compileSchema(schemaOf(item)))
-    : Array.isArray(schema.items)
-      ? schema.items.map((item) => compileSchema(schemaOf(item)))
+  const hasConst = hasOwn(schema, 'const');
+  const hasDefault = hasOwn(schema, 'default');
+  const enumValues = Array.isArray(schema.enum) ? schema.enum : null;
+
+  const properties = isRecord(schema.properties) ? schema.properties : null;
+  const propertyValidators = new Map<
+    string,
+    { validate: InternalValidatorFn; hasDefault: boolean }
+  >();
+  if (properties !== null) {
+    for (const key of Object.keys(properties)) {
+      const propNode = schemaNodeOf(properties[key]);
+      propertyValidators.set(key, {
+        validate: compileNode(propNode, ctx),
+        hasDefault: isRecord(propNode) && hasOwn(propNode, 'default'),
+      });
+    }
+  }
+
+  const patternPropertyValidators: Array<[RegExp, InternalValidatorFn]> = [];
+  if (isRecord(schema.patternProperties)) {
+    for (const patternStr of Object.keys(schema.patternProperties)) {
+      patternPropertyValidators.push([
+        new RegExp(patternStr),
+        compileNode(schemaNodeOf(schema.patternProperties[patternStr]), ctx),
+      ]);
+    }
+  }
+
+  const required = Array.isArray(schema.required) ? schema.required.map(String) : null;
+
+  const hasAdditionalProperties = hasOwn(schema, 'additionalProperties');
+  const additionalPropertiesFalse = schema.additionalProperties === false;
+  const additionalPropertyValidator =
+    hasAdditionalProperties &&
+    schema.additionalProperties !== false &&
+    schema.additionalProperties !== true
+      ? compileNode(schemaNodeOf(schema.additionalProperties), ctx)
       : null;
-  const additionalPropertyValidator = isRecord(schema.additionalProperties)
-    ? compileSchema(schema.additionalProperties)
+
+  const propertyNamesValidator = hasOwn(schema, 'propertyNames')
+    ? compileNode(schemaNodeOf(schema.propertyNames), ctx)
+    : null;
+
+  const dependentRequired: Array<[string, string[]]> | null = isRecord(schema.dependentRequired)
+    ? Object.entries(schema.dependentRequired)
+        .filter(([, deps]) => Array.isArray(deps))
+        .map(([key, deps]) => [key, (deps as unknown[]).map(String)])
+    : null;
+
+  const hasPrefixItems = Array.isArray(schema.prefixItems);
+  const prefixSchemas = hasPrefixItems
+    ? (schema.prefixItems as unknown[]).map((item) => compileNode(schemaNodeOf(item), ctx))
+    : Array.isArray(schema.items)
+      ? (schema.items as unknown[]).map((item) => compileNode(schemaNodeOf(item), ctx))
+      : null;
+
+  // Core §10.3.1.2: items applies to elements beyond prefixItems (or all elements if no prefixItems).
+  const itemValidator =
+    hasOwn(schema, 'items') && !Array.isArray(schema.items)
+      ? compileNode(schemaNodeOf(schema.items), ctx)
+      : null;
+
+  const containsValidator = hasOwn(schema, 'contains')
+    ? compileNode(schemaNodeOf(schema.contains), ctx)
+    : null;
+  const minContains = typeof schema.minContains === 'number' ? schema.minContains : 1;
+  const maxContains = typeof schema.maxContains === 'number' ? schema.maxContains : undefined;
+
+  const refValidator =
+    typeof schema.$ref === 'string' ? compileNode(resolveLocalRef(schema.$ref, ctx), ctx) : null;
+
+  const allOf = Array.isArray(schema.allOf)
+    ? (schema.allOf as unknown[]).map((item) => compileNode(schemaNodeOf(item), ctx))
     : null;
   const anyOf = Array.isArray(schema.anyOf)
-    ? schema.anyOf.map((item) => compileSchema(schemaOf(item)))
+    ? (schema.anyOf as unknown[]).map((item) => compileNode(schemaNodeOf(item), ctx))
     : null;
+  const oneOf = Array.isArray(schema.oneOf)
+    ? (schema.oneOf as unknown[]).map((item) => compileNode(schemaNodeOf(item), ctx))
+    : null;
+  const notValidator = hasOwn(schema, 'not') ? compileNode(schemaNodeOf(schema.not), ctx) : null;
+
+  const ifValidator = hasOwn(schema, 'if') ? compileNode(schemaNodeOf(schema.if), ctx) : null;
+  const thenValidator =
+    ifValidator !== null && hasOwn(schema, 'then')
+      ? compileNode(schemaNodeOf(schema.then), ctx)
+      : null;
+  const elseValidator =
+    ifValidator !== null && hasOwn(schema, 'else')
+      ? compileNode(schemaNodeOf(schema.else), ctx)
+      : null;
+
   const refinements =
     ((schema as Record<symbol, unknown>)[refinementsSymbol] as Refinement[] | undefined) ?? [];
   const pattern = typeof schema.pattern === 'string' ? new RegExp(schema.pattern) : null;
-  return function validateValue(input: unknown, path: string) {
+  const minLength = typeof schema.minLength === 'number' ? schema.minLength : undefined;
+  const maxLength = typeof schema.maxLength === 'number' ? schema.maxLength : undefined;
+  const format = typeof schema.format === 'string' ? schema.format : undefined;
+  const minimum = typeof schema.minimum === 'number' ? schema.minimum : undefined;
+  const maximum = typeof schema.maximum === 'number' ? schema.maximum : undefined;
+  const exclusiveMinimum =
+    typeof schema.exclusiveMinimum === 'number' ? schema.exclusiveMinimum : undefined;
+  const exclusiveMaximum =
+    typeof schema.exclusiveMaximum === 'number' ? schema.exclusiveMaximum : undefined;
+  const multipleOf = typeof schema.multipleOf === 'number' ? schema.multipleOf : undefined;
+  const minItems = typeof schema.minItems === 'number' ? schema.minItems : undefined;
+  const maxItems = typeof schema.maxItems === 'number' ? schema.maxItems : undefined;
+  const uniqueItems = schema.uniqueItems === true;
+  const minProperties = typeof schema.minProperties === 'number' ? schema.minProperties : undefined;
+  const maxProperties = typeof schema.maxProperties === 'number' ? schema.maxProperties : undefined;
+
+  const validateValue: InternalValidatorFn = (input, path, activeRefs) => {
     let value = input;
     const issues: ValidationIssue[] = [];
-    if (value === undefined && Object.prototype.hasOwnProperty.call(schema, 'default')) {
+    if (value === undefined && hasDefault) {
       value = structuredClone(schema.default);
     }
-    if (anyOf !== null) {
-      const branchIssues: ValidationIssue[] = [];
-      for (const validateBranch of anyOf) {
-        const result = validateBranch(value, path);
-        if (result.issues.length === 0)
-          return {
-            value: result.value,
-            issues: [],
-          };
-        branchIssues.push(...result.issues);
-      }
-      issues.push(issue(path, 'anyOf', 'must match at least one schema', value));
-      return {
-        value,
-        issues: issues.concat(branchIssues.slice(0, 3)),
-      };
-    }
-    if (
-      Object.prototype.hasOwnProperty.call(schema, 'const') &&
-      !deepEqual(value, schema.const, jsonEqualOptions)
-    ) {
+    if (hasConst && !deepEqual(value, schema.const, jsonEqualOptions)) {
       issues.push(issue(path, 'const', `must equal ${JSON.stringify(schema.const)}`, value));
-      return {
-        value,
-        issues,
-      };
     }
     if (
-      Array.isArray(schema.enum) &&
-      !schema.enum.some((item) => deepEqual(item, value, jsonEqualOptions))
+      enumValues !== null &&
+      !enumValues.some((item) => deepEqual(item, value, jsonEqualOptions))
     ) {
       issues.push(
         issue(
           path,
           'enum',
-          `must be one of ${schema.enum.map((item) => JSON.stringify(item)).join(', ')}`,
+          `must be one of ${enumValues.map((item) => JSON.stringify(item)).join(', ')}`,
           value,
         ),
       );
-      return {
-        value,
-        issues,
-      };
     }
+    let typeFailed = false;
     if (
       type !== undefined &&
       !(Array.isArray(type)
         ? type.some((item) => typeMatches(value, item))
         : typeMatches(value, type))
     ) {
+      typeFailed = true;
       issues.push(
         issue(path, 'type', `expected ${Array.isArray(type) ? type.join(' or ') : type}`, value),
       );
-      return {
-        value,
-        issues,
-      };
     }
+
     if (typeof value === 'string') {
-      if (typeof schema.minLength === 'number' && value.length < schema.minLength)
-        issues.push(
-          issue(path, 'minLength', `must be at least ${schema.minLength} characters`, value),
-        );
-      if (typeof schema.maxLength === 'number' && value.length > schema.maxLength)
-        issues.push(
-          issue(path, 'maxLength', `must be at most ${schema.maxLength} characters`, value),
-        );
-      if (pattern !== null && !pattern.test(value))
+      if (minLength !== undefined || maxLength !== undefined) {
+        const len = codePointLength(value);
+        if (minLength !== undefined && len < minLength) {
+          issues.push(issue(path, 'minLength', `must be at least ${minLength} characters`, value));
+        }
+        if (maxLength !== undefined && len > maxLength) {
+          issues.push(issue(path, 'maxLength', `must be at most ${maxLength} characters`, value));
+        }
+      }
+      if (pattern !== null && !pattern.test(value)) {
         issues.push(issue(path, 'pattern', `must match pattern ${schema.pattern}`, value));
-      if (typeof schema.format === 'string' && !formatMatches(value, schema.format))
-        issues.push(issue(path, 'format', `must match format ${schema.format}`, value));
+      }
+      if (format !== undefined && !formatMatches(value, format)) {
+        issues.push(issue(path, 'format', `must match format ${format}`, value));
+      }
     }
+
     if (typeof value === 'number') {
-      if (typeof schema.minimum === 'number' && value < schema.minimum)
-        issues.push(issue(path, 'minimum', `must be >= ${schema.minimum}`, value));
-      if (typeof schema.maximum === 'number' && value > schema.maximum)
-        issues.push(issue(path, 'maximum', `must be <= ${schema.maximum}`, value));
+      if (minimum !== undefined && value < minimum) {
+        issues.push(issue(path, 'minimum', `must be >= ${minimum}`, value));
+      }
+      if (maximum !== undefined && value > maximum) {
+        issues.push(issue(path, 'maximum', `must be <= ${maximum}`, value));
+      }
+      if (exclusiveMinimum !== undefined && value <= exclusiveMinimum) {
+        issues.push(issue(path, 'exclusiveMinimum', `must be > ${exclusiveMinimum}`, value));
+      }
+      if (exclusiveMaximum !== undefined && value >= exclusiveMaximum) {
+        issues.push(issue(path, 'exclusiveMaximum', `must be < ${exclusiveMaximum}`, value));
+      }
+      if (multipleOf !== undefined && !isMultipleOf(value, multipleOf)) {
+        issues.push(issue(path, 'multipleOf', `must be a multiple of ${multipleOf}`, value));
+      }
     }
+
     if (Array.isArray(value)) {
-      if (typeof schema.minItems === 'number' && value.length < schema.minItems)
-        issues.push(
-          issue(path, 'minItems', `must contain at least ${schema.minItems} items`, value),
-        );
-      if (typeof schema.maxItems === 'number' && value.length > schema.maxItems)
-        issues.push(
-          issue(path, 'maxItems', `must contain at most ${schema.maxItems} items`, value),
-        );
+      if (minItems !== undefined && value.length < minItems) {
+        issues.push(issue(path, 'minItems', `must contain at least ${minItems} items`, value));
+      }
+      if (maxItems !== undefined && value.length > maxItems) {
+        issues.push(issue(path, 'maxItems', `must contain at most ${maxItems} items`, value));
+      }
+      if (uniqueItems && !hasUniqueItems(value)) {
+        issues.push(issue(path, 'uniqueItems', 'array items must be unique', value));
+      }
       const out = value.slice();
       if (prefixSchemas !== null) {
-        for (let i = 0; i < prefixSchemas.length; i++) {
-          const result = prefixSchemas[i]!(out[i], childPath(path, i));
-          out[i] = result.value;
-          issues.push(...result.issues);
-        }
-        if (schema.maxItems === undefined && value.length > prefixSchemas.length) {
-          issues.push(
-            issue(path, 'maxItems', `must contain at most ${prefixSchemas.length} items`, value),
-          );
-        }
-      } else if (itemValidator !== null) {
-        for (let i = 0; i < out.length; i++) {
-          const result = itemValidator(out[i], childPath(path, i));
+        const prefixLimit = Math.min(out.length, prefixSchemas.length);
+        for (let i = 0; i < prefixLimit; i++) {
+          const result = prefixSchemas[i]!(out[i], childPath(path, i), activeRefs);
           out[i] = result.value;
           issues.push(...result.issues);
         }
       }
+      if (itemValidator !== null) {
+        const start = prefixSchemas !== null ? prefixSchemas.length : 0;
+        for (let i = start; i < out.length; i++) {
+          const result = itemValidator(out[i], childPath(path, i), activeRefs);
+          out[i] = result.value;
+          issues.push(...result.issues);
+        }
+      }
+      if (containsValidator !== null) {
+        let matchCount = 0;
+        for (let i = 0; i < out.length; i++) {
+          const result = containsValidator(out[i], childPath(path, i), activeRefs);
+          if (result.issues.length === 0) matchCount++;
+        }
+        if (matchCount < minContains) {
+          issues.push(
+            issue(path, 'contains', `must contain at least ${minContains} matching item(s)`, value),
+          );
+        }
+        if (maxContains !== undefined && matchCount > maxContains) {
+          issues.push(
+            issue(
+              path,
+              'maxContains',
+              `must contain at most ${maxContains} matching item(s)`,
+              value,
+            ),
+          );
+        }
+      }
       value = out;
     }
+
     if (isRecord(value)) {
       const out: Record<string, unknown> = { ...value };
-      for (const [key, validateProperty] of propertyValidators) {
-        if (!Object.prototype.hasOwnProperty.call(out, key)) {
-          const propSchema = schemaOf(properties[key]);
-          if (Object.prototype.hasOwnProperty.call(propSchema, 'default')) {
-            const result = validateProperty(undefined, childPath(path, key));
+      for (const [key, prop] of propertyValidators) {
+        if (!hasOwn(out, key)) {
+          if (prop.hasDefault) {
+            const result = prop.validate(undefined, childPath(path, key), activeRefs);
             out[key] = result.value;
             issues.push(...result.issues);
-            continue;
           }
-          if (required.has(key))
-            issues.push(issue(childPath(path, key), 'required', 'is required', undefined));
           continue;
         }
-        const result = validateProperty(out[key], childPath(path, key));
+        const result = prop.validate(out[key], childPath(path, key), activeRefs);
         out[key] = result.value;
         issues.push(...result.issues);
       }
-      if (schema.additionalProperties === false) {
-        for (const key of Object.keys(out)) {
-          if (!propertyValidators.has(key))
-            issues.push(
-              issue(childPath(path, key), 'additionalProperties', 'is not allowed', out[key]),
-            );
-        }
-      } else if (additionalPropertyValidator !== null) {
-        for (const key of Object.keys(out)) {
-          if (propertyValidators.has(key)) continue;
-          const result = additionalPropertyValidator(out[key], childPath(path, key));
-          out[key] = result.value;
-          issues.push(...result.issues);
+
+      // Validation §6.5.3: required applies independently of properties.
+      if (required !== null) {
+        for (const key of required) {
+          if (!hasOwn(out, key)) {
+            issues.push(issue(childPath(path, key), 'required', 'is required', undefined));
+          }
         }
       }
+
+      const keys = Object.keys(out);
+      if (minProperties !== undefined && keys.length < minProperties) {
+        issues.push(
+          issue(path, 'minProperties', `must have at least ${minProperties} properties`, value),
+        );
+      }
+      if (maxProperties !== undefined && keys.length > maxProperties) {
+        issues.push(
+          issue(path, 'maxProperties', `must have at most ${maxProperties} properties`, value),
+        );
+      }
+
+      if (
+        patternPropertyValidators.length > 0 ||
+        additionalPropertiesFalse ||
+        additionalPropertyValidator !== null
+      ) {
+        for (const key of keys) {
+          let matched = propertyValidators.has(key);
+          for (let i = 0; i < patternPropertyValidators.length; i++) {
+            const [regex, validatePatternProp] = patternPropertyValidators[i]!;
+            if (regex.test(key)) {
+              matched = true;
+              const result = validatePatternProp(out[key], childPath(path, key), activeRefs);
+              out[key] = result.value;
+              issues.push(...result.issues);
+            }
+          }
+          if (!matched) {
+            if (additionalPropertiesFalse) {
+              issues.push(
+                issue(childPath(path, key), 'additionalProperties', 'is not allowed', out[key]),
+              );
+            } else if (additionalPropertyValidator !== null) {
+              const result = additionalPropertyValidator(
+                out[key],
+                childPath(path, key),
+                activeRefs,
+              );
+              out[key] = result.value;
+              issues.push(...result.issues);
+            }
+          }
+        }
+      }
+
+      if (dependentRequired !== null) {
+        for (let i = 0; i < dependentRequired.length; i++) {
+          const [key, deps] = dependentRequired[i]!;
+          if (!hasOwn(out, key)) continue;
+          for (let j = 0; j < deps.length; j++) {
+            const dep = deps[j]!;
+            if (!hasOwn(out, dep)) {
+              issues.push(
+                issue(
+                  childPath(path, dep),
+                  'dependentRequired',
+                  `is required when '${key}' is present`,
+                  undefined,
+                ),
+              );
+            }
+          }
+        }
+      }
+
+      if (propertyNamesValidator !== null) {
+        for (const key of keys) {
+          const result = propertyNamesValidator(key, childPath(path, key), activeRefs);
+          if (result.issues.length > 0) {
+            issues.push(
+              issue(
+                childPath(path, key),
+                'propertyNames',
+                `property name '${key}' is invalid: ${result.issues[0]!.message}`,
+                key,
+              ),
+            );
+          }
+        }
+      }
+
       value = out;
     }
-    for (const refinement of refinements) {
-      if (!refinement.fn(value)) issues.push(issue(path, 'refine', refinement.message, value));
+
+    // Core §8.2.3.1: $ref evaluates alongside sibling keywords in Draft 2020-12.
+    if (refValidator !== null) {
+      const refs = activeRefs ?? new Map<string, Set<InternalValidatorFn>>();
+      let seenAtPath = refs.get(path);
+      if (seenAtPath === undefined) {
+        seenAtPath = new Set<InternalValidatorFn>();
+        refs.set(path, seenAtPath);
+      }
+      if (seenAtPath.has(refValidator)) {
+        issues.push(issue(path, '$ref', `cyclic $ref detected at '${schema.$ref}'`, value));
+      } else {
+        seenAtPath.add(refValidator);
+        try {
+          const result = refValidator(value, path, refs);
+          if (result.issues.length === 0) value = result.value;
+          else issues.push(...result.issues);
+        } finally {
+          seenAtPath.delete(refValidator);
+          if (seenAtPath.size === 0) refs.delete(path);
+        }
+      }
     }
+
+    // Core §10.2.1.1: allOf evaluates alongside sibling keywords.
+    if (allOf !== null) {
+      for (let i = 0; i < allOf.length; i++) {
+        const result = allOf[i]!(value, path, activeRefs);
+        if (result.issues.length === 0) value = result.value;
+        else issues.push(...result.issues);
+      }
+    }
+
+    // Core §10.2.1.2: anyOf evaluates alongside sibling keywords.
+    if (anyOf !== null) {
+      let matched = false;
+      let matchedValue = value;
+      const branchIssues: ValidationIssue[] = [];
+      for (let i = 0; i < anyOf.length; i++) {
+        const result = anyOf[i]!(value, path, activeRefs);
+        if (result.issues.length === 0) {
+          matched = true;
+          matchedValue = result.value;
+          break;
+        }
+        branchIssues.push(...result.issues);
+      }
+      if (matched) {
+        value = matchedValue;
+      } else {
+        issues.push(issue(path, 'anyOf', 'must match at least one schema', value));
+        issues.push(...branchIssues.slice(0, 3));
+      }
+    }
+
+    // Core §10.2.1.3: oneOf succeeds iff exactly one subschema validates.
+    if (oneOf !== null) {
+      let matchCount = 0;
+      let matchedValue = value;
+      for (let i = 0; i < oneOf.length; i++) {
+        const result = oneOf[i]!(value, path, activeRefs);
+        if (result.issues.length === 0) {
+          matchCount++;
+          matchedValue = result.value;
+        }
+      }
+      if (matchCount === 1) {
+        value = matchedValue;
+      } else {
+        issues.push(
+          issue(path, 'oneOf', `must match exactly one schema (matched ${matchCount})`, value),
+        );
+      }
+    }
+
+    // Core §10.2.1.4: not succeeds iff subschema fails.
+    if (notValidator !== null) {
+      const result = notValidator(value, path, activeRefs);
+      if (result.issues.length === 0) {
+        issues.push(issue(path, 'not', 'must not match negated schema', value));
+      }
+    }
+
+    // Core §§10.2.2.1–10.2.2.3: conditional if / then / else.
+    if (ifValidator !== null) {
+      const ifResult = ifValidator(value, path, activeRefs);
+      if (ifResult.issues.length === 0) {
+        if (thenValidator !== null) {
+          const thenResult = thenValidator(value, path, activeRefs);
+          if (thenResult.issues.length === 0) value = thenResult.value;
+          else issues.push(...thenResult.issues);
+        }
+      } else if (elseValidator !== null) {
+        const elseResult = elseValidator(value, path, activeRefs);
+        if (elseResult.issues.length === 0) value = elseResult.value;
+        else issues.push(...elseResult.issues);
+      }
+    }
+
+    if (!typeFailed) {
+      for (const refinement of refinements) {
+        if (!refinement.fn(value)) issues.push(issue(path, 'refine', refinement.message, value));
+      }
+    }
+
     return {
       value,
       issues,
     };
   };
+
+  compiled = validateValue;
+  ctx.cache.set(node, validateValue);
+  return validateValue;
+}
+
+/**
+ * Compile a JSON Schema node (object or boolean) into a validator closure.
+ *
+ * Each closure captures preprocessed child validators, regexes, enum lists,
+ * resolved local `$ref` targets, and refinements for its schema node. Runtime
+ * validation then walks only the input value and the compiled closure graph.
+ */
+export function compileSchema(schema: JsonSchemaNode): ValidatorFn {
+  const anchors = new Map<string, JsonSchemaNode>();
+  collectAnchors(schema, anchors, new Set());
+  const ctx: CompilationContext = {
+    root: schema,
+    cache: new Map(),
+    anchors,
+  };
+  const rootValidator = compileNode(schema, ctx);
+  return (value: unknown, path: string) => rootValidator(value, path, null);
 }
 
 /**

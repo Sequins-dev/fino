@@ -251,7 +251,10 @@ class StringBuilder extends SchemaBuilder<string> {
     return this;
   }
 
-  /** Require a string format (`email`, `url`, `uri`, or preserved custom format). */
+  /**
+   * Require a string format (`email`, `url`, `uri`, `uuid`, `date-time`,
+   * `date`, `time`, `ipv4`, `ipv6`, or preserved custom format).
+   */
   format(format: string): this {
     this.schema.format = format;
     return this;
@@ -307,7 +310,11 @@ class ObjectBuilder<
 
 function isOptional(schema: unknown): boolean {
   const actual = schemaOf(schema);
-  return (actual as Record<symbol, unknown>)[optionalSymbol] === true;
+  return (
+    typeof actual === 'object' &&
+    actual !== null &&
+    (actual as Record<symbol, unknown>)[optionalSymbol] === true
+  );
 }
 
 function object<S extends Record<string, unknown>>(shape: S): ObjectBuilder<InferShape<S>> {

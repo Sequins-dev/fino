@@ -16,6 +16,10 @@ interface ChildResult {
   message?: string;
 }
 const fs = new DiskFileSystem();
+const decoder = new TextDecoder();
+async function readText(path: string): Promise<string> {
+  return decoder.decode(await fs.readFile(path));
+}
 const wptRoot = wptCheckoutDir();
 const testPath = argv[2] ?? '';
 const subtest = argv[3] === undefined || argv[3] === '' ? null : argv[3];
@@ -185,19 +189,19 @@ async function preloadWorkerImportScripts(basePath: string, source: string): Pro
     const path = scriptPath(basePath, specifier);
     workerImportScriptSources.set(specifier, {
       path,
-      source: await fs.readFile(path),
+      source: await readText(path),
     });
   }
 }
 async function evalFile(path: string): Promise<void> {
-  const source = await fs.readFile(path);
+  const source = await readText(path);
   (0, eval)(source + `\n//# sourceURL=${path}`);
 }
 async function evalTestWithMetaScripts(basePath: string, source: string): Promise<void> {
   let combined = '';
   for (const script of discoverMetaScripts(source)) {
     const path = scriptPath(basePath, script);
-    combined += await fs.readFile(path);
+    combined += await readText(path);
     combined += `\n//# sourceURL=${path}\n`;
   }
   combined += await sourceForEval(basePath, source);
@@ -220,7 +224,7 @@ async function sourceForEval(basePath: string, source: string): Promise<string> 
       )
         continue;
       const path = scriptPath(basePath, specifier);
-      scripts.push(await fs.readFile(path));
+      scripts.push(await readText(path));
       continue;
     }
     scripts.push(match[2]!);
@@ -299,11 +303,11 @@ async function main(): Promise<void> {
   installBaseGlobals();
   const harnessPath = join(wptRoot, 'resources/testharness.js').toString();
   const testAbsolutePath = join(wptRoot, testPath).toString();
-  const source = await fs.readFile(testAbsolutePath);
+  const source = await readText(testAbsolutePath);
   await preloadWorkerImportScripts(testPath, source);
   let runnableSource = source;
   for (const script of discoverMetaScripts(source)) {
-    runnableSource += '\n' + (await fs.readFile(scriptPath(testPath, script)));
+    runnableSource += '\n' + (await readText(scriptPath(testPath, script)));
   }
   const results: HarnessResult[] = [];
   if (requiresWptServer(testPath, runnableSource)) {

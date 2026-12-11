@@ -9,7 +9,6 @@
  */
 import { describe, it } from 'fino:test/test';
 import { Process, cwd, env, execPath } from 'fino:process';
-import * as loop from 'internal:runtime/loop';
 import { ensureWptCheckout } from './fixtures/wpt/checkout.ts';
 import { WPT_MANIFEST } from './fixtures/wpt/manifest.generated.ts';
 import { specSuiteSkipReason, specSuitesEnabled } from './spec-gate.ts';
@@ -26,12 +25,17 @@ async function collect(readable: AsyncIterable<Uint8Array>): Promise<string> {
   return out;
 }
 function timeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     promise,
-    loop.timeout(ms).then(() => {
-      throw new Error(`${label} timed out after ${ms}ms`);
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`${label} timed out after ${ms}ms`));
+      }, ms);
     }),
-  ]);
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 async function runWpt(
   wptRoot: string,

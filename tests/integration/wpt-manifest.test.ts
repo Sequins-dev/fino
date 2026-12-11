@@ -1,4 +1,5 @@
 import { describe, it } from 'fino:test/test';
+import { WPT_CATEGORIES } from './fixtures/wpt/categories.ts';
 import { WPT_MANIFEST } from './fixtures/wpt/manifest.generated.ts';
 const entryByPath = new Map(WPT_MANIFEST.entries.map((entry) => [entry.path, entry]));
 describe('WPT generated manifest', () => {
@@ -109,5 +110,67 @@ describe('WPT generated manifest', () => {
       t.equal(entry?.runnable, true, `${path} remains runnable`);
       t.equal(entry?.reason, null, `${path} has no skip reason`);
     }
+  });
+  it('has no dead 0/0 categories and registers navigator, structured-clone, and atob', (t) => {
+    const countsByCategory = new Map<string, number>();
+    for (const entry of WPT_MANIFEST.entries) {
+      countsByCategory.set(entry.category, (countsByCategory.get(entry.category) ?? 0) + 1);
+    }
+    for (const category of WPT_CATEGORIES) {
+      const count = countsByCategory.get(category.path) ?? 0;
+      t.ok(count > 0, `category ${category.path} has at least one WPT entry (found ${count})`);
+    }
+    const atobEntry = entryByPath.get('html/webappapis/atob/base64.any.js');
+    t.ok(atobEntry !== undefined, 'atob/base64.any.js exists in manifest');
+    t.equal(atobEntry?.runnable, true, 'atob/base64.any.js is runnable');
+    t.equal(atobEntry?.reason, null, 'atob/base64.any.js has no skip reason');
+
+    const cloneEntry = entryByPath.get('html/webappapis/structured-clone/structured-clone.any.js');
+    t.ok(cloneEntry !== undefined, 'structured-clone.any.js exists in manifest');
+    t.equal(cloneEntry?.runnable, false, 'structured-clone.any.js is skipped pending SPEC-2');
+    t.equal(
+      cloneEntry?.reason,
+      'requires HTML structuredClone conformance for full battery-of-tests cases',
+      'structured-clone.any.js has conformance-debt reason',
+    );
+
+    const navEntry = entryByPath.get(
+      'html/webappapis/system-state-and-capabilities/the-navigator-object/navigator.any.js',
+    );
+    t.ok(navEntry !== undefined, 'navigator.any.js exists under corrected navigator path');
+  });
+  it('classifies URL IDNA tests as conformance debt rather than document/window N/A', (t) => {
+    for (const path of ['url/IdnaTestV2.any.js', 'url/IdnaTestV2-removed.any.js']) {
+      const entry = entryByPath.get(path);
+      t.ok(entry !== undefined, `${path} exists in manifest`);
+      t.equal(entry?.runnable, false, `${path} is skipped`);
+      t.equal(
+        entry?.reason,
+        'requires WHATWG URL UTS #46 IDNA conformance',
+        `${path} has IDNA conformance-debt reason`,
+      );
+    }
+  });
+  it('does not misclassify HTTP Cache-Control tests as Cache API globals', (t) => {
+    for (const path of [
+      'eventsource/request-cache-control.any.js',
+      'fetch/api/request/request-cache-default.any.js',
+      'fetch/http-cache/cache-mode.any.js',
+    ]) {
+      const entry = entryByPath.get(path);
+      t.ok(entry !== undefined, `${path} exists in manifest`);
+      t.equal(
+        entry?.reason,
+        'requires upstream WPT server and host setup',
+        `${path} is classified as WPT server gap rather than Cache API`,
+      );
+    }
+    const realCacheEntry = entryByPath.get('fetch/api/abort/cache.https.any.js');
+    t.ok(realCacheEntry !== undefined, 'fetch/api/abort/cache.https.any.js exists in manifest');
+    t.equal(
+      realCacheEntry?.reason,
+      'requires Cache API globals, which Fino does not install',
+      'genuine Cache API test remains classified as Cache API',
+    );
   });
 });
